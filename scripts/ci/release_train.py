@@ -1680,7 +1680,7 @@ def run_release_train(
                 verified_integrated, unverified_integrated = _invoke_audit_integrated_commits(
                     audit_integrated_commits, integrated_commits, gh.get_pr_metadata, _verify_integrated_pr,
                     {"repo_dir": tmpdir, "fetch_commit": lambda sha: gh._git_remote(["fetch", "--no-tags", "origin", "--", sha], cwd=tmpdir),
-                     "resolve_pr_number": lambda sha: resolve_pr_number_by_commit_sha(repo, sha, gh._run)},
+                     "resolve_pr_number": lambda sha: resolve_pr_number_by_commit_sha(repo, sha, gh._run, rate_limit_query_fn=lambda: json.loads(gh._run(["gh", "api", "rate_limit"])))},
                 )
                 _emit_integration_diagnostics(gh, verified_integrated, today_branch)
                 if unverified_integrated:

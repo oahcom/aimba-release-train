@@ -3,20 +3,26 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
 from scripts.ci import release_train_status
 from scripts.ci.gh_transient_retry import (
+    DEFAULT_MAX_RATE_LIMIT_WAIT_SECONDS,
+    DEFAULT_SECONDARY_RATE_LIMIT_BACKOFF_SECONDS,
     RateLimitExceededError,
+    _env_float,
     check_github_rate_limit_budget,
     enrich_pr_with_rest_fallback,
     is_not_found_error,
     is_rate_limit_error,
     is_transient_error,
+    parse_rate_limit_info,
     run_git_clone_with_retry,
     run_with_transient_retry,
 )
@@ -747,6 +753,157 @@ class TestRateLimitRecoveryAndBudgetPreflight(unittest.TestCase):
                 rt.main(["--dry-run"])
         budget_mock.assert_called_once()
         train_mock.assert_not_called()
+
+    def test_graphql_already_exceeded_detected_as_primary_and_recovers(self) -> None:
+        err = RuntimeError("gh: API rate limit already exceeded for user ID 12345 (graphql)")
+        self.assertTrue(is_rate_limit_error(err))
+        self.assertFalse(is_transient_error(err))
+        info = parse_rate_limit_info(err, clock_fn=lambda: 1000.0)
+        self.assertTrue(info["is_primary"])
+        self.assertFalse(info["is_secondary"])
+        self.assertEqual(info["resource"], "graphql")
+
+        sleeps: list[float] = []
+        calls = 0
+
+        def op() -> str:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise err
+            return "ok"
+
+        res = run_with_transient_retry(
+            op,
+            attempts=2,
+            sleep_fn=sleeps.append,
+            clock_fn=lambda: 1000.0,
+            max_rate_limit_wait_seconds=60.0,
+            reset_buffer_seconds=2.0,
+            rate_limit_query_fn=lambda: {
+                "resources": {
+                    "core": {"limit": 5000, "remaining": 4000, "reset": 2000},
+                    "graphql": {"limit": 5000, "remaining": 0, "reset": 1025},
+                }
+            },
+        )
+        self.assertEqual(res, "ok")
+        self.assertEqual(sleeps, [27.0])
+
+    def test_rate_limit_substring_in_branch_or_argv_not_misclassified(self) -> None:
+        false_positives = [
+            "HTTP 403: Resource not accessible by integration (branch fix/6-rate-limit-recovery)",
+            "gh pr view --branch fix/rate-limit: HTTP 403 Forbidden",
+            "error: failed to push some refs to 'origin': ! [remote rejected] fix/6-rate-limit-recovery -> fix/6-rate-limit-recovery (protected branch hook declined)",
+            "fatal: couldn't find remote ref fix/rate_limit_test",
+        ]
+        for msg in false_positives:
+            with self.subTest(msg=msg):
+                exc = RuntimeError(msg)
+                self.assertFalse(is_rate_limit_error(exc))
+                self.assertFalse(is_transient_error(exc))
+
+    def test_retry_after_rfc7231_http_date_with_comma_parsed_accurately(self) -> None:
+        target_ts = int(datetime(2026, 10, 21, 7, 28, 0, tzinfo=timezone.utc).timestamp())
+        now = float(target_ts - 30)
+        exc = RuntimeError("HTTP 429: Too Many Requests\nRetry-After: Wed, 21 Oct 2026 07:28:00 GMT")
+        info = parse_rate_limit_info(exc, clock_fn=lambda: now, reset_buffer_seconds=2.0)
+        self.assertEqual(info["reset_epoch"], target_ts)
+        self.assertAlmostEqual(info["wait_seconds"], 32.0)
+
+        sleeps: list[float] = []
+        calls = 0
+
+        def op() -> str:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise exc
+            return "ok-http-date"
+
+        res = run_with_transient_retry(
+            op,
+            attempts=2,
+            sleep_fn=sleeps.append,
+            clock_fn=lambda: now,
+            max_rate_limit_wait_seconds=60.0,
+            reset_buffer_seconds=2.0,
+        )
+        self.assertEqual(res, "ok-http-date")
+        self.assertEqual(sleeps, [32.0])
+
+    def test_non_finite_env_and_retry_after_inf_are_rejected(self) -> None:
+        for raw_val in ("inf", "-inf", "nan", "-10"):
+            with mock.patch.dict(os.environ, {"AIMBA_MAX_RATE_LIMIT_WAIT_SECONDS": raw_val}):
+                self.assertEqual(
+                    _env_float("AIMBA_MAX_RATE_LIMIT_WAIT_SECONDS", DEFAULT_MAX_RATE_LIMIT_WAIT_SECONDS),
+                    DEFAULT_MAX_RATE_LIMIT_WAIT_SECONDS,
+                )
+        for bad_retry in ("Retry-After: inf", "Retry-After: nan", "Retry-After: -inf"):
+            with self.subTest(bad_retry=bad_retry):
+                info = parse_rate_limit_info(
+                    RuntimeError(f"HTTP 429: Too Many Requests; {bad_retry}"),
+                    clock_fn=lambda: 1000.0,
+                )
+                self.assertIsNone(info["wait_seconds"])
+                self.assertIsNone(info["reset_epoch"])
+
+    def test_cumulative_rate_limit_wait_exceeding_budget_fails_fast(self) -> None:
+        sleeps: list[float] = []
+        calls = 0
+
+        def multi_wait_op() -> str:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise RuntimeError("HTTP 429: Too Many Requests; Retry-After: 60")
+            raise RuntimeError("HTTP 429: Too Many Requests; Retry-After: 50")
+
+        with self.assertRaises(RateLimitExceededError) as ctx:
+            run_with_transient_retry(
+                multi_wait_op,
+                attempts=4,
+                sleep_fn=sleeps.append,
+                clock_fn=lambda: 1000.0,
+                max_rate_limit_wait_seconds=100.0,
+            )
+        self.assertEqual(calls, 2)
+        self.assertEqual(sleeps, [60.0])
+        self.assertAlmostEqual(ctx.exception.wait_seconds or 0.0, 110.0)
+
+    def test_secondary_rate_limit_without_header_uses_safe_backoff_baseline_and_budget(self) -> None:
+        sleeps: list[float] = []
+        calls = 0
+
+        def secondary_op() -> str:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise RuntimeError("HTTP 403: You have exceeded a secondary rate limit")
+            return "ok-secondary"
+
+        res = run_with_transient_retry(
+            secondary_op,
+            attempts=2,
+            backoff_seconds=0.5,
+            sleep_fn=sleeps.append,
+            rand_fn=lambda: 0.0,
+            max_rate_limit_wait_seconds=120.0,
+        )
+        self.assertEqual(res, "ok-secondary")
+        self.assertEqual(sleeps, [DEFAULT_SECONDARY_RATE_LIMIT_BACKOFF_SECONDS])
+
+        sleeps.clear()
+        with self.assertRaises(RateLimitExceededError):
+            run_with_transient_retry(
+                lambda: (_ for _ in ()).throw(RuntimeError("HTTP 403: You have exceeded a secondary rate limit")),
+                attempts=4,
+                secondary_backoff_seconds=15.0,
+                max_rate_limit_wait_seconds=40.0,
+                sleep_fn=sleeps.append,
+                rand_fn=lambda: 0.0,
+            )
+        self.assertEqual(sleeps, [15.0])
 
 
 if __name__ == "__main__":

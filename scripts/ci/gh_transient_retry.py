@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import math
 import os
 import random
 import re
@@ -21,6 +22,7 @@ T = TypeVar("T")
 
 DEFAULT_MAX_RATE_LIMIT_WAIT_SECONDS = 120.0
 DEFAULT_RATE_LIMIT_RESET_BUFFER_SECONDS = 2.0
+DEFAULT_SECONDARY_RATE_LIMIT_BACKOFF_SECONDS = 15.0
 DEFAULT_MIN_CORE_REMAINING = 100
 DEFAULT_MIN_GRAPHQL_REMAINING = 50
 
@@ -38,7 +40,8 @@ _TRANSIENT_PATTERNS = (
 
 _RATE_LIMIT_PATTERNS = (
     re.compile(r"\bhttp\s*429\b|\b429\s+too\s+many\s+requests\b|\btoo\s+many\s+requests\b", re.IGNORECASE),
-    re.compile(r"\b(?:api\s+)?rate[ -]?limit(?:ed|\s+exceeded)?\b", re.IGNORECASE),
+    re.compile(r"\b(?:api\s+)?rate[ -]?limit(?:ed|\s+(?:already\s+)?exceeded)\b", re.IGNORECASE),
+    re.compile(r"\bsecondary\s+rate[ -]?limit\b", re.IGNORECASE),
     re.compile(r"\babuse\s+detection\b", re.IGNORECASE),
     re.compile(r"\bx-ratelimit-remaining\s*[:=]\s*0\b", re.IGNORECASE),
 )
@@ -49,11 +52,11 @@ _SECONDARY_RATE_LIMIT_RE = re.compile(
 )
 
 _PRIMARY_RATE_LIMIT_RE = re.compile(
-    r"(?:\bapi\s+rate[ -]?limit\s+exceeded\b|\bx-ratelimit-remaining\s*[:=]\s*0\b)",
+    r"(?:\bapi\s+rate[ -]?limit\s+(?:already\s+)?exceeded\b|\bx-ratelimit-remaining\s*[:=]\s*0\b)",
     re.IGNORECASE,
 )
 
-_RETRY_AFTER_RE = re.compile(r"\bretry-after\s*[:=]\s*([^\r\n;,]+)", re.IGNORECASE)
+_RETRY_AFTER_RE = re.compile(r"\bretry-after\s*[:=]\s*([^\r\n;]+)", re.IGNORECASE)
 _RESET_EPOCH_RE = re.compile(r"\bx-ratelimit-reset\s*[:=]\s*(\d+)\b", re.IGNORECASE)
 _REMAINING_RE = re.compile(r"\bx-ratelimit-remaining\s*[:=]\s*(\d+)\b", re.IGNORECASE)
 
@@ -117,7 +120,7 @@ def _env_float(name: str, default: float) -> float:
         return default
     try:
         val = float(raw)
-        return val if val >= 0.0 else default
+        return val if math.isfinite(val) and val >= 0.0 else default
     except ValueError:
         return default
 
@@ -235,15 +238,19 @@ def parse_rate_limit_info(
     if retry_match:
         raw_retry = retry_match.group(1).strip()
         try:
-            wait_seconds = max(0.0, float(raw_retry))
-            reset_epoch = int(now + wait_seconds)
+            parsed_retry = float(raw_retry)
+            if math.isfinite(parsed_retry):
+                wait_seconds = max(0.0, parsed_retry)
+                reset_epoch = int(now + wait_seconds)
         except ValueError:
             try:
                 dt = parsedate_to_datetime(raw_retry)
                 if dt.tzinfo is None:
                     dt = dt.replace(tzinfo=timezone.utc)
-                reset_epoch = int(dt.timestamp())
-                wait_seconds = max(0.0, reset_epoch - now) + max(0.0, reset_buffer_seconds)
+                ts = dt.timestamp()
+                if math.isfinite(ts):
+                    reset_epoch = int(ts)
+                    wait_seconds = max(0.0, reset_epoch - now) + max(0.0, reset_buffer_seconds)
             except Exception:
                 pass
 
@@ -319,6 +326,8 @@ def check_github_rate_limit_budget(
         if max_wait_seconds is None
         else float(max_wait_seconds)
     )
+    if not math.isfinite(max_wait) or max_wait < 0.0:
+        max_wait = DEFAULT_MAX_RATE_LIMIT_WAIT_SECONDS
     emit = log_fn or _default_log
 
     def _query_buckets() -> tuple[Dict[str, int], Dict[str, int]]:
@@ -430,6 +439,7 @@ def run_with_transient_retry(
     rand_fn: Callable[[], float] = random.random,
     max_rate_limit_wait_seconds: float | None = None,
     reset_buffer_seconds: float = DEFAULT_RATE_LIMIT_RESET_BUFFER_SECONDS,
+    secondary_backoff_seconds: float | None = None,
     clock_fn: Callable[[], float] = time.time,
     rate_limit_query_fn: Callable[[], Dict[str, Any]] | None = None,
     log_fn: Callable[[str], None] | None = None,
@@ -442,7 +452,17 @@ def run_with_transient_retry(
         if max_rate_limit_wait_seconds is None
         else float(max_rate_limit_wait_seconds)
     )
+    if not math.isfinite(max_rl_wait) or max_rl_wait < 0.0:
+        max_rl_wait = DEFAULT_MAX_RATE_LIMIT_WAIT_SECONDS
+    sec_backoff = (
+        _env_float("AIMBA_SECONDARY_RATE_LIMIT_BACKOFF_SECONDS", DEFAULT_SECONDARY_RATE_LIMIT_BACKOFF_SECONDS)
+        if secondary_backoff_seconds is None
+        else float(secondary_backoff_seconds)
+    )
+    if not math.isfinite(sec_backoff) or sec_backoff < 0.0:
+        sec_backoff = DEFAULT_SECONDARY_RATE_LIMIT_BACKOFF_SECONDS
     emit = log_fn or _default_log
+    total_rl_wait = 0.0
 
     for attempt in range(attempts):
         try:
@@ -475,10 +495,11 @@ def run_with_transient_retry(
 
                 reset_utc = _format_reset_utc(reset_epoch)
                 if wait_seconds is not None:
-                    if wait_seconds > max_rl_wait:
+                    if total_rl_wait + wait_seconds > max_rl_wait:
                         msg = (
                             f"GitHub API rate limit exceeded ({resource}, remaining={remaining}); "
-                            f"reset={reset_utc} wait={wait_seconds:.1f}s > max_wait={max_rl_wait:.1f}s: {exc}"
+                            f"reset={reset_utc} wait={wait_seconds:.1f}s "
+                            f"(cumulative={total_rl_wait + wait_seconds:.1f}s) > max_wait={max_rl_wait:.1f}s: {exc}"
                         )
                         emit(f"[rate-limit] {msg} (decision=fail_fast)")
                         raise RateLimitExceededError(
@@ -486,7 +507,7 @@ def run_with_transient_retry(
                             resource=resource,
                             remaining=remaining,
                             reset_epoch=reset_epoch,
-                            wait_seconds=wait_seconds,
+                            wait_seconds=total_rl_wait + wait_seconds,
                             max_wait_seconds=max_rl_wait,
                             is_secondary=is_secondary,
                         ) from exc
@@ -501,10 +522,11 @@ def run_with_transient_retry(
                             max_wait_seconds=max_rl_wait,
                             is_secondary=is_secondary,
                         ) from exc
+                    total_rl_wait += wait_seconds
                     emit(
                         f"[rate-limit] {resource} limited (remaining={remaining}); "
-                        f"waiting {wait_seconds:.1f}s until reset={reset_utc} "
-                        f"(attempt={attempt + 1}/{attempts}, decision=wait)"
+                        f"waiting {wait_seconds:.1f}s (total_wait={total_rl_wait:.1f}s/{max_rl_wait:.1f}s) "
+                        f"until reset={reset_utc} (attempt={attempt + 1}/{attempts}, decision=wait)"
                     )
                     sleep_fn(wait_seconds)
                     continue
@@ -527,19 +549,26 @@ def run_with_transient_retry(
 
                 if attempt + 1 >= attempts:
                     raise
-                base_delay = backoff_seconds * (2 ** attempt)
+                base_delay = sec_backoff * (2 ** attempt)
                 jitter = base_delay * jitter_ratio * max(0.0, min(1.0, float(rand_fn()))) if jitter_ratio > 0 else 0.0
                 delay = base_delay + jitter
-                if delay > max_rl_wait:
+                if total_rl_wait + delay > max_rl_wait:
                     raise RateLimitExceededError(
-                        f"GitHub API secondary rate limit backoff {delay:.1f}s > max_wait={max_rl_wait:.1f}s: {exc}",
+                        f"GitHub API secondary rate limit backoff {delay:.1f}s "
+                        f"(cumulative={total_rl_wait + delay:.1f}s) > max_wait={max_rl_wait:.1f}s: {exc}",
                         resource=resource,
                         remaining=remaining,
                         reset_epoch=reset_epoch,
-                        wait_seconds=delay,
+                        wait_seconds=total_rl_wait + delay,
                         max_wait_seconds=max_rl_wait,
                         is_secondary=True,
                     ) from exc
+                total_rl_wait += delay
+                emit(
+                    f"[rate-limit] secondary rate limit ({resource}); "
+                    f"backing off {delay:.1f}s (total_wait={total_rl_wait:.1f}s/{max_rl_wait:.1f}s, "
+                    f"attempt={attempt + 1}/{attempts}, decision=wait)"
+                )
                 sleep_fn(delay)
                 continue
 
@@ -747,7 +776,7 @@ def resolve_pr_number_by_commit_sha(
     """Resolve the unique merged PR whose merge_commit_sha matches commit_sha.
 
     Uses paginated GitHub REST `/repos/{repo}/commits/{sha}/pulls` with bounded
-    transient retry and process-local `(repo, sha.lower())` caching.
+    transient retry and process-local `(repo.lower(), sha.lower())` caching.
     """
     repo_clean = str(repo or "").strip()
     if not _REPO_RE.fullmatch(repo_clean) or any(part in (".", "..") for part in repo_clean.split("/")):
@@ -757,7 +786,7 @@ def resolve_pr_number_by_commit_sha(
         raise ValueError(f"Invalid commit SHA: {commit_sha!r}")
 
     target_sha = sha_clean.lower()
-    cache_key = (repo_clean, target_sha)
+    cache_key = (repo_clean.lower(), target_sha)
     active_cache = cache if cache is not None else (_COMMIT_PR_CACHE if use_cache else None)
     if active_cache is not None and cache_key in active_cache:
         if cache is None:
