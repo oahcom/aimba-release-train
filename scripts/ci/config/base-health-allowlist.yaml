@@ -1,0 +1,57 @@
+# Base-branch health exemption register.
+#
+# An entry is a dated, auditable promise to repay a known red. It is not a mute:
+# scripts/ci/check_base_branch_health.py still prints every unhealthy run as
+# UNHEALTHY_BASE, and only the contexts listed below are exempted.
+#
+# Machine-enforced semantics (implemented in check_base_branch_health.py):
+#   - expires_on is the last valid UTC day; the entry lapses the next day and
+#     becomes an EXPIRED_BASE_HEALTH_EXEMPTION violation.
+#   - an entry whose context is green again is a STALE_BASE_HEALTH_EXEMPTION
+#     violation, so a paid debt must be deleted in the same change that
+#     observes it green.
+#
+# Audit contract for this register (review-time discipline):
+#   - every entry carries context, reason, work_item_id (tracking issue/PR) and
+#     expires_on;
+#   - expires_on is at most 30 days out, so an exemption cannot outlive a
+#     sprint and cannot silently become permanent;
+#   - the six required contexts -- "rust-workspace-test", "BMCP
+#     conformance suite (hard gate)", "GOV-DOC-001 structural checks",
+#     "Test reachability", "crate-layering", "rt-gates" -- are never listed:
+#     exempting one of those would delete the gate itself;
+#   - entry count never exceeds the number of non-green contexts on main.
+#
+# WHY ONLY UNCONDITIONAL CONTEXTS ARE LISTED (measured, not assumed):
+#   The gate judges ONE commit's check runs, so a context that produced no run
+#   on that commit is simply absent, and an entry matching no unhealthy run is
+#   a STALE violation. Path-filtered workflows therefore cannot be registered
+#   without flapping red on unrelated pushes:
+#     - arch-gates.yml (push paths: crates/**, Cargo.toml, Cargo.lock,
+#       scripts/ci/**) -> "rt-gates", "crate-layering", "public-api-snapshot"
+#     - document-management.yml (push paths: 14-ai-development/**,
+#       00-governance/**, NN-*/**, docs/**, scripts/check_document_management.py)
+#       -> "GOV-DOC-002 metadata checks"
+#   Evidence from this lane, on 2026-12-03: the merged 7-entry register reported
+#   VIOLATION 4 at merge commit 6c041449 and VIOLATION 5 at 9c644277 -- not
+#   because a debt was repaid, but because those contexts were absent on those
+#   commits. Registering them again would reproduce the false accusation, and a
+#   register that accuses the wrong people is worse than a red gate.
+#   Those four contexts stay UNREGISTERED: when they run red, the gate names
+#   them (UNHEALTHY_BASE) and they are real, unaccepted debt; when they do not
+#   run, the gate stays silent. The durable fix is in the checker (treat
+#   "context absent from this observation" as not-stale), not in this file.
+#
+# 2026-12-03 (AID-2026-998): the "Test reachability" entry is deleted, not
+# reworded. The platform now requires that context, and exempting a required
+# context would exempt the gate itself; it is also green on every main commit
+# observed after #2436 (0aac829172), so the entry was stale by its own rule.
+#
+# Register owner: M20-BASE-HEALTH, tracking issue #2180.
+# Registered against main at bc0ff0a74212597ac9037fb7cf763df027a98ff5
+# (2026-12-03, feat(rt): make the V3 RT-01..RT-20 contract executable (#2450)).
+entries:
+  - context: "Repository hygiene (hard gate)"
+    reason: "Why red: eight unledgered pin transitions at 64331fca80bc77e1990e5cadf0a4552a879fac6d -- AID-2026-707 prompt-v1.md (14856 -> 15586 bytes) and AID-2026-822 prompt-v1.md (3982 -> 3977 bytes), each in both bytes and sha256 fields, with no matching record in scripts/ci/manifest-pin-ledger.md. Runs on every push, so the red is on every commit: real debt, not a scheduling artifact. Who clears: the AID-2026-707 and AID-2026-822 owners append the ledger records for the repin commits (check_manifest_blob_pins.py is the gate) and delete this entry in the change that observes green."
+    work_item_id: "#2180"
+    expires_on: "2026-12-17"

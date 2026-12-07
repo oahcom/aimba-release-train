@@ -1,0 +1,134 @@
+{
+  "schema_version": 1,
+  "source_baseline": [
+    "14-ai-development/prompts/owners/README.md",
+    "01-system-architecture/governance/MODULE_DOC_MAP.md",
+    "01-system-architecture/responsibility-matrix.md"
+  ],
+  "global_contract_path": "14-ai-development/prompts/global/chatgpt-session-contract-v2.en.md",
+  "chief_owner": "A",
+  "owners": {
+    "A": {
+      "role": "Principal Integration Architect (Chief Release Owner)",
+      "prompt_path": "14-ai-development/prompts/owners/A/owner-session-v2.md",
+      "is_chief_owner": true,
+      "path_prefixes": [
+        "01-system-architecture/",
+        "13-engineering-decisions/",
+        "14-ai-development/",
+        "crates/brain-cli/",
+        "docs/zh-CN/12-testing-and-acceptance/",
+        "docs/en/12-testing-and-acceptance/",
+        "scripts/",
+        ".github/"
+      ]
+    },
+    "B": {
+      "role": "Domain Model Architect",
+      "prompt_path": "14-ai-development/prompts/owners/B/owner-session-v3.md",
+      "is_chief_owner": false,
+      "path_prefixes": [
+        "crates/memory-domain/",
+        "02-domain-model/",
+        "docs/en/02-domain-model/",
+        "docs/zh-CN/02-domain-model/"
+      ]
+    },
+    "C": {
+      "role": "Agent Integration Architect",
+      "prompt_path": "14-ai-development/prompts/owners/C/owner-session-v2.md",
+      "is_chief_owner": false,
+      "path_prefixes": [
+        "crates/agent-integration/",
+        "07-agent-integration/",
+        "docs/en/07-agent-integration/",
+        "docs/zh-CN/07-agent-integration/"
+      ]
+    },
+    "D": {
+      "role": "Memory Brain Architect",
+      "prompt_path": "14-ai-development/prompts/owners/D/owner-session-v3.md",
+      "is_chief_owner": false,
+      "path_prefixes": [
+        "crates/memory-store/",
+        "crates/memory-storage/",
+        "crates/memory-storage-sqlite/",
+        "crates/memory-event-store/",
+        "crates/memory-event-store-sqlite/",
+        "03-memory-brain/",
+        "10-storage-consistency/",
+        "docs/en/03-memory-brain/",
+        "docs/zh-CN/03-memory-brain/",
+        "docs/en/10-storage-consistency/",
+        "docs/zh-CN/10-storage-consistency/"
+      ]
+    },
+    "E": {
+      "role": "Memory Compiler Architect",
+      "prompt_path": "14-ai-development/prompts/owners/E/owner-session-v2.md",
+      "is_chief_owner": false,
+      "path_prefixes": [
+        "crates/memory-compiler/",
+        "04-memory-compiler/",
+        "docs/en/04-memory-compiler/",
+        "docs/zh-CN/04-memory-compiler/"
+      ]
+    },
+    "F": {
+      "role": "Memory Runtime Architect",
+      "prompt_path": "14-ai-development/prompts/owners/F/owner-session-v2.md",
+      "is_chief_owner": false,
+      "path_prefixes": [
+        "crates/memory-runtime/",
+        "05-memory-runtime/",
+        "docs/en/05-memory-runtime/",
+        "docs/zh-CN/05-memory-runtime/"
+      ]
+    },
+    "G": {
+      "role": "Memory Context Architect",
+      "prompt_path": "14-ai-development/prompts/owners/G/owner-session-v2.md",
+      "is_chief_owner": false,
+      "path_prefixes": [
+        "crates/memory-context/",
+        "06-memory-context/",
+        "docs/en/06-memory-context/",
+        "docs/zh-CN/06-memory-context/"
+      ]
+    },
+    "H": {
+      "role": "BMCP Protocol Architect",
+      "prompt_path": "14-ai-development/prompts/owners/H/owner-session-v2.md",
+      "is_chief_owner": false,
+      "path_prefixes": [
+        "crates/bmcp-protocol/",
+        "crates/bmcp-server/",
+        "08-bmcp-protocol/",
+        "docs/en/08-bmcp-protocol/",
+        "docs/zh-CN/08-bmcp-protocol/"
+      ]
+    },
+    "I": {
+      "role": "Security & Governance Architect",
+      "prompt_path": "14-ai-development/prompts/owners/I/owner-session-v3.md",
+      "is_chief_owner": false,
+      "path_prefixes": [
+        "crates/memory-authorization/",
+        "00-governance/",
+        "09-security-governance/",
+        "docs/en/00-governance/",
+        "docs/zh-CN/00-governance/",
+        "docs/en/09-security-governance/",
+        "docs/zh-CN/09-security-governance/"
+      ],
+      "bilateral_path_keywords": [
+        "forget",
+        "fence",
+        "authorization",
+        "security",
+        "retention",
+        "legal_hold"
+      ]
+    }
+  }
+}
