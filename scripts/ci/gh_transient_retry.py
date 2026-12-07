@@ -23,6 +23,8 @@ T = TypeVar("T")
 DEFAULT_MAX_RATE_LIMIT_WAIT_SECONDS = 120.0
 DEFAULT_RATE_LIMIT_RESET_BUFFER_SECONDS = 2.0
 DEFAULT_SECONDARY_RATE_LIMIT_BACKOFF_SECONDS = 15.0
+DEFAULT_TRANSIENT_BACKOFF_SECONDS = 0.5
+DEFAULT_TRANSIENT_JITTER_RATIO = 0.25
 DEFAULT_MIN_CORE_REMAINING = 100
 DEFAULT_MIN_GRAPHQL_REMAINING = 50
 
@@ -125,6 +127,30 @@ def _env_float(name: str, default: float) -> float:
         return default
 
 
+def _finite_non_negative(value: float, default: float) -> float:
+    try:
+        val = float(value)
+    except (TypeError, ValueError):
+        return default
+    return val if math.isfinite(val) and val >= 0.0 else default
+
+
+def _safe_now(clock_fn: Callable[[], float]) -> float:
+    try:
+        now = float(clock_fn())
+    except Exception:
+        return time.time()
+    return now if math.isfinite(now) else time.time()
+
+
+def _safe_unit_rand(rand_fn: Callable[[], float]) -> float:
+    try:
+        val = float(rand_fn())
+    except Exception:
+        return 0.0
+    return max(0.0, min(1.0, val)) if math.isfinite(val) else 0.0
+
+
 def _env_int(name: str, default: int) -> int:
     raw = os.environ.get(name, "").strip()
     if not raw:
@@ -219,7 +245,8 @@ def parse_rate_limit_info(
         }
 
     message = str(exc)
-    now = float(clock_fn())
+    now = _safe_now(clock_fn)
+    reset_buf = _finite_non_negative(reset_buffer_seconds, DEFAULT_RATE_LIMIT_RESET_BUFFER_SECONDS)
     is_secondary = bool(_SECONDARY_RATE_LIMIT_RE.search(message))
     is_primary = bool(_PRIMARY_RATE_LIMIT_RE.search(message)) and not is_secondary
     resource = "graphql" if "graphql" in message.lower() else "core"
@@ -250,7 +277,7 @@ def parse_rate_limit_info(
                 ts = dt.timestamp()
                 if math.isfinite(ts):
                     reset_epoch = int(ts)
-                    wait_seconds = max(0.0, reset_epoch - now) + max(0.0, reset_buffer_seconds)
+                    wait_seconds = max(0.0, reset_epoch - now) + reset_buf
             except Exception:
                 pass
 
@@ -258,7 +285,7 @@ def parse_rate_limit_info(
         reset_match = _RESET_EPOCH_RE.search(message)
         if reset_match:
             reset_epoch = int(reset_match.group(1))
-            wait_seconds = max(0.0, reset_epoch - now) + max(0.0, reset_buffer_seconds)
+            wait_seconds = max(0.0, reset_epoch - now) + reset_buf
 
     return {
         "resource": resource,
@@ -282,6 +309,7 @@ def _extract_reset_from_rate_limit_payload(
     resources = payload.get("resources")
     if not isinstance(resources, dict):
         return preferred_resource, None, None, None
+    reset_buf = _finite_non_negative(reset_buffer_seconds, DEFAULT_RATE_LIMIT_RESET_BUFFER_SECONDS)
     order = [preferred_resource, "graphql" if preferred_resource == "core" else "core"]
     for name in order:
         bucket = resources.get(name)
@@ -291,7 +319,7 @@ def _extract_reset_from_rate_limit_payload(
         reset = bucket.get("reset")
         if isinstance(remaining, int) and not isinstance(remaining, bool) and remaining == 0:
             if isinstance(reset, int) and not isinstance(reset, bool) and reset > 0:
-                wait = max(0.0, reset - float(clock_fn())) + max(0.0, reset_buffer_seconds)
+                wait = max(0.0, reset - _safe_now(clock_fn)) + reset_buf
                 return name, remaining, reset, wait
             return name, remaining, None, None
     return preferred_resource, None, None, None
@@ -324,10 +352,9 @@ def check_github_rate_limit_budget(
     max_wait = (
         _env_float("AIMBA_MAX_RATE_LIMIT_WAIT_SECONDS", DEFAULT_MAX_RATE_LIMIT_WAIT_SECONDS)
         if max_wait_seconds is None
-        else float(max_wait_seconds)
+        else _finite_non_negative(max_wait_seconds, DEFAULT_MAX_RATE_LIMIT_WAIT_SECONDS)
     )
-    if not math.isfinite(max_wait) or max_wait < 0.0:
-        max_wait = DEFAULT_MAX_RATE_LIMIT_WAIT_SECONDS
+    reset_buf = _finite_non_negative(reset_buffer_seconds, DEFAULT_RATE_LIMIT_RESET_BUFFER_SECONDS)
     emit = log_fn or _default_log
 
     def _query_buckets() -> tuple[Dict[str, int], Dict[str, int]]:
@@ -377,7 +404,7 @@ def check_github_rate_limit_budget(
 
     worst_name, worst_bucket, worst_min = max(deficits, key=lambda item: item[1]["reset"])
     reset_epoch = worst_bucket["reset"]
-    wait_seconds = max(0.0, reset_epoch - float(clock_fn())) + max(0.0, reset_buffer_seconds)
+    wait_seconds = max(0.0, reset_epoch - _safe_now(clock_fn)) + reset_buf
     reset_utc = _format_reset_utc(reset_epoch)
 
     if wait_seconds <= max_wait:
@@ -433,8 +460,8 @@ def run_with_transient_retry(
     operation: Callable[[], T],
     *,
     attempts: int = 3,
-    backoff_seconds: float = 0.5,
-    jitter_ratio: float = 0.25,
+    backoff_seconds: float = DEFAULT_TRANSIENT_BACKOFF_SECONDS,
+    jitter_ratio: float = DEFAULT_TRANSIENT_JITTER_RATIO,
     sleep_fn: Callable[[float], None] = time.sleep,
     rand_fn: Callable[[], float] = random.random,
     max_rate_limit_wait_seconds: float | None = None,
@@ -447,20 +474,19 @@ def run_with_transient_retry(
     """Execute operation with separated transient-network and reset-aware rate-limit handling."""
     if attempts < 1:
         raise ValueError("attempts must be >= 1")
+    backoff = _finite_non_negative(backoff_seconds, DEFAULT_TRANSIENT_BACKOFF_SECONDS)
+    jitter_r = _finite_non_negative(jitter_ratio, DEFAULT_TRANSIENT_JITTER_RATIO)
+    reset_buf = _finite_non_negative(reset_buffer_seconds, DEFAULT_RATE_LIMIT_RESET_BUFFER_SECONDS)
     max_rl_wait = (
         _env_float("AIMBA_MAX_RATE_LIMIT_WAIT_SECONDS", DEFAULT_MAX_RATE_LIMIT_WAIT_SECONDS)
         if max_rate_limit_wait_seconds is None
-        else float(max_rate_limit_wait_seconds)
+        else _finite_non_negative(max_rate_limit_wait_seconds, DEFAULT_MAX_RATE_LIMIT_WAIT_SECONDS)
     )
-    if not math.isfinite(max_rl_wait) or max_rl_wait < 0.0:
-        max_rl_wait = DEFAULT_MAX_RATE_LIMIT_WAIT_SECONDS
     sec_backoff = (
         _env_float("AIMBA_SECONDARY_RATE_LIMIT_BACKOFF_SECONDS", DEFAULT_SECONDARY_RATE_LIMIT_BACKOFF_SECONDS)
         if secondary_backoff_seconds is None
-        else float(secondary_backoff_seconds)
+        else _finite_non_negative(secondary_backoff_seconds, DEFAULT_SECONDARY_RATE_LIMIT_BACKOFF_SECONDS)
     )
-    if not math.isfinite(sec_backoff) or sec_backoff < 0.0:
-        sec_backoff = DEFAULT_SECONDARY_RATE_LIMIT_BACKOFF_SECONDS
     emit = log_fn or _default_log
     total_rl_wait = 0.0
 
@@ -472,7 +498,7 @@ def run_with_transient_retry(
                 if isinstance(exc, RateLimitExceededError):
                     raise
                 info = parse_rate_limit_info(
-                    exc, clock_fn=clock_fn, reset_buffer_seconds=reset_buffer_seconds,
+                    exc, clock_fn=clock_fn, reset_buffer_seconds=reset_buf,
                 )
                 wait_seconds: float | None = info["wait_seconds"]
                 reset_epoch: int | None = info["reset_epoch"]
@@ -488,7 +514,7 @@ def run_with_transient_retry(
                             payload,
                             preferred_resource=resource,
                             clock_fn=clock_fn,
-                            reset_buffer_seconds=reset_buffer_seconds,
+                            reset_buffer_seconds=reset_buf,
                         )
                     except Exception:
                         pass
@@ -550,7 +576,7 @@ def run_with_transient_retry(
                 if attempt + 1 >= attempts:
                     raise
                 base_delay = sec_backoff * (2 ** attempt)
-                jitter = base_delay * jitter_ratio * max(0.0, min(1.0, float(rand_fn()))) if jitter_ratio > 0 else 0.0
+                jitter = base_delay * jitter_r * _safe_unit_rand(rand_fn) if jitter_r > 0 else 0.0
                 delay = base_delay + jitter
                 if total_rl_wait + delay > max_rl_wait:
                     raise RateLimitExceededError(
@@ -574,9 +600,10 @@ def run_with_transient_retry(
 
             if not is_transient_error(exc) or attempt + 1 >= attempts:
                 raise
-            base_delay = backoff_seconds * (2 ** attempt)
-            jitter = base_delay * jitter_ratio * max(0.0, min(1.0, float(rand_fn()))) if jitter_ratio > 0 else 0.0
-            sleep_fn(base_delay + jitter)
+            base_delay = backoff * (2 ** attempt)
+            jitter = base_delay * jitter_r * _safe_unit_rand(rand_fn) if jitter_r > 0 else 0.0
+            delay = base_delay + jitter
+            sleep_fn(delay if math.isfinite(delay) else DEFAULT_TRANSIENT_BACKOFF_SECONDS)
     raise AssertionError("unreachable retry loop")
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import subprocess
 import tempfile
@@ -14,7 +15,10 @@ from unittest import mock
 from scripts.ci import release_train_status
 from scripts.ci.gh_transient_retry import (
     DEFAULT_MAX_RATE_LIMIT_WAIT_SECONDS,
+    DEFAULT_RATE_LIMIT_RESET_BUFFER_SECONDS,
     DEFAULT_SECONDARY_RATE_LIMIT_BACKOFF_SECONDS,
+    DEFAULT_TRANSIENT_BACKOFF_SECONDS,
+    DEFAULT_TRANSIENT_JITTER_RATIO,
     RateLimitExceededError,
     _env_float,
     check_github_rate_limit_budget,
@@ -904,6 +908,71 @@ class TestRateLimitRecoveryAndBudgetPreflight(unittest.TestCase):
                 rand_fn=lambda: 0.0,
             )
         self.assertEqual(sleeps, [15.0])
+
+    def test_non_finite_retry_params_and_abnormal_clock_fallback_safely(self) -> None:
+        def _fail_once(err_msg: str):
+            calls = 0
+
+            def _op() -> str:
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    raise RuntimeError(err_msg)
+                return "ok"
+
+            return _op
+
+        for bad_backoff in (float("inf"), float("-inf"), float("nan"), -1.0):
+            with self.subTest(bad_backoff=bad_backoff):
+                sleeps: list[float] = []
+                self.assertEqual(run_with_transient_retry(
+                    _fail_once("unexpected EOF"), attempts=2,
+                    backoff_seconds=bad_backoff, jitter_ratio=0.0, sleep_fn=sleeps.append,
+                ), "ok")
+                self.assertEqual(sleeps, [DEFAULT_TRANSIENT_BACKOFF_SECONDS])
+
+        for bad_jitter in (float("nan"), float("inf"), float("-inf"), -0.5):
+            with self.subTest(bad_jitter=bad_jitter):
+                sleeps = []
+                self.assertEqual(run_with_transient_retry(
+                    _fail_once("HTTP 502: Bad Gateway"), attempts=2,
+                    backoff_seconds=1.0, jitter_ratio=bad_jitter, sleep_fn=sleeps.append, rand_fn=lambda: 0.5,
+                ), "ok")
+                self.assertEqual(sleeps, [1.0 + 1.0 * DEFAULT_TRANSIENT_JITTER_RATIO * 0.5])
+
+        exc_reset = RuntimeError("HTTP 403: API rate limit exceeded; X-RateLimit-Remaining: 0; X-RateLimit-Reset: 1050")
+        for bad_buf in (float("inf"), float("nan"), -3.0):
+            with self.subTest(bad_buf=bad_buf):
+                info = parse_rate_limit_info(exc_reset, clock_fn=lambda: 1000.0, reset_buffer_seconds=bad_buf)
+                self.assertAlmostEqual(info["wait_seconds"], 50.0 + DEFAULT_RATE_LIMIT_RESET_BUFFER_SECONDS)
+
+        low_payload = json.dumps({"resources": {
+            "core": {"limit": 5000, "remaining": 10, "reset": 1040},
+            "graphql": {"limit": 5000, "remaining": 4000, "reset": 2000},
+        }})
+        ok_payload = json.dumps({"resources": {
+            "core": {"limit": 5000, "remaining": 4500, "reset": 2000},
+            "graphql": {"limit": 5000, "remaining": 4800, "reset": 2000},
+        }})
+        abnormal_clocks = (
+            lambda: float("inf"), lambda: float("-inf"), lambda: float("nan"),
+            lambda: (_ for _ in ()).throw(RuntimeError("clock unavailable")),
+        )
+        with mock.patch("scripts.ci.gh_transient_retry.time.time", return_value=1000.0):
+            for idx, bad_clock in enumerate(abnormal_clocks):
+                with self.subTest(clock_case=idx):
+                    info = parse_rate_limit_info(exc_reset, clock_fn=bad_clock, reset_buffer_seconds=float("inf"))
+                    self.assertTrue(math.isfinite(info["wait_seconds"]))
+                    self.assertAlmostEqual(info["wait_seconds"], 52.0)
+                    sleeps = []
+                    responses = iter([low_payload, ok_payload])
+                    res_budget = check_github_rate_limit_budget(
+                        lambda _cmd: next(responses), min_core_remaining=100, min_graphql_remaining=50,
+                        max_wait_seconds=120.0, reset_buffer_seconds=float("inf"),
+                        sleep_fn=sleeps.append, clock_fn=bad_clock,
+                    )
+                    self.assertTrue(res_budget["ok"])
+                    self.assertEqual(sleeps, [42.0])
 
 
 if __name__ == "__main__":
