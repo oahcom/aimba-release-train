@@ -34,7 +34,7 @@ def normalize_changed_path(raw_path: str) -> str:
 
 
 def sanitize_path_for_prompt(path: str) -> str:
-    """Escape newlines, carriage returns, control chars, and backticks for prompt safety."""
+    """Escape newlines, carriage returns, line/paragraph separators, control chars, and backticks."""
     out: list[str] = []
     for ch in path:
         if ch == "\r":
@@ -45,11 +45,18 @@ def sanitize_path_for_prompt(path: str) -> str:
             out.append("\\t")
         elif ch == "`":
             out.append("\\x60")
-        elif unicodedata.category(ch).startswith("C"):
-            code = ord(ch)
-            out.append(f"\\x{code:02x}" if code < 0x100 else f"\\u{code:04x}")
         else:
-            out.append(ch)
+            category = unicodedata.category(ch)
+            if category.startswith("C") or category in ("Zl", "Zp"):
+                code = ord(ch)
+                if code < 0x100:
+                    out.append(f"\\x{code:02x}")
+                elif code < 0x10000:
+                    out.append(f"\\u{code:04x}")
+                else:
+                    out.append(f"\\U{code:08x}")
+            else:
+                out.append(ch)
     return "".join(out)
 
 
