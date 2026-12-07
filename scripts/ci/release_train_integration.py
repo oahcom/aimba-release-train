@@ -152,7 +152,7 @@ def audit_integrated_commits(
                     )
                     unverified.append(record)
                     continue
-                from scripts.ci.release_train_integration_evidence import (
+                from release_train_integration_evidence import (
                     verify_replay_patch_id,
                 )
                 replay_ok, replay_reason = verify_replay_patch_id(

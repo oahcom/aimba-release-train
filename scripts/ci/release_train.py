@@ -1635,7 +1635,7 @@ def run_release_train(
                     head = str(meta.get("headRefOid") or "").strip()
                     if not head:
                         return False, "PR metadata has no headRefOid"
-                    from scripts.ci.release_train_integration_evidence import (
+                    from release_train_integration_evidence import (
                         verify_rebased_review_evidence,
                     )
                     evidence_ok, evidence_reason, _verified_via = verify_rebased_review_evidence(
