@@ -73,6 +73,40 @@ def _commit_subject(commit: Any) -> str:
     return ""
 
 
+def _unique_reverse_lookup_pr(
+    candidates: Any, commit_sha: str, integration_branch: str,
+) -> Tuple[Optional[int], str]:
+    """Resolve exactly one merged PR whose REST metadata binds it to this commit and branch."""
+    if not isinstance(candidates, Sequence) or isinstance(candidates, (str, bytes, bytearray)):
+        return None, "reverse PR lookup returned an invalid response"
+    matches: List[int] = []
+    for candidate in candidates:
+        if not isinstance(candidate, Mapping):
+            continue
+        number = candidate.get("number")
+        base = candidate.get("base")
+        merge_sha = candidate.get("merge_commit_sha")
+        if (
+            candidate.get("state") == "closed"
+            and isinstance(candidate.get("merged_at"), str)
+            and bool(candidate.get("merged_at"))
+            and isinstance(merge_sha, str)
+            and re.fullmatch(r"[0-9a-fA-F]{40}", merge_sha) is not None
+            and merge_sha == commit_sha
+            and isinstance(base, Mapping)
+            and base.get("ref") == integration_branch
+            and _is_strict_int(number)
+            and number > 0
+        ):
+            matches.append(number)
+    if len(matches) != 1:
+        return None, (
+            "reverse PR lookup was ambiguous or empty "
+            f"(strict matches={len(matches)})"
+        )
+    return matches[0], ""
+
+
 def audit_integrated_commits(
     commits: Sequence[Any],
     fetch_pr_meta: Callable[[int], Any],
@@ -80,12 +114,16 @@ def audit_integrated_commits(
     *,
     repo_dir: str | None = None,
     fetch_commit: Callable[[str], Any] | None = None,
+    fetch_prs_for_commit: Callable[[str], Any] | None = None,
+    integration_branch: str | None = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Fail-closed audit of one squash PR per integrated commit.
 
     The PR number is extracted only from the terminal GitHub squash-merge
-    suffix. Every integrated commit must independently pass PR metadata,
-    merge SHA identity, and review evidence verification.
+    suffix when it resolves to a merged PR for this commit. Otherwise, an
+    optional commit-to-PR reverse lookup must identify exactly one merged PR
+    on the audited integration branch. Every commit then passes the same PR
+    metadata, merge SHA identity, and review evidence verification.
     """
     verified: List[Dict[str, Any]] = []
     unverified: List[Dict[str, Any]] = []
@@ -94,41 +132,19 @@ def audit_integrated_commits(
         subject = _commit_subject(commit)
         numbers = extract_pr_numbers_from_commits([subject])
 
-        if not numbers:
-            unverified.append({
-                "commit": commit,
-                "pr_number": None,
-                "reason": "commit subject has no (#PR) reference",
-            })
-            continue
-
-        # One squash commit represents one PR. Any earlier (#N) references
-        # are part of the title/body and are deliberately not audited as PRs.
-        number = numbers[0]
+        # One squash commit represents one PR. A terminal (#N) is only a
+        # candidate; if it is an Issue or otherwise does not bind to this
+        # merge commit, use GitHub's authoritative reverse association.
+        number = numbers[0] if numbers else None
         record: Dict[str, Any] = {
             "commit": commit,
             "pr_number": number,
         }
 
         try:
-            meta = fetch_pr_meta(number)
-            record["pr_meta"] = meta
-
             commit_sha = (
                 str(commit.get("sha") or "")
                 if isinstance(commit, Mapping)
-                else ""
-            )
-
-            merge_obj = (
-                meta.get("mergeCommit")
-                if isinstance(meta, Mapping)
-                else None
-            )
-
-            merge_sha = (
-                str(merge_obj.get("oid") or "")
-                if isinstance(merge_obj, Mapping)
                 else ""
             )
 
@@ -136,6 +152,56 @@ def audit_integrated_commits(
                 record["reason"] = "integrated commit SHA is missing or invalid"
                 unverified.append(record)
                 continue
+
+            if fetch_prs_for_commit is None:
+                if number is None:
+                    record["reason"] = "commit subject has no (#PR) reference"
+                    unverified.append(record)
+                    continue
+                meta = fetch_pr_meta(number)
+            else:
+                meta = fetch_pr_meta(number) if number is not None else None
+                merge_obj = meta.get("mergeCommit") if isinstance(meta, Mapping) else None
+                merge_sha = str(merge_obj.get("oid") or "") if isinstance(merge_obj, Mapping) else ""
+                if (
+                    not isinstance(meta, Mapping)
+                    or not meta.get("mergedAt")
+                    or not re.fullmatch(r"[0-9a-fA-F]{40}", merge_sha)
+                    or merge_sha != commit_sha
+                ):
+                    if not integration_branch:
+                        record["reason"] = "reverse lookup requires the audited integration branch"
+                        unverified.append(record)
+                        continue
+                    candidates = fetch_prs_for_commit(commit_sha)
+                    resolved_number, lookup_reason = _unique_reverse_lookup_pr(
+                        candidates, commit_sha, integration_branch,
+                    )
+                    if resolved_number is None:
+                        record["reason"] = lookup_reason
+                        unverified.append(record)
+                        continue
+                    number = resolved_number
+                    record["pr_number"] = number
+                    meta = fetch_pr_meta(number)
+                    if not isinstance(meta, Mapping):
+                        record["reason"] = "reverse-resolved PR metadata is unavailable"
+                        unverified.append(record)
+                        continue
+                    merge_obj = meta.get("mergeCommit")
+                    merge_sha = str(merge_obj.get("oid") or "") if isinstance(merge_obj, Mapping) else ""
+                    if (
+                        not meta.get("mergedAt")
+                        or not re.fullmatch(r"[0-9a-fA-F]{40}", merge_sha)
+                        or merge_sha != commit_sha
+                    ):
+                        record["reason"] = "reverse-resolved PR metadata does not match the integrated commit"
+                        unverified.append(record)
+                        continue
+
+            merge_obj = meta.get("mergeCommit") if isinstance(meta, Mapping) else None
+            merge_sha = str(merge_obj.get("oid") or "") if isinstance(merge_obj, Mapping) else ""
+            record["pr_meta"] = meta
 
             if not re.fullmatch(r"[0-9a-fA-F]{40}", merge_sha):
                 record["reason"] = (
