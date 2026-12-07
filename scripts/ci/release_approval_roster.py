@@ -1,0 +1,289 @@
+#!/usr/bin/env python3
+"""Deterministic Stage 1 Impacted Owner Roster rendering and Fail-Closed guards.
+
+Extracted from `scripts/ci/release_approval.py` to keep both modules concise and
+well below the 1,000-line maintainability cap.
+
+Production Stage 1 invocations omit `prior_module_approvals` (and `owner_statuses`)
+by default so that `expected_prompt_sha256` remains order-independent across
+Stage 1 owners and Anti-Bias independent review isolation is preserved.
+"""
+
+from __future__ import annotations
+
+import unicodedata
+from typing import Any, Mapping, Protocol, Sequence
+
+ALLOWED_ROSTER_STATUSES = frozenset({"APPROVED", "PENDING", "REJECTED"})
+ALLOWED_APPROVAL_VERDICTS = frozenset({"APPROVE", "REJECT"})
+MAX_PATHS_PER_OWNER = 10
+
+
+class OwnerApprovalLike(Protocol):
+    owner: str
+    release_sha: str
+    verdict: str
+
+
+def normalize_changed_path(raw_path: str) -> str:
+    """Normalize a repository-relative changed file path for ownership matching."""
+    norm = raw_path.strip()
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm.lstrip("/")
+
+
+def sanitize_path_for_prompt(path: str) -> str:
+    """Escape newlines, carriage returns, control chars, and backticks for prompt safety."""
+    out: list[str] = []
+    for ch in path:
+        if ch == "\r":
+            out.append("\\r")
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\t":
+            out.append("\\t")
+        elif ch == "`":
+            out.append("\\x60")
+        elif unicodedata.category(ch).startswith("C"):
+            code = ord(ch)
+            out.append(f"\\x{code:02x}" if code < 0x100 else f"\\u{code:04x}")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def map_changed_paths_to_owners(
+    changed_paths: Sequence[str],
+    config: Mapping[str, Any],
+) -> tuple[dict[str, list[str]], str]:
+    """Deterministically map changed paths to impacted module owners (B-I) and chief owner (A)."""
+    owners_map = config["owners"]
+    chief = str(config["chief_owner"]).upper()
+    matched_by_owner: dict[str, set[str]] = {}
+
+    for raw_path in changed_paths:
+        norm = normalize_changed_path(raw_path)
+        if not norm:
+            continue
+        lower = norm.lower()
+        for owner_id, spec in owners_map.items():
+            oid = str(owner_id).upper()
+            if oid == chief:
+                continue
+            prefixes = spec.get("path_prefixes") or []
+            keywords = spec.get("bilateral_path_keywords") or []
+            if any(norm.startswith(p) for p in prefixes) or any(
+                kw.lower() in lower for kw in keywords
+            ):
+                matched_by_owner.setdefault(oid, set()).add(norm)
+
+    return {oid: sorted(matched_by_owner[oid]) for oid in sorted(matched_by_owner)}, chief
+
+
+def _resolve_effective_impacted_owners(
+    impacted_owners: Sequence[str] | None,
+    resolved_impacted: Sequence[str],
+    owners_by_upper: Mapping[str, Any],
+    chief: str,
+) -> list[str]:
+    if impacted_owners is None:
+        return list(resolved_impacted)
+    if isinstance(impacted_owners, (str, bytes)):
+        raise ValueError(
+            "impacted_owners must be a sequence of owner ID strings, not a bare str or bytes"
+        )
+    normalized: list[str] = []
+    for raw_oid in impacted_owners:
+        if not isinstance(raw_oid, str):
+            raise ValueError(
+                f"impacted_owners elements must be str, got {type(raw_oid).__name__}"
+            )
+        oid = raw_oid.strip().upper()
+        if not oid or oid == chief or oid not in owners_by_upper:
+            raise ValueError(
+                f"Invalid Stage 1 impacted owner {raw_oid!r} "
+                "(must be a configured non-chief module owner)"
+            )
+        normalized.append(oid)
+    effective_impacted = sorted(set(normalized))
+    missing_resolved = sorted(set(resolved_impacted) - set(effective_impacted))
+    if missing_resolved:
+        raise ValueError(
+            f"Explicit impacted_owners omits path-resolved owner(s): {', '.join(missing_resolved)}"
+        )
+    return effective_impacted
+
+
+def _collect_verified_statuses(
+    prior_module_approvals: Sequence[OwnerApprovalLike],
+    release_sha: str,
+) -> dict[str, str]:
+    verified_statuses: dict[str, str] = {}
+    for item in prior_module_approvals or ():
+        if item.release_sha != release_sha:
+            continue
+        if not isinstance(item.owner, str) or not item.owner.strip():
+            raise ValueError(f"Invalid prior_module_approvals owner {item.owner!r}")
+        item_oid = item.owner.strip().upper()
+        if not isinstance(item.verdict, str):
+            raise ValueError(
+                f"Invalid prior_module_approvals verdict {item.verdict!r} for Owner {item_oid} "
+                "(must be APPROVE or REJECT)"
+            )
+        verdict = item.verdict.strip().upper()
+        if verdict not in ALLOWED_APPROVAL_VERDICTS:
+            raise ValueError(
+                f"Invalid prior_module_approvals verdict {item.verdict!r} for Owner {item_oid} "
+                "(allowed: APPROVE, REJECT)"
+            )
+        mapped = "APPROVED" if verdict == "APPROVE" else "REJECTED"
+        if item_oid in verified_statuses and verified_statuses[item_oid] != mapped:
+            verified_statuses[item_oid] = "REJECTED"
+        else:
+            verified_statuses[item_oid] = mapped
+    return verified_statuses
+
+
+def _merge_owner_statuses(
+    resolved_statuses: dict[str, str],
+    verified_statuses: Mapping[str, str],
+    owner_statuses: Mapping[str, str] | None,
+    current_owner: str,
+) -> None:
+    if owner_statuses is not None:
+        for raw_oid, raw_status in owner_statuses.items():
+            if not isinstance(raw_oid, str):
+                raise ValueError(
+                    f"owner_statuses key must be a string, got {type(raw_oid).__name__}"
+                )
+            if not isinstance(raw_status, str):
+                raise ValueError(
+                    f"Invalid Stage 1 roster status {raw_status!r} for Owner {raw_oid!r} "
+                    "(must be a string)"
+                )
+            oid = raw_oid.strip().upper()
+            status = raw_status.strip().upper()
+            if status not in ALLOWED_ROSTER_STATUSES:
+                raise ValueError(
+                    f"Invalid Stage 1 roster status {raw_status!r} for Owner {oid} "
+                    "(allowed: APPROVED, PENDING, REJECTED)"
+                )
+            if oid not in resolved_statuses:
+                raise ValueError(
+                    f"owner_statuses includes non-impacted or unknown Owner {raw_oid!r}"
+                )
+            if oid == current_owner and status == "APPROVED":
+                raise ValueError(
+                    f"Current Stage 1 reviewer Owner {current_owner} cannot be pre-marked APPROVED"
+                )
+            if oid in verified_statuses:
+                if verified_statuses[oid] != status:
+                    raise ValueError(
+                        f"owner_statuses conflicts with prior_module_approvals for Owner {oid}: "
+                        f"{status!r} != {verified_statuses[oid]!r}"
+                    )
+            elif status in ("APPROVED", "REJECTED"):
+                raise ValueError(
+                    f"owner_statuses cannot mark Owner {oid} as {status} without a matching "
+                    "prior_module_approvals record for this release_sha"
+                )
+            resolved_statuses[oid] = status
+
+    # Uniform anti-self-approval guard after merging prior_module_approvals and owner_statuses.
+    if resolved_statuses.get(current_owner) == "APPROVED":
+        raise ValueError(
+            f"Current Stage 1 reviewer Owner {current_owner} cannot be pre-marked APPROVED"
+        )
+
+
+def build_stage1_roster_block(
+    owner_id: str,
+    config: Mapping[str, Any],
+    *,
+    release_sha: str,
+    changed_files: Sequence[str],
+    impacted_owners: Sequence[str] | None = None,
+    owner_statuses: Mapping[str, str] | None = None,
+    prior_module_approvals: Sequence[OwnerApprovalLike] = (),
+) -> str:
+    """Render a deterministic, read-only Stage 1 Impacted Owner Roster block.
+
+    Production Stage 1 prompts omit `prior_module_approvals` by default to keep
+    `expected_prompt_sha256` order-independent and preserve Anti-Bias isolation.
+    """
+    chief = str(config["chief_owner"]).upper()
+    current_owner = str(owner_id).strip().upper()
+    owners_by_upper = {str(k).upper(): v for k, v in config["owners"].items()}
+    all_module_owners = sorted(oid for oid in owners_by_upper if oid != chief)
+
+    matched_by_owner, _ = map_changed_paths_to_owners(changed_files, config)
+    resolved_impacted = sorted(matched_by_owner)
+    effective_impacted = _resolve_effective_impacted_owners(
+        impacted_owners, resolved_impacted, owners_by_upper, chief
+    )
+    verified_statuses = _collect_verified_statuses(prior_module_approvals, release_sha)
+    resolved_statuses: dict[str, str] = {
+        oid: verified_statuses.get(oid, "PENDING") for oid in effective_impacted
+    }
+    _merge_owner_statuses(resolved_statuses, verified_statuses, owner_statuses, current_owner)
+
+    lines = [
+        "## Stage 1 Impacted Owner Roster",
+        (
+            f"- Read-only coordination snapshot derived from `resolve_impacted_owners()` for `{release_sha}`. "
+            f"Every impacted Owner independently reviews this candidate in Stage 1 before Chief Owner {chief} "
+            "performs Stage 2 final sign-off."
+        ),
+    ]
+    if effective_impacted:
+        lines.append(
+            f"- Impacted Stage 1 Owners ({len(effective_impacted)}): "
+            + ", ".join(f"Owner {oid}" for oid in effective_impacted)
+        )
+        for oid in effective_impacted:
+            role = str(owners_by_upper[oid].get("role", ""))
+            suffix = " (current reviewer)" if oid == current_owner else ""
+            lines.append(f"  - Owner {oid} ({role}): `{resolved_statuses[oid]}`{suffix}")
+            matched_paths = [
+                sanitize_path_for_prompt(p) for p in matched_by_owner.get(oid, ())
+            ]
+            if matched_paths:
+                shown = matched_paths[:MAX_PATHS_PER_OWNER]
+                formatted = ", ".join(f"`{p}`" for p in shown)
+                if len(matched_paths) > MAX_PATHS_PER_OWNER:
+                    formatted += f", ... (+{len(matched_paths) - MAX_PATHS_PER_OWNER} more)"
+                lines.append(f"    - Matched paths ({len(matched_paths)}): {formatted}")
+            else:
+                lines.append("    - Matched paths (0): (explicitly included; no direct path match)")
+    else:
+        lines.append("- Impacted Stage 1 Owners (0): (none)")
+
+    non_impacted = [oid for oid in all_module_owners if oid not in resolved_statuses]
+    if non_impacted:
+        lines.append(
+            "- Non-Impacted Module Owners "
+            "(not matched by changed-path ownership map; no approval required for this release):"
+        )
+        for oid in non_impacted:
+            role = str(owners_by_upper[oid].get("role", ""))
+            lines.append(
+                f"  - Owner {oid} ({role}): `NOT_IMPACTED_BY_CHANGED_PATH_OWNERSHIP_MAP` "
+                "(no approval required for this release)"
+            )
+    else:
+        lines.append("- Non-Impacted Module Owners: (none)")
+
+    lines.append(
+        f"- Stage 2 Final Gate: Owner {chief} (Chief Release Owner) — `PENDING_STAGE_2` "
+        "(runs only after all impacted Stage 1 Owners independently return `APPROVE`)."
+    )
+    lines.append(
+        "- Coordination Rule: `PENDING` means that impacted Owner is queued for independent Stage 1 review "
+        "on this exact `release_sha` (not bypassed). Each Stage 1 Owner reviews ONLY the changes within "
+        "their own ownership scope and MUST NOT `REJECT` on behalf of another Owner's owned directories. "
+        "Do NOT `REJECT` merely because another impacted Owner is still `PENDING` or because a non-impacted "
+        "Owner is not participating; conversely, NEVER skip or soften a `REJECT` for any real technical, "
+        "protocol, architecture, or security defect within your scope."
+    )
+    return "\n".join(lines) + "\n\n"
