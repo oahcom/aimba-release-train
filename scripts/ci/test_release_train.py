@@ -1008,11 +1008,11 @@ class ReleaseTrainTests(unittest.TestCase):
                 state = {"cand_sha": None}
                 real_run = GitHubCLI._run
 
-                def fake_git_remote(self_gh, subargs, *, cwd=None):
+                def fake_git_remote(self_gh, subargs, **kwargs):
                     rewritten = [str(bare) if str(a).startswith("https://github.com/") else a for a in subargs]
-                    out = real_run(self_gh, ["git", *rewritten], cwd=cwd)
+                    out = real_run(self_gh, ["git", *rewritten], **kwargs)
                     if len(subargs) >= 3 and subargs[0] == "push" and "release-staging/" in subargs[-1] and not subargs[-1].startswith(":"):
-                        state["cand_sha"] = real_run(self_gh, ["git", "rev-parse", "HEAD"], cwd=cwd).strip()
+                        state["cand_sha"] = real_run(self_gh, ["git", "rev-parse", "HEAD"], cwd=kwargs.get("cwd")).strip()
                     return out
 
                 def fake_run(self_gh, args, *, input_text=None, cwd=None, env=None):
@@ -1292,9 +1292,9 @@ class ReleaseTrainTests(unittest.TestCase):
             ejected_calls: list[int] = []
             real_run = GitHubCLI._run
 
-            def fake_git_remote(self_gh, subargs, *, cwd=None):
+            def fake_git_remote(self_gh, subargs, **kwargs):
                 rewritten = [str(bare) if str(a).startswith("https://github.com/") else a for a in subargs]
-                return real_run(self_gh, ["git", *rewritten], cwd=cwd)
+                return real_run(self_gh, ["git", *rewritten], **kwargs)
 
             def fake_dispatch(eval_argv, prompt, *, require_session_id=True):
                 seen_prompts.append(prompt)
@@ -1418,9 +1418,9 @@ class ReleaseTrainTests(unittest.TestCase):
             con.commit(); con.close()
 
             real_run = GitHubCLI._run
-            def fake_git_remote(self_gh, subargs, *, cwd=None):
+            def fake_git_remote(self_gh, subargs, **kwargs):
                 rewritten = [str(bare) if str(a).startswith("https://github.com/") else a for a in subargs]
-                return real_run(self_gh, ["git", *rewritten], cwd=cwd)
+                return real_run(self_gh, ["git", *rewritten], **kwargs)
 
             def fake_dispatch(eval_argv, prompt, *, require_session_id=True, timeout_seconds=300):
                 sha_m = [ln for ln in prompt.splitlines() if ln.startswith("release_sha: ")]

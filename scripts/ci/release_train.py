@@ -34,6 +34,7 @@ except ImportError:
     from gh_transient_retry import check_github_rate_limit_budget, enrich_pr_via_rest, enrich_pr_with_rest_fallback, is_not_found_error, resolve_pr_number_by_commit_sha, run_git_clone_with_retry, run_with_transient_retry
 import release_approval as ra
 import release_train_status
+from release_train_check_runs import fetch_check_runs
 from release_train_integration import (
     audit_integrated_commits,
     diagnose_nonstandard_pr_bases,
@@ -1077,7 +1078,7 @@ class GitHubCLI:
             "lock_branch": True,
             "allow_fork_syncing": False,
         }
-        self._run(
+        self._run_with_transient_retry(
             ["gh", "api", "-X", "PUT", f"repos/{self.repo}/branches/{urllib.parse.quote(branch, safe='')}/protection", "--input", "-"],
             input_text=json.dumps(payload),
         )
@@ -1273,8 +1274,7 @@ class GitHubCLI:
         return candidates
 
     def get_check_runs(self, sha: str) -> List[Dict[str, Any]]:
-        out = self._run_with_transient_retry(["gh", "api", f"repos/{self.repo}/commits/{sha}/check-runs?per_page=100"])
-        return json.loads(out).get("check_runs", [])
+        return fetch_check_runs(self._run_with_transient_retry, self.repo, sha)
 
     def eject_pr(self, pr_number: int, reason: str) -> None:
         if self.dry_run:
