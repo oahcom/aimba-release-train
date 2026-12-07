@@ -253,16 +253,32 @@ def audit_integrated_commits(
 def diagnose_superseded_integrations(
     open_prs: Sequence[Mapping[str, Any]],
     integrated_commits: Sequence[Mapping[str, Any]],
+    *,
+    verify_superseded: Optional[
+        Callable[[Mapping[str, Any], Sequence[Mapping[str, Any]]], Tuple[bool, str, str] | Tuple[bool, str]]
+    ] = None,
+    repo_dir: Optional[str] = None,
+    target_ref: Optional[str] = None,
+    fetch_commit: Optional[Callable[[str], Any]] = None,
+    run_git: Optional[Callable[..., Any]] = None,
 ) -> Dict[str, Any]:
-    """Diagnose open PRs superseded by integrated Issues or overlapping files.
+    """Diagnose open PRs genuinely superseded by integrated commits (fail-closed).
+
+    Overlapping issue_numbers or changed_files ONLY identify overlap candidates;
+    a PR is NEVER marked ``superseded-by-integration`` unless real git net-diff /
+    commit-containment / patch-equivalence verification (or an explicit
+    ``verify_superseded`` verifier) proves its net changes are subsumed in the
+    target branch. Unverified or non-subsumed overlaps are emitted under
+    ``overlap_candidates`` with ``status="overlap-not-superseded"``.
 
     changed_files is optional for backward compatibility. When supplied, it
     must be a sequence of repository-relative file paths; paths are normalized
-    before intersection. The function performs no I/O.
+    before intersection.
     """
     report: Dict[str, Any] = {
         "status": "complete",
         "matches": [],
+        "overlap_candidates": [],
         "invalid_open_prs": [],
         "invalid_integrated_commits": [],
     }
@@ -391,16 +407,70 @@ def diagnose_superseded_integrations(
             for integration in issue_matches
             for issue in issue_set.intersection(integration["issue_numbers"])
         })
-        report["matches"].append({
-            "status": "superseded-by-integration",
-            "pr_number": pr_number,
-            "issue_numbers": covered_issues,
-            "overlapping_files": overlapping_files,
-            "integrated_commits": [
-                {"sha": integration["sha"], "pr_number": integration["pr_number"]}
-                for integration in matched_integrations
-            ],
-        })
+        integrated_refs = [
+            {"sha": integration["sha"], "pr_number": integration["pr_number"]}
+            for integration in matched_integrations
+        ]
+        is_superseded = False
+        verified_via = ""
+        verification_reason = "git net-diff verification context unavailable (fail-closed)"
+
+        if verify_superseded is not None:
+            try:
+                outcome = verify_superseded(item, matched_integrations)
+                if isinstance(outcome, tuple) and len(outcome) >= 3:
+                    is_superseded = bool(outcome[0])
+                    verified_via = str(outcome[1] or "")
+                    verification_reason = str(outcome[2] or "")
+                elif isinstance(outcome, tuple) and len(outcome) == 2:
+                    is_superseded = bool(outcome[0])
+                    verification_reason = str(outcome[1] or "")
+                    verified_via = "custom_verifier" if is_superseded else ""
+                else:
+                    is_superseded = False
+                    verification_reason = "verifier returned malformed result (fail-closed)"
+            except Exception as exc:
+                is_superseded = False
+                verified_via = ""
+                verification_reason = f"verification error (fail-closed): {exc}"
+        elif repo_dir and target_ref:
+            head_sha = str(item.get("headRefOid") or item.get("head_sha") or "").strip()
+            if not head_sha:
+                is_superseded = False
+                verification_reason = "PR headRefOid/head_sha missing for git verification (fail-closed)"
+            else:
+                try:
+                    from .release_train_superseded import verify_pr_superseded_in_git
+                except ImportError:
+                    from release_train_superseded import verify_pr_superseded_in_git
+                is_superseded, verified_via, verification_reason = verify_pr_superseded_in_git(
+                    head_sha,
+                    target_ref,
+                    repo_dir=repo_dir,
+                    integrated_shas=[integration["sha"] for integration in matched_integrations],
+                    fetch_commit=fetch_commit,
+                    run_git=run_git,
+                )
+
+        if is_superseded:
+            report["matches"].append({
+                "status": "superseded-by-integration",
+                "pr_number": pr_number,
+                "issue_numbers": covered_issues,
+                "overlapping_files": overlapping_files,
+                "integrated_commits": integrated_refs,
+                "verified_via": verified_via or "git_verified",
+                "verification_reason": verification_reason,
+            })
+        else:
+            report["overlap_candidates"].append({
+                "status": "overlap-not-superseded",
+                "pr_number": pr_number,
+                "issue_numbers": covered_issues,
+                "overlapping_files": overlapping_files,
+                "integrated_commits": integrated_refs,
+                "verification_reason": verification_reason,
+            })
 
     if report["invalid_open_prs"] or report["invalid_integrated_commits"]:
         report["status"] = "incomplete"

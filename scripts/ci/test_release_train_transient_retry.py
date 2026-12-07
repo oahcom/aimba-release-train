@@ -11,8 +11,14 @@ from unittest import mock
 
 from scripts.ci import release_train_status
 from scripts.ci.gh_transient_retry import (
+    RateLimitExhaustedError,
+    check_rate_limit_budget,
+    enrich_pr_with_rest_fallback,
     is_not_found_error,
+    is_rate_limit_error,
     is_transient_error,
+    parse_rate_limit_hints,
+    probe_github_rate_limit,
     run_git_clone_with_retry,
     run_with_transient_retry,
 )
@@ -531,6 +537,133 @@ class TestReleaseTrainStatusTransientRetry(unittest.TestCase):
         )
         self.assertEqual(details["comments"], [{"body": "c1"}, {"body": "c2"}])
         self.assertEqual(len(seen_calls), 4)
+
+
+class TestRateLimitGuard(unittest.TestCase):
+    def test_parse_rate_limit_hints_delta_http_date_and_headers(self) -> None:
+        hints = parse_rate_limit_hints(
+            "HTTP 403: You have exceeded a secondary rate limit\n"
+            "Retry-After: 42\n"
+            "X-RateLimit-Remaining: 0\n"
+            "X-RateLimit-Reset: 1796672000\n"
+            "X-RateLimit-Resource: core",
+            now_epoch=1796671900.0,
+        )
+        self.assertEqual(hints["retry_after_seconds"], 42.0)
+        self.assertEqual(hints["remaining"], 0)
+        self.assertEqual(hints["reset_epoch"], 1796672000)
+        self.assertEqual(hints["resource"], "core")
+        self.assertTrue(hints["is_secondary"])
+
+        http_date_hints = parse_rate_limit_hints(
+            "HTTP 429: Too Many Requests; Retry-After: Mon, 08 Dec 2026 00:01:00 GMT",
+            now_epoch=1796688000.0,
+        )
+        self.assertEqual(http_date_hints["retry_after_seconds"], 60.0)
+        self.assertTrue(http_date_hints["is_secondary"])
+
+        malformed = parse_rate_limit_hints("HTTP 403: rate limit; Retry-After: not-a-date")
+        self.assertIsNone(malformed["retry_after_seconds"])
+        self.assertIsNone(malformed["remaining"])
+
+    def test_run_with_transient_retry_respects_retry_after_and_recovers(self) -> None:
+        sleeps: list[float] = []
+        calls = 0
+
+        def op() -> str:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise RuntimeError("HTTP 403: secondary rate limit; Retry-After: 12")
+            return "ok"
+
+        res = run_with_transient_retry(
+            op,
+            attempts=3,
+            backoff_seconds=0.5,
+            rate_limit_max_wait_seconds=60.0,
+            sleep_fn=sleeps.append,
+            rand_fn=lambda: 0.0,
+        )
+        self.assertEqual(res, "ok")
+        self.assertEqual(calls, 2)
+        self.assertEqual(sleeps, [12.0])
+
+    def test_run_with_transient_retry_fails_fast_when_wait_exceeds_cap(self) -> None:
+        sleeps: list[float] = []
+        calls = 0
+
+        def op() -> str:
+            nonlocal calls
+            calls += 1
+            raise RuntimeError(
+                "HTTP 403: API rate limit exceeded; X-RateLimit-Remaining: 0; X-RateLimit-Reset: 1796675000"
+            )
+
+        with self.assertRaises(RateLimitExhaustedError) as ctx:
+            run_with_transient_retry(
+                op,
+                attempts=3,
+                rate_limit_max_wait_seconds=90.0,
+                sleep_fn=sleeps.append,
+                now_fn=lambda: 1796671000.0,
+            )
+        self.assertEqual(calls, 1)
+        self.assertEqual(sleeps, [])
+        self.assertEqual(ctx.exception.remaining, 0)
+        self.assertEqual(ctx.exception.reset_epoch, 1796675000)
+        self.assertFalse(is_transient_error(ctx.exception))
+        self.assertTrue(is_rate_limit_error(ctx.exception))
+
+    def test_rate_limit_exhausted_never_re_retried_by_outer_wrapper(self) -> None:
+        sleeps: list[float] = []
+        calls = 0
+
+        def inner() -> str:
+            nonlocal calls
+            calls += 1
+            raise RateLimitExhaustedError("budget exhausted", remaining=0, resource="core")
+
+        with self.assertRaises(RateLimitExhaustedError):
+            run_with_transient_retry(inner, attempts=3, sleep_fn=sleeps.append)
+        self.assertEqual(calls, 1)
+        self.assertEqual(sleeps, [])
+
+        rest_calls = 0
+        def rest_fallback() -> dict:
+            nonlocal rest_calls
+            rest_calls += 1
+            return {}
+
+        with self.assertRaises(RateLimitExhaustedError):
+            enrich_pr_with_rest_fallback(inner, rest_fallback)
+        self.assertEqual(rest_calls, 0)
+
+    def test_probe_and_check_rate_limit_budget(self) -> None:
+        def fake_run(_cmd) -> str:
+            return json.dumps({"resources": {"core": {"limit": 5000, "remaining": 20, "reset": 1050}}})
+
+        snap = probe_github_rate_limit(fake_run, resource="core")
+        self.assertEqual(snap, {"resource": "core", "remaining": 20, "reset_epoch": 1050, "limit": 5000})
+
+        sleeps: list[float] = []
+        check_rate_limit_budget(
+            fake_run,
+            min_remaining=100,
+            max_wait_seconds=90.0,
+            sleep_fn=sleeps.append,
+            now_fn=lambda: 1000.0,
+        )
+        self.assertEqual(sleeps, [51.0])
+
+        with self.assertRaises(RateLimitExhaustedError):
+            check_rate_limit_budget(
+                fake_run,
+                min_remaining=100,
+                max_wait_seconds=30.0,
+                sleep_fn=sleeps.append,
+                now_fn=lambda: 1000.0,
+            )
 
 
 if __name__ == "__main__":

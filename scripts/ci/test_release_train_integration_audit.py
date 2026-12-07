@@ -207,7 +207,7 @@ class ReleaseTrainP0Issue2858Tests(unittest.TestCase):
             unverified[0]["reason"],
         )
 
-    def test_superseded_integration_detects_overlapping_normalized_file_paths(self) -> None:
+    def test_superseded_integration_overlap_only_is_fail_closed_not_superseded(self) -> None:
         report = diagnose_superseded_integrations(
             [{
                 "number": 3101,
@@ -222,10 +222,14 @@ class ReleaseTrainP0Issue2858Tests(unittest.TestCase):
             }],
         )
         self.assertEqual(report["status"], "complete")
-        self.assertEqual(len(report["matches"]), 1)
-        self.assertEqual(report["matches"][0]["issue_numbers"], [])
-        self.assertEqual(report["matches"][0]["overlapping_files"], ["scripts/ci/release_train.py"])
-        self.assertEqual(report["matches"][0]["integrated_commits"][0]["pr_number"], 3102)
+        self.assertEqual(report["matches"], [])
+        self.assertEqual(len(report["overlap_candidates"]), 1)
+        cand = report["overlap_candidates"][0]
+        self.assertEqual(cand["status"], "overlap-not-superseded")
+        self.assertEqual(cand["issue_numbers"], [])
+        self.assertEqual(cand["overlapping_files"], ["scripts/ci/release_train.py"])
+        self.assertEqual(cand["integrated_commits"][0]["pr_number"], 3102)
+        self.assertIn("fail-closed", cand["verification_reason"])
 
     def test_superseded_integration_remains_backward_compatible_without_changed_files(self) -> None:
         report = diagnose_superseded_integrations(
@@ -233,7 +237,8 @@ class ReleaseTrainP0Issue2858Tests(unittest.TestCase):
             [{"sha": "b" * 40, "pr_number": 3202, "issue_numbers": [42]}],
         )
         self.assertEqual(report["status"], "complete")
-        self.assertEqual(report["matches"][0]["overlapping_files"], [])
+        self.assertEqual(report["matches"], [])
+        self.assertEqual(report["overlap_candidates"][0]["overlapping_files"], [])
 
     def test_superseded_integration_positive_and_negative(self) -> None:
         open_prs = [
@@ -267,10 +272,16 @@ class ReleaseTrainP0Issue2858Tests(unittest.TestCase):
         report = diagnose_superseded_integrations(
             open_prs,
             integrated_commits,
+            verify_superseded=lambda pr, _ints: (
+                (True, "zero_net_diff_merge_tree", "verified")
+                if pr["number"] == 2818
+                else (False, "", "net diff is not subsumed in target branch")
+            ),
         )
 
         self.assertEqual(report["status"], "complete")
-        self.assertEqual(len(report["matches"]), 2)
+        self.assertEqual(len(report["matches"]), 1)
+        self.assertEqual(len(report["overlap_candidates"]), 1)
 
         self.assertEqual(
             report["matches"][0]["status"],
@@ -288,13 +299,17 @@ class ReleaseTrainP0Issue2858Tests(unittest.TestCase):
             report["matches"][0]["integrated_commits"][0]["pr_number"],
             2838,
         )
+        self.assertEqual(
+            report["matches"][0]["verified_via"],
+            "zero_net_diff_merge_tree",
+        )
 
         self.assertEqual(
-            report["matches"][1]["pr_number"],
+            report["overlap_candidates"][0]["pr_number"],
             2785,
         )
         self.assertEqual(
-            report["matches"][1]["integrated_commits"][0]["pr_number"],
+            report["overlap_candidates"][0]["integrated_commits"][0]["pr_number"],
             2839,
         )
 
@@ -468,9 +483,13 @@ class ReleaseTrainDiagnosticIntegrationTests(unittest.TestCase):
 
         superseded.assert_called_once()
         nonstandard.assert_called_once()
-        self.assertEqual(reports["superseded_integrations"]["matches"][0]["pr_number"], 2901)
+        self.assertEqual(reports["superseded_integrations"]["matches"], [])
         self.assertEqual(
-            reports["superseded_integrations"]["matches"][0]["overlapping_files"],
+            reports["superseded_integrations"]["overlap_candidates"][0]["pr_number"],
+            2901,
+        )
+        self.assertEqual(
+            reports["superseded_integrations"]["overlap_candidates"][0]["overlapping_files"],
             ["scripts/ci/release_train.py"],
         )
         self.assertEqual(reports["nonstandard_pr_bases"]["diagnostics"][0]["pr_number"], 2901)
@@ -486,6 +505,126 @@ class ReleaseTrainDiagnosticIntegrationTests(unittest.TestCase):
         self.assertEqual(reports["superseded_integrations"]["status"], "incomplete")
         self.assertEqual(reports["nonstandard_pr_bases"]["status"], "incomplete")
         self.assertIn("metadata unavailable", reports["nonstandard_pr_bases"]["open_prs_error"])
+
+
+class RealGitSupersededVerificationTests(unittest.TestCase):
+    """End-to-end real-git regression tests for fail-closed superseded verification."""
+
+    def _init_repo(self, td: str) -> str:
+        import subprocess
+        def g(*args: str) -> str:
+            proc = subprocess.run(
+                ["git", *args], cwd=td, capture_output=True, text=True, check=True
+            )
+            return proc.stdout.strip()
+        g("init", "-b", "main")
+        g("config", "user.name", "Test")
+        g("config", "user.email", "test@example.com")
+        with open(f"{td}/INDEX.md", "w", encoding="utf-8") as fh:
+            fh.write("line1\nline2\nline3\nline4\nline5\n")
+        g("add", "INDEX.md")
+        g("commit", "-m", "init")
+        return g("rev-parse", "HEAD")
+
+    def test_real_git_different_edit_to_same_file_is_not_superseded(self) -> None:
+        import subprocess, tempfile
+        with tempfile.TemporaryDirectory() as td:
+            base = self._init_repo(td)
+            # Integrated commit edits line1
+            subprocess.run(["git", "checkout", "-b", "release/2026-12-08"], cwd=td, check=True, capture_output=True)
+            with open(f"{td}/INDEX.md", "w", encoding="utf-8") as fh:
+                fh.write("LINE1_INTEGRATED\nline2\nline3\nline4\nline5\n")
+            subprocess.run(["git", "commit", "-am", "integrated (#100)"], cwd=td, check=True, capture_output=True)
+            int_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=td, capture_output=True, text=True, check=True).stdout.strip()
+
+            # Open PR edits line5 of the same file
+            subprocess.run(["git", "checkout", "-b", "pr/101", base], cwd=td, check=True, capture_output=True)
+            with open(f"{td}/INDEX.md", "w", encoding="utf-8") as fh:
+                fh.write("line1\nline2\nline3\nline4\nLINE5_OPEN_PR\n")
+            subprocess.run(["git", "commit", "-am", "open pr (#101)"], cwd=td, check=True, capture_output=True)
+            pr_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=td, capture_output=True, text=True, check=True).stdout.strip()
+
+            report = diagnose_superseded_integrations(
+                [{"number": 101, "issue_numbers": [50], "changed_files": ["INDEX.md"], "headRefOid": pr_sha}],
+                [{"sha": int_sha, "pr_number": 100, "issue_numbers": [50], "changed_files": ["INDEX.md"]}],
+                repo_dir=td,
+                target_ref="release/2026-12-08",
+            )
+            self.assertEqual(report["matches"], [])
+            self.assertEqual(len(report["overlap_candidates"]), 1)
+            self.assertIn("not subsumed", report["overlap_candidates"][0]["verification_reason"])
+
+    def test_real_git_squashed_identical_change_is_superseded_via_merge_tree(self) -> None:
+        import subprocess, tempfile
+        with tempfile.TemporaryDirectory() as td:
+            base = self._init_repo(td)
+            subprocess.run(["git", "checkout", "-b", "release/2026-12-08"], cwd=td, check=True, capture_output=True)
+            with open(f"{td}/INDEX.md", "w", encoding="utf-8") as fh:
+                fh.write("LINE1_SAME\nline2\nline3\nline4\nline5\n")
+            subprocess.run(["git", "commit", "-am", "integrated (#200)"], cwd=td, check=True, capture_output=True)
+            int_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=td, capture_output=True, text=True, check=True).stdout.strip()
+
+            # Open PR has the exact same change on a separate branch
+            subprocess.run(["git", "checkout", "-b", "pr/201", base], cwd=td, check=True, capture_output=True)
+            with open(f"{td}/INDEX.md", "w", encoding="utf-8") as fh:
+                fh.write("LINE1_SAME\nline2\nline3\nline4\nline5\n")
+            subprocess.run(["git", "commit", "-am", "open pr (#201)"], cwd=td, check=True, capture_output=True)
+            pr_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=td, capture_output=True, text=True, check=True).stdout.strip()
+
+            report = diagnose_superseded_integrations(
+                [{"number": 201, "issue_numbers": [], "changed_files": ["INDEX.md"], "headRefOid": pr_sha}],
+                [{"sha": int_sha, "pr_number": 200, "issue_numbers": [], "changed_files": ["INDEX.md"]}],
+                repo_dir=td,
+                target_ref="release/2026-12-08",
+            )
+            self.assertEqual(len(report["matches"]), 1)
+            self.assertEqual(report["matches"][0]["verified_via"], "zero_net_diff_merge_tree")
+            self.assertEqual(report["overlap_candidates"], [])
+
+    def test_real_git_reverted_integration_is_not_superseded(self) -> None:
+        import subprocess, tempfile
+        with tempfile.TemporaryDirectory() as td:
+            base = self._init_repo(td)
+            subprocess.run(["git", "checkout", "-b", "release/2026-12-08"], cwd=td, check=True, capture_output=True)
+            with open(f"{td}/INDEX.md", "w", encoding="utf-8") as fh:
+                fh.write("LINE1_SAME\nline2\nline3\nline4\nline5\n")
+            subprocess.run(["git", "commit", "-am", "integrated (#300)"], cwd=td, check=True, capture_output=True)
+            int_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=td, capture_output=True, text=True, check=True).stdout.strip()
+            subprocess.run(["git", "revert", "--no-edit", int_sha], cwd=td, check=True, capture_output=True)
+
+            subprocess.run(["git", "checkout", "-b", "pr/301", base], cwd=td, check=True, capture_output=True)
+            with open(f"{td}/INDEX.md", "w", encoding="utf-8") as fh:
+                fh.write("LINE1_SAME\nline2\nline3\nline4\nline5\n")
+            subprocess.run(["git", "commit", "-am", "open pr (#301)"], cwd=td, check=True, capture_output=True)
+            pr_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=td, capture_output=True, text=True, check=True).stdout.strip()
+
+            report = diagnose_superseded_integrations(
+                [{"number": 301, "issue_numbers": [], "changed_files": ["INDEX.md"], "headRefOid": pr_sha}],
+                [{"sha": int_sha, "pr_number": 300, "issue_numbers": [], "changed_files": ["INDEX.md"]}],
+                repo_dir=td,
+                target_ref="release/2026-12-08",
+            )
+            self.assertEqual(report["matches"], [])
+            self.assertEqual(len(report["overlap_candidates"]), 1)
+
+    def test_real_git_ancestor_commit_is_superseded(self) -> None:
+        import subprocess, tempfile
+        with tempfile.TemporaryDirectory() as td:
+            self._init_repo(td)
+            subprocess.run(["git", "checkout", "-b", "release/2026-12-08"], cwd=td, check=True, capture_output=True)
+            with open(f"{td}/INDEX.md", "w", encoding="utf-8") as fh:
+                fh.write("LINE1_ANC\nline2\nline3\nline4\nline5\n")
+            subprocess.run(["git", "commit", "-am", "integrated (#400)"], cwd=td, check=True, capture_output=True)
+            int_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=td, capture_output=True, text=True, check=True).stdout.strip()
+
+            report = diagnose_superseded_integrations(
+                [{"number": 401, "issue_numbers": [], "changed_files": ["INDEX.md"], "headRefOid": int_sha}],
+                [{"sha": int_sha, "pr_number": 400, "issue_numbers": [], "changed_files": ["INDEX.md"]}],
+                repo_dir=td,
+                target_ref="release/2026-12-08",
+            )
+            self.assertEqual(len(report["matches"]), 1)
+            self.assertEqual(report["matches"][0]["verified_via"], "commit_ancestor")
 
 
 if __name__ == "__main__":
