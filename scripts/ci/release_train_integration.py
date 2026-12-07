@@ -60,6 +60,15 @@ def extract_pr_numbers_from_commits(subjects: Sequence[str]) -> List[int]:
     return numbers
 
 
+def audit_failure_label(record: Mapping[str, Any]) -> str:
+    """Render one unverified audit record with its commit and PR identity."""
+    commit = record.get("commit")
+    sha = str(commit.get("sha") or "") if isinstance(commit, Mapping) else ""
+    number = record.get("pr_number")
+    pr = f"#{number}" if _is_strict_int(number) and number > 0 else "(-)"
+    return f"{sha[:9] or '(no-sha)'} {pr}: {record.get('reason')}"
+
+
 def _commit_subject(commit: Any) -> str:
     if isinstance(commit, str):
         return commit.splitlines()[0] if commit else ""
@@ -97,27 +106,31 @@ def _integration_contract_violation(
 ) -> Optional[str]:
     """Return the first violated provenance condition, else ``None``.
 
-    The identical four conditions bind both the terminal-suffix path and the
+    The same four conditions gate both the terminal-suffix path and the
     commit-to-PR reverse-lookup path:
       1. the PR is merged (``state`` is ``closed`` or ``MERGED``, with a
          merge timestamp);
       2. the PR base is the audited integration branch;
-      3. the PR publishes a well-formed squash merge commit SHA;
-      4. that SHA is the integrated commit (a rebased equivalent is admitted
-         only when a local repository is available to replay it by patch id).
+      3. the PR publishes a well-formed squash merge commit SHA (a
+         rebase-merged PR carries none and therefore never matches);
+      4. that SHA is the integrated commit. Only the suffix path may admit a
+         rebased equivalent, and only when a local repository is available to
+         replay it by patch id; a REST association carries no rebase semantics,
+         so reverse lookup always requires the exact SHA.
     """
     if not isinstance(meta, Mapping):
         return "PR metadata is unavailable"
     if meta.get("state") not in ("closed", "MERGED"):
-        return "PR state %r is not merged" % (meta.get("state"),)
+        return f"PR state {meta.get('state')!r} is not merged"
     merged_at = meta.get("mergedAt")
     if not isinstance(merged_at, str) or not merged_at:
         return "PR metadata has no merge timestamp"
     if not integration_branch:
         return "the audited integration branch is required for PR provenance"
     if meta.get("baseRefName") != integration_branch:
-        return "PR base %r is not the audited integration branch %r" % (
-            meta.get("baseRefName"), integration_branch,
+        return (
+            f"PR base {meta.get('baseRefName')!r} is not "
+            f"the audited integration branch {integration_branch!r}"
         )
     merge_obj = meta.get("mergeCommit")
     merge_sha = str(merge_obj.get("oid") or "") if isinstance(merge_obj, Mapping) else ""
@@ -154,6 +167,11 @@ def _reverse_lookup_pr_meta(
             f"(strict matches={len(matches)})"
         )
     meta = fetch_pr_meta(matches[0])
+    if not isinstance(meta, Mapping) or meta.get("number") != matches[0]:
+        return None, None, (
+            "reverse-resolved PR metadata is unavailable or "
+            "does not carry the associated PR number"
+        )
     violation = _integration_contract_violation(meta, commit_sha, integration_branch)
     if violation is not None:
         return None, None, f"reverse-resolved PR metadata rejected: {violation}"
@@ -201,7 +219,7 @@ def audit_integrated_commits(
                 else ""
             )
 
-            if not re.fullmatch(r"[0-9a-fA-F]{40}", commit_sha):
+            if _HEX40_RE.fullmatch(commit_sha) is None:
                 record["reason"] = "integrated commit SHA is missing or invalid"
                 unverified.append(record)
                 continue
@@ -225,30 +243,18 @@ def audit_integrated_commits(
                     str(integration_branch or ""), fetch_pr_meta,
                 )
                 if number is None:
-                    record["reason"] = lookup_reason
+                    record["reason"] = f"{violation}; reverse lookup: {lookup_reason}"
                     unverified.append(record)
                     continue
                 record["pr_number"] = number
 
-            merge_obj = meta.get("mergeCommit") if isinstance(meta, Mapping) else None
-            merge_sha = str(merge_obj.get("oid") or "") if isinstance(merge_obj, Mapping) else ""
+            merge_obj = meta.get("mergeCommit")
+            merge_sha = str(merge_obj.get("oid") or "")
             record["pr_meta"] = meta
 
-            if not re.fullmatch(r"[0-9a-fA-F]{40}", merge_sha):
-                record["reason"] = (
-                    "PR metadata is missing or has an invalid squash merge commit SHA"
-                )
-                unverified.append(record)
-                continue
-
+            # A differing SHA is only reachable with a local repository: the
+            # contract keeps equality otherwise, so this is the rebase path.
             if merge_sha != commit_sha:
-                if not repo_dir:
-                    record["reason"] = (
-                        "integrated commit SHA does not match "
-                        "the PR squash merge commit"
-                    )
-                    unverified.append(record)
-                    continue
                 from release_train_integration_evidence import (
                     verify_replay_patch_id,
                 )

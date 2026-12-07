@@ -9,6 +9,7 @@ from unittest import mock
 
 from scripts.ci import release_train as rt
 from scripts.ci.release_train_integration import (
+    audit_failure_label,
     audit_integrated_commits,
     diagnose_nonstandard_pr_bases,
     diagnose_superseded_integrations,
@@ -593,7 +594,6 @@ class ReleaseTrainDiagnosticIntegrationTests(unittest.TestCase):
         self.assertIn("metadata unavailable", reports["nonstandard_pr_bases"]["open_prs_error"])
 
 
-
 class IntegrationProvenanceContractTests(unittest.TestCase):
     """Issue #2961: the suffix path and the reverse path share one contract.
 
@@ -721,6 +721,36 @@ class IntegrationProvenanceContractTests(unittest.TestCase):
         self.assertEqual(rejected, [])
         self.assertEqual([item["pr_number"] for item in verified], [2961])
 
+    def test_reverse_lookup_rejects_metadata_for_a_different_pr(self) -> None:
+        sha = "9" * 40
+        commit = {"sha": sha, "subject": "issue reference without PR suffix"}
+
+        verified, rejected = audit_integrated_commits(
+            [commit], lambda _number: self._meta(9999, sha),
+            lambda _meta: (True, "valid evidence"),
+            fetch_prs_for_commit=lambda _sha: [self._rest(2961, sha)],
+            integration_branch=self.branch,
+        )
+
+        self.assertEqual(verified, [])
+        self.assertIn(
+            "does not carry the associated PR number", rejected[0]["reason"],
+        )
+
+    def test_failure_label_carries_commit_and_pr_context(self) -> None:
+        self.assertEqual(
+            audit_failure_label({
+                "commit": {"sha": "a" * 40}, "pr_number": None, "reason": "boom",
+            }),
+            "aaaaaaaaa (-): boom",
+        )
+        self.assertEqual(
+            audit_failure_label({
+                "commit": {"sha": "b" * 40}, "pr_number": 2961, "reason": "boom",
+            }),
+            "bbbbbbbbb #2961: boom",
+        )
+
     def test_missing_integration_branch_is_a_contract_error(self) -> None:
         with self.assertRaises(TypeError):
             audit_integrated_commits(
@@ -728,6 +758,7 @@ class IntegrationProvenanceContractTests(unittest.TestCase):
                 lambda _number: self._meta(2908, "8" * 40),
                 lambda _meta: True,
             )
+
 
 if __name__ == "__main__":
     unittest.main()

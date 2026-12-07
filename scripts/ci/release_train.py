@@ -31,6 +31,7 @@ from gh_transient_retry import is_not_found_error, run_git_clone_with_retry, run
 import release_approval as ra
 import release_train_status
 from release_train_integration import (
+    audit_failure_label,
     audit_integrated_commits,
     diagnose_nonstandard_pr_bases,
     diagnose_superseded_integrations,
@@ -1686,7 +1687,7 @@ def run_release_train(
                 _emit_integration_diagnostics(gh, verified_integrated, today_branch)
                 if unverified_integrated:
                     details = "; ".join(
-                        f"#{item.get('pr_number')}: {item.get('reason')}" for item in unverified_integrated
+                        audit_failure_label(item) for item in unverified_integrated
                     )
                     raise RuntimeError(f"Fail-Closed integration-branch evidence audit failed: {details}")
 
