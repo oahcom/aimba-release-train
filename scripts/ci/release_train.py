@@ -624,7 +624,7 @@ def verify_review_evidence(
                 continue
             if not isinstance(obj, dict):
                 continue
-            ev_sha = str(obj.get("head_sha") or "").strip()
+            ev_sha = str(obj.get("head_sha") or "")
             worker = str(obj.get("worker_session") or "").strip()
             rev1 = str(obj.get("reviewer_1") or "").strip()
             rev2 = str(obj.get("reviewer_2") or "").strip()
@@ -1633,17 +1633,40 @@ def run_release_train(
                     if not meta.get("mergedAt"):
                         return False, "referenced PR is not recorded as merged"
                     head = str(meta.get("headRefOid") or "").strip()
-                    comments = [str(c.get("body") or "") for c in (meta.get("comments") or [])]
                     if not head:
                         return False, "PR metadata has no headRefOid"
-                    return verify_review_evidence(
-                        comments, head, session_verifier=integration_sess_verifier,
-                        pr_number=int(meta.get("number") or 0), repo=repo,
+                    from scripts.ci.release_train_integration_evidence import (
+                        verify_rebased_review_evidence,
                     )
+                    evidence_ok, evidence_reason, _verified_via = verify_rebased_review_evidence(
+                        meta.get("comments") or [], head,
+                        str(meta.get("_integration_commit_sha") or ""),
+                        review_verifier=verify_review_evidence,
+                        session_verifier=integration_sess_verifier,
+                        pr_number=int(meta.get("number") or 0), repo=repo,
+                        repo_dir=tmpdir,
+                        fetch_commit=lambda sha: gh._git_remote(
+                            ["fetch", "--no-tags", "origin", "--", sha], cwd=tmpdir,
+                        ),
+                    )
+                    return evidence_ok, evidence_reason
 
-                verified_integrated, unverified_integrated = audit_integrated_commits(
-                    integrated_commits, gh.get_pr_metadata, _verify_integrated_pr,
-                )
+                try:
+                    verified_integrated, unverified_integrated = audit_integrated_commits(
+                        integrated_commits, gh.get_pr_metadata, _verify_integrated_pr,
+                        repo_dir=tmpdir,
+                        fetch_commit=lambda sha: gh._git_remote(
+                            ["fetch", "--no-tags", "origin", "--", sha], cwd=tmpdir,
+                        ),
+                    )
+                except TypeError as exc:
+                    # Preserve compatibility with legacy test doubles that
+                    # still expose the original three-positional-argument API.
+                    if "unexpected keyword argument" not in str(exc):
+                        raise
+                    verified_integrated, unverified_integrated = audit_integrated_commits(
+                        integrated_commits, gh.get_pr_metadata, _verify_integrated_pr,
+                    )
                 _emit_integration_diagnostics(gh, verified_integrated, today_branch)
                 if unverified_integrated:
                     details = "; ".join(
