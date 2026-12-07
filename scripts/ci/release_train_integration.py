@@ -116,15 +116,37 @@ def audit_integrated_commits(
         }
 
         try:
-            number = subject_number
+            number: Optional[int] = None
+            resolved_number: Any = None
 
-            if (
-                resolve_commit_pr is not None
-                and re.fullmatch(r"[0-9a-fA-F]{40}", commit_sha)
-            ):
+            if resolve_commit_pr is not None:
+                if not re.fullmatch(r"[0-9a-fA-F]{40}", commit_sha):
+                    record["reason"] = (
+                        "integrated commit SHA is missing or invalid"
+                    )
+                    unverified.append(record)
+                    continue
+
                 resolved_number = resolve_commit_pr(commit_sha)
 
-                if (
+                if resolved_number is None:
+                    if not repo_dir:
+                        record["reason"] = (
+                            "commit has no resolvable merged PR: "
+                            "REST commit-pulls lookup returned no unique PR"
+                        )
+                        unverified.append(record)
+                        continue
+                    if subject_number is None:
+                        record["reason"] = (
+                            "REST commit-pulls lookup returned no PR and "
+                            "commit subject has no (#PR) reference"
+                        )
+                        unverified.append(record)
+                        continue
+                    number = subject_number
+                    record["resolved_via"] = "subject_replay_candidate"
+                elif (
                     isinstance(resolved_number, int)
                     and not isinstance(resolved_number, bool)
                     and resolved_number > 0
@@ -133,23 +155,19 @@ def audit_integrated_commits(
 
                     if number != subject_number:
                         record["resolved_via"] = "commit_pulls_rest"
-
-            if (
-                not isinstance(number, int)
-                or isinstance(number, bool)
-                or number <= 0
-            ):
-                record["reason"] = (
-                    "commit subject has no (#PR) reference"
-                    if resolve_commit_pr is None
-                    else (
-                        "commit has no resolvable merged PR: "
-                        "REST commit-pulls lookup returned no unique PR "
-                        "and commit subject has no (#PR) reference"
+                else:
+                    record["reason"] = (
+                        "commit PR resolver returned invalid PR number: "
+                        f"{resolved_number!r}"
                     )
-                )
-                unverified.append(record)
-                continue
+                    unverified.append(record)
+                    continue
+            else:
+                if subject_number is None:
+                    record["reason"] = "commit subject has no (#PR) reference"
+                    unverified.append(record)
+                    continue
+                number = subject_number
 
             record["pr_number"] = number
 
@@ -189,7 +207,19 @@ def audit_integrated_commits(
                 unverified.append(record)
                 continue
 
-            if merge_sha != commit_sha:
+            if (
+                resolve_commit_pr is not None
+                and resolved_number is None
+                and merge_sha.lower() == commit_sha.lower()
+            ):
+                record["reason"] = (
+                    "REST commit-pulls lookup returned no PR for an "
+                    "un-replayed commit"
+                )
+                unverified.append(record)
+                continue
+
+            if merge_sha.lower() != commit_sha.lower():
                 if not repo_dir:
                     record["reason"] = (
                         "integrated commit SHA does not match "

@@ -993,11 +993,17 @@ class GitHubCLI:
             pr_number,
         )
 
-    def resolve_merged_pr_for_commit(self, commit_sha: str) -> Optional[int]:
+    def resolve_merged_pr_for_commit(
+        self,
+        commit_sha: str,
+        *,
+        integration_branch: Optional[str] = None,
+    ) -> Optional[int]:
         return resolve_merged_pr_for_commit_rest(
             self._run_with_transient_retry,
             self.repo,
             commit_sha,
+            integration_branch=integration_branch,
         )
 
     def list_open_prs_for_diagnostics(self) -> List[Dict[str, Any]]:
@@ -1669,7 +1675,9 @@ def run_release_train(
                         fetch_commit=lambda sha: gh._git_remote(
                             ["fetch", "--no-tags", "origin", "--", sha], cwd=tmpdir,
                         ),
-                        resolve_commit_pr=gh.resolve_merged_pr_for_commit,
+                        resolve_commit_pr=lambda sha: gh.resolve_merged_pr_for_commit(
+                            sha, integration_branch=today_branch,
+                        ),
                     )
                 except TypeError as exc:
                     # Preserve compatibility with legacy test doubles that

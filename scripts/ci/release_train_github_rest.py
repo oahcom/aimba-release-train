@@ -11,13 +11,45 @@ class PullRequestNotFoundError(RuntimeError):
     """The requested number does not identify an accessible pull request."""
 
 
-def _decode_json(raw: str, context: str) -> Any:
-    if not isinstance(raw, str):
-        raise RuntimeError(f"{context}: API response must be text")
-    try:
-        return json.loads(raw)
-    except (json.JSONDecodeError, TypeError) as exc:
-        raise RuntimeError(f"{context}: malformed JSON: {exc}") from exc
+_REPO_RE = re.compile(
+    r"[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*"
+)
+_SHA_RE = re.compile(r"[0-9a-fA-F]{40}")
+
+
+def _validate_repo(repo: str) -> str:
+    """Validate a GitHub owner/name pair before using it in an API path."""
+    if not isinstance(repo, str) or _REPO_RE.fullmatch(repo) is None:
+        raise ValueError("repo must be a valid owner/name")
+    owner, name = repo.split("/", 1)
+    if ".." in owner or ".." in name:
+        raise ValueError("repo path segments must not contain '..'")
+    return repo
+
+
+def _is_pr_metadata_endpoint(endpoint: str) -> bool:
+    """True only for GET repos/{owner}/{repo}/pulls/{number}."""
+    return re.fullmatch(
+        r"repos/[^/]+/[^/]+/pulls/[1-9][0-9]*", endpoint
+    ) is not None
+
+
+def _explicit_http_statuses(message: str) -> List[int]:
+    statuses = [
+        int(value)
+        for value in re.findall(
+            r"\bHTTP\s+([1-5][0-9]{2})\b", message, re.IGNORECASE
+        )
+    ]
+    statuses.extend(
+        int(value)
+        for value in re.findall(
+            r'"status"\s*:\s*"?([1-5][0-9]{2})"?',
+            message,
+            re.IGNORECASE,
+        )
+    )
+    return statuses
 
 
 def _run_json(
@@ -35,17 +67,26 @@ def _run_json(
         raw = run_gh_api(args)
     except RuntimeError as exc:
         message = str(exc)
+        statuses = _explicit_http_statuses(message)
+        is_explicit_404 = (
+            bool(statuses)
+            and 404 in statuses
+            and all(status == 404 for status in statuses)
+        )
         if (
             not paginate
-            and (
-                re.search(r"\b404\b", message)
-                or "not found" in message.lower()
-            )
+            and _is_pr_metadata_endpoint(endpoint)
+            and is_explicit_404
         ):
             raise PullRequestNotFoundError(message) from exc
         raise
 
-    return _decode_json(raw, endpoint)
+    if not isinstance(raw, str):
+        raise RuntimeError(f"{endpoint}: API response must be text")
+    try:
+        return json.loads(raw)
+    except (json.JSONDecodeError, TypeError) as exc:
+        raise RuntimeError(f"{endpoint}: malformed JSON: {exc}") from exc
 
 
 def _require_dict(value: Any, context: str) -> Dict[str, Any]:
@@ -77,9 +118,7 @@ def _flatten_list_pages(payload: Any, context: str) -> List[Any]:
     result: List[Any] = []
     for index, page in enumerate(pages):
         if not isinstance(page, list):
-            raise RuntimeError(
-                f"{context}: page {index} must be a JSON array"
-            )
+            raise RuntimeError(f"{context}: page {index} must be a JSON array")
         result.extend(page)
     return result
 
@@ -105,9 +144,7 @@ def _parse_comments(payload: Any) -> List[Dict[str, str]]:
 
 def _parse_files(payload: Any) -> List[Dict[str, str]]:
     result = []
-    for index, item in enumerate(
-        _flatten_list_pages(payload, "PR files")
-    ):
+    for index, item in enumerate(_flatten_list_pages(payload, "PR files")):
         item = _require_dict(item, f"PR files[{index}]")
         result.append({
             "path": _require_string(
@@ -121,31 +158,42 @@ def _parse_check_runs(payload: Any) -> List[Dict[str, Any]]:
     pages = _require_list(payload, "check-runs pages")
     result: List[Dict[str, Any]] = []
 
-    # gh api --paginate --slurp returns a list of OBJECT pages here,
-    # unlike comments/files, which return a list of ARRAY pages.
+    # gh api --paginate --slurp returns a list of OBJECT pages for check-runs.
     for page_index, page in enumerate(pages):
         page = _require_dict(page, f"check-runs page {page_index}")
         runs = _require_list(
             page.get("check_runs"),
             f"check-runs page {page_index}.check_runs",
         )
-
         for run_index, item in enumerate(runs):
             item = _require_dict(
                 item, f"check-runs[{page_index}][{run_index}]"
             )
             result.append({
-                "name": _require_string(
-                    item.get("name"), "check-run.name"
-                ),
+                "name": _require_string(item.get("name"), "check-run.name"),
                 "conclusion": _require_optional_string(
                     item.get("conclusion"), "check-run.conclusion"
                 ),
-                "status": _require_string(
-                    item.get("status"), "check-run.status"
-                ),
+                "status": _require_string(item.get("status"), "check-run.status"),
             })
+    return result
 
+
+def _parse_commit_statuses(payload: Any) -> List[Dict[str, str]]:
+    payload = _require_dict(payload, "commit statuses")
+    statuses = _require_list(payload.get("statuses"), "commit statuses.statuses")
+
+    result = []
+    for index, item in enumerate(statuses):
+        item = _require_dict(item, f"commit statuses[{index}]")
+        result.append({
+            "context": _require_string(
+                item.get("context"), f"commit statuses[{index}].context"
+            ),
+            "state": _require_string(
+                item.get("state"), f"commit statuses[{index}].state"
+            ),
+        })
     return result
 
 
@@ -166,13 +214,11 @@ def _parse_closing_issues(body: Any) -> List[Dict[str, int]]:
     if body is None:
         body = ""
     body = _require_string(body, "PR body")
-
     pattern = re.compile(
         r"\b(?:close[sd]?|fix(?:es|ed)?|resolve[sd]?)"
         r"\s+#([1-9][0-9]*)\b",
         re.IGNORECASE,
     )
-
     numbers = []
     seen = set()
     for match in pattern.finditer(body):
@@ -189,13 +235,7 @@ def fetch_pr_metadata_rest(
     pr_number: int,
 ) -> Dict[str, Any]:
     """Fetch and normalize PR metadata exclusively through GitHub REST."""
-
-    if (
-        not isinstance(repo, str)
-        or not repo.strip()
-        or "/" not in repo
-    ):
-        raise ValueError("repo must be owner/name")
+    _validate_repo(repo)
 
     if (
         not isinstance(pr_number, int)
@@ -205,11 +245,7 @@ def fetch_pr_metadata_rest(
         raise ValueError("pr_number must be a positive integer")
 
     prefix = f"repos/{repo}/pulls/{pr_number}"
-
-    pr = _require_dict(
-        _run_json(run_gh_api, prefix),
-        "PR metadata",
-    )
+    pr = _require_dict(_run_json(run_gh_api, prefix), "PR metadata")
 
     number = pr.get("number")
     if (
@@ -220,9 +256,7 @@ def fetch_pr_metadata_rest(
         raise RuntimeError("PR metadata has an invalid number")
 
     title = _require_string(pr.get("title"), "PR title")
-    created_at = _require_string(
-        pr.get("created_at"), "PR created_at"
-    )
+    created_at = _require_string(pr.get("created_at"), "PR created_at")
     draft = pr.get("draft")
     if not isinstance(draft, bool):
         raise RuntimeError("PR draft must be boolean")
@@ -237,37 +271,33 @@ def fetch_pr_metadata_rest(
     body = pr.get("body")
 
     head = _require_dict(pr.get("head"), "PR head")
-    head_sha = _require_string(
-        head.get("sha"), "PR head.sha"
-    )
+    head_sha = _require_string(head.get("sha"), "PR head.sha")
+    if _SHA_RE.fullmatch(head_sha) is None:
+        raise RuntimeError("PR head.sha must be 40 hexadecimal characters")
 
     base = _require_dict(pr.get("base"), "PR base")
-    base_name = _require_string(
-        base.get("ref"), "PR base.ref"
-    )
+    base_name = _require_string(base.get("ref"), "PR base.ref")
 
     labels = _parse_labels(pr.get("labels"))
-    comments = _parse_comments(
-        _run_json(
-            run_gh_api,
-            f"repos/{repo}/issues/{pr_number}/comments?per_page=100",
-            paginate=True,
-        )
-    )
-    files = _parse_files(
-        _run_json(
-            run_gh_api,
-            f"repos/{repo}/pulls/{pr_number}/files?per_page=100",
-            paginate=True,
-        )
-    )
-    checks = _parse_check_runs(
-        _run_json(
-            run_gh_api,
-            f"repos/{repo}/commits/{head_sha}/check-runs?per_page=100",
-            paginate=True,
-        )
-    )
+    comments = _parse_comments(_run_json(
+        run_gh_api,
+        f"repos/{repo}/issues/{pr_number}/comments?per_page=100",
+        paginate=True,
+    ))
+    files = _parse_files(_run_json(
+        run_gh_api,
+        f"repos/{repo}/pulls/{pr_number}/files?per_page=100",
+        paginate=True,
+    ))
+    checks = _parse_check_runs(_run_json(
+        run_gh_api,
+        f"repos/{repo}/commits/{head_sha}/check-runs?per_page=100",
+        paginate=True,
+    ))
+    legacy_statuses = _parse_commit_statuses(_run_json(
+        run_gh_api,
+        f"repos/{repo}/commits/{head_sha}/status",
+    ))
 
     return {
         "number": number,
@@ -276,7 +306,7 @@ def fetch_pr_metadata_rest(
         "createdAt": created_at,
         "isDraft": draft,
         "labels": labels,
-        "statusCheckRollup": checks,
+        "statusCheckRollup": checks + legacy_statuses,
         "comments": comments,
         "baseRefName": base_name,
         "state": "MERGED" if merged_at else state.upper(),
@@ -291,28 +321,29 @@ def resolve_merged_pr_for_commit_rest(
     run_gh_api: Callable[[Sequence[str]], str],
     repo: str,
     commit_sha: str,
+    *,
+    integration_branch: Optional[str] = None,
 ) -> Optional[int]:
-    """Resolve exactly one merged PR whose merge commit is this commit."""
+    """Resolve one strictly validated merged PR for an integration commit."""
+    _validate_repo(repo)
 
     if (
         not isinstance(commit_sha, str)
-        or re.fullmatch(r"[0-9a-fA-F]{40}", commit_sha) is None
+        or _SHA_RE.fullmatch(commit_sha) is None
     ):
         raise ValueError("commit_sha must be exactly 40 hexadecimal characters")
 
-    if (
-        not isinstance(repo, str)
-        or not repo.strip()
-        or "/" not in repo
+    if integration_branch is not None and (
+        not isinstance(integration_branch, str)
+        or not integration_branch.strip()
     ):
-        raise ValueError("repo must be owner/name")
+        raise ValueError("integration_branch must be a non-empty string")
 
     payload = _run_json(
         run_gh_api,
         f"repos/{repo}/commits/{commit_sha}/pulls?per_page=100",
         paginate=True,
     )
-
     prs = _flatten_list_pages(payload, "commit-associated PRs")
     matches = []
 
@@ -322,23 +353,63 @@ def resolve_merged_pr_for_commit_rest(
                 f"commit-associated PR[{index}] must be an object"
             )
 
-        merged_at = item.get("merged_at")
         number = item.get("number")
-        merge_sha = item.get("merge_commit_sha")
-
-        if not merged_at:
-            continue
-
         if (
             not isinstance(number, int)
             or isinstance(number, bool)
             or number <= 0
         ):
-            continue
+            raise RuntimeError(
+                f"commit-associated PR[{index}].number must be a positive integer"
+            )
+
+        state = item.get("state")
+        if not isinstance(state, str):
+            raise RuntimeError(
+                f"commit-associated PR[{index}].state must be a string"
+            )
+
+        merged_at = item.get("merged_at")
+        if merged_at is not None and not isinstance(merged_at, str):
+            raise RuntimeError(
+                f"commit-associated PR[{index}].merged_at must be a string or null"
+            )
+
+        merge_sha = item.get("merge_commit_sha")
+        if merge_sha is not None and not isinstance(merge_sha, str):
+            raise RuntimeError(
+                f"commit-associated PR[{index}].merge_commit_sha must be a string or null"
+            )
+
+        if isinstance(merged_at, str) and merged_at.strip():
+            if (
+                not isinstance(merge_sha, str)
+                or _SHA_RE.fullmatch(merge_sha.strip()) is None
+            ):
+                raise RuntimeError(
+                    f"commit-associated PR[{index}].merge_commit_sha "
+                    "must be a valid 40-character SHA for a merged PR"
+                )
+
+            base = item.get("base")
+            if not isinstance(base, dict) or not isinstance(base.get("ref"), str):
+                raise RuntimeError(
+                    f"commit-associated PR[{index}].base.ref must be a string "
+                    "for a merged PR"
+                )
+        else:
+            base = item.get("base")
 
         if (
-            isinstance(merge_sha, str)
+            state.lower() == "closed"
+            and isinstance(merged_at, str)
+            and bool(merged_at.strip())
+            and isinstance(merge_sha, str)
             and merge_sha.strip().lower() == commit_sha.lower()
+            and (
+                integration_branch is None
+                or base["ref"] == integration_branch
+            )
         ):
             matches.append(number)
 
@@ -348,5 +419,4 @@ def resolve_merged_pr_for_commit_rest(
             "Ambiguous merged PR provenance for commit "
             f"{commit_sha}: {unique_matches}"
         )
-
     return unique_matches[0] if unique_matches else None
