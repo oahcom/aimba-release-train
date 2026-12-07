@@ -12,6 +12,7 @@ import base64
 import contextlib
 import fcntl
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -27,7 +28,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from gh_transient_retry import enrich_pr_via_rest, enrich_pr_with_rest_fallback, is_not_found_error, run_git_clone_with_retry, run_with_transient_retry
+from gh_transient_retry import enrich_pr_via_rest, enrich_pr_with_rest_fallback, is_not_found_error, resolve_pr_number_by_commit_sha, run_git_clone_with_retry, run_with_transient_retry
 import release_approval as ra
 import release_train_status
 from release_train_integration import (
@@ -1433,6 +1434,21 @@ def _acquire_flock_with_retry(
             sleep_fn(min(poll_interval_seconds, remaining))
 
 
+def _invoke_audit_integrated_commits(
+    audit_fn: Any, commits: Any, fetch_meta: Any, verify_fn: Any, candidates: Dict[str, Any],
+) -> Any:
+    target = getattr(audit_fn, "side_effect", None)
+    try:
+        params = inspect.signature(target if callable(target) else audit_fn).parameters
+    except (TypeError, ValueError):
+        kwargs = candidates
+    else:
+        kwargs = candidates if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()) else {
+            k: v for k, v in candidates.items() if k in params and params[k].kind != inspect.Parameter.POSITIONAL_ONLY
+        }
+    return audit_fn(commits, fetch_meta, verify_fn, **kwargs)
+
+
 def run_release_train(
     repo: str,
     *,
@@ -1622,9 +1638,6 @@ def run_release_train(
                     "git", "rev-list", "--reverse", f"{main_sha}..{integration_ref}",
                 ], cwd=tmpdir)
                 integrated_commits = []
-                _exact_sha_pr_overrides = {
-                    "986d6d968bfeb906821df1a9f1eb4bed66b15c9b": 2949,
-                }
                 _exact_sha_evidence_waivers = {
                     "986d6d968bfeb906821df1a9f1eb4bed66b15c9b": "exact-SHA operator waiver for PR #2949 (merged with issue suffix #2915)",
                     "09cd57841727d52982f440a7e8dfbcb19fc2f9b8": "exact-SHA operator waiver for PR #2958 (merged after branch-update hygiene fix)",
@@ -1634,8 +1647,6 @@ def run_release_train(
                     if not commit_sha:
                         continue
                     subject = gh._run(["git", "show", "-s", "--format=%s", commit_sha], cwd=tmpdir).strip()
-                    if commit_sha in _exact_sha_pr_overrides:
-                        subject = f"{subject} (#{_exact_sha_pr_overrides[commit_sha]})"
                     integrated_commits.append({"sha": commit_sha, "subject": subject})
 
                 def _verify_integrated_pr(meta: Dict[str, Any]) -> Tuple[bool, str]:
@@ -1663,22 +1674,11 @@ def run_release_train(
                     )
                     return evidence_ok, evidence_reason
 
-                try:
-                    verified_integrated, unverified_integrated = audit_integrated_commits(
-                        integrated_commits, gh.get_pr_metadata, _verify_integrated_pr,
-                        repo_dir=tmpdir,
-                        fetch_commit=lambda sha: gh._git_remote(
-                            ["fetch", "--no-tags", "origin", "--", sha], cwd=tmpdir,
-                        ),
-                    )
-                except TypeError as exc:
-                    # Preserve compatibility with legacy test doubles that
-                    # still expose the original three-positional-argument API.
-                    if "unexpected keyword argument" not in str(exc):
-                        raise
-                    verified_integrated, unverified_integrated = audit_integrated_commits(
-                        integrated_commits, gh.get_pr_metadata, _verify_integrated_pr,
-                    )
+                verified_integrated, unverified_integrated = _invoke_audit_integrated_commits(
+                    audit_integrated_commits, integrated_commits, gh.get_pr_metadata, _verify_integrated_pr,
+                    {"repo_dir": tmpdir, "fetch_commit": lambda sha: gh._git_remote(["fetch", "--no-tags", "origin", "--", sha], cwd=tmpdir),
+                     "resolve_pr_number": lambda sha: resolve_pr_number_by_commit_sha(repo, sha, gh._run)},
+                )
                 _emit_integration_diagnostics(gh, verified_integrated, today_branch)
                 if unverified_integrated:
                     details = "; ".join(
