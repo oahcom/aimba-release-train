@@ -52,6 +52,9 @@ _NOT_FOUND_PATTERNS = (
     re.compile(r"\bnot\s+found\b", re.IGNORECASE),
 )
 
+_HEX40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+
 _CLONE_FLAGS_WITH_VALUE = frozenset({
     "-b", "--branch", "-o", "--origin", "-c", "--config",
     "--depth", "--filter", "--jobs", "-j", "--reference",
@@ -261,3 +264,90 @@ def enrich_pr_with_rest_fallback(
             return rest_fallback_fn()
         except Exception:
             raise original_exc
+
+
+def _flatten_commit_pulls_payload(payload: Any, *, commit_sha: str) -> list[Dict[str, Any]]:
+    """Flatten single-page or --slurp paginated commit-pulls JSON strictly."""
+    if not isinstance(payload, list):
+        raise ValueError(f"Malformed commit-pulls response for {commit_sha}: expected list")
+    if not payload:
+        return []
+    if all(isinstance(page, list) for page in payload):
+        items: list[Dict[str, Any]] = []
+        for page in payload:
+            for entry in page:
+                if not isinstance(entry, dict):
+                    raise ValueError(f"Malformed commit-pulls entry for {commit_sha}: expected object")
+                items.append(entry)
+        return items
+    if all(isinstance(entry, dict) for entry in payload):
+        return list(payload)
+    raise ValueError(f"Malformed commit-pulls response for {commit_sha}: mixed or invalid elements")
+
+
+def resolve_pr_number_by_commit_sha(
+    repo: str,
+    commit_sha: str,
+    run_fn: Callable[[Sequence[str]], str],
+    *,
+    attempts: int = 3,
+    backoff_seconds: float = 0.5,
+    jitter_ratio: float = 0.25,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    rand_fn: Callable[[], float] = random.random,
+) -> int | None:
+    """Resolve the unique merged PR whose merge_commit_sha matches commit_sha.
+
+    Uses paginated GitHub REST `/repos/{repo}/commits/{sha}/pulls` with bounded
+    transient retry. Returns:
+      - int: the sole merged PR whose `merge_commit_sha` equals `commit_sha`
+      - None: when the API response is valid and 0 merged PRs match `commit_sha`
+    Raises ValueError on invalid SHA/repo, malformed JSON/structure, invalid PR
+    number, or >1 distinct merged PRs matching `commit_sha`.
+    """
+    repo_clean = str(repo or "").strip()
+    if not _REPO_RE.fullmatch(repo_clean) or any(part in (".", "..") for part in repo_clean.split("/")):
+        raise ValueError(f"Invalid repository identifier: {repo!r}")
+    sha_clean = str(commit_sha or "").strip()
+    if not _HEX40_RE.fullmatch(sha_clean):
+        raise ValueError(f"Invalid commit SHA: {commit_sha!r}")
+
+    cmd = [
+        "gh", "api", "--paginate", "--slurp",
+        f"repos/{repo_clean}/commits/{sha_clean}/pulls?per_page=100",
+    ]
+    raw = run_with_transient_retry(
+        lambda: run_fn(cmd),
+        attempts=attempts,
+        backoff_seconds=backoff_seconds,
+        jitter_ratio=jitter_ratio,
+        sleep_fn=sleep_fn,
+        rand_fn=rand_fn,
+    )
+    try:
+        payload = json.loads(raw)
+    except Exception as exc:
+        raise ValueError(f"Malformed commit-pulls JSON for {sha_clean}: {exc}") from exc
+
+    entries = _flatten_commit_pulls_payload(payload, commit_sha=sha_clean)
+    target_sha = sha_clean.lower()
+    matched_numbers: set[int] = set()
+    for pr in entries:
+        merged_at = pr.get("merged_at")
+        if not isinstance(merged_at, str) or not merged_at.strip():
+            continue
+        merge_commit_sha = pr.get("merge_commit_sha")
+        if not isinstance(merge_commit_sha, str) or merge_commit_sha.strip().lower() != target_sha:
+            continue
+        number = pr.get("number")
+        if not isinstance(number, int) or isinstance(number, bool) or number <= 0:
+            raise ValueError(f"Invalid merged PR number for commit {sha_clean}: {number!r}")
+        matched_numbers.add(number)
+
+    if not matched_numbers:
+        return None
+    if len(matched_numbers) > 1:
+        raise ValueError(
+            f"Ambiguous merged PRs for commit {sha_clean}: {sorted(matched_numbers)}"
+        )
+    return next(iter(matched_numbers))

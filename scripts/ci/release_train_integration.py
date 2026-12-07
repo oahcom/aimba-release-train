@@ -80,31 +80,88 @@ def audit_integrated_commits(
     *,
     repo_dir: str | None = None,
     fetch_commit: Callable[[str], Any] | None = None,
+    resolve_pr_number: Callable[[str], Optional[int]] | None = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Fail-closed audit of one squash PR per integrated commit.
 
-    The PR number is extracted only from the terminal GitHub squash-merge
-    suffix. Every integrated commit must independently pass PR metadata,
-    merge SHA identity, and review evidence verification.
+    When `resolve_pr_number` is provided, each integrated commit is resolved
+    authoritatively by its 40-hex commit SHA first (eliminating commit-subject
+    issue-number ambiguity). Subject parsing is used only for legacy callers
+    without `resolve_pr_number`, or for replay-only fallback when `repo_dir`
+    is supplied and the SHA lookup cleanly returns None (which still requires
+    strict patch-id and review-evidence verification).
     """
     verified: List[Dict[str, Any]] = []
     unverified: List[Dict[str, Any]] = []
 
     for commit in commits:
         subject = _commit_subject(commit)
-        numbers = extract_pr_numbers_from_commits([subject])
+        commit_sha = (
+            str(commit.get("sha") or "")
+            if isinstance(commit, Mapping)
+            else ""
+        )
+        number: Optional[int] = None
 
-        if not numbers:
-            unverified.append({
-                "commit": commit,
-                "pr_number": None,
-                "reason": "commit subject has no (#PR) reference",
-            })
-            continue
+        if resolve_pr_number is not None:
+            if not re.fullmatch(r"[0-9a-fA-F]{40}", commit_sha):
+                unverified.append({
+                    "commit": commit,
+                    "pr_number": None,
+                    "reason": "integrated commit SHA is missing or invalid",
+                })
+                continue
+            try:
+                resolved = resolve_pr_number(commit_sha)
+            except Exception as exc:
+                unverified.append({
+                    "commit": commit,
+                    "pr_number": None,
+                    "reason": f"audit error: {exc}",
+                })
+                continue
+            if resolved is not None:
+                if not _is_strict_int(resolved) or resolved <= 0:
+                    unverified.append({
+                        "commit": commit,
+                        "pr_number": None,
+                        "reason": f"invalid resolved PR number for commit SHA: {resolved!r}",
+                    })
+                    continue
+                number = resolved
+            else:
+                if not repo_dir:
+                    unverified.append({
+                        "commit": commit,
+                        "pr_number": None,
+                        "reason": "no merged PR associated with commit SHA",
+                    })
+                    continue
+                numbers = extract_pr_numbers_from_commits([subject])
+                if not numbers:
+                    unverified.append({
+                        "commit": commit,
+                        "pr_number": None,
+                        "reason": (
+                            "no merged PR associated with commit SHA and "
+                            "commit subject has no (#PR) reference"
+                        ),
+                    })
+                    continue
+                number = numbers[0]
+        else:
+            numbers = extract_pr_numbers_from_commits([subject])
+            if not numbers:
+                unverified.append({
+                    "commit": commit,
+                    "pr_number": None,
+                    "reason": "commit subject has no (#PR) reference",
+                })
+                continue
+            # One squash commit represents one PR. Any earlier (#N) references
+            # are part of the title/body and are deliberately not audited as PRs.
+            number = numbers[0]
 
-        # One squash commit represents one PR. Any earlier (#N) references
-        # are part of the title/body and are deliberately not audited as PRs.
-        number = numbers[0]
         record: Dict[str, Any] = {
             "commit": commit,
             "pr_number": number,
@@ -113,12 +170,6 @@ def audit_integrated_commits(
         try:
             meta = fetch_pr_meta(number)
             record["pr_meta"] = meta
-
-            commit_sha = (
-                str(commit.get("sha") or "")
-                if isinstance(commit, Mapping)
-                else ""
-            )
 
             merge_obj = (
                 meta.get("mergeCommit")
@@ -144,7 +195,7 @@ def audit_integrated_commits(
                 unverified.append(record)
                 continue
 
-            if merge_sha != commit_sha:
+            if merge_sha.lower() != commit_sha.lower():
                 if not repo_dir:
                     record["reason"] = (
                         "integrated commit SHA does not match "
