@@ -283,7 +283,8 @@ class IntegrationEvidenceContractTests(unittest.TestCase):
         replay = self.git.commit_tree(tree, parent, "replayed commit")
         verified, rejected = audit_integrated_commits(
             [{"sha": replay, "subject": "integration (#2847)"}],
-            lambda _number: {
+            lambda number: {
+                "number": number,
                 "state": "MERGED",
                 "mergedAt": "2026-12-06T00:00:00Z",
                 "baseRefName": "release/2026-12-06",

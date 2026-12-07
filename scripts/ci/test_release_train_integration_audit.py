@@ -140,7 +140,7 @@ class ReleaseTrainP0Issue2858Tests(unittest.TestCase):
 
         def verify_evidence(meta):
             verified_metadata.append(meta)
-            return True
+            return True, "valid evidence"
 
         verified, unverified = audit_integrated_commits(
             [commit],
@@ -219,7 +219,7 @@ class ReleaseTrainP0Issue2858Tests(unittest.TestCase):
         sha = "a" * 40
         verified, rejected = audit_integrated_commits(
             [{"sha": sha, "subject": "issue (#2915)"}], lambda _n: None,
-            lambda _meta: True, fetch_prs_for_commit=lambda _sha: [],
+            lambda _meta: (True, "valid evidence"), fetch_prs_for_commit=lambda _sha: [],
             integration_branch="release/2026-12-07",
         )
         self.assertEqual(verified, [])
@@ -233,7 +233,7 @@ class ReleaseTrainP0Issue2858Tests(unittest.TestCase):
         }
         verified, rejected = audit_integrated_commits(
             [{"sha": sha, "subject": "issue (#2915)"}], lambda _n: None,
-            lambda _meta: True,
+            lambda _meta: (True, "valid evidence"),
             fetch_prs_for_commit=lambda _sha: [dict(candidate, number=2949), dict(candidate, number=2950)],
             integration_branch="release/2026-12-07",
         )
@@ -255,7 +255,7 @@ class ReleaseTrainP0Issue2858Tests(unittest.TestCase):
             with self.subTest(candidate=candidate):
                 verified, rejected = audit_integrated_commits(
                     [{"sha": sha, "subject": "issue (#2915)"}], lambda _n: None,
-                    lambda _meta: True, fetch_prs_for_commit=lambda _sha: [candidate],
+                    lambda _meta: (True, "valid evidence"), fetch_prs_for_commit=lambda _sha: [candidate],
                     integration_branch="release/2026-12-07",
                 )
                 self.assertEqual(verified, [])
@@ -302,7 +302,7 @@ class ReleaseTrainP0Issue2858Tests(unittest.TestCase):
                     "oid": "d" * 40,
                 },
             },
-            lambda _meta: True,
+            lambda _meta: (True, "valid evidence"),
             integration_branch="release/2026-12-06",
         )
 
@@ -600,7 +600,9 @@ class IntegrationProvenanceContractTests(unittest.TestCase):
     Round-1 review (acct11) reproduced a P1 bypass: a squash commit carrying a
     terminal ``(#N)`` suffix whose PR was merged into ``main`` passed the audit
     because the normal path never checked ``state``/``mergedAt`` or
-    ``baseRefName``. These cases fail on that implementation.
+    ``baseRefName``. The suffix-path cases and the metadata-contradiction case
+    fail on that implementation; the remaining cases are positive controls or
+    guards for behaviour that already held.
     """
 
     branch = "release/2026-12-06"
@@ -751,12 +753,54 @@ class IntegrationProvenanceContractTests(unittest.TestCase):
             "bbbbbbbbb #2961: boom",
         )
 
+    def test_evidence_must_return_a_decision_tuple(self) -> None:
+        sha = "a" * 40
+        commit = {"sha": sha, "subject": "fix: integrated (#2911)"}
+
+        for outcome in (True, "review evidence missing", {"ok": True}):
+            with self.subTest(outcome=outcome):
+                verified, rejected = audit_integrated_commits(
+                    [commit], lambda _number: self._meta(2911, sha),
+                    lambda _meta, _outcome=outcome: _outcome,
+                    integration_branch=self.branch,
+                )
+                self.assertEqual(verified, [])
+                self.assertIn("no decision tuple", rejected[0]["reason"])
+
+    def test_suffix_path_rejects_metadata_for_a_different_pr(self) -> None:
+        sha = "b" * 40
+        commit = {"sha": sha, "subject": "fix: integrated (#2912)"}
+
+        verified, rejected = audit_integrated_commits(
+            [commit], lambda _number: self._meta(9999, sha),
+            lambda _meta: (True, "valid evidence"),
+            integration_branch=self.branch,
+        )
+
+        self.assertEqual(verified, [])
+        self.assertIn("does not match requested #2912", rejected[0]["reason"])
+
+    def test_issue_number_without_suffix_resolves_by_reverse_lookup(self) -> None:
+        sha = "c" * 40
+        commit = {"sha": sha, "subject": "fix: closes issue 2961 without PR suffix"}
+        candidates = [self._rest(2913, sha)]
+
+        verified, rejected = audit_integrated_commits(
+            [commit], lambda number: self._meta(number, sha),
+            lambda _meta: (True, "valid evidence"),
+            fetch_prs_for_commit=lambda _sha: candidates,
+            integration_branch=self.branch,
+        )
+
+        self.assertEqual(rejected, [])
+        self.assertEqual([item["pr_number"] for item in verified], [2913])
+
     def test_missing_integration_branch_is_a_contract_error(self) -> None:
         with self.assertRaises(TypeError):
             audit_integrated_commits(
                 [{"sha": "8" * 40, "subject": "fix (#2908)"}],
                 lambda _number: self._meta(2908, "8" * 40),
-                lambda _meta: True,
+                lambda _meta: (True, "valid evidence"),
             )
 
 

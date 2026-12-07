@@ -89,7 +89,6 @@ def _rest_pull_as_pr_meta(candidate: Mapping[str, Any]) -> Dict[str, Any]:
     """Normalize one REST commit-to-PR association into PR metadata shape."""
     base = candidate.get("base")
     return {
-        "number": candidate.get("number"),
         "state": candidate.get("state"),
         "mergedAt": candidate.get("merged_at"),
         "baseRefName": base.get("ref") if isinstance(base, Mapping) else None,
@@ -225,10 +224,20 @@ def audit_integrated_commits(
                 continue
 
             meta = fetch_pr_meta(number) if number is not None else None
-            violation = _integration_contract_violation(
-                meta, commit_sha, integration_branch,
-                allow_rebased_sha=bool(repo_dir),
-            )
+            if (
+                number is not None
+                and isinstance(meta, Mapping)
+                and meta.get("number") != number
+            ):
+                violation = (
+                    f"PR metadata returned for #{meta.get('number')} "
+                    f"does not match requested #{number}"
+                )
+            else:
+                violation = _integration_contract_violation(
+                    meta, commit_sha, integration_branch,
+                    allow_rebased_sha=bool(repo_dir),
+                )
             if violation is not None:
                 if fetch_prs_for_commit is None:
                     record["reason"] = (
@@ -243,7 +252,10 @@ def audit_integrated_commits(
                     str(integration_branch or ""), fetch_pr_meta,
                 )
                 if number is None:
-                    record["reason"] = f"{violation}; reverse lookup: {lookup_reason}"
+                    record["reason"] = (
+                        "commit subject has no (#PR) reference; "
+                        f"reverse lookup: {lookup_reason}"
+                    )
                     unverified.append(record)
                     continue
                 record["pr_number"] = number
@@ -282,8 +294,8 @@ def audit_integrated_commits(
                     else "evidence rejected"
                 )
             else:
-                ok = bool(outcome)
-                reason = "evidence rejected"
+                ok = False
+                reason = "evidence verifier returned no decision tuple"
 
             if ok:
                 if "verified_via=rebase_tree_equivalence" in reason:

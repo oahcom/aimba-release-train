@@ -108,7 +108,7 @@ class IntegrationProtectionTests(unittest.TestCase):
                 "baseRefName": "release/2026-12-06",
                 "mergeCommit": {"oid": "b" * 40},
             },
-            lambda _meta: True,
+            lambda _meta: (True, "valid evidence"),
             integration_branch="release/2026-12-06",
         )
         self.assertEqual(verified, [])
