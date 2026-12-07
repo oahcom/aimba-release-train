@@ -44,6 +44,7 @@ APPROVAL_BLOCK_RE = re.compile(
 )
 KV_RE = re.compile(r"^\s*([a-zA-Z0-9_-]+)\s*:\s*(.*?)\s*$")
 _ALLOWED_APPROVAL_KEYS = frozenset({"owner", "release_sha", "session_id", "verdict", "rejected_prs", "summary"})
+_ALLOWED_ROSTER_STATUSES = frozenset({"APPROVED", "PENDING", "REJECTED"})
 PR_NUM_RE = re.compile(r"#?(\d+)")
 _FENCE_LINE_RE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
 _TRAILING_FENCED_APPROVAL_RE = re.compile(
@@ -316,6 +317,117 @@ def resolve_impacted_owners(
     return sorted(impacted), chief
 
 
+def _build_stage1_roster_block(
+    owner_id: str,
+    config: Mapping[str, Any],
+    *,
+    release_sha: str,
+    changed_files: Sequence[str],
+    impacted_owners: Sequence[str] | None = None,
+    owner_statuses: Mapping[str, str] | None = None,
+    prior_module_approvals: Sequence[OwnerApproval] = (),
+) -> str:
+    """Render a deterministic, read-only Stage 1 Impacted Owner Roster block."""
+    chief = str(config["chief_owner"]).upper()
+    current_owner = str(owner_id).strip().upper()
+    owners_by_upper = {str(k).upper(): v for k, v in config["owners"].items()}
+    all_module_owners = sorted(oid for oid in owners_by_upper if oid != chief)
+    resolved_impacted, _ = resolve_impacted_owners(changed_files, config)
+
+    if impacted_owners is None:
+        effective_impacted = list(resolved_impacted)
+    else:
+        normalized: list[str] = []
+        for raw_oid in impacted_owners:
+            oid = str(raw_oid).strip().upper()
+            if not oid or oid == chief or oid not in owners_by_upper:
+                raise ValueError(
+                    f"Invalid Stage 1 impacted owner {raw_oid!r} (must be a configured non-chief module owner)"
+                )
+            normalized.append(oid)
+        effective_impacted = sorted(set(normalized))
+        missing_resolved = sorted(set(resolved_impacted) - set(effective_impacted))
+        if missing_resolved:
+            raise ValueError(
+                f"Explicit impacted_owners omits path-resolved owner(s): {', '.join(missing_resolved)}"
+            )
+
+    verified_statuses: dict[str, str] = {}
+    for item in prior_module_approvals or ():
+        if item.release_sha != release_sha:
+            continue
+        item_oid = item.owner.upper()
+        mapped = "APPROVED" if item.verdict == "APPROVE" else "REJECTED"
+        if item_oid in verified_statuses and verified_statuses[item_oid] != mapped:
+            verified_statuses[item_oid] = "REJECTED"
+        else:
+            verified_statuses[item_oid] = mapped
+
+    resolved_statuses: dict[str, str] = {
+        oid: verified_statuses.get(oid, "PENDING") for oid in effective_impacted
+    }
+    if owner_statuses is not None:
+        for raw_oid, raw_status in owner_statuses.items():
+            oid = str(raw_oid).strip().upper()
+            status = str(raw_status).strip().upper()
+            if status not in _ALLOWED_ROSTER_STATUSES:
+                raise ValueError(
+                    f"Invalid Stage 1 roster status {raw_status!r} for Owner {oid} "
+                    "(allowed: APPROVED, PENDING, REJECTED)"
+                )
+            if oid not in resolved_statuses:
+                raise ValueError(f"owner_statuses includes non-impacted or unknown Owner {raw_oid!r}")
+            if oid == current_owner and status == "APPROVED":
+                raise ValueError(f"Current Stage 1 reviewer Owner {current_owner} cannot be pre-marked APPROVED")
+            if oid in verified_statuses and verified_statuses[oid] != status:
+                raise ValueError(
+                    f"owner_statuses conflicts with prior_module_approvals for Owner {oid}: "
+                    f"{status!r} != {verified_statuses[oid]!r}"
+                )
+            resolved_statuses[oid] = status
+
+    lines = [
+        "## Stage 1 Impacted Owner Roster",
+        (
+            f"- Read-only coordination snapshot derived from `resolve_impacted_owners()` for `{release_sha}`. "
+            f"Every impacted Owner independently reviews this candidate in Stage 1 before Chief Owner {chief} "
+            "performs Stage 2 final sign-off."
+        ),
+    ]
+    if effective_impacted:
+        lines.append(
+            f"- Impacted Stage 1 Owners ({len(effective_impacted)}): "
+            + ", ".join(f"Owner {oid}" for oid in effective_impacted)
+        )
+        for oid in effective_impacted:
+            role = str(owners_by_upper[oid].get("role", ""))
+            suffix = " (current reviewer)" if oid == current_owner else ""
+            lines.append(f"  - Owner {oid} ({role}): `{resolved_statuses[oid]}`{suffix}")
+    else:
+        lines.append("- Impacted Stage 1 Owners (0): (none)")
+
+    non_impacted = [oid for oid in all_module_owners if oid not in resolved_statuses]
+    if non_impacted:
+        lines.append("- Non-Impacted Module Owners (not matched by changed-path ownership map):")
+        for oid in non_impacted:
+            role = str(owners_by_upper[oid].get("role", ""))
+            lines.append(f"  - Owner {oid} ({role}): `NOT_IMPACTED_BY_CHANGED_PATH_OWNERSHIP_MAP`")
+    else:
+        lines.append("- Non-Impacted Module Owners: (none)")
+
+    lines.append(
+        f"- Stage 2 Final Gate: Owner {chief} (Chief Release Owner) — `PENDING_STAGE_2` "
+        "(runs only after all impacted Stage 1 Owners independently return `APPROVE`)."
+    )
+    lines.append(
+        "- Coordination Rule: `PENDING` means that impacted Owner is queued for independent Stage 1 review "
+        "on this exact `release_sha` (not bypassed). Do NOT `REJECT` merely because another impacted Owner "
+        "is still `PENDING` or because a non-impacted Owner is not participating; conversely, NEVER skip or "
+        "soften a `REJECT` for any real technical, protocol, architecture, or security defect."
+    )
+    return "\n".join(lines) + "\n\n"
+
+
 def build_owner_review_prompt(
     repo_root: Path,
     owner_id: str,
@@ -328,6 +440,8 @@ def build_owner_review_prompt(
     diff_summary: str,
     prior_module_approvals: Sequence[OwnerApproval] = (),
     trusted_ref: str | None = None,
+    impacted_owners: Sequence[str] | None = None,
+    owner_statuses: Mapping[str, str] | None = None,
 ) -> str:
     """Build a self-contained cold-start ChatGPT prompt prepending Global Contract v2 and the owner baseline prompt."""
     spec = config["owners"][owner_id]
@@ -363,6 +477,18 @@ def build_owner_review_prompt(
             )
         prior_block = "\n".join(lines) + "\n\n"
 
+    roster_block = ""
+    if not is_chief:
+        roster_block = _build_stage1_roster_block(
+            owner_id,
+            config,
+            release_sha=release_sha,
+            changed_files=changed_files,
+            impacted_owners=impacted_owners,
+            owner_statuses=owner_statuses,
+            prior_module_approvals=prior_module_approvals,
+        )
+
     pr_list = ", ".join(f"#{n}" for n in pr_numbers) if pr_numbers else "(none)"
     files_preview = "\n".join(f"- `{f}`" for f in changed_files[:80])
     if len(changed_files) > 80:
@@ -379,6 +505,7 @@ def build_owner_review_prompt(
         f"- Candidate HEAD SHA (must match verbatim): `{release_sha}`\n"
         f"- Included PRs: {pr_list}\n\n"
         f"- Release Train Context: `{release_branch}` is the pre-promotion staging branch already merged with the included PRs and verified green on all required CI checks. Individual PRs intentionally remain OPEN on GitHub until Phase 2 atomic fast-forward promotion after Owner approval.\n\n"
+        f"{roster_block}"
         f"{prior_block}"
         f"## Changed Files (`main..{release_branch}`)\n"
         f"{files_preview}\n\n"
