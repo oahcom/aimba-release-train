@@ -7,6 +7,11 @@ import re
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
+try:
+    from .release_train_github_rest import PullRequestNotFoundError
+except ImportError:
+    from release_train_github_rest import PullRequestNotFoundError
+
 _PR_SUBJECT_RE = re.compile(
     r"\(#([1-9][0-9]*)\)[ \t.,;:!?]*\Z"
 )
@@ -80,12 +85,16 @@ def audit_integrated_commits(
     *,
     repo_dir: str | None = None,
     fetch_commit: Callable[[str], Any] | None = None,
+    resolve_commit_pr: Callable[[str], Optional[int]] | None = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """Fail-closed audit of one squash PR per integrated commit.
+    """Fail-closed audit of merged PR provenance for integrated commits.
 
-    The PR number is extracted only from the terminal GitHub squash-merge
-    suffix. Every integrated commit must independently pass PR metadata,
-    merge SHA identity, and review evidence verification.
+    Prefer exact commit-to-merged-PR REST provenance when available.
+    Retain terminal squash-subject references as a backward-compatible
+    fallback when the resolver returns None.
+
+    Every integrated commit must independently pass PR metadata,
+    merge SHA identity, replay verification when needed, and evidence.
     """
     verified: List[Dict[str, Any]] = []
     unverified: List[Dict[str, Any]] = []
@@ -93,32 +102,68 @@ def audit_integrated_commits(
     for commit in commits:
         subject = _commit_subject(commit)
         numbers = extract_pr_numbers_from_commits([subject])
+        subject_number = numbers[0] if numbers else None
 
-        if not numbers:
-            unverified.append({
-                "commit": commit,
-                "pr_number": None,
-                "reason": "commit subject has no (#PR) reference",
-            })
-            continue
+        commit_sha = (
+            str(commit.get("sha") or "")
+            if isinstance(commit, Mapping)
+            else ""
+        )
 
-        # One squash commit represents one PR. Any earlier (#N) references
-        # are part of the title/body and are deliberately not audited as PRs.
-        number = numbers[0]
         record: Dict[str, Any] = {
             "commit": commit,
-            "pr_number": number,
+            "pr_number": None,
         }
 
         try:
-            meta = fetch_pr_meta(number)
-            record["pr_meta"] = meta
+            number = subject_number
 
-            commit_sha = (
-                str(commit.get("sha") or "")
-                if isinstance(commit, Mapping)
-                else ""
-            )
+            if (
+                resolve_commit_pr is not None
+                and re.fullmatch(r"[0-9a-fA-F]{40}", commit_sha)
+            ):
+                resolved_number = resolve_commit_pr(commit_sha)
+
+                if (
+                    isinstance(resolved_number, int)
+                    and not isinstance(resolved_number, bool)
+                    and resolved_number > 0
+                ):
+                    number = resolved_number
+
+                    if number != subject_number:
+                        record["resolved_via"] = "commit_pulls_rest"
+
+            if (
+                not isinstance(number, int)
+                or isinstance(number, bool)
+                or number <= 0
+            ):
+                record["reason"] = (
+                    "commit subject has no (#PR) reference"
+                    if resolve_commit_pr is None
+                    else (
+                        "commit has no resolvable merged PR: "
+                        "REST commit-pulls lookup returned no unique PR "
+                        "and commit subject has no (#PR) reference"
+                    )
+                )
+                unverified.append(record)
+                continue
+
+            record["pr_number"] = number
+
+            try:
+                meta = fetch_pr_meta(number)
+            except PullRequestNotFoundError as exc:
+                record["reason"] = (
+                    f"PR #{number} not found "
+                    f"(likely an Issue number, not a Pull Request): {exc}"
+                )
+                unverified.append(record)
+                continue
+
+            record["pr_meta"] = meta
 
             merge_obj = (
                 meta.get("mergeCommit")

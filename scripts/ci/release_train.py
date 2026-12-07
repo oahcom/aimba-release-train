@@ -29,6 +29,10 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from gh_transient_retry import is_not_found_error, run_git_clone_with_retry, run_with_transient_retry
 import release_approval as ra
+from release_train_github_rest import (
+    fetch_pr_metadata_rest,
+    resolve_merged_pr_for_commit_rest,
+)
 import release_train_status
 from release_train_integration import (
     audit_integrated_commits,
@@ -983,11 +987,18 @@ class GitHubCLI:
         self._run(["gh", "pr", "edit", str(pr_number), "-R", self.repo, "--base", new_base])
 
     def get_pr_metadata(self, pr_number: int) -> Dict[str, Any]:
-        out = self._run_with_transient_retry([
-            "gh", "pr", "view", str(pr_number), "-R", self.repo,
-            "--json", "number,title,headRefOid,createdAt,isDraft,labels,statusCheckRollup,comments,baseRefName,state,mergedAt,mergeCommit,closingIssuesReferences,files",
-        ])
-        return json.loads(out)
+        return fetch_pr_metadata_rest(
+            self._run_with_transient_retry,
+            self.repo,
+            pr_number,
+        )
+
+    def resolve_merged_pr_for_commit(self, commit_sha: str) -> Optional[int]:
+        return resolve_merged_pr_for_commit_rest(
+            self._run_with_transient_retry,
+            self.repo,
+            commit_sha,
+        )
 
     def list_open_prs_for_diagnostics(self) -> List[Dict[str, Any]]:
         """Fetch read-only open-PR issue/base metadata for integration diagnostics."""
@@ -1622,20 +1633,11 @@ def run_release_train(
                     "git", "rev-list", "--reverse", f"{main_sha}..{integration_ref}",
                 ], cwd=tmpdir)
                 integrated_commits = []
-                _exact_sha_pr_overrides = {
-                    "986d6d968bfeb906821df1a9f1eb4bed66b15c9b": 2949,
-                }
-                _exact_sha_evidence_waivers = {
-                    "986d6d968bfeb906821df1a9f1eb4bed66b15c9b": "exact-SHA operator waiver for PR #2949 (merged with issue suffix #2915)",
-                    "09cd57841727d52982f440a7e8dfbcb19fc2f9b8": "exact-SHA operator waiver for PR #2958 (merged after branch-update hygiene fix)",
-                }
                 for commit_sha in raw_commits.splitlines():
                     commit_sha = commit_sha.strip()
                     if not commit_sha:
                         continue
                     subject = gh._run(["git", "show", "-s", "--format=%s", commit_sha], cwd=tmpdir).strip()
-                    if commit_sha in _exact_sha_pr_overrides:
-                        subject = f"{subject} (#{_exact_sha_pr_overrides[commit_sha]})"
                     integrated_commits.append({"sha": commit_sha, "subject": subject})
 
                 def _verify_integrated_pr(meta: Dict[str, Any]) -> Tuple[bool, str]:
@@ -1644,9 +1646,6 @@ def run_release_train(
                     head = str(meta.get("headRefOid") or "").strip()
                     if not head:
                         return False, "PR metadata has no headRefOid"
-                    integ_sha = str(meta.get("_integration_commit_sha") or "").strip()
-                    if integ_sha in _exact_sha_evidence_waivers:
-                        return True, _exact_sha_evidence_waivers[integ_sha]
                     from release_train_integration_evidence import (
                         verify_rebased_review_evidence,
                     )
@@ -1670,6 +1669,7 @@ def run_release_train(
                         fetch_commit=lambda sha: gh._git_remote(
                             ["fetch", "--no-tags", "origin", "--", sha], cwd=tmpdir,
                         ),
+                        resolve_commit_pr=gh.resolve_merged_pr_for_commit,
                     )
                 except TypeError as exc:
                     # Preserve compatibility with legacy test doubles that
