@@ -247,6 +247,7 @@ def audit_integrated_commits(
                     )
                     unverified.append(record)
                     continue
+                suffix_number = number
                 number, meta, lookup_reason = _reverse_lookup_pr_meta(
                     fetch_prs_for_commit(commit_sha), commit_sha,
                     str(integration_branch or ""), fetch_pr_meta,
@@ -255,6 +256,8 @@ def audit_integrated_commits(
                     record["reason"] = (
                         "commit subject has no (#PR) reference; "
                         f"reverse lookup: {lookup_reason}"
+                        if suffix_number is None
+                        else f"{violation}; reverse lookup: {lookup_reason}"
                     )
                     unverified.append(record)
                     continue

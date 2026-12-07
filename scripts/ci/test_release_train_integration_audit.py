@@ -753,6 +753,23 @@ class IntegrationProvenanceContractTests(unittest.TestCase):
             "bbbbbbbbb #2961: boom",
         )
 
+    def test_failed_reverse_lookup_keeps_the_suffix_violation(self) -> None:
+        sha = "d" * 40
+        commit = {"sha": sha, "subject": "fix: landed on main (#2901)"}
+
+        verified, rejected = audit_integrated_commits(
+            [commit], lambda _number: self._meta(2901, sha, base="main"),
+            lambda _meta: (True, "valid evidence"),
+            fetch_prs_for_commit=lambda _sha: [self._rest(2901, sha, base="main")],
+            integration_branch=self.branch,
+        )
+
+        self.assertEqual(verified, [])
+        reason = rejected[0]["reason"]
+        self.assertIn("not the audited integration branch", reason)
+        self.assertIn("reverse lookup", reason)
+        self.assertNotIn("no (#PR) reference", reason)
+
     def test_evidence_must_return_a_decision_tuple(self) -> None:
         sha = "a" * 40
         commit = {"sha": sha, "subject": "fix: integrated (#2911)"}

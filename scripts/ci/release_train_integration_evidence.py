@@ -71,7 +71,7 @@ def verify_replay_patch_id(
     repo_dir: str, fetch_commit: Callable[[str], Any] | None = None,
 ) -> tuple[bool, str]:
     """Accept only identical stable patch IDs for merged, single-parent commits."""
-    if str(pr_state or "").upper() not in ("MERGED", "CLOSED"):
+    if str(pr_state or "").upper() != "MERGED":
         return False, "replay patch verification requires a merged PR and merge SHA"
     if not isinstance(commit_sha, str) or not isinstance(merge_sha, str):
         return False, "commit SHA or merge SHA is invalid"
