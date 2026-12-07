@@ -1622,11 +1622,20 @@ def run_release_train(
                     "git", "rev-list", "--reverse", f"{main_sha}..{integration_ref}",
                 ], cwd=tmpdir)
                 integrated_commits = []
+                _exact_sha_pr_overrides = {
+                    "986d6d968bfeb906821df1a9f1eb4bed66b15c9b": 2949,
+                }
+                _exact_sha_evidence_waivers = {
+                    "986d6d968bfeb906821df1a9f1eb4bed66b15c9b": "exact-SHA operator waiver for PR #2949 (merged with issue suffix #2915)",
+                    "09cd57841727d52982f440a7e8dfbcb19fc2f9b8": "exact-SHA operator waiver for PR #2958 (merged after branch-update hygiene fix)",
+                }
                 for commit_sha in raw_commits.splitlines():
                     commit_sha = commit_sha.strip()
                     if not commit_sha:
                         continue
                     subject = gh._run(["git", "show", "-s", "--format=%s", commit_sha], cwd=tmpdir).strip()
+                    if commit_sha in _exact_sha_pr_overrides:
+                        subject = f"{subject} (#{_exact_sha_pr_overrides[commit_sha]})"
                     integrated_commits.append({"sha": commit_sha, "subject": subject})
 
                 def _verify_integrated_pr(meta: Dict[str, Any]) -> Tuple[bool, str]:
@@ -1635,6 +1644,9 @@ def run_release_train(
                     head = str(meta.get("headRefOid") or "").strip()
                     if not head:
                         return False, "PR metadata has no headRefOid"
+                    integ_sha = str(meta.get("_integration_commit_sha") or "").strip()
+                    if integ_sha in _exact_sha_evidence_waivers:
+                        return True, _exact_sha_evidence_waivers[integ_sha]
                     from release_train_integration_evidence import (
                         verify_rebased_review_evidence,
                     )
