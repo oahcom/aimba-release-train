@@ -37,7 +37,7 @@ _RATE_LIMIT_INDICATORS = re.compile(
 )
 
 _SECONDARY_RATE_LIMIT_RE = re.compile(
-    r"\b(?:secondary\s+rate[ -]?limit|abuse\s+detection|http\s*429|429\s+too\s+many\s+requests)\b",
+    r"\b(?:secondary\s+rate[ -]?limit|abuse\s+detection)\b",
     re.IGNORECASE,
 )
 
@@ -278,6 +278,7 @@ def run_with_transient_retry(
     sleep_fn: Callable[[float], None] = time.sleep,
     rand_fn: Callable[[], float] = random.random,
     rate_limit_max_wait_seconds: float = 90.0,
+    secondary_rate_limit_backoff_seconds: float = 15.0,
     rate_limit_probe: Optional[Callable[[], Optional[Mapping[str, Any]]]] = None,
     now_fn: Callable[[], float] = time.time,
 ) -> T:
@@ -286,6 +287,8 @@ def run_with_transient_retry(
         raise ValueError("attempts must be >= 1")
     if rate_limit_max_wait_seconds < 0:
         raise ValueError("rate_limit_max_wait_seconds must be >= 0")
+    if secondary_rate_limit_backoff_seconds < 0:
+        raise ValueError("secondary_rate_limit_backoff_seconds must be >= 0")
     for attempt in range(attempts):
         try:
             return operation()
@@ -326,6 +329,14 @@ def run_with_transient_retry(
                     required_wait = retry_after
                 elif reset_epoch is not None and (remaining is None or remaining <= 0):
                     required_wait = max(0.0, float(reset_epoch) - now_epoch) + 1.0
+                elif is_secondary and secondary_rate_limit_backoff_seconds > 0:
+                    sec_base = secondary_rate_limit_backoff_seconds * (2 ** attempt)
+                    sec_jitter = (
+                        sec_base * jitter_ratio * max(0.0, min(1.0, float(rand_fn())))
+                        if jitter_ratio > 0
+                        else 0.0
+                    )
+                    required_wait = sec_base + sec_jitter
 
                 if required_wait is not None and required_wait > rate_limit_max_wait_seconds:
                     raise RateLimitExhaustedError(
@@ -508,6 +519,7 @@ def enrich_pr_with_rest_fallback(
         allow_rest_fallback = is_transient_error(original_exc) or (
             isinstance(original_exc, RateLimitExhaustedError)
             and original_exc.resource != "core"
+            and not original_exc.is_secondary
         )
         if not allow_rest_fallback:
             raise
