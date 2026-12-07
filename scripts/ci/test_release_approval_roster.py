@@ -534,6 +534,30 @@ class Stage1ImpactedOwnerRosterTests(unittest.TestCase):
                 **base_kwargs,
             )
 
+    def test_direct_build_stage1_roster_block_rejects_chief_and_unknown_owners(self) -> None:
+        for bad_owner in ("A", "a", " a ", "Z", "", "   "):
+            with self.subTest(owner_id=bad_owner):
+                with self.assertRaisesRegex(
+                    ValueError,
+                    "Invalid Stage 1 reviewer owner_id .*configured non-chief module owner",
+                ):
+                    roster.build_stage1_roster_block(
+                        bad_owner,
+                        self.config,
+                        release_sha=SHA,
+                        changed_files=self.changed_dehi,
+                    )
+
+        for non_str_owner in (None, 123, b"H"):
+            with self.subTest(owner_id=non_str_owner):
+                with self.assertRaisesRegex(ValueError, "must be a string"):
+                    roster.build_stage1_roster_block(
+                        non_str_owner,  # type: ignore[arg-type]
+                        self.config,
+                        release_sha=SHA,
+                        changed_files=self.changed_dehi,
+                    )
+
     def test_real_protocol_or_security_defect_still_blocks_promotion(self) -> None:
         reject_reply = (
             "Protocol schema mismatch on bmcp-server handler.\n\n"

@@ -219,9 +219,18 @@ def build_stage1_roster_block(
     Production Stage 1 prompts omit `prior_module_approvals` by default to keep
     `expected_prompt_sha256` order-independent and preserve Anti-Bias isolation.
     """
-    chief = str(config["chief_owner"]).upper()
-    current_owner = str(owner_id).strip().upper()
-    owners_by_upper = {str(k).upper(): v for k, v in config["owners"].items()}
+    chief = str(config["chief_owner"]).strip().upper()
+    if not isinstance(owner_id, str):
+        raise ValueError(
+            f"Invalid Stage 1 reviewer owner_id {owner_id!r} (must be a string)"
+        )
+    current_owner = owner_id.strip().upper()
+    owners_by_upper = {str(k).strip().upper(): v for k, v in config["owners"].items()}
+    if not current_owner or current_owner == chief or current_owner not in owners_by_upper:
+        raise ValueError(
+            f"Invalid Stage 1 reviewer owner_id {owner_id!r} "
+            "(must be a configured non-chief module owner)"
+        )
     all_module_owners = sorted(oid for oid in owners_by_upper if oid != chief)
 
     matched_by_owner, _ = map_changed_paths_to_owners(changed_files, config)
