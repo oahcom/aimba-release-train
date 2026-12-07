@@ -2142,7 +2142,7 @@ class ReleaseTrainTests(unittest.TestCase):
                 mock.patch.object(
                     rt,
                     "audit_integrated_commits",
-                    side_effect=lambda commits, _meta, _ver: (
+                    side_effect=lambda commits, _meta, _ver, **_kwargs: (
                         [{"commit": commits[0], "pr_number": 2789, "pr_meta": {"number": 2789, "title": "t", "headRefOid": "a" * 40, "createdAt": "2026-12-06T00:00:00Z", "labels": [], "statusCheckRollup": [], "comments": []}}],
                         [],
                     ),

@@ -252,6 +252,7 @@ class IntegrationEvidenceContractTests(unittest.TestCase):
 
         meta = {
             "number": 2847, "state": "MERGED", "mergedAt": "2026-12-01T00:00:00Z",
+            "baseRefName": "release/2026-12-06",
             "headRefOid": "f" * 40, "mergeCommit": {"oid": integrated},
             "comments": [{"body": marker}],
         }
@@ -268,6 +269,7 @@ class IntegrationEvidenceContractTests(unittest.TestCase):
         verified, rejected = audit_integrated_commits(
             [{"sha": integrated, "subject": "integration (#2847)"}],
             lambda _number: meta, evidence, repo_dir=self.temp.name,
+            integration_branch="release/2026-12-06",
         )
         self.assertEqual(rejected, [])
         self.assertEqual(len(verified), 1)
@@ -283,10 +285,13 @@ class IntegrationEvidenceContractTests(unittest.TestCase):
             [{"sha": replay, "subject": "integration (#2847)"}],
             lambda _number: {
                 "state": "MERGED",
+                "mergedAt": "2026-12-06T00:00:00Z",
+                "baseRefName": "release/2026-12-06",
                 "mergeCommit": {"oid": merge_commit},
             },
             lambda _meta: (True, "verified_via=rebase_tree_equivalence"),
             repo_dir=self.temp.name,
+            integration_branch="release/2026-12-06",
         )
         self.assertEqual(rejected, [])
         self.assertEqual(len(verified), 1)
@@ -422,6 +427,7 @@ class IntegrationEvidenceContractTests(unittest.TestCase):
             lambda _number: {"state": "MERGED", "mergeCommit": {"oid": valid_merge}},
             verify_evidence,
             repo_dir=self.temp.name,
+            integration_branch="release/2026-12-06",
         )
         self.assertEqual(verified, [])
         self.assertEqual(len(rejected), 1)

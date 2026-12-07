@@ -129,6 +129,9 @@ class ReleaseTrainP0Issue2858Tests(unittest.TestCase):
             fetched.append(number)
             return {
                 "number": number,
+                "state": "MERGED",
+                "mergedAt": "2026-12-06T00:00:00Z",
+                "baseRefName": "release/2026-12-06",
                 "mergeCommit": {
                     "oid": commit_sha,
                 },
@@ -142,6 +145,7 @@ class ReleaseTrainP0Issue2858Tests(unittest.TestCase):
             [commit],
             fetch_pr_meta,
             verify_evidence,
+            integration_branch="release/2026-12-06",
         )
 
         self.assertEqual(fetched, [2838])
@@ -170,6 +174,7 @@ class ReleaseTrainP0Issue2858Tests(unittest.TestCase):
             [commit],
             fetch,
             verify,
+            integration_branch="release/2026-12-06",
         )
 
         self.assertEqual(verified, [])
@@ -191,7 +196,9 @@ class ReleaseTrainP0Issue2858Tests(unittest.TestCase):
             "merge_commit_sha": sha, "base": {"ref": "release/2026-12-07"},
         }]
         meta = {
-            "number": 2949, "mergedAt": "2026-12-07T08:00:00Z",
+            "number": 2949, "state": "MERGED",
+            "mergedAt": "2026-12-07T08:00:00Z",
+            "baseRefName": "release/2026-12-07",
             "headRefOid": "8" * 40, "mergeCommit": {"oid": sha},
         }
         evidence_calls = []
@@ -260,7 +267,9 @@ class ReleaseTrainP0Issue2858Tests(unittest.TestCase):
             "merge_commit_sha": sha, "base": {"ref": "release/2026-12-07"},
         }
         meta = {
-            "number": 2949, "mergedAt": "2026-12-07T08:00:00Z",
+            "number": 2949, "state": "MERGED",
+            "mergedAt": "2026-12-07T08:00:00Z",
+            "baseRefName": "release/2026-12-07",
             "headRefOid": "f" * 40, "mergeCommit": {"oid": sha},
         }
         for evidence_result in (False, (False, "11-field evidence invalid")):
@@ -285,11 +294,15 @@ class ReleaseTrainP0Issue2858Tests(unittest.TestCase):
             [commit],
             lambda number: {
                 "number": number,
+                "state": "MERGED",
+                "mergedAt": "2026-12-06T00:00:00Z",
+                "baseRefName": "release/2026-12-06",
                 "mergeCommit": {
                     "oid": "d" * 40,
                 },
             },
             lambda _meta: True,
+            integration_branch="release/2026-12-06",
         )
 
         self.assertEqual(verified, [])
@@ -579,6 +592,142 @@ class ReleaseTrainDiagnosticIntegrationTests(unittest.TestCase):
         self.assertEqual(reports["nonstandard_pr_bases"]["status"], "incomplete")
         self.assertIn("metadata unavailable", reports["nonstandard_pr_bases"]["open_prs_error"])
 
+
+
+class IntegrationProvenanceContractTests(unittest.TestCase):
+    """Issue #2961: the suffix path and the reverse path share one contract.
+
+    Round-1 review (acct11) reproduced a P1 bypass: a squash commit carrying a
+    terminal ``(#N)`` suffix whose PR was merged into ``main`` passed the audit
+    because the normal path never checked ``state``/``mergedAt`` or
+    ``baseRefName``. These cases fail on that implementation.
+    """
+
+    branch = "release/2026-12-06"
+
+    @staticmethod
+    def _meta(number, sha, *, state="MERGED", merged_at="2026-12-06T00:00:00Z",
+              base="release/2026-12-06"):
+        return {
+            "number": number,
+            "state": state,
+            "mergedAt": merged_at,
+            "baseRefName": base,
+            "mergeCommit": {"oid": sha},
+        }
+
+    @staticmethod
+    def _rest(number, sha, *, state="closed", merged_at="2026-12-06T00:00:00Z",
+              base="release/2026-12-06"):
+        return {
+            "number": number,
+            "state": state,
+            "merged_at": merged_at,
+            "merge_commit_sha": sha,
+            "base": {"ref": base},
+        }
+
+    def _audit(self, commit, meta, **kwargs):
+        evidence = mock.Mock(return_value=(True, "valid evidence"))
+        return audit_integrated_commits(
+            [commit], lambda _number: meta, evidence,
+            integration_branch=kwargs.pop("integration_branch", self.branch),
+            **kwargs,
+        ), evidence
+
+    def test_suffix_path_rejects_pr_merged_into_main(self) -> None:
+        sha = "1" * 40
+        commit = {"sha": sha, "subject": "fix: landed on main (#2901)"}
+
+        (verified, rejected), evidence = self._audit(
+            commit, self._meta(2901, sha, base="main"),
+        )
+
+        self.assertEqual(verified, [])
+        self.assertEqual(len(rejected), 1)
+        self.assertIn("not the audited integration branch", rejected[0]["reason"])
+        self.assertIn("'main'", rejected[0]["reason"])
+        evidence.assert_not_called()
+
+    def test_suffix_path_rejects_open_and_closed_unmerged_prs(self) -> None:
+        sha = "2" * 40
+        commit = {"sha": sha, "subject": "fix: pending (#2902)"}
+        cases = [
+            self._meta(2902, sha, state="OPEN", merged_at=None),
+            self._meta(2902, sha, state="closed", merged_at=None),
+            self._meta(2902, sha, state=None, merged_at=None),
+        ]
+
+        for meta in cases:
+            with self.subTest(state=meta["state"], merged_at=meta["mergedAt"]):
+                (verified, rejected), evidence = self._audit(commit, meta)
+                self.assertEqual(verified, [])
+                self.assertEqual(len(rejected), 1)
+                self.assertIn("merge", rejected[0]["reason"])
+                evidence.assert_not_called()
+
+    def test_reverse_lookup_cannot_launder_a_main_bound_pr(self) -> None:
+        sha = "3" * 40
+        commit = {"sha": sha, "subject": "issue reference (#2961)"}
+        candidates = [self._rest(2961, sha, base="main")]
+
+        (verified, rejected), evidence = self._audit(
+            commit, None, fetch_prs_for_commit=lambda _sha: candidates,
+        )
+
+        self.assertEqual(verified, [])
+        self.assertIn("strict matches=0", rejected[0]["reason"])
+        evidence.assert_not_called()
+
+    def test_reverse_lookup_rejects_meta_that_contradicts_its_rest_association(self) -> None:
+        sha = "4" * 40
+        commit = {"sha": sha, "subject": "issue reference (#2961)"}
+        candidates = [self._rest(2961, sha)]
+        dishonest_meta = self._meta(2961, sha, base="main")
+
+        (verified, rejected), evidence = self._audit(
+            commit, dishonest_meta, fetch_prs_for_commit=lambda _sha: candidates,
+        )
+
+        self.assertEqual(verified, [])
+        self.assertIn("reverse-resolved PR metadata rejected", rejected[0]["reason"])
+        self.assertIn("not the audited integration branch", rejected[0]["reason"])
+        evidence.assert_not_called()
+
+    def test_suffix_path_accepts_only_full_provenance(self) -> None:
+        sha = "5" * 40
+        commit = {"sha": sha, "subject": "fix: integrated (#2905)"}
+
+        (verified, rejected), evidence = self._audit(
+            commit, self._meta(2905, sha),
+        )
+
+        self.assertEqual(rejected, [])
+        self.assertEqual([item["pr_number"] for item in verified], [2905])
+        evidence.assert_called_once()
+
+    def test_reverse_lookup_accepts_a_single_strict_association(self) -> None:
+        sha = "6" * 40
+        commit = {"sha": sha, "subject": "issue reference without PR suffix"}
+        candidates = [self._rest(2961, sha), self._rest(2962, "7" * 40, base="main")]
+
+        verified, rejected = audit_integrated_commits(
+            [commit], lambda number: self._meta(number, sha),
+            lambda _meta: (True, "valid evidence"),
+            fetch_prs_for_commit=lambda _sha: candidates,
+            integration_branch=self.branch,
+        )
+
+        self.assertEqual(rejected, [])
+        self.assertEqual([item["pr_number"] for item in verified], [2961])
+
+    def test_missing_integration_branch_is_a_contract_error(self) -> None:
+        with self.assertRaises(TypeError):
+            audit_integrated_commits(
+                [{"sha": "8" * 40, "subject": "fix (#2908)"}],
+                lambda _number: self._meta(2908, "8" * 40),
+                lambda _meta: True,
+            )
 
 if __name__ == "__main__":
     unittest.main()

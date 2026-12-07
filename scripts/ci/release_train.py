@@ -1674,24 +1674,15 @@ def run_release_train(
                     )
                     return evidence_ok, evidence_reason
 
-                try:
-                    verified_integrated, unverified_integrated = audit_integrated_commits(
-                        integrated_commits, gh.get_pr_metadata_for_integration_audit, _verify_integrated_pr,
-                        repo_dir=tmpdir,
-                        fetch_commit=lambda sha: gh._git_remote(
-                            ["fetch", "--no-tags", "origin", "--", sha], cwd=tmpdir,
-                        ),
-                        fetch_prs_for_commit=gh.list_prs_for_commit,
-                        integration_branch=today_branch,
-                    )
-                except TypeError as exc:
-                    # Preserve compatibility with legacy test doubles that
-                    # still expose the original three-positional-argument API.
-                    if "unexpected keyword argument" not in str(exc):
-                        raise
-                    verified_integrated, unverified_integrated = audit_integrated_commits(
-                        integrated_commits, gh.get_pr_metadata_for_integration_audit, _verify_integrated_pr,
-                    )
+                verified_integrated, unverified_integrated = audit_integrated_commits(
+                    integrated_commits, gh.get_pr_metadata_for_integration_audit, _verify_integrated_pr,
+                    repo_dir=tmpdir,
+                    fetch_commit=lambda sha: gh._git_remote(
+                        ["fetch", "--no-tags", "origin", "--", sha], cwd=tmpdir,
+                    ),
+                    fetch_prs_for_commit=gh.list_prs_for_commit,
+                    integration_branch=today_branch,
+                )
                 _emit_integration_diagnostics(gh, verified_integrated, today_branch)
                 if unverified_integrated:
                     details = "; ".join(

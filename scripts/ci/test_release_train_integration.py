@@ -84,11 +84,14 @@ class IntegrationProtectionTests(unittest.TestCase):
                 raise RuntimeError("PR unavailable")
             return {
                 "number": number, "head": "head-sha",
+                "state": "MERGED", "mergedAt": "2026-12-06T00:00:00Z",
+                "baseRefName": "release/2026-12-06",
                 "mergeCommit": {"oid": "a" * 40},
             }
 
         verified, unverified = audit_integrated_commits(
             commits, fetch, lambda meta: (meta["number"] == 12, "2/2 evidence missing"),
+            integration_branch="release/2026-12-06",
         )
         self.assertEqual(fetched, [12, 13])
         self.assertEqual([item["pr_number"] for item in verified], [12])
@@ -99,8 +102,14 @@ class IntegrationProtectionTests(unittest.TestCase):
         commits = [{"sha": "a" * 40, "subject": "tampered content (#14)"}]
         verified, unverified = audit_integrated_commits(
             commits,
-            lambda _number: {"number": 14, "mergeCommit": {"oid": "b" * 40}},
+            lambda _number: {
+                "number": 14, "state": "MERGED",
+                "mergedAt": "2026-12-06T00:00:00Z",
+                "baseRefName": "release/2026-12-06",
+                "mergeCommit": {"oid": "b" * 40},
+            },
             lambda _meta: True,
+            integration_branch="release/2026-12-06",
         )
         self.assertEqual(verified, [])
         self.assertIn("does not match", unverified[0]["reason"])
