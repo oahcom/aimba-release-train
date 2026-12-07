@@ -111,7 +111,7 @@ class ReleaseTrainTests(unittest.TestCase):
         stage_one = run.call_args_list[0].args[0]
         self.assertEqual(stage_one[stage_one.index("--json") + 1], "number,title,headRefOid,baseRefName,isDraft,labels,createdAt,updatedAt")
         self.assertNotIn("mergeable", stage_one[stage_one.index("--json") + 1])
-        self.assertEqual(sleep.call_args_list[0].args, (0.5,))
+        self.assertTrue(0.5 <= sleep.call_args_list[0].args[0] <= 0.625)
 
     def test_list_ready_prs_preserves_requested_release_base_when_metadata_omits_base_name(self) -> None:
         from unittest import mock
@@ -230,7 +230,9 @@ class ReleaseTrainTests(unittest.TestCase):
              mock.patch("scripts.ci.release_train.time.sleep") as sleep:
             self.assertEqual(gh._run_with_transient_retry(["gh", "pr", "view", "1"], attempts=3), "{}")
         self.assertEqual(run.call_count, 3)
-        self.assertEqual([call.args[0] for call in sleep.call_args_list], [0.5, 1.0])
+        delays = [call.args[0] for call in sleep.call_args_list]
+        self.assertEqual(len(delays), 2)
+        self.assertTrue(0.5 <= delays[0] <= 0.625 and 1.0 <= delays[1] <= 1.25, delays)
 
         with mock.patch.object(gh, "_run", side_effect=RuntimeError("HTTP 502: Bad Gateway")) as failed, \
              mock.patch("scripts.ci.release_train.time.sleep") as sleep:
@@ -243,7 +245,7 @@ class ReleaseTrainTests(unittest.TestCase):
              mock.patch("scripts.ci.release_train.time.sleep") as timeout_sleep:
             self.assertEqual(gh._run_with_transient_retry(["gh", "pr", "view", "1"]), "{}")
         self.assertEqual(timeout_retry.call_count, 2)
-        self.assertEqual(timeout_sleep.call_args_list[0].args, (0.5,))
+        self.assertTrue(0.5 <= timeout_sleep.call_args_list[0].args[0] <= 0.625)
 
         with mock.patch.object(gh, "_run", side_effect=RuntimeError("authentication failed")) as nontransient, \
              mock.patch("scripts.ci.release_train.time.sleep") as no_sleep:
