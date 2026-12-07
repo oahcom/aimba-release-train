@@ -11,11 +11,16 @@ from unittest import mock
 
 from scripts.ci import release_train_status
 from scripts.ci.gh_transient_retry import (
+    RateLimitExceededError,
+    check_github_rate_limit_budget,
+    enrich_pr_with_rest_fallback,
     is_not_found_error,
+    is_rate_limit_error,
     is_transient_error,
     run_git_clone_with_retry,
     run_with_transient_retry,
 )
+from scripts.ci import release_train as rt
 from scripts.ci.release_train import GitHubCLI
 
 
@@ -33,18 +38,28 @@ class TestTransientRetryClassifier(unittest.TestCase):
             "http2: GOAWAY received from api.github.com",
             "TLS connection error",
             "request timeout",
-            "HTTP 429: Too Many Requests",
-            "429 Too Many Requests",
-            "too many requests",
-            "HTTP 403: API rate limit exceeded",
-            "HTTP 403: You have exceeded a secondary rate limit",
-            "HTTP 403: abuse detection",
         ]
         for msg in transient_msgs:
             with self.subTest(msg=msg):
                 self.assertTrue(is_transient_error(RuntimeError(msg)))
+                self.assertFalse(is_rate_limit_error(RuntimeError(msg)))
 
         self.assertTrue(is_transient_error(subprocess.TimeoutExpired(["gh"], 10)))
+        self.assertFalse(is_rate_limit_error(subprocess.TimeoutExpired(["gh"], 10)))
+
+        rate_limit_msgs = [
+            "HTTP 429: Too Many Requests",
+            "429 Too Many Requests",
+            "too many requests",
+            "HTTP 403: API rate limit exceeded",
+            "HTTP 403: API rate limit exceeded; X-RateLimit-Remaining: 0",
+            "HTTP 403: You have exceeded a secondary rate limit",
+            "HTTP 403: abuse detection",
+        ]
+        for msg in rate_limit_msgs:
+            with self.subTest(rate_limit_msg=msg):
+                self.assertTrue(is_rate_limit_error(RuntimeError(msg)))
+                self.assertFalse(is_transient_error(RuntimeError(msg)))
 
         non_transient_msgs = [
             "gh: Bad Request (HTTP 400)",
@@ -64,6 +79,7 @@ class TestTransientRetryClassifier(unittest.TestCase):
         for msg in non_transient_msgs:
             with self.subTest(msg=msg):
                 self.assertFalse(is_transient_error(RuntimeError(msg)))
+                self.assertFalse(is_rate_limit_error(RuntimeError(msg)))
 
         self.assertTrue(is_not_found_error("gh: Not Found (HTTP 404)"))
         self.assertTrue(is_not_found_error("release not found"))
@@ -356,7 +372,7 @@ class TestReleaseTrainStatusTransientRetry(unittest.TestCase):
     def test_get_check_runs_retries_rate_limits_and_fails_closed_on_permission_403(self) -> None:
         gh = GitHubCLI("oahcom/AiMemoryBrainArchitecture")
         payload = json.dumps({"check_runs": [{"name": "CI", "status": "completed", "conclusion": "success"}]})
-        for message in ("HTTP 429: Too Many Requests", "HTTP 403: API rate limit exceeded"):
+        for message in ("HTTP 429: Too Many Requests", "HTTP 403: API rate limit exceeded; Retry-After: 5"):
             with self.subTest(message=message):
                 with mock.patch.object(gh, "_run", side_effect=[RuntimeError(message), payload]) as run_mock, \
                      mock.patch("scripts.ci.release_train.time.sleep") as sleep_mock:
@@ -372,7 +388,7 @@ class TestReleaseTrainStatusTransientRetry(unittest.TestCase):
 
     def test_cleanup_unlock_protection_put_retries_and_preserves_payload(self) -> None:
         gh = GitHubCLI("oahcom/AiMemoryBrainArchitecture", dry_run=False)
-        for message in ("unexpected EOF", "HTTP 429: Too Many Requests", "HTTP 403: API rate limit exceeded"):
+        for message in ("unexpected EOF", "HTTP 429: Too Many Requests", "HTTP 403: API rate limit exceeded; Retry-After: 3"):
             with self.subTest(message=message):
                 with mock.patch.object(gh, "_run", side_effect=[RuntimeError(message), "{}"]) as run_mock, \
                      mock.patch("scripts.ci.release_train.time.sleep") as sleep_mock:
@@ -445,7 +461,7 @@ class TestReleaseTrainStatusTransientRetry(unittest.TestCase):
                 [{"body": "first comment"}], [{"body": "second comment"}],
             ]),
         }
-        for graphql_error in ("Post https://api.github.com/graphql: EOF", "HTTP 403: API rate limit exceeded"):
+        for graphql_error in ("Post https://api.github.com/graphql: EOF", "HTTP 502: Bad Gateway"):
             with self.subTest(graphql_error=graphql_error):
                 calls = []
 
@@ -470,6 +486,40 @@ class TestReleaseTrainStatusTransientRetry(unittest.TestCase):
                 self.assertEqual(sum(call[1:3] == ["pr", "view"] for call in calls), 3)
                 self.assertEqual(len([call for call in calls if "pulls/2959" in call[-1]]), 1)
                 self.assertEqual(sleep_mock.call_count, 2)
+
+    def test_list_ready_prs_does_not_amplify_rest_on_graphql_rate_limit(self) -> None:
+        gh = GitHubCLI("oahcom/AiMemoryBrainArchitecture")
+        metadata = json.dumps([{
+            "number": 2959, "title": "candidate", "headRefOid": "oldsha",
+            "baseRefName": "main", "isDraft": False, "labels": [],
+        }])
+        for graphql_error in (
+            "HTTP 403: API rate limit exceeded; X-RateLimit-Remaining: 0",
+            "HTTP 429: Too Many Requests; Retry-After: 300",
+            "HTTP 403: You have exceeded a secondary rate limit; Retry-After: 300",
+        ):
+            with self.subTest(graphql_error=graphql_error):
+                calls: list[list[str]] = []
+
+                def fake_run(args, **kwargs):
+                    calls.append(list(args))
+                    if args[1:3] == ["pr", "list"]:
+                        return metadata
+                    if args[1:3] == ["pr", "view"]:
+                        raise RuntimeError(graphql_error)
+                    if args[:3] == ["gh", "api", "rate_limit"]:
+                        return json.dumps({"resources": {
+                            "core": {"limit": 5000, "remaining": 5000, "reset": 1800000000},
+                            "graphql": {"limit": 5000, "remaining": 0, "reset": 1800003600},
+                        }})
+                    raise AssertionError(f"REST amplification must not run on rate limit: {args}")
+
+                with mock.patch.object(gh, "_run", side_effect=fake_run), \
+                     mock.patch("scripts.ci.release_train.time.sleep") as sleep_mock:
+                    with self.assertRaises(RateLimitExceededError):
+                        gh.list_ready_prs()
+                self.assertEqual([c for c in calls if "pulls/2959" in c[-1]], [])
+                sleep_mock.assert_not_called()
 
     def test_list_ready_prs_does_not_use_rest_fallback_for_permission_403(self) -> None:
         gh = GitHubCLI("oahcom/AiMemoryBrainArchitecture")
@@ -531,6 +581,172 @@ class TestReleaseTrainStatusTransientRetry(unittest.TestCase):
         )
         self.assertEqual(details["comments"], [{"body": "c1"}, {"body": "c2"}])
         self.assertEqual(len(seen_calls), 4)
+
+
+
+class TestRateLimitRecoveryAndBudgetPreflight(unittest.TestCase):
+    def test_reset_aware_short_wait_via_headers_and_rate_limit_query(self) -> None:
+        sleeps: list[float] = []
+        logs: list[str] = []
+        calls = 0
+
+        def header_op() -> str:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise RuntimeError("HTTP 403: API rate limit exceeded; X-RateLimit-Remaining: 0; X-RateLimit-Reset: 1050")
+            return "recovered"
+
+        res = run_with_transient_retry(
+            header_op,
+            attempts=2,
+            sleep_fn=sleeps.append,
+            clock_fn=lambda: 1000.0,
+            max_rate_limit_wait_seconds=120.0,
+            reset_buffer_seconds=2.0,
+            log_fn=logs.append,
+        )
+        self.assertEqual(res, "recovered")
+        self.assertEqual(calls, 2)
+        self.assertEqual(sleeps, [52.0])
+        self.assertTrue(any("decision=wait" in line for line in logs))
+
+        sleeps.clear()
+        q_calls = 0
+
+        def no_header_op() -> str:
+            nonlocal q_calls
+            q_calls += 1
+            if q_calls == 1:
+                raise RuntimeError("HTTP 403: API rate limit exceeded")
+            return "ok-via-query"
+
+        res2 = run_with_transient_retry(
+            no_header_op,
+            attempts=2,
+            sleep_fn=sleeps.append,
+            clock_fn=lambda: 2000.0,
+            max_rate_limit_wait_seconds=60.0,
+            reset_buffer_seconds=2.0,
+            rate_limit_query_fn=lambda: {
+                "resources": {
+                    "core": {"limit": 5000, "remaining": 0, "reset": 2030},
+                    "graphql": {"limit": 5000, "remaining": 4000, "reset": 2500},
+                }
+            },
+            log_fn=logs.append,
+        )
+        self.assertEqual(res2, "ok-via-query")
+        self.assertEqual(sleeps, [32.0])
+
+    def test_long_reset_fails_fast_without_sleep_and_exposes_metadata(self) -> None:
+        sleeps: list[float] = []
+        logs: list[str] = []
+        calls = 0
+
+        def exhausted_op() -> str:
+            nonlocal calls
+            calls += 1
+            raise RuntimeError("HTTP 403: API rate limit exceeded; X-RateLimit-Remaining: 0; X-RateLimit-Reset: 2800")
+
+        with self.assertRaises(RateLimitExceededError) as ctx:
+            run_with_transient_retry(
+                exhausted_op,
+                attempts=3,
+                sleep_fn=sleeps.append,
+                clock_fn=lambda: 1000.0,
+                max_rate_limit_wait_seconds=120.0,
+                log_fn=logs.append,
+            )
+        self.assertEqual(calls, 1)
+        self.assertEqual(sleeps, [])
+        self.assertEqual(ctx.exception.reset_epoch, 2800)
+        self.assertEqual(ctx.exception.remaining, 0)
+        self.assertAlmostEqual(ctx.exception.wait_seconds or 0.0, 1802.0)
+        self.assertTrue(any("decision=fail_fast" in line for line in logs))
+
+    def test_enrich_pr_with_rest_fallback_blocks_rate_limit_and_allows_502(self) -> None:
+        rest_mock = mock.Mock(return_value={"headRefOid": "abc"})
+        with self.assertRaisesRegex(RuntimeError, "rate limit"):
+            enrich_pr_with_rest_fallback(
+                lambda: (_ for _ in ()).throw(RuntimeError("HTTP 403: API rate limit exceeded")),
+                rest_mock,
+            )
+        rest_mock.assert_not_called()
+
+        res = enrich_pr_with_rest_fallback(
+            lambda: (_ for _ in ()).throw(RuntimeError("HTTP 502: Bad Gateway")),
+            rest_mock,
+        )
+        self.assertEqual(res, {"headRefOid": "abc"})
+        rest_mock.assert_called_once()
+
+    def test_check_github_rate_limit_budget_pass_wait_and_fail_fast(self) -> None:
+        ok_payload = json.dumps({"resources": {
+            "core": {"limit": 5000, "remaining": 4500, "reset": 2000},
+            "graphql": {"limit": 5000, "remaining": 4800, "reset": 2000},
+        }})
+        sleeps: list[float] = []
+        result = check_github_rate_limit_budget(
+            lambda _cmd: ok_payload,
+            min_core_remaining=100,
+            min_graphql_remaining=50,
+            sleep_fn=sleeps.append,
+            clock_fn=lambda: 1000.0,
+        )
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["waited_seconds"], 0.0)
+        self.assertEqual(sleeps, [])
+
+        low_short = json.dumps({"resources": {
+            "core": {"limit": 5000, "remaining": 10, "reset": 1040},
+            "graphql": {"limit": 5000, "remaining": 4000, "reset": 2000},
+        }})
+        responses = iter([low_short, ok_payload])
+        logs: list[str] = []
+        recovered = check_github_rate_limit_budget(
+            lambda _cmd: next(responses),
+            min_core_remaining=100,
+            min_graphql_remaining=50,
+            max_wait_seconds=120.0,
+            reset_buffer_seconds=2.0,
+            sleep_fn=sleeps.append,
+            clock_fn=lambda: 1000.0,
+            log_fn=logs.append,
+        )
+        self.assertTrue(recovered["ok"])
+        self.assertEqual(sleeps, [42.0])
+        self.assertTrue(any("decision=wait" in line for line in logs))
+
+        sleeps.clear()
+        low_long = json.dumps({"resources": {
+            "core": {"limit": 5000, "remaining": 4000, "reset": 2000},
+            "graphql": {"limit": 5000, "remaining": 5, "reset": 3600},
+        }})
+        with self.assertRaises(RateLimitExceededError) as ctx:
+            check_github_rate_limit_budget(
+                lambda _cmd: low_long,
+                min_core_remaining=100,
+                min_graphql_remaining=50,
+                max_wait_seconds=120.0,
+                sleep_fn=sleeps.append,
+                clock_fn=lambda: 1000.0,
+                log_fn=logs.append,
+            )
+        self.assertEqual(sleeps, [])
+        self.assertEqual(ctx.exception.resource, "graphql")
+        self.assertEqual(ctx.exception.reset_epoch, 3600)
+
+    def test_main_blocks_before_run_release_train_when_rate_limit_budget_exhausted(self) -> None:
+        with mock.patch.object(
+            rt,
+            "check_github_rate_limit_budget",
+            side_effect=RateLimitExceededError("budget exhausted", resource="core", remaining=0, reset_epoch=9999),
+        ) as budget_mock, mock.patch.object(rt, "run_release_train") as train_mock:
+            with self.assertRaises(RateLimitExceededError):
+                rt.main(["--dry-run"])
+        budget_mock.assert_called_once()
+        train_mock.assert_not_called()
 
 
 if __name__ == "__main__":

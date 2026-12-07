@@ -28,7 +28,10 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from gh_transient_retry import enrich_pr_via_rest, enrich_pr_with_rest_fallback, is_not_found_error, resolve_pr_number_by_commit_sha, run_git_clone_with_retry, run_with_transient_retry
+try:
+    from .gh_transient_retry import check_github_rate_limit_budget, enrich_pr_via_rest, enrich_pr_with_rest_fallback, is_not_found_error, resolve_pr_number_by_commit_sha, run_git_clone_with_retry, run_with_transient_retry
+except ImportError:
+    from gh_transient_retry import check_github_rate_limit_budget, enrich_pr_via_rest, enrich_pr_with_rest_fallback, is_not_found_error, resolve_pr_number_by_commit_sha, run_git_clone_with_retry, run_with_transient_retry
 import release_approval as ra
 import release_train_status
 from release_train_integration import (
@@ -854,10 +857,10 @@ class GitHubCLI:
         run_kwargs = {k: v for k, v in (("cwd", cwd), ("env", env), ("timeout", timeout), ("input_text", input_text)) if v is not None}
         return run_with_transient_retry(
             lambda: self._run(args, **run_kwargs),
-            attempts=attempts,
-            backoff_seconds=backoff_seconds,
+            attempts=attempts, backoff_seconds=backoff_seconds,
             jitter_ratio=jitter_ratio,
             sleep_fn=time.sleep,
+            rate_limit_query_fn=lambda: json.loads(self._run(["gh", "api", "rate_limit"])),
         )
 
     def _gh_exists(self, args: Sequence[str], *, timeout: int = 60) -> bool:
@@ -2430,17 +2433,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.revert_tag:
         print(json.dumps(emergency_revert_tag(args.repo, args.revert_tag, lock_file=args.lock_file, timeout_seconds=args.timeout_per_pr), ensure_ascii=False, indent=2))
         return 0
+    check_github_rate_limit_budget(GitHubCLI(args.repo, dry_run=args.dry_run)._run)
     summary = run_release_train(
-        args.repo,
-        dry_run=args.dry_run,
-        lock_file=args.lock_file,
-        timeout_per_pr=args.timeout_per_pr,
-        batch_size=args.batch_size,
+        args.repo, dry_run=args.dry_run, lock_file=args.lock_file,
+        timeout_per_pr=args.timeout_per_pr, batch_size=args.batch_size,
         require_review_evidence=not bool(args.allow_missing_review_evidence),
-        chatgpt_eval_cmd=args.chatgpt_eval_cmd,
-        approval_issue=args.approval_issue,
-        session_db=args.session_db,
-        status_file=args.status_file,
+        chatgpt_eval_cmd=args.chatgpt_eval_cmd, approval_issue=args.approval_issue,
+        session_db=args.session_db, status_file=args.status_file,
     )
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0
