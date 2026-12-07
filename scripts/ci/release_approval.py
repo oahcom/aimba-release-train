@@ -368,8 +368,14 @@ def _build_stage1_roster_block(
     }
     if owner_statuses is not None:
         for raw_oid, raw_status in owner_statuses.items():
-            oid = str(raw_oid).strip().upper()
-            status = str(raw_status).strip().upper()
+            if not isinstance(raw_oid, str):
+                raise ValueError(f"owner_statuses key must be a string, got {type(raw_oid).__name__}")
+            if not isinstance(raw_status, str):
+                raise ValueError(
+                    f"Invalid Stage 1 roster status {raw_status!r} for Owner {raw_oid!r} (must be a string)"
+                )
+            oid = raw_oid.strip().upper()
+            status = raw_status.strip().upper()
             if status not in _ALLOWED_ROSTER_STATUSES:
                 raise ValueError(
                     f"Invalid Stage 1 roster status {raw_status!r} for Owner {oid} "
@@ -379,10 +385,16 @@ def _build_stage1_roster_block(
                 raise ValueError(f"owner_statuses includes non-impacted or unknown Owner {raw_oid!r}")
             if oid == current_owner and status == "APPROVED":
                 raise ValueError(f"Current Stage 1 reviewer Owner {current_owner} cannot be pre-marked APPROVED")
-            if oid in verified_statuses and verified_statuses[oid] != status:
+            if oid in verified_statuses:
+                if verified_statuses[oid] != status:
+                    raise ValueError(
+                        f"owner_statuses conflicts with prior_module_approvals for Owner {oid}: "
+                        f"{status!r} != {verified_statuses[oid]!r}"
+                    )
+            elif status in ("APPROVED", "REJECTED"):
                 raise ValueError(
-                    f"owner_statuses conflicts with prior_module_approvals for Owner {oid}: "
-                    f"{status!r} != {verified_statuses[oid]!r}"
+                    f"owner_statuses cannot mark Owner {oid} as {status} without a matching "
+                    "prior_module_approvals record for this release_sha"
                 )
             resolved_statuses[oid] = status
 

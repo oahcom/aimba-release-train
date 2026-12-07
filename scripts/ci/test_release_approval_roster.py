@@ -64,6 +64,13 @@ class Stage1ImpactedOwnerRosterTests(unittest.TestCase):
             verdict="APPROVE",
             summary="Storage and forget fence invariants verified.",
         )
+        prior_e = ra.OwnerApproval(
+            owner="E",
+            release_sha=SHA,
+            session_id="11111111-1111-4111-8111-111111111112",
+            verdict="APPROVE",
+            summary="Compiler pass and ABI invariants verified.",
+        )
         prompt = ra.build_owner_review_prompt(
             REPO_ROOT,
             "H",
@@ -73,7 +80,7 @@ class Stage1ImpactedOwnerRosterTests(unittest.TestCase):
             pr_numbers=[2949],
             changed_files=self.changed_dehi,
             diff_summary="3 files changed",
-            prior_module_approvals=[prior_d],
+            prior_module_approvals=[prior_d, prior_e],
             impacted_owners=["D", "E", "H", "I"],
             owner_statuses={"D": "APPROVED", "E": "APPROVED", "H": "PENDING", "I": "PENDING"},
         )
@@ -169,6 +176,52 @@ class Stage1ImpactedOwnerRosterTests(unittest.TestCase):
                 self.config,
                 prior_module_approvals=[prior_rej],
                 owner_statuses={"D": "APPROVED"},
+                **base_kwargs,
+            )
+
+        # 6. Unbacked APPROVED or REJECTED without matching prior_module_approvals -> Fail-Closed
+        with self.assertRaisesRegex(ValueError, "without a matching prior_module_approvals"):
+            ra.build_owner_review_prompt(
+                REPO_ROOT,
+                "H",
+                self.config,
+                owner_statuses={"I": "APPROVED"},
+                **base_kwargs,
+            )
+        with self.assertRaisesRegex(ValueError, "without a matching prior_module_approvals"):
+            ra.build_owner_review_prompt(
+                REPO_ROOT,
+                "H",
+                self.config,
+                owner_statuses={"I": "REJECTED"},
+                **base_kwargs,
+            )
+
+        # 7. Valid status (PENDING) cannot overwrite verified prior_module_approvals -> Fail-Closed
+        prior_ok = ra.OwnerApproval(
+            owner="D",
+            release_sha=SHA,
+            session_id="22222222-2222-4222-8222-222222222223",
+            verdict="APPROVE",
+            summary="Storage and forget fence invariants verified.",
+        )
+        with self.assertRaisesRegex(ValueError, "conflicts with prior_module_approvals"):
+            ra.build_owner_review_prompt(
+                REPO_ROOT,
+                "H",
+                self.config,
+                prior_module_approvals=[prior_ok],
+                owner_statuses={"D": "PENDING"},
+                **base_kwargs,
+            )
+
+        # 8. Non-string status value -> Fail-Closed
+        with self.assertRaisesRegex(ValueError, "must be a string"):
+            ra.build_owner_review_prompt(
+                REPO_ROOT,
+                "H",
+                self.config,
+                owner_statuses={"I": None},  # type: ignore[dict-item]
                 **base_kwargs,
             )
 
