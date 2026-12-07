@@ -32,12 +32,14 @@ try:
         ALLOWED_ROSTER_STATUSES as _ALLOWED_ROSTER_STATUSES,
         build_stage1_roster_block as _build_stage1_roster_block,
         map_changed_paths_to_owners,
+        sanitize_path_for_prompt,
     )
 except ImportError:
     from release_approval_roster import (  # type: ignore[no-redef]
         ALLOWED_ROSTER_STATUSES as _ALLOWED_ROSTER_STATUSES,
         build_stage1_roster_block as _build_stage1_roster_block,
         map_changed_paths_to_owners,
+        sanitize_path_for_prompt,
     )
 
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent / "config" / "release-owners.json"
@@ -374,7 +376,9 @@ def build_owner_review_prompt(
         )
 
     pr_list = ", ".join(f"#{n}" for n in pr_numbers) if pr_numbers else "(none)"
-    files_preview = "\n".join(f"- `{f}`" for f in changed_files[:80])
+    files_preview = "\n".join(
+        f"- `{sanitize_path_for_prompt(f)}`" for f in changed_files[:80]
+    )
     if len(changed_files) > 80:
         files_preview += f"\n- ... ({len(changed_files) - 80} more files)"
 
