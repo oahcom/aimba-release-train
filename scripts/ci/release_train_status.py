@@ -1,0 +1,720 @@
+#!/usr/bin/env python3
+"""Public release-train status and read-only PR boarding preflight."""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import errno
+import json
+import os
+import re
+import subprocess
+import tempfile
+import urllib.parse
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence
+
+DEFAULT_STATUS_FILE = "/var/lib/aimba-release-train/status.json"
+MAX_LOCK_HOLD_SECONDS = 5400
+
+
+def status_path_for_lock(lock_file: str) -> Path:
+    return Path(lock_file).parent / "status.json"
+
+
+def _safe_error(value: str) -> str:
+    text = str(value or "")
+
+    if re.search(
+        r"(?i)\b(?:prompt|system_prompt|developer_prompt|environment|env|"
+        r"environment_variables|env_vars)\s*[:=]",
+        text,
+    ):
+        return "[REDACTED]"
+
+    text = re.sub(
+        r"gh[pousr]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]+|Bearer\s+\S+",
+        "[REDACTED]",
+        text,
+        flags=re.IGNORECASE,
+    )
+    text = re.sub(
+        r"(?i)\b(?:GH_TOKEN|GITHUB_TOKEN|AIMBA_[A-Z0-9_]+)\s*[=:]\s*\S+",
+        "[REDACTED]",
+        text,
+    )
+    text = re.sub(r"(?i)\btoken\s*[=:]\s*\S+", "[REDACTED]", text)
+
+    return text[:500]
+
+
+def _int_list(values: Sequence[Any]) -> List[int]:
+    result = []
+    for value in values or ():
+        try:
+            result.append(int(value))
+        except (TypeError, ValueError):
+            continue
+    return result
+
+
+def write_train_status(
+    status_path: Any,
+    *,
+    state: str,
+    phase: str,
+    today_branch: str,
+    next_branch: str,
+    target_sha: str = "",
+    accepted_prs: Sequence[Any] = (),
+    ejected_prs: Sequence[Any] = (),
+    error: str = "",
+    started_at: str = "",
+    pid: Optional[int] = None,
+) -> bool:
+    path = Path(status_path)
+    now = dt.datetime.now(dt.timezone.utc).isoformat()
+
+    ejected = []
+    for item in ejected_prs or ():
+        if isinstance(item, dict):
+            try:
+                ejected.append({
+                    "number": int(item["number"]),
+                    "reason": _safe_error(item.get("reason") or "")[:200],
+                })
+            except (KeyError, TypeError, ValueError):
+                continue
+        else:
+            try:
+                ejected.append(int(item))
+            except (TypeError, ValueError):
+                continue
+
+    payload = {
+        "schema_version": 1,
+        "state": str(state),
+        "phase": str(phase),
+        "today_branch": str(today_branch),
+        "next_branch": str(next_branch),
+        "target_sha": str(target_sha),
+        "accepted_prs": _int_list(accepted_prs),
+        "ejected_prs": ejected,
+        "error": _safe_error(error),
+        "started_at": str(started_at),
+        "updated_at": now,
+        "pid": int(pid if pid is not None else os.getpid()),
+    }
+
+    tmp = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(
+            prefix=".release-status-", dir=str(path.parent)
+        )
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+        return True
+    except Exception:
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+        return False
+
+
+def read_train_status(status_path: Any) -> Optional[Dict[str, Any]]:
+    try:
+        data = json.loads(Path(status_path).read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+class _TrainStatusScope:
+    def __init__(
+        self,
+        lock_file: str,
+        dry_run: bool,
+        status_file: Optional[str] = None,
+    ):
+        self.path = (
+            Path(status_file)
+            if status_file
+            else status_path_for_lock(lock_file)
+        )
+        self.dry_run = dry_run
+        self.running = False
+        self.finished = False
+        self.today = ""
+        self.next = ""
+        self.started = ""
+        self.final: Dict[str, Any] = {}
+
+    def mark_running(
+        self,
+        today_branch: str,
+        next_branch: str,
+        phase: str = "started",
+    ) -> None:
+        if self.dry_run:
+            return
+
+        self.today = today_branch
+        self.next = next_branch
+        self.started = dt.datetime.now(dt.timezone.utc).isoformat()
+        self.running = True
+
+        write_train_status(
+            self.path,
+            state="running",
+            phase=phase,
+            today_branch=self.today,
+            next_branch=self.next,
+            started_at=self.started,
+        )
+
+    def mark_finished(
+        self,
+        *,
+        state: str,
+        phase: str,
+        target_sha: str = "",
+        accepted_prs: Sequence[Any] = (),
+        ejected_prs: Sequence[Any] = (),
+        error: str = "",
+    ) -> None:
+        if self.dry_run or not self.running:
+            return
+
+        self.final = {
+            "state": state,
+            "phase": phase,
+            "target_sha": target_sha,
+            "accepted_prs": accepted_prs,
+            "ejected_prs": ejected_prs,
+            "error": error,
+        }
+        self.finished = True
+
+    def __enter__(self) -> "_TrainStatusScope":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        if self.dry_run or not self.running:
+            return False
+
+        if exc is not None:
+            final = {
+                "state": "failed",
+                "phase": "failed",
+                "error": str(exc),
+            }
+        elif self.finished:
+            final = self.final
+        else:
+            return False
+
+        try:
+            write_train_status(
+                self.path,
+                today_branch=self.today,
+                next_branch=self.next,
+                started_at=self.started,
+                **final,
+            )
+        except Exception:
+            pass
+
+        return False
+
+
+def train_status_scope(
+    lock_file: str,
+    *,
+    dry_run: bool = False,
+    status_file: Optional[str] = None,
+) -> _TrainStatusScope:
+    return _TrainStatusScope(lock_file, dry_run, status_file=status_file)
+
+
+def classify_train_state(
+    *,
+    today_branch: str,
+    next_branch: str,
+    promoted_today: bool,
+    today_branch_locked: bool,
+    staging_branch_active: bool,
+    local_status: Optional[Dict[str, Any]] = None,
+    now: Optional[dt.datetime] = None,
+) -> Dict[str, Any]:
+    local_running = (
+        isinstance(local_status, dict)
+        and local_status.get("state") == "running"
+    )
+
+    if local_running:
+        pid = local_status.get("pid")
+        if pid is not None:
+            try:
+                pid = int(pid)
+                if pid <= 0:
+                    local_running = False
+                else:
+                    try:
+                        os.kill(pid, 0)
+                    except ProcessLookupError:
+                        local_running = False
+                    except PermissionError:
+                        pass
+                    except OSError as exc:
+                        if exc.errno == errno.ESRCH:
+                            local_running = False
+                        elif exc.errno == errno.EPERM:
+                            pass
+            except (TypeError, ValueError, OverflowError):
+                local_running = False
+
+    if local_running:
+        updated_at = local_status.get("updated_at")
+        if isinstance(updated_at, str) and updated_at.strip():
+            try:
+                updated_dt = dt.datetime.fromisoformat(
+                    updated_at.strip().replace("Z", "+00:00")
+                )
+                if updated_dt.tzinfo is None:
+                    updated_dt = updated_dt.replace(tzinfo=dt.timezone.utc)
+
+                ref_now = now or dt.datetime.now(dt.timezone.utc)
+                if ref_now.tzinfo is None:
+                    ref_now = ref_now.replace(tzinfo=dt.timezone.utc)
+
+                local_running = (
+                    (ref_now - updated_dt).total_seconds()
+                    <= MAX_LOCK_HOLD_SECONDS
+                )
+            except (TypeError, ValueError, OverflowError):
+                local_running = False
+
+    running = staging_branch_active or local_running
+
+    if running:
+        state = "TRAIN_RUNNING"
+        active = next_branch if promoted_today else None
+        reason = "Release train is running; wait for it to finish."
+    elif promoted_today:
+        state = "PROMOTED_TODAY_NEXT_OPEN"
+        active = next_branch
+        reason = "Today's release is promoted; board the next release branch."
+    elif not today_branch_locked:
+        state = "OPEN_FOR_INTEGRATION"
+        active = today_branch
+        reason = "Today's integration branch is open."
+    else:
+        state = "LOCKED_UNEXPECTED"
+        active = None
+        reason = "Today's branch is locked without today's promotion."
+
+    return {
+        "train_status": state,
+        "active_integration_branch": active,
+        "reason": reason,
+        "today_branch": today_branch,
+        "next_branch": next_branch,
+    }
+
+
+def _labels(pr: Dict[str, Any]) -> List[str]:
+    return [
+        str(item.get("name") if isinstance(item, dict) else item)
+        for item in (pr.get("labels") or [])
+    ]
+
+
+def _comments(pr: Dict[str, Any]) -> List[str]:
+    return [
+        str(item.get("body") or "") if isinstance(item, dict) else str(item)
+        for item in (pr.get("comments") or [])
+    ]
+
+
+def evaluate_pr_boarding(
+    pr_data: Dict[str, Any],
+    *,
+    train_state: Dict[str, Any],
+    required_checks: Sequence[str],
+    repo: str = "oahcom/AiMemoryBrainArchitecture",
+    require_ready_label: bool = False,
+) -> Dict[str, Any]:
+    import release_train as rt
+
+    number = pr_data.get("number")
+    head = str(pr_data.get("head_sha") or pr_data.get("headRefOid") or "")
+    base = str(pr_data.get("base_branch") or pr_data.get("baseRefName") or "")
+    state = str(pr_data.get("state") or "").lower()
+    draft = bool(pr_data.get("is_draft", pr_data.get("isDraft", False)))
+
+    labels = _labels(pr_data)
+    comments = _comments(pr_data)
+    expected = train_state.get("active_integration_branch")
+    reasons: List[str] = []
+    verdict_checks: List[Dict[str, Any]] = []
+
+    train = train_state.get("train_status")
+
+    if train in ("TRAIN_RUNNING", "LOCKED_UNEXPECTED"):
+        reasons.append(f"Train state blocks boarding: {train}.")
+
+    if state != "open":
+        reasons.append(f"PR state must be open (found {state or 'unknown'}).")
+
+    if draft:
+        reasons.append("Draft PR cannot board.")
+
+    allowed_bases = (
+        {"main", expected} if expected else {"main"}
+    )
+    if expected is not None and base not in allowed_bases:
+        reasons.append(
+            f"Base branch mismatch: expected {expected!r}, found {base!r}."
+        )
+
+    blocked = sorted(set(labels).intersection(rt.BLOCKING_LABELS))
+    if blocked:
+        reasons.append("Blocking labels: " + ", ".join(blocked))
+
+    if require_ready_label and rt.READY_LABEL not in labels:
+        reasons.append(f"Missing required label {rt.READY_LABEL}.")
+
+    checks_status, checks_detail = rt.evaluate_checks(
+        pr_data.get("check_runs") or [],
+        required=required_checks,
+    )
+    if checks_status != "SUCCESS":
+        reasons.append(
+            f"Required CI checks are {checks_status}: "
+            + ", ".join(checks_detail)
+        )
+
+    evidence_ok, evidence_reason = rt.verify_review_evidence(
+        comments, head
+    )
+
+    evidence_obj = None
+    if evidence_ok:
+        for body in reversed(comments):
+            for match in rt.REVIEW_EVIDENCE_RE.finditer(body or ""):
+                try:
+                    candidate = json.loads(match.group(1))
+                except (ValueError, TypeError):
+                    continue
+
+                if not isinstance(candidate, dict):
+                    continue
+
+                ev_sha = str(candidate.get("head_sha") or "").strip()
+                if (
+                    ev_sha
+                    and len(ev_sha) >= 12
+                    and (head.startswith(ev_sha) or ev_sha == head)
+                ):
+                    evidence_obj = candidate
+                    break
+
+            if evidence_obj is not None:
+                break
+
+    if not evidence_ok:
+        reasons.append("Review evidence invalid: " + evidence_reason)
+    elif evidence_obj is not None:
+        for role in ("reviewer_1_reply", "reviewer_2_reply"):
+            reply = evidence_obj.get(role)
+            if isinstance(reply, str) and reply.strip():
+                ok, reason = rt.parse_strict_final_verdict(reply)
+                verdict_checks.append({
+                    "role": role,
+                    "ok": ok,
+                    "reason": reason,
+                })
+                if not ok:
+                    reasons.append(
+                        f"{role} strict verdict rejected: {reason}"
+                    )
+
+    if not evidence_ok and any(
+        "<!-- AIMBA_REVIEW_EVIDENCE:" in body
+        and not rt.REVIEW_EVIDENCE_RE.search(body)
+        for body in comments
+    ):
+        reasons.append(
+            "AIMBA_REVIEW_EVIDENCE must be a single-line JSON comment."
+        )
+
+    # Select exactly one action using deterministic blocker priority.
+    if train == "TRAIN_RUNNING":
+        next_action = "Wait for the release train to finish, then rerun preflight."
+    elif train == "LOCKED_UNEXPECTED":
+        next_action = "Resolve the unexpected branch lock, then rerun preflight."
+    elif state != "open":
+        next_action = f"Reopen PR #{number}, then rerun preflight."
+    elif draft:
+        next_action = f"Mark PR #{number} ready for review, then rerun preflight."
+    elif expected is not None and base not in allowed_bases:
+        next_action = (
+            f"Run: gh api -X PATCH repos/{repo}/pulls/{number} "
+            f"-f base={expected}"
+        )
+    elif blocked:
+        next_action = (
+            "Resolve the blocking labels: " + ", ".join(blocked)
+            + ", then rerun preflight."
+        )
+    elif checks_status != "SUCCESS":
+        next_action = (
+            "Fix or wait for all six required CI checks to complete successfully, "
+            "then rerun preflight."
+        )
+    elif not evidence_ok or any(not item["ok"] for item in verdict_checks):
+        next_action = (
+            "Post a valid single-line AIMBA_REVIEW_EVIDENCE JSON comment "
+            "and ensure both reviewer replies have strict APPROVE verdicts, "
+            "then rerun preflight."
+        )
+    elif require_ready_label and rt.READY_LABEL not in labels:
+        next_action = (
+            f"Add the {rt.READY_LABEL} label to PR #{number}, then rerun preflight."
+        )
+    elif reasons:
+        next_action = "Resolve the remaining blocking reasons, then rerun preflight."
+    else:
+        if base == "main" and expected:
+            next_action = (
+                f"PR is eligible to board the 22:00 CST release train. "
+                f"For daytime integration, optionally run: gh api -X PATCH repos/{repo}/pulls/{number} -f base={expected}"
+            )
+        else:
+            next_action = "PR is ready to board the release train."
+
+    eligible = not reasons
+
+    return {
+        "eligible": eligible,
+        "pr_number": number,
+        "head_sha": head,
+        "base_branch": base,
+        "expected_base_branch": expected,
+        "train_status": train,
+        "checks_status": checks_status,
+        "checks_detail": checks_detail,
+        "review_evidence_ok": evidence_ok,
+        "review_evidence_reason": evidence_reason,
+        "provenance_verified": False,
+        "verdict_checks": verdict_checks,
+        "blocking_reasons": reasons,
+        "next_action": next_action,
+    }
+
+
+def _gh_api(path: str, *, paginate: bool = False) -> Any:
+    command = ["gh", "api"]
+    if paginate:
+        command.extend(["--paginate", "--slurp"])
+    command.append(path)
+
+    proc = subprocess.run(
+        command,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if proc.returncode:
+        raise RuntimeError(
+            f"gh api failed ({proc.returncode}): {_safe_error(proc.stderr)}"
+        )
+    return json.loads(proc.stdout)
+
+
+def _gh_optional(path: str) -> Optional[Any]:
+    try:
+        return _gh_api(path)
+    except Exception as exc:
+        message = str(exc).lower()
+        if "404" in message or "not found" in message:
+            return None
+        raise
+
+
+def run_preflight(
+    repo: str,
+    *,
+    pr_number: Optional[int] = None,
+    lock_file: str = "/var/lib/aimba-release-train/release-train.lock",
+    status_file: Optional[str] = None,
+    now: Optional[dt.datetime] = None,
+) -> Dict[str, Any]:
+    import release_train as rt
+
+    today, nxt = rt.daily_release_branches(now)
+    tag = rt.daily_release_tag(now)
+
+    local_path = (
+        Path(status_file)
+        if status_file
+        else status_path_for_lock(lock_file)
+    )
+    local = read_train_status(local_path)
+
+    default_path = Path(DEFAULT_STATUS_FILE)
+    if (
+        local is None
+        and not status_file
+        and local_path != default_path
+    ):
+        fallback = read_train_status(default_path)
+        if fallback is not None:
+            local = fallback
+            local_path = default_path
+
+    tag_ref = _gh_optional(f"repos/{repo}/git/ref/tags/{tag}")
+    protection = _gh_optional(
+        f"repos/{repo}/branches/"
+        f"{urllib.parse.quote(today, safe='')}/protection"
+    )
+    refs = _gh_api(
+        f"repos/{repo}/git/matching-refs/heads/release-staging/"
+    )
+
+    expected_staging_refs = {
+        f"refs/heads/{today.replace('release/', 'release-staging/', 1)}",
+        f"refs/heads/{nxt.replace('release/', 'release-staging/', 1)}",
+    }
+    staging_active = any(
+        isinstance(ref, dict) and ref.get("ref") in expected_staging_refs
+        for ref in (refs or [])
+    )
+
+    # GitHub returns lock_branch as {"enabled": bool}, not necessarily bool.
+    lb = protection.get("lock_branch") if isinstance(protection, dict) else None
+    locked = (
+        bool(lb.get("enabled"))
+        if isinstance(lb, dict)
+        else bool(lb)
+    )
+
+    train = classify_train_state(
+        today_branch=today,
+        next_branch=nxt,
+        promoted_today=tag_ref is not None,
+        today_branch_locked=locked,
+        staging_branch_active=staging_active,
+        local_status=local,
+        now=now,
+    )
+
+    result: Dict[str, Any] = {
+        "repo": repo,
+        "tag": tag,
+        **train,
+        "status_file": str(local_path),
+        "local_status": local,
+    }
+
+    if pr_number is not None:
+        pr = _gh_api(f"repos/{repo}/pulls/{int(pr_number)}")
+        comments = _gh_api(
+            f"repos/{repo}/issues/{int(pr_number)}/comments?per_page=100",
+            paginate=True,
+        )
+        sha = str(pr.get("head", {}).get("sha") or "")
+        checks = _gh_api(
+            f"repos/{repo}/commits/{sha}/check-runs?per_page=100",
+            paginate=True,
+        )
+
+        comment_pages = (
+            comments
+            if isinstance(comments, list)
+            else []
+        )
+        flattened_comments = []
+        for page in comment_pages:
+            if isinstance(page, list):
+                flattened_comments.extend(page)
+            else:
+                flattened_comments.append(page)
+
+        check_pages = checks if isinstance(checks, list) else [checks]
+        merged_check_runs = []
+        for page in check_pages:
+            if isinstance(page, dict):
+                runs = page.get("check_runs") or []
+                if isinstance(runs, list):
+                    merged_check_runs.extend(runs)
+
+        pr_data = {
+            "number": pr.get("number"),
+            "head_sha": sha,
+            "base_branch": pr.get("base", {}).get("ref"),
+            "state": pr.get("state"),
+            "is_draft": pr.get("draft"),
+            "labels": pr.get("labels") or [],
+            "comments": flattened_comments,
+            "check_runs": merged_check_runs,
+        }
+
+        result["boarding"] = evaluate_pr_boarding(
+            pr_data,
+            train_state=train,
+            required_checks=rt.load_required_checks(),
+            repo=repo,
+        )
+        result["eligible"] = result["boarding"]["eligible"]
+
+    return result
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Read-only release train status/preflight"
+    )
+    parser.add_argument(
+        "--repo",
+        default="oahcom/AiMemoryBrainArchitecture",
+    )
+    parser.add_argument("--pr", type=int, default=None)
+    parser.add_argument(
+        "--lock-file",
+        default="/var/lib/aimba-release-train/release-train.lock",
+    )
+    parser.add_argument("--status-file", default=None)
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+
+    try:
+        result = run_preflight(
+            args.repo,
+            pr_number=args.pr,
+            lock_file=args.lock_file,
+            status_file=args.status_file,
+        )
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return int(
+            args.pr is not None and not result.get("eligible", False)
+        )
+    except Exception as exc:
+        print(json.dumps(
+            {"error": _safe_error(str(exc))},
+            ensure_ascii=False,
+            indent=2,
+        ))
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
