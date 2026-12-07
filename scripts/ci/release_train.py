@@ -27,6 +27,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from gh_transient_retry import is_not_found_error, is_transient_error, run_git_clone_with_retry, run_with_transient_retry
 import release_approval as ra
 import release_train_status
 from release_train_integration import (
@@ -822,15 +823,16 @@ class GitHubCLI:
         env: Optional[Dict[str, str]] = None,
         timeout: Optional[int] = 120,
     ) -> str:
-        proc = subprocess.run(
-            list(args),
-            input=input_text,
-            text=True,
-            capture_output=True,
-            cwd=cwd,
-            env=env,
-            timeout=timeout,
-        )
+        run_kwargs: Dict[str, Any] = {"text": True, "capture_output": True}
+        if input_text is not None:
+            run_kwargs["input"] = input_text
+        if cwd is not None:
+            run_kwargs["cwd"] = cwd
+        if env is not None:
+            run_kwargs["env"] = env
+        if timeout is not None:
+            run_kwargs["timeout"] = timeout
+        proc = subprocess.run(list(args), **run_kwargs)
         if proc.returncode != 0:
             raise RuntimeError(f"Command failed ({proc.returncode}): {' '.join(args)}\n{proc.stderr.strip()}")
         return proc.stdout
@@ -841,19 +843,39 @@ class GitHubCLI:
         *,
         attempts: int = 3,
         backoff_seconds: float = 0.5,
+        jitter_ratio: float = 0.25,
+        cwd: Optional[str] = None,
+        env: Optional[Dict[str, str]] = None,
+        timeout: Optional[int] = None,
+        input_text: Optional[str] = None,
     ) -> str:
-        """Retry bounded GitHub transient gateway failures without retrying other errors."""
-        for attempt in range(attempts):
-            try:
-                return self._run(args)
-            except RuntimeError as exc:
-                message = str(exc)
-                if not any(code in message for code in ("HTTP 502", "HTTP 503", "HTTP 504", "502 Bad Gateway", "503 Service Unavailable", "504 Gateway Timeout")):
-                    raise
-                if attempt + 1 >= attempts:
-                    raise
-                time.sleep(backoff_seconds * (2 ** attempt))
-        raise AssertionError("unreachable retry loop")
+        """Retry bounded read-only GitHub/git transient failures with exponential backoff + jitter."""
+        run_kwargs: Dict[str, Any] = {}
+        if cwd is not None:
+            run_kwargs["cwd"] = cwd
+        if env is not None:
+            run_kwargs["env"] = env
+        if timeout is not None:
+            run_kwargs["timeout"] = timeout
+        if input_text is not None:
+            run_kwargs["input_text"] = input_text
+        return run_with_transient_retry(
+            lambda: self._run(args, **run_kwargs),
+            attempts=attempts,
+            backoff_seconds=backoff_seconds,
+            jitter_ratio=jitter_ratio,
+            sleep_fn=time.sleep,
+        )
+
+    def _gh_exists(self, args: Sequence[str], *, timeout: int = 60) -> bool:
+        """Return True if resource exists, False ONLY on 404/Not Found; retry transient errors."""
+        try:
+            self._run_with_transient_retry(args, timeout=timeout)
+            return True
+        except RuntimeError as exc:
+            if is_not_found_error(str(exc)):
+                return False
+            raise
 
     def _git_remote(self, subargs: Sequence[str], *, cwd: Optional[str] = None, timeout: Optional[int] = 180) -> str:
         """Run a remote git command with GH_TOKEN injected strictly via env (zero argv /proc/cmdline or disk exposure)."""
@@ -874,6 +896,12 @@ class GitHubCLI:
         for idx, (k, v) in enumerate(cfg_items):
             env[f"GIT_CONFIG_KEY_{idx}"] = k
             env[f"GIT_CONFIG_VALUE_{idx}"] = v
+        if subargs and subargs[0] in ("fetch", "ls-remote"):
+            return self._run_with_transient_retry(["git", *subargs], cwd=cwd, env=env, timeout=timeout)
+        if subargs and subargs[0] == "clone":
+            return run_git_clone_with_retry(
+                subargs, lambda: self._run(["git", *subargs], cwd=cwd, env=env, timeout=timeout), sleep_fn=time.sleep,
+            )
         return self._run(["git", *subargs], cwd=cwd, env=env, timeout=timeout)
 
     def reconcile_main_protection(self, required_checks: Sequence[str], *, locked: bool = True) -> None:
@@ -892,7 +920,7 @@ class GitHubCLI:
             "allow_deletions": False,
             "lock_branch": locked,
         }
-        self._run(
+        self._run_with_transient_retry(
             ["gh", "api", "-X", "PUT", f"repos/{self.repo}/branches/main/protection", "--input", "-"],
             input_text=json.dumps(payload),
         )
@@ -904,7 +932,7 @@ class GitHubCLI:
         if self.dry_run:
             return
         payload = build_integration_protection_payload(required_checks, locked=locked)
-        self._run(
+        self._run_with_transient_retry(
             ["gh", "api", "-X", "PUT",
              f"repos/{self.repo}/branches/{urllib.parse.quote(branch, safe='')}/protection",
              "--input", "-"],
@@ -912,20 +940,10 @@ class GitHubCLI:
         )
 
     def branch_exists(self, branch: str) -> bool:
-        proc = subprocess.run(
-            ["gh", "api", f"repos/{self.repo}/git/ref/heads/{urllib.parse.quote(branch, safe='/')}"],
-            text=True, capture_output=True,
-            timeout=60,
-        )
-        if proc.returncode == 0:
-            return True
-        error = (proc.stderr or proc.stdout or "").lower()
-        if "404" in error or "not found" in error:
-            return False
-        raise RuntimeError(f"Unable to inspect branch {branch}: {error.strip()}")
+        return self._gh_exists(["gh", "api", f"repos/{self.repo}/git/ref/heads/{urllib.parse.quote(branch, safe='/')}"])
 
     def get_branch_sha(self, branch: str) -> str:
-        out = self._run([
+        out = self._run_with_transient_retry([
             "gh", "api",
             f"repos/{self.repo}/git/ref/heads/{urllib.parse.quote(branch, safe='/')}",
         ])
@@ -936,7 +954,7 @@ class GitHubCLI:
         return sha
 
     def compare_branches(self, base: str, head: str) -> Dict[str, Any]:
-        out = self._run([
+        out = self._run_with_transient_retry([
             "gh", "api",
             f"repos/{self.repo}/compare/"
             f"{urllib.parse.quote(base, safe='')}...{urllib.parse.quote(head, safe='')}",
@@ -956,7 +974,7 @@ class GitHubCLI:
         ], input_text=json.dumps({"sha": sha, "force": False}))
 
     def list_open_prs_by_base(self, base: str) -> List[Dict[str, Any]]:
-        out = self._run([
+        out = self._run_with_transient_retry([
             "gh", "pr", "list", "-R", self.repo, "--base", base,
             "--state", "open", "--limit", "1000", "--json", "number",
         ])
@@ -968,7 +986,7 @@ class GitHubCLI:
         self._run(["gh", "pr", "edit", str(pr_number), "-R", self.repo, "--base", new_base])
 
     def get_pr_metadata(self, pr_number: int) -> Dict[str, Any]:
-        out = self._run([
+        out = self._run_with_transient_retry([
             "gh", "pr", "view", str(pr_number), "-R", self.repo,
             "--json", "number,title,headRefOid,createdAt,isDraft,labels,statusCheckRollup,comments,baseRefName,state,mergedAt,mergeCommit,closingIssuesReferences,files",
         ])
@@ -976,35 +994,19 @@ class GitHubCLI:
 
     def list_open_prs_for_diagnostics(self) -> List[Dict[str, Any]]:
         """Fetch read-only open-PR issue/base metadata for integration diagnostics."""
-        out = self._run([
+        out = self._run_with_transient_retry([
             "gh", "pr", "list", "-R", self.repo, "--state", "open",
             "--limit", "1000", "--json", "number,baseRefName,closingIssuesReferences,files",
         ])
         return json.loads(out)
 
     def tag_exists(self, tag: str) -> bool:
-        proc = subprocess.run(
-            ["gh", "api", f"repos/{self.repo}/git/ref/tags/{urllib.parse.quote(tag, safe='')}"],
-            text=True, capture_output=True,
-            timeout=60,
-        )
-        if proc.returncode == 0:
-            return True
-        error = (proc.stderr or proc.stdout or "").lower()
-        if "404" in error or "not found" in error:
-            return False
-        raise RuntimeError(f"Unable to inspect tag {tag}: {error.strip()}")
+        return self._gh_exists(["gh", "api", f"repos/{self.repo}/git/ref/tags/{urllib.parse.quote(tag, safe='')}"])
 
     def ensure_branch(self, branch: str, sha: str) -> None:
         if self.dry_run:
             return
-        check = subprocess.run(
-            ["gh", "api", f"repos/{self.repo}/git/ref/heads/{branch}"],
-            text=True,
-            capture_output=True,
-            timeout=60,
-        )
-        if check.returncode != 0:
+        if not self.branch_exists(branch):
             self._run([
                 "gh", "api", "-X", "POST", f"repos/{self.repo}/git/refs",
                 "-f", f"ref=refs/heads/{branch}",
@@ -1033,7 +1035,7 @@ class GitHubCLI:
         )
 
     def get_branch_protection(self, branch: str) -> Dict[str, Any]:
-        out = self._run(["gh", "api", f"repos/{self.repo}/branches/{urllib.parse.quote(branch, safe='')}/protection"])
+        out = self._run_with_transient_retry(["gh", "api", f"repos/{self.repo}/branches/{urllib.parse.quote(branch, safe='')}/protection"])
         return json.loads(out)
 
     def _update_protection(self, branch: str, *, allow_force: Optional[bool], locked: bool) -> None:
@@ -1062,7 +1064,7 @@ class GitHubCLI:
             "lock_branch": locked,
             "allow_fork_syncing": bool((cur.get("allow_fork_syncing") or {}).get("enabled", False)),
         }
-        self._run(
+        self._run_with_transient_retry(
             ["gh", "api", "-X", "PUT", f"repos/{self.repo}/branches/{urllib.parse.quote(branch, safe='')}/protection", "--input", "-"],
             input_text=json.dumps(payload),
         )
@@ -1117,6 +1119,43 @@ class GitHubCLI:
                     )
                     raise last_exc
 
+    def _enrich_pr_via_rest(self, pr_number: int) -> Dict[str, Any]:
+        """Fetch PR enrichment through single-attempt REST calls after transient GraphQL failure."""
+        pull = json.loads(self._run(["gh", "api", f"repos/{self.repo}/pulls/{pr_number}"]))
+        head_sha = str(((pull.get("head") or {}).get("sha")) or "").strip()
+        if not head_sha:
+            raise ValueError(f"REST PR response for #{pr_number} has no head SHA")
+        check_runs = json.loads(self._run([
+            "gh", "api", f"repos/{self.repo}/commits/{head_sha}/check-runs?per_page=100",
+        ])).get("check_runs", [])
+        statuses = json.loads(self._run([
+            "gh", "api", f"repos/{self.repo}/commits/{head_sha}/status",
+        ])).get("statuses", [])
+        pages = json.loads(self._run([
+            "gh", "api", "--paginate", "--slurp",
+            f"repos/{self.repo}/issues/{pr_number}/comments?per_page=100",
+        ]))
+        rollup = [
+            {"name": check.get("name"), "conclusion": check.get("conclusion"), "state": check.get("status")}
+            for check in check_runs
+        ]
+        rollup.extend(
+            {"context": status.get("context"), "state": status.get("state")}
+            for status in statuses
+        )
+        if not isinstance(pages, list):
+            raise ValueError(f"Malformed REST comments response for PR #{pr_number}")
+        comments = [
+            comment
+            for page in pages
+            for comment in (page if isinstance(page, list) else [page])
+        ]
+        return {
+            "headRefOid": head_sha,
+            "statusCheckRollup": rollup,
+            "comments": [{"body": comment.get("body") or ""} for comment in comments],
+        }
+
     def list_ready_prs(self, *, today_branch: Optional[str] = None) -> List[CandidatePR]:
         bases = ["main"]
         if today_branch and re.fullmatch(r"release/\d{4}-\d{2}-\d{2}", today_branch) and today_branch not in bases:
@@ -1163,11 +1202,20 @@ class GitHubCLI:
             checks: Dict[str, str] = {}
             comments: List[str] = []
             if should_enrich:
-                detail_out = self._run_with_transient_retry([
-                    "gh", "pr", "view", str(num), "-R", self.repo,
-                    "--json", "headRefOid,statusCheckRollup,comments",
-                ])
-                details = json.loads(detail_out)
+                try:
+                    detail_out = self._run_with_transient_retry([
+                        "gh", "pr", "view", str(num), "-R", self.repo,
+                        "--json", "headRefOid,statusCheckRollup,comments",
+                    ])
+                except Exception as original_exc:
+                    if not is_transient_error(original_exc):
+                        raise
+                    try:
+                        details = self._enrich_pr_via_rest(num)
+                    except Exception:
+                        raise original_exc
+                else:
+                    details = json.loads(detail_out)
                 if not isinstance(details, dict):
                     raise ValueError(f"Malformed enrichment payload for PR #{num}: expected object")
                 if "headRefOid" in details:
@@ -1218,7 +1266,7 @@ class GitHubCLI:
         return candidates
 
     def get_check_runs(self, sha: str) -> List[Dict[str, Any]]:
-        out = self._run(["gh", "api", f"repos/{self.repo}/commits/{sha}/check-runs?per_page=100"])
+        out = self._run_with_transient_retry(["gh", "api", f"repos/{self.repo}/commits/{sha}/check-runs?per_page=100"])
         return json.loads(out).get("check_runs", [])
 
     def eject_pr(self, pr_number: int, reason: str) -> None:
@@ -1246,7 +1294,7 @@ class GitHubCLI:
         if not sha:
             return None
         if obj.get("type") == "tag":
-            tag_obj = json.loads(self._run(["gh", "api", f"repos/{self.repo}/git/tags/{sha}"]))
+            tag_obj = json.loads(self._run_with_transient_retry(["gh", "api", f"repos/{self.repo}/git/tags/{sha}"]))
             return str((tag_obj.get("object") or {}).get("sha") or "").strip() or None
         return sha
 
@@ -1255,24 +1303,20 @@ class GitHubCLI:
             return tag
         final_tag = tag
         for suffix in range(2, 10):
-            chk = subprocess.run(
-                ["gh", "api", f"repos/{self.repo}/git/ref/tags/{final_tag}"],
-                capture_output=True,
-                text=True,
-                timeout=60,
-            )
-            if chk.returncode != 0:
+            try:
+                tag_out = self._run_with_transient_retry([
+                    "gh", "api", f"repos/{self.repo}/git/ref/tags/{urllib.parse.quote(final_tag, safe='')}",
+                ], timeout=60)
+            except RuntimeError as exc:
+                if is_not_found_error(str(exc)):
+                    break
+                raise
+            if not tag_out.strip():
                 break
-            existing_sha = self._resolve_tag_commit_sha(json.loads(chk.stdout or "{}"))
+            existing_sha = self._resolve_tag_commit_sha(json.loads(tag_out))
             if existing_sha == target_sha:
                 # Idempotent recovery: tag already points to target_sha; ensure release exists and reuse tag
-                rel_chk = subprocess.run(
-                    ["gh", "release", "view", final_tag, "-R", self.repo],
-                    capture_output=True,
-                    text=True,
-                    timeout=60,
-                )
-                if rel_chk.returncode != 0:
+                if not self._gh_exists(["gh", "release", "view", final_tag, "-R", self.repo]):
                     self._run([
                         "gh", "release", "create", final_tag,
                         "-R", self.repo,
@@ -1962,7 +2006,7 @@ def run_release_train(
                     if approval_issue is not None:
                         if not session_db or not Path(session_db).is_file():
                             raise RuntimeError("--approval-issue requires a readable --session-db for Owner session provenance (Fail-Closed)")
-                        raw_payload = json.loads(gh._run(["gh", "api", "--paginate", "--slurp", f"repos/{repo}/issues/{approval_issue}/comments?per_page=100"]))
+                        raw_payload = json.loads(gh._run_with_transient_retry(["gh", "api", "--paginate", "--slurp", f"repos/{repo}/issues/{approval_issue}/comments?per_page=100"]))
                         raw_comments = [
                             c
                             for item in (raw_payload if isinstance(raw_payload, list) else [])

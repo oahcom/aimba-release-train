@@ -9,10 +9,15 @@ import json
 import os
 import re
 import subprocess
+import sys
 import tempfile
+import time
 import urllib.parse
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from gh_transient_retry import is_not_found_error, run_with_transient_retry
 
 DEFAULT_STATUS_FILE = "/var/lib/aimba-release-train/status.json"
 MAX_LOCK_HOLD_SECONDS = 5400
@@ -527,25 +532,27 @@ def _gh_api(path: str, *, paginate: bool = False) -> Any:
         command.extend(["--paginate", "--slurp"])
     command.append(path)
 
-    proc = subprocess.run(
-        command,
-        text=True,
-        capture_output=True,
-        check=False,
-    )
-    if proc.returncode:
-        raise RuntimeError(
-            f"gh api failed ({proc.returncode}): {_safe_error(proc.stderr)}"
+    def _run() -> Any:
+        proc = subprocess.run(
+            command,
+            text=True,
+            capture_output=True,
+            check=False,
         )
-    return json.loads(proc.stdout)
+        if proc.returncode:
+            raise RuntimeError(
+                f"gh api failed ({proc.returncode}): {_safe_error(proc.stderr)}"
+            )
+        return json.loads(proc.stdout)
+
+    return run_with_transient_retry(_run, sleep_fn=time.sleep)
 
 
 def _gh_optional(path: str) -> Optional[Any]:
     try:
         return _gh_api(path)
     except Exception as exc:
-        message = str(exc).lower()
-        if "404" in message or "not found" in message:
+        if is_not_found_error(str(exc)):
             return None
         raise
 
