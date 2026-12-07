@@ -555,6 +555,78 @@ class CommitToPullRequestResolutionTests(unittest.TestCase):
         )
         self.assertEqual(result["statusCheckRollup"], [])
 
+    def test_invalid_state_and_merged_at_timestamp_raise_runtime_error(self):
+        for updates in (
+            {"state": "merged"},
+            {"merged_at": ""},
+            {"merged_at": "not-a-timestamp"},
+        ):
+            item = associated_pr(**updates)
+            with self.subTest(updates=updates):
+                def runner(_args, rec=item):
+                    return json.dumps([[rec]])
+
+                with self.assertRaises(RuntimeError):
+                    resolve_merged_pr_for_commit_rest(
+                        runner,
+                        REPO,
+                        SHA,
+                        integration_branch=INTEGRATION_BRANCH,
+                    )
+
+    def test_non_string_commit_sha_fails_closed(self):
+        commits = [{"sha": int("1" * 40), "subject": "bad sha (#2949)"}]
+        resolver_calls = []
+
+        def resolver(sha):
+            resolver_calls.append(sha)
+            return MERGED_PR
+
+        verified, unverified = audit_integrated_commits(
+            commits,
+            lambda _number: valid_pr(),
+            lambda _meta: True,
+            resolve_commit_pr=resolver,
+        )
+
+        self.assertEqual(verified, [])
+        self.assertEqual(resolver_calls, [])
+        self.assertEqual(len(unverified), 1)
+        self.assertIn("integrated commit SHA is missing or invalid", unverified[0]["reason"])
+
+    def test_replay_fallback_rejects_wrong_base_branch(self):
+        replay_module = types.ModuleType("release_train_integration_evidence")
+        replay_module.verify_replay_patch_id = lambda *args, **kwargs: (
+            True,
+            "verified replay patch identity",
+        )
+        commit_sha = "b" * 40
+        commits = [{"sha": commit_sha, "subject": "replayed wrong base (#123)"}]
+        meta = {
+            "number": 123,
+            "state": "MERGED",
+            "baseRefName": "main",
+            "mergeCommit": {"oid": "c" * 40},
+        }
+
+        with mock.patch.dict(
+            sys.modules,
+            {"release_train_integration_evidence": replay_module},
+        ):
+            verified, unverified = audit_integrated_commits(
+                commits,
+                lambda _number: meta,
+                lambda _meta: (True, "evidence verified"),
+                repo_dir="/tmp/replay-test",
+                fetch_commit=lambda _sha: None,
+                resolve_commit_pr=lambda _sha: None,
+                integration_branch=INTEGRATION_BRANCH,
+            )
+
+        self.assertEqual(verified, [])
+        self.assertEqual(len(unverified), 1)
+        self.assertIn("baseRefName", unverified[0]["reason"])
+
 
 if __name__ == "__main__":
     unittest.main()

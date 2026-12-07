@@ -1678,6 +1678,7 @@ def run_release_train(
                         resolve_commit_pr=lambda sha: gh.resolve_merged_pr_for_commit(
                             sha, integration_branch=today_branch,
                         ),
+                        integration_branch=today_branch,
                     )
                 except TypeError as exc:
                     # Preserve compatibility with legacy test doubles that

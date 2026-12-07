@@ -86,6 +86,7 @@ def audit_integrated_commits(
     repo_dir: str | None = None,
     fetch_commit: Callable[[str], Any] | None = None,
     resolve_commit_pr: Callable[[str], Optional[int]] | None = None,
+    integration_branch: str | None = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Fail-closed audit of merged PR provenance for integrated commits.
 
@@ -104,11 +105,8 @@ def audit_integrated_commits(
         numbers = extract_pr_numbers_from_commits([subject])
         subject_number = numbers[0] if numbers else None
 
-        commit_sha = (
-            str(commit.get("sha") or "")
-            if isinstance(commit, Mapping)
-            else ""
-        )
+        raw_sha = commit.get("sha") if isinstance(commit, Mapping) else None
+        commit_sha = raw_sha if isinstance(raw_sha, str) else ""
 
         record: Dict[str, Any] = {
             "commit": commit,
@@ -182,6 +180,20 @@ def audit_integrated_commits(
                 continue
 
             record["pr_meta"] = meta
+
+            if integration_branch is not None:
+                base_ref = (
+                    str(meta.get("baseRefName") or "").strip()
+                    if isinstance(meta, Mapping)
+                    else ""
+                )
+                if base_ref != integration_branch:
+                    record["reason"] = (
+                        f"PR #{number} baseRefName {base_ref!r} does not match "
+                        f"integration branch {integration_branch!r}"
+                    )
+                    unverified.append(record)
+                    continue
 
             merge_obj = (
                 meta.get("mergeCommit")
