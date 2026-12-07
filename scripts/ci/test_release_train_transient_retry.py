@@ -560,7 +560,7 @@ class TestRateLimitGuard(unittest.TestCase):
             now_epoch=1796688000.0,
         )
         self.assertEqual(http_date_hints["retry_after_seconds"], 60.0)
-        self.assertFalse(http_date_hints["is_secondary"])
+        self.assertTrue(http_date_hints["is_secondary"])
 
         malformed = parse_rate_limit_hints("HTTP 403: rate limit; Retry-After: not-a-date")
         self.assertIsNone(malformed["retry_after_seconds"])
@@ -640,40 +640,45 @@ class TestRateLimitGuard(unittest.TestCase):
         self.assertEqual(rest_calls, 0)
 
     def test_secondary_rate_limit_without_headers_uses_secondary_backoff_and_blocks_rest_fallback(self) -> None:
-        sleeps: list[float] = []
-        calls = 0
+        for err_msg in (
+            "HTTP 403: You have exceeded a secondary rate limit",
+            "HTTP 429: Too Many Requests",
+        ):
+            with self.subTest(err_msg=err_msg):
+                sleeps: list[float] = []
+                calls = 0
 
-        def op() -> str:
-            nonlocal calls
-            calls += 1
-            raise RuntimeError("HTTP 403: You have exceeded a secondary rate limit")
+                def op() -> str:
+                    nonlocal calls
+                    calls += 1
+                    raise RuntimeError(err_msg)
 
-        with self.assertRaises(RateLimitExhaustedError) as ctx:
-            run_with_transient_retry(
-                op,
-                attempts=3,
-                backoff_seconds=0.5,
-                secondary_rate_limit_backoff_seconds=15.0,
-                jitter_ratio=0.0,
-                rate_limit_max_wait_seconds=90.0,
-                sleep_fn=sleeps.append,
-            )
-        self.assertEqual(calls, 3)
-        self.assertEqual(sleeps, [15.0, 30.0])
-        self.assertTrue(ctx.exception.is_secondary)
+                with self.assertRaises(RateLimitExhaustedError) as ctx:
+                    run_with_transient_retry(
+                        op,
+                        attempts=3,
+                        backoff_seconds=0.5,
+                        secondary_rate_limit_backoff_seconds=15.0,
+                        jitter_ratio=0.0,
+                        rate_limit_max_wait_seconds=90.0,
+                        sleep_fn=sleeps.append,
+                    )
+                self.assertEqual(calls, 3)
+                self.assertEqual(sleeps, [15.0, 30.0])
+                self.assertTrue(ctx.exception.is_secondary)
 
-        rest_calls = 0
-        def rest_fallback() -> dict:
-            nonlocal rest_calls
-            rest_calls += 1
-            return {}
+                rest_calls = 0
+                def rest_fallback() -> dict:
+                    nonlocal rest_calls
+                    rest_calls += 1
+                    return {}
 
-        with self.assertRaises(RateLimitExhaustedError):
-            enrich_pr_with_rest_fallback(
-                lambda: (_ for _ in ()).throw(ctx.exception),
-                rest_fallback,
-            )
-        self.assertEqual(rest_calls, 0)
+                with self.assertRaises(RateLimitExhaustedError):
+                    enrich_pr_with_rest_fallback(
+                        lambda: (_ for _ in ()).throw(ctx.exception),
+                        rest_fallback,
+                    )
+                self.assertEqual(rest_calls, 0)
 
     def test_probe_and_check_rate_limit_budget(self) -> None:
         def fake_run(_cmd) -> str:

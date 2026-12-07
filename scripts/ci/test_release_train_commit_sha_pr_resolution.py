@@ -162,7 +162,7 @@ class TestResolvePrNumberByCommitSha(unittest.TestCase):
         )
         self.assertEqual(resolved, 2949)
         self.assertEqual(attempts, 3)
-        self.assertEqual(sleeps, [0.5, 1.0])
+        self.assertEqual(sleeps, [0.5, 30.0])
 
     def test_non_transient_api_error_fails_immediately_without_retry(self) -> None:
         calls = 0

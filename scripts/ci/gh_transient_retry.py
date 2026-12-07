@@ -37,7 +37,7 @@ _RATE_LIMIT_INDICATORS = re.compile(
 )
 
 _SECONDARY_RATE_LIMIT_RE = re.compile(
-    r"\b(?:secondary\s+rate[ -]?limit|abuse\s+detection)\b",
+    r"\b(?:secondary\s+rate[ -]?limit|abuse\s+detection|http\s*429|429\s+too\s+many\s+requests)\b",
     re.IGNORECASE,
 )
 
