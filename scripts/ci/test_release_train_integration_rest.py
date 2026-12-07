@@ -560,6 +560,7 @@ class CommitToPullRequestResolutionTests(unittest.TestCase):
             {"state": "merged"},
             {"merged_at": ""},
             {"merged_at": "not-a-timestamp"},
+            {"merged_at": "2026-12-07T12:00:00+05:00"},
         ):
             item = associated_pr(**updates)
             with self.subTest(updates=updates):
@@ -573,6 +574,52 @@ class CommitToPullRequestResolutionTests(unittest.TestCase):
                         SHA,
                         integration_branch=INTEGRATION_BRANCH,
                     )
+
+        for valid_ts in ("2026-12-07T12:00:00Z", "2026-12-07T12:00:00+00:00"):
+            item = associated_pr(merged_at=valid_ts)
+            with self.subTest(valid_timestamp=valid_ts):
+                def ok_runner(_args, rec=item):
+                    return json.dumps([[rec]])
+
+                self.assertEqual(
+                    resolve_merged_pr_for_commit_rest(
+                        ok_runner,
+                        REPO,
+                        SHA,
+                        integration_branch=INTEGRATION_BRANCH,
+                    ),
+                    MERGED_PR,
+                )
+
+    def test_empty_integration_branch_and_non_string_base_ref_fail_closed(self):
+        commits = [{"sha": SHA, "subject": "change (#2949)"}]
+        for bad_branch in ("", "   "):
+            with self.subTest(integration_branch=bad_branch):
+                with self.assertRaises(ValueError):
+                    audit_integrated_commits(
+                        commits,
+                        lambda _number: valid_pr(),
+                        lambda _meta: True,
+                        integration_branch=bad_branch,
+                    )
+
+        for bad_base in (None, "", 123):
+            with self.subTest(base_ref=bad_base):
+                meta = {
+                    "number": MERGED_PR,
+                    "state": "MERGED",
+                    "baseRefName": bad_base,
+                    "mergeCommit": {"oid": SHA},
+                }
+                verified, unverified = audit_integrated_commits(
+                    commits,
+                    lambda _number: meta,
+                    lambda _meta: True,
+                    integration_branch=INTEGRATION_BRANCH,
+                )
+                self.assertEqual(verified, [])
+                self.assertEqual(len(unverified), 1)
+                self.assertIn("baseRefName", unverified[0]["reason"])
 
     def test_non_string_commit_sha_fails_closed(self):
         commits = [{"sha": int("1" * 40), "subject": "bad sha (#2949)"}]

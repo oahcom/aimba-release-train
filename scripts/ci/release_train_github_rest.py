@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
 
@@ -116,15 +116,15 @@ def _require_list(value: Any, context: str) -> List[Any]:
 
 def _validate_iso_timestamp(value: str, context: str) -> str:
     if not isinstance(value, str) or not value.strip():
-        raise RuntimeError(f"{context} must be a non-empty ISO-8601 timestamp")
+        raise RuntimeError(f"{context} must be a non-empty UTC ISO-8601 timestamp")
     try:
         parsed = datetime.fromisoformat(
             value[:-1] + "+00:00" if value.endswith("Z") else value
         )
     except ValueError as exc:
-        raise RuntimeError(f"{context} must be a valid ISO-8601 timestamp") from exc
-    if parsed.tzinfo is None or parsed.utcoffset() is None:
-        raise RuntimeError(f"{context} must include a timezone")
+        raise RuntimeError(f"{context} must be a valid UTC ISO-8601 timestamp") from exc
+    if parsed.tzinfo is None or parsed.utcoffset() != timedelta(0):
+        raise RuntimeError(f"{context} must be a UTC ISO-8601 timestamp")
     return value
 
 

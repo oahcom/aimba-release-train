@@ -97,6 +97,11 @@ def audit_integrated_commits(
     Every integrated commit must independently pass PR metadata,
     merge SHA identity, replay verification when needed, and evidence.
     """
+    if integration_branch is not None:
+        if not isinstance(integration_branch, str) or not integration_branch.strip():
+            raise ValueError("integration_branch must be a non-empty string")
+        integration_branch = integration_branch.strip()
+
     verified: List[Dict[str, Any]] = []
     unverified: List[Dict[str, Any]] = []
 
@@ -182,14 +187,16 @@ def audit_integrated_commits(
             record["pr_meta"] = meta
 
             if integration_branch is not None:
-                base_ref = (
-                    str(meta.get("baseRefName") or "").strip()
-                    if isinstance(meta, Mapping)
-                    else ""
+                raw_base_ref = (
+                    meta.get("baseRefName") if isinstance(meta, Mapping) else None
                 )
-                if base_ref != integration_branch:
+                if (
+                    not isinstance(raw_base_ref, str)
+                    or not raw_base_ref.strip()
+                    or raw_base_ref.strip() != integration_branch
+                ):
                     record["reason"] = (
-                        f"PR #{number} baseRefName {base_ref!r} does not match "
+                        f"PR #{number} baseRefName {raw_base_ref!r} does not match "
                         f"integration branch {integration_branch!r}"
                     )
                     unverified.append(record)
