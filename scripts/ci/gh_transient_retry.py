@@ -24,6 +24,7 @@ DEFAULT_MAX_RATE_LIMIT_WAIT_SECONDS = 120.0
 DEFAULT_RATE_LIMIT_RESET_BUFFER_SECONDS = 2.0
 DEFAULT_SECONDARY_RATE_LIMIT_BACKOFF_SECONDS = 15.0
 DEFAULT_TRANSIENT_BACKOFF_SECONDS = 0.5
+DEFAULT_MAX_TRANSIENT_BACKOFF_SECONDS = 300.0
 DEFAULT_TRANSIENT_JITTER_RATIO = 0.25
 DEFAULT_MIN_CORE_REMAINING = 100
 DEFAULT_MIN_GRAPHQL_REMAINING = 50
@@ -128,16 +129,21 @@ def _env_float(name: str, default: float) -> float:
 
 
 def _finite_non_negative(value: float, default: float) -> float:
+    if isinstance(value, bool):
+        return default
     try:
         val = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     return val if math.isfinite(val) and val >= 0.0 else default
 
 
 def _safe_now(clock_fn: Callable[[], float]) -> float:
     try:
-        now = float(clock_fn())
+        raw = clock_fn()
+        if isinstance(raw, bool):
+            return time.time()
+        now = float(raw)
     except Exception:
         return time.time()
     return now if math.isfinite(now) else time.time()
@@ -145,10 +151,34 @@ def _safe_now(clock_fn: Callable[[], float]) -> float:
 
 def _safe_unit_rand(rand_fn: Callable[[], float]) -> float:
     try:
-        val = float(rand_fn())
+        raw = rand_fn()
+        if isinstance(raw, bool):
+            return 0.0
+        val = float(raw)
     except Exception:
         return 0.0
     return max(0.0, min(1.0, val)) if math.isfinite(val) else 0.0
+
+
+def _compute_backoff_delay(
+    base_seconds: float,
+    attempt: int,
+    jitter_ratio: float,
+    rand_fn: Callable[[], float],
+    *,
+    cap_seconds: float,
+) -> float:
+    if base_seconds <= 0.0:
+        return 0.0
+    try:
+        base_delay = base_seconds * (2 ** attempt)
+        jitter = base_delay * jitter_ratio * _safe_unit_rand(rand_fn) if jitter_ratio > 0 else 0.0
+        delay = base_delay + jitter
+    except OverflowError:
+        return cap_seconds
+    if not math.isfinite(delay):
+        return cap_seconds
+    return min(delay, cap_seconds)
 
 
 def _env_int(name: str, default: int) -> int:
@@ -163,9 +193,12 @@ def _env_int(name: str, default: int) -> int:
 
 
 def _format_reset_utc(reset_epoch: int | None) -> str:
-    if reset_epoch is None or reset_epoch <= 0:
+    if reset_epoch is None or isinstance(reset_epoch, bool) or reset_epoch <= 0:
         return "unknown"
-    return datetime.fromtimestamp(reset_epoch, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    try:
+        return datetime.fromtimestamp(reset_epoch, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except (OverflowError, OSError, ValueError):
+        return f"epoch:{reset_epoch}"
 
 
 def _default_log(message: str) -> None:
@@ -268,8 +301,9 @@ def parse_rate_limit_info(
             parsed_retry = float(raw_retry)
             if math.isfinite(parsed_retry):
                 wait_seconds = max(0.0, parsed_retry)
-                reset_epoch = int(now + wait_seconds)
-        except ValueError:
+                total_epoch = now + wait_seconds
+                reset_epoch = int(total_epoch) if math.isfinite(total_epoch) else None
+        except (ValueError, OverflowError):
             try:
                 dt = parsedate_to_datetime(raw_retry)
                 if dt.tzinfo is None:
@@ -285,7 +319,10 @@ def parse_rate_limit_info(
         reset_match = _RESET_EPOCH_RE.search(message)
         if reset_match:
             reset_epoch = int(reset_match.group(1))
-            wait_seconds = max(0.0, reset_epoch - now) + reset_buf
+            try:
+                wait_seconds = max(0.0, reset_epoch - now) + reset_buf
+            except OverflowError:
+                wait_seconds = float("inf")
 
     return {
         "resource": resource,
@@ -575,9 +612,10 @@ def run_with_transient_retry(
 
                 if attempt + 1 >= attempts:
                     raise
-                base_delay = sec_backoff * (2 ** attempt)
-                jitter = base_delay * jitter_r * _safe_unit_rand(rand_fn) if jitter_r > 0 else 0.0
-                delay = base_delay + jitter
+                delay = _compute_backoff_delay(
+                    sec_backoff, attempt, jitter_r, rand_fn,
+                    cap_seconds=max(max_rl_wait + 1.0, DEFAULT_MAX_TRANSIENT_BACKOFF_SECONDS),
+                )
                 if total_rl_wait + delay > max_rl_wait:
                     raise RateLimitExceededError(
                         f"GitHub API secondary rate limit backoff {delay:.1f}s "
@@ -600,10 +638,11 @@ def run_with_transient_retry(
 
             if not is_transient_error(exc) or attempt + 1 >= attempts:
                 raise
-            base_delay = backoff * (2 ** attempt)
-            jitter = base_delay * jitter_r * _safe_unit_rand(rand_fn) if jitter_r > 0 else 0.0
-            delay = base_delay + jitter
-            sleep_fn(delay if math.isfinite(delay) else DEFAULT_TRANSIENT_BACKOFF_SECONDS)
+            delay = _compute_backoff_delay(
+                backoff, attempt, jitter_r, rand_fn,
+                cap_seconds=DEFAULT_MAX_TRANSIENT_BACKOFF_SECONDS,
+            )
+            sleep_fn(delay)
     raise AssertionError("unreachable retry loop")
 
 

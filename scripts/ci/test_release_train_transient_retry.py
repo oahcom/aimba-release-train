@@ -15,12 +15,15 @@ from unittest import mock
 from scripts.ci import release_train_status
 from scripts.ci.gh_transient_retry import (
     DEFAULT_MAX_RATE_LIMIT_WAIT_SECONDS,
+    DEFAULT_MAX_TRANSIENT_BACKOFF_SECONDS,
     DEFAULT_RATE_LIMIT_RESET_BUFFER_SECONDS,
     DEFAULT_SECONDARY_RATE_LIMIT_BACKOFF_SECONDS,
     DEFAULT_TRANSIENT_BACKOFF_SECONDS,
     DEFAULT_TRANSIENT_JITTER_RATIO,
     RateLimitExceededError,
+    _compute_backoff_delay,
     _env_float,
+    _format_reset_utc,
     check_github_rate_limit_budget,
     enrich_pr_with_rest_fallback,
     is_not_found_error,
@@ -922,40 +925,33 @@ class TestRateLimitRecoveryAndBudgetPreflight(unittest.TestCase):
 
             return _op
 
-        for bad_backoff in (float("inf"), float("-inf"), float("nan"), -1.0):
+        for bad_backoff in (float("inf"), float("-inf"), float("nan"), -1.0, True, False, 10**10000):
             with self.subTest(bad_backoff=bad_backoff):
                 sleeps: list[float] = []
-                self.assertEqual(run_with_transient_retry(
-                    _fail_once("unexpected EOF"), attempts=2,
-                    backoff_seconds=bad_backoff, jitter_ratio=0.0, sleep_fn=sleeps.append,
-                ), "ok")
+                self.assertEqual(run_with_transient_retry(_fail_once("unexpected EOF"), attempts=2, backoff_seconds=bad_backoff, jitter_ratio=0.0, sleep_fn=sleeps.append), "ok")
                 self.assertEqual(sleeps, [DEFAULT_TRANSIENT_BACKOFF_SECONDS])
 
-        for bad_jitter in (float("nan"), float("inf"), float("-inf"), -0.5):
+        for bad_jitter in (float("nan"), float("inf"), float("-inf"), -0.5, True, False, 10**10000):
             with self.subTest(bad_jitter=bad_jitter):
                 sleeps = []
-                self.assertEqual(run_with_transient_retry(
-                    _fail_once("HTTP 502: Bad Gateway"), attempts=2,
-                    backoff_seconds=1.0, jitter_ratio=bad_jitter, sleep_fn=sleeps.append, rand_fn=lambda: 0.5,
-                ), "ok")
+                self.assertEqual(run_with_transient_retry(_fail_once("HTTP 502: Bad Gateway"), attempts=2, backoff_seconds=1.0, jitter_ratio=bad_jitter, sleep_fn=sleeps.append, rand_fn=lambda: 0.5), "ok")
                 self.assertEqual(sleeps, [1.0 + 1.0 * DEFAULT_TRANSIENT_JITTER_RATIO * 0.5])
 
+        for bad_rand in (lambda: True, lambda: False, lambda: 10**10000):
+            sleeps = []
+            self.assertEqual(run_with_transient_retry(_fail_once("unexpected EOF"), attempts=2, backoff_seconds=1.0, jitter_ratio=0.5, sleep_fn=sleeps.append, rand_fn=bad_rand), "ok")
+            self.assertEqual(sleeps, [1.0])
+
         exc_reset = RuntimeError("HTTP 403: API rate limit exceeded; X-RateLimit-Remaining: 0; X-RateLimit-Reset: 1050")
-        for bad_buf in (float("inf"), float("nan"), -3.0):
+        for bad_buf in (float("inf"), float("nan"), -3.0, True, False, 10**10000):
             with self.subTest(bad_buf=bad_buf):
                 info = parse_rate_limit_info(exc_reset, clock_fn=lambda: 1000.0, reset_buffer_seconds=bad_buf)
                 self.assertAlmostEqual(info["wait_seconds"], 50.0 + DEFAULT_RATE_LIMIT_RESET_BUFFER_SECONDS)
 
-        low_payload = json.dumps({"resources": {
-            "core": {"limit": 5000, "remaining": 10, "reset": 1040},
-            "graphql": {"limit": 5000, "remaining": 4000, "reset": 2000},
-        }})
-        ok_payload = json.dumps({"resources": {
-            "core": {"limit": 5000, "remaining": 4500, "reset": 2000},
-            "graphql": {"limit": 5000, "remaining": 4800, "reset": 2000},
-        }})
+        low_payload = json.dumps({"resources": {"core": {"limit": 5000, "remaining": 10, "reset": 1040}, "graphql": {"limit": 5000, "remaining": 4000, "reset": 2000}}})
+        ok_payload = json.dumps({"resources": {"core": {"limit": 5000, "remaining": 4500, "reset": 2000}, "graphql": {"limit": 5000, "remaining": 4800, "reset": 2000}}})
         abnormal_clocks = (
-            lambda: float("inf"), lambda: float("-inf"), lambda: float("nan"),
+            lambda: float("inf"), lambda: float("-inf"), lambda: float("nan"), lambda: True, lambda: False, lambda: 10**10000,
             lambda: (_ for _ in ()).throw(RuntimeError("clock unavailable")),
         )
         with mock.patch("scripts.ci.gh_transient_retry.time.time", return_value=1000.0):
@@ -966,13 +962,31 @@ class TestRateLimitRecoveryAndBudgetPreflight(unittest.TestCase):
                     self.assertAlmostEqual(info["wait_seconds"], 52.0)
                     sleeps = []
                     responses = iter([low_payload, ok_payload])
-                    res_budget = check_github_rate_limit_budget(
-                        lambda _cmd: next(responses), min_core_remaining=100, min_graphql_remaining=50,
-                        max_wait_seconds=120.0, reset_buffer_seconds=float("inf"),
-                        sleep_fn=sleeps.append, clock_fn=bad_clock,
-                    )
+                    res_budget = check_github_rate_limit_budget(lambda _cmd: next(responses), min_core_remaining=100, min_graphql_remaining=50, max_wait_seconds=120.0, reset_buffer_seconds=float("inf"), sleep_fn=sleeps.append, clock_fn=bad_clock)
                     self.assertTrue(res_budget["ok"])
                     self.assertEqual(sleeps, [42.0])
+
+    def test_out_of_range_reset_epoch_and_extreme_backoff_never_overflow(self) -> None:
+        self.assertEqual(_format_reset_utc(1700000000000), "epoch:1700000000000")
+        self.assertEqual(_format_reset_utc(True), "unknown")
+        for err_msg in (
+            "HTTP 403: API rate limit exceeded; X-RateLimit-Remaining: 0; X-RateLimit-Reset: 1700000000000",
+            "HTTP 429: Too Many Requests; Retry-After: 1e308",
+        ):
+            sleeps: list[float] = []
+            logs: list[str] = []
+            with self.subTest(err_msg=err_msg), self.assertRaises(RateLimitExceededError):
+                run_with_transient_retry(lambda: (_ for _ in ()).throw(RuntimeError(err_msg)), attempts=2, sleep_fn=sleeps.append, clock_fn=lambda: 1000.0, max_rate_limit_wait_seconds=120.0, log_fn=logs.append)
+            self.assertEqual(sleeps, [])
+            self.assertTrue(any("epoch:" in line for line in logs))
+
+        sleeps = []
+        with self.assertRaisesRegex(RuntimeError, "EOF"):
+            run_with_transient_retry(lambda: (_ for _ in ()).throw(RuntimeError("unexpected EOF")), attempts=3, backoff_seconds=1e308, jitter_ratio=0.5, sleep_fn=sleeps.append, rand_fn=lambda: 0.5)
+        self.assertEqual(sleeps, [DEFAULT_MAX_TRANSIENT_BACKOFF_SECONDS, DEFAULT_MAX_TRANSIENT_BACKOFF_SECONDS])
+        self.assertEqual(_compute_backoff_delay(1.0, 2000, 0.25, lambda: 0.5, cap_seconds=DEFAULT_MAX_TRANSIENT_BACKOFF_SECONDS), DEFAULT_MAX_TRANSIENT_BACKOFF_SECONDS)
+        with self.assertRaises(RateLimitExceededError):
+            run_with_transient_retry(lambda: (_ for _ in ()).throw(RuntimeError("HTTP 403: secondary rate limit")), attempts=2, secondary_backoff_seconds=1e308, max_rate_limit_wait_seconds=120.0, sleep_fn=sleeps.append)
 
 
 if __name__ == "__main__":
