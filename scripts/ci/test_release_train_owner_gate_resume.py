@@ -253,6 +253,62 @@ class TestFindVerifiedOwnerSessionInSqlite(unittest.TestCase):
         )
         self.assertIsNone(found)
 
+    def test_newer_failed_outcome_unknown_attempt_blocks_older_approve(self) -> None:
+        old_sid = "11111111-1111-4111-8111-111111111118"
+        failed_sid = "11111111-1111-4111-8111-111111111119"
+        con = _init_db(self.db_path)
+        try:
+            _insert_owner_session(
+                con,
+                self.archive_dir,
+                session_id=old_sid,
+                prompt=self.prompt_b,
+                reply_text=_make_approval_reply(owner="B", release_sha=self.sha, session_id=old_sid),
+            )
+            con.execute(
+                "INSERT INTO chatgpt_jobs VALUES (?, 'session.send', 'failed', ?, ?)",
+                (failed_sid, json.dumps({"prompt": self.prompt_b}), json.dumps({"outcome_unknown": True})),
+            )
+            con.commit()
+        finally:
+            con.close()
+
+        found = find_verified_owner_session_in_sqlite(
+            self.db_path,
+            self.sha,
+            expected_owner="B",
+            expected_prompt_sha256=self.prompt_b_sha,
+        )
+        self.assertIsNone(found)
+
+    def test_newer_succeeded_attempt_with_corrupt_result_json_blocks_older_approve(self) -> None:
+        old_sid = "11111111-1111-4111-8111-111111111120"
+        corrupt_sid = "11111111-1111-4111-8111-111111111121"
+        con = _init_db(self.db_path)
+        try:
+            _insert_owner_session(
+                con,
+                self.archive_dir,
+                session_id=old_sid,
+                prompt=self.prompt_b,
+                reply_text=_make_approval_reply(owner="B", release_sha=self.sha, session_id=old_sid),
+            )
+            con.execute(
+                "INSERT INTO chatgpt_jobs VALUES (?, 'session.send', 'succeeded', ?, ?)",
+                (corrupt_sid, json.dumps({"prompt": self.prompt_b}), "{corrupt-json"),
+            )
+            con.commit()
+        finally:
+            con.close()
+
+        found = find_verified_owner_session_in_sqlite(
+            self.db_path,
+            self.sha,
+            expected_owner="B",
+            expected_prompt_sha256=self.prompt_b_sha,
+        )
+        self.assertIsNone(found)
+
     def test_forbidden_session_skipped_case_insensitively(self) -> None:
         good_sid = "22222222-2222-4222-8222-222222222221"
         forbidden_sid = "22222222-2222-4222-8222-22222222222a"

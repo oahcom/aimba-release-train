@@ -348,18 +348,15 @@ def find_verified_owner_session_in_sqlite(
         con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
         try:
             cur = con.execute(
-                "SELECT conversation_id, arguments_json, result_json FROM chatgpt_jobs "
-                "WHERE operation = 'session.send' AND status = 'succeeded' ORDER BY rowid DESC"
+                "SELECT conversation_id, status, arguments_json, result_json FROM chatgpt_jobs "
+                "WHERE operation = 'session.send' ORDER BY rowid DESC"
             )
-            for raw_sid, raw_args, raw_res in cur:
-                sid = str(raw_sid or "").strip()
-                if not UUID_SESSION_RE.match(sid):
-                    continue
+            for raw_sid, status, raw_args, raw_res in cur:
                 try:
-                    args_obj, res_obj = json.loads(raw_args or "{}"), json.loads(raw_res or "{}")
+                    args_obj = json.loads(raw_args or "{}")
                 except json.JSONDecodeError:
                     continue
-                if not isinstance(args_obj, dict) or not isinstance(res_obj, dict):
+                if not isinstance(args_obj, dict):
                     continue
                 prompt_text = str(args_obj.get("prompt") or "")
                 if (
@@ -368,6 +365,15 @@ def find_verified_owner_session_in_sqlite(
                     or not _owner_prompt_matches(prompt_text, oid)
                 ):
                     continue
+                sid = str(raw_sid or "").strip()
+                if status != "succeeded" or not UUID_SESSION_RE.match(sid):
+                    return None
+                try:
+                    res_obj = json.loads(raw_res or "{}")
+                except json.JSONDecodeError:
+                    return None
+                if not isinstance(res_obj, dict):
+                    return None
                 r_sha = str(res_obj.get("reply_sha256") or "").strip()
                 if res_obj.get("reply_state") != "captured" or not res_obj.get("receipt_durable") or not r_sha:
                     return None
