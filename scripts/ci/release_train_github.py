@@ -67,6 +67,7 @@ class GitHubCLI:
             backoff_seconds=backoff_seconds,
             jitter_ratio=jitter_ratio,
             sleep_fn=time.sleep,
+            rate_limit_query_fn=lambda: json.loads(self._run(["gh", "api", "rate_limit"])),
         )
 
     def _gh_exists(self, args: Sequence[str], *, timeout: int = 60) -> bool:

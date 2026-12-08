@@ -109,18 +109,15 @@ def _format_reset_utc(reset_epoch: Optional[int]) -> str:
     except (OverflowError, OSError, ValueError):
         return f"epoch:{reset_epoch}"
 
-
 def clear_commit_pr_cache() -> None:
     """Clear process-local (repo, commit_sha) -> PR number cache and stats."""
     _COMMIT_PR_CACHE.clear()
     _COMMIT_PR_CACHE_STATS["hits"] = 0
     _COMMIT_PR_CACHE_STATS["misses"] = 0
 
-
 def get_commit_pr_cache_stats() -> Dict[str, int]:
     """Return hit/miss/size counters for the commit SHA -> PR cache."""
     return {"hits": _COMMIT_PR_CACHE_STATS["hits"], "misses": _COMMIT_PR_CACHE_STATS["misses"], "size": len(_COMMIT_PR_CACHE)}
-
 
 def is_rate_limit_error(exc: BaseException) -> bool:
     """Return True when exc represents a GitHub 403/429 primary or secondary rate-limit error."""
@@ -130,7 +127,6 @@ def is_rate_limit_error(exc: BaseException) -> bool:
     if _NON_TRANSIENT_CERT_ERROR.search(msg) or _NON_TRANSIENT_AUTH_OR_VALIDATION.search(msg):
         return False
     return bool(_RATE_LIMIT_INDICATORS.search(msg))
-
 
 def is_transient_error(exc: BaseException) -> bool:
     """Return True for transient network, gateway, or GitHub rate-limit failures."""
@@ -145,14 +141,12 @@ def is_transient_error(exc: BaseException) -> bool:
         return bool(_RATE_LIMIT_INDICATORS.search(msg))
     return bool(_RATE_LIMIT_INDICATORS.search(msg)) or any(pat.search(msg) for pat in _TRANSIENT_PATTERNS)
 
-
 def is_not_found_error(message: str) -> bool:
     """Return True only when an error string indicates 404/Not Found without other HTTP/transient errors."""
     text = (message or "").strip()
     if not text or _NON_404_HTTP_STATUS.search(text) or is_transient_error(RuntimeError(text)):
         return False
     return any(pat.search(text) for pat in _NOT_FOUND_PATTERNS)
-
 
 def parse_rate_limit_hints(message: str, *, now_epoch: Optional[float] = None) -> Dict[str, Any]:
     """Parse Retry-After and X-RateLimit-* hints from an error message or header dump."""
@@ -198,7 +192,6 @@ def _extract_bucket(payload: Any, resource: str) -> Optional[Dict[str, Any]]:
         return None
     return {"resource": resource, "remaining": remaining, "reset_epoch": reset_epoch, "limit": _parse_non_negative_int(bucket.get("limit"))}
 
-
 def probe_github_rate_limit(run_fn: Callable[[Sequence[str]], str], *, resource: str = "core") -> Optional[Dict[str, Any]]:
     """Query the free GitHub /rate_limit endpoint (0 quota cost) for remaining/reset."""
     try:
@@ -223,7 +216,6 @@ def _enforce_budget_wait(
             log_fn(f"[gh-rate-limit] {snap['resource']} remaining={snap['remaining']} < {threshold}; waiting {wait:.1f}s")
         sleep_fn(wait)
 
-
 def check_rate_limit_budget(
     run_fn: Callable[[Sequence[str]], str], *, resource: str = "core",
     min_remaining: int = DEFAULT_MIN_CORE_REMAINING, max_wait_seconds: float = DEFAULT_MAX_RATE_LIMIT_WAIT_SECONDS,
@@ -237,41 +229,58 @@ def check_rate_limit_budget(
     if snap is not None and snap["remaining"] < min_remaining:
         now = _parse_non_negative_float(now_fn(), time.time())
         _enforce_budget_wait(snap, min_remaining, now=now, max_wait=max_wait_seconds, buffer_s=reset_buffer_seconds, sleep_fn=sleep_fn)
+        snap = probe_github_rate_limit(run_fn, resource=resource)
+        if snap is None or snap["remaining"] < min_remaining:
+            rem = snap["remaining"] if snap is not None else None
+            raise RateLimitExhaustedError(
+                f"GitHub {resource} rate-limit budget did not recover after wait (remaining={rem} < {min_remaining})",
+                remaining=rem, resource=resource, is_secondary=False,
+            )
     return snap
-
 
 def check_github_rate_limit_budget(
     run_fn: Callable[[Sequence[str]], str], *, min_core_remaining: Optional[int] = None,
     min_graphql_remaining: Optional[int] = None, max_wait_seconds: Optional[float] = None,
     reset_buffer_seconds: Optional[float] = None, sleep_fn: Callable[[float], None] = time.sleep,
     clock_fn: Callable[[], float] = time.time, log_fn: Optional[Callable[[str], None]] = None,
-) -> Optional[Dict[str, Dict[str, Any]]]:
-    """Preflight check on both core and graphql GitHub rate-limit budgets (0 quota cost)."""
+) -> Dict[str, Dict[str, Any]]:
+    """Fail-closed preflight check on both core and graphql GitHub rate-limit budgets (0 quota cost)."""
     min_core = _env_int("AIMBA_GH_MIN_CORE_REMAINING", DEFAULT_MIN_CORE_REMAINING) if min_core_remaining is None else min_core_remaining
     min_gql = _env_int("AIMBA_GH_MIN_GRAPHQL_REMAINING", DEFAULT_MIN_GRAPHQL_REMAINING) if min_graphql_remaining is None else min_graphql_remaining
     cap = _env_float("AIMBA_GH_MAX_RATE_LIMIT_WAIT_SECONDS", DEFAULT_MAX_RATE_LIMIT_WAIT_SECONDS) if max_wait_seconds is None else max_wait_seconds
     buf = _env_float("AIMBA_GH_RATE_LIMIT_RESET_BUFFER_SECONDS", DEFAULT_RATE_LIMIT_RESET_BUFFER_SECONDS) if reset_buffer_seconds is None else reset_buffer_seconds
     logger = log_fn or (lambda msg: print(msg, file=sys.stderr))
-    try:
-        payload = json.loads(run_fn(["gh", "api", "rate_limit"]))
-    except Exception as exc:
-        logger(f"[gh-rate-limit] preflight probe skipped ({type(exc).__name__}: {exc})")
-        return None
-    snapshots: Dict[str, Dict[str, Any]] = {}
+
+    def _fetch_required_buckets() -> Dict[str, Dict[str, Any]]:
+        raw = run_with_transient_retry(lambda: run_fn(["gh", "api", "rate_limit"]), attempts=2, sleep_fn=sleep_fn, clock_fn=clock_fn)
+        payload = json.loads(raw)
+        snaps: Dict[str, Dict[str, Any]] = {}
+        for res_name in ("core", "graphql"):
+            snap = _extract_bucket(payload, res_name)
+            if snap is None:
+                raise ValueError(f"Malformed /rate_limit response: missing {res_name} bucket")
+            snaps[res_name] = snap
+        return snaps
+
+    snapshots = _fetch_required_buckets()
     worst: Optional[Tuple[float, Dict[str, Any], int]] = None
     now = _parse_non_negative_float(clock_fn(), time.time())
     for res_name, threshold in (("core", min_core), ("graphql", min_gql)):
-        snap = _extract_bucket(payload, res_name)
-        if snap is None:
-            continue
-        snapshots[res_name] = snap
+        snap = snapshots[res_name]
         if snap["remaining"] < threshold:
             wait = max(0.0, float(snap["reset_epoch"]) - now) + max(0.0, buf)
             if worst is None or wait > worst[0]:
                 worst = (wait, snap, threshold)
     if worst is not None:
         _enforce_budget_wait(worst[1], worst[2], now=now, max_wait=cap, buffer_s=buf, sleep_fn=sleep_fn, log_fn=logger)
-    return snapshots or None
+        snapshots = _fetch_required_buckets()
+        for res_name, threshold in (("core", min_core), ("graphql", min_gql)):
+            if snapshots[res_name]["remaining"] < threshold:
+                raise RateLimitExhaustedError(
+                    f"GitHub {res_name} rate-limit budget remained low after wait (remaining={snapshots[res_name]['remaining']} < {threshold})",
+                    reset_epoch=snapshots[res_name]["reset_epoch"], remaining=snapshots[res_name]["remaining"], resource=res_name, is_secondary=False,
+                )
+    return snapshots
 
 def _compute_backoff_delay(
     base_seconds: float, attempt: int, jitter_ratio: float, rand_fn: Callable[[], float],
@@ -292,7 +301,7 @@ def _resolve_rate_limit_wait(
     hints = parse_rate_limit_hints(str(exc), now_epoch=now_epoch)
     retry_after, reset_epoch = hints["retry_after_seconds"], hints["reset_epoch"]
     remaining, resource, is_secondary = hints["remaining"], hints["resource"], bool(hints["is_secondary"])
-    if retry_after is None and reset_epoch is None and probe_fn is not None:
+    if not is_secondary and retry_after is None and reset_epoch is None and probe_fn is not None:
         try:
             probed = probe_fn()
         except Exception:
@@ -310,16 +319,15 @@ def _resolve_rate_limit_wait(
         required_wait = _compute_backoff_delay(secondary_backoff, attempt, jitter_ratio, rand_fn)
     return required_wait, {"reset_epoch": reset_epoch, "remaining": remaining, "resource": resource, "is_secondary": is_secondary}
 
-
 def run_with_transient_retry(
     operation: Callable[[], T], *, attempts: int = 3,
     backoff_seconds: float = DEFAULT_TRANSIENT_BACKOFF_SECONDS, jitter_ratio: float = DEFAULT_TRANSIENT_JITTER_RATIO,
-    sleep_fn: Callable[[float], None] = time.sleep, rand_fn: Callable[[], float] = random.random,
+    sleep_fn: Optional[Callable[[float], None]] = None, rand_fn: Optional[Callable[[], float]] = None,
     rate_limit_max_wait_seconds: float = DEFAULT_MAX_RATE_LIMIT_WAIT_SECONDS,
     secondary_rate_limit_backoff_seconds: float = DEFAULT_SECONDARY_RATE_LIMIT_BACKOFF_SECONDS,
     reset_buffer_seconds: float = DEFAULT_RATE_LIMIT_RESET_BUFFER_SECONDS,
     rate_limit_probe: Optional[Callable[[], Any]] = None, rate_limit_query_fn: Optional[Callable[[], Any]] = None,
-    now_fn: Callable[[], float] = time.time, clock_fn: Optional[Callable[[], float]] = None,
+    now_fn: Optional[Callable[[], float]] = None, clock_fn: Optional[Callable[[], float]] = None,
 ) -> T:
     """Execute operation with bounded exponential backoff + jitter and reset-aware rate-limit guard."""
     if attempts < 1 or rate_limit_max_wait_seconds < 0 or secondary_rate_limit_backoff_seconds < 0:
@@ -327,7 +335,8 @@ def run_with_transient_retry(
     safe_backoff = _parse_non_negative_float(backoff_seconds, DEFAULT_TRANSIENT_BACKOFF_SECONDS)
     safe_jitter = _parse_non_negative_float(jitter_ratio, DEFAULT_TRANSIENT_JITTER_RATIO)
     safe_buffer = _parse_non_negative_float(reset_buffer_seconds, DEFAULT_RATE_LIMIT_RESET_BUFFER_SECONDS)
-    clock, probe, cumulative_rl_wait = clock_fn or now_fn, rate_limit_probe or rate_limit_query_fn, 0.0
+    sleep_cb, rand_cb = sleep_fn or time.sleep, rand_fn or random.random
+    clock, probe, cumulative_rl_wait = clock_fn or now_fn or time.time, rate_limit_probe or rate_limit_query_fn, 0.0
 
     for attempt in range(attempts):
         try:
@@ -335,14 +344,14 @@ def run_with_transient_retry(
         except Exception as exc:
             if isinstance(exc, RateLimitExhaustedError) or not is_transient_error(exc):
                 raise
-            delay = _compute_backoff_delay(safe_backoff, attempt, safe_jitter, rand_fn)
+            delay = _compute_backoff_delay(safe_backoff, attempt, safe_jitter, rand_cb)
             if is_rate_limit_error(exc):
                 now_epoch = _parse_non_negative_float(clock(), time.time())
                 req_wait, meta = _resolve_rate_limit_wait(
-                    exc, attempt, now_epoch=now_epoch, jitter_ratio=safe_jitter, rand_fn=rand_fn,
+                    exc, attempt, now_epoch=now_epoch, jitter_ratio=safe_jitter, rand_fn=rand_cb,
                     secondary_backoff=secondary_rate_limit_backoff_seconds, reset_buffer=safe_buffer, probe_fn=probe,
                 )
-                if req_wait is None and not meta.get("is_secondary"):
+                if req_wait is None and not meta.get("is_secondary") and probe is None:
                     raise RateLimitExhaustedError(
                         f"GitHub API primary rate limit exhausted without a safe reset time: {exc}",
                         max_wait_seconds=rate_limit_max_wait_seconds, **meta,
@@ -364,11 +373,11 @@ def run_with_transient_retry(
                         retry_after_seconds=eff_wait, max_wait_seconds=rate_limit_max_wait_seconds, **meta,
                     ) from exc
                 cumulative_rl_wait += eff_wait
-                sleep_fn(eff_wait)
+                sleep_cb(eff_wait)
                 continue
             if attempt + 1 >= attempts:
                 raise
-            sleep_fn(delay)
+            sleep_cb(delay)
     raise AssertionError("unreachable retry loop")
 
 def _find_clone_dest_index(subargs: Sequence[str]) -> int | None:
@@ -389,16 +398,11 @@ def _find_clone_dest_index(subargs: Sequence[str]) -> int | None:
             positional.append(idx)
     return positional[1] if len(positional) >= 2 else None
 
-def _extract_clone_dest(subargs: Sequence[str]) -> Path | None:
-    dest_idx = _find_clone_dest_index(subargs)
-    return Path(subargs[dest_idx]) if dest_idx is not None else None
-
 def _invoke_clone(operation: Callable[..., T], subargs: Sequence[str]) -> T:
     try:
         return operation(subargs)
     except TypeError:
         return operation()
-
 
 def run_git_clone_with_retry(
     subargs: Sequence[str], operation: Callable[..., T], *, attempts: int = 3,
@@ -441,7 +445,6 @@ def _collect_paginated_items(payload: Any, key: str, *, label: str) -> list[Any]
         items.extend(page.get(key, []))
     return items
 
-
 def enrich_pr_via_rest(repo: str, pr_number: int, run_fn: Callable[[Sequence[str]], str]) -> Dict[str, Any]:
     """Fetch PR enrichment through single-attempt REST calls after transient GraphQL failure."""
     pull = json.loads(run_fn(["gh", "api", f"repos/{repo}/pulls/{pr_number}"]))
@@ -463,7 +466,6 @@ def enrich_pr_via_rest(repo: str, pr_number: int, run_fn: Callable[[Sequence[str
     rollup.extend({"context": s.get("context"), "state": s.get("state")} for s in statuses)
     comments = [c for page in pages for c in (page if isinstance(page, list) else [page])]
     return {"headRefOid": head_sha, "statusCheckRollup": rollup, "comments": [{"body": c.get("body") or ""} for c in comments]}
-
 
 def enrich_pr_with_rest_fallback(graphql_fn: Callable[[], str], rest_fallback_fn: Callable[[], Dict[str, Any]]) -> Any:
     """Run GraphQL PR enrichment and fall back to REST once on non-amplifying transient errors."""
@@ -495,7 +497,6 @@ def _flatten_commit_pulls_payload(payload: Any, *, commit_sha: str) -> list[Dict
     if all(isinstance(entry, dict) for entry in payload):
         return list(payload)
     raise ValueError(f"Malformed commit-pulls response for {commit_sha}: mixed or invalid elements")
-
 
 def resolve_pr_number_by_commit_sha(
     repo: str, commit_sha: str, run_fn: Callable[[Sequence[str]], str], *, attempts: int = 3,

@@ -358,10 +358,19 @@ class TestReleaseTrainStatusTransientRetry(unittest.TestCase):
         payload = json.dumps({"check_runs": [{"name": "CI", "status": "completed", "conclusion": "success"}]})
         for message in ("HTTP 429: Too Many Requests", "HTTP 403: API rate limit exceeded"):
             with self.subTest(message=message):
-                with mock.patch.object(gh, "_run", side_effect=[RuntimeError(message), payload]) as run_mock, \
+                op_calls = 0
+                def _fake_run(args, **_kw):
+                    nonlocal op_calls
+                    if list(args) == ["gh", "api", "rate_limit"]:
+                        return "{}"
+                    op_calls += 1
+                    if op_calls == 1:
+                        raise RuntimeError(message)
+                    return payload
+                with mock.patch.object(gh, "_run", side_effect=_fake_run), \
                      mock.patch("scripts.ci.release_train.time.sleep") as sleep_mock:
                     self.assertEqual(gh.get_check_runs("abc")[0]["name"], "CI")
-                self.assertEqual(run_mock.call_count, 2)
+                self.assertEqual(op_calls, 2)
                 self.assertEqual(sleep_mock.call_count, 1)
         with mock.patch.object(gh, "_run", side_effect=RuntimeError("HTTP 403: Resource not accessible by integration")) as run_mock, \
              mock.patch("scripts.ci.release_train.time.sleep") as sleep_mock:
@@ -374,15 +383,26 @@ class TestReleaseTrainStatusTransientRetry(unittest.TestCase):
         gh = GitHubCLI("oahcom/AiMemoryBrainArchitecture", dry_run=False)
         for message in ("unexpected EOF", "HTTP 429: Too Many Requests", "HTTP 403: API rate limit exceeded"):
             with self.subTest(message=message):
-                with mock.patch.object(gh, "_run", side_effect=[RuntimeError(message), "{}"]) as run_mock, \
+                op_calls = 0
+                last_call = None
+                def _fake_put(args, **kw):
+                    nonlocal op_calls, last_call
+                    if list(args) == ["gh", "api", "rate_limit"]:
+                        return "{}"
+                    op_calls += 1
+                    last_call = (args, kw)
+                    if op_calls == 1:
+                        raise RuntimeError(message)
+                    return "{}"
+                with mock.patch.object(gh, "_run", side_effect=_fake_put), \
                      mock.patch("scripts.ci.release_train.time.sleep") as sleep_mock:
                     gh.reconcile_integration_release_protection(
                         "release/2026-12-07", ["rt-gates"], locked=False,
                     )
-                self.assertEqual(run_mock.call_count, 2)
+                self.assertEqual(op_calls, 2)
                 self.assertEqual(sleep_mock.call_count, 1)
-                args, kwargs = run_mock.call_args
-                self.assertIn("PUT", args[0])
+                cmd_args, kwargs = last_call
+                self.assertIn("PUT", cmd_args)
                 self.assertFalse(json.loads(kwargs["input_text"])["lock_branch"])
         with mock.patch.object(gh, "_run", side_effect=RuntimeError("HTTP 403: Forbidden")) as run_mock, \
              mock.patch("scripts.ci.release_train.time.sleep") as sleep_mock:

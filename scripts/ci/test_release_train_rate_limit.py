@@ -128,19 +128,68 @@ class UnifiedRateLimitGuardTests(unittest.TestCase):
 
     def test_preflight_budget_check_waits_or_fails_fast(self) -> None:
         sleeps: list[float] = []
-        payload = json.dumps({"resources": {"core": {"remaining": 10, "reset": 1025}, "graphql": {"remaining": 200, "reset": 1050}}})
+        low_payload = json.dumps({"resources": {"core": {"remaining": 10, "reset": 1025}, "graphql": {"remaining": 200, "reset": 1050}}})
+        ok_payload = json.dumps({"resources": {"core": {"remaining": 5000, "reset": 4625}, "graphql": {"remaining": 5000, "reset": 4650}}})
+        probes = iter([low_payload, ok_payload])
         snap = check_github_rate_limit_budget(
-            lambda _cmd: payload, min_core_remaining=100, min_graphql_remaining=50,
+            lambda _cmd: next(probes), min_core_remaining=100, min_graphql_remaining=50,
             max_wait_seconds=60.0, reset_buffer_seconds=1.0, sleep_fn=sleeps.append, clock_fn=lambda: 1000.0, log_fn=lambda _m: None,
         )
         self.assertIsNotNone(snap)
+        self.assertEqual(snap["core"]["remaining"], 5000)
         self.assertEqual(sleeps, [26.0])
+
+        # Fail closed when post-wait re-query still shows exhausted quota
+        with self.assertRaises(RateLimitExhaustedError):
+            check_github_rate_limit_budget(
+                lambda _cmd: low_payload, min_core_remaining=100, min_graphql_remaining=50,
+                max_wait_seconds=60.0, reset_buffer_seconds=1.0, sleep_fn=lambda _s: None, clock_fn=lambda: 1000.0, log_fn=lambda _m: None,
+            )
 
         with self.assertRaises(RateLimitExhaustedError):
             check_rate_limit_budget(
-                lambda _cmd: payload, resource="core", min_remaining=100,
+                lambda _cmd: low_payload, resource="core", min_remaining=100,
                 max_wait_seconds=10.0, sleep_fn=sleeps.append, now_fn=lambda: 1000.0,
             )
+
+        # Fail closed on probe transport error or missing required bucket
+        with self.assertRaises(RuntimeError):
+            check_github_rate_limit_budget(
+                lambda _cmd: (_ for _ in ()).throw(RuntimeError("HTTP 401 Unauthorized")),
+                sleep_fn=lambda _s: None, log_fn=lambda _m: None,
+            )
+        with self.assertRaisesRegex(ValueError, "missing graphql bucket"):
+            check_github_rate_limit_budget(
+                lambda _cmd: json.dumps({"resources": {"core": {"remaining": 5000, "reset": 2000}}}),
+                sleep_fn=lambda _s: None, log_fn=lambda _m: None,
+            )
+
+    def test_github_cli_production_adapter_probes_rate_limit_on_primary_403(self) -> None:
+        from unittest import mock
+        from scripts.ci.release_train import GitHubCLI
+
+        gh = GitHubCLI("oahcom/test")
+        sleeps: list[float] = []
+        calls: list[list[str]] = []
+        op_attempts = 0
+
+        def fake_run(args, **_kw):
+            nonlocal op_attempts
+            cmd = list(args)
+            calls.append(cmd)
+            if cmd == ["gh", "api", "rate_limit"]:
+                return json.dumps({"resources": {"core": {"remaining": 0, "reset": 1020}}})
+            op_attempts += 1
+            if op_attempts == 1:
+                raise RuntimeError("HTTP 403: API rate limit exceeded")
+            return json.dumps({"check_runs": []})
+
+        with mock.patch.object(gh, "_run", side_effect=fake_run), \
+             mock.patch("scripts.ci.release_train_github.time.sleep", side_effect=sleeps.append), \
+             mock.patch("scripts.ci.gh_transient_retry.time.time", return_value=1000.0):
+            self.assertEqual(gh.get_check_runs("abc"), [])
+        self.assertIn(["gh", "api", "rate_limit"], calls)
+        self.assertEqual(sleeps, [21.0])
 
     def test_commit_pr_cache_normalizes_key_and_avoids_duplicate_calls(self) -> None:
         sha = "A" * 40
