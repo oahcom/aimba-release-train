@@ -73,6 +73,28 @@ def _normalize_verdict_value(raw: str) -> str:
     return cleaned.rstrip(".。!！;；,，").strip()
 
 
+def _extract_line_verdict(plain_line: str) -> Optional[str]:
+    kv_match = _VERDICT_KV_LINE_RE.match(plain_line)
+    if kv_match:
+        if kv_match.group(1).strip("*_ \t") == "":
+            return None
+        return _normalize_verdict_value(kv_match.group(1))
+    summary_match = _NARRATIVE_SUMMARY_KV_LINE_RE.match(plain_line)
+    if summary_match:
+        norm_summary = _normalize_verdict_value(summary_match.group(1))
+        if (
+            norm_summary.upper() in _STANDALONE_VERDICT_TOKENS
+            or _LEADING_VERDICT_TOKEN_RE.match(norm_summary)
+            or _NARRATIVE_CONFLICT_RE.search(norm_summary)
+        ):
+            return norm_summary
+        return None
+    norm_line = _normalize_verdict_value(plain_line)
+    if norm_line.upper() in _STANDALONE_VERDICT_TOKENS:
+        return norm_line.upper()
+    return None
+
+
 def parse_strict_final_verdict(reply_text: str) -> Tuple[bool, str]:
     """Fail-Closed parser: accepts ONLY an explicit, unambiguous final APPROVE verdict with zero global conflicts."""
     if not reply_text or not reply_text.strip():
@@ -85,23 +107,9 @@ def parse_strict_final_verdict(reply_text: str) -> Tuple[bool, str]:
         plain_line = _HTML_TAG_RE.sub("", raw_line).strip()
         if not plain_line:
             continue
-        kv_match = _VERDICT_KV_LINE_RE.match(plain_line)
-        if kv_match:
-            declarations.append(_normalize_verdict_value(kv_match.group(1)))
-            continue
-        summary_match = _NARRATIVE_SUMMARY_KV_LINE_RE.match(plain_line)
-        if summary_match:
-            norm_summary = _normalize_verdict_value(summary_match.group(1))
-            if (
-                norm_summary.upper() in _STANDALONE_VERDICT_TOKENS
-                or _LEADING_VERDICT_TOKEN_RE.match(norm_summary)
-                or _NARRATIVE_CONFLICT_RE.search(norm_summary)
-            ):
-                declarations.append(norm_summary)
-            continue
-        norm_line = _normalize_verdict_value(plain_line)
-        if norm_line.upper() in _STANDALONE_VERDICT_TOKENS:
-            declarations.append(norm_line.upper())
+        verdict_val = _extract_line_verdict(plain_line)
+        if verdict_val is not None:
+            declarations.append(verdict_val)
     if not declarations:
         return False, "no explicit final verdict declaration found"
     for val in declarations:

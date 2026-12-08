@@ -5,6 +5,43 @@ import json
 from typing import Any, Callable, Dict, List
 
 
+def _validate_check_run_entry(item: Any, *, sha: str, page_index: int, run_index: int) -> Dict[str, Any]:
+    if not isinstance(item, dict):
+        raise ValueError(
+            f"Malformed check-run {page_index}:{run_index} for {sha[:12]}: expected object, got {type(item).__name__}"
+        )
+    run_id = item.get("id")
+    if isinstance(run_id, bool) or not isinstance(run_id, int) or run_id <= 0:
+        raise ValueError(
+            f"Malformed check-run {page_index}:{run_index} for {sha[:12]}: id must be a positive integer, got {run_id!r}"
+        )
+    return item
+
+
+def _parse_check_runs_page(page: Any, *, sha: str, index: int) -> tuple[int, List[Dict[str, Any]]]:
+    if not isinstance(page, dict):
+        raise ValueError(
+            f"Malformed check-runs page {index} for {sha[:12]}: expected object, got {type(page).__name__}"
+        )
+    total_count = page.get("total_count")
+    if isinstance(total_count, bool) or not isinstance(total_count, int) or total_count < 0:
+        raise ValueError(
+            f"Malformed check-runs page {index} for {sha[:12]}: total_count must be a non-negative integer, got {total_count!r}"
+        )
+    if "check_runs" not in page:
+        raise ValueError(f"Malformed check-runs page {index} for {sha[:12]}: missing check_runs")
+    page_runs = page["check_runs"]
+    if not isinstance(page_runs, list):
+        raise ValueError(
+            f"Malformed check-runs page {index} for {sha[:12]}: check_runs must be a list, got {type(page_runs).__name__}"
+        )
+    validated = [
+        _validate_check_run_entry(item, sha=sha, page_index=index, run_index=run_index)
+        for run_index, item in enumerate(page_runs)
+    ]
+    return total_count, validated
+
+
 def parse_check_runs(sha: str, out: str) -> List[Dict[str, Any]]:
     """Validate every slurped page: shape, total_count, check_runs, and unique positive integer run ids."""
     try:
@@ -17,34 +54,9 @@ def parse_check_runs(sha: str, out: str) -> List[Dict[str, Any]]:
     runs: List[Dict[str, Any]] = []
     totals: set[int] = set()
     for index, page in enumerate(pages):
-        if not isinstance(page, dict):
-            raise ValueError(
-                f"Malformed check-runs page {index} for {sha[:12]}: expected object, got {type(page).__name__}"
-            )
-        total_count = page.get("total_count")
-        if isinstance(total_count, bool) or not isinstance(total_count, int) or total_count < 0:
-            raise ValueError(
-                f"Malformed check-runs page {index} for {sha[:12]}: total_count must be a non-negative integer, got {total_count!r}"
-            )
+        total_count, page_runs = _parse_check_runs_page(page, sha=sha, index=index)
         totals.add(total_count)
-        if "check_runs" not in page:
-            raise ValueError(f"Malformed check-runs page {index} for {sha[:12]}: missing check_runs")
-        page_runs = page["check_runs"]
-        if not isinstance(page_runs, list):
-            raise ValueError(
-                f"Malformed check-runs page {index} for {sha[:12]}: check_runs must be a list, got {type(page_runs).__name__}"
-            )
-        for run_index, item in enumerate(page_runs):
-            if not isinstance(item, dict):
-                raise ValueError(
-                    f"Malformed check-run {index}:{run_index} for {sha[:12]}: expected object, got {type(item).__name__}"
-                )
-            run_id = item.get("id")
-            if isinstance(run_id, bool) or not isinstance(run_id, int) or run_id <= 0:
-                raise ValueError(
-                    f"Malformed check-run {index}:{run_index} for {sha[:12]}: id must be a positive integer, got {run_id!r}"
-                )
-            runs.append(item)
+        runs.extend(page_runs)
     if len(totals) != 1:
         raise ValueError(f"Malformed check-runs payload for {sha[:12]}: inconsistent total_count {sorted(totals)}")
     ids = [run["id"] for run in runs]

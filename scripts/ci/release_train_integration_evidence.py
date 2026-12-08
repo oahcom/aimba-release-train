@@ -282,7 +282,15 @@ def verify_rebased_review_evidence(
     except Exception as exc:
         reason = f"head evidence verification error: {exc}"
 
-    for marker, raw_sha in _collect_rebased_evidence_candidates(comments):
+    candidates = _collect_rebased_evidence_candidates(comments)
+    head_lower = str(head_sha or "").lower()
+    head_matched = bool(head_lower) and any(
+        head_lower == raw_sha.lower() or head_lower.startswith(raw_sha.lower())
+        for _, raw_sha in candidates
+    )
+    head_failure_reason = str(reason or "") if head_matched else ""
+
+    for marker, raw_sha in candidates:
         ok, reason = _evaluate_rebased_candidate(
             marker, raw_sha, commit_sha,
             review_verifier=review_verifier, session_verifier=session_verifier,
@@ -290,4 +298,7 @@ def verify_rebased_review_evidence(
         )
         if ok:
             return True, reason, "rebase_tree_equivalence"
-    return False, str(reason or "no valid review evidence"), ""
+    final_reason = str(reason or "no valid review evidence")
+    if head_failure_reason and head_failure_reason not in final_reason:
+        final_reason = f"head_sha review failed: {head_failure_reason}; fallback failed: {final_reason}"
+    return False, final_reason, ""

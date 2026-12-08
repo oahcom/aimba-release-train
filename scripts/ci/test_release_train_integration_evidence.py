@@ -277,6 +277,35 @@ class IntegrationEvidenceContractTests(unittest.TestCase):
         self.assertEqual(verified[0]["verified_via"], "rebase_tree_equivalence")
         self.assertNotIn("_integration_commit_sha", meta)
 
+    def test_head_failure_reason_preserved_when_fallback_also_fails(self) -> None:
+        old_reviewed = self.git.commit_file("old.txt", "old\n", "old reviewed")
+        self.git.git("checkout", "-q", self.base)
+        head_commit = self.git.commit_file("new.txt", "new\n", "new head")
+        comments = [
+            {"body": self.marker(old_reviewed), "updated_at": "2026-12-07T00:00:00Z"},
+            {"body": self.marker(head_commit), "updated_at": "2026-12-08T00:00:00Z"},
+        ]
+
+        def fake_review_verifier(_bodies, target_sha, **_kwargs):
+            if target_sha == head_commit:
+                return False, "provenance failed: reviewer_1 strict verdict failed"
+            return True, "ok"
+
+        ok, reason, verified_via = verify_rebased_review_evidence(
+            comments,
+            head_commit,
+            head_commit,
+            review_verifier=fake_review_verifier,
+            session_verifier=None,
+            pr_number=2847,
+            repo="example/repo",
+            repo_dir=self.temp.name,
+        )
+        self.assertFalse(ok)
+        self.assertEqual(verified_via, "")
+        self.assertIn("head_sha review failed: provenance failed: reviewer_1 strict verdict failed", reason)
+        self.assertIn("fallback failed:", reason)
+
     def test_replayed_commit_sha_mismatch_is_rejected_without_patch_id_fallback(self) -> None:
         merge_commit = self.git.commit_file("change.txt", "same\n", "merge commit")
         parent = self.git.git("rev-parse", f"{merge_commit}^")

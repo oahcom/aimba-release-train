@@ -95,103 +95,30 @@ def _commit_subject(commit: Any) -> str:
     return ""
 
 
-_HEX40_RE = re.compile(r"[0-9a-fA-F]{40}")
-_RELEASE_BRANCH_DATE_RE = re.compile(r"release/([0-9]{4}-[0-9]{2}-[0-9]{2})")
-
-
-def _parse_release_branch_date(branch: Any) -> Optional[date]:
-    """Parse a strict release/YYYY-MM-DD branch name into a real calendar date."""
-    if not isinstance(branch, str):
-        return None
-    match = _RELEASE_BRANCH_DATE_RE.fullmatch(branch)
-    if match is None:
-        return None
-    try:
-        return date.fromisoformat(match.group(1))
-    except ValueError:
-        return None
-
-
-def _is_allowed_integration_base(base_ref: Any, integration_branch: str) -> Tuple[bool, bool]:
-    """Return (allowed, is_historical_carryover) for a PR baseRefName."""
-    if not isinstance(base_ref, str) or not base_ref or not integration_branch:
-        return False, False
-    if base_ref == integration_branch:
-        return True, False
-    base_date = _parse_release_branch_date(base_ref)
-    target_date = _parse_release_branch_date(integration_branch)
-    if base_date is not None and target_date is not None and base_date < target_date:
-        return True, True
-    return False, False
-
-
-def _rest_pull_as_pr_meta(candidate: Mapping[str, Any]) -> Dict[str, Any]:
-    """Normalize one REST commit-to-PR association into PR metadata shape."""
-    base = candidate.get("base")
-    return {
-        "state": candidate.get("state"),
-        "mergedAt": candidate.get("merged_at"),
-        "baseRefName": base.get("ref") if isinstance(base, Mapping) else None,
-        "mergeCommit": {"oid": candidate.get("merge_commit_sha")},
-    }
-
-
-def _integration_contract_violation(
-    meta: Any,
-    commit_sha: str,
-    integration_branch: str,
-    *,
-    verify_ancestor_release_base: Optional[Callable[[str, str], Tuple[bool, str]]] = None,
-) -> Optional[str]:
-    """Return the first violated provenance condition, else ``None``.
-
-    The same four conditions gate both the terminal-suffix path and the
-    commit-to-PR reverse-lookup path:
-      1. the PR is merged (``state`` is ``closed`` or ``MERGED``, with a
-         merge timestamp);
-      2. the PR base is the audited integration branch (or a strictly earlier
-         valid ``release/YYYY-MM-DD`` branch proven by git ancestry);
-      3. the PR publishes a well-formed squash merge commit SHA (a
-         rebase-merged PR carries none and therefore never matches);
-      4. the PR merge commit SHA exactly equals the integrated commit SHA.
-         No replay, patch-id, or operator-waiver fallback can relax this identity.
-    """
-    if not isinstance(meta, Mapping):
-        return "PR metadata is unavailable"
-    if meta.get("state") not in ("closed", "MERGED"):
-        return f"PR state {meta.get('state')!r} is not merged"
-    merged_at = meta.get("mergedAt")
-    if not isinstance(merged_at, str) or not merged_at:
-        return "PR metadata has no merge timestamp"
-    if not integration_branch:
-        return "the audited integration branch is required for PR provenance"
-    base_ref = meta.get("baseRefName")
-    allowed_base, is_historical_carryover = _is_allowed_integration_base(base_ref, integration_branch)
-    if not allowed_base:
-        return (
-            f"PR base {base_ref!r} is not "
-            f"the audited integration branch {integration_branch!r}"
-        )
-    merge_obj = meta.get("mergeCommit")
-    merge_sha = str(merge_obj.get("oid") or "") if isinstance(merge_obj, Mapping) else ""
-    if _HEX40_RE.fullmatch(merge_sha) is None:
-        return "PR metadata is missing or has an invalid squash merge commit SHA"
-    if merge_sha != commit_sha:
-        return "integrated commit SHA does not match the PR squash merge commit"
-    if is_historical_carryover:
-        if verify_ancestor_release_base is None:
-            return (
-                f"PR base {base_ref!r} is a historical carry-over for "
-                f"{integration_branch!r} but no ancestor verifier is configured"
-            )
-        ancestry_ok, ancestry_reason = verify_ancestor_release_base(base_ref, commit_sha)
-        if not ancestry_ok:
-            detail = f": {ancestry_reason}" if ancestry_reason else ""
-            return (
-                f"historical carry-over PR base {base_ref!r} ancestry proof failed"
-                f" for {commit_sha[:12]}{detail}"
-            )
-    return None
+try:
+    from scripts.ci.release_train_integration_diagnostics import (
+        _HEX40_RE,
+        _RELEASE_BRANCH_DATE_RE,
+        _integration_contract_violation,
+        _is_allowed_integration_base,
+        _is_valid_release_branch_date,
+        _parse_release_branch_date,
+        _rest_pull_as_pr_meta,
+        diagnose_nonstandard_pr_bases,
+        diagnose_superseded_integrations,
+    )
+except ImportError:
+    from release_train_integration_diagnostics import (  # type: ignore[no-redef]
+        _HEX40_RE,
+        _RELEASE_BRANCH_DATE_RE,
+        _integration_contract_violation,
+        _is_allowed_integration_base,
+        _is_valid_release_branch_date,
+        _parse_release_branch_date,
+        _rest_pull_as_pr_meta,
+        diagnose_nonstandard_pr_bases,
+        diagnose_superseded_integrations,
+    )
 
 
 def _reverse_lookup_pr_meta(
@@ -235,20 +162,6 @@ def _reverse_lookup_pr_meta(
     if violation is not None:
         return None, None, f"reverse-resolved PR metadata rejected: {violation}"
     return matches[0], meta, ""
-
-
-try:
-    from scripts.ci.release_train_integration_diagnostics import (
-        _is_valid_release_branch_date,
-        diagnose_nonstandard_pr_bases,
-        diagnose_superseded_integrations,
-    )
-except ImportError:
-    from release_train_integration_diagnostics import (  # type: ignore[no-redef]
-        _is_valid_release_branch_date,
-        diagnose_nonstandard_pr_bases,
-        diagnose_superseded_integrations,
-    )
 
 
 def _resolve_via_commit_resolver(
