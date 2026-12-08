@@ -375,5 +375,32 @@ class TestPaginationAndBaselineDigest(unittest.TestCase):
             )
 
 
+    def test_baseline_digest_requires_expected_main_sha(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            digest = Path(tmp) / "baseline_digest.md"
+            valid = {
+                "head_sha": "a" * 40,
+                "required_contexts": ["pytest"],
+                "architecture_red_lines": ["fail-closed"],
+            }
+            digest.write_text(json.dumps(valid), encoding="utf-8")
+            self.assertEqual(
+                disp._verify_baseline_digest({"AIMBA_BASELINE_DIGEST_PATH": str(digest)}),
+                7,
+            )
+            self.assertEqual(
+                disp._verify_baseline_digest(
+                    {"AIMBA_BASELINE_DIGEST_PATH": str(digest), "AIMBA_EXPECTED_MAIN_SHA": "   "}
+                ),
+                7,
+            )
+            self.assertEqual(
+                disp._verify_baseline_digest(
+                    {"AIMBA_BASELINE_DIGEST_PATH": str(digest), "AIMBA_EXPECTED_MAIN_SHA": "z" * 40}
+                ),
+                7,
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

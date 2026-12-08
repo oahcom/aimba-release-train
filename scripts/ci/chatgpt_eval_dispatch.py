@@ -60,18 +60,17 @@ def _verify_baseline_digest(env: dict[str, str]) -> int:
         return 6
 
     expected_sha = (env.get("AIMBA_EXPECTED_MAIN_SHA") or "").strip().lower()
-    if expected_sha:
-        digest_sha = str(parsed_digest.get("head_sha") or "").strip().lower()
-        if (
-            not _FULL_SHA_RE.match(expected_sha)
-            or not _FULL_SHA_RE.match(digest_sha)
-            or digest_sha != expected_sha
-        ):
-            print(
-                f"chatgpt_eval_dispatch: Fail-Closed baseline head_sha mismatch ({digest_sha[:12]} != {expected_sha[:12]})",
-                file=sys.stderr,
-            )
-            return 7
+    digest_sha = str(parsed_digest.get("head_sha") or "").strip().lower()
+    if (
+        not _FULL_SHA_RE.match(expected_sha)
+        or not _FULL_SHA_RE.match(digest_sha)
+        or digest_sha != expected_sha
+    ):
+        print(
+            f"chatgpt_eval_dispatch: Fail-Closed baseline head_sha invalid/mismatch ({digest_sha[:12]} != {expected_sha[:12]})",
+            file=sys.stderr,
+        )
+        return 7
     return 0
 
 
