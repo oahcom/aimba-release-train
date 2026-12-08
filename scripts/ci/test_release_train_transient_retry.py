@@ -962,7 +962,7 @@ class TestRateLimitRecoveryAndBudgetPreflight(unittest.TestCase):
                     self.assertAlmostEqual(info["wait_seconds"], 52.0)
                     sleeps = []
                     responses = iter([low_payload, ok_payload])
-                    res_budget = check_github_rate_limit_budget(lambda _cmd: next(responses), min_core_remaining=100, min_graphql_remaining=50, max_wait_seconds=120.0, reset_buffer_seconds=float("inf"), sleep_fn=sleeps.append, clock_fn=bad_clock)
+                    res_budget = check_github_rate_limit_budget(lambda _cmd: next(responses), min_core_remaining=100, min_graphql_remaining=50, max_wait_seconds=120.0, reset_buffer_seconds=2.0, sleep_fn=sleeps.append, clock_fn=bad_clock)
                     self.assertTrue(res_budget["ok"])
                     self.assertEqual(sleeps, [42.0])
 
@@ -992,7 +992,7 @@ class TestRateLimitRecoveryAndBudgetPreflight(unittest.TestCase):
             with self.assertRaises(ValueError): run_with_transient_retry(lambda: "ok", attempts=bad_att)
         low_core = json.dumps({"resources": {"core": {"limit": 5000, "remaining": 50, "reset": 9999}, "graphql": {"limit": 5000, "remaining": 4000, "reset": 2000}}})
         for bad_min in (True, False, float("inf"), float("nan")):
-            with self.subTest(bad_min=bad_min), self.assertRaises(RateLimitExceededError): check_github_rate_limit_budget(lambda _cmd: low_core, min_core_remaining=bad_min, min_graphql_remaining=bad_min, max_wait_seconds=10.0, clock_fn=lambda: 1000.0)
+            with self.subTest(bad_min=bad_min), self.assertRaises(ValueError): check_github_rate_limit_budget(lambda _cmd: low_core, min_core_remaining=bad_min, min_graphql_remaining=bad_min, max_wait_seconds=10.0, clock_fn=lambda: 1000.0)
 
 
 if __name__ == "__main__":

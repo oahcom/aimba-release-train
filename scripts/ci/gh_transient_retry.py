@@ -60,8 +60,8 @@ _PRIMARY_RATE_LIMIT_RE = re.compile(
 )
 
 _RETRY_AFTER_RE = re.compile(r"\bretry-after\s*[:=]\s*([^\r\n;]+)", re.IGNORECASE)
-_RESET_EPOCH_RE = re.compile(r"\bx-ratelimit-reset\s*[:=]\s*(\d+)\b", re.IGNORECASE)
-_REMAINING_RE = re.compile(r"\bx-ratelimit-remaining\s*[:=]\s*(\d+)\b", re.IGNORECASE)
+_RESET_EPOCH_RE = re.compile(r"\bx-ratelimit-reset\s*[:=]\s*([^\s,;]+)", re.IGNORECASE)
+_REMAINING_RE = re.compile(r"\bx-ratelimit-remaining\s*[:=]\s*([^\s,;]+)", re.IGNORECASE)
 
 _NON_TRANSIENT_CERT_ERROR = re.compile(
     r"\b(?:x509|certificate|verification\s+failed|verify\s+failed|untrusted|self[- ]signed|unknown\s+authority)\b",
@@ -136,6 +136,33 @@ def _finite_non_negative(value: float, default: float) -> float:
     except (TypeError, ValueError, OverflowError):
         return default
     return val if math.isfinite(val) and val >= 0.0 else default
+
+
+def _parse_unsigned_int_token(raw: str) -> int | None:
+    if not (raw.isascii() and raw.isdigit() and len(raw) <= 20):
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        return None
+
+
+def _require_non_negative_int(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{name} must be a non-negative int")
+    return value
+
+
+def _require_finite_non_negative_float(value: Any, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite non-negative number")
+    try:
+        val = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{name} must be a finite non-negative number") from exc
+    if not math.isfinite(val) or val < 0.0:
+        raise ValueError(f"{name} must be a finite non-negative number")
+    return val
 
 
 def _safe_now(clock_fn: Callable[[], float]) -> float:
@@ -292,11 +319,8 @@ def parse_rate_limit_info(
 
     remaining: int | None = None
     rem_match = _REMAINING_RE.search(message)
-    if rem_match and len(rem_match.group(1)) <= 20:
-        try:
-            remaining = int(rem_match.group(1))
-        except ValueError:
-            remaining = None
+    if rem_match:
+        remaining = _parse_unsigned_int_token(rem_match.group(1))
         if remaining == 0 and not is_secondary:
             is_primary = True
 
@@ -327,12 +351,12 @@ def parse_rate_limit_info(
     if wait_seconds is None:
         reset_match = _RESET_EPOCH_RE.search(message)
         if reset_match:
-            raw_reset = reset_match.group(1)
-            if len(raw_reset) <= 20:
+            parsed_reset = _parse_unsigned_int_token(reset_match.group(1))
+            if parsed_reset is not None:
                 try:
-                    reset_epoch = int(raw_reset)
+                    reset_epoch = parsed_reset
                     wait_seconds = max(0.0, reset_epoch - now) + reset_buf
-                except (ValueError, OverflowError):
+                except OverflowError:
                     reset_epoch = None
 
     return {
@@ -379,7 +403,7 @@ def check_github_rate_limit_budget(
     min_core_remaining: int | None = None,
     min_graphql_remaining: int | None = None,
     max_wait_seconds: float | None = None,
-    reset_buffer_seconds: float = DEFAULT_RATE_LIMIT_RESET_BUFFER_SECONDS,
+    reset_buffer_seconds: float | None = DEFAULT_RATE_LIMIT_RESET_BUFFER_SECONDS,
     sleep_fn: Callable[[float], None] = time.sleep,
     clock_fn: Callable[[], float] = time.time,
     log_fn: Callable[[str], None] | None = None,
@@ -394,19 +418,23 @@ def check_github_rate_limit_budget(
     min_core = (
         _env_int("AIMBA_MIN_CORE_RATE_LIMIT", DEFAULT_MIN_CORE_REMAINING)
         if min_core_remaining is None
-        else int(_finite_non_negative(min_core_remaining, float(DEFAULT_MIN_CORE_REMAINING)))
+        else _require_non_negative_int(min_core_remaining, "min_core_remaining")
     )
     min_graphql = (
         _env_int("AIMBA_MIN_GRAPHQL_RATE_LIMIT", DEFAULT_MIN_GRAPHQL_REMAINING)
         if min_graphql_remaining is None
-        else int(_finite_non_negative(min_graphql_remaining, float(DEFAULT_MIN_GRAPHQL_REMAINING)))
+        else _require_non_negative_int(min_graphql_remaining, "min_graphql_remaining")
     )
     max_wait = (
         _env_float("AIMBA_MAX_RATE_LIMIT_WAIT_SECONDS", DEFAULT_MAX_RATE_LIMIT_WAIT_SECONDS)
         if max_wait_seconds is None
-        else _finite_non_negative(max_wait_seconds, DEFAULT_MAX_RATE_LIMIT_WAIT_SECONDS)
+        else _require_finite_non_negative_float(max_wait_seconds, "max_wait_seconds")
     )
-    reset_buf = _finite_non_negative(reset_buffer_seconds, DEFAULT_RATE_LIMIT_RESET_BUFFER_SECONDS)
+    reset_buf = (
+        DEFAULT_RATE_LIMIT_RESET_BUFFER_SECONDS
+        if reset_buffer_seconds is None
+        else _require_finite_non_negative_float(reset_buffer_seconds, "reset_buffer_seconds")
+    )
     emit = log_fn or _default_log
 
     def _query_buckets() -> tuple[Dict[str, int], Dict[str, int]]:
