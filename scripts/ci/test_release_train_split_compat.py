@@ -39,12 +39,12 @@ AST_GATE_FILES = SPLIT_FILES + (
 
 
 class ReleaseTrainSplitCompatTest(unittest.TestCase):
-    def test_all_six_modules_strictly_under_600_lines(self) -> None:
-        for name in SPLIT_FILES:
+    def test_all_production_modules_strictly_under_600_lines(self) -> None:
+        for name in AST_GATE_FILES:
             line_count = len((CI_DIR / name).read_text(encoding="utf-8").splitlines())
             self.assertLess(line_count, 600, f"{name} has {line_count} lines (must be < 600)")
 
-    def test_six_modules_form_strict_acyclic_dag(self) -> None:
+    def test_all_production_modules_form_strict_acyclic_dag(self) -> None:
         mod_names = {Path(name).stem for name in AST_GATE_FILES}
         edges = {m: set() for m in mod_names}
 
@@ -526,6 +526,35 @@ class ReleaseTrainSplitCompatTest(unittest.TestCase):
             if proc.returncode != 0:
                 failures.append(f"{mod_name}: rc={proc.returncode} {proc.stderr.strip()}")
         self.assertEqual(failures, [], f"Cold package import failures: {failures}")
+
+    def test_stage4_modules_singleton_guard_both_import_orders(self) -> None:
+        repo_root = str(CI_DIR.parent.parent)
+        ci_dir = str(CI_DIR)
+        modules = (
+            "gh_transient_retry",
+            "gh_rate_limit",
+            "gh_rest_helpers",
+            "release_approval",
+            "release_approval_parser",
+            "release_train_integration",
+            "release_train_integration_diagnostics",
+        )
+        failures: list[str] = []
+        for mod in modules:
+            for order, stmt in (
+                ("pkg-first", f"import scripts.ci.{mod} as a; import {mod} as b; assert a is b"),
+                ("flat-first", f"import {mod} as a; import scripts.ci.{mod} as b; assert a is b"),
+            ):
+                proc = subprocess.run(
+                    [sys.executable, "-c", f"import sys; sys.path.insert(0, {ci_dir!r}); {stmt}"],
+                    cwd=repo_root,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if proc.returncode != 0:
+                    failures.append(f"{mod} ({order}): rc={proc.returncode} {proc.stderr.strip()}")
+        self.assertEqual(failures, [], f"Singleton guard failures: {failures}")
 
 
 if __name__ == "__main__":

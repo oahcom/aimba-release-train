@@ -2,9 +2,22 @@
 from __future__ import annotations
 
 import re
+import sys
 import unicodedata
 from dataclasses import dataclass
 from typing import Sequence
+
+_mod = sys.modules.setdefault("release_approval_parser", sys.modules[__name__])
+try:
+    import scripts.ci as _scripts_ci_pkg
+except ModuleNotFoundError as _exc:
+    if _exc.name not in ("scripts", "scripts.ci"):
+        raise
+else:
+    if sys.modules.get("scripts.ci.release_approval_parser") in (None, sys.modules[__name__]):
+        sys.modules["scripts.ci.release_approval_parser"] = _mod
+    if not hasattr(_scripts_ci_pkg, "release_approval_parser"):
+        _scripts_ci_pkg.release_approval_parser = sys.modules["scripts.ci.release_approval_parser"]
 
 APPROVAL_BLOCK_RE = re.compile(
     r"AIMBA_RELEASE_APPROVAL\s*:\s*(?P<body>(?:(?!\s*AIMBA_RELEASE_APPROVAL\s*:)[^\n]*\n?){1,12})",

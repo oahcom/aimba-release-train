@@ -17,6 +17,18 @@ _CI_DIR = str(Path(__file__).resolve().parent)
 if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
+_mod = sys.modules.setdefault("gh_rest_helpers", sys.modules[__name__])
+try:
+    import scripts.ci as _scripts_ci_pkg
+except ModuleNotFoundError as _exc:
+    if _exc.name not in ("scripts", "scripts.ci"):
+        raise
+else:
+    if sys.modules.get("scripts.ci.gh_rest_helpers") in (None, sys.modules[__name__]):
+        sys.modules["scripts.ci.gh_rest_helpers"] = _mod
+    if not hasattr(_scripts_ci_pkg, "gh_rest_helpers"):
+        _scripts_ci_pkg.gh_rest_helpers = sys.modules["scripts.ci.gh_rest_helpers"]
+
 from gh_rate_limit import is_rate_limit_error, is_transient_error
 
 T = TypeVar("T")
@@ -192,6 +204,9 @@ def enrich_pr_via_rest(
 def enrich_pr_with_rest_fallback(
     graphql_fn: Callable[[], str],
     rest_fallback_fn: Callable[[], Dict[str, Any]],
+    *,
+    is_rate_limit_error_fn: Callable[[BaseException], bool] = is_rate_limit_error,
+    is_transient_error_fn: Callable[[BaseException], bool] = is_transient_error,
 ) -> Any:
     """Run GraphQL PR enrichment and fall back to REST once on transient errors.
 
@@ -200,7 +215,7 @@ def enrich_pr_with_rest_fallback(
     try:
         return json.loads(graphql_fn())
     except Exception as original_exc:
-        if is_rate_limit_error(original_exc) or not is_transient_error(original_exc):
+        if is_rate_limit_error_fn(original_exc) or not is_transient_error_fn(original_exc):
             raise
         try:
             return rest_fallback_fn()

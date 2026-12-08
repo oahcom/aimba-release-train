@@ -77,7 +77,7 @@ from gh_rest_helpers import (
     _invoke_clone,
     clear_commit_pr_cache,
     enrich_pr_via_rest,
-    enrich_pr_with_rest_fallback,
+    enrich_pr_with_rest_fallback as _enrich_pr_with_rest_fallback_impl,
     get_commit_pr_cache_stats,
     resolve_pr_number_by_commit_sha_impl,
     run_git_clone_with_retry_impl,
@@ -477,6 +477,19 @@ def run_git_clone_with_retry(
         backoff_seconds=backoff_seconds,
         jitter_ratio=jitter_ratio,
         sleep_fn=sleep_fn,
+    )
+
+
+def enrich_pr_with_rest_fallback(
+    graphql_fn: Callable[[], str],
+    rest_fallback_fn: Callable[[], Dict[str, Any]],
+) -> Any:
+    """Run GraphQL PR enrichment and fall back to REST once on transient errors."""
+    return _enrich_pr_with_rest_fallback_impl(
+        graphql_fn,
+        rest_fallback_fn,
+        is_rate_limit_error_fn=is_rate_limit_error,
+        is_transient_error_fn=is_transient_error,
     )
 
 

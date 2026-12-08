@@ -21,11 +21,23 @@ import json
 import os
 import re
 import subprocess
+import sys
 import time
-import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
+
+_mod = sys.modules.setdefault("release_approval", sys.modules[__name__])
+try:
+    import scripts.ci as _scripts_ci_pkg
+except ModuleNotFoundError as _exc:
+    if _exc.name not in ("scripts", "scripts.ci"):
+        raise
+else:
+    if sys.modules.get("scripts.ci.release_approval") in (None, sys.modules[__name__]):
+        sys.modules["scripts.ci.release_approval"] = _mod
+    if not hasattr(_scripts_ci_pkg, "release_approval"):
+        _scripts_ci_pkg.release_approval = sys.modules["scripts.ci.release_approval"]
 
 try:
     from scripts.ci.release_approval_roster import (

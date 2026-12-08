@@ -4,8 +4,21 @@ from __future__ import annotations
 
 import posixpath
 import re
+import sys
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+
+_mod = sys.modules.setdefault("release_train_integration", sys.modules[__name__])
+try:
+    import scripts.ci as _scripts_ci_pkg
+except ModuleNotFoundError as _exc:
+    if _exc.name not in ("scripts", "scripts.ci"):
+        raise
+else:
+    if sys.modules.get("scripts.ci.release_train_integration") in (None, sys.modules[__name__]):
+        sys.modules["scripts.ci.release_train_integration"] = _mod
+    if not hasattr(_scripts_ci_pkg, "release_train_integration"):
+        _scripts_ci_pkg.release_train_integration = sys.modules["scripts.ci.release_train_integration"]
 
 _PR_SUBJECT_RE = re.compile(
     r"\(#([1-9][0-9]*)\)[ \t.,;:!?]*\Z"
@@ -269,7 +282,6 @@ def _audit_single_commit(
             return False, record
 
         record["pr_number"] = res_num
-        _ = str(meta.get("mergeCommit").get("oid") or "")
         record["pr_meta"] = meta
 
         verify_meta = dict(meta) if isinstance(meta, Mapping) else meta

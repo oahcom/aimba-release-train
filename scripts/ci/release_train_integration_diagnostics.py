@@ -4,9 +4,20 @@ from __future__ import annotations
 from datetime import datetime
 import posixpath
 import re
+import sys
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
-_RELEASE_BRANCH_RE = re.compile(r"^release/(\d{4}-\d{2}-\d{2})$")
+_mod = sys.modules.setdefault("release_train_integration_diagnostics", sys.modules[__name__])
+try:
+    import scripts.ci as _scripts_ci_pkg
+except ModuleNotFoundError as _exc:
+    if _exc.name not in ("scripts", "scripts.ci"):
+        raise
+else:
+    if sys.modules.get("scripts.ci.release_train_integration_diagnostics") in (None, sys.modules[__name__]):
+        sys.modules["scripts.ci.release_train_integration_diagnostics"] = _mod
+    if not hasattr(_scripts_ci_pkg, "release_train_integration_diagnostics"):
+        _scripts_ci_pkg.release_train_integration_diagnostics = sys.modules["scripts.ci.release_train_integration_diagnostics"]
 
 
 def _is_strict_int(value: Any) -> bool:

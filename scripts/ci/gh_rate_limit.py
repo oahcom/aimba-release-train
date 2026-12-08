@@ -11,6 +11,18 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any, Callable, Dict
 
+_mod = sys.modules.setdefault("gh_rate_limit", sys.modules[__name__])
+try:
+    import scripts.ci as _scripts_ci_pkg
+except ModuleNotFoundError as _exc:
+    if _exc.name not in ("scripts", "scripts.ci"):
+        raise
+else:
+    if sys.modules.get("scripts.ci.gh_rate_limit") in (None, sys.modules[__name__]):
+        sys.modules["scripts.ci.gh_rate_limit"] = _mod
+    if not hasattr(_scripts_ci_pkg, "gh_rate_limit"):
+        _scripts_ci_pkg.gh_rate_limit = sys.modules["scripts.ci.gh_rate_limit"]
+
 DEFAULT_MAX_RATE_LIMIT_WAIT_SECONDS = 120.0
 DEFAULT_RATE_LIMIT_RESET_BUFFER_SECONDS = 2.0
 DEFAULT_SECONDARY_RATE_LIMIT_BACKOFF_SECONDS = 15.0
