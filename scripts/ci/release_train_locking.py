@@ -344,9 +344,10 @@ def _ensure_branch_locks_impl(
 
         gh = github_cli_cls(repo, dry_run=False)
         required_checks = load_required_checks_fn()
-        real_today_date = (now or datetime.now(CST)).astimezone(CST).date()
-        today_branch, next_branch = daily_release_branches_fn(now)
-        promoted_today = gh.tag_exists(daily_release_tag_fn(now))
+        anchor_now = (now or datetime.now(CST)).astimezone(CST)
+        real_today_date = anchor_now.date()
+        today_branch, next_branch = daily_release_branches_fn(anchor_now)
+        promoted_today = gh.tag_exists(daily_release_tag_fn(anchor_now))
         locked: List[str] = []
         errors: List[str] = []
         sync_results: List[Dict[str, Any]] = []
@@ -362,9 +363,11 @@ def _ensure_branch_locks_impl(
                 errors.append(f"checkpoint: {exc}")
                 active_checkpoint_branch = None
                 checkpoint_invalid = True
+        main_protection_ok = False
         try:
             gh.reconcile_main_protection(required_checks, locked=True)
             locked.append("main")
+            main_protection_ok = True
         except Exception as exc:
             errors.append(f"main: {exc}")
         today_exists: Optional[bool] = None
@@ -399,6 +402,17 @@ def _ensure_branch_locks_impl(
                         print(str(warning), file=sys.stderr)
             except Exception as exc:
                 errors.append(f"{br}: {exc}")
+        if active_checkpoint_branch and active_checkpoint_branch not in (
+            today_branch,
+            next_branch,
+        ):
+            try:
+                gh.reconcile_integration_release_protection(
+                    active_checkpoint_branch, required_checks, locked=True
+                )
+                locked.append(active_checkpoint_branch)
+            except Exception as exc:
+                errors.append(f"{active_checkpoint_branch}: {exc}")
         historical_branches: List[str] = []
         historical_list_clean = False
         try:
@@ -424,7 +438,8 @@ def _ensure_branch_locks_impl(
                     historical_list_clean = False
                     errors.append(f"historical release locks: {exc}")
         if (
-            today_exists is False
+            main_protection_ok
+            and today_exists is False
             and not checkpoint_invalid
             and active_checkpoint_branch is None
             and historical_list_clean

@@ -611,9 +611,13 @@ def run_preflight(
 
     tx_path = tx_checkpoint_path_for_lock(lock_file)
     try:
-        recovery_pending = tx_path.exists()
-    except OSError:
+        os.stat(tx_path)
+    except FileNotFoundError:
         recovery_pending = False
+    except OSError:
+        recovery_pending = True
+    else:
+        recovery_pending = True
 
     tag_ref = _gh_optional(f"repos/{repo}/git/ref/tags/{tag}")
     protection = _gh_optional(

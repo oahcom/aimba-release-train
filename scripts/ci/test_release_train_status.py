@@ -694,6 +694,7 @@ class RunPreflightLockTests(unittest.TestCase):
         ):
             return release_train_status.run_preflight(
                 "oahcom/AiMemoryBrainArchitecture",
+                lock_file="/nonexistent/release-train.lock",
                 status_file="/nonexistent/status.json",
                 now=None,
             )
@@ -943,6 +944,7 @@ class MainPreflightTests(unittest.TestCase):
             result = status.run_preflight(
                 "oahcom/AiMemoryBrainArchitecture",
                 pr_number=42,
+                lock_file="/nonexistent/release-train.lock",
                 status_file="/nonexistent/status.json",
             )
 

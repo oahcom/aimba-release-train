@@ -599,6 +599,157 @@ class SameDayMultiPromotionTests(unittest.TestCase):
         self.assertIn("release/2026-12-08", notes)
         self.assertIn("release/2026-12-09", notes)
 
+    def test_round2_p1_1_preflight_fail_closed_on_tx_checkpoint_stat_errors(self) -> None:
+        now = datetime(2026, 12, 8, 10, 0, tzinfo=rt.CST)
+        for err_name, exc in (
+            ("permission_denied", PermissionError(13, "Permission denied")),
+            ("generic_os_error", OSError(5, "I/O error")),
+        ):
+            with self.subTest(case=err_name):
+                with (
+                    mock.patch.object(rts.os, "stat", side_effect=exc),
+                    mock.patch.object(
+                        rts,
+                        "_gh_optional",
+                        side_effect=lambda p: {"lock_branch": {"enabled": False}} if "/protection" in p else None,
+                    ),
+                    mock.patch.object(rts, "_gh_api", return_value=[]),
+                    mock.patch.object(rts, "read_train_status", return_value=None),
+                ):
+                    preflight = rts.run_preflight(
+                        "oahcom/AiMemoryBrainArchitecture",
+                        lock_file="/var/lib/aimba-release-train/train.lock",
+                        now=now,
+                    )
+                self.assertEqual(preflight["train_status"], "RECOVERY_PENDING")
+                self.assertIsNone(preflight["active_integration_branch"])
+                boarding = rts.evaluate_pr_boarding(
+                    {"number": 77, "head_sha": "a" * 40, "base_branch": "release/2026-12-08", "state": "open", "is_draft": False},
+                    train_state=preflight,
+                    required_checks=(),
+                )
+                self.assertFalse(boarding["eligible"])
+
+        # Only ENOENT (FileNotFoundError) maps to recovery_pending=False.
+        with (
+            mock.patch.object(rts.os, "stat", side_effect=FileNotFoundError(2, "No such file")),
+            mock.patch.object(
+                rts,
+                "_gh_optional",
+                side_effect=lambda p: {"lock_branch": {"enabled": False}} if "/protection" in p else None,
+            ),
+            mock.patch.object(rts, "_gh_api", return_value=[]),
+            mock.patch.object(rts, "read_train_status", return_value=None),
+        ):
+            preflight = rts.run_preflight(
+                "oahcom/AiMemoryBrainArchitecture",
+                lock_file="/var/lib/aimba-release-train/train.lock",
+                now=now,
+            )
+        self.assertEqual(preflight["train_status"], "OPEN_FOR_INTEGRATION")
+        self.assertEqual(preflight["active_integration_branch"], "release/2026-12-08")
+
+    def test_round2_p1_2_watchdog_locks_historical_active_checkpoint_branch_without_sync(self) -> None:
+        now = datetime(2026, 12, 8, 10, 0, tzinfo=rt.CST)
+        historical_cp = "release/2026-12-05"
+        with tempfile.TemporaryDirectory() as td:
+            lock_path = Path(td) / "train.lock"
+            rt._write_tx_checkpoint(lock_path, {
+                "repo": "oahcom/AiMemoryBrainArchitecture",
+                "target_sha": "a" * 40,
+                "main_before": "b" * 40,
+                "today_branch": historical_cp,
+                "tag_base": "v2026.12.05",
+            })
+            fake_gh = mock.Mock()
+            fake_gh.tag_exists.return_value = False
+            fake_gh.branch_exists.side_effect = lambda br: br == "release/2026-12-08"
+            fake_gh.list_release_branches.return_value = [historical_cp]
+            sync_mock = mock.Mock(return_value={"branch": "release/2026-12-08", "status": "synced"})
+            with (
+                mock.patch.object(rt, "GitHubCLI", return_value=fake_gh),
+                mock.patch.object(rt, "load_required_checks", return_value=("required-check",)),
+                mock.patch.object(rt, "sync_release_branch_to_main", sync_mock),
+            ):
+                res = rt.ensure_branch_locks(
+                    "oahcom/AiMemoryBrainArchitecture",
+                    now=now,
+                    lock_file=str(lock_path),
+                )
+            self.assertEqual(res["status"], "reconciled")
+            cp_lock_calls = [
+                c for c in fake_gh.reconcile_integration_release_protection.call_args_list
+                if c.args and c.args[0] == historical_cp
+            ]
+            self.assertEqual(len(cp_lock_calls), 1)
+            self.assertEqual(cp_lock_calls[0].kwargs.get("locked"), True)
+            self.assertEqual(res["locked_branches"].count(historical_cp), 1)
+            synced_branches = [c.args[1] for c in sync_mock.call_args_list]
+            self.assertNotIn(historical_cp, synced_branches)
+
+    def test_round2_p1_3_watchdog_skips_auto_create_today_when_main_protection_fails(self) -> None:
+        now = datetime(2026, 12, 8, 0, 5, tzinfo=rt.CST)
+        prior = "release/2026-12-07"
+        fake_gh = mock.Mock()
+        fake_gh.reconcile_main_protection.side_effect = RuntimeError("HTTP 500")
+        fake_gh.tag_exists.return_value = False
+        fake_gh.branch_exists.return_value = False
+        fake_gh.list_release_branches.return_value = [prior]
+        fake_gh.compare_branches.return_value = {"status": "identical", "ahead_by": 0, "behind_by": 0}
+        with (
+            mock.patch.object(rt, "GitHubCLI", return_value=fake_gh),
+            mock.patch.object(rt, "load_required_checks", return_value=("required-check",)),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "main: HTTP 500"):
+                rt.ensure_branch_locks("oahcom/AiMemoryBrainArchitecture", now=now, lock_file=None)
+        fake_gh.ensure_branch.assert_not_called()
+
+    def test_round2_p1_4_watchdog_freezes_single_clock_anchor_across_midnight(self) -> None:
+        import release_train_locking as rtl
+
+        t_before = datetime(2026, 12, 7, 23, 59, 59, tzinfo=rt.CST)
+        t_after = datetime(2026, 12, 8, 0, 0, 1, tzinfo=rt.CST)
+        now_calls: list[Any] = []
+
+        class _TickingDatetime:
+            @classmethod
+            def now(cls, tz=None):
+                idx = len(now_calls)
+                now_calls.append(tz)
+                return t_before if idx == 0 else t_after
+
+        seen_branch_now: list[Any] = []
+        seen_tag_now: list[Any] = []
+        orig_branches = rt.daily_release_branches
+        orig_tag = rt.daily_release_tag
+
+        def _spy_branches(dt_val=None):
+            seen_branch_now.append(dt_val)
+            return orig_branches(dt_val)
+
+        def _spy_tag(dt_val=None):
+            seen_tag_now.append(dt_val)
+            return orig_tag(dt_val)
+
+        fake_gh = mock.Mock()
+        fake_gh.tag_exists.return_value = False
+        fake_gh.branch_exists.side_effect = lambda br: br == "release/2026-12-07"
+        fake_gh.list_release_branches.return_value = ["release/2026-12-07"]
+        with (
+            mock.patch.object(rtl, "datetime", _TickingDatetime),
+            mock.patch.object(rt, "GitHubCLI", return_value=fake_gh),
+            mock.patch.object(rt, "load_required_checks", return_value=("required-check",)),
+            mock.patch.object(rt, "daily_release_branches", side_effect=_spy_branches),
+            mock.patch.object(rt, "daily_release_tag", side_effect=_spy_tag),
+        ):
+            res = rt.ensure_branch_locks("oahcom/AiMemoryBrainArchitecture", now=None, lock_file=None)
+        self.assertEqual(res["status"], "reconciled")
+        self.assertEqual(len(now_calls), 1)
+        self.assertEqual(seen_branch_now, [t_before])
+        self.assertEqual(seen_tag_now, [t_before])
+        fake_gh.tag_exists.assert_called_once_with("v2026.12.07")
+        self.assertNotIn("release/2026-12-07", res["locked_branches"])
+
 
 if __name__ == "__main__":
     unittest.main()
