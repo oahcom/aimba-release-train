@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -17,6 +18,77 @@ if _CI_DIR not in sys.path:
 import release_approval as ra
 from release_train_evidence import REVIEW_EVIDENCE_RE, verify_owner_session_in_sqlite
 from release_train_selection import CandidatePR, bisect_batch
+
+_HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+
+
+def _parse_ls_remote_branch_sha(output: str, staging_branch: str) -> str:
+    """Strictly parse `git ls-remote origin refs/heads/<staging_branch>` (Fail-Closed)."""
+    target_ref = f"refs/heads/{staging_branch}"
+    matches: List[str] = []
+    for raw_line in (output or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split()
+        if len(parts) != 2:
+            raise RuntimeError(
+                f"Malformed git ls-remote line for {target_ref}: {raw_line!r} (Fail-Closed)"
+            )
+        sha, ref = parts[0].lower(), parts[1]
+        if ref == target_ref:
+            if not _HEX40_RE.fullmatch(sha):
+                raise RuntimeError(
+                    f"Invalid remote SHA {parts[0]!r} for {target_ref} (Fail-Closed)"
+                )
+            matches.append(sha)
+    if len(matches) != 1:
+        raise RuntimeError(
+            f"Expected exactly 1 remote ref for {target_ref}, got {len(matches)} (Fail-Closed)"
+        )
+    return matches[0]
+
+
+def _sync_staging_branch(
+    gh: Any,
+    tmpdir: str,
+    integration_base_sha: str,
+    today_branch: str,
+    staging_branch: str,
+    surviving_prs: Sequence[CandidatePR],
+    push_staging_fn: Callable[[], None],
+) -> Tuple[str, bool]:
+    """Atomically reset -> rebuild surviving_prs -> push staging -> verify remote SHA == HEAD."""
+    gh._run(["git", "reset", "--hard", integration_base_sha], cwd=tmpdir)
+    rebuild_ok = True
+    for item in surviving_prs:
+        mproc = subprocess.run(
+            ["git", "merge", "--no-ff", "-m", f"Release train ({today_branch}): merge PR #{item.number}", f"pr-{item.number}"],
+            cwd=tmpdir,
+            text=True,
+            capture_output=True,
+            timeout=120,
+        )
+        if mproc.returncode != 0:
+            gh._run(["git", "merge", "--abort"], cwd=tmpdir)
+            gh._run(["git", "reset", "--hard", integration_base_sha], cwd=tmpdir)
+            rebuild_ok = False
+            break
+    rebuilt_sha = gh._run(["git", "rev-parse", "HEAD"], cwd=tmpdir).strip().lower()
+    if not _HEX40_RE.fullmatch(rebuilt_sha):
+        raise RuntimeError(f"Invalid local staging HEAD SHA after sync: {rebuilt_sha!r} (Fail-Closed)")
+    if (not surviving_prs or not rebuild_ok) and rebuilt_sha != integration_base_sha.strip().lower():
+        raise RuntimeError(
+            f"Staging HEAD drift after reset: expected {integration_base_sha}, got {rebuilt_sha} (Fail-Closed)"
+        )
+    push_staging_fn()
+    ls_out = gh._git_remote(["ls-remote", "origin", f"refs/heads/{staging_branch}"], cwd=tmpdir)
+    remote_sha = _parse_ls_remote_branch_sha(ls_out, staging_branch)
+    if remote_sha != rebuilt_sha:
+        raise RuntimeError(
+            f"Remote staging SHA mismatch for {staging_branch}: expected {rebuilt_sha}, got {remote_sha} (Fail-Closed)"
+        )
+    return rebuilt_sha, rebuild_ok
 
 
 def run_staging_integration_batches(
@@ -171,6 +243,7 @@ def run_owner_approval_gate(
             break
         approval_prs = [*integrated_prs, *surviving_prs]
         accepted = [p.number for p in approval_prs]
+        baseline_only = not surviving_prs and bool(integrated_prs)
         raw_changed = gh._run(
             ["git", "-c", "core.quotePath=false", "diff", "--name-only", "-z", f"{main_sha}..{last_good_sha}"],
             cwd=tmpdir,
@@ -200,6 +273,7 @@ def run_owner_approval_gate(
                     changed_files=changed_files,
                     diff_summary=diff_summary,
                     trusted_ref=main_sha,
+                    baseline_only=baseline_only,
                 )
                 raw_reply, dispatched_sid = ra.dispatch_chatgpt_owner_eval_with_session(
                     eval_argv, prompt, require_session_id=True
@@ -268,6 +342,7 @@ def run_owner_approval_gate(
                     diff_summary=diff_summary,
                     prior_module_approvals=collected,
                     trusted_ref=main_sha,
+                    baseline_only=baseline_only,
                 )
                 raw_chief, chief_sid = ra.dispatch_chatgpt_owner_eval_with_session(
                     eval_argv, chief_prompt, require_session_id=True
@@ -346,6 +421,7 @@ def run_owner_approval_gate(
                     changed_files=changed_files,
                     diff_summary=diff_summary,
                     trusted_ref=main_sha,
+                    baseline_only=baseline_only,
                 )
                 expected_p_sha = hashlib.sha256(expected_p.encode("utf-8")).hexdigest()
                 oid_approvals: List[ra.OwnerApproval] = []
@@ -400,6 +476,7 @@ def run_owner_approval_gate(
                     diff_summary=diff_summary,
                     prior_module_approvals=stage1_backup_collected,
                     trusted_ref=main_sha,
+                    baseline_only=baseline_only,
                 )
                 expected_chief_sha = hashlib.sha256(expected_chief_p.encode("utf-8")).hexdigest()
                 for c in raw_comments:
@@ -475,32 +552,23 @@ def run_owner_approval_gate(
             ejected.append({"number": bad_pr_num, "reason": approval_decision.reason})
         surviving_prs = [p for p in surviving_prs if p.number not in rejected_set]
         accepted = [p.number for p in integrated_prs + surviving_prs]
-        if not surviving_prs:
-            last_good_sha = integration_base_sha
-            continue
-        # Rebuild staging from clean main_sha with surviving PRs and re-verify CI before next approval round
-        gh._run(["git", "reset", "--hard", integration_base_sha], cwd=tmpdir)
-        rebuild_ok = True
-        for item in surviving_prs:
-            mproc = subprocess.run(
-                ["git", "merge", "--no-ff", "-m", f"Release train ({today_branch}): merge PR #{item.number}", f"pr-{item.number}"],
-                cwd=tmpdir,
-                text=True,
-                capture_output=True,
-                timeout=120,
-            )
-            if mproc.returncode != 0:
-                subprocess.run(["git", "merge", "--abort"], cwd=tmpdir, capture_output=True, timeout=30)
-                rebuild_ok = False
-                break
+        # Atomically sync local + remote staging (including empty surviving_prs) and verify remote SHA
+        last_good_sha, rebuild_ok = _sync_staging_branch(
+            gh, tmpdir, integration_base_sha, today_branch, staging_branch, surviving_prs, push_staging_fn
+        )
         if not rebuild_ok:
-            last_good_sha = integration_base_sha
+            surviving_prs = []
+            accepted = [p.number for p in integrated_prs]
             break
-        last_good_sha = gh._run(["git", "rev-parse", "HEAD"], cwd=tmpdir).strip()
-        push_staging_fn()
+        if not surviving_prs:
+            continue
         ci_ok, _ci_bad = wait_for_checks_fn(gh.get_check_runs, last_good_sha, required=active_required, timeout_seconds=timeout_per_pr)
         if not ci_ok:
-            last_good_sha = integration_base_sha
+            surviving_prs = []
+            accepted = [p.number for p in integrated_prs]
+            last_good_sha, _ = _sync_staging_branch(
+                gh, tmpdir, integration_base_sha, today_branch, staging_branch, [], push_staging_fn
+            )
             break
 
     return last_good_sha, accepted, approval_decision, approval_diagnostics, impacted_module_owners, chief_owner
