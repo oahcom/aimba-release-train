@@ -48,20 +48,26 @@ def _validate_checkpoint_for_watchdog(checkpoint: Dict[str, Any], repo: str) -> 
         tag_day = date.fromisoformat(tag_base[1:].replace(".", "-"))
     except ValueError as exc:
         raise RuntimeError("Invalid Phase 2 checkpoint tag_base date; refusing watchdog reconciliation") from exc
-    branch_days: Dict[str, date] = {}
-    for key in ("today_branch", "next_branch"):
-        val = checkpoint.get(key)
-        if not isinstance(val, str) or not re.fullmatch(branch_re, val):
-            raise RuntimeError(f"Invalid Phase 2 checkpoint {key}; refusing watchdog reconciliation")
+    today_val = checkpoint.get("today_branch")
+    if not isinstance(today_val, str) or not re.fullmatch(branch_re, today_val):
+        raise RuntimeError("Invalid Phase 2 checkpoint today_branch; refusing watchdog reconciliation")
+    try:
+        today_day = date.fromisoformat(today_val.removeprefix("release/"))
+    except ValueError as exc:
+        raise RuntimeError("Invalid Phase 2 checkpoint today_branch date; refusing watchdog reconciliation") from exc
+    next_val = checkpoint.get("next_branch")
+    if next_val not in (None, "") and next_val != today_val:
+        if not isinstance(next_val, str) or not re.fullmatch(branch_re, next_val):
+            raise RuntimeError("Invalid Phase 2 checkpoint next_branch; refusing watchdog reconciliation")
         try:
-            branch_days[key] = date.fromisoformat(val.removeprefix("release/"))
+            next_day = date.fromisoformat(next_val.removeprefix("release/"))
         except ValueError as exc:
-            raise RuntimeError(f"Invalid Phase 2 checkpoint {key} date; refusing watchdog reconciliation") from exc
-    if branch_days["next_branch"] != branch_days["today_branch"] + timedelta(days=1):
-        raise RuntimeError("Invalid Phase 2 checkpoint branch relationship; refusing watchdog reconciliation")
-    if tag_day != branch_days["today_branch"]:
+            raise RuntimeError("Invalid Phase 2 checkpoint next_branch date; refusing watchdog reconciliation") from exc
+        if next_day != today_day + timedelta(days=1):
+            raise RuntimeError("Invalid Phase 2 checkpoint branch relationship; refusing watchdog reconciliation")
+    if tag_day != today_day:
         raise RuntimeError("Invalid Phase 2 checkpoint tag_base relationship; refusing watchdog reconciliation")
-    return str(checkpoint["today_branch"])
+    return str(today_val)
 
 
 def _tx_checkpoint_path(lock_path: Path) -> Path:

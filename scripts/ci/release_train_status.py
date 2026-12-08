@@ -314,14 +314,11 @@ def classify_train_state(
 
     running = staging_branch_active or local_running
 
+    _ = promoted_today  # Same-day multi-promotion keeps today_branch active regardless of tag presence.
     if running:
         state = "TRAIN_RUNNING"
-        active = next_branch if promoted_today else None
+        active = None
         reason = "Release train is running; wait for it to finish."
-    elif promoted_today:
-        state = "PROMOTED_TODAY_NEXT_OPEN"
-        active = next_branch
-        reason = "Today's release is promoted; board the next release branch."
     elif not today_branch_locked:
         state = "OPEN_FOR_INTEGRATION"
         active = today_branch
@@ -329,7 +326,7 @@ def classify_train_state(
     else:
         state = "LOCKED_UNEXPECTED"
         active = None
-        reason = "Today's branch is locked without today's promotion."
+        reason = "Today's branch is locked while the release train is not running."
 
     return {
         "train_status": state,

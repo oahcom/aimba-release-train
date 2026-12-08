@@ -259,13 +259,12 @@ def run_release_train(
             if not _may_unlock_unpromoted_release(target_date):
                 return
             try:
-                if not gh.tag_exists(tag_base):
-                    unlock_required = (
-                        active_required_for_unlock
-                        if active_required_for_unlock is not None
-                        else load_required_checks()
-                    )
-                    gh.reconcile_integration_release_protection(today_branch, unlock_required, locked=False)
+                unlock_required = (
+                    active_required_for_unlock
+                    if active_required_for_unlock is not None
+                    else load_required_checks()
+                )
+                gh.reconcile_integration_release_protection(today_branch, unlock_required, locked=False)
                 today_branch_unlocked = True
             except Exception as unlock_exc:
                 print(f"CRITICAL: failed to unlock {today_branch} during cleanup: {unlock_exc}", file=sys.stderr)

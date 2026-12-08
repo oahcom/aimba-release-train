@@ -346,10 +346,17 @@ class ReleaseTrainNoFutureBranchTests(unittest.TestCase):
             self.assertEqual(result["release_tag"], "v2026.12.08")
             self.assertNotEqual(result["main_after"], main_sha)
             target_sha = result["main_after"]
-            self.assertIn((nxt, target_sha), ensure_calls)
-            self.assertIn((nxt, False), protection_calls)
-            next_ref_sha = _git(bare, "rev-parse", f"refs/heads/{nxt}")
-            self.assertEqual(next_ref_sha, target_sha)
+            self.assertNotIn(nxt, [br for br, _ in ensure_calls])
+            self.assertNotIn((nxt, False), protection_calls)
+            self.assertEqual(protection_calls[-1], (today, False))
+            today_ref_sha = _git(bare, "rev-parse", f"refs/heads/{today}")
+            self.assertEqual(today_ref_sha, target_sha)
+            chk_next = subprocess.run(
+                ["git", "show-ref", "--verify", f"refs/heads/{nxt}"],
+                cwd=bare,
+                capture_output=True,
+            )
+            self.assertNotEqual(chk_next.returncode, 0)
 
 
 if __name__ == "__main__":

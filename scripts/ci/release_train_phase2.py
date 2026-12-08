@@ -16,11 +16,11 @@ def run_phase2_promotion(
     clear_tx_checkpoint: Callable[[Path], Any],
     retarget_open_prs: Callable[[Any, str, str], Any],
 ) -> str:
-    """Promote main, archive today's branch, release, prepare tomorrow, retarget PRs."""
+    """Promote main, sync today's branch, publish release, and restore today's branch unlocked."""
+    _ = retarget_open_prs  # Kept for signature compatibility; same-day multi-promotion never retargets to next_branch.
     target_sha = str(tx["target_sha"])
     main_before = str(tx["main_before"])
     today_branch = str(tx["today_branch"])
-    next_branch = str(tx["next_branch"])
     completed = set(tx.get("completed_stages") or [])
 
     def finish(stage: str) -> None:
@@ -102,14 +102,10 @@ def run_phase2_promotion(
         )
         finish("release_created")
 
-    gh.ensure_branch(next_branch, target_sha)
-    gh.reconcile_integration_release_protection(next_branch, required_checks, locked=False)
-    if "next_branch_ready" not in completed:
-        finish("next_branch_ready")
-
-    retarget_open_prs(gh, today_branch, next_branch)
-    if "prs_retargeted" not in completed:
-        finish("prs_retargeted")
+    # Same-day incremental promotion keeps today_branch writable and never pre-creates next_branch.
+    gh.reconcile_integration_release_protection(today_branch, required_checks, locked=False)
+    if "today_unlocked" not in completed:
+        finish("today_unlocked")
 
     clear_tx_checkpoint(lock_path)
     return str(tx["release_tag"])
