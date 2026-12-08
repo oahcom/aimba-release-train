@@ -988,6 +988,16 @@ class GitHubCLI:
         ])
         return json.loads(out)
 
+    def get_pr_metadata_for_integration_audit(self, pr_number: int) -> Optional[Dict[str, Any]]:
+        """Return None only when the numbered PR does not exist; propagate other failures."""
+        try:
+            return self.get_pr_metadata(pr_number)
+        except RuntimeError as exc:
+            message = str(exc)
+            if is_not_found_error(message) or "could not resolve to a pullrequest" in message.lower():
+                return None
+            raise
+
     def list_open_prs_for_diagnostics(self) -> List[Dict[str, Any]]:
         """Fetch read-only open-PR issue/base metadata for integration diagnostics."""
         out = self._run_with_transient_retry([
@@ -1641,10 +1651,6 @@ def run_release_train(
                     "git", "rev-list", "--reverse", f"{main_sha}..{integration_ref}",
                 ], cwd=tmpdir)
                 integrated_commits = []
-                _exact_sha_evidence_waivers = {
-                    "986d6d968bfeb906821df1a9f1eb4bed66b15c9b": "exact-SHA operator waiver for PR #2949 (merged with issue suffix #2915)",
-                    "09cd57841727d52982f440a7e8dfbcb19fc2f9b8": "exact-SHA operator waiver for PR #2958 (merged after branch-update hygiene fix)",
-                }
                 for commit_sha in raw_commits.splitlines():
                     commit_sha = commit_sha.strip()
                     if not commit_sha:
@@ -1658,9 +1664,6 @@ def run_release_train(
                     head = str(meta.get("headRefOid") or "").strip()
                     if not head:
                         return False, "PR metadata has no headRefOid"
-                    integ_sha = str(meta.get("_integration_commit_sha") or "").strip()
-                    if integ_sha in _exact_sha_evidence_waivers:
-                        return True, _exact_sha_evidence_waivers[integ_sha]
                     from release_train_integration_evidence import (
                         verify_rebased_review_evidence,
                     )
@@ -1678,9 +1681,14 @@ def run_release_train(
                     return evidence_ok, evidence_reason
 
                 verified_integrated, unverified_integrated = _invoke_audit_integrated_commits(
-                    audit_integrated_commits, integrated_commits, gh.get_pr_metadata, _verify_integrated_pr,
-                    {"repo_dir": tmpdir, "fetch_commit": lambda sha: gh._git_remote(["fetch", "--no-tags", "origin", "--", sha], cwd=tmpdir),
-                     "resolve_pr_number": lambda sha: resolve_pr_number_by_commit_sha(repo, sha, gh._run, rate_limit_query_fn=lambda: json.loads(gh._run(["gh", "api", "rate_limit"])))},
+                    audit_integrated_commits, integrated_commits, gh.get_pr_metadata_for_integration_audit, _verify_integrated_pr,
+                    {"repo_dir": tmpdir,
+                     "fetch_commit": lambda sha: gh._git_remote(["fetch", "--no-tags", "origin", "--", sha], cwd=tmpdir),
+                     "resolve_pr_number": lambda sha: resolve_pr_number_by_commit_sha(
+                         repo, sha, gh._run,
+                         rate_limit_query_fn=lambda: json.loads(gh._run(["gh", "api", "rate_limit"])),
+                     ),
+                     "integration_branch": today_branch},
                 )
                 _emit_integration_diagnostics(gh, verified_integrated, today_branch)
                 if unverified_integrated:

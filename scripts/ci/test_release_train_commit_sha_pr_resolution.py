@@ -256,9 +256,13 @@ class TestAuditIntegratedCommitsWithShaResolver(unittest.TestCase):
 
         def fetch_pr_meta(pr_number: int) -> dict[str, object]:
             fetched.append(pr_number)
+            if pr_number == 2915:
+                return None
             return {
                 "number": pr_number,
                 "state": "MERGED",
+                "mergedAt": "2026-12-07T08:00:00Z",
+                "baseRefName": "release/2026-12-07",
                 "mergeCommit": {"oid": SHA_2949},
             }
 
@@ -267,8 +271,9 @@ class TestAuditIntegratedCommitsWithShaResolver(unittest.TestCase):
             fetch_pr_meta,
             lambda _meta: (True, "ok"),
             resolve_pr_number=lambda sha: 2949 if sha == SHA_2949 else None,
+            integration_branch="release/2026-12-07",
         )
-        self.assertEqual(fetched, [2949])
+        self.assertEqual(fetched, [2915, 2949])
         self.assertEqual(len(verified), 1)
         self.assertEqual(verified[0]["pr_number"], 2949)
         self.assertEqual(unverified, [])
@@ -280,9 +285,11 @@ class TestAuditIntegratedCommitsWithShaResolver(unittest.TestCase):
         }
         verified, unverified = audit_integrated_commits(
             [commit],
-            lambda pr: {"number": pr, "state": "MERGED", "mergeCommit": {"oid": SHA_OTHER}},
+            lambda pr: {"number": pr, "state": "MERGED", "mergedAt": "2026-12-07T08:00:00Z",
+                        "baseRefName": "release/2026-12-07", "mergeCommit": {"oid": SHA_OTHER}},
             lambda _meta: (True, "ok"),
             resolve_pr_number=lambda sha: 2950 if sha == SHA_OTHER else None,
+            integration_branch="release/2026-12-07",
         )
         self.assertEqual(len(verified), 1)
         self.assertEqual(verified[0]["pr_number"], 2950)
@@ -295,9 +302,13 @@ class TestAuditIntegratedCommitsWithShaResolver(unittest.TestCase):
         }
         verified, unverified = audit_integrated_commits(
             [commit],
-            lambda pr: {"number": pr, "state": "MERGED", "mergeCommit": {"oid": SHA_2949}},
+            lambda pr: None if pr == 2915 else {
+                "number": pr, "state": "MERGED", "mergedAt": "2026-12-07T08:00:00Z",
+                "baseRefName": "release/2026-12-07", "mergeCommit": {"oid": SHA_2949},
+            },
             lambda _meta: (False, "missing 2/2 review evidence"),
             resolve_pr_number=lambda _sha: 2949,
+            integration_branch="release/2026-12-07",
         )
         self.assertEqual(verified, [])
         self.assertEqual(len(unverified), 1)
@@ -321,12 +332,13 @@ class TestAuditIntegratedCommitsWithShaResolver(unittest.TestCase):
             verify_mock,
             repo_dir="/tmp/repo",
             resolve_pr_number=raise_ambiguous,
+            integration_branch="release/2026-12-07",
         )
         self.assertEqual(verified, [])
         self.assertEqual(len(unverified), 1)
         self.assertIsNone(unverified[0]["pr_number"])
         self.assertIn("Ambiguous merged PRs", unverified[0]["reason"])
-        fetch_mock.assert_not_called()
+        fetch_mock.assert_called_once_with(2949)
         verify_mock.assert_not_called()
 
     def test_zero_associated_pr_without_repo_dir_fail_closed(self) -> None:
@@ -342,50 +354,39 @@ class TestAuditIntegratedCommitsWithShaResolver(unittest.TestCase):
             fetch_mock,
             verify_mock,
             resolve_pr_number=lambda _sha: None,
+            integration_branch="release/2026-12-07",
         )
         self.assertEqual(verified, [])
         self.assertEqual(len(unverified), 1)
         self.assertIsNone(unverified[0]["pr_number"])
         self.assertIn("no merged PR associated with commit SHA", unverified[0]["reason"])
-        fetch_mock.assert_not_called()
+        fetch_mock.assert_called_once_with(2949)
         verify_mock.assert_not_called()
 
-    def test_zero_associated_pr_with_repo_dir_allows_only_verified_replay(self) -> None:
+    def test_zero_associated_pr_never_uses_replay_to_relax_exact_sha(self) -> None:
         commit = {
             "sha": SHA_OTHER,
             "subject": "fix: replayed commit (#2949)",
         }
+        fetch_mock = mock.Mock(return_value={
+            "number": 2949, "state": "MERGED", "mergedAt": "2026-12-07T08:00:00Z",
+            "baseRefName": "release/2026-12-07", "mergeCommit": {"oid": SHA_2949},
+        })
+        verify_mock = mock.Mock(return_value=(True, "ok"))
         with mock.patch(
             "release_train_integration_evidence.verify_replay_patch_id",
             return_value=(True, "verified_via=replay_patch_id"),
         ) as replay_ok_mock:
             verified, unverified = audit_integrated_commits(
-                [commit],
-                lambda pr: {"number": pr, "state": "MERGED", "mergeCommit": {"oid": SHA_2949}},
-                lambda _meta: (True, "ok"),
-                repo_dir="/tmp/repo",
-                resolve_pr_number=lambda _sha: None,
+                [commit], fetch_mock, verify_mock,
+                repo_dir="/tmp/repo", resolve_pr_number=lambda _sha: 2949,
+                integration_branch="release/2026-12-07",
             )
-            self.assertEqual(len(verified), 1)
-            self.assertEqual(verified[0]["pr_number"], 2949)
-            self.assertEqual(verified[0]["verified_via"], "replay_patch_id")
-            self.assertEqual(unverified, [])
-            replay_ok_mock.assert_called_once()
-
-        with mock.patch(
-            "release_train_integration_evidence.verify_replay_patch_id",
-            return_value=(False, "stable patch IDs are missing or unequal"),
-        ):
-            verified, unverified = audit_integrated_commits(
-                [commit],
-                lambda pr: {"number": pr, "state": "MERGED", "mergeCommit": {"oid": SHA_2949}},
-                lambda _meta: (True, "ok"),
-                repo_dir="/tmp/repo",
-                resolve_pr_number=lambda _sha: None,
-            )
-            self.assertEqual(verified, [])
-            self.assertEqual(len(unverified), 1)
-            self.assertIn("stable patch IDs are missing or unequal", unverified[0]["reason"])
+        self.assertEqual(verified, [])
+        self.assertEqual(len(unverified), 1)
+        self.assertIn("does not match", unverified[0]["reason"])
+        verify_mock.assert_not_called()
+        replay_ok_mock.assert_not_called()
 
     def test_invalid_resolved_pr_number_fail_closed(self) -> None:
         commit = {"sha": SHA_2949, "subject": "fix: something (#2949)"}
@@ -395,11 +396,12 @@ class TestAuditIntegratedCommitsWithShaResolver(unittest.TestCase):
             fetch_mock,
             lambda _meta: (True, "ok"),
             resolve_pr_number=lambda _sha: True,  # type: ignore[return-value]
+            integration_branch="release/2026-12-07",
         )
         self.assertEqual(verified, [])
         self.assertEqual(len(unverified), 1)
         self.assertIn("invalid resolved PR number", unverified[0]["reason"])
-        fetch_mock.assert_not_called()
+        fetch_mock.assert_called_once_with(2949)
 
 
 class TestReleaseTrainAuditSignatureAdapter(unittest.TestCase):
@@ -408,6 +410,7 @@ class TestReleaseTrainAuditSignatureAdapter(unittest.TestCase):
             "repo_dir": "/tmp/repo",
             "fetch_commit": lambda _sha: None,
             "resolve_pr_number": lambda _sha: 2949,
+            "integration_branch": "release/2026-12-07",
         }
 
     def test_legacy_three_arg_callable_drops_optional_kwargs(self) -> None:

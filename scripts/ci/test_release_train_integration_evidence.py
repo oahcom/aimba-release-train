@@ -7,6 +7,7 @@ import sqlite3
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 from contextlib import closing
 from pathlib import Path
 
@@ -252,6 +253,7 @@ class IntegrationEvidenceContractTests(unittest.TestCase):
 
         meta = {
             "number": 2847, "state": "MERGED", "mergedAt": "2026-12-01T00:00:00Z",
+            "baseRefName": "release/2026-12-06",
             "headRefOid": "f" * 40, "mergeCommit": {"oid": integrated},
             "comments": [{"body": marker}],
         }
@@ -268,32 +270,41 @@ class IntegrationEvidenceContractTests(unittest.TestCase):
         verified, rejected = audit_integrated_commits(
             [{"sha": integrated, "subject": "integration (#2847)"}],
             lambda _number: meta, evidence, repo_dir=self.temp.name,
+            integration_branch="release/2026-12-06",
         )
         self.assertEqual(rejected, [])
         self.assertEqual(len(verified), 1)
         self.assertEqual(verified[0]["verified_via"], "rebase_tree_equivalence")
         self.assertNotIn("_integration_commit_sha", meta)
 
-    def test_replay_and_rebase_verification_methods_are_both_retained(self) -> None:
+    def test_replayed_commit_sha_mismatch_is_rejected_without_patch_id_fallback(self) -> None:
         merge_commit = self.git.commit_file("change.txt", "same\n", "merge commit")
         parent = self.git.git("rev-parse", f"{merge_commit}^")
         tree = self.git.git("rev-parse", f"{merge_commit}^{{tree}}")
         replay = self.git.commit_tree(tree, parent, "replayed commit")
-        verified, rejected = audit_integrated_commits(
-            [{"sha": replay, "subject": "integration (#2847)"}],
-            lambda _number: {
-                "state": "MERGED",
-                "mergeCommit": {"oid": merge_commit},
-            },
-            lambda _meta: (True, "verified_via=rebase_tree_equivalence"),
-            repo_dir=self.temp.name,
-        )
-        self.assertEqual(rejected, [])
-        self.assertEqual(len(verified), 1)
-        self.assertEqual(
-            verified[0]["verified_via"],
-            "replay_patch_id+rebase_tree_equivalence",
-        )
+        evidence = mock.Mock(return_value=(True, "valid evidence"))
+        with mock.patch(
+            "release_train_integration_evidence.verify_replay_patch_id",
+            return_value=(True, "verified_via=replay_patch_id"),
+        ) as replay_mock:
+            verified, rejected = audit_integrated_commits(
+                [{"sha": replay, "subject": "integration (#2847)"}],
+                lambda number: {
+                    "number": number,
+                    "state": "MERGED",
+                    "mergedAt": "2026-12-06T00:00:00Z",
+                    "baseRefName": "release/2026-12-06",
+                    "mergeCommit": {"oid": merge_commit},
+                },
+                evidence,
+                repo_dir=self.temp.name,
+                integration_branch="release/2026-12-06",
+            )
+        self.assertEqual(verified, [])
+        self.assertEqual(len(rejected), 1)
+        self.assertIn("does not match", rejected[0]["reason"])
+        evidence.assert_not_called()
+        replay_mock.assert_not_called()
 
     def test_flag_injection_is_rejected_without_fetch_or_execution(self) -> None:
         marker_file = Path(self.temp.name) / "injection-marker"
@@ -422,6 +433,7 @@ class IntegrationEvidenceContractTests(unittest.TestCase):
             lambda _number: {"state": "MERGED", "mergeCommit": {"oid": valid_merge}},
             verify_evidence,
             repo_dir=self.temp.name,
+            integration_branch="release/2026-12-06",
         )
         self.assertEqual(verified, [])
         self.assertEqual(len(rejected), 1)
