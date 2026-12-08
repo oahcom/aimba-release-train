@@ -16,7 +16,11 @@ if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
 import release_approval as ra
-from release_train_evidence import REVIEW_EVIDENCE_RE, verify_owner_session_in_sqlite
+from release_train_evidence import (
+    REVIEW_EVIDENCE_RE,
+    find_verified_owner_session_in_sqlite,
+    verify_owner_session_in_sqlite,
+)
 from release_train_selection import CandidatePR, bisect_batch
 
 _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -249,6 +253,7 @@ def run_owner_approval_gate(
     wait_for_checks_fn: Callable[..., Tuple[bool, List[str]]],
     ejected: List[Dict[str, Any]],
     verify_owner_session_fn: Callable[..., Tuple[bool, str]] = verify_owner_session_in_sqlite,
+    find_verified_owner_session_fn: Callable[..., Optional[ra.OwnerApproval]] = find_verified_owner_session_in_sqlite,
 ) -> Tuple[str, List[int], Optional[ra.ApprovalGateDecision], List[Dict[str, Any]], List[str], str]:
     """Run Phase 1C canonical A-I owner approval gate with reject -> eject -> rebuild -> re-verify loop."""
     accepted: List[int] = []
@@ -276,6 +281,20 @@ def run_owner_approval_gate(
         )
         impacted_module_owners, chief_owner = ra.resolve_impacted_owners(changed_files, owners_cfg)
 
+        pr_worker_sessions: List[str] = []
+        for p in approval_prs:
+            for cbody in p.comments or []:
+                for m_ev in REVIEW_EVIDENCE_RE.finditer(cbody or ""):
+                    try:
+                        ev_obj = json.loads(m_ev.group(1))
+                        if not isinstance(ev_obj, dict):
+                            continue
+                        ws = str(ev_obj.get("worker_session") or "").strip()
+                        if ws:
+                            pr_worker_sessions.append(ws)
+                    except json.JSONDecodeError:
+                        continue
+
         collected: List[ra.OwnerApproval] = []
         if chatgpt_eval_cmd:
             if not session_db or not str(session_db).strip() or not Path(session_db).is_file():
@@ -296,6 +315,23 @@ def run_owner_approval_gate(
                     trusted_ref=main_sha,
                     baseline_only=baseline_only,
                 )
+                prompt_sha = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+                reused = find_verified_owner_session_fn(
+                    Path(session_db),
+                    last_good_sha,
+                    expected_owner=oid,
+                    expected_prompt_sha256=prompt_sha,
+                    forbidden_sessions=[*pr_worker_sessions, *(ap.session_id for ap in collected)],
+                    verify_owner_session_fn=verify_owner_session_fn,
+                )
+                if reused is not None and reused.verdict == "APPROVE":
+                    print(
+                        f"[release-train] reused verified Owner {oid} APPROVE from SQLite "
+                        f"(sha={last_good_sha[:12]}, session={reused.session_id})",
+                        file=sys.stderr,
+                    )
+                    collected.append(reused)
+                    continue
                 raw_reply, dispatched_sid = ra.dispatch_chatgpt_owner_eval_with_session(
                     eval_argv, prompt, require_session_id=True
                 )
@@ -314,7 +350,7 @@ def run_owner_approval_gate(
                         expected_owner=oid,
                         expected_approval=parsed,
                         comment_body=raw_reply,
-                        expected_prompt_sha256=hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
+                        expected_prompt_sha256=prompt_sha,
                     )
                     if not ok_os:
                         diag = {
@@ -365,59 +401,76 @@ def run_owner_approval_gate(
                     trusted_ref=main_sha,
                     baseline_only=baseline_only,
                 )
-                raw_chief, chief_sid = ra.dispatch_chatgpt_owner_eval_with_session(
-                    eval_argv, chief_prompt, require_session_id=True
-                )
-                parsed_chief, parse_reason = ra.parse_owner_approval(
-                    raw_chief,
+                chief_prompt_sha = hashlib.sha256(chief_prompt.encode("utf-8")).hexdigest()
+                reused_chief = find_verified_owner_session_fn(
+                    Path(session_db),
+                    last_good_sha,
                     expected_owner=chief_owner,
-                    expected_sha=last_good_sha,
-                    expected_session_id=chief_sid,
-                    require_expected_session_id=True,
+                    expected_prompt_sha256=chief_prompt_sha,
+                    forbidden_sessions=[*pr_worker_sessions, *(ap.session_id for ap in collected)],
+                    verify_owner_session_fn=verify_owner_session_fn,
                 )
-                if parsed_chief is not None:
-                    ok_cs, verify_reason = verify_owner_session_fn(
-                        Path(session_db),
-                        chief_sid,
-                        last_good_sha,
-                        expected_owner=chief_owner,
-                        expected_approval=parsed_chief,
-                        comment_body=raw_chief,
-                        expected_prompt_sha256=hashlib.sha256(chief_prompt.encode("utf-8")).hexdigest(),
+                if reused_chief is not None and reused_chief.verdict == "APPROVE":
+                    print(
+                        f"[release-train] reused verified Owner {chief_owner} APPROVE from SQLite "
+                        f"(sha={last_good_sha[:12]}, session={reused_chief.session_id})",
+                        file=sys.stderr,
                     )
-                    if not ok_cs:
+                    collected.append(reused_chief)
+                else:
+                    raw_chief, chief_sid = ra.dispatch_chatgpt_owner_eval_with_session(
+                        eval_argv, chief_prompt, require_session_id=True
+                    )
+                    parsed_chief, parse_reason = ra.parse_owner_approval(
+                        raw_chief,
+                        expected_owner=chief_owner,
+                        expected_sha=last_good_sha,
+                        expected_session_id=chief_sid,
+                        require_expected_session_id=True,
+                    )
+                    if parsed_chief is not None:
+                        ok_cs, verify_reason = verify_owner_session_fn(
+                            Path(session_db),
+                            chief_sid,
+                            last_good_sha,
+                            expected_owner=chief_owner,
+                            expected_approval=parsed_chief,
+                            comment_body=raw_chief,
+                            expected_prompt_sha256=chief_prompt_sha,
+                        )
+                        if not ok_cs:
+                            diag = {
+                                "round": _round + 1,
+                                "source": "chatgpt_eval_cmd",
+                                "stage": "chief",
+                                "owner": chief_owner,
+                                "session_id": chief_sid,
+                                "phase": "sqlite_verify",
+                                "reason": verify_reason,
+                            }
+                            approval_diagnostics.append(diag)
+                            print(
+                                f"[release-train] approval diagnostic: {json.dumps(diag, ensure_ascii=False)}",
+                                file=sys.stderr,
+                            )
+                            parsed_chief = None
+                    else:
                         diag = {
                             "round": _round + 1,
                             "source": "chatgpt_eval_cmd",
                             "stage": "chief",
                             "owner": chief_owner,
                             "session_id": chief_sid,
-                            "phase": "sqlite_verify",
-                            "reason": verify_reason,
+                            "phase": "parse",
+                            "reason": parse_reason,
                         }
                         approval_diagnostics.append(diag)
                         print(
                             f"[release-train] approval diagnostic: {json.dumps(diag, ensure_ascii=False)}",
                             file=sys.stderr,
                         )
-                        parsed_chief = None
-                else:
-                    diag = {
-                        "round": _round + 1,
-                        "source": "chatgpt_eval_cmd",
-                        "stage": "chief",
-                        "owner": chief_owner,
-                        "session_id": chief_sid,
-                        "phase": "parse",
-                        "reason": parse_reason,
-                    }
-                    approval_diagnostics.append(diag)
-                    print(
-                        f"[release-train] approval diagnostic: {json.dumps(diag, ensure_ascii=False)}",
-                        file=sys.stderr,
-                    )
-                if parsed_chief is not None:
-                    collected.append(parsed_chief)
+                    if parsed_chief is not None:
+                        collected.append(parsed_chief)
 
         if approval_issue is not None:
             if not session_db or not Path(session_db).is_file():
@@ -532,20 +585,6 @@ def run_owner_approval_gate(
                                 f"[release-train] approval diagnostic: {json.dumps(diag, ensure_ascii=False)}",
                                 file=sys.stderr,
                             )
-
-        pr_worker_sessions: List[str] = []
-        for p in approval_prs:
-            for cbody in p.comments or []:
-                for m_ev in REVIEW_EVIDENCE_RE.finditer(cbody or ""):
-                    try:
-                        ev_obj = json.loads(m_ev.group(1))
-                        if not isinstance(ev_obj, dict):
-                            continue
-                        ws = str(ev_obj.get("worker_session") or "").strip()
-                        if ws:
-                            pr_worker_sessions.append(ws)
-                    except json.JSONDecodeError:
-                        continue
 
         approval_decision = ra.verify_all_owner_approvals(
             impacted_module_owners,

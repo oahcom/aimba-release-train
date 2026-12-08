@@ -69,6 +69,7 @@ from release_train_evidence import (
     _owner_prompt_matches,
     _resolve_verified_raw_reply,
     _strip_markdown_code,
+    find_verified_owner_session_in_sqlite,
     make_sqlite_session_verifier,
     parse_strict_final_verdict,
     verify_owner_session_in_sqlite,
