@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import posixpath
 import re
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 _PR_SUBJECT_RE = re.compile(
@@ -83,6 +83,33 @@ def _commit_subject(commit: Any) -> str:
 
 
 _HEX40_RE = re.compile(r"[0-9a-fA-F]{40}")
+_RELEASE_BRANCH_DATE_RE = re.compile(r"release/([0-9]{4}-[0-9]{2}-[0-9]{2})")
+
+
+def _parse_release_branch_date(branch: Any) -> Optional[date]:
+    """Parse a strict release/YYYY-MM-DD branch name into a real calendar date."""
+    if not isinstance(branch, str):
+        return None
+    match = _RELEASE_BRANCH_DATE_RE.fullmatch(branch)
+    if match is None:
+        return None
+    try:
+        return date.fromisoformat(match.group(1))
+    except ValueError:
+        return None
+
+
+def _is_allowed_integration_base(base_ref: Any, integration_branch: str) -> Tuple[bool, bool]:
+    """Return (allowed, is_historical_carryover) for a PR baseRefName."""
+    if not isinstance(base_ref, str) or not base_ref or not integration_branch:
+        return False, False
+    if base_ref == integration_branch:
+        return True, False
+    base_date = _parse_release_branch_date(base_ref)
+    target_date = _parse_release_branch_date(integration_branch)
+    if base_date is not None and target_date is not None and base_date < target_date:
+        return True, True
+    return False, False
 
 
 def _rest_pull_as_pr_meta(candidate: Mapping[str, Any]) -> Dict[str, Any]:
@@ -100,6 +127,8 @@ def _integration_contract_violation(
     meta: Any,
     commit_sha: str,
     integration_branch: str,
+    *,
+    verify_ancestor_release_base: Optional[Callable[[str, str], Tuple[bool, str]]] = None,
 ) -> Optional[str]:
     """Return the first violated provenance condition, else ``None``.
 
@@ -107,7 +136,8 @@ def _integration_contract_violation(
     commit-to-PR reverse-lookup path:
       1. the PR is merged (``state`` is ``closed`` or ``MERGED``, with a
          merge timestamp);
-      2. the PR base is the audited integration branch;
+      2. the PR base is the audited integration branch (or a strictly earlier
+         valid ``release/YYYY-MM-DD`` branch proven by git ancestry);
       3. the PR publishes a well-formed squash merge commit SHA (a
          rebase-merged PR carries none and therefore never matches);
       4. the PR merge commit SHA exactly equals the integrated commit SHA.
@@ -122,9 +152,11 @@ def _integration_contract_violation(
         return "PR metadata has no merge timestamp"
     if not integration_branch:
         return "the audited integration branch is required for PR provenance"
-    if meta.get("baseRefName") != integration_branch:
+    base_ref = meta.get("baseRefName")
+    allowed_base, is_historical_carryover = _is_allowed_integration_base(base_ref, integration_branch)
+    if not allowed_base:
         return (
-            f"PR base {meta.get('baseRefName')!r} is not "
+            f"PR base {base_ref!r} is not "
             f"the audited integration branch {integration_branch!r}"
         )
     merge_obj = meta.get("mergeCommit")
@@ -133,6 +165,19 @@ def _integration_contract_violation(
         return "PR metadata is missing or has an invalid squash merge commit SHA"
     if merge_sha != commit_sha:
         return "integrated commit SHA does not match the PR squash merge commit"
+    if is_historical_carryover:
+        if verify_ancestor_release_base is None:
+            return (
+                f"PR base {base_ref!r} is a historical carry-over for "
+                f"{integration_branch!r} but no ancestor verifier is configured"
+            )
+        ancestry_ok, ancestry_reason = verify_ancestor_release_base(base_ref, commit_sha)
+        if not ancestry_ok:
+            detail = f": {ancestry_reason}" if ancestry_reason else ""
+            return (
+                f"historical carry-over PR base {base_ref!r} ancestry proof failed"
+                f" for {commit_sha[:12]}{detail}"
+            )
     return None
 
 
@@ -141,6 +186,8 @@ def _reverse_lookup_pr_meta(
     commit_sha: str,
     integration_branch: str,
     fetch_pr_meta: Callable[[int], Any],
+    *,
+    verify_ancestor_release_base: Optional[Callable[[str, str], Tuple[bool, str]]] = None,
 ) -> Tuple[Optional[int], Any, str]:
     """Resolve exactly one PR satisfying the same contract as the suffix path."""
     if not isinstance(candidates, Sequence) or isinstance(candidates, (str, bytes, bytearray)):
@@ -154,6 +201,7 @@ def _reverse_lookup_pr_meta(
             continue
         if _integration_contract_violation(
             _rest_pull_as_pr_meta(candidate), commit_sha, integration_branch,
+            verify_ancestor_release_base=verify_ancestor_release_base,
         ) is None:
             matches.append(number)
     if len(matches) != 1:
@@ -167,7 +215,10 @@ def _reverse_lookup_pr_meta(
             "reverse-resolved PR metadata is unavailable or "
             "does not carry the associated PR number"
         )
-    violation = _integration_contract_violation(meta, commit_sha, integration_branch)
+    violation = _integration_contract_violation(
+        meta, commit_sha, integration_branch,
+        verify_ancestor_release_base=verify_ancestor_release_base,
+    )
     if violation is not None:
         return None, None, f"reverse-resolved PR metadata rejected: {violation}"
     return matches[0], meta, ""
@@ -183,6 +234,7 @@ def audit_integrated_commits(
     fetch_prs_for_commit: Callable[[str], Any] | None = None,
     resolve_pr_number: Callable[[str], Optional[int]] | None = None,
     integration_branch: str,
+    verify_ancestor_release_base: Optional[Callable[[str, str], Tuple[bool, str]]] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Fail-closed audit of one squash PR per integrated commit.
 
@@ -233,6 +285,7 @@ def audit_integrated_commits(
             else:
                 violation = _integration_contract_violation(
                     meta, commit_sha, integration_branch,
+                    verify_ancestor_release_base=verify_ancestor_release_base,
                 )
             if violation is not None:
                 suffix_number = number
@@ -258,6 +311,7 @@ def audit_integrated_commits(
                         else:
                             reverse_violation = _integration_contract_violation(
                                 meta, commit_sha, integration_branch,
+                                verify_ancestor_release_base=verify_ancestor_release_base,
                             )
                             if reverse_violation is not None:
                                 number, meta, lookup_reason = None, None, (
@@ -270,6 +324,7 @@ def audit_integrated_commits(
                     number, meta, lookup_reason = _reverse_lookup_pr_meta(
                         fetch_prs_for_commit(commit_sha), commit_sha,
                         str(integration_branch or ""), fetch_pr_meta,
+                        verify_ancestor_release_base=verify_ancestor_release_base,
                     )
                 else:
                     number, meta, lookup_reason = None, None, (
