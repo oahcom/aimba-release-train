@@ -350,22 +350,16 @@ def _ensure_branch_locks_impl(
             except Exception as exc:
                 errors.append(f"{br}: {exc}")
         try:
-            refs = gh._git_remote(["ls-remote", "--heads", f"https://github.com/{repo}.git", "refs/heads/release/*"])
+            release_branches = gh.list_release_branches()
         except Exception as exc:
             errors.append(f"historical release locks: {exc}")
-            refs = None
-        if refs is not None:
-            for line in refs.splitlines():
-                if not line.strip():
-                    continue
+            release_branches = None
+        if release_branches is not None:
+            for branch in release_branches:
                 try:
-                    fields = line.split("\t")
-                    if len(fields) != 2 or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", fields[0]):
-                        raise RuntimeError(f"Malformed ls-remote release ref row: {line!r}")
-                    match = re.fullmatch(r"refs/heads/(release/\d{4}-\d{2}-\d{2})", fields[1])
+                    match = re.fullmatch(r"release/\d{4}-\d{2}-\d{2}", branch)
                     if not match:
-                        raise RuntimeError(f"Malformed remote release branch name: {fields[1]!r}")
-                    branch = match.group(1)
+                        raise RuntimeError(f"Malformed remote release branch name: {branch!r}")
                     branch_date = date.fromisoformat(branch.removeprefix("release/"))
                     if branch_date < real_today_date and branch != active_checkpoint_branch:
                         gh.reconcile_integration_release_protection(branch, required_checks, locked=True)

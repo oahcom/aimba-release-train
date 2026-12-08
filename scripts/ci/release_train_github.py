@@ -174,6 +174,34 @@ class GitHubCLI:
     def branch_exists(self, branch: str) -> bool:
         return self._gh_exists(["gh", "api", f"repos/{self.repo}/git/ref/heads/{urllib.parse.quote(branch, safe='/')}"])
 
+    def list_release_branches(self) -> List[str]:
+        """List remote release/* branches via GitHub REST API (paginated, Fail-Closed)."""
+        url = f"repos/{self.repo}/git/matching-refs/heads/release/?per_page=100"
+        out = self._run_with_transient_retry(["gh", "api", "--paginate", "--slurp", url])
+        try:
+            payload = json.loads(out)
+        except (TypeError, ValueError) as exc:
+            raise RuntimeError(f"Malformed matching-refs payload: not JSON ({exc})") from exc
+        if not isinstance(payload, list):
+            raise RuntimeError(f"Malformed matching-refs payload: expected list, got {type(payload).__name__}")
+        items: List[Any] = []
+        for entry in payload:
+            if isinstance(entry, list):
+                items.extend(entry)
+            elif isinstance(entry, dict):
+                items.append(entry)
+            else:
+                raise RuntimeError(f"Malformed matching-refs page: expected list or object, got {type(entry).__name__}")
+        branches: List[str] = []
+        for item in items:
+            if not isinstance(item, dict):
+                raise RuntimeError(f"Malformed matching-refs entry: expected object, got {type(item).__name__}")
+            ref = item.get("ref")
+            if not isinstance(ref, str) or not ref.startswith("refs/heads/release/") or len(ref) <= len("refs/heads/release/"):
+                raise RuntimeError(f"Malformed remote release branch name: {ref!r}")
+            branches.append(ref.removeprefix("refs/heads/"))
+        return list(dict.fromkeys(branches))
+
     def get_branch_sha(self, branch: str) -> str:
         out = self._run_with_transient_retry([
             "gh", "api",
@@ -399,9 +427,7 @@ class GitHubCLI:
             labels: List[str] = []
             for index, label in enumerate(raw_labels):
                 if not isinstance(label, dict) or not isinstance(label.get("name"), str):
-                    raise ValueError(
-                        f"Malformed label at index {index} for PR #{num}: expected object with string name"
-                    )
+                    raise ValueError(f"Malformed label at index {index} for PR #{num}: expected object with string name")
                 labels.append(label["name"])
             is_draft = bool(item.get("isDraft", False))
             # Keep draft/blocked entries in the CandidatePR result so the existing
@@ -432,9 +458,7 @@ class GitHubCLI:
                     raise ValueError(f"Malformed statusCheckRollup for PR #{num}: expected list or null")
                 for index, c in enumerate(raw_checks):
                     if not isinstance(c, dict):
-                        raise ValueError(
-                            f"Malformed statusCheckRollup entry at index {index} for PR #{num}: expected object"
-                        )
+                        raise ValueError(f"Malformed statusCheckRollup entry at index {index} for PR #{num}: expected object")
                     name = c.get("name") or c.get("context") or ""
                     if name:
                         checks[name] = (c.get("conclusion") or c.get("state") or "").lower()
@@ -445,13 +469,9 @@ class GitHubCLI:
                     raise ValueError(f"Malformed comments for PR #{num}: expected list or null")
                 for index, comment in enumerate(raw_comments):
                     if not isinstance(comment, dict):
-                        raise ValueError(
-                            f"Malformed comment entry at index {index} for PR #{num}: expected object"
-                        )
+                        raise ValueError(f"Malformed comment entry at index {index} for PR #{num}: expected object")
                     if comment.get("body") is not None and not isinstance(comment.get("body"), str):
-                        raise ValueError(
-                            f"Malformed comment body at index {index} for PR #{num}: expected string or null"
-                        )
+                        raise ValueError(f"Malformed comment body at index {index} for PR #{num}: expected string or null")
                 comments = [c.get("body") or "" for c in raw_comments]
             candidates.append(CandidatePR(
                 number=num,

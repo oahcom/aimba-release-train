@@ -377,7 +377,7 @@ class IntegrationWatchdogTests(unittest.TestCase):
         fake = mock.Mock()
         fake.tag_exists.return_value = False
         fake.branch_exists.return_value = True
-        fake._git_remote.return_value = ""
+        fake.list_release_branches.return_value = []
         fake.reconcile_main_protection.side_effect = lambda checks, locked=True: calls.append(("main", locked))
         fake.reconcile_integration_release_protection.side_effect = (
             lambda branch, checks, locked=False: calls.append((branch, locked))
@@ -395,7 +395,7 @@ class IntegrationWatchdogTests(unittest.TestCase):
         fake = mock.Mock()
         fake.tag_exists.return_value = True
         fake.branch_exists.return_value = True
-        fake._git_remote.return_value = ""
+        fake.list_release_branches.return_value = []
         fake.reconcile_main_protection.return_value = None
         fake.reconcile_integration_release_protection.side_effect = (
             lambda branch, checks, locked=False: calls.append((branch, locked))
@@ -522,8 +522,8 @@ class ReleaseTrainLockLifecycleTests(unittest.TestCase):
             def tag_exists(self, _tag):
                 return False
 
-            def _git_remote(self, _args):
-                return ""
+            def list_release_branches(self):
+                return []
 
             def branch_exists(self, _branch):
                 return True
