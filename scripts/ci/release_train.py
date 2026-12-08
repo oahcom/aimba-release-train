@@ -24,7 +24,7 @@ import sqlite3
 import sys
 import urllib.parse
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -167,6 +167,10 @@ def daily_release_branches(now: Optional[datetime] = None) -> Tuple[str, str]:
 def daily_release_tag(now: Optional[datetime] = None) -> str:
     cur = (now or datetime.now(CST)).astimezone(CST)
     return f"v{cur.strftime('%Y.%m.%d')}"
+
+
+def _may_unlock_unpromoted_release(target_date: date, now: Optional[datetime] = None) -> bool:
+    return (now or datetime.now(CST)).astimezone(CST).date() <= target_date
 
 
 @dataclass
@@ -1474,6 +1478,7 @@ def run_release_train(
     approval_issue: Optional[int] = None,
     session_db: Optional[str] = DEFAULT_SESSION_DB,
     status_file: Optional[str] = None,
+    release_date: Optional[date] = None,
 ) -> Dict[str, Any]:
     lock_path = Path(lock_file)
     lock_fd = _open_lock_file(lock_path)
@@ -1489,9 +1494,13 @@ def run_release_train(
         )
         _write_lock_metadata(lf.fileno())
 
-        today_branch, next_branch = daily_release_branches()
+        target_now = datetime.combine(
+            release_date or datetime.now(CST).date(), datetime.min.time(), tzinfo=CST
+        )
+        target_date = target_now.date()
+        today_branch, next_branch = daily_release_branches(target_now)
         _train_status.mark_running(today_branch=today_branch, next_branch=next_branch)
-        tag_base = daily_release_tag()
+        tag_base = daily_release_tag(target_now)
         gh = GitHubCLI(repo, dry_run=dry_run)
         if require_review_evidence:
             if not session_db or not str(session_db).strip():
@@ -1517,6 +1526,8 @@ def run_release_train(
             if today_branch_unlocked or promoted or promotion_started or dry_run:
                 return
             if _tx_checkpoint_path(lock_path).exists():
+                return
+            if not _may_unlock_unpromoted_release(target_date):
                 return
             try:
                 if not gh.tag_exists(tag_base):
@@ -2285,8 +2296,19 @@ def ensure_branch_locks(
 
         gh = GitHubCLI(repo, dry_run=False)
         required_checks = load_required_checks()
+        real_today_date = (now or datetime.now(CST)).astimezone(CST).date()
         today_branch, next_branch = daily_release_branches(now)
         promoted_today = gh.tag_exists(daily_release_tag(now))
+        active_checkpoint_branch = None
+        if lock_file:
+            checkpoint = _load_tx_checkpoint(Path(lock_file))
+            if checkpoint is not None:
+                active_checkpoint_branch = checkpoint.get("today_branch")
+                if not isinstance(active_checkpoint_branch, str) or not re.fullmatch(
+                    r"release/\d{4}-\d{2}-\d{2}", active_checkpoint_branch
+                ):
+                    raise RuntimeError("Invalid Phase 2 checkpoint release branch; refusing watchdog reconciliation")
+                date.fromisoformat(active_checkpoint_branch.removeprefix("release/"))
         locked: List[str] = []
         errors: List[str] = []
         sync_results: List[Dict[str, Any]] = []
@@ -2320,6 +2342,24 @@ def ensure_branch_locks(
                         print(str(warning), file=sys.stderr)
             except Exception as exc:
                 errors.append(f"{br}: {exc}")
+        try:
+            refs = gh._git_remote(["ls-remote", "--heads", "origin", "refs/heads/release/*"])
+            for line in refs.splitlines():
+                if not line.strip():
+                    continue
+                fields = line.split("\t")
+                if len(fields) != 2 or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", fields[0]):
+                    raise RuntimeError(f"Malformed ls-remote release ref row: {line!r}")
+                match = re.fullmatch(r"refs/heads/(release/\d{4}-\d{2}-\d{2})", fields[1])
+                if not match:
+                    raise RuntimeError(f"Malformed remote release branch name: {fields[1]!r}")
+                branch = match.group(1)
+                branch_date = date.fromisoformat(branch.removeprefix("release/"))
+                if branch_date < real_today_date and branch != active_checkpoint_branch:
+                    gh.reconcile_integration_release_protection(branch, required_checks, locked=True)
+                    locked.append(branch)
+        except Exception as exc:
+            errors.append(f"historical release locks: {exc}")
         if errors:
             raise RuntimeError("Watchdog reconciliation failed: " + "; ".join(errors))
         return {
@@ -2407,6 +2447,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--pr", type=int, default=None, help="PR number to inspect during preflight")
     parser.add_argument("--status-file", default=None, help="Optional public release train status JSON")
     parser.add_argument("--ensure-locks", action="store_true", help="Watchdog mode: enforce lock_branch=true on main and release/*")
+    parser.add_argument(
+        "--release-date", type=date.fromisoformat, default=None, metavar="YYYY-MM-DD",
+        help="Explicit CST release day for safe catch-up (default: today)",
+    )
     parser.add_argument("--revert-tag", default=None, help="Emergency forward-revert a released tag (e.g. v2026.12.04) without rewriting main")
     parser.add_argument("--lock-file", default=DEFAULT_LOCK_FILE)
     parser.add_argument("--timeout-per-pr", type=int, default=2700)
@@ -2445,6 +2489,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         require_review_evidence=not bool(args.allow_missing_review_evidence),
         chatgpt_eval_cmd=args.chatgpt_eval_cmd, approval_issue=args.approval_issue,
         session_db=args.session_db, status_file=args.status_file,
+        release_date=args.release_date,
     )
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0
