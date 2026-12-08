@@ -6,12 +6,14 @@ import subprocess
 import tempfile
 import unittest
 from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
 from scripts.ci.release_train_integration import eject_replay_failures, initialize_staging_branch
 from scripts.ci.release_train_phase2 import run_phase2_promotion
+from scripts.ci.release_train_selection import CST
 
 
 class LocalGit:
@@ -122,6 +124,7 @@ class Phase2DAGTests(unittest.TestCase):
             self.gh, str(self.work), tx, self.lock_path, ["required-check"],
             self.write_checkpoint, self.clear_checkpoint,
             retarget or (lambda _gh, _old, _new: []),
+            now=datetime(2026, 12, 6, 22, 0, tzinfo=CST),
         )
 
     def test_a_zero_pr_promotion(self):
@@ -141,8 +144,10 @@ class Phase2DAGTests(unittest.TestCase):
         self.git.run("push", "origin", "main")
         retargeted = []
         self.promote(self.tx(target), lambda _gh, old, new: retargeted.append((old, new, 17)) or [17])
-        self.assertEqual(retargeted, [(self.today, self.next, 17)])
+        self.assertEqual(retargeted, [])
         self.assertIn((self.today, True), self.gh.protections)
+        self.assertEqual(self.gh.protections[-1], (self.today, False))
+        self.assertNotIn(self.next, [br for br, _ in self.gh.protections])
         self.assertTrue(self.cleared)
 
     def test_c_clean_fast_forward_preserves_integrated_sha_without_cherry_pick(self):
@@ -207,24 +212,28 @@ class Phase2DAGTests(unittest.TestCase):
         target = self.git.commit("retry.txt", "retry\n", "retarget retry")
         self.git.run("push", "origin", "main")
         tx = self.tx(target)
-        calls = []
+        orig_reconcile = self.gh.reconcile_integration_release_protection
+        unlock_attempts = []
 
-        def fail_once(*_args):
-            calls.append("attempt")
-            if len(calls) == 1:
-                raise RuntimeError("simulated partial retarget failure")
-            return [31]
+        def fail_first_unlock(branch, checks, *, locked=False):
+            if branch == self.today and not locked:
+                unlock_attempts.append("attempt")
+                if len(unlock_attempts) == 1:
+                    raise RuntimeError("simulated partial unlock failure")
+            return orig_reconcile(branch, checks, locked=locked)
 
-        with self.assertRaisesRegex(RuntimeError, "partial retarget"):
-            self.promote(tx, fail_once)
+        self.gh.reconcile_integration_release_protection = fail_first_unlock
+        with self.assertRaisesRegex(RuntimeError, "partial unlock"):
+            self.promote(tx)
         checkpoint = self.lock_path.with_suffix(self.lock_path.suffix + ".tx.json")
         self.assertTrue(checkpoint.exists())
         self.assertFalse(self.cleared)
-        self.assertIn("next_branch_ready", json.loads(checkpoint.read_text())["completed_stages"])
-        self.promote(tx, fail_once)
+        self.assertIn("release_created", json.loads(checkpoint.read_text())["completed_stages"])
+        self.promote(tx)
         self.assertTrue(self.cleared)
         self.assertFalse(checkpoint.exists())
         self.assertEqual(len(self.gh.created_releases), 1)
+        self.assertEqual(self.gh.protections[-1], (self.today, False))
 
     def test_g_phase0_replay_ejections_call_eject_pr(self):
         class Ejector:
@@ -273,7 +282,7 @@ class Phase2DAGTests(unittest.TestCase):
         self.assertTrue(self.cleared)
         self.assertEqual(
             set(self.checkpoints[-1]["completed_stages"]),
-            {"main_pushed", "today_synced", "release_created", "next_branch_ready", "prs_retargeted"},
+            {"main_pushed", "today_synced", "release_created", "today_unlocked"},
         )
 
     def test_j_main_concurrent_commit_without_target_fails_closed_without_push(self):

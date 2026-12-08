@@ -2342,7 +2342,7 @@ class ReleaseTrainTests(unittest.TestCase):
                     )
             self.assertEqual(protection_calls, [(today, True)])
 
-            # Case 5: Already released today (tag_exists=True) -> exception MUST NOT unlock archived today_branch
+            # Case 5: Already released earlier today (tag_exists=True) -> same-day exception MUST still unlock today_branch
             protection_calls.clear()
             with (
                 mock.patch.object(rt, "daily_release_branches", return_value=(today, nxt)),
@@ -2362,7 +2362,7 @@ class ReleaseTrainTests(unittest.TestCase):
                         require_review_evidence=True,
                         session_db=str(db),
                     )
-            self.assertEqual(protection_calls, [(today, True)])
+            self.assertEqual(protection_calls, [(today, True), (today, False)])
 
     def test_2803_default_lock_file_and_flock_bounded_retry(self) -> None:
         import inspect

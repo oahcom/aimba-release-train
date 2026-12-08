@@ -115,13 +115,16 @@ class IntegrationProtectionTests(unittest.TestCase):
         self.assertIn("does not match", unverified[0]["reason"])
 
     def test_should_keep_only_promoted_today_locked(self) -> None:
-        today, nxt = "release/2026-12-05", "release/2026-12-06"
+        past, today, nxt = "release/2026-12-04", "release/2026-12-05", "release/2026-12-06"
         self.assertFalse(should_keep_release_branch_locked(today, today_branch=today, next_branch=nxt))
-        self.assertTrue(should_keep_release_branch_locked(
+        self.assertFalse(should_keep_release_branch_locked(
             today, today_branch=today, next_branch=nxt, promoted_today=True,
         ))
         self.assertFalse(should_keep_release_branch_locked(
             nxt, today_branch=today, next_branch=nxt, promoted_today=True,
+        ))
+        self.assertTrue(should_keep_release_branch_locked(
+            past, today_branch=today, next_branch=nxt, promoted_today=True,
         ))
 
     def test_retarget_open_prs_updates_each_open_pr(self) -> None:
@@ -403,8 +406,8 @@ class IntegrationWatchdogTests(unittest.TestCase):
         with mock.patch.object(rt, "GitHubCLI", return_value=fake), \
              mock.patch.object(rt, "load_required_checks", return_value=("required",)):
             result = rt.ensure_branch_locks("oahcom/AiMemoryBrainArchitecture", now=now)
-        self.assertEqual(calls, [(today, True), (nxt, False)])
-        self.assertEqual(result["locked_branches"], ["main", today])
+        self.assertEqual(calls, [(today, False), (nxt, False)])
+        self.assertEqual(result["locked_branches"], ["main"])
 
 
 class ReleaseTrainLockLifecycleTests(unittest.TestCase):
@@ -504,7 +507,7 @@ class ReleaseTrainLockLifecycleTests(unittest.TestCase):
 
             self.assertFalse(result["promoted"])
             self.assertIn((today, True), protection_calls)
-            self.assertNotIn((today, False), protection_calls)
+            self.assertIn((today, False), protection_calls)
             self.assertNotIn((nxt, False), protection_calls)
             ensure_branch_mock.assert_not_called()
 
