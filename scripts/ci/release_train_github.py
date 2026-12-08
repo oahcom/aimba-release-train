@@ -37,6 +37,8 @@ from release_train_selection import (
     REQUIRED_CHECKS,
     REQUIRED_CHECKS_APP_ID,
     evaluate_checks,
+    parse_pr_enrichment_details,
+    parse_pr_labels,
 )
 
 
@@ -342,6 +344,47 @@ class GitHubCLI:
     def set_branch_lock(self, branch: str, locked: bool) -> None:
         self._update_protection(branch, allow_force=None, locked=locked)
 
+    def _verify_relock_after_failure(self, branch: str, allow_force_push: bool, last_exc: Exception) -> None:
+        verify_status = "unknown"
+        restored = False
+        try:
+            live_prot = self.get_branch_protection(branch)
+            lb_obj = live_prot.get("lock_branch")
+            af_obj = live_prot.get("allow_force_pushes")
+            live_locked = lb_obj.get("enabled") if isinstance(lb_obj, dict) and "enabled" in lb_obj else "unknown"
+            live_force = af_obj.get("enabled") if isinstance(af_obj, dict) and "enabled" in af_obj else "unknown"
+            restored = (live_locked is True) and (not allow_force_push or live_force is False)
+            verify_status = f"live_locked={live_locked}, live_allow_force_pushes={live_force}"
+        except Exception as get_exc:
+            verify_status = f"independent_get_failed={type(get_exc).__name__}: {get_exc}"
+        if restored:
+            print(
+                f"WARNING: brief_unlock relock PUT failed on {branch} after 3 attempts "
+                f"({type(last_exc).__name__}: {last_exc}), but independent GET confirmed "
+                f"protection restored ({verify_status})",
+                file=sys.stderr,
+            )
+            return
+        print(
+            f"CRITICAL: brief_unlock failed to restore lock on {branch} after 3 attempts "
+            f"({type(last_exc).__name__}: {last_exc}); {verify_status}",
+            file=sys.stderr,
+        )
+        raise last_exc
+
+    def _relock_with_retries(self, branch: str, allow_force_push: bool) -> None:
+        last_exc: Optional[Exception] = None
+        for attempt in range(3):
+            try:
+                self._update_protection(branch, allow_force=False if allow_force_push else None, locked=True)
+                return
+            except Exception as exc:
+                last_exc = exc
+                if attempt < 2:
+                    time.sleep(1.0 * (attempt + 1))
+        if last_exc is not None:
+            self._verify_relock_after_failure(branch, allow_force_push, last_exc)
+
     @contextlib.contextmanager
     def brief_unlock(self, branch: str, *, allow_force_push: bool = False) -> Iterator[None]:
         if self.dry_run:
@@ -351,137 +394,51 @@ class GitHubCLI:
             self._update_protection(branch, allow_force=True if allow_force_push else None, locked=False)
             yield
         finally:
-            last_exc: Optional[Exception] = None
-            for attempt in range(3):
-                try:
-                    self._update_protection(branch, allow_force=False if allow_force_push else None, locked=True)
-                    last_exc = None
-                    break
-                except Exception as exc:
-                    last_exc = exc
-                    if attempt < 2:
-                        time.sleep(1.0 * (attempt + 1))
-            if last_exc is not None:
-                verify_status = "unknown"
-                restored = False
-                try:
-                    live_prot = self.get_branch_protection(branch)
-                    lb_obj = live_prot.get("lock_branch")
-                    af_obj = live_prot.get("allow_force_pushes")
-                    live_locked = lb_obj.get("enabled") if isinstance(lb_obj, dict) and "enabled" in lb_obj else "unknown"
-                    live_force = af_obj.get("enabled") if isinstance(af_obj, dict) and "enabled" in af_obj else "unknown"
-                    restored = (live_locked is True) and (not allow_force_push or live_force is False)
-                    verify_status = f"live_locked={live_locked}, live_allow_force_pushes={live_force}"
-                except Exception as get_exc:
-                    verify_status = f"independent_get_failed={type(get_exc).__name__}: {get_exc}"
-                if restored:
-                    print(
-                        f"WARNING: brief_unlock relock PUT failed on {branch} after 3 attempts "
-                        f"({type(last_exc).__name__}: {last_exc}), but independent GET confirmed "
-                        f"protection restored ({verify_status})",
-                        file=sys.stderr,
-                    )
-                else:
-                    print(
-                        f"CRITICAL: brief_unlock failed to restore lock on {branch} after 3 attempts "
-                        f"({type(last_exc).__name__}: {last_exc}); {verify_status}",
-                        file=sys.stderr,
-                    )
-                    raise last_exc
+            self._relock_with_retries(branch, allow_force_push)
 
     def _enrich_pr_via_rest(self, pr_number: int) -> Dict[str, Any]:
         return enrich_pr_via_rest(self.repo, pr_number, self._run)
 
-    def list_ready_prs(self, *, today_branch: Optional[str] = None) -> List[CandidatePR]:
-        bases = ["main"]
-        if today_branch and re.fullmatch(r"release/\d{4}-\d{2}-\d{2}", today_branch) and today_branch not in bases:
-            bases.append(today_branch)
+    def _fetch_pr_metadata_by_base(self, bases: Sequence[str]) -> Dict[int, Dict[str, Any]]:
         metadata_by_number: Dict[int, Dict[str, Any]] = {}
         for base in bases:
             out = self._run_with_transient_retry([
-                "gh", "pr", "list", "-R", self.repo,
-                "--base", base,
-                "--state", "open",
-                "--limit", "500",
-                "--json", "number,title,headRefOid,baseRefName,isDraft,labels,createdAt,updatedAt",
+                "gh", "pr", "list", "-R", self.repo, "--base", base, "--state", "open",
+                "--limit", "500", "--json", "number,title,headRefOid,baseRefName,isDraft,labels,createdAt,updatedAt",
             ])
             for item in json.loads(out):
                 if not isinstance(item, dict):
                     raise ValueError(f"Malformed PR metadata entry for base {base}: expected object")
                 num = int(item["number"])
-                if num in metadata_by_number:
-                    continue
                 actual_base = item.get("baseRefName") or base
-                if not isinstance(actual_base, str) or actual_base not in bases:
+                if num in metadata_by_number or not isinstance(actual_base, str) or actual_base not in bases:
                     continue
                 item["_actual_base"] = actual_base
                 metadata_by_number[num] = item
+        return metadata_by_number
 
+    def list_ready_prs(self, *, today_branch: Optional[str] = None) -> List[CandidatePR]:
+        bases = ["main"]
+        if today_branch and re.fullmatch(r"release/\d{4}-\d{2}-\d{2}", today_branch) and today_branch not in bases:
+            bases.append(today_branch)
         candidates: List[CandidatePR] = []
-        for num, item in metadata_by_number.items():
-            raw_labels = item.get("labels")
-            if raw_labels is None:
-                raw_labels = []
-            if not isinstance(raw_labels, list):
-                raise ValueError(f"Malformed labels for PR #{num}: expected list or null")
-            labels: List[str] = []
-            for index, label in enumerate(raw_labels):
-                if not isinstance(label, dict) or not isinstance(label.get("name"), str):
-                    raise ValueError(f"Malformed label at index {index} for PR #{num}: expected object with string name")
-                labels.append(label["name"])
+        for num, item in self._fetch_pr_metadata_by_base(bases).items():
+            labels = parse_pr_labels(item.get("labels"), num)
             is_draft = bool(item.get("isDraft", False))
-            # Keep draft/blocked entries in the CandidatePR result so the existing
-            # selector reports its established skip reason, but do not enrich them.
-            should_enrich = not is_draft and not any(lb in BLOCKING_LABELS for lb in labels)
             checks: Dict[str, str] = {}
             comments: List[str] = []
-            if should_enrich:
+            if not is_draft and not any(lb in BLOCKING_LABELS for lb in labels):
                 details = enrich_pr_with_rest_fallback(
                     lambda: self._run_with_transient_retry([
-                        "gh", "pr", "view", str(num), "-R", self.repo,
-                        "--json", "headRefOid,statusCheckRollup,comments",
+                        "gh", "pr", "view", str(num), "-R", self.repo, "--json", "headRefOid,statusCheckRollup,comments",
                     ]),
                     lambda: self._enrich_pr_via_rest(num),
                 )
-                if not isinstance(details, dict):
-                    raise ValueError(f"Malformed enrichment payload for PR #{num}: expected object")
-                if "headRefOid" in details:
-                    detail_head_sha = details["headRefOid"]
-                    if not isinstance(detail_head_sha, str):
-                        raise ValueError(f"Malformed headRefOid for PR #{num}: expected string when present")
-                    if detail_head_sha:
-                        item["headRefOid"] = detail_head_sha
-                raw_checks = details.get("statusCheckRollup")
-                if raw_checks is None:
-                    raw_checks = []
-                if not isinstance(raw_checks, list):
-                    raise ValueError(f"Malformed statusCheckRollup for PR #{num}: expected list or null")
-                for index, c in enumerate(raw_checks):
-                    if not isinstance(c, dict):
-                        raise ValueError(f"Malformed statusCheckRollup entry at index {index} for PR #{num}: expected object")
-                    name = c.get("name") or c.get("context") or ""
-                    if name:
-                        checks[name] = (c.get("conclusion") or c.get("state") or "").lower()
-                raw_comments = details.get("comments")
-                if raw_comments is None:
-                    raw_comments = []
-                if not isinstance(raw_comments, list):
-                    raise ValueError(f"Malformed comments for PR #{num}: expected list or null")
-                for index, comment in enumerate(raw_comments):
-                    if not isinstance(comment, dict):
-                        raise ValueError(f"Malformed comment entry at index {index} for PR #{num}: expected object")
-                    if comment.get("body") is not None and not isinstance(comment.get("body"), str):
-                        raise ValueError(f"Malformed comment body at index {index} for PR #{num}: expected string or null")
-                comments = [c.get("body") or "" for c in raw_comments]
+                checks, comments = parse_pr_enrichment_details(num, item, details)
             candidates.append(CandidatePR(
-                number=num,
-                title=str(item.get("title") or ""),
-                head_sha=str(item.get("headRefOid") or ""),
+                number=num, title=str(item.get("title") or ""), head_sha=str(item.get("headRefOid") or ""),
                 created_at=str(item.get("createdAt") or item.get("updatedAt") or ""),
-                is_draft=is_draft,
-                labels=labels,
-                checks=checks,
-                comments=comments,
+                is_draft=is_draft, labels=labels, checks=checks, comments=comments,
                 base_branch=str(item["_actual_base"]),
             ))
         return candidates

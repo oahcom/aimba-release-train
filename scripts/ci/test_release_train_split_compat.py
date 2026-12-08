@@ -21,6 +21,14 @@ SPLIT_FILES = (
     "release_train_owner_gate.py",
     "release_train_orchestration.py",
 )
+AST_GATE_FILES = SPLIT_FILES + (
+    "release_train_integration_evidence.py",
+    "release_train_phase2.py",
+    "release_approval_roster.py",
+    "release_train_status.py",
+    "release_train_boarding.py",
+    "release_train_check_runs.py",
+)
 
 
 class ReleaseTrainSplitCompatTest(unittest.TestCase):
@@ -430,6 +438,40 @@ class ReleaseTrainSplitCompatTest(unittest.TestCase):
             self.assertEqual(out["mode"], "recovered_phase2")
             self.assertIs(seen_cbs["write"], w_sentinel)
             self.assertIs(seen_cbs["clear"], c_sentinel)
+
+
+    def test_stage1_to_stage3_modules_satisfy_line_cc_and_depth_gate(self) -> None:
+        def _calc_cc(node: ast.AST) -> int:
+            cc = 1
+            for sub in ast.walk(node):
+                if isinstance(sub, (ast.If, ast.For, ast.AsyncFor, ast.While, ast.ExceptHandler, ast.With, ast.AsyncWith, ast.IfExp)):
+                    cc += 1
+                elif isinstance(sub, ast.BoolOp):
+                    cc += len(sub.values) - 1
+                elif isinstance(sub, ast.comprehension):
+                    cc += 1 + len(sub.ifs)
+            return cc
+
+        def _max_depth(node: ast.AST, depth: int = 0) -> int:
+            best = depth
+            for child in ast.iter_child_nodes(node):
+                inc = 1 if isinstance(child, (ast.If, ast.For, ast.AsyncFor, ast.While, ast.Try, ast.With, ast.AsyncWith)) else 0
+                best = max(best, _max_depth(child, depth + inc))
+            return best
+
+        violations: list[str] = []
+        for name in AST_GATE_FILES:
+            src = (CI_DIR / name).read_text(encoding="utf-8")
+            line_count = len(src.splitlines())
+            self.assertLess(line_count, 600, f"{name} has {line_count} lines (must be < 600)")
+            tree = ast.parse(src)
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    cc = _calc_cc(node)
+                    dp = _max_depth(node)
+                    if cc > 20 or dp > 3:
+                        violations.append(f"{name}:{node.name} CC={cc} depth={dp}")
+        self.assertEqual(violations, [], f"AST complexity gate violations: {violations}")
 
 
 if __name__ == "__main__":

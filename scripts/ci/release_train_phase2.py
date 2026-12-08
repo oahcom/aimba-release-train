@@ -6,6 +6,54 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Sequence
 
 
+def _is_ancestor(cwd: str, older: str, newer: str) -> int:
+    proc = subprocess.run(
+        ["git", "merge-base", "--is-ancestor", older, newer],
+        cwd=cwd, capture_output=True, text=True, timeout=120,
+    )
+    if proc.returncode not in (0, 1):
+        raise RuntimeError(
+            f"Phase 2 aborted: cannot verify ancestry ({older[:12]} -> {newer[:12]}; "
+            f"returncode={proc.returncode}; stderr={proc.stderr.strip()})"
+        )
+    return proc.returncode
+
+
+def _promote_main_branch(gh: Any, cwd: str, target_sha: str, main_before: str) -> None:
+    gh._git_remote(["fetch", "origin", "main"], cwd=cwd)
+    live_main = gh._run(["git", "rev-parse", "FETCH_HEAD"], cwd=cwd).strip()
+    if live_main == target_sha:
+        return
+    if _is_ancestor(cwd, target_sha, live_main) == 0:
+        return  # main already contains target_sha; preserve any later commits.
+    if live_main != main_before:
+        raise RuntimeError(
+            f"Phase 2 aborted: main diverged ({live_main[:12]} does not "
+            f"contain target {target_sha[:12]} and is not main_before "
+            f"{main_before[:12]})"
+        )
+    with gh.brief_unlock("main", allow_force_push=False):
+        gh._git_remote(["push", "origin", f"{target_sha}:refs/heads/main"], cwd=cwd)
+
+
+def _sync_today_branch(gh: Any, cwd: str, today_branch: str, target_sha: str) -> None:
+    gh._git_remote(["fetch", "origin", today_branch], cwd=cwd)
+    live_today_sha = gh._run(["git", "rev-parse", "FETCH_HEAD"], cwd=cwd).strip()
+    if live_today_sha == target_sha:
+        return
+    if _is_ancestor(cwd, live_today_sha, target_sha) == 0:
+        with gh.brief_unlock(today_branch, allow_force_push=False):
+            gh._git_remote(["push", "origin", f"{target_sha}:refs/heads/{today_branch}"], cwd=cwd)
+        return
+    if _is_ancestor(cwd, target_sha, live_today_sha) == 0:
+        return  # today_branch already contains target_sha; never move it backwards.
+    with gh.brief_unlock(today_branch, allow_force_push=True):
+        gh._git_remote([
+            "push", f"--force-with-lease=refs/heads/{today_branch}:{live_today_sha}",
+            "origin", f"{target_sha}:refs/heads/{today_branch}",
+        ], cwd=cwd)
+
+
 def run_phase2_promotion(
     gh: Any,
     cwd: str,
@@ -28,71 +76,14 @@ def run_phase2_promotion(
         tx["completed_stages"] = sorted(completed)
         write_tx_checkpoint(lock_path, tx)
 
-    gh._git_remote(["fetch", "origin", "main"], cwd=cwd)
-    live_main = gh._run(["git", "rev-parse", "FETCH_HEAD"], cwd=cwd).strip()
-    if live_main != target_sha:
-        ancestor = subprocess.run(
-            ["git", "merge-base", "--is-ancestor", target_sha, live_main],
-            cwd=cwd, capture_output=True, text=True, timeout=120,
-        )
-        if ancestor.returncode == 0:
-            pass  # main already contains target_sha; preserve any later commits.
-        elif ancestor.returncode == 1:
-            if live_main != main_before:
-                raise RuntimeError(
-                    f"Phase 2 aborted: main diverged ({live_main[:12]} does not "
-                    f"contain target {target_sha[:12]} and is not main_before "
-                    f"{main_before[:12]})"
-                )
-            with gh.brief_unlock("main", allow_force_push=False):
-                gh._git_remote(["push", "origin", f"{target_sha}:refs/heads/main"], cwd=cwd)
-        else:
-            raise RuntimeError(
-                "Phase 2 aborted: cannot verify target ancestry in origin/main "
-                f"(returncode={ancestor.returncode}; stderr={ancestor.stderr.strip()})"
-            )
+    _promote_main_branch(gh, cwd, target_sha, main_before)
     if "main_pushed" not in completed:
         finish("main_pushed")
 
     gh.ensure_branch(today_branch, main_before)
     gh.reconcile_integration_release_protection(today_branch, required_checks, locked=True)
     if "today_synced" not in completed:
-        gh._git_remote(["fetch", "origin", today_branch], cwd=cwd)
-        live_today_sha = gh._run(["git", "rev-parse", "FETCH_HEAD"], cwd=cwd).strip()
-        if live_today_sha != target_sha:
-            ancestor = subprocess.run(
-                ["git", "merge-base", "--is-ancestor", live_today_sha, target_sha],
-                cwd=cwd, capture_output=True, text=True, timeout=120,
-            )
-            if ancestor.returncode == 0:
-                with gh.brief_unlock(today_branch, allow_force_push=False):
-                    gh._git_remote(
-                        ["push", "origin", f"{target_sha}:refs/heads/{today_branch}"], cwd=cwd,
-                    )
-            elif ancestor.returncode == 1:
-                reverse_ancestor = subprocess.run(
-                    ["git", "merge-base", "--is-ancestor", target_sha, live_today_sha],
-                    cwd=cwd, capture_output=True, text=True, timeout=120,
-                )
-                if reverse_ancestor.returncode == 0:
-                    pass  # today_branch already contains target_sha; never move it backwards.
-                elif reverse_ancestor.returncode == 1:
-                    with gh.brief_unlock(today_branch, allow_force_push=True):
-                        gh._git_remote([
-                            "push", f"--force-with-lease=refs/heads/{today_branch}:{live_today_sha}",
-                            "origin", f"{target_sha}:refs/heads/{today_branch}",
-                        ], cwd=cwd)
-                else:
-                    raise RuntimeError(
-                        f"Phase 2 aborted: cannot verify reverse {today_branch} ancestry "
-                        f"(returncode={reverse_ancestor.returncode}; stderr={reverse_ancestor.stderr.strip()})"
-                    )
-            else:
-                raise RuntimeError(
-                    f"Phase 2 aborted: cannot verify {today_branch} ancestry "
-                    f"(returncode={ancestor.returncode}; stderr={ancestor.stderr.strip()})"
-                )
-    if "today_synced" not in completed:
+        _sync_today_branch(gh, cwd, today_branch, target_sha)
         finish("today_synced")
 
     if "release_created" not in completed or not tx.get("release_tag"):

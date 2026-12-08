@@ -259,6 +259,138 @@ def execute_phase2_promotion_with_toctou(
     )
 
 
+def _acquire_watchdog_flock(
+    lock_file: Optional[str],
+    repo: str,
+    *,
+    open_lock_file_fn: Callable[[Path], int],
+    write_lock_metadata_fn: Callable[[int], None],
+    read_lock_hold_age_fn: Callable[..., float],
+    max_lock_hold_seconds: int,
+) -> Tuple[Optional[Any], Optional[Dict[str, Any]]]:
+    if not lock_file:
+        return None, None
+    lp = Path(lock_file)
+    lf = os.fdopen(open_lock_file_fn(lp), "r+", encoding="utf-8")
+    try:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        hold_age = read_lock_hold_age_fn(lp)
+        lf.close()
+        if hold_age > max_lock_hold_seconds:
+            raise RuntimeError(
+                f"Watchdog alert: release train lock {lp} held for {int(hold_age)}s (> {max_lock_hold_seconds}s)"
+            )
+        return None, {
+            "mode": "ensure_locks", "repo": repo, "status": "skipped_train_active",
+            "lock_hold_seconds": int(hold_age), "locked_branches": [],
+        }
+    write_lock_metadata_fn(lf.fileno())
+    return lf, None
+
+
+def _reconcile_single_active_branch(
+    gh: Any,
+    br: str,
+    today_branch: str,
+    next_branch: str,
+    required_checks: Sequence[str],
+    promoted_today: bool,
+    sync_active_branches: bool,
+    *,
+    should_keep_locked_fn: Callable[..., bool],
+    sync_release_branch_fn: Callable[..., Dict[str, Any]],
+    locked: List[str],
+    sync_results: List[Dict[str, Any]],
+    warnings: List[str],
+) -> None:
+    if not gh.branch_exists(br):
+        return
+    branch_locked = should_keep_locked_fn(
+        br, today_branch=today_branch, next_branch=next_branch, promoted_today=promoted_today,
+    )
+    gh.reconcile_integration_release_protection(br, required_checks, locked=branch_locked)
+    if branch_locked:
+        locked.append(br)
+        return
+    if not sync_active_branches or not callable(getattr(type(gh), "compare_branches", None)):
+        return
+    sync_result = sync_release_branch_fn(gh, br, locked=branch_locked)
+    sync_results.append(sync_result)
+    warning = sync_result.get("warning")
+    if warning:
+        warnings.append(str(warning))
+        print(str(warning), file=sys.stderr)
+
+
+def _reconcile_active_branches(
+    gh: Any,
+    today_branch: str,
+    next_branch: str,
+    required_checks: Sequence[str],
+    promoted_today: bool,
+    sync_active_branches: bool,
+    *,
+    should_keep_locked_fn: Callable[..., bool],
+    sync_release_branch_fn: Callable[..., Dict[str, Any]],
+    locked: List[str],
+    errors: List[str],
+    sync_results: List[Dict[str, Any]],
+    warnings: List[str],
+) -> None:
+    for br in (today_branch, next_branch):
+        try:
+            _reconcile_single_active_branch(
+                gh, br, today_branch, next_branch, required_checks, promoted_today, sync_active_branches,
+                should_keep_locked_fn=should_keep_locked_fn, sync_release_branch_fn=sync_release_branch_fn,
+                locked=locked, sync_results=sync_results, warnings=warnings,
+            )
+        except Exception as exc:
+            errors.append(f"{br}: {exc}")
+
+
+def _reconcile_historical_branches(
+    gh: Any,
+    required_checks: Sequence[str],
+    real_today_date: date,
+    active_checkpoint_branch: Optional[str],
+    locked: List[str],
+    errors: List[str],
+) -> None:
+    try:
+        release_branches = gh.list_release_branches()
+    except Exception as exc:
+        errors.append(f"historical release locks: {exc}")
+        return
+    for branch in release_branches:
+        try:
+            if not re.fullmatch(r"release/\d{4}-\d{2}-\d{2}", branch):
+                raise RuntimeError(f"Malformed remote release branch name: {branch!r}")
+            branch_date = date.fromisoformat(branch.removeprefix("release/"))
+            if branch_date < real_today_date and branch != active_checkpoint_branch:
+                gh.reconcile_integration_release_protection(branch, required_checks, locked=True)
+                locked.append(branch)
+        except Exception as exc:
+            errors.append(f"historical release locks: {exc}")
+
+
+def _resolve_active_checkpoint_branch(
+    lock_file: Optional[str],
+    repo: str,
+    load_tx_checkpoint_fn: Callable[[Path], Optional[Dict[str, Any]]],
+    validate_checkpoint_fn: Callable[[Dict[str, Any], str], str],
+    errors: List[str],
+) -> Optional[str]:
+    if not lock_file:
+        return None
+    try:
+        checkpoint = load_tx_checkpoint_fn(Path(lock_file))
+        return validate_checkpoint_fn(checkpoint, repo) if checkpoint is not None else None
+    except Exception as exc:
+        errors.append(f"checkpoint: {exc}")
+        return None
+
+
 def _ensure_branch_locks_impl(
     repo: str,
     *,
@@ -279,29 +411,14 @@ def _ensure_branch_locks_impl(
     validate_checkpoint_fn: Callable[[Dict[str, Any], str], str] = _validate_checkpoint_for_watchdog,
 ) -> Dict[str, Any]:
     """Declarative reconciler with shared flock mutex and Fail-Loud error reporting."""
-    lf = None
+    lf, early = _acquire_watchdog_flock(
+        lock_file, repo,
+        open_lock_file_fn=open_lock_file_fn, write_lock_metadata_fn=write_lock_metadata_fn,
+        read_lock_hold_age_fn=read_lock_hold_age_fn, max_lock_hold_seconds=max_lock_hold_seconds,
+    )
+    if early is not None:
+        return early
     try:
-        if lock_file:
-            lp = Path(lock_file)
-            lock_fd = open_lock_file_fn(lp)
-            lf = os.fdopen(lock_fd, "r+", encoding="utf-8")
-            try:
-                fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                hold_age = read_lock_hold_age_fn(lp)
-                if hold_age > max_lock_hold_seconds:
-                    raise RuntimeError(
-                        f"Watchdog alert: release train lock {lp} held for {int(hold_age)}s (> {max_lock_hold_seconds}s)"
-                    )
-                return {
-                    "mode": "ensure_locks",
-                    "repo": repo,
-                    "status": "skipped_train_active",
-                    "lock_hold_seconds": int(hold_age),
-                    "locked_branches": [],
-                }
-            write_lock_metadata_fn(lf.fileno())
-
         gh = github_cli_cls(repo, dry_run=False)
         required_checks = load_required_checks_fn()
         real_today_date = (now or datetime.now(CST)).astimezone(CST).date()
@@ -311,71 +428,26 @@ def _ensure_branch_locks_impl(
         errors: List[str] = []
         sync_results: List[Dict[str, Any]] = []
         warnings: List[str] = []
-        active_checkpoint_branch: Optional[str] = None
-        if lock_file:
-            try:
-                checkpoint = load_tx_checkpoint_fn(Path(lock_file))
-                if checkpoint is not None:
-                    active_checkpoint_branch = validate_checkpoint_fn(checkpoint, repo)
-            except Exception as exc:
-                errors.append(f"checkpoint: {exc}")
-                active_checkpoint_branch = None
+        active_checkpoint_branch = _resolve_active_checkpoint_branch(
+            lock_file, repo, load_tx_checkpoint_fn, validate_checkpoint_fn, errors
+        )
         try:
             gh.reconcile_main_protection(required_checks, locked=True)
             locked.append("main")
         except Exception as exc:
             errors.append(f"main: {exc}")
-        for br in (today_branch, next_branch):
-            try:
-                if not gh.branch_exists(br):
-                    continue  # branch not created yet
-                branch_locked = should_keep_locked_fn(
-                    br, today_branch=today_branch, next_branch=next_branch,
-                    promoted_today=promoted_today,
-                )
-                gh.reconcile_integration_release_protection(br, required_checks, locked=branch_locked)
-                if branch_locked:
-                    locked.append(br)
-                elif sync_active_branches and callable(
-                    getattr(type(gh), "compare_branches", None)
-                ):
-                    sync_result = sync_release_branch_fn(
-                        gh, br, locked=branch_locked
-                    )
-                    sync_results.append(sync_result)
-                    warning = sync_result.get("warning")
-                    if warning:
-                        warnings.append(str(warning))
-                        print(str(warning), file=sys.stderr)
-            except Exception as exc:
-                errors.append(f"{br}: {exc}")
-        try:
-            release_branches = gh.list_release_branches()
-        except Exception as exc:
-            errors.append(f"historical release locks: {exc}")
-            release_branches = None
-        if release_branches is not None:
-            for branch in release_branches:
-                try:
-                    match = re.fullmatch(r"release/\d{4}-\d{2}-\d{2}", branch)
-                    if not match:
-                        raise RuntimeError(f"Malformed remote release branch name: {branch!r}")
-                    branch_date = date.fromisoformat(branch.removeprefix("release/"))
-                    if branch_date < real_today_date and branch != active_checkpoint_branch:
-                        gh.reconcile_integration_release_protection(branch, required_checks, locked=True)
-                        locked.append(branch)
-                except Exception as exc:
-                    errors.append(f"historical release locks: {exc}")
+        _reconcile_active_branches(
+            gh, today_branch, next_branch, required_checks, promoted_today, sync_active_branches,
+            should_keep_locked_fn=should_keep_locked_fn, sync_release_branch_fn=sync_release_branch_fn,
+            locked=locked, errors=errors, sync_results=sync_results, warnings=warnings,
+        )
+        _reconcile_historical_branches(gh, required_checks, real_today_date, active_checkpoint_branch, locked, errors)
         if errors:
             raise RuntimeError("Watchdog reconciliation failed: " + "; ".join(errors))
         return {
-            "mode": "ensure_locks",
-            "repo": repo,
-            "status": "reconciled",
-            "locked_branches": locked,
-            "reconciled_main_checks": list(required_checks),
-            "branch_sync": sync_results,
-            "warnings": warnings,
+            "mode": "ensure_locks", "repo": repo, "status": "reconciled",
+            "locked_branches": locked, "reconciled_main_checks": list(required_checks),
+            "branch_sync": sync_results, "warnings": warnings,
         }
     finally:
         if lf is not None:
@@ -383,6 +455,13 @@ def _ensure_branch_locks_impl(
                 lf.close()
             except OSError:
                 pass
+
+
+def _cleanup_revert_staging(gh: Any, staging: str, tmpdir: str) -> None:
+    try:
+        gh._git_remote(["push", "origin", f":refs/heads/{staging}"], cwd=tmpdir, timeout=30)
+    except Exception:
+        pass
 
 
 def _emergency_revert_tag_impl(
@@ -425,10 +504,7 @@ def _emergency_revert_tag_impl(
                     gh.get_check_runs, cand_sha, required=active_required, timeout_seconds=timeout_seconds
                 )
             finally:
-                try:
-                    gh._git_remote(["push", "origin", f":refs/heads/{staging}"], cwd=tmpdir, timeout=30)
-                except Exception:
-                    pass
+                _cleanup_revert_staging(gh, staging, tmpdir)
             if not ok:
                 raise RuntimeError(f"Emergency revert checks failed for {tag}: {failed}")
 

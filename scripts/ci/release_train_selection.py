@@ -74,7 +74,10 @@ class CandidatePR:
     base_branch: str = "main"
 
 
-def evaluate_checks(check_runs: Sequence[Dict[str, Any]], required: Sequence[str] = REQUIRED_CHECKS) -> Tuple[str, List[str]]:
+def _collect_latest_required_runs(
+    check_runs: Sequence[Dict[str, Any]],
+    required: Sequence[str],
+) -> Dict[str, Tuple[Tuple[str, int, int], str, str]]:
     latest: Dict[str, Tuple[Tuple[str, int, int], str, str]] = {}
     for idx, run in enumerate(check_runs or []):
         name = run.get("name") or ""
@@ -84,15 +87,17 @@ def evaluate_checks(check_runs: Sequence[Dict[str, Any]], required: Sequence[str
         if not isinstance(app_info, dict) or app_info.get("id") is None or int(app_info["id"]) != REQUIRED_CHECKS_APP_ID:
             continue
         ts = str(run.get("created_at") or run.get("started_at") or run.get("completed_at") or "")
-        run_id = int(run.get("id") or 0)
-        # GitHub Check Runs API returns newest first; break ties deterministically by higher (ts, id) or earlier index (-idx)
-        key = (ts, run_id, -idx)
+        key = (ts, int(run.get("id") or 0), -idx)
         status = (run.get("status") or "").lower()
         conclusion = (run.get("conclusion") or "").lower()
         prev = latest.get(name)
         if prev is None or key > prev[0]:
             latest[name] = (key, status, conclusion)
+    return latest
 
+
+def evaluate_checks(check_runs: Sequence[Dict[str, Any]], required: Sequence[str] = REQUIRED_CHECKS) -> Tuple[str, List[str]]:
+    latest = _collect_latest_required_runs(check_runs, required)
     missing_or_pending: List[str] = []
     failed: List[str] = []
     for req in required:
@@ -104,7 +109,6 @@ def evaluate_checks(check_runs: Sequence[Dict[str, Any]], required: Sequence[str
             missing_or_pending.append(f"{req}:{status or 'pending'}")
         elif conclusion != "success":
             failed.append(f"{req}:{conclusion or 'unknown'}")
-
     if failed:
         return "FAILURE", failed
     if missing_or_pending:
@@ -224,6 +228,43 @@ def bisect_batch(
     return left_ok + right_ok, left_bad + right_bad
 
 
+def _extract_issue_numbers(issue_refs: Sequence[Any]) -> List[int]:
+    return [
+        issue["number"]
+        for issue in (issue_refs or [])
+        if isinstance(issue, dict) and isinstance(issue.get("number"), int) and not isinstance(issue.get("number"), bool)
+    ]
+
+
+def _extract_changed_files(entries: Sequence[Any]) -> List[str]:
+    return [
+        entry["path"]
+        for entry in (entries or [])
+        if isinstance(entry, dict) and isinstance(entry.get("path"), str)
+    ]
+
+
+def _normalize_open_pr_item(item: Any) -> Any:
+    if not isinstance(item, dict):
+        return item
+    return {
+        **item,
+        "issue_numbers": _extract_issue_numbers(item.get("closingIssuesReferences") or []),
+        "changed_files": _extract_changed_files(item.get("files") or []),
+    }
+
+
+def _build_integrated_diag_record(item: Dict[str, Any]) -> Dict[str, Any]:
+    meta = item.get("pr_meta") or {}
+    commit = item.get("commit") or {}
+    return {
+        "sha": str(commit.get("sha") or "") if isinstance(commit, dict) else "",
+        "pr_number": item.get("pr_number"),
+        "issue_numbers": _extract_issue_numbers(meta.get("closingIssuesReferences") or []),
+        "changed_files": _extract_changed_files(meta.get("files") or []),
+    }
+
+
 def _emit_integration_diagnostics_impl(
     gh: Any,
     verified_integrated: Sequence[Dict[str, Any]],
@@ -233,73 +274,81 @@ def _emit_integration_diagnostics_impl(
     diagnose_nonstandard_fn: Callable[..., Dict[str, Any]],
 ) -> Dict[str, Dict[str, Any]]:
     """Emit best-effort, read-only diagnostics without changing release eligibility."""
-    open_prs: Optional[List[Dict[str, Any]]] = None
+    open_prs: Optional[List[Any]] = None
     open_prs_error: Optional[str] = None
     try:
-        raw_open_prs = gh.list_open_prs_for_diagnostics()
-        open_prs = []
-        for item in raw_open_prs:
-            if isinstance(item, dict):
-                issue_refs = item.get("closingIssuesReferences") or []
-                issue_numbers = [
-                    issue.get("number") for issue in issue_refs
-                    if isinstance(issue, dict) and isinstance(issue.get("number"), int)
-                    and not isinstance(issue.get("number"), bool)
-                ]
-                changed_files = [
-                    entry.get("path") for entry in (item.get("files") or [])
-                    if isinstance(entry, dict) and isinstance(entry.get("path"), str)
-                ]
-                open_prs.append({
-                    **item,
-                    "issue_numbers": issue_numbers,
-                    "changed_files": changed_files,
-                })
-            else:
-                open_prs.append(item)
+        open_prs = [_normalize_open_pr_item(item) for item in gh.list_open_prs_for_diagnostics()]
     except Exception as exc:
         open_prs_error = f"{type(exc).__name__}: {exc}"
 
-    integrated_records: List[Dict[str, Any]] = []
-    for item in verified_integrated:
-        meta = item.get("pr_meta") or {}
-        issue_refs = meta.get("closingIssuesReferences") or []
-        issue_numbers = [
-            issue.get("number") for issue in issue_refs
-            if isinstance(issue, dict) and isinstance(issue.get("number"), int)
-            and not isinstance(issue.get("number"), bool)
-        ]
-        commit = item.get("commit") or {}
-        integrated_records.append({
-            "sha": str(commit.get("sha") or "") if isinstance(commit, dict) else "",
-            "pr_number": item.get("pr_number"),
-            "issue_numbers": issue_numbers,
-            "changed_files": [
-                entry.get("path") for entry in (meta.get("files") or [])
-                if isinstance(entry, dict) and isinstance(entry.get("path"), str)
-            ],
-        })
-
+    integrated_records = [_build_integrated_diag_record(item) for item in verified_integrated]
     superseded = diagnose_superseded_fn(open_prs, integrated_records)
     nonstandard = diagnose_nonstandard_fn(open_prs, today_branch)
     if open_prs_error:
-        superseded["status"] = "incomplete"
-        nonstandard["status"] = "incomplete"
-        superseded["open_prs_error"] = open_prs_error
-        nonstandard["open_prs_error"] = open_prs_error
-    for name, report in (
-        ("superseded_integrations", superseded),
-        ("nonstandard_pr_bases", nonstandard),
-    ):
+        for report in (superseded, nonstandard):
+            report["status"] = "incomplete"
+            report["open_prs_error"] = open_prs_error
+    for name, report in (("superseded_integrations", superseded), ("nonstandard_pr_bases", nonstandard)):
         print(
             f"[release-train] integration diagnostic: "
             f"{json.dumps({'diagnostic': name, **report}, ensure_ascii=False, sort_keys=True)}",
             file=sys.stderr,
         )
-    return {
-        "superseded_integrations": superseded,
-        "nonstandard_pr_bases": nonstandard,
+    return {"superseded_integrations": superseded, "nonstandard_pr_bases": nonstandard}
+
+
+def _collect_integrated_commits(gh: Any, tmpdir: str, main_sha: str, integration_ref: str) -> List[Dict[str, str]]:
+    raw_commits = gh._run(["git", "rev-list", "--reverse", f"{main_sha}..{integration_ref}"], cwd=tmpdir)
+    commits: List[Dict[str, str]] = []
+    for commit_sha in raw_commits.splitlines():
+        sha = commit_sha.strip()
+        if sha:
+            subject = gh._run(["git", "show", "-s", "--format=%s", sha], cwd=tmpdir).strip()
+            commits.append({"sha": sha, "subject": subject})
+    return commits
+
+
+def _build_replayed_candidate_pr(item: Dict[str, Any], today_branch: str) -> CandidatePR:
+    meta = item["pr_meta"]
+    checks = {
+        str(c.get("name") or c.get("context") or ""): str(c.get("conclusion") or c.get("state") or "").lower()
+        for c in (meta.get("statusCheckRollup") or [])
+        if c.get("name") or c.get("context")
     }
+    return CandidatePR(
+        number=int(meta["number"]), title=str(meta.get("title") or ""),
+        head_sha=str(meta.get("headRefOid") or ""),
+        created_at=str(meta.get("createdAt") or ""), is_draft=False,
+        labels=[str(label.get("name") or "") for label in (meta.get("labels") or [])],
+        checks=checks,
+        comments=[str(c.get("body") or "") for c in (meta.get("comments") or [])],
+        base_branch=today_branch,
+    )
+
+
+def _verify_single_integrated_pr_meta(
+    meta: Dict[str, Any],
+    *,
+    gh: Any,
+    tmpdir: str,
+    repo: str,
+    verify_review_evidence_fn: Callable[..., Tuple[bool, str]],
+    integration_sess_verifier: Any,
+) -> Tuple[bool, str]:
+    if not meta.get("mergedAt"):
+        return False, "referenced PR is not recorded as merged"
+    head = str(meta.get("headRefOid") or "").strip()
+    if not head:
+        return False, "PR metadata has no headRefOid"
+    from release_train_integration_evidence import verify_rebased_review_evidence
+
+    ok, reason, _via = verify_rebased_review_evidence(
+        meta.get("comments") or [], head, str(meta.get("_integration_commit_sha") or ""),
+        review_verifier=verify_review_evidence_fn, session_verifier=integration_sess_verifier,
+        pr_number=int(meta.get("number") or 0), repo=repo, repo_dir=tmpdir,
+        fetch_commit=lambda sha: gh._git_remote(["fetch", "--no-tags", "origin", "--", sha], cwd=tmpdir),
+    )
+    return ok, reason
 
 
 def audit_and_replay_integration_branch(
@@ -332,42 +381,19 @@ def audit_and_replay_integration_branch(
         lambda ref: gh._run(["git", "rev-parse", "--verify", ref], cwd=tmpdir),
         today_branch,
     )
-    raw_commits = gh._run(["git", "rev-list", "--reverse", f"{main_sha}..{integration_ref}"], cwd=tmpdir)
-    integrated_commits = []
-    for commit_sha in raw_commits.splitlines():
-        commit_sha = commit_sha.strip()
-        if not commit_sha:
-            continue
-        subject = gh._run(["git", "show", "-s", "--format=%s", commit_sha], cwd=tmpdir).strip()
-        integrated_commits.append({"sha": commit_sha, "subject": subject})
-
-    def _verify_integrated_pr(meta: Dict[str, Any]) -> Tuple[bool, str]:
-        if not meta.get("mergedAt"):
-            return False, "referenced PR is not recorded as merged"
-        head = str(meta.get("headRefOid") or "").strip()
-        if not head:
-            return False, "PR metadata has no headRefOid"
-        from release_train_integration_evidence import verify_rebased_review_evidence
-
-        evidence_ok, evidence_reason, _verified_via = verify_rebased_review_evidence(
-            meta.get("comments") or [], head,
-            str(meta.get("_integration_commit_sha") or ""),
-            review_verifier=verify_review_evidence_fn,
-            session_verifier=integration_sess_verifier,
-            pr_number=int(meta.get("number") or 0), repo=repo,
-            repo_dir=tmpdir,
-            fetch_commit=lambda sha: gh._git_remote(["fetch", "--no-tags", "origin", "--", sha], cwd=tmpdir),
-        )
-        return evidence_ok, evidence_reason
-
+    integrated_commits = _collect_integrated_commits(gh, tmpdir, main_sha, integration_ref)
     verified_integrated, unverified_integrated = invoke_audit_fn(
-        audit_integrated_commits_fn, integrated_commits, gh.get_pr_metadata_for_integration_audit, _verify_integrated_pr,
+        audit_integrated_commits_fn, integrated_commits, gh.get_pr_metadata_for_integration_audit,
+        lambda meta: _verify_single_integrated_pr_meta(
+            meta, gh=gh, tmpdir=tmpdir, repo=repo,
+            verify_review_evidence_fn=verify_review_evidence_fn,
+            integration_sess_verifier=integration_sess_verifier,
+        ),
         {
             "repo_dir": tmpdir,
             "fetch_commit": lambda sha: gh._git_remote(["fetch", "--no-tags", "origin", "--", sha], cwd=tmpdir),
             "resolve_pr_number": lambda sha: resolve_pr_number_by_commit_sha_fn(
-                repo, sha, gh._run,
-                rate_limit_query_fn=lambda: json.loads(gh._run(["gh", "api", "rate_limit"])),
+                repo, sha, gh._run, rate_limit_query_fn=lambda: json.loads(gh._run(["gh", "api", "rate_limit"])),
             ),
             "integration_branch": today_branch,
         },
@@ -377,33 +403,14 @@ def audit_and_replay_integration_branch(
         details = "; ".join(f"#{item.get('pr_number')}: {item.get('reason')}" for item in unverified_integrated)
         raise RuntimeError(f"Fail-Closed integration-branch evidence audit failed: {details}")
 
-    # Always anchor staging at main, even when release is its ancestor and the audited
-    # main..release commit range is empty. Only audited commits are replayed.
     integration_base_sha, replayed_integrated, replay_ejections = initialize_staging_branch_fn(
         staging_branch, main_sha, verified_integrated,
         lambda args: subprocess.run(["git", *args], cwd=tmpdir, capture_output=True, text=True, timeout=120),
-        integration_ref=integration_ref,
-        has_unverified=bool(unverified_integrated),
+        integration_ref=integration_ref, has_unverified=bool(unverified_integrated),
     )
     eject_replay_failures_fn(gh, replay_ejections, today_branch)
     ejected.extend(replay_ejections)
-    integrated_prs: List[CandidatePR] = []
-    for item in replayed_integrated:
-        meta = item["pr_meta"]
-        checks = {
-            str(c.get("name") or c.get("context") or ""): str(c.get("conclusion") or c.get("state") or "").lower()
-            for c in (meta.get("statusCheckRollup") or [])
-            if c.get("name") or c.get("context")
-        }
-        integrated_prs.append(CandidatePR(
-            number=int(meta["number"]), title=str(meta.get("title") or ""),
-            head_sha=str(meta.get("headRefOid") or ""),
-            created_at=str(meta.get("createdAt") or ""), is_draft=False,
-            labels=[str(label.get("name") or "") for label in (meta.get("labels") or [])],
-            checks=checks,
-            comments=[str(c.get("body") or "") for c in (meta.get("comments") or [])],
-            base_branch=today_branch,
-        ))
+    integrated_prs = [_build_replayed_candidate_pr(item, today_branch) for item in replayed_integrated]
     if replayed_integrated:
         push_staging_fn()
         checks_ok, check_errors = wait_for_checks_fn(
@@ -412,3 +419,57 @@ def audit_and_replay_integration_branch(
         if not checks_ok:
             raise RuntimeError("Replayed integration commits on current main failed required checks: " + ", ".join(check_errors))
     return integration_base_sha, integrated_prs
+
+
+def parse_pr_labels(raw_labels: Any, num: int) -> List[str]:
+    if raw_labels is None:
+        return []
+    if not isinstance(raw_labels, list):
+        raise ValueError(f"Malformed labels for PR #{num}: expected list or null")
+    labels: List[str] = []
+    for index, label in enumerate(raw_labels):
+        if not isinstance(label, dict) or not isinstance(label.get("name"), str):
+            raise ValueError(f"Malformed label at index {index} for PR #{num}: expected object with string name")
+        labels.append(label["name"])
+    return labels
+
+
+def _parse_pr_check_runs(raw_checks: Any, num: int) -> Dict[str, str]:
+    items = [] if raw_checks is None else raw_checks
+    if not isinstance(items, list):
+        raise ValueError(f"Malformed statusCheckRollup for PR #{num}: expected list or null")
+    checks: Dict[str, str] = {}
+    for index, c in enumerate(items):
+        if not isinstance(c, dict):
+            raise ValueError(f"Malformed statusCheckRollup entry at index {index} for PR #{num}: expected object")
+        name = c.get("name") or c.get("context") or ""
+        if name:
+            checks[name] = (c.get("conclusion") or c.get("state") or "").lower()
+    return checks
+
+
+def _parse_pr_comments(raw_comments: Any, num: int) -> List[str]:
+    items = [] if raw_comments is None else raw_comments
+    if not isinstance(items, list):
+        raise ValueError(f"Malformed comments for PR #{num}: expected list or null")
+    for index, comment in enumerate(items):
+        if not isinstance(comment, dict):
+            raise ValueError(f"Malformed comment entry at index {index} for PR #{num}: expected object")
+        if comment.get("body") is not None and not isinstance(comment.get("body"), str):
+            raise ValueError(f"Malformed comment body at index {index} for PR #{num}: expected string or null")
+    return [c.get("body") or "" for c in items]
+
+
+def parse_pr_enrichment_details(num: int, item: Dict[str, Any], details: Any) -> Tuple[Dict[str, str], List[str]]:
+    if not isinstance(details, dict):
+        raise ValueError(f"Malformed enrichment payload for PR #{num}: expected object")
+    if "headRefOid" in details:
+        detail_head_sha = details["headRefOid"]
+        if not isinstance(detail_head_sha, str):
+            raise ValueError(f"Malformed headRefOid for PR #{num}: expected string when present")
+        if detail_head_sha:
+            item["headRefOid"] = detail_head_sha
+    return (
+        _parse_pr_check_runs(details.get("statusCheckRollup"), num),
+        _parse_pr_comments(details.get("comments"), num),
+    )
