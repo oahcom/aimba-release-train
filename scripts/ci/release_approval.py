@@ -403,6 +403,7 @@ def build_owner_review_prompt(
         f"- Default stance: skeptical and adversarial; independently review the candidate, NOT a rubber-stamp exercise.\n"
         f"- Do NOT anchor on green CI checks, prior Stage 1 approvals, or another owner's conclusions; independently validate every material claim.\n"
         f"- Independently verify cross-PR semantic conflicts, architecture and security invariants, edge cases, reversibility/rollback safety, and test blind spots.\n"
+        f"- Verify that each PR understands and preserves original code design intent, boundary contracts, and defensive guards (or explicitly justifies intentional contract evolution); reject symptom-only patches that silently weaken invariants.\n"
         f"- Cite exact repository file paths, symbols, or named invariants in `summary` so the rationale is concrete and auditable.\n"
         f"- Reject and populate exact offending PR numbers in `rejected_prs` if ANY real defect or material unverified risk exists; do not approve on absence of a reproduced failure.\n\n"
         f"## Baseline Noise & Legacy Process Scope (Non-Blocking)\n"

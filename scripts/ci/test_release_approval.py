@@ -193,6 +193,7 @@ class ReleaseApprovalTestCase(unittest.TestCase):
         self.assertIn("Anti-Bias & Independent Verification", prompt)
         self.assertIn("skeptical and adversarial", prompt)
         self.assertIn("Do NOT anchor on green CI checks", prompt)
+        self.assertIn("original code design intent, boundary contracts, and defensive guards", prompt)
         self.assertIn("exact repository file paths, symbols", prompt)
         self.assertIn("ANY real defect or material unverified risk", prompt)
         self.assertIn("session_id: NOT_AVAILABLE", prompt)
