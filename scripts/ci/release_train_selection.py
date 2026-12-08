@@ -1,0 +1,421 @@
+"""Release train candidate PR selection, check evaluation, release notes, bisect, and integration replay."""
+from __future__ import annotations
+
+import inspect
+import json
+import subprocess
+import sys
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+_CI_DIR = str(Path(__file__).resolve().parent)
+if _CI_DIR not in sys.path: sys.path.insert(0, _CI_DIR)
+
+from release_train_evidence import verify_review_evidence
+
+REQUIRED_CHECKS: Tuple[str, ...] = (
+    "BMCP conformance suite (hard gate)",
+    "GOV-DOC-001 structural checks",
+    "Test reachability",
+    "rust-workspace-test",
+    "rt-gates",
+    "crate-layering",
+)
+
+READY_LABEL = "ready-for-release"
+EJECTED_LABEL = "release-ejected"
+BLOCKING_LABELS = (EJECTED_LABEL, "release-train-ejected", "do-not-merge", "needs-owner-triage")
+REQUIRED_CHECKS_APP_ID = 15368
+
+CST = timezone(timedelta(hours=8))
+
+
+def load_required_checks(repo_root: Optional[Path] = None) -> Tuple[str, ...]:
+    """Load authoritative required check contexts from main-required-contexts.json (Fail-Closed on corrupt file)."""
+    candidates: List[Path] = []
+    if repo_root is not None:
+        candidates.append(repo_root / "scripts" / "ci" / "config" / "main-required-contexts.json")
+    candidates.append(Path(__file__).resolve().parent / "config" / "main-required-contexts.json")
+    for cfg_path in candidates:
+        if cfg_path.is_file():
+            data = json.loads(cfg_path.read_text(encoding="utf-8"))
+            invs = data.get("inventories") or []
+            active = [inv for inv in invs if inv.get("effective_until") is None]
+            chosen = active[-1] if active else (invs[-1] if invs else None)
+            if not (chosen and isinstance(chosen.get("contexts"), list) and chosen["contexts"]):
+                raise RuntimeError(f"Invalid main-required-contexts.json at {cfg_path}: missing contexts")
+            return tuple(str(c) for c in chosen["contexts"])
+    return REQUIRED_CHECKS
+
+def daily_release_branches(now: Optional[datetime] = None) -> Tuple[str, str]:
+    """Return (today_release_branch, next_release_branch) in CST (UTC+8)."""
+    cur = (now or datetime.now(CST)).astimezone(CST)
+    nxt = cur + timedelta(days=1)
+    return f"release/{cur.strftime('%Y-%m-%d')}", f"release/{nxt.strftime('%Y-%m-%d')}"
+
+def daily_release_tag(now: Optional[datetime] = None) -> str:
+    cur = (now or datetime.now(CST)).astimezone(CST)
+    return f"v{cur.strftime('%Y.%m.%d')}"
+
+@dataclass
+class CandidatePR:
+    number: int
+    title: str
+    head_sha: str
+    created_at: str
+    is_draft: bool
+    labels: List[str]
+    checks: Dict[str, str] = field(default_factory=dict)
+    comments: List[str] = field(default_factory=list)
+    base_branch: str = "main"
+
+def evaluate_checks(check_runs: Sequence[Dict[str, Any]], required: Sequence[str] = REQUIRED_CHECKS) -> Tuple[str, List[str]]:
+    latest: Dict[str, Tuple[Tuple[str, int, int], str, str]] = {}
+    for idx, run in enumerate(check_runs or []):
+        name = run.get("name") or ""
+        if name not in required:
+            continue
+        app_info = run.get("app")
+        if not isinstance(app_info, dict) or app_info.get("id") is None or int(app_info["id"]) != REQUIRED_CHECKS_APP_ID:
+            continue
+        ts = str(run.get("created_at") or run.get("started_at") or run.get("completed_at") or "")
+        run_id = int(run.get("id") or 0)
+        # GitHub Check Runs API returns newest first; break ties deterministically by higher (ts, id) or earlier index (-idx)
+        key = (ts, run_id, -idx)
+        status = (run.get("status") or "").lower()
+        conclusion = (run.get("conclusion") or "").lower()
+        prev = latest.get(name)
+        if prev is None or key > prev[0]:
+            latest[name] = (key, status, conclusion)
+
+    missing_or_pending: List[str] = []
+    failed: List[str] = []
+    for req in required:
+        if req not in latest:
+            missing_or_pending.append(f"{req}:missing")
+            continue
+        _key, status, conclusion = latest[req]
+        if status != "completed":
+            missing_or_pending.append(f"{req}:{status or 'pending'}")
+        elif conclusion != "success":
+            failed.append(f"{req}:{conclusion or 'unknown'}")
+
+    if failed:
+        return "FAILURE", failed
+    if missing_or_pending:
+        return "PENDING", missing_or_pending
+    return "SUCCESS", []
+
+def select_eligible_prs(
+    prs: Sequence[CandidatePR],
+    required: Sequence[str] = REQUIRED_CHECKS,
+    *,
+    require_review_evidence: bool = True,
+    require_ready_label: bool = False,
+    session_verifier: Optional[Callable[[str, str], Tuple[bool, str]]] = None,
+) -> Tuple[List[CandidatePR], List[Tuple[int, str]]]:
+    eligible: List[CandidatePR] = []
+    skipped: List[Tuple[int, str]] = []
+    for pr in sorted(prs, key=lambda p: (p.created_at, p.number)):
+        if pr.is_draft:
+            skipped.append((pr.number, "draft"))
+            continue
+        blocked = [lb for lb in pr.labels if lb in BLOCKING_LABELS]
+        if blocked:
+            skipped.append((pr.number, "blocked by label: " + ", ".join(blocked)))
+            continue
+        if require_ready_label and READY_LABEL not in pr.labels:
+            skipped.append((pr.number, f"missing label {READY_LABEL}"))
+            continue
+        missing_or_bad = [r for r in required if (pr.checks.get(r) or "").lower() != "success"]
+        if missing_or_bad:
+            skipped.append((pr.number, "pr head checks not all green: " + ", ".join(missing_or_bad)))
+            continue
+        if require_review_evidence:
+            ok_rev, rev_reason = verify_review_evidence(pr.comments, pr.head_sha, session_verifier=session_verifier, pr_number=pr.number)
+            if not ok_rev:
+                skipped.append((pr.number, rev_reason))
+                continue
+        eligible.append(pr)
+    return eligible, skipped
+
+def format_release_notes(
+    *,
+    tag: str,
+    today_branch: str,
+    next_branch: str,
+    main_before: str,
+    main_after: str,
+    accepted: Sequence[int],
+    ejected: Sequence[Dict[str, Any]],
+    skipped: Sequence[Tuple[int, str]],
+) -> str:
+    lines = [
+        f"## Daily Release Train `{tag}` (`{today_branch}` → `main`)",
+        "",
+        f"- **main before**: `{main_before[:12]}`",
+        f"- **main after**: `{main_after[:12]}`",
+        f"- **archived release branch**: `{today_branch}` (permanently locked)",
+        f"- **next release branch**: `{next_branch}` (pre-created & locked)",
+        "",
+        f"### Accepted PRs ({len(accepted)})",
+    ]
+    if accepted:
+        lines.extend(f"- #{n}" for n in accepted)
+    else:
+        lines.append("- None")
+    lines.append("")
+    lines.append(f"### Ejected PRs ({len(ejected)})")
+    if ejected:
+        for item in ejected:
+            lines.append(f"- #{item['number']}: {item.get('reason', 'unknown')}")
+    else:
+        lines.append("- None")
+    if skipped:
+        lines.append("")
+        lines.append(f"### Skipped PRs ({len(skipped)})")
+        for num, reason in skipped:
+            lines.append(f"- #{num}: {reason}")
+    return "\n".join(lines) + "\n"
+
+def bisect_batch(
+    batch: Sequence[Any],
+    test_subset: Callable[[Sequence[Any]], Tuple[bool, List[str]]],
+) -> Tuple[List[Any], List[Tuple[Any, List[str]]]]:
+    """Speculative batch verifier with automatic bisect on failure.
+
+    Returns (accepted_items, ejected_items_with_reasons).
+    """
+    items = list(batch)
+    if not items:
+        return [], []
+    ok, details = test_subset(items)
+    if ok:
+        return items, []
+    if len(items) == 1:
+        return [], [(items[0], details)]
+    mid = len(items) // 2
+    left_ok, left_bad = bisect_batch(items[:mid], test_subset)
+    right_ok, right_bad = bisect_batch(items[mid:], test_subset)
+    # Re-verify combined surviving items if both halves had survivors
+    if left_ok and right_ok:
+        combined = left_ok + right_ok
+        ok_comb, comb_details = test_subset(combined)
+        if ok_comb:
+            return combined, left_bad + right_bad
+        # Interaction failure between left_ok and right_ok: keep left_ok (older) and bisect right_ok against left_ok
+        final_ok = list(left_ok)
+        extra_bad: List[Tuple[Any, List[str]]] = []
+        for cand in right_ok:
+            ok_one, d_one = test_subset(final_ok + [cand])
+            if ok_one:
+                final_ok.append(cand)
+            else:
+                extra_bad.append((cand, d_one or comb_details))
+        return final_ok, left_bad + right_bad + extra_bad
+    return left_ok + right_ok, left_bad + right_bad
+
+def _emit_integration_diagnostics_impl(
+    gh: Any, verified_integrated: Sequence[Dict[str, Any]], today_branch: str, *,
+    diagnose_superseded_fn: Callable[..., Dict[str, Any]], diagnose_nonstandard_fn: Callable[..., Dict[str, Any]],
+    repo_dir: Optional[str] = None, target_ref: Optional[str] = None, fetch_commit: Optional[Callable[[str], Any]] = None,
+) -> Dict[str, Dict[str, Any]]:
+    """Emit best-effort, read-only diagnostics without changing release eligibility."""
+    open_prs: Optional[List[Dict[str, Any]]] = None
+    open_prs_error: Optional[str] = None
+    try:
+        raw_open_prs = gh.list_open_prs_for_diagnostics()
+        open_prs = []
+        for item in raw_open_prs:
+            if isinstance(item, dict):
+                issue_refs = item.get("closingIssuesReferences") or []
+                issue_numbers = [
+                    issue.get("number") for issue in issue_refs
+                    if isinstance(issue, dict) and isinstance(issue.get("number"), int)
+                    and not isinstance(issue.get("number"), bool)
+                ]
+                changed_files = [
+                    entry.get("path") for entry in (item.get("files") or [])
+                    if isinstance(entry, dict) and isinstance(entry.get("path"), str)
+                ]
+                open_prs.append({
+                    **item,
+                    "issue_numbers": issue_numbers,
+                    "changed_files": changed_files,
+                })
+            else:
+                open_prs.append(item)
+    except Exception as exc:
+        open_prs_error = f"{type(exc).__name__}: {exc}"
+
+    integrated_records: List[Dict[str, Any]] = []
+    for item in verified_integrated:
+        meta = item.get("pr_meta") or {}
+        issue_refs = meta.get("closingIssuesReferences") or []
+        issue_numbers = [
+            issue.get("number") for issue in issue_refs
+            if isinstance(issue, dict) and isinstance(issue.get("number"), int)
+            and not isinstance(issue.get("number"), bool)
+        ]
+        commit = item.get("commit") or {}
+        integrated_records.append({
+            "sha": str(commit.get("sha") or "") if isinstance(commit, dict) else "",
+            "pr_number": item.get("pr_number"),
+            "issue_numbers": issue_numbers,
+            "changed_files": [
+                entry.get("path") for entry in (meta.get("files") or [])
+                if isinstance(entry, dict) and isinstance(entry.get("path"), str)
+            ],
+        })
+
+    superseded_kwargs: Dict[str, Any] = {}
+    if repo_dir is not None:
+        superseded_kwargs["repo_dir"] = repo_dir
+    if target_ref is not None:
+        superseded_kwargs["target_ref"] = target_ref
+    if fetch_commit is not None:
+        superseded_kwargs["fetch_commit"] = fetch_commit
+    superseded = diagnose_superseded_fn(open_prs, integrated_records, **superseded_kwargs)
+    nonstandard = diagnose_nonstandard_fn(open_prs, today_branch)
+    if open_prs_error:
+        superseded["status"] = "incomplete"
+        nonstandard["status"] = "incomplete"
+        superseded["open_prs_error"] = open_prs_error
+        nonstandard["open_prs_error"] = open_prs_error
+    for name, report in (
+        ("superseded_integrations", superseded),
+        ("nonstandard_pr_bases", nonstandard),
+    ):
+        print(
+            f"[release-train] integration diagnostic: "
+            f"{json.dumps({'diagnostic': name, **report}, ensure_ascii=False, sort_keys=True)}",
+            file=sys.stderr,
+        )
+    return {
+        "superseded_integrations": superseded,
+        "nonstandard_pr_bases": nonstandard,
+    }
+
+def _invoke_audit_integrated_commits(
+    audit_fn: Any, commits: Any, fetch_meta: Any, verify_fn: Any, candidates: Dict[str, Any],
+) -> Any:
+    """Pass only supported optional audit arguments; never mask runtime TypeErrors."""
+    target = getattr(audit_fn, "side_effect", None)
+    try:
+        params = inspect.signature(target if callable(target) else audit_fn).parameters
+    except (TypeError, ValueError):
+        kwargs = candidates
+    else:
+        kwargs = candidates if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()) else {
+            key: value for key, value in candidates.items()
+            if key in params and params[key].kind != inspect.Parameter.POSITIONAL_ONLY
+        }
+    return audit_fn(commits, fetch_meta, verify_fn, **kwargs)
+
+
+def audit_and_replay_integration_branch(
+    gh: Any, repo: str, tmpdir: str, main_sha: str, today_branch: str, staging_branch: str,
+    active_required: Sequence[str], *, timeout_per_pr: int, integration_sess_verifier: Any,
+    ejected: List[Dict[str, Any]], push_staging_fn: Callable[[], None], fetch_release_branch_fn: Callable[..., str],
+    audit_integrated_commits_fn: Any, emit_diagnostics_fn: Callable[..., Any],
+    initialize_staging_branch_fn: Callable[..., Any], eject_replay_failures_fn: Callable[..., Any],
+    resolve_pr_number_by_commit_sha_fn: Callable[..., Any], wait_for_checks_fn: Callable[..., Tuple[bool, List[str]]],
+    verify_review_evidence_fn: Callable[..., Tuple[bool, str]] = verify_review_evidence,
+) -> Tuple[str, List[CandidatePR]]:
+    """Audit pre-integrated commits on today_branch and replay verified ones onto staging_branch."""
+    integration_ref = f"refs/remotes/origin/{today_branch}"
+    fetch_release_branch_fn(
+        lambda refspec: gh._git_remote(["fetch", "origin", refspec], cwd=tmpdir),
+        lambda ref: gh._run(["git", "rev-parse", "--verify", ref], cwd=tmpdir),
+        today_branch,
+    )
+    raw_commits = gh._run(["git", "rev-list", "--reverse", f"{main_sha}..{integration_ref}"], cwd=tmpdir)
+    integrated_commits = []
+    for commit_sha in raw_commits.splitlines():
+        commit_sha = commit_sha.strip()
+        if not commit_sha:
+            continue
+        subject = gh._run(["git", "show", "-s", "--format=%s", commit_sha], cwd=tmpdir).strip()
+        integrated_commits.append({"sha": commit_sha, "subject": subject})
+
+    def _verify_integrated_pr(meta: Dict[str, Any]) -> Tuple[bool, str]:
+        if not meta.get("mergedAt"):
+            return False, "referenced PR is not recorded as merged"
+        head = str(meta.get("headRefOid") or "").strip()
+        if not head:
+            return False, "PR metadata has no headRefOid"
+        from release_train_integration_evidence import verify_rebased_review_evidence
+
+        evidence_ok, evidence_reason, _verified_via = verify_rebased_review_evidence(
+            meta.get("comments") or [], head,
+            str(meta.get("_integration_commit_sha") or ""),
+            review_verifier=verify_review_evidence_fn,
+            session_verifier=integration_sess_verifier,
+            pr_number=int(meta.get("number") or 0), repo=repo,
+            repo_dir=tmpdir,
+            fetch_commit=lambda sha: gh._git_remote(["fetch", "--no-tags", "origin", "--", sha], cwd=tmpdir),
+        )
+        return evidence_ok, evidence_reason
+
+    fetch_commit_fn = lambda sha: gh._git_remote(["fetch", "--no-tags", "origin", "--", sha], cwd=tmpdir)
+    verified_integrated, unverified_integrated = _invoke_audit_integrated_commits(
+        audit_integrated_commits_fn, integrated_commits,
+        gh.get_pr_metadata_for_integration_audit, _verify_integrated_pr,
+        {
+            "repo_dir": tmpdir,
+            "fetch_commit": fetch_commit_fn,
+            "resolve_pr_number": lambda sha: resolve_pr_number_by_commit_sha_fn(
+                repo, sha, gh._run, use_cache=True,
+            ),
+            "integration_branch": today_branch,
+        },
+    )
+    emit_diagnostics_fn(
+        gh,
+        verified_integrated,
+        today_branch,
+        repo_dir=tmpdir,
+        target_ref=integration_ref,
+        fetch_commit=fetch_commit_fn,
+    )
+    if unverified_integrated:
+        details = "; ".join(f"#{item.get('pr_number')}: {item.get('reason')}" for item in unverified_integrated)
+        raise RuntimeError(f"Fail-Closed integration-branch evidence audit failed: {details}")
+
+    # Always anchor staging at main, even when release is its ancestor and the audited
+    # main..release commit range is empty. Only audited commits are replayed.
+    integration_base_sha, replayed_integrated, replay_ejections = initialize_staging_branch_fn(
+        staging_branch, main_sha, verified_integrated,
+        lambda args: subprocess.run(["git", *args], cwd=tmpdir, capture_output=True, text=True, timeout=120),
+        integration_ref=integration_ref,
+        has_unverified=bool(unverified_integrated),
+    )
+    eject_replay_failures_fn(gh, replay_ejections, today_branch)
+    ejected.extend(replay_ejections)
+    integrated_prs: List[CandidatePR] = []
+    for item in replayed_integrated:
+        meta = item["pr_meta"]
+        checks = {
+            str(c.get("name") or c.get("context") or ""): str(c.get("conclusion") or c.get("state") or "").lower()
+            for c in (meta.get("statusCheckRollup") or [])
+            if c.get("name") or c.get("context")
+        }
+        integrated_prs.append(CandidatePR(
+            number=int(meta["number"]), title=str(meta.get("title") or ""),
+            head_sha=str(meta.get("headRefOid") or ""),
+            created_at=str(meta.get("createdAt") or ""), is_draft=False,
+            labels=[str(label.get("name") or "") for label in (meta.get("labels") or [])],
+            checks=checks,
+            comments=[str(c.get("body") or "") for c in (meta.get("comments") or [])],
+            base_branch=today_branch,
+        ))
+    if replayed_integrated:
+        push_staging_fn()
+        checks_ok, check_errors = wait_for_checks_fn(
+            gh.get_check_runs, integration_base_sha, required=active_required, timeout_seconds=timeout_per_pr,
+        )
+        if not checks_ok:
+            raise RuntimeError("Replayed integration commits on current main failed required checks: " + ", ".join(check_errors))
+    return integration_base_sha, integrated_prs

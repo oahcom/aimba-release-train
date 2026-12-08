@@ -313,7 +313,7 @@ class ReleaseTrainP0Issue2858Tests(unittest.TestCase):
             unverified[0]["reason"],
         )
 
-    def test_superseded_integration_detects_overlapping_normalized_file_paths(self) -> None:
+    def test_superseded_integration_overlap_only_is_fail_closed_not_superseded(self) -> None:
         report = diagnose_superseded_integrations(
             [{
                 "number": 3101,
@@ -328,10 +328,14 @@ class ReleaseTrainP0Issue2858Tests(unittest.TestCase):
             }],
         )
         self.assertEqual(report["status"], "complete")
-        self.assertEqual(len(report["matches"]), 1)
-        self.assertEqual(report["matches"][0]["issue_numbers"], [])
-        self.assertEqual(report["matches"][0]["overlapping_files"], ["scripts/ci/release_train.py"])
-        self.assertEqual(report["matches"][0]["integrated_commits"][0]["pr_number"], 3102)
+        self.assertEqual(report["matches"], [])
+        self.assertEqual(len(report["overlap_candidates"]), 1)
+        cand = report["overlap_candidates"][0]
+        self.assertEqual(cand["status"], "overlap-not-superseded")
+        self.assertEqual(cand["issue_numbers"], [])
+        self.assertEqual(cand["overlapping_files"], ["scripts/ci/release_train.py"])
+        self.assertEqual(cand["integrated_commits"][0]["pr_number"], 3102)
+        self.assertIn("fail-closed", cand["verification_reason"])
 
     def test_superseded_integration_remains_backward_compatible_without_changed_files(self) -> None:
         report = diagnose_superseded_integrations(
@@ -339,7 +343,8 @@ class ReleaseTrainP0Issue2858Tests(unittest.TestCase):
             [{"sha": "b" * 40, "pr_number": 3202, "issue_numbers": [42]}],
         )
         self.assertEqual(report["status"], "complete")
-        self.assertEqual(report["matches"][0]["overlapping_files"], [])
+        self.assertEqual(report["matches"], [])
+        self.assertEqual(report["overlap_candidates"][0]["overlapping_files"], [])
 
     def test_superseded_integration_positive_and_negative(self) -> None:
         open_prs = [
@@ -373,10 +378,16 @@ class ReleaseTrainP0Issue2858Tests(unittest.TestCase):
         report = diagnose_superseded_integrations(
             open_prs,
             integrated_commits,
+            verify_superseded=lambda pr, _ints: (
+                (True, "zero_net_diff_merge_tree", "verified")
+                if pr["number"] == 2818
+                else (False, "", "net diff is not subsumed in target branch")
+            ),
         )
 
         self.assertEqual(report["status"], "complete")
-        self.assertEqual(len(report["matches"]), 2)
+        self.assertEqual(len(report["matches"]), 1)
+        self.assertEqual(len(report["overlap_candidates"]), 1)
 
         self.assertEqual(
             report["matches"][0]["status"],
@@ -394,13 +405,14 @@ class ReleaseTrainP0Issue2858Tests(unittest.TestCase):
             report["matches"][0]["integrated_commits"][0]["pr_number"],
             2838,
         )
+        self.assertEqual(report["matches"][0]["verified_via"], "zero_net_diff_merge_tree")
 
         self.assertEqual(
-            report["matches"][1]["pr_number"],
+            report["overlap_candidates"][0]["pr_number"],
             2785,
         )
         self.assertEqual(
-            report["matches"][1]["integrated_commits"][0]["pr_number"],
+            report["overlap_candidates"][0]["integrated_commits"][0]["pr_number"],
             2839,
         )
 
@@ -574,9 +586,10 @@ class ReleaseTrainDiagnosticIntegrationTests(unittest.TestCase):
 
         superseded.assert_called_once()
         nonstandard.assert_called_once()
-        self.assertEqual(reports["superseded_integrations"]["matches"][0]["pr_number"], 2901)
+        self.assertEqual(reports["superseded_integrations"]["matches"], [])
+        self.assertEqual(reports["superseded_integrations"]["overlap_candidates"][0]["pr_number"], 2901)
         self.assertEqual(
-            reports["superseded_integrations"]["matches"][0]["overlapping_files"],
+            reports["superseded_integrations"]["overlap_candidates"][0]["overlapping_files"],
             ["scripts/ci/release_train.py"],
         )
         self.assertEqual(reports["nonstandard_pr_bases"]["diagnostics"][0]["pr_number"], 2901)
