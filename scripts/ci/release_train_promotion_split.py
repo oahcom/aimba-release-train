@@ -350,6 +350,8 @@ def promote_decoupled_batch(
     run_phase2_promotion_fn: Callable[..., str] = run_phase2_promotion,
     on_promotion_started: Optional[Callable[[], None]] = None,
     fetch_candidate_commit: Optional[Callable[[str], Any]] = None,
+    owner_approval_callback: Optional[Callable[[str, Sequence[int]], Tuple[str, Any, Sequence[int]]]] = None,
+    staging_branch: Optional[str] = None,
 ) -> PromotionSplitResult:
     """Orchestrate decoupled promotion with HOL isolation, patch-id idempotency, and Phase 2 sync.
 
@@ -365,7 +367,7 @@ def promote_decoupled_batch(
             f"Fail-Closed: existing unfinished Phase 2 checkpoint for {lock_path}; "
             "recover pending promotion before starting a new split batch"
         )
-    staging_branch = today_branch.replace("release/", "release-staging/split-", 1)
+    staging_branch = staging_branch or today_branch.replace("release/", "release-staging/split-", 1)
     diagnostics: List[str] = []
 
     gh._git_remote(["fetch", "origin", "main"], cwd=repo_dir)
@@ -448,6 +450,23 @@ def promote_decoupled_batch(
         )
 
     accepted_prs = [c.pr_number for c in accepted_candidates]
+    if owner_approval_callback is None:
+        raise RuntimeError("Fail-Closed: exact-target Owner A-I approval callback is required before Phase 2")
+    approved_sha, approval_decision, approved_prs = owner_approval_callback(target_sha, accepted_prs)
+    if approved_sha != target_sha:
+        raise RuntimeError(
+            f"Fail-Closed: Owner approval SHA mismatch (approved={str(approved_sha)[:12]}, target={target_sha[:12]})"
+        )
+    if getattr(approval_decision, "approved", None) is not True:
+        return PromotionSplitResult(
+            promoted=False, main_before=main_before, promoted_main=main_before,
+            today_branch=today_branch, release_tag=None, accepted_prs=(), accepted_shas=(),
+            skipped_idempotent_prs=tuple(c.pr_number for c in skipped_idempotent),
+            ejected=tuple(all_ejected), diagnostics=tuple([*diagnostics, "owner_approval_denied"]),
+        )
+    if list(approved_prs) != accepted_prs:
+        raise RuntimeError("Fail-Closed: Owner approval PR set does not exactly match prepared accepted PRs")
+
     release_notes = format_release_notes(
         tag=tag_base,
         today_branch=today_branch,

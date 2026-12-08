@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any, List, Sequence, Tuple
+from types import SimpleNamespace
 from unittest import mock
 
 import scripts.ci.release_train as release_train
@@ -17,9 +18,17 @@ from scripts.ci.release_train_phase2 import assert_not_future_release_branch, ru
 from scripts.ci.release_train_promotion_split import (
     BaselineDriftError,
     PromotionCandidate,
-    promote_decoupled_batch,
+    promote_decoupled_batch as _promote_decoupled_batch,
 )
 from scripts.ci.release_train_selection import CST
+
+
+def promote_decoupled_batch(*args: Any, **kwargs: Any):
+    kwargs.setdefault(
+        "owner_approval_callback",
+        lambda sha, prs: (sha, SimpleNamespace(approved=True), list(prs)),
+    )
+    return _promote_decoupled_batch(*args, **kwargs)
 
 
 class _LocalGit:
@@ -514,6 +523,8 @@ class PromotionSplitIntegrationTests(unittest.TestCase):
         real_promote = release_train.promote_approved_candidates
         real_remote = gh._git_remote
         call_order: List[str] = []
+        owner_approval_shas: List[str] = []
+        owner_approval_prs: List[List[int]] = []
         session_db = root / "session.sqlite3"
         session_db.touch()
 
@@ -525,9 +536,13 @@ class PromotionSplitIntegrationTests(unittest.TestCase):
 
         gh._git_remote = local_remote  # type: ignore[method-assign]
 
-        def owner_gate(*_args: Any, **_kwargs: Any) -> Tuple[str, List[int], Any, List[Any], List[str], str]:
+        def owner_gate(*args: Any, **_kwargs: Any) -> Tuple[str, List[int], Any, List[Any], List[str], str]:
             call_order.append("owner_gate")
-            return candidate_shas[1003], [1001, 1002, 1003], SimpleNamespace(approved=True, reason="approved"), [], [], "A"
+            approved_sha = args[5]
+            owner_approval_shas.append(approved_sha)
+            approved_prs = [p.number for p in args[9]]
+            owner_approval_prs.append(approved_prs)
+            return approved_sha, approved_prs, SimpleNamespace(approved=True, reason="approved"), [], [], "A"
 
         def candidate_ci(_fetch: Any, sha: str, **_kwargs: Any) -> Tuple[bool, List[str]]:
             tree = subprocess.run(
@@ -565,9 +580,17 @@ class PromotionSplitIntegrationTests(unittest.TestCase):
                 release_date=date(2026, 12, 8),
             )
 
-        self.assertEqual(call_order, ["owner_gate", "split"])
+        self.assertEqual(call_order, ["split", "owner_gate"])
         self.assertTrue(result["promoted"])
         self.assertEqual(result["accepted_prs"], [1001, 1003])
+        self.assertRegex(result["main_after"], r"^[0-9a-f]{40}$")
+        self.assertEqual(result["main_after"], result["candidate_release_sha"])
+        self.assertEqual(owner_approval_shas, [result["main_after"]])
+        self.assertEqual(owner_approval_prs, [[1001, 1003]])
+        self.assertEqual(
+            subprocess.run(["git", "--git-dir", str(bare), "rev-parse", "refs/heads/release/2026-12-08"], text=True, capture_output=True, check=True).stdout.strip(),
+            result["main_after"],
+        )
         self.assertIn(1002, [item["number"] for item in result["ejected_prs"]])
         self.assertEqual(
             subprocess.run(["git", "--git-dir", str(bare), "rev-parse", "refs/heads/main"], text=True, capture_output=True, check=True).stdout.strip(),
@@ -579,13 +602,15 @@ class PromotionSplitIntegrationTests(unittest.TestCase):
             capture_output=True,
             check=True,
         ).stdout.splitlines())
-        self.assertEqual(
-            subprocess.run(
-                ["git", "--git-dir", str(bare), "show-ref", "--verify", "--quiet", "refs/heads/release-staging/split-2026-12-08"],
-                capture_output=True,
-            ).returncode,
-            1,
-        )
+        staging_refs = subprocess.run(
+            ["git", "--git-dir", str(bare), "for-each-ref", "--format=%(refname)",
+             "refs/heads/release-staging/split-2026-12-08-"],
+            text=True, capture_output=True, check=True,
+        ).stdout.splitlines()
+        self.assertEqual(staging_refs, [])
+        staging_pushes = [args for args in gh.pushes if any("release-staging/split-2026-12-08-" in arg for arg in args)]
+        self.assertGreaterEqual(len(staging_pushes), 2)
+        self.assertTrue(all(any("--force-with-lease=refs/heads/release-staging/" in arg for arg in args) for args in staging_pushes))
 
     def test_8_phase2_failure_preserves_checkpoint_and_recovers_cleanly(self) -> None:
         c1 = self._make_candidate_commit(801, "recover.txt", "recover\n")
@@ -654,6 +679,60 @@ class PromotionSplitIntegrationTests(unittest.TestCase):
                 now=self.now,
             )
         self.assertEqual(self.gh.pushes, [])
+
+
+    def test_owner_sha_mismatch_or_denial_never_writes_checkpoint_or_promotes(self) -> None:
+        candidate = self._make_candidate_commit(990, "owner-guard.txt", "owner guard\n")
+        common = dict(
+            gh=self.gh,
+            repo="oahcom/AiMemoryBrainArchitecture",
+            repo_dir=str(self.work),
+            today_branch=self.today,
+            tag_base="v2026.12.09",
+            candidates=[candidate],
+            lock_path=self.lock_path,
+            required_checks=("rust-workspace-test",),
+            review_verifier=_make_review_verifier({candidate.head_sha}),
+            verify_candidate_ci=lambda _sha, _subset: (True, []),
+            now=self.now,
+        )
+        with self.assertRaisesRegex(RuntimeError, "Owner approval SHA mismatch"):
+            _promote_decoupled_batch(
+                **common,
+                owner_approval_callback=lambda _sha, prs: ("f" * 40, SimpleNamespace(approved=True), list(prs)),
+            )
+        self.assertEqual(self._remote_ref("refs/heads/main"), self.base)
+        self.assertIsNone(_load_tx_checkpoint(self.lock_path))
+        self.assertEqual(self.gh.created_releases, [])
+
+        denied = _promote_decoupled_batch(
+            **common,
+            owner_approval_callback=lambda sha, prs: (sha, SimpleNamespace(approved=False), list(prs)),
+        )
+        self.assertFalse(denied.promoted)
+        self.assertIn("owner_approval_denied", denied.diagnostics)
+        self.assertEqual(self._remote_ref("refs/heads/main"), self.base)
+        self.assertIsNone(_load_tx_checkpoint(self.lock_path))
+        self.assertEqual(self.gh.created_releases, [])
+
+    def test_release_branch_date_boundaries_across_month_and_year(self) -> None:
+        march_first = datetime.fromisoformat("2026-03-01T12:00:00+08:00")
+        self.assertEqual(
+            assert_not_future_release_branch("release/2026-02-28", now=march_first).isoformat(),
+            "2026-02-28",
+        )
+        with self.assertRaisesRegex(RuntimeError, "refusing to create or promote future branch"):
+            assert_not_future_release_branch("release/2026-03-02", now=march_first)
+
+        new_year = datetime.fromisoformat("2027-01-01T00:01:00+08:00")
+        self.assertEqual(
+            assert_not_future_release_branch("release/2026-12-31", now=new_year).isoformat(),
+            "2026-12-31",
+        )
+        with self.assertRaisesRegex(RuntimeError, "refusing to create or promote future branch"):
+            assert_not_future_release_branch("release/2027-01-02", now=new_year)
+        with self.assertRaisesRegex(RuntimeError, "invalid release branch date"):
+            assert_not_future_release_branch("release/2026-02-30", now=new_year)
 
 
 if __name__ == "__main__":
