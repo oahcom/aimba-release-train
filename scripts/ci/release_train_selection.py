@@ -5,7 +5,7 @@ import json
 import subprocess
 import sys
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -30,6 +30,11 @@ BLOCKING_LABELS = (EJECTED_LABEL, "release-train-ejected", "do-not-merge", "need
 REQUIRED_CHECKS_APP_ID = 15368
 
 CST = timezone(timedelta(hours=8))
+
+
+def may_unlock_release_date(target_date: date, now: Optional[datetime] = None) -> bool:
+    """Return True only while current CST date has not passed target_date."""
+    return target_date >= (now or datetime.now(CST)).astimezone(CST).date()
 
 def load_required_checks(repo_root: Optional[Path] = None) -> Tuple[str, ...]:
     """Load authoritative required check contexts from main-required-contexts.json (Fail-Closed on corrupt file)."""
@@ -166,8 +171,12 @@ def format_release_notes(
         "",
         f"- **main before**: `{main_before[:12]}`",
         f"- **main after**: `{main_after[:12]}`",
-        f"- **archived release branch**: `{today_branch}` (permanently locked)",
-        f"- **next release branch**: `{next_branch}` (pre-created & locked)",
+        f"- **daily release branch**: `{today_branch}` (single daily branch; stays open for same-day incremental promotions, locked after 00:00 CST)",
+        *(
+            [f"- **next day branch**: `{next_branch}` (not pre-created; created after 00:00 CST once prior release is fully promoted)"]
+            if next_branch and next_branch != today_branch
+            else []
+        ),
         "",
         f"### Accepted PRs ({len(accepted)})",
     ]

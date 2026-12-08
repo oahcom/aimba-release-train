@@ -168,10 +168,10 @@ def _append_marker_candidates(
         ptr_sha = marker.get(ptr_key)
         if isinstance(ptr_sha, str) and _HEX40.fullmatch(ptr_sha) and ptr_sha.lower() not in seen_in_marker:
             rebound = dict(marker)
-            rebound["head_sha"] = ptr_sha
+            rebound["head_sha"] = ptr_sha.lower()
             candidates.append((
                 f"<!-- AIMBA_REVIEW_EVIDENCE: {json.dumps(rebound, ensure_ascii=False)} -->",
-                ptr_sha,
+                ptr_sha.lower(),
             ))
             seen_in_marker.add(ptr_sha.lower())
 
@@ -276,9 +276,11 @@ def verify_rebased_review_evidence(
         ok, reason = review_verifier(bodies, head_sha, session_verifier=session_verifier, pr_number=pr_number, repo=repo)
         if ok:
             tree_ok, tree_err = _verify_direct_head_tree(head_sha, commit_sha, repo_dir, fetch_commit)
-            if not tree_ok:
+            if tree_ok:
+                return True, str(reason), "head_sha"
+            if tree_err != "integrated commit tree does not match reviewed head tree":
                 return False, tree_err, ""
-            return True, str(reason), "head_sha"
+            reason = tree_err
     except Exception as exc:
         reason = f"head evidence verification error: {exc}"
 

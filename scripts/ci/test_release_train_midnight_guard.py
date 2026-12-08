@@ -84,7 +84,10 @@ class MidnightReleaseGuardTests(unittest.TestCase):
                     now=datetime(2026, 12, 8, tzinfo=rt.CST),
                     lock_file=str(lock_path),
                 )
-            self.assertEqual(calls, [("release/2026-12-06", True)])
+            self.assertEqual(
+                calls,
+                [("release/2026-12-07", True), ("release/2026-12-06", True)],
+            )
 
     def test_corrupt_phase2_checkpoint_fails_closed_without_exempting_history(self) -> None:
         base_cp = {

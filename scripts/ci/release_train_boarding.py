@@ -49,6 +49,33 @@ def _is_status_fresh(updated_at: Any, now: Optional[dt.datetime]) -> bool:
         return False
 
 
+def _resolve_train_status(
+    *,
+    today_branch: str,
+    running: bool,
+    recovery_pending: bool,
+    today_branch_exists: bool,
+    today_branch_locked: bool,
+) -> Tuple[str, Optional[str], str]:
+    if running:
+        return "TRAIN_RUNNING", None, "Release train is running; wait for it to finish."
+    if recovery_pending:
+        return (
+            "RECOVERY_PENDING",
+            None,
+            "Unfinished Phase 2 transaction checkpoint (.tx.json) is pending recovery; wait for recovery to complete.",
+        )
+    if not today_branch_exists:
+        return (
+            "WAITING_PRIOR_RELEASE",
+            None,
+            f"Today's integration branch {today_branch} does not exist yet; wait for prior release promotion.",
+        )
+    if not today_branch_locked:
+        return "OPEN_FOR_INTEGRATION", today_branch, "Today's integration branch is open."
+    return "LOCKED_UNEXPECTED", None, "Today's branch is locked while the release train is not running."
+
+
 def classify_train_state(
     *,
     today_branch: str,
@@ -58,27 +85,21 @@ def classify_train_state(
     staging_branch_active: bool,
     local_status: Optional[Dict[str, Any]] = None,
     now: Optional[dt.datetime] = None,
+    today_branch_exists: bool = True,
+    recovery_pending: bool = False,
 ) -> Dict[str, Any]:
     local_running = isinstance(local_status, dict) and local_status.get("state") == "running"
     if local_running:
         local_running = _is_pid_alive(local_status.get("pid")) and _is_status_fresh(local_status.get("updated_at"), now)
 
-    if staging_branch_active or local_running:
-        state = "TRAIN_RUNNING"
-        active = next_branch if promoted_today else None
-        reason = "Release train is running; wait for it to finish."
-    elif promoted_today:
-        state = "PROMOTED_TODAY_NEXT_OPEN"
-        active = next_branch
-        reason = "Today's release is promoted; board the next release branch."
-    elif not today_branch_locked:
-        state = "OPEN_FOR_INTEGRATION"
-        active = today_branch
-        reason = "Today's integration branch is open."
-    else:
-        state = "LOCKED_UNEXPECTED"
-        active = None
-        reason = "Today's branch is locked without today's promotion."
+    _ = promoted_today  # Same-day multi-promotion keeps today_branch active regardless of tag presence.
+    state, active, reason = _resolve_train_status(
+        today_branch=today_branch,
+        running=staging_branch_active or local_running,
+        recovery_pending=recovery_pending,
+        today_branch_exists=today_branch_exists,
+        today_branch_locked=today_branch_locked,
+    )
 
     return {
         "train_status": state,
@@ -160,6 +181,10 @@ def _select_next_action(
 ) -> str:
     if train == "TRAIN_RUNNING":
         return "Wait for the release train to finish, then rerun preflight."
+    if train == "RECOVERY_PENDING":
+        return "Wait for pending Phase 2 recovery to finish, then rerun preflight."
+    if train == "WAITING_PRIOR_RELEASE":
+        return "Wait for the prior release branch to finish promoting and today's branch to open, then rerun preflight."
     if train == "LOCKED_UNEXPECTED":
         return "Resolve the unexpected branch lock, then rerun preflight."
     if state != "open":
@@ -212,7 +237,7 @@ def evaluate_pr_boarding(
     blocked = sorted(set(labels).intersection(rt.BLOCKING_LABELS))
 
     reasons: List[str] = []
-    if train in ("TRAIN_RUNNING", "LOCKED_UNEXPECTED"):
+    if train in ("TRAIN_RUNNING", "LOCKED_UNEXPECTED", "RECOVERY_PENDING", "WAITING_PRIOR_RELEASE"):
         reasons.append(f"Train state blocks boarding: {train}.")
     if state != "open":
         reasons.append(f"PR state must be open (found {state or 'unknown'}).")

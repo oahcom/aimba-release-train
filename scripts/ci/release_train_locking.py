@@ -22,19 +22,27 @@ from release_train_integration import (
     sync_release_branch_to_main,
 )
 from release_train_phase2 import run_phase2_promotion
-from release_train_selection import CST, format_release_notes
+from release_train_selection import CST, format_release_notes, may_unlock_release_date
 
 MAX_LOCK_HOLD_SECONDS = 5400
 DEFAULT_LOCK_FILE = "/var/lib/aimba-release-train/release-train.lock"
 
 
 def _may_unlock_unpromoted_release(target_date: date, now: Optional[datetime] = None) -> bool:
-    return (now or datetime.now(CST)).astimezone(CST).date() <= target_date
+    return may_unlock_release_date(target_date, now=now)
+
+
+def _parse_checkpoint_branch_date(val: Any, key: str) -> date:
+    if not isinstance(val, str) or not re.fullmatch(r"release/\d{4}-\d{2}-\d{2}", val):
+        raise RuntimeError(f"Invalid Phase 2 checkpoint {key}; refusing watchdog reconciliation")
+    try:
+        return date.fromisoformat(val.removeprefix("release/"))
+    except ValueError as exc:
+        raise RuntimeError(f"Invalid Phase 2 checkpoint {key} date; refusing watchdog reconciliation") from exc
 
 
 def _validate_checkpoint_for_watchdog(checkpoint: Dict[str, Any], repo: str) -> str:
     sha_re = r"(?:[0-9a-f]{40}|[0-9a-f]{64})"
-    branch_re = r"release/\d{4}-\d{2}-\d{2}"
     if checkpoint.get("repo") != repo:
         raise RuntimeError("Invalid Phase 2 checkpoint repo; refusing watchdog reconciliation")
     for key in ("target_sha", "main_before"):
@@ -48,20 +56,16 @@ def _validate_checkpoint_for_watchdog(checkpoint: Dict[str, Any], repo: str) -> 
         tag_day = date.fromisoformat(tag_base[1:].replace(".", "-"))
     except ValueError as exc:
         raise RuntimeError("Invalid Phase 2 checkpoint tag_base date; refusing watchdog reconciliation") from exc
-    branch_days: Dict[str, date] = {}
-    for key in ("today_branch", "next_branch"):
-        val = checkpoint.get(key)
-        if not isinstance(val, str) or not re.fullmatch(branch_re, val):
-            raise RuntimeError(f"Invalid Phase 2 checkpoint {key}; refusing watchdog reconciliation")
-        try:
-            branch_days[key] = date.fromisoformat(val.removeprefix("release/"))
-        except ValueError as exc:
-            raise RuntimeError(f"Invalid Phase 2 checkpoint {key} date; refusing watchdog reconciliation") from exc
-    if branch_days["next_branch"] != branch_days["today_branch"] + timedelta(days=1):
-        raise RuntimeError("Invalid Phase 2 checkpoint branch relationship; refusing watchdog reconciliation")
-    if tag_day != branch_days["today_branch"]:
+    today_val = checkpoint.get("today_branch")
+    today_day = _parse_checkpoint_branch_date(today_val, "today_branch")
+    next_val = checkpoint.get("next_branch")
+    if next_val not in (None, "") and next_val != today_val:
+        next_day = _parse_checkpoint_branch_date(next_val, "next_branch")
+        if next_day != today_day + timedelta(days=1):
+            raise RuntimeError("Invalid Phase 2 checkpoint branch relationship; refusing watchdog reconciliation")
+    if tag_day != today_day:
         raise RuntimeError("Invalid Phase 2 checkpoint tag_base relationship; refusing watchdog reconciliation")
-    return str(checkpoint["today_branch"])
+    return str(today_val)
 
 
 def _tx_checkpoint_path(lock_path: Path) -> Path:
@@ -196,7 +200,7 @@ def recover_phase2_checkpoint(
         return {
             "mode": "recovered_phase2", "repo": repo,
             "today_branch": pending_tx["today_branch"],
-            "next_branch": pending_tx["next_branch"],
+            "next_branch": pending_tx.get("next_branch") or "",
             "release_tag": rec_tag,
             "main_before": pending_tx["main_before"],
             "main_after": pending_tx["target_sha"], "promoted": True,
@@ -290,88 +294,92 @@ def _acquire_watchdog_flock(
 
 
 def _reconcile_single_active_branch(
-    gh: Any,
-    br: str,
-    today_branch: str,
-    next_branch: str,
-    required_checks: Sequence[str],
-    promoted_today: bool,
-    sync_active_branches: bool,
-    *,
-    should_keep_locked_fn: Callable[..., bool],
-    sync_release_branch_fn: Callable[..., Dict[str, Any]],
-    locked: List[str],
-    sync_results: List[Dict[str, Any]],
-    warnings: List[str],
-) -> None:
-    if not gh.branch_exists(br):
-        return
-    branch_locked = should_keep_locked_fn(
-        br, today_branch=today_branch, next_branch=next_branch, promoted_today=promoted_today,
+    gh: Any, br: str, today_branch: str, next_branch: str,
+    required_checks: Sequence[str], promoted_today: bool, sync_active_branches: bool,
+    *, checkpoint_invalid: bool, active_checkpoint_branch: Optional[str],
+    should_keep_locked_fn: Callable[..., bool], sync_release_branch_fn: Callable[..., Dict[str, Any]],
+    locked: List[str], sync_results: List[Dict[str, Any]], warnings: List[str],
+) -> bool:
+    exists = bool(gh.branch_exists(br))
+    if not exists:
+        return False
+    branch_locked = (
+        checkpoint_invalid
+        or br == active_checkpoint_branch
+        or should_keep_locked_fn(
+            br, today_branch=today_branch, next_branch=next_branch, promoted_today=promoted_today,
+        )
     )
     gh.reconcile_integration_release_protection(br, required_checks, locked=branch_locked)
     if branch_locked:
         locked.append(br)
-        return
+        return True
     if not sync_active_branches or not callable(getattr(type(gh), "compare_branches", None)):
-        return
+        return True
     sync_result = sync_release_branch_fn(gh, br, locked=branch_locked)
     sync_results.append(sync_result)
     warning = sync_result.get("warning")
     if warning:
         warnings.append(str(warning))
         print(str(warning), file=sys.stderr)
+    return True
 
 
 def _reconcile_active_branches(
-    gh: Any,
-    today_branch: str,
-    next_branch: str,
-    required_checks: Sequence[str],
-    promoted_today: bool,
-    sync_active_branches: bool,
-    *,
-    should_keep_locked_fn: Callable[..., bool],
-    sync_release_branch_fn: Callable[..., Dict[str, Any]],
-    locked: List[str],
-    errors: List[str],
-    sync_results: List[Dict[str, Any]],
-    warnings: List[str],
-) -> None:
+    gh: Any, today_branch: str, next_branch: str,
+    required_checks: Sequence[str], promoted_today: bool, sync_active_branches: bool,
+    *, checkpoint_invalid: bool, active_checkpoint_branch: Optional[str],
+    should_keep_locked_fn: Callable[..., bool], sync_release_branch_fn: Callable[..., Dict[str, Any]],
+    locked: List[str], errors: List[str], sync_results: List[Dict[str, Any]], warnings: List[str],
+) -> Optional[bool]:
+    today_exists: Optional[bool] = None
     for br in (today_branch, next_branch):
         try:
-            _reconcile_single_active_branch(
+            exists = _reconcile_single_active_branch(
                 gh, br, today_branch, next_branch, required_checks, promoted_today, sync_active_branches,
+                checkpoint_invalid=checkpoint_invalid, active_checkpoint_branch=active_checkpoint_branch,
                 should_keep_locked_fn=should_keep_locked_fn, sync_release_branch_fn=sync_release_branch_fn,
                 locked=locked, sync_results=sync_results, warnings=warnings,
             )
+            if br == today_branch:
+                today_exists = exists
         except Exception as exc:
             errors.append(f"{br}: {exc}")
+    if active_checkpoint_branch and active_checkpoint_branch not in (today_branch, next_branch):
+        try:
+            gh.reconcile_integration_release_protection(active_checkpoint_branch, required_checks, locked=True)
+            locked.append(active_checkpoint_branch)
+        except Exception as exc:
+            errors.append(f"{active_checkpoint_branch}: {exc}")
+    return today_exists
 
 
 def _reconcile_historical_branches(
-    gh: Any,
-    required_checks: Sequence[str],
-    real_today_date: date,
-    active_checkpoint_branch: Optional[str],
-    locked: List[str],
-    errors: List[str],
-) -> None:
+    gh: Any, required_checks: Sequence[str], real_today_date: date,
+    active_checkpoint_branch: Optional[str], locked: List[str], errors: List[str],
+) -> Tuple[List[str], bool]:
+    historical_branches: List[str] = []
     try:
         release_branches = gh.list_release_branches()
     except Exception as exc:
         errors.append(f"historical release locks: {exc}")
-        return
+        return historical_branches, False
+    clean = True
     for branch in release_branches:
         try:
             if not re.fullmatch(r"release/\d{4}-\d{2}-\d{2}", branch):
                 raise RuntimeError(f"Malformed remote release branch name: {branch!r}")
             branch_date = date.fromisoformat(branch.removeprefix("release/"))
-            if branch_date < real_today_date and branch != active_checkpoint_branch:
+            if branch_date >= real_today_date:
+                continue
+            historical_branches.append(branch)
+            if branch != active_checkpoint_branch:
                 gh.reconcile_integration_release_protection(branch, required_checks, locked=True)
                 locked.append(branch)
         except Exception as exc:
+            clean = False
             errors.append(f"historical release locks: {exc}")
+    return historical_branches, clean
 
 
 def _resolve_active_checkpoint_branch(
@@ -380,15 +388,49 @@ def _resolve_active_checkpoint_branch(
     load_tx_checkpoint_fn: Callable[[Path], Optional[Dict[str, Any]]],
     validate_checkpoint_fn: Callable[[Dict[str, Any], str], str],
     errors: List[str],
-) -> Optional[str]:
+) -> Tuple[Optional[str], bool]:
     if not lock_file:
-        return None
+        return None, False
     try:
         checkpoint = load_tx_checkpoint_fn(Path(lock_file))
-        return validate_checkpoint_fn(checkpoint, repo) if checkpoint is not None else None
+        return (validate_checkpoint_fn(checkpoint, repo) if checkpoint is not None else None), False
     except Exception as exc:
         errors.append(f"checkpoint: {exc}")
-        return None
+        return None, True
+
+
+def _maybe_create_today_branch(
+    gh: Any,
+    today_branch: str,
+    historical_branches: Sequence[str],
+    required_checks: Sequence[str],
+    errors: List[str],
+    warnings: List[str],
+) -> bool:
+    """Auto-create today's release branch from main only when all prior release/* have ahead == 0."""
+    for branch in historical_branches:
+        try:
+            cmp_res = gh.compare_branches("main", branch)
+        except Exception as exc:
+            warnings.append(f"defer creating {today_branch}: failed to compare {branch} against main ({exc})")
+            return False
+        ahead = cmp_res.get("ahead_by") if isinstance(cmp_res, dict) else None
+        if type(ahead) is not int or ahead != 0:
+            return False
+    try:
+        main_sha = gh.get_branch_sha("main")
+    except Exception as exc:
+        warnings.append(f"defer creating {today_branch}: failed to resolve main SHA ({exc})")
+        return False
+    if not isinstance(main_sha, str) or not main_sha.strip():
+        return False
+    try:
+        gh.ensure_branch(today_branch, main_sha.strip())
+        gh.reconcile_integration_release_protection(today_branch, required_checks, locked=False)
+        return True
+    except Exception as exc:
+        errors.append(f"{today_branch}: {exc}")
+        return False
 
 
 def _ensure_branch_locks_impl(
@@ -421,27 +463,43 @@ def _ensure_branch_locks_impl(
     try:
         gh = github_cli_cls(repo, dry_run=False)
         required_checks = load_required_checks_fn()
-        real_today_date = (now or datetime.now(CST)).astimezone(CST).date()
-        today_branch, next_branch = daily_release_branches_fn(now)
-        promoted_today = gh.tag_exists(daily_release_tag_fn(now))
+        anchor_now = (now or datetime.now(CST)).astimezone(CST)
+        real_today_date = anchor_now.date()
+        today_branch, next_branch = daily_release_branches_fn(anchor_now)
+        promoted_today = gh.tag_exists(daily_release_tag_fn(anchor_now))
         locked: List[str] = []
         errors: List[str] = []
         sync_results: List[Dict[str, Any]] = []
         warnings: List[str] = []
-        active_checkpoint_branch = _resolve_active_checkpoint_branch(
+        active_checkpoint_branch, checkpoint_invalid = _resolve_active_checkpoint_branch(
             lock_file, repo, load_tx_checkpoint_fn, validate_checkpoint_fn, errors
         )
+        main_protection_ok = False
         try:
             gh.reconcile_main_protection(required_checks, locked=True)
             locked.append("main")
+            main_protection_ok = True
         except Exception as exc:
             errors.append(f"main: {exc}")
-        _reconcile_active_branches(
+        today_exists = _reconcile_active_branches(
             gh, today_branch, next_branch, required_checks, promoted_today, sync_active_branches,
+            checkpoint_invalid=checkpoint_invalid, active_checkpoint_branch=active_checkpoint_branch,
             should_keep_locked_fn=should_keep_locked_fn, sync_release_branch_fn=sync_release_branch_fn,
             locked=locked, errors=errors, sync_results=sync_results, warnings=warnings,
         )
-        _reconcile_historical_branches(gh, required_checks, real_today_date, active_checkpoint_branch, locked, errors)
+        historical_branches, historical_list_clean = _reconcile_historical_branches(
+            gh, required_checks, real_today_date, active_checkpoint_branch, locked, errors
+        )
+        if (
+            main_protection_ok
+            and today_exists is False
+            and not checkpoint_invalid
+            and active_checkpoint_branch is None
+            and historical_list_clean
+        ):
+            _maybe_create_today_branch(
+                gh, today_branch, historical_branches, required_checks, errors, warnings
+            )
         if errors:
             raise RuntimeError("Watchdog reconciliation failed: " + "; ".join(errors))
         return {

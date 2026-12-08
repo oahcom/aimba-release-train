@@ -32,6 +32,11 @@ def status_path_for_lock(lock_file: str) -> Path:
     return Path(lock_file).parent / "status.json"
 
 
+def tx_checkpoint_path_for_lock(lock_file: str) -> Path:
+    lock_path = Path(lock_file)
+    return lock_path.with_suffix(lock_path.suffix + ".tx.json")
+
+
 def _safe_error(value: str) -> str:
     text = str(value or "")
 
@@ -345,8 +350,22 @@ def run_preflight(
     today, nxt = rt.daily_release_branches(now)
     tag = rt.daily_release_tag(now)
     local_path, local = _resolve_local_train_status(lock_file, status_file)
+    tx_path = tx_checkpoint_path_for_lock(lock_file)
+    try:
+        os.stat(tx_path)
+    except FileNotFoundError:
+        recovery_pending = False
+    except OSError:
+        recovery_pending = True
+    else:
+        recovery_pending = True
     tag_ref = _gh_optional(f"repos/{repo}/git/ref/tags/{tag}")
     protection = _gh_optional(f"repos/{repo}/branches/{urllib.parse.quote(today, safe='')}/protection")
+    if protection is not None:
+        today_exists = True
+    else:
+        today_ref = _gh_optional(f"repos/{repo}/git/ref/heads/{urllib.parse.quote(today, safe='/')}")
+        today_exists = today_ref is not None
     refs = _gh_api(f"repos/{repo}/git/matching-refs/heads/release-staging/")
 
     expected_staging_refs = {
@@ -360,6 +379,7 @@ def run_preflight(
     train = classify_train_state(
         today_branch=today, next_branch=nxt, promoted_today=tag_ref is not None,
         today_branch_locked=locked, staging_branch_active=staging_active, local_status=local, now=now,
+        today_branch_exists=today_exists, recovery_pending=recovery_pending,
     )
     result: Dict[str, Any] = {
         "repo": repo, "tag": tag, **train, "status_file": str(local_path), "local_status": local,

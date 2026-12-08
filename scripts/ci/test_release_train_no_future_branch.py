@@ -257,7 +257,8 @@ class ReleaseTrainNoFutureBranchTests(unittest.TestCase):
             self.assertEqual(protection_calls, [])
 
     def test_promoted_true_creates_and_protects_next_branch(self) -> None:
-        today, nxt = "release/2026-12-08", "release/2026-12-09"
+        today, nxt = rt.daily_release_branches()
+        today_tag = rt.daily_release_tag()
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             bare, work, main_sha = _init_local_repo(root, create_today=None)
@@ -304,7 +305,7 @@ class ReleaseTrainNoFutureBranchTests(unittest.TestCase):
 
             with (
                 mock.patch.object(rt, "daily_release_branches", return_value=(today, nxt)),
-                mock.patch.object(rt, "daily_release_tag", return_value="v2026.12.08"),
+                mock.patch.object(rt, "daily_release_tag", return_value=today_tag),
                 mock.patch.object(rt, "make_sqlite_session_verifier", return_value=mock.Mock()),
                 mock.patch.object(rt, "load_required_checks", return_value=("required-check",)),
                 mock.patch.object(rt.ra, "load_release_owners_from_git", return_value={"A": {"id": "A"}}),
@@ -316,7 +317,7 @@ class ReleaseTrainNoFutureBranchTests(unittest.TestCase):
                 mock.patch.object(rt.GitHubCLI, "set_branch_lock", return_value=None),
                 mock.patch.object(rt.GitHubCLI, "reconcile_main_protection", return_value=None),
                 mock.patch.object(rt.GitHubCLI, "_update_protection", return_value=None),
-                mock.patch.object(rt.GitHubCLI, "create_github_release", return_value="v2026.12.08"),
+                mock.patch.object(rt.GitHubCLI, "create_github_release", return_value=today_tag),
                 mock.patch.object(
                     rt.GitHubCLI,
                     "get_check_runs",
@@ -343,13 +344,20 @@ class ReleaseTrainNoFutureBranchTests(unittest.TestCase):
                 )
 
             self.assertTrue(result["promoted"])
-            self.assertEqual(result["release_tag"], "v2026.12.08")
+            self.assertEqual(result["release_tag"], today_tag)
             self.assertNotEqual(result["main_after"], main_sha)
             target_sha = result["main_after"]
-            self.assertIn((nxt, target_sha), ensure_calls)
-            self.assertIn((nxt, False), protection_calls)
-            next_ref_sha = _git(bare, "rev-parse", f"refs/heads/{nxt}")
-            self.assertEqual(next_ref_sha, target_sha)
+            self.assertNotIn(nxt, [br for br, _ in ensure_calls])
+            self.assertNotIn((nxt, False), protection_calls)
+            self.assertEqual(protection_calls[-1], (today, False))
+            today_ref_sha = _git(bare, "rev-parse", f"refs/heads/{today}")
+            self.assertEqual(today_ref_sha, target_sha)
+            chk_next = subprocess.run(
+                ["git", "show-ref", "--verify", f"refs/heads/{nxt}"],
+                cwd=bare,
+                capture_output=True,
+            )
+            self.assertNotEqual(chk_next.returncode, 0)
 
 
 if __name__ == "__main__":

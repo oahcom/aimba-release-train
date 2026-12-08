@@ -99,13 +99,12 @@ def unlock_today_branch_if_unpromoted(
     if tx_checkpoint_path_fn(ctx.lock_path).exists() or not may_unlock_fn(ctx.target_date):
         return
     try:
-        if not gh.tag_exists(ctx.tag_base):
-            unlock_required = (
-                state.active_required_for_unlock
-                if state.active_required_for_unlock is not None
-                else load_required_checks_fn()
-            )
-            gh.reconcile_integration_release_protection(ctx.today_branch, unlock_required, locked=False)
+        unlock_required = (
+            state.active_required_for_unlock
+            if state.active_required_for_unlock is not None
+            else load_required_checks_fn()
+        )
+        gh.reconcile_integration_release_protection(ctx.today_branch, unlock_required, locked=False)
         state.today_branch_unlocked = True
     except Exception as unlock_exc:
         print(f"CRITICAL: failed to unlock {ctx.today_branch} during cleanup: {unlock_exc}", file=sys.stderr)

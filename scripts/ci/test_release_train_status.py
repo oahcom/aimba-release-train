@@ -213,13 +213,13 @@ class ClassificationTests(unittest.TestCase):
     def test_promoted_today_next_open(self):
         result = self.classify(
             promoted_today=True,
-            today_branch_locked=True,
+            today_branch_locked=False,
         )
         self.assertEqual(
             result["train_status"],
-            "PROMOTED_TODAY_NEXT_OPEN",
+            "OPEN_FOR_INTEGRATION",
         )
-        self.assertEqual(result["active_integration_branch"], "next")
+        self.assertEqual(result["active_integration_branch"], "today")
 
     def test_locked_unexpected(self):
         result = self.classify(today_branch_locked=True)
@@ -313,7 +313,7 @@ class ClassificationTests(unittest.TestCase):
             staging_branch_active=True,
             today_branch_locked=True,
         )
-        self.assertEqual(result["active_integration_branch"], "next")
+        self.assertIsNone(result["active_integration_branch"])
 
 
 class BoardingTests(unittest.TestCase):
@@ -694,6 +694,7 @@ class RunPreflightLockTests(unittest.TestCase):
         ):
             return release_train_status.run_preflight(
                 "oahcom/AiMemoryBrainArchitecture",
+                lock_file="/nonexistent/release-train.lock",
                 status_file="/nonexistent/status.json",
                 now=None,
             )
@@ -943,6 +944,7 @@ class MainPreflightTests(unittest.TestCase):
             result = status.run_preflight(
                 "oahcom/AiMemoryBrainArchitecture",
                 pr_number=42,
+                lock_file="/nonexistent/release-train.lock",
                 status_file="/nonexistent/status.json",
             )
 
