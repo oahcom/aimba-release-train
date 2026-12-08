@@ -580,8 +580,8 @@ def wait_for_required_checks(
             sleep_fn(poll_interval_seconds)
             continue
         except ValueError as exc:
-            # Fail-closed without a traceback: the gate rejects, the train keeps its contract.
-            return False, [f"unreadable check-runs for {sha[:12]}: {exc}"]
+            # Abort: a payload we cannot read says nothing about the PRs, and False feeds eject.
+            raise RuntimeError(f"unreadable check-runs for {sha[:12]}: {exc}") from exc
         state, details = evaluate_checks(runs, required=required)
         last_details = details
         if state == "SUCCESS":

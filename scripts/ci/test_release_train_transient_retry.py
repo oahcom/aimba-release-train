@@ -331,23 +331,65 @@ class TestGitHubCLITransientRetry(unittest.TestCase):
         self.assertEqual(len(creates), 1)
         self.assertIn("--target", creates[0])
         self.assertEqual(creates[0][creates[0].index("--target") + 1], "deadbeef")
-        self.assertIn("--notes", creates[0])
+        self.assertEqual(creates[0][creates[0].index("--title") + 1], "Daily Release v2026.12.07")
+        self.assertEqual(creates[0][creates[0].index("--notes") + 1], "notes")
         sleep_mock.assert_not_called()
 
-    def test_wait_for_required_checks_reports_unreadable_check_runs(self) -> None:
+    def test_wait_for_required_checks_aborts_on_unreadable_check_runs(self) -> None:
         calls = []
 
         def fetch(sha):
             calls.append(sha)
             raise ValueError("Malformed check-runs payload for abc1234deadbe: boom")
 
-        ok, details = wait_for_required_checks(
-            fetch, "abc1234deadbe", sleep_fn=lambda _seconds: None, clock_fn=lambda: 1000.0,
-        )
-        self.assertFalse(ok)
+        with self.assertRaisesRegex(RuntimeError, "unreadable check-runs for abc1234deadb"):
+            wait_for_required_checks(
+                fetch, "abc1234deadbe", sleep_fn=lambda _seconds: None, clock_fn=lambda: 1000.0,
+            )
         self.assertEqual(calls, ["abc1234deadbe"])
-        self.assertIn("unreadable check-runs", details[0])
-        self.assertIn("boom", details[0])
+
+    def test_bisect_batch_propagates_unreadable_check_runs_instead_of_ejecting(self) -> None:
+        from scripts.ci.release_train_selection import bisect_batch
+
+        def test_subset(_items):
+            raise RuntimeError("unreadable check-runs for abc1234deadbe: boom")
+
+        with self.assertRaisesRegex(RuntimeError, "unreadable check-runs"):
+            bisect_batch([1, 2], test_subset)
+
+    def test_wait_for_required_checks_resets_timeout_budget_after_pending_read(self) -> None:
+        # A pending read also has to clear the budget; a success would end the loop.
+        script = iter(["timeout"] * 5 + ["pending"] + ["timeout"] * 5 + ["ok"])
+        pending_runs = [{
+            "id": 1, "name": "gate", "status": "in_progress", "conclusion": None, "app": {"id": 15368},
+        }]
+        ok_runs = [{
+            "id": 1, "name": "gate", "status": "completed", "conclusion": "success", "app": {"id": 15368},
+        }]
+
+        def fetch(_sha):
+            kind = next(script)
+            if kind == "timeout":
+                raise TimeoutError("slow")
+            return pending_runs if kind == "pending" else ok_runs
+
+        ok, details = wait_for_required_checks(
+            fetch, "abc1234deadbe", required=("gate",),
+            sleep_fn=lambda _seconds: None, clock_fn=lambda: 0.0,
+        )
+        self.assertTrue(ok, details)
+
+    def test_eject_pr_removes_ready_and_records_ejected(self) -> None:
+        gh = GitHubCLI("oahcom/AiMemoryBrainArchitecture", dry_run=False)
+        with mock.patch("scripts.ci.release_train.subprocess.run") as proc_mock, \
+             mock.patch.object(gh, "_run", return_value="") as run_mock:
+            gh.eject_pr(42, "checks failed")
+        joined = " ".join(str(part) for part in proc_mock.call_args.args[0])
+        self.assertIn("DELETE", joined)
+        self.assertIn("ready-for-release", joined)
+        label_call, comment_call = run_mock.call_args_list
+        self.assertEqual(json.loads(label_call.kwargs["input_text"]), {"labels": ["release-ejected"]})
+        self.assertIn("checks failed", json.loads(comment_call.kwargs["input_text"])["body"])
 
     def test_git_remote_retries_fetch_but_never_push(self) -> None:
         gh = GitHubCLI("oahcom/AiMemoryBrainArchitecture")

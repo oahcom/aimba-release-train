@@ -484,7 +484,8 @@ class ReleaseTrainTests(unittest.TestCase):
         self.assertEqual(len(creates), 1)
         self.assertEqual(creates[0][3], "v2026.12.04")
         self.assertNotIn("--target", creates[0])
-        self.assertIn("--notes", creates[0])
+        self.assertEqual(creates[0][creates[0].index("--title") + 1], "Daily Release v2026.12.04")
+        self.assertEqual(creates[0][creates[0].index("--notes") + 1], "notes")
 
     def test_create_github_release_uses_suffixed_tag_when_target_tag_is_taken(self) -> None:
         from unittest import mock
@@ -512,6 +513,37 @@ class ReleaseTrainTests(unittest.TestCase):
         creates = [c for c in calls if c[:3] == ["gh", "release", "create"]]
         self.assertEqual(len(creates), 1)
         self.assertEqual(creates[0][3], "v2026.12.04-r2")
+        self.assertEqual(creates[0][creates[0].index("--title") + 1], "Daily Release v2026.12.04-r2")
+
+    def test_create_github_release_target_branch_carries_suffixed_tag_and_title(self) -> None:
+        from unittest import mock
+        from scripts.ci.release_train import GitHubCLI
+
+        gh = GitHubCLI("oahcom/AiMemoryBrainArchitecture")
+        target = "b" * 40
+        calls = []
+
+        def fake_run(args, **kwargs):
+            calls.append(list(args))
+            if args[:2] == ["gh", "api"] and "git/ref/tags/" in args[2]:
+                if args[2].endswith("/v2026.12.04"):
+                    return json.dumps({"object": {"type": "commit", "sha": "a" * 40}})
+                raise RuntimeError("gh: Not Found (HTTP 404)")
+            if args[:3] == ["gh", "release", "create"]:
+                return "url"
+            raise AssertionError(f"Unexpected call: {args}")
+
+        with mock.patch.object(gh, "_run", side_effect=fake_run), \
+             mock.patch.object(gh, "_gh_exists", return_value=False):
+            tag = gh.create_github_release("v2026.12.04", target, "notes")
+
+        self.assertEqual(tag, "v2026.12.04-r2")
+        creates = [c for c in calls if c[:3] == ["gh", "release", "create"]]
+        self.assertEqual(len(creates), 1)
+        self.assertEqual(creates[0][3], "v2026.12.04-r2")
+        self.assertEqual(creates[0][creates[0].index("--target") + 1], target)
+        self.assertEqual(creates[0][creates[0].index("--title") + 1], "Daily Release v2026.12.04-r2")
+        self.assertEqual(creates[0][creates[0].index("--notes") + 1], "notes")
 
     def test_release_create_recovery_branch_never_retries(self) -> None:
         from unittest import mock
