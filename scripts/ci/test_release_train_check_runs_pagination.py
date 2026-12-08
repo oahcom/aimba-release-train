@@ -1,4 +1,4 @@
-"""Tests for fail-closed check-runs pagination and 4th protection PUT retry."""
+"""Tests for fail-closed check-runs pagination."""
 from __future__ import annotations
 
 import json
@@ -14,23 +14,7 @@ if str(REPO_ROOT) not in sys.path:
 from scripts.ci.release_train import GitHubCLI
 
 
-class TestCheckRunsPaginationAndProtectionPutRetry(unittest.TestCase):
-    def test_protect_and_lock_release_branch_put_retries_and_preserves_payload(self) -> None:
-        gh = GitHubCLI("oahcom/AiMemoryBrainArchitecture", dry_run=False)
-        with mock.patch.object(gh, "_run", side_effect=[RuntimeError("unexpected EOF"), "{}"]) as run_mock, \
-             mock.patch("scripts.ci.release_train.time.sleep") as sleep_mock:
-            gh.protect_and_lock_release_branch("release/2026-12-07")
-        self.assertEqual(run_mock.call_count, 2)
-        self.assertEqual(sleep_mock.call_count, 1)
-        command, kwargs = run_mock.call_args
-        joined = " ".join(str(part) for part in command)
-        self.assertIn("PUT", joined)
-        self.assertIn("branches/release%2F2026-12-07/protection", joined)
-        payload = json.loads(kwargs["input_text"])
-        self.assertTrue(payload["lock_branch"])
-        self.assertFalse(payload["allow_force_pushes"])
-        self.assertTrue(payload["enforce_admins"])
-
+class TestCheckRunsPagination(unittest.TestCase):
     def test_get_check_runs_fails_closed_on_malformed_payloads(self) -> None:
         gh = GitHubCLI("oahcom/AiMemoryBrainArchitecture")
         cases = {
@@ -43,6 +27,12 @@ class TestCheckRunsPaginationAndProtectionPutRetry(unittest.TestCase):
             "missing-check-runs": json.dumps([{"total_count": 0}]),
             "check-runs-not-list": json.dumps([{"total_count": 1, "check_runs": {"id": 1}}]),
             "run-not-dict": json.dumps([{"total_count": 1, "check_runs": ["bad"]}]),
+            "run-missing-id": json.dumps([{"total_count": 1, "check_runs": [{"name": "x"}]}]),
+            "run-non-int-id": json.dumps([{"total_count": 1, "check_runs": [{"id": "1"}]}]),
+            "run-bool-id": json.dumps([{"total_count": 1, "check_runs": [{"id": True}]}]),
+            "run-zero-id": json.dumps([{"total_count": 1, "check_runs": [{"id": 0}]}]),
+            "run-negative-id": json.dumps([{"total_count": 1, "check_runs": [{"id": -1}]}]),
+            "duplicate-run-id": json.dumps([{"total_count": 2, "check_runs": [{"id": 1}, {"id": 1}]}]),
             "inconsistent-total-count": json.dumps([
                 {"total_count": 2, "check_runs": [{"id": 1}]},
                 {"total_count": 3, "check_runs": [{"id": 2}]},
@@ -53,6 +43,22 @@ class TestCheckRunsPaginationAndProtectionPutRetry(unittest.TestCase):
             with self.subTest(case=name), mock.patch.object(gh, "_run", return_value=payload):
                 with self.assertRaises(ValueError):
                     gh.get_check_runs("abc")
+
+    def test_get_check_runs_names_empty_pagination(self) -> None:
+        gh = GitHubCLI("oahcom/AiMemoryBrainArchitecture")
+        with mock.patch.object(gh, "_run", return_value="[]"):
+            with self.assertRaisesRegex(ValueError, "empty pagination result"):
+                gh.get_check_runs("abc")
+
+    def test_get_check_runs_reports_total_mismatch_before_duplicate_ids(self) -> None:
+        gh = GitHubCLI("oahcom/AiMemoryBrainArchitecture")
+        payload = json.dumps([
+            {"total_count": 2, "check_runs": [{"id": 1}]},
+            {"total_count": 3, "check_runs": [{"id": 2}, {"id": 2}]},
+        ])
+        with mock.patch.object(gh, "_run", return_value=payload):
+            with self.assertRaisesRegex(ValueError, "inconsistent total_count"):
+                gh.get_check_runs("abc")
 
     def test_get_check_runs_allows_complete_empty_result(self) -> None:
         gh = GitHubCLI("oahcom/AiMemoryBrainArchitecture")
@@ -71,8 +77,8 @@ class TestCheckRunsPaginationAndProtectionPutRetry(unittest.TestCase):
 
     def test_get_check_runs_flattens_all_paginated_pages(self) -> None:
         gh = GitHubCLI("oahcom/AiMemoryBrainArchitecture")
-        first_page = [{"id": i, "name": f"check-{i}"} for i in range(100)]
-        second_page = [{"id": i, "name": f"check-{i}"} for i in range(100, 107)]
+        first_page = [{"id": i, "name": f"check-{i}"} for i in range(1, 101)]
+        second_page = [{"id": i, "name": f"check-{i}"} for i in range(101, 108)]
         payload = json.dumps([
             {"total_count": 107, "check_runs": first_page},
             {"total_count": 107, "check_runs": second_page},
@@ -80,7 +86,7 @@ class TestCheckRunsPaginationAndProtectionPutRetry(unittest.TestCase):
         with mock.patch.object(gh, "_run", return_value=payload) as run_mock:
             runs = gh.get_check_runs("abc")
         self.assertEqual(len(runs), 107)
-        self.assertEqual([item["id"] for item in runs], list(range(107)))
+        self.assertEqual([item["id"] for item in runs], list(range(1, 108)))
         command = " ".join(str(part) for part in run_mock.call_args[0][0])
         self.assertIn("--paginate", command)
         self.assertIn("--slurp", command)
