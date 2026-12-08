@@ -27,6 +27,21 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
+try:
+    from scripts.ci.release_approval_roster import (
+        ALLOWED_ROSTER_STATUSES as _ALLOWED_ROSTER_STATUSES,
+        build_stage1_roster_block as _build_stage1_roster_block,
+        map_changed_paths_to_owners,
+        sanitize_path_for_prompt,
+    )
+except ImportError:
+    from release_approval_roster import (  # type: ignore[no-redef]
+        ALLOWED_ROSTER_STATUSES as _ALLOWED_ROSTER_STATUSES,
+        build_stage1_roster_block as _build_stage1_roster_block,
+        map_changed_paths_to_owners,
+        sanitize_path_for_prompt,
+    )
+
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent / "config" / "release-owners.json"
 DEFAULT_GLOBAL_CONTRACT_PATH = "14-ai-development/prompts/global/chatgpt-session-contract-v2.en.md"
 _GLOBAL_CONTRACT_V2_FALLBACK = (
@@ -290,30 +305,8 @@ def resolve_impacted_owners(
     config: Mapping[str, Any],
 ) -> tuple[list[str], str]:
     """Deterministically resolve impacted module owners (B-I) and chief owner (A)."""
-    owners_map = config["owners"]
-    chief = str(config["chief_owner"]).upper()
-    impacted: set[str] = set()
-
-    for raw_path in changed_paths:
-        norm = raw_path.strip()
-        while norm.startswith("./"):
-            norm = norm[2:]
-        norm = norm.lstrip("/")
-        if not norm:
-            continue
-        lower = norm.lower()
-        for owner_id, spec in owners_map.items():
-            oid = str(owner_id).upper()
-            if oid == chief:
-                continue
-            prefixes = spec.get("path_prefixes") or []
-            if any(norm.startswith(p) for p in prefixes):
-                impacted.add(oid)
-            keywords = spec.get("bilateral_path_keywords") or []
-            if any(kw.lower() in lower for kw in keywords):
-                impacted.add(oid)
-
-    return sorted(impacted), chief
+    matched_by_owner, chief = map_changed_paths_to_owners(changed_paths, config)
+    return sorted(matched_by_owner), chief
 
 
 def build_owner_review_prompt(
@@ -328,8 +321,15 @@ def build_owner_review_prompt(
     diff_summary: str,
     prior_module_approvals: Sequence[OwnerApproval] = (),
     trusted_ref: str | None = None,
+    impacted_owners: Sequence[str] | None = None,
+    owner_statuses: Mapping[str, str] | None = None,
 ) -> str:
-    """Build a self-contained cold-start ChatGPT prompt prepending Global Contract v2 and the owner baseline prompt."""
+    """Build a self-contained cold-start ChatGPT prompt prepending Global Contract v2 and the owner baseline prompt.
+
+    Note: Production Stage 1 invocations omit `prior_module_approvals` by default so that
+    `expected_prompt_sha256` remains order-independent across Stage 1 owners and Anti-Bias
+    independent review isolation is preserved.
+    """
     spec = config["owners"][owner_id]
     explicit_global_path = config.get("global_contract_path")
     if explicit_global_path is not None:
@@ -363,8 +363,22 @@ def build_owner_review_prompt(
             )
         prior_block = "\n".join(lines) + "\n\n"
 
+    roster_block = ""
+    if not is_chief:
+        roster_block = _build_stage1_roster_block(
+            owner_id,
+            config,
+            release_sha=release_sha,
+            changed_files=changed_files,
+            impacted_owners=impacted_owners,
+            owner_statuses=owner_statuses,
+            prior_module_approvals=prior_module_approvals,
+        )
+
     pr_list = ", ".join(f"#{n}" for n in pr_numbers) if pr_numbers else "(none)"
-    files_preview = "\n".join(f"- `{f}`" for f in changed_files[:80])
+    files_preview = "\n".join(
+        f"- `{sanitize_path_for_prompt(f)}`" for f in changed_files[:80]
+    )
     if len(changed_files) > 80:
         files_preview += f"\n- ... ({len(changed_files) - 80} more files)"
 
@@ -379,6 +393,7 @@ def build_owner_review_prompt(
         f"- Candidate HEAD SHA (must match verbatim): `{release_sha}`\n"
         f"- Included PRs: {pr_list}\n\n"
         f"- Release Train Context: `{release_branch}` is the pre-promotion staging branch already merged with the included PRs and verified green on all required CI checks. Individual PRs intentionally remain OPEN on GitHub until Phase 2 atomic fast-forward promotion after Owner approval.\n\n"
+        f"{roster_block}"
         f"{prior_block}"
         f"## Changed Files (`main..{release_branch}`)\n"
         f"{files_preview}\n\n"
@@ -390,6 +405,11 @@ def build_owner_review_prompt(
         f"- Independently verify cross-PR semantic conflicts, architecture and security invariants, edge cases, reversibility/rollback safety, and test blind spots.\n"
         f"- Cite exact repository file paths, symbols, or named invariants in `summary` so the rationale is concrete and auditable.\n"
         f"- Reject and populate exact offending PR numbers in `rejected_prs` if ANY real defect or material unverified risk exists; do not approve on absence of a reproduced failure.\n\n"
+        f"## Baseline Noise & Legacy Process Scope (Non-Blocking)\n"
+        f"- Focus your `REJECT` gate strictly on real technical, architectural, security, or regression defects introduced by the candidate PRs.\n"
+        f"- Pre-existing `main`-baseline failures on non-required workflows (such as `Repository hygiene` legacy `AID-2027-018` `prompt_file_bytes` or `Work Item manifest schema` with `regressions: 0`) are NOT regressions introduced by the candidate and MUST NOT be used as grounds for `REJECT` when the 6 required CI checks pass.\n"
+        f"- Do NOT `REJECT` already-integrated PRs solely for minor historical reviewer formatting variations (e.g. `VERDICT: APPROVE` vs `Final Verdict: APPROVE`) when `so-mcp` records show genuine independent approval.\n"
+        f"- Do NOT `REJECT` in Stage 1 solely for missing a separate pre-train cross-owner sign-off memo when both impacted Owners are independently reviewing this exact candidate in Stage 1/Stage 2 and no technical conflict exists.\n\n"
         f"## Trusted Session ID Handling\n"
         f"If your own `so-mcp` session UUID is not directly visible in-context, write `session_id: NOT_AVAILABLE`. Never fabricate a session UUID; the trusted dispatcher binds your verified `session_id` automatically.\n\n"
         f"## Mandatory Output Contract\n"

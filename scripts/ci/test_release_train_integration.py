@@ -490,7 +490,7 @@ class ReleaseTrainLockLifecycleTests(unittest.TestCase):
                 mock.patch.object(rt.GitHubCLI, "set_branch_lock", return_value=None),
                 mock.patch.object(rt.GitHubCLI, "reconcile_main_protection", return_value=None),
                 mock.patch.object(rt.GitHubCLI, "reconcile_integration_release_protection", side_effect=record_protection),
-                mock.patch.object(rt.GitHubCLI, "ensure_branch", return_value=None),
+                mock.patch.object(rt.GitHubCLI, "ensure_branch", return_value=None) as ensure_branch_mock,
             ):
                 result = rt.run_release_train(
                     "oahcom/AiMemoryBrainArchitecture",
@@ -503,7 +503,8 @@ class ReleaseTrainLockLifecycleTests(unittest.TestCase):
             self.assertFalse(result["promoted"])
             self.assertIn((today, True), protection_calls)
             self.assertNotIn((today, False), protection_calls)
-            self.assertIn((nxt, False), protection_calls)
+            self.assertNotIn((nxt, False), protection_calls)
+            ensure_branch_mock.assert_not_called()
 
     def test_watchdog_syncs_unlocked_branch_and_reports_divergence_without_force_push(self) -> None:
         now = datetime(2026, 12, 5, 12, tzinfo=timezone.utc)

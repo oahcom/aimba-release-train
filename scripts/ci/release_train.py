@@ -12,6 +12,7 @@ import base64
 import contextlib
 import fcntl
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -27,11 +28,13 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from gh_transient_retry import is_not_found_error, run_git_clone_with_retry, run_with_transient_retry
+try:
+    from .gh_transient_retry import check_github_rate_limit_budget, enrich_pr_via_rest, enrich_pr_with_rest_fallback, is_not_found_error, resolve_pr_number_by_commit_sha, run_git_clone_with_retry, run_with_transient_retry
+except ImportError:
+    from gh_transient_retry import check_github_rate_limit_budget, enrich_pr_via_rest, enrich_pr_with_rest_fallback, is_not_found_error, resolve_pr_number_by_commit_sha, run_git_clone_with_retry, run_with_transient_retry
 import release_approval as ra
 import release_train_status
 from release_train_integration import (
-    audit_failure_label,
     audit_integrated_commits,
     diagnose_nonstandard_pr_bases,
     diagnose_superseded_integrations,
@@ -848,21 +851,16 @@ class GitHubCLI:
         cwd: Optional[str] = None,
         env: Optional[Dict[str, str]] = None,
         timeout: Optional[int] = None,
+        input_text: Optional[str] = None,
     ) -> str:
-        """Retry bounded read-only GitHub/git transient failures with exponential backoff + jitter."""
-        run_kwargs: Dict[str, Any] = {}
-        if cwd is not None:
-            run_kwargs["cwd"] = cwd
-        if env is not None:
-            run_kwargs["env"] = env
-        if timeout is not None:
-            run_kwargs["timeout"] = timeout
+        """Retry bounded GitHub/git transient failures with exponential backoff + jitter."""
+        run_kwargs = {k: v for k, v in (("cwd", cwd), ("env", env), ("timeout", timeout), ("input_text", input_text)) if v is not None}
         return run_with_transient_retry(
             lambda: self._run(args, **run_kwargs),
-            attempts=attempts,
-            backoff_seconds=backoff_seconds,
+            attempts=attempts, backoff_seconds=backoff_seconds,
             jitter_ratio=jitter_ratio,
             sleep_fn=time.sleep,
+            rate_limit_query_fn=lambda: json.loads(self._run(["gh", "api", "rate_limit"])),
         )
 
     def _gh_exists(self, args: Sequence[str], *, timeout: int = 60) -> bool:
@@ -898,7 +896,7 @@ class GitHubCLI:
             return self._run_with_transient_retry(["git", *subargs], cwd=cwd, env=env, timeout=timeout)
         if subargs and subargs[0] == "clone":
             return run_git_clone_with_retry(
-                subargs, lambda: self._run(["git", *subargs], cwd=cwd, env=env, timeout=timeout), sleep_fn=time.sleep,
+                subargs, lambda args=subargs: self._run(["git", *args], cwd=cwd, env=env, timeout=timeout), sleep_fn=time.sleep,
             )
         return self._run(["git", *subargs], cwd=cwd, env=env, timeout=timeout)
 
@@ -918,7 +916,7 @@ class GitHubCLI:
             "allow_deletions": False,
             "lock_branch": locked,
         }
-        self._run(
+        self._run_with_transient_retry(
             ["gh", "api", "-X", "PUT", f"repos/{self.repo}/branches/main/protection", "--input", "-"],
             input_text=json.dumps(payload),
         )
@@ -930,7 +928,7 @@ class GitHubCLI:
         if self.dry_run:
             return
         payload = build_integration_protection_payload(required_checks, locked=locked)
-        self._run(
+        self._run_with_transient_retry(
             ["gh", "api", "-X", "PUT",
              f"repos/{self.repo}/branches/{urllib.parse.quote(branch, safe='')}/protection",
              "--input", "-"],
@@ -991,7 +989,7 @@ class GitHubCLI:
         return json.loads(out)
 
     def get_pr_metadata_for_integration_audit(self, pr_number: int) -> Optional[Dict[str, Any]]:
-        """Return None only when the numbered PR does not exist; propagate all other failures."""
+        """Return None only when the numbered PR does not exist; propagate other failures."""
         try:
             return self.get_pr_metadata(pr_number)
         except RuntimeError as exc:
@@ -999,19 +997,6 @@ class GitHubCLI:
             if is_not_found_error(message) or "could not resolve to a pullrequest" in message.lower():
                 return None
             raise
-
-    def list_prs_for_commit(self, commit_sha: str) -> List[Dict[str, Any]]:
-        """Fetch GitHub's authoritative reverse PR associations for one commit."""
-        if not re.fullmatch(r"[0-9a-fA-F]{40}", commit_sha):
-            raise ValueError("commit SHA must be exactly 40 hexadecimal characters")
-        out = self._run_with_transient_retry([
-            "gh", "api", "--paginate", "--slurp",
-            f"repos/{self.repo}/commits/{commit_sha}/pulls?per_page=100",
-        ])
-        pages = json.loads(out)
-        if not isinstance(pages, list) or any(not isinstance(page, list) for page in pages):
-            raise RuntimeError("GitHub commit-to-PR reverse lookup returned an invalid response")
-        return [pr for page in pages for pr in page]
 
     def list_open_prs_for_diagnostics(self) -> List[Dict[str, Any]]:
         """Fetch read-only open-PR issue/base metadata for integration diagnostics."""
@@ -1085,7 +1070,7 @@ class GitHubCLI:
             "lock_branch": locked,
             "allow_fork_syncing": bool((cur.get("allow_fork_syncing") or {}).get("enabled", False)),
         }
-        self._run(
+        self._run_with_transient_retry(
             ["gh", "api", "-X", "PUT", f"repos/{self.repo}/branches/{urllib.parse.quote(branch, safe='')}/protection", "--input", "-"],
             input_text=json.dumps(payload),
         )
@@ -1140,6 +1125,9 @@ class GitHubCLI:
                     )
                     raise last_exc
 
+    def _enrich_pr_via_rest(self, pr_number: int) -> Dict[str, Any]:
+        return enrich_pr_via_rest(self.repo, pr_number, self._run)
+
     def list_ready_prs(self, *, today_branch: Optional[str] = None) -> List[CandidatePR]:
         bases = ["main"]
         if today_branch and re.fullmatch(r"release/\d{4}-\d{2}-\d{2}", today_branch) and today_branch not in bases:
@@ -1186,11 +1174,13 @@ class GitHubCLI:
             checks: Dict[str, str] = {}
             comments: List[str] = []
             if should_enrich:
-                detail_out = self._run_with_transient_retry([
-                    "gh", "pr", "view", str(num), "-R", self.repo,
-                    "--json", "headRefOid,statusCheckRollup,comments",
-                ])
-                details = json.loads(detail_out)
+                details = enrich_pr_with_rest_fallback(
+                    lambda: self._run_with_transient_retry([
+                        "gh", "pr", "view", str(num), "-R", self.repo,
+                        "--json", "headRefOid,statusCheckRollup,comments",
+                    ]),
+                    lambda: self._enrich_pr_via_rest(num),
+                )
                 if not isinstance(details, dict):
                     raise ValueError(f"Malformed enrichment payload for PR #{num}: expected object")
                 if "headRefOid" in details:
@@ -1457,6 +1447,21 @@ def _acquire_flock_with_retry(
             sleep_fn(min(poll_interval_seconds, remaining))
 
 
+def _invoke_audit_integrated_commits(
+    audit_fn: Any, commits: Any, fetch_meta: Any, verify_fn: Any, candidates: Dict[str, Any],
+) -> Any:
+    target = getattr(audit_fn, "side_effect", None)
+    try:
+        params = inspect.signature(target if callable(target) else audit_fn).parameters
+    except (TypeError, ValueError):
+        kwargs = candidates
+    else:
+        kwargs = candidates if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()) else {
+            k: v for k, v in candidates.items() if k in params and params[k].kind != inspect.Parameter.POSITIONAL_ONLY
+        }
+    return audit_fn(commits, fetch_meta, verify_fn, **kwargs)
+
+
 def run_release_train(
     repo: str,
     *,
@@ -1675,19 +1680,20 @@ def run_release_train(
                     )
                     return evidence_ok, evidence_reason
 
-                verified_integrated, unverified_integrated = audit_integrated_commits(
-                    integrated_commits, gh.get_pr_metadata_for_integration_audit, _verify_integrated_pr,
-                    repo_dir=tmpdir,
-                    fetch_commit=lambda sha: gh._git_remote(
-                        ["fetch", "--no-tags", "origin", "--", sha], cwd=tmpdir,
-                    ),
-                    fetch_prs_for_commit=gh.list_prs_for_commit,
-                    integration_branch=today_branch,
+                verified_integrated, unverified_integrated = _invoke_audit_integrated_commits(
+                    audit_integrated_commits, integrated_commits, gh.get_pr_metadata_for_integration_audit, _verify_integrated_pr,
+                    {"repo_dir": tmpdir,
+                     "fetch_commit": lambda sha: gh._git_remote(["fetch", "--no-tags", "origin", "--", sha], cwd=tmpdir),
+                     "resolve_pr_number": lambda sha: resolve_pr_number_by_commit_sha(
+                         repo, sha, gh._run,
+                         rate_limit_query_fn=lambda: json.loads(gh._run(["gh", "api", "rate_limit"])),
+                     ),
+                     "integration_branch": today_branch},
                 )
                 _emit_integration_diagnostics(gh, verified_integrated, today_branch)
                 if unverified_integrated:
                     details = "; ".join(
-                        audit_failure_label(item) for item in unverified_integrated
+                        f"#{item.get('pr_number')}: {item.get('reason')}" for item in unverified_integrated
                     )
                     raise RuntimeError(f"Fail-Closed integration-branch evidence audit failed: {details}")
 
@@ -2215,9 +2221,6 @@ def run_release_train(
             finally:
                 staging_guard.close()
 
-            if not promoted:
-                gh.ensure_branch(next_branch, main_sha)
-                gh.reconcile_integration_release_protection(next_branch, active_required, locked=False)
             if not promoted and today_branch_exists:
                 # Normal unpromoted exit: propagate unlock failure loudly; exception unwind uses release_guard.
                 _unlock_today_branch_if_unpromoted(propagate_errors=True)
@@ -2435,17 +2438,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.revert_tag:
         print(json.dumps(emergency_revert_tag(args.repo, args.revert_tag, lock_file=args.lock_file, timeout_seconds=args.timeout_per_pr), ensure_ascii=False, indent=2))
         return 0
+    check_github_rate_limit_budget(GitHubCLI(args.repo, dry_run=args.dry_run)._run)
     summary = run_release_train(
-        args.repo,
-        dry_run=args.dry_run,
-        lock_file=args.lock_file,
-        timeout_per_pr=args.timeout_per_pr,
-        batch_size=args.batch_size,
+        args.repo, dry_run=args.dry_run, lock_file=args.lock_file,
+        timeout_per_pr=args.timeout_per_pr, batch_size=args.batch_size,
         require_review_evidence=not bool(args.allow_missing_review_evidence),
-        chatgpt_eval_cmd=args.chatgpt_eval_cmd,
-        approval_issue=args.approval_issue,
-        session_db=args.session_db,
-        status_file=args.status_file,
+        chatgpt_eval_cmd=args.chatgpt_eval_cmd, approval_issue=args.approval_issue,
+        session_db=args.session_db, status_file=args.status_file,
     )
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0

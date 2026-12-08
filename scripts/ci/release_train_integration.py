@@ -100,8 +100,6 @@ def _integration_contract_violation(
     meta: Any,
     commit_sha: str,
     integration_branch: str,
-    *,
-    allow_rebased_sha: bool = False,
 ) -> Optional[str]:
     """Return the first violated provenance condition, else ``None``.
 
@@ -112,10 +110,8 @@ def _integration_contract_violation(
       2. the PR base is the audited integration branch;
       3. the PR publishes a well-formed squash merge commit SHA (a
          rebase-merged PR carries none and therefore never matches);
-      4. that SHA is the integrated commit. Only the suffix path may admit a
-         rebased equivalent, and only when a local repository is available to
-         replay it by patch id; a REST association carries no rebase semantics,
-         so reverse lookup always requires the exact SHA.
+      4. the PR merge commit SHA exactly equals the integrated commit SHA.
+         No replay, patch-id, or operator-waiver fallback can relax this identity.
     """
     if not isinstance(meta, Mapping):
         return "PR metadata is unavailable"
@@ -135,7 +131,7 @@ def _integration_contract_violation(
     merge_sha = str(merge_obj.get("oid") or "") if isinstance(merge_obj, Mapping) else ""
     if _HEX40_RE.fullmatch(merge_sha) is None:
         return "PR metadata is missing or has an invalid squash merge commit SHA"
-    if merge_sha != commit_sha and not allow_rebased_sha:
+    if merge_sha != commit_sha:
         return "integrated commit SHA does not match the PR squash merge commit"
     return None
 
@@ -185,6 +181,7 @@ def audit_integrated_commits(
     repo_dir: str | None = None,
     fetch_commit: Callable[[str], Any] | None = None,
     fetch_prs_for_commit: Callable[[str], Any] | None = None,
+    resolve_pr_number: Callable[[str], Optional[int]] | None = None,
     integration_branch: str,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Fail-closed audit of one squash PR per integrated commit.
@@ -236,23 +233,50 @@ def audit_integrated_commits(
             else:
                 violation = _integration_contract_violation(
                     meta, commit_sha, integration_branch,
-                    allow_rebased_sha=bool(repo_dir),
                 )
             if violation is not None:
-                if fetch_prs_for_commit is None:
-                    record["reason"] = (
-                        "commit subject has no (#PR) reference"
-                        if number is None
-                        else violation
-                    )
-                    unverified.append(record)
-                    continue
                 suffix_number = number
-                number, meta, lookup_reason = _reverse_lookup_pr_meta(
-                    fetch_prs_for_commit(commit_sha), commit_sha,
-                    str(integration_branch or ""), fetch_pr_meta,
-                )
+                if resolve_pr_number is not None:
+                    record["pr_number"] = None
+                    resolved = resolve_pr_number(commit_sha)
+                    if resolved is None:
+                        number, meta, lookup_reason = None, None, (
+                            "no merged PR associated with commit SHA"
+                        )
+                    elif not _is_strict_int(resolved) or resolved <= 0:
+                        number, meta, lookup_reason = None, None, (
+                            f"invalid resolved PR number: {resolved!r}"
+                        )
+                    else:
+                        number = resolved
+                        meta = fetch_pr_meta(number)
+                        if not isinstance(meta, Mapping) or meta.get("number") != number:
+                            number, meta, lookup_reason = None, None, (
+                                "reverse-resolved PR metadata is unavailable or "
+                                "does not carry the associated PR number"
+                            )
+                        else:
+                            reverse_violation = _integration_contract_violation(
+                                meta, commit_sha, integration_branch,
+                            )
+                            if reverse_violation is not None:
+                                number, meta, lookup_reason = None, None, (
+                                    "reverse-resolved PR metadata rejected: "
+                                    + reverse_violation
+                                )
+                            else:
+                                lookup_reason = ""
+                elif fetch_prs_for_commit is not None:
+                    number, meta, lookup_reason = _reverse_lookup_pr_meta(
+                        fetch_prs_for_commit(commit_sha), commit_sha,
+                        str(integration_branch or ""), fetch_pr_meta,
+                    )
+                else:
+                    number, meta, lookup_reason = None, None, (
+                        "no authoritative commit-to-PR resolver is configured"
+                    )
                 if number is None:
+                    record["pr_number"] = None
                     record["reason"] = (
                         "commit subject has no (#PR) reference; "
                         f"reverse lookup: {lookup_reason}"
@@ -266,23 +290,6 @@ def audit_integrated_commits(
             merge_obj = meta.get("mergeCommit")
             merge_sha = str(merge_obj.get("oid") or "")
             record["pr_meta"] = meta
-
-            # A differing SHA is only reachable with a local repository: the
-            # contract keeps equality otherwise, so this is the rebase path.
-            if merge_sha != commit_sha:
-                from release_train_integration_evidence import (
-                    verify_replay_patch_id,
-                )
-                replay_ok, replay_reason = verify_replay_patch_id(
-                    commit_sha, merge_sha,
-                    str(meta.get("state") or "") if isinstance(meta, Mapping) else "",
-                    repo_dir=repo_dir, fetch_commit=fetch_commit,
-                )
-                if not replay_ok:
-                    record["reason"] = replay_reason
-                    unverified.append(record)
-                    continue
-                _append_verified_via(record, "replay_patch_id")
 
             verify_meta = dict(meta) if isinstance(meta, Mapping) else meta
             if isinstance(verify_meta, dict):
