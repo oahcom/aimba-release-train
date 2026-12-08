@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import os
 import pwd
+import re
 import sys
 import time
 import uuid
@@ -28,6 +29,7 @@ TARGET_USER = "so-mcp"
 PRINCIPAL_ID = "aimba-release-train"
 TENANT_ID = "aimba"
 DEFAULT_ACCOUNT = "auto"
+_FULL_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 MAX_PAGINATION_PAGES = 64
 DEFAULT_OUTCOME_UNKNOWN_RETRIES = 2
 MAX_OUTCOME_UNKNOWN_RETRIES = 5
@@ -57,10 +59,14 @@ def _verify_baseline_digest(env: dict[str, str]) -> int:
         print(f"chatgpt_eval_dispatch: Fail-Closed invalid baseline digest JSON: {exc}", file=sys.stderr)
         return 6
 
-    expected_sha = (env.get("AIMBA_EXPECTED_MAIN_SHA") or "").strip()
+    expected_sha = (env.get("AIMBA_EXPECTED_MAIN_SHA") or "").strip().lower()
     if expected_sha:
-        digest_sha = str(parsed_digest.get("head_sha") or "").strip()
-        if not digest_sha or not (digest_sha.startswith(expected_sha) or expected_sha.startswith(digest_sha)):
+        digest_sha = str(parsed_digest.get("head_sha") or "").strip().lower()
+        if (
+            not _FULL_SHA_RE.match(expected_sha)
+            or not _FULL_SHA_RE.match(digest_sha)
+            or digest_sha != expected_sha
+        ):
             print(
                 f"chatgpt_eval_dispatch: Fail-Closed baseline head_sha mismatch ({digest_sha[:12]} != {expected_sha[:12]})",
                 file=sys.stderr,
@@ -241,7 +247,7 @@ def _dispatch_with_retry(
     effective_retries = retries if can_retry_new_session else 0
 
     for attempt in range(effective_retries + 1):
-        selected_account = _resolve_account(env)
+        selected_account = _resolve_account(env) if attempt == 0 else DEFAULT_ACCOUNT
         acct = selected_account
         try:
             if attempt == 0 and fixed_cid:

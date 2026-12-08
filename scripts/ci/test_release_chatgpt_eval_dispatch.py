@@ -316,5 +316,64 @@ class TestPaginationAndBaselineDigest(unittest.TestCase):
             )
 
 
+    def test_explicit_override_retry_delegates_auto_on_outcome_unknown(self) -> None:
+        sleeps: list[float] = []
+        client = _FakeSoMcpClient(
+            job_outcomes=[
+                {"status": "succeeded", "result": {"conversation_id": "conv-1", "account": "acct-9"}},
+                {"status": "failed", "error": {"code": "OUTCOME_UNKNOWN", "message": "timeout"}},
+                {"status": "succeeded", "result": {"conversation_id": "conv-2", "account": "acct-5"}},
+                {"status": "succeeded", "result": {}},
+            ],
+            session_pages={
+                ("conv-2", None): {
+                    "messages": [{"role": "assistant", "message_id": "m2", "content": "APPROVED"}]
+                }
+            },
+        )
+        cid, acct, reply = disp._dispatch_with_retry(
+            client,
+            "review prompt",
+            env={"AIMBA_OWNER_ACCOUNT": "acct-9"},
+            create_timeout=60,
+            send_timeout=60,
+            max_retries=2,
+            backoff_seconds=2.0,
+            sleep_fn=sleeps.append,
+        )
+        self.assertEqual((cid, acct, reply), ("conv-2", "acct-5", "APPROVED"))
+        self.assertEqual(sleeps, [2.0])
+        creates = [item for item in client.enqueued if item["operation"] == "session.create"]
+        self.assertEqual([c["arguments"]["account"] for c in creates], ["acct-9", "auto"])
+
+    def test_baseline_digest_rejects_short_sha_prefixes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            digest = Path(tmp) / "baseline_digest.md"
+            short_valid = {
+                "head_sha": "a" * 12,
+                "required_contexts": ["pytest"],
+                "architecture_red_lines": ["fail-closed"],
+            }
+            digest.write_text(json.dumps(short_valid), encoding="utf-8")
+            self.assertEqual(
+                disp._verify_baseline_digest(
+                    {"AIMBA_BASELINE_DIGEST_PATH": str(digest), "AIMBA_EXPECTED_MAIN_SHA": "a" * 40}
+                ),
+                7,
+            )
+            full_valid = {
+                "head_sha": "a" * 40,
+                "required_contexts": ["pytest"],
+                "architecture_red_lines": ["fail-closed"],
+            }
+            digest.write_text(json.dumps(full_valid), encoding="utf-8")
+            self.assertEqual(
+                disp._verify_baseline_digest(
+                    {"AIMBA_BASELINE_DIGEST_PATH": str(digest), "AIMBA_EXPECTED_MAIN_SHA": "a" * 12}
+                ),
+                7,
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
