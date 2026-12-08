@@ -191,14 +191,23 @@ def _validate_checkpoint_for_watchdog(checkpoint: Dict[str, Any], repo: str) -> 
     tag_base = checkpoint.get("tag_base")
     if not isinstance(tag_base, str) or not re.fullmatch(r"v\d{4}\.\d{2}\.\d{2}", tag_base):
         raise RuntimeError("Invalid Phase 2 checkpoint tag_base; refusing watchdog reconciliation")
+    try:
+        tag_day = date.fromisoformat(tag_base[1:].replace(".", "-"))
+    except ValueError as exc:
+        raise RuntimeError("Invalid Phase 2 checkpoint tag_base date; refusing watchdog reconciliation") from exc
+    branch_days: Dict[str, date] = {}
     for key in ("today_branch", "next_branch"):
         val = checkpoint.get(key)
         if not isinstance(val, str) or not re.fullmatch(branch_re, val):
             raise RuntimeError(f"Invalid Phase 2 checkpoint {key}; refusing watchdog reconciliation")
         try:
-            date.fromisoformat(val.removeprefix("release/"))
+            branch_days[key] = date.fromisoformat(val.removeprefix("release/"))
         except ValueError as exc:
             raise RuntimeError(f"Invalid Phase 2 checkpoint {key} date; refusing watchdog reconciliation") from exc
+    if branch_days["next_branch"] != branch_days["today_branch"] + timedelta(days=1):
+        raise RuntimeError("Invalid Phase 2 checkpoint branch relationship; refusing watchdog reconciliation")
+    if tag_day != branch_days["today_branch"]:
+        raise RuntimeError("Invalid Phase 2 checkpoint tag_base relationship; refusing watchdog reconciliation")
     return str(checkpoint["today_branch"])
 
 

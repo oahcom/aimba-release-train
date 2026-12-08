@@ -99,6 +99,9 @@ class MidnightReleaseGuardTests(unittest.TestCase):
             "wrong-repo": {**base_cp, "repo": "oahcom/other-repo"},
             "invalid-calendar-date": {**base_cp, "today_branch": "release/2026-02-30"},
             "missing-tag-base": {k: v for k, v in base_cp.items() if k != "tag_base"},
+            "invalid-tag-base-date": {**base_cp, "tag_base": "v2026.02.30"},
+            "mismatched-tag-base": {**base_cp, "tag_base": "v2026.12.06"},
+            "mismatched-next-branch": {**base_cp, "next_branch": "release/2026-12-09"},
         }
         for name, payload in bad_cases.items():
             with self.subTest(case=name), tempfile.TemporaryDirectory() as td:
