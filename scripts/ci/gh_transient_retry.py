@@ -170,6 +170,10 @@ def _compute_backoff_delay(
 ) -> float:
     if base_seconds <= 0.0:
         return 0.0
+    if isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 0:
+        attempt = 0
+    elif attempt >= 64:
+        return cap_seconds
     try:
         base_delay = base_seconds * (2 ** attempt)
         jitter = base_delay * jitter_ratio * _safe_unit_rand(rand_fn) if jitter_ratio > 0 else 0.0
@@ -198,6 +202,8 @@ def _format_reset_utc(reset_epoch: int | None) -> str:
     try:
         return datetime.fromtimestamp(reset_epoch, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     except (OverflowError, OSError, ValueError):
+        if isinstance(reset_epoch, int) and reset_epoch.bit_length() > 64:
+            return "epoch:overflow"
         return f"epoch:{reset_epoch}"
 
 
@@ -286,8 +292,11 @@ def parse_rate_limit_info(
 
     remaining: int | None = None
     rem_match = _REMAINING_RE.search(message)
-    if rem_match:
-        remaining = int(rem_match.group(1))
+    if rem_match and len(rem_match.group(1)) <= 20:
+        try:
+            remaining = int(rem_match.group(1))
+        except ValueError:
+            remaining = None
         if remaining == 0 and not is_secondary:
             is_primary = True
 
@@ -318,11 +327,13 @@ def parse_rate_limit_info(
     if wait_seconds is None:
         reset_match = _RESET_EPOCH_RE.search(message)
         if reset_match:
-            reset_epoch = int(reset_match.group(1))
-            try:
-                wait_seconds = max(0.0, reset_epoch - now) + reset_buf
-            except OverflowError:
-                wait_seconds = float("inf")
+            raw_reset = reset_match.group(1)
+            if len(raw_reset) <= 20:
+                try:
+                    reset_epoch = int(raw_reset)
+                    wait_seconds = max(0.0, reset_epoch - now) + reset_buf
+                except (ValueError, OverflowError):
+                    reset_epoch = None
 
     return {
         "resource": resource,
@@ -380,12 +391,16 @@ def check_github_rate_limit_budget(
         and re-verifies once;
       - otherwise fails fast with `RateLimitExceededError` and logs an alert.
     """
-    min_core = DEFAULT_MIN_CORE_REMAINING if min_core_remaining is None else int(min_core_remaining)
-    if min_core_remaining is None:
-        min_core = _env_int("AIMBA_MIN_CORE_RATE_LIMIT", DEFAULT_MIN_CORE_REMAINING)
-    min_graphql = DEFAULT_MIN_GRAPHQL_REMAINING if min_graphql_remaining is None else int(min_graphql_remaining)
-    if min_graphql_remaining is None:
-        min_graphql = _env_int("AIMBA_MIN_GRAPHQL_RATE_LIMIT", DEFAULT_MIN_GRAPHQL_REMAINING)
+    min_core = (
+        _env_int("AIMBA_MIN_CORE_RATE_LIMIT", DEFAULT_MIN_CORE_REMAINING)
+        if min_core_remaining is None
+        else int(_finite_non_negative(min_core_remaining, float(DEFAULT_MIN_CORE_REMAINING)))
+    )
+    min_graphql = (
+        _env_int("AIMBA_MIN_GRAPHQL_RATE_LIMIT", DEFAULT_MIN_GRAPHQL_REMAINING)
+        if min_graphql_remaining is None
+        else int(_finite_non_negative(min_graphql_remaining, float(DEFAULT_MIN_GRAPHQL_REMAINING)))
+    )
     max_wait = (
         _env_float("AIMBA_MAX_RATE_LIMIT_WAIT_SECONDS", DEFAULT_MAX_RATE_LIMIT_WAIT_SECONDS)
         if max_wait_seconds is None
@@ -509,8 +524,8 @@ def run_with_transient_retry(
     log_fn: Callable[[str], None] | None = None,
 ) -> T:
     """Execute operation with separated transient-network and reset-aware rate-limit handling."""
-    if attempts < 1:
-        raise ValueError("attempts must be >= 1")
+    if isinstance(attempts, bool) or not isinstance(attempts, int) or attempts < 1 or attempts > 100:
+        raise ValueError("attempts must be an int in [1, 100]")
     backoff = _finite_non_negative(backoff_seconds, DEFAULT_TRANSIENT_BACKOFF_SECONDS)
     jitter_r = _finite_non_negative(jitter_ratio, DEFAULT_TRANSIENT_JITTER_RATIO)
     reset_buf = _finite_non_negative(reset_buffer_seconds, DEFAULT_RATE_LIMIT_RESET_BUFFER_SECONDS)
