@@ -32,6 +32,9 @@ AST_GATE_FILES = SPLIT_FILES + (
     "release_train_status.py",
     "release_train_boarding.py",
     "release_train_check_runs.py",
+    "gh_transient_retry.py",
+    "gh_rate_limit.py",
+    "gh_rest_helpers.py",
 )
 
 
