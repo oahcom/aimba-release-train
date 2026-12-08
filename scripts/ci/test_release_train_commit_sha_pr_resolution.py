@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import json
+import ast
 import sys
 import unittest
 from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from scripts.ci.gh_transient_retry import resolve_pr_number_by_commit_sha
+from scripts.ci.gh_transient_retry import (
+    clear_commit_pr_cache,
+    get_commit_pr_cache_stats,
+    resolve_pr_number_by_commit_sha,
+)
 from scripts.ci import release_train as rt
 from scripts.ci.release_train_integration import audit_integrated_commits
 
@@ -19,6 +24,12 @@ REPO = "oahcom/AiMemoryBrainArchitecture"
 
 
 class TestResolvePrNumberByCommitSha(unittest.TestCase):
+    def setUp(self) -> None:
+        clear_commit_pr_cache()
+
+    def tearDown(self) -> None:
+        clear_commit_pr_cache()
+
     def test_resolves_unique_merged_pr_among_open_prs_with_slurp_pages(self) -> None:
         calls: list[list[str]] = []
         open_prs = [
@@ -81,9 +92,11 @@ class TestResolvePrNumberByCommitSha(unittest.TestCase):
         self.assertIsNone(
             resolve_pr_number_by_commit_sha(REPO, SHA_2949, lambda _cmd: json.dumps(payload))
         )
+        clear_commit_pr_cache()
         self.assertIsNone(
             resolve_pr_number_by_commit_sha(REPO, SHA_2949, lambda _cmd: "[]")
         )
+        clear_commit_pr_cache()
         self.assertIsNone(
             resolve_pr_number_by_commit_sha(REPO, SHA_2949, lambda _cmd: "[[]]")
         )
@@ -162,7 +175,7 @@ class TestResolvePrNumberByCommitSha(unittest.TestCase):
         )
         self.assertEqual(resolved, 2949)
         self.assertEqual(attempts, 3)
-        self.assertEqual(sleeps, [0.5, 1.0])
+        self.assertEqual(sleeps, [0.5, 30.0])
 
     def test_non_transient_api_error_fails_immediately_without_retry(self) -> None:
         calls = 0
@@ -179,6 +192,58 @@ class TestResolvePrNumberByCommitSha(unittest.TestCase):
             )
         self.assertEqual(calls, 1)
         self.assertEqual(sleeps, [])
+
+    def test_cache_hits_on_int_and_case_insensitive_sha_and_clear_isolates(self) -> None:
+        calls = 0
+
+        def fake_run(_cmd: list[str]) -> str:
+            nonlocal calls
+            calls += 1
+            return json.dumps([[{
+                "number": 2949,
+                "merged_at": "2026-12-07T07:53:21Z",
+                "merge_commit_sha": SHA_2949,
+            }]])
+
+        self.assertEqual(resolve_pr_number_by_commit_sha(REPO, SHA_2949, fake_run), 2949)
+        self.assertEqual(resolve_pr_number_by_commit_sha(REPO, SHA_2949.upper(), fake_run), 2949)
+        self.assertEqual(calls, 1)
+        self.assertEqual(get_commit_pr_cache_stats(), {"hits": 1, "misses": 1, "size": 1})
+
+        clear_commit_pr_cache()
+        self.assertEqual(get_commit_pr_cache_stats(), {"hits": 0, "misses": 0, "size": 0})
+        self.assertEqual(resolve_pr_number_by_commit_sha(REPO, SHA_2949, fake_run), 2949)
+        self.assertEqual(calls, 2)
+
+    def test_cache_hits_on_valid_none_and_never_caches_errors(self) -> None:
+        none_calls = 0
+
+        def empty_run(_cmd: list[str]) -> str:
+            nonlocal none_calls
+            none_calls += 1
+            return "[[]]"
+
+        self.assertIsNone(resolve_pr_number_by_commit_sha(REPO, SHA_OTHER, empty_run))
+        self.assertIsNone(resolve_pr_number_by_commit_sha(REPO, SHA_OTHER, empty_run))
+        self.assertEqual(none_calls, 1)
+
+        err_calls = 0
+
+        def flaky_then_ok(_cmd: list[str]) -> str:
+            nonlocal err_calls
+            err_calls += 1
+            if err_calls == 1:
+                raise RuntimeError("HTTP 403: API rate limit exceeded")
+            return json.dumps([[{
+                "number": 2949,
+                "merged_at": "2026-12-07T07:53:21Z",
+                "merge_commit_sha": SHA_2949,
+            }]])
+
+        with self.assertRaises(RuntimeError):
+            resolve_pr_number_by_commit_sha(REPO, SHA_2949, flaky_then_ok, sleep_fn=lambda _s: None)
+        self.assertEqual(resolve_pr_number_by_commit_sha(REPO, SHA_2949, flaky_then_ok), 2949)
+        self.assertEqual(err_calls, 2)
 
 
 class TestAuditIntegratedCommitsWithShaResolver(unittest.TestCase):
@@ -426,6 +491,68 @@ class TestReleaseTrainAuditSignatureAdapter(unittest.TestCase):
                 rt._invoke_audit_integrated_commits(
                     broken_audit, [], lambda _pr: {}, lambda _meta: (True, "ok"), candidates,
                 )
+
+    def test_cache_normalizes_repo_case_and_sha_case(self) -> None:
+        clear_commit_pr_cache()
+        calls = 0
+        pr = {"number": 2949, "merged_at": "2026-12-07T07:53:21Z", "merge_commit_sha": SHA_2949}
+
+        def fake_run(_cmd: list[str]) -> str:
+            nonlocal calls
+            calls += 1
+            return json.dumps([[pr]])
+
+        first = resolve_pr_number_by_commit_sha("OahCom/AiMemoryBrainArchitecture", SHA_2949, fake_run)
+        second = resolve_pr_number_by_commit_sha("oahcom/aimemorybrainarchitecture", SHA_2949.upper(), fake_run)
+        self.assertEqual(first, 2949)
+        self.assertEqual(second, 2949)
+        self.assertEqual(calls, 1)
+        self.assertEqual(get_commit_pr_cache_stats(), {"hits": 1, "misses": 1, "size": 1})
+
+    def test_resolve_pr_number_uses_rate_limit_query_fn_and_release_train_wires_it(self) -> None:
+        clear_commit_pr_cache()
+        sleeps: list[float] = []
+        calls = 0
+        pr = {"number": 2949, "merged_at": "2026-12-07T07:53:21Z", "merge_commit_sha": SHA_2949}
+
+        def fake_run(_cmd: list[str]) -> str:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise RuntimeError("HTTP 403: API rate limit already exceeded")
+            return json.dumps([[pr]])
+
+        resolved = resolve_pr_number_by_commit_sha(
+            REPO,
+            SHA_2949,
+            fake_run,
+            attempts=2,
+            sleep_fn=sleeps.append,
+            clock_fn=lambda: 1000.0,
+            max_rate_limit_wait_seconds=60.0,
+            rate_limit_query_fn=lambda: {
+                "resources": {
+                    "core": {"limit": 5000, "remaining": 0, "reset": 1020},
+                    "graphql": {"limit": 5000, "remaining": 4000, "reset": 2000},
+                }
+            },
+        )
+        self.assertEqual(resolved, 2949)
+        self.assertEqual(calls, 2)
+        self.assertEqual(sleeps, [22.0])
+
+        tree = ast.parse(Path(rt.__file__).read_text(encoding="utf-8"))
+        resolve_calls = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "resolve_pr_number_by_commit_sha"
+        ]
+        self.assertGreaterEqual(len(resolve_calls), 1)
+        self.assertTrue(
+            all(any(kw.arg == "rate_limit_query_fn" for kw in call.keywords) for call in resolve_calls),
+            "release_train.py must pass rate_limit_query_fn to resolve_pr_number_by_commit_sha",
+        )
 
 
 if __name__ == "__main__":
