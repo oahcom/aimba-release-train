@@ -457,7 +457,17 @@ class ReleaseTrainSplitCompatTest(unittest.TestCase):
             self.assertIs(seen_cbs["clear"], c_sentinel)
 
 
-    def test_stage1_to_stage3_modules_satisfy_line_cc_and_depth_gate(self) -> None:
+    def test_all_production_modules_satisfy_line_cc_and_depth_gate(self) -> None:
+        actual_prod = {
+            p.name
+            for p in CI_DIR.glob("*.py")
+            if not p.name.startswith("test_") and p.name != "__init__.py"
+        }
+        self.assertEqual(
+            set(AST_GATE_FILES),
+            actual_prod,
+            "AST_GATE_FILES must cover 100% of non-test production modules in scripts/ci/",
+        )
         def _walk_own_body(node: ast.AST):
             stack = list(ast.iter_child_nodes(node))
             while stack:
@@ -500,6 +510,22 @@ class ReleaseTrainSplitCompatTest(unittest.TestCase):
                     if cc > 20 or dp > 3:
                         violations.append(f"{name}:{node.name} CC={cc} depth={dp}")
         self.assertEqual(violations, [], f"AST complexity gate violations: {violations}")
+
+    def test_all_production_modules_cold_package_import(self) -> None:
+        repo_root = str(CI_DIR.parent.parent)
+        failures: list[str] = []
+        for name in AST_GATE_FILES:
+            mod_name = f"scripts.ci.{Path(name).stem}"
+            proc = subprocess.run(
+                [sys.executable, "-c", f"import {mod_name}"],
+                cwd=repo_root,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode != 0:
+                failures.append(f"{mod_name}: rc={proc.returncode} {proc.stderr.strip()}")
+        self.assertEqual(failures, [], f"Cold package import failures: {failures}")
 
 
 if __name__ == "__main__":

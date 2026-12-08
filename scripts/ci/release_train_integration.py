@@ -173,11 +173,18 @@ def _reverse_lookup_pr_meta(
     return matches[0], meta, ""
 
 
-from release_train_integration_diagnostics import (
-    _is_valid_release_branch_date,
-    diagnose_nonstandard_pr_bases,
-    diagnose_superseded_integrations,
-)
+try:
+    from scripts.ci.release_train_integration_diagnostics import (
+        _is_valid_release_branch_date,
+        diagnose_nonstandard_pr_bases,
+        diagnose_superseded_integrations,
+    )
+except ImportError:
+    from release_train_integration_diagnostics import (  # type: ignore[no-redef]
+        _is_valid_release_branch_date,
+        diagnose_nonstandard_pr_bases,
+        diagnose_superseded_integrations,
+    )
 
 
 def _resolve_via_commit_resolver(
