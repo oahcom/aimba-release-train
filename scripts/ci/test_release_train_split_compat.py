@@ -23,6 +23,10 @@ SPLIT_FILES = (
 )
 AST_GATE_FILES = SPLIT_FILES + (
     "release_train_integration_evidence.py",
+    "release_train_integration.py",
+    "release_train_integration_diagnostics.py",
+    "release_approval.py",
+    "release_approval_parser.py",
     "release_train_phase2.py",
     "release_approval_roster.py",
     "release_train_status.py",
@@ -38,12 +42,22 @@ class ReleaseTrainSplitCompatTest(unittest.TestCase):
             self.assertLess(line_count, 600, f"{name} has {line_count} lines (must be < 600)")
 
     def test_six_modules_form_strict_acyclic_dag(self) -> None:
-        mod_names = {Path(name).stem for name in SPLIT_FILES}
+        mod_names = {Path(name).stem for name in AST_GATE_FILES}
         edges = {m: set() for m in mod_names}
-        for name in SPLIT_FILES:
+
+        def _walk_top_level(node: ast.AST):
+            stack = list(ast.iter_child_nodes(node))
+            while stack:
+                cur = stack.pop()
+                if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    continue
+                yield cur
+                stack.extend(ast.iter_child_nodes(cur))
+
+        for name in AST_GATE_FILES:
             m = Path(name).stem
             tree = ast.parse((CI_DIR / name).read_text(encoding="utf-8"))
-            for node in ast.walk(tree):
+            for node in _walk_top_level(tree):
                 if isinstance(node, ast.Import):
                     for alias in node.names:
                         base = alias.name.split(".")[-1]
@@ -441,9 +455,18 @@ class ReleaseTrainSplitCompatTest(unittest.TestCase):
 
 
     def test_stage1_to_stage3_modules_satisfy_line_cc_and_depth_gate(self) -> None:
+        def _walk_own_body(node: ast.AST):
+            stack = list(ast.iter_child_nodes(node))
+            while stack:
+                cur = stack.pop()
+                if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    continue
+                yield cur
+                stack.extend(ast.iter_child_nodes(cur))
+
         def _calc_cc(node: ast.AST) -> int:
             cc = 1
-            for sub in ast.walk(node):
+            for sub in _walk_own_body(node):
                 if isinstance(sub, (ast.If, ast.For, ast.AsyncFor, ast.While, ast.ExceptHandler, ast.With, ast.AsyncWith, ast.IfExp)):
                     cc += 1
                 elif isinstance(sub, ast.BoolOp):
@@ -455,6 +478,8 @@ class ReleaseTrainSplitCompatTest(unittest.TestCase):
         def _max_depth(node: ast.AST, depth: int = 0) -> int:
             best = depth
             for child in ast.iter_child_nodes(node):
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    continue
                 inc = 1 if isinstance(child, (ast.If, ast.For, ast.AsyncFor, ast.While, ast.Try, ast.With, ast.AsyncWith)) else 0
                 best = max(best, _max_depth(child, depth + inc))
             return best

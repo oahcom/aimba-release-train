@@ -173,6 +173,118 @@ def _reverse_lookup_pr_meta(
     return matches[0], meta, ""
 
 
+from release_train_integration_diagnostics import (
+    _is_valid_release_branch_date,
+    diagnose_nonstandard_pr_bases,
+    diagnose_superseded_integrations,
+)
+
+
+def _resolve_via_commit_resolver(
+    commit_sha: str,
+    integration_branch: str,
+    fetch_pr_meta: Callable[[int], Any],
+    resolve_pr_number: Callable[[str], Optional[int]],
+) -> Tuple[Optional[int], Any, str]:
+    resolved = resolve_pr_number(commit_sha)
+    if resolved is None:
+        return None, None, "no merged PR associated with commit SHA"
+    if not _is_strict_int(resolved) or resolved <= 0:
+        return None, None, f"invalid resolved PR number: {resolved!r}"
+    meta = fetch_pr_meta(resolved)
+    if not isinstance(meta, Mapping) or meta.get("number") != resolved:
+        return None, None, "reverse-resolved PR metadata is unavailable or does not carry the associated PR number"
+    reverse_violation = _integration_contract_violation(meta, commit_sha, integration_branch)
+    if reverse_violation is not None:
+        return None, None, "reverse-resolved PR metadata rejected: " + reverse_violation
+    return resolved, meta, ""
+
+
+def _resolve_commit_pr_meta(
+    record: Dict[str, Any],
+    number: Optional[int],
+    commit_sha: str,
+    integration_branch: str,
+    fetch_pr_meta: Callable[[int], Any],
+    resolve_pr_number: Callable[[str], Optional[int]] | None,
+    fetch_prs_for_commit: Callable[[str], Any] | None,
+) -> Tuple[Optional[int], Any, str]:
+    meta = fetch_pr_meta(number) if number is not None else None
+    if number is not None and isinstance(meta, Mapping) and meta.get("number") != number:
+        violation: Optional[str] = f"PR metadata returned for #{meta.get('number')} does not match requested #{number}"
+    else:
+        violation = _integration_contract_violation(meta, commit_sha, integration_branch)
+    if violation is None:
+        return number, meta, ""
+
+    if resolve_pr_number is not None:
+        record["pr_number"] = None
+        res_num, res_meta, lookup_reason = _resolve_via_commit_resolver(
+            commit_sha, integration_branch, fetch_pr_meta, resolve_pr_number
+        )
+    elif fetch_prs_for_commit is not None:
+        res_num, res_meta, lookup_reason = _reverse_lookup_pr_meta(
+            fetch_prs_for_commit(commit_sha), commit_sha, str(integration_branch or ""), fetch_pr_meta
+        )
+    else:
+        res_num, res_meta, lookup_reason = None, None, "no authoritative commit-to-PR resolver is configured"
+
+    if res_num is None:
+        prefix = "commit subject has no (#PR) reference" if number is None else violation
+        return None, None, f"{prefix}; reverse lookup: {lookup_reason}"
+    return res_num, res_meta, ""
+
+
+def _audit_single_commit(
+    commit: Any,
+    fetch_pr_meta: Callable[[int], Any],
+    verify_evidence: Callable[[Any], Any],
+    *,
+    integration_branch: str,
+    resolve_pr_number: Callable[[str], Optional[int]] | None,
+    fetch_prs_for_commit: Callable[[str], Any] | None,
+) -> Tuple[bool, Dict[str, Any]]:
+    numbers = extract_pr_numbers_from_commits([_commit_subject(commit)])
+    number = numbers[0] if numbers else None
+    record: Dict[str, Any] = {"commit": commit, "pr_number": number}
+    try:
+        commit_sha = str(commit.get("sha") or "") if isinstance(commit, Mapping) else ""
+        if _HEX40_RE.fullmatch(commit_sha) is None:
+            record["reason"] = "integrated commit SHA is missing or invalid"
+            return False, record
+
+        res_num, meta, fail_reason = _resolve_commit_pr_meta(
+            record, number, commit_sha, integration_branch, fetch_pr_meta, resolve_pr_number, fetch_prs_for_commit
+        )
+        if res_num is None:
+            record["pr_number"] = None
+            record["reason"] = fail_reason
+            return False, record
+
+        record["pr_number"] = res_num
+        _ = str(meta.get("mergeCommit").get("oid") or "")
+        record["pr_meta"] = meta
+
+        verify_meta = dict(meta) if isinstance(meta, Mapping) else meta
+        if isinstance(verify_meta, dict):
+            verify_meta["_integration_commit_sha"] = commit_sha
+        outcome = verify_evidence(verify_meta)
+        if isinstance(outcome, tuple):
+            ok = bool(outcome[0]) if outcome else False
+            reason = str(outcome[1]) if len(outcome) > 1 else "evidence rejected"
+        else:
+            ok, reason = False, "evidence verifier returned no decision tuple"
+        if ok:
+            if "verified_via=rebase_tree_equivalence" in reason:
+                _append_verified_via(record, "rebase_tree_equivalence")
+            return True, record
+        record["reason"] = reason
+        return False, record
+    except Exception as exc:
+        record["reason"] = f"audit error: {exc}"
+        return False, record
+
+
 def audit_integrated_commits(
     commits: Sequence[Any],
     fetch_pr_meta: Callable[[int], Any],
@@ -184,397 +296,18 @@ def audit_integrated_commits(
     resolve_pr_number: Callable[[str], Optional[int]] | None = None,
     integration_branch: str,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """Fail-closed audit of one squash PR per integrated commit.
-
-    The PR number is extracted only from the terminal GitHub squash-merge
-    suffix when it resolves to a merged PR for this commit. Otherwise, an
-    optional commit-to-PR reverse lookup must identify exactly one merged PR
-    on the audited integration branch. Both paths run the identical
-    four-condition provenance contract before review evidence is consulted.
-    """
+    """Fail-closed audit of one squash PR per integrated commit."""
     verified: List[Dict[str, Any]] = []
     unverified: List[Dict[str, Any]] = []
-
     for commit in commits:
-        subject = _commit_subject(commit)
-        numbers = extract_pr_numbers_from_commits([subject])
-
-        # One squash commit represents one PR. A terminal (#N) is only a
-        # candidate; if it is an Issue or otherwise does not bind to this
-        # merge commit, use GitHub's authoritative reverse association.
-        number = numbers[0] if numbers else None
-        record: Dict[str, Any] = {
-            "commit": commit,
-            "pr_number": number,
-        }
-
-        try:
-            commit_sha = (
-                str(commit.get("sha") or "")
-                if isinstance(commit, Mapping)
-                else ""
-            )
-
-            if _HEX40_RE.fullmatch(commit_sha) is None:
-                record["reason"] = "integrated commit SHA is missing or invalid"
-                unverified.append(record)
-                continue
-
-            meta = fetch_pr_meta(number) if number is not None else None
-            if (
-                number is not None
-                and isinstance(meta, Mapping)
-                and meta.get("number") != number
-            ):
-                violation = (
-                    f"PR metadata returned for #{meta.get('number')} "
-                    f"does not match requested #{number}"
-                )
-            else:
-                violation = _integration_contract_violation(
-                    meta, commit_sha, integration_branch,
-                )
-            if violation is not None:
-                suffix_number = number
-                if resolve_pr_number is not None:
-                    record["pr_number"] = None
-                    resolved = resolve_pr_number(commit_sha)
-                    if resolved is None:
-                        number, meta, lookup_reason = None, None, (
-                            "no merged PR associated with commit SHA"
-                        )
-                    elif not _is_strict_int(resolved) or resolved <= 0:
-                        number, meta, lookup_reason = None, None, (
-                            f"invalid resolved PR number: {resolved!r}"
-                        )
-                    else:
-                        number = resolved
-                        meta = fetch_pr_meta(number)
-                        if not isinstance(meta, Mapping) or meta.get("number") != number:
-                            number, meta, lookup_reason = None, None, (
-                                "reverse-resolved PR metadata is unavailable or "
-                                "does not carry the associated PR number"
-                            )
-                        else:
-                            reverse_violation = _integration_contract_violation(
-                                meta, commit_sha, integration_branch,
-                            )
-                            if reverse_violation is not None:
-                                number, meta, lookup_reason = None, None, (
-                                    "reverse-resolved PR metadata rejected: "
-                                    + reverse_violation
-                                )
-                            else:
-                                lookup_reason = ""
-                elif fetch_prs_for_commit is not None:
-                    number, meta, lookup_reason = _reverse_lookup_pr_meta(
-                        fetch_prs_for_commit(commit_sha), commit_sha,
-                        str(integration_branch or ""), fetch_pr_meta,
-                    )
-                else:
-                    number, meta, lookup_reason = None, None, (
-                        "no authoritative commit-to-PR resolver is configured"
-                    )
-                if number is None:
-                    record["pr_number"] = None
-                    record["reason"] = (
-                        "commit subject has no (#PR) reference; "
-                        f"reverse lookup: {lookup_reason}"
-                        if suffix_number is None
-                        else f"{violation}; reverse lookup: {lookup_reason}"
-                    )
-                    unverified.append(record)
-                    continue
-                record["pr_number"] = number
-
-            merge_obj = meta.get("mergeCommit")
-            merge_sha = str(merge_obj.get("oid") or "")
-            record["pr_meta"] = meta
-
-            verify_meta = dict(meta) if isinstance(meta, Mapping) else meta
-            if isinstance(verify_meta, dict):
-                verify_meta["_integration_commit_sha"] = commit_sha
-            outcome = verify_evidence(verify_meta)
-
-            if isinstance(outcome, tuple):
-                ok = bool(outcome[0]) if outcome else False
-                reason = (
-                    str(outcome[1])
-                    if len(outcome) > 1
-                    else "evidence rejected"
-                )
-            else:
-                ok = False
-                reason = "evidence verifier returned no decision tuple"
-
-            if ok:
-                if "verified_via=rebase_tree_equivalence" in reason:
-                    _append_verified_via(record, "rebase_tree_equivalence")
-                verified.append(record)
-            else:
-                record["reason"] = reason
-                unverified.append(record)
-
-        except Exception as exc:
-            # Any metadata, identity, or evidence error remains fail-closed.
-            record["reason"] = f"audit error: {exc}"
-            unverified.append(record)
-
+        ok, record = _audit_single_commit(
+            commit, fetch_pr_meta, verify_evidence,
+            integration_branch=integration_branch,
+            resolve_pr_number=resolve_pr_number,
+            fetch_prs_for_commit=fetch_prs_for_commit,
+        )
+        (verified if ok else unverified).append(record)
     return verified, unverified
-
-
-
-def diagnose_superseded_integrations(
-    open_prs: Sequence[Mapping[str, Any]],
-    integrated_commits: Sequence[Mapping[str, Any]],
-) -> Dict[str, Any]:
-    """Diagnose open PRs superseded by integrated Issues or overlapping files.
-
-    changed_files is optional for backward compatibility. When supplied, it
-    must be a sequence of repository-relative file paths; paths are normalized
-    before intersection. The function performs no I/O.
-    """
-    report: Dict[str, Any] = {
-        "status": "complete",
-        "matches": [],
-        "invalid_open_prs": [],
-        "invalid_integrated_commits": [],
-    }
-
-    def valid_sequence(value: Any) -> bool:
-        return isinstance(value, Sequence) and not isinstance(
-            value, (str, bytes, bytearray)
-        )
-
-    def valid_issue_numbers(value: Any) -> bool:
-        return valid_sequence(value) and all(
-            _is_strict_int(number) and number > 0 for number in value
-        )
-
-    def normalize_changed_files(value: Any) -> Tuple[Optional[List[str]], str]:
-        if not valid_sequence(value):
-            return None, "changed_files must be a sequence"
-        normalized: List[str] = []
-        for raw_path in value:
-            if not isinstance(raw_path, str) or not raw_path.strip():
-                return None, "changed_files must contain non-empty paths"
-            path = posixpath.normpath(raw_path.strip().replace("\\", "/"))
-            if path in ("", ".") or path.startswith("/") or path == ".." or path.startswith("../"):
-                return None, f"invalid repository-relative changed file path: {raw_path!r}"
-            normalized.append(path)
-        return sorted(set(normalized)), ""
-
-    if not valid_sequence(open_prs):
-        report["status"] = "incomplete"
-        report["invalid_open_prs"].append({
-            "index": None, "reason": "open_prs must be a sequence",
-        })
-        return report
-    if not valid_sequence(integrated_commits):
-        report["status"] = "incomplete"
-        report["invalid_integrated_commits"].append({
-            "index": None, "reason": "integrated_commits must be a sequence",
-        })
-        return report
-
-    integrations: List[Dict[str, Any]] = []
-    for index, item in enumerate(integrated_commits):
-        if not isinstance(item, Mapping):
-            report["invalid_integrated_commits"].append({
-                "index": index, "reason": "integrated commit must be a mapping",
-            })
-            continue
-        sha = item.get("sha")
-        pr_number = item.get("pr_number")
-        issue_numbers = item.get("issue_numbers")
-        if not isinstance(sha, str) or not sha.strip():
-            reason = "missing or invalid commit SHA"
-        elif not _is_strict_int(pr_number) or pr_number <= 0:
-            reason = "missing or invalid integrated PR number"
-        elif not valid_issue_numbers(issue_numbers):
-            reason = "missing or invalid issue_numbers"
-        else:
-            reason = ""
-        changed_files: Optional[List[str]] = None
-        if "changed_files" in item:
-            changed_files, files_error = normalize_changed_files(item.get("changed_files"))
-            if not reason and files_error:
-                reason = files_error
-        if reason:
-            report["invalid_integrated_commits"].append({
-                "index": index, "reason": reason,
-            })
-            continue
-        integrations.append({
-            "sha": sha.strip(),
-            "pr_number": pr_number,
-            "issue_numbers": sorted(set(issue_numbers)),
-            "changed_files": changed_files,
-        })
-
-    for index, item in enumerate(open_prs):
-        if not isinstance(item, Mapping):
-            report["invalid_open_prs"].append({
-                "index": index, "reason": "open PR must be a mapping",
-            })
-            continue
-        pr_number = item.get("number")
-        issue_numbers = item.get("issue_numbers")
-        if not _is_strict_int(pr_number) or pr_number <= 0:
-            reason = "missing or invalid PR number"
-        elif not valid_issue_numbers(issue_numbers):
-            reason = "missing or invalid issue_numbers"
-        else:
-            reason = ""
-        changed_files: Optional[List[str]] = None
-        if "changed_files" in item:
-            changed_files, files_error = normalize_changed_files(item.get("changed_files"))
-            if not reason and files_error:
-                reason = files_error
-        if reason:
-            report["invalid_open_prs"].append({
-                "index": index, "reason": reason,
-            })
-            continue
-
-        issue_set = set(issue_numbers)
-        open_file_set = set(changed_files or [])
-        issue_matches = [
-            integration for integration in integrations
-            if issue_set.intersection(integration["issue_numbers"])
-        ]
-        file_matches = [
-            integration for integration in integrations
-            if open_file_set and integration["changed_files"] is not None
-            and open_file_set.intersection(integration["changed_files"])
-        ]
-        matched_by_key: Dict[Tuple[str, int], Dict[str, Any]] = {}
-        for integration in issue_matches + file_matches:
-            matched_by_key[(integration["sha"], integration["pr_number"])] = integration
-        if not matched_by_key:
-            continue
-
-        matched_integrations = [matched_by_key[key] for key in sorted(matched_by_key)]
-        overlapping_files = sorted({
-            path
-            for integration in file_matches
-            for path in open_file_set.intersection(integration["changed_files"] or [])
-        })
-        covered_issues = sorted({
-            issue
-            for integration in issue_matches
-            for issue in issue_set.intersection(integration["issue_numbers"])
-        })
-        report["matches"].append({
-            "status": "superseded-by-integration",
-            "pr_number": pr_number,
-            "issue_numbers": covered_issues,
-            "overlapping_files": overlapping_files,
-            "integrated_commits": [
-                {"sha": integration["sha"], "pr_number": integration["pr_number"]}
-                for integration in matched_integrations
-            ],
-        })
-
-    if report["invalid_open_prs"] or report["invalid_integrated_commits"]:
-        report["status"] = "incomplete"
-    return report
-
-
-def _is_valid_release_branch_date(branch: str) -> bool:
-    """Return whether a release branch suffix is a real YYYY-MM-DD calendar date."""
-    try:
-        datetime.strptime(branch.removeprefix("release/"), "%Y-%m-%d")
-    except ValueError:
-        return False
-    return True
-
-def diagnose_nonstandard_pr_bases(
-    open_prs: Sequence[Mapping[str, Any]],
-    today_branch: str,
-) -> Dict[str, Any]:
-    """Diagnose open PRs targeting neither main nor today's release branch.
-
-    The function is pure and accepts only already-fetched PR metadata.
-    Missing or malformed baseRefName values are reported as incomplete,
-    never silently treated as an allowed base.
-    """
-
-    report: Dict[str, Any] = {
-        "status": "complete",
-        "diagnostics": [],
-        "invalid_open_prs": [],
-    }
-
-    if (
-        not isinstance(today_branch, str)
-        or re.fullmatch(
-            r"release/[0-9]{4}-[0-9]{2}-[0-9]{2}",
-            today_branch,
-        ) is None
-        or _is_valid_release_branch_date(today_branch) is False
-    ):
-        report["status"] = "incomplete"
-        report["invalid_open_prs"].append({
-            "index": None,
-            "reason": "today_branch must match release/YYYY-MM-DD",
-        })
-        return report
-
-    if (
-        not isinstance(open_prs, Sequence)
-        or isinstance(open_prs, (str, bytes, bytearray))
-    ):
-        report["status"] = "incomplete"
-        report["invalid_open_prs"].append({
-            "index": None,
-            "reason": "open_prs must be a sequence",
-        })
-        return report
-
-    expected_bases = ["main", today_branch]
-
-    for index, item in enumerate(open_prs):
-        if not isinstance(item, Mapping):
-            report["invalid_open_prs"].append({
-                "index": index,
-                "reason": "open PR must be a mapping",
-            })
-            continue
-
-        pr_number = item.get("number")
-        base_ref = item.get("baseRefName")
-
-        if not _is_strict_int(pr_number) or pr_number <= 0:
-            reason = "missing or invalid PR number"
-        elif not isinstance(base_ref, str) or not base_ref.strip():
-            reason = "missing or invalid baseRefName"
-        else:
-            reason = ""
-
-        if reason:
-            report["invalid_open_prs"].append({
-                "index": index,
-                "reason": reason,
-            })
-            continue
-
-        base_ref = base_ref.strip()
-
-        if base_ref in expected_bases:
-            continue
-
-        report["diagnostics"].append({
-            "status": "nonstandard-base",
-            "pr_number": pr_number,
-            "baseRefName": base_ref,
-            "expected_bases": expected_bases,
-        })
-
-    if report["invalid_open_prs"]:
-        report["status"] = "incomplete"
-
-    return report
 
 
 def fetch_release_branch(
