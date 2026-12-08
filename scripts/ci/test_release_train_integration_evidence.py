@@ -542,6 +542,31 @@ class IntegrationEvidenceContractTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("invalid or too-short evidence head_sha", reason)
 
+    def test_head_sha_failure_reason_preserved_when_older_fallback_mismatches_tree(self) -> None:
+        reviewed_old, integrated, _ = self._rebased_pair(after_review=True)
+        old_marker, old_verifier = self.real_session_fixture(reviewed_old)
+        head_marker = self.marker(integrated)
+        head_error = "provenance failed: reviewer_1 strict verdict check failed: non-APPROVE"
+
+        def review_verifier(comments, head, **kwargs):
+            if head == integrated:
+                return False, head_error
+            return rt.verify_review_evidence(comments, head, **kwargs)
+
+        comments = [
+            {"body": old_marker, "createdAt": "2026-12-07T00:00:00Z"},
+            {"body": head_marker, "createdAt": "2026-12-08T00:00:00Z"},
+        ]
+        ok, reason, _ = verify_rebased_review_evidence(
+            comments, integrated, integrated,
+            review_verifier=review_verifier,
+            session_verifier=old_verifier,
+            pr_number=2847, repo="example/repo", repo_dir=self.temp.name,
+        )
+        self.assertFalse(ok)
+        self.assertIn(head_error, reason)
+        self.assertIn("rebase tree mismatch", reason)
+
 
 
 if __name__ == "__main__":

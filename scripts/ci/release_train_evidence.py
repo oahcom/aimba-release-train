@@ -99,6 +99,8 @@ def parse_strict_final_verdict(reply_text: str) -> Tuple[bool, str]:
             continue
         kv_match = _VERDICT_KV_LINE_RE.match(plain_line)
         if kv_match:
+            if kv_match.group(1).strip("*_ \t") == "":
+                continue
             declarations.append(_normalize_verdict_value(kv_match.group(1)))
             continue
         summary_match = _NARRATIVE_SUMMARY_KV_LINE_RE.match(plain_line)

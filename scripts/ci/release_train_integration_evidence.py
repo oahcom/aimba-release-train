@@ -204,6 +204,13 @@ def verify_rebased_review_evidence(
                     ))
                     seen_in_marker.add(ptr_sha.lower())
 
+    head_lower = str(head_sha or "").lower()
+    head_matched = bool(head_lower) and any(
+        head_lower == raw_sha.lower() or head_lower.startswith(raw_sha.lower())
+        for _, raw_sha in candidates
+    )
+    head_failure_reason = str(reason or "") if head_matched else ""
+
     for marker, raw_sha in candidates:
         ev_sha = _resolve_evidence_sha(raw_sha, repo_dir)
         if not ev_sha:
@@ -277,4 +284,7 @@ def verify_rebased_review_evidence(
         except (OSError, subprocess.SubprocessError, ValueError):
             reason = "rebase tree verification failed due to a git execution error"
             continue
-    return False, str(reason or "no valid review evidence"), ""
+    final_reason = str(reason or "no valid review evidence")
+    if head_failure_reason and head_failure_reason not in final_reason:
+        final_reason = f"head_sha review failed: {head_failure_reason}; fallback failed: {final_reason}"
+    return False, final_reason, ""
