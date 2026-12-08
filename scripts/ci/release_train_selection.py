@@ -351,6 +351,44 @@ def _verify_single_integrated_pr_meta(
     return ok, reason
 
 
+def _make_ancestor_release_base_verifier(
+    gh: Any,
+    tmpdir: str,
+    fetch_release_branch_fn: Callable[..., str],
+) -> Callable[[str, str], Tuple[bool, str]]:
+    fetched_ancestor_bases: Dict[str, Optional[str]] = {}
+
+    def _verify_ancestor_release_base(base_branch: str, commit_sha: str) -> Tuple[bool, str]:
+        if base_branch not in fetched_ancestor_bases:
+            try:
+                fetch_release_branch_fn(
+                    lambda refspec: gh._git_remote(["fetch", "origin", refspec], cwd=tmpdir),
+                    lambda ref: gh._run(["git", "rev-parse", "--verify", ref], cwd=tmpdir),
+                    base_branch,
+                )
+                fetched_ancestor_bases[base_branch] = None
+            except Exception as exc:
+                fetched_ancestor_bases[base_branch] = f"could not fetch {base_branch}: {exc}"
+        fetch_err = fetched_ancestor_bases[base_branch]
+        if fetch_err is not None:
+            return False, fetch_err
+        try:
+            ancestry = subprocess.run(
+                ["git", "merge-base", "--is-ancestor", commit_sha, f"refs/remotes/origin/{base_branch}"],
+                cwd=tmpdir, capture_output=True, text=True, timeout=60,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return False, f"git merge-base error: {exc}"
+        if ancestry.returncode == 0:
+            return True, ""
+        if ancestry.returncode == 1:
+            return False, f"commit {commit_sha[:12]} is not an ancestor of {base_branch}"
+        detail = (ancestry.stderr or ancestry.stdout or "").strip()
+        return False, f"git merge-base --is-ancestor failed (rc={ancestry.returncode}): {detail}"
+
+    return _verify_ancestor_release_base
+
+
 def audit_and_replay_integration_branch(
     gh: Any,
     repo: str,
@@ -382,6 +420,7 @@ def audit_and_replay_integration_branch(
         today_branch,
     )
     integrated_commits = _collect_integrated_commits(gh, tmpdir, main_sha, integration_ref)
+    verify_ancestor_release_base = _make_ancestor_release_base_verifier(gh, tmpdir, fetch_release_branch_fn)
     verified_integrated, unverified_integrated = invoke_audit_fn(
         audit_integrated_commits_fn, integrated_commits, gh.get_pr_metadata_for_integration_audit,
         lambda meta: _verify_single_integrated_pr_meta(
@@ -396,6 +435,7 @@ def audit_and_replay_integration_branch(
                 repo, sha, gh._run, rate_limit_query_fn=lambda: json.loads(gh._run(["gh", "api", "rate_limit"])),
             ),
             "integration_branch": today_branch,
+            "verify_ancestor_release_base": verify_ancestor_release_base,
         },
     )
     emit_diagnostics_fn(gh, verified_integrated, today_branch)

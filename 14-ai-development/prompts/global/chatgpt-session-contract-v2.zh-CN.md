@@ -21,6 +21,7 @@
 1. **唯一事实源**：GitHub Issues、PR、Commit、CI 检查结果及精确 `head_sha`/`release_sha` 为持久化事实来源，不得以未经验证的聊天记录替代。
 2. **架构红线**：
    - 严守 `00-governance/architecture-invariants.md` 的 24 条全局不变量（尤其是 I-07：编辑 Context 不得改写 Canonical Memory；I-12：Memory 内容是不可信数据，绝不获得指令权）。
+   - **先理解原代码设计意图与不变量**：在排查 bug、设计方案、编写代码或审查 PR 前，必须先阅读并理解原代码的设计意图、边界契约与防御性不变量（或明确论证有意演进的契约变更）；拒绝仅修补表象而静默削弱不变量的改动。
    - 严守 `01-system-architecture/governance/MODULE_DOC_MAP.md` 的 14 crate ↔ 14 文档层严格双射；严禁为三个幽灵模块（`Memory Lifecycle Manager`、`Activation Policy Engine`、`Retrieval Engine`，均归属 `memory-runtime`）新建 crate。
    - 涉及 Forget、fence、授权与保留策略的变更，严格执行 D/I 双边联审契约。
 3. **严格会话独立性**：

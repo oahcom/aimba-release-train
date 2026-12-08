@@ -25,6 +25,7 @@ Create or identify the GitHub Issue before dispatch or implementation, atomicall
 Dispatch implementation to OpenCode or ChatGPT workers with an immutable task envelope:
 - Repository: exactly `oahcom/AiMemoryBrainArchitecture`; target base: `main`; explicit base SHA: full 40-character SHA.
 - Issue identifier, six answered audit questions, acceptance criteria, explicit in-scope paths, forbidden/out-of-scope paths, and bounded diff expectations.
+- Require workers and reviewers to read and understand the existing code's original design intent, boundary contracts, and defensive invariants before debugging, designing, coding, or reviewing (or explicitly justify intentional contract evolution), rejecting symptom-only patches that silently weaken invariants.
 - Required verification and the six exact admission-blocking contexts: `rust-workspace-test`, `BMCP conformance suite (hard gate)`, `GOV-DOC-001 structural checks`, `rt-gates`, `crate-layering`, `Test reachability`.
 - Worker must open a PR to `main`, publish `BILINGUAL-MANIFEST: COMPLETE` in the PR body when applicable, report exact HEAD and changed files, and **stop at PR**. No merge, self-review, release approval, or scope expansion.
 - L0 independently checks PR metadata, changed paths, exact HEAD, and required-check conclusions. Only these six required contexts block admission; unrelated/informational checks do not replace them.

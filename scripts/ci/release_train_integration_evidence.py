@@ -50,6 +50,14 @@ def _single_parent(sha: str, repo_dir: str) -> str | None:
     return fields[1].lower()
 
 
+def _has_parent(sha: str, repo_dir: str) -> bool:
+    result = _git(repo_dir, "rev-list", "--parents", "-n", "1", sha)
+    if result.returncode != 0:
+        return False
+    fields = result.stdout.split()
+    return len(fields) >= 2 and all(_HEX40.fullmatch(field) for field in fields)
+
+
 def _patch_id(sha: str, repo_dir: str) -> str | None:
     diff = _git(repo_dir, "diff-tree", "-p", "--binary", "--no-commit-id", sha)
     if diff.returncode != 0 or not diff.stdout:
@@ -146,6 +154,28 @@ def _verify_direct_head_tree(
     return True, ""
 
 
+def _append_marker_candidates(
+    marker: dict[str, Any],
+    raw_marker_text: str,
+    candidates: list[tuple[str, str]],
+) -> None:
+    raw_sha = str(marker.get("head_sha") or "")
+    seen_in_marker: set[str] = set()
+    if _HEX40.fullmatch(raw_sha) or _HEX_PREFIX.fullmatch(raw_sha):
+        candidates.append((raw_marker_text, raw_sha))
+        seen_in_marker.add(raw_sha.lower())
+    for ptr_key in ("tree_identical_rebase_from", "tree_identical_merge_from"):
+        ptr_sha = marker.get(ptr_key)
+        if isinstance(ptr_sha, str) and _HEX40.fullmatch(ptr_sha) and ptr_sha.lower() not in seen_in_marker:
+            rebound = dict(marker)
+            rebound["head_sha"] = ptr_sha
+            candidates.append((
+                f"<!-- AIMBA_REVIEW_EVIDENCE: {json.dumps(rebound, ensure_ascii=False)} -->",
+                ptr_sha,
+            ))
+            seen_in_marker.add(ptr_sha.lower())
+
+
 def _collect_rebased_evidence_candidates(comments: Sequence[Any]) -> list[tuple[str, str]]:
     candidates: list[tuple[str, str]] = []
     ordered = sorted(
@@ -159,11 +189,8 @@ def _collect_rebased_evidence_candidates(comments: Sequence[Any]) -> list[tuple[
                 marker = json.loads(match.group(1))
             except (TypeError, json.JSONDecodeError):
                 continue
-            if not isinstance(marker, dict):
-                continue
-            raw_sha = str(marker.get("head_sha") or "")
-            if _HEX40.fullmatch(raw_sha) or _HEX_PREFIX.fullmatch(raw_sha):
-                candidates.append((match.group(0), raw_sha))
+            if isinstance(marker, dict):
+                _append_marker_candidates(marker, match.group(0), candidates)
     return candidates
 
 
@@ -174,8 +201,8 @@ def _verify_rebase_tree_equivalence(
     integrated = _ensure_commit(commit_sha, repo_dir, fetch_commit)
     if not reviewed or not integrated:
         return False, "reviewed or integrated commit object is unavailable"
-    if not _single_parent(reviewed, repo_dir):
-        return False, "reviewed evidence commit is not a single-parent commit"
+    if not _has_parent(reviewed, repo_dir):
+        return False, "reviewed evidence commit has no parent commit"
     parent = _single_parent(integrated, repo_dir)
     if not parent:
         return False, "integrated commit is not a single-parent commit"

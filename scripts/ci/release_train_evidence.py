@@ -20,6 +20,7 @@ import release_approval as ra
 REVIEW_EVIDENCE_RE = re.compile(r"<!--\s*AIMBA_REVIEW_EVIDENCE:\s*(\{.*?\})\s*-->")
 
 UUID_SESSION_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
+NON_CHATGPT_WORKER_RE = re.compile(r"^(?:gemini|opencode)-[a-z0-9][a-z0-9._-]{2,63}$", re.IGNORECASE)
 HEX_SHA_RE = re.compile(r"^[0-9a-f]{12,40}$", re.IGNORECASE)
 DEFAULT_SESSION_DB = "/var/lib/so-mcp/work-items.sqlite3"
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
@@ -409,14 +410,16 @@ def _verify_review_sessions_in_conn(
     evidence: Dict[str, str],
     head_sha: str,
     repo: Optional[str],
+    worker_is_uuid: bool = True,
 ) -> Tuple[bool, str]:
     worker = evidence.get("worker_session", "")
-    w_row = con.execute(
-        "SELECT 1 FROM chatgpt_jobs WHERE conversation_id = ? AND operation = 'session.send' AND status = 'succeeded' LIMIT 1",
-        (worker,),
-    ).fetchone()
-    if not w_row:
-        return False, f"worker_session {worker} has no succeeded execution record in so-mcp"
+    if worker_is_uuid:
+        w_row = con.execute(
+            "SELECT 1 FROM chatgpt_jobs WHERE conversation_id = ? AND operation = 'session.send' AND status = 'succeeded' LIMIT 1",
+            (worker,),
+        ).fetchone()
+        if not w_row:
+            return False, f"worker_session {worker} has no succeeded execution record in so-mcp"
     reply_digests: Dict[str, str] = {}
     for role in ("reviewer_1", "reviewer_2"):
         r_sha, reason = _verify_single_reviewer(con, db_path, role, evidence.get(role, ""), head_sha, evidence, repo)
@@ -435,16 +438,28 @@ def make_sqlite_session_verifier(
 ) -> Callable[[Dict[str, str], str], Tuple[bool, str]]:
     """Return a read-only end-to-end provenance verifier against so-mcp SQLite (mode=ro, zero writes)."""
     def _verify(evidence: Dict[str, str], head_sha: str) -> Tuple[bool, str]:
-        for role in ("worker_session", "reviewer_1", "reviewer_2"):
-            sid = evidence.get(role, "")
-            if not UUID_SESSION_RE.match(sid):
+        worker = evidence.get("worker_session", "")
+        rev1 = evidence.get("reviewer_1", "")
+        rev2 = evidence.get("reviewer_2", "")
+        worker_is_uuid = bool(UUID_SESSION_RE.fullmatch(worker))
+        if not worker_is_uuid and not NON_CHATGPT_WORKER_RE.fullmatch(worker):
+            return False, (
+                f"worker_session {worker!r} is neither a valid UUID nor a valid "
+                "gemini/opencode session ID"
+            )
+        for role, sid in (("reviewer_1", rev1), ("reviewer_2", rev2)):
+            if not UUID_SESSION_RE.fullmatch(sid):
                 return False, f"{role} {sid!r} is not a valid UUID"
+        if len({worker, rev1, rev2}) != 3:
+            return False, "worker_session, reviewer_1, and reviewer_2 must all be distinct"
         if not db_path.is_file():
             return False, f"session provenance DB missing at {db_path}"
         try:
             con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
             try:
-                return _verify_review_sessions_in_conn(con, db_path, evidence, head_sha, repo)
+                return _verify_review_sessions_in_conn(
+                    con, db_path, evidence, head_sha, repo, worker_is_uuid=worker_is_uuid
+                )
             finally:
                 con.close()
         except sqlite3.Error as exc:
