@@ -36,6 +36,9 @@ class MidnightReleaseGuardTests(unittest.TestCase):
         ):
             rt.ensure_branch_locks("oahcom/aimba-release-train", now=today, lock_file=None)
         self.assertEqual(calls, [("release/2026-12-07", True), ("release/2026-12-06", True)])
+        fake._git_remote.assert_called_once_with(
+            ["ls-remote", "--heads", "https://github.com/oahcom/aimba-release-train.git", "refs/heads/release/*"]
+        )
 
     def test_busy_flock_skips_watchdog_before_remote_reconciliation(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -121,7 +124,10 @@ class MidnightReleaseGuardTests(unittest.TestCase):
                             now=datetime(2026, 12, 8, tzinfo=rt.CST),
                             lock_file=str(lock_path),
                         )
-                fake.reconcile_integration_release_protection.assert_not_called()
+                fake.reconcile_main_protection.assert_called_once_with(("required",), locked=True)
+                fake.reconcile_integration_release_protection.assert_called_once_with(
+                    "release/2026-12-07", ("required",), locked=True
+                )
 
     def test_ensure_locks_cli_ignores_explicit_yesterday_release_date(self) -> None:
         with mock.patch.object(rt, "ensure_branch_locks", return_value={"status": "ok"}) as ensure:
@@ -155,7 +161,7 @@ class MidnightReleaseGuardTests(unittest.TestCase):
         github.assert_not_called()
 
     def test_cli_rejects_non_calendar_date_formats(self) -> None:
-        for value in ("20261207", "2026-W50-1"):
+        for value in ("20261207", "2026-W50-1", "2026-02-30"):
             with self.subTest(value=value), self.assertRaises(SystemExit):
                 rt.main(["--release-date", value])
 
@@ -183,6 +189,102 @@ class MidnightReleaseGuardTests(unittest.TestCase):
                     now=datetime(2026, 12, 8, tzinfo=rt.CST),
                     lock_file=None,
                 )
+
+
+    def test_malformed_or_failing_historical_branch_does_not_block_other_historical_locks(self) -> None:
+        calls = []
+        fake = mock.Mock()
+        fake.tag_exists.return_value = False
+        fake.branch_exists.return_value = False
+        fake._git_remote.return_value = (
+            "not-a-valid-ref-row\n"
+            + "a" * 40 + "\trefs/heads/release/2026-12-07\n"
+            + "b" * 40 + "\trefs/heads/release/2026-12-06\n"
+            + "c" * 40 + "\trefs/heads/release/2026-12-05\n"
+        )
+
+        def _reconcile(branch, checks, *, locked=False):
+            calls.append((branch, locked))
+            if branch == "release/2026-12-06":
+                raise RuntimeError("transient 502 on 2026-12-06")
+
+        fake.reconcile_integration_release_protection.side_effect = _reconcile
+        with (
+            mock.patch.object(rt, "GitHubCLI", return_value=fake),
+            mock.patch.object(rt, "load_required_checks", return_value=("required",)),
+        ):
+            with self.assertRaises(RuntimeError) as ctx:
+                rt.ensure_branch_locks(
+                    "oahcom/aimba-release-train",
+                    now=datetime(2026, 12, 8, tzinfo=rt.CST),
+                    lock_file=None,
+                )
+        msg = str(ctx.exception)
+        self.assertIn("Malformed ls-remote", msg)
+        self.assertIn("transient 502 on 2026-12-06", msg)
+        self.assertEqual(
+            calls,
+            [("release/2026-12-07", True), ("release/2026-12-06", True), ("release/2026-12-05", True)],
+        )
+
+    def test_corrupt_checkpoint_still_locks_main_and_all_historical_branches_before_failing_loud(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            lock_path = Path(td) / "train.lock"
+            rt._write_tx_checkpoint(lock_path, {"repo": "oahcom/aimba-release-train", "target_sha": "bad"})
+            calls = []
+            fake = mock.Mock()
+            fake.tag_exists.return_value = False
+            fake.branch_exists.return_value = False
+            fake._git_remote.return_value = (
+                "a" * 40 + "\trefs/heads/release/2026-12-07\n"
+                + "b" * 40 + "\trefs/heads/release/2026-12-06\n"
+            )
+            fake.reconcile_integration_release_protection.side_effect = (
+                lambda branch, checks, *, locked=False: calls.append((branch, locked))
+            )
+            with (
+                mock.patch.object(rt, "GitHubCLI", return_value=fake),
+                mock.patch.object(rt, "load_required_checks", return_value=("required",)),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "Invalid Phase 2 checkpoint"):
+                    rt.ensure_branch_locks(
+                        "oahcom/aimba-release-train",
+                        now=datetime(2026, 12, 8, tzinfo=rt.CST),
+                        lock_file=str(lock_path),
+                    )
+            fake.reconcile_main_protection.assert_called_once_with(("required",), locked=True)
+            self.assertEqual(calls, [("release/2026-12-07", True), ("release/2026-12-06", True)])
+
+
+    def test_ensure_branch_locks_refreshes_lock_metadata_upon_flock_acquire(self) -> None:
+        import json
+        import time
+
+        with tempfile.TemporaryDirectory() as td:
+            lock_path = Path(td) / "train.lock"
+            lock_path.write_text(
+                json.dumps({"pid": 999999, "acquired_at": time.time() - 7200}),
+                encoding="utf-8",
+            )
+            observed_age = []
+            fake = mock.Mock()
+            fake.tag_exists.return_value = False
+            fake.branch_exists.return_value = False
+            fake._git_remote.return_value = ""
+            fake.reconcile_main_protection.side_effect = lambda *_a, **_kw: observed_age.append(
+                rt._read_lock_hold_age(lock_path)
+            )
+            with (
+                mock.patch.object(rt, "GitHubCLI", return_value=fake),
+                mock.patch.object(rt, "load_required_checks", return_value=("required",)),
+            ):
+                rt.ensure_branch_locks(
+                    "oahcom/aimba-release-train",
+                    now=datetime(2026, 12, 8, tzinfo=rt.CST),
+                    lock_file=str(lock_path),
+                )
+            self.assertEqual(len(observed_age), 1)
+            self.assertLess(observed_age[0], 60.0)
 
 
 if __name__ == "__main__":
