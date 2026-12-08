@@ -1573,6 +1573,10 @@ def run_release_train(
             if _tx_checkpoint_path(lock_path).exists():
                 return
             try:
+                if datetime.now(CST).date() > date.fromisoformat(today_branch.removeprefix("release/")):
+                    gh.reconcile_integration_release_protection(today_branch, active_required_for_unlock or load_required_checks(), locked=True)
+                    today_branch_unlocked = True
+                    return
                 if not gh.tag_exists(tag_base):
                     unlock_required = (
                         active_required_for_unlock

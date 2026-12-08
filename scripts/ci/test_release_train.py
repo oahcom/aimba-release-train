@@ -516,6 +516,36 @@ class ReleaseTrainTests(unittest.TestCase):
             self.assertTrue(json.loads(cli_out.getvalue())["rotation_blocked"])
             ensure_branch.assert_not_called()
 
+    def test_midnight_unpromoted_exit_keeps_yesterday_branch_locked(self) -> None:
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest import mock
+        from scripts.ci import release_train as rt
+
+        class AfterMidnight(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return cls(2026, 12, 8, 0, 5, tzinfo=tz)
+
+        with TemporaryDirectory() as td:
+            db = Path(td) / "sessions.sqlite3"
+            db.touch()
+            with mock.patch.object(rt, "datetime", AfterMidnight), \
+                 mock.patch.object(rt, "daily_release_branches", return_value=("release/2026-12-07", "release/2026-12-08")), \
+                 mock.patch.object(rt, "GitHubCLI") as gh_cls, \
+                 mock.patch.object(rt, "load_required_checks", return_value=("required-check",)), \
+                 mock.patch.object(rt, "make_sqlite_session_verifier", return_value=mock.Mock()):
+                gh = gh_cls.return_value
+                gh.branch_exists.return_value = True
+                gh.list_ready_prs.side_effect = RuntimeError("trigger cleanup")
+                with self.assertRaisesRegex(RuntimeError, "trigger cleanup"):
+                    rt.run_release_train(
+                        "oahcom/aimba-release-train", lock_file=str(Path(td) / "train.lock"),
+                        require_review_evidence=False, session_db=str(db),
+                    )
+                self.assertEqual(len(gh.reconcile_integration_release_protection.call_args_list), 2)
+                self.assertTrue(all(c.kwargs["locked"] for c in gh.reconcile_integration_release_protection.call_args_list))
+
     def test_daily_release_branches_and_tag_cst_year_rollover(self) -> None:
         dt = datetime(2026, 12, 31, 14, 0, 0, tzinfo=timezone.utc)
         today, nxt = daily_release_branches(dt)
@@ -2321,6 +2351,11 @@ class ReleaseTrainTests(unittest.TestCase):
         from unittest import mock
         from scripts.ci import release_train as rt
 
+        class BeforeMidnight(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return cls(2026, 12, 6, 12, tzinfo=tz)
+
         today, nxt = "release/2026-12-06", "release/2026-12-07"
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -2364,6 +2399,7 @@ class ReleaseTrainTests(unittest.TestCase):
                 protection_calls.append((branch, locked))
 
             with (
+                mock.patch.object(rt, "datetime", BeforeMidnight),
                 mock.patch.object(rt, "daily_release_branches", return_value=(today, nxt)),
                 mock.patch.object(rt, "daily_release_tag", return_value="v2026.12.06"),
                 mock.patch.object(rt, "make_sqlite_session_verifier", return_value=mock.Mock()),
@@ -2390,6 +2426,7 @@ class ReleaseTrainTests(unittest.TestCase):
             # Case 2: Phase 0 replay CI fails after pushing staging_branch -> BOTH staging deleted AND today_branch unlocked
             protection_calls.clear()
             with (
+                mock.patch.object(rt, "datetime", BeforeMidnight),
                 mock.patch.object(rt, "daily_release_branches", return_value=(today, nxt)),
                 mock.patch.object(rt, "daily_release_tag", return_value="v2026.12.06"),
                 mock.patch.object(rt, "make_sqlite_session_verifier", return_value=mock.Mock()),
@@ -2431,6 +2468,7 @@ class ReleaseTrainTests(unittest.TestCase):
                     raise RuntimeError("timeout after remote lock applied")
 
             with (
+                mock.patch.object(rt, "datetime", BeforeMidnight),
                 mock.patch.object(rt, "daily_release_branches", return_value=(today, nxt)),
                 mock.patch.object(rt, "daily_release_tag", return_value="v2026.12.06"),
                 mock.patch.object(rt, "make_sqlite_session_verifier", return_value=mock.Mock()),
@@ -2454,6 +2492,7 @@ class ReleaseTrainTests(unittest.TestCase):
             lp4 = root / "train4.lock"
             rt._tx_checkpoint_path(lp4).write_text("{corrupt json", encoding="utf-8")
             with (
+                mock.patch.object(rt, "datetime", BeforeMidnight),
                 mock.patch.object(rt, "daily_release_branches", return_value=(today, nxt)),
                 mock.patch.object(rt, "daily_release_tag", return_value="v2026.12.06"),
                 mock.patch.object(rt, "make_sqlite_session_verifier", return_value=mock.Mock()),
@@ -2476,6 +2515,7 @@ class ReleaseTrainTests(unittest.TestCase):
             # Case 5: Already released today (tag_exists=True) -> exception MUST NOT unlock archived today_branch
             protection_calls.clear()
             with (
+                mock.patch.object(rt, "datetime", BeforeMidnight),
                 mock.patch.object(rt, "daily_release_branches", return_value=(today, nxt)),
                 mock.patch.object(rt, "daily_release_tag", return_value="v2026.12.06"),
                 mock.patch.object(rt, "make_sqlite_session_verifier", return_value=mock.Mock()),
