@@ -1,9 +1,29 @@
 """Idempotent Phase 2 promotion shared by normal execution and recovery."""
 from __future__ import annotations
 
+import re
 import subprocess
+import sys
+from datetime import date, datetime
 from pathlib import Path
-from typing import Any, Callable, Dict, Sequence
+from typing import Any, Callable, Dict, Optional, Sequence
+
+_CI_DIR = str(Path(__file__).resolve().parent)
+if _CI_DIR not in sys.path:
+    sys.path.insert(0, _CI_DIR)
+
+from release_train_selection import may_unlock_release_date
+
+
+def _should_unlock_today_branch(today_branch: str, now: Optional[datetime] = None) -> bool:
+    match = re.fullmatch(r"release/(\d{4}-\d{2}-\d{2})", today_branch)
+    if not match:
+        return False
+    try:
+        branch_date = date.fromisoformat(match.group(1))
+    except ValueError:
+        return False
+    return may_unlock_release_date(branch_date, now=now)
 
 
 def run_phase2_promotion(
@@ -15,6 +35,8 @@ def run_phase2_promotion(
     write_tx_checkpoint: Callable[[Path, Dict[str, Any]], Any],
     clear_tx_checkpoint: Callable[[Path], Any],
     retarget_open_prs: Callable[[Any, str, str], Any],
+    *,
+    now: Optional[datetime] = None,
 ) -> str:
     """Promote main, sync today's branch, publish release, and restore today's branch unlocked."""
     _ = retarget_open_prs  # Kept for signature compatibility; same-day multi-promotion never retargets to next_branch.
@@ -102,10 +124,18 @@ def run_phase2_promotion(
         )
         finish("release_created")
 
-    # Same-day incremental promotion keeps today_branch writable and never pre-creates next_branch.
-    gh.reconcile_integration_release_protection(today_branch, required_checks, locked=False)
-    if "today_unlocked" not in completed:
-        finish("today_unlocked")
+    # Keep today_branch writable only while CST date has not passed branch_date;
+    # cross-midnight or historical --release-date catch-up must keep it locked.
+    should_unlock_today = _should_unlock_today_branch(today_branch, now=now)
+    tx["today_unlocked"] = should_unlock_today
+    if should_unlock_today:
+        gh.reconcile_integration_release_protection(today_branch, required_checks, locked=False)
+        if "today_unlocked" not in completed:
+            finish("today_unlocked")
+    else:
+        gh.reconcile_integration_release_protection(today_branch, required_checks, locked=True)
+        if "today_locked" not in completed:
+            finish("today_locked")
 
     clear_tx_checkpoint(lock_path)
     return str(tx["release_tag"])

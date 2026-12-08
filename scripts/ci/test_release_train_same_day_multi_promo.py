@@ -121,9 +121,11 @@ class SameDayMultiPromotionTests(unittest.TestCase):
                 lambda _lp, payload: checkpoints.append(dict(payload)),
                 lambda lp: cleared.append(lp),
                 lambda _gh, old, new: retarget_calls.append((old, new)),
+                now=datetime(2026, 12, 8, 2, 0, tzinfo=rt.CST),
             )
 
             self.assertEqual(tag, "v2026.12.08")
+            self.assertTrue(tx["today_unlocked"])
             self.assertEqual(retarget_calls, [])
             self.assertNotIn(nxt, [br for br, _ in gh.ensured])
             self.assertNotIn(nxt, [br for br, _ in gh.protections])
@@ -323,6 +325,279 @@ class SameDayMultiPromotionTests(unittest.TestCase):
             with self.subTest(invalid=idx):
                 with self.assertRaisesRegex(RuntimeError, "Invalid Phase 2 checkpoint"):
                     _validate_checkpoint_for_watchdog(payload, "oahcom/AiMemoryBrainArchitecture")
+
+    def test_revb_p0_1_watchdog_keeps_active_or_corrupt_checkpoint_branch_locked_without_sync(self) -> None:
+        now = datetime(2026, 12, 8, 10, 0, tzinfo=rt.CST)
+        today = "release/2026-12-08"
+        repo = "oahcom/AiMemoryBrainArchitecture"
+
+        class _StubGH:
+            def __init__(self) -> None:
+                self.protections: list[tuple[str, bool]] = []
+                self.compare_calls: list[tuple[str, str]] = []
+
+            def tag_exists(self, _tag: str) -> bool:
+                return False
+
+            def reconcile_main_protection(self, _checks, *, locked: bool = True) -> None:
+                _ = locked
+
+            def branch_exists(self, br: str) -> bool:
+                return br == today
+
+            def reconcile_integration_release_protection(self, br: str, _checks, *, locked: bool = False) -> None:
+                self.protections.append((br, bool(locked)))
+
+            def compare_branches(self, base: str, head: str) -> dict:
+                self.compare_calls.append((base, head))
+                return {"status": "identical", "ahead_by": 0, "behind_by": 0}
+
+            def list_release_branches(self) -> list[str]:
+                return [today]
+
+        with tempfile.TemporaryDirectory() as td:
+            lock_path = Path(td) / "train.lock"
+            rt._write_tx_checkpoint(lock_path, {
+                "repo": repo,
+                "target_sha": "a" * 40,
+                "main_before": "b" * 40,
+                "today_branch": today,
+                "tag_base": "v2026.12.08",
+            })
+            gh_active = _StubGH()
+            with (
+                mock.patch.object(rt, "GitHubCLI", return_value=gh_active),
+                mock.patch.object(rt, "load_required_checks", return_value=("required-check",)),
+                mock.patch.object(rt, "sync_release_branch_to_main") as sync_mock,
+            ):
+                res = rt.ensure_branch_locks(repo, now=now, lock_file=str(lock_path), sync_active_branches=True)
+            self.assertEqual(gh_active.protections, [(today, True)])
+            self.assertIn(today, res["locked_branches"])
+            sync_mock.assert_not_called()
+
+            rt._write_tx_checkpoint(lock_path, {"repo": repo, "target_sha": "corrupt"})
+            gh_corrupt = _StubGH()
+            with (
+                mock.patch.object(rt, "GitHubCLI", return_value=gh_corrupt),
+                mock.patch.object(rt, "load_required_checks", return_value=("required-check",)),
+                mock.patch.object(rt, "sync_release_branch_to_main") as sync_mock2,
+            ):
+                with self.assertRaisesRegex(RuntimeError, "Invalid Phase 2 checkpoint"):
+                    rt.ensure_branch_locks(repo, now=now, lock_file=str(lock_path), sync_active_branches=True)
+            self.assertEqual(gh_corrupt.protections, [(today, True)])
+            sync_mock2.assert_not_called()
+
+    def test_revb_p0_2_phase2_keeps_today_locked_after_midnight_or_historical_catchup(self) -> None:
+        cases = [
+            ("after_midnight", "release/2026-12-08", "v2026.12.08", datetime(2026, 12, 9, 0, 5, tzinfo=rt.CST)),
+            ("historical_catchup", "release/2026-12-06", "v2026.12.06", datetime(2026, 12, 8, 10, 0, tzinfo=rt.CST)),
+        ]
+        for label, branch, tag_base, now_dt in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                bare = root / "origin.git"
+                work = root / "work"
+                work.mkdir()
+                _git(root, "init", "--bare", str(bare))
+                _git(work, "init", "-b", "main")
+                _git(work, "config", "user.name", "Test")
+                _git(work, "config", "user.email", "test@example.invalid")
+                (work / "base.txt").write_text("base\n", encoding="utf-8")
+                _git(work, "add", ".")
+                _git(work, "commit", "-m", "base")
+                main_before = _git(work, "rev-parse", "HEAD")
+                _git(work, "remote", "add", "origin", str(bare))
+                _git(work, "push", "origin", "main")
+                _git(work, "checkout", "-b", branch)
+                (work / "feat.txt").write_text(f"{label}\n", encoding="utf-8")
+                _git(work, "add", ".")
+                _git(work, "commit", "-m", f"feat: {label}")
+                target_sha = _git(work, "rev-parse", "HEAD")
+                _git(work, "push", "origin", branch)
+                _git(work, "checkout", "main")
+
+                gh = _FakePhase2GH(bare)
+                checkpoints: list[dict] = []
+                tx = {
+                    "repo": "oahcom/AiMemoryBrainArchitecture",
+                    "today_branch": branch,
+                    "tag_base": tag_base,
+                    "main_before": main_before,
+                    "target_sha": target_sha,
+                    "completed_stages": [],
+                }
+                tag = run_phase2_promotion(
+                    gh,
+                    str(work),
+                    tx,
+                    root / "train.lock",
+                    ("required-check",),
+                    lambda _lp, payload: checkpoints.append(dict(payload)),
+                    lambda _lp: None,
+                    lambda _gh, _old, _new: [],
+                    now=now_dt,
+                )
+                self.assertEqual(tag, tag_base)
+                self.assertFalse(tx["today_unlocked"])
+                self.assertEqual(gh.protections, [(branch, True), (branch, True)])
+                self.assertNotIn("today_unlocked", checkpoints[-1]["completed_stages"])
+                self.assertIn("today_locked", checkpoints[-1]["completed_stages"])
+
+    def test_revb_p0_3_watchdog_auto_creates_today_only_when_prior_fully_promoted(self) -> None:
+        now = datetime(2026, 12, 8, 0, 5, tzinfo=rt.CST)
+        today = "release/2026-12-08"
+        prior = "release/2026-12-07"
+        main_sha = "1" * 40
+
+        def _make_gh(compare_side_effect):
+            fake = mock.Mock()
+            fake.tag_exists.return_value = False
+            fake.branch_exists.return_value = False
+            fake.list_release_branches.return_value = [prior]
+            fake.get_branch_sha.return_value = main_sha
+            fake.compare_branches.side_effect = compare_side_effect
+            return fake
+
+        # Case A: prior ahead == 0 -> auto-create today_branch unlocked
+        gh_ok = _make_gh(lambda _base, _head: {"status": "identical", "ahead_by": 0, "behind_by": 0})
+        with (
+            mock.patch.object(rt, "GitHubCLI", return_value=gh_ok),
+            mock.patch.object(rt, "load_required_checks", return_value=("required-check",)),
+        ):
+            res = rt.ensure_branch_locks("oahcom/AiMemoryBrainArchitecture", now=now, lock_file=None)
+        self.assertEqual(res["status"], "reconciled")
+        gh_ok.ensure_branch.assert_called_once_with(today, main_sha)
+        gh_ok.reconcile_integration_release_protection.assert_any_call(today, ("required-check",), locked=False)
+
+        # Case B: prior ahead > 0 -> MUST NOT create today_branch
+        gh_ahead = _make_gh(lambda _base, _head: {"status": "ahead", "ahead_by": 2, "behind_by": 0})
+        with (
+            mock.patch.object(rt, "GitHubCLI", return_value=gh_ahead),
+            mock.patch.object(rt, "load_required_checks", return_value=("required-check",)),
+        ):
+            rt.ensure_branch_locks("oahcom/AiMemoryBrainArchitecture", now=now, lock_file=None)
+        gh_ahead.ensure_branch.assert_not_called()
+
+        # Case C: compare_branches fails -> Fail-Closed, MUST NOT create today_branch
+        gh_err = _make_gh(RuntimeError("HTTP 502"))
+        with (
+            mock.patch.object(rt, "GitHubCLI", return_value=gh_err),
+            mock.patch.object(rt, "load_required_checks", return_value=("required-check",)),
+        ):
+            rt.ensure_branch_locks("oahcom/AiMemoryBrainArchitecture", now=now, lock_file=None)
+        gh_err.ensure_branch.assert_not_called()
+
+        # Case D: active .tx.json checkpoint -> Fail-Closed, MUST NOT create today_branch
+        with tempfile.TemporaryDirectory() as td:
+            lock_path = Path(td) / "train.lock"
+            rt._write_tx_checkpoint(lock_path, {
+                "repo": "oahcom/AiMemoryBrainArchitecture",
+                "target_sha": "a" * 40,
+                "main_before": "b" * 40,
+                "today_branch": prior,
+                "tag_base": "v2026.12.07",
+            })
+            gh_cp = _make_gh(lambda _base, _head: {"status": "identical", "ahead_by": 0, "behind_by": 0})
+            with (
+                mock.patch.object(rt, "GitHubCLI", return_value=gh_cp),
+                mock.patch.object(rt, "load_required_checks", return_value=("required-check",)),
+            ):
+                rt.ensure_branch_locks("oahcom/AiMemoryBrainArchitecture", now=now, lock_file=str(lock_path))
+            gh_cp.ensure_branch.assert_not_called()
+
+    def test_revb_p0_3_preflight_returns_waiting_prior_release_when_today_missing(self) -> None:
+        now = datetime(2026, 12, 8, 0, 10, tzinfo=rt.CST)
+        with (
+            mock.patch.object(rts, "_gh_optional", return_value=None),
+            mock.patch.object(rts, "_gh_api", return_value=[]),
+            mock.patch.object(rts, "read_train_status", return_value=None),
+        ):
+            preflight = rts.run_preflight(
+                "oahcom/AiMemoryBrainArchitecture",
+                lock_file="/tmp/nonexistent-waiting.lock",
+                now=now,
+            )
+        self.assertEqual(preflight["train_status"], "WAITING_PRIOR_RELEASE")
+        self.assertIsNone(preflight["active_integration_branch"])
+
+        boarding = rts.evaluate_pr_boarding(
+            {"number": 99, "head_sha": "a" * 40, "base_branch": "main", "state": "open", "is_draft": False},
+            train_state=preflight,
+            required_checks=(),
+        )
+        self.assertFalse(boarding["eligible"])
+        self.assertIn("WAITING_PRIOR_RELEASE", boarding["blocking_reasons"][0])
+
+    def test_revb_p1_1_preflight_returns_recovery_pending_when_tx_checkpoint_exists(self) -> None:
+        now = datetime(2026, 12, 8, 10, 0, tzinfo=rt.CST)
+        with tempfile.TemporaryDirectory() as td:
+            lock_path = Path(td) / "train.lock"
+            rt._write_tx_checkpoint(lock_path, {
+                "repo": "oahcom/AiMemoryBrainArchitecture",
+                "target_sha": "a" * 40,
+                "main_before": "b" * 40,
+                "today_branch": "release/2026-12-08",
+                "tag_base": "v2026.12.08",
+            })
+            with (
+                mock.patch.object(
+                    rts,
+                    "_gh_optional",
+                    side_effect=lambda p: {"lock_branch": {"enabled": False}} if "/protection" in p else None,
+                ),
+                mock.patch.object(rts, "_gh_api", return_value=[]),
+                mock.patch.object(rts, "read_train_status", return_value=None),
+            ):
+                preflight = rts.run_preflight(
+                    "oahcom/AiMemoryBrainArchitecture",
+                    lock_file=str(lock_path),
+                    now=now,
+                )
+            self.assertEqual(preflight["train_status"], "RECOVERY_PENDING")
+            self.assertIsNone(preflight["active_integration_branch"])
+
+    def test_revb_p2_1_recover_phase2_checkpoint_handles_omitted_next_branch(self) -> None:
+        for extra in ({}, {"next_branch": None}):
+            with self.subTest(extra=extra), tempfile.TemporaryDirectory() as td:
+                fake_gh = mock.Mock()
+                train_status = mock.Mock()
+                pending_tx = {
+                    "repo": "oahcom/AiMemoryBrainArchitecture",
+                    "today_branch": "release/2026-12-08",
+                    "tag_base": "v2026.12.08",
+                    "main_before": "b" * 40,
+                    "target_sha": "a" * 40,
+                    **extra,
+                }
+                res = rt.recover_phase2_checkpoint(
+                    fake_gh,
+                    "oahcom/AiMemoryBrainArchitecture",
+                    pending_tx,
+                    Path(td) / "train.lock",
+                    train_status,
+                    load_required_checks_fn=lambda: ("required-check",),
+                    run_phase2_promotion_fn=lambda *_a, **_kw: "v2026.12.08",
+                )
+                self.assertEqual(res["mode"], "recovered_phase2")
+                self.assertEqual(res["next_branch"], "")
+
+    def test_revb_p2_2_format_release_notes_reflects_single_branch_semantics(self) -> None:
+        notes = rt.format_release_notes(
+            tag="v2026.12.08",
+            today_branch="release/2026-12-08",
+            next_branch="release/2026-12-09",
+            main_before="a" * 40,
+            main_after="b" * 40,
+            accepted=[101],
+            ejected=[],
+            skipped=[],
+        )
+        self.assertNotIn("permanently locked", notes)
+        self.assertNotIn("pre-created & locked", notes)
+        self.assertIn("single daily branch", notes)
+        self.assertIn("not pre-created", notes)
+        self.assertIn("release/2026-12-08", notes)
+        self.assertIn("release/2026-12-09", notes)
 
 
 if __name__ == "__main__":

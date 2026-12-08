@@ -32,6 +32,11 @@ def status_path_for_lock(lock_file: str) -> Path:
     return Path(lock_file).parent / "status.json"
 
 
+def tx_checkpoint_path_for_lock(lock_file: str) -> Path:
+    lock_path = Path(lock_file)
+    return lock_path.with_suffix(lock_path.suffix + ".tx.json")
+
+
 def _safe_error(value: str) -> str:
     text = str(value or "")
 
@@ -263,6 +268,8 @@ def classify_train_state(
     staging_branch_active: bool,
     local_status: Optional[Dict[str, Any]] = None,
     now: Optional[dt.datetime] = None,
+    today_branch_exists: bool = True,
+    recovery_pending: bool = False,
 ) -> Dict[str, Any]:
     local_running = (
         isinstance(local_status, dict)
@@ -319,6 +326,14 @@ def classify_train_state(
         state = "TRAIN_RUNNING"
         active = None
         reason = "Release train is running; wait for it to finish."
+    elif recovery_pending:
+        state = "RECOVERY_PENDING"
+        active = None
+        reason = "Unfinished Phase 2 transaction checkpoint (.tx.json) is pending recovery; wait for recovery to complete."
+    elif not today_branch_exists:
+        state = "WAITING_PRIOR_RELEASE"
+        active = None
+        reason = f"Today's integration branch {today_branch} does not exist yet; wait for prior release promotion."
     elif not today_branch_locked:
         state = "OPEN_FOR_INTEGRATION"
         active = today_branch
@@ -375,7 +390,7 @@ def evaluate_pr_boarding(
 
     train = train_state.get("train_status")
 
-    if train in ("TRAIN_RUNNING", "LOCKED_UNEXPECTED"):
+    if train in ("TRAIN_RUNNING", "LOCKED_UNEXPECTED", "RECOVERY_PENDING", "WAITING_PRIOR_RELEASE"):
         reasons.append(f"Train state blocks boarding: {train}.")
 
     if state != "open":
@@ -466,6 +481,10 @@ def evaluate_pr_boarding(
     # Select exactly one action using deterministic blocker priority.
     if train == "TRAIN_RUNNING":
         next_action = "Wait for the release train to finish, then rerun preflight."
+    elif train == "RECOVERY_PENDING":
+        next_action = "Wait for pending Phase 2 recovery to finish, then rerun preflight."
+    elif train == "WAITING_PRIOR_RELEASE":
+        next_action = "Wait for the prior release branch to finish promoting and today's branch to open, then rerun preflight."
     elif train == "LOCKED_UNEXPECTED":
         next_action = "Resolve the unexpected branch lock, then rerun preflight."
     elif state != "open":
@@ -590,11 +609,24 @@ def run_preflight(
             local = fallback
             local_path = default_path
 
+    tx_path = tx_checkpoint_path_for_lock(lock_file)
+    try:
+        recovery_pending = tx_path.exists()
+    except OSError:
+        recovery_pending = False
+
     tag_ref = _gh_optional(f"repos/{repo}/git/ref/tags/{tag}")
     protection = _gh_optional(
         f"repos/{repo}/branches/"
         f"{urllib.parse.quote(today, safe='')}/protection"
     )
+    if protection is not None:
+        today_exists = True
+    else:
+        today_ref = _gh_optional(
+            f"repos/{repo}/git/ref/heads/{urllib.parse.quote(today, safe='/')}"
+        )
+        today_exists = today_ref is not None
     refs = _gh_api(
         f"repos/{repo}/git/matching-refs/heads/release-staging/"
     )
@@ -624,6 +656,8 @@ def run_preflight(
         staging_branch_active=staging_active,
         local_status=local,
         now=now,
+        today_branch_exists=today_exists,
+        recovery_pending=recovery_pending,
     )
 
     result: Dict[str, Any] = {

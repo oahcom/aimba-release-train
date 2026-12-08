@@ -6,12 +6,14 @@ import subprocess
 import tempfile
 import unittest
 from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
 from scripts.ci.release_train_integration import eject_replay_failures, initialize_staging_branch
 from scripts.ci.release_train_phase2 import run_phase2_promotion
+from scripts.ci.release_train_selection import CST
 
 
 class LocalGit:
@@ -122,6 +124,7 @@ class Phase2DAGTests(unittest.TestCase):
             self.gh, str(self.work), tx, self.lock_path, ["required-check"],
             self.write_checkpoint, self.clear_checkpoint,
             retarget or (lambda _gh, _old, _new: []),
+            now=datetime(2026, 12, 6, 22, 0, tzinfo=CST),
         )
 
     def test_a_zero_pr_promotion(self):
