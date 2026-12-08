@@ -81,6 +81,8 @@ def write_train_status(
     error: str = "",
     started_at: str = "",
     pid: Optional[int] = None,
+    rotation_blocked: bool = False,
+    rotation_blockers: Sequence[str] = (),
 ) -> bool:
     path = Path(status_path)
     now = dt.datetime.now(dt.timezone.utc).isoformat()
@@ -114,6 +116,8 @@ def write_train_status(
         "started_at": str(started_at),
         "updated_at": now,
         "pid": int(pid if pid is not None else os.getpid()),
+        "rotation_blocked": bool(rotation_blocked),
+        "rotation_blockers": [_safe_error(item) for item in rotation_blockers],
     }
 
     tmp = None
@@ -199,6 +203,8 @@ class _TrainStatusScope:
         accepted_prs: Sequence[Any] = (),
         ejected_prs: Sequence[Any] = (),
         error: str = "",
+        rotation_blocked: bool = False,
+        rotation_blockers: Sequence[str] = (),
     ) -> None:
         if self.dry_run or not self.running:
             return
@@ -210,6 +216,8 @@ class _TrainStatusScope:
             "accepted_prs": accepted_prs,
             "ejected_prs": ejected_prs,
             "error": error,
+            "rotation_blocked": rotation_blocked,
+            "rotation_blockers": rotation_blockers,
         }
         self.finished = True
 

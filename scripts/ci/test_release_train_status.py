@@ -135,9 +135,12 @@ class WriteReadTests(unittest.TestCase):
                     "schema_version", "state", "phase", "today_branch",
                     "next_branch", "target_sha", "accepted_prs",
                     "ejected_prs", "error", "started_at", "updated_at", "pid",
+                    "rotation_blocked", "rotation_blockers",
                 },
             )
             self.assertEqual(data["error"], "[REDACTED]")
+            self.assertFalse(data["rotation_blocked"])
+            self.assertEqual(data["rotation_blockers"], [])
             self.assertFalse(list(Path(td).glob(".release-status-*")))
 
     def test_unwritable_path_is_best_effort(self):

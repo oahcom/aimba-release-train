@@ -279,7 +279,7 @@ class ReleaseTrainTests(unittest.TestCase):
         gh._git_remote.side_effect = [
             "a" * 40 + "\trefs/heads/release/2026-12-07\n", ""
         ]
-        gh._run.return_value = "36"
+        gh._run.side_effect = ["a" * 40, "36"]
         self.assertEqual(
             earlier_unpromoted_release_branches(gh, "/tmp/work", "b" * 40, date(2026, 12, 8)),
             ["release/2026-12-07 (ahead=36)"],
@@ -288,6 +288,156 @@ class ReleaseTrainTests(unittest.TestCase):
             ["fetch", "origin", "+refs/heads/release/2026-12-07:refs/remotes/origin/release/2026-12-07"],
             cwd="/tmp/work",
         )
+
+
+    def test_earlier_unpromoted_branch_fetch_sha_mismatch_fails_closed(self) -> None:
+        from unittest import mock
+        gh = mock.Mock()
+        gh._git_remote.return_value = "a" * 40 + "\trefs/heads/release/2026-12-07\n"
+        gh._run.return_value = "b" * 40
+        with self.assertRaisesRegex(RuntimeError, "moved during rotation check"):
+            earlier_unpromoted_release_branches(gh, "/tmp/work", "c" * 40, date(2026, 12, 8))
+        gh._run.assert_called_once_with(
+            ["git", "rev-parse", "refs/remotes/origin/release/2026-12-07"], cwd="/tmp/work"
+        )
+
+    def test_ensure_branch_locks_locks_yesterday_and_older_date_branches(self) -> None:
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest import mock
+        from scripts.ci import release_train as rt
+        with TemporaryDirectory() as td:
+            lock_path = Path(td) / "train.lock"
+            with mock.patch.object(rt, "GitHubCLI") as gh_cls, mock.patch.object(
+                rt, "load_required_checks", return_value=("required-check",)
+            ):
+                gh = gh_cls.return_value
+                gh.branch_exists.return_value = False
+                gh.tag_exists.return_value = False
+                gh._git_remote.return_value = (
+                    "a" * 40 + "\trefs/heads/release/2026-12-07\n"
+                    + "b" * 40 + "\trefs/heads/release/2026-12-06\n"
+                )
+                result = rt.ensure_branch_locks(
+                    "oahcom/aimba-release-train", now=datetime(2026, 12, 8, 18, tzinfo=timezone.utc),
+                    lock_file=str(lock_path), sync_active_branches=False,
+                )
+            self.assertEqual(result["locked_branches"], ["main", "release/2026-12-06", "release/2026-12-07"])
+            locked_calls = [c for c in gh.reconcile_integration_release_protection.call_args_list if c.kwargs.get("locked")]
+            self.assertEqual({c.args[0] for c in locked_calls}, {"release/2026-12-06", "release/2026-12-07"})
+
+    def test_ensure_branch_locks_does_not_touch_checkpoint_owned_branch(self) -> None:
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest import mock
+        from scripts.ci import release_train as rt
+        with TemporaryDirectory() as td:
+            lock_path = Path(td) / "train.lock"
+            lock_path.touch()
+            rt._write_tx_checkpoint(lock_path, {
+                "today_branch": "release/2026-12-08", "next_branch": "release/2026-12-09",
+                "target_sha": "d" * 40, "completed_stages": [],
+            })
+            with mock.patch.object(rt, "GitHubCLI") as gh_cls, mock.patch.object(
+                rt, "load_required_checks", return_value=("required-check",)
+            ):
+                gh = gh_cls.return_value
+                gh.branch_exists.side_effect = lambda branch: branch == "release/2026-12-08"
+                gh.tag_exists.return_value = False
+                gh._git_remote.return_value = (
+                    "a" * 40 + "\trefs/heads/release/2026-12-07\n"
+                    + "b" * 40 + "\trefs/heads/release/2026-12-06\n"
+                )
+                result = rt.ensure_branch_locks(
+                    "oahcom/aimba-release-train", now=datetime(2026, 12, 8, 18, tzinfo=timezone.utc),
+                    lock_file=str(lock_path), sync_active_branches=False,
+                )
+            locked_names = [c.args[0] for c in gh.reconcile_integration_release_protection.call_args_list if c.kwargs.get("locked")]
+            self.assertIn("release/2026-12-06", locked_names)
+            self.assertIn("release/2026-12-07", locked_names)
+            self.assertNotIn("release/2026-12-08", locked_names)
+            self.assertNotIn("release/2026-12-09", locked_names)
+            self.assertIn("release/2026-12-07", result["locked_branches"])
+
+    def test_ensure_branch_locks_skips_entirely_when_train_flock_is_active(self) -> None:
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest import mock
+        from scripts.ci import release_train as rt
+        with TemporaryDirectory() as td:
+            with mock.patch.object(rt.fcntl, "flock", side_effect=BlockingIOError), mock.patch.object(
+                rt, "_read_lock_hold_age", return_value=10
+            ), mock.patch.object(rt, "GitHubCLI") as gh_cls:
+                result = rt.ensure_branch_locks("oahcom/aimba-release-train", lock_file=str(Path(td) / "train.lock"))
+            self.assertEqual(result["status"], "skipped_train_active")
+            gh_cls.assert_not_called()
+
+    def test_rotation_block_is_fail_closed_end_to_end_and_cli_exit_is_nonzero(self) -> None:
+        import contextlib
+        import io
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+        from scripts.ci import release_train as rt
+        with tempfile.TemporaryDirectory() as td:
+            ensure_branch = mock.Mock()
+            def fake_run(self, args, **kwargs):
+                if args[:3] == ["git", "rev-parse", "HEAD"]:
+                    return "f" * 40
+                if args[:2] == ["git", "rev-parse"] and str(args[2]).startswith("refs/remotes/origin/release/"):
+                    return "e" * 40
+                if args[:3] == ["git", "rev-list", "--count"]:
+                    return "1"
+                return ""
+            def fake_remote(self, args, **kwargs):
+                if args[:1] == ["ls-remote"]:
+                    return "e" * 40 + "\trefs/heads/release/2026-12-07\n"
+                return ""
+            common = [
+                mock.patch.object(rt.GitHubCLI, "_git_remote", new=fake_remote),
+                mock.patch.object(rt.GitHubCLI, "_run", new=fake_run),
+                mock.patch.object(rt.GitHubCLI, "branch_exists", return_value=False),
+                mock.patch.object(rt.GitHubCLI, "list_ready_prs", return_value=[]),
+                mock.patch.object(rt.GitHubCLI, "set_branch_lock", return_value=None),
+                mock.patch.object(rt.GitHubCLI, "reconcile_main_protection", return_value=None),
+                mock.patch.object(rt.GitHubCLI, "reconcile_integration_release_protection", return_value=None),
+                mock.patch.object(rt.GitHubCLI, "ensure_branch", new=ensure_branch),
+                mock.patch.object(rt, "load_required_checks", return_value=("required-check",)),
+                mock.patch.object(rt.ra, "load_release_owners_from_git", return_value={}),
+            ]
+            with contextlib.ExitStack() as stack:
+                for patcher in common:
+                    stack.enter_context(patcher)
+                result = rt.run_release_train(
+                    "oahcom/aimba-release-train", lock_file=str(Path(td) / "direct.lock"),
+                    require_review_evidence=False, session_db=None, release_date=date(2026, 12, 8),
+                    status_file=str(Path(td) / "direct-status.json"),
+                )
+            self.assertTrue(result["rotation_blocked"])
+            self.assertEqual(result["rotation_blockers"], [
+                "today branch missing: release/2026-12-08",
+                "earlier unpromoted branches: release/2026-12-07 (ahead=1)",
+            ])
+            ensure_branch.assert_not_called()
+            status = json.loads((Path(td) / "direct-status.json").read_text())
+            self.assertEqual(status["state"], "blocked")
+            self.assertEqual(status["phase"], "rotation_blocked")
+            self.assertTrue(status["rotation_blocked"])
+            self.assertEqual(status["rotation_blockers"], result["rotation_blockers"])
+
+            ensure_branch.reset_mock()
+            cli_out = io.StringIO()
+            with contextlib.redirect_stdout(cli_out), contextlib.ExitStack() as stack:
+                for patcher in common:
+                    stack.enter_context(patcher)
+                code = rt.main([
+                    "--repo", "oahcom/aimba-release-train", "--allow-missing-review-evidence",
+                    "--session-db", "", "--lock-file", str(Path(td) / "cli.lock"),
+                    "--status-file", str(Path(td) / "cli-status.json"), "--release-date", "2026-12-08",
+                ])
+            self.assertEqual(code, 1)
+            self.assertTrue(json.loads(cli_out.getvalue())["rotation_blocked"])
+            ensure_branch.assert_not_called()
 
     def test_daily_release_branches_and_tag_cst_year_rollover(self) -> None:
         dt = datetime(2026, 12, 31, 14, 0, 0, tzinfo=timezone.utc)

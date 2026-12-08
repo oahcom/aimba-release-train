@@ -197,10 +197,17 @@ def earlier_unpromoted_release_branches(
         branch_date = date.fromisoformat(match.group(1))
         if branch_date >= target_date:
             continue
+        expected_sha = fields[0]
         remote_ref = f"refs/remotes/origin/{branch}"
         gh._git_remote(
             ["fetch", "origin", f"+refs/heads/{branch}:{remote_ref}"], cwd=cwd
         )
+        fetched_sha = gh._run(["git", "rev-parse", remote_ref], cwd=cwd).strip()
+        if fetched_sha != expected_sha:
+            raise RuntimeError(
+                f"Remote branch moved during rotation check: {branch} "
+                f"(ls-remote={expected_sha}, fetched={fetched_sha})"
+            )
         ahead = int(gh._run(
             ["git", "rev-list", "--count", f"{main_sha}..{remote_ref}"], cwd=cwd
         ).strip())
@@ -1551,6 +1558,7 @@ def run_release_train(
         today_branch_exists = gh.branch_exists(today_branch)
         integration_sess_verifier = sess_verifier
         promoted = False
+        rotation_blockers: List[str] = []
         promotion_started = False
         today_branch_unlocked = False
         active_required_for_unlock: Optional[Sequence[str]] = None
@@ -2296,6 +2304,8 @@ def run_release_train(
             "main_after": last_good_sha if promoted else main_sha,
             "candidate_release_sha": last_good_sha,
             "promoted": promoted,
+            "rotation_blocked": bool(rotation_blockers),
+            "rotation_blockers": rotation_blockers,
             "impacted_module_owners": impacted_module_owners,
             "chief_owner": chief_owner,
             "approval_status": approval_decision.reason if approval_decision else "no_changes",
@@ -2305,11 +2315,13 @@ def run_release_train(
             "skipped_prs": [{"number": n, "reason": r} for n, r in skipped],
         }
         _train_status.mark_finished(
-            state="promoted" if promoted else "idle",
-            phase="completed",
+            state="blocked" if rotation_blockers else ("promoted" if promoted else "idle"),
+            phase="rotation_blocked" if rotation_blockers else "completed",
             target_sha=last_good_sha if promoted else main_sha,
             accepted_prs=accepted,
             ejected_prs=ejected,
+            rotation_blocked=bool(rotation_blockers),
+            rotation_blockers=rotation_blockers,
         )
         return result
 
@@ -2324,6 +2336,7 @@ def ensure_branch_locks(
 ) -> Dict[str, Any]:
     """Declarative reconciler with shared flock mutex and Fail-Loud error reporting."""
     lf = None
+    lock_acquired = False
     try:
         if lock_file:
             lp = Path(lock_file)
@@ -2344,15 +2357,26 @@ def ensure_branch_locks(
                     "lock_hold_seconds": int(hold_age),
                     "locked_branches": [],
                 }
+            lock_acquired = True
 
         gh = GitHubCLI(repo, dry_run=False)
         required_checks = load_required_checks()
         today_branch, next_branch = daily_release_branches(now, release_date)
         promoted_today = gh.tag_exists(daily_release_tag(now, release_date))
+        today_date = date.fromisoformat(today_branch.removeprefix("release/"))
         locked: List[str] = []
         errors: List[str] = []
         sync_results: List[Dict[str, Any]] = []
         warnings: List[str] = []
+        active_tx_branches: set[str] = set()
+        if lock_acquired and lock_file:
+            checkpoint = _load_tx_checkpoint(Path(lock_file))
+            if checkpoint:
+                for key, value in checkpoint.items():
+                    if key.endswith("_branch") and isinstance(value, str) and re.fullmatch(
+                        r"release/\d{4}-\d{2}-\d{2}", value
+                    ):
+                        active_tx_branches.add(value)
         try:
             gh.reconcile_main_protection(required_checks, locked=True)
             locked.append("main")
@@ -2360,6 +2384,8 @@ def ensure_branch_locks(
             errors.append(f"main: {exc}")
         for br in (today_branch, next_branch):
             try:
+                if br in active_tx_branches:
+                    continue  # Phase 2 recovery owns this branch; watchdog must not alter it.
                 if not gh.branch_exists(br):
                     continue  # branch not created yet
                 branch_locked = should_keep_release_branch_locked(
@@ -2382,6 +2408,32 @@ def ensure_branch_locks(
                         print(str(warning), file=sys.stderr)
             except Exception as exc:
                 errors.append(f"{br}: {exc}")
+        # Historical date branches are no longer active integration branches.
+        # A pending Phase 2 checkpoint is the sole exception: recovery owns it.
+        if lock_acquired:
+            try:
+                refs = gh._git_remote(
+                    ["ls-remote", "--heads", "origin", "refs/heads/release/*"]
+                )
+                historical = set()
+                for line in refs.splitlines():
+                    fields = line.split()
+                    if len(fields) != 2:
+                        continue
+                    branch = fields[1].removeprefix("refs/heads/")
+                    match = re.fullmatch(r"release/(\d{4}-\d{2}-\d{2})", branch)
+                    if match and date.fromisoformat(match.group(1)) < today_date:
+                        historical.add(branch)
+                for br in sorted(historical - active_tx_branches):
+                    try:
+                        gh.reconcile_integration_release_protection(
+                            br, required_checks, locked=True
+                        )
+                        locked.append(br)
+                    except Exception as exc:
+                        errors.append(f"{br}: {exc}")
+            except Exception as exc:
+                errors.append(f"historical release branches: {exc}")
         if errors:
             raise RuntimeError("Watchdog reconciliation failed: " + "; ".join(errors))
         return {
@@ -2515,7 +2567,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         release_date=args.release_date,
     )
     print(json.dumps(summary, ensure_ascii=False, indent=2))
-    return 0
+    return 1 if summary.get("rotation_blocked") else 0
 
 
 if __name__ == "__main__":
