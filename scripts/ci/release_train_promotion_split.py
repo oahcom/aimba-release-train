@@ -224,8 +224,18 @@ def isolate_and_build_promotion_head(
     if batch_size < 1:
         raise ValueError("batch_size must be >= 1")
     clean_base = _require_hex40(base_sha, "base_sha")
-    _checkout_reset_staging(repo_dir, staging_branch, clean_base)
-
+    branch_ref = f"refs/heads/{staging_branch}"
+    existing_branch = _run_git(repo_dir, ["show-ref", "--verify", "--quiet", branch_ref])
+    if existing_branch.returncode == 0:
+        raise RuntimeError(f"Fail-Closed: temporary staging branch already exists: {staging_branch}")
+    if existing_branch.returncode != 1:
+        raise RuntimeError(f"Fail-Closed: cannot inspect temporary staging branch {staging_branch}")
+    original_branch = _run_git(repo_dir, ["symbolic-ref", "--quiet", "--short", "HEAD"])
+    original_ref = original_branch.stdout.strip() if original_branch.returncode == 0 else ""
+    original_sha = _run_git(repo_dir, ["rev-parse", "HEAD"])
+    if original_sha.returncode != 0:
+        raise RuntimeError("Fail-Closed: cannot preserve original checkout before staging")
+    original_sha = original_sha.stdout.strip()
     current_base = clean_base
     accepted: List[PromotionCandidate] = []
     ejected: List[IsolatedFailure] = []
@@ -234,6 +244,7 @@ def isolate_and_build_promotion_head(
         return _run_git(repo_dir, args)
 
     try:
+        _checkout_reset_staging(repo_dir, staging_branch, clean_base)
         for start in range(0, len(candidates), batch_size):
             chunk = list(candidates[start : start + batch_size])
             chunk_base = current_base
@@ -296,8 +307,23 @@ def isolate_and_build_promotion_head(
             current_base = verified_subset_sha[subset_key]
             accepted.extend(ok_items)
     except Exception:
-        _checkout_reset_staging(repo_dir, staging_branch, clean_base)
+        branch_state = _run_git(repo_dir, ["show-ref", "--verify", "--quiet", branch_ref])
+        if branch_state.returncode == 0:
+            _checkout_reset_staging(repo_dir, staging_branch, clean_base)
+        elif branch_state.returncode != 1:
+            raise RuntimeError(f"Fail-Closed: cannot inspect temporary staging branch {staging_branch}")
         raise
+    finally:
+        restore = _run_git(repo_dir, ["checkout", original_ref] if original_ref else ["checkout", "--detach", original_sha])
+        if restore.returncode != 0:
+            raise RuntimeError(f"Fail-Closed: cannot restore checkout after staging: {restore.stderr.strip()}")
+        branch_state = _run_git(repo_dir, ["show-ref", "--verify", "--quiet", branch_ref])
+        if branch_state.returncode == 0:
+            deleted = _run_git(repo_dir, ["branch", "-D", staging_branch])
+            if deleted.returncode != 0:
+                raise RuntimeError(f"Fail-Closed: cannot clean temporary staging branch {staging_branch}: {deleted.stderr.strip()}")
+        elif branch_state.returncode != 1:
+            raise RuntimeError(f"Fail-Closed: cannot inspect temporary staging branch {staging_branch}: {branch_state.stderr.strip()}")
 
     return current_base, accepted, ejected
 
@@ -322,6 +348,8 @@ def promote_decoupled_batch(
     write_tx_checkpoint: Callable[[Path, Dict[str, Any]], Any] = _write_tx_checkpoint,
     clear_tx_checkpoint: Callable[[Path], Any] = _clear_tx_checkpoint,
     run_phase2_promotion_fn: Callable[..., str] = run_phase2_promotion,
+    on_promotion_started: Optional[Callable[[], None]] = None,
+    fetch_candidate_commit: Optional[Callable[[str], Any]] = None,
 ) -> PromotionSplitResult:
     """Orchestrate decoupled promotion with HOL isolation, patch-id idempotency, and Phase 2 sync.
 
@@ -358,7 +386,9 @@ def promote_decoupled_batch(
             "skipped_idempotent_prs=" + ",".join(f"#{c.pr_number}" for c in skipped_idempotent)
         )
 
-    fetch_commit = lambda sha: gh._git_remote(["fetch", "--no-tags", "origin", "--", sha], cwd=repo_dir)
+    fetch_commit = fetch_candidate_commit or (
+        lambda sha: gh._git_remote(["fetch", "--no-tags", "origin", "--", sha], cwd=repo_dir)
+    )
     verified, evidence_failures = verify_candidate_evidence(
         remaining,
         repo=repo,
@@ -440,6 +470,8 @@ def promote_decoupled_batch(
         "completed_stages": [],
     }
     write_tx_checkpoint(lock_path, phase2_tx)
+    if on_promotion_started is not None:
+        on_promotion_started()
     release_tag = run_phase2_promotion_fn(
         gh,
         repo_dir,
@@ -449,7 +481,9 @@ def promote_decoupled_batch(
         write_tx_checkpoint,
         clear_tx_checkpoint,
         lambda _gh, _old, _new: [],
-        now=now,
+        # Re-evaluate at the official-promotion boundary; the earlier guard timestamp
+        # must not accidentally unlock a release branch after a midnight rollover.
+        now=None,
     )
     return PromotionSplitResult(
         promoted=True,

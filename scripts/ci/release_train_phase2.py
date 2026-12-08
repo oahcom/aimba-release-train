@@ -17,6 +17,8 @@ from release_train_selection import CST, may_unlock_release_date
 
 def assert_not_future_release_branch(today_branch: str, now: Optional[datetime] = None) -> date:
     """Fail-Closed guard: reject malformed or future-dated release/YYYY-MM-DD branches."""
+    if now is not None and (now.tzinfo is None or now.utcoffset() is None):
+        raise RuntimeError("Phase 2 aborted: naive datetime is not an acceptable release-time reference")
     match = re.fullmatch(r"release/(\d{4}-\d{2}-\d{2})", today_branch)
     if not match:
         raise RuntimeError(f"Phase 2 aborted: invalid release branch name {today_branch!r}")

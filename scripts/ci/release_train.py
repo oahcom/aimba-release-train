@@ -75,9 +75,9 @@ from release_train_evidence import (
     verify_owner_session_in_sqlite,
     verify_review_evidence,
 )
-from release_train_check_runs import fetch_check_runs
 from release_train_github import GitHubCLI, wait_for_required_checks
 from release_train_integration import (
+    _invoke_audit_integrated_commits,
     audit_integrated_commits,
     build_integration_protection_payload,
     diagnose_nonstandard_pr_bases,
@@ -114,6 +114,7 @@ from release_train_owner_gate import (
     run_staging_integration_batches,
 )
 from release_train_phase2 import run_phase2_promotion
+from release_train_promotion_entry import promote_approved_candidates
 from release_train_selection import (
     BLOCKING_LABELS,
     CST,
@@ -134,7 +135,6 @@ from release_train_selection import (
     select_eligible_prs,
 )
 
-
 def _get_release_train_status() -> Any:
     """Lazy singleton import of release_train_status to avoid circular imports during module load."""
     existing = sys.modules.get("release_train_status") or sys.modules.get("scripts.ci.release_train_status")
@@ -147,12 +147,10 @@ def _get_release_train_status() -> Any:
     sys.modules.setdefault("scripts.ci.release_train_status", _rts)
     return _rts
 
-
 def __getattr__(name: str) -> Any:
     if name == "release_train_status":
         return _get_release_train_status()
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
 
 def _emit_integration_diagnostics(
     gh: Any,
@@ -168,22 +166,6 @@ def _emit_integration_diagnostics(
         diagnose_nonstandard_fn=diagnose_nonstandard_pr_bases,
     )
 
-
-def _invoke_audit_integrated_commits(
-    audit_fn: Any, commits: Any, fetch_meta: Any, verify_fn: Any, candidates: Dict[str, Any],
-) -> Any:
-    target = getattr(audit_fn, "side_effect", None)
-    try:
-        params = inspect.signature(target if callable(target) else audit_fn).parameters
-    except (TypeError, ValueError):
-        kwargs = candidates
-    else:
-        kwargs = candidates if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()) else {
-            k: v for k, v in candidates.items() if k in params and params[k].kind != inspect.Parameter.POSITIONAL_ONLY
-        }
-    return audit_fn(commits, fetch_meta, verify_fn, **kwargs)
-
-
 def _parse_release_date(value: str) -> date:
     if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
         raise argparse.ArgumentTypeError("release date must be YYYY-MM-DD and not in the future")
@@ -194,7 +176,6 @@ def _parse_release_date(value: str) -> date:
     if parsed > datetime.now(CST).date():
         raise argparse.ArgumentTypeError("release date must be YYYY-MM-DD and not in the future")
     return parsed
-
 
 def run_release_train(
     repo: str,
@@ -435,19 +416,54 @@ def run_release_train(
 
                 # Phase 2: Atomic Commit to Official Branches ONLY after both CI & A-I Approval succeed
                 if approval_decision is not None and approval_decision.approved and last_good_sha != main_sha:
-                    release_tag = execute_phase2_promotion_with_toctou(
-                        gh, repo, tmpdir, lock_path,
-                        tag_base=tag_base, today_branch=today_branch, next_branch=next_branch,
-                        main_sha=main_sha, last_good_sha=last_good_sha,
-                        accepted=accepted, ejected=ejected, skipped=skipped,
-                        approval_decision=approval_decision, active_required=active_required,
-                        on_promotion_started=_mark_promotion_started,
-                        partial_batch=partial_batch,
-                        format_release_notes_fn=format_release_notes,
-                        run_phase2_promotion_fn=run_phase2_promotion, retarget_open_prs_fn=retarget_open_prs,
-                        write_tx_checkpoint_fn=_write_tx_checkpoint, clear_tx_checkpoint_fn=_clear_tx_checkpoint,
-                    )
-                    promoted = True
+                    if not require_review_evidence:
+                        # Explicit diagnostic/emergency opt-out retains the legacy path;
+                        # strict production mode always uses per-candidate split validation.
+                        release_tag = execute_phase2_promotion_with_toctou(
+                            gh, repo, tmpdir, lock_path,
+                            tag_base=tag_base, today_branch=today_branch, next_branch=next_branch,
+                            main_sha=main_sha, last_good_sha=last_good_sha,
+                            accepted=accepted, ejected=ejected, skipped=skipped,
+                            approval_decision=approval_decision, active_required=active_required,
+                            on_promotion_started=_mark_promotion_started,
+                            partial_batch=partial_batch,
+                            format_release_notes_fn=format_release_notes,
+                            run_phase2_promotion_fn=run_phase2_promotion, retarget_open_prs_fn=retarget_open_prs,
+                            write_tx_checkpoint_fn=_write_tx_checkpoint, clear_tx_checkpoint_fn=_clear_tx_checkpoint,
+                        )
+                        promoted = True
+                    else:
+                        split_result = promote_approved_candidates(
+                            gh,
+                            repo=repo,
+                            repo_dir=tmpdir,
+                            lock_path=lock_path,
+                            today_branch=today_branch,
+                            tag_base=tag_base,
+                            expected_main_sha=main_sha,
+                            accepted_prs=accepted,
+                            candidate_prs=[*integrated_prs, *surviving_prs],
+                            required_checks=active_required,
+                            review_verifier=verify_review_evidence,
+                            session_verifier=sess_verifier,
+                            batch_size=batch_size,
+                            timeout_per_pr=timeout_per_pr,
+                            now=target_now,
+                            wait_for_checks=wait_for_required_checks,
+                            on_promotion_started=_mark_promotion_started,
+                            write_tx_checkpoint=_write_tx_checkpoint,
+                            clear_tx_checkpoint=_clear_tx_checkpoint,
+                            run_phase2_promotion=run_phase2_promotion,
+                        )
+                        accepted = list(split_result.accepted_prs)
+                        ejected.extend(
+                            {"number": item.pr_number, "reason": f"{item.stage}: {item.reason}"}
+                            for item in split_result.ejected
+                        )
+                        release_tag = split_result.release_tag
+                        promoted = split_result.promoted
+                        if promoted:
+                            last_good_sha = split_result.promoted_main
             finally:
                 staging_guard.close()
 
@@ -484,7 +500,6 @@ def run_release_train(
         )
         return result
 
-
 def ensure_branch_locks(
     repo: str,
     *,
@@ -509,7 +524,6 @@ def ensure_branch_locks(
         load_tx_checkpoint_fn=_load_tx_checkpoint, validate_checkpoint_fn=_validate_checkpoint_for_watchdog,
     )
 
-
 def emergency_revert_tag(
     repo: str,
     tag: str,
@@ -527,7 +541,6 @@ def emergency_revert_tag(
         load_required_checks_fn=load_required_checks,
         wait_for_required_checks_fn=wait_for_required_checks,
     )
-
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Run daily AIMBA release train (release/YYYY-MM-DD -> main)")
@@ -591,7 +604,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0
-
 
 if __name__ == "__main__":
     raise SystemExit(main())

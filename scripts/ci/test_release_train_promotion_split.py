@@ -9,7 +9,9 @@ from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any, List, Sequence, Tuple
+from unittest import mock
 
+import scripts.ci.release_train as release_train
 from scripts.ci.release_train_locking import _clear_tx_checkpoint, _load_tx_checkpoint, _write_tx_checkpoint
 from scripts.ci.release_train_phase2 import assert_not_future_release_branch, run_phase2_promotion
 from scripts.ci.release_train_promotion_split import (
@@ -86,6 +88,22 @@ class _FakeGitHub:
         _ = notes
         self.created_releases.append((tag, sha))
         return tag
+
+    def set_branch_lock(self, _branch: str, _locked: bool) -> None:
+        pass
+
+    def reconcile_main_protection(self, _checks: Sequence[str], *, locked: bool = True) -> None:
+        _ = locked
+
+    def branch_exists(self, _branch: str) -> bool:
+        return False
+
+    def list_ready_prs(self, *, today_branch: str | None = None) -> List[Any]:
+        _ = today_branch
+        return list(getattr(self, "ready_prs", []))
+
+    def get_check_runs(self, _sha: str) -> List[dict[str, Any]]:
+        return [{"name": "rust-workspace-test", "status": "completed", "conclusion": "success", "app": {"id": 15368}}]
 
 
 def _make_review_verifier(approved_shas: set[str]):
@@ -394,6 +412,180 @@ class PromotionSplitIntegrationTests(unittest.TestCase):
         self.assertEqual(self.gh.created_releases, [])
         self.assertIsNone(_load_tx_checkpoint(self.lock_path))
         self.assertEqual(self.git.run("rev-parse", "HEAD"), self.base)
+
+    def test_7a_staging_branch_is_removed_after_success_and_failure(self) -> None:
+        c1 = self._make_candidate_commit(707, "cleanup.txt", "cleanup\n")
+        staging_ref = "refs/heads/release-staging/split-2026-12-09"
+        result = promote_decoupled_batch(
+            self.gh,
+            repo="oahcom/AiMemoryBrainArchitecture",
+            repo_dir=str(self.work),
+            today_branch=self.today,
+            tag_base="v2026.12.09",
+            candidates=[c1],
+            lock_path=self.lock_path,
+            required_checks=("rust-workspace-test",),
+            review_verifier=_make_review_verifier({c1.head_sha}),
+            verify_candidate_ci=lambda _sha, _subset: (True, []),
+            now=self.now,
+        )
+        self.assertTrue(result.promoted)
+        self.assertEqual(
+            subprocess.run(["git", "show-ref", "--verify", "--quiet", staging_ref], cwd=self.work).returncode,
+            1,
+        )
+
+    def test_7b_naive_datetime_and_cst_utc_boundary_fail_closed(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "naive datetime"):
+            assert_not_future_release_branch(self.today, now=datetime(2026, 12, 9, 0, 30))
+        utc_before_cst_day = datetime.fromisoformat("2026-12-08T15:30:00+00:00")
+        with self.assertRaisesRegex(RuntimeError, "refusing to create or promote future branch"):
+            assert_not_future_release_branch(self.today, now=utc_before_cst_day)
+        cst_after_midnight = datetime.fromisoformat("2026-12-08T16:30:00+00:00")
+        self.assertEqual(assert_not_future_release_branch(self.today, now=cst_after_midnight).isoformat(), "2026-12-09")
+
+    def test_7c_staging_branch_is_removed_when_candidate_ci_raises(self) -> None:
+        candidate = self._make_candidate_commit(708, "ci-error.txt", "ci error\n")
+        staging_ref = "refs/heads/release-staging/split-2026-12-09"
+
+        def fail_ci(_sha: str, _subset: Sequence[PromotionCandidate]) -> Tuple[bool, List[str]]:
+            raise RuntimeError("simulated CI transport failure")
+
+        with self.assertRaisesRegex(RuntimeError, "simulated CI transport failure"):
+            promote_decoupled_batch(
+                self.gh,
+                repo="oahcom/AiMemoryBrainArchitecture",
+                repo_dir=str(self.work),
+                today_branch=self.today,
+                tag_base="v2026.12.09",
+                candidates=[candidate],
+                lock_path=self.lock_path,
+                required_checks=("rust-workspace-test",),
+                review_verifier=_make_review_verifier({candidate.head_sha}),
+                verify_candidate_ci=fail_ci,
+                now=self.now,
+            )
+
+        self.assertEqual(
+            subprocess.run(["git", "show-ref", "--verify", "--quiet", staging_ref], cwd=self.work).returncode,
+            1,
+        )
+        self.assertEqual(self.git.run("branch", "--show-current"), "main")
+
+    def test_production_entry_runs_split_after_owner_gate_and_isolates_bad_candidate(self) -> None:
+        from datetime import date
+        from types import SimpleNamespace
+        from scripts.ci.release_train_selection import CandidatePR, REQUIRED_CHECKS
+
+        root = self.root / "production-entry"
+        bare = root / "origin.git"
+        source = root / "source"
+        root.mkdir(parents=True)
+        subprocess.run(["git", "init", "--bare", str(bare)], check=True, capture_output=True)
+        subprocess.run(["git", "init", "-b", "main", str(source)], check=True, capture_output=True)
+        source_git = _LocalGit(source)
+        source_git.run("config", "user.name", "Release Train Test")
+        source_git.run("config", "user.email", "release-train@example.invalid")
+        base = source_git.commit("base.txt", "base\n", "base")
+        source_git.run("remote", "add", "origin", str(bare))
+        source_git.run("push", "origin", "main")
+
+        candidates: List[CandidatePR] = []
+        candidate_shas: dict[int, str] = {}
+        for index, (number, filename) in enumerate(((1001, "good-before.txt"), (1002, "bad-hol.txt"), (1003, "good-after.txt")), start=1):
+            source_git.run("checkout", "-B", f"pr-{number}", base)
+            sha = source_git.commit(filename, f"PR {number}\n", f"PR #{number}")
+            source_git.run("push", "origin", f"{sha}:refs/pull/{number}/head")
+            candidate_shas[number] = sha
+            candidates.append(CandidatePR(
+                number=number,
+                title=f"PR #{number}",
+                head_sha=sha,
+                created_at=f"2026-12-08T0{index}:00:00Z",
+                is_draft=False,
+                labels=[],
+                checks={name: "success" for name in REQUIRED_CHECKS},
+                comments=[f"review evidence for {sha}"],
+            ))
+        source_git.run("checkout", "main")
+
+        gh = _FakeGitHub(source)
+        gh.ready_prs = candidates
+        real_promote = release_train.promote_approved_candidates
+        real_remote = gh._git_remote
+        call_order: List[str] = []
+        session_db = root / "session.sqlite3"
+        session_db.touch()
+
+        def local_remote(args: Sequence[str], *, cwd: Any = None, timeout: int = 180) -> str:
+            rewritten = [str(bare) if str(arg).startswith("https://github.com/") else str(arg) for arg in args]
+            if rewritten and rewritten[0] == "clone":
+                rewritten[-2] = str(bare)
+            return real_remote(rewritten, cwd=cwd, timeout=timeout)
+
+        gh._git_remote = local_remote  # type: ignore[method-assign]
+
+        def owner_gate(*_args: Any, **_kwargs: Any) -> Tuple[str, List[int], Any, List[Any], List[str], str]:
+            call_order.append("owner_gate")
+            return candidate_shas[1003], [1001, 1002, 1003], SimpleNamespace(approved=True, reason="approved"), [], [], "A"
+
+        def candidate_ci(_fetch: Any, sha: str, **_kwargs: Any) -> Tuple[bool, List[str]]:
+            tree = subprocess.run(
+                ["git", "--git-dir", str(bare), "ls-tree", "-r", "--name-only", sha],
+                text=True,
+                capture_output=True,
+                check=True,
+            ).stdout.splitlines()
+            if "bad-hol.txt" in tree:
+                return False, ["simulated required CI failure for PR #1002"]
+            return True, []
+
+        def split_wrapper(*args: Any, **kwargs: Any) -> Any:
+            call_order.append("split")
+            return real_promote(*args, **kwargs)
+
+        with (
+            mock.patch.object(release_train, "GitHubCLI", return_value=gh),
+            mock.patch.object(release_train, "daily_release_branches", return_value=("release/2026-12-08", "release/2026-12-09")),
+            mock.patch.object(release_train, "daily_release_tag", return_value="v2026.12.08"),
+            mock.patch.object(release_train, "load_required_checks", return_value=tuple(REQUIRED_CHECKS)),
+            mock.patch.object(release_train, "make_sqlite_session_verifier", return_value=mock.Mock()),
+            mock.patch.object(release_train, "run_staging_integration_batches", return_value=(candidate_shas[1003], candidates)),
+            mock.patch.object(release_train, "run_owner_approval_gate", side_effect=owner_gate),
+            mock.patch.object(release_train, "verify_review_evidence", side_effect=lambda _comments, sha, **_kw: (sha in candidate_shas.values(), "verified")),
+            mock.patch.object(release_train, "wait_for_required_checks", side_effect=candidate_ci),
+            mock.patch.object(release_train, "promote_approved_candidates", side_effect=split_wrapper),
+        ):
+            result = release_train.run_release_train(
+                "oahcom/aimba-release-train",
+                dry_run=False,
+                lock_file=str(root / "train.lock"),
+                require_review_evidence=True,
+                session_db=str(session_db),
+                release_date=date(2026, 12, 8),
+            )
+
+        self.assertEqual(call_order, ["owner_gate", "split"])
+        self.assertTrue(result["promoted"])
+        self.assertEqual(result["accepted_prs"], [1001, 1003])
+        self.assertIn(1002, [item["number"] for item in result["ejected_prs"]])
+        self.assertEqual(
+            subprocess.run(["git", "--git-dir", str(bare), "rev-parse", "refs/heads/main"], text=True, capture_output=True, check=True).stdout.strip(),
+            result["main_after"],
+        )
+        self.assertNotIn("bad-hol.txt", subprocess.run(
+            ["git", "--git-dir", str(bare), "ls-tree", "-r", "--name-only", "refs/heads/main"],
+            text=True,
+            capture_output=True,
+            check=True,
+        ).stdout.splitlines())
+        self.assertEqual(
+            subprocess.run(
+                ["git", "--git-dir", str(bare), "show-ref", "--verify", "--quiet", "refs/heads/release-staging/split-2026-12-08"],
+                capture_output=True,
+            ).returncode,
+            1,
+        )
 
     def test_8_phase2_failure_preserves_checkpoint_and_recovers_cleanly(self) -> None:
         c1 = self._make_candidate_commit(801, "recover.txt", "recover\n")
