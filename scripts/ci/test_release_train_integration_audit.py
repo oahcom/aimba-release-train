@@ -668,6 +668,22 @@ class IntegrationProvenanceContractTests(unittest.TestCase):
                 self.assertIn("merge", rejected[0]["reason"])
                 evidence.assert_not_called()
 
+    def test_state_alone_rejects_an_otherwise_perfect_pr(self) -> None:
+        # Every other condition is satisfied: the merged-state check must be
+        # the one that rejects, or deleting it would go unnoticed.
+        sha = "e" * 40
+        commit = {"sha": sha, "subject": "fix: pending (#2916)"}
+
+        (verified, rejected), evidence = self._audit(
+            commit,
+            self._meta(2916, sha, state="OPEN",
+                       merged_at="2026-12-06T00:00:00Z"),
+        )
+
+        self.assertEqual(verified, [])
+        self.assertIn("PR state 'OPEN' is not merged", rejected[0]["reason"])
+        evidence.assert_not_called()
+
     def test_reverse_lookup_cannot_launder_a_main_bound_pr(self) -> None:
         sha = "3" * 40
         commit = {"sha": sha, "subject": "issue reference (#2961)"}
