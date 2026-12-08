@@ -463,6 +463,58 @@ class Fix3MergeHeadAndPointerEvidenceTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("integrated commit is not a single-parent commit", reason)
 
+    def test_valid_head_evidence_falls_through_on_moved_base_and_rejects_tamper(self) -> None:
+        # PR head reviewed on self.base, then integration branch advances before squash-merge (PR #2963 pattern)
+        head = _commit_file(self.root, "pr2963.txt", "reviewed-content\n", "pr head")
+        _git(self.root, "checkout", "--force", self.base)
+        moved_base = _commit_file(self.root, "other.txt", "moved-base\n", "advance integration")
+        _git(self.root, "checkout", "--force", moved_base)
+        _git(self.root, "cherry-pick", head)
+        integrated = _git(self.root, "rev-parse", "HEAD")
+        self.assertNotEqual(
+            _git(self.root, "rev-parse", f"{head}^{{tree}}"),
+            _git(self.root, "rev-parse", f"{integrated}^{{tree}}"),
+        )
+
+        db, ev = _build_so_mcp_db(self.root, head, worker="gemini-worker-2963", insert_worker=False)
+        verifier = make_sqlite_session_verifier(db, repo="example/repo")
+        marker = f"<!-- AIMBA_REVIEW_EVIDENCE: {json.dumps(ev)} -->"
+
+        # (a) Positive: valid headRefOid evidence falls through to merge-tree equivalence and passes
+        ok, reason, via = verify_rebased_review_evidence(
+            [{"body": marker}], head, integrated,
+            review_verifier=rt.verify_review_evidence,
+            session_verifier=verifier,
+            pr_number=2847, repo="example/repo", repo_dir=str(self.root),
+        )
+        self.assertTrue(ok, reason)
+        self.assertEqual(via, "rebase_tree_equivalence")
+        self.assertIn("verified_via=rebase_tree_equivalence", reason)
+
+        # (b) Negative Fail-Closed: 1-byte tamper in integrated commit fails merge-tree after fallthrough
+        tampered = _commit_file(self.root, "pr2963.txt", "reviewed-content!\n", "tampered squash")
+        ok, reason, via = verify_rebased_review_evidence(
+            [{"body": marker}], head, tampered,
+            review_verifier=rt.verify_review_evidence,
+            session_verifier=verifier,
+            pr_number=2847, repo="example/repo", repo_dir=str(self.root),
+        )
+        self.assertFalse(ok)
+        self.assertEqual(via, "")
+        self.assertIn("rebase tree mismatch", reason)
+
+        # (c) Uppercase 40-hex tree_identical_merge_from pointer is normalized and verified
+        upper_ev = {**ev, "head_sha": "f" * 40, "tree_identical_merge_from": head.upper()}
+        ok, reason, via = verify_rebased_review_evidence(
+            [{"body": f"<!-- AIMBA_REVIEW_EVIDENCE: {json.dumps(upper_ev)} -->"}],
+            "f" * 40, integrated,
+            review_verifier=rt.verify_review_evidence,
+            session_verifier=verifier,
+            pr_number=2847, repo="example/repo", repo_dir=str(self.root),
+        )
+        self.assertTrue(ok, reason)
+        self.assertEqual(via, "rebase_tree_equivalence")
+
 
 if __name__ == "__main__":
     unittest.main()
