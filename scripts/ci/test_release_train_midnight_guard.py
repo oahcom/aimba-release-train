@@ -55,8 +55,12 @@ class MidnightReleaseGuardTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             lock_path = Path(td) / "train.lock"
             rt._write_tx_checkpoint(lock_path, {
+                "repo": "oahcom/aimba-release-train",
                 "target_sha": "c" * 40,
+                "main_before": "d" * 40,
                 "today_branch": "release/2026-12-07",
+                "next_branch": "release/2026-12-08",
+                "tag_base": "v2026.12.07",
             })
             calls = []
             fake = mock.Mock()
@@ -79,6 +83,42 @@ class MidnightReleaseGuardTests(unittest.TestCase):
                     lock_file=str(lock_path),
                 )
             self.assertEqual(calls, [("release/2026-12-06", True)])
+
+    def test_corrupt_phase2_checkpoint_fails_closed_without_exempting_history(self) -> None:
+        base_cp = {
+            "repo": "oahcom/aimba-release-train",
+            "target_sha": "c" * 40,
+            "main_before": "d" * 40,
+            "today_branch": "release/2026-12-07",
+            "next_branch": "release/2026-12-08",
+            "tag_base": "v2026.12.07",
+        }
+        bad_cases = {
+            "invalid-sha": {**base_cp, "target_sha": "not-a-sha"},
+            "missing-main-before": {k: v for k, v in base_cp.items() if k != "main_before"},
+            "wrong-repo": {**base_cp, "repo": "oahcom/other-repo"},
+            "invalid-calendar-date": {**base_cp, "today_branch": "release/2026-02-30"},
+            "missing-tag-base": {k: v for k, v in base_cp.items() if k != "tag_base"},
+        }
+        for name, payload in bad_cases.items():
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as td:
+                lock_path = Path(td) / "train.lock"
+                rt._write_tx_checkpoint(lock_path, payload)
+                fake = mock.Mock()
+                fake.tag_exists.return_value = False
+                fake.branch_exists.return_value = False
+                fake._git_remote.return_value = "a" * 40 + "\trefs/heads/release/2026-12-07\n"
+                with (
+                    mock.patch.object(rt, "GitHubCLI", return_value=fake),
+                    mock.patch.object(rt, "load_required_checks", return_value=("required",)),
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "Invalid Phase 2 checkpoint"):
+                        rt.ensure_branch_locks(
+                            "oahcom/aimba-release-train",
+                            now=datetime(2026, 12, 8, tzinfo=rt.CST),
+                            lock_file=str(lock_path),
+                        )
+                fake.reconcile_integration_release_protection.assert_not_called()
 
     def test_ensure_locks_cli_ignores_explicit_yesterday_release_date(self) -> None:
         with mock.patch.object(rt, "ensure_branch_locks", return_value={"status": "ok"}) as ensure:

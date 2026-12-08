@@ -179,6 +179,29 @@ def _may_unlock_unpromoted_release(target_date: date, now: Optional[datetime] = 
     return (now or datetime.now(CST)).astimezone(CST).date() <= target_date
 
 
+def _validate_checkpoint_for_watchdog(checkpoint: Dict[str, Any], repo: str) -> str:
+    sha_re = r"(?:[0-9a-f]{40}|[0-9a-f]{64})"
+    branch_re = r"release/\d{4}-\d{2}-\d{2}"
+    if checkpoint.get("repo") != repo:
+        raise RuntimeError("Invalid Phase 2 checkpoint repo; refusing watchdog reconciliation")
+    for key in ("target_sha", "main_before"):
+        val = checkpoint.get(key)
+        if not isinstance(val, str) or not re.fullmatch(sha_re, val):
+            raise RuntimeError(f"Invalid Phase 2 checkpoint {key}; refusing watchdog reconciliation")
+    tag_base = checkpoint.get("tag_base")
+    if not isinstance(tag_base, str) or not re.fullmatch(r"v\d{4}\.\d{2}\.\d{2}", tag_base):
+        raise RuntimeError("Invalid Phase 2 checkpoint tag_base; refusing watchdog reconciliation")
+    for key in ("today_branch", "next_branch"):
+        val = checkpoint.get(key)
+        if not isinstance(val, str) or not re.fullmatch(branch_re, val):
+            raise RuntimeError(f"Invalid Phase 2 checkpoint {key}; refusing watchdog reconciliation")
+        try:
+            date.fromisoformat(val.removeprefix("release/"))
+        except ValueError as exc:
+            raise RuntimeError(f"Invalid Phase 2 checkpoint {key} date; refusing watchdog reconciliation") from exc
+    return str(checkpoint["today_branch"])
+
+
 @dataclass
 class CandidatePR:
     number: int
@@ -2310,12 +2333,7 @@ def ensure_branch_locks(
         if lock_file:
             checkpoint = _load_tx_checkpoint(Path(lock_file))
             if checkpoint is not None:
-                active_checkpoint_branch = checkpoint.get("today_branch")
-                if not isinstance(active_checkpoint_branch, str) or not re.fullmatch(
-                    r"release/\d{4}-\d{2}-\d{2}", active_checkpoint_branch
-                ):
-                    raise RuntimeError("Invalid Phase 2 checkpoint release branch; refusing watchdog reconciliation")
-                date.fromisoformat(active_checkpoint_branch.removeprefix("release/"))
+                active_checkpoint_branch = _validate_checkpoint_for_watchdog(checkpoint, repo)
         locked: List[str] = []
         errors: List[str] = []
         sync_results: List[Dict[str, Any]] = []
