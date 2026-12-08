@@ -134,7 +134,7 @@ class ReleaseTrainSplitCompatTest(unittest.TestCase):
         fake_gh = mock.Mock()
         fake_gh.tag_exists.return_value = False
         fake_gh.branch_exists.return_value = True
-        fake_gh._git_remote.return_value = ""
+        fake_gh.list_release_branches.return_value = []
         with (
             mock.patch.object(rt, "GitHubCLI", return_value=fake_gh) as gh_cls,
             mock.patch.object(rt, "load_required_checks", return_value=("chk",)) as load_chk,
@@ -378,7 +378,7 @@ class ReleaseTrainSplitCompatTest(unittest.TestCase):
             fake_gh = mock.Mock()
             fake_gh.tag_exists.return_value = False
             fake_gh.branch_exists.return_value = False
-            fake_gh._git_remote.return_value = ""
+            fake_gh.list_release_branches.return_value = []
             with (
                 mock.patch.object(rt, "GitHubCLI", return_value=fake_gh),
                 mock.patch.object(rt, "load_required_checks", return_value=("chk",)),

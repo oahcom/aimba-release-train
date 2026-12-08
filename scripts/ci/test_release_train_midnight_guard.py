@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import fcntl
+import json
 import os
 import tempfile
 import unittest
@@ -23,10 +24,10 @@ class MidnightReleaseGuardTests(unittest.TestCase):
         fake = mock.Mock()
         fake.tag_exists.return_value = False
         fake.branch_exists.return_value = False
-        fake._git_remote.return_value = (
-            "a" * 40 + "\trefs/heads/release/2026-12-07\n"
-            + "b" * 40 + "\trefs/heads/release/2026-12-06\n"
-        )
+        fake.list_release_branches.return_value = [
+            "release/2026-12-07",
+            "release/2026-12-06",
+        ]
         fake.reconcile_integration_release_protection.side_effect = (
             lambda branch, checks, *, locked=False: calls.append((branch, locked))
         )
@@ -36,9 +37,7 @@ class MidnightReleaseGuardTests(unittest.TestCase):
         ):
             rt.ensure_branch_locks("oahcom/aimba-release-train", now=today, lock_file=None)
         self.assertEqual(calls, [("release/2026-12-07", True), ("release/2026-12-06", True)])
-        fake._git_remote.assert_called_once_with(
-            ["ls-remote", "--heads", "https://github.com/oahcom/aimba-release-train.git", "refs/heads/release/*"]
-        )
+        fake.list_release_branches.assert_called_once_with()
 
     def test_busy_flock_skips_watchdog_before_remote_reconciliation(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -69,10 +68,10 @@ class MidnightReleaseGuardTests(unittest.TestCase):
             fake = mock.Mock()
             fake.tag_exists.return_value = False
             fake.branch_exists.return_value = False
-            fake._git_remote.return_value = "".join(
-                f"{sha * 40}\trefs/heads/{branch}\n"
-                for sha, branch in (("a", "release/2026-12-07"), ("b", "release/2026-12-06"))
-            )
+            fake.list_release_branches.return_value = [
+                "release/2026-12-07",
+                "release/2026-12-06",
+            ]
             fake.reconcile_integration_release_protection.side_effect = (
                 lambda branch, checks, *, locked=False: calls.append((branch, locked))
             )
@@ -113,7 +112,7 @@ class MidnightReleaseGuardTests(unittest.TestCase):
                 fake = mock.Mock()
                 fake.tag_exists.return_value = False
                 fake.branch_exists.return_value = False
-                fake._git_remote.return_value = "a" * 40 + "\trefs/heads/release/2026-12-07\n"
+                fake.list_release_branches.return_value = ["release/2026-12-07"]
                 with (
                     mock.patch.object(rt, "GitHubCLI", return_value=fake),
                     mock.patch.object(rt, "load_required_checks", return_value=("required",)),
@@ -174,34 +173,33 @@ class MidnightReleaseGuardTests(unittest.TestCase):
             target, datetime(2026, 12, 7, 23, 59, tzinfo=rt.CST)
         ))
 
-    def test_malformed_nonempty_ls_remote_row_fails_closed(self) -> None:
+    def test_malformed_release_branch_name_fails_closed(self) -> None:
         fake = mock.Mock()
         fake.tag_exists.return_value = False
         fake.branch_exists.return_value = False
-        fake._git_remote.return_value = "not-a-valid-ref-row\n"
+        fake.list_release_branches.return_value = ["release/not-a-date"]
         with (
             mock.patch.object(rt, "GitHubCLI", return_value=fake),
             mock.patch.object(rt, "load_required_checks", return_value=("required",)),
         ):
-            with self.assertRaisesRegex(RuntimeError, "Malformed ls-remote"):
+            with self.assertRaisesRegex(RuntimeError, "Malformed remote release branch name"):
                 rt.ensure_branch_locks(
                     "oahcom/aimba-release-train",
                     now=datetime(2026, 12, 8, tzinfo=rt.CST),
                     lock_file=None,
                 )
 
-
     def test_malformed_or_failing_historical_branch_does_not_block_other_historical_locks(self) -> None:
         calls = []
         fake = mock.Mock()
         fake.tag_exists.return_value = False
         fake.branch_exists.return_value = False
-        fake._git_remote.return_value = (
-            "not-a-valid-ref-row\n"
-            + "a" * 40 + "\trefs/heads/release/2026-12-07\n"
-            + "b" * 40 + "\trefs/heads/release/2026-12-06\n"
-            + "c" * 40 + "\trefs/heads/release/2026-12-05\n"
-        )
+        fake.list_release_branches.return_value = [
+            "release/not-a-date",
+            "release/2026-12-07",
+            "release/2026-12-06",
+            "release/2026-12-05",
+        ]
 
         def _reconcile(branch, checks, *, locked=False):
             calls.append((branch, locked))
@@ -220,7 +218,7 @@ class MidnightReleaseGuardTests(unittest.TestCase):
                     lock_file=None,
                 )
         msg = str(ctx.exception)
-        self.assertIn("Malformed ls-remote", msg)
+        self.assertIn("Malformed remote release branch name", msg)
         self.assertIn("transient 502 on 2026-12-06", msg)
         self.assertEqual(
             calls,
@@ -235,10 +233,10 @@ class MidnightReleaseGuardTests(unittest.TestCase):
             fake = mock.Mock()
             fake.tag_exists.return_value = False
             fake.branch_exists.return_value = False
-            fake._git_remote.return_value = (
-                "a" * 40 + "\trefs/heads/release/2026-12-07\n"
-                + "b" * 40 + "\trefs/heads/release/2026-12-06\n"
-            )
+            fake.list_release_branches.return_value = [
+                "release/2026-12-07",
+                "release/2026-12-06",
+            ]
             fake.reconcile_integration_release_protection.side_effect = (
                 lambda branch, checks, *, locked=False: calls.append((branch, locked))
             )
@@ -257,7 +255,6 @@ class MidnightReleaseGuardTests(unittest.TestCase):
 
 
     def test_ensure_branch_locks_refreshes_lock_metadata_upon_flock_acquire(self) -> None:
-        import json
         import time
 
         with tempfile.TemporaryDirectory() as td:
@@ -270,7 +267,7 @@ class MidnightReleaseGuardTests(unittest.TestCase):
             fake = mock.Mock()
             fake.tag_exists.return_value = False
             fake.branch_exists.return_value = False
-            fake._git_remote.return_value = ""
+            fake.list_release_branches.return_value = []
             fake.reconcile_main_protection.side_effect = lambda *_a, **_kw: observed_age.append(
                 rt._read_lock_hold_age(lock_path)
             )
@@ -285,6 +282,131 @@ class MidnightReleaseGuardTests(unittest.TestCase):
                 )
             self.assertEqual(len(observed_age), 1)
             self.assertLess(observed_age[0], 60.0)
+
+    def test_list_release_branches_merges_paginated_matching_refs_and_handles_empty(self) -> None:
+        gh = rt.GitHubCLI("oahcom/AiMemoryBrainArchitecture")
+        paginated_payload = json.dumps([
+            [
+                {"ref": "refs/heads/release/2026-12-04"},
+                {"ref": "refs/heads/release/2026-12-05"},
+            ],
+            [
+                {"ref": "refs/heads/release/2026-12-05"},
+                {"ref": "refs/heads/release/2026-12-06"},
+            ],
+        ])
+        with mock.patch.object(gh, "_run_with_transient_retry", return_value=paginated_payload) as runner:
+            branches = gh.list_release_branches()
+        self.assertEqual(branches, ["release/2026-12-04", "release/2026-12-05", "release/2026-12-06"])
+        runner.assert_called_once_with([
+            "gh", "api", "--paginate", "--slurp",
+            "repos/oahcom/AiMemoryBrainArchitecture/git/matching-refs/heads/release/?per_page=100",
+        ])
+
+        for empty_payload in ("[]", "[[]]"):
+            with self.subTest(payload=empty_payload):
+                with mock.patch.object(gh, "_run_with_transient_retry", return_value=empty_payload):
+                    self.assertEqual(gh.list_release_branches(), [])
+
+    def test_list_release_branches_accepts_single_page_flat_object_list(self) -> None:
+        gh = rt.GitHubCLI("oahcom/AiMemoryBrainArchitecture")
+        flat_payload = json.dumps([
+            {"ref": "refs/heads/release/2026-12-04"},
+            {"ref": "refs/heads/release/2026-12-05"},
+            {"ref": "refs/heads/release/2026-12-04"},
+        ])
+        with mock.patch.object(gh, "_run_with_transient_retry", return_value=flat_payload):
+            branches = gh.list_release_branches()
+        self.assertEqual(branches, ["release/2026-12-04", "release/2026-12-05"])
+
+    def test_list_release_branches_fails_closed_on_api_or_payload_error(self) -> None:
+        gh = rt.GitHubCLI("oahcom/AiMemoryBrainArchitecture")
+        with mock.patch.object(gh, "_run_with_transient_retry", side_effect=RuntimeError("HTTP 502")):
+            with self.assertRaisesRegex(RuntimeError, "HTTP 502"):
+                gh.list_release_branches()
+
+        bad_payloads = (
+            "not-json",
+            '{"message": "error"}',
+            '["bad-entry"]',
+            "[[1]]",
+            '[{"ref": null}]',
+            '[[{"ref": "refs/heads/main"}]]',
+            '[[{"ref": "refs/heads/release/"}]]',
+        )
+        for bad_payload in bad_payloads:
+            with self.subTest(payload=bad_payload):
+                with mock.patch.object(gh, "_run_with_transient_retry", return_value=bad_payload):
+                    with self.assertRaisesRegex(RuntimeError, "Malformed"):
+                        gh.list_release_branches()
+
+        fake = mock.Mock()
+        fake.tag_exists.return_value = False
+        fake.branch_exists.return_value = False
+        fake.list_release_branches.side_effect = RuntimeError("gh api failed: HTTP 500")
+        with (
+            mock.patch.object(rt, "GitHubCLI", return_value=fake),
+            mock.patch.object(rt, "load_required_checks", return_value=("required",)),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "historical release locks: gh api failed: HTTP 500"):
+                rt.ensure_branch_locks(
+                    "oahcom/AiMemoryBrainArchitecture",
+                    now=datetime(2026, 12, 8, tzinfo=rt.CST),
+                    lock_file=None,
+                )
+
+    def test_invalid_calendar_date_release_branch_fails_closed(self) -> None:
+        for invalid_branch in ("release/2026-02-30", "release/2026-13-01"):
+            with self.subTest(branch=invalid_branch):
+                fake = mock.Mock()
+                fake.tag_exists.return_value = False
+                fake.branch_exists.return_value = False
+                fake.list_release_branches.return_value = [invalid_branch]
+                with (
+                    mock.patch.object(rt, "GitHubCLI", return_value=fake),
+                    mock.patch.object(rt, "load_required_checks", return_value=("required",)),
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "Watchdog reconciliation failed"):
+                        rt.ensure_branch_locks(
+                            "oahcom/AiMemoryBrainArchitecture",
+                            now=datetime(2026, 12, 8, tzinfo=rt.CST),
+                            lock_file=None,
+                        )
+
+    def test_ensure_branch_locks_succeeds_from_non_git_cwd_without_git_ls_remote(self) -> None:
+        seen_commands = []
+
+        def fake_retry(self_gh, args, *, input_text=None, cwd=None, env=None, timeout=None, attempts=4):
+            seen_commands.append(list(args))
+            if args[:2] == ["gh", "api"] and any("matching-refs/heads/release/" in a for a in args):
+                return json.dumps([[{"ref": "refs/heads/release/2026-12-06"}, {"ref": "refs/heads/release/2026-12-08"}]])
+            return "{}"
+
+        orig_cwd = os.getcwd()
+        with tempfile.TemporaryDirectory() as non_git_dir:
+            try:
+                os.chdir(non_git_dir)
+                with (
+                    mock.patch.object(rt, "load_required_checks", return_value=("required",)),
+                    mock.patch.object(rt.GitHubCLI, "_gh_exists", return_value=False),
+                    mock.patch.object(rt.GitHubCLI, "_run_with_transient_retry", new=fake_retry),
+                    mock.patch.object(
+                        rt.GitHubCLI,
+                        "_git_remote",
+                        side_effect=AssertionError("ensure_branch_locks must not invoke _git_remote"),
+                    ),
+                ):
+                    result = rt.ensure_branch_locks(
+                        "oahcom/AiMemoryBrainArchitecture",
+                        now=datetime(2026, 12, 8, 10, tzinfo=rt.CST),
+                        lock_file=None,
+                    )
+            finally:
+                os.chdir(orig_cwd)
+        self.assertEqual(result["status"], "reconciled")
+        self.assertEqual(result["locked_branches"], ["main", "release/2026-12-06"])
+        self.assertFalse(any(cmd and cmd[0] == "git" for cmd in seen_commands))
+        self.assertTrue(any("matching-refs/heads/release/" in " ".join(cmd) for cmd in seen_commands))
 
 
 if __name__ == "__main__":
