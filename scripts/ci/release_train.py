@@ -130,6 +130,7 @@ from release_train_selection import (
     evaluate_checks,
     format_release_notes,
     load_required_checks,
+    resolve_max_commits,
     select_eligible_prs,
 )
 
@@ -208,9 +209,11 @@ def run_release_train(
     session_db: Optional[str] = DEFAULT_SESSION_DB,
     status_file: Optional[str] = None,
     release_date: Optional[date] = None,
+    max_commits: Optional[int] = None,
 ) -> Dict[str, Any]:
     if release_date is not None and release_date > datetime.now(CST).date():
         raise ValueError("release_date cannot be in the future (CST)")
+    effective_max_commits = resolve_max_commits(max_commits)
     rts = _get_release_train_status()
     lock_path = Path(lock_file)
     lock_fd = _open_lock_file(lock_path)
@@ -303,6 +306,7 @@ def run_release_train(
                 "next_branch": next_branch,
                 "tag": tag_base,
                 "batch_size": batch_size,
+                "max_commits": effective_max_commits,
                 "require_review_evidence": require_review_evidence,
                 "scanned_bases": ["main", today_branch],
                 "eligible_prs": [{"number": p.number, "base": p.base_branch, "title": p.title} for p in eligible],
@@ -365,6 +369,7 @@ def run_release_train(
 
             staging_guard.callback(_cleanup_staging_branch)
             integrated_prs: List[CandidatePR] = []
+            batch_state: Dict[str, Any] = {}
             if today_branch_exists:
                 integration_base_sha, integrated_prs = audit_and_replay_integration_branch(
                     gh, repo, tmpdir, main_sha, today_branch, staging_branch, active_required,
@@ -390,7 +395,10 @@ def run_release_train(
                     ),
                     wait_for_checks_fn=wait_for_required_checks,
                     verify_review_evidence_fn=verify_review_evidence,
+                    max_commits=effective_max_commits,
+                    batch_state=batch_state,
                 )
+            partial_batch = bool(batch_state.get("partial_batch"))
             last_good_sha = integration_base_sha
             gh._run(["git", "checkout", "-B", staging_branch, last_good_sha], cwd=tmpdir)
 
@@ -406,7 +414,7 @@ def run_release_train(
 
             try:
                 last_good_sha, surviving_prs = run_staging_integration_batches(
-                    gh, tmpdir, eligible, today_branch, last_good_sha, active_required,
+                    gh, tmpdir, [] if partial_batch else eligible, today_branch, last_good_sha, active_required,
                     batch_size=batch_size, timeout_per_pr=timeout_per_pr,
                     push_staging_fn=_push_staging_branch,
                     wait_for_checks_fn=wait_for_required_checks,
@@ -434,6 +442,7 @@ def run_release_train(
                         accepted=accepted, ejected=ejected, skipped=skipped,
                         approval_decision=approval_decision, active_required=active_required,
                         on_promotion_started=_mark_promotion_started,
+                        partial_batch=partial_batch,
                         format_release_notes_fn=format_release_notes,
                         run_phase2_promotion_fn=run_phase2_promotion, retarget_open_prs_fn=retarget_open_prs,
                         write_tx_checkpoint_fn=_write_tx_checkpoint, clear_tx_checkpoint_fn=_clear_tx_checkpoint,
@@ -456,6 +465,8 @@ def run_release_train(
             "main_after": last_good_sha if promoted else main_sha,
             "candidate_release_sha": last_good_sha,
             "promoted": promoted,
+            "max_commits": effective_max_commits,
+            "partial_batch": partial_batch,
             "impacted_module_owners": impacted_module_owners,
             "chief_owner": chief_owner,
             "approval_status": approval_decision.reason if approval_decision else "no_changes",
@@ -534,6 +545,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--lock-file", default=DEFAULT_LOCK_FILE)
     parser.add_argument("--timeout-per-pr", type=int, default=2700)
     parser.add_argument("--batch-size", type=int, default=4)
+    parser.add_argument("--max-commits", type=int, default=None, help="Max commits per batch (0=unlimited; env AIMBA_MAX_COMMITS_PER_BATCH)")
     parser.add_argument("--allow-missing-review-evidence", action="store_true", help="Diagnostic/emergency opt-out from 2/2 AIMBA_REVIEW_EVIDENCE hard gate")
     parser.add_argument("--require-review-evidence", action="store_true", default=True, help="Enforce strict 3-session AIMBA_REVIEW_EVIDENCE hard gate (default: enabled)")
     parser.add_argument("--chatgpt-eval-cmd", default=None, help="Stateless command reading Owner prompt on stdin and printing ChatGPT response on stdout")
@@ -575,6 +587,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         session_db=args.session_db,
         status_file=args.status_file,
         release_date=args.release_date,
+        max_commits=resolve_max_commits(args.max_commits),
     )
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0

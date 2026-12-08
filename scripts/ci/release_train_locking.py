@@ -226,6 +226,7 @@ def execute_phase2_promotion_with_toctou(
     approval_decision: Any,
     active_required: Sequence[str],
     on_promotion_started: Callable[[], None],
+    partial_batch: bool = False,
     format_release_notes_fn: Callable[..., str] = format_release_notes,
     run_phase2_promotion_fn: Callable[..., str] = run_phase2_promotion,
     retarget_open_prs_fn: Callable[..., Any] = retarget_open_prs,
@@ -255,6 +256,7 @@ def execute_phase2_promotion_with_toctou(
         "repo": repo, "today_branch": today_branch, "next_branch": next_branch,
         "tag_base": tag_base, "main_before": main_sha,
         "target_sha": last_good_sha, "accepted": list(accepted),
+        "partial_batch": bool(partial_batch),
         "release_notes": full_notes, "completed_stages": [],
     }
     write_tx_checkpoint_fn(lock_path, phase2_tx)
