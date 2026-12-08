@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import unittest
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
 from scripts.ci.release_train import (
     CandidatePR,
@@ -13,6 +13,9 @@ from scripts.ci.release_train import (
     bisect_batch,
     daily_release_branches,
     daily_release_tag,
+    earlier_unpromoted_release_branches,
+    parse_release_date,
+    release_rotation_blockers,
     evaluate_checks,
     format_release_notes,
     select_eligible_prs,
@@ -253,6 +256,38 @@ class ReleaseTrainTests(unittest.TestCase):
                 gh._run_with_transient_retry(["gh", "pr", "view", "1"])
         self.assertEqual(nontransient.call_count, 1)
         no_sleep.assert_not_called()
+
+    def test_release_date_cli_parsing_and_invalid_dates(self) -> None:
+        from argparse import ArgumentTypeError
+        self.assertEqual(parse_release_date("2026-12-08"), date(2026, 12, 8))
+        self.assertEqual(daily_release_branches(release_date=date(2026, 12, 8)), ("release/2026-12-08", "release/2026-12-09"))
+        self.assertEqual(daily_release_tag(release_date=date(2026, 12, 8)), "v2026.12.08")
+        for value in ("2026-2-08", "2026-02-30", "20261208", "2026-12-08x"):
+            with self.subTest(value=value), self.assertRaises(ArgumentTypeError):
+                parse_release_date(value)
+
+    def test_missing_today_branch_blocks_next_branch_rotation(self) -> None:
+        from unittest import mock
+        gh = mock.Mock()
+        gh._git_remote.return_value = ""
+        reasons = release_rotation_blockers(gh, "/tmp/work", "a" * 40, "release/2026-12-08", False)
+        self.assertEqual(reasons, ["today branch missing: release/2026-12-08"])
+
+    def test_earlier_unpromoted_release_branch_blocks_rotation(self) -> None:
+        from unittest import mock
+        gh = mock.Mock()
+        gh._git_remote.side_effect = [
+            "a" * 40 + "\trefs/heads/release/2026-12-07\n", ""
+        ]
+        gh._run.return_value = "36"
+        self.assertEqual(
+            earlier_unpromoted_release_branches(gh, "/tmp/work", "b" * 40, date(2026, 12, 8)),
+            ["release/2026-12-07 (ahead=36)"],
+        )
+        gh._git_remote.assert_any_call(
+            ["fetch", "origin", "+refs/heads/release/2026-12-07:refs/remotes/origin/release/2026-12-07"],
+            cwd="/tmp/work",
+        )
 
     def test_daily_release_branches_and_tag_cst_year_rollover(self) -> None:
         dt = datetime(2026, 12, 31, 14, 0, 0, tzinfo=timezone.utc)

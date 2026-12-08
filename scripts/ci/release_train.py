@@ -24,7 +24,7 @@ import sqlite3
 import sys
 import urllib.parse
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -154,16 +154,71 @@ CST = timezone(timedelta(hours=8))
 REVIEW_EVIDENCE_RE = re.compile(r"<!--\s*AIMBA_REVIEW_EVIDENCE:\s*(\{.*?\})\s*-->")
 
 
-def daily_release_branches(now: Optional[datetime] = None) -> Tuple[str, str]:
-    """Return (today_release_branch, next_release_branch) in CST (UTC+8)."""
-    cur = (now or datetime.now(CST)).astimezone(CST)
-    nxt = cur + timedelta(days=1)
-    return f"release/{cur.strftime('%Y-%m-%d')}", f"release/{nxt.strftime('%Y-%m-%d')}"
+def parse_release_date(value: str) -> date:
+    """Parse an exact YYYY-MM-DD date for deterministic cross-midnight recovery."""
+    try:
+        parsed = datetime.strptime(value, "%Y-%m-%d").date()
+    except (TypeError, ValueError) as exc:
+        raise argparse.ArgumentTypeError("release date must be a valid YYYY-MM-DD date") from exc
+    if parsed.isoformat() != value:
+        raise argparse.ArgumentTypeError("release date must use exact YYYY-MM-DD format")
+    return parsed
 
 
-def daily_release_tag(now: Optional[datetime] = None) -> str:
-    cur = (now or datetime.now(CST)).astimezone(CST)
-    return f"v{cur.strftime('%Y.%m.%d')}"
+def daily_release_branches(
+    now: Optional[datetime] = None, release_date: Optional[date] = None
+) -> Tuple[str, str]:
+    """Return release branches for an explicit date or the current CST date."""
+    target = release_date or (now or datetime.now(CST)).astimezone(CST).date()
+    return f"release/{target.isoformat()}", f"release/{target + timedelta(days=1)}"
+
+
+def daily_release_tag(now: Optional[datetime] = None, release_date: Optional[date] = None) -> str:
+    target = release_date or (now or datetime.now(CST)).astimezone(CST).date()
+    return f"v{target.strftime('%Y.%m.%d')}"
+
+
+def earlier_unpromoted_release_branches(
+    gh: Any, cwd: str, main_sha: str, target_date: date
+) -> List[str]:
+    """Find earlier date-named remote release branches with commits absent from main."""
+    refs = gh._git_remote(
+        ["ls-remote", "--heads", "origin", "refs/heads/release/*"], cwd=cwd
+    )
+    blocked: List[str] = []
+    for line in refs.splitlines():
+        fields = line.split()
+        if len(fields) != 2:
+            continue
+        branch = fields[1].removeprefix("refs/heads/")
+        match = re.fullmatch(r"release/(\d{4}-\d{2}-\d{2})", branch)
+        if not match:
+            continue
+        branch_date = date.fromisoformat(match.group(1))
+        if branch_date >= target_date:
+            continue
+        remote_ref = f"refs/remotes/origin/{branch}"
+        gh._git_remote(
+            ["fetch", "origin", f"+refs/heads/{branch}:{remote_ref}"], cwd=cwd
+        )
+        ahead = int(gh._run(
+            ["git", "rev-list", "--count", f"{main_sha}..{remote_ref}"], cwd=cwd
+        ).strip())
+        if ahead > 0:
+            blocked.append(f"{branch} (ahead={ahead})")
+    return sorted(blocked)
+
+
+def release_rotation_blockers(
+    gh: Any, cwd: str, main_sha: str, today_branch: str, today_branch_exists: bool
+) -> List[str]:
+    """Return fail-closed reasons why creating T+1 would skip an unpromoted day."""
+    target_date = date.fromisoformat(today_branch.removeprefix("release/"))
+    reasons = [] if today_branch_exists else [f"today branch missing: {today_branch}"]
+    earlier = earlier_unpromoted_release_branches(gh, cwd, main_sha, target_date)
+    if earlier:
+        reasons.append("earlier unpromoted branches: " + ", ".join(earlier))
+    return reasons
 
 
 @dataclass
@@ -1461,6 +1516,7 @@ def run_release_train(
     approval_issue: Optional[int] = None,
     session_db: Optional[str] = DEFAULT_SESSION_DB,
     status_file: Optional[str] = None,
+    release_date: Optional[date] = None,
 ) -> Dict[str, Any]:
     lock_path = Path(lock_file)
     lock_fd = _open_lock_file(lock_path)
@@ -1476,9 +1532,9 @@ def run_release_train(
         )
         _write_lock_metadata(lf.fileno())
 
-        today_branch, next_branch = daily_release_branches()
+        today_branch, next_branch = daily_release_branches(release_date=release_date)
         _train_status.mark_running(today_branch=today_branch, next_branch=next_branch)
-        tag_base = daily_release_tag()
+        tag_base = daily_release_tag(release_date=release_date)
         gh = GitHubCLI(repo, dry_run=dry_run)
         if require_review_evidence:
             if not session_db or not str(session_db).strip():
@@ -2211,8 +2267,21 @@ def run_release_train(
                 staging_guard.close()
 
             if not promoted:
-                gh.ensure_branch(next_branch, main_sha)
-                gh.reconcile_integration_release_protection(next_branch, active_required, locked=False)
+                rotation_blockers = release_rotation_blockers(
+                    gh, tmpdir, main_sha, today_branch, today_branch_exists
+                )
+                if rotation_blockers:
+                    diagnostic = {
+                        "event": "release_branch_rotation_blocked",
+                        "today_branch": today_branch,
+                        "next_branch": next_branch,
+                        "reasons": rotation_blockers,
+                        "recovery": f"verify the pending release and rerun with --release-date {today_branch.removeprefix('release/')}",
+                    }
+                    print(json.dumps(diagnostic, ensure_ascii=False, sort_keys=True), file=sys.stderr)
+                else:
+                    gh.ensure_branch(next_branch, main_sha)
+                    gh.reconcile_integration_release_protection(next_branch, active_required, locked=False)
             if not promoted and today_branch_exists:
                 # Normal unpromoted exit: propagate unlock failure loudly; exception unwind uses release_guard.
                 _unlock_today_branch_if_unpromoted(propagate_errors=True)
@@ -2251,6 +2320,7 @@ def ensure_branch_locks(
     now: Optional[datetime] = None,
     lock_file: Optional[str] = None,
     sync_active_branches: bool = True,
+    release_date: Optional[date] = None,
 ) -> Dict[str, Any]:
     """Declarative reconciler with shared flock mutex and Fail-Loud error reporting."""
     lf = None
@@ -2277,8 +2347,8 @@ def ensure_branch_locks(
 
         gh = GitHubCLI(repo, dry_run=False)
         required_checks = load_required_checks()
-        today_branch, next_branch = daily_release_branches(now)
-        promoted_today = gh.tag_exists(daily_release_tag(now))
+        today_branch, next_branch = daily_release_branches(now, release_date)
+        promoted_today = gh.tag_exists(daily_release_tag(now, release_date))
         locked: List[str] = []
         errors: List[str] = []
         sync_results: List[Dict[str, Any]] = []
@@ -2398,6 +2468,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--preflight", action="store_true", help="Read-only release train and PR boarding preflight")
     parser.add_argument("--pr", type=int, default=None, help="PR number to inspect during preflight")
     parser.add_argument("--status-file", default=None, help="Optional public release train status JSON")
+    parser.add_argument("--release-date", type=parse_release_date, default=None, help="Target release date (YYYY-MM-DD); defaults to current CST date")
     parser.add_argument("--ensure-locks", action="store_true", help="Watchdog mode: enforce lock_branch=true on main and release/*")
     parser.add_argument("--revert-tag", default=None, help="Emergency forward-revert a released tag (e.g. v2026.12.04) without rewriting main")
     parser.add_argument("--lock-file", default=DEFAULT_LOCK_FILE)
@@ -2425,7 +2496,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             ))
             return 1
     if args.ensure_locks:
-        print(json.dumps(ensure_branch_locks(args.repo, lock_file=args.lock_file), ensure_ascii=False, indent=2))
+        print(json.dumps(ensure_branch_locks(args.repo, lock_file=args.lock_file, release_date=args.release_date), ensure_ascii=False, indent=2))
         return 0
     if args.revert_tag:
         print(json.dumps(emergency_revert_tag(args.repo, args.revert_tag, lock_file=args.lock_file, timeout_seconds=args.timeout_per_pr), ensure_ascii=False, indent=2))
@@ -2441,6 +2512,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         approval_issue=args.approval_issue,
         session_db=args.session_db,
         status_file=args.status_file,
+        release_date=args.release_date,
     )
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0
