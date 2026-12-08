@@ -85,6 +85,7 @@ Verify:
 - Exact reviewed base SHA.
 - Exact reviewed head SHA.
 - Complete diff scope.
+- Preservation of original code design intent, boundary contracts, and defensive invariants (or explicit justification for intentional contract evolution; no symptom-only patches that silently weaken invariants).
 - Verdict.
 - All findings.
 - Resolution evidence.

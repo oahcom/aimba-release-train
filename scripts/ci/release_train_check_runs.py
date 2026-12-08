@@ -6,7 +6,7 @@ from typing import Any, Callable, Dict, List
 
 
 def parse_check_runs(sha: str, out: str) -> List[Dict[str, Any]]:
-    """Validate every slurped page: shape, total_count, check_runs and each run entry."""
+    """Validate every slurped page: shape, total_count, check_runs, and unique positive integer run ids."""
     try:
         payload = json.loads(out)
     except (TypeError, ValueError) as exc:
@@ -39,9 +39,19 @@ def parse_check_runs(sha: str, out: str) -> List[Dict[str, Any]]:
                 raise ValueError(
                     f"Malformed check-run {index}:{run_index} for {sha[:12]}: expected object, got {type(item).__name__}"
                 )
+            run_id = item.get("id")
+            if isinstance(run_id, bool) or not isinstance(run_id, int) or run_id <= 0:
+                raise ValueError(
+                    f"Malformed check-run {index}:{run_index} for {sha[:12]}: id must be a positive integer, got {run_id!r}"
+                )
             runs.append(item)
     if len(totals) != 1:
         raise ValueError(f"Malformed check-runs payload for {sha[:12]}: inconsistent total_count {sorted(totals)}")
+    ids = [run["id"] for run in runs]
+    if len(set(ids)) != len(ids):
+        raise ValueError(
+            f"Incomplete check-runs pagination for {sha[:12]}: {len(ids) - len(set(ids))} duplicate run id(s)"
+        )
     total = totals.pop()
     if len(runs) != total:
         raise ValueError(f"Incomplete check-runs pagination for {sha[:12]}: collected {len(runs)} of {total}")

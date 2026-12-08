@@ -25,6 +25,7 @@ Human 是承担最终责任的决策者。Gemini 仅作为 L0 编排器：
 向 OpenCode 或 ChatGPT worker 派发实现任务时，必须提供不可歧义的任务信封：
 - 仓库必须为 `oahcom/AiMemoryBrainArchitecture`，目标 base 为 `main`，并给出完整 40 位 base SHA。
 - 明确 Issue 编号、六项已回答的审计、验收标准、允许修改路径、禁止/范围外路径及 diff 上限预期。
+- 要求 worker 与 reviewer 在排查 bug、设计方案、编写代码或审查前，必须先阅读并理解原代码的设计意图、边界契约与防御性不变量（或明确论证有意演进的契约变更），拒绝仅修补表象而静默削弱不变量的改动。
 - 明确验证要求和六个准入阻断上下文：`rust-workspace-test`、`BMCP conformance suite (hard gate)`、`GOV-DOC-001 structural checks`、`rt-gates`、`crate-layering`、`Test reachability`。
 - Worker 必须创建目标为 `main` 的 PR；适用时在 PR 正文标注 `BILINGUAL-MANIFEST: COMPLETE`；报告精确 HEAD 和变更文件；随后**停止在 PR 阶段**。不得合并、自审、批准发布或扩大范围。
 - L0 独立检查 PR 元数据、变更路径、精确 HEAD 和必选检查结论。只有上述六个必选上下文阻断准入；无关/提示性检查不能替代它们。

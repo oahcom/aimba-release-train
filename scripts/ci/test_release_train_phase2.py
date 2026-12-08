@@ -132,6 +132,7 @@ class Phase2DAGTests(unittest.TestCase):
         self.assertEqual(seen, [])
         self.assertIn((self.today, False), self.gh.unlocks)
         self.assertNotIn((self.today, True), self.gh.unlocks)
+        self.assertIn((self.today, True), self.gh.protections)
         self.assertTrue(self.cleared)
         self.assertEqual(self.git.run("ls-remote", "origin", "refs/heads/main").split()[0], target)
 
@@ -141,6 +142,7 @@ class Phase2DAGTests(unittest.TestCase):
         retargeted = []
         self.promote(self.tx(target), lambda _gh, old, new: retargeted.append((old, new, 17)) or [17])
         self.assertEqual(retargeted, [(self.today, self.next, 17)])
+        self.assertIn((self.today, True), self.gh.protections)
         self.assertTrue(self.cleared)
 
     def test_c_clean_fast_forward_preserves_integrated_sha_without_cherry_pick(self):

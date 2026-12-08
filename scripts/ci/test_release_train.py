@@ -459,6 +459,85 @@ class ReleaseTrainTests(unittest.TestCase):
             tag = gh.create_github_release("v2026.12.04", target, "notes")
         self.assertEqual(tag, "v2026.12.04")
 
+    def test_create_github_release_creates_when_tag_exists_but_release_missing(self) -> None:
+        from unittest import mock
+        from scripts.ci.release_train import GitHubCLI
+
+        gh = GitHubCLI("oahcom/AiMemoryBrainArchitecture")
+        target = "a" * 40
+        calls = []
+
+        def fake_run(args, **kwargs):
+            calls.append(list(args))
+            if args[:2] == ["gh", "api"] and "git/ref/tags/" in args[2]:
+                return json.dumps({"object": {"type": "commit", "sha": target}})
+            if args[:3] == ["gh", "release", "create"]:
+                return "https://github.com/o/r/releases/tag/v2026.12.04"
+            raise AssertionError(f"Unexpected call: {args}")
+
+        with mock.patch.object(gh, "_run", side_effect=fake_run), \
+             mock.patch.object(gh, "_gh_exists", return_value=False):
+            tag = gh.create_github_release("v2026.12.04", target, "notes")
+
+        self.assertEqual(tag, "v2026.12.04")
+        creates = [c for c in calls if c[:3] == ["gh", "release", "create"]]
+        self.assertEqual(len(creates), 1)
+        self.assertEqual(creates[0][3], "v2026.12.04")
+        self.assertNotIn("--target", creates[0])
+        self.assertIn("--notes", creates[0])
+
+    def test_create_github_release_uses_suffixed_tag_when_target_tag_is_taken(self) -> None:
+        from unittest import mock
+        from scripts.ci.release_train import GitHubCLI
+
+        gh = GitHubCLI("oahcom/AiMemoryBrainArchitecture")
+        target = "b" * 40
+        calls = []
+
+        def fake_run(args, **kwargs):
+            calls.append(list(args))
+            if args[:2] == ["gh", "api"] and "git/ref/tags/v2026.12.04-r2" in args[2]:
+                return json.dumps({"object": {"type": "commit", "sha": target}})
+            if args[:2] == ["gh", "api"] and "git/ref/tags/" in args[2]:
+                return json.dumps({"object": {"type": "commit", "sha": "a" * 40}})
+            if args[:3] == ["gh", "release", "create"]:
+                return "url"
+            raise AssertionError(f"Unexpected call: {args}")
+
+        with mock.patch.object(gh, "_run", side_effect=fake_run), \
+             mock.patch.object(gh, "_gh_exists", return_value=False):
+            tag = gh.create_github_release("v2026.12.04", target, "notes")
+
+        self.assertEqual(tag, "v2026.12.04-r2")
+        creates = [c for c in calls if c[:3] == ["gh", "release", "create"]]
+        self.assertEqual(len(creates), 1)
+        self.assertEqual(creates[0][3], "v2026.12.04-r2")
+
+    def test_release_create_recovery_branch_never_retries(self) -> None:
+        from unittest import mock
+        from scripts.ci.release_train import GitHubCLI
+
+        gh = GitHubCLI("oahcom/AiMemoryBrainArchitecture")
+        target = "a" * 40
+        creates = []
+
+        def fake_run(args, **kwargs):
+            if args[:2] == ["gh", "api"] and "git/ref/tags/" in args[2]:
+                return json.dumps({"object": {"type": "commit", "sha": target}})
+            if args[:3] == ["gh", "release", "create"]:
+                creates.append(list(args))
+                raise RuntimeError("unexpected EOF")
+            raise AssertionError(f"Unexpected call: {args}")
+
+        with mock.patch.object(gh, "_run", side_effect=fake_run), \
+             mock.patch.object(gh, "_gh_exists", return_value=False), \
+             mock.patch("scripts.ci.release_train.time.sleep") as sleep_mock:
+            with self.assertRaisesRegex(RuntimeError, "EOF"):
+                gh.create_github_release("v2026.12.04", target, "notes")
+
+        self.assertEqual(len(creates), 1)
+        sleep_mock.assert_not_called()
+
     def test_lock_age_preserved_across_o_rdwr_contention(self) -> None:
         import os, tempfile, time
         from pathlib import Path
@@ -1044,7 +1123,6 @@ class ReleaseTrainTests(unittest.TestCase):
                      mock.patch.object(GitHubCLI, "set_branch_lock", return_value=None), \
                      mock.patch.object(GitHubCLI, "reconcile_main_protection", return_value=None), \
                      mock.patch.object(GitHubCLI, "ensure_branch", fake_ensure_branch), \
-                     mock.patch.object(GitHubCLI, "protect_and_lock_release_branch", return_value=None), \
                      mock.patch.object(GitHubCLI, "reconcile_integration_release_protection", return_value=None), \
                      mock.patch.object(GitHubCLI, "eject_pr", return_value=None), \
                      mock.patch.object(GitHubCLI, "create_github_release", return_value="v2026.12.04"), \
@@ -1314,7 +1392,6 @@ class ReleaseTrainTests(unittest.TestCase):
                  mock.patch.object(GitHubCLI, "set_branch_lock", return_value=None), \
                  mock.patch.object(GitHubCLI, "reconcile_main_protection", return_value=None), \
                  mock.patch.object(GitHubCLI, "ensure_branch", return_value=None), \
-                 mock.patch.object(GitHubCLI, "protect_and_lock_release_branch", return_value=None), \
                  mock.patch.object(GitHubCLI, "reconcile_integration_release_protection", return_value=None), \
                  mock.patch.object(GitHubCLI, "eject_pr", side_effect=lambda num, rsn: ejected_calls.append(num)), \
                  mock.patch.object(GitHubCLI, "get_check_runs", return_value=[{"name": c, "status": "completed", "conclusion": "success", "app": {"id": 15368}} for c in REQUIRED_CHECKS]), \
@@ -1431,7 +1508,18 @@ class ReleaseTrainTests(unittest.TestCase):
                     ob_sid,
                 )
 
-            with mock.patch.object(GitHubCLI, "_git_remote", fake_git_remote),                  mock.patch.object(GitHubCLI, "list_ready_prs", return_value=[cand_pr]),                  mock.patch.object(GitHubCLI, "branch_exists", return_value=False),                  mock.patch.object(GitHubCLI, "set_branch_lock", return_value=None),                  mock.patch.object(GitHubCLI, "reconcile_main_protection", return_value=None),                  mock.patch.object(GitHubCLI, "ensure_branch", return_value=None),                  mock.patch.object(GitHubCLI, "protect_and_lock_release_branch", return_value=None),                  mock.patch.object(GitHubCLI, "reconcile_integration_release_protection", return_value=None),                  mock.patch.object(GitHubCLI, "eject_pr", return_value=None),                  mock.patch.object(GitHubCLI, "get_check_runs", return_value=[{"name": c, "status": "completed", "conclusion": "success", "app": {"id": 15368}} for c in REQUIRED_CHECKS]),                  mock.patch("scripts.ci.release_train.ra.dispatch_chatgpt_owner_eval_with_session", side_effect=fake_dispatch):
+            with (
+                mock.patch.object(GitHubCLI, "_git_remote", fake_git_remote),
+                mock.patch.object(GitHubCLI, "list_ready_prs", return_value=[cand_pr]),
+                mock.patch.object(GitHubCLI, "branch_exists", return_value=False),
+                mock.patch.object(GitHubCLI, "set_branch_lock", return_value=None),
+                mock.patch.object(GitHubCLI, "reconcile_main_protection", return_value=None),
+                mock.patch.object(GitHubCLI, "ensure_branch", return_value=None),
+                mock.patch.object(GitHubCLI, "reconcile_integration_release_protection", return_value=None),
+                mock.patch.object(GitHubCLI, "eject_pr", return_value=None),
+                mock.patch.object(GitHubCLI, "get_check_runs", return_value=[{"name": c, "status": "completed", "conclusion": "success", "app": {"id": 15368}} for c in REQUIRED_CHECKS]),
+                mock.patch("scripts.ci.release_train.ra.dispatch_chatgpt_owner_eval_with_session", side_effect=fake_dispatch),
+            ):
                 res = run_release_train(
                     "oahcom/AiMemoryBrainArchitecture",
                     dry_run=False,
@@ -1874,7 +1962,6 @@ class ReleaseTrainTests(unittest.TestCase):
                 mock.patch.object(rt.GitHubCLI, "set_branch_lock", return_value=None),
                 mock.patch.object(rt.GitHubCLI, "reconcile_main_protection", return_value=None),
                 mock.patch.object(rt.GitHubCLI, "ensure_branch", return_value=None),
-                mock.patch.object(rt.GitHubCLI, "protect_and_lock_release_branch", return_value=None),
                 mock.patch.object(rt.GitHubCLI, "reconcile_integration_release_protection", return_value=None),
                 mock.patch.object(rt.GitHubCLI, "list_ready_prs", return_value=[cand]),
                 mock.patch.object(rt.GitHubCLI, "branch_exists", return_value=False),
