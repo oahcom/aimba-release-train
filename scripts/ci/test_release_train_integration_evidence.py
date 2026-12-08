@@ -542,6 +542,67 @@ class IntegrationEvidenceContractTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("invalid or too-short evidence head_sha", reason)
 
+    def test_valid_head_evidence_after_target_advance_falls_through_to_merge_tree(self) -> None:
+        reviewed = self.git.commit_file("feature.txt", "reviewed change\n", "pr head commit")
+        self.git.git("checkout", "--force", self.base)
+        parent = self.git.commit_file("unrelated.txt", "concurrent pr\n", "advance release branch")
+        self.git.git("checkout", "--force", parent)
+        (self.git.path / "feature.txt").write_text("reviewed change\n", encoding="utf-8")
+        self.git.git("add", "feature.txt")
+        self.git.git("commit", "-qm", "squash merge pr (#2963)")
+        integrated = self.git.git("rev-parse", "HEAD")
+
+        self.assertNotEqual(
+            self.git.git("rev-parse", f"{reviewed}^{{tree}}"),
+            self.git.git("rev-parse", f"{integrated}^{{tree}}"),
+        )
+        marker, session_verifier = self.real_session_fixture(reviewed)
+
+        ok, reason, via = verify_rebased_review_evidence(
+            [{"body": marker, "createdAt": "2026-12-08T12:00:00Z"}],
+            reviewed,
+            integrated,
+            review_verifier=rt.verify_review_evidence,
+            session_verifier=session_verifier,
+            pr_number=2847,
+            repo="example/repo",
+            repo_dir=self.temp.name,
+        )
+        self.assertTrue(ok, reason)
+        self.assertEqual(via, "rebase_tree_equivalence")
+        self.assertIn("verified_via=rebase_tree_equivalence", reason)
+
+    def test_valid_head_evidence_with_unreviewed_extra_change_fails_closed(self) -> None:
+        reviewed = self.git.commit_file("feature.txt", "reviewed change\n", "pr head commit")
+        self.git.git("checkout", "--force", self.base)
+        parent = self.git.commit_file("unrelated.txt", "concurrent pr\n", "advance release branch")
+        self.git.git("checkout", "--force", parent)
+        (self.git.path / "feature.txt").write_text("reviewed change\n", encoding="utf-8")
+        (self.git.path / "unreviewed.txt").write_text("sneaky edit\n", encoding="utf-8")
+        self.git.git("add", "feature.txt", "unreviewed.txt")
+        self.git.git("commit", "-qm", "tampered squash merge pr (#2963)")
+        integrated = self.git.git("rev-parse", "HEAD")
+
+        self.assertNotEqual(
+            self.git.git("rev-parse", f"{reviewed}^{{tree}}"),
+            self.git.git("rev-parse", f"{integrated}^{{tree}}"),
+        )
+        marker, session_verifier = self.real_session_fixture(reviewed)
+
+        ok, reason, via = verify_rebased_review_evidence(
+            [{"body": marker, "createdAt": "2026-12-08T12:00:00Z"}],
+            reviewed,
+            integrated,
+            review_verifier=rt.verify_review_evidence,
+            session_verifier=session_verifier,
+            pr_number=2847,
+            repo="example/repo",
+            repo_dir=self.temp.name,
+        )
+        self.assertFalse(ok)
+        self.assertEqual(via, "")
+        self.assertIn("rebase tree mismatch", reason)
+
 
 
 if __name__ == "__main__":

@@ -163,9 +163,9 @@ def verify_rebased_review_evidence(
             integrated_tree_sha = integrated_tree.stdout.strip().lower()
             if not _HEX40.fullmatch(reviewed_tree_sha) or not _HEX40.fullmatch(integrated_tree_sha):
                 return False, "reviewed head or integrated commit tree SHA is invalid", ""
-            if reviewed_tree_sha != integrated_tree_sha:
-                return False, "integrated commit tree does not match reviewed head tree", ""
-            return True, str(reason), "head_sha"
+            if reviewed_tree_sha == integrated_tree_sha:
+                return True, str(reason), "head_sha"
+            reason = "integrated commit tree does not match reviewed head tree"
     except Exception as exc:
         reason = f"head evidence verification error: {exc}"
 
