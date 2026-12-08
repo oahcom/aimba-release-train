@@ -404,10 +404,18 @@ class IntegrationEvidenceContractTests(unittest.TestCase):
         )
         self.assertFalse(ok)
 
-        ok, _ = verify_replay_patch_id(
-            valid_sha, valid_sha, "OPEN", repo_dir=self.temp.name,
-        )
-        self.assertFalse(ok)
+        # Only MERGED counts as merged: closed/unmerged spellings must never
+        # slip through the replay gate again (round-3 P2 regression).
+        for state in ("OPEN", "CLOSED", "closed", ""):
+            with self.subTest(state=state):
+                ok, reason = verify_replay_patch_id(
+                    valid_sha, valid_sha, state, repo_dir=self.temp.name,
+                )
+                self.assertFalse(ok)
+                self.assertEqual(
+                    reason,
+                    "replay patch verification requires a merged PR and merge SHA",
+                )
 
         ok, reason = verify_replay_patch_id(
             valid_sha, valid_sha, "MERGED", repo_dir=self.temp.name,

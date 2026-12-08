@@ -226,8 +226,11 @@ def audit_integrated_commits(
                 and isinstance(meta, Mapping)
                 and meta.get("number") != number
             ):
+                returned = meta.get("number")
                 violation = (
-                    f"PR metadata returned for #{meta.get('number')} "
+                    f"PR metadata has no PR number (requested #{number})"
+                    if returned is None
+                    else f"PR metadata returned for #{returned} "
                     f"does not match requested #{number}"
                 )
             else:
