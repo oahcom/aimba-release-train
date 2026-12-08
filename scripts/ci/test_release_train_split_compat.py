@@ -19,6 +19,7 @@ SPLIT_FILES = (
     "release_train_github.py",
     "release_train_locking.py",
     "release_train_owner_gate.py",
+    "release_train_orchestration.py",
 )
 
 

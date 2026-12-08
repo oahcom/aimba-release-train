@@ -106,6 +106,17 @@ from release_train_locking import (
     execute_phase2_promotion_with_toctou,
     recover_phase2_checkpoint,
 )
+from release_train_orchestration import (
+    ReleaseGuardState,
+    TrainRunContext,
+    build_dry_run_summary,
+    build_execute_result,
+    cleanup_staging_branch,
+    clone_main_for_staging,
+    resolve_integration_session_verifier,
+    resolve_review_session_verifier,
+    unlock_today_branch_if_unpromoted,
+)
 from release_train_owner_gate import (
     run_owner_approval_gate,
     run_staging_integration_batches,
@@ -192,6 +203,144 @@ def _parse_release_date(value: str) -> date:
     return parsed
 
 
+def _audit_integration_stage(
+    gh: Any,
+    ctx: TrainRunContext,
+    tmpdir: str,
+    main_sha: str,
+    staging_branch: str,
+    active_required: Sequence[str],
+    *,
+    timeout_per_pr: int,
+    integration_sess_verifier: Optional[Callable[[str, str], Tuple[bool, str]]],
+    ejected: List[Dict[str, Any]],
+    push_staging_fn: Callable[[], None],
+) -> Tuple[str, List[CandidatePR]]:
+    if not ctx.today_branch_exists:
+        return main_sha, []
+    return audit_and_replay_integration_branch(
+        gh, ctx.repo, tmpdir, main_sha, ctx.today_branch, staging_branch, active_required,
+        timeout_per_pr=timeout_per_pr,
+        integration_sess_verifier=integration_sess_verifier,
+        ejected=ejected,
+        push_staging_fn=push_staging_fn,
+        fetch_release_branch_fn=fetch_release_branch,
+        audit_integrated_commits_fn=audit_integrated_commits,
+        invoke_audit_fn=_invoke_audit_integrated_commits,
+        emit_diagnostics_fn=_emit_integration_diagnostics,
+        initialize_staging_branch_fn=initialize_staging_branch,
+        eject_replay_failures_fn=eject_replay_failures,
+        resolve_pr_number_by_commit_sha_fn=lambda r, sha, run_fn, **kw: resolve_pr_number_by_commit_sha(
+            r, sha, run_fn,
+            rate_limit_query_fn=kw.pop("rate_limit_query_fn", lambda: json.loads(gh._run(["gh", "api", "rate_limit"]))),
+            **kw,
+        ),
+        wait_for_checks_fn=wait_for_required_checks,
+        verify_review_evidence_fn=verify_review_evidence,
+    )
+
+
+def _execute_staging_and_promotion(
+    gh: Any,
+    ctx: TrainRunContext,
+    guard_state: ReleaseGuardState,
+    eligible: Sequence[CandidatePR],
+    skipped: Sequence[Tuple[int, str]],
+    *,
+    integration_sess_verifier: Optional[Callable[[str, str], Tuple[bool, str]]],
+    timeout_per_pr: int,
+    batch_size: int,
+    chatgpt_eval_cmd: Optional[str],
+    approval_issue: Optional[int],
+    session_db: Optional[str],
+    train_status: Any,
+) -> Dict[str, Any]:
+    gh.set_branch_lock("main", True)
+    accepted: List[int] = []
+    ejected: List[Dict[str, Any]] = []
+    release_tag: Optional[str] = None
+    with tempfile.TemporaryDirectory(prefix="aimba-release-train-") as tmpdir, contextlib.ExitStack() as staging_guard:
+        active_required, main_sha = clone_main_for_staging(
+            gh, ctx.repo, tmpdir, load_required_checks_fn=load_required_checks
+        )
+        guard_state.active_required_for_unlock = active_required
+        staging_branch = ctx.today_branch.replace("release/", "release-staging/", 1)
+        staging_state = {"pushed": False}
+
+        def _push_staging_branch() -> None:
+            gh._git_remote(["push", "--force", "origin", f"{staging_branch}:refs/heads/{staging_branch}"], cwd=tmpdir)
+            staging_state["pushed"] = True
+
+        staging_guard.callback(lambda: cleanup_staging_branch(gh, tmpdir, staging_branch, staging_state["pushed"]))
+        integration_base_sha, integrated_prs = _audit_integration_stage(
+            gh, ctx, tmpdir, main_sha, staging_branch, active_required,
+            timeout_per_pr=timeout_per_pr, integration_sess_verifier=integration_sess_verifier,
+            ejected=ejected, push_staging_fn=_push_staging_branch,
+        )
+        last_good_sha = integration_base_sha
+        gh._run(["git", "checkout", "-B", staging_branch, last_good_sha], cwd=tmpdir)
+        approval_decision: Optional[ra.ApprovalGateDecision] = None
+        approval_diagnostics: List[Dict[str, Any]] = []
+        impacted_module_owners: List[str] = []
+        chief_owner = "A"
+        try:
+            last_good_sha, surviving_prs = run_staging_integration_batches(
+                gh, tmpdir, eligible, ctx.today_branch, last_good_sha, active_required,
+                batch_size=batch_size, timeout_per_pr=timeout_per_pr,
+                push_staging_fn=_push_staging_branch, wait_for_checks_fn=wait_for_required_checks,
+                ejected=ejected, bisect_batch_fn=bisect_batch,
+            )
+            (
+                last_good_sha, accepted, approval_decision,
+                approval_diagnostics, impacted_module_owners, chief_owner,
+            ) = run_owner_approval_gate(
+                gh, ctx.repo, tmpdir, main_sha, integration_base_sha, last_good_sha,
+                ctx.today_branch, staging_branch, integrated_prs, surviving_prs, active_required,
+                timeout_per_pr=timeout_per_pr, chatgpt_eval_cmd=chatgpt_eval_cmd,
+                approval_issue=approval_issue, session_db=session_db,
+                push_staging_fn=_push_staging_branch, wait_for_checks_fn=wait_for_required_checks,
+                ejected=ejected, verify_owner_session_fn=verify_owner_session_in_sqlite,
+            )
+            if approval_decision is not None and approval_decision.approved and last_good_sha != main_sha:
+                release_tag = execute_phase2_promotion_with_toctou(
+                    gh, ctx.repo, tmpdir, ctx.lock_path,
+                    tag_base=ctx.tag_base, today_branch=ctx.today_branch, next_branch=ctx.next_branch,
+                    main_sha=main_sha, last_good_sha=last_good_sha,
+                    accepted=accepted, ejected=ejected, skipped=skipped,
+                    approval_decision=approval_decision, active_required=active_required,
+                    on_promotion_started=lambda: setattr(guard_state, "promotion_started", True),
+                    format_release_notes_fn=format_release_notes,
+                    run_phase2_promotion_fn=run_phase2_promotion, retarget_open_prs_fn=retarget_open_prs,
+                    write_tx_checkpoint_fn=_write_tx_checkpoint, clear_tx_checkpoint_fn=_clear_tx_checkpoint,
+                )
+                guard_state.promoted = True
+        finally:
+            staging_guard.close()
+
+        if not guard_state.promoted and ctx.today_branch_exists:
+            unlock_today_branch_if_unpromoted(
+                gh, ctx, guard_state, propagate_errors=True,
+                tx_checkpoint_path_fn=_tx_checkpoint_path,
+                may_unlock_fn=_may_unlock_unpromoted_release,
+                load_required_checks_fn=load_required_checks,
+            )
+
+    result = build_execute_result(
+        ctx, main_sha=main_sha, last_good_sha=last_good_sha, promoted=guard_state.promoted,
+        release_tag=release_tag, impacted_module_owners=impacted_module_owners, chief_owner=chief_owner,
+        approval_decision=approval_decision, approval_diagnostics=approval_diagnostics,
+        accepted=accepted, ejected=ejected, skipped=skipped,
+    )
+    train_status.mark_finished(
+        state="promoted" if guard_state.promoted else "idle",
+        phase="completed",
+        target_sha=last_good_sha if guard_state.promoted else main_sha,
+        accepted_prs=accepted,
+        ejected_prs=ejected,
+    )
+    return result
+
+
 def run_release_train(
     repo: str,
     *,
@@ -213,105 +362,58 @@ def run_release_train(
     lock_fd = _open_lock_file(lock_path)
     with (
         os.fdopen(lock_fd, "r+", encoding="utf-8") as lf,
-        rts.train_status_scope(
-            lock_file, dry_run=dry_run, status_file=status_file
-        ) as _train_status,
+        rts.train_status_scope(lock_file, dry_run=dry_run, status_file=status_file) as _train_status,
         contextlib.ExitStack() as release_guard,
     ):
-        _acquire_flock_with_retry(
-            lf.fileno(), lock_file=lock_file, timeout_seconds=30.0
-        )
+        _acquire_flock_with_retry(lf.fileno(), lock_file=lock_file, timeout_seconds=30.0)
         _write_lock_metadata(lf.fileno())
 
-        target_now = datetime.combine(
-            release_date or datetime.now(CST).date(), datetime.min.time(), tzinfo=CST
-        )
-        target_date = target_now.date()
+        target_now = datetime.combine(release_date or datetime.now(CST).date(), datetime.min.time(), tzinfo=CST)
         today_branch, next_branch = daily_release_branches(target_now)
         _train_status.mark_running(today_branch=today_branch, next_branch=next_branch)
         tag_base = daily_release_tag(target_now)
         gh = GitHubCLI(repo, dry_run=dry_run)
-        if require_review_evidence:
-            if not session_db or not str(session_db).strip():
-                raise RuntimeError("Strict release mode requires --session-db (Fail-Closed: cannot skip SQLite provenance verification)")
-            db_p = Path(session_db)
-            if not db_p.is_file():
-                raise RuntimeError(f"Strict release mode session provenance DB missing at {db_p} (Fail-Closed)")
-            sess_verifier = make_sqlite_session_verifier(db_p, repo=repo)
-        else:
-            if not dry_run and (chatgpt_eval_cmd or approval_issue is not None):
-                if not session_db or not str(session_db).strip() or not Path(session_db).is_file():
-                    raise RuntimeError("Owner approval gate requires a readable --session-db for SQLite provenance (Fail-Closed)")
-            sess_verifier = make_sqlite_session_verifier(Path(session_db), repo=repo) if (session_db and Path(session_db).is_file()) else None
+        sess_verifier = resolve_review_session_verifier(
+            repo, session_db, require_review_evidence=require_review_evidence,
+            dry_run=dry_run, chatgpt_eval_cmd=chatgpt_eval_cmd,
+            approval_issue=approval_issue, make_verifier_fn=make_sqlite_session_verifier,
+        )
         today_branch_exists = gh.branch_exists(today_branch)
+        ctx = TrainRunContext(
+            repo=repo, dry_run=dry_run, lock_path=lock_path, target_date=target_now.date(),
+            today_branch=today_branch, next_branch=next_branch, tag_base=tag_base,
+            today_branch_exists=today_branch_exists,
+        )
+        guard_state = ReleaseGuardState()
         integration_sess_verifier = sess_verifier
-        promoted = False
-        promotion_started = False
-        today_branch_unlocked = False
-        active_required_for_unlock: Optional[Sequence[str]] = None
-
-        def _unlock_today_branch_if_unpromoted(*, propagate_errors: bool = False) -> None:
-            nonlocal today_branch_unlocked
-            if today_branch_unlocked or promoted or promotion_started or dry_run:
-                return
-            if _tx_checkpoint_path(lock_path).exists():
-                return
-            if not _may_unlock_unpromoted_release(target_date):
-                return
-            try:
-                if not gh.tag_exists(tag_base):
-                    unlock_required = (
-                        active_required_for_unlock
-                        if active_required_for_unlock is not None
-                        else load_required_checks()
-                    )
-                    gh.reconcile_integration_release_protection(today_branch, unlock_required, locked=False)
-                today_branch_unlocked = True
-            except Exception as unlock_exc:
-                print(f"CRITICAL: failed to unlock {today_branch} during cleanup: {unlock_exc}", file=sys.stderr)
-                if propagate_errors:
-                    today_branch_unlocked = True
-                    raise
-
         if today_branch_exists:
-            if not session_db or not str(session_db).strip() or not Path(session_db).is_file():
-                raise RuntimeError(
-                    "Auditing pre-integrated release commits requires --session-db; "
-                    "the strict 2/2 evidence gate cannot be bypassed"
-                )
-            integration_sess_verifier = make_sqlite_session_verifier(Path(session_db), repo=repo)
-            # Freeze the daytime integration branch before inspecting its contents.
+            integration_sess_verifier = resolve_integration_session_verifier(
+                repo, session_db, make_verifier_fn=make_sqlite_session_verifier
+            )
             if not dry_run:
-                active_required_for_unlock = load_required_checks()
-                release_guard.callback(_unlock_today_branch_if_unpromoted)
-                gh.reconcile_integration_release_protection(today_branch, active_required_for_unlock, locked=True)
+                guard_state.active_required_for_unlock = load_required_checks()
+                release_guard.callback(
+                    lambda: unlock_today_branch_if_unpromoted(
+                        gh, ctx, guard_state, propagate_errors=False,
+                        tx_checkpoint_path_fn=_tx_checkpoint_path,
+                        may_unlock_fn=_may_unlock_unpromoted_release,
+                        load_required_checks_fn=load_required_checks,
+                    )
+                )
+                gh.reconcile_integration_release_protection(today_branch, guard_state.active_required_for_unlock, locked=True)
+
         prs = gh.list_ready_prs(today_branch=today_branch if today_branch_exists else None)
         eligible, skipped = select_eligible_prs(prs, require_review_evidence=require_review_evidence, session_verifier=sess_verifier)
-
         if dry_run:
-            advisory_warnings: List[Dict[str, Any]] = []
-            for p in eligible:
-                ok_rev, rev_reason = verify_review_evidence(p.comments, p.head_sha, session_verifier=sess_verifier, pr_number=p.number, repo=repo)
-                if not ok_rev:
-                    advisory_warnings.append({"number": p.number, "warning": rev_reason})
-            return {
-                "mode": "dry_run",
-                "repo": repo,
-                "today_branch": today_branch,
-                "next_branch": next_branch,
-                "tag": tag_base,
-                "batch_size": batch_size,
-                "require_review_evidence": require_review_evidence,
-                "scanned_bases": ["main", today_branch],
-                "eligible_prs": [{"number": p.number, "base": p.base_branch, "title": p.title} for p in eligible],
-                "skipped_prs": [{"number": n, "reason": r} for n, r in skipped],
-                "review_evidence_warnings": advisory_warnings,
-            }
+            return build_dry_run_summary(
+                ctx, eligible, skipped, batch_size=batch_size,
+                require_review_evidence=require_review_evidence,
+                sess_verifier=sess_verifier, verify_review_evidence_fn=verify_review_evidence,
+            )
 
-        # Cross-process crash recovery: if an unfinished Phase 2 checkpoint exists, resume it first!
         pending_tx = _load_tx_checkpoint(lock_path)
         if pending_tx is not None:
-            promotion_started = True
+            guard_state.promotion_started = True
             return recover_phase2_checkpoint(
                 gh, repo, pending_tx, lock_path, _train_status,
                 load_required_checks_fn=load_required_checks,
@@ -319,157 +421,13 @@ def run_release_train(
                 write_tx_checkpoint_fn=_write_tx_checkpoint, clear_tx_checkpoint_fn=_clear_tx_checkpoint,
             )
 
-        # Enforce freeze on main before starting.
-        gh.set_branch_lock("main", True)
-
-        accepted: List[int] = []
-        ejected: List[Dict[str, Any]] = []
-        release_tag: Optional[str] = None
-        with tempfile.TemporaryDirectory(prefix="aimba-release-train-") as tmpdir, contextlib.ExitStack() as staging_guard:
-            repo_url = f"https://github.com/{repo}.git"
-            ref_repo = os.environ.get("AIMBA_GIT_REFERENCE_REPO", "").strip()
-            clone_args = ["clone", "--no-tags", "--single-branch", "--branch", "main"]
-            if ref_repo and Path(ref_repo).exists():
-                clone_args.extend(["--reference-if-able", ref_repo])
-            gh._git_remote([*clone_args, repo_url, tmpdir])
-            gh._run(["git", "config", "user.name", "aimba-release-train"], cwd=tmpdir)
-            gh._run(["git", "config", "user.email", "release-train@aimba.local"], cwd=tmpdir)
-
-            active_required = load_required_checks(Path(tmpdir))
-            active_required_for_unlock = active_required
-            gh.reconcile_main_protection(active_required, locked=True)
-
-            main_sha = gh._run(["git", "rev-parse", "HEAD"], cwd=tmpdir).strip()
-            integration_base_sha = main_sha
-            staging_branch = today_branch.replace("release/", "release-staging/", 1)
-            staging_pushed = False
-
-            def _push_staging_branch() -> None:
-                nonlocal staging_pushed
-                gh._git_remote(["push", "--force", "origin", f"{staging_branch}:refs/heads/{staging_branch}"], cwd=tmpdir)
-                staging_pushed = True
-
-            def _cleanup_staging_branch() -> None:
-                if not staging_pushed:
-                    return
-                try:
-                    gh._git_remote(["push", "origin", f":refs/heads/{staging_branch}"], cwd=tmpdir, timeout=30)
-                except Exception as exc:
-                    print(
-                        f"WARNING: failed to delete staging branch {staging_branch}: {type(exc).__name__}: {exc}",
-                        file=sys.stderr,
-                    )
-
-            staging_guard.callback(_cleanup_staging_branch)
-            integrated_prs: List[CandidatePR] = []
-            if today_branch_exists:
-                integration_base_sha, integrated_prs = audit_and_replay_integration_branch(
-                    gh, repo, tmpdir, main_sha, today_branch, staging_branch, active_required,
-                    timeout_per_pr=timeout_per_pr,
-                    integration_sess_verifier=integration_sess_verifier,
-                    ejected=ejected,
-                    push_staging_fn=_push_staging_branch,
-                    fetch_release_branch_fn=fetch_release_branch,
-                    audit_integrated_commits_fn=audit_integrated_commits,
-                    invoke_audit_fn=_invoke_audit_integrated_commits,
-                    emit_diagnostics_fn=_emit_integration_diagnostics,
-                    initialize_staging_branch_fn=initialize_staging_branch,
-                    eject_replay_failures_fn=eject_replay_failures,
-                    resolve_pr_number_by_commit_sha_fn=lambda r, sha, run_fn, **kw: resolve_pr_number_by_commit_sha(
-                        r,
-                        sha,
-                        run_fn,
-                        rate_limit_query_fn=kw.pop(
-                            "rate_limit_query_fn",
-                            lambda: json.loads(gh._run(["gh", "api", "rate_limit"])),
-                        ),
-                        **kw,
-                    ),
-                    wait_for_checks_fn=wait_for_required_checks,
-                    verify_review_evidence_fn=verify_review_evidence,
-                )
-            last_good_sha = integration_base_sha
-            gh._run(["git", "checkout", "-B", staging_branch, last_good_sha], cwd=tmpdir)
-
-            promoted = False
-            approval_decision: Optional[ra.ApprovalGateDecision] = None
-            approval_diagnostics: List[Dict[str, Any]] = []
-            impacted_module_owners: List[str] = []
-            chief_owner = "A"
-
-            def _mark_promotion_started() -> None:
-                nonlocal promotion_started
-                promotion_started = True
-
-            try:
-                last_good_sha, surviving_prs = run_staging_integration_batches(
-                    gh, tmpdir, eligible, today_branch, last_good_sha, active_required,
-                    batch_size=batch_size, timeout_per_pr=timeout_per_pr,
-                    push_staging_fn=_push_staging_branch,
-                    wait_for_checks_fn=wait_for_required_checks,
-                    ejected=ejected, bisect_batch_fn=bisect_batch,
-                )
-                (
-                    last_good_sha, accepted, approval_decision,
-                    approval_diagnostics, impacted_module_owners, chief_owner,
-                ) = run_owner_approval_gate(
-                    gh, repo, tmpdir, main_sha, integration_base_sha, last_good_sha,
-                    today_branch, staging_branch, integrated_prs, surviving_prs,
-                    active_required, timeout_per_pr=timeout_per_pr,
-                    chatgpt_eval_cmd=chatgpt_eval_cmd, approval_issue=approval_issue,
-                    session_db=session_db, push_staging_fn=_push_staging_branch,
-                    wait_for_checks_fn=wait_for_required_checks, ejected=ejected,
-                    verify_owner_session_fn=verify_owner_session_in_sqlite,
-                )
-
-                # Phase 2: Atomic Commit to Official Branches ONLY after both CI & A-I Approval succeed
-                if approval_decision is not None and approval_decision.approved and last_good_sha != main_sha:
-                    release_tag = execute_phase2_promotion_with_toctou(
-                        gh, repo, tmpdir, lock_path,
-                        tag_base=tag_base, today_branch=today_branch, next_branch=next_branch,
-                        main_sha=main_sha, last_good_sha=last_good_sha,
-                        accepted=accepted, ejected=ejected, skipped=skipped,
-                        approval_decision=approval_decision, active_required=active_required,
-                        on_promotion_started=_mark_promotion_started,
-                        format_release_notes_fn=format_release_notes,
-                        run_phase2_promotion_fn=run_phase2_promotion, retarget_open_prs_fn=retarget_open_prs,
-                        write_tx_checkpoint_fn=_write_tx_checkpoint, clear_tx_checkpoint_fn=_clear_tx_checkpoint,
-                    )
-                    promoted = True
-            finally:
-                staging_guard.close()
-
-            if not promoted and today_branch_exists:
-                # Normal unpromoted exit: propagate unlock failure loudly; exception unwind uses release_guard.
-                _unlock_today_branch_if_unpromoted(propagate_errors=True)
-
-        result = {
-            "mode": "execute",
-            "repo": repo,
-            "today_branch": today_branch,
-            "next_branch": next_branch,
-            "release_tag": release_tag,
-            "main_before": main_sha,
-            "main_after": last_good_sha if promoted else main_sha,
-            "candidate_release_sha": last_good_sha,
-            "promoted": promoted,
-            "impacted_module_owners": impacted_module_owners,
-            "chief_owner": chief_owner,
-            "approval_status": approval_decision.reason if approval_decision else "no_changes",
-            "approval_diagnostics": approval_diagnostics,
-            "accepted_prs": accepted,
-            "ejected_prs": ejected,
-            "skipped_prs": [{"number": n, "reason": r} for n, r in skipped],
-        }
-        _train_status.mark_finished(
-            state="promoted" if promoted else "idle",
-            phase="completed",
-            target_sha=last_good_sha if promoted else main_sha,
-            accepted_prs=accepted,
-            ejected_prs=ejected,
+        return _execute_staging_and_promotion(
+            gh, ctx, guard_state, eligible, skipped,
+            integration_sess_verifier=integration_sess_verifier,
+            timeout_per_pr=timeout_per_pr, batch_size=batch_size,
+            chatgpt_eval_cmd=chatgpt_eval_cmd, approval_issue=approval_issue,
+            session_db=session_db, train_status=_train_status,
         )
-        return result
-
 
 def ensure_branch_locks(
     repo: str,
