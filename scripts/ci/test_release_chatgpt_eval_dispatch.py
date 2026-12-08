@@ -1,0 +1,320 @@
+"""Unit tests for scripts/ci/chatgpt_eval_dispatch.py."""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+_CI_DIR = str(Path(__file__).resolve().parent)
+if _CI_DIR not in sys.path:
+    sys.path.insert(0, _CI_DIR)
+
+import chatgpt_eval_dispatch as disp
+
+
+class _FakeSoMcpClient:
+    """In-memory fake for ChatGPTDirectClient covering enqueue, get_job, and read_session."""
+
+    def __init__(self, job_outcomes: list[dict], session_pages: dict[tuple[str, int | None], dict]):
+        self.job_outcomes = list(job_outcomes)
+        self.session_pages = dict(session_pages)
+        self.enqueued: list[dict] = []
+        self._jobs: dict[str, dict] = {}
+        self._seq = 0
+
+    def enqueue(self, *, principal_id: str, tenant_id: str, operation: str, arguments: dict, idempotency_key: str) -> dict:
+        self._seq += 1
+        job_id = f"job-{self._seq}"
+        self.enqueued.append(
+            {
+                "job_id": job_id,
+                "principal_id": principal_id,
+                "tenant_id": tenant_id,
+                "operation": operation,
+                "arguments": dict(arguments),
+                "idempotency_key": idempotency_key,
+            }
+        )
+        self._jobs[job_id] = self.job_outcomes.pop(0)
+        return {"job_id": job_id}
+
+    def get_job(self, *, principal_id: str, tenant_id: str, job_id: str) -> dict:
+        return self._jobs[job_id]
+
+    def read_session(
+        self,
+        *,
+        principal_id: str,
+        tenant_id: str,
+        conversation_id: str,
+        limit: int = 10,
+        message_id: str | None = None,
+        content_offset: int | None = None,
+    ) -> dict:
+        return self.session_pages[(conversation_id, content_offset)]
+
+
+class TestResolveAccount(unittest.TestCase):
+    def test_defaults_to_auto_without_env_override(self) -> None:
+        self.assertEqual(disp._resolve_account({}), "auto")
+        self.assertEqual(disp._resolve_account({"AIMBA_OWNER_ACCOUNT": ""}), "auto")
+        self.assertEqual(disp._resolve_account({"AIMBA_OWNER_ACCOUNT": "   "}), "auto")
+        self.assertEqual(disp._resolve_account({"AIMBA_OWNER_ACCOUNT": "AUTO"}), "auto")
+        self.assertEqual(disp._resolve_account({"AIMBA_OWNER_ACCOUNT": "auto"}), "auto")
+
+    def test_honors_explicit_non_auto_override(self) -> None:
+        self.assertEqual(disp._resolve_account({"AIMBA_OWNER_ACCOUNT": "acct-3"}), "acct-3")
+        self.assertEqual(disp._resolve_account({"AIMBA_OWNER_ACCOUNT": "  acct-7  "}), "acct-7")
+
+    def test_no_client_side_rotation_or_sqlite_pinning_helpers(self) -> None:
+        self.assertFalse(hasattr(disp, "_select_account"))
+        self.assertFalse(hasattr(disp, "ROTATION_PATH"))
+
+
+class TestDispatchWithRetry(unittest.TestCase):
+    def test_cold_start_delegates_auto_and_forwards_resolved_account_to_send(self) -> None:
+        client = _FakeSoMcpClient(
+            job_outcomes=[
+                {"status": "succeeded", "result": {"conversation_id": "conv-1", "account": "acct-2"}},
+                {"status": "succeeded", "result": {}},
+            ],
+            session_pages={
+                ("conv-1", None): {
+                    "messages": [{"role": "assistant", "message_id": "m1", "content": "APPROVE"}]
+                }
+            },
+        )
+        cid, acct, reply = disp._dispatch_with_retry(
+            client,
+            "review prompt",
+            env={},
+            create_timeout=60,
+            send_timeout=60,
+            sleep_fn=lambda _: None,
+        )
+        self.assertEqual((cid, acct, reply), ("conv-1", "acct-2", "APPROVE"))
+        self.assertEqual(len(client.enqueued), 2)
+        self.assertEqual(client.enqueued[0]["operation"], "session.create")
+        self.assertEqual(client.enqueued[0]["arguments"]["account"], "auto")
+        self.assertEqual(client.enqueued[1]["operation"], "session.send")
+        self.assertEqual(client.enqueued[1]["arguments"]["account"], "acct-2")
+        self.assertEqual(client.enqueued[1]["arguments"]["conversation_id"], "conv-1")
+
+    def test_send_falls_back_to_auto_when_create_omits_resolved_account(self) -> None:
+        client = _FakeSoMcpClient(
+            job_outcomes=[
+                {"status": "succeeded", "result": {"conversation_id": "conv-2"}},
+                {"status": "succeeded", "result": {}},
+            ],
+            session_pages={
+                ("conv-2", None): {
+                    "messages": [{"role": "assistant", "message_id": "m1", "content": "OK"}]
+                }
+            },
+        )
+        cid, acct, reply = disp._dispatch_with_retry(
+            client,
+            "prompt",
+            env={},
+            create_timeout=60,
+            send_timeout=60,
+            sleep_fn=lambda _: None,
+        )
+        self.assertEqual((cid, acct, reply), ("conv-2", "auto", "OK"))
+        self.assertEqual(client.enqueued[0]["arguments"]["account"], "auto")
+        self.assertEqual(client.enqueued[1]["arguments"]["account"], "auto")
+
+    def test_outcome_unknown_retry_keeps_delegating_auto_to_somcp(self) -> None:
+        sleeps: list[float] = []
+        client = _FakeSoMcpClient(
+            job_outcomes=[
+                {"status": "succeeded", "result": {"conversation_id": "conv-a", "account": "acct-1"}},
+                {"status": "failed", "error": {"code": "OUTCOME_UNKNOWN", "message": "timeout"}},
+                {"status": "succeeded", "result": {"conversation_id": "conv-b", "account": "acct-3"}},
+                {"status": "succeeded", "result": {}},
+            ],
+            session_pages={
+                ("conv-b", None): {
+                    "messages": [{"role": "assistant", "message_id": "m2", "content": "APPROVED"}]
+                }
+            },
+        )
+        cid, acct, reply = disp._dispatch_with_retry(
+            client,
+            "prompt",
+            env={},
+            create_timeout=60,
+            send_timeout=60,
+            max_retries=2,
+            backoff_seconds=3.0,
+            sleep_fn=sleeps.append,
+        )
+        self.assertEqual((cid, acct, reply), ("conv-b", "acct-3", "APPROVED"))
+        self.assertEqual(sleeps, [3.0])
+        creates = [item for item in client.enqueued if item["operation"] == "session.create"]
+        self.assertEqual([c["arguments"]["account"] for c in creates], ["auto", "auto"])
+
+    def test_non_outcome_unknown_failure_fails_closed_without_retry(self) -> None:
+        client = _FakeSoMcpClient(
+            job_outcomes=[
+                {"status": "failed", "error": {"code": "AUTH_REQUIRED", "message": "relogin"}},
+            ],
+            session_pages={},
+        )
+        with self.assertRaises(RuntimeError) as ctx:
+            disp._dispatch_with_retry(
+                client,
+                "prompt",
+                env={},
+                create_timeout=60,
+                send_timeout=60,
+                max_retries=3,
+                sleep_fn=lambda _: None,
+            )
+        self.assertIn("AUTH_REQUIRED", str(ctx.exception))
+        self.assertEqual(len(client.enqueued), 1)
+
+    def test_explicit_account_override_passed_through(self) -> None:
+        client = _FakeSoMcpClient(
+            job_outcomes=[
+                {"status": "succeeded", "result": {"conversation_id": "conv-9", "account": "acct-9"}},
+                {"status": "succeeded", "result": {}},
+            ],
+            session_pages={
+                ("conv-9", None): {
+                    "messages": [{"role": "assistant", "message_id": "m9", "content": "DONE"}]
+                }
+            },
+        )
+        cid, acct, reply = disp._dispatch_with_retry(
+            client,
+            "prompt",
+            env={"AIMBA_OWNER_ACCOUNT": "acct-9"},
+            create_timeout=60,
+            send_timeout=60,
+            sleep_fn=lambda _: None,
+        )
+        self.assertEqual((cid, acct, reply), ("conv-9", "acct-9", "DONE"))
+        self.assertEqual(client.enqueued[0]["arguments"]["account"], "acct-9")
+        self.assertEqual(client.enqueued[1]["arguments"]["account"], "acct-9")
+
+    def test_reuse_session_id_defaults_to_auto_and_does_not_retry_unless_allowed(self) -> None:
+        client = _FakeSoMcpClient(
+            job_outcomes=[
+                {"status": "failed", "error": {"code": "OUTCOME_UNKNOWN", "message": "lost"}},
+            ],
+            session_pages={},
+        )
+        with self.assertRaises(RuntimeError):
+            disp._dispatch_with_retry(
+                client,
+                "prompt",
+                env={},
+                create_timeout=60,
+                send_timeout=60,
+                reuse_session_id="conv-fixed",
+                allow_new_session_on_retry=False,
+                max_retries=2,
+                sleep_fn=lambda _: None,
+            )
+        self.assertEqual(len(client.enqueued), 1)
+        self.assertEqual(client.enqueued[0]["operation"], "session.send")
+        self.assertEqual(client.enqueued[0]["arguments"]["account"], "auto")
+        self.assertEqual(client.enqueued[0]["arguments"]["conversation_id"], "conv-fixed")
+
+
+class TestPaginationAndBaselineDigest(unittest.TestCase):
+    def test_paginated_reply_reassembles_contiguous_chunks(self) -> None:
+        client = _FakeSoMcpClient(
+            job_outcomes=[],
+            session_pages={
+                ("conv-p", None): {
+                    "messages": [
+                        {
+                            "role": "assistant",
+                            "message_id": "m1",
+                            "content": "hello ",
+                            "content_truncated": True,
+                            "next_content_offset": 6,
+                        }
+                    ]
+                },
+                ("conv-p", 6): {
+                    "messages": [
+                        {
+                            "role": "assistant",
+                            "message_id": "m1",
+                            "content": "world",
+                            "content_truncated": False,
+                            "next_content_offset": None,
+                        }
+                    ]
+                },
+            },
+        )
+        self.assertEqual(disp._read_full_last_assistant_message(client, "conv-p"), "hello world")
+
+    def test_paginated_reply_rejects_non_contiguous_offset(self) -> None:
+        client = _FakeSoMcpClient(
+            job_outcomes=[],
+            session_pages={
+                ("conv-bad", None): {
+                    "messages": [
+                        {
+                            "role": "assistant",
+                            "message_id": "m1",
+                            "content": "abc",
+                            "content_truncated": True,
+                            "next_content_offset": 10,
+                        }
+                    ]
+                }
+            },
+        )
+        with self.assertRaises(RuntimeError) as ctx:
+            disp._read_full_last_assistant_message(client, "conv-bad")
+        self.assertIn("non-contiguous", str(ctx.exception))
+
+    def test_verify_baseline_digest_fail_closed_codes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            digest = Path(td) / "baseline_digest.md"
+            self.assertEqual(disp._verify_baseline_digest({"AIMBA_BASELINE_DIGEST_PATH": str(digest)}), 4)
+
+            digest.write_text("not-json", encoding="utf-8")
+            self.assertEqual(disp._verify_baseline_digest({"AIMBA_BASELINE_DIGEST_PATH": str(digest)}), 6)
+
+            valid = {
+                "head_sha": "a" * 40,
+                "required_contexts": ["pytest"],
+                "architecture_red_lines": ["fail-closed"],
+            }
+            digest.write_text(json.dumps(valid), encoding="utf-8")
+            self.assertEqual(
+                disp._verify_baseline_digest(
+                    {"AIMBA_BASELINE_DIGEST_PATH": str(digest), "AIMBA_EXPECTED_MAIN_SHA": "b" * 40}
+                ),
+                7,
+            )
+            self.assertEqual(
+                disp._verify_baseline_digest(
+                    {"AIMBA_BASELINE_DIGEST_PATH": str(digest), "AIMBA_EXPECTED_MAIN_SHA": "a" * 40}
+                ),
+                0,
+            )
+
+            stale_ts = os.path.getmtime(digest) - 7200
+            os.utime(digest, (stale_ts, stale_ts))
+            self.assertEqual(
+                disp._verify_baseline_digest(
+                    {"AIMBA_BASELINE_DIGEST_PATH": str(digest), "AIMBA_BASELINE_MAX_AGE_SECONDS": "60"}
+                ),
+                5,
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -341,6 +341,7 @@ class ReleaseTrainNoFutureBranchTests(unittest.TestCase):
             with (
                 _freeze_cst_clock(_FROZEN_SAME_DAY_CST),
                 mock.patch.object(rt, "daily_release_branches", return_value=(today, nxt)),
+                mock.patch("release_train_phase2.may_unlock_release_date", return_value=True),
                 mock.patch.object(rt, "daily_release_tag", return_value="v2026.12.08"),
                 mock.patch.object(rt, "make_sqlite_session_verifier", return_value=mock.Mock()),
                 mock.patch.object(rt, "load_required_checks", return_value=("required-check",)),
