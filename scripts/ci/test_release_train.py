@@ -2050,12 +2050,22 @@ class ReleaseTrainTests(unittest.TestCase):
             "Decision: APPROVE\n",
             "Conclusion: APPROVE\n",
             "结论：APPROVE\n",
+            "**最终裁决：**\nVERDICT: APPROVE\n",
+            "**Final Verdict:**\nAPPROVE\n",
+            "__最终裁决：__\nVERDICT: APPROVE\n",
         ):
             ok_s, reason_s = parse_strict_final_verdict(good_standalone)
             self.assertTrue(ok_s, f"Expected PASS for {good_standalone!r}, got {reason_s}")
 
         # Fail-Closed: standalone REQUEST_CHANGES, leading/inflected/spaced/Chinese negative or conditional verdicts
         for bad in (
+            "**最终裁决：**\n",
+            "**Final Verdict:**\nAll checks look fine.\n",
+            "**最终裁决：**\nVERDICT: REJECT\n",
+            "Final Verdict: ...\nAPPROVE\n",
+            "Final Verdict: ()\nAPPROVE\n",
+            "Final Verdict: []\nAPPROVE\n",
+            "最终裁决：...\nVERDICT: APPROVE\n",
             "REQUEST_CHANGES\nFinal Verdict: APPROVE",
             "Conclusion: REJECT\nFinal Verdict: APPROVE",
             "Conclusion: REJECT — missing tests\nFinal Verdict: APPROVE",
