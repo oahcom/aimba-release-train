@@ -354,5 +354,82 @@ class ReleaseTrainSplitCompatTest(unittest.TestCase):
         self.assertEqual(seen_calls[0]["attempts"], 4)
 
 
+    def test_facade_monkeypatches_propagate_lock_and_checkpoint_helpers(self) -> None:
+        import fcntl
+        import os
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            lock_path = Path(td) / "train.lock"
+            fd = rt._open_lock_file(lock_path)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with (
+                    mock.patch.object(rt, "_read_lock_hold_age", return_value=25.0) as age_mock,
+                    mock.patch.object(rt, "MAX_LOCK_HOLD_SECONDS", 10),
+                ):
+                    with self.assertRaisesRegex(RuntimeError, r"held for 25s \(> 10s\)"):
+                        rt.ensure_branch_locks("oahcom/test", lock_file=str(lock_path))
+                age_mock.assert_called_once()
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+                os.close(fd)
+
+            fake_gh = mock.Mock()
+            fake_gh.tag_exists.return_value = False
+            fake_gh.branch_exists.return_value = False
+            fake_gh._git_remote.return_value = ""
+            with (
+                mock.patch.object(rt, "GitHubCLI", return_value=fake_gh),
+                mock.patch.object(rt, "load_required_checks", return_value=("chk",)),
+                mock.patch.object(rt, "_open_lock_file", wraps=rt._open_lock_file) as open_mock,
+                mock.patch.object(rt, "_load_tx_checkpoint", return_value={"dummy": 1}) as load_cp,
+                mock.patch.object(rt, "_validate_checkpoint_for_watchdog", return_value="release/2026-12-07") as val_cp,
+            ):
+                rt.ensure_branch_locks("oahcom/test", lock_file=str(lock_path))
+            open_mock.assert_called_once()
+            load_cp.assert_called_once()
+            val_cp.assert_called_once_with({"dummy": 1}, "oahcom/test")
+
+            fake_rec_gh = mock.Mock()
+            fake_rec_gh.branch_exists.return_value = False
+            fake_rec_gh.list_ready_prs.return_value = []
+            pending = {
+                "repo": "oahcom/test",
+                "target_sha": "a" * 40,
+                "main_before": "b" * 40,
+                "today_branch": "release/2026-12-07",
+                "next_branch": "release/2026-12-08",
+                "tag_base": "v2026.12.07",
+            }
+            seen_cbs = {}
+
+            def _fake_phase2(_gh, _rdir, _tx, _lp, _req, write_cb, clear_cb, _retarget):
+                seen_cbs["write"] = write_cb
+                seen_cbs["clear"] = clear_cb
+                return "v2026.12.07"
+
+            w_sentinel = mock.Mock()
+            c_sentinel = mock.Mock()
+            with (
+                mock.patch.object(rt, "GitHubCLI", return_value=fake_rec_gh),
+                mock.patch.object(rt, "load_required_checks", return_value=("chk",)),
+                mock.patch.object(rt, "_load_tx_checkpoint", return_value=pending),
+                mock.patch.object(rt, "run_phase2_promotion", side_effect=_fake_phase2),
+                mock.patch.object(rt, "_write_tx_checkpoint", w_sentinel),
+                mock.patch.object(rt, "_clear_tx_checkpoint", c_sentinel),
+            ):
+                out = rt.run_release_train(
+                    "oahcom/test",
+                    dry_run=False,
+                    lock_file=str(lock_path),
+                    require_review_evidence=False,
+                    session_db=None,
+                )
+            self.assertEqual(out["mode"], "recovered_phase2")
+            self.assertIs(seen_cbs["write"], w_sentinel)
+            self.assertIs(seen_cbs["clear"], c_sentinel)
+
+
 if __name__ == "__main__":
     unittest.main()

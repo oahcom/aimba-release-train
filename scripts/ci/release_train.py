@@ -315,8 +315,8 @@ def run_release_train(
             return recover_phase2_checkpoint(
                 gh, repo, pending_tx, lock_path, _train_status,
                 load_required_checks_fn=load_required_checks,
-                run_phase2_promotion_fn=run_phase2_promotion,
-                retarget_open_prs_fn=retarget_open_prs,
+                run_phase2_promotion_fn=run_phase2_promotion, retarget_open_prs_fn=retarget_open_prs,
+                write_tx_checkpoint_fn=_write_tx_checkpoint, clear_tx_checkpoint_fn=_clear_tx_checkpoint,
             )
 
         # Enforce freeze on main before starting.
@@ -432,8 +432,8 @@ def run_release_train(
                         approval_decision=approval_decision, active_required=active_required,
                         on_promotion_started=_mark_promotion_started,
                         format_release_notes_fn=format_release_notes,
-                        run_phase2_promotion_fn=run_phase2_promotion,
-                        retarget_open_prs_fn=retarget_open_prs,
+                        run_phase2_promotion_fn=run_phase2_promotion, retarget_open_prs_fn=retarget_open_prs,
+                        write_tx_checkpoint_fn=_write_tx_checkpoint, clear_tx_checkpoint_fn=_clear_tx_checkpoint,
                     )
                     promoted = True
             finally:
@@ -490,6 +490,9 @@ def ensure_branch_locks(
         daily_release_tag_fn=daily_release_tag,
         should_keep_locked_fn=should_keep_release_branch_locked,
         sync_release_branch_fn=sync_release_branch_to_main,
+        open_lock_file_fn=_open_lock_file, write_lock_metadata_fn=_write_lock_metadata,
+        read_lock_hold_age_fn=_read_lock_hold_age, max_lock_hold_seconds=MAX_LOCK_HOLD_SECONDS,
+        load_tx_checkpoint_fn=_load_tx_checkpoint, validate_checkpoint_fn=_validate_checkpoint_for_watchdog,
     )
 
 

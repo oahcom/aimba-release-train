@@ -173,6 +173,8 @@ def recover_phase2_checkpoint(
     load_required_checks_fn: Callable[..., Any],
     run_phase2_promotion_fn: Callable[..., Any] = run_phase2_promotion,
     retarget_open_prs_fn: Callable[..., Any] = retarget_open_prs,
+    write_tx_checkpoint_fn: Callable[..., Any] = _write_tx_checkpoint,
+    clear_tx_checkpoint_fn: Callable[..., Any] = _clear_tx_checkpoint,
 ) -> Dict[str, Any]:
     """Resume an unfinished Phase 2 promotion checkpoint after cross-process crash recovery."""
     with tempfile.TemporaryDirectory(prefix="aimba-release-recover-") as rdir:
@@ -185,7 +187,7 @@ def recover_phase2_checkpoint(
         gh._git_remote(["fetch", "origin", pending_tx["target_sha"]], cwd=rdir)
         rec_tag = run_phase2_promotion_fn(
             gh, rdir, pending_tx, lock_path, load_required_checks_fn(),
-            _write_tx_checkpoint, _clear_tx_checkpoint, retarget_open_prs_fn,
+            write_tx_checkpoint_fn, clear_tx_checkpoint_fn, retarget_open_prs_fn,
         )
         train_status.mark_finished(
             state="promoted", phase="recovered_phase2",
@@ -221,6 +223,8 @@ def execute_phase2_promotion_with_toctou(
     format_release_notes_fn: Callable[..., str] = format_release_notes,
     run_phase2_promotion_fn: Callable[..., str] = run_phase2_promotion,
     retarget_open_prs_fn: Callable[..., Any] = retarget_open_prs,
+    write_tx_checkpoint_fn: Callable[..., Any] = _write_tx_checkpoint,
+    clear_tx_checkpoint_fn: Callable[..., Any] = _clear_tx_checkpoint,
 ) -> str:
     """Verify origin/main TOCTOU guard, persist Phase 2 tx checkpoint, and promote official branches."""
     notes = format_release_notes_fn(
@@ -247,11 +251,11 @@ def execute_phase2_promotion_with_toctou(
         "target_sha": last_good_sha, "accepted": list(accepted),
         "release_notes": full_notes, "completed_stages": [],
     }
-    _write_tx_checkpoint(lock_path, phase2_tx)
+    write_tx_checkpoint_fn(lock_path, phase2_tx)
     on_promotion_started()
     return run_phase2_promotion_fn(
         gh, tmpdir, phase2_tx, lock_path, active_required,
-        _write_tx_checkpoint, _clear_tx_checkpoint, retarget_open_prs_fn,
+        write_tx_checkpoint_fn, clear_tx_checkpoint_fn, retarget_open_prs_fn,
     )
 
 
@@ -267,21 +271,27 @@ def _ensure_branch_locks_impl(
     daily_release_tag_fn: Callable[..., Any],
     should_keep_locked_fn: Callable[..., bool] = should_keep_release_branch_locked,
     sync_release_branch_fn: Callable[..., Dict[str, Any]] = sync_release_branch_to_main,
+    open_lock_file_fn: Callable[[Path], int] = _open_lock_file,
+    write_lock_metadata_fn: Callable[[int], None] = _write_lock_metadata,
+    read_lock_hold_age_fn: Callable[..., float] = _read_lock_hold_age,
+    max_lock_hold_seconds: int = MAX_LOCK_HOLD_SECONDS,
+    load_tx_checkpoint_fn: Callable[[Path], Optional[Dict[str, Any]]] = _load_tx_checkpoint,
+    validate_checkpoint_fn: Callable[[Dict[str, Any], str], str] = _validate_checkpoint_for_watchdog,
 ) -> Dict[str, Any]:
     """Declarative reconciler with shared flock mutex and Fail-Loud error reporting."""
     lf = None
     try:
         if lock_file:
             lp = Path(lock_file)
-            lock_fd = _open_lock_file(lp)
+            lock_fd = open_lock_file_fn(lp)
             lf = os.fdopen(lock_fd, "r+", encoding="utf-8")
             try:
                 fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                hold_age = _read_lock_hold_age(lp)
-                if hold_age > MAX_LOCK_HOLD_SECONDS:
+                hold_age = read_lock_hold_age_fn(lp)
+                if hold_age > max_lock_hold_seconds:
                     raise RuntimeError(
-                        f"Watchdog alert: release train lock {lp} held for {int(hold_age)}s (> {MAX_LOCK_HOLD_SECONDS}s)"
+                        f"Watchdog alert: release train lock {lp} held for {int(hold_age)}s (> {max_lock_hold_seconds}s)"
                     )
                 return {
                     "mode": "ensure_locks",
@@ -290,6 +300,7 @@ def _ensure_branch_locks_impl(
                     "lock_hold_seconds": int(hold_age),
                     "locked_branches": [],
                 }
+            write_lock_metadata_fn(lf.fileno())
 
         gh = github_cli_cls(repo, dry_run=False)
         required_checks = load_required_checks_fn()
@@ -303,9 +314,9 @@ def _ensure_branch_locks_impl(
         active_checkpoint_branch: Optional[str] = None
         if lock_file:
             try:
-                checkpoint = _load_tx_checkpoint(Path(lock_file))
+                checkpoint = load_tx_checkpoint_fn(Path(lock_file))
                 if checkpoint is not None:
-                    active_checkpoint_branch = _validate_checkpoint_for_watchdog(checkpoint, repo)
+                    active_checkpoint_branch = validate_checkpoint_fn(checkpoint, repo)
             except Exception as exc:
                 errors.append(f"checkpoint: {exc}")
                 active_checkpoint_branch = None
@@ -339,7 +350,7 @@ def _ensure_branch_locks_impl(
             except Exception as exc:
                 errors.append(f"{br}: {exc}")
         try:
-            refs = gh._git_remote(["ls-remote", "--heads", "origin", "refs/heads/release/*"])
+            refs = gh._git_remote(["ls-remote", "--heads", f"https://github.com/{repo}.git", "refs/heads/release/*"])
         except Exception as exc:
             errors.append(f"historical release locks: {exc}")
             refs = None

@@ -36,6 +36,9 @@ class MidnightReleaseGuardTests(unittest.TestCase):
         ):
             rt.ensure_branch_locks("oahcom/aimba-release-train", now=today, lock_file=None)
         self.assertEqual(calls, [("release/2026-12-07", True), ("release/2026-12-06", True)])
+        fake._git_remote.assert_called_once_with(
+            ["ls-remote", "--heads", "https://github.com/oahcom/aimba-release-train.git", "refs/heads/release/*"]
+        )
 
     def test_busy_flock_skips_watchdog_before_remote_reconciliation(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -251,6 +254,37 @@ class MidnightReleaseGuardTests(unittest.TestCase):
                     )
             fake.reconcile_main_protection.assert_called_once_with(("required",), locked=True)
             self.assertEqual(calls, [("release/2026-12-07", True), ("release/2026-12-06", True)])
+
+
+    def test_ensure_branch_locks_refreshes_lock_metadata_upon_flock_acquire(self) -> None:
+        import json
+        import time
+
+        with tempfile.TemporaryDirectory() as td:
+            lock_path = Path(td) / "train.lock"
+            lock_path.write_text(
+                json.dumps({"pid": 999999, "acquired_at": time.time() - 7200}),
+                encoding="utf-8",
+            )
+            observed_age = []
+            fake = mock.Mock()
+            fake.tag_exists.return_value = False
+            fake.branch_exists.return_value = False
+            fake._git_remote.return_value = ""
+            fake.reconcile_main_protection.side_effect = lambda *_a, **_kw: observed_age.append(
+                rt._read_lock_hold_age(lock_path)
+            )
+            with (
+                mock.patch.object(rt, "GitHubCLI", return_value=fake),
+                mock.patch.object(rt, "load_required_checks", return_value=("required",)),
+            ):
+                rt.ensure_branch_locks(
+                    "oahcom/aimba-release-train",
+                    now=datetime(2026, 12, 8, tzinfo=rt.CST),
+                    lock_file=str(lock_path),
+                )
+            self.assertEqual(len(observed_age), 1)
+            self.assertLess(observed_age[0], 60.0)
 
 
 if __name__ == "__main__":
