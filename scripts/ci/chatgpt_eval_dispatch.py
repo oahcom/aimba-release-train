@@ -75,12 +75,16 @@ def _verify_baseline_digest(env: dict[str, str]) -> int:
 
 
 def _drop_privs() -> None:
-    if os.geteuid() != 0:
-        return
     pw = pwd.getpwnam(TARGET_USER)
-    os.initgroups(TARGET_USER, pw.pw_gid)
-    os.setgid(pw.pw_gid)
-    os.setuid(pw.pw_uid)
+    if os.geteuid() == 0:
+        os.initgroups(TARGET_USER, pw.pw_gid)
+        os.setgid(pw.pw_gid)
+        os.setuid(pw.pw_uid)
+    if os.geteuid() != pw.pw_uid or os.getegid() != pw.pw_gid:
+        raise PermissionError(
+            f"chatgpt_eval_dispatch: Fail-Closed unexpected identity "
+            f"(euid={os.geteuid()}, egid={os.getegid()}, expected {TARGET_USER} uid={pw.pw_uid} gid={pw.pw_gid})"
+        )
     os.environ["HOME"] = pw.pw_dir
     os.environ["USER"] = TARGET_USER
 

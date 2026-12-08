@@ -7,6 +7,8 @@ import os
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
+from unittest import mock
 from pathlib import Path
 
 _CI_DIR = str(Path(__file__).resolve().parent)
@@ -400,6 +402,49 @@ class TestPaginationAndBaselineDigest(unittest.TestCase):
                 ),
                 7,
             )
+
+
+    def test_drop_privs_rejects_wrong_non_root_identity(self) -> None:
+        fake_pw = SimpleNamespace(pw_uid=981, pw_gid=981, pw_dir="/var/lib/so-mcp")
+        with (
+            mock.patch.object(disp.pwd, "getpwnam", return_value=fake_pw),
+            mock.patch.object(disp.os, "geteuid", return_value=1000),
+            mock.patch.object(disp.os, "getegid", return_value=1000),
+        ):
+            with self.assertRaises(PermissionError):
+                disp._drop_privs()
+
+    def test_drop_privs_allows_target_user_identity(self) -> None:
+        fake_pw = SimpleNamespace(pw_uid=981, pw_gid=981, pw_dir="/var/lib/so-mcp")
+        with (
+            mock.patch.object(disp.pwd, "getpwnam", return_value=fake_pw),
+            mock.patch.object(disp.os, "geteuid", return_value=981),
+            mock.patch.object(disp.os, "getegid", return_value=981),
+            mock.patch.dict(disp.os.environ, {}, clear=False),
+        ):
+            disp._drop_privs()
+            self.assertEqual(disp.os.environ["USER"], disp.TARGET_USER)
+            self.assertEqual(disp.os.environ["HOME"], "/var/lib/so-mcp")
+
+    def test_drop_privs_drops_root_to_target_user(self) -> None:
+        fake_pw = SimpleNamespace(pw_uid=981, pw_gid=981, pw_dir="/var/lib/so-mcp")
+        state = {"euid": 0, "egid": 0}
+        def fake_setgid(gid: int) -> None:
+            state["egid"] = gid
+        def fake_setuid(uid: int) -> None:
+            state["euid"] = uid
+        with (
+            mock.patch.object(disp.pwd, "getpwnam", return_value=fake_pw),
+            mock.patch.object(disp.os, "geteuid", side_effect=lambda: state["euid"]),
+            mock.patch.object(disp.os, "getegid", side_effect=lambda: state["egid"]),
+            mock.patch.object(disp.os, "initgroups") as m_init,
+            mock.patch.object(disp.os, "setgid", side_effect=fake_setgid),
+            mock.patch.object(disp.os, "setuid", side_effect=fake_setuid),
+            mock.patch.dict(disp.os.environ, {}, clear=False),
+        ):
+            disp._drop_privs()
+            m_init.assert_called_once_with(disp.TARGET_USER, 981)
+            self.assertEqual(state, {"euid": 981, "egid": 981})
 
 
 if __name__ == "__main__":
