@@ -193,6 +193,44 @@ class Phase2DAGTests(unittest.TestCase):
         self.assertIn((self.today, True), self.gh.unlocks)
         self.assertEqual(self.git.run("ls-remote", "origin", f"refs/heads/{self.today}").split()[0], target)
 
+    def test_phase2_blocks_earlier_unpromoted_branch_before_main_or_next_branch(self):
+        self.git.run("branch", "release/2026-12-05")
+        self.git.run("checkout", "release/2026-12-05")
+        self.git.commit("yesterday.txt", "unpromoted\n", "yesterday unpromoted commit")
+        self.git.run("push", "origin", "release/2026-12-05")
+        self.git.run("checkout", "main")
+        target = self.git.commit("phase2-blocked.txt", "blocked\n", "candidate release")
+        tx = self.tx(target)
+        guard_calls = []
+
+        def guard():
+            guard_calls.append(True)
+            return ["release/2026-12-05 (ahead=1)"]
+
+        with self.assertRaisesRegex(RuntimeError, "earlier unpromoted release branches"):
+            run_phase2_promotion(
+                self.gh, str(self.work), tx, self.lock_path, ["required-check"],
+                self.write_checkpoint, self.clear_checkpoint,
+                lambda *_: [], rotation_guard=guard,
+            )
+        self.assertEqual(guard_calls, [True])
+        self.assertEqual(
+            self.git.run("ls-remote", "origin", "refs/heads/main").split()[0], self.base
+        )
+        self.assertEqual(self.git.run("ls-remote", "origin", f"refs/heads/{self.next}"), "")
+        self.assertFalse(self.cleared)
+
+    def test_phase2_recovery_after_main_ff_skips_new_rotation_guard(self):
+        target = self.git.commit("recovery-guard.txt", "recovery\n", "recovery target")
+        self.git.run("push", "origin", f"{target}:refs/heads/main")
+        guard = __import__("unittest").mock.Mock(side_effect=AssertionError("guard must not block committed recovery"))
+        run_phase2_promotion(
+            self.gh, str(self.work), self.tx(target), self.lock_path, ["required-check"],
+            self.write_checkpoint, self.clear_checkpoint, lambda *_: [], rotation_guard=guard,
+        )
+        guard.assert_not_called()
+        self.assertTrue(self.cleared)
+
     def test_e_crash_recovery_after_main_was_already_pushed(self):
         target = self.git.commit("recovered.txt", "recovered\n", "recovery target")
         self.git.run("push", "origin", f"{target}:refs/heads/main")

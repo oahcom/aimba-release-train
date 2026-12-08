@@ -115,8 +115,11 @@ def _load_tx_checkpoint(lock_path: Path) -> Optional[Dict[str, Any]]:
 def _clear_tx_checkpoint(lock_path: Path) -> None:
     try:
         _tx_checkpoint_path(lock_path).unlink(missing_ok=True)
-    except OSError:
-        pass
+    except OSError as exc:
+        print(
+            f"WARNING: failed to clear Phase 2 checkpoint for {lock_path}: {exc}",
+            file=sys.stderr,
+        )
 
 def _open_lock_file(lock_path: Path) -> int:
     """Open lock file with O_CREAT|O_RDWR so contention never truncates or resets mtime."""
@@ -1631,9 +1634,16 @@ def run_release_train(
                     clone_args.extend(["--reference-if-able", ref_repo])
                 gh._git_remote([*clone_args, repo_url, rdir])
                 gh._git_remote(["fetch", "origin", pending_tx["target_sha"]], cwd=rdir)
+                recovery_today = str(pending_tx["today_branch"])
+                recovery_date = date.fromisoformat(recovery_today.removeprefix("release/"))
+                def _guard_recovery_rotation() -> Sequence[str]:
+                    return earlier_unpromoted_release_branches(
+                        gh, rdir, str(pending_tx["main_before"]), recovery_date
+                    )
                 rec_tag = run_phase2_promotion(
                     gh, rdir, pending_tx, lock_path, load_required_checks(),
                     _write_tx_checkpoint, _clear_tx_checkpoint, retarget_open_prs,
+                    rotation_guard=_guard_recovery_rotation,
                 )
                 _train_status.mark_finished(
                     state="promoted", phase="recovered_phase2",
@@ -2264,11 +2274,23 @@ def run_release_train(
                         "target_sha": last_good_sha, "accepted": accepted,
                         "release_notes": full_notes, "completed_stages": [],
                     }
+                    phase2_target_date = date.fromisoformat(today_branch.removeprefix("release/"))
+                    def _guard_phase2_rotation() -> Sequence[str]:
+                        return earlier_unpromoted_release_branches(
+                            gh, tmpdir, main_sha, phase2_target_date
+                        )
+                    phase2_blockers = list(_guard_phase2_rotation())
+                    if phase2_blockers:
+                        raise RuntimeError(
+                            "Phase 2 blocked: earlier unpromoted release branches remain "
+                            "ahead of main: " + ", ".join(phase2_blockers)
+                        )
                     _write_tx_checkpoint(lock_path, phase2_tx)
                     promotion_started = True
                     release_tag = run_phase2_promotion(
                         gh, tmpdir, phase2_tx, lock_path, active_required,
                         _write_tx_checkpoint, _clear_tx_checkpoint, retarget_open_prs,
+                        rotation_guard=_guard_phase2_rotation,
                     )
                     promoted = True
             finally:
@@ -2330,46 +2352,49 @@ def ensure_branch_locks(
     repo: str,
     *,
     now: Optional[datetime] = None,
-    lock_file: Optional[str] = None,
+    lock_file: Optional[str] = DEFAULT_LOCK_FILE,
     sync_active_branches: bool = True,
     release_date: Optional[date] = None,
 ) -> Dict[str, Any]:
     """Declarative reconciler with shared flock mutex and Fail-Loud error reporting."""
+    if not lock_file:
+        raise ValueError("ensure_branch_locks requires lock_file to protect historical branches under the release-train flock")
     lf = None
     lock_acquired = False
     try:
-        if lock_file:
-            lp = Path(lock_file)
-            lock_fd = _open_lock_file(lp)
-            lf = os.fdopen(lock_fd, "r+", encoding="utf-8")
-            try:
-                fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                hold_age = _read_lock_hold_age(lp)
-                if hold_age > MAX_LOCK_HOLD_SECONDS:
-                    raise RuntimeError(
-                        f"Watchdog alert: release train lock {lp} held for {int(hold_age)}s (> {MAX_LOCK_HOLD_SECONDS}s)"
-                    )
-                return {
-                    "mode": "ensure_locks",
-                    "repo": repo,
-                    "status": "skipped_train_active",
-                    "lock_hold_seconds": int(hold_age),
-                    "locked_branches": [],
-                }
-            lock_acquired = True
+        lp = Path(lock_file)
+        lock_fd = _open_lock_file(lp)
+        lf = os.fdopen(lock_fd, "r+", encoding="utf-8")
+        try:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            hold_age = _read_lock_hold_age(lp)
+            if hold_age > MAX_LOCK_HOLD_SECONDS:
+                raise RuntimeError(
+                    f"Watchdog alert: release train lock {lp} held for {int(hold_age)}s (> {MAX_LOCK_HOLD_SECONDS}s)"
+                )
+            return {
+                "mode": "ensure_locks",
+                "repo": repo,
+                "status": "skipped_train_active",
+                "lock_hold_seconds": int(hold_age),
+                "locked_branches": [],
+            }
+        lock_acquired = True
 
         gh = GitHubCLI(repo, dry_run=False)
         required_checks = load_required_checks()
         today_branch, next_branch = daily_release_branches(now, release_date)
         promoted_today = gh.tag_exists(daily_release_tag(now, release_date))
-        today_date = date.fromisoformat(today_branch.removeprefix("release/"))
+        # Historical means earlier than the real CST calendar day, never an
+        # operator-selected --release-date used to replay another train day.
+        real_today_date = (now or datetime.now(CST)).astimezone(CST).date()
         locked: List[str] = []
         errors: List[str] = []
         sync_results: List[Dict[str, Any]] = []
         warnings: List[str] = []
         active_tx_branches: set[str] = set()
-        if lock_acquired and lock_file:
+        if lock_acquired:
             checkpoint = _load_tx_checkpoint(Path(lock_file))
             if checkpoint:
                 for key, value in checkpoint.items():
@@ -2384,6 +2409,9 @@ def ensure_branch_locks(
             errors.append(f"main: {exc}")
         for br in (today_branch, next_branch):
             try:
+                branch_day = date.fromisoformat(br.removeprefix("release/"))
+                if branch_day < real_today_date:
+                    continue  # Historical protection pass below owns this branch.
                 if br in active_tx_branches:
                     continue  # Phase 2 recovery owns this branch; watchdog must not alter it.
                 if not gh.branch_exists(br):
@@ -2417,13 +2445,24 @@ def ensure_branch_locks(
                 )
                 historical = set()
                 for line in refs.splitlines():
-                    fields = line.split()
-                    if len(fields) != 2:
+                    if not line.strip():
                         continue
+                    fields = line.split()
+                    if (
+                        len(fields) != 2
+                        or not re.fullmatch(r"[0-9a-fA-F]{40}", fields[0])
+                        or not fields[1].startswith("refs/heads/release/")
+                    ):
+                        raise RuntimeError(f"malformed ls-remote release ref row: {line!r}")
                     branch = fields[1].removeprefix("refs/heads/")
                     match = re.fullmatch(r"release/(\d{4}-\d{2}-\d{2})", branch)
-                    if match and date.fromisoformat(match.group(1)) < today_date:
-                        historical.add(branch)
+                    if match:
+                        try:
+                            branch_date = date.fromisoformat(match.group(1))
+                        except ValueError as exc:
+                            raise RuntimeError(f"invalid date-named release branch: {branch}") from exc
+                        if branch_date < real_today_date:
+                            historical.add(branch)
                 for br in sorted(historical - active_tx_branches):
                     try:
                         gh.reconcile_integration_release_protection(

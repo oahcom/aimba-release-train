@@ -15,6 +15,8 @@ def run_phase2_promotion(
     write_tx_checkpoint: Callable[[Path, Dict[str, Any]], Any],
     clear_tx_checkpoint: Callable[[Path], Any],
     retarget_open_prs: Callable[[Any, str, str], Any],
+    *,
+    rotation_guard: Callable[[], Sequence[str]] | None = None,
 ) -> str:
     """Promote main, archive today's branch, release, prepare tomorrow, retarget PRs."""
     target_sha = str(tx["target_sha"])
@@ -30,6 +32,17 @@ def run_phase2_promotion(
 
     gh._git_remote(["fetch", "origin", "main"], cwd=cwd)
     live_main = gh._run(["git", "rev-parse", "FETCH_HEAD"], cwd=cwd).strip()
+    # A checkpoint whose main FF already landed is a committed transaction:
+    # finish it idempotently even if older refs are now visible. Otherwise,
+    # check immediately before the first official promotion to close the race
+    # between the caller's preflight and this Phase 2 boundary.
+    if rotation_guard is not None and live_main == main_before:
+        blockers = list(rotation_guard())
+        if blockers:
+            raise RuntimeError(
+                "Phase 2 aborted: earlier unpromoted release branches remain "
+                "ahead of main: " + ", ".join(blockers)
+            )
     if live_main != target_sha:
         ancestor = subprocess.run(
             ["git", "merge-base", "--is-ancestor", target_sha, live_main],

@@ -2,6 +2,8 @@
 """Unit tests for scripts/ci/release_train.py (#2691, #2697, #2698)."""
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import unittest
 from datetime import date, datetime, timezone
@@ -325,6 +327,81 @@ class ReleaseTrainTests(unittest.TestCase):
             self.assertEqual(result["locked_branches"], ["main", "release/2026-12-06", "release/2026-12-07"])
             locked_calls = [c for c in gh.reconcile_integration_release_protection.call_args_list if c.kwargs.get("locked")]
             self.assertEqual({c.args[0] for c in locked_calls}, {"release/2026-12-06", "release/2026-12-07"})
+
+    def test_watchdog_cli_release_date_yesterday_cannot_bypass_real_cst_historical_lock(self) -> None:
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest import mock
+        from scripts.ci import release_train as rt
+
+        class FixedDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                value = datetime(2026, 12, 8, 0, 30, tzinfo=rt.CST)
+                return value if tz is None else value.astimezone(tz)
+
+        with TemporaryDirectory() as td, mock.patch.object(rt, "datetime", FixedDateTime), mock.patch.object(
+            rt, "GitHubCLI"
+        ) as gh_cls, mock.patch.object(rt, "load_required_checks", return_value=("required-check",)):
+            gh = gh_cls.return_value
+            gh.branch_exists.return_value = False
+            gh.tag_exists.return_value = False
+            gh._git_remote.return_value = (
+                "a" * 40 + "\trefs/heads/release/2026-12-07\n"
+                + "b" * 40 + "\trefs/heads/release/2026-12-06\n"
+            )
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                exit_code = rt.main([
+                    "--repo", "oahcom/aimba-release-train", "--ensure-locks",
+                    "--release-date", "2026-12-07", "--lock-file",
+                    str(Path(td) / "watchdog.lock"),
+                ])
+        self.assertEqual(exit_code, 0)
+        result = json.loads(stdout.getvalue())
+        self.assertEqual(
+            result["locked_branches"],
+            ["main", "release/2026-12-06", "release/2026-12-07"],
+        )
+        locked_calls = [
+            call.args[0] for call in gh.reconcile_integration_release_protection.call_args_list
+            if call.kwargs.get("locked")
+        ]
+        self.assertEqual(set(locked_calls), {"release/2026-12-06", "release/2026-12-07"})
+
+    def test_watchdog_requires_lock_file_and_fails_closed_on_malformed_ls_remote(self) -> None:
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest import mock
+        from scripts.ci import release_train as rt
+        with self.assertRaisesRegex(ValueError, "requires lock_file"):
+            rt.ensure_branch_locks("oahcom/aimba-release-train", lock_file=None)
+        with TemporaryDirectory() as td, mock.patch.object(rt, "GitHubCLI") as gh_cls, mock.patch.object(
+            rt, "load_required_checks", return_value=("required-check",)
+        ):
+            gh = gh_cls.return_value
+            gh.branch_exists.return_value = False
+            gh.tag_exists.return_value = False
+            gh._git_remote.return_value = "not-a-valid-ls-remote-row\n"
+            with self.assertRaisesRegex(RuntimeError, "malformed ls-remote"):
+                rt.ensure_branch_locks(
+                    "oahcom/aimba-release-train", now=datetime(2026, 12, 8, tzinfo=rt.CST),
+                    lock_file=str(Path(td) / "watchdog.lock"), sync_active_branches=False,
+                )
+
+    def test_clear_tx_checkpoint_failure_emits_warning(self) -> None:
+        import contextlib
+        import io
+        from pathlib import Path
+        from unittest import mock
+        from scripts.ci import release_train as rt
+        stderr = io.StringIO()
+        with mock.patch.object(rt, "_tx_checkpoint_path", return_value=Path("/unused")), \
+             mock.patch("pathlib.Path.unlink", side_effect=OSError("permission denied")), \
+             contextlib.redirect_stderr(stderr):
+            rt._clear_tx_checkpoint(Path("/tmp/train.lock"))
+        self.assertIn("WARNING: failed to clear Phase 2 checkpoint", stderr.getvalue())
+        self.assertIn("permission denied", stderr.getvalue())
 
     def test_ensure_branch_locks_does_not_touch_checkpoint_owned_branch(self) -> None:
         from pathlib import Path

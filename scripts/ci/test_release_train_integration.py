@@ -368,13 +368,18 @@ class IntegrationWatchdogTests(unittest.TestCase):
         fake = mock.Mock()
         fake.tag_exists.return_value = False
         fake.branch_exists.return_value = True
+        fake._git_remote.return_value = ""
         fake.reconcile_main_protection.side_effect = lambda checks, locked=True: calls.append(("main", locked))
         fake.reconcile_integration_release_protection.side_effect = (
             lambda branch, checks, locked=False: calls.append((branch, locked))
         )
-        with mock.patch.object(rt, "GitHubCLI", return_value=fake), \
+        with tempfile.TemporaryDirectory() as td, \
+             mock.patch.object(rt, "GitHubCLI", return_value=fake), \
              mock.patch.object(rt, "load_required_checks", return_value=("required",)):
-            result = rt.ensure_branch_locks("oahcom/AiMemoryBrainArchitecture", now=now)
+            result = rt.ensure_branch_locks(
+                "oahcom/AiMemoryBrainArchitecture", now=now,
+                lock_file=str(Path(td) / "watchdog.lock"),
+            )
         self.assertEqual(calls, [("main", True), (today, False), (nxt, False)])
         self.assertEqual(result["locked_branches"], ["main"])
 
@@ -385,13 +390,18 @@ class IntegrationWatchdogTests(unittest.TestCase):
         fake = mock.Mock()
         fake.tag_exists.return_value = True
         fake.branch_exists.return_value = True
+        fake._git_remote.return_value = ""
         fake.reconcile_main_protection.return_value = None
         fake.reconcile_integration_release_protection.side_effect = (
             lambda branch, checks, locked=False: calls.append((branch, locked))
         )
-        with mock.patch.object(rt, "GitHubCLI", return_value=fake), \
+        with tempfile.TemporaryDirectory() as td, \
+             mock.patch.object(rt, "GitHubCLI", return_value=fake), \
              mock.patch.object(rt, "load_required_checks", return_value=("required",)):
-            result = rt.ensure_branch_locks("oahcom/AiMemoryBrainArchitecture", now=now)
+            result = rt.ensure_branch_locks(
+                "oahcom/AiMemoryBrainArchitecture", now=now,
+                lock_file=str(Path(td) / "watchdog.lock"),
+            )
         self.assertEqual(calls, [(today, True), (nxt, False)])
         self.assertEqual(result["locked_branches"], ["main", today])
 
@@ -510,6 +520,9 @@ class ReleaseTrainLockLifecycleTests(unittest.TestCase):
             def tag_exists(self, _tag):
                 return False
 
+            def _git_remote(self, _args, cwd=None):
+                return ""
+
             def branch_exists(self, _branch):
                 return True
 
@@ -537,14 +550,14 @@ class ReleaseTrainLockLifecycleTests(unittest.TestCase):
                 self.fast_forward_calls.append((branch, sha))
 
         fake = FakeGitHub("oahcom/AiMemoryBrainArchitecture")
-        with (
-            mock.patch.object(rt, "daily_release_branches", return_value=(today, nxt)),
-            mock.patch.object(rt, "GitHubCLI", return_value=fake),
-            mock.patch.object(rt, "load_required_checks", return_value=("required",)),
-            mock.patch.object(rt.sys, "stderr", stderr),
-        ):
+        with tempfile.TemporaryDirectory() as td, \
+             mock.patch.object(rt, "daily_release_branches", return_value=(today, nxt)), \
+             mock.patch.object(rt, "GitHubCLI", return_value=fake), \
+             mock.patch.object(rt, "load_required_checks", return_value=("required",)), \
+             mock.patch.object(rt.sys, "stderr", stderr):
             result = rt.ensure_branch_locks(
                 "oahcom/AiMemoryBrainArchitecture", now=now,
+                lock_file=str(Path(td) / "watchdog.lock"),
             )
 
         self.assertEqual(fake.fast_forward_calls, [(today, "main-target-sha")])
