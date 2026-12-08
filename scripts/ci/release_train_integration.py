@@ -290,8 +290,6 @@ def audit_integrated_commits(
                     continue
                 record["pr_number"] = number
 
-            merge_obj = meta.get("mergeCommit")
-            merge_sha = str(merge_obj.get("oid") or "")
             record["pr_meta"] = meta
 
             verify_meta = dict(meta) if isinstance(meta, Mapping) else meta

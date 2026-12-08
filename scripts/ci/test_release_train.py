@@ -2115,7 +2115,7 @@ class ReleaseTrainTests(unittest.TestCase):
                 mock.patch.object(rt.GitHubCLI, "reconcile_integration_release_protection", side_effect=record_protection),
                 mock.patch.object(rt, "audit_integrated_commits", return_value=([], [{"pr_number": 2789, "reason": "bad"}])),
             ):
-                with self.assertRaisesRegex(RuntimeError, "Fail-Closed integration-branch evidence audit failed"):
+                with self.assertRaises(RuntimeError) as audit_failure:
                     rt.run_release_train(
                         "oahcom/AiMemoryBrainArchitecture",
                         dry_run=False,
@@ -2123,6 +2123,10 @@ class ReleaseTrainTests(unittest.TestCase):
                         require_review_evidence=True,
                         session_db=str(db),
                     )
+            message = str(audit_failure.exception)
+            self.assertIn("Fail-Closed integration-branch evidence audit failed", message)
+            # The detail line must carry commit/PR identity, not a bare "#None".
+            self.assertIn("(no-sha) #2789: bad", message)
             self.assertEqual(protection_calls, [(today, True), (today, False)])
 
             # Case 2: Phase 0 replay CI fails after pushing staging_branch -> BOTH staging deleted AND today_branch unlocked
