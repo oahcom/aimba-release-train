@@ -277,13 +277,20 @@ class GitHubCLI:
         if self.dry_run:
             return
         if not self.branch_exists(branch):
-            # At-least-once: a 422 "already exists" is not transient here, so a lost
-            # response after a successful create surfaces as an error, not a duplicate.
-            self._run_with_transient_retry([
-                "gh", "api", "-X", "POST", f"repos/{self.repo}/git/refs",
-                "-f", f"ref=refs/heads/{branch}",
-                "-f", f"sha={sha}",
-            ])
+            try:
+                self._run_with_transient_retry([
+                    "gh", "api", "-X", "POST", f"repos/{self.repo}/git/refs",
+                    "-f", f"ref=refs/heads/{branch}",
+                    "-f", f"sha={sha}",
+                ])
+            except RuntimeError as exc:
+                msg = str(exc).lower()
+                if "422" in msg and "reference already exists" in msg:
+                    remote_sha = self.get_branch_sha(branch)
+                    if remote_sha == sha:
+                        return
+                    raise RuntimeError(f"Branch {branch} already exists at {remote_sha}, expected {sha}") from exc
+                raise
 
     def get_branch_protection(self, branch: str) -> Dict[str, Any]:
         out = self._run_with_transient_retry(["gh", "api", f"repos/{self.repo}/branches/{urllib.parse.quote(branch, safe='')}/protection"])

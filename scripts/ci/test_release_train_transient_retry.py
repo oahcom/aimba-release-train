@@ -216,6 +216,61 @@ class TestGitHubCLITransientRetry(unittest.TestCase):
         self.assertEqual(run_mock.call_count, 1)
         sleep_mock.assert_not_called()
 
+    def test_ensure_branch_422_reference_already_exists_matches_target_sha_after_eof_replay(self) -> None:
+        gh = GitHubCLI("oahcom/AiMemoryBrainArchitecture")
+        ref_payload = json.dumps({"object": {"sha": "deadbeef"}})
+        with mock.patch.object(gh, "branch_exists", return_value=False), \
+             mock.patch.object(
+                 gh, "_run",
+                 side_effect=[
+                     RuntimeError('Post "...": EOF'),
+                     RuntimeError("gh: Reference already exists (HTTP 422)"),
+                     ref_payload,
+                 ],
+             ) as run_mock, \
+             mock.patch("scripts.ci.release_train.time.sleep") as sleep_mock:
+            gh.ensure_branch("release/2026-12-07", "deadbeef")
+        self.assertEqual(run_mock.call_count, 3)
+        self.assertEqual(sleep_mock.call_count, 1)
+        self.assertIn("POST", run_mock.call_args_list[0].args[0])
+        self.assertIn("POST", run_mock.call_args_list[1].args[0])
+        self.assertIn("repos/oahcom/AiMemoryBrainArchitecture/git/ref/heads/release/2026-12-07", run_mock.call_args_list[2].args[0])
+
+    def test_ensure_branch_422_reference_already_exists_mismatched_sha_fails_closed(self) -> None:
+        gh = GitHubCLI("oahcom/AiMemoryBrainArchitecture")
+        ref_payload = json.dumps({"object": {"sha": "other123"}})
+        with mock.patch.object(gh, "branch_exists", return_value=False), \
+             mock.patch.object(
+                 gh, "_run",
+                 side_effect=[
+                     RuntimeError("gh: Reference already exists (HTTP 422)"),
+                     ref_payload,
+                 ],
+             ) as run_mock, \
+             mock.patch("scripts.ci.release_train.time.sleep") as sleep_mock:
+            with self.assertRaisesRegex(RuntimeError, "already exists at other123, expected deadbeef"):
+                gh.ensure_branch("release/2026-12-07", "deadbeef")
+        self.assertEqual(run_mock.call_count, 2)
+        sleep_mock.assert_not_called()
+
+    def test_ensure_branch_422_reference_already_exists_reread_failure_fails_closed(self) -> None:
+        gh = GitHubCLI("oahcom/AiMemoryBrainArchitecture")
+        with mock.patch.object(gh, "branch_exists", return_value=False), \
+             mock.patch.object(
+                 gh, "_run",
+                 side_effect=[
+                     RuntimeError("gh: Reference already exists (HTTP 422)"),
+                     RuntimeError('Get "...": EOF'),
+                     RuntimeError('Get "...": EOF'),
+                     RuntimeError('Get "...": EOF'),
+                 ],
+             ) as run_mock, \
+             mock.patch("scripts.ci.release_train.time.sleep") as sleep_mock:
+            with self.assertRaisesRegex(RuntimeError, "EOF"):
+                gh.ensure_branch("release/2026-12-07", "deadbeef")
+        self.assertEqual(run_mock.call_count, 4)
+        self.assertEqual(sleep_mock.call_count, 2)
+
     def test_retarget_pr_base_retries_transient_eof(self) -> None:
         gh = GitHubCLI("oahcom/AiMemoryBrainArchitecture")
         with mock.patch.object(gh, "_run", side_effect=[RuntimeError("unexpected EOF"), ""]) as run_mock, \

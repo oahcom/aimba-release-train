@@ -30,6 +30,8 @@ class TestCheckRunsPagination(unittest.TestCase):
             "run-missing-id": json.dumps([{"total_count": 1, "check_runs": [{"name": "x"}]}]),
             "run-non-int-id": json.dumps([{"total_count": 1, "check_runs": [{"id": "1"}]}]),
             "run-bool-id": json.dumps([{"total_count": 1, "check_runs": [{"id": True}]}]),
+            "run-zero-id": json.dumps([{"total_count": 1, "check_runs": [{"id": 0}]}]),
+            "run-negative-id": json.dumps([{"total_count": 1, "check_runs": [{"id": -1}]}]),
             "duplicate-run-id": json.dumps([{"total_count": 2, "check_runs": [{"id": 1}, {"id": 1}]}]),
             "inconsistent-total-count": json.dumps([
                 {"total_count": 2, "check_runs": [{"id": 1}]},
@@ -75,8 +77,8 @@ class TestCheckRunsPagination(unittest.TestCase):
 
     def test_get_check_runs_flattens_all_paginated_pages(self) -> None:
         gh = GitHubCLI("oahcom/AiMemoryBrainArchitecture")
-        first_page = [{"id": i, "name": f"check-{i}"} for i in range(100)]
-        second_page = [{"id": i, "name": f"check-{i}"} for i in range(100, 107)]
+        first_page = [{"id": i, "name": f"check-{i}"} for i in range(1, 101)]
+        second_page = [{"id": i, "name": f"check-{i}"} for i in range(101, 108)]
         payload = json.dumps([
             {"total_count": 107, "check_runs": first_page},
             {"total_count": 107, "check_runs": second_page},
@@ -84,7 +86,7 @@ class TestCheckRunsPagination(unittest.TestCase):
         with mock.patch.object(gh, "_run", return_value=payload) as run_mock:
             runs = gh.get_check_runs("abc")
         self.assertEqual(len(runs), 107)
-        self.assertEqual([item["id"] for item in runs], list(range(107)))
+        self.assertEqual([item["id"] for item in runs], list(range(1, 108)))
         command = " ".join(str(part) for part in run_mock.call_args[0][0])
         self.assertIn("--paginate", command)
         self.assertIn("--slurp", command)
