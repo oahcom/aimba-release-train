@@ -1583,6 +1583,14 @@ class ReleaseTrainTests(unittest.TestCase):
         ):
             ok, _ = parse_strict_final_verdict(bad)
             self.assertFalse(ok, f"Expected Fail-Closed on {bad!r}")
+        for bad_prefix in (
+            "NOT Verdict: APPROVE",
+            "DO NOT Verdict: APPROVE",
+            "FAKE Verdict: APPROVE",
+            "Status: PENDING -> Verdict: APPROVE",
+        ):
+            ok_p, _ = parse_strict_final_verdict(bad_prefix)
+            self.assertFalse(ok_p, f"Expected Fail-Closed on prefixed line {bad_prefix!r}")
         ok_good, reason = parse_strict_final_verdict("All checks clean.\n**Final Verdict**: APPROVE\n")
         self.assertTrue(ok_good, reason)
 

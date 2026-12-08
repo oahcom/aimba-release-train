@@ -31,11 +31,11 @@ def _strip_markdown_code(text: str) -> str:
 
 
 _VERDICT_KV_LINE_RE = re.compile(
-    r"^\s*(?:[#>*-_\s]*)(?:final[\s_-]+verdict|verdict|最终裁决|裁决)[*_\s]*[:：]\s*(.+?)\s*$",
+    r"^\s*(?:[#>*_\-\s]*)(?:final[\s_-]+verdict|verdict|最终裁决|裁决)[*_\s]*[:：]\s*(.+?)\s*$",
     re.IGNORECASE,
 )
 _NARRATIVE_SUMMARY_KV_LINE_RE = re.compile(
-    r"^\s*(?:[#>*-_\s]*)(?:decision|status|conclusion|结论)[*_\s]*[:：]\s*(.+?)\s*$",
+    r"^\s*(?:[#>*_\-\s]*)(?:decision|status|conclusion|结论)[*_\s]*[:：]\s*(.+?)\s*$",
     re.IGNORECASE,
 )
 _LEADING_VERDICT_TOKEN_RE = re.compile(
