@@ -34,7 +34,7 @@ from scripts.ci.gh_transient_retry import (
     run_with_transient_retry,
 )
 from scripts.ci import release_train as rt
-from scripts.ci.release_train import GitHubCLI
+from scripts.ci.release_train import GitHubCLI, wait_for_required_checks
 
 
 class TestTransientRetryClassifier(unittest.TestCase):
@@ -145,7 +145,7 @@ class TestTransientRetryClassifier(unittest.TestCase):
 class TestGitHubCLITransientRetry(unittest.TestCase):
     def test_get_check_runs_retries_eof_and_succeeds(self) -> None:
         gh = GitHubCLI("oahcom/AiMemoryBrainArchitecture")
-        payload = json.dumps({"total_count": 1, "check_runs": [{"name": "rt-gates", "status": "completed", "conclusion": "success"}]})
+        payload = json.dumps({"total_count": 1, "check_runs": [{"id": 7, "name": "rt-gates", "status": "completed", "conclusion": "success"}]})
         with mock.patch.object(
             gh, "_run",
             side_effect=[
@@ -174,7 +174,7 @@ class TestGitHubCLITransientRetry(unittest.TestCase):
         self.assertEqual(eof_mock.call_count, 3)
         self.assertEqual(sleep_mock.call_count, 2)
 
-    def test_ensure_branch_never_posts_on_eof(self) -> None:
+    def test_ensure_branch_does_not_post_when_exists_lookup_fails(self) -> None:
         gh = GitHubCLI("oahcom/AiMemoryBrainArchitecture")
         with mock.patch.object(gh, "_run", side_effect=RuntimeError('Get "...": EOF')) as run_mock, \
              mock.patch("scripts.ci.release_train.time.sleep"):
@@ -191,6 +191,54 @@ class TestGitHubCLITransientRetry(unittest.TestCase):
             gh.ensure_branch("release/2026-12-07", "deadbeef")
         self.assertEqual(run_mock.call_count, 2)
         self.assertIn("POST", run_mock.call_args_list[1].args[0])
+
+    def test_ensure_branch_retries_transient_post_eof(self) -> None:
+        gh = GitHubCLI("oahcom/AiMemoryBrainArchitecture")
+        with mock.patch.object(gh, "branch_exists", return_value=False), \
+             mock.patch.object(gh, "_run", side_effect=[RuntimeError('Post "...": EOF'), "{}"]) as run_mock, \
+             mock.patch("scripts.ci.release_train.time.sleep") as sleep_mock:
+            gh.ensure_branch("release/2026-12-07", "deadbeef")
+        self.assertEqual(run_mock.call_count, 2)
+        self.assertEqual(sleep_mock.call_count, 1)
+        for call in run_mock.call_args_list:
+            args = call.args[0]
+            self.assertIn("POST", args)
+            self.assertIn("ref=refs/heads/release/2026-12-07", args)
+            self.assertIn("sha=deadbeef", args)
+
+    def test_ensure_branch_does_not_retry_reference_already_exists(self) -> None:
+        gh = GitHubCLI("oahcom/AiMemoryBrainArchitecture")
+        with mock.patch.object(gh, "branch_exists", return_value=False), \
+             mock.patch.object(gh, "_run", side_effect=RuntimeError("gh: Unprocessable Entity (HTTP 422)")) as run_mock, \
+             mock.patch("scripts.ci.release_train.time.sleep") as sleep_mock:
+            with self.assertRaisesRegex(RuntimeError, "HTTP 422"):
+                gh.ensure_branch("release/2026-12-07", "deadbeef")
+        self.assertEqual(run_mock.call_count, 1)
+        sleep_mock.assert_not_called()
+
+    def test_retarget_pr_base_retries_transient_eof(self) -> None:
+        gh = GitHubCLI("oahcom/AiMemoryBrainArchitecture")
+        with mock.patch.object(gh, "_run", side_effect=[RuntimeError("unexpected EOF"), ""]) as run_mock, \
+             mock.patch("scripts.ci.release_train.time.sleep") as sleep_mock:
+            gh.retarget_pr_base(42, "release/2026-12-07")
+        self.assertEqual(run_mock.call_count, 2)
+        self.assertEqual(sleep_mock.call_count, 1)
+        for call in run_mock.call_args_list:
+            args = call.args[0]
+            self.assertEqual(args[:3], ["gh", "pr", "edit"])
+            self.assertIn("--base", args)
+            self.assertEqual(args[args.index("--base") + 1], "release/2026-12-07")
+
+    def test_fast_forward_branch_retries_transient_eof_and_keeps_payload(self) -> None:
+        gh = GitHubCLI("oahcom/AiMemoryBrainArchitecture")
+        with mock.patch.object(gh, "_run", side_effect=[RuntimeError("unexpected EOF"), "{}"]) as run_mock, \
+             mock.patch("scripts.ci.release_train.time.sleep") as sleep_mock:
+            gh.fast_forward_branch("main", "deadbeef")
+        self.assertEqual(run_mock.call_count, 2)
+        self.assertEqual(sleep_mock.call_count, 1)
+        for call in run_mock.call_args_list:
+            self.assertIn("PATCH", call.args[0])
+            self.assertEqual(json.loads(call.kwargs["input_text"]), {"sha": "deadbeef", "force": False})
 
     def test_create_github_release_never_creates_on_eof_lookup(self) -> None:
         gh = GitHubCLI("oahcom/AiMemoryBrainArchitecture")
@@ -209,6 +257,83 @@ class TestGitHubCLITransientRetry(unittest.TestCase):
         self.assertEqual(tag, "v2026.12.07")
         self.assertEqual(run_mock.call_count, 3)
         self.assertEqual(run_mock.call_args_list[2].args[0][:3], ["gh", "release", "create"])
+
+    def test_release_create_never_retries_after_transient(self) -> None:
+        gh = GitHubCLI("oahcom/AiMemoryBrainArchitecture")
+        calls = []
+
+        def fake_run(args, **kwargs):
+            calls.append(list(args))
+            if args[:3] == ["gh", "release", "create"]:
+                raise RuntimeError("unexpected EOF")
+            raise RuntimeError("gh: Not Found (HTTP 404)")
+
+        with mock.patch.object(gh, "_run", side_effect=fake_run), \
+             mock.patch("scripts.ci.release_train.time.sleep") as sleep_mock:
+            with self.assertRaisesRegex(RuntimeError, "EOF"):
+                gh.create_github_release("v2026.12.07", "deadbeef", "notes")
+        creates = [c for c in calls if c[:3] == ["gh", "release", "create"]]
+        self.assertEqual(len(creates), 1)
+        self.assertIn("--target", creates[0])
+        self.assertEqual(creates[0][creates[0].index("--target") + 1], "deadbeef")
+        self.assertEqual(creates[0][creates[0].index("--title") + 1], "Daily Release v2026.12.07")
+        self.assertEqual(creates[0][creates[0].index("--notes") + 1], "notes")
+        sleep_mock.assert_not_called()
+
+    def test_wait_for_required_checks_aborts_on_unreadable_check_runs(self) -> None:
+        calls = []
+
+        def fetch(sha):
+            calls.append(sha)
+            raise ValueError("Malformed check-runs payload for abc1234deadbe: boom")
+
+        with self.assertRaisesRegex(RuntimeError, "unreadable check-runs for abc1234deadb"):
+            wait_for_required_checks(
+                fetch, "abc1234deadbe", sleep_fn=lambda _seconds: None, clock_fn=lambda: 1000.0,
+            )
+        self.assertEqual(calls, ["abc1234deadbe"])
+
+    def test_bisect_batch_propagates_unreadable_check_runs_instead_of_ejecting(self) -> None:
+        from scripts.ci.release_train_selection import bisect_batch
+
+        def test_subset(_items):
+            raise RuntimeError("unreadable check-runs for abc1234deadbe: boom")
+
+        with self.assertRaisesRegex(RuntimeError, "unreadable check-runs"):
+            bisect_batch([1, 2], test_subset)
+
+    def test_wait_for_required_checks_resets_timeout_budget_after_success(self) -> None:
+        # A pending read also has to clear the budget; a success would end the loop.
+        script = iter(["timeout"] * 5 + ["pending"] + ["timeout"] * 5 + ["ok"])
+        pending_runs = [{
+            "id": 1, "name": "gate", "status": "in_progress", "conclusion": None, "app": {"id": 15368},
+        }]
+        ok_runs = [{
+            "id": 1, "name": "gate", "status": "completed", "conclusion": "success", "app": {"id": 15368},
+        }]
+
+        def fetch(_sha):
+            kind = next(script)
+            if kind == "timeout":
+                raise TimeoutError("slow")
+            return pending_runs if kind == "pending" else ok_runs
+
+        ok, details = wait_for_required_checks(
+            fetch, "abc1234deadbe", required=("gate",),
+            sleep_fn=lambda _seconds: None, clock_fn=lambda: 0.0,
+        )
+        self.assertTrue(ok, details)
+
+    def test_eject_pr_removes_ready_and_records_ejected(self) -> None:
+        gh = GitHubCLI("oahcom/AiMemoryBrainArchitecture", dry_run=False)
+        with mock.patch("scripts.ci.release_train.subprocess.run") as proc_mock,              mock.patch.object(gh, "_run", return_value="") as run_mock:
+            gh.eject_pr(42, "checks failed")
+        joined = " ".join(str(part) for part in proc_mock.call_args.args[0])
+        self.assertIn("DELETE", joined)
+        self.assertIn("ready-for-release", joined)
+        label_call, comment_call = run_mock.call_args_list
+        self.assertEqual(json.loads(label_call.kwargs["input_text"]), {"labels": ["release-ejected"]})
+        self.assertIn("checks failed", json.loads(comment_call.kwargs["input_text"])["body"])
 
     def test_git_remote_retries_fetch_but_never_push(self) -> None:
         gh = GitHubCLI("oahcom/AiMemoryBrainArchitecture")
@@ -384,7 +509,7 @@ class TestReleaseTrainStatusTransientRetry(unittest.TestCase):
 
     def test_get_check_runs_retries_rate_limits_and_fails_closed_on_permission_403(self) -> None:
         gh = GitHubCLI("oahcom/AiMemoryBrainArchitecture")
-        payload = json.dumps({"total_count": 1, "check_runs": [{"name": "CI", "status": "completed", "conclusion": "success"}]})
+        payload = json.dumps({"total_count": 1, "check_runs": [{"id": 11, "name": "CI", "status": "completed", "conclusion": "success"}]})
         for message in ("HTTP 429: Too Many Requests", "HTTP 403: API rate limit exceeded; Retry-After: 5"):
             with self.subTest(message=message):
                 with mock.patch.object(gh, "_run", side_effect=[RuntimeError(message), payload]) as run_mock, \
@@ -443,6 +568,7 @@ class TestReleaseTrainStatusTransientRetry(unittest.TestCase):
         operations = (
             lambda: gh.reconcile_main_protection(["rt-gates"]),
             lambda: gh._update_protection("main", allow_force=None, locked=True),
+            lambda: gh.reconcile_integration_release_protection("release/2026-12-07", ["rt-gates"], locked=True),
         )
         for operation in operations:
             with mock.patch.object(gh, "get_branch_protection", return_value={}), \
@@ -451,7 +577,9 @@ class TestReleaseTrainStatusTransientRetry(unittest.TestCase):
                 operation()
             self.assertEqual(run_mock.call_count, 2)
             self.assertEqual(sleep_mock.call_count, 1)
-            self.assertTrue(all(call.kwargs.get("input_text") for call in run_mock.call_args_list))
+            bodies = [call.kwargs.get("input_text") for call in run_mock.call_args_list]
+            self.assertTrue(all(bodies))
+            self.assertEqual(bodies[0], bodies[1])
 
     def test_list_ready_prs_uses_rest_fallback_after_transient_graphql_exhaustion(self) -> None:
         gh = GitHubCLI("oahcom/AiMemoryBrainArchitecture")
@@ -566,8 +694,8 @@ class TestReleaseTrainStatusTransientRetry(unittest.TestCase):
                 self.assertIn("--paginate", args)
                 self.assertIn("--slurp", args)
                 return json.dumps([
-                    {"total_count": 2, "check_runs": [{"name": "check-p1", "conclusion": "success", "status": "completed"}]},
-                    {"total_count": 2, "check_runs": [{"name": "check-p2", "conclusion": "failure", "status": "completed"}]},
+                    {"total_count": 2, "check_runs": [{"id": 21, "name": "check-p1", "conclusion": "success", "status": "completed"}]},
+                    {"total_count": 2, "check_runs": [{"id": 22, "name": "check-p2", "conclusion": "failure", "status": "completed"}]},
                 ])
             if "commits/abc123/status?per_page=100" in url:
                 self.assertIn("--paginate", args)

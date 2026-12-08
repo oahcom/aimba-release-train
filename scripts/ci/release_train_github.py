@@ -227,7 +227,7 @@ class GitHubCLI:
     def fast_forward_branch(self, branch: str, sha: str) -> None:
         if self.dry_run:
             return
-        self._run([
+        self._run_with_transient_retry([
             "gh", "api", "-X", "PATCH",
             f"repos/{self.repo}/git/refs/heads/{urllib.parse.quote(branch, safe='/')}",
             "--input", "-",
@@ -243,7 +243,7 @@ class GitHubCLI:
     def retarget_pr_base(self, pr_number: int, new_base: str) -> None:
         if self.dry_run:
             return
-        self._run(["gh", "pr", "edit", str(pr_number), "-R", self.repo, "--base", new_base])
+        self._run_with_transient_retry(["gh", "pr", "edit", str(pr_number), "-R", self.repo, "--base", new_base])
 
     def get_pr_metadata(self, pr_number: int) -> Dict[str, Any]:
         out = self._run_with_transient_retry([
@@ -277,32 +277,13 @@ class GitHubCLI:
         if self.dry_run:
             return
         if not self.branch_exists(branch):
-            self._run([
+            # At-least-once: a 422 "already exists" is not transient here, so a lost
+            # response after a successful create surfaces as an error, not a duplicate.
+            self._run_with_transient_retry([
                 "gh", "api", "-X", "POST", f"repos/{self.repo}/git/refs",
                 "-f", f"ref=refs/heads/{branch}",
                 "-f", f"sha={sha}",
             ])
-
-    def protect_and_lock_release_branch(self, branch: str) -> None:
-        if self.dry_run:
-            return
-        payload = {
-            "required_status_checks": None,
-            "enforce_admins": True,
-            "required_pull_request_reviews": None,
-            "restrictions": None,
-            "required_linear_history": False,
-            "allow_force_pushes": False,
-            "allow_deletions": False,
-            "block_creations": False,
-            "required_conversation_resolution": False,
-            "lock_branch": True,
-            "allow_fork_syncing": False,
-        }
-        self._run_with_transient_retry(
-            ["gh", "api", "-X", "PUT", f"repos/{self.repo}/branches/{urllib.parse.quote(branch, safe='')}/protection", "--input", "-"],
-            input_text=json.dumps(payload),
-        )
 
     def get_branch_protection(self, branch: str) -> Dict[str, Any]:
         out = self._run_with_transient_retry(["gh", "api", f"repos/{self.repo}/branches/{urllib.parse.quote(branch, safe='')}/protection"])
@@ -537,6 +518,9 @@ class GitHubCLI:
             if existing_sha == target_sha:
                 # Idempotent recovery: tag already points to target_sha; ensure release exists and reuse tag
                 if not self._gh_exists(["gh", "release", "view", final_tag, "-R", self.repo]):
+                    # Bare on purpose: a retry after a lost response hits 422 "already
+                    # exists" and fails anyway; this tag check plus the transaction
+                    # checkpoint on the next run are the actual recovery path.
                     self._run([
                         "gh", "release", "create", final_tag,
                         "-R", self.repo,
@@ -545,6 +529,8 @@ class GitHubCLI:
                     ])
                 return final_tag
             final_tag = f"{tag}-r{suffix}"
+        # Bare on purpose, same reason as above: retrying an already-created release
+        # only yields a 422. Recovery for the 404 path is the tag-exists check above.
         self._run([
             "gh", "release", "create", final_tag,
             "-R", self.repo,
@@ -586,6 +572,10 @@ def wait_for_required_checks(
                 return False, [f"timeout after {timeout_seconds}s during check polling for {sha[:12]}"]
             sleep_fn(poll_interval_seconds)
             continue
+        except ValueError as exc:
+            # Abort the run instead of ruling on the candidates: a payload we cannot read
+            # says nothing about the PRs, and returning False feeds the eject path.
+            raise RuntimeError(f"unreadable check-runs for {sha[:12]}: {exc}") from exc
         state, details = evaluate_checks(runs, required=required)
         last_details = details
         if state == "SUCCESS":
