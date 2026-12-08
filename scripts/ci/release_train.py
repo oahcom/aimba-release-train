@@ -2213,9 +2213,6 @@ def run_release_train(
             finally:
                 staging_guard.close()
 
-            if not promoted:
-                gh.ensure_branch(next_branch, main_sha)
-                gh.reconcile_integration_release_protection(next_branch, active_required, locked=False)
             if not promoted and today_branch_exists:
                 # Normal unpromoted exit: propagate unlock failure loudly; exception unwind uses release_guard.
                 _unlock_today_branch_if_unpromoted(propagate_errors=True)
