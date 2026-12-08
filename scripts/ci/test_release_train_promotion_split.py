@@ -1,0 +1,468 @@
+"""Real temporary-Git integration tests for decoupled release-train promotion split."""
+from __future__ import annotations
+
+import json
+import subprocess
+import tempfile
+import unittest
+from contextlib import contextmanager
+from datetime import datetime
+from pathlib import Path
+from typing import Any, List, Sequence, Tuple
+
+from scripts.ci.release_train_locking import _clear_tx_checkpoint, _load_tx_checkpoint, _write_tx_checkpoint
+from scripts.ci.release_train_phase2 import assert_not_future_release_branch, run_phase2_promotion
+from scripts.ci.release_train_promotion_split import (
+    BaselineDriftError,
+    PromotionCandidate,
+    promote_decoupled_batch,
+)
+from scripts.ci.release_train_selection import CST
+
+
+class _LocalGit:
+    def __init__(self, cwd: Path):
+        self.cwd = cwd
+
+    def run(self, *args: str) -> str:
+        proc = subprocess.run(["git", *args], cwd=self.cwd, text=True, capture_output=True)
+        if proc.returncode != 0:
+            raise AssertionError(f"git {' '.join(args)} failed: {proc.stderr}")
+        return proc.stdout.strip()
+
+    def commit(self, filename: str, content: str, message: str) -> str:
+        path = self.cwd / filename
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+        self.run("add", filename)
+        self.run("commit", "-m", message)
+        return self.run("rev-parse", "HEAD")
+
+
+class _FakeGitHub:
+    def __init__(self, cwd: Path):
+        self.cwd = cwd
+        self.unlocks: List[Tuple[str, bool]] = []
+        self.protections: List[Tuple[str, bool]] = []
+        self.created_releases: List[Tuple[str, str]] = []
+        self.ensured_branches: List[Tuple[str, str]] = []
+        self.pushes: List[List[str]] = []
+
+    def _git_remote(self, args: Sequence[str], *, cwd: Any = None, timeout: int = 180) -> str:
+        if args and args[0] == "push":
+            self.pushes.append(list(args))
+        proc = subprocess.run(["git", *args], cwd=cwd or self.cwd, text=True, capture_output=True, timeout=timeout)
+        if proc.returncode != 0:
+            raise RuntimeError(proc.stderr)
+        return proc.stdout
+
+    def _run(self, args: Sequence[str], *, cwd: Any = None, **kwargs: Any) -> str:
+        proc = subprocess.run(list(args), cwd=cwd or self.cwd, text=True, capture_output=True, **kwargs)
+        if proc.returncode != 0:
+            raise RuntimeError(proc.stderr)
+        return proc.stdout
+
+    @contextmanager
+    def brief_unlock(self, branch: str, *, allow_force_push: bool = False):
+        self.unlocks.append((branch, allow_force_push))
+        yield
+
+    def ensure_branch(self, branch: str, sha: str) -> None:
+        check = subprocess.run(
+            ["git", "ls-remote", "--heads", "origin", branch],
+            cwd=self.cwd,
+            text=True,
+            capture_output=True,
+        )
+        if not check.stdout.strip():
+            self._git_remote(["push", "origin", f"{sha}:refs/heads/{branch}"])
+        self.ensured_branches.append((branch, sha))
+
+    def reconcile_integration_release_protection(self, branch: str, checks: Sequence[str], *, locked: bool = False) -> None:
+        _ = checks
+        self.protections.append((branch, locked))
+
+    def create_github_release(self, tag: str, sha: str, notes: str) -> str:
+        _ = notes
+        self.created_releases.append((tag, sha))
+        return tag
+
+
+def _make_review_verifier(approved_shas: set[str]):
+    def _verify(bodies: Sequence[str], head_sha: str, **kwargs: Any) -> Tuple[bool, str]:
+        _ = kwargs
+        if head_sha.lower() in approved_shas and any("APPROVE" in b for b in bodies):
+            return True, "verified"
+        return False, f"missing valid review evidence for {head_sha[:12]}"
+
+    return _verify
+
+
+class PromotionSplitIntegrationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory(prefix="aimba-promo-split-")
+        self.root = Path(self.temp.name)
+        self.bare = self.root / "origin.git"
+        self.work = self.root / "work"
+        subprocess.run(["git", "init", "--bare", str(self.bare)], check=True, capture_output=True)
+        subprocess.run(["git", "init", "-b", "main", str(self.work)], check=True, capture_output=True)
+        self.git = _LocalGit(self.work)
+        self.git.run("config", "user.name", "AMBA Test")
+        self.git.run("config", "user.email", "amba-test@example.invalid")
+        self.base = self.git.commit("shared.txt", "line1\n", "base commit")
+        self.git.run("remote", "add", "origin", str(self.bare))
+        self.git.run("push", "origin", "main")
+        self.today = "release/2026-12-09"
+        self.tomorrow = "release/2026-12-10"
+        self.now = datetime(2026, 12, 9, 10, 0, tzinfo=CST)
+        self.git.run("branch", self.today, self.base)
+        self.git.run("push", "origin", self.today)
+        self.lock_path = self.root / "train.lock"
+        self.gh = _FakeGitHub(self.work)
+
+    def tearDown(self) -> None:
+        self.temp.cleanup()
+
+    def _make_candidate_commit(self, pr_num: int, filename: str, content: str, *, base: str | None = None) -> PromotionCandidate:
+        self.git.run("checkout", "-B", f"pr-{pr_num}", base or self.base)
+        sha = self.git.commit(filename, content, f"feat: PR #{pr_num}")
+        self.git.run("checkout", "main")
+        marker = f'<!-- AIMBA_REVIEW_EVIDENCE: {json.dumps({"head_sha": sha, "verdict": "APPROVE"})} -->'
+        return PromotionCandidate(
+            sha=sha,
+            pr_number=pr_num,
+            head_sha=sha,
+            comments=[marker],
+            subject=f"feat: PR #{pr_num}",
+        )
+
+    def _remote_ref(self, ref: str) -> str:
+        proc = subprocess.run(["git", "rev-parse", "--verify", ref], cwd=self.bare, text=True, capture_output=True)
+        return proc.stdout.strip() if proc.returncode == 0 else ""
+
+    def _tree_files(self, sha: str) -> set[str]:
+        out = self.git.run("ls-tree", "-r", "--name-only", sha)
+        return set(out.splitlines())
+
+    def test_1_all_green_batch_promotes_and_syncs_today_without_next_branch(self) -> None:
+        c1 = self._make_candidate_commit(101, "a.txt", "a\n")
+        c2 = self._make_candidate_commit(102, "b.txt", "b\n")
+        c3 = self._make_candidate_commit(103, "c.txt", "c\n")
+        approved = {c1.head_sha, c2.head_sha, c3.head_sha}
+
+        res = promote_decoupled_batch(
+            self.gh,
+            repo="oahcom/AiMemoryBrainArchitecture",
+            repo_dir=str(self.work),
+            today_branch=self.today,
+            tag_base="v2026.12.09",
+            candidates=[c1, c2, c3],
+            lock_path=self.lock_path,
+            required_checks=("rust-workspace-test",),
+            review_verifier=_make_review_verifier(approved),
+            verify_candidate_ci=lambda _sha, _subset: (True, []),
+            now=self.now,
+        )
+
+        self.assertTrue(res.promoted)
+        self.assertEqual(res.accepted_prs, (101, 102, 103))
+        self.assertEqual(res.ejected, ())
+        self.assertEqual(res.release_tag, "v2026.12.09")
+        self.assertEqual(self._remote_ref("refs/heads/main"), res.promoted_main)
+        self.assertEqual(self._remote_ref(f"refs/heads/{self.today}"), res.promoted_main)
+        self.assertEqual(self._remote_ref(f"refs/heads/{self.tomorrow}"), "")
+        self.assertTrue({"a.txt", "b.txt", "c.txt"}.issubset(self._tree_files(res.promoted_main)))
+        self.assertEqual(self.gh.protections[-1], (self.today, False))
+        self.assertIsNone(_load_tx_checkpoint(self.lock_path))
+
+    def test_2_single_bad_ci_commit_bisected_while_verified_commits_promote(self) -> None:
+        c1 = self._make_candidate_commit(201, "good1.txt", "ok1\n")
+        c2 = self._make_candidate_commit(202, "broken.txt", "FAIL_CI\n")
+        c3 = self._make_candidate_commit(203, "good2.txt", "ok2\n")
+        c4 = self._make_candidate_commit(204, "good3.txt", "ok3\n")
+        approved = {c.head_sha for c in (c1, c2, c3, c4)}
+
+        def real_tree_ci(cand_sha: str, _subset: Sequence[PromotionCandidate]) -> Tuple[bool, List[str]]:
+            if "broken.txt" in self._tree_files(cand_sha):
+                return False, ["rust-workspace-test:failure (broken.txt)"]
+            return True, []
+
+        res = promote_decoupled_batch(
+            self.gh,
+            repo="oahcom/AiMemoryBrainArchitecture",
+            repo_dir=str(self.work),
+            today_branch=self.today,
+            tag_base="v2026.12.09",
+            candidates=[c1, c2, c3, c4],
+            lock_path=self.lock_path,
+            required_checks=("rust-workspace-test",),
+            review_verifier=_make_review_verifier(approved),
+            verify_candidate_ci=real_tree_ci,
+            batch_size=4,
+            now=self.now,
+        )
+
+        self.assertTrue(res.promoted)
+        self.assertEqual(res.accepted_prs, (201, 203, 204))
+        self.assertEqual(len(res.ejected), 1)
+        self.assertEqual(res.ejected[0].pr_number, 202)
+        self.assertEqual(res.ejected[0].stage, "ci")
+        promoted_files = self._tree_files(res.promoted_main)
+        self.assertTrue({"good1.txt", "good2.txt", "good3.txt"}.issubset(promoted_files))
+        self.assertNotIn("broken.txt", promoted_files)
+        self.assertEqual(self._remote_ref(f"refs/heads/{self.today}"), res.promoted_main)
+
+    def test_3_single_cherry_pick_conflict_isolated_while_others_promote(self) -> None:
+        c1 = self._make_candidate_commit(301, "clean1.txt", "1\n", base=self.base)
+        c2 = self._make_candidate_commit(302, "shared.txt", "pr-conflict-version\n", base=self.base)
+        c3 = self._make_candidate_commit(303, "clean3.txt", "3\n", base=self.base)
+        approved = {c.head_sha for c in (c1, c2, c3)}
+
+        # Land a conflicting hotfix on origin/main
+        self.git.run("checkout", "main")
+        hotfix_sha = self.git.commit("shared.txt", "hotfix-main-version\n", "hotfix: update shared.txt")
+        self.git.run("push", "origin", "main")
+
+        res = promote_decoupled_batch(
+            self.gh,
+            repo="oahcom/AiMemoryBrainArchitecture",
+            repo_dir=str(self.work),
+            today_branch=self.today,
+            tag_base="v2026.12.09",
+            candidates=[c1, c2, c3],
+            lock_path=self.lock_path,
+            required_checks=("rust-workspace-test",),
+            review_verifier=_make_review_verifier(approved),
+            verify_candidate_ci=lambda _sha, _subset: (True, []),
+            now=self.now,
+        )
+
+        self.assertTrue(res.promoted)
+        self.assertEqual(res.main_before, hotfix_sha)
+        self.assertEqual(res.accepted_prs, (301, 303))
+        self.assertEqual(len(res.ejected), 1)
+        self.assertEqual(res.ejected[0].pr_number, 302)
+        self.assertEqual(res.ejected[0].stage, "replay")
+        promoted_files = self._tree_files(res.promoted_main)
+        self.assertTrue({"clean1.txt", "clean3.txt"}.issubset(promoted_files))
+        self.assertEqual(self.git.run("show", f"{res.promoted_main}:shared.txt"), "hotfix-main-version")
+
+    def test_4_single_evidence_failure_isolated_without_hol_blocking(self) -> None:
+        c1 = self._make_candidate_commit(401, "ev1.txt", "1\n")
+        c2 = self._make_candidate_commit(402, "ev2.txt", "2\n")
+        c3 = self._make_candidate_commit(403, "ev3.txt", "3\n")
+        # Only c1 and c3 have valid review evidence
+        approved = {c1.head_sha, c3.head_sha}
+
+        res = promote_decoupled_batch(
+            self.gh,
+            repo="oahcom/AiMemoryBrainArchitecture",
+            repo_dir=str(self.work),
+            today_branch=self.today,
+            tag_base="v2026.12.09",
+            candidates=[c1, c2, c3],
+            lock_path=self.lock_path,
+            required_checks=("rust-workspace-test",),
+            review_verifier=_make_review_verifier(approved),
+            verify_candidate_ci=lambda _sha, _subset: (True, []),
+            now=self.now,
+        )
+
+        self.assertTrue(res.promoted)
+        self.assertEqual(res.accepted_prs, (401, 403))
+        self.assertEqual(len(res.ejected), 1)
+        self.assertEqual(res.ejected[0].pr_number, 402)
+        self.assertEqual(res.ejected[0].stage, "evidence")
+        self.assertNotIn("ev2.txt", self._tree_files(res.promoted_main))
+
+    def test_5_cross_round_patch_id_idempotency_never_duplicates_promoted_commits(self) -> None:
+        c1 = self._make_candidate_commit(501, "p1.txt", "one\n")
+        c2 = self._make_candidate_commit(502, "p2.txt", "two\n")
+        c3 = self._make_candidate_commit(503, "p3.txt", "three\n")
+        approved = {c1.head_sha, c2.head_sha, c3.head_sha}
+
+        # Round 1 promotes c1 and c2
+        r1 = promote_decoupled_batch(
+            self.gh,
+            repo="oahcom/AiMemoryBrainArchitecture",
+            repo_dir=str(self.work),
+            today_branch=self.today,
+            tag_base="v2026.12.09",
+            candidates=[c1, c2],
+            lock_path=self.lock_path,
+            required_checks=("rust-workspace-test",),
+            review_verifier=_make_review_verifier(approved),
+            verify_candidate_ci=lambda _sha, _subset: (True, []),
+            now=self.now,
+        )
+        self.assertTrue(r1.promoted)
+        self.assertEqual(r1.accepted_prs, (501, 502))
+        main_after_r1 = self._remote_ref("refs/heads/main")
+
+        # Round 2 re-submits original c1 & c2 (different SHAs than cherry-picked main) + new c3
+        r2 = promote_decoupled_batch(
+            self.gh,
+            repo="oahcom/AiMemoryBrainArchitecture",
+            repo_dir=str(self.work),
+            today_branch=self.today,
+            tag_base="v2026.12.09",
+            candidates=[c1, c2, c3],
+            lock_path=self.lock_path,
+            required_checks=("rust-workspace-test",),
+            review_verifier=_make_review_verifier(approved),
+            verify_candidate_ci=lambda _sha, _subset: (True, []),
+            now=self.now,
+        )
+        self.assertTrue(r2.promoted)
+        self.assertEqual(r2.skipped_idempotent_prs, (501, 502))
+        self.assertEqual(r2.accepted_prs, (503,))
+        main_after_r2 = self._remote_ref("refs/heads/main")
+        added_commits = self.git.run("rev-list", "--count", f"{main_after_r1}..{main_after_r2}")
+        self.assertEqual(added_commits, "1")
+
+        # Round 3 re-submits all three -> complete no-op
+        pushes_before = len(self.gh.pushes)
+        r3 = promote_decoupled_batch(
+            self.gh,
+            repo="oahcom/AiMemoryBrainArchitecture",
+            repo_dir=str(self.work),
+            today_branch=self.today,
+            tag_base="v2026.12.09",
+            candidates=[c1, c2, c3],
+            lock_path=self.lock_path,
+            required_checks=("rust-workspace-test",),
+            review_verifier=_make_review_verifier(approved),
+            verify_candidate_ci=lambda _sha, _subset: (True, []),
+            now=self.now,
+        )
+        self.assertFalse(r3.promoted)
+        self.assertEqual(r3.skipped_idempotent_prs, (501, 502, 503))
+        self.assertEqual(len(self.gh.pushes), pushes_before)
+
+    def test_6_forbids_future_release_branch_fail_closed(self) -> None:
+        c1 = self._make_candidate_commit(601, "future.txt", "nope\n")
+        with self.assertRaisesRegex(RuntimeError, "refusing to create or promote future branch"):
+            promote_decoupled_batch(
+                self.gh,
+                repo="oahcom/AiMemoryBrainArchitecture",
+                repo_dir=str(self.work),
+                today_branch=self.tomorrow,
+                tag_base="v2026.12.10",
+                candidates=[c1],
+                lock_path=self.lock_path,
+                required_checks=("rust-workspace-test",),
+                review_verifier=_make_review_verifier({c1.head_sha}),
+                verify_candidate_ci=lambda _sha, _subset: (True, []),
+                now=self.now,
+            )
+        with self.assertRaisesRegex(RuntimeError, "refusing to create or promote future branch"):
+            assert_not_future_release_branch(self.tomorrow, now=self.now)
+        self.assertEqual(self.gh.pushes, [])
+        self.assertEqual(self._remote_ref(f"refs/heads/{self.tomorrow}"), "")
+
+    def test_7_baseline_drift_toctou_aborts_fail_closed_with_safe_rollback(self) -> None:
+        c1 = self._make_candidate_commit(701, "drift.txt", "drift\n")
+        concurrent_sha_holder: List[str] = []
+
+        def ci_with_concurrent_main_push(_cand_sha: str, _subset: Sequence[PromotionCandidate]) -> Tuple[bool, List[str]]:
+            other_work = self.root / "concurrent-clone"
+            subprocess.run(["git", "clone", "--branch", "main", str(self.bare), str(other_work)], check=True, capture_output=True)
+            other_git = _LocalGit(other_work)
+            other_git.run("config", "user.name", "Concurrent")
+            other_git.run("config", "user.email", "concurrent@example.invalid")
+            sha = other_git.commit("concurrent.txt", "concurrent\n", "concurrent main commit")
+            other_git.run("push", "origin", "main")
+            concurrent_sha_holder.append(sha)
+            return True, []
+
+        with self.assertRaises(BaselineDriftError):
+            promote_decoupled_batch(
+                self.gh,
+                repo="oahcom/AiMemoryBrainArchitecture",
+                repo_dir=str(self.work),
+                today_branch=self.today,
+                tag_base="v2026.12.09",
+                candidates=[c1],
+                lock_path=self.lock_path,
+                required_checks=("rust-workspace-test",),
+                review_verifier=_make_review_verifier({c1.head_sha}),
+                verify_candidate_ci=ci_with_concurrent_main_push,
+                now=self.now,
+            )
+
+        self.assertEqual(self._remote_ref("refs/heads/main"), concurrent_sha_holder[0])
+        self.assertEqual(self.gh.created_releases, [])
+        self.assertIsNone(_load_tx_checkpoint(self.lock_path))
+        self.assertEqual(self.git.run("rev-parse", "HEAD"), self.base)
+
+    def test_8_phase2_failure_preserves_checkpoint_and_recovers_cleanly(self) -> None:
+        c1 = self._make_candidate_commit(801, "recover.txt", "recover\n")
+        orig_release = self.gh.create_github_release
+        attempts = {"count": 0}
+
+        def fail_once_release(tag: str, sha: str, notes: str) -> str:
+            attempts["count"] += 1
+            if attempts["count"] == 1:
+                raise RuntimeError("simulated GitHub release API outage")
+            return orig_release(tag, sha, notes)
+
+        self.gh.create_github_release = fail_once_release  # type: ignore[method-assign]
+        with self.assertRaisesRegex(RuntimeError, "simulated GitHub release API outage"):
+            promote_decoupled_batch(
+                self.gh,
+                repo="oahcom/AiMemoryBrainArchitecture",
+                repo_dir=str(self.work),
+                today_branch=self.today,
+                tag_base="v2026.12.09",
+                candidates=[c1],
+                lock_path=self.lock_path,
+                required_checks=("rust-workspace-test",),
+                review_verifier=_make_review_verifier({c1.head_sha}),
+                verify_candidate_ci=lambda _sha, _subset: (True, []),
+                now=self.now,
+            )
+
+        tx = _load_tx_checkpoint(self.lock_path)
+        self.assertIsNotNone(tx)
+        assert tx is not None
+        self.assertIn("main_pushed", tx["completed_stages"])
+        self.assertIn("today_synced", tx["completed_stages"])
+
+        recovered_tag = run_phase2_promotion(
+            self.gh,
+            str(self.work),
+            tx,
+            self.lock_path,
+            ("rust-workspace-test",),
+            _write_tx_checkpoint,
+            _clear_tx_checkpoint,
+            lambda _gh, _old, _new: [],
+            now=self.now,
+        )
+        self.assertEqual(recovered_tag, "v2026.12.09")
+        self.assertIsNone(_load_tx_checkpoint(self.lock_path))
+        self.assertEqual(self._remote_ref("refs/heads/main"), tx["target_sha"])
+        self.assertEqual(self._remote_ref(f"refs/heads/{self.today}"), tx["target_sha"])
+
+    def test_9_existing_pending_checkpoint_refuses_new_batch_fail_closed(self) -> None:
+        c1 = self._make_candidate_commit(901, "blocked.txt", "blocked\n")
+        _write_tx_checkpoint(self.lock_path, {"target_sha": self.base, "today_branch": self.today})
+        with self.assertRaisesRegex(RuntimeError, "unfinished Phase 2 checkpoint"):
+            promote_decoupled_batch(
+                self.gh,
+                repo="oahcom/AiMemoryBrainArchitecture",
+                repo_dir=str(self.work),
+                today_branch=self.today,
+                tag_base="v2026.12.09",
+                candidates=[c1],
+                lock_path=self.lock_path,
+                required_checks=("rust-workspace-test",),
+                review_verifier=_make_review_verifier({c1.head_sha}),
+                verify_candidate_ci=lambda _sha, _subset: (True, []),
+                now=self.now,
+            )
+        self.assertEqual(self.gh.pushes, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

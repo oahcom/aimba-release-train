@@ -1,0 +1,465 @@
+"""Decoupled release-train promotion split to prevent Head-of-Line (HOL) blocking.
+
+Reuses existing release-train primitives:
+- `replay_verified_commits` (scripts/ci/release_train_integration.py)
+- `bisect_batch` (scripts/ci/release_train_selection.py)
+- `verify_rebased_review_evidence` & `_patch_id` (scripts/ci/release_train_integration_evidence.py)
+- `run_phase2_promotion` & `assert_not_future_release_branch` (scripts/ci/release_train_phase2.py)
+- `_write_tx_checkpoint` & `_clear_tx_checkpoint` (scripts/ci/release_train_locking.py)
+"""
+from __future__ import annotations
+
+import re
+import subprocess
+import sys
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+
+_CI_DIR = str(Path(__file__).resolve().parent)
+if _CI_DIR not in sys.path:
+    sys.path.insert(0, _CI_DIR)
+
+from release_train_integration import replay_verified_commits
+from release_train_integration_evidence import _patch_id, verify_rebased_review_evidence
+from release_train_locking import _clear_tx_checkpoint, _load_tx_checkpoint, _write_tx_checkpoint
+from release_train_phase2 import assert_not_future_release_branch, run_phase2_promotion
+from release_train_selection import bisect_batch, format_release_notes
+
+_HEX40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+
+
+class BaselineDriftError(RuntimeError):
+    """Raised Fail-Closed when origin/main moves concurrently during promotion."""
+
+
+@dataclass(frozen=True)
+class PromotionCandidate:
+    """Single audited candidate commit eligible for decoupled promotion."""
+
+    sha: str
+    pr_number: int
+    head_sha: str
+    comments: Sequence[Any] = ()
+    subject: str = ""
+
+
+@dataclass(frozen=True)
+class IsolatedFailure:
+    """Structured diagnostic for a single commit isolated out of a batch."""
+
+    pr_number: int
+    sha: str
+    stage: str  # "validation" | "evidence" | "replay" | "ci"
+    reason: str
+
+
+@dataclass(frozen=True)
+class PromotionSplitResult:
+    """Outcome of a decoupled promotion split run."""
+
+    promoted: bool
+    main_before: str
+    promoted_main: str
+    today_branch: str
+    release_tag: Optional[str]
+    accepted_prs: Tuple[int, ...]
+    accepted_shas: Tuple[str, ...]
+    skipped_idempotent_prs: Tuple[int, ...]
+    ejected: Tuple[IsolatedFailure, ...]
+    diagnostics: Tuple[str, ...]
+
+
+def _run_git(repo_dir: str, args: Sequence[str], *, timeout: int = 120) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", *args],
+        cwd=repo_dir,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=timeout,
+    )
+
+
+def _require_hex40(sha: str, label: str) -> str:
+    clean = str(sha or "").strip().lower()
+    if not _HEX40_RE.fullmatch(clean):
+        raise RuntimeError(f"Fail-Closed: invalid {label} SHA {sha!r}")
+    return clean
+
+
+def _checkout_reset_staging(repo_dir: str, staging_branch: str, target_sha: str) -> None:
+    co = _run_git(repo_dir, ["checkout", "-B", staging_branch, target_sha])
+    if co.returncode != 0:
+        raise RuntimeError(
+            f"Fail-Closed: cannot checkout {staging_branch} at {target_sha[:12]}: {co.stderr.strip()}"
+        )
+    rst = _run_git(repo_dir, ["reset", "--hard", target_sha])
+    if rst.returncode != 0:
+        raise RuntimeError(
+            f"Fail-Closed: cannot reset {staging_branch} to {target_sha[:12]}: {rst.stderr.strip()}"
+        )
+
+
+def collect_promoted_patch_ids(
+    repo_dir: str,
+    promoted_ref: str = "origin/main",
+    *,
+    lookback: int = 200,
+) -> Set[str]:
+    """Collect stable git patch-ids already present on promoted_ref for cross-round idempotency."""
+    if lookback < 1:
+        raise ValueError("lookback must be >= 1")
+    rev = _run_git(repo_dir, ["rev-list", "--no-merges", "-n", str(lookback), promoted_ref])
+    if rev.returncode != 0:
+        raise RuntimeError(
+            f"Fail-Closed: cannot inspect {promoted_ref} history for patch-id idempotency: {rev.stderr.strip()}"
+        )
+    patch_ids: Set[str] = set()
+    for line in rev.stdout.splitlines():
+        sha = line.strip().lower()
+        if not _HEX40_RE.fullmatch(sha):
+            continue
+        pid = _patch_id(sha, repo_dir)
+        if pid:
+            patch_ids.add(pid)
+    return patch_ids
+
+
+def filter_idempotent_candidates(
+    candidates: Sequence[PromotionCandidate],
+    repo_dir: str,
+    promoted_patch_ids: Set[str],
+) -> Tuple[List[PromotionCandidate], List[PromotionCandidate], List[IsolatedFailure]]:
+    """Skip candidates whose patch-id is already on promoted_main or duplicated in-batch."""
+    remaining: List[PromotionCandidate] = []
+    skipped_idempotent: List[PromotionCandidate] = []
+    invalid: List[IsolatedFailure] = []
+    seen_in_batch: Set[str] = set()
+
+    for cand in candidates:
+        sha = str(cand.sha or "").strip().lower()
+        if not _HEX40_RE.fullmatch(sha):
+            invalid.append(IsolatedFailure(
+                pr_number=cand.pr_number,
+                sha=str(cand.sha or ""),
+                stage="validation",
+                reason="candidate commit SHA is not a valid 40-char hex SHA",
+            ))
+            continue
+        resolved = _run_git(repo_dir, ["rev-parse", "--verify", f"{sha}^{{commit}}"])
+        if resolved.returncode != 0:
+            invalid.append(IsolatedFailure(
+                pr_number=cand.pr_number,
+                sha=sha,
+                stage="validation",
+                reason=f"candidate commit object unavailable: {resolved.stderr.strip() or sha[:12]}",
+            ))
+            continue
+        pid = _patch_id(sha, repo_dir)
+        if pid is not None and (pid in promoted_patch_ids or pid in seen_in_batch):
+            skipped_idempotent.append(cand)
+            continue
+        if pid is not None:
+            seen_in_batch.add(pid)
+        remaining.append(cand)
+
+    return remaining, skipped_idempotent, invalid
+
+
+def verify_candidate_evidence(
+    candidates: Sequence[PromotionCandidate],
+    *,
+    repo: str,
+    repo_dir: str,
+    review_verifier: Callable[..., Tuple[bool, str]],
+    session_verifier: Optional[Callable[..., Any]] = None,
+    fetch_commit: Optional[Callable[[str], Any]] = None,
+) -> Tuple[List[PromotionCandidate], List[IsolatedFailure]]:
+    """Verify each candidate's review evidence independently to avoid HOL blocking."""
+    if not callable(review_verifier):
+        raise ValueError("review_verifier must be callable")
+    verified: List[PromotionCandidate] = []
+    failures: List[IsolatedFailure] = []
+    for cand in candidates:
+        ok, reason, _verified_via = verify_rebased_review_evidence(
+            cand.comments,
+            cand.head_sha,
+            cand.sha,
+            review_verifier=review_verifier,
+            session_verifier=session_verifier,
+            pr_number=cand.pr_number,
+            repo=repo,
+            repo_dir=repo_dir,
+            fetch_commit=fetch_commit,
+        )
+        if ok:
+            verified.append(cand)
+        else:
+            failures.append(IsolatedFailure(
+                pr_number=cand.pr_number,
+                sha=cand.sha,
+                stage="evidence",
+                reason=reason or "review evidence verification failed",
+            ))
+    return verified, failures
+
+
+def isolate_and_build_promotion_head(
+    candidates: Sequence[PromotionCandidate],
+    *,
+    base_sha: str,
+    staging_branch: str,
+    repo_dir: str,
+    verify_candidate_ci: Callable[[str, Sequence[PromotionCandidate]], Tuple[bool, List[str]]],
+    batch_size: int = 4,
+) -> Tuple[str, List[PromotionCandidate], List[IsolatedFailure]]:
+    """Build a verified promotion head via chunked bisect_batch + replay_verified_commits.
+
+    Rolls back staging_branch to base_sha on any unisolatable or infrastructure error.
+    """
+    if not callable(verify_candidate_ci):
+        raise ValueError("verify_candidate_ci must be callable")
+    if batch_size < 1:
+        raise ValueError("batch_size must be >= 1")
+    clean_base = _require_hex40(base_sha, "base_sha")
+    _checkout_reset_staging(repo_dir, staging_branch, clean_base)
+
+    current_base = clean_base
+    accepted: List[PromotionCandidate] = []
+    ejected: List[IsolatedFailure] = []
+
+    def run_git_for_replay(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        return _run_git(repo_dir, args)
+
+    try:
+        for start in range(0, len(candidates), batch_size):
+            chunk = list(candidates[start : start + batch_size])
+            chunk_base = current_base
+            verified_subset_sha: Dict[Tuple[str, ...], str] = {}
+            conflict_shas: Set[str] = set()
+
+            def test_subset(subset: Sequence[PromotionCandidate]) -> Tuple[bool, List[str]]:
+                _checkout_reset_staging(repo_dir, staging_branch, chunk_base)
+                payload = [{"commit": {"sha": c.sha}, "pr_number": c.pr_number} for c in subset]
+                _replayed, replay_bad = replay_verified_commits(payload, run_git_for_replay)
+                if replay_bad:
+                    reasons: List[str] = []
+                    for item in replay_bad:
+                        bad_sha = str(item.get("commit") or "").strip().lower()
+                        if bad_sha:
+                            conflict_shas.add(bad_sha)
+                        reasons.append(f"replay conflict on PR #{item.get('number')}: {item.get('reason')}")
+                    _checkout_reset_staging(repo_dir, staging_branch, chunk_base)
+                    return False, reasons
+
+                head_proc = _run_git(repo_dir, ["rev-parse", "HEAD"])
+                if head_proc.returncode != 0:
+                    raise RuntimeError(f"Fail-Closed: cannot resolve staging HEAD: {head_proc.stderr.strip()}")
+                cand_sha = _require_hex40(head_proc.stdout, "staging HEAD")
+                ok, ci_reasons = verify_candidate_ci(cand_sha, subset)
+                if ok:
+                    verified_subset_sha[tuple(c.sha.lower() for c in subset)] = cand_sha
+                return bool(ok), list(ci_reasons or [])
+
+            ok_items, bad_items = bisect_batch(chunk, test_subset)
+            for bad_cand, reasons in bad_items:
+                stage = "replay" if bad_cand.sha.lower() in conflict_shas else "ci"
+                ejected.append(IsolatedFailure(
+                    pr_number=bad_cand.pr_number,
+                    sha=bad_cand.sha,
+                    stage=stage,
+                    reason="; ".join(reasons) or f"{stage} verification failed",
+                ))
+
+            if not ok_items:
+                _checkout_reset_staging(repo_dir, staging_branch, chunk_base)
+                continue
+
+            subset_key = tuple(c.sha.lower() for c in ok_items)
+            cached_sha = verified_subset_sha.get(subset_key)
+            if cached_sha:
+                _checkout_reset_staging(repo_dir, staging_branch, cached_sha)
+                current_base = cached_sha
+                accepted.extend(ok_items)
+                continue
+
+            # Deterministic fallback verification when bisect combined without cache hit
+            comb_ok, comb_reasons = test_subset(ok_items)
+            if not comb_ok:
+                _checkout_reset_staging(repo_dir, staging_branch, chunk_base)
+                raise RuntimeError(
+                    "Fail-Closed: surviving bisected subset failed deterministic re-verification: "
+                    + ("; ".join(comb_reasons) or "unknown error")
+                )
+            current_base = verified_subset_sha[subset_key]
+            accepted.extend(ok_items)
+    except Exception:
+        _checkout_reset_staging(repo_dir, staging_branch, clean_base)
+        raise
+
+    return current_base, accepted, ejected
+
+
+def promote_decoupled_batch(
+    gh: Any,
+    *,
+    repo: str,
+    repo_dir: str,
+    today_branch: str,
+    tag_base: str,
+    candidates: Sequence[PromotionCandidate],
+    lock_path: Path,
+    required_checks: Sequence[str],
+    review_verifier: Callable[..., Tuple[bool, str]],
+    verify_candidate_ci: Callable[[str, Sequence[PromotionCandidate]], Tuple[bool, List[str]]],
+    session_verifier: Optional[Callable[..., Any]] = None,
+    batch_size: int = 4,
+    idempotency_lookback: int = 200,
+    expected_main_sha: Optional[str] = None,
+    now: Optional[datetime] = None,
+    write_tx_checkpoint: Callable[[Path, Dict[str, Any]], Any] = _write_tx_checkpoint,
+    clear_tx_checkpoint: Callable[[Path], Any] = _clear_tx_checkpoint,
+    run_phase2_promotion_fn: Callable[..., str] = run_phase2_promotion,
+) -> PromotionSplitResult:
+    """Orchestrate decoupled promotion with HOL isolation, patch-id idempotency, and Phase 2 sync.
+
+    Guarantees:
+    - Never creates future release/YYYY-MM-(DD+1) branches (Fail-Closed via assert_not_future_release_branch).
+    - Skips already-promoted patches across rounds via stable git `_patch_id()`.
+    - Isolates bad commits (evidence, replay conflict, CI) so verified commits still promote.
+    - Aborts Fail-Closed with rollback on origin/main baseline drift (TOCTOU).
+    """
+    assert_not_future_release_branch(today_branch, now=now)
+    if _load_tx_checkpoint(lock_path) is not None:
+        raise RuntimeError(
+            f"Fail-Closed: existing unfinished Phase 2 checkpoint for {lock_path}; "
+            "recover pending promotion before starting a new split batch"
+        )
+    staging_branch = today_branch.replace("release/", "release-staging/split-", 1)
+    diagnostics: List[str] = []
+
+    gh._git_remote(["fetch", "origin", "main"], cwd=repo_dir)
+    main_before = _require_hex40(gh._run(["git", "rev-parse", "FETCH_HEAD"], cwd=repo_dir), "origin/main")
+    if expected_main_sha is not None:
+        exp = _require_hex40(expected_main_sha, "expected_main_sha")
+        if main_before != exp:
+            raise BaselineDriftError(
+                f"Baseline drift before promotion: expected origin/main={exp[:12]}, live={main_before[:12]}"
+            )
+
+    promoted_patch_ids = collect_promoted_patch_ids(repo_dir, "FETCH_HEAD", lookback=idempotency_lookback)
+    remaining, skipped_idempotent, invalid_failures = filter_idempotent_candidates(
+        candidates, repo_dir, promoted_patch_ids
+    )
+    if skipped_idempotent:
+        diagnostics.append(
+            "skipped_idempotent_prs=" + ",".join(f"#{c.pr_number}" for c in skipped_idempotent)
+        )
+
+    fetch_commit = lambda sha: gh._git_remote(["fetch", "--no-tags", "origin", "--", sha], cwd=repo_dir)
+    verified, evidence_failures = verify_candidate_evidence(
+        remaining,
+        repo=repo,
+        repo_dir=repo_dir,
+        review_verifier=review_verifier,
+        session_verifier=session_verifier,
+        fetch_commit=fetch_commit,
+    )
+
+    all_ejected: List[IsolatedFailure] = [*invalid_failures, *evidence_failures]
+    if not verified:
+        return PromotionSplitResult(
+            promoted=False,
+            main_before=main_before,
+            promoted_main=main_before,
+            today_branch=today_branch,
+            release_tag=None,
+            accepted_prs=(),
+            accepted_shas=(),
+            skipped_idempotent_prs=tuple(c.pr_number for c in skipped_idempotent),
+            ejected=tuple(all_ejected),
+            diagnostics=tuple(diagnostics),
+        )
+
+    target_sha, accepted_candidates, bisect_failures = isolate_and_build_promotion_head(
+        verified,
+        base_sha=main_before,
+        staging_branch=staging_branch,
+        repo_dir=repo_dir,
+        verify_candidate_ci=verify_candidate_ci,
+        batch_size=batch_size,
+    )
+    all_ejected.extend(bisect_failures)
+
+    if not accepted_candidates or target_sha == main_before:
+        return PromotionSplitResult(
+            promoted=False,
+            main_before=main_before,
+            promoted_main=main_before,
+            today_branch=today_branch,
+            release_tag=None,
+            accepted_prs=(),
+            accepted_shas=(),
+            skipped_idempotent_prs=tuple(c.pr_number for c in skipped_idempotent),
+            ejected=tuple(all_ejected),
+            diagnostics=tuple(diagnostics),
+        )
+
+    # TOCTOU Baseline Drift Guard before Phase 2 remote writes
+    gh._git_remote(["fetch", "origin", "main"], cwd=repo_dir)
+    live_main = _require_hex40(gh._run(["git", "rev-parse", "FETCH_HEAD"], cwd=repo_dir), "live origin/main")
+    if live_main != main_before:
+        _checkout_reset_staging(repo_dir, staging_branch, main_before)
+        raise BaselineDriftError(
+            f"Baseline drift before Phase 2: origin/main moved ({main_before[:12]} -> {live_main[:12]}); "
+            "aborted Fail-Closed without modifying official branches"
+        )
+
+    accepted_prs = [c.pr_number for c in accepted_candidates]
+    release_notes = format_release_notes(
+        tag=tag_base,
+        today_branch=today_branch,
+        next_branch="",
+        main_before=main_before,
+        main_after=target_sha,
+        accepted=accepted_prs,
+        ejected=[{"number": f.pr_number, "reason": f"{f.stage}: {f.reason}"} for f in all_ejected],
+        skipped=[(c.pr_number, "already_promoted_patch_id") for c in skipped_idempotent],
+    )
+    phase2_tx: Dict[str, Any] = {
+        "repo": repo,
+        "today_branch": today_branch,
+        "next_branch": "",
+        "tag_base": tag_base,
+        "main_before": main_before,
+        "target_sha": target_sha,
+        "accepted": accepted_prs,
+        "release_notes": release_notes,
+        "completed_stages": [],
+    }
+    write_tx_checkpoint(lock_path, phase2_tx)
+    release_tag = run_phase2_promotion_fn(
+        gh,
+        repo_dir,
+        phase2_tx,
+        lock_path,
+        required_checks,
+        write_tx_checkpoint,
+        clear_tx_checkpoint,
+        lambda _gh, _old, _new: [],
+        now=now,
+    )
+    return PromotionSplitResult(
+        promoted=True,
+        main_before=main_before,
+        promoted_main=target_sha,
+        today_branch=today_branch,
+        release_tag=release_tag,
+        accepted_prs=tuple(accepted_prs),
+        accepted_shas=tuple(c.sha for c in accepted_candidates),
+        skipped_idempotent_prs=tuple(c.pr_number for c in skipped_idempotent),
+        ejected=tuple(all_ejected),
+        diagnostics=tuple(diagnostics),
+    )

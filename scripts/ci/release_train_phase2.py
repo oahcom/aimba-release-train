@@ -12,17 +12,29 @@ _CI_DIR = str(Path(__file__).resolve().parent)
 if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
-from release_train_selection import may_unlock_release_date
+from release_train_selection import CST, may_unlock_release_date
+
+
+def assert_not_future_release_branch(today_branch: str, now: Optional[datetime] = None) -> date:
+    """Fail-Closed guard: reject malformed or future-dated release/YYYY-MM-DD branches."""
+    match = re.fullmatch(r"release/(\d{4}-\d{2}-\d{2})", today_branch)
+    if not match:
+        raise RuntimeError(f"Phase 2 aborted: invalid release branch name {today_branch!r}")
+    try:
+        branch_date = date.fromisoformat(match.group(1))
+    except ValueError as exc:
+        raise RuntimeError(f"Phase 2 aborted: invalid release branch date {today_branch!r}") from exc
+    current_cst_date = (now or datetime.now(CST)).astimezone(CST).date()
+    if branch_date > current_cst_date:
+        raise RuntimeError(
+            f"Phase 2 aborted: refusing to create or promote future branch {today_branch} "
+            f"(current CST date is {current_cst_date.isoformat()})"
+        )
+    return branch_date
 
 
 def _should_unlock_today_branch(today_branch: str, now: Optional[datetime] = None) -> bool:
-    match = re.fullmatch(r"release/(\d{4}-\d{2}-\d{2})", today_branch)
-    if not match:
-        return False
-    try:
-        branch_date = date.fromisoformat(match.group(1))
-    except ValueError:
-        return False
+    branch_date = assert_not_future_release_branch(today_branch, now=now)
     return may_unlock_release_date(branch_date, now=now)
 
 
@@ -46,6 +58,7 @@ def run_phase2_promotion(
     target_sha = str(tx["target_sha"])
     main_before = str(tx["main_before"])
     today_branch = str(tx["today_branch"])
+    assert_not_future_release_branch(today_branch, now=now)
     completed = set(tx.get("completed_stages") or [])
 
     def finish(stage: str) -> None:
