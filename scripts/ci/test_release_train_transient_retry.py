@@ -145,7 +145,7 @@ class TestTransientRetryClassifier(unittest.TestCase):
 class TestGitHubCLITransientRetry(unittest.TestCase):
     def test_get_check_runs_retries_eof_and_succeeds(self) -> None:
         gh = GitHubCLI("oahcom/AiMemoryBrainArchitecture")
-        payload = json.dumps({"check_runs": [{"name": "rt-gates", "status": "completed", "conclusion": "success"}]})
+        payload = json.dumps({"total_count": 1, "check_runs": [{"name": "rt-gates", "status": "completed", "conclusion": "success"}]})
         with mock.patch.object(
             gh, "_run",
             side_effect=[
@@ -384,7 +384,7 @@ class TestReleaseTrainStatusTransientRetry(unittest.TestCase):
 
     def test_get_check_runs_retries_rate_limits_and_fails_closed_on_permission_403(self) -> None:
         gh = GitHubCLI("oahcom/AiMemoryBrainArchitecture")
-        payload = json.dumps({"check_runs": [{"name": "CI", "status": "completed", "conclusion": "success"}]})
+        payload = json.dumps({"total_count": 1, "check_runs": [{"name": "CI", "status": "completed", "conclusion": "success"}]})
         for message in ("HTTP 429: Too Many Requests", "HTTP 403: API rate limit exceeded; Retry-After: 5"):
             with self.subTest(message=message):
                 with mock.patch.object(gh, "_run", side_effect=[RuntimeError(message), payload]) as run_mock, \
