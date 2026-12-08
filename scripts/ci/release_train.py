@@ -169,6 +169,12 @@ def daily_release_tag(now: Optional[datetime] = None) -> str:
     return f"v{cur.strftime('%Y.%m.%d')}"
 
 
+def _parse_release_date(value: str) -> date:
+    parsed = date.fromisoformat(value) if re.fullmatch(r"\d{4}-\d{2}-\d{2}", value) else None
+    if parsed is None or parsed > datetime.now(CST).date(): raise argparse.ArgumentTypeError("release date must be YYYY-MM-DD and not in the future")
+    return parsed
+
+
 def _may_unlock_unpromoted_release(target_date: date, now: Optional[datetime] = None) -> bool:
     return (now or datetime.now(CST)).astimezone(CST).date() <= target_date
 
@@ -1480,6 +1486,7 @@ def run_release_train(
     status_file: Optional[str] = None,
     release_date: Optional[date] = None,
 ) -> Dict[str, Any]:
+    if release_date is not None and release_date > datetime.now(CST).date(): raise ValueError("release_date cannot be in the future (CST)")
     lock_path = Path(lock_file)
     lock_fd = _open_lock_file(lock_path)
     with (
@@ -2448,7 +2455,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--status-file", default=None, help="Optional public release train status JSON")
     parser.add_argument("--ensure-locks", action="store_true", help="Watchdog mode: enforce lock_branch=true on main and release/*")
     parser.add_argument(
-        "--release-date", type=date.fromisoformat, default=None, metavar="YYYY-MM-DD",
+        "--release-date", type=_parse_release_date, default=None, metavar="YYYY-MM-DD",
         help="Explicit CST release day for safe catch-up (default: today)",
     )
     parser.add_argument("--revert-tag", default=None, help="Emergency forward-revert a released tag (e.g. v2026.12.04) without rewriting main")

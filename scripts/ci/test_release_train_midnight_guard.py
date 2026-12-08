@@ -101,6 +101,21 @@ class MidnightReleaseGuardTests(unittest.TestCase):
             ]), 0)
         self.assertEqual(run.call_args.kwargs["release_date"], date(2026, 12, 7))
 
+    def test_future_release_date_fails_before_lock_or_github_access(self) -> None:
+        with (
+            mock.patch.object(rt, "_open_lock_file") as open_lock,
+            mock.patch.object(rt, "GitHubCLI") as github,
+        ):
+            with self.assertRaisesRegex(ValueError, "cannot be in the future"):
+                rt.run_release_train("oahcom/aimba-release-train", release_date=date(9999, 12, 31))
+        open_lock.assert_not_called()
+        github.assert_not_called()
+
+    def test_cli_rejects_non_calendar_date_formats(self) -> None:
+        for value in ("20261207", "2026-W50-1"):
+            with self.subTest(value=value), self.assertRaises(SystemExit):
+                rt.main(["--release-date", value])
+
     def test_unpromoted_yesterday_must_remain_locked_after_midnight(self) -> None:
         target = date(2026, 12, 7)
         self.assertFalse(rt._may_unlock_unpromoted_release(
