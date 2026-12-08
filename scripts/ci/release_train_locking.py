@@ -1,0 +1,442 @@
+"""Mutex locking, Phase 2 transaction checkpoints, branch lock reconciliation, and emergency revert."""
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import re
+import sys
+import tempfile
+import time
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+_CI_DIR = str(Path(__file__).resolve().parent)
+if _CI_DIR not in sys.path:
+    sys.path.insert(0, _CI_DIR)
+
+from release_train_integration import (
+    retarget_open_prs,
+    should_keep_release_branch_locked,
+    sync_release_branch_to_main,
+)
+from release_train_phase2 import run_phase2_promotion
+from release_train_selection import CST, format_release_notes
+
+MAX_LOCK_HOLD_SECONDS = 5400
+DEFAULT_LOCK_FILE = "/var/lib/aimba-release-train/release-train.lock"
+
+
+def _may_unlock_unpromoted_release(target_date: date, now: Optional[datetime] = None) -> bool:
+    return (now or datetime.now(CST)).astimezone(CST).date() <= target_date
+
+
+def _validate_checkpoint_for_watchdog(checkpoint: Dict[str, Any], repo: str) -> str:
+    sha_re = r"(?:[0-9a-f]{40}|[0-9a-f]{64})"
+    branch_re = r"release/\d{4}-\d{2}-\d{2}"
+    if checkpoint.get("repo") != repo:
+        raise RuntimeError("Invalid Phase 2 checkpoint repo; refusing watchdog reconciliation")
+    for key in ("target_sha", "main_before"):
+        val = checkpoint.get(key)
+        if not isinstance(val, str) or not re.fullmatch(sha_re, val):
+            raise RuntimeError(f"Invalid Phase 2 checkpoint {key}; refusing watchdog reconciliation")
+    tag_base = checkpoint.get("tag_base")
+    if not isinstance(tag_base, str) or not re.fullmatch(r"v\d{4}\.\d{2}\.\d{2}", tag_base):
+        raise RuntimeError("Invalid Phase 2 checkpoint tag_base; refusing watchdog reconciliation")
+    try:
+        tag_day = date.fromisoformat(tag_base[1:].replace(".", "-"))
+    except ValueError as exc:
+        raise RuntimeError("Invalid Phase 2 checkpoint tag_base date; refusing watchdog reconciliation") from exc
+    branch_days: Dict[str, date] = {}
+    for key in ("today_branch", "next_branch"):
+        val = checkpoint.get(key)
+        if not isinstance(val, str) or not re.fullmatch(branch_re, val):
+            raise RuntimeError(f"Invalid Phase 2 checkpoint {key}; refusing watchdog reconciliation")
+        try:
+            branch_days[key] = date.fromisoformat(val.removeprefix("release/"))
+        except ValueError as exc:
+            raise RuntimeError(f"Invalid Phase 2 checkpoint {key} date; refusing watchdog reconciliation") from exc
+    if branch_days["next_branch"] != branch_days["today_branch"] + timedelta(days=1):
+        raise RuntimeError("Invalid Phase 2 checkpoint branch relationship; refusing watchdog reconciliation")
+    if tag_day != branch_days["today_branch"]:
+        raise RuntimeError("Invalid Phase 2 checkpoint tag_base relationship; refusing watchdog reconciliation")
+    return str(checkpoint["today_branch"])
+
+
+def _tx_checkpoint_path(lock_path: Path) -> Path:
+    return lock_path.with_suffix(lock_path.suffix + ".tx.json")
+
+
+def _write_tx_checkpoint(lock_path: Path, payload: Dict[str, Any]) -> Path:
+    cp = _tx_checkpoint_path(lock_path)
+    cp.parent.mkdir(parents=True, exist_ok=True)
+    tmp = cp.with_suffix(".tmp")
+    data = json.dumps(payload, ensure_ascii=False, indent=2)
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(data)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, cp)
+    dir_fd = os.open(str(cp.parent), os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+    return cp
+
+
+def _load_tx_checkpoint(lock_path: Path) -> Optional[Dict[str, Any]]:
+    cp = _tx_checkpoint_path(lock_path)
+    if not cp.is_file():
+        return None
+    data = json.loads(cp.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or not data.get("target_sha"):
+        raise RuntimeError(f"Corrupt Phase 2 checkpoint at {cp}")
+    return data
+
+
+def _clear_tx_checkpoint(lock_path: Path) -> None:
+    try:
+        _tx_checkpoint_path(lock_path).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _open_lock_file(lock_path: Path) -> int:
+    """Open lock file with O_CREAT|O_RDWR so contention never truncates or resets mtime."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    return os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+
+
+def _write_lock_metadata(fd: int, acquired_at: Optional[float] = None) -> None:
+    payload = json.dumps({"pid": os.getpid(), "acquired_at": acquired_at if acquired_at is not None else time.time()})
+    os.ftruncate(fd, 0)
+    os.lseek(fd, 0, os.SEEK_SET)
+    os.write(fd, payload.encode("utf-8"))
+    os.fsync(fd)
+
+
+def _read_lock_hold_age(lock_path: Path, now: Optional[float] = None) -> float:
+    cur = now if now is not None else time.time()
+    try:
+        raw = lock_path.read_text(encoding="utf-8").strip()
+        if raw:
+            obj = json.loads(raw)
+            if isinstance(obj, dict) and isinstance(obj.get("acquired_at"), (int, float)):
+                return max(0.0, cur - float(obj["acquired_at"]))
+    except Exception:
+        pass
+    try:
+        return max(0.0, cur - lock_path.stat().st_mtime)
+    except OSError:
+        return 0.0
+
+
+def _acquire_flock_with_retry(
+    fd: int,
+    *,
+    lock_file: str,
+    timeout_seconds: float = 30.0,
+    poll_interval_seconds: float = 0.5,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    clock_fn: Callable[[], float] = time.monotonic,
+) -> None:
+    """Acquire exclusive flock with bounded retry to absorb brief watchdog overlap."""
+    deadline = clock_fn() + max(0.0, timeout_seconds)
+    first_attempt = True
+    while True:
+        if not first_attempt and clock_fn() >= deadline:
+            raise RuntimeError(
+                f"Another release train is already running ({lock_file}) after {timeout_seconds:.0f}s wait"
+            )
+        first_attempt = False
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError as exc:
+            if clock_fn() >= deadline:
+                raise RuntimeError(
+                    f"Another release train is already running ({lock_file}) after {timeout_seconds:.0f}s wait"
+                ) from exc
+            remaining = max(0.0, deadline - clock_fn())
+            sleep_fn(min(poll_interval_seconds, remaining))
+
+
+def recover_phase2_checkpoint(
+    gh: Any,
+    repo: str,
+    pending_tx: Dict[str, Any],
+    lock_path: Path,
+    train_status: Any,
+    *,
+    load_required_checks_fn: Callable[..., Any],
+    run_phase2_promotion_fn: Callable[..., Any] = run_phase2_promotion,
+    retarget_open_prs_fn: Callable[..., Any] = retarget_open_prs,
+) -> Dict[str, Any]:
+    """Resume an unfinished Phase 2 promotion checkpoint after cross-process crash recovery."""
+    with tempfile.TemporaryDirectory(prefix="aimba-release-recover-") as rdir:
+        repo_url = f"https://github.com/{repo}.git"
+        ref_repo = os.environ.get("AIMBA_GIT_REFERENCE_REPO", "").strip()
+        clone_args = ["clone", "--no-tags", "--single-branch", "--branch", "main"]
+        if ref_repo and Path(ref_repo).exists():
+            clone_args.extend(["--reference-if-able", ref_repo])
+        gh._git_remote([*clone_args, repo_url, rdir])
+        gh._git_remote(["fetch", "origin", pending_tx["target_sha"]], cwd=rdir)
+        rec_tag = run_phase2_promotion_fn(
+            gh, rdir, pending_tx, lock_path, load_required_checks_fn(),
+            _write_tx_checkpoint, _clear_tx_checkpoint, retarget_open_prs_fn,
+        )
+        train_status.mark_finished(
+            state="promoted", phase="recovered_phase2",
+            target_sha=str(pending_tx["target_sha"]),
+        )
+        return {
+            "mode": "recovered_phase2", "repo": repo,
+            "today_branch": pending_tx["today_branch"],
+            "next_branch": pending_tx["next_branch"],
+            "release_tag": rec_tag,
+            "main_before": pending_tx["main_before"],
+            "main_after": pending_tx["target_sha"], "promoted": True,
+        }
+
+
+def execute_phase2_promotion_with_toctou(
+    gh: Any,
+    repo: str,
+    tmpdir: str,
+    lock_path: Path,
+    *,
+    tag_base: str,
+    today_branch: str,
+    next_branch: str,
+    main_sha: str,
+    last_good_sha: str,
+    accepted: Sequence[int],
+    ejected: Sequence[Dict[str, Any]],
+    skipped: Sequence[Tuple[int, str]],
+    approval_decision: Any,
+    active_required: Sequence[str],
+    on_promotion_started: Callable[[], None],
+    format_release_notes_fn: Callable[..., str] = format_release_notes,
+    run_phase2_promotion_fn: Callable[..., str] = run_phase2_promotion,
+    retarget_open_prs_fn: Callable[..., Any] = retarget_open_prs,
+) -> str:
+    """Verify origin/main TOCTOU guard, persist Phase 2 tx checkpoint, and promote official branches."""
+    notes = format_release_notes_fn(
+        tag=tag_base, today_branch=today_branch, next_branch=next_branch,
+        main_before=main_sha, main_after=last_good_sha,
+        accepted=accepted, ejected=ejected, skipped=skipped,
+    )
+    approval_lines = ["", "## Canonical Owner Approvals (B-I -> A)", ""]
+    for ap in approval_decision.approvals:
+        approval_lines.append(
+            f"- Owner `{ap.owner}`: `{ap.verdict}` (session `{ap.session_id}`) — {ap.summary}"
+        )
+    full_notes = notes + "\n".join(approval_lines) + "\n"
+    # TOCTOU guard: verify origin/main has not moved during approval
+    gh._git_remote(["fetch", "origin", "main"], cwd=tmpdir)
+    live_main_sha = gh._run(["git", "rev-parse", "origin/main"], cwd=tmpdir).strip()
+    if live_main_sha not in (main_sha, last_good_sha):
+        raise RuntimeError(
+            f"TOCTOU abort: main moved during approval ({main_sha[:12]} -> {live_main_sha[:12]}); official branches untouched"
+        )
+    phase2_tx = {
+        "repo": repo, "today_branch": today_branch, "next_branch": next_branch,
+        "tag_base": tag_base, "main_before": main_sha,
+        "target_sha": last_good_sha, "accepted": list(accepted),
+        "release_notes": full_notes, "completed_stages": [],
+    }
+    _write_tx_checkpoint(lock_path, phase2_tx)
+    on_promotion_started()
+    return run_phase2_promotion_fn(
+        gh, tmpdir, phase2_tx, lock_path, active_required,
+        _write_tx_checkpoint, _clear_tx_checkpoint, retarget_open_prs_fn,
+    )
+
+
+def _ensure_branch_locks_impl(
+    repo: str,
+    *,
+    now: Optional[datetime] = None,
+    lock_file: Optional[str] = None,
+    sync_active_branches: bool = True,
+    github_cli_cls: Any,
+    load_required_checks_fn: Callable[..., Any],
+    daily_release_branches_fn: Callable[..., Any],
+    daily_release_tag_fn: Callable[..., Any],
+    should_keep_locked_fn: Callable[..., bool] = should_keep_release_branch_locked,
+    sync_release_branch_fn: Callable[..., Dict[str, Any]] = sync_release_branch_to_main,
+) -> Dict[str, Any]:
+    """Declarative reconciler with shared flock mutex and Fail-Loud error reporting."""
+    lf = None
+    try:
+        if lock_file:
+            lp = Path(lock_file)
+            lock_fd = _open_lock_file(lp)
+            lf = os.fdopen(lock_fd, "r+", encoding="utf-8")
+            try:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                hold_age = _read_lock_hold_age(lp)
+                if hold_age > MAX_LOCK_HOLD_SECONDS:
+                    raise RuntimeError(
+                        f"Watchdog alert: release train lock {lp} held for {int(hold_age)}s (> {MAX_LOCK_HOLD_SECONDS}s)"
+                    )
+                return {
+                    "mode": "ensure_locks",
+                    "repo": repo,
+                    "status": "skipped_train_active",
+                    "lock_hold_seconds": int(hold_age),
+                    "locked_branches": [],
+                }
+
+        gh = github_cli_cls(repo, dry_run=False)
+        required_checks = load_required_checks_fn()
+        real_today_date = (now or datetime.now(CST)).astimezone(CST).date()
+        today_branch, next_branch = daily_release_branches_fn(now)
+        promoted_today = gh.tag_exists(daily_release_tag_fn(now))
+        locked: List[str] = []
+        errors: List[str] = []
+        sync_results: List[Dict[str, Any]] = []
+        warnings: List[str] = []
+        active_checkpoint_branch: Optional[str] = None
+        if lock_file:
+            try:
+                checkpoint = _load_tx_checkpoint(Path(lock_file))
+                if checkpoint is not None:
+                    active_checkpoint_branch = _validate_checkpoint_for_watchdog(checkpoint, repo)
+            except Exception as exc:
+                errors.append(f"checkpoint: {exc}")
+                active_checkpoint_branch = None
+        try:
+            gh.reconcile_main_protection(required_checks, locked=True)
+            locked.append("main")
+        except Exception as exc:
+            errors.append(f"main: {exc}")
+        for br in (today_branch, next_branch):
+            try:
+                if not gh.branch_exists(br):
+                    continue  # branch not created yet
+                branch_locked = should_keep_locked_fn(
+                    br, today_branch=today_branch, next_branch=next_branch,
+                    promoted_today=promoted_today,
+                )
+                gh.reconcile_integration_release_protection(br, required_checks, locked=branch_locked)
+                if branch_locked:
+                    locked.append(br)
+                elif sync_active_branches and callable(
+                    getattr(type(gh), "compare_branches", None)
+                ):
+                    sync_result = sync_release_branch_fn(
+                        gh, br, locked=branch_locked
+                    )
+                    sync_results.append(sync_result)
+                    warning = sync_result.get("warning")
+                    if warning:
+                        warnings.append(str(warning))
+                        print(str(warning), file=sys.stderr)
+            except Exception as exc:
+                errors.append(f"{br}: {exc}")
+        try:
+            refs = gh._git_remote(["ls-remote", "--heads", "origin", "refs/heads/release/*"])
+        except Exception as exc:
+            errors.append(f"historical release locks: {exc}")
+            refs = None
+        if refs is not None:
+            for line in refs.splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    fields = line.split("\t")
+                    if len(fields) != 2 or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", fields[0]):
+                        raise RuntimeError(f"Malformed ls-remote release ref row: {line!r}")
+                    match = re.fullmatch(r"refs/heads/(release/\d{4}-\d{2}-\d{2})", fields[1])
+                    if not match:
+                        raise RuntimeError(f"Malformed remote release branch name: {fields[1]!r}")
+                    branch = match.group(1)
+                    branch_date = date.fromisoformat(branch.removeprefix("release/"))
+                    if branch_date < real_today_date and branch != active_checkpoint_branch:
+                        gh.reconcile_integration_release_protection(branch, required_checks, locked=True)
+                        locked.append(branch)
+                except Exception as exc:
+                    errors.append(f"historical release locks: {exc}")
+        if errors:
+            raise RuntimeError("Watchdog reconciliation failed: " + "; ".join(errors))
+        return {
+            "mode": "ensure_locks",
+            "repo": repo,
+            "status": "reconciled",
+            "locked_branches": locked,
+            "reconciled_main_checks": list(required_checks),
+            "branch_sync": sync_results,
+            "warnings": warnings,
+        }
+    finally:
+        if lf is not None:
+            try:
+                lf.close()
+            except OSError:
+                pass
+
+
+def _emergency_revert_tag_impl(
+    repo: str,
+    tag: str,
+    *,
+    lock_file: str = DEFAULT_LOCK_FILE,
+    timeout_seconds: int = 2700,
+    github_cli_cls: Any,
+    load_required_checks_fn: Callable[..., Any],
+    wait_for_required_checks_fn: Callable[..., Any],
+) -> Dict[str, Any]:
+    """Forward-revert a released tag without rewriting main history."""
+    lock_path = Path(lock_file)
+    lock_fd = _open_lock_file(lock_path)
+    with os.fdopen(lock_fd, "r+", encoding="utf-8") as lf:
+        _acquire_flock_with_retry(lf.fileno(), lock_file=lock_file, timeout_seconds=30.0)
+        _write_lock_metadata(lf.fileno())
+        gh = github_cli_cls(repo, dry_run=False)
+        staging = f"release-staging/revert-{tag}"
+        revert_tag = f"{tag}-revert.1"
+        with tempfile.TemporaryDirectory(prefix="aimba-revert-") as tmpdir:
+            repo_url = f"https://github.com/{repo}.git"
+            gh._git_remote(["clone", "--branch", "main", repo_url, tmpdir])
+            gh._run(["git", "config", "user.name", "aimba-release-train"], cwd=tmpdir)
+            gh._run(["git", "config", "user.email", "release-train@aimba.local"], cwd=tmpdir)
+            active_required = load_required_checks_fn(Path(tmpdir))
+            gh._git_remote(["fetch", "origin", "tag", tag], cwd=tmpdir)
+            main_before = gh._run(["git", "rev-parse", "HEAD"], cwd=tmpdir).strip()
+            target_sha = gh._run(["git", "rev-parse", f"{tag}^{{commit}}"], cwd=tmpdir).strip()
+            parent_sha = gh._run(["git", "rev-parse", f"{target_sha}^1"], cwd=tmpdir).strip()
+
+            gh._run(["git", "checkout", "-B", staging, main_before], cwd=tmpdir)
+            gh._run(["git", "revert", "--no-edit", "-m", "1", f"{parent_sha}..{target_sha}"], cwd=tmpdir)
+            cand_sha = gh._run(["git", "rev-parse", "HEAD"], cwd=tmpdir).strip()
+            gh._git_remote(["push", "--force", "origin", f"{staging}:refs/heads/{staging}"], cwd=tmpdir)
+
+            try:
+                ok, failed = wait_for_required_checks_fn(
+                    gh.get_check_runs, cand_sha, required=active_required, timeout_seconds=timeout_seconds
+                )
+            finally:
+                try:
+                    gh._git_remote(["push", "origin", f":refs/heads/{staging}"], cwd=tmpdir, timeout=30)
+                except Exception:
+                    pass
+            if not ok:
+                raise RuntimeError(f"Emergency revert checks failed for {tag}: {failed}")
+
+            with gh.brief_unlock("main", allow_force_push=False):
+                gh._git_remote(["push", "origin", f"{cand_sha}:refs/heads/main"], cwd=tmpdir)
+            notes = f"## Emergency Forward Revert `{revert_tag}`\n\n- Reverted release tag: `{tag}` (`{target_sha[:12]}`)\n- Main: `{main_before[:12]}` -> `{cand_sha[:12]}`\n"
+            created_tag = gh.create_github_release(revert_tag, cand_sha, notes)
+
+        return {
+            "mode": "emergency_revert",
+            "repo": repo,
+            "reverted_tag": tag,
+            "revert_tag": created_tag,
+            "main_before": main_before,
+            "main_after": cand_sha,
+        }

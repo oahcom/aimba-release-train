@@ -18,6 +18,18 @@ from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, Sequence, TypeVar
 
+_gh_mod = sys.modules.setdefault("gh_transient_retry", sys.modules[__name__])
+try:
+    import scripts.ci as _scripts_ci_pkg
+except ModuleNotFoundError as _exc:
+    if _exc.name not in ("scripts", "scripts.ci"):
+        raise
+else:
+    if sys.modules.get("scripts.ci.gh_transient_retry") in (None, sys.modules[__name__]):
+        sys.modules["scripts.ci.gh_transient_retry"] = _gh_mod
+    if not hasattr(_scripts_ci_pkg, "gh_transient_retry"):
+        _scripts_ci_pkg.gh_transient_retry = sys.modules["scripts.ci.gh_transient_retry"]
+
 T = TypeVar("T")
 
 DEFAULT_MAX_RATE_LIMIT_WAIT_SECONDS = 120.0
