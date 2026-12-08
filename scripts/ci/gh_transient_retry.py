@@ -2,7 +2,7 @@
 """Bounded transient-retry, unified GitHub rate-limit guard, and REST fallback helpers."""
 from __future__ import annotations
 
-import json, math, os, random, re, shutil, subprocess, sys, tempfile, time
+import inspect, json, math, os, random, re, shutil, subprocess, sys, tempfile, time
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -29,7 +29,12 @@ _TRANSIENT_PATTERNS = (
     re.compile(r"\b(?:stream\s+error|http2:\s*client\s+connection\s+lost|(?:server\s+sent\s+)?goaway)\b", re.IGNORECASE),
     re.compile(r"\b(?:gnutls|tls\s+handshake\s+timeout|tls\s+connection\s+(?:error|reset|closed)|remote\s+error:\s*tls:|bad\s+record\s+mac)\b", re.IGNORECASE),
 )
-_RATE_LIMIT_INDICATORS = re.compile(r"\b(?:rate[ -]?limit|too\s+many\s+requests|abuse\s+detection|api\s+rate\s+limit\s+exceeded)\b", re.IGNORECASE)
+_RATE_LIMIT_INDICATORS = re.compile(
+    r"\b(?:http\s*429|429\s+too\s+many\s+requests|too\s+many\s+requests|"
+    r"(?:api\s+)?rate[ -]?limit(?:ed|\s+(?:already\s+)?exceeded)|"
+    r"secondary\s+rate[ -]?limit|abuse\s+detection|x-ratelimit-remaining\s*[:=]\s*0)\b",
+    re.IGNORECASE,
+)
 _SECONDARY_RATE_LIMIT_RE = re.compile(r"\b(?:secondary\s+rate[ -]?limit|abuse\s+detection|http\s*429|429\s+too\s+many\s+requests|too\s+many\s+requests)\b", re.IGNORECASE)
 _RETRY_AFTER_RE = re.compile(r"(?:^|[\r\n,;(\s])retry-after\s*[:=]\s*([^\r\n;)]+)", re.IGNORECASE)
 _RATELIMIT_REMAINING_RE = re.compile(r"(?:^|[\r\n,;(\s])x-ratelimit-remaining\s*[:=]\s*(\d+)\b", re.IGNORECASE)
@@ -400,9 +405,15 @@ def _find_clone_dest_index(subargs: Sequence[str]) -> int | None:
 
 def _invoke_clone(operation: Callable[..., T], subargs: Sequence[str]) -> T:
     try:
+        parameters = inspect.signature(operation).parameters.values()
+    except (TypeError, ValueError):
         return operation(subargs)
-    except TypeError:
-        return operation()
+    accepts_positional = any(
+        parameter.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                           inspect.Parameter.VAR_POSITIONAL)
+        for parameter in parameters
+    )
+    return operation(subargs) if accepts_positional else operation()
 
 def run_git_clone_with_retry(
     subargs: Sequence[str], operation: Callable[..., T], *, attempts: int = 3,

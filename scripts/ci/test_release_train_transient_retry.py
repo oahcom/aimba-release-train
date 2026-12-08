@@ -12,6 +12,7 @@ from unittest import mock
 from scripts.ci import release_train_status
 from scripts.ci.gh_transient_retry import (
     is_not_found_error,
+    is_rate_limit_error,
     is_transient_error,
     run_git_clone_with_retry,
     run_with_transient_retry,
@@ -74,6 +75,19 @@ class TestTransientRetryClassifier(unittest.TestCase):
         self.assertFalse(is_not_found_error("HTTP 429: Too Many Requests"))
         self.assertFalse(is_not_found_error("HTTP 403: API rate limit exceeded"))
         self.assertFalse(is_not_found_error("HTTP 403: secondary rate limit"))
+
+    def test_rate_limit_substring_in_branch_or_argv_not_misclassified(self) -> None:
+        false_positives = [
+            "HTTP 403: Resource not accessible by integration (branch fix/6-rate-limit-recovery)",
+            "gh pr view --branch fix/rate-limit: HTTP 403 Forbidden",
+            "error: failed to push some refs to 'origin': ! [remote rejected] fix/6-rate-limit-recovery -> fix/6-rate-limit-recovery (protected branch hook declined)",
+            "fatal: couldn't find remote ref fix/rate_limit_test",
+        ]
+        for msg in false_positives:
+            with self.subTest(msg=msg):
+                exc = RuntimeError(msg)
+                self.assertFalse(is_rate_limit_error(exc))
+                self.assertFalse(is_transient_error(exc))
 
     def test_exponential_backoff_with_deterministic_jitter(self) -> None:
         sleeps: list[float] = []
@@ -286,6 +300,27 @@ class TestGitHubCLITransientRetry(unittest.TestCase):
             self.assertEqual(sleeps, [])
             rmtree_mock.assert_called_once()
             self.assertFalse(rmtree_mock.call_args.kwargs.get("ignore_errors", True))
+
+    def test_git_clone_operation_business_type_error_is_not_retried_or_swallowed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            dest = Path(td) / "repo"
+            calls = 0
+
+            def fail_clone(_args) -> str:
+                nonlocal calls
+                calls += 1
+                raise TypeError("business logic failed")
+
+            sleeps: list[float] = []
+            with self.assertRaisesRegex(TypeError, "business logic failed"):
+                run_git_clone_with_retry(
+                    ["clone", "https://github.com/o/r.git", str(dest)],
+                    fail_clone,
+                    sleep_fn=sleeps.append,
+                )
+            self.assertEqual(calls, 1)
+            self.assertEqual(sleeps, [])
+            self.assertFalse(dest.exists())
 
     def test_git_clone_symlink_dest_never_retries_or_cleans(self) -> None:
         with tempfile.TemporaryDirectory() as td:
