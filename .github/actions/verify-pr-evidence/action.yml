@@ -1,0 +1,51 @@
+name: Verify PR evidence and OIDC provenance
+description: Verify SHA-bound AIMBA review evidence using the GitHub Actions OIDC provenance verifier.
+
+inputs:
+  pr-number:
+    description: Pull request number.
+    required: true
+  head-sha:
+    description: Exact 40-character lowercase PR head commit SHA.
+    required: true
+  repo:
+    description: Repository in owner/name form.
+    required: false
+    default: ${{ github.repository }}
+  verifier-url:
+    description: HTTPS base URL or full /v1/provenance/verify endpoint.
+    required: true
+  oidc-audience:
+    description: Audience configured on the remote provenance verifier.
+    required: true
+  github-token:
+    description: GitHub token with pull-request issue-comment read access.
+    required: false
+    default: ${{ github.token }}
+  timeout-seconds:
+    description: Per-request timeout in seconds (1-60).
+    required: false
+    default: '15'
+
+runs:
+  using: composite
+  steps:
+    - name: Verify PR evidence and OIDC provenance
+      shell: bash
+      env:
+        INPUT_PR_NUMBER: ${{ inputs.pr-number }}
+        INPUT_HEAD_SHA: ${{ inputs.head-sha }}
+        INPUT_REPO: ${{ inputs.repo }}
+        INPUT_VERIFIER_URL: ${{ inputs.verifier-url }}
+        INPUT_OIDC_AUDIENCE: ${{ inputs.oidc-audience }}
+        INPUT_TIMEOUT: ${{ inputs.timeout-seconds }}
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+      run: |
+        set -euo pipefail
+        python3 "${GITHUB_ACTION_PATH}/../../../scripts/ci/release_train_pr_gate.py" \
+          --repo "${INPUT_REPO}" \
+          --pr-number "${INPUT_PR_NUMBER}" \
+          --head-sha "${INPUT_HEAD_SHA}" \
+          --verifier-url "${INPUT_VERIFIER_URL}" \
+          --oidc-audience "${INPUT_OIDC_AUDIENCE}" \
+          --timeout "${INPUT_TIMEOUT}"
