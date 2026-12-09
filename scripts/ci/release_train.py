@@ -352,6 +352,7 @@ def run_release_train(
             staging_guard.callback(_cleanup_staging_branch)
             integrated_prs: List[CandidatePR] = []
             batch_state: Dict[str, Any] = {}
+            integrated_commit_shas: Dict[int, str] = {}
             if today_branch_exists:
                 integration_base_sha, integrated_prs = audit_and_replay_integration_branch(
                     gh, repo, tmpdir, main_sha, today_branch, staging_branch, active_required,
@@ -379,6 +380,7 @@ def run_release_train(
                     verify_review_evidence_fn=verify_review_evidence,
                     max_commits=effective_max_commits,
                     batch_state=batch_state,
+                    integrated_commit_shas_out=integrated_commit_shas,
                 )
             partial_batch = bool(batch_state.get("partial_batch"))
             last_good_sha = integration_base_sha
@@ -413,6 +415,8 @@ def run_release_train(
                         active_required=active_required, timeout_per_pr=timeout_per_pr, batch_size=batch_size,
                         target_now=target_now, chatgpt_eval_cmd=chatgpt_eval_cmd, approval_issue=approval_issue,
                         session_db=session_db, ejected=ejected, push_staging_fn=_push_staging_branch,
+                        skipped=skipped, partial_batch=partial_batch,
+                        integrated_commit_shas=integrated_commit_shas,
                         wait_for_checks_fn=wait_for_required_checks, verify_review_evidence_fn=verify_review_evidence,
                         session_verifier=sess_verifier, verify_owner_session_fn=verify_owner_session_in_sqlite,
                         run_owner_approval_gate_fn=run_owner_approval_gate, on_promotion_started=_mark_promotion_started,

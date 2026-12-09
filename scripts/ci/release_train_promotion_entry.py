@@ -32,21 +32,32 @@ def promote_approved_candidates(
     write_tx_checkpoint: Callable[[Path, Dict[str, Any]], Any],
     clear_tx_checkpoint: Callable[[Path], Any],
     run_phase2_promotion: Callable[..., str],
-    owner_approval_callback: Callable[[str, Sequence[int]], Tuple[str, Any, Sequence[int]]],
+    owner_approval_callback: Callable[..., Tuple[str, Any, Sequence[int]]],
+    partial_batch: bool = False,
+    integrated_pr_numbers: Sequence[int] = (),
+    integrated_commit_shas: Optional[Dict[int, str]] = None,
 ) -> PromotionSplitResult:
     """Prepare candidates, obtain exact-target A-I approval, then execute Phase 2."""
     accepted_set = set(accepted_prs)
-    candidates = [
-        PromotionCandidate(
-            sha=pr.head_sha,
+    integrated_set = set(integrated_pr_numbers)
+    integrated_sha_map = {int(k): str(v) for k, v in (integrated_commit_shas or {}).items() if v}
+    candidates: List[PromotionCandidate] = []
+    pr_by_sha: Dict[str, int] = {}
+    for pr in candidate_prs:
+        if pr.number not in accepted_set:
+            continue
+        is_integrated = pr.number in integrated_set
+        cand_sha = integrated_sha_map.get(pr.number, pr.head_sha) if is_integrated else pr.head_sha
+        candidates.append(PromotionCandidate(
+            sha=cand_sha,
             pr_number=pr.number,
             head_sha=pr.head_sha,
             comments=pr.comments,
             subject=pr.title,
-        )
-        for pr in candidate_prs
-        if pr.number in accepted_set
-    ]
+            is_open_pr=not is_integrated,
+        ))
+        pr_by_sha[str(pr.head_sha).lower()] = pr.number
+        pr_by_sha[str(cand_sha).lower()] = pr.number
     if not candidates:
         return PromotionSplitResult(
             promoted=False, main_before=expected_main_sha, promoted_main=expected_main_sha,
@@ -55,7 +66,6 @@ def promote_approved_candidates(
         )
 
     staging_branch = today_branch.replace("release/", "release-staging/split-", 1) + "-" + uuid.uuid4().hex[:10]
-    pr_by_sha = {pr.head_sha.lower(): pr.number for pr in candidate_prs if pr.number in accepted_set}
     staging_push_attempted = False
     last_remote_sha = ""
 
@@ -113,6 +123,7 @@ def promote_approved_candidates(
             fetch_candidate_commit=fetch_candidate_commit,
             owner_approval_callback=owner_approval_callback,
             staging_branch=staging_branch,
+            partial_batch=partial_batch,
         )
     finally:
         if staging_push_attempted and last_remote_sha:
@@ -168,6 +179,9 @@ def run_decoupled_promotion_with_owner_gate(
     clear_tx_checkpoint_fn: Callable[[Path], Any],
     run_phase2_promotion_fn: Callable[..., str],
     promote_fn: Callable[..., PromotionSplitResult] = promote_approved_candidates,
+    skipped: Optional[List[Tuple[int, str]]] = None,
+    partial_batch: bool = False,
+    integrated_commit_shas: Optional[Dict[int, str]] = None,
 ) -> Tuple[str, List[int], Any, List[Dict[str, Any]], List[str], str, Optional[str], bool]:
     """Bind A-I owner approval to the exact prepared split SHA and run decoupled Phase 2."""
     approval_decision: Any = None
@@ -176,19 +190,28 @@ def run_decoupled_promotion_with_owner_gate(
     chief_owner = "A"
     candidates = [*integrated_prs, *surviving_prs]
     by_number = {p.number: p for p in candidates}
+    integrated_nums = {p.number for p in integrated_prs}
+    surviving_nums = {p.number for p in surviving_prs}
 
-    def approve_prepared_target(target_sha: str, prepared_prs: Sequence[int]) -> Tuple[str, Any, Sequence[int]]:
+    def approve_prepared_target(
+        target_sha: str,
+        prepared_prs: Sequence[int],
+        split_staging_branch: Optional[str] = None,
+    ) -> Tuple[str, Any, Sequence[int]]:
         nonlocal last_good_sha, approval_decision, approval_diagnostics
         nonlocal impacted_module_owners, chief_owner
         exact_candidates = [by_number[n] for n in prepared_prs if n in by_number]
         if len(exact_candidates) != len(prepared_prs):
             raise RuntimeError("Fail-Closed: prepared PR set cannot be mapped to trusted candidate metadata")
+        exact_integrated = [p for p in exact_candidates if p.number in integrated_nums]
+        exact_surviving = [p for p in exact_candidates if p.number not in integrated_nums]
+        effective_staging_branch = split_staging_branch or staging_branch
         (
             approved_sha, gate_accepted, approval_decision, approval_diagnostics,
             impacted_module_owners, chief_owner,
         ) = run_owner_approval_gate_fn(
             gh, repo, repo_dir, main_sha, main_sha, target_sha, today_branch,
-            staging_branch, [], exact_candidates, active_required,
+            effective_staging_branch, exact_integrated, exact_surviving, active_required,
             timeout_per_pr=timeout_per_pr, chatgpt_eval_cmd=chatgpt_eval_cmd,
             approval_issue=approval_issue, session_db=session_db,
             push_staging_fn=push_staging_fn, wait_for_checks_fn=wait_for_checks_fn,
@@ -208,12 +231,19 @@ def run_decoupled_promotion_with_owner_gate(
         on_promotion_started=on_promotion_started, write_tx_checkpoint=write_tx_checkpoint_fn,
         clear_tx_checkpoint=clear_tx_checkpoint_fn, run_phase2_promotion=run_phase2_promotion_fn,
         owner_approval_callback=approve_prepared_target,
+        partial_batch=partial_batch,
+        integrated_pr_numbers=sorted(integrated_nums),
+        integrated_commit_shas=integrated_commit_shas,
     )
     accepted = list(split_result.accepted_prs)
-    ejected.extend(
-        {"number": item.pr_number, "reason": f"{item.stage}: {item.reason}"}
-        for item in split_result.ejected
-    )
+    for item in split_result.ejected:
+        reason = f"{item.stage}: {item.reason}"
+        if item.pr_number in surviving_nums:
+            gh.eject_pr(item.pr_number, f"Isolated out of decoupled promotion batch ({reason})")
+        ejected.append({"number": item.pr_number, "reason": reason})
+    if skipped is not None:
+        for pr_num in split_result.skipped_idempotent_prs:
+            skipped.append((pr_num, "already_promoted_patch_id"))
     final_sha = split_result.promoted_main if split_result.promoted else last_good_sha
     return (
         final_sha, accepted, approval_decision, approval_diagnostics,

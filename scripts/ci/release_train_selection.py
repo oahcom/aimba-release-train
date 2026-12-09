@@ -357,6 +357,7 @@ def audit_and_replay_integration_branch(
     verify_review_evidence_fn: Callable[..., Tuple[bool, str]] = verify_review_evidence,
     max_commits: int = 0,
     batch_state: Optional[Dict[str, Any]] = None,
+    integrated_commit_shas_out: Optional[Dict[int, str]] = None,
 ) -> Tuple[str, List[CandidatePR]]:
     """Audit pre-integrated commits on today_branch and replay verified ones onto staging_branch."""
     integration_ref = f"refs/remotes/origin/{today_branch}"
@@ -515,6 +516,9 @@ def audit_and_replay_integration_branch(
     integrated_prs: List[CandidatePR] = []
     for item in replayed_integrated:
         meta = item["pr_meta"]
+        commit_sha = str((item.get("commit") or {}).get("sha") or "").strip()
+        if commit_sha and integrated_commit_shas_out is not None:
+            integrated_commit_shas_out[int(meta["number"])] = commit_sha
         checks = {
             str(c.get("name") or c.get("context") or ""): str(c.get("conclusion") or c.get("state") or "").lower()
             for c in (meta.get("statusCheckRollup") or [])
