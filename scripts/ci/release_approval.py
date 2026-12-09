@@ -706,7 +706,7 @@ def verify_all_owner_approvals(
                 rejected_owners=tuple(rejected_owners),
                 rejected_prs=tuple(sorted(rejected_prs)),
                 approvals=decision_approvals,
-                batch_block=batch_block,
+                batch_block=True,
             )
         if not rejected_prs and not batch_block:
             return ApprovalGateDecision(

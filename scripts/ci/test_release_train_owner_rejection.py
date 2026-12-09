@@ -772,6 +772,10 @@ class OwnerRejectionIsolationTests(unittest.TestCase):
         self.assertIn("keep_802.txt", tree_files)
         # Verify pre-existing local branch was neither overwritten nor deleted
         self.assertEqual(_git(work, "rev-parse", preexisting), main_sha)
+        # Verify checkout restored to original branch and temporary isolation branch deleted
+        self.assertEqual(_git(work, "rev-parse", "--abbrev-ref", "HEAD"), "pr-802-branch")
+        temp_branches = [b for b in _git(work, "for-each-ref", "--format=%(refname:short)", "refs/heads/").splitlines() if b.startswith("release-staging/safe-test-isolate-")]
+        self.assertEqual(temp_branches, [])
 
     def test_cleanup_failure_preserves_original_replay_error_and_multi_reject_metadata(self) -> None:
         """Cleanup failure in finally must not mask ReplayConflictError; multi-REJECT same owner preserves per-PR metadata."""
@@ -815,6 +819,52 @@ class OwnerRejectionIsolationTests(unittest.TestCase):
         self.assertEqual(meta[12]["session_id"], "sess-pr12")
         self.assertIn("memory contract", meta[11]["summary"])
         self.assertIn("lock cleanup", meta[12]["summary"])
+
+    def test_conflicting_approve_and_reject_blocks_batch_fail_closed(self) -> None:
+        """Conflicting APPROVE + REJECT from the same owner must set batch_block=True and never isolate/promote."""
+        _bare, work, main_sha = _init_real_git_fixture(self.root, self.today_branch)
+        _git(work, "checkout", "-B", self.today_branch, main_sha)
+        (work / "c1.txt").write_text("c1\n", encoding="utf-8")
+        _git(work, "add", "c1.txt")
+        _git(work, "commit", "-m", "feat: PR #911")
+        sha1 = _git(work, "rev-parse", "HEAD")
+        (work / "c2.txt").write_text("c2\n", encoding="utf-8")
+        _git(work, "add", "c2.txt")
+        _git(work, "commit", "-m", "feat: PR #912")
+        sha2 = _git(work, "rev-parse", "HEAD")
+        _git(work, "push", "-f", "origin", self.today_branch)
+        c1 = PromotionCandidate(sha=sha1, pr_number=911, head_sha=sha1, comments=(), subject="PR 911", is_open_pr=False)
+        c2 = PromotionCandidate(sha=sha2, pr_number=912, head_sha=sha2, comments=(), subject="PR 912", is_open_pr=False)
+
+        def conflict_cb(target_sha: str, prepared_prs: Sequence[int], _staging: str) -> Tuple[str, Any, Sequence[int]]:
+            approvals = [
+                ra.OwnerApproval(owner="B", release_sha=target_sha, session_id="s-ok", verdict="APPROVE", rejected_prs=(), summary="Looks good"),
+                ra.OwnerApproval(owner="B", release_sha=target_sha, session_id="s-rej", verdict="REJECT", rejected_prs=(911,), summary="Reject 911"),
+            ]
+            dec = ra.verify_all_owner_approvals(["B"], "A", approvals, expected_sha=target_sha)
+            self.assertTrue(dec.batch_block)
+            return target_sha, dec, prepared_prs
+
+        phase2_called = False
+        def fake_phase2(*_a: Any, **_kw: Any) -> str:
+            nonlocal phase2_called
+            phase2_called = True
+            return "v-never"
+
+        res = promote_decoupled_batch(
+            _LocalRemoteGH(), repo="oahcom/aimba-release-train", repo_dir=str(work),
+            today_branch=self.today_branch, tag_base="v2026.12.09", candidates=[c1, c2],
+            lock_path=self.lock_path, required_checks=("pytest",),
+            review_verifier=lambda *_a, **_kw: (True, "OK"),
+            verify_candidate_ci=lambda *_a, **_kw: (True, []),
+            expected_main_sha=main_sha, now=self.now,
+            write_tx_checkpoint=lambda *_a, **_kw: None, clear_tx_checkpoint=lambda *_a, **_kw: None,
+            run_phase2_promotion_fn=fake_phase2, owner_approval_callback=conflict_cb,
+        )
+        self.assertFalse(res.promoted)
+        self.assertFalse(phase2_called)
+        self.assertIn("owner_batch_block", res.diagnostics)
+        self.assertEqual(res.ejected, ())
 
 
 if __name__ == "__main__":
