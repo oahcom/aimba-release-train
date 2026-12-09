@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -178,23 +179,31 @@ def dispatch_stage1_module_owners(
         else:
             pending.append((oid, prompt, prompt_sha))
 
+    abort_event = threading.Event()
+
     def _run_one(oid: str, prompt: str, prompt_sha: str) -> Tuple[Optional[Any], Optional[Dict[str, Any]]]:
-        return _dispatch_and_verify_owner(
-            eval_argv=eval_argv,
-            prompt=prompt,
-            prompt_sha=prompt_sha,
-            owner_id=oid,
-            stage="module",
-            round_num=round_num,
-            last_good_sha=last_good_sha,
-            session_db=session_db,
-            verify_owner_session_fn=verify_owner_session_fn,
-            owner_retry_attempts=owner_retry_attempts,
-            owner_retry_delay_seconds=owner_retry_delay_seconds,
-            fallback_eval_cmd=fallback_eval_cmd,
-            sleep_fn=sleep_fn,
-            ra_mod=ra_mod,
-        )
+        if abort_event.is_set():
+            return None, None
+        try:
+            return _dispatch_and_verify_owner(
+                eval_argv=eval_argv,
+                prompt=prompt,
+                prompt_sha=prompt_sha,
+                owner_id=oid,
+                stage="module",
+                round_num=round_num,
+                last_good_sha=last_good_sha,
+                session_db=session_db,
+                verify_owner_session_fn=verify_owner_session_fn,
+                owner_retry_attempts=owner_retry_attempts,
+                owner_retry_delay_seconds=owner_retry_delay_seconds,
+                fallback_eval_cmd=fallback_eval_cmd,
+                sleep_fn=sleep_fn,
+                ra_mod=ra_mod,
+            )
+        except BaseException:
+            abort_event.set()
+            raise
 
     if len(pending) > 1 and owner_max_workers > 1:
         workers = min(owner_max_workers, len(pending))
@@ -212,12 +221,14 @@ def dispatch_stage1_module_owners(
                     try:
                         results[oid] = fut.result()
                     except Exception as exc:
+                        abort_event.set()
                         if first_err is None:
                             first_err = exc
                             for other in fut_to_oid:
                                 if other is not fut:
                                     other.cancel()
             except BaseException:
+                abort_event.set()
                 for other in fut_to_oid:
                     other.cancel()
                 raise
