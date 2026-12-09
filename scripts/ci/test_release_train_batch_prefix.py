@@ -439,6 +439,73 @@ class PrefixBatchPromotionIntegrationTest(unittest.TestCase):
         for filename in ("f1.txt", "f2.txt", "f3.txt", "f4.txt"):
             self.assertEqual((self.work / filename).read_text(encoding="utf-8"), f"payload-{filename[1]}\n")
 
+    def test_non_linear_merge_dag_after_main_hotfix_relays_without_ejection(self) -> None:
+        # Build a non-linear merge commit on today_branch, then diverge main with a hotfix.
+        # Batch 1 replays C1 + merge(M2) via `cherry-pick -x -m 1`; Batch 2 skips both via
+        # provenance and replays C3 without ejecting any PR.
+        self.git.run("checkout", "-B", self.today, self.commits[0])
+        self.git.run("checkout", "-b", "side-hotfix-dag", self.commits[0])
+        side_sha = self.git.commit("side_merge.txt", "side-dag-payload\n", "side branch work")
+        self.git.run("checkout", self.today)
+        self.git.run("merge", "--no-ff", "side-hotfix-dag", "-m", "feat: merge side dag (#202)")
+        merge_sha = self.git.run("rev-parse", "HEAD")
+        c3_sha = self.git.commit("after_merge.txt", "after-merge-payload\n", "feat: after merge (#203)")
+        self.pr_meta[202] = {
+            "number": 202, "title": "feat: merge side dag", "state": "MERGED",
+            "mergedAt": "2026-12-08T02:30:00Z", "baseRefName": self.today,
+            "headRefOid": side_sha, "mergeCommit": {"oid": merge_sha},
+            "createdAt": "2026-12-08T02:30:00Z", "labels": [], "comments": [], "statusCheckRollup": [],
+        }
+        self.pr_meta[203] = {
+            "number": 203, "title": "feat: after merge", "state": "MERGED",
+            "mergedAt": "2026-12-08T03:30:00Z", "baseRefName": self.today,
+            "headRefOid": c3_sha, "mergeCommit": {"oid": c3_sha},
+            "createdAt": "2026-12-08T03:30:00Z", "labels": [], "comments": [], "statusCheckRollup": [],
+        }
+        self.git.run("push", "--force", "origin", self.today)
+        self.git.run("checkout", "main")
+        hotfix_sha = self.git.commit("hotfix_dag.txt", "hotfix\n", "fix: main hotfix before merge replay")
+        self.git.run("push", "origin", "main")
+
+        target1, prs1, state1 = self._run_audit_batch(hotfix_sha, max_commits=2)
+        self.assertEqual([pr.number for pr in prs1], [101, 202])
+        self.assertEqual(state1, {"partial_batch": True, "total_pending_commits": 3, "selected_commits": 2})
+        self.git.run("push", "origin", f"{target1}:refs/heads/main")
+
+        target2, prs2, state2 = self._run_audit_batch(target1, max_commits=2)
+        self.assertEqual([pr.number for pr in prs2], [203])
+        self.assertEqual(state2, {"partial_batch": False, "total_pending_commits": 1, "selected_commits": 1})
+        self.assertEqual((self.work / "side_merge.txt").read_text(encoding="utf-8"), "side-dag-payload\n")
+        self.assertEqual((self.work / "after_merge.txt").read_text(encoding="utf-8"), "after-merge-payload\n")
+        log_body = self.git.run("log", "--first-parent", "--format=%B", f"{hotfix_sha}..{target2}")
+        self.assertIn(f"(cherry picked from commit {merge_sha})", log_body)
+
+    def test_partial_batch_checkpoint_recovery_preserves_today_branch(self) -> None:
+        # Simulate crash after main_pushed with partial_batch=True persisted in checkpoint.
+        hotfix_sha = self.git.commit("hotfix_rec.txt", "hotfix\n", "fix: hotfix for recovery")
+        self.git.run("push", "origin", "main")
+        target1, _prs1, _state1 = self._run_audit_batch(hotfix_sha, max_commits=2)
+        self.git.run("push", "origin", f"{target1}:refs/heads/main")
+        recovered_tx = {
+            "repo": "oahcom/AiMemoryBrainArchitecture",
+            "today_branch": self.today,
+            "next_branch": self.next,
+            "tag_base": "v2026.12.08",
+            "main_before": hotfix_sha,
+            "target_sha": target1,
+            "partial_batch": True,
+            "release_notes": "recovered partial batch",
+            "completed_stages": ["main_pushed"],
+        }
+        run_phase2_promotion(
+            self.gh, str(self.work), recovered_tx, self.lock_path, ("rust-workspace-test",),
+            self._write_cp, self._clear_cp, lambda *_a: [], now=self.same_day_now,
+        )
+        self.assertEqual(self._remote_sha("main"), target1)
+        self.assertEqual(self._remote_sha(self.today), self.commits[4])
+        self.assertFalse(any(any("--force" in arg for arg in p) for p in self.gh.pushes))
+        self.assertNotIn((self.today, True), self.gh.unlocks)
+
 
 if __name__ == "__main__":
     unittest.main()
