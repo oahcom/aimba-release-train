@@ -692,13 +692,20 @@ def verify_all_owner_approvals(
         used_sessions.add(item.session_id)
 
     if rejected_owners:
+        rejected_approvals: list[OwnerApproval] = []
+        for owner in required_all:
+            if owner in rejected_owners and owner in all_by_owner:
+                rejected_approvals.extend(all_by_owner[owner])
+            elif owner in by_owner:
+                rejected_approvals.append(by_owner[owner])
+        decision_approvals = tuple(rejected_approvals) if rejected_approvals else tuple(by_owner.values())
         if conflict_owners:
             return ApprovalGateDecision(
                 approved=False,
                 reason=f"Conflicting approvals across comments/sessions for owner(s): {', '.join(sorted(set(conflict_owners)))} (Fail-Closed)",
                 rejected_owners=tuple(rejected_owners),
                 rejected_prs=tuple(sorted(rejected_prs)),
-                approvals=tuple(by_owner.values()),
+                approvals=decision_approvals,
                 batch_block=batch_block,
             )
         if not rejected_prs and not batch_block:
@@ -707,7 +714,7 @@ def verify_all_owner_approvals(
                 reason=f"Release rejected by owner(s): {', '.join(rejected_owners)} without rejected_prs or batch_block (Fail-Closed)",
                 rejected_owners=tuple(rejected_owners),
                 rejected_prs=(),
-                approvals=tuple(by_owner.values()),
+                approvals=decision_approvals,
                 batch_block=False,
             )
         return ApprovalGateDecision(
@@ -715,7 +722,7 @@ def verify_all_owner_approvals(
             reason=f"Release rejected by owner(s): {', '.join(rejected_owners)}",
             rejected_owners=tuple(rejected_owners),
             rejected_prs=tuple(sorted(rejected_prs)),
-            approvals=tuple(by_owner.values()),
+            approvals=decision_approvals,
             batch_block=batch_block,
         )
 

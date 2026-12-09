@@ -1,13 +1,4 @@
-"""PR-level Owner REJECT scope validation, safe integrated replay, and traceable notification.
-
-Pure standard-library helper module for Issue #34:
-- Enforces structured `rejected_prs` or explicit `batch_block` on Owner `REJECT` verdicts (Fail-Closed).
-- Isolates rejected integrated/open PRs on a temporary local staging branch starting from `main_sha`
-  without ever rewriting remote `today_branch` (`release/YYYY-MM-DD`).
-- Detects cascade cherry-pick conflicts and raises `ReplayConflictError` with exact conflict chain.
-- Formats and posts traceable isolation comments (Owner ID, verdict summary, `session_id`) with
-  transient API error tolerance so the main promotion state machine is never disrupted.
-"""
+"""PR-level Owner REJECT scope validation, safe integrated replay, and traceable notification."""
 from __future__ import annotations
 
 import re
@@ -30,7 +21,6 @@ from release_train_integration_evidence import _patch_id
 _HEX40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 _PR_TOKEN_RE = re.compile(r"^(?:PR#?|#)?([1-9]\d*)$")
 _BATCH_BLOCK_TOKENS = frozenset({"batch_block", "[batch_block]"})
-
 DEFAULT_MAX_OWNER_REJECT_ROUNDS = 3
 
 
@@ -57,13 +47,7 @@ def _require_hex40(value: str, label: str) -> str:
 
 
 def _run_git(repo_dir: str, args: Sequence[str], *, timeout: int = 120) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["git", *args],
-        cwd=repo_dir,
-        text=True,
-        capture_output=True,
-        timeout=timeout,
-    )
+    return subprocess.run(["git", *args], cwd=repo_dir, text=True, capture_output=True, timeout=timeout)
 
 
 def parse_rejection_scope(
@@ -72,13 +56,7 @@ def parse_rejection_scope(
     verdict: str,
     expected_owner: str,
 ) -> Tuple[Optional[Tuple[int, ...]], bool, str]:
-    """Parse and validate `rejected_prs` / explicit `batch_block` scope for Owner verdicts (Fail-Closed).
-
-    Returns `(rejected_prs, batch_block, reason)`.
-    - When `rejected_prs is None`, parsing failed (Fail-Closed) with diagnostic `reason`.
-    - For `REJECT`: requires either explicit `batch_block` OR a non-empty list of positive PR numbers.
-    - For `APPROVE`: requires `none` or `[]` (no rejected PRs, no `batch_block`).
-    """
+    """Parse and validate `rejected_prs` / explicit `batch_block` scope (Fail-Closed)."""
     clean_raw = (raw_rejected or "").strip()
     if not clean_raw:
         return None, False, f"Owner {expected_owner}: empty rejected_prs in AIMBA_RELEASE_APPROVAL block (Fail-Closed)"
@@ -91,16 +69,13 @@ def parse_rejection_scope(
             return None, False, (
                 f"Owner {expected_owner}: REJECT verdict requires a non-empty list of positive PR numbers "
                 f"or explicit 'batch_block', got {clean_raw!r}; even in baseline-only review, a clean baseline "
-                f"must use APPROVE with rejected_prs: none and defects must cite exact PR number(s) (Fail-Closed)"
+                "must use APPROVE with rejected_prs: none and defects must cite exact PR number(s) (Fail-Closed)"
             )
         inner = clean_raw[1:-1].strip() if clean_raw.startswith("[") and clean_raw.endswith("]") else clean_raw
         if "," in inner:
-            parts = [part.strip() for part in inner.split(",")]
-            if any(not part for part in parts):
-                return None, False, (
-                    f"Owner {expected_owner}: empty element in REJECT rejected_prs {clean_raw!r} (Fail-Closed)"
-                )
-            tokens = parts
+            tokens = [part.strip() for part in inner.split(",")]
+            if any(not part for part in tokens):
+                return None, False, f"Owner {expected_owner}: empty element in REJECT rejected_prs {clean_raw!r} (Fail-Closed)"
         else:
             tokens = inner.split()
         if not tokens:
@@ -118,27 +93,21 @@ def parse_rejection_scope(
             match = _PR_TOKEN_RE.fullmatch(tok)
             if not match:
                 return None, False, (
-                    f"Owner {expected_owner}: invalid PR token {tok!r} in REJECT rejected_prs "
-                    f"{clean_raw!r} (Fail-Closed)"
+                    f"Owner {expected_owner}: invalid PR token {tok!r} in REJECT rejected_prs {clean_raw!r} (Fail-Closed)"
                 )
             parsed_nums.append(int(match.group(1)))
         return tuple(sorted(set(parsed_nums))), False, "OK"
 
-    # APPROVE verdict
     if lowered in _BATCH_BLOCK_TOKENS:
-        return None, False, (
-            f"Owner {expected_owner}: contradictory APPROVE verdict with batch_block in rejected_prs (Fail-Closed)"
-        )
+        return None, False, f"Owner {expected_owner}: contradictory APPROVE verdict with batch_block in rejected_prs (Fail-Closed)"
     if lowered not in ("none", "[]"):
         found_nums = [int(n) for n in re.findall(r"\b(\d+)\b", clean_raw)]
         if found_nums:
             return None, False, (
-                f"Owner {expected_owner}: contradictory APPROVE verdict with non-empty rejected_prs "
-                f"{found_nums!r} (Fail-Closed)"
+                f"Owner {expected_owner}: contradictory APPROVE verdict with non-empty rejected_prs {found_nums!r} (Fail-Closed)"
             )
         return None, False, (
-            f"Owner {expected_owner}: APPROVE verdict requires rejected_prs to be 'none' or '[]', "
-            f"got {clean_raw!r} (Fail-Closed)"
+            f"Owner {expected_owner}: APPROVE verdict requires rejected_prs to be 'none' or '[]', got {clean_raw!r} (Fail-Closed)"
         )
     return (), False, "OK"
 
@@ -148,12 +117,7 @@ def validate_rejection_decision(
     *,
     active_pr_numbers: Sequence[int],
 ) -> Tuple[Tuple[int, ...], bool]:
-    """Validate an Owner `REJECT` decision before attempting PR-level isolation (Fail-Closed).
-
-    Returns `(actionable_rejected_prs, batch_block)`.
-    Raises `RuntimeError` Fail-Closed if the decision is missing `rejected_prs` and not `batch_block`,
-    or if none of the cited `rejected_prs` belong to the active reviewed batch.
-    """
+    """Validate an Owner `REJECT` decision before PR-level isolation (Fail-Closed)."""
     if getattr(approval_decision, "approved", None) is True:
         return (), False
     if bool(getattr(approval_decision, "batch_block", False)):
@@ -171,11 +135,9 @@ def validate_rejection_decision(
     if not rejected_set:
         reason = str(getattr(approval_decision, "reason", "") or "missing_rejection_scope")
         raise RuntimeError(
-            "Fail-Closed: Owner REJECT must specify non-empty rejected_prs or explicit batch_block "
-            f"(reason={reason})"
+            f"Fail-Closed: Owner REJECT must specify non-empty rejected_prs or explicit batch_block (reason={reason})"
         )
-    active_set = {int(n) for n in active_pr_numbers}
-    unknown = sorted(rejected_set - active_set)
+    unknown = sorted(rejected_set - {int(n) for n in active_pr_numbers})
     if unknown:
         raise RuntimeError(
             "Fail-Closed: Owner REJECT cited PR(s) outside the reviewed batch: "
@@ -195,14 +157,7 @@ def isolate_and_replay_remaining_prs(
     exclude_refs: Sequence[str] = (),
     promoted_patch_ids: Optional[Set[str]] = None,
 ) -> Tuple[str, List[Any]]:
-    """Filter out `rejected_prs` and replay remaining PR commits on a temporary local staging branch.
-
-    Guarantees:
-    - Always starts cleanly from `base_sha` (`main_sha`); NEVER modifies `today_branch` or remote refs.
-    - Detects cascade cherry-pick conflicts across surviving PRs and raises `ReplayConflictError`
-      with the exact conflict chain (`pr_number`, `sha`, `reason`) while cleanly restoring the repo.
-    - Cleans up the temporary local staging branch in `finally`.
-    """
+    """Filter `rejected_prs` and replay surviving PR commits on a unique temporary local branch."""
     clean_base = _require_hex40(base_sha, "base_sha")
     rejected_set = {int(n) for n in rejected_prs}
     surviving = [c for c in candidates if int(c.pr_number) not in rejected_set]
@@ -219,61 +174,45 @@ def isolate_and_replay_remaining_prs(
     temp_branch = f"{staging_branch}-isolate-{uuid.uuid4().hex[:8]}"
     branch_ref = f"refs/heads/{temp_branch}"
     created_temp_branch = False
+    active_exc: Optional[BaseException] = None
     try:
         existing = _run_git(repo_dir, ["show-ref", "--verify", "--quiet", branch_ref])
         if existing.returncode == 0:
             raise RuntimeError(f"Fail-Closed: temporary isolation branch already exists: {temp_branch}")
         if existing.returncode != 1:
-            raise RuntimeError(
-                f"Fail-Closed: cannot inspect temporary isolation branch {temp_branch}: {existing.stderr.strip()}"
-            )
+            raise RuntimeError(f"Fail-Closed: cannot inspect temporary isolation branch {temp_branch}: {existing.stderr.strip()}")
         checkout = _run_git(repo_dir, ["checkout", "-b", temp_branch, clean_base])
         if checkout.returncode != 0:
-            raise RuntimeError(
-                f"Fail-Closed: cannot create local isolation staging {temp_branch}: {checkout.stderr.strip()}"
-            )
+            raise RuntimeError(f"Fail-Closed: cannot create local isolation staging {temp_branch}: {checkout.stderr.strip()}")
         created_temp_branch = True
+
         skip_pids = set(promoted_patch_ids or ())
         current_sha = clean_base
         replayed_candidates: List[Any] = []
+        rejected_label = ", ".join(f"#{n}" for n in sorted(rejected_set))
         for cand in surviving:
-            commits, resolve_err = resolve_candidate_commits(
-                repo_dir, cand, clean_base, exclude_refs=exclude_refs
-            )
+            commits, resolve_err = resolve_candidate_commits(repo_dir, cand, clean_base, exclude_refs=exclude_refs)
             if resolve_err:
                 raise ReplayConflictError(
-                    f"Fail-Closed: surviving PR #{cand.pr_number} cannot be resolved after isolating "
-                    + ", ".join(f"#{n}" for n in sorted(rejected_set))
-                    + f": {resolve_err}",
+                    f"Fail-Closed: surviving PR #{cand.pr_number} cannot be resolved after isolating {rejected_label}: {resolve_err}",
                     rejected_prs=sorted(rejected_set),
                     conflict_chain=[{"pr_number": cand.pr_number, "sha": cand.sha, "reason": resolve_err}],
                 )
             if getattr(cand, "is_open_pr", False) and skip_pids:
-                filtered_commits: List[str] = []
-                for csha in commits:
-                    pid = _patch_id(csha, repo_dir)
-                    if pid is not None and pid in skip_pids:
-                        continue
-                    filtered_commits.append(csha)
-                commits = filtered_commits
+                commits = [
+                    csha for csha in commits
+                    if not ((pid := _patch_id(csha, repo_dir)) is not None and pid in skip_pids)
+                ]
             if not commits:
                 if getattr(cand, "is_open_pr", False):
                     continue
                 raise ReplayConflictError(
-                    f"Fail-Closed: surviving PR #{cand.pr_number} cannot be resolved after isolating "
-                    + ", ".join(f"#{n}" for n in sorted(rejected_set))
-                    + ": no_replayable_commits",
+                    f"Fail-Closed: surviving PR #{cand.pr_number} cannot be resolved after isolating {rejected_label}: no_replayable_commits",
                     rejected_prs=sorted(rejected_set),
                     conflict_chain=[{"pr_number": cand.pr_number, "sha": cand.sha, "reason": "no_replayable_commits"}],
                 )
-            payload = [
-                {"commit": {"sha": csha}, "pr_number": int(cand.pr_number)}
-                for csha in commits
-            ]
-            _replayed, replay_bad = replay_verified_commits(
-                payload,
-                lambda git_args: _run_git(repo_dir, git_args),
-            )
+            payload = [{"commit": {"sha": csha}, "pr_number": int(cand.pr_number)} for csha in commits]
+            _replayed, replay_bad = replay_verified_commits(payload, lambda git_args: _run_git(repo_dir, git_args))
             if replay_bad:
                 chain = [
                     {
@@ -283,38 +222,37 @@ def isolate_and_replay_remaining_prs(
                     }
                     for item in replay_bad
                 ]
-                chain_desc = "; ".join(
-                    f"PR #{item['pr_number']} ({item['sha'][:12]}: {item['reason']})" for item in chain
-                )
+                chain_desc = "; ".join(f"PR #{it['pr_number']} ({it['sha'][:12]}: {it['reason']})" for it in chain)
                 raise ReplayConflictError(
-                    "Fail-Closed: isolating rejected PR(s) "
-                    + ", ".join(f"#{n}" for n in sorted(rejected_set))
-                    + f" triggered cascade replay conflict chain: {chain_desc}",
+                    f"Fail-Closed: isolating rejected PR(s) {rejected_label} triggered cascade replay conflict chain: {chain_desc}",
                     rejected_prs=sorted(rejected_set),
                     conflict_chain=chain,
                 )
             head_proc = _run_git(repo_dir, ["rev-parse", "HEAD"])
             if head_proc.returncode != 0:
-                raise RuntimeError(
-                    f"Fail-Closed: cannot read HEAD after replaying PR #{cand.pr_number}: {head_proc.stderr.strip()}"
-                )
+                raise RuntimeError(f"Fail-Closed: cannot read HEAD after replaying PR #{cand.pr_number}: {head_proc.stderr.strip()}")
             current_sha = _require_hex40(head_proc.stdout, f"isolated replay head for PR #{cand.pr_number}")
             replayed_candidates.append(cand)
         return current_sha, replayed_candidates
+    except BaseException as exc:
+        active_exc = exc
+        raise
     finally:
+        cleanup_errors: List[str] = []
         restore = _run_git(repo_dir, ["checkout", original_ref] if original_ref else ["checkout", "--detach", original_sha])
         if restore.returncode != 0:
-            raise RuntimeError(
-                f"Fail-Closed: cannot restore checkout after isolation replay: {restore.stderr.strip()}"
-            )
+            cleanup_errors.append(f"cannot restore checkout after isolation replay: {restore.stderr.strip()}")
         if created_temp_branch:
             branch_state = _run_git(repo_dir, ["show-ref", "--verify", "--quiet", branch_ref])
             if branch_state.returncode == 0:
                 deleted = _run_git(repo_dir, ["branch", "-D", temp_branch])
                 if deleted.returncode != 0:
-                    raise RuntimeError(
-                        f"Fail-Closed: cannot clean temporary isolation branch {temp_branch}: {deleted.stderr.strip()}"
-                    )
+                    cleanup_errors.append(f"cannot clean temporary isolation branch {temp_branch}: {deleted.stderr.strip()}")
+        if cleanup_errors:
+            msg = f"Fail-Closed: {'; '.join(cleanup_errors)}"
+            if active_exc is None:
+                raise RuntimeError(msg)
+            print(f"WARNING: cleanup failed while unwinding isolation replay ({msg})", file=sys.stderr)
 
 
 def format_integrated_pr_rejection_comment(
@@ -348,8 +286,7 @@ def format_integrated_pr_rejection_comment(
 def extract_owner_rejection_metadata(approval_decision: Any) -> Dict[int, Dict[str, str]]:
     """Extract per-PR `(owner_id, session_id, summary, release_sha)` from an `ApprovalGateDecision`."""
     meta: Dict[int, Dict[str, str]] = {}
-    approvals = getattr(approval_decision, "approvals", ()) or ()
-    for item in approvals:
+    for item in getattr(approval_decision, "approvals", ()) or ():
         if getattr(item, "verdict", "") != "REJECT":
             continue
         owner_id = str(getattr(item, "owner", "") or "UNKNOWN")
@@ -359,12 +296,7 @@ def extract_owner_rejection_metadata(approval_decision: Any) -> Dict[int, Dict[s
         for pr_num in getattr(item, "rejected_prs", ()) or ():
             meta.setdefault(
                 int(pr_num),
-                {
-                    "owner_id": owner_id,
-                    "session_id": session_id,
-                    "summary": summary,
-                    "release_sha": release_sha,
-                },
+                {"owner_id": owner_id, "session_id": session_id, "summary": summary, "release_sha": release_sha},
             )
     return meta
 
@@ -377,11 +309,7 @@ def notify_rejected_integrated_prs(
     today_branch: str,
     fallback_reason: str = "Rejected by Owner release approval gate",
 ) -> Tuple[List[int], List[Dict[str, Any]]]:
-    """Post traceable isolation comments on rejected integrated PRs without disrupting promotion state.
-
-    Returns `(notified_prs, notification_errors)`. Transient GitHub API errors are captured and
-    logged to stderr rather than raised.
-    """
+    """Post traceable isolation comments on rejected integrated PRs with transient API error tolerance."""
     notified: List[int] = []
     errors: List[Dict[str, Any]] = []
     comment_fn = getattr(gh, "comment_pr", None)
@@ -404,8 +332,5 @@ def notify_rejected_integrated_prs(
         except Exception as exc:
             err_msg = f"{type(exc).__name__}: {exc}"
             errors.append({"pr_number": pr_num, "error": err_msg})
-            print(
-                f"WARNING: failed to post Owner REJECT isolation comment on integrated PR #{pr_num}: {err_msg}",
-                file=sys.stderr,
-            )
+            print(f"WARNING: failed to post Owner REJECT isolation comment on integrated PR #{pr_num}: {err_msg}", file=sys.stderr)
     return notified, errors

@@ -773,6 +773,49 @@ class OwnerRejectionIsolationTests(unittest.TestCase):
         # Verify pre-existing local branch was neither overwritten nor deleted
         self.assertEqual(_git(work, "rev-parse", preexisting), main_sha)
 
+    def test_cleanup_failure_preserves_original_replay_error_and_multi_reject_metadata(self) -> None:
+        """Cleanup failure in finally must not mask ReplayConflictError; multi-REJECT same owner preserves per-PR metadata."""
+        from unittest import mock
+        import release_train_owner_rejection as ror
+
+        _bare, work, main_sha = _init_real_git_fixture(self.root, self.today_branch)
+        c901 = PromotionCandidate(sha=main_sha, pr_number=901, head_sha=main_sha, comments=(), subject="bad 901", is_open_pr=False)
+        c902 = PromotionCandidate(sha=main_sha, pr_number=902, head_sha=main_sha, comments=(), subject="broken 902", is_open_pr=True)
+
+        real_run_git = ror._run_git
+
+        def fail_restore_git(repo_dir: str, args: Sequence[str], **kwargs: Any) -> Any:
+            if args and args[0] == "checkout" and "-b" not in args:
+                return subprocess.CompletedProcess(["git", *args], 1, "", "simulated restore failure")
+            return real_run_git(repo_dir, args, **kwargs)
+
+        with mock.patch.object(ror, "_run_git", side_effect=fail_restore_git):
+            with self.assertRaises(ReplayConflictError) as ctx:
+                isolate_and_replay_remaining_prs(
+                    [c901, c902],
+                    rejected_prs=[901],
+                    base_sha=main_sha,
+                    staging_branch="release-staging/cleanup-mask-test",
+                    repo_dir=str(work),
+                    resolve_candidate_commits=lambda *_a, **_kw: ([], "simulated_resolve_err"),
+                )
+        self.assertIn("simulated_resolve_err", str(ctx.exception))
+
+        # Two REJECT submissions from the same owner citing different PRs keep distinct session/summary metadata
+        sha = "a" * 40
+        approvals = [
+            ra.OwnerApproval(owner="B", release_sha=sha, session_id="sess-pr11", verdict="REJECT", rejected_prs=(11,), summary="PR 11 broke memory contract"),
+            ra.OwnerApproval(owner="B", release_sha=sha, session_id="sess-pr12", verdict="REJECT", rejected_prs=(12,), summary="PR 12 missed lock cleanup"),
+        ]
+        decision = ra.verify_all_owner_approvals(["B"], "A", approvals, expected_sha=sha)
+        self.assertFalse(decision.approved)
+        self.assertEqual(decision.rejected_prs, (11, 12))
+        meta = ror.extract_owner_rejection_metadata(decision)
+        self.assertEqual(meta[11]["session_id"], "sess-pr11")
+        self.assertEqual(meta[12]["session_id"], "sess-pr12")
+        self.assertIn("memory contract", meta[11]["summary"])
+        self.assertIn("lock cleanup", meta[12]["summary"])
+
 
 if __name__ == "__main__":
     unittest.main()
