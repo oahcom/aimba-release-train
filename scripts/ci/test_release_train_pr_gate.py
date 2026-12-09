@@ -87,7 +87,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self.send_json(state.oidc_status, state.oidc_body)
             return
-        if parsed.path == "/repos/o/r/issues/7/comments":
+        if parsed.path in {"/repos/o/r/issues/7/comments", "/repositories/12345/issues/7/comments"}:
             if state.github_status != 200:
                 self.send_json(state.github_status, {"message": "unavailable"})
                 return
@@ -96,7 +96,10 @@ class Handler(BaseHTTPRequestHandler):
                 return
             page = int(parse_qs(parsed.query).get("page", ["1"])[0])
             headers = {}
-            if state.next_link_override is not None:
+            if isinstance(state.next_link_override, dict):
+                if page in state.next_link_override:
+                    headers["Link"] = state.next_link_override[page]
+            elif state.next_link_override is not None:
                 headers["Link"] = state.next_link_override
             elif state.infinite_pages:
                 headers["Link"] = (
@@ -442,6 +445,37 @@ class GateTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("RESPONSE_TOO_LARGE", err)
         self.assert_no_secrets(out + err)
+
+    def test_pagination_canonical_repositories_path_and_repo_id_pinning(self):
+        self.state.next_link_override = {
+            1: f'<{self.base}/repositories/12345/issues/7/comments?per_page=100&page=2>; rel="next"',
+        }
+        code, out, err = self.run_gate()
+        self.assertEqual(code, 0, err)
+        self.assertEqual(err, "")
+        self.assertTrue(any(
+            r[0] == "GET" and r[1] == "/repositories/12345/issues/7/comments?per_page=100&page=2"
+            for r in self.state.requests
+        ))
+        self.assert_no_secrets(out + err)
+
+        rejected_cases = [
+            ("wrong_pr_number", {1: f'<{self.base}/repositories/12345/issues/8/comments?page=2>; rel="next"'}),
+            ("switched_repo_id", {
+                1: f'<{self.base}/repositories/12345/issues/7/comments?per_page=100&page=2>; rel="next"',
+                2: f'<{self.base}/repositories/99999/issues/7/comments?per_page=100&page=3>; rel="next"',
+            }),
+            ("non_numeric_repo_id", {1: f'<{self.base}/repositories/abc/issues/7/comments?page=2>; rel="next"'}),
+        ]
+        for name, links in rejected_cases:
+            with self.subTest(name=name):
+                self.setUp()
+                self.state.next_link_override = links
+                code, out, err = self.run_gate(comments=[[], [], [{"body": self.marker()}]])
+                self.assertEqual(code, 1)
+                self.assertIn("PAGINATION_ORIGIN_REJECTED", err)
+                self.assertFalse(any("99999" in r[1] for r in self.state.requests))
+                self.assert_no_secrets(out + err)
 
     def test_output_never_contains_credentials_or_jwt(self):
         scenarios = [

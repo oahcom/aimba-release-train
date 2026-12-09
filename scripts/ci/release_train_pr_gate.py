@@ -81,7 +81,10 @@ def _request(url: str, method: str, headers: dict[str, str], body: bytes | None,
         with exc:
             if 300 <= exc.code < 400:
                 raise GateError("REDIRECT_REJECTED") from None
-            return exc.code, exc.headers, _read_response(exc)
+            try:
+                return exc.code, exc.headers, _read_response(exc)
+            except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError):
+                raise GateError("HTTP_REQUEST_FAILED") from None
     except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError):
         raise GateError("HTTP_REQUEST_FAILED") from None
 
@@ -96,8 +99,12 @@ def _json(data: bytes) -> Any:
 def _comments(repo: str, number: int, api_url: str, token: str,
               timeout: int, allow_local: bool) -> list[str]:
     owner, name = repo.split("/", 1)
-    base = api_url.rstrip("/") + f"/repos/{owner}/{name}/issues/{number}/comments?per_page=100"
+    suffix = f"/repos/{owner}/{name}/issues/{number}/comments"
+    base = api_url.rstrip("/") + f"{suffix}?per_page=100"
     expected = urllib.parse.urlsplit(base)
+    api_prefix = expected.path[:-len(suffix)]
+    repo_id_re = re.compile(rf"^{re.escape(api_prefix)}/repositories/([0-9]+)/issues/{number}/comments$")
+    pinned_repo_id: str | None = None
     next_url: str | None = base
     bodies: list[str] = []
     seen: set[str] = set()
@@ -107,8 +114,17 @@ def _comments(repo: str, number: int, api_url: str, token: str,
             break
         seen.add(next_url)
         parsed = _url(next_url, allow_local)
-        if (parsed.scheme, parsed.netloc, parsed.path) != (expected.scheme, expected.netloc, expected.path):
+        if (parsed.scheme, parsed.netloc) != (expected.scheme, expected.netloc):
             raise GateError("PAGINATION_ORIGIN_REJECTED")
+        if parsed.path != expected.path:
+            repo_match = repo_id_re.fullmatch(parsed.path)
+            if not repo_match:
+                raise GateError("PAGINATION_ORIGIN_REJECTED")
+            repo_id = repo_match.group(1)
+            if pinned_repo_id is None:
+                pinned_repo_id = repo_id
+            elif repo_id != pinned_repo_id:
+                raise GateError("PAGINATION_ORIGIN_REJECTED")
         status, headers, raw = _request(next_url, "GET", {
             "Authorization": "Bearer " + token,
             "Accept": "application/vnd.github+json",
