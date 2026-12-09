@@ -7,6 +7,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
+from release_train_owner_rejection import notify_rejected_integrated_prs
 from release_train_promotion_split import PromotionCandidate, PromotionSplitResult, promote_decoupled_batch
 
 
@@ -212,11 +213,13 @@ def run_decoupled_promotion_with_owner_gate(
     by_number = {p.number: p for p in candidates}
     integrated_nums = {p.number for p in integrated_prs}
     surviving_nums = {p.number for p in surviving_prs}
+    outer_partial_batch = bool(partial_batch)
 
     def approve_prepared_target(
         target_sha: str,
         prepared_prs: Sequence[int],
         split_staging_branch: Optional[str] = None,
+        partial_batch: Optional[bool] = None,
     ) -> Tuple[str, Any, Sequence[int]]:
         nonlocal last_good_sha, approval_decision, approval_diagnostics
         nonlocal impacted_module_owners, chief_owner
@@ -226,6 +229,7 @@ def run_decoupled_promotion_with_owner_gate(
         exact_integrated = [p for p in exact_candidates if p.number in integrated_nums]
         exact_surviving = [p for p in exact_candidates if p.number not in integrated_nums]
         effective_staging_branch = split_staging_branch or staging_branch
+        effective_partial_batch = outer_partial_batch if partial_batch is None else bool(partial_batch)
         (
             approved_sha, gate_accepted, approval_decision, approval_diagnostics,
             impacted_module_owners, chief_owner,
@@ -236,7 +240,7 @@ def run_decoupled_promotion_with_owner_gate(
             approval_issue=approval_issue, session_db=session_db,
             push_staging_fn=push_staging_fn, wait_for_checks_fn=wait_for_checks_fn,
             ejected=ejected, verify_owner_session_fn=verify_owner_session_fn,
-            preserve_target_sha=True, partial_batch=partial_batch,
+            preserve_target_sha=True, partial_batch=effective_partial_batch,
         )
         last_good_sha = approved_sha
         return approved_sha, approval_decision, gate_accepted
@@ -256,6 +260,7 @@ def run_decoupled_promotion_with_owner_gate(
         integrated_commit_shas=integrated_commit_shas,
     )
     accepted = list(split_result.accepted_prs)
+    rejected_integrated_prs: List[int] = []
     for item in split_result.ejected:
         reason = f"{item.stage}: {item.reason}"
         if item.pr_number in surviving_nums:
@@ -267,7 +272,16 @@ def run_decoupled_promotion_with_owner_gate(
                     f"{type(eject_exc).__name__}: {eject_exc}",
                     file=sys.stderr,
                 )
+        elif item.stage == "owner_reject" and item.pr_number in integrated_nums:
+            rejected_integrated_prs.append(item.pr_number)
         ejected.append({"number": item.pr_number, "reason": reason})
+    if rejected_integrated_prs:
+        notify_rejected_integrated_prs(
+            gh,
+            rejected_integrated_prs,
+            metadata_by_pr=getattr(split_result, "owner_rejection_metadata", {}) or {},
+            today_branch=today_branch,
+        )
     if skipped is not None:
         for pr_num in split_result.skipped_idempotent_prs:
             skipped.append((pr_num, "already_promoted_patch_id"))

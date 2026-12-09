@@ -48,6 +48,11 @@ except ImportError:
         sanitize_path_for_prompt,
     )
 
+try:
+    from scripts.ci.release_train_owner_rejection import parse_rejection_scope
+except ImportError:
+    from release_train_owner_rejection import parse_rejection_scope  # type: ignore[no-redef]
+
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent / "config" / "release-owners.json"
 DEFAULT_GLOBAL_CONTRACT_PATH = "14-ai-development/prompts/global/chatgpt-session-contract-v2.en.md"
 _GLOBAL_CONTRACT_V2_FALLBACK = (
@@ -237,6 +242,7 @@ class OwnerApproval:
     verdict: str  # "APPROVE" | "REJECT"
     rejected_prs: tuple[int, ...] = ()
     summary: str = ""
+    batch_block: bool = False
 
 
 @dataclass(frozen=True)
@@ -247,6 +253,7 @@ class ApprovalGateDecision:
     rejected_owners: tuple[str, ...] = ()
     rejected_prs: tuple[int, ...] = ()
     approvals: tuple[OwnerApproval, ...] = field(default_factory=tuple)
+    batch_block: bool = False
 
 
 def _validate_repo_relative_path(raw_path: str, *, repo_root: Path | None = None) -> Path:
@@ -534,54 +541,17 @@ def _parse_single_approval_block(
             return None, f"Owner {expected_owner}: summary must cite concrete review rationale (boilerplate/too short)"
 
     raw_rejected = fields["rejected_prs"].strip()
-    if not raw_rejected:
-        return None, f"Owner {expected_owner}: empty rejected_prs in AIMBA_RELEASE_APPROVAL block (Fail-Closed)"
-    rejected_prs: list[int] = []
-    if verdict == "REJECT":
-        if raw_rejected.lower() in ("none", "[]"):
-            return None, (
-                f"Owner {expected_owner}: REJECT verdict requires a non-empty list of positive PR numbers, "
-                f"got {raw_rejected!r}; even in baseline-only review, a clean baseline must use "
-                f"APPROVE with rejected_prs: none and defects must cite exact PR number(s) (Fail-Closed)"
-            )
-        inner = raw_rejected[1:-1].strip() if raw_rejected.startswith("[") and raw_rejected.endswith("]") else raw_rejected
-        if "," in inner:
-            parts = [part.strip() for part in inner.split(",")]
-            if any(not part for part in parts):
-                return None, (
-                    f"Owner {expected_owner}: empty element in REJECT rejected_prs "
-                    f"{raw_rejected!r} (Fail-Closed)"
-                )
-            tokens = parts
-        else:
-            tokens = inner.split()
-        if not tokens:
-            return None, (
-                f"Owner {expected_owner}: REJECT verdict requires a non-empty list of positive PR numbers, "
-                f"got {raw_rejected!r} (Fail-Closed)"
-            )
-        for tok in tokens:
-            m_pr = re.fullmatch(r"(?:PR#?|#)?([1-9]\d*)", tok)
-            if not m_pr:
-                return None, (
-                    f"Owner {expected_owner}: invalid PR token {tok!r} in REJECT rejected_prs "
-                    f"{raw_rejected!r} (Fail-Closed)"
-                )
-            rejected_prs.append(int(m_pr.group(1)))
-    elif raw_rejected.lower() not in ("none", "[]"):
-        for token in PR_NUM_RE.findall(raw_rejected):
-            rejected_prs.append(int(token))
+    parsed_rejected, is_batch_block, scope_reason = parse_rejection_scope(
+        raw_rejected,
+        verdict=verdict,
+        expected_owner=expected_owner,
+    )
+    if parsed_rejected is None:
+        return None, scope_reason
     if verdict == "APPROVE" and extra_lines and _OWNER_BODY_CONFLICT_RE.search("\n".join(extra_lines)):
         return None, f"Owner {expected_owner}: conflicting rejection phrase in approval block (Fail-Closed)"
     if verdict == "APPROVE" and _OWNER_BODY_CONFLICT_RE.search(summary):
         return None, f"Owner {expected_owner}: conflicting rejection phrase in summary (Fail-Closed)"
-    if verdict == "APPROVE" and rejected_prs:
-        return None, f"Owner {expected_owner}: contradictory APPROVE verdict with non-empty rejected_prs {rejected_prs!r} (Fail-Closed)"
-    if verdict == "APPROVE" and raw_rejected.lower() not in ("none", "[]"):
-        return None, (
-            f"Owner {expected_owner}: APPROVE verdict requires rejected_prs to be 'none' or '[]', "
-            f"got {raw_rejected!r} (Fail-Closed)"
-        )
 
     return (
         OwnerApproval(
@@ -589,8 +559,9 @@ def _parse_single_approval_block(
             release_sha=sha,
             session_id=session_id,
             verdict=verdict,
-            rejected_prs=tuple(sorted(set(rejected_prs))),
+            rejected_prs=parsed_rejected,
             summary=summary,
+            batch_block=is_batch_block,
         ),
         "OK",
     )
@@ -681,6 +652,7 @@ def verify_all_owner_approvals(
     missing = [o for o in required_all if o not in by_owner]
     rejected_owners: list[str] = []
     rejected_prs: set[int] = set()
+    batch_block = False
     used_sessions: set[str] = set()
     forbidden = {s.strip() for s in forbidden_sessions if s and s.strip()}
 
@@ -688,6 +660,8 @@ def verify_all_owner_approvals(
         if owner in conflict_owners:
             rejected_owners.append(owner)
             rejected_prs.update(conflict_rejected_prs)
+            if any(getattr(it, "batch_block", False) for it in all_by_owner.get(owner, [])):
+                batch_block = True
             continue
         item = by_owner.get(owner)
         if item is None:
@@ -697,6 +671,8 @@ def verify_all_owner_approvals(
             rejected_owners.append(owner)
             for it in owner_items:
                 rejected_prs.update(it.rejected_prs)
+                if getattr(it, "batch_block", False):
+                    batch_block = True
             continue
         for it in owner_items:
             if it.session_id in forbidden:
@@ -716,20 +692,38 @@ def verify_all_owner_approvals(
         used_sessions.add(item.session_id)
 
     if rejected_owners:
+        rejected_approvals: list[OwnerApproval] = []
+        for owner in required_all:
+            if owner in rejected_owners and owner in all_by_owner:
+                rejected_approvals.extend(all_by_owner[owner])
+            elif owner in by_owner:
+                rejected_approvals.append(by_owner[owner])
+        decision_approvals = tuple(rejected_approvals) if rejected_approvals else tuple(by_owner.values())
         if conflict_owners:
             return ApprovalGateDecision(
                 approved=False,
                 reason=f"Conflicting approvals across comments/sessions for owner(s): {', '.join(sorted(set(conflict_owners)))} (Fail-Closed)",
                 rejected_owners=tuple(rejected_owners),
                 rejected_prs=tuple(sorted(rejected_prs)),
-                approvals=tuple(by_owner.values()),
+                approvals=decision_approvals,
+                batch_block=True,
+            )
+        if not rejected_prs and not batch_block:
+            return ApprovalGateDecision(
+                approved=False,
+                reason=f"Release rejected by owner(s): {', '.join(rejected_owners)} without rejected_prs or batch_block (Fail-Closed)",
+                rejected_owners=tuple(rejected_owners),
+                rejected_prs=(),
+                approvals=decision_approvals,
+                batch_block=False,
             )
         return ApprovalGateDecision(
             approved=False,
             reason=f"Release rejected by owner(s): {', '.join(rejected_owners)}",
             rejected_owners=tuple(rejected_owners),
             rejected_prs=tuple(sorted(rejected_prs)),
-            approvals=tuple(by_owner.values()),
+            approvals=decision_approvals,
+            batch_block=batch_block,
         )
 
     if missing:
