@@ -102,11 +102,14 @@ def run_phase2_promotion(
                 if reverse_ancestor.returncode == 0:
                     pass  # today_branch already contains target_sha; never move it backwards.
                 elif reverse_ancestor.returncode == 1:
-                    with gh.brief_unlock(today_branch, allow_force_push=True):
-                        gh._git_remote([
-                            "push", f"--force-with-lease=refs/heads/{today_branch}:{live_today_sha}",
-                            "origin", f"{target_sha}:refs/heads/{today_branch}",
-                        ], cwd=cwd)
+                    if bool(tx.get("partial_batch")):
+                        pass  # Prefix sub-batch: preserve remaining unpromoted commits on today_branch.
+                    else:
+                        with gh.brief_unlock(today_branch, allow_force_push=True):
+                            gh._git_remote([
+                                "push", f"--force-with-lease=refs/heads/{today_branch}:{live_today_sha}",
+                                "origin", f"{target_sha}:refs/heads/{today_branch}",
+                            ], cwd=cwd)
                 else:
                     raise RuntimeError(
                         f"Phase 2 aborted: cannot verify reverse {today_branch} ancestry "

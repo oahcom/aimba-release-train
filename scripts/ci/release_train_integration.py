@@ -660,10 +660,13 @@ def replay_verified_commits(
         if not sha:
             ejected.append({"number": number, "reason": "verified commit has no SHA"})
             continue
+        parents_proc = run_git(["rev-list", "--parents", "-n", "1", sha])
+        is_merge = getattr(parents_proc, "returncode", 1) == 0 and len(str(getattr(parents_proc, "stdout", "") or "").split()) >= 3
+        cp_args = ["cherry-pick", "--no-edit", "-x", *(["-m", "1"] if is_merge else []), sha]
         proc = run_git([
             "-c", "user.name=aimba-release-train",
             "-c", "user.email=release-train@aimba.local",
-            "cherry-pick", "--no-edit", sha,
+            *cp_args,
         ])
         if getattr(proc, "returncode", 1) == 0:
             replayed.append(dict(item))
