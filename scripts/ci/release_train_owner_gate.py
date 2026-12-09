@@ -8,6 +8,7 @@ import re
 import shlex
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -20,6 +21,11 @@ from release_train_evidence import (
     REVIEW_EVIDENCE_RE,
     find_verified_owner_session_in_sqlite,
     verify_owner_session_in_sqlite,
+)
+from release_train_owner_dispatch import (
+    DEFAULT_OWNER_MAX_WORKERS,
+    dispatch_stage1_module_owners,
+    eval_owner_via_cmd,
 )
 from release_train_selection import CandidatePR, bisect_batch
 
@@ -256,66 +262,10 @@ def _record_approval_diag(
     print(f"[release-train] approval diagnostic: {json.dumps(diag, ensure_ascii=False)}", file=sys.stderr)
 
 
-def _eval_owner_via_cmd(
-    *,
-    eval_argv: Sequence[str],
-    prompt: str,
-    owner_id: str,
-    stage: str,
-    round_num: int,
-    last_good_sha: str,
-    session_db: str,
-    forbidden_sessions: Sequence[str],
-    approval_diagnostics: List[Dict[str, Any]],
-    verify_owner_session_fn: Callable[..., Tuple[bool, str]],
-    find_verified_owner_session_fn: Callable[..., Optional[ra.OwnerApproval]],
-) -> Optional[ra.OwnerApproval]:
-    prompt_sha = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
-    reused = find_verified_owner_session_fn(
-        Path(session_db),
-        last_good_sha,
-        expected_owner=owner_id,
-        expected_prompt_sha256=prompt_sha,
-        forbidden_sessions=list(forbidden_sessions),
-        verify_owner_session_fn=verify_owner_session_fn,
-    )
-    if reused is not None and reused.verdict == "APPROVE":
-        print(
-            f"[release-train] reused verified Owner {owner_id} APPROVE from SQLite "
-            f"(sha={last_good_sha[:12]}, session={reused.session_id})",
-            file=sys.stderr,
-        )
-        return reused
-    raw_reply, dispatched_sid = ra.dispatch_chatgpt_owner_eval_with_session(eval_argv, prompt, require_session_id=True)
-    parsed, parse_reason = ra.parse_owner_approval(
-        raw_reply,
-        expected_owner=owner_id,
-        expected_sha=last_good_sha,
-        expected_session_id=dispatched_sid,
-        require_expected_session_id=True,
-    )
-    if parsed is not None:
-        ok_os, verify_reason = verify_owner_session_fn(
-            Path(session_db),
-            dispatched_sid,
-            last_good_sha,
-            expected_owner=owner_id,
-            expected_approval=parsed,
-            comment_body=raw_reply,
-            expected_prompt_sha256=prompt_sha,
-        )
-        if not ok_os:
-            _record_approval_diag(
-                approval_diagnostics, round_num=round_num, source="chatgpt_eval_cmd", stage=stage,
-                owner=owner_id, session_id=dispatched_sid, phase="sqlite_verify", reason=verify_reason,
-            )
-            return None
-        return parsed
-    _record_approval_diag(
-        approval_diagnostics, round_num=round_num, source="chatgpt_eval_cmd", stage=stage,
-        owner=owner_id, session_id=dispatched_sid, phase="parse", reason=parse_reason,
-    )
-    return None
+def _append_diag_dict(diagnostics: List[Dict[str, Any]], diag: Optional[Dict[str, Any]]) -> None:
+    if diag is not None:
+        diagnostics.append(diag)
+        print(f"[release-train] approval diagnostic: {json.dumps(diag, ensure_ascii=False)}", file=sys.stderr)
 
 
 def run_owner_approval_gate(
@@ -340,6 +290,11 @@ def run_owner_approval_gate(
     ejected: List[Dict[str, Any]],
     verify_owner_session_fn: Callable[..., Tuple[bool, str]] = verify_owner_session_in_sqlite,
     find_verified_owner_session_fn: Callable[..., Optional[ra.OwnerApproval]] = find_verified_owner_session_in_sqlite,
+    owner_max_workers: int = DEFAULT_OWNER_MAX_WORKERS,
+    owner_retry_attempts: int = ra.DEFAULT_OWNER_RETRY_ATTEMPTS,
+    owner_retry_delay_seconds: float = 2.0,
+    fallback_eval_cmd: Optional[str] = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> Tuple[str, List[int], Optional[ra.ApprovalGateDecision], List[Dict[str, Any]], List[str], str]:
     """Run Phase 1C canonical A-I owner approval gate with reject -> eject -> rebuild -> re-verify loop."""
     accepted: List[int] = []
@@ -388,32 +343,37 @@ def run_owner_approval_gate(
             os.environ["AIMBA_EXPECTED_MAIN_SHA"] = main_sha
             eval_argv = shlex.split(chatgpt_eval_cmd)
             stage1_ok = True
-            for oid in impacted_module_owners:
-                prompt = ra.build_owner_review_prompt(
-                    Path(tmpdir),
+            module_prompts = [
+                (
                     oid,
-                    owners_cfg,
-                    release_branch=staging_branch,
-                    release_sha=last_good_sha,
-                    pr_numbers=accepted,
-                    changed_files=changed_files,
-                    diff_summary=diff_summary,
-                    trusted_ref=main_sha,
-                    baseline_only=baseline_only,
+                    ra.build_owner_review_prompt(
+                        Path(tmpdir), oid, owners_cfg,
+                        release_branch=staging_branch, release_sha=last_good_sha,
+                        pr_numbers=accepted, changed_files=changed_files,
+                        diff_summary=diff_summary, trusted_ref=main_sha,
+                        baseline_only=baseline_only,
+                    ),
                 )
-                parsed = _eval_owner_via_cmd(
-                    eval_argv=eval_argv,
-                    prompt=prompt,
-                    owner_id=oid,
-                    stage="module",
-                    round_num=_round + 1,
-                    last_good_sha=last_good_sha,
-                    session_db=session_db,
-                    forbidden_sessions=[*pr_worker_sessions, *(ap.session_id for ap in collected)],
-                    approval_diagnostics=approval_diagnostics,
-                    verify_owner_session_fn=verify_owner_session_fn,
-                    find_verified_owner_session_fn=find_verified_owner_session_fn,
-                )
+                for oid in impacted_module_owners
+            ]
+            stage1_results = dispatch_stage1_module_owners(
+                owner_prompts=module_prompts,
+                eval_argv=eval_argv,
+                round_num=_round + 1,
+                last_good_sha=last_good_sha,
+                session_db=session_db,
+                base_forbidden_sessions=pr_worker_sessions,
+                verify_owner_session_fn=verify_owner_session_fn,
+                find_verified_owner_session_fn=find_verified_owner_session_fn,
+                owner_max_workers=owner_max_workers,
+                owner_retry_attempts=owner_retry_attempts,
+                owner_retry_delay_seconds=owner_retry_delay_seconds,
+                fallback_eval_cmd=fallback_eval_cmd,
+                sleep_fn=sleep_fn,
+                ra_mod=ra,
+            )
+            for _oid, parsed, diag in stage1_results:
+                _append_diag_dict(approval_diagnostics, diag)
                 if parsed is not None:
                     collected.append(parsed)
                 if parsed is None or parsed.verdict != "APPROVE":
@@ -432,7 +392,7 @@ def run_owner_approval_gate(
                     trusted_ref=main_sha,
                     baseline_only=baseline_only,
                 )
-                parsed_chief = _eval_owner_via_cmd(
+                parsed_chief, diag_chief = eval_owner_via_cmd(
                     eval_argv=eval_argv,
                     prompt=chief_prompt,
                     owner_id=chief_owner,
@@ -441,10 +401,15 @@ def run_owner_approval_gate(
                     last_good_sha=last_good_sha,
                     session_db=session_db,
                     forbidden_sessions=[*pr_worker_sessions, *(ap.session_id for ap in collected)],
-                    approval_diagnostics=approval_diagnostics,
                     verify_owner_session_fn=verify_owner_session_fn,
                     find_verified_owner_session_fn=find_verified_owner_session_fn,
+                    owner_retry_attempts=owner_retry_attempts,
+                    owner_retry_delay_seconds=owner_retry_delay_seconds,
+                    fallback_eval_cmd=fallback_eval_cmd,
+                    sleep_fn=sleep_fn,
+                    ra_mod=ra,
                 )
+                _append_diag_dict(approval_diagnostics, diag_chief)
                 if parsed_chief is not None:
                     collected.append(parsed_chief)
 
