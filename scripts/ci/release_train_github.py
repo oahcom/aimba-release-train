@@ -569,19 +569,23 @@ def wait_for_required_checks(
         except (TimeoutError, subprocess.TimeoutExpired) as exc:
             consecutive_timeouts += 1
             if consecutive_timeouts > max_transient_timeouts:
-                return False, [f"transient timeout limit exceeded ({max_transient_timeouts}) for {sha[:12]}"]
+                raise RuntimeError(
+                    f"transient timeout limit exceeded ({max_transient_timeouts}) for {sha[:12]}"
+                ) from exc
             print(
                 f"WARNING: transient timeout ({consecutive_timeouts}/{max_transient_timeouts}) "
                 f"polling required checks for {sha[:12]}: {type(exc).__name__}",
                 file=sys.stderr,
             )
             if clock_fn() >= deadline:
-                return False, [f"timeout after {timeout_seconds}s during check polling for {sha[:12]}"]
+                raise RuntimeError(
+                    f"timeout after {timeout_seconds}s during check polling for {sha[:12]}"
+                ) from exc
             sleep_fn(poll_interval_seconds)
             continue
         except ValueError as exc:
-            # Fail-closed without a traceback: the gate rejects, the train keeps its contract.
-            return False, [f"unreadable check-runs for {sha[:12]}: {exc}"]
+            # Abort: a payload we cannot read says nothing about the PRs, and False feeds eject.
+            raise RuntimeError(f"unreadable check-runs for {sha[:12]}: {exc}") from exc
         state, details = evaluate_checks(runs, required=required)
         last_details = details
         if state == "SUCCESS":
