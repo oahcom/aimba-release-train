@@ -725,6 +725,54 @@ class OwnerRejectionIsolationTests(unittest.TestCase):
         self.assertNotEqual(replayed_sha, main_sha)
         self.assertEqual([c.pr_number for c in replayed_cands], [702])
 
+    def test_unknown_patch_id_is_not_discarded_and_preexisting_branch_preserved(self) -> None:
+        """Unknown patch IDs (None) must never be silently skipped, and pre-existing local branches must stay intact."""
+        from unittest import mock
+        import release_train_owner_rejection as ror
+
+        _bare, work, main_sha = _init_real_git_fixture(self.root, self.today_branch)
+        _git(work, "checkout", "-B", self.today_branch, main_sha)
+        (work / "r801.txt").write_text("reject 801\n", encoding="utf-8")
+        _git(work, "add", "r801.txt")
+        _git(work, "commit", "-m", "feat: PR #801")
+        sha_801 = _git(work, "rev-parse", "HEAD")
+        c801 = PromotionCandidate(
+            sha=sha_801, pr_number=801, head_sha=sha_801,
+            comments=(), subject="feat: PR #801", is_open_pr=False,
+        )
+
+        _git(work, "checkout", "-B", "pr-802-branch", main_sha)
+        (work / "keep_802.txt").write_text("keep 802\n", encoding="utf-8")
+        _git(work, "add", "keep_802.txt")
+        _git(work, "commit", "-m", "feat: PR #802")
+        sha_802 = _git(work, "rev-parse", "HEAD")
+        c802 = PromotionCandidate(
+            sha=sha_802, pr_number=802, head_sha=sha_802,
+            comments=(), subject="feat: PR #802", is_open_pr=True,
+        )
+
+        # Create a pre-existing local branch with the legacy deterministic name
+        preexisting = "release-staging/safe-test-isolate"
+        _git(work, "branch", preexisting, main_sha)
+
+        with mock.patch.object(ror, "_patch_id", return_value=None):
+            replayed_sha, replayed_cands = isolate_and_replay_remaining_prs(
+                [c801, c802],
+                rejected_prs=[801],
+                base_sha=main_sha,
+                staging_branch="release-staging/safe-test",
+                repo_dir=str(work),
+                resolve_candidate_commits=_resolve_candidate_commit_shas,
+                promoted_patch_ids={"deadbeef" * 5},
+            )
+        self.assertNotEqual(replayed_sha, main_sha)
+        self.assertEqual([c.pr_number for c in replayed_cands], [802])
+        # Verify keep_802.txt is present in replayed commit tree
+        tree_files = _git(work, "ls-tree", "--name-only", replayed_sha).splitlines()
+        self.assertIn("keep_802.txt", tree_files)
+        # Verify pre-existing local branch was neither overwritten nor deleted
+        self.assertEqual(_git(work, "rev-parse", preexisting), main_sha)
+
 
 if __name__ == "__main__":
     unittest.main()

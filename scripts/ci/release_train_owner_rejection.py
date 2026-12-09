@@ -13,6 +13,7 @@ from __future__ import annotations
 import re
 import subprocess
 import sys
+import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
@@ -215,14 +216,23 @@ def isolate_and_replay_remaining_prs(
     sym = _run_git(repo_dir, ["symbolic-ref", "--short", "-q", "HEAD"])
     original_ref = sym.stdout.strip() if sym.returncode == 0 else None
 
-    temp_branch = f"{staging_branch}-isolate"
+    temp_branch = f"{staging_branch}-isolate-{uuid.uuid4().hex[:8]}"
     branch_ref = f"refs/heads/{temp_branch}"
+    created_temp_branch = False
     try:
-        checkout = _run_git(repo_dir, ["checkout", "-B", temp_branch, clean_base])
+        existing = _run_git(repo_dir, ["show-ref", "--verify", "--quiet", branch_ref])
+        if existing.returncode == 0:
+            raise RuntimeError(f"Fail-Closed: temporary isolation branch already exists: {temp_branch}")
+        if existing.returncode != 1:
+            raise RuntimeError(
+                f"Fail-Closed: cannot inspect temporary isolation branch {temp_branch}: {existing.stderr.strip()}"
+            )
+        checkout = _run_git(repo_dir, ["checkout", "-b", temp_branch, clean_base])
         if checkout.returncode != 0:
             raise RuntimeError(
-                f"Fail-Closed: cannot reset local isolation staging {temp_branch}: {checkout.stderr.strip()}"
+                f"Fail-Closed: cannot create local isolation staging {temp_branch}: {checkout.stderr.strip()}"
             )
+        created_temp_branch = True
         skip_pids = set(promoted_patch_ids or ())
         current_sha = clean_base
         replayed_candidates: List[Any] = []
@@ -242,7 +252,7 @@ def isolate_and_replay_remaining_prs(
                 filtered_commits: List[str] = []
                 for csha in commits:
                     pid = _patch_id(csha, repo_dir)
-                    if pid is None or pid in skip_pids:
+                    if pid is not None and pid in skip_pids:
                         continue
                     filtered_commits.append(csha)
                 commits = filtered_commits
@@ -297,13 +307,14 @@ def isolate_and_replay_remaining_prs(
             raise RuntimeError(
                 f"Fail-Closed: cannot restore checkout after isolation replay: {restore.stderr.strip()}"
             )
-        branch_state = _run_git(repo_dir, ["show-ref", "--verify", "--quiet", branch_ref])
-        if branch_state.returncode == 0:
-            deleted = _run_git(repo_dir, ["branch", "-D", temp_branch])
-            if deleted.returncode != 0:
-                raise RuntimeError(
-                    f"Fail-Closed: cannot clean temporary isolation branch {temp_branch}: {deleted.stderr.strip()}"
-                )
+        if created_temp_branch:
+            branch_state = _run_git(repo_dir, ["show-ref", "--verify", "--quiet", branch_ref])
+            if branch_state.returncode == 0:
+                deleted = _run_git(repo_dir, ["branch", "-D", temp_branch])
+                if deleted.returncode != 0:
+                    raise RuntimeError(
+                        f"Fail-Closed: cannot clean temporary isolation branch {temp_branch}: {deleted.stderr.strip()}"
+                    )
 
 
 def format_integrated_pr_rejection_comment(
