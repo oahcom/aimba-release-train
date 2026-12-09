@@ -213,11 +213,13 @@ def run_decoupled_promotion_with_owner_gate(
     by_number = {p.number: p for p in candidates}
     integrated_nums = {p.number for p in integrated_prs}
     surviving_nums = {p.number for p in surviving_prs}
+    outer_partial_batch = bool(partial_batch)
 
     def approve_prepared_target(
         target_sha: str,
         prepared_prs: Sequence[int],
         split_staging_branch: Optional[str] = None,
+        partial_batch: Optional[bool] = None,
     ) -> Tuple[str, Any, Sequence[int]]:
         nonlocal last_good_sha, approval_decision, approval_diagnostics
         nonlocal impacted_module_owners, chief_owner
@@ -227,6 +229,7 @@ def run_decoupled_promotion_with_owner_gate(
         exact_integrated = [p for p in exact_candidates if p.number in integrated_nums]
         exact_surviving = [p for p in exact_candidates if p.number not in integrated_nums]
         effective_staging_branch = split_staging_branch or staging_branch
+        effective_partial_batch = outer_partial_batch if partial_batch is None else bool(partial_batch)
         (
             approved_sha, gate_accepted, approval_decision, approval_diagnostics,
             impacted_module_owners, chief_owner,
@@ -237,7 +240,7 @@ def run_decoupled_promotion_with_owner_gate(
             approval_issue=approval_issue, session_db=session_db,
             push_staging_fn=push_staging_fn, wait_for_checks_fn=wait_for_checks_fn,
             ejected=ejected, verify_owner_session_fn=verify_owner_session_fn,
-            preserve_target_sha=True, partial_batch=partial_batch,
+            preserve_target_sha=True, partial_batch=effective_partial_batch,
         )
         last_good_sha = approved_sha
         return approved_sha, approval_decision, gate_accepted

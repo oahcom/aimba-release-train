@@ -24,6 +24,7 @@ if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
 from release_train_integration import replay_verified_commits
+from release_train_integration_evidence import _patch_id
 
 _HEX40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 _PR_TOKEN_RE = re.compile(r"^(?:PR#?|#)?([1-9]\d*)$")
@@ -222,19 +223,38 @@ def isolate_and_replay_remaining_prs(
             raise RuntimeError(
                 f"Fail-Closed: cannot reset local isolation staging {temp_branch}: {checkout.stderr.strip()}"
             )
+        skip_pids = set(promoted_patch_ids or ())
         current_sha = clean_base
+        replayed_candidates: List[Any] = []
         for cand in surviving:
             commits, resolve_err = resolve_candidate_commits(
                 repo_dir, cand, clean_base, exclude_refs=exclude_refs
             )
-            if resolve_err or not commits:
-                err_reason = resolve_err or "no_replayable_commits"
+            if resolve_err:
                 raise ReplayConflictError(
                     f"Fail-Closed: surviving PR #{cand.pr_number} cannot be resolved after isolating "
                     + ", ".join(f"#{n}" for n in sorted(rejected_set))
-                    + f": {err_reason}",
+                    + f": {resolve_err}",
                     rejected_prs=sorted(rejected_set),
-                    conflict_chain=[{"pr_number": cand.pr_number, "sha": cand.sha, "reason": err_reason}],
+                    conflict_chain=[{"pr_number": cand.pr_number, "sha": cand.sha, "reason": resolve_err}],
+                )
+            if getattr(cand, "is_open_pr", False) and skip_pids:
+                filtered_commits: List[str] = []
+                for csha in commits:
+                    pid = _patch_id(csha, repo_dir)
+                    if pid is None or pid in skip_pids:
+                        continue
+                    filtered_commits.append(csha)
+                commits = filtered_commits
+            if not commits:
+                if getattr(cand, "is_open_pr", False):
+                    continue
+                raise ReplayConflictError(
+                    f"Fail-Closed: surviving PR #{cand.pr_number} cannot be resolved after isolating "
+                    + ", ".join(f"#{n}" for n in sorted(rejected_set))
+                    + ": no_replayable_commits",
+                    rejected_prs=sorted(rejected_set),
+                    conflict_chain=[{"pr_number": cand.pr_number, "sha": cand.sha, "reason": "no_replayable_commits"}],
                 )
             payload = [
                 {"commit": {"sha": csha}, "pr_number": int(cand.pr_number)}
@@ -269,7 +289,8 @@ def isolate_and_replay_remaining_prs(
                     f"Fail-Closed: cannot read HEAD after replaying PR #{cand.pr_number}: {head_proc.stderr.strip()}"
                 )
             current_sha = _require_hex40(head_proc.stdout, f"isolated replay head for PR #{cand.pr_number}")
-        return current_sha, surviving
+            replayed_candidates.append(cand)
+        return current_sha, replayed_candidates
     finally:
         restore = _run_git(repo_dir, ["checkout", original_ref] if original_ref else ["checkout", "--detach", original_sha])
         if restore.returncode != 0:

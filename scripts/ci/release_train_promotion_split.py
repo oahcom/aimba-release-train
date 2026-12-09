@@ -245,11 +245,14 @@ def _invoke_owner_approval_callback(
     target_sha: str,
     accepted_prs: Sequence[int],
     staging_branch: str,
+    *,
+    partial_batch: bool = False,
 ) -> Tuple[str, Any, Sequence[int]]:
-    """Call owner_approval_callback with staging_branch when accepted, preserving 2-arg compat."""
+    """Call owner_approval_callback with staging_branch/partial_batch when accepted, preserving 2/3-arg compat."""
     side_effect = getattr(callback, "side_effect", None)
     sig_target = side_effect if callable(side_effect) else callback
     accepts_staging = False
+    accepts_partial_batch = False
     try:
         params = list(inspect.signature(sig_target).parameters.values())
         positional = [
@@ -257,12 +260,20 @@ def _invoke_owner_approval_callback(
             if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
         ]
         has_varargs = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params)
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
         accepts_staging = has_varargs or len(positional) >= 3
+        accepts_partial_batch = has_varkw or any(
+            p.name == "partial_batch"
+            and p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+            for p in params
+        )
     except (TypeError, ValueError):
         accepts_staging = False
+        accepts_partial_batch = False
+    kwargs: Dict[str, Any] = {"partial_batch": partial_batch} if accepts_partial_batch else {}
     if accepts_staging:
-        return callback(target_sha, accepted_prs, staging_branch)
-    return callback(target_sha, accepted_prs)
+        return callback(target_sha, accepted_prs, staging_branch, **kwargs)
+    return callback(target_sha, accepted_prs, **kwargs)
 
 
 def verify_candidate_evidence(
@@ -611,12 +622,19 @@ def promote_decoupled_batch(
     max_rounds = max(1, int(max_owner_reject_rounds))
     owner_rejection_metadata: Dict[int, Dict[str, str]] = {}
     owner_isolated_any = False
+    integrated_pr_numbers = {c.pr_number for c in candidates if not c.is_open_pr}
+    isolated_integrated = any(f.pr_number in integrated_pr_numbers for f in all_ejected)
 
     for review_round in range(1, max_rounds + 1):
         if sync_staging_ref is not None:
             sync_staging_ref(target_sha)
+        effective_partial_batch = bool(partial_batch) or isolated_integrated or owner_isolated_any
         approved_sha, approval_decision, approved_prs = _invoke_owner_approval_callback(
-            owner_approval_callback, target_sha, accepted_prs, staging_branch
+            owner_approval_callback,
+            target_sha,
+            accepted_prs,
+            staging_branch,
+            partial_batch=effective_partial_batch,
         )
         if approved_sha != target_sha:
             raise RuntimeError(
@@ -749,8 +767,6 @@ def promote_decoupled_batch(
         ejected=[{"number": f.pr_number, "reason": f"{f.stage}: {f.reason}"} for f in all_ejected],
         skipped=[(c.pr_number, "already_promoted_patch_id") for c in skipped_idempotent],
     )
-    integrated_pr_numbers = {c.pr_number for c in candidates if not c.is_open_pr}
-    isolated_integrated = any(f.pr_number in integrated_pr_numbers for f in all_ejected)
     phase2_tx: Dict[str, Any] = {
         "repo": repo,
         "today_branch": today_branch,

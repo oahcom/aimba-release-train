@@ -18,14 +18,16 @@ if str(_CI_DIR) not in sys.path:
     sys.path.insert(0, str(_CI_DIR))
 
 import release_approval as ra
+from release_train_integration_evidence import _patch_id
 from release_train_owner_rejection import (
     ReplayConflictError,
+    isolate_and_replay_remaining_prs,
     format_integrated_pr_rejection_comment,
     notify_rejected_integrated_prs,
     parse_rejection_scope,
 )
 from release_train_promotion_entry import run_decoupled_promotion_with_owner_gate
-from release_train_promotion_split import PromotionCandidate, promote_decoupled_batch
+from release_train_promotion_split import PromotionCandidate, _resolve_candidate_commit_shas, promote_decoupled_batch
 from release_train_selection import CandidatePR
 
 
@@ -496,6 +498,232 @@ class OwnerRejectionIsolationTests(unittest.TestCase):
         )
         self.assertIn("PR #502", comment_preview)
         self.assertIn("`s2`", comment_preview)
+
+
+    def test_6_partial_batch_propagates_true_to_round2_after_owner_reject_isolation(self) -> None:
+        bare, work, main_sha = _init_real_git_fixture(self.root, self.today_branch)
+        sel_prs: List[CandidatePR] = []
+        sha_map: Dict[int, str] = {}
+        for pr_num in (601, 602, 603):
+            sha, _, sel = _make_integrated_pr(
+                work,
+                today_branch=self.today_branch,
+                pr_number=pr_num,
+                filename=f"p6_{pr_num}.txt",
+                content=f"feature {pr_num}\n",
+            )
+            sel_prs.append(sel)
+            sha_map[pr_num] = sha
+
+        today_sha_before = _git(bare, "rev-parse", f"refs/heads/{self.today_branch}")
+        gh = _LocalRemoteGH()
+        partial_batch_seen: List[Any] = []
+
+        def gate_fn(
+            _gh: Any, _repo: str, _repo_dir: str, _main: str, _ibase: str,
+            target_sha: str, _today: str, _staging: str,
+            exact_integrated: List[CandidatePR], exact_surviving: List[CandidatePR],
+            _req: Sequence[str], **kwargs: Any,
+        ) -> Tuple[Any, ...]:
+            partial_batch_seen.append(kwargs.get("partial_batch"))
+            reviewed_nums = [p.number for p in [*exact_integrated, *exact_surviving]]
+            if len(partial_batch_seen) == 1:
+                decision = ra.ApprovalGateDecision(
+                    approved=False,
+                    reason="Release rejected by owner(s): C",
+                    rejected_owners=("C",),
+                    rejected_prs=(602,),
+                    approvals=(
+                        ra.OwnerApproval(
+                            owner="C",
+                            release_sha=target_sha,
+                            session_id="sess-p6-r1",
+                            verdict="REJECT",
+                            rejected_prs=(602,),
+                            summary="Isolate PR #602",
+                        ),
+                    ),
+                )
+                return target_sha, reviewed_nums, decision, [], ["C"], "A"
+            decision = ra.ApprovalGateDecision(
+                approved=True,
+                reason="Approved isolated batch",
+                approvals=(
+                    ra.OwnerApproval(
+                        owner="A",
+                        release_sha=target_sha,
+                        session_id="sess-p6-r2",
+                        verdict="APPROVE",
+                        rejected_prs=(),
+                        summary="Verified isolated replay with partial_batch=True",
+                    ),
+                ),
+            )
+            return target_sha, reviewed_nums, decision, [], ["C"], "A"
+
+        def fake_phase2(_gh: Any, _repo_dir: str, tx: Dict[str, Any], *_args: Any, **_kwargs: Any) -> str:
+            _git(work, "push", "origin", f"{tx['target_sha']}:refs/heads/main")
+            return f"{tx['tag_base']}-1"
+
+        _final_sha, accepted, _dec, _diags, _owners, _chief, _tag, promoted = run_decoupled_promotion_with_owner_gate(
+            gh,
+            repo="oahcom/aimba-release-train",
+            repo_dir=str(work),
+            lock_path=self.lock_path,
+            today_branch=self.today_branch,
+            staging_branch="release-staging/base",
+            tag_base="v2026.12.09",
+            main_sha=main_sha,
+            last_good_sha=today_sha_before,
+            integrated_prs=sel_prs,
+            surviving_prs=[],
+            active_required=("pytest",),
+            timeout_per_pr=60,
+            batch_size=3,
+            target_now=self.now,
+            chatgpt_eval_cmd=None,
+            approval_issue=None,
+            session_db=None,
+            ejected=[],
+            push_staging_fn=lambda: None,
+            wait_for_checks_fn=lambda *_a, **_kw: (True, []),
+            verify_review_evidence_fn=lambda *_a, **_kw: (True, "OK"),
+            session_verifier=None,
+            verify_owner_session_fn=lambda *_a, **_kw: (True, "OK"),
+            run_owner_approval_gate_fn=gate_fn,
+            on_promotion_started=lambda: None,
+            write_tx_checkpoint_fn=lambda *_a, **_kw: None,
+            clear_tx_checkpoint_fn=lambda *_a, **_kw: None,
+            run_phase2_promotion_fn=fake_phase2,
+            partial_batch=False,
+            integrated_commit_shas=sha_map,
+        )
+        self.assertTrue(promoted)
+        self.assertEqual(accepted, [601, 603])
+        self.assertEqual(partial_batch_seen, [False, True])
+
+    def test_7_open_pr_with_promoted_patch_id_filtered_during_isolation_replay(self) -> None:
+        bare, work, main_sha = _init_real_git_fixture(self.root, self.today_branch)
+        # Land a cherry-pickable commit on main first so its patch-id is in promoted_patch_ids
+        _git(work, "checkout", "main")
+        (work / "already_in_main.txt").write_text("already landed\n", encoding="utf-8")
+        _git(work, "add", "already_in_main.txt")
+        _git(work, "commit", "-m", "feat: already in main")
+        main_sha = _git(work, "rev-parse", "HEAD")
+        _git(work, "push", "origin", "main")
+
+        # Integrated PR #701 (will be rejected by Owner)
+        _git(work, "checkout", "-B", self.today_branch, main_sha)
+        (work / "bad_701.txt").write_text("bad 701\n", encoding="utf-8")
+        _git(work, "add", "bad_701.txt")
+        _git(work, "commit", "-m", "feat: integrated PR #701")
+        sha_701 = _git(work, "rev-parse", "HEAD")
+        _git(work, "push", "-f", "origin", self.today_branch)
+        _git(work, "push", "origin", f"{sha_701}:refs/pull/701/head")
+        c701 = PromotionCandidate(
+            sha=sha_701, pr_number=701, head_sha=sha_701,
+            comments=(), subject="feat: integrated PR #701", is_open_pr=False,
+        )
+
+        # Open PR #702 forked BEFORE main_sha, containing the same patch as already_in_main.txt + a new commit
+        base_before_main = _git(work, "rev-parse", f"{main_sha}~1")
+        _git(work, "checkout", "-B", "pr-702-branch", base_before_main)
+        (work / "already_in_main.txt").write_text("already landed\n", encoding="utf-8")
+        _git(work, "add", "already_in_main.txt")
+        _git(work, "commit", "-m", "feat: duplicate patch already in main")
+        (work / "new_702.txt").write_text("new 702\n", encoding="utf-8")
+        _git(work, "add", "new_702.txt")
+        _git(work, "commit", "-m", "feat: new work in 702")
+        sha_702 = _git(work, "rev-parse", "HEAD")
+        _git(work, "push", "origin", f"{sha_702}:refs/pull/702/head")
+        c702 = PromotionCandidate(
+            sha=sha_702, pr_number=702, head_sha=sha_702,
+            comments=(), subject="feat: open PR #702", is_open_pr=True,
+        )
+
+        # Open PR #703 forked BEFORE main_sha, containing ONLY the duplicate patch already in main
+        _git(work, "checkout", "-B", "pr-703-branch", base_before_main)
+        (work / "already_in_main.txt").write_text("already landed\n", encoding="utf-8")
+        _git(work, "add", "already_in_main.txt")
+        _git(work, "commit", "-m", "feat: only duplicate patch in 703")
+        sha_703 = _git(work, "rev-parse", "HEAD")
+        _git(work, "push", "origin", f"{sha_703}:refs/pull/703/head")
+        c703 = PromotionCandidate(
+            sha=sha_703, pr_number=703, head_sha=sha_703,
+            comments=(), subject="feat: open PR #703", is_open_pr=True,
+        )
+
+        gh = _LocalRemoteGH()
+        rounds: List[List[int]] = []
+
+        def owner_cb(target_sha: str, prepared_prs: Sequence[int], _staging: str) -> Tuple[str, Any, Sequence[int]]:
+            rounds.append(list(prepared_prs))
+            if len(rounds) == 1:
+                decision = ra.ApprovalGateDecision(
+                    approved=False,
+                    reason="Release rejected by owner(s): B",
+                    rejected_owners=("B",),
+                    rejected_prs=(701,),
+                    approvals=(
+                        ra.OwnerApproval(
+                            owner="B", release_sha=target_sha, session_id="s-701",
+                            verdict="REJECT", rejected_prs=(701,), summary="Reject 701",
+                        ),
+                    ),
+                )
+                return target_sha, decision, prepared_prs
+            decision = ra.ApprovalGateDecision(
+                approved=True,
+                reason="Approved",
+                approvals=(
+                    ra.OwnerApproval(
+                        owner="A", release_sha=target_sha, session_id="s-702",
+                        verdict="APPROVE", rejected_prs=(), summary="Verified PR #702 without duplicate patch",
+                    ),
+                ),
+            )
+            return target_sha, decision, prepared_prs
+
+        def fake_phase2(_gh: Any, _repo_dir: str, tx: Dict[str, Any], *_args: Any, **_kwargs: Any) -> str:
+            _git(work, "push", "origin", f"{tx['target_sha']}:refs/heads/main")
+            return f"{tx['tag_base']}-1"
+
+        res = promote_decoupled_batch(
+            gh,
+            repo="oahcom/aimba-release-train",
+            repo_dir=str(work),
+            today_branch=self.today_branch,
+            tag_base="v2026.12.09",
+            candidates=[c701, c702, c703],
+            lock_path=self.lock_path,
+            required_checks=("pytest",),
+            review_verifier=lambda *_a, **_kw: (True, "OK"),
+            verify_candidate_ci=lambda *_a, **_kw: (True, []),
+            expected_main_sha=main_sha,
+            now=self.now,
+            write_tx_checkpoint=lambda *_a, **_kw: None,
+            clear_tx_checkpoint=lambda *_a, **_kw: None,
+            run_phase2_promotion_fn=fake_phase2,
+            owner_approval_callback=owner_cb,
+        )
+        self.assertTrue(res.promoted)
+        self.assertEqual(res.accepted_prs, (702,))
+        self.assertEqual(rounds, [[701, 702], [702]])
+
+        # Also directly exercise isolate_and_replay_remaining_prs() with promoted_patch_ids
+        dup_pid = _patch_id(main_sha, str(work))
+        self.assertIsNotNone(dup_pid)
+        replayed_sha, replayed_cands = isolate_and_replay_remaining_prs(
+            [c701, c702, c703],
+            rejected_prs=[701],
+            base_sha=main_sha,
+            staging_branch="release-staging/direct-pid-test",
+            repo_dir=str(work),
+            resolve_candidate_commits=_resolve_candidate_commit_shas,
+            promoted_patch_ids={dup_pid},
+        )
+        self.assertNotEqual(replayed_sha, main_sha)
+        self.assertEqual([c.pr_number for c in replayed_cands], [702])
 
 
 if __name__ == "__main__":
