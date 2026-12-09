@@ -101,6 +101,11 @@ class TestGitPushTransientRetry(unittest.TestCase):
             "remote: Permission to oahcom/repo.git denied; HTTP 403",
             "gh: HTTP 422 Unprocessable Entity: branch is protected",
             "fatal: unable to access '...': x509: certificate signed by unknown authority",
+            "! [rejected] feat/timeout-fix -> feat/timeout-fix (non-fast-forward)",
+            "! [rejected] release-staging/eof -> release-staging/eof (stale info)",
+            "remote: Permission to oahcom/aimba-release-train.git denied (timeout hook)",
+            "error: The requested URL returned error: 403 (timed out)",
+            "remote: error: GH006: Protected branch update failed due to timeout check",
         ]
         for msg in deterministic_errors:
             with self.subTest(err=msg):
@@ -191,13 +196,13 @@ class TestOwnerGateRetryAndParallelDispatch(unittest.TestCase):
             db.write_bytes(b"")
             attempts = {"B": 0, "A": 0}
 
-            def fake_dispatch(argv, prompt, require_session_id=True):
+            def fake_dispatch(argv, prompt, require_session_id=True, **_kw):
                 oid = prompt.removeprefix("PROMPT_FOR_")
                 attempts[oid] += 1
                 if oid == "B" and attempts["B"] == 1:
                     raise subprocess.TimeoutExpired(cmd=list(argv), timeout=1800)
                 if oid == "B" and attempts["B"] == 2:
-                    raise RuntimeError("Dispatcher 429 transient failure")
+                    raise RuntimeError("Dispatcher HTTP 429 transient failure")
                 sid = f"sid-{oid}-{attempts[oid]}"
                 return _approval_reply(oid, self.target_sha, sid, "APPROVE"), sid
 
@@ -215,7 +220,7 @@ class TestOwnerGateRetryAndParallelDispatch(unittest.TestCase):
             db.write_bytes(b"")
             calls: list[tuple[list[str], str]] = []
 
-            def fake_dispatch(argv, prompt, require_session_id=True):
+            def fake_dispatch(argv, prompt, require_session_id=True, **_kw):
                 oid = prompt.removeprefix("PROMPT_FOR_")
                 calls.append((list(argv), oid))
                 sid = f"sid-reject-{oid}"
@@ -237,18 +242,18 @@ class TestOwnerGateRetryAndParallelDispatch(unittest.TestCase):
             db.write_bytes(b"")
             seen_cmds: list[str] = []
 
-            def fail_primary_succeed_fallback(argv, prompt, require_session_id=True):
+            def fail_primary_succeed_fallback(argv, prompt, require_session_id=True, **_kw):
                 oid = prompt.removeprefix("PROMPT_FOR_")
                 seen_cmds.append(argv[0])
                 if argv[0] == "primary-dispatcher":
-                    raise RuntimeError("primary 429 starved")
+                    raise RuntimeError("primary HTTP 429 starved")
                 sid = f"sid-gemini-{oid}"
                 return _approval_reply(oid, self.target_sha, sid, "APPROVE"), sid
 
             with mock.patch.dict(os.environ, {}, clear=False):
                 os.environ.pop("AIMBA_OWNER_FALLBACK_DISPATCHER_CMD", None)
                 with mock.patch.object(ra, "dispatch_chatgpt_owner_eval_with_session", side_effect=fail_primary_succeed_fallback):
-                    with self.assertRaisesRegex(RuntimeError, "primary 429 starved"):
+                    with self.assertRaisesRegex(RuntimeError, "primary HTTP 429 starved"):
                         self._run_gate(td, db, owners=["B"])
             self.assertEqual(seen_cmds, ["primary-dispatcher"] * 3)
 
@@ -271,7 +276,7 @@ class TestOwnerGateRetryAndParallelDispatch(unittest.TestCase):
             order_lock = threading.Lock()
             seen_prior_owners: list[str] = []
 
-            def fake_dispatch(argv, prompt, require_session_id=True):
+            def fake_dispatch(argv, prompt, require_session_id=True, **_kw):
                 oid = prompt.removeprefix("PROMPT_FOR_")
                 if oid in ("B", "C", "D"):
                     barrier.wait()
@@ -334,7 +339,7 @@ class TestOwnerGateRetryAndParallelDispatch(unittest.TestCase):
                     return reused_b
                 return None
 
-            def fake_dispatch(argv, prompt, require_session_id=True):
+            def fake_dispatch(argv, prompt, require_session_id=True, **_kw):
                 oid = prompt.removeprefix("PROMPT_FOR_")
                 dispatched.append(oid)
                 if oid == "C":
@@ -369,13 +374,20 @@ class TestOwnerGateRetryAndParallelDispatch(unittest.TestCase):
             "Dispatcher exited with status 1: HTTP 403 Forbidden",
             "Dispatcher exited with status 1: x509: certificate signed by unknown authority",
             "Dispatcher exited with status 1: authentication failed after timeout",
+            "Dispatcher exited with status 1: failed on PR #429",
+            "Dispatcher exited with status 1: failed on line 429",
+            "TypeError: unexpected keyword 'timeout'",
+            "KeyError: 'timeout'",
+            "AttributeError: 'NoneType' object has no attribute 'timeout'",
+            "NameError: name 'timeout' is not defined",
+            "ModuleNotFoundError: No module named 'timeout_helper'",
         ]
         for msg in non_transient_errors:
             with self.subTest(err=msg):
                 seen_cmds: list[str] = []
                 sleeps: list[float] = []
 
-                def fake_dispatch(argv, prompt, require_session_id=True):
+                def fake_dispatch(argv, prompt, require_session_id=True, **_kw):
                     seen_cmds.append(argv[0])
                     raise RuntimeError(msg)
 
@@ -419,6 +431,90 @@ class TestOwnerGateRetryAndParallelDispatch(unittest.TestCase):
                 self.assertEqual((out, sid), ("OK", "sid-ok"))
                 self.assertEqual(dispatch_mock.call_count, 2)
                 self.assertEqual(sleeps, [1.0])
+
+    def test_outcome_unknown_retry_budget_is_bounded_without_nested_amplification(self) -> None:
+        # End-to-end: do NOT mock dispatch_chatgpt_owner_eval_with_session; only mock subprocess.run.
+        called_cmds: list[list[str]] = []
+
+        def fake_subprocess_run(cmd, **_kw):
+            called_cmds.append(list(cmd))
+            raise subprocess.CalledProcessError(
+                returncode=1,
+                cmd=cmd,
+                output="",
+                stderr="OUTCOME_UNKNOWN: poll interrupted before terminal state",
+            )
+
+        sleeps: list[float] = []
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("AIMBA_OWNER_FALLBACK_DISPATCHER_CMD", None)
+            with mock.patch.object(ra.subprocess, "run", side_effect=fake_subprocess_run):
+                with self.assertRaisesRegex(RuntimeError, "OUTCOME_UNKNOWN"):
+                    ra.dispatch_owner_eval_with_retry(
+                        ["primary-dispatcher", "--mode", "review"],
+                        "PROMPT",
+                        max_attempts=3,
+                        retry_delay_seconds=1.0,
+                        sleep_fn=sleeps.append,
+                    )
+        # Must be strictly 3 subprocess invocations (not 3x3=9).
+        self.assertEqual(len(called_cmds), 3)
+        self.assertEqual(sleeps, [1.0, 2.0])
+
+        # With fallback configured, total subprocess invocations must be 3 primary + 1 fallback = 4 (not 12).
+        called_cmds.clear()
+        sleeps.clear()
+        with mock.patch.object(ra.subprocess, "run", side_effect=fake_subprocess_run):
+            with self.assertRaisesRegex(RuntimeError, "OUTCOME_UNKNOWN"):
+                ra.dispatch_owner_eval_with_retry(
+                    ["primary-dispatcher", "--mode", "review"],
+                    "PROMPT",
+                    max_attempts=3,
+                    fallback_eval_cmd="fallback-dispatcher --fast",
+                    retry_delay_seconds=1.0,
+                    sleep_fn=sleeps.append,
+                )
+        self.assertEqual([c[0] for c in called_cmds], ["primary-dispatcher"] * 3 + ["fallback-dispatcher"])
+
+    def test_parallel_stage1_cancels_queued_owners_on_first_fatal_error(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "sessions.db"
+            db.write_bytes(b"")
+            started: list[str] = []
+            started_lock = threading.Lock()
+            c_started = threading.Event()
+            b_failed = threading.Event()
+
+            def fake_dispatch(argv, prompt, require_session_id=True, **_kw):
+                oid = prompt.removeprefix("PROMPT_FOR_")
+                with started_lock:
+                    started.append(oid)
+                if oid == "C":
+                    c_started.set()
+                    # Hold worker slot 2 briefly so B fails and cancels queued D/E before slot 2 frees up.
+                    b_failed.wait(timeout=3.0)
+                    time.sleep(0.08)
+                    sid = "sid-C"
+                    return _approval_reply("C", self.target_sha, sid, "APPROVE"), sid
+                if oid == "B":
+                    c_started.wait(timeout=3.0)
+                    b_failed.set()
+                    raise RuntimeError("Dispatcher exited with status 1: HTTP 401 Unauthorized")
+                sid = f"sid-{oid}"
+                return _approval_reply(oid, self.target_sha, sid, "APPROVE"), sid
+
+            owners_cfg = {"chief": "A", "owners": {"A": {}, "B": {}, "C": {}, "D": {}, "E": {}}}
+            self.owners_cfg = owners_cfg
+            with mock.patch.object(ra, "dispatch_chatgpt_owner_eval_with_session", side_effect=fake_dispatch):
+                with self.assertRaisesRegex(RuntimeError, "HTTP 401 Unauthorized"):
+                    self._run_gate(td, db, owners=["B", "C", "D", "E"], max_workers=2)
+
+            # B and C started in the 2 worker slots; queued D/E must be cancelled (at least E never started),
+            # and Chief A must never be dispatched.
+            self.assertIn("B", started)
+            self.assertIn("C", started)
+            self.assertNotIn("A", started)
+            self.assertNotIn("E", started)
 
 
 if __name__ == "__main__":

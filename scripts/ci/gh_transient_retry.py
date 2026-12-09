@@ -81,7 +81,8 @@ _NON_TRANSIENT_CERT_ERROR = re.compile(
 )
 
 _NON_TRANSIENT_AUTH_OR_VALIDATION = re.compile(
-    r"\b(?:http\s*(?:400|401|404|422)|401\s+unauthorized|422\s+unprocessable)\b",
+    r"\b(?:http\s*(?:400|401|404|422)|401\s+unauthorized|422\s+unprocessable"
+    r"|returned\s+error:\s*403|permission\s+to|non-fast-forward|stale\s+info|protected\s+branch)\b",
     re.IGNORECASE,
 )
 

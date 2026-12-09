@@ -18,6 +18,7 @@ Enforces Fail-Closed release promotion:
 from __future__ import annotations
 
 import json
+import inspect
 import os
 import re
 import shlex
@@ -878,12 +879,13 @@ _OWNER_NON_TRANSIENT_ERROR_RE = re.compile(
     r"|operation\s+not\s+permitted|invalid_token|http\s*(?:400|401|403|404|422)"
     r"|401\s+unauthorized|403\s+forbidden|422\s+unprocessable"
     r"|x509|certificate|verification\s+failed|verify\s+failed|untrusted|self[- ]signed|unknown\s+authority"
-    r"|syntaxerror|syntax\s+error|invalid\s+syntax|importerror|filenotfounderror|valueerror|assertionerror)\b)",
+    r"|syntaxerror|syntax\s+error|invalid\s+syntax|importerror|modulenotfounderror"
+    r"|filenotfounderror|valueerror|typeerror|keyerror|attributeerror|nameerror|assertionerror)\b)",
     re.IGNORECASE,
 )
 _OWNER_TRANSIENT_ERROR_RE = re.compile(
     r"(?:\b(?:http\s*5\d{2}|50[0234]\s+(?:internal\s+server\s+error|bad\s+gateway|service\s+unavailable|gateway\s+timeout)"
-    r"|(?:http\s*)?429|too\s+many\s+requests|rate[ -]?limit(?:ed|ing|\s+exceeded)?"
+    r"|http\s*429|429\s+too\s+many\s+requests|status(?:_code)?\s*[:=]?\s*429|too\s+many\s+requests|rate[ -]?limit(?:ed|ing|\s+exceeded)?"
     r"|timed?\s*out|timeout|deadline\s+exceeded|outcome_unknown"
     r"|connection\s+(?:reset|refused|aborted|closed)|broken\s+pipe|network\s+(?:is\s+)?unreachable"
     r"|could\s+not\s+resolve\s+host|temporary\s+failure\s+in\s+name\s+resolution|remote\s+end\s+hung\s+up"
@@ -903,6 +905,23 @@ def _is_retryable_owner_eval_error(exc: BaseException) -> bool:
     return not _OWNER_NON_TRANSIENT_ERROR_RE.search(msg) and _OWNER_TRANSIENT_ERROR_RE.search(msg) is not None
 
 
+def _call_owner_eval_single_attempt(eval_argv: Sequence[str], prompt: str) -> tuple[str, str]:
+    """Invoke dispatch_chatgpt_owner_eval_with_session with inner OUTCOME_UNKNOWN retries disabled."""
+    fn = dispatch_chatgpt_owner_eval_with_session
+    target = getattr(fn, "side_effect", None)
+    sig_target = target if callable(target) else fn
+    try:
+        params = inspect.signature(sig_target).parameters
+        accepts_kw = "max_outcome_unknown_retries" in params or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+    except (TypeError, ValueError):
+        accepts_kw = True
+    if accepts_kw:
+        return fn(eval_argv, prompt, require_session_id=True, max_outcome_unknown_retries=0)
+    return fn(eval_argv, prompt, require_session_id=True)
+
+
 def dispatch_owner_eval_with_retry(
     eval_argv: Sequence[str],
     prompt: str,
@@ -917,7 +936,7 @@ def dispatch_owner_eval_with_retry(
     last_exc: BaseException | None = None
     for attempt in range(1, attempts + 1):
         try:
-            return dispatch_chatgpt_owner_eval_with_session(eval_argv, prompt, require_session_id=True)
+            return _call_owner_eval_single_attempt(eval_argv, prompt)
         except (RuntimeError, subprocess.TimeoutExpired, TimeoutError) as exc:
             if not _is_retryable_owner_eval_error(exc):
                 raise
@@ -930,6 +949,6 @@ def dispatch_owner_eval_with_retry(
         else os.environ.get("AIMBA_OWNER_FALLBACK_DISPATCHER_CMD", "")
     ).strip()
     if fb_raw:
-        return dispatch_chatgpt_owner_eval_with_session(shlex.split(fb_raw), prompt, require_session_id=True)
+        return _call_owner_eval_single_attempt(shlex.split(fb_raw), prompt)
     assert last_exc is not None
     raise last_exc

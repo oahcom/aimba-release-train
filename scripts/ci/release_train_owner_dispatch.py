@@ -4,7 +4,7 @@ from __future__ import annotations
 import hashlib
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -198,15 +198,29 @@ def dispatch_stage1_module_owners(
 
     if len(pending) > 1 and owner_max_workers > 1:
         workers = min(owner_max_workers, len(pending))
-        first_err: Optional[BaseException] = None
+        first_err: Optional[Exception] = None
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            futs = [(oid, pool.submit(_run_one, oid, prompt, p_sha)) for oid, prompt, p_sha in pending]
-            for oid, fut in futs:
-                try:
-                    results[oid] = fut.result()
-                except BaseException as exc:
-                    if first_err is None:
-                        first_err = exc
+            fut_to_oid = {
+                pool.submit(_run_one, oid, prompt, p_sha): oid
+                for oid, prompt, p_sha in pending
+            }
+            try:
+                for fut in as_completed(fut_to_oid):
+                    oid = fut_to_oid[fut]
+                    if fut.cancelled():
+                        continue
+                    try:
+                        results[oid] = fut.result()
+                    except Exception as exc:
+                        if first_err is None:
+                            first_err = exc
+                            for other in fut_to_oid:
+                                if other is not fut:
+                                    other.cancel()
+            except BaseException:
+                for other in fut_to_oid:
+                    other.cancel()
+                raise
         if first_err is not None:
             raise first_err
     else:
