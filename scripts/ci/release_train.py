@@ -434,7 +434,7 @@ def run_release_train(
                         chatgpt_eval_cmd=chatgpt_eval_cmd, approval_issue=approval_issue,
                         session_db=session_db, push_staging_fn=_push_staging_branch,
                         wait_for_checks_fn=wait_for_required_checks, ejected=ejected,
-                        verify_owner_session_fn=verify_owner_session_in_sqlite,
+                        verify_owner_session_fn=verify_owner_session_in_sqlite, partial_batch=partial_batch,
                     )
                     # Phase 2 legacy/diagnostic opt-out path remains approval-gated.
                     if approval_decision is not None and approval_decision.approved and last_good_sha != main_sha:

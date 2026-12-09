@@ -326,6 +326,8 @@ def build_owner_review_prompt(
     impacted_owners: Sequence[str] | None = None,
     owner_statuses: Mapping[str, str] | None = None,
     baseline_only: bool = False,
+    partial_batch: bool = False,
+    source_release_branch: str | None = None,
 ) -> str:
     """Build a self-contained cold-start ChatGPT prompt prepending Global Contract v2 and the owner baseline prompt.
 
@@ -333,6 +335,8 @@ def build_owner_review_prompt(
     `expected_prompt_sha256` remains order-independent across Stage 1 owners and Anti-Bias
     independent review isolation is preserved.
     """
+    if partial_batch and not (source_release_branch and source_release_branch.strip()):
+        raise ValueError("source_release_branch is required when partial_batch=True")
     spec = config["owners"][owner_id]
     explicit_global_path = config.get("global_contract_path")
     if explicit_global_path is not None:
@@ -386,7 +390,7 @@ def build_owner_review_prompt(
         files_preview += f"\n- ... ({len(changed_files) - 80} more files)"
 
     baseline_only_block = ""
-    if baseline_only:
+    if baseline_only and not partial_batch:
         baseline_only_block = (
             "## Baseline-Only Review Mode (0 New Candidate PRs)\n"
             "- All newly queued candidate PRs have been ejected; `release_sha` equals the already-integrated baseline only.\n"
@@ -394,6 +398,18 @@ def build_owner_review_prompt(
             "- If the already-integrated baseline has no real defect or material unverified risk, output `verdict: APPROVE` with `rejected_prs: none`.\n"
             "- If an already-integrated baseline PR has a real defect, output `verdict: REJECT` and cite the exact offending positive PR number(s) from `Included PRs` in `rejected_prs` (which intentionally hard-stops promotion without rewriting the integration branch).\n"
             "- NEVER output `verdict: REJECT` with `rejected_prs: none` or `[]`; that is an invalid Fail-Closed contract violation.\n\n"
+        )
+
+    partial_batch_block = ""
+    if partial_batch:
+        src_branch = sanitize_path_for_prompt(str(source_release_branch).strip())
+        partial_batch_block = (
+            "## Prefix Small-Batch Incremental Promotion Mode\n"
+            f"- This run is an authorized prefix small-batch incremental promotion (`--max-commits` / `AIMBA_MAX_COMMITS_PER_BATCH`): `{release_branch}` (`{release_sha}`) is intentionally a strict prefix slice of `{src_branch}`.\n"
+            f"- Review scope is strictly `main..{release_sha}` and the `Included PRs` listed above (`release_sha` is the frozen batch HEAD; `{release_branch}` is the staging branch; `{src_branch}` is the full source integration branch).\n"
+            f"- Do NOT `REJECT` solely because `{src_branch}` contains additional subsequent commits not yet included in this batch or because `{release_branch}` lags the tip of `{src_branch}`.\n"
+            f"- All technical, architectural, security, CI, invariant, and evidence gates on `main..{release_sha}` remain strictly enforced without relaxation.\n"
+            "- If any included PR in this batch has a real defect or material unverified risk, output `verdict: REJECT` and cite the exact offending positive PR number(s) from `Included PRs` in `rejected_prs` (preserving hard-stop); NEVER output `verdict: REJECT` with `rejected_prs: none` or `[]`.\n\n"
         )
 
     return (
@@ -428,6 +444,7 @@ def build_owner_review_prompt(
         f"## Trusted Session ID Handling\n"
         f"If your own `so-mcp` session UUID is not directly visible in-context, write `session_id: NOT_AVAILABLE`. Never fabricate a session UUID; the trusted dispatcher binds your verified `session_id` automatically.\n\n"
         f"{baseline_only_block}"
+        f"{partial_batch_block}"
         f"## Mandatory Output Contract\n"
         f"Evaluate cross-PR semantic conflicts, domain/architecture invariants, "
         f"test blind spots, reversibility, and scope fidelity within your authority. "

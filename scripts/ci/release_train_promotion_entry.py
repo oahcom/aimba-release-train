@@ -236,7 +236,7 @@ def run_decoupled_promotion_with_owner_gate(
             approval_issue=approval_issue, session_db=session_db,
             push_staging_fn=push_staging_fn, wait_for_checks_fn=wait_for_checks_fn,
             ejected=ejected, verify_owner_session_fn=verify_owner_session_fn,
-            preserve_target_sha=True,
+            preserve_target_sha=True, partial_batch=partial_batch,
         )
         last_good_sha = approved_sha
         return approved_sha, approval_decision, gate_accepted
