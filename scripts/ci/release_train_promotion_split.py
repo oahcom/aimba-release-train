@@ -189,14 +189,14 @@ def filter_idempotent_candidates(
                     reason=err,
                 ))
                 continue
-            if not commit_shas:
+            raw_pids = [_patch_id(csha, repo_dir) for csha in commit_shas]
+            known_pids = [pid for pid in raw_pids if pid is not None]
+            if raw_pids and all(pid is not None for pid in raw_pids) and all(
+                pid in promoted_patch_ids or pid in seen_in_batch for pid in raw_pids
+            ):
                 skipped_idempotent.append(cand)
                 continue
-            pids = [p for p in (_patch_id(csha, repo_dir) for csha in commit_shas) if p is not None]
-            if not pids or all(p in promoted_patch_ids or p in seen_in_batch for p in pids):
-                skipped_idempotent.append(cand)
-                continue
-            seen_in_batch.update(pids)
+            seen_in_batch.update(known_pids)
         else:
             pid = _patch_id(sha, repo_dir)
             if pid is not None and (pid in promoted_patch_ids or pid in seen_in_batch):

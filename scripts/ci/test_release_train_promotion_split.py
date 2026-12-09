@@ -18,6 +18,7 @@ from scripts.ci.release_train_phase2 import assert_not_future_release_branch, ru
 from scripts.ci.release_train_promotion_split import (
     BaselineDriftError,
     PromotionCandidate,
+    filter_idempotent_candidates,
     promote_decoupled_batch as _promote_decoupled_batch,
 )
 from scripts.ci.release_train_selection import CST
@@ -174,6 +175,40 @@ class PromotionSplitIntegrationTests(unittest.TestCase):
     def _tree_files(self, sha: str) -> set[str]:
         out = self.git.run("ls-tree", "-r", "--name-only", sha)
         return set(out.splitlines())
+
+    def test_idempotent_filter_requires_every_raw_patch_id_to_be_known_and_seen(self) -> None:
+        def run_filter(groups: Sequence[Sequence[str | None]], promoted: set[str] | None = None):
+            candidates = [
+                PromotionCandidate(
+                    sha=f"{index + 1:040x}", pr_number=1100 + index,
+                    head_sha=f"{index + 1:040x}", comments=[], is_open_pr=True,
+                )
+                for index in range(len(groups))
+            ]
+            resolved_groups = iter(groups)
+            patch_ids = iter(pid for group in groups for pid in group)
+            with mock.patch(
+                "scripts.ci.release_train_promotion_split._run_git",
+                return_value=SimpleNamespace(returncode=0, stdout="", stderr=""),
+            ), mock.patch(
+                "scripts.ci.release_train_promotion_split._resolve_candidate_commit_shas",
+                side_effect=lambda *_args, **_kwargs: (list(next(resolved_groups)), None),
+            ), mock.patch(
+                "scripts.ci.release_train_promotion_split._patch_id", side_effect=lambda *_args: next(patch_ids),
+            ):
+                remaining, skipped, invalid = filter_idempotent_candidates(
+                    candidates, str(self.work), promoted or set(),
+                    base_sha=self.base,
+                )
+            self.assertEqual(invalid, [])
+            return [item.pr_number for item in remaining], [item.pr_number for item in skipped]
+
+        self.assertEqual(run_filter([[None, None]]), ([1100], []))
+        self.assertEqual(run_filter([["promoted", None]], {"promoted"}), ([1100], []))
+        self.assertEqual(run_filter([["p1", "p2"]], {"p1", "p2"}), ([], [1100]))
+        self.assertEqual(run_filter([["seen"], ["seen"]]), ([1100], [1101]))
+        self.assertEqual(run_filter([["not-yet-seen"]]), ([1100], []))
+        self.assertEqual(run_filter([[]]), ([1100], []))
 
     def test_1_all_green_batch_promotes_and_syncs_today_without_next_branch(self) -> None:
         c1 = self._make_candidate_commit(101, "a.txt", "a\n")
