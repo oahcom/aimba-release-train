@@ -313,6 +313,7 @@ def run_owner_approval_gate(
             break
         approval_prs = [*integrated_prs, *surviving_prs]
         accepted = [p.number for p in approval_prs]
+        integrated_pr_nums = [p.number for p in integrated_prs]
         baseline_only = not surviving_prs and bool(integrated_prs)
         raw_changed = gh._run(
             ["git", "-c", "core.quotePath=false", "diff", "--name-only", "-z", f"{main_sha}..{last_good_sha}"],
@@ -356,6 +357,7 @@ def run_owner_approval_gate(
                         diff_summary=diff_summary, trusted_ref=main_sha,
                         baseline_only=baseline_only, partial_batch=partial_batch,
                         source_release_branch=src_release_branch,
+                        integrated_pr_numbers=integrated_pr_nums,
                     ),
                 )
                 for oid in impacted_module_owners
@@ -397,6 +399,7 @@ def run_owner_approval_gate(
                     baseline_only=baseline_only,
                     partial_batch=partial_batch,
                     source_release_branch=src_release_branch,
+                    integrated_pr_numbers=integrated_pr_nums,
                 )
                 parsed_chief, diag_chief = eval_owner_via_cmd(
                     eval_argv=eval_argv,
@@ -445,6 +448,7 @@ def run_owner_approval_gate(
                     baseline_only=baseline_only,
                     partial_batch=partial_batch,
                     source_release_branch=src_release_branch,
+                    integrated_pr_numbers=integrated_pr_nums,
                 )
                 expected_p_sha = hashlib.sha256(expected_p.encode("utf-8")).hexdigest()
                 oid_approvals: List[ra.OwnerApproval] = []
@@ -492,6 +496,7 @@ def run_owner_approval_gate(
                     baseline_only=baseline_only,
                     partial_batch=partial_batch,
                     source_release_branch=src_release_branch,
+                    integrated_pr_numbers=integrated_pr_nums,
                 )
                 expected_chief_sha = hashlib.sha256(expected_chief_p.encode("utf-8")).hexdigest()
                 for c in raw_comments:

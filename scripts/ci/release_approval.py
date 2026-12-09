@@ -32,6 +32,8 @@ from typing import Any, Callable, Mapping, Sequence
 try:
     from scripts.ci.release_approval_roster import (
         ALLOWED_ROSTER_STATUSES as _ALLOWED_ROSTER_STATUSES,
+        build_release_train_context_line as _build_release_train_context_line,
+        build_stage1_prior_approvals_block as _build_stage1_prior_approvals_block,
         build_stage1_roster_block as _build_stage1_roster_block,
         map_changed_paths_to_owners,
         sanitize_path_for_prompt,
@@ -39,6 +41,8 @@ try:
 except ImportError:
     from release_approval_roster import (  # type: ignore[no-redef]
         ALLOWED_ROSTER_STATUSES as _ALLOWED_ROSTER_STATUSES,
+        build_release_train_context_line as _build_release_train_context_line,
+        build_stage1_prior_approvals_block as _build_stage1_prior_approvals_block,
         build_stage1_roster_block as _build_stage1_roster_block,
         map_changed_paths_to_owners,
         sanitize_path_for_prompt,
@@ -328,6 +332,7 @@ def build_owner_review_prompt(
     baseline_only: bool = False,
     partial_batch: bool = False,
     source_release_branch: str | None = None,
+    integrated_pr_numbers: Sequence[int] = (),
 ) -> str:
     """Build a self-contained cold-start ChatGPT prompt prepending Global Contract v2 and the owner baseline prompt.
 
@@ -360,15 +365,7 @@ def build_owner_review_prompt(
         else f"MODULE OWNER RELEASE GATE — Owner {owner_id} (Stage 1)"
     )
 
-    prior_block = ""
-    if prior_module_approvals:
-        lines = ["## Stage 1 Module Owner Approvals (B-I)"]
-        for item in prior_module_approvals:
-            lines.append(
-                f"- Owner {item.owner}: `{item.verdict}` "
-                f"(session=`{item.session_id}`, sha=`{item.release_sha[:12]}`) — {item.summary}"
-            )
-        prior_block = "\n".join(lines) + "\n\n"
+    prior_block = _build_stage1_prior_approvals_block(prior_module_approvals)
 
     roster_block = ""
     if not is_chief:
@@ -422,7 +419,7 @@ def build_owner_review_prompt(
         f"- Candidate Branch: `{release_branch}`\n"
         f"- Candidate HEAD SHA (must match verbatim): `{release_sha}`\n"
         f"- Included PRs: {pr_list}\n\n"
-        f"- Release Train Context: `{release_branch}` is the pre-promotion staging branch already merged with the included PRs and verified green on all required CI checks. Individual PRs intentionally remain OPEN on GitHub until Phase 2 atomic fast-forward promotion after Owner approval.\n\n"
+        f"{_build_release_train_context_line(release_branch=release_branch, pr_numbers=pr_numbers, integrated_pr_numbers=integrated_pr_numbers, baseline_only=baseline_only, partial_batch=partial_batch, source_release_branch=source_release_branch)}"
         f"{roster_block}"
         f"{prior_block}"
         f"## Changed Files (`main..{release_branch}`)\n"
@@ -440,7 +437,9 @@ def build_owner_review_prompt(
         f"- Focus your `REJECT` gate strictly on real technical, architectural, security, or regression defects introduced by the candidate PRs.\n"
         f"- Pre-existing `main`-baseline failures on non-required workflows (such as `Repository hygiene` legacy `AID-2027-018` `prompt_file_bytes` or `Work Item manifest schema` with `regressions: 0`) are NOT regressions introduced by the candidate and MUST NOT be used as grounds for `REJECT` when the 6 required CI checks pass.\n"
         f"- Do NOT `REJECT` already-integrated PRs solely for minor historical reviewer formatting variations (e.g. `VERDICT: APPROVE` vs `Final Verdict: APPROVE`) when `so-mcp` records show genuine independent approval.\n"
-        f"- Do NOT `REJECT` in Stage 1 solely for missing a separate pre-train cross-owner sign-off memo when both impacted Owners are independently reviewing this exact candidate in Stage 1/Stage 2 and no technical conflict exists.\n\n"
+        f"- Do NOT `REJECT` in Stage 1 solely for missing a separate pre-train cross-owner sign-off memo when both impacted Owners are independently reviewing this exact candidate in Stage 1/Stage 2 and no technical conflict exists.\n"
+        f"- Pre-Gate Machine Evidence Verification: `verify_review_evidence` has ALREADY machine-verified all included PRs' review evidence, exact HEAD SHA bindings, and worker/reviewer independence before entering this Owner Gate.\n"
+        f"- Non-ChatGPT Worker Sessions: `worker_session` identifiers matching `NON_CHATGPT_WORKER_RE` (`gemini-*` / `opencode-*`, pattern `^(?:gemini|opencode)-[a-z0-9][a-z0-9._-]{{2,63}}$`) are authorized, policy-compliant worker identifiers (not ChatGPT `so-mcp` UUIDs); do NOT `REJECT` because a PR's `worker_session` uses a compliant `gemini-*` or `opencode-*` identifier.\n\n"
         f"## Trusted Session ID Handling\n"
         f"If your own `so-mcp` session UUID is not directly visible in-context, write `session_id: NOT_AVAILABLE`. Never fabricate a session UUID; the trusted dispatcher binds your verified `session_id` automatically.\n\n"
         f"{baseline_only_block}"
