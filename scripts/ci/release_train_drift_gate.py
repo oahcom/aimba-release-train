@@ -125,7 +125,7 @@ def filter_diff_summary_for_domain(
         elif _DIFF_STAT_TOTAL_RE.match(line):
             total_line = line.strip()
     if not saw_pipe_stat:
-        return raw
+        return "[diff summary omitted: unparsed format]"
     header = (
         f"Domain-scoped diff --stat for Owner {owner_id} "
         f"({len(domain_files)}/{total_files} files):"
@@ -300,7 +300,35 @@ def verify_host_deployment_drift(
     findings: List[DriftFinding] = []
     checked_count = 0
 
+    def symlink_finding(path: Path, rel: str) -> Optional[DriftFinding]:
+        absolute = path.absolute()
+        for component in reversed((absolute, *absolute.parents)):
+            if component.is_symlink():
+                return DriftFinding(rel, "symlink_not_allowed", "", str(component))
+        return None
+
+    # Resolve the trusted commit explicitly: some Git commands can otherwise
+    # produce an empty listing for an unavailable/mistyped ref.
+    try:
+        subprocess.run(
+            ["git", "rev-parse", "--verify", f"{clean_ref}^{{commit}}"],
+            cwd=str(repo_root), capture_output=True, check=True,
+        )
+    except (subprocess.CalledProcessError, OSError) as exc:
+        raise HostDeploymentDriftError(
+            f"Trusted ref {clean_ref!r} cannot be resolved in {repo_root} (Fail-Closed): {exc}"
+        ) from exc
+
     if host_dir is not None:
+        host_link = symlink_finding(host_dir, ".")
+        if host_link is not None:
+            findings.append(host_link)
+        if findings:
+            detail = f"{host_link.rel_path} [{host_link.status}]"
+            if allow_drift:
+                print(f"[release-train] WARNING: drift bypassed: {detail}", file=sys.stderr)
+                return DriftCheckResult(False, True, clean_ref, str(host_dir), 0, tuple(findings))
+            raise HostDeploymentDriftError(f"Host deployment drift detected against {clean_ref} (Fail-Closed): {detail}")
         if not host_dir.is_dir():
             msg = f"Host deployment directory missing: {host_dir} (Fail-Closed)"
             if allow_drift:
@@ -327,10 +355,16 @@ def verify_host_deployment_drift(
                     findings=(DriftFinding("scripts/ci", "trusted_ref_error", "", ""),),
                 )
             raise
+        if not rel_paths:
+            findings.append(DriftFinding("scripts/ci", "empty_managed_set", "", ""))
         rel_set = set(rel_paths)
         for rel in rel_paths:
             checked_count += 1
             target = host_dir / rel
+            link = symlink_finding(target, rel)
+            if link is not None:
+                findings.append(link)
+                continue
             try:
                 expected_sha = _git_blob_sha256(repo_root, clean_ref, rel)
             except HostDeploymentDriftError:
@@ -345,9 +379,18 @@ def verify_host_deployment_drift(
                 findings.append(DriftFinding(rel, "modified", expected_sha, actual_sha))
 
         ci_dir = host_dir / "scripts" / "ci"
-        if tracked_rel_paths is None and ci_dir.is_dir():
+        ci_link = symlink_finding(ci_dir, "scripts/ci")
+        if ci_link is not None:
+            findings.append(ci_link)
+        if tracked_rel_paths is None and ci_dir.is_dir() and ci_link is None:
             for item in sorted(ci_dir.rglob("*")):
-                if not item.is_file() or "__pycache__" in item.parts:
+                if "__pycache__" in item.parts:
+                    continue
+                item_link = symlink_finding(item, item.relative_to(host_dir).as_posix())
+                if item_link is not None:
+                    findings.append(item_link)
+                    continue
+                if not item.is_file():
                     continue
                 rel = normalize_changed_path(item.relative_to(host_dir).as_posix())
                 if _is_hotpatch_artifact(item) or (
@@ -359,6 +402,10 @@ def verify_host_deployment_drift(
     for rel_path, disk_path in sorted((extra_file_checks or {}).items()):
         clean_rel = normalize_changed_path(rel_path)
         checked_count += 1
+        link = symlink_finding(disk_path, clean_rel)
+        if link is not None:
+            findings.append(link)
+            continue
         try:
             expected_sha = _git_blob_sha256(repo_root, clean_ref, clean_rel)
         except HostDeploymentDriftError:
@@ -427,7 +474,7 @@ def run_startup_drift_gate(
     repo_root: Optional[Path] = None,
     *,
     chatgpt_eval_cmd: Optional[str] = None,
-    trusted_ref: str = "HEAD",
+    trusted_ref: str = "origin/main",
 ) -> Optional[DriftCheckResult]:
     """Run host deployment drift gate against the aimba-release-train tool repo when configured."""
     raw_host_dir = os.environ.get("AIMBA_HOST_DEPLOY_DIR", "").strip()
@@ -440,6 +487,13 @@ def run_startup_drift_gate(
     host_dir = Path(raw_host_dir) if raw_host_dir else None
     extra: Dict[str, Path] = {}
     disp_path = _extract_dispatcher_path(chatgpt_eval_cmd)
+    if verify_disp and disp_path is None:
+        finding = DriftFinding("scripts/ci/chatgpt_eval_dispatch.py", "dispatcher_path_missing", "", "")
+        message = "dispatcher_path_missing: dispatcher drift verification enabled but chatgpt_eval_cmd does not resolve chatgpt_eval_dispatch.py (Fail-Closed)"
+        if allow_drift:
+            print(f"[release-train] WARNING: drift bypassed: {message}", file=sys.stderr)
+            return DriftCheckResult(False, True, effective_ref, str(host_dir or ""), 0, (finding,))
+        raise HostDeploymentDriftError(message)
     if disp_path is not None and (verify_disp or host_dir is not None):
         extra["scripts/ci/chatgpt_eval_dispatch.py"] = disp_path
     return verify_host_deployment_drift(

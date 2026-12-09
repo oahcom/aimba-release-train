@@ -279,6 +279,7 @@ def run_release_train(
                 "review_evidence_warnings": advisory_warnings,
             }
 
+        run_startup_drift_gate(chatgpt_eval_cmd=chatgpt_eval_cmd)
         pending_tx = _load_tx_checkpoint(lock_path)
         if pending_tx is not None:
             promotion_started = True
@@ -310,7 +311,6 @@ def run_release_train(
             gh.reconcile_main_protection(active_required, locked=True)
 
             main_sha = gh._run(["git", "rev-parse", "HEAD"], cwd=tmpdir).strip()
-            run_startup_drift_gate(chatgpt_eval_cmd=chatgpt_eval_cmd)
             integration_base_sha = main_sha
             staging_branch = today_branch.replace("release/", "release-staging/", 1)
             staging_pushed = False

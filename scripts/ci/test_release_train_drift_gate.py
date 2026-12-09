@@ -367,5 +367,137 @@ class TestHostDeploymentDriftGate(unittest.TestCase):
             self.assertIn("WARNING", stderr_buf.getvalue())
 
 
+    def test_unparsed_diff_summary_is_omitted_not_transmitted(self) -> None:
+        raw = "SECRET-CROSS-MODULE-PATH\nfull raw diff payload"
+        filtered = dg.filter_diff_summary_for_domain(raw, ["crates/memory-store/a.py"], total_files=2, owner_id="D")
+        self.assertEqual(filtered, "[diff summary omitted: unparsed format]")
+        self.assertNotIn("SECRET-CROSS-MODULE-PATH", filtered)
+
+    def test_dispatcher_enabled_without_resolvable_path_fails_closed_or_records_bypass(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            head = _init_git_repo_with_ci(repo)
+            with mock.patch.dict(os.environ, {"AIMBA_VERIFY_DISPATCHER_DRIFT": "1"}, clear=True):
+                with self.assertRaisesRegex(dg.HostDeploymentDriftError, "dispatcher_path_missing"):
+                    dg.run_startup_drift_gate(repo, chatgpt_eval_cmd="python3 unrelated.py", trusted_ref=head)
+                with mock.patch.dict(os.environ, {"AIMBA_VERIFY_DISPATCHER_DRIFT": "1", "AIMBA_ALLOW_HOST_DRIFT": "1"}, clear=True):
+                    err = io.StringIO()
+                    with mock.patch.object(sys, "stderr", err):
+                        result = dg.run_startup_drift_gate(repo, chatgpt_eval_cmd=None, trusted_ref=head)
+                    self.assertFalse(result.ok)
+                    self.assertTrue(result.bypassed)
+                    self.assertEqual(result.findings[0].status, "dispatcher_path_missing")
+                    self.assertIn("WARNING", err.getvalue())
+
+    def test_startup_default_trusted_ref_is_origin_main_and_missing_ref_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            head = _init_git_repo_with_ci(repo)
+            subprocess.run(["git", "remote", "add", "origin", "https://example.invalid/repo.git"], cwd=repo, check=True)
+            subprocess.run(["git", "update-ref", "refs/remotes/origin/main", head], cwd=repo, check=True)
+            disp = Path(td) / "chatgpt_eval_dispatch.py"
+            disp.write_bytes((repo / "scripts/ci/chatgpt_eval_dispatch.py").read_bytes())
+            with mock.patch.dict(os.environ, {"AIMBA_VERIFY_DISPATCHER_DRIFT": "1"}, clear=True):
+                result = dg.run_startup_drift_gate(repo, chatgpt_eval_cmd=f"python3 {disp}")
+                self.assertEqual(result.trusted_ref, "origin/main")
+            subprocess.run(["git", "update-ref", "-d", "refs/remotes/origin/main"], cwd=repo, check=True)
+            with mock.patch.dict(os.environ, {"AIMBA_VERIFY_DISPATCHER_DRIFT": "1"}, clear=True):
+                with self.assertRaisesRegex(dg.HostDeploymentDriftError, "origin/main.*cannot be resolved"):
+                    dg.run_startup_drift_gate(repo, chatgpt_eval_cmd=f"python3 {disp}")
+
+    def test_empty_managed_set_fails_closed_and_bypass_is_explicit(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            host = Path(td) / "host"
+            head = _init_git_repo_with_ci(repo)
+            host.mkdir()
+            with self.assertRaisesRegex(dg.HostDeploymentDriftError, "empty_managed_set"):
+                dg.verify_host_deployment_drift(repo, host_dir=host, trusted_ref=head, tracked_rel_paths=[])
+            err = io.StringIO()
+            with mock.patch.object(sys, "stderr", err):
+                result = dg.verify_host_deployment_drift(repo, host_dir=host, trusted_ref=head, tracked_rel_paths=[], allow_drift=True)
+            self.assertFalse(result.ok)
+            self.assertTrue(result.bypassed)
+            self.assertEqual(result.findings[0].status, "empty_managed_set")
+            self.assertIn("WARNING", err.getvalue())
+
+    def test_real_symlinks_in_host_root_intermediate_target_and_extra_path_are_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            head = _init_git_repo_with_ci(repo)
+            real_host = root / "real-host"
+            real_host.mkdir()
+            for rel in ("scripts/ci/release_train.py", "scripts/ci/chatgpt_eval_dispatch.py", "scripts/ci/config/release-owners.json"):
+                dst = real_host / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes((repo / rel).read_bytes())
+
+            host_link = root / "host-link"
+            host_link.symlink_to(real_host, target_is_directory=True)
+            with self.assertRaisesRegex(dg.HostDeploymentDriftError, "symlink_not_allowed"):
+                dg.verify_host_deployment_drift(repo, host_dir=host_link, trusted_ref=head)
+
+            (real_host / "scripts" / "ci").rename(real_host / "scripts" / "ci-real")
+            (real_host / "scripts" / "ci").symlink_to(real_host / "scripts" / "ci-real", target_is_directory=True)
+            with self.assertRaisesRegex(dg.HostDeploymentDriftError, "symlink_not_allowed"):
+                dg.verify_host_deployment_drift(repo, host_dir=real_host, trusted_ref=head)
+            (real_host / "scripts" / "ci").unlink()
+            (real_host / "scripts" / "ci-real").rename(real_host / "scripts" / "ci")
+
+            target = real_host / "scripts/ci/release_train.py"
+            target.unlink()
+            target.symlink_to(repo / "scripts/ci/release_train.py")
+            with self.assertRaisesRegex(dg.HostDeploymentDriftError, "symlink_not_allowed"):
+                dg.verify_host_deployment_drift(repo, host_dir=real_host, trusted_ref=head)
+            target.unlink()
+            target.write_bytes((repo / "scripts/ci/release_train.py").read_bytes())
+
+            untracked_link = real_host / "scripts/ci/untracked.py"
+            untracked_link.symlink_to(repo / "scripts/ci/release_train.py")
+            with self.assertRaisesRegex(dg.HostDeploymentDriftError, "symlink_not_allowed"):
+                dg.verify_host_deployment_drift(repo, host_dir=real_host, trusted_ref=head)
+            untracked_link.unlink()
+
+            extra = root / "extra-dispatcher.py"
+            extra.symlink_to(repo / "scripts/ci/chatgpt_eval_dispatch.py")
+            with self.assertRaisesRegex(dg.HostDeploymentDriftError, "symlink_not_allowed"):
+                dg.verify_host_deployment_drift(repo, trusted_ref=head, extra_file_checks={"scripts/ci/chatgpt_eval_dispatch.py": extra})
+
+    def test_checkpoint_gate_executes_before_checkpoint_loader_and_main_lock(self) -> None:
+        # Exercise the real run_release_train orchestration boundary: the startup
+        # gate raises while a real checkpoint file exists; neither recovery nor
+        # the main branch lock may be reached.
+        import contextlib
+        from unittest.mock import MagicMock
+        import release_train as rt
+        with tempfile.TemporaryDirectory() as td:
+            lock = Path(td) / "train.lock"
+            import release_train as rt
+            rt._write_tx_checkpoint(lock, {"target_sha": "a" * 40})
+            status = MagicMock()
+            status.train_status_scope.return_value = contextlib.nullcontext(MagicMock())
+            gh = MagicMock()
+            gh.branch_exists.return_value = False
+            gate_called = []
+            def fail_gate(**kwargs):
+                gate_called.append(kwargs)
+                raise dg.HostDeploymentDriftError("synthetic deployed dispatcher drift")
+            with mock.patch.object(rt, "_get_release_train_status", return_value=status), \
+                 mock.patch.object(rt, "GitHubCLI", return_value=gh), \
+                 mock.patch.object(rt, "_acquire_flock_with_retry"), \
+                 mock.patch.object(rt, "_write_lock_metadata"), \
+                 mock.patch.object(rt, "make_sqlite_session_verifier", return_value=None), \
+                 mock.patch.object(rt, "select_eligible_prs", return_value=([], [])), \
+                 mock.patch.object(rt, "_load_tx_checkpoint", side_effect=AssertionError("checkpoint loader reached")) as load_checkpoint, \
+                 mock.patch.object(rt, "run_startup_drift_gate", side_effect=fail_gate):
+                with self.assertRaisesRegex(dg.HostDeploymentDriftError, "synthetic deployed dispatcher drift"):
+                    rt.run_release_train("owner/repo", dry_run=False, lock_file=str(lock), require_review_evidence=False, session_db=None)
+            self.assertEqual(len(gate_called), 1)
+            load_checkpoint.assert_not_called()
+            gh.set_branch_lock.assert_not_called()
+
+
+
 if __name__ == "__main__":
     unittest.main()
