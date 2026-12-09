@@ -357,6 +357,50 @@ class TestGitHubCLITransientRetry(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "unreadable check-runs"):
             bisect_batch([1, 2], test_subset)
 
+    def test_check_fetch_timeouts_abort_bisect_without_ejecting_pr(self) -> None:
+        from contextlib import redirect_stderr
+        import io
+        from scripts.ci.release_train_selection import bisect_batch
+
+        class EjectionRecorder:
+            def __init__(self) -> None:
+                self.calls = []
+
+            def eject_pr(self, number, reason) -> None:
+                self.calls.append((number, reason))
+
+        scenarios = (
+            ("consecutive-limit", 1, 600),
+            ("poll-deadline", 10, 5),
+        )
+        for name, max_timeouts, timeout_seconds in scenarios:
+            with self.subTest(name=name):
+                now = {"t": 0.0}
+                gh = EjectionRecorder()
+
+                def fetch(_sha):
+                    raise TimeoutError("check-runs transport timed out")
+
+                def sleep(seconds):
+                    now["t"] += seconds
+
+                def test_subset(_items):
+                    return wait_for_required_checks(
+                        fetch, "c" * 40, required=("rt-gates",),
+                        timeout_seconds=timeout_seconds, poll_interval_seconds=5,
+                        max_transient_timeouts=max_timeouts,
+                        sleep_fn=sleep, clock_fn=lambda: now["t"],
+                    )
+
+                # This is the production ordering: bisect first, then eject only
+                # returned bad_items. A transport exception must unwind before it.
+                with redirect_stderr(io.StringIO()):
+                    with self.assertRaisesRegex(RuntimeError, "timeout"):
+                        _ok_items, bad_items = bisect_batch([42], test_subset)
+                        for bad_pr, reasons in bad_items:
+                            gh.eject_pr(bad_pr, "; ".join(reasons))
+                self.assertEqual(gh.calls, [])
+
     def test_wait_for_required_checks_resets_timeout_budget_after_pending_read(self) -> None:
         # A pending read also has to clear the budget; a success would end the loop.
         script = iter(["timeout"] * 5 + ["pending"] + ["timeout"] * 5 + ["ok"])

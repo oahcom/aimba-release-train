@@ -107,6 +107,8 @@ from release_train_locking import (
     recover_phase2_checkpoint,
 )
 from release_train_owner_gate import (
+    delete_staging_with_lease,
+    push_staging_with_lease,
     run_owner_approval_gate,
     run_staging_integration_batches,
 )
@@ -342,17 +344,18 @@ def run_release_train(
             integration_base_sha = main_sha
             staging_branch = today_branch.replace("release/", "release-staging/", 1)
             staging_pushed = False
+            staging_lease_sha: Optional[str] = None
 
             def _push_staging_branch() -> None:
-                nonlocal staging_pushed
-                gh._git_remote(["push", "--force", "origin", f"{staging_branch}:refs/heads/{staging_branch}"], cwd=tmpdir)
+                nonlocal staging_pushed, staging_lease_sha
+                staging_lease_sha = push_staging_with_lease(gh, tmpdir, staging_branch, staging_lease_sha)
                 staging_pushed = True
 
             def _cleanup_staging_branch() -> None:
-                if not staging_pushed:
+                if not staging_pushed or not staging_lease_sha:
                     return
                 try:
-                    gh._git_remote(["push", "origin", f":refs/heads/{staging_branch}"], cwd=tmpdir, timeout=30)
+                    delete_staging_with_lease(gh, tmpdir, staging_branch, staging_lease_sha, timeout=30)
                 except Exception as exc:
                     print(
                         f"WARNING: failed to delete staging branch {staging_branch}: {type(exc).__name__}: {exc}",

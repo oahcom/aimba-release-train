@@ -569,14 +569,18 @@ def wait_for_required_checks(
         except (TimeoutError, subprocess.TimeoutExpired) as exc:
             consecutive_timeouts += 1
             if consecutive_timeouts > max_transient_timeouts:
-                return False, [f"transient timeout limit exceeded ({max_transient_timeouts}) for {sha[:12]}"]
+                raise RuntimeError(
+                    f"transient timeout limit exceeded ({max_transient_timeouts}) for {sha[:12]}"
+                ) from exc
             print(
                 f"WARNING: transient timeout ({consecutive_timeouts}/{max_transient_timeouts}) "
                 f"polling required checks for {sha[:12]}: {type(exc).__name__}",
                 file=sys.stderr,
             )
             if clock_fn() >= deadline:
-                return False, [f"timeout after {timeout_seconds}s during check polling for {sha[:12]}"]
+                raise RuntimeError(
+                    f"timeout after {timeout_seconds}s during check polling for {sha[:12]}"
+                ) from exc
             sleep_fn(poll_interval_seconds)
             continue
         except ValueError as exc:
