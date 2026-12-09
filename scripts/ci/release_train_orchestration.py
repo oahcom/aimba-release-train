@@ -419,3 +419,98 @@ def run_staging_integration_batches(
         )
         surviving_prs.extend(added)
     return last_good_sha, surviving_prs
+
+
+def run_owner_gate_and_promotion(
+    gh: Any,
+    ctx: TrainRunContext,
+    guard_state: ReleaseGuardState,
+    tmpdir: str,
+    *,
+    main_sha: str,
+    integration_base_sha: str,
+    last_good_sha: str,
+    staging_branch: str,
+    integrated_prs: List[CandidatePR],
+    surviving_prs: List[CandidatePR],
+    active_required: Sequence[str],
+    timeout_per_pr: int,
+    batch_size: int,
+    target_now: Any,
+    chatgpt_eval_cmd: Optional[str],
+    approval_issue: Optional[int],
+    session_db: Optional[str],
+    ejected: List[Dict[str, Any]],
+    skipped: Sequence[Tuple[int, str]],
+    partial_batch: bool,
+    integrated_commit_shas: Dict[int, str],
+    require_review_evidence: bool,
+    sess_verifier: Any,
+    push_staging_fn: Callable[[], None],
+    wait_for_checks_fn: Callable[..., Tuple[bool, List[str]]],
+    verify_review_evidence_fn: Callable[..., Tuple[bool, str]],
+    verify_owner_session_fn: Callable[..., Tuple[bool, str]],
+    run_owner_approval_gate_fn: Callable[..., Tuple[Any, ...]],
+    run_decoupled_promotion_fn: Callable[..., Tuple[Any, ...]],
+    promote_fn: Callable[..., Any],
+    execute_phase2_fn: Callable[..., str],
+    format_release_notes_fn: Callable[..., str],
+    run_phase2_promotion_fn: Callable[..., str],
+    retarget_open_prs_fn: Callable[..., Any],
+    write_tx_checkpoint_fn: Callable[..., Any],
+    clear_tx_checkpoint_fn: Callable[..., Any],
+) -> Tuple[str, List[int], Any, List[Dict[str, Any]], List[str], str, Optional[str]]:
+    on_started = lambda: setattr(guard_state, "promotion_started", True)
+    if require_review_evidence:
+        (
+            last_good_sha, accepted, approval_decision, approval_diagnostics,
+            impacted_module_owners, chief_owner, release_tag, promoted,
+        ) = run_decoupled_promotion_fn(
+            gh, repo=ctx.repo, repo_dir=tmpdir, lock_path=ctx.lock_path, today_branch=ctx.today_branch,
+            staging_branch=staging_branch, tag_base=ctx.tag_base, main_sha=main_sha,
+            last_good_sha=last_good_sha, integrated_prs=integrated_prs, surviving_prs=surviving_prs,
+            active_required=active_required, timeout_per_pr=timeout_per_pr, batch_size=batch_size,
+            target_now=target_now, chatgpt_eval_cmd=chatgpt_eval_cmd, approval_issue=approval_issue,
+            session_db=session_db, ejected=ejected, push_staging_fn=push_staging_fn,
+            skipped=skipped, partial_batch=partial_batch,
+            integrated_commit_shas=integrated_commit_shas,
+            wait_for_checks_fn=wait_for_checks_fn, verify_review_evidence_fn=verify_review_evidence_fn,
+            session_verifier=sess_verifier, verify_owner_session_fn=verify_owner_session_fn,
+            run_owner_approval_gate_fn=run_owner_approval_gate_fn, on_promotion_started=on_started,
+            write_tx_checkpoint_fn=write_tx_checkpoint_fn, clear_tx_checkpoint_fn=clear_tx_checkpoint_fn,
+            run_phase2_promotion_fn=run_phase2_promotion_fn, promote_fn=promote_fn,
+        )
+        guard_state.promoted = promoted
+        return (
+            last_good_sha, accepted, approval_decision, approval_diagnostics,
+            impacted_module_owners, chief_owner, release_tag,
+        )
+    (
+        last_good_sha, accepted, approval_decision,
+        approval_diagnostics, impacted_module_owners, chief_owner,
+    ) = run_owner_approval_gate_fn(
+        gh, ctx.repo, tmpdir, main_sha, integration_base_sha, last_good_sha,
+        ctx.today_branch, staging_branch, integrated_prs, surviving_prs, active_required,
+        timeout_per_pr=timeout_per_pr, chatgpt_eval_cmd=chatgpt_eval_cmd,
+        approval_issue=approval_issue, session_db=session_db,
+        push_staging_fn=push_staging_fn, wait_for_checks_fn=wait_for_checks_fn,
+        ejected=ejected, verify_owner_session_fn=verify_owner_session_fn, partial_batch=partial_batch,
+    )
+    release_tag: Optional[str] = None
+    if approval_decision is not None and approval_decision.approved and last_good_sha != main_sha:
+        release_tag = execute_phase2_fn(
+            gh, ctx.repo, tmpdir, ctx.lock_path,
+            tag_base=ctx.tag_base, today_branch=ctx.today_branch, next_branch=ctx.next_branch,
+            main_sha=main_sha, last_good_sha=last_good_sha,
+            accepted=accepted, ejected=ejected, skipped=skipped,
+            approval_decision=approval_decision, active_required=active_required,
+            on_promotion_started=on_started, partial_batch=partial_batch,
+            format_release_notes_fn=format_release_notes_fn,
+            run_phase2_promotion_fn=run_phase2_promotion_fn, retarget_open_prs_fn=retarget_open_prs_fn,
+            write_tx_checkpoint_fn=write_tx_checkpoint_fn, clear_tx_checkpoint_fn=clear_tx_checkpoint_fn,
+        )
+        guard_state.promoted = True
+    return (
+        last_good_sha, accepted, approval_decision, approval_diagnostics,
+        impacted_module_owners, chief_owner, release_tag,
+    )

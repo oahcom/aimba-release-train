@@ -18,8 +18,10 @@ Enforces Fail-Closed release promotion:
 from __future__ import annotations
 
 import json
+import inspect
 import os
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -42,6 +44,8 @@ else:
 try:
     from scripts.ci.release_approval_roster import (
         ALLOWED_ROSTER_STATUSES as _ALLOWED_ROSTER_STATUSES,
+        build_release_train_context_line as _build_release_train_context_line,
+        build_stage1_prior_approvals_block as _build_stage1_prior_approvals_block,
         build_stage1_roster_block as _build_stage1_roster_block,
         map_changed_paths_to_owners,
         sanitize_path_for_prompt,
@@ -49,10 +53,17 @@ try:
 except ImportError:
     from release_approval_roster import (  # type: ignore[no-redef]
         ALLOWED_ROSTER_STATUSES as _ALLOWED_ROSTER_STATUSES,
+        build_release_train_context_line as _build_release_train_context_line,
+        build_stage1_prior_approvals_block as _build_stage1_prior_approvals_block,
         build_stage1_roster_block as _build_stage1_roster_block,
         map_changed_paths_to_owners,
         sanitize_path_for_prompt,
     )
+
+try:
+    from scripts.ci.release_train_owner_rejection import parse_rejection_scope
+except ImportError:
+    from release_train_owner_rejection import parse_rejection_scope  # type: ignore[no-redef]
 
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent / "config" / "release-owners.json"
 DEFAULT_GLOBAL_CONTRACT_PATH = "14-ai-development/prompts/global/chatgpt-session-contract-v2.en.md"
@@ -203,6 +214,9 @@ def build_owner_review_prompt(
     impacted_owners: Sequence[str] | None = None,
     owner_statuses: Mapping[str, str] | None = None,
     baseline_only: bool = False,
+    partial_batch: bool = False,
+    source_release_branch: str | None = None,
+    integrated_pr_numbers: Sequence[int] = (),
 ) -> str:
     """Build a self-contained cold-start ChatGPT prompt prepending Global Contract v2 and the owner baseline prompt.
 
@@ -210,6 +224,8 @@ def build_owner_review_prompt(
     `expected_prompt_sha256` remains order-independent across Stage 1 owners and Anti-Bias
     independent review isolation is preserved.
     """
+    if partial_batch and not (source_release_branch and source_release_branch.strip()):
+        raise ValueError("source_release_branch is required when partial_batch=True")
     spec = config["owners"][owner_id]
     explicit_global_path = config.get("global_contract_path")
     if explicit_global_path is not None:
@@ -233,15 +249,7 @@ def build_owner_review_prompt(
         else f"MODULE OWNER RELEASE GATE — Owner {owner_id} (Stage 1)"
     )
 
-    prior_block = ""
-    if prior_module_approvals:
-        lines = ["## Stage 1 Module Owner Approvals (B-I)"]
-        for item in prior_module_approvals:
-            lines.append(
-                f"- Owner {item.owner}: `{item.verdict}` "
-                f"(session=`{item.session_id}`, sha=`{item.release_sha[:12]}`) — {item.summary}"
-            )
-        prior_block = "\n".join(lines) + "\n\n"
+    prior_block = _build_stage1_prior_approvals_block(prior_module_approvals)
 
     roster_block = ""
     if not is_chief:
@@ -263,7 +271,7 @@ def build_owner_review_prompt(
         files_preview += f"\n- ... ({len(changed_files) - 80} more files)"
 
     baseline_only_block = ""
-    if baseline_only:
+    if baseline_only and not partial_batch:
         baseline_only_block = (
             "## Baseline-Only Review Mode (0 New Candidate PRs)\n"
             "- All newly queued candidate PRs have been ejected; `release_sha` equals the already-integrated baseline only.\n"
@@ -271,6 +279,18 @@ def build_owner_review_prompt(
             "- If the already-integrated baseline has no real defect or material unverified risk, output `verdict: APPROVE` with `rejected_prs: none`.\n"
             "- If an already-integrated baseline PR has a real defect, output `verdict: REJECT` and cite the exact offending positive PR number(s) from `Included PRs` in `rejected_prs` (which intentionally hard-stops promotion without rewriting the integration branch).\n"
             "- NEVER output `verdict: REJECT` with `rejected_prs: none` or `[]`; that is an invalid Fail-Closed contract violation.\n\n"
+        )
+
+    partial_batch_block = ""
+    if partial_batch:
+        src_branch = sanitize_path_for_prompt(str(source_release_branch).strip())
+        partial_batch_block = (
+            "## Prefix Small-Batch Incremental Promotion Mode\n"
+            f"- This run is an authorized prefix small-batch incremental promotion (`--max-commits` / `AIMBA_MAX_COMMITS_PER_BATCH`): `{release_branch}` (`{release_sha}`) is intentionally a strict prefix slice of `{src_branch}`.\n"
+            f"- Review scope is strictly `main..{release_sha}` and the `Included PRs` listed above (`release_sha` is the frozen batch HEAD; `{release_branch}` is the staging branch; `{src_branch}` is the full source integration branch).\n"
+            f"- Do NOT `REJECT` solely because `{src_branch}` contains additional subsequent commits not yet included in this batch or because `{release_branch}` lags the tip of `{src_branch}`.\n"
+            f"- All technical, architectural, security, CI, invariant, and evidence gates on `main..{release_sha}` remain strictly enforced without relaxation.\n"
+            "- If any included PR in this batch has a real defect or material unverified risk, output `verdict: REJECT` and cite the exact offending positive PR number(s) from `Included PRs` in `rejected_prs` (preserving hard-stop); NEVER output `verdict: REJECT` with `rejected_prs: none` or `[]`.\n\n"
         )
 
     return (
@@ -283,7 +303,7 @@ def build_owner_review_prompt(
         f"- Candidate Branch: `{release_branch}`\n"
         f"- Candidate HEAD SHA (must match verbatim): `{release_sha}`\n"
         f"- Included PRs: {pr_list}\n\n"
-        f"- Release Train Context: `{release_branch}` is the pre-promotion staging branch already merged with the included PRs and verified green on all required CI checks. Individual PRs intentionally remain OPEN on GitHub until Phase 2 atomic fast-forward promotion after Owner approval.\n\n"
+        f"{_build_release_train_context_line(release_branch=release_branch, pr_numbers=pr_numbers, integrated_pr_numbers=integrated_pr_numbers, baseline_only=baseline_only, partial_batch=partial_batch, source_release_branch=source_release_branch)}"
         f"{roster_block}"
         f"{prior_block}"
         f"## Changed Files (`main..{release_branch}`)\n"
@@ -301,10 +321,13 @@ def build_owner_review_prompt(
         f"- Focus your `REJECT` gate strictly on real technical, architectural, security, or regression defects introduced by the candidate PRs.\n"
         f"- Pre-existing `main`-baseline failures on non-required workflows (such as `Repository hygiene` legacy `AID-2027-018` `prompt_file_bytes` or `Work Item manifest schema` with `regressions: 0`) are NOT regressions introduced by the candidate and MUST NOT be used as grounds for `REJECT` when the 6 required CI checks pass.\n"
         f"- Do NOT `REJECT` already-integrated PRs solely for minor historical reviewer formatting variations (e.g. `VERDICT: APPROVE` vs `Final Verdict: APPROVE`) when `so-mcp` records show genuine independent approval.\n"
-        f"- Do NOT `REJECT` in Stage 1 solely for missing a separate pre-train cross-owner sign-off memo when both impacted Owners are independently reviewing this exact candidate in Stage 1/Stage 2 and no technical conflict exists.\n\n"
+        f"- Do NOT `REJECT` in Stage 1 solely for missing a separate pre-train cross-owner sign-off memo when both impacted Owners are independently reviewing this exact candidate in Stage 1/Stage 2 and no technical conflict exists.\n"
+        f"- Pre-Gate Machine Evidence Verification: `verify_review_evidence` has ALREADY machine-verified all included PRs' review evidence, exact HEAD SHA bindings, and worker/reviewer independence before entering this Owner Gate.\n"
+        f"- Non-ChatGPT Worker Sessions: `worker_session` identifiers matching `NON_CHATGPT_WORKER_RE` (`gemini-*` / `opencode-*`, pattern `^(?:gemini|opencode)-[a-z0-9][a-z0-9._-]{{2,63}}$`) are authorized, policy-compliant worker identifiers (not ChatGPT `so-mcp` UUIDs); do NOT `REJECT` because a PR's `worker_session` uses a compliant `gemini-*` or `opencode-*` identifier.\n\n"
         f"## Trusted Session ID Handling\n"
         f"If your own `so-mcp` session UUID is not directly visible in-context, write `session_id: NOT_AVAILABLE`. Never fabricate a session UUID; the trusted dispatcher binds your verified `session_id` automatically.\n\n"
         f"{baseline_only_block}"
+        f"{partial_batch_block}"
         f"## Mandatory Output Contract\n"
         f"Evaluate cross-PR semantic conflicts, domain/architecture invariants, "
         f"test blind spots, reversibility, and scope fidelity within your authority. "
@@ -455,3 +478,86 @@ def _resolve_owner_eval_timeout(explicit_timeout: int | None) -> int:
             "AIMBA_OWNER_EVAL_TIMEOUT_SECONDS must be a positive integer of at least 60 seconds"
         )
     return timeout
+
+
+DEFAULT_OWNER_RETRY_ATTEMPTS = 3
+
+_OWNER_NON_TRANSIENT_ERROR_RE = re.compile(
+    r"(?:verified_conversation_id"
+    r"|\b(?:authentication|unauthorized|forbidden|permission\s+denied|permissionerror"
+    r"|operation\s+not\s+permitted|invalid_token|http\s*(?:400|401|403|404|422)"
+    r"|401\s+unauthorized|403\s+forbidden|422\s+unprocessable"
+    r"|x509|certificate|verification\s+failed|verify\s+failed|untrusted|self[- ]signed|unknown\s+authority"
+    r"|syntaxerror|syntax\s+error|invalid\s+syntax|importerror|modulenotfounderror"
+    r"|filenotfounderror|valueerror|typeerror|keyerror|attributeerror|nameerror|assertionerror)\b)",
+    re.IGNORECASE,
+)
+_OWNER_TRANSIENT_ERROR_RE = re.compile(
+    r"(?:\b(?:http\s*5\d{2}|50[0234]\s+(?:internal\s+server\s+error|bad\s+gateway|service\s+unavailable|gateway\s+timeout)"
+    r"|http\s*429|429\s+too\s+many\s+requests|status(?:_code)?\s*[:=]?\s*429|too\s+many\s+requests|rate[ -]?limit(?:ed|ing|\s+exceeded)?"
+    r"|timed?\s*out|timeout|deadline\s+exceeded|outcome_unknown"
+    r"|connection\s+(?:reset|refused|aborted|closed)|broken\s+pipe|network\s+(?:is\s+)?unreachable"
+    r"|could\s+not\s+resolve\s+host|temporary\s+failure\s+in\s+name\s+resolution|remote\s+end\s+hung\s+up"
+    r"|gnutls|tls\s+(?:handshake|connection)|remote\s+error:\s*tls:|bad\s+record\s+mac|goaway|stream\s+error)\b"
+    r"|(?:^|[\s:\"'`])(?:unexpected\s+)?eof(?:\s|$|[\"',.]))",
+    re.IGNORECASE,
+)
+
+
+def _is_retryable_owner_eval_error(exc: BaseException) -> bool:
+    """Return True only for explicit transient network/timeout/rate-limit/5xx/EOF errors."""
+    if isinstance(exc, (subprocess.TimeoutExpired, TimeoutError)):
+        return True
+    if not isinstance(exc, RuntimeError):
+        return False
+    msg = str(exc)
+    return not _OWNER_NON_TRANSIENT_ERROR_RE.search(msg) and _OWNER_TRANSIENT_ERROR_RE.search(msg) is not None
+
+
+def _call_owner_eval_single_attempt(eval_argv: Sequence[str], prompt: str) -> tuple[str, str]:
+    """Invoke dispatch_chatgpt_owner_eval_with_session with inner OUTCOME_UNKNOWN retries disabled."""
+    fn = dispatch_chatgpt_owner_eval_with_session
+    target = getattr(fn, "side_effect", None)
+    sig_target = target if callable(target) else fn
+    try:
+        params = inspect.signature(sig_target).parameters
+        accepts_kw = "max_outcome_unknown_retries" in params or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+    except (TypeError, ValueError):
+        accepts_kw = True
+    if accepts_kw:
+        return fn(eval_argv, prompt, require_session_id=True, max_outcome_unknown_retries=0)
+    return fn(eval_argv, prompt, require_session_id=True)
+
+
+def dispatch_owner_eval_with_retry(
+    eval_argv: Sequence[str],
+    prompt: str,
+    *,
+    max_attempts: int = DEFAULT_OWNER_RETRY_ATTEMPTS,
+    fallback_eval_cmd: str | None = None,
+    retry_delay_seconds: float = 2.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> tuple[str, str]:
+    """Invoke primary owner dispatcher with bounded in-step retries and optional fallback."""
+    attempts = max(1, max_attempts)
+    last_exc: BaseException | None = None
+    for attempt in range(1, attempts + 1):
+        try:
+            return _call_owner_eval_single_attempt(eval_argv, prompt)
+        except (RuntimeError, subprocess.TimeoutExpired, TimeoutError) as exc:
+            if not _is_retryable_owner_eval_error(exc):
+                raise
+            last_exc = exc
+            if attempt < attempts and retry_delay_seconds > 0:
+                sleep_fn(retry_delay_seconds * attempt)
+    fb_raw = (
+        fallback_eval_cmd
+        if fallback_eval_cmd is not None
+        else os.environ.get("AIMBA_OWNER_FALLBACK_DISPATCHER_CMD", "")
+    ).strip()
+    if fb_raw:
+        return _call_owner_eval_single_attempt(shlex.split(fb_raw), prompt)
+    assert last_exc is not None
+    raise last_exc

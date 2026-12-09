@@ -1,0 +1,406 @@
+"""Regression tests for Round-1 hardening of decoupled promotion split (P1-1, P1-2, P2-1..P2-3)."""
+from __future__ import annotations
+
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, List, Sequence, Tuple
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+import scripts.ci.release_train as release_train  # noqa: E402
+from scripts.ci.release_train_promotion_entry import (  # noqa: E402
+    promote_approved_candidates,
+    run_decoupled_promotion_with_owner_gate,
+)
+from scripts.ci.release_train_promotion_split import PromotionCandidate  # noqa: E402
+from scripts.ci.release_train_selection import CandidatePR, REQUIRED_CHECKS  # noqa: E402
+from scripts.ci.test_release_train_promotion_split import (  # noqa: E402
+    PromotionSplitIntegrationTests as _SplitBase,
+    _make_review_verifier,
+    promote_decoupled_batch as _promote_decoupled_batch,
+)
+
+
+def _make_candidate_pr(
+    pr_number: int,
+    head_sha: str,
+    *,
+    base_branch: str = "main",
+    comments: Sequence[str] = ("APPROVE",),
+) -> CandidatePR:
+    return CandidatePR(
+        number=pr_number,
+        title=f"PR #{pr_number}",
+        head_sha=head_sha,
+        created_at="2026-12-09T02:00:00Z",
+        is_draft=False,
+        labels=[],
+        checks={k: "success" for k in REQUIRED_CHECKS},
+        comments=list(comments),
+        base_branch=base_branch,
+    )
+
+
+class ReleaseTrainPromotionSplitHardeningTests(unittest.TestCase):
+    """Hardening regressions built on real local bare/working Git repositories."""
+
+    setUp = _SplitBase.setUp
+    tearDown = _SplitBase.tearDown
+    _make_candidate_commit = _SplitBase._make_candidate_commit
+    _remote_ref = _SplitBase._remote_ref
+
+    def test_p1_1a_open_pr_based_on_today_branch_excludes_unpromoted_today_commits(self) -> None:
+        # today_branch has an unpromoted integrated commit that must NOT be smuggled onto main
+        self.git.run("checkout", "-B", self.today, self.base)
+        unpromoted_sha = self.git.commit("unpromoted-today.txt", "do-not-smuggle\n", "feat: unpromoted (#701)")
+        self.git.run("push", "origin", f"{self.today}:refs/heads/{self.today}")
+        self.git.run("fetch", "origin", f"refs/heads/{self.today}:refs/remotes/origin/{self.today}")
+
+        # Open PR #702 branches off today_branch and adds only its own file
+        self.git.run("checkout", "-B", "pr-702", unpromoted_sha)
+        pr702_sha = self.git.commit("pr702-only.txt", "safe\n", "feat: pr 702")
+        self.git.run("checkout", "main")
+
+        cand702 = PromotionCandidate(
+            sha=pr702_sha, pr_number=702, head_sha=pr702_sha, comments=("APPROVE",), subject="PR #702", is_open_pr=True,
+        )
+        res = _promote_decoupled_batch(
+            self.gh,
+            repo="oahcom/AiMemoryBrainArchitecture",
+            repo_dir=str(self.work),
+            today_branch=self.today,
+            tag_base="v2026.12.09",
+            candidates=[cand702],
+            lock_path=self.lock_path,
+            required_checks=("rust-workspace-test",),
+            review_verifier=_make_review_verifier({pr702_sha}),
+            verify_candidate_ci=lambda _sha, _sub: (True, []),
+            now=self.now,
+        )
+        self.assertTrue(res.promoted)
+        self.assertEqual(res.accepted_prs, (702,))
+        promoted_files = self.git.run("ls-tree", "-r", "--name-only", res.promoted_main).splitlines()
+        self.assertIn("pr702-only.txt", promoted_files)
+        self.assertNotIn("unpromoted-today.txt", promoted_files)
+
+    def test_p1_1b_open_pr_with_merge_commit_fails_closed_while_clean_pr_promotes(self) -> None:
+        # Build a merge commit inside open PR #703
+        self.git.run("checkout", "-B", "pr-703-side", self.base)
+        side_sha = self.git.commit("side-703.txt", "side\n", "feat: side")
+        self.git.run("checkout", "-B", "pr-703", self.base)
+        self.git.commit("mainline-703.txt", "mainline\n", "feat: mainline")
+        self.git.run("merge", "--no-ff", "-m", "merge side into pr-703", side_sha)
+        merge_head = self.git.run("rev-parse", "HEAD")
+        self.git.run("checkout", "main")
+
+        bad_merge = PromotionCandidate(
+            sha=merge_head, pr_number=703, head_sha=merge_head, comments=("APPROVE",), subject="PR #703", is_open_pr=True,
+        )
+        good_clean = self._make_candidate_commit(704, "clean-704.txt", "clean\n")
+
+        res = _promote_decoupled_batch(
+            self.gh,
+            repo="oahcom/AiMemoryBrainArchitecture",
+            repo_dir=str(self.work),
+            today_branch=self.today,
+            tag_base="v2026.12.09",
+            candidates=[bad_merge, good_clean],
+            lock_path=self.lock_path,
+            required_checks=("rust-workspace-test",),
+            review_verifier=_make_review_verifier({merge_head, good_clean.head_sha}),
+            verify_candidate_ci=lambda _sha, _sub: (True, []),
+            now=self.now,
+        )
+        self.assertTrue(res.promoted)
+        self.assertEqual(res.accepted_prs, (704,))
+        self.assertEqual(len(res.ejected), 1)
+        self.assertEqual(res.ejected[0].pr_number, 703)
+        self.assertIn("merge_commit_requires_linear_history", res.ejected[0].reason)
+
+    def test_p1_1c_open_pr_with_empty_and_already_promoted_commit_replays_cleanly(self) -> None:
+        # Advance main with a commit whose patch-id will also exist inside open PR #705
+        self.git.run("checkout", "main")
+        self.git.commit("already-on-main.txt", "shared-patch\n", "feat: already on main")
+        self.git.run("push", "origin", "main:refs/heads/main")
+        new_main = self.git.run("rev-parse", "HEAD")
+
+        # Open PR #705 branches from old base, has: (1) same patch as main, (2) empty commit, (3) new commit
+        self.git.run("checkout", "-B", "pr-705", self.base)
+        self.git.commit("already-on-main.txt", "shared-patch\n", "feat: dup patch")
+        subprocess.run(
+            ["git", "commit", "--allow-empty", "-m", "chore: empty trigger commit"],
+            cwd=self.work, check=True, capture_output=True, text=True,
+        )
+        pr705_head = self.git.commit("new-705.txt", "fresh\n", "feat: new 705 change")
+        self.git.run("checkout", "-B", "main", new_main)
+
+        cand705 = PromotionCandidate(
+            sha=pr705_head, pr_number=705, head_sha=pr705_head, comments=("APPROVE",), subject="PR #705", is_open_pr=True,
+        )
+        res = _promote_decoupled_batch(
+            self.gh,
+            repo="oahcom/AiMemoryBrainArchitecture",
+            repo_dir=str(self.work),
+            today_branch=self.today,
+            tag_base="v2026.12.09",
+            candidates=[cand705],
+            lock_path=self.lock_path,
+            required_checks=("rust-workspace-test",),
+            review_verifier=_make_review_verifier({pr705_head}),
+            verify_candidate_ci=lambda _sha, _sub: (True, []),
+            expected_main_sha=new_main,
+            now=self.now,
+        )
+        self.assertTrue(res.promoted)
+        self.assertEqual(res.accepted_prs, (705,))
+        self.assertEqual(res.ejected, ())
+        promoted_files = self.git.run("ls-tree", "-r", "--name-only", res.promoted_main).splitlines()
+        self.assertIn("new-705.txt", promoted_files)
+        self.assertIn("already-on-main.txt", promoted_files)
+
+    def test_p1_2_bisect_cache_hit_and_last_chunk_fail_sync_remote_staging_before_owner_gate(self) -> None:
+        # Case A: single chunk [711, 712] -> combined fails, left (711) passes & cached, right (712) fails & overwrites remote staging
+        c1 = self._make_candidate_commit(711, "ok-711.txt", "ok\n")
+        c2 = self._make_candidate_commit(712, "bad-712.txt", "bad\n")
+        pr1 = _make_candidate_pr(711, c1.head_sha)
+        pr2 = _make_candidate_pr(712, c2.head_sha)
+
+        observed_a: dict[str, str] = {}
+
+        def wait_ci_a(_get_checks: Any, sha: str, **_kw: Any) -> Tuple[bool, List[str]]:
+            files = self.git.run("ls-tree", "-r", "--name-only", sha).splitlines()
+            return ("bad-712.txt" not in files), ([] if "bad-712.txt" not in files else ["ci-fail-712"])
+
+        def owner_cb_a(target_sha: str, prs: Sequence[int], split_branch: str) -> Tuple[str, Any, Sequence[int]]:
+            observed_a["target_sha"] = target_sha
+            observed_a["remote_sha"] = self._remote_ref(f"refs/heads/{split_branch}")
+            return target_sha, SimpleNamespace(approved=True), list(prs)
+
+        res_a = promote_approved_candidates(
+            self.gh,
+            repo="oahcom/AiMemoryBrainArchitecture",
+            repo_dir=str(self.work),
+            lock_path=self.lock_path,
+            today_branch=self.today,
+            tag_base="v2026.12.09",
+            expected_main_sha=self.base,
+            accepted_prs=[711, 712],
+            candidate_prs=[pr1, pr2],
+            required_checks=("rust-workspace-test",),
+            review_verifier=_make_review_verifier({c1.head_sha, c2.head_sha}),
+            session_verifier=None,
+            batch_size=4,
+            timeout_per_pr=30,
+            now=self.now,
+            wait_for_checks=wait_ci_a,
+            on_promotion_started=lambda: None,
+            write_tx_checkpoint=release_train._write_tx_checkpoint,
+            clear_tx_checkpoint=release_train._clear_tx_checkpoint,
+            run_phase2_promotion=release_train.run_phase2_promotion,
+            owner_approval_callback=owner_cb_a,
+        )
+        self.assertTrue(res_a.promoted)
+        self.assertEqual(res_a.accepted_prs, (711,))
+        self.assertEqual(observed_a["remote_sha"], observed_a["target_sha"])
+
+        # Case B: batch_size=1 so chunk 1 ([713]) passes and last chunk ([714]) fails completely
+        self.git.run("fetch", "origin", "main")
+        base_b = self.git.run("rev-parse", "FETCH_HEAD")
+        self.git.run("checkout", "-B", "main", base_b)
+        self.base = base_b
+        c3 = self._make_candidate_commit(713, "ok-713.txt", "ok\n")
+        c4 = self._make_candidate_commit(714, "bad-714.txt", "bad\n")
+        pr3 = _make_candidate_pr(713, c3.head_sha)
+        pr4 = _make_candidate_pr(714, c4.head_sha)
+        observed_b: dict[str, str] = {}
+
+        def wait_ci_b(_get_checks: Any, sha: str, **_kw: Any) -> Tuple[bool, List[str]]:
+            files = self.git.run("ls-tree", "-r", "--name-only", sha).splitlines()
+            return ("bad-714.txt" not in files), ([] if "bad-714.txt" not in files else ["ci-fail-714"])
+
+        def owner_cb_b(target_sha: str, prs: Sequence[int], split_branch: str) -> Tuple[str, Any, Sequence[int]]:
+            observed_b["target_sha"] = target_sha
+            observed_b["remote_sha"] = self._remote_ref(f"refs/heads/{split_branch}")
+            return target_sha, SimpleNamespace(approved=True), list(prs)
+
+        res_b = promote_approved_candidates(
+            self.gh,
+            repo="oahcom/AiMemoryBrainArchitecture",
+            repo_dir=str(self.work),
+            lock_path=self.lock_path,
+            today_branch=self.today,
+            tag_base="v2026.12.09",
+            expected_main_sha=base_b,
+            accepted_prs=[713, 714],
+            candidate_prs=[pr3, pr4],
+            required_checks=("rust-workspace-test",),
+            review_verifier=_make_review_verifier({c3.head_sha, c4.head_sha}),
+            session_verifier=None,
+            batch_size=1,
+            timeout_per_pr=30,
+            now=self.now,
+            wait_for_checks=wait_ci_b,
+            on_promotion_started=lambda: None,
+            write_tx_checkpoint=release_train._write_tx_checkpoint,
+            clear_tx_checkpoint=release_train._clear_tx_checkpoint,
+            run_phase2_promotion=release_train.run_phase2_promotion,
+            owner_approval_callback=owner_cb_b,
+        )
+        self.assertTrue(res_b.promoted)
+        self.assertEqual(res_b.accepted_prs, (713,))
+        self.assertEqual(observed_b["remote_sha"], observed_b["target_sha"])
+
+    def test_p2_1_isolated_integrated_pr_forces_partial_batch_to_preserve_today_branch(self) -> None:
+        # today_branch has two integrated commits: 721 (good) -> 722 (bad evidence)
+        self.git.run("checkout", "-B", self.today, self.base)
+        sha1 = self.git.commit("int-721.txt", "one\n", "feat: int 721 (#721)")
+        sha2 = self.git.commit("int-722.txt", "two\n", "feat: int 722 (#722)")
+        self.git.run("push", "origin", f"{self.today}:refs/heads/{self.today}")
+        self.git.run("checkout", "main")
+
+        c1 = PromotionCandidate(sha=sha1, pr_number=721, head_sha=sha1, comments=("APPROVE",), is_open_pr=False)
+        c2 = PromotionCandidate(sha=sha2, pr_number=722, head_sha=sha2, comments=(), is_open_pr=False)
+
+        captured_tx: dict[str, Any] = {}
+        real_phase2 = release_train.run_phase2_promotion
+
+        def spy_phase2(gh: Any, cwd: str, tx: dict[str, Any], *args: Any, **kwargs: Any) -> str:
+            captured_tx.update(tx)
+            return real_phase2(gh, cwd, tx, *args, **kwargs)
+
+        res = _promote_decoupled_batch(
+            self.gh,
+            repo="oahcom/AiMemoryBrainArchitecture",
+            repo_dir=str(self.work),
+            today_branch=self.today,
+            tag_base="v2026.12.09",
+            candidates=[c1, c2],
+            lock_path=self.lock_path,
+            required_checks=("rust-workspace-test",),
+            review_verifier=_make_review_verifier({sha1}),
+            verify_candidate_ci=lambda _sha, _sub: (True, []),
+            run_phase2_promotion_fn=spy_phase2,
+            partial_batch=False,
+            now=self.now,
+        )
+        self.assertTrue(res.promoted)
+        self.assertEqual(res.accepted_prs, (721,))
+        self.assertTrue(captured_tx.get("partial_batch"))
+        self.assertEqual(self._remote_ref(f"refs/heads/{self.today}"), sha2)
+        self.assertFalse(any(branch == self.today and force for branch, force in self.gh.unlocks))
+
+    def test_p2_2_orphan_remote_staging_cleaned_when_first_push_times_out_after_server_update(self) -> None:
+        c1 = self._make_candidate_commit(731, "timeout-731.txt", "t\n")
+        pr1 = _make_candidate_pr(731, c1.head_sha)
+        real_git_remote = self.gh._git_remote
+        simulated_timeout_done = False
+
+        def flaky_git_remote(args: Sequence[str], *, cwd: str, timeout: int = 120) -> str:
+            nonlocal simulated_timeout_done
+            out = real_git_remote(args, cwd=cwd, timeout=timeout)
+            if not simulated_timeout_done and args and args[0] == "push" and "release-staging/split-" in " ".join(args):
+                simulated_timeout_done = True
+                raise TimeoutError("simulated client timeout after remote push succeeded")
+            return out
+
+        self.gh._git_remote = flaky_git_remote  # type: ignore[method-assign]
+        with self.assertRaisesRegex(TimeoutError, "simulated client timeout"):
+            promote_approved_candidates(
+                self.gh,
+                repo="oahcom/AiMemoryBrainArchitecture",
+                repo_dir=str(self.work),
+                lock_path=self.lock_path,
+                today_branch=self.today,
+                tag_base="v2026.12.09",
+                expected_main_sha=self.base,
+                accepted_prs=[731],
+                candidate_prs=[pr1],
+                required_checks=("rust-workspace-test",),
+                review_verifier=_make_review_verifier({c1.head_sha}),
+                session_verifier=None,
+                batch_size=4,
+                timeout_per_pr=30,
+                now=self.now,
+                wait_for_checks=lambda *_a, **_kw: (True, []),
+                on_promotion_started=lambda: None,
+                write_tx_checkpoint=release_train._write_tx_checkpoint,
+                clear_tx_checkpoint=release_train._clear_tx_checkpoint,
+                run_phase2_promotion=release_train.run_phase2_promotion,
+                owner_approval_callback=lambda sha, prs, *_r: (sha, SimpleNamespace(approved=True), list(prs)),
+            )
+        remote_heads = subprocess.run(
+            ["git", "--git-dir", str(self.bare), "for-each-ref", "--format=%(refname)", "refs/heads/release-staging/"],
+            check=True, capture_output=True, text=True,
+        ).stdout.strip()
+        self.assertEqual(remote_heads, "")
+
+    def test_p2_3_eject_pr_api_failure_after_phase2_does_not_abort_or_drop_skipped(self) -> None:
+        # Advance main with a commit so PR #743 will be skipped as idempotent
+        self.git.run("checkout", "main")
+        self.git.commit("pre-743.txt", "already\n", "feat: pre 743")
+        self.git.run("push", "origin", "main:refs/heads/main")
+        new_main = self.git.run("rev-parse", "HEAD")
+
+        c_dup = self._make_candidate_commit(743, "pre-743.txt", "already\n")
+        self.base = new_main
+        c_good = self._make_candidate_commit(741, "good-741.txt", "good\n")
+        c_bad = self._make_candidate_commit(742, "bad-742.txt", "bad\n")
+        pr_good = _make_candidate_pr(741, c_good.head_sha)
+        pr_bad = _make_candidate_pr(742, c_bad.head_sha, comments=())
+        pr_dup = _make_candidate_pr(743, c_dup.head_sha)
+
+        def failing_eject(pr_num: int, reason: str) -> None:
+            raise RuntimeError(f"transient 502 while ejecting #{pr_num}: {reason}")
+
+        self.gh.eject_pr = failing_eject  # type: ignore[method-assign]
+        ejected_list: List[dict[str, Any]] = []
+        skipped_list: List[Tuple[int, str]] = []
+
+        _sha, accepted, _dec, _diag, _owners, _chief, tag, promoted = run_decoupled_promotion_with_owner_gate(
+            self.gh,
+            repo="oahcom/AiMemoryBrainArchitecture",
+            repo_dir=str(self.work),
+            lock_path=self.lock_path,
+            today_branch=self.today,
+            staging_branch=self.today.replace("release/", "release-staging/", 1),
+            tag_base="v2026.12.09",
+            main_sha=new_main,
+            last_good_sha=new_main,
+            integrated_prs=[],
+            surviving_prs=[pr_good, pr_bad, pr_dup],
+            active_required=("rust-workspace-test",),
+            timeout_per_pr=30,
+            batch_size=4,
+            target_now=self.now,
+            chatgpt_eval_cmd=None,
+            approval_issue=None,
+            session_db=None,
+            ejected=ejected_list,
+            skipped=skipped_list,
+            push_staging_fn=lambda: None,
+            wait_for_checks_fn=lambda *_a, **_kw: (True, []),
+            verify_review_evidence_fn=_make_review_verifier({c_good.head_sha}),
+            session_verifier=None,
+            verify_owner_session_fn=lambda *_a, **_kw: (True, "ok"),
+            run_owner_approval_gate_fn=lambda _g, _r, _d, _m, _i, tsha, _tb, _sb, gi, gs, *_a, **_k: (
+                tsha, [p.number for p in [*gi, *gs]], SimpleNamespace(approved=True), [], [], "A"
+            ),
+            on_promotion_started=lambda: None,
+            write_tx_checkpoint_fn=release_train._write_tx_checkpoint,
+            clear_tx_checkpoint_fn=release_train._clear_tx_checkpoint,
+            run_phase2_promotion_fn=release_train.run_phase2_promotion,
+        )
+        self.assertTrue(promoted)
+        self.assertIsNotNone(tag)
+        self.assertEqual(accepted, [741])
+        self.assertTrue(any(item["number"] == 742 for item in ejected_list))
+        self.assertEqual(skipped_list, [(743, "already_promoted_patch_id")])
+
+
+if __name__ == "__main__":
+    unittest.main()

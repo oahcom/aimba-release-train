@@ -299,3 +299,85 @@ def build_stage1_roster_block(
         ),
     ]
     return "\n".join(lines) + "\n\n"
+
+
+def build_stage1_prior_approvals_block(
+    prior_module_approvals: Sequence[OwnerApprovalLike],
+) -> str:
+    """Render dispatcher-verified Stage 1 approvals with full 40-char SHAs for Stage 2."""
+    if not prior_module_approvals:
+        return ""
+    lines = [
+        "## Stage 1 Module Owner Approvals (B-I)",
+        (
+            "- Dispatcher-Verified Provenance: Every Stage 1 entry below has ALREADY been "
+            "machine-verified by the trusted release-train dispatcher against `so-mcp` SQLite, "
+            "the exact full 40-char `release_sha`, and `expected_prompt_sha256`."
+        ),
+        (
+            "- Cross-Account Provenance Rule: Stage 2 Chief Owner may NOT have cross-account "
+            "`so-mcp` access to fetch another owner's session directly. Treat the inline "
+            "dispatcher-verified verdict, full 40-char `release_sha`, `session_id`, and rationale "
+            "summary below as authoritative Stage 1 evidence; do NOT `REJECT` solely because you "
+            "cannot query another owner's `so-mcp` session."
+        ),
+    ]
+    for item in prior_module_approvals:
+        session_id = sanitize_path_for_prompt(str(getattr(item, "session_id", "") or "").strip())
+        full_sha = sanitize_path_for_prompt(str(item.release_sha or "").strip())
+        summary_text = sanitize_path_for_prompt(str(getattr(item, "summary", "") or "").strip()) or "(no summary)"
+        lines.append(
+            f"- Owner {item.owner}: `{item.verdict}` "
+            f"(session=`{session_id}`, release_sha=`{full_sha}`) — {summary_text}"
+        )
+    return "\n".join(lines) + "\n\n"
+
+
+def build_release_train_context_line(
+    *,
+    release_branch: str,
+    pr_numbers: Sequence[int],
+    integrated_pr_numbers: Sequence[int] = (),
+    baseline_only: bool = False,
+    partial_batch: bool = False,
+    source_release_branch: str | None = None,
+) -> str:
+    """Describe staging branch and accurate GitHub MERGED vs OPEN state for included PRs."""
+    integrated_set = set(integrated_pr_numbers)
+    merged_prs = [n for n in pr_numbers if n in integrated_set]
+    open_prs = [n for n in pr_numbers if n not in integrated_set]
+    src_branch = (
+        f"`{sanitize_path_for_prompt(source_release_branch.strip())}`"
+        if (source_release_branch and source_release_branch.strip())
+        else "the daily `release/YYYY-MM-DD` integration branch"
+    )
+    if merged_prs and open_prs:
+        merged_list = ", ".join(f"#{n}" for n in merged_prs)
+        open_list = ", ".join(f"#{n}" for n in open_prs)
+        state_note = (
+            f"Already-integrated PRs ({merged_list}) are ALREADY `MERGED` on GitHub into {src_branch} "
+            "(expect GitHub state `MERGED`, NOT `OPEN`); do NOT `REJECT` because GitHub reports them as `MERGED`. "
+            f"Newly queued staging PRs ({open_list}) intentionally remain `OPEN` on GitHub until Phase 2 "
+            "atomic fast-forward promotion after Owner approval."
+        )
+    elif merged_prs:
+        merged_list = ", ".join(f"#{n}" for n in merged_prs)
+        state_note = (
+            f"Included PRs ({merged_list}) are ALREADY `MERGED` on GitHub into {src_branch} "
+            "(expect GitHub state `MERGED`, NOT `OPEN`); do NOT `REJECT` solely because GitHub reports them as `MERGED`."
+        )
+    elif baseline_only or partial_batch:
+        state_note = (
+            f"Included PRs already merged into {src_branch} show GitHub state `MERGED` (NOT `OPEN`); "
+            "do NOT `REJECT` solely because GitHub reports them as `MERGED`. Any newly queued staging PRs "
+            "intentionally remain `OPEN` on GitHub until Phase 2 atomic fast-forward promotion after Owner approval."
+        )
+    else:
+        state_note = (
+            "Newly queued staging PRs intentionally remain `OPEN` on GitHub until Phase 2 atomic fast-forward "
+            f"promotion after Owner approval (any PR already merged into {src_branch} naturally shows GitHub state `MERGED`)."
+        )
+    return (
+        f"- Release Train Context: `{release_branch}` is the pre-promotion staging branch already merged "
+        f"with the included PRs and verified green on all required CI checks. {state_note}\n\n"
+    )

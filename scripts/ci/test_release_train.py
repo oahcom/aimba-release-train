@@ -1101,6 +1101,7 @@ class ReleaseTrainTests(unittest.TestCase):
             def run_scenario(scenario_name: str, setup_comments_and_db) -> dict:
                 # Reset bare origin/main to clean main_sha before each scenario
                 subprocess.run(["git", "update-ref", "refs/heads/main", main_sha], cwd=bare, check=True)
+                active_staging["branch"] = today_branch_test.replace("release/", "release-staging/", 1)
                 db = root / f"work-items-{scenario_name}.sqlite3"
                 if db.exists():
                     db.unlink()
@@ -1124,6 +1125,9 @@ class ReleaseTrainTests(unittest.TestCase):
                     out = real_run(self_gh, ["git", *rewritten], **kwargs)
                     if len(subargs) >= 3 and subargs[0] == "push" and "release-staging/" in subargs[-1] and not subargs[-1].startswith(":"):
                         state["cand_sha"] = real_run(self_gh, ["git", "rev-parse", "HEAD"], cwd=kwargs.get("cwd")).strip()
+                        refspec = str(subargs[-1])
+                        target_ref = refspec.split(":", 1)[1] if ":" in refspec else refspec
+                        active_staging["branch"] = target_ref.removeprefix("refs/heads/")
                     return out
 
                 def fake_run(self_gh, args, *, input_text=None, cwd=None, env=None):
@@ -1183,6 +1187,7 @@ class ReleaseTrainTests(unittest.TestCase):
             # Pin release calendar inputs so the adversarial scenarios are independent
             # of runner timezone, wall clock, and midnight boundaries.
             today_branch_test = "release/2026-12-04"
+            active_staging = {"branch": today_branch_test.replace("release/", "release-staging/", 1)}
 
             def _canonical_owner_prompt(owner: str, sha: str, prior_approvals=None) -> str:
                 diff_stat = subprocess.run(
@@ -1193,7 +1198,7 @@ class ReleaseTrainTests(unittest.TestCase):
                     work,
                     owner,
                     owners_cfg_test,
-                    release_branch=today_branch_test.replace("release/", "release-staging/", 1),
+                    release_branch=active_staging["branch"],
                     release_sha=sha,
                     pr_numbers=[101],
                     changed_files=["crates/lib.rs"],

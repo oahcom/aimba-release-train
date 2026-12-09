@@ -34,6 +34,12 @@ AST_GATE_FILES = SPLIT_FILES + (
     "release_train_status.py",
     "release_train_boarding.py",
     "release_train_check_runs.py",
+    "release_train_owner_dispatch.py",
+    "release_train_owner_rejection.py",
+    "release_train_pr_gate.py",
+    "release_train_promotion_entry.py",
+    "release_train_promotion_isolation.py",
+    "release_train_promotion_split.py",
     "gh_transient_retry.py",
     "gh_rate_limit.py",
     "gh_rest_helpers.py",
@@ -543,6 +549,12 @@ class ReleaseTrainSplitCompatTest(unittest.TestCase):
             "release_train_integration",
             "release_train_integration_diagnostics",
             "release_train_reply_resolver",
+            "release_train_owner_dispatch",
+            "release_train_owner_rejection",
+            "release_train_pr_gate",
+            "release_train_promotion_entry",
+            "release_train_promotion_isolation",
+            "release_train_promotion_split",
         )
         failures: list[str] = []
         for mod in modules:

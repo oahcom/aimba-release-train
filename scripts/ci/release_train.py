@@ -78,6 +78,7 @@ from release_train_evidence import (
 from release_train_check_runs import fetch_check_runs
 from release_train_github import GitHubCLI, wait_for_required_checks
 from release_train_integration import (
+    _invoke_audit_integrated_commits,
     audit_integrated_commits,
     build_integration_protection_payload,
     diagnose_nonstandard_pr_bases,
@@ -116,6 +117,7 @@ from release_train_orchestration import (
     clone_main_for_staging,
     resolve_integration_session_verifier,
     resolve_review_session_verifier,
+    run_owner_gate_and_promotion,
     unlock_today_branch_if_unpromoted,
 )
 from release_train_owner_gate import (
@@ -125,6 +127,7 @@ from release_train_owner_gate import (
     run_staging_integration_batches,
 )
 from release_train_phase2 import run_phase2_promotion
+from release_train_promotion_entry import promote_approved_candidates, run_decoupled_promotion_with_owner_gate
 from release_train_selection import (
     BLOCKING_LABELS,
     CST,
@@ -145,7 +148,6 @@ from release_train_selection import (
     select_eligible_prs,
 )
 
-
 def _get_release_train_status() -> Any:
     """Lazy singleton import of release_train_status to avoid circular imports during module load."""
     existing = sys.modules.get("release_train_status") or sys.modules.get("scripts.ci.release_train_status")
@@ -158,12 +160,10 @@ def _get_release_train_status() -> Any:
     sys.modules.setdefault("scripts.ci.release_train_status", _rts)
     return _rts
 
-
 def __getattr__(name: str) -> Any:
     if name == "release_train_status":
         return _get_release_train_status()
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
 
 def _emit_integration_diagnostics(
     gh: Any,
@@ -178,22 +178,6 @@ def _emit_integration_diagnostics(
         diagnose_superseded_fn=diagnose_superseded_integrations,
         diagnose_nonstandard_fn=diagnose_nonstandard_pr_bases,
     )
-
-
-def _invoke_audit_integrated_commits(
-    audit_fn: Any, commits: Any, fetch_meta: Any, verify_fn: Any, candidates: Dict[str, Any],
-) -> Any:
-    target = getattr(audit_fn, "side_effect", None)
-    try:
-        params = inspect.signature(target if callable(target) else audit_fn).parameters
-    except (TypeError, ValueError):
-        kwargs = candidates
-    else:
-        kwargs = candidates if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()) else {
-            k: v for k, v in candidates.items() if k in params and params[k].kind != inspect.Parameter.POSITIONAL_ONLY
-        }
-    return audit_fn(commits, fetch_meta, verify_fn, **kwargs)
-
 
 def _parse_release_date(value: str) -> date:
     if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
@@ -221,6 +205,7 @@ def _audit_integration_stage(
     push_staging_fn: Callable[[], None],
     max_commits: int = 0,
     batch_state: Optional[Dict[str, Any]] = None,
+    integrated_commit_shas_out: Optional[Dict[int, str]] = None,
 ) -> Tuple[str, List[CandidatePR]]:
     if not ctx.today_branch_exists:
         return main_sha, []
@@ -245,6 +230,7 @@ def _audit_integration_stage(
         verify_review_evidence_fn=verify_review_evidence,
         max_commits=max_commits,
         batch_state=batch_state,
+        integrated_commit_shas_out=integrated_commit_shas_out,
     )
 
 
@@ -256,6 +242,9 @@ def _execute_staging_and_promotion(
     skipped: Sequence[Tuple[int, str]],
     *,
     integration_sess_verifier: Optional[Callable[[str, str], Tuple[bool, str]]],
+    sess_verifier: Any,
+    require_review_evidence: bool,
+    target_now: datetime,
     timeout_per_pr: int,
     batch_size: int,
     effective_max_commits: int = 0,
@@ -290,11 +279,13 @@ def _execute_staging_and_promotion(
             )
         )
         batch_state: Dict[str, Any] = {}
+        integrated_commit_shas: Dict[int, str] = {}
         integration_base_sha, integrated_prs = _audit_integration_stage(
             gh, ctx, tmpdir, main_sha, staging_branch, active_required,
             timeout_per_pr=timeout_per_pr, integration_sess_verifier=integration_sess_verifier,
             ejected=ejected, push_staging_fn=_push_staging_branch,
             max_commits=effective_max_commits, batch_state=batch_state,
+            integrated_commit_shas_out=integrated_commit_shas,
         )
         partial_batch = bool(batch_state.get("partial_batch"))
         last_good_sha = integration_base_sha
@@ -311,30 +302,33 @@ def _execute_staging_and_promotion(
                 ejected=ejected, bisect_batch_fn=bisect_batch,
             )
             (
-                last_good_sha, accepted, approval_decision,
-                approval_diagnostics, impacted_module_owners, chief_owner,
-            ) = run_owner_approval_gate(
-                gh, ctx.repo, tmpdir, main_sha, integration_base_sha, last_good_sha,
-                ctx.today_branch, staging_branch, integrated_prs, surviving_prs, active_required,
-                timeout_per_pr=timeout_per_pr, chatgpt_eval_cmd=chatgpt_eval_cmd,
-                approval_issue=approval_issue, session_db=session_db,
-                push_staging_fn=_push_staging_branch, wait_for_checks_fn=wait_for_required_checks,
-                ejected=ejected, verify_owner_session_fn=verify_owner_session_in_sqlite,
+                last_good_sha, accepted, approval_decision, approval_diagnostics,
+                impacted_module_owners, chief_owner, release_tag,
+            ) = run_owner_gate_and_promotion(
+                gh, ctx, guard_state, tmpdir,
+                main_sha=main_sha, integration_base_sha=integration_base_sha,
+                last_good_sha=last_good_sha, staging_branch=staging_branch,
+                integrated_prs=integrated_prs, surviving_prs=surviving_prs,
+                active_required=active_required, timeout_per_pr=timeout_per_pr,
+                batch_size=batch_size, target_now=target_now,
+                chatgpt_eval_cmd=chatgpt_eval_cmd, approval_issue=approval_issue,
+                session_db=session_db, ejected=ejected, skipped=skipped,
+                partial_batch=partial_batch, integrated_commit_shas=integrated_commit_shas,
+                require_review_evidence=require_review_evidence, sess_verifier=sess_verifier,
+                push_staging_fn=_push_staging_branch,
+                wait_for_checks_fn=wait_for_required_checks,
+                verify_review_evidence_fn=verify_review_evidence,
+                verify_owner_session_fn=verify_owner_session_in_sqlite,
+                run_owner_approval_gate_fn=run_owner_approval_gate,
+                run_decoupled_promotion_fn=run_decoupled_promotion_with_owner_gate,
+                promote_fn=promote_approved_candidates,
+                execute_phase2_fn=execute_phase2_promotion_with_toctou,
+                format_release_notes_fn=format_release_notes,
+                run_phase2_promotion_fn=run_phase2_promotion,
+                retarget_open_prs_fn=retarget_open_prs,
+                write_tx_checkpoint_fn=_write_tx_checkpoint,
+                clear_tx_checkpoint_fn=_clear_tx_checkpoint,
             )
-            if approval_decision is not None and approval_decision.approved and last_good_sha != main_sha:
-                release_tag = execute_phase2_promotion_with_toctou(
-                    gh, ctx.repo, tmpdir, ctx.lock_path,
-                    tag_base=ctx.tag_base, today_branch=ctx.today_branch, next_branch=ctx.next_branch,
-                    main_sha=main_sha, last_good_sha=last_good_sha,
-                    accepted=accepted, ejected=ejected, skipped=skipped,
-                    approval_decision=approval_decision, active_required=active_required,
-                    on_promotion_started=lambda: setattr(guard_state, "promotion_started", True),
-                    partial_batch=partial_batch,
-                    format_release_notes_fn=format_release_notes,
-                    run_phase2_promotion_fn=run_phase2_promotion, retarget_open_prs_fn=retarget_open_prs,
-                    write_tx_checkpoint_fn=_write_tx_checkpoint, clear_tx_checkpoint_fn=_clear_tx_checkpoint,
-                )
-                guard_state.promoted = True
         finally:
             staging_guard.close()
 
@@ -449,6 +443,9 @@ def run_release_train(
         return _execute_staging_and_promotion(
             gh, ctx, guard_state, eligible, skipped,
             integration_sess_verifier=integration_sess_verifier,
+            sess_verifier=sess_verifier,
+            require_review_evidence=require_review_evidence,
+            target_now=target_now,
             timeout_per_pr=timeout_per_pr, batch_size=batch_size,
             effective_max_commits=effective_max_commits,
             chatgpt_eval_cmd=chatgpt_eval_cmd, approval_issue=approval_issue,
@@ -479,7 +476,6 @@ def ensure_branch_locks(
         load_tx_checkpoint_fn=_load_tx_checkpoint, validate_checkpoint_fn=_validate_checkpoint_for_watchdog,
     )
 
-
 def emergency_revert_tag(
     repo: str,
     tag: str,
@@ -497,7 +493,6 @@ def emergency_revert_tag(
         load_required_checks_fn=load_required_checks,
         wait_for_required_checks_fn=wait_for_required_checks,
     )
-
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Run daily AIMBA release train (release/YYYY-MM-DD -> main)")
@@ -561,7 +556,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0
-
 
 if __name__ == "__main__":
     raise SystemExit(main())
