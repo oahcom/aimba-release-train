@@ -356,7 +356,7 @@ def find_verified_owner_session_in_sqlite(
                     return None
                 try:
                     args_obj = json.loads(raw_args)
-                except (json.JSONDecodeError, TypeError):
+                except (json.JSONDecodeError, TypeError, UnicodeDecodeError):
                     return None
                 if not isinstance(args_obj, dict):
                     return None
