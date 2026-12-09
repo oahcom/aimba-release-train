@@ -8,6 +8,7 @@ import os
 import threading
 import time
 import unittest
+from unittest import mock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -47,6 +48,9 @@ class State:
         self.redirect_verifier = False
         self.oidc_delay = 0
         self.verifier_delay = 0
+        self.next_link_override = None
+        self.infinite_pages = False
+        self.raw_comments_body = None
         self.requests = []
         self.lock = threading.Lock()
 
@@ -87,9 +91,19 @@ class Handler(BaseHTTPRequestHandler):
             if state.github_status != 200:
                 self.send_json(state.github_status, {"message": "unavailable"})
                 return
+            if state.raw_comments_body is not None:
+                self.send_json(200, state.raw_comments_body)
+                return
             page = int(parse_qs(parsed.query).get("page", ["1"])[0])
             headers = {}
-            if page == 1:
+            if state.next_link_override is not None:
+                headers["Link"] = state.next_link_override
+            elif state.infinite_pages:
+                headers["Link"] = (
+                    f'<http://127.0.0.1:{self.server.server_port}'
+                    f'/repos/o/r/issues/7/comments?per_page=100&page={page + 1}>; rel="next"'
+                )
+            elif page == 1:
                 headers["Link"] = (
                     f'<http://127.0.0.1:{self.server.server_port}'
                     '/repos/o/r/issues/7/comments?per_page=100&page=2>; rel="next"'
@@ -139,10 +153,10 @@ class GateTests(unittest.TestCase):
             "ACTIONS_ID_TOKEN_REQUEST_TOKEN": OIDC_REQUEST_TOKEN,
         }
 
-    def run_gate(self, *, comments=None, verifier_url=None, allow=True, timeout=2):
+    def run_gate(self, *, comments=None, verifier_url=None, allow=True, timeout=2, repo="o/r"):
         if comments is not None:
             self.state.comments = comments
-        argv = ["--repo", "o/r", "--pr-number", "7", "--head-sha", SHA,
+        argv = ["--repo", repo, "--pr-number", "7", "--head-sha", SHA,
                 "--verifier-url", verifier_url or self.base,
                 "--oidc-audience", "provenance-ci", "--github-api-url", self.base,
                 "--timeout", str(timeout)]
@@ -221,87 +235,149 @@ class GateTests(unittest.TestCase):
                 self.assert_no_secrets(out + err)
 
     def test_all_three_identity_collisions_fail_before_oidc(self):
-        for left, right in (("worker_session", "reviewer_1"),
-                            ("worker_session", "reviewer_2"),
-                            ("reviewer_1", "reviewer_2")):
-            with self.subTest(left=left, right=right):
+        upper_r1 = IDS["reviewer_1"].upper()
+        upper_r2 = IDS["reviewer_2"].upper()
+        cases = [
+            ("worker==r1", {"worker_session": IDS["reviewer_1"]}),
+            ("worker==r2", {"worker_session": IDS["reviewer_2"]}),
+            ("r1==r2", {"reviewer_2": IDS["reviewer_1"]}),
+            ("worker_upper==r1_lower", {"worker_session": upper_r1}),
+            ("r1_upper==r2_lower", {"reviewer_1": upper_r1, "reviewer_2": IDS["reviewer_1"]}),
+            ("r1_lower==r2_upper", {"reviewer_1": IDS["reviewer_2"], "reviewer_2": upper_r2}),
+        ]
+        for name, overrides in cases:
+            with self.subTest(name=name):
+                self.setUp()
                 obj = dict(IDS)
-                if left == "worker_session":
-                    obj["worker_session"] = IDS[right]
-                else:
-                    obj["reviewer_2"] = obj["reviewer_1"]
+                obj.update(overrides)
                 code, out, err = self.run_gate(comments=[[{"body": self.marker(**obj)}], []])
-                self.assertNotEqual(code, 0)
+                self.assertEqual(code, 1)
                 self.assertIn("SESSION_ISOLATION_VIOLATION", err)
                 self.assertFalse(any(r[0] == "GET" and r[1].startswith("/oidc")
                                      for r in self.state.requests))
                 self.assert_no_secrets(out + err)
 
+    def test_uppercase_session_ids_normalized_and_duplicate_reply_sha_rejected_before_oidc(self):
+        comments = [[{"body": self.marker(
+            worker_session="GEMINI-WORKER-001",
+            reviewer_1=IDS["reviewer_1"].upper(),
+            reviewer_2=IDS["reviewer_2"].upper(),
+        )}], []]
+        code, out, err = self.run_gate(comments=comments)
+        self.assertEqual(code, 0, err)
+        post = next(r for r in self.state.requests if r[0] == "POST")
+        payload = json.loads(post[3])
+        self.assertEqual(payload["worker_session"], "gemini-worker-001")
+        self.assertEqual(payload["reviewer_1"], IDS["reviewer_1"])
+        self.assertEqual(payload["reviewer_2"], IDS["reviewer_2"])
+        self.assert_no_secrets(out + err)
+
+        self.setUp()
+        dup_comments = [[{"body": self.marker(reviewer_2_reply_sha256=IDS["reviewer_1_reply_sha256"])}], []]
+        code, out, err = self.run_gate(comments=dup_comments)
+        self.assertEqual(code, 1)
+        self.assertIn("REVIEWER_REPLY_DIGEST_DUPLICATE", err)
+        self.assertFalse(any(r[0] == "GET" and r[1].startswith("/oidc")
+                             for r in self.state.requests))
+        self.assert_no_secrets(out + err)
+
+    def test_historical_and_malformed_comments_do_not_block_valid_current_evidence(self):
+        comments = [
+            [
+                {"body": "<!-- AIMBA_REVIEW_EVIDENCE: {\"head_sha\":\"" + "b" * 40 + "\",\"verdict\":\"APPROVE_2X\"} -->"},
+                {"body": "<!-- AIMBA_REVIEW_EVIDENCE: {broken} -->"},
+                {"body": "<!-- AIMBA_REVIEW_EVIDENCE: {\"head_sha\":\"abc\"} -->"},
+            ],
+            [{"body": self.marker()}],
+        ]
+        code, out, err = self.run_gate(comments=comments)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(err, "")
+        self.assert_no_secrets(out + err)
+
     def test_digest_and_verdict_validation(self):
-        for field, value in (("reviewer_1_prompt_sha256", "x" * 64),
-                             ("reviewer_2_reply_sha256", "f" * 63),
-                             ("verdict", "APPROVE")):
+        for field, value, expected in (("reviewer_1_prompt_sha256", "x" * 64, "EVIDENCE_DIGEST_INVALID"),
+                                       ("reviewer_2_reply_sha256", "f" * 63, "EVIDENCE_DIGEST_INVALID"),
+                                       ("verdict", "APPROVE", "EVIDENCE_VERDICT_INVALID")):
             with self.subTest(field=field):
+                self.setUp()
                 code, out, err = self.run_gate(comments=[[{"body": self.marker(**{field: value})}], []])
-                self.assertNotEqual(code, 0)
+                self.assertEqual(code, 1)
+                self.assertIn(expected, err)
                 self.assert_no_secrets(out + err)
 
     def test_missing_github_and_oidc_environment(self):
-        for key in ("GITHUB_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_URL"):
+        for key, expected in (("GITHUB_TOKEN", "GITHUB_TOKEN_MISSING"),
+                              ("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "OIDC_ENV_MISSING"),
+                              ("ACTIONS_ID_TOKEN_REQUEST_URL", "OIDC_ENV_MISSING")):
             with self.subTest(key=key):
+                self.setUp()
                 self.env[key] = None
                 code, out, err = self.run_gate()
-                self.assertNotEqual(code, 0)
+                self.assertEqual(code, 1)
+                self.assertIn(expected, err)
                 self.assert_no_secrets(out + err)
-                self.setUp()
 
     def test_oidc_http_errors_invalid_json_and_empty_value(self):
-        for status, body in ((401, {"message": "unauthorized"}),
-                             (500, {"message": "failed"}),
-                             (200, b"not-json"), (200, {"value": ""}),
-                             (200, {"value": "only.two"})):
+        cases = [
+            (401, {"message": "unauthorized"}, "OIDC_TOKEN_HTTP_ERROR"),
+            (500, {"message": "failed"}, "OIDC_TOKEN_HTTP_ERROR"),
+            (200, b"not-json", "JSON_INVALID"),
+            (200, {"value": ""}, "OIDC_TOKEN_INVALID"),
+            (200, {"value": "only.two"}, "OIDC_TOKEN_INVALID"),
+            (200, {"value": "hdr.pay+load.sig"}, "OIDC_TOKEN_INVALID"),
+            (200, {"value": "hdr.pay load.sig"}, "OIDC_TOKEN_INVALID"),
+        ]
+        for status, body, expected in cases:
             with self.subTest(status=status, body=body):
+                self.setUp()
                 self.state.oidc_status, self.state.oidc_body = status, body
                 code, out, err = self.run_gate()
-                self.assertNotEqual(code, 0)
+                self.assertEqual(code, 1)
+                self.assertIn(expected, err)
                 self.assert_no_secrets(out + err)
 
     def test_oidc_timeout_and_redirect(self):
         self.state.oidc_delay = 1.5
         code, out, err = self.run_gate(timeout=1)
-        self.assertNotEqual(code, 0)
+        self.assertEqual(code, 1)
+        self.assertIn("HTTP_REQUEST_FAILED", err)
         self.assert_no_secrets(out + err)
-        self.state.oidc_delay = 0
+        self.setUp()
         self.state.redirect_oidc = True
         code, out, err = self.run_gate()
-        self.assertNotEqual(code, 0)
+        self.assertEqual(code, 1)
         self.assertIn("REDIRECT_REJECTED", err)
         self.assert_no_secrets(out + err)
 
     def test_verifier_rejects_all_nonverified_responses(self):
         cases = [
-            (200, {"verified": False, "error_code": "ACCOUNT_ISOLATION_VIOLATION"}),
-            (200, {"verified": "true", "error_code": None}),
-            (403, {"verified": False, "error_code": "OIDC_CLAIM_MISMATCH"}),
-            (503, {"verified": False, "error_code": "PROVENANCE_DB_UNAVAILABLE"}),
-            (200, b"bad-json"), (200, {"verified": True, "error_code": "NOT_NULL"}),
+            (200, {"verified": False, "error_code": "ACCOUNT_ISOLATION_VIOLATION"}, "PROVENANCE_NOT_VERIFIED"),
+            (200, {"verified": "true", "error_code": None}, "PROVENANCE_NOT_VERIFIED"),
+            (403, {"verified": False, "error_code": "OIDC_CLAIM_MISMATCH"}, "VERIFIER_HTTP_ERROR"),
+            (503, {"verified": False, "error_code": "PROVENANCE_DB_UNAVAILABLE"}, "VERIFIER_HTTP_ERROR"),
+            (200, b"bad-json", "JSON_INVALID"),
+            (200, {"verified": True, "error_code": "NOT_NULL"}, "PROVENANCE_NOT_VERIFIED"),
         ]
-        for status, body in cases:
+        for status, body, expected in cases:
             with self.subTest(status=status, body=body):
+                self.setUp()
                 self.state.verifier_status, self.state.verifier_body = status, body
                 code, out, err = self.run_gate()
-                self.assertNotEqual(code, 0)
+                self.assertEqual(code, 1)
+                self.assertIn(expected, err)
                 self.assert_no_secrets(out + err)
 
     def test_verifier_timeout_and_redirect(self):
         self.state.verifier_delay = 1.5
         code, out, err = self.run_gate(timeout=1)
-        self.assertNotEqual(code, 0)
+        self.assertEqual(code, 1)
+        self.assertIn("HTTP_REQUEST_FAILED", err)
         self.assert_no_secrets(out + err)
-        self.state.verifier_delay = 0
+        self.setUp()
         self.state.redirect_verifier = True
         code, out, err = self.run_gate()
-        self.assertNotEqual(code, 0)
+        self.assertEqual(code, 1)
         self.assertIn("REDIRECT_REJECTED", err)
         self.assert_no_secrets(out + err)
 
@@ -320,31 +396,72 @@ class GateTests(unittest.TestCase):
         self.assert_no_secrets(out + err)
 
     def test_https_policy_and_loopback_allowlist(self):
-        with self.assertRaises(gate.GateError):
-            gate._url("http://127.0.0.1:1234", False, require_https=False)
-        with self.assertRaises(gate.GateError):
-            gate._url("http://example.com", True, require_https=False)
-        with self.assertRaises(gate.GateError):
-            gate._url("https://user:pass@example.com/path", True)
-        with self.assertRaises(gate.GateError):
-            gate._url("https://example.com/path#fragment", True)
-        with self.assertRaises(gate.GateError):
-            gate._url("http://[::1]:1234", False, require_https=False)
-        self.assertEqual(gate._url("http://localhost:1234", True,
-                                   require_https=False).hostname, "localhost")
-        self.assertEqual(gate._url("http://[::1]:1234", True,
-                                   require_https=False).hostname, "::1")
+        for url, allow, expected in (
+            ("http://127.0.0.1:1234", False, "URL_SCHEME_REJECTED"),
+            ("http://example.com", True, "INSECURE_HOST_REJECTED"),
+            ("https://user:pass@example.com/path", True, "URL_INVALID"),
+            ("https://example.com/path#fragment", True, "URL_INVALID"),
+            ("http://[::1]:1234", False, "URL_SCHEME_REJECTED"),
+        ):
+            with self.subTest(url=url):
+                with self.assertRaises(gate.GateError) as ctx:
+                    gate._url(url, allow)
+                self.assertEqual(str(ctx.exception), expected)
+        self.assertEqual(gate._url("http://localhost:1234", True).hostname, "localhost")
+        self.assertEqual(gate._url("http://[::1]:1234", True).hostname, "::1")
+
+    def test_repo_rejects_dot_segments(self):
+        for bad_repo in ("../r", "o/..", "./r", "o/."):
+            with self.subTest(repo=bad_repo):
+                self.setUp()
+                code, out, err = self.run_gate(repo=bad_repo)
+                self.assertEqual(code, 1)
+                self.assertIn("REPOSITORY_INVALID", err)
+                self.assert_no_secrets(out + err)
+
+    def test_pagination_origin_rejected_limit_and_response_too_large(self):
+        self.state.next_link_override = (
+            '<http://127.0.0.1:9/repos/o/r/issues/7/comments?per_page=100&page=2>; rel="next"'
+        )
+        code, out, err = self.run_gate()
+        self.assertEqual(code, 1)
+        self.assertIn("PAGINATION_ORIGIN_REJECTED", err)
+        self.assert_no_secrets(out + err)
+
+        self.setUp()
+        self.state.infinite_pages = True
+        code, out, err = self.run_gate()
+        self.assertEqual(code, 1)
+        self.assertIn("PAGINATION_LIMIT", err)
+        self.assert_no_secrets(out + err)
+
+        self.setUp()
+        self.state.raw_comments_body = b"[" + b" " * 300 + b"]"
+        with mock.patch.object(gate, "_MAX_RESPONSE", 256):
+            code, out, err = self.run_gate()
+        self.assertEqual(code, 1)
+        self.assertIn("RESPONSE_TOO_LARGE", err)
+        self.assert_no_secrets(out + err)
 
     def test_output_never_contains_credentials_or_jwt(self):
-        scenarios = [lambda: self.run_gate(),
-                     lambda: self._failure(verifier_status=503),
-                     lambda: self._failure(oidc_status=401),
-                     lambda: self._failure(redirect_verifier=True)]
-        for run in scenarios:
-            _, out, err = run()
-            self.assert_no_secrets(out + err)
+        scenarios = [
+            ("success", {}, 0, ""),
+            ("verifier_503", {"verifier_status": 503}, 1, "VERIFIER_HTTP_ERROR"),
+            ("oidc_401", {"oidc_status": 401}, 1, "OIDC_TOKEN_HTTP_ERROR"),
+            ("redirect_verifier", {"redirect_verifier": True}, 1, "REDIRECT_REJECTED"),
+        ]
+        for name, state, expected_code, expected_err in scenarios:
+            with self.subTest(name=name):
+                code, out, err = self._failure(**state)
+                self.assertEqual(code, expected_code, err)
+                if expected_err:
+                    self.assertIn(expected_err, err)
+                else:
+                    self.assertEqual(err, "")
+                self.assert_no_secrets(out + err)
 
     def _failure(self, **state):
+        self.setUp()
         for key, value in state.items():
             setattr(self.state, key, value)
         return self.run_gate()

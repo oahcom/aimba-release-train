@@ -354,15 +354,6 @@ class ReleaseTrainNoFutureBranchTests(unittest.TestCase):
                 mock.patch.object(rt.GitHubCLI, "reconcile_main_protection", return_value=None),
                 mock.patch.object(rt.GitHubCLI, "_update_protection", return_value=None),
                 mock.patch.object(rt.GitHubCLI, "create_github_release", return_value="v2026.12.08"),
-                # Freeze phase-2 wall clock at the simulated promotion date; this test must not drift after CST midnight.
-                mock.patch(
-                    "release_train_phase2.datetime",
-                    new=SimpleNamespace(now=lambda tz=None: rt.datetime(2026, 12, 8, 12, 0, tzinfo=rt.CST)),
-                ),
-                mock.patch(
-                    "release_train_selection.datetime",
-                    new=SimpleNamespace(now=lambda tz=None: rt.datetime(2026, 12, 8, 12, 0, tzinfo=rt.CST)),
-                ),
                 mock.patch.object(
                     rt.GitHubCLI,
                     "get_check_runs",

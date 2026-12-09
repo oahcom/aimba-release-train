@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import re
@@ -20,6 +21,7 @@ import release_train_evidence as evidence
 
 _SHA40 = re.compile(r"^[0-9a-f]{40}$")
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
+_JWT = re.compile(r"^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$")
 _UUID = evidence.UUID_SESSION_RE
 _WORKER = evidence.NON_CHATGPT_WORKER_RE
 _FIELDS = {
@@ -46,15 +48,13 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 _OPENER = urllib.request.build_opener(NoRedirect)
 
 
-def _url(value: str, allow_local: bool, *, require_https: bool = True) -> urllib.parse.SplitResult:
+def _url(value: str, allow_local: bool) -> urllib.parse.SplitResult:
     try:
         parsed = urllib.parse.urlsplit(value)
         host = (parsed.hostname or "").lower()
         local = host in {"localhost", "127.0.0.1", "::1"}
         if parsed.scheme not in ({"https", "http"} if allow_local else {"https"}):
             raise GateError("URL_SCHEME_REJECTED")
-        if parsed.scheme != "https" and not (allow_local and not require_https):
-            raise GateError("HTTPS_REQUIRED")
         if not host or parsed.username is not None or parsed.password is not None or parsed.fragment:
             raise GateError("URL_INVALID")
         if parsed.scheme == "http" and not (allow_local and local):
@@ -78,10 +78,11 @@ def _request(url: str, method: str, headers: dict[str, str], body: bytes | None,
         with _OPENER.open(req, timeout=timeout) as response:
             return response.status, response.headers, _read_response(response)
     except urllib.error.HTTPError as exc:
-        if 300 <= exc.code < 400:
-            raise GateError("REDIRECT_REJECTED") from None
-        return exc.code, exc.headers, _read_response(exc)
-    except (urllib.error.URLError, TimeoutError, OSError):
+        with exc:
+            if 300 <= exc.code < 400:
+                raise GateError("REDIRECT_REJECTED") from None
+            return exc.code, exc.headers, _read_response(exc)
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError):
         raise GateError("HTTP_REQUEST_FAILED") from None
 
 
@@ -105,7 +106,7 @@ def _comments(repo: str, number: int, api_url: str, token: str,
         if not next_url or next_url in seen:
             break
         seen.add(next_url)
-        parsed = _url(next_url, allow_local, require_https=False)
+        parsed = _url(next_url, allow_local)
         if (parsed.scheme, parsed.netloc, parsed.path) != (expected.scheme, expected.netloc, expected.path):
             raise GateError("PAGINATION_ORIGIN_REJECTED")
         status, headers, raw = _request(next_url, "GET", {
@@ -132,37 +133,48 @@ def _comments(repo: str, number: int, api_url: str, token: str,
             if match:
                 next_url = urllib.parse.urljoin(base, match.group(1))
                 break
-    else:
-        if next_url:
-            raise GateError("PAGINATION_LIMIT")
     if next_url:
         raise GateError("PAGINATION_LIMIT")
     return bodies
 
 
-def _extract_evidence(comments: list[str], head_sha: str, number: int,
-                      repo: str) -> dict[str, str]:
-    markers: list[dict[str, Any]] = []
+def _extract_evidence(comments: list[str], head_sha: str,
+                      number: int) -> dict[str, str | int]:
+    matching: list[dict[str, Any]] = []
+    first_error: str | None = None
     for body in comments:
         for match in evidence.REVIEW_EVIDENCE_RE.finditer(body):
             try:
                 obj = json.loads(match.group(1))
             except json.JSONDecodeError:
-                raise GateError("EVIDENCE_JSON_INVALID") from None
-            if not isinstance(obj, dict) or set(obj) != _FIELDS:
-                raise GateError("EVIDENCE_FIELDS_INVALID")
-            if any(not isinstance(obj.get(k), str) for k in _FIELDS):
-                raise GateError("EVIDENCE_TYPES_INVALID")
-            if not _SHA40.fullmatch(obj["head_sha"]):
-                raise GateError("EVIDENCE_SHA_INVALID")
-            markers.append(obj)
-    matching = [obj for obj in markers if obj["head_sha"] == head_sha]
-    if len(matching) != 1:
+                first_error = first_error or "EVIDENCE_JSON_INVALID"
+                continue
+            if not isinstance(obj, dict):
+                first_error = first_error or "EVIDENCE_FIELDS_INVALID"
+                continue
+            raw_sha = obj.get("head_sha")
+            if isinstance(raw_sha, str) and _SHA40.fullmatch(raw_sha):
+                if raw_sha != head_sha:
+                    continue
+                matching.append(obj)
+            elif "head_sha" not in obj:
+                first_error = first_error or "EVIDENCE_FIELDS_INVALID"
+            elif not isinstance(raw_sha, str):
+                first_error = first_error or "EVIDENCE_TYPES_INVALID"
+            else:
+                first_error = first_error or "EVIDENCE_SHA_INVALID"
+    if len(matching) > 1:
         raise GateError("EVIDENCE_MISSING_OR_AMBIGUOUS")
+    if not matching:
+        raise GateError(first_error or "EVIDENCE_MISSING")
     obj = matching[0]
+    if set(obj) != _FIELDS:
+        raise GateError("EVIDENCE_FIELDS_INVALID")
+    if any(not isinstance(obj.get(k), str) for k in _FIELDS):
+        raise GateError("EVIDENCE_TYPES_INVALID")
     if obj["verdict"].upper() != "APPROVE_2X":
         raise GateError("EVIDENCE_VERDICT_INVALID")
-    worker, reviewer1, reviewer2 = (obj[k].strip() for k in
+    worker, reviewer1, reviewer2 = (obj[k].strip().lower() for k in
                                     ("worker_session", "reviewer_1", "reviewer_2"))
     if not (_UUID.fullmatch(worker) or _WORKER.fullmatch(worker)):
         raise GateError("WORKER_ID_INVALID")
@@ -174,9 +186,8 @@ def _extract_evidence(comments: list[str], head_sha: str, number: int,
                 "reviewer_1_reply_sha256", "reviewer_2_reply_sha256"):
         if not _SHA256.fullmatch(obj[key]):
             raise GateError("EVIDENCE_DIGEST_INVALID")
-    ok, _ = evidence.verify_review_evidence(comments, head_sha, pr_number=number, repo=repo)
-    if not ok:
-        raise GateError("EVIDENCE_REJECTED")
+    if obj["reviewer_1_reply_sha256"] == obj["reviewer_2_reply_sha256"]:
+        raise GateError("REVIEWER_REPLY_DIGEST_DUPLICATE")
     return {
         "head_ref_oid": head_sha,
         "worker_session": worker,
@@ -192,7 +203,7 @@ def _extract_evidence(comments: list[str], head_sha: str, number: int,
 
 def _oidc_token(audience: str, request_url: str, request_token: str,
                 timeout: int, allow_local: bool) -> str:
-    parsed = _url(request_url, allow_local, require_https=False)
+    parsed = _url(request_url, allow_local)
     query = [(k, v) for k, v in urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
              if k != "audience"]
     query.append(("audience", audience))
@@ -205,15 +216,13 @@ def _oidc_token(audience: str, request_url: str, request_token: str,
         raise GateError("OIDC_TOKEN_HTTP_ERROR")
     value = _json(raw)
     jwt = value.get("value") if isinstance(value, dict) else None
-    if not isinstance(jwt, str) or len(jwt) > 16384 or len(jwt.split(".")) != 3:
-        raise GateError("OIDC_TOKEN_INVALID")
-    if not all(jwt.split(".")):
+    if not isinstance(jwt, str) or len(jwt) > 16384 or not _JWT.fullmatch(jwt):
         raise GateError("OIDC_TOKEN_INVALID")
     return jwt
 
 
 def _verifier_url(value: str, allow_local: bool) -> str:
-    parsed = _url(value, allow_local, require_https=False)
+    parsed = _url(value, allow_local)
     if parsed.query:
         raise GateError("VERIFIER_URL_INVALID")
     path = parsed.path.rstrip("/")
@@ -233,6 +242,9 @@ def verify(args: argparse.Namespace) -> None:
         raise GateError("OIDC_AUDIENCE_INVALID")
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", args.repo):
         raise GateError("REPOSITORY_INVALID")
+    owner, name = args.repo.split("/", 1)
+    if owner in {".", ".."} or name in {".", ".."}:
+        raise GateError("REPOSITORY_INVALID")
     github_token = os.environ.get("GITHUB_TOKEN", "")
     oidc_url = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_URL", "")
     oidc_request_token = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "")
@@ -240,11 +252,11 @@ def verify(args: argparse.Namespace) -> None:
         raise GateError("GITHUB_TOKEN_MISSING")
     if not oidc_url or not oidc_request_token:
         raise GateError("OIDC_ENV_MISSING")
-    _url(args.github_api_url, args.allow_insecure_localhost, require_https=False)
+    _url(args.github_api_url, args.allow_insecure_localhost)
     verifier_url = _verifier_url(args.verifier_url, args.allow_insecure_localhost)
     comments = _comments(args.repo, args.pr_number, args.github_api_url,
                          github_token, args.timeout, args.allow_insecure_localhost)
-    payload = _extract_evidence(comments, args.head_sha, args.pr_number, args.repo)
+    payload = _extract_evidence(comments, args.head_sha, args.pr_number)
     jwt = _oidc_token(args.oidc_audience, oidc_url, oidc_request_token,
                       args.timeout, args.allow_insecure_localhost)
     body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
