@@ -943,6 +943,11 @@ class PromotionSplitIntegrationTests(unittest.TestCase):
             number=997, title="Bad #997", head_sha=bad_open.head_sha, created_at="2026-12-09T03:00:00Z",
             is_draft=False, labels=[], checks={k: "success" for k in REQUIRED_CHECKS}, comments=[], base_branch="main",
         )
+        dup_open = self._make_candidate_commit(998, "concurrent-main.txt", "moved\n")
+        dup_pr = CandidatePR(
+            number=998, title="Dup #998", head_sha=dup_open.head_sha, created_at="2026-12-09T03:01:00Z",
+            is_draft=False, labels=[], checks={k: "success" for k in REQUIRED_CHECKS}, comments=[], base_branch="main",
+        )
         ejected_list: List[dict[str, Any]] = []
         skipped_list: List[Tuple[int, str]] = []
         _sha, accepted, _dec, _diag, _owners, _chief, _tag, promoted = run_decoupled_promotion_with_owner_gate(
@@ -950,7 +955,7 @@ class PromotionSplitIntegrationTests(unittest.TestCase):
             lock_path=self.lock_path, today_branch=self.today,
             staging_branch=self.today.replace("release/", "release-staging/", 1),
             tag_base="v2026.12.09", main_sha=new_base, last_good_sha=new_base,
-            integrated_prs=[], surviving_prs=[bad_pr], active_required=("rust-workspace-test",),
+            integrated_prs=[], surviving_prs=[bad_pr, dup_pr], active_required=("rust-workspace-test",),
             timeout_per_pr=30, batch_size=4, target_now=self.now,
             chatgpt_eval_cmd=None, approval_issue=None, session_db=None, ejected=ejected_list,
             skipped=skipped_list, push_staging_fn=lambda: None, wait_for_checks_fn=lambda *_a, **_kw: (True, []),
@@ -965,6 +970,7 @@ class PromotionSplitIntegrationTests(unittest.TestCase):
         self.assertEqual(accepted, [])
         self.assertTrue(any(pr_num == 997 for pr_num, _reason in self.gh.ejected_prs))
         self.assertTrue(any(item["number"] == 997 for item in ejected_list))
+        self.assertEqual(skipped_list, [(998, "already_promoted_patch_id")])
 
 
 if __name__ == "__main__":

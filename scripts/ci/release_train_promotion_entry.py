@@ -5,7 +5,7 @@ import sys
 import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from release_train_promotion_split import PromotionCandidate, PromotionSplitResult, promote_decoupled_batch
 
@@ -68,6 +68,7 @@ def promote_approved_candidates(
     staging_branch = today_branch.replace("release/", "release-staging/split-", 1) + "-" + uuid.uuid4().hex[:10]
     staging_push_attempted = False
     last_remote_sha = ""
+    attempted_shas: Set[str] = set()
 
     def fetch_candidate_commit(sha: str) -> None:
         pr_number = pr_by_sha.get(str(sha).lower())
@@ -78,18 +79,34 @@ def promote_approved_candidates(
             cwd=repo_dir,
         )
 
-    def verify_candidate_ci(candidate_sha: str, _subset: Sequence[PromotionCandidate]) -> Tuple[bool, List[str]]:
+    def sync_staging_ref(target_sha: str) -> None:
         nonlocal staging_push_attempted, last_remote_sha
+        clean_target = str(target_sha).strip().lower()
+        if last_remote_sha.lower() == clean_target:
+            return
         expected = last_remote_sha
+        staging_push_attempted = True
+        attempted_shas.add(clean_target)
         gh._git_remote(
-            ["push", f"--force-with-lease=refs/heads/{staging_branch}:{expected}", "origin", f"{candidate_sha}:refs/heads/{staging_branch}"],
+            ["push", f"--force-with-lease=refs/heads/{staging_branch}:{expected}", "origin", f"{clean_target}:refs/heads/{staging_branch}"],
             cwd=repo_dir,
         )
+        last_remote_sha = clean_target
+
+    def verify_candidate_ci(candidate_sha: str, _subset: Sequence[PromotionCandidate]) -> Tuple[bool, List[str]]:
+        nonlocal staging_push_attempted, last_remote_sha
+        clean_sha = str(candidate_sha).strip().lower()
+        expected = last_remote_sha
         staging_push_attempted = True
-        last_remote_sha = candidate_sha
+        attempted_shas.add(clean_sha)
+        gh._git_remote(
+            ["push", f"--force-with-lease=refs/heads/{staging_branch}:{expected}", "origin", f"{clean_sha}:refs/heads/{staging_branch}"],
+            cwd=repo_dir,
+        )
+        last_remote_sha = clean_sha
         return wait_for_checks(
             gh.get_check_runs,
-            candidate_sha,
+            clean_sha,
             required=required_checks,
             timeout_seconds=timeout_per_pr,
         )
@@ -124,21 +141,24 @@ def promote_approved_candidates(
             owner_approval_callback=owner_approval_callback,
             staging_branch=staging_branch,
             partial_batch=partial_batch,
+            sync_staging_ref=sync_staging_ref,
         )
     finally:
-        if staging_push_attempted and last_remote_sha:
+        if staging_push_attempted and attempted_shas:
             try:
                 current = gh._git_remote(
                     ["ls-remote", "--heads", "origin", f"refs/heads/{staging_branch}"],
                     cwd=repo_dir,
                 ).strip().split()
-                if not current or current[0].lower() != last_remote_sha.lower():
-                    raise RuntimeError("remote staging ref moved; refusing to delete an unowned SHA")
-                gh._git_remote(
-                    ["push", f"--force-with-lease=refs/heads/{staging_branch}:{last_remote_sha}", "origin", f":refs/heads/{staging_branch}"],
-                    cwd=repo_dir,
-                    timeout=30,
-                )
+                if current:
+                    remote_sha = current[0].lower()
+                    if remote_sha not in attempted_shas:
+                        raise RuntimeError("remote staging ref moved; refusing to delete an unowned SHA")
+                    gh._git_remote(
+                        ["push", f"--force-with-lease=refs/heads/{staging_branch}:{remote_sha}", "origin", f":refs/heads/{staging_branch}"],
+                        cwd=repo_dir,
+                        timeout=30,
+                    )
             except Exception as cleanup_exc:
                 print(
                     f"WARNING: failed to delete split CI staging branch {staging_branch}: "
@@ -239,7 +259,14 @@ def run_decoupled_promotion_with_owner_gate(
     for item in split_result.ejected:
         reason = f"{item.stage}: {item.reason}"
         if item.pr_number in surviving_nums:
-            gh.eject_pr(item.pr_number, f"Isolated out of decoupled promotion batch ({reason})")
+            try:
+                gh.eject_pr(item.pr_number, f"Isolated out of decoupled promotion batch ({reason})")
+            except Exception as eject_exc:
+                print(
+                    f"WARNING: failed to eject isolated PR #{item.pr_number}: "
+                    f"{type(eject_exc).__name__}: {eject_exc}",
+                    file=sys.stderr,
+                )
         ejected.append({"number": item.pr_number, "reason": reason})
     if skipped is not None:
         for pr_num in split_result.skipped_idempotent_prs:

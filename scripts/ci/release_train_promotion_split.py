@@ -136,6 +136,7 @@ def filter_idempotent_candidates(
     *,
     fetch_commit: Optional[Callable[[str], Any]] = None,
     base_sha: Optional[str] = None,
+    exclude_refs: Sequence[str] = (),
 ) -> Tuple[List[PromotionCandidate], List[PromotionCandidate], List[IsolatedFailure]]:
     """Skip candidates whose patch-id is already on promoted_main or duplicated in-batch."""
     remaining: List[PromotionCandidate] = []
@@ -169,7 +170,9 @@ def filter_idempotent_candidates(
             ))
             continue
         if base_sha is not None and cand.is_open_pr:
-            commit_shas, err = _resolve_candidate_commit_shas(repo_dir, cand, base_sha)
+            commit_shas, err = _resolve_candidate_commit_shas(
+                repo_dir, cand, base_sha, exclude_refs=exclude_refs,
+            )
             if err is not None:
                 invalid.append(IsolatedFailure(
                     pr_number=cand.pr_number,
@@ -182,7 +185,7 @@ def filter_idempotent_candidates(
                 skipped_idempotent.append(cand)
                 continue
             pids = [p for p in (_patch_id(csha, repo_dir) for csha in commit_shas) if p is not None]
-            if pids and all(p in promoted_patch_ids or p in seen_in_batch for p in pids):
+            if not pids or all(p in promoted_patch_ids or p in seen_in_batch for p in pids):
                 skipped_idempotent.append(cand)
                 continue
             seen_in_batch.update(pids)
@@ -202,6 +205,8 @@ def _resolve_candidate_commit_shas(
     repo_dir: str,
     cand: PromotionCandidate,
     base_sha: str,
+    *,
+    exclude_refs: Sequence[str] = (),
 ) -> Tuple[List[str], Optional[str]]:
     """Return ordered commit SHAs to replay atomically for a candidate PR."""
     sha = str(cand.sha or "").strip().lower()
@@ -210,8 +215,17 @@ def _resolve_candidate_commit_shas(
     mb = _run_git(repo_dir, ["merge-base", base_sha, sha])
     if mb.returncode != 0:
         return [], f"cannot determine merge-base for PR #{cand.pr_number}: {mb.stderr.strip() or sha[:12]}"
-    merge_base = mb.stdout.strip().lower()
-    rev = _run_git(repo_dir, ["rev-list", "--reverse", "--no-merges", f"{merge_base}..{sha}"])
+    rev_spec = [sha, f"^{base_sha}"]
+    for ex_ref in exclude_refs:
+        clean_ex = str(ex_ref or "").strip()
+        if clean_ex:
+            rev_spec.append(f"^{clean_ex}")
+    merges = _run_git(repo_dir, ["rev-list", "--merges", *rev_spec])
+    if merges.returncode != 0:
+        return [], f"cannot inspect merge commits for PR #{cand.pr_number}: {merges.stderr.strip() or sha[:12]}"
+    if merges.stdout.strip():
+        return [], f"merge_commit_requires_linear_history: PR #{cand.pr_number} contains merge commit(s)"
+    rev = _run_git(repo_dir, ["rev-list", "--reverse", *rev_spec])
     if rev.returncode != 0:
         return [], f"cannot enumerate commits for PR #{cand.pr_number}: {rev.stderr.strip() or sha[:12]}"
     commits = [line.strip().lower() for line in rev.stdout.splitlines() if _HEX40_RE.fullmatch(line.strip())]
@@ -289,6 +303,8 @@ def isolate_and_build_promotion_head(
     repo_dir: str,
     verify_candidate_ci: Callable[[str, Sequence[PromotionCandidate]], Tuple[bool, List[str]]],
     batch_size: int = 4,
+    exclude_refs: Sequence[str] = (),
+    promoted_patch_ids: Optional[Set[str]] = None,
 ) -> Tuple[str, List[PromotionCandidate], List[IsolatedFailure]]:
     """Build a verified promotion head via chunked bisect_batch + replay_verified_commits.
 
@@ -316,11 +332,20 @@ def isolate_and_build_promotion_head(
     ejected: List[IsolatedFailure] = []
     candidate_commits: Dict[Tuple[int, str], List[str]] = {}
     playable_candidates: List[PromotionCandidate] = []
+    skip_pids = set(promoted_patch_ids or ())
     for cand in candidates:
-        shas, err = _resolve_candidate_commit_shas(repo_dir, cand, clean_base)
+        shas, err = _resolve_candidate_commit_shas(repo_dir, cand, clean_base, exclude_refs=exclude_refs)
         if err is not None:
             ejected.append(IsolatedFailure(pr_number=cand.pr_number, sha=cand.sha, stage="replay", reason=err))
             continue
+        if cand.is_open_pr:
+            filtered_shas: List[str] = []
+            for csha in shas:
+                pid = _patch_id(csha, repo_dir)
+                if pid is None or pid in skip_pids:
+                    continue
+                filtered_shas.append(csha)
+            shas = filtered_shas
         if not shas:
             continue
         candidate_commits[(cand.pr_number, cand.sha.lower())] = shas
@@ -447,6 +472,7 @@ def promote_decoupled_batch(
     owner_approval_callback: Optional[Callable[..., Tuple[str, Any, Sequence[int]]]] = None,
     staging_branch: Optional[str] = None,
     partial_batch: bool = False,
+    sync_staging_ref: Optional[Callable[[str], Any]] = None,
 ) -> PromotionSplitResult:
     """Orchestrate decoupled promotion with HOL isolation, patch-id idempotency, and Phase 2 sync.
 
@@ -475,6 +501,26 @@ def promote_decoupled_batch(
             )
 
     promoted_patch_ids = collect_promoted_patch_ids(repo_dir, "FETCH_HEAD", lookback=idempotency_lookback)
+    exclude_refs_list: List[str] = []
+    today_remote_ref = f"refs/remotes/origin/{today_branch}"
+    if _run_git(repo_dir, ["rev-parse", "--verify", f"{today_remote_ref}^{{commit}}"]).returncode != 0:
+        try:
+            ls_today = gh._git_remote(
+                ["ls-remote", "--heads", "origin", f"refs/heads/{today_branch}"],
+                cwd=repo_dir,
+            )
+            if ls_today.strip():
+                gh._git_remote(
+                    ["fetch", "--no-tags", "origin", f"refs/heads/{today_branch}:{today_remote_ref}"],
+                    cwd=repo_dir,
+                )
+        except Exception:
+            pass
+    today_resolved = _run_git(repo_dir, ["rev-parse", "--verify", f"{today_remote_ref}^{{commit}}"])
+    if today_resolved.returncode == 0 and _HEX40_RE.fullmatch(today_resolved.stdout.strip()):
+        exclude_refs_list.append(today_resolved.stdout.strip().lower())
+    exclude_refs = tuple(exclude_refs_list)
+
     fetch_commit = fetch_candidate_commit or (
         lambda sha: gh._git_remote(["fetch", "--no-tags", "origin", "--", sha], cwd=repo_dir)
     )
@@ -484,6 +530,7 @@ def promote_decoupled_batch(
         promoted_patch_ids,
         fetch_commit=fetch_commit,
         base_sha=main_before,
+        exclude_refs=exclude_refs,
     )
     if skipped_idempotent:
         diagnostics.append(
@@ -521,6 +568,8 @@ def promote_decoupled_batch(
         repo_dir=repo_dir,
         verify_candidate_ci=verify_candidate_ci,
         batch_size=batch_size,
+        exclude_refs=exclude_refs,
+        promoted_patch_ids=promoted_patch_ids,
     )
     all_ejected.extend(bisect_failures)
 
@@ -550,6 +599,8 @@ def promote_decoupled_batch(
     accepted_prs = [c.pr_number for c in accepted_candidates]
     if owner_approval_callback is None:
         raise RuntimeError("Fail-Closed: exact-target Owner A-I approval callback is required before Phase 2")
+    if sync_staging_ref is not None:
+        sync_staging_ref(target_sha)
     approved_sha, approval_decision, approved_prs = _invoke_owner_approval_callback(
         owner_approval_callback, target_sha, accepted_prs, staging_branch
     )
@@ -588,6 +639,8 @@ def promote_decoupled_batch(
         ejected=[{"number": f.pr_number, "reason": f"{f.stage}: {f.reason}"} for f in all_ejected],
         skipped=[(c.pr_number, "already_promoted_patch_id") for c in skipped_idempotent],
     )
+    integrated_pr_numbers = {c.pr_number for c in candidates if not c.is_open_pr}
+    isolated_integrated = any(f.pr_number in integrated_pr_numbers for f in all_ejected)
     phase2_tx: Dict[str, Any] = {
         "repo": repo,
         "today_branch": today_branch,
@@ -598,7 +651,7 @@ def promote_decoupled_batch(
         "accepted": accepted_prs,
         "release_notes": release_notes,
         "completed_stages": [],
-        "partial_batch": bool(partial_batch),
+        "partial_batch": bool(partial_batch) or isolated_integrated,
     }
     write_tx_checkpoint(lock_path, phase2_tx)
     if on_promotion_started is not None:
