@@ -349,6 +349,7 @@ def _finalize_split_phase2_promotion(
     run_phase2_promotion_fn: Callable[..., str],
     on_promotion_started: Optional[Callable[[], None]],
     is_partial_batch: bool,
+    now: Optional[datetime] = None,
 ) -> PromotionSplitResult:
     gh._git_remote(["fetch", "origin", "main"], cwd=repo_dir)
     post_approval_main = _require_hex40(
@@ -378,7 +379,8 @@ def _finalize_split_phase2_promotion(
     release_tag = run_phase2_promotion_fn(
         gh, repo_dir, phase2_tx, lock_path, required_checks,
         write_tx_checkpoint, clear_tx_checkpoint, lambda _gh, _old, _new: [],
-        now=None,
+        # Forward injected `now` consistently (when `now=None`, Phase 2 evaluates live CST wall clock).
+        now=now,
     )
     return PromotionSplitResult(
         promoted=True,
@@ -508,4 +510,5 @@ def promote_decoupled_batch(
         clear_tx_checkpoint=clear_tx_checkpoint, run_phase2_promotion_fn=run_phase2_promotion_fn,
         on_promotion_started=on_promotion_started,
         is_partial_batch=bool(partial_batch) or isolated_integrated or owner_isolated_any,
+        now=now,
     )
