@@ -47,6 +47,10 @@ except ImportError:
         map_changed_paths_to_owners,
         sanitize_path_for_prompt,
     )
+try:
+    from scripts.ci.release_train_drift_gate import log_domain_prompt_scope, scope_owner_review_context
+except ImportError:
+    from release_train_drift_gate import log_domain_prompt_scope, scope_owner_review_context  # type: ignore[no-redef]
 
 try:
     from scripts.ci.release_train_owner_rejection import parse_rejection_scope
@@ -340,6 +344,7 @@ def build_owner_review_prompt(
     partial_batch: bool = False,
     source_release_branch: str | None = None,
     integrated_pr_numbers: Sequence[int] = (),
+    domain_scoped: bool = False,
 ) -> str:
     """Build a self-contained cold-start ChatGPT prompt prepending Global Contract v2 and the owner baseline prompt.
 
@@ -387,11 +392,18 @@ def build_owner_review_prompt(
         )
 
     pr_list = ", ".join(f"#{n}" for n in pr_numbers) if pr_numbers else "(none)"
-    files_preview = "\n".join(
-        f"- `{sanitize_path_for_prompt(f)}`" for f in changed_files[:80]
+    scope_result = (
+        scope_owner_review_context(owner_id, config, changed_files=changed_files, diff_summary=diff_summary)
+        if domain_scoped
+        else None
     )
-    if len(changed_files) > 80:
-        files_preview += f"\n- ... ({len(changed_files) - 80} more files)"
+    effective_files = scope_result.scoped_changed_files if scope_result is not None else changed_files
+    effective_diff = scope_result.scoped_diff_summary if scope_result is not None else diff_summary
+    files_preview = "\n".join(f"- `{sanitize_path_for_prompt(f)}`" for f in effective_files[:80])
+    if len(effective_files) > 80:
+        files_preview += f"\n- ... ({len(effective_files) - 80} more files)"
+    if scope_result is not None and scope_result.cross_module_overview:
+        files_preview = f"{scope_result.cross_module_overview}\n{files_preview}"
 
     baseline_only_block = ""
     if baseline_only and not partial_batch:
@@ -416,7 +428,7 @@ def build_owner_review_prompt(
             "- If any included PR in this batch has a real defect or material unverified risk, output `verdict: REJECT` and cite the exact offending positive PR number(s) from `Included PRs` in `rejected_prs` (preserving hard-stop); NEVER output `verdict: REJECT` with `rejected_prs: none` or `[]`.\n\n"
         )
 
-    return (
+    prompt_text = (
         f"{global_contract}\n\n"
         f"---\n"
         f"{baseline_prompt}\n\n"
@@ -432,7 +444,7 @@ def build_owner_review_prompt(
         f"## Changed Files (`main..{release_branch}`)\n"
         f"{files_preview}\n\n"
         f"## Diff Summary\n"
-        f"{diff_summary[:6000]}\n\n"
+        f"{effective_diff[:6000]}\n\n"
         f"## Anti-Bias & Independent Verification\n"
         f"- Default stance: skeptical and adversarial; independently review the candidate, NOT a rubber-stamp exercise.\n"
         f"- Do NOT anchor on green CI checks, prior Stage 1 approvals, or another owner's conclusions; independently validate every material claim.\n"
@@ -464,6 +476,9 @@ def build_owner_review_prompt(
         f"rejected_prs: <comma-separated PR numbers if REJECT, else none>\n"
         f"summary: <concise one-line rationale>\n"
     )
+    if scope_result is not None:
+        log_domain_prompt_scope(scope_result, prompt_text)
+    return prompt_text
 
 
 def _parse_single_approval_block(

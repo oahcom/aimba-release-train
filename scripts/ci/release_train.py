@@ -71,6 +71,7 @@ from release_train_evidence import (
     verify_review_evidence,
 )
 from release_train_check_runs import fetch_check_runs
+from release_train_drift_gate import run_startup_drift_gate
 from release_train_github import GitHubCLI, wait_for_required_checks
 from release_train_integration import (
     _invoke_audit_integrated_commits,
@@ -309,6 +310,7 @@ def run_release_train(
             gh.reconcile_main_protection(active_required, locked=True)
 
             main_sha = gh._run(["git", "rev-parse", "HEAD"], cwd=tmpdir).strip()
+            run_startup_drift_gate(Path(tmpdir), chatgpt_eval_cmd=chatgpt_eval_cmd, trusted_ref="HEAD")
             integration_base_sha = main_sha
             staging_branch = today_branch.replace("release/", "release-staging/", 1)
             staging_pushed = False

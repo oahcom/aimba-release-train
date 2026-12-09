@@ -1,0 +1,382 @@
+#!/usr/bin/env python3
+"""Domain-scoped Owner prompt helper and host-vs-origin/main deployment drift gate."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Optional, Sequence
+
+try:
+    from scripts.ci.release_approval_roster import (
+        map_changed_paths_to_owners,
+        normalize_changed_path,
+    )
+except ImportError:
+    from release_approval_roster import (  # type: ignore[no-redef]
+        map_changed_paths_to_owners,
+        normalize_changed_path,
+    )
+
+_DIFF_STAT_TOTAL_RE = re.compile(r"^\s*\d+\s+files?\s+changed\b")
+_HOTPATCH_SUFFIXES = (".bak", ".orig", ".rej", ".hotfix", ".tmp")
+_TRUTHY_ENV = frozenset({"1", "true", "yes", "on"})
+_MANAGED_EXTENSIONS = frozenset({".py", ".sh", ".json", ".yaml", ".yml"})
+
+
+@dataclass(frozen=True)
+class DomainScopeResult:
+    owner_id: str
+    is_chief: bool
+    raw_file_count: int
+    scoped_file_count: int
+    raw_diff_bytes: int
+    scoped_diff_bytes: int
+    scoped_changed_files: tuple[str, ...]
+    scoped_diff_summary: str
+    cross_module_overview: str
+
+
+@dataclass(frozen=True)
+class DriftFinding:
+    rel_path: str
+    status: str  # "modified" | "missing" | "untracked_hotpatch"
+    expected_sha256: str
+    actual_sha256: str
+
+
+@dataclass(frozen=True)
+class DriftCheckResult:
+    ok: bool
+    bypassed: bool
+    trusted_ref: str
+    host_dir: str
+    checked_count: int
+    findings: tuple[DriftFinding, ...] = ()
+
+
+class HostDeploymentDriftError(RuntimeError):
+    """Raised when host deployment scripts drift from trusted origin/main."""
+
+
+def _matches_domain_stat_path(stat_path: str, domain_set: set[str], domain_files: Sequence[str]) -> bool:
+    norm = normalize_changed_path(stat_path)
+    if norm in domain_set:
+        return True
+    if norm.startswith(".../"):
+        suffix = norm[3:]
+        return any(df.endswith(suffix) for df in domain_files)
+    return False
+
+
+def filter_diff_summary_for_domain(
+    diff_summary: str,
+    domain_files: Sequence[str],
+    *,
+    total_files: int,
+    owner_id: str,
+) -> str:
+    """Filter `git diff --stat` output to files owned by `owner_id`, keeping a concise total."""
+    raw = diff_summary or ""
+    if not raw.strip():
+        return raw
+    domain_set = {normalize_changed_path(p) for p in domain_files}
+    kept_lines: List[str] = []
+    total_line: Optional[str] = None
+    saw_pipe_stat = False
+    for line in raw.splitlines():
+        if "|" in line:
+            saw_pipe_stat = True
+            path_part = line.split("|", 1)[0].strip()
+            if _matches_domain_stat_path(path_part, domain_set, list(domain_set)):
+                kept_lines.append(line)
+        elif _DIFF_STAT_TOTAL_RE.match(line):
+            total_line = line.strip()
+    if not saw_pipe_stat:
+        return raw
+    header = (
+        f"Domain-scoped diff --stat for Owner {owner_id} "
+        f"({len(domain_files)}/{total_files} files):"
+    )
+    parts = [header, *kept_lines]
+    if total_line:
+        parts.append(f"Global batch total: {total_line}")
+    return "\n".join(parts)
+
+
+def scope_owner_review_context(
+    owner_id: str,
+    config: Mapping[str, Any],
+    *,
+    changed_files: Sequence[str],
+    diff_summary: str,
+) -> DomainScopeResult:
+    """Scope changed_files & diff_summary to Module Owner's domain; keep Chief Owner global."""
+    oid = str(owner_id).strip().upper()
+    chief = str(config.get("chief_owner", "A")).strip().upper()
+    spec = config["owners"][oid]
+    is_chief = (oid == chief) or bool(spec.get("is_chief_owner"))
+    raw_diff_bytes = len((diff_summary or "").encode("utf-8"))
+
+    if is_chief:
+        return DomainScopeResult(
+            owner_id=oid,
+            is_chief=True,
+            raw_file_count=len(changed_files),
+            scoped_file_count=len(changed_files),
+            raw_diff_bytes=raw_diff_bytes,
+            scoped_diff_bytes=raw_diff_bytes,
+            scoped_changed_files=tuple(changed_files),
+            scoped_diff_summary=diff_summary,
+            cross_module_overview="",
+        )
+
+    matched_by_owner, _ = map_changed_paths_to_owners(changed_files, config)
+    domain_files = matched_by_owner.get(oid, [])
+    if changed_files and not domain_files:
+        raise ValueError(
+            f"Domain scoping produced 0 files for Module Owner {oid} "
+            f"out of {len(changed_files)} changed file(s) (Fail-Closed)"
+        )
+    if len(domain_files) == len(changed_files):
+        return DomainScopeResult(
+            owner_id=oid,
+            is_chief=False,
+            raw_file_count=len(changed_files),
+            scoped_file_count=len(domain_files),
+            raw_diff_bytes=raw_diff_bytes,
+            scoped_diff_bytes=raw_diff_bytes,
+            scoped_changed_files=tuple(changed_files),
+            scoped_diff_summary=diff_summary,
+            cross_module_overview="",
+        )
+
+    scoped_diff = filter_diff_summary_for_domain(
+        diff_summary,
+        domain_files,
+        total_files=len(changed_files),
+        owner_id=oid,
+    )
+    overview_items = ", ".join(f"Owner {k}={len(v)}" for k, v in sorted(matched_by_owner.items()))
+    overview = (
+        f"Cross-module overview ({len(changed_files)} total files): {overview_items or 'none'}; "
+        f"showing {len(domain_files)} file(s) in Owner {oid} scope."
+    )
+    return DomainScopeResult(
+        owner_id=oid,
+        is_chief=False,
+        raw_file_count=len(changed_files),
+        scoped_file_count=len(domain_files),
+        raw_diff_bytes=raw_diff_bytes,
+        scoped_diff_bytes=len(scoped_diff.encode("utf-8")),
+        scoped_changed_files=tuple(domain_files),
+        scoped_diff_summary=scoped_diff,
+        cross_module_overview=overview,
+    )
+
+
+def log_domain_prompt_scope(scope: DomainScopeResult, prompt_text: str) -> Dict[str, Any]:
+    """Emit structured observability metrics for domain-scoped prompt size & SHA256."""
+    prompt_bytes = len(prompt_text.encode("utf-8"))
+    metrics: Dict[str, Any] = {
+        "owner": scope.owner_id,
+        "is_chief": scope.is_chief,
+        "raw_files": scope.raw_file_count,
+        "scoped_files": scope.scoped_file_count,
+        "raw_diff_bytes": scope.raw_diff_bytes,
+        "scoped_diff_bytes": scope.scoped_diff_bytes,
+        "prompt_bytes": prompt_bytes,
+        "prompt_sha256": hashlib.sha256(prompt_text.encode("utf-8")).hexdigest(),
+    }
+    print(f"[release-train] domain prompt scope: {json.dumps(metrics, sort_keys=True)}", file=sys.stderr)
+    return metrics
+
+
+def _validate_git_ref(ref: str) -> str:
+    clean = (ref or "").strip()
+    if not clean or clean.startswith("-"):
+        raise ValueError(f"Invalid trusted Git ref: {ref!r}")
+    return clean
+
+
+def _git_blob_sha256(repo_root: Path, ref: str, rel_path: str) -> str:
+    clean_ref = _validate_git_ref(ref)
+    clean_rel = normalize_changed_path(rel_path)
+    proc = subprocess.run(
+        ["git", "show", f"{clean_ref}:{clean_rel}"],
+        cwd=str(repo_root),
+        capture_output=True,
+        check=True,
+    )
+    return hashlib.sha256(proc.stdout).hexdigest()
+
+
+def _list_managed_rel_paths(
+    repo_root: Path,
+    ref: str,
+    prefixes: Sequence[str] = ("scripts/ci",),
+) -> List[str]:
+    clean_ref = _validate_git_ref(ref)
+    proc = subprocess.run(
+        ["git", "ls-tree", "-r", "--name-only", clean_ref, "--", *prefixes],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    paths: List[str] = []
+    for line in proc.stdout.splitlines():
+        rel = normalize_changed_path(line)
+        if not rel:
+            continue
+        name = Path(rel).name
+        if name.startswith("test_") or "__pycache__" in rel:
+            continue
+        if Path(rel).suffix in _MANAGED_EXTENSIONS:
+            paths.append(rel)
+    return sorted(paths)
+
+
+def _is_hotpatch_artifact(path: Path) -> bool:
+    name = path.name.lower()
+    return any(sfx in name for sfx in _HOTPATCH_SUFFIXES)
+
+
+def verify_host_deployment_drift(
+    repo_root: Path,
+    *,
+    host_dir: Optional[Path] = None,
+    trusted_ref: str = "origin/main",
+    tracked_rel_paths: Optional[Sequence[str]] = None,
+    extra_file_checks: Optional[Mapping[str, Path]] = None,
+    allow_drift: bool = False,
+) -> DriftCheckResult:
+    """Verify host deployment scripts match `trusted_ref` SHA256 (Fail-Closed by default)."""
+    clean_ref = _validate_git_ref(trusted_ref)
+    findings: List[DriftFinding] = []
+    checked_count = 0
+
+    if host_dir is not None:
+        if not host_dir.is_dir():
+            msg = f"Host deployment directory missing: {host_dir} (Fail-Closed)"
+            if allow_drift:
+                print(f"[release-train] WARNING: drift bypassed: {msg}", file=sys.stderr)
+                return DriftCheckResult(
+                    ok=False, bypassed=True, trusted_ref=clean_ref,
+                    host_dir=str(host_dir), checked_count=0,
+                    findings=(DriftFinding(".", "missing", "", ""),),
+                )
+            raise HostDeploymentDriftError(msg)
+
+        rel_paths = (
+            [normalize_changed_path(p) for p in tracked_rel_paths]
+            if tracked_rel_paths is not None
+            else _list_managed_rel_paths(repo_root, clean_ref)
+        )
+        rel_set = set(rel_paths)
+        for rel in rel_paths:
+            checked_count += 1
+            expected_sha = _git_blob_sha256(repo_root, clean_ref, rel)
+            target = host_dir / rel
+            if not target.is_file():
+                findings.append(DriftFinding(rel, "missing", expected_sha, ""))
+                continue
+            actual_sha = hashlib.sha256(target.read_bytes()).hexdigest()
+            if actual_sha != expected_sha:
+                findings.append(DriftFinding(rel, "modified", expected_sha, actual_sha))
+
+        ci_dir = host_dir / "scripts" / "ci"
+        if tracked_rel_paths is None and ci_dir.is_dir():
+            for item in sorted(ci_dir.rglob("*")):
+                if not item.is_file() or "__pycache__" in item.parts:
+                    continue
+                rel = normalize_changed_path(item.relative_to(host_dir).as_posix())
+                if _is_hotpatch_artifact(item) or (
+                    item.suffix == ".py" and not item.name.startswith("test_") and rel not in rel_set
+                ):
+                    actual_sha = hashlib.sha256(item.read_bytes()).hexdigest()
+                    findings.append(DriftFinding(rel, "untracked_hotpatch", "", actual_sha))
+
+    for rel_path, disk_path in sorted((extra_file_checks or {}).items()):
+        clean_rel = normalize_changed_path(rel_path)
+        checked_count += 1
+        expected_sha = _git_blob_sha256(repo_root, clean_ref, clean_rel)
+        if not disk_path.is_file():
+            findings.append(DriftFinding(f"{clean_rel} ({disk_path})", "missing", expected_sha, ""))
+            continue
+        actual_sha = hashlib.sha256(disk_path.read_bytes()).hexdigest()
+        if actual_sha != expected_sha:
+            findings.append(DriftFinding(f"{clean_rel} ({disk_path})", "modified", expected_sha, actual_sha))
+
+    if findings:
+        detail = "; ".join(
+            f"{f.rel_path} [{f.status}: expected={f.expected_sha256[:12] or 'none'} "
+            f"actual={f.actual_sha256[:12] or 'missing'}]"
+            for f in findings
+        )
+        if allow_drift:
+            print(
+                f"[release-train] WARNING: host-vs-{clean_ref} deployment drift bypassed: {detail}",
+                file=sys.stderr,
+            )
+            return DriftCheckResult(
+                ok=False,
+                bypassed=True,
+                trusted_ref=clean_ref,
+                host_dir=str(host_dir or ""),
+                checked_count=checked_count,
+                findings=tuple(findings),
+            )
+        raise HostDeploymentDriftError(
+            f"Host deployment drift detected against {clean_ref} (Fail-Closed): {detail}"
+        )
+
+    return DriftCheckResult(
+        ok=True,
+        bypassed=False,
+        trusted_ref=clean_ref,
+        host_dir=str(host_dir or ""),
+        checked_count=checked_count,
+        findings=(),
+    )
+
+
+def _extract_dispatcher_path(chatgpt_eval_cmd: Optional[str]) -> Optional[Path]:
+    if not chatgpt_eval_cmd or not chatgpt_eval_cmd.strip():
+        return None
+    for token in shlex.split(chatgpt_eval_cmd):
+        if token.endswith("chatgpt_eval_dispatch.py"):
+            return Path(token)
+    return None
+
+
+def run_startup_drift_gate(
+    repo_root: Path,
+    *,
+    chatgpt_eval_cmd: Optional[str] = None,
+    trusted_ref: str = "HEAD",
+) -> Optional[DriftCheckResult]:
+    """Run host deployment drift gate at release-train startup when configured via env."""
+    raw_host_dir = os.environ.get("AIMBA_HOST_DEPLOY_DIR", "").strip()
+    verify_disp = os.environ.get("AIMBA_VERIFY_DISPATCHER_DRIFT", "").strip().lower() in _TRUTHY_ENV
+    if not raw_host_dir and not verify_disp:
+        return None
+    allow_drift = os.environ.get("AIMBA_ALLOW_HOST_DRIFT", "").strip().lower() in _TRUTHY_ENV
+    host_dir = Path(raw_host_dir) if raw_host_dir else None
+    extra: Dict[str, Path] = {}
+    disp_path = _extract_dispatcher_path(chatgpt_eval_cmd)
+    if disp_path is not None and (verify_disp or host_dir is not None):
+        extra["scripts/ci/chatgpt_eval_dispatch.py"] = disp_path
+    return verify_host_deployment_drift(
+        repo_root,
+        host_dir=host_dir,
+        trusted_ref=trusted_ref,
+        extra_file_checks=extra,
+        allow_drift=allow_drift,
+    )

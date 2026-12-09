@@ -358,6 +358,7 @@ def run_owner_approval_gate(
                         baseline_only=baseline_only, partial_batch=partial_batch,
                         source_release_branch=src_release_branch,
                         integrated_pr_numbers=integrated_pr_nums,
+                        domain_scoped=True,
                     ),
                 )
                 for oid in impacted_module_owners
@@ -400,6 +401,7 @@ def run_owner_approval_gate(
                     partial_batch=partial_batch,
                     source_release_branch=src_release_branch,
                     integrated_pr_numbers=integrated_pr_nums,
+                    domain_scoped=True,
                 )
                 parsed_chief, diag_chief = eval_owner_via_cmd(
                     eval_argv=eval_argv,
@@ -449,6 +451,7 @@ def run_owner_approval_gate(
                     partial_batch=partial_batch,
                     source_release_branch=src_release_branch,
                     integrated_pr_numbers=integrated_pr_nums,
+                    domain_scoped=True,
                 )
                 expected_p_sha = hashlib.sha256(expected_p.encode("utf-8")).hexdigest()
                 oid_approvals: List[ra.OwnerApproval] = []
@@ -497,6 +500,7 @@ def run_owner_approval_gate(
                     partial_batch=partial_batch,
                     source_release_branch=src_release_branch,
                     integrated_pr_numbers=integrated_pr_nums,
+                    domain_scoped=True,
                 )
                 expected_chief_sha = hashlib.sha256(expected_chief_p.encode("utf-8")).hexdigest()
                 for c in raw_comments:
