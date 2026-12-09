@@ -287,14 +287,14 @@ class GitHubCLI:
             raise
 
     def delete_branch(self, branch: str, *, expected_sha: Optional[str] = None) -> None:
-        """Delete a remote branch ref; when expected_sha is set, refuse if HEAD moved."""
+        """Delete a remote branch ref; refuse if HEAD moved (narrow REST GET->DELETE window)."""
         if self.dry_run:
             return
-        if expected_sha is not None:
-            live_sha = self.get_branch_sha(branch)
-            if live_sha != expected_sha:
-                raise RuntimeError(f"Refusing to delete {branch}: live SHA {live_sha} != expected {expected_sha}")
         try:
+            if expected_sha is not None:
+                live_sha = self.get_branch_sha(branch)
+                if live_sha != expected_sha:
+                    raise RuntimeError(f"Refusing to delete {branch}: live SHA {live_sha} != expected {expected_sha}")
             ref_path = f"repos/{self.repo}/git/refs/heads/{urllib.parse.quote(branch, safe='/')}"
             self._run_with_transient_retry(["gh", "api", "-X", "DELETE", ref_path])
         except RuntimeError as exc:

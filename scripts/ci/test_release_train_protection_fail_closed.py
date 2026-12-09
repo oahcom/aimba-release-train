@@ -145,6 +145,27 @@ class DailyBranchProtectionFailClosedTests(unittest.TestCase):
         self.assertIn("skipped rollback deletion", str(ctx.exception))
         fake.delete_branch.assert_not_called()
 
+    def test_legacy_none_return_from_ensure_branch_never_deletes_on_compensation_failure(self) -> None:
+        now = dt.datetime(2026, 12, 8, 0, 5, tzinfo=rt.CST)
+        today = "release/2026-12-08"
+        fake = self._make_watchdog_gh(ensure_return=None)
+
+        def _reconcile(br: str, _checks, *, locked: bool = False) -> None:
+            if br == today:
+                raise RuntimeError(f"HTTP 502: protection PUT failed (locked={locked})")
+
+        fake.reconcile_integration_release_protection.side_effect = _reconcile
+
+        with (
+            mock.patch.object(rt, "GitHubCLI", return_value=fake),
+            mock.patch.object(rt, "load_required_checks", return_value=("required-check",)),
+        ):
+            with self.assertRaises(RuntimeError) as ctx:
+                rt.ensure_branch_locks("oahcom/AiMemoryBrainArchitecture", now=now, lock_file=None)
+
+        self.assertIn("skipped rollback deletion", str(ctx.exception))
+        fake.delete_branch.assert_not_called()
+
     def test_double_failure_protection_and_rollback_fails_closed(self) -> None:
         now = dt.datetime(2026, 12, 8, 0, 5, tzinfo=rt.CST)
         today = "release/2026-12-08"
@@ -257,6 +278,16 @@ class DailyBranchProtectionFailClosedTests(unittest.TestCase):
         self.assertEqual(indeterminate["train_status"], "PROTECTION_MISSING")
         self.assertIsNone(indeterminate["active_integration_branch"])
 
+        non_bool_falsy = rts.classify_train_state(
+            today_branch="release/2026-12-08",
+            next_branch="release/2026-12-09",
+            today_branch_locked=0,  # type: ignore[arg-type]
+            today_branch_protected=True,
+            staging_branch_active=False,
+        )
+        self.assertEqual(non_bool_falsy["train_status"], "PROTECTION_MISSING")
+        self.assertIsNone(non_bool_falsy["active_integration_branch"])
+
     def test_github_cli_ensure_branch_and_delete_branch_safety(self) -> None:
         gh = rtg.GitHubCLI("oahcom/test", dry_run=False)
         sha = "a" * 40
@@ -270,6 +301,22 @@ class DailyBranchProtectionFailClosedTests(unittest.TestCase):
 
         # Already exists -> returns False
         with mock.patch.object(gh, "branch_exists", return_value=True):
+            self.assertFalse(gh.ensure_branch("release/2026-12-08", sha))
+
+        # dry_run=True -> returns False without touching API
+        gh_dry = rtg.GitHubCLI("oahcom/test", dry_run=True)
+        self.assertFalse(gh_dry.ensure_branch("release/2026-12-08", sha))
+
+        # 422 Reference already exists with matching SHA -> returns False (not confirmed newly created)
+        with (
+            mock.patch.object(gh, "branch_exists", return_value=False),
+            mock.patch.object(
+                gh,
+                "_run_with_transient_retry",
+                side_effect=RuntimeError("HTTP 422: Reference already exists"),
+            ),
+            mock.patch.object(gh, "get_branch_sha", return_value=sha),
+        ):
             self.assertFalse(gh.ensure_branch("release/2026-12-08", sha))
 
         # delete_branch refuses when live SHA moved
@@ -301,6 +348,18 @@ class DailyBranchProtectionFailClosedTests(unittest.TestCase):
             ),
         ):
             gh.delete_branch("release/2026-12-08", expected_sha=sha)
+
+        # delete_branch is idempotent when pre-check get_branch_sha raises 404
+        with (
+            mock.patch.object(
+                gh,
+                "get_branch_sha",
+                side_effect=RuntimeError("HTTP 404: Not Found"),
+            ),
+            mock.patch.object(gh, "_run_with_transient_retry") as run_mock,
+        ):
+            self.assertIsNone(gh.delete_branch("release/2026-12-08", expected_sha=sha))
+            run_mock.assert_not_called()
 
     def test_legacy_placeholder_assignments_removed_without_breaking_callers(self) -> None:
         p2_src = Path(rtp2.__file__).read_text(encoding="utf-8")

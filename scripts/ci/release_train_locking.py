@@ -310,7 +310,7 @@ def _maybe_create_today_branch(
             )
             return False
         except Exception as lock_exc:
-            if created is False:
+            if created is not True:
                 errors.append(
                     f"{today_branch}: protection setup failed ({prot_exc}); "
                     f"fail-closed lock compensation failed ({lock_exc}); "

@@ -339,7 +339,7 @@ def classify_train_state(
         state = "WAITING_PRIOR_RELEASE"
         active = None
         reason = f"Today's integration branch {today_branch} does not exist yet; wait for prior release promotion."
-    elif not today_branch_protected or today_branch_locked is None:
+    elif not today_branch_protected or not isinstance(today_branch_locked, bool):
         state = "PROTECTION_MISSING"
         active = None
         reason = (
