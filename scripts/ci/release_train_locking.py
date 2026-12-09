@@ -290,13 +290,48 @@ def _maybe_create_today_branch(
         return False
     if not isinstance(main_sha, str) or not main_sha.strip():
         return False
+    target_sha = main_sha.strip()
     try:
-        gh.ensure_branch(today_branch, main_sha.strip())
-        gh.reconcile_integration_release_protection(today_branch, required_checks, locked=False)
-        return True
+        created = gh.ensure_branch(today_branch, target_sha)
     except Exception as exc:
         errors.append(f"{today_branch}: {exc}")
         return False
+    try:
+        gh.reconcile_integration_release_protection(today_branch, required_checks, locked=False)
+        return True
+    except Exception as prot_exc:
+        # Fail-Closed compensation: prefer locking the new branch; if locking cannot be
+        # confirmed, safely delete-rollback ONLY when this call newly created the branch.
+        try:
+            gh.reconcile_integration_release_protection(today_branch, required_checks, locked=True)
+            errors.append(
+                f"{today_branch}: protection setup failed ({prot_exc}); "
+                "fail-closed compensation locked branch"
+            )
+            return False
+        except Exception as lock_exc:
+            if created is False:
+                errors.append(
+                    f"{today_branch}: protection setup failed ({prot_exc}); "
+                    f"fail-closed lock compensation failed ({lock_exc}); "
+                    "skipped rollback deletion because branch was not confirmed newly created"
+                )
+                return False
+            try:
+                gh.delete_branch(today_branch, expected_sha=target_sha)
+                errors.append(
+                    f"{today_branch}: protection setup failed ({prot_exc}); "
+                    f"fail-closed lock compensation failed ({lock_exc}); "
+                    "rolled back newly created branch"
+                )
+                return False
+            except Exception as del_exc:
+                errors.append(
+                    f"{today_branch}: protection setup failed ({prot_exc}); "
+                    f"fail-closed lock compensation failed ({lock_exc}); "
+                    f"rollback deletion failed ({del_exc}); branch state uncertain (fail-closed)"
+                )
+                return False
 
 
 def _ensure_branch_locks_impl(

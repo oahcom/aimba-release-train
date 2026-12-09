@@ -34,12 +34,15 @@ def run_phase2_promotion(
     required_checks: Sequence[str],
     write_tx_checkpoint: Callable[[Path, Dict[str, Any]], Any],
     clear_tx_checkpoint: Callable[[Path], Any],
-    retarget_open_prs: Callable[[Any, str, str], Any],
+    retarget_open_prs: Optional[Callable[[Any, str, str], Any]] = None,
     *,
     now: Optional[datetime] = None,
 ) -> str:
-    """Promote main, sync today's branch, publish release, and restore today's branch unlocked."""
-    _ = retarget_open_prs  # Kept for signature compatibility; same-day multi-promotion never retargets to next_branch.
+    """Promote main, sync today's branch, publish release, and restore today's branch unlocked.
+
+    ``retarget_open_prs`` is accepted for positional signature compatibility and is not
+    invoked under same-day multi-promotion (PRs stay on ``today_branch``).
+    """
     target_sha = str(tx["target_sha"])
     main_before = str(tx["main_before"])
     today_branch = str(tx["today_branch"])

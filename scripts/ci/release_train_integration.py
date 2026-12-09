@@ -718,8 +718,10 @@ def should_keep_release_branch_locked(
     next_branch: str,
     promoted_today: bool = False,
 ) -> bool:
-    """Keep today's and future release branches writable; only archive past branches."""
-    _ = promoted_today
+    """Keep today's and future release branches writable; only archive past branches.
+
+    ``promoted_today`` is retained for caller compatibility under same-day multi-promotion.
+    """
     branch_date = _parse_release_branch_date(branch)
     today_date = _parse_release_branch_date(today_branch)
     if branch_date is not None and today_date is not None:

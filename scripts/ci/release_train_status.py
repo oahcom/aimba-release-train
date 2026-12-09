@@ -263,14 +263,20 @@ def classify_train_state(
     *,
     today_branch: str,
     next_branch: str,
-    promoted_today: bool,
-    today_branch_locked: bool,
+    promoted_today: bool = False,
+    today_branch_locked: Optional[bool],
     staging_branch_active: bool,
     local_status: Optional[Dict[str, Any]] = None,
     now: Optional[dt.datetime] = None,
     today_branch_exists: bool = True,
+    today_branch_protected: bool = True,
     recovery_pending: bool = False,
 ) -> Dict[str, Any]:
+    """Classify integration state (fail-closed when protection is missing or indeterminate).
+
+    ``promoted_today`` is retained for caller compatibility; same-day multi-promotion
+    keeps ``today_branch`` active regardless of tag presence.
+    """
     local_running = (
         isinstance(local_status, dict)
         and local_status.get("state") == "running"
@@ -321,7 +327,6 @@ def classify_train_state(
 
     running = staging_branch_active or local_running
 
-    _ = promoted_today  # Same-day multi-promotion keeps today_branch active regardless of tag presence.
     if running:
         state = "TRAIN_RUNNING"
         active = None
@@ -334,6 +339,13 @@ def classify_train_state(
         state = "WAITING_PRIOR_RELEASE"
         active = None
         reason = f"Today's integration branch {today_branch} does not exist yet; wait for prior release promotion."
+    elif not today_branch_protected or today_branch_locked is None:
+        state = "PROTECTION_MISSING"
+        active = None
+        reason = (
+            f"Today's integration branch {today_branch} lacks verifiable branch "
+            "protection; refusing to open for integration (fail-closed)."
+        )
     elif not today_branch_locked:
         state = "OPEN_FOR_INTEGRATION"
         active = today_branch
@@ -390,7 +402,7 @@ def evaluate_pr_boarding(
 
     train = train_state.get("train_status")
 
-    if train in ("TRAIN_RUNNING", "LOCKED_UNEXPECTED", "RECOVERY_PENDING", "WAITING_PRIOR_RELEASE"):
+    if train != "OPEN_FOR_INTEGRATION":
         reasons.append(f"Train state blocks boarding: {train}.")
 
     if state != "open":
@@ -485,6 +497,9 @@ def evaluate_pr_boarding(
         next_action = "Wait for pending Phase 2 recovery to finish, then rerun preflight."
     elif train == "WAITING_PRIOR_RELEASE":
         next_action = "Wait for the prior release branch to finish promoting and today's branch to open, then rerun preflight."
+    elif train == "PROTECTION_MISSING":
+        today_name = train_state.get("today_branch") or "today's integration branch"
+        next_action = f"Reconcile branch protection on {today_name}, then rerun preflight."
     elif train == "LOCKED_UNEXPECTED":
         next_action = "Resolve the unexpected branch lock, then rerun preflight."
     elif state != "open":
@@ -644,13 +659,18 @@ def run_preflight(
         for ref in (refs or [])
     )
 
-    # GitHub returns lock_branch as {"enabled": bool}, not necessarily bool.
-    lb = protection.get("lock_branch") if isinstance(protection, dict) else None
-    locked = (
-        bool(lb.get("enabled"))
-        if isinstance(lb, dict)
-        else bool(lb)
-    )
+    # GitHub returns lock_branch as {"enabled": bool} (or bool in tests).
+    # Missing or unreadable protection on an existing branch MUST fail closed.
+    today_protected = False
+    locked: Optional[bool] = None
+    if isinstance(protection, dict):
+        lb = protection.get("lock_branch")
+        if isinstance(lb, dict) and isinstance(lb.get("enabled"), bool):
+            today_protected = True
+            locked = lb["enabled"]
+        elif isinstance(lb, bool):
+            today_protected = True
+            locked = lb
 
     train = classify_train_state(
         today_branch=today,
@@ -661,6 +681,7 @@ def run_preflight(
         local_status=local,
         now=now,
         today_branch_exists=today_exists,
+        today_branch_protected=today_protected,
         recovery_pending=recovery_pending,
     )
 
