@@ -473,7 +473,7 @@ def build_owner_review_prompt(
         f"release_sha: {release_sha}\n"
         f"session_id: NOT_AVAILABLE (if your own so-mcp UUID is not directly visible in-context; otherwise use the visible UUID)\n"
         f"verdict: APPROVE or REJECT\n"
-        f"rejected_prs: <comma-separated PR numbers if REJECT, else none>\n"
+        f"rejected_prs: <comma-separated PR numbers if REJECT, or batch_block for unattributable whole-batch block, else none>\n"
         f"summary: <concise one-line rationale>\n"
     )
     if scope_result is not None:

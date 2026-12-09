@@ -152,6 +152,41 @@ class TestDomainScopedOwnerPrompts(unittest.TestCase):
         self.assertNotIn("bmcp-server", filtered)
         self.assertIn("Global batch total: 2 files changed, 9 insertions(+), 7 deletions(-)", filtered)
 
+    def test_rename_git_diff_stat_paths_not_dropped_and_prompt_mentions_batch_block(self) -> None:
+        domain_files = [
+            "crates/memory-store/src/new_engine.rs",
+            "crates/memory-store/src/sub/index.rs",
+            "crates/memory-store/src/migrated.rs",
+        ]
+        diff_stat = "\n".join([
+            " crates/memory-store/src/{old_engine.rs => new_engine.rs} | 18 ++++++++----------",
+            " crates/memory-store/src/{ => sub}/index.rs               |  4 ++--",
+            " legacy/old_migrated.rs => crates/memory-store/src/migrated.rs | 10 +++++-----",
+            " crates/bmcp-server/src/{a.rs => b.rs}                    |  6 +++---",
+            " 4 files changed, 19 insertions(+), 19 deletions(-)",
+        ])
+        filtered = dg.filter_diff_summary_for_domain(
+            diff_stat, domain_files, total_files=4, owner_id="D"
+        )
+        self.assertIn("old_engine.rs => new_engine.rs", filtered)
+        self.assertIn("{ => sub}/index.rs", filtered)
+        self.assertIn("legacy/old_migrated.rs => crates/memory-store/src/migrated.rs", filtered)
+        self.assertNotIn("bmcp-server", filtered)
+        self.assertIn("Global batch total: 4 files changed, 19 insertions(+), 19 deletions(-)", filtered)
+
+        prompt_d = ra.build_owner_review_prompt(
+            REPO_ROOT,
+            "D",
+            self.config,
+            release_branch="release-staging/2026-12-09",
+            release_sha=SHA,
+            pr_numbers=[301],
+            changed_files=domain_files,
+            diff_summary=diff_stat,
+            domain_scoped=True,
+        )
+        self.assertIn("batch_block", prompt_d)
+
 
 class TestHostDeploymentDriftGate(unittest.TestCase):
     def test_exact_match_passes_and_single_byte_tamper_fails_closed(self) -> None:
@@ -244,6 +279,92 @@ class TestHostDeploymentDriftGate(unittest.TestCase):
             with mock.patch.dict(os.environ, {"AIMBA_VERIFY_DISPATCHER_DRIFT": "1"}, clear=True):
                 with self.assertRaisesRegex(dg.HostDeploymentDriftError, "chatgpt_eval_dispatch.py"):
                     dg.run_startup_drift_gate(repo, chatgpt_eval_cmd=cmd, trusted_ref=head_sha)
+
+    def test_heterogeneous_target_repo_uses_tool_repo_not_target_tmpdir(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            tool_repo = tmp / "aimba-release-train"
+            target_repo = tmp / "heterogeneous-business-repo"
+            tool_head = _init_git_repo_with_ci(tool_repo)
+
+            # Heterogeneous target repo has NO scripts/ci/chatgpt_eval_dispatch.py
+            subprocess.run(["git", "init", "-b", "main", str(target_repo)], check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "tester"], cwd=target_repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "tester@local"], cwd=target_repo, check=True, capture_output=True)
+            (target_repo / "README.md").write_text("# business app\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=target_repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init target"], cwd=target_repo, check=True, capture_output=True)
+
+            ext_disp = tmp / "chatgpt_eval_dispatch.py"
+            ext_disp.write_bytes((tool_repo / "scripts/ci/chatgpt_eval_dispatch.py").read_bytes())
+            cmd = f"/usr/bin/python3 {ext_disp}"
+
+            # Verify release_train.py does not pass target tmpdir into run_startup_drift_gate
+            rt_src = (CI_DIR / "release_train.py").read_text(encoding="utf-8")
+            self.assertIn("run_startup_drift_gate(chatgpt_eval_cmd=chatgpt_eval_cmd)", rt_src)
+            self.assertNotIn("run_startup_drift_gate(Path(tmpdir)", rt_src)
+
+            # Default tool repo root resolves to aimba-release-train repo itself
+            with mock.patch.dict(os.environ, {}, clear=True):
+                self.assertEqual(dg._resolve_tool_repo_root(), REPO_ROOT)
+
+            # With AIMBA_TOOL_REPO_DIR set, startup gate compares against tool_repo (even from target_repo cwd)
+            prev_cwd = os.getcwd()
+            try:
+                os.chdir(target_repo)
+                with mock.patch.dict(
+                    os.environ,
+                    {
+                        "AIMBA_VERIFY_DISPATCHER_DRIFT": "1",
+                        "AIMBA_TOOL_REPO_DIR": str(tool_repo),
+                    },
+                    clear=True,
+                ):
+                    res = dg.run_startup_drift_gate(chatgpt_eval_cmd=cmd, trusted_ref=tool_head)
+                    self.assertIsNotNone(res)
+                    assert res is not None
+                    self.assertTrue(res.ok)
+
+                    ext_disp.write_text("# tampered\n", encoding="utf-8")
+                    with self.assertRaisesRegex(dg.HostDeploymentDriftError, "chatgpt_eval_dispatch.py"):
+                        dg.run_startup_drift_gate(chatgpt_eval_cmd=cmd, trusted_ref=tool_head)
+            finally:
+                os.chdir(prev_cwd)
+
+    def test_missing_trusted_blob_converts_called_process_error_and_respects_allow_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            repo = tmp / "repo"
+            head_sha = _init_git_repo_with_ci(repo)
+            local_file = tmp / "nonexistent_in_git.py"
+            local_file.write_text("print('local')\n", encoding="utf-8")
+
+            # Direct _git_blob_sha256 converts subprocess.CalledProcessError -> HostDeploymentDriftError
+            with self.assertRaisesRegex(dg.HostDeploymentDriftError, "Failed to read trusted blob"):
+                dg._git_blob_sha256(repo, head_sha, "scripts/ci/does_not_exist.py")
+
+            # Fail-Closed by default
+            with self.assertRaisesRegex(dg.HostDeploymentDriftError, "trusted_blob_missing"):
+                dg.verify_host_deployment_drift(
+                    repo,
+                    trusted_ref=head_sha,
+                    extra_file_checks={"scripts/ci/does_not_exist.py": local_file},
+                    allow_drift=False,
+                )
+
+            # allow_drift=True must NOT be bypassed by an uncaught CalledProcessError
+            stderr_buf = io.StringIO()
+            with mock.patch.object(sys, "stderr", stderr_buf):
+                bypassed = dg.verify_host_deployment_drift(
+                    repo,
+                    trusted_ref=head_sha,
+                    extra_file_checks={"scripts/ci/does_not_exist.py": local_file},
+                    allow_drift=True,
+                )
+            self.assertFalse(bypassed.ok)
+            self.assertTrue(bypassed.bypassed)
+            self.assertEqual(bypassed.findings[0].status, "trusted_blob_missing")
+            self.assertIn("WARNING", stderr_buf.getvalue())
 
 
 if __name__ == "__main__":

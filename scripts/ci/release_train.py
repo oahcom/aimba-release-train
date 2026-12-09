@@ -310,7 +310,7 @@ def run_release_train(
             gh.reconcile_main_protection(active_required, locked=True)
 
             main_sha = gh._run(["git", "rev-parse", "HEAD"], cwd=tmpdir).strip()
-            run_startup_drift_gate(Path(tmpdir), chatgpt_eval_cmd=chatgpt_eval_cmd, trusted_ref="HEAD")
+            run_startup_drift_gate(chatgpt_eval_cmd=chatgpt_eval_cmd)
             integration_base_sha = main_sha
             staging_branch = today_branch.replace("release/", "release-staging/", 1)
             staging_pushed = False

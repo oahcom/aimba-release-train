@@ -25,6 +25,7 @@ except ImportError:
     )
 
 _DIFF_STAT_TOTAL_RE = re.compile(r"^\s*\d+\s+files?\s+changed\b")
+_BRACED_RENAME_RE = re.compile(r"^(?P<prefix>.*?)\{(?P<old>[^{}]*?)\s*=>\s*(?P<new>[^{}]*?)\}(?P<suffix>.*)$")
 _HOTPATCH_SUFFIXES = (".bak", ".orig", ".rej", ".hotfix", ".tmp")
 _TRUTHY_ENV = frozenset({"1", "true", "yes", "on"})
 _MANAGED_EXTENSIONS = frozenset({".py", ".sh", ".json", ".yaml", ".yml"})
@@ -65,13 +66,38 @@ class HostDeploymentDriftError(RuntimeError):
     """Raised when host deployment scripts drift from trusted origin/main."""
 
 
+def _expand_git_stat_paths(stat_path: str) -> List[str]:
+    raw = (stat_path or "").strip()
+    if not raw:
+        return []
+    m = _BRACED_RENAME_RE.match(raw)
+    if m:
+        prefix, old, new, suffix = m.group("prefix"), m.group("old"), m.group("new"), m.group("suffix")
+        return [
+            cand
+            for cand in (
+                f"{prefix}{old}{suffix}".replace("//", "/").strip(),
+                f"{prefix}{new}{suffix}".replace("//", "/").strip(),
+            )
+            if cand
+        ]
+    if " => " in raw:
+        left, right = raw.split(" => ", 1)
+        return [p.strip() for p in (left, right) if p.strip()]
+    return [raw]
+
+
 def _matches_domain_stat_path(stat_path: str, domain_set: set[str], domain_files: Sequence[str]) -> bool:
-    norm = normalize_changed_path(stat_path)
-    if norm in domain_set:
-        return True
-    if norm.startswith(".../"):
-        suffix = norm[3:]
-        return any(df.endswith(suffix) for df in domain_files)
+    for candidate in _expand_git_stat_paths(stat_path):
+        norm = normalize_changed_path(candidate)
+        if not norm:
+            continue
+        if norm in domain_set:
+            return True
+        if norm.startswith(".../"):
+            suffix = norm[3:]
+            if any(df.endswith(suffix) for df in domain_files):
+                return True
     return False
 
 
@@ -208,12 +234,18 @@ def _validate_git_ref(ref: str) -> str:
 def _git_blob_sha256(repo_root: Path, ref: str, rel_path: str) -> str:
     clean_ref = _validate_git_ref(ref)
     clean_rel = normalize_changed_path(rel_path)
-    proc = subprocess.run(
-        ["git", "show", f"{clean_ref}:{clean_rel}"],
-        cwd=str(repo_root),
-        capture_output=True,
-        check=True,
-    )
+    try:
+        proc = subprocess.run(
+            ["git", "show", f"{clean_ref}:{clean_rel}"],
+            cwd=str(repo_root),
+            capture_output=True,
+            check=True,
+        )
+    except subprocess.CalledProcessError as exc:
+        stderr = (exc.stderr or b"").decode("utf-8", errors="replace").strip()
+        raise HostDeploymentDriftError(
+            f"Failed to read trusted blob {clean_ref}:{clean_rel} in {repo_root}: {stderr or exc}"
+        ) from exc
     return hashlib.sha256(proc.stdout).hexdigest()
 
 
@@ -223,13 +255,19 @@ def _list_managed_rel_paths(
     prefixes: Sequence[str] = ("scripts/ci",),
 ) -> List[str]:
     clean_ref = _validate_git_ref(ref)
-    proc = subprocess.run(
-        ["git", "ls-tree", "-r", "--name-only", clean_ref, "--", *prefixes],
-        cwd=str(repo_root),
-        capture_output=True,
-        text=True,
-        check=True,
-    )
+    try:
+        proc = subprocess.run(
+            ["git", "ls-tree", "-r", "--name-only", clean_ref, "--", *prefixes],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    except subprocess.CalledProcessError as exc:
+        stderr = (exc.stderr or "").strip()
+        raise HostDeploymentDriftError(
+            f"Failed to list managed files at {clean_ref} in {repo_root}: {stderr or exc}"
+        ) from exc
     paths: List[str] = []
     for line in proc.stdout.splitlines():
         rel = normalize_changed_path(line)
@@ -274,16 +312,31 @@ def verify_host_deployment_drift(
                 )
             raise HostDeploymentDriftError(msg)
 
-        rel_paths = (
-            [normalize_changed_path(p) for p in tracked_rel_paths]
-            if tracked_rel_paths is not None
-            else _list_managed_rel_paths(repo_root, clean_ref)
-        )
+        try:
+            rel_paths = (
+                [normalize_changed_path(p) for p in tracked_rel_paths]
+                if tracked_rel_paths is not None
+                else _list_managed_rel_paths(repo_root, clean_ref)
+            )
+        except HostDeploymentDriftError as exc:
+            if allow_drift:
+                print(f"[release-train] WARNING: drift bypassed: {exc}", file=sys.stderr)
+                return DriftCheckResult(
+                    ok=False, bypassed=True, trusted_ref=clean_ref,
+                    host_dir=str(host_dir), checked_count=0,
+                    findings=(DriftFinding("scripts/ci", "trusted_ref_error", "", ""),),
+                )
+            raise
         rel_set = set(rel_paths)
         for rel in rel_paths:
             checked_count += 1
-            expected_sha = _git_blob_sha256(repo_root, clean_ref, rel)
             target = host_dir / rel
+            try:
+                expected_sha = _git_blob_sha256(repo_root, clean_ref, rel)
+            except HostDeploymentDriftError:
+                actual_sha = hashlib.sha256(target.read_bytes()).hexdigest() if target.is_file() else ""
+                findings.append(DriftFinding(rel, "trusted_blob_missing", "", actual_sha))
+                continue
             if not target.is_file():
                 findings.append(DriftFinding(rel, "missing", expected_sha, ""))
                 continue
@@ -306,7 +359,12 @@ def verify_host_deployment_drift(
     for rel_path, disk_path in sorted((extra_file_checks or {}).items()):
         clean_rel = normalize_changed_path(rel_path)
         checked_count += 1
-        expected_sha = _git_blob_sha256(repo_root, clean_ref, clean_rel)
+        try:
+            expected_sha = _git_blob_sha256(repo_root, clean_ref, clean_rel)
+        except HostDeploymentDriftError:
+            actual_sha = hashlib.sha256(disk_path.read_bytes()).hexdigest() if disk_path.is_file() else ""
+            findings.append(DriftFinding(f"{clean_rel} ({disk_path})", "trusted_blob_missing", "", actual_sha))
+            continue
         if not disk_path.is_file():
             findings.append(DriftFinding(f"{clean_rel} ({disk_path})", "missing", expected_sha, ""))
             continue
@@ -356,27 +414,38 @@ def _extract_dispatcher_path(chatgpt_eval_cmd: Optional[str]) -> Optional[Path]:
     return None
 
 
+def _resolve_tool_repo_root(repo_root: Optional[Path] = None) -> Path:
+    env_dir = os.environ.get("AIMBA_TOOL_REPO_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir)
+    if repo_root is not None:
+        return repo_root
+    return Path(__file__).resolve().parents[2]
+
+
 def run_startup_drift_gate(
-    repo_root: Path,
+    repo_root: Optional[Path] = None,
     *,
     chatgpt_eval_cmd: Optional[str] = None,
     trusted_ref: str = "HEAD",
 ) -> Optional[DriftCheckResult]:
-    """Run host deployment drift gate at release-train startup when configured via env."""
+    """Run host deployment drift gate against the aimba-release-train tool repo when configured."""
     raw_host_dir = os.environ.get("AIMBA_HOST_DEPLOY_DIR", "").strip()
     verify_disp = os.environ.get("AIMBA_VERIFY_DISPATCHER_DRIFT", "").strip().lower() in _TRUTHY_ENV
     if not raw_host_dir and not verify_disp:
         return None
     allow_drift = os.environ.get("AIMBA_ALLOW_HOST_DRIFT", "").strip().lower() in _TRUTHY_ENV
+    effective_ref = os.environ.get("AIMBA_DRIFT_TRUSTED_REF", "").strip() or trusted_ref
+    tool_repo_root = _resolve_tool_repo_root(repo_root)
     host_dir = Path(raw_host_dir) if raw_host_dir else None
     extra: Dict[str, Path] = {}
     disp_path = _extract_dispatcher_path(chatgpt_eval_cmd)
     if disp_path is not None and (verify_disp or host_dir is not None):
         extra["scripts/ci/chatgpt_eval_dispatch.py"] = disp_path
     return verify_host_deployment_drift(
-        repo_root,
+        tool_repo_root,
         host_dir=host_dir,
-        trusted_ref=trusted_ref,
+        trusted_ref=effective_ref,
         extra_file_checks=extra,
         allow_drift=allow_drift,
     )
