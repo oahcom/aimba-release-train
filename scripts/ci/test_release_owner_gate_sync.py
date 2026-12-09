@@ -683,6 +683,131 @@ class ReleaseOwnerGateSyncTests(unittest.TestCase):
                 fx["integration_base_sha"],
             )
 
+    def test_partial_batch_prompt_semantics_and_fail_closed_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fx = _setup_fixture_repo(Path(td))
+            work: Path = fx["work"]
+            sha = fx["integration_base_sha"]
+            common = dict(
+                release_branch=fx["staging_branch"],
+                release_sha=sha,
+                pr_numbers=[100],
+                changed_files=["crates/memory-domain/integrated.rs"],
+                diff_summary="1 file changed",
+                trusted_ref=fx["main_sha"],
+            )
+            # Default and explicit partial_batch=False stay byte-for-byte identical
+            p_default = ra.build_owner_review_prompt(work, "A", OWNERS_CFG_MINIMAL, **common)
+            p_false = ra.build_owner_review_prompt(
+                work, "A", OWNERS_CFG_MINIMAL, partial_batch=False, **common
+            )
+            self.assertEqual(p_default, p_false)
+            self.assertNotIn("Prefix Small-Batch Incremental Promotion Mode", p_default)
+
+            # Fail-Closed: partial_batch=True without source_release_branch raises ValueError
+            with self.assertRaises(ValueError):
+                ra.build_owner_review_prompt(work, "A", OWNERS_CFG_MINIMAL, partial_batch=True, **common)
+            with self.assertRaises(ValueError):
+                ra.build_owner_review_prompt(
+                    work, "A", OWNERS_CFG_MINIMAL, partial_batch=True, source_release_branch="   ", **common
+                )
+
+            # partial_batch=True + baseline_only=True for Stage 1 (B) and Stage 2 (A)
+            for oid in ("B", "A"):
+                p_partial = ra.build_owner_review_prompt(
+                    work, oid, OWNERS_CFG_MINIMAL,
+                    baseline_only=True, partial_batch=True,
+                    source_release_branch=fx["today_branch"], **common,
+                )
+                self.assertIn("## Prefix Small-Batch Incremental Promotion Mode", p_partial)
+                self.assertIn(f"main..{sha}", p_partial)
+                self.assertIn(fx["staging_branch"], p_partial)
+                self.assertIn(fx["today_branch"], p_partial)
+                self.assertIn("Do NOT `REJECT` solely because", p_partial)
+                self.assertIn("NEVER output `verdict: REJECT` with `rejected_prs: none` or `[]`", p_partial)
+                self.assertNotIn("Baseline-Only Review Mode", p_partial)
+                self.assertNotIn("All newly queued candidate PRs have been ejected", p_partial)
+
+    def test_partial_batch_owner_gate_dual_path_prompt_hash_and_hard_stop(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fx = _setup_fixture_repo(Path(td))
+            work: Path = fx["work"]
+            sha = fx["integration_base_sha"]
+            _git(work, "push", "--force", "origin", f"{fx['staging_branch']}:refs/heads/{fx['staging_branch']}")
+            gh = _FakeGH(fx["bare"])
+            dispatched_prompts: Dict[str, str] = {}
+            verified_hashes_live: Dict[str, str] = {}
+            sid_b = "99999999-1111-4111-8111-111111111111"
+            sid_a = "99999999-2222-4222-8222-222222222222"
+
+            def fake_dispatch(_argv: Any, prompt: str, **_kw: Any) -> Tuple[str, str]:
+                owner = "A" if "FINAL CHIEF RELEASE OWNER" in prompt else "B"
+                dispatched_prompts[owner] = prompt
+                sid = sid_a if owner == "A" else sid_b
+                return _approval_text(owner, sha, sid, "APPROVE", "none"), sid
+
+            def fake_verify_live(_db: Any, _sid: str, _sha: str, **kw: Any) -> Tuple[bool, str]:
+                verified_hashes_live[kw["expected_owner"]] = kw["expected_prompt_sha256"]
+                return True, "OK"
+
+            with mock.patch.object(gate.ra, "dispatch_chatgpt_owner_eval_with_session", side_effect=fake_dispatch):
+                final_sha, accepted, decision, _diags, _owners, _chief = gate.run_owner_approval_gate(
+                    gh, "oahcom/test", str(work), fx["main_sha"], sha, sha,
+                    fx["today_branch"], fx["staging_branch"], [fx["pr100"]], [], ("ci",),
+                    timeout_per_pr=60, chatgpt_eval_cmd="echo ok", approval_issue=None,
+                    session_db=fx["session_db"], push_staging_fn=lambda: None,
+                    wait_for_checks_fn=lambda *a, **k: (True, []),
+                    ejected=[], verify_owner_session_fn=fake_verify_live, partial_batch=True,
+                )
+            self.assertTrue(decision is not None and decision.approved)
+            self.assertEqual(final_sha, sha)
+            self.assertEqual(accepted, [100])
+            for owner in ("B", "A"):
+                self.assertIn("## Prefix Small-Batch Incremental Promotion Mode", dispatched_prompts[owner])
+                self.assertIn(fx["today_branch"], dispatched_prompts[owner])
+                self.assertNotIn("All newly queued candidate PRs have been ejected", dispatched_prompts[owner])
+                expected_h = hashlib.sha256(dispatched_prompts[owner].encode("utf-8")).hexdigest()
+                self.assertEqual(verified_hashes_live[owner], expected_h)
+
+            # approval_issue path reconstructs the exact same Stage 1 & Stage 2 prompt hashes
+            comments = [
+                {"body": _approval_text("B", sha, sid_b, "APPROVE", "none")},
+                {"body": _approval_text("A", sha, sid_a, "APPROVE", "none")},
+            ]
+            gh_issue = _FakeGH(fx["bare"], issue_comments_fn=lambda: comments)
+            verified_hashes_issue: Dict[str, str] = {}
+
+            def fake_verify_issue(_db: Any, _sid: str, _sha: str, **kw: Any) -> Tuple[bool, str]:
+                verified_hashes_issue[kw["expected_owner"]] = kw["expected_prompt_sha256"]
+                return True, "OK"
+
+            _sha2, _acc2, dec2, _d2, _o2, _c2 = gate.run_owner_approval_gate(
+                gh_issue, "oahcom/test", str(work), fx["main_sha"], sha, sha,
+                fx["today_branch"], fx["staging_branch"], [fx["pr100"]], [], ("ci",),
+                timeout_per_pr=60, chatgpt_eval_cmd=None, approval_issue=77,
+                session_db=fx["session_db"], push_staging_fn=lambda: None,
+                wait_for_checks_fn=lambda *a, **k: (True, []),
+                ejected=[], verify_owner_session_fn=fake_verify_issue, partial_batch=True,
+            )
+            self.assertTrue(dec2 is not None and dec2.approved)
+            self.assertEqual(verified_hashes_issue, verified_hashes_live)
+
+            # Fail-Closed: rejecting an integrated PR in partial_batch=True still hard-stops
+            def fake_reject_dispatch(_argv: Any, _prompt: str, **_kw: Any) -> Tuple[str, str]:
+                return _approval_text("B", sha, sid_b, "REJECT", "100"), sid_b
+
+            with mock.patch.object(gate.ra, "dispatch_chatgpt_owner_eval_with_session", side_effect=fake_reject_dispatch):
+                with self.assertRaisesRegex(RuntimeError, "rejected already-integrated PR"):
+                    gate.run_owner_approval_gate(
+                        gh, "oahcom/test", str(work), fx["main_sha"], sha, sha,
+                        fx["today_branch"], fx["staging_branch"], [fx["pr100"]], [], ("ci",),
+                        timeout_per_pr=60, chatgpt_eval_cmd="echo ok", approval_issue=None,
+                        session_db=fx["session_db"], push_staging_fn=lambda: None,
+                        wait_for_checks_fn=lambda *a, **k: (True, []),
+                        ejected=[], verify_owner_session_fn=lambda *a, **k: (True, "OK"),
+                        partial_batch=True,
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()

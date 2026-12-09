@@ -296,6 +296,7 @@ def run_owner_approval_gate(
     fallback_eval_cmd: Optional[str] = None,
     sleep_fn: Callable[[float], None] = time.sleep,
     preserve_target_sha: bool = False,
+    partial_batch: bool = False,
 ) -> Tuple[str, List[int], Optional[ra.ApprovalGateDecision], List[Dict[str, Any]], List[str], str]:
     """Run Phase 1C canonical A-I owner approval gate with reject -> eject -> rebuild -> re-verify loop."""
     accepted: List[int] = []
@@ -305,6 +306,7 @@ def run_owner_approval_gate(
     chief_owner = "A"
 
     owners_cfg = ra.load_release_owners_from_git(Path(tmpdir), main_sha)
+    src_release_branch = today_branch if partial_batch else None
     max_approval_rounds = max(1, len(surviving_prs) + 1)
     for _round in range(max_approval_rounds):
         if not (integrated_prs or surviving_prs) or last_good_sha == main_sha:
@@ -352,7 +354,8 @@ def run_owner_approval_gate(
                         release_branch=staging_branch, release_sha=last_good_sha,
                         pr_numbers=accepted, changed_files=changed_files,
                         diff_summary=diff_summary, trusted_ref=main_sha,
-                        baseline_only=baseline_only,
+                        baseline_only=baseline_only, partial_batch=partial_batch,
+                        source_release_branch=src_release_branch,
                     ),
                 )
                 for oid in impacted_module_owners
@@ -392,6 +395,8 @@ def run_owner_approval_gate(
                     prior_module_approvals=collected,
                     trusted_ref=main_sha,
                     baseline_only=baseline_only,
+                    partial_batch=partial_batch,
+                    source_release_branch=src_release_branch,
                 )
                 parsed_chief, diag_chief = eval_owner_via_cmd(
                     eval_argv=eval_argv,
@@ -438,6 +443,8 @@ def run_owner_approval_gate(
                     diff_summary=diff_summary,
                     trusted_ref=main_sha,
                     baseline_only=baseline_only,
+                    partial_batch=partial_batch,
+                    source_release_branch=src_release_branch,
                 )
                 expected_p_sha = hashlib.sha256(expected_p.encode("utf-8")).hexdigest()
                 oid_approvals: List[ra.OwnerApproval] = []
@@ -483,6 +490,8 @@ def run_owner_approval_gate(
                     prior_module_approvals=stage1_backup_collected,
                     trusted_ref=main_sha,
                     baseline_only=baseline_only,
+                    partial_batch=partial_batch,
+                    source_release_branch=src_release_branch,
                 )
                 expected_chief_sha = hashlib.sha256(expected_chief_p.encode("utf-8")).hexdigest()
                 for c in raw_comments:
