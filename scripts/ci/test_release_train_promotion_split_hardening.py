@@ -402,5 +402,152 @@ class ReleaseTrainPromotionSplitHardeningTests(unittest.TestCase):
         self.assertEqual(skipped_list, [(743, "already_promoted_patch_id")])
 
 
+
+    def test_p0_linear_prefix_fast_forwards_preserving_original_shas_no_divergence(self) -> None:
+        self.git.run("checkout", "-B", self.today, self.base)
+        shas = [
+            self.git.commit(f"lin-{i}.txt", f"payload-{i}\n", f"feat: linear {i} (#{800 + i})")
+            for i in range(1, 7)
+        ]
+        self.git.run("push", "origin", f"{self.today}:refs/heads/{self.today}")
+        self.git.run("checkout", "main")
+
+        cands = [
+            PromotionCandidate(
+                sha=sha, pr_number=800 + i, head_sha=sha, comments=("APPROVE",),
+                subject=f"feat: linear {i} (#{800 + i})", is_open_pr=False,
+            )
+            for i, sha in enumerate(shas, start=1)
+        ]
+        # Batch 1: promote first 4 commits (partial_batch=True) -> true FF, exact SHA preserved
+        res1 = _promote_decoupled_batch(
+            self.gh,
+            repo="oahcom/AiMemoryBrainArchitecture",
+            repo_dir=str(self.work),
+            today_branch=self.today,
+            tag_base="v2026.12.09",
+            candidates=cands[:4],
+            lock_path=self.lock_path,
+            required_checks=("rust-workspace-test",),
+            review_verifier=_make_review_verifier(set(shas[:4])),
+            verify_candidate_ci=lambda _sha, _sub: (True, []),
+            partial_batch=True,
+            now=self.now,
+        )
+        self.assertTrue(res1.promoted)
+        self.assertEqual(res1.accepted_prs, (801, 802, 803, 804))
+        self.assertEqual(res1.promoted_main, shas[3])
+        self.assertEqual(self._remote_ref("refs/heads/main"), shas[3])
+        self.assertEqual(self._remote_ref(f"refs/heads/{self.today}"), shas[5])
+        anc = subprocess.run(
+            ["git", "merge-base", "--is-ancestor", shas[3], shas[5]],
+            cwd=self.work, capture_output=True, text=True,
+        )
+        self.assertEqual(anc.returncode, 0)
+        log_msg = self.git.run("log", "--format=%B", f"{self.base}..{shas[3]}")
+        self.assertNotIn("cherry picked from commit", log_msg)
+
+        # Batch 2: promote remaining 2 commits -> converges cleanly with zero divergence
+        res2 = _promote_decoupled_batch(
+            self.gh,
+            repo="oahcom/AiMemoryBrainArchitecture",
+            repo_dir=str(self.work),
+            today_branch=self.today,
+            tag_base="v2026.12.09",
+            candidates=cands[4:],
+            lock_path=self.lock_path,
+            required_checks=("rust-workspace-test",),
+            review_verifier=_make_review_verifier(set(shas[4:])),
+            verify_candidate_ci=lambda _sha, _sub: (True, []),
+            expected_main_sha=shas[3],
+            partial_batch=False,
+            now=self.now,
+        )
+        self.assertTrue(res2.promoted)
+        self.assertEqual(res2.accepted_prs, (805, 806))
+        self.assertEqual(res2.promoted_main, shas[5])
+        self.assertEqual(self._remote_ref("refs/heads/main"), self._remote_ref(f"refs/heads/{self.today}"))
+
+    def test_p0_skipped_middle_commit_falls_back_to_controlled_replay(self) -> None:
+        self.git.run("checkout", "-B", self.today, self.base)
+        s1 = self.git.commit("keep1.txt", "1\n", "feat: keep1 (#811)")
+        s2 = self.git.commit("bad2.txt", "2\n", "feat: bad2 (#812)")
+        s3 = self.git.commit("keep3.txt", "3\n", "feat: keep3 (#813)")
+        self.git.run("push", "origin", f"{self.today}:refs/heads/{self.today}")
+        self.git.run("checkout", "main")
+
+        cands = [
+            PromotionCandidate(sha=s1, pr_number=811, head_sha=s1, comments=("APPROVE",), is_open_pr=False),
+            PromotionCandidate(sha=s2, pr_number=812, head_sha=s2, comments=("APPROVE",), is_open_pr=False),
+            PromotionCandidate(sha=s3, pr_number=813, head_sha=s3, comments=("APPROVE",), is_open_pr=False),
+        ]
+
+        def ci_reject_s2(sha: str, _sub: Sequence[PromotionCandidate]) -> Tuple[bool, List[str]]:
+            files = self.git.run("ls-tree", "-r", "--name-only", sha).splitlines()
+            return ("bad2.txt" not in files), ([] if "bad2.txt" not in files else ["ci-fail-812"])
+
+        res = _promote_decoupled_batch(
+            self.gh,
+            repo="oahcom/AiMemoryBrainArchitecture",
+            repo_dir=str(self.work),
+            today_branch=self.today,
+            tag_base="v2026.12.09",
+            candidates=cands,
+            lock_path=self.lock_path,
+            required_checks=("rust-workspace-test",),
+            review_verifier=_make_review_verifier({s1, s2, s3}),
+            verify_candidate_ci=ci_reject_s2,
+            now=self.now,
+        )
+        self.assertTrue(res.promoted)
+        self.assertEqual(res.accepted_prs, (811, 813))
+        self.assertNotEqual(res.promoted_main, s3)
+        files = set(self.git.run("ls-tree", "-r", "--name-only", res.promoted_main).splitlines())
+        self.assertTrue({"keep1.txt", "keep3.txt"}.issubset(files))
+        self.assertNotIn("bad2.txt", files)
+
+    def test_p0_filter_idempotent_candidates_fail_closed_when_patch_id_is_none(self) -> None:
+        from unittest import mock
+        import scripts.ci.release_train_promotion_split as ps
+
+        self.git.run("checkout", "-B", "pr-820", self.base)
+        c1 = self.git.commit("p820-a.txt", "a\n", "feat: p820 a")
+        c2 = self.git.commit("p820-b.txt", "b\n", "feat: p820 b")
+        self.git.run("checkout", "main")
+        cand = PromotionCandidate(sha=c2, pr_number=820, head_sha=c2, comments=("APPROVE",), is_open_pr=True)
+
+        # Case A: every commit returns _patch_id=None -> MUST retain (never silently skip)
+        with mock.patch.object(ps, "_patch_id", return_value=None):
+            rem, skipped, invalid = ps.filter_idempotent_candidates(
+                [cand], str(self.work), {"1" * 40}, base_sha=self.base,
+            )
+        self.assertEqual([c.pr_number for c in rem], [820])
+        self.assertEqual(skipped, [])
+        self.assertEqual(invalid, [])
+
+        # Case B: first commit already promoted, second returns _patch_id=None -> MUST retain
+        with mock.patch.object(ps, "_patch_id", side_effect=lambda sha, _d: "1" * 40 if sha == c1 else None):
+            rem2, skipped2, invalid2 = ps.filter_idempotent_candidates(
+                [cand], str(self.work), {"1" * 40}, base_sha=self.base,
+            )
+        self.assertEqual([c.pr_number for c in rem2], [820])
+        self.assertEqual(skipped2, [])
+        self.assertEqual(invalid2, [])
+
+        # Case C: isolate_and_build_promotion_head must retain non-empty commit when _patch_id is None
+        with mock.patch.object(ps, "_patch_id", return_value=None):
+            head_sha, accepted, ejected = ps.isolate_and_build_promotion_head(
+                [cand],
+                base_sha=self.base,
+                staging_branch="release-staging/p0-none-pid",
+                repo_dir=str(self.work),
+                verify_candidate_ci=lambda _sha, _sub: (True, []),
+                promoted_patch_ids={"1" * 40},
+            )
+        self.assertEqual([c.pr_number for c in accepted], [820])
+        self.assertEqual(ejected, [])
+        self.assertEqual(head_sha, c2)
+
+
 if __name__ == "__main__":
     unittest.main()

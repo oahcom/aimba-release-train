@@ -32,6 +32,7 @@ DEFAULT_ACCOUNT = "auto"
 _FULL_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 MAX_PAGINATION_PAGES = 64
 DEFAULT_BASELINE_DIGEST_PATH = "/var/lib/aimba/baseline_digest.json"
+LEGACY_BASELINE_DIGEST_PATH = "/var/lib/aimba/baseline_digest.md"
 DEFAULT_OUTCOME_UNKNOWN_RETRIES = 2
 MAX_OUTCOME_UNKNOWN_RETRIES = 5
 DEFAULT_OUTCOME_UNKNOWN_BACKOFF_SECONDS = 5.0
@@ -42,9 +43,25 @@ class _OutcomeUnknownError(RuntimeError):
     """Raised when a so-mcp job fails with error code OUTCOME_UNKNOWN."""
 
 
-def _verify_baseline_digest(env: dict[str, str]) -> int:
+def _resolve_baseline_digest_path(env: dict[str, str]) -> Path:
     raw_digest_path = (env.get("AIMBA_BASELINE_DIGEST_PATH") or "").strip()
-    digest_path = Path(raw_digest_path) if raw_digest_path else Path(DEFAULT_BASELINE_DIGEST_PATH)
+    if raw_digest_path:
+        return Path(raw_digest_path)
+    primary = Path(DEFAULT_BASELINE_DIGEST_PATH)
+    if primary.is_file():
+        return primary
+    legacy = (
+        Path(LEGACY_BASELINE_DIGEST_PATH)
+        if DEFAULT_BASELINE_DIGEST_PATH == "/var/lib/aimba/baseline_digest.json"
+        else primary.with_suffix(".md")
+    )
+    if legacy != primary and legacy.is_file():
+        return legacy
+    return primary
+
+
+def _verify_baseline_digest(env: dict[str, str]) -> int:
+    digest_path = _resolve_baseline_digest_path(env)
     max_age = int(env.get("AIMBA_BASELINE_MAX_AGE_SECONDS", "3600"))
     if not digest_path.is_file() or digest_path.stat().st_size == 0:
         print(f"chatgpt_eval_dispatch: Fail-Closed missing/empty baseline digest at {digest_path}", file=sys.stderr)
