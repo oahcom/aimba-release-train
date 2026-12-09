@@ -309,6 +309,65 @@ class TestFindVerifiedOwnerSessionInSqlite(unittest.TestCase):
         )
         self.assertIsNone(found)
 
+    def test_newer_attempt_with_corrupt_arguments_json_blocks_older_approve(self) -> None:
+        old_sid = "11111111-1111-4111-8111-111111111122"
+        corrupt_sid = "11111111-1111-4111-8111-111111111123"
+        con = _init_db(self.db_path)
+        try:
+            _insert_owner_session(
+                con,
+                self.archive_dir,
+                session_id=old_sid,
+                prompt=self.prompt_b,
+                reply_text=_make_approval_reply(owner="B", release_sha=self.sha, session_id=old_sid),
+            )
+            con.execute(
+                "INSERT INTO chatgpt_jobs VALUES (?, 'session.send', 'succeeded', ?, ?)",
+                (corrupt_sid, "{corrupt-args-json", "{}"),
+            )
+            con.commit()
+        finally:
+            con.close()
+
+        found = find_verified_owner_session_in_sqlite(
+            self.db_path,
+            self.sha,
+            expected_owner="B",
+            expected_prompt_sha256=self.prompt_b_sha,
+        )
+        self.assertIsNone(found)
+
+    def test_newer_attempt_with_non_dict_arguments_json_blocks_older_approve(self) -> None:
+        for idx, non_dict_args in enumerate(["[]", "123", '"scalar"', "null"], start=1):
+            with self.subTest(arguments_json=non_dict_args):
+                db_path = self.root / f"non-dict-args-{idx}.sqlite3"
+                old_sid = f"11111111-1111-4111-8111-11111111113{idx}"
+                bad_sid = f"11111111-1111-4111-8111-11111111114{idx}"
+                con = _init_db(db_path)
+                try:
+                    _insert_owner_session(
+                        con,
+                        self.archive_dir,
+                        session_id=old_sid,
+                        prompt=self.prompt_b,
+                        reply_text=_make_approval_reply(owner="B", release_sha=self.sha, session_id=old_sid),
+                    )
+                    con.execute(
+                        "INSERT INTO chatgpt_jobs VALUES (?, 'session.send', 'succeeded', ?, ?)",
+                        (bad_sid, non_dict_args, "{}"),
+                    )
+                    con.commit()
+                finally:
+                    con.close()
+
+                found = find_verified_owner_session_in_sqlite(
+                    db_path,
+                    self.sha,
+                    expected_owner="B",
+                    expected_prompt_sha256=self.prompt_b_sha,
+                )
+                self.assertIsNone(found)
+
     def test_forbidden_session_skipped_case_insensitively(self) -> None:
         good_sid = "22222222-2222-4222-8222-222222222221"
         forbidden_sid = "22222222-2222-4222-8222-22222222222a"
