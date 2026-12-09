@@ -257,6 +257,73 @@ class TestHostDeploymentDriftGate(unittest.TestCase):
             with self.assertRaisesRegex(dg.HostDeploymentDriftError, "missing"):
                 dg.verify_host_deployment_drift(repo, host_dir=host, trusted_ref=head_sha)
 
+    def test_trusted_ref_is_pinned_once_for_all_subsequent_git_reads(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            host = root / "host"
+            pinned_sha = _init_git_repo_with_ci(repo)
+            for rel in (
+                "scripts/ci/release_train.py",
+                "scripts/ci/chatgpt_eval_dispatch.py",
+                "scripts/ci/config/release-owners.json",
+            ):
+                target = host / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes((repo / rel).read_bytes())
+            extra = root / "dispatcher-copy.py"
+            extra.write_bytes((repo / "scripts/ci/chatgpt_eval_dispatch.py").read_bytes())
+
+            real_run = subprocess.run
+            git_commands = []
+
+            def record_git_run(args, *call_args, **kwargs):
+                if args and args[0] == "git":
+                    git_commands.append(list(args))
+                return real_run(args, *call_args, **kwargs)
+
+            with mock.patch.object(dg.subprocess, "run", side_effect=record_git_run):
+                result = dg.verify_host_deployment_drift(
+                    repo,
+                    host_dir=host,
+                    trusted_ref="refs/heads/main",
+                    extra_file_checks={"scripts/ci/chatgpt_eval_dispatch.py": extra},
+                )
+
+            self.assertTrue(result.ok)
+            rev_parse = [cmd for cmd in git_commands if cmd[1:3] == ["rev-parse", "--verify"]]
+            self.assertEqual(len(rev_parse), 1)
+            self.assertEqual(rev_parse[0][-1], "refs/heads/main^{commit}")
+            self.assertEqual(len(pinned_sha), 40)
+            reads = [cmd for cmd in git_commands if cmd[1] in ("ls-tree", "show")]
+            self.assertTrue(reads)
+            for cmd in reads:
+                if cmd[1] == "ls-tree":
+                    self.assertEqual(cmd[4], pinned_sha)
+                else:
+                    self.assertTrue(cmd[2].startswith(f"{pinned_sha}:"))
+
+    def test_untracked_plain_python_hotpatch_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            host = root / "host"
+            head_sha = _init_git_repo_with_ci(repo)
+            for rel in (
+                "scripts/ci/release_train.py",
+                "scripts/ci/chatgpt_eval_dispatch.py",
+                "scripts/ci/config/release-owners.json",
+            ):
+                target = host / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes((repo / rel).read_bytes())
+
+            hotpatch = host / "scripts/ci/emergency_override.py"
+            hotpatch.write_text("# ordinary untracked Python hotpatch\\n", encoding="utf-8")
+            self.assertFalse(hotpatch.is_symlink())
+            with self.assertRaisesRegex(dg.HostDeploymentDriftError, "untracked_hotpatch"):
+                dg.verify_host_deployment_drift(repo, host_dir=host, trusted_ref=head_sha)
+
     def test_startup_drift_gate_noop_when_unconfigured_and_checks_dispatcher_when_enabled(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)

@@ -307,17 +307,22 @@ def verify_host_deployment_drift(
                 return DriftFinding(rel, "symlink_not_allowed", "", str(component))
         return None
 
-    # Resolve the trusted commit explicitly: some Git commands can otherwise
-    # produce an empty listing for an unavailable/mistyped ref.
+    # Pin mutable names (for example origin/main) once. Every subsequent Git
+    # read must address this immutable commit, never the original ref name.
     try:
-        subprocess.run(
+        resolved = subprocess.run(
             ["git", "rev-parse", "--verify", f"{clean_ref}^{{commit}}"],
-            cwd=str(repo_root), capture_output=True, check=True,
+            cwd=str(repo_root), capture_output=True, text=True, check=True,
         )
     except (subprocess.CalledProcessError, OSError) as exc:
         raise HostDeploymentDriftError(
             f"Trusted ref {clean_ref!r} cannot be resolved in {repo_root} (Fail-Closed): {exc}"
         ) from exc
+    pinned_sha = (resolved.stdout or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{40}", pinned_sha):
+        raise HostDeploymentDriftError(
+            f"Trusted ref {clean_ref!r} did not resolve to a valid 40-character commit SHA (Fail-Closed)"
+        )
 
     if host_dir is not None:
         host_link = symlink_finding(host_dir, ".")
@@ -344,7 +349,7 @@ def verify_host_deployment_drift(
             rel_paths = (
                 [normalize_changed_path(p) for p in tracked_rel_paths]
                 if tracked_rel_paths is not None
-                else _list_managed_rel_paths(repo_root, clean_ref)
+                else _list_managed_rel_paths(repo_root, pinned_sha)
             )
         except HostDeploymentDriftError as exc:
             if allow_drift:
@@ -366,7 +371,7 @@ def verify_host_deployment_drift(
                 findings.append(link)
                 continue
             try:
-                expected_sha = _git_blob_sha256(repo_root, clean_ref, rel)
+                expected_sha = _git_blob_sha256(repo_root, pinned_sha, rel)
             except HostDeploymentDriftError:
                 actual_sha = hashlib.sha256(target.read_bytes()).hexdigest() if target.is_file() else ""
                 findings.append(DriftFinding(rel, "trusted_blob_missing", "", actual_sha))
@@ -407,7 +412,7 @@ def verify_host_deployment_drift(
             findings.append(link)
             continue
         try:
-            expected_sha = _git_blob_sha256(repo_root, clean_ref, clean_rel)
+            expected_sha = _git_blob_sha256(repo_root, pinned_sha, clean_rel)
         except HostDeploymentDriftError:
             actual_sha = hashlib.sha256(disk_path.read_bytes()).hexdigest() if disk_path.is_file() else ""
             findings.append(DriftFinding(f"{clean_rel} ({disk_path})", "trusted_blob_missing", "", actual_sha))
