@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -15,9 +16,105 @@ if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
 import release_approval as ra
-from release_train_evidence import REVIEW_EVIDENCE_RE, verify_owner_session_in_sqlite
+from release_train_evidence import (
+    REVIEW_EVIDENCE_RE,
+    find_verified_owner_session_in_sqlite,
+    verify_owner_session_in_sqlite,
+)
 from release_train_orchestration import _merge_pr_no_ff, run_staging_integration_batches
 from release_train_selection import CandidatePR
+
+_HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+
+
+def _parse_ls_remote_branch_sha(output: str, staging_branch: str) -> str:
+    """Strictly parse `git ls-remote origin refs/heads/<staging_branch>` (Fail-Closed)."""
+    target_ref = f"refs/heads/{staging_branch}"
+    matches: List[str] = []
+    for raw_line in (output or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split()
+        if len(parts) != 2:
+            raise RuntimeError(f"Malformed git ls-remote line for {target_ref}: {raw_line!r} (Fail-Closed)")
+        sha, ref = parts[0].lower(), parts[1]
+        if ref == target_ref:
+            if not _HEX40_RE.fullmatch(sha):
+                raise RuntimeError(f"Invalid remote SHA {parts[0]!r} for {target_ref} (Fail-Closed)")
+            matches.append(sha)
+    if len(matches) != 1:
+        raise RuntimeError(f"Expected exactly 1 remote ref for {target_ref}, got {len(matches)} (Fail-Closed)")
+    return matches[0]
+
+
+def push_staging_with_lease(
+    gh: Any, tmpdir: str, staging_branch: str, expected_remote_sha: Optional[str] = None
+) -> str:
+    """Push staging ref using compare-and-swap --force-with-lease (Fail-Closed, never --force)."""
+    if expected_remote_sha is None:
+        ls_out = gh._git_remote(["ls-remote", "origin", f"refs/heads/{staging_branch}"], cwd=tmpdir)
+        lease_sha = "" if not (ls_out or "").strip() else _parse_ls_remote_branch_sha(ls_out, staging_branch)
+    else:
+        lease_sha = expected_remote_sha.strip().lower()
+        if lease_sha and not _HEX40_RE.fullmatch(lease_sha):
+            raise RuntimeError(f"Invalid staging lease SHA {expected_remote_sha!r} for {staging_branch} (Fail-Closed)")
+    try:
+        gh._git_remote(
+            ["push", f"--force-with-lease=refs/heads/{staging_branch}:{lease_sha}", "origin", f"{staging_branch}:refs/heads/{staging_branch}"],
+            cwd=tmpdir,
+        )
+    except Exception as exc:
+        detail = (getattr(exc, "stderr", "") or str(exc)).strip()
+        raise RuntimeError(f"Staging lease push failed for {staging_branch} (expected_remote_sha={lease_sha or '<absent>'}): {detail} (Fail-Closed)") from exc
+    return gh._run(["git", "rev-parse", staging_branch], cwd=tmpdir).strip().lower()
+
+
+def delete_staging_with_lease(
+    gh: Any, tmpdir: str, staging_branch: str, expected_remote_sha: str, *, timeout: int = 30
+) -> None:
+    """Delete staging ref only if remote still matches expected_remote_sha (Fail-Closed)."""
+    lease_sha = (expected_remote_sha or "").strip().lower()
+    if not _HEX40_RE.fullmatch(lease_sha):
+        raise RuntimeError(f"Invalid staging cleanup lease SHA {expected_remote_sha!r} for {staging_branch} (Fail-Closed)")
+    try:
+        gh._git_remote(
+            ["push", f"--force-with-lease=refs/heads/{staging_branch}:{lease_sha}", "origin", f":refs/heads/{staging_branch}"],
+            cwd=tmpdir, timeout=timeout,
+        )
+    except Exception as exc:
+        detail = (getattr(exc, "stderr", "") or str(exc)).strip()
+        raise RuntimeError(f"Staging lease cleanup failed for {staging_branch} (expected_remote_sha={lease_sha}): {detail} (Fail-Closed)") from exc
+
+
+def _sync_staging_branch(
+    gh: Any, tmpdir: str, integration_base_sha: str, today_branch: str, staging_branch: str,
+    surviving_prs: Sequence[CandidatePR], push_staging_fn: Callable[[], None],
+) -> Tuple[str, bool]:
+    """Atomically reset -> rebuild surviving_prs -> push staging -> verify remote SHA == HEAD."""
+    gh._run(["git", "reset", "--hard", integration_base_sha], cwd=tmpdir)
+    rebuild_ok = True
+    for item in surviving_prs:
+        mproc = subprocess.run(
+            ["git", "merge", "--no-ff", "-m", f"Release train ({today_branch}): merge PR #{item.number}", f"pr-{item.number}"],
+            cwd=tmpdir, text=True, capture_output=True, timeout=120,
+        )
+        if mproc.returncode != 0:
+            gh._run(["git", "merge", "--abort"], cwd=tmpdir)
+            gh._run(["git", "reset", "--hard", integration_base_sha], cwd=tmpdir)
+            rebuild_ok = False
+            break
+    rebuilt_sha = gh._run(["git", "rev-parse", "HEAD"], cwd=tmpdir).strip().lower()
+    if not _HEX40_RE.fullmatch(rebuilt_sha):
+        raise RuntimeError(f"Invalid local staging HEAD SHA after sync: {rebuilt_sha!r} (Fail-Closed)")
+    if (not surviving_prs or not rebuild_ok) and rebuilt_sha != integration_base_sha.strip().lower():
+        raise RuntimeError(f"Staging HEAD drift after reset: expected {integration_base_sha}, got {rebuilt_sha} (Fail-Closed)")
+    push_staging_fn()
+    ls_out = gh._git_remote(["ls-remote", "origin", f"refs/heads/{staging_branch}"], cwd=tmpdir)
+    remote_sha = _parse_ls_remote_branch_sha(ls_out, staging_branch)
+    if remote_sha != rebuilt_sha:
+        raise RuntimeError(f"Remote staging SHA mismatch for {staging_branch}: expected {rebuilt_sha}, got {remote_sha} (Fail-Closed)")
+    return rebuilt_sha, rebuild_ok
 
 
 def _record_approval_diagnostic(
@@ -56,11 +153,14 @@ def _eval_single_owner_via_cmd(
     changed_files: Sequence[str],
     diff_summary: str,
     main_sha: str,
+    baseline_only: bool = False,
     eval_argv: Sequence[str],
     session_db: str,
     round_num: int,
+    forbidden_sessions: Sequence[str] = (),
     approval_diagnostics: List[Dict[str, Any]],
     verify_owner_session_fn: Callable[..., Tuple[bool, str]],
+    find_verified_owner_session_fn: Callable[..., Optional[ra.OwnerApproval]] = find_verified_owner_session_in_sqlite,
     prior_module_approvals: Optional[Sequence[ra.OwnerApproval]] = None,
 ) -> Optional[ra.OwnerApproval]:
     prompt_kwargs: Dict[str, Any] = {
@@ -70,10 +170,27 @@ def _eval_single_owner_via_cmd(
         "changed_files": changed_files,
         "diff_summary": diff_summary,
         "trusted_ref": main_sha,
+        "baseline_only": baseline_only,
     }
     if prior_module_approvals is not None:
         prompt_kwargs["prior_module_approvals"] = prior_module_approvals
     prompt = ra.build_owner_review_prompt(Path(tmpdir), owner, owners_cfg, **prompt_kwargs)
+    prompt_sha = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+    reused = find_verified_owner_session_fn(
+        Path(session_db),
+        last_good_sha,
+        expected_owner=owner,
+        expected_prompt_sha256=prompt_sha,
+        forbidden_sessions=list(forbidden_sessions),
+        verify_owner_session_fn=verify_owner_session_fn,
+    )
+    if reused is not None and reused.verdict == "APPROVE":
+        print(
+            f"[release-train] reused verified Owner {owner} APPROVE from SQLite "
+            f"(sha={last_good_sha[:12]}, session={reused.session_id})",
+            file=sys.stderr,
+        )
+        return reused
     raw_reply, dispatched_sid = ra.dispatch_chatgpt_owner_eval_with_session(eval_argv, prompt, require_session_id=True)
     parsed, parse_reason = ra.parse_owner_approval(
         raw_reply, expected_owner=owner, expected_sha=last_good_sha,
@@ -88,7 +205,7 @@ def _eval_single_owner_via_cmd(
     ok_os, verify_reason = verify_owner_session_fn(
         Path(session_db), dispatched_sid, last_good_sha,
         expected_owner=owner, expected_approval=parsed, comment_body=raw_reply,
-        expected_prompt_sha256=hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
+        expected_prompt_sha256=prompt_sha,
     )
     if not ok_os:
         _record_approval_diagnostic(
@@ -113,9 +230,12 @@ def _collect_cmd_approvals(
     changed_files: Sequence[str],
     diff_summary: str,
     main_sha: str,
+    baseline_only: bool = False,
+    pr_worker_sessions: Sequence[str] = (),
     round_num: int,
     approval_diagnostics: List[Dict[str, Any]],
     verify_owner_session_fn: Callable[..., Tuple[bool, str]],
+    find_verified_owner_session_fn: Callable[..., Optional[ra.OwnerApproval]] = find_verified_owner_session_in_sqlite,
 ) -> List[ra.OwnerApproval]:
     if not session_db or not str(session_db).strip() or not Path(session_db).is_file():
         raise RuntimeError("--chatgpt-eval-cmd requires a readable --session-db for Owner session provenance (Fail-Closed)")
@@ -128,8 +248,10 @@ def _collect_cmd_approvals(
             tmpdir, oid, "module", owners_cfg,
             staging_branch=staging_branch, last_good_sha=last_good_sha, accepted=accepted,
             changed_files=changed_files, diff_summary=diff_summary, main_sha=main_sha,
-            eval_argv=eval_argv, session_db=session_db, round_num=round_num,
+            baseline_only=baseline_only, eval_argv=eval_argv, session_db=session_db, round_num=round_num,
+            forbidden_sessions=[*pr_worker_sessions, *(ap.session_id for ap in collected)],
             approval_diagnostics=approval_diagnostics, verify_owner_session_fn=verify_owner_session_fn,
+            find_verified_owner_session_fn=find_verified_owner_session_fn,
         )
         if parsed is not None:
             collected.append(parsed)
@@ -140,8 +262,10 @@ def _collect_cmd_approvals(
             tmpdir, chief_owner, "chief", owners_cfg,
             staging_branch=staging_branch, last_good_sha=last_good_sha, accepted=accepted,
             changed_files=changed_files, diff_summary=diff_summary, main_sha=main_sha,
-            eval_argv=eval_argv, session_db=session_db, round_num=round_num,
+            baseline_only=baseline_only, eval_argv=eval_argv, session_db=session_db, round_num=round_num,
+            forbidden_sessions=[*pr_worker_sessions, *(ap.session_id for ap in collected)],
             approval_diagnostics=approval_diagnostics, verify_owner_session_fn=verify_owner_session_fn,
+            find_verified_owner_session_fn=find_verified_owner_session_fn,
             prior_module_approvals=collected,
         )
         if parsed_chief is not None:
@@ -223,6 +347,7 @@ def _collect_issue_approvals(
     changed_files: Sequence[str],
     diff_summary: str,
     main_sha: str,
+    baseline_only: bool = False,
     round_num: int,
     approval_diagnostics: List[Dict[str, Any]],
     verify_owner_session_fn: Callable[..., Tuple[bool, str]],
@@ -237,7 +362,8 @@ def _collect_issue_approvals(
         expected_p = ra.build_owner_review_prompt(
             Path(tmpdir), oid, owners_cfg,
             release_branch=staging_branch, release_sha=last_good_sha,
-            pr_numbers=accepted, changed_files=changed_files, diff_summary=diff_summary, trusted_ref=main_sha,
+            pr_numbers=accepted, changed_files=changed_files, diff_summary=diff_summary,
+            trusted_ref=main_sha, baseline_only=baseline_only,
         )
         oid_approvals = _scan_issue_comments_for_owner(
             raw_comments, oid, "module", last_good_sha=last_good_sha,
@@ -256,6 +382,7 @@ def _collect_issue_approvals(
             release_branch=staging_branch, release_sha=last_good_sha,
             pr_numbers=accepted, changed_files=changed_files, diff_summary=diff_summary,
             prior_module_approvals=stage1_backup_collected, trusted_ref=main_sha,
+            baseline_only=baseline_only,
         )
         collected.extend(
             _scan_issue_comments_for_owner(
@@ -290,31 +417,6 @@ def _extract_pr_worker_sessions(approval_prs: Sequence[CandidatePR]) -> List[str
     return sessions
 
 
-def _rebuild_staging_after_rejection(
-    gh: Any,
-    tmpdir: str,
-    today_branch: str,
-    integration_base_sha: str,
-    surviving_prs: Sequence[CandidatePR],
-    active_required: Sequence[str],
-    *,
-    timeout_per_pr: int,
-    push_staging_fn: Callable[[], None],
-    wait_for_checks_fn: Callable[..., Tuple[bool, List[str]]],
-) -> Tuple[bool, str]:
-    """Rebuild staging from integration_base_sha with surviving PRs and re-verify required checks."""
-    gh._run(["git", "reset", "--hard", integration_base_sha], cwd=tmpdir)
-    for item in surviving_prs:
-        if not _merge_pr_no_ff(tmpdir, today_branch, item.number):
-            return False, integration_base_sha
-    new_sha = gh._run(["git", "rev-parse", "HEAD"], cwd=tmpdir).strip()
-    push_staging_fn()
-    ci_ok, _ci_bad = wait_for_checks_fn(
-        gh.get_check_runs, new_sha, required=active_required, timeout_seconds=timeout_per_pr
-    )
-    return (True, new_sha) if ci_ok else (False, integration_base_sha)
-
-
 def _evaluate_approval_round(
     gh: Any,
     repo: str,
@@ -325,12 +427,14 @@ def _evaluate_approval_round(
     approval_prs: Sequence[CandidatePR],
     owners_cfg: Any,
     *,
+    baseline_only: bool = False,
     round_num: int,
     chatgpt_eval_cmd: Optional[str],
     approval_issue: Optional[int],
     session_db: Optional[str],
     approval_diagnostics: List[Dict[str, Any]],
     verify_owner_session_fn: Callable[..., Tuple[bool, str]],
+    find_verified_owner_session_fn: Callable[..., Optional[ra.OwnerApproval]] = find_verified_owner_session_in_sqlite,
 ) -> Tuple[ra.ApprovalGateDecision, List[str], str]:
     accepted = [p.number for p in approval_prs]
     raw_changed = gh._run(
@@ -343,6 +447,7 @@ def _evaluate_approval_round(
         cwd=tmpdir,
     )
     impacted_module_owners, chief_owner = ra.resolve_impacted_owners(changed_files, owners_cfg)
+    pr_worker_sessions = _extract_pr_worker_sessions(approval_prs)
     collected: List[ra.OwnerApproval] = []
     if chatgpt_eval_cmd:
         collected.extend(
@@ -351,8 +456,10 @@ def _evaluate_approval_round(
                 chatgpt_eval_cmd=chatgpt_eval_cmd, session_db=session_db,
                 staging_branch=staging_branch, last_good_sha=last_good_sha, accepted=accepted,
                 changed_files=changed_files, diff_summary=diff_summary, main_sha=main_sha,
+                baseline_only=baseline_only, pr_worker_sessions=pr_worker_sessions,
                 round_num=round_num, approval_diagnostics=approval_diagnostics,
                 verify_owner_session_fn=verify_owner_session_fn,
+                find_verified_owner_session_fn=find_verified_owner_session_fn,
             )
         )
     if approval_issue is not None:
@@ -362,15 +469,47 @@ def _evaluate_approval_round(
                 approval_issue=approval_issue, session_db=session_db,
                 staging_branch=staging_branch, last_good_sha=last_good_sha, accepted=accepted,
                 changed_files=changed_files, diff_summary=diff_summary, main_sha=main_sha,
-                round_num=round_num, approval_diagnostics=approval_diagnostics,
+                baseline_only=baseline_only, round_num=round_num, approval_diagnostics=approval_diagnostics,
                 verify_owner_session_fn=verify_owner_session_fn,
             )
         )
     decision = ra.verify_all_owner_approvals(
         impacted_module_owners, chief_owner, collected,
-        expected_sha=last_good_sha, forbidden_sessions=_extract_pr_worker_sessions(approval_prs),
+        expected_sha=last_good_sha, forbidden_sessions=pr_worker_sessions,
     )
     return decision, impacted_module_owners, chief_owner
+
+
+def _sync_and_reverify_after_rejection(
+    gh: Any,
+    tmpdir: str,
+    integration_base_sha: str,
+    today_branch: str,
+    staging_branch: str,
+    integrated_prs: List[CandidatePR],
+    surviving_prs: List[CandidatePR],
+    active_required: Sequence[str],
+    *,
+    timeout_per_pr: int,
+    push_staging_fn: Callable[[], None],
+    wait_for_checks_fn: Callable[..., Tuple[bool, List[str]]],
+) -> Tuple[str, List[CandidatePR], List[int], bool]:
+    last_good_sha, rebuild_ok = _sync_staging_branch(
+        gh, tmpdir, integration_base_sha, today_branch, staging_branch, surviving_prs, push_staging_fn
+    )
+    if not rebuild_ok:
+        return last_good_sha, [], [p.number for p in integrated_prs], False
+    if not surviving_prs:
+        return last_good_sha, surviving_prs, [p.number for p in integrated_prs], True
+    ci_ok, _ci_bad = wait_for_checks_fn(
+        gh.get_check_runs, last_good_sha, required=active_required, timeout_seconds=timeout_per_pr
+    )
+    if not ci_ok:
+        last_good_sha, _ = _sync_staging_branch(
+            gh, tmpdir, integration_base_sha, today_branch, staging_branch, [], push_staging_fn
+        )
+        return last_good_sha, [], [p.number for p in integrated_prs], False
+    return last_good_sha, surviving_prs, [p.number for p in integrated_prs + surviving_prs], True
 
 
 def run_owner_approval_gate(
@@ -394,6 +533,7 @@ def run_owner_approval_gate(
     wait_for_checks_fn: Callable[..., Tuple[bool, List[str]]],
     ejected: List[Dict[str, Any]],
     verify_owner_session_fn: Callable[..., Tuple[bool, str]] = verify_owner_session_in_sqlite,
+    find_verified_owner_session_fn: Callable[..., Optional[ra.OwnerApproval]] = find_verified_owner_session_in_sqlite,
 ) -> Tuple[str, List[int], Optional[ra.ApprovalGateDecision], List[Dict[str, Any]], List[str], str]:
     """Run Phase 1C canonical A-I owner approval gate with reject -> eject -> rebuild -> re-verify loop."""
     accepted: List[int] = []
@@ -409,11 +549,13 @@ def run_owner_approval_gate(
             break
         approval_prs = [*integrated_prs, *surviving_prs]
         accepted = [p.number for p in approval_prs]
+        baseline_only = not surviving_prs and bool(integrated_prs)
         approval_decision, impacted_module_owners, chief_owner = _evaluate_approval_round(
             gh, repo, tmpdir, main_sha, last_good_sha, staging_branch, approval_prs, owners_cfg,
-            round_num=round_idx + 1, chatgpt_eval_cmd=chatgpt_eval_cmd,
+            baseline_only=baseline_only, round_num=round_idx + 1, chatgpt_eval_cmd=chatgpt_eval_cmd,
             approval_issue=approval_issue, session_db=session_db,
             approval_diagnostics=approval_diagnostics, verify_owner_session_fn=verify_owner_session_fn,
+            find_verified_owner_session_fn=find_verified_owner_session_fn,
         )
         if approval_decision.approved:
             break
@@ -431,15 +573,14 @@ def run_owner_approval_gate(
             gh.eject_pr(bad_pr_num, f"Rejected by A-I Release Approval Gate: {approval_decision.reason}")
             ejected.append({"number": bad_pr_num, "reason": approval_decision.reason})
         surviving_prs = [p for p in surviving_prs if p.number not in rejected_set]
-        accepted = [p.number for p in integrated_prs + surviving_prs]
-        if not surviving_prs:
-            last_good_sha = integration_base_sha
-            continue
-        ok_rebuild, last_good_sha = _rebuild_staging_after_rejection(
-            gh, tmpdir, today_branch, integration_base_sha, surviving_prs, active_required,
-            timeout_per_pr=timeout_per_pr, push_staging_fn=push_staging_fn, wait_for_checks_fn=wait_for_checks_fn,
+        # Atomically sync local + remote staging (including empty surviving_prs) and verify remote SHA
+        last_good_sha, surviving_prs, accepted, keep_going = _sync_and_reverify_after_rejection(
+            gh, tmpdir, integration_base_sha, today_branch, staging_branch,
+            integrated_prs, surviving_prs, active_required,
+            timeout_per_pr=timeout_per_pr, push_staging_fn=push_staging_fn,
+            wait_for_checks_fn=wait_for_checks_fn,
         )
-        if not ok_rebuild:
+        if not keep_going:
             break
 
     return last_good_sha, accepted, approval_decision, approval_diagnostics, impacted_module_owners, chief_owner

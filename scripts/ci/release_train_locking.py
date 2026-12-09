@@ -224,6 +224,7 @@ def execute_phase2_promotion_with_toctou(
     approval_decision: Any,
     active_required: Sequence[str],
     on_promotion_started: Callable[[], None],
+    partial_batch: bool = False,
     format_release_notes_fn: Callable[..., str] = format_release_notes,
     run_phase2_promotion_fn: Callable[..., str] = run_phase2_promotion,
     retarget_open_prs_fn: Callable[..., Any] = retarget_open_prs,
@@ -253,6 +254,7 @@ def execute_phase2_promotion_with_toctou(
         "repo": repo, "today_branch": today_branch, "next_branch": next_branch,
         "tag_base": tag_base, "main_before": main_sha,
         "target_sha": last_good_sha, "accepted": list(accepted),
+        "partial_batch": bool(partial_batch),
         "release_notes": full_notes, "completed_stages": [],
     }
     write_tx_checkpoint_fn(lock_path, phase2_tx)
@@ -399,13 +401,30 @@ def _resolve_active_checkpoint_branch(
         return None, True
 
 
+def _compensate_today_branch_protection(
+    gh: Any, today_branch: str, required_checks: Sequence[str], target_sha: str,
+    created: Any, prot_exc: Exception, errors: List[str],
+) -> None:
+    prefix = f"{today_branch}: protection setup failed ({prot_exc}); "
+    try:
+        gh.reconcile_integration_release_protection(today_branch, required_checks, locked=True)
+        errors.append(prefix + "fail-closed compensation locked branch")
+        return
+    except Exception as lock_exc:
+        lock_prefix = prefix + f"fail-closed lock compensation failed ({lock_exc}); "
+    if created is not True:
+        errors.append(lock_prefix + "skipped rollback deletion because branch was not confirmed newly created")
+        return
+    try:
+        gh.delete_branch(today_branch, expected_sha=target_sha)
+        errors.append(lock_prefix + "rolled back newly created branch")
+    except Exception as del_exc:
+        errors.append(lock_prefix + f"rollback deletion failed ({del_exc}); branch state uncertain (fail-closed)")
+
+
 def _maybe_create_today_branch(
-    gh: Any,
-    today_branch: str,
-    historical_branches: Sequence[str],
-    required_checks: Sequence[str],
-    errors: List[str],
-    warnings: List[str],
+    gh: Any, today_branch: str, historical_branches: Sequence[str],
+    required_checks: Sequence[str], errors: List[str], warnings: List[str],
 ) -> bool:
     """Auto-create today's release branch from main only when all prior release/* have ahead == 0."""
     for branch in historical_branches:
@@ -424,24 +443,24 @@ def _maybe_create_today_branch(
         return False
     if not isinstance(main_sha, str) or not main_sha.strip():
         return False
+    target_sha = main_sha.strip()
     try:
-        gh.ensure_branch(today_branch, main_sha.strip())
-        gh.reconcile_integration_release_protection(today_branch, required_checks, locked=False)
-        return True
+        created = gh.ensure_branch(today_branch, target_sha)
     except Exception as exc:
         errors.append(f"{today_branch}: {exc}")
+        return False
+    try:
+        gh.reconcile_integration_release_protection(today_branch, required_checks, locked=False)
+        return True
+    except Exception as prot_exc:
+        _compensate_today_branch_protection(gh, today_branch, required_checks, target_sha, created, prot_exc, errors)
         return False
 
 
 def _ensure_branch_locks_impl(
-    repo: str,
-    *,
-    now: Optional[datetime] = None,
-    lock_file: Optional[str] = None,
-    sync_active_branches: bool = True,
-    github_cli_cls: Any,
-    load_required_checks_fn: Callable[..., Any],
-    daily_release_branches_fn: Callable[..., Any],
+    repo: str, *, now: Optional[datetime] = None, lock_file: Optional[str] = None,
+    sync_active_branches: bool = True, github_cli_cls: Any,
+    load_required_checks_fn: Callable[..., Any], daily_release_branches_fn: Callable[..., Any],
     daily_release_tag_fn: Callable[..., Any],
     should_keep_locked_fn: Callable[..., bool] = should_keep_release_branch_locked,
     sync_release_branch_fn: Callable[..., Dict[str, Any]] = sync_release_branch_to_main,
@@ -490,16 +509,8 @@ def _ensure_branch_locks_impl(
         historical_branches, historical_list_clean = _reconcile_historical_branches(
             gh, required_checks, real_today_date, active_checkpoint_branch, locked, errors
         )
-        if (
-            main_protection_ok
-            and today_exists is False
-            and not checkpoint_invalid
-            and active_checkpoint_branch is None
-            and historical_list_clean
-        ):
-            _maybe_create_today_branch(
-                gh, today_branch, historical_branches, required_checks, errors, warnings
-            )
+        if main_protection_ok and today_exists is False and not checkpoint_invalid and active_checkpoint_branch is None and historical_list_clean:
+            _maybe_create_today_branch(gh, today_branch, historical_branches, required_checks, errors, warnings)
         if errors:
             raise RuntimeError("Watchdog reconciliation failed: " + "; ".join(errors))
         return {

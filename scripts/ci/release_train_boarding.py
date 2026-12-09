@@ -55,7 +55,8 @@ def _resolve_train_status(
     running: bool,
     recovery_pending: bool,
     today_branch_exists: bool,
-    today_branch_locked: bool,
+    today_branch_protected: bool = True,
+    today_branch_locked: Optional[bool],
 ) -> Tuple[str, Optional[str], str]:
     if running:
         return "TRAIN_RUNNING", None, "Release train is running; wait for it to finish."
@@ -71,6 +72,13 @@ def _resolve_train_status(
             None,
             f"Today's integration branch {today_branch} does not exist yet; wait for prior release promotion.",
         )
+    if not today_branch_protected or not isinstance(today_branch_locked, bool):
+        return (
+            "PROTECTION_MISSING",
+            None,
+            f"Today's integration branch {today_branch} lacks verifiable branch "
+            "protection; refusing to open for integration (fail-closed).",
+        )
     if not today_branch_locked:
         return "OPEN_FOR_INTEGRATION", today_branch, "Today's integration branch is open."
     return "LOCKED_UNEXPECTED", None, "Today's branch is locked while the release train is not running."
@@ -80,14 +88,20 @@ def classify_train_state(
     *,
     today_branch: str,
     next_branch: str,
-    promoted_today: bool,
-    today_branch_locked: bool,
+    promoted_today: bool = False,
+    today_branch_locked: Optional[bool],
     staging_branch_active: bool,
     local_status: Optional[Dict[str, Any]] = None,
     now: Optional[dt.datetime] = None,
     today_branch_exists: bool = True,
+    today_branch_protected: bool = True,
     recovery_pending: bool = False,
 ) -> Dict[str, Any]:
+    """Classify integration state (fail-closed when protection is missing or indeterminate).
+
+    ``promoted_today`` is retained for caller compatibility; same-day multi-promotion
+    keeps ``today_branch`` active regardless of tag presence.
+    """
     local_running = isinstance(local_status, dict) and local_status.get("state") == "running"
     if local_running:
         local_running = _is_pid_alive(local_status.get("pid")) and _is_status_fresh(local_status.get("updated_at"), now)
@@ -98,6 +112,7 @@ def classify_train_state(
         running=staging_branch_active or local_running,
         recovery_pending=recovery_pending,
         today_branch_exists=today_branch_exists,
+        today_branch_protected=today_branch_protected,
         today_branch_locked=today_branch_locked,
     )
 
@@ -160,9 +175,20 @@ def _evaluate_review_evidence_and_verdicts(
     return evidence_ok, evidence_reason, verdict_checks
 
 
+_TRAIN_BLOCKER_ACTIONS = {
+    "TRAIN_RUNNING": "Wait for the release train to finish, then rerun preflight.",
+    "RECOVERY_PENDING": "Wait for pending Phase 2 recovery to finish, then rerun preflight.",
+    "WAITING_PRIOR_RELEASE": (
+        "Wait for the prior release branch to finish promoting and today's branch to open, then rerun preflight."
+    ),
+    "LOCKED_UNEXPECTED": "Resolve the unexpected branch lock, then rerun preflight.",
+}
+
+
 def _select_next_action(
     *,
     train: Any,
+    today_branch: Optional[str] = None,
     state: str,
     number: Any,
     draft: bool,
@@ -179,14 +205,11 @@ def _select_next_action(
     reasons: Sequence[str],
     repo: str,
 ) -> str:
-    if train == "TRAIN_RUNNING":
-        return "Wait for the release train to finish, then rerun preflight."
-    if train == "RECOVERY_PENDING":
-        return "Wait for pending Phase 2 recovery to finish, then rerun preflight."
-    if train == "WAITING_PRIOR_RELEASE":
-        return "Wait for the prior release branch to finish promoting and today's branch to open, then rerun preflight."
-    if train == "LOCKED_UNEXPECTED":
-        return "Resolve the unexpected branch lock, then rerun preflight."
+    if train in _TRAIN_BLOCKER_ACTIONS:
+        return _TRAIN_BLOCKER_ACTIONS[train]
+    if train == "PROTECTION_MISSING":
+        today_name = today_branch or "today's integration branch"
+        return f"Reconcile branch protection on {today_name}, then rerun preflight."
     if state != "open":
         return f"Reopen PR #{number}, then rerun preflight."
     if draft:
@@ -237,7 +260,7 @@ def evaluate_pr_boarding(
     blocked = sorted(set(labels).intersection(rt.BLOCKING_LABELS))
 
     reasons: List[str] = []
-    if train in ("TRAIN_RUNNING", "LOCKED_UNEXPECTED", "RECOVERY_PENDING", "WAITING_PRIOR_RELEASE"):
+    if train != "OPEN_FOR_INTEGRATION":
         reasons.append(f"Train state blocks boarding: {train}.")
     if state != "open":
         reasons.append(f"PR state must be open (found {state or 'unknown'}).")
@@ -256,7 +279,8 @@ def evaluate_pr_boarding(
 
     evidence_ok, evidence_reason, verdict_checks = _evaluate_review_evidence_and_verdicts(rt, comments, head, reasons)
     next_action = _select_next_action(
-        train=train, state=state, number=number, draft=draft, base=base, expected=expected,
+        train=train, today_branch=train_state.get("today_branch"),
+        state=state, number=number, draft=draft, base=base, expected=expected,
         allowed_bases=allowed_bases, blocked=blocked, checks_status=checks_status,
         evidence_ok=evidence_ok, verdict_checks=verdict_checks, require_ready_label=require_ready_label,
         ready_label=rt.READY_LABEL, labels=labels, reasons=reasons, repo=repo,

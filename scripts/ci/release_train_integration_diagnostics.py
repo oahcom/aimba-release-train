@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime
+import json
 import posixpath
 import re
 import sys
@@ -352,3 +353,72 @@ def diagnose_nonstandard_pr_bases(
         report["status"] = "incomplete"
 
     return report
+
+
+def _extract_issue_numbers(issue_refs: Sequence[Any]) -> List[int]:
+    return [
+        issue["number"]
+        for issue in (issue_refs or [])
+        if isinstance(issue, dict) and isinstance(issue.get("number"), int) and not isinstance(issue.get("number"), bool)
+    ]
+
+
+def _extract_changed_files(entries: Sequence[Any]) -> List[str]:
+    return [
+        entry["path"]
+        for entry in (entries or [])
+        if isinstance(entry, dict) and isinstance(entry.get("path"), str)
+    ]
+
+
+def _normalize_open_pr_item(item: Any) -> Any:
+    if not isinstance(item, dict):
+        return item
+    return {
+        **item,
+        "issue_numbers": _extract_issue_numbers(item.get("closingIssuesReferences") or []),
+        "changed_files": _extract_changed_files(item.get("files") or []),
+    }
+
+
+def _build_integrated_diag_record(item: Dict[str, Any]) -> Dict[str, Any]:
+    meta = item.get("pr_meta") or {}
+    commit = item.get("commit") or {}
+    return {
+        "sha": str(commit.get("sha") or "") if isinstance(commit, dict) else "",
+        "pr_number": item.get("pr_number"),
+        "issue_numbers": _extract_issue_numbers(meta.get("closingIssuesReferences") or []),
+        "changed_files": _extract_changed_files(meta.get("files") or []),
+    }
+
+
+def _emit_integration_diagnostics_impl(
+    gh: Any,
+    verified_integrated: Sequence[Dict[str, Any]],
+    today_branch: str,
+    *,
+    diagnose_superseded_fn: Callable[..., Dict[str, Any]],
+    diagnose_nonstandard_fn: Callable[..., Dict[str, Any]],
+) -> Dict[str, Dict[str, Any]]:
+    """Emit best-effort, read-only diagnostics without changing release eligibility."""
+    open_prs: Optional[List[Any]] = None
+    open_prs_error: Optional[str] = None
+    try:
+        open_prs = [_normalize_open_pr_item(item) for item in gh.list_open_prs_for_diagnostics()]
+    except Exception as exc:
+        open_prs_error = f"{type(exc).__name__}: {exc}"
+
+    integrated_records = [_build_integrated_diag_record(item) for item in verified_integrated]
+    superseded = diagnose_superseded_fn(open_prs, integrated_records)
+    nonstandard = diagnose_nonstandard_fn(open_prs, today_branch)
+    if open_prs_error:
+        for report in (superseded, nonstandard):
+            report["status"] = "incomplete"
+            report["open_prs_error"] = open_prs_error
+    for name, report in (("superseded_integrations", superseded), ("nonstandard_pr_bases", nonstandard)):
+        print(
+            f"[release-train] integration diagnostic: "
+            f"{json.dumps({'diagnostic': name, **report}, ensure_ascii=False, sort_keys=True)}",
+            file=sys.stderr,
+        )
+    return {"superseded_integrations": superseded, "nonstandard_pr_bases": nonstandard}

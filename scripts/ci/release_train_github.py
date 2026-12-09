@@ -275,22 +275,38 @@ class GitHubCLI:
     def tag_exists(self, tag: str) -> bool:
         return self._gh_exists(["gh", "api", f"repos/{self.repo}/git/ref/tags/{urllib.parse.quote(tag, safe='')}"])
 
-    def ensure_branch(self, branch: str, sha: str) -> None:
+    def ensure_branch(self, branch: str, sha: str) -> bool:
+        """Ensure branch exists at sha; return True only when newly created by this call."""
         if self.dry_run or self.branch_exists(branch):
-            return
+            return False
         try:
             self._run_with_transient_retry([
                 "gh", "api", "-X", "POST", f"repos/{self.repo}/git/refs",
-                "-f", f"ref=refs/heads/{branch}",
-                "-f", f"sha={sha}",
+                "-f", f"ref=refs/heads/{branch}", "-f", f"sha={sha}",
             ])
+            return True
         except RuntimeError as exc:
-            msg = str(exc).lower()
-            if "422" in msg and "reference already exists" in msg:
+            if "422" in str(exc).lower() and "reference already exists" in str(exc).lower():
                 remote_sha = self.get_branch_sha(branch)
                 if remote_sha == sha:
-                    return
+                    return False
                 raise RuntimeError(f"Branch {branch} already exists at {remote_sha}, expected {sha}") from exc
+            raise
+
+    def delete_branch(self, branch: str, *, expected_sha: Optional[str] = None) -> None:
+        """Delete a remote branch ref; refuse if HEAD moved (narrow REST GET->DELETE window)."""
+        if self.dry_run:
+            return
+        try:
+            if expected_sha is not None:
+                live_sha = self.get_branch_sha(branch)
+                if live_sha != expected_sha:
+                    raise RuntimeError(f"Refusing to delete {branch}: live SHA {live_sha} != expected {expected_sha}")
+            ref_path = f"repos/{self.repo}/git/refs/heads/{urllib.parse.quote(branch, safe='/')}"
+            self._run_with_transient_retry(["gh", "api", "-X", "DELETE", ref_path])
+        except RuntimeError as exc:
+            if is_not_found_error(str(exc)):
+                return
             raise
 
     def get_branch_protection(self, branch: str) -> Dict[str, Any]:
@@ -438,8 +454,7 @@ class GitHubCLI:
             return
         subprocess.run(
             ["gh", "api", "-X", "DELETE", f"repos/{self.repo}/issues/{pr_number}/labels/{READY_LABEL}"],
-            capture_output=True,
-            timeout=60,
+            capture_output=True, timeout=60,
         )
         self._run(
             ["gh", "api", "-X", "POST", f"repos/{self.repo}/issues/{pr_number}/labels", "--input", "-"],
@@ -447,9 +462,7 @@ class GitHubCLI:
         )
         self._run(
             ["gh", "api", "-X", "POST", f"repos/{self.repo}/issues/{pr_number}/comments", "--input", "-"],
-            input_text=json.dumps({
-                "body": f"**[Release Train Ejected]** Removed `{READY_LABEL}` and reverted release branch cleanly (`main` untouched).\n\nReason: {reason}"
-            }),
+            input_text=json.dumps({"body": f"**[Release Train Ejected]** Removed `{READY_LABEL}` and reverted release branch cleanly (`main` untouched).\n\nReason: {reason}"}),
         )
 
     def _resolve_tag_commit_sha(self, ref_payload: Dict[str, Any]) -> Optional[str]:
@@ -481,26 +494,12 @@ class GitHubCLI:
             if existing_sha == target_sha:
                 # Idempotent recovery: tag already points to target_sha; ensure release exists and reuse tag
                 if not self._gh_exists(["gh", "release", "view", final_tag, "-R", self.repo]):
-                    # Bare on purpose: a retry after a lost response hits 422 "already
-                    # exists" and fails anyway; this tag check plus the transaction
-                    # checkpoint on the next run are the actual recovery path.
-                    self._run([
-                        "gh", "release", "create", final_tag,
-                        "-R", self.repo,
-                        "--title", f"Daily Release {final_tag}",
-                        "--notes", notes,
-                    ])
+                    # Bare on purpose: retry after lost response hits 422; tag check + tx checkpoint handle recovery.
+                    self._run(["gh", "release", "create", final_tag, "-R", self.repo, "--title", f"Daily Release {final_tag}", "--notes", notes])
                 return final_tag
             final_tag = f"{tag}-r{suffix}"
-        # Bare on purpose, same reason as above: retrying an already-created release
-        # only yields a 422. Recovery for the 404 path is the tag-exists check above.
-        self._run([
-            "gh", "release", "create", final_tag,
-            "-R", self.repo,
-            "--target", target_sha,
-            "--title", f"Daily Release {final_tag}",
-            "--notes", notes,
-        ])
+        # Bare on purpose: retrying an already-created release yields 422; tag-exists check handles recovery.
+        self._run(["gh", "release", "create", final_tag, "-R", self.repo, "--target", target_sha, "--title", f"Daily Release {final_tag}", "--notes", notes])
         return final_tag
 
 
@@ -525,19 +524,23 @@ def wait_for_required_checks(
         except (TimeoutError, subprocess.TimeoutExpired) as exc:
             consecutive_timeouts += 1
             if consecutive_timeouts > max_transient_timeouts:
-                return False, [f"transient timeout limit exceeded ({max_transient_timeouts}) for {sha[:12]}"]
+                raise RuntimeError(
+                    f"transient timeout limit exceeded ({max_transient_timeouts}) for {sha[:12]}"
+                ) from exc
             print(
                 f"WARNING: transient timeout ({consecutive_timeouts}/{max_transient_timeouts}) "
                 f"polling required checks for {sha[:12]}: {type(exc).__name__}",
                 file=sys.stderr,
             )
             if clock_fn() >= deadline:
-                return False, [f"timeout after {timeout_seconds}s during check polling for {sha[:12]}"]
+                raise RuntimeError(
+                    f"timeout after {timeout_seconds}s during check polling for {sha[:12]}"
+                ) from exc
             sleep_fn(poll_interval_seconds)
             continue
         except ValueError as exc:
-            # Fail-closed without a traceback: the gate rejects, the train keeps its contract.
-            return False, [f"unreadable check-runs for {sha[:12]}: {exc}"]
+            # Abort: a payload we cannot read says nothing about the PRs, and False feeds eject.
+            raise RuntimeError(f"unreadable check-runs for {sha[:12]}: {exc}") from exc
         state, details = evaluate_checks(runs, required=required)
         last_details = details
         if state == "SUCCESS":

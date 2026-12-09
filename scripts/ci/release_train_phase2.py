@@ -56,7 +56,9 @@ def _promote_main_branch(gh: Any, cwd: str, target_sha: str, main_before: str) -
         gh._git_remote(["push", "origin", f"{target_sha}:refs/heads/main"], cwd=cwd)
 
 
-def _sync_today_branch(gh: Any, cwd: str, today_branch: str, target_sha: str) -> None:
+def _sync_today_branch(
+    gh: Any, cwd: str, today_branch: str, target_sha: str, *, partial_batch: bool = False
+) -> None:
     gh._git_remote(["fetch", "origin", today_branch], cwd=cwd)
     live_today_sha = gh._run(["git", "rev-parse", "FETCH_HEAD"], cwd=cwd).strip()
     if live_today_sha == target_sha:
@@ -67,6 +69,8 @@ def _sync_today_branch(gh: Any, cwd: str, today_branch: str, target_sha: str) ->
         return
     if _is_ancestor(cwd, target_sha, live_today_sha) == 0:
         return  # today_branch already contains target_sha; never move it backwards.
+    if partial_batch:
+        return  # Prefix sub-batch: preserve remaining unpromoted commits on today_branch.
     with gh.brief_unlock(today_branch, allow_force_push=True):
         gh._git_remote([
             "push", f"--force-with-lease=refs/heads/{today_branch}:{live_today_sha}",
@@ -82,12 +86,15 @@ def run_phase2_promotion(
     required_checks: Sequence[str],
     write_tx_checkpoint: Callable[[Path, Dict[str, Any]], Any],
     clear_tx_checkpoint: Callable[[Path], Any],
-    retarget_open_prs: Callable[[Any, str, str], Any],
+    retarget_open_prs: Optional[Callable[[Any, str, str], Any]] = None,
     *,
     now: Optional[datetime] = None,
 ) -> str:
-    """Promote main, sync today's branch, publish release, and restore today's branch unlocked."""
-    _ = retarget_open_prs  # Kept for signature compatibility; same-day multi-promotion never retargets to next_branch.
+    """Promote main, sync today's branch, publish release, and restore today's branch unlocked.
+
+    ``retarget_open_prs`` is accepted for positional signature compatibility and is not
+    invoked under same-day multi-promotion (PRs stay on ``today_branch``).
+    """
     target_sha = str(tx["target_sha"])
     main_before = str(tx["main_before"])
     today_branch = str(tx["today_branch"])
@@ -105,7 +112,7 @@ def run_phase2_promotion(
     gh.ensure_branch(today_branch, main_before)
     gh.reconcile_integration_release_protection(today_branch, required_checks, locked=True)
     if "today_synced" not in completed:
-        _sync_today_branch(gh, cwd, today_branch, target_sha)
+        _sync_today_branch(gh, cwd, today_branch, target_sha, partial_batch=bool(tx.get("partial_batch")))
         finish("today_synced")
 
     if "release_created" not in completed or not tx.get("release_tag"):

@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import os
+import re
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -14,6 +16,13 @@ if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
 from release_train_evidence import verify_review_evidence
+from release_train_integration_diagnostics import (
+    _build_integrated_diag_record,
+    _emit_integration_diagnostics_impl,
+    _extract_changed_files,
+    _extract_issue_numbers,
+    _normalize_open_pr_item,
+)
 
 REQUIRED_CHECKS: Tuple[str, ...] = (
     "BMCP conformance suite (hard gate)",
@@ -30,6 +39,26 @@ BLOCKING_LABELS = (EJECTED_LABEL, "release-train-ejected", "do-not-merge", "need
 REQUIRED_CHECKS_APP_ID = 15368
 
 CST = timezone(timedelta(hours=8))
+MAX_COMMITS_ENV_VAR = "AIMBA_MAX_COMMITS_PER_BATCH"
+
+
+def resolve_max_commits(
+    max_commits: Optional[int] = None,
+    *,
+    env_value: Optional[str] = None,
+) -> int:
+    """Resolve non-negative batch commit limit from CLI override or environment (0 = unlimited)."""
+    if max_commits is not None:
+        if isinstance(max_commits, bool) or not isinstance(max_commits, int) or max_commits < 0:
+            raise ValueError(f"max_commits must be a non-negative integer, got {max_commits!r}")
+        return max_commits
+    raw = os.environ.get(MAX_COMMITS_ENV_VAR, "") if env_value is None else env_value
+    text = str(raw).strip()
+    if not text:
+        return 0
+    if not re.fullmatch(r"\d+", text):
+        raise ValueError(f"{MAX_COMMITS_ENV_VAR} must be a non-negative integer, got {raw!r}")
+    return int(text)
 
 
 def may_unlock_release_date(target_date: date, now: Optional[datetime] = None) -> bool:
@@ -237,84 +266,87 @@ def bisect_batch(
     return left_ok + right_ok, left_bad + right_bad
 
 
-def _extract_issue_numbers(issue_refs: Sequence[Any]) -> List[int]:
-    return [
-        issue["number"]
-        for issue in (issue_refs or [])
-        if isinstance(issue, dict) and isinstance(issue.get("number"), int) and not isinstance(issue.get("number"), bool)
-    ]
+def _compute_verbatim_patch_id(gh: Any, tmpdir: str, sha: str, cache: Dict[str, str]) -> str:
+    if sha in cache:
+        return cache[sha]
+    patch = gh._run([
+        "git", "show", "--first-parent", "--format=", "--unified=0",
+        "--no-color", "--binary", sha,
+    ], cwd=tmpdir)
+    result = subprocess.run(
+        ["git", "patch-id", "--verbatim"], cwd=tmpdir, input=patch,
+        capture_output=True, text=True, timeout=60,
+    )
+    if result.returncode:
+        raise RuntimeError(f"Could not compute verbatim patch-id for {sha}: {result.stderr.strip()}")
+    cache[sha] = result.stdout.split()[0] if result.stdout.split() else ""
+    return cache[sha]
 
 
-def _extract_changed_files(entries: Sequence[Any]) -> List[str]:
-    return [
-        entry["path"]
-        for entry in (entries or [])
-        if isinstance(entry, dict) and isinstance(entry.get("path"), str)
-    ]
+def _find_already_replayed_shas(gh: Any, tmpdir: str, main_sha: str, integration_ref: str) -> set[str]:
+    merge_base = gh._run(["git", "merge-base", main_sha, integration_ref], cwd=tmpdir).strip()
+    if merge_base == main_sha:
+        return set()
+    main_replay_shas = gh._run(
+        ["git", "rev-list", "--first-parent", f"{merge_base}..{main_sha}"], cwd=tmpdir,
+    ).splitlines()
+    patch_ids: Dict[str, str] = {}
+    replayed: set[str] = set()
+    for replayed_sha in main_replay_shas:
+        message = gh._run(["git", "show", "-s", "--format=%B", replayed_sha], cwd=tmpdir)
+        for original_sha in re.findall(r"(?m)^\(cherry picked from commit ([0-9a-f]{40})\)$", message):
+            replayed_patch = _compute_verbatim_patch_id(gh, tmpdir, replayed_sha, patch_ids)
+            if replayed_patch and replayed_patch == _compute_verbatim_patch_id(gh, tmpdir, original_sha, patch_ids):
+                replayed.add(original_sha)
+    return replayed
 
 
-def _normalize_open_pr_item(item: Any) -> Any:
-    if not isinstance(item, dict):
-        return item
-    return {
-        **item,
-        "issue_numbers": _extract_issue_numbers(item.get("closingIssuesReferences") or []),
-        "changed_files": _extract_changed_files(item.get("files") or []),
-    }
-
-
-def _build_integrated_diag_record(item: Dict[str, Any]) -> Dict[str, Any]:
-    meta = item.get("pr_meta") or {}
-    commit = item.get("commit") or {}
-    return {
-        "sha": str(commit.get("sha") or "") if isinstance(commit, dict) else "",
-        "pr_number": item.get("pr_number"),
-        "issue_numbers": _extract_issue_numbers(meta.get("closingIssuesReferences") or []),
-        "changed_files": _extract_changed_files(meta.get("files") or []),
-    }
-
-
-def _emit_integration_diagnostics_impl(
-    gh: Any,
-    verified_integrated: Sequence[Dict[str, Any]],
-    today_branch: str,
-    *,
-    diagnose_superseded_fn: Callable[..., Dict[str, Any]],
-    diagnose_nonstandard_fn: Callable[..., Dict[str, Any]],
-) -> Dict[str, Dict[str, Any]]:
-    """Emit best-effort, read-only diagnostics without changing release eligibility."""
-    open_prs: Optional[List[Any]] = None
-    open_prs_error: Optional[str] = None
-    try:
-        open_prs = [_normalize_open_pr_item(item) for item in gh.list_open_prs_for_diagnostics()]
-    except Exception as exc:
-        open_prs_error = f"{type(exc).__name__}: {exc}"
-
-    integrated_records = [_build_integrated_diag_record(item) for item in verified_integrated]
-    superseded = diagnose_superseded_fn(open_prs, integrated_records)
-    nonstandard = diagnose_nonstandard_fn(open_prs, today_branch)
-    if open_prs_error:
-        for report in (superseded, nonstandard):
-            report["status"] = "incomplete"
-            report["open_prs_error"] = open_prs_error
-    for name, report in (("superseded_integrations", superseded), ("nonstandard_pr_bases", nonstandard)):
-        print(
-            f"[release-train] integration diagnostic: "
-            f"{json.dumps({'diagnostic': name, **report}, ensure_ascii=False, sort_keys=True)}",
-            file=sys.stderr,
+def _verify_batch_cut_boundary(
+    gh: Any, tmpdir: str, main_sha: str, raw_commit_shas: Sequence[str],
+    already_replayed_shas: set[str], commit_shas: Sequence[str], cut_sha: str,
+) -> None:
+    first_parent_count = gh._run(
+        ["git", "rev-list", "--first-parent", "--count", f"{main_sha}..{cut_sha}"], cwd=tmpdir,
+    ).strip()
+    cut_index = raw_commit_shas.index(cut_sha)
+    replayed_prefix_count = sum(sha in already_replayed_shas for sha in raw_commit_shas[:cut_index + 1])
+    expected_prefix_count = len(commit_shas) + replayed_prefix_count
+    if not first_parent_count.isdigit() or int(first_parent_count) != expected_prefix_count:
+        raise RuntimeError(
+            "Fail-Closed integration batch boundary mismatch: "
+            f"first-parent count={first_parent_count!r}, audited commits={len(commit_shas)}, "
+            f"already replayed prefix commits={replayed_prefix_count}, cut_sha={cut_sha}"
         )
-    return {"superseded_integrations": superseded, "nonstandard_pr_bases": nonstandard}
 
 
-def _collect_integrated_commits(gh: Any, tmpdir: str, main_sha: str, integration_ref: str) -> List[Dict[str, str]]:
-    raw_commits = gh._run(["git", "rev-list", "--reverse", f"{main_sha}..{integration_ref}"], cwd=tmpdir)
-    commits: List[Dict[str, str]] = []
-    for commit_sha in raw_commits.splitlines():
-        sha = commit_sha.strip()
-        if sha:
-            subject = gh._run(["git", "show", "-s", "--format=%s", sha], cwd=tmpdir).strip()
-            commits.append({"sha": sha, "subject": subject})
-    return commits
+def _collect_integrated_commits(
+    gh: Any, tmpdir: str, main_sha: str, integration_ref: str,
+    *, max_commits: int = 0, batch_state: Optional[Dict[str, Any]] = None,
+) -> Tuple[List[Dict[str, str]], bool, Optional[str]]:
+    raw_commits = gh._run(
+        ["git", "rev-list", "--first-parent", "--reverse", f"{main_sha}..{integration_ref}"],
+        cwd=tmpdir,
+    )
+    raw_commit_shas = [line.strip() for line in raw_commits.splitlines() if line.strip()]
+    already_replayed_shas = _find_already_replayed_shas(gh, tmpdir, main_sha, integration_ref)
+    commit_shas = [sha for sha in raw_commit_shas if sha not in already_replayed_shas]
+    total_pending = len(commit_shas)
+    effective_max = resolve_max_commits(max_commits)
+    partial_batch = effective_max > 0 and total_pending > effective_max
+    if partial_batch:
+        commit_shas = commit_shas[:effective_max]
+    cut_sha = commit_shas[-1] if partial_batch else None
+    if cut_sha:
+        _verify_batch_cut_boundary(gh, tmpdir, main_sha, raw_commit_shas, already_replayed_shas, commit_shas, cut_sha)
+    if batch_state is not None:
+        batch_state["partial_batch"] = partial_batch
+        batch_state["total_pending_commits"] = total_pending
+        batch_state["selected_commits"] = len(commit_shas)
+    commits = [
+        {"sha": sha, "subject": gh._run(["git", "show", "-s", "--format=%s", sha], cwd=tmpdir).strip()}
+        for sha in commit_shas
+    ]
+    return commits, partial_batch, cut_sha
 
 
 def _build_replayed_candidate_pr(item: Dict[str, Any], today_branch: str) -> CandidatePR:
@@ -420,6 +452,8 @@ def audit_and_replay_integration_branch(
     resolve_pr_number_by_commit_sha_fn: Callable[..., Any],
     wait_for_checks_fn: Callable[..., Tuple[bool, List[str]]],
     verify_review_evidence_fn: Callable[..., Tuple[bool, str]] = verify_review_evidence,
+    max_commits: int = 0,
+    batch_state: Optional[Dict[str, Any]] = None,
 ) -> Tuple[str, List[CandidatePR]]:
     """Audit pre-integrated commits on today_branch and replay verified ones onto staging_branch."""
     integration_ref = f"refs/remotes/origin/{today_branch}"
@@ -428,7 +462,9 @@ def audit_and_replay_integration_branch(
         lambda ref: gh._run(["git", "rev-parse", "--verify", ref], cwd=tmpdir),
         today_branch,
     )
-    integrated_commits = _collect_integrated_commits(gh, tmpdir, main_sha, integration_ref)
+    integrated_commits, partial_batch, cut_sha = _collect_integrated_commits(
+        gh, tmpdir, main_sha, integration_ref, max_commits=max_commits, batch_state=batch_state,
+    )
     verify_ancestor_release_base = _make_ancestor_release_base_verifier(gh, tmpdir, fetch_release_branch_fn)
     verified_integrated, unverified_integrated = invoke_audit_fn(
         audit_integrated_commits_fn, integrated_commits, gh.get_pr_metadata_for_integration_audit,
@@ -452,10 +488,14 @@ def audit_and_replay_integration_branch(
         details = "; ".join(f"#{item.get('pr_number')}: {item.get('reason')}" for item in unverified_integrated)
         raise RuntimeError(f"Fail-Closed integration-branch evidence audit failed: {details}")
 
+    # Always anchor staging at main, even when release is its ancestor and the audited
+    # main..release commit range is empty. Only audited commits are replayed.
+    staging_integration_ref = cut_sha if partial_batch else integration_ref
     integration_base_sha, replayed_integrated, replay_ejections = initialize_staging_branch_fn(
         staging_branch, main_sha, verified_integrated,
         lambda args: subprocess.run(["git", *args], cwd=tmpdir, capture_output=True, text=True, timeout=120),
-        integration_ref=integration_ref, has_unverified=bool(unverified_integrated),
+        integration_ref=staging_integration_ref,
+        has_unverified=bool(unverified_integrated),
     )
     eject_replay_failures_fn(gh, replay_ejections, today_branch)
     ejected.extend(replay_ejections)

@@ -372,14 +372,35 @@ def run_preflight(
         f"refs/heads/{today.replace('release/', 'release-staging/', 1)}",
         f"refs/heads/{nxt.replace('release/', 'release-staging/', 1)}",
     }
-    staging_active = any(isinstance(ref, dict) and ref.get("ref") in expected_staging_refs for ref in (refs or []))
-    lb = protection.get("lock_branch") if isinstance(protection, dict) else None
-    locked = bool(lb.get("enabled")) if isinstance(lb, dict) else bool(lb)
+    staging_active = any(
+        isinstance(ref, dict) and ref.get("ref") in expected_staging_refs
+        for ref in (refs or [])
+    )
+
+    # GitHub returns lock_branch as {"enabled": bool} (or bool in tests).
+    # Missing or unreadable protection on an existing branch MUST fail closed.
+    today_protected = False
+    locked: Optional[bool] = None
+    if isinstance(protection, dict):
+        lb = protection.get("lock_branch")
+        if isinstance(lb, dict) and isinstance(lb.get("enabled"), bool):
+            today_protected = True
+            locked = lb["enabled"]
+        elif isinstance(lb, bool):
+            today_protected = True
+            locked = lb
 
     train = classify_train_state(
-        today_branch=today, next_branch=nxt, promoted_today=tag_ref is not None,
-        today_branch_locked=locked, staging_branch_active=staging_active, local_status=local, now=now,
-        today_branch_exists=today_exists, recovery_pending=recovery_pending,
+        today_branch=today,
+        next_branch=nxt,
+        promoted_today=tag_ref is not None,
+        today_branch_locked=locked,
+        staging_branch_active=staging_active,
+        local_status=local,
+        now=now,
+        today_branch_exists=today_exists,
+        today_branch_protected=today_protected,
+        recovery_pending=recovery_pending,
     )
     result: Dict[str, Any] = {
         "repo": repo, "tag": tag, **train, "status_file": str(local_path), "local_status": local,

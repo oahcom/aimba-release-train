@@ -202,6 +202,7 @@ def build_owner_review_prompt(
     trusted_ref: str | None = None,
     impacted_owners: Sequence[str] | None = None,
     owner_statuses: Mapping[str, str] | None = None,
+    baseline_only: bool = False,
 ) -> str:
     """Build a self-contained cold-start ChatGPT prompt prepending Global Contract v2 and the owner baseline prompt.
 
@@ -261,6 +262,17 @@ def build_owner_review_prompt(
     if len(changed_files) > 80:
         files_preview += f"\n- ... ({len(changed_files) - 80} more files)"
 
+    baseline_only_block = ""
+    if baseline_only:
+        baseline_only_block = (
+            "## Baseline-Only Review Mode (0 New Candidate PRs)\n"
+            "- All newly queued candidate PRs have been ejected; `release_sha` equals the already-integrated baseline only.\n"
+            "- Apply the same Owner review standards without lowering defect or risk thresholds.\n"
+            "- If the already-integrated baseline has no real defect or material unverified risk, output `verdict: APPROVE` with `rejected_prs: none`.\n"
+            "- If an already-integrated baseline PR has a real defect, output `verdict: REJECT` and cite the exact offending positive PR number(s) from `Included PRs` in `rejected_prs` (which intentionally hard-stops promotion without rewriting the integration branch).\n"
+            "- NEVER output `verdict: REJECT` with `rejected_prs: none` or `[]`; that is an invalid Fail-Closed contract violation.\n\n"
+        )
+
     return (
         f"{global_contract}\n\n"
         f"---\n"
@@ -292,6 +304,7 @@ def build_owner_review_prompt(
         f"- Do NOT `REJECT` in Stage 1 solely for missing a separate pre-train cross-owner sign-off memo when both impacted Owners are independently reviewing this exact candidate in Stage 1/Stage 2 and no technical conflict exists.\n\n"
         f"## Trusted Session ID Handling\n"
         f"If your own `so-mcp` session UUID is not directly visible in-context, write `session_id: NOT_AVAILABLE`. Never fabricate a session UUID; the trusted dispatcher binds your verified `session_id` automatically.\n\n"
+        f"{baseline_only_block}"
         f"## Mandatory Output Contract\n"
         f"Evaluate cross-PR semantic conflicts, domain/architecture invariants, "
         f"test blind spots, reversibility, and scope fidelity within your authority. "

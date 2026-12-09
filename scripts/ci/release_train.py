@@ -69,6 +69,7 @@ from release_train_evidence import (
     _owner_prompt_matches,
     _resolve_verified_raw_reply,
     _strip_markdown_code,
+    find_verified_owner_session_in_sqlite,
     make_sqlite_session_verifier,
     parse_strict_final_verdict,
     verify_owner_session_in_sqlite,
@@ -118,6 +119,8 @@ from release_train_orchestration import (
     unlock_today_branch_if_unpromoted,
 )
 from release_train_owner_gate import (
+    delete_staging_with_lease,
+    push_staging_with_lease,
     run_owner_approval_gate,
     run_staging_integration_batches,
 )
@@ -138,6 +141,7 @@ from release_train_selection import (
     evaluate_checks,
     format_release_notes,
     load_required_checks,
+    resolve_max_commits,
     select_eligible_prs,
 )
 
@@ -215,6 +219,8 @@ def _audit_integration_stage(
     integration_sess_verifier: Optional[Callable[[str, str], Tuple[bool, str]]],
     ejected: List[Dict[str, Any]],
     push_staging_fn: Callable[[], None],
+    max_commits: int = 0,
+    batch_state: Optional[Dict[str, Any]] = None,
 ) -> Tuple[str, List[CandidatePR]]:
     if not ctx.today_branch_exists:
         return main_sha, []
@@ -237,6 +243,8 @@ def _audit_integration_stage(
         ),
         wait_for_checks_fn=wait_for_required_checks,
         verify_review_evidence_fn=verify_review_evidence,
+        max_commits=max_commits,
+        batch_state=batch_state,
     )
 
 
@@ -250,6 +258,7 @@ def _execute_staging_and_promotion(
     integration_sess_verifier: Optional[Callable[[str, str], Tuple[bool, str]]],
     timeout_per_pr: int,
     batch_size: int,
+    effective_max_commits: int = 0,
     chatgpt_eval_cmd: Optional[str],
     approval_issue: Optional[int],
     session_db: Optional[str],
@@ -265,18 +274,29 @@ def _execute_staging_and_promotion(
         )
         guard_state.active_required_for_unlock = active_required
         staging_branch = ctx.today_branch.replace("release/", "release-staging/", 1)
-        staging_state = {"pushed": False}
+        staging_state: Dict[str, Any] = {"pushed": False, "lease_sha": None}
 
         def _push_staging_branch() -> None:
-            gh._git_remote(["push", "--force", "origin", f"{staging_branch}:refs/heads/{staging_branch}"], cwd=tmpdir)
+            staging_state["lease_sha"] = push_staging_with_lease(
+                gh, tmpdir, staging_branch, staging_state["lease_sha"]
+            )
             staging_state["pushed"] = True
 
-        staging_guard.callback(lambda: cleanup_staging_branch(gh, tmpdir, staging_branch, staging_state["pushed"]))
+        staging_guard.callback(
+            lambda: cleanup_staging_branch(
+                gh, tmpdir, staging_branch, staging_state["pushed"],
+                staging_lease_sha=staging_state["lease_sha"],
+                delete_staging_fn=delete_staging_with_lease,
+            )
+        )
+        batch_state: Dict[str, Any] = {}
         integration_base_sha, integrated_prs = _audit_integration_stage(
             gh, ctx, tmpdir, main_sha, staging_branch, active_required,
             timeout_per_pr=timeout_per_pr, integration_sess_verifier=integration_sess_verifier,
             ejected=ejected, push_staging_fn=_push_staging_branch,
+            max_commits=effective_max_commits, batch_state=batch_state,
         )
+        partial_batch = bool(batch_state.get("partial_batch"))
         last_good_sha = integration_base_sha
         gh._run(["git", "checkout", "-B", staging_branch, last_good_sha], cwd=tmpdir)
         approval_decision: Optional[ra.ApprovalGateDecision] = None
@@ -285,7 +305,7 @@ def _execute_staging_and_promotion(
         chief_owner = "A"
         try:
             last_good_sha, surviving_prs = run_staging_integration_batches(
-                gh, tmpdir, eligible, ctx.today_branch, last_good_sha, active_required,
+                gh, tmpdir, [] if partial_batch else eligible, ctx.today_branch, last_good_sha, active_required,
                 batch_size=batch_size, timeout_per_pr=timeout_per_pr,
                 push_staging_fn=_push_staging_branch, wait_for_checks_fn=wait_for_required_checks,
                 ejected=ejected, bisect_batch_fn=bisect_batch,
@@ -309,6 +329,7 @@ def _execute_staging_and_promotion(
                     accepted=accepted, ejected=ejected, skipped=skipped,
                     approval_decision=approval_decision, active_required=active_required,
                     on_promotion_started=lambda: setattr(guard_state, "promotion_started", True),
+                    partial_batch=partial_batch,
                     format_release_notes_fn=format_release_notes,
                     run_phase2_promotion_fn=run_phase2_promotion, retarget_open_prs_fn=retarget_open_prs,
                     write_tx_checkpoint_fn=_write_tx_checkpoint, clear_tx_checkpoint_fn=_clear_tx_checkpoint,
@@ -328,6 +349,7 @@ def _execute_staging_and_promotion(
     result = build_execute_result(
         ctx, main_sha=main_sha, last_good_sha=last_good_sha, promoted=guard_state.promoted,
         release_tag=release_tag, impacted_module_owners=impacted_module_owners, chief_owner=chief_owner,
+        max_commits=effective_max_commits, partial_batch=partial_batch,
         approval_decision=approval_decision, approval_diagnostics=approval_diagnostics,
         accepted=accepted, ejected=ejected, skipped=skipped,
     )
@@ -354,9 +376,11 @@ def run_release_train(
     session_db: Optional[str] = DEFAULT_SESSION_DB,
     status_file: Optional[str] = None,
     release_date: Optional[date] = None,
+    max_commits: Optional[int] = None,
 ) -> Dict[str, Any]:
     if release_date is not None and release_date > datetime.now(CST).date():
         raise ValueError("release_date cannot be in the future (CST)")
+    effective_max_commits = resolve_max_commits(max_commits)
     rts = _get_release_train_status()
     lock_path = Path(lock_file)
     lock_fd = _open_lock_file(lock_path)
@@ -407,6 +431,7 @@ def run_release_train(
         if dry_run:
             return build_dry_run_summary(
                 ctx, eligible, skipped, batch_size=batch_size,
+                max_commits=effective_max_commits,
                 require_review_evidence=require_review_evidence,
                 sess_verifier=sess_verifier, verify_review_evidence_fn=verify_review_evidence,
             )
@@ -425,6 +450,7 @@ def run_release_train(
             gh, ctx, guard_state, eligible, skipped,
             integration_sess_verifier=integration_sess_verifier,
             timeout_per_pr=timeout_per_pr, batch_size=batch_size,
+            effective_max_commits=effective_max_commits,
             chatgpt_eval_cmd=chatgpt_eval_cmd, approval_issue=approval_issue,
             session_db=session_db, train_status=_train_status,
         )
@@ -489,6 +515,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--lock-file", default=DEFAULT_LOCK_FILE)
     parser.add_argument("--timeout-per-pr", type=int, default=2700)
     parser.add_argument("--batch-size", type=int, default=4)
+    parser.add_argument("--max-commits", type=int, default=None, help="Max commits per batch (0=unlimited; env AIMBA_MAX_COMMITS_PER_BATCH)")
     parser.add_argument("--allow-missing-review-evidence", action="store_true", help="Diagnostic/emergency opt-out from 2/2 AIMBA_REVIEW_EVIDENCE hard gate")
     parser.add_argument("--require-review-evidence", action="store_true", default=True, help="Enforce strict 3-session AIMBA_REVIEW_EVIDENCE hard gate (default: enabled)")
     parser.add_argument("--chatgpt-eval-cmd", default=None, help="Stateless command reading Owner prompt on stdin and printing ChatGPT response on stdout")
@@ -530,6 +557,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         session_db=args.session_db,
         status_file=args.status_file,
         release_date=args.release_date,
+        max_commits=resolve_max_commits(args.max_commits),
     )
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0

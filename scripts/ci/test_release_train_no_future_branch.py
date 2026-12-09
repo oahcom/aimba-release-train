@@ -1,10 +1,12 @@
 """Offline regression tests ensuring unpromoted runs never create future next_branch."""
 from __future__ import annotations
 
+import contextlib
 import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import date, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Optional
@@ -15,6 +17,37 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 import scripts.ci.release_train as rt  # noqa: E402
+
+_FROZEN_SAME_DAY_CST = datetime(2026, 12, 8, 10, 0, tzinfo=rt.CST)
+
+
+@contextlib.contextmanager
+def _freeze_cst_clock(frozen_now: datetime):
+    """Freeze wall-clock datetime.now() across release_train and policy modules without mocking policy logic."""
+
+    class _FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return frozen_now.astimezone(tz) if tz is not None else frozen_now.replace(tzinfo=None)
+
+    phase2_mod = sys.modules[rt.run_phase2_promotion.__module__]
+    locking_mod = sys.modules[rt._may_unlock_unpromoted_release.__module__]
+    candidates = [
+        rt,
+        locking_mod,
+        sys.modules[rt.daily_release_branches.__module__],
+        sys.modules[phase2_mod.may_unlock_release_date.__module__],
+        sys.modules[locking_mod.may_unlock_release_date.__module__],
+    ]
+    seen: set[int] = set()
+    with contextlib.ExitStack() as stack:
+        for mod in candidates:
+            if id(mod) in seen or not hasattr(mod, "datetime"):
+                continue
+            seen.add(id(mod))
+            stack.enter_context(mock.patch.object(mod, "datetime", _FrozenDateTime))
+        yield
+
 
 
 def _git(cwd: Path, *args: str) -> str:
@@ -90,6 +123,7 @@ class ReleaseTrainNoFutureBranchTests(unittest.TestCase):
             protection_calls: list[tuple[str, bool]] = []
 
             with (
+                _freeze_cst_clock(_FROZEN_SAME_DAY_CST),
                 mock.patch.object(rt, "daily_release_branches", return_value=(today, nxt)),
                 mock.patch.object(rt, "daily_release_tag", return_value="v2026.12.08"),
                 mock.patch.object(rt, "make_sqlite_session_verifier", return_value=mock.Mock()),
@@ -143,6 +177,7 @@ class ReleaseTrainNoFutureBranchTests(unittest.TestCase):
             protection_calls: list[tuple[str, bool]] = []
 
             with (
+                _freeze_cst_clock(_FROZEN_SAME_DAY_CST),
                 mock.patch.object(rt, "daily_release_branches", return_value=(today, nxt)),
                 mock.patch.object(rt, "daily_release_tag", return_value="v2026.12.08"),
                 mock.patch.object(rt, "make_sqlite_session_verifier", return_value=mock.Mock()),
@@ -209,6 +244,7 @@ class ReleaseTrainNoFutureBranchTests(unittest.TestCase):
             )
 
             with (
+                _freeze_cst_clock(_FROZEN_SAME_DAY_CST),
                 mock.patch.object(rt, "daily_release_branches", return_value=(today, nxt)),
                 mock.patch.object(rt, "daily_release_tag", return_value="v2026.12.08"),
                 mock.patch.object(rt, "make_sqlite_session_verifier", return_value=mock.Mock()),
@@ -304,6 +340,7 @@ class ReleaseTrainNoFutureBranchTests(unittest.TestCase):
             )
 
             with (
+                _freeze_cst_clock(_FROZEN_SAME_DAY_CST),
                 mock.patch.object(rt, "daily_release_branches", return_value=(today, nxt)),
                 mock.patch.object(rt, "daily_release_tag", return_value=today_tag),
                 mock.patch.object(rt, "make_sqlite_session_verifier", return_value=mock.Mock()),
@@ -358,6 +395,100 @@ class ReleaseTrainNoFutureBranchTests(unittest.TestCase):
                 capture_output=True,
             )
             self.assertNotEqual(chk_next.returncode, 0)
+
+    def test_promoted_historical_release_date_after_midnight_stays_locked(self) -> None:
+        today, nxt = "release/2026-12-08", "release/2026-12-09"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bare, work, main_sha = _init_local_repo(root, create_today=None)
+            pr_sha = _add_pr_ref(bare, work, 203)
+            db = root / "session.sqlite3"
+            db.touch()
+            cand_pr = rt.CandidatePR(
+                number=203,
+                title="feat: historical catch-up PR",
+                head_sha=pr_sha,
+                base_branch="main",
+                created_at="2026-12-08T23:30:00Z",
+                labels=[rt.READY_LABEL],
+                checks={c: "success" for c in rt.REQUIRED_CHECKS},
+                is_draft=False,
+                comments=[],
+            )
+            ensure_calls: list[tuple[str, str]] = []
+            protection_calls: list[tuple[str, bool]] = []
+
+            def fake_ensure_branch(_self_gh, branch: str, sha: str) -> None:
+                ensure_calls.append((branch, sha))
+                chk = subprocess.run(
+                    ["git", "show-ref", "--verify", f"refs/heads/{branch}"],
+                    cwd=bare,
+                    capture_output=True,
+                )
+                if chk.returncode != 0:
+                    _git(bare, "update-ref", f"refs/heads/{branch}", sha)
+
+            approved_decision = SimpleNamespace(
+                approved=True,
+                rejected_prs=[],
+                reason="approved",
+                approvals=[
+                    SimpleNamespace(
+                        owner="A",
+                        verdict="APPROVE",
+                        session_id="sess-a-1",
+                        summary="Approved.",
+                    )
+                ],
+            )
+
+            with (
+                _freeze_cst_clock(datetime(2026, 12, 9, 0, 5, tzinfo=rt.CST)),
+                mock.patch.object(rt, "make_sqlite_session_verifier", return_value=mock.Mock()),
+                mock.patch.object(rt, "load_required_checks", return_value=("required-check",)),
+                mock.patch.object(rt.ra, "load_release_owners_from_git", return_value={"A": {"id": "A"}}),
+                mock.patch.object(rt.ra, "resolve_impacted_owners", return_value=(["B"], "A")),
+                mock.patch.object(rt.ra, "verify_all_owner_approvals", return_value=approved_decision),
+                mock.patch.object(rt.GitHubCLI, "_run", new=_make_local_remote_run(bare)),
+                mock.patch.object(rt.GitHubCLI, "branch_exists", return_value=False),
+                mock.patch.object(rt.GitHubCLI, "list_ready_prs", return_value=[cand_pr]),
+                mock.patch.object(rt.GitHubCLI, "set_branch_lock", return_value=None),
+                mock.patch.object(rt.GitHubCLI, "reconcile_main_protection", return_value=None),
+                mock.patch.object(rt.GitHubCLI, "_update_protection", return_value=None),
+                mock.patch.object(rt.GitHubCLI, "create_github_release", return_value="v2026.12.08"),
+                mock.patch.object(
+                    rt.GitHubCLI,
+                    "get_check_runs",
+                    return_value=[{
+                        "name": "required-check",
+                        "status": "completed",
+                        "conclusion": "success",
+                        "app": {"id": 15368},
+                    }],
+                ),
+                mock.patch.object(rt.GitHubCLI, "ensure_branch", new=fake_ensure_branch),
+                mock.patch.object(
+                    rt.GitHubCLI,
+                    "reconcile_integration_release_protection",
+                    side_effect=lambda br, _checks, *, locked=False: protection_calls.append((br, locked)),
+                ),
+            ):
+                result = rt.run_release_train(
+                    "oahcom/AiMemoryBrainArchitecture",
+                    dry_run=False,
+                    lock_file=str(root / "release-train.lock"),
+                    require_review_evidence=False,
+                    session_db=str(db),
+                    release_date=date(2026, 12, 8),
+                )
+
+            self.assertTrue(result["promoted"])
+            self.assertEqual(result["release_tag"], "v2026.12.08")
+            self.assertNotEqual(result["main_after"], main_sha)
+            self.assertNotIn(nxt, [br for br, _ in ensure_calls])
+            self.assertNotIn((nxt, False), protection_calls)
+            self.assertEqual(protection_calls[-1], (today, True))
+            self.assertNotIn((today, False), protection_calls)
 
 
 if __name__ == "__main__":

@@ -119,6 +119,7 @@ def build_dry_run_summary(
     skipped: Sequence[Tuple[int, str]],
     *,
     batch_size: int,
+    max_commits: int = 0,
     require_review_evidence: bool,
     sess_verifier: Optional[Callable[[str, str], Tuple[bool, str]]],
     verify_review_evidence_fn: Callable[..., Tuple[bool, str]],
@@ -138,6 +139,7 @@ def build_dry_run_summary(
         "next_branch": ctx.next_branch,
         "tag": ctx.tag_base,
         "batch_size": batch_size,
+        "max_commits": max_commits,
         "require_review_evidence": require_review_evidence,
         "scanned_bases": ["main", ctx.today_branch],
         "eligible_prs": [{"number": p.number, "base": p.base_branch, "title": p.title} for p in eligible],
@@ -168,12 +170,23 @@ def clone_main_for_staging(
     return active_required, main_sha
 
 
-def cleanup_staging_branch(gh: Any, tmpdir: str, staging_branch: str, staging_pushed: bool) -> None:
-    """Best-effort deletion of the temporary remote staging branch on unwind."""
-    if not staging_pushed:
+def cleanup_staging_branch(
+    gh: Any,
+    tmpdir: str,
+    staging_branch: str,
+    staging_pushed: bool,
+    *,
+    staging_lease_sha: Optional[str] = None,
+    delete_staging_fn: Optional[Callable[..., None]] = None,
+) -> None:
+    """Best-effort lease-guarded deletion of the temporary remote staging branch on unwind."""
+    if not staging_pushed or not staging_lease_sha:
         return
     try:
-        gh._git_remote(["push", "origin", f":refs/heads/{staging_branch}"], cwd=tmpdir, timeout=30)
+        if delete_staging_fn is not None:
+            delete_staging_fn(gh, tmpdir, staging_branch, staging_lease_sha, timeout=30)
+        else:
+            gh._git_remote(["push", "origin", f":refs/heads/{staging_branch}"], cwd=tmpdir, timeout=30)
     except Exception as exc:
         print(
             f"WARNING: failed to delete staging branch {staging_branch}: {type(exc).__name__}: {exc}",
@@ -188,6 +201,8 @@ def build_execute_result(
     last_good_sha: str,
     promoted: bool,
     release_tag: Optional[str],
+    max_commits: int = 0,
+    partial_batch: bool = False,
     impacted_module_owners: Sequence[str],
     chief_owner: str,
     approval_decision: Any,
@@ -207,6 +222,8 @@ def build_execute_result(
         "main_after": last_good_sha if promoted else main_sha,
         "candidate_release_sha": last_good_sha,
         "promoted": promoted,
+        "max_commits": max_commits,
+        "partial_batch": partial_batch,
         "impacted_module_owners": list(impacted_module_owners),
         "chief_owner": chief_owner,
         "approval_status": approval_decision.reason if approval_decision else "no_changes",

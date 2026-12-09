@@ -245,7 +245,8 @@ def _parse_reject_pr_tokens(raw_rejected: str, expected_owner: str) -> tuple[lis
     if raw_rejected.lower() in ("none", "[]"):
         return None, (
             f"Owner {expected_owner}: REJECT verdict requires a non-empty list of positive PR numbers, "
-            f"got {raw_rejected!r} (Fail-Closed)"
+            f"got {raw_rejected!r}; even in baseline-only review, a clean baseline must use "
+            f"APPROVE with rejected_prs: none and defects must cite exact PR number(s) (Fail-Closed)"
         )
     inner = raw_rejected[1:-1].strip() if raw_rejected.startswith("[") and raw_rejected.endswith("]") else raw_rejected
     if "," in inner:

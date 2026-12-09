@@ -22,9 +22,11 @@ SPLIT_FILES = (
     "release_train_orchestration.py",
 )
 AST_GATE_FILES = SPLIT_FILES + (
+    "chatgpt_eval_dispatch.py",
     "release_train_integration_evidence.py",
     "release_train_integration.py",
     "release_train_integration_diagnostics.py",
+    "release_train_reply_resolver.py",
     "release_approval.py",
     "release_approval_parser.py",
     "release_train_phase2.py",
@@ -201,6 +203,7 @@ class ReleaseTrainSplitCompatTest(unittest.TestCase):
                 "session_db",
                 "status_file",
                 "release_date",
+                "max_commits",
             ],
         )
         self.assertEqual(sig.parameters["lock_file"].default, rt.DEFAULT_LOCK_FILE)
@@ -531,6 +534,7 @@ class ReleaseTrainSplitCompatTest(unittest.TestCase):
         repo_root = str(CI_DIR.parent.parent)
         ci_dir = str(CI_DIR)
         modules = (
+            "chatgpt_eval_dispatch",
             "gh_transient_retry",
             "gh_rate_limit",
             "gh_rest_helpers",
@@ -538,6 +542,7 @@ class ReleaseTrainSplitCompatTest(unittest.TestCase):
             "release_approval_parser",
             "release_train_integration",
             "release_train_integration_diagnostics",
+            "release_train_reply_resolver",
         )
         failures: list[str] = []
         for mod in modules:

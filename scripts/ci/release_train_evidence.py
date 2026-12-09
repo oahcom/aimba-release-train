@@ -14,6 +14,13 @@ if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
 import release_approval as ra
+from release_train_reply_resolver import (
+    _resolve_reply_from_archive,
+    _resolve_reply_from_inline,
+    _resolve_reply_from_jsonl,
+    _resolve_reply_from_snapshot,
+    _resolve_verified_raw_reply,
+)
 
 # Machine-verifiable 2/2 independent review evidence marker in PR comments:
 # <!-- AIMBA_REVIEW_EVIDENCE: {"head_sha":"...","worker_session":"...","reviewer_1":"...","reviewer_2":"...","verdict":"APPROVE_2X"} -->
@@ -116,106 +123,6 @@ def parse_strict_final_verdict(reply_text: str) -> Tuple[bool, str]:
         if val.upper() != "APPROVE":
             return False, f"non-APPROVE or ambiguous verdict declaration {val!r}"
     return True, "ok"
-
-
-def _resolve_reply_from_archive(role: str, sid: str, expected_sha256: str, res_obj: Dict[str, Any]) -> Tuple[bool, Optional[str], str]:
-    archive_path = str(res_obj.get("archive_path") or "").strip()
-    if not archive_path:
-        return False, None, ""
-    ap = Path(archive_path)
-    if not ap.is_file():
-        return True, None, f"{role} {sid} archive_path missing: {archive_path}"
-    try:
-        reply_bytes = ap.read_bytes()
-    except OSError as exc:
-        return True, None, f"{role} {sid} archive read error: {exc}"
-    if hashlib.sha256(reply_bytes).hexdigest() != expected_sha256:
-        return True, None, f"{role} {sid} archive SHA256 tampered"
-    return True, reply_bytes.decode("utf-8", errors="replace"), "archive_path"
-
-
-def _resolve_reply_from_jsonl(db_path: Path, role: str, sid: str, expected_sha256: str) -> Optional[str]:
-    conv_log = db_path.parent / "chatgpt-session-ops" / "logs" / "conversations" / f"{sid}.jsonl"
-    if not conv_log.is_file():
-        return None
-    try:
-        lines = conv_log.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
-        return None
-    for line in lines:
-        if not line.strip():
-            continue
-        try:
-            entry = json.loads(line)
-        except json.JSONDecodeError:
-            return None
-        candidate = entry.get("reply") if isinstance(entry, dict) else None
-        if isinstance(candidate, str) and candidate and hashlib.sha256(candidate.encode("utf-8")).hexdigest() == expected_sha256:
-            print(f"WARNING: {role} {sid} raw reply resolved via fallback=conversation_jsonl (sha256={expected_sha256[:12]})", file=sys.stderr)
-            return candidate
-    return None
-
-
-def _resolve_reply_from_snapshot(db_path: Path, role: str, sid: str, expected_sha256: str) -> Optional[str]:
-    if not db_path.is_file():
-        return None
-    try:
-        snap_con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
-        try:
-            snap_row = snap_con.execute(
-                "SELECT messages_json FROM chatgpt_conversation_snapshots WHERE conversation_id = ? LIMIT 1",
-                (sid,),
-            ).fetchone()
-        finally:
-            snap_con.close()
-        msgs = json.loads(snap_row[0]) if (snap_row and snap_row[0]) else None
-    except (sqlite3.Error, json.JSONDecodeError):
-        return None
-    if not isinstance(msgs, list):
-        return None
-    for msg in reversed(msgs):
-        if not isinstance(msg, dict) or str(msg.get("role") or "").lower() != "assistant":
-            continue
-        candidate = msg.get("content")
-        if isinstance(candidate, str) and candidate and hashlib.sha256(candidate.encode("utf-8")).hexdigest() == expected_sha256:
-            print(f"WARNING: {role} {sid} raw reply resolved via fallback=conversation_snapshot (sha256={expected_sha256[:12]})", file=sys.stderr)
-            return candidate
-    return None
-
-
-def _resolve_reply_from_inline(role: str, sid: str, expected_sha256: str, evidence: Dict[str, str]) -> Tuple[bool, Optional[str], str]:
-    inline_reply = evidence.get(f"{role}_reply")
-    if not isinstance(inline_reply, str) or not inline_reply:
-        return False, None, ""
-    if hashlib.sha256(inline_reply.encode("utf-8")).hexdigest() != expected_sha256:
-        return True, None, f"{role} {sid} inline reply SHA256 mismatch against so-mcp receipt"
-    print(f"WARNING: {role} {sid} raw reply resolved via fallback=inline_evidence (sha256={expected_sha256[:12]})", file=sys.stderr)
-    return True, inline_reply, "inline_evidence"
-
-
-def _resolve_verified_raw_reply(
-    *,
-    db_path: Path,
-    role: str,
-    sid: str,
-    expected_sha256: str,
-    res_obj: Dict[str, Any],
-    evidence: Dict[str, str],
-) -> Tuple[Optional[str], str]:
-    """Resolve raw reply text from a verifiable source and require exact SHA256 match (Fail-Closed)."""
-    handled, text, src_or_err = _resolve_reply_from_archive(role, sid, expected_sha256, res_obj)
-    if handled:
-        return text, src_or_err
-    text = _resolve_reply_from_jsonl(db_path, role, sid, expected_sha256)
-    if text is not None:
-        return text, "conversation_jsonl"
-    text = _resolve_reply_from_snapshot(db_path, role, sid, expected_sha256)
-    if text is not None:
-        return text, "conversation_snapshot"
-    handled, text, src_or_err = _resolve_reply_from_inline(role, sid, expected_sha256, evidence)
-    if handled:
-        return text, src_or_err
-    return None, f"{role} {sid} missing verifiable raw reply text for reply_sha256 {expected_sha256[:12]}"
 
 
 def _owner_prompt_matches(prompt_text: str, expected_owner: str) -> bool:
@@ -437,6 +344,118 @@ def _verify_review_sessions_in_conn(
     if reply_digests["reviewer_1"] == reply_digests["reviewer_2"]:
         return False, "reviewer_1 and reviewer_2 share identical reply_sha256 (duplicated review output)"
     return True, "ok"
+
+
+def _parse_owner_resume_args(raw_args: Any) -> Optional[Dict[str, Any]]:
+    if raw_args is None or raw_args == "" or raw_args == b"":
+        return None
+    try:
+        args_obj = json.loads(raw_args)
+    except (json.JSONDecodeError, TypeError, UnicodeDecodeError):
+        return None
+    return args_obj if isinstance(args_obj, dict) else None
+
+
+def _parse_owner_resume_result(raw_res: Any) -> Tuple[Optional[Dict[str, Any]], str]:
+    try:
+        res_obj = json.loads(raw_res or "{}")
+    except json.JSONDecodeError:
+        return None, ""
+    if not isinstance(res_obj, dict):
+        return None, ""
+    r_sha = str(res_obj.get("reply_sha256") or "").strip()
+    if res_obj.get("reply_state") != "captured" or not res_obj.get("receipt_durable") or not r_sha:
+        return None, ""
+    return res_obj, r_sha
+
+
+def _verify_owner_resume_row(
+    db_path: Path,
+    row: Tuple[Any, Any, Any, Any],
+    *,
+    release_sha: str,
+    oid: str,
+    prompt_sha: str,
+    forbidden: set[str],
+    verify_owner_session_fn: Callable[..., Tuple[bool, str]],
+) -> Tuple[str, Optional[ra.OwnerApproval]]:
+    raw_sid, status, raw_args, raw_res = row
+    args_obj = _parse_owner_resume_args(raw_args)
+    if args_obj is None:
+        return "abort", None
+    prompt_text = str(args_obj.get("prompt") or "")
+    if (
+        release_sha not in prompt_text
+        or hashlib.sha256(prompt_text.encode("utf-8")).hexdigest() != prompt_sha
+        or not _owner_prompt_matches(prompt_text, oid)
+    ):
+        return "skip", None
+    sid = str(raw_sid or "").strip()
+    if status != "succeeded" or not UUID_SESSION_RE.match(sid):
+        return "abort", None
+    res_obj, r_sha = _parse_owner_resume_result(raw_res)
+    if res_obj is None:
+        return "abort", None
+    reply_text, _ = _resolve_verified_raw_reply(
+        db_path=db_path, role="owner", sid=sid, expected_sha256=r_sha, res_obj=res_obj, evidence={},
+    )
+    if reply_text is None:
+        return "abort", None
+    parsed, _ = ra.parse_owner_approval(
+        reply_text, expected_owner=oid, expected_sha=release_sha,
+        expected_session_id=sid, require_expected_session_id=True,
+    )
+    if parsed is None:
+        return "abort", None
+    ok_os, _ = verify_owner_session_fn(
+        db_path, sid, release_sha, expected_owner=oid, expected_approval=parsed,
+        comment_body=reply_text, expected_prompt_sha256=prompt_sha,
+    )
+    if not ok_os or parsed.verdict != "APPROVE":
+        return "abort", None
+    if sid.lower() in forbidden:
+        return "skip", None
+    return "match", parsed
+
+
+def find_verified_owner_session_in_sqlite(
+    db_path: Path,
+    release_sha: str,
+    *,
+    expected_owner: str,
+    expected_prompt_sha256: str,
+    forbidden_sessions: Sequence[str] = (),
+    verify_owner_session_fn: Callable[..., Tuple[bool, str]] = verify_owner_session_in_sqlite,
+) -> Optional[ra.OwnerApproval]:
+    """Read-only Fail-Closed lookup of the latest verified cold-start Owner APPROVE in so-mcp SQLite."""
+    oid = (expected_owner or "").strip().upper()
+    prompt_sha = (expected_prompt_sha256 or "").strip().lower()
+    if not release_sha or not oid or not prompt_sha or not db_path or not db_path.is_file():
+        return None
+    forbidden = {s.strip().lower() for s in (forbidden_sessions or ()) if s and s.strip()}
+    try:
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+    except (sqlite3.Error, OSError):
+        return None
+    try:
+        cur = con.execute(
+            "SELECT conversation_id, status, arguments_json, result_json FROM chatgpt_jobs "
+            "WHERE operation = 'session.send' ORDER BY rowid DESC"
+        )
+        for row in cur:
+            action, parsed = _verify_owner_resume_row(
+                db_path, row, release_sha=release_sha, oid=oid, prompt_sha=prompt_sha,
+                forbidden=forbidden, verify_owner_session_fn=verify_owner_session_fn,
+            )
+            if action == "abort":
+                return None
+            if action == "match":
+                return parsed
+        return None
+    except (sqlite3.Error, OSError):
+        return None
+    finally:
+        con.close()
 
 
 def make_sqlite_session_verifier(
