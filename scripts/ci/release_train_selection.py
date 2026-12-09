@@ -369,7 +369,18 @@ def audit_and_replay_integration_branch(
         ["git", "rev-list", "--first-parent", "--reverse", f"{main_sha}..{integration_ref}"],
         cwd=tmpdir,
     )
-    commit_shas = [line.strip() for line in raw_commits.splitlines() if line.strip()]
+    raw_commit_shas = [line.strip() for line in raw_commits.splitlines() if line.strip()]
+    already_replayed_shas: set[str] = set()
+    merge_base = gh._run(["git", "merge-base", main_sha, integration_ref], cwd=tmpdir).strip()
+    if merge_base != main_sha:
+        main_replay_log = gh._run(
+            ["git", "log", "--first-parent", "--format=%B", f"{merge_base}..{main_sha}"],
+            cwd=tmpdir,
+        )
+        already_replayed_shas = set(re.findall(
+            r"(?m)^\(cherry picked from commit ([0-9a-f]{40})\)$", main_replay_log,
+        ))
+    commit_shas = [sha for sha in raw_commit_shas if sha not in already_replayed_shas]
     total_pending = len(commit_shas)
     effective_max = resolve_max_commits(max_commits)
     partial_batch = effective_max > 0 and total_pending > effective_max
@@ -381,10 +392,16 @@ def audit_and_replay_integration_branch(
             ["git", "rev-list", "--first-parent", "--count", f"{main_sha}..{cut_sha}"],
             cwd=tmpdir,
         ).strip()
-        if not first_parent_count.isdigit() or int(first_parent_count) != len(commit_shas):
+        cut_index = raw_commit_shas.index(cut_sha)
+        replayed_prefix_count = sum(
+            sha in already_replayed_shas for sha in raw_commit_shas[:cut_index + 1]
+        )
+        expected_prefix_count = len(commit_shas) + replayed_prefix_count
+        if not first_parent_count.isdigit() or int(first_parent_count) != expected_prefix_count:
             raise RuntimeError(
                 "Fail-Closed integration batch boundary mismatch: "
                 f"first-parent count={first_parent_count!r}, audited commits={len(commit_shas)}, "
+                f"already replayed prefix commits={replayed_prefix_count}, "
                 f"cut_sha={cut_sha}"
             )
     if batch_state is not None:

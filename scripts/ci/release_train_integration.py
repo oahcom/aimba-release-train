@@ -663,7 +663,7 @@ def replay_verified_commits(
         proc = run_git([
             "-c", "user.name=aimba-release-train",
             "-c", "user.email=release-train@aimba.local",
-            "cherry-pick", "--no-edit", sha,
+            "cherry-pick", "--no-edit", "-x", sha,
         ])
         if getattr(proc, "returncode", 1) == 0:
             replayed.append(dict(item))

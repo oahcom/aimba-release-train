@@ -200,6 +200,29 @@ class Phase2DAGTests(unittest.TestCase):
         self.assertIn((self.today, True), self.gh.unlocks)
         self.assertEqual(self.git.run("ls-remote", "origin", f"refs/heads/{self.today}").split()[0], target)
 
+    def test_partial_batch_preserves_release_commit_when_hotfix_has_identical_tree(self):
+        self.git.run("checkout", self.today)
+        release_commit = self.git.commit("same-tree.txt", "identical payload\n", "release PR (#22)")
+        self.git.run("push", "origin", self.today)
+        self.git.run("checkout", "main")
+        hotfix = self.git.commit("same-tree.txt", "identical payload\n", "main hotfix with same tree")
+        self.git.run("push", "origin", "main")
+        self.assertEqual(
+            self.git.run("rev-parse", f"{release_commit}^{{tree}}"),
+            self.git.run("rev-parse", f"{hotfix}^{{tree}}"),
+        )
+
+        tx = self.tx(hotfix, hotfix)
+        tx["partial_batch"] = True
+        self.promote(tx)
+
+        self.assertEqual(
+            self.git.run("ls-remote", "origin", f"refs/heads/{self.today}").split()[0],
+            release_commit,
+        )
+        self.assertFalse(any(any("--force-with-lease" in arg for arg in push) for push in self.gh.pushes))
+        self.assertNotIn((self.today, True), self.gh.unlocks)
+
     def test_e_crash_recovery_after_main_was_already_pushed(self):
         target = self.git.commit("recovered.txt", "recovered\n", "recovery target")
         self.git.run("push", "origin", f"{target}:refs/heads/main")

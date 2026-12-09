@@ -26,21 +26,6 @@ def _should_unlock_today_branch(today_branch: str, now: Optional[datetime] = Non
     return may_unlock_release_date(branch_date, now=now)
 
 
-def _trees_match(cwd: str, sha_a: str, sha_b: str) -> bool:
-    """Return True only when both commits resolve to the exact same Git tree OID."""
-    proc_a = subprocess.run(
-        ["git", "rev-parse", f"{sha_a}^{{tree}}"],
-        cwd=cwd, capture_output=True, text=True, timeout=60,
-    )
-    proc_b = subprocess.run(
-        ["git", "rev-parse", f"{sha_b}^{{tree}}"],
-        cwd=cwd, capture_output=True, text=True, timeout=60,
-    )
-    tree_a = proc_a.stdout.strip()
-    tree_b = proc_b.stdout.strip()
-    return proc_a.returncode == 0 and proc_b.returncode == 0 and bool(tree_a) and tree_a == tree_b
-
-
 def run_phase2_promotion(
     gh: Any,
     cwd: str,
@@ -117,7 +102,7 @@ def run_phase2_promotion(
                 if reverse_ancestor.returncode == 0:
                     pass  # today_branch already contains target_sha; never move it backwards.
                 elif reverse_ancestor.returncode == 1:
-                    if bool(tx.get("partial_batch")) and not _trees_match(cwd, live_today_sha, target_sha):
+                    if bool(tx.get("partial_batch")):
                         pass  # Prefix sub-batch: preserve remaining unpromoted commits on today_branch.
                     else:
                         with gh.brief_unlock(today_branch, allow_force_push=True):

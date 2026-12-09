@@ -411,6 +411,34 @@ class PrefixBatchPromotionIntegrationTest(unittest.TestCase):
         )
         self.assertEqual(self.gh.protections[-1], (self.today, True))
 
+    def test_hotfix_divergence_two_rounds_skip_only_provenance_marked_replays(self) -> None:
+        # Keep this fixture to the four commits under test (C1..C4).
+        self.git.run("push", "--force", "origin", f"{self.commits[3]}:refs/heads/{self.today}")
+        hotfix_sha = self.git.commit("hotfix.txt", "urgent hotfix\n", "fix: hotfix on main")
+        self.git.run("push", "origin", "main")
+
+        first_target, first_prs, first_state = self._run_audit_batch(hotfix_sha, max_commits=2)
+        self.assertEqual([pr.number for pr in first_prs], [101, 102])
+        self.assertTrue(first_state["partial_batch"])
+        self.assertEqual(first_state["total_pending_commits"], 4)
+        self.assertEqual(self._remote_sha(self.today), self.commits[3])
+
+        # Model Phase 2 publishing the replayed first prefix to main while preserving release.
+        self.git.run("push", "origin", f"{first_target}:refs/heads/main")
+        second_target, second_prs, second_state = self._run_audit_batch(first_target, max_commits=2)
+
+        self.assertEqual([pr.number for pr in second_prs], [103, 104])
+        self.assertFalse(second_state["partial_batch"])
+        self.assertEqual(second_state["total_pending_commits"], 2)
+        self.assertEqual(second_state["selected_commits"], 2)
+        self.assertEqual(self._remote_sha(self.today), self.commits[3])
+        first_batch_messages = self.git.run("log", "--first-parent", "--format=%B", f"{hotfix_sha}..{first_target}")
+        self.assertIn("cherry picked from commit " + self.commits[0], first_batch_messages)
+        self.assertIn("cherry picked from commit " + self.commits[1], first_batch_messages)
+        self.assertEqual(self.git.run("merge-base", "--is-ancestor", first_target, second_target), "")
+        for filename in ("f1.txt", "f2.txt", "f3.txt", "f4.txt"):
+            self.assertEqual((self.work / filename).read_text(encoding="utf-8"), f"payload-{filename[1]}\n")
+
 
 if __name__ == "__main__":
     unittest.main()
