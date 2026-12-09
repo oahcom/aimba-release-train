@@ -373,13 +373,31 @@ def audit_and_replay_integration_branch(
     already_replayed_shas: set[str] = set()
     merge_base = gh._run(["git", "merge-base", main_sha, integration_ref], cwd=tmpdir).strip()
     if merge_base != main_sha:
-        main_replay_log = gh._run(
-            ["git", "log", "--first-parent", "--format=%B", f"{merge_base}..{main_sha}"],
-            cwd=tmpdir,
-        )
-        already_replayed_shas = set(re.findall(
-            r"(?m)^\(cherry picked from commit ([0-9a-f]{40})\)$", main_replay_log,
-        ))
+        main_replay_shas = gh._run(
+            ["git", "rev-list", "--first-parent", f"{merge_base}..{main_sha}"], cwd=tmpdir,
+        ).splitlines()
+        patch_ids: Dict[str, str] = {}
+
+        def _stable_patch_id(sha: str) -> str:
+            if sha not in patch_ids:
+                patch = gh._run(["git", "show", "--first-parent", "--format=", sha], cwd=tmpdir)
+                result = subprocess.run(
+                    ["git", "patch-id", "--stable"], cwd=tmpdir, input=patch,
+                    capture_output=True, text=True, timeout=60,
+                )
+                if result.returncode:
+                    raise RuntimeError(f"Could not compute stable patch-id for {sha}: {result.stderr.strip()}")
+                patch_ids[sha] = result.stdout.split()[0] if result.stdout.split() else ""
+            return patch_ids[sha]
+
+        for replayed_sha in main_replay_shas:
+            message = gh._run(["git", "show", "-s", "--format=%B", replayed_sha], cwd=tmpdir)
+            for original_sha in re.findall(
+                r"(?m)^\(cherry picked from commit ([0-9a-f]{40})\)$", message,
+            ):
+                replayed_patch = _stable_patch_id(replayed_sha)
+                if replayed_patch and replayed_patch == _stable_patch_id(original_sha):
+                    already_replayed_shas.add(original_sha)
     commit_shas = [sha for sha in raw_commit_shas if sha not in already_replayed_shas]
     total_pending = len(commit_shas)
     effective_max = resolve_max_commits(max_commits)

@@ -411,6 +411,21 @@ class PrefixBatchPromotionIntegrationTest(unittest.TestCase):
         )
         self.assertEqual(self.gh.protections[-1], (self.today, True))
 
+    def test_fake_cherry_pick_trailer_with_different_patch_does_not_skip_commit(self) -> None:
+        original_sha = self.commits[0]
+        hotfix_sha = self.git.commit(
+            "forged-hotfix.txt", "different content\n",
+            f"fix: unrelated main hotfix\n\n(cherry picked from commit {original_sha})",
+        )
+        self.git.run("push", "origin", "main")
+
+        target, prs, state = self._run_audit_batch(hotfix_sha, max_commits=2)
+        self.assertEqual([pr.number for pr in prs], [101, 102])
+        self.assertTrue(state["partial_batch"])
+        self.assertEqual(state["total_pending_commits"], 5)
+        self.assertEqual(state["selected_commits"], 2)
+        self.assertNotEqual(target, original_sha)
+
     def test_hotfix_divergence_two_rounds_skip_only_provenance_marked_replays(self) -> None:
         # Keep this fixture to the four commits under test (C1..C4).
         self.git.run("push", "--force", "origin", f"{self.commits[3]}:refs/heads/{self.today}")
