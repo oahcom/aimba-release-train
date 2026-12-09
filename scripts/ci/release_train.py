@@ -75,6 +75,7 @@ from release_train_evidence import (
     verify_owner_session_in_sqlite,
     verify_review_evidence,
 )
+from release_train_check_runs import fetch_check_runs
 from release_train_github import GitHubCLI, wait_for_required_checks
 from release_train_integration import (
     _invoke_audit_integrated_commits,
@@ -114,7 +115,7 @@ from release_train_owner_gate import (
     run_staging_integration_batches,
 )
 from release_train_phase2 import run_phase2_promotion
-from release_train_promotion_entry import promote_approved_candidates
+from release_train_promotion_entry import promote_approved_candidates, run_decoupled_promotion_with_owner_gate
 from release_train_selection import (
     BLOCKING_LABELS,
     CST,
@@ -402,46 +403,22 @@ def run_release_train(
                     ejected=ejected, bisect_batch_fn=bisect_batch,
                 )
                 if require_review_evidence:
-                    def approve_prepared_target(target_sha: str, prepared_prs: Sequence[int]):
-                        nonlocal last_good_sha, accepted, approval_decision
-                        nonlocal approval_diagnostics, impacted_module_owners, chief_owner
-                        by_number = {p.number: p for p in [*integrated_prs, *surviving_prs]}
-                        exact_candidates = [by_number[n] for n in prepared_prs if n in by_number]
-                        if len(exact_candidates) != len(prepared_prs):
-                            raise RuntimeError("Fail-Closed: prepared PR set cannot be mapped to trusted candidate metadata")
-                        (approved_sha, gate_accepted, approval_decision, approval_diagnostics,
-                         impacted_module_owners, chief_owner) = run_owner_approval_gate(
-                            gh, repo, tmpdir, main_sha, main_sha, target_sha, today_branch,
-                            staging_branch, [], exact_candidates, active_required,
-                            timeout_per_pr=timeout_per_pr, chatgpt_eval_cmd=chatgpt_eval_cmd,
-                            approval_issue=approval_issue, session_db=session_db,
-                            push_staging_fn=_push_staging_branch, wait_for_checks_fn=wait_for_required_checks,
-                            ejected=ejected, verify_owner_session_fn=verify_owner_session_in_sqlite,
-                            preserve_target_sha=True)
-                        last_good_sha = approved_sha
-                        accepted = list(gate_accepted)
-                        return approved_sha, approval_decision, gate_accepted
-
-                    candidates = [*integrated_prs, *surviving_prs]
-                    split_result = promote_approved_candidates(
-                        gh, repo=repo, repo_dir=tmpdir, lock_path=lock_path,
-                        today_branch=today_branch, tag_base=tag_base, expected_main_sha=main_sha,
-                        accepted_prs=[p.number for p in candidates], candidate_prs=candidates,
-                        required_checks=active_required, review_verifier=verify_review_evidence,
-                        session_verifier=sess_verifier, batch_size=batch_size, timeout_per_pr=timeout_per_pr,
-                        now=target_now, wait_for_checks=wait_for_required_checks,
-                        on_promotion_started=_mark_promotion_started, write_tx_checkpoint=_write_tx_checkpoint,
-                        clear_tx_checkpoint=_clear_tx_checkpoint, run_phase2_promotion=run_phase2_promotion,
-                        owner_approval_callback=approve_prepared_target)
-                    accepted = list(split_result.accepted_prs)
-                    ejected.extend(
-                        {"number": item.pr_number, "reason": f"{item.stage}: {item.reason}"}
-                        for item in split_result.ejected
+                    (
+                        last_good_sha, accepted, approval_decision, approval_diagnostics,
+                        impacted_module_owners, chief_owner, release_tag, promoted,
+                    ) = run_decoupled_promotion_with_owner_gate(
+                        gh, repo=repo, repo_dir=tmpdir, lock_path=lock_path, today_branch=today_branch,
+                        staging_branch=staging_branch, tag_base=tag_base, main_sha=main_sha,
+                        last_good_sha=last_good_sha, integrated_prs=integrated_prs, surviving_prs=surviving_prs,
+                        active_required=active_required, timeout_per_pr=timeout_per_pr, batch_size=batch_size,
+                        target_now=target_now, chatgpt_eval_cmd=chatgpt_eval_cmd, approval_issue=approval_issue,
+                        session_db=session_db, ejected=ejected, push_staging_fn=_push_staging_branch,
+                        wait_for_checks_fn=wait_for_required_checks, verify_review_evidence_fn=verify_review_evidence,
+                        session_verifier=sess_verifier, verify_owner_session_fn=verify_owner_session_in_sqlite,
+                        run_owner_approval_gate_fn=run_owner_approval_gate, on_promotion_started=_mark_promotion_started,
+                        write_tx_checkpoint_fn=_write_tx_checkpoint, clear_tx_checkpoint_fn=_clear_tx_checkpoint,
+                        run_phase2_promotion_fn=run_phase2_promotion, promote_fn=promote_approved_candidates,
                     )
-                    release_tag = split_result.release_tag
-                    promoted = split_result.promoted
-                    if promoted:
-                        last_good_sha = split_result.promoted_main
                 else:
                     (
                         last_good_sha, accepted, approval_decision,

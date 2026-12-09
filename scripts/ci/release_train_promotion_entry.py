@@ -134,3 +134,88 @@ def promote_approved_candidates(
                     f"{type(cleanup_exc).__name__}: {cleanup_exc}",
                     file=sys.stderr,
                 )
+
+
+def run_decoupled_promotion_with_owner_gate(
+    gh: Any,
+    *,
+    repo: str,
+    repo_dir: str,
+    lock_path: Path,
+    today_branch: str,
+    staging_branch: str,
+    tag_base: str,
+    main_sha: str,
+    last_good_sha: str,
+    integrated_prs: Sequence[Any],
+    surviving_prs: Sequence[Any],
+    active_required: Sequence[str],
+    timeout_per_pr: int,
+    batch_size: int,
+    target_now: datetime,
+    chatgpt_eval_cmd: Optional[str],
+    approval_issue: Optional[int],
+    session_db: Optional[str],
+    ejected: List[Dict[str, Any]],
+    push_staging_fn: Callable[[], None],
+    wait_for_checks_fn: Callable[..., Tuple[bool, List[str]]],
+    verify_review_evidence_fn: Callable[..., Tuple[bool, str]],
+    session_verifier: Optional[Callable[..., Any]],
+    verify_owner_session_fn: Callable[..., Tuple[bool, str]],
+    run_owner_approval_gate_fn: Callable[..., Tuple[Any, ...]],
+    on_promotion_started: Callable[[], None],
+    write_tx_checkpoint_fn: Callable[[Path, Dict[str, Any]], Any],
+    clear_tx_checkpoint_fn: Callable[[Path], Any],
+    run_phase2_promotion_fn: Callable[..., str],
+    promote_fn: Callable[..., PromotionSplitResult] = promote_approved_candidates,
+) -> Tuple[str, List[int], Any, List[Dict[str, Any]], List[str], str, Optional[str], bool]:
+    """Bind A-I owner approval to the exact prepared split SHA and run decoupled Phase 2."""
+    approval_decision: Any = None
+    approval_diagnostics: List[Dict[str, Any]] = []
+    impacted_module_owners: List[str] = []
+    chief_owner = "A"
+    candidates = [*integrated_prs, *surviving_prs]
+    by_number = {p.number: p for p in candidates}
+
+    def approve_prepared_target(target_sha: str, prepared_prs: Sequence[int]) -> Tuple[str, Any, Sequence[int]]:
+        nonlocal last_good_sha, approval_decision, approval_diagnostics
+        nonlocal impacted_module_owners, chief_owner
+        exact_candidates = [by_number[n] for n in prepared_prs if n in by_number]
+        if len(exact_candidates) != len(prepared_prs):
+            raise RuntimeError("Fail-Closed: prepared PR set cannot be mapped to trusted candidate metadata")
+        (
+            approved_sha, gate_accepted, approval_decision, approval_diagnostics,
+            impacted_module_owners, chief_owner,
+        ) = run_owner_approval_gate_fn(
+            gh, repo, repo_dir, main_sha, main_sha, target_sha, today_branch,
+            staging_branch, [], exact_candidates, active_required,
+            timeout_per_pr=timeout_per_pr, chatgpt_eval_cmd=chatgpt_eval_cmd,
+            approval_issue=approval_issue, session_db=session_db,
+            push_staging_fn=push_staging_fn, wait_for_checks_fn=wait_for_checks_fn,
+            ejected=ejected, verify_owner_session_fn=verify_owner_session_fn,
+            preserve_target_sha=True,
+        )
+        last_good_sha = approved_sha
+        return approved_sha, approval_decision, gate_accepted
+
+    split_result = promote_fn(
+        gh, repo=repo, repo_dir=repo_dir, lock_path=lock_path,
+        today_branch=today_branch, tag_base=tag_base, expected_main_sha=main_sha,
+        accepted_prs=[p.number for p in candidates], candidate_prs=candidates,
+        required_checks=active_required, review_verifier=verify_review_evidence_fn,
+        session_verifier=session_verifier, batch_size=batch_size, timeout_per_pr=timeout_per_pr,
+        now=target_now, wait_for_checks=wait_for_checks_fn,
+        on_promotion_started=on_promotion_started, write_tx_checkpoint=write_tx_checkpoint_fn,
+        clear_tx_checkpoint=clear_tx_checkpoint_fn, run_phase2_promotion=run_phase2_promotion_fn,
+        owner_approval_callback=approve_prepared_target,
+    )
+    accepted = list(split_result.accepted_prs)
+    ejected.extend(
+        {"number": item.pr_number, "reason": f"{item.stage}: {item.reason}"}
+        for item in split_result.ejected
+    )
+    final_sha = split_result.promoted_main if split_result.promoted else last_good_sha
+    return (
+        final_sha, accepted, approval_decision, approval_diagnostics,
+        impacted_module_owners, chief_owner, split_result.release_tag, split_result.promoted,
+    )
