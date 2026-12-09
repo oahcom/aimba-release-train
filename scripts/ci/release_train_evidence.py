@@ -329,6 +329,81 @@ def verify_owner_session_in_sqlite(
         return False, f"owner session DB read error: {exc}"
 
 
+def find_verified_owner_session_in_sqlite(
+    db_path: Path,
+    release_sha: str,
+    *,
+    expected_owner: str,
+    expected_prompt_sha256: str,
+    forbidden_sessions: Sequence[str] = (),
+    verify_owner_session_fn: Callable[..., Tuple[bool, str]] = verify_owner_session_in_sqlite,
+) -> Optional[ra.OwnerApproval]:
+    """Read-only Fail-Closed lookup of the latest verified cold-start Owner APPROVE in so-mcp SQLite."""
+    oid = (expected_owner or "").strip().upper()
+    prompt_sha = (expected_prompt_sha256 or "").strip().lower()
+    if not release_sha or not oid or not prompt_sha or not db_path or not db_path.is_file():
+        return None
+    forbidden = {s.strip().lower() for s in (forbidden_sessions or ()) if s and s.strip()}
+    try:
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+        try:
+            cur = con.execute(
+                "SELECT conversation_id, status, arguments_json, result_json FROM chatgpt_jobs "
+                "WHERE operation = 'session.send' ORDER BY rowid DESC"
+            )
+            for raw_sid, status, raw_args, raw_res in cur:
+                try:
+                    args_obj = json.loads(raw_args or "{}")
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(args_obj, dict):
+                    continue
+                prompt_text = str(args_obj.get("prompt") or "")
+                if (
+                    release_sha not in prompt_text
+                    or hashlib.sha256(prompt_text.encode("utf-8")).hexdigest() != prompt_sha
+                    or not _owner_prompt_matches(prompt_text, oid)
+                ):
+                    continue
+                sid = str(raw_sid or "").strip()
+                if status != "succeeded" or not UUID_SESSION_RE.match(sid):
+                    return None
+                try:
+                    res_obj = json.loads(raw_res or "{}")
+                except json.JSONDecodeError:
+                    return None
+                if not isinstance(res_obj, dict):
+                    return None
+                r_sha = str(res_obj.get("reply_sha256") or "").strip()
+                if res_obj.get("reply_state") != "captured" or not res_obj.get("receipt_durable") or not r_sha:
+                    return None
+                reply_text, _ = _resolve_verified_raw_reply(
+                    db_path=db_path, role="owner", sid=sid, expected_sha256=r_sha, res_obj=res_obj, evidence={},
+                )
+                if reply_text is None:
+                    return None
+                parsed, _ = ra.parse_owner_approval(
+                    reply_text, expected_owner=oid, expected_sha=release_sha,
+                    expected_session_id=sid, require_expected_session_id=True,
+                )
+                if parsed is None:
+                    return None
+                ok_os, _ = verify_owner_session_fn(
+                    db_path, sid, release_sha, expected_owner=oid, expected_approval=parsed,
+                    comment_body=reply_text, expected_prompt_sha256=prompt_sha,
+                )
+                if not ok_os or parsed.verdict != "APPROVE":
+                    return None
+                if sid.lower() in forbidden:
+                    continue
+                return parsed
+            return None
+        finally:
+            con.close()
+    except (sqlite3.Error, OSError):
+        return None
+
+
 _REVIEW_PROMPT_INTENT_RE = re.compile(
     r"\b(?:review|audit|adversarial|inspect|verify|evaluate|pr\s*#?\d+|pull/\d+)\b|审查|评审|核验",
     re.IGNORECASE,
