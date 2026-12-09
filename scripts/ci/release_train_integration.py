@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import posixpath
+import inspect
 import re
 from datetime import date, datetime
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -10,6 +11,22 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 _PR_SUBJECT_RE = re.compile(
     r"\(#([1-9][0-9]*)\)[ \t.,;:!?]*\Z"
 )
+
+
+def _invoke_audit_integrated_commits(
+    audit_fn: Any, commits: Any, fetch_meta: Any, verify_fn: Any, candidates: Dict[str, Any],
+) -> Any:
+    """Pass only supported optional audit kwargs while preserving mock side effects."""
+    target = getattr(audit_fn, "side_effect", None)
+    try:
+        params = inspect.signature(target if callable(target) else audit_fn).parameters
+    except (TypeError, ValueError):
+        kwargs = candidates
+    else:
+        kwargs = candidates if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()) else {
+            k: v for k, v in candidates.items() if k in params and params[k].kind != inspect.Parameter.POSITIONAL_ONLY
+        }
+    return audit_fn(commits, fetch_meta, verify_fn, **kwargs)
 
 
 def _append_verified_via(record: Dict[str, Any], method: str) -> None:

@@ -295,6 +295,7 @@ def run_owner_approval_gate(
     owner_retry_delay_seconds: float = 2.0,
     fallback_eval_cmd: Optional[str] = None,
     sleep_fn: Callable[[float], None] = time.sleep,
+    preserve_target_sha: bool = False,
 ) -> Tuple[str, List[int], Optional[ra.ApprovalGateDecision], List[Dict[str, Any]], List[str], str]:
     """Run Phase 1C canonical A-I owner approval gate with reject -> eject -> rebuild -> re-verify loop."""
     accepted: List[int] = []
@@ -531,6 +532,10 @@ def run_owner_approval_gate(
         for bad_pr_num in sorted(rejected_set):
             gh.eject_pr(bad_pr_num, f"Rejected by A-I Release Approval Gate: {approval_decision.reason}")
             ejected.append({"number": bad_pr_num, "reason": approval_decision.reason})
+        if preserve_target_sha:
+            # Split promotion already produced the final isolated/CI-verified tree.
+            # Rebuilding here would invalidate the exact SHA just reviewed by Owner A-I.
+            break
         surviving_prs = [p for p in surviving_prs if p.number not in rejected_set]
         accepted = [p.number for p in integrated_prs + surviving_prs]
         # Atomically sync local + remote staging (including empty surviving_prs) and verify remote SHA
