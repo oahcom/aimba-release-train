@@ -791,9 +791,8 @@ def promote_decoupled_batch(
         write_tx_checkpoint,
         clear_tx_checkpoint,
         lambda _gh, _old, _new: [],
-        # Re-evaluate at the official-promotion boundary; the earlier guard timestamp
-        # must not accidentally unlock a release branch after a midnight rollover.
-        now=None,
+        # Forward injected `now` consistently (when `now=None`, Phase 2 evaluates live CST wall clock).
+        now=now,
     )
     return PromotionSplitResult(
         promoted=True,

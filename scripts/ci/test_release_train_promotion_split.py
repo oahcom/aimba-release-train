@@ -485,6 +485,38 @@ class PromotionSplitIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(self.git.run("branch", "--show-current"), "main")
 
+    def test_7d_injected_now_overrides_wall_clock_across_midnight(self) -> None:
+        from unittest.mock import patch
+        import release_train_phase2
+        import release_train_selection
+
+        c1 = self._make_candidate_commit(709, "midnight-fix.txt", "ok\n")
+        cst_after = datetime.fromisoformat("2026-12-10T00:05:00+08:00")
+
+        class _FakeDatetime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return cst_after.astimezone(tz) if tz is not None else cst_after.replace(tzinfo=None)
+
+        with patch.object(release_train_selection, "datetime", _FakeDatetime), patch.object(
+            release_train_phase2, "datetime", _FakeDatetime
+        ):
+            res = promote_decoupled_batch(
+                self.gh,
+                repo="oahcom/AiMemoryBrainArchitecture",
+                repo_dir=str(self.work),
+                today_branch=self.today,
+                tag_base="v2026.12.09",
+                candidates=[c1],
+                lock_path=self.lock_path,
+                required_checks=("rust-workspace-test",),
+                review_verifier=_make_review_verifier({c1.head_sha}),
+                verify_candidate_ci=lambda _sha, _subset: (True, []),
+                now=self.now,
+            )
+        self.assertTrue(res.promoted)
+        self.assertEqual(self.gh.protections[-1], (self.today, False))
+
     def test_production_entry_runs_split_after_owner_gate_and_isolates_bad_candidate(self) -> None:
         from datetime import date
         from types import SimpleNamespace
