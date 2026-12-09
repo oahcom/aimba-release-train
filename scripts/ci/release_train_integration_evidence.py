@@ -4,11 +4,22 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import sys
 from typing import Any, Callable, Mapping, Sequence
+
+sys.modules.setdefault("release_train_integration_evidence", sys.modules[__name__])
+sys.modules.setdefault("scripts.ci.release_train_integration_evidence", sys.modules[__name__])
 
 _HEX40 = re.compile(r"^[0-9a-fA-F]{40}$")
 _HEX_PREFIX = re.compile(r"^[0-9a-fA-F]{12,39}$")
 _MARKER = re.compile(r"<!--\s*AIMBA_REVIEW_EVIDENCE:\s*(\{.*?\})\s*-->", re.S)
+_GIT_VERSION_RE = re.compile(r"\bgit\s+version\s+(\d+)\.(\d+)(?:\.(\d+))?")
+MIN_GIT_VERSION_FOR_MERGE_TREE = (2, 40)
+
+
+class UnsupportedGitVersionError(RuntimeError):
+    """Raised Fail-Closed when git < 2.40 cannot run merge-tree --merge-base=."""
+
 
 
 def _git(repo_dir: str, *args: str) -> subprocess.CompletedProcess[str]:
@@ -16,6 +27,38 @@ def _git(repo_dir: str, *args: str) -> subprocess.CompletedProcess[str]:
         ["git", *args], cwd=repo_dir, capture_output=True, text=True,
         check=False, timeout=60,
     )
+
+
+def _parse_git_version(raw: str) -> tuple[int, int] | None:
+    match = _GIT_VERSION_RE.search(str(raw or ""))
+    if not match:
+        return None
+    return int(match.group(1)), int(match.group(2))
+
+
+def ensure_git_supports_merge_tree_base(repo_dir: str) -> tuple[int, int]:
+    """Fail-Closed environment preflight requiring git >= 2.40 before merge-tree --merge-base=."""
+    ver_proc = _git(repo_dir, "--version")
+    raw = (ver_proc.stdout or ver_proc.stderr or "").strip()
+    if ver_proc.returncode != 0:
+        raise UnsupportedGitVersionError(
+            "Fail-Closed environment error: unable to inspect git version "
+            f"(requires git >= {MIN_GIT_VERSION_FOR_MERGE_TREE[0]}.{MIN_GIT_VERSION_FOR_MERGE_TREE[1]} "
+            f"for git merge-tree --merge-base=): {raw or f'rc={ver_proc.returncode}'}"
+        )
+    parsed = _parse_git_version(raw)
+    if parsed is None:
+        raise UnsupportedGitVersionError(
+            "Fail-Closed environment error: unparseable git version output "
+            f"(requires git >= {MIN_GIT_VERSION_FOR_MERGE_TREE[0]}.{MIN_GIT_VERSION_FOR_MERGE_TREE[1]}): {raw!r}"
+        )
+    if parsed < MIN_GIT_VERSION_FOR_MERGE_TREE:
+        raise UnsupportedGitVersionError(
+            "Fail-Closed environment error: git >= "
+            f"{MIN_GIT_VERSION_FOR_MERGE_TREE[0]}.{MIN_GIT_VERSION_FOR_MERGE_TREE[1]} "
+            f"is required for git merge-tree --merge-base=, found {parsed[0]}.{parsed[1]} ({raw})"
+        )
+    return parsed
 
 
 def _ensure_commit(
@@ -255,6 +298,7 @@ def verify_rebased_review_evidence(
             if not _HEX40.fullmatch(base):
                 reason = "git merge-base returned an invalid base SHA"
                 continue
+            ensure_git_supports_merge_tree_base(repo_dir)
             merged_tree = _git(
                 repo_dir, "merge-tree", "--write-tree",
                 f"--merge-base={base}", parent, reviewed,

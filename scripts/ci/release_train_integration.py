@@ -388,6 +388,8 @@ def audit_integrated_commits(
                 unverified.append(record)
 
         except Exception as exc:
+            if type(exc).__name__ == "UnsupportedGitVersionError":
+                raise
             # Any metadata, identity, or evidence error remains fail-closed.
             record["reason"] = f"audit error: {exc}"
             unverified.append(record)
