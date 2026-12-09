@@ -318,6 +318,55 @@ class PrefixBatchPromotionIntegrationTest(unittest.TestCase):
             {"partial_batch": False, "total_pending_commits": 1, "selected_commits": 1},
         )
 
+    def test_non_linear_merge_history_batches_only_first_parent_prefix(self) -> None:
+        # A side-branch commit is reachable from today's release branch only through
+        # a real merge commit; it must not become an independent batch item.
+        self.git.run("checkout", "-b", "side-branch", self.commits[1])
+        side_sha = self.git.commit("side.txt", "side payload\n", "side work without a release PR")
+        self.git.run("checkout", self.today)
+        self.git.run("merge", "--no-ff", "side-branch", "-m", "feat: merge side work (#106)")
+        merge_sha = self.git.run("rev-parse", "HEAD")
+        self.pr_meta[106] = {
+            "number": 106,
+            "title": "feat: merge side work",
+            "state": "MERGED",
+            "mergedAt": "2026-12-08T06:00:00Z",
+            "baseRefName": self.today,
+            "headRefOid": side_sha,
+            "mergeCommit": {"oid": merge_sha},
+            "createdAt": "2026-12-08T06:00:00Z",
+            "labels": [],
+            "comments": [],
+            "statusCheckRollup": [],
+        }
+        self.git.run("push", "origin", self.today)
+        self.git.run("checkout", "main")
+
+        target1, prs1, state1 = self._run_audit_batch(self.base, max_commits=2)
+        self.assertEqual([pr.number for pr in prs1], [101, 102])
+        self.assertEqual(target1, self.commits[1])
+        self.assertEqual(
+            state1,
+            {"partial_batch": True, "total_pending_commits": 6, "selected_commits": 2},
+        )
+
+        target2, prs2, state2 = self._run_audit_batch(self.commits[1], max_commits=2)
+        self.assertEqual([pr.number for pr in prs2], [103, 104])
+        self.assertEqual(target2, self.commits[3])
+        self.assertEqual(
+            state2,
+            {"partial_batch": True, "total_pending_commits": 4, "selected_commits": 2},
+        )
+
+        target3, prs3, state3 = self._run_audit_batch(self.commits[3], max_commits=2)
+        self.assertEqual([pr.number for pr in prs3], [105, 106])
+        self.assertEqual(target3, merge_sha)
+        self.assertEqual(
+            state3,
+            {"partial_batch": False, "total_pending_commits": 2, "selected_commits": 2},
+        )
+        self.assertNotIn(side_sha, [self.base, *self.commits, merge_sha])
+
     def test_partial_batch_replay_after_main_hotfix_never_force_rewinds_today_branch(self) -> None:
         # Advance main with an independent hotfix so staging must cherry-pick replay C1, C2.
         hotfix_sha = self.git.commit("hotfix.txt", "urgent hotfix\n", "fix: hotfix on main")

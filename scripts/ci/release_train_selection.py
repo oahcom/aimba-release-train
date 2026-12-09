@@ -366,7 +366,7 @@ def audit_and_replay_integration_branch(
         today_branch,
     )
     raw_commits = gh._run(
-        ["git", "rev-list", "--topo-order", "--reverse", f"{main_sha}..{integration_ref}"],
+        ["git", "rev-list", "--first-parent", "--reverse", f"{main_sha}..{integration_ref}"],
         cwd=tmpdir,
     )
     commit_shas = [line.strip() for line in raw_commits.splitlines() if line.strip()]
@@ -375,6 +375,18 @@ def audit_and_replay_integration_branch(
     partial_batch = effective_max > 0 and total_pending > effective_max
     if partial_batch:
         commit_shas = commit_shas[:effective_max]
+    cut_sha = commit_shas[-1] if partial_batch else None
+    if cut_sha:
+        first_parent_count = gh._run(
+            ["git", "rev-list", "--first-parent", "--count", f"{main_sha}..{cut_sha}"],
+            cwd=tmpdir,
+        ).strip()
+        if not first_parent_count.isdigit() or int(first_parent_count) != len(commit_shas):
+            raise RuntimeError(
+                "Fail-Closed integration batch boundary mismatch: "
+                f"first-parent count={first_parent_count!r}, audited commits={len(commit_shas)}, "
+                f"cut_sha={cut_sha}"
+            )
     if batch_state is not None:
         batch_state["partial_batch"] = partial_batch
         batch_state["total_pending_commits"] = total_pending
@@ -453,7 +465,7 @@ def audit_and_replay_integration_branch(
 
     # Always anchor staging at main, even when release is its ancestor and the audited
     # main..release commit range is empty. Only audited commits are replayed.
-    staging_integration_ref = commit_shas[-1] if partial_batch else integration_ref
+    staging_integration_ref = cut_sha if partial_batch else integration_ref
     integration_base_sha, replayed_integrated, replay_ejections = initialize_staging_branch_fn(
         staging_branch, main_sha, verified_integrated,
         lambda args: subprocess.run(["git", *args], cwd=tmpdir, capture_output=True, text=True, timeout=120),
