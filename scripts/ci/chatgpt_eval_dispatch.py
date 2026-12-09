@@ -59,8 +59,8 @@ def _verify_baseline_digest(env: dict[str, str]) -> int:
         print(f"chatgpt_eval_dispatch: Fail-Closed invalid baseline digest JSON: {exc}", file=sys.stderr)
         return 6
 
-    expected_sha = (env.get("AIMBA_EXPECTED_MAIN_SHA") or "").strip().lower()
-    digest_sha = str(parsed_digest.get("head_sha") or "").strip().lower()
+    expected_sha = (env.get("AIMBA_EXPECTED_MAIN_SHA") or "").strip()
+    digest_sha = str(parsed_digest.get("head_sha") or "").strip()
     if (
         not _FULL_SHA_RE.match(expected_sha)
         or not _FULL_SHA_RE.match(digest_sha)
@@ -76,14 +76,29 @@ def _verify_baseline_digest(env: dict[str, str]) -> int:
 
 def _drop_privs() -> None:
     pw = pwd.getpwnam(TARGET_USER)
+    if pw.pw_uid == 0 or pw.pw_gid == 0:
+        raise PermissionError(
+            f"chatgpt_eval_dispatch: Fail-Closed {TARGET_USER} must have non-root uid/gid"
+        )
     if os.geteuid() == 0:
         os.initgroups(TARGET_USER, pw.pw_gid)
         os.setgid(pw.pw_gid)
         os.setuid(pw.pw_uid)
-    if os.geteuid() != pw.pw_uid or os.getegid() != pw.pw_gid:
+
+    uids = os.getresuid()
+    gids = os.getresgid()
+    allowed_gids = set(os.getgrouplist(TARGET_USER, pw.pw_gid)) - {0}
+    supplementary_gids = set(os.getgroups())
+    if (
+        uids != (pw.pw_uid, pw.pw_uid, pw.pw_uid)
+        or gids != (pw.pw_gid, pw.pw_gid, pw.pw_gid)
+        or 0 in supplementary_gids
+        or not supplementary_gids.issubset(allowed_gids)
+    ):
         raise PermissionError(
             f"chatgpt_eval_dispatch: Fail-Closed unexpected identity "
-            f"(euid={os.geteuid()}, egid={os.getegid()}, expected {TARGET_USER} uid={pw.pw_uid} gid={pw.pw_gid})"
+            f"(uids={uids}, gids={gids}, supplementary_gids={sorted(supplementary_gids)}, "
+            f"expected {TARGET_USER} uid={pw.pw_uid} gid={pw.pw_gid})"
         )
     os.environ["HOME"] = pw.pw_dir
     os.environ["USER"] = TARGET_USER

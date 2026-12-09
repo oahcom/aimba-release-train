@@ -7,6 +7,7 @@ import os
 import sys
 import tempfile
 import unittest
+from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest import mock
 from pathlib import Path
@@ -404,47 +405,99 @@ class TestPaginationAndBaselineDigest(unittest.TestCase):
             )
 
 
+    def test_baseline_digest_rejects_uppercase_and_mixed_case_shas(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            digest = Path(tmp) / "baseline_digest.md"
+            valid = {"head_sha": "a" * 40, "required_contexts": ["pytest"], "architecture_red_lines": ["fail-closed"]}
+            digest.write_text(json.dumps(valid), encoding="utf-8")
+            for invalid_sha in ("A" * 40, "a" * 20 + "B" * 20):
+                with self.subTest(field="expected", sha=invalid_sha[:4]):
+                    self.assertEqual(disp._verify_baseline_digest({"AIMBA_BASELINE_DIGEST_PATH": str(digest), "AIMBA_EXPECTED_MAIN_SHA": invalid_sha}), 7)
+                digest.write_text(json.dumps(dict(valid, head_sha=invalid_sha)), encoding="utf-8")
+                with self.subTest(field="digest", sha=invalid_sha[:4]):
+                    self.assertEqual(disp._verify_baseline_digest({"AIMBA_BASELINE_DIGEST_PATH": str(digest), "AIMBA_EXPECTED_MAIN_SHA": "a" * 40}), 7)
+
     def test_drop_privs_rejects_wrong_non_root_identity(self) -> None:
         fake_pw = SimpleNamespace(pw_uid=981, pw_gid=981, pw_dir="/var/lib/so-mcp")
         with (
             mock.patch.object(disp.pwd, "getpwnam", return_value=fake_pw),
             mock.patch.object(disp.os, "geteuid", return_value=1000),
-            mock.patch.object(disp.os, "getegid", return_value=1000),
+            mock.patch.object(disp.os, "getresuid", return_value=(1000, 1000, 1000)),
+            mock.patch.object(disp.os, "getresgid", return_value=(1000, 1000, 1000)),
+            mock.patch.object(disp.os, "getgrouplist", return_value=[981]),
+            mock.patch.object(disp.os, "getgroups", return_value=[1000]),
         ):
             with self.assertRaises(PermissionError):
                 disp._drop_privs()
 
-    def test_drop_privs_allows_target_user_identity(self) -> None:
+    def test_drop_privs_rejects_real_or_saved_root_uid_and_gid(self) -> None:
         fake_pw = SimpleNamespace(pw_uid=981, pw_gid=981, pw_dir="/var/lib/so-mcp")
+        valid = (981, 981, 981)
+        for bad_uids in ((0, 981, 981), (981, 981, 0)):
+            with self.subTest(uids=bad_uids), mock.patch.multiple(disp.os, geteuid=mock.DEFAULT, getresuid=mock.DEFAULT, getresgid=mock.DEFAULT, getgrouplist=mock.DEFAULT, getgroups=mock.DEFAULT) as m:
+                m["geteuid"].return_value=981; m["getresuid"].return_value=bad_uids; m["getresgid"].return_value=valid
+                m["getgrouplist"].return_value=[981,1001]; m["getgroups"].return_value=[1001]
+                with mock.patch.object(disp.pwd,"getpwnam",return_value=fake_pw), self.assertRaises(PermissionError):
+                    disp._drop_privs()
+        for bad_gids in ((0, 981, 981), (981, 981, 0)):
+            with self.subTest(gids=bad_gids), mock.patch.multiple(disp.os, geteuid=mock.DEFAULT, getresuid=mock.DEFAULT, getresgid=mock.DEFAULT, getgrouplist=mock.DEFAULT, getgroups=mock.DEFAULT) as m:
+                m["geteuid"].return_value=981; m["getresuid"].return_value=valid; m["getresgid"].return_value=bad_gids
+                m["getgrouplist"].return_value=[981,1001]; m["getgroups"].return_value=[1001]
+                with mock.patch.object(disp.pwd,"getpwnam",return_value=fake_pw), self.assertRaises(PermissionError):
+                    disp._drop_privs()
+
+    def test_drop_privs_rejects_unexpected_supplementary_groups(self) -> None:
+        fake_pw = SimpleNamespace(pw_uid=981, pw_gid=981, pw_dir="/var/lib/so-mcp")
+        for groups in ([1001, 0], [1001, 9999]):
+            with self.subTest(groups=groups), ExitStack() as stack:
+                for target, name, value in (
+                    (disp.pwd,"getpwnam",mock.Mock(return_value=fake_pw)),
+                    (disp.os,"geteuid",mock.Mock(return_value=981)),
+                    (disp.os,"getresuid",mock.Mock(return_value=(981,981,981))),
+                    (disp.os,"getresgid",mock.Mock(return_value=(981,981,981))),
+                    (disp.os,"getgrouplist",mock.Mock(return_value=[981,1001])),
+                    (disp.os,"getgroups",mock.Mock(return_value=groups)),
+                ):
+                    stack.enter_context(mock.patch.object(target,name,value))
+                with self.assertRaises(PermissionError):
+                    disp._drop_privs()
+
+    def test_drop_privs_allows_target_user_identity(self) -> None:
+        fake_pw=SimpleNamespace(pw_uid=981,pw_gid=981,pw_dir="/var/lib/so-mcp")
         with (
-            mock.patch.object(disp.pwd, "getpwnam", return_value=fake_pw),
-            mock.patch.object(disp.os, "geteuid", return_value=981),
-            mock.patch.object(disp.os, "getegid", return_value=981),
-            mock.patch.dict(disp.os.environ, {}, clear=False),
+            mock.patch.object(disp.pwd,"getpwnam",return_value=fake_pw),
+            mock.patch.object(disp.os,"geteuid",return_value=981),
+            mock.patch.object(disp.os,"getresuid",return_value=(981,981,981)),
+            mock.patch.object(disp.os,"getresgid",return_value=(981,981,981)),
+            mock.patch.object(disp.os,"getgrouplist",return_value=[981,1001]),
+            mock.patch.object(disp.os,"getgroups",return_value=[1001]),
+            mock.patch.dict(disp.os.environ,{},clear=False),
         ):
             disp._drop_privs()
-            self.assertEqual(disp.os.environ["USER"], disp.TARGET_USER)
-            self.assertEqual(disp.os.environ["HOME"], "/var/lib/so-mcp")
+            self.assertEqual(disp.os.environ["USER"],disp.TARGET_USER)
+            self.assertEqual(disp.os.environ["HOME"],"/var/lib/so-mcp")
 
     def test_drop_privs_drops_root_to_target_user(self) -> None:
-        fake_pw = SimpleNamespace(pw_uid=981, pw_gid=981, pw_dir="/var/lib/so-mcp")
-        state = {"euid": 0, "egid": 0}
-        def fake_setgid(gid: int) -> None:
-            state["egid"] = gid
-        def fake_setuid(uid: int) -> None:
-            state["euid"] = uid
+        fake_pw=SimpleNamespace(pw_uid=981,pw_gid=981,pw_dir="/var/lib/so-mcp")
+        state={"uids":(0,0,0),"gids":(0,0,0),"groups":[1001]}
+        def fake_setgid(gid): state["gids"]=(gid,gid,gid)
+        def fake_setuid(uid): state["uids"]=(uid,uid,uid)
         with (
-            mock.patch.object(disp.pwd, "getpwnam", return_value=fake_pw),
-            mock.patch.object(disp.os, "geteuid", side_effect=lambda: state["euid"]),
-            mock.patch.object(disp.os, "getegid", side_effect=lambda: state["egid"]),
-            mock.patch.object(disp.os, "initgroups") as m_init,
-            mock.patch.object(disp.os, "setgid", side_effect=fake_setgid),
-            mock.patch.object(disp.os, "setuid", side_effect=fake_setuid),
-            mock.patch.dict(disp.os.environ, {}, clear=False),
+            mock.patch.object(disp.pwd,"getpwnam",return_value=fake_pw),
+            mock.patch.object(disp.os,"geteuid",side_effect=lambda:state["uids"][1]),
+            mock.patch.object(disp.os,"getresuid",side_effect=lambda:state["uids"]),
+            mock.patch.object(disp.os,"getresgid",side_effect=lambda:state["gids"]),
+            mock.patch.object(disp.os,"getgrouplist",return_value=[981,1001]),
+            mock.patch.object(disp.os,"getgroups",side_effect=lambda:state["groups"]),
+            mock.patch.object(disp.os,"initgroups") as init,
+            mock.patch.object(disp.os,"setgid",side_effect=fake_setgid),
+            mock.patch.object(disp.os,"setuid",side_effect=fake_setuid),
+            mock.patch.dict(disp.os.environ,{},clear=False),
         ):
             disp._drop_privs()
-            m_init.assert_called_once_with(disp.TARGET_USER, 981)
-            self.assertEqual(state, {"euid": 981, "egid": 981})
+            init.assert_called_once_with(disp.TARGET_USER,981)
+            self.assertEqual(state["uids"],(981,981,981))
+            self.assertEqual(state["gids"],(981,981,981))
 
 
 if __name__ == "__main__":
