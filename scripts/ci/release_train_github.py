@@ -123,7 +123,7 @@ class GitHubCLI:
         for idx, (k, v) in enumerate(cfg_items):
             env[f"GIT_CONFIG_KEY_{idx}"] = k
             env[f"GIT_CONFIG_VALUE_{idx}"] = v
-        if subargs and subargs[0] in ("fetch", "ls-remote"):
+        if subargs and subargs[0] in ("fetch", "ls-remote", "push"):
             return self._run_with_transient_retry(["git", *subargs], cwd=cwd, env=env, timeout=timeout)
         if subargs and subargs[0] == "clone":
             return run_git_clone_with_retry(

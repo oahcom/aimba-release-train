@@ -435,7 +435,7 @@ class TestGitHubCLITransientRetry(unittest.TestCase):
         self.assertEqual(json.loads(label_call.kwargs["input_text"]), {"labels": ["release-ejected"]})
         self.assertIn("checks failed", json.loads(comment_call.kwargs["input_text"])["body"])
 
-    def test_git_remote_retries_fetch_but_never_push(self) -> None:
+    def test_git_remote_retries_fetch_and_transient_push_but_never_deterministic_push_errors(self) -> None:
         gh = GitHubCLI("oahcom/AiMemoryBrainArchitecture")
         with mock.patch.object(gh, "_run", side_effect=[RuntimeError("GnuTLS recv error"), ""]) as run_mock, \
              mock.patch("scripts.ci.release_train.time.sleep") as sleep_mock:
@@ -443,11 +443,17 @@ class TestGitHubCLITransientRetry(unittest.TestCase):
         self.assertEqual(run_mock.call_count, 2)
         self.assertEqual(sleep_mock.call_count, 1)
 
-        with mock.patch.object(gh, "_run", side_effect=RuntimeError("connection reset by peer")) as push_mock, \
+        with mock.patch.object(gh, "_run", side_effect=[RuntimeError("GnuTLS recv error (-110): The TLS connection was non-properly terminated."), ""]) as push_ok_mock, \
              mock.patch("scripts.ci.release_train.time.sleep") as sleep_mock:
-            with self.assertRaisesRegex(RuntimeError, "connection reset"):
+            gh._git_remote(["push", "--force", "origin", "release-staging/2026-12-08:refs/heads/release-staging/2026-12-08"])
+        self.assertEqual(push_ok_mock.call_count, 2)
+        self.assertEqual(sleep_mock.call_count, 1)
+
+        with mock.patch.object(gh, "_run", side_effect=RuntimeError("! [rejected] main -> main (non-fast-forward)")) as push_rej_mock, \
+             mock.patch("scripts.ci.release_train.time.sleep") as sleep_mock:
+            with self.assertRaisesRegex(RuntimeError, "non-fast-forward"):
                 gh._git_remote(["push", "origin", "abc:refs/heads/main"])
-        self.assertEqual(push_mock.call_count, 1)
+        self.assertEqual(push_rej_mock.call_count, 1)
         sleep_mock.assert_not_called()
 
     def test_git_remote_clone_cleans_partial_dir_and_retries(self) -> None:
