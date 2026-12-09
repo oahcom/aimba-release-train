@@ -378,15 +378,18 @@ def audit_and_replay_integration_branch(
         ).splitlines()
         patch_ids: Dict[str, str] = {}
 
-        def _stable_patch_id(sha: str) -> str:
+        def _verbatim_patch_id(sha: str) -> str:
             if sha not in patch_ids:
-                patch = gh._run(["git", "show", "--first-parent", "--format=", sha], cwd=tmpdir)
+                patch = gh._run([
+                    "git", "show", "--first-parent", "--format=", "--unified=0",
+                    "--no-color", "--binary", sha,
+                ], cwd=tmpdir)
                 result = subprocess.run(
-                    ["git", "patch-id", "--stable"], cwd=tmpdir, input=patch,
+                    ["git", "patch-id", "--verbatim"], cwd=tmpdir, input=patch,
                     capture_output=True, text=True, timeout=60,
                 )
                 if result.returncode:
-                    raise RuntimeError(f"Could not compute stable patch-id for {sha}: {result.stderr.strip()}")
+                    raise RuntimeError(f"Could not compute verbatim patch-id for {sha}: {result.stderr.strip()}")
                 patch_ids[sha] = result.stdout.split()[0] if result.stdout.split() else ""
             return patch_ids[sha]
 
@@ -395,8 +398,8 @@ def audit_and_replay_integration_branch(
             for original_sha in re.findall(
                 r"(?m)^\(cherry picked from commit ([0-9a-f]{40})\)$", message,
             ):
-                replayed_patch = _stable_patch_id(replayed_sha)
-                if replayed_patch and replayed_patch == _stable_patch_id(original_sha):
+                replayed_patch = _verbatim_patch_id(replayed_sha)
+                if replayed_patch and replayed_patch == _verbatim_patch_id(original_sha):
                     already_replayed_shas.add(original_sha)
     commit_shas = [sha for sha in raw_commit_shas if sha not in already_replayed_shas]
     total_pending = len(commit_shas)

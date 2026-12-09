@@ -411,18 +411,44 @@ class PrefixBatchPromotionIntegrationTest(unittest.TestCase):
         )
         self.assertEqual(self.gh.protections[-1], (self.today, True))
 
-    def test_fake_cherry_pick_trailer_with_different_patch_does_not_skip_commit(self) -> None:
-        original_sha = self.commits[0]
+    def test_fake_trailer_with_python_indentation_change_does_not_skip_commit(self) -> None:
+        self.git.run("checkout", self.today)
+        original_sha = self.git.commit(
+            "indent_sensitive.py", "def f():\n        return 1\n", "feat: add python function (#106)"
+        )
+        self.commits.append(original_sha)
+        self.pr_meta[106] = {
+            "number": 106, "title": "feat: add python function", "state": "MERGED",
+            "mergedAt": "2026-12-08T06:00:00Z", "baseRefName": self.today,
+            "headRefOid": original_sha, "mergeCommit": {"oid": original_sha},
+            "createdAt": "2026-12-08T06:00:00Z", "labels": [], "comments": [],
+            "statusCheckRollup": [],
+        }
+        self.git.run("push", "origin", self.today)
+        self.git.run("checkout", "main")
         hotfix_sha = self.git.commit(
-            "forged-hotfix.txt", "different content\n",
-            f"fix: unrelated main hotfix\n\n(cherry picked from commit {original_sha})",
+            "indent_sensitive.py", "def f():\n            return 1\n",
+            f"fix: forged whitespace-equivalent trailer\n\n(cherry picked from commit {original_sha})",
         )
         self.git.run("push", "origin", "main")
+
+        def patch_id(sha: str, mode: str) -> str:
+            patch = subprocess.run(
+                ["git", "show", "--first-parent", "--format=", "--unified=0", "--no-color", "--binary", sha],
+                cwd=self.work, text=True, capture_output=True, check=True,
+            ).stdout
+            return subprocess.run(
+                ["git", "patch-id", f"--{mode}"], cwd=self.work, input=patch,
+                text=True, capture_output=True, check=True,
+            ).stdout.split()[0]
+
+        self.assertEqual(patch_id(original_sha, "stable"), patch_id(hotfix_sha, "stable"))
+        self.assertNotEqual(patch_id(original_sha, "verbatim"), patch_id(hotfix_sha, "verbatim"))
 
         target, prs, state = self._run_audit_batch(hotfix_sha, max_commits=2)
         self.assertEqual([pr.number for pr in prs], [101, 102])
         self.assertTrue(state["partial_batch"])
-        self.assertEqual(state["total_pending_commits"], 5)
+        self.assertEqual(state["total_pending_commits"], 6)
         self.assertEqual(state["selected_commits"], 2)
         self.assertNotEqual(target, original_sha)
 
