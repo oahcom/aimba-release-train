@@ -200,7 +200,7 @@ class ReleaseOwnerGateSyncTests(unittest.TestCase):
                     fx["today_branch"], fx["staging_branch"], [fx["pr100"]], [fx["pr101"]], ("ci",),
                     timeout_per_pr=60, chatgpt_eval_cmd="echo ok", approval_issue=None,
                     session_db=fx["session_db"],
-                    push_staging_fn=lambda: gh._git_remote(["push", "--force", "origin", f"{fx['staging_branch']}:refs/heads/{fx['staging_branch']}"], cwd=str(work)),
+                    push_staging_fn=lambda exp=None: gate.push_staging_with_lease(gh, str(work), fx["staging_branch"], exp),
                     wait_for_checks_fn=lambda *a, **k: (True, []),
                     ejected=[], verify_owner_session_fn=lambda *a, **k: (True, "OK"),
                 )
@@ -252,7 +252,7 @@ class ReleaseOwnerGateSyncTests(unittest.TestCase):
                     fx["today_branch"], fx["staging_branch"], [fx["pr100"]], [fx["pr101"], fx["pr102"]], ("ci",),
                     timeout_per_pr=60, chatgpt_eval_cmd="echo ok", approval_issue=None,
                     session_db=fx["session_db"],
-                    push_staging_fn=lambda: gh._git_remote(["push", "--force", "origin", f"{fx['staging_branch']}:refs/heads/{fx['staging_branch']}"], cwd=str(work)),
+                    push_staging_fn=lambda exp=None: gate.push_staging_with_lease(gh, str(work), fx["staging_branch"], exp),
                     wait_for_checks_fn=lambda _fn, sha, **_kw: (ci_calls.append(sha) or True, []),
                     ejected=ejected, verify_owner_session_fn=lambda *a, **k: (True, "OK"),
                 )
@@ -507,7 +507,7 @@ class ReleaseOwnerGateSyncTests(unittest.TestCase):
                     fx["today_branch"], fx["staging_branch"], [fx["pr100"]], [fx["pr101"], fx["pr102"]], ("ci",),
                     timeout_per_pr=60, chatgpt_eval_cmd="echo ok", approval_issue=None,
                     session_db=fx["session_db"],
-                    push_staging_fn=lambda: gh._git_remote(["push", "--force", "origin", f"{fx['staging_branch']}:refs/heads/{fx['staging_branch']}"], cwd=str(work)),
+                    push_staging_fn=lambda exp=None: gate.push_staging_with_lease(gh, str(work), fx["staging_branch"], exp),
                     wait_for_checks_fn=lambda *a, **k: (False, ["ci failed"]),
                     ejected=[], verify_owner_session_fn=lambda *a, **k: (True, "OK"),
                 )
@@ -523,6 +523,55 @@ class ReleaseOwnerGateSyncTests(unittest.TestCase):
                 ),
                 fx["integration_base_sha"],
             )
+
+    def test_category6g_concurrent_remote_update_rejected_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fx = _setup_fixture_repo(Path(td))
+            work: Path = fx["work"]
+            _git(work, "merge", "--no-ff", "-m", "merge 101", "pr-101")
+            r1_sha = _git(work, "rev-parse", "HEAD")
+            _git(work, "push", "--force", "origin", f"{fx['staging_branch']}:refs/heads/{fx['staging_branch']}")
+
+            # Concurrent writer updates remote staging branch from a separate clone
+            other = Path(td) / "other"
+            _git(Path(td), "clone", str(fx["bare"]), str(other))
+            _git(other, "config", "user.name", "concurrent-writer")
+            _git(other, "config", "user.email", "other@aimba.local")
+            _git(other, "checkout", "-b", fx["staging_branch"], f"origin/{fx['staging_branch']}")
+            (other / "concurrent.txt").write_text("concurrent update\n", encoding="utf-8")
+            _git(other, "add", "concurrent.txt")
+            _git(other, "commit", "-m", "concurrent staging write")
+            concurrent_sha = _git(other, "rev-parse", "HEAD")
+            _git(other, "push", "origin", f"{fx['staging_branch']}:refs/heads/{fx['staging_branch']}")
+
+            gh = _FakeGH(fx["bare"])
+            sid = "77777777-7777-4777-8777-777777777777"
+
+            def fake_dispatch(_argv: Any, _prompt: str, **_kw: Any) -> Tuple[str, str]:
+                return _approval_text("B", r1_sha, sid, "REJECT", "101"), sid
+
+            with mock.patch.object(gate.ra, "dispatch_chatgpt_owner_eval_with_session", side_effect=fake_dispatch):
+                with self.assertRaises(RuntimeError) as ctx:
+                    gate.run_owner_approval_gate(
+                        gh, "oahcom/test", str(work), fx["main_sha"], fx["integration_base_sha"], r1_sha,
+                        fx["today_branch"], fx["staging_branch"], [fx["pr100"]], [fx["pr101"]], ("ci",),
+                        timeout_per_pr=60, chatgpt_eval_cmd="echo ok", approval_issue=None,
+                        session_db=fx["session_db"],
+                        push_staging_fn=lambda exp=None: gate.push_staging_with_lease(gh, str(work), fx["staging_branch"], exp),
+                        wait_for_checks_fn=lambda *a, **k: (True, []),
+                        ejected=[], verify_owner_session_fn=lambda *a, **k: (True, "OK"),
+                    )
+            self.assertIn("failed", str(ctx.exception).lower())
+            # Concurrent writer's commit MUST survive untouched on origin
+            remote_after = gate._parse_ls_remote_branch_sha(
+                _git(work, "ls-remote", "origin", f"refs/heads/{fx['staging_branch']}"),
+                fx["staging_branch"],
+            )
+            self.assertEqual(remote_after, concurrent_sha)
+
+            # Invalid lease SHA also fails closed
+            with self.assertRaises(RuntimeError):
+                gate.push_staging_with_lease(gh, str(work), fx["staging_branch"], "not-a-sha")
 
 
 if __name__ == "__main__":
