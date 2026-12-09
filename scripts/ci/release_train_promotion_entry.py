@@ -7,6 +7,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
+from release_train_owner_rejection import notify_rejected_integrated_prs
 from release_train_promotion_split import PromotionCandidate, PromotionSplitResult, promote_decoupled_batch
 
 
@@ -256,6 +257,7 @@ def run_decoupled_promotion_with_owner_gate(
         integrated_commit_shas=integrated_commit_shas,
     )
     accepted = list(split_result.accepted_prs)
+    rejected_integrated_prs: List[int] = []
     for item in split_result.ejected:
         reason = f"{item.stage}: {item.reason}"
         if item.pr_number in surviving_nums:
@@ -267,7 +269,16 @@ def run_decoupled_promotion_with_owner_gate(
                     f"{type(eject_exc).__name__}: {eject_exc}",
                     file=sys.stderr,
                 )
+        elif item.stage == "owner_reject" and item.pr_number in integrated_nums:
+            rejected_integrated_prs.append(item.pr_number)
         ejected.append({"number": item.pr_number, "reason": reason})
+    if rejected_integrated_prs:
+        notify_rejected_integrated_prs(
+            gh,
+            rejected_integrated_prs,
+            metadata_by_pr=getattr(split_result, "owner_rejection_metadata", {}) or {},
+            today_branch=today_branch,
+        )
     if skipped is not None:
         for pr_num in split_result.skipped_idempotent_prs:
             skipped.append((pr_num, "already_promoted_patch_id"))

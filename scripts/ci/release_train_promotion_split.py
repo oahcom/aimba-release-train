@@ -13,7 +13,7 @@ import inspect
 import re
 import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
@@ -22,6 +22,13 @@ _CI_DIR = str(Path(__file__).resolve().parent)
 if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
+from release_train_owner_rejection import (
+    DEFAULT_MAX_OWNER_REJECT_ROUNDS,
+    ReplayConflictError,
+    extract_owner_rejection_metadata,
+    isolate_and_replay_remaining_prs,
+    validate_rejection_decision,
+)
 from release_train_integration import replay_verified_commits
 from release_train_integration_evidence import _patch_id, verify_rebased_review_evidence
 from release_train_locking import _clear_tx_checkpoint, _load_tx_checkpoint, _write_tx_checkpoint
@@ -71,6 +78,7 @@ class PromotionSplitResult:
     skipped_idempotent_prs: Tuple[int, ...]
     ejected: Tuple[IsolatedFailure, ...]
     diagnostics: Tuple[str, ...]
+    owner_rejection_metadata: Dict[int, Dict[str, str]] = field(default_factory=dict)
 
 
 def _run_git(repo_dir: str, args: Sequence[str], *, timeout: int = 120) -> subprocess.CompletedProcess[str]:
@@ -473,6 +481,7 @@ def promote_decoupled_batch(
     staging_branch: Optional[str] = None,
     partial_batch: bool = False,
     sync_staging_ref: Optional[Callable[[str], Any]] = None,
+    max_owner_reject_rounds: int = DEFAULT_MAX_OWNER_REJECT_ROUNDS,
 ) -> PromotionSplitResult:
     """Orchestrate decoupled promotion with HOL isolation, patch-id idempotency, and Phase 2 sync.
 
@@ -599,24 +608,125 @@ def promote_decoupled_batch(
     accepted_prs = [c.pr_number for c in accepted_candidates]
     if owner_approval_callback is None:
         raise RuntimeError("Fail-Closed: exact-target Owner A-I approval callback is required before Phase 2")
-    if sync_staging_ref is not None:
-        sync_staging_ref(target_sha)
-    approved_sha, approval_decision, approved_prs = _invoke_owner_approval_callback(
-        owner_approval_callback, target_sha, accepted_prs, staging_branch
-    )
-    if approved_sha != target_sha:
-        raise RuntimeError(
-            f"Fail-Closed: Owner approval SHA mismatch (approved={str(approved_sha)[:12]}, target={target_sha[:12]})"
+    max_rounds = max(1, int(max_owner_reject_rounds))
+    owner_rejection_metadata: Dict[int, Dict[str, str]] = {}
+    owner_isolated_any = False
+
+    for review_round in range(1, max_rounds + 1):
+        if sync_staging_ref is not None:
+            sync_staging_ref(target_sha)
+        approved_sha, approval_decision, approved_prs = _invoke_owner_approval_callback(
+            owner_approval_callback, target_sha, accepted_prs, staging_branch
         )
-    if getattr(approval_decision, "approved", None) is not True:
-        return PromotionSplitResult(
-            promoted=False, main_before=main_before, promoted_main=main_before,
-            today_branch=today_branch, release_tag=None, accepted_prs=(), accepted_shas=(),
-            skipped_idempotent_prs=tuple(c.pr_number for c in skipped_idempotent),
-            ejected=tuple(all_ejected), diagnostics=tuple([*diagnostics, "owner_approval_denied"]),
+        if approved_sha != target_sha:
+            raise RuntimeError(
+                f"Fail-Closed: Owner approval SHA mismatch (approved={str(approved_sha)[:12]}, target={target_sha[:12]})"
+            )
+        if getattr(approval_decision, "approved", None) is True:
+            if list(approved_prs) != accepted_prs:
+                raise RuntimeError("Fail-Closed: Owner approval PR set does not exactly match prepared accepted PRs")
+            break
+
+        # Owner did not approve: check whether this is a structured REJECT vs missing/non-rejection failure
+        rejected_owners = getattr(approval_decision, "rejected_owners", ()) or ()
+        raw_rejected_prs = getattr(approval_decision, "rejected_prs", ()) or ()
+        is_explicit_batch_block = bool(getattr(approval_decision, "batch_block", False))
+        if not rejected_owners and not raw_rejected_prs and not is_explicit_batch_block:
+            return PromotionSplitResult(
+                promoted=False, main_before=main_before, promoted_main=main_before,
+                today_branch=today_branch, release_tag=None, accepted_prs=(), accepted_shas=(),
+                skipped_idempotent_prs=tuple(c.pr_number for c in skipped_idempotent),
+                ejected=tuple(all_ejected),
+                diagnostics=tuple([*diagnostics, "owner_approval_denied"]),
+                owner_rejection_metadata=owner_rejection_metadata,
+            )
+
+        actionable_rejected, batch_block = validate_rejection_decision(
+            approval_decision,
+            active_pr_numbers=accepted_prs,
         )
-    if list(approved_prs) != accepted_prs:
-        raise RuntimeError("Fail-Closed: Owner approval PR set does not exactly match prepared accepted PRs")
+        if batch_block:
+            diagnostics.append("owner_batch_block")
+            return PromotionSplitResult(
+                promoted=False, main_before=main_before, promoted_main=main_before,
+                today_branch=today_branch, release_tag=None, accepted_prs=(), accepted_shas=(),
+                skipped_idempotent_prs=tuple(c.pr_number for c in skipped_idempotent),
+                ejected=tuple(all_ejected),
+                diagnostics=tuple([*diagnostics, "owner_approval_denied"]),
+                owner_rejection_metadata=owner_rejection_metadata,
+            )
+
+        round_meta = extract_owner_rejection_metadata(approval_decision)
+        reason_text = str(getattr(approval_decision, "reason", "") or "Rejected by Owner release approval gate")
+        for pr_num in actionable_rejected:
+            if pr_num in round_meta:
+                owner_rejection_metadata[pr_num] = round_meta[pr_num]
+            else:
+                owner_rejection_metadata.setdefault(
+                    pr_num,
+                    {
+                        "owner_id": ",".join(str(o) for o in rejected_owners) or "UNKNOWN",
+                        "session_id": "unknown",
+                        "summary": reason_text,
+                        "release_sha": target_sha,
+                    },
+                )
+            cand_obj = next((c for c in accepted_candidates if c.pr_number == pr_num), None)
+            all_ejected.append(
+                IsolatedFailure(
+                    pr_number=pr_num,
+                    sha=cand_obj.sha if cand_obj is not None else target_sha,
+                    stage="owner_reject",
+                    reason=owner_rejection_metadata[pr_num].get("summary") or reason_text,
+                )
+            )
+        owner_isolated_any = True
+        diagnostics.append(
+            f"owner_reject_round_{review_round}=" + ",".join(f"#{n}" for n in actionable_rejected)
+        )
+
+        if review_round >= max_rounds:
+            raise RuntimeError(
+                f"Fail-Closed: exceeded max_owner_reject_rounds ({max_rounds}) during Owner PR-level REJECT isolation"
+            )
+
+        target_sha, accepted_candidates = isolate_and_replay_remaining_prs(
+            accepted_candidates,
+            rejected_prs=actionable_rejected,
+            base_sha=main_before,
+            staging_branch=staging_branch,
+            repo_dir=repo_dir,
+            resolve_candidate_commits=_resolve_candidate_commit_shas,
+            exclude_refs=exclude_refs,
+            promoted_patch_ids=promoted_patch_ids,
+        )
+        accepted_prs = [c.pr_number for c in accepted_candidates]
+        if not accepted_candidates or target_sha == main_before:
+            return PromotionSplitResult(
+                promoted=False, main_before=main_before, promoted_main=main_before,
+                today_branch=today_branch, release_tag=None, accepted_prs=(), accepted_shas=(),
+                skipped_idempotent_prs=tuple(c.pr_number for c in skipped_idempotent),
+                ejected=tuple(all_ejected),
+                diagnostics=tuple([*diagnostics, "owner_reject_all_isolated"]),
+                owner_rejection_metadata=owner_rejection_metadata,
+            )
+
+        # Verify Required CI on the newly isolated replay target before Owner re-review
+        ci_ok, ci_reasons = verify_candidate_ci(target_sha, accepted_candidates)
+        if not ci_ok:
+            raise RuntimeError(
+                "Fail-Closed: isolated replay target failed Required CI before Owner re-review: "
+                + ("; ".join(ci_reasons) or "unknown CI failure")
+            )
+
+        # Mid-loop TOCTOU Baseline Drift Guard before next Owner review round
+        gh._git_remote(["fetch", "origin", "main"], cwd=repo_dir)
+        mid_main = _require_hex40(gh._run(["git", "rev-parse", "FETCH_HEAD"], cwd=repo_dir), "live origin/main")
+        if mid_main != main_before:
+            raise BaselineDriftError(
+                f"Baseline drift during Owner REJECT isolation: origin/main moved ({main_before[:12]} -> {mid_main[:12]}); "
+                "aborted Fail-Closed without modifying official branches"
+            )
 
     # Second TOCTOU Baseline Drift Guard after Owner A-I approval window, before checkpoint/Phase 2
     gh._git_remote(["fetch", "origin", "main"], cwd=repo_dir)
@@ -651,7 +761,7 @@ def promote_decoupled_batch(
         "accepted": accepted_prs,
         "release_notes": release_notes,
         "completed_stages": [],
-        "partial_batch": bool(partial_batch) or isolated_integrated,
+        "partial_batch": bool(partial_batch) or isolated_integrated or owner_isolated_any,
     }
     write_tx_checkpoint(lock_path, phase2_tx)
     if on_promotion_started is not None:
@@ -680,4 +790,5 @@ def promote_decoupled_batch(
         skipped_idempotent_prs=tuple(c.pr_number for c in skipped_idempotent),
         ejected=tuple(all_ejected),
         diagnostics=tuple(diagnostics),
+        owner_rejection_metadata=owner_rejection_metadata,
     )

@@ -1,0 +1,502 @@
+"""Real-Git regression tests for Issue #34: PR-level Owner REJECT isolation and safe replay."""
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Sequence, Tuple
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+_CI_DIR = Path(__file__).resolve().parent
+if str(_CI_DIR) not in sys.path:
+    sys.path.insert(0, str(_CI_DIR))
+
+import release_approval as ra
+from release_train_owner_rejection import (
+    ReplayConflictError,
+    format_integrated_pr_rejection_comment,
+    notify_rejected_integrated_prs,
+    parse_rejection_scope,
+)
+from release_train_promotion_entry import run_decoupled_promotion_with_owner_gate
+from release_train_promotion_split import PromotionCandidate, promote_decoupled_batch
+from release_train_selection import CandidatePR
+
+
+def _git(cwd: Path, *args: str) -> str:
+    proc = subprocess.run(
+        ["git", *args],
+        cwd=str(cwd),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return proc.stdout.strip()
+
+
+class _LocalRemoteGH:
+    """Minimal real-Git client backed by a local bare origin repository."""
+
+    def __init__(self, *, fail_comment_prs: Sequence[int] = ()) -> None:
+        self.comments: List[Tuple[int, str]] = []
+        self.ejected_calls: List[Tuple[int, str]] = []
+        self.fail_comment_prs = set(fail_comment_prs)
+
+    def _run(self, args: Sequence[str], *, cwd: str | None = None, timeout: int = 120) -> str:
+        proc = subprocess.run(
+            list(args),
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=True,
+        )
+        return proc.stdout
+
+    def _git_remote(self, git_args: Sequence[str], *, cwd: str | None = None, timeout: int = 120) -> str:
+        return self._run(["git", *git_args], cwd=cwd, timeout=timeout)
+
+    def comment_pr(self, pr_number: int, body: str) -> None:
+        if pr_number in self.fail_comment_prs:
+            raise RuntimeError(f"transient 502 commenting on PR #{pr_number}")
+        self.comments.append((pr_number, body))
+
+    def eject_pr(self, pr_number: int, reason: str) -> None:
+        self.ejected_calls.append((pr_number, reason))
+
+    def get_check_runs(self, _sha: str) -> List[Dict[str, Any]]:
+        return []
+
+
+def _init_real_git_fixture(root: Path, today_branch: str) -> Tuple[Path, Path, str]:
+    bare = root / "origin.git"
+    work = root / "work"
+    _git(root, "init", "--bare", str(bare))
+    _git(root, "clone", str(bare), str(work))
+    _git(work, "config", "user.name", "Release Train Test")
+    _git(work, "config", "user.email", "rt-test@example.com")
+    _git(work, "checkout", "-B", "main")
+    (work / "base.txt").write_text("base\n", encoding="utf-8")
+    _git(work, "add", "base.txt")
+    _git(work, "commit", "-m", "chore: initial base")
+    main_sha = _git(work, "rev-parse", "HEAD")
+    _git(work, "push", "-u", "origin", "main")
+    _git(work, "checkout", "-B", today_branch, main_sha)
+    _git(work, "push", "-u", "origin", today_branch)
+    return bare, work, main_sha
+
+
+def _make_integrated_pr(
+    work: Path,
+    *,
+    today_branch: str,
+    pr_number: int,
+    filename: str,
+    content: str,
+    append: bool = False,
+) -> Tuple[str, PromotionCandidate, CandidatePR]:
+    _git(work, "checkout", today_branch)
+    target = work / filename
+    if append and target.exists():
+        target.write_text(target.read_text(encoding="utf-8") + content, encoding="utf-8")
+    else:
+        target.write_text(content, encoding="utf-8")
+    _git(work, "add", filename)
+    _git(work, "commit", "-m", f"feat: integrated PR #{pr_number}")
+    commit_sha = _git(work, "rev-parse", "HEAD")
+    _git(work, "push", "origin", today_branch)
+    _git(work, "push", "origin", f"{commit_sha}:refs/pull/{pr_number}/head")
+    comment_body = (
+        '<!-- aimba-review-evidence: '
+        + json.dumps({"head_sha": commit_sha, "worker_session": f"worker-{pr_number}"})
+        + " -->"
+    )
+    promo_cand = PromotionCandidate(
+        sha=commit_sha,
+        pr_number=pr_number,
+        head_sha=commit_sha,
+        comments=(comment_body,),
+        subject=f"feat: integrated PR #{pr_number}",
+        is_open_pr=False,
+    )
+    sel_cand = CandidatePR(
+        number=pr_number,
+        title=f"feat: integrated PR #{pr_number}",
+        head_sha=commit_sha,
+        created_at="2026-12-09T00:00:00Z",
+        is_draft=False,
+        labels=[],
+        comments=[comment_body],
+    )
+    return commit_sha, promo_cand, sel_cand
+
+
+class OwnerRejectionIsolationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.today_branch = "release/2026-12-09"
+        self.now = datetime(2026, 12, 9, 12, 0, tzinfo=timezone.utc)
+        self.lock_path = self.root / "rt.lock"
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_1_five_integrated_prs_reject_one_replays_reapproves_and_preserves_today_branch(self) -> None:
+        bare, work, main_sha = _init_real_git_fixture(self.root, self.today_branch)
+        sel_prs: List[CandidatePR] = []
+        sha_map: Dict[int, str] = {}
+        for pr_num in (101, 102, 103, 104, 105):
+            sha, _, sel = _make_integrated_pr(
+                work,
+                today_branch=self.today_branch,
+                pr_number=pr_num,
+                filename=f"mod_{pr_num}.txt",
+                content=f"feature from PR #{pr_num}\n",
+            )
+            sel_prs.append(sel)
+            sha_map[pr_num] = sha
+
+        today_sha_before = _git(bare, "rev-parse", f"refs/heads/{self.today_branch}")
+        gh = _LocalRemoteGH()
+        phase2_tx_seen: Dict[str, Any] = {}
+        owner_rounds: List[Tuple[str, List[int]]] = []
+
+        def fake_owner_gate(
+            _gh: Any, _repo: str, _repo_dir: str, _main: str, _ibase: str,
+            target_sha: str, _today: str, _staging: str,
+            exact_integrated: List[CandidatePR], exact_surviving: List[CandidatePR],
+            _req: Sequence[str], **_kwargs: Any,
+        ) -> Tuple[Any, ...]:
+            reviewed_nums = [p.number for p in [*exact_integrated, *exact_surviving]]
+            owner_rounds.append((target_sha, reviewed_nums))
+            if len(owner_rounds) == 1:
+                rej_ap = ra.OwnerApproval(
+                    owner="C",
+                    release_sha=target_sha,
+                    session_id="sess-owner-c-round1",
+                    verdict="REJECT",
+                    rejected_prs=(103,),
+                    summary="PR #103 introduces unsafe fallback in mod_103.txt",
+                )
+                decision = ra.ApprovalGateDecision(
+                    approved=False,
+                    reason="Release rejected by owner(s): C",
+                    rejected_owners=("C",),
+                    rejected_prs=(103,),
+                    approvals=(rej_ap,),
+                )
+                return target_sha, reviewed_nums, decision, [], ["C"], "A"
+            ok_ap = ra.OwnerApproval(
+                owner="A",
+                release_sha=target_sha,
+                session_id="sess-owner-a-round2",
+                verdict="APPROVE",
+                rejected_prs=(),
+                summary="Verified isolated 4-PR replay without PR #103",
+            )
+            decision = ra.ApprovalGateDecision(
+                approved=True,
+                reason="All required owners approved (C, A)",
+                approvals=(ok_ap,),
+            )
+            return target_sha, reviewed_nums, decision, [], ["C"], "A"
+
+        def fake_phase2(_gh: Any, _repo_dir: str, tx: Dict[str, Any], *_args: Any, **_kwargs: Any) -> str:
+            phase2_tx_seen.update(tx)
+            _git(work, "push", "origin", f"{tx['target_sha']}:refs/heads/main")
+            return f"{tx['tag_base']}-1"
+
+        ejected_log: List[Dict[str, Any]] = []
+        final_sha, accepted, decision, _diags, _owners, _chief, tag, promoted = run_decoupled_promotion_with_owner_gate(
+            gh,
+            repo="oahcom/aimba-release-train",
+            repo_dir=str(work),
+            lock_path=self.lock_path,
+            today_branch=self.today_branch,
+            staging_branch="release-staging/base",
+            tag_base="v2026.12.09",
+            main_sha=main_sha,
+            last_good_sha=today_sha_before,
+            integrated_prs=sel_prs,
+            surviving_prs=[],
+            active_required=("pytest",),
+            timeout_per_pr=60,
+            batch_size=5,
+            target_now=self.now,
+            chatgpt_eval_cmd=None,
+            approval_issue=None,
+            session_db=None,
+            ejected=ejected_log,
+            push_staging_fn=lambda: None,
+            wait_for_checks_fn=lambda *_a, **_kw: (True, []),
+            verify_review_evidence_fn=lambda *_a, **_kw: (True, "OK"),
+            session_verifier=None,
+            verify_owner_session_fn=lambda *_a, **_kw: (True, "OK"),
+            run_owner_approval_gate_fn=fake_owner_gate,
+            on_promotion_started=lambda: None,
+            write_tx_checkpoint_fn=lambda *_a, **_kw: None,
+            clear_tx_checkpoint_fn=lambda *_a, **_kw: None,
+            run_phase2_promotion_fn=fake_phase2,
+            integrated_commit_shas=sha_map,
+        )
+
+        self.assertTrue(promoted)
+        self.assertEqual(tag, "v2026.12.09-1")
+        self.assertEqual(accepted, [101, 102, 104, 105])
+        self.assertTrue(decision.approved)
+        self.assertEqual(len(owner_rounds), 2)
+        self.assertEqual(owner_rounds[0][1], [101, 102, 103, 104, 105])
+        self.assertEqual(owner_rounds[1][1], [101, 102, 104, 105])
+        self.assertNotEqual(owner_rounds[0][0], owner_rounds[1][0])
+        self.assertTrue(phase2_tx_seen.get("partial_batch"))
+
+        # Verify promoted main tree has PR 101,102,104,105 and does NOT have PR 103
+        promoted_files = set(_git(bare, "ls-tree", "--name-only", final_sha).splitlines())
+        self.assertEqual(promoted_files, {"base.txt", "mod_101.txt", "mod_102.txt", "mod_104.txt", "mod_105.txt"})
+
+        # Verify remote today_branch was NEVER rewritten
+        today_sha_after = _git(bare, "rev-parse", f"refs/heads/{self.today_branch}")
+        self.assertEqual(today_sha_after, today_sha_before)
+
+        # Verify traceable comment posted on rejected integrated PR #103
+        self.assertEqual(len(gh.comments), 1)
+        c_pr, c_body = gh.comments[0]
+        self.assertEqual(c_pr, 103)
+        self.assertIn("`C`", c_body)
+        self.assertIn("`sess-owner-c-round1`", c_body)
+        self.assertIn("PR #103 introduces unsafe fallback in mod_103.txt", c_body)
+        self.assertIn(self.today_branch, c_body)
+
+    def test_2_cascade_replay_conflict_chain_fails_closed_without_mutating_branches(self) -> None:
+        bare, work, main_sha = _init_real_git_fixture(self.root, self.today_branch)
+        # PR #201 touches shared.txt line 1; PR #202 modifies shared.txt; PR #203 modifies the same line building on #202
+        _, c201, _ = _make_integrated_pr(
+            work, today_branch=self.today_branch, pr_number=201,
+            filename="independent.txt", content="ok\n",
+        )
+        _, c202, _ = _make_integrated_pr(
+            work, today_branch=self.today_branch, pr_number=202,
+            filename="shared.txt", content="line1-from-202\n",
+        )
+        _, c203, _ = _make_integrated_pr(
+            work, today_branch=self.today_branch, pr_number=203,
+            filename="shared.txt", content="line1-from-202-extended-by-203\n",
+        )
+
+        today_sha_before = _git(bare, "rev-parse", f"refs/heads/{self.today_branch}")
+        gh = _LocalRemoteGH()
+
+        def reject_202(target_sha: str, prepared_prs: Sequence[int], _staging: str) -> Tuple[str, Any, Sequence[int]]:
+            decision = ra.ApprovalGateDecision(
+                approved=False,
+                reason="Release rejected by owner(s): B",
+                rejected_owners=("B",),
+                rejected_prs=(202,),
+                approvals=(
+                    ra.OwnerApproval(
+                        owner="B",
+                        release_sha=target_sha,
+                        session_id="sess-b-conflict",
+                        verdict="REJECT",
+                        rejected_prs=(202,),
+                        summary="PR #202 has a bug in shared.txt",
+                    ),
+                ),
+            )
+            return target_sha, decision, prepared_prs
+
+        with self.assertRaises(ReplayConflictError) as ctx:
+            promote_decoupled_batch(
+                gh,
+                repo="oahcom/aimba-release-train",
+                repo_dir=str(work),
+                today_branch=self.today_branch,
+                tag_base="v2026.12.09",
+                candidates=[c201, c202, c203],
+                lock_path=self.lock_path,
+                required_checks=("pytest",),
+                review_verifier=lambda *_a, **_kw: (True, "OK"),
+                verify_candidate_ci=lambda *_a, **_kw: (True, []),
+                expected_main_sha=main_sha,
+                now=self.now,
+                write_tx_checkpoint=lambda *_a, **_kw: None,
+                clear_tx_checkpoint=lambda *_a, **_kw: None,
+                owner_approval_callback=reject_202,
+            )
+
+        self.assertEqual(ctx.exception.rejected_prs, (202,))
+        self.assertTrue(any(item["pr_number"] == 203 for item in ctx.exception.conflict_chain))
+        self.assertIn("PR #203", str(ctx.exception))
+        # Neither main nor today_branch was mutated
+        self.assertEqual(_git(bare, "rev-parse", "refs/heads/main"), main_sha)
+        self.assertEqual(_git(bare, "rev-parse", f"refs/heads/{self.today_branch}"), today_sha_before)
+
+    def test_3_missing_rejected_prs_without_batch_block_fails_closed(self) -> None:
+        # 3a. Parser-level Fail-Closed
+        parsed_prs, is_bb, reason = parse_rejection_scope("none", verdict="REJECT", expected_owner="D")
+        self.assertIsNone(parsed_prs)
+        self.assertFalse(is_bb)
+        self.assertIn("batch_block", reason)
+
+        # 3b. Explicit batch_block parses cleanly
+        parsed_bb, is_bb_ok, reason_bb = parse_rejection_scope("batch_block", verdict="REJECT", expected_owner="D")
+        self.assertEqual(parsed_bb, ())
+        self.assertTrue(is_bb_ok)
+        self.assertEqual(reason_bb, "OK")
+
+        # 3c. Gate-level Fail-Closed when REJECT decision has empty rejected_prs and batch_block=False
+        bare, work, main_sha = _init_real_git_fixture(self.root, self.today_branch)
+        _, c301, _ = _make_integrated_pr(
+            work, today_branch=self.today_branch, pr_number=301,
+            filename="f301.txt", content="ok\n",
+        )
+        gh = _LocalRemoteGH()
+
+        def empty_reject(target_sha: str, prepared_prs: Sequence[int], _staging: str) -> Tuple[str, Any, Sequence[int]]:
+            decision = ra.ApprovalGateDecision(
+                approved=False,
+                reason="Release rejected by owner(s): D",
+                rejected_owners=("D",),
+                rejected_prs=(),
+                batch_block=False,
+            )
+            return target_sha, decision, prepared_prs
+
+        with self.assertRaises(RuntimeError) as ctx:
+            promote_decoupled_batch(
+                gh,
+                repo="oahcom/aimba-release-train",
+                repo_dir=str(work),
+                today_branch=self.today_branch,
+                tag_base="v2026.12.09",
+                candidates=[c301],
+                lock_path=self.lock_path,
+                required_checks=("pytest",),
+                review_verifier=lambda *_a, **_kw: (True, "OK"),
+                verify_candidate_ci=lambda *_a, **_kw: (True, []),
+                expected_main_sha=main_sha,
+                now=self.now,
+                write_tx_checkpoint=lambda *_a, **_kw: None,
+                clear_tx_checkpoint=lambda *_a, **_kw: None,
+                owner_approval_callback=empty_reject,
+            )
+        self.assertIn("non-empty rejected_prs or explicit batch_block", str(ctx.exception))
+        self.assertEqual(_git(bare, "rev-parse", "refs/heads/main"), main_sha)
+
+    def test_4_max_owner_reject_rounds_cap_prevents_infinite_loop(self) -> None:
+        bare, work, main_sha = _init_real_git_fixture(self.root, self.today_branch)
+        cands: List[PromotionCandidate] = []
+        for pr_num in (401, 402, 403, 404):
+            _, cand, _ = _make_integrated_pr(
+                work, today_branch=self.today_branch, pr_number=pr_num,
+                filename=f"f{pr_num}.txt", content=f"content {pr_num}\n",
+            )
+            cands.append(cand)
+        gh = _LocalRemoteGH()
+        calls = 0
+
+        def always_reject_first(target_sha: str, prepared_prs: Sequence[int], _staging: str) -> Tuple[str, Any, Sequence[int]]:
+            nonlocal calls
+            calls += 1
+            first_pr = prepared_prs[0]
+            decision = ra.ApprovalGateDecision(
+                approved=False,
+                reason=f"Rejected PR #{first_pr}",
+                rejected_owners=("E",),
+                rejected_prs=(first_pr,),
+            )
+            return target_sha, decision, prepared_prs
+
+        with self.assertRaises(RuntimeError) as ctx:
+            promote_decoupled_batch(
+                gh,
+                repo="oahcom/aimba-release-train",
+                repo_dir=str(work),
+                today_branch=self.today_branch,
+                tag_base="v2026.12.09",
+                candidates=cands,
+                lock_path=self.lock_path,
+                required_checks=("pytest",),
+                review_verifier=lambda *_a, **_kw: (True, "OK"),
+                verify_candidate_ci=lambda *_a, **_kw: (True, []),
+                expected_main_sha=main_sha,
+                now=self.now,
+                write_tx_checkpoint=lambda *_a, **_kw: None,
+                clear_tx_checkpoint=lambda *_a, **_kw: None,
+                owner_approval_callback=always_reject_first,
+                max_owner_reject_rounds=2,
+            )
+        self.assertEqual(calls, 2)
+        self.assertIn("exceeded max_owner_reject_rounds (2)", str(ctx.exception))
+        self.assertEqual(_git(bare, "rev-parse", "refs/heads/main"), main_sha)
+
+    def test_5_explicit_batch_block_and_transient_comment_error_tolerance(self) -> None:
+        bare, work, main_sha = _init_real_git_fixture(self.root, self.today_branch)
+        _, c501, _ = _make_integrated_pr(
+            work, today_branch=self.today_branch, pr_number=501,
+            filename="f501.txt", content="ok\n",
+        )
+        today_sha_before = _git(bare, "rev-parse", f"refs/heads/{self.today_branch}")
+        gh = _LocalRemoteGH(fail_comment_prs=[501])
+
+        def batch_block_reject(target_sha: str, prepared_prs: Sequence[int], _staging: str) -> Tuple[str, Any, Sequence[int]]:
+            decision = ra.ApprovalGateDecision(
+                approved=False,
+                reason="Release rejected by owner(s): A",
+                rejected_owners=("A",),
+                rejected_prs=(),
+                batch_block=True,
+            )
+            return target_sha, decision, prepared_prs
+
+        res = promote_decoupled_batch(
+            gh,
+            repo="oahcom/aimba-release-train",
+            repo_dir=str(work),
+            today_branch=self.today_branch,
+            tag_base="v2026.12.09",
+            candidates=[c501],
+            lock_path=self.lock_path,
+            required_checks=("pytest",),
+            review_verifier=lambda *_a, **_kw: (True, "OK"),
+            verify_candidate_ci=lambda *_a, **_kw: (True, []),
+            expected_main_sha=main_sha,
+            now=self.now,
+            write_tx_checkpoint=lambda *_a, **_kw: None,
+            clear_tx_checkpoint=lambda *_a, **_kw: None,
+            owner_approval_callback=batch_block_reject,
+        )
+        self.assertFalse(res.promoted)
+        self.assertIn("owner_batch_block", res.diagnostics)
+        self.assertEqual(_git(bare, "rev-parse", f"refs/heads/{self.today_branch}"), today_sha_before)
+
+        # Transient API error during integrated PR notification must NOT raise
+        notified, errors = notify_rejected_integrated_prs(
+            gh,
+            [501, 502],
+            metadata_by_pr={
+                501: {"owner_id": "A", "session_id": "s1", "summary": "broken", "release_sha": main_sha},
+                502: {"owner_id": "B", "session_id": "s2", "summary": "bad", "release_sha": main_sha},
+            },
+            today_branch=self.today_branch,
+        )
+        self.assertEqual(notified, [502])
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(errors[0]["pr_number"], 501)
+        comment_preview = format_integrated_pr_rejection_comment(
+            502, owner_id="B", verdict_summary="bad", session_id="s2",
+            today_branch=self.today_branch, release_sha=main_sha,
+        )
+        self.assertIn("PR #502", comment_preview)
+        self.assertIn("`s2`", comment_preview)
+
+
+if __name__ == "__main__":
+    unittest.main()
