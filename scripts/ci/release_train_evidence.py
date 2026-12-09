@@ -352,8 +352,10 @@ def find_verified_owner_session_in_sqlite(
                 "WHERE operation = 'session.send' ORDER BY rowid DESC"
             )
             for raw_sid, status, raw_args, raw_res in cur:
+                if raw_args is None or raw_args == "" or raw_args == b"":
+                    return None
                 try:
-                    args_obj = json.loads(raw_args or "{}")
+                    args_obj = json.loads(raw_args)
                 except (json.JSONDecodeError, TypeError):
                     return None
                 if not isinstance(args_obj, dict):

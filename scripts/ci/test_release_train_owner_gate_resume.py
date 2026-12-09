@@ -338,7 +338,7 @@ class TestFindVerifiedOwnerSessionInSqlite(unittest.TestCase):
         self.assertIsNone(found)
 
     def test_newer_attempt_with_non_dict_arguments_json_blocks_older_approve(self) -> None:
-        for idx, non_dict_args in enumerate(["[]", "123", '"scalar"', "null"], start=1):
+        for idx, non_dict_args in enumerate(["[]", "123", '"scalar"', "null", None, "", b""], start=1):
             with self.subTest(arguments_json=non_dict_args):
                 db_path = self.root / f"non-dict-args-{idx}.sqlite3"
                 old_sid = f"11111111-1111-4111-8111-11111111113{idx}"
