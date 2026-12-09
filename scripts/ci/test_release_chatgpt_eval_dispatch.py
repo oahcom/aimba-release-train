@@ -500,5 +500,165 @@ class TestPaginationAndBaselineDigest(unittest.TestCase):
             self.assertEqual(state["gids"],(981,981,981))
 
 
+class TestIssue46FailClosedHardening(unittest.TestCase):
+    def test_poll_job_continues_on_allowed_non_terminal_states_and_returns_on_succeeded(self) -> None:
+        states = iter([
+            {"status": "queued"},
+            {"status": "pending"},
+            {"status": "running"},
+            {"status": "succeeded", "result": {"conversation_id": "conv-ok"}},
+        ])
+        sleeps: list[float] = []
+        client = SimpleNamespace(get_job=lambda **_kw: next(states))
+        result = disp._poll_job(client, "job-seq-1", timeout_seconds=30, sleep_fn=sleeps.append)
+        self.assertEqual(result["status"], "succeeded")
+        self.assertEqual(sleeps, [2.0, 2.0, 2.0])
+
+    def test_poll_job_fails_closed_immediately_on_unknown_or_other_terminal_states(self) -> None:
+        for bad_status in ("cancelled", "expired", "dead_letter", "", "mystery_terminal"):
+            with self.subTest(status=bad_status):
+                sleeps: list[float] = []
+                client = SimpleNamespace(get_job=lambda **_kw: {"status": bad_status, "job_id": "job-x"})
+                with self.assertRaises(RuntimeError) as ctx:
+                    disp._poll_job(client, "job-x", timeout_seconds=1800, sleep_fn=sleeps.append)
+                self.assertEqual(sleeps, [])
+                self.assertIn("job-x", str(ctx.exception))
+                self.assertIn(repr(bad_status), str(ctx.exception))
+
+    def test_resolve_outcome_unknown_retries_fails_closed_on_invalid_values(self) -> None:
+        self.assertEqual(disp._resolve_outcome_unknown_retries({}), disp.DEFAULT_OUTCOME_UNKNOWN_RETRIES)
+        self.assertEqual(disp._resolve_outcome_unknown_retries({"AIMBA_DISPATCH_OUTCOME_UNKNOWN_RETRIES": "0"}), 0)
+        self.assertEqual(disp._resolve_outcome_unknown_retries({"AIMBA_DISPATCH_OUTCOME_UNKNOWN_RETRIES": "5"}), 5)
+        for bad_val in ("abc", "1.5", "-1", "6", "999"):
+            with self.subTest(value=bad_val):
+                with self.assertRaises(ValueError):
+                    disp._resolve_outcome_unknown_retries({"AIMBA_DISPATCH_OUTCOME_UNKNOWN_RETRIES": bad_val})
+
+    def test_baseline_digest_default_path_is_json_and_rejects_non_object_json(self) -> None:
+        self.assertEqual(disp.DEFAULT_BASELINE_DIGEST_PATH, "/var/lib/aimba/baseline_digest.json")
+        self.assertTrue(disp.DEFAULT_BASELINE_DIGEST_PATH.endswith(".json"))
+        with tempfile.TemporaryDirectory() as tmp:
+            default_missing = Path(tmp) / "missing_default.json"
+            with mock.patch.object(disp, "DEFAULT_BASELINE_DIGEST_PATH", str(default_missing)):
+                self.assertEqual(disp._verify_baseline_digest({"AIMBA_EXPECTED_MAIN_SHA": "a" * 40}), 4)
+            digest_json = Path(tmp) / "baseline_digest.json"
+            digest_json.write_text(json.dumps(["not", "an", "object"]), encoding="utf-8")
+            self.assertEqual(
+                disp._verify_baseline_digest(
+                    {"AIMBA_BASELINE_DIGEST_PATH": str(digest_json), "AIMBA_EXPECTED_MAIN_SHA": "a" * 40}
+                ),
+                6,
+            )
+            valid = {
+                "head_sha": "a" * 40,
+                "required_contexts": ["pytest"],
+                "architecture_red_lines": ["fail-closed"],
+            }
+            digest_json.write_text(json.dumps(valid), encoding="utf-8")
+            with mock.patch.object(disp, "DEFAULT_BASELINE_DIGEST_PATH", str(digest_json)):
+                self.assertEqual(disp._verify_baseline_digest({"AIMBA_EXPECTED_MAIN_SHA": "a" * 40}), 0)
+
+    def test_production_caller_wiring_end_to_end_and_fail_closed_propagation(self) -> None:
+        import io
+        import subprocess
+        import release_approval as ra
+
+        sha = "a" * 40
+        conv_uuid = "11111111-2222-3333-4444-555555555555"
+        with tempfile.TemporaryDirectory() as tmp:
+            digest_json = Path(tmp) / "baseline_digest.json"
+            digest_json.write_text(
+                json.dumps({"head_sha": sha, "required_contexts": ["pytest"], "architecture_red_lines": ["fc"]}),
+                encoding="utf-8",
+            )
+
+            def make_fake_subprocess_run(client: _FakeSoMcpClient, calls: list[list[str]]):
+                fake_cls = SimpleNamespace(from_env=lambda _db, execution_mode="gateway": client)
+                fake_mod = SimpleNamespace(ChatGPTDirectClient=fake_cls)
+
+                def fake_run(cmd, *, input="", capture_output=True, text=True, timeout=None, check=True):
+                    calls.append(list(cmd))
+                    stdout_buf, stderr_buf = io.StringIO(), io.StringIO()
+                    env_patch = {
+                        "AIMBA_BASELINE_DIGEST_PATH": str(digest_json),
+                        "AIMBA_EXPECTED_MAIN_SHA": sha,
+                    }
+                    rc = 0
+                    try:
+                        with (
+                            mock.patch.dict(os.environ, env_patch, clear=False),
+                            mock.patch.dict(
+                                sys.modules,
+                                {
+                                    "src": SimpleNamespace(),
+                                    "src.session_ops": SimpleNamespace(),
+                                    "src.session_ops.chatgpt_direct_client": fake_mod,
+                                },
+                            ),
+                            mock.patch.object(disp, "_drop_privs"),
+                            mock.patch.object(sys, "stdin", io.StringIO(input)),
+                            mock.patch.object(sys, "stdout", stdout_buf),
+                            mock.patch.object(sys, "stderr", stderr_buf),
+                        ):
+                            rc = disp.main()
+                    except Exception as exc:
+                        rc = 1
+                        stderr_buf.write(f"{type(exc).__name__}: {exc}\n")
+                    if check and rc != 0:
+                        raise subprocess.CalledProcessError(
+                            returncode=rc,
+                            cmd=cmd,
+                            output=stdout_buf.getvalue(),
+                            stderr=stderr_buf.getvalue(),
+                        )
+                    return subprocess.CompletedProcess(
+                        args=cmd,
+                        returncode=rc,
+                        stdout=stdout_buf.getvalue(),
+                        stderr=stderr_buf.getvalue(),
+                    )
+
+                return fake_run
+
+            # 1. Happy path through release_approval.dispatch_owner_eval_with_retry -> subprocess -> disp.main()
+            fake_client = _FakeSoMcpClient(
+                job_outcomes=[
+                    {"status": "succeeded", "result": {"conversation_id": conv_uuid, "account": "acct-4"}},
+                    {"status": "succeeded", "result": {}},
+                ],
+                session_pages={
+                    (conv_uuid, None): {
+                        "messages": [{"role": "assistant", "message_id": "m1", "content": "APPROVED_BODY"}]
+                    }
+                },
+            )
+            ok_calls: list[list[str]] = []
+            with mock.patch.object(ra.subprocess, "run", side_effect=make_fake_subprocess_run(fake_client, ok_calls)):
+                reply, sid = ra.dispatch_owner_eval_with_retry(
+                    ["python3", "scripts/ci/chatgpt_eval_dispatch.py"],
+                    "owner review prompt",
+                    max_attempts=1,
+                )
+            self.assertEqual(reply, "APPROVED_BODY")
+            self.assertEqual(sid, conv_uuid)
+            self.assertEqual(len(ok_calls), 1)
+
+            # 2. Fail-Closed propagation on cancelled job status through caller (no hang, no silent retry)
+            cancelled_client = _FakeSoMcpClient(
+                job_outcomes=[{"status": "cancelled", "job_id": "job-cancel-1"}],
+                session_pages={},
+            )
+            cancel_calls: list[list[str]] = []
+            with mock.patch.object(ra.subprocess, "run", side_effect=make_fake_subprocess_run(cancelled_client, cancel_calls)):
+                with self.assertRaisesRegex(RuntimeError, "cancelled"):
+                    ra.dispatch_owner_eval_with_retry(
+                        ["python3", "scripts/ci/chatgpt_eval_dispatch.py"],
+                        "owner review prompt",
+                        max_attempts=3,
+                        retry_delay_seconds=0.0,
+                    )
+            self.assertEqual(len(cancel_calls), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -31,9 +31,11 @@ TENANT_ID = "aimba"
 DEFAULT_ACCOUNT = "auto"
 _FULL_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 MAX_PAGINATION_PAGES = 64
+DEFAULT_BASELINE_DIGEST_PATH = "/var/lib/aimba/baseline_digest.json"
 DEFAULT_OUTCOME_UNKNOWN_RETRIES = 2
 MAX_OUTCOME_UNKNOWN_RETRIES = 5
 DEFAULT_OUTCOME_UNKNOWN_BACKOFF_SECONDS = 5.0
+NON_TERMINAL_JOB_STATUSES = frozenset({"queued", "running", "pending"})
 
 
 class _OutcomeUnknownError(RuntimeError):
@@ -41,7 +43,8 @@ class _OutcomeUnknownError(RuntimeError):
 
 
 def _verify_baseline_digest(env: dict[str, str]) -> int:
-    digest_path = Path(env.get("AIMBA_BASELINE_DIGEST_PATH", "/var/lib/aimba/baseline_digest.md"))
+    raw_digest_path = (env.get("AIMBA_BASELINE_DIGEST_PATH") or "").strip()
+    digest_path = Path(raw_digest_path) if raw_digest_path else Path(DEFAULT_BASELINE_DIGEST_PATH)
     max_age = int(env.get("AIMBA_BASELINE_MAX_AGE_SECONDS", "3600"))
     if not digest_path.is_file() or digest_path.stat().st_size == 0:
         print(f"chatgpt_eval_dispatch: Fail-Closed missing/empty baseline digest at {digest_path}", file=sys.stderr)
@@ -52,6 +55,8 @@ def _verify_baseline_digest(env: dict[str, str]) -> int:
         return 5
     try:
         parsed_digest = json.loads(digest_path.read_text(encoding="utf-8"))
+        if not isinstance(parsed_digest, dict):
+            raise ValueError("baseline digest JSON must be an object")
         for req_key in ("head_sha", "required_contexts", "architecture_red_lines"):
             if req_key not in parsed_digest:
                 raise ValueError(f"missing key {req_key}")
@@ -122,9 +127,17 @@ def _resolve_outcome_unknown_retries(env: dict[str, str]) -> int:
         return DEFAULT_OUTCOME_UNKNOWN_RETRIES
     try:
         parsed = int(raw)
-    except ValueError:
-        return DEFAULT_OUTCOME_UNKNOWN_RETRIES
-    return max(0, min(parsed, MAX_OUTCOME_UNKNOWN_RETRIES))
+    except ValueError as exc:
+        raise ValueError(
+            f"Invalid AIMBA_DISPATCH_OUTCOME_UNKNOWN_RETRIES={raw!r}: "
+            f"must be an integer in [0, {MAX_OUTCOME_UNKNOWN_RETRIES}]"
+        ) from exc
+    if parsed < 0 or parsed > MAX_OUTCOME_UNKNOWN_RETRIES:
+        raise ValueError(
+            f"Invalid AIMBA_DISPATCH_OUTCOME_UNKNOWN_RETRIES={parsed}: "
+            f"must be in [0, {MAX_OUTCOME_UNKNOWN_RETRIES}]"
+        )
+    return parsed
 
 
 def _poll_job(client, job_id: str, timeout_seconds: int = 1800, sleep_fn=time.sleep) -> dict:
@@ -135,7 +148,11 @@ def _poll_job(client, job_id: str, timeout_seconds: int = 1800, sleep_fn=time.sl
             tenant_id=TENANT_ID,
             job_id=job_id,
         )
-        status = str(job.get("status") or "")
+        if not isinstance(job, dict):
+            raise RuntimeError(
+                f"so-mcp job {job_id} returned invalid payload type {type(job).__name__} (Fail-Closed)"
+            )
+        status = str(job.get("status") or "").strip().lower()
         if status == "succeeded":
             return job
         if status == "failed":
@@ -145,7 +162,13 @@ def _poll_job(client, job_id: str, timeout_seconds: int = 1800, sleep_fn=time.sl
             if err_code == "OUTCOME_UNKNOWN":
                 raise _OutcomeUnknownError(f"so-mcp job {job_id} failed: {detail}")
             raise RuntimeError(f"so-mcp job {job_id} failed: {detail}")
-        sleep_fn(2.0)
+        if status in NON_TERMINAL_JOB_STATUSES:
+            sleep_fn(2.0)
+            continue
+        detail = json.dumps(job, ensure_ascii=False)[:600]
+        raise RuntimeError(
+            f"so-mcp job {job_id} entered unexpected terminal/unknown status {status!r}: {detail}"
+        )
     raise RuntimeError(f"so-mcp job {job_id} timed out after {timeout_seconds}s")
 
 
