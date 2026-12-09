@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import hashlib
-import inspect
 import json
 import os
 import re
@@ -44,10 +43,6 @@ def _parse_ls_remote_branch_sha(output: str, staging_branch: str) -> str:
     return matches[0]
 
 
-def _accepts_lease_arg(fn: Callable[..., Any]) -> bool:
-    return any(p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.VAR_POSITIONAL) for p in inspect.signature(fn).parameters.values())
-
-
 def push_staging_with_lease(
     gh: Any, tmpdir: str, staging_branch: str, expected_remote_sha: Optional[str] = None
 ) -> str:
@@ -70,10 +65,26 @@ def push_staging_with_lease(
     return gh._run(["git", "rev-parse", staging_branch], cwd=tmpdir).strip().lower()
 
 
+def delete_staging_with_lease(
+    gh: Any, tmpdir: str, staging_branch: str, expected_remote_sha: str, *, timeout: int = 30
+) -> None:
+    """Delete staging ref only if remote still matches expected_remote_sha (Fail-Closed)."""
+    lease_sha = (expected_remote_sha or "").strip().lower()
+    if not _HEX40_RE.fullmatch(lease_sha):
+        raise RuntimeError(f"Invalid staging cleanup lease SHA {expected_remote_sha!r} for {staging_branch} (Fail-Closed)")
+    try:
+        gh._git_remote(
+            ["push", f"--force-with-lease=refs/heads/{staging_branch}:{lease_sha}", "origin", f":refs/heads/{staging_branch}"],
+            cwd=tmpdir, timeout=timeout,
+        )
+    except Exception as exc:
+        detail = (getattr(exc, "stderr", "") or str(exc)).strip()
+        raise RuntimeError(f"Staging lease cleanup failed for {staging_branch} (expected_remote_sha={lease_sha}): {detail} (Fail-Closed)") from exc
+
+
 def _sync_staging_branch(
     gh: Any, tmpdir: str, integration_base_sha: str, today_branch: str, staging_branch: str,
-    surviving_prs: Sequence[CandidatePR], push_staging_fn: Callable[..., None],
-    expected_remote_sha: Optional[str] = None,
+    surviving_prs: Sequence[CandidatePR], push_staging_fn: Callable[[], None],
 ) -> Tuple[str, bool]:
     """Atomically reset -> rebuild surviving_prs -> push staging -> verify remote SHA == HEAD."""
     gh._run(["git", "reset", "--hard", integration_base_sha], cwd=tmpdir)
@@ -93,10 +104,7 @@ def _sync_staging_branch(
         raise RuntimeError(f"Invalid local staging HEAD SHA after sync: {rebuilt_sha!r} (Fail-Closed)")
     if (not surviving_prs or not rebuild_ok) and rebuilt_sha != integration_base_sha.strip().lower():
         raise RuntimeError(f"Staging HEAD drift after reset: expected {integration_base_sha}, got {rebuilt_sha} (Fail-Closed)")
-    if expected_remote_sha is not None and _accepts_lease_arg(push_staging_fn):
-        push_staging_fn(expected_remote_sha)
-    else:
-        push_staging_fn()
+    push_staging_fn()
     ls_out = gh._git_remote(["ls-remote", "origin", f"refs/heads/{staging_branch}"], cwd=tmpdir)
     remote_sha = _parse_ls_remote_branch_sha(ls_out, staging_branch)
     if remote_sha != rebuilt_sha:
@@ -567,7 +575,7 @@ def run_owner_approval_gate(
         accepted = [p.number for p in integrated_prs + surviving_prs]
         # Atomically sync local + remote staging (including empty surviving_prs) and verify remote SHA
         last_good_sha, rebuild_ok = _sync_staging_branch(
-            gh, tmpdir, integration_base_sha, today_branch, staging_branch, surviving_prs, push_staging_fn, expected_remote_sha=last_good_sha
+            gh, tmpdir, integration_base_sha, today_branch, staging_branch, surviving_prs, push_staging_fn
         )
         if not rebuild_ok:
             surviving_prs = []
@@ -580,7 +588,7 @@ def run_owner_approval_gate(
             surviving_prs = []
             accepted = [p.number for p in integrated_prs]
             last_good_sha, _ = _sync_staging_branch(
-                gh, tmpdir, integration_base_sha, today_branch, staging_branch, [], push_staging_fn, expected_remote_sha=last_good_sha
+                gh, tmpdir, integration_base_sha, today_branch, staging_branch, [], push_staging_fn
             )
             break
 

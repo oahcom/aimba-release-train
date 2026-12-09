@@ -200,7 +200,7 @@ class ReleaseOwnerGateSyncTests(unittest.TestCase):
                     fx["today_branch"], fx["staging_branch"], [fx["pr100"]], [fx["pr101"]], ("ci",),
                     timeout_per_pr=60, chatgpt_eval_cmd="echo ok", approval_issue=None,
                     session_db=fx["session_db"],
-                    push_staging_fn=lambda exp=None: gate.push_staging_with_lease(gh, str(work), fx["staging_branch"], exp),
+                    push_staging_fn=lambda: gate.push_staging_with_lease(gh, str(work), fx["staging_branch"], None),
                     wait_for_checks_fn=lambda *a, **k: (True, []),
                     ejected=[], verify_owner_session_fn=lambda *a, **k: (True, "OK"),
                 )
@@ -252,7 +252,7 @@ class ReleaseOwnerGateSyncTests(unittest.TestCase):
                     fx["today_branch"], fx["staging_branch"], [fx["pr100"]], [fx["pr101"], fx["pr102"]], ("ci",),
                     timeout_per_pr=60, chatgpt_eval_cmd="echo ok", approval_issue=None,
                     session_db=fx["session_db"],
-                    push_staging_fn=lambda exp=None: gate.push_staging_with_lease(gh, str(work), fx["staging_branch"], exp),
+                    push_staging_fn=lambda: gate.push_staging_with_lease(gh, str(work), fx["staging_branch"], None),
                     wait_for_checks_fn=lambda _fn, sha, **_kw: (ci_calls.append(sha) or True, []),
                     ejected=ejected, verify_owner_session_fn=lambda *a, **k: (True, "OK"),
                 )
@@ -507,7 +507,7 @@ class ReleaseOwnerGateSyncTests(unittest.TestCase):
                     fx["today_branch"], fx["staging_branch"], [fx["pr100"]], [fx["pr101"], fx["pr102"]], ("ci",),
                     timeout_per_pr=60, chatgpt_eval_cmd="echo ok", approval_issue=None,
                     session_db=fx["session_db"],
-                    push_staging_fn=lambda exp=None: gate.push_staging_with_lease(gh, str(work), fx["staging_branch"], exp),
+                    push_staging_fn=lambda: gate.push_staging_with_lease(gh, str(work), fx["staging_branch"], None),
                     wait_for_checks_fn=lambda *a, **k: (False, ["ci failed"]),
                     ejected=[], verify_owner_session_fn=lambda *a, **k: (True, "OK"),
                 )
@@ -550,6 +550,11 @@ class ReleaseOwnerGateSyncTests(unittest.TestCase):
             def fake_dispatch(_argv: Any, _prompt: str, **_kw: Any) -> Tuple[str, str]:
                 return _approval_text("B", r1_sha, sid, "REJECT", "101"), sid
 
+            lease = {"sha": r1_sha}
+
+            def leased_push() -> None:
+                lease["sha"] = gate.push_staging_with_lease(gh, str(work), fx["staging_branch"], lease["sha"])
+
             with mock.patch.object(gate.ra, "dispatch_chatgpt_owner_eval_with_session", side_effect=fake_dispatch):
                 with self.assertRaises(RuntimeError) as ctx:
                     gate.run_owner_approval_gate(
@@ -557,7 +562,7 @@ class ReleaseOwnerGateSyncTests(unittest.TestCase):
                         fx["today_branch"], fx["staging_branch"], [fx["pr100"]], [fx["pr101"]], ("ci",),
                         timeout_per_pr=60, chatgpt_eval_cmd="echo ok", approval_issue=None,
                         session_db=fx["session_db"],
-                        push_staging_fn=lambda exp=None: gate.push_staging_with_lease(gh, str(work), fx["staging_branch"], exp),
+                        push_staging_fn=leased_push,
                         wait_for_checks_fn=lambda *a, **k: (True, []),
                         ejected=[], verify_owner_session_fn=lambda *a, **k: (True, "OK"),
                     )
@@ -572,6 +577,111 @@ class ReleaseOwnerGateSyncTests(unittest.TestCase):
             # Invalid lease SHA also fails closed
             with self.assertRaises(RuntimeError):
                 gate.push_staging_with_lease(gh, str(work), fx["staging_branch"], "not-a-sha")
+
+    def test_category6h_cleanup_preserves_concurrent_remote_update_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fx = _setup_fixture_repo(Path(td))
+            work: Path = fx["work"]
+            gh = _FakeGH(fx["bare"])
+            _git(work, "merge", "--no-ff", "-m", "merge 101", "pr-101")
+            synced_sha = gate.push_staging_with_lease(gh, str(work), fx["staging_branch"], None)
+
+            # Concurrent writer updates remote staging after sync but before cleanup
+            other = Path(td) / "other"
+            _git(Path(td), "clone", str(fx["bare"]), str(other))
+            _git(other, "config", "user.name", "concurrent-writer")
+            _git(other, "config", "user.email", "other@aimba.local")
+            _git(other, "checkout", "-b", fx["staging_branch"], f"origin/{fx['staging_branch']}")
+            (other / "concurrent_cleanup.txt").write_text("do not delete\n", encoding="utf-8")
+            _git(other, "add", "concurrent_cleanup.txt")
+            _git(other, "commit", "-m", "concurrent staging write before cleanup")
+            concurrent_sha = _git(other, "rev-parse", "HEAD")
+            _git(other, "push", "origin", f"{fx['staging_branch']}:refs/heads/{fx['staging_branch']}")
+
+            with self.assertRaises(RuntimeError) as ctx:
+                gate.delete_staging_with_lease(gh, str(work), fx["staging_branch"], synced_sha)
+            self.assertIn(synced_sha, str(ctx.exception))
+            remote_after = gate._parse_ls_remote_branch_sha(
+                _git(work, "ls-remote", "origin", f"refs/heads/{fx['staging_branch']}"),
+                fx["staging_branch"],
+            )
+            self.assertEqual(remote_after, concurrent_sha)
+
+            # Deleting with the actual current lease SHA succeeds cleanly
+            gate.delete_staging_with_lease(gh, str(work), fx["staging_branch"], concurrent_sha)
+            self.assertEqual(
+                _git(work, "ls-remote", "origin", f"refs/heads/{fx['staging_branch']}").strip(),
+                "",
+            )
+
+    def test_category6i_multibatch_failed_speculation_uses_tracked_lease_for_owner_rebuild(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fx = _setup_fixture_repo(Path(td))
+            work: Path = fx["work"]
+            for num in (101, 102):
+                _git(work, "push", "origin", f"pr-{num}:refs/pull/{num}/head")
+                _git(work, "branch", "-D", f"pr-{num}")
+            gh = _FakeGH(fx["bare"])
+            lease: Dict[str, Optional[str]] = {"sha": None}
+
+            def tracked_push() -> None:
+                lease["sha"] = gate.push_staging_with_lease(gh, str(work), fx["staging_branch"], lease["sha"])
+
+            # Phase 1B: batch 1 (pr-101) passes; batch 2 (pr-102) speculatively pushes then fails CI completely
+            def fake_wait(_fn: Any, sha: str, **_kw: Any) -> Tuple[bool, List[str]]:
+                # First batch (pr-101 only) passes; any commit containing f102.txt fails CI
+                files = _git(work, "ls-tree", "-r", "--name-only", sha).splitlines()
+                has_102 = "crates/memory-domain/cand102.rs" in files
+                return (not has_102), (["ci failed"] if has_102 else [])
+
+            ejected: List[Dict[str, Any]] = []
+            last_good_sha, surviving = gate.run_staging_integration_batches(
+                gh, str(work), [fx["pr101"], fx["pr102"]], fx["today_branch"], fx["integration_base_sha"], ("ci",),
+                batch_size=1, timeout_per_pr=60, push_staging_fn=tracked_push,
+                wait_for_checks_fn=fake_wait, ejected=ejected,
+            )
+            self.assertEqual([p.number for p in surviving], [101])
+            self.assertNotEqual(lease["sha"], last_good_sha)
+            self.assertEqual(
+                gate._parse_ls_remote_branch_sha(
+                    _git(work, "ls-remote", "origin", f"refs/heads/{fx['staging_branch']}"),
+                    fx["staging_branch"],
+                ),
+                lease["sha"],
+            )
+
+            # Phase 1C: Owner rejects pr-101 -> _sync_staging_branch rebuilds to integration_base_sha using tracked lease
+            sids = iter(["88888888-8888-4888-8888-888888888801", "88888888-8888-4888-8888-888888888802", "88888888-8888-4888-8888-888888888803"])
+            round_idx = {"n": 0}
+
+            def fake_dispatch(_argv: Any, prompt: str, **_kw: Any) -> Tuple[str, str]:
+                sid = next(sids)
+                if round_idx["n"] == 0:
+                    round_idx["n"] = 1
+                    return _approval_text("B", last_good_sha, sid, "REJECT", "101"), sid
+                owner = "A" if "FINAL CHIEF RELEASE OWNER" in prompt else "B"
+                return _approval_text(owner, fx["integration_base_sha"], sid, "APPROVE", "none"), sid
+
+            with mock.patch.object(gate.ra, "dispatch_chatgpt_owner_eval_with_session", side_effect=fake_dispatch):
+                final_sha, accepted, decision, _diags, _owners, _chief = gate.run_owner_approval_gate(
+                    gh, "oahcom/test", str(work), fx["main_sha"], fx["integration_base_sha"], last_good_sha,
+                    fx["today_branch"], fx["staging_branch"], [fx["pr100"]], surviving, ("ci",),
+                    timeout_per_pr=60, chatgpt_eval_cmd="echo ok", approval_issue=None,
+                    session_db=fx["session_db"], push_staging_fn=tracked_push,
+                    wait_for_checks_fn=lambda *a, **k: (True, []),
+                    ejected=ejected, verify_owner_session_fn=lambda *a, **k: (True, "OK"),
+                )
+            self.assertTrue(decision is not None and decision.approved)
+            self.assertEqual(final_sha, fx["integration_base_sha"])
+            self.assertEqual(accepted, [100])
+            self.assertEqual(lease["sha"], fx["integration_base_sha"])
+            self.assertEqual(
+                gate._parse_ls_remote_branch_sha(
+                    _git(work, "ls-remote", "origin", f"refs/heads/{fx['staging_branch']}"),
+                    fx["staging_branch"],
+                ),
+                fx["integration_base_sha"],
+            )
 
 
 if __name__ == "__main__":
