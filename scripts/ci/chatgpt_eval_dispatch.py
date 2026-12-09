@@ -31,7 +31,9 @@ TENANT_ID = "aimba"
 DEFAULT_ACCOUNT = "auto"
 _FULL_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 MAX_PAGINATION_PAGES = 64
-DEFAULT_BASELINE_DIGEST_PATH = "/var/lib/aimba/baseline_digest.json"
+# Production producer (aimba-baseline-sync.service / sync_aimba_baseline.py) and vm43-ops
+# tmpfiles.d standardize on /var/lib/aimba/baseline_digest.md (JSON object payload).
+DEFAULT_BASELINE_DIGEST_PATH = "/var/lib/aimba/baseline_digest.md"
 DEFAULT_OUTCOME_UNKNOWN_RETRIES = 2
 MAX_OUTCOME_UNKNOWN_RETRIES = 5
 DEFAULT_OUTCOME_UNKNOWN_BACKOFF_SECONDS = 5.0

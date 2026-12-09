@@ -24,7 +24,7 @@ Standalone release train orchestration, integration evidence audit, and Owner ap
   - Non-zero exits (`2` empty stdin, `3` empty reply, `4` missing/empty digest, `5` stale digest, `6` invalid digest JSON, `7` `head_sha` mismatch, or uncaught `RuntimeError`/`ValueError`) abort dispatch Fail-Closed in `dispatch_owner_eval_with_retry()`.
 - **Environment Contract**:
   - `AIMBA_EXPECTED_MAIN_SHA`: required 40-char lowercase hex SHA (set by `release_train_owner_gate.py`).
-  - `AIMBA_BASELINE_DIGEST_PATH`: JSON baseline digest path (default `/var/lib/aimba/baseline_digest.json`; must be a JSON object containing `head_sha`, `required_contexts`, `architecture_red_lines`).
+  - `AIMBA_BASELINE_DIGEST_PATH`: JSON baseline digest path (default `/var/lib/aimba/baseline_digest.md`, matching `aimba-baseline-sync.service` / `sync_aimba_baseline.py` and `vm43-ops` `tmpfiles.d`; historical `.md` filename whose content must be a JSON object containing `head_sha`, `required_contexts`, `architecture_red_lines`).
   - `AIMBA_BASELINE_MAX_AGE_SECONDS`: freshness limit in seconds (default `3600`).
   - `AIMBA_DISPATCH_OUTCOME_UNKNOWN_RETRIES`: integer in `[0, 5]` (default `2`; invalid values raise `ValueError` Fail-Closed).
   - `AIMBA_OWNER_ACCOUNT`: optional explicit override (defaults to `auto` delegated to `so-mcp`).

@@ -534,18 +534,26 @@ class TestIssue46FailClosedHardening(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     disp._resolve_outcome_unknown_retries({"AIMBA_DISPATCH_OUTCOME_UNKNOWN_RETRIES": bad_val})
 
-    def test_baseline_digest_default_path_is_json_and_rejects_non_object_json(self) -> None:
-        self.assertEqual(disp.DEFAULT_BASELINE_DIGEST_PATH, "/var/lib/aimba/baseline_digest.json")
-        self.assertTrue(disp.DEFAULT_BASELINE_DIGEST_PATH.endswith(".json"))
+    def test_baseline_digest_default_path_matches_producer_and_rejects_non_object_json(self) -> None:
+        self.assertEqual(disp.DEFAULT_BASELINE_DIGEST_PATH, "/var/lib/aimba/baseline_digest.md")
         with tempfile.TemporaryDirectory() as tmp:
-            default_missing = Path(tmp) / "missing_default.json"
+            default_missing = Path(tmp) / "missing_default.md"
             with mock.patch.object(disp, "DEFAULT_BASELINE_DIGEST_PATH", str(default_missing)):
                 self.assertEqual(disp._verify_baseline_digest({"AIMBA_EXPECTED_MAIN_SHA": "a" * 40}), 4)
-            digest_json = Path(tmp) / "baseline_digest.json"
-            digest_json.write_text(json.dumps(["not", "an", "object"]), encoding="utf-8")
+                self.assertEqual(
+                    disp._verify_baseline_digest(
+                        {"AIMBA_BASELINE_DIGEST_PATH": "   ", "AIMBA_EXPECTED_MAIN_SHA": "a" * 40}
+                    ),
+                    4,
+                )
+            digest_md = Path(tmp) / "baseline_digest.md"
+            digest_md.write_text("", encoding="utf-8")
+            with mock.patch.object(disp, "DEFAULT_BASELINE_DIGEST_PATH", str(digest_md)):
+                self.assertEqual(disp._verify_baseline_digest({"AIMBA_EXPECTED_MAIN_SHA": "a" * 40}), 4)
+            digest_md.write_text(json.dumps(["not", "an", "object"]), encoding="utf-8")
             self.assertEqual(
                 disp._verify_baseline_digest(
-                    {"AIMBA_BASELINE_DIGEST_PATH": str(digest_json), "AIMBA_EXPECTED_MAIN_SHA": "a" * 40}
+                    {"AIMBA_BASELINE_DIGEST_PATH": str(digest_md), "AIMBA_EXPECTED_MAIN_SHA": "a" * 40}
                 ),
                 6,
             )
@@ -554,9 +562,23 @@ class TestIssue46FailClosedHardening(unittest.TestCase):
                 "required_contexts": ["pytest"],
                 "architecture_red_lines": ["fail-closed"],
             }
-            digest_json.write_text(json.dumps(valid), encoding="utf-8")
-            with mock.patch.object(disp, "DEFAULT_BASELINE_DIGEST_PATH", str(digest_json)):
+            digest_md.write_text(json.dumps(valid), encoding="utf-8")
+            with mock.patch.object(disp, "DEFAULT_BASELINE_DIGEST_PATH", str(digest_md)):
                 self.assertEqual(disp._verify_baseline_digest({"AIMBA_EXPECTED_MAIN_SHA": "a" * 40}), 0)
+                self.assertEqual(
+                    disp._verify_baseline_digest(
+                        {"AIMBA_BASELINE_DIGEST_PATH": "   ", "AIMBA_EXPECTED_MAIN_SHA": "a" * 40}
+                    ),
+                    0,
+                )
+            digest_json = Path(tmp) / "baseline_digest.json"
+            digest_json.write_text(json.dumps(valid), encoding="utf-8")
+            self.assertEqual(
+                disp._verify_baseline_digest(
+                    {"AIMBA_BASELINE_DIGEST_PATH": str(digest_json), "AIMBA_EXPECTED_MAIN_SHA": "a" * 40}
+                ),
+                0,
+            )
 
     def test_production_caller_wiring_end_to_end_and_fail_closed_propagation(self) -> None:
         import io
