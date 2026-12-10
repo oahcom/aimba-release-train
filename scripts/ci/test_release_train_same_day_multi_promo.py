@@ -456,6 +456,7 @@ class SameDayMultiPromotionTests(unittest.TestCase):
             fake.list_release_branches.return_value = [prior]
             fake.get_branch_sha.return_value = main_sha
             fake.compare_branches.side_effect = compare_side_effect
+            fake.list_open_prs_by_base.return_value = []
             return fake
 
         # Case A: prior ahead == 0 -> auto-create today_branch unlocked

@@ -461,3 +461,25 @@ class TestBaselineDigestAndCarryoverContract(unittest.TestCase):
         )
         self.assertFalse(info["retarget_detection_complete"])
         self.assertEqual(info["retarget_required_prs"], [{"number": 42, "old_base": "release/2026-12-09", "target_base": "release/2026-12-10"}])
+
+    def test_watchdog_maybe_create_today_branch_fails_closed_when_retarget_detection_incomplete(self) -> None:
+        from scripts.ci.release_train_locking import _maybe_create_today_branch
+
+        gh = mock.Mock()
+        gh.compare_branches.return_value = {"ahead_by": 0}
+        gh.get_branch_sha.return_value = "d" * 40
+        gh.ensure_branch.return_value = True
+        gh.list_open_prs_by_base.return_value = [{"number": 42}, {"number": "bad"}]
+        errors: list[str] = []
+        warnings: list[str] = []
+        ok = _maybe_create_today_branch(
+            gh,
+            "release/2026-12-10",
+            ["release/2026-12-09"],
+            ["pytest"],
+            errors,
+            warnings,
+        )
+        self.assertFalse(ok)
+        self.assertTrue(any("retarget detection incomplete" in e for e in errors), errors)
+        self.assertTrue(any("#42" in w for w in warnings), warnings)
