@@ -85,14 +85,23 @@ class TestBaselineDigestAndCarryoverContract(unittest.TestCase):
     def test_resolve_target_release_branch_fast_path_carryover_bounded_and_fail_closed(self) -> None:
         now = datetime(2026, 12, 10, 8, 0, tzinfo=CST)
 
-        # 1. Today's branch exists -> 0 list/compare calls
+        # 1. Today's branch exists and no unpromoted historical branches -> today_branch
         gh_today = mock.Mock()
+        gh_today.list_release_branches.return_value = ["release/2026-12-09", "release/2026-12-10"]
         gh_today.branch_exists.return_value = True
+        gh_today.compare_branches.side_effect = lambda _base, head: {"ahead_by": 2 if head == "release/2026-12-10" else 0}
         sel_today = resolve_target_release_branch(gh_today, now=now)
         self.assertEqual(sel_today.today_branch, "release/2026-12-10")
         self.assertEqual(sel_today.selection_status, "today_branch")
-        gh_today.list_release_branches.assert_not_called()
-        gh_today.compare_branches.assert_not_called()
+        self.assertEqual(sel_today.cleared_historical_branches, ("release/2026-12-09",))
+
+        # 1b. Today's branch exists BUT an older non-subsumed branch is also ahead -> Fail-Closed
+        gh_today_multi = mock.Mock()
+        gh_today_multi.list_release_branches.return_value = ["release/2026-12-08", "release/2026-12-10"]
+        gh_today_multi.branch_exists.return_value = True
+        gh_today_multi.compare_branches.return_value = {"ahead_by": 2}
+        with self.assertRaisesRegex(RuntimeError, r"multiple unpromoted historical release branches.*--release-date 2026-12-08"):
+            resolve_target_release_branch(gh_today_multi, now=now)
 
         # 2. Explicit --release-date -> zero drift, 0 list/compare calls
         gh_exp = mock.Mock()
@@ -102,37 +111,41 @@ class TestBaselineDigestAndCarryoverContract(unittest.TestCase):
         self.assertEqual(sel_exp.selection_status, "explicit_date")
         gh_exp.list_release_branches.assert_not_called()
 
-        # 3. Single historical carryover (even multi-day gap) -> next_branch == natural_today (no semantic split)
-        #    Branches older than CARRYOVER_LOOKBACK_DAYS are never probed (strictly bounded, zero paginate/slurp)
-        #    and require explicit --release-date.
-        older_than_window = f"release/{(date(2026, 12, 10) - timedelta(days=CARRYOVER_LOOKBACK_DAYS + 2)).isoformat()}"
+        # 3. Single historical carryover even >14 days old -> all-branch scan discovers it
+        older_than_window = f"release/{(date(2026, 12, 10) - timedelta(days=CARRYOVER_LOOKBACK_DAYS + 5)).isoformat()}"
         gh_carry = mock.Mock()
-        gh_carry.branch_exists.side_effect = lambda br: br in {older_than_window, "release/2026-12-08", "release/2026-12-09"}
-        gh_carry.compare_branches.side_effect = lambda _base, head: {"ahead_by": 3 if head in {older_than_window, "release/2026-12-08"} else 0}
+        gh_carry.list_release_branches.return_value = [older_than_window, "release/2026-12-09"]
+        gh_carry.branch_exists.side_effect = lambda br: br in {older_than_window, "release/2026-12-09"}
+        gh_carry.compare_branches.side_effect = lambda _base, head: {"ahead_by": 3 if head == older_than_window else 0}
         sel_carry = resolve_target_release_branch(gh_carry, now=now)
-        self.assertEqual(sel_carry.today_branch, "release/2026-12-08")
+        self.assertEqual(sel_carry.today_branch, older_than_window)
         self.assertEqual(sel_carry.next_branch, "release/2026-12-10")
-        self.assertEqual(sel_carry.target_date, date(2026, 12, 8))
+        self.assertEqual(sel_carry.target_date, date(2026, 12, 10) - timedelta(days=CARRYOVER_LOOKBACK_DAYS + 5))
         self.assertEqual(sel_carry.selection_status, "carryover_selected")
-        self.assertEqual(sel_carry.carryover_from, "release/2026-12-08")
-        gh_carry.list_release_branches.assert_not_called()
-        self.assertEqual(gh_carry.branch_exists.call_count, CARRYOVER_LOOKBACK_DAYS + 1)
-        self.assertEqual(gh_carry.compare_branches.call_count, 2)
-        # Older-than-window branch is still reachable via explicit --release-date
-        sel_old_exp = resolve_target_release_branch(gh_carry, release_date=date(2026, 12, 10) - timedelta(days=CARRYOVER_LOOKBACK_DAYS + 2), now=now)
-        self.assertEqual(sel_old_exp.today_branch, older_than_window)
-        self.assertEqual(sel_old_exp.selection_status, "explicit_date")
+        self.assertEqual(sel_carry.carryover_from, older_than_window)
 
         # 4. >= 2 unpromoted historical branches -> Fail-Closed with chronological guidance
         gh_multi = mock.Mock()
+        gh_multi.list_release_branches.return_value = ["release/2026-12-08", "release/2026-12-09"]
         gh_multi.branch_exists.side_effect = lambda br: br in {"release/2026-12-08", "release/2026-12-09"}
         gh_multi.compare_branches.return_value = {"ahead_by": 2}
         with self.assertRaisesRegex(RuntimeError, r"multiple unpromoted historical release branches.*--release-date 2026-12-08"):
             resolve_target_release_branch(gh_multi, now=now)
 
+        # 4b. Subsumption check rejects non-int float 0.0 (Fail-Closed)
+        gh_float = mock.Mock()
+        gh_float.list_release_branches.return_value = ["release/2026-12-09", "release/2026-12-10"]
+        gh_float.branch_exists.return_value = True
+        gh_float.compare_branches.side_effect = lambda base, head: (
+            {"ahead_by": 0.0} if (base == "release/2026-12-10" and head == "release/2026-12-09") else {"ahead_by": 3}
+        )
+        with self.assertRaisesRegex(RuntimeError, r"invalid ahead_by=0\.0"):
+            resolve_target_release_branch(gh_float, now=now)
+
         # 5. Bridged/superseded older branch (ancestor of newer pending branch) -> not false Fail-Closed
         #    e.g. on 2026-12-11, locked release/2026-12-09 (ahead_by=36 vs main) is 100% subsumed by release/2026-12-10
         gh_subsumed = mock.Mock()
+        gh_subsumed.list_release_branches.return_value = ["release/2026-12-09", "release/2026-12-10"]
         gh_subsumed.branch_exists.side_effect = lambda br: br in {"release/2026-12-09", "release/2026-12-10"}
         gh_subsumed.compare_branches.side_effect = lambda base, head: (
             {"ahead_by": 0} if (base == "release/2026-12-10" and head == "release/2026-12-09") else {"ahead_by": 36}
@@ -241,6 +254,7 @@ class TestBaselineDigestAndCarryoverContract(unittest.TestCase):
     def test_stage_promotion_and_rotation_rollover_only_when_carryover_fully_cleared(self) -> None:
         now = datetime(2026, 12, 10, 8, 0, tzinfo=CST)
         gh_sel = mock.Mock()
+        gh_sel.list_release_branches.return_value = ["release/2026-12-09"]
         gh_sel.branch_exists.side_effect = lambda br: br == "release/2026-12-09"
         gh_sel.compare_branches.return_value = {"ahead_by": 4}
         sel = resolve_target_release_branch(gh_sel, now=now)
@@ -272,11 +286,13 @@ class TestBaselineDigestAndCarryoverContract(unittest.TestCase):
         self.assertIsNotNone(res_full.rollover_info)
         self.assertEqual(res_full.rollover_info["active_branch"], "release/2026-12-10")
         self.assertEqual(res_full.rollover_info["retarget_required_prs"][0]["number"], 501)
+        self.assertTrue(res_full.rollover_info["retarget_detection_complete"])
         gh.ensure_branch.assert_called_once_with("release/2026-12-10", "b" * 40)
 
     def test_carryover_unpromoted_never_exits_zero_as_no_changes(self) -> None:
         now = datetime(2026, 12, 10, 8, 0, tzinfo=CST)
         gh_sel = mock.Mock()
+        gh_sel.list_release_branches.return_value = ["release/2026-12-09"]
         gh_sel.branch_exists.side_effect = lambda br: br == "release/2026-12-09"
         gh_sel.compare_branches.return_value = {"ahead_by": 2}
         sel = resolve_target_release_branch(gh_sel, now=now)

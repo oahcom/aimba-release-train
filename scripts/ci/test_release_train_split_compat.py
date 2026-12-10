@@ -186,6 +186,8 @@ class ReleaseTrainSplitCompatTest(unittest.TestCase):
 
         fake_gh = mock.Mock()
         fake_gh.branch_exists.return_value = True
+        fake_gh.list_release_branches.return_value = []
+        fake_gh.compare_branches.return_value = {"ahead_by": 0, "behind_by": 0, "status": "identical"}
         fake_gh.list_ready_prs.return_value = []
         fake_gh.list_open_prs_for_diagnostics.return_value = []
         fake_gh._run.side_effect = lambda args, **_kw: (
@@ -394,6 +396,7 @@ class ReleaseTrainSplitCompatTest(unittest.TestCase):
 
             fake_rec_gh = mock.Mock()
             fake_rec_gh.branch_exists.return_value = False
+            fake_rec_gh.list_release_branches.return_value = []
             fake_rec_gh.list_ready_prs.return_value = []
             pending = {
                 "repo": "oahcom/test",

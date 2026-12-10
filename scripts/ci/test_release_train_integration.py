@@ -418,6 +418,8 @@ class ReleaseTrainLockLifecycleTests(unittest.TestCase):
             db.touch()
             gh = mock.Mock()
             gh.branch_exists.return_value = True
+            gh.list_release_branches.return_value = []
+            gh.compare_branches.return_value = {"ahead_by": 0, "behind_by": 0, "status": "identical"}
             gh.list_ready_prs.return_value = []
 
             with (

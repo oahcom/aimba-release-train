@@ -547,6 +547,7 @@ class TestHostDeploymentDriftGate(unittest.TestCase):
             status.train_status_scope.return_value = contextlib.nullcontext(MagicMock())
             gh = MagicMock()
             gh.branch_exists.return_value = False
+            gh.list_release_branches.return_value = []
             gate_called = []
             def fail_gate(**kwargs):
                 gate_called.append(kwargs)

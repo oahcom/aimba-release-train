@@ -40,6 +40,14 @@ class BranchSelection:
     cleared_historical_branches: Tuple[str, ...] = ()
 
 
+def _strict_ahead_by(gh: Any, base: str, head: str) -> int:
+    cmp = gh.compare_branches(base, head)
+    ahead_by = cmp.get("ahead_by") if isinstance(cmp, dict) else None
+    if isinstance(ahead_by, bool) or not isinstance(ahead_by, int) or ahead_by < 0:
+        raise RuntimeError(f"Fail-Closed: compare_branches({base!r}, {head!r}) returned invalid ahead_by={ahead_by!r}")
+    return ahead_by
+
+
 def resolve_target_release_branch(
     gh: Any,
     *,
@@ -47,7 +55,7 @@ def resolve_target_release_branch(
     now: Optional[datetime] = None,
     daily_release_branches_fn: Callable[[Optional[datetime]], Tuple[str, str]] = daily_release_branches,
 ) -> BranchSelection:
-    """Resolve active release branch with bounded cross-midnight carryover and multi-branch Fail-Closed."""
+    """Resolve active release branch with all-branch cross-midnight carryover and multi-branch Fail-Closed."""
     if now is not None and (now.tzinfo is None or now.utcoffset() is None):
         raise ValueError("now must be timezone-aware")
     current_cst_date = (now or datetime.now(CST)).astimezone(CST).date()
@@ -62,55 +70,70 @@ def resolve_target_release_branch(
     target_now = datetime.combine(current_cst_date, datetime.min.time(), tzinfo=CST)
     natural_today, natural_next = daily_release_branches_fn(target_now)
     natural_today_date = _parse_release_branch_date(natural_today) or current_cst_date
-    if gh.branch_exists(natural_today):
-        return BranchSelection(
-            target_date=current_cst_date, today_branch=natural_today, next_branch=natural_next,
-            today_branch_exists=True, selection_status="today_branch",
-        )
+    raw_branches = gh.list_release_branches()
+    if not isinstance(raw_branches, (list, tuple)):
+        raise RuntimeError(f"Fail-Closed: list_release_branches() returned invalid type {type(raw_branches).__name__}")
+    dated_branches: Dict[date, str] = {}
+    for b_name in raw_branches:
+        if not isinstance(b_name, str):
+            raise RuntimeError(f"Fail-Closed: invalid release branch entry {b_name!r}")
+        b_date = _parse_release_branch_date(b_name)
+        if b_date is not None and b_date <= natural_today_date:
+            dated_branches[b_date] = b_name
+    today_exists = bool(gh.branch_exists(natural_today))
+    if today_exists:
+        dated_branches.setdefault(natural_today_date, natural_today)
+    else:
+        dated_branches.pop(natural_today_date, None)
+
     pending: List[Tuple[date, str, int]] = []
     cleared_historical: List[str] = []
-    for offset in range(CARRYOVER_LOOKBACK_DAYS, 0, -1):
-        b_date = natural_today_date - timedelta(days=offset)
-        b_name = f"release/{b_date.isoformat()}"
-        if not gh.branch_exists(b_name):
+    for b_date, b_name in sorted(dated_branches.items()):
+        if b_name != natural_today and not gh.branch_exists(b_name):
             continue
-        cmp = gh.compare_branches("main", b_name)
-        ahead_by = cmp.get("ahead_by") if isinstance(cmp, dict) else None
-        if isinstance(ahead_by, bool) or not isinstance(ahead_by, int) or ahead_by < 0:
-            raise RuntimeError(f"Fail-Closed: compare_branches('main', {b_name!r}) returned invalid ahead_by={ahead_by!r}")
+        ahead_by = _strict_ahead_by(gh, "main", b_name)
         if ahead_by > 0:
             pending.append((b_date, b_name, ahead_by))
-        else:
+        elif b_date < natural_today_date:
             cleared_historical.append(b_name)
+
     if len(pending) >= 2:
-        # Filter out older branches already 100% subsumed (ancestor) by a newer pending branch
-        # (e.g., locked release/2026-12-09 zero-diff bridged into release/2026-12-10).
         active_pending: List[Tuple[date, str, int]] = []
         for idx, item in enumerate(pending):
             _d, older_name, _ahead = item
             subsumed = False
             for _nd, newer_name, _na in pending[idx + 1 :]:
-                sub_cmp = gh.compare_branches(newer_name, older_name)
-                sub_ahead = sub_cmp.get("ahead_by") if isinstance(sub_cmp, dict) else None
-                if not isinstance(sub_ahead, bool) and sub_ahead == 0:
+                if _strict_ahead_by(gh, newer_name, older_name) == 0:
                     subsumed = True
                     break
             if not subsumed:
                 active_pending.append(item)
         pending = active_pending
+
     if len(pending) >= 2:
         listing = ", ".join(f"{name} (ahead_by={ahead})" for _d, name, ahead in pending)
         raise RuntimeError(
-            f"Fail-Closed: multiple unpromoted historical release branches detected in last "
-            f"{CARRYOVER_LOOKBACK_DAYS} days ({len(pending)}): "
+            f"Fail-Closed: multiple unpromoted historical release branches detected ({len(pending)}): "
             f"{listing}. Clear them in chronological order starting with --release-date {pending[0][0].isoformat()}."
         )
     if len(pending) == 1:
         b_date, b_name, ahead_by = pending[0]
+        if b_date == natural_today_date:
+            return BranchSelection(
+                target_date=current_cst_date, today_branch=natural_today, next_branch=natural_next,
+                today_branch_exists=True, selection_status="today_branch",
+                cleared_historical_branches=tuple(cleared_historical),
+            )
         print(f"[release-train] carryover_selected: {b_name} (ahead_by={ahead_by}, next={natural_today})", file=sys.stderr)
         return BranchSelection(
             target_date=b_date, today_branch=b_name, next_branch=natural_today,
             today_branch_exists=True, selection_status="carryover_selected", carryover_from=b_name,
+        )
+    if today_exists:
+        return BranchSelection(
+            target_date=current_cst_date, today_branch=natural_today, next_branch=natural_next,
+            today_branch_exists=True, selection_status="today_branch",
+            cleared_historical_branches=tuple(cleared_historical),
         )
     return BranchSelection(
         target_date=current_cst_date, today_branch=natural_today, next_branch=natural_next,
@@ -119,23 +142,27 @@ def resolve_target_release_branch(
     )
 
 
-def detect_open_prs_requiring_retarget(
+def _detect_open_prs_with_status(
     gh: Any, old_branches: Sequence[str], target_branch: str,
-) -> List[Dict[str, Any]]:
-    """Detect open PRs targeting sealed release branches and warn to retarget."""
+) -> Tuple[List[Dict[str, Any]], bool]:
+    """Detect open PRs targeting sealed release branches and report whether detection completed."""
+    targets = [b for b in old_branches if b and b != target_branch]
+    if not targets:
+        return [], True
     list_fn = getattr(gh, "list_open_prs_by_base", None)
     if not callable(list_fn):
-        return []
-    items, seen = [], set()
-    for old_branch in old_branches:
-        if not old_branch or old_branch == target_branch:
-            continue
+        return [], False
+    items, seen, complete = [], set(), True
+    for old_branch in targets:
         try:
             raw = list_fn(old_branch)
         except Exception as exc:
             print(f"[release-train] WARNING: failed to list open PRs targeting {old_branch}: {exc}", file=sys.stderr)
+            complete = False
             continue
         if not isinstance(raw, list):
+            print(f"[release-train] WARNING: malformed open-PR list for {old_branch}: {type(raw).__name__}", file=sys.stderr)
+            complete = False
             continue
         for entry in raw:
             num_val = entry.get("number") if isinstance(entry, dict) else entry
@@ -148,6 +175,14 @@ def detect_open_prs_requiring_retarget(
     if items:
         pr_list = ", ".join(f"#{it['number']} ({it['old_base']})" for it in items)
         print(f"[release-train] rollover_retarget_required: {pr_list} -> retarget to {target_branch}", file=sys.stderr)
+    return items, complete
+
+
+def detect_open_prs_requiring_retarget(
+    gh: Any, old_branches: Sequence[str], target_branch: str,
+) -> List[Dict[str, Any]]:
+    """Detect open PRs targeting sealed release branches and warn to retarget."""
+    items, _complete = _detect_open_prs_with_status(gh, old_branches, target_branch)
     return items
 
 
@@ -173,8 +208,11 @@ def perform_post_clear_rollover(
                 raise RuntimeError(f"{target_branch}: prot={prot_exc}; lock={lock_exc}; rolled back") from prot_exc
             raise RuntimeError(f"{target_branch}: prot={prot_exc}; lock={lock_exc}; rollback skipped") from prot_exc
         raise RuntimeError(f"{target_branch}: prot={prot_exc}; locked fail-closed") from prot_exc
-    retarget_prs = detect_open_prs_requiring_retarget(gh, sealed, target_branch)
-    return {"rolled_over": True, "sealed_branches": sealed, "active_branch": target_branch, "retarget_required_prs": retarget_prs}
+    retarget_prs, retarget_complete = _detect_open_prs_with_status(gh, sealed, target_branch)
+    return {
+        "rolled_over": True, "sealed_branches": sealed, "active_branch": target_branch,
+        "retarget_required_prs": retarget_prs, "retarget_detection_complete": retarget_complete,
+    }
 
 
 def assert_not_future_release_branch(today_branch: str, now: Optional[datetime] = None) -> date:

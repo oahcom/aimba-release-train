@@ -1178,6 +1178,7 @@ class ReleaseTrainTests(unittest.TestCase):
                      mock.patch.object(rt_mod, "daily_release_branches", return_value=(today_branch_test, "release/2026-12-05")), \
                      mock.patch.object(rt_mod, "daily_release_tag", return_value="v2026.12.04"), \
                      mock.patch.object(GitHubCLI, "branch_exists", return_value=False), \
+                     mock.patch.object(GitHubCLI, "list_release_branches", return_value=[]), \
                      mock.patch.object(GitHubCLI, "set_branch_lock", return_value=None), \
                      mock.patch.object(GitHubCLI, "reconcile_main_protection", return_value=None), \
                      mock.patch.object(GitHubCLI, "ensure_branch", fake_ensure_branch), \
@@ -2046,6 +2047,7 @@ class ReleaseTrainTests(unittest.TestCase):
                 mock.patch.object(rt.GitHubCLI, "reconcile_integration_release_protection", return_value=None),
                 mock.patch.object(rt.GitHubCLI, "list_ready_prs", return_value=[cand]),
                 mock.patch.object(rt.GitHubCLI, "branch_exists", return_value=False),
+                mock.patch.object(rt.GitHubCLI, "list_release_branches", return_value=[]),
                 mock.patch.object(
                     rt.GitHubCLI,
                     "get_check_runs",
