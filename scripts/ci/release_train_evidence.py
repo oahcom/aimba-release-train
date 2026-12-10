@@ -14,6 +14,7 @@ if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
 import release_approval as ra
+from release_train_forward_fix import parse_supersedes_commits, verify_supersedes_prompt_binding
 
 # Machine-verifiable 2/2 independent review evidence marker in PR comments:
 # <!-- AIMBA_REVIEW_EVIDENCE: {"head_sha":"...","worker_session":"...","reviewer_1":"...","reviewer_2":"...","verdict":"APPROVE_2X"} -->
@@ -491,6 +492,9 @@ def make_sqlite_session_verifier(
                     target_repo = (str(evidence.get("repo") or "").strip() or (repo or "").strip())
                     if target_repo and target_repo.lower() not in latest_prompt_text.lower():
                         return False, f"{role} {sid} prompt is not bound to repository {target_repo}"
+                    ok_sup, sup_err = verify_supersedes_prompt_binding(latest_prompt_text, evidence.get("supersedes_commits") or (), role=role, sid=sid, integration_commit_sha=evidence.get("integration_commit_sha") or None)
+                    if not ok_sup:
+                        return False, sup_err
                     ev_p_sha = str(evidence.get(f"{role}_prompt_sha256") or "").strip()
                     if ev_p_sha:
                         actual_p_sha = hashlib.sha256(latest_prompt_text.encode("utf-8")).hexdigest()
@@ -531,19 +535,12 @@ def make_sqlite_session_verifier(
 
 
 def verify_review_evidence(
-    comments: Sequence[str],
-    head_sha: str,
-    *,
+    comments: Sequence[str], head_sha: str, *,
     session_verifier: Optional[Callable[[Dict[str, str], str], Tuple[bool, str]]] = None,
-    pr_number: Optional[int] = None,
-    repo: Optional[str] = None,
+    pr_number: Optional[int] = None, repo: Optional[str] = None,
+    integration_commit_sha: Optional[str] = None,
 ) -> Tuple[bool, str]:
-    """Verify at least one comment carries valid 2/2 independent review evidence for exact head_sha.
-
-    Requires ev_sha >= 12 hex characters matching head_sha. When session_verifier is provided
-    (production mode), validates all 3 sessions (worker + reviewer_1 + reviewer_2), cold-start
-    creation, SHA-bound session.send, durable distinct reply digests, and archived APPROVE verdicts.
-    """
+    """Verify at least one comment carries valid 2/2 independent review evidence for exact head_sha."""
     for body in reversed(comments or []):
         for m in REVIEW_EVIDENCE_RE.finditer(body or ""):
             try:
@@ -567,6 +564,11 @@ def verify_review_evidence(
                 return False, "missing worker_session, reviewer_1, or reviewer_2"
             if len({worker, rev1, rev2}) != 3:
                 return False, "worker_session, reviewer_1, and reviewer_2 must all be distinct"
+            sup_shas, sup_err = parse_supersedes_commits(obj.get("supersedes_commits"), self_sha=head_sha)
+            if sup_err is not None:
+                return False, sup_err
+            if sup_shas and session_verifier is None:
+                return False, "supersedes_commits requires session_verifier to prove dual-SHA 2/2 review binding"
             if session_verifier is not None:
                 ev_map = {
                     "worker_session": worker,
@@ -580,6 +582,8 @@ def verify_review_evidence(
                     "reviewer_2_reply": str(obj.get("reviewer_2_reply") or ""),
                     "pr_number": str(pr_number) if pr_number is not None else "",
                     "repo": repo or "",
+                    "supersedes_commits": list(sup_shas or ()),
+                    "integration_commit_sha": (integration_commit_sha or "").strip(),
                 }
                 ok_s, s_reason = session_verifier(ev_map, head_sha)
                 if not ok_s:

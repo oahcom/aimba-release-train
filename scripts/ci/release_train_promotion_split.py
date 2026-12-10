@@ -30,6 +30,12 @@ from release_train_owner_rejection import (
     validate_rejection_decision,
 )
 from release_train_integration import replay_verified_commits
+from release_train_forward_fix import (
+    chunk_atomic_units,
+    expand_rejected_prs_for_atomic_bundles,
+    group_atomic_candidate_units,
+    resolve_promotion_split_superseding,
+)
 from release_train_integration_evidence import _patch_id, verify_rebased_review_evidence
 from release_train_locking import _clear_tx_checkpoint, _load_tx_checkpoint, _write_tx_checkpoint
 from release_train_phase2 import assert_not_future_release_branch, run_phase2_promotion
@@ -352,7 +358,17 @@ def verify_candidate_evidence(
                 stage="evidence",
                 reason=reason or "review evidence verification failed",
             ))
-    return verified, failures
+    return resolve_promotion_split_superseding(
+        candidates,
+        verified,
+        failures,
+        repo=repo,
+        repo_dir=repo_dir,
+        review_verifier=review_verifier,
+        session_verifier=session_verifier,
+        fetch_commit=fetch_commit,
+        verify_rebased_fn=verify_rebased_review_evidence,
+    )
 
 
 def isolate_and_build_promotion_head(
@@ -391,35 +407,55 @@ def isolate_and_build_promotion_head(
     accepted: List[PromotionCandidate] = []
     ejected: List[IsolatedFailure] = []
     candidate_commits: Dict[Tuple[int, str], List[str]] = {}
-    playable_candidates: List[PromotionCandidate] = []
+    atomic_units: List[Tuple[PromotionCandidate, ...]] = []
     skip_pids = set(promoted_patch_ids or ())
-    for cand in candidates:
-        shas, err = _resolve_candidate_commit_shas(repo_dir, cand, clean_base, exclude_refs=exclude_refs)
-        if err is not None:
-            ejected.append(IsolatedFailure(pr_number=cand.pr_number, sha=cand.sha, stage="replay", reason=err))
+    for unit in group_atomic_candidate_units(candidates, repo_dir=repo_dir):
+        unit_shas: Dict[Tuple[int, str], List[str]] = {}
+        unit_errors: Dict[Tuple[int, str], str] = {}
+        empty_members: List[PromotionCandidate] = []
+        for cand in unit:
+            shas, err = _resolve_candidate_commit_shas(repo_dir, cand, clean_base, exclude_refs=exclude_refs)
+            if err is not None:
+                unit_errors[(cand.pr_number, cand.sha.lower())] = err
+                continue
+            if cand.is_open_pr:
+                filtered_shas: List[str] = []
+                for csha in shas:
+                    pid = _patch_id(csha, repo_dir)
+                    if pid is not None and pid in skip_pids:
+                        continue
+                    if pid is None and _is_empty_commit(repo_dir, csha):
+                        continue
+                    filtered_shas.append(csha)
+                shas = filtered_shas
+            if not shas:
+                empty_members.append(cand)
+                continue
+            unit_shas[(cand.pr_number, cand.sha.lower())] = shas
+        if unit_errors:
+            bundle_reason = "; ".join(f"#{pr}: {r}" for (pr, _), r in unit_errors.items())
+            for cand in unit:
+                reason = unit_errors.get((cand.pr_number, cand.sha.lower())) or f"atomic_bundle_aborted: {bundle_reason}"
+                ejected.append(IsolatedFailure(pr_number=cand.pr_number, sha=cand.sha, stage="replay", reason=reason))
             continue
-        if cand.is_open_pr:
-            filtered_shas: List[str] = []
-            for csha in shas:
-                pid = _patch_id(csha, repo_dir)
-                if pid is not None and pid in skip_pids:
-                    continue
-                if pid is None and _is_empty_commit(repo_dir, csha):
-                    continue
-                filtered_shas.append(csha)
-            shas = filtered_shas
-        if not shas:
+        if empty_members:
+            if unit_shas:
+                missing_prs = ", ".join(f"#{c.pr_number}" for c in empty_members)
+                for cand in unit:
+                    ejected.append(IsolatedFailure(
+                        pr_number=cand.pr_number, sha=cand.sha, stage="replay",
+                        reason=f"atomic_bundle_aborted: member(s) {missing_prs} resolved to zero playable commits",
+                    ))
             continue
-        candidate_commits[(cand.pr_number, cand.sha.lower())] = shas
-        playable_candidates.append(cand)
+        candidate_commits.update(unit_shas)
+        atomic_units.append(unit)
 
     def run_git_for_replay(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
         return _run_git(repo_dir, args)
 
     try:
         _checkout_reset_staging(repo_dir, staging_branch, clean_base)
-        for start in range(0, len(playable_candidates), batch_size):
-            chunk = list(playable_candidates[start : start + batch_size])
+        for chunk_units in chunk_atomic_units(atomic_units, batch_size):
             chunk_base = current_base
             verified_subset_sha: Dict[Tuple[str, ...], str] = {}
             conflict_shas: Set[str] = set()
@@ -465,15 +501,20 @@ def isolate_and_build_promotion_head(
                     verified_subset_sha[tuple(c.sha.lower() for c in subset)] = cand_sha
                 return bool(ok), list(ci_reasons or [])
 
-            ok_items, bad_items = bisect_batch(chunk, test_subset)
-            for bad_cand, reasons in bad_items:
-                stage = "replay" if (bad_cand.pr_number in conflict_prs or bad_cand.sha.lower() in conflict_shas) else "ci"
-                ejected.append(IsolatedFailure(
-                    pr_number=bad_cand.pr_number,
-                    sha=bad_cand.sha,
-                    stage=stage,
-                    reason="; ".join(reasons) or f"{stage} verification failed",
-                ))
+            def test_unit_subset(unit_subset: Sequence[Tuple[PromotionCandidate, ...]]) -> Tuple[bool, List[str]]:
+                return test_subset([c for unit in unit_subset for c in unit])
+
+            ok_units, bad_units = bisect_batch(chunk_units, test_unit_subset)
+            ok_items = [c for unit in ok_units for c in unit]
+            for bad_unit, reasons in bad_units:
+                for bad_cand in bad_unit:
+                    stage = "replay" if (bad_cand.pr_number in conflict_prs or bad_cand.sha.lower() in conflict_shas) else "ci"
+                    ejected.append(IsolatedFailure(
+                        pr_number=bad_cand.pr_number,
+                        sha=bad_cand.sha,
+                        stage=stage,
+                        reason="; ".join(reasons) or f"{stage} verification failed",
+                    ))
 
             if not ok_items:
                 _checkout_reset_staging(repo_dir, staging_branch, chunk_base)
@@ -716,6 +757,12 @@ def promote_decoupled_batch(
             approval_decision,
             active_pr_numbers=accepted_prs,
         )
+        if not batch_block:
+            actionable_rejected = expand_rejected_prs_for_atomic_bundles(
+                actionable_rejected,
+                accepted_candidates,
+                repo_dir=repo_dir,
+            )
         if batch_block:
             diagnostics.append("owner_batch_block")
             return PromotionSplitResult(

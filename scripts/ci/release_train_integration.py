@@ -7,7 +7,15 @@ import inspect
 import re
 import subprocess
 from datetime import date, datetime
+from pathlib import Path
+import sys
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+
+_CI_DIR = str(Path(__file__).resolve().parent)
+if _CI_DIR not in sys.path:
+    sys.path.insert(0, _CI_DIR)
+
+from release_train_forward_fix import resolve_forward_fix_superseding_audit
 
 _PR_SUBJECT_RE = re.compile(
     r"\(#([1-9][0-9]*)\)[ \t.,;:!?]*\Z"
@@ -433,6 +441,14 @@ def audit_integrated_commits(
             record["reason"] = f"audit error: {exc}"
             unverified.append(record)
 
+    verified, unverified = resolve_forward_fix_superseding_audit(
+        commits,
+        verified,
+        unverified,
+        verify_evidence,
+        repo_dir=repo_dir,
+        append_verified_via=_append_verified_via,
+    )
     return verified, unverified
 
 

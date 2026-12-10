@@ -191,7 +191,7 @@ def verify_rebased_review_evidence(
     try:
         ok, reason = review_verifier(
             bodies, head_sha, session_verifier=session_verifier,
-            pr_number=pr_number, repo=repo,
+            pr_number=pr_number, repo=repo, integration_commit_sha=commit_sha,
         )
         if ok:
             reviewed = _ensure_commit(head_sha, repo_dir, fetch_commit)
@@ -262,7 +262,7 @@ def verify_rebased_review_evidence(
         try:
             valid, review_reason = review_verifier(
                 [marker], ev_sha, session_verifier=session_verifier,
-                pr_number=pr_number, repo=repo,
+                pr_number=pr_number, repo=repo, integration_commit_sha=commit_sha,
             )
         except Exception as exc:
             review_reason = f"review verification error: {exc}"
