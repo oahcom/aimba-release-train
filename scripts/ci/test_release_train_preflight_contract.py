@@ -1,4 +1,4 @@
-"""Unit tests for Issue #63 Part 2: preflight, /tmp threshold, hygiene, and CI contract."""
+"""Contract tests for Issue #63 Part 2: preflight, /tmp, hygiene & CI."""
 from __future__ import annotations
 
 import fcntl, io, os, tempfile, unittest
@@ -9,121 +9,117 @@ from unittest import mock
 
 from scripts.ci import chatgpt_eval_dispatch as disp, release_train as rt, release_train_preflight as pf
 
+_U = "http://127.0.0.1:8787/readyz"
+_R = lambda s, b: (lambda *_a, **_k: _Resp(s, b))
+_DU = lambda mb: (lambda _p: SimpleNamespace(free=mb << 20))
+
 
 class _Resp:
-    def __init__(self, status: int, body: str) -> None:
-        self.status, self._b = status, body.encode("utf-8")
-
-    def read(self) -> bytes: return self._b
+    def __init__(self, s: int, b: str) -> None: self.status, self._b = s, b.encode()
+    def read(self, n: int = -1) -> bytes: return self._b if n < 0 else self._b[:n]
     def __enter__(self) -> "_Resp": return self
     def __exit__(self, *_a) -> bool: return False
 
 
 class TestPreflightAndHygieneContract(unittest.TestCase):
-    def test_validate_required_env_vars(self) -> None:
-        got = pf.validate_required_env_vars({"AIMBA_REQUIRED_ENV_VARS": "GH_TOKEN, AIMBA_OWNER_ACCOUNT", "GH_TOKEN": "t", "AIMBA_OWNER_ACCOUNT": "auto"}, required_vars=("GH_TOKEN",))
-        self.assertEqual(got, ("AIMBA_OWNER_ACCOUNT", "GH_TOKEN"))
-        for env, pat in (
-            ({"AIMBA_REQUIRED_ENV_VARS": "GH_TOKEN"}, r"missing required env var.*GH_TOKEN"),
-            ({"AIMBA_TMP_MIN_FREE_MB": "0"}, r"AIMBA_TMP_MIN_FREE_MB"),
-            ({"AIMBA_SO_MCP_READYZ_URL": "ftp://x"}, r"AIMBA_SO_MCP_READYZ_URL"),
-            ({"AIMBA_STAGING_HYGIENE_MODE": "bad"}, r"AIMBA_STAGING_HYGIENE_MODE"),
-        ):
-            with self.assertRaisesRegex(pf.PreflightContractError, pat):
-                pf.validate_required_env_vars(env)
+    def _err(self, pat: str): return self.assertRaisesRegex(pf.PreflightContractError, pat)
+    def _eq(self, a, b): self.assertEqual(a, b)
+    def _ok(self, x): self.assertTrue(x)
 
-    def test_check_tmp_free_space(self) -> None:
-        ok, low = (lambda _p: SimpleNamespace(free=1024 << 20)), (lambda _p: SimpleNamespace(free=128 << 20))
-        self.assertEqual(pf.check_tmp_free_space("/tmp", min_free_mb=512, disk_usage_fn=ok), ("/tmp", 1024, 512))
-        with self.assertRaisesRegex(pf.PreflightContractError, r"128 MiB < 512 MiB"):
-            pf.check_tmp_free_space("/tmp", min_free_mb=512, disk_usage_fn=low)
-        with self.assertRaisesRegex(pf.PreflightContractError, r"disk_usage failed"):
-            pf.check_tmp_free_space("/missing", disk_usage_fn=mock.Mock(side_effect=OSError("enoent")))
+    def test_env(self) -> None:
+        self._eq(pf.validate_required_env_vars({"AIMBA_REQUIRED_ENV_VARS": "GH_TOKEN, AIMBA_OWNER_ACCOUNT", "GH_TOKEN": "t", "AIMBA_OWNER_ACCOUNT": "a"}, required_vars=("GH_TOKEN",)), ("AIMBA_OWNER_ACCOUNT", "GH_TOKEN"))
+        for env, pat in [
+            ({"AIMBA_REQUIRED_ENV_VARS": "GH_TOKEN"}, r"missing required.*GH_TOKEN"),
+            ({"AIMBA_TMP_MIN_FREE_MB": "0"}, r"MIN_FREE_MB"),
+            ({"AIMBA_STAGING_HYGIENE_MODE": "bad"}, r"HYGIENE_MODE"),
+            *[({"AIMBA_SO_MCP_READYZ_TIMEOUT_SECONDS": v}, r"TIMEOUT") for v in ("inf", "-inf", "nan")],
+            *[({"AIMBA_SO_MCP_READYZ_URL": u}, r"READYZ_URL") for u in ("ftp://x", "http://", "https:///r")],
+        ]:
+            with self._err(pat): pf.validate_required_env_vars(env)
 
-    def test_check_so_mcp_readyz(self) -> None:
+    def test_tmp(self) -> None:
+        self._eq(pf.check_tmp_free_space("/tmp", min_free_mb=512, disk_usage_fn=_DU(1024)), ("/tmp", 1024, 512))
+        with self._err(r"128 MiB < 512 MiB"): pf.check_tmp_free_space("/tmp", min_free_mb=512, disk_usage_fn=_DU(128))
+        with self._err(r"disk_usage failed"): pf.check_tmp_free_space("/x", disk_usage_fn=mock.Mock(side_effect=OSError("e")))
+
+    def test_readyz(self) -> None:
         seen: list[str] = []
-        ok_open = lambda u, timeout=5.0: (seen.append(u), _Resp(200, '{"ready": true, "worker_ready": true}'))[1]
-        self.assertTrue(pf.check_so_mcp_readyz("http://127.0.0.1:8787/readyz", opener=ok_open)["ready"])
-        self.assertEqual(seen, ["http://127.0.0.1:8787/readyz?require_worker=1"])
-        for opener, pat in (
-            (lambda *_a, **_k: _Resp(503, "{}"), r"HTTP 503"),
-            (lambda *_a, **_k: _Resp(200, "bad"), r"invalid JSON"),
-            (lambda *_a, **_k: _Resp(200, '{"ready": false}'), r"ready=false"),
-            (lambda *_a, **_k: _Resp(200, '{"worker_ready": false}'), r"worker_ready=false"),
-            (lambda *_a, **_k: _Resp(200, '{"status": "degraded"}'), r"status=degraded"),
-            (mock.Mock(side_effect=OSError("refused")), r"unreachable"),
+        ok_o = lambda u, timeout=5.0: (seen.append(u), _Resp(200, '{"ready":true,"worker_ready":true}'))[1]
+        for raw, exp in ((_U, f"{_U}?require_worker=1"), (f"{_U}?require_worker=0", f"{_U}?require_worker=1"), (f"{_U}?k=v&require_worker=false", f"{_U}?k=v&require_worker=1")):
+            seen.clear(); self._ok(pf.check_so_mcp_readyz(raw, opener=ok_o)["ready"]); self._eq(seen, [exp])
+        for st in ("ok", "healthy", "ready"):
+            self._eq(pf.check_so_mcp_readyz(_U, opener=_R(200, f'{{"status":"{st}"}}'))["status"], st)
+        for u in ("ftp://x", "http://", "https:///r"):
+            with self._err(r"invalid readyz URL"): pf.check_so_mcp_readyz(u, opener=ok_o)
+        for t in (float("inf"), float("nan"), 0.0):
+            with self._err(r"timeout_seconds"): pf.check_so_mcp_readyz(_U, timeout_seconds=t, opener=ok_o)
+        for op, pat in (
+            (_R(503, "{}"), r"HTTP 503"), (_R(200, ""), r"empty JSON"), (_R(200, "bad"), r"invalid JSON"),
+            (_R(200, "{}"), r"empty or non-object"), (_R(200, '{"status":"starting"}'), r"status=starting"),
+            (_R(200, '{"status":"degraded"}'), r"status=degraded"), (_R(200, '{"ready":false}'), r"ready=false"),
+            (_R(200, '{"ready":"false"}'), r"ready='false'"), (_R(200, '{"ready":0}'), r"ready=0"),
+            (_R(200, '{"worker_ready":false}'), r"worker_ready=false"), (_R(200, '{"foo":"bar"}'), r"no positive"),
+            (mock.Mock(side_effect=OSError("e")), r"unreachable"),
         ):
-            with self.assertRaisesRegex(pf.PreflightContractError, pat):
-                pf.check_so_mcp_readyz("http://127.0.0.1:8787/readyz?require_worker=1", opener=opener)
+            with self._err(pat): pf.check_so_mcp_readyz(f"{_U}?require_worker=1", opener=op)
 
-    def test_run_startup_preflight(self) -> None:
-        ok_u, ok_o = (lambda _p: SimpleNamespace(free=2048 << 20)), (lambda _u, timeout=5.0: _Resp(200, '{"ready": true}'))
+    def test_preflight(self) -> None:
         rep = pf.run_startup_preflight(
-            {"AIMBA_SO_MCP_READYZ_URL": "http://127.0.0.1:8787/readyz", "AIMBA_TMP_MIN_FREE_MB": "256"},
-            dry_run=False, chatgpt_eval_cmd="python3 disp.py", verify_baseline_fn=lambda *_a, **_k: 0,
-            resolve_baseline_path_fn=lambda _e: Path("/var/lib/aimba/baseline_digest.md"), disk_usage_fn=ok_u, readyz_opener=ok_o,
+            {"AIMBA_SO_MCP_READYZ_URL": _U, "AIMBA_TMP_MIN_FREE_MB": "256"}, chatgpt_eval_cmd="d.py",
+            verify_baseline_fn=lambda *_a, **_k: 0, resolve_baseline_path_fn=lambda _e: Path(pf.EXPECTED_BASELINE_DIGEST_PATH),
+            disk_usage_fn=_DU(2048), readyz_opener=_R(200, '{"ready":true}'),
         )
-        self.assertTrue(rep.baseline_checked and rep.readyz_checked and rep.tmp_min_free_mb == 256)
-        with self.assertRaisesRegex(RuntimeError, r"baseline_digest contract check failed \(exit_code=4"):
-            pf.run_startup_preflight({}, dry_run=False, chatgpt_eval_cmd="python3 disp.py", verify_baseline_fn=lambda *_a, **_k: 4, disk_usage_fn=ok_u)
+        self._ok(rep.baseline_checked and rep.readyz_checked and rep.tmp_min_free_mb == 256)
+        with self.assertRaisesRegex(RuntimeError, r"exit_code=4"):
+            pf.run_startup_preflight({}, chatgpt_eval_cmd="d.py", verify_baseline_fn=lambda *_a, **_k: 4, disk_usage_fn=_DU(2048))
         self.assertFalse(pf.run_startup_preflight({}, dry_run=True, disk_usage_fn=mock.Mock(side_effect=AssertionError())).baseline_checked)
 
-    def test_try_finally_lock_and_temp_cleanup(self) -> None:
+    def test_lock_and_tmp_cleanup(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            f1 = os.open(str(root / "train.lock"), os.O_CREAT | os.O_RDWR, 0o600)
-            f2 = os.open(str(root / "train.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+            r, fl, ex, p = Path(td), fcntl.flock, fcntl.LOCK_EX | fcntl.LOCK_NB, "aimba-release-train-"
+            f1, f2 = (os.open(str(r / "t.lock"), os.O_CREAT | os.O_RDWR, 0o600) for _ in range(2))
             try:
-                fcntl.flock(f1, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                with self.assertRaises(BlockingIOError):
-                    fcntl.flock(f2, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                pf.release_flock_safely(f1)
-                fcntl.flock(f2, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                pf.release_flock_safely(f2)
-            finally:
-                os.close(f1); os.close(f2)
-            ws_path = ""
+                fl(f1, ex)
+                with self.assertRaises(BlockingIOError): fl(f2, ex)
+                pf.release_flock_safely(f1); fl(f2, ex); pf.release_flock_safely(f2)
+            finally: os.close(f1); os.close(f2)
+            wp = ""
             with self.assertRaises(RuntimeError):
-                with pf.managed_temp_workspace(prefix="aimba-release-train-", base_dir=td) as ws:
-                    ws_path = ws
-                    (Path(ws) / "m.txt").write_text("x", encoding="utf-8")
-                    raise RuntimeError("boom")
-            self.assertFalse(Path(ws_path).exists())
-            old_d, fresh_d, other_d = root / "aimba-release-train-old", root / "aimba-release-train-fresh", root / "other"
-            for d in (old_d, fresh_d, other_d): d.mkdir()
-            sym = root / "aimba-release-train-link"
-            os.symlink(other_d, sym)
-            os.utime(old_d, (1000.0, 1000.0)); os.utime(fresh_d, (99500.0, 99500.0))
-            rep = pf.cleanup_stale_temp_dirs(root, max_age_seconds=3600.0, now=100000.0)
-            self.assertEqual((rep.removed, rep.skipped), (("aimba-release-train-old",), ("aimba-release-train-fresh",)))
-            self.assertFalse(old_d.exists()); self.assertTrue(fresh_d.exists() and other_d.exists() and sym.is_symlink())
+                with pf.managed_temp_workspace(prefix=p, base_dir=td) as ws:
+                    wp = ws; (Path(ws) / "m").write_text("x"); raise RuntimeError("boom")
+            self._ok(not Path(wp).exists())
+            od, fd, xd = r / f"{p}old", r / f"{p}fresh", r / "other"
+            for d in (od, fd, xd): d.mkdir()
+            sym = r / f"{p}link"; os.symlink(xd, sym)
+            os.utime(od, (1e3, 1e3)); os.utime(fd, (995e2, 995e2))
+            rep = pf.cleanup_stale_temp_dirs(r, max_age_seconds=3600.0, now=1e5)
+            self._eq((rep.removed, rep.skipped), ((f"{p}old",), (f"{p}fresh",)))
+            self._ok(not od.exists() and fd.exists() and xd.exists() and sym.is_symlink())
 
-    def test_stale_staging_branch_audit_and_prune(self) -> None:
-        s1, s2, s3, s4 = "1" * 40, "2" * 40, "3" * 40, "4" * 40
-        ls = "\n".join([f"{s1}\trefs/heads/release-staging/2026-12-08", f"{s2}\trefs/heads/release-staging/split-2026-12-09-abc", f"{s3}\trefs/heads/release-staging/2026-12-10", f"{s4}\trefs/heads/release/2026-12-08"])
-        now = datetime(2026, 12, 10, 15, 0, tzinfo=pf.CST)
-        gh_w = mock.Mock(); gh_w._git_remote.return_value = ls
-        rw = pf.audit_and_clean_stale_staging_branches(gh_w, repo_dir="/tmp", active_staging_branches=("release-staging/2026-12-10",), now=now)
-        self.assertEqual((rw.stale_branches, rw.deleted_branches), (("release-staging/2026-12-08", "release-staging/split-2026-12-09-abc"), ()))
+    def test_staging_hygiene(self) -> None:
+        p = "release-staging/"
+        refs = (f"{p}2026-12-08", f"{p}split-2026-12-09-abc", f"{p}2026-12-10", "release/2026-12-08", f"{p}manual-verify", f"{p}2026-99-99")
+        ls = "\n".join(f"{str(i) * 40}\trefs/heads/{b}" for i, b in enumerate(refs, 1))
+        now, exp = datetime(2026, 12, 10, 15, 0, tzinfo=pf.CST), (f"{p}2026-12-08", f"{p}split-2026-12-09-abc")
+        gh = mock.Mock(); gh._git_remote.return_value = ls
+        rw = pf.audit_and_clean_stale_staging_branches(gh, repo_dir="/tmp", active_staging_branches=(f"{p}2026-12-10",), now=now)
+        self._eq((rw.stale_branches, rw.deleted_branches), (exp, ()))
+        self._ok({f"{p}manual-verify", f"{p}2026-99-99"} <= set(rw.active_branches))
         pushes: list[list[str]] = []
-        gh_p = mock.Mock(); gh_p._git_remote.side_effect = lambda args, **_k: ls if args[0] == "ls-remote" else (pushes.append(args), "")[1]
-        rp = pf.audit_and_clean_stale_staging_branches(gh_p, repo_dir="/tmp", active_staging_branches=("release-staging/2026-12-10",), delete_stale=True, now=now)
-        self.assertEqual(rp.deleted_branches, ("release-staging/2026-12-08", "release-staging/split-2026-12-09-abc"))
-        self.assertIn(f"--force-with-lease=refs/heads/release-staging/2026-12-08:{s1}", pushes[0])
-        self.assertTrue(all("refs/heads/release/2026-12-08" not in " ".join(p) for p in pushes))
+        gh._git_remote.side_effect = lambda a, **_k: ls if a[0] == "ls-remote" else (pushes.append(a), "")[1]
+        rp = pf.audit_and_clean_stale_staging_branches(gh, repo_dir="/tmp", active_staging_branches=(f"{p}2026-12-10",), delete_stale=True, now=now)
+        self._eq(rp.deleted_branches, exp)
+        self._eq(pushes[0], ["push", f"--force-with-lease=refs/heads/{p}2026-12-08:{'1'*40}", "origin", "--", f":refs/heads/{p}2026-12-08"])
+        self._ok(all(x not in " ".join(c) for c in pushes for x in ("release/2026-12-08", "manual-verify", "2026-99-99")))
 
-    def test_ci_contract_check(self) -> None:
+    def test_ci_contract(self) -> None:
         res = pf.run_ci_contract_check()
-        self.assertTrue(res["ok"] and res["baseline_digest_path"] == "/var/lib/aimba/baseline_digest.md")
-        with mock.patch("sys.stdout", new=io.StringIO()):
-            self.assertEqual(pf.main(["--ci-contract-check"]), 0)
-        with mock.patch.object(disp, "DEFAULT_BASELINE_DIGEST_PATH", "/var/lib/aimba/baseline_digest.json"):
-            with self.assertRaisesRegex(pf.PreflightContractError, r"DEFAULT_BASELINE_DIGEST_PATH"):
-                pf.run_ci_contract_check()
-            with mock.patch("sys.stderr", new=io.StringIO()):
-                self.assertEqual(pf.main(["--ci-contract-check"]), 1)
-        self.assertTrue(hasattr(rt, "run_startup_preflight"))
-
+        self._ok(res["ok"] and res["baseline_digest_path"] == pf.EXPECTED_BASELINE_DIGEST_PATH)
+        with mock.patch("sys.stdout", new=io.StringIO()): self._eq(pf.main(["--ci-contract-check"]), 0)
+        with mock.patch.object(disp, "DEFAULT_BASELINE_DIGEST_PATH", "/x.json"):
+            with self._err(r"DEFAULT_BASELINE_DIGEST_PATH"): pf.run_ci_contract_check()
+            with mock.patch("sys.stderr", new=io.StringIO()): self._eq(pf.main(["--ci-contract-check"]), 1)
+        self._ok(hasattr(rt, "run_startup_preflight"))
 
 if __name__ == "__main__":
     unittest.main()

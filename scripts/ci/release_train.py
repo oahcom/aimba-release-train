@@ -187,10 +187,10 @@ def run_release_train(
     lock_fd = _open_lock_file(lock_path)
     with (
         os.fdopen(lock_fd, "r+", encoding="utf-8") as lf,
+        contextlib.ExitStack() as release_guard,
         rts.train_status_scope(
             lock_file, dry_run=dry_run, status_file=status_file
         ) as _train_status,
-        contextlib.ExitStack() as release_guard,
     ):
         _acquire_flock_with_retry(
             lf.fileno(), lock_file=lock_file, timeout_seconds=30.0
