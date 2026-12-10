@@ -631,8 +631,10 @@ def promote_decoupled_batch(
         except Exception:
             pass
     today_resolved = _run_git(repo_dir, ["rev-parse", "--verify", f"{today_remote_ref}^{{commit}}"])
+    today_snapshot_sha: Optional[str] = None
     if today_resolved.returncode == 0 and _HEX40_RE.fullmatch(today_resolved.stdout.strip()):
-        exclude_refs_list.append(today_resolved.stdout.strip().lower())
+        today_snapshot_sha = today_resolved.stdout.strip().lower()
+        exclude_refs_list.append(today_snapshot_sha)
     exclude_refs = tuple(exclude_refs_list)
 
     fetch_commit = fetch_candidate_commit or (
@@ -867,6 +869,7 @@ def promote_decoupled_batch(
         ejected=[{"number": f.pr_number, "reason": f"{f.stage}: {f.reason}"} for f in all_ejected],
         skipped=[(c.pr_number, "already_promoted_patch_id") for c in skipped_idempotent],
     )
+    effective_partial = bool(partial_batch) or isolated_integrated or owner_isolated_any
     phase2_tx: Dict[str, Any] = {
         "repo": repo,
         "today_branch": today_branch,
@@ -877,8 +880,10 @@ def promote_decoupled_batch(
         "accepted": accepted_prs,
         "release_notes": release_notes,
         "completed_stages": [],
-        "partial_batch": bool(partial_batch) or isolated_integrated or owner_isolated_any,
+        "partial_batch": effective_partial,
     }
+    if today_snapshot_sha is not None and not effective_partial:
+        phase2_tx["expected_today_sha"] = today_snapshot_sha
     write_tx_checkpoint(lock_path, phase2_tx)
     if on_promotion_started is not None:
         on_promotion_started()

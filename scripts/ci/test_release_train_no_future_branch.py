@@ -211,7 +211,7 @@ class ReleaseTrainNoFutureBranchTests(unittest.TestCase):
             self.assertFalse(result["promoted"])
             self.assertEqual(result["approval_status"], "no_changes")
             self.assertEqual(ensure_calls, [])
-            self.assertIn((today, True), protection_calls)
+            self.assertNotIn((today, True), protection_calls)
             self.assertIn((today, False), protection_calls)
             self.assertFalse(any(br == nxt for br, _locked in protection_calls))
 

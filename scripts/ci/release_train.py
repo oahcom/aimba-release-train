@@ -249,11 +249,12 @@ def run_release_train(
                     "the strict 2/2 evidence gate cannot be bypassed"
                 )
             integration_sess_verifier = make_sqlite_session_verifier(Path(session_db), repo=repo)
-            # Freeze the daytime integration branch before inspecting its contents.
+            # Phase 1 only freezes the review snapshot (target_sha); never lock today_branch
+            # during the long Owner Review window. Keep cleanup registered so abnormal Phase 1
+            # exits without a Phase 2 checkpoint deterministically ensure today_branch is unlocked.
             if not dry_run:
                 active_required_for_unlock = load_required_checks()
                 release_guard.callback(_unlock_today_branch_if_unpromoted)
-                gh.reconcile_integration_release_protection(today_branch, active_required_for_unlock, locked=True)
         prs = gh.list_ready_prs(today_branch=today_branch if today_branch_exists else None)
         eligible, skipped = select_eligible_prs(prs, require_review_evidence=require_review_evidence, session_verifier=sess_verifier)
 
