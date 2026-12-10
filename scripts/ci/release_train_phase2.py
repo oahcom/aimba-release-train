@@ -169,7 +169,7 @@ def _is_branch_content_absorbed_in_main(
         return False, "compare_files_unavailable"
     if len(files) == 0:
         mb_tree = _extract_tree_sha(main_compare.get("merge_base_commit"))
-        if mb_tree is not None and mb_tree == head_tree_sha:
+        if mb_tree is not None and mb_tree == head_tree_sha and main_tree_sha == head_tree_sha:
             return True, "zero_diff_tree_equal"
         return False, "empty_files_unverifiable"
     if len(files) > MAX_ABSORPTION_CHECK_FILES:
@@ -194,6 +194,9 @@ def _is_branch_content_absorbed_in_main(
             if m_state != "blob" or m_sha != h_sha or m_mode != h_mode:
                 return False, f"file_or_mode_mismatch:{filename}:{m_state}"
         elif status == "removed":
+            h_state, _, _ = _lookup_tree_entry(gh, head_tree_sha, filename, tree_cache)
+            if h_state != "missing":
+                return False, f"removed_branch_file_still_present_or_unverifiable:{filename}:{h_state}"
             m_state, _, _ = _lookup_tree_entry(gh, main_tree_sha, filename, tree_cache)
             if m_state != "missing":
                 return False, f"removed_file_still_present_or_unverifiable:{filename}:{m_state}"
@@ -206,6 +209,9 @@ def _is_branch_content_absorbed_in_main(
                 return False, f"malformed_self_rename:{filename}"
             if not isinstance(blob_sha, str) or not _HEX40_RE.fullmatch(blob_sha):
                 return False, f"invalid_branch_blob_sha:{filename}"
+            h_prev_state, _, _ = _lookup_tree_entry(gh, head_tree_sha, prev_name, tree_cache)
+            if h_prev_state != "missing":
+                return False, f"renamed_branch_source_still_present_or_unverifiable:{prev_name}:{h_prev_state}"
             prev_state, _, _ = _lookup_tree_entry(gh, main_tree_sha, prev_name, tree_cache)
             if prev_state != "missing":
                 return False, f"renamed_source_still_present_or_unverifiable:{prev_name}:{prev_state}"

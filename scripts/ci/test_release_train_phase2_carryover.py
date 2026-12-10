@@ -285,6 +285,98 @@ class TestPhase2CarryoverOrphanAbsorption(unittest.TestCase):
         )
         self.assertEqual(resolve_target_release_branch(gh_both, now=self.midnight_now).selection_status, "branch_missing")
 
+    def test_empty_files_diverged_main_fails_closed_and_equal_main_passes(self) -> None:
+        """P1-1: len(files)==0 must Fail-Closed when main diverged from merge_base/head tree."""
+        mt_sha, mt = _build_trees({"a.py": _b(SHA_A), "main_only.py": _b(SHA_B)}, seed=900)
+        b06_sha, t06 = _build_trees({"a.py": _b(SHA_A)}, seed=920)
+        b10_sha, t10 = _build_trees({"a.py": _b(SHA_C)}, seed=940)
+        trees = _merge(mt, t06, t10)
+
+        # Negative: main diverged (main_tree != head_tree) even though mb_tree == head_tree.
+        diverged_cmp = _cmp([], main_tree=mt_sha, head_tree=b06_sha, mb_tree=b06_sha)
+        gh_div = _FakeGH(
+            branches={B06, B10},
+            compares={
+                ("main", B06): diverged_cmp,
+                ("main", B10): _cmp([_f("a.py", "modified", SHA_C)], main_tree=mt_sha, head_tree=b10_sha),
+                (B10, B06): {"ahead_by": 1},
+            },
+            trees=trees,
+        )
+        ok, reason = _is_branch_content_absorbed_in_main(gh_div, B06, diverged_cmp)
+        self.assertFalse(ok)
+        self.assertEqual(reason, "empty_files_unverifiable")
+        with self.assertRaisesRegex(RuntimeError, FC_RE):
+            resolve_target_release_branch(gh_div, now=self.midnight_now)
+
+        # Negative: main_tree == head_tree but mb_tree != head_tree must also Fail-Closed.
+        ok_mb, reason_mb = _is_branch_content_absorbed_in_main(
+            gh_div, B06, _cmp([], main_tree=mt_sha, head_tree=mt_sha, mb_tree=b06_sha),
+        )
+        self.assertFalse(ok_mb)
+        self.assertEqual(reason_mb, "empty_files_unverifiable")
+
+        # Positive: main_tree == head_tree == mb_tree skips zero-diff branch and selects B10.
+        gh_eq = _FakeGH(
+            branches={B06, B10},
+            compares={
+                ("main", B06): _cmp([], main_tree=mt_sha, head_tree=mt_sha, mb_tree=mt_sha),
+                ("main", B10): _cmp([_f("a.py", "modified", SHA_C)], main_tree=mt_sha, head_tree=b10_sha),
+                (B10, B06): {"ahead_by": 1},
+            },
+            trees=trees,
+        )
+        sel = resolve_target_release_branch(gh_eq, now=self.midnight_now)
+        self.assertEqual(sel.today_branch, B10)
+        self.assertEqual(sel.selection_status, "carryover_selected")
+
+    def test_removed_and_renamed_old_path_checked_in_branch_head_tree(self) -> None:
+        """P1-2: removed/renamed old paths must also be missing in branch HEAD tree."""
+        mt_sha, mt = _build_trees({"docs/new.md": _b(SHA_D), "active.txt": _b(SHA_A)}, seed=1000)
+        b10_sha, t10 = _build_trees({"active.txt": _b(SHA_B)}, seed=1020)
+
+        # Negative 1: removed path missing in main, but still present in branch HEAD.
+        b06_rem_sha, t06_rem = _build_trees({"docs/old.md": _b(SHA_C)}, seed=1040)
+        gh_rem = _pair_gh(
+            [_f("docs/old.md", "removed", SHA_C)],
+            [_f("active.txt", "modified", SHA_B)],
+            mt_sha, b06_rem_sha, b10_sha, _merge(mt, t06_rem, t10),
+        )
+        ok, reason = _is_branch_content_absorbed_in_main(gh_rem, B06, gh_rem._compares[("main", B06)])
+        self.assertFalse(ok)
+        self.assertIn("removed_branch_file_still_present_or_unverifiable", reason)
+        with self.assertRaisesRegex(RuntimeError, FC_RE):
+            resolve_target_release_branch(gh_rem, now=self.midnight_now)
+
+        # Negative 2: renamed previous_filename missing in main, but still present in branch HEAD.
+        b06_ren_sha, t06_ren = _build_trees(
+            {"docs/old.md": _b(SHA_D), "docs/new.md": _b(SHA_D)}, seed=1060,
+        )
+        gh_ren = _pair_gh(
+            [_f("docs/new.md", "renamed", SHA_D, previous_filename="docs/old.md")],
+            [_f("active.txt", "modified", SHA_B)],
+            mt_sha, b06_ren_sha, b10_sha, _merge(mt, t06_ren, t10),
+        )
+        ok, reason = _is_branch_content_absorbed_in_main(gh_ren, B06, gh_ren._compares[("main", B06)])
+        self.assertFalse(ok)
+        self.assertIn("renamed_branch_source_still_present_or_unverifiable", reason)
+        with self.assertRaisesRegex(RuntimeError, FC_RE):
+            resolve_target_release_branch(gh_ren, now=self.midnight_now)
+
+        # Positive: both removed and renamed old paths are missing in both branch HEAD and main.
+        b06_ok_sha, t06_ok = _build_trees({"docs/new.md": _b(SHA_D)}, seed=1080)
+        gh_ok = _pair_gh(
+            [
+                _f("docs/gone.md", "removed", SHA_C),
+                _f("docs/new.md", "renamed", SHA_D, previous_filename="docs/old.md"),
+            ],
+            [_f("active.txt", "modified", SHA_B)],
+            mt_sha, b06_ok_sha, b10_sha, _merge(mt, t06_ok, t10),
+        )
+        ok, reason = _is_branch_content_absorbed_in_main(gh_ok, B06, gh_ok._compares[("main", B06)])
+        self.assertTrue(ok)
+        self.assertEqual(reason, "all_2_files_identical_in_main")
+
 
 if __name__ == "__main__":
     unittest.main()
