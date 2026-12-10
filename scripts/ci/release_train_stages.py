@@ -209,7 +209,7 @@ def stage_promotion_and_rotation(
         ahead_by = cmp_res.get("ahead_by") if isinstance(cmp_res, dict) else None
         if type(ahead_by) is int and ahead_by == 0:
             rollover = rt.perform_post_clear_rollover(
-                pf.gh, sealed_branches=(pf.today_branch,),
+                pf.gh, sealed_branches=tuple(dict.fromkeys((pf.today_branch, *pf.branch_sel.cleared_historical_branches))),
                 target_branch=pf.next_branch, target_sha=ap.last_good_sha, required_checks=au.active_required,
             )
     return PromotionStageResult(True, tag, rollover_info=rollover)

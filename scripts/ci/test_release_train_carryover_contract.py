@@ -419,14 +419,45 @@ class TestBaselineDigestAndCarryoverContract(unittest.TestCase):
             gh_bad.fast_forward_branch.assert_not_called()
             self.assertEqual(bad_prot, [("release/2026-12-09", True), ("release/2026-12-10", True)])
 
-        # Post-fast-forward SHA mismatch must also fail-closed
-        gh_mm = mock.Mock(dry_run=False)
-        gh_mm.ensure_branch.return_value = False
-        gh_mm.get_branch_sha.side_effect = [old_sha, old_sha, "3" * 40]
-        gh_mm.compare_branches.return_value = {"status": "ahead", "behind_by": 0, "ahead_by": 1}
-        gh_mm.brief_unlock.return_value = contextlib.nullcontext()
-        with self.assertRaisesRegex(RuntimeError, "post-rollover SHA.*locked fail-closed"):
-            perform_post_clear_rollover(
-                gh_mm, sealed_branches=("release/2026-12-09",), target_branch="release/2026-12-10",
-                target_sha=new_sha, required_checks=("rt-gates",),
-            )
+            # Post-fast-forward SHA mismatch must also fail-closed
+            gh_mm = mock.Mock(dry_run=False)
+            gh_mm.ensure_branch.return_value = False
+            gh_mm.get_branch_sha.side_effect = [old_sha, old_sha, "3" * 40]
+            gh_mm.compare_branches.return_value = {"status": "ahead", "behind_by": 0, "ahead_by": 1}
+            gh_mm.brief_unlock.return_value = contextlib.nullcontext()
+            with self.assertRaisesRegex(RuntimeError, "post-rollover SHA.*locked fail-closed"):
+                perform_post_clear_rollover(
+                    gh_mm, sealed_branches=("release/2026-12-09",), target_branch="release/2026-12-10",
+                    target_sha=new_sha, required_checks=("rt-gates",),
+                )
+
+    def test_p1_carryover_preserves_and_seals_cleared_historical_branches(self) -> None:
+        gh = mock.Mock()
+        gh.branch_exists.side_effect = lambda br: br in ("release/2026-12-07", "release/2026-12-08")
+        gh.list_release_branches.return_value = ["release/2026-12-07", "release/2026-12-08"]
+        gh.compare_branches.side_effect = lambda _base, br: {"ahead_by": 0} if br == "release/2026-12-07" else {"ahead_by": 2}
+        now = datetime(2026, 12, 10, 8, 0, tzinfo=CST)
+        sel = resolve_target_release_branch(gh, now=now)
+        self.assertEqual(sel.selection_status, "carryover_selected")
+        self.assertEqual(sel.today_branch, "release/2026-12-08")
+        self.assertEqual(sel.cleared_historical_branches, ("release/2026-12-07",))
+        cfg = TrainRunConfig("o/t", False, Path("/tmp/l"), 60, 4, True, None, None, None, 0)
+        au = IntegrationAuditContext("/tmp/w", "a" * 40, "a" * 40, "release-staging/2026-12-08", ("c",), (), False, {})
+        ap = ApprovalStageResult("b" * 40, (101,), None, (), (), "A", True, "v2026.12.08")
+        gh_stage = mock.Mock(compare_branches=mock.Mock(return_value={"ahead_by": 0}))
+        pf = PreflightContext(cfg, gh_stage, sel, sel.target_date, now, sel.today_branch, sel.next_branch, "v2026.12.08", True, None, None, (), ())
+        sealed_seen: list[tuple[str, ...]] = []
+        with mock.patch.object(rt, "perform_post_clear_rollover", side_effect=lambda _g, *, sealed_branches, **_kw: sealed_seen.append(tuple(sealed_branches)) or {"rolled_over": True}):
+            res = stage_promotion_and_rotation(pf, au, ap, on_promotion_started=lambda: None, ejected=[], rt=rt)
+        self.assertTrue(res.promoted)
+        self.assertEqual(sealed_seen, [("release/2026-12-08", "release/2026-12-07")])
+
+    def test_p2_malformed_retarget_pr_entry_marks_detection_incomplete(self) -> None:
+        gh = mock.Mock(dry_run=False, ensure_branch=mock.Mock(return_value=True), get_branch_sha=mock.Mock(return_value="c" * 40))
+        gh.list_open_prs_by_base.return_value = [{"number": 42}, {"number": "bad"}, {"number": 42}]
+        info = perform_post_clear_rollover(
+            gh, sealed_branches=("release/2026-12-09",), target_branch="release/2026-12-10",
+            target_sha="c" * 40, required_checks=("c",),
+        )
+        self.assertFalse(info["retarget_detection_complete"])
+        self.assertEqual(info["retarget_required_prs"], [{"number": 42, "old_base": "release/2026-12-09", "target_base": "release/2026-12-10"}])

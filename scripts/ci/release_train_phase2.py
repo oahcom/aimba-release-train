@@ -128,6 +128,7 @@ def resolve_target_release_branch(
         return BranchSelection(
             target_date=b_date, today_branch=b_name, next_branch=natural_today,
             today_branch_exists=True, selection_status="carryover_selected", carryover_from=b_name,
+            cleared_historical_branches=tuple(cleared_historical),
         )
     if today_exists:
         return BranchSelection(
@@ -166,8 +167,12 @@ def _detect_open_prs_with_status(
             continue
         for entry in raw:
             num_val = entry.get("number") if isinstance(entry, dict) else entry
+            if type(num_val) is not int:
+                print(f"[release-train] WARNING: malformed open-PR entry for {old_branch}: {entry!r}", file=sys.stderr)
+                complete = False
+                continue
             key = (old_branch, num_val)
-            if type(num_val) is not int or key in seen:
+            if key in seen:
                 continue
             seen.add(key)
             items.append({"number": num_val, "old_base": old_branch, "target_base": target_branch})
