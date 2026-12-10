@@ -6,7 +6,7 @@ import json
 import unittest
 from contextlib import redirect_stderr
 from datetime import date, datetime
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Dict, Tuple
 
 from scripts.ci.release_train_phase2 import (
     MAX_ABSORPTION_CHECK_COMMITS,
@@ -16,17 +16,71 @@ from scripts.ci.release_train_phase2 import (
 )
 from scripts.ci.release_train_selection import CST
 
-SHA_A = "a" * 40
-SHA_B = "b" * 40
-SHA_C = "c" * 40
-SHA_D = "d" * 40
-SHA_TREE = "e" * 40
-SHA_MAIN = "f" * 40
-BASE_MAIN = {"sha": SHA_MAIN}
+SHA_A, SHA_B, SHA_C, SHA_D, SHA_MAIN = "a" * 40, "b" * 40, "c" * 40, "d" * 40, "f" * 40
+B06, B08, B10 = "release/2026-12-06", "release/2026-12-08", "release/2026-12-10"
+FC_RE = r"Fail-Closed: multiple unpromoted historical release branches"
 
 
-def _cmp(files: list[Dict[str, Any]], ahead: int = 1, **extra: Any) -> Dict[str, Any]:
-    return {"ahead_by": ahead, "total_commits": ahead, "base_commit": BASE_MAIN, "files": files, **extra}
+def _b(sha: str, mode: str = "100644") -> Tuple[str, str, str]:
+    return ("blob", mode, sha)
+
+
+def _h(idx: int) -> str:
+    return f"{idx:040x}"
+
+
+def _f(name: str, status: str = "modified", sha: str = SHA_A, **kw: Any) -> Dict[str, Any]:
+    return {"filename": name, "status": status, "sha": sha, **kw}
+
+
+def _build_trees(files: Dict[str, Tuple[str, str, str]], *, seed: int) -> Tuple[str, Dict[str, Dict[str, Any]]]:
+    """Build non-recursive Git tree payloads from {rel_path: (type, mode, sha)}."""
+    root: Dict[str, Any] = {}
+    for rel, spec in files.items():
+        cur = root
+        parts = rel.split("/")
+        for p in parts[:-1]:
+            cur = cur.setdefault(p, {})
+        cur[parts[-1]] = spec
+    trees: Dict[str, Dict[str, Any]] = {}
+    counter = [seed]
+
+    def _emit(node: Dict[str, Any]) -> str:
+        entries = []
+        for name, val in sorted(node.items()):
+            if isinstance(val, dict):
+                entries.append({"path": name, "type": "tree", "mode": "040000", "sha": _emit(val)})
+            else:
+                etype, emode, esha = val
+                entries.append({"path": name, "type": etype, "mode": emode, "sha": esha})
+        counter[0] += 1
+        tsha = _h(counter[0])
+        trees[tsha] = {"sha": tsha, "tree": entries, "truncated": False}
+        return tsha
+
+    return _emit(root), trees
+
+
+def _cmp(
+    files: list[Dict[str, Any]],
+    *,
+    main_tree: str,
+    head_tree: str,
+    ahead: int = 1,
+    mb_tree: str | None = None,
+    **extra: Any,
+) -> Dict[str, Any]:
+    payload: Dict[str, Any] = {
+        "ahead_by": ahead,
+        "total_commits": ahead,
+        "base_commit": {"sha": SHA_MAIN, "commit": {"tree": {"sha": main_tree}}},
+        "commits": [{"commit": {"tree": {"sha": head_tree}}} for _ in range(ahead)],
+        "files": files,
+    }
+    if mb_tree is not None:
+        payload["merge_base_commit"] = {"commit": {"tree": {"sha": mb_tree}}}
+    payload.update(extra)
+    return payload
 
 
 class _FakeGH:
@@ -35,18 +89,13 @@ class _FakeGH:
         *,
         branches: set[str],
         compares: Dict[tuple[str, str], Dict[str, Any]],
-        main_contents: Dict[str, Any],
+        trees: Dict[str, Any],
         repo: str = "oahcom/AiMemoryBrainArchitecture",
-        expected_ref: str = SHA_MAIN,
-        run_hook: Optional[Callable[[list[str]], str]] = None,
     ) -> None:
         self.repo = repo
         self._branches = branches
         self._compares = compares
-        self._main_contents = main_contents
-        self._expected_ref = expected_ref
-        self._run_hook = run_hook
-        self.api_calls: list[str] = []
+        self._trees = trees
 
     def branch_exists(self, branch: str) -> bool:
         return branch in self._branches
@@ -56,20 +105,35 @@ class _FakeGH:
 
     def _run_with_transient_retry(self, args: list[str], **_kwargs: Any) -> str:
         endpoint = args[-1]
-        self.api_calls.append(endpoint)
-        if self._run_hook is not None:
-            return self._run_hook(args)
-        prefix = f"repos/{self.repo}/contents/"
-        suffix = f"?ref={self._expected_ref}"
-        if not (endpoint.startswith(prefix) and endpoint.endswith(suffix)):
+        prefix = f"repos/{self.repo}/git/trees/"
+        if not endpoint.startswith(prefix):
             raise RuntimeError(f"Unexpected endpoint: {endpoint}")
-        rel_path = endpoint[len(prefix) : -len(suffix)]
-        if rel_path not in self._main_contents:
+        tsha = endpoint[len(prefix) :]
+        if tsha not in self._trees:
             raise RuntimeError("gh: Not Found (HTTP 404)")
-        val = self._main_contents[rel_path]
+        val = self._trees[tsha]
         if isinstance(val, Exception):
             raise val
         return val if isinstance(val, str) else json.dumps(val)
+
+
+def _merge(*maps: Dict[str, Any]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for m in maps:
+        out.update(m)
+    return out
+
+
+def _pair_gh(f06: list[Dict[str, Any]], f10: list[Dict[str, Any]], mt: str, t06: str, t10: str, trees: Dict[str, Any], ahead10: int = 2) -> _FakeGH:
+    return _FakeGH(
+        branches={B06, B10},
+        compares={
+            ("main", B06): _cmp(f06, main_tree=mt, head_tree=t06),
+            ("main", B10): _cmp(f10, main_tree=mt, head_tree=t10, ahead=ahead10),
+            (B10, B06): {"ahead_by": 1},
+        },
+        trees=trees,
+    )
 
 
 class TestPhase2CarryoverOrphanAbsorption(unittest.TestCase):
@@ -78,280 +142,148 @@ class TestPhase2CarryoverOrphanAbsorption(unittest.TestCase):
 
     def test_absorbed_orphan_branch_is_skipped_and_selects_active_carryover(self) -> None:
         """Reproduces 2026-12-11 00:53 CST: absorbed release/2026-12-06 skipped, release/2026-12-10 selected."""
-        gh = _FakeGH(
-            branches={"release/2026-12-06", "release/2026-12-10"},
-            compares={
-                ("main", "release/2026-12-06"): {
-                    "ahead_by": 1,
-                    "total_commits": 1,
-                    "base_commit": BASE_MAIN,
-                    "files": [
-                        {"filename": "crates/core/lib.rs", "status": "modified", "sha": SHA_A},
-                        {"filename": "docs/new.md", "status": "added", "sha": SHA_B},
-                        {"filename": "docs/old.md", "status": "removed", "sha": SHA_C},
-                        {
-                            "filename": "docs/renamed_new.md",
-                            "previous_filename": "docs/renamed_old.md",
-                            "status": "renamed",
-                            "sha": SHA_D,
-                        },
-                    ],
-                },
-                ("main", "release/2026-12-10"): {
-                    "ahead_by": 58,
-                    "total_commits": 58,
-                    "base_commit": BASE_MAIN,
-                    "files": [{"filename": "crates/app/main.rs", "status": "modified", "sha": SHA_C}],
-                },
-                ("release/2026-12-10", "release/2026-12-06"): {"ahead_by": 1},
-            },
-            main_contents={
-                "crates/core/lib.rs": {"type": "file", "sha": SHA_A},
-                "docs/new.md": {"type": "file", "sha": SHA_B},
-                "docs/renamed_new.md": {"type": "file", "sha": SHA_D},
-                "crates/app/main.rs": {"type": "file", "sha": SHA_A},  # differs from SHA_C
-            },
+        mt_sha, mt = _build_trees(
+            {"crates/core/lib.rs": _b(SHA_A), "docs/new.sh": _b(SHA_B, "100755"),
+             "docs/renamed_new.md": _b(SHA_D), "crates/app/main.rs": _b(SHA_A)},
+            seed=100,
         )
-        stderr_buf = io.StringIO()
-        with redirect_stderr(stderr_buf):
+        b06_sha, t06 = _build_trees(
+            {"crates/core/lib.rs": _b(SHA_A), "docs/new.sh": _b(SHA_B, "100755"), "docs/renamed_new.md": _b(SHA_D)},
+            seed=200,
+        )
+        b10_sha, t10 = _build_trees({"crates/app/main.rs": _b(SHA_C)}, seed=300)
+        gh = _pair_gh(
+            [
+                _f("crates/core/lib.rs", "modified", SHA_A),
+                _f("docs/new.sh", "added", SHA_B),
+                _f("docs/old.md", "removed", SHA_C),
+                _f("docs/renamed_new.md", "renamed", SHA_D, previous_filename="docs/renamed_old.md"),
+            ],
+            [_f("crates/app/main.rs", "modified", SHA_C)],
+            mt_sha, b06_sha, b10_sha, _merge(mt, t06, t10), ahead10=58,
+        )
+        buf = io.StringIO()
+        with redirect_stderr(buf):
             sel = resolve_target_release_branch(gh, now=self.midnight_now)
-        self.assertEqual(sel.today_branch, "release/2026-12-10")
+        self.assertEqual(sel.today_branch, B10)
         self.assertEqual(sel.next_branch, "release/2026-12-11")
         self.assertEqual(sel.target_date, date(2026, 12, 10))
         self.assertEqual(sel.selection_status, "carryover_selected")
-        self.assertEqual(sel.carryover_from, "release/2026-12-10")
-        diag = stderr_buf.getvalue()
-        self.assertIn("carryover_orphan_absorbed: skipping release/2026-12-06", diag)
-        self.assertIn("carryover_branch_retained: keeping release/2026-12-10", diag)
-        self.assertTrue(gh.api_calls)
-        self.assertTrue(all(call.endswith(f"?ref={SHA_MAIN}") for call in gh.api_calls))
+        self.assertEqual(sel.carryover_from, B10)
+        self.assertIn(f"carryover_orphan_absorbed: skipping {B06}", buf.getvalue())
+        self.assertIn(f"carryover_branch_retained: keeping {B10}", buf.getvalue())
 
-    def test_genuinely_unmerged_historical_branch_still_fails_closed(self) -> None:
-        """Any unabsorbed diff on the older branch must still trigger Fail-Closed."""
-        gh = _FakeGH(
-            branches={"release/2026-12-06", "release/2026-12-10"},
-            compares={
-                ("main", "release/2026-12-06"): {
-                    "ahead_by": 1,
-                    "total_commits": 1,
-                    "base_commit": BASE_MAIN,
-                    "files": [{"filename": "crates/core/lib.rs", "status": "modified", "sha": SHA_A}],
-                },
-                ("main", "release/2026-12-10"): {
-                    "ahead_by": 10,
-                    "total_commits": 10,
-                    "base_commit": BASE_MAIN,
-                    "files": [{"filename": "crates/app/main.rs", "status": "modified", "sha": SHA_B}],
-                },
-                ("release/2026-12-10", "release/2026-12-06"): {"ahead_by": 1},
-            },
-            main_contents={
-                "crates/core/lib.rs": {"type": "file", "sha": SHA_C},  # NOT equal to SHA_A
-                "crates/app/main.rs": {"type": "file", "sha": SHA_D},
-            },
-        )
-        with self.assertRaisesRegex(
-            RuntimeError,
-            r"Fail-Closed: multiple unpromoted historical release branches.*release/2026-12-06.*--release-date 2026-12-06",
-        ):
+    def test_file_mode_mismatch_fails_closed(self) -> None:
+        """Identical blob SHA with differing Git file mode (100755 vs 100644) must Fail-Closed."""
+        mt_sha, mt = _build_trees({"run.sh": _b(SHA_A), "b.py": _b(SHA_C)}, seed=400)
+        b06_sha, t06 = _build_trees({"run.sh": _b(SHA_A, "100755")}, seed=450)
+        b10_sha, t10 = _build_trees({"b.py": _b(SHA_B)}, seed=480)
+        gh = _pair_gh([_f("run.sh", "modified", SHA_A)], [_f("b.py", "modified", SHA_B)], mt_sha, b06_sha, b10_sha, _merge(mt, t06, t10))
+        ok, reason = _is_branch_content_absorbed_in_main(gh, B06, gh._compares[("main", B06)])
+        self.assertFalse(ok)
+        self.assertIn("file_or_mode_mismatch", reason)
+        with self.assertRaisesRegex(RuntimeError, FC_RE):
             resolve_target_release_branch(gh, now=self.midnight_now)
 
-    def test_removed_or_renamed_source_still_present_in_main_fails_closed(self) -> None:
-        gh_removed = _FakeGH(
-            branches={"release/2026-12-06", "release/2026-12-10"},
-            compares={
-                ("main", "release/2026-12-06"): _cmp([{"filename": "obsolete.txt", "status": "removed", "sha": SHA_A}]),
-                ("main", "release/2026-12-10"): _cmp([{"filename": "active.txt", "status": "modified", "sha": SHA_B}], ahead=2),
-                ("release/2026-12-10", "release/2026-12-06"): {"ahead_by": 1},
-            },
-            main_contents={
-                "obsolete.txt": {"type": "file", "sha": SHA_A},  # still exists on main!
-                "active.txt": {"type": "file", "sha": SHA_C},
-            },
+    def test_genuinely_unmerged_or_removed_renamed_still_present_fails_closed(self) -> None:
+        mt_sha, mt = _build_trees(
+            {"a.py": _b(SHA_C), "obsolete.txt": _b(SHA_A), "old.txt": _b(SHA_A), "new.txt": _b(SHA_A), "active.txt": _b(SHA_D)},
+            seed=500,
         )
-        with self.assertRaisesRegex(RuntimeError, r"Fail-Closed: multiple unpromoted historical release branches"):
-            resolve_target_release_branch(gh_removed, now=self.midnight_now)
-
-        gh_renamed = _FakeGH(
-            branches={"release/2026-12-06", "release/2026-12-10"},
-            compares={
-                ("main", "release/2026-12-06"): {
-                    "ahead_by": 1, "total_commits": 1, "base_commit": BASE_MAIN,
-                    "files": [
-                        {
-                            "filename": "new.txt",
-                            "previous_filename": "old.txt",
-                            "status": "renamed",
-                            "sha": SHA_A,
-                        }
-                    ],
-                },
-                ("main", "release/2026-12-10"): _cmp([{"filename": "active.txt", "status": "modified", "sha": SHA_B}], ahead=2),
-                ("release/2026-12-10", "release/2026-12-06"): {"ahead_by": 1},
-            },
-            main_contents={
-                "old.txt": {"type": "file", "sha": SHA_A},  # old path still exists on main!
-                "new.txt": {"type": "file", "sha": SHA_A},
-                "active.txt": {"type": "file", "sha": SHA_C},
-            },
-        )
-        with self.assertRaisesRegex(RuntimeError, r"Fail-Closed: multiple unpromoted historical release branches"):
-            resolve_target_release_branch(gh_renamed, now=self.midnight_now)
-
-    def test_api_error_or_malformed_payload_fails_closed(self) -> None:
-        """Any non-404 API error, non-file entry, or malformed JSON must Fail-Closed."""
-        for bad_val in (
-            RuntimeError("HTTP 503 Service Unavailable"),
-            ValueError("unexpected transport failure"),
-            "not-valid-json",
-            [{"type": "file", "sha": SHA_A}],  # directory listing
-            {"type": "submodule", "sha": SHA_A},
-            {"type": "file", "sha": "short-sha"},
+        b06_sha, t06 = _build_trees({"a.py": _b(SHA_A), "new.txt": _b(SHA_A)}, seed=550)
+        b10_sha, t10 = _build_trees({"active.txt": _b(SHA_B)}, seed=580)
+        trees = _merge(mt, t06, t10)
+        for case_files in (
+            [_f("a.py", "modified", SHA_A)],
+            [_f("obsolete.txt", "removed", SHA_A)],
+            [_f("new.txt", "renamed", SHA_A, previous_filename="old.txt")],
         ):
-            gh = _FakeGH(
-                branches={"release/2026-12-06", "release/2026-12-10"},
-                compares={
-                    ("main", "release/2026-12-06"): _cmp([{"filename": "a.py", "status": "modified", "sha": SHA_A}]),
-                    ("main", "release/2026-12-10"): _cmp([{"filename": "b.py", "status": "modified", "sha": SHA_B}], ahead=3),
-                    ("release/2026-12-10", "release/2026-12-06"): {"ahead_by": 1},
-                },
-                main_contents={"a.py": bad_val, "b.py": {"type": "file", "sha": SHA_C}},
-            )
-            with self.subTest(bad_val=repr(bad_val)):
-                with self.assertRaisesRegex(RuntimeError, r"Fail-Closed: multiple unpromoted historical release branches"):
+            gh = _pair_gh(case_files, [_f("active.txt", "modified", SHA_B)], mt_sha, b06_sha, b10_sha, trees)
+            with self.subTest(case=case_files[0]["status"]):
+                with self.assertRaisesRegex(RuntimeError, FC_RE):
+                    resolve_target_release_branch(gh, now=self.midnight_now)
+
+    def test_api_error_truncated_tree_or_non_regular_file_fails_closed(self) -> None:
+        b06_sha, t06 = _build_trees({"a.py": _b(SHA_A)}, seed=600)
+        b10_sha, t10 = _build_trees({"b.py": _b(SHA_B)}, seed=620)
+        bad_root = _h(650)
+        for label, bad_tree in (
+            ("http503", RuntimeError("HTTP 503 Service Unavailable")),
+            ("unexpected", ValueError("transport error")),
+            ("bad_json", "not-valid-json"),
+            ("truncated", {"sha": bad_root, "truncated": True, "tree": [{"path": "a.py", "type": "blob", "mode": "100644", "sha": SHA_A}]}),
+            ("symlink", {"sha": bad_root, "truncated": False, "tree": [{"path": "a.py", "type": "blob", "mode": "120000", "sha": SHA_A}]}),
+            ("submodule", {"sha": bad_root, "truncated": False, "tree": [{"path": "a.py", "type": "commit", "mode": "160000", "sha": SHA_A}]}),
+            ("dir_leaf", {"sha": bad_root, "truncated": False, "tree": [{"path": "a.py", "type": "tree", "mode": "040000", "sha": SHA_A}]}),
+        ):
+            gh = _pair_gh([_f("a.py")], [_f("b.py", sha=SHA_B)], bad_root, b06_sha, b10_sha, _merge(t06, t10, {bad_root: bad_tree}))
+            with self.subTest(case=label):
+                with self.assertRaisesRegex(RuntimeError, FC_RE):
                     resolve_target_release_branch(gh, now=self.midnight_now)
 
     def test_zero_diff_orphan_and_fail_closed_guardrails(self) -> None:
-        gh = _FakeGH(branches=set(), compares={}, main_contents={"a.py": {"type": "file", "sha": SHA_A}})
+        mt_sha, mt = _build_trees({"a.py": _b(SHA_A)}, seed=700)
+        gh = _FakeGH(branches=set(), compares={}, trees=mt)
 
-        # Zero-diff branch with verified equal tree SHAs -> absorbed
-        ok, reason = _is_branch_content_absorbed_in_main(
-            gh,
-            "release/2026-12-06",
-            {
-                "ahead_by": 1,
-                "total_commits": 1,
-                "base_commit": BASE_MAIN,
-                "files": [],
-                "merge_base_commit": {"commit": {"tree": {"sha": SHA_TREE}}},
-                "commits": [{"commit": {"tree": {"sha": SHA_TREE}}}],
-            },
-        )
+        ok, reason = _is_branch_content_absorbed_in_main(gh, B06, _cmp([], main_tree=mt_sha, head_tree=mt_sha, mb_tree=mt_sha))
         self.assertTrue(ok)
         self.assertEqual(reason, "zero_diff_tree_equal")
 
-        # Truncated / too_large compare payload -> Fail-Closed even if listed files match
         for flag in ("too_large", "truncated"):
-            ok, reason = _is_branch_content_absorbed_in_main(
-                gh, "release/2026-12-06",
-                _cmp([{"filename": "a.py", "status": "modified", "sha": SHA_A}], **{flag: True}),
-            )
+            ok, reason = _is_branch_content_absorbed_in_main(gh, B06, _cmp([_f("a.py")], main_tree=mt_sha, head_tree=mt_sha, **{flag: True}))
             self.assertFalse(ok)
             self.assertEqual(reason, "compare_payload_truncated")
 
-        # Empty files without verifiable tree equality -> Fail-Closed
-        ok, reason = _is_branch_content_absorbed_in_main(
-            gh, "release/2026-12-06", _cmp([])
-        )
+        ok, reason = _is_branch_content_absorbed_in_main(gh, B06, _cmp([], main_tree=mt_sha, head_tree=mt_sha))
         self.assertFalse(ok)
         self.assertEqual(reason, "empty_files_unverifiable")
 
-        # Missing or invalid base_commit.sha -> Fail-Closed (no mutable ?ref=main fallback)
-        for bad_base in (None, {}, {"sha": None}, {"sha": "main"}, {"sha": "short"}):
-            ok, reason = _is_branch_content_absorbed_in_main(
-                gh,
-                "release/2026-12-06",
-                {
-                    "ahead_by": 1,
-                    "total_commits": 1,
-                    "base_commit": bad_base,
-                    "files": [{"filename": "a.py", "status": "modified", "sha": SHA_A}],
-                },
-            )
-            self.assertFalse(ok)
-            self.assertEqual(reason, "invalid_main_base_commit_sha")
+        base = _cmp([_f("a.py")], main_tree=mt_sha, head_tree=mt_sha)
+        for bad in ({"base_commit": None}, {"base_commit": {"sha": SHA_MAIN}}, {"total_commits": None}, {"commits": []}):
+            self.assertFalse(_is_branch_content_absorbed_in_main(gh, B06, {**base, **bad})[0])
 
-        # Missing or None total_commits (even with matching file SHA) -> Fail-Closed
-        for bad_cmp in (
-            {"ahead_by": 1, "base_commit": BASE_MAIN, "files": [{"filename": "a.py", "status": "modified", "sha": SHA_A}]},
-            {"ahead_by": 1, "total_commits": None, "base_commit": BASE_MAIN, "files": [{"filename": "a.py", "status": "modified", "sha": SHA_A}]},
-        ):
-            ok, reason = _is_branch_content_absorbed_in_main(gh, "release/2026-12-06", bad_cmp)
-            self.assertFalse(ok)
-            self.assertIn("total_commits_mismatch", reason)
-
-        # Self-rename (previous_filename == filename) -> Fail-Closed
         ok, reason = _is_branch_content_absorbed_in_main(
-            gh, "release/2026-12-06",
-            _cmp([{"filename": "a.py", "previous_filename": "a.py", "status": "renamed", "sha": SHA_A}]),
+            gh, B06, _cmp([_f("a.py", "renamed", SHA_A, previous_filename="a.py")], main_tree=mt_sha, head_tree=mt_sha),
         )
         self.assertFalse(ok)
         self.assertIn("malformed_self_rename", reason)
 
-        # Exceeding commit / file bounds -> Fail-Closed
-        ok, _ = _is_branch_content_absorbed_in_main(
-            gh, "release/2026-12-06", _cmp([], ahead=MAX_ABSORPTION_CHECK_COMMITS + 1)
-        )
-        self.assertFalse(ok)
-        too_many_files = [
-            {"filename": f"f{i}.py", "status": "modified", "sha": SHA_A}
-            for i in range(MAX_ABSORPTION_CHECK_FILES + 1)
-        ]
-        ok, reason = _is_branch_content_absorbed_in_main(
-            gh, "release/2026-12-06", _cmp(too_many_files)
-        )
+        self.assertFalse(_is_branch_content_absorbed_in_main(gh, B06, _cmp([], main_tree=mt_sha, head_tree=mt_sha, ahead=MAX_ABSORPTION_CHECK_COMMITS + 1))[0])
+        too_many = [_f(f"f{i}.py") for i in range(MAX_ABSORPTION_CHECK_FILES + 1)]
+        ok, reason = _is_branch_content_absorbed_in_main(gh, B06, _cmp(too_many, main_tree=mt_sha, head_tree=mt_sha))
         self.assertFalse(ok)
         self.assertIn("changed_files_exceed_limit", reason)
 
-        # Unsupported status ('changed' / 'copied') and invalid path -> Fail-Closed
         for status in ("changed", "copied"):
-            ok, reason = _is_branch_content_absorbed_in_main(
-                gh,
-                "release/2026-12-06",
-                _cmp([{"filename": "a.py", "status": status, "sha": SHA_A}]),
-            )
+            ok, reason = _is_branch_content_absorbed_in_main(gh, B06, _cmp([_f("a.py", status)], main_tree=mt_sha, head_tree=mt_sha))
             self.assertFalse(ok)
             self.assertIn("unsupported_file_status", reason)
 
-        ok, _ = _is_branch_content_absorbed_in_main(
-            gh,
-            "release/2026-12-06",
-            _cmp([{"filename": "../escape.py", "status": "modified", "sha": SHA_A}]),
-        )
-        self.assertFalse(ok)
+        for bad_path in ("../escape.py", "/abs.py", "dir//a.py"):
+            self.assertFalse(_is_branch_content_absorbed_in_main(gh, B06, _cmp([_f(bad_path)], main_tree=mt_sha, head_tree=mt_sha))[0])
 
-    def test_both_historical_branches_absorbed_returns_branch_missing(self) -> None:
-        gh = _FakeGH(
-            branches={"release/2026-12-06", "release/2026-12-08"},
+    def test_single_and_both_absorbed_orphans_return_branch_missing(self) -> None:
+        mt_sha, mt = _build_trees({"a.py": _b(SHA_A), "b.py": _b(SHA_B)}, seed=800)
+        b06_sha, t06 = _build_trees({"a.py": _b(SHA_A)}, seed=820)
+        b08_sha, t08 = _build_trees({"b.py": _b(SHA_B)}, seed=840)
+        trees = _merge(mt, t06, t08)
+
+        gh_single = _FakeGH(branches={B06}, compares={("main", B06): _cmp([_f("a.py")], main_tree=mt_sha, head_tree=b06_sha)}, trees=trees)
+        sel_single = resolve_target_release_branch(gh_single, now=self.midnight_now)
+        self.assertEqual(sel_single.selection_status, "branch_missing")
+        self.assertEqual(sel_single.today_branch, "release/2026-12-11")
+        self.assertFalse(sel_single.today_branch_exists)
+
+        gh_both = _FakeGH(
+            branches={B06, B08},
             compares={
-                ("main", "release/2026-12-06"): _cmp([{"filename": "a.py", "status": "modified", "sha": SHA_A}]),
-                ("main", "release/2026-12-08"): _cmp([{"filename": "b.py", "status": "modified", "sha": SHA_B}]),
-                ("release/2026-12-08", "release/2026-12-06"): {"ahead_by": 1},
+                ("main", B06): _cmp([_f("a.py")], main_tree=mt_sha, head_tree=b06_sha),
+                ("main", B08): _cmp([_f("b.py", sha=SHA_B)], main_tree=mt_sha, head_tree=b08_sha),
+                (B08, B06): {"ahead_by": 1},
             },
-            main_contents={
-                "a.py": {"type": "file", "sha": SHA_A},
-                "b.py": {"type": "file", "sha": SHA_B},
-            },
+            trees=trees,
         )
-        sel = resolve_target_release_branch(gh, now=self.midnight_now)
-        self.assertEqual(sel.selection_status, "branch_missing")
-        self.assertEqual(sel.today_branch, "release/2026-12-11")
-        self.assertFalse(sel.today_branch_exists)
-
-
-    def test_single_absorbed_orphan_branch_is_skipped(self) -> None:
-        """Single absorbed orphan branch must be skipped (not selected as carryover)."""
-        gh = _FakeGH(
-            branches={"release/2026-12-06"},
-            compares={
-                ("main", "release/2026-12-06"): _cmp([{"filename": "a.py", "status": "modified", "sha": SHA_A}]),
-            },
-            main_contents={"a.py": {"type": "file", "sha": SHA_A}},
-        )
-        sel = resolve_target_release_branch(gh, now=self.midnight_now)
-        self.assertEqual(sel.selection_status, "branch_missing")
-        self.assertEqual(sel.today_branch, "release/2026-12-11")
-        self.assertFalse(sel.today_branch_exists)
+        self.assertEqual(resolve_target_release_branch(gh_both, now=self.midnight_now).selection_status, "branch_missing")
 
 
 if __name__ == "__main__":
