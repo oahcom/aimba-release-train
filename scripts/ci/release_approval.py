@@ -56,9 +56,13 @@ try:
 except ImportError:
     from release_train_prompt_budget import enforce_owner_prompt_byte_budget  # type: ignore[no-redef]
 try:
-    from scripts.ci.release_train_common import resolve_outcome_unknown_retries as _shared_resolve_outcome_unknown_retries
+    from scripts.ci.release_train_common import (
+        make_outcome_unknown_retry_resolver as _make_outcome_unknown_retry_resolver,
+    )
 except ImportError:
-    from release_train_common import resolve_outcome_unknown_retries as _shared_resolve_outcome_unknown_retries  # type: ignore[no-redef]
+    from release_train_common import (  # type: ignore[no-redef]
+        make_outcome_unknown_retry_resolver as _make_outcome_unknown_retry_resolver,
+    )
 
 try:
     from scripts.ci.release_train_owner_rejection import parse_rejection_scope
@@ -821,15 +825,13 @@ def dispatch_chatgpt_owner_eval_with_session(
     return proc.stdout, sid
 
 
-def _resolve_outcome_unknown_retries(explicit_retries: int | None) -> int:
-    """Resolve the bounded transient dispatcher retry count (0..5)."""
-    return _shared_resolve_outcome_unknown_retries(
-        env_var="AIMBA_OWNER_EVAL_OUTCOME_UNKNOWN_RETRIES",
-        explicit_retries=explicit_retries,
-        default=2,
-        max_retries=5,
-        allow_blank_default=False,
-    )
+_resolve_outcome_unknown_retries = _make_outcome_unknown_retry_resolver(
+    env_var="AIMBA_OWNER_EVAL_OUTCOME_UNKNOWN_RETRIES",
+    default=2,
+    max_retries=5,
+    allow_blank_default=False,
+    accepts_env=False,
+)
 
 
 def _is_transient_outcome_unknown(stderr: str) -> bool:

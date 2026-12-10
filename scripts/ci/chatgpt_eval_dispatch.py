@@ -28,7 +28,7 @@ _CI_DIR = str(Path(__file__).resolve().parent)
 if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
-from release_train_common import resolve_outcome_unknown_retries
+from release_train_common import make_outcome_unknown_retry_resolver
 from release_train_gemini_receipts import dispatch_gemini_bridge_with_receipt
 try:
     from release_train_prompt_budget import MAX_PROMPT_UTF8_BYTES, PROMPT_HARD_BYTE_LIMIT
@@ -120,14 +120,13 @@ def _compute_retryable_delay(
     return DEFAULT_RETRYABLE_BACKOFF_SCHEDULE[idx]
 
 
-def _resolve_retryable_error_retries(env: dict[str, str]) -> int:
-    return resolve_outcome_unknown_retries(
-        env=env,
-        env_var="AIMBA_DISPATCH_RETRYABLE_ERROR_RETRIES",
-        default=DEFAULT_RETRYABLE_ERROR_RETRIES,
-        max_retries=MAX_RETRYABLE_ERROR_RETRIES,
-        allow_blank_default=True,
-    )
+_resolve_retryable_error_retries = make_outcome_unknown_retry_resolver(
+    env_var="AIMBA_DISPATCH_RETRYABLE_ERROR_RETRIES",
+    default=DEFAULT_RETRYABLE_ERROR_RETRIES,
+    max_retries=MAX_RETRYABLE_ERROR_RETRIES,
+    allow_blank_default=True,
+    accepts_env=True,
+)
 
 
 def _resolve_baseline_digest_path(env: dict[str, str]) -> Path:
@@ -231,14 +230,13 @@ def _resolve_account(env: dict[str, str]) -> str:
     return DEFAULT_ACCOUNT
 
 
-def _resolve_outcome_unknown_retries(env: dict[str, str]) -> int:
-    return resolve_outcome_unknown_retries(
-        env=env,
-        env_var="AIMBA_DISPATCH_OUTCOME_UNKNOWN_RETRIES",
-        default=DEFAULT_OUTCOME_UNKNOWN_RETRIES,
-        max_retries=MAX_OUTCOME_UNKNOWN_RETRIES,
-        allow_blank_default=True,
-    )
+_resolve_outcome_unknown_retries = make_outcome_unknown_retry_resolver(
+    env_var="AIMBA_DISPATCH_OUTCOME_UNKNOWN_RETRIES",
+    default=DEFAULT_OUTCOME_UNKNOWN_RETRIES,
+    max_retries=MAX_OUTCOME_UNKNOWN_RETRIES,
+    allow_blank_default=True,
+    accepts_env=True,
+)
 
 
 def _poll_job(client, job_id: str, timeout_seconds: int = 1800, sleep_fn=time.sleep) -> dict:

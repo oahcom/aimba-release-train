@@ -1,0 +1,294 @@
+"""Owner approval gate round context and Stage 1/Stage 2 approval collectors."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shlex
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+
+@dataclass(frozen=True)
+class OwnerGateRoundContext:
+    """Immutable per-round inputs shared by Owner gate prompt builders and collectors."""
+
+    tmpdir: Path
+    main_sha: str
+    staging_branch: str
+    last_good_sha: str
+    round_num: int
+    owners_cfg: Any
+    accepted: List[int]
+    integrated_pr_nums: List[int]
+    changed_files: List[str]
+    diff_summary: str
+    impacted_module_owners: List[str]
+    chief_owner: str
+    baseline_only: bool
+    partial_batch: bool
+    source_release_branch: Optional[str]
+
+
+def build_round_owner_prompt(
+    ctx: OwnerGateRoundContext,
+    owner_id: str,
+    *,
+    ra_mod: Any,
+    prior_module_approvals: Optional[List[Any]] = None,
+) -> str:
+    """Build a domain-scoped Owner review prompt for the current approval round."""
+    kwargs: Dict[str, Any] = {
+        "release_branch": ctx.staging_branch,
+        "release_sha": ctx.last_good_sha,
+        "pr_numbers": ctx.accepted,
+        "changed_files": ctx.changed_files,
+        "diff_summary": ctx.diff_summary,
+        "trusted_ref": ctx.main_sha,
+        "baseline_only": ctx.baseline_only,
+        "partial_batch": ctx.partial_batch,
+        "source_release_branch": ctx.source_release_branch,
+        "integrated_pr_numbers": ctx.integrated_pr_nums,
+        "domain_scoped": True,
+    }
+    if prior_module_approvals is not None:
+        kwargs["prior_module_approvals"] = prior_module_approvals
+    return ra_mod.build_owner_review_prompt(ctx.tmpdir, owner_id, ctx.owners_cfg, **kwargs)
+
+
+def collect_pr_worker_sessions(
+    approval_prs: Sequence[Any],
+    *,
+    review_evidence_re: re.Pattern[str],
+) -> List[str]:
+    """Extract non-empty worker_session IDs from PR review-evidence comments."""
+    pr_worker_sessions: List[str] = []
+    for pr in approval_prs:
+        for cbody in pr.comments or []:
+            for m_ev in review_evidence_re.finditer(cbody or ""):
+                try:
+                    ev_obj = json.loads(m_ev.group(1))
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(ev_obj, dict):
+                    continue
+                ws = str(ev_obj.get("worker_session") or "").strip()
+                if ws:
+                    pr_worker_sessions.append(ws)
+    return pr_worker_sessions
+
+
+def collect_cmd_owner_approvals(
+    ctx: OwnerGateRoundContext,
+    *,
+    chatgpt_eval_cmd: str,
+    session_db: Optional[str],
+    pr_worker_sessions: Sequence[str],
+    approval_diagnostics: List[Dict[str, Any]],
+    verify_owner_session_fn: Callable[..., Tuple[bool, str]],
+    find_verified_owner_session_fn: Callable[..., Optional[Any]],
+    owner_max_workers: int,
+    owner_retry_attempts: int,
+    owner_retry_delay_seconds: float,
+    fallback_eval_cmd: Optional[str],
+    sleep_fn: Callable[[float], None],
+    ra_mod: Any,
+    dispatch_stage1_fn: Callable[..., Sequence[Tuple[str, Optional[Any], Optional[Dict[str, Any]]]]],
+    eval_owner_fn: Callable[..., Tuple[Optional[Any], Optional[Dict[str, Any]]]],
+    append_diag_fn: Callable[[List[Dict[str, Any]], Optional[Dict[str, Any]]], None],
+    use_canonical_receipt_reuse: bool = False,
+) -> List[Any]:
+    """Collect Stage 1 (module owners) and Stage 2 (chief owner) approvals via chatgpt_eval_cmd."""
+    if not session_db or not str(session_db).strip() or not Path(session_db).is_file():
+        raise RuntimeError("--chatgpt-eval-cmd requires a readable --session-db for Owner session provenance (Fail-Closed)")
+    os.environ["AIMBA_EXPECTED_MAIN_SHA"] = ctx.main_sha
+    eval_argv = shlex.split(chatgpt_eval_cmd)
+    collected: List[Any] = []
+    stage1_ok = True
+    module_prompts = [
+        (oid, build_round_owner_prompt(ctx, oid, ra_mod=ra_mod))
+        for oid in ctx.impacted_module_owners
+    ]
+    stage1_results = dispatch_stage1_fn(
+        owner_prompts=module_prompts,
+        eval_argv=eval_argv,
+        round_num=ctx.round_num,
+        last_good_sha=ctx.last_good_sha,
+        session_db=session_db,
+        base_forbidden_sessions=list(pr_worker_sessions),
+        verify_owner_session_fn=verify_owner_session_fn,
+        find_verified_owner_session_fn=find_verified_owner_session_fn,
+        owner_max_workers=owner_max_workers,
+        owner_retry_attempts=owner_retry_attempts,
+        owner_retry_delay_seconds=owner_retry_delay_seconds,
+        fallback_eval_cmd=fallback_eval_cmd,
+        sleep_fn=sleep_fn,
+        ra_mod=ra_mod,
+        use_canonical_receipt_reuse=use_canonical_receipt_reuse,
+    )
+    for _oid, parsed, diag in stage1_results:
+        append_diag_fn(approval_diagnostics, diag)
+        if parsed is not None:
+            collected.append(parsed)
+        if parsed is None or parsed.verdict != "APPROVE":
+            stage1_ok = False
+    if stage1_ok:
+        chief_prompt = build_round_owner_prompt(
+            ctx, ctx.chief_owner, ra_mod=ra_mod, prior_module_approvals=collected
+        )
+        parsed_chief, diag_chief = eval_owner_fn(
+            eval_argv=eval_argv,
+            prompt=chief_prompt,
+            owner_id=ctx.chief_owner,
+            stage="chief",
+            round_num=ctx.round_num,
+            last_good_sha=ctx.last_good_sha,
+            session_db=session_db,
+            forbidden_sessions=[*pr_worker_sessions, *(ap.session_id for ap in collected)],
+            verify_owner_session_fn=verify_owner_session_fn,
+            find_verified_owner_session_fn=find_verified_owner_session_fn,
+            owner_retry_attempts=owner_retry_attempts,
+            owner_retry_delay_seconds=owner_retry_delay_seconds,
+            fallback_eval_cmd=fallback_eval_cmd,
+            sleep_fn=sleep_fn,
+            ra_mod=ra_mod,
+            use_canonical_receipt_reuse=use_canonical_receipt_reuse,
+        )
+        append_diag_fn(approval_diagnostics, diag_chief)
+        if parsed_chief is not None:
+            collected.append(parsed_chief)
+    return collected
+
+
+def fetch_issue_comments(gh: Any, repo: str, approval_issue: int) -> List[Dict[str, Any]]:
+    """Fetch and flatten paginated GitHub issue comment objects."""
+    raw_payload = json.loads(
+        gh._run_with_transient_retry(
+            ["gh", "api", "--paginate", "--slurp", f"repos/{repo}/issues/{approval_issue}/comments?per_page=100"]
+        )
+    )
+    if not isinstance(raw_payload, list):
+        return []
+    comments: List[Dict[str, Any]] = []
+    for item in raw_payload:
+        entries = item if isinstance(item, list) else [item]
+        comments.extend(c for c in entries if isinstance(c, dict))
+    return comments
+
+
+def verify_issue_owner_comments(
+    raw_comments: Sequence[Dict[str, Any]],
+    *,
+    owner_id: str,
+    stage: str,
+    round_num: int,
+    last_good_sha: str,
+    session_db: str,
+    expected_prompt_sha: str,
+    verify_owner_session_fn: Callable[..., Tuple[bool, str]],
+    approval_diagnostics: List[Dict[str, Any]],
+    ra_mod: Any,
+    record_diag_fn: Callable[..., None],
+) -> List[Any]:
+    """Parse and SQLite-verify Owner approvals for one owner from approval_issue comments."""
+    verified: List[Any] = []
+    for comment in raw_comments:
+        body = str(comment.get("body") or "")
+        parsed, _parse_reason = ra_mod.parse_owner_approval(
+            body, expected_owner=owner_id, expected_sha=last_good_sha
+        )
+        if parsed is None:
+            continue
+        ok_os, verify_reason = verify_owner_session_fn(
+            Path(session_db),
+            parsed.session_id,
+            last_good_sha,
+            expected_owner=owner_id,
+            expected_approval=parsed,
+            comment_body=body,
+            expected_prompt_sha256=expected_prompt_sha,
+        )
+        if ok_os:
+            verified.append(parsed)
+        else:
+            record_diag_fn(
+                approval_diagnostics,
+                round_num=round_num,
+                source="approval_issue",
+                stage=stage,
+                owner=owner_id,
+                session_id=parsed.session_id,
+                phase="sqlite_verify",
+                reason=verify_reason,
+            )
+    return verified
+
+
+def collect_issue_owner_approvals(
+    ctx: OwnerGateRoundContext,
+    *,
+    gh: Any,
+    repo: str,
+    approval_issue: int,
+    session_db: Optional[str],
+    approval_diagnostics: List[Dict[str, Any]],
+    verify_owner_session_fn: Callable[..., Tuple[bool, str]],
+    ra_mod: Any,
+    record_diag_fn: Callable[..., None],
+) -> List[Any]:
+    """Collect Stage 1 (module owners) and Stage 2 (chief owner) approvals from approval_issue."""
+    if not session_db or not Path(session_db).is_file():
+        raise RuntimeError("--approval-issue requires a readable --session-db for Owner session provenance (Fail-Closed)")
+    raw_comments = fetch_issue_comments(gh, repo, approval_issue)
+    collected: List[Any] = []
+    stage1_backup_collected: List[Any] = []
+    stage1_backup_ok = True
+    for oid in ctx.impacted_module_owners:
+        expected_p_sha = hashlib.sha256(
+            build_round_owner_prompt(ctx, oid, ra_mod=ra_mod).encode("utf-8")
+        ).hexdigest()
+        oid_approvals = verify_issue_owner_comments(
+            raw_comments,
+            owner_id=oid,
+            stage="module",
+            round_num=ctx.round_num,
+            last_good_sha=ctx.last_good_sha,
+            session_db=session_db,
+            expected_prompt_sha=expected_p_sha,
+            verify_owner_session_fn=verify_owner_session_fn,
+            approval_diagnostics=approval_diagnostics,
+            ra_mod=ra_mod,
+            record_diag_fn=record_diag_fn,
+        )
+        collected.extend(oid_approvals)
+        if not oid_approvals or any(ap.verdict != "APPROVE" for ap in oid_approvals):
+            stage1_backup_ok = False
+            continue
+        seen_sids: set[str] = set()
+        for ap in oid_approvals:
+            if ap.session_id not in seen_sids:
+                seen_sids.add(ap.session_id)
+                stage1_backup_collected.append(ap)
+    if stage1_backup_ok:
+        chief_prompt = build_round_owner_prompt(
+            ctx, ctx.chief_owner, ra_mod=ra_mod, prior_module_approvals=stage1_backup_collected
+        )
+        expected_chief_sha = hashlib.sha256(chief_prompt.encode("utf-8")).hexdigest()
+        collected.extend(
+            verify_issue_owner_comments(
+                raw_comments,
+                owner_id=ctx.chief_owner,
+                stage="chief",
+                round_num=ctx.round_num,
+                last_good_sha=ctx.last_good_sha,
+                session_db=session_db,
+                expected_prompt_sha=expected_chief_sha,
+                verify_owner_session_fn=verify_owner_session_fn,
+                approval_diagnostics=approval_diagnostics,
+                ra_mod=ra_mod,
+                record_diag_fn=record_diag_fn,
+            )
+        )
+    return collected
