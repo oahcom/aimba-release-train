@@ -5,6 +5,7 @@ import hashlib
 import ipaddress
 import json
 import os
+import re
 import sqlite3
 import stat
 import sys
@@ -114,16 +115,48 @@ def probe_gemini_bridge_health(url: str, *, timeout: float = 2.5) -> Optional[Di
     return {"url": url, "liveClients": live, "idleClients": idle, "inFlight": int(data.get("inFlight") or 0)}
 
 
+_GEMINI_TRANSIENT_REPLY_RES = (
+    re.compile(r"too\s+many\s+tasks\s+running", re.IGNORECASE),
+    re.compile(r"please\s+wait\s+for\s+some\s+to\s+complete", re.IGNORECASE),
+    re.compile(r"reached\s+your\s+(?:task|usage|message)\s+limit", re.IGNORECASE),
+    re.compile(r"something\s+went\s+wrong.*try\s+again", re.IGNORECASE | re.DOTALL),
+)
+_GEMINI_SIDEBAR_SCRAPE_TAIL_RE = re.compile(r"(?:^|\n)Gemini\s*(?:说|said)\s*$", re.IGNORECASE)
+
+
+def _rank_healthy_gemini_bridges(
+    urls: Sequence[str],
+    *,
+    probe_fn: Callable[[str], Optional[Dict[str, Any]]] = probe_gemini_bridge_health,
+) -> List[str]:
+    healthy = [info for u in urls if (info := probe_fn(u)) is not None]
+    if not healthy:
+        raise RuntimeError("No healthy Gemini bridge node available")
+    healthy.sort(key=lambda x: (x["idleClients"] > 0, x["idleClients"], -x["inFlight"]), reverse=True)
+    return [str(item["url"]) for item in healthy]
+
+
 def select_healthy_gemini_bridge(
     urls: Sequence[str],
     *,
     probe_fn: Callable[[str], Optional[Dict[str, Any]]] = probe_gemini_bridge_health,
 ) -> str:
-    healthy = [info for u in urls if (info := probe_fn(u)) is not None]
-    if not healthy:
-        raise RuntimeError("No healthy Gemini bridge node available")
-    healthy.sort(key=lambda x: (x["idleClients"] > 0, x["idleClients"], -x["inFlight"]), reverse=True)
-    return str(healthy[0]["url"])
+    return _rank_healthy_gemini_bridges(urls, probe_fn=probe_fn)[0]
+
+
+def detect_transient_gemini_bridge_reply(reply: str, *, prompt: str = "") -> Optional[str]:
+    """Detect transient Gemini UI limit/error banners or sidebar scrapes before persisting receipts."""
+    text = (reply or "").strip()
+    if not text:
+        return "empty Gemini bridge reply"
+    for pat in _GEMINI_TRANSIENT_REPLY_RES:
+        if pat.search(text):
+            return f"Gemini bridge rate/task limit reply ({pat.pattern})"
+    expects_approval_block = "AIMBA_RELEASE_APPROVAL:" in (prompt or "")
+    if expects_approval_block and "AIMBA_RELEASE_APPROVAL:" not in text:
+        if _GEMINI_SIDEBAR_SCRAPE_TAIL_RE.search(text):
+            return "Gemini bridge returned incomplete sidebar/UI scrape without AIMBA_RELEASE_APPROVAL block"
+    return None
 
 
 def post_gemini_bridge_send(
@@ -231,14 +264,38 @@ def dispatch_gemini_bridge_with_receipt(
     probe_fn: Callable[[str], Optional[Dict[str, Any]]] = probe_gemini_bridge_health,
     send_fn: Callable[..., Dict[str, Any]] = post_gemini_bridge_send,
 ) -> Tuple[str, str, str]:
-    """Dispatch single-turn Gemini Neon prompt via HA bridge and persist create-once receipt."""
+    """Dispatch single-turn Gemini Neon prompt via HA bridge with multi-node failover & receipt."""
     urls = parse_gemini_bridge_urls(env)
-    chosen = select_healthy_gemini_bridge(urls, probe_fn=probe_fn)
+    ranked_urls = _rank_healthy_gemini_bridges(urls, probe_fn=probe_fn)
     timeout_ms = resolve_gemini_timeout_ms(env)
     model = (env.get("AIMBA_GEMINI_MODEL") or "Neon").strip() or "Neon"
     mode = (env.get("AIMBA_GEMINI_MODE") or "task").strip() or "task"
-    payload = send_fn(chosen, prompt=prompt, model=model, mode=mode, timeout_ms=timeout_ms)
-    reply = str(payload["reply"])
+    chosen = ""
+    payload: Optional[Dict[str, Any]] = None
+    reply = ""
+    errors: List[str] = []
+    for candidate_url in ranked_urls:
+        try:
+            cand_payload = send_fn(
+                candidate_url, prompt=prompt, model=model, mode=mode, timeout_ms=timeout_ms
+            )
+            cand_reply = str(cand_payload["reply"])
+            bad_reason = detect_transient_gemini_bridge_reply(cand_reply, prompt=prompt)
+            if bad_reason is not None:
+                errors.append(f"{candidate_url}: {bad_reason}")
+                continue
+            chosen = candidate_url
+            payload = cand_payload
+            reply = cand_reply
+            break
+        except Exception as exc:
+            errors.append(f"{candidate_url}: {type(exc).__name__}: {exc}")
+            continue
+    if payload is None:
+        raise RuntimeError(
+            "Gemini bridge transient failure across all healthy nodes (503 retryable): "
+            + "; ".join(errors)
+        )
     session_id = str(uuid.uuid4())
     r_db = receipts_db_path_for(session_db)
     archives_dir = r_db.parent / ARCHIVES_DIR_NAME
