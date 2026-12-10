@@ -71,6 +71,7 @@ from release_train_evidence import (
     verify_review_evidence,
 )
 from release_train_check_runs import fetch_check_runs
+from release_train_drift_gate import run_startup_drift_gate
 from release_train_github import GitHubCLI, wait_for_required_checks
 from release_train_integration import (
     _invoke_audit_integrated_commits,
@@ -278,6 +279,7 @@ def run_release_train(
                 "review_evidence_warnings": advisory_warnings,
             }
 
+        run_startup_drift_gate(chatgpt_eval_cmd=chatgpt_eval_cmd)
         pending_tx = _load_tx_checkpoint(lock_path)
         if pending_tx is not None:
             promotion_started = True
