@@ -134,11 +134,11 @@ def wait_for_required_checks_loop(
             consecutive_transient += 1
             if consecutive_transient > max_transient_timeouts:
                 raise RuntimeError(
-                    f"transient check-runs error limit exceeded ({max_transient_timeouts}) for {sha[:12]}: {exc}"
+                    f"transient timeout limit exceeded ({max_transient_timeouts}) for {sha[:12]}: {exc}"
                 ) from exc
             backoff = min(float(poll_interval_seconds) * (2 ** (consecutive_transient - 1)), 120.0)
             print(
-                f"WARNING: transient check-runs error ({consecutive_transient}/{max_transient_timeouts}) "
+                f"WARNING: transient timeout ({consecutive_transient}/{max_transient_timeouts}) "
                 f"polling required checks for {sha[:12]}: {exc}; backing off {backoff:.1f}s",
                 file=sys.stderr,
             )

@@ -23,6 +23,7 @@ from gh_transient_retry import (
     enrich_pr_via_rest,
     enrich_pr_with_rest_fallback,
     is_not_found_error,
+    is_transient_error,
     run_git_clone_with_retry,
     run_with_transient_retry,
 )

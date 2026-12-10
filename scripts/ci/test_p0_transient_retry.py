@@ -278,7 +278,7 @@ class TestGitHubCheckRunsTransientRetry(unittest.TestCase):
             calls[0] += 1
             raise RuntimeError("Command failed (1): gh api ...\ngh: HTTP 503")
 
-        with self.assertRaisesRegex(RuntimeError, r"transient check-runs error limit exceeded \(3\)"):
+        with self.assertRaisesRegex(RuntimeError, r"transient timeout limit exceeded \(3\)"):
             wait_for_required_checks(
                 always_503,
                 "b" * 40,

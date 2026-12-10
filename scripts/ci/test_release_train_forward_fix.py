@@ -823,5 +823,70 @@ class ForwardFixTopologyAndAtomicityTest(unittest.TestCase):
         # Rejecting #3141 MUST eject its partner #3066 without touching #3099
         self.assertEqual(expand_rejected_prs_for_atomic_bundles([3141], cands, repo_dir=str(self.work)), [3066, 3141])
 
+    def test_chunk_atomic_units_preserves_chronological_order_across_boundaries_with_minimal_isolation(self) -> None:
+        # Build main -> c0 (#401) -> c1 (#402) -> c2 (#403 supersedes c0) -> c3 (#404)
+        _git(self.work, "checkout", self.main_sha)
+        (self.work / "p401.txt").write_text("v401\n", encoding="utf-8")
+        _git(self.work, "add", "p401.txt")
+        _git(self.work, "commit", "-m", "feat: pr 401 (#401)")
+        sha0 = _git(self.work, "rev-parse", "HEAD")
+
+        (self.work / "p402.txt").write_text("v402\n", encoding="utf-8")
+        _git(self.work, "add", "p402.txt")
+        _git(self.work, "commit", "-m", "feat: pr 402 (#402)")
+        sha1 = _git(self.work, "rev-parse", "HEAD")
+
+        (self.work / "p403.txt").write_text("fix401\n", encoding="utf-8")
+        _git(self.work, "add", "p403.txt")
+        _git(self.work, "commit", "-m", "fix: supersede 401 (#403)")
+        sha2 = _git(self.work, "rev-parse", "HEAD")
+
+        (self.work / "p404.txt").write_text("v404\n", encoding="utf-8")
+        _git(self.work, "add", "p404.txt")
+        _git(self.work, "commit", "-m", "feat: pr 404 (#404)")
+        sha3 = _git(self.work, "rev-parse", "HEAD")
+
+        c0 = PromotionCandidate(sha=sha0, pr_number=401, head_sha=sha0, comments=[], is_open_pr=False)
+        c1 = PromotionCandidate(sha=sha1, pr_number=402, head_sha=sha1, comments=[self._good_marker(sha1)], is_open_pr=False)
+        c2 = PromotionCandidate(sha=sha2, pr_number=403, head_sha=sha2, comments=[self._good_marker(sha2, [sha0])], is_open_pr=False)
+        c3 = PromotionCandidate(sha=sha3, pr_number=404, head_sha=sha3, comments=[self._good_marker(sha3)], is_open_pr=False)
+        cands = [c0, c1, c2, c3]
+
+        # Union-Find keeps exact minimal connected components
+        units = group_atomic_candidate_units(cands, repo_dir=str(self.work))
+        self.assertEqual([[c.pr_number for c in u] for u in units], [[401, 403], [402], [404]])
+
+        # Chunking with batch_size=2 MUST NOT push #402 (index 1) into a later chunk after #403 (index 2)!
+        chunks = chunk_atomic_units(units, batch_size=2)
+        self.assertEqual(len(chunks), 2)
+        self.assertEqual([[c.pr_number for c in u] for u in chunks[0]], [[401, 403], [402]])
+        self.assertEqual([[c.pr_number for c in u] for u in chunks[1]], [[404]])
+
+        # Verify strictly monotonic replay across chunks AND minimal unit isolation on CI failure
+        seen_chunks: List[Tuple[int, ...]] = []
+
+        def ci_all_pass(_sha: str, subset: Sequence[PromotionCandidate]) -> Tuple[bool, List[str]]:
+            seen_chunks.append(tuple(c.pr_number for c in subset))
+            return True, []
+
+        _h, acc, ej = isolate_and_build_promotion_head(
+            cands, base_sha=self.main_sha, staging_branch="release-staging/test-order-ok",
+            repo_dir=str(self.work), verify_candidate_ci=ci_all_pass, batch_size=2,
+        )
+        self.assertEqual(seen_chunks, [(401, 402, 403), (404,)])
+        self.assertEqual([c.pr_number for c in acc], [401, 402, 403, 404])
+        self.assertEqual(ej, [])
+
+        # If #402 fails CI, ONLY #402 is isolated; atomic bundle (401, 403) and #404 still promote!
+        _h2, acc2, ej2 = isolate_and_build_promotion_head(
+            cands, base_sha=self.main_sha, staging_branch="release-staging/test-order-iso",
+            repo_dir=str(self.work),
+            verify_candidate_ci=lambda _s, sub: (402 not in {c.pr_number for c in sub}, ["bad 402"]),
+            batch_size=2,
+        )
+        self.assertEqual([c.pr_number for c in acc2], [401, 403, 404])
+        self.assertEqual([f.pr_number for f in ej2], [402])
+
+
 if __name__ == "__main__":
     unittest.main()

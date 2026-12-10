@@ -27,7 +27,6 @@ from release_train_owner_dispatch import (
     dispatch_stage1_module_owners,
     eval_owner_via_cmd,
 )
-from release_train_owner_state import build_chief_canonical_context, build_stage1_scope_contexts
 from release_train_promotion_isolation import SubsetProbeCache, run_bisect_probe
 from release_train_selection import CandidatePR, bisect_batch
 
@@ -367,11 +366,7 @@ def run_owner_approval_gate(
                 )
                 for oid in impacted_module_owners
             ]
-            stage1_scopes = build_stage1_scope_contexts(
-                Path(tmpdir), main_sha=main_sha, release_sha=last_good_sha,
-                owners_cfg=owners_cfg, changed_files=changed_files, owner_prompts=module_prompts,
-                baseline_only=baseline_only, partial_batch=partial_batch,
-            )
+            use_canonical_reuse = find_verified_owner_session_fn is find_verified_owner_session_in_sqlite
             stage1_results = dispatch_stage1_module_owners(
                 owner_prompts=module_prompts, eval_argv=eval_argv, round_num=_round + 1,
                 last_good_sha=last_good_sha, session_db=session_db,
@@ -379,7 +374,7 @@ def run_owner_approval_gate(
                 find_verified_owner_session_fn=find_verified_owner_session_fn, owner_max_workers=owner_max_workers,
                 owner_retry_attempts=owner_retry_attempts, owner_retry_delay_seconds=owner_retry_delay_seconds,
                 fallback_eval_cmd=fallback_eval_cmd, sleep_fn=sleep_fn, ra_mod=ra,
-                owner_scope_contexts=stage1_scopes, chief_owner=chief_owner,
+                use_canonical_receipt_reuse=use_canonical_reuse,
             )
             for _oid, parsed, diag in stage1_results:
                 _append_diag_dict(approval_diagnostics, diag)
@@ -405,9 +400,6 @@ def run_owner_approval_gate(
                     integrated_pr_numbers=integrated_pr_nums,
                     domain_scoped=True,
                 )
-                chief_scope = build_chief_canonical_context(
-                    owner_id=chief_owner, main_sha=main_sha, release_sha=last_good_sha, prompt=chief_prompt,
-                )
                 parsed_chief, diag_chief = eval_owner_via_cmd(
                     eval_argv=eval_argv, prompt=chief_prompt, owner_id=chief_owner, stage="chief",
                     round_num=_round + 1, last_good_sha=last_good_sha, session_db=session_db,
@@ -416,7 +408,7 @@ def run_owner_approval_gate(
                     find_verified_owner_session_fn=find_verified_owner_session_fn,
                     owner_retry_attempts=owner_retry_attempts, owner_retry_delay_seconds=owner_retry_delay_seconds,
                     fallback_eval_cmd=fallback_eval_cmd, sleep_fn=sleep_fn, ra_mod=ra,
-                    scope_context=chief_scope, chief_owner=chief_owner,
+                    use_canonical_receipt_reuse=use_canonical_reuse,
                 )
                 _append_diag_dict(approval_diagnostics, diag_chief)
                 if parsed_chief is not None:

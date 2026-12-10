@@ -209,14 +209,11 @@ def isolate_unverified_with_atomic_bundles(
     for uitem in unverified_integrated:
         u_pr = uitem.get("pr_number")
         if isinstance(u_pr, int) and u_pr > 0:
-            try:
-                u_meta = get_pr_meta(u_pr)
-                if isinstance(u_meta, dict):
-                    unverified_targets.update(
-                        s.lower() for s in extract_declared_supersedes_shas(extract_pr_comment_bodies(u_meta))
-                    )
-            except Exception:
-                pass
+            u_meta = get_pr_meta(u_pr)
+            if isinstance(u_meta, dict):
+                unverified_targets.update(
+                    s.lower() for s in extract_declared_supersedes_shas(extract_pr_comment_bodies(u_meta))
+                )
     kept_verified: List[Dict[str, Any]] = []
     isolated: List[Dict[str, Any]] = []
     for vitem in verified_integrated:
