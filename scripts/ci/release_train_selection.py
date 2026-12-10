@@ -16,6 +16,7 @@ if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
 from release_train_evidence import verify_review_evidence
+from release_train_integration import _parse_release_branch_date, _zero_diff_bridge_release_parent
 
 REQUIRED_CHECKS: Tuple[str, ...] = (
     "BMCP conformance suite (hard gate)",
@@ -366,13 +367,61 @@ def audit_and_replay_integration_branch(
         lambda ref: gh._run(["git", "rev-parse", "--verify", ref], cwd=tmpdir),
         today_branch,
     )
+    fetched_ancestor_bases: Dict[str, Optional[str]] = {}
+
+    def _verify_ancestor_release_base(base_branch: str, commit_sha: str) -> Tuple[bool, str]:
+        if base_branch not in fetched_ancestor_bases:
+            try:
+                fetch_release_branch_fn(
+                    lambda refspec: gh._git_remote(["fetch", "origin", refspec], cwd=tmpdir),
+                    lambda ref: gh._run(["git", "rev-parse", "--verify", ref], cwd=tmpdir),
+                    base_branch,
+                )
+                fetched_ancestor_bases[base_branch] = None
+            except Exception as exc:
+                fetched_ancestor_bases[base_branch] = f"could not fetch {base_branch}: {exc}"
+        if (fetch_err := fetched_ancestor_bases[base_branch]) is not None:
+            return False, fetch_err
+        try:
+            ancestry = subprocess.run(
+                ["git", "merge-base", "--is-ancestor", commit_sha, f"refs/remotes/origin/{base_branch}"],
+                cwd=tmpdir, capture_output=True, text=True, timeout=60,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return False, f"git merge-base error: {exc}"
+        if ancestry.returncode == 0:
+            return True, ""
+        if ancestry.returncode == 1:
+            return False, f"commit {commit_sha[:12]} is not an ancestor of {base_branch}"
+        return False, f"git merge-base --is-ancestor failed (rc={ancestry.returncode}): {(ancestry.stderr or ancestry.stdout or '').strip()}"
+
+    earlier_bases_cache: Optional[List[str]] = None
+
+    def _list_earlier_release_bases() -> List[str]:
+        nonlocal earlier_bases_cache
+        if earlier_bases_cache is None:
+            td = _parse_release_branch_date(today_branch)
+            out = gh._git_remote(["ls-remote", "--heads", "origin", "refs/heads/release/*"], cwd=tmpdir) if td else ""
+            parsed = [(d, b) for ln in out.splitlines() if len(ln.split()) >= 2 and ln.split()[1].startswith("refs/heads/") for b in (ln.split()[1].removeprefix("refs/heads/"),) if (d := _parse_release_branch_date(b)) and td and d < td]
+            earlier_bases_cache = [b for _, b in sorted(parsed, reverse=True)]
+        return earlier_bases_cache
+
     raw_commits = gh._run(
         ["git", "rev-list", "--first-parent", "--reverse", f"{main_sha}..{integration_ref}"],
         cwd=tmpdir,
     )
-    raw_commit_shas = [line.strip() for line in raw_commits.splitlines() if line.strip()]
+    raw_commit_shas: List[str] = []
+    bridge_expanded = False
+    for sha in (line.strip() for line in raw_commits.splitlines() if line.strip()):
+        rel_p = _zero_diff_bridge_release_parent(sha, repo_dir=tmpdir, main_sha=main_sha, integration_branch=today_branch, list_earlier_release_bases=_list_earlier_release_bases, verify_ancestor_release_base=_verify_ancestor_release_base)
+        if rel_p and rel_p not in raw_commit_shas:
+            carry = [s for ln in gh._run(["git", "rev-list", "--first-parent", "--reverse", f"{main_sha}..{rel_p}"], cwd=tmpdir).splitlines() if (s := ln.strip()) and s not in raw_commit_shas]
+            raw_commit_shas.extend(carry)
+            bridge_expanded = bridge_expanded or bool(carry)
+        raw_commit_shas.append(sha)
     already_replayed_shas: set[str] = set()
-    merge_base = gh._run(["git", "merge-base", main_sha, integration_ref], cwd=tmpdir).strip()
+    mb_target = raw_commit_shas[0] if raw_commit_shas else integration_ref
+    merge_base = gh._run(["git", "merge-base", main_sha, mb_target], cwd=tmpdir).strip()
     if merge_base != main_sha:
         main_replay_shas = gh._run(
             ["git", "rev-list", "--first-parent", f"{merge_base}..{main_sha}"], cwd=tmpdir,
@@ -409,7 +458,7 @@ def audit_and_replay_integration_branch(
     if partial_batch:
         commit_shas = commit_shas[:effective_max]
     cut_sha = commit_shas[-1] if partial_batch else None
-    if cut_sha:
+    if cut_sha and not bridge_expanded:
         first_parent_count = gh._run(
             ["git", "rev-list", "--first-parent", "--count", f"{main_sha}..{cut_sha}"],
             cwd=tmpdir,
@@ -454,36 +503,6 @@ def audit_and_replay_integration_branch(
         )
         return evidence_ok, evidence_reason
 
-    fetched_ancestor_bases: Dict[str, Optional[str]] = {}
-
-    def _verify_ancestor_release_base(base_branch: str, commit_sha: str) -> Tuple[bool, str]:
-        if base_branch not in fetched_ancestor_bases:
-            try:
-                fetch_release_branch_fn(
-                    lambda refspec: gh._git_remote(["fetch", "origin", refspec], cwd=tmpdir),
-                    lambda ref: gh._run(["git", "rev-parse", "--verify", ref], cwd=tmpdir),
-                    base_branch,
-                )
-                fetched_ancestor_bases[base_branch] = None
-            except Exception as exc:
-                fetched_ancestor_bases[base_branch] = f"could not fetch {base_branch}: {exc}"
-        fetch_err = fetched_ancestor_bases[base_branch]
-        if fetch_err is not None:
-            return False, fetch_err
-        try:
-            ancestry = subprocess.run(
-                ["git", "merge-base", "--is-ancestor", commit_sha, f"refs/remotes/origin/{base_branch}"],
-                cwd=tmpdir, capture_output=True, text=True, timeout=60,
-            )
-        except (OSError, subprocess.SubprocessError) as exc:
-            return False, f"git merge-base error: {exc}"
-        if ancestry.returncode == 0:
-            return True, ""
-        if ancestry.returncode == 1:
-            return False, f"commit {commit_sha[:12]} is not an ancestor of {base_branch}"
-        detail = (ancestry.stderr or ancestry.stdout or "").strip()
-        return False, f"git merge-base --is-ancestor failed (rc={ancestry.returncode}): {detail}"
-
     verified_integrated, unverified_integrated = invoke_audit_fn(
         audit_integrated_commits_fn, integrated_commits, gh.get_pr_metadata_for_integration_audit, _verify_integrated_pr,
         {
@@ -495,6 +514,8 @@ def audit_and_replay_integration_branch(
             ),
             "integration_branch": today_branch,
             "verify_ancestor_release_base": _verify_ancestor_release_base,
+            "main_sha": main_sha,
+            "list_earlier_release_bases": _list_earlier_release_bases,
         },
     )
     emit_diagnostics_fn(gh, verified_integrated, today_branch)
@@ -504,7 +525,8 @@ def audit_and_replay_integration_branch(
 
     # Always anchor staging at main, even when release is its ancestor and the audited
     # main..release commit range is empty. Only audited commits are replayed.
-    staging_integration_ref = cut_sha if partial_batch else integration_ref
+    skipped_bridge = len(verified_integrated) < len(integrated_commits)
+    staging_integration_ref = None if skipped_bridge else (cut_sha if partial_batch else integration_ref)
     integration_base_sha, replayed_integrated, replay_ejections = initialize_staging_branch_fn(
         staging_branch, main_sha, verified_integrated,
         lambda args: subprocess.run(["git", *args], cwd=tmpdir, capture_output=True, text=True, timeout=120),
