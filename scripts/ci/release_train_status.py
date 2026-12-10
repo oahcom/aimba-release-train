@@ -47,28 +47,16 @@ class TrainSignalAbort(SystemExit):
 
 
 def _is_pid_alive(pid: Any) -> bool:
-    """Return True if ``pid`` is a positive integer matching a live OS process."""
-    if isinstance(pid, bool) or pid is None:
-        return False
+    """Fail-safe PID liveness probe: return False ONLY on confirmed ESRCH/ProcessLookupError."""
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return True
     try:
-        pid_int = int(pid)
-    except (TypeError, ValueError, OverflowError):
-        return False
-    if pid_int <= 0:
-        return False
-    try:
-        os.kill(pid_int, 0)
+        os.kill(pid, 0)
         return True
     except ProcessLookupError:
         return False
-    except PermissionError:
-        return True
     except OSError as exc:
-        if exc.errno == errno.ESRCH:
-            return False
-        if exc.errno == errno.EPERM:
-            return True
-        return True
+        return exc.errno != errno.ESRCH
 
 
 def _reconcile_stale_running_payload(data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
