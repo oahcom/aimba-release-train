@@ -40,6 +40,8 @@ if __name__ in ("scripts.ci.release_train", "__main__"):
 if __name__ in ("release_train", "__main__"):
     sys.modules.setdefault("scripts.ci.release_train", _THIS_MODULE)
 
+BLOCKED_EXIT_CODE = 2
+
 from gh_transient_retry import (
     check_github_rate_limit_budget, enrich_pr_via_rest, enrich_pr_with_rest_fallback,
     is_not_found_error, resolve_pr_number_by_commit_sha, run_git_clone_with_retry, run_with_transient_retry,
@@ -274,6 +276,9 @@ def run_release_train(
                     defer_ci_to_promotion=defer_ci_to_promotion,
                 )
             partial_batch = bool(batch_state.get("partial_batch"))
+            prefix_truncated = bool(
+                batch_state["prefix_truncated"] if "prefix_truncated" in batch_state else partial_batch
+            )
             last_good_sha = integration_base_sha
             gh._run(["git", "checkout", "-B", staging_branch, last_good_sha], cwd=tmpdir)
             audit_ctx = IntegrationAuditContext(
@@ -283,7 +288,7 @@ def run_release_train(
 
             try:
                 last_good_sha, surviving_prs = run_staging_integration_batches(
-                    gh, tmpdir, [] if partial_batch else eligible, today_branch, last_good_sha, active_required,
+                    gh, tmpdir, [] if prefix_truncated else eligible, today_branch, last_good_sha, active_required,
                     batch_size=batch_size, timeout_per_pr=timeout_per_pr,
                     push_staging_fn=_push_staging_branch,
                     wait_for_checks_fn=wait_for_required_checks,
@@ -493,16 +498,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "mode": "execute", "repo": args.repo, "status": "blocked", "blocked": True,
             "promoted": False, "blocking_reason": str(exc), "unverified_commits": exc.unverified_commits,
         }, ensure_ascii=False, indent=2))
-        return 1
+        return BLOCKED_EXIT_CODE
     except AtomicBundleBlockedError as exc:
         print(json.dumps({
             "mode": "execute", "repo": args.repo, "status": "blocked", "blocked": True,
             "promoted": False, "blocking_reason": str(exc),
             "bundle_size": exc.bundle_size, "max_commits": exc.max_commits, "hard_cap": exc.hard_cap,
         }, ensure_ascii=False, indent=2))
-        return 1
+        return BLOCKED_EXIT_CODE
     print(json.dumps(summary, ensure_ascii=False, indent=2))
-    return 1 if not args.dry_run and (summary.get("blocked") or _get_release_train_status().is_non_success_state(summary.get("status"))) else 0
+    if not args.dry_run and summary.get("blocked"):
+        return BLOCKED_EXIT_CODE
+    return 1 if not args.dry_run and _get_release_train_status().is_non_success_state(summary.get("status")) else 0
 
 if __name__ == "__main__":
     raise SystemExit(main())
