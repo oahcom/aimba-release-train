@@ -351,3 +351,64 @@ def test_ci_queue_timeout_aborts_without_false_bisection(tmp_path):
             batch_size=64,
         )
     assert calls == [4], f"expected single call with zero bisection, got {calls}"
+
+
+def test_reusable_patch_equivalent_staging_tip_skips_recherry_pick(tmp_path):
+    """Patch-equivalent existing staging commit on exact base_sha is reused without new SHA churn."""
+    import subprocess
+    from scripts.ci.release_train_promotion_split import (
+        PromotionCandidate,
+        isolate_and_build_promotion_head,
+    )
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    def git(*args, env=None):
+        return subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True, text=True, env=env).stdout.strip()
+
+    git("init", "-b", "main")
+    git("config", "user.email", "test@example.com")
+    git("config", "user.name", "Test")
+    (repo / "base.txt").write_text("base\n", encoding="utf-8")
+    git("add", ".")
+    git("commit", "-m", "base")
+    base_sha = git("rev-parse", "HEAD")
+
+    # Build a release branch with an unverified commit #1 followed by 2 verified commits #2, #3
+    git("checkout", "-b", "release/2026-12-10")
+    (repo / "unver.txt").write_text("skip\n", encoding="utf-8")
+    git("add", ".")
+    git("commit", "-m", "unverified")
+    cands = []
+    for i in (1, 2):
+        (repo / f"v{i}.txt").write_text(f"val-{i}\n", encoding="utf-8")
+        git("add", ".")
+        git("commit", "-m", f"verified #{i}")
+        sha = git("rev-parse", "HEAD")
+        cands.append(PromotionCandidate(sha=sha, pr_number=200 + i, head_sha=sha, is_open_pr=False))
+
+    # Pre-build a previous staging commit on base_sha with the exact same 2 verified commits
+    git("checkout", "-b", "prev-staging", base_sha)
+    for c in cands:
+        git("cherry-pick", "-x", c.sha)
+    prev_tip = git("rev-parse", "HEAD")
+    git("checkout", "main")
+
+    seen_shas = []
+    def fake_verify_ci(cand_sha, subset):
+        seen_shas.append(cand_sha)
+        return True, []
+
+    final_sha, accepted, ejected = isolate_and_build_promotion_head(
+        cands,
+        base_sha=base_sha,
+        staging_branch="release-staging/split-new",
+        repo_dir=str(repo),
+        verify_candidate_ci=fake_verify_ci,
+        batch_size=64,
+        reusable_staging_shas=(prev_tip,),
+    )
+    assert final_sha == prev_tip
+    assert seen_shas == [prev_tip]
+    assert [c.pr_number for c in accepted] == [201, 202]
+    assert ejected == []
