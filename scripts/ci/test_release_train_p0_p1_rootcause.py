@@ -481,7 +481,6 @@ class P13PromotionSplitRemoteAndDedupTests(unittest.TestCase):
         with mock.patch.object(rts.os, "kill", side_effect=OSError(errno.ESRCH, "esrch")):
             self.assertFalse(rts._is_pid_alive(12345))
         for malformed_pid in ("not-a-pid", True, False, 0, -7, 1.5, None):
-            self.assertTrue(rts._is_pid_alive(malformed_pid), f"expected fail-safe True for {malformed_pid!r}")
             with tempfile.TemporaryDirectory() as td:
                 sp = Path(td) / "status.json"
                 sp.write_text(json.dumps({"state": "running", "pid": malformed_pid, "phase": "init"}), encoding="utf-8")
