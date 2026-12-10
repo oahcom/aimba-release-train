@@ -778,22 +778,26 @@ def dispatch_chatgpt_owner_eval_with_session(
     max_outcome_unknown_retries: int | None = None,
     retry_delay_seconds: float = 5.0,
     sleep_fn: Callable[[float], None] = time.sleep,
+    extra_env: Mapping[str, str] | None = None,
 ) -> tuple[str, str]:
     """Invoke stateless ChatGPT/so-mcp eval command and require verified_conversation_id on stderr (Fail-Closed)."""
     resolved_timeout = _resolve_owner_eval_timeout(timeout_seconds)
     retries = _resolve_outcome_unknown_retries(max_outcome_unknown_retries)
+    sub_env = {**os.environ, **{str(k): str(v) for k, v in extra_env.items()}} if extra_env else None
     attempt = 0
     while True:
         attempt += 1
         try:
-            proc = subprocess.run(
-                list(eval_cmd),
-                input=prompt,
-                capture_output=True,
-                text=True,
-                timeout=resolved_timeout,
-                check=True,
-            )
+            run_kwargs: dict[str, Any] = {
+                "input": prompt,
+                "capture_output": True,
+                "text": True,
+                "timeout": resolved_timeout,
+                "check": True,
+            }
+            if sub_env is not None:
+                run_kwargs["env"] = sub_env
+            proc = subprocess.run(list(eval_cmd), **run_kwargs)
             break
         except subprocess.CalledProcessError as exc:
             stderr = str(exc.stderr or "")
@@ -927,21 +931,30 @@ def _is_retryable_owner_eval_error(exc: BaseException) -> bool:
     return not _OWNER_NON_TRANSIENT_ERROR_RE.search(msg) and _OWNER_TRANSIENT_ERROR_RE.search(msg) is not None
 
 
-def _call_owner_eval_single_attempt(eval_argv: Sequence[str], prompt: str) -> tuple[str, str]:
+def _call_owner_eval_single_attempt(
+    eval_argv: Sequence[str],
+    prompt: str,
+    *,
+    extra_env: Mapping[str, str] | None = None,
+) -> tuple[str, str]:
     """Invoke dispatch_chatgpt_owner_eval_with_session with inner OUTCOME_UNKNOWN retries disabled."""
     fn = dispatch_chatgpt_owner_eval_with_session
     target = getattr(fn, "side_effect", None)
     sig_target = target if callable(target) else fn
     try:
         params = inspect.signature(sig_target).parameters
-        accepts_kw = "max_outcome_unknown_retries" in params or any(
-            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
-        )
+        has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+        accepts_retries = "max_outcome_unknown_retries" in params or has_var_kw
+        accepts_env = "extra_env" in params or has_var_kw
     except (TypeError, ValueError):
-        accepts_kw = True
-    if accepts_kw:
-        return fn(eval_argv, prompt, require_session_id=True, max_outcome_unknown_retries=0)
-    return fn(eval_argv, prompt, require_session_id=True)
+        accepts_retries = True
+        accepts_env = False
+    kwargs: dict[str, Any] = {"require_session_id": True}
+    if accepts_retries:
+        kwargs["max_outcome_unknown_retries"] = 0
+    if extra_env and accepts_env:
+        kwargs["extra_env"] = extra_env
+    return fn(eval_argv, prompt, **kwargs)
 
 
 def dispatch_owner_eval_with_retry(
@@ -952,13 +965,14 @@ def dispatch_owner_eval_with_retry(
     fallback_eval_cmd: str | None = None,
     retry_delay_seconds: float = 2.0,
     sleep_fn: Callable[[float], None] = time.sleep,
+    extra_env: Mapping[str, str] | None = None,
 ) -> tuple[str, str]:
     """Invoke primary owner dispatcher with bounded in-step retries and optional fallback."""
     attempts = max(1, max_attempts)
     last_exc: BaseException | None = None
     for attempt in range(1, attempts + 1):
         try:
-            return _call_owner_eval_single_attempt(eval_argv, prompt)
+            return _call_owner_eval_single_attempt(eval_argv, prompt, extra_env=extra_env)
         except (RuntimeError, subprocess.TimeoutExpired, TimeoutError) as exc:
             if not _is_retryable_owner_eval_error(exc):
                 raise
@@ -971,6 +985,6 @@ def dispatch_owner_eval_with_retry(
         else os.environ.get("AIMBA_OWNER_FALLBACK_DISPATCHER_CMD", "")
     ).strip()
     if fb_raw:
-        return _call_owner_eval_single_attempt(shlex.split(fb_raw), prompt)
+        return _call_owner_eval_single_attempt(shlex.split(fb_raw), prompt, extra_env=extra_env)
     assert last_exc is not None
     raise last_exc
