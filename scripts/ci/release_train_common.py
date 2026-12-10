@@ -175,7 +175,7 @@ def extract_single_turn_gemini_create_row(
     try:
         c_args = json.loads(cs_rows[0][1] or "{}")
         c_res = json.loads(cs_rows[0][2] or "{}")
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, TypeError, UnicodeDecodeError):
         return None
     if not (isinstance(c_args, dict) and isinstance(c_res, dict)):
         return None

@@ -61,6 +61,11 @@ class TestTrackBRootCauses(unittest.TestCase):
                 _db(db, [(S2, SC, OK, ca, cr), (S2, SS, OK, jd({"prompt": pr}), _cap(s256(rep)))]).close()
                 ok, err = rte.verify_owner_session_in_sqlite(db, S2, f40, expected_owner="B", expected_approval=parsed, comment_body=rep)
                 self.assertFalse(ok); self.assertIn("gemini provider must be single-turn", err)
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "w.sqlite3"
+            _db(db, [(S2, SC, OK, b"\xff\xfe{bad", "{}")]).close()
+            ok, err = rte.verify_owner_session_in_sqlite(db, S2, f40, expected_owner="B", expected_approval=parsed, comment_body=rep)
+            self.assertFalse(ok); self.assertIn("cold-start session.send", err)
 
     def test_p04_snapshot(self):
         h, repo = "d" * 40, "o/r"
