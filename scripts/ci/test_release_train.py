@@ -1432,6 +1432,7 @@ class ReleaseTrainTests(unittest.TestCase):
                  mock.patch.object(GitHubCLI, "reconcile_integration_release_protection", return_value=None), \
                  mock.patch.object(GitHubCLI, "eject_pr", side_effect=lambda num, rsn: ejected_calls.append(num)), \
                  mock.patch.object(GitHubCLI, "get_check_runs", return_value=[{"name": c, "status": "completed", "conclusion": "success", "app": {"id": 15368}} for c in REQUIRED_CHECKS]), \
+                 mock.patch.object(rt_mod, "_verify_baseline_digest", return_value=0), \
                  mock.patch.object(rt_mod.ra, "dispatch_chatgpt_owner_eval_with_session", side_effect=fake_dispatch):
                 res = run_release_train(
                     "oahcom/AiMemoryBrainArchitecture",
@@ -1555,6 +1556,7 @@ class ReleaseTrainTests(unittest.TestCase):
                 mock.patch.object(GitHubCLI, "reconcile_integration_release_protection", return_value=None),
                 mock.patch.object(GitHubCLI, "eject_pr", return_value=None),
                 mock.patch.object(GitHubCLI, "get_check_runs", return_value=[{"name": c, "status": "completed", "conclusion": "success", "app": {"id": 15368}} for c in REQUIRED_CHECKS]),
+                mock.patch("scripts.ci.release_train._verify_baseline_digest", return_value=0),
                 mock.patch("scripts.ci.release_train.ra.dispatch_chatgpt_owner_eval_with_session", side_effect=fake_dispatch),
             ):
                 res = run_release_train(
@@ -2008,6 +2010,7 @@ class ReleaseTrainTests(unittest.TestCase):
                     return_value=[{"name": "rust-workspace-test", "status": "completed", "conclusion": "success", "app": {"id": 15368}}],
                 ),
                 mock.patch.object(rt, "load_required_checks", return_value=("rust-workspace-test",)),
+                mock.patch.object(rt, "_verify_baseline_digest", return_value=0),
                 mock.patch.object(
                     rt.ra,
                     "dispatch_chatgpt_owner_eval_with_session",
