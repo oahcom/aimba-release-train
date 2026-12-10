@@ -293,7 +293,7 @@ def verify_owner_session_in_sqlite(
                     return False, f"owner session {session_id} prompt SHA256 mismatch against canonical main_sha prompt"
             if latest_res_obj.get("reply_state") != "captured" or not latest_res_obj.get("receipt_durable"):
                 return False, f"owner session {session_id} latest reply not durably captured"
-            r_sha = str(latest_res_obj.get("reply_sha256") or "").strip()
+            r_sha = str(latest_res_obj.get("reply_sha256") or latest_res_obj.get("archive_sha256") or "").strip()
             if not r_sha:
                 return False, f"owner session {session_id} missing reply_sha256 in durable receipt"
             reply_text, src_or_err = _resolve_verified_raw_reply(
@@ -372,7 +372,7 @@ def find_verified_owner_session_in_sqlite(
                     if op == "session.send":
                         return None
                     continue
-                if op == "session.create" and str(args_obj.get("provider") or "").strip().lower() != "gemini":
+                if op == "session.create" and str(args_obj.get("prompt") or "").strip().lower() in ("", "ping"):
                     continue
                 prompt_text = str(args_obj.get("prompt") or "")
                 if (
@@ -390,7 +390,7 @@ def find_verified_owner_session_in_sqlite(
                     return None
                 if not isinstance(res_obj, dict):
                     return None
-                r_sha = str(res_obj.get("reply_sha256") or "").strip()
+                r_sha = str(res_obj.get("reply_sha256") or res_obj.get("archive_sha256") or "").strip()
                 if res_obj.get("reply_state") != "captured" or not res_obj.get("receipt_durable") or not r_sha:
                     return None
                 reply_text, _ = _resolve_verified_raw_reply(

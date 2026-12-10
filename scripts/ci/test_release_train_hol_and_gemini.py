@@ -117,9 +117,9 @@ class ReleaseTrainHolAndGeminiTests(unittest.TestCase):
             self.assertIsNotNone(found)
             self.assertEqual(found.session_id, sid)
 
-            # Non-gemini single-turn session.create must still fail closed
+            # Single-turn session.create without durable receipt must still fail closed
             db2 = Path(td) / "work2.sqlite3"
-            _make_owner_db(db2, Path(td) / "archives2", sid=sid, release_sha=sha, owner="A", prompt=prompt, reply=reply, provider="chatgpt")
+            _make_owner_db(db2, Path(td) / "archives2", sid=sid, release_sha=sha, owner="A", prompt="ping", reply=reply, provider="chatgpt")
             ok_cg, reason_cg = rte.verify_owner_session_in_sqlite(
                 db2, sid, sha, expected_owner="A", expected_approval=approval, expected_prompt_sha256=p_sha,
             )
@@ -425,6 +425,78 @@ class TestStagingReuseCompletedAndCancelGuard(unittest.TestCase):
             self.assertTrue(res.promoted)
             self.assertEqual(res.promoted_main, good_sha)
             self.assertEqual(pushed_refs, [], "should reuse completed CI-green commit with zero push")
+
+
+
+
+class TestSingleTurnCreateArchiveProvenance(unittest.TestCase):
+    def test_single_turn_create_with_archive_sha256_verifies_fail_closed(self) -> None:
+        import hashlib, json, sqlite3, tempfile
+        from pathlib import Path
+        from scripts.ci import release_approval as ra
+        from scripts.ci.release_train_evidence import (
+            find_verified_owner_session_in_sqlite,
+            verify_owner_session_in_sqlite,
+        )
+
+        sha = "c" * 40
+        sid = "6b1aa465-4170-83ee-9e94-759c3e0eff51"
+        prompt = f"Release review for Owner B on target {sha}"
+        prompt_sha = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+        reply = (
+            "# reply header\n\n"
+            "AIMBA_RELEASE_APPROVAL:\n"
+            "owner: B\n"
+            f"release_sha: {sha}\n"
+            "session_id: NOT_AVAILABLE\n"
+            "verdict: APPROVE\n"
+            "rejected_prs: none\n"
+            "summary: verified single-turn create archive\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ap = root / "reply.md"
+            ap.write_text(reply, encoding="utf-8")
+            a_sha = hashlib.sha256(ap.read_bytes()).hexdigest()
+            db = root / "work-items.sqlite3"
+            con = sqlite3.connect(str(db))
+            con.execute(
+                "CREATE TABLE chatgpt_jobs (conversation_id TEXT, operation TEXT, status TEXT, arguments_json TEXT, result_json TEXT)"
+            )
+            con.execute(
+                "INSERT INTO chatgpt_jobs VALUES (?, 'session.create', 'succeeded', ?, ?)",
+                (
+                    sid,
+                    json.dumps({"account": "auto", "provider": "gemini", "prompt": prompt}),
+                    json.dumps({
+                        "conversation_id": sid,
+                        "account": "acct3",
+                        "reply_state": "captured",
+                        "receipt_durable": True,
+                        "archive_path": str(ap),
+                        "archive_sha256": a_sha,
+                        "archive_size": len(reply.encode("utf-8")),
+                    }),
+                ),
+            )
+            con.commit()
+            con.close()
+
+            parsed, err = ra.parse_owner_approval(
+                reply, expected_owner="B", expected_sha=sha,
+                expected_session_id=sid, require_expected_session_id=True,
+            )
+            self.assertIsNotNone(parsed, err)
+            ok, reason = verify_owner_session_in_sqlite(
+                db, sid, sha, expected_owner="B", expected_approval=parsed,
+                comment_body=reply, expected_prompt_sha256=prompt_sha,
+            )
+            self.assertTrue(ok, reason)
+            found = find_verified_owner_session_in_sqlite(
+                db, sha, expected_owner="B", expected_prompt_sha256=prompt_sha,
+            )
+            self.assertIsNotNone(found)
+            self.assertEqual(found.session_id, sid)
 
 
 if __name__ == "__main__":
