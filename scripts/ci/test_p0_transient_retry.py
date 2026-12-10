@@ -220,7 +220,35 @@ class TestSoMcpRetryableCooldown(unittest.TestCase):
     def test_release_approval_transient_classifier_matches_resource_exhausted_not_403(self) -> None:
         self.assertTrue(ra._is_retryable_owner_eval_error(RuntimeError('{"code": "RESOURCE_EXHAUSTED", "retryable": true}')))
         self.assertTrue(ra._is_retryable_owner_eval_error(RuntimeError('{"code": "DEPENDENCY_UNAVAILABLE", "retryable": true}')))
+        self.assertFalse(ra._is_retryable_owner_eval_error(RuntimeError('{"code": "RESOURCE_EXHAUSTED", "retryable": false}')))
+        self.assertFalse(ra._is_retryable_owner_eval_error(RuntimeError('{"code": "RESOURCE_EXHAUSTED"}')))
+        self.assertFalse(ra._is_retryable_owner_eval_error(RuntimeError('{"code": "DEPENDENCY_UNAVAILABLE", "retryable": false}')))
+        self.assertFalse(ra._is_retryable_owner_eval_error(RuntimeError('{"code": "DEPENDENCY_UNAVAILABLE"}')))
+        self.assertFalse(ra._is_retryable_owner_eval_error(RuntimeError("DEPENDENCY_UNAVAILABLE without retryable flag")))
         self.assertFalse(ra._is_retryable_owner_eval_error(RuntimeError("HTTP 403 Forbidden: RESOURCE_EXHAUSTED")))
+
+    def test_dispatch_owner_eval_with_retry_zero_retries_on_non_retryable_so_mcp_errors(self) -> None:
+        for payload in (
+            '{"code": "DEPENDENCY_UNAVAILABLE", "retryable": false}',
+            '{"code": "DEPENDENCY_UNAVAILABLE"}',
+            '{"code": "RESOURCE_EXHAUSTED", "retryable": false}',
+            '{"code": "RESOURCE_EXHAUSTED"}',
+        ):
+            with self.subTest(payload=payload):
+                calls = [0]
+                sleeps: list[float] = []
+
+                def fake_single(_argv, _prompt, msg=payload):
+                    calls[0] += 1
+                    raise RuntimeError(msg)
+
+                with mock.patch.object(ra, "_call_owner_eval_single_attempt", side_effect=fake_single):
+                    with self.assertRaises(RuntimeError):
+                        ra.dispatch_owner_eval_with_retry(
+                            ["python3", "eval.py"], "prompt", max_attempts=3, retry_delay_seconds=1.0, sleep_fn=sleeps.append,
+                        )
+                self.assertEqual(calls[0], 1)
+                self.assertEqual(sleeps, [])
         self.assertFalse(ra._is_retryable_owner_eval_error(RuntimeError("PermissionError: denied")))
 
 

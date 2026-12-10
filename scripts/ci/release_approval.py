@@ -908,7 +908,7 @@ _OWNER_NON_TRANSIENT_ERROR_RE = re.compile(
 _OWNER_TRANSIENT_ERROR_RE = re.compile(
     r"(?:\b(?:http\s*(?:error\s*)?5\d{2}|50[0234]\s*:?\s*(?:internal\s+server\s+error|bad\s+gateway|service\s+unavailable|gateway\s+timeout)"
     r"|http\s*(?:error\s*)?429|429\s+too\s+many\s+requests|status(?:_code)?\s*[:=]?\s*429|too\s+many\s+requests|rate[ -]?limit(?:ed|ing|\s+exceeded)?"
-    r"|resource_exhausted|dependency_unavailable|too\s+many\s+tasks|gemini_task_limit"
+    r"|resource_exhausted|too\s+many\s+tasks|gemini_task_limit"
     r"|timed?\s*out|timeout|deadline\s+exceeded|outcome_unknown"
     r"|connection\s+(?:reset|refused|aborted|closed)|broken\s+pipe|network\s+(?:is\s+)?unreachable"
     r"|could\s+not\s+resolve\s+host|temporary\s+failure\s+in\s+name\s+resolution|remote\s+end\s+hung\s+up"
@@ -916,16 +916,25 @@ _OWNER_TRANSIENT_ERROR_RE = re.compile(
     r"|(?:^|[\s:\"'`])(?:unexpected\s+)?eof(?:\s|$|[\"',.]))",
     re.IGNORECASE,
 )
+_EXPLICIT_NON_RETRYABLE_RE = re.compile(r'(?:"retryable"\s*:\s*false\b|\bretryable\s*=\s*false\b)', re.IGNORECASE)
+_EXPLICIT_RETRYABLE_TRUE_RE = re.compile(r'(?:"retryable"\s*:\s*true\b|\bretryable\s*=\s*true\b)', re.IGNORECASE)
+_STRUCTURED_SO_MCP_CODE_RE = re.compile(r'"code"\s*:\s*"(?:RESOURCE_EXHAUSTED|DEPENDENCY_UNAVAILABLE)"', re.IGNORECASE)
 
 
 def _is_retryable_owner_eval_error(exc: BaseException) -> bool:
-    """Return True only for explicit transient network/timeout/rate-limit/5xx/EOF errors."""
+    """Return True only for explicit transient network/timeout/rate-limit/5xx/EOF or retryable so-mcp errors."""
     if isinstance(exc, (subprocess.TimeoutExpired, TimeoutError)):
         return True
     if not isinstance(exc, RuntimeError):
         return False
     msg = str(exc)
-    return not _OWNER_NON_TRANSIENT_ERROR_RE.search(msg) and _OWNER_TRANSIENT_ERROR_RE.search(msg) is not None
+    if _OWNER_NON_TRANSIENT_ERROR_RE.search(msg) or _EXPLICIT_NON_RETRYABLE_RE.search(msg):
+        return False
+    if _STRUCTURED_SO_MCP_CODE_RE.search(msg):
+        return _EXPLICIT_RETRYABLE_TRUE_RE.search(msg) is not None
+    if re.search(r"\bdependency_unavailable\b", msg, re.IGNORECASE):
+        return _EXPLICIT_RETRYABLE_TRUE_RE.search(msg) is not None
+    return _OWNER_TRANSIENT_ERROR_RE.search(msg) is not None
 
 
 def _call_owner_eval_single_attempt(eval_argv: Sequence[str], prompt: str) -> tuple[str, str]:
