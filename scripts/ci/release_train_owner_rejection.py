@@ -8,7 +8,6 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 from urllib.parse import urlsplit
 
-import yaml
 
 sys.modules.setdefault("release_train_owner_rejection", sys.modules[__name__])
 sys.modules.setdefault("scripts.ci.release_train_owner_rejection", sys.modules[__name__])
@@ -477,6 +476,8 @@ def _find_manifest_base_pointer_violations(
         blob = _run_git(repo_dir, ["show", f"{head_sha}:{manifest_path}"])
         if blob.returncode != 0:
             continue
+        import yaml
+
         try:
             doc = yaml.safe_load(blob.stdout)
         except yaml.YAMLError:
