@@ -81,12 +81,15 @@ class TestP03SqliteLookup(unittest.TestCase):
         sha, oth = "c" * 40, "e" * 40
         safe = [(S2, SS, "succeeded", a, "{}") for a in (
             None, "", b"", b"\xff\xfe", "{bad", '{"prompt":"Other"}',
-            f"{{bad {sha}", json.dumps([sha]), f"{JP}{RC}{sha}", f"{JP}{RB}{oth}",
+            f"{JP}{RC}{sha}", f"{JP}{RB}{oth}",
         )] + [(S2, SC, "failed", '{"repo":"o/r"', "{}")]
         found, err = _lookup(sha, safe)
         self.assertEqual(found.session_id if found else None, S1)
         self.assertIn("corrupt/non-dict arguments_json", err)
         self.assertIsNone(_lookup(sha, [(S2, SS, "failed", json.dumps({"prompt": _p("B", sha, "Audit.\n")}), "{}")])[0])
+        for unattributed_target in (f"{{bad {sha}", json.dumps([sha])):
+            with self.subTest(blk=unattributed_target[:24]):
+                self.assertIsNone(_lookup(sha, [(S2, SS, "succeeded", unattributed_target, "{}")])[0])
 
     def test_corrupt_same_owner_and_unicode_fail_closed(self) -> None:
         sha, e, f, esc = "a" * 40, "e" * 40, "f" * 40, "".join(r"\u0061" for _ in range(40))
@@ -160,6 +163,26 @@ class TestPassiveRejectionAndNeutralStats(unittest.TestCase):
         ):
             ok, reason = rte.parse_strict_final_verdict(ok_reply)
             self.assertTrue(ok, reason)
+
+    def test_gemini_create_plus_send_hybrid_rejected(self) -> None:
+        sha = "f" * 40
+        prompt = _p("B", sha)
+        reply = f"AIMBA_RELEASE_APPROVAL:\nowner: B\nrelease_sha: {sha}\nsession_id: {S2}\nverdict: APPROVE\nrejected_prs: none\nsummary: Verified module diff and CI evidence.\n"
+        rsha = rte.sha256_text(reply)
+        parsed, reason = rte.ra.parse_owner_approval(reply, expected_owner="B", expected_sha=sha, expected_session_id=S2, require_expected_session_id=True)
+        self.assertIsNotNone(parsed, reason)
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "w.sqlite3"
+            con = _db(db)
+            con.executemany("INSERT INTO chatgpt_jobs VALUES(?,?,'succeeded',?,?)", [
+                (S2, SC, json.dumps({"provider": "gemini", "prompt": prompt}), json.dumps({"reply_state": "captured", "receipt_durable": True, "reply_sha256": rsha})),
+                (S2, SS, json.dumps({"prompt": prompt}), json.dumps({"reply_state": "captured", "receipt_durable": True, "reply_sha256": rsha})),
+            ])
+            con.commit()
+            con.close()
+            ok, err = rte.verify_owner_session_in_sqlite(db, S2, sha, expected_owner="B", expected_approval=parsed, comment_body=reply)
+            self.assertFalse(ok)
+            self.assertIn("gemini provider must be single-turn", err)
 
 
 if __name__ == "__main__":

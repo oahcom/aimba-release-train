@@ -449,7 +449,7 @@ def _corrupt_row_blocks_owner(raw_text: str, oid: str, sha: str) -> bool:
     low, sha_low = text.lower(), sha.lower()
     owners = {m.group(1).upper() for m in re.finditer(r"(?:Role\s*:\s*Owner\s+|\\?['\"]?owner\\?['\"]?\s*:\s*\\?['\"]?|\bOwner\s+)([A-I])\b", text, re.IGNORECASE)}
     has_t = _has_target_sha(low, sha_low)
-    if not owners: return "owner" in low and has_t
+    if not owners: return has_t
     if oid not in owners: return False
     if len(owners) > 1 or has_t: return True
     bound = {m.group(1).lower() for m in re.finditer(r"Release\s+SHA\s*:\s*([0-9a-fA-F]{40})\b", text, re.IGNORECASE)}

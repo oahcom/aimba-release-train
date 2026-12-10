@@ -239,6 +239,15 @@ def verify_owner_session_in_sqlite(
             from release_train_common import extract_single_turn_gemini_create_row
             rows = extract_single_turn_gemini_create_row(cs_rows, total_sends)
             if rows is None:
+                for st, raw_cs_args, _ in cs_rows:
+                    if st != "succeeded":
+                        continue
+                    try:
+                        cs_obj = json.loads(raw_cs_args or "{}")
+                    except (json.JSONDecodeError, TypeError):
+                        continue
+                    if isinstance(cs_obj, dict) and str(cs_obj.get("provider") or "").strip().lower() == "gemini":
+                        return False, f"owner session {session_id} gemini provider must be single-turn session.create with 0 session.send turns (found {total_sends})"
                 if total_sends != 1:
                     return False, f"owner session {session_id} must have exactly 1 cold-start session.send turn (found {total_sends})"
                 rows = con.execute(
