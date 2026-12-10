@@ -228,16 +228,13 @@ def filter_idempotent_candidates(
                     reason=err,
                 ))
                 continue
-            if not commit_shas:
-                skipped_idempotent.append(cand)
-                continue
             raw_pids = [_patch_id(csha, repo_dir) for csha in commit_shas]
             if any(p is None for p in raw_pids):
                 # Fail-Closed: cannot prove idempotency when patch-id is unavailable; retain candidate.
                 seen_in_batch.update(p for p in raw_pids if p is not None)
             else:
                 pids = [p for p in raw_pids if p is not None]
-                if all(p in promoted_patch_ids or p in seen_in_batch for p in pids):
+                if raw_pids and all(p in promoted_patch_ids or p in seen_in_batch for p in pids):
                     skipped_idempotent.append(cand)
                     continue
                 seen_in_batch.update(pids)
