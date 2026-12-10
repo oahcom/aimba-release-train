@@ -63,11 +63,6 @@ _SAFE_502_ERROR_CODES = frozenset({
     "GEMINI_TASK_LIMIT",
     "GEMINI_ERROR_BANNER",
 })
-_SAFE_502_ERROR_CODE_RE = re.compile(
-    r"\b(?:EXTENSION_DISCONNECTED|SEND_BUTTON_NOT_READY|TAB_NOT_FOUND"
-    r"|GEMINI_CLIENTS_BUSY|GEMINI_TASK_LIMIT|GEMINI_ERROR_BANNER)\b",
-    re.IGNORECASE,
-)
 _SAFE_FAILOVER_RUNTIME_RE = re.compile(
     r"(?:\b(?:http\s*(?:error\s*)?(?:429|503)|503\s*:?\s*service\s+unavailable"
     r"|connection\s+(?:refused|reset|aborted)|too\s+many\s+tasks|resource_exhausted"
@@ -327,25 +322,28 @@ def _read_http_error_body(exc: urllib.error.HTTPError) -> str:
 
 
 def _has_safe_502_error_code(body: str) -> bool:
-    """Return True only when a 502 body carries an explicit proven pre-dispatch / refusal code."""
+    """Return True ONLY when a 502 JSON body carries an exact allowlisted structured errorCode/code."""
     text = (body or "").strip()
     if not text:
         return False
     try:
         parsed = json.loads(text)
     except (ValueError, TypeError):
-        parsed = None
-    if isinstance(parsed, Mapping):
-        for key in ("errorCode", "code"):
-            raw_code = str(parsed.get(key) or "").strip().upper()
+        # Allow exact structured errorCode/code extraction ONLY when a JSON object was truncated at our 4KB read cap.
+        if len(body or "") >= _MAX_HTTP_ERROR_BODY_BYTES and text.startswith("{"):
+            code_m = re.search(r'(?:^|[{,])\s*"(?:errorCode|code)"\s*:\s*"([A-Za-z0-9_]+)"', text)
+            if code_m:
+                return code_m.group(1).strip().upper() in _SAFE_502_ERROR_CODES
+        return False
+    if not isinstance(parsed, Mapping):
+        return False
+    for key in ("errorCode", "code"):
+        val = parsed.get(key)
+        if isinstance(val, str):
+            raw_code = val.strip().upper()
             if raw_code:
                 return raw_code in _SAFE_502_ERROR_CODES
-        err_text = str(parsed.get("error") or "")
-        return _SAFE_502_ERROR_CODE_RE.search(err_text) is not None
-    code_m = re.search(r'"(?:errorCode|code)"\s*:\s*"([^"]+)"', text)
-    if code_m:
-        return code_m.group(1).strip().upper() in _SAFE_502_ERROR_CODES
-    return _SAFE_502_ERROR_CODE_RE.search(text) is not None
+    return False
 
 
 def _is_safe_failover_exception(exc: BaseException) -> bool:
