@@ -202,38 +202,39 @@ def run_staging_integration_batches(
             gh.eject_pr(bad_pr.number, reason_str)
             ejected.append({"number": bad_pr.number, "reason": reason_str})
 
-        if ok_items:
-            ok_key = tuple(p.number for p in ok_items)
-            cached_sha = verified_subset_sha.get(ok_key)
-            if cached_sha:
-                gh._run(["git", "reset", "--hard", cached_sha], cwd=tmpdir)
-                last_good_sha = cached_sha
-                if last_pushed_sha != cached_sha:
-                    push_staging_fn()
-                    last_pushed_sha = cached_sha
-                surviving_prs.extend(ok_items)
-            else:
-                gh._run(["git", "reset", "--hard", batch_base], cwd=tmpdir)
-                for item in ok_items:
-                    gh._run(
-                        ["git", "merge", "--no-ff", "-m", f"Release train ({today_branch}): merge PR #{item.number}", f"pr-{item.number}"],
-                        cwd=tmpdir,
-                    )
-                combined_sha = gh._run(["git", "rev-parse", "HEAD"], cwd=tmpdir).strip()
+        if not ok_items:
+            continue
+        ok_key = tuple(p.number for p in ok_items)
+        cached_sha = verified_subset_sha.get(ok_key)
+        if cached_sha:
+            gh._run(["git", "reset", "--hard", cached_sha], cwd=tmpdir)
+            last_good_sha = cached_sha
+            if last_pushed_sha != cached_sha:
                 push_staging_fn()
-                last_pushed_sha = combined_sha
-                comb_ok, comb_bad = wait_for_checks_fn(
-                    gh.get_check_runs, combined_sha, required=active_required, timeout_seconds=timeout_per_pr
-                )
-                if comb_ok:
-                    last_good_sha = combined_sha
-                    surviving_prs.extend(ok_items)
-                else:
-                    gh._run(["git", "reset", "--hard", batch_base], cwd=tmpdir)
-                    reason_str = "; ".join(comb_bad) or "failed combined staging checks"
-                    for item in ok_items:
-                        gh.eject_pr(item.number, reason_str)
-                        ejected.append({"number": item.number, "reason": reason_str})
+                last_pushed_sha = cached_sha
+            surviving_prs.extend(ok_items)
+            continue
+        gh._run(["git", "reset", "--hard", batch_base], cwd=tmpdir)
+        for item in ok_items:
+            gh._run(
+                ["git", "merge", "--no-ff", "-m", f"Release train ({today_branch}): merge PR #{item.number}", f"pr-{item.number}"],
+                cwd=tmpdir,
+            )
+        combined_sha = gh._run(["git", "rev-parse", "HEAD"], cwd=tmpdir).strip()
+        push_staging_fn()
+        last_pushed_sha = combined_sha
+        comb_ok, comb_bad = wait_for_checks_fn(
+            gh.get_check_runs, combined_sha, required=active_required, timeout_seconds=timeout_per_pr
+        )
+        if comb_ok:
+            last_good_sha = combined_sha
+            surviving_prs.extend(ok_items)
+            continue
+        gh._run(["git", "reset", "--hard", batch_base], cwd=tmpdir)
+        reason_str = "; ".join(comb_bad) or "failed combined staging checks"
+        for item in ok_items:
+            gh.eject_pr(item.number, reason_str)
+            ejected.append({"number": item.number, "reason": reason_str})
 
     return last_good_sha, surviving_prs
 
@@ -266,6 +267,202 @@ def _append_diag_dict(diagnostics: List[Dict[str, Any]], diag: Optional[Dict[str
     if diag is not None:
         diagnostics.append(diag)
         print(f"[release-train] approval diagnostic: {json.dumps(diag, ensure_ascii=False)}", file=sys.stderr)
+
+
+def _extract_worker_sessions_from_comment(cbody: Optional[str]) -> List[str]:
+    sessions: List[str] = []
+    for m_ev in REVIEW_EVIDENCE_RE.finditer(cbody or ""):
+        try:
+            ev_obj = json.loads(m_ev.group(1))
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(ev_obj, dict):
+            continue
+        ws = str(ev_obj.get("worker_session") or "").strip()
+        if ws:
+            sessions.append(ws)
+    return sessions
+
+
+def _collect_pr_worker_sessions(approval_prs: Sequence[CandidatePR]) -> List[str]:
+    sessions: List[str] = []
+    for pr in approval_prs:
+        for cbody in pr.comments or []:
+            sessions.extend(_extract_worker_sessions_from_comment(cbody))
+    return sessions
+
+
+def _build_owner_prompt(
+    ctx: Dict[str, Any], owner_id: str, *,
+    prior_module_approvals: Optional[Sequence[ra.OwnerApproval]] = None,
+) -> str:
+    kwargs: Dict[str, Any] = {
+        "release_branch": ctx["staging_branch"], "release_sha": ctx["last_good_sha"],
+        "pr_numbers": ctx["accepted"], "changed_files": ctx["changed_files"],
+        "diff_summary": ctx["diff_summary"], "trusted_ref": ctx["main_sha"],
+        "baseline_only": ctx["baseline_only"], "partial_batch": ctx["partial_batch"],
+        "source_release_branch": ctx["src_release_branch"],
+        "integrated_pr_numbers": ctx["integrated_pr_nums"], "domain_scoped": True,
+    }
+    if prior_module_approvals is not None:
+        kwargs["prior_module_approvals"] = prior_module_approvals
+    return ra.build_owner_review_prompt(Path(ctx["tmpdir"]), owner_id, ctx["owners_cfg"], **kwargs)
+
+
+def _collect_chatgpt_eval_approvals(
+    ctx: Dict[str, Any], chatgpt_eval_cmd: str, session_db: Optional[str],
+    impacted_module_owners: Sequence[str], chief_owner: str, pr_worker_sessions: Sequence[str],
+    collected: List[ra.OwnerApproval], approval_diagnostics: List[Dict[str, Any]],
+) -> None:
+    if not session_db or not str(session_db).strip() or not Path(session_db).is_file():
+        raise RuntimeError("--chatgpt-eval-cmd requires a readable --session-db for Owner session provenance (Fail-Closed)")
+    os.environ["AIMBA_EXPECTED_MAIN_SHA"] = ctx["main_sha"]
+    common_kw = {
+        "eval_argv": shlex.split(chatgpt_eval_cmd), "round_num": ctx["round_num"],
+        "last_good_sha": ctx["last_good_sha"], "session_db": session_db,
+        "verify_owner_session_fn": ctx["verify_fn"], "find_verified_owner_session_fn": ctx["find_fn"],
+        "owner_retry_attempts": ctx["retry_attempts"], "owner_retry_delay_seconds": ctx["retry_delay"],
+        "fallback_eval_cmd": ctx["fallback_cmd"], "sleep_fn": ctx["sleep_fn"], "ra_mod": ra,
+    }
+    module_prompts = [(oid, _build_owner_prompt(ctx, oid)) for oid in impacted_module_owners]
+    stage1_results = dispatch_stage1_module_owners(
+        owner_prompts=module_prompts, base_forbidden_sessions=pr_worker_sessions,
+        owner_max_workers=ctx["max_workers"], **common_kw,
+    )
+    stage1_ok = True
+    for _oid, parsed, diag in stage1_results:
+        _append_diag_dict(approval_diagnostics, diag)
+        if parsed is not None:
+            collected.append(parsed)
+        if parsed is None or parsed.verdict != "APPROVE":
+            stage1_ok = False
+    if not stage1_ok:
+        return
+    chief_prompt = _build_owner_prompt(ctx, chief_owner, prior_module_approvals=collected)
+    parsed_chief, diag_chief = eval_owner_via_cmd(
+        prompt=chief_prompt, owner_id=chief_owner, stage="chief",
+        forbidden_sessions=[*pr_worker_sessions, *(ap.session_id for ap in collected)],
+        **common_kw,
+    )
+    _append_diag_dict(approval_diagnostics, diag_chief)
+    if parsed_chief is not None:
+        collected.append(parsed_chief)
+
+
+def _verify_issue_comments_for_owner(
+    raw_comments: Sequence[Dict[str, Any]], ctx: Dict[str, Any], session_db: str,
+    owner_id: str, stage: str, expected_prompt_sha: str, approval_diagnostics: List[Dict[str, Any]],
+) -> List[ra.OwnerApproval]:
+    matched: List[ra.OwnerApproval] = []
+    last_good_sha = ctx["last_good_sha"]
+    for c in raw_comments:
+        body = str(c.get("body") or "")
+        parsed, _parse_reason = ra.parse_owner_approval(body, expected_owner=owner_id, expected_sha=last_good_sha)
+        if parsed is None:
+            continue
+        ok_os, verify_reason = ctx["verify_fn"](
+            Path(session_db), parsed.session_id, last_good_sha,
+            expected_owner=owner_id, expected_approval=parsed,
+            comment_body=body, expected_prompt_sha256=expected_prompt_sha,
+        )
+        if ok_os:
+            matched.append(parsed)
+        else:
+            _record_approval_diag(
+                approval_diagnostics, round_num=ctx["round_num"], source="approval_issue", stage=stage,
+                owner=owner_id, session_id=parsed.session_id, phase="sqlite_verify", reason=verify_reason,
+            )
+    return matched
+
+
+def _dedupe_by_session_id(approvals: Sequence[ra.OwnerApproval]) -> List[ra.OwnerApproval]:
+    unique: List[ra.OwnerApproval] = []
+    seen: set[str] = set()
+    for ap in approvals:
+        if ap.session_id not in seen:
+            seen.add(ap.session_id)
+            unique.append(ap)
+    return unique
+
+
+def _collect_approval_issue_approvals(
+    gh: Any, repo: str, approval_issue: int, session_db: Optional[str],
+    ctx: Dict[str, Any], impacted_module_owners: Sequence[str], chief_owner: str,
+    collected: List[ra.OwnerApproval], approval_diagnostics: List[Dict[str, Any]],
+) -> None:
+    if not session_db or not Path(session_db).is_file():
+        raise RuntimeError("--approval-issue requires a readable --session-db for Owner session provenance (Fail-Closed)")
+    raw_payload = json.loads(
+        gh._run_with_transient_retry(["gh", "api", "--paginate", "--slurp", f"repos/{repo}/issues/{approval_issue}/comments?per_page=100"])
+    )
+    raw_comments = [
+        c for item in (raw_payload if isinstance(raw_payload, list) else [])
+        for c in (item if isinstance(item, list) else [item])
+        if isinstance(c, dict)
+    ]
+    stage1_backup_collected: List[ra.OwnerApproval] = []
+    stage1_backup_ok = True
+    for oid in impacted_module_owners:
+        expected_p_sha = hashlib.sha256(_build_owner_prompt(ctx, oid).encode("utf-8")).hexdigest()
+        oid_approvals = _verify_issue_comments_for_owner(
+            raw_comments, ctx, session_db, oid, "module", expected_p_sha, approval_diagnostics
+        )
+        collected.extend(oid_approvals)
+        if not oid_approvals or any(ap.verdict != "APPROVE" for ap in oid_approvals):
+            stage1_backup_ok = False
+        else:
+            stage1_backup_collected.extend(_dedupe_by_session_id(oid_approvals))
+    if not stage1_backup_ok:
+        return
+    expected_chief_p = _build_owner_prompt(ctx, chief_owner, prior_module_approvals=stage1_backup_collected)
+    expected_chief_sha = hashlib.sha256(expected_chief_p.encode("utf-8")).hexdigest()
+    collected.extend(
+        _verify_issue_comments_for_owner(
+            raw_comments, ctx, session_db, chief_owner, "chief", expected_chief_sha, approval_diagnostics
+        )
+    )
+
+
+def _handle_rejected_round(
+    gh: Any, tmpdir: str, integration_base_sha: str, last_good_sha: str,
+    today_branch: str, staging_branch: str, integrated_prs: List[CandidatePR],
+    surviving_prs: List[CandidatePR], accepted: List[int],
+    approval_decision: ra.ApprovalGateDecision, active_required: Sequence[str], *,
+    timeout_per_pr: int, push_staging_fn: Callable[[], None],
+    wait_for_checks_fn: Callable[..., Tuple[bool, List[str]]], ejected: List[Dict[str, Any]],
+) -> Tuple[str, List[CandidatePR], List[int], bool]:
+    surviving_nums = {p.number for p in surviving_prs}
+    integrated_nums = {p.number for p in integrated_prs}
+    rejected_integrated = set(approval_decision.rejected_prs) & integrated_nums
+    if rejected_integrated:
+        raise RuntimeError(
+            "Owner approval rejected already-integrated PR(s) "
+            + ", ".join(f"#{n}" for n in sorted(rejected_integrated))
+            + "; refusing promotion rather than silently rewriting the integration branch"
+        )
+    rejected_set = set(approval_decision.rejected_prs) & surviving_nums
+    if not rejected_set:
+        return last_good_sha, surviving_prs, accepted, True
+    for bad_pr_num in sorted(rejected_set):
+        gh.eject_pr(bad_pr_num, f"Rejected by A-I Release Approval Gate: {approval_decision.reason}")
+        ejected.append({"number": bad_pr_num, "reason": approval_decision.reason})
+    surviving_prs = [p for p in surviving_prs if p.number not in rejected_set]
+    accepted = [p.number for p in integrated_prs + surviving_prs]
+    # Atomically sync local + remote staging (including empty surviving_prs) and verify remote SHA
+    last_good_sha, rebuild_ok = _sync_staging_branch(
+        gh, tmpdir, integration_base_sha, today_branch, staging_branch, surviving_prs, push_staging_fn
+    )
+    if not rebuild_ok:
+        return last_good_sha, [], [p.number for p in integrated_prs], True
+    if not surviving_prs:
+        return last_good_sha, surviving_prs, accepted, False
+    ci_ok, _ci_bad = wait_for_checks_fn(gh.get_check_runs, last_good_sha, required=active_required, timeout_seconds=timeout_per_pr)
+    if not ci_ok:
+        last_good_sha, _ = _sync_staging_branch(
+            gh, tmpdir, integration_base_sha, today_branch, staging_branch, [], push_staging_fn
+        )
+        return last_good_sha, [], [p.number for p in integrated_prs], True
+    return last_good_sha, surviving_prs, accepted, False
 
 
 def run_owner_approval_gate(
@@ -326,205 +523,29 @@ def run_owner_approval_gate(
         )
         impacted_module_owners, chief_owner = ra.resolve_impacted_owners(changed_files, owners_cfg)
 
-        pr_worker_sessions: List[str] = []
-        for p in approval_prs:
-            for cbody in p.comments or []:
-                for m_ev in REVIEW_EVIDENCE_RE.finditer(cbody or ""):
-                    try:
-                        ev_obj = json.loads(m_ev.group(1))
-                        if not isinstance(ev_obj, dict):
-                            continue
-                        ws = str(ev_obj.get("worker_session") or "").strip()
-                        if ws:
-                            pr_worker_sessions.append(ws)
-                    except json.JSONDecodeError:
-                        continue
-
+        pr_worker_sessions = _collect_pr_worker_sessions(approval_prs)
+        round_ctx = {
+            "tmpdir": tmpdir, "owners_cfg": owners_cfg, "staging_branch": staging_branch,
+            "last_good_sha": last_good_sha, "accepted": accepted, "changed_files": changed_files,
+            "diff_summary": diff_summary, "main_sha": main_sha, "baseline_only": baseline_only,
+            "partial_batch": partial_batch, "src_release_branch": src_release_branch,
+            "integrated_pr_nums": integrated_pr_nums, "round_num": _round + 1,
+            "verify_fn": verify_owner_session_fn, "find_fn": find_verified_owner_session_fn,
+            "max_workers": owner_max_workers, "retry_attempts": owner_retry_attempts,
+            "retry_delay": owner_retry_delay_seconds, "fallback_cmd": fallback_eval_cmd, "sleep_fn": sleep_fn,
+        }
         collected: List[ra.OwnerApproval] = []
         if chatgpt_eval_cmd:
-            if not session_db or not str(session_db).strip() or not Path(session_db).is_file():
-                raise RuntimeError("--chatgpt-eval-cmd requires a readable --session-db for Owner session provenance (Fail-Closed)")
-            os.environ["AIMBA_EXPECTED_MAIN_SHA"] = main_sha
-            eval_argv = shlex.split(chatgpt_eval_cmd)
-            stage1_ok = True
-            module_prompts = [
-                (
-                    oid,
-                    ra.build_owner_review_prompt(
-                        Path(tmpdir), oid, owners_cfg,
-                        release_branch=staging_branch, release_sha=last_good_sha,
-                        pr_numbers=accepted, changed_files=changed_files,
-                        diff_summary=diff_summary, trusted_ref=main_sha,
-                        baseline_only=baseline_only, partial_batch=partial_batch,
-                        source_release_branch=src_release_branch,
-                        integrated_pr_numbers=integrated_pr_nums,
-                        domain_scoped=True,
-                    ),
-                )
-                for oid in impacted_module_owners
-            ]
-            stage1_results = dispatch_stage1_module_owners(
-                owner_prompts=module_prompts,
-                eval_argv=eval_argv,
-                round_num=_round + 1,
-                last_good_sha=last_good_sha,
-                session_db=session_db,
-                base_forbidden_sessions=pr_worker_sessions,
-                verify_owner_session_fn=verify_owner_session_fn,
-                find_verified_owner_session_fn=find_verified_owner_session_fn,
-                owner_max_workers=owner_max_workers,
-                owner_retry_attempts=owner_retry_attempts,
-                owner_retry_delay_seconds=owner_retry_delay_seconds,
-                fallback_eval_cmd=fallback_eval_cmd,
-                sleep_fn=sleep_fn,
-                ra_mod=ra,
+            _collect_chatgpt_eval_approvals(
+                round_ctx, chatgpt_eval_cmd, session_db, impacted_module_owners,
+                chief_owner, pr_worker_sessions, collected, approval_diagnostics,
             )
-            for _oid, parsed, diag in stage1_results:
-                _append_diag_dict(approval_diagnostics, diag)
-                if parsed is not None:
-                    collected.append(parsed)
-                if parsed is None or parsed.verdict != "APPROVE":
-                    stage1_ok = False
-            if stage1_ok:
-                chief_prompt = ra.build_owner_review_prompt(
-                    Path(tmpdir),
-                    chief_owner,
-                    owners_cfg,
-                    release_branch=staging_branch,
-                    release_sha=last_good_sha,
-                    pr_numbers=accepted,
-                    changed_files=changed_files,
-                    diff_summary=diff_summary,
-                    prior_module_approvals=collected,
-                    trusted_ref=main_sha,
-                    baseline_only=baseline_only,
-                    partial_batch=partial_batch,
-                    source_release_branch=src_release_branch,
-                    integrated_pr_numbers=integrated_pr_nums,
-                    domain_scoped=True,
-                )
-                parsed_chief, diag_chief = eval_owner_via_cmd(
-                    eval_argv=eval_argv,
-                    prompt=chief_prompt,
-                    owner_id=chief_owner,
-                    stage="chief",
-                    round_num=_round + 1,
-                    last_good_sha=last_good_sha,
-                    session_db=session_db,
-                    forbidden_sessions=[*pr_worker_sessions, *(ap.session_id for ap in collected)],
-                    verify_owner_session_fn=verify_owner_session_fn,
-                    find_verified_owner_session_fn=find_verified_owner_session_fn,
-                    owner_retry_attempts=owner_retry_attempts,
-                    owner_retry_delay_seconds=owner_retry_delay_seconds,
-                    fallback_eval_cmd=fallback_eval_cmd,
-                    sleep_fn=sleep_fn,
-                    ra_mod=ra,
-                )
-                _append_diag_dict(approval_diagnostics, diag_chief)
-                if parsed_chief is not None:
-                    collected.append(parsed_chief)
 
         if approval_issue is not None:
-            if not session_db or not Path(session_db).is_file():
-                raise RuntimeError("--approval-issue requires a readable --session-db for Owner session provenance (Fail-Closed)")
-            raw_payload = json.loads(gh._run_with_transient_retry(["gh", "api", "--paginate", "--slurp", f"repos/{repo}/issues/{approval_issue}/comments?per_page=100"]))
-            raw_comments = [
-                c
-                for item in (raw_payload if isinstance(raw_payload, list) else [])
-                for c in (item if isinstance(item, list) else [item])
-                if isinstance(c, dict)
-            ]
-            stage1_backup_collected: List[ra.OwnerApproval] = []
-            stage1_backup_ok = True
-            for oid in impacted_module_owners:
-                expected_p = ra.build_owner_review_prompt(
-                    Path(tmpdir),
-                    oid,
-                    owners_cfg,
-                    release_branch=staging_branch,
-                    release_sha=last_good_sha,
-                    pr_numbers=accepted,
-                    changed_files=changed_files,
-                    diff_summary=diff_summary,
-                    trusted_ref=main_sha,
-                    baseline_only=baseline_only,
-                    partial_batch=partial_batch,
-                    source_release_branch=src_release_branch,
-                    integrated_pr_numbers=integrated_pr_nums,
-                    domain_scoped=True,
-                )
-                expected_p_sha = hashlib.sha256(expected_p.encode("utf-8")).hexdigest()
-                oid_approvals: List[ra.OwnerApproval] = []
-                for c in raw_comments:
-                    body = str(c.get("body") or "")
-                    parsed, parse_reason = ra.parse_owner_approval(body, expected_owner=oid, expected_sha=last_good_sha)
-                    if parsed is not None:
-                        ok_os, verify_reason = verify_owner_session_fn(
-                            Path(session_db),
-                            parsed.session_id,
-                            last_good_sha,
-                            expected_owner=oid,
-                            expected_approval=parsed,
-                            comment_body=body,
-                            expected_prompt_sha256=expected_p_sha,
-                        )
-                        if ok_os:
-                            collected.append(parsed)
-                            oid_approvals.append(parsed)
-                        else:
-                            _record_approval_diag(
-                                approval_diagnostics, round_num=_round + 1, source="approval_issue", stage="module",
-                                owner=oid, session_id=parsed.session_id, phase="sqlite_verify", reason=verify_reason,
-                            )
-                if not oid_approvals or any(ap.verdict != "APPROVE" for ap in oid_approvals):
-                    stage1_backup_ok = False
-                else:
-                    seen_sids: set[str] = set()
-                    for ap in oid_approvals:
-                        if ap.session_id not in seen_sids:
-                            seen_sids.add(ap.session_id)
-                            stage1_backup_collected.append(ap)
-            if stage1_backup_ok:
-                expected_chief_p = ra.build_owner_review_prompt(
-                    Path(tmpdir),
-                    chief_owner,
-                    owners_cfg,
-                    release_branch=staging_branch,
-                    release_sha=last_good_sha,
-                    pr_numbers=accepted,
-                    changed_files=changed_files,
-                    diff_summary=diff_summary,
-                    prior_module_approvals=stage1_backup_collected,
-                    trusted_ref=main_sha,
-                    baseline_only=baseline_only,
-                    partial_batch=partial_batch,
-                    source_release_branch=src_release_branch,
-                    integrated_pr_numbers=integrated_pr_nums,
-                    domain_scoped=True,
-                )
-                expected_chief_sha = hashlib.sha256(expected_chief_p.encode("utf-8")).hexdigest()
-                for c in raw_comments:
-                    body = str(c.get("body") or "")
-                    parsed_c, parse_reason = ra.parse_owner_approval(
-                        body, expected_owner=chief_owner, expected_sha=last_good_sha
-                    )
-                    if parsed_c is not None:
-                        ok_cs, verify_reason = verify_owner_session_fn(
-                            Path(session_db),
-                            parsed_c.session_id,
-                            last_good_sha,
-                            expected_owner=chief_owner,
-                            expected_approval=parsed_c,
-                            comment_body=body,
-                            expected_prompt_sha256=expected_chief_sha,
-                        )
-                        if ok_cs:
-                            collected.append(parsed_c)
-                        else:
-                            _record_approval_diag(
-                                approval_diagnostics, round_num=_round + 1, source="approval_issue", stage="chief",
-                                owner=chief_owner, session_id=parsed_c.session_id, phase="sqlite_verify", reason=verify_reason,
-                            )
+            _collect_approval_issue_approvals(
+                gh, repo, approval_issue, session_db, round_ctx, impacted_module_owners,
+                chief_owner, collected, approval_diagnostics,
+            )
 
         approval_decision = ra.verify_all_owner_approvals(
             impacted_module_owners,
@@ -538,40 +559,13 @@ def run_owner_approval_gate(
             # decision back to promote_decoupled_batch() for PR-level REJECT isolation,
             # safe staging replay, Required CI, and controlled re-review.
             break
-        surviving_nums = {p.number for p in surviving_prs}
-        integrated_nums = {p.number for p in integrated_prs}
-        rejected_integrated = set(approval_decision.rejected_prs) & integrated_nums
-        if rejected_integrated:
-            raise RuntimeError(
-                "Owner approval rejected already-integrated PR(s) "
-                + ", ".join(f"#{n}" for n in sorted(rejected_integrated))
-                + "; refusing promotion rather than silently rewriting the integration branch"
-            )
-        rejected_set = set(approval_decision.rejected_prs) & surviving_nums
-        if not rejected_set:
-            break
-        for bad_pr_num in sorted(rejected_set):
-            gh.eject_pr(bad_pr_num, f"Rejected by A-I Release Approval Gate: {approval_decision.reason}")
-            ejected.append({"number": bad_pr_num, "reason": approval_decision.reason})
-        surviving_prs = [p for p in surviving_prs if p.number not in rejected_set]
-        accepted = [p.number for p in integrated_prs + surviving_prs]
-        # Atomically sync local + remote staging (including empty surviving_prs) and verify remote SHA
-        last_good_sha, rebuild_ok = _sync_staging_branch(
-            gh, tmpdir, integration_base_sha, today_branch, staging_branch, surviving_prs, push_staging_fn
+        last_good_sha, surviving_prs, accepted, should_break = _handle_rejected_round(
+            gh, tmpdir, integration_base_sha, last_good_sha, today_branch, staging_branch,
+            integrated_prs, surviving_prs, accepted, approval_decision, active_required,
+            timeout_per_pr=timeout_per_pr, push_staging_fn=push_staging_fn,
+            wait_for_checks_fn=wait_for_checks_fn, ejected=ejected,
         )
-        if not rebuild_ok:
-            surviving_prs = []
-            accepted = [p.number for p in integrated_prs]
-            break
-        if not surviving_prs:
-            continue
-        ci_ok, _ci_bad = wait_for_checks_fn(gh.get_check_runs, last_good_sha, required=active_required, timeout_seconds=timeout_per_pr)
-        if not ci_ok:
-            surviving_prs = []
-            accepted = [p.number for p in integrated_prs]
-            last_good_sha, _ = _sync_staging_branch(
-                gh, tmpdir, integration_base_sha, today_branch, staging_branch, [], push_staging_fn
-            )
+        if should_break:
             break
 
     return last_good_sha, accepted, approval_decision, approval_diagnostics, impacted_module_owners, chief_owner
