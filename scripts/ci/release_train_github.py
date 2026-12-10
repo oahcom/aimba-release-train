@@ -415,11 +415,11 @@ class GitHubCLI:
                 item["_actual_base"] = actual_base
                 metadata_by_number[num] = item
 
-        candidates: List[CandidatePR] = []
+        from release_train_common import enrich_prs_parallel, parse_ordered_status_check_rollup
+
+        items_meta: List[Tuple[int, Dict[str, Any], List[str], bool, bool]] = []
         for num, item in metadata_by_number.items():
-            raw_labels = item.get("labels")
-            if raw_labels is None:
-                raw_labels = []
+            raw_labels = [] if item.get("labels") is None else item.get("labels")
             if not isinstance(raw_labels, list):
                 raise ValueError(f"Malformed labels for PR #{num}: expected list or null")
             labels: List[str] = []
@@ -428,19 +428,23 @@ class GitHubCLI:
                     raise ValueError(f"Malformed label at index {index} for PR #{num}: expected object with string name")
                 labels.append(label["name"])
             is_draft = bool(item.get("isDraft", False))
-            # Keep draft/blocked entries in the CandidatePR result so the existing
-            # selector reports its established skip reason, but do not enrich them.
-            should_enrich = not is_draft and not any(lb in BLOCKING_LABELS for lb in labels)
+            items_meta.append((num, item, labels, is_draft, not is_draft and not any(lb in BLOCKING_LABELS for lb in labels)))
+
+        enriched_by_num = enrich_prs_parallel(
+            [num for num, _item, _labels, _is_draft, should in items_meta if should],
+            lambda num: enrich_pr_with_rest_fallback(
+                lambda: self._run_with_transient_retry([
+                    "gh", "pr", "view", str(num), "-R", self.repo, "--json", "headRefOid,statusCheckRollup,comments",
+                ]),
+                lambda: self._enrich_pr_via_rest(num),
+            ),
+        )
+        candidates: List[CandidatePR] = []
+        for num, item, labels, is_draft, should_enrich in items_meta:
             checks: Dict[str, str] = {}
             comments: List[str] = []
             if should_enrich:
-                details = enrich_pr_with_rest_fallback(
-                    lambda: self._run_with_transient_retry([
-                        "gh", "pr", "view", str(num), "-R", self.repo,
-                        "--json", "headRefOid,statusCheckRollup,comments",
-                    ]),
-                    lambda: self._enrich_pr_via_rest(num),
-                )
+                details = enriched_by_num[num]
                 if not isinstance(details, dict):
                     raise ValueError(f"Malformed enrichment payload for PR #{num}: expected object")
                 if "headRefOid" in details:
@@ -449,17 +453,13 @@ class GitHubCLI:
                         raise ValueError(f"Malformed headRefOid for PR #{num}: expected string when present")
                     if detail_head_sha:
                         item["headRefOid"] = detail_head_sha
-                raw_checks = details.get("statusCheckRollup")
-                if raw_checks is None:
-                    raw_checks = []
+                raw_checks = [] if details.get("statusCheckRollup") is None else details.get("statusCheckRollup")
                 if not isinstance(raw_checks, list):
                     raise ValueError(f"Malformed statusCheckRollup for PR #{num}: expected list or null")
                 for index, c in enumerate(raw_checks):
                     if not isinstance(c, dict):
                         raise ValueError(f"Malformed statusCheckRollup entry at index {index} for PR #{num}: expected object")
-                    name = c.get("name") or c.get("context") or ""
-                    if name:
-                        checks[name] = (c.get("conclusion") or c.get("state") or "").lower()
+                checks = parse_ordered_status_check_rollup(raw_checks)
                 raw_comments = details.get("comments")
                 if raw_comments is None:
                     raw_comments = []

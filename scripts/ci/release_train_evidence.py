@@ -245,25 +245,28 @@ def verify_owner_session_in_sqlite(
     try:
         con = sqlite3.connect(uri, uri=True, timeout=5.0)
         try:
-            cs = con.execute(
-                "SELECT 1 FROM chatgpt_jobs WHERE conversation_id = ? AND operation = 'session.create' AND status = 'succeeded' LIMIT 1",
+            cs_rows = con.execute(
+                "SELECT status, arguments_json, result_json FROM chatgpt_jobs WHERE conversation_id = ? AND operation = 'session.create' ORDER BY rowid DESC",
                 (session_id,),
-            ).fetchone()
-            if not cs:
+            ).fetchall()
+            if not any(r[0] == "succeeded" for r in cs_rows):
                 return False, f"owner session {session_id} lacks cold-start session.create in so-mcp"
             total_sends_row = con.execute(
                 "SELECT COUNT(*) FROM chatgpt_jobs WHERE conversation_id = ? AND operation = 'session.send'",
                 (session_id,),
             ).fetchone()
             total_sends = int(total_sends_row[0]) if total_sends_row else 0
-            if total_sends != 1:
-                return False, f"owner session {session_id} must have exactly 1 cold-start session.send turn (found {total_sends})"
-            rows = con.execute(
-                "SELECT arguments_json, result_json FROM chatgpt_jobs WHERE conversation_id = ? AND operation = 'session.send' AND status = 'succeeded' ORDER BY rowid DESC",
-                (session_id,),
-            ).fetchall()
-            if len(rows) != 1:
-                return False, f"owner session {session_id} must have exactly 1 succeeded session.send turn (found {len(rows)})"
+            from release_train_common import extract_single_turn_gemini_create_row
+            rows = extract_single_turn_gemini_create_row(cs_rows, total_sends)
+            if rows is None:
+                if total_sends != 1:
+                    return False, f"owner session {session_id} must have exactly 1 cold-start session.send turn (found {total_sends})"
+                rows = con.execute(
+                    "SELECT arguments_json, result_json FROM chatgpt_jobs WHERE conversation_id = ? AND operation = 'session.send' AND status = 'succeeded' ORDER BY rowid DESC",
+                    (session_id,),
+                ).fetchall()
+                if len(rows) != 1:
+                    return False, f"owner session {session_id} must have exactly 1 succeeded session.send turn (found {len(rows)})"
             min_sha = release_sha[:12] if len(release_sha) >= 12 else release_sha
             latest_prompt: Optional[str] = None
             latest_res_obj: Optional[Dict[str, Any]] = None
@@ -351,18 +354,26 @@ def find_verified_owner_session_in_sqlite(
         con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
         try:
             cur = con.execute(
-                "SELECT conversation_id, status, arguments_json, result_json FROM chatgpt_jobs "
-                "WHERE operation = 'session.send' ORDER BY rowid DESC"
+                "SELECT operation, conversation_id, status, arguments_json, result_json FROM chatgpt_jobs "
+                "WHERE operation IN ('session.send', 'session.create') ORDER BY rowid DESC"
             )
-            for raw_sid, status, raw_args, raw_res in cur:
+            for op, raw_sid, status, raw_args, raw_res in cur:
                 if raw_args is None or raw_args == "" or raw_args == b"":
-                    return None
+                    if op == "session.send":
+                        return None
+                    continue
                 try:
                     args_obj = json.loads(raw_args)
                 except (json.JSONDecodeError, TypeError, UnicodeDecodeError):
-                    return None
+                    if op == "session.send":
+                        return None
+                    continue
                 if not isinstance(args_obj, dict):
-                    return None
+                    if op == "session.send":
+                        return None
+                    continue
+                if op == "session.create" and str(args_obj.get("provider") or "").strip().lower() != "gemini":
+                    continue
                 prompt_text = str(args_obj.get("prompt") or "")
                 if (
                     release_sha not in prompt_text
@@ -525,6 +536,7 @@ def verify_review_evidence(
     )
     if ver_err is not None or required_ver is None:
         return False, ver_err or "failed to resolve required evidence schema version"
+    first_failure: Optional[str] = None
     for body in reversed(comments or []):
         for m in REVIEW_EVIDENCE_RE.finditer(body or ""):
             try:
@@ -539,23 +551,30 @@ def verify_review_evidence(
             rev2 = str(obj.get("reviewer_2") or "").strip()
             verdict = str(obj.get("verdict") or "").strip().upper()
             if not ev_sha or len(ev_sha) < 12 or not HEX_SHA_RE.match(ev_sha):
-                return False, f"invalid or too-short evidence head_sha {ev_sha!r} (minimum 12 hex chars required)"
+                first_failure = first_failure or f"invalid or too-short evidence head_sha {ev_sha!r} (minimum 12 hex chars required)"
+                continue
             if not (head_sha.startswith(ev_sha) or ev_sha == head_sha):
                 continue
             if verdict != "APPROVE_2X":
-                return False, f"review verdict is {verdict!r}, expected APPROVE_2X"
+                first_failure = first_failure or f"review verdict is {verdict!r}, expected APPROVE_2X"
+                continue
             if not worker or not rev1 or not rev2:
-                return False, "missing worker_session, reviewer_1, or reviewer_2"
+                first_failure = first_failure or "missing worker_session, reviewer_1, or reviewer_2"
+                continue
             if len({worker.lower(), rev1.lower(), rev2.lower()}) != 3:
-                return False, "worker_session, reviewer_1, and reviewer_2 must all be distinct"
+                first_failure = first_failure or "worker_session, reviewer_1, and reviewer_2 must all be distinct"
+                continue
             ok_schema, schema_err = validate_schema_version_and_v2_fields(obj, head_sha, required_ver, strict_verdict_fn=parse_strict_final_verdict)
             if not ok_schema:
-                return False, schema_err
+                first_failure = first_failure or schema_err
+                continue
             sup_shas, sup_err = parse_supersedes_commits(obj.get("supersedes_commits"), self_sha=head_sha)
             if sup_err is not None:
-                return False, sup_err
+                first_failure = first_failure or sup_err
+                continue
             if sup_shas and session_verifier is None:
-                return False, "supersedes_commits requires session_verifier to prove dual-SHA 2/2 review binding"
+                first_failure = first_failure or "supersedes_commits requires session_verifier to prove dual-SHA 2/2 review binding"
+                continue
             if session_verifier is not None:
                 ev_map = build_session_verifier_evidence(
                     obj, worker=worker, rev1=rev1, rev2=rev2, pr_number=pr_number,
@@ -563,6 +582,9 @@ def verify_review_evidence(
                 )
                 ok_s, s_reason = session_verifier(ev_map, head_sha)
                 if not ok_s:
-                    return False, f"provenance failed: {s_reason}"
+                    first_failure = first_failure or f"provenance failed: {s_reason}"
+                    continue
             return True, "ok"
+    if first_failure is not None:
+        return False, first_failure
     return False, f"missing valid AIMBA_REVIEW_EVIDENCE for head {head_sha[:12]}"

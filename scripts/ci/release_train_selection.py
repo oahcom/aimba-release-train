@@ -374,6 +374,8 @@ def audit_and_replay_integration_branch(
     max_commits: int = 0,
     batch_state: Optional[Dict[str, Any]] = None,
     integrated_commit_shas_out: Optional[Dict[int, str]] = None,
+    isolate_unverified: bool = False,
+    defer_ci_to_promotion: bool = False,
 ) -> Tuple[str, List[CandidatePR]]:
     """Audit pre-integrated commits on today_branch and replay verified ones onto staging_branch."""
     integration_ref = f"refs/remotes/origin/{today_branch}"
@@ -548,18 +550,26 @@ def audit_and_replay_integration_branch(
         },
     )
     emit_diagnostics_fn(gh, verified_integrated, today_branch)
+    isolated_unverified: List[Dict[str, Any]] = []
     if unverified_integrated:
-        raise IntegrationAuditBlockedError(unverified_integrated)
+        if not isolate_unverified or not verified_integrated:
+            raise IntegrationAuditBlockedError(unverified_integrated)
+        from release_train_common import isolate_unverified_with_atomic_bundles
+        verified_integrated, isolated_unverified = isolate_unverified_with_atomic_bundles(
+            verified_integrated, unverified_integrated, get_pr_meta=get_pr_meta, ejected=ejected,
+        )
+        if not verified_integrated:
+            raise IntegrationAuditBlockedError(unverified_integrated)
+        partial_batch = True
+        if batch_state is not None:
+            batch_state["partial_batch"] = True
 
-    # Always anchor staging at main, even when release is its ancestor and the audited
-    # main..release commit range is empty. Only audited commits are replayed.
     skipped_bridge = len(verified_integrated) < len(integrated_commits)
-    staging_integration_ref = None if skipped_bridge else (cut_sha if partial_batch else integration_ref)
+    staging_integration_ref = None if (skipped_bridge or bool(isolated_unverified)) else (cut_sha if partial_batch else integration_ref)
     integration_base_sha, replayed_integrated, replay_ejections = initialize_staging_branch_fn(
         staging_branch, main_sha, verified_integrated,
         lambda args: subprocess.run(["git", *args], cwd=tmpdir, capture_output=True, text=True, timeout=120),
-        integration_ref=staging_integration_ref,
-        has_unverified=bool(unverified_integrated),
+        integration_ref=staging_integration_ref, has_unverified=bool(unverified_integrated or isolated_unverified),
     )
     eject_replay_failures_fn(gh, replay_ejections, today_branch)
     ejected.extend(replay_ejections)
@@ -569,25 +579,16 @@ def audit_and_replay_integration_branch(
         commit_sha = str((item.get("commit") or {}).get("sha") or "").strip()
         if commit_sha and integrated_commit_shas_out is not None:
             integrated_commit_shas_out[int(meta["number"])] = commit_sha
-        checks = {
-            str(c.get("name") or c.get("context") or ""): str(c.get("conclusion") or c.get("state") or "").lower()
-            for c in (meta.get("statusCheckRollup") or [])
-            if c.get("name") or c.get("context")
-        }
+        checks = {str(c.get("name") or c.get("context") or ""): str(c.get("conclusion") or c.get("state") or "").lower() for c in (meta.get("statusCheckRollup") or []) if c.get("name") or c.get("context")}
         integrated_prs.append(CandidatePR(
-            number=int(meta["number"]), title=str(meta.get("title") or ""),
-            head_sha=str(meta.get("headRefOid") or ""),
+            number=int(meta["number"]), title=str(meta.get("title") or ""), head_sha=str(meta.get("headRefOid") or ""),
             created_at=str(meta.get("createdAt") or ""), is_draft=False,
             labels=[str(label.get("name") or "") for label in (meta.get("labels") or [])],
-            checks=checks,
-            comments=extract_pr_comment_bodies(meta),
-            base_branch=today_branch,
+            checks=checks, comments=extract_pr_comment_bodies(meta), base_branch=today_branch,
         ))
-    if replayed_integrated:
+    if replayed_integrated and not defer_ci_to_promotion:
         push_staging_fn()
-        checks_ok, check_errors = wait_for_checks_fn(
-            gh.get_check_runs, integration_base_sha, required=active_required, timeout_seconds=timeout_per_pr,
-        )
+        checks_ok, check_errors = wait_for_checks_fn(gh.get_check_runs, integration_base_sha, required=active_required, timeout_seconds=timeout_per_pr)
         if not checks_ok:
             raise RuntimeError("Replayed integration commits on current main failed required checks: " + ", ".join(check_errors))
     return integration_base_sha, integrated_prs

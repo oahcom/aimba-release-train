@@ -1,0 +1,304 @@
+#!/usr/bin/env python3
+"""Unit tests for zero-HOL isolation, CI deduplication, multi-comment fallback, parallel PR enrichment, and Gemini owner dispatch."""
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+CI_DIR = Path(__file__).resolve().parent
+if str(CI_DIR) not in sys.path:
+    sys.path.insert(0, str(CI_DIR))
+
+import chatgpt_eval_dispatch as ced
+import release_approval as ra
+import release_train_evidence as rte
+from release_train_github import GitHubCLI
+from release_train_integration import IntegrationAuditBlockedError
+from release_train_selection import audit_and_replay_integration_branch
+
+
+def _make_owner_db(db_path: Path, archive_dir: Path, *, sid: str, release_sha: str, owner: str, prompt: str, reply: str, provider: str = "gemini") -> Path:
+    archive_dir.mkdir(parents=True, exist_ok=True)
+    archive_file = archive_dir / f"{sid}.txt"
+    archive_file.write_text(reply, encoding="utf-8")
+    r_sha = hashlib.sha256(reply.encode("utf-8")).hexdigest()
+    con = sqlite3.connect(db_path)
+    con.execute(
+        "CREATE TABLE chatgpt_jobs (conversation_id TEXT, operation TEXT, status TEXT, arguments_json TEXT, result_json TEXT)"
+    )
+    con.execute(
+        "INSERT INTO chatgpt_jobs VALUES (?, 'session.create', 'succeeded', ?, ?)",
+        (
+            sid,
+            json.dumps({"account": "auto", "provider": provider, "prompt": prompt}),
+            json.dumps({
+                "conversation_id": sid,
+                "provider": provider,
+                "account": provider,
+                "reply_state": "captured",
+                "receipt_durable": True,
+                "reply_sha256": r_sha,
+                "archive_path": str(archive_file),
+                "archive_sha256": r_sha,
+            }),
+        ),
+    )
+    con.commit()
+    con.close()
+    return archive_file
+
+
+class ReleaseTrainHolAndGeminiTests(unittest.TestCase):
+    def test_verify_review_evidence_falls_through_to_valid_matching_sha_comment(self) -> None:
+        head_sha = "a" * 40
+        good = (
+            '<!-- AIMBA_REVIEW_EVIDENCE: {"head_sha": "' + head_sha + '", "verdict": "APPROVE_2X", '
+            '"worker_session": "11111111-1111-4111-8111-111111111111", '
+            '"reviewer_1": "22222222-2222-4222-8222-222222222222", '
+            '"reviewer_2": "33333333-3333-4333-8333-333333333333"} -->'
+        )
+        bad_newer = (
+            '<!-- AIMBA_REVIEW_EVIDENCE: {"head_sha": "' + head_sha + '", "verdict": "APPROVE_2X", '
+            '"worker_session": "11111111-1111-4111-8111-111111111111", '
+            '"reviewer_1": "44444444-4444-4444-8444-444444444444", '
+            '"reviewer_2": "55555555-5555-4555-8555-555555555555"} -->'
+        )
+
+        def verifier(ev, sha):
+            if ev["reviewer_1"] == "22222222-2222-4222-8222-222222222222":
+                return True, "ok"
+            return False, "evicted snapshot"
+
+        ok, reason = rte.verify_review_evidence(
+            [good, bad_newer], head_sha, session_verifier=verifier, min_schema_version=1,
+        )
+        self.assertTrue(ok, reason)
+
+        ok2, reason2 = rte.verify_review_evidence(
+            [bad_newer], head_sha, session_verifier=verifier, min_schema_version=1,
+        )
+        self.assertFalse(ok2)
+        self.assertIn("evicted snapshot", reason2)
+
+    def test_verify_and_find_single_turn_gemini_owner_session_in_sqlite(self) -> None:
+        sid = "aaaaaaaa-aaaa-5aaa-8aaa-aaaaaaaaaaaa"
+        sha = "b" * 40
+        prompt = f"Role: Owner A\nRelease SHA: {sha}\nPlease audit."
+        p_sha = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+        reply = (
+            f"AIMBA_RELEASE_APPROVAL:\n"
+            f"owner: A\n"
+            f"release_sha: {sha}\n"
+            f"session_id: {sid}\n"
+            f"verdict: APPROVE\n"
+            f"rejected_prs: none\n"
+            f"summary: Verified cleanly\n"
+        )
+        approval, err = ra.parse_owner_approval(
+            reply, expected_owner="A", expected_sha=sha, expected_session_id=sid, require_expected_session_id=True,
+        )
+        self.assertIsNotNone(approval, err)
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "work.sqlite3"
+            _make_owner_db(db_path, Path(td) / "archives", sid=sid, release_sha=sha, owner="A", prompt=prompt, reply=reply, provider="gemini")
+            ok, reason = rte.verify_owner_session_in_sqlite(
+                db_path, sid, sha, expected_owner="A", expected_approval=approval, expected_prompt_sha256=p_sha,
+            )
+            self.assertTrue(ok, reason)
+            found = rte.find_verified_owner_session_in_sqlite(
+                db_path, sha, expected_owner="A", expected_prompt_sha256=p_sha,
+            )
+            self.assertIsNotNone(found)
+            self.assertEqual(found.session_id, sid)
+
+            # Non-gemini single-turn session.create must still fail closed
+            db2 = Path(td) / "work2.sqlite3"
+            _make_owner_db(db2, Path(td) / "archives2", sid=sid, release_sha=sha, owner="A", prompt=prompt, reply=reply, provider="chatgpt")
+            ok_cg, reason_cg = rte.verify_owner_session_in_sqlite(
+                db2, sid, sha, expected_owner="A", expected_approval=approval, expected_prompt_sha256=p_sha,
+            )
+            self.assertFalse(ok_cg)
+            self.assertIn("exactly 1 cold-start session.send", reason_cg)
+
+    def test_chatgpt_eval_dispatch_gemini_primary_and_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            archive = Path(td) / "reply.txt"
+            archive.write_text("GEMINI_OK", encoding="utf-8")
+
+            class _FakeGeminiClient:
+                def __init__(self):
+                    self.calls = []
+
+                def enqueue(self, **kw):
+                    self.calls.append((kw["operation"], kw["arguments"]))
+                    return {"job_id": "cgj_g1"}
+
+                def get_job(self, **_kw):
+                    return {
+                        "status": "succeeded",
+                        "conversation_id": "11111111-1111-5111-8111-111111111111",
+                        "result": {"conversation_id": "11111111-1111-5111-8111-111111111111", "archive_path": str(archive)},
+                    }
+
+            fc = _FakeGeminiClient()
+            cid, acct, reply = ced._dispatch_with_retry(
+                fc, "audit prompt", env={"AIMBA_EVAL_PROVIDER": "gemini"},
+                create_timeout=30, send_timeout=30, sleep_fn=lambda _: None,
+            )
+            self.assertEqual((cid, acct, reply), ("11111111-1111-5111-8111-111111111111", "gemini", "GEMINI_OK"))
+            self.assertEqual(len(fc.calls), 1)
+            self.assertEqual(fc.calls[0][0], "session.create")
+            self.assertEqual(fc.calls[0][1]["provider"], "gemini")
+
+            # Fallback to ChatGPT when Gemini bridge is unavailable
+            class _FakeFallbackClient:
+                def __init__(self):
+                    self.calls = []
+
+                def enqueue(self, **kw):
+                    self.calls.append((kw["operation"], kw["arguments"]))
+                    if kw["arguments"].get("provider") == "gemini":
+                        raise RuntimeError("DEPENDENCY_UNAVAILABLE: no healthy gemini-bridge")
+                    return {"job_id": f"cgj_{len(self.calls)}"}
+
+                def get_job(self, **_kw):
+                    return {"status": "succeeded", "conversation_id": "22222222-2222-4222-8222-222222222222", "result": {"conversation_id": "22222222-2222-4222-8222-222222222222", "account": "acct1"}}
+
+                def read_session(self, **_kw):
+                    return {"messages": [{"role": "assistant", "content": "CHATGPT_FALLBACK_OK"}]}
+
+            fb = _FakeFallbackClient()
+            cid2, acct2, reply2 = ced._dispatch_with_retry(
+                fb, "audit prompt", env={"AIMBA_EVAL_PROVIDER": "gemini_with_chatgpt_fallback"},
+                create_timeout=30, send_timeout=30, sleep_fn=lambda _: None,
+            )
+            self.assertEqual((cid2, acct2, reply2), ("22222222-2222-4222-8222-222222222222", "acct1", "CHATGPT_FALLBACK_OK"))
+            self.assertEqual([c[0] for c in fb.calls], ["session.create", "session.create", "session.send"])
+
+    def test_audit_and_replay_isolates_unverified_and_defers_ci(self) -> None:
+        main_sha = "0" * 40
+        good_sha = "1" * 40
+        old_sha = "2" * 40
+        bad_fix_sha = "3" * 40
+
+        class _FakeGH:
+            def _git_remote(self, _args, cwd=None):
+                return ""
+
+            def _run(self, args, cwd=None):
+                if args[:3] == ["git", "rev-list", "--first-parent"]:
+                    return f"{good_sha}\n{old_sha}\n{bad_fix_sha}\n"
+                if args[:3] == ["git", "merge-base", "--is-ancestor"]:
+                    return ""
+                if args[:3] == ["git", "show", "-s"]:
+                    return f"commit {args[-1][:6]}"
+                return ""
+
+            def get_pr_metadata_for_integration_audit(self, pr_num):
+                if pr_num == 303:
+                    return {
+                        "number": 303,
+                        "comments": [
+                            {"body": f'<!-- AIMBA_REVIEW_EVIDENCE: {{"supersedes_commits": ["{old_sha}"]}} -->'}
+                        ],
+                    }
+                return {"number": pr_num, "comments": []}
+
+        verified = [
+            {"commit": {"sha": good_sha}, "pr_meta": {"number": 301, "title": "good", "headRefOid": good_sha, "createdAt": "2026-12-10T00:00:00Z", "labels": [], "statusCheckRollup": [], "comments": []}},
+            {"commit": {"sha": old_sha}, "pr_meta": {"number": 302, "title": "old", "headRefOid": old_sha, "createdAt": "2026-12-10T00:01:00Z", "labels": [], "statusCheckRollup": [], "comments": []}},
+        ]
+        unverified = [{"commit_sha": bad_fix_sha, "pr_number": 303, "reason": "bad verdict"}]
+        ejected = []
+        batch_state = {}
+        pushed = []
+        waited = []
+
+        def fake_init(_staging, _main, vlist, _run, integration_ref=None, has_unverified=False):
+            self.assertTrue(has_unverified)
+            self.assertIsNone(integration_ref)
+            # Only PR #301 survives; #302 was atomically isolated because unverified #303 supersedes it!
+            self.assertEqual([item["pr_meta"]["number"] for item in vlist], [301])
+            return good_sha, vlist, []
+
+        base_sha, prs = audit_and_replay_integration_branch(
+            _FakeGH(), "oahcom/AiMemoryBrainArchitecture", "/tmp", main_sha, "release/2026-12-10",
+            "release-staging/2026-12-10", ("rt-gates",),
+            timeout_per_pr=60, integration_sess_verifier=None, ejected=ejected,
+            push_staging_fn=lambda: pushed.append(True),
+            fetch_release_branch_fn=lambda *_a: "refs/remotes/origin/release/2026-12-10",
+            audit_integrated_commits_fn=lambda *_a, **_k: (verified, unverified),
+            invoke_audit_fn=lambda fn, *_a, **_k: fn(),
+            emit_diagnostics_fn=lambda *_a: None,
+            initialize_staging_branch_fn=fake_init,
+            eject_replay_failures_fn=lambda *_a: None,
+            resolve_pr_number_by_commit_sha_fn=lambda *_a, **_k: None,
+            wait_for_checks_fn=lambda *_a, **_k: (waited.append(True), (True, []))[1],
+            batch_state=batch_state,
+            isolate_unverified=True,
+            defer_ci_to_promotion=True,
+        )
+        self.assertEqual(base_sha, good_sha)
+        self.assertEqual([p.number for p in prs], [301])
+        self.assertTrue(batch_state["partial_batch"])
+        self.assertEqual(len(ejected), 2)
+        self.assertEqual(pushed, [])
+        self.assertEqual(waited, [])
+
+        # Still fails closed if ZERO verified commits remain
+        with self.assertRaises(IntegrationAuditBlockedError):
+            audit_and_replay_integration_branch(
+                _FakeGH(), "oahcom/AiMemoryBrainArchitecture", "/tmp", main_sha, "release/2026-12-10",
+                "release-staging/2026-12-10", ("rt-gates",),
+                timeout_per_pr=60, integration_sess_verifier=None, ejected=[],
+                push_staging_fn=lambda: None,
+                fetch_release_branch_fn=lambda *_a: "refs/remotes/origin/release/2026-12-10",
+                audit_integrated_commits_fn=lambda *_a, **_k: ([], unverified),
+                invoke_audit_fn=lambda fn, *_a, **_k: fn(),
+                emit_diagnostics_fn=lambda *_a: None,
+                initialize_staging_branch_fn=fake_init,
+                eject_replay_failures_fn=lambda *_a: None,
+                resolve_pr_number_by_commit_sha_fn=lambda *_a, **_k: None,
+                wait_for_checks_fn=lambda *_a, **_k: (True, []),
+                isolate_unverified=True,
+            )
+
+    def test_list_ready_prs_orders_status_checks_by_latest_timestamp(self) -> None:
+        gh = GitHubCLI("oahcom/AiMemoryBrainArchitecture", dry_run=True)
+        pr_list_json = json.dumps([
+            {"number": 10, "title": "t10", "headRefOid": "a" * 40, "baseRefName": "main", "isDraft": False, "labels": [], "createdAt": "2026-12-10T00:00:00Z"},
+            {"number": 11, "title": "t11", "headRefOid": "b" * 40, "baseRefName": "main", "isDraft": False, "labels": [], "createdAt": "2026-12-10T00:01:00Z"},
+        ])
+        view_10 = json.dumps({
+            "headRefOid": "a" * 40,
+            "statusCheckRollup": [
+                {"name": "rt-gates", "conclusion": "SUCCESS", "completedAt": "2026-12-10T02:00:00Z"},
+                {"name": "rt-gates", "conclusion": "FAILURE", "completedAt": "2026-12-10T01:00:00Z"},
+            ],
+            "comments": [],
+        })
+        view_11 = json.dumps({"headRefOid": "b" * 40, "statusCheckRollup": [], "comments": []})
+
+        def fake_run(args, **_kw):
+            if args[:3] == ["gh", "pr", "list"]:
+                return pr_list_json
+            if args[:4] == ["gh", "pr", "view", "10"]:
+                return view_10
+            if args[:4] == ["gh", "pr", "view", "11"]:
+                return view_11
+            raise AssertionError(f"unexpected args {args}")
+
+        with mock.patch.object(gh, "_run_with_transient_retry", side_effect=fake_run):
+            cands = gh.list_ready_prs()
+        self.assertEqual([c.number for c in cands], [10, 11])
+        self.assertEqual(cands[0].checks["rt-gates"], "success")
+
+
+if __name__ == "__main__":
+    unittest.main()
