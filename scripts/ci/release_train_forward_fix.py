@@ -426,7 +426,14 @@ def group_atomic_candidate_units(
     *,
     repo_dir: str,
 ) -> List[Tuple[T, ...]]:
-    """Group candidates into indivisible atomic units via supersedes_commits connected components."""
+    """Group candidates into indivisible atomic units via supersedes_commits connected components.
+
+    Before allowing a non-adjacent atomic component ``[C_old, ..., C_fix]`` to skip over an
+    intermediate candidate ``C_mid``, verify that ``C_mid`` and every lagging commit in the
+    component touch strictly disjoint file sets. If any file overlaps or changed-file
+    inspection fails (Fail-Closed), merge ``C_mid`` into the component to preserve
+    topological commit order.
+    """
     n = len(candidates)
     if n == 0:
         return []
@@ -459,6 +466,69 @@ def group_atomic_candidate_units(
 
     if not has_edge:
         return [_AtomicUnit((c,), min_idx=idx, max_idx=idx) for idx, c in enumerate(candidates)]
+
+    file_cache: Dict[str, Optional[Set[str]]] = {}
+
+    def _changed_files(idx: int) -> Optional[Set[str]]:
+        cand = candidates[idx]
+        if getattr(cand, "is_open_pr", False):
+            return None
+        sha = str(getattr(cand, "sha", "") or "").strip().lower()
+        if sha in file_cache:
+            return file_cache[sha]
+        if not _HEX40_RE.fullmatch(sha):
+            file_cache[sha] = None
+            return None
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(repo_dir), "diff-tree", "--no-commit-id", "--name-only", "-r", "--root", "-z", sha],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            file_cache[sha] = None
+            return None
+        if proc.returncode != 0:
+            file_cache[sha] = None
+            return None
+        files = {p for p in proc.stdout.split("\0") if p}
+        file_cache[sha] = files
+        return files
+
+    while True:
+        groups: Dict[int, List[int]] = {}
+        for idx in range(n):
+            groups.setdefault(_find(idx), []).append(idx)
+        merged_any = False
+        for members in groups.values():
+            if len(members) <= 1:
+                continue
+            min_i, max_i = members[0], members[-1]
+            if max_i - min_i + 1 == len(members):
+                continue
+            member_set = set(members)
+            for mid_idx in range(min_i + 1, max_i):
+                if mid_idx in member_set:
+                    continue
+                mid_files = _changed_files(mid_idx)
+                must_merge = mid_files is None
+                if not must_merge:
+                    for lag_idx in members:
+                        if lag_idx <= mid_idx:
+                            continue
+                        lag_files = _changed_files(lag_idx)
+                        if lag_files is None or bool(mid_files & lag_files):
+                            must_merge = True
+                            break
+                if must_merge:
+                    ra, rb = _find(mid_idx), _find(min_i)
+                    if ra != rb:
+                        parent[max(ra, rb)] = min(ra, rb)
+                        merged_any = True
+        if not merged_any:
+            break
 
     groups: Dict[int, List[int]] = {}
     for idx in range(n):
