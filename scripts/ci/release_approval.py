@@ -52,6 +52,10 @@ try:
 except ImportError:
     from release_train_drift_gate import log_domain_prompt_scope, scope_owner_review_context  # type: ignore[no-redef]
 try:
+    from scripts.ci.release_train_prompt_budget import enforce_owner_prompt_byte_budget
+except ImportError:
+    from release_train_prompt_budget import enforce_owner_prompt_byte_budget  # type: ignore[no-redef]
+try:
     from scripts.ci.release_train_common import resolve_outcome_unknown_retries as _shared_resolve_outcome_unknown_retries
 except ImportError:
     from release_train_common import resolve_outcome_unknown_retries as _shared_resolve_outcome_unknown_retries  # type: ignore[no-redef]
@@ -432,23 +436,15 @@ def build_owner_review_prompt(
             "- If any included PR in this batch has a real defect or material unverified risk, output `verdict: REJECT` and cite the exact offending positive PR number(s) from `Included PRs` in `rejected_prs` (preserving hard-stop); NEVER output `verdict: REJECT` with `rejected_prs: none` or `[]`.\n\n"
         )
 
-    prompt_text = (
-        f"{global_contract}\n\n"
-        f"---\n"
-        f"{baseline_prompt}\n\n"
-        f"---\n"
+    header_block = (
         f"# {stage_label}\n"
         f"- Role: Owner {owner_id} — {role}\n"
         f"- Candidate Branch: `{release_branch}`\n"
         f"- Candidate HEAD SHA (must match verbatim): `{release_sha}`\n"
         f"- Included PRs: {pr_list}\n\n"
         f"{_build_release_train_context_line(release_branch=release_branch, pr_numbers=pr_numbers, integrated_pr_numbers=integrated_pr_numbers, baseline_only=baseline_only, partial_batch=partial_batch, source_release_branch=source_release_branch)}"
-        f"{roster_block}"
-        f"{prior_block}"
-        f"## Changed Files (`main..{release_branch}`)\n"
-        f"{files_preview}\n\n"
-        f"## Diff Summary\n"
-        f"{effective_diff[:6000]}\n\n"
+    )
+    core_footer_block = (
         f"## Anti-Bias & Independent Verification\n"
         f"- Default stance: skeptical and adversarial; independently review the candidate, NOT a rubber-stamp exercise.\n"
         f"- Do NOT anchor on green CI checks, prior Stage 1 approvals, or another owner's conclusions; independently validate every material claim.\n"
@@ -480,8 +476,21 @@ def build_owner_review_prompt(
         f"rejected_prs: <comma-separated PR numbers if REJECT, or batch_block for unattributable whole-batch block, else none>\n"
         f"summary: <concise one-line rationale>\n"
     )
+    budget_result = enforce_owner_prompt_byte_budget(
+        global_contract=global_contract,
+        baseline_prompt=baseline_prompt,
+        header_block=header_block,
+        roster_block=roster_block,
+        prior_block=prior_block,
+        files_header=f"## Changed Files (`main..{release_branch}`)\n",
+        files_body=files_preview,
+        diff_header="## Diff Summary\n",
+        diff_body=effective_diff[:6000],
+        core_footer_block=core_footer_block,
+    )
+    prompt_text = budget_result.prompt_text
     if scope_result is not None:
-        log_domain_prompt_scope(scope_result, prompt_text)
+        log_domain_prompt_scope(scope_result, prompt_text, budget_result=budget_result)
     return prompt_text
 
 

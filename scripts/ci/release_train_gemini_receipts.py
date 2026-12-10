@@ -24,7 +24,7 @@ import release_approval as ra
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 DEFAULT_GEMINI_BRIDGE_URLS = "http://127.0.0.1:3391,http://127.0.0.1:3392"
-DEFAULT_GEMINI_TIMEOUT_MS = 600_000
+DEFAULT_GEMINI_TIMEOUT_MS = 840_000
 RECEIPTS_SUBDIR = "aimba-gemini-receipts"
 RECEIPTS_DB_NAME = "receipts.sqlite3"
 ARCHIVES_DIR_NAME = "archives"
