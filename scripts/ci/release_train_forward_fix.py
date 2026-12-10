@@ -19,6 +19,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple, TypeVar
 
@@ -467,9 +468,11 @@ def group_atomic_candidate_units(
     if not has_edge:
         return [_AtomicUnit((c,), min_idx=idx, max_idx=idx) for idx, c in enumerate(candidates)]
 
-    file_cache: Dict[str, Optional[Set[str]]] = {}
+    file_cache: Dict[str, Optional[Set[bytes]]] = {}
+    max_output_bytes = 4 * 1024 * 1024
+    deadline = time.monotonic() + 60.0
 
-    def _changed_files(idx: int) -> Optional[Set[str]]:
+    def _changed_files(idx: int) -> Optional[Set[bytes]]:
         cand = candidates[idx]
         if getattr(cand, "is_open_pr", False):
             return None
@@ -479,12 +482,16 @@ def group_atomic_candidate_units(
         if not _HEX40_RE.fullmatch(sha):
             file_cache[sha] = None
             return None
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            file_cache[sha] = None
+            return None
         try:
             proc = subprocess.run(
-                ["git", "-C", str(repo_dir), "diff-tree", "--no-commit-id", "--name-only", "-r", "--root", "-z", sha],
+                ["git", "-C", str(repo_dir), "diff-tree", "-m", "--no-commit-id", "--name-only", "-r", "--root", "-z", sha],
                 capture_output=True,
-                text=True,
-                timeout=30,
+                text=False,
+                timeout=min(30.0, remaining),
                 check=False,
             )
         except (OSError, subprocess.SubprocessError):
@@ -493,7 +500,11 @@ def group_atomic_candidate_units(
         if proc.returncode != 0:
             file_cache[sha] = None
             return None
-        files = {p for p in proc.stdout.split("\0") if p}
+        raw = proc.stdout or b""
+        if len(raw) > max_output_bytes:
+            file_cache[sha] = None
+            return None
+        files = {p for p in raw.split(b"\0") if p}
         file_cache[sha] = files
         return files
 
