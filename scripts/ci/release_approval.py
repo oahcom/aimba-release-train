@@ -911,7 +911,7 @@ _OWNER_NON_TRANSIENT_ERROR_RE = re.compile(
 )
 _OWNER_TRANSIENT_ERROR_RE = re.compile(
     r"(?:\b(?:http\s*5\d{2}|50[0234]\s+(?:internal\s+server\s+error|bad\s+gateway|service\s+unavailable|gateway\s+timeout)"
-    r"|http\s*429|429\s+too\s+many\s+requests|status(?:_code)?\s*[:=]?\s*429|too\s+many\s+requests|rate[ -]?limit(?:ed|ing|\s+exceeded)?"
+    r"|http\s*429|429\s+too\s+many\s+requests|status(?:_code)?\s*[:=]?\s*429|too\s+many\s+requests|rate[ -]?limit(?:ed|ing|\s+exceeded)?|resource_exhausted|dependency_unavailable"
     r"|timed?\s*out|timeout|deadline\s+exceeded|outcome_unknown"
     r"|connection\s+(?:reset|refused|aborted|closed)|broken\s+pipe|network\s+(?:is\s+)?unreachable"
     r"|could\s+not\s+resolve\s+host|temporary\s+failure\s+in\s+name\s+resolution|remote\s+end\s+hung\s+up"
