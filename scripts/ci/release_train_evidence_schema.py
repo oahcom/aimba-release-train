@@ -361,7 +361,7 @@ _HVB = (
     rf"|not{_SP}approve(?:d)?|no{_SP}approve|not\s+approving|(?:{_NEG})\s+merge"
     rf"|no\s+approval(?:\s+(?:{_AP_AUX}\s+)?{_AP_ACT}|(?!\s+{_NO_AP_SAFE}))"
     rf"|approval\s+(?:(?:{_AP_AUX}\s+)?(?:not\s+{_AP_ACT}|denied|rejected|withheld|refused|blocked|{_COND}|contingent|subject\s+to)"
-    rf"|(?:has|have|will|should|must|can)\s+not\s+(?:been\s+|be\s+)?{_AP_ACT})"
+    rf"|(?:(?:is|was|has|have|should|must)n['’]t|won['’]t|can['’]t|cannot|(?:has|have|will|should|must|can)\s+not)\s+(?:been\s+|be\s+)?{_AP_ACT})"
     rf"|(?:withhold(?:s|ing)?|deny(?:ing)?|denies|denied|refus(?:e|es|ed|ing)|decline(?:s|d|ing)?|not\s+(?:grant(?:ing)?|giv(?:e|ing)))\s+(?:the\s+|this\s+)?approval"
     rf"|accept{_SP}with{_SP}changes|request(?:ing)?{_SP}changes|changes{_SP}requested(?!\s*[:：]\s*{_ZERO})|needs{_SP}changes"
     rf"|disapprov(?:e|es|ed|ing|al)|(?:i|we|reviewer|this\s+review)\s+{_REJ}|{_REJ}\s+{_TGT}"
