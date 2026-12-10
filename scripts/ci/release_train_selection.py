@@ -482,6 +482,7 @@ def audit_and_replay_integration_branch(
                 ) is not None,
             ),
         )
+        partial_batch = len(commit_shas) < total_pending
     cut_sha = commit_shas[-1] if partial_batch else None
     if cut_sha and not bridge_expanded:
         first_parent_count = gh._run(

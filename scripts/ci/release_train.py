@@ -72,6 +72,7 @@ from release_train_evidence import (
 )
 from release_train_check_runs import fetch_check_runs
 from release_train_drift_gate import run_startup_drift_gate
+from release_train_forward_fix import AtomicBundleBlockedError
 from release_train_github import GitHubCLI, wait_for_required_checks
 from release_train_integration import (
     IntegrationAuditBlockedError,
@@ -470,6 +471,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(json.dumps({
             "mode": "execute", "repo": args.repo, "status": "blocked", "blocked": True,
             "promoted": False, "blocking_reason": str(exc), "unverified_commits": exc.unverified_commits,
+        }, ensure_ascii=False, indent=2))
+        return 1
+    except AtomicBundleBlockedError as exc:
+        print(json.dumps({
+            "mode": "execute", "repo": args.repo, "status": "blocked", "blocked": True,
+            "promoted": False, "blocking_reason": str(exc),
+            "bundle_size": exc.bundle_size, "max_commits": exc.max_commits, "hard_cap": exc.hard_cap,
         }, ensure_ascii=False, indent=2))
         return 1
     print(json.dumps(summary, ensure_ascii=False, indent=2))

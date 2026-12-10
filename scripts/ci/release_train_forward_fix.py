@@ -15,6 +15,7 @@ sequence to atomically supersede an earlier defective commit ``C_old`` ONLY when
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -25,8 +26,60 @@ sys.modules.setdefault("scripts.ci.release_train_forward_fix", sys.modules[__nam
 
 _HEX40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 _MARKER_RE = re.compile(r"<!--\s*AIMBA_REVIEW_EVIDENCE:\s*(\{.*?\})\s*-->", re.S)
+DEFAULT_ATOMIC_BUNDLE_MAX_COMMITS = 64
 
 T = TypeVar("T")
+
+
+class AtomicBundleBlockedError(RuntimeError):
+    """Structured Fail-Closed block when a single minimal atomic bundle exceeds the hard commit cap."""
+
+    train_state = "blocked"
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        bundle_size: int,
+        max_commits: int,
+        hard_cap: int,
+        old_sha: str,
+        fix_sha: str,
+    ) -> None:
+        super().__init__(message)
+        self.bundle_size = int(bundle_size)
+        self.max_commits = int(max_commits)
+        self.hard_cap = int(hard_cap)
+        self.old_sha = str(old_sha)
+        self.fix_sha = str(fix_sha)
+
+
+def resolve_atomic_bundle_max_commits(explicit: Optional[int] = None) -> int:
+    """Resolve hard safety cap for single minimal atomic forward-fix bundle expansion."""
+    if explicit is not None:
+        if isinstance(explicit, bool):
+            raise ValueError(f"Invalid atomic_bundle_max_commits={explicit!r}: must be a positive integer")
+        try:
+            val = int(explicit)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid atomic_bundle_max_commits={explicit!r}: must be a positive integer") from exc
+        if val <= 0:
+            raise ValueError(f"Invalid atomic_bundle_max_commits={explicit!r}: must be a positive integer")
+        return val
+    raw = (os.environ.get("AIMBA_ATOMIC_BUNDLE_MAX_COMMITS") or "").strip()
+    if not raw:
+        return DEFAULT_ATOMIC_BUNDLE_MAX_COMMITS
+    try:
+        val = int(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"Invalid AIMBA_ATOMIC_BUNDLE_MAX_COMMITS={raw!r}: must be a positive integer"
+        ) from exc
+    if val <= 0:
+        raise ValueError(
+            f"Invalid AIMBA_ATOMIC_BUNDLE_MAX_COMMITS={raw!r}: must be a positive integer"
+        )
+    return val
 
 
 def _comment_body(comment: Any) -> str:
@@ -255,16 +308,20 @@ def enforce_atomic_max_commits_prefix(
     *,
     repo_dir: str,
     fetch_commit_comments: Callable[[str], Sequence[Any]],
+    atomic_bundle_max_commits: Optional[int] = None,
 ) -> List[str]:
     """Truncate ``commit_shas`` to at most ``effective_max`` without splitting any [C_old..C_fix] bundle.
 
     If a commit at index ``>= selected_limit`` declares ``supersedes_commits`` targeting an ancestor
     at index ``< selected_limit``, shrinks ``selected_limit`` to strictly before the earliest split
-    ``C_old``. Raises Fail-Closed RuntimeError if shrinking would leave an empty prefix.
+    ``C_old``. If shrinking reaches ``0`` (the leading minimal atomic bundle spans ``> effective_max``),
+    auto-expands to the minimal closed atomic prefix up to ``AIMBA_ATOMIC_BUNDLE_MAX_COMMITS``
+    (default 64); raises structured ``AtomicBundleBlockedError`` if that bundle still exceeds the cap.
     """
     shas = [str(s).strip().lower() for s in commit_shas]
     if effective_max <= 0 or len(shas) <= effective_max:
         return shas
+    hard_cap = resolve_atomic_bundle_max_commits(atomic_bundle_max_commits)
     index_by_sha = {sha: idx for idx, sha in enumerate(shas)}
     comments_cache: Dict[str, Sequence[Any]] = {}
 
@@ -295,10 +352,30 @@ def enforce_atomic_max_commits_prefix(
             break
         limit = new_limit
         if limit == 0:
-            old_s, fix_s = last_crossing or (shas[0], shas[effective_max])
-            raise RuntimeError(
-                f"Fail-Closed: max_commits={effective_max} would split atomic forward-fix bundle "
-                f"({old_s[:12]} -> {fix_s[:12]}); increase max_commits to include the full bundle"
+            expanded = 1
+            while True:
+                next_expanded = expanded
+                for fix_idx in range(expanded, len(shas)):
+                    old_indices = _get_declared_old_indices(fix_idx)
+                    if any(old_idx < next_expanded for old_idx in old_indices):
+                        if fix_idx + 1 > next_expanded:
+                            next_expanded = fix_idx + 1
+                            last_crossing = (shas[min(old_indices)], shas[fix_idx])
+                if next_expanded == expanded:
+                    break
+                expanded = next_expanded
+            if expanded <= hard_cap:
+                return shas[:expanded]
+            old_s, fix_s = last_crossing or (shas[0], shas[min(expanded - 1, len(shas) - 1)])
+            raise AtomicBundleBlockedError(
+                f"Fail-Closed: single minimal atomic forward-fix bundle ({old_s[:12]} -> {fix_s[:12]}) "
+                f"requires {expanded} commits, exceeding hard cap {hard_cap} "
+                f"(max_commits={effective_max}); raise AIMBA_ATOMIC_BUNDLE_MAX_COMMITS or split the bundle",
+                bundle_size=expanded,
+                max_commits=effective_max,
+                hard_cap=hard_cap,
+                old_sha=old_s,
+                fix_sha=fix_s,
             )
     return shas[:limit]
 
