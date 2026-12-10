@@ -36,49 +36,28 @@ class AtomicBundleBlockedError(RuntimeError):
 
     train_state = "blocked"
 
-    def __init__(
-        self,
-        message: str,
-        *,
-        bundle_size: int,
-        max_commits: int,
-        hard_cap: int,
-        old_sha: str,
-        fix_sha: str,
-    ) -> None:
+    def __init__(self, message: str, *, bundle_size: int, max_commits: int,
+                 hard_cap: int, old_sha: str, fix_sha: str) -> None:
         super().__init__(message)
-        self.bundle_size = int(bundle_size)
-        self.max_commits = int(max_commits)
-        self.hard_cap = int(hard_cap)
-        self.old_sha = str(old_sha)
-        self.fix_sha = str(fix_sha)
+        self.bundle_size, self.max_commits, self.hard_cap = int(bundle_size), int(max_commits), int(hard_cap)
+        self.old_sha, self.fix_sha = str(old_sha), str(fix_sha)
 
 
 def resolve_atomic_bundle_max_commits(explicit: Optional[int] = None) -> int:
     """Resolve hard safety cap for single minimal atomic forward-fix bundle expansion."""
     if explicit is not None:
-        if isinstance(explicit, bool):
+        if isinstance(explicit, bool) or not isinstance(explicit, int) or explicit <= 0:
             raise ValueError(f"Invalid atomic_bundle_max_commits={explicit!r}: must be a positive integer")
-        try:
-            val = int(explicit)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"Invalid atomic_bundle_max_commits={explicit!r}: must be a positive integer") from exc
-        if val <= 0:
-            raise ValueError(f"Invalid atomic_bundle_max_commits={explicit!r}: must be a positive integer")
-        return val
+        return explicit
     raw = (os.environ.get("AIMBA_ATOMIC_BUNDLE_MAX_COMMITS") or "").strip()
     if not raw:
         return DEFAULT_ATOMIC_BUNDLE_MAX_COMMITS
     try:
         val = int(raw)
     except ValueError as exc:
-        raise ValueError(
-            f"Invalid AIMBA_ATOMIC_BUNDLE_MAX_COMMITS={raw!r}: must be a positive integer"
-        ) from exc
+        raise ValueError(f"Invalid AIMBA_ATOMIC_BUNDLE_MAX_COMMITS={raw!r}: must be a positive integer") from exc
     if val <= 0:
-        raise ValueError(
-            f"Invalid AIMBA_ATOMIC_BUNDLE_MAX_COMMITS={raw!r}: must be a positive integer"
-        )
+        raise ValueError(f"Invalid AIMBA_ATOMIC_BUNDLE_MAX_COMMITS={raw!r}: must be a positive integer")
     return val
 
 
@@ -371,12 +350,8 @@ def enforce_atomic_max_commits_prefix(
                 f"Fail-Closed: single minimal atomic forward-fix bundle ({old_s[:12]} -> {fix_s[:12]}) "
                 f"requires {expanded} commits, exceeding hard cap {hard_cap} "
                 f"(max_commits={effective_max}); raise AIMBA_ATOMIC_BUNDLE_MAX_COMMITS or split the bundle",
-                bundle_size=expanded,
-                max_commits=effective_max,
-                hard_cap=hard_cap,
-                old_sha=old_s,
-                fix_sha=fix_s,
-            )
+                bundle_size=expanded, max_commits=effective_max, hard_cap=hard_cap,
+                old_sha=old_s, fix_sha=fix_s)
     return shas[:limit]
 
 

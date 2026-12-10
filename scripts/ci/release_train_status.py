@@ -68,7 +68,7 @@ def _is_pid_alive(pid: Any) -> bool:
             return False
         if exc.errno == errno.EPERM:
             return True
-        return False
+        return True
 
 
 def _reconcile_stale_running_payload(data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
