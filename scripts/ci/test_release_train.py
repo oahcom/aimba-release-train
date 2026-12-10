@@ -281,7 +281,11 @@ class ReleaseTrainTests(unittest.TestCase):
             CandidatePR(101, "older ok", "1111111111111111", "2026-12-04T01:00:00Z", False, [READY_LABEL], all_green, [_ev_comment("1111111111111111")]),
             CandidatePR(103, "no evidence", "3333333333333333", "2026-12-04T00:30:00Z", False, [READY_LABEL], all_green, []),
         ]
-        eligible, skipped = select_eligible_prs(prs, require_review_evidence=True)
+        eligible, skipped = select_eligible_prs(
+            prs,
+            require_review_evidence=True,
+            now=datetime(2026, 12, 4, 3, 0, tzinfo=timezone.utc),
+        )
         self.assertEqual([p.number for p in eligible], [101, 102])
         self.assertEqual([n for n, _ in skipped], [103])
 
@@ -1085,8 +1089,26 @@ class ReleaseTrainTests(unittest.TestCase):
             r2_f = root / "r2.md"; r2_f.write_text(r2_txt, encoding="utf-8")
             h_r1 = hashlib.sha256(r1_txt.encode("utf-8")).hexdigest()
             h_r2 = hashlib.sha256(r2_txt.encode("utf-8")).hexdigest()
+            p_txt = f"Audit oahcom/AiMemoryBrainArchitecture PR #101 {pr_sha}"
+            h_p = hashlib.sha256(p_txt.encode("utf-8")).hexdigest()
 
-            ev_comment = _ev_comment(pr_sha, w=w_sid, r1=r1_sid, r2=r2_sid)
+            ev_comment = (
+                "<!-- AIMBA_REVIEW_EVIDENCE: "
+                + json.dumps({
+                    "head_sha": pr_sha,
+                    "worker_session": w_sid,
+                    "reviewer_1": r1_sid,
+                    "reviewer_2": r2_sid,
+                    "verdict": "APPROVE_2X",
+                    "reviewer_1_prompt_sha256": h_p,
+                    "reviewer_2_prompt_sha256": h_p,
+                    "reviewer_1_reply_sha256": h_r1,
+                    "reviewer_2_reply_sha256": h_r2,
+                    "reviewer_1_reply": r1_txt,
+                    "reviewer_2_reply": r2_txt,
+                })
+                + " -->"
+            )
             cand_pr = CandidatePR(
                 number=101,
                 title="feat: core update",
@@ -1379,6 +1401,10 @@ class ReleaseTrainTests(unittest.TestCase):
             r2_txt = "R2 ok\nVerdict: APPROVE\n"
             r1_f = root / "r1.md"; r1_f.write_text(r1_txt, encoding="utf-8")
             r2_f = root / "r2.md"; r2_f.write_text(r2_txt, encoding="utf-8")
+            h_r1 = hashlib.sha256(r1_txt.encode("utf-8")).hexdigest()
+            h_r2 = hashlib.sha256(r2_txt.encode("utf-8")).hexdigest()
+            p202_txt = f"Audit oahcom/AiMemoryBrainArchitecture oahcom/test PR #202 {pr_sha}"
+            h_p202 = hashlib.sha256(p202_txt.encode("utf-8")).hexdigest()
             db = root / "w.sqlite3"
             con = sqlite3.connect(str(db))
             con.execute("CREATE TABLE chatgpt_jobs (conversation_id TEXT, operation TEXT, status TEXT, arguments_json TEXT, result_json TEXT)")
@@ -1387,7 +1413,7 @@ class ReleaseTrainTests(unittest.TestCase):
                 con.execute("INSERT INTO chatgpt_jobs VALUES (?, 'session.create', 'succeeded', '{}', '{}')", (sid,))
                 con.execute(
                     "INSERT INTO chatgpt_jobs VALUES (?, 'session.send', 'succeeded', ?, ?)",
-                    (sid, json.dumps({"prompt": f"Audit oahcom/AiMemoryBrainArchitecture oahcom/test PR #202 {pr_sha}"}), json.dumps({"reply_state": "captured", "receipt_durable": True, "reply_sha256": hashlib.sha256(txt.encode()).hexdigest(), "archive_path": ap})),
+                    (sid, json.dumps({"prompt": p202_txt}), json.dumps({"reply_state": "captured", "receipt_durable": True, "reply_sha256": hashlib.sha256(txt.encode()).hexdigest(), "archive_path": ap})),
                 )
             con.commit()
             con.close()
@@ -1400,7 +1426,23 @@ class ReleaseTrainTests(unittest.TestCase):
                 is_draft=False,
                 labels=[READY_LABEL],
                 checks={c: "success" for c in REQUIRED_CHECKS},
-                comments=[_ev_comment(pr_sha, w=w_sid, r1=r1_sid, r2=r2_sid)],
+                comments=[
+                    "<!-- AIMBA_REVIEW_EVIDENCE: "
+                    + json.dumps({
+                        "head_sha": pr_sha,
+                        "worker_session": w_sid,
+                        "reviewer_1": r1_sid,
+                        "reviewer_2": r2_sid,
+                        "verdict": "APPROVE_2X",
+                        "reviewer_1_prompt_sha256": h_p202,
+                        "reviewer_2_prompt_sha256": h_p202,
+                        "reviewer_1_reply_sha256": h_r1,
+                        "reviewer_2_reply_sha256": h_r2,
+                        "reviewer_1_reply": r1_txt,
+                        "reviewer_2_reply": r2_txt,
+                    })
+                    + " -->"
+                ],
             )
 
             seen_prompts: list[str] = []
