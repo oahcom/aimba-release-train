@@ -557,7 +557,7 @@ class Fix4BridgeMergeTests(unittest.TestCase):
         meta = lambda n, b, s: {"number": n, "state": "MERGED", "mergedAt": "2026-12-09T10:00:00Z", "baseRefName": b, "headRefOid": s, "mergeCommit": {"oid": s}, "comments": [], "title": f"p{n}", "createdAt": "2026-12-09T09:00:00Z"}
         return clone, main_sha, c3, {11: meta(11, "release/2026-12-09", c1), 12: meta(12, "release/2026-12-09", c2), 13: meta(13, "release/2026-12-10", c3)}
 
-    def _run_audit(self, clone: Path, main_sha: str, metas: dict, out_shas: dict):
+    def _run_audit(self, clone: Path, main_sha: str, metas: dict, out_shas: dict, *, max_commits: int = 0):
         class FakeGH:
             def _git_remote(self, args, cwd=None): return _git(Path(cwd), *args)
             def _run(self, cmd, cwd=None): return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, check=True).stdout
@@ -571,6 +571,7 @@ class Fix4BridgeMergeTests(unittest.TestCase):
             initialize_staging_branch_fn=initialize_staging_branch, eject_replay_failures_fn=lambda *_a, **_kw: None,
             resolve_pr_number_by_commit_sha_fn=lambda *_a, **_kw: None, wait_for_checks_fn=lambda *_a, **_kw: (True, []),
             verify_review_evidence_fn=lambda *_a, **_kw: (True, "ok"), integrated_commit_shas_out=out_shas,
+            max_commits=max_commits,
         )
 
     def test_zero_diff_bridge_merge_passes_audit_replay_and_linear_promotion(self) -> None:
@@ -596,6 +597,40 @@ class Fix4BridgeMergeTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError) as ctx:
                     self._run_audit(clone, main_sha, metas, {})
                 self.assertIn("Fail-Closed integration-branch evidence audit failed", str(ctx.exception))
+
+    def test_max_commits_truncation_skips_verified_bridge_in_tail_and_rejects_tampered(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            clone, main_sha, _c3, metas = self._setup_bridge_repo(Path(td), mode="clean")
+            out_shas: dict[int, str] = {}
+            staging_sha, prs = self._run_audit(clone, main_sha, metas, out_shas, max_commits=2)
+            self.assertEqual([p.number for p in prs], [11, 12])
+            self.assertEqual(_git(clone, "rev-list", "--merges", f"{main_sha}..{staging_sha}"), "")
+
+        with tempfile.TemporaryDirectory() as td:
+            clone, main_sha, _c3, metas = self._setup_bridge_repo(Path(td), mode="tampered")
+            # Insert a valid PR commit before the tampered merge so tampered merge sits in the max_commits=1 tail
+            work = Path(td) / "work"
+            _git(work, "checkout", "-qB", "release/2026-12-10", main_sha)
+            c0 = _commit_file(work, "pre.txt", "pre\n", "feat: pre (#10)")
+            _git(work, "merge", "--no-ff", "-m", "chore: bridge release/2026-12-09", "release/2026-12-09")
+            (work / "stealth.txt").write_text("evil\n", encoding="utf-8")
+            _git(work, "add", "stealth.txt")
+            _git(work, "commit", "--amend", "--no-edit")
+            tampered_sha = _git(work, "rev-parse", "HEAD")
+            _git(work, "push", "-q", "--force", "origin", "release/2026-12-10")
+            clone2 = Path(td) / "clone2"
+            _git(Path(td), "clone", "-q", str(Path(td) / "origin.git"), str(clone2))
+            _git(clone2, "config", "user.email", "t@example.invalid")
+            _git(clone2, "config", "user.name", "Test")
+            clone = clone2
+            metas[10] = {
+                "number": 10, "state": "MERGED", "mergedAt": "2026-12-10T09:00:00Z",
+                "baseRefName": "release/2026-12-10", "headRefOid": c0,
+                "mergeCommit": {"oid": c0}, "comments": [], "title": "p10", "createdAt": "2026-12-10T08:00:00Z",
+            }
+            with self.assertRaises(RuntimeError) as ctx:
+                self._run_audit(clone, main_sha, metas, {}, max_commits=1)
+            self.assertIn(f"cannot resolve PR metadata for tail commit {tampered_sha[:12]}", str(ctx.exception))
 
 
 if __name__ == "__main__":

@@ -658,5 +658,132 @@ class ForwardFixTopologyAndAtomicityTest(unittest.TestCase):
             )
             self.assertTrue(ok2, reason2)
 
+    def test_fetch_tail_commit_comments_skips_verified_zero_diff_bridge_and_rejects_forged(self) -> None:
+        from scripts.ci.release_train_integration import _zero_diff_bridge_release_parent, extract_pr_numbers_from_commits
+
+        def _commit_file(repo_path: Path, name: str, content: str, msg: str) -> str:
+            (repo_path / name).write_text(content, encoding="utf-8")
+            _git(repo_path, "add", name)
+            _git(repo_path, "commit", "-q", "-m", msg)
+            return _git(repo_path, "rev-parse", "HEAD")
+
+        def _mk_bridge_repo(root: Path, *, tampered: bool) -> tuple[Path, str, list[str], str]:
+            origin, work = root / "origin.git", root / "work"
+            _git(root, "init", "--bare", "-q", str(origin))
+            _git(root, "clone", "-q", str(origin), str(work))
+            _git(work, "config", "user.email", "t@example.invalid")
+            _git(work, "config", "user.name", "Test")
+            main_sha = _commit_file(work, "README.md", "init\n", "init")
+            _git(work, "branch", "-M", "main")
+            _git(work, "push", "-q", "origin", "main")
+            _git(work, "checkout", "-qb", "release/2026-12-09")
+            c1 = _commit_file(work, "a.txt", "a\n", "feat: a (#11)")
+            c2 = _commit_file(work, "b.txt", "b\n", "feat: b (#12)")
+            _git(work, "push", "-q", "origin", "release/2026-12-09")
+            _git(work, "checkout", "-qb", "release/2026-12-10", main_sha)
+            _git(
+                work,
+                "merge",
+                "--no-ff",
+                "-m",
+                "chore(release): merge release/2026-12-09 into release/2026-12-10",
+                "release/2026-12-09",
+            )
+            if tampered:
+                (work / "stealth.txt").write_text("tampered\n", encoding="utf-8")
+                _git(work, "add", "stealth.txt")
+                _git(work, "commit", "--amend", "--no-edit")
+            bridge_sha = _git(work, "rev-parse", "HEAD")
+            c3 = _commit_file(work, "c.txt", "c\n", "feat: c (#13)")
+            _git(work, "push", "-q", "origin", "release/2026-12-10")
+            _git(work, "fetch", "origin", "release/2026-12-09", "release/2026-12-10")
+            return work, main_sha, [c1, c2, bridge_sha, c3], bridge_sha
+
+        def _make_bridge_predicate(work: Path, main_sha: str):
+            def _verify_anc(base_branch: str, commit_sha: str) -> tuple[bool, str]:
+                rc = subprocess.run(
+                    ["git", "merge-base", "--is-ancestor", commit_sha, f"refs/remotes/origin/{base_branch}"],
+                    cwd=work, capture_output=True, text=True, check=False,
+                ).returncode
+                return (rc == 0, "")
+
+            return lambda sha: (
+                _zero_diff_bridge_release_parent(
+                    sha,
+                    repo_dir=str(work),
+                    main_sha=main_sha,
+                    integration_branch="release/2026-12-10",
+                    list_earlier_release_bases=lambda: ["release/2026-12-09"],
+                    verify_ancestor_release_base=_verify_anc,
+                )
+                is not None
+            )
+
+        with tempfile.TemporaryDirectory() as td:
+            work, main_sha, shas, bridge_sha = _mk_bridge_repo(Path(td), tampered=False)
+            c1, c2, _b, c3 = shas
+            metas = {13: self._pr_meta(13, c3, [])}
+            resolve_calls: list[str] = []
+
+            selected = enforce_atomic_max_commits_prefix(
+                shas,
+                2,
+                repo_dir=str(work),
+                fetch_commit_comments=lambda s: fetch_tail_commit_comments(
+                    s,
+                    get_subject=lambda x: _git(work, "show", "-s", "--format=%s", x),
+                    extract_pr_numbers=extract_pr_numbers_from_commits,
+                    get_pr_metadata=lambda n: metas[n],
+                    resolve_pr_number=lambda x: (resolve_calls.append(x) or None),
+                    is_zero_diff_bridge_commit=_make_bridge_predicate(work, main_sha),
+                ),
+            )
+            self.assertEqual(selected, [c1, c2])
+            self.assertNotIn(bridge_sha, resolve_calls)
+
+        with tempfile.TemporaryDirectory() as td:
+            work, main_sha, shas, bridge_sha = _mk_bridge_repo(Path(td), tampered=True)
+            c3 = shas[3]
+            metas = {13: self._pr_meta(13, c3, [])}
+            with self.assertRaises(RuntimeError) as ctx_tampered:
+                enforce_atomic_max_commits_prefix(
+                    shas,
+                    2,
+                    repo_dir=str(work),
+                    fetch_commit_comments=lambda s: fetch_tail_commit_comments(
+                        s,
+                        get_subject=lambda x: _git(work, "show", "-s", "--format=%s", x),
+                        extract_pr_numbers=extract_pr_numbers_from_commits,
+                        get_pr_metadata=lambda n: metas[n],
+                        resolve_pr_number=lambda _x: None,
+                        is_zero_diff_bridge_commit=_make_bridge_predicate(work, main_sha),
+                    ),
+                )
+            self.assertIn(f"cannot resolve PR metadata for tail commit {bridge_sha[:12]}", str(ctx_tampered.exception))
+
+        # Non-bool truthy return and predicate exceptions MUST fail closed
+        with self.assertRaises(RuntimeError) as ctx_nonbool:
+            fetch_tail_commit_comments(
+                self.c_fix,
+                get_subject=lambda _x: "chore: no pr",
+                extract_pr_numbers=extract_pr_numbers_from_commits,
+                get_pr_metadata=lambda _n: None,
+                resolve_pr_number=lambda _x: None,
+                is_zero_diff_bridge_commit=lambda _x: "yes",  # type: ignore[return-value]
+            )
+        self.assertIn("cannot resolve PR metadata for tail commit", str(ctx_nonbool.exception))
+
+        with self.assertRaises(RuntimeError) as ctx_err:
+            fetch_tail_commit_comments(
+                self.c_fix,
+                get_subject=lambda _x: "chore: no pr",
+                extract_pr_numbers=extract_pr_numbers_from_commits,
+                get_pr_metadata=lambda _n: None,
+                resolve_pr_number=lambda _x: None,
+                is_zero_diff_bridge_commit=lambda _x: (_ for _ in ()).throw(OSError("git failed")),
+            )
+        self.assertIn("zero-diff bridge check failed", str(ctx_err.exception))
+
+
 if __name__ == "__main__":
     unittest.main()
