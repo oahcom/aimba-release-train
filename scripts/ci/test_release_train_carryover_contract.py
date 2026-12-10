@@ -224,28 +224,16 @@ class TestBaselineDigestAndCarryoverContract(unittest.TestCase):
         )
         sha = "c" * 40
         with mock.patch("sys.stderr", new_callable=lambda: __import__("io").StringIO()) as err:
-            info = perform_post_clear_rollover(
-                gh,
-                sealed_branches=("release/2026-12-09",),
-                target_branch="release/2026-12-10",
-                target_sha=sha,
-                required_checks=("rt-gates",),
-            )
+            info = perform_post_clear_rollover(gh, sealed_branches=("release/2026-12-09",), target_branch="release/2026-12-10", target_sha=sha, required_checks=("rt-gates",))
         self.assertTrue(info["rolled_over"])
         self.assertEqual(info["sealed_branches"], ["release/2026-12-09"])
         self.assertEqual(info["active_branch"], "release/2026-12-10")
         self.assertEqual(
             info["retarget_required_prs"],
-            [
-                {"number": 412, "old_base": "release/2026-12-09", "target_base": "release/2026-12-10"},
-                {"number": 415, "old_base": "release/2026-12-09", "target_base": "release/2026-12-10"},
-            ],
+            [{"number": 412, "old_base": "release/2026-12-09", "target_base": "release/2026-12-10"}, {"number": 415, "old_base": "release/2026-12-09", "target_base": "release/2026-12-10"}],
         )
         gh.ensure_branch.assert_called_once_with("release/2026-12-10", sha)
-        self.assertEqual(
-            protection_calls,
-            [("release/2026-12-09", True), ("release/2026-12-10", False)],
-        )
+        self.assertEqual(protection_calls, [("release/2026-12-09", True), ("release/2026-12-10", False)])
         self.assertIn("rollover_retarget_required", err.getvalue())
         self.assertIn("#412 (release/2026-12-09)", err.getvalue())
         self.assertIn("retarget to release/2026-12-10", err.getvalue())
@@ -259,6 +247,7 @@ class TestBaselineDigestAndCarryoverContract(unittest.TestCase):
         self.assertEqual(sel.selection_status, "carryover_selected")
 
         gh = mock.Mock()
+        gh.compare_branches.return_value = {"ahead_by": 0}
         gh.list_open_prs_by_base.return_value = [{"number": 501}]
         cfg = TrainRunConfig(
             repo="oahcom/test", dry_run=False, lock_path=Path("/tmp/t.lock"),
@@ -297,22 +286,9 @@ class TestBaselineDigestAndCarryoverContract(unittest.TestCase):
             root = Path(td)
             db = root / "so-mcp.sqlite3"
             db.touch()
-            pf = PreflightContext(
-                TrainRunConfig("oahcom/test", False, root / "train.lock", 60, 4, False, None, None, str(db), 0),
-                mock.Mock(), sel, sel.target_date, now, "release/2026-12-09", "release/2026-12-10",
-                "v2026.12.09", False, None, None, (), (),
-            )
+            pf = PreflightContext(TrainRunConfig("oahcom/test", False, root / "train.lock", 60, 4, False, None, None, str(db), 0), mock.Mock(), sel, sel.target_date, now, "release/2026-12-09", "release/2026-12-10", "v2026.12.09", False, None, None, (), ())
             ug = mock.Mock(promoted=False)
-            with (
-                mock.patch.object(rt, "stage_preflight_and_branch", return_value=(pf, ug)),
-                mock.patch.object(rt, "run_startup_drift_gate", return_value=None),
-                mock.patch.object(rt, "_load_tx_checkpoint", return_value=None),
-                mock.patch.object(rt, "prepare_staging_workspace", return_value=("a" * 40, ("rt-gates",), "release-staging/2026-12-09", mock.Mock())),
-                mock.patch.object(rt, "run_staging_integration_batches", return_value=("a" * 40, [])),
-                mock.patch.object(rt, "run_owner_approval_gate", return_value=("a" * 40, [], None, [], [], "A")),
-                mock.patch.object(rt, "stage_promotion_and_rotation", return_value=mock.Mock(promoted=False, release_tag=None, rollover_info=None)),
-                mock.patch.object(rt, "check_github_rate_limit_budget", return_value=None),
-            ):
+            with mock.patch.multiple(rt, stage_preflight_and_branch=mock.Mock(return_value=(pf, ug)), run_startup_drift_gate=mock.Mock(return_value=None), _load_tx_checkpoint=mock.Mock(return_value=None), prepare_staging_workspace=mock.Mock(return_value=("a" * 40, ("rt-gates",), "release-staging/2026-12-09", mock.Mock())), run_staging_integration_batches=mock.Mock(return_value=("a" * 40, [])), run_owner_approval_gate=mock.Mock(return_value=("a" * 40, [], None, [], [], "A")), stage_promotion_and_rotation=mock.Mock(return_value=mock.Mock(promoted=False, release_tag=None, rollover_info=None)), check_github_rate_limit_budget=mock.Mock(return_value=None)):
                 res = rt.run_release_train("oahcom/test", lock_file=str(root / "train.lock"), require_review_evidence=False, session_db=str(db))
                 self.assertTrue(res["blocked"])
                 self.assertEqual(res["status"], "blocked")
@@ -320,10 +296,7 @@ class TestBaselineDigestAndCarryoverContract(unittest.TestCase):
                 self.assertEqual(res["branch_selection_status"], "carryover_selected")
 
             # CLI main() exits non-zero when carryover_selected is not promoted
-            with (
-                mock.patch.object(rt, "check_github_rate_limit_budget", return_value=None),
-                mock.patch.object(rt, "run_release_train", return_value=res),
-            ):
+            with mock.patch.multiple(rt, check_github_rate_limit_budget=mock.Mock(return_value=None), run_release_train=mock.Mock(return_value=res)):
                 rc = rt.main(["--repo", "oahcom/test", "--allow-missing-review-evidence", "--session-db", str(db)])
             self.assertEqual(rc, 1)
 
@@ -344,3 +317,38 @@ class TestBaselineDigestAndCarryoverContract(unittest.TestCase):
         self.assertEqual(res["status"], "reconciled")
         self.assertIn("retarget open PR #777 from release/2026-12-09 to release/2026-12-10", res["warnings"])
         self.assertEqual(detect_open_prs_requiring_retarget(fake, ["release/2026-12-10"], "release/2026-12-10"), [])
+
+    def test_p1_preflight_read_only_and_rollover_deferred(self) -> None:
+        sel = rt.BranchSelection(date(2026, 12, 10), "release/2026-12-10", "release/2026-12-11", False, "branch_missing", None, ("release/2026-12-09",))
+        with tempfile.TemporaryDirectory() as td:
+            lk, db = str(Path(td) / "l"), Path(td) / "s.db"
+            db.touch()
+            ev, rm = [], mock.Mock()
+            gh = mock.Mock(get_branch_sha=mock.Mock(return_value="e" * 40), set_branch_lock=mock.Mock(side_effect=lambda b, l: ev.append(f"lock:{b}:{l}")))
+            gh.list_ready_prs.side_effect = lambda today_branch=None: ev.append(f"prs:{today_branch}") or []
+            p = lambda **kw: mock.patch.multiple(rt, GitHubCLI=mock.Mock(return_value=gh), resolve_target_release_branch=mock.Mock(return_value=sel), make_sqlite_session_verifier=mock.Mock(), load_required_checks=mock.Mock(return_value=("c",)), _load_tx_checkpoint=mock.Mock(return_value=None), **kw)
+            for dg, sdb, m in ((RuntimeError("drift"), str(db), "drift"), (None, None, "requires --session-db")):
+                with p(run_startup_drift_gate=mock.Mock(side_effect=dg), perform_post_clear_rollover=rm), self.assertRaisesRegex(RuntimeError, m):
+                    rt.run_release_train("o/t", lock_file=lk, require_review_evidence=False, session_db=sdb)
+                rm.assert_not_called()
+            ev.clear()
+            with p(run_startup_drift_gate=mock.Mock(return_value=None), perform_post_clear_rollover=mock.Mock(side_effect=lambda *a, **k: ev.append("roll") or {"rolled_over": True}), prepare_staging_workspace=mock.Mock(side_effect=RuntimeError("stop"))), self.assertRaisesRegex(RuntimeError, "stop"):
+                rt.run_release_train("o/t", lock_file=lk, require_review_evidence=False, session_db=str(db))
+            self.assertEqual(ev, ["prs:None", "lock:main:True", "roll", "prs:release/2026-12-10"])
+
+    def test_p1_rollover_protection_fail_closed(self) -> None:
+        s = "f" * 40
+        for cr, eff, m, d in ((True, [None, RuntimeError("u"), None], "locked fail-closed", False), (True, [None, RuntimeError("u"), RuntimeError("l")], "rolled back", True), (False, [None, RuntimeError("u"), RuntimeError("l")], "rollback skipped", False)):
+            gh = mock.Mock(ensure_branch=mock.Mock(return_value=cr), reconcile_integration_release_protection=mock.Mock(side_effect=eff))
+            with self.assertRaisesRegex(RuntimeError, m):
+                perform_post_clear_rollover(gh, sealed_branches=("release/2026-12-09",), target_branch="release/2026-12-10", target_sha=s, required_checks=("c",))
+            gh.delete_branch.assert_called_once_with("release/2026-12-10", expected_sha=s) if d else gh.delete_branch.assert_not_called()
+
+    def test_p1_promotion_blocks_rollover_on_live_ahead_by(self) -> None:
+        now, sel = datetime(2026, 12, 10, 8, 0, tzinfo=CST), rt.BranchSelection(date(2026, 12, 9), "release/2026-12-09", "release/2026-12-10", True, "carryover_selected", "release/2026-12-09")
+        cfg, au, ap = TrainRunConfig("o/t", False, Path("/tmp/l"), 60, 4, True, None, None, None, 0), IntegrationAuditContext("/tmp/w", "a" * 40, "a" * 40, "release-staging/2026-12-09", ("c",), (), False, {}), ApprovalStageResult("b" * 40, (101,), None, (), (), "A", True, "v2026.12.09")
+        for bad in ({"ahead_by": 2}, {"ahead_by": True}, {"ahead_by": "0"}, {}, RuntimeError("err")):
+            gh = mock.Mock(compare_branches=mock.Mock(side_effect=bad) if isinstance(bad, Exception) else mock.Mock(return_value=bad))
+            pf = PreflightContext(cfg, gh, sel, sel.target_date, now, "release/2026-12-09", "release/2026-12-10", "v2026.12.09", True, None, None, (), ())
+            self.assertIsNone(stage_promotion_and_rotation(pf, au, ap, on_promotion_started=lambda: None, ejected=[], rt=rt).rollover_info)
+            gh.ensure_branch.assert_not_called()

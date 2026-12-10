@@ -120,73 +120,61 @@ def resolve_target_release_branch(
 
 
 def detect_open_prs_requiring_retarget(
-    gh: Any,
-    old_branches: Sequence[str],
-    target_branch: str,
+    gh: Any, old_branches: Sequence[str], target_branch: str,
 ) -> List[Dict[str, Any]]:
-    """Detect open PRs still targeting sealed/historical release branches and warn to retarget."""
+    """Detect open PRs targeting sealed release branches and warn to retarget."""
     list_fn = getattr(gh, "list_open_prs_by_base", None)
     if not callable(list_fn):
         return []
-    items: List[Dict[str, Any]] = []
-    seen: set[Tuple[str, int]] = set()
+    items, seen = [], set()
     for old_branch in old_branches:
         if not old_branch or old_branch == target_branch:
             continue
         try:
             raw = list_fn(old_branch)
         except Exception as exc:
-            print(
-                f"[release-train] WARNING: failed to list open PRs targeting {old_branch}: {exc}",
-                file=sys.stderr,
-            )
+            print(f"[release-train] WARNING: failed to list open PRs targeting {old_branch}: {exc}", file=sys.stderr)
             continue
         if not isinstance(raw, list):
             continue
         for entry in raw:
             num_val = entry.get("number") if isinstance(entry, dict) else entry
-            if isinstance(num_val, bool) or not isinstance(num_val, int):
-                continue
             key = (old_branch, num_val)
-            if key in seen:
+            if type(num_val) is not int or key in seen:
                 continue
             seen.add(key)
             items.append({"number": num_val, "old_base": old_branch, "target_base": target_branch})
     items.sort(key=lambda it: (it["old_base"], it["number"]))
     if items:
         pr_list = ", ".join(f"#{it['number']} ({it['old_base']})" for it in items)
-        print(
-            f"[release-train] rollover_retarget_required: open PRs still target sealed branch(es): "
-            f"{pr_list} -> retarget to {target_branch}",
-            file=sys.stderr,
-        )
+        print(f"[release-train] rollover_retarget_required: {pr_list} -> retarget to {target_branch}", file=sys.stderr)
     return items
 
 
 def perform_post_clear_rollover(
-    gh: Any,
-    *,
-    sealed_branches: Sequence[str],
-    target_branch: str,
-    target_sha: str,
-    required_checks: Sequence[str],
+    gh: Any, *, sealed_branches: Sequence[str], target_branch: str, target_sha: str, required_checks: Sequence[str],
 ) -> Dict[str, Any]:
-    """Seal cleared historical branch(es), switch to target_branch, and detect open PRs to retarget."""
+    """Seal cleared branch(es), create/protect target_branch, and detect open PRs to retarget."""
     sealed: List[str] = []
     for old_br in sealed_branches:
         if not old_br or old_br == target_branch:
             continue
         gh.reconcile_integration_release_protection(old_br, required_checks, locked=True)
         sealed.append(old_br)
-    gh.ensure_branch(target_branch, target_sha)
-    gh.reconcile_integration_release_protection(target_branch, required_checks, locked=False)
+    created = gh.ensure_branch(target_branch, target_sha)
+    try:
+        gh.reconcile_integration_release_protection(target_branch, required_checks, locked=False)
+    except Exception as prot_exc:
+        try:
+            gh.reconcile_integration_release_protection(target_branch, required_checks, locked=True)
+        except Exception as lock_exc:
+            if created is True:
+                gh.delete_branch(target_branch, expected_sha=target_sha)
+                raise RuntimeError(f"{target_branch}: prot={prot_exc}; lock={lock_exc}; rolled back") from prot_exc
+            raise RuntimeError(f"{target_branch}: prot={prot_exc}; lock={lock_exc}; rollback skipped") from prot_exc
+        raise RuntimeError(f"{target_branch}: prot={prot_exc}; locked fail-closed") from prot_exc
     retarget_prs = detect_open_prs_requiring_retarget(gh, sealed, target_branch)
-    return {
-        "rolled_over": True,
-        "sealed_branches": sealed,
-        "active_branch": target_branch,
-        "retarget_required_prs": retarget_prs,
-    }
+    return {"rolled_over": True, "sealed_branches": sealed, "active_branch": target_branch, "retarget_required_prs": retarget_prs}
 
 
 def assert_not_future_release_branch(today_branch: str, now: Optional[datetime] = None) -> date:

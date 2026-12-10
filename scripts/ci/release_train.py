@@ -221,6 +221,16 @@ def run_release_train(
 
         # Enforce freeze on main before starting.
         gh.set_branch_lock("main", True)
+        if release_date is None and branch_sel.selection_status == "branch_missing" and branch_sel.cleared_historical_branches:
+            if not (session_db and str(session_db).strip() and Path(session_db).is_file()):
+                raise RuntimeError("Auditing pre-integrated release commits requires --session-db; the strict 2/2 evidence gate cannot be bypassed")
+            req = load_required_checks()
+            rinfo = perform_post_clear_rollover(gh, sealed_branches=branch_sel.cleared_historical_branches, target_branch=today_branch, target_sha=gh.get_branch_sha("main"), required_checks=req)
+            today_branch_exists, integration_sess_verifier = True, make_sqlite_session_verifier(Path(str(session_db)), repo=repo)
+            unlock_guard.active_required = req
+            release_guard.callback(unlock_guard.unlock_if_unpromoted)
+            eligible, skipped = select_eligible_prs(gh.list_ready_prs(today_branch=today_branch), require_review_evidence=require_review_evidence, session_verifier=sess_verifier)
+            preflight = __import__("dataclasses").replace(preflight, today_branch_exists=True, integration_sess_verifier=integration_sess_verifier, eligible=tuple(eligible), skipped=tuple(skipped), rollover_info=rinfo)
 
         ejected: List[Dict[str, Any]] = []
         with tempfile.TemporaryDirectory(prefix="aimba-release-train-") as tmpdir, contextlib.ExitStack() as staging_guard:
