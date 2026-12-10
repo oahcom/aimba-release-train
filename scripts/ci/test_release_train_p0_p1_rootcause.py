@@ -9,6 +9,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from contextlib import redirect_stdout
@@ -261,7 +262,11 @@ class P12StatusSignalAndStalePidTests(unittest.TestCase):
             self.assertEqual(raw_on_disk["state"], "running")
 
             # Entering train_status_scope reconciles stale running status on disk preserving metadata
-            with rts.train_status_scope(lock, status_file=str(status_path)):
+            # Entering train_status_scope alone (before flock) does NOT mutate disk;
+            # calling reconcile_stale() (after flock) reconciles stale status preserving metadata.
+            with rts.train_status_scope(lock, status_file=str(status_path)) as scope:
+                self.assertEqual(json.loads(status_path.read_text(encoding="utf-8"))["state"], "running")
+                scope.reconcile_stale()
                 reconciled_disk = json.loads(status_path.read_text(encoding="utf-8"))
                 self.assertEqual(reconciled_disk["state"], "aborted")
                 self.assertEqual(reconciled_disk["phase"], "stale_pid")
@@ -275,6 +280,79 @@ class P12StatusSignalAndStalePidTests(unittest.TestCase):
             # EPERM from os.kill is treated as alive
             with mock.patch("os.kill", side_effect=OSError(errno.EPERM, "Operation not permitted")):
                 self.assertTrue(rts._is_pid_alive(12345))
+
+    def test_stale_reconcile_race_cannot_overwrite_new_active_owner(self) -> None:
+        """Deterministic barrier test: stale reader racing with a new live owner must not clobber running."""
+        with tempfile.TemporaryDirectory() as td:
+            status_path = Path(td) / "status.json"
+            dead_proc = subprocess.Popen([sys.executable, "-c", "pass"])
+            dead_pid = dead_proc.pid
+            dead_proc.wait(timeout=5)
+            rts.write_train_status(
+                status_path, state="running", phase="started",
+                today_branch="release/2026-12-10", next_branch="release/2026-12-11",
+                pid=dead_pid,
+            )
+
+            read_done = threading.Event()
+            owner_written = threading.Event()
+            orig_lock = rts._status_io_lock
+            first_reconcile_paused = {"done": False}
+
+            @rts.contextlib.contextmanager
+            def _paused_lock(p: Path):
+                if threading.current_thread().name == "stale-reconciler" and not first_reconcile_paused["done"]:
+                    first_reconcile_paused["done"] = True
+                    read_done.set()
+                    self.assertTrue(owner_written.wait(timeout=5.0))
+                with orig_lock(p):
+                    yield
+
+            results: dict[str, object] = {}
+
+            def _reconciler() -> None:
+                results["rec"] = rts.read_train_status(status_path, check_pid=True, reconcile_stale=True)
+
+            with mock.patch.object(rts, "_status_io_lock", side_effect=_paused_lock):
+                t = threading.Thread(target=_reconciler, name="stale-reconciler")
+                t.start()
+                self.assertTrue(read_done.wait(timeout=5.0))
+                rts.write_train_status(
+                    status_path, state="running", phase="integrating",
+                    today_branch="release/2026-12-10", next_branch="release/2026-12-11",
+                    pid=os.getpid(),
+                )
+                owner_written.set()
+                t.join(timeout=5.0)
+
+            final_disk = json.loads(status_path.read_text(encoding="utf-8"))
+            self.assertEqual(final_disk["state"], "running")
+            self.assertEqual(final_disk["pid"], os.getpid())
+            self.assertEqual(results["rec"]["state"], "running")
+            self.assertEqual(results["rec"]["pid"], os.getpid())
+
+    def test_signal_handler_failed_write_allows_exit_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            lock = str(Path(td) / "train.lock")
+            status_path = Path(td) / "status.json"
+            calls = {"n": 0}
+            orig_write = rts.write_train_status
+
+            def _flaky_write(*args, **kwargs):
+                calls["n"] += 1
+                if calls["n"] == 2:
+                    return False  # fail inside _handle_signal
+                return orig_write(*args, **kwargs)
+
+            with mock.patch.object(rts, "write_train_status", side_effect=_flaky_write):
+                with self.assertRaises(rts.TrainSignalAbort):
+                    with rts.train_status_scope(lock, status_file=str(status_path)) as scope:
+                        scope.mark_running("release/2026-12-10", "release/2026-12-11")
+                        scope._handle_signal(signal.SIGTERM, None)
+
+            final_disk = json.loads(status_path.read_text(encoding="utf-8"))
+            self.assertEqual(final_disk["state"], "aborted")
+            self.assertEqual(calls["n"], 3)
 
 
 class _RealGitGH:

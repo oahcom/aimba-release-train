@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
 import errno
+import fcntl
 import json
 import os
 import re
@@ -216,12 +218,22 @@ def write_train_status(
         "pid": int(pid if pid is not None else os.getpid()),
     }
 
-    tmp = None
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(
-            prefix=".release-status-", dir=str(path.parent)
-        )
+        with _status_io_lock(path):
+            _atomic_write_json_unlocked(path, payload)
+        return True
+    except Exception:
+        return False
+
+
+_STATUS_LOCK_LOCAL = threading.local()
+
+
+def _atomic_write_json_unlocked(path: Path, payload: Dict[str, Any]) -> None:
+    tmp = None
+    try:
+        fd, tmp = tempfile.mkstemp(prefix=".release-status-", dir=str(path.parent))
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
             json.dump(payload, fh, ensure_ascii=False, indent=2)
             fh.write("\n")
@@ -229,14 +241,34 @@ def write_train_status(
             os.fsync(fh.fileno())
         os.chmod(tmp, 0o644)
         os.replace(tmp, path)
-        return True
     except Exception:
         if tmp:
             try:
                 os.unlink(tmp)
             except OSError:
                 pass
-        return False
+        raise
+
+
+@contextlib.contextmanager
+def _status_io_lock(status_path: Path):
+    """Serialize status.json replace and stale-PID reconciliation via a companion flock."""
+    depth = getattr(_STATUS_LOCK_LOCAL, "depth", 0)
+    if depth > 0:
+        yield
+        return
+    lock_path = status_path.parent / f".{status_path.name}.lock"
+    lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        _STATUS_LOCK_LOCAL.depth = 1
+        yield
+    finally:
+        _STATUS_LOCK_LOCAL.depth = 0
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
 
 
 def read_train_status(
@@ -255,24 +287,35 @@ def read_train_status(
         reconciled = _reconcile_stale_running_payload(data)
         if reconciled is not None:
             if reconcile_stale:
-                raw_pid = data.get("pid")
+                path = Path(status_path)
                 try:
-                    saved_pid: Optional[int] = int(raw_pid) if raw_pid is not None and not isinstance(raw_pid, bool) else None
-                except (TypeError, ValueError, OverflowError):
-                    saved_pid = None
-                write_train_status(
-                    status_path,
-                    state="aborted",
-                    phase="stale_pid",
-                    today_branch=str(data.get("today_branch") or ""),
-                    next_branch=str(data.get("next_branch") or ""),
-                    target_sha=str(data.get("target_sha") or ""),
-                    accepted_prs=data.get("accepted_prs") or (),
-                    ejected_prs=data.get("ejected_prs") or (),
-                    error=reconciled["error"],
-                    started_at=str(data.get("started_at") or ""),
-                    pid=saved_pid,
-                )
+                    with _status_io_lock(path):
+                        live = json.loads(path.read_text(encoding="utf-8"))
+                        if not isinstance(live, dict):
+                            return None
+                        live_rec = _reconcile_stale_running_payload(live)
+                        if live_rec is None:
+                            return live
+                        raw_pid = live.get("pid")
+                        saved_pid = int(raw_pid) if raw_pid is not None and not isinstance(raw_pid, bool) else None
+                        payload = {
+                            "schema_version": 1,
+                            "state": "aborted",
+                            "phase": "stale_pid",
+                            "today_branch": str(live.get("today_branch") or ""),
+                            "next_branch": str(live.get("next_branch") or ""),
+                            "target_sha": str(live.get("target_sha") or ""),
+                            "accepted_prs": _int_list(live.get("accepted_prs") or ()),
+                            "ejected_prs": live.get("ejected_prs") or [],
+                            "error": live_rec["error"],
+                            "started_at": str(live.get("started_at") or ""),
+                            "updated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+                            "pid": int(saved_pid if saved_pid is not None else os.getpid()),
+                        }
+                        _atomic_write_json_unlocked(path, payload)
+                        return live_rec
+                except Exception:
+                    return reconciled
             return reconciled
     return data
 
@@ -321,7 +364,7 @@ class _TrainStatusScope:
         err_msg = f"{verb} by signal {sig_name} ({signum})"
         if not self.dry_run and self.running:
             try:
-                write_train_status(
+                self._signal_persisted = bool(write_train_status(
                     self.path,
                     state=state,
                     phase=state,
@@ -329,14 +372,19 @@ class _TrainStatusScope:
                     next_branch=self.next,
                     error=err_msg,
                     started_at=self.started,
-                )
-                self._signal_persisted = True
+                ))
             except Exception:
-                pass
+                self._signal_persisted = False
             self.final = {"state": state, "phase": state, "error": err_msg}
             self.finished = True
         self._restore_signal_handlers()
         raise TrainSignalAbort(signum, state=state, message=err_msg)
+
+    def reconcile_stale(self) -> Optional[Dict[str, Any]]:
+        """Reconcile a dead-PID running status on disk (call after acquiring the train flock)."""
+        if self.dry_run:
+            return None
+        return read_train_status(self.path, check_pid=True, reconcile_stale=True)
 
     def mark_running(
         self,
@@ -385,8 +433,6 @@ class _TrainStatusScope:
         self.finished = True
 
     def __enter__(self) -> "_TrainStatusScope":
-        if not self.dry_run:
-            read_train_status(self.path, check_pid=True, reconcile_stale=True)
         if threading.current_thread() is threading.main_thread():
             for sig in (signal.SIGTERM, signal.SIGINT):
                 try:

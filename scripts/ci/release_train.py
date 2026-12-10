@@ -187,6 +187,7 @@ def run_release_train(
             lf.fileno(), lock_file=lock_file, timeout_seconds=30.0
         )
         _write_lock_metadata(lf.fileno())
+        _train_status.reconcile_stale()
 
         config = TrainRunConfig(
             repo=repo, dry_run=dry_run, lock_path=lock_path, timeout_per_pr=timeout_per_pr,
