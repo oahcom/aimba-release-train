@@ -476,15 +476,12 @@ class P13PromotionSplitRemoteAndDedupTests(unittest.TestCase):
             git_utils._require_hex40("not-a-sha", "test")
 
     def test_unknown_oserror_pid_alive_is_conservative_and_float_cap_rejected(self) -> None:
-        import errno as _errno
-        from unittest import mock as _mock
-
-        with _mock.patch.object(rt_status.os, "kill", side_effect=OSError(_errno.EINVAL, "einval")):
-            self.assertTrue(rt_status._is_pid_alive(12345))
-        with _mock.patch.object(rt_status.os, "kill", side_effect=OSError(_errno.ESRCH, "esrch")):
-            self.assertFalse(rt_status._is_pid_alive(12345))
+        with mock.patch.object(rts.os, "kill", side_effect=OSError(errno.EINVAL, "einval")):
+            self.assertTrue(rts._is_pid_alive(12345))
+        with mock.patch.object(rts.os, "kill", side_effect=OSError(errno.ESRCH, "esrch")):
+            self.assertFalse(rts._is_pid_alive(12345))
         with self.assertRaises(ValueError):
-            rt_ff.resolve_atomic_bundle_max_commits(1.5)  # type: ignore[arg-type]
+            resolve_atomic_bundle_max_commits(1.5)  # type: ignore[arg-type]
 
 
 if __name__ == "__main__":
