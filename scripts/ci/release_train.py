@@ -242,6 +242,7 @@ def run_release_train(
                 require_review_evidence
                 and (os.environ.get("AIMBA_DEFER_PHASE0_CI") or "").strip().lower() in ("1", "true", "yes")
             )
+            history_prescan: Dict[str, Any] = {}
             if today_branch_exists:
                 integration_base_sha, integrated_prs = audit_and_replay_integration_branch(
                     gh, repo, tmpdir, main_sha, today_branch, staging_branch, active_required,
@@ -272,6 +273,7 @@ def run_release_train(
                     integrated_commit_shas_out=integrated_commit_shas,
                     isolate_unverified=isolate_unverified,
                     defer_ci_to_promotion=defer_ci_to_promotion,
+                    prescan_out=history_prescan,
                 )
             partial_batch = bool(batch_state.get("partial_batch"))
             last_good_sha = integration_base_sha
@@ -373,6 +375,8 @@ def run_release_train(
             "ejected_prs": ejected,
             "skipped_prs": [{"number": n, "reason": r} for n, r in skipped],
         }
+        if history_prescan:
+            result["history_prescan"] = history_prescan
         _train_status.mark_finished(
             state=run_state,
             phase="blocked" if is_blocked else "completed",
@@ -489,10 +493,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             release_date=args.release_date, max_commits=resolve_max_commits(args.max_commits),
         )
     except IntegrationAuditBlockedError as exc:
-        print(json.dumps({
+        blocked_payload: Dict[str, Any] = {
             "mode": "execute", "repo": args.repo, "status": "blocked", "blocked": True,
             "promoted": False, "blocking_reason": str(exc), "unverified_commits": exc.unverified_commits,
-        }, ensure_ascii=False, indent=2))
+        }
+        if getattr(exc, "prescan_report", None):
+            blocked_payload["history_prescan"] = exc.prescan_report
+        print(json.dumps(blocked_payload, ensure_ascii=False, indent=2))
         return 1
     except AtomicBundleBlockedError as exc:
         print(json.dumps({

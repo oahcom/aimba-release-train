@@ -25,6 +25,7 @@ from release_train_integration import (
     _zero_diff_bridge_release_parent,
     extract_pr_numbers_from_commits,
 )
+from release_train_prescan import build_prescan_blocked_error, finalize_integration_prescan
 
 REQUIRED_CHECKS: Tuple[str, ...] = (
     "BMCP conformance suite (hard gate)",
@@ -373,7 +374,7 @@ def audit_and_replay_integration_branch(
     verify_review_evidence_fn: Callable[..., Tuple[bool, str]] = verify_review_evidence,
     max_commits: int = 0,
     batch_state: Optional[Dict[str, Any]] = None,
-    integrated_commit_shas_out: Optional[Dict[int, str]] = None,
+    integrated_commit_shas_out: Optional[Dict[int, str]] = None, prescan_out: Optional[Dict[str, Any]] = None,
     isolate_unverified: bool = False,
     defer_ci_to_promotion: bool = False,
 ) -> Tuple[str, List[CandidatePR]]:
@@ -550,20 +551,18 @@ def audit_and_replay_integration_branch(
         },
     )
     emit_diagnostics_fn(gh, verified_integrated, today_branch)
+    prescan_report = finalize_integration_prescan(integrated_commits, verified_integrated, unverified_integrated, integration_branch=today_branch, total_pending=total_pending, partial_batch=partial_batch, prescan_out=prescan_out, fail_closed=bool(unverified_integrated and (not isolate_unverified or not verified_integrated)))
     isolated_unverified: List[Dict[str, Any]] = []
     if unverified_integrated:
-        if not isolate_unverified or not verified_integrated:
-            raise IntegrationAuditBlockedError(unverified_integrated)
         from release_train_common import isolate_unverified_with_atomic_bundles
         verified_integrated, isolated_unverified = isolate_unverified_with_atomic_bundles(
             verified_integrated, unverified_integrated, get_pr_meta=get_pr_meta, ejected=ejected,
         )
         if not verified_integrated:
-            raise IntegrationAuditBlockedError(unverified_integrated)
+            raise build_prescan_blocked_error(prescan_report, unverified_integrated)
         partial_batch = True
         if batch_state is not None:
             batch_state["partial_batch"] = True
-
     skipped_bridge = len(verified_integrated) < len(integrated_commits)
     staging_integration_ref = None if (skipped_bridge or bool(isolated_unverified)) else (cut_sha if partial_batch else integration_ref)
     integration_base_sha, replayed_integrated, replay_ejections = initialize_staging_branch_fn(
