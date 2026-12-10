@@ -37,6 +37,7 @@ class BranchSelection:
     today_branch_exists: bool
     selection_status: str  # "today_branch" | "explicit_date" | "carryover_selected" | "branch_missing"
     carryover_from: Optional[str] = None
+    cleared_historical_branches: Tuple[str, ...] = ()
 
 
 def resolve_target_release_branch(
@@ -67,6 +68,7 @@ def resolve_target_release_branch(
             today_branch_exists=True, selection_status="today_branch",
         )
     pending: List[Tuple[date, str, int]] = []
+    cleared_historical: List[str] = []
     for offset in range(CARRYOVER_LOOKBACK_DAYS, 0, -1):
         b_date = natural_today_date - timedelta(days=offset)
         b_name = f"release/{b_date.isoformat()}"
@@ -78,6 +80,8 @@ def resolve_target_release_branch(
             raise RuntimeError(f"Fail-Closed: compare_branches('main', {b_name!r}) returned invalid ahead_by={ahead_by!r}")
         if ahead_by > 0:
             pending.append((b_date, b_name, ahead_by))
+        else:
+            cleared_historical.append(b_name)
     if len(pending) >= 2:
         # Filter out older branches already 100% subsumed (ancestor) by a newer pending branch
         # (e.g., locked release/2026-12-09 zero-diff bridged into release/2026-12-10).
@@ -111,7 +115,78 @@ def resolve_target_release_branch(
     return BranchSelection(
         target_date=current_cst_date, today_branch=natural_today, next_branch=natural_next,
         today_branch_exists=False, selection_status="branch_missing",
+        cleared_historical_branches=tuple(cleared_historical),
     )
+
+
+def detect_open_prs_requiring_retarget(
+    gh: Any,
+    old_branches: Sequence[str],
+    target_branch: str,
+) -> List[Dict[str, Any]]:
+    """Detect open PRs still targeting sealed/historical release branches and warn to retarget."""
+    list_fn = getattr(gh, "list_open_prs_by_base", None)
+    if not callable(list_fn):
+        return []
+    items: List[Dict[str, Any]] = []
+    seen: set[Tuple[str, int]] = set()
+    for old_branch in old_branches:
+        if not old_branch or old_branch == target_branch:
+            continue
+        try:
+            raw = list_fn(old_branch)
+        except Exception as exc:
+            print(
+                f"[release-train] WARNING: failed to list open PRs targeting {old_branch}: {exc}",
+                file=sys.stderr,
+            )
+            continue
+        if not isinstance(raw, list):
+            continue
+        for entry in raw:
+            num_val = entry.get("number") if isinstance(entry, dict) else entry
+            if isinstance(num_val, bool) or not isinstance(num_val, int):
+                continue
+            key = (old_branch, num_val)
+            if key in seen:
+                continue
+            seen.add(key)
+            items.append({"number": num_val, "old_base": old_branch, "target_base": target_branch})
+    items.sort(key=lambda it: (it["old_base"], it["number"]))
+    if items:
+        pr_list = ", ".join(f"#{it['number']} ({it['old_base']})" for it in items)
+        print(
+            f"[release-train] rollover_retarget_required: open PRs still target sealed branch(es): "
+            f"{pr_list} -> retarget to {target_branch}",
+            file=sys.stderr,
+        )
+    return items
+
+
+def perform_post_clear_rollover(
+    gh: Any,
+    *,
+    sealed_branches: Sequence[str],
+    target_branch: str,
+    target_sha: str,
+    required_checks: Sequence[str],
+) -> Dict[str, Any]:
+    """Seal cleared historical branch(es), switch to target_branch, and detect open PRs to retarget."""
+    sealed: List[str] = []
+    for old_br in sealed_branches:
+        if not old_br or old_br == target_branch:
+            continue
+        gh.reconcile_integration_release_protection(old_br, required_checks, locked=True)
+        sealed.append(old_br)
+    gh.ensure_branch(target_branch, target_sha)
+    gh.reconcile_integration_release_protection(target_branch, required_checks, locked=False)
+    retarget_prs = detect_open_prs_requiring_retarget(gh, sealed, target_branch)
+    return {
+        "rolled_over": True,
+        "sealed_branches": sealed,
+        "active_branch": target_branch,
+        "retarget_required_prs": retarget_prs,
+    }
 
 
 def assert_not_future_release_branch(today_branch: str, now: Optional[datetime] = None) -> date:

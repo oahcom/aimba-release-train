@@ -21,7 +21,7 @@ from release_train_integration import (
     should_keep_release_branch_locked,
     sync_release_branch_to_main,
 )
-from release_train_phase2 import run_phase2_promotion
+from release_train_phase2 import detect_open_prs_requiring_retarget, run_phase2_promotion
 from release_train_selection import CST, format_release_notes, may_unlock_release_date
 
 MAX_LOCK_HOLD_SECONDS = 5400
@@ -300,6 +300,10 @@ def _maybe_create_today_branch(
         return False
     try:
         gh.reconcile_integration_release_protection(today_branch, required_checks, locked=False)
+        for item in detect_open_prs_requiring_retarget(gh, historical_branches, today_branch):
+            warnings.append(
+                f"retarget open PR #{item['number']} from {item['old_base']} to {item['target_base']}"
+            )
         return True
     except Exception as prot_exc:
         # Fail-Closed compensation: prefer locking the new branch; if locking cannot be

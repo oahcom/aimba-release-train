@@ -23,6 +23,7 @@ class PreflightContext:
     sess_verifier: Optional[Callable[..., Tuple[bool, str]]]
     integration_sess_verifier: Optional[Callable[..., Tuple[bool, str]]]
     eligible: Tuple[Any, ...]; skipped: Tuple[Tuple[int, str], ...]
+    rollover_info: Optional[Dict[str, Any]] = None
 
 
 @dataclass(frozen=True)
@@ -47,6 +48,7 @@ class ApprovalStageResult:
 @dataclass(frozen=True)
 class PromotionStageResult:
     promoted: bool; release_tag: Optional[str]
+    rollover_info: Optional[Dict[str, Any]] = None
 
 
 class BranchUnlockGuard:
@@ -125,17 +127,30 @@ def stage_preflight_and_branch(
     tb, nb = sel.today_branch, sel.next_branch
     train_status.mark_running(today_branch=tb, next_branch=nb)
     ug = BranchUnlockGuard(gh, cfg.lock_path, tb, td, cfg.dry_run, rt)
-    isv = sv
-    if sel.today_branch_exists:
+    isv, tb_exists, rollover_info = sv, sel.today_branch_exists, None
+    if (
+        not cfg.dry_run
+        and release_date is None
+        and sel.selection_status == "branch_missing"
+        and sel.cleared_historical_branches
+    ):
+        req = rt.load_required_checks()
+        main_sha = gh.get_branch_sha("main")
+        rollover_info = rt.perform_post_clear_rollover(
+            gh, sealed_branches=sel.cleared_historical_branches,
+            target_branch=tb, target_sha=main_sha, required_checks=req,
+        )
+        tb_exists = True
+    if tb_exists:
         if not _has_db(cfg.session_db):
             raise RuntimeError("Auditing pre-integrated release commits requires --session-db; the strict 2/2 evidence gate cannot be bypassed")
         isv = rt.make_sqlite_session_verifier(Path(str(cfg.session_db)), repo=cfg.repo)
         if not cfg.dry_run:
             ug.active_required = rt.load_required_checks()
             release_guard.callback(ug.unlock_if_unpromoted)
-    prs = gh.list_ready_prs(today_branch=tb if sel.today_branch_exists else None)
+    prs = gh.list_ready_prs(today_branch=tb if tb_exists else None)
     elig, skip = rt.select_eligible_prs(prs, require_review_evidence=cfg.require_review_evidence, session_verifier=sv)
-    return PreflightContext(cfg, gh, sel, td, tnow, tb, nb, rt.daily_release_tag(tnow), sel.today_branch_exists, sv, isv, tuple(elig), tuple(skip)), ug
+    return PreflightContext(cfg, gh, sel, td, tnow, tb, nb, rt.daily_release_tag(tnow), tb_exists, sv, isv, tuple(elig), tuple(skip), rollover_info=rollover_info), ug
 
 
 def build_dry_run_result(pf: PreflightContext, *, rt: Any) -> Dict[str, Any]:
@@ -179,19 +194,28 @@ def stage_promotion_and_rotation(
     pf: PreflightContext, au: IntegrationAuditContext, ap: ApprovalStageResult, *,
     on_promotion_started: Callable[[], None], ejected: List[Dict[str, Any]], rt: Any,
 ) -> PromotionStageResult:
+    promoted, tag = False, None
     if ap.already_promoted:
-        return PromotionStageResult(True, ap.release_tag)
-    dec = ap.approval_decision
-    if pf.config.require_review_evidence or dec is None or not dec.approved or ap.last_good_sha == au.main_sha:
-        return PromotionStageResult(False, None)
-    tag = rt.execute_phase2_promotion_with_toctou(
-        pf.gh, pf.config.repo, au.tmpdir, pf.config.lock_path, tag_base=pf.tag_base,
-        today_branch=pf.today_branch, next_branch=pf.next_branch, main_sha=au.main_sha,
-        last_good_sha=ap.last_good_sha, accepted=list(ap.accepted), ejected=ejected,
-        skipped=list(pf.skipped), approval_decision=dec, active_required=au.active_required,
-        on_promotion_started=on_promotion_started, partial_batch=au.partial_batch,
-        format_release_notes_fn=rt.format_release_notes, run_phase2_promotion_fn=rt.run_phase2_promotion,
-        retarget_open_prs_fn=rt.retarget_open_prs, write_tx_checkpoint_fn=rt._write_tx_checkpoint,
-        clear_tx_checkpoint_fn=rt._clear_tx_checkpoint,
-    )
-    return PromotionStageResult(True, tag)
+        promoted, tag = True, ap.release_tag
+    else:
+        dec = ap.approval_decision
+        if pf.config.require_review_evidence or dec is None or not dec.approved or ap.last_good_sha == au.main_sha:
+            return PromotionStageResult(False, None)
+        tag = rt.execute_phase2_promotion_with_toctou(
+            pf.gh, pf.config.repo, au.tmpdir, pf.config.lock_path, tag_base=pf.tag_base,
+            today_branch=pf.today_branch, next_branch=pf.next_branch, main_sha=au.main_sha,
+            last_good_sha=ap.last_good_sha, accepted=list(ap.accepted), ejected=ejected,
+            skipped=list(pf.skipped), approval_decision=dec, active_required=au.active_required,
+            on_promotion_started=on_promotion_started, partial_batch=au.partial_batch,
+            format_release_notes_fn=rt.format_release_notes, run_phase2_promotion_fn=rt.run_phase2_promotion,
+            retarget_open_prs_fn=rt.retarget_open_prs, write_tx_checkpoint_fn=rt._write_tx_checkpoint,
+            clear_tx_checkpoint_fn=rt._clear_tx_checkpoint,
+        )
+        promoted = True
+    rollover = pf.rollover_info
+    if promoted and pf.branch_sel.selection_status == "carryover_selected" and not au.partial_batch and pf.next_branch != pf.today_branch:
+        rollover = rt.perform_post_clear_rollover(
+            pf.gh, sealed_branches=(pf.today_branch,),
+            target_branch=pf.next_branch, target_sha=ap.last_good_sha, required_checks=au.active_required,
+        )
+    return PromotionStageResult(True, tag, rollover_info=rollover)

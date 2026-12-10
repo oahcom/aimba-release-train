@@ -15,8 +15,17 @@ from scripts.ci import release_train as rt
 from scripts.ci.release_train_integration import _zero_diff_bridge_release_parent
 from scripts.ci.release_train_phase2 import (
     CARRYOVER_LOOKBACK_DAYS,
+    detect_open_prs_requiring_retarget,
+    perform_post_clear_rollover,
     resolve_target_release_branch,
     run_phase2_promotion,
+)
+from scripts.ci.release_train_stages import (
+    ApprovalStageResult,
+    IntegrationAuditContext,
+    PreflightContext,
+    TrainRunConfig,
+    stage_promotion_and_rotation,
 )
 from scripts.ci.release_train_selection import CST
 
@@ -205,3 +214,133 @@ class TestBaselineDigestAndCarryoverContract(unittest.TestCase):
             self.assertEqual(tag, "v2026.12.09")
             self.assertEqual(_git(bare, "rev-parse", "refs/heads/main"), carry_sha)
             self.assertEqual(protection_calls[-1], ("release/2026-12-09", True))
+
+    def test_post_clear_rollover_seals_old_branch_switches_to_today_and_flags_open_prs(self) -> None:
+        gh = mock.Mock()
+        gh.list_open_prs_by_base.return_value = [{"number": 412}, {"number": 415}]
+        protection_calls: list[tuple[str, bool]] = []
+        gh.reconcile_integration_release_protection.side_effect = (
+            lambda br, _req, *, locked=False: protection_calls.append((br, locked))
+        )
+        sha = "c" * 40
+        with mock.patch("sys.stderr", new_callable=lambda: __import__("io").StringIO()) as err:
+            info = perform_post_clear_rollover(
+                gh,
+                sealed_branches=("release/2026-12-09",),
+                target_branch="release/2026-12-10",
+                target_sha=sha,
+                required_checks=("rt-gates",),
+            )
+        self.assertTrue(info["rolled_over"])
+        self.assertEqual(info["sealed_branches"], ["release/2026-12-09"])
+        self.assertEqual(info["active_branch"], "release/2026-12-10")
+        self.assertEqual(
+            info["retarget_required_prs"],
+            [
+                {"number": 412, "old_base": "release/2026-12-09", "target_base": "release/2026-12-10"},
+                {"number": 415, "old_base": "release/2026-12-09", "target_base": "release/2026-12-10"},
+            ],
+        )
+        gh.ensure_branch.assert_called_once_with("release/2026-12-10", sha)
+        self.assertEqual(
+            protection_calls,
+            [("release/2026-12-09", True), ("release/2026-12-10", False)],
+        )
+        self.assertIn("rollover_retarget_required", err.getvalue())
+        self.assertIn("#412 (release/2026-12-09)", err.getvalue())
+        self.assertIn("retarget to release/2026-12-10", err.getvalue())
+
+    def test_stage_promotion_and_rotation_rollover_only_when_carryover_fully_cleared(self) -> None:
+        now = datetime(2026, 12, 10, 8, 0, tzinfo=CST)
+        gh_sel = mock.Mock()
+        gh_sel.branch_exists.side_effect = lambda br: br == "release/2026-12-09"
+        gh_sel.compare_branches.return_value = {"ahead_by": 4}
+        sel = resolve_target_release_branch(gh_sel, now=now)
+        self.assertEqual(sel.selection_status, "carryover_selected")
+
+        gh = mock.Mock()
+        gh.list_open_prs_by_base.return_value = [{"number": 501}]
+        cfg = TrainRunConfig(
+            repo="oahcom/test", dry_run=False, lock_path=Path("/tmp/t.lock"),
+            timeout_per_pr=60, batch_size=4, require_review_evidence=True,
+            chatgpt_eval_cmd=None, approval_issue=None, session_db=None, effective_max_commits=0,
+        )
+        pf = PreflightContext(
+            cfg, gh, sel, sel.target_date, now, "release/2026-12-09", "release/2026-12-10",
+            "v2026.12.09", True, None, None, (), (),
+        )
+        ap = ApprovalStageResult("b" * 40, (101,), None, (), (), "A", True, "v2026.12.09")
+
+        # partial_batch=True -> carryover NOT yet cleared -> MUST NOT create release/2026-12-10
+        au_partial = IntegrationAuditContext("/tmp/w", "a" * 40, "a" * 40, "release-staging/2026-12-09", ("rt-gates",), (), True, {})
+        res_partial = stage_promotion_and_rotation(pf, au_partial, ap, on_promotion_started=lambda: None, ejected=[], rt=rt)
+        self.assertIsNone(res_partial.rollover_info)
+        gh.ensure_branch.assert_not_called()
+
+        # partial_batch=False -> carryover cleared -> MUST seal old, create & unlock release/2026-12-10, report #501
+        au_full = IntegrationAuditContext("/tmp/w", "a" * 40, "a" * 40, "release-staging/2026-12-09", ("rt-gates",), (), False, {})
+        res_full = stage_promotion_and_rotation(pf, au_full, ap, on_promotion_started=lambda: None, ejected=[], rt=rt)
+        self.assertIsNotNone(res_full.rollover_info)
+        self.assertEqual(res_full.rollover_info["active_branch"], "release/2026-12-10")
+        self.assertEqual(res_full.rollover_info["retarget_required_prs"][0]["number"], 501)
+        gh.ensure_branch.assert_called_once_with("release/2026-12-10", "b" * 40)
+
+    def test_carryover_unpromoted_never_exits_zero_as_no_changes(self) -> None:
+        now = datetime(2026, 12, 10, 8, 0, tzinfo=CST)
+        gh_sel = mock.Mock()
+        gh_sel.branch_exists.side_effect = lambda br: br == "release/2026-12-09"
+        gh_sel.compare_branches.return_value = {"ahead_by": 2}
+        sel = resolve_target_release_branch(gh_sel, now=now)
+        self.assertEqual(sel.cleared_historical_branches, ())
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            db = root / "so-mcp.sqlite3"
+            db.touch()
+            pf = PreflightContext(
+                TrainRunConfig("oahcom/test", False, root / "train.lock", 60, 4, False, None, None, str(db), 0),
+                mock.Mock(), sel, sel.target_date, now, "release/2026-12-09", "release/2026-12-10",
+                "v2026.12.09", False, None, None, (), (),
+            )
+            ug = mock.Mock(promoted=False)
+            with (
+                mock.patch.object(rt, "stage_preflight_and_branch", return_value=(pf, ug)),
+                mock.patch.object(rt, "run_startup_drift_gate", return_value=None),
+                mock.patch.object(rt, "_load_tx_checkpoint", return_value=None),
+                mock.patch.object(rt, "prepare_staging_workspace", return_value=("a" * 40, ("rt-gates",), "release-staging/2026-12-09", mock.Mock())),
+                mock.patch.object(rt, "run_staging_integration_batches", return_value=("a" * 40, [])),
+                mock.patch.object(rt, "run_owner_approval_gate", return_value=("a" * 40, [], None, [], [], "A")),
+                mock.patch.object(rt, "stage_promotion_and_rotation", return_value=mock.Mock(promoted=False, release_tag=None, rollover_info=None)),
+                mock.patch.object(rt, "check_github_rate_limit_budget", return_value=None),
+            ):
+                res = rt.run_release_train("oahcom/test", lock_file=str(root / "train.lock"), require_review_evidence=False, session_db=str(db))
+                self.assertTrue(res["blocked"])
+                self.assertEqual(res["status"], "blocked")
+                self.assertEqual(res["approval_status"], "carryover_pending")
+                self.assertEqual(res["branch_selection_status"], "carryover_selected")
+
+            # CLI main() exits non-zero when carryover_selected is not promoted
+            with (
+                mock.patch.object(rt, "check_github_rate_limit_budget", return_value=None),
+                mock.patch.object(rt, "run_release_train", return_value=res),
+            ):
+                rc = rt.main(["--repo", "oahcom/test", "--allow-missing-review-evidence", "--session-db", str(db)])
+            self.assertEqual(rc, 1)
+
+    def test_watchdog_rollover_emits_retarget_warning_for_open_prs_on_cleared_branch(self) -> None:
+        now = datetime(2026, 12, 10, 0, 5, tzinfo=CST)
+        fake = mock.Mock()
+        fake.tag_exists.return_value = False
+        fake.branch_exists.return_value = False
+        fake.list_release_branches.return_value = ["release/2026-12-09"]
+        fake.get_branch_sha.return_value = "d" * 40
+        fake.compare_branches.return_value = {"status": "identical", "ahead_by": 0, "behind_by": 0}
+        fake.list_open_prs_by_base.return_value = [{"number": 777}]
+        with (
+            mock.patch.object(rt, "GitHubCLI", return_value=fake),
+            mock.patch.object(rt, "load_required_checks", return_value=("rt-gates",)),
+        ):
+            res = rt.ensure_branch_locks("oahcom/AiMemoryBrainArchitecture", now=now, lock_file=None)
+        self.assertEqual(res["status"], "reconciled")
+        self.assertIn("retarget open PR #777 from release/2026-12-09 to release/2026-12-10", res["warnings"])
+        self.assertEqual(detect_open_prs_requiring_retarget(fake, ["release/2026-12-10"], "release/2026-12-10"), [])

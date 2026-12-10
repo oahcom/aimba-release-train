@@ -98,7 +98,7 @@ from release_train_owner_gate import (
     delete_staging_with_lease, push_staging_with_lease,
     run_owner_approval_gate, run_staging_integration_batches,
 )
-from release_train_phase2 import BranchSelection, resolve_target_release_branch, run_phase2_promotion
+from release_train_phase2 import BranchSelection, perform_post_clear_rollover, resolve_target_release_branch, run_phase2_promotion
 from release_train_promotion_entry import promote_approved_candidates, run_decoupled_promotion_with_owner_gate
 from chatgpt_eval_dispatch import _resolve_baseline_digest_path, _verify_baseline_digest
 from release_train_selection import (
@@ -334,6 +334,10 @@ def run_release_train(
             promoted=promoted, main_sha=main_sha, last_good_sha=last_good_sha,
             approval_decision=approval_decision, ejected=ejected,
         )
+        if branch_sel.selection_status == "carryover_selected" and not promoted and not is_blocked:
+            run_state, is_blocked = "blocked", True
+            blocking_reason = f"carryover backlog on {today_branch} was not promoted"
+        rollover_info = promotion.rollover_info if promoted else preflight.rollover_info
         result = {
             "mode": "execute",
             "status": run_state,
@@ -353,11 +357,16 @@ def run_release_train(
             "partial_batch": partial_batch,
             "impacted_module_owners": impacted_module_owners,
             "chief_owner": chief_owner,
-            "approval_status": approval_decision.reason if approval_decision else "no_changes",
+            "approval_status": (
+                approval_decision.reason
+                if approval_decision
+                else ("carryover_pending" if branch_sel.selection_status == "carryover_selected" and not promoted else "no_changes")
+            ),
             "approval_diagnostics": approval_diagnostics,
             "accepted_prs": accepted,
             "ejected_prs": ejected,
             "skipped_prs": [{"number": n, "reason": r} for n, r in skipped],
+            **({"rollover": rollover_info} if rollover_info else {}),
         }
         _train_status.mark_finished(
             state=run_state,
