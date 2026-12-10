@@ -236,8 +236,10 @@ def verify_owner_session_in_sqlite(
             if rows is None:
                 for b in (x for st, a, r in cs_rows if st == "succeeded" for x in (a, r)):
                     try: o = json.loads(b or "{}")
-                    except (json.JSONDecodeError, TypeError, UnicodeDecodeError): continue
-                    if isinstance(o, dict) and str(o.get("provider") or "").strip().lower() == "gemini": return False, f"owner session {session_id} gemini provider must be single-turn session.create with 0 session.send turns (found {total_sends})"
+                    except (json.JSONDecodeError, TypeError, UnicodeDecodeError):
+                        return False, f"owner session {session_id} has corrupt/non-dict session.create record"
+                    if not isinstance(o, dict): return False, f"owner session {session_id} has corrupt/non-dict session.create record"
+                    if str(o.get("provider") or "").strip().lower() == "gemini": return False, f"owner session {session_id} gemini provider must be single-turn session.create with 0 session.send turns (found {total_sends})"
                 if total_sends != 1:
                     return False, f"owner session {session_id} must have exactly 1 cold-start session.send turn (found {total_sends})"
                 rows = con.execute(

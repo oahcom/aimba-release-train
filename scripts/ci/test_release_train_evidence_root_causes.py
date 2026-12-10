@@ -64,8 +64,9 @@ class TestTrackBRootCauses(unittest.TestCase):
     ok, err = rte.verify_owner_session_in_sqlite(db, S2, f40, expected_owner="B", expected_approval=parsed, comment_body=rep)
     F(ok); I(exp, err)
   gp, pr_j, cp = {PV: GM}, _pr(pr), _cap(s256(rep))
-  for ca, cr in ((jd({**gp, PM: pr}), cp), (pr_j, _cap(s256(rep), **gp)), (b"\xff\xfe{bad", jd(gp))): _vfy([(S2, SC, OK, ca, cr), (S2, SS, OK, pr_j, cp)], "gemini provider must be single-turn")
-  _vfy([(S2, SC, OK, b"\xff\xfe{bad", "{}")], "cold-start session.send")
+  for ca, cr in ((jd({**gp, PM: pr}), cp), (pr_j, _cap(s256(rep), **gp))): _vfy([(S2, SC, OK, ca, cr), (S2, SS, OK, pr_j, cp)], "gemini provider must be single-turn")
+  for ca, cr in ((b"\xff\xfe{bad", jd(gp)), (b"\xff\xfe{bad", "{bad"), ("{bad", "{}"), ("{}", "{bad"), ("[]", "{}")): _vfy([(S2, SC, OK, ca, cr), (S2, SS, OK, pr_j, cp)], "corrupt/non-dict session.create")
+  _vfy([(S2, SC, OK, b"\xff\xfe{bad", "{}")], "corrupt/non-dict session.create")
  def test_p04_snapshot(self):
   N, E, T = self.assertIsNone, self.assertEqual, self.assertTrue
   h, repo, r1k, r2k = "d" * 40, "o/r", "reviewer_1", "reviewer_2"
