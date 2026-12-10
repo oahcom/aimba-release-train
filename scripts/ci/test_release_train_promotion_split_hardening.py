@@ -518,9 +518,9 @@ class ReleaseTrainPromotionSplitHardeningTests(unittest.TestCase):
 
         def run_filter(raw_pids: Sequence[Any], promoted: Sequence[str] = (), count: int = 1) -> Any:
             candidates = [cand] * count
-            with mock.patch.object(ps, "_resolve_candidate_commit_shas", return_value=([c1] * len(raw_pids), None)), \\
-                 mock.patch.object(ps, "_patch_id", side_effect=list(raw_pids) * count):
-                return ps.filter_idempotent_candidates(candidates, str(self.work), promoted, base_sha=self.base)
+            with mock.patch.object(ps, "_resolve_candidate_commit_shas", return_value=([c1] * len(raw_pids), None)):
+                with mock.patch.object(ps, "_patch_id", side_effect=list(raw_pids) * count):
+                    return ps.filter_idempotent_candidates(candidates, str(self.work), promoted, base_sha=self.base)
 
         for raw_pids in ([None], ["1" * 40, None], []):
             remaining, skipped, invalid = run_filter(raw_pids, {"1" * 40})
