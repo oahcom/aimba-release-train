@@ -490,6 +490,31 @@ class P13PromotionSplitRemoteAndDedupTests(unittest.TestCase):
                 self.assertEqual(on_disk["state"], "running")
         with self.assertRaises(ValueError):
             resolve_atomic_bundle_max_commits(1.5)  # type: ignore[arg-type]
+        for bad_cap in (True, 1.5, 0, -1):
+            with self.assertRaises(ValueError):
+                enforce_atomic_max_commits_prefix(
+                    ["a" * 40], 10, repo_dir=".", fetch_commit_comments=lambda _s: [],
+                    atomic_bundle_max_commits=bad_cap,  # type: ignore[arg-type]
+                )
+            with self.assertRaises(ValueError):
+                enforce_atomic_max_commits_prefix(
+                    ["a" * 40], 0, repo_dir=".", fetch_commit_comments=lambda _s: [],
+                    atomic_bundle_max_commits=bad_cap,  # type: ignore[arg-type]
+                )
+        self.assertEqual(
+            enforce_atomic_max_commits_prefix(
+                ["a" * 40], 10, repo_dir=".", fetch_commit_comments=lambda _s: [],
+                atomic_bundle_max_commits=32,
+            ),
+            ["a" * 40],
+        )
+        self.assertEqual(
+            enforce_atomic_max_commits_prefix(
+                ["a" * 40], 0, repo_dir=".", fetch_commit_comments=lambda _s: [],
+                atomic_bundle_max_commits=32,
+            ),
+            ["a" * 40],
+        )
 
 
 if __name__ == "__main__":

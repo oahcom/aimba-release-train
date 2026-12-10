@@ -297,10 +297,10 @@ def enforce_atomic_max_commits_prefix(
     auto-expands to the minimal closed atomic prefix up to ``AIMBA_ATOMIC_BUNDLE_MAX_COMMITS``
     (default 64); raises structured ``AtomicBundleBlockedError`` if that bundle still exceeds the cap.
     """
+    hard_cap = resolve_atomic_bundle_max_commits(atomic_bundle_max_commits)
     shas = [str(s).strip().lower() for s in commit_shas]
     if effective_max <= 0 or len(shas) <= effective_max:
         return shas
-    hard_cap = resolve_atomic_bundle_max_commits(atomic_bundle_max_commits)
     index_by_sha = {sha: idx for idx, sha in enumerate(shas)}
     comments_cache: Dict[str, Sequence[Any]] = {}
 
