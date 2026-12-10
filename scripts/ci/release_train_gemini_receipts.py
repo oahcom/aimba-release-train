@@ -54,13 +54,31 @@ _PROMPT_APPROVAL_SHA_RE = re.compile(
     r"(?:^\s*release_sha\s*:\s*`?([0-9a-fA-F]{40})`?\b|Candidate\s+HEAD\s+SHA[^`\n]*`([0-9a-fA-F]{40})`)",
     re.IGNORECASE | re.MULTILINE,
 )
-_SAFE_FAILOVER_RUNTIME_RE = re.compile(
-    r"(?:\b(?:http\s*(?:error\s*)?(?:429|502|503)|50[23]\s*:?\s*(?:bad\s+gateway|service\s+unavailable)"
-    r"|connection\s+(?:refused|reset|aborted)|too\s+many\s+tasks|gemini_task_limit|resource_exhausted"
-    r"|failed\s+or\s+empty\s+reply|empty\s+reply)\b)",
+_MAX_HTTP_ERROR_BODY_BYTES = 4096
+_SAFE_502_ERROR_CODES = frozenset({
+    "EXTENSION_DISCONNECTED",
+    "SEND_BUTTON_NOT_READY",
+    "TAB_NOT_FOUND",
+    "GEMINI_CLIENTS_BUSY",
+    "GEMINI_TASK_LIMIT",
+    "GEMINI_ERROR_BANNER",
+})
+_SAFE_502_ERROR_CODE_RE = re.compile(
+    r"\b(?:EXTENSION_DISCONNECTED|SEND_BUTTON_NOT_READY|TAB_NOT_FOUND"
+    r"|GEMINI_CLIENTS_BUSY|GEMINI_TASK_LIMIT|GEMINI_ERROR_BANNER)\b",
     re.IGNORECASE,
 )
-_TIMEOUT_TEXT_RE = re.compile(r"\b(?:timed?\s*out|timeout|deadline\s+exceeded)\b", re.IGNORECASE)
+_SAFE_FAILOVER_RUNTIME_RE = re.compile(
+    r"(?:\b(?:http\s*(?:error\s*)?(?:429|503)|503\s*:?\s*service\s+unavailable"
+    r"|connection\s+(?:refused|reset|aborted)|too\s+many\s+tasks|resource_exhausted"
+    r"|extension_disconnected|send_button_not_ready|tab_not_found"
+    r"|gemini_clients_busy|gemini_task_limit|gemini_error_banner)\b)",
+    re.IGNORECASE,
+)
+_TIMEOUT_TEXT_RE = re.compile(
+    r"\b(?:timed?\s*out|timeout|deadline\s+exceeded|gemini_reply_timeout|bridge_action_timeout)\b",
+    re.IGNORECASE,
+)
 _CHAT_URL_ID_RE = re.compile(r"/app/([0-9a-f]+)", re.IGNORECASE)
 
 
@@ -281,14 +299,73 @@ def detect_transient_gemini_bridge_reply(
     return None
 
 
+def _read_http_error_body(exc: urllib.error.HTTPError) -> str:
+    """Read and cache a bounded (<=4KB) HTTP error body safely (compatible with mocked fp=None)."""
+    cached = getattr(exc, "_aimba_error_body", None)
+    if isinstance(cached, str):
+        return cached
+    body = ""
+    if getattr(exc, "fp", None) is not None:
+        try:
+            raw = exc.read(_MAX_HTTP_ERROR_BODY_BYTES)
+            if isinstance(raw, bytes):
+                body = raw.decode("utf-8", errors="replace")
+            elif isinstance(raw, str):
+                body = raw[:_MAX_HTTP_ERROR_BODY_BYTES]
+        except Exception:
+            body = ""
+        finally:
+            try:
+                exc.close()
+            except Exception:
+                pass
+    try:
+        setattr(exc, "_aimba_error_body", body)
+    except Exception:
+        pass
+    return body
+
+
+def _has_safe_502_error_code(body: str) -> bool:
+    """Return True only when a 502 body carries an explicit proven pre-dispatch / refusal code."""
+    text = (body or "").strip()
+    if not text:
+        return False
+    try:
+        parsed = json.loads(text)
+    except (ValueError, TypeError):
+        parsed = None
+    if isinstance(parsed, Mapping):
+        for key in ("errorCode", "code"):
+            raw_code = str(parsed.get(key) or "").strip().upper()
+            if raw_code:
+                return raw_code in _SAFE_502_ERROR_CODES
+        err_text = str(parsed.get("error") or "")
+        return _SAFE_502_ERROR_CODE_RE.search(err_text) is not None
+    code_m = re.search(r'"(?:errorCode|code)"\s*:\s*"([^"]+)"', text)
+    if code_m:
+        return code_m.group(1).strip().upper() in _SAFE_502_ERROR_CODES
+    return _SAFE_502_ERROR_CODE_RE.search(text) is not None
+
+
 def _is_safe_failover_exception(exc: BaseException) -> bool:
-    """Return True ONLY on definite non-execution / explicit rejection (never client-side read timeout)."""
+    """Return True ONLY on definite pre-dispatch / explicit refusal (never timeout or ambiguous 502)."""
     if isinstance(exc, (TimeoutError, socket.timeout)):
         return False
     if isinstance(exc, urllib.error.HTTPError):
-        return exc.code in (429, 502, 503)
+        body = _read_http_error_body(exc)
+        combined = f"{exc}\n{body}" if body else str(exc)
+        if exc.code == 504 or _TIMEOUT_TEXT_RE.search(combined):
+            return False
+        if exc.code in (429, 503):
+            return True
+        if exc.code == 502:
+            return _has_safe_502_error_code(body)
+        return False
     if isinstance(exc, urllib.error.URLError):
         if isinstance(exc.reason, (TimeoutError, socket.timeout)):
+            return False
+        if _TIMEOUT_TEXT_RE.search(f"{exc}\n{exc.reason}"):
             return False
         return isinstance(exc.reason, OSError)
     if isinstance(exc, (ConnectionRefusedError, ConnectionResetError, ConnectionAbortedError, BrokenPipeError)):
@@ -323,14 +400,23 @@ def post_gemini_bridge_send(
         ensure_ascii=False,
     ).encode("utf-8")
     req = urllib.request.Request(f"{url}/send", data=body, headers={"Content-Type": "application/json"}, method="POST")
-    with _no_proxy_opener().open(req, timeout=(timeout_ms / 1000.0) + 30.0) as resp:
-        status = getattr(resp, "status", 200)
-        raw = resp.read().decode("utf-8", errors="replace")
+    try:
+        with _no_proxy_opener().open(req, timeout=(timeout_ms / 1000.0) + 30.0) as resp:
+            status = getattr(resp, "status", 200)
+            raw = resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        _read_http_error_body(exc)
+        raise
     if status != 200:
         raise RuntimeError(f"Gemini bridge /send returned HTTP {status}")
     payload = json.loads(raw)
     if not isinstance(payload, dict) or not payload.get("ok") or not str(payload.get("reply") or "").strip():
-        raise RuntimeError(f"Gemini bridge /send failed or empty reply: {payload.get('error') if isinstance(payload, dict) else 'malformed'}")
+        detail = "malformed"
+        if isinstance(payload, dict):
+            code = str(payload.get("errorCode") or payload.get("code") or "").strip()
+            err = str(payload.get("error") or "").strip()
+            detail = ": ".join(p for p in (code, err) if p) or "empty reply"
+        raise RuntimeError(f"Gemini bridge /send failed or empty reply: {detail}")
     return payload
 
 
@@ -464,21 +550,25 @@ def dispatch_gemini_bridge_with_receipt(
                     candidate_url, prompt=prompt, model=model, mode=mode, timeout_ms=attempt_timeout_ms
                 )
             except Exception as exc:
+                err_body = _read_http_error_body(exc) if isinstance(exc, urllib.error.HTTPError) else ""
+                body_preview = " ".join(err_body.split())[:240]
+                err_detail = f"{exc} | body={body_preview}" if body_preview else str(exc)
                 if not _is_safe_failover_exception(exc):
                     is_timeout = (
                         isinstance(exc, (TimeoutError, socket.timeout))
                         or (isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, (TimeoutError, socket.timeout)))
-                        or _TIMEOUT_TEXT_RE.search(str(exc)) is not None
+                        or (isinstance(exc, urllib.error.HTTPError) and exc.code == 504)
+                        or _TIMEOUT_TEXT_RE.search(f"{exc}\n{err_body}") is not None
                     )
                     if is_timeout:
                         raise RuntimeError(
                             f"Gemini bridge request timeout on {candidate_url} "
-                            f"(aborted failover to prevent duplicate submission): {type(exc).__name__}: {exc}"
+                            f"(aborted failover to prevent duplicate submission): {type(exc).__name__}: {err_detail}"
                         ) from exc
                     raise RuntimeError(
-                        f"Gemini bridge non-failover error on {candidate_url}: {type(exc).__name__}: {exc}"
+                        f"Gemini bridge non-failover error on {candidate_url}: {type(exc).__name__}: {err_detail}"
                     ) from exc
-                errors.append(f"{candidate_url}: {type(exc).__name__}: {exc}")
+                errors.append(f"{candidate_url}: {type(exc).__name__}: {err_detail}")
                 continue
             cand_reply = str(cand_payload["reply"])
             bad_reason = detect_transient_gemini_bridge_reply(

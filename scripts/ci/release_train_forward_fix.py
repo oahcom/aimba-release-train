@@ -667,7 +667,7 @@ def chunk_atomic_units(
         if not cur_block:
             cur_block = [unit]
             cur_max = u_max
-        elif u_min < cur_max:
+        elif u_min <= cur_max:
             cur_block.append(unit)
             if u_max > cur_max:
                 cur_max = u_max
