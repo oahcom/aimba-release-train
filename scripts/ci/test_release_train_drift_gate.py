@@ -601,6 +601,83 @@ class TestHostDeploymentDriftGate(unittest.TestCase):
                 finally:
                     untracked.unlink()
 
+    def test_missing_host_dir_and_list_managed_error_respect_allow_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            head = _init_git_repo_with_ci(repo)
+            missing_host = root / "does-not-exist"
+            with self.assertRaisesRegex(dg.HostDeploymentDriftError, "Host deployment directory missing"):
+                dg.verify_host_deployment_drift(repo, host_dir=missing_host, trusted_ref=head)
+            err = io.StringIO()
+            with mock.patch.object(sys, "stderr", err):
+                res = dg.verify_host_deployment_drift(repo, host_dir=missing_host, trusted_ref=head, allow_drift=True)
+            self.assertFalse(res.ok)
+            self.assertTrue(res.bypassed)
+            self.assertEqual(res.checked_count, 0)
+            self.assertEqual(res.findings, (dg.DriftFinding(".", "missing", "", ""),))
+            self.assertIn("WARNING: drift bypassed:", err.getvalue())
+
+            host = root / "host"
+            host.mkdir()
+            with mock.patch.object(dg, "_list_managed_rel_paths", side_effect=dg.HostDeploymentDriftError("ls-tree boom")):
+                with self.assertRaisesRegex(dg.HostDeploymentDriftError, "ls-tree boom"):
+                    dg.verify_host_deployment_drift(repo, host_dir=host, trusted_ref=head)
+                err2 = io.StringIO()
+                with mock.patch.object(sys, "stderr", err2):
+                    res2 = dg.verify_host_deployment_drift(repo, host_dir=host, trusted_ref=head, allow_drift=True)
+            self.assertFalse(res2.ok)
+            self.assertTrue(res2.bypassed)
+            self.assertEqual(res2.findings, (dg.DriftFinding("scripts/ci", "trusted_ref_error", "", ""),))
+            self.assertIn("ls-tree boom", err2.getvalue())
+
+    def test_tracked_rel_paths_skips_untracked_scan_and_ignores_pycache_and_tests(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            host = root / "host"
+            head = _init_git_repo_with_ci(repo)
+            for rel in ("scripts/ci/release_train.py", "scripts/ci/chatgpt_eval_dispatch.py", "scripts/ci/config/release-owners.json"):
+                dst = host / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes((repo / rel).read_bytes())
+            (host / "scripts/ci/__pycache__").mkdir(parents=True)
+            (host / "scripts/ci/__pycache__/mod.pyc").write_bytes(b"bytecode")
+            (host / "scripts/ci/test_local_only.py").write_text("assert True\n", encoding="utf-8")
+            res = dg.verify_host_deployment_drift(repo, host_dir=host, trusted_ref=head)
+            self.assertTrue(res.ok)
+            self.assertEqual(res.checked_count, 3)
+
+            # Untracked hotpatch is ignored when tracked_rel_paths explicitly scopes checks
+            (host / "scripts/ci/extra_untracked.py").write_text("print(1)\n", encoding="utf-8")
+            scoped = dg.verify_host_deployment_drift(
+                repo, host_dir=host, trusted_ref=head, tracked_rel_paths=["scripts/ci/release_train.py"]
+            )
+            self.assertTrue(scoped.ok)
+            self.assertEqual(scoped.checked_count, 1)
+
+    def test_host_root_symlink_bypass_and_invalid_pinned_sha_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            head = _init_git_repo_with_ci(repo)
+            real_host = root / "real"
+            real_host.mkdir()
+            link_host = root / "link"
+            link_host.symlink_to(real_host, target_is_directory=True)
+            err = io.StringIO()
+            with mock.patch.object(sys, "stderr", err):
+                res = dg.verify_host_deployment_drift(repo, host_dir=link_host, trusted_ref=head, allow_drift=True)
+            self.assertFalse(res.ok)
+            self.assertTrue(res.bypassed)
+            self.assertEqual(res.findings[0].status, "symlink_not_allowed")
+            self.assertIn("WARNING: drift bypassed:", err.getvalue())
+
+            fake_proc = subprocess.CompletedProcess(["git"], 0, stdout="not-a-sha\n", stderr="")
+            with mock.patch.object(dg.subprocess, "run", return_value=fake_proc):
+                with self.assertRaisesRegex(dg.HostDeploymentDriftError, "40-character commit SHA"):
+                    dg._resolve_pinned_commit_sha(repo, "origin/main")
+
 
 if __name__ == "__main__":
     unittest.main()
