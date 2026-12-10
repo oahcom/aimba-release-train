@@ -45,6 +45,19 @@ class BaselineDriftError(RuntimeError):
     """Raised Fail-Closed when origin/main moves concurrently during promotion."""
 
 
+class CIQueueTimeoutError(RuntimeError):
+    """Raised Fail-Closed when required CI checks remain queued/pending past timeout.
+
+    Distinct from code/test failures so bisection never splits a healthy batch or
+    multiplies GitHub Actions queue congestion during runner starvation.
+    """
+
+
+def _is_ci_queue_timeout(reasons: Sequence[str]) -> bool:
+    cleaned = [str(r or "").strip() for r in (reasons or ()) if str(r or "").strip()]
+    return bool(cleaned) and all(r.startswith("timeout after ") for r in cleaned)
+
+
 @dataclass(frozen=True)
 class PromotionCandidate:
     """Single audited candidate commit eligible for decoupled promotion."""
@@ -476,6 +489,11 @@ def isolate_and_build_promotion_head(
                     raise RuntimeError(f"Fail-Closed: cannot resolve staging HEAD: {head_proc.stderr.strip()}")
                 cand_sha = _require_hex40(head_proc.stdout, "staging HEAD")
                 ok, ci_reasons = verify_candidate_ci(cand_sha, subset)
+                if not ok and _is_ci_queue_timeout(ci_reasons or ()):
+                    raise CIQueueTimeoutError(
+                        f"Fail-Closed CI queue/pending timeout for {cand_sha[:12]} (skipping bisection): "
+                        + "; ".join(str(r) for r in (ci_reasons or ()))
+                    )
                 if ok:
                     verified_subset_sha[tuple(c.sha.lower() for c in subset)] = cand_sha
                 return bool(ok), list(ci_reasons or [])
