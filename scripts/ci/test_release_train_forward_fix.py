@@ -1151,6 +1151,33 @@ class ForwardFixTopologyAndAtomicityTest(unittest.TestCase):
         self.assertEqual(len(spawned), 1)
         self.assertIsNotNone(spawned[0].poll())
 
+    def test_chunk_atomic_units_merges_inclusive_equal_boundary_spans(self) -> None:
+        from release_train_forward_fix import _AtomicUnit
+
+        # Equal-boundary spans [0, 2] and [2, 3] touch inclusively at index 2 and MUST stay
+        # in the same block even when batch_size=2 would otherwise split them across chunks.
+        u_ab = _AtomicUnit(("a", "c"), min_idx=0, max_idx=2)
+        u_cd = _AtomicUnit(("c_partner", "d"), min_idx=2, max_idx=3)
+        u_e = _AtomicUnit(("e",), min_idx=4, max_idx=4)
+
+        chunks = chunk_atomic_units([u_ab, u_cd, u_e], batch_size=2)
+        self.assertEqual(len(chunks), 2)
+        self.assertEqual(chunks[0], [u_ab, u_cd])
+        self.assertEqual(chunks[1], [u_e])
+
+        # Same invariant via custom item_order producing inclusive boundary-touching spans [0, 2] & [2, 3]
+        order = {"x0": 0, "x2a": 2, "x2b": 2, "x3": 3, "x4": 4}
+        chunks_ordered = chunk_atomic_units(
+            [("x0", "x2a"), ("x2b", "x3"), ("x4",)],
+            batch_size=2,
+            item_order=order.__getitem__,
+        )
+        self.assertEqual(chunks_ordered, [[("x0", "x2a"), ("x2b", "x3")], [("x4",)]])
+
+        # Strictly disjoint spans [0, 0], [1, 1], [2, 2] still split cleanly on batch_size=2
+        disjoint = chunk_atomic_units([("p0",), ("p1",), ("p2",)], batch_size=2)
+        self.assertEqual(disjoint, [[("p0",), ("p1",)], [("p2",)]])
+
 
 if __name__ == "__main__":
     unittest.main()
