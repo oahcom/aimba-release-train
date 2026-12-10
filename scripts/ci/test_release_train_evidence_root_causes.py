@@ -87,7 +87,7 @@ class TestP03SqliteLookup(unittest.TestCase):
         self.assertEqual(found.session_id if found else None, S1)
         self.assertIn("corrupt/non-dict arguments_json", err)
         self.assertIsNone(_lookup(sha, [(S2, SS, "failed", json.dumps({"prompt": _p("B", sha, "Audit.\n")}), "{}")])[0])
-        for unattributed_target in (f"{{bad {sha}", json.dumps([sha])):
+        for unattributed_target in (f"{{bad {sha}", f"{{bad {sha[:8]}", f"{{bad {sha[:8].upper()}", json.dumps([sha]), json.dumps([sha[:7]])):
             with self.subTest(blk=unattributed_target[:24]):
                 self.assertIsNone(_lookup(sha, [(S2, SS, "succeeded", unattributed_target, "{}")])[0])
 

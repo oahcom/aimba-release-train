@@ -345,10 +345,10 @@ def find_verified_owner_session_in_sqlite(
             cur = con.execute(
                 "SELECT rowid, operation, conversation_id, status, arguments_json, result_json FROM chatgpt_jobs "
                 "WHERE operation IN ('session.send', 'session.create') AND arguments_json IS NOT NULL "
-                "AND arguments_json != '' AND (instr(CAST(arguments_json AS TEXT), ?) > 0 "
+                "AND arguments_json != '' AND (instr(lower(CAST(arguments_json AS TEXT)), ?) > 0 "
                 "OR instr(lower(CAST(arguments_json AS TEXT)), 'owner') > 0 OR instr(CAST(arguments_json AS TEXT), char(92) || 'u') > 0) "
                 "ORDER BY rowid DESC",
-                (release_sha,),
+                (release_sha[:7].lower(),),
             )
             for row_id, op, raw_sid, status, raw_args, raw_res in cur:
                 try:
