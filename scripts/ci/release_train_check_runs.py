@@ -2,7 +2,15 @@
 from __future__ import annotations
 
 import json
-from typing import Any, Callable, Dict, List
+import subprocess
+import sys
+import time
+from typing import Any, Callable, Dict, List, Sequence, Tuple
+
+try:
+    from gh_transient_retry import is_transient_error
+except ImportError:
+    from scripts.ci.gh_transient_retry import is_transient_error  # type: ignore[no-redef]
 
 
 def parse_check_runs(sha: str, out: str) -> List[Dict[str, Any]]:
@@ -82,3 +90,73 @@ def fetch_check_runs(
             if attempt == 1:
                 raise
     raise AssertionError("unreachable")
+
+
+def wait_for_required_checks_loop(
+    fetch_runs: Callable[[str], List[Dict[str, Any]]],
+    sha: str,
+    *,
+    required: Sequence[str],
+    evaluate_checks_fn: Callable[..., Tuple[str, List[str]]],
+    timeout_seconds: int = 2700,
+    poll_interval_seconds: int = 20,
+    max_transient_timeouts: int = 5,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    clock_fn: Callable[[], float] = time.monotonic,
+) -> Tuple[bool, List[str]]:
+    deadline = clock_fn() + timeout_seconds
+    last_details: List[str] = []
+    consecutive_transient = 0
+    while True:
+        try:
+            runs = fetch_runs(sha)
+            consecutive_transient = 0
+        except (TimeoutError, subprocess.TimeoutExpired) as exc:
+            consecutive_transient += 1
+            if consecutive_transient > max_transient_timeouts:
+                raise RuntimeError(
+                    f"transient timeout limit exceeded ({max_transient_timeouts}) for {sha[:12]}"
+                ) from exc
+            print(
+                f"WARNING: transient timeout ({consecutive_transient}/{max_transient_timeouts}) "
+                f"polling required checks for {sha[:12]}: {type(exc).__name__}",
+                file=sys.stderr,
+            )
+            if clock_fn() >= deadline:
+                raise RuntimeError(
+                    f"timeout after {timeout_seconds}s during check polling for {sha[:12]}"
+                ) from exc
+            sleep_fn(poll_interval_seconds)
+            continue
+        except RuntimeError as exc:
+            if not is_transient_error(exc):
+                raise
+            consecutive_transient += 1
+            if consecutive_transient > max_transient_timeouts:
+                raise RuntimeError(
+                    f"transient timeout limit exceeded ({max_transient_timeouts}) for {sha[:12]}: {exc}"
+                ) from exc
+            backoff = min(float(poll_interval_seconds) * (2 ** (consecutive_transient - 1)), 120.0)
+            print(
+                f"WARNING: transient timeout ({consecutive_transient}/{max_transient_timeouts}) "
+                f"polling required checks for {sha[:12]}: {exc}; backing off {backoff:.1f}s",
+                file=sys.stderr,
+            )
+            if clock_fn() >= deadline:
+                raise RuntimeError(
+                    f"timeout after {timeout_seconds}s during check polling for {sha[:12]}: {exc}"
+                ) from exc
+            sleep_fn(backoff)
+            continue
+        except ValueError as exc:
+            # Abort: a payload we cannot read says nothing about the PRs, and False feeds eject.
+            raise RuntimeError(f"unreadable check-runs for {sha[:12]}: {exc}") from exc
+        state, details = evaluate_checks_fn(runs, required=required)
+        last_details = details
+        if state == "SUCCESS":
+            return True, []
+        if state == "FAILURE":
+            return False, details
+        if clock_fn() >= deadline:
+            return False, [f"timeout after {timeout_seconds}s: " + ", ".join(last_details)]
+        sleep_fn(poll_interval_seconds)
