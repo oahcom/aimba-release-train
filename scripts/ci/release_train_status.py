@@ -22,12 +22,14 @@ from typing import Any, Dict, List, Optional, Sequence
 
 try:
     from .gh_transient_retry import is_not_found_error, run_with_transient_retry
+    from .release_train_boarding_eval import _labels, evaluate_pr_boarding
     from .release_train_common import extract_pr_comment_bodies
 except ImportError:
     _ci_dir = str(Path(__file__).resolve().parent)
     if _ci_dir not in sys.path:
         sys.path.insert(0, _ci_dir)
     from gh_transient_retry import is_not_found_error, run_with_transient_retry
+    from release_train_boarding_eval import _labels, evaluate_pr_boarding
     from release_train_common import extract_pr_comment_bodies
 
 DEFAULT_STATUS_FILE = "/var/lib/aimba-release-train/status.json"
@@ -562,197 +564,6 @@ def classify_train_state(
         "reason": reason,
         "today_branch": today_branch,
         "next_branch": next_branch,
-    }
-
-
-def _labels(pr: Dict[str, Any]) -> List[str]:
-    return [
-        str(item.get("name") if isinstance(item, dict) else item)
-        for item in (pr.get("labels") or [])
-    ]
-
-
-def evaluate_pr_boarding(
-    pr_data: Dict[str, Any],
-    *,
-    train_state: Dict[str, Any],
-    required_checks: Sequence[str],
-    repo: str = "oahcom/AiMemoryBrainArchitecture",
-    require_ready_label: bool = False,
-) -> Dict[str, Any]:
-    import release_train as rt
-
-    number = pr_data.get("number")
-    head = str(pr_data.get("head_sha") or pr_data.get("headRefOid") or "")
-    base = str(pr_data.get("base_branch") or pr_data.get("baseRefName") or "")
-    state = str(pr_data.get("state") or "").lower()
-    draft = bool(pr_data.get("is_draft", pr_data.get("isDraft", False)))
-
-    labels = _labels(pr_data)
-    comments = extract_pr_comment_bodies(pr_data)
-    expected = train_state.get("active_integration_branch")
-    reasons: List[str] = []
-    verdict_checks: List[Dict[str, Any]] = []
-
-    train = train_state.get("train_status")
-
-    if train != "OPEN_FOR_INTEGRATION":
-        reasons.append(f"Train state blocks boarding: {train}.")
-
-    if state != "open":
-        reasons.append(f"PR state must be open (found {state or 'unknown'}).")
-
-    if draft:
-        reasons.append("Draft PR cannot board.")
-
-    allowed_bases = (
-        {"main", expected} if expected else {"main"}
-    )
-    if expected is not None and base not in allowed_bases:
-        reasons.append(
-            f"Base branch mismatch: expected {expected!r}, found {base!r}."
-        )
-
-    blocked = sorted(set(labels).intersection(rt.BLOCKING_LABELS))
-    if blocked:
-        reasons.append("Blocking labels: " + ", ".join(blocked))
-
-    if require_ready_label and rt.READY_LABEL not in labels:
-        reasons.append(f"Missing required label {rt.READY_LABEL}.")
-
-    checks_status, checks_detail = rt.evaluate_checks(
-        pr_data.get("check_runs") or [],
-        required=required_checks,
-    )
-    if checks_status != "SUCCESS":
-        reasons.append(
-            f"Required CI checks are {checks_status}: "
-            + ", ".join(checks_detail)
-        )
-
-    evidence_ok, evidence_reason = rt.verify_review_evidence(
-        comments, head
-    )
-
-    evidence_obj = None
-    if evidence_ok:
-        for body in reversed(comments):
-            for match in rt.REVIEW_EVIDENCE_RE.finditer(body or ""):
-                try:
-                    candidate = json.loads(match.group(1))
-                except (ValueError, TypeError):
-                    continue
-
-                if not isinstance(candidate, dict):
-                    continue
-
-                ev_sha = str(candidate.get("head_sha") or "").strip()
-                if (
-                    ev_sha
-                    and len(ev_sha) >= 12
-                    and (head.startswith(ev_sha) or ev_sha == head)
-                ):
-                    evidence_obj = candidate
-                    break
-
-            if evidence_obj is not None:
-                break
-
-    if not evidence_ok:
-        reasons.append("Review evidence invalid: " + evidence_reason)
-    elif evidence_obj is not None:
-        for role in ("reviewer_1_reply", "reviewer_2_reply"):
-            reply = evidence_obj.get(role)
-            if isinstance(reply, str) and reply.strip():
-                ok, reason = rt.parse_strict_final_verdict(reply)
-                verdict_checks.append({
-                    "role": role,
-                    "ok": ok,
-                    "reason": reason,
-                })
-                if not ok:
-                    reasons.append(
-                        f"{role} strict verdict rejected: {reason}"
-                    )
-
-    if not evidence_ok and any(
-        "<!-- AIMBA_REVIEW_EVIDENCE:" in body
-        and not rt.REVIEW_EVIDENCE_RE.search(body)
-        for body in comments
-    ):
-        reasons.append(
-            "AIMBA_REVIEW_EVIDENCE must be a single-line JSON comment."
-        )
-
-    # Select exactly one action using deterministic blocker priority.
-    if train == "TRAIN_RUNNING":
-        next_action = "Wait for the release train to finish, then rerun preflight."
-    elif train == "RECOVERY_PENDING":
-        next_action = "Wait for pending Phase 2 recovery to finish, then rerun preflight."
-    elif train == "WAITING_PRIOR_RELEASE":
-        next_action = "Wait for the prior release branch to finish promoting and today's branch to open, then rerun preflight."
-    elif train == "PROTECTION_MISSING":
-        today_name = train_state.get("today_branch") or "today's integration branch"
-        next_action = f"Reconcile branch protection on {today_name}, then rerun preflight."
-    elif train == "LOCKED_UNEXPECTED":
-        next_action = "Resolve the unexpected branch lock, then rerun preflight."
-    elif state != "open":
-        next_action = f"Reopen PR #{number}, then rerun preflight."
-    elif draft:
-        next_action = f"Mark PR #{number} ready for review, then rerun preflight."
-    elif expected is not None and base not in allowed_bases:
-        next_action = (
-            f"Run: gh api -X PATCH repos/{repo}/pulls/{number} "
-            f"-f base={expected}"
-        )
-    elif blocked:
-        next_action = (
-            "Resolve the blocking labels: " + ", ".join(blocked)
-            + ", then rerun preflight."
-        )
-    elif checks_status != "SUCCESS":
-        next_action = (
-            "Fix or wait for all six required CI checks to complete successfully, "
-            "then rerun preflight."
-        )
-    elif not evidence_ok or any(not item["ok"] for item in verdict_checks):
-        next_action = (
-            "Post a valid single-line AIMBA_REVIEW_EVIDENCE JSON comment "
-            "and ensure both reviewer replies have strict APPROVE verdicts, "
-            "then rerun preflight."
-        )
-    elif require_ready_label and rt.READY_LABEL not in labels:
-        next_action = (
-            f"Add the {rt.READY_LABEL} label to PR #{number}, then rerun preflight."
-        )
-    elif reasons:
-        next_action = "Resolve the remaining blocking reasons, then rerun preflight."
-    else:
-        if base == "main" and expected:
-            next_action = (
-                f"PR is eligible to board the 22:00 CST release train. "
-                f"For daytime integration, optionally run: gh api -X PATCH repos/{repo}/pulls/{number} -f base={expected}"
-            )
-        else:
-            next_action = "PR is ready to board the release train."
-
-    eligible = not reasons
-
-    return {
-        "eligible": eligible,
-        "pr_number": number,
-        "head_sha": head,
-        "base_branch": base,
-        "expected_base_branch": expected,
-        "train_status": train,
-        "checks_status": checks_status,
-        "checks_detail": checks_detail,
-        "review_evidence_ok": evidence_ok,
-        "review_evidence_reason": evidence_reason,
-        "provenance_verified": False,
-        "verdict_checks": verdict_checks,
-        "blocking_reasons": reasons,
-        "next_action": next_action,
     }
 
 
