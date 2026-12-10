@@ -37,6 +37,7 @@ def promote_approved_candidates(
     partial_batch: bool = False,
     integrated_pr_numbers: Sequence[int] = (),
     integrated_commit_shas: Optional[Dict[int, str]] = None,
+    preverified_ci_shas: Optional[Sequence[str]] = None,
 ) -> PromotionSplitResult:
     """Prepare candidates, obtain exact-target A-I approval, then execute Phase 2."""
     accepted_set = set(accepted_prs)
@@ -94,6 +95,8 @@ def promote_approved_candidates(
         )
         last_remote_sha = clean_target
 
+    preverified_set = {str(s).strip().lower() for s in (preverified_ci_shas or ()) if s and str(s).strip()}
+
     def verify_candidate_ci(candidate_sha: str, _subset: Sequence[PromotionCandidate]) -> Tuple[bool, List[str]]:
         nonlocal staging_push_attempted, last_remote_sha
         clean_sha = str(candidate_sha).strip().lower()
@@ -105,6 +108,8 @@ def promote_approved_candidates(
             cwd=repo_dir,
         )
         last_remote_sha = clean_sha
+        if clean_sha in preverified_set:
+            return True, []
         return wait_for_checks(
             gh.get_check_runs,
             clean_sha,
@@ -203,6 +208,7 @@ def run_decoupled_promotion_with_owner_gate(
     skipped: Optional[List[Tuple[int, str]]] = None,
     partial_batch: bool = False,
     integrated_commit_shas: Optional[Dict[int, str]] = None,
+    preverified_ci_shas: Optional[Sequence[str]] = None,
 ) -> Tuple[str, List[int], Any, List[Dict[str, Any]], List[str], str, Optional[str], bool]:
     """Bind A-I owner approval to the exact prepared split SHA and run decoupled Phase 2."""
     approval_decision: Any = None
@@ -258,6 +264,7 @@ def run_decoupled_promotion_with_owner_gate(
         partial_batch=partial_batch,
         integrated_pr_numbers=sorted(integrated_nums),
         integrated_commit_shas=integrated_commit_shas,
+        preverified_ci_shas=preverified_ci_shas,
     )
     accepted = list(split_result.accepted_prs)
     rejected_integrated_prs: List[int] = []

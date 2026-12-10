@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import copy
+import json
 import os
 import sys
-from typing import Any, Callable, Dict, List, Mapping, Optional
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 sys.modules.setdefault("release_train_common", sys.modules[__name__])
 sys.modules.setdefault("scripts.ci.release_train_common", sys.modules[__name__])
@@ -124,3 +126,116 @@ class IntegrationLookupCache:
         if key not in self._zero_diff_bridge:
             self._zero_diff_bridge[key] = bool(checker(commit_sha))
         return self._zero_diff_bridge[key]
+
+
+def enrich_prs_parallel(
+    pr_numbers: Sequence[int],
+    fetcher: Callable[[int], Dict[str, Any]],
+) -> Dict[int, Dict[str, Any]]:
+    """Enrich multiple candidate PRs concurrently while preserving Fail-Closed exceptions."""
+    nums = list(pr_numbers)
+    if not nums:
+        return {}
+    if len(nums) == 1:
+        return {nums[0]: fetcher(nums[0])}
+    raw_workers = (os.environ.get("AIMBA_PR_ENRICH_WORKERS") or "8").strip()
+    max_workers = max(1, min(8, int(raw_workers) if raw_workers.isdigit() else 8))
+    results: Dict[int, Dict[str, Any]] = {}
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futs = {num: pool.submit(fetcher, num) for num in nums}
+        for num in nums:
+            results[num] = futs[num].result()
+    return results
+
+
+def parse_ordered_status_check_rollup(raw_checks: Sequence[Dict[str, Any]]) -> Dict[str, str]:
+    """Build check name -> conclusion map ordered by completion/start timestamp (newest wins)."""
+    ordered = sorted(
+        enumerate(raw_checks),
+        key=lambda pair: (
+            str(pair[1].get("completedAt") or pair[1].get("startedAt") or ""),
+            pair[0],
+        ),
+    )
+    checks: Dict[str, str] = {}
+    for _idx, c in ordered:
+        name = c.get("name") or c.get("context") or ""
+        if name:
+            checks[name] = (c.get("conclusion") or c.get("state") or "").lower()
+    return checks
+
+
+def extract_single_turn_gemini_create_row(
+    cs_rows: Sequence[Tuple[Any, Any, Any]],
+    total_sends: int,
+) -> Optional[List[Tuple[Any, Any]]]:
+    """Return single-element [(args_json, res_json)] if session is a cold-start single-turn Gemini create."""
+    if total_sends != 0 or len(cs_rows) != 1 or cs_rows[0][0] != "succeeded":
+        return None
+    try:
+        c_args = json.loads(cs_rows[0][1] or "{}")
+        c_res = json.loads(cs_rows[0][2] or "{}")
+    except json.JSONDecodeError:
+        return None
+    if (
+        isinstance(c_args, dict)
+        and isinstance(c_res, dict)
+        and str(c_args.get("provider") or "").strip().lower() == "gemini"
+        and str(c_res.get("provider") or "").strip().lower() == "gemini"
+    ):
+        return [(cs_rows[0][1], cs_rows[0][2])]
+    return None
+
+
+def isolate_unverified_with_atomic_bundles(
+    verified_integrated: Sequence[Dict[str, Any]],
+    unverified_integrated: Sequence[Dict[str, Any]],
+    *,
+    get_pr_meta: Callable[[int], Any],
+    ejected: List[Dict[str, Any]],
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Isolate unverified commits plus any earlier verified C_old superseded by an unverified C_fix."""
+    from release_train_forward_fix import extract_declared_supersedes_shas
+
+    unverified_targets: set[str] = set()
+    for uitem in unverified_integrated:
+        u_pr = uitem.get("pr_number")
+        if isinstance(u_pr, int) and u_pr > 0:
+            try:
+                u_meta = get_pr_meta(u_pr)
+                if isinstance(u_meta, dict):
+                    unverified_targets.update(
+                        s.lower() for s in extract_declared_supersedes_shas(extract_pr_comment_bodies(u_meta))
+                    )
+            except Exception:
+                pass
+    kept_verified: List[Dict[str, Any]] = []
+    isolated: List[Dict[str, Any]] = []
+    for vitem in verified_integrated:
+        v_sha = str((vitem.get("commit") or {}).get("sha") or "").strip().lower()
+        v_head = str((vitem.get("pr_meta") or {}).get("headRefOid") or "").strip().lower()
+        if unverified_targets and (v_sha in unverified_targets or v_head in unverified_targets):
+            isolated.append({
+                "commit_sha": v_sha,
+                "pr_number": int((vitem.get("pr_meta") or {}).get("number") or 0) or None,
+                "reason": "isolated atomically because its superseding forward-fix commit is unverified",
+            })
+        else:
+            kept_verified.append(vitem)
+    isolated.extend(unverified_integrated)
+    if kept_verified:
+        for uitem in isolated:
+            pr_num = uitem.get("pr_number")
+            reason = str(uitem.get("reason") or "evidence verification failed")
+            c_sha = str(uitem.get("commit_sha") or "")[:12]
+            print(
+                f"WARNING: isolating unverified integrated commit {c_sha} "
+                f"(PR #{pr_num if pr_num else 'unknown'}): {reason}",
+                file=sys.stderr,
+            )
+            ejected.append({
+                "number": pr_num if pr_num is not None else 0,
+                "commit": str(uitem.get("commit_sha") or ""),
+                "reason": f"evidence: {reason}",
+            })
+    return kept_verified, isolated
