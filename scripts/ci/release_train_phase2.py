@@ -4,15 +4,106 @@ from __future__ import annotations
 import re
 import subprocess
 import sys
-from datetime import date, datetime
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 _CI_DIR = str(Path(__file__).resolve().parent)
 if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
-from release_train_selection import CST, may_unlock_release_date
+from release_train_integration import _parse_release_branch_date
+from release_train_selection import CST, daily_release_branches, may_unlock_release_date
+
+CARRYOVER_LOOKBACK_DAYS = 14
+
+
+@dataclass(frozen=True)
+class BranchSelection:
+    """Resolved release branch target and cross-midnight carryover metadata."""
+
+    target_date: date
+    today_branch: str
+    next_branch: str
+    today_branch_exists: bool
+    selection_status: str  # "today_branch" | "explicit_date" | "carryover_selected" | "branch_missing"
+    carryover_from: Optional[str] = None
+
+
+def resolve_target_release_branch(
+    gh: Any,
+    *,
+    release_date: Optional[date] = None,
+    now: Optional[datetime] = None,
+    daily_release_branches_fn: Callable[[Optional[datetime]], Tuple[str, str]] = daily_release_branches,
+) -> BranchSelection:
+    """Resolve active release branch with bounded cross-midnight carryover and multi-branch Fail-Closed."""
+    if now is not None and (now.tzinfo is None or now.utcoffset() is None):
+        raise ValueError("now must be timezone-aware")
+    current_cst_date = (now or datetime.now(CST)).astimezone(CST).date()
+    if release_date is not None:
+        target_now = datetime.combine(release_date, datetime.min.time(), tzinfo=CST)
+        today_branch, next_branch = daily_release_branches_fn(target_now)
+        exists = bool(gh.branch_exists(today_branch))
+        return BranchSelection(
+            target_date=release_date, today_branch=today_branch, next_branch=next_branch,
+            today_branch_exists=exists, selection_status="explicit_date" if exists else "branch_missing",
+        )
+    target_now = datetime.combine(current_cst_date, datetime.min.time(), tzinfo=CST)
+    natural_today, natural_next = daily_release_branches_fn(target_now)
+    natural_today_date = _parse_release_branch_date(natural_today) or current_cst_date
+    if gh.branch_exists(natural_today):
+        return BranchSelection(
+            target_date=current_cst_date, today_branch=natural_today, next_branch=natural_next,
+            today_branch_exists=True, selection_status="today_branch",
+        )
+    pending: List[Tuple[date, str, int]] = []
+    for offset in range(CARRYOVER_LOOKBACK_DAYS, 0, -1):
+        b_date = natural_today_date - timedelta(days=offset)
+        b_name = f"release/{b_date.isoformat()}"
+        if not gh.branch_exists(b_name):
+            continue
+        cmp = gh.compare_branches("main", b_name)
+        ahead_by = cmp.get("ahead_by") if isinstance(cmp, dict) else None
+        if isinstance(ahead_by, bool) or not isinstance(ahead_by, int) or ahead_by < 0:
+            raise RuntimeError(f"Fail-Closed: compare_branches('main', {b_name!r}) returned invalid ahead_by={ahead_by!r}")
+        if ahead_by > 0:
+            pending.append((b_date, b_name, ahead_by))
+    if len(pending) >= 2:
+        # Filter out older branches already 100% subsumed (ancestor) by a newer pending branch
+        # (e.g., locked release/2026-12-09 zero-diff bridged into release/2026-12-10).
+        active_pending: List[Tuple[date, str, int]] = []
+        for idx, item in enumerate(pending):
+            _d, older_name, _ahead = item
+            subsumed = False
+            for _nd, newer_name, _na in pending[idx + 1 :]:
+                sub_cmp = gh.compare_branches(newer_name, older_name)
+                sub_ahead = sub_cmp.get("ahead_by") if isinstance(sub_cmp, dict) else None
+                if not isinstance(sub_ahead, bool) and sub_ahead == 0:
+                    subsumed = True
+                    break
+            if not subsumed:
+                active_pending.append(item)
+        pending = active_pending
+    if len(pending) >= 2:
+        listing = ", ".join(f"{name} (ahead_by={ahead})" for _d, name, ahead in pending)
+        raise RuntimeError(
+            f"Fail-Closed: multiple unpromoted historical release branches detected in last "
+            f"{CARRYOVER_LOOKBACK_DAYS} days ({len(pending)}): "
+            f"{listing}. Clear them in chronological order starting with --release-date {pending[0][0].isoformat()}."
+        )
+    if len(pending) == 1:
+        b_date, b_name, ahead_by = pending[0]
+        print(f"[release-train] carryover_selected: {b_name} (ahead_by={ahead_by}, next={natural_today})", file=sys.stderr)
+        return BranchSelection(
+            target_date=b_date, today_branch=b_name, next_branch=natural_today,
+            today_branch_exists=True, selection_status="carryover_selected", carryover_from=b_name,
+        )
+    return BranchSelection(
+        target_date=current_cst_date, today_branch=natural_today, next_branch=natural_next,
+        today_branch_exists=False, selection_status="branch_missing",
+    )
 
 
 def assert_not_future_release_branch(today_branch: str, now: Optional[datetime] = None) -> date:
