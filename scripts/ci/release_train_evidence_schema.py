@@ -21,7 +21,9 @@ import hashlib
 import json
 import os
 import re
+import sqlite3
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 
 UUID_SESSION_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
@@ -343,3 +345,94 @@ def build_session_verifier_evidence(
         "supersedes_commits": list(sup_shas or ()),
         "integration_commit_sha": (integration_commit_sha or "").strip(),
     }
+
+
+_RC, _I = re.compile, re.I
+_HT_RE, _AH_RE = _RC(r"<[^>]+>"), _RC(r"^\s*(#{1,6})\s+(.*?)\s*#*\s*$")
+_VSH_RE = _RC(r"(?:final[\s_-]+verdict|verdict|final[\s_-]+decision|最终裁决|最终结论|裁决)", _I)
+_NEG, _WLD = r"cannot|can['’]t|do\s+not|don['’]t", r"would\s+not|wouldn['’]t"
+_TGT, _REJ = r"(?:(?:this|the)(?:\s+proposed)?\s+)?(?:pr|change|commit|patch|release)", r"reject(?:s|ed|ing)?"
+_ZERO, _COND, _SP, _AP = r"(?:none|0|no|n/a|无)\b", r"conditional|revoked|withdrawn|rescinded", r"[\s_-]+", r"approv\w*"
+_NO_AP_SAFE = r"(?:blocker|issue|defect|problem|concern|warning|error|gap|item|comment|note|feedback|change|conflict|failure|finding|risk)s?\b"
+_AP_AUX = r"(?:is|was|remains|has\s+been|will\s+be|should\s+be|must\s+be|can\s+be)"
+_AP_ACT = r"(?:granted|given|issued|provided|approved|recommended|warranted|justified)"
+_HVB = (
+    rf"(?:(?<![A-Za-z])(?:(?:{_NEG}|{_WLD}|will\s+not|won['’]t|unable\s+to|refuse(?:s|d)?\s+to)\s+approve"
+    rf"|not{_SP}approve(?:d)?|no{_SP}approve|not\s+approving|(?:{_NEG})\s+merge"
+    rf"|no\s+approval(?:\s+(?:{_AP_AUX}\s+)?{_AP_ACT}|(?!\s+{_NO_AP_SAFE}))"
+    rf"|approval\s+(?:(?:{_AP_AUX}\s+)?(?:not\s+{_AP_ACT}|denied|rejected|withheld|refused|blocked|{_COND}|contingent|subject\s+to)"
+    rf"|(?:(?:is|was|has|have|should|must)n['’]t|won['’]t|can['’]t|cannot|(?:has|have|will|should|must|can)\s+not)\s+(?:been\s+|be\s+)?{_AP_ACT})"
+    rf"|(?:withhold(?:s|ing)?|deny(?:ing)?|denies|denied|refus(?:e|es|ed|ing)|decline(?:s|d|ing)?|not\s+(?:grant(?:ing)?|giv(?:e|ing)))\s+(?:the\s+|this\s+)?approval"
+    rf"|accept{_SP}with{_SP}changes|request(?:ing)?{_SP}changes|changes{_SP}requested(?!\s*[:：]\s*{_ZERO})|needs{_SP}changes"
+    rf"|disapprov(?:e|es|ed|ing|al)|(?:i|we|reviewer|this\s+review)\s+{_REJ}|{_REJ}\s+{_TGT}"
+    rf"|{_TGT}\s+(?:is|was|has\s+been|should\s+be|must\s+be)\s+rejected|rejected\s+by\s+(?:the\s+)?reviewer"
+    rf"|(?:{_COND})\s+approval|conditional(?:ly)?{_SP}{_AP}|not\s+an\s+unconditional\s+approval"
+    rf"|(?:{_NEG}|{_WLD}|unable\s+to|not)\s+recommend(?:ing)?\s+{_AP}"
+    rf"|recommend\s+against\s+{_AP}|not\s+recommended\s+for\s+(?:{_AP}|merge|merging|release)|oppose\s+{_AP})(?=$|[^A-Za-z])"
+    r"|不予批准|不能批准|不批准|不予通过|不建议批准|不建议通过|拒绝合入|驳回发布|暂不合入|有条件批准)"
+)
+_VBC = (
+    rf"(?:(?<![A-Za-z])(?:{_REJ}(?!\s+prs?\s*[:：]\s*{_ZERO})|prohibited|cannot\s+proceed"
+    r"|(?:is|are|remains?|still|currently)\s+blocked|blocked\s+(?:by|pending|until|on|due\s+to|because))(?=$|[^A-Za-z])"
+    r"|拒绝|驳回|打回|退回修改|需修改|需要修改|不通过|不同意|否决|被阻塞|仍阻塞|存在阻塞|受阻|有条件通过)"
+)
+_HARD_VETO_RE = _RC(_HVB, _I)
+_GLOBAL_CONFLICT_RE = _NARRATIVE_CONFLICT_RE = _RC(rf"(?:{_HVB}|{_VBC})", _I)
+_PEO_RE = _RC(r"(?:^\s*[-*#]*\s*Role\s*:\s*Owner\s+([A-I])\b|^\s*owner\s*:\s*([A-I])\b)", _I | re.M)
+_OF_RE = _RC(r"^(?:Owner\s+)?([A-I])$", _I)
+def _evcb(text, jr, kr, sr, lr, tks, nrm):
+ def _hv(ls):
+  if jr.search("\n".join(ls)): return True
+  for r in ls:
+   if not (p := _HT_RE.sub("", r).strip()): continue
+   kv, nm = kr.match(p), sr.match(p)
+   if (kv and kv.group(1).strip("*_ \t")) or nrm(p).upper() in tks or (nm and (lr.match(nrm(nm.group(1))) or _GLOBAL_CONFLICT_RE.search(nm.group(1)))): return True
+  return False
+ sc, lv, hd, bf = [], 0, "", []
+ for ln in text.splitlines():
+  if m := _AH_RE.match(ln):
+   if bf or lv: sc.append((lv, hd, bf))
+   lv, hd, bf = len(m.group(1)), _HT_RE.sub("", m.group(2)).strip(), [ln]
+  else: bf.append(ln)
+ if bf or lv: sc.append((lv, hd, bf))
+ if len(sc) <= 1 and (not sc or sc[0][0] == 0): return text
+ out, sb = [], None
+ for lv, hd, ls in sc:
+  iv = False
+  if lv:
+   if _VSH_RE.search(hd): iv, sb = True, lv
+   elif sb is not None and lv > sb: iv = True
+   else: sb = None
+  if iv or _hv(ls): out.extend(ls)
+ return "\n".join(out)
+def _rsr(db, sid, sha, con=None):
+ if con is None and not db.is_file(): return None
+ try:
+  sc = con if con is not None else sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5.0)
+  try: row = sc.execute("SELECT messages_json FROM chatgpt_conversation_snapshots WHERE conversation_id = ? LIMIT 1", (sid,)).fetchone()
+  finally:
+   if con is None: sc.close()
+  msgs = json.loads(row[0]) if row and row[0] else None
+  if isinstance(msgs, list):
+   for m in reversed(msgs):
+    if isinstance(m, dict) and str(m.get("role") or "").lower() == "assistant" and isinstance(c := m.get("content"), str) and c and sha256_text(c) == sha: return c
+ except (sqlite3.Error, json.JSONDecodeError, UnicodeDecodeError, TypeError): pass
+ return None
+def _hts(low, sl): return sl in low or (len(sl) >= 12 and sl[:12] in low) or any(sl.startswith(h) for h in re.findall(r"\b[0-9a-f]{7,39}\b", low))
+def _vrbo(obj, oid, sha):
+ pt, ro = str(obj.get("prompt") or ""), obj.get("owner")
+ ow = {(m.group(1) or m.group(2)).upper() for m in _PEO_RE.finditer(pt)}
+ if isinstance(ro, str) and (mo := _OF_RE.match(ro.strip())): ow.add(mo.group(1).upper())
+ if (oid not in ow) if ow else (not re.search(rf"\bOwner\s+{re.escape(oid)}\b", pt, _I)): return False
+ return _hts(f"{pt}\n{obj.get('release_sha') or ''}".lower(), sha.lower())
+def _crbo(raw, oid, sha):
+ txt = re.sub(r"\\u([0-9a-fA-F]{4})", lambda m: chr(int(m.group(1), 16)), raw or "")
+ low, sl = txt.lower(), sha.lower()
+ ow = {m.group(1).upper() for m in re.finditer(r"(?:Role\s*:\s*Owner\s+|\\?['\"]?owner\\?['\"]?\s*:\s*\\?['\"]?|\bOwner\s+)([A-I])\b", txt, _I)}
+ ht = _hts(low, sl)
+ if not ow: return ht
+ if oid not in ow: return False
+ if len(ow) > 1 or ht: return True
+ rk = r"(?:release\s+sha|\\?['\"]?release_sha\\?['\"]?)\s*:"
+ bnd = {m.group(1).lower() for m in re.finditer(rk + r"\s*\\?['\"]?([0-9a-fA-F]{40})\b", txt, _I)}
+ return len(bnd) != 1 or len(re.findall(rk, low)) != 1 or {s.lower() for s in re.findall(r"\b[0-9a-fA-F]{40}\b", txt)} != bnd or sl in bnd
