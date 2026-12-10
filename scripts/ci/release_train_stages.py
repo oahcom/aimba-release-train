@@ -1,0 +1,197 @@
+"""Linear orchestration stages for release_train.py (Issue #10 Stage 1)."""
+from __future__ import annotations
+
+import os
+import sys
+from dataclasses import dataclass
+from datetime import date, datetime
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+
+
+@dataclass(frozen=True)
+class TrainRunConfig:
+    repo: str; dry_run: bool; lock_path: Path; timeout_per_pr: int; batch_size: int
+    require_review_evidence: bool; chatgpt_eval_cmd: Optional[str]
+    approval_issue: Optional[int]; session_db: Optional[str]; effective_max_commits: int
+
+
+@dataclass(frozen=True)
+class PreflightContext:
+    config: TrainRunConfig; gh: Any; branch_sel: Any; target_date: date; target_now: datetime
+    today_branch: str; next_branch: str; tag_base: str; today_branch_exists: bool
+    sess_verifier: Optional[Callable[..., Tuple[bool, str]]]
+    integration_sess_verifier: Optional[Callable[..., Tuple[bool, str]]]
+    eligible: Tuple[Any, ...]; skipped: Tuple[Tuple[int, str], ...]
+
+
+@dataclass(frozen=True)
+class IntegrationAuditContext:
+    tmpdir: str; main_sha: str; integration_base_sha: str; staging_branch: str
+    active_required: Sequence[str]; integrated_prs: Tuple[Any, ...]
+    partial_batch: bool; integrated_commit_shas: Mapping[int, str]
+
+
+@dataclass(frozen=True)
+class RehearsalContext:
+    last_good_sha: str; surviving_prs: Tuple[Any, ...]
+
+
+@dataclass(frozen=True)
+class ApprovalStageResult:
+    last_good_sha: str; accepted: Tuple[int, ...]; approval_decision: Any
+    approval_diagnostics: Tuple[Dict[str, Any], ...]; impacted_module_owners: Tuple[str, ...]
+    chief_owner: str; already_promoted: bool; release_tag: Optional[str]
+
+
+@dataclass(frozen=True)
+class PromotionStageResult:
+    promoted: bool; release_tag: Optional[str]
+
+
+class BranchUnlockGuard:
+    def __init__(self, gh: Any, lp: Path, br: str, dt: date, dry: bool, rt: Any) -> None:
+        self._gh, self._lp, self._br, self._dt, self._dry, self._rt = gh, lp, br, dt, dry, rt
+        self.promoted = self.promotion_started = self.unlocked = False
+        self.active_required: Optional[Sequence[str]] = None
+
+    def mark_promotion_started(self) -> None:
+        self.promotion_started = True
+
+    def unlock_if_unpromoted(self, *, propagate_errors: bool = False) -> None:
+        if self.unlocked or self.promoted or self.promotion_started or self._dry:
+            return
+        if self._rt._tx_checkpoint_path(self._lp).exists() or not self._rt._may_unlock_unpromoted_release(self._dt):
+            return
+        try:
+            req = self.active_required if self.active_required is not None else self._rt.load_required_checks()
+            self._gh.reconcile_integration_release_protection(self._br, req, locked=False)
+            self.unlocked = True
+        except Exception as exc:
+            print(f"CRITICAL: failed to unlock {self._br} during cleanup: {exc}", file=sys.stderr)
+            if propagate_errors:
+                self.unlocked = True
+                raise
+
+
+class StagingBranchGuard:
+    def __init__(self, gh: Any, tmpdir: str, br: str, rt: Any) -> None:
+        self._gh, self._dir, self._br, self._rt = gh, tmpdir, br, rt
+        self.pushed, self.lease_sha = False, None
+
+    def push(self) -> None:
+        self.lease_sha = self._rt.push_staging_with_lease(self._gh, self._dir, self._br, self.lease_sha)
+        self.pushed = True
+
+    def cleanup(self) -> None:
+        if not self.pushed or not self.lease_sha:
+            return
+        try:
+            self._rt.delete_staging_with_lease(self._gh, self._dir, self._br, self.lease_sha, timeout=30)
+        except Exception as exc:
+            print(f"WARNING: failed to delete staging branch {self._br}: {type(exc).__name__}: {exc}", file=sys.stderr)
+
+
+def _has_db(db: Optional[str]) -> bool:
+    return bool(db and str(db).strip() and Path(db).is_file())
+
+
+def _resolve_session_verifier(cfg: TrainRunConfig, rt: Any) -> Optional[Callable[..., Tuple[bool, str]]]:
+    if cfg.require_review_evidence:
+        if not cfg.session_db or not str(cfg.session_db).strip():
+            raise RuntimeError("Strict release mode requires --session-db (Fail-Closed: cannot skip SQLite provenance verification)")
+        db_p = Path(cfg.session_db)
+        if not db_p.is_file():
+            raise RuntimeError(f"Strict release mode session provenance DB missing at {db_p} (Fail-Closed)")
+        return rt.make_sqlite_session_verifier(db_p, repo=cfg.repo)
+    if not cfg.dry_run and (cfg.chatgpt_eval_cmd or cfg.approval_issue is not None) and not _has_db(cfg.session_db):
+        raise RuntimeError("Owner approval gate requires a readable --session-db for SQLite provenance (Fail-Closed)")
+    return rt.make_sqlite_session_verifier(Path(str(cfg.session_db)), repo=cfg.repo) if _has_db(cfg.session_db) else None
+
+
+def stage_preflight_and_branch(
+    cfg: TrainRunConfig, *, release_date: Optional[date], train_status: Any, release_guard: Any, rt: Any,
+) -> Tuple[PreflightContext, BranchUnlockGuard]:
+    gh = rt.GitHubCLI(cfg.repo, dry_run=cfg.dry_run)
+    sv = _resolve_session_verifier(cfg, rt)
+    if not cfg.dry_run and cfg.chatgpt_eval_cmd:
+        env = dict(os.environ)
+        rc = rt._verify_baseline_digest(env, require_expected_sha=False)
+        if rc != 0:
+            raise RuntimeError(f"Fail-Closed preflight: baseline_digest contract check failed (exit_code={rc}, path={rt._resolve_baseline_digest_path(env)})")
+    sel = rt.resolve_target_release_branch(gh, release_date=release_date, now=rt.datetime.now(rt.CST), daily_release_branches_fn=rt.daily_release_branches)
+    td = sel.target_date
+    tnow = rt.datetime.combine(td, rt.datetime.min.time(), tzinfo=rt.CST)
+    tb, nb = sel.today_branch, sel.next_branch
+    train_status.mark_running(today_branch=tb, next_branch=nb)
+    ug = BranchUnlockGuard(gh, cfg.lock_path, tb, td, cfg.dry_run, rt)
+    isv = sv
+    if sel.today_branch_exists:
+        if not _has_db(cfg.session_db):
+            raise RuntimeError("Auditing pre-integrated release commits requires --session-db; the strict 2/2 evidence gate cannot be bypassed")
+        isv = rt.make_sqlite_session_verifier(Path(str(cfg.session_db)), repo=cfg.repo)
+        if not cfg.dry_run:
+            ug.active_required = rt.load_required_checks()
+            release_guard.callback(ug.unlock_if_unpromoted)
+    prs = gh.list_ready_prs(today_branch=tb if sel.today_branch_exists else None)
+    elig, skip = rt.select_eligible_prs(prs, require_review_evidence=cfg.require_review_evidence, session_verifier=sv)
+    return PreflightContext(cfg, gh, sel, td, tnow, tb, nb, rt.daily_release_tag(tnow), sel.today_branch_exists, sv, isv, tuple(elig), tuple(skip)), ug
+
+
+def build_dry_run_result(pf: PreflightContext, *, rt: Any) -> Dict[str, Any]:
+    cfg, warns = pf.config, []
+    for p in pf.eligible:
+        ok, reason = rt.verify_review_evidence(p.comments, p.head_sha, session_verifier=pf.sess_verifier, pr_number=p.number, repo=cfg.repo)
+        if not ok:
+            warns.append({"number": p.number, "warning": reason})
+    return {
+        "mode": "dry_run", "repo": cfg.repo, "today_branch": pf.today_branch, "next_branch": pf.next_branch,
+        "branch_selection_status": pf.branch_sel.selection_status, "carryover_from": pf.branch_sel.carryover_from,
+        "tag": pf.tag_base, "batch_size": cfg.batch_size, "max_commits": cfg.effective_max_commits,
+        "require_review_evidence": cfg.require_review_evidence, "scanned_bases": ["main", pf.today_branch],
+        "eligible_prs": [{"number": p.number, "base": p.base_branch, "title": p.title} for p in pf.eligible],
+        "skipped_prs": [{"number": n, "reason": r} for n, r in pf.skipped], "review_evidence_warnings": warns,
+    }
+
+
+def prepare_staging_workspace(
+    pf: PreflightContext, *, tmpdir: str, unlock_guard: BranchUnlockGuard, staging_guard: Any, rt: Any,
+) -> Tuple[str, Sequence[str], str, StagingBranchGuard]:
+    gh = pf.gh
+    args = ["clone", "--no-tags", "--single-branch", "--branch", "main"]
+    ref = os.environ.get("AIMBA_GIT_REFERENCE_REPO", "").strip()
+    if ref and Path(ref).exists():
+        args.extend(["--reference-if-able", ref])
+    gh._git_remote([*args, f"https://github.com/{pf.config.repo}.git", tmpdir])
+    gh._run(["git", "config", "user.name", "aimba-release-train"], cwd=tmpdir)
+    gh._run(["git", "config", "user.email", "release-train@aimba.local"], cwd=tmpdir)
+    req = rt.load_required_checks(Path(tmpdir))
+    unlock_guard.active_required = req
+    gh.reconcile_main_protection(req, locked=True)
+    main_sha = gh._run(["git", "rev-parse", "HEAD"], cwd=tmpdir).strip()
+    sbr = pf.today_branch.replace("release/", "release-staging/", 1)
+    lease = StagingBranchGuard(gh, tmpdir, sbr, rt)
+    staging_guard.callback(lease.cleanup)
+    return main_sha, req, sbr, lease
+
+
+def stage_promotion_and_rotation(
+    pf: PreflightContext, au: IntegrationAuditContext, ap: ApprovalStageResult, *,
+    on_promotion_started: Callable[[], None], ejected: List[Dict[str, Any]], rt: Any,
+) -> PromotionStageResult:
+    if ap.already_promoted:
+        return PromotionStageResult(True, ap.release_tag)
+    dec = ap.approval_decision
+    if pf.config.require_review_evidence or dec is None or not dec.approved or ap.last_good_sha == au.main_sha:
+        return PromotionStageResult(False, None)
+    tag = rt.execute_phase2_promotion_with_toctou(
+        pf.gh, pf.config.repo, au.tmpdir, pf.config.lock_path, tag_base=pf.tag_base,
+        today_branch=pf.today_branch, next_branch=pf.next_branch, main_sha=au.main_sha,
+        last_good_sha=ap.last_good_sha, accepted=list(ap.accepted), ejected=ejected,
+        skipped=list(pf.skipped), approval_decision=dec, active_required=au.active_required,
+        on_promotion_started=on_promotion_started, partial_batch=au.partial_batch,
+        format_release_notes_fn=rt.format_release_notes, run_phase2_promotion_fn=rt.run_phase2_promotion,
+        retarget_open_prs_fn=rt.retarget_open_prs, write_tx_checkpoint_fn=rt._write_tx_checkpoint,
+        clear_tx_checkpoint_fn=rt._clear_tx_checkpoint,
+    )
+    return PromotionStageResult(True, tag)
