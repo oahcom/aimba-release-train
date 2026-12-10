@@ -106,17 +106,18 @@ def promote_approved_candidates(
 
         api_fn = getattr(gh, "_run_with_transient_retry", None)
         if callable(api_fn):
-            try:
-                raw_runs = api_fn([
-                    "gh", "api",
-                    f"repos/{repo}/actions/runs?event=push&status=success&per_page=30",
-                ])
-                payload = json.loads(raw_runs or "{}")
-                for run in payload.get("workflow_runs") or ():
-                    if isinstance(run, dict):
-                        _add_candidate(str(run.get("head_sha") or ""), str(run.get("head_branch") or ""))
-            except Exception:
-                pass
+            for run_status in ("success", "in_progress", "queued"):
+                try:
+                    raw_runs = api_fn([
+                        "gh", "api",
+                        f"repos/{repo}/actions/runs?event=push&status={run_status}&per_page=30",
+                    ])
+                    payload = json.loads(raw_runs or "{}")
+                    for run in payload.get("workflow_runs") or ():
+                        if isinstance(run, dict):
+                            _add_candidate(str(run.get("head_sha") or ""), str(run.get("head_branch") or ""))
+                except Exception:
+                    pass
 
         try:
             raw = gh._git_remote(

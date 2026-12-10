@@ -21,6 +21,10 @@ if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
 import release_approval as ra
+from release_train_owner_state import (
+    ensure_owner_scope_index_schema,
+    record_owner_scope_index_row,
+)
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 DEFAULT_GEMINI_BRIDGE_URLS = "http://127.0.0.1:3391,http://127.0.0.1:3392"
@@ -210,6 +214,7 @@ def _init_receipts_db(db_file: Path) -> sqlite3.Connection:
         "BEFORE DELETE ON gemini_owner_receipts "
         "BEGIN SELECT RAISE(ABORT, 'gemini receipt cannot be deleted'); END"
     )
+    ensure_owner_scope_index_schema(con)
     con.commit()
     try:
         os.chmod(db_file, 0o600)
@@ -240,6 +245,7 @@ def dispatch_gemini_bridge_with_receipt(
     archive_path, reply_sha, archive_size = _write_immutable_archive(archives_dir, session_id, reply)
     prompt_sha = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
     con = _init_receipts_db(r_db)
+    created_at = _now_iso()
     try:
         con.execute(
             """INSERT INTO gemini_owner_receipts
@@ -249,8 +255,16 @@ def dispatch_gemini_bridge_with_receipt(
             (
                 session_id, prompt, prompt_sha, reply_sha, archive_path, reply_sha, archive_size,
                 str(payload.get("model") or model), str(payload.get("mode") or mode),
-                chosen, str(payload.get("chatId") or "").strip(), _now_iso(),
+                chosen, str(payload.get("chatId") or "").strip(), created_at,
             ),
+        )
+        record_owner_scope_index_row(
+            con,
+            session_id=session_id,
+            prompt=prompt,
+            reply=reply,
+            env=env,
+            created_at=created_at,
         )
         con.commit()
     finally:
