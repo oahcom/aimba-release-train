@@ -241,5 +241,40 @@ class TestGeminiBridgeSafeFailoverContract(unittest.TestCase):
         self.assertEqual(tried_empty, ["http://127.0.0.1:3391/send"])
 
 
+
+
+class StrictStructured502ClassifierTests(unittest.TestCase):
+    def test_rejects_free_text_error_mentioning_allowlisted_code(self) -> None:
+        exc = _http_err(
+            502,
+            b'{"error": "The request failed after dispatch; GEMINI_TASK_LIMIT was also reported."}',
+            "Bad Gateway",
+        )
+        self.assertFalse(gr._is_safe_failover_exception(exc))
+
+    def test_rejects_unrelated_json_field_mentioning_allowlisted_code(self) -> None:
+        exc = _http_err(502, b'{"detail": "EXTENSION_DISCONNECTED", "note": "TAB_NOT_FOUND"}', "Bad Gateway")
+        self.assertFalse(gr._is_safe_failover_exception(exc))
+
+    def test_rejects_non_json_plain_text_mentioning_allowlisted_code(self) -> None:
+        exc = _http_err(502, b"502 Bad Gateway: EXTENSION_DISCONNECTED after possible dispatch", "Bad Gateway")
+        self.assertFalse(gr._is_safe_failover_exception(exc))
+
+    def test_rejects_empty_and_malformed_json_bodies(self) -> None:
+        self.assertFalse(gr._is_safe_failover_exception(_http_err(502, b"", "Bad Gateway")))
+        self.assertFalse(
+            gr._is_safe_failover_exception(_http_err(502, b'{"errorCode": "EXTENSION_DISCONNECTED"', "Bad Gateway"))
+        )
+        self.assertFalse(gr._is_safe_failover_exception(_http_err(502, b'["EXTENSION_DISCONNECTED"]', "Bad Gateway")))
+
+    def test_accepts_only_exact_structured_errorCode_or_code(self) -> None:
+        self.assertTrue(gr._is_safe_failover_exception(_http_err(502, b'{"errorCode": "EXTENSION_DISCONNECTED"}', "Bad Gateway")))
+        self.assertTrue(gr._is_safe_failover_exception(_http_err(502, b'{"code": "send_button_not_ready"}', "Bad Gateway")))
+        self.assertFalse(gr._is_safe_failover_exception(_http_err(502, b'{"errorCode": "BRIDGE_ERROR"}', "Bad Gateway")))
+        self.assertFalse(
+            gr._is_safe_failover_exception(_http_err(502, b'{"errorCode": "EXTENSION_DISCONNECTED_EXTRA"}', "Bad Gateway"))
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

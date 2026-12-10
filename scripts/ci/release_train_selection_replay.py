@@ -310,6 +310,8 @@ def _resolve_unverified_isolation(
     if not kept_verified:
         raise IntegrationAuditBlockedError(unverified_integrated)
     if batch_state is not None:
+        batch_state.setdefault("prefix_truncated", bool(batch_state.get("partial_batch")))
+        batch_state["has_isolated_commits"] = True
         batch_state["partial_batch"] = True
     return kept_verified, isolated_unverified, True
 

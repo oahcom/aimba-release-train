@@ -173,7 +173,7 @@ class P02ForwardFixBundleExpansionTests(unittest.TestCase):
             ):
                 rc = release_train.main(["--lock-file", lock, "--status-file", status_file])
 
-            self.assertEqual(rc, 1)
+            self.assertEqual(rc, release_train.BLOCKED_EXIT_CODE)
             payload = json.loads(buf.getvalue())
             self.assertEqual(payload["status"], "blocked")
             self.assertTrue(payload["blocked"])
