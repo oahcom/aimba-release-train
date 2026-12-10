@@ -20,6 +20,7 @@ from scripts.ci.release_train_evidence import (
 from scripts.ci.release_train_forward_fix import (
     chunk_atomic_units,
     enforce_atomic_max_commits_prefix,
+    fetch_tail_commit_comments,
     expand_rejected_prs_for_atomic_bundles,
     group_atomic_candidate_units,
     parse_supersedes_commits,
@@ -515,6 +516,57 @@ class ForwardFixTopologyAndAtomicityTest(unittest.TestCase):
         self.assertEqual([f.pr_number for f in ejected2], [3066, 3139])
         self.assertIn("atomic_bundle_aborted", ejected2[0].reason)
 
+
+
+    def test_fetch_tail_commit_comments_fail_closed_and_fallback(self) -> None:
+        from scripts.ci.release_train_integration import extract_pr_numbers_from_commits
+
+        # 1) Transient GitHub error on primary + reverse lookup fails closed
+        with self.assertRaises(RuntimeError) as ctx1:
+            fetch_tail_commit_comments(
+                self.c_fix,
+                get_subject=lambda _s: "fix: forward-fix (#3139)",
+                extract_pr_numbers=extract_pr_numbers_from_commits,
+                get_pr_metadata=lambda _n: (_ for _ in ()).throw(RuntimeError("gh 502")),
+                resolve_pr_number=lambda _s: 3139,
+            )
+        self.assertIn("Fail-Closed", str(ctx1.exception))
+
+        # 2) Mismatched mergeCommit.oid fails closed (cannot silently return empty comments)
+        wrong_meta = self._pr_meta(3139, self.c0, [])
+        with self.assertRaises(RuntimeError) as ctx2:
+            fetch_tail_commit_comments(
+                self.c_fix,
+                get_subject=lambda _s: "fix: forward-fix (#3139)",
+                extract_pr_numbers=extract_pr_numbers_from_commits,
+                get_pr_metadata=lambda _n: wrong_meta,
+                resolve_pr_number=lambda _s: 3139,
+            )
+        self.assertIn("metadata mismatch", str(ctx2.exception))
+
+        # 3) Unresolved reverse lookup fails closed
+        with self.assertRaises(RuntimeError) as ctx3:
+            fetch_tail_commit_comments(
+                self.c_fix,
+                get_subject=lambda _s: "fix: forward-fix without suffix",
+                extract_pr_numbers=extract_pr_numbers_from_commits,
+                get_pr_metadata=lambda _n: self._pr_meta(3139, self.c_fix, []),
+                resolve_pr_number=lambda _s: None,
+            )
+        self.assertIn("cannot resolve PR metadata", str(ctx3.exception))
+
+        # 4) Issue suffix (#999) falls back cleanly to authoritative reverse lookup (#3139)
+        fix_marker = self._good_marker(self.c_fix, [self.c_old])
+        metas = {3139: self._pr_meta(3139, self.c_fix, [fix_marker])}
+        comments = fetch_tail_commit_comments(
+            self.c_fix,
+            get_subject=lambda _s: "fix: resolve issue (#999)",
+            extract_pr_numbers=extract_pr_numbers_from_commits,
+            get_pr_metadata=lambda n: metas[n],
+            resolve_pr_number=lambda _s: 3139,
+        )
+        self.assertEqual(len(comments), 1)
+        self.assertIn(self.c_old, comments[0]["body"])
 
 if __name__ == "__main__":
     unittest.main()

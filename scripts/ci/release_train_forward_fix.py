@@ -459,3 +459,65 @@ def expand_rejected_prs_for_atomic_bundles(
         if any(p in rejected_set for p in unit_prs):
             expanded_set.update(unit_prs)
     return [int(c.pr_number) for c in candidates if int(c.pr_number) in expanded_set]
+
+
+def fetch_tail_commit_comments(
+    tail_sha: str,
+    *,
+    get_subject: Callable[[str], str],
+    extract_pr_numbers: Callable[[Sequence[str]], List[int]],
+    get_pr_metadata: Callable[[int], Any],
+    resolve_pr_number: Callable[[str], Optional[int]],
+) -> Sequence[Any]:
+    """Fail-Closed PR comment lookup for a tail commit during max_commits truncation."""
+    clean_sha = str(tail_sha or "").strip().lower()
+    if not _HEX40_RE.fullmatch(clean_sha):
+        raise RuntimeError(f"Fail-Closed: invalid tail commit SHA {tail_sha!r} during max_commits truncation")
+
+    def _validated_comments(meta: Any) -> Optional[Sequence[Any]]:
+        if not isinstance(meta, Mapping):
+            return None
+        merge_obj = meta.get("mergeCommit")
+        oid = str(merge_obj.get("oid") or "").strip().lower() if isinstance(merge_obj, Mapping) else ""
+        if oid != clean_sha:
+            return None
+        comments = meta.get("comments")
+        if comments is None:
+            return ()
+        if not isinstance(comments, Sequence) or isinstance(comments, (str, bytes, bytearray)):
+            raise RuntimeError(f"Fail-Closed: malformed comments metadata for tail commit {clean_sha[:12]}")
+        return comments
+
+    subject = str(get_subject(clean_sha) or "").strip()
+    nums = extract_pr_numbers([subject])
+    if nums:
+        try:
+            cand = get_pr_metadata(nums[0])
+        except Exception:
+            cand = None
+        verified_comments = _validated_comments(cand)
+        if verified_comments is not None:
+            return verified_comments
+
+    try:
+        pr_num = resolve_pr_number(clean_sha)
+    except Exception as exc:
+        raise RuntimeError(
+            f"Fail-Closed: reverse PR lookup failed for tail commit {clean_sha[:12]}: {exc}"
+        ) from exc
+    if not isinstance(pr_num, int) or isinstance(pr_num, bool) or pr_num <= 0:
+        raise RuntimeError(
+            f"Fail-Closed: cannot resolve PR metadata for tail commit {clean_sha[:12]} during max_commits truncation"
+        )
+    try:
+        meta = get_pr_metadata(pr_num)
+    except Exception as exc:
+        raise RuntimeError(
+            f"Fail-Closed: failed to fetch PR #{pr_num} metadata for tail commit {clean_sha[:12]}: {exc}"
+        ) from exc
+    verified_comments = _validated_comments(meta)
+    if verified_comments is None:
+        raise RuntimeError(
+            f"Fail-Closed: tail commit {clean_sha[:12]} metadata mismatch or missing mergeCommit for PR #{pr_num}"
+        )
+    return verified_comments
