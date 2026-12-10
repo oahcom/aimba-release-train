@@ -398,6 +398,65 @@ class P12StatusSignalAndStalePidTests(unittest.TestCase):
                         finally:
                             os.close(check_fd)
 
+    def test_signal_during_exit_terminal_persistence_completes_before_delivery(self) -> None:
+        import fcntl
+
+        orig_flock = fcntl.flock
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            with self.subTest(sig=sig.name):
+                with tempfile.TemporaryDirectory() as td:
+                    lock = str(Path(td) / "train.lock")
+                    status_path = Path(td) / "status.json"
+                    delivered: list[tuple[int, str]] = []
+                    prev_outer = signal.getsignal(sig)
+
+                    def _outer_handler(signum: int, _frame: Any) -> None:
+                        disk = json.loads(status_path.read_text(encoding="utf-8"))
+                        delivered.append((signum, disk["state"]))
+
+                    signal.signal(sig, _outer_handler)
+                    try:
+                        in_exit = {"armed": False, "sent": False}
+
+                        def _inject_on_exit_flock(fd: int, op: int, _sig=sig):
+                            res = orig_flock(fd, op)
+                            if in_exit["armed"] and op == fcntl.LOCK_EX and not in_exit["sent"]:
+                                in_exit["sent"] = True
+                                os.kill(os.getpid(), _sig)
+                            return res
+
+                        with mock.patch.object(rts.fcntl, "flock", side_effect=_inject_on_exit_flock):
+                            with rts.train_status_scope(lock, status_file=str(status_path)) as scope:
+                                scope.mark_running("release/2026-12-10", "release/2026-12-11")
+                                scope.mark_finished(state="succeeded", phase="promoted")
+                                in_exit["armed"] = True
+
+                        self.assertTrue(in_exit["sent"])
+                        final_disk = json.loads(status_path.read_text(encoding="utf-8"))
+                        self.assertEqual(final_disk["state"], "succeeded")
+                        self.assertEqual(final_disk["phase"], "promoted")
+                        # Pending signal was delivered to restored outer handler AFTER status persisted.
+                        self.assertEqual(delivered, [(int(sig), "succeeded")])
+                    finally:
+                        signal.signal(sig, prev_outer)
+
+    def test_oversized_pid_does_not_raise_overflow_or_reconcile(self) -> None:
+        for bad_pid in (2**31, 10**30):
+            with self.subTest(bad_pid=bad_pid):
+                self.assertFalse(rts._is_pid_alive(bad_pid))
+                with tempfile.TemporaryDirectory() as td:
+                    status_path = Path(td) / "status.json"
+                    status_path.write_text(
+                        json.dumps({"state": "running", "phase": "started", "pid": bad_pid}),
+                        encoding="utf-8",
+                    )
+                    got = rts.read_train_status(status_path, check_pid=True, reconcile_stale=True)
+                    self.assertIsNotNone(got)
+                    self.assertEqual(got["state"], "running")
+                    disk = json.loads(status_path.read_text(encoding="utf-8"))
+                    self.assertEqual(disk["state"], "running")
+                    self.assertEqual(disk["pid"], bad_pid)
+
 
 class _RealGitGH:
     """Minimal real-git remote adapter for bare-Git promotion split tests."""

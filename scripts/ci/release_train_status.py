@@ -31,6 +31,7 @@ except ImportError:
 DEFAULT_STATUS_FILE = "/var/lib/aimba-release-train/status.json"
 MAX_LOCK_HOLD_SECONDS = 5400
 NON_SUCCESS_TRAIN_STATES = frozenset({"blocked", "failed", "aborted", "interrupted"})
+_MAX_VALID_PID = (1 << 31) - 1
 
 
 class TrainSignalAbort(SystemExit):
@@ -48,12 +49,12 @@ class TrainSignalAbort(SystemExit):
 
 def _is_pid_alive(pid: Any) -> bool:
     """Return True if ``pid`` is a positive int matching a live (or non-ESRCH) OS process."""
-    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0 or pid > _MAX_VALID_PID:
         return False
     try:
         os.kill(pid, 0)
         return True
-    except ProcessLookupError:
+    except (OverflowError, ProcessLookupError):
         return False
     except OSError as exc:
         return exc.errno != errno.ESRCH
@@ -64,7 +65,7 @@ def _reconcile_stale_running_payload(data: Dict[str, Any]) -> Optional[Dict[str,
     if str(data.get("state") or "").strip().lower() != "running":
         return None
     pid = data.get("pid")
-    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0 or pid > _MAX_VALID_PID:
         return None
     if _is_pid_alive(pid):
         return None
@@ -414,6 +415,18 @@ class _TrainStatusScope:
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        prev_sigmask = None
+        can_mask = (
+            hasattr(signal, "pthread_sigmask")
+            and threading.current_thread() is threading.main_thread()
+        )
+        if can_mask:
+            try:
+                prev_sigmask = signal.pthread_sigmask(
+                    signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGINT}
+                )
+            except (OSError, ValueError):
+                prev_sigmask = None
         try:
             if self.dry_run or not self.running:
                 return False
@@ -444,6 +457,11 @@ class _TrainStatusScope:
                 pass
         finally:
             self._restore_signal_handlers()
+            if prev_sigmask is not None:
+                try:
+                    signal.pthread_sigmask(signal.SIG_SETMASK, prev_sigmask)
+                except (OSError, ValueError):
+                    pass
 
         return False
 
