@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import uuid
 from datetime import datetime
@@ -10,8 +11,12 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from release_train_owner_rejection import notify_rejected_integrated_prs
-from release_train_promotion_split import PromotionCandidate, PromotionSplitResult, promote_decoupled_batch
+from release_train_promotion_split import (
+    PromotionCandidate, PromotionSplitResult, _invoke_owner_approval_callback, promote_decoupled_batch,
+)
 from release_train_selection import evaluate_checks
+
+_REUSABLE_SPLIT_BRANCH_RE = re.compile(r"^release-staging/split-\d{4}-\d{2}-\d{2}-[0-9a-f]{6,16}$")
 
 
 def promote_approved_candidates(
@@ -97,7 +102,10 @@ def promote_approved_candidates(
             if (
                 len(sha_cand) == 40
                 and all(c in "0123456789abcdef" for c in sha_cand)
-                and branch_name.startswith(f"{split_prefix}-")
+                and (
+                    branch_name.startswith(f"{split_prefix}-")
+                    or _REUSABLE_SPLIT_BRANCH_RE.fullmatch(branch_name) is not None
+                )
                 and branch_name != staging_branch
                 and sha_cand not in seen_shas
             ):
@@ -116,35 +124,54 @@ def promote_approved_candidates(
                     for run in payload.get("workflow_runs") or ():
                         if isinstance(run, dict):
                             _add_candidate(str(run.get("head_sha") or ""), str(run.get("head_branch") or ""))
-                except Exception:
-                    pass
+                except Exception as exc:
+                    print(
+                        f"WARNING: failed to query actions/runs (status={run_status}) for reusable staging SHAs: "
+                        f"{type(exc).__name__}: {exc}",
+                        file=sys.stderr,
+                    )
 
         try:
             raw = gh._git_remote(
-                ["ls-remote", "--heads", "origin", f"refs/heads/{split_prefix}-*"],
+                ["ls-remote", "--heads", "origin", "refs/heads/release-staging/split-*"],
                 cwd=repo_dir,
             )
             for line in (raw or "").splitlines():
                 parts = line.strip().split()
                 if len(parts) == 2 and parts[1].startswith("refs/heads/"):
                     _add_candidate(parts[0], parts[1][len("refs/heads/"):])
-        except Exception:
-            pass
+        except Exception as exc:
+            print(
+                f"WARNING: failed to list remote reusable staging branches ({split_prefix}-*): "
+                f"{type(exc).__name__}: {exc}",
+                file=sys.stderr,
+            )
 
         if not found:
             return ()
+        found.sort(key=lambda item: (0 if item[1].startswith(f"{split_prefix}-") else 1))
         success_shas: List[str] = []
         pending_shas: List[str] = []
         for sha_cand, branch_name in found[:8]:
             try:
                 gh._git_remote(["fetch", "--no-tags", "origin", sha_cand], cwd=repo_dir)
-            except Exception:
+            except Exception as exc:
+                print(
+                    f"WARNING: failed to fetch reusable staging commit {sha_cand[:12]} ({branch_name}): "
+                    f"{type(exc).__name__}: {exc}",
+                    file=sys.stderr,
+                )
                 continue
             state = "PENDING"
             try:
                 runs = gh.get_check_runs(sha_cand)
                 state, _details = evaluate_checks(runs, required=required_checks)
-            except Exception:
+            except Exception as exc:
+                print(
+                    f"WARNING: failed to read check-runs for reusable staging commit {sha_cand[:12]} ({branch_name}): "
+                    f"{type(exc).__name__}: {exc}",
+                    file=sys.stderr,
+                )
                 state = "PENDING"
             if state == "FAILURE":
                 continue
@@ -221,6 +248,27 @@ def promote_approved_candidates(
         if existing_ref.strip():
             raise RuntimeError(f"Fail-Closed: split CI staging branch already exists: {staging_branch}")
         reusable_shas = _discover_reusable_staging_shas()
+
+        def _owner_approval_with_real_branch(
+            target_sha: str,
+            prepared_prs: Sequence[int],
+            split_staging_branch: Optional[str] = None,
+            partial_batch: bool = False,
+        ) -> Tuple[str, Any, Sequence[int]]:
+            clean_target = str(target_sha or "").strip().lower()
+            effective_branch = (
+                reusable_remote_shas[clean_target]
+                if clean_target in reused_verified_shas and clean_target in reusable_remote_shas
+                else (split_staging_branch or staging_branch)
+            )
+            return _invoke_owner_approval_callback(
+                owner_approval_callback,
+                target_sha,
+                prepared_prs,
+                effective_branch,
+                partial_batch=bool(partial_batch),
+            )
+
         return promote_decoupled_batch(
             gh,
             repo=repo,
@@ -241,7 +289,7 @@ def promote_approved_candidates(
             run_phase2_promotion_fn=run_phase2_promotion,
             on_promotion_started=on_promotion_started,
             fetch_candidate_commit=fetch_candidate_commit,
-            owner_approval_callback=owner_approval_callback,
+            owner_approval_callback=_owner_approval_with_real_branch,
             staging_branch=staging_branch,
             partial_batch=partial_batch,
             sync_staging_ref=sync_staging_ref,

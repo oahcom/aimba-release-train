@@ -275,24 +275,36 @@ def _maybe_create_today_branch(
     errors: List[str],
     warnings: List[str],
 ) -> bool:
-    """Auto-create today's release branch from main only when all prior release/* have ahead == 0."""
-    for branch in historical_branches:
+    """Auto-create today's release branch from the latest prior release/* (or main when behind/empty)."""
+    today_date = date.fromisoformat(today_branch.removeprefix("release/"))
+    prior = sorted(
+        (date.fromisoformat(b.removeprefix("release/")), b)
+        for b in historical_branches
+        if re.fullmatch(r"release/\d{4}-\d{2}-\d{2}", b) and date.fromisoformat(b.removeprefix("release/")) < today_date
+    )
+    base_ref = "main"
+    if prior:
+        prev_branch = prior[-1][1]
         try:
-            cmp_res = gh.compare_branches("main", branch)
+            cmp_res = gh.compare_branches("main", prev_branch)
         except Exception as exc:
-            warnings.append(f"defer creating {today_branch}: failed to compare {branch} against main ({exc})")
+            warnings.append(f"defer creating {today_branch}: failed to compare {prev_branch} against main ({exc})")
             return False
         ahead = cmp_res.get("ahead_by") if isinstance(cmp_res, dict) else None
-        if type(ahead) is not int or ahead != 0:
+        behind = cmp_res.get("behind_by") if isinstance(cmp_res, dict) else None
+        if type(ahead) is not int or ahead < 0 or type(behind) is not int or behind < 0:
+            warnings.append(f"defer creating {today_branch}: invalid compare counts for {prev_branch}")
             return False
+        base_ref = "main" if (ahead == 0 and behind > 0) else prev_branch
     try:
-        main_sha = gh.get_branch_sha("main")
+        base_sha = gh.get_branch_sha(base_ref)
     except Exception as exc:
-        warnings.append(f"defer creating {today_branch}: failed to resolve main SHA ({exc})")
+        warnings.append(f"defer creating {today_branch}: failed to resolve {base_ref} SHA ({exc})")
         return False
-    if not isinstance(main_sha, str) or not main_sha.strip():
+    if not isinstance(base_sha, str) or not base_sha.strip():
+        warnings.append(f"defer creating {today_branch}: empty SHA for {base_ref}")
         return False
-    target_sha = main_sha.strip()
+    target_sha = base_sha.strip()
     try:
         created = gh.ensure_branch(today_branch, target_sha)
     except Exception as exc:

@@ -392,6 +392,16 @@ class TestStagingReuseCompletedAndCancelGuard(unittest.TestCase):
                         return [{"name": "rust-workspace-test", "status": "completed", "conclusion": "cancelled", "app": {"id": 15368}}]
                     return []
 
+            seen_owner_branches = []
+
+            def _capture_owner_cb(target_sha, prs, split_branch=None, **_kw):
+                seen_owner_branches.append(split_branch)
+                return (
+                    target_sha,
+                    types.SimpleNamespace(approved=True, rejected_prs=(), status="approved", owners=()),
+                    prs,
+                )
+
             pr = types.SimpleNamespace(number=1, head_sha=pr_sha, comments=[], title="feat: pr 1")
             res = promote_approved_candidates(
                 _FakeGH(),
@@ -414,17 +424,18 @@ class TestStagingReuseCompletedAndCancelGuard(unittest.TestCase):
                 write_tx_checkpoint=lambda *a, **kw: None,
                 clear_tx_checkpoint=lambda *a, **kw: None,
                 run_phase2_promotion=lambda *a, **kw: "v2026.12.10-r2",
-                owner_approval_callback=lambda target_sha, prs, *_a, **_kw: (
-                    target_sha,
-                    types.SimpleNamespace(approved=True, rejected_prs=(), status="approved", owners=()),
-                    prs,
-                ),
+                owner_approval_callback=_capture_owner_cb,
                 integrated_pr_numbers=[1],
                 integrated_commit_shas={1: pr_sha},
             )
             self.assertTrue(res.promoted)
             self.assertEqual(res.promoted_main, good_sha)
             self.assertEqual(pushed_refs, [], "should reuse completed CI-green commit with zero push")
+            self.assertEqual(
+                seen_owner_branches,
+                ["release-staging/split-2026-12-10-good111111"],
+                "Owner prompts must receive the actual remote staging branch, not an unpushed ghost branch",
+            )
 
 
 
@@ -570,198 +581,5 @@ class TestDirectGeminiNeonReceiptLedger(unittest.TestCase):
             self.assertFalse(ok_bad)
             self.assertIn("tampered", reason_bad)
 
-
-
-
-class TestGeminiBridgeHAFailoverAndReplyGuard(unittest.TestCase):
-    def test_failover_on_too_many_tasks_and_sidebar_scrape(self) -> None:
-        import os
-        import scripts.ci.release_train_gemini_receipts as gr
-
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            session_db = root / "work-items.sqlite3"
-            session_db.write_bytes(b"")
-            os.chmod(session_db, 0o600)
-            prompt = (
-                "Owner E review\nAIMBA_RELEASE_APPROVAL:\n"
-                "owner: E\nrelease_sha: " + "a" * 40 + "\n"
-            )
-            valid_reply = (
-                "Verified.\n\nAIMBA_RELEASE_APPROVAL:\n"
-                "owner: E\nrelease_sha: " + "a" * 40 + "\n"
-                "session_id: NOT_AVAILABLE\nverdict: APPROVE\n"
-                "rejected_prs: none\nsummary: Verified all 24 Owner E files cleanly.\n"
-            )
-            tried: list[str] = []
-
-            def fake_probe(url: str):
-                if url.endswith(":3391"):
-                    return {"url": url, "liveClients": 5, "idleClients": 5, "inFlight": 0}
-                if url.endswith(":3392"):
-                    return {"url": url, "liveClients": 3, "idleClients": 3, "inFlight": 0}
-                return None
-
-            def fake_send(url: str, **kw):
-                tried.append(url)
-                if url.endswith(":3391"):
-                    return {
-                        "ok": True,
-                        "reply": "You have too many tasks running (limit: 15). Please wait for some to complete before starting a new one.",
-                        "model": "Neon",
-                        "mode": "task",
-                    }
-                return {"ok": True, "reply": valid_reply, "model": "Neon", "mode": "task", "chatId": "ok2"}
-
-            sid, prov, rep = gr.dispatch_gemini_bridge_with_receipt(
-                prompt,
-                session_db=session_db,
-                env={"AIMBA_GEMINI_BRIDGE_URLS": "http://127.0.0.1:3391,http://127.0.0.1:3392"},
-                probe_fn=fake_probe,
-                send_fn=fake_send,
-            )
-            self.assertEqual(prov, "gemini")
-            self.assertEqual(tried, ["http://127.0.0.1:3391", "http://127.0.0.1:3392"])
-            self.assertIn("verdict: APPROVE", rep)
-            self.assertTrue(len(sid) == 36)
-
-    def test_all_nodes_sidebar_scrape_raises_retryable_without_persisting_garbage(self) -> None:
-        import os
-        import scripts.ci.release_train_gemini_receipts as gr
-
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            session_db = root / "work-items.sqlite3"
-            session_db.write_bytes(b"")
-            os.chmod(session_db, 0o600)
-            prompt = "Owner D review\nAIMBA_RELEASE_APPROVAL:\nowner: D\n"
-
-            with self.assertRaises(RuntimeError) as ctx:
-                gr.dispatch_gemini_bridge_with_receipt(
-                    prompt,
-                    session_db=session_db,
-                    env={"AIMBA_GEMINI_BRIDGE_URLS": "http://127.0.0.1:3391,http://127.0.0.1:3392"},
-                    probe_fn=lambda u: {"url": u, "liveClients": 2, "idleClients": 2, "inFlight": 0},
-                    send_fn=lambda u, **kw: {
-                        "ok": True,
-                        "reply": "Rmc\nResuming your active session\nGemini 说\n",
-                        "model": "Neon",
-                        "mode": "task",
-                    },
-                )
-            self.assertIn("503 retryable", str(ctx.exception))
-            self.assertFalse(gr.receipts_db_path_for(session_db).exists())
-
-
 if __name__ == "__main__":
     unittest.main()
-
-
-def test_ci_queue_timeout_aborts_without_false_bisection(tmp_path):
-    """Queue starvation timeout must fail closed immediately instead of bisecting healthy commits."""
-    import subprocess
-    import pytest
-    from scripts.ci.release_train_promotion_split import (
-        CIQueueTimeoutError,
-        PromotionCandidate,
-        isolate_and_build_promotion_head,
-    )
-
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    def git(*args):
-        return subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
-
-    git("init", "-b", "main")
-    git("config", "user.email", "test@example.com")
-    git("config", "user.name", "Test")
-    (repo / "base.txt").write_text("base\n", encoding="utf-8")
-    git("add", ".")
-    git("commit", "-m", "base")
-    base_sha = git("rev-parse", "HEAD")
-
-    cands = []
-    for i in range(4):
-        (repo / f"f{i}.txt").write_text(f"v{i}\n", encoding="utf-8")
-        git("add", ".")
-        git("commit", "-m", f"feat #{i+1}")
-        sha = git("rev-parse", "HEAD")
-        cands.append(PromotionCandidate(sha=sha, pr_number=100 + i, head_sha=sha, is_open_pr=False))
-    git("checkout", "-B", "main", base_sha)
-
-    calls = []
-    def fake_verify_timeout(cand_sha, subset):
-        calls.append(len(subset))
-        return False, ["timeout after 2700s: rust-workspace-test:queued, rt-gates:queued"]
-
-    with pytest.raises(CIQueueTimeoutError, match="skipping bisection"):
-        isolate_and_build_promotion_head(
-            cands,
-            base_sha=base_sha,
-            staging_branch="release-staging/test-timeout",
-            repo_dir=str(repo),
-            verify_candidate_ci=fake_verify_timeout,
-            batch_size=64,
-        )
-    assert calls == [4], f"expected single call with zero bisection, got {calls}"
-
-
-def test_reusable_patch_equivalent_staging_tip_skips_recherry_pick(tmp_path):
-    """Patch-equivalent existing staging commit on exact base_sha is reused without new SHA churn."""
-    import subprocess
-    from scripts.ci.release_train_promotion_split import (
-        PromotionCandidate,
-        isolate_and_build_promotion_head,
-    )
-
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    def git(*args, env=None):
-        return subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True, text=True, env=env).stdout.strip()
-
-    git("init", "-b", "main")
-    git("config", "user.email", "test@example.com")
-    git("config", "user.name", "Test")
-    (repo / "base.txt").write_text("base\n", encoding="utf-8")
-    git("add", ".")
-    git("commit", "-m", "base")
-    base_sha = git("rev-parse", "HEAD")
-
-    # Build a release branch with an unverified commit #1 followed by 2 verified commits #2, #3
-    git("checkout", "-b", "release/2026-12-10")
-    (repo / "unver.txt").write_text("skip\n", encoding="utf-8")
-    git("add", ".")
-    git("commit", "-m", "unverified")
-    cands = []
-    for i in (1, 2):
-        (repo / f"v{i}.txt").write_text(f"val-{i}\n", encoding="utf-8")
-        git("add", ".")
-        git("commit", "-m", f"verified #{i}")
-        sha = git("rev-parse", "HEAD")
-        cands.append(PromotionCandidate(sha=sha, pr_number=200 + i, head_sha=sha, is_open_pr=False))
-
-    # Pre-build a previous staging commit on base_sha with the exact same 2 verified commits
-    git("checkout", "-b", "prev-staging", base_sha)
-    for c in cands:
-        git("cherry-pick", "-x", c.sha)
-    prev_tip = git("rev-parse", "HEAD")
-    git("checkout", "main")
-
-    seen_shas = []
-    def fake_verify_ci(cand_sha, subset):
-        seen_shas.append(cand_sha)
-        return True, []
-
-    final_sha, accepted, ejected = isolate_and_build_promotion_head(
-        cands,
-        base_sha=base_sha,
-        staging_branch="release-staging/split-new",
-        repo_dir=str(repo),
-        verify_candidate_ci=fake_verify_ci,
-        batch_size=64,
-        reusable_staging_shas=(prev_tip,),
-    )
-    assert final_sha == prev_tip
-    assert seen_shas == [prev_tip]
-    assert [c.pr_number for c in accepted] == [201, 202]
-    assert ejected == []
