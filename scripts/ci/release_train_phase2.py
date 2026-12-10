@@ -99,6 +99,8 @@ def _is_branch_content_absorbed_in_main(
     """Fail-Closed check whether all file changes in branch_name are identically absorbed in main."""
     if not isinstance(main_compare, dict):
         return False, "invalid_compare_payload"
+    if main_compare.get("too_large") or main_compare.get("truncated"):
+        return False, "compare_payload_truncated"
     ahead_by = main_compare.get("ahead_by")
     if isinstance(ahead_by, bool) or not isinstance(ahead_by, int) or ahead_by <= 0:
         return False, f"invalid_ahead_by:{ahead_by!r}"
@@ -219,7 +221,7 @@ def resolve_target_release_branch(
             if not subsumed:
                 active_pending.append(item)
         pending = active_pending
-    if len(pending) >= 2:
+    if pending:
         # Filter out historical orphan branches whose commits were replayed into main under
         # different SHAs (ahead_by > 0 topologically, but all changed files are proven
         # identically absorbed in main). Strictly Fail-Closed on any uncertainty or API error.

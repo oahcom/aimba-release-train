@@ -25,6 +25,10 @@ SHA_MAIN = "f" * 40
 BASE_MAIN = {"sha": SHA_MAIN}
 
 
+def _cmp(files: list[Dict[str, Any]], ahead: int = 1, **extra: Any) -> Dict[str, Any]:
+    return {"ahead_by": ahead, "total_commits": ahead, "base_commit": BASE_MAIN, "files": files, **extra}
+
+
 class _FakeGH:
     def __init__(
         self,
@@ -156,14 +160,8 @@ class TestPhase2CarryoverOrphanAbsorption(unittest.TestCase):
         gh_removed = _FakeGH(
             branches={"release/2026-12-06", "release/2026-12-10"},
             compares={
-                ("main", "release/2026-12-06"): {
-                    "ahead_by": 1, "total_commits": 1, "base_commit": BASE_MAIN,
-                    "files": [{"filename": "obsolete.txt", "status": "removed", "sha": SHA_A}],
-                },
-                ("main", "release/2026-12-10"): {
-                    "ahead_by": 2, "total_commits": 2, "base_commit": BASE_MAIN,
-                    "files": [{"filename": "active.txt", "status": "modified", "sha": SHA_B}],
-                },
+                ("main", "release/2026-12-06"): _cmp([{"filename": "obsolete.txt", "status": "removed", "sha": SHA_A}]),
+                ("main", "release/2026-12-10"): _cmp([{"filename": "active.txt", "status": "modified", "sha": SHA_B}], ahead=2),
                 ("release/2026-12-10", "release/2026-12-06"): {"ahead_by": 1},
             },
             main_contents={
@@ -188,10 +186,7 @@ class TestPhase2CarryoverOrphanAbsorption(unittest.TestCase):
                         }
                     ],
                 },
-                ("main", "release/2026-12-10"): {
-                    "ahead_by": 2, "total_commits": 2, "base_commit": BASE_MAIN,
-                    "files": [{"filename": "active.txt", "status": "modified", "sha": SHA_B}],
-                },
+                ("main", "release/2026-12-10"): _cmp([{"filename": "active.txt", "status": "modified", "sha": SHA_B}], ahead=2),
                 ("release/2026-12-10", "release/2026-12-06"): {"ahead_by": 1},
             },
             main_contents={
@@ -216,14 +211,8 @@ class TestPhase2CarryoverOrphanAbsorption(unittest.TestCase):
             gh = _FakeGH(
                 branches={"release/2026-12-06", "release/2026-12-10"},
                 compares={
-                    ("main", "release/2026-12-06"): {
-                        "ahead_by": 1, "total_commits": 1, "base_commit": BASE_MAIN,
-                        "files": [{"filename": "a.py", "status": "modified", "sha": SHA_A}],
-                    },
-                    ("main", "release/2026-12-10"): {
-                        "ahead_by": 3, "total_commits": 3, "base_commit": BASE_MAIN,
-                        "files": [{"filename": "b.py", "status": "modified", "sha": SHA_B}],
-                    },
+                    ("main", "release/2026-12-06"): _cmp([{"filename": "a.py", "status": "modified", "sha": SHA_A}]),
+                    ("main", "release/2026-12-10"): _cmp([{"filename": "b.py", "status": "modified", "sha": SHA_B}], ahead=3),
                     ("release/2026-12-10", "release/2026-12-06"): {"ahead_by": 1},
                 },
                 main_contents={"a.py": bad_val, "b.py": {"type": "file", "sha": SHA_C}},
@@ -251,9 +240,18 @@ class TestPhase2CarryoverOrphanAbsorption(unittest.TestCase):
         self.assertTrue(ok)
         self.assertEqual(reason, "zero_diff_tree_equal")
 
+        # Truncated / too_large compare payload -> Fail-Closed even if listed files match
+        for flag in ("too_large", "truncated"):
+            ok, reason = _is_branch_content_absorbed_in_main(
+                gh, "release/2026-12-06",
+                _cmp([{"filename": "a.py", "status": "modified", "sha": SHA_A}], **{flag: True}),
+            )
+            self.assertFalse(ok)
+            self.assertEqual(reason, "compare_payload_truncated")
+
         # Empty files without verifiable tree equality -> Fail-Closed
         ok, reason = _is_branch_content_absorbed_in_main(
-            gh, "release/2026-12-06", {"ahead_by": 1, "total_commits": 1, "base_commit": BASE_MAIN, "files": []}
+            gh, "release/2026-12-06", _cmp([])
         )
         self.assertFalse(ok)
         self.assertEqual(reason, "empty_files_unverifiable")
@@ -285,14 +283,14 @@ class TestPhase2CarryoverOrphanAbsorption(unittest.TestCase):
         # Self-rename (previous_filename == filename) -> Fail-Closed
         ok, reason = _is_branch_content_absorbed_in_main(
             gh, "release/2026-12-06",
-            {"ahead_by": 1, "total_commits": 1, "base_commit": BASE_MAIN, "files": [{"filename": "a.py", "previous_filename": "a.py", "status": "renamed", "sha": SHA_A}]},
+            _cmp([{"filename": "a.py", "previous_filename": "a.py", "status": "renamed", "sha": SHA_A}]),
         )
         self.assertFalse(ok)
         self.assertIn("malformed_self_rename", reason)
 
         # Exceeding commit / file bounds -> Fail-Closed
         ok, _ = _is_branch_content_absorbed_in_main(
-            gh, "release/2026-12-06", {"ahead_by": MAX_ABSORPTION_CHECK_COMMITS + 1, "total_commits": MAX_ABSORPTION_CHECK_COMMITS + 1, "base_commit": BASE_MAIN, "files": []}
+            gh, "release/2026-12-06", _cmp([], ahead=MAX_ABSORPTION_CHECK_COMMITS + 1)
         )
         self.assertFalse(ok)
         too_many_files = [
@@ -300,7 +298,7 @@ class TestPhase2CarryoverOrphanAbsorption(unittest.TestCase):
             for i in range(MAX_ABSORPTION_CHECK_FILES + 1)
         ]
         ok, reason = _is_branch_content_absorbed_in_main(
-            gh, "release/2026-12-06", {"ahead_by": 1, "total_commits": 1, "base_commit": BASE_MAIN, "files": too_many_files}
+            gh, "release/2026-12-06", _cmp(too_many_files)
         )
         self.assertFalse(ok)
         self.assertIn("changed_files_exceed_limit", reason)
@@ -310,7 +308,7 @@ class TestPhase2CarryoverOrphanAbsorption(unittest.TestCase):
             ok, reason = _is_branch_content_absorbed_in_main(
                 gh,
                 "release/2026-12-06",
-                {"ahead_by": 1, "total_commits": 1, "base_commit": BASE_MAIN, "files": [{"filename": "a.py", "status": status, "sha": SHA_A}]},
+                _cmp([{"filename": "a.py", "status": status, "sha": SHA_A}]),
             )
             self.assertFalse(ok)
             self.assertIn("unsupported_file_status", reason)
@@ -318,7 +316,7 @@ class TestPhase2CarryoverOrphanAbsorption(unittest.TestCase):
         ok, _ = _is_branch_content_absorbed_in_main(
             gh,
             "release/2026-12-06",
-            {"ahead_by": 1, "total_commits": 1, "base_commit": BASE_MAIN, "files": [{"filename": "../escape.py", "status": "modified", "sha": SHA_A}]},
+            _cmp([{"filename": "../escape.py", "status": "modified", "sha": SHA_A}]),
         )
         self.assertFalse(ok)
 
@@ -326,20 +324,29 @@ class TestPhase2CarryoverOrphanAbsorption(unittest.TestCase):
         gh = _FakeGH(
             branches={"release/2026-12-06", "release/2026-12-08"},
             compares={
-                ("main", "release/2026-12-06"): {
-                    "ahead_by": 1, "total_commits": 1, "base_commit": BASE_MAIN,
-                    "files": [{"filename": "a.py", "status": "modified", "sha": SHA_A}],
-                },
-                ("main", "release/2026-12-08"): {
-                    "ahead_by": 1, "total_commits": 1, "base_commit": BASE_MAIN,
-                    "files": [{"filename": "b.py", "status": "modified", "sha": SHA_B}],
-                },
+                ("main", "release/2026-12-06"): _cmp([{"filename": "a.py", "status": "modified", "sha": SHA_A}]),
+                ("main", "release/2026-12-08"): _cmp([{"filename": "b.py", "status": "modified", "sha": SHA_B}]),
                 ("release/2026-12-08", "release/2026-12-06"): {"ahead_by": 1},
             },
             main_contents={
                 "a.py": {"type": "file", "sha": SHA_A},
                 "b.py": {"type": "file", "sha": SHA_B},
             },
+        )
+        sel = resolve_target_release_branch(gh, now=self.midnight_now)
+        self.assertEqual(sel.selection_status, "branch_missing")
+        self.assertEqual(sel.today_branch, "release/2026-12-11")
+        self.assertFalse(sel.today_branch_exists)
+
+
+    def test_single_absorbed_orphan_branch_is_skipped(self) -> None:
+        """Single absorbed orphan branch must be skipped (not selected as carryover)."""
+        gh = _FakeGH(
+            branches={"release/2026-12-06"},
+            compares={
+                ("main", "release/2026-12-06"): _cmp([{"filename": "a.py", "status": "modified", "sha": SHA_A}]),
+            },
+            main_contents={"a.py": {"type": "file", "sha": SHA_A}},
         )
         sel = resolve_target_release_branch(gh, now=self.midnight_now)
         self.assertEqual(sel.selection_status, "branch_missing")
