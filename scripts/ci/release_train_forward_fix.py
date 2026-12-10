@@ -15,6 +15,7 @@ sequence to atomically supersede an earlier defective commit ``C_old`` ONLY when
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -25,6 +26,22 @@ sys.modules.setdefault("scripts.ci.release_train_forward_fix", sys.modules[__nam
 
 _HEX40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 _MARKER_RE = re.compile(r"<!--\s*AIMBA_REVIEW_EVIDENCE:\s*(\{.*?\})\s*-->", re.S)
+DEFAULT_ATOMIC_BUNDLE_MAX_COMMITS = 64
+
+
+class AtomicBundleBlockedError(RuntimeError):
+    """Raised Fail-Closed when the minimal leading atomic bundle exceeds safety cap."""
+    train_state = "blocked"
+
+
+def resolve_atomic_bundle_max_commits(explicit: Optional[int] = None) -> int:
+    raw = os.environ.get("AIMBA_ATOMIC_BUNDLE_MAX_COMMITS") if explicit is None else str(explicit)
+    if raw is None or not str(raw).strip():
+        return DEFAULT_ATOMIC_BUNDLE_MAX_COMMITS
+    val = int(str(raw).strip())
+    if val <= 0:
+        raise ValueError(f"AIMBA_ATOMIC_BUNDLE_MAX_COMMITS must be > 0, got {raw!r}")
+    return val
 
 T = TypeVar("T")
 
@@ -296,9 +313,22 @@ def enforce_atomic_max_commits_prefix(
         limit = new_limit
         if limit == 0:
             old_s, fix_s = last_crossing or (shas[0], shas[effective_max])
-            raise RuntimeError(
+            cap = max(resolve_atomic_bundle_max_commits(), effective_max)
+            bundle_end = 1
+            while True:
+                expanded = bundle_end
+                for fix_idx in range(bundle_end, len(shas)):
+                    for old_idx in _get_declared_old_indices(fix_idx):
+                        if old_idx < bundle_end and fix_idx + 1 > expanded:
+                            expanded = fix_idx + 1
+                if expanded == bundle_end:
+                    break
+                bundle_end = expanded
+            if bundle_end <= cap:
+                return shas[:bundle_end]
+            raise AtomicBundleBlockedError(
                 f"Fail-Closed: max_commits={effective_max} would split atomic forward-fix bundle "
-                f"({old_s[:12]} -> {fix_s[:12]}); increase max_commits to include the full bundle"
+                f"({old_s[:12]} -> {fix_s[:12]}); minimal bundle ({bundle_end} commits) exceeds cap {cap}"
             )
     return shas[:limit]
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
 import subprocess
 import tempfile
@@ -395,14 +396,25 @@ class ForwardFixTopologyAndAtomicityTest(unittest.TestCase):
         self.assertEqual(selected, [self.c0])
 
         # [c_old, c_fix] with max_commits=1 cannot shrink to non-empty -> Fail-Closed RuntimeError
-        with self.assertRaises(RuntimeError) as ctx:
-            enforce_atomic_max_commits_prefix(
-                [self.c_old, self.c_fix],
-                1,
-                repo_dir=str(self.work),
-                fetch_commit_comments=lambda sha: comments_by_sha.get(sha, []),
-            )
-        self.assertIn("would split atomic forward-fix bundle", str(ctx.exception))
+        # [c_old, c_fix] with max_commits=1 auto-expands single minimal leading bundle within cap
+        expanded = enforce_atomic_max_commits_prefix(
+            [self.c_old, self.c_fix],
+            1,
+            repo_dir=str(self.work),
+            fetch_commit_comments=lambda sha: comments_by_sha.get(sha, []),
+        )
+        self.assertEqual(expanded, [self.c_old, self.c_fix])
+
+        # Exceeding AIMBA_ATOMIC_BUNDLE_MAX_COMMITS raises Fail-Closed RuntimeError (blocked)
+        with mock.patch.dict(os.environ, {"AIMBA_ATOMIC_BUNDLE_MAX_COMMITS": "1"}):
+            with self.assertRaises(RuntimeError) as ctx:
+                enforce_atomic_max_commits_prefix(
+                    [self.c_old, self.c_fix],
+                    1,
+                    repo_dir=str(self.work),
+                    fetch_commit_comments=lambda sha: comments_by_sha.get(sha, []),
+                )
+            self.assertIn("would split atomic forward-fix bundle", str(ctx.exception))
 
     def test_promotion_split_evidence_chunking_bisect_and_owner_reject_atomicity(self) -> None:
         cand0 = PromotionCandidate(sha=self.c0, pr_number=3060, head_sha=self.c0, comments=[self._good_marker(self.c0)], is_open_pr=False)

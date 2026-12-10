@@ -8,9 +8,11 @@ import errno
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.parse
 from pathlib import Path
@@ -180,10 +182,51 @@ def write_train_status(
         return False
 
 
-def read_train_status(status_path: Any) -> Optional[Dict[str, Any]]:
+def _is_pid_alive(pid: Any) -> bool:
+    if pid is None or isinstance(pid, bool):
+        return False
     try:
-        data = json.loads(Path(status_path).read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else None
+        pid_int = int(pid)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    if pid_int <= 0:
+        return False
+    try:
+        os.kill(pid_int, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError as exc:
+        if exc.errno == errno.ESRCH:
+            return False
+        return exc.errno == errno.EPERM
+    return True
+
+
+def _reconcile_stale_running(path: Path, data: Dict[str, Any], *, persist: bool = False) -> Dict[str, Any]:
+    if data.get("state") != "running" or data.get("pid") is None or _is_pid_alive(data.get("pid")):
+        return data
+    err = f"stale running status from dead pid {data.get('pid')!r}"
+    updated = {**data, "state": "aborted", "phase": "stale_pid", "error": err}
+    if persist:
+        write_train_status(
+            path, state="aborted", phase="stale_pid", today_branch=str(data.get("today_branch") or ""),
+            next_branch=str(data.get("next_branch") or ""), target_sha=str(data.get("target_sha") or ""),
+            accepted_prs=data.get("accepted_prs") or (), ejected_prs=data.get("ejected_prs") or (),
+            error=err, started_at=str(data.get("started_at") or ""),
+            pid=data.get("pid") if isinstance(data.get("pid"), int) else 0,
+        )
+    return updated
+
+
+def read_train_status(status_path: Any, *, reconcile_stale: bool = False) -> Optional[Dict[str, Any]]:
+    try:
+        path = Path(status_path)
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return None
+        return _reconcile_stale_running(path, data, persist=reconcile_stale)
     except Exception:
         return None
 
@@ -207,6 +250,36 @@ class _TrainStatusScope:
         self.next = ""
         self.started = ""
         self.final: Dict[str, Any] = {}
+        self._prev_handlers: Dict[int, Any] = {}
+        self._handling_signal = False
+        self._signal_finalized = False
+
+    def _restore_signal_handlers(self) -> None:
+        if threading.current_thread() is not threading.main_thread():
+            return
+        for sig, prev in list(self._prev_handlers.items()):
+            try:
+                signal.signal(sig, prev)
+            except (OSError, RuntimeError, ValueError):
+                pass
+        self._prev_handlers.clear()
+
+    def _on_signal(self, signum: int, _frame: Any) -> None:
+        if self._handling_signal:
+            return
+        self._handling_signal = True
+        state, phase = ("interrupted", "sigint") if signum == signal.SIGINT else ("aborted", "sigterm")
+        if self.running and not self.finished:
+            try:
+                write_train_status(
+                    self.path, state=state, phase=phase, today_branch=self.today,
+                    next_branch=self.next, started_at=self.started, error=f"terminated by signal {signum}",
+                )
+            except Exception:
+                pass
+            self.finished = self._signal_finalized = True
+        self._restore_signal_handlers()
+        raise KeyboardInterrupt() if signum == signal.SIGINT else SystemExit(128 + signum)
 
     def mark_running(
         self,
@@ -255,36 +328,48 @@ class _TrainStatusScope:
         self.finished = True
 
     def __enter__(self) -> "_TrainStatusScope":
+        if not self.dry_run:
+            read_train_status(self.path, reconcile_stale=True)
+            if threading.current_thread() is threading.main_thread():
+                for sig in (signal.SIGTERM, signal.SIGINT):
+                    try:
+                        self._prev_handlers[sig] = signal.getsignal(sig)
+                        signal.signal(sig, self._on_signal)
+                    except (OSError, RuntimeError, ValueError):
+                        pass
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
-        if self.dry_run or not self.running:
-            return False
-
-        if exc is not None:
-            exc_state = str(getattr(exc, "train_state", "") or "").strip() or "failed"
-            final = {
-                "state": exc_state,
-                "phase": exc_state,
-                "error": str(exc),
-            }
-        elif self.finished:
-            final = self.final
-        else:
-            return False
-
         try:
-            write_train_status(
-                self.path,
-                today_branch=self.today,
-                next_branch=self.next,
-                started_at=self.started,
-                **final,
-            )
-        except Exception:
-            pass
+            if self.dry_run or not self.running or self._signal_finalized:
+                return False
 
-        return False
+            if exc is not None:
+                exc_state = str(getattr(exc, "train_state", "") or "").strip() or "failed"
+                final = {
+                    "state": exc_state,
+                    "phase": exc_state,
+                    "error": str(exc),
+                }
+            elif self.finished:
+                final = self.final
+            else:
+                return False
+
+            try:
+                write_train_status(
+                    self.path,
+                    today_branch=self.today,
+                    next_branch=self.next,
+                    started_at=self.started,
+                    **final,
+                )
+            except Exception:
+                pass
+
+            return False
+        finally:
+            self._restore_signal_handlers()
 
 
 def train_status_scope(
@@ -320,26 +405,8 @@ def classify_train_state(
     )
 
     if local_running:
-        pid = local_status.get("pid")
-        if pid is not None:
-            try:
-                pid = int(pid)
-                if pid <= 0:
-                    local_running = False
-                else:
-                    try:
-                        os.kill(pid, 0)
-                    except ProcessLookupError:
-                        local_running = False
-                    except PermissionError:
-                        pass
-                    except OSError as exc:
-                        if exc.errno == errno.ESRCH:
-                            local_running = False
-                        elif exc.errno == errno.EPERM:
-                            pass
-            except (TypeError, ValueError, OverflowError):
-                local_running = False
+        if local_status.get("pid") is not None and not _is_pid_alive(local_status.get("pid")):
+            local_running = False
 
     if local_running:
         updated_at = local_status.get("updated_at")

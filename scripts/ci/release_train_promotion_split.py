@@ -40,8 +40,7 @@ from release_train_integration_evidence import _patch_id, verify_rebased_review_
 from release_train_locking import _clear_tx_checkpoint, _load_tx_checkpoint, _write_tx_checkpoint
 from release_train_phase2 import assert_not_future_release_branch, run_phase2_promotion
 from release_train_selection import bisect_batch, format_release_notes
-
-_HEX40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+from release_train_git_utils import _HEX40_RE, _require_hex40, _run_git
 
 
 class BaselineDriftError(RuntimeError):
@@ -85,26 +84,6 @@ class PromotionSplitResult:
     ejected: Tuple[IsolatedFailure, ...]
     diagnostics: Tuple[str, ...]
     owner_rejection_metadata: Dict[int, Dict[str, str]] = field(default_factory=dict)
-
-
-def _run_git(repo_dir: str, args: Sequence[str], *, timeout: int = 120) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["git", *args],
-        cwd=repo_dir,
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=timeout,
-    )
-
-
-def _require_hex40(sha: str, label: str) -> str:
-    clean = str(sha or "").strip().lower()
-    if not _HEX40_RE.fullmatch(clean):
-        raise RuntimeError(f"Fail-Closed: invalid {label} SHA {sha!r}")
-    return clean
-
-
 def _is_empty_commit(repo_dir: str, sha: str) -> bool:
     """Return True only when a single-parent commit has the exact same tree as its parent."""
     parents = _run_git(repo_dir, ["rev-list", "--parents", "-n", "1", sha])
@@ -617,23 +596,26 @@ def promote_decoupled_batch(
     promoted_patch_ids = collect_promoted_patch_ids(repo_dir, "FETCH_HEAD", lookback=idempotency_lookback)
     exclude_refs_list: List[str] = []
     today_remote_ref = f"refs/remotes/origin/{today_branch}"
+    today_snapshot_sha: Optional[str] = None
     if _run_git(repo_dir, ["rev-parse", "--verify", f"{today_remote_ref}^{{commit}}"]).returncode != 0:
-        try:
-            ls_today = gh._git_remote(
-                ["ls-remote", "--heads", "origin", f"refs/heads/{today_branch}"],
+        ls_today = gh._git_remote(
+            ["ls-remote", "--heads", "origin", f"refs/heads/{today_branch}"],
+            cwd=repo_dir,
+        )
+        if ls_today.strip():
+            gh._git_remote(
+                ["fetch", "--no-tags", "origin", f"refs/heads/{today_branch}:{today_remote_ref}"],
                 cwd=repo_dir,
             )
-            if ls_today.strip():
-                gh._git_remote(
-                    ["fetch", "--no-tags", "origin", f"refs/heads/{today_branch}:{today_remote_ref}"],
-                    cwd=repo_dir,
-                )
-        except Exception:
-            pass
-    today_resolved = _run_git(repo_dir, ["rev-parse", "--verify", f"{today_remote_ref}^{{commit}}"])
-    today_snapshot_sha: Optional[str] = None
-    if today_resolved.returncode == 0 and _HEX40_RE.fullmatch(today_resolved.stdout.strip()):
-        today_snapshot_sha = today_resolved.stdout.strip().lower()
+            today_resolved = _run_git(repo_dir, ["rev-parse", "--verify", f"{today_remote_ref}^{{commit}}"])
+            if today_resolved.returncode != 0:
+                raise RuntimeError(f"Fail-Closed: fetched {today_remote_ref} did not resolve to a commit")
+            today_snapshot_sha = _require_hex40(today_resolved.stdout, today_remote_ref)
+    else:
+        today_resolved = _run_git(repo_dir, ["rev-parse", "--verify", f"{today_remote_ref}^{{commit}}"])
+        if today_resolved.returncode == 0:
+            today_snapshot_sha = _require_hex40(today_resolved.stdout, today_remote_ref)
+    if today_snapshot_sha is not None:
         exclude_refs_list.append(today_snapshot_sha)
     exclude_refs = tuple(exclude_refs_list)
 
