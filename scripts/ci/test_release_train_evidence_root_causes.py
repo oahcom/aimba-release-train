@@ -55,11 +55,12 @@ class TestTrackBRootCauses(unittest.TestCase):
         pr, rep = _p("B", f40), _rep(f40, S2)
         parsed, rsn = rte.ra.parse_owner_approval(rep, expected_owner="B", expected_sha=f40, expected_session_id=S2, require_expected_session_id=True)
         NN(parsed, rsn)
-        with tempfile.TemporaryDirectory() as td:
-            db = Path(td) / "w.sqlite3"
-            _db(db, [(S2, SC, OK, jd({"provider": "gemini", "prompt": pr}), _cap(s256(rep))), (S2, SS, OK, jd({"prompt": pr}), _cap(s256(rep)))]).close()
-            ok, err = rte.verify_owner_session_in_sqlite(db, S2, f40, expected_owner="B", expected_approval=parsed, comment_body=rep)
-            self.assertFalse(ok); self.assertIn("gemini provider must be single-turn", err)
+        for ca, cr in ((jd({"provider": "gemini", "prompt": pr}), _cap(s256(rep))), (jd({"prompt": pr}), jd({"provider": "gemini", "reply_state": "captured", "receipt_durable": True, "reply_sha256": s256(rep)})), (b"\xff\xfe{bad", jd({"provider": "gemini"}))):
+            with tempfile.TemporaryDirectory() as td:
+                db = Path(td) / "w.sqlite3"
+                _db(db, [(S2, SC, OK, ca, cr), (S2, SS, OK, jd({"prompt": pr}), _cap(s256(rep)))]).close()
+                ok, err = rte.verify_owner_session_in_sqlite(db, S2, f40, expected_owner="B", expected_approval=parsed, comment_body=rep)
+                self.assertFalse(ok); self.assertIn("gemini provider must be single-turn", err)
 
     def test_p04_snapshot(self):
         h, repo = "d" * 40, "o/r"

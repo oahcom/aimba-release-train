@@ -237,11 +237,15 @@ def verify_owner_session_in_sqlite(
             from release_train_common import extract_single_turn_gemini_create_row
             rows = extract_single_turn_gemini_create_row(cs_rows, total_sends)
             if rows is None:
-                for st, a, _ in cs_rows:
-                    if st == "succeeded":
-                        try: o = json.loads(a or "{}")
-                        except (json.JSONDecodeError, TypeError): continue
-                        if isinstance(o, dict) and str(o.get("provider") or "").strip().lower() == "gemini":
+                for st, raw_cs_args, raw_cs_res in cs_rows:
+                    if st != "succeeded":
+                        continue
+                    for raw_blob in (raw_cs_args, raw_cs_res):
+                        try:
+                            cs_obj = json.loads(raw_blob or "{}")
+                        except (json.JSONDecodeError, TypeError, UnicodeDecodeError):
+                            continue
+                        if isinstance(cs_obj, dict) and str(cs_obj.get("provider") or "").strip().lower() == "gemini":
                             return False, f"owner session {session_id} gemini provider must be single-turn session.create with 0 session.send turns (found {total_sends})"
                 if total_sends != 1:
                     return False, f"owner session {session_id} must have exactly 1 cold-start session.send turn (found {total_sends})"
@@ -258,7 +262,7 @@ def verify_owner_session_in_sqlite(
                 try:
                     args_obj = json.loads(raw_args or "{}")
                     res_obj = json.loads(raw_res or "{}")
-                except json.JSONDecodeError:
+                except (json.JSONDecodeError, TypeError, UnicodeDecodeError):
                     continue
                 if not isinstance(args_obj, dict) or not isinstance(res_obj, dict):
                     continue
@@ -373,7 +377,7 @@ def find_verified_owner_session_in_sqlite(
                     return None
                 try:
                     res_obj = json.loads(raw_res or "{}")
-                except json.JSONDecodeError:
+                except (json.JSONDecodeError, TypeError, UnicodeDecodeError):
                     return None
                 if not isinstance(res_obj, dict):
                     return None
