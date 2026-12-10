@@ -21,6 +21,8 @@ from release_train_evidence_schema import (
     find_sha_bound_send_turn, get_schema_version_cutoffs, render_review_evidence_marker,
     resolve_required_schema_version, sha256_text, validate_reviewer_prompt_bindings,
     validate_reviewer_receipt_digests, validate_schema_version_and_v2_fields, validate_session_ids,
+    _GLOBAL_CONFLICT_RE, _HARD_VETO_RE,
+    _corrupt_row_blocks_owner, _extract_verdict_conflict_block, _resolve_snapshot_reply, _valid_row_blocks_owner,
 )
 from release_train_forward_fix import parse_supersedes_commits, verify_supersedes_prompt_binding
 
@@ -51,10 +53,6 @@ _NARRATIVE_CONFLICT_RE = re.compile(
     re.IGNORECASE,
 )
 _VERDICT_JSON_RE = re.compile(r'"(?:final[\s_-]+)?verdict"\s*:\s*"([^"]+)"', re.IGNORECASE)
-_GLOBAL_CONFLICT_RE = re.compile(
-    r"(?:\b(?:cannot\s+approve|do\s+not\s+approve|don't\s+approve|not\s+approved|unable\s+to\s+approve|(?:do\s+not|don't|cannot|can't)\s+merge|accept_with_changes|changes_requested|approval\s+(?:(?:is|was|remains|has\s+been)\s+)?(?:conditional|contingent|subject\s+to|revoked|withdrawn|rescinded)|(?:conditional|revoked|withdrawn|rescinded)\s+approval|conditionally\s+approved|not\s+an\s+unconditional\s+approval|(?:do\s+not|don't|cannot|can't|would\s+not|wouldn't|unable\s+to|not)\s+recommend(?:ing)?\s+approv\w*|recommend\s+against\s+approv\w*|approval\s+is\s+not\s+recommended|oppose\s+approv\w*)\b|不予批准|不能批准|不予通过|拒绝合入|驳回发布|有条件批准|有条件通过|暂不合入)",
-    re.IGNORECASE,
-)
 _STANDALONE_VERDICT_TOKENS = frozenset({
     "APPROVE",
     "REJECT",
@@ -89,7 +87,11 @@ def parse_strict_final_verdict(reply_text: str) -> Tuple[bool, str]:
         return False, "empty review reply"
 
     stripped_code = _strip_markdown_code(reply_text)
-    if _GLOBAL_CONFLICT_RE.search(stripped_code):
+    verdict_conflict_block = _extract_verdict_conflict_block(
+        stripped_code, _VERDICT_JSON_RE, _VERDICT_KV_LINE_RE, _NARRATIVE_SUMMARY_KV_LINE_RE,
+        _LEADING_VERDICT_TOKEN_RE, _NARRATIVE_CONFLICT_RE, _STANDALONE_VERDICT_TOKENS, _normalize_verdict_value,
+    )
+    if _HARD_VETO_RE.search(stripped_code) or (verdict_conflict_block and _GLOBAL_CONFLICT_RE.search(verdict_conflict_block)):
         return False, "global negative or conditional verdict phrase detected"
 
     declarations: List[str] = []
@@ -153,6 +155,10 @@ def _resolve_verified_raw_reply(
             return None, f"{role} {sid} archive SHA256 tampered"
         return reply_bytes.decode("utf-8", errors="replace"), "archive_path"
 
+    snap_reply = _resolve_snapshot_reply(db_path, sid, expected_sha256)
+    if snap_reply is not None:
+        return snap_reply, "conversation_snapshot"
+
     conv_log = db_path.parent / "chatgpt-session-ops" / "logs" / "conversations" / f"{sid}.jsonl"
     if conv_log.is_file():
         try:
@@ -168,32 +174,6 @@ def _resolve_verified_raw_reply(
                         print(f"WARNING: {role} {sid} raw reply resolved via fallback=conversation_jsonl (sha256={expected_sha256[:12]})", file=sys.stderr)
                         return candidate, "conversation_jsonl"
         except (OSError, json.JSONDecodeError):
-            pass
-
-    if db_path.is_file():
-        try:
-            snap_con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
-            try:
-                snap_row = snap_con.execute(
-                    "SELECT messages_json FROM chatgpt_conversation_snapshots WHERE conversation_id = ? LIMIT 1",
-                    (sid,),
-                ).fetchone()
-            finally:
-                snap_con.close()
-            if snap_row and snap_row[0]:
-                msgs = json.loads(snap_row[0])
-                if isinstance(msgs, list):
-                    for msg in reversed(msgs):
-                        if not isinstance(msg, dict):
-                            continue
-                        if str(msg.get("role") or "").lower() != "assistant":
-                            continue
-                        candidate = msg.get("content")
-                        if isinstance(candidate, str) and candidate:
-                            if hashlib.sha256(candidate.encode("utf-8")).hexdigest() == expected_sha256:
-                                print(f"WARNING: {role} {sid} raw reply resolved via fallback=conversation_snapshot (sha256={expected_sha256[:12]})", file=sys.stderr)
-                                return candidate, "conversation_snapshot"
-        except (sqlite3.Error, json.JSONDecodeError):
             pass
 
     inline_reply = evidence.get(f"{role}_reply")
@@ -354,32 +334,35 @@ def find_verified_owner_session_in_sqlite(
         con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
         try:
             cur = con.execute(
-                "SELECT operation, conversation_id, status, arguments_json, result_json FROM chatgpt_jobs "
-                "WHERE operation IN ('session.send', 'session.create') ORDER BY rowid DESC"
+                "SELECT rowid, operation, conversation_id, status, arguments_json, result_json FROM chatgpt_jobs "
+                "WHERE operation IN ('session.send', 'session.create') AND arguments_json IS NOT NULL "
+                "AND arguments_json != '' AND (instr(CAST(arguments_json AS TEXT), ?) > 0 "
+                "OR instr(lower(CAST(arguments_json AS TEXT)), 'owner') > 0 OR instr(CAST(arguments_json AS TEXT), char(92) || 'u') > 0) "
+                "ORDER BY rowid DESC",
+                (release_sha,),
             )
-            for op, raw_sid, status, raw_args, raw_res in cur:
-                if raw_args is None or raw_args == "" or raw_args == b"":
-                    if op == "session.send":
-                        return None
-                    continue
+            for row_id, op, raw_sid, status, raw_args, raw_res in cur:
                 try:
-                    args_obj = json.loads(raw_args)
+                    args_obj = json.loads(raw_args) if raw_args not in (None, "", b"") else None
                 except (json.JSONDecodeError, TypeError, UnicodeDecodeError):
-                    if op == "session.send":
-                        return None
-                    continue
+                    args_obj = None
                 if not isinstance(args_obj, dict):
-                    if op == "session.send":
+                    raw_text = (raw_args.decode("utf-8", errors="ignore") if isinstance(raw_args, (bytes, bytearray)) else str(raw_args or "")).replace("\\r\\n", "\n").replace("\\n", "\n")
+                    if _corrupt_row_blocks_owner(raw_text, oid, release_sha):
+                        print(f"WARNING: find_verified_owner_session_in_sqlite fail-closed on corrupt owner {oid} arguments_json at rowid={row_id}", file=sys.stderr)
                         return None
-                    continue
-                if op == "session.create" and str(args_obj.get("provider") or "").strip().lower() != "gemini":
+                    print(f"WARNING: find_verified_owner_session_in_sqlite skipping corrupt/non-dict arguments_json at rowid={row_id}", file=sys.stderr)
                     continue
                 prompt_text = str(args_obj.get("prompt") or "")
+                non_gemini_create = op == "session.create" and str(args_obj.get("provider") or "").strip().lower() != "gemini"
                 if (
-                    release_sha not in prompt_text
+                    non_gemini_create
+                    or release_sha not in prompt_text
                     or hashlib.sha256(prompt_text.encode("utf-8")).hexdigest() != prompt_sha
                     or not _owner_prompt_matches(prompt_text, oid)
                 ):
+                    if _valid_row_blocks_owner(args_obj, oid, release_sha):
+                        return None
                     continue
                 sid = str(raw_sid or "").strip()
                 if status != "succeeded" or not UUID_SESSION_RE.match(sid):

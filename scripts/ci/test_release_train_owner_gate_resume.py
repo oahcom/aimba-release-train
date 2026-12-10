@@ -309,7 +309,7 @@ class TestFindVerifiedOwnerSessionInSqlite(unittest.TestCase):
         )
         self.assertIsNone(found)
 
-    def test_newer_attempt_with_corrupt_arguments_json_blocks_older_approve(self) -> None:
+    def test_newer_corrupt_arguments_json_row_is_skipped_without_cross_pr_dos(self) -> None:
         old_sid = "11111111-1111-4111-8111-111111111122"
         corrupt_sid = "11111111-1111-4111-8111-111111111123"
         con = _init_db(self.db_path)
@@ -335,9 +335,11 @@ class TestFindVerifiedOwnerSessionInSqlite(unittest.TestCase):
             expected_owner="B",
             expected_prompt_sha256=self.prompt_b_sha,
         )
-        self.assertIsNone(found)
+        self.assertIsNotNone(found)
+        assert found is not None
+        self.assertEqual(found.session_id, old_sid)
 
-    def test_newer_attempt_with_non_dict_arguments_json_blocks_older_approve(self) -> None:
+    def test_newer_non_dict_or_empty_arguments_json_rows_are_skipped_without_cross_pr_dos(self) -> None:
         for idx, non_dict_args in enumerate(["[]", "123", '"scalar"', "null", None, "", b"", b"\xff"], start=1):
             with self.subTest(arguments_json=non_dict_args):
                 db_path = self.root / f"non-dict-args-{idx}.sqlite3"
@@ -366,7 +368,9 @@ class TestFindVerifiedOwnerSessionInSqlite(unittest.TestCase):
                     expected_owner="B",
                     expected_prompt_sha256=self.prompt_b_sha,
                 )
-                self.assertIsNone(found)
+                self.assertIsNotNone(found)
+                assert found is not None
+                self.assertEqual(found.session_id, old_sid)
 
     def test_forbidden_session_skipped_case_insensitively(self) -> None:
         good_sid = "22222222-2222-4222-8222-222222222221"

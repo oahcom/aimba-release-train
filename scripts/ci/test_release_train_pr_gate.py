@@ -5,6 +5,7 @@ import contextlib
 import io
 import json
 import os
+import sys
 import threading
 import time
 import unittest
@@ -12,6 +13,10 @@ from unittest import mock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
+
+_CI_DIR = str(Path(__file__).resolve().parent)
+if _CI_DIR not in sys.path:
+    sys.path.insert(0, _CI_DIR)
 
 import release_train_pr_gate as gate
 
@@ -506,6 +511,8 @@ class GateTests(unittest.TestCase):
 
     def test_composite_action_is_safe_and_script_path_resolves(self):
         action = ROOT / ".github/actions/verify-pr-evidence/action.yml"
+        if not action.is_file() and not (ROOT / ".github").exists():
+            self.skipTest("sparse checkout without .github directory")
         content = action.read_text()
         self.assertIn("using: composite", content)
         self.assertIn("github-token:", content)
