@@ -5,6 +5,7 @@ from __future__ import annotations
 import posixpath
 import inspect
 import re
+import subprocess
 from datetime import date, datetime
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -241,6 +242,35 @@ def _reverse_lookup_pr_meta(
     return matches[0], meta, ""
 
 
+def _zero_diff_bridge_release_parent(
+    commit_sha: str, *, repo_dir: str | None, main_sha: str | None, integration_branch: str,
+    list_earlier_release_bases: Optional[Callable[[], Sequence[str]]],
+    verify_ancestor_release_base: Optional[Callable[[str, str], Tuple[bool, str]]],
+) -> Optional[str]:
+    """Return earlier release/* parent SHA iff commit_sha is a 2-parent zero-diff bridge merge."""
+    target_date = _parse_release_branch_date(integration_branch)
+    if not (repo_dir and main_sha and _HEX40_RE.fullmatch(main_sha) and target_date and verify_ancestor_release_base and list_earlier_release_bases):
+        return None
+    run = lambda *a: subprocess.run(["git", *a], cwd=repo_dir, capture_output=True, text=True, check=False, timeout=60)
+    parents = run("rev-list", "--parents", "-n", "1", commit_sha)
+    fields = parents.stdout.split() if parents.returncode == 0 else []
+    if len(fields) != 3 or fields[0].lower() != commit_sha.lower() or fields[1] == fields[2]:
+        return None
+    p = run("rev-parse", "--verify", f"{commit_sha}^{{tree}}")
+    cur_tree = p.stdout.strip() if p.returncode == 0 else ""
+    if _HEX40_RE.fullmatch(cur_tree) is None:
+        return None
+    rel_parents = [
+        rel for main_cand, rel in ((fields[1], fields[2]), (fields[2], fields[1]))
+        if run("merge-base", "--is-ancestor", main_cand, main_sha).returncode == 0
+        and (rt := run("rev-parse", "--verify", f"{rel}^{{tree}}")).returncode == 0 and rt.stdout.strip() == cur_tree
+    ]
+    if not rel_parents:
+        return None
+    earlier = [b for b in list_earlier_release_bases() if (d := _parse_release_branch_date(b)) and d < target_date]
+    return next((rel for rel in rel_parents if any(verify_ancestor_release_base(base, rel)[0] for base in earlier)), None)
+
+
 def audit_integrated_commits(
     commits: Sequence[Any],
     fetch_pr_meta: Callable[[int], Any],
@@ -252,6 +282,8 @@ def audit_integrated_commits(
     resolve_pr_number: Callable[[str], Optional[int]] | None = None,
     integration_branch: str,
     verify_ancestor_release_base: Optional[Callable[[str, str], Tuple[bool, str]]] = None,
+    main_sha: str | None = None,
+    list_earlier_release_bases: Optional[Callable[[], Sequence[str]]] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Fail-closed audit of one squash PR per integrated commit.
 
@@ -287,6 +319,13 @@ def audit_integrated_commits(
             if _HEX40_RE.fullmatch(commit_sha) is None:
                 record["reason"] = "integrated commit SHA is missing or invalid"
                 unverified.append(record)
+                continue
+
+            if _zero_diff_bridge_release_parent(
+                commit_sha, repo_dir=repo_dir, main_sha=main_sha, integration_branch=integration_branch,
+                list_earlier_release_bases=list_earlier_release_bases,
+                verify_ancestor_release_base=verify_ancestor_release_base,
+            ) is not None:
                 continue
 
             meta = fetch_pr_meta(number) if number is not None else None
