@@ -23,6 +23,12 @@ import time
 import uuid
 from pathlib import Path
 
+_CI_DIR = str(Path(__file__).resolve().parent)
+if _CI_DIR not in sys.path:
+    sys.path.insert(0, _CI_DIR)
+
+from release_train_common import resolve_outcome_unknown_retries
+
 DB_PATH = Path("/var/lib/so-mcp/work-items.sqlite3")
 SO_MCP_ROOT = "/srv/chatgpt-session-ops"
 TARGET_USER = "so-mcp"
@@ -144,22 +150,13 @@ def _resolve_account(env: dict[str, str]) -> str:
 
 
 def _resolve_outcome_unknown_retries(env: dict[str, str]) -> int:
-    raw = (env.get("AIMBA_DISPATCH_OUTCOME_UNKNOWN_RETRIES") or "").strip()
-    if not raw:
-        return DEFAULT_OUTCOME_UNKNOWN_RETRIES
-    try:
-        parsed = int(raw)
-    except ValueError as exc:
-        raise ValueError(
-            f"Invalid AIMBA_DISPATCH_OUTCOME_UNKNOWN_RETRIES={raw!r}: "
-            f"must be an integer in [0, {MAX_OUTCOME_UNKNOWN_RETRIES}]"
-        ) from exc
-    if parsed < 0 or parsed > MAX_OUTCOME_UNKNOWN_RETRIES:
-        raise ValueError(
-            f"Invalid AIMBA_DISPATCH_OUTCOME_UNKNOWN_RETRIES={parsed}: "
-            f"must be in [0, {MAX_OUTCOME_UNKNOWN_RETRIES}]"
-        )
-    return parsed
+    return resolve_outcome_unknown_retries(
+        env=env,
+        env_var="AIMBA_DISPATCH_OUTCOME_UNKNOWN_RETRIES",
+        default=DEFAULT_OUTCOME_UNKNOWN_RETRIES,
+        max_retries=MAX_OUTCOME_UNKNOWN_RETRIES,
+        allow_blank_default=True,
+    )
 
 
 def _poll_job(client, job_id: str, timeout_seconds: int = 1800, sleep_fn=time.sleep) -> dict:

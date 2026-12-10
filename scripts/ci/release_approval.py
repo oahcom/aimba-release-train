@@ -51,6 +51,10 @@ try:
     from scripts.ci.release_train_drift_gate import log_domain_prompt_scope, scope_owner_review_context
 except ImportError:
     from release_train_drift_gate import log_domain_prompt_scope, scope_owner_review_context  # type: ignore[no-redef]
+try:
+    from scripts.ci.release_train_common import resolve_outcome_unknown_retries as _shared_resolve_outcome_unknown_retries
+except ImportError:
+    from release_train_common import resolve_outcome_unknown_retries as _shared_resolve_outcome_unknown_retries  # type: ignore[no-redef]
 
 try:
     from scripts.ci.release_train_owner_rejection import parse_rejection_scope
@@ -810,29 +814,13 @@ def dispatch_chatgpt_owner_eval_with_session(
 
 def _resolve_outcome_unknown_retries(explicit_retries: int | None) -> int:
     """Resolve the bounded transient dispatcher retry count (0..5)."""
-    if explicit_retries is not None:
-        if (
-            isinstance(explicit_retries, bool)
-            or not isinstance(explicit_retries, int)
-            or not 0 <= explicit_retries <= 5
-        ):
-            raise ValueError("OUTCOME_UNKNOWN retries must be an integer in 0..5")
-        return explicit_retries
-
-    raw = os.environ.get("AIMBA_OWNER_EVAL_OUTCOME_UNKNOWN_RETRIES")
-    if raw is None:
-        return 2
-    try:
-        retries = int(raw.strip())
-    except (AttributeError, ValueError) as exc:
-        raise ValueError(
-            "AIMBA_OWNER_EVAL_OUTCOME_UNKNOWN_RETRIES must be an integer in 0..5"
-        ) from exc
-    if not 0 <= retries <= 5:
-        raise ValueError(
-            "AIMBA_OWNER_EVAL_OUTCOME_UNKNOWN_RETRIES must be an integer in 0..5"
-        )
-    return retries
+    return _shared_resolve_outcome_unknown_retries(
+        env_var="AIMBA_OWNER_EVAL_OUTCOME_UNKNOWN_RETRIES",
+        explicit_retries=explicit_retries,
+        default=2,
+        max_retries=5,
+        allow_blank_default=False,
+    )
 
 
 def _is_transient_outcome_unknown(stderr: str) -> bool:
