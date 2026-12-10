@@ -1229,5 +1229,59 @@ class TestRateLimitRecoveryAndBudgetPreflight(unittest.TestCase):
             with self.subTest(bad_min=bad_min), self.assertRaises(ValueError): check_github_rate_limit_budget(lambda _cmd: low_core, min_core_remaining=bad_min, min_graphql_remaining=bad_min, max_wait_seconds=10.0, clock_fn=lambda: 1000.0)
 
 
+    def test_wait_for_required_checks_tolerates_transient_http_5xx_and_fails_closed_on_403_or_limit(self) -> None:
+        from contextlib import redirect_stderr
+        import io
+
+        # 3 consecutive HTTP 503 errors then success -> recovers cleanly
+        calls = {"n": 0}
+        now = {"t": 0.0}
+
+        def fetch_503_then_ok(_sha):
+            calls["n"] += 1
+            if calls["n"] <= 3:
+                raise RuntimeError("Command failed (1): gh api ...\ngh: HTTP 503 Service Unavailable")
+            return [{"name": "rt-gates", "status": "completed", "conclusion": "success", "app": {"id": 15368}}]
+
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            ok, details = wait_for_required_checks(
+                fetch_503_then_ok, "d" * 40, required=("rt-gates",),
+                timeout_seconds=600, poll_interval_seconds=10,
+                sleep_fn=lambda dt: now.__setitem__("t", now["t"] + dt),
+                clock_fn=lambda: now["t"],
+            )
+        self.assertTrue(ok, details)
+        self.assertEqual(calls["n"], 4)
+        self.assertIn("transient timeout (3/5)", buf.getvalue())
+
+        # Exceeding max_transient_timeouts on HTTP 503 fails closed
+        now2 = {"t": 0.0}
+        with redirect_stderr(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError, "transient timeout limit exceeded"):
+                wait_for_required_checks(
+                    lambda _sha: (_ for _ in ()).throw(RuntimeError("gh: HTTP 503 Service Unavailable")),
+                    "e" * 40, required=("rt-gates",),
+                    timeout_seconds=600, poll_interval_seconds=10,
+                    max_transient_timeouts=5,
+                    sleep_fn=lambda dt: now2.__setitem__("t", now2["t"] + dt),
+                    clock_fn=lambda: now2["t"],
+                )
+
+        # Non-transient HTTP 403 fails closed immediately on attempt 1
+        err_calls = {"n": 0}
+
+        def fetch_403(_sha):
+            err_calls["n"] += 1
+            raise RuntimeError("gh: HTTP 403 Forbidden")
+
+        with self.assertRaisesRegex(RuntimeError, "HTTP 403 Forbidden"):
+            wait_for_required_checks(
+                fetch_403, "f" * 40, required=("rt-gates",),
+                sleep_fn=lambda _dt: None, clock_fn=lambda: 0.0,
+            )
+        self.assertEqual(err_calls["n"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,352 @@
+"""Cohesive integration-branch replay helpers for release_train_selection.py."""
+from __future__ import annotations
+
+import re
+import subprocess
+import sys
+from datetime import date
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+_CI_DIR = str(Path(__file__).resolve().parent)
+if _CI_DIR not in sys.path:
+    sys.path.insert(0, _CI_DIR)
+
+sys.modules.setdefault("release_train_selection_replay", sys.modules[__name__])
+sys.modules.setdefault("scripts.ci.release_train_selection_replay", sys.modules[__name__])
+
+from release_train_common import IntegrationLookupCache, extract_pr_comment_bodies
+from release_train_evidence_schema import normalize_timestamp_field
+from release_train_forward_fix import enforce_atomic_max_commits_prefix, fetch_tail_commit_comments
+from release_train_integration import (
+    IntegrationAuditBlockedError,
+    _parse_release_branch_date,
+    _zero_diff_bridge_release_parent,
+    extract_pr_numbers_from_commits,
+)
+
+_CHERRY_PICK_FOOTER_RE = re.compile(r"(?m)^\(cherry picked from commit ([0-9a-f]{40})\)$")
+
+
+class _ReleaseBaseResolver:
+    """Cached ancestor verification and earlier-branch enumeration for release branches."""
+
+    def __init__(
+        self,
+        gh: Any,
+        tmpdir: str,
+        today_branch: str,
+        fetch_release_branch_fn: Callable[..., str],
+    ) -> None:
+        self._gh = gh
+        self._tmpdir = tmpdir
+        self._today_branch = today_branch
+        self._fetch_release_branch_fn = fetch_release_branch_fn
+        self._fetched_ancestor_bases: Dict[str, Optional[str]] = {}
+        self._earlier_bases_cache: Optional[List[str]] = None
+
+    def verify_ancestor_release_base(self, base_branch: str, commit_sha: str) -> Tuple[bool, str]:
+        if base_branch not in self._fetched_ancestor_bases:
+            try:
+                self._fetch_release_branch_fn(
+                    lambda refspec: self._gh._git_remote(["fetch", "origin", refspec], cwd=self._tmpdir),
+                    lambda ref: self._gh._run(["git", "rev-parse", "--verify", ref], cwd=self._tmpdir),
+                    base_branch,
+                )
+                self._fetched_ancestor_bases[base_branch] = None
+            except Exception as exc:
+                self._fetched_ancestor_bases[base_branch] = f"could not fetch {base_branch}: {exc}"
+        fetch_err = self._fetched_ancestor_bases[base_branch]
+        if fetch_err is not None:
+            return False, fetch_err
+        try:
+            ancestry = subprocess.run(
+                ["git", "merge-base", "--is-ancestor", commit_sha, f"refs/remotes/origin/{base_branch}"],
+                cwd=self._tmpdir,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return False, f"git merge-base error: {exc}"
+        if ancestry.returncode == 0:
+            return True, ""
+        if ancestry.returncode == 1:
+            return False, f"commit {commit_sha[:12]} is not an ancestor of {base_branch}"
+        detail = (ancestry.stderr or ancestry.stdout or "").strip()
+        return False, f"git merge-base --is-ancestor failed (rc={ancestry.returncode}): {detail}"
+
+    def list_earlier_release_bases(self) -> List[str]:
+        if self._earlier_bases_cache is not None:
+            return self._earlier_bases_cache
+        td = _parse_release_branch_date(self._today_branch)
+        if not td:
+            self._earlier_bases_cache = []
+            return self._earlier_bases_cache
+        out = self._gh._git_remote(["ls-remote", "--heads", "origin", "refs/heads/release/*"], cwd=self._tmpdir)
+        parsed: List[Tuple[date, str]] = []
+        for ln in out.splitlines():
+            parts = ln.split()
+            if len(parts) < 2 or not parts[1].startswith("refs/heads/"):
+                continue
+            branch = parts[1].removeprefix("refs/heads/")
+            branch_date = _parse_release_branch_date(branch)
+            if branch_date and branch_date < td:
+                parsed.append((branch_date, branch))
+        self._earlier_bases_cache = [b for _, b in sorted(parsed, reverse=True)]
+        return self._earlier_bases_cache
+
+
+def _collect_raw_integration_commits(
+    gh: Any,
+    tmpdir: str,
+    main_sha: str,
+    today_branch: str,
+    integration_ref: str,
+    lookup_cache: IntegrationLookupCache,
+    base_resolver: _ReleaseBaseResolver,
+) -> Tuple[List[str], bool]:
+    """Collect first-parent commits on integration_ref since main_sha, expanding zero-diff bridges."""
+    raw_commits = gh._run(
+        ["git", "rev-list", "--first-parent", "--reverse", f"{main_sha}..{integration_ref}"],
+        cwd=tmpdir,
+    )
+    raw_commit_shas: List[str] = []
+    bridge_expanded = False
+    for line in raw_commits.splitlines():
+        sha = line.strip()
+        if not sha:
+            continue
+        rel_p = _zero_diff_bridge_release_parent(
+            sha,
+            repo_dir=tmpdir,
+            main_sha=main_sha,
+            integration_branch=today_branch,
+            list_earlier_release_bases=base_resolver.list_earlier_release_bases,
+            verify_ancestor_release_base=base_resolver.verify_ancestor_release_base,
+        )
+        lookup_cache.record_zero_diff_bridge(sha, rel_p is not None)
+        if rel_p and rel_p not in raw_commit_shas:
+            carry_out = gh._run(
+                ["git", "rev-list", "--first-parent", "--reverse", f"{main_sha}..{rel_p}"],
+                cwd=tmpdir,
+            )
+            carry = [s for ln in carry_out.splitlines() if (s := ln.strip()) and s not in raw_commit_shas]
+            raw_commit_shas.extend(carry)
+            if carry:
+                bridge_expanded = True
+        raw_commit_shas.append(sha)
+    return raw_commit_shas, bridge_expanded
+
+
+def _compute_verbatim_patch_id(gh: Any, tmpdir: str, sha: str, patch_ids: Dict[str, str]) -> str:
+    """Compute and memoize git verbatim patch-id for a commit (Fail-Closed on git error)."""
+    if sha in patch_ids:
+        return patch_ids[sha]
+    patch = gh._run(
+        ["git", "show", "--first-parent", "--format=", "--unified=0", "--no-color", "--binary", sha],
+        cwd=tmpdir,
+    )
+    result = subprocess.run(
+        ["git", "patch-id", "--verbatim"],
+        cwd=tmpdir,
+        input=patch,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    if result.returncode:
+        raise RuntimeError(f"Could not compute verbatim patch-id for {sha}: {result.stderr.strip()}")
+    tokens = result.stdout.split()
+    patch_ids[sha] = tokens[0] if tokens else ""
+    return patch_ids[sha]
+
+
+def _find_already_replayed_shas(gh: Any, tmpdir: str, main_sha: str, mb_target: str) -> set[str]:
+    """Identify original commit SHAs already cherry-picked verbatim onto main_sha."""
+    already_replayed_shas: set[str] = set()
+    merge_base = gh._run(["git", "merge-base", main_sha, mb_target], cwd=tmpdir).strip()
+    if merge_base == main_sha:
+        return already_replayed_shas
+    main_replay_shas = gh._run(
+        ["git", "rev-list", "--first-parent", f"{merge_base}..{main_sha}"],
+        cwd=tmpdir,
+    ).splitlines()
+    patch_ids: Dict[str, str] = {}
+    for replayed_sha in main_replay_shas:
+        message = gh._run(["git", "show", "-s", "--format=%B", replayed_sha], cwd=tmpdir)
+        for original_sha in _CHERRY_PICK_FOOTER_RE.findall(message):
+            replayed_patch = _compute_verbatim_patch_id(gh, tmpdir, replayed_sha, patch_ids)
+            if replayed_patch and replayed_patch == _compute_verbatim_patch_id(gh, tmpdir, original_sha, patch_ids):
+                already_replayed_shas.add(original_sha)
+    return already_replayed_shas
+
+
+def _verify_partial_batch_boundary(
+    gh: Any,
+    tmpdir: str,
+    main_sha: str,
+    cut_sha: str,
+    raw_commit_shas: Sequence[str],
+    commit_shas: Sequence[str],
+    already_replayed_shas: set[str],
+) -> None:
+    """Fail-Closed check that first-parent commit count up to cut_sha matches audited + replayed prefix."""
+    first_parent_count = gh._run(
+        ["git", "rev-list", "--first-parent", "--count", f"{main_sha}..{cut_sha}"],
+        cwd=tmpdir,
+    ).strip()
+    cut_index = raw_commit_shas.index(cut_sha)
+    replayed_prefix_count = sum(sha in already_replayed_shas for sha in raw_commit_shas[:cut_index + 1])
+    expected_prefix_count = len(commit_shas) + replayed_prefix_count
+    if not first_parent_count.isdigit() or int(first_parent_count) != expected_prefix_count:
+        raise RuntimeError(
+            "Fail-Closed integration batch boundary mismatch: "
+            f"first-parent count={first_parent_count!r}, audited commits={len(commit_shas)}, "
+            f"already replayed prefix commits={replayed_prefix_count}, "
+            f"cut_sha={cut_sha}"
+        )
+
+
+def _slice_and_verify_batch_prefix(
+    gh: Any,
+    tmpdir: str,
+    main_sha: str,
+    raw_commit_shas: Sequence[str],
+    already_replayed_shas: set[str],
+    *,
+    effective_max: int,
+    bridge_expanded: bool,
+    get_subject: Callable[[str], str],
+    get_pr_meta: Callable[[int], Any],
+    resolve_pr_num: Callable[[str], Optional[int]],
+    is_bridge: Callable[[str], bool],
+    batch_state: Optional[Dict[str, Any]],
+) -> Tuple[List[str], bool, Optional[str]]:
+    """Filter out already-replayed commits, enforce atomic max_commits prefix, and record batch_state."""
+    commit_shas = [sha for sha in raw_commit_shas if sha not in already_replayed_shas]
+    total_pending = len(commit_shas)
+    partial_batch = effective_max > 0 and total_pending > effective_max
+    if partial_batch:
+        commit_shas = enforce_atomic_max_commits_prefix(
+            commit_shas,
+            effective_max,
+            repo_dir=tmpdir,
+            fetch_commit_comments=lambda tail_sha: fetch_tail_commit_comments(
+                tail_sha,
+                get_subject=get_subject,
+                extract_pr_numbers=extract_pr_numbers_from_commits,
+                get_pr_metadata=get_pr_meta,
+                resolve_pr_number=resolve_pr_num,
+                is_zero_diff_bridge_commit=is_bridge,
+            ),
+        )
+        partial_batch = len(commit_shas) < total_pending
+    cut_sha = commit_shas[-1] if partial_batch else None
+    if cut_sha and not bridge_expanded:
+        _verify_partial_batch_boundary(
+            gh, tmpdir, main_sha, cut_sha, raw_commit_shas, commit_shas, already_replayed_shas,
+        )
+    if batch_state is not None:
+        batch_state["partial_batch"] = partial_batch
+        batch_state["total_pending_commits"] = total_pending
+        batch_state["selected_commits"] = len(commit_shas)
+    return commit_shas, partial_batch, cut_sha
+
+
+def _verify_integrated_pr_evidence(
+    meta: Dict[str, Any],
+    *,
+    gh: Any,
+    repo: str,
+    tmpdir: str,
+    verify_review_evidence_fn: Callable[..., Tuple[bool, str]],
+    integration_sess_verifier: Any,
+) -> Tuple[bool, str]:
+    """Validate mergedAt, headRefOid, and rebased review evidence for one integrated PR."""
+    merged_at = normalize_timestamp_field(meta.get("mergedAt"))
+    if not merged_at:
+        return False, "referenced PR is not recorded as merged"
+    head = str(meta.get("headRefOid") or "").strip()
+    if not head:
+        return False, "PR metadata has no headRefOid"
+    from release_train_integration_evidence import verify_rebased_review_evidence
+
+    evidence_ok, evidence_reason, _verified_via = verify_rebased_review_evidence(
+        meta.get("comments") or [],
+        head,
+        str(meta.get("_integration_commit_sha") or ""),
+        review_verifier=verify_review_evidence_fn,
+        session_verifier=integration_sess_verifier,
+        pr_number=int(meta.get("number") or 0),
+        repo=repo,
+        repo_dir=tmpdir,
+        fetch_commit=lambda sha: gh._git_remote(["fetch", "--no-tags", "origin", "--", sha], cwd=tmpdir),
+        commit_timestamp=merged_at,
+    )
+    return evidence_ok, evidence_reason
+
+
+def _resolve_unverified_isolation(
+    verified_integrated: Sequence[Dict[str, Any]],
+    unverified_integrated: Sequence[Dict[str, Any]],
+    *,
+    isolate_unverified: bool,
+    get_pr_meta: Callable[[int], Any],
+    ejected: List[Dict[str, Any]],
+    partial_batch: bool,
+    batch_state: Optional[Dict[str, Any]],
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], bool]:
+    """Fail-Closed on unverified commits unless isolation is enabled and verified survivors remain."""
+    if not unverified_integrated:
+        return list(verified_integrated), [], partial_batch
+    if not isolate_unverified or not verified_integrated:
+        raise IntegrationAuditBlockedError(unverified_integrated)
+    from release_train_common import isolate_unverified_with_atomic_bundles
+
+    kept_verified, isolated_unverified = isolate_unverified_with_atomic_bundles(
+        verified_integrated, unverified_integrated, get_pr_meta=get_pr_meta, ejected=ejected,
+    )
+    if not kept_verified:
+        raise IntegrationAuditBlockedError(unverified_integrated)
+    if batch_state is not None:
+        batch_state["partial_batch"] = True
+    return kept_verified, isolated_unverified, True
+
+
+def _extract_rollup_checks(status_rollup: Sequence[Dict[str, Any]]) -> Dict[str, str]:
+    """Extract lowercase check-conclusion mapping from statusCheckRollup entries."""
+    checks: Dict[str, str] = {}
+    for entry in status_rollup:
+        check_name = str(entry.get("name") or entry.get("context") or "")
+        if check_name:
+            checks[check_name] = str(entry.get("conclusion") or entry.get("state") or "").lower()
+    return checks
+
+
+def _build_replayed_candidate_prs(
+    replayed_integrated: Sequence[Dict[str, Any]],
+    today_branch: str,
+    integrated_commit_shas_out: Optional[Dict[int, str]],
+    candidate_cls: Any,
+) -> List[Any]:
+    """Convert replayed integration records to CandidatePRs and populate commit SHA mapping."""
+    integrated_prs: List[Any] = []
+    for item in replayed_integrated:
+        meta = item["pr_meta"]
+        pr_num = int(meta["number"])
+        commit_sha = str((item.get("commit") or {}).get("sha") or "").strip()
+        if commit_sha and integrated_commit_shas_out is not None:
+            integrated_commit_shas_out[pr_num] = commit_sha
+        integrated_prs.append(candidate_cls(
+            number=pr_num,
+            title=str(meta.get("title") or ""),
+            head_sha=str(meta.get("headRefOid") or ""),
+            created_at=str(meta.get("createdAt") or ""),
+            is_draft=False,
+            labels=[str(label.get("name") or "") for label in (meta.get("labels") or [])],
+            checks=_extract_rollup_checks(meta.get("statusCheckRollup") or []),
+            comments=extract_pr_comment_bodies(meta),
+            base_branch=today_branch,
+        ))
+    return integrated_prs
