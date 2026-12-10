@@ -26,6 +26,8 @@ from release_train_owner_rejection import (
     ReplayConflictError,
     extract_owner_rejection_metadata,
     isolate_and_replay_remaining_prs,
+    isolate_and_replay_with_cascade_recovery,
+    prescreen_manifest_base_pointers,
     validate_rejection_decision,
 )
 from release_train_git_utils import _HEX40_RE, _require_hex40, _run_git
@@ -481,6 +483,14 @@ def isolate_and_build_promotion_head(
         candidate_commits.update(unit_shas)
         atomic_units.append(unit)
 
+    orig_order = {(c.pr_number, c.sha.lower()): idx for idx, c in enumerate(candidates)}
+
+    def _flatten_units(unit_subset: Sequence[Tuple[PromotionCandidate, ...]]) -> List[PromotionCandidate]:
+        return sorted(
+            (c for unit in unit_subset for c in unit),
+            key=lambda c: orig_order.get((c.pr_number, c.sha.lower()), len(candidates)),
+        )
+
     def run_git_for_replay(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
         return _run_git(repo_dir, args)
 
@@ -542,10 +552,10 @@ def isolate_and_build_promotion_head(
                 return bool(ok), list(ci_reasons or [])
 
             def test_unit_subset(unit_subset: Sequence[Tuple[PromotionCandidate, ...]]) -> Tuple[bool, List[str]]:
-                return test_subset([c for unit in unit_subset for c in unit])
+                return test_subset(_flatten_units(unit_subset))
 
             ok_units, bad_units = bisect_batch(chunk_units, test_unit_subset)
-            ok_items = [c for unit in ok_units for c in unit]
+            ok_items = _flatten_units(ok_units)
             for bad_unit, reasons in bad_units:
                 for bad_cand in bad_unit:
                     stage = "replay" if (bad_cand.pr_number in conflict_prs or bad_cand.sha.lower() in conflict_shas) else "ci"
@@ -628,6 +638,7 @@ def promote_decoupled_batch(
     sync_staging_ref: Optional[Callable[[str], Any]] = None,
     max_owner_reject_rounds: int = DEFAULT_MAX_OWNER_REJECT_ROUNDS,
     reusable_staging_shas: Sequence[str] = (),
+    isolate_owner_replay_conflicts: bool = False,
 ) -> PromotionSplitResult:
     """Orchestrate decoupled promotion with HOL isolation, patch-id idempotency, and Phase 2 sync.
 
@@ -708,6 +719,48 @@ def promote_decoupled_batch(
     )
 
     all_ejected: List[IsolatedFailure] = [*invalid_failures, *evidence_failures]
+    if not verified:
+        return PromotionSplitResult(
+            promoted=False,
+            main_before=main_before,
+            promoted_main=main_before,
+            today_branch=today_branch,
+            release_tag=None,
+            accepted_prs=(),
+            accepted_shas=(),
+            skipped_idempotent_prs=tuple(c.pr_number for c in skipped_idempotent),
+            ejected=tuple(all_ejected),
+            diagnostics=tuple(diagnostics),
+        )
+
+    verified, hygiene_isolated = prescreen_manifest_base_pointers(
+        verified,
+        base_sha=main_before,
+        staging_branch=staging_branch,
+        repo_dir=repo_dir,
+        resolve_candidate_commits=_resolve_candidate_commit_shas,
+        exclude_refs=exclude_refs,
+        promoted_patch_ids=promoted_patch_ids,
+    )
+    if hygiene_isolated:
+        for h_item in hygiene_isolated:
+            all_ejected.append(
+                IsolatedFailure(
+                    pr_number=int(h_item["pr_number"]),
+                    sha=str(h_item.get("sha") or ""),
+                    stage=str(h_item.get("stage") or "hygiene"),
+                    reason=str(h_item.get("reason") or "manifest_base_pointer_policy"),
+                )
+            )
+        diagnostics.append(
+            "manifest_base_pointer_prescreen_isolated="
+            + ",".join(f"#{int(it['pr_number'])}" for it in hygiene_isolated)
+        )
+        print(
+            "INFO: local manifest base-pointer prescreen isolated PR(s): "
+            + ", ".join(f"#{int(it['pr_number'])}" for it in hygiene_isolated),
+            file=sys.stderr,
+        )
     if not verified:
         return PromotionSplitResult(
             promoted=False,
@@ -856,16 +909,42 @@ def promote_decoupled_batch(
                 f"Fail-Closed: exceeded max_owner_reject_rounds ({max_rounds}) during Owner PR-level REJECT isolation"
             )
 
-        target_sha, accepted_candidates = isolate_and_replay_remaining_prs(
-            accepted_candidates,
-            rejected_prs=actionable_rejected,
-            base_sha=main_before,
-            staging_branch=staging_branch,
-            repo_dir=repo_dir,
-            resolve_candidate_commits=_resolve_candidate_commit_shas,
-            exclude_refs=exclude_refs,
-            promoted_patch_ids=promoted_patch_ids,
-        )
+        if isolate_owner_replay_conflicts:
+            target_sha, accepted_candidates, cascade_isolated = isolate_and_replay_with_cascade_recovery(
+                accepted_candidates,
+                rejected_prs=actionable_rejected,
+                base_sha=main_before,
+                staging_branch=staging_branch,
+                repo_dir=repo_dir,
+                resolve_candidate_commits=_resolve_candidate_commit_shas,
+                exclude_refs=exclude_refs,
+                promoted_patch_ids=promoted_patch_ids,
+            )
+            for c_item in cascade_isolated:
+                all_ejected.append(
+                    IsolatedFailure(
+                        pr_number=int(c_item["pr_number"]),
+                        sha=str(c_item.get("sha") or ""),
+                        stage=str(c_item.get("stage") or "replay"),
+                        reason=str(c_item.get("reason") or "replay_conflict_cascade"),
+                    )
+                )
+            if cascade_isolated:
+                diagnostics.append(
+                    f"owner_reject_round_{review_round}_cascade="
+                    + ",".join(f"#{int(it['pr_number'])}" for it in cascade_isolated)
+                )
+        else:
+            target_sha, accepted_candidates = isolate_and_replay_remaining_prs(
+                accepted_candidates,
+                rejected_prs=actionable_rejected,
+                base_sha=main_before,
+                staging_branch=staging_branch,
+                repo_dir=repo_dir,
+                resolve_candidate_commits=_resolve_candidate_commit_shas,
+                exclude_refs=exclude_refs,
+                promoted_patch_ids=promoted_patch_ids,
+            )
         accepted_prs = [c.pr_number for c in accepted_candidates]
         if not accepted_candidates or target_sha == main_before:
             return PromotionSplitResult(

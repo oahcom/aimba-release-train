@@ -798,5 +798,30 @@ class ForwardFixTopologyAndAtomicityTest(unittest.TestCase):
         self.assertIn("zero-diff bridge check failed", str(ctx_err.exception))
 
 
+    def test_union_find_atomic_grouping_does_not_entangle_unrelated_middle_pr(self) -> None:
+        # Build main -> c_old -> c_mid (unrelated) -> c_fix (supersedes c_old)
+        _git(self.work, "checkout", self.c_old)
+        (self.work / "mid_unrelated.txt").write_text("mid\n", encoding="utf-8")
+        _git(self.work, "add", "mid_unrelated.txt")
+        _git(self.work, "commit", "-m", "feat: middle unrelated (#3099)")
+        c_old_mid = _git(self.work, "rev-parse", "HEAD")
+        (self.work / "fix_after_mid.txt").write_text("fixed2\n", encoding="utf-8")
+        _git(self.work, "add", "fix_after_mid.txt")
+        _git(self.work, "commit", "-m", "fix: supersede old after mid (#3141)")
+        c_fix2 = _git(self.work, "rev-parse", "HEAD")
+        cand_old = PromotionCandidate(sha=self.c_old, pr_number=3066, head_sha=self.c_old, comments=[], is_open_pr=False)
+        cand_mid = PromotionCandidate(sha=c_old_mid, pr_number=3099, head_sha=c_old_mid, comments=[self._good_marker(c_old_mid)], is_open_pr=False)
+        cand_fix2 = PromotionCandidate(
+            sha=c_fix2, pr_number=3141, head_sha=c_fix2,
+            comments=[self._good_marker(c_fix2, [self.c_old])], is_open_pr=False,
+        )
+        cands = [cand_old, cand_mid, cand_fix2]
+        units = group_atomic_candidate_units(cands, repo_dir=str(self.work))
+        self.assertEqual([[c.pr_number for c in u] for u in units], [[3066, 3141], [3099]])
+        # Rejecting unrelated middle PR #3099 MUST NOT eject #3066/#3141
+        self.assertEqual(expand_rejected_prs_for_atomic_bundles([3099], cands, repo_dir=str(self.work)), [3099])
+        # Rejecting #3141 MUST eject its partner #3066 without touching #3099
+        self.assertEqual(expand_rejected_prs_for_atomic_bundles([3141], cands, repo_dir=str(self.work)), [3066, 3141])
+
 if __name__ == "__main__":
     unittest.main()

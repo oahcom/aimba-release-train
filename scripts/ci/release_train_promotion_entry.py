@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import uuid
 from datetime import datetime
@@ -244,6 +245,7 @@ def promote_approved_candidates(
             partial_batch=partial_batch,
             sync_staging_ref=sync_staging_ref,
             reusable_staging_shas=reusable_shas,
+            isolate_owner_replay_conflicts=os.environ.get("AIMBA_ISOLATE_REPLAY_CONFLICTS", "1").strip() == "1",
         )
     finally:
         if staging_push_attempted and attempted_shas:
