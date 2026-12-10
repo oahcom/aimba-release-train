@@ -8,7 +8,13 @@ import re
 import subprocess
 import sys
 from datetime import date, datetime
+from pathlib import Path
+import sys
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+
+_CI_DIR = str(Path(__file__).resolve().parent)
+if _CI_DIR not in sys.path:
+    sys.path.insert(0, _CI_DIR)
 
 _mod = sys.modules.setdefault("release_train_integration", sys.modules[__name__])
 try:
@@ -21,6 +27,8 @@ else:
         sys.modules["scripts.ci.release_train_integration"] = _mod
     if not hasattr(_scripts_ci_pkg, "release_train_integration"):
         _scripts_ci_pkg.release_train_integration = sys.modules["scripts.ci.release_train_integration"]
+
+from release_train_forward_fix import resolve_forward_fix_superseding_audit
 
 _PR_SUBJECT_RE = re.compile(
     r"\(#([1-9][0-9]*)\)[ \t.,;:!?]*\Z"
@@ -381,6 +389,14 @@ def audit_integrated_commits(
         if ok is None or record is None:
             continue
         (verified if ok else unverified).append(record)
+    verified, unverified = resolve_forward_fix_superseding_audit(
+        commits,
+        verified,
+        unverified,
+        verify_evidence,
+        repo_dir=repo_dir,
+        append_verified_via=_append_verified_via,
+    )
     return verified, unverified
 
 
@@ -495,12 +511,7 @@ def sync_release_branch_to_main(
 ) -> Dict[str, Any]:
     """Safely fast-forward an unlocked release branch when it is behind main."""
     if locked:
-        return {
-            "branch": branch,
-            "status": "skipped_locked",
-            "fast_forwarded": False,
-            "warning": None,
-        }
+        return {"branch": branch, "status": "skipped_locked", "fast_forwarded": False, "warning": None}
 
     target_sha = str(gh.get_branch_sha(base_branch) or "").strip()
     if not target_sha:
@@ -520,51 +531,24 @@ def sync_release_branch_to_main(
         )
 
     if status == "identical":
-        return {
-            "branch": branch,
-            "status": "up_to_date",
-            "fast_forwarded": False,
-            "warning": None,
-        }
+        return {"branch": branch, "status": "up_to_date", "fast_forwarded": False, "warning": None}
 
     if status == "ahead" and behind_by == 0 and ahead_by > 0:
         gh.fast_forward_branch(branch, target_sha)
-        return {
-            "branch": branch,
-            "status": "fast_forwarded",
-            "fast_forwarded": True,
-            "target_sha": target_sha,
-            "warning": None,
-        }
+        return {"branch": branch, "status": "fast_forwarded", "fast_forwarded": True, "target_sha": target_sha, "warning": None}
 
     if status == "behind" and ahead_by == 0 and behind_by > 0:
-        return {
-            "branch": branch,
-            "status": "ahead_of_main",
-            "fast_forwarded": False,
-            "warning": None,
-        }
+        return {"branch": branch, "status": "ahead_of_main", "fast_forwarded": False, "warning": None}
 
-    if status == "diverged" or (
-        ahead_by > 0
-        and behind_by > 0
-    ):
+    if status == "diverged" or (ahead_by > 0 and behind_by > 0):
         # compare_branches(branch, target_sha) compares branch...main.
         # GitHub's ahead_by counts main-ahead commits, opposite to
         # the branch-relative wording used in this warning.
-        branch_ahead_by = behind_by
-        branch_behind_by = ahead_by
         warning = (
-            f"{branch} diverged from {base_branch} "
-            f"(ahead_by={branch_ahead_by}, behind_by={branch_behind_by}); "
+            f"{branch} diverged from {base_branch} (ahead_by={behind_by}, behind_by={ahead_by}); "
             "manual/train reconciliation is required; no force-push attempted"
         )
-        return {
-            "branch": branch,
-            "status": "diverged_warning",
-            "fast_forwarded": False,
-            "warning": warning,
-        }
+        return {"branch": branch, "status": "diverged_warning", "fast_forwarded": False, "warning": warning}
 
     raise RuntimeError(
         f"Unexpected comparison state for {branch} against {base_branch}: "

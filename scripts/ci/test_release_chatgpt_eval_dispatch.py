@@ -534,18 +534,20 @@ class TestIssue46FailClosedHardening(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     disp._resolve_outcome_unknown_retries({"AIMBA_DISPATCH_OUTCOME_UNKNOWN_RETRIES": bad_val})
 
-    def test_baseline_digest_default_path_is_json_and_rejects_non_object_json(self) -> None:
-        self.assertEqual(disp.DEFAULT_BASELINE_DIGEST_PATH, "/var/lib/aimba/baseline_digest.json")
-        self.assertTrue(disp.DEFAULT_BASELINE_DIGEST_PATH.endswith(".json"))
+    def test_baseline_digest_default_path_is_md_and_rejects_non_object_json(self) -> None:
+        self.assertEqual(disp.DEFAULT_BASELINE_DIGEST_PATH, "/var/lib/aimba/baseline_digest.md")
         with tempfile.TemporaryDirectory() as tmp:
-            default_missing = Path(tmp) / "missing_default.json"
+            default_missing = Path(tmp) / "missing_default.md"
             with mock.patch.object(disp, "DEFAULT_BASELINE_DIGEST_PATH", str(default_missing)):
                 self.assertEqual(disp._verify_baseline_digest({"AIMBA_EXPECTED_MAIN_SHA": "a" * 40}), 4)
-            digest_json = Path(tmp) / "baseline_digest.json"
-            digest_json.write_text(json.dumps(["not", "an", "object"]), encoding="utf-8")
+            digest_md = Path(tmp) / "baseline_digest.md"
+            digest_md.write_text("", encoding="utf-8")
+            with mock.patch.object(disp, "DEFAULT_BASELINE_DIGEST_PATH", str(digest_md)):
+                self.assertEqual(disp._verify_baseline_digest({"AIMBA_EXPECTED_MAIN_SHA": "a" * 40}), 4)
+            digest_md.write_text(json.dumps(["not", "an", "object"]), encoding="utf-8")
             self.assertEqual(
                 disp._verify_baseline_digest(
-                    {"AIMBA_BASELINE_DIGEST_PATH": str(digest_json), "AIMBA_EXPECTED_MAIN_SHA": "a" * 40}
+                    {"AIMBA_BASELINE_DIGEST_PATH": str(digest_md), "AIMBA_EXPECTED_MAIN_SHA": "a" * 40}
                 ),
                 6,
             )
@@ -554,8 +556,9 @@ class TestIssue46FailClosedHardening(unittest.TestCase):
                 "required_contexts": ["pytest"],
                 "architecture_red_lines": ["fail-closed"],
             }
-            digest_json.write_text(json.dumps(valid), encoding="utf-8")
-            with mock.patch.object(disp, "DEFAULT_BASELINE_DIGEST_PATH", str(digest_json)):
+            digest_md.write_text(json.dumps(valid), encoding="utf-8")
+            (Path(tmp) / "baseline_digest.json").write_text("{corrupt", encoding="utf-8")
+            with mock.patch.object(disp, "DEFAULT_BASELINE_DIGEST_PATH", str(digest_md)):
                 self.assertEqual(disp._verify_baseline_digest({"AIMBA_EXPECTED_MAIN_SHA": "a" * 40}), 0)
 
     def test_production_caller_wiring_end_to_end_and_fail_closed_propagation(self) -> None:
@@ -661,25 +664,22 @@ class TestIssue46FailClosedHardening(unittest.TestCase):
 
 
 
-    def test_baseline_digest_legacy_md_fallback_and_strict_fail_closed_checks(self) -> None:
+    def test_baseline_digest_single_source_md_and_strict_fail_closed_checks(self) -> None:
         sha = "a" * 40
         valid = {"head_sha": sha, "required_contexts": ["pytest"], "architecture_red_lines": ["fc"]}
         with tempfile.TemporaryDirectory() as tmp:
             json_path = Path(tmp) / "baseline_digest.json"
             md_path = Path(tmp) / "baseline_digest.md"
 
-            # .json missing, valid JSON in .md -> smooth fallback passes
             md_path.write_text(json.dumps(valid), encoding="utf-8")
-            with mock.patch.object(disp, "DEFAULT_BASELINE_DIGEST_PATH", str(json_path)):
+            with mock.patch.object(disp, "DEFAULT_BASELINE_DIGEST_PATH", str(md_path)):
                 self.assertEqual(disp._verify_baseline_digest({"AIMBA_EXPECTED_MAIN_SHA": sha}), 0)
-                # Explicit AIMBA_BASELINE_DIGEST_PATH must NOT silently fall back
                 self.assertEqual(
                     disp._verify_baseline_digest(
                         {"AIMBA_BASELINE_DIGEST_PATH": str(json_path), "AIMBA_EXPECTED_MAIN_SHA": sha}
                     ),
                     4,
                 )
-                # Wrong expected SHA on fallback .md still fails closed (7)
                 self.assertEqual(disp._verify_baseline_digest({"AIMBA_EXPECTED_MAIN_SHA": "b" * 40}), 7)
 
                 # Plain Markdown in .md fails closed (6)
@@ -697,10 +697,9 @@ class TestIssue46FailClosedHardening(unittest.TestCase):
                     5,
                 )
 
-                # Corrupt .json present takes precedence and fails closed (6) without falling back to valid .md
                 os.utime(md_path, None)
                 json_path.write_text("{bad-json", encoding="utf-8")
-                self.assertEqual(disp._verify_baseline_digest({"AIMBA_EXPECTED_MAIN_SHA": sha}), 6)
+                self.assertEqual(disp._verify_baseline_digest({"AIMBA_EXPECTED_MAIN_SHA": sha}), 0)
 
 
 if __name__ == "__main__":

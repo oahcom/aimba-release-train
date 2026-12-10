@@ -28,6 +28,8 @@ class TrainRunContext:
     next_branch: str
     tag_base: str
     today_branch_exists: bool
+    branch_selection_status: str = "today"
+    carryover_from: Optional[str] = None
 
 
 @dataclass
@@ -137,6 +139,8 @@ def build_dry_run_summary(
         "repo": ctx.repo,
         "today_branch": ctx.today_branch,
         "next_branch": ctx.next_branch,
+        "branch_selection_status": ctx.branch_selection_status,
+        "carryover_from": ctx.carryover_from,
         "tag": ctx.tag_base,
         "batch_size": batch_size,
         "max_commits": max_commits,
@@ -217,6 +221,8 @@ def build_execute_result(
         "repo": ctx.repo,
         "today_branch": ctx.today_branch,
         "next_branch": ctx.next_branch,
+        "branch_selection_status": ctx.branch_selection_status,
+        "carryover_from": ctx.carryover_from,
         "release_tag": release_tag,
         "main_before": main_sha,
         "main_after": last_good_sha if promoted else main_sha,

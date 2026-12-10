@@ -295,7 +295,8 @@ def _evaluate_rebased_candidate(
         return False, f"review evidence commit {raw_sha[:12]} is unavailable or ambiguous"
     try:
         valid, review_reason = review_verifier(
-            [marker], ev_sha, session_verifier=session_verifier, pr_number=pr_number, repo=repo,
+            [marker], ev_sha, session_verifier=session_verifier,
+            pr_number=pr_number, repo=repo, integration_commit_sha=commit_sha,
         )
     except Exception as exc:
         return False, f"review verification error: {exc}"
@@ -317,7 +318,10 @@ def verify_rebased_review_evidence(
     """Verify review provenance first, then prove the reviewed tree rebases exactly."""
     bodies = [_comment_body(item) for item in (comments or [])]
     try:
-        ok, reason = review_verifier(bodies, head_sha, session_verifier=session_verifier, pr_number=pr_number, repo=repo)
+        ok, reason = review_verifier(
+            bodies, head_sha, session_verifier=session_verifier,
+            pr_number=pr_number, repo=repo, integration_commit_sha=commit_sha,
+        )
         if ok:
             tree_ok, tree_err = _verify_direct_head_tree(head_sha, commit_sha, repo_dir, fetch_commit)
             if tree_ok:

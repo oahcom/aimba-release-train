@@ -40,6 +40,7 @@ from release_train_owner_rejection import (
     isolate_and_replay_remaining_prs,
     validate_rejection_decision,
 )
+from release_train_forward_fix import expand_rejected_prs_for_atomic_bundles
 from release_train_phase2 import assert_not_future_release_branch, run_phase2_promotion
 from release_train_promotion_isolation import (
     BaselineDriftError,
@@ -210,6 +211,7 @@ def _record_owner_rejections(
 def _handle_non_approved_decision(
     approval_decision: Any,
     *,
+    repo_dir: str,
     accepted_prs: Sequence[int],
     accepted_candidates: Sequence[PromotionCandidate],
     target_sha: str,
@@ -230,6 +232,12 @@ def _handle_non_approved_decision(
             owner_rejection_metadata=owner_rejection_metadata,
         ), ()
     actionable_rejected, batch_block = validate_rejection_decision(approval_decision, active_pr_numbers=accepted_prs)
+    if not batch_block:
+        actionable_rejected = expand_rejected_prs_for_atomic_bundles(
+            actionable_rejected,
+            accepted_candidates,
+            repo_dir=repo_dir,
+        )
     if batch_block:
         diagnostics.append("owner_batch_block")
         return _unpromoted_result(
@@ -288,6 +296,7 @@ def _run_owner_approval_isolation_loop(
 
         stop_res, actionable_rejected = _handle_non_approved_decision(
             approval_decision,
+            repo_dir=repo_dir,
             accepted_prs=accepted_prs, accepted_candidates=accepted_candidates,
             target_sha=target_sha, main_before=main_before, today_branch=today_branch,
             skipped_idempotent=skipped_idempotent, all_ejected=all_ejected,

@@ -43,8 +43,7 @@ TENANT_ID = "aimba"
 DEFAULT_ACCOUNT = "auto"
 _FULL_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 MAX_PAGINATION_PAGES = 64
-DEFAULT_BASELINE_DIGEST_PATH = "/var/lib/aimba/baseline_digest.json"
-LEGACY_BASELINE_DIGEST_PATH = "/var/lib/aimba/baseline_digest.md"
+DEFAULT_BASELINE_DIGEST_PATH = "/var/lib/aimba/baseline_digest.md"
 DEFAULT_OUTCOME_UNKNOWN_RETRIES = 2
 MAX_OUTCOME_UNKNOWN_RETRIES = 5
 DEFAULT_OUTCOME_UNKNOWN_BACKOFF_SECONDS = 5.0
@@ -57,24 +56,23 @@ class _OutcomeUnknownError(RuntimeError):
 
 def _resolve_baseline_digest_path(env: dict[str, str]) -> Path:
     raw_digest_path = (env.get("AIMBA_BASELINE_DIGEST_PATH") or "").strip()
-    if raw_digest_path:
-        return Path(raw_digest_path)
-    primary = Path(DEFAULT_BASELINE_DIGEST_PATH)
-    if primary.is_file():
-        return primary
-    legacy = (
-        Path(LEGACY_BASELINE_DIGEST_PATH)
-        if DEFAULT_BASELINE_DIGEST_PATH == "/var/lib/aimba/baseline_digest.json"
-        else primary.with_suffix(".md")
-    )
-    if legacy != primary and legacy.is_file():
-        return legacy
-    return primary
+    return Path(raw_digest_path) if raw_digest_path else Path(DEFAULT_BASELINE_DIGEST_PATH)
 
 
-def _verify_baseline_digest(env: dict[str, str]) -> int:
+def _verify_baseline_digest(env: dict[str, str], *, require_expected_sha: bool = True) -> int:
     digest_path = _resolve_baseline_digest_path(env)
-    max_age = int(env.get("AIMBA_BASELINE_MAX_AGE_SECONDS", "3600"))
+    raw_max_age = (env.get("AIMBA_BASELINE_MAX_AGE_SECONDS") or "3600").strip()
+    try:
+        max_age = int(raw_max_age)
+        if max_age <= 0:
+            raise ValueError("must be positive")
+    except ValueError as exc:
+        print(
+            f"chatgpt_eval_dispatch: Fail-Closed invalid AIMBA_BASELINE_MAX_AGE_SECONDS={raw_max_age!r}: {exc}",
+            file=sys.stderr,
+        )
+        return 6
+    # Missing or 0-byte file must always exit 4 (Fail-Closed).
     if not digest_path.is_file() or digest_path.stat().st_size == 0:
         print(f"chatgpt_eval_dispatch: Fail-Closed missing/empty baseline digest at {digest_path}", file=sys.stderr)
         return 4
@@ -93,11 +91,18 @@ def _verify_baseline_digest(env: dict[str, str]) -> int:
         print(f"chatgpt_eval_dispatch: Fail-Closed invalid baseline digest JSON: {exc}", file=sys.stderr)
         return 6
 
-    expected_sha = (env.get("AIMBA_EXPECTED_MAIN_SHA") or "").strip()
     digest_sha = str(parsed_digest.get("head_sha") or "").strip()
+    if not _FULL_SHA_RE.match(digest_sha):
+        print(
+            f"chatgpt_eval_dispatch: Fail-Closed baseline head_sha invalid ({digest_sha[:12]})",
+            file=sys.stderr,
+        )
+        return 7
+    if not require_expected_sha:
+        return 0
+    expected_sha = (env.get("AIMBA_EXPECTED_MAIN_SHA") or "").strip()
     if (
         not _FULL_SHA_RE.match(expected_sha)
-        or not _FULL_SHA_RE.match(digest_sha)
         or digest_sha != expected_sha
     ):
         print(

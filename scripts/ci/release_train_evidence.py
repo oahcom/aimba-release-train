@@ -14,6 +14,7 @@ if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
 import release_approval as ra
+from release_train_forward_fix import parse_supersedes_commits, verify_supersedes_prompt_binding
 from release_train_reply_resolver import (
     _resolve_reply_from_archive,
     _resolve_reply_from_inline,
@@ -275,6 +276,15 @@ def _verify_reviewer_prompt_binding(
     target_repo = str(evidence.get("repo") or "").strip() or (repo or "").strip()
     if target_repo and target_repo.lower() not in latest_prompt_text.lower():
         return f"{role} {sid} prompt is not bound to repository {target_repo}"
+    ok_sup, sup_err = verify_supersedes_prompt_binding(
+        latest_prompt_text,
+        evidence.get("supersedes_commits") or (),
+        role=role,
+        sid=sid,
+        integration_commit_sha=evidence.get("integration_commit_sha") or None,
+    )
+    if not ok_sup:
+        return sup_err
     ev_p_sha = str(evidence.get(f"{role}_prompt_sha256") or "").strip()
     if ev_p_sha and hashlib.sha256(latest_prompt_text.encode("utf-8")).hexdigest() != ev_p_sha:
         return f"{role} {sid} prompt_sha256 mismatch"
@@ -496,71 +506,70 @@ def make_sqlite_session_verifier(
 
 
 def _build_evidence_map(
-    obj: Dict[str, Any],
-    worker: str,
-    rev1: str,
-    rev2: str,
-    pr_number: Optional[int],
-    repo: Optional[str],
-) -> Dict[str, str]:
-    ev_map: Dict[str, str] = {
-        "worker_session": worker,
-        "reviewer_1": rev1,
-        "reviewer_2": rev2,
+    obj: Dict[str, Any], worker: str, rev1: str, rev2: str,
+    pr_number: Optional[int], repo: Optional[str],
+    sup_shas: Sequence[str] = (), integration_commit_sha: Optional[str] = None,
+) -> Dict[str, Any]:
+    ev_map: Dict[str, Any] = {
+        "worker_session": worker, "reviewer_1": rev1, "reviewer_2": rev2,
         "pr_number": str(pr_number) if pr_number is not None else "",
         "repo": repo or "",
+        "supersedes_commits": list(sup_shas or ()),
+        "integration_commit_sha": (integration_commit_sha or "").strip(),
     }
-    for key in (
-        "reviewer_1_reply_sha256",
-        "reviewer_2_reply_sha256",
-        "reviewer_1_prompt_sha256",
-        "reviewer_2_prompt_sha256",
-    ):
+    for key in ("reviewer_1_reply_sha256", "reviewer_2_reply_sha256", "reviewer_1_prompt_sha256", "reviewer_2_prompt_sha256"):
         ev_map[key] = str(obj.get(key) or "").strip()
     for key in ("reviewer_1_reply", "reviewer_2_reply"):
         ev_map[key] = str(obj.get(key) or "")
     return ev_map
 
 
-def _validate_evidence_obj(
-    obj: Dict[str, Any],
-    head_sha: str,
-    *,
-    session_verifier: Optional[Callable[[Dict[str, str], str], Tuple[bool, str]]],
-    pr_number: Optional[int],
-    repo: Optional[str],
-) -> Tuple[str, str]:
+def _check_evidence_basics(obj: Dict[str, Any], head_sha: str) -> Tuple[str, str, Tuple[str, str, str]]:
     ev_sha = str(obj.get("head_sha") or "")
     worker = str(obj.get("worker_session") or "").strip()
     rev1 = str(obj.get("reviewer_1") or "").strip()
     rev2 = str(obj.get("reviewer_2") or "").strip()
     verdict = str(obj.get("verdict") or "").strip().upper()
     if not ev_sha or len(ev_sha) < 12 or not HEX_SHA_RE.match(ev_sha):
-        return "fail", f"invalid or too-short evidence head_sha {ev_sha!r} (minimum 12 hex chars required)"
+        return "fail", f"invalid or too-short evidence head_sha {ev_sha!r} (minimum 12 hex chars required)", ("", "", "")
     if not (head_sha.startswith(ev_sha) or ev_sha == head_sha):
-        return "skip", ""
+        return "skip", "", ("", "", "")
     if verdict != "APPROVE_2X":
-        return "fail", f"review verdict is {verdict!r}, expected APPROVE_2X"
+        return "fail", f"review verdict is {verdict!r}, expected APPROVE_2X", ("", "", "")
     if not worker or not rev1 or not rev2:
-        return "fail", "missing worker_session, reviewer_1, or reviewer_2"
+        return "fail", "missing worker_session, reviewer_1, or reviewer_2", ("", "", "")
     if len({worker, rev1, rev2}) != 3:
-        return "fail", "worker_session, reviewer_1, and reviewer_2 must all be distinct"
+        return "fail", "worker_session, reviewer_1, and reviewer_2 must all be distinct", ("", "", "")
+    return "ok", "", (worker, rev1, rev2)
+
+
+def _validate_evidence_obj(
+    obj: Dict[str, Any], head_sha: str, *,
+    session_verifier: Optional[Callable[[Dict[str, str], str], Tuple[bool, str]]],
+    pr_number: Optional[int], repo: Optional[str],
+    integration_commit_sha: Optional[str] = None,
+) -> Tuple[str, str]:
+    basic_status, basic_msg, (worker, rev1, rev2) = _check_evidence_basics(obj, head_sha)
+    if basic_status != "ok":
+        return basic_status, basic_msg
+    sup_shas, sup_err = parse_supersedes_commits(obj.get("supersedes_commits"), self_sha=head_sha)
+    if sup_err is not None:
+        return "fail", sup_err
+    if sup_shas and session_verifier is None:
+        return "fail", "supersedes_commits requires session_verifier to prove dual-SHA 2/2 review binding"
     if session_verifier is not None:
-        ok_s, s_reason = session_verifier(
-            _build_evidence_map(obj, worker, rev1, rev2, pr_number, repo), head_sha
-        )
+        ev_map = _build_evidence_map(obj, worker, rev1, rev2, pr_number, repo, sup_shas=sup_shas or (), integration_commit_sha=integration_commit_sha)
+        ok_s, s_reason = session_verifier(ev_map, head_sha)
         if not ok_s:
             return "fail", f"provenance failed: {s_reason}"
     return "pass", "ok"
 
 
 def verify_review_evidence(
-    comments: Sequence[str],
-    head_sha: str,
-    *,
+    comments: Sequence[str], head_sha: str, *,
     session_verifier: Optional[Callable[[Dict[str, str], str], Tuple[bool, str]]] = None,
-    pr_number: Optional[int] = None,
-    repo: Optional[str] = None,
+    pr_number: Optional[int] = None, repo: Optional[str] = None,
+    integration_commit_sha: Optional[str] = None,
 ) -> Tuple[bool, str]:
     """Verify at least one comment carries valid 2/2 independent review evidence for exact head_sha."""
     for body in reversed(comments or []):
@@ -572,7 +581,8 @@ def verify_review_evidence(
             if not isinstance(obj, dict):
                 continue
             status, msg = _validate_evidence_obj(
-                obj, head_sha, session_verifier=session_verifier, pr_number=pr_number, repo=repo
+                obj, head_sha, session_verifier=session_verifier, pr_number=pr_number,
+                repo=repo, integration_commit_sha=integration_commit_sha,
             )
             if status == "skip":
                 continue

@@ -16,7 +16,12 @@ if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
 from release_train_evidence import verify_review_evidence
-from release_train_integration import _parse_release_branch_date, _zero_diff_bridge_release_parent
+from release_train_forward_fix import enforce_atomic_max_commits_prefix, fetch_tail_commit_comments
+from release_train_integration import (
+    _parse_release_branch_date,
+    _zero_diff_bridge_release_parent,
+    extract_pr_numbers_from_commits,
+)
 from release_train_integration_diagnostics import (
     _build_integrated_diag_record,
     _emit_integration_diagnostics_impl,
@@ -328,6 +333,8 @@ def _collect_integrated_commits(
     gh: Any, tmpdir: str, main_sha: str, integration_ref: str,
     *, max_commits: int = 0, batch_state: Optional[Dict[str, Any]] = None,
     today_branch: str = "",
+    repo: str = "",
+    resolve_pr_number_by_commit_sha_fn: Optional[Callable[..., Any]] = None,
     list_earlier_release_bases: Optional[Callable[[], Sequence[str]]] = None,
     verify_ancestor_release_base: Optional[Callable[[str, str], Tuple[bool, str]]] = None,
 ) -> Tuple[List[Dict[str, str]], bool, Optional[str]]:
@@ -358,7 +365,18 @@ def _collect_integrated_commits(
     effective_max = resolve_max_commits(max_commits)
     partial_batch = effective_max > 0 and total_pending > effective_max
     if partial_batch:
-        commit_shas = commit_shas[:effective_max]
+        commit_shas = enforce_atomic_max_commits_prefix(
+            commit_shas, effective_max, repo_dir=tmpdir,
+            fetch_commit_comments=lambda tail_sha: fetch_tail_commit_comments(
+                tail_sha,
+                get_subject=lambda s: gh._run(["git", "show", "-s", "--format=%s", s], cwd=tmpdir).strip(),
+                extract_pr_numbers=extract_pr_numbers_from_commits,
+                get_pr_metadata=gh.get_pr_metadata_for_integration_audit,
+                resolve_pr_number=lambda s: resolve_pr_number_by_commit_sha_fn(
+                    repo, s, gh._run, rate_limit_query_fn=lambda: json.loads(gh._run(["gh", "api", "rate_limit"])),
+                ),
+            ),
+        )
     cut_sha = commit_shas[-1] if partial_batch else None
     if cut_sha and not bridge_expanded:
         _verify_batch_cut_boundary(gh, tmpdir, main_sha, raw_commit_shas, already_replayed_shas, commit_shas, cut_sha)
@@ -516,6 +534,8 @@ def audit_and_replay_integration_branch(
     integrated_commits, partial_batch, cut_sha = _collect_integrated_commits(
         gh, tmpdir, main_sha, integration_ref, max_commits=max_commits, batch_state=batch_state,
         today_branch=today_branch,
+        repo=repo,
+        resolve_pr_number_by_commit_sha_fn=resolve_pr_number_by_commit_sha_fn,
         list_earlier_release_bases=list_earlier_release_bases,
         verify_ancestor_release_base=verify_ancestor_release_base,
     )

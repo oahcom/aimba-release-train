@@ -34,6 +34,8 @@ AST_GATE_FILES = SPLIT_FILES + (
     "release_train_status.py",
     "release_train_boarding.py",
     "release_train_check_runs.py",
+    "release_train_drift_gate.py",
+    "release_train_forward_fix.py",
     "release_train_owner_dispatch.py",
     "release_train_owner_rejection.py",
     "release_train_pr_gate.py",

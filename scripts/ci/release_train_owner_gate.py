@@ -182,6 +182,7 @@ def _collect_cmd_approvals(
                 baseline_only=baseline_only, partial_batch=partial_batch,
                 source_release_branch=source_release_branch,
                 integrated_pr_numbers=integrated_pr_numbers,
+                domain_scoped=True,
             ),
         )
         for oid in impacted_module_owners
@@ -217,6 +218,7 @@ def _collect_cmd_approvals(
             trusted_ref=main_sha, baseline_only=baseline_only,
             partial_batch=partial_batch, source_release_branch=source_release_branch,
             integrated_pr_numbers=integrated_pr_numbers,
+            domain_scoped=True,
         )
         parsed_chief, diag_chief = eval_owner_via_cmd(
             eval_argv=eval_argv, prompt=chief_prompt, owner_id=chief_owner,
@@ -331,6 +333,7 @@ def _collect_issue_approvals(
             trusted_ref=main_sha, baseline_only=baseline_only,
             partial_batch=partial_batch, source_release_branch=source_release_branch,
             integrated_pr_numbers=integrated_pr_numbers,
+            domain_scoped=True,
         )
         oid_approvals = _scan_issue_comments_for_owner(
             raw_comments, oid, "module", last_good_sha=last_good_sha,
@@ -352,6 +355,7 @@ def _collect_issue_approvals(
             baseline_only=baseline_only,
             partial_batch=partial_batch, source_release_branch=source_release_branch,
             integrated_pr_numbers=integrated_pr_numbers,
+            domain_scoped=True,
         )
         collected.extend(
             _scan_issue_comments_for_owner(

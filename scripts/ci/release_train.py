@@ -41,13 +41,8 @@ if __name__ in ("release_train", "__main__"):
     sys.modules.setdefault("scripts.ci.release_train", _THIS_MODULE)
 
 from gh_transient_retry import (
-    check_github_rate_limit_budget,
-    enrich_pr_via_rest,
-    enrich_pr_with_rest_fallback,
-    is_not_found_error,
-    resolve_pr_number_by_commit_sha,
-    run_git_clone_with_retry,
-    run_with_transient_retry,
+    check_github_rate_limit_budget, enrich_pr_via_rest, enrich_pr_with_rest_fallback,
+    is_not_found_error, resolve_pr_number_by_commit_sha, run_git_clone_with_retry, run_with_transient_retry,
 )
 import release_approval as ra
 from release_train_evidence import (
@@ -76,6 +71,7 @@ from release_train_evidence import (
     verify_review_evidence,
 )
 from release_train_check_runs import fetch_check_runs
+from release_train_drift_gate import run_startup_drift_gate
 from release_train_github import GitHubCLI, wait_for_required_checks
 from release_train_integration import (
     _invoke_audit_integrated_commits,
@@ -91,22 +87,11 @@ from release_train_integration import (
     sync_release_branch_to_main,
 )
 from release_train_locking import (
-    DEFAULT_LOCK_FILE,
-    MAX_LOCK_HOLD_SECONDS,
-    _acquire_flock_with_retry,
-    _clear_tx_checkpoint,
-    _emergency_revert_tag_impl,
-    _ensure_branch_locks_impl,
-    _may_unlock_unpromoted_release,
-    _validate_checkpoint_for_watchdog,
-    _load_tx_checkpoint,
-    _open_lock_file,
-    _read_lock_hold_age,
-    _tx_checkpoint_path,
-    _write_lock_metadata,
-    _write_tx_checkpoint,
-    execute_phase2_promotion_with_toctou,
-    recover_phase2_checkpoint,
+    DEFAULT_LOCK_FILE, MAX_LOCK_HOLD_SECONDS, _acquire_flock_with_retry, _clear_tx_checkpoint,
+    _emergency_revert_tag_impl, _ensure_branch_locks_impl, _may_unlock_unpromoted_release,
+    _validate_checkpoint_for_watchdog, _load_tx_checkpoint, _open_lock_file, _read_lock_hold_age,
+    _tx_checkpoint_path, _write_lock_metadata, _write_tx_checkpoint,
+    execute_phase2_promotion_with_toctou, recover_phase2_checkpoint,
 )
 from release_train_orchestration import (
     ReleaseGuardState,
@@ -121,31 +106,17 @@ from release_train_orchestration import (
     unlock_today_branch_if_unpromoted,
 )
 from release_train_owner_gate import (
-    delete_staging_with_lease,
-    push_staging_with_lease,
-    run_owner_approval_gate,
-    run_staging_integration_batches,
+    delete_staging_with_lease, push_staging_with_lease,
+    run_owner_approval_gate, run_staging_integration_batches,
 )
-from release_train_phase2 import run_phase2_promotion
+from release_train_phase2 import BranchSelection, resolve_target_release_branch, run_phase2_promotion
 from release_train_promotion_entry import promote_approved_candidates, run_decoupled_promotion_with_owner_gate
+from chatgpt_eval_dispatch import _resolve_baseline_digest_path, _verify_baseline_digest
 from release_train_selection import (
-    BLOCKING_LABELS,
-    CST,
-    CandidatePR,
-    EJECTED_LABEL,
-    READY_LABEL,
-    REQUIRED_CHECKS,
-    REQUIRED_CHECKS_APP_ID,
-    _emit_integration_diagnostics_impl,
-    audit_and_replay_integration_branch,
-    bisect_batch,
-    daily_release_branches,
-    daily_release_tag,
-    evaluate_checks,
-    format_release_notes,
-    load_required_checks,
-    resolve_max_commits,
-    select_eligible_prs,
+    BLOCKING_LABELS, CST, CandidatePR, EJECTED_LABEL, READY_LABEL, REQUIRED_CHECKS, REQUIRED_CHECKS_APP_ID,
+    _emit_integration_diagnostics_impl, audit_and_replay_integration_branch, bisect_batch,
+    daily_release_branches, daily_release_tag, evaluate_checks, format_release_notes,
+    load_required_checks, resolve_max_commits, select_eligible_prs,
 )
 
 def _get_release_train_status() -> Any:
@@ -386,21 +357,36 @@ def run_release_train(
         _acquire_flock_with_retry(lf.fileno(), lock_file=lock_file, timeout_seconds=30.0)
         _write_lock_metadata(lf.fileno())
 
-        target_now = datetime.combine(release_date or datetime.now(CST).date(), datetime.min.time(), tzinfo=CST)
-        today_branch, next_branch = daily_release_branches(target_now)
-        _train_status.mark_running(today_branch=today_branch, next_branch=next_branch)
-        tag_base = daily_release_tag(target_now)
         gh = GitHubCLI(repo, dry_run=dry_run)
         sess_verifier = resolve_review_session_verifier(
             repo, session_db, require_review_evidence=require_review_evidence,
             dry_run=dry_run, chatgpt_eval_cmd=chatgpt_eval_cmd,
             approval_issue=approval_issue, make_verifier_fn=make_sqlite_session_verifier,
         )
-        today_branch_exists = gh.branch_exists(today_branch)
+        if not dry_run and chatgpt_eval_cmd:
+            digest_env = dict(os.environ)
+            digest_rc = _verify_baseline_digest(digest_env, require_expected_sha=False)
+            if digest_rc != 0:
+                raise RuntimeError(
+                    f"Fail-Closed preflight: baseline_digest contract check failed "
+                    f"(exit_code={digest_rc}, path={_resolve_baseline_digest_path(digest_env)})"
+                )
+        branch_sel = resolve_target_release_branch(
+            gh, release_date=release_date, now=datetime.now(CST),
+            daily_release_branches_fn=daily_release_branches,
+        )
+        target_date = branch_sel.target_date
+        target_now = datetime.combine(target_date, datetime.min.time(), tzinfo=CST)
+        today_branch, next_branch = branch_sel.today_branch, branch_sel.next_branch
+        _train_status.mark_running(today_branch=today_branch, next_branch=next_branch)
+        tag_base = daily_release_tag(target_now)
+        today_branch_exists = branch_sel.today_branch_exists
         ctx = TrainRunContext(
-            repo=repo, dry_run=dry_run, lock_path=lock_path, target_date=target_now.date(),
+            repo=repo, dry_run=dry_run, lock_path=lock_path, target_date=target_date,
             today_branch=today_branch, next_branch=next_branch, tag_base=tag_base,
             today_branch_exists=today_branch_exists,
+            branch_selection_status=branch_sel.selection_status,
+            carryover_from=branch_sel.carryover_from,
         )
         guard_state = ReleaseGuardState()
         integration_sess_verifier = sess_verifier
@@ -430,6 +416,7 @@ def run_release_train(
                 sess_verifier=sess_verifier, verify_review_evidence_fn=verify_review_evidence,
             )
 
+        run_startup_drift_gate(chatgpt_eval_cmd=chatgpt_eval_cmd)
         pending_tx = _load_tx_checkpoint(lock_path)
         if pending_tx is not None:
             guard_state.promotion_started = True
