@@ -69,11 +69,18 @@ def verify_supersedes_prompt_binding(
     *,
     role: str,
     sid: str,
+    integration_commit_sha: Optional[str] = None,
 ) -> Tuple[bool, str]:
-    """Require a reviewer cold-start prompt to explicitly bind every superseded 40-char SHA."""
+    """Require a reviewer cold-start prompt to explicitly bind every superseded SHA and C_fix."""
     if not supersedes_commits:
         return True, "ok"
     low_prompt = (prompt_text or "").lower()
+    if integration_commit_sha is not None and str(integration_commit_sha).strip():
+        fix_sha = str(integration_commit_sha).strip().lower()
+        if not _HEX40_RE.fullmatch(fix_sha):
+            return False, f"{role} {sid} invalid integration commit SHA {integration_commit_sha!r}"
+        if fix_sha not in low_prompt:
+            return False, f"{role} {sid} prompt is not bound to forward-fix commit {fix_sha[:12]}"
     for raw_sha in supersedes_commits:
         if not isinstance(raw_sha, str) or not _HEX40_RE.fullmatch(raw_sha):
             return False, f"{role} {sid} invalid superseded commit SHA {raw_sha!r}"

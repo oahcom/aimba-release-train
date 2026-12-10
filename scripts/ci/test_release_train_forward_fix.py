@@ -588,5 +588,75 @@ class ForwardFixTopologyAndAtomicityTest(unittest.TestCase):
                 )
             self.assertIn("missing comments metadata", str(ctx_mc.exception))
 
+
+    def test_supersedes_prompt_requires_integration_c_fix_when_distinct_from_head(self) -> None:
+        c_old = "a" * 40
+        pr_head = "d" * 40
+        c_fix = "b" * 40
+        w = "11111111-1111-4111-8111-111111111111"
+        r1 = "22222222-2222-4222-8222-222222222222"
+        r2 = "33333333-3333-4333-8333-333333333333"
+        reply1 = "Reviewer-1 audit: 0 P0 / 0 P1.\nFinal Verdict: APPROVE"
+        reply2 = "Reviewer-2 audit: 0 P0 / 0 P1.\nFinal Verdict: APPROVE"
+        with tempfile.TemporaryDirectory() as td:
+            # Case 1: Prompts bind pr_head and c_old, but omit integration merge commit c_fix -> Fail-Closed
+            db_missing = Path(td) / "missing_cfix.sqlite3"
+            r1_sha, r2_sha = _create_so_mcp_db(
+                db_missing,
+                worker=w, rev1=r1, rev2=r2,
+                r1_prompt=f"Review PR #3139 in oahcom/AiMemoryBrainArchitecture head {pr_head} superseding {c_old}",
+                r2_prompt=f"Audit PR #3139 in oahcom/AiMemoryBrainArchitecture head {pr_head} superseding {c_old}",
+                r1_reply=reply1, r2_reply=reply2,
+            )
+            comment = _marker_comment({
+                "head_sha": pr_head,
+                "worker_session": w,
+                "reviewer_1": r1,
+                "reviewer_2": r2,
+                "verdict": "APPROVE_2X",
+                "reviewer_1_reply_sha256": r1_sha,
+                "reviewer_2_reply_sha256": r2_sha,
+                "supersedes_commits": [c_old],
+            })
+            ok, reason = verify_review_evidence(
+                [comment],
+                pr_head,
+                session_verifier=make_sqlite_session_verifier(db_missing, repo="oahcom/AiMemoryBrainArchitecture"),
+                pr_number=3139,
+                repo="oahcom/AiMemoryBrainArchitecture",
+                integration_commit_sha=c_fix,
+            )
+            self.assertFalse(ok)
+            self.assertIn(c_fix[:12], reason)
+
+            # Case 2: Prompts bind pr_head, c_old, AND integration merge commit c_fix -> PASS
+            db_ok = Path(td) / "with_cfix.sqlite3"
+            r1_sha2, r2_sha2 = _create_so_mcp_db(
+                db_ok,
+                worker=w, rev1=r1, rev2=r2,
+                r1_prompt=f"Review PR #3139 in oahcom/AiMemoryBrainArchitecture head {pr_head} merge {c_fix} superseding {c_old}",
+                r2_prompt=f"Audit PR #3139 in oahcom/AiMemoryBrainArchitecture head {pr_head} merge {c_fix} superseding {c_old}",
+                r1_reply=reply1, r2_reply=reply2,
+            )
+            comment_ok = _marker_comment({
+                "head_sha": pr_head,
+                "worker_session": w,
+                "reviewer_1": r1,
+                "reviewer_2": r2,
+                "verdict": "APPROVE_2X",
+                "reviewer_1_reply_sha256": r1_sha2,
+                "reviewer_2_reply_sha256": r2_sha2,
+                "supersedes_commits": [c_old],
+            })
+            ok2, reason2 = verify_review_evidence(
+                [comment_ok],
+                pr_head,
+                session_verifier=make_sqlite_session_verifier(db_ok, repo="oahcom/AiMemoryBrainArchitecture"),
+                pr_number=3139,
+                repo="oahcom/AiMemoryBrainArchitecture",
+                integration_commit_sha=c_fix,
+            )
+            self.assertTrue(ok2, reason2)
+
 if __name__ == "__main__":
     unittest.main()

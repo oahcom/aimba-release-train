@@ -492,7 +492,7 @@ def make_sqlite_session_verifier(
                     target_repo = (str(evidence.get("repo") or "").strip() or (repo or "").strip())
                     if target_repo and target_repo.lower() not in latest_prompt_text.lower():
                         return False, f"{role} {sid} prompt is not bound to repository {target_repo}"
-                    ok_sup, sup_err = verify_supersedes_prompt_binding(latest_prompt_text, evidence.get("supersedes_commits") or (), role=role, sid=sid)
+                    ok_sup, sup_err = verify_supersedes_prompt_binding(latest_prompt_text, evidence.get("supersedes_commits") or (), role=role, sid=sid, integration_commit_sha=evidence.get("integration_commit_sha") or None)
                     if not ok_sup:
                         return False, sup_err
                     ev_p_sha = str(evidence.get(f"{role}_prompt_sha256") or "").strip()
@@ -535,19 +535,12 @@ def make_sqlite_session_verifier(
 
 
 def verify_review_evidence(
-    comments: Sequence[str],
-    head_sha: str,
-    *,
+    comments: Sequence[str], head_sha: str, *,
     session_verifier: Optional[Callable[[Dict[str, str], str], Tuple[bool, str]]] = None,
-    pr_number: Optional[int] = None,
-    repo: Optional[str] = None,
+    pr_number: Optional[int] = None, repo: Optional[str] = None,
+    integration_commit_sha: Optional[str] = None,
 ) -> Tuple[bool, str]:
-    """Verify at least one comment carries valid 2/2 independent review evidence for exact head_sha.
-
-    Requires ev_sha >= 12 hex characters matching head_sha. When session_verifier is provided
-    (production mode), validates all 3 sessions (worker + reviewer_1 + reviewer_2), cold-start
-    creation, SHA-bound session.send, durable distinct reply digests, and archived APPROVE verdicts.
-    """
+    """Verify at least one comment carries valid 2/2 independent review evidence for exact head_sha."""
     for body in reversed(comments or []):
         for m in REVIEW_EVIDENCE_RE.finditer(body or ""):
             try:
@@ -590,6 +583,7 @@ def verify_review_evidence(
                     "pr_number": str(pr_number) if pr_number is not None else "",
                     "repo": repo or "",
                     "supersedes_commits": list(sup_shas or ()),
+                    "integration_commit_sha": (integration_commit_sha or "").strip(),
                 }
                 ok_s, s_reason = session_verifier(ev_map, head_sha)
                 if not ok_s:
