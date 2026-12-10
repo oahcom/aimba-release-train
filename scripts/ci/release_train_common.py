@@ -71,6 +71,39 @@ def resolve_outcome_unknown_retries(
     return parsed
 
 
+def make_outcome_unknown_retry_resolver(
+    *,
+    env_var: str,
+    default: int = 2,
+    max_retries: int = 5,
+    allow_blank_default: bool = False,
+    accepts_env: bool = False,
+) -> Callable[..., int]:
+    """Build a module-bound OUTCOME_UNKNOWN retry resolver backed by ``resolve_outcome_unknown_retries``."""
+    if accepts_env:
+        def _resolve_from_env(env: Mapping[str, str]) -> int:
+            return resolve_outcome_unknown_retries(
+                env=env,
+                env_var=env_var,
+                default=default,
+                max_retries=max_retries,
+                allow_blank_default=allow_blank_default,
+            )
+
+        return _resolve_from_env
+
+    def _resolve_from_explicit(explicit_retries: Optional[int]) -> int:
+        return resolve_outcome_unknown_retries(
+            env_var=env_var,
+            explicit_retries=explicit_retries,
+            default=default,
+            max_retries=max_retries,
+            allow_blank_default=allow_blank_default,
+        )
+
+    return _resolve_from_explicit
+
+
 class IntegrationLookupCache:
     """Single-run, Fail-Closed deduplicating cache for integration audit & tail-scan lookups.
 
