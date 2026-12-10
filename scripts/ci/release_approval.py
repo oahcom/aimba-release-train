@@ -918,16 +918,25 @@ _OWNER_TRANSIENT_ERROR_RE = re.compile(
     r"|(?:^|[\s:\"'`])(?:unexpected\s+)?eof(?:\s|$|[\"',.]))",
     re.IGNORECASE,
 )
+_EXPLICIT_NON_RETRYABLE_RE = re.compile(r'(?:"retryable"\s*:\s*false\b|\bretryable\s*=\s*false\b)', re.IGNORECASE)
+_EXPLICIT_RETRYABLE_TRUE_RE = re.compile(r'(?:"retryable"\s*:\s*true\b|\bretryable\s*=\s*true\b)', re.IGNORECASE)
+_STRUCTURED_SO_MCP_CODE_RE = re.compile(r'"code"\s*:\s*"(?:RESOURCE_EXHAUSTED|DEPENDENCY_UNAVAILABLE)"', re.IGNORECASE)
 
 
 def _is_retryable_owner_eval_error(exc: BaseException) -> bool:
-    """Return True only for explicit transient network/timeout/rate-limit/5xx/EOF errors."""
+    """Return True only for explicit transient network/timeout/rate-limit/5xx/EOF or retryable so-mcp errors."""
     if isinstance(exc, (subprocess.TimeoutExpired, TimeoutError)):
         return True
     if not isinstance(exc, RuntimeError):
         return False
     msg = str(exc)
-    return not _OWNER_NON_TRANSIENT_ERROR_RE.search(msg) and _OWNER_TRANSIENT_ERROR_RE.search(msg) is not None
+    if _OWNER_NON_TRANSIENT_ERROR_RE.search(msg) or _EXPLICIT_NON_RETRYABLE_RE.search(msg):
+        return False
+    if _STRUCTURED_SO_MCP_CODE_RE.search(msg):
+        return _EXPLICIT_RETRYABLE_TRUE_RE.search(msg) is not None
+    if re.search(r"\bdependency_unavailable\b", msg, re.IGNORECASE):
+        return _EXPLICIT_RETRYABLE_TRUE_RE.search(msg) is not None
+    return _OWNER_TRANSIENT_ERROR_RE.search(msg) is not None
 
 
 def _call_owner_eval_single_attempt(eval_argv: Sequence[str], prompt: str) -> tuple[str, str]:
