@@ -5,6 +5,7 @@ import hashlib
 import json
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -886,6 +887,269 @@ class ForwardFixTopologyAndAtomicityTest(unittest.TestCase):
         )
         self.assertEqual([c.pr_number for c in acc2], [401, 403, 404])
         self.assertEqual([f.pr_number for f in ej2], [402])
+
+    def test_group_atomic_candidate_units_merges_overlapping_intermediate_commit(self) -> None:
+        # Build main -> c0 (#501) -> c1 (#502 touches shared.txt) -> c2 (#503 supersedes c0, touches shared.txt)
+        _git(self.work, "checkout", self.main_sha)
+        (self.work / "shared.txt").write_text("v1\n", encoding="utf-8")
+        _git(self.work, "add", "shared.txt")
+        _git(self.work, "commit", "-m", "feat: pr 501 (#501)")
+        sha0 = _git(self.work, "rev-parse", "HEAD")
+
+        (self.work / "shared.txt").write_text("v1\nv2\n", encoding="utf-8")
+        _git(self.work, "add", "shared.txt")
+        _git(self.work, "commit", "-m", "feat: pr 502 modifies shared (#502)")
+        sha1 = _git(self.work, "rev-parse", "HEAD")
+
+        (self.work / "shared.txt").write_text("v1\nv2\nv3\n", encoding="utf-8")
+        _git(self.work, "add", "shared.txt")
+        _git(self.work, "commit", "-m", "fix: pr 503 supersedes 501 (#503)")
+        sha2 = _git(self.work, "rev-parse", "HEAD")
+
+        c0 = PromotionCandidate(sha=sha0, pr_number=501, head_sha=sha0, comments=[], is_open_pr=False)
+        c1 = PromotionCandidate(sha=sha1, pr_number=502, head_sha=sha1, comments=[self._good_marker(sha1)], is_open_pr=False)
+        c2 = PromotionCandidate(sha=sha2, pr_number=503, head_sha=sha2, comments=[self._good_marker(sha2, [sha0])], is_open_pr=False)
+        cands = [c0, c1, c2]
+
+        units = group_atomic_candidate_units(cands, repo_dir=str(self.work))
+        self.assertEqual([[c.pr_number for c in u] for u in units], [[501, 502, 503]])
+        self.assertEqual(expand_rejected_prs_for_atomic_bundles([502], cands, repo_dir=str(self.work)), [501, 502, 503])
+
+    def test_group_atomic_candidate_units_fail_closed_when_changed_files_unavailable(self) -> None:
+        # Disjoint commits, but git diff-tree fails -> Fail-Closed merges intermediate commit
+        _git(self.work, "checkout", self.main_sha)
+        (self.work / "fc511.txt").write_text("1\n", encoding="utf-8")
+        _git(self.work, "add", "fc511.txt")
+        _git(self.work, "commit", "-m", "feat: pr 511 (#511)")
+        sha0 = _git(self.work, "rev-parse", "HEAD")
+
+        (self.work / "fc512.txt").write_text("2\n", encoding="utf-8")
+        _git(self.work, "add", "fc512.txt")
+        _git(self.work, "commit", "-m", "feat: pr 512 (#512)")
+        sha1 = _git(self.work, "rev-parse", "HEAD")
+
+        (self.work / "fc513.txt").write_text("3\n", encoding="utf-8")
+        _git(self.work, "add", "fc513.txt")
+        _git(self.work, "commit", "-m", "fix: pr 513 supersedes 511 (#513)")
+        sha2 = _git(self.work, "rev-parse", "HEAD")
+
+        c0 = PromotionCandidate(sha=sha0, pr_number=511, head_sha=sha0, comments=[], is_open_pr=False)
+        c1 = PromotionCandidate(sha=sha1, pr_number=512, head_sha=sha1, comments=[self._good_marker(sha1)], is_open_pr=False)
+        c2 = PromotionCandidate(sha=sha2, pr_number=513, head_sha=sha2, comments=[self._good_marker(sha2, [sha0])], is_open_pr=False)
+        cands = [c0, c1, c2]
+
+        real_popen = subprocess.Popen
+
+        def _fail_diff_tree_popen(cmd, *args, **kwargs):
+            if isinstance(cmd, (list, tuple)) and "diff-tree" in cmd:
+                raise OSError("git diff-tree unavailable")
+            return real_popen(cmd, *args, **kwargs)
+
+        with unittest.mock.patch(
+            "release_train_forward_fix.subprocess.Popen",
+            side_effect=_fail_diff_tree_popen,
+        ):
+            units = group_atomic_candidate_units(cands, repo_dir=str(self.work))
+        self.assertEqual([[c.pr_number for c in u] for u in units], [[511, 512, 513]])
+
+    def test_group_atomic_candidate_units_transitive_overlap_fixed_point(self) -> None:
+        # c0(a) -> c1(b) -> c2(b,c) -> c3(c, supersedes c0):
+        # Pass 1: c3 overlaps c2 on c.txt -> merges c2; Pass 2: c2 overlaps c1 on b.txt -> merges c1
+        _git(self.work, "checkout", self.main_sha)
+        (self.work / "fp_a.txt").write_text("a1\n", encoding="utf-8")
+        _git(self.work, "add", "fp_a.txt")
+        _git(self.work, "commit", "-m", "feat: pr 521 (#521)")
+        sha0 = _git(self.work, "rev-parse", "HEAD")
+
+        (self.work / "fp_b.txt").write_text("b1\n", encoding="utf-8")
+        _git(self.work, "add", "fp_b.txt")
+        _git(self.work, "commit", "-m", "feat: pr 522 (#522)")
+        sha1 = _git(self.work, "rev-parse", "HEAD")
+
+        (self.work / "fp_b.txt").write_text("b2\n", encoding="utf-8")
+        (self.work / "fp_c.txt").write_text("c1\n", encoding="utf-8")
+        _git(self.work, "add", "fp_b.txt", "fp_c.txt")
+        _git(self.work, "commit", "-m", "feat: pr 523 (#523)")
+        sha2 = _git(self.work, "rev-parse", "HEAD")
+
+        (self.work / "fp_c.txt").write_text("c2\n", encoding="utf-8")
+        _git(self.work, "add", "fp_c.txt")
+        _git(self.work, "commit", "-m", "fix: pr 524 supersedes 521 (#524)")
+        sha3 = _git(self.work, "rev-parse", "HEAD")
+
+        c0 = PromotionCandidate(sha=sha0, pr_number=521, head_sha=sha0, comments=[], is_open_pr=False)
+        c1 = PromotionCandidate(sha=sha1, pr_number=522, head_sha=sha1, comments=[self._good_marker(sha1)], is_open_pr=False)
+        c2 = PromotionCandidate(sha=sha2, pr_number=523, head_sha=sha2, comments=[self._good_marker(sha2)], is_open_pr=False)
+        c3 = PromotionCandidate(sha=sha3, pr_number=524, head_sha=sha3, comments=[self._good_marker(sha3, [sha0])], is_open_pr=False)
+        cands = [c0, c1, c2, c3]
+
+        units = group_atomic_candidate_units(cands, repo_dir=str(self.work))
+        self.assertEqual([[c.pr_number for c in u] for u in units], [[521, 522, 523, 524]])
+
+
+    def test_group_atomic_candidate_units_merges_overlapping_merge_commit(self) -> None:
+        # Build main -> c0 (#531) -> c1 (merge commit touching m_shared.txt) -> c2 (#533 supersedes c0, touches m_shared.txt)
+        _git(self.work, "checkout", self.main_sha)
+        (self.work / "m_base.txt").write_text("b1\n", encoding="utf-8")
+        _git(self.work, "add", "m_base.txt")
+        _git(self.work, "commit", "-m", "feat: pr 531 (#531)")
+        sha0 = _git(self.work, "rev-parse", "HEAD")
+
+        # Create a side branch from sha0 that modifies m_shared.txt and merge with --no-ff
+        _git(self.work, "checkout", "-b", "side-merge-532", sha0)
+        (self.work / "m_shared.txt").write_text("side1\n", encoding="utf-8")
+        _git(self.work, "add", "m_shared.txt")
+        _git(self.work, "commit", "-m", "feat: side change for 532")
+        side_sha = _git(self.work, "rev-parse", "HEAD")
+
+        _git(self.work, "checkout", sha0)
+        _git(self.work, "merge", "--no-ff", side_sha, "-m", "Merge pull request #532 from side")
+        sha1 = _git(self.work, "rev-parse", "HEAD")
+
+        (self.work / "m_shared.txt").write_text("side1\nfix2\n", encoding="utf-8")
+        _git(self.work, "add", "m_shared.txt")
+        _git(self.work, "commit", "-m", "fix: pr 533 supersedes 531 (#533)")
+        sha2 = _git(self.work, "rev-parse", "HEAD")
+
+        c0 = PromotionCandidate(sha=sha0, pr_number=531, head_sha=sha0, comments=[], is_open_pr=False)
+        c1 = PromotionCandidate(sha=sha1, pr_number=532, head_sha=sha1, comments=[self._good_marker(sha1)], is_open_pr=False)
+        c2 = PromotionCandidate(sha=sha2, pr_number=533, head_sha=sha2, comments=[self._good_marker(sha2, [sha0])], is_open_pr=False)
+        cands = [c0, c1, c2]
+
+        units = group_atomic_candidate_units(cands, repo_dir=str(self.work))
+        self.assertEqual([[c.pr_number for c in u] for u in units], [[531, 532, 533]])
+        self.assertEqual(expand_rejected_prs_for_atomic_bundles([532], cands, repo_dir=str(self.work)), [531, 532, 533])
+
+    def test_group_atomic_candidate_units_handles_non_utf8_filename_bytes(self) -> None:
+        _git(self.work, "checkout", self.main_sha)
+        (self.work / "u1.txt").write_text("1\n", encoding="utf-8")
+        _git(self.work, "add", "u1.txt")
+        _git(self.work, "commit", "-m", "feat: pr 541 (#541)")
+        sha0 = _git(self.work, "rev-parse", "HEAD")
+
+        (self.work / "u2.txt").write_text("2\n", encoding="utf-8")
+        _git(self.work, "add", "u2.txt")
+        _git(self.work, "commit", "-m", "feat: pr 542 (#542)")
+        sha1 = _git(self.work, "rev-parse", "HEAD")
+
+        (self.work / "u3.txt").write_text("3\n", encoding="utf-8")
+        _git(self.work, "add", "u3.txt")
+        _git(self.work, "commit", "-m", "fix: pr 543 supersedes 541 (#543)")
+        sha2 = _git(self.work, "rev-parse", "HEAD")
+
+        c0 = PromotionCandidate(sha=sha0, pr_number=541, head_sha=sha0, comments=[], is_open_pr=False)
+        c1 = PromotionCandidate(sha=sha1, pr_number=542, head_sha=sha1, comments=[self._good_marker(sha1)], is_open_pr=False)
+        c2 = PromotionCandidate(sha=sha2, pr_number=543, head_sha=sha2, comments=[self._good_marker(sha2, [sha0])], is_open_pr=False)
+        cands = [c0, c1, c2]
+
+        real_popen = subprocess.Popen
+
+        def _non_utf8_popen(cmd, *args, **kwargs):
+            if isinstance(cmd, (list, tuple)) and "diff-tree" in cmd:
+                self.assertIn("-m", cmd)
+                return real_popen(
+                    [sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'bad_\\xff_shared.txt\\x00')"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                )
+            return real_popen(cmd, *args, **kwargs)
+
+        with unittest.mock.patch("release_train_forward_fix.subprocess.Popen", side_effect=_non_utf8_popen):
+            units = group_atomic_candidate_units(cands, repo_dir=str(self.work))
+        self.assertEqual([[c.pr_number for c in u] for u in units], [[541, 542, 543]])
+
+    def test_group_atomic_candidate_units_fail_closed_on_streaming_output_and_timeout(self) -> None:
+        _git(self.work, "checkout", self.main_sha)
+        (self.work / "ov1.txt").write_text("1\n", encoding="utf-8")
+        _git(self.work, "add", "ov1.txt")
+        _git(self.work, "commit", "-m", "feat: pr 551 (#551)")
+        sha0 = _git(self.work, "rev-parse", "HEAD")
+
+        (self.work / "ov2.txt").write_text("2\n", encoding="utf-8")
+        _git(self.work, "add", "ov2.txt")
+        _git(self.work, "commit", "-m", "feat: pr 552 (#552)")
+        sha1 = _git(self.work, "rev-parse", "HEAD")
+
+        (self.work / "ov3.txt").write_text("3\n", encoding="utf-8")
+        _git(self.work, "add", "ov3.txt")
+        _git(self.work, "commit", "-m", "fix: pr 553 supersedes 551 (#553)")
+        sha2 = _git(self.work, "rev-parse", "HEAD")
+
+        c0 = PromotionCandidate(sha=sha0, pr_number=551, head_sha=sha0, comments=[], is_open_pr=False)
+        c1 = PromotionCandidate(sha=sha1, pr_number=552, head_sha=sha1, comments=[self._good_marker(sha1)], is_open_pr=False)
+        c2 = PromotionCandidate(sha=sha2, pr_number=553, head_sha=sha2, comments=[self._good_marker(sha2, [sha0])], is_open_pr=False)
+        cands = [c0, c1, c2]
+
+        # 1) Streaming output exceeds aggregate 4 MiB budget -> killed & Fail-Closed merge
+        real_popen = subprocess.Popen
+
+        def _streaming_huge_popen(cmd, *args, **kwargs):
+            if isinstance(cmd, (list, tuple)) and "diff-tree" in cmd:
+                return real_popen(
+                    [sys.executable, "-c", "import sys; [sys.stdout.buffer.write(b'x' * 65536) for _ in range(80)]"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                )
+            return real_popen(cmd, *args, **kwargs)
+
+        with unittest.mock.patch("release_train_forward_fix.subprocess.Popen", side_effect=_streaming_huge_popen):
+            units = group_atomic_candidate_units(cands, repo_dir=str(self.work))
+        self.assertEqual([[c.pr_number for c in u] for u in units], [[551, 552, 553]])
+
+        # 2) Explicit TimeoutExpired -> Fail-Closed merge
+        def _timeout_diff_tree_popen(cmd, *args, **kwargs):
+            if isinstance(cmd, (list, tuple)) and "diff-tree" in cmd:
+                raise subprocess.TimeoutExpired(cmd=cmd, timeout=30)
+            return real_popen(cmd, *args, **kwargs)
+
+        with unittest.mock.patch(
+            "release_train_forward_fix.subprocess.Popen",
+            side_effect=_timeout_diff_tree_popen,
+        ):
+            units_timeout = group_atomic_candidate_units(cands, repo_dir=str(self.work))
+        self.assertEqual([[c.pr_number for c in u] for u in units_timeout], [[551, 552, 553]])
+
+        # 3) Overflow on first inspection charges aggregate budget -> subsequent inspections are skipped (0 subprocesses)
+        overflow_calls = 0
+
+        def _overflow_then_skip_helper(repo_dir, sha, *, timeout_seconds, max_output_bytes):
+            nonlocal overflow_calls
+            overflow_calls += 1
+            return (None, max_output_bytes + 65536)
+
+        with unittest.mock.patch(
+            "release_train_forward_fix._read_changed_files_bounded",
+            side_effect=_overflow_then_skip_helper,
+        ):
+            units_agg = group_atomic_candidate_units(cands, repo_dir=str(self.work))
+        self.assertEqual([[c.pr_number for c in u] for u in units_agg], [[551, 552, 553]])
+        self.assertEqual(overflow_calls, 1)
+
+        # 4) Real child-process timeout inside _read_changed_files_bounded kills and reaps subprocess
+        from release_train_forward_fix import _read_changed_files_bounded
+
+        spawned = []
+
+        def _sleeping_popen(cmd, *args, **kwargs):
+            proc = real_popen(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            )
+            spawned.append(proc)
+            return proc
+
+        with unittest.mock.patch("release_train_forward_fix.subprocess.Popen", side_effect=_sleeping_popen):
+            files_res, bytes_res = _read_changed_files_bounded(
+                str(self.work),
+                sha1,
+                timeout_seconds=0.15,
+                max_output_bytes=1024,
+            )
+        self.assertIsNone(files_res)
+        self.assertEqual(bytes_res, 0)
+        self.assertEqual(len(spawned), 1)
+        self.assertIsNotNone(spawned[0].poll())
 
 
 if __name__ == "__main__":
