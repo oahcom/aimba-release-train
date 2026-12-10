@@ -291,8 +291,15 @@ def _dispatch_gemini_single_turn(
     prompt: str,
     *,
     send_timeout: int,
+    env: dict[str, str] | None = None,
     sleep_fn=time.sleep,
 ) -> tuple[str, str, str]:
+    from release_train_gemini_receipts import dispatch_gemini_bridge_with_receipt
+
+    eff_env = dict(os.environ) if env is None else env
+    if (eff_env.get("AIMBA_GEMINI_TRANSPORT") or "direct").strip().lower() != "so_mcp":
+        db_path = Path(getattr(client, "database_path", DB_PATH) or DB_PATH)
+        return dispatch_gemini_bridge_with_receipt(prompt, session_db=db_path, env=eff_env)
     sub = client.enqueue(
         principal_id=PRINCIPAL_ID,
         tenant_id=TENANT_ID,
@@ -331,7 +338,7 @@ def _dispatch_with_retry(
     if not fixed_cid and provider_mode in ("gemini", "gemini_with_chatgpt_fallback"):
         try:
             return _dispatch_gemini_single_turn(
-                client, prompt, send_timeout=send_timeout, sleep_fn=sleep_fn,
+                client, prompt, send_timeout=send_timeout, env=env, sleep_fn=sleep_fn,
             )
         except Exception as exc:
             if provider_mode == "gemini":
