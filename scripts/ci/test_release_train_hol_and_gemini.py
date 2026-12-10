@@ -148,7 +148,7 @@ class ReleaseTrainHolAndGeminiTests(unittest.TestCase):
 
             fc = _FakeGeminiClient()
             cid, acct, reply = ced._dispatch_with_retry(
-                fc, "audit prompt", env={"AIMBA_EVAL_PROVIDER": "gemini"},
+                fc, "audit prompt", env={"AIMBA_EVAL_PROVIDER": "gemini", "AIMBA_GEMINI_TRANSPORT": "so_mcp"},
                 create_timeout=30, send_timeout=30, sleep_fn=lambda _: None,
             )
             self.assertEqual((cid, acct, reply), ("11111111-1111-5111-8111-111111111111", "gemini", "GEMINI_OK"))
@@ -175,7 +175,7 @@ class ReleaseTrainHolAndGeminiTests(unittest.TestCase):
 
             fb = _FakeFallbackClient()
             cid2, acct2, reply2 = ced._dispatch_with_retry(
-                fb, "audit prompt", env={"AIMBA_EVAL_PROVIDER": "gemini_with_chatgpt_fallback"},
+                fb, "audit prompt", env={"AIMBA_EVAL_PROVIDER": "gemini_with_chatgpt_fallback", "AIMBA_GEMINI_TRANSPORT": "so_mcp"},
                 create_timeout=30, send_timeout=30, sleep_fn=lambda _: None,
             )
             self.assertEqual((cid2, acct2, reply2), ("22222222-2222-4222-8222-222222222222", "acct1", "CHATGPT_FALLBACK_OK"))
@@ -497,6 +497,78 @@ class TestSingleTurnCreateArchiveProvenance(unittest.TestCase):
             )
             self.assertIsNotNone(found)
             self.assertEqual(found.session_id, sid)
+
+
+
+
+class TestDirectGeminiNeonReceiptLedger(unittest.TestCase):
+    def test_direct_gemini_dispatch_persists_immutable_receipt_and_verifies_fail_closed(self) -> None:
+        import hashlib, os, sqlite3, tempfile
+        from pathlib import Path
+        from scripts.ci import release_approval as ra
+        from scripts.ci.release_train_evidence import (
+            find_verified_owner_session_in_sqlite,
+            verify_owner_session_in_sqlite,
+        )
+        from scripts.ci.release_train_gemini_receipts import dispatch_gemini_bridge_with_receipt
+
+        sha = "d" * 40
+        prompt = f"Release review for Owner B on target {sha}"
+        p_sha = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+        reply = (
+            "AIMBA_RELEASE_APPROVAL:\n"
+            "owner: B\n"
+            f"release_sha: {sha}\n"
+            "session_id: NOT_AVAILABLE\n"
+            "verdict: APPROVE\n"
+            "rejected_prs: none\n"
+            "summary: verified via Gemini Neon direct receipt\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "work-items.sqlite3"
+            con = sqlite3.connect(str(db))
+            con.execute("CREATE TABLE chatgpt_jobs (conversation_id TEXT, operation TEXT, status TEXT, arguments_json TEXT, result_json TEXT)")
+            con.commit()
+            con.close()
+            os.chmod(db, 0o600)
+
+            chosen = []
+            def fake_probe(u: str):
+                return {"url": u, "liveClients": 3, "idleClients": 0 if u.endswith(":3391") else 2, "inFlight": 0}
+            def fake_send(u: str, **kw):
+                chosen.append(u)
+                return {"ok": True, "reply": reply, "chatId": "neon-chat-1", "model": "Neon", "mode": "task"}
+
+            sid, acct, out_reply = dispatch_gemini_bridge_with_receipt(
+                prompt, session_db=db,
+                env={"AIMBA_GEMINI_BRIDGE_URLS": "http://127.0.0.1:3391,http://127.0.0.1:3392"},
+                probe_fn=fake_probe, send_fn=fake_send,
+            )
+            self.assertEqual((chosen, acct, out_reply), (["http://127.0.0.1:3392"], "gemini", reply))
+
+            parsed, err = ra.parse_owner_approval(
+                out_reply, expected_owner="B", expected_sha=sha,
+                expected_session_id=sid, require_expected_session_id=True,
+            )
+            self.assertIsNotNone(parsed, err)
+            ok, reason = verify_owner_session_in_sqlite(
+                db, sid, sha, expected_owner="B", expected_approval=parsed, expected_prompt_sha256=p_sha,
+            )
+            self.assertTrue(ok, reason)
+            found = find_verified_owner_session_in_sqlite(
+                db, sha, expected_owner="B", expected_prompt_sha256=p_sha,
+            )
+            self.assertIsNotNone(found)
+            self.assertEqual(found.session_id, sid)
+
+            # Tamper archive -> must Fail-Closed
+            ap = db.parent / "aimba-gemini-receipts" / "archives" / f"reply-{sid}.md"
+            ap.write_text(reply + "tampered", encoding="utf-8")
+            ok_bad, reason_bad = verify_owner_session_in_sqlite(
+                db, sid, sha, expected_owner="B", expected_approval=parsed, expected_prompt_sha256=p_sha,
+            )
+            self.assertFalse(ok_bad)
+            self.assertIn("tampered", reason_bad)
 
 
 if __name__ == "__main__":

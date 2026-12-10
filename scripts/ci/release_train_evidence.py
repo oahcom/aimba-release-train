@@ -226,7 +226,9 @@ def verify_owner_session_in_sqlite(
                 (session_id,),
             ).fetchall()
             if not any(r[0] == "succeeded" for r in cs_rows):
-                return False, f"owner session {session_id} lacks cold-start session.create in so-mcp"
+                from release_train_gemini_receipts import verify_gemini_owner_session_in_receipts
+                ok_g, r_g = verify_gemini_owner_session_in_receipts(db_path, session_id, release_sha, expected_owner=expected_owner, expected_approval=expected_approval, owner_prompt_matcher=_owner_prompt_matches, expected_prompt_sha256=expected_prompt_sha256)
+                return (True, "ok") if ok_g else (False, f"owner session {session_id} lacks cold-start session.create in so-mcp ({r_g})")
             total_sends_row = con.execute(
                 "SELECT COUNT(*) FROM chatgpt_jobs WHERE conversation_id = ? AND operation = 'session.send'",
                 (session_id,),
@@ -398,7 +400,8 @@ def find_verified_owner_session_in_sqlite(
                 if sid.lower() in forbidden:
                     continue
                 return parsed
-            return None
+            from release_train_gemini_receipts import find_verified_gemini_owner_session_in_receipts
+            return find_verified_gemini_owner_session_in_receipts(db_path, release_sha, expected_owner=oid, expected_prompt_sha256=prompt_sha, owner_prompt_matcher=_owner_prompt_matches, forbidden_sessions=forbidden)
         finally:
             con.close()
     except (sqlite3.Error, OSError):
