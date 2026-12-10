@@ -472,6 +472,14 @@ def audit_and_replay_integration_branch(
                 resolve_pr_number=lambda s: resolve_pr_number_by_commit_sha_fn(
                     repo, s, gh._run, rate_limit_query_fn=lambda: json.loads(gh._run(["gh", "api", "rate_limit"])),
                 ),
+                is_zero_diff_bridge_commit=lambda s: _zero_diff_bridge_release_parent(
+                    s,
+                    repo_dir=tmpdir,
+                    main_sha=main_sha,
+                    integration_branch=today_branch,
+                    list_earlier_release_bases=_list_earlier_release_bases,
+                    verify_ancestor_release_base=_verify_ancestor_release_base,
+                ) is not None,
             ),
         )
     cut_sha = commit_shas[-1] if partial_batch else None

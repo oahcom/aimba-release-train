@@ -475,11 +475,22 @@ def fetch_tail_commit_comments(
     extract_pr_numbers: Callable[[Sequence[str]], List[int]],
     get_pr_metadata: Callable[[int], Any],
     resolve_pr_number: Callable[[str], Optional[int]],
+    is_zero_diff_bridge_commit: Optional[Callable[[str], bool]] = None,
 ) -> Sequence[Any]:
     """Fail-Closed PR comment lookup for a tail commit during max_commits truncation."""
     clean_sha = str(tail_sha or "").strip().lower()
     if not _HEX40_RE.fullmatch(clean_sha):
         raise RuntimeError(f"Fail-Closed: invalid tail commit SHA {tail_sha!r} during max_commits truncation")
+
+    if is_zero_diff_bridge_commit is not None:
+        try:
+            is_bridge = is_zero_diff_bridge_commit(clean_sha)
+        except Exception as exc:
+            raise RuntimeError(
+                f"Fail-Closed: zero-diff bridge check failed for tail commit {clean_sha[:12]}: {exc}"
+            ) from exc
+        if is_bridge is True:
+            return ()
 
     def _validated_comments(meta: Any) -> Optional[Sequence[Any]]:
         if not isinstance(meta, Mapping):
