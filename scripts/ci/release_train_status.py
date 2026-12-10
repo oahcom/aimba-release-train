@@ -22,11 +22,13 @@ from typing import Any, Dict, List, Optional, Sequence
 
 try:
     from .gh_transient_retry import is_not_found_error, run_with_transient_retry
+    from .release_train_common import extract_pr_comment_bodies
 except ImportError:
     _ci_dir = str(Path(__file__).resolve().parent)
     if _ci_dir not in sys.path:
         sys.path.insert(0, _ci_dir)
     from gh_transient_retry import is_not_found_error, run_with_transient_retry
+    from release_train_common import extract_pr_comment_bodies
 
 DEFAULT_STATUS_FILE = "/var/lib/aimba-release-train/status.json"
 MAX_LOCK_HOLD_SECONDS = 5400
@@ -570,13 +572,6 @@ def _labels(pr: Dict[str, Any]) -> List[str]:
     ]
 
 
-def _comments(pr: Dict[str, Any]) -> List[str]:
-    return [
-        str(item.get("body") or "") if isinstance(item, dict) else str(item)
-        for item in (pr.get("comments") or [])
-    ]
-
-
 def evaluate_pr_boarding(
     pr_data: Dict[str, Any],
     *,
@@ -594,7 +589,7 @@ def evaluate_pr_boarding(
     draft = bool(pr_data.get("is_draft", pr_data.get("isDraft", False)))
 
     labels = _labels(pr_data)
-    comments = _comments(pr_data)
+    comments = extract_pr_comment_bodies(pr_data)
     expected = train_state.get("active_integration_branch")
     reasons: List[str] = []
     verdict_checks: List[Dict[str, Any]] = []

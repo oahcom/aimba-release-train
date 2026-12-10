@@ -6,10 +6,17 @@ import json
 import re
 import subprocess
 import sys
+from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 sys.modules.setdefault("release_train_integration_evidence", sys.modules[__name__])
 sys.modules.setdefault("scripts.ci.release_train_integration_evidence", sys.modules[__name__])
+
+_CI_DIR = str(Path(__file__).resolve().parent)
+if _CI_DIR not in sys.path:
+    sys.path.insert(0, _CI_DIR)
+
+from release_train_common import extract_comment_body as _comment_body
 
 _HEX40 = re.compile(r"^[0-9a-fA-F]{40}$")
 _HEX_PREFIX = re.compile(r"^[0-9a-fA-F]{12,39}$")
@@ -157,14 +164,6 @@ def _comment_time(comment: Any) -> str:
             value = comment.get(key)
             if value:
                 return str(value)
-    return ""
-
-
-def _comment_body(comment: Any) -> str:
-    if isinstance(comment, str):
-        return comment
-    if isinstance(comment, Mapping):
-        return str(comment.get("body") or "")
     return ""
 
 
