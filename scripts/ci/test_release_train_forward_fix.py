@@ -287,6 +287,9 @@ class ForwardFixTopologyAndAtomicityTest(unittest.TestCase):
             payload["supersedes_commits"] = list(supersedes)
         return _marker_comment(payload)
 
+    def _ok_session_verifier(self, _ev: Dict[str, Any], _head: str) -> Tuple[bool, str]:
+        return True, "ok"
+
     def test_audit_integrated_commits_promotes_superseded_c_old_in_order(self) -> None:
         metas = {
             3060: self._pr_meta(3060, self.c0, [self._good_marker(self.c0)]),
@@ -301,7 +304,7 @@ class ForwardFixTopologyAndAtomicityTest(unittest.TestCase):
 
         def verify_ev(meta: Dict[str, Any]) -> Tuple[bool, str]:
             bodies = [c["body"] for c in meta.get("comments") or []]
-            return verify_review_evidence(bodies, meta["headRefOid"])
+            return verify_review_evidence(bodies, meta["headRefOid"], session_verifier=self._ok_session_verifier)
 
         verified, unverified = audit_integrated_commits(
             commits,
@@ -329,7 +332,7 @@ class ForwardFixTopologyAndAtomicityTest(unittest.TestCase):
         verified, unverified = audit_integrated_commits(
             commits,
             lambda n: metas[n],
-            lambda m: verify_review_evidence([c["body"] for c in m.get("comments") or []], m["headRefOid"]),
+            lambda m: verify_review_evidence([c["body"] for c in m.get("comments") or []], m["headRefOid"], session_verifier=self._ok_session_verifier),
             repo_dir=str(self.work),
             integration_branch=self.today,
         )
@@ -341,7 +344,7 @@ class ForwardFixTopologyAndAtomicityTest(unittest.TestCase):
         v2, u2 = audit_integrated_commits(
             [{"sha": self.c_old, "subject": "feat: buggy (#3066)"}],
             lambda n: metas_trunc[n],
-            lambda m: verify_review_evidence([c["body"] for c in m.get("comments") or []], m["headRefOid"]),
+            lambda m: verify_review_evidence([c["body"] for c in m.get("comments") or []], m["headRefOid"], session_verifier=self._ok_session_verifier),
             repo_dir=str(self.work),
             integration_branch=self.today,
         )
@@ -368,7 +371,7 @@ class ForwardFixTopologyAndAtomicityTest(unittest.TestCase):
                 {"sha": self.c_fix, "subject": "fix: forward-fix (#3139)"},
             ],
             lambda n: metas_spoof[n],
-            lambda m: verify_review_evidence([c["body"] for c in m.get("comments") or []], m["headRefOid"]),
+            lambda m: verify_review_evidence([c["body"] for c in m.get("comments") or []], m["headRefOid"], session_verifier=self._ok_session_verifier),
             repo_dir=str(self.work),
             integration_branch=self.today,
         )
@@ -408,12 +411,13 @@ class ForwardFixTopologyAndAtomicityTest(unittest.TestCase):
             comments=[self._good_marker(self.c_fix, [self.c_old])], is_open_pr=False,
         )
 
-        # 1) verify_candidate_evidence resolves C_old via C_fix
+        # 1) verify_candidate_evidence resolves C_old via C_fix (requires session_verifier)
         verified, failures = verify_candidate_evidence(
             [cand0, cand_old, cand_fix],
             repo="oahcom/AiMemoryBrainArchitecture",
             repo_dir=str(self.work),
             review_verifier=verify_review_evidence,
+            session_verifier=self._ok_session_verifier,
         )
         self.assertEqual(failures, [])
         self.assertEqual([c.pr_number for c in verified], [3060, 3066, 3139])
@@ -465,9 +469,51 @@ class ForwardFixTopologyAndAtomicityTest(unittest.TestCase):
             repo="oahcom/AiMemoryBrainArchitecture",
             repo_dir=str(self.work),
             review_verifier=verify_review_evidence,
+            session_verifier=self._ok_session_verifier,
         )
         self.assertEqual([c.pr_number for c in v_open], [3140])
         self.assertEqual([f.pr_number for f in f_open], [3066])
+
+        # 6) Omitting session_verifier MUST fail closed on supersedes_commits (cannot authorize supersession)
+        ok_no_sv, reason_no_sv = verify_review_evidence(
+            [self._good_marker(self.c_fix, [self.c_old])],
+            self.c_fix,
+            session_verifier=None,
+        )
+        self.assertFalse(ok_no_sv)
+        self.assertIn("session_verifier", reason_no_sv)
+        v_no_sv, f_no_sv = verify_candidate_evidence(
+            [cand_old, cand_fix],
+            repo="oahcom/AiMemoryBrainArchitecture",
+            repo_dir=str(self.work),
+            review_verifier=verify_review_evidence,
+            session_verifier=None,
+        )
+        self.assertEqual(v_no_sv, [])
+        self.assertEqual([f.pr_number for f in f_no_sv], [3066, 3139])
+
+        # 7) If C_fix fails commit resolution in isolate_and_build_promotion_head, C_old MUST be ejected too
+        from scripts.ci import release_train_promotion_split as rtps
+
+        orig_resolve = rtps._resolve_candidate_commit_shas
+
+        def fail_c_fix_resolve(repo_dir: str, cand: PromotionCandidate, base_sha: str, **kw: Any) -> Tuple[List[str], Any]:
+            if cand.pr_number == 3139:
+                return [], "simulated resolution failure on C_fix"
+            return orig_resolve(repo_dir, cand, base_sha, **kw)
+
+        with mock.patch.object(rtps, "_resolve_candidate_commit_shas", side_effect=fail_c_fix_resolve):
+            _head2, accepted2, ejected2 = isolate_and_build_promotion_head(
+                [cand0, cand_old, cand_fix],
+                base_sha=self.main_sha,
+                staging_branch="release-staging/test-ff-resolve-fail",
+                repo_dir=str(self.work),
+                verify_candidate_ci=lambda _sha, _sub: (True, []),
+                batch_size=4,
+            )
+        self.assertEqual([c.pr_number for c in accepted2], [3060])
+        self.assertEqual([f.pr_number for f in ejected2], [3066, 3139])
+        self.assertIn("atomic_bundle_aborted", ejected2[0].reason)
 
 
 if __name__ == "__main__":

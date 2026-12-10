@@ -407,34 +407,54 @@ def isolate_and_build_promotion_head(
     accepted: List[PromotionCandidate] = []
     ejected: List[IsolatedFailure] = []
     candidate_commits: Dict[Tuple[int, str], List[str]] = {}
-    playable_candidates: List[PromotionCandidate] = []
+    atomic_units: List[Tuple[PromotionCandidate, ...]] = []
     skip_pids = set(promoted_patch_ids or ())
-    for cand in candidates:
-        shas, err = _resolve_candidate_commit_shas(repo_dir, cand, clean_base, exclude_refs=exclude_refs)
-        if err is not None:
-            ejected.append(IsolatedFailure(pr_number=cand.pr_number, sha=cand.sha, stage="replay", reason=err))
+    for unit in group_atomic_candidate_units(candidates, repo_dir=repo_dir):
+        unit_shas: Dict[Tuple[int, str], List[str]] = {}
+        unit_errors: Dict[Tuple[int, str], str] = {}
+        empty_members: List[PromotionCandidate] = []
+        for cand in unit:
+            shas, err = _resolve_candidate_commit_shas(repo_dir, cand, clean_base, exclude_refs=exclude_refs)
+            if err is not None:
+                unit_errors[(cand.pr_number, cand.sha.lower())] = err
+                continue
+            if cand.is_open_pr:
+                filtered_shas: List[str] = []
+                for csha in shas:
+                    pid = _patch_id(csha, repo_dir)
+                    if pid is not None and pid in skip_pids:
+                        continue
+                    if pid is None and _is_empty_commit(repo_dir, csha):
+                        continue
+                    filtered_shas.append(csha)
+                shas = filtered_shas
+            if not shas:
+                empty_members.append(cand)
+                continue
+            unit_shas[(cand.pr_number, cand.sha.lower())] = shas
+        if unit_errors:
+            bundle_reason = "; ".join(f"#{pr}: {r}" for (pr, _), r in unit_errors.items())
+            for cand in unit:
+                reason = unit_errors.get((cand.pr_number, cand.sha.lower())) or f"atomic_bundle_aborted: {bundle_reason}"
+                ejected.append(IsolatedFailure(pr_number=cand.pr_number, sha=cand.sha, stage="replay", reason=reason))
             continue
-        if cand.is_open_pr:
-            filtered_shas: List[str] = []
-            for csha in shas:
-                pid = _patch_id(csha, repo_dir)
-                if pid is not None and pid in skip_pids:
-                    continue
-                if pid is None and _is_empty_commit(repo_dir, csha):
-                    continue
-                filtered_shas.append(csha)
-            shas = filtered_shas
-        if not shas:
+        if empty_members:
+            if unit_shas:
+                missing_prs = ", ".join(f"#{c.pr_number}" for c in empty_members)
+                for cand in unit:
+                    ejected.append(IsolatedFailure(
+                        pr_number=cand.pr_number, sha=cand.sha, stage="replay",
+                        reason=f"atomic_bundle_aborted: member(s) {missing_prs} resolved to zero playable commits",
+                    ))
             continue
-        candidate_commits[(cand.pr_number, cand.sha.lower())] = shas
-        playable_candidates.append(cand)
+        candidate_commits.update(unit_shas)
+        atomic_units.append(unit)
 
     def run_git_for_replay(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
         return _run_git(repo_dir, args)
 
     try:
         _checkout_reset_staging(repo_dir, staging_branch, clean_base)
-        atomic_units = group_atomic_candidate_units(playable_candidates, repo_dir=repo_dir)
         for chunk_units in chunk_atomic_units(atomic_units, batch_size):
             chunk_base = current_base
             verified_subset_sha: Dict[Tuple[str, ...], str] = {}

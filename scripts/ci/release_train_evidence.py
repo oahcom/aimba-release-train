@@ -574,6 +574,8 @@ def verify_review_evidence(
             sup_shas, sup_err = parse_supersedes_commits(obj.get("supersedes_commits"), self_sha=head_sha)
             if sup_err is not None:
                 return False, sup_err
+            if sup_shas and session_verifier is None:
+                return False, "supersedes_commits requires session_verifier to prove dual-SHA 2/2 review binding"
             if session_verifier is not None:
                 ev_map = {
                     "worker_session": worker,

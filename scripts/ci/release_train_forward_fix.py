@@ -309,7 +309,7 @@ def resolve_promotion_split_superseding(
     verify_rebased_fn: Callable[..., Tuple[bool, str, str]],
 ) -> Tuple[List[Any], List[Any]]:
     """Promote evidence-failed C_old candidates validly superseded by a later verified C_fix candidate."""
-    if not candidates or not verified or not failures or not repo_dir:
+    if not candidates or not verified or not failures or not repo_dir or session_verifier is None:
         return list(verified), list(failures)
     index_by_sha = {str(c.sha or "").strip().lower(): idx for idx, c in enumerate(candidates)}
     cand_by_sha = {str(c.sha or "").strip().lower(): c for c in candidates}
