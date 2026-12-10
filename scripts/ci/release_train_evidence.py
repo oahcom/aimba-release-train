@@ -362,6 +362,8 @@ def find_verified_owner_session_in_sqlite(
                     print(f"WARNING: skipping corrupt/non-dict arguments_json rowid={row_id}", file=sys.stderr)
                     continue
                 if op == "session.create" and str(args_obj.get("prompt") or "").strip().lower() in ("", "ping"):
+                    if _valid_row_blocks_owner(args_obj, oid, release_sha):
+                        return None
                     continue
                 prompt_text = str(args_obj.get("prompt") or "")
                 if (
