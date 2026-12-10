@@ -21,6 +21,8 @@ SHA_B = "b" * 40
 SHA_C = "c" * 40
 SHA_D = "d" * 40
 SHA_TREE = "e" * 40
+SHA_MAIN = "f" * 40
+BASE_MAIN = {"sha": SHA_MAIN}
 
 
 class _FakeGH:
@@ -31,12 +33,14 @@ class _FakeGH:
         compares: Dict[tuple[str, str], Dict[str, Any]],
         main_contents: Dict[str, Any],
         repo: str = "oahcom/AiMemoryBrainArchitecture",
+        expected_ref: str = SHA_MAIN,
         run_hook: Optional[Callable[[list[str]], str]] = None,
     ) -> None:
         self.repo = repo
         self._branches = branches
         self._compares = compares
         self._main_contents = main_contents
+        self._expected_ref = expected_ref
         self._run_hook = run_hook
         self.api_calls: list[str] = []
 
@@ -52,7 +56,7 @@ class _FakeGH:
         if self._run_hook is not None:
             return self._run_hook(args)
         prefix = f"repos/{self.repo}/contents/"
-        suffix = "?ref=main"
+        suffix = f"?ref={self._expected_ref}"
         if not (endpoint.startswith(prefix) and endpoint.endswith(suffix)):
             raise RuntimeError(f"Unexpected endpoint: {endpoint}")
         rel_path = endpoint[len(prefix) : -len(suffix)]
@@ -76,6 +80,7 @@ class TestPhase2CarryoverOrphanAbsorption(unittest.TestCase):
                 ("main", "release/2026-12-06"): {
                     "ahead_by": 1,
                     "total_commits": 1,
+                    "base_commit": BASE_MAIN,
                     "files": [
                         {"filename": "crates/core/lib.rs", "status": "modified", "sha": SHA_A},
                         {"filename": "docs/new.md", "status": "added", "sha": SHA_B},
@@ -91,6 +96,7 @@ class TestPhase2CarryoverOrphanAbsorption(unittest.TestCase):
                 ("main", "release/2026-12-10"): {
                     "ahead_by": 58,
                     "total_commits": 58,
+                    "base_commit": BASE_MAIN,
                     "files": [{"filename": "crates/app/main.rs", "status": "modified", "sha": SHA_C}],
                 },
                 ("release/2026-12-10", "release/2026-12-06"): {"ahead_by": 1},
@@ -113,6 +119,8 @@ class TestPhase2CarryoverOrphanAbsorption(unittest.TestCase):
         diag = stderr_buf.getvalue()
         self.assertIn("carryover_orphan_absorbed: skipping release/2026-12-06", diag)
         self.assertIn("carryover_branch_retained: keeping release/2026-12-10", diag)
+        self.assertTrue(gh.api_calls)
+        self.assertTrue(all(call.endswith(f"?ref={SHA_MAIN}") for call in gh.api_calls))
 
     def test_genuinely_unmerged_historical_branch_still_fails_closed(self) -> None:
         """Any unabsorbed diff on the older branch must still trigger Fail-Closed."""
@@ -122,11 +130,13 @@ class TestPhase2CarryoverOrphanAbsorption(unittest.TestCase):
                 ("main", "release/2026-12-06"): {
                     "ahead_by": 1,
                     "total_commits": 1,
+                    "base_commit": BASE_MAIN,
                     "files": [{"filename": "crates/core/lib.rs", "status": "modified", "sha": SHA_A}],
                 },
                 ("main", "release/2026-12-10"): {
                     "ahead_by": 10,
                     "total_commits": 10,
+                    "base_commit": BASE_MAIN,
                     "files": [{"filename": "crates/app/main.rs", "status": "modified", "sha": SHA_B}],
                 },
                 ("release/2026-12-10", "release/2026-12-06"): {"ahead_by": 1},
@@ -147,11 +157,11 @@ class TestPhase2CarryoverOrphanAbsorption(unittest.TestCase):
             branches={"release/2026-12-06", "release/2026-12-10"},
             compares={
                 ("main", "release/2026-12-06"): {
-                    "ahead_by": 1, "total_commits": 1,
+                    "ahead_by": 1, "total_commits": 1, "base_commit": BASE_MAIN,
                     "files": [{"filename": "obsolete.txt", "status": "removed", "sha": SHA_A}],
                 },
                 ("main", "release/2026-12-10"): {
-                    "ahead_by": 2, "total_commits": 2,
+                    "ahead_by": 2, "total_commits": 2, "base_commit": BASE_MAIN,
                     "files": [{"filename": "active.txt", "status": "modified", "sha": SHA_B}],
                 },
                 ("release/2026-12-10", "release/2026-12-06"): {"ahead_by": 1},
@@ -168,7 +178,7 @@ class TestPhase2CarryoverOrphanAbsorption(unittest.TestCase):
             branches={"release/2026-12-06", "release/2026-12-10"},
             compares={
                 ("main", "release/2026-12-06"): {
-                    "ahead_by": 1, "total_commits": 1,
+                    "ahead_by": 1, "total_commits": 1, "base_commit": BASE_MAIN,
                     "files": [
                         {
                             "filename": "new.txt",
@@ -179,7 +189,7 @@ class TestPhase2CarryoverOrphanAbsorption(unittest.TestCase):
                     ],
                 },
                 ("main", "release/2026-12-10"): {
-                    "ahead_by": 2, "total_commits": 2,
+                    "ahead_by": 2, "total_commits": 2, "base_commit": BASE_MAIN,
                     "files": [{"filename": "active.txt", "status": "modified", "sha": SHA_B}],
                 },
                 ("release/2026-12-10", "release/2026-12-06"): {"ahead_by": 1},
@@ -207,11 +217,11 @@ class TestPhase2CarryoverOrphanAbsorption(unittest.TestCase):
                 branches={"release/2026-12-06", "release/2026-12-10"},
                 compares={
                     ("main", "release/2026-12-06"): {
-                        "ahead_by": 1, "total_commits": 1,
+                        "ahead_by": 1, "total_commits": 1, "base_commit": BASE_MAIN,
                         "files": [{"filename": "a.py", "status": "modified", "sha": SHA_A}],
                     },
                     ("main", "release/2026-12-10"): {
-                        "ahead_by": 3, "total_commits": 3,
+                        "ahead_by": 3, "total_commits": 3, "base_commit": BASE_MAIN,
                         "files": [{"filename": "b.py", "status": "modified", "sha": SHA_B}],
                     },
                     ("release/2026-12-10", "release/2026-12-06"): {"ahead_by": 1},
@@ -232,6 +242,7 @@ class TestPhase2CarryoverOrphanAbsorption(unittest.TestCase):
             {
                 "ahead_by": 1,
                 "total_commits": 1,
+                "base_commit": BASE_MAIN,
                 "files": [],
                 "merge_base_commit": {"commit": {"tree": {"sha": SHA_TREE}}},
                 "commits": [{"commit": {"tree": {"sha": SHA_TREE}}}],
@@ -241,14 +252,31 @@ class TestPhase2CarryoverOrphanAbsorption(unittest.TestCase):
         self.assertEqual(reason, "zero_diff_tree_equal")
 
         # Empty files without verifiable tree equality -> Fail-Closed
-        ok, reason = _is_branch_content_absorbed_in_main(gh, "release/2026-12-06", {"ahead_by": 1, "total_commits": 1, "files": []})
+        ok, reason = _is_branch_content_absorbed_in_main(
+            gh, "release/2026-12-06", {"ahead_by": 1, "total_commits": 1, "base_commit": BASE_MAIN, "files": []}
+        )
         self.assertFalse(ok)
         self.assertEqual(reason, "empty_files_unverifiable")
 
+        # Missing or invalid base_commit.sha -> Fail-Closed (no mutable ?ref=main fallback)
+        for bad_base in (None, {}, {"sha": None}, {"sha": "main"}, {"sha": "short"}):
+            ok, reason = _is_branch_content_absorbed_in_main(
+                gh,
+                "release/2026-12-06",
+                {
+                    "ahead_by": 1,
+                    "total_commits": 1,
+                    "base_commit": bad_base,
+                    "files": [{"filename": "a.py", "status": "modified", "sha": SHA_A}],
+                },
+            )
+            self.assertFalse(ok)
+            self.assertEqual(reason, "invalid_main_base_commit_sha")
+
         # Missing or None total_commits (even with matching file SHA) -> Fail-Closed
         for bad_cmp in (
-            {"ahead_by": 1, "files": [{"filename": "a.py", "status": "modified", "sha": SHA_A}]},
-            {"ahead_by": 1, "total_commits": None, "files": [{"filename": "a.py", "status": "modified", "sha": SHA_A}]},
+            {"ahead_by": 1, "base_commit": BASE_MAIN, "files": [{"filename": "a.py", "status": "modified", "sha": SHA_A}]},
+            {"ahead_by": 1, "total_commits": None, "base_commit": BASE_MAIN, "files": [{"filename": "a.py", "status": "modified", "sha": SHA_A}]},
         ):
             ok, reason = _is_branch_content_absorbed_in_main(gh, "release/2026-12-06", bad_cmp)
             self.assertFalse(ok)
@@ -257,14 +285,14 @@ class TestPhase2CarryoverOrphanAbsorption(unittest.TestCase):
         # Self-rename (previous_filename == filename) -> Fail-Closed
         ok, reason = _is_branch_content_absorbed_in_main(
             gh, "release/2026-12-06",
-            {"ahead_by": 1, "total_commits": 1, "files": [{"filename": "a.py", "previous_filename": "a.py", "status": "renamed", "sha": SHA_A}]},
+            {"ahead_by": 1, "total_commits": 1, "base_commit": BASE_MAIN, "files": [{"filename": "a.py", "previous_filename": "a.py", "status": "renamed", "sha": SHA_A}]},
         )
         self.assertFalse(ok)
         self.assertIn("malformed_self_rename", reason)
 
         # Exceeding commit / file bounds -> Fail-Closed
         ok, _ = _is_branch_content_absorbed_in_main(
-            gh, "release/2026-12-06", {"ahead_by": MAX_ABSORPTION_CHECK_COMMITS + 1, "total_commits": MAX_ABSORPTION_CHECK_COMMITS + 1, "files": []}
+            gh, "release/2026-12-06", {"ahead_by": MAX_ABSORPTION_CHECK_COMMITS + 1, "total_commits": MAX_ABSORPTION_CHECK_COMMITS + 1, "base_commit": BASE_MAIN, "files": []}
         )
         self.assertFalse(ok)
         too_many_files = [
@@ -272,7 +300,7 @@ class TestPhase2CarryoverOrphanAbsorption(unittest.TestCase):
             for i in range(MAX_ABSORPTION_CHECK_FILES + 1)
         ]
         ok, reason = _is_branch_content_absorbed_in_main(
-            gh, "release/2026-12-06", {"ahead_by": 1, "total_commits": 1, "files": too_many_files}
+            gh, "release/2026-12-06", {"ahead_by": 1, "total_commits": 1, "base_commit": BASE_MAIN, "files": too_many_files}
         )
         self.assertFalse(ok)
         self.assertIn("changed_files_exceed_limit", reason)
@@ -282,7 +310,7 @@ class TestPhase2CarryoverOrphanAbsorption(unittest.TestCase):
             ok, reason = _is_branch_content_absorbed_in_main(
                 gh,
                 "release/2026-12-06",
-                {"ahead_by": 1, "total_commits": 1, "files": [{"filename": "a.py", "status": status, "sha": SHA_A}]},
+                {"ahead_by": 1, "total_commits": 1, "base_commit": BASE_MAIN, "files": [{"filename": "a.py", "status": status, "sha": SHA_A}]},
             )
             self.assertFalse(ok)
             self.assertIn("unsupported_file_status", reason)
@@ -290,7 +318,7 @@ class TestPhase2CarryoverOrphanAbsorption(unittest.TestCase):
         ok, _ = _is_branch_content_absorbed_in_main(
             gh,
             "release/2026-12-06",
-            {"ahead_by": 1, "total_commits": 1, "files": [{"filename": "../escape.py", "status": "modified", "sha": SHA_A}]},
+            {"ahead_by": 1, "total_commits": 1, "base_commit": BASE_MAIN, "files": [{"filename": "../escape.py", "status": "modified", "sha": SHA_A}]},
         )
         self.assertFalse(ok)
 
@@ -299,11 +327,11 @@ class TestPhase2CarryoverOrphanAbsorption(unittest.TestCase):
             branches={"release/2026-12-06", "release/2026-12-08"},
             compares={
                 ("main", "release/2026-12-06"): {
-                    "ahead_by": 1, "total_commits": 1,
+                    "ahead_by": 1, "total_commits": 1, "base_commit": BASE_MAIN,
                     "files": [{"filename": "a.py", "status": "modified", "sha": SHA_A}],
                 },
                 ("main", "release/2026-12-08"): {
-                    "ahead_by": 1, "total_commits": 1,
+                    "ahead_by": 1, "total_commits": 1, "base_commit": BASE_MAIN,
                     "files": [{"filename": "b.py", "status": "modified", "sha": SHA_B}],
                 },
                 ("release/2026-12-08", "release/2026-12-06"): {"ahead_by": 1},

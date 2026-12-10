@@ -56,17 +56,19 @@ def _extract_tree_sha(commit_obj: Any) -> Optional[str]:
     return None
 
 
-def _get_main_file_entry(gh: Any, path: str) -> Tuple[str, Optional[str]]:
-    """Inspect a path on main via GitHub Contents API; Fail-Closed on any error or non-file."""
+def _get_main_file_entry(gh: Any, path: str, ref_sha: str) -> Tuple[str, Optional[str]]:
+    """Inspect a path at pinned main commit SHA via GitHub Contents API; Fail-Closed on error/non-file."""
     if not isinstance(path, str) or not path or path.startswith("/") or ".." in Path(path).parts:
         return "unverifiable", "invalid_path"
+    if not isinstance(ref_sha, str) or not _HEX40_RE.fullmatch(ref_sha):
+        return "unverifiable", "invalid_main_ref_sha"
     repo = getattr(gh, "repo", None)
     run_fn = getattr(gh, "_run_with_transient_retry", None)
     if not isinstance(repo, str) or not repo.strip() or not callable(run_fn):
         return "unverifiable", "gh_contents_api_unavailable"
     encoded_path = urllib.parse.quote(path, safe="/")
     try:
-        raw = run_fn(["gh", "api", f"repos/{repo}/contents/{encoded_path}?ref=main"])
+        raw = run_fn(["gh", "api", f"repos/{repo}/contents/{encoded_path}?ref={ref_sha.lower()}"])
     except RuntimeError as exc:
         if is_not_found_error(str(exc)):
             return "missing", None
@@ -105,6 +107,11 @@ def _is_branch_content_absorbed_in_main(
     total_commits = main_compare.get("total_commits")
     if isinstance(total_commits, bool) or not isinstance(total_commits, int) or total_commits != ahead_by:
         return False, f"total_commits_mismatch:{total_commits!r}!={ahead_by}"
+    base_commit = main_compare.get("base_commit")
+    main_ref_sha = base_commit.get("sha") if isinstance(base_commit, dict) else None
+    if not isinstance(main_ref_sha, str) or not _HEX40_RE.fullmatch(main_ref_sha):
+        return False, "invalid_main_base_commit_sha"
+    main_ref_sha = main_ref_sha.lower()
     files = main_compare.get("files")
     if not isinstance(files, list):
         return False, "compare_files_unavailable"
@@ -130,11 +137,11 @@ def _is_branch_content_absorbed_in_main(
             blob_sha = entry.get("sha")
             if not isinstance(blob_sha, str) or not _HEX40_RE.fullmatch(blob_sha):
                 return False, f"invalid_branch_blob_sha:{filename}"
-            state, main_sha = _get_main_file_entry(gh, filename)
+            state, main_sha = _get_main_file_entry(gh, filename, main_ref_sha)
             if state != "file" or main_sha != blob_sha.lower():
                 return False, f"file_mismatch:{filename}:{state}"
         elif status == "removed":
-            state, _ = _get_main_file_entry(gh, filename)
+            state, _ = _get_main_file_entry(gh, filename, main_ref_sha)
             if state != "missing":
                 return False, f"removed_file_still_present_or_unverifiable:{filename}:{state}"
         elif status == "renamed":
@@ -146,10 +153,10 @@ def _is_branch_content_absorbed_in_main(
                 return False, f"malformed_self_rename:{filename}"
             if not isinstance(blob_sha, str) or not _HEX40_RE.fullmatch(blob_sha):
                 return False, f"invalid_branch_blob_sha:{filename}"
-            prev_state, _ = _get_main_file_entry(gh, prev_name)
+            prev_state, _ = _get_main_file_entry(gh, prev_name, main_ref_sha)
             if prev_state != "missing":
                 return False, f"renamed_source_still_present_or_unverifiable:{prev_name}:{prev_state}"
-            new_state, new_main_sha = _get_main_file_entry(gh, filename)
+            new_state, new_main_sha = _get_main_file_entry(gh, filename, main_ref_sha)
             if new_state != "file" or new_main_sha != blob_sha.lower():
                 return False, f"renamed_target_mismatch:{filename}:{new_state}"
         else:
