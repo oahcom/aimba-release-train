@@ -568,5 +568,25 @@ class ForwardFixTopologyAndAtomicityTest(unittest.TestCase):
         self.assertEqual(len(comments), 1)
         self.assertIn(self.c_old, comments[0]["body"])
 
+        # 5) Missing or null comments field on matching mergeCommit MUST fail closed
+        for bad_meta in (
+            {k: v for k, v in self._pr_meta(3139, self.c_fix, []).items() if k != "comments"},
+            {**self._pr_meta(3139, self.c_fix, []), "comments": None},
+        ):
+            with self.assertRaises(RuntimeError) as ctx_mc:
+                enforce_atomic_max_commits_prefix(
+                    [self.c_old, self.c_fix],
+                    1,
+                    repo_dir=str(self.work),
+                    fetch_commit_comments=lambda s, m=bad_meta: fetch_tail_commit_comments(
+                        s,
+                        get_subject=lambda _x: "fix: forward-fix (#3139)",
+                        extract_pr_numbers=extract_pr_numbers_from_commits,
+                        get_pr_metadata=lambda _n, _m=m: _m,
+                        resolve_pr_number=lambda _x: 3139,
+                    ),
+                )
+            self.assertIn("missing comments metadata", str(ctx_mc.exception))
+
 if __name__ == "__main__":
     unittest.main()

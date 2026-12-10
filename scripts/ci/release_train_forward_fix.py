@@ -481,9 +481,9 @@ def fetch_tail_commit_comments(
         oid = str(merge_obj.get("oid") or "").strip().lower() if isinstance(merge_obj, Mapping) else ""
         if oid != clean_sha:
             return None
+        if "comments" not in meta or meta.get("comments") is None:
+            raise RuntimeError(f"Fail-Closed: missing comments metadata for tail commit {clean_sha[:12]}")
         comments = meta.get("comments")
-        if comments is None:
-            return ()
         if not isinstance(comments, Sequence) or isinstance(comments, (str, bytes, bytearray)):
             raise RuntimeError(f"Fail-Closed: malformed comments metadata for tail commit {clean_sha[:12]}")
         return comments
