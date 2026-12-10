@@ -351,7 +351,7 @@ _RC, _I = re.compile, re.I
 _HT_RE, _AH_RE = _RC(r"<[^>]+>"), _RC(r"^\s*(#{1,6})\s+(.*?)\s*#*\s*$")
 _VSH_RE = _RC(r"(?:final[\s_-]+verdict|verdict|final[\s_-]+decision|最终裁决|最终结论|裁决)", _I)
 _NEG, _WLD = r"cannot|can['’]t|do\s+not|don['’]t", r"would\s+not|wouldn['’]t"
-_TGT, _REJ = r"(?:this|the)(?:\s+proposed)?\s+(?:pr|change|commit|patch|release)", r"reject(?:s|ed|ing)?"
+_TGT, _REJ = r"(?:(?:this|the)(?:\s+proposed)?\s+)?(?:pr|change|commit|patch|release)", r"reject(?:s|ed|ing)?"
 _ZERO, _COND, _SP, _AP = r"(?:none|0|no|n/a|无)\b", r"conditional|revoked|withdrawn|rescinded", r"[\s_-]+", r"approv\w*"
 _HVB = (
     rf"(?:(?<![A-Za-z])(?:(?:{_NEG}|{_WLD}|will\s+not|won['’]t|unable\s+to|refuse(?:s|d)?\s+to)\s+approve"
