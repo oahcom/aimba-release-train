@@ -421,19 +421,19 @@ class _TrainStatusScope:
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
         prev_sigmask = None
         pending_sig: Optional[TrainSignalAbort] = None
-        can_mask = hasattr(signal, "pthread_sigmask") and threading.current_thread() is threading.main_thread()
         try:
-            if can_mask:
-                try:
+            try:
+                if hasattr(signal, "pthread_sigmask") and threading.current_thread() is threading.main_thread():
                     prev_sigmask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGINT})
-                except TrainSignalAbort as sig_exc:
-                    pending_sig = sig_exc
+            except TrainSignalAbort as sig_exc:
+                pending_sig = sig_exc
+                if hasattr(signal, "pthread_sigmask") and threading.current_thread() is threading.main_thread():
                     try:
                         prev_sigmask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGINT})
                     except (OSError, ValueError):
                         prev_sigmask = None
-                except (OSError, ValueError):
-                    prev_sigmask = None
+            except (OSError, ValueError):
+                prev_sigmask = None
             if self.dry_run or not self.running:
                 if pending_sig is not None:
                     raise pending_sig

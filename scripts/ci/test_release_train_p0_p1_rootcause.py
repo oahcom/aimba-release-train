@@ -475,6 +475,36 @@ class P12StatusSignalAndStalePidTests(unittest.TestCase):
                     self.assertEqual(signal.getsignal(sig), before_handler)
                     self.assertEqual(orig_sigmask(signal.SIG_BLOCK, set()), before_mask)
 
+    def test_signal_at_very_first_call_in_exit_persists_terminal_status(self) -> None:
+        orig_current_thread = rts.threading.current_thread
+        orig_sigmask = signal.pthread_sigmask
+        with tempfile.TemporaryDirectory() as td:
+            lock = str(Path(td) / "train.lock")
+            status_path = Path(td) / "status.json"
+            before_handler = signal.getsignal(signal.SIGTERM)
+            before_mask = orig_sigmask(signal.SIG_BLOCK, set())
+            armed = {"on": False, "sent": False}
+
+            def _inject_on_entry():
+                if armed["on"] and not armed["sent"]:
+                    armed["sent"] = True
+                    os.kill(os.getpid(), signal.SIGTERM)
+                return orig_current_thread()
+
+            with self.assertRaises(rts.TrainSignalAbort) as ctx:
+                with mock.patch.object(rts.threading, "current_thread", side_effect=_inject_on_entry):
+                    with rts.train_status_scope(lock, status_file=str(status_path)) as scope:
+                        scope.mark_running("release/2026-12-10", "release/2026-12-11")
+                        scope.mark_finished(state="succeeded", phase="promoted")
+                        armed["on"] = True
+
+            self.assertTrue(armed["sent"])
+            self.assertEqual(ctx.exception.train_state, "aborted")
+            final_disk = json.loads(status_path.read_text(encoding="utf-8"))
+            self.assertEqual(final_disk["state"], "aborted")
+            self.assertEqual(signal.getsignal(signal.SIGTERM), before_handler)
+            self.assertEqual(orig_sigmask(signal.SIG_BLOCK, set()), before_mask)
+
     def test_oversized_pid_does_not_raise_overflow_or_reconcile(self) -> None:
         for bad_pid in (2**31, 10**30):
             with self.subTest(bad_pid=bad_pid):
