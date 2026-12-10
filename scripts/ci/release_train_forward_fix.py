@@ -429,11 +429,12 @@ def _read_changed_files_bounded(
     *,
     timeout_seconds: float,
     max_output_bytes: int,
-) -> Optional[Tuple[Set[bytes], int]]:
+) -> Tuple[Optional[Set[bytes]], int]:
     """Stream NUL-delimited changed paths for ``sha`` (including merge commits via ``-m``)
-    under strict time and byte-memory budgets. Returns ``None`` on any error or budget overflow."""
-    if timeout_seconds <= 0 or max_output_bytes < 0:
-        return None
+    under strict time and byte-memory budgets. Always returns ``(files_or_none, bytes_consumed)``
+    so callers charge consumed bytes against the aggregate budget even on failure or overflow."""
+    if timeout_seconds <= 0 or max_output_bytes <= 0:
+        return (None, 0)
     deadline = time.monotonic() + timeout_seconds
     cmd = ["git", "-C", str(repo_dir), "diff-tree", "-m", "--no-commit-id", "--name-only", "-r", "--root", "-z", sha]
     proc: Optional[subprocess.Popen[bytes]] = None
@@ -444,34 +445,34 @@ def _read_changed_files_bounded(
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         stdout = proc.stdout
         if stdout is None:
-            return None
+            return (None, total_bytes)
         fd = stdout.fileno()
         sel = selectors.DefaultSelector()
         sel.register(fd, selectors.EVENT_READ)
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                return None
+                return (None, total_bytes)
             events = sel.select(timeout=remaining)
             if not events:
-                return None
+                return (None, total_bytes)
             data = os.read(fd, 65536)
             if not data:
                 break
             total_bytes += len(data)
             if total_bytes > max_output_bytes:
-                return None
+                return (None, total_bytes)
             chunks.append(data)
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            return None
+            return (None, total_bytes)
         rc = proc.wait(timeout=remaining)
         if rc != 0:
-            return None
+            return (None, total_bytes)
         raw = b"".join(chunks)
         return ({p for p in raw.split(b"\0") if p}, total_bytes)
     except (OSError, subprocess.SubprocessError):
-        return None
+        return (None, total_bytes)
     finally:
         if sel is not None:
             try:
@@ -557,20 +558,16 @@ def group_atomic_candidate_units(
             file_cache[sha] = None
             return None
         remaining_time = deadline - time.monotonic()
-        if remaining_time <= 0 or remaining_output_bytes < 0:
+        if remaining_time <= 0 or remaining_output_bytes <= 0:
             file_cache[sha] = None
             return None
-        res = _read_changed_files_bounded(
+        files, bytes_read = _read_changed_files_bounded(
             str(repo_dir),
             sha,
             timeout_seconds=min(30.0, remaining_time),
             max_output_bytes=remaining_output_bytes,
         )
-        if res is None:
-            file_cache[sha] = None
-            return None
-        files, bytes_read = res
-        remaining_output_bytes -= bytes_read
+        remaining_output_bytes = max(0, remaining_output_bytes - max(0, bytes_read))
         file_cache[sha] = files
         return files
 

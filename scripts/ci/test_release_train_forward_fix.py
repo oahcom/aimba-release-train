@@ -1109,23 +1109,47 @@ class ForwardFixTopologyAndAtomicityTest(unittest.TestCase):
             units_timeout = group_atomic_candidate_units(cands, repo_dir=str(self.work))
         self.assertEqual([[c.pr_number for c in u] for u in units_timeout], [[551, 552, 553]])
 
-        # 3) Aggregate output budget exhausted across multiple SHAs -> Fail-Closed merge
-        call_count = 0
+        # 3) Overflow on first inspection charges aggregate budget -> subsequent inspections are skipped (0 subprocesses)
+        overflow_calls = 0
 
-        def _aggregate_budget_helper(repo_dir, sha, *, timeout_seconds, max_output_bytes):
-            nonlocal call_count
-            call_count += 1
-            if call_count == 1:
-                return ({b"only_mid.txt"}, max_output_bytes)
-            self.assertEqual(max_output_bytes, 0)
-            return None
+        def _overflow_then_skip_helper(repo_dir, sha, *, timeout_seconds, max_output_bytes):
+            nonlocal overflow_calls
+            overflow_calls += 1
+            return (None, max_output_bytes + 65536)
 
         with unittest.mock.patch(
             "release_train_forward_fix._read_changed_files_bounded",
-            side_effect=_aggregate_budget_helper,
+            side_effect=_overflow_then_skip_helper,
         ):
             units_agg = group_atomic_candidate_units(cands, repo_dir=str(self.work))
         self.assertEqual([[c.pr_number for c in u] for u in units_agg], [[551, 552, 553]])
+        self.assertEqual(overflow_calls, 1)
+
+        # 4) Real child-process timeout inside _read_changed_files_bounded kills and reaps subprocess
+        from release_train_forward_fix import _read_changed_files_bounded
+
+        spawned = []
+
+        def _sleeping_popen(cmd, *args, **kwargs):
+            proc = real_popen(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            )
+            spawned.append(proc)
+            return proc
+
+        with unittest.mock.patch("release_train_forward_fix.subprocess.Popen", side_effect=_sleeping_popen):
+            files_res, bytes_res = _read_changed_files_bounded(
+                str(self.work),
+                sha1,
+                timeout_seconds=0.15,
+                max_output_bytes=1024,
+            )
+        self.assertIsNone(files_res)
+        self.assertEqual(bytes_res, 0)
+        self.assertEqual(len(spawned), 1)
+        self.assertIsNotNone(spawned[0].poll())
 
 
 if __name__ == "__main__":
