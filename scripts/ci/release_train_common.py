@@ -71,6 +71,39 @@ def resolve_outcome_unknown_retries(
     return parsed
 
 
+def make_outcome_unknown_retry_resolver(
+    *,
+    env_var: str,
+    default: int = 2,
+    max_retries: int = 5,
+    allow_blank_default: bool = False,
+    accepts_env: bool = False,
+) -> Callable[..., int]:
+    """Build a module-bound OUTCOME_UNKNOWN retry resolver backed by ``resolve_outcome_unknown_retries``."""
+    if accepts_env:
+        def _resolve_from_env(env: Mapping[str, str]) -> int:
+            return resolve_outcome_unknown_retries(
+                env=env,
+                env_var=env_var,
+                default=default,
+                max_retries=max_retries,
+                allow_blank_default=allow_blank_default,
+            )
+
+        return _resolve_from_env
+
+    def _resolve_from_explicit(explicit_retries: Optional[int]) -> int:
+        return resolve_outcome_unknown_retries(
+            env_var=env_var,
+            explicit_retries=explicit_retries,
+            default=default,
+            max_retries=max_retries,
+            allow_blank_default=allow_blank_default,
+        )
+
+    return _resolve_from_explicit
+
+
 class IntegrationLookupCache:
     """Single-run, Fail-Closed deduplicating cache for integration audit & tail-scan lookups.
 
@@ -209,14 +242,11 @@ def isolate_unverified_with_atomic_bundles(
     for uitem in unverified_integrated:
         u_pr = uitem.get("pr_number")
         if isinstance(u_pr, int) and u_pr > 0:
-            try:
-                u_meta = get_pr_meta(u_pr)
-                if isinstance(u_meta, dict):
-                    unverified_targets.update(
-                        s.lower() for s in extract_declared_supersedes_shas(extract_pr_comment_bodies(u_meta))
-                    )
-            except Exception:
-                pass
+            u_meta = get_pr_meta(u_pr)
+            if isinstance(u_meta, dict):
+                unverified_targets.update(
+                    s.lower() for s in extract_declared_supersedes_shas(extract_pr_comment_bodies(u_meta))
+                )
     kept_verified: List[Dict[str, Any]] = []
     isolated: List[Dict[str, Any]] = []
     for vitem in verified_integrated:

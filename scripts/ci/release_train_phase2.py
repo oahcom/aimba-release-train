@@ -1,6 +1,7 @@
 """Idempotent Phase 2 promotion shared by normal execution and recovery."""
 from __future__ import annotations
 
+import json
 import re
 import subprocess
 import sys
@@ -25,19 +26,198 @@ class TodayBranchSnapshotDriftError(RuntimeError):
 
 
 CARRYOVER_LOOKBACK_DAYS = 14
+MAX_ABSORPTION_CHECK_COMMITS = 250
+MAX_ABSORPTION_CHECK_FILES = 50
+_HEX40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+_REGULAR_FILE_MODES = frozenset({"100644", "100755"})
 
 
-@dataclass(frozen=True)
+@dataclass
 class BranchSelection:
-    """Resolved release branch target and cross-midnight carryover metadata."""
-
     target_date: date
     today_branch: str
     next_branch: str
     today_branch_exists: bool
-    selection_status: str  # "today_branch" | "explicit_date" | "carryover_selected" | "branch_missing"
+    selection_status: str
     carryover_from: Optional[str] = None
 
+
+def _extract_tree_sha(commit_obj: Any) -> Optional[str]:
+    if not isinstance(commit_obj, dict):
+        return None
+    inner = commit_obj.get("commit")
+    tree = inner.get("tree") if isinstance(inner, dict) else None
+    sha = tree.get("sha") if isinstance(tree, dict) else None
+    if isinstance(sha, str) and _HEX40_RE.fullmatch(sha):
+        return sha.lower()
+    return None
+
+
+def _fetch_git_tree_uncached(gh: Any, key: str) -> Tuple[bool, Any]:
+    repo = getattr(gh, "repo", None)
+    run_fn = getattr(gh, "_run_with_transient_retry", None)
+    if not isinstance(repo, str) or not repo.strip() or not callable(run_fn):
+        return False, "gh_git_trees_api_unavailable"
+    try:
+        raw = run_fn(["gh", "api", f"repos/{repo}/git/trees/{key}"])
+    except RuntimeError as exc:
+        return False, f"api_error:{exc}"
+    except Exception as exc:
+        return False, f"unexpected_error:{type(exc).__name__}"
+    if not isinstance(raw, str):
+        return False, "non_string_api_response"
+    try:
+        payload = json.loads(raw)
+    except (TypeError, ValueError):
+        return False, "invalid_json_response"
+    if not isinstance(payload, dict):
+        return False, "non_object_tree_payload"
+    if payload.get("truncated"):
+        return False, "tree_payload_truncated"
+    entries = payload.get("tree")
+    if not isinstance(entries, list):
+        return False, "invalid_tree_entries"
+    by_name: Dict[str, Dict[str, Any]] = {}
+    for item in entries:
+        if not isinstance(item, dict):
+            return False, "malformed_tree_entry"
+        name = item.get("path")
+        if not isinstance(name, str) or not name or "/" in name or name in by_name:
+            return False, "invalid_or_duplicate_tree_entry_path"
+        by_name[name] = item
+    return True, by_name
+
+
+def _fetch_git_tree(gh: Any, tree_sha: str, cache: Dict[str, Tuple[bool, Any]]) -> Tuple[bool, Any]:
+    """Fetch a Git tree by 40-hex SHA via GitHub Git Trees API; Fail-Closed on error/truncation."""
+    if not isinstance(tree_sha, str) or not _HEX40_RE.fullmatch(tree_sha):
+        return False, "invalid_tree_sha"
+    key = tree_sha.lower()
+    if key not in cache:
+        cache[key] = _fetch_git_tree_uncached(gh, key)
+    return cache[key]
+
+
+def _lookup_tree_entry(
+    gh: Any,
+    root_tree_sha: str,
+    rel_path: str,
+    cache: Dict[str, Tuple[bool, Any]],
+) -> Tuple[str, Optional[str], Optional[str]]:
+    """Walk rel_path in root_tree_sha -> ('blob', mode, sha) | ('missing', None, None) | ('unverifiable', reason, None)."""
+    if not isinstance(rel_path, str) or not rel_path or rel_path.startswith("/") or rel_path.endswith("/"):
+        return "unverifiable", "invalid_path", None
+    parts = rel_path.split("/")
+    if any(not p or p in (".", "..") for p in parts):
+        return "unverifiable", "invalid_path", None
+    cur_tree_sha = root_tree_sha
+    for idx, part in enumerate(parts):
+        ok, tree_or_err = _fetch_git_tree(gh, cur_tree_sha, cache)
+        if not ok:
+            return "unverifiable", str(tree_or_err), None
+        entry = tree_or_err.get(part)
+        if entry is None:
+            return "missing", None, None
+        etype = entry.get("type")
+        emode = entry.get("mode")
+        esha = entry.get("sha")
+        if not isinstance(esha, str) or not _HEX40_RE.fullmatch(esha):
+            return "unverifiable", "invalid_tree_entry_sha", None
+        if idx == len(parts) - 1:
+            if etype != "blob" or emode not in _REGULAR_FILE_MODES:
+                return "unverifiable", f"non_regular_file:{etype!r}:{emode!r}", None
+            return "blob", emode, esha.lower()
+        if etype != "tree":
+            return "unverifiable", f"non_tree_intermediate:{etype!r}", None
+        cur_tree_sha = esha.lower()
+    return "unverifiable", "empty_path", None
+
+
+def _is_branch_content_absorbed_in_main(
+    gh: Any,
+    branch_name: str,
+    main_compare: Any,
+) -> Tuple[bool, str]:
+    """Fail-Closed check whether all file changes (blob SHA + mode) in branch_name are absorbed in main."""
+    if not isinstance(main_compare, dict):
+        return False, "invalid_compare_payload"
+    if main_compare.get("too_large") or main_compare.get("truncated"):
+        return False, "compare_payload_truncated"
+    ahead_by = main_compare.get("ahead_by")
+    if isinstance(ahead_by, bool) or not isinstance(ahead_by, int) or ahead_by <= 0:
+        return False, f"invalid_ahead_by:{ahead_by!r}"
+    if ahead_by > MAX_ABSORPTION_CHECK_COMMITS:
+        return False, f"ahead_by_exceeds_limit:{ahead_by}"
+    total_commits = main_compare.get("total_commits")
+    if isinstance(total_commits, bool) or not isinstance(total_commits, int) or total_commits != ahead_by:
+        return False, f"total_commits_mismatch:{total_commits!r}!={ahead_by}"
+    base_commit = main_compare.get("base_commit")
+    main_ref_sha = base_commit.get("sha") if isinstance(base_commit, dict) else None
+    if not isinstance(main_ref_sha, str) or not _HEX40_RE.fullmatch(main_ref_sha):
+        return False, "invalid_main_base_commit_sha"
+    main_tree_sha = _extract_tree_sha(base_commit)
+    if main_tree_sha is None:
+        return False, "invalid_main_base_tree_sha"
+    commits = main_compare.get("commits")
+    if not isinstance(commits, list) or len(commits) != ahead_by:
+        return False, "compare_commits_unavailable"
+    head_tree_sha = _extract_tree_sha(commits[-1])
+    if head_tree_sha is None:
+        return False, "invalid_branch_head_tree_sha"
+    files = main_compare.get("files")
+    if not isinstance(files, list):
+        return False, "compare_files_unavailable"
+    if len(files) == 0:
+        mb_tree = _extract_tree_sha(main_compare.get("merge_base_commit"))
+        if mb_tree is not None and mb_tree == head_tree_sha:
+            return True, "zero_diff_tree_equal"
+        return False, "empty_files_unverifiable"
+    if len(files) > MAX_ABSORPTION_CHECK_FILES:
+        return False, f"changed_files_exceed_limit:{len(files)}"
+
+    tree_cache: Dict[str, Tuple[bool, Any]] = {}
+    for entry in files:
+        if not isinstance(entry, dict):
+            return False, "malformed_file_entry"
+        status = entry.get("status")
+        filename = entry.get("filename")
+        if not isinstance(filename, str) or not filename:
+            return False, "missing_filename"
+        if status in ("added", "modified"):
+            blob_sha = entry.get("sha")
+            if not isinstance(blob_sha, str) or not _HEX40_RE.fullmatch(blob_sha):
+                return False, f"invalid_branch_blob_sha:{filename}"
+            h_state, h_mode, h_sha = _lookup_tree_entry(gh, head_tree_sha, filename, tree_cache)
+            if h_state != "blob" or h_sha != blob_sha.lower():
+                return False, f"branch_tree_mismatch:{filename}:{h_state}"
+            m_state, m_mode, m_sha = _lookup_tree_entry(gh, main_tree_sha, filename, tree_cache)
+            if m_state != "blob" or m_sha != h_sha or m_mode != h_mode:
+                return False, f"file_or_mode_mismatch:{filename}:{m_state}"
+        elif status == "removed":
+            m_state, _, _ = _lookup_tree_entry(gh, main_tree_sha, filename, tree_cache)
+            if m_state != "missing":
+                return False, f"removed_file_still_present_or_unverifiable:{filename}:{m_state}"
+        elif status == "renamed":
+            prev_name = entry.get("previous_filename")
+            blob_sha = entry.get("sha")
+            if not isinstance(prev_name, str) or not prev_name:
+                return False, f"missing_previous_filename:{filename}"
+            if prev_name == filename:
+                return False, f"malformed_self_rename:{filename}"
+            if not isinstance(blob_sha, str) or not _HEX40_RE.fullmatch(blob_sha):
+                return False, f"invalid_branch_blob_sha:{filename}"
+            prev_state, _, _ = _lookup_tree_entry(gh, main_tree_sha, prev_name, tree_cache)
+            if prev_state != "missing":
+                return False, f"renamed_source_still_present_or_unverifiable:{prev_name}:{prev_state}"
+            h_state, h_mode, h_sha = _lookup_tree_entry(gh, head_tree_sha, filename, tree_cache)
+            if h_state != "blob" or h_sha != blob_sha.lower():
+                return False, f"renamed_branch_tree_mismatch:{filename}:{h_state}"
+            m_state, m_mode, m_sha = _lookup_tree_entry(gh, main_tree_sha, filename, tree_cache)
+            if m_state != "blob" or m_sha != h_sha or m_mode != h_mode:
+                return False, f"renamed_target_mismatch:{filename}:{m_state}"
+        else:
+            return False, f"unsupported_file_status:{filename}:{status!r}"
+    return True, f"all_{len(files)}_files_identical_in_main"
 
 def resolve_target_release_branch(
     gh: Any,
@@ -66,7 +246,7 @@ def resolve_target_release_branch(
             target_date=current_cst_date, today_branch=natural_today, next_branch=natural_next,
             today_branch_exists=True, selection_status="today_branch",
         )
-    pending: List[Tuple[date, str, int]] = []
+    pending: List[Tuple[date, str, int, Dict[str, Any]]] = []
     for offset in range(CARRYOVER_LOOKBACK_DAYS, 0, -1):
         b_date = natural_today_date - timedelta(days=offset)
         b_name = f"release/{b_date.isoformat()}"
@@ -77,15 +257,15 @@ def resolve_target_release_branch(
         if isinstance(ahead_by, bool) or not isinstance(ahead_by, int) or ahead_by < 0:
             raise RuntimeError(f"Fail-Closed: compare_branches('main', {b_name!r}) returned invalid ahead_by={ahead_by!r}")
         if ahead_by > 0:
-            pending.append((b_date, b_name, ahead_by))
+            pending.append((b_date, b_name, ahead_by, cmp))
     if len(pending) >= 2:
         # Filter out older branches already 100% subsumed (ancestor) by a newer pending branch
         # (e.g., locked release/2026-12-09 zero-diff bridged into release/2026-12-10).
-        active_pending: List[Tuple[date, str, int]] = []
+        active_pending: List[Tuple[date, str, int, Dict[str, Any]]] = []
         for idx, item in enumerate(pending):
-            _d, older_name, _ahead = item
+            _d, older_name, _ahead, _cmp = item
             subsumed = False
-            for _nd, newer_name, _na in pending[idx + 1 :]:
+            for _nd, newer_name, _na, _ncmp in pending[idx + 1 :]:
                 sub_cmp = gh.compare_branches(newer_name, older_name)
                 sub_ahead = sub_cmp.get("ahead_by") if isinstance(sub_cmp, dict) else None
                 if not isinstance(sub_ahead, bool) and sub_ahead == 0:
@@ -94,15 +274,37 @@ def resolve_target_release_branch(
             if not subsumed:
                 active_pending.append(item)
         pending = active_pending
+    if pending:
+        # Filter out historical orphan branches whose commits were replayed into main under
+        # different SHAs (ahead_by > 0 topologically, but all changed files are proven
+        # identically absorbed in main). Strictly Fail-Closed on any uncertainty or API error.
+        unabsorbed_pending: List[Tuple[date, str, int, Dict[str, Any]]] = []
+        for item in pending:
+            _d, b_name, ahead, main_cmp = item
+            absorbed, reason = _is_branch_content_absorbed_in_main(gh, b_name, main_cmp)
+            if absorbed:
+                print(
+                    f"[release-train] carryover_orphan_absorbed: skipping {b_name} "
+                    f"(ahead_by={ahead}, reason={reason})",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    f"[release-train] carryover_branch_retained: keeping {b_name} "
+                    f"(ahead_by={ahead}, absorption_check={reason})",
+                    file=sys.stderr,
+                )
+                unabsorbed_pending.append(item)
+        pending = unabsorbed_pending
     if len(pending) >= 2:
-        listing = ", ".join(f"{name} (ahead_by={ahead})" for _d, name, ahead in pending)
+        listing = ", ".join(f"{name} (ahead_by={ahead})" for _d, name, ahead, _cmp in pending)
         raise RuntimeError(
             f"Fail-Closed: multiple unpromoted historical release branches detected in last "
             f"{CARRYOVER_LOOKBACK_DAYS} days ({len(pending)}): "
             f"{listing}. Clear them in chronological order starting with --release-date {pending[0][0].isoformat()}."
         )
     if len(pending) == 1:
-        b_date, b_name, ahead_by = pending[0]
+        b_date, b_name, ahead_by, _cmp = pending[0]
         print(f"[release-train] carryover_selected: {b_name} (ahead_by={ahead_by}, next={natural_today})", file=sys.stderr)
         return BranchSelection(
             target_date=b_date, today_branch=b_name, next_branch=natural_today,

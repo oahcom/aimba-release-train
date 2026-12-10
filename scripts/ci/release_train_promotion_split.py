@@ -359,7 +359,9 @@ def isolate_and_build_promotion_head(
 
     try:
         _checkout_reset_staging(repo_dir, staging_branch, clean_base)
-        for chunk_units in chunk_atomic_units(atomic_units, batch_size):
+        for chunk_units in chunk_atomic_units(
+            atomic_units, batch_size, item_order=lambda c: orig_order.get((c.pr_number, c.sha.lower()), len(candidates))
+        ):
             current_base, chunk_accepted, chunk_ejected = _run_chunk_bisect_and_verify(
                 chunk_units=chunk_units,
                 chunk_base=current_base,

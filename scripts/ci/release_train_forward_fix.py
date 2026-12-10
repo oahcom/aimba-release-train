@@ -17,8 +17,10 @@ from __future__ import annotations
 import json
 import os
 import re
+import selectors
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple, TypeVar
 
@@ -421,12 +423,92 @@ def resolve_promotion_split_superseding(
     return verified_list, remaining_failures
 
 
+def _read_changed_files_bounded(
+    repo_dir: str,
+    sha: str,
+    *,
+    timeout_seconds: float,
+    max_output_bytes: int,
+) -> Tuple[Optional[Set[bytes]], int]:
+    """Stream NUL-delimited changed paths for ``sha`` (including merge commits via ``-m``)
+    under strict time and byte-memory budgets. Always returns ``(files_or_none, bytes_consumed)``
+    so callers charge consumed bytes against the aggregate budget even on failure or overflow."""
+    if timeout_seconds <= 0 or max_output_bytes <= 0:
+        return (None, 0)
+    deadline = time.monotonic() + timeout_seconds
+    cmd = ["git", "-C", str(repo_dir), "diff-tree", "-m", "--no-commit-id", "--name-only", "-r", "--root", "-z", sha]
+    proc: Optional[subprocess.Popen[bytes]] = None
+    sel: Optional[selectors.BaseSelector] = None
+    chunks: List[bytes] = []
+    total_bytes = 0
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        stdout = proc.stdout
+        if stdout is None:
+            return (None, total_bytes)
+        fd = stdout.fileno()
+        sel = selectors.DefaultSelector()
+        sel.register(fd, selectors.EVENT_READ)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return (None, total_bytes)
+            events = sel.select(timeout=remaining)
+            if not events:
+                return (None, total_bytes)
+            data = os.read(fd, 65536)
+            if not data:
+                break
+            total_bytes += len(data)
+            if total_bytes > max_output_bytes:
+                return (None, total_bytes)
+            chunks.append(data)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return (None, total_bytes)
+        rc = proc.wait(timeout=remaining)
+        if rc != 0:
+            return (None, total_bytes)
+        raw = b"".join(chunks)
+        return ({p for p in raw.split(b"\0") if p}, total_bytes)
+    except (OSError, subprocess.SubprocessError):
+        return (None, total_bytes)
+    finally:
+        if sel is not None:
+            try:
+                sel.close()
+            except OSError:
+                pass
+        if proc is not None:
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=5)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
+
+
 def group_atomic_candidate_units(
     candidates: Sequence[T],
     *,
     repo_dir: str,
 ) -> List[Tuple[T, ...]]:
-    """Group candidates into indivisible atomic units via supersedes_commits connected components."""
+    """Group candidates into indivisible atomic units via supersedes_commits connected components.
+
+    Before allowing a non-adjacent atomic component ``[C_old, ..., C_fix]`` to skip over an
+    intermediate candidate ``C_mid``, verify that ``C_mid`` and every lagging commit in the
+    component touch strictly disjoint file sets. If any file overlaps or changed-file
+    inspection fails (Fail-Closed), merge ``C_mid`` into the component to preserve
+    topological commit order.
+    """
     n = len(candidates)
     if n == 0:
         return []
@@ -458,33 +540,156 @@ def group_atomic_candidate_units(
                 has_edge = True
 
     if not has_edge:
-        return [(c,) for c in candidates]
+        return [_AtomicUnit((c,), min_idx=idx, max_idx=idx) for idx, c in enumerate(candidates)]
+
+    file_cache: Dict[str, Optional[Set[bytes]]] = {}
+    remaining_output_bytes = 4 * 1024 * 1024
+    deadline = time.monotonic() + 60.0
+
+    def _changed_files(idx: int) -> Optional[Set[bytes]]:
+        nonlocal remaining_output_bytes
+        cand = candidates[idx]
+        if getattr(cand, "is_open_pr", False):
+            return None
+        sha = str(getattr(cand, "sha", "") or "").strip().lower()
+        if sha in file_cache:
+            return file_cache[sha]
+        if not _HEX40_RE.fullmatch(sha):
+            file_cache[sha] = None
+            return None
+        remaining_time = deadline - time.monotonic()
+        if remaining_time <= 0 or remaining_output_bytes <= 0:
+            file_cache[sha] = None
+            return None
+        files, bytes_read = _read_changed_files_bounded(
+            str(repo_dir),
+            sha,
+            timeout_seconds=min(30.0, remaining_time),
+            max_output_bytes=remaining_output_bytes,
+        )
+        remaining_output_bytes = max(0, remaining_output_bytes - max(0, bytes_read))
+        file_cache[sha] = files
+        return files
+
+    while True:
+        groups: Dict[int, List[int]] = {}
+        for idx in range(n):
+            groups.setdefault(_find(idx), []).append(idx)
+        merged_any = False
+        for members in groups.values():
+            if len(members) <= 1:
+                continue
+            min_i, max_i = members[0], members[-1]
+            if max_i - min_i + 1 == len(members):
+                continue
+            member_set = set(members)
+            for mid_idx in range(min_i + 1, max_i):
+                if mid_idx in member_set:
+                    continue
+                mid_files = _changed_files(mid_idx)
+                must_merge = mid_files is None
+                if not must_merge:
+                    for lag_idx in members:
+                        if lag_idx <= mid_idx:
+                            continue
+                        lag_files = _changed_files(lag_idx)
+                        if lag_files is None or bool(mid_files & lag_files):
+                            must_merge = True
+                            break
+                if must_merge:
+                    ra, rb = _find(mid_idx), _find(min_i)
+                    if ra != rb:
+                        parent[max(ra, rb)] = min(ra, rb)
+                        merged_any = True
+        if not merged_any:
+            break
 
     groups: Dict[int, List[int]] = {}
     for idx in range(n):
         groups.setdefault(_find(idx), []).append(idx)
-    return [tuple(candidates[i] for i in groups[root]) for root in sorted(groups)]
+    return [
+        _AtomicUnit(
+            tuple(candidates[i] for i in groups[root]),
+            min_idx=groups[root][0],
+            max_idx=groups[root][-1],
+        )
+        for root in sorted(groups)
+    ]
+
+
+class _AtomicUnit(tuple):
+    """Tuple preserving exact Union-Find component plus original chronological index span."""
+
+    _min_idx: int
+    _max_idx: int
+
+    def __new__(cls, items: Sequence[Any], *, min_idx: int, max_idx: int) -> "_AtomicUnit":
+        obj = super().__new__(cls, items)
+        obj._min_idx = int(min_idx)
+        obj._max_idx = int(max_idx)
+        return obj
+
+
+def _unit_index_span(
+    unit: Tuple[T, ...],
+    fallback_pos: int,
+    item_order: Optional[Callable[[T], int]],
+) -> Tuple[int, int]:
+    if item_order is not None and unit:
+        idxs = [int(item_order(c)) for c in unit]
+        return min(idxs), max(idxs)
+    if isinstance(unit, _AtomicUnit):
+        return unit._min_idx, unit._max_idx
+    return fallback_pos, fallback_pos
 
 
 def chunk_atomic_units(
     units: Sequence[Tuple[T, ...]],
     batch_size: int,
+    *,
+    item_order: Optional[Callable[[T], int]] = None,
 ) -> List[List[Tuple[T, ...]]]:
-    """Pack indivisible atomic units into chunks without ever splitting a unit."""
+    """Pack indivisible atomic units into chunks while preserving strict chronological order across boundaries."""
     if batch_size < 1:
         raise ValueError("batch_size must be >= 1")
+    if not units:
+        return []
+    indexed = sorted(
+        ((_unit_index_span(u, pos, item_order), pos, u) for pos, u in enumerate(units)),
+        key=lambda item: (item[0][0], item[0][1], item[1]),
+    )
+    # Sweep-line merge overlapping chronological spans ONLY at chunk boundaries;
+    # individual Union-Find units stay distinct inside each chunk for minimal isolation.
+    blocks: List[List[Tuple[T, ...]]] = []
+    cur_block: List[Tuple[T, ...]] = []
+    cur_max = -1
+    for (u_min, u_max), _pos, unit in indexed:
+        if not cur_block:
+            cur_block = [unit]
+            cur_max = u_max
+        elif u_min <= cur_max:
+            cur_block.append(unit)
+            if u_max > cur_max:
+                cur_max = u_max
+        else:
+            blocks.append(cur_block)
+            cur_block = [unit]
+            cur_max = u_max
+    if cur_block:
+        blocks.append(cur_block)
+
     chunks: List[List[Tuple[T, ...]]] = []
     current: List[Tuple[T, ...]] = []
     current_count = 0
-    for unit in units:
-        u_len = len(unit)
-        if current and current_count + u_len > batch_size:
+    for block in blocks:
+        b_len = sum(len(u) for u in block)
+        if current and current_count + b_len > batch_size:
             chunks.append(current)
-            current = [unit]
-            current_count = u_len
+            current = list(block)
+            current_count = b_len
         else:
-            current.append(unit)
-            current_count += u_len
+            current.extend(block)
+            current_count += b_len
     if current:
         chunks.append(current)
     return chunks

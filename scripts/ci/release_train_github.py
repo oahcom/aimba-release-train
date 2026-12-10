@@ -23,11 +23,12 @@ from gh_transient_retry import (
     enrich_pr_via_rest,
     enrich_pr_with_rest_fallback,
     is_not_found_error,
+    is_transient_error,
     run_git_clone_with_retry,
     run_with_transient_retry,
 )
 _DEFAULT_RUN_WITH_TRANSIENT_RETRY = run_with_transient_retry
-from release_train_check_runs import fetch_check_runs
+from release_train_check_runs import fetch_check_runs, wait_for_required_checks_loop
 from release_train_integration import build_integration_protection_payload
 from release_train_selection import (
     BLOCKING_LABELS, CandidatePR, EJECTED_LABEL, READY_LABEL,
@@ -485,7 +486,11 @@ class GitHubCLI:
         return candidates
 
     def get_check_runs(self, sha: str) -> List[Dict[str, Any]]:
-        return fetch_check_runs(self._run_with_transient_retry, self.repo, sha)
+        return fetch_check_runs(
+            lambda args: self._run_with_transient_retry(args, attempts=5, backoff_seconds=1.0),
+            self.repo,
+            sha,
+        )
 
     def eject_pr(self, pr_number: int, reason: str) -> None:
         if self.dry_run:
@@ -552,39 +557,14 @@ def wait_for_required_checks(
     sleep_fn: Callable[[float], None] = time.sleep,
     clock_fn: Callable[[], float] = time.monotonic,
 ) -> Tuple[bool, List[str]]:
-    deadline = clock_fn() + timeout_seconds
-    last_details: List[str] = []
-    consecutive_timeouts = 0
-    while True:
-        try:
-            runs = fetch_runs(sha)
-            consecutive_timeouts = 0
-        except (TimeoutError, subprocess.TimeoutExpired) as exc:
-            consecutive_timeouts += 1
-            if consecutive_timeouts > max_transient_timeouts:
-                raise RuntimeError(
-                    f"transient timeout limit exceeded ({max_transient_timeouts}) for {sha[:12]}"
-                ) from exc
-            print(
-                f"WARNING: transient timeout ({consecutive_timeouts}/{max_transient_timeouts}) "
-                f"polling required checks for {sha[:12]}: {type(exc).__name__}",
-                file=sys.stderr,
-            )
-            if clock_fn() >= deadline:
-                raise RuntimeError(
-                    f"timeout after {timeout_seconds}s during check polling for {sha[:12]}"
-                ) from exc
-            sleep_fn(poll_interval_seconds)
-            continue
-        except ValueError as exc:
-            # Abort: a payload we cannot read says nothing about the PRs, and False feeds eject.
-            raise RuntimeError(f"unreadable check-runs for {sha[:12]}: {exc}") from exc
-        state, details = evaluate_checks(runs, required=required)
-        last_details = details
-        if state == "SUCCESS":
-            return True, []
-        if state == "FAILURE":
-            return False, details
-        if clock_fn() >= deadline:
-            return False, [f"timeout after {timeout_seconds}s: " + ", ".join(last_details)]
-        sleep_fn(poll_interval_seconds)
+    return wait_for_required_checks_loop(
+        fetch_runs,
+        sha,
+        required=required,
+        evaluate_checks_fn=evaluate_checks,
+        timeout_seconds=timeout_seconds,
+        poll_interval_seconds=poll_interval_seconds,
+        max_transient_timeouts=max_transient_timeouts,
+        sleep_fn=sleep_fn,
+        clock_fn=clock_fn,
+    )
