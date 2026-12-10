@@ -331,28 +331,72 @@ class P12StatusSignalAndStalePidTests(unittest.TestCase):
             self.assertEqual(results["rec"]["state"], "running")
             self.assertEqual(results["rec"]["pid"], os.getpid())
 
-    def test_signal_handler_failed_write_allows_exit_fallback(self) -> None:
+    def test_signal_handler_defers_status_write_to_exit_no_nested_io(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             lock = str(Path(td) / "train.lock")
             status_path = Path(td) / "status.json"
             calls = {"n": 0}
             orig_write = rts.write_train_status
 
-            def _flaky_write(*args, **kwargs):
+            def _counting_write(*args, **kwargs):
                 calls["n"] += 1
-                if calls["n"] == 2:
-                    return False  # fail inside _handle_signal
                 return orig_write(*args, **kwargs)
 
-            with mock.patch.object(rts, "write_train_status", side_effect=_flaky_write):
+            with mock.patch.object(rts, "write_train_status", side_effect=_counting_write):
                 with self.assertRaises(rts.TrainSignalAbort):
                     with rts.train_status_scope(lock, status_file=str(status_path)) as scope:
                         scope.mark_running("release/2026-12-10", "release/2026-12-11")
+                        self.assertEqual(calls["n"], 1)
                         scope._handle_signal(signal.SIGTERM, None)
 
             final_disk = json.loads(status_path.read_text(encoding="utf-8"))
             self.assertEqual(final_disk["state"], "aborted")
-            self.assertEqual(calls["n"], 3)
+            self.assertEqual(calls["n"], 2)
+
+    def test_signal_during_flock_acquire_and_release_no_deadlock(self) -> None:
+        import fcntl
+
+        orig_flock = fcntl.flock
+        for sig, expected_state in (
+            (signal.SIGTERM, "aborted"),
+            (signal.SIGINT, "interrupted"),
+        ):
+            for boundary in ("after_acquire", "before_release"):
+                with self.subTest(sig=sig.name, boundary=boundary):
+                    with tempfile.TemporaryDirectory() as td:
+                        lock = str(Path(td) / "train.lock")
+                        status_path = Path(td) / "status.json"
+                        injected = {"done": False}
+
+                        def _injecting_flock(fd: int, op: int, _sig=sig, _boundary=boundary):
+                            if _boundary == "before_release" and op == fcntl.LOCK_UN and not injected["done"]:
+                                injected["done"] = True
+                                os.kill(os.getpid(), _sig)
+                            res = orig_flock(fd, op)
+                            if _boundary == "after_acquire" and op == fcntl.LOCK_EX and not injected["done"]:
+                                injected["done"] = True
+                                os.kill(os.getpid(), _sig)
+                            return res
+
+                        with self.assertRaises(rts.TrainSignalAbort) as ctx:
+                            with rts.train_status_scope(lock, status_file=str(status_path)) as scope:
+                                with mock.patch.object(rts.fcntl, "flock", side_effect=_injecting_flock):
+                                    scope.mark_running("release/2026-12-10", "release/2026-12-11")
+
+                        self.assertTrue(injected["done"])
+                        self.assertEqual(ctx.exception.code, 128 + int(sig))
+                        self.assertEqual(ctx.exception.train_state, expected_state)
+                        final_disk = json.loads(status_path.read_text(encoding="utf-8"))
+                        self.assertEqual(final_disk["state"], expected_state)
+                        self.assertEqual(final_disk["phase"], expected_state)
+                        # Verify the companion flock was cleanly released (non-blocking acquire succeeds).
+                        lock_path = status_path.parent / f".{status_path.name}.lock"
+                        check_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o644)
+                        try:
+                            orig_flock(check_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            orig_flock(check_fd, fcntl.LOCK_UN)
+                        finally:
+                            os.close(check_fd)
 
 
 class _RealGitGH:

@@ -215,9 +215,6 @@ def write_train_status(
         return False
 
 
-_STATUS_LOCK_LOCAL = threading.local()
-
-
 def _atomic_write_json_unlocked(path: Path, payload: Dict[str, Any]) -> None:
     tmp = None
     try:
@@ -241,22 +238,18 @@ def _atomic_write_json_unlocked(path: Path, payload: Dict[str, Any]) -> None:
 @contextlib.contextmanager
 def _status_io_lock(status_path: Path):
     """Serialize status.json replace and stale-PID reconciliation via a companion flock."""
-    depth = getattr(_STATUS_LOCK_LOCAL, "depth", 0)
-    if depth > 0:
-        yield
-        return
     lock_path = status_path.parent / f".{status_path.name}.lock"
-    lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o644)
+    lock_fd = -1
     try:
+        lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o644)
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
-        _STATUS_LOCK_LOCAL.depth = 1
         yield
     finally:
-        _STATUS_LOCK_LOCAL.depth = 0
-        try:
-            fcntl.flock(lock_fd, fcntl.LOCK_UN)
-        finally:
-            os.close(lock_fd)
+        if lock_fd >= 0:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(lock_fd)
 
 
 def read_train_status(
@@ -329,7 +322,6 @@ class _TrainStatusScope:
         self.final: Dict[str, Any] = {}
         self._prev_handlers: Dict[int, Any] = {}
         self._signal_handling = False
-        self._signal_persisted = False
 
     def _restore_signal_handlers(self) -> None:
         for sig, prev in list(self._prev_handlers.items()):
@@ -351,18 +343,9 @@ class _TrainStatusScope:
         verb = "interrupted" if state == "interrupted" else "terminated"
         err_msg = f"{verb} by signal {sig_name} ({signum})"
         if not self.dry_run and self.running:
-            try:
-                self._signal_persisted = bool(write_train_status(
-                    self.path,
-                    state=state,
-                    phase=state,
-                    today_branch=self.today,
-                    next_branch=self.next,
-                    error=err_msg,
-                    started_at=self.started,
-                ))
-            except Exception:
-                self._signal_persisted = False
+            # Defer disk I/O and flock acquisition to __exit__ so any in-flight
+            # _status_io_lock on the interrupted main thread unwinds and releases
+            # its flock cleanly before terminal state persistence (no self-deadlock).
             self.final = {"state": state, "phase": state, "error": err_msg}
             self.finished = True
         self._restore_signal_handlers()
@@ -432,7 +415,7 @@ class _TrainStatusScope:
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
         try:
-            if self.dry_run or not self.running or self._signal_persisted:
+            if self.dry_run or not self.running:
                 return False
 
             if exc is not None:
