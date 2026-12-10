@@ -13,8 +13,17 @@ _CI_DIR = str(Path(__file__).resolve().parent)
 if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
-sys.modules.setdefault("release_train_phase2", sys.modules[__name__])
-sys.modules.setdefault("scripts.ci.release_train_phase2", sys.modules[__name__])
+_mod = sys.modules.setdefault("release_train_phase2", sys.modules[__name__])
+try:
+    import scripts.ci as _scripts_ci_pkg
+except ModuleNotFoundError as _exc:
+    if _exc.name not in ("scripts", "scripts.ci"):
+        raise
+else:
+    if sys.modules.get("scripts.ci.release_train_phase2") in (None, sys.modules[__name__]):
+        sys.modules["scripts.ci.release_train_phase2"] = _mod
+    if not hasattr(_scripts_ci_pkg, "release_train_phase2"):
+        _scripts_ci_pkg.release_train_phase2 = sys.modules["scripts.ci.release_train_phase2"]
 
 from release_train_integration import _parse_release_branch_date
 from release_train_selection import CST, daily_release_branches, may_unlock_release_date
@@ -37,6 +46,55 @@ class BranchSelection:
     today_branch_exists: bool
     selection_status: str  # "today_branch" | "explicit_date" | "carryover_selected" | "branch_missing"
     carryover_from: Optional[str] = None
+
+
+def _collect_pending_carryover_branches(
+    gh: Any,
+    natural_today_date: date,
+) -> List[Tuple[date, str, int]]:
+    pending: List[Tuple[date, str, int]] = []
+    for offset in range(CARRYOVER_LOOKBACK_DAYS, 0, -1):
+        b_date = natural_today_date - timedelta(days=offset)
+        b_name = f"release/{b_date.isoformat()}"
+        if not gh.branch_exists(b_name):
+            continue
+        cmp = gh.compare_branches("main", b_name)
+        ahead_by = cmp.get("ahead_by") if isinstance(cmp, dict) else None
+        if isinstance(ahead_by, bool) or not isinstance(ahead_by, int) or ahead_by < 0:
+            raise RuntimeError(
+                f"Fail-Closed: compare_branches('main', {b_name!r}) returned invalid ahead_by={ahead_by!r}"
+            )
+        if ahead_by > 0:
+            pending.append((b_date, b_name, ahead_by))
+    return pending
+
+
+def _is_branch_subsumed_by_newer(
+    gh: Any,
+    older_name: str,
+    newer_candidates: Sequence[Tuple[date, str, int]],
+) -> bool:
+    for _nd, newer_name, _na in newer_candidates:
+        sub_cmp = gh.compare_branches(newer_name, older_name)
+        sub_ahead = sub_cmp.get("ahead_by") if isinstance(sub_cmp, dict) else None
+        if not isinstance(sub_ahead, bool) and sub_ahead == 0:
+            return True
+    return False
+
+
+def _filter_subsumed_pending_branches(
+    gh: Any,
+    pending: List[Tuple[date, str, int]],
+) -> List[Tuple[date, str, int]]:
+    if len(pending) < 2:
+        return pending
+    # Filter out older branches already 100% subsumed (ancestor) by a newer pending branch
+    # (e.g., locked release/2026-12-09 zero-diff bridged into release/2026-12-10).
+    active_pending: List[Tuple[date, str, int]] = []
+    for idx, item in enumerate(pending):
+        if not _is_branch_subsumed_by_newer(gh, item[1], pending[idx + 1 :]):
+            active_pending.append(item)
+    return active_pending
 
 
 def resolve_target_release_branch(
@@ -66,34 +124,9 @@ def resolve_target_release_branch(
             target_date=current_cst_date, today_branch=natural_today, next_branch=natural_next,
             today_branch_exists=True, selection_status="today_branch",
         )
-    pending: List[Tuple[date, str, int]] = []
-    for offset in range(CARRYOVER_LOOKBACK_DAYS, 0, -1):
-        b_date = natural_today_date - timedelta(days=offset)
-        b_name = f"release/{b_date.isoformat()}"
-        if not gh.branch_exists(b_name):
-            continue
-        cmp = gh.compare_branches("main", b_name)
-        ahead_by = cmp.get("ahead_by") if isinstance(cmp, dict) else None
-        if isinstance(ahead_by, bool) or not isinstance(ahead_by, int) or ahead_by < 0:
-            raise RuntimeError(f"Fail-Closed: compare_branches('main', {b_name!r}) returned invalid ahead_by={ahead_by!r}")
-        if ahead_by > 0:
-            pending.append((b_date, b_name, ahead_by))
-    if len(pending) >= 2:
-        # Filter out older branches already 100% subsumed (ancestor) by a newer pending branch
-        # (e.g., locked release/2026-12-09 zero-diff bridged into release/2026-12-10).
-        active_pending: List[Tuple[date, str, int]] = []
-        for idx, item in enumerate(pending):
-            _d, older_name, _ahead = item
-            subsumed = False
-            for _nd, newer_name, _na in pending[idx + 1 :]:
-                sub_cmp = gh.compare_branches(newer_name, older_name)
-                sub_ahead = sub_cmp.get("ahead_by") if isinstance(sub_cmp, dict) else None
-                if not isinstance(sub_ahead, bool) and sub_ahead == 0:
-                    subsumed = True
-                    break
-            if not subsumed:
-                active_pending.append(item)
-        pending = active_pending
+    pending = _filter_subsumed_pending_branches(
+        gh, _collect_pending_carryover_branches(gh, natural_today_date)
+    )
     if len(pending) >= 2:
         listing = ", ".join(f"{name} (ahead_by={ahead})" for _d, name, ahead in pending)
         raise RuntimeError(
@@ -139,6 +172,49 @@ def _should_unlock_today_branch(today_branch: str, now: Optional[datetime] = Non
     return may_unlock_release_date(branch_date, now=now)
 
 
+def _detect_today_snapshot_drift(
+    cwd: str,
+    today_branch: str,
+    live_today: str,
+    clean_target: str,
+    *,
+    expected_today_sha: Optional[str],
+    require_exact_today_sha: bool,
+    partial_batch: bool,
+) -> Optional[str]:
+    if expected_today_sha is not None:
+        if live_today != expected_today_sha:
+            return (
+                f"Phase 2 deferred (re-snapshot required): {today_branch} HEAD moved during Phase 1 "
+                f"({expected_today_sha[:12]} -> {live_today[:12]}); refusing to promote stale target {clean_target[:12]}"
+            )
+        return None
+    if require_exact_today_sha:
+        if live_today != clean_target:
+            return (
+                f"Phase 2 deferred (re-snapshot required): {today_branch} HEAD ({live_today[:12]}) "
+                f"!= reviewed target_sha ({clean_target[:12]}); refusing to promote stale snapshot"
+            )
+        return None
+    if partial_batch or live_today == clean_target:
+        return None
+    adv = subprocess.run(
+        ["git", "merge-base", "--is-ancestor", clean_target, live_today],
+        cwd=cwd, capture_output=True, text=True, timeout=120,
+    )
+    if adv.returncode == 0:
+        return (
+            f"Phase 2 deferred (re-snapshot required): {today_branch} HEAD ({live_today[:12]}) "
+            f"advanced past reviewed target_sha ({clean_target[:12]}); refusing to promote stale snapshot"
+        )
+    if adv.returncode != 1:
+        raise RuntimeError(
+            f"Phase 2 aborted: cannot verify {today_branch} snapshot ancestry "
+            f"(returncode={adv.returncode}; stderr={adv.stderr.strip()})"
+        )
+    return None
+
+
 def _verify_today_snapshot_before_main_push(
     gh: Any,
     cwd: str,
@@ -156,40 +232,167 @@ def _verify_today_snapshot_before_main_push(
     """Verify locked today_branch HEAD matches reviewed snapshot before pushing main (Fail-Closed)."""
     gh._git_remote(["fetch", "origin", today_branch], cwd=cwd)
     live_today = gh._run(["git", "rev-parse", "FETCH_HEAD"], cwd=cwd).strip().lower()
-    clean_target = target_sha.strip().lower()
-    drift_reason: Optional[str] = None
-    if expected_today_sha is not None:
-        if live_today != expected_today_sha:
-            drift_reason = (
-                f"Phase 2 deferred (re-snapshot required): {today_branch} HEAD moved during Phase 1 "
-                f"({expected_today_sha[:12]} -> {live_today[:12]}); refusing to promote stale target {clean_target[:12]}"
-            )
-    elif require_exact_today_sha:
-        if live_today != clean_target:
-            drift_reason = (
-                f"Phase 2 deferred (re-snapshot required): {today_branch} HEAD ({live_today[:12]}) "
-                f"!= reviewed target_sha ({clean_target[:12]}); refusing to promote stale snapshot"
-            )
-    elif not partial_batch and live_today != clean_target:
-        adv = subprocess.run(
-            ["git", "merge-base", "--is-ancestor", clean_target, live_today],
-            cwd=cwd, capture_output=True, text=True, timeout=120,
-        )
-        if adv.returncode == 0:
-            drift_reason = (
-                f"Phase 2 deferred (re-snapshot required): {today_branch} HEAD ({live_today[:12]}) "
-                f"advanced past reviewed target_sha ({clean_target[:12]}); refusing to promote stale snapshot"
-            )
-        elif adv.returncode != 1:
-            raise RuntimeError(
-                f"Phase 2 aborted: cannot verify {today_branch} snapshot ancestry "
-                f"(returncode={adv.returncode}; stderr={adv.stderr.strip()})"
-            )
+    drift_reason = _detect_today_snapshot_drift(
+        cwd,
+        today_branch,
+        live_today,
+        target_sha.strip().lower(),
+        expected_today_sha=expected_today_sha,
+        require_exact_today_sha=require_exact_today_sha,
+        partial_batch=partial_batch,
+    )
     if drift_reason is not None:
         clear_tx_checkpoint(lock_path)
         if _should_unlock_today_branch(today_branch, now=now):
             gh.reconcile_integration_release_protection(today_branch, required_checks, locked=False)
         raise TodayBranchSnapshotDriftError(drift_reason)
+
+
+def _promote_main_branch(
+    gh: Any,
+    cwd: str,
+    *,
+    target_sha: str,
+    main_before: str,
+    today_branch: str,
+    expected_today_sha: Optional[str],
+    require_exact_today_sha: bool,
+    partial_batch: bool,
+    required_checks: Sequence[str],
+    lock_path: Path,
+    clear_tx_checkpoint: Callable[[Path], Any],
+    now: Optional[datetime],
+) -> bool:
+    """Push target_sha to main if needed; return True if today_branch was locked during precheck."""
+    gh._git_remote(["fetch", "origin", "main"], cwd=cwd)
+    live_main = gh._run(["git", "rev-parse", "FETCH_HEAD"], cwd=cwd).strip()
+    if live_main == target_sha:
+        return False
+    ancestor = subprocess.run(
+        ["git", "merge-base", "--is-ancestor", target_sha, live_main],
+        cwd=cwd, capture_output=True, text=True, timeout=120,
+    )
+    if ancestor.returncode == 0:
+        return False  # main already contains target_sha; preserve any later commits.
+    if ancestor.returncode != 1:
+        raise RuntimeError(
+            "Phase 2 aborted: cannot verify target ancestry in origin/main "
+            f"(returncode={ancestor.returncode}; stderr={ancestor.stderr.strip()})"
+        )
+    if live_main != main_before:
+        raise RuntimeError(
+            f"Phase 2 aborted: main diverged ({live_main[:12]} does not "
+            f"contain target {target_sha[:12]} and is not main_before "
+            f"{main_before[:12]})"
+        )
+    # Acquire today_branch physical lock strictly for the Phase 2 critical section
+    # and verify remote today_branch HEAD before mutating main.
+    gh.ensure_branch(today_branch, main_before)
+    gh.reconcile_integration_release_protection(today_branch, required_checks, locked=True)
+    _verify_today_snapshot_before_main_push(
+        gh, cwd, today_branch, target_sha,
+        expected_today_sha=expected_today_sha,
+        require_exact_today_sha=require_exact_today_sha,
+        partial_batch=partial_batch,
+        required_checks=required_checks,
+        lock_path=lock_path,
+        clear_tx_checkpoint=clear_tx_checkpoint,
+        now=now,
+    )
+    with gh.brief_unlock("main", allow_force_push=False):
+        gh._git_remote(["push", "origin", f"{target_sha}:refs/heads/main"], cwd=cwd)
+    return True
+
+
+def _sync_diverged_today_branch(
+    gh: Any,
+    cwd: str,
+    *,
+    today_branch: str,
+    target_sha: str,
+    live_today_sha: str,
+    partial_batch: bool,
+) -> None:
+    reverse_ancestor = subprocess.run(
+        ["git", "merge-base", "--is-ancestor", target_sha, live_today_sha],
+        cwd=cwd, capture_output=True, text=True, timeout=120,
+    )
+    if reverse_ancestor.returncode == 0:
+        return  # today_branch already contains target_sha; never move it backwards.
+    if reverse_ancestor.returncode != 1:
+        raise RuntimeError(
+            f"Phase 2 aborted: cannot verify reverse {today_branch} ancestry "
+            f"(returncode={reverse_ancestor.returncode}; stderr={reverse_ancestor.stderr.strip()})"
+        )
+    if partial_batch:
+        return  # Prefix sub-batch: preserve remaining unpromoted commits on today_branch.
+    with gh.brief_unlock(today_branch, allow_force_push=True):
+        gh._git_remote([
+            "push", f"--force-with-lease=refs/heads/{today_branch}:{live_today_sha}",
+            "origin", f"{target_sha}:refs/heads/{today_branch}",
+        ], cwd=cwd)
+
+
+def _sync_today_branch(
+    gh: Any,
+    cwd: str,
+    *,
+    today_branch: str,
+    target_sha: str,
+    partial_batch: bool,
+) -> None:
+    gh._git_remote(["fetch", "origin", today_branch], cwd=cwd)
+    live_today_sha = gh._run(["git", "rev-parse", "FETCH_HEAD"], cwd=cwd).strip()
+    if live_today_sha == target_sha:
+        return
+    ancestor = subprocess.run(
+        ["git", "merge-base", "--is-ancestor", live_today_sha, target_sha],
+        cwd=cwd, capture_output=True, text=True, timeout=120,
+    )
+    if ancestor.returncode == 0:
+        with gh.brief_unlock(today_branch, allow_force_push=False):
+            gh._git_remote(
+                ["push", "origin", f"{target_sha}:refs/heads/{today_branch}"], cwd=cwd,
+            )
+        return
+    if ancestor.returncode == 1:
+        _sync_diverged_today_branch(
+            gh,
+            cwd,
+            today_branch=today_branch,
+            target_sha=target_sha,
+            live_today_sha=live_today_sha,
+            partial_batch=partial_batch,
+        )
+        return
+    raise RuntimeError(
+        f"Phase 2 aborted: cannot verify {today_branch} ancestry "
+        f"(returncode={ancestor.returncode}; stderr={ancestor.stderr.strip()})"
+    )
+
+
+def _finalize_today_branch_protection(
+    gh: Any,
+    today_branch: str,
+    required_checks: Sequence[str],
+    *,
+    now: Optional[datetime],
+    completed: set[str],
+    finish: Callable[[str], None],
+    tx: Dict[str, Any],
+) -> None:
+    # Keep today_branch writable only while CST date has not passed branch_date;
+    # cross-midnight or historical --release-date catch-up must keep it locked.
+    should_unlock_today = _should_unlock_today_branch(today_branch, now=now)
+    tx["today_unlocked"] = should_unlock_today
+    if should_unlock_today:
+        gh.reconcile_integration_release_protection(today_branch, required_checks, locked=False)
+        if "today_unlocked" not in completed:
+            finish("today_unlocked")
+        return
+    gh.reconcile_integration_release_protection(today_branch, required_checks, locked=True)
+    if "today_locked" not in completed:
+        finish("today_locked")
 
 
 def run_phase2_promotion(
@@ -223,45 +426,19 @@ def run_phase2_promotion(
         tx["completed_stages"] = sorted(completed)
         write_tx_checkpoint(lock_path, tx)
 
-    gh._git_remote(["fetch", "origin", "main"], cwd=cwd)
-    live_main = gh._run(["git", "rev-parse", "FETCH_HEAD"], cwd=cwd).strip()
-    today_locked_in_precheck = False
-    if live_main != target_sha:
-        ancestor = subprocess.run(
-            ["git", "merge-base", "--is-ancestor", target_sha, live_main],
-            cwd=cwd, capture_output=True, text=True, timeout=120,
-        )
-        if ancestor.returncode == 0:
-            pass  # main already contains target_sha; preserve any later commits.
-        elif ancestor.returncode == 1:
-            if live_main != main_before:
-                raise RuntimeError(
-                    f"Phase 2 aborted: main diverged ({live_main[:12]} does not "
-                    f"contain target {target_sha[:12]} and is not main_before "
-                    f"{main_before[:12]})"
-                )
-            # Acquire today_branch physical lock strictly for the Phase 2 critical section
-            # and verify remote today_branch HEAD before mutating main.
-            gh.ensure_branch(today_branch, main_before)
-            gh.reconcile_integration_release_protection(today_branch, required_checks, locked=True)
-            today_locked_in_precheck = True
-            _verify_today_snapshot_before_main_push(
-                gh, cwd, today_branch, target_sha,
-                expected_today_sha=expected_today_sha,
-                require_exact_today_sha=require_exact_today_sha,
-                partial_batch=partial_batch,
-                required_checks=required_checks,
-                lock_path=lock_path,
-                clear_tx_checkpoint=clear_tx_checkpoint,
-                now=now,
-            )
-            with gh.brief_unlock("main", allow_force_push=False):
-                gh._git_remote(["push", "origin", f"{target_sha}:refs/heads/main"], cwd=cwd)
-        else:
-            raise RuntimeError(
-                "Phase 2 aborted: cannot verify target ancestry in origin/main "
-                f"(returncode={ancestor.returncode}; stderr={ancestor.stderr.strip()})"
-            )
+    today_locked_in_precheck = _promote_main_branch(
+        gh, cwd,
+        target_sha=target_sha,
+        main_before=main_before,
+        today_branch=today_branch,
+        expected_today_sha=expected_today_sha,
+        require_exact_today_sha=require_exact_today_sha,
+        partial_batch=partial_batch,
+        required_checks=required_checks,
+        lock_path=lock_path,
+        clear_tx_checkpoint=clear_tx_checkpoint,
+        now=now,
+    )
     if "main_pushed" not in completed:
         finish("main_pushed")
 
@@ -269,45 +446,12 @@ def run_phase2_promotion(
         gh.ensure_branch(today_branch, main_before)
         gh.reconcile_integration_release_protection(today_branch, required_checks, locked=True)
     if "today_synced" not in completed:
-        gh._git_remote(["fetch", "origin", today_branch], cwd=cwd)
-        live_today_sha = gh._run(["git", "rev-parse", "FETCH_HEAD"], cwd=cwd).strip()
-        if live_today_sha != target_sha:
-            ancestor = subprocess.run(
-                ["git", "merge-base", "--is-ancestor", live_today_sha, target_sha],
-                cwd=cwd, capture_output=True, text=True, timeout=120,
-            )
-            if ancestor.returncode == 0:
-                with gh.brief_unlock(today_branch, allow_force_push=False):
-                    gh._git_remote(
-                        ["push", "origin", f"{target_sha}:refs/heads/{today_branch}"], cwd=cwd,
-                    )
-            elif ancestor.returncode == 1:
-                reverse_ancestor = subprocess.run(
-                    ["git", "merge-base", "--is-ancestor", target_sha, live_today_sha],
-                    cwd=cwd, capture_output=True, text=True, timeout=120,
-                )
-                if reverse_ancestor.returncode == 0:
-                    pass  # today_branch already contains target_sha; never move it backwards.
-                elif reverse_ancestor.returncode == 1:
-                    if partial_batch:
-                        pass  # Prefix sub-batch: preserve remaining unpromoted commits on today_branch.
-                    else:
-                        with gh.brief_unlock(today_branch, allow_force_push=True):
-                            gh._git_remote([
-                                "push", f"--force-with-lease=refs/heads/{today_branch}:{live_today_sha}",
-                                "origin", f"{target_sha}:refs/heads/{today_branch}",
-                            ], cwd=cwd)
-                else:
-                    raise RuntimeError(
-                        f"Phase 2 aborted: cannot verify reverse {today_branch} ancestry "
-                        f"(returncode={reverse_ancestor.returncode}; stderr={reverse_ancestor.stderr.strip()})"
-                    )
-            else:
-                raise RuntimeError(
-                    f"Phase 2 aborted: cannot verify {today_branch} ancestry "
-                    f"(returncode={ancestor.returncode}; stderr={ancestor.stderr.strip()})"
-                )
-    if "today_synced" not in completed:
+        _sync_today_branch(
+            gh, cwd,
+            today_branch=today_branch,
+            target_sha=target_sha,
+            partial_batch=partial_batch,
+        )
         finish("today_synced")
 
     if "release_created" not in completed or not tx.get("release_tag"):
@@ -317,18 +461,9 @@ def run_phase2_promotion(
         )
         finish("release_created")
 
-    # Keep today_branch writable only while CST date has not passed branch_date;
-    # cross-midnight or historical --release-date catch-up must keep it locked.
-    should_unlock_today = _should_unlock_today_branch(today_branch, now=now)
-    tx["today_unlocked"] = should_unlock_today
-    if should_unlock_today:
-        gh.reconcile_integration_release_protection(today_branch, required_checks, locked=False)
-        if "today_unlocked" not in completed:
-            finish("today_unlocked")
-    else:
-        gh.reconcile_integration_release_protection(today_branch, required_checks, locked=True)
-        if "today_locked" not in completed:
-            finish("today_locked")
-
+    _finalize_today_branch_protection(
+        gh, today_branch, required_checks,
+        now=now, completed=completed, finish=finish, tx=tx,
+    )
     clear_tx_checkpoint(lock_path)
     return str(tx["release_tag"])

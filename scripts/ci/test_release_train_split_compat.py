@@ -20,6 +20,61 @@ SPLIT_FILES = (
     "release_train_locking.py",
     "release_train_owner_gate.py",
 )
+STAGE3_FILES = (
+    "release_train_status.py",
+    "release_train_boarding.py",
+    "release_approval_roster.py",
+    "release_train_phase2.py",
+)
+
+
+def _function_cyclomatic_complexity(fn_node: ast.AST) -> int:
+    cc = 1
+    for node in ast.walk(fn_node):
+        if isinstance(
+            node,
+            (
+                ast.If,
+                ast.For,
+                ast.AsyncFor,
+                ast.While,
+                ast.ExceptHandler,
+                ast.IfExp,
+                ast.With,
+                ast.AsyncWith,
+                ast.Assert,
+            ),
+        ):
+            cc += 1
+        elif isinstance(node, ast.BoolOp):
+            cc += len(node.values) - 1
+        elif isinstance(node, ast.comprehension):
+            cc += 1 + len(node.ifs)
+    return cc
+
+
+def _function_max_nesting_depth(fn_node: ast.AST) -> int:
+    control_types = (
+        ast.If,
+        ast.For,
+        ast.AsyncFor,
+        ast.While,
+        ast.With,
+        ast.AsyncWith,
+        ast.Try,
+        ast.ExceptHandler,
+    )
+
+    def _walk(node: ast.AST, depth: int) -> int:
+        best = depth
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            next_depth = depth + 1 if isinstance(child, control_types) else depth
+            best = max(best, _walk(child, next_depth))
+        return best
+
+    return _walk(fn_node, 0)
 
 
 class ReleaseTrainSplitCompatTest(unittest.TestCase):
@@ -430,6 +485,103 @@ class ReleaseTrainSplitCompatTest(unittest.TestCase):
             self.assertEqual(out["mode"], "recovered_phase2")
             self.assertIs(seen_cbs["write"], w_sentinel)
             self.assertIs(seen_cbs["clear"], c_sentinel)
+
+    def test_stage3_modules_ast_complexity_depth_and_line_gate(self) -> None:
+        for name in STAGE3_FILES:
+            src = (CI_DIR / name).read_text(encoding="utf-8")
+            line_count = len(src.splitlines())
+            self.assertLess(line_count, 600, f"{name} has {line_count} lines (must be < 600)")
+            tree = ast.parse(src, filename=name)
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    cc = _function_cyclomatic_complexity(node)
+                    depth = _function_max_nesting_depth(node)
+                    self.assertLessEqual(
+                        cc,
+                        20,
+                        f"{name}:{node.lineno} {node.name} has CC={cc} (must be <= 20)",
+                    )
+                    self.assertLessEqual(
+                        depth,
+                        3,
+                        f"{name}:{node.lineno} {node.name} has depth={depth} (must be <= 3)",
+                    )
+
+    def test_split_and_stage3_modules_form_strict_acyclic_dag(self) -> None:
+        all_files = SPLIT_FILES + STAGE3_FILES
+        mod_names = {Path(name).stem for name in all_files}
+        edges = {m: set() for m in mod_names}
+
+        def _iter_top_level(node: ast.AST):
+            for child in ast.iter_child_nodes(node):
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    continue
+                yield child
+                yield from _iter_top_level(child)
+
+        for name in all_files:
+            m = Path(name).stem
+            tree = ast.parse((CI_DIR / name).read_text(encoding="utf-8"))
+            for node in _iter_top_level(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        base = alias.name.split(".")[-1]
+                        if base in mod_names and base != m:
+                            edges[m].add(base)
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    base = node.module.split(".")[-1]
+                    if base in mod_names and base != m:
+                        edges[m].add(base)
+
+        visiting: set[str] = set()
+        visited: set[str] = set()
+
+        def dfs(u: str) -> None:
+            visiting.add(u)
+            for v in edges[u]:
+                self.assertNotIn(v, visiting, f"Cycle detected: {u} -> {v}")
+                if v not in visited:
+                    dfs(v)
+            visiting.remove(u)
+            visited.add(u)
+
+        for mod in mod_names:
+            if mod not in visited:
+                dfs(mod)
+
+    def test_stage3_modules_singleton_guard_both_import_orders(self) -> None:
+        repo_root = str(CI_DIR.parent.parent)
+        for mod in (
+            "release_train_boarding",
+            "release_train_status",
+            "release_approval_roster",
+            "release_train_phase2",
+        ):
+            out_pkg = subprocess.check_output(
+                [
+                    sys.executable,
+                    "-c",
+                    f"import sys; sys.path.insert(0, 'scripts/ci'); "
+                    f"import scripts.ci.{mod} as a; import {mod} as b; "
+                    f"assert a is b; print('OK')",
+                ],
+                cwd=repo_root,
+                text=True,
+            ).strip()
+            self.assertEqual(out_pkg, "OK", f"pkg-first singleton failed for {mod}")
+
+            out_flat = subprocess.check_output(
+                [
+                    sys.executable,
+                    "-c",
+                    f"import sys; sys.path.insert(0, 'scripts/ci'); "
+                    f"import {mod} as b; import scripts.ci.{mod} as a; "
+                    f"assert a is b; print('OK')",
+                ],
+                cwd=repo_root,
+                text=True,
+            ).strip()
+            self.assertEqual(out_flat, "OK", f"flat-first singleton failed for {mod}")
 
 
 if __name__ == "__main__":
