@@ -13,8 +13,16 @@ _CI_DIR = str(Path(__file__).resolve().parent)
 if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
+sys.modules.setdefault("release_train_phase2", sys.modules[__name__])
+sys.modules.setdefault("scripts.ci.release_train_phase2", sys.modules[__name__])
+
 from release_train_integration import _parse_release_branch_date
 from release_train_selection import CST, daily_release_branches, may_unlock_release_date
+
+
+class TodayBranchSnapshotDriftError(RuntimeError):
+    """Raised Fail-Closed when remote today_branch HEAD moved during Phase 1 review."""
+
 
 CARRYOVER_LOOKBACK_DAYS = 14
 
@@ -131,6 +139,59 @@ def _should_unlock_today_branch(today_branch: str, now: Optional[datetime] = Non
     return may_unlock_release_date(branch_date, now=now)
 
 
+def _verify_today_snapshot_before_main_push(
+    gh: Any,
+    cwd: str,
+    today_branch: str,
+    target_sha: str,
+    *,
+    expected_today_sha: Optional[str],
+    require_exact_today_sha: bool,
+    partial_batch: bool,
+    required_checks: Sequence[str],
+    lock_path: Path,
+    clear_tx_checkpoint: Callable[[Path], Any],
+    now: Optional[datetime],
+) -> None:
+    """Verify locked today_branch HEAD matches reviewed snapshot before pushing main (Fail-Closed)."""
+    gh._git_remote(["fetch", "origin", today_branch], cwd=cwd)
+    live_today = gh._run(["git", "rev-parse", "FETCH_HEAD"], cwd=cwd).strip().lower()
+    clean_target = target_sha.strip().lower()
+    drift_reason: Optional[str] = None
+    if expected_today_sha is not None:
+        if live_today != expected_today_sha:
+            drift_reason = (
+                f"Phase 2 deferred (re-snapshot required): {today_branch} HEAD moved during Phase 1 "
+                f"({expected_today_sha[:12]} -> {live_today[:12]}); refusing to promote stale target {clean_target[:12]}"
+            )
+    elif require_exact_today_sha:
+        if live_today != clean_target:
+            drift_reason = (
+                f"Phase 2 deferred (re-snapshot required): {today_branch} HEAD ({live_today[:12]}) "
+                f"!= reviewed target_sha ({clean_target[:12]}); refusing to promote stale snapshot"
+            )
+    elif not partial_batch and live_today != clean_target:
+        adv = subprocess.run(
+            ["git", "merge-base", "--is-ancestor", clean_target, live_today],
+            cwd=cwd, capture_output=True, text=True, timeout=120,
+        )
+        if adv.returncode == 0:
+            drift_reason = (
+                f"Phase 2 deferred (re-snapshot required): {today_branch} HEAD ({live_today[:12]}) "
+                f"advanced past reviewed target_sha ({clean_target[:12]}); refusing to promote stale snapshot"
+            )
+        elif adv.returncode != 1:
+            raise RuntimeError(
+                f"Phase 2 aborted: cannot verify {today_branch} snapshot ancestry "
+                f"(returncode={adv.returncode}; stderr={adv.stderr.strip()})"
+            )
+    if drift_reason is not None:
+        clear_tx_checkpoint(lock_path)
+        if _should_unlock_today_branch(today_branch, now=now):
+            gh.reconcile_integration_release_protection(today_branch, required_checks, locked=False)
+        raise TodayBranchSnapshotDriftError(drift_reason)
+
+
 def run_phase2_promotion(
     gh: Any,
     cwd: str,
@@ -153,6 +214,9 @@ def run_phase2_promotion(
     today_branch = str(tx["today_branch"])
     assert_not_future_release_branch(today_branch, now=now)
     completed = set(tx.get("completed_stages") or [])
+    partial_batch = bool(tx.get("partial_batch"))
+    expected_today_sha = str(tx.get("expected_today_sha") or "").strip().lower() or None
+    require_exact_today_sha = bool(tx.get("require_exact_today_sha"))
 
     def finish(stage: str) -> None:
         completed.add(stage)
@@ -161,6 +225,7 @@ def run_phase2_promotion(
 
     gh._git_remote(["fetch", "origin", "main"], cwd=cwd)
     live_main = gh._run(["git", "rev-parse", "FETCH_HEAD"], cwd=cwd).strip()
+    today_locked_in_precheck = False
     if live_main != target_sha:
         ancestor = subprocess.run(
             ["git", "merge-base", "--is-ancestor", target_sha, live_main],
@@ -175,6 +240,21 @@ def run_phase2_promotion(
                     f"contain target {target_sha[:12]} and is not main_before "
                     f"{main_before[:12]})"
                 )
+            # Acquire today_branch physical lock strictly for the Phase 2 critical section
+            # and verify remote today_branch HEAD before mutating main.
+            gh.ensure_branch(today_branch, main_before)
+            gh.reconcile_integration_release_protection(today_branch, required_checks, locked=True)
+            today_locked_in_precheck = True
+            _verify_today_snapshot_before_main_push(
+                gh, cwd, today_branch, target_sha,
+                expected_today_sha=expected_today_sha,
+                require_exact_today_sha=require_exact_today_sha,
+                partial_batch=partial_batch,
+                required_checks=required_checks,
+                lock_path=lock_path,
+                clear_tx_checkpoint=clear_tx_checkpoint,
+                now=now,
+            )
             with gh.brief_unlock("main", allow_force_push=False):
                 gh._git_remote(["push", "origin", f"{target_sha}:refs/heads/main"], cwd=cwd)
         else:
@@ -185,8 +265,9 @@ def run_phase2_promotion(
     if "main_pushed" not in completed:
         finish("main_pushed")
 
-    gh.ensure_branch(today_branch, main_before)
-    gh.reconcile_integration_release_protection(today_branch, required_checks, locked=True)
+    if not today_locked_in_precheck:
+        gh.ensure_branch(today_branch, main_before)
+        gh.reconcile_integration_release_protection(today_branch, required_checks, locked=True)
     if "today_synced" not in completed:
         gh._git_remote(["fetch", "origin", today_branch], cwd=cwd)
         live_today_sha = gh._run(["git", "rev-parse", "FETCH_HEAD"], cwd=cwd).strip()
@@ -208,7 +289,7 @@ def run_phase2_promotion(
                 if reverse_ancestor.returncode == 0:
                     pass  # today_branch already contains target_sha; never move it backwards.
                 elif reverse_ancestor.returncode == 1:
-                    if bool(tx.get("partial_batch")):
+                    if partial_batch:
                         pass  # Prefix sub-batch: preserve remaining unpromoted commits on today_branch.
                     else:
                         with gh.brief_unlock(today_branch, allow_force_push=True):

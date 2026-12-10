@@ -506,7 +506,7 @@ class ReleaseTrainLockLifecycleTests(unittest.TestCase):
                 )
 
             self.assertFalse(result["promoted"])
-            self.assertIn((today, True), protection_calls)
+            self.assertNotIn((today, True), protection_calls)
             self.assertIn((today, False), protection_calls)
             self.assertNotIn((nxt, False), protection_calls)
             ensure_branch_mock.assert_not_called()

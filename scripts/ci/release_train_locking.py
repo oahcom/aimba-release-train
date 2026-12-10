@@ -370,10 +370,28 @@ def _ensure_branch_locks_impl(
                     raise RuntimeError(
                         f"Watchdog alert: release train lock {lp} held for {int(hold_age)}s (> {max_lock_hold_seconds}s)"
                     )
+                active_phase = "phase1_review"
+                has_phase2_cp = False
+                cp_branch: Optional[str] = None
+                cp_error: Optional[str] = None
+                try:
+                    cp_obj = load_tx_checkpoint_fn(lp)
+                    if cp_obj is not None:
+                        has_phase2_cp = True
+                        cp_branch = validate_checkpoint_fn(cp_obj, repo)
+                        active_phase = "phase2_promotion"
+                except Exception as exc:
+                    has_phase2_cp = True
+                    active_phase = "phase2_checkpoint_invalid"
+                    cp_error = str(exc)
                 return {
                     "mode": "ensure_locks",
                     "repo": repo,
                     "status": "skipped_train_active",
+                    "active_phase": active_phase,
+                    "has_phase2_checkpoint": has_phase2_cp,
+                    "checkpoint_branch": cp_branch,
+                    **({"checkpoint_error": cp_error} if cp_error else {}),
                     "lock_hold_seconds": int(hold_age),
                     "locked_branches": [],
                 }
@@ -490,6 +508,9 @@ def _ensure_branch_locks_impl(
             "mode": "ensure_locks",
             "repo": repo,
             "status": "reconciled",
+            "active_phase": "phase2_recovery_pending" if active_checkpoint_branch else "idle",
+            "has_phase2_checkpoint": bool(active_checkpoint_branch),
+            "checkpoint_branch": active_checkpoint_branch,
             "locked_branches": locked,
             "reconciled_main_checks": list(required_checks),
             "branch_sync": sync_results,

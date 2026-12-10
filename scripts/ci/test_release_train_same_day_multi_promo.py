@@ -235,7 +235,7 @@ class SameDayMultiPromotionTests(unittest.TestCase):
                 )
 
             self.assertFalse(result["promoted"])
-            self.assertEqual(protection_calls, [(today, True), (today, False)])
+            self.assertEqual(protection_calls, [(today, False)])
             ensure_mock.assert_not_called()
 
     def test_p0_4_classify_and_preflight_always_target_today_branch_same_day(self) -> None:

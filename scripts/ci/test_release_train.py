@@ -2260,7 +2260,7 @@ class ReleaseTrainTests(unittest.TestCase):
                         require_review_evidence=True,
                         session_db=str(db),
                     )
-            self.assertEqual(protection_calls, [(today, True), (today, False)])
+            self.assertEqual(protection_calls, [(today, False)])
 
             # Case 2: Phase 0 replay CI fails after pushing staging_branch -> BOTH staging deleted AND today_branch unlocked
             protection_calls.clear()
@@ -2296,17 +2296,12 @@ class ReleaseTrainTests(unittest.TestCase):
                         require_review_evidence=True,
                         session_db=str(db),
                     )
-            self.assertEqual(protection_calls, [(today, True), (today, False)])
+            self.assertEqual(protection_calls, [(today, False)])
             remote_heads = git(root, "--git-dir", str(bare), "for-each-ref", "--format=%(refname)", "refs/heads")
             self.assertNotIn("release-staging/2026-12-06", remote_heads)
 
-            # Case 3: Pre-lock callback registered BEFORE remote lock -> partial remote lock error still triggers unlock
+            # Case 3: Phase 1 does NOT lock today_branch; Phase 1 failure still triggers deterministic unlock
             protection_calls.clear()
-            def flaky_lock(branch, _checks, *, locked=False):
-                protection_calls.append((branch, locked))
-                if locked:
-                    raise RuntimeError("timeout after remote lock applied")
-
             with (
                 mock.patch.object(rt, "daily_release_branches", return_value=(today, nxt)),
                 mock.patch.object(rt, "daily_release_tag", return_value="v2026.12.06"),
@@ -2314,9 +2309,10 @@ class ReleaseTrainTests(unittest.TestCase):
                 mock.patch.object(rt, "load_required_checks", return_value=("required-check",)),
                 mock.patch.object(rt.GitHubCLI, "branch_exists", return_value=True),
                 mock.patch.object(rt.GitHubCLI, "tag_exists", return_value=False),
-                mock.patch.object(rt.GitHubCLI, "reconcile_integration_release_protection", side_effect=flaky_lock),
+                mock.patch.object(rt.GitHubCLI, "list_ready_prs", side_effect=RuntimeError("phase1 listing timeout")),
+                mock.patch.object(rt.GitHubCLI, "reconcile_integration_release_protection", side_effect=record_protection),
             ):
-                with self.assertRaisesRegex(RuntimeError, "timeout after remote lock applied"):
+                with self.assertRaisesRegex(RuntimeError, "phase1 listing timeout"):
                     rt.run_release_train(
                         "oahcom/AiMemoryBrainArchitecture",
                         dry_run=False,
@@ -2324,7 +2320,7 @@ class ReleaseTrainTests(unittest.TestCase):
                         require_review_evidence=True,
                         session_db=str(db),
                     )
-            self.assertEqual(protection_calls, [(today, True), (today, False)])
+            self.assertEqual(protection_calls, [(today, False)])
 
             # Case 4: Corrupted Phase 2 checkpoint on disk -> MUST NOT unlock today_branch
             protection_calls.clear()
@@ -2348,7 +2344,7 @@ class ReleaseTrainTests(unittest.TestCase):
                         require_review_evidence=True,
                         session_db=str(db),
                     )
-            self.assertEqual(protection_calls, [(today, True)])
+            self.assertEqual(protection_calls, [])
 
             # Case 5: Already released earlier today (tag_exists=True) -> same-day exception MUST still unlock today_branch
             protection_calls.clear()
@@ -2370,7 +2366,7 @@ class ReleaseTrainTests(unittest.TestCase):
                         require_review_evidence=True,
                         session_db=str(db),
                     )
-            self.assertEqual(protection_calls, [(today, True), (today, False)])
+            self.assertEqual(protection_calls, [(today, False)])
 
     def test_2803_default_lock_file_and_flock_bounded_retry(self) -> None:
         import inspect
