@@ -300,6 +300,133 @@ class ReleaseTrainHolAndGeminiTests(unittest.TestCase):
         self.assertEqual(cands[0].checks["rt-gates"], "success")
 
 
+
+
+class TestStagingReuseCompletedAndCancelGuard(unittest.TestCase):
+    def test_is_ci_queue_timeout_accepts_all_cancelled_and_rejects_code_failure(self) -> None:
+        from scripts.ci.release_train_promotion_split import _is_ci_queue_timeout
+
+        self.assertTrue(_is_ci_queue_timeout([
+            "BMCP conformance suite (hard gate):cancelled",
+            "rust-workspace-test:cancelled",
+        ]))
+        self.assertTrue(_is_ci_queue_timeout([
+            "timeout after 2700s: rust-workspace-test",
+            "rt-gates:cancelled",
+        ]))
+        self.assertFalse(_is_ci_queue_timeout([
+            "rust-workspace-test:failure",
+            "rt-gates:cancelled",
+        ]))
+        self.assertFalse(_is_ci_queue_timeout([]))
+
+    def test_discover_reusable_staging_shas_prioritizes_completed_success_and_skips_cancelled(self) -> None:
+        import json as _json
+        import os
+        import subprocess
+        import types
+        from datetime import datetime, timezone
+        from scripts.ci.release_train_promotion_entry import promote_approved_candidates
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            subprocess.run(["git", "init", "-q", "-b", "main"], cwd=td, check=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=td, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=td, check=True)
+            (root / "base.txt").write_text("base\n", encoding="utf-8")
+            subprocess.run(["git", "add", "base.txt"], cwd=td, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=td, check=True)
+            main_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=td, text=True).strip()
+
+            subprocess.run(["git", "checkout", "-q", "-B", "pr-1", main_sha], cwd=td, check=True)
+            (root / "unverified.txt").write_text("unv\n", encoding="utf-8")
+            subprocess.run(["git", "add", "unverified.txt"], cwd=td, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "chore: unverified blocker"], cwd=td, check=True)
+            (root / "a.txt").write_text("a\n", encoding="utf-8")
+            subprocess.run(["git", "add", "a.txt"], cwd=td, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "feat: pr 1"], cwd=td, check=True)
+            pr_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=td, text=True).strip()
+
+            # Build a patch-equivalent completed-success staging commit (different timestamp -> distinct SHA)
+            subprocess.run(["git", "checkout", "-q", "-B", "tmp-good", main_sha], cwd=td, check=True)
+            env = {**os.environ, "GIT_COMMITTER_DATE": "2026-12-10T12:00:00Z", "GIT_AUTHOR_DATE": "2026-12-10T12:00:00Z"}
+            subprocess.run(["git", "cherry-pick", pr_sha], cwd=td, check=True, env=env)
+            good_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=td, text=True).strip()
+
+            # Build another patch-equivalent cancelled staging commit
+            subprocess.run(["git", "checkout", "-q", "-B", "tmp-bad", main_sha], cwd=td, check=True)
+            env2 = {**os.environ, "GIT_COMMITTER_DATE": "2026-12-10T12:10:00Z", "GIT_AUTHOR_DATE": "2026-12-10T12:10:00Z"}
+            subprocess.run(["git", "cherry-pick", pr_sha], cwd=td, check=True, env=env2)
+            bad_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=td, text=True).strip()
+            subprocess.run(["git", "checkout", "-q", "main"], cwd=td, check=True)
+
+            pushed_refs = []
+
+            class _FakeGH:
+                def _run(self, argv, cwd=None):
+                    return main_sha
+
+                def _run_with_transient_retry(self, argv):
+                    return _json.dumps({
+                        "workflow_runs": [
+                            {"head_sha": good_sha, "head_branch": "release-staging/split-2026-12-10-good111111"},
+                        ]
+                    })
+
+                def _git_remote(self, subargs, cwd=None, timeout=None):
+                    if subargs[:3] == ["fetch", "origin", "main"]:
+                        (root / ".git" / "FETCH_HEAD").write_text(f"{main_sha}\t\tbranch 'main' of origin\n", encoding="utf-8")
+                        return ""
+                    if subargs[0] == "ls-remote" and subargs[-1].endswith("-*"):
+                        return f"{bad_sha}\trefs/heads/release-staging/split-2026-12-10-bad2222222\n"
+                    if subargs[0] == "ls-remote":
+                        return ""
+                    if subargs[0] == "push":
+                        pushed_refs.append(subargs)
+                    return ""
+
+                def get_check_runs(self, sha):
+                    if sha == good_sha:
+                        return [{"name": "rust-workspace-test", "status": "completed", "conclusion": "success", "app": {"id": 15368}}]
+                    if sha == bad_sha:
+                        return [{"name": "rust-workspace-test", "status": "completed", "conclusion": "cancelled", "app": {"id": 15368}}]
+                    return []
+
+            pr = types.SimpleNamespace(number=1, head_sha=pr_sha, comments=[], title="feat: pr 1")
+            res = promote_approved_candidates(
+                _FakeGH(),
+                repo="oahcom/AiMemoryBrainArchitecture",
+                repo_dir=td,
+                lock_path=root / "lock",
+                today_branch="release/2026-12-10",
+                tag_base="v2026.12.10",
+                expected_main_sha=main_sha,
+                accepted_prs=[1],
+                candidate_prs=[pr],
+                required_checks=["rust-workspace-test"],
+                review_verifier=lambda *a, **kw: (True, "ok"),
+                session_verifier=None,
+                batch_size=64,
+                timeout_per_pr=60,
+                now=datetime(2026, 12, 10, 13, 0, tzinfo=timezone.utc),
+                wait_for_checks=lambda *a, **kw: (False, ["should not poll"]),
+                on_promotion_started=lambda: None,
+                write_tx_checkpoint=lambda *a, **kw: None,
+                clear_tx_checkpoint=lambda *a, **kw: None,
+                run_phase2_promotion=lambda *a, **kw: "v2026.12.10-r2",
+                owner_approval_callback=lambda target_sha, prs, *_a, **_kw: (
+                    target_sha,
+                    types.SimpleNamespace(approved=True, rejected_prs=(), status="approved", owners=()),
+                    prs,
+                ),
+                integrated_pr_numbers=[1],
+                integrated_commit_shas={1: pr_sha},
+            )
+            self.assertTrue(res.promoted)
+            self.assertEqual(res.promoted_main, good_sha)
+            self.assertEqual(pushed_refs, [], "should reuse completed CI-green commit with zero push")
+
+
 if __name__ == "__main__":
     unittest.main()
 

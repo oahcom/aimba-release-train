@@ -1,6 +1,7 @@
 """Production entry adapter for the reviewed, decoupled promotion pipeline."""
 from __future__ import annotations
 
+import json
 import sys
 import uuid
 from datetime import datetime
@@ -87,33 +88,70 @@ def promote_approved_candidates(
 
     def _discover_reusable_staging_shas() -> Tuple[str, ...]:
         split_prefix = today_branch.replace("release/", "release-staging/split-", 1)
+        found: List[Tuple[str, str]] = []
+        seen_shas: Set[str] = set()
+
+        def _add_candidate(sha_raw: str, branch_name: str) -> None:
+            sha_cand = str(sha_raw or "").strip().lower()
+            if (
+                len(sha_cand) == 40
+                and all(c in "0123456789abcdef" for c in sha_cand)
+                and branch_name.startswith(f"{split_prefix}-")
+                and branch_name != staging_branch
+                and sha_cand not in seen_shas
+            ):
+                seen_shas.add(sha_cand)
+                found.append((sha_cand, branch_name))
+
+        api_fn = getattr(gh, "_run_with_transient_retry", None)
+        if callable(api_fn):
+            try:
+                raw_runs = api_fn([
+                    "gh", "api",
+                    f"repos/{repo}/actions/runs?event=push&status=success&per_page=30",
+                ])
+                payload = json.loads(raw_runs or "{}")
+                for run in payload.get("workflow_runs") or ():
+                    if isinstance(run, dict):
+                        _add_candidate(str(run.get("head_sha") or ""), str(run.get("head_branch") or ""))
+            except Exception:
+                pass
+
         try:
             raw = gh._git_remote(
                 ["ls-remote", "--heads", "origin", f"refs/heads/{split_prefix}-*"],
                 cwd=repo_dir,
             )
+            for line in (raw or "").splitlines():
+                parts = line.strip().split()
+                if len(parts) == 2 and parts[1].startswith("refs/heads/"):
+                    _add_candidate(parts[0], parts[1][len("refs/heads/"):])
         except Exception:
-            return ()
-        found: List[Tuple[str, str]] = []
-        for line in (raw or "").splitlines():
-            parts = line.strip().split()
-            if len(parts) != 2:
-                continue
-            sha_cand, ref_name = parts[0].lower(), parts[1]
-            if len(sha_cand) == 40 and all(c in "0123456789abcdef" for c in sha_cand) and ref_name.startswith(f"refs/heads/{split_prefix}-"):
-                branch_name = ref_name[len("refs/heads/"):]
-                if branch_name != staging_branch:
-                    found.append((sha_cand, branch_name))
+            pass
+
         if not found:
             return ()
-        selected = found[:5]
-        try:
-            gh._git_remote(["fetch", "--no-tags", "origin", *[s for s, _ in selected]], cwd=repo_dir)
-        except Exception:
-            return ()
-        for sha_cand, branch_name in selected:
+        success_shas: List[str] = []
+        pending_shas: List[str] = []
+        for sha_cand, branch_name in found[:8]:
+            try:
+                gh._git_remote(["fetch", "--no-tags", "origin", sha_cand], cwd=repo_dir)
+            except Exception:
+                continue
+            state = "PENDING"
+            try:
+                runs = gh.get_check_runs(sha_cand)
+                state, _details = evaluate_checks(runs, required=required_checks)
+            except Exception:
+                state = "PENDING"
+            if state == "FAILURE":
+                continue
             reusable_remote_shas[sha_cand] = branch_name
-        return tuple(s for s, _ in selected)
+            if state == "SUCCESS":
+                success_shas.append(sha_cand)
+            else:
+                pending_shas.append(sha_cand)
+        return tuple([*success_shas, *pending_shas])
 
     def sync_staging_ref(target_sha: str) -> None:
         nonlocal staging_push_attempted, last_remote_sha
