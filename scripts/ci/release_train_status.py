@@ -49,12 +49,16 @@ class TrainSignalAbort(SystemExit):
 
 def _is_pid_alive(pid: Any) -> bool:
     """Return True if ``pid`` is a positive int matching a live (or non-ESRCH) OS process."""
-    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0 or pid > _MAX_VALID_PID:
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
         return False
+    if pid > _MAX_VALID_PID:
+        return True
     try:
         os.kill(pid, 0)
         return True
-    except (OverflowError, ProcessLookupError):
+    except OverflowError:
+        return True
+    except ProcessLookupError:
         return False
     except OSError as exc:
         return exc.errno != errno.ESRCH

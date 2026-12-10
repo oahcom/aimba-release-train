@@ -443,7 +443,7 @@ class P12StatusSignalAndStalePidTests(unittest.TestCase):
     def test_oversized_pid_does_not_raise_overflow_or_reconcile(self) -> None:
         for bad_pid in (2**31, 10**30):
             with self.subTest(bad_pid=bad_pid):
-                self.assertFalse(rts._is_pid_alive(bad_pid))
+                self.assertTrue(rts._is_pid_alive(bad_pid))
                 with tempfile.TemporaryDirectory() as td:
                     status_path = Path(td) / "status.json"
                     status_path.write_text(
