@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import re
-import subprocess
 import sys
 import uuid
 from pathlib import Path
@@ -17,8 +16,8 @@ if _CI_DIR not in sys.path:
 
 from release_train_integration import replay_verified_commits
 from release_train_integration_evidence import _patch_id
+from release_train_git_utils import _HEX40_RE, _require_hex40, _run_git
 
-_HEX40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 _PR_TOKEN_RE = re.compile(r"^(?:PR#?|#)?([1-9]\d*)$")
 _BATCH_BLOCK_TOKENS = frozenset({"batch_block", "[batch_block]"})
 DEFAULT_MAX_OWNER_REJECT_ROUNDS = 3
@@ -37,17 +36,6 @@ class ReplayConflictError(RuntimeError):
         super().__init__(message)
         self.rejected_prs: Tuple[int, ...] = tuple(sorted(set(int(n) for n in rejected_prs)))
         self.conflict_chain: Tuple[Dict[str, Any], ...] = tuple(dict(item) for item in conflict_chain)
-
-
-def _require_hex40(value: str, label: str) -> str:
-    clean = (value or "").strip().lower()
-    if not _HEX40_RE.fullmatch(clean):
-        raise RuntimeError(f"Fail-Closed: invalid 40-char SHA for {label}: {value!r}")
-    return clean
-
-
-def _run_git(repo_dir: str, args: Sequence[str], *, timeout: int = 120) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(["git", *args], cwd=repo_dir, text=True, capture_output=True, timeout=timeout)
 
 
 def parse_rejection_scope(

@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import inspect
 import re
-import subprocess
 import sys
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -29,6 +28,7 @@ from release_train_owner_rejection import (
     isolate_and_replay_remaining_prs,
     validate_rejection_decision,
 )
+from release_train_git_utils import _HEX40_RE, _require_hex40, _run_git
 from release_train_integration import replay_verified_commits
 from release_train_forward_fix import (
     chunk_atomic_units,
@@ -40,9 +40,6 @@ from release_train_integration_evidence import _patch_id, verify_rebased_review_
 from release_train_locking import _clear_tx_checkpoint, _load_tx_checkpoint, _write_tx_checkpoint
 from release_train_phase2 import assert_not_future_release_branch, run_phase2_promotion
 from release_train_selection import bisect_batch, format_release_notes
-
-_HEX40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
-
 
 class BaselineDriftError(RuntimeError):
     """Raised Fail-Closed when origin/main moves concurrently during promotion."""
@@ -85,24 +82,6 @@ class PromotionSplitResult:
     ejected: Tuple[IsolatedFailure, ...]
     diagnostics: Tuple[str, ...]
     owner_rejection_metadata: Dict[int, Dict[str, str]] = field(default_factory=dict)
-
-
-def _run_git(repo_dir: str, args: Sequence[str], *, timeout: int = 120) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["git", *args],
-        cwd=repo_dir,
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=timeout,
-    )
-
-
-def _require_hex40(sha: str, label: str) -> str:
-    clean = str(sha or "").strip().lower()
-    if not _HEX40_RE.fullmatch(clean):
-        raise RuntimeError(f"Fail-Closed: invalid {label} SHA {sha!r}")
-    return clean
 
 
 def _is_empty_commit(repo_dir: str, sha: str) -> bool:
@@ -617,24 +596,28 @@ def promote_decoupled_batch(
     promoted_patch_ids = collect_promoted_patch_ids(repo_dir, "FETCH_HEAD", lookback=idempotency_lookback)
     exclude_refs_list: List[str] = []
     today_remote_ref = f"refs/remotes/origin/{today_branch}"
+    fetched_today = False
     if _run_git(repo_dir, ["rev-parse", "--verify", f"{today_remote_ref}^{{commit}}"]).returncode != 0:
-        try:
-            ls_today = gh._git_remote(
-                ["ls-remote", "--heads", "origin", f"refs/heads/{today_branch}"],
+        ls_today = gh._git_remote(
+            ["ls-remote", "--heads", "origin", f"refs/heads/{today_branch}"],
+            cwd=repo_dir,
+        )
+        if ls_today.strip():
+            gh._git_remote(
+                ["fetch", "--no-tags", "origin", f"refs/heads/{today_branch}:{today_remote_ref}"],
                 cwd=repo_dir,
             )
-            if ls_today.strip():
-                gh._git_remote(
-                    ["fetch", "--no-tags", "origin", f"refs/heads/{today_branch}:{today_remote_ref}"],
-                    cwd=repo_dir,
-                )
-        except Exception:
-            pass
+            fetched_today = True
     today_resolved = _run_git(repo_dir, ["rev-parse", "--verify", f"{today_remote_ref}^{{commit}}"])
     today_snapshot_sha: Optional[str] = None
     if today_resolved.returncode == 0 and _HEX40_RE.fullmatch(today_resolved.stdout.strip()):
         today_snapshot_sha = today_resolved.stdout.strip().lower()
         exclude_refs_list.append(today_snapshot_sha)
+    elif fetched_today:
+        raise RuntimeError(
+            f"Fail-Closed: fetched {today_branch} but could not resolve {today_remote_ref} to a valid commit SHA: "
+            f"{today_resolved.stderr.strip() or today_resolved.stdout.strip()!r}"
+        )
     exclude_refs = tuple(exclude_refs_list)
 
     fetch_commit = fetch_candidate_commit or (

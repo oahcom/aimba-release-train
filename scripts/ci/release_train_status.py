@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
 import errno
+import fcntl
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.parse
 from pathlib import Path
@@ -26,7 +30,57 @@ except ImportError:
 
 DEFAULT_STATUS_FILE = "/var/lib/aimba-release-train/status.json"
 MAX_LOCK_HOLD_SECONDS = 5400
-NON_SUCCESS_TRAIN_STATES = frozenset({"blocked", "failed"})
+NON_SUCCESS_TRAIN_STATES = frozenset({"blocked", "failed", "aborted", "interrupted"})
+_MAX_VALID_PID = (1 << 31) - 1
+
+
+class TrainSignalAbort(SystemExit):
+    """Raised when the release train receives SIGTERM/SIGINT so context managers unwind cleanly."""
+
+    def __init__(self, signum: int, *, state: str, message: str) -> None:
+        super().__init__(128 + int(signum))
+        self.signum = int(signum)
+        self.train_state = str(state)
+        self.message = str(message)
+
+    def __str__(self) -> str:
+        return self.message
+
+
+def _is_pid_alive(pid: Any) -> bool:
+    """Return True if ``pid`` is a positive int matching a live (or non-ESRCH) OS process."""
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return False
+    if pid > _MAX_VALID_PID:
+        return True
+    try:
+        os.kill(pid, 0)
+        return True
+    except OverflowError:
+        return True
+    except ProcessLookupError:
+        return False
+    except OSError as exc:
+        return exc.errno != errno.ESRCH
+
+
+def _reconcile_stale_running_payload(data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Return an updated aborted copy when ``data`` is a stale running status with a dead PID."""
+    if str(data.get("state") or "").strip().lower() != "running":
+        return None
+    pid = data.get("pid")
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0 or pid > _MAX_VALID_PID:
+        return None
+    if _is_pid_alive(pid):
+        return None
+    reconciled = dict(data)
+    reconciled["state"] = "aborted"
+    reconciled["phase"] = "stale_pid"
+    reconciled["stale"] = True
+    reconciled["error"] = _safe_error(
+        f"stale running status: pid {pid} is no longer alive"
+    )
+    return reconciled
 
 
 def is_non_success_state(state: Any) -> bool:
@@ -157,12 +211,19 @@ def write_train_status(
         "pid": int(pid if pid is not None else os.getpid()),
     }
 
-    tmp = None
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(
-            prefix=".release-status-", dir=str(path.parent)
-        )
+        with _status_io_lock(path):
+            _atomic_write_json_unlocked(path, payload)
+        return True
+    except Exception:
+        return False
+
+
+def _atomic_write_json_unlocked(path: Path, payload: Dict[str, Any]) -> None:
+    tmp = None
+    try:
+        fd, tmp = tempfile.mkstemp(prefix=".release-status-", dir=str(path.parent))
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
             json.dump(payload, fh, ensure_ascii=False, indent=2)
             fh.write("\n")
@@ -170,22 +231,79 @@ def write_train_status(
             os.fsync(fh.fileno())
         os.chmod(tmp, 0o644)
         os.replace(tmp, path)
-        return True
     except Exception:
         if tmp:
             try:
                 os.unlink(tmp)
             except OSError:
                 pass
-        return False
+        raise
 
 
-def read_train_status(status_path: Any) -> Optional[Dict[str, Any]]:
+@contextlib.contextmanager
+def _status_io_lock(status_path: Path):
+    """Serialize status.json replace and stale-PID reconciliation via a companion flock."""
+    lock_path = status_path.parent / f".{status_path.name}.lock"
+    lock_fd = -1
+    try:
+        lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o644)
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        if lock_fd >= 0:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(lock_fd)
+
+
+def read_train_status(
+    status_path: Any,
+    *,
+    check_pid: bool = True,
+    reconcile_stale: bool = False,
+) -> Optional[Dict[str, Any]]:
     try:
         data = json.loads(Path(status_path).read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else None
+        if not isinstance(data, dict):
+            return None
     except Exception:
         return None
+    if check_pid:
+        reconciled = _reconcile_stale_running_payload(data)
+        if reconciled is not None:
+            if reconcile_stale:
+                path = Path(status_path)
+                try:
+                    with _status_io_lock(path):
+                        live = json.loads(path.read_text(encoding="utf-8"))
+                        if not isinstance(live, dict):
+                            return None
+                        live_rec = _reconcile_stale_running_payload(live)
+                        if live_rec is None:
+                            return live
+                        raw_pid = live.get("pid")
+                        saved_pid = int(raw_pid) if raw_pid is not None and not isinstance(raw_pid, bool) else None
+                        payload = {
+                            "schema_version": 1,
+                            "state": "aborted",
+                            "phase": "stale_pid",
+                            "today_branch": str(live.get("today_branch") or ""),
+                            "next_branch": str(live.get("next_branch") or ""),
+                            "target_sha": str(live.get("target_sha") or ""),
+                            "accepted_prs": _int_list(live.get("accepted_prs") or ()),
+                            "ejected_prs": live.get("ejected_prs") or [],
+                            "error": live_rec["error"],
+                            "started_at": str(live.get("started_at") or ""),
+                            "updated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+                            "pid": int(saved_pid if saved_pid is not None else os.getpid()),
+                        }
+                        _atomic_write_json_unlocked(path, payload)
+                        return live_rec
+                except Exception:
+                    return reconciled
+            return reconciled
+    return data
 
 
 class _TrainStatusScope:
@@ -207,6 +325,42 @@ class _TrainStatusScope:
         self.next = ""
         self.started = ""
         self.final: Dict[str, Any] = {}
+        self._prev_handlers: Dict[int, Any] = {}
+        self._signal_handling = False
+
+    def _restore_signal_handlers(self) -> None:
+        for sig, prev in list(self._prev_handlers.items()):
+            try:
+                signal.signal(sig, prev)
+            except Exception:
+                pass
+        self._prev_handlers.clear()
+
+    def _handle_signal(self, signum: int, _frame: Any) -> None:
+        if self._signal_handling:
+            return
+        self._signal_handling = True
+        state = "interrupted" if signum == signal.SIGINT else "aborted"
+        try:
+            sig_name = signal.Signals(signum).name
+        except ValueError:
+            sig_name = f"SIG{signum}"
+        verb = "interrupted" if state == "interrupted" else "terminated"
+        err_msg = f"{verb} by signal {sig_name} ({signum})"
+        if not self.dry_run and self.running:
+            # Defer disk I/O and flock acquisition to __exit__ so any in-flight
+            # _status_io_lock on the interrupted main thread unwinds and releases
+            # its flock cleanly before terminal state persistence (no self-deadlock).
+            self.final = {"state": state, "phase": state, "error": err_msg}
+            self.finished = True
+        self._restore_signal_handlers()
+        raise TrainSignalAbort(signum, state=state, message=err_msg)
+
+    def reconcile_stale(self) -> Optional[Dict[str, Any]]:
+        """Reconcile a dead-PID running status on disk (call after acquiring the train flock)."""
+        if self.dry_run:
+            return None
+        return read_train_status(self.path, check_pid=True, reconcile_stale=True)
 
     def mark_running(
         self,
@@ -255,35 +409,60 @@ class _TrainStatusScope:
         self.finished = True
 
     def __enter__(self) -> "_TrainStatusScope":
+        if threading.current_thread() is threading.main_thread():
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                try:
+                    self._prev_handlers[sig] = signal.getsignal(sig)
+                    signal.signal(sig, self._handle_signal)
+                except (OSError, ValueError):
+                    pass
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
-        if self.dry_run or not self.running:
-            return False
-
-        if exc is not None:
-            exc_state = str(getattr(exc, "train_state", "") or "").strip() or "failed"
-            final = {
-                "state": exc_state,
-                "phase": exc_state,
-                "error": str(exc),
-            }
-        elif self.finished:
-            final = self.final
-        else:
-            return False
-
+        prev_sigmask = None
+        pending_sig: Optional[TrainSignalAbort] = None
         try:
-            write_train_status(
-                self.path,
-                today_branch=self.today,
-                next_branch=self.next,
-                started_at=self.started,
-                **final,
-            )
-        except Exception:
-            pass
-
+            try:
+                if hasattr(signal, "pthread_sigmask") and threading.current_thread() is threading.main_thread():
+                    prev_sigmask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGINT})
+            except TrainSignalAbort as sig_exc:
+                pending_sig = sig_exc
+                if hasattr(signal, "pthread_sigmask") and threading.current_thread() is threading.main_thread():
+                    try:
+                        prev_sigmask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGINT})
+                    except (OSError, ValueError):
+                        prev_sigmask = None
+            except (OSError, ValueError):
+                prev_sigmask = None
+            if self.dry_run or not self.running:
+                if pending_sig is not None:
+                    raise pending_sig
+                return False
+            active_exc = pending_sig if pending_sig is not None else exc
+            if active_exc is not None:
+                exc_state = str(getattr(active_exc, "train_state", "") or "").strip() or (
+                    "interrupted" if isinstance(active_exc, KeyboardInterrupt) else "failed"
+                )
+                final = {"state": exc_state, "phase": exc_state, "error": str(active_exc)}
+            elif self.finished:
+                final = self.final
+            else:
+                return False
+            try:
+                write_train_status(
+                    self.path, today_branch=self.today, next_branch=self.next, started_at=self.started, **final
+                )
+            except Exception:
+                pass
+            if pending_sig is not None:
+                raise pending_sig
+        finally:
+            self._restore_signal_handlers()
+            if prev_sigmask is not None:
+                try:
+                    signal.pthread_sigmask(signal.SIG_SETMASK, prev_sigmask)
+                except (OSError, ValueError):
+                    pass
         return False
 
 
@@ -322,24 +501,7 @@ def classify_train_state(
     if local_running:
         pid = local_status.get("pid")
         if pid is not None:
-            try:
-                pid = int(pid)
-                if pid <= 0:
-                    local_running = False
-                else:
-                    try:
-                        os.kill(pid, 0)
-                    except ProcessLookupError:
-                        local_running = False
-                    except PermissionError:
-                        pass
-                    except OSError as exc:
-                        if exc.errno == errno.ESRCH:
-                            local_running = False
-                        elif exc.errno == errno.EPERM:
-                            pass
-            except (TypeError, ValueError, OverflowError):
-                local_running = False
+            local_running = _is_pid_alive(pid)
 
     if local_running:
         updated_at = local_status.get("updated_at")
