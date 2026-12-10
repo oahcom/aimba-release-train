@@ -23,6 +23,17 @@ import time
 import uuid
 from pathlib import Path
 
+_CI_DIR = str(Path(__file__).resolve().parent)
+if _CI_DIR not in sys.path:
+    sys.path.insert(0, _CI_DIR)
+
+from release_train_hardening import (
+    DEFAULT_SO_MCP_MAX_COOLDOWN_WAIT_SECONDS,
+    DEFAULT_SO_MCP_READYZ_TIMEOUT_SECONDS,
+    check_so_mcp_readyz,
+    classify_so_mcp_rate_limit,
+)
+
 DB_PATH = Path("/var/lib/so-mcp/work-items.sqlite3")
 SO_MCP_ROOT = "/srv/chatgpt-session-ops"
 TARGET_USER = "so-mcp"
@@ -35,11 +46,21 @@ DEFAULT_BASELINE_DIGEST_PATH = "/var/lib/aimba/baseline_digest.md"
 DEFAULT_OUTCOME_UNKNOWN_RETRIES = 2
 MAX_OUTCOME_UNKNOWN_RETRIES = 5
 DEFAULT_OUTCOME_UNKNOWN_BACKOFF_SECONDS = 5.0
+DEFAULT_RATE_LIMIT_RETRIES = 2
 NON_TERMINAL_JOB_STATUSES = frozenset({"queued", "running", "pending"})
 
 
 class _OutcomeUnknownError(RuntimeError):
     """Raised when a so-mcp job fails with error code OUTCOME_UNKNOWN."""
+
+
+class _SoMcpRateLimitError(RuntimeError):
+    """Raised when so-mcp reports rate-limiting or account cooldown."""
+
+    def __init__(self, message: str, *, error_code: str = "", retry_after_seconds: float | None = None) -> None:
+        super().__init__(message)
+        self.error_code = error_code
+        self.retry_after_seconds = retry_after_seconds
 
 
 def _resolve_baseline_digest_path(env: dict[str, str]) -> Path:
@@ -183,6 +204,13 @@ def _poll_job(client, job_id: str, timeout_seconds: int = 1800, sleep_fn=time.sl
             detail = json.dumps(err or job, ensure_ascii=False)[:600]
             if err_code == "OUTCOME_UNKNOWN":
                 raise _OutcomeUnknownError(f"so-mcp job {job_id} failed: {detail}")
+            is_rl, retry_after = classify_so_mcp_rate_limit(err_code, detail, err)
+            if is_rl:
+                raise _SoMcpRateLimitError(
+                    f"so-mcp job {job_id} rate-limited: {detail}",
+                    error_code=err_code or "RATE_LIMITED",
+                    retry_after_seconds=retry_after,
+                )
             raise RuntimeError(f"so-mcp job {job_id} failed: {detail}")
         if status in NON_TERMINAL_JOB_STATUSES:
             sleep_fn(2.0)
@@ -305,6 +333,11 @@ def _dispatch_with_retry(
         if backoff_seconds is None
         else max(0.0, float(backoff_seconds))
     )
+    raw_max_cd = (env.get("AIMBA_SO_MCP_MAX_COOLDOWN_WAIT_SECONDS") or "").strip()
+    max_cooldown_wait = (
+        float(raw_max_cd) if raw_max_cd else DEFAULT_SO_MCP_MAX_COOLDOWN_WAIT_SECONDS
+    )
+    rl_retries_used = 0
     fixed_cid = (reuse_session_id or "").strip()
     can_retry_new_session = (not fixed_cid) or allow_new_session_on_retry
     effective_retries = retries if can_retry_new_session else 0
@@ -359,6 +392,26 @@ def _dispatch_with_retry(
             raise RuntimeError(
                 f"so-mcp dispatch failed after {attempt + 1} attempt(s) due to OUTCOME_UNKNOWN: {exc}"
             ) from exc
+        except _SoMcpRateLimitError as exc:
+            wait = exc.retry_after_seconds
+            if wait is not None and wait > max_cooldown_wait:
+                raise _SoMcpRateLimitError(
+                    f"Fail-Closed so-mcp cooldown ({wait:.1f}s > max_wait={max_cooldown_wait:.1f}s): {exc}",
+                    error_code=exc.error_code,
+                    retry_after_seconds=wait,
+                ) from exc
+            if rl_retries_used >= DEFAULT_RATE_LIMIT_RETRIES or attempt >= effective_retries:
+                raise
+            rl_retries_used += 1
+            delay = min(max_cooldown_wait, wait if wait is not None else backoff * rl_retries_used)
+            print(
+                f"chatgpt_eval_dispatch: rate-limited ({exc.error_code}); "
+                f"bounded backoff {delay:.1f}s (retry {rl_retries_used}/{DEFAULT_RATE_LIMIT_RETRIES})",
+                file=sys.stderr,
+            )
+            if delay > 0:
+                sleep_fn(delay)
+            continue
 
     raise RuntimeError("so-mcp dispatch exhausted retries unexpectedly")
 
@@ -372,6 +425,15 @@ def main() -> int:
     rc = _verify_baseline_digest(dict(os.environ))
     if rc != 0:
         return rc
+    readyz_url = (os.environ.get("AIMBA_SO_MCP_READYZ_URL") or "").strip()
+    if readyz_url:
+        try:
+            raw_to = (os.environ.get("AIMBA_SO_MCP_READYZ_TIMEOUT_SECONDS") or "").strip()
+            timeout_s = float(raw_to) if raw_to else DEFAULT_SO_MCP_READYZ_TIMEOUT_SECONDS
+            check_so_mcp_readyz(readyz_url, timeout_seconds=timeout_s)
+        except Exception as exc:
+            print(f"chatgpt_eval_dispatch: {exc}", file=sys.stderr)
+            return 8
 
     os.environ.pop("GH_TOKEN", None)
     os.environ.pop("GITHUB_TOKEN", None)
@@ -394,15 +456,19 @@ def main() -> int:
         "yes",
     )
     client = ChatGPTDirectClient.from_env(str(DB_PATH), execution_mode="gateway")
-    cid, acct, reply_text = _dispatch_with_retry(
-        client,
-        prompt,
-        env=env,
-        create_timeout=create_timeout,
-        send_timeout=send_timeout,
-        reuse_session_id=reuse_session_id,
-        allow_new_session_on_retry=allow_new_session_on_retry,
-    )
+    try:
+        cid, acct, reply_text = _dispatch_with_retry(
+            client,
+            prompt,
+            env=env,
+            create_timeout=create_timeout,
+            send_timeout=send_timeout,
+            reuse_session_id=reuse_session_id,
+            allow_new_session_on_retry=allow_new_session_on_retry,
+        )
+    except _SoMcpRateLimitError as exc:
+        print(f"chatgpt_eval_dispatch: Fail-Closed so_mcp_rate_limited ({exc.error_code}): {exc}", file=sys.stderr)
+        return 8
     if not reply_text:
         print(f"chatgpt_eval_dispatch: empty assistant reply for {cid}", file=sys.stderr)
         return 3

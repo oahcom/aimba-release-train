@@ -23,11 +23,13 @@ from gh_transient_retry import (
     enrich_pr_via_rest,
     enrich_pr_with_rest_fallback,
     is_not_found_error,
+    is_transient_error,
     run_git_clone_with_retry,
     run_with_transient_retry,
 )
 _DEFAULT_RUN_WITH_TRANSIENT_RETRY = run_with_transient_retry
 from release_train_check_runs import fetch_check_runs
+from release_train_hardening import collect_check_run_diagnostics, emit_check_run_diagnostics
 from release_train_integration import build_integration_protection_payload
 from release_train_selection import (
     BLOCKING_LABELS, CandidatePR, EJECTED_LABEL, READY_LABEL,
@@ -559,7 +561,9 @@ def wait_for_required_checks(
         try:
             runs = fetch_runs(sha)
             consecutive_timeouts = 0
-        except (TimeoutError, subprocess.TimeoutExpired) as exc:
+        except (TimeoutError, subprocess.TimeoutExpired, RuntimeError) as exc:
+            if isinstance(exc, RuntimeError) and not is_transient_error(exc):
+                raise
             consecutive_timeouts += 1
             if consecutive_timeouts > max_transient_timeouts:
                 raise RuntimeError(
@@ -584,6 +588,7 @@ def wait_for_required_checks(
         if state == "SUCCESS":
             return True, []
         if state == "FAILURE":
+            emit_check_run_diagnostics(sha, collect_check_run_diagnostics(runs, required=required))
             return False, details
         if clock_fn() >= deadline:
             return False, [f"timeout after {timeout_seconds}s: " + ", ".join(last_details)]

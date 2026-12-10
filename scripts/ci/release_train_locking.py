@@ -16,6 +16,7 @@ _CI_DIR = str(Path(__file__).resolve().parent)
 if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
+from release_train_hardening import detect_open_prs_targeting_sealed_branches, inspect_stale_staging_branches
 from release_train_integration import (
     retarget_open_prs,
     should_keep_release_branch_locked,
@@ -504,6 +505,12 @@ def _ensure_branch_locks_impl(
             )
         if errors:
             raise RuntimeError("Watchdog reconciliation failed: " + "; ".join(errors))
+        retarget_prs = detect_open_prs_targeting_sealed_branches(gh, historical_branches, active_branch=today_branch, repo=repo)
+        cleanup_stale = (os.environ.get("AIMBA_CLEANUP_STALE_STAGING") or "").strip().lower() in ("1", "true", "yes")
+        try:
+            stale_staging = inspect_stale_staging_branches(gh, today_date=real_today_date, cleanup=cleanup_stale)
+        except Exception:
+            stale_staging = {"stale": [], "cleaned": [], "cleanup_errors": []}
         return {
             "mode": "ensure_locks",
             "repo": repo,
@@ -515,10 +522,13 @@ def _ensure_branch_locks_impl(
             "reconciled_main_checks": list(required_checks),
             "branch_sync": sync_results,
             "warnings": warnings,
+            "retarget_required_prs": retarget_prs,
+            "stale_staging_branches": stale_staging,
         }
     finally:
         if lf is not None:
             try:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
                 lf.close()
             except OSError:
                 pass

@@ -16,6 +16,7 @@ if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
 from release_train_forward_fix import resolve_forward_fix_superseding_audit
+from release_train_hardening import classify_audit_failure_reason
 
 _PR_SUBJECT_RE = re.compile(
     r"\(#([1-9][0-9]*)\)[ \t.,;:!?]*\Z"
@@ -104,8 +105,10 @@ class IntegrationAuditBlockedError(RuntimeError):
         self.unverified_commits: List[Dict[str, Any]] = [
             {
                 "commit_sha": str((rec.get("commit") or {}).get("sha") or "") if isinstance(rec.get("commit"), Mapping) else "",
+                "head_sha": str((rec.get("pr_meta") or {}).get("headRefOid") or "") if isinstance(rec.get("pr_meta"), Mapping) else "",
                 "pr_number": rec.get("pr_number"),
                 "reason": str(rec.get("reason") or "evidence rejected"),
+                "failure_category": classify_audit_failure_reason(str(rec.get("reason") or "evidence rejected")),
                 "label": audit_failure_label(rec),
             }
             for rec in unverified

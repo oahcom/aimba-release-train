@@ -114,11 +114,19 @@ def stage_preflight_and_branch(
 ) -> Tuple[PreflightContext, BranchUnlockGuard]:
     gh = rt.GitHubCLI(cfg.repo, dry_run=cfg.dry_run)
     sv = _resolve_session_verifier(cfg, rt)
-    if not cfg.dry_run and cfg.chatgpt_eval_cmd:
-        env = dict(os.environ)
-        rc = rt._verify_baseline_digest(env, require_expected_sha=False)
-        if rc != 0:
-            raise RuntimeError(f"Fail-Closed preflight: baseline_digest contract check failed (exit_code={rc}, path={rt._resolve_baseline_digest_path(env)})")
+    env = dict(os.environ)
+    env_cfg = rt.validate_preflight_env(env)
+    if not cfg.dry_run:
+        if cfg.chatgpt_eval_cmd:
+            rc = rt._verify_baseline_digest(env, require_expected_sha=False)
+            if rc != 0:
+                raise RuntimeError(f"Fail-Closed preflight: baseline_digest contract check failed (exit_code={rc}, path={rt._resolve_baseline_digest_path(env)})")
+            if env_cfg["so_mcp_readyz_url"]:
+                rt.check_so_mcp_readyz(
+                    env_cfg["so_mcp_readyz_url"],
+                    timeout_seconds=env_cfg["so_mcp_readyz_timeout_seconds"],
+                )
+        rt.check_tmp_disk_space(min_free_mb=env_cfg["min_tmp_free_mb"])
     sel = rt.resolve_target_release_branch(gh, release_date=release_date, now=rt.datetime.now(rt.CST), daily_release_branches_fn=rt.daily_release_branches)
     td = sel.target_date
     tnow = rt.datetime.combine(td, rt.datetime.min.time(), tzinfo=rt.CST)

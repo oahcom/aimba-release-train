@@ -73,6 +73,10 @@ from release_train_evidence import (
 from release_train_check_runs import fetch_check_runs
 from release_train_drift_gate import run_startup_drift_gate
 from release_train_github import GitHubCLI, wait_for_required_checks
+from release_train_hardening import (
+    check_so_mcp_readyz, check_tmp_disk_space, detect_open_prs_targeting_sealed_branches,
+    inspect_stale_staging_branches, validate_preflight_env,
+)
 from release_train_integration import (
     IntegrationAuditBlockedError,
     _invoke_audit_integrated_commits,
@@ -185,6 +189,7 @@ def run_release_train(
         _acquire_flock_with_retry(
             lf.fileno(), lock_file=lock_file, timeout_seconds=30.0
         )
+        release_guard.callback(lambda fd=lf.fileno(): fcntl.flock(fd, fcntl.LOCK_UN))
         _write_lock_metadata(lf.fileno())
 
         config = TrainRunConfig(
@@ -334,6 +339,11 @@ def run_release_train(
             promoted=promoted, main_sha=main_sha, last_good_sha=last_good_sha,
             approval_decision=approval_decision, ejected=ejected,
         )
+        retarget_prs = (
+            detect_open_prs_targeting_sealed_branches(gh, [today_branch], active_branch=next_branch, repo=repo)
+            if promoted and branch_sel.selection_status == "carryover_selected" and not partial_batch
+            else []
+        )
         result = {
             "mode": "execute",
             "status": run_state,
@@ -358,6 +368,7 @@ def run_release_train(
             "accepted_prs": accepted,
             "ejected_prs": ejected,
             "skipped_prs": [{"number": n, "reason": r} for n, r in skipped],
+            "retarget_required_prs": retarget_prs,
         }
         _train_status.mark_finished(
             state=run_state,
