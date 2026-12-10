@@ -103,9 +103,8 @@ def _is_branch_content_absorbed_in_main(
     if ahead_by > MAX_ABSORPTION_CHECK_COMMITS:
         return False, f"ahead_by_exceeds_limit:{ahead_by}"
     total_commits = main_compare.get("total_commits")
-    if total_commits is not None:
-        if isinstance(total_commits, bool) or not isinstance(total_commits, int) or total_commits != ahead_by:
-            return False, f"total_commits_mismatch:{total_commits!r}!={ahead_by}"
+    if isinstance(total_commits, bool) or not isinstance(total_commits, int) or total_commits != ahead_by:
+        return False, f"total_commits_mismatch:{total_commits!r}!={ahead_by}"
     files = main_compare.get("files")
     if not isinstance(files, list):
         return False, "compare_files_unavailable"
@@ -143,12 +142,13 @@ def _is_branch_content_absorbed_in_main(
             blob_sha = entry.get("sha")
             if not isinstance(prev_name, str) or not prev_name:
                 return False, f"missing_previous_filename:{filename}"
+            if prev_name == filename:
+                return False, f"malformed_self_rename:{filename}"
             if not isinstance(blob_sha, str) or not _HEX40_RE.fullmatch(blob_sha):
                 return False, f"invalid_branch_blob_sha:{filename}"
-            if prev_name != filename:
-                prev_state, _ = _get_main_file_entry(gh, prev_name)
-                if prev_state != "missing":
-                    return False, f"renamed_source_still_present_or_unverifiable:{prev_name}:{prev_state}"
+            prev_state, _ = _get_main_file_entry(gh, prev_name)
+            if prev_state != "missing":
+                return False, f"renamed_source_still_present_or_unverifiable:{prev_name}:{prev_state}"
             new_state, new_main_sha = _get_main_file_entry(gh, filename)
             if new_state != "file" or new_main_sha != blob_sha.lower():
                 return False, f"renamed_target_mismatch:{filename}:{new_state}"
