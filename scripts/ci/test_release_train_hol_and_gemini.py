@@ -302,3 +302,52 @@ class ReleaseTrainHolAndGeminiTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_ci_queue_timeout_aborts_without_false_bisection(tmp_path):
+    """Queue starvation timeout must fail closed immediately instead of bisecting healthy commits."""
+    import subprocess
+    import pytest
+    from scripts.ci.release_train_promotion_split import (
+        CIQueueTimeoutError,
+        PromotionCandidate,
+        isolate_and_build_promotion_head,
+    )
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    def git(*args):
+        return subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+
+    git("init", "-b", "main")
+    git("config", "user.email", "test@example.com")
+    git("config", "user.name", "Test")
+    (repo / "base.txt").write_text("base\n", encoding="utf-8")
+    git("add", ".")
+    git("commit", "-m", "base")
+    base_sha = git("rev-parse", "HEAD")
+
+    cands = []
+    for i in range(4):
+        (repo / f"f{i}.txt").write_text(f"v{i}\n", encoding="utf-8")
+        git("add", ".")
+        git("commit", "-m", f"feat #{i+1}")
+        sha = git("rev-parse", "HEAD")
+        cands.append(PromotionCandidate(sha=sha, pr_number=100 + i, head_sha=sha, is_open_pr=False))
+    git("checkout", "-B", "main", base_sha)
+
+    calls = []
+    def fake_verify_timeout(cand_sha, subset):
+        calls.append(len(subset))
+        return False, ["timeout after 2700s: rust-workspace-test:queued, rt-gates:queued"]
+
+    with pytest.raises(CIQueueTimeoutError, match="skipping bisection"):
+        isolate_and_build_promotion_head(
+            cands,
+            base_sha=base_sha,
+            staging_branch="release-staging/test-timeout",
+            repo_dir=str(repo),
+            verify_candidate_ci=fake_verify_timeout,
+            batch_size=64,
+        )
+    assert calls == [4], f"expected single call with zero bisection, got {calls}"

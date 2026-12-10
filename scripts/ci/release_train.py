@@ -439,7 +439,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     parser.add_argument("--revert-tag", default=None, help="Emergency forward-revert a released tag (e.g. v2026.12.04) without rewriting main")
     parser.add_argument("--lock-file", default=DEFAULT_LOCK_FILE)
-    parser.add_argument("--timeout-per-pr", type=int, default=2700)
+    parser.add_argument("--timeout-per-pr", type=int, default=None)
     parser.add_argument("--batch-size", type=int, default=None)
     parser.add_argument("--max-commits", type=int, default=None, help="Max commits per batch (0=unlimited; env AIMBA_MAX_COMMITS_PER_BATCH)")
     parser.add_argument("--allow-missing-review-evidence", action="store_true", help="Diagnostic/emergency opt-out from 2/2 AIMBA_REVIEW_EVIDENCE hard gate")
@@ -468,17 +468,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(json.dumps(ensure_branch_locks(args.repo, lock_file=args.lock_file), ensure_ascii=False, indent=2))
         return 0
     if args.revert_tag:
-        print(json.dumps(emergency_revert_tag(args.repo, args.revert_tag, lock_file=args.lock_file, timeout_seconds=args.timeout_per_pr), ensure_ascii=False, indent=2))
+        print(json.dumps(emergency_revert_tag(args.repo, args.revert_tag, lock_file=args.lock_file, timeout_seconds=effective_timeout), ensure_ascii=False, indent=2))
         return 0
     check_github_rate_limit_budget(GitHubCLI(args.repo, dry_run=args.dry_run)._run)
     effective_batch_size = args.batch_size
     if effective_batch_size is None:
         raw_bs = (os.environ.get("AIMBA_PROMOTION_BATCH_SIZE") or "").strip()
         effective_batch_size = int(raw_bs) if raw_bs.isdigit() and int(raw_bs) >= 1 else 4
+    effective_timeout = args.timeout_per_pr
+    if effective_timeout is None:
+        raw_to = (os.environ.get("AIMBA_CI_TIMEOUT_SECONDS") or "").strip()
+        effective_timeout = int(raw_to) if raw_to.isdigit() and int(raw_to) >= 60 else 2700
     try:
         summary = run_release_train(
             args.repo, dry_run=args.dry_run, lock_file=args.lock_file,
-            timeout_per_pr=args.timeout_per_pr, batch_size=effective_batch_size,
+            timeout_per_pr=effective_timeout, batch_size=effective_batch_size,
             require_review_evidence=not bool(args.allow_missing_review_evidence),
             chatgpt_eval_cmd=args.chatgpt_eval_cmd, approval_issue=args.approval_issue,
             session_db=args.session_db, status_file=args.status_file,

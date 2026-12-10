@@ -227,7 +227,7 @@ def isolate_unverified_with_atomic_bundles(
         for uitem in isolated:
             pr_num = uitem.get("pr_number")
             reason = str(uitem.get("reason") or "evidence verification failed")
-            c_sha = str(uitem.get("commit_sha") or "")[:12]
+            c_sha = str(uitem.get("commit_sha") or uitem.get("sha") or uitem.get("commit") or "")[:12]
             print(
                 f"WARNING: isolating unverified integrated commit {c_sha} "
                 f"(PR #{pr_num if pr_num else 'unknown'}): {reason}",
