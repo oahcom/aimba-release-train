@@ -5,6 +5,7 @@ import hashlib
 import json
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -937,14 +938,17 @@ class ForwardFixTopologyAndAtomicityTest(unittest.TestCase):
         c2 = PromotionCandidate(sha=sha2, pr_number=513, head_sha=sha2, comments=[self._good_marker(sha2, [sha0])], is_open_pr=False)
         cands = [c0, c1, c2]
 
-        real_run = subprocess.run
+        real_popen = subprocess.Popen
 
-        def _fail_diff_tree(cmd, *args, **kwargs):
+        def _fail_diff_tree_popen(cmd, *args, **kwargs):
             if isinstance(cmd, (list, tuple)) and "diff-tree" in cmd:
-                return subprocess.CompletedProcess(cmd, 128, "", "fatal: bad object")
-            return real_run(cmd, *args, **kwargs)
+                raise OSError("git diff-tree unavailable")
+            return real_popen(cmd, *args, **kwargs)
 
-        with unittest.mock.patch("release_train_forward_fix.subprocess.run", side_effect=_fail_diff_tree):
+        with unittest.mock.patch(
+            "release_train_forward_fix.subprocess.Popen",
+            side_effect=_fail_diff_tree_popen,
+        ):
             units = group_atomic_candidate_units(cands, repo_dir=str(self.work))
         self.assertEqual([[c.pr_number for c in u] for u in units], [[511, 512, 513]])
 
@@ -1038,20 +1042,23 @@ class ForwardFixTopologyAndAtomicityTest(unittest.TestCase):
         c2 = PromotionCandidate(sha=sha2, pr_number=543, head_sha=sha2, comments=[self._good_marker(sha2, [sha0])], is_open_pr=False)
         cands = [c0, c1, c2]
 
-        real_run = subprocess.run
+        real_popen = subprocess.Popen
 
-        def _non_utf8_diff_tree(cmd, *args, **kwargs):
+        def _non_utf8_popen(cmd, *args, **kwargs):
             if isinstance(cmd, (list, tuple)) and "diff-tree" in cmd:
                 self.assertIn("-m", cmd)
-                self.assertIs(kwargs.get("text"), False)
-                return subprocess.CompletedProcess(cmd, 0, b"bad_\xff_shared.txt\0", b"")
-            return real_run(cmd, *args, **kwargs)
+                return real_popen(
+                    [sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'bad_\\xff_shared.txt\\x00')"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                )
+            return real_popen(cmd, *args, **kwargs)
 
-        with unittest.mock.patch("release_train_forward_fix.subprocess.run", side_effect=_non_utf8_diff_tree):
+        with unittest.mock.patch("release_train_forward_fix.subprocess.Popen", side_effect=_non_utf8_popen):
             units = group_atomic_candidate_units(cands, repo_dir=str(self.work))
         self.assertEqual([[c.pr_number for c in u] for u in units], [[541, 542, 543]])
 
-    def test_group_atomic_candidate_units_fail_closed_on_oversized_diff_output(self) -> None:
+    def test_group_atomic_candidate_units_fail_closed_on_streaming_output_and_timeout(self) -> None:
         _git(self.work, "checkout", self.main_sha)
         (self.work / "ov1.txt").write_text("1\n", encoding="utf-8")
         _git(self.work, "add", "ov1.txt")
@@ -1073,16 +1080,52 @@ class ForwardFixTopologyAndAtomicityTest(unittest.TestCase):
         c2 = PromotionCandidate(sha=sha2, pr_number=553, head_sha=sha2, comments=[self._good_marker(sha2, [sha0])], is_open_pr=False)
         cands = [c0, c1, c2]
 
-        real_run = subprocess.run
+        # 1) Streaming output exceeds aggregate 4 MiB budget -> killed & Fail-Closed merge
+        real_popen = subprocess.Popen
 
-        def _huge_diff_tree(cmd, *args, **kwargs):
+        def _streaming_huge_popen(cmd, *args, **kwargs):
             if isinstance(cmd, (list, tuple)) and "diff-tree" in cmd:
-                return subprocess.CompletedProcess(cmd, 0, b"a" * (4 * 1024 * 1024 + 1), b"")
-            return real_run(cmd, *args, **kwargs)
+                return real_popen(
+                    [sys.executable, "-c", "import sys; [sys.stdout.buffer.write(b'x' * 65536) for _ in range(80)]"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                )
+            return real_popen(cmd, *args, **kwargs)
 
-        with unittest.mock.patch("release_train_forward_fix.subprocess.run", side_effect=_huge_diff_tree):
+        with unittest.mock.patch("release_train_forward_fix.subprocess.Popen", side_effect=_streaming_huge_popen):
             units = group_atomic_candidate_units(cands, repo_dir=str(self.work))
         self.assertEqual([[c.pr_number for c in u] for u in units], [[551, 552, 553]])
+
+        # 2) Explicit TimeoutExpired -> Fail-Closed merge
+        def _timeout_diff_tree_popen(cmd, *args, **kwargs):
+            if isinstance(cmd, (list, tuple)) and "diff-tree" in cmd:
+                raise subprocess.TimeoutExpired(cmd=cmd, timeout=30)
+            return real_popen(cmd, *args, **kwargs)
+
+        with unittest.mock.patch(
+            "release_train_forward_fix.subprocess.Popen",
+            side_effect=_timeout_diff_tree_popen,
+        ):
+            units_timeout = group_atomic_candidate_units(cands, repo_dir=str(self.work))
+        self.assertEqual([[c.pr_number for c in u] for u in units_timeout], [[551, 552, 553]])
+
+        # 3) Aggregate output budget exhausted across multiple SHAs -> Fail-Closed merge
+        call_count = 0
+
+        def _aggregate_budget_helper(repo_dir, sha, *, timeout_seconds, max_output_bytes):
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                return ({b"only_mid.txt"}, max_output_bytes)
+            self.assertEqual(max_output_bytes, 0)
+            return None
+
+        with unittest.mock.patch(
+            "release_train_forward_fix._read_changed_files_bounded",
+            side_effect=_aggregate_budget_helper,
+        ):
+            units_agg = group_atomic_candidate_units(cands, repo_dir=str(self.work))
+        self.assertEqual([[c.pr_number for c in u] for u in units_agg], [[551, 552, 553]])
 
 
 if __name__ == "__main__":

@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import selectors
 import subprocess
 import sys
 import time
@@ -422,6 +423,78 @@ def resolve_promotion_split_superseding(
     return verified_list, remaining_failures
 
 
+def _read_changed_files_bounded(
+    repo_dir: str,
+    sha: str,
+    *,
+    timeout_seconds: float,
+    max_output_bytes: int,
+) -> Optional[Tuple[Set[bytes], int]]:
+    """Stream NUL-delimited changed paths for ``sha`` (including merge commits via ``-m``)
+    under strict time and byte-memory budgets. Returns ``None`` on any error or budget overflow."""
+    if timeout_seconds <= 0 or max_output_bytes < 0:
+        return None
+    deadline = time.monotonic() + timeout_seconds
+    cmd = ["git", "-C", str(repo_dir), "diff-tree", "-m", "--no-commit-id", "--name-only", "-r", "--root", "-z", sha]
+    proc: Optional[subprocess.Popen[bytes]] = None
+    sel: Optional[selectors.BaseSelector] = None
+    chunks: List[bytes] = []
+    total_bytes = 0
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        stdout = proc.stdout
+        if stdout is None:
+            return None
+        fd = stdout.fileno()
+        sel = selectors.DefaultSelector()
+        sel.register(fd, selectors.EVENT_READ)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            events = sel.select(timeout=remaining)
+            if not events:
+                return None
+            data = os.read(fd, 65536)
+            if not data:
+                break
+            total_bytes += len(data)
+            if total_bytes > max_output_bytes:
+                return None
+            chunks.append(data)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        rc = proc.wait(timeout=remaining)
+        if rc != 0:
+            return None
+        raw = b"".join(chunks)
+        return ({p for p in raw.split(b"\0") if p}, total_bytes)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    finally:
+        if sel is not None:
+            try:
+                sel.close()
+            except OSError:
+                pass
+        if proc is not None:
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=5)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
+
+
 def group_atomic_candidate_units(
     candidates: Sequence[T],
     *,
@@ -469,10 +542,11 @@ def group_atomic_candidate_units(
         return [_AtomicUnit((c,), min_idx=idx, max_idx=idx) for idx, c in enumerate(candidates)]
 
     file_cache: Dict[str, Optional[Set[bytes]]] = {}
-    max_output_bytes = 4 * 1024 * 1024
+    remaining_output_bytes = 4 * 1024 * 1024
     deadline = time.monotonic() + 60.0
 
     def _changed_files(idx: int) -> Optional[Set[bytes]]:
+        nonlocal remaining_output_bytes
         cand = candidates[idx]
         if getattr(cand, "is_open_pr", False):
             return None
@@ -482,29 +556,21 @@ def group_atomic_candidate_units(
         if not _HEX40_RE.fullmatch(sha):
             file_cache[sha] = None
             return None
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
+        remaining_time = deadline - time.monotonic()
+        if remaining_time <= 0 or remaining_output_bytes < 0:
             file_cache[sha] = None
             return None
-        try:
-            proc = subprocess.run(
-                ["git", "-C", str(repo_dir), "diff-tree", "-m", "--no-commit-id", "--name-only", "-r", "--root", "-z", sha],
-                capture_output=True,
-                text=False,
-                timeout=min(30.0, remaining),
-                check=False,
-            )
-        except (OSError, subprocess.SubprocessError):
+        res = _read_changed_files_bounded(
+            str(repo_dir),
+            sha,
+            timeout_seconds=min(30.0, remaining_time),
+            max_output_bytes=remaining_output_bytes,
+        )
+        if res is None:
             file_cache[sha] = None
             return None
-        if proc.returncode != 0:
-            file_cache[sha] = None
-            return None
-        raw = proc.stdout or b""
-        if len(raw) > max_output_bytes:
-            file_cache[sha] = None
-            return None
-        files = {p for p in raw.split(b"\0") if p}
+        files, bytes_read = res
+        remaining_output_bytes -= bytes_read
         file_cache[sha] = files
         return files
 
