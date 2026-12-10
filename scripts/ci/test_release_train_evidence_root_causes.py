@@ -145,5 +145,22 @@ class TestP04SnapshotContract(unittest.TestCase):
             self.assertIsNone(rv("reviewer_1", S1, h1, {})[0]); self.assertEqual(rv("reviewer_2", S2, h2, {"reviewer_2_reply": r2}), (r2, "inline_evidence")); self.assertIsNone(rv("reviewer_2", S2, h2, {})[0])
 
 
+class TestPassiveRejectionAndNeutralStats(unittest.TestCase):
+    def test_passive_rejection_and_recommendation_outcome_kv_fail_closed(self) -> None:
+        for phrase in (
+            "This PR is rejected.", "The PR was rejected.", "The proposed change is rejected.",
+            "The release should be rejected.", "Rejected by the reviewer.",
+            "I reject this PR.", "Recommendation: REJECT", "Outcome: REJECT",
+        ):
+            ok, _ = rte.parse_strict_final_verdict(f"## Review Findings\n\n{phrase}\n\n## Final Verdict\n\nVerdict: APPROVE\n")
+            self.assertFalse(ok, phrase)
+        for ok_reply in (
+            "## Review Findings\nRejected PRs: none.\nChanges requested: none.\n\n## Final Verdict\nVerdict: APPROVE\n",
+            "## Final Verdict\nRejected PRs: 0\nChanges requested: 0\nFinal Verdict: APPROVE\n",
+        ):
+            ok, reason = rte.parse_strict_final_verdict(ok_reply)
+            self.assertTrue(ok, reason)
+
+
 if __name__ == "__main__":
     unittest.main()

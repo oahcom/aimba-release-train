@@ -354,8 +354,12 @@ _HARD_VETO_BODY = (
     r"(?:cannot|can['’]t|do\s+not|don['’]t|would\s+not|wouldn['’]t|will\s+not|won['’]t|unable\s+to|refuse(?:s|d)?\s+to)\s+approve"
     r"|not[\s_-]+approve(?:d)?|no[\s_-]+approve|not\s+approving"
     r"|(?:do\s+not|don['’]t|cannot|can['’]t)\s+merge"
-    r"|accept[\s_-]+with[\s_-]+changes|request(?:ing)?[\s_-]+changes|changes[\s_-]+requested|needs[\s_-]+changes"
+    r"|accept[\s_-]+with[\s_-]+changes|request(?:ing)?[\s_-]+changes|changes[\s_-]+requested(?!\s*[:：]\s*(?:none|0|no|n/a|无)\b)|needs[\s_-]+changes"
     r"|disapprov(?:e|es|ed|ing|al)"
+    r"|(?:i|we|reviewer|this\s+review)\s+reject(?:s|ed|ing)?"
+    r"|reject(?:s|ed|ing)?\s+(?:this|the)(?:\s+proposed)?\s+(?:pr|change|commit|patch|release)"
+    r"|(?:this|the)(?:\s+proposed)?\s+(?:pr|change|commit|patch|release)\s+(?:is|was|has\s+been|should\s+be|must\s+be)\s+rejected"
+    r"|rejected\s+by\s+(?:the\s+)?reviewer"
     r"|approval\s+(?:(?:is|was|remains|has\s+been)\s+)?(?:conditional|contingent|subject\s+to|revoked|withdrawn|rescinded)"
     r"|(?:conditional|revoked|withdrawn|rescinded)\s+approval"
     r"|conditionally[\s_-]+approv\w*|not\s+an\s+unconditional\s+approval"
@@ -365,7 +369,7 @@ _HARD_VETO_BODY = (
     r"|不予批准|不能批准|不批准|不予通过|拒绝合入|驳回发布|暂不合入|有条件批准)"
 )
 _VERDICT_BLOCK_CONFLICT_BODY = (
-    r"(?:(?<![A-Za-z])(?:reject(?:s|ed|ing)?|prohibited|cannot\s+proceed|(?:is|are|remains?|still|currently)\s+blocked|blocked\s+(?:by|pending|until|on|due\s+to|because))(?=$|[^A-Za-z])"
+    r"(?:(?<![A-Za-z])(?:reject(?:s|ed|ing)?(?!\s+prs?\s*[:：]\s*(?:none|0|no|n/a|无)\b)|prohibited|cannot\s+proceed|(?:is|are|remains?|still|currently)\s+blocked|blocked\s+(?:by|pending|until|on|due\s+to|because))(?=$|[^A-Za-z])"
     r"|拒绝|驳回|打回|退回修改|需修改|需要修改|不通过|不同意|否决|被阻塞|仍阻塞|存在阻塞|受阻|有条件通过)"
 )
 _HARD_VETO_RE = re.compile(_HARD_VETO_BODY, re.IGNORECASE)
