@@ -5,7 +5,6 @@ import contextlib
 import io
 import json
 import os
-import sys
 import threading
 import time
 import unittest
@@ -14,10 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-_CI_DIR = str(Path(__file__).resolve().parent)
-if _CI_DIR not in sys.path:
-    sys.path.insert(0, _CI_DIR)
-
+import sys; sys.path.insert(0, str(Path(__file__).resolve().parent))
 import release_train_pr_gate as gate
 
 ROOT = Path(__file__).resolve().parents[2]

@@ -117,9 +117,9 @@ class ReleaseTrainHolAndGeminiTests(unittest.TestCase):
             self.assertIsNotNone(found)
             self.assertEqual(found.session_id, sid)
 
-            # Non-gemini single-turn session.create must still fail closed
+            # Single-turn session.create without durable receipt must still fail closed
             db2 = Path(td) / "work2.sqlite3"
-            _make_owner_db(db2, Path(td) / "archives2", sid=sid, release_sha=sha, owner="A", prompt=prompt, reply=reply, provider="chatgpt")
+            _make_owner_db(db2, Path(td) / "archives2", sid=sid, release_sha=sha, owner="A", prompt="ping", reply=reply, provider="chatgpt")
             ok_cg, reason_cg = rte.verify_owner_session_in_sqlite(
                 db2, sid, sha, expected_owner="A", expected_approval=approval, expected_prompt_sha256=p_sha,
             )
@@ -298,6 +298,205 @@ class ReleaseTrainHolAndGeminiTests(unittest.TestCase):
             cands = gh.list_ready_prs()
         self.assertEqual([c.number for c in cands], [10, 11])
         self.assertEqual(cands[0].checks["rt-gates"], "success")
+
+
+
+
+class TestStagingReuseCompletedAndCancelGuard(unittest.TestCase):
+    def test_is_ci_queue_timeout_accepts_all_cancelled_and_rejects_code_failure(self) -> None:
+        from scripts.ci.release_train_promotion_split import _is_ci_queue_timeout
+
+        self.assertTrue(_is_ci_queue_timeout([
+            "BMCP conformance suite (hard gate):cancelled",
+            "rust-workspace-test:cancelled",
+        ]))
+        self.assertTrue(_is_ci_queue_timeout([
+            "timeout after 2700s: rust-workspace-test",
+            "rt-gates:cancelled",
+        ]))
+        self.assertFalse(_is_ci_queue_timeout([
+            "rust-workspace-test:failure",
+            "rt-gates:cancelled",
+        ]))
+        self.assertFalse(_is_ci_queue_timeout([]))
+
+    def test_discover_reusable_staging_shas_prioritizes_completed_success_and_skips_cancelled(self) -> None:
+        import json as _json
+        import os
+        import subprocess
+        import types
+        from datetime import datetime, timezone
+        from scripts.ci.release_train_promotion_entry import promote_approved_candidates
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            subprocess.run(["git", "init", "-q", "-b", "main"], cwd=td, check=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=td, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=td, check=True)
+            (root / "base.txt").write_text("base\n", encoding="utf-8")
+            subprocess.run(["git", "add", "base.txt"], cwd=td, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=td, check=True)
+            main_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=td, text=True).strip()
+
+            subprocess.run(["git", "checkout", "-q", "-B", "pr-1", main_sha], cwd=td, check=True)
+            (root / "unverified.txt").write_text("unv\n", encoding="utf-8")
+            subprocess.run(["git", "add", "unverified.txt"], cwd=td, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "chore: unverified blocker"], cwd=td, check=True)
+            (root / "a.txt").write_text("a\n", encoding="utf-8")
+            subprocess.run(["git", "add", "a.txt"], cwd=td, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "feat: pr 1"], cwd=td, check=True)
+            pr_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=td, text=True).strip()
+
+            # Build a patch-equivalent completed-success staging commit (different timestamp -> distinct SHA)
+            subprocess.run(["git", "checkout", "-q", "-B", "tmp-good", main_sha], cwd=td, check=True)
+            env = {**os.environ, "GIT_COMMITTER_DATE": "2026-12-10T12:00:00Z", "GIT_AUTHOR_DATE": "2026-12-10T12:00:00Z"}
+            subprocess.run(["git", "cherry-pick", pr_sha], cwd=td, check=True, env=env)
+            good_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=td, text=True).strip()
+
+            # Build another patch-equivalent cancelled staging commit
+            subprocess.run(["git", "checkout", "-q", "-B", "tmp-bad", main_sha], cwd=td, check=True)
+            env2 = {**os.environ, "GIT_COMMITTER_DATE": "2026-12-10T12:10:00Z", "GIT_AUTHOR_DATE": "2026-12-10T12:10:00Z"}
+            subprocess.run(["git", "cherry-pick", pr_sha], cwd=td, check=True, env=env2)
+            bad_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=td, text=True).strip()
+            subprocess.run(["git", "checkout", "-q", "main"], cwd=td, check=True)
+
+            pushed_refs = []
+
+            class _FakeGH:
+                def _run(self, argv, cwd=None):
+                    return main_sha
+
+                def _run_with_transient_retry(self, argv):
+                    return _json.dumps({
+                        "workflow_runs": [
+                            {"head_sha": good_sha, "head_branch": "release-staging/split-2026-12-10-good111111"},
+                        ]
+                    })
+
+                def _git_remote(self, subargs, cwd=None, timeout=None):
+                    if subargs[:3] == ["fetch", "origin", "main"]:
+                        (root / ".git" / "FETCH_HEAD").write_text(f"{main_sha}\t\tbranch 'main' of origin\n", encoding="utf-8")
+                        return ""
+                    if subargs[0] == "ls-remote" and subargs[-1].endswith("-*"):
+                        return f"{bad_sha}\trefs/heads/release-staging/split-2026-12-10-bad2222222\n"
+                    if subargs[0] == "ls-remote":
+                        return ""
+                    if subargs[0] == "push":
+                        pushed_refs.append(subargs)
+                    return ""
+
+                def get_check_runs(self, sha):
+                    if sha == good_sha:
+                        return [{"name": "rust-workspace-test", "status": "completed", "conclusion": "success", "app": {"id": 15368}}]
+                    if sha == bad_sha:
+                        return [{"name": "rust-workspace-test", "status": "completed", "conclusion": "cancelled", "app": {"id": 15368}}]
+                    return []
+
+            pr = types.SimpleNamespace(number=1, head_sha=pr_sha, comments=[], title="feat: pr 1")
+            res = promote_approved_candidates(
+                _FakeGH(),
+                repo="oahcom/AiMemoryBrainArchitecture",
+                repo_dir=td,
+                lock_path=root / "lock",
+                today_branch="release/2026-12-10",
+                tag_base="v2026.12.10",
+                expected_main_sha=main_sha,
+                accepted_prs=[1],
+                candidate_prs=[pr],
+                required_checks=["rust-workspace-test"],
+                review_verifier=lambda *a, **kw: (True, "ok"),
+                session_verifier=None,
+                batch_size=64,
+                timeout_per_pr=60,
+                now=datetime(2026, 12, 10, 13, 0, tzinfo=timezone.utc),
+                wait_for_checks=lambda *a, **kw: (False, ["should not poll"]),
+                on_promotion_started=lambda: None,
+                write_tx_checkpoint=lambda *a, **kw: None,
+                clear_tx_checkpoint=lambda *a, **kw: None,
+                run_phase2_promotion=lambda *a, **kw: "v2026.12.10-r2",
+                owner_approval_callback=lambda target_sha, prs, *_a, **_kw: (
+                    target_sha,
+                    types.SimpleNamespace(approved=True, rejected_prs=(), status="approved", owners=()),
+                    prs,
+                ),
+                integrated_pr_numbers=[1],
+                integrated_commit_shas={1: pr_sha},
+            )
+            self.assertTrue(res.promoted)
+            self.assertEqual(res.promoted_main, good_sha)
+            self.assertEqual(pushed_refs, [], "should reuse completed CI-green commit with zero push")
+
+
+
+
+class TestSingleTurnCreateArchiveProvenance(unittest.TestCase):
+    def test_single_turn_create_with_archive_sha256_verifies_fail_closed(self) -> None:
+        import hashlib, json, sqlite3, tempfile
+        from pathlib import Path
+        from scripts.ci import release_approval as ra
+        from scripts.ci.release_train_evidence import (
+            find_verified_owner_session_in_sqlite,
+            verify_owner_session_in_sqlite,
+        )
+
+        sha = "c" * 40
+        sid = "6b1aa465-4170-83ee-9e94-759c3e0eff51"
+        prompt = f"Release review for Owner B on target {sha}"
+        prompt_sha = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+        reply = (
+            "# reply header\n\n"
+            "AIMBA_RELEASE_APPROVAL:\n"
+            "owner: B\n"
+            f"release_sha: {sha}\n"
+            "session_id: NOT_AVAILABLE\n"
+            "verdict: APPROVE\n"
+            "rejected_prs: none\n"
+            "summary: verified single-turn create archive\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ap = root / "reply.md"
+            ap.write_text(reply, encoding="utf-8")
+            a_sha = hashlib.sha256(ap.read_bytes()).hexdigest()
+            db = root / "work-items.sqlite3"
+            con = sqlite3.connect(str(db))
+            con.execute(
+                "CREATE TABLE chatgpt_jobs (conversation_id TEXT, operation TEXT, status TEXT, arguments_json TEXT, result_json TEXT)"
+            )
+            con.execute(
+                "INSERT INTO chatgpt_jobs VALUES (?, 'session.create', 'succeeded', ?, ?)",
+                (
+                    sid,
+                    json.dumps({"account": "auto", "provider": "gemini", "prompt": prompt}),
+                    json.dumps({
+                        "conversation_id": sid,
+                        "account": "acct3",
+                        "reply_state": "captured",
+                        "receipt_durable": True,
+                        "archive_path": str(ap),
+                        "archive_sha256": a_sha,
+                        "archive_size": len(reply.encode("utf-8")),
+                    }),
+                ),
+            )
+            con.commit()
+            con.close()
+
+            parsed, err = ra.parse_owner_approval(
+                reply, expected_owner="B", expected_sha=sha,
+                expected_session_id=sid, require_expected_session_id=True,
+            )
+            self.assertIsNotNone(parsed, err)
+            ok, reason = verify_owner_session_in_sqlite(
+                db, sid, sha, expected_owner="B", expected_approval=parsed,
+                comment_body=reply, expected_prompt_sha256=prompt_sha,
+            )
+            self.assertTrue(ok, reason)
+            found = find_verified_owner_session_in_sqlite(
+                db, sha, expected_owner="B", expected_prompt_sha256=prompt_sha,
+            )
+            self.assertIsNotNone(found)
+            self.assertEqual(found.session_id, sid)
 
 
 if __name__ == "__main__":

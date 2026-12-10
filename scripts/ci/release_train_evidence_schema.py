@@ -24,7 +24,7 @@ import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, Optional, Pattern, Sequence, Tuple
+from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 
 UUID_SESSION_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
 NON_CHATGPT_WORKER_RE = re.compile(r"^(?:gemini|opencode)-[a-z0-9][a-z0-9._-]{2,63}$", re.IGNORECASE)
@@ -349,109 +349,82 @@ def build_session_verifier_evidence(
 
 _HTML_TAG_RE, _ATX_HEADING_RE = re.compile(r"<[^>]+>"), re.compile(r"^\s*(#{1,6})\s+(.*?)\s*#*\s*$")
 _VERDICT_SECTION_HEADING_RE = re.compile(r"(?:final[\s_-]+verdict|verdict|final[\s_-]+decision|最终裁决|最终结论|裁决)", re.IGNORECASE)
+_NEG, _WLD = r"cannot|can['’]t|do\s+not|don['’]t", r"would\s+not|wouldn['’]t"
+_TGT, _REJ = r"(?:this|the)(?:\s+proposed)?\s+(?:pr|change|commit|patch|release)", r"reject(?:s|ed|ing)?"
+_ZERO, _COND, _SP, _AP = r"(?:none|0|no|n/a|无)\b", r"conditional|revoked|withdrawn|rescinded", r"[\s_-]+", r"approv\w*"
 _HARD_VETO_BODY = (
-    r"(?:(?<![A-Za-z])(?:"
-    r"(?:cannot|can['’]t|do\s+not|don['’]t|would\s+not|wouldn['’]t|will\s+not|won['’]t|unable\s+to|refuse(?:s|d)?\s+to)\s+approve"
-    r"|not[\s_-]+approve(?:d)?|no[\s_-]+approve|not\s+approving"
-    r"|(?:do\s+not|don['’]t|cannot|can['’]t)\s+merge"
-    r"|accept[\s_-]+with[\s_-]+changes|request(?:ing)?[\s_-]+changes|changes[\s_-]+requested(?!\s*[:：]\s*(?:none|0|no|n/a|无)\b)|needs[\s_-]+changes"
-    r"|disapprov(?:e|es|ed|ing|al)"
-    r"|(?:i|we|reviewer|this\s+review)\s+reject(?:s|ed|ing)?"
-    r"|reject(?:s|ed|ing)?\s+(?:this|the)(?:\s+proposed)?\s+(?:pr|change|commit|patch|release)"
-    r"|(?:this|the)(?:\s+proposed)?\s+(?:pr|change|commit|patch|release)\s+(?:is|was|has\s+been|should\s+be|must\s+be)\s+rejected"
-    r"|rejected\s+by\s+(?:the\s+)?reviewer"
-    r"|approval\s+(?:(?:is|was|remains|has\s+been)\s+)?(?:conditional|contingent|subject\s+to|revoked|withdrawn|rescinded)"
-    r"|(?:conditional|revoked|withdrawn|rescinded)\s+approval"
-    r"|conditionally[\s_-]+approv\w*|not\s+an\s+unconditional\s+approval"
-    r"|(?:do\s+not|don['’]t|cannot|can['’]t|would\s+not|wouldn['’]t|unable\s+to|not)\s+recommend(?:ing)?\s+approv\w*"
-    r"|recommend\s+against\s+approv\w*|approval\s+is\s+not\s+recommended|oppose\s+approv\w*"
-    r")(?=$|[^A-Za-z])"
+    rf"(?:(?<![A-Za-z])(?:(?:{_NEG}|{_WLD}|will\s+not|won['’]t|unable\s+to|refuse(?:s|d)?\s+to)\s+approve"
+    rf"|not{_SP}approve(?:d)?|no{_SP}approve|not\s+approving|(?:{_NEG})\s+merge"
+    rf"|accept{_SP}with{_SP}changes|request(?:ing)?{_SP}changes|changes{_SP}requested(?!\s*[:：]\s*{_ZERO})|needs{_SP}changes"
+    rf"|disapprov(?:e|es|ed|ing|al)|(?:i|we|reviewer|this\s+review)\s+{_REJ}|{_REJ}\s+{_TGT}"
+    rf"|{_TGT}\s+(?:is|was|has\s+been|should\s+be|must\s+be)\s+rejected|rejected\s+by\s+(?:the\s+)?reviewer"
+    rf"|approval\s+(?:(?:is|was|remains|has\s+been)\s+)?(?:{_COND}|contingent|subject\s+to)|(?:{_COND})\s+approval"
+    rf"|conditional(?:ly)?{_SP}{_AP}|not\s+an\s+unconditional\s+approval"
+    rf"|(?:{_NEG}|{_WLD}|unable\s+to|not)\s+recommend(?:ing)?\s+{_AP}"
+    rf"|recommend\s+against\s+{_AP}|approval\s+is\s+not\s+recommended|oppose\s+{_AP})(?=$|[^A-Za-z])"
     r"|不予批准|不能批准|不批准|不予通过|拒绝合入|驳回发布|暂不合入|有条件批准)"
 )
 _VERDICT_BLOCK_CONFLICT_BODY = (
-    r"(?:(?<![A-Za-z])(?:reject(?:s|ed|ing)?(?!\s+prs?\s*[:：]\s*(?:none|0|no|n/a|无)\b)|prohibited|cannot\s+proceed|(?:is|are|remains?|still|currently)\s+blocked|blocked\s+(?:by|pending|until|on|due\s+to|because))(?=$|[^A-Za-z])"
+    rf"(?:(?<![A-Za-z])(?:{_REJ}(?!\s+prs?\s*[:：]\s*{_ZERO})|prohibited|cannot\s+proceed"
+    r"|(?:is|are|remains?|still|currently)\s+blocked|blocked\s+(?:by|pending|until|on|due\s+to|because))(?=$|[^A-Za-z])"
     r"|拒绝|驳回|打回|退回修改|需修改|需要修改|不通过|不同意|否决|被阻塞|仍阻塞|存在阻塞|受阻|有条件通过)"
 )
 _HARD_VETO_RE = re.compile(_HARD_VETO_BODY, re.IGNORECASE)
-_GLOBAL_CONFLICT_RE = re.compile(rf"(?:{_HARD_VETO_BODY}|{_VERDICT_BLOCK_CONFLICT_BODY})", re.IGNORECASE)
+_GLOBAL_CONFLICT_RE = _NARRATIVE_CONFLICT_RE = re.compile(rf"(?:{_HARD_VETO_BODY}|{_VERDICT_BLOCK_CONFLICT_BODY})", re.IGNORECASE)
 _PROMPT_EXPLICIT_OWNER_RE = re.compile(r"(?:^\s*[-*#]*\s*Role\s*:\s*Owner\s+([A-I])\b|^\s*owner\s*:\s*([A-I])\b)", re.IGNORECASE | re.MULTILINE)
 _OWNER_FIELD_RE = re.compile(r"^(?:Owner\s+)?([A-I])$", re.IGNORECASE)
-
-
-def _extract_verdict_conflict_block(text: str, j_re: Pattern[str], kv_re: Pattern[str], skv_re: Pattern[str], lead_re: Pattern[str], nc_re: Pattern[str], toks: Any, norm: Callable[[str], str]) -> str:
-    def _has_verdict(lines: Sequence[str]) -> bool:
-        if j_re.search("\n".join(lines)):
-            return True
-        for raw in lines:
-            p = _HTML_TAG_RE.sub("", raw).strip()
-            if not p:
-                continue
+def _extract_verdict_conflict_block(text, j_re, kv_re, skv_re, ld_re, toks, norm):
+    def _hv(ls):
+        if j_re.search("\n".join(ls)): return True
+        for r in ls:
+            if not (p := _HTML_TAG_RE.sub("", r).strip()): continue
             kv, nm = kv_re.match(p), skv_re.match(p)
-            if (kv and kv.group(1).strip("*_ \t")) or norm(p).upper() in toks:
-                return True
-            if nm and (lead_re.match(norm(nm.group(1))) or _GLOBAL_CONFLICT_RE.search(nm.group(1)) or nc_re.search(nm.group(1))):
-                return True
+            if (kv and kv.group(1).strip("*_ \t")) or norm(p).upper() in toks or (nm and (ld_re.match(norm(nm.group(1))) or _GLOBAL_CONFLICT_RE.search(nm.group(1)))): return True
         return False
-
     secs, lv, hd, buf = [], 0, "", []
     for line in text.splitlines():
-        hm = _ATX_HEADING_RE.match(line)
-        if hm:
+        if hm := _ATX_HEADING_RE.match(line):
             if buf or lv: secs.append((lv, hd, buf))
             lv, hd, buf = len(hm.group(1)), _HTML_TAG_RE.sub("", hm.group(2)).strip(), [line]
         else: buf.append(line)
     if buf or lv: secs.append((lv, hd, buf))
     if len(secs) <= 1 and (not secs or secs[0][0] == 0): return text
     out, sub = [], None
-    for lv, hd, lines in secs:
-        in_v = False
+    for lv, hd, ls in secs:
+        iv = False
         if lv:
-            if _VERDICT_SECTION_HEADING_RE.search(hd): in_v, sub = True, lv
-            elif sub is not None and lv > sub: in_v = True
+            if _VERDICT_SECTION_HEADING_RE.search(hd): iv, sub = True, lv
+            elif sub is not None and lv > sub: iv = True
             else: sub = None
-        if in_v or _has_verdict(lines): out.extend(lines)
+        if iv or _hv(ls): out.extend(ls)
     return "\n".join(out)
-
-
-def _resolve_snapshot_reply(db_path: Path, sid: str, sha: str) -> Optional[str]:
-    if not db_path.is_file(): return None
+def _resolve_snapshot_reply(db, sid, sha):
+    if not db.is_file(): return None
     try:
-        sc = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+        sc = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5.0)
         try: row = sc.execute("SELECT messages_json FROM chatgpt_conversation_snapshots WHERE conversation_id = ? LIMIT 1", (sid,)).fetchone()
         finally: sc.close()
         msgs = json.loads(row[0]) if row and row[0] else None
         if isinstance(msgs, list):
-            for msg in reversed(msgs):
-                if isinstance(msg, dict) and str(msg.get("role") or "").lower() == "assistant":
-                    c = msg.get("content")
-                    if isinstance(c, str) and c and sha256_text(c) == sha: return c
+            for m in reversed(msgs):
+                if isinstance(m, dict) and str(m.get("role") or "").lower() == "assistant" and isinstance(c := m.get("content"), str) and c and sha256_text(c) == sha: return c
     except (sqlite3.Error, json.JSONDecodeError, UnicodeDecodeError, TypeError): pass
     return None
-
-
-def _has_target_sha(low: str, sha_low: str) -> bool:
-    return sha_low in low or (len(sha_low) >= 12 and sha_low[:12] in low) or any(sha_low.startswith(h) for h in re.findall(r"\b[0-9a-f]{7,39}\b", low))
-
-
-def _valid_row_blocks_owner(args_obj: Mapping[str, Any], oid: str, sha: str) -> bool:
-    pt = str(args_obj.get("prompt") or "")
-    owners = {(m.group(1) or m.group(2)).upper() for m in _PROMPT_EXPLICIT_OWNER_RE.finditer(pt)}
-    ro = args_obj.get("owner")
-    if isinstance(ro, str) and (mo := _OWNER_FIELD_RE.match(ro.strip())): owners.add(mo.group(1).upper())
-    if owners:
-        if oid not in owners: return False
-    elif not re.search(rf"\bOwner\s+{re.escape(oid)}\b", pt, re.IGNORECASE): return False
-    return _has_target_sha(f"{pt}\n{args_obj.get('release_sha') or ''}".lower(), sha.lower())
-
-
-def _corrupt_row_blocks_owner(raw_text: str, oid: str, sha: str) -> bool:
-    text = re.sub(r"\\u([0-9a-fA-F]{4})", lambda m: chr(int(m.group(1), 16)), raw_text or "")
-    low, sha_low = text.lower(), sha.lower()
-    owners = {m.group(1).upper() for m in re.finditer(r"(?:Role\s*:\s*Owner\s+|\\?['\"]?owner\\?['\"]?\s*:\s*\\?['\"]?|\bOwner\s+)([A-I])\b", text, re.IGNORECASE)}
-    has_t = _has_target_sha(low, sha_low)
-    if not owners: return has_t
-    if oid not in owners: return False
-    if len(owners) > 1 or has_t: return True
-    bound = {m.group(1).lower() for m in re.finditer(r"Release\s+SHA\s*:\s*([0-9a-fA-F]{40})\b", text, re.IGNORECASE)}
-    all_shas = {s.lower() for s in re.findall(r"\b[0-9a-fA-F]{40}\b", text)}
-    return len(bound) != 1 or len(re.findall(r"release\s+sha\s*:", low)) != 1 or all_shas != bound or sha_low in bound
+def _has_target_sha(low, sl):
+    return sl in low or (len(sl) >= 12 and sl[:12] in low) or any(sl.startswith(h) for h in re.findall(r"\b[0-9a-f]{7,39}\b", low))
+def _valid_row_blocks_owner(obj, oid, sha):
+    pt, ro = str(obj.get("prompt") or ""), obj.get("owner")
+    ow = {(m.group(1) or m.group(2)).upper() for m in _PROMPT_EXPLICIT_OWNER_RE.finditer(pt)}
+    if isinstance(ro, str) and (mo := _OWNER_FIELD_RE.match(ro.strip())): ow.add(mo.group(1).upper())
+    if (oid not in ow) if ow else (not re.search(rf"\bOwner\s+{re.escape(oid)}\b", pt, re.IGNORECASE)): return False
+    return _has_target_sha(f"{pt}\n{obj.get('release_sha') or ''}".lower(), sha.lower())
+def _corrupt_row_blocks_owner(raw, oid, sha):
+    txt = re.sub(r"\\u([0-9a-fA-F]{4})", lambda m: chr(int(m.group(1), 16)), raw or "")
+    low, sl = txt.lower(), sha.lower()
+    ow = {m.group(1).upper() for m in re.finditer(r"(?:Role\s*:\s*Owner\s+|\\?['\"]?owner\\?['\"]?\s*:\s*\\?['\"]?|\bOwner\s+)([A-I])\b", txt, re.IGNORECASE)}
+    ht = _has_target_sha(low, sl)
+    if not ow: return ht
+    if oid not in ow: return False
+    if len(ow) > 1 or ht: return True
+    bnd = {m.group(1).lower() for m in re.finditer(r"Release\s+SHA\s*:\s*([0-9a-fA-F]{40})\b", txt, re.IGNORECASE)}
+    return len(bnd) != 1 or len(re.findall(r"release\s+sha\s*:", low)) != 1 or {s.lower() for s in re.findall(r"\b[0-9a-fA-F]{40}\b", txt)} != bnd or sl in bnd

@@ -55,7 +55,12 @@ class CIQueueTimeoutError(RuntimeError):
 
 def _is_ci_queue_timeout(reasons: Sequence[str]) -> bool:
     cleaned = [str(r or "").strip() for r in (reasons or ()) if str(r or "").strip()]
-    return bool(cleaned) and all(r.startswith("timeout after ") for r in cleaned)
+    if not cleaned:
+        return False
+    return all(
+        r.startswith("timeout after ") or r.lower().endswith(":cancelled")
+        for r in cleaned
+    )
 
 
 @dataclass(frozen=True)
