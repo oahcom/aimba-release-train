@@ -22,7 +22,7 @@ from release_train_evidence_schema import (
     resolve_required_schema_version, sha256_text, validate_reviewer_prompt_bindings,
     validate_reviewer_receipt_digests, validate_schema_version_and_v2_fields, validate_session_ids,
     _GLOBAL_CONFLICT_RE, _HARD_VETO_RE, _NARRATIVE_CONFLICT_RE,
-    _corrupt_row_blocks_owner, _extract_verdict_conflict_block, _resolve_snapshot_reply, _valid_row_blocks_owner,
+    _crbo, _evcb, _rsr, _vrbo,
 )
 from release_train_forward_fix import parse_supersedes_commits, verify_supersedes_prompt_binding
 
@@ -83,11 +83,8 @@ def parse_strict_final_verdict(reply_text: str) -> Tuple[bool, str]:
         return False, "empty review reply"
 
     stripped_code = _strip_markdown_code(reply_text)
-    verdict_conflict_block = _extract_verdict_conflict_block(
-        stripped_code, _VERDICT_JSON_RE, _VERDICT_KV_LINE_RE, _NARRATIVE_SUMMARY_KV_LINE_RE,
-        _LEADING_VERDICT_TOKEN_RE, _STANDALONE_VERDICT_TOKENS, _normalize_verdict_value,
-    )
-    if _HARD_VETO_RE.search(stripped_code) or (verdict_conflict_block and _GLOBAL_CONFLICT_RE.search(verdict_conflict_block)):
+    vcb = _evcb(stripped_code, _VERDICT_JSON_RE, _VERDICT_KV_LINE_RE, _NARRATIVE_SUMMARY_KV_LINE_RE, _LEADING_VERDICT_TOKEN_RE, _STANDALONE_VERDICT_TOKENS, _normalize_verdict_value)
+    if _HARD_VETO_RE.search(stripped_code) or (vcb and _GLOBAL_CONFLICT_RE.search(vcb)):
         return False, "global negative or conditional verdict phrase detected"
 
     declarations: List[str] = []
@@ -151,7 +148,7 @@ def _resolve_verified_raw_reply(
             return None, f"{role} {sid} archive SHA256 tampered"
         return reply_bytes.decode("utf-8", errors="replace"), "archive_path"
 
-    snap_reply = _resolve_snapshot_reply(db_path, sid, expected_sha256)
+    snap_reply = _rsr(db_path, sid, expected_sha256)
     if snap_reply is not None:
         return snap_reply, "conversation_snapshot"
 
@@ -237,16 +234,10 @@ def verify_owner_session_in_sqlite(
             from release_train_common import extract_single_turn_gemini_create_row
             rows = extract_single_turn_gemini_create_row(cs_rows, total_sends)
             if rows is None:
-                for st, raw_cs_args, raw_cs_res in cs_rows:
-                    if st != "succeeded":
-                        continue
-                    for raw_blob in (raw_cs_args, raw_cs_res):
-                        try:
-                            cs_obj = json.loads(raw_blob or "{}")
-                        except (json.JSONDecodeError, TypeError, UnicodeDecodeError):
-                            continue
-                        if isinstance(cs_obj, dict) and str(cs_obj.get("provider") or "").strip().lower() == "gemini":
-                            return False, f"owner session {session_id} gemini provider must be single-turn session.create with 0 session.send turns (found {total_sends})"
+                for b in (x for st, a, r in cs_rows if st == "succeeded" for x in (a, r)):
+                    try: o = json.loads(b or "{}")
+                    except (json.JSONDecodeError, TypeError, UnicodeDecodeError): continue
+                    if isinstance(o, dict) and str(o.get("provider") or "").strip().lower() == "gemini": return False, f"owner session {session_id} gemini provider must be single-turn session.create with 0 session.send turns (found {total_sends})"
                 if total_sends != 1:
                     return False, f"owner session {session_id} must have exactly 1 cold-start session.send turn (found {total_sends})"
                 rows = con.execute(
@@ -356,14 +347,13 @@ def find_verified_owner_session_in_sqlite(
                     args_obj = None
                 if not isinstance(args_obj, dict):
                     raw_text = (raw_args.decode("utf-8", errors="ignore") if isinstance(raw_args, (bytes, bytearray)) else str(raw_args or "")).replace("\\r\\n", "\n").replace("\\n", "\n")
-                    if _corrupt_row_blocks_owner(raw_text, oid, release_sha):
+                    if _crbo(raw_text, oid, release_sha):
                         print(f"WARNING: fail-closed corrupt owner {oid} rowid={row_id}", file=sys.stderr)
                         return None
                     print(f"WARNING: skipping corrupt/non-dict arguments_json rowid={row_id}", file=sys.stderr)
                     continue
                 if op == "session.create" and str(args_obj.get("prompt") or "").strip().lower() in ("", "ping"):
-                    if _valid_row_blocks_owner(args_obj, oid, release_sha):
-                        return None
+                    if _vrbo(args_obj, oid, release_sha): return None
                     continue
                 prompt_text = str(args_obj.get("prompt") or "")
                 if (
@@ -371,7 +361,7 @@ def find_verified_owner_session_in_sqlite(
                     or hashlib.sha256(prompt_text.encode("utf-8")).hexdigest() != prompt_sha
                     or not _owner_prompt_matches(prompt_text, oid)
                 ):
-                    if _valid_row_blocks_owner(args_obj, oid, release_sha):
+                    if _vrbo(args_obj, oid, release_sha):
                         return None
                     continue
                 sid = str(raw_sid or "").strip()
