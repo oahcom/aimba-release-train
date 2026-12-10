@@ -28,6 +28,7 @@ if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
 from release_train_common import resolve_outcome_unknown_retries
+from release_train_gemini_receipts import dispatch_gemini_bridge_with_receipt
 
 DB_PATH = Path("/var/lib/so-mcp/work-items.sqlite3")
 SO_MCP_ROOT = "/srv/chatgpt-session-ops"
@@ -294,8 +295,6 @@ def _dispatch_gemini_single_turn(
     env: dict[str, str] | None = None,
     sleep_fn=time.sleep,
 ) -> tuple[str, str, str]:
-    from release_train_gemini_receipts import dispatch_gemini_bridge_with_receipt
-
     eff_env = dict(os.environ) if env is None else env
     if (eff_env.get("AIMBA_GEMINI_TRANSPORT") or "direct").strip().lower() != "so_mcp":
         db_path = Path(getattr(client, "database_path", DB_PATH) or DB_PATH)
