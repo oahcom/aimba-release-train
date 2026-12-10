@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import json
+import time
 from typing import Any, Callable, Dict, List
+
+from release_train_retry import compute_bounded_backoff
 
 
 def parse_check_runs(sha: str, out: str) -> List[Dict[str, Any]]:
@@ -62,6 +65,11 @@ def fetch_check_runs(
     run_with_retry: Callable[[List[str]], str],
     repo: str,
     sha: str,
+    *,
+    max_attempts: int = 3,
+    backoff_seconds: float = 0.2,
+    max_backoff_seconds: float = 5.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> List[Dict[str, Any]]:
     """Fetch every check-run page and fail closed on malformed or partial payloads.
 
@@ -71,7 +79,8 @@ def fetch_check_runs(
     each other (a check set can mutate mid-pagination); any remaining
     inconsistency raises instead of degrading to a partial list.
     """
-    for attempt in range(2):
+    attempts = max(1, int(max_attempts))
+    for attempt in range(1, attempts + 1):
         out = run_with_retry([
             "gh", "api", "--paginate", "--slurp",
             f"repos/{repo}/commits/{sha}/check-runs?per_page=100",
@@ -79,6 +88,11 @@ def fetch_check_runs(
         try:
             return parse_check_runs(sha, out)
         except ValueError:
-            if attempt == 1:
+            if attempt >= attempts:
                 raise
+            delay = compute_bounded_backoff(
+                attempt, base_seconds=backoff_seconds, max_seconds=max_backoff_seconds,
+            )
+            if delay > 0.0:
+                sleep_fn(delay)
     raise AssertionError("unreachable")

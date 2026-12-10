@@ -23,6 +23,15 @@ import time
 import uuid
 from pathlib import Path
 
+_CI_DIR = str(Path(__file__).resolve().parent)
+if _CI_DIR not in sys.path:
+    sys.path.insert(0, _CI_DIR)
+
+from release_train_retry import (
+    DEFAULT_SOMCP_MAX_BACKOFF_SECONDS, SoMcpRateLimitError, classify_somcp_error,
+    compute_bounded_backoff, resolve_somcp_rate_limit_retries,
+)
+
 DB_PATH = Path("/var/lib/so-mcp/work-items.sqlite3")
 SO_MCP_ROOT = "/srv/chatgpt-session-ops"
 TARGET_USER = "so-mcp"
@@ -179,9 +188,13 @@ def _poll_job(client, job_id: str, timeout_seconds: int = 1800, sleep_fn=time.sl
             return job
         if status == "failed":
             err = job.get("error")
-            err_code = str(err.get("code") or "") if isinstance(err, dict) else ""
+            err_dict = err if isinstance(err, dict) else None
+            err_code = str(err_dict.get("code") or "") if err_dict else ""
             detail = json.dumps(err or job, ensure_ascii=False)[:600]
-            if err_code == "OUTCOME_UNKNOWN":
+            kind, retry_after = classify_somcp_error(detail, err_code=err_code, err_dict=err_dict)
+            if kind == "rate_limit_cooldown":
+                raise SoMcpRateLimitError(f"so-mcp job {job_id} failed (rate-limit/cooldown): {detail}", retry_after_seconds=retry_after, err_code=err_code)
+            if kind == "outcome_unknown":
                 raise _OutcomeUnknownError(f"so-mcp job {job_id} failed: {detail}")
             raise RuntimeError(f"so-mcp job {job_id} failed: {detail}")
         if status in NON_TERMINAL_JOB_STATUSES:
@@ -293,27 +306,24 @@ def _dispatch_with_retry(
     allow_new_session_on_retry: bool = False,
     max_retries: int | None = None,
     backoff_seconds: float | None = None,
+    max_rate_limit_retries: int | None = None,
+    max_rate_limit_backoff_seconds: float | None = None,
     sleep_fn=time.sleep,
 ) -> tuple[str, str, str]:
-    retries = (
-        _resolve_outcome_unknown_retries(env)
-        if max_retries is None
-        else max(0, min(int(max_retries), MAX_OUTCOME_UNKNOWN_RETRIES))
-    )
-    backoff = (
-        DEFAULT_OUTCOME_UNKNOWN_BACKOFF_SECONDS
-        if backoff_seconds is None
-        else max(0.0, float(backoff_seconds))
-    )
+    retries = _resolve_outcome_unknown_retries(env) if max_retries is None else max(0, min(int(max_retries), MAX_OUTCOME_UNKNOWN_RETRIES))
+    rl_retries = resolve_somcp_rate_limit_retries(env, max_rate_limit_retries)
+    backoff = DEFAULT_OUTCOME_UNKNOWN_BACKOFF_SECONDS if backoff_seconds is None else max(0.0, float(backoff_seconds))
+    rl_max_backoff = DEFAULT_SOMCP_MAX_BACKOFF_SECONDS if max_rate_limit_backoff_seconds is None else max(0.0, float(max_rate_limit_backoff_seconds))
     fixed_cid = (reuse_session_id or "").strip()
     can_retry_new_session = (not fixed_cid) or allow_new_session_on_retry
     effective_retries = retries if can_retry_new_session else 0
+    ou_attempts, rl_attempts = 0, 0
 
-    for attempt in range(effective_retries + 1):
+    for attempt in range(effective_retries + rl_retries + 1):
         selected_account = _resolve_account(env) if attempt == 0 else DEFAULT_ACCOUNT
         acct = selected_account
         try:
-            if attempt == 0 and fixed_cid:
+            if fixed_cid and (attempt == 0 or not can_retry_new_session):
                 cid = fixed_cid
             else:
                 c_sub = client.enqueue(
@@ -347,18 +357,31 @@ def _dispatch_with_retry(
             reply_text = _read_full_last_assistant_message(client, cid)
             return cid, acct, reply_text
         except _OutcomeUnknownError as exc:
-            if attempt < effective_retries:
+            if ou_attempts < effective_retries:
+                ou_attempts += 1
                 print(
-                    f"chatgpt_eval_dispatch: OUTCOME_UNKNOWN on attempt {attempt + 1}/{effective_retries + 1} "
+                    f"chatgpt_eval_dispatch: OUTCOME_UNKNOWN on attempt {ou_attempts}/{effective_retries + 1} "
                     f"(account={acct}); retrying with fresh session",
                     file=sys.stderr,
                 )
                 if backoff > 0:
-                    sleep_fn(backoff * (attempt + 1))
+                    sleep_fn(backoff * ou_attempts)
                 continue
             raise RuntimeError(
-                f"so-mcp dispatch failed after {attempt + 1} attempt(s) due to OUTCOME_UNKNOWN: {exc}"
+                f"so-mcp dispatch failed after {ou_attempts + 1} attempt(s) due to OUTCOME_UNKNOWN: {exc}"
             ) from exc
+        except Exception as exc:
+            kind, retry_after = classify_somcp_error(exc)
+            if kind != "rate_limit_cooldown":
+                raise
+            if rl_attempts < rl_retries:
+                rl_attempts += 1
+                wait_s = compute_bounded_backoff(rl_attempts, base_seconds=backoff, max_seconds=rl_max_backoff, retry_after_seconds=retry_after)
+                print(f"chatgpt_eval_dispatch: so-mcp 429/cooldown on attempt {rl_attempts}/{rl_retries + 1} (account={acct}, wait={wait_s:.2f}s); backing off", file=sys.stderr)
+                if wait_s > 0:
+                    sleep_fn(wait_s)
+                continue
+            raise SoMcpRateLimitError(f"so-mcp dispatch Fail-Closed after {rl_attempts + 1} rate-limit/cooldown attempt(s): {exc}", attempts=rl_attempts + 1, retry_after_seconds=retry_after) from exc
 
     raise RuntimeError("so-mcp dispatch exhausted retries unexpectedly")
 
@@ -394,15 +417,14 @@ def main() -> int:
         "yes",
     )
     client = ChatGPTDirectClient.from_env(str(DB_PATH), execution_mode="gateway")
-    cid, acct, reply_text = _dispatch_with_retry(
-        client,
-        prompt,
-        env=env,
-        create_timeout=create_timeout,
-        send_timeout=send_timeout,
-        reuse_session_id=reuse_session_id,
-        allow_new_session_on_retry=allow_new_session_on_retry,
-    )
+    try:
+        cid, acct, reply_text = _dispatch_with_retry(
+            client, prompt, env=env, create_timeout=create_timeout, send_timeout=send_timeout,
+            reuse_session_id=reuse_session_id, allow_new_session_on_retry=allow_new_session_on_retry,
+        )
+    except SoMcpRateLimitError as exc:
+        print(f"chatgpt_eval_dispatch: Fail-Closed rate-limit/cooldown exhausted: {exc}", file=sys.stderr)
+        return 8
     if not reply_text:
         print(f"chatgpt_eval_dispatch: empty assistant reply for {cid}", file=sys.stderr)
         return 3

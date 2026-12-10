@@ -28,6 +28,7 @@ from gh_transient_retry import (
 )
 _DEFAULT_RUN_WITH_TRANSIENT_RETRY = run_with_transient_retry
 from release_train_check_runs import fetch_check_runs
+from release_train_retry import handle_check_runs_poll_error
 from release_train_integration import build_integration_protection_payload
 from release_train_selection import (
     BLOCKING_LABELS, CandidatePR, EJECTED_LABEL, READY_LABEL,
@@ -559,22 +560,17 @@ def wait_for_required_checks(
         try:
             runs = fetch_runs(sha)
             consecutive_timeouts = 0
-        except (TimeoutError, subprocess.TimeoutExpired) as exc:
-            consecutive_timeouts += 1
-            if consecutive_timeouts > max_transient_timeouts:
-                raise RuntimeError(
-                    f"transient timeout limit exceeded ({max_transient_timeouts}) for {sha[:12]}"
-                ) from exc
-            print(
-                f"WARNING: transient timeout ({consecutive_timeouts}/{max_transient_timeouts}) "
-                f"polling required checks for {sha[:12]}: {type(exc).__name__}",
-                file=sys.stderr,
+        except (TimeoutError, subprocess.TimeoutExpired, RuntimeError) as exc:
+            consecutive_timeouts, wait_s, warn = handle_check_runs_poll_error(
+                exc, sha, consecutive_transient=consecutive_timeouts,
+                max_transient=max_transient_timeouts, poll_interval_seconds=poll_interval_seconds,
             )
+            print(warn, file=sys.stderr)
             if clock_fn() >= deadline:
                 raise RuntimeError(
                     f"timeout after {timeout_seconds}s during check polling for {sha[:12]}"
                 ) from exc
-            sleep_fn(poll_interval_seconds)
+            sleep_fn(wait_s)
             continue
         except ValueError as exc:
             # Abort: a payload we cannot read says nothing about the PRs, and False feeds eject.

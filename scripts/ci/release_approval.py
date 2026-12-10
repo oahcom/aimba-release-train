@@ -56,6 +56,10 @@ try:
     from scripts.ci.release_train_owner_rejection import parse_rejection_scope
 except ImportError:
     from release_train_owner_rejection import parse_rejection_scope  # type: ignore[no-redef]
+try:
+    from scripts.ci.release_train_retry import DEFAULT_SOMCP_MAX_BACKOFF_SECONDS, classify_somcp_error, compute_bounded_backoff
+except ImportError:
+    from release_train_retry import DEFAULT_SOMCP_MAX_BACKOFF_SECONDS, classify_somcp_error, compute_bounded_backoff  # type: ignore[no-redef]
 
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent / "config" / "release-owners.json"
 DEFAULT_GLOBAL_CONTRACT_PATH = "14-ai-development/prompts/global/chatgpt-session-contract-v2.en.md"
@@ -927,7 +931,9 @@ def _is_retryable_owner_eval_error(exc: BaseException) -> bool:
     if not isinstance(exc, RuntimeError):
         return False
     msg = str(exc)
-    return not _OWNER_NON_TRANSIENT_ERROR_RE.search(msg) and _OWNER_TRANSIENT_ERROR_RE.search(msg) is not None
+    if _OWNER_NON_TRANSIENT_ERROR_RE.search(msg):
+        return False
+    return _OWNER_TRANSIENT_ERROR_RE.search(msg) is not None or classify_somcp_error(msg)[0] != "non_transient"
 
 
 def _call_owner_eval_single_attempt(eval_argv: Sequence[str], prompt: str) -> tuple[str, str]:
@@ -966,8 +972,13 @@ def dispatch_owner_eval_with_retry(
             if not _is_retryable_owner_eval_error(exc):
                 raise
             last_exc = exc
-            if attempt < attempts and retry_delay_seconds > 0:
-                sleep_fn(retry_delay_seconds * attempt)
+            if attempt < attempts:
+                _, retry_after = classify_somcp_error(exc)
+                wait_s = compute_bounded_backoff(
+                    attempt, base_seconds=retry_delay_seconds, max_seconds=DEFAULT_SOMCP_MAX_BACKOFF_SECONDS, retry_after_seconds=retry_after,
+                )
+                if wait_s > 0:
+                    sleep_fn(wait_s)
     fb_raw = (
         fallback_eval_cmd
         if fallback_eval_cmd is not None
