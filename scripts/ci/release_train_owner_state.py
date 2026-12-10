@@ -147,13 +147,11 @@ def _scan_chatgpt_jobs_canonical(
         r_sha = str(res_obj.get("reply_sha256") or res_obj.get("archive_sha256") or "").strip()
         if not UUID_SESSION_RE.match(sid) or res_obj.get("reply_state") != "captured" or not res_obj.get("receipt_durable") or not r_sha:
             continue
-        reply_text, src_or_err = _resolve_verified_raw_reply(
+        reply_text, _src_or_err = _resolve_verified_raw_reply(
             db_path=session_db, role="owner", sid=sid, expected_sha256=r_sha, res_obj=res_obj, evidence={},
         )
         if reply_text is None:
-            if "mismatch" in (src_or_err or "").lower():
-                return [], True
-            continue
+            return [], True
         parsed, _ = ra.parse_owner_approval(
             reply_text, expected_owner=oid, expected_sha=release_sha,
             expected_session_id=sid, require_expected_session_id=True,

@@ -384,6 +384,63 @@ class ReleaseTrainOwnerStateTest(unittest.TestCase):
         self.assertEqual(len(dispatched), 1)
         self.assertEqual(res2[0][1].session_id, sid_fresh)
 
+    def test_chatgpt_tampered_and_deleted_reject_archives_fail_closed_over_older_gemini_approve(self) -> None:
+        p1 = _make_prompt("B", self.s_old, "release-staging/split-2026-12-10-1111111111")
+        p2 = _make_prompt("B", self.s_old, "release-staging/split-2026-12-10-2222222222")
+        sid_gem_ok = "77777777-7777-4777-8777-777777777771"
+        sid_gpt_rej = "77777777-7777-4777-8777-777777777772"
+
+        self._insert_gemini_receipt(
+            sid=sid_gem_ok,
+            prompt=p1,
+            reply=_make_reply("B", self.s_old, "APPROVE"),
+            created_at="2026-12-10T10:00:00Z",
+        )
+        self._insert_chatgpt_row(
+            sid=sid_gpt_rej,
+            prompt=p2,
+            reply=_make_reply("B", self.s_old, "REJECT", session_id=sid_gpt_rej),
+            created_at="2026-12-10T10:05:00Z",
+        )
+        gpt_arch = self.archive_dir / f"{sid_gpt_rej}.txt"
+        self.assertTrue(gpt_arch.is_file())
+
+        # Baseline: newer ChatGPT REJECT blocks older Gemini APPROVE
+        self.assertIsNone(
+            rtos.find_reusable_owner_approval_in_receipts(
+                self.session_db,
+                release_sha=self.s_old,
+                expected_owner="B",
+                expected_prompt=p2,
+                owner_prompt_matcher=rte._owner_prompt_matches,
+            )
+        )
+
+        # Case 1: Tampered ChatGPT REJECT archive ("archive SHA256 tampered") MUST Fail-Closed -> None
+        gpt_arch.write_text("tampered chatgpt reject bytes\n", encoding="utf-8")
+        self.assertIsNone(
+            rtos.find_reusable_owner_approval_in_receipts(
+                self.session_db,
+                release_sha=self.s_old,
+                expected_owner="B",
+                expected_prompt=p2,
+                owner_prompt_matcher=rte._owner_prompt_matches,
+            )
+        )
+
+        # Case 2: Deleted ChatGPT REJECT archive ("archive_path missing: ...") MUST Fail-Closed -> None
+        gpt_arch.unlink()
+        self.assertFalse(gpt_arch.exists())
+        self.assertIsNone(
+            rtos.find_reusable_owner_approval_in_receipts(
+                self.session_db,
+                release_sha=self.s_old,
+                expected_owner="B",
+                expected_prompt=p2,
+                owner_prompt_matcher=rte._owner_prompt_matches,
+            )
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

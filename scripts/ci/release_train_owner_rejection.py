@@ -404,12 +404,27 @@ def _iter_manifest_base_pointer_values(node: Any, *, depth: int = 0) -> Iterator
 
 def _is_shallow_or_partial_repo(repo_dir: str) -> bool:
     shallow = _run_git(repo_dir, ["rev-parse", "--is-shallow-repository"])
-    if shallow.returncode == 0 and shallow.stdout.strip() == "true":
+    if shallow.returncode != 0:
+        raise RuntimeError(
+            f"Fail-Closed: git rev-parse --is-shallow-repository failed "
+            f"(rc={shallow.returncode}): {shallow.stderr.strip()}"
+        )
+    if shallow.stdout.strip().lower() == "true":
         return True
     partial = _run_git(repo_dir, ["config", "--get", "extensions.partialClone"])
+    if partial.returncode not in (0, 1):
+        raise RuntimeError(
+            f"Fail-Closed: git config --get extensions.partialClone failed "
+            f"(rc={partial.returncode}): {partial.stderr.strip()}"
+        )
     if partial.returncode == 0 and partial.stdout.strip():
         return True
     promisor = _run_git(repo_dir, ["config", "--get-regexp", r"^remote\..*\.promisor$"])
+    if promisor.returncode not in (0, 1):
+        raise RuntimeError(
+            f"Fail-Closed: git config --get-regexp promisor failed "
+            f"(rc={promisor.returncode}): {promisor.stderr.strip()}"
+        )
     return promisor.returncode == 0 and bool(promisor.stdout.strip())
 
 
@@ -426,7 +441,10 @@ def _collect_touched_manifest_paths(repo_dir: str, commits: Sequence[str]) -> Se
             ["-c", "core.quotePath=false", "diff-tree", "--no-commit-id", "--name-only", "-r", "--root", csha],
         )
         if proc.returncode != 0:
-            continue
+            raise RuntimeError(
+                f"Fail-Closed: git diff-tree failed scanning manifest paths for {csha[:12]} "
+                f"(rc={proc.returncode}): {proc.stderr.strip()}"
+            )
         for line in proc.stdout.splitlines():
             rel = line.strip()
             if _is_manifest_path(rel):
@@ -444,11 +462,21 @@ def _commits_touch_paths(repo_dir: str, commits: Sequence[str], target_paths: Se
             ["-c", "core.quotePath=false", "diff-tree", "--no-commit-id", "--name-only", "-r", "--root", csha],
         )
         if proc.returncode != 0:
-            continue
+            raise RuntimeError(
+                f"Fail-Closed: git diff-tree failed checking touched paths for {csha[:12]} "
+                f"(rc={proc.returncode}): {proc.stderr.strip()}"
+            )
         for line in proc.stdout.splitlines():
             if line.strip() in target_paths:
                 return True
     return False
+
+
+_MISSING_GIT_OBJECT_ERR_TOKENS = (
+    "not a valid object name",
+    "could not get object info",
+    "bad file",
+)
 
 
 def _find_manifest_base_pointer_violations(
@@ -459,13 +487,18 @@ def _find_manifest_base_pointer_violations(
 ) -> Set[str]:
     """Pure read-only Git+YAML manifest base-pointer verifier (zero execution of untrusted candidate scripts)."""
     if _is_shallow_or_partial_repo(repo_dir):
-        return set()
+        raise RuntimeError(
+            "Fail-Closed: manifest base-pointer validation requires complete repository history (shallow/partial clone)"
+        )
     ls_proc = _run_git(
         repo_dir,
         ["-c", "core.quotePath=false", "ls-tree", "-r", "--name-only", "-z", head_sha, "--", _MANIFEST_ROOT],
     )
     if ls_proc.returncode != 0:
-        return set()
+        raise RuntimeError(
+            f"Fail-Closed: git ls-tree failed for {head_sha[:12]} "
+            f"(rc={ls_proc.returncode}): {ls_proc.stderr.strip()}"
+        )
     manifests = sorted(
         path for path in ls_proc.stdout.split("\0") if path and _is_manifest_path(path)
     )
@@ -475,13 +508,18 @@ def _find_manifest_base_pointer_violations(
     for manifest_path in manifests:
         blob = _run_git(repo_dir, ["show", f"{head_sha}:{manifest_path}"])
         if blob.returncode != 0:
-            continue
+            raise RuntimeError(
+                f"Fail-Closed: git show failed for {head_sha[:12]}:{manifest_path} "
+                f"(rc={blob.returncode}): {blob.stderr.strip()}"
+            )
         import yaml
 
         try:
             doc = yaml.safe_load(blob.stdout)
-        except yaml.YAMLError:
-            continue
+        except yaml.YAMLError as exc:
+            raise RuntimeError(
+                f"Fail-Closed: failed to parse manifest YAML {manifest_path}: {exc}"
+            ) from exc
         if not isinstance(doc, Mapping):
             continue
         repo_id = _normalize_manifest_repository(doc.get("repository"))
@@ -495,13 +533,27 @@ def _find_manifest_base_pointer_violations(
                 continue
             sha = declared.lower()
             obj_type = _run_git(repo_dir, ["cat-file", "-t", sha])
-            if obj_type.returncode != 0 or obj_type.stdout.strip() != "commit":
+            if obj_type.returncode != 0:
+                err_lower = (obj_type.stderr or "").lower()
+                if any(tok in err_lower for tok in _MISSING_GIT_OBJECT_ERR_TOKENS):
+                    offending.add(manifest_path)
+                    break
+                raise RuntimeError(
+                    f"Fail-Closed: git cat-file failed for {sha[:12]} in {manifest_path} "
+                    f"(rc={obj_type.returncode}): {obj_type.stderr.strip()}"
+                )
+            if obj_type.stdout.strip() != "commit":
                 offending.add(manifest_path)
                 break
             anc = _run_git(repo_dir, ["merge-base", "--is-ancestor", sha, head_sha])
             if anc.returncode == 1:
                 offending.add(manifest_path)
                 break
+            if anc.returncode != 0:
+                raise RuntimeError(
+                    f"Fail-Closed: git merge-base failed checking {sha[:12]} <= {head_sha[:12]} "
+                    f"in {manifest_path} (rc={anc.returncode}): {anc.stderr.strip()}"
+                )
     return offending
 
 
@@ -621,9 +673,10 @@ def prescreen_manifest_base_pointers(
     recorded_prs: Set[int] = set()
 
     surviving = list(candidates)
-    for _ in range(max(1, int(max_passes))):
+    passes = max(1, int(max_passes))
+    for _ in range(passes):
         if not surviving:
-            break
+            return [], isolated_records
         head_sha, replayed, cascade = isolate_and_replay_with_cascade_recovery(
             candidates,
             rejected_prs=sorted(excluded_set),
@@ -642,7 +695,7 @@ def prescreen_manifest_base_pointers(
                 isolated_records.append(item)
         surviving = replayed
         if not surviving or head_sha == clean_base:
-            break
+            return surviving, isolated_records
 
         active_manifest_paths: Set[str] = set()
         for cand in surviving:
@@ -661,18 +714,24 @@ def prescreen_manifest_base_pointers(
             for cand in surviving
             if touched_manifests_by_pr.get(int(cand.pr_number), set()) & offending_paths
         ]
+        paths_label = ", ".join(sorted(offending_paths)[:6])
         if not offending_prs:
-            break
+            raise RuntimeError(
+                f"Fail-Closed: unresolved manifest base-pointer violations remain "
+                f"(unmapped manifests: {paths_label})"
+            )
 
         expanded = expand_rejected_prs_for_atomic_bundles(
             offending_prs, surviving, repo_dir=repo_dir
         )
         newly_added = [pr for pr in expanded if pr not in excluded_set]
         if not newly_added:
-            break
+            raise RuntimeError(
+                f"Fail-Closed: unresolved manifest base-pointer violations remain "
+                f"(no newly isolatable PRs for: {paths_label})"
+            )
         direct_offenders = set(offending_prs)
         offender_label = ", ".join(f"#{n}" for n in sorted(direct_offenders))
-        paths_label = ", ".join(sorted(offending_paths)[:6])
         for pr_num in newly_added:
             excluded_set.add(pr_num)
             if pr_num not in recorded_prs:
@@ -698,4 +757,10 @@ def prescreen_manifest_base_pointers(
                 )
         surviving = [c for c in surviving if int(c.pr_number) not in excluded_set]
 
-    return surviving, isolated_records
+    if not surviving:
+        return [], isolated_records
+    remaining_label = ", ".join(f"#{int(c.pr_number)}" for c in surviving[:8])
+    raise RuntimeError(
+        f"Fail-Closed: unresolved manifest base-pointer violations remain after max_passes ({passes}); "
+        f"unverified surviving PR(s): {remaining_label}"
+    )
