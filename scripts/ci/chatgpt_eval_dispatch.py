@@ -310,6 +310,88 @@ def _read_full_last_assistant_message(client, conversation_id: str) -> str:
     return "".join(chunks)
 
 
+def _resolve_or_create_session(
+    client,
+    *,
+    selected_account: str,
+    fixed_cid: str,
+    create_timeout: int,
+    sleep_fn,
+) -> tuple[str, str]:
+    if fixed_cid:
+        return fixed_cid, selected_account
+    c_sub = client.enqueue(
+        principal_id=PRINCIPAL_ID,
+        tenant_id=TENANT_ID,
+        operation="session.create",
+        arguments={"account": selected_account, "prompt": "ping", "work_item_id": None},
+        idempotency_key=str(uuid.uuid4()),
+    )
+    c_job = _poll_job(client, c_sub["job_id"], timeout_seconds=create_timeout, sleep_fn=sleep_fn)
+    c_res = c_job.get("result") or {}
+    cid = str(c_res.get("conversation_id") or c_job.get("conversation_id") or "").strip()
+    resolved_acct = str(c_res.get("account") or c_job.get("resolved_account") or "").strip()
+    acct = resolved_acct if (resolved_acct and resolved_acct.lower() != "unknown") else selected_account
+    if not cid:
+        raise RuntimeError(f"session.create succeeded without conversation_id: {c_job}")
+    return cid, acct
+
+
+def _send_and_read_reply(
+    client,
+    *,
+    cid: str,
+    send_account: str,
+    prompt: str,
+    send_timeout: int,
+    sleep_fn,
+) -> str:
+    s_sub = client.enqueue(
+        principal_id=PRINCIPAL_ID,
+        tenant_id=TENANT_ID,
+        operation="session.send",
+        arguments={
+            "account": send_account,
+            "conversation_id": cid,
+            "prompt": prompt,
+        },
+        idempotency_key=str(uuid.uuid4()),
+    )
+    _poll_job(client, s_sub["job_id"], timeout_seconds=send_timeout, sleep_fn=sleep_fn)
+    return _read_full_last_assistant_message(client, cid)
+
+
+def _handle_rate_limit_backoff(
+    exc: _SoMcpRateLimitError,
+    *,
+    rl_retries_used: int,
+    attempt: int,
+    effective_retries: int,
+    max_cooldown_wait: float,
+    backoff: float,
+    sleep_fn,
+) -> int:
+    wait = exc.retry_after_seconds
+    if wait is not None and wait > max_cooldown_wait:
+        raise _SoMcpRateLimitError(
+            f"Fail-Closed so-mcp cooldown ({wait:.1f}s > max_wait={max_cooldown_wait:.1f}s): {exc}",
+            error_code=exc.error_code,
+            retry_after_seconds=wait,
+        ) from exc
+    if rl_retries_used >= DEFAULT_RATE_LIMIT_RETRIES or attempt >= effective_retries:
+        raise
+    rl_retries_used += 1
+    delay = min(max_cooldown_wait, wait if wait is not None else backoff * rl_retries_used)
+    print(
+        f"chatgpt_eval_dispatch: rate-limited ({exc.error_code}); "
+        f"bounded backoff {delay:.1f}s (retry {rl_retries_used}/{DEFAULT_RATE_LIMIT_RETRIES})",
+        file=sys.stderr,
+    )
+    if delay > 0:
+        sleep_fn(delay)
+    return rl_retries_used
+
+
 def _dispatch_with_retry(
     client,
     prompt: str,
@@ -346,72 +428,45 @@ def _dispatch_with_retry(
         selected_account = _resolve_account(env) if attempt == 0 else DEFAULT_ACCOUNT
         acct = selected_account
         try:
-            if attempt == 0 and fixed_cid:
-                cid = fixed_cid
-            else:
-                c_sub = client.enqueue(
-                    principal_id=PRINCIPAL_ID,
-                    tenant_id=TENANT_ID,
-                    operation="session.create",
-                    arguments={"account": selected_account, "prompt": "ping", "work_item_id": None},
-                    idempotency_key=str(uuid.uuid4()),
-                )
-                c_job = _poll_job(client, c_sub["job_id"], timeout_seconds=create_timeout, sleep_fn=sleep_fn)
-                c_res = c_job.get("result") or {}
-                cid = str(c_res.get("conversation_id") or c_job.get("conversation_id") or "").strip()
-                resolved_acct = str(c_res.get("account") or c_job.get("resolved_account") or "").strip()
-                acct = resolved_acct if (resolved_acct and resolved_acct.lower() != "unknown") else selected_account
-                if not cid:
-                    raise RuntimeError(f"session.create succeeded without conversation_id: {c_job}")
-
-            send_account = acct if (acct and acct.lower() != "unknown") else selected_account
-            s_sub = client.enqueue(
-                principal_id=PRINCIPAL_ID,
-                tenant_id=TENANT_ID,
-                operation="session.send",
-                arguments={
-                    "account": send_account,
-                    "conversation_id": cid,
-                    "prompt": prompt,
-                },
-                idempotency_key=str(uuid.uuid4()),
+            cid, acct = _resolve_or_create_session(
+                client,
+                selected_account=selected_account,
+                fixed_cid=fixed_cid if attempt == 0 else "",
+                create_timeout=create_timeout,
+                sleep_fn=sleep_fn,
             )
-            _poll_job(client, s_sub["job_id"], timeout_seconds=send_timeout, sleep_fn=sleep_fn)
-            reply_text = _read_full_last_assistant_message(client, cid)
+            send_account = acct if (acct and acct.lower() != "unknown") else selected_account
+            reply_text = _send_and_read_reply(
+                client,
+                cid=cid,
+                send_account=send_account,
+                prompt=prompt,
+                send_timeout=send_timeout,
+                sleep_fn=sleep_fn,
+            )
             return cid, acct, reply_text
         except _OutcomeUnknownError as exc:
-            if attempt < effective_retries:
-                print(
-                    f"chatgpt_eval_dispatch: OUTCOME_UNKNOWN on attempt {attempt + 1}/{effective_retries + 1} "
-                    f"(account={acct}); retrying with fresh session",
-                    file=sys.stderr,
-                )
-                if backoff > 0:
-                    sleep_fn(backoff * (attempt + 1))
-                continue
-            raise RuntimeError(
-                f"so-mcp dispatch failed after {attempt + 1} attempt(s) due to OUTCOME_UNKNOWN: {exc}"
-            ) from exc
-        except _SoMcpRateLimitError as exc:
-            wait = exc.retry_after_seconds
-            if wait is not None and wait > max_cooldown_wait:
-                raise _SoMcpRateLimitError(
-                    f"Fail-Closed so-mcp cooldown ({wait:.1f}s > max_wait={max_cooldown_wait:.1f}s): {exc}",
-                    error_code=exc.error_code,
-                    retry_after_seconds=wait,
+            if attempt >= effective_retries:
+                raise RuntimeError(
+                    f"so-mcp dispatch failed after {attempt + 1} attempt(s) due to OUTCOME_UNKNOWN: {exc}"
                 ) from exc
-            if rl_retries_used >= DEFAULT_RATE_LIMIT_RETRIES or attempt >= effective_retries:
-                raise
-            rl_retries_used += 1
-            delay = min(max_cooldown_wait, wait if wait is not None else backoff * rl_retries_used)
             print(
-                f"chatgpt_eval_dispatch: rate-limited ({exc.error_code}); "
-                f"bounded backoff {delay:.1f}s (retry {rl_retries_used}/{DEFAULT_RATE_LIMIT_RETRIES})",
+                f"chatgpt_eval_dispatch: OUTCOME_UNKNOWN on attempt {attempt + 1}/{effective_retries + 1} "
+                f"(account={acct}); retrying with fresh session",
                 file=sys.stderr,
             )
-            if delay > 0:
-                sleep_fn(delay)
-            continue
+            if backoff > 0:
+                sleep_fn(backoff * (attempt + 1))
+        except _SoMcpRateLimitError as exc:
+            rl_retries_used = _handle_rate_limit_backoff(
+                exc,
+                rl_retries_used=rl_retries_used,
+                attempt=attempt,
+                effective_retries=effective_retries,
+                max_cooldown_wait=max_cooldown_wait,
+                backoff=backoff,
+                sleep_fn=sleep_fn,
+            )
 
     raise RuntimeError("so-mcp dispatch exhausted retries unexpectedly")
 
