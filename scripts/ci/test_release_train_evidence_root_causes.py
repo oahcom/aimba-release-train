@@ -83,4 +83,19 @@ class TestTrackBRootCauses(unittest.TestCase):
    con.executemany(f"UPDATE {SN} SET messages_json=? WHERE conversation_id=?", [(_sn("BAD" + FV), S1), (b"\xff\xfe{bad", S2)]); con.commit(); con.close()
    rv = lambda r, s, sh, e: rte._resolve_verified_raw_reply(db_path=db, role=r, sid=s, expected_sha256=sh, res_obj={}, evidence=e)
    N(rv(r1k, S1, h1, {})[0]); E(rv(r2k, S2, h2, {f"{r2k}_reply": r2}), (r2, "inline_evidence")); N(rv(r2k, S2, h2, {})[0])
+ def test_p04_snapshot_reuses_caller_connection(self):
+  from unittest import mock
+  h, repo, r1k, r2k = "e" * 40, "o/r", "reviewer_1", "reviewer_2"
+  p1, p2, r1, r2 = f"Review {repo} PR #99 {h}", f"Audit {repo} PR #99 {h}", "R1." + FV, "R2." + FV
+  h1, h2 = s256(r1), s256(r2)
+  with tempfile.TemporaryDirectory() as td:
+   db = Path(td) / "w.db"
+   _db(db, [r for s, pr, sh in ((S1, p1, h1), (S2, p2, h2)) for r in ((s, SC, OK, "{}", "{}"), (s, SS, OK, _pr(pr), _cap(sh)))], [(S1, _sn(r1)), (S2, _sn(r2))]).close()
+   ev = {"head_sha": h, "worker_session": "gemini-w01", r1k: S1, r2k: S2, "verdict": f"{AP}_2X", **{f"reviewer_{i}_{k}": v for i, p, r, s in ((1, p1, r1, h1), (2, p2, r2, h2)) for k, v in (("prompt_sha256", s256(p)), ("reply_sha256", s), ("reply", r))}}
+   m = rte.render_review_evidence_marker(ev)
+   real_connect = sqlite3.connect
+   with mock.patch("sqlite3.connect", wraps=real_connect) as spy_connect:
+    ok, rsn = rte.verify_review_evidence([m], h, session_verifier=rte.make_sqlite_session_verifier(db, repo=repo), pr_number=99, repo=repo, min_schema_version=rte.EVIDENCE_SCHEMA_V2)
+   self.assertTrue(ok, rsn)
+   self.assertEqual(spy_connect.call_count, 1)
 if __name__ == "__main__": unittest.main()

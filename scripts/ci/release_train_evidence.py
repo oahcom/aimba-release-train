@@ -133,6 +133,7 @@ def _resolve_verified_raw_reply(
     expected_sha256: str,
     res_obj: Dict[str, Any],
     evidence: Dict[str, str],
+    con: Optional[sqlite3.Connection] = None,
 ) -> Tuple[Optional[str], str]:
     """Resolve raw reply text from a verifiable source and require exact SHA256 match (Fail-Closed)."""
     archive_path = str(res_obj.get("archive_path") or "").strip()
@@ -148,7 +149,7 @@ def _resolve_verified_raw_reply(
             return None, f"{role} {sid} archive SHA256 tampered"
         return reply_bytes.decode("utf-8", errors="replace"), "archive_path"
 
-    snap_reply = _rsr(db_path, sid, expected_sha256)
+    snap_reply = _rsr(db_path, sid, expected_sha256, con=con)
     if snap_reply is not None:
         return snap_reply, "conversation_snapshot"
 
@@ -284,6 +285,7 @@ def verify_owner_session_in_sqlite(
                 expected_sha256=r_sha,
                 res_obj=latest_res_obj,
                 evidence={"owner_reply": comment_body},
+                con=con,
             )
             if reply_text is None:
                 return False, src_or_err
@@ -379,7 +381,7 @@ def find_verified_owner_session_in_sqlite(
                 if res_obj.get("reply_state") != "captured" or not res_obj.get("receipt_durable") or not r_sha:
                     return None
                 reply_text, _ = _resolve_verified_raw_reply(
-                    db_path=db_path, role="owner", sid=sid, expected_sha256=r_sha, res_obj=res_obj, evidence={},
+                    db_path=db_path, role="owner", sid=sid, expected_sha256=r_sha, res_obj=res_obj, evidence={}, con=con,
                 )
                 if reply_text is None:
                     return None
@@ -452,6 +454,7 @@ def extract_reviewer_receipt_from_sqlite(
     reply_text, src_or_err = _resolve_verified_raw_reply(
         db_path=db_path, role=role, sid=sid, expected_sha256=r_sha,
         res_obj=latest_res_obj, evidence={f"{role}_reply": inline_reply} if inline_reply else {},
+        con=con,
     )
     if reply_text is None:
         return None, src_or_err

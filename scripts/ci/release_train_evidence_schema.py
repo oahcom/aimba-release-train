@@ -405,12 +405,13 @@ def _evcb(text, jr, kr, sr, lr, tks, nrm):
    else: sb = None
   if iv or _hv(ls): out.extend(ls)
  return "\n".join(out)
-def _rsr(db, sid, sha):
- if not db.is_file(): return None
+def _rsr(db, sid, sha, con=None):
+ if con is None and not db.is_file(): return None
  try:
-  sc = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5.0)
+  sc = con if con is not None else sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5.0)
   try: row = sc.execute("SELECT messages_json FROM chatgpt_conversation_snapshots WHERE conversation_id = ? LIMIT 1", (sid,)).fetchone()
-  finally: sc.close()
+  finally:
+   if con is None: sc.close()
   msgs = json.loads(row[0]) if row and row[0] else None
   if isinstance(msgs, list):
    for m in reversed(msgs):
