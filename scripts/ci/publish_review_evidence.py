@@ -37,6 +37,7 @@ from release_train_evidence import (
 from release_train_forward_fix import parse_supersedes_commits
 
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_EVIDENCE_MARKER_PREFIX = "<!-- AIMBA_REVIEW_EVIDENCE:"
 
 
 class PublishEvidenceError(RuntimeError):
@@ -104,18 +105,56 @@ def render_evidence_comment(
     if isinstance(sup, list) and sup:
         lines.append("- Supersedes commits: " + ", ".join(sup))
     lines.extend(["", marker])
-    return "\n".join(lines) + "\n"
+    rendered = "\n".join(lines) + "\n"
+    _assert_no_backticked_session_ids(rendered, payload)
+    return rendered
 
 
 def _assert_no_backticked_session_ids(comment_body: str, payload: Dict[str, Any]) -> None:
-    """Fail-Closed guard ensuring ChatGPT session IDs are never wrapped in backticks."""
+    """Fail-Closed guard ensuring ChatGPT session IDs are never wrapped in backticks in the summary."""
+    summary_section = comment_body.split(_EVIDENCE_MARKER_PREFIX, 1)[0]
     for key in ("worker_session", "reviewer_1", "reviewer_2"):
         sid = str(payload.get(key) or "").strip()
         if not sid:
             continue
-        if key in ("reviewer_1", "reviewer_2") or UUID_SESSION_RE.fullmatch(sid):
-            if f"`{sid}`" in comment_body:
-                raise PublishEvidenceError(f"rendered comment must not wrap ChatGPT {key} in backticks")
+        if (key in ("reviewer_1", "reviewer_2") or UUID_SESSION_RE.fullmatch(sid)) and f"`{sid}`" in summary_section:
+            raise PublishEvidenceError(f"rendered comment must not wrap ChatGPT {key} in backticks")
+
+
+def _read_receipts_from_sqlite(
+    con: sqlite3.Connection,
+    db_path: Path,
+    *,
+    worker: str,
+    worker_is_uuid: bool,
+    rev1: str,
+    rev2: str,
+    clean_sha: str,
+    pr_number: Optional[int],
+    repo: Optional[str],
+    sup_list: Tuple[str, ...],
+    integration_commit_sha: Optional[str],
+) -> Tuple[Optional[Dict[str, Dict[str, str]]], str]:
+    """Read worker execution check and both reviewer receipts from an open read-only SQLite connection."""
+    if worker_is_uuid and not con.execute(
+        "SELECT 1 FROM chatgpt_jobs WHERE conversation_id = ? AND operation = 'session.send' AND status = 'succeeded' LIMIT 1",
+        (worker,),
+    ).fetchone():
+        return None, f"worker_session {worker} has no succeeded execution record in so-mcp"
+    receipts: Dict[str, Dict[str, str]] = {}
+    for role, sid in (("reviewer_1", rev1), ("reviewer_2", rev2)):
+        receipt, reason = extract_reviewer_receipt_from_sqlite(
+            con, db_path, role=role, sid=sid, head_sha=clean_sha,
+            pr_number=pr_number, repo=repo,
+            supersedes_commits=sup_list,
+            integration_commit_sha=integration_commit_sha,
+        )
+        if receipt is None:
+            return None, reason
+        receipts[role] = receipt
+    if receipts["reviewer_1"]["reply_sha256"] == receipts["reviewer_2"]["reply_sha256"]:
+        return None, "reviewer_1 and reviewer_2 share identical reply_sha256 (duplicated review output)"
+    return receipts, "ok"
 
 
 def collect_canonical_review_evidence(
@@ -150,28 +189,25 @@ def collect_canonical_review_evidence(
     try:
         con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
         try:
-            if worker_is_uuid and not con.execute(
-                "SELECT 1 FROM chatgpt_jobs WHERE conversation_id = ? AND operation = 'session.send' AND status = 'succeeded' LIMIT 1",
-                (worker,),
-            ).fetchone():
-                return None, f"worker_session {worker} has no succeeded execution record in so-mcp"
-            receipts: Dict[str, Dict[str, str]] = {}
-            for role, sid in (("reviewer_1", rev1), ("reviewer_2", rev2)):
-                receipt, reason = extract_reviewer_receipt_from_sqlite(
-                    con, db_path, role=role, sid=sid, head_sha=clean_sha,
-                    pr_number=pr_number, repo=repo,
-                    supersedes_commits=sup_list or (),
-                    integration_commit_sha=integration_commit_sha,
-                )
-                if receipt is None:
-                    return None, reason
-                receipts[role] = receipt
-            if receipts["reviewer_1"]["reply_sha256"] == receipts["reviewer_2"]["reply_sha256"]:
-                return None, "reviewer_1 and reviewer_2 share identical reply_sha256 (duplicated review output)"
+            receipts, read_reason = _read_receipts_from_sqlite(
+                con,
+                db_path,
+                worker=worker,
+                worker_is_uuid=worker_is_uuid,
+                rev1=rev1,
+                rev2=rev2,
+                clean_sha=clean_sha,
+                pr_number=pr_number,
+                repo=repo,
+                sup_list=sup_list or (),
+                integration_commit_sha=integration_commit_sha,
+            )
         finally:
             con.close()
     except sqlite3.Error as exc:
         return None, f"session provenance DB read error: {exc}"
+    if receipts is None:
+        return None, read_reason
 
     payload: Dict[str, Any] = {
         "head_sha": clean_sha,

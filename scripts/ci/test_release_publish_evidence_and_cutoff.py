@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -428,17 +429,74 @@ class TestNonRetroactiveSchemaCutoff(unittest.TestCase):
             )
             self.assertTrue(ok_post_canon)
 
-            # select_eligible_prs: pre-cutoff PR passes with V1; post-cutoff PR requires V2.
+            # select_eligible_prs: before cutoff, pre-cutoff PR passes with V1 while post-cutoff PR requires V2.
             all_green = {r: "success" for r in sel.REQUIRED_CHECKS}
             pr_old = sel.CandidatePR(105, "old", head_sha, "2026-12-10T05:59:59Z", False, [], all_green, [legacy_comment])
             pr_new_bad = sel.CandidatePR(105, "new bad", head_sha, "2026-12-10T06:00:00Z", False, [], all_green, [legacy_comment])
             pr_new_ok = sel.CandidatePR(105, "new ok", head_sha, "2026-12-10T06:00:00Z", False, [], all_green, [canonical_comment])
 
-            elig, skip = sel.select_eligible_prs([pr_old, pr_new_bad, pr_new_ok], session_verifier=verifier)
+            elig, skip = sel.select_eligible_prs(
+                [pr_old, pr_new_bad, pr_new_ok],
+                session_verifier=verifier,
+                now=datetime(2026, 12, 10, 5, 59, 59, tzinfo=timezone.utc),
+            )
             self.assertEqual([p.title for p in elig], ["old", "new ok"])
             self.assertEqual(len(skip), 1)
             self.assertIn("schema v2", skip[0][1])
 
+    def test_cross_cutoff_pr_boarding_post_cutoff_requires_v2(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            head_sha = "4" * 40
+            db_path = root / "work-items.sqlite3"
+            _create_so_mcp_db(db_path, head_sha=head_sha, pr_number=115)
+            verifier = ev.make_sqlite_session_verifier(db_path, repo=REPO)
+            legacy_comment = self._legacy_v1_marker(head_sha)
+            _, canonical_comment = pub.build_and_verify_evidence_comment(
+                db_path=db_path, repo=REPO, pr_number=115, head_sha=head_sha,
+                worker_session=WORKER_UUID, reviewer_1=REV1_UUID, reviewer_2=REV2_UUID,
+            )
+            all_green = {r: "success" for r in sel.REQUIRED_CHECKS}
+            pr_v1 = sel.CandidatePR(115, "pre-cutoff-created v1", head_sha, "2026-12-10T05:00:00Z", False, [], all_green, [legacy_comment])
+            pr_v2 = sel.CandidatePR(115, "pre-cutoff-created v2", head_sha, "2026-12-10T05:00:00Z", False, [], all_green, [canonical_comment])
+
+            post_cutoff_now = datetime(2026, 12, 10, 6, 0, 0, tzinfo=timezone.utc)
+            elig, skip = sel.select_eligible_prs([pr_v1, pr_v2], session_verifier=verifier, now=post_cutoff_now)
+            self.assertEqual([p.title for p in elig], ["pre-cutoff-created v2"])
+            self.assertEqual(len(skip), 1)
+            self.assertIn("schema v2", skip[0][1])
+
+    def test_backticked_session_in_reviewer_reply_allowed_but_summary_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            head_sha = "5" * 40
+            db_path = root / "work-items.sqlite3"
+            _create_so_mcp_db(
+                db_path,
+                head_sha=head_sha,
+                pr_number=116,
+                r1_reply=f"Audited worker `{WORKER_UUID}` thoroughly.\nFinal Verdict: APPROVE\n",
+            )
+            payload, comment_body = pub.build_and_verify_evidence_comment(
+                db_path=db_path,
+                repo=REPO,
+                pr_number=116,
+                head_sha=head_sha,
+                worker_session=WORKER_UUID,
+                reviewer_1=REV1_UUID,
+                reviewer_2=REV2_UUID,
+            )
+            rendered = pub.render_evidence_comment(payload, repo=REPO, pr_number=116)
+            self.assertEqual(rendered, comment_body)
+            self.assertIn(f"`{WORKER_UUID}`", rendered.split("<!-- AIMBA_REVIEW_EVIDENCE:", 1)[1])
+
+            bad_summary = rendered.replace(
+                f"- Worker session: {WORKER_UUID}",
+                f"- Worker session: `{WORKER_UUID}`",
+                1,
+            )
+            with self.assertRaises(pub.PublishEvidenceError):
+                pub._assert_no_backticked_session_ids(bad_summary, payload)
 
 
     def test_pr_gate_accepts_supersedes_publisher_output_and_rejects_bad_extras(self) -> None:

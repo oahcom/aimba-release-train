@@ -144,15 +144,33 @@ def resolve_required_schema_version(
     return max(floor_ver, cutoff_ver), None
 
 
-def validate_schema_version_and_v2_fields(
+def resolve_selection_commit_timestamp(
+    created_at: str,
+    now: Optional[datetime] = None,
+) -> str:
+    """Compute effective boarding timestamp max(created_at, now_utc) for cutoff checks."""
+    cleaned = str(created_at or "").strip()
+    if not cleaned:
+        return ""
+    try:
+        created_dt = _parse_utc_timestamp(cleaned)
+    except ValueError:
+        return cleaned
+    if now is None:
+        now_utc = datetime.now(timezone.utc)
+    else:
+        if now.tzinfo is None or now.utcoffset() is None:
+            raise ValueError("now must be timezone-aware")
+        now_utc = now.astimezone(timezone.utc)
+    effective_dt = max(created_dt, now_utc)
+    return effective_dt.isoformat().replace("+00:00", "Z")
+
+
+def _resolve_effective_schema_version(
     obj: Dict[str, Any],
-    head_sha: str,
     required_ver: int,
-    *,
-    strict_verdict_fn: Any = None,
-) -> Tuple[bool, str]:
-    """Validate optional schema_version (no downgrade) and enforce V2 canonical 11-field rules."""
-    effective_ver = required_ver
+) -> Tuple[Optional[int], str]:
+    """Validate optional declared schema_version and forbid downgrade below required_ver."""
     if "schema_version" in obj and obj["schema_version"] is not None:
         declared = obj["schema_version"]
         if (
@@ -160,17 +178,23 @@ def validate_schema_version_and_v2_fields(
             or not isinstance(declared, int)
             or not (EVIDENCE_SCHEMA_V1 <= declared <= LATEST_EVIDENCE_SCHEMA_VERSION)
         ):
-            return False, f"invalid evidence schema_version {declared!r}"
+            return None, f"invalid evidence schema_version {declared!r}"
         if declared < required_ver:
-            return False, (
+            return None, (
                 f"evidence schema_version {declared} is below required v{required_ver} "
                 "(cannot downgrade past cutoff)"
             )
-        effective_ver = max(required_ver, declared)
+        return max(required_ver, declared), "ok"
+    return required_ver, "ok"
 
-    if effective_ver < EVIDENCE_SCHEMA_V2:
-        return True, "ok"
 
+def _validate_v2_canonical_fields(
+    obj: Dict[str, Any],
+    head_sha: str,
+    *,
+    strict_verdict_fn: Any = None,
+) -> Tuple[bool, str]:
+    """Enforce V2 canonical 11-field format, digest parity, and strict inline verdicts."""
     ev_sha = str(obj.get("head_sha") or "")
     if not HEX40_RE.fullmatch(ev_sha):
         return False, f"schema v2 requires full 40-char hex head_sha, got {ev_sha!r}"
@@ -198,6 +222,22 @@ def validate_schema_version_and_v2_fields(
             if not ok_v:
                 return False, f"schema v2 {role}_reply strict verdict check failed: {v_reason}"
     return True, "ok"
+
+
+def validate_schema_version_and_v2_fields(
+    obj: Dict[str, Any],
+    head_sha: str,
+    required_ver: int,
+    *,
+    strict_verdict_fn: Any = None,
+) -> Tuple[bool, str]:
+    """Validate optional schema_version (no downgrade) and enforce V2 canonical 11-field rules."""
+    effective_ver, ver_reason = _resolve_effective_schema_version(obj, required_ver)
+    if effective_ver is None:
+        return False, ver_reason
+    if effective_ver < EVIDENCE_SCHEMA_V2:
+        return True, "ok"
+    return _validate_v2_canonical_fields(obj, head_sha, strict_verdict_fn=strict_verdict_fn)
 
 
 def render_review_evidence_marker(payload: Mapping[str, Any]) -> str:
