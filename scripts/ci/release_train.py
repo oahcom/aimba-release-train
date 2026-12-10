@@ -74,6 +74,7 @@ from release_train_check_runs import fetch_check_runs
 from release_train_drift_gate import run_startup_drift_gate
 from release_train_github import GitHubCLI, wait_for_required_checks
 from release_train_integration import (
+    IntegrationAuditBlockedError,
     _invoke_audit_integrated_commits,
     audit_integrated_commits,
     build_integration_protection_payload,
@@ -441,8 +442,15 @@ def run_release_train(
                 # Normal unpromoted exit: propagate unlock failure loudly; exception unwind uses release_guard.
                 _unlock_today_branch_if_unpromoted(propagate_errors=True)
 
+        run_state, is_blocked, blocking_reason = rts.classify_execute_outcome(
+            promoted=promoted, main_sha=main_sha, last_good_sha=last_good_sha,
+            approval_decision=approval_decision, ejected=ejected,
+        )
         result = {
             "mode": "execute",
+            "status": run_state,
+            "blocked": is_blocked,
+            "blocking_reason": blocking_reason,
             "repo": repo,
             "today_branch": today_branch,
             "next_branch": next_branch,
@@ -464,11 +472,12 @@ def run_release_train(
             "skipped_prs": [{"number": n, "reason": r} for n, r in skipped],
         }
         _train_status.mark_finished(
-            state="promoted" if promoted else "idle",
-            phase="completed",
+            state=run_state,
+            phase="blocked" if is_blocked else "completed",
             target_sha=last_good_sha if promoted else main_sha,
             accepted_prs=accepted,
             ejected_prs=ejected,
+            error=blocking_reason,
         )
         return result
 
@@ -560,22 +569,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(json.dumps(emergency_revert_tag(args.repo, args.revert_tag, lock_file=args.lock_file, timeout_seconds=args.timeout_per_pr), ensure_ascii=False, indent=2))
         return 0
     check_github_rate_limit_budget(GitHubCLI(args.repo, dry_run=args.dry_run)._run)
-    summary = run_release_train(
-        args.repo,
-        dry_run=args.dry_run,
-        lock_file=args.lock_file,
-        timeout_per_pr=args.timeout_per_pr,
-        batch_size=args.batch_size,
-        require_review_evidence=not bool(args.allow_missing_review_evidence),
-        chatgpt_eval_cmd=args.chatgpt_eval_cmd,
-        approval_issue=args.approval_issue,
-        session_db=args.session_db,
-        status_file=args.status_file,
-        release_date=args.release_date,
-        max_commits=resolve_max_commits(args.max_commits),
-    )
+    try:
+        summary = run_release_train(
+            args.repo, dry_run=args.dry_run, lock_file=args.lock_file,
+            timeout_per_pr=args.timeout_per_pr, batch_size=args.batch_size,
+            require_review_evidence=not bool(args.allow_missing_review_evidence),
+            chatgpt_eval_cmd=args.chatgpt_eval_cmd, approval_issue=args.approval_issue,
+            session_db=args.session_db, status_file=args.status_file,
+            release_date=args.release_date, max_commits=resolve_max_commits(args.max_commits),
+        )
+    except IntegrationAuditBlockedError as exc:
+        print(json.dumps({
+            "mode": "execute", "repo": args.repo, "status": "blocked", "blocked": True,
+            "promoted": False, "blocking_reason": str(exc), "unverified_commits": exc.unverified_commits,
+        }, ensure_ascii=False, indent=2))
+        return 1
     print(json.dumps(summary, ensure_ascii=False, indent=2))
-    return 0
+    return 1 if not args.dry_run and (summary.get("blocked") or _get_release_train_status().is_non_success_state(summary.get("status"))) else 0
 
 if __name__ == "__main__":
     raise SystemExit(main())

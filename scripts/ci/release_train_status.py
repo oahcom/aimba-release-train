@@ -26,6 +26,42 @@ except ImportError:
 
 DEFAULT_STATUS_FILE = "/var/lib/aimba-release-train/status.json"
 MAX_LOCK_HOLD_SECONDS = 5400
+NON_SUCCESS_TRAIN_STATES = frozenset({"blocked", "failed"})
+
+
+def is_non_success_state(state: Any) -> bool:
+    """Return True when a train state represents a blocked or failed non-success outcome."""
+    return str(state or "").strip().lower() in NON_SUCCESS_TRAIN_STATES
+
+
+def classify_execute_outcome(
+    *,
+    promoted: bool,
+    main_sha: str,
+    last_good_sha: str,
+    approval_decision: Any,
+    ejected: Sequence[Any],
+) -> tuple[str, bool, str]:
+    """Return (state, blocked, blocking_reason) for a completed execute run."""
+    if promoted:
+        return "promoted", False, ""
+    reasons: List[str] = []
+    if approval_decision is not None and not getattr(approval_decision, "approved", False):
+        reasons.append(str(getattr(approval_decision, "reason", "") or "owner approval denied"))
+    if ejected:
+        reasons.append(
+            "; ".join(
+                f"#{item.get('number')}: {item.get('reason', 'rejected')}"
+                if isinstance(item, dict)
+                else str(item)
+                for item in ejected
+            )
+        )
+    if not reasons and last_good_sha != main_sha:
+        reasons.append(f"unpromoted pending changes at {last_good_sha[:12]}")
+    if reasons:
+        return "blocked", True, "; ".join(reasons)
+    return "idle", False, ""
 
 
 def status_path_for_lock(lock_file: str) -> Path:
@@ -226,9 +262,10 @@ class _TrainStatusScope:
             return False
 
         if exc is not None:
+            exc_state = str(getattr(exc, "train_state", "") or "").strip() or "failed"
             final = {
-                "state": "failed",
-                "phase": "failed",
+                "state": exc_state,
+                "phase": exc_state,
                 "error": str(exc),
             }
         elif self.finished:

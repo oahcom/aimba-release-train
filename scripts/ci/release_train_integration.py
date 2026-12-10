@@ -95,6 +95,25 @@ def audit_failure_label(record: Mapping[str, Any]) -> str:
     return f"{sha[:9] or '(no-sha)'} {pr}: {record.get('reason')}"
 
 
+class IntegrationAuditBlockedError(RuntimeError):
+    """Fail-Closed error raised when integrated-commit audit blocks the release train."""
+
+    train_state = "blocked"
+
+    def __init__(self, unverified: Sequence[Mapping[str, Any]], *, message: Optional[str] = None) -> None:
+        self.unverified_commits: List[Dict[str, Any]] = [
+            {
+                "commit_sha": str((rec.get("commit") or {}).get("sha") or "") if isinstance(rec.get("commit"), Mapping) else "",
+                "pr_number": rec.get("pr_number"),
+                "reason": str(rec.get("reason") or "evidence rejected"),
+                "label": audit_failure_label(rec),
+            }
+            for rec in unverified
+        ]
+        details = "; ".join(item["label"] for item in self.unverified_commits)
+        super().__init__(message or f"Fail-Closed integration-branch evidence audit failed: {details}")
+
+
 def _commit_subject(commit: Any) -> str:
     if isinstance(commit, str):
         return commit.splitlines()[0] if commit else ""

@@ -18,6 +18,7 @@ if _CI_DIR not in sys.path:
 from release_train_evidence import verify_review_evidence
 from release_train_forward_fix import enforce_atomic_max_commits_prefix, fetch_tail_commit_comments
 from release_train_integration import (
+    IntegrationAuditBlockedError,
     _parse_release_branch_date,
     _zero_diff_bridge_release_parent,
     extract_pr_numbers_from_commits,
@@ -536,8 +537,7 @@ def audit_and_replay_integration_branch(
     )
     emit_diagnostics_fn(gh, verified_integrated, today_branch)
     if unverified_integrated:
-        details = "; ".join(f"#{item.get('pr_number')}: {item.get('reason')}" for item in unverified_integrated)
-        raise RuntimeError(f"Fail-Closed integration-branch evidence audit failed: {details}")
+        raise IntegrationAuditBlockedError(unverified_integrated)
 
     # Always anchor staging at main, even when release is its ancestor and the audited
     # main..release commit range is empty. Only audited commits are replayed.
