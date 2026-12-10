@@ -36,7 +36,7 @@ class TestTrackBRootCauses(unittest.TestCase):
   rj, cr = "Rejected PRs: ", "Changes requested: "
   for b in f"## 维度\n**4. 门禁 — {yt}**|## Hist\n> {cn} / {dm} / 暂不合入 / 不予批准\n`{cn}` fixed; {yt}.|{FN}The parser rejects tampered SHA256 inputs.\nCross-PR DoS is prohibited.|## 审查\n非法输入会被拒绝。\n无不通过项，无需修改。|## Review Findings\n{rj}none.\n{cr}none.\n{FV}|## {FVH}\n{rj}0\n{cr}0\n{FVH}: {AP}\n".split("|"): T(pf(b if VD in b else b + FV)[0])
   a, r, ap, th = "Approval is ", " rejected.", " approve", "The "
-  for ph in f"{cn}; {dm}.|{a}revoked.|不能批准，暂不合入。|{a}{cd}.|Approval is\n{cd}.|有条件批准。|> {dm}\n\nstill {cn}.|would not{ap}|wouldn't{ap}|not approving|我不批准|Request changes|Changes requested|拒绝合入|can't{ap}|can’t{ap}|refuse to{ap}|won't{ap}|This PR is{r}|{th}PR was{r}|{th}proposed change is{r}|{th}release should be{r}|Rejected by the reviewer.|I reject this PR.|Recommendation: {RJ}|Outcome: {RJ}".split("|"): F(pf(f"{FN}{ph}\n{FV}")[0], ph)
+  for ph in f"{cn}; {dm}.|{a}revoked.|不能批准，暂不合入。|{a}{cd}.|Approval is\n{cd}.|有条件批准。|> {dm}\n\nstill {cn}.|would not{ap}|wouldn't{ap}|not approving|我不批准|Request changes|Changes requested|拒绝合入|can't{ap}|can’t{ap}|refuse to{ap}|won't{ap}|This PR is{r}|{th}PR was{r}|{th}proposed change is{r}|{th}release should be{r}|Rejected by the reviewer.|I reject this PR.|Recommendation: {RJ}|Outcome: {RJ}|Recommendation: Not recommended for approval|Not recommended\nfor approval|not recommended for merge|不建议批准|不建议通过".split("|"): F(pf(f"{FN}{ph}\n{FV}")[0], ph)
   rv, cv, ir = f"## R\nOK.\n## {FVH}\n", "## 审\nOK.\n## 最终裁决\n", "I reject this PR."
   for t in f"{rv}{a}{cd}.{VA}|{cv}{yt}。{VA}|{rv}{ir}{VA}|{rv}PR remains blocked.{VA}|{cv}本轮否决，{bt}。{VA}|{rv}{VD}{AP}\n### Caveats\n{a}revoked.|## S\n结论：{yt}{FV}|## S\n结论：{bt}{FV}|## I\n{VD}{RJ}{FV}|## S\nDecision: {AP}\n{cd} approval pending fixes.|## S\nConclusion: approval remains {cd},\ndespite checks.{FV}|{ir}{VA}".split("|"): F(pf(t)[0])
  def test_p03_sqlite_lookup(self):
@@ -49,7 +49,8 @@ class TestTrackBRootCauses(unittest.TestCase):
   u, jb, cb = f'{{"\\u006fwner":"B","{PM}":"{RS}', JP + RB, rte._crbo
   T(cb(u + a40, "B", a40)); T(cb(u + a40[:8], "B", a40)); F(cb(u + a40, "C", a40))
   ow_s = f'{{"{OW}":"B","{RSH}":"'
-  for x in (jb + a40, f"\xff\xfe{RO}B\n".encode("latin1") + a40.encode(), f"{JP}{RO}B\\n{RC}{a40}", f"{JP}{RO}C\\n{RB}{a40}", jb + a40[:8], f"{JP}{OW}:B\\n{RS}trunc", f'{ow_s}{a40}"', f"{{'{OW}':'B','{RSH}':'{a40}'", f'{JP}\\"{OW}\\":\\"B\\"\\n{RS}{a40}', f'{{"{OW}":"{a40}"', f"{jb}{e40}\\n{RS}{f40}", f"{jb}{e40}\\ncommit {a40[:7]}", f"{JP}{RO}B\\nUnbound {e40}", u + r"\u0061" * 40): N(_lk(a40, SS, FL, x))
+  NN(_lk(a40, SS, FL, f'{ow_s}{e40}"'))
+  for x in (jb + a40, f"\xff\xfe{RO}B\n".encode("latin1") + a40.encode(), f"{JP}{RO}B\\n{RC}{a40}", f"{JP}{RO}C\\n{RB}{a40}", jb + a40[:8], f"{JP}{OW}:B\\n{RS}trunc", f'{ow_s}{a40}"', f'{ow_s}{e40[:8]}', f"{{'{OW}':'B','{RSH}':'{a40}'", f'{JP}\\"{OW}\\":\\"B\\"\\n{RS}{a40}', f'{{"{OW}":"{a40}"', f"{jb}{e40}\\n{RS}{f40}", f"{jb}{e40}\\ncommit {a40[:7]}", f"{JP}{RO}B\\nUnbound {e40}", u + r"\u0061" * 40): N(_lk(a40, SS, FL, x))
   N(_lk(a40, SC, FL, f"{jb}{a40}\\nTrunc"))
   j = lambda x: jd(x if isinstance(x, dict) else {PM: x})
   L = lambda op, st, a: _lk(b40, op, st, j(a))

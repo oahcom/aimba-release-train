@@ -362,8 +362,8 @@ _HVB = (
     rf"|approval\s+(?:(?:is|was|remains|has\s+been)\s+)?(?:{_COND}|contingent|subject\s+to)|(?:{_COND})\s+approval"
     rf"|conditional(?:ly)?{_SP}{_AP}|not\s+an\s+unconditional\s+approval"
     rf"|(?:{_NEG}|{_WLD}|unable\s+to|not)\s+recommend(?:ing)?\s+{_AP}"
-    rf"|recommend\s+against\s+{_AP}|approval\s+is\s+not\s+recommended|oppose\s+{_AP})(?=$|[^A-Za-z])"
-    r"|不予批准|不能批准|不批准|不予通过|拒绝合入|驳回发布|暂不合入|有条件批准)"
+    rf"|recommend\s+against\s+{_AP}|approval\s+is\s+not\s+recommended|not\s+recommended\s+for\s+(?:{_AP}|merge|merging|release)|oppose\s+{_AP})(?=$|[^A-Za-z])"
+    r"|不予批准|不能批准|不批准|不予通过|不建议批准|不建议通过|拒绝合入|驳回发布|暂不合入|有条件批准)"
 )
 _VBC = (
     rf"(?:(?<![A-Za-z])(?:{_REJ}(?!\s+prs?\s*[:：]\s*{_ZERO})|prohibited|cannot\s+proceed"
@@ -426,5 +426,6 @@ def _crbo(raw, oid, sha):
  if not ow: return ht
  if oid not in ow: return False
  if len(ow) > 1 or ht: return True
- bnd = {m.group(1).lower() for m in re.finditer(r"Release\s+SHA\s*:\s*([0-9a-fA-F]{40})\b", txt, _I)}
- return len(bnd) != 1 or len(re.findall(r"release\s+sha\s*:", low)) != 1 or {s.lower() for s in re.findall(r"\b[0-9a-fA-F]{40}\b", txt)} != bnd or sl in bnd
+ rk = r"(?:release\s+sha|\\?['\"]?release_sha\\?['\"]?)\s*:"
+ bnd = {m.group(1).lower() for m in re.finditer(rk + r"\s*\\?['\"]?([0-9a-fA-F]{40})\b", txt, _I)}
+ return len(bnd) != 1 or len(re.findall(rk, low)) != 1 or {s.lower() for s in re.findall(r"\b[0-9a-fA-F]{40}\b", txt)} != bnd or sl in bnd
