@@ -228,6 +228,12 @@ def run_release_train(
                 raise RuntimeError("Auditing pre-integrated release commits requires --session-db; the strict 2/2 evidence gate cannot be bypassed")
             req = load_required_checks()
             rinfo = perform_post_clear_rollover(gh, sealed_branches=branch_sel.cleared_historical_branches, target_branch=today_branch, target_sha=gh.get_branch_sha("main"), required_checks=req)
+            if not isinstance(rinfo, dict) or rinfo.get("retarget_detection_complete") is not True:
+                try:
+                    gh.reconcile_integration_release_protection(today_branch, req, locked=True)
+                except Exception:
+                    pass
+                raise RuntimeError(f"{today_branch}: open PR retarget detection incomplete after post-clear rollover (fail-closed)")
             today_branch_exists, integration_sess_verifier = True, make_sqlite_session_verifier(Path(str(session_db)), repo=repo)
             unlock_guard.active_required = req
             release_guard.callback(unlock_guard.unlock_if_unpromoted)

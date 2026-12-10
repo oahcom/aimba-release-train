@@ -350,7 +350,7 @@ class TestBaselineDigestAndCarryoverContract(unittest.TestCase):
                     rt.run_release_train("o/t", lock_file=lk, require_review_evidence=False, session_db=sdb)
                 rm.assert_not_called()
             ev.clear()
-            with p(run_startup_drift_gate=mock.Mock(return_value=None), perform_post_clear_rollover=mock.Mock(side_effect=lambda *a, **k: ev.append("roll") or {"rolled_over": True}), prepare_staging_workspace=mock.Mock(side_effect=RuntimeError("stop"))), self.assertRaisesRegex(RuntimeError, "stop"):
+            with p(run_startup_drift_gate=mock.Mock(return_value=None), perform_post_clear_rollover=mock.Mock(side_effect=lambda *a, **k: ev.append("roll") or {"rolled_over": True, "retarget_detection_complete": True}), prepare_staging_workspace=mock.Mock(side_effect=RuntimeError("stop"))), self.assertRaisesRegex(RuntimeError, "stop"):
                 rt.run_release_train("o/t", lock_file=lk, require_review_evidence=False, session_db=str(db))
             self.assertEqual(ev, ["prs:None", "lock:main:True", "roll", "prs:release/2026-12-10"])
 
@@ -455,12 +455,26 @@ class TestBaselineDigestAndCarryoverContract(unittest.TestCase):
     def test_p2_malformed_retarget_pr_entry_marks_detection_incomplete(self) -> None:
         gh = mock.Mock(dry_run=False, ensure_branch=mock.Mock(return_value=True), get_branch_sha=mock.Mock(return_value="c" * 40))
         gh.list_open_prs_by_base.return_value = [{"number": 42}, {"number": "bad"}, {"number": 42}]
+        prot_calls: list[tuple[str, bool]] = []
+        gh.reconcile_integration_release_protection.side_effect = lambda br, _req, *, locked=False: prot_calls.append((br, locked))
         info = perform_post_clear_rollover(
             gh, sealed_branches=("release/2026-12-09",), target_branch="release/2026-12-10",
             target_sha="c" * 40, required_checks=("c",),
         )
         self.assertFalse(info["retarget_detection_complete"])
         self.assertEqual(info["retarget_required_prs"], [{"number": 42, "old_base": "release/2026-12-09", "target_base": "release/2026-12-10"}])
+        self.assertEqual(prot_calls, [("release/2026-12-09", True), ("release/2026-12-10", False), ("release/2026-12-10", True)])
+
+        # If fail-closed re-locking also fails after incomplete retarget detection on a newly created branch, rollback delete
+        gh_rb = mock.Mock(dry_run=False, ensure_branch=mock.Mock(return_value=True), get_branch_sha=mock.Mock(return_value="c" * 40))
+        gh_rb.list_open_prs_by_base.return_value = [{"number": "bad"}]
+        gh_rb.reconcile_integration_release_protection.side_effect = [None, None, RuntimeError("lock-fail")]
+        with self.assertRaisesRegex(RuntimeError, "retarget_detection_incomplete.*rolled back"):
+            perform_post_clear_rollover(
+                gh_rb, sealed_branches=("release/2026-12-09",), target_branch="release/2026-12-10",
+                target_sha="c" * 40, required_checks=("c",),
+            )
+        gh_rb.delete_branch.assert_called_once_with("release/2026-12-10", expected_sha="c" * 40)
 
     def test_watchdog_maybe_create_today_branch_fails_closed_when_retarget_detection_incomplete(self) -> None:
         from scripts.ci.release_train_locking import _maybe_create_today_branch
@@ -470,6 +484,8 @@ class TestBaselineDigestAndCarryoverContract(unittest.TestCase):
         gh.get_branch_sha.return_value = "d" * 40
         gh.ensure_branch.return_value = True
         gh.list_open_prs_by_base.return_value = [{"number": 42}, {"number": "bad"}]
+        prot_calls: list[tuple[str, bool]] = []
+        gh.reconcile_integration_release_protection.side_effect = lambda br, _req, *, locked=False: prot_calls.append((br, locked))
         errors: list[str] = []
         warnings: list[str] = []
         ok = _maybe_create_today_branch(
@@ -483,3 +499,49 @@ class TestBaselineDigestAndCarryoverContract(unittest.TestCase):
         self.assertFalse(ok)
         self.assertTrue(any("retarget detection incomplete" in e for e in errors), errors)
         self.assertTrue(any("#42" in w for w in warnings), warnings)
+        self.assertEqual(prot_calls, [("release/2026-12-10", False), ("release/2026-12-10", True)])
+        gh.delete_branch.assert_not_called()
+
+        # If fail-closed lock compensation fails on newly created branch, must delete-rollback
+        for created_flag, expect_del, expect_msg in ((True, True, "rolled back"), (False, False, "skipped rollback deletion")):
+            gh2 = mock.Mock()
+            gh2.compare_branches.return_value = {"ahead_by": 0, "behind_by": 0}
+            gh2.get_branch_sha.return_value = "d" * 40
+            gh2.ensure_branch.return_value = created_flag
+            gh2.reconcile_integration_release_protection.side_effect = [None, RuntimeError("lock-err")]
+            gh2.list_open_prs_by_base.side_effect = RuntimeError("api-err")
+            errs2, warns2 = [], []
+            ok2 = _maybe_create_today_branch(gh2, "release/2026-12-10", ["release/2026-12-09"], ["pytest"], errs2, warns2)
+            self.assertFalse(ok2)
+            self.assertTrue(any(expect_msg in e for e in errs2), errs2)
+            if expect_del:
+                gh2.delete_branch.assert_called_once_with("release/2026-12-10", expected_sha="d" * 40)
+            else:
+                gh2.delete_branch.assert_not_called()
+
+    def test_run_release_train_blocks_when_rollover_retarget_detection_incomplete(self) -> None:
+        sel = rt.BranchSelection(date(2026, 12, 10), "release/2026-12-10", "release/2026-12-11", False, "branch_missing", None, ("release/2026-12-09",))
+        with tempfile.TemporaryDirectory() as td:
+            lk, db = str(Path(td) / "l"), Path(td) / "s.db"
+            db.touch()
+            for bad_rinfo in ({"rolled_over": True, "retarget_detection_complete": False}, {"rolled_over": True}):
+                gh = mock.Mock(get_branch_sha=mock.Mock(return_value="e" * 40))
+                gh.list_ready_prs.return_value = []
+                prep = mock.Mock(side_effect=AssertionError("must not advance after incomplete retarget detection"))
+                with mock.patch.multiple(
+                    rt,
+                    GitHubCLI=mock.Mock(return_value=gh),
+                    resolve_target_release_branch=mock.Mock(return_value=sel),
+                    make_sqlite_session_verifier=mock.Mock(),
+                    load_required_checks=mock.Mock(return_value=("c",)),
+                    _load_tx_checkpoint=mock.Mock(return_value=None),
+                    run_startup_drift_gate=mock.Mock(return_value=None),
+                    perform_post_clear_rollover=mock.Mock(return_value=bad_rinfo),
+                    prepare_staging_workspace=prep,
+                ), self.assertRaisesRegex(RuntimeError, "retarget detection incomplete"):
+                    rt.run_release_train("o/t", lock_file=lk, require_review_evidence=False, session_db=str(db))
+                prep.assert_not_called()
+                gh.reconcile_integration_release_protection.assert_called_with("release/2026-12-10", ("c",), locked=True)
+                # list_ready_prs was called only once during preflight (today_branch=None), never for today_branch
+                for call in gh.list_ready_prs.call_args_list:
+                    self.assertNotEqual(call.kwargs.get("today_branch"), "release/2026-12-10")

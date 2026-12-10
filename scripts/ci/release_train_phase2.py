@@ -253,6 +253,14 @@ def perform_post_clear_rollover(
             raise RuntimeError(f"{target_branch}: prot={prot_exc}; lock={lock_exc}; rollback skipped") from prot_exc
         raise RuntimeError(f"{target_branch}: prot={prot_exc}; locked fail-closed") from prot_exc
     retarget_prs, retarget_complete = _detect_open_prs_with_status(gh, sealed, target_branch)
+    if not retarget_complete:
+        try:
+            gh.reconcile_integration_release_protection(target_branch, required_checks, locked=True)
+        except Exception as lock_exc:
+            if created is True:
+                gh.delete_branch(target_branch, expected_sha=target_sha)
+                raise RuntimeError(f"{target_branch}: retarget_detection_incomplete; lock={lock_exc}; rolled back") from lock_exc
+            raise RuntimeError(f"{target_branch}: retarget_detection_incomplete; lock={lock_exc}; rollback skipped") from lock_exc
     return {
         "rolled_over": True, "sealed_branches": sealed, "active_branch": target_branch,
         "retarget_required_prs": retarget_prs, "retarget_detection_complete": retarget_complete,
