@@ -1,6 +1,8 @@
 """High-signal tests for baseline_digest.md contract and bounded cross-midnight carryover."""
 from __future__ import annotations
 
+import contextlib
+
 import json
 import os
 import subprocess
@@ -355,7 +357,7 @@ class TestBaselineDigestAndCarryoverContract(unittest.TestCase):
     def test_p1_rollover_protection_fail_closed(self) -> None:
         s = "f" * 40
         for cr, eff, m, d in ((True, [None, RuntimeError("u"), None], "locked fail-closed", False), (True, [None, RuntimeError("u"), RuntimeError("l")], "rolled back", True), (False, [None, RuntimeError("u"), RuntimeError("l")], "rollback skipped", False)):
-            gh = mock.Mock(ensure_branch=mock.Mock(return_value=cr), reconcile_integration_release_protection=mock.Mock(side_effect=eff))
+            gh = mock.Mock(dry_run=False, ensure_branch=mock.Mock(return_value=cr), get_branch_sha=mock.Mock(return_value=s), reconcile_integration_release_protection=mock.Mock(side_effect=eff))
             with self.assertRaisesRegex(RuntimeError, m):
                 perform_post_clear_rollover(gh, sealed_branches=("release/2026-12-09",), target_branch="release/2026-12-10", target_sha=s, required_checks=("c",))
             gh.delete_branch.assert_called_once_with("release/2026-12-10", expected_sha=s) if d else gh.delete_branch.assert_not_called()
@@ -368,3 +370,63 @@ class TestBaselineDigestAndCarryoverContract(unittest.TestCase):
             pf = PreflightContext(cfg, gh, sel, sel.target_date, now, "release/2026-12-09", "release/2026-12-10", "v2026.12.09", True, None, None, (), ())
             self.assertIsNone(stage_promotion_and_rotation(pf, au, ap, on_promotion_started=lambda: None, ejected=[], rt=rt).rollover_info)
             gh.ensure_branch.assert_not_called()
+
+    def test_p1_rollover_syncs_existing_behind_target_branch_and_rejects_diverged(self) -> None:
+        old_sha, new_sha = "1" * 40, "2" * 40
+        state = {"sha": old_sha}
+        prot_calls: list[tuple[str, bool]] = []
+        gh = mock.Mock(dry_run=False)
+        gh.ensure_branch.return_value = False
+        gh.get_branch_sha.side_effect = lambda _br: state["sha"]
+        gh.compare_branches.return_value = {"status": "ahead", "behind_by": 0, "ahead_by": 2}
+        gh.brief_unlock.return_value = contextlib.nullcontext()
+        gh.fast_forward_branch.side_effect = lambda _br, sha: state.__setitem__("sha", sha)
+        gh.reconcile_integration_release_protection.side_effect = (
+            lambda br, _req, *, locked=False: prot_calls.append((br, locked))
+        )
+        gh.list_open_prs_by_base.return_value = []
+        info = perform_post_clear_rollover(
+            gh, sealed_branches=("release/2026-12-09",), target_branch="release/2026-12-10",
+            target_sha=new_sha, required_checks=("rt-gates",),
+        )
+        self.assertTrue(info["rolled_over"])
+        self.assertEqual(state["sha"], new_sha)
+        gh.fast_forward_branch.assert_called_once_with("release/2026-12-10", new_sha)
+        self.assertEqual(
+            prot_calls,
+            [("release/2026-12-09", True), ("release/2026-12-10", True), ("release/2026-12-10", False)],
+        )
+
+        # Diverged / ahead / unverified existing target branch must stay locked and fail-closed
+        for bad_cmp in (
+            {"status": "diverged", "behind_by": 1, "ahead_by": 2},
+            {"status": "behind", "behind_by": 1, "ahead_by": 0},
+            {"status": "ahead", "behind_by": 0, "ahead_by": True},
+        ):
+            gh_bad = mock.Mock(dry_run=False)
+            gh_bad.ensure_branch.return_value = False
+            gh_bad.get_branch_sha.return_value = old_sha
+            gh_bad.compare_branches.return_value = bad_cmp
+            bad_prot: list[tuple[str, bool]] = []
+            gh_bad.reconcile_integration_release_protection.side_effect = (
+                lambda br, _req, *, locked=False: bad_prot.append((br, locked))
+            )
+            with self.assertRaisesRegex(RuntimeError, "cannot fast-forward.*locked fail-closed"):
+                perform_post_clear_rollover(
+                    gh_bad, sealed_branches=("release/2026-12-09",), target_branch="release/2026-12-10",
+                    target_sha=new_sha, required_checks=("rt-gates",),
+                )
+            gh_bad.fast_forward_branch.assert_not_called()
+            self.assertEqual(bad_prot, [("release/2026-12-09", True), ("release/2026-12-10", True)])
+
+        # Post-fast-forward SHA mismatch must also fail-closed
+        gh_mm = mock.Mock(dry_run=False)
+        gh_mm.ensure_branch.return_value = False
+        gh_mm.get_branch_sha.side_effect = [old_sha, old_sha, "3" * 40]
+        gh_mm.compare_branches.return_value = {"status": "ahead", "behind_by": 0, "ahead_by": 1}
+        gh_mm.brief_unlock.return_value = contextlib.nullcontext()
+        with self.assertRaisesRegex(RuntimeError, "post-rollover SHA.*locked fail-closed"):
+            perform_post_clear_rollover(
+                gh_mm, sealed_branches=("release/2026-12-09",), target_branch="release/2026-12-10",
+                target_sha=new_sha, required_checks=("rt-gates",),
+            )

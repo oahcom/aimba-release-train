@@ -186,10 +186,47 @@ def detect_open_prs_requiring_retarget(
     return items
 
 
+def _sync_existing_rollover_target(
+    gh: Any, target_branch: str, target_sha: str, required_checks: Sequence[str],
+) -> None:
+    """Verify an existing rollover target branch matches target_sha or fast-forward it under lock."""
+    if getattr(gh, "dry_run", False) is True:
+        return
+    live_sha = gh.get_branch_sha(target_branch)
+    if live_sha == target_sha:
+        return
+    gh.reconcile_integration_release_protection(target_branch, required_checks, locked=True)
+    live_sha = gh.get_branch_sha(target_branch)
+    if live_sha == target_sha:
+        return
+    cmp_res = gh.compare_branches(live_sha, target_sha)
+    status = cmp_res.get("status") if isinstance(cmp_res, dict) else None
+    behind_by = cmp_res.get("behind_by") if isinstance(cmp_res, dict) else None
+    ahead_by = cmp_res.get("ahead_by") if isinstance(cmp_res, dict) else None
+    if (
+        status != "ahead"
+        or type(behind_by) is not int
+        or behind_by != 0
+        or type(ahead_by) is not int
+        or ahead_by <= 0
+    ):
+        raise RuntimeError(
+            f"{target_branch}: existing SHA {live_sha} cannot fast-forward to {target_sha} "
+            f"(status={status!r}, behind_by={behind_by!r}, ahead_by={ahead_by!r}); locked fail-closed"
+        )
+    with gh.brief_unlock(target_branch, allow_force_push=False):
+        gh.fast_forward_branch(target_branch, target_sha)
+    post_sha = gh.get_branch_sha(target_branch)
+    if post_sha != target_sha:
+        raise RuntimeError(
+            f"{target_branch}: post-rollover SHA {post_sha} != expected {target_sha}; locked fail-closed"
+        )
+
+
 def perform_post_clear_rollover(
     gh: Any, *, sealed_branches: Sequence[str], target_branch: str, target_sha: str, required_checks: Sequence[str],
 ) -> Dict[str, Any]:
-    """Seal cleared branch(es), create/protect target_branch, and detect open PRs to retarget."""
+    """Seal cleared branch(es), create/sync/protect target_branch, and detect open PRs to retarget."""
     sealed: List[str] = []
     for old_br in sealed_branches:
         if not old_br or old_br == target_branch:
@@ -197,6 +234,8 @@ def perform_post_clear_rollover(
         gh.reconcile_integration_release_protection(old_br, required_checks, locked=True)
         sealed.append(old_br)
     created = gh.ensure_branch(target_branch, target_sha)
+    if created is False:
+        _sync_existing_rollover_target(gh, target_branch, target_sha, required_checks)
     try:
         gh.reconcile_integration_release_protection(target_branch, required_checks, locked=False)
     except Exception as prot_exc:
