@@ -29,6 +29,10 @@ if _CI_DIR not in sys.path:
 
 from release_train_common import resolve_outcome_unknown_retries
 from release_train_gemini_receipts import dispatch_gemini_bridge_with_receipt
+try:
+    from release_train_prompt_budget import MAX_PROMPT_UTF8_BYTES, PROMPT_HARD_BYTE_LIMIT
+except ImportError:
+    from scripts.ci.release_train_prompt_budget import MAX_PROMPT_UTF8_BYTES, PROMPT_HARD_BYTE_LIMIT  # type: ignore[no-redef]
 
 DB_PATH = Path("/var/lib/so-mcp/work-items.sqlite3")
 SO_MCP_ROOT = "/srv/chatgpt-session-ops"
@@ -332,6 +336,12 @@ def _dispatch_with_retry(
     backoff_seconds: float | None = None,
     sleep_fn=time.sleep,
 ) -> tuple[str, str, str]:
+    prompt_bytes = len(prompt.encode("utf-8"))
+    if prompt_bytes > MAX_PROMPT_UTF8_BYTES:
+        raise ValueError(
+            f"chatgpt_eval_dispatch: Fail-Closed prompt exceeds {PROMPT_HARD_BYTE_LIMIT} UTF-8 byte "
+            f"hard limit ({prompt_bytes} >= {PROMPT_HARD_BYTE_LIMIT})"
+        )
     fixed_cid = (reuse_session_id or "").strip()
     provider_mode = _resolve_eval_provider(env)
     if not fixed_cid and provider_mode in ("gemini", "gemini_with_chatgpt_fallback"):
@@ -420,6 +430,14 @@ def main() -> int:
     if not prompt.strip():
         print("chatgpt_eval_dispatch: empty prompt on stdin", file=sys.stderr)
         return 2
+    prompt_bytes = len(prompt.encode("utf-8"))
+    if prompt_bytes > MAX_PROMPT_UTF8_BYTES:
+        print(
+            f"chatgpt_eval_dispatch: Fail-Closed prompt exceeds {PROMPT_HARD_BYTE_LIMIT} UTF-8 byte "
+            f"hard limit ({prompt_bytes} >= {PROMPT_HARD_BYTE_LIMIT})",
+            file=sys.stderr,
+        )
+        return 8
 
     rc = _verify_baseline_digest(dict(os.environ))
     if rc != 0:

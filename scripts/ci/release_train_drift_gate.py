@@ -207,7 +207,12 @@ def scope_owner_review_context(
     )
 
 
-def log_domain_prompt_scope(scope: DomainScopeResult, prompt_text: str) -> Dict[str, Any]:
+def log_domain_prompt_scope(
+    scope: DomainScopeResult,
+    prompt_text: str,
+    *,
+    budget_result: Any = None,
+) -> Dict[str, Any]:
     """Emit structured observability metrics for domain-scoped prompt size & SHA256."""
     prompt_bytes = len(prompt_text.encode("utf-8"))
     metrics: Dict[str, Any] = {
@@ -220,6 +225,10 @@ def log_domain_prompt_scope(scope: DomainScopeResult, prompt_text: str) -> Dict[
         "prompt_bytes": prompt_bytes,
         "prompt_sha256": hashlib.sha256(prompt_text.encode("utf-8")).hexdigest(),
     }
+    if budget_result is not None and getattr(budget_result, "truncated", False):
+        metrics["raw_prompt_bytes"] = int(getattr(budget_result, "raw_bytes", prompt_bytes))
+        metrics["prompt_truncated"] = True
+        metrics["truncated_sections"] = list(getattr(budget_result, "truncated_sections", ()))
     print(f"[release-train] domain prompt scope: {json.dumps(metrics, sort_keys=True)}", file=sys.stderr)
     return metrics
 
