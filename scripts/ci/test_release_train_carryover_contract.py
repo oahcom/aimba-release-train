@@ -466,7 +466,7 @@ class TestBaselineDigestAndCarryoverContract(unittest.TestCase):
         from scripts.ci.release_train_locking import _maybe_create_today_branch
 
         gh = mock.Mock()
-        gh.compare_branches.return_value = {"ahead_by": 0}
+        gh.compare_branches.return_value = {"ahead_by": 0, "behind_by": 0}
         gh.get_branch_sha.return_value = "d" * 40
         gh.ensure_branch.return_value = True
         gh.list_open_prs_by_base.return_value = [{"number": 42}, {"number": "bad"}]

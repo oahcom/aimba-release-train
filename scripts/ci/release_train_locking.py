@@ -268,12 +268,8 @@ def execute_phase2_promotion_with_toctou(
 
 
 def _maybe_create_today_branch(
-    gh: Any,
-    today_branch: str,
-    historical_branches: Sequence[str],
-    required_checks: Sequence[str],
-    errors: List[str],
-    warnings: List[str],
+    gh: Any, today_branch: str, historical_branches: Sequence[str],
+    required_checks: Sequence[str], errors: List[str], warnings: List[str],
 ) -> bool:
     """Auto-create today's release branch from the latest prior release/* (or main when behind/empty)."""
     today_date = date.fromisoformat(today_branch.removeprefix("release/"))
@@ -317,45 +313,24 @@ def _maybe_create_today_branch(
         # confirmed, safely delete-rollback ONLY when this call newly created the branch.
         try:
             gh.reconcile_integration_release_protection(today_branch, required_checks, locked=True)
-            errors.append(
-                f"{today_branch}: protection setup failed ({prot_exc}); "
-                "fail-closed compensation locked branch"
-            )
+            errors.append(f"{today_branch}: protection setup failed ({prot_exc}); fail-closed compensation locked branch")
             return False
         except Exception as lock_exc:
             if created is not True:
-                errors.append(
-                    f"{today_branch}: protection setup failed ({prot_exc}); "
-                    f"fail-closed lock compensation failed ({lock_exc}); "
-                    "skipped rollback deletion because branch was not confirmed newly created"
-                )
+                errors.append(f"{today_branch}: protection setup failed ({prot_exc}); fail-closed lock compensation failed ({lock_exc}); skipped rollback deletion because branch was not confirmed newly created")
                 return False
             try:
                 gh.delete_branch(today_branch, expected_sha=target_sha)
-                errors.append(
-                    f"{today_branch}: protection setup failed ({prot_exc}); "
-                    f"fail-closed lock compensation failed ({lock_exc}); "
-                    "rolled back newly created branch"
-                )
+                errors.append(f"{today_branch}: protection setup failed ({prot_exc}); fail-closed lock compensation failed ({lock_exc}); rolled back newly created branch")
                 return False
             except Exception as del_exc:
-                errors.append(
-                    f"{today_branch}: protection setup failed ({prot_exc}); "
-                    f"fail-closed lock compensation failed ({lock_exc}); "
-                    f"rollback deletion failed ({del_exc}); branch state uncertain (fail-closed)"
-                )
+                errors.append(f"{today_branch}: protection setup failed ({prot_exc}); fail-closed lock compensation failed ({lock_exc}); rollback deletion failed ({del_exc}); branch state uncertain (fail-closed)")
                 return False
-    retarget_items, detection_complete = _detect_open_prs_with_status(
-        gh, historical_branches, today_branch
-    )
+    retarget_items, detection_complete = _detect_open_prs_with_status(gh, historical_branches, today_branch)
     for item in retarget_items:
-        warnings.append(
-            f"retarget open PR #{item['number']} from {item['old_base']} to {item['target_base']}"
-        )
+        warnings.append(f"retarget open PR #{item['number']} from {item['old_base']} to {item['target_base']}")
     if not detection_complete:
-        errors.append(
-            f"{today_branch}: open PR retarget detection incomplete for historical branches"
-        )
+        errors.append(f"{today_branch}: open PR retarget detection incomplete for historical branches")
         return False
     return True
 
