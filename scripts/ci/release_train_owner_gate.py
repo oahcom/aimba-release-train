@@ -27,6 +27,8 @@ from release_train_owner_dispatch import (
     dispatch_stage1_module_owners,
     eval_owner_via_cmd,
 )
+from release_train_owner_state import build_chief_canonical_context, build_stage1_scope_contexts
+from release_train_promotion_isolation import SubsetProbeCache, run_bisect_probe
 from release_train_selection import CandidatePR, bisect_batch
 
 _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -170,10 +172,9 @@ def run_staging_integration_batches(
     for idx in range(0, len(rehearsed_prs), step):
         chunk = rehearsed_prs[idx : idx + step]
         batch_base = last_good_sha
-        verified_subset_sha: Dict[Tuple[int, ...], str] = {}
         last_pushed_sha = ""
 
-        def test_subset(subset: Sequence[CandidatePR]) -> Tuple[bool, List[str]]:
+        def _probe_staging_subset(subset: Sequence[CandidatePR]) -> Tuple[bool, List[str], Optional[str]]:
             nonlocal last_pushed_sha
             gh._run(["git", "reset", "--hard", batch_base], cwd=tmpdir)
             for item in subset:
@@ -187,16 +188,19 @@ def run_staging_integration_batches(
                 if mproc.returncode != 0:
                     subprocess.run(["git", "merge", "--abort"], cwd=tmpdir, capture_output=True, timeout=30)
                     gh._run(["git", "reset", "--hard", batch_base], cwd=tmpdir)
-                    return False, [f"merge conflict on PR #{item.number}"]
+                    return False, [f"merge conflict on PR #{item.number}"], None
             cand_sha = gh._run(["git", "rev-parse", "HEAD"], cwd=tmpdir).strip()
             push_staging_fn()
             last_pushed_sha = cand_sha
             ok, failed = wait_for_checks_fn(gh.get_check_runs, cand_sha, required=active_required, timeout_seconds=timeout_per_pr)
-            if ok:
-                verified_subset_sha[tuple(p.number for p in subset)] = cand_sha
-            return ok, failed
+            return ok, failed, (cand_sha if ok else None)
 
-        ok_items, bad_items = bisect_batch_fn(chunk, test_subset)
+        ok_items, bad_items, probe_cache = run_bisect_probe(
+            chunk,
+            probe_subset=_probe_staging_subset,
+            subset_key=lambda subset: tuple(p.number for p in subset),
+            bisect_fn=bisect_batch_fn,
+        )
         for bad_pr, reasons in bad_items:
             reason_str = "; ".join(reasons) or "failed release checks"
             gh.eject_pr(bad_pr.number, reason_str)
@@ -204,7 +208,7 @@ def run_staging_integration_batches(
 
         if ok_items:
             ok_key = tuple(p.number for p in ok_items)
-            cached_sha = verified_subset_sha.get(ok_key)
+            cached_sha = probe_cache.get(ok_key)
             if cached_sha:
                 gh._run(["git", "reset", "--hard", cached_sha], cwd=tmpdir)
                 last_good_sha = cached_sha
@@ -363,21 +367,19 @@ def run_owner_approval_gate(
                 )
                 for oid in impacted_module_owners
             ]
+            stage1_scopes = build_stage1_scope_contexts(
+                Path(tmpdir), main_sha=main_sha, release_sha=last_good_sha,
+                owners_cfg=owners_cfg, changed_files=changed_files, owner_prompts=module_prompts,
+                baseline_only=baseline_only, partial_batch=partial_batch,
+            )
             stage1_results = dispatch_stage1_module_owners(
-                owner_prompts=module_prompts,
-                eval_argv=eval_argv,
-                round_num=_round + 1,
-                last_good_sha=last_good_sha,
-                session_db=session_db,
-                base_forbidden_sessions=pr_worker_sessions,
-                verify_owner_session_fn=verify_owner_session_fn,
-                find_verified_owner_session_fn=find_verified_owner_session_fn,
-                owner_max_workers=owner_max_workers,
-                owner_retry_attempts=owner_retry_attempts,
-                owner_retry_delay_seconds=owner_retry_delay_seconds,
-                fallback_eval_cmd=fallback_eval_cmd,
-                sleep_fn=sleep_fn,
-                ra_mod=ra,
+                owner_prompts=module_prompts, eval_argv=eval_argv, round_num=_round + 1,
+                last_good_sha=last_good_sha, session_db=session_db,
+                base_forbidden_sessions=pr_worker_sessions, verify_owner_session_fn=verify_owner_session_fn,
+                find_verified_owner_session_fn=find_verified_owner_session_fn, owner_max_workers=owner_max_workers,
+                owner_retry_attempts=owner_retry_attempts, owner_retry_delay_seconds=owner_retry_delay_seconds,
+                fallback_eval_cmd=fallback_eval_cmd, sleep_fn=sleep_fn, ra_mod=ra,
+                owner_scope_contexts=stage1_scopes, chief_owner=chief_owner,
             )
             for _oid, parsed, diag in stage1_results:
                 _append_diag_dict(approval_diagnostics, diag)
@@ -403,22 +405,18 @@ def run_owner_approval_gate(
                     integrated_pr_numbers=integrated_pr_nums,
                     domain_scoped=True,
                 )
+                chief_scope = build_chief_canonical_context(
+                    owner_id=chief_owner, main_sha=main_sha, release_sha=last_good_sha, prompt=chief_prompt,
+                )
                 parsed_chief, diag_chief = eval_owner_via_cmd(
-                    eval_argv=eval_argv,
-                    prompt=chief_prompt,
-                    owner_id=chief_owner,
-                    stage="chief",
-                    round_num=_round + 1,
-                    last_good_sha=last_good_sha,
-                    session_db=session_db,
+                    eval_argv=eval_argv, prompt=chief_prompt, owner_id=chief_owner, stage="chief",
+                    round_num=_round + 1, last_good_sha=last_good_sha, session_db=session_db,
                     forbidden_sessions=[*pr_worker_sessions, *(ap.session_id for ap in collected)],
                     verify_owner_session_fn=verify_owner_session_fn,
                     find_verified_owner_session_fn=find_verified_owner_session_fn,
-                    owner_retry_attempts=owner_retry_attempts,
-                    owner_retry_delay_seconds=owner_retry_delay_seconds,
-                    fallback_eval_cmd=fallback_eval_cmd,
-                    sleep_fn=sleep_fn,
-                    ra_mod=ra,
+                    owner_retry_attempts=owner_retry_attempts, owner_retry_delay_seconds=owner_retry_delay_seconds,
+                    fallback_eval_cmd=fallback_eval_cmd, sleep_fn=sleep_fn, ra_mod=ra,
+                    scope_context=chief_scope, chief_owner=chief_owner,
                 )
                 _append_diag_dict(approval_diagnostics, diag_chief)
                 if parsed_chief is not None:

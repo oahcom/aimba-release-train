@@ -15,6 +15,7 @@ _CI_DIR = str(Path(__file__).resolve().parent)
 if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
+from release_train_common import IntegrationLookupCache, extract_pr_comment_bodies
 from release_train_evidence import verify_review_evidence
 from release_train_evidence_schema import normalize_timestamp_field, resolve_selection_commit_timestamp
 from release_train_forward_fix import enforce_atomic_max_commits_prefix, fetch_tail_commit_comments
@@ -373,6 +374,8 @@ def audit_and_replay_integration_branch(
     max_commits: int = 0,
     batch_state: Optional[Dict[str, Any]] = None,
     integrated_commit_shas_out: Optional[Dict[int, str]] = None,
+    isolate_unverified: bool = False,
+    defer_ci_to_promotion: bool = False,
 ) -> Tuple[str, List[CandidatePR]]:
     """Audit pre-integrated commits on today_branch and replay verified ones onto staging_branch."""
     integration_ref = f"refs/remotes/origin/{today_branch}"
@@ -426,8 +429,10 @@ def audit_and_replay_integration_branch(
     )
     raw_commit_shas: List[str] = []
     bridge_expanded = False
+    lookup_cache = IntegrationLookupCache()
     for sha in (line.strip() for line in raw_commits.splitlines() if line.strip()):
         rel_p = _zero_diff_bridge_release_parent(sha, repo_dir=tmpdir, main_sha=main_sha, integration_branch=today_branch, list_earlier_release_bases=_list_earlier_release_bases, verify_ancestor_release_base=_verify_ancestor_release_base)
+        lookup_cache.record_zero_diff_bridge(sha, rel_p is not None)
         if rel_p and rel_p not in raw_commit_shas:
             carry = [s for ln in gh._run(["git", "rev-list", "--first-parent", "--reverse", f"{main_sha}..{rel_p}"], cwd=tmpdir).splitlines() if (s := ln.strip()) and s not in raw_commit_shas]
             raw_commit_shas.extend(carry)
@@ -468,28 +473,25 @@ def audit_and_replay_integration_branch(
     commit_shas = [sha for sha in raw_commit_shas if sha not in already_replayed_shas]
     total_pending = len(commit_shas)
     effective_max = resolve_max_commits(max_commits)
+    get_pr_meta = lambda pr_num: lookup_cache.get_pr_metadata(pr_num, gh.get_pr_metadata_for_integration_audit)
+    rate_limit_fn = lambda: json.loads(gh._run(["gh", "api", "rate_limit"]))
+    resolve_pr_num = lambda s: lookup_cache.resolve_pr_number(s, lambda sha: resolve_pr_number_by_commit_sha_fn(repo, sha, gh._run, rate_limit_query_fn=rate_limit_fn))
+    get_subject = lambda s: lookup_cache.get_subject(s, lambda sha: gh._run(["git", "show", "-s", "--format=%s", sha], cwd=tmpdir).strip())
+    is_bridge = lambda s: lookup_cache.is_zero_diff_bridge(s, lambda sha: _zero_diff_bridge_release_parent(sha, repo_dir=tmpdir, main_sha=main_sha, integration_branch=today_branch, list_earlier_release_bases=_list_earlier_release_bases, verify_ancestor_release_base=_verify_ancestor_release_base) is not None)
     partial_batch = effective_max > 0 and total_pending > effective_max
     if partial_batch:
         commit_shas = enforce_atomic_max_commits_prefix(
             commit_shas, effective_max, repo_dir=tmpdir,
             fetch_commit_comments=lambda tail_sha: fetch_tail_commit_comments(
                 tail_sha,
-                get_subject=lambda s: gh._run(["git", "show", "-s", "--format=%s", s], cwd=tmpdir).strip(),
+                get_subject=get_subject,
                 extract_pr_numbers=extract_pr_numbers_from_commits,
-                get_pr_metadata=gh.get_pr_metadata_for_integration_audit,
-                resolve_pr_number=lambda s: resolve_pr_number_by_commit_sha_fn(
-                    repo, s, gh._run, rate_limit_query_fn=lambda: json.loads(gh._run(["gh", "api", "rate_limit"])),
-                ),
-                is_zero_diff_bridge_commit=lambda s: _zero_diff_bridge_release_parent(
-                    s,
-                    repo_dir=tmpdir,
-                    main_sha=main_sha,
-                    integration_branch=today_branch,
-                    list_earlier_release_bases=_list_earlier_release_bases,
-                    verify_ancestor_release_base=_verify_ancestor_release_base,
-                ) is not None,
+                get_pr_metadata=get_pr_meta,
+                resolve_pr_number=resolve_pr_num,
+                is_zero_diff_bridge_commit=is_bridge,
             ),
         )
+        partial_batch = len(commit_shas) < total_pending
     cut_sha = commit_shas[-1] if partial_batch else None
     if cut_sha and not bridge_expanded:
         first_parent_count = gh._run(
@@ -512,10 +514,7 @@ def audit_and_replay_integration_branch(
         batch_state["partial_batch"] = partial_batch
         batch_state["total_pending_commits"] = total_pending
         batch_state["selected_commits"] = len(commit_shas)
-    integrated_commits = []
-    for commit_sha in commit_shas:
-        subject = gh._run(["git", "show", "-s", "--format=%s", commit_sha], cwd=tmpdir).strip()
-        integrated_commits.append({"sha": commit_sha, "subject": subject})
+    integrated_commits = [{"sha": sha, "subject": get_subject(sha)} for sha in commit_shas]
 
     def _verify_integrated_pr(meta: Dict[str, Any]) -> Tuple[bool, str]:
         merged_at = normalize_timestamp_field(meta.get("mergedAt"))
@@ -539,14 +538,11 @@ def audit_and_replay_integration_branch(
         return evidence_ok, evidence_reason
 
     verified_integrated, unverified_integrated = invoke_audit_fn(
-        audit_integrated_commits_fn, integrated_commits, gh.get_pr_metadata_for_integration_audit, _verify_integrated_pr,
+        audit_integrated_commits_fn, integrated_commits, get_pr_meta, _verify_integrated_pr,
         {
             "repo_dir": tmpdir,
             "fetch_commit": lambda sha: gh._git_remote(["fetch", "--no-tags", "origin", "--", sha], cwd=tmpdir),
-            "resolve_pr_number": lambda sha: resolve_pr_number_by_commit_sha_fn(
-                repo, sha, gh._run,
-                rate_limit_query_fn=lambda: json.loads(gh._run(["gh", "api", "rate_limit"])),
-            ),
+            "resolve_pr_number": resolve_pr_num,
             "integration_branch": today_branch,
             "verify_ancestor_release_base": _verify_ancestor_release_base,
             "main_sha": main_sha,
@@ -554,18 +550,26 @@ def audit_and_replay_integration_branch(
         },
     )
     emit_diagnostics_fn(gh, verified_integrated, today_branch)
+    isolated_unverified: List[Dict[str, Any]] = []
     if unverified_integrated:
-        raise IntegrationAuditBlockedError(unverified_integrated)
+        if not isolate_unverified or not verified_integrated:
+            raise IntegrationAuditBlockedError(unverified_integrated)
+        from release_train_common import isolate_unverified_with_atomic_bundles
+        verified_integrated, isolated_unverified = isolate_unverified_with_atomic_bundles(
+            verified_integrated, unverified_integrated, get_pr_meta=get_pr_meta, ejected=ejected,
+        )
+        if not verified_integrated:
+            raise IntegrationAuditBlockedError(unverified_integrated)
+        partial_batch = True
+        if batch_state is not None:
+            batch_state["partial_batch"] = True
 
-    # Always anchor staging at main, even when release is its ancestor and the audited
-    # main..release commit range is empty. Only audited commits are replayed.
     skipped_bridge = len(verified_integrated) < len(integrated_commits)
-    staging_integration_ref = None if skipped_bridge else (cut_sha if partial_batch else integration_ref)
+    staging_integration_ref = None if (skipped_bridge or bool(isolated_unverified)) else (cut_sha if partial_batch else integration_ref)
     integration_base_sha, replayed_integrated, replay_ejections = initialize_staging_branch_fn(
         staging_branch, main_sha, verified_integrated,
         lambda args: subprocess.run(["git", *args], cwd=tmpdir, capture_output=True, text=True, timeout=120),
-        integration_ref=staging_integration_ref,
-        has_unverified=bool(unverified_integrated),
+        integration_ref=staging_integration_ref, has_unverified=bool(unverified_integrated or isolated_unverified),
     )
     eject_replay_failures_fn(gh, replay_ejections, today_branch)
     ejected.extend(replay_ejections)
@@ -575,25 +579,16 @@ def audit_and_replay_integration_branch(
         commit_sha = str((item.get("commit") or {}).get("sha") or "").strip()
         if commit_sha and integrated_commit_shas_out is not None:
             integrated_commit_shas_out[int(meta["number"])] = commit_sha
-        checks = {
-            str(c.get("name") or c.get("context") or ""): str(c.get("conclusion") or c.get("state") or "").lower()
-            for c in (meta.get("statusCheckRollup") or [])
-            if c.get("name") or c.get("context")
-        }
+        checks = {str(c.get("name") or c.get("context") or ""): str(c.get("conclusion") or c.get("state") or "").lower() for c in (meta.get("statusCheckRollup") or []) if c.get("name") or c.get("context")}
         integrated_prs.append(CandidatePR(
-            number=int(meta["number"]), title=str(meta.get("title") or ""),
-            head_sha=str(meta.get("headRefOid") or ""),
+            number=int(meta["number"]), title=str(meta.get("title") or ""), head_sha=str(meta.get("headRefOid") or ""),
             created_at=str(meta.get("createdAt") or ""), is_draft=False,
             labels=[str(label.get("name") or "") for label in (meta.get("labels") or [])],
-            checks=checks,
-            comments=[str(c.get("body") or "") for c in (meta.get("comments") or [])],
-            base_branch=today_branch,
+            checks=checks, comments=extract_pr_comment_bodies(meta), base_branch=today_branch,
         ))
-    if replayed_integrated:
+    if replayed_integrated and not defer_ci_to_promotion:
         push_staging_fn()
-        checks_ok, check_errors = wait_for_checks_fn(
-            gh.get_check_runs, integration_base_sha, required=active_required, timeout_seconds=timeout_per_pr,
-        )
+        checks_ok, check_errors = wait_for_checks_fn(gh.get_check_runs, integration_base_sha, required=active_required, timeout_seconds=timeout_per_pr)
         if not checks_ok:
             raise RuntimeError("Replayed integration commits on current main failed required checks: " + ", ".join(check_errors))
     return integration_base_sha, integrated_prs

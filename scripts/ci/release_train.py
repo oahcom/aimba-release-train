@@ -72,6 +72,7 @@ from release_train_evidence import (
 )
 from release_train_check_runs import fetch_check_runs
 from release_train_drift_gate import run_startup_drift_gate
+from release_train_forward_fix import AtomicBundleBlockedError
 from release_train_github import GitHubCLI, wait_for_required_checks
 from release_train_integration import (
     IntegrationAuditBlockedError,
@@ -186,6 +187,7 @@ def run_release_train(
             lf.fileno(), lock_file=lock_file, timeout_seconds=30.0
         )
         _write_lock_metadata(lf.fileno())
+        _train_status.reconcile_stale()
 
         config = TrainRunConfig(
             repo=repo, dry_run=dry_run, lock_path=lock_path, timeout_per_pr=timeout_per_pr,
@@ -242,6 +244,14 @@ def run_release_train(
             integrated_prs: List[CandidatePR] = []
             batch_state: Dict[str, Any] = {}
             integrated_commit_shas: Dict[int, str] = {}
+            isolate_unverified = (
+                require_review_evidence
+                and (os.environ.get("AIMBA_ISOLATE_UNVERIFIED_INTEGRATED") or "").strip().lower() in ("1", "true", "yes")
+            )
+            defer_ci_to_promotion = (
+                require_review_evidence
+                and (os.environ.get("AIMBA_DEFER_PHASE0_CI") or "").strip().lower() in ("1", "true", "yes")
+            )
             if today_branch_exists:
                 integration_base_sha, integrated_prs = audit_and_replay_integration_branch(
                     gh, repo, tmpdir, main_sha, today_branch, staging_branch, active_required,
@@ -270,6 +280,8 @@ def run_release_train(
                     max_commits=effective_max_commits,
                     batch_state=batch_state,
                     integrated_commit_shas_out=integrated_commit_shas,
+                    isolate_unverified=isolate_unverified,
+                    defer_ci_to_promotion=defer_ci_to_promotion,
                 )
             partial_batch = bool(batch_state.get("partial_batch"))
             last_good_sha = integration_base_sha
@@ -290,6 +302,7 @@ def run_release_train(
                 rehearsal_ctx = RehearsalContext(last_good_sha, tuple(surviving_prs))
                 _mark_promotion_started = unlock_guard.mark_promotion_started
                 if require_review_evidence:
+                    preverified_sha = integration_base_sha if (integrated_prs and not defer_ci_to_promotion) else ""
                     (
                         last_good_sha, accepted, approval_decision, approval_diagnostics,
                         impacted_module_owners, chief_owner, release_tag, promoted,
@@ -302,6 +315,7 @@ def run_release_train(
                         session_db=session_db, ejected=ejected, push_staging_fn=_push_staging_branch,
                         skipped=skipped, partial_batch=partial_batch,
                         integrated_commit_shas=integrated_commit_shas,
+                        preverified_ci_shas=(preverified_sha,) if preverified_sha else (),
                         wait_for_checks_fn=wait_for_required_checks, verify_review_evidence_fn=verify_review_evidence,
                         session_verifier=sess_verifier, verify_owner_session_fn=verify_owner_session_in_sqlite,
                         run_owner_approval_gate_fn=run_owner_approval_gate, on_promotion_started=_mark_promotion_started,
@@ -444,8 +458,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     parser.add_argument("--revert-tag", default=None, help="Emergency forward-revert a released tag (e.g. v2026.12.04) without rewriting main")
     parser.add_argument("--lock-file", default=DEFAULT_LOCK_FILE)
-    parser.add_argument("--timeout-per-pr", type=int, default=2700)
-    parser.add_argument("--batch-size", type=int, default=4)
+    parser.add_argument("--timeout-per-pr", type=int, default=None)
+    parser.add_argument("--batch-size", type=int, default=None)
     parser.add_argument("--max-commits", type=int, default=None, help="Max commits per batch (0=unlimited; env AIMBA_MAX_COMMITS_PER_BATCH)")
     parser.add_argument("--allow-missing-review-evidence", action="store_true", help="Diagnostic/emergency opt-out from 2/2 AIMBA_REVIEW_EVIDENCE hard gate")
     parser.add_argument("--require-review-evidence", action="store_true", default=True, help="Enforce strict 3-session AIMBA_REVIEW_EVIDENCE hard gate (default: enabled)")
@@ -473,13 +487,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(json.dumps(ensure_branch_locks(args.repo, lock_file=args.lock_file), ensure_ascii=False, indent=2))
         return 0
     if args.revert_tag:
-        print(json.dumps(emergency_revert_tag(args.repo, args.revert_tag, lock_file=args.lock_file, timeout_seconds=args.timeout_per_pr), ensure_ascii=False, indent=2))
+        print(json.dumps(emergency_revert_tag(args.repo, args.revert_tag, lock_file=args.lock_file, timeout_seconds=effective_timeout), ensure_ascii=False, indent=2))
         return 0
     check_github_rate_limit_budget(GitHubCLI(args.repo, dry_run=args.dry_run)._run)
+    effective_batch_size = args.batch_size
+    if effective_batch_size is None:
+        raw_bs = (os.environ.get("AIMBA_PROMOTION_BATCH_SIZE") or "").strip()
+        effective_batch_size = int(raw_bs) if raw_bs.isdigit() and int(raw_bs) >= 1 else 4
+    effective_timeout = args.timeout_per_pr
+    if effective_timeout is None:
+        raw_to = (os.environ.get("AIMBA_CI_TIMEOUT_SECONDS") or "").strip()
+        effective_timeout = int(raw_to) if raw_to.isdigit() and int(raw_to) >= 60 else 2700
     try:
         summary = run_release_train(
             args.repo, dry_run=args.dry_run, lock_file=args.lock_file,
-            timeout_per_pr=args.timeout_per_pr, batch_size=args.batch_size,
+            timeout_per_pr=effective_timeout, batch_size=effective_batch_size,
             require_review_evidence=not bool(args.allow_missing_review_evidence),
             chatgpt_eval_cmd=args.chatgpt_eval_cmd, approval_issue=args.approval_issue,
             session_db=args.session_db, status_file=args.status_file,
@@ -489,6 +511,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(json.dumps({
             "mode": "execute", "repo": args.repo, "status": "blocked", "blocked": True,
             "promoted": False, "blocking_reason": str(exc), "unverified_commits": exc.unverified_commits,
+        }, ensure_ascii=False, indent=2))
+        return 1
+    except AtomicBundleBlockedError as exc:
+        print(json.dumps({
+            "mode": "execute", "repo": args.repo, "status": "blocked", "blocked": True,
+            "promoted": False, "blocking_reason": str(exc),
+            "bundle_size": exc.bundle_size, "max_commits": exc.max_commits, "hard_cap": exc.hard_cap,
         }, ensure_ascii=False, indent=2))
         return 1
     print(json.dumps(summary, ensure_ascii=False, indent=2))

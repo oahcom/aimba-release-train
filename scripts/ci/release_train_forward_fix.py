@@ -15,26 +15,57 @@ sequence to atomically supersede an earlier defective commit ``C_old`` ONLY when
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import sys
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple, TypeVar
 
 sys.modules.setdefault("release_train_forward_fix", sys.modules[__name__])
 sys.modules.setdefault("scripts.ci.release_train_forward_fix", sys.modules[__name__])
 
+_CI_DIR = str(Path(__file__).resolve().parent)
+if _CI_DIR not in sys.path:
+    sys.path.insert(0, _CI_DIR)
+
+from release_train_common import extract_comment_body as _comment_body
+
 _HEX40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 _MARKER_RE = re.compile(r"<!--\s*AIMBA_REVIEW_EVIDENCE:\s*(\{.*?\})\s*-->", re.S)
+DEFAULT_ATOMIC_BUNDLE_MAX_COMMITS = 64
 
 T = TypeVar("T")
 
 
-def _comment_body(comment: Any) -> str:
-    if isinstance(comment, str):
-        return comment
-    if isinstance(comment, Mapping):
-        return str(comment.get("body") or "")
-    return ""
+class AtomicBundleBlockedError(RuntimeError):
+    """Structured Fail-Closed block when a single minimal atomic bundle exceeds the hard commit cap."""
+
+    train_state = "blocked"
+
+    def __init__(self, message: str, *, bundle_size: int, max_commits: int,
+                 hard_cap: int, old_sha: str, fix_sha: str) -> None:
+        super().__init__(message)
+        self.bundle_size, self.max_commits, self.hard_cap = int(bundle_size), int(max_commits), int(hard_cap)
+        self.old_sha, self.fix_sha = str(old_sha), str(fix_sha)
+
+
+def resolve_atomic_bundle_max_commits(explicit: Optional[int] = None) -> int:
+    """Resolve hard safety cap for single minimal atomic forward-fix bundle expansion."""
+    if explicit is not None:
+        if isinstance(explicit, bool) or not isinstance(explicit, int) or explicit <= 0:
+            raise ValueError(f"Invalid atomic_bundle_max_commits={explicit!r}: must be a positive integer")
+        return explicit
+    raw = (os.environ.get("AIMBA_ATOMIC_BUNDLE_MAX_COMMITS") or "").strip()
+    if not raw:
+        return DEFAULT_ATOMIC_BUNDLE_MAX_COMMITS
+    try:
+        val = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"Invalid AIMBA_ATOMIC_BUNDLE_MAX_COMMITS={raw!r}: must be a positive integer") from exc
+    if val <= 0:
+        raise ValueError(f"Invalid AIMBA_ATOMIC_BUNDLE_MAX_COMMITS={raw!r}: must be a positive integer")
+    return val
 
 
 def parse_supersedes_commits(
@@ -142,11 +173,7 @@ def is_strict_ancestor(repo_dir: Optional[str], old_sha: str, fix_sha: str) -> T
     try:
         proc = subprocess.run(
             ["git", "merge-base", "--is-ancestor", old_low, fix_low],
-            cwd=repo_dir,
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=60,
+            cwd=repo_dir, capture_output=True, text=True, check=False, timeout=60,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         return False, f"git merge-base --is-ancestor error: {exc}"
@@ -255,24 +282,29 @@ def enforce_atomic_max_commits_prefix(
     *,
     repo_dir: str,
     fetch_commit_comments: Callable[[str], Sequence[Any]],
+    atomic_bundle_max_commits: Optional[int] = None,
 ) -> List[str]:
     """Truncate ``commit_shas`` to at most ``effective_max`` without splitting any [C_old..C_fix] bundle.
 
     If a commit at index ``>= selected_limit`` declares ``supersedes_commits`` targeting an ancestor
     at index ``< selected_limit``, shrinks ``selected_limit`` to strictly before the earliest split
-    ``C_old``. Raises Fail-Closed RuntimeError if shrinking would leave an empty prefix.
+    ``C_old``. If shrinking reaches ``0`` (the leading minimal atomic bundle spans ``> effective_max``),
+    auto-expands to the minimal closed atomic prefix up to ``AIMBA_ATOMIC_BUNDLE_MAX_COMMITS``
+    (default 64); raises structured ``AtomicBundleBlockedError`` if that bundle still exceeds the cap.
     """
+    hard_cap = resolve_atomic_bundle_max_commits(atomic_bundle_max_commits)
     shas = [str(s).strip().lower() for s in commit_shas]
     if effective_max <= 0 or len(shas) <= effective_max:
         return shas
     index_by_sha = {sha: idx for idx, sha in enumerate(shas)}
-    comments_cache: Dict[str, Sequence[Any]] = {}
+    declared_old_indices_cache: Dict[int, List[int]] = {}
 
     def _get_declared_old_indices(fix_idx: int) -> List[int]:
+        if fix_idx in declared_old_indices_cache:
+            return declared_old_indices_cache[fix_idx]
         fix_sha = shas[fix_idx]
-        if fix_sha not in comments_cache:
-            comments_cache[fix_sha] = fetch_commit_comments(fix_sha) or ()
-        declared = extract_declared_supersedes_shas(comments_cache[fix_sha], self_sha=fix_sha)
+        comments = fetch_commit_comments(fix_sha) or ()
+        declared = extract_declared_supersedes_shas(comments, self_sha=fix_sha)
         matched: List[int] = []
         for old_sha in declared:
             old_idx = index_by_sha.get(old_sha)
@@ -280,26 +312,46 @@ def enforce_atomic_max_commits_prefix(
                 anc_ok, _ = is_strict_ancestor(repo_dir, old_sha, fix_sha)
                 if anc_ok:
                     matched.append(old_idx)
+        declared_old_indices_cache[fix_idx] = matched
         return matched
 
     limit = effective_max
+    scanned_from = len(shas)
     last_crossing: Optional[Tuple[str, str]] = None
     while True:
         new_limit = limit
-        for fix_idx in range(limit, len(shas)):
+        for fix_idx in range(limit, scanned_from):
             for old_idx in _get_declared_old_indices(fix_idx):
                 if old_idx < new_limit:
                     new_limit = old_idx
                     last_crossing = (shas[old_idx], shas[fix_idx])
+        scanned_from = limit
         if new_limit == limit:
             break
         limit = new_limit
         if limit == 0:
-            old_s, fix_s = last_crossing or (shas[0], shas[effective_max])
-            raise RuntimeError(
-                f"Fail-Closed: max_commits={effective_max} would split atomic forward-fix bundle "
-                f"({old_s[:12]} -> {fix_s[:12]}); increase max_commits to include the full bundle"
-            )
+            expanded = 1
+            while True:
+                next_expanded = expanded
+                for fix_idx in range(len(shas) - 1, expanded - 1, -1):
+                    if fix_idx + 1 <= next_expanded:
+                        break
+                    old_indices = _get_declared_old_indices(fix_idx)
+                    if any(old_idx < next_expanded for old_idx in old_indices):
+                        next_expanded = fix_idx + 1
+                        last_crossing = (shas[min(old_indices)], shas[fix_idx])
+                if next_expanded == expanded:
+                    break
+                expanded = next_expanded
+            if expanded <= hard_cap:
+                return shas[:expanded]
+            old_s, fix_s = last_crossing or (shas[0], shas[min(expanded - 1, len(shas) - 1)])
+            raise AtomicBundleBlockedError(
+                f"Fail-Closed: single minimal atomic forward-fix bundle ({old_s[:12]} -> {fix_s[:12]}) "
+                f"requires {expanded} commits, exceeding hard cap {hard_cap} "
+                f"(max_commits={effective_max}); raise AIMBA_ATOMIC_BUNDLE_MAX_COMMITS or split the bundle",
+                bundle_size=expanded, max_commits=effective_max, hard_cap=hard_cap,
+                old_sha=old_s, fix_sha=fix_s)
     return shas[:limit]
 
 
@@ -352,14 +404,9 @@ def resolve_promotion_split_superseding(
             if not anc_ok:
                 continue
             ok, _reason, _via = verify_rebased_fn(
-                [m_text for m_text, _ in marker_entries],
-                v_cand.head_sha,
-                v_cand.sha,
-                review_verifier=review_verifier,
-                session_verifier=session_verifier,
-                pr_number=v_cand.pr_number,
-                repo=repo,
-                repo_dir=repo_dir,
+                [m_text for m_text, _ in marker_entries], v_cand.head_sha, v_cand.sha,
+                review_verifier=review_verifier, session_verifier=session_verifier,
+                pr_number=v_cand.pr_number, repo=repo, repo_dir=repo_dir,
                 fetch_commit=fetch_commit,
             )
             if ok:
@@ -379,50 +426,44 @@ def group_atomic_candidate_units(
     *,
     repo_dir: str,
 ) -> List[Tuple[T, ...]]:
-    """Group candidates into indivisible atomic units so [C_old..C_fix] is never split."""
+    """Group candidates into indivisible atomic units via supersedes_commits connected components."""
     n = len(candidates)
     if n == 0:
         return []
     index_by_sha = {str(getattr(c, "sha", "") or "").strip().lower(): idx for idx, c in enumerate(candidates)}
-    spans: List[Tuple[int, int]] = []
+    parent = list(range(n))
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    has_edge = False
     for fix_idx, cand in enumerate(candidates):
         if getattr(cand, "is_open_pr", False):
             continue
         fix_sha = str(getattr(cand, "sha", "") or "").strip().lower()
         if not _HEX40_RE.fullmatch(fix_sha):
             continue
-        declared = extract_declared_supersedes_shas(getattr(cand, "comments", ()), self_sha=fix_sha)
-        for old_sha in declared:
+        for old_sha in extract_declared_supersedes_shas(getattr(cand, "comments", ()), self_sha=fix_sha):
             old_idx = index_by_sha.get(old_sha)
             if old_idx is None or old_idx >= fix_idx or getattr(candidates[old_idx], "is_open_pr", False):
                 continue
             anc_ok, _ = is_strict_ancestor(repo_dir, old_sha, fix_sha)
             if anc_ok:
-                spans.append((old_idx, fix_idx))
+                ra, rb = _find(old_idx), _find(fix_idx)
+                if ra != rb:
+                    parent[max(ra, rb)] = min(ra, rb)
+                has_edge = True
 
-    if not spans:
+    if not has_edge:
         return [(c,) for c in candidates]
 
-    spans.sort()
-    merged: List[Tuple[int, int]] = []
-    for start, end in spans:
-        if merged and start <= merged[-1][1]:
-            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
-        else:
-            merged.append((start, end))
-
-    units: List[Tuple[T, ...]] = []
-    cursor = 0
-    for start, end in merged:
-        while cursor < start:
-            units.append((candidates[cursor],))
-            cursor += 1
-        units.append(tuple(candidates[start : end + 1]))
-        cursor = end + 1
-    while cursor < n:
-        units.append((candidates[cursor],))
-        cursor += 1
-    return units
+    groups: Dict[int, List[int]] = {}
+    for idx in range(n):
+        groups.setdefault(_find(idx), []).append(idx)
+    return [tuple(candidates[i] for i in groups[root]) for root in sorted(groups)]
 
 
 def chunk_atomic_units(
@@ -476,6 +517,8 @@ def fetch_tail_commit_comments(
     get_pr_metadata: Callable[[int], Any],
     resolve_pr_number: Callable[[str], Optional[int]],
     is_zero_diff_bridge_commit: Optional[Callable[[str], bool]] = None,
+    pr_metadata_cache: Optional[Dict[int, Any]] = None,
+    resolved_pr_cache: Optional[Dict[str, Optional[int]]] = None,
 ) -> Sequence[Any]:
     """Fail-Closed PR comment lookup for a tail commit during max_commits truncation."""
     clean_sha = str(tail_sha or "").strip().lower()
@@ -486,9 +529,7 @@ def fetch_tail_commit_comments(
         try:
             is_bridge = is_zero_diff_bridge_commit(clean_sha)
         except Exception as exc:
-            raise RuntimeError(
-                f"Fail-Closed: zero-diff bridge check failed for tail commit {clean_sha[:12]}: {exc}"
-            ) from exc
+            raise RuntimeError(f"Fail-Closed: zero-diff bridge check failed for tail commit {clean_sha[:12]}: {exc}") from exc
         if is_bridge is True:
             return ()
 
@@ -506,11 +547,21 @@ def fetch_tail_commit_comments(
             raise RuntimeError(f"Fail-Closed: malformed comments metadata for tail commit {clean_sha[:12]}")
         return comments
 
+    def _cached_pr_meta(pr_number: int) -> Any:
+        if pr_metadata_cache is not None and pr_number in pr_metadata_cache:
+            return pr_metadata_cache[pr_number]
+        meta_obj = get_pr_metadata(pr_number)
+        if pr_metadata_cache is not None:
+            pr_metadata_cache[pr_number] = meta_obj
+        return meta_obj
+
     subject = str(get_subject(clean_sha) or "").strip()
     nums = extract_pr_numbers([subject])
+    attempted_subject_pr: Optional[Tuple[int, Any]] = None
     if nums:
         try:
-            cand = get_pr_metadata(nums[0])
+            cand = _cached_pr_meta(nums[0])
+            attempted_subject_pr = (nums[0], cand)
         except Exception:
             cand = None
         verified_comments = _validated_comments(cand)
@@ -518,24 +569,24 @@ def fetch_tail_commit_comments(
             return verified_comments
 
     try:
-        pr_num = resolve_pr_number(clean_sha)
+        if resolved_pr_cache is not None and clean_sha in resolved_pr_cache:
+            pr_num = resolved_pr_cache[clean_sha]
+        else:
+            pr_num = resolve_pr_number(clean_sha)
+            if resolved_pr_cache is not None:
+                resolved_pr_cache[clean_sha] = pr_num
     except Exception as exc:
-        raise RuntimeError(
-            f"Fail-Closed: reverse PR lookup failed for tail commit {clean_sha[:12]}: {exc}"
-        ) from exc
+        raise RuntimeError(f"Fail-Closed: reverse PR lookup failed for tail commit {clean_sha[:12]}: {exc}") from exc
     if not isinstance(pr_num, int) or isinstance(pr_num, bool) or pr_num <= 0:
-        raise RuntimeError(
-            f"Fail-Closed: cannot resolve PR metadata for tail commit {clean_sha[:12]} during max_commits truncation"
-        )
-    try:
-        meta = get_pr_metadata(pr_num)
-    except Exception as exc:
-        raise RuntimeError(
-            f"Fail-Closed: failed to fetch PR #{pr_num} metadata for tail commit {clean_sha[:12]}: {exc}"
-        ) from exc
+        raise RuntimeError(f"Fail-Closed: cannot resolve PR metadata for tail commit {clean_sha[:12]} during max_commits truncation")
+    if attempted_subject_pr is not None and attempted_subject_pr[0] == pr_num:
+        meta = attempted_subject_pr[1]
+    else:
+        try:
+            meta = _cached_pr_meta(pr_num)
+        except Exception as exc:
+            raise RuntimeError(f"Fail-Closed: failed to fetch PR #{pr_num} metadata for tail commit {clean_sha[:12]}: {exc}") from exc
     verified_comments = _validated_comments(meta)
     if verified_comments is None:
-        raise RuntimeError(
-            f"Fail-Closed: tail commit {clean_sha[:12]} metadata mismatch or missing mergeCommit for PR #{pr_num}"
-        )
+        raise RuntimeError(f"Fail-Closed: tail commit {clean_sha[:12]} metadata mismatch or missing mergeCommit for PR #{pr_num}")
     return verified_comments

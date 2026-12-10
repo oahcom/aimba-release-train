@@ -23,6 +23,17 @@ import time
 import uuid
 from pathlib import Path
 
+_CI_DIR = str(Path(__file__).resolve().parent)
+if _CI_DIR not in sys.path:
+    sys.path.insert(0, _CI_DIR)
+
+from release_train_common import resolve_outcome_unknown_retries
+from release_train_gemini_receipts import dispatch_gemini_bridge_with_receipt
+try:
+    from release_train_prompt_budget import MAX_PROMPT_UTF8_BYTES, PROMPT_HARD_BYTE_LIMIT
+except ImportError:
+    from scripts.ci.release_train_prompt_budget import MAX_PROMPT_UTF8_BYTES, PROMPT_HARD_BYTE_LIMIT  # type: ignore[no-redef]
+
 DB_PATH = Path("/var/lib/so-mcp/work-items.sqlite3")
 SO_MCP_ROOT = "/srv/chatgpt-session-ops"
 TARGET_USER = "so-mcp"
@@ -144,22 +155,13 @@ def _resolve_account(env: dict[str, str]) -> str:
 
 
 def _resolve_outcome_unknown_retries(env: dict[str, str]) -> int:
-    raw = (env.get("AIMBA_DISPATCH_OUTCOME_UNKNOWN_RETRIES") or "").strip()
-    if not raw:
-        return DEFAULT_OUTCOME_UNKNOWN_RETRIES
-    try:
-        parsed = int(raw)
-    except ValueError as exc:
-        raise ValueError(
-            f"Invalid AIMBA_DISPATCH_OUTCOME_UNKNOWN_RETRIES={raw!r}: "
-            f"must be an integer in [0, {MAX_OUTCOME_UNKNOWN_RETRIES}]"
-        ) from exc
-    if parsed < 0 or parsed > MAX_OUTCOME_UNKNOWN_RETRIES:
-        raise ValueError(
-            f"Invalid AIMBA_DISPATCH_OUTCOME_UNKNOWN_RETRIES={parsed}: "
-            f"must be in [0, {MAX_OUTCOME_UNKNOWN_RETRIES}]"
-        )
-    return parsed
+    return resolve_outcome_unknown_retries(
+        env=env,
+        env_var="AIMBA_DISPATCH_OUTCOME_UNKNOWN_RETRIES",
+        default=DEFAULT_OUTCOME_UNKNOWN_RETRIES,
+        max_retries=MAX_OUTCOME_UNKNOWN_RETRIES,
+        allow_blank_default=True,
+    )
 
 
 def _poll_job(client, job_id: str, timeout_seconds: int = 1800, sleep_fn=time.sleep) -> dict:
@@ -282,6 +284,45 @@ def _read_full_last_assistant_message(client, conversation_id: str) -> str:
     return "".join(chunks)
 
 
+def _resolve_eval_provider(env: dict[str, str]) -> str:
+    raw = (env.get("AIMBA_EVAL_PROVIDER") or "chatgpt").strip().lower()
+    if raw in ("gemini", "chatgpt", "gemini_with_chatgpt_fallback"):
+        return raw
+    return "chatgpt"
+
+
+def _dispatch_gemini_single_turn(
+    client,
+    prompt: str,
+    *,
+    send_timeout: int,
+    env: dict[str, str] | None = None,
+    sleep_fn=time.sleep,
+) -> tuple[str, str, str]:
+    eff_env = dict(os.environ) if env is None else env
+    if (eff_env.get("AIMBA_GEMINI_TRANSPORT") or "direct").strip().lower() != "so_mcp":
+        db_path = Path(getattr(client, "database_path", DB_PATH) or DB_PATH)
+        return dispatch_gemini_bridge_with_receipt(prompt, session_db=db_path, env=eff_env)
+    sub = client.enqueue(
+        principal_id=PRINCIPAL_ID,
+        tenant_id=TENANT_ID,
+        operation="session.create",
+        arguments={"account": DEFAULT_ACCOUNT, "provider": "gemini", "prompt": prompt, "work_item_id": None},
+        idempotency_key=str(uuid.uuid4()),
+    )
+    job = _poll_job(client, sub["job_id"], timeout_seconds=send_timeout, sleep_fn=sleep_fn)
+    res = job.get("result") or {}
+    cid = str(res.get("conversation_id") or job.get("conversation_id") or "").strip()
+    if not cid:
+        raise RuntimeError(f"gemini session.create succeeded without conversation_id: {job}")
+    archive_path = str(res.get("archive_path") or "").strip()
+    if archive_path and Path(archive_path).is_file():
+        reply_text = Path(archive_path).read_text(encoding="utf-8", errors="replace")
+    else:
+        reply_text = _read_full_last_assistant_message(client, cid)
+    return cid, "gemini", reply_text
+
+
 def _dispatch_with_retry(
     client,
     prompt: str,
@@ -295,6 +336,28 @@ def _dispatch_with_retry(
     backoff_seconds: float | None = None,
     sleep_fn=time.sleep,
 ) -> tuple[str, str, str]:
+    prompt_bytes = len(prompt.encode("utf-8"))
+    if prompt_bytes > MAX_PROMPT_UTF8_BYTES:
+        raise ValueError(
+            f"chatgpt_eval_dispatch: Fail-Closed prompt exceeds {PROMPT_HARD_BYTE_LIMIT} UTF-8 byte "
+            f"hard limit ({prompt_bytes} >= {PROMPT_HARD_BYTE_LIMIT})"
+        )
+    fixed_cid = (reuse_session_id or "").strip()
+    provider_mode = _resolve_eval_provider(env)
+    if not fixed_cid and provider_mode in ("gemini", "gemini_with_chatgpt_fallback"):
+        try:
+            return _dispatch_gemini_single_turn(
+                client, prompt, send_timeout=send_timeout, env=env, sleep_fn=sleep_fn,
+            )
+        except Exception as exc:
+            if provider_mode == "gemini":
+                raise
+            print(
+                f"chatgpt_eval_dispatch: Gemini provider unavailable ({type(exc).__name__}: {exc}); "
+                "falling back to ChatGPT",
+                file=sys.stderr,
+            )
+
     retries = (
         _resolve_outcome_unknown_retries(env)
         if max_retries is None
@@ -305,7 +368,6 @@ def _dispatch_with_retry(
         if backoff_seconds is None
         else max(0.0, float(backoff_seconds))
     )
-    fixed_cid = (reuse_session_id or "").strip()
     can_retry_new_session = (not fixed_cid) or allow_new_session_on_retry
     effective_retries = retries if can_retry_new_session else 0
 
@@ -368,6 +430,14 @@ def main() -> int:
     if not prompt.strip():
         print("chatgpt_eval_dispatch: empty prompt on stdin", file=sys.stderr)
         return 2
+    prompt_bytes = len(prompt.encode("utf-8"))
+    if prompt_bytes > MAX_PROMPT_UTF8_BYTES:
+        print(
+            f"chatgpt_eval_dispatch: Fail-Closed prompt exceeds {PROMPT_HARD_BYTE_LIMIT} UTF-8 byte "
+            f"hard limit ({prompt_bytes} >= {PROMPT_HARD_BYTE_LIMIT})",
+            file=sys.stderr,
+        )
+        return 8
 
     rc = _verify_baseline_digest(dict(os.environ))
     if rc != 0:

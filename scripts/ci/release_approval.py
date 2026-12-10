@@ -51,6 +51,14 @@ try:
     from scripts.ci.release_train_drift_gate import log_domain_prompt_scope, scope_owner_review_context
 except ImportError:
     from release_train_drift_gate import log_domain_prompt_scope, scope_owner_review_context  # type: ignore[no-redef]
+try:
+    from scripts.ci.release_train_prompt_budget import enforce_owner_prompt_byte_budget
+except ImportError:
+    from release_train_prompt_budget import enforce_owner_prompt_byte_budget  # type: ignore[no-redef]
+try:
+    from scripts.ci.release_train_common import resolve_outcome_unknown_retries as _shared_resolve_outcome_unknown_retries
+except ImportError:
+    from release_train_common import resolve_outcome_unknown_retries as _shared_resolve_outcome_unknown_retries  # type: ignore[no-redef]
 
 try:
     from scripts.ci.release_train_owner_rejection import parse_rejection_scope
@@ -428,23 +436,15 @@ def build_owner_review_prompt(
             "- If any included PR in this batch has a real defect or material unverified risk, output `verdict: REJECT` and cite the exact offending positive PR number(s) from `Included PRs` in `rejected_prs` (preserving hard-stop); NEVER output `verdict: REJECT` with `rejected_prs: none` or `[]`.\n\n"
         )
 
-    prompt_text = (
-        f"{global_contract}\n\n"
-        f"---\n"
-        f"{baseline_prompt}\n\n"
-        f"---\n"
+    header_block = (
         f"# {stage_label}\n"
         f"- Role: Owner {owner_id} — {role}\n"
         f"- Candidate Branch: `{release_branch}`\n"
         f"- Candidate HEAD SHA (must match verbatim): `{release_sha}`\n"
         f"- Included PRs: {pr_list}\n\n"
         f"{_build_release_train_context_line(release_branch=release_branch, pr_numbers=pr_numbers, integrated_pr_numbers=integrated_pr_numbers, baseline_only=baseline_only, partial_batch=partial_batch, source_release_branch=source_release_branch)}"
-        f"{roster_block}"
-        f"{prior_block}"
-        f"## Changed Files (`main..{release_branch}`)\n"
-        f"{files_preview}\n\n"
-        f"## Diff Summary\n"
-        f"{effective_diff[:6000]}\n\n"
+    )
+    core_footer_block = (
         f"## Anti-Bias & Independent Verification\n"
         f"- Default stance: skeptical and adversarial; independently review the candidate, NOT a rubber-stamp exercise.\n"
         f"- Do NOT anchor on green CI checks, prior Stage 1 approvals, or another owner's conclusions; independently validate every material claim.\n"
@@ -476,8 +476,21 @@ def build_owner_review_prompt(
         f"rejected_prs: <comma-separated PR numbers if REJECT, or batch_block for unattributable whole-batch block, else none>\n"
         f"summary: <concise one-line rationale>\n"
     )
+    budget_result = enforce_owner_prompt_byte_budget(
+        global_contract=global_contract,
+        baseline_prompt=baseline_prompt,
+        header_block=header_block,
+        roster_block=roster_block,
+        prior_block=prior_block,
+        files_header=f"## Changed Files (`main..{release_branch}`)\n",
+        files_body=files_preview,
+        diff_header="## Diff Summary\n",
+        diff_body=effective_diff[:6000],
+        core_footer_block=core_footer_block,
+    )
+    prompt_text = budget_result.prompt_text
     if scope_result is not None:
-        log_domain_prompt_scope(scope_result, prompt_text)
+        log_domain_prompt_scope(scope_result, prompt_text, budget_result=budget_result)
     return prompt_text
 
 
@@ -765,22 +778,26 @@ def dispatch_chatgpt_owner_eval_with_session(
     max_outcome_unknown_retries: int | None = None,
     retry_delay_seconds: float = 5.0,
     sleep_fn: Callable[[float], None] = time.sleep,
+    extra_env: Mapping[str, str] | None = None,
 ) -> tuple[str, str]:
     """Invoke stateless ChatGPT/so-mcp eval command and require verified_conversation_id on stderr (Fail-Closed)."""
     resolved_timeout = _resolve_owner_eval_timeout(timeout_seconds)
     retries = _resolve_outcome_unknown_retries(max_outcome_unknown_retries)
+    sub_env = {**os.environ, **{str(k): str(v) for k, v in extra_env.items()}} if extra_env else None
     attempt = 0
     while True:
         attempt += 1
         try:
-            proc = subprocess.run(
-                list(eval_cmd),
-                input=prompt,
-                capture_output=True,
-                text=True,
-                timeout=resolved_timeout,
-                check=True,
-            )
+            run_kwargs: dict[str, Any] = {
+                "input": prompt,
+                "capture_output": True,
+                "text": True,
+                "timeout": resolved_timeout,
+                "check": True,
+            }
+            if sub_env is not None:
+                run_kwargs["env"] = sub_env
+            proc = subprocess.run(list(eval_cmd), **run_kwargs)
             break
         except subprocess.CalledProcessError as exc:
             stderr = str(exc.stderr or "")
@@ -810,29 +827,13 @@ def dispatch_chatgpt_owner_eval_with_session(
 
 def _resolve_outcome_unknown_retries(explicit_retries: int | None) -> int:
     """Resolve the bounded transient dispatcher retry count (0..5)."""
-    if explicit_retries is not None:
-        if (
-            isinstance(explicit_retries, bool)
-            or not isinstance(explicit_retries, int)
-            or not 0 <= explicit_retries <= 5
-        ):
-            raise ValueError("OUTCOME_UNKNOWN retries must be an integer in 0..5")
-        return explicit_retries
-
-    raw = os.environ.get("AIMBA_OWNER_EVAL_OUTCOME_UNKNOWN_RETRIES")
-    if raw is None:
-        return 2
-    try:
-        retries = int(raw.strip())
-    except (AttributeError, ValueError) as exc:
-        raise ValueError(
-            "AIMBA_OWNER_EVAL_OUTCOME_UNKNOWN_RETRIES must be an integer in 0..5"
-        ) from exc
-    if not 0 <= retries <= 5:
-        raise ValueError(
-            "AIMBA_OWNER_EVAL_OUTCOME_UNKNOWN_RETRIES must be an integer in 0..5"
-        )
-    return retries
+    return _shared_resolve_outcome_unknown_retries(
+        env_var="AIMBA_OWNER_EVAL_OUTCOME_UNKNOWN_RETRIES",
+        explicit_retries=explicit_retries,
+        default=2,
+        max_retries=5,
+        allow_blank_default=False,
+    )
 
 
 def _is_transient_outcome_unknown(stderr: str) -> bool:
@@ -930,21 +931,30 @@ def _is_retryable_owner_eval_error(exc: BaseException) -> bool:
     return not _OWNER_NON_TRANSIENT_ERROR_RE.search(msg) and _OWNER_TRANSIENT_ERROR_RE.search(msg) is not None
 
 
-def _call_owner_eval_single_attempt(eval_argv: Sequence[str], prompt: str) -> tuple[str, str]:
+def _call_owner_eval_single_attempt(
+    eval_argv: Sequence[str],
+    prompt: str,
+    *,
+    extra_env: Mapping[str, str] | None = None,
+) -> tuple[str, str]:
     """Invoke dispatch_chatgpt_owner_eval_with_session with inner OUTCOME_UNKNOWN retries disabled."""
     fn = dispatch_chatgpt_owner_eval_with_session
     target = getattr(fn, "side_effect", None)
     sig_target = target if callable(target) else fn
     try:
         params = inspect.signature(sig_target).parameters
-        accepts_kw = "max_outcome_unknown_retries" in params or any(
-            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
-        )
+        has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+        accepts_retries = "max_outcome_unknown_retries" in params or has_var_kw
+        accepts_env = "extra_env" in params or has_var_kw
     except (TypeError, ValueError):
-        accepts_kw = True
-    if accepts_kw:
-        return fn(eval_argv, prompt, require_session_id=True, max_outcome_unknown_retries=0)
-    return fn(eval_argv, prompt, require_session_id=True)
+        accepts_retries = True
+        accepts_env = False
+    kwargs: dict[str, Any] = {"require_session_id": True}
+    if accepts_retries:
+        kwargs["max_outcome_unknown_retries"] = 0
+    if extra_env and accepts_env:
+        kwargs["extra_env"] = extra_env
+    return fn(eval_argv, prompt, **kwargs)
 
 
 def dispatch_owner_eval_with_retry(
@@ -955,13 +965,14 @@ def dispatch_owner_eval_with_retry(
     fallback_eval_cmd: str | None = None,
     retry_delay_seconds: float = 2.0,
     sleep_fn: Callable[[float], None] = time.sleep,
+    extra_env: Mapping[str, str] | None = None,
 ) -> tuple[str, str]:
     """Invoke primary owner dispatcher with bounded in-step retries and optional fallback."""
     attempts = max(1, max_attempts)
     last_exc: BaseException | None = None
     for attempt in range(1, attempts + 1):
         try:
-            return _call_owner_eval_single_attempt(eval_argv, prompt)
+            return _call_owner_eval_single_attempt(eval_argv, prompt, extra_env=extra_env)
         except (RuntimeError, subprocess.TimeoutExpired, TimeoutError) as exc:
             if not _is_retryable_owner_eval_error(exc):
                 raise
@@ -974,6 +985,6 @@ def dispatch_owner_eval_with_retry(
         else os.environ.get("AIMBA_OWNER_FALLBACK_DISPATCHER_CMD", "")
     ).strip()
     if fb_raw:
-        return _call_owner_eval_single_attempt(shlex.split(fb_raw), prompt)
+        return _call_owner_eval_single_attempt(shlex.split(fb_raw), prompt, extra_env=extra_env)
     assert last_exc is not None
     raise last_exc

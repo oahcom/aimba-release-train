@@ -1,0 +1,253 @@
+"""Shared comment extraction, retry-bound parsing, and run-scoped lookup cache helpers."""
+from __future__ import annotations
+
+import copy
+import json
+import os
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+
+sys.modules.setdefault("release_train_common", sys.modules[__name__])
+sys.modules.setdefault("scripts.ci.release_train_common", sys.modules[__name__])
+
+
+def extract_comment_body(comment: Any) -> str:
+    """Return the string body from either a raw comment string or a mapping payload."""
+    if isinstance(comment, str):
+        return comment
+    if isinstance(comment, Mapping):
+        return str(comment.get("body") or "")
+    return ""
+
+
+def extract_pr_comment_bodies(pr: Mapping[str, Any]) -> List[str]:
+    """Extract comment body strings from a PR metadata mapping."""
+    return [
+        str(item.get("body") or "") if isinstance(item, Mapping) else str(item)
+        for item in (pr.get("comments") or ())
+    ]
+
+
+def resolve_outcome_unknown_retries(
+    *,
+    env: Optional[Mapping[str, str]] = None,
+    env_var: str,
+    explicit_retries: Optional[int] = None,
+    default: int = 2,
+    max_retries: int = 5,
+    allow_blank_default: bool = False,
+) -> int:
+    """Resolve and validate a bounded ``OUTCOME_UNKNOWN`` retry count (Fail-Closed)."""
+    if explicit_retries is not None:
+        if (
+            isinstance(explicit_retries, bool)
+            or not isinstance(explicit_retries, int)
+            or not 0 <= explicit_retries <= max_retries
+        ):
+            raise ValueError(f"OUTCOME_UNKNOWN retries must be an integer in 0..{max_retries}")
+        return explicit_retries
+
+    source = os.environ if env is None else env
+    raw = source.get(env_var)
+    if raw is None:
+        return default
+    if isinstance(raw, str):
+        text = raw.strip()
+        if allow_blank_default and not text:
+            return default
+        try:
+            parsed = int(text)
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid {env_var}={raw!r}: must be an integer in 0..{max_retries}"
+            ) from exc
+    else:
+        raise ValueError(f"Invalid {env_var}={raw!r}: must be an integer in 0..{max_retries}")
+    if not 0 <= parsed <= max_retries:
+        raise ValueError(
+            f"Invalid {env_var}={parsed}: must be an integer in 0..{max_retries}"
+        )
+    return parsed
+
+
+class IntegrationLookupCache:
+    """Single-run, Fail-Closed deduplicating cache for integration audit & tail-scan lookups.
+
+    Caches only successful returns (including explicit ``None`` for 404/unresolved);
+    exceptions are never cached or swallowed so Fail-Closed error propagation is preserved.
+    Mutable PR metadata payloads are deep-copied on store and read to prevent caller aliasing.
+    """
+
+    def __init__(self) -> None:
+        self._pr_meta: Dict[int, Any] = {}
+        self._resolved_pr: Dict[str, Optional[int]] = {}
+        self._subjects: Dict[str, str] = {}
+        self._zero_diff_bridge: Dict[str, bool] = {}
+
+    def get_pr_metadata(self, pr_number: int, fetcher: Callable[[int], Any]) -> Any:
+        if isinstance(pr_number, bool) or not isinstance(pr_number, int) or pr_number <= 0:
+            return fetcher(pr_number)
+        if pr_number in self._pr_meta:
+            return copy.deepcopy(self._pr_meta[pr_number])
+        result = fetcher(pr_number)
+        self._pr_meta[pr_number] = copy.deepcopy(result)
+        return copy.deepcopy(result)
+
+    def resolve_pr_number(
+        self, commit_sha: str, resolver: Callable[[str], Optional[int]]
+    ) -> Optional[int]:
+        key = str(commit_sha or "").strip().lower()
+        if not key:
+            return resolver(commit_sha)
+        if key in self._resolved_pr:
+            return self._resolved_pr[key]
+        result = resolver(commit_sha)
+        self._resolved_pr[key] = result
+        return result
+
+    def get_subject(self, commit_sha: str, fetcher: Callable[[str], str]) -> str:
+        key = str(commit_sha or "").strip().lower()
+        if not key:
+            return fetcher(commit_sha)
+        if key not in self._subjects:
+            self._subjects[key] = fetcher(commit_sha)
+        return self._subjects[key]
+
+    def record_zero_diff_bridge(self, commit_sha: str, is_bridge: bool) -> None:
+        key = str(commit_sha or "").strip().lower()
+        if key:
+            self._zero_diff_bridge[key] = bool(is_bridge)
+
+    def is_zero_diff_bridge(self, commit_sha: str, checker: Callable[[str], bool]) -> bool:
+        key = str(commit_sha or "").strip().lower()
+        if not key:
+            return bool(checker(commit_sha))
+        if key not in self._zero_diff_bridge:
+            self._zero_diff_bridge[key] = bool(checker(commit_sha))
+        return self._zero_diff_bridge[key]
+
+
+def enrich_prs_parallel(
+    pr_numbers: Sequence[int],
+    fetcher: Callable[[int], Dict[str, Any]],
+) -> Dict[int, Dict[str, Any]]:
+    """Enrich multiple candidate PRs concurrently while preserving Fail-Closed exceptions."""
+    nums = list(pr_numbers)
+    if not nums:
+        return {}
+    if len(nums) == 1:
+        return {nums[0]: fetcher(nums[0])}
+    raw_workers = (os.environ.get("AIMBA_PR_ENRICH_WORKERS") or "8").strip()
+    max_workers = max(1, min(8, int(raw_workers) if raw_workers.isdigit() else 8))
+    results: Dict[int, Dict[str, Any]] = {}
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futs = {num: pool.submit(fetcher, num) for num in nums}
+        for num in nums:
+            results[num] = futs[num].result()
+    return results
+
+
+def parse_ordered_status_check_rollup(raw_checks: Sequence[Dict[str, Any]]) -> Dict[str, str]:
+    """Build check name -> conclusion map ordered by completion/start timestamp (newest wins)."""
+    ordered = sorted(
+        enumerate(raw_checks),
+        key=lambda pair: (
+            str(pair[1].get("completedAt") or pair[1].get("startedAt") or ""),
+            pair[0],
+        ),
+    )
+    checks: Dict[str, str] = {}
+    for _idx, c in ordered:
+        name = c.get("name") or c.get("context") or ""
+        if name:
+            checks[name] = (c.get("conclusion") or c.get("state") or "").lower()
+    return checks
+
+
+def extract_single_turn_gemini_create_row(
+    cs_rows: Sequence[Tuple[Any, Any, Any]],
+    total_sends: int,
+) -> Optional[List[Tuple[Any, Any]]]:
+    """Return single-element [(args_json, res_json)] if session is a cold-start single-turn durable create."""
+    if total_sends != 0 or len(cs_rows) != 1 or cs_rows[0][0] != "succeeded":
+        return None
+    try:
+        c_args = json.loads(cs_rows[0][1] or "{}")
+        c_res = json.loads(cs_rows[0][2] or "{}")
+    except json.JSONDecodeError:
+        return None
+    if not (isinstance(c_args, dict) and isinstance(c_res, dict)):
+        return None
+    prompt_val = str(c_args.get("prompt") or "").strip()
+    if not prompt_val or prompt_val.lower() == "ping":
+        return None
+    has_durable = bool(
+        c_res.get("reply_state") == "captured"
+        and c_res.get("receipt_durable")
+        and str(c_res.get("reply_sha256") or c_res.get("archive_sha256") or "").strip()
+    )
+    if has_durable or (
+        str(c_args.get("provider") or "").strip().lower() == "gemini"
+        and str(c_res.get("provider") or "").strip().lower() == "gemini"
+    ):
+        return [(cs_rows[0][1], cs_rows[0][2])]
+    return None
+
+
+def isolate_unverified_with_atomic_bundles(
+    verified_integrated: Sequence[Dict[str, Any]],
+    unverified_integrated: Sequence[Dict[str, Any]],
+    *,
+    get_pr_meta: Callable[[int], Any],
+    ejected: List[Dict[str, Any]],
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Isolate unverified commits plus any earlier verified C_old superseded by an unverified C_fix."""
+    from release_train_forward_fix import extract_declared_supersedes_shas
+
+    unverified_targets: set[str] = set()
+    for uitem in unverified_integrated:
+        u_pr = uitem.get("pr_number")
+        if isinstance(u_pr, int) and u_pr > 0:
+            try:
+                u_meta = get_pr_meta(u_pr)
+                if isinstance(u_meta, dict):
+                    unverified_targets.update(
+                        s.lower() for s in extract_declared_supersedes_shas(extract_pr_comment_bodies(u_meta))
+                    )
+            except Exception:
+                pass
+    kept_verified: List[Dict[str, Any]] = []
+    isolated: List[Dict[str, Any]] = []
+    for vitem in verified_integrated:
+        v_sha = str((vitem.get("commit") or {}).get("sha") or "").strip().lower()
+        v_head = str((vitem.get("pr_meta") or {}).get("headRefOid") or "").strip().lower()
+        if unverified_targets and (v_sha in unverified_targets or v_head in unverified_targets):
+            isolated.append({
+                "commit_sha": v_sha,
+                "pr_number": int((vitem.get("pr_meta") or {}).get("number") or 0) or None,
+                "reason": "isolated atomically because its superseding forward-fix commit is unverified",
+            })
+        else:
+            kept_verified.append(vitem)
+    isolated.extend(unverified_integrated)
+    if kept_verified:
+        for uitem in isolated:
+            pr_num = uitem.get("pr_number")
+            reason = str(uitem.get("reason") or "evidence verification failed")
+            commit_obj = uitem.get("commit")
+            raw_csha = uitem.get("commit_sha") or uitem.get("sha") or (
+                commit_obj.get("sha") if isinstance(commit_obj, dict) else commit_obj
+            ) or ""
+            c_sha = str(raw_csha)[:12]
+            print(
+                f"WARNING: isolating unverified integrated commit {c_sha} "
+                f"(PR #{pr_num if pr_num else 'unknown'}): {reason}",
+                file=sys.stderr,
+            )
+            ejected.append({
+                "number": pr_num if pr_num is not None else 0,
+                "commit": str(uitem.get("commit_sha") or ""),
+                "reason": f"evidence: {reason}",
+            })
+    return kept_verified, isolated
