@@ -571,6 +571,88 @@ class TestDirectGeminiNeonReceiptLedger(unittest.TestCase):
             self.assertIn("tampered", reason_bad)
 
 
+
+
+class TestGeminiBridgeHAFailoverAndReplyGuard(unittest.TestCase):
+    def test_failover_on_too_many_tasks_and_sidebar_scrape(self) -> None:
+        import os
+        import scripts.ci.release_train_gemini_receipts as gr
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            session_db = root / "work-items.sqlite3"
+            session_db.write_bytes(b"")
+            os.chmod(session_db, 0o600)
+            prompt = (
+                "Owner E review\nAIMBA_RELEASE_APPROVAL:\n"
+                "owner: E\nrelease_sha: " + "a" * 40 + "\n"
+            )
+            valid_reply = (
+                "Verified.\n\nAIMBA_RELEASE_APPROVAL:\n"
+                "owner: E\nrelease_sha: " + "a" * 40 + "\n"
+                "session_id: NOT_AVAILABLE\nverdict: APPROVE\n"
+                "rejected_prs: none\nsummary: Verified all 24 Owner E files cleanly.\n"
+            )
+            tried: list[str] = []
+
+            def fake_probe(url: str):
+                if url.endswith(":3391"):
+                    return {"url": url, "liveClients": 5, "idleClients": 5, "inFlight": 0}
+                if url.endswith(":3392"):
+                    return {"url": url, "liveClients": 3, "idleClients": 3, "inFlight": 0}
+                return None
+
+            def fake_send(url: str, **kw):
+                tried.append(url)
+                if url.endswith(":3391"):
+                    return {
+                        "ok": True,
+                        "reply": "You have too many tasks running (limit: 15). Please wait for some to complete before starting a new one.",
+                        "model": "Neon",
+                        "mode": "task",
+                    }
+                return {"ok": True, "reply": valid_reply, "model": "Neon", "mode": "task", "chatId": "ok2"}
+
+            sid, prov, rep = gr.dispatch_gemini_bridge_with_receipt(
+                prompt,
+                session_db=session_db,
+                env={"AIMBA_GEMINI_BRIDGE_URLS": "http://127.0.0.1:3391,http://127.0.0.1:3392"},
+                probe_fn=fake_probe,
+                send_fn=fake_send,
+            )
+            self.assertEqual(prov, "gemini")
+            self.assertEqual(tried, ["http://127.0.0.1:3391", "http://127.0.0.1:3392"])
+            self.assertIn("verdict: APPROVE", rep)
+            self.assertTrue(len(sid) == 36)
+
+    def test_all_nodes_sidebar_scrape_raises_retryable_without_persisting_garbage(self) -> None:
+        import os
+        import scripts.ci.release_train_gemini_receipts as gr
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            session_db = root / "work-items.sqlite3"
+            session_db.write_bytes(b"")
+            os.chmod(session_db, 0o600)
+            prompt = "Owner D review\nAIMBA_RELEASE_APPROVAL:\nowner: D\n"
+
+            with self.assertRaises(RuntimeError) as ctx:
+                gr.dispatch_gemini_bridge_with_receipt(
+                    prompt,
+                    session_db=session_db,
+                    env={"AIMBA_GEMINI_BRIDGE_URLS": "http://127.0.0.1:3391,http://127.0.0.1:3392"},
+                    probe_fn=lambda u: {"url": u, "liveClients": 2, "idleClients": 2, "inFlight": 0},
+                    send_fn=lambda u, **kw: {
+                        "ok": True,
+                        "reply": "Rmc\nResuming your active session\nGemini 说\n",
+                        "model": "Neon",
+                        "mode": "task",
+                    },
+                )
+            self.assertIn("503 retryable", str(ctx.exception))
+            self.assertFalse(gr.receipts_db_path_for(session_db).exists())
+
+
 if __name__ == "__main__":
     unittest.main()
 
