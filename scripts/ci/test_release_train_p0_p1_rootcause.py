@@ -440,6 +440,41 @@ class P12StatusSignalAndStalePidTests(unittest.TestCase):
                     finally:
                         signal.signal(sig, prev_outer)
 
+    def test_signal_at_exit_entry_before_sigmask_persists_terminal_status(self) -> None:
+        orig_sigmask = signal.pthread_sigmask
+        for sig, expected_state in (
+            (signal.SIGTERM, "aborted"),
+            (signal.SIGINT, "interrupted"),
+        ):
+            with self.subTest(sig=sig.name):
+                with tempfile.TemporaryDirectory() as td:
+                    lock = str(Path(td) / "train.lock")
+                    status_path = Path(td) / "status.json"
+                    before_handler = signal.getsignal(sig)
+                    before_mask = orig_sigmask(signal.SIG_BLOCK, set())
+                    injected = {"done": False}
+
+                    def _inject_before_block(how: int, mask: Any, _sig=sig):
+                        if how == signal.SIG_BLOCK and not injected["done"]:
+                            injected["done"] = True
+                            os.kill(os.getpid(), _sig)
+                        return orig_sigmask(how, mask)
+
+                    with self.assertRaises(rts.TrainSignalAbort) as ctx:
+                        with mock.patch.object(rts.signal, "pthread_sigmask", side_effect=_inject_before_block):
+                            with rts.train_status_scope(lock, status_file=str(status_path)) as scope:
+                                scope.mark_running("release/2026-12-10", "release/2026-12-11")
+                                scope.mark_finished(state="succeeded", phase="promoted")
+
+                    self.assertTrue(injected["done"])
+                    self.assertEqual(ctx.exception.code, 128 + int(sig))
+                    self.assertEqual(ctx.exception.train_state, expected_state)
+                    final_disk = json.loads(status_path.read_text(encoding="utf-8"))
+                    self.assertEqual(final_disk["state"], expected_state)
+                    self.assertEqual(final_disk["phase"], expected_state)
+                    self.assertEqual(signal.getsignal(sig), before_handler)
+                    self.assertEqual(orig_sigmask(signal.SIG_BLOCK, set()), before_mask)
+
     def test_oversized_pid_does_not_raise_overflow_or_reconcile(self) -> None:
         for bad_pid in (2**31, 10**30):
             with self.subTest(bad_pid=bad_pid):

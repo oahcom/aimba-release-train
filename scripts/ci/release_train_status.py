@@ -420,45 +420,42 @@ class _TrainStatusScope:
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
         prev_sigmask = None
-        can_mask = (
-            hasattr(signal, "pthread_sigmask")
-            and threading.current_thread() is threading.main_thread()
-        )
-        if can_mask:
-            try:
-                prev_sigmask = signal.pthread_sigmask(
-                    signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGINT}
-                )
-            except (OSError, ValueError):
-                prev_sigmask = None
+        pending_sig: Optional[TrainSignalAbort] = None
+        can_mask = hasattr(signal, "pthread_sigmask") and threading.current_thread() is threading.main_thread()
         try:
+            if can_mask:
+                try:
+                    prev_sigmask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGINT})
+                except TrainSignalAbort as sig_exc:
+                    pending_sig = sig_exc
+                    try:
+                        prev_sigmask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGINT})
+                    except (OSError, ValueError):
+                        prev_sigmask = None
+                except (OSError, ValueError):
+                    prev_sigmask = None
             if self.dry_run or not self.running:
+                if pending_sig is not None:
+                    raise pending_sig
                 return False
-
-            if exc is not None:
-                exc_state = str(getattr(exc, "train_state", "") or "").strip()
-                if not exc_state:
-                    exc_state = "interrupted" if isinstance(exc, KeyboardInterrupt) else "failed"
-                final = {
-                    "state": exc_state,
-                    "phase": exc_state,
-                    "error": str(exc),
-                }
+            active_exc = pending_sig if pending_sig is not None else exc
+            if active_exc is not None:
+                exc_state = str(getattr(active_exc, "train_state", "") or "").strip() or (
+                    "interrupted" if isinstance(active_exc, KeyboardInterrupt) else "failed"
+                )
+                final = {"state": exc_state, "phase": exc_state, "error": str(active_exc)}
             elif self.finished:
                 final = self.final
             else:
                 return False
-
             try:
                 write_train_status(
-                    self.path,
-                    today_branch=self.today,
-                    next_branch=self.next,
-                    started_at=self.started,
-                    **final,
+                    self.path, today_branch=self.today, next_branch=self.next, started_at=self.started, **final
                 )
             except Exception:
                 pass
+            if pending_sig is not None:
+                raise pending_sig
         finally:
             self._restore_signal_handlers()
             if prev_sigmask is not None:
@@ -466,7 +463,6 @@ class _TrainStatusScope:
                     signal.pthread_sigmask(signal.SIG_SETMASK, prev_sigmask)
                 except (OSError, ValueError):
                     pass
-
         return False
 
 
