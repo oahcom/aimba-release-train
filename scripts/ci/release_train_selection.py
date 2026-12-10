@@ -16,6 +16,7 @@ if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
 from release_train_evidence import verify_review_evidence
+from release_train_evidence_schema import normalize_timestamp_field, resolve_selection_commit_timestamp
 from release_train_forward_fix import enforce_atomic_max_commits_prefix, fetch_tail_commit_comments
 from release_train_integration import (
     IntegrationAuditBlockedError,
@@ -153,6 +154,7 @@ def select_eligible_prs(
     require_review_evidence: bool = True,
     require_ready_label: bool = False,
     session_verifier: Optional[Callable[[str, str], Tuple[bool, str]]] = None,
+    now: Optional[datetime] = None,
 ) -> Tuple[List[CandidatePR], List[Tuple[int, str]]]:
     eligible: List[CandidatePR] = []
     skipped: List[Tuple[int, str]] = []
@@ -172,7 +174,13 @@ def select_eligible_prs(
             skipped.append((pr.number, "pr head checks not all green: " + ", ".join(missing_or_bad)))
             continue
         if require_review_evidence:
-            ok_rev, rev_reason = verify_review_evidence(pr.comments, pr.head_sha, session_verifier=session_verifier, pr_number=pr.number)
+            ok_rev, rev_reason = verify_review_evidence(
+                pr.comments,
+                pr.head_sha,
+                session_verifier=session_verifier,
+                pr_number=pr.number,
+                commit_timestamp=resolve_selection_commit_timestamp(pr.created_at, now=now),
+            )
             if not ok_rev:
                 skipped.append((pr.number, rev_reason))
                 continue
@@ -511,7 +519,8 @@ def audit_and_replay_integration_branch(
         integrated_commits.append({"sha": commit_sha, "subject": subject})
 
     def _verify_integrated_pr(meta: Dict[str, Any]) -> Tuple[bool, str]:
-        if not meta.get("mergedAt"):
+        merged_at = normalize_timestamp_field(meta.get("mergedAt"))
+        if not merged_at:
             return False, "referenced PR is not recorded as merged"
         head = str(meta.get("headRefOid") or "").strip()
         if not head:
@@ -526,6 +535,7 @@ def audit_and_replay_integration_branch(
             pr_number=int(meta.get("number") or 0), repo=repo,
             repo_dir=tmpdir,
             fetch_commit=lambda sha: gh._git_remote(["fetch", "--no-tags", "origin", "--", sha], cwd=tmpdir),
+            commit_timestamp=merged_at,
         )
         return evidence_ok, evidence_reason
 
