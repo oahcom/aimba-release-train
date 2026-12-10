@@ -177,7 +177,7 @@ def select_eligible_prs(
                 pr.head_sha,
                 session_verifier=session_verifier,
                 pr_number=pr.number,
-                commit_timestamp=(pr.created_at or None),
+                commit_timestamp=str(pr.created_at or ""),
             )
             if not ok_rev:
                 skipped.append((pr.number, rev_reason))
@@ -508,7 +508,8 @@ def audit_and_replay_integration_branch(
         integrated_commits.append({"sha": commit_sha, "subject": subject})
 
     def _verify_integrated_pr(meta: Dict[str, Any]) -> Tuple[bool, str]:
-        if not meta.get("mergedAt"):
+        merged_at = str(meta.get("mergedAt") or "").strip()
+        if not merged_at:
             return False, "referenced PR is not recorded as merged"
         head = str(meta.get("headRefOid") or "").strip()
         if not head:
@@ -523,7 +524,7 @@ def audit_and_replay_integration_branch(
             pr_number=int(meta.get("number") or 0), repo=repo,
             repo_dir=tmpdir,
             fetch_commit=lambda sha: gh._git_remote(["fetch", "--no-tags", "origin", "--", sha], cwd=tmpdir),
-            commit_timestamp=str(meta.get("mergedAt") or "").strip() or None,
+            commit_timestamp=merged_at,
         )
         return evidence_ok, evidence_reason
 

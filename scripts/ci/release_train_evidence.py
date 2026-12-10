@@ -565,7 +565,7 @@ def verify_review_evidence(
                 return False, "missing worker_session, reviewer_1, or reviewer_2"
             if len({worker.lower(), rev1.lower(), rev2.lower()}) != 3:
                 return False, "worker_session, reviewer_1, and reviewer_2 must all be distinct"
-            ok_schema, schema_err = validate_schema_version_and_v2_fields(obj, head_sha, required_ver)
+            ok_schema, schema_err = validate_schema_version_and_v2_fields(obj, head_sha, required_ver, strict_verdict_fn=parse_strict_final_verdict)
             if not ok_schema:
                 return False, schema_err
             sup_shas, sup_err = parse_supersedes_commits(obj.get("supersedes_commits"), self_sha=head_sha)

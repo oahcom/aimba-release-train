@@ -148,6 +148,8 @@ def validate_schema_version_and_v2_fields(
     obj: Dict[str, Any],
     head_sha: str,
     required_ver: int,
+    *,
+    strict_verdict_fn: Any = None,
 ) -> Tuple[bool, str]:
     """Validate optional schema_version (no downgrade) and enforce V2 canonical 11-field rules."""
     effective_ver = required_ver
@@ -191,6 +193,10 @@ def validate_schema_version_and_v2_fields(
     for role in ("reviewer_1", "reviewer_2"):
         if sha256_text(obj[f"{role}_reply"]) != obj[f"{role}_reply_sha256"].lower():
             return False, f"schema v2 {role}_reply does not match {role}_reply_sha256"
+        if strict_verdict_fn is not None:
+            ok_v, v_reason = strict_verdict_fn(obj[f"{role}_reply"])
+            if not ok_v:
+                return False, f"schema v2 {role}_reply strict verdict check failed: {v_reason}"
     return True, "ok"
 
 

@@ -440,5 +440,81 @@ class TestNonRetroactiveSchemaCutoff(unittest.TestCase):
             self.assertIn("schema v2", skip[0][1])
 
 
+
+    def test_pr_gate_accepts_supersedes_publisher_output_and_rejects_bad_extras(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            head_sha = "1" * 40
+            old_sha = "2" * 40
+            db_path = root / "work-items.sqlite3"
+            _create_so_mcp_db(
+                db_path,
+                head_sha=head_sha,
+                pr_number=110,
+                supersedes_sha=old_sha,
+            )
+            _, comment_body = pub.build_and_verify_evidence_comment(
+                db_path=db_path,
+                repo=REPO,
+                pr_number=110,
+                head_sha=head_sha,
+                worker_session=WORKER_UUID,
+                reviewer_1=REV1_UUID,
+                reviewer_2=REV2_UUID,
+                supersedes_commits=[old_sha],
+            )
+            gate_payload = pr_gate._extract_evidence([comment_body], head_sha, 110)
+            self.assertEqual(gate_payload["head_ref_oid"], head_sha)
+            self.assertEqual(gate_payload["pr_number"], 110)
+
+            # Malformed supersedes_commits must be rejected by pr_gate.
+            bad_sup = comment_body.replace(old_sha, "not-a-sha")
+            with self.assertRaises(pr_gate.GateError) as ctx:
+                pr_gate._extract_evidence([bad_sup], head_sha, 110)
+            self.assertEqual(str(ctx.exception), "EVIDENCE_FIELDS_INVALID")
+
+    def test_whitespace_timestamps_and_v2_verdict_without_session_verifier(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            head_sha = "3" * 40
+            db_path = root / "work-items.sqlite3"
+            _create_so_mcp_db(db_path, head_sha=head_sha, pr_number=112)
+            verifier = ev.make_sqlite_session_verifier(db_path, repo=REPO)
+            _, canonical_comment = pub.build_and_verify_evidence_comment(
+                db_path=db_path, repo=REPO, pr_number=112, head_sha=head_sha,
+                worker_session=WORKER_UUID, reviewer_1=REV1_UUID, reviewer_2=REV2_UUID,
+            )
+
+            # Whitespace-only created_at must NOT downgrade to V1; must fail closed in select_eligible_prs.
+            all_green = {r: "success" for r in sel.REQUIRED_CHECKS}
+            pr_ws = sel.CandidatePR(112, "ws created_at", head_sha, "   ", False, [], all_green, [canonical_comment])
+            elig, skip = sel.select_eligible_prs([pr_ws], session_verifier=verifier)
+            self.assertEqual(elig, [])
+            self.assertEqual(len(skip), 1)
+            self.assertIn("invalid commit_timestamp", skip[0][1])
+
+            # V2 inline reply with REQUEST_CHANGES MUST be rejected even when session_verifier is None!
+            bad_r1 = "Found P1 issue.\nFinal Verdict: REQUEST_CHANGES\n"
+            good_r2 = "Looks good.\nFinal Verdict: APPROVE\n"
+            bad_v2_marker = ev.render_review_evidence_marker({
+                "head_sha": head_sha,
+                "worker_session": WORKER_UUID,
+                "reviewer_1": REV1_UUID,
+                "reviewer_2": REV2_UUID,
+                "verdict": "APPROVE_2X",
+                "reviewer_1_prompt_sha256": "a" * 64,
+                "reviewer_2_prompt_sha256": "b" * 64,
+                "reviewer_1_reply_sha256": ev.sha256_text(bad_r1),
+                "reviewer_2_reply_sha256": ev.sha256_text(good_r2),
+                "reviewer_1_reply": bad_r1,
+                "reviewer_2_reply": good_r2,
+            })
+            ok_v2_no_sv, reason_v2_no_sv = ev.verify_review_evidence(
+                [bad_v2_marker], head_sha, session_verifier=None, commit_timestamp="2026-12-10T06:00:00Z",
+            )
+            self.assertFalse(ok_v2_no_sv)
+            self.assertIn("strict verdict check failed", reason_v2_no_sv)
+
+
 if __name__ == "__main__":
     unittest.main()
