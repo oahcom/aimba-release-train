@@ -1,0 +1,201 @@
+"""Canonical AIMBA_REVIEW_EVIDENCE schema, single-source normalizer/hasher, and non-retroactive cutoff policy.
+
+Design Invariants (Fail-Closed):
+  - V1 (Baseline Security Floor, IMMUTABLE): exact head_sha (>=12 hex, no padding),
+    APPROVE_2X, 3 distinct valid sessions (no backticks or embedded whitespace),
+    cold-start session.create + latest SHA-bound session.send, review intent / PR /
+    repo / supersedes bindings, durable receipt + SHA256 raw reply verification,
+    strict APPROVE verdict, non-duplicate reviewer replies, and exact digest match
+    for any declared digest fields. NEVER relaxed for any historical commit.
+  - V2 (Canonical 11-Field Strict Format, NON-RETROACTIVE): requires full 40-char
+    hex head_sha and all 11 canonical fields (including 64-char prompt/reply SHA256
+    digests and inline replies matching reply_sha256). Enforced for commits with
+    commit_timestamp >= cutoff or explicit min_schema_version >= 2; never
+    retroactively poisons historical pre-cutoff commits already merged into release/*.
+  - No self-downgrade: a marker declaring schema_version < required_schema_version
+    is rejected Fail-Closed.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+from datetime import datetime, timezone
+from typing import Any, Dict, Mapping, Optional, Tuple
+
+UUID_SESSION_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
+NON_CHATGPT_WORKER_RE = re.compile(r"^(?:gemini|opencode)-[a-z0-9][a-z0-9._-]{2,63}$", re.IGNORECASE)
+HEX_SHA_RE = re.compile(r"^[0-9a-f]{12,40}$", re.IGNORECASE)
+HEX40_RE = re.compile(r"^[0-9a-f]{40}$", re.IGNORECASE)
+SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$", re.IGNORECASE)
+
+EVIDENCE_SCHEMA_V1 = 1
+EVIDENCE_SCHEMA_V2 = 2
+LATEST_EVIDENCE_SCHEMA_VERSION = EVIDENCE_SCHEMA_V2
+DEFAULT_SCHEMA_V2_CUTOFF_UTC = "2026-12-10T06:00:00Z"
+SCHEMA_CUTOFF_ENV_VAR = "AIMBA_EVIDENCE_SCHEMA_V2_CUTOFF"
+
+CANONICAL_EVIDENCE_FIELDS: Tuple[str, ...] = (
+    "head_sha",
+    "worker_session",
+    "reviewer_1",
+    "reviewer_2",
+    "verdict",
+    "reviewer_1_prompt_sha256",
+    "reviewer_2_prompt_sha256",
+    "reviewer_1_reply_sha256",
+    "reviewer_2_reply_sha256",
+    "reviewer_1_reply",
+    "reviewer_2_reply",
+)
+
+
+def sha256_text(text: str) -> str:
+    """Single canonical UTF-8 SHA256 hasher shared by publisher and verifier."""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def validate_session_ids(worker: str, rev1: str, rev2: str) -> Tuple[bool, str, bool]:
+    """Validate 3-session format and distinctness (Fail-Closed; rejects backticks and newlines)."""
+    for role, sid in (("worker_session", worker), ("reviewer_1", rev1), ("reviewer_2", rev2)):
+        if "`" in sid:
+            return False, f"{role} {sid!r} must not contain backticks", False
+    worker_is_uuid = bool(UUID_SESSION_RE.fullmatch(worker))
+    if not worker_is_uuid and not NON_CHATGPT_WORKER_RE.fullmatch(worker):
+        return False, (
+            f"worker_session {worker!r} is neither a valid UUID nor a valid "
+            "gemini/opencode session ID"
+        ), False
+    for role, sid in (("reviewer_1", rev1), ("reviewer_2", rev2)):
+        if not UUID_SESSION_RE.fullmatch(sid):
+            return False, f"{role} {sid!r} is not a valid UUID", False
+    if len({worker.lower(), rev1.lower(), rev2.lower()}) != 3:
+        return False, "worker_session, reviewer_1, and reviewer_2 must all be distinct", False
+    return True, "ok", worker_is_uuid
+
+
+def _parse_utc_timestamp(raw: str) -> datetime:
+    """Parse an ISO-8601 timezone-aware timestamp into UTC (Fail-Closed on naive/invalid)."""
+    cleaned = str(raw or "").strip()
+    if not cleaned:
+        raise ValueError("empty timestamp")
+    iso = cleaned[:-1] + "+00:00" if cleaned.endswith(("Z", "z")) else cleaned
+    dt = datetime.fromisoformat(iso)
+    if dt.tzinfo is None or dt.utcoffset() is None:
+        raise ValueError("timezone offset is required")
+    return dt.astimezone(timezone.utc)
+
+
+def get_schema_version_cutoffs(
+    rule_cutoffs: Optional[Mapping[int, str]] = None,
+) -> Dict[int, datetime]:
+    """Return parsed UTC cutoff timestamps keyed by schema version."""
+    if rule_cutoffs is not None:
+        raw_map: Mapping[int, str] = rule_cutoffs
+    else:
+        env_cutoff = os.environ.get(SCHEMA_CUTOFF_ENV_VAR, "").strip()
+        raw_map = {EVIDENCE_SCHEMA_V2: env_cutoff or DEFAULT_SCHEMA_V2_CUTOFF_UTC}
+    parsed: Dict[int, datetime] = {}
+    for ver, raw_ts in raw_map.items():
+        if (
+            isinstance(ver, bool)
+            or not isinstance(ver, int)
+            or ver < EVIDENCE_SCHEMA_V2
+            or ver > LATEST_EVIDENCE_SCHEMA_VERSION
+        ):
+            raise ValueError(f"unsupported cutoff schema version {ver!r}")
+        parsed[ver] = _parse_utc_timestamp(raw_ts)
+    return parsed
+
+
+def resolve_required_schema_version(
+    *,
+    commit_timestamp: Optional[str] = None,
+    min_schema_version: Optional[int] = None,
+    rule_cutoffs: Optional[Mapping[int, str]] = None,
+) -> Tuple[Optional[int], Optional[str]]:
+    """Resolve minimum required evidence schema version from trusted commit timestamp + cutoffs."""
+    floor_ver = EVIDENCE_SCHEMA_V1
+    if min_schema_version is not None:
+        if (
+            isinstance(min_schema_version, bool)
+            or not isinstance(min_schema_version, int)
+            or not (EVIDENCE_SCHEMA_V1 <= min_schema_version <= LATEST_EVIDENCE_SCHEMA_VERSION)
+        ):
+            return None, f"invalid min_schema_version {min_schema_version!r}"
+        floor_ver = min_schema_version
+
+    cutoff_ver = EVIDENCE_SCHEMA_V1
+    if commit_timestamp is not None:
+        if not isinstance(commit_timestamp, str) or not commit_timestamp.strip():
+            return None, f"invalid commit_timestamp {commit_timestamp!r}"
+        try:
+            commit_dt = _parse_utc_timestamp(commit_timestamp)
+        except ValueError as exc:
+            return None, f"invalid commit_timestamp {commit_timestamp!r}: {exc}"
+        try:
+            cutoffs = get_schema_version_cutoffs(rule_cutoffs)
+        except ValueError as exc:
+            return None, f"invalid schema cutoff configuration: {exc}"
+        for ver, cutoff_dt in sorted(cutoffs.items()):
+            if commit_dt >= cutoff_dt:
+                cutoff_ver = ver
+    return max(floor_ver, cutoff_ver), None
+
+
+def validate_schema_version_and_v2_fields(
+    obj: Dict[str, Any],
+    head_sha: str,
+    required_ver: int,
+) -> Tuple[bool, str]:
+    """Validate optional schema_version (no downgrade) and enforce V2 canonical 11-field rules."""
+    effective_ver = required_ver
+    if "schema_version" in obj and obj["schema_version"] is not None:
+        declared = obj["schema_version"]
+        if (
+            isinstance(declared, bool)
+            or not isinstance(declared, int)
+            or not (EVIDENCE_SCHEMA_V1 <= declared <= LATEST_EVIDENCE_SCHEMA_VERSION)
+        ):
+            return False, f"invalid evidence schema_version {declared!r}"
+        if declared < required_ver:
+            return False, (
+                f"evidence schema_version {declared} is below required v{required_ver} "
+                "(cannot downgrade past cutoff)"
+            )
+        effective_ver = max(required_ver, declared)
+
+    if effective_ver < EVIDENCE_SCHEMA_V2:
+        return True, "ok"
+
+    ev_sha = str(obj.get("head_sha") or "")
+    if not HEX40_RE.fullmatch(ev_sha):
+        return False, f"schema v2 requires full 40-char hex head_sha, got {ev_sha!r}"
+    if ev_sha.lower() != head_sha.strip().lower():
+        return False, f"schema v2 head_sha {ev_sha[:12]} does not exactly match {head_sha[:12]}"
+    for field in CANONICAL_EVIDENCE_FIELDS:
+        val = obj.get(field)
+        if not isinstance(val, str) or not val.strip():
+            return False, f"schema v2 missing or empty required field {field!r}"
+    for key in (
+        "reviewer_1_prompt_sha256",
+        "reviewer_2_prompt_sha256",
+        "reviewer_1_reply_sha256",
+        "reviewer_2_reply_sha256",
+    ):
+        if not SHA256_HEX_RE.fullmatch(obj[key]):
+            return False, f"schema v2 invalid 64-char hex digest for {key}"
+    if obj["reviewer_1_reply_sha256"].lower() == obj["reviewer_2_reply_sha256"].lower():
+        return False, "reviewer_1 and reviewer_2 share identical reply_sha256 (duplicated review output)"
+    for role in ("reviewer_1", "reviewer_2"):
+        if sha256_text(obj[f"{role}_reply"]) != obj[f"{role}_reply_sha256"].lower():
+            return False, f"schema v2 {role}_reply does not match {role}_reply_sha256"
+    return True, "ok"
+
+
+def render_review_evidence_marker(payload: Mapping[str, Any]) -> str:
+    """Render a single-line AIMBA_REVIEW_EVIDENCE HTML comment marker safely."""
+    encoded = json.dumps(dict(payload), ensure_ascii=False, separators=(",", ":"))
+    encoded = encoded.replace("-->", "--\\u003e")
+    return f"<!-- AIMBA_REVIEW_EVIDENCE: {encoded} -->"

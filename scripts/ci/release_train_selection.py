@@ -172,7 +172,13 @@ def select_eligible_prs(
             skipped.append((pr.number, "pr head checks not all green: " + ", ".join(missing_or_bad)))
             continue
         if require_review_evidence:
-            ok_rev, rev_reason = verify_review_evidence(pr.comments, pr.head_sha, session_verifier=session_verifier, pr_number=pr.number)
+            ok_rev, rev_reason = verify_review_evidence(
+                pr.comments,
+                pr.head_sha,
+                session_verifier=session_verifier,
+                pr_number=pr.number,
+                commit_timestamp=(pr.created_at or None),
+            )
             if not ok_rev:
                 skipped.append((pr.number, rev_reason))
                 continue
@@ -517,6 +523,7 @@ def audit_and_replay_integration_branch(
             pr_number=int(meta.get("number") or 0), repo=repo,
             repo_dir=tmpdir,
             fetch_commit=lambda sha: gh._git_remote(["fetch", "--no-tags", "origin", "--", sha], cwd=tmpdir),
+            commit_timestamp=str(meta.get("mergedAt") or "").strip() or None,
         )
         return evidence_ok, evidence_reason
 

@@ -1,6 +1,7 @@
 """Fail-closed verification for replayed and rebased integration evidence."""
 from __future__ import annotations
 
+import inspect
 import json
 import re
 import subprocess
@@ -179,19 +180,51 @@ def _resolve_evidence_sha(raw: str, repo_dir: str) -> str | None:
     return value if _HEX40.fullmatch(value) else None
 
 
+def _invoke_review_verifier(
+    review_verifier: Callable[..., tuple[bool, str]],
+    comments: Sequence[str],
+    sha: str,
+    *,
+    session_verifier: Callable[..., Any] | None,
+    pr_number: int,
+    repo: str,
+    integration_commit_sha: str,
+    commit_timestamp: str | None = None,
+) -> tuple[bool, str]:
+    kwargs: dict[str, Any] = {
+        "session_verifier": session_verifier,
+        "pr_number": pr_number,
+        "repo": repo,
+        "integration_commit_sha": integration_commit_sha,
+    }
+    if commit_timestamp is not None:
+        try:
+            params = inspect.signature(review_verifier).parameters
+            accepts_ts = "commit_timestamp" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+        except (TypeError, ValueError):
+            accepts_ts = False
+        if accepts_ts:
+            kwargs["commit_timestamp"] = commit_timestamp
+    return review_verifier(comments, sha, **kwargs)
+
+
 def verify_rebased_review_evidence(
     comments: Sequence[Any], head_sha: str, commit_sha: str, *,
     review_verifier: Callable[..., tuple[bool, str]],
     session_verifier: Callable[..., Any] | None,
     pr_number: int, repo: str, repo_dir: str,
     fetch_commit: Callable[[str], Any] | None = None,
+    commit_timestamp: str | None = None,
 ) -> tuple[bool, str, str]:
     """Verify review provenance first, then prove the reviewed tree rebases exactly."""
     bodies = [_comment_body(item) for item in (comments or [])]
     try:
-        ok, reason = review_verifier(
-            bodies, head_sha, session_verifier=session_verifier,
+        ok, reason = _invoke_review_verifier(
+            review_verifier, bodies, head_sha, session_verifier=session_verifier,
             pr_number=pr_number, repo=repo, integration_commit_sha=commit_sha,
+            commit_timestamp=commit_timestamp,
         )
         if ok:
             reviewed = _ensure_commit(head_sha, repo_dir, fetch_commit)
@@ -260,9 +293,10 @@ def verify_rebased_review_evidence(
             reason = f"review evidence commit {raw_sha[:12]} is unavailable or ambiguous"
             continue
         try:
-            valid, review_reason = review_verifier(
-                [marker], ev_sha, session_verifier=session_verifier,
+            valid, review_reason = _invoke_review_verifier(
+                review_verifier, [marker], ev_sha, session_verifier=session_verifier,
                 pr_number=pr_number, repo=repo, integration_commit_sha=commit_sha,
+                commit_timestamp=commit_timestamp,
             )
         except Exception as exc:
             review_reason = f"review verification error: {exc}"
