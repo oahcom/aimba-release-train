@@ -18,5 +18,7 @@ jobs:
           python-version: "3.12"
       - name: Install test dependencies
         run: python3 -m pip install --no-cache-dir pytest pyyaml
+      - name: Verify production contract consistency
+        run: python3 scripts/ci/release_train_preflight.py --ci-contract-check
       - name: Run release-train unit & integration tests
         run: python3 -m pytest -q scripts/ci/test_release_*.py
