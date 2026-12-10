@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -564,6 +565,41 @@ class TestHostDeploymentDriftGate(unittest.TestCase):
             load_checkpoint.assert_not_called()
             gh.set_branch_lock.assert_not_called()
 
+    def test_untracked_managed_extensions_sh_and_yaml_are_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            host = root / "host"
+            head = _init_git_repo_with_ci(repo)
+            host.mkdir()
+            for rel in (
+                "scripts/ci/release_train.py",
+                "scripts/ci/chatgpt_eval_dispatch.py",
+                "scripts/ci/config/release-owners.json",
+            ):
+                dst = host / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes((repo / rel).read_bytes())
+
+            # Baseline host matches trusted commit cleanly.
+            res = dg.verify_host_deployment_drift(repo, host_dir=host, trusted_ref=head)
+            self.assertTrue(res.ok)
+
+            for rel_name, body in (
+                ("scripts/ci/rogue_hotpatch.sh", "#!/usr/bin/env bash\necho pwned\n"),
+                ("scripts/ci/config/rogue_override.yaml", "override: true\n"),
+            ):
+                untracked = host / rel_name
+                untracked.parent.mkdir(parents=True, exist_ok=True)
+                untracked.write_text(body, encoding="utf-8")
+                try:
+                    with self.assertRaisesRegex(
+                        dg.HostDeploymentDriftError,
+                        rf"{re.escape(rel_name)}.*untracked_hotpatch",
+                    ):
+                        dg.verify_host_deployment_drift(repo, host_dir=host, trusted_ref=head)
+                finally:
+                    untracked.unlink()
 
 
 if __name__ == "__main__":

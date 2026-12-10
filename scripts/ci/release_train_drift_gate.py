@@ -399,7 +399,7 @@ def verify_host_deployment_drift(
                     continue
                 rel = normalize_changed_path(item.relative_to(host_dir).as_posix())
                 if _is_hotpatch_artifact(item) or (
-                    item.suffix == ".py" and not item.name.startswith("test_") and rel not in rel_set
+                    item.suffix in _MANAGED_EXTENSIONS and not item.name.startswith("test_") and rel not in rel_set
                 ):
                     actual_sha = hashlib.sha256(item.read_bytes()).hexdigest()
                     findings.append(DriftFinding(rel, "untracked_hotpatch", "", actual_sha))
