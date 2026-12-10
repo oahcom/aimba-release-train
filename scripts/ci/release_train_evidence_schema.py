@@ -22,7 +22,7 @@ import json
 import os
 import re
 from datetime import datetime, timezone
-from typing import Any, Dict, Mapping, Optional, Tuple
+from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 
 UUID_SESSION_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
 NON_CHATGPT_WORKER_RE = re.compile(r"^(?:gemini|opencode)-[a-z0-9][a-z0-9._-]{2,63}$", re.IGNORECASE)
@@ -49,11 +49,20 @@ CANONICAL_EVIDENCE_FIELDS: Tuple[str, ...] = (
     "reviewer_1_reply",
     "reviewer_2_reply",
 )
+REVIEW_PROMPT_INTENT_RE = re.compile(
+    r"\b(?:review|audit|adversarial|inspect|verify|evaluate|pr\s*#?\d+|pull/\d+)\b|审查|评审|核验",
+    re.IGNORECASE,
+)
 
 
 def sha256_text(text: str) -> str:
     """Single canonical UTF-8 SHA256 hasher shared by publisher and verifier."""
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def normalize_timestamp_field(value: Any) -> str:
+    """Normalize an optional metadata timestamp field to a stripped string."""
+    return str(value or "").strip()
 
 
 def validate_session_ids(worker: str, rev1: str, rev2: str) -> Tuple[bool, str, bool]:
@@ -245,3 +254,92 @@ def render_review_evidence_marker(payload: Mapping[str, Any]) -> str:
     encoded = json.dumps(dict(payload), ensure_ascii=False, separators=(",", ":"))
     encoded = encoded.replace("-->", "--\\u003e")
     return f"<!-- AIMBA_REVIEW_EVIDENCE: {encoded} -->"
+
+
+def find_sha_bound_send_turn(
+    send_rows: Sequence[Tuple[Any, Any]],
+    head_sha: str,
+) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
+    """Return the latest (prompt_text, result_obj) turn bound to head_sha."""
+    for raw_args, raw_res in send_rows:
+        try:
+            args_obj = json.loads(raw_args or "{}")
+            res_obj = json.loads(raw_res or "{}")
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(args_obj, dict) or not isinstance(res_obj, dict):
+            continue
+        prompt_text = str(args_obj.get("prompt") or "")
+        if head_sha in prompt_text:
+            return prompt_text, res_obj
+    return None, None
+
+
+def validate_reviewer_prompt_bindings(
+    prompt_text: str,
+    *,
+    role: str,
+    sid: str,
+    pr_number: Optional[int] = None,
+    repo: Optional[str] = None,
+) -> Tuple[bool, str]:
+    """Verify reviewer prompt intent, PR number binding, and repository binding."""
+    if not REVIEW_PROMPT_INTENT_RE.search(prompt_text):
+        return False, f"{role} {sid} prompt lacks PR review/audit instructions (Fail-Closed)"
+    ev_pr_num = str(pr_number) if pr_number is not None else ""
+    if ev_pr_num.isdigit() and not re.search(rf"(?:#|\bPR\s*#?|\bpull/){re.escape(ev_pr_num)}\b", prompt_text, re.IGNORECASE):
+        return False, f"{role} {sid} prompt is not bound to PR #{ev_pr_num}"
+    target_repo = (repo or "").strip()
+    if target_repo and target_repo.lower() not in prompt_text.lower():
+        return False, f"{role} {sid} prompt is not bound to repository {target_repo}"
+    return True, "ok"
+
+
+def validate_reviewer_receipt_digests(
+    prompt_text: str,
+    res_obj: Mapping[str, Any],
+    *,
+    role: str,
+    sid: str,
+    expected_prompt_sha256: str = "",
+    expected_reply_sha256: str = "",
+) -> Tuple[Optional[str], Optional[str], str]:
+    """Verify prompt digest, durable reply capture flags, and reply_sha256 parity."""
+    actual_p_sha = sha256_text(prompt_text)
+    if expected_prompt_sha256 and actual_p_sha != expected_prompt_sha256.strip().lower():
+        return None, None, f"{role} {sid} prompt_sha256 mismatch"
+    if res_obj.get("reply_state") != "captured" or not res_obj.get("receipt_durable"):
+        return None, None, f"{role} {sid} latest reply is not durably captured"
+    r_sha = str(res_obj.get("reply_sha256") or "").strip().lower()
+    if not r_sha:
+        return None, None, f"{role} {sid} missing reply_sha256 in durable receipt"
+    if expected_reply_sha256 and expected_reply_sha256.strip().lower() != r_sha:
+        return None, None, f"{role} {sid} reply_sha256 mismatch"
+    return actual_p_sha, r_sha, "ok"
+
+
+def build_session_verifier_evidence(
+    obj: Mapping[str, Any],
+    *,
+    worker: str,
+    rev1: str,
+    rev2: str,
+    pr_number: Optional[int],
+    repo: Optional[str],
+    sup_shas: Sequence[str],
+    integration_commit_sha: Optional[str],
+) -> Dict[str, Any]:
+    """Build normalized evidence mapping passed to session_verifier."""
+    return {
+        "worker_session": worker, "reviewer_1": rev1, "reviewer_2": rev2,
+        "reviewer_1_reply_sha256": str(obj.get("reviewer_1_reply_sha256") or "").strip(),
+        "reviewer_2_reply_sha256": str(obj.get("reviewer_2_reply_sha256") or "").strip(),
+        "reviewer_1_prompt_sha256": str(obj.get("reviewer_1_prompt_sha256") or "").strip(),
+        "reviewer_2_prompt_sha256": str(obj.get("reviewer_2_prompt_sha256") or "").strip(),
+        "reviewer_1_reply": str(obj.get("reviewer_1_reply") or ""),
+        "reviewer_2_reply": str(obj.get("reviewer_2_reply") or ""),
+        "pr_number": str(pr_number) if pr_number is not None else "",
+        "repo": repo or "",
+        "supersedes_commits": list(sup_shas or ()),
+        "integration_commit_sha": (integration_commit_sha or "").strip(),
+    }

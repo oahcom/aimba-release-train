@@ -16,7 +16,7 @@ if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
 from release_train_evidence import verify_review_evidence
-from release_train_evidence_schema import resolve_selection_commit_timestamp
+from release_train_evidence_schema import normalize_timestamp_field, resolve_selection_commit_timestamp
 from release_train_forward_fix import enforce_atomic_max_commits_prefix, fetch_tail_commit_comments
 from release_train_integration import (
     IntegrationAuditBlockedError,
@@ -179,7 +179,7 @@ def select_eligible_prs(
                 pr.head_sha,
                 session_verifier=session_verifier,
                 pr_number=pr.number,
-                commit_timestamp=resolve_selection_commit_timestamp(str(pr.created_at or ""), now=now),
+                commit_timestamp=resolve_selection_commit_timestamp(pr.created_at, now=now),
             )
             if not ok_rev:
                 skipped.append((pr.number, rev_reason))
@@ -518,7 +518,7 @@ def audit_and_replay_integration_branch(
         integrated_commits.append({"sha": commit_sha, "subject": subject})
 
     def _verify_integrated_pr(meta: Dict[str, Any]) -> Tuple[bool, str]:
-        merged_at = str(meta.get("mergedAt") or "").strip()
+        merged_at = normalize_timestamp_field(meta.get("mergedAt"))
         if not merged_at:
             return False, "referenced PR is not recorded as merged"
         head = str(meta.get("headRefOid") or "").strip()

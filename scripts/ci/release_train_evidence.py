@@ -16,9 +16,11 @@ if _CI_DIR not in sys.path:
 import release_approval as ra
 from release_train_evidence_schema import (
     CANONICAL_EVIDENCE_FIELDS, DEFAULT_SCHEMA_V2_CUTOFF_UTC, EVIDENCE_SCHEMA_V1, EVIDENCE_SCHEMA_V2,
-    HEX40_RE, HEX_SHA_RE, LATEST_EVIDENCE_SCHEMA_VERSION, NON_CHATGPT_WORKER_RE, SCHEMA_CUTOFF_ENV_VAR,
-    SHA256_HEX_RE, UUID_SESSION_RE, get_schema_version_cutoffs, render_review_evidence_marker,
-    resolve_required_schema_version, sha256_text, validate_schema_version_and_v2_fields, validate_session_ids,
+    HEX40_RE, HEX_SHA_RE, LATEST_EVIDENCE_SCHEMA_VERSION, NON_CHATGPT_WORKER_RE, REVIEW_PROMPT_INTENT_RE,
+    SCHEMA_CUTOFF_ENV_VAR, SHA256_HEX_RE, UUID_SESSION_RE, build_session_verifier_evidence,
+    find_sha_bound_send_turn, get_schema_version_cutoffs, render_review_evidence_marker,
+    resolve_required_schema_version, sha256_text, validate_reviewer_prompt_bindings,
+    validate_reviewer_receipt_digests, validate_schema_version_and_v2_fields, validate_session_ids,
 )
 from release_train_forward_fix import parse_supersedes_commits, verify_supersedes_prompt_binding
 
@@ -407,10 +409,7 @@ def find_verified_owner_session_in_sqlite(
         return None
 
 
-_REVIEW_PROMPT_INTENT_RE = re.compile(
-    r"\b(?:review|audit|adversarial|inspect|verify|evaluate|pr\s*#?\d+|pull/\d+)\b|审查|评审|核验",
-    re.IGNORECASE,
-)
+_REVIEW_PROMPT_INTENT_RE = REVIEW_PROMPT_INTENT_RE
 
 
 def extract_reviewer_receipt_from_sqlite(
@@ -433,42 +432,26 @@ def extract_reviewer_receipt_from_sqlite(
     ).fetchall()
     if not send_rows:
         return None, f"{role} {sid} has no succeeded session.send record in so-mcp"
-    latest_prompt_text: Optional[str] = None
-    latest_res_obj: Optional[Dict[str, Any]] = None
-    for raw_args, raw_res in send_rows:
-        try:
-            args_obj, res_obj = json.loads(raw_args or "{}"), json.loads(raw_res or "{}")
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(args_obj, dict) or not isinstance(res_obj, dict):
-            continue
-        prompt_text = str(args_obj.get("prompt") or "")
-        if head_sha in prompt_text:
-            latest_prompt_text, latest_res_obj = prompt_text, res_obj
-            break
+    latest_prompt_text, latest_res_obj = find_sha_bound_send_turn(send_rows, head_sha)
     if latest_res_obj is None or latest_prompt_text is None:
         return None, f"{role} {sid} has no succeeded session.send prompt bound to head {min_sha}"
-    if not _REVIEW_PROMPT_INTENT_RE.search(latest_prompt_text):
-        return None, f"{role} {sid} prompt lacks PR review/audit instructions (Fail-Closed)"
-    ev_pr_num = str(pr_number) if pr_number is not None else ""
-    if ev_pr_num.isdigit() and not re.search(rf"(?:#|\bPR\s*#?|\bpull/){re.escape(ev_pr_num)}\b", latest_prompt_text, re.IGNORECASE):
-        return None, f"{role} {sid} prompt is not bound to PR #{ev_pr_num}"
-    target_repo = (repo or "").strip()
-    if target_repo and target_repo.lower() not in latest_prompt_text.lower():
-        return None, f"{role} {sid} prompt is not bound to repository {target_repo}"
-    ok_sup, sup_err = verify_supersedes_prompt_binding(latest_prompt_text, supersedes_commits or (), role=role, sid=sid, integration_commit_sha=(integration_commit_sha or None))
+    ok_prompt, prompt_err = validate_reviewer_prompt_bindings(
+        latest_prompt_text, role=role, sid=sid, pr_number=pr_number, repo=repo,
+    )
+    if not ok_prompt:
+        return None, prompt_err
+    ok_sup, sup_err = verify_supersedes_prompt_binding(
+        latest_prompt_text, supersedes_commits or (), role=role, sid=sid,
+        integration_commit_sha=(integration_commit_sha or None),
+    )
     if not ok_sup:
         return None, sup_err
-    actual_p_sha = sha256_text(latest_prompt_text)
-    if expected_prompt_sha256 and actual_p_sha != expected_prompt_sha256.strip().lower():
-        return None, f"{role} {sid} prompt_sha256 mismatch"
-    if latest_res_obj.get("reply_state") != "captured" or not latest_res_obj.get("receipt_durable"):
-        return None, f"{role} {sid} latest reply is not durably captured"
-    r_sha = str(latest_res_obj.get("reply_sha256") or "").strip().lower()
-    if not r_sha:
-        return None, f"{role} {sid} missing reply_sha256 in durable receipt"
-    if expected_reply_sha256 and expected_reply_sha256.strip().lower() != r_sha:
-        return None, f"{role} {sid} reply_sha256 mismatch"
+    actual_p_sha, r_sha, digest_err = validate_reviewer_receipt_digests(
+        latest_prompt_text, latest_res_obj, role=role, sid=sid,
+        expected_prompt_sha256=expected_prompt_sha256, expected_reply_sha256=expected_reply_sha256,
+    )
+    if actual_p_sha is None or r_sha is None:
+        return None, digest_err
     reply_text, src_or_err = _resolve_verified_raw_reply(
         db_path=db_path, role=role, sid=sid, expected_sha256=r_sha,
         res_obj=latest_res_obj, evidence={f"{role}_reply": inline_reply} if inline_reply else {},
@@ -574,19 +557,10 @@ def verify_review_evidence(
             if sup_shas and session_verifier is None:
                 return False, "supersedes_commits requires session_verifier to prove dual-SHA 2/2 review binding"
             if session_verifier is not None:
-                ev_map = {
-                    "worker_session": worker, "reviewer_1": rev1, "reviewer_2": rev2,
-                    "reviewer_1_reply_sha256": str(obj.get("reviewer_1_reply_sha256") or "").strip(),
-                    "reviewer_2_reply_sha256": str(obj.get("reviewer_2_reply_sha256") or "").strip(),
-                    "reviewer_1_prompt_sha256": str(obj.get("reviewer_1_prompt_sha256") or "").strip(),
-                    "reviewer_2_prompt_sha256": str(obj.get("reviewer_2_prompt_sha256") or "").strip(),
-                    "reviewer_1_reply": str(obj.get("reviewer_1_reply") or ""),
-                    "reviewer_2_reply": str(obj.get("reviewer_2_reply") or ""),
-                    "pr_number": str(pr_number) if pr_number is not None else "",
-                    "repo": repo or "",
-                    "supersedes_commits": list(sup_shas or ()),
-                    "integration_commit_sha": (integration_commit_sha or "").strip(),
-                }
+                ev_map = build_session_verifier_evidence(
+                    obj, worker=worker, rev1=rev1, rev2=rev2, pr_number=pr_number,
+                    repo=repo, sup_shas=sup_shas, integration_commit_sha=integration_commit_sha,
+                )
                 ok_s, s_reason = session_verifier(ev_map, head_sha)
                 if not ok_s:
                     return False, f"provenance failed: {s_reason}"

@@ -17,7 +17,7 @@ import sqlite3
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Optional, Sequence, Tuple
 
 _CI_DIR = str(Path(__file__).resolve().parent)
 if _CI_DIR not in sys.path:
@@ -112,12 +112,12 @@ def render_evidence_comment(
 
 def _assert_no_backticked_session_ids(comment_body: str, payload: Dict[str, Any]) -> None:
     """Fail-Closed guard ensuring ChatGPT session IDs are never wrapped in backticks in the summary."""
-    summary_section = comment_body.split(_EVIDENCE_MARKER_PREFIX, 1)[0]
+    summary_section = comment_body.rsplit(_EVIDENCE_MARKER_PREFIX, 1)[0].lower()
     for key in ("worker_session", "reviewer_1", "reviewer_2"):
         sid = str(payload.get(key) or "").strip()
         if not sid:
             continue
-        if (key in ("reviewer_1", "reviewer_2") or UUID_SESSION_RE.fullmatch(sid)) and f"`{sid}`" in summary_section:
+        if (key in ("reviewer_1", "reviewer_2") or UUID_SESSION_RE.fullmatch(sid)) and f"`{sid.lower()}`" in summary_section:
             raise PublishEvidenceError(f"rendered comment must not wrap ChatGPT {key} in backticks")
 
 

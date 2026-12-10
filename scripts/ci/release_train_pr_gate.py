@@ -155,6 +155,40 @@ def _comments(repo: str, number: int, api_url: str, token: str,
     return bodies
 
 
+def _validate_optional_evidence_fields(obj: dict[str, Any], head_sha: str) -> None:
+    if "supersedes_commits" in obj:
+        _, sup_err = parse_supersedes_commits(obj["supersedes_commits"], self_sha=head_sha)
+        if sup_err is not None:
+            raise GateError("EVIDENCE_FIELDS_INVALID")
+    if "schema_version" in obj:
+        sv = obj["schema_version"]
+        if isinstance(sv, bool) or not isinstance(sv, int) or not (
+            evidence.EVIDENCE_SCHEMA_V2 <= sv <= evidence.LATEST_EVIDENCE_SCHEMA_VERSION
+        ):
+            raise GateError("EVIDENCE_FIELDS_INVALID")
+
+
+def _validate_evidence_sessions_and_digests(obj: dict[str, Any]) -> tuple[str, str, str]:
+    worker, reviewer1, reviewer2 = (
+        obj[k].strip().lower() for k in ("worker_session", "reviewer_1", "reviewer_2")
+    )
+    if not (_UUID.fullmatch(worker) or _WORKER.fullmatch(worker)):
+        raise GateError("WORKER_ID_INVALID")
+    if not (_UUID.fullmatch(reviewer1) and _UUID.fullmatch(reviewer2)):
+        raise GateError("REVIEWER_ID_INVALID")
+    if len({worker, reviewer1, reviewer2}) != 3:
+        raise GateError("SESSION_ISOLATION_VIOLATION")
+    for key in (
+        "reviewer_1_prompt_sha256", "reviewer_2_prompt_sha256",
+        "reviewer_1_reply_sha256", "reviewer_2_reply_sha256",
+    ):
+        if not _SHA256.fullmatch(obj[key]):
+            raise GateError("EVIDENCE_DIGEST_INVALID")
+    if obj["reviewer_1_reply_sha256"] == obj["reviewer_2_reply_sha256"]:
+        raise GateError("REVIEWER_REPLY_DIGEST_DUPLICATE")
+    return worker, reviewer1, reviewer2
+
+
 def _extract_evidence(comments: list[str], head_sha: str,
                       number: int) -> dict[str, str | int]:
     matching: list[dict[str, Any]] = []
@@ -190,32 +224,10 @@ def _extract_evidence(comments: list[str], head_sha: str,
         raise GateError("EVIDENCE_FIELDS_INVALID")
     if any(not isinstance(obj.get(k), str) for k in _FIELDS):
         raise GateError("EVIDENCE_TYPES_INVALID")
-    if "supersedes_commits" in obj:
-        _, sup_err = parse_supersedes_commits(obj["supersedes_commits"], self_sha=head_sha)
-        if sup_err is not None:
-            raise GateError("EVIDENCE_FIELDS_INVALID")
-    if "schema_version" in obj:
-        sv = obj["schema_version"]
-        if isinstance(sv, bool) or not isinstance(sv, int) or not (
-            evidence.EVIDENCE_SCHEMA_V2 <= sv <= evidence.LATEST_EVIDENCE_SCHEMA_VERSION
-        ):
-            raise GateError("EVIDENCE_FIELDS_INVALID")
+    _validate_optional_evidence_fields(obj, head_sha)
     if obj["verdict"].upper() != "APPROVE_2X":
         raise GateError("EVIDENCE_VERDICT_INVALID")
-    worker, reviewer1, reviewer2 = (obj[k].strip().lower() for k in
-                                    ("worker_session", "reviewer_1", "reviewer_2"))
-    if not (_UUID.fullmatch(worker) or _WORKER.fullmatch(worker)):
-        raise GateError("WORKER_ID_INVALID")
-    if not (_UUID.fullmatch(reviewer1) and _UUID.fullmatch(reviewer2)):
-        raise GateError("REVIEWER_ID_INVALID")
-    if len({worker, reviewer1, reviewer2}) != 3:
-        raise GateError("SESSION_ISOLATION_VIOLATION")
-    for key in ("reviewer_1_prompt_sha256", "reviewer_2_prompt_sha256",
-                "reviewer_1_reply_sha256", "reviewer_2_reply_sha256"):
-        if not _SHA256.fullmatch(obj[key]):
-            raise GateError("EVIDENCE_DIGEST_INVALID")
-    if obj["reviewer_1_reply_sha256"] == obj["reviewer_2_reply_sha256"]:
-        raise GateError("REVIEWER_REPLY_DIGEST_DUPLICATE")
+    worker, reviewer1, reviewer2 = _validate_evidence_sessions_and_digests(obj)
     return {
         "head_ref_oid": head_sha,
         "worker_session": worker,
