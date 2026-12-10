@@ -422,3 +422,57 @@ def _emit_integration_diagnostics_impl(
             file=sys.stderr,
         )
     return {"superseded_integrations": superseded, "nonstandard_pr_bases": nonstandard}
+
+
+def parse_pr_labels(raw_labels: Any, num: int) -> List[str]:
+    if raw_labels is None:
+        return []
+    if not isinstance(raw_labels, list):
+        raise ValueError(f"Malformed labels for PR #{num}: expected list or null")
+    labels: List[str] = []
+    for index, label in enumerate(raw_labels):
+        if not isinstance(label, dict) or not isinstance(label.get("name"), str):
+            raise ValueError(f"Malformed label at index {index} for PR #{num}: expected object with string name")
+        labels.append(label["name"])
+    return labels
+
+
+def _parse_pr_check_runs(raw_checks: Any, num: int) -> Dict[str, str]:
+    items = [] if raw_checks is None else raw_checks
+    if not isinstance(items, list):
+        raise ValueError(f"Malformed statusCheckRollup for PR #{num}: expected list or null")
+    checks: Dict[str, str] = {}
+    for index, c in enumerate(items):
+        if not isinstance(c, dict):
+            raise ValueError(f"Malformed statusCheckRollup entry at index {index} for PR #{num}: expected object")
+        name = c.get("name") or c.get("context") or ""
+        if name:
+            checks[name] = (c.get("conclusion") or c.get("state") or "").lower()
+    return checks
+
+
+def _parse_pr_comments(raw_comments: Any, num: int) -> List[str]:
+    items = [] if raw_comments is None else raw_comments
+    if not isinstance(items, list):
+        raise ValueError(f"Malformed comments for PR #{num}: expected list or null")
+    for index, comment in enumerate(items):
+        if not isinstance(comment, dict):
+            raise ValueError(f"Malformed comment entry at index {index} for PR #{num}: expected object")
+        if comment.get("body") is not None and not isinstance(comment.get("body"), str):
+            raise ValueError(f"Malformed comment body at index {index} for PR #{num}: expected string or null")
+    return [c.get("body") or "" for c in items]
+
+
+def parse_pr_enrichment_details(num: int, item: Dict[str, Any], details: Any) -> Tuple[Dict[str, str], List[str]]:
+    if not isinstance(details, dict):
+        raise ValueError(f"Malformed enrichment payload for PR #{num}: expected object")
+    if "headRefOid" in details:
+        detail_head_sha = details["headRefOid"]
+        if not isinstance(detail_head_sha, str):
+            raise ValueError(f"Malformed headRefOid for PR #{num}: expected string when present")
+        if detail_head_sha:
+            item["headRefOid"] = detail_head_sha
+    return (
+        _parse_pr_check_runs(details.get("statusCheckRollup"), num),
+        _parse_pr_comments(details.get("comments"), num),
+    )

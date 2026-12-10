@@ -32,6 +32,7 @@ else:
         _scripts_ci_pkg.release_train_promotion_split = sys.modules["scripts.ci.release_train_promotion_split"]
 
 from release_train_locking import _clear_tx_checkpoint, _load_tx_checkpoint, _write_tx_checkpoint
+from release_train_integration_evidence import _patch_id
 from release_train_owner_rejection import (
     DEFAULT_MAX_OWNER_REJECT_ROUNDS,
     ReplayConflictError,
@@ -46,7 +47,9 @@ from release_train_promotion_isolation import (
     PromotionCandidate,
     PromotionSplitResult,
     _HEX40_RE,
+    _can_fast_forward_prefix,
     _checkout_reset_staging,
+    _is_empty_commit,
     _require_hex40,
     _resolve_candidate_commit_shas,
     _run_git,

@@ -85,11 +85,56 @@ def _run_git(repo_dir: str, args: Sequence[str], *, timeout: int = 120) -> subpr
     )
 
 
+def _call_patch_id(sha: str, repo_dir: str) -> Optional[str]:
+    split_mod = sys.modules.get("release_train_promotion_split")
+    fn = getattr(split_mod, "_patch_id", _patch_id) if split_mod is not None else _patch_id
+    return fn(sha, repo_dir)
+
+
 def _require_hex40(sha: str, label: str) -> str:
     clean = str(sha or "").strip().lower()
     if not _HEX40_RE.fullmatch(clean):
         raise RuntimeError(f"Fail-Closed: invalid {label} SHA {sha!r}")
     return clean
+
+
+def _is_empty_commit(repo_dir: str, sha: str) -> bool:
+    """Return True only when a single-parent commit has the exact same tree as its parent."""
+    parents = _run_git(repo_dir, ["rev-list", "--parents", "-n", "1", sha])
+    if parents.returncode != 0:
+        return False
+    fields = parents.stdout.split()
+    if len(fields) != 2:
+        return False
+    cur_tree = _run_git(repo_dir, ["rev-parse", "--verify", f"{fields[0]}^{{tree}}"])
+    par_tree = _run_git(repo_dir, ["rev-parse", "--verify", f"{fields[1]}^{{tree}}"])
+    return (
+        cur_tree.returncode == 0
+        and par_tree.returncode == 0
+        and cur_tree.stdout.strip() == par_tree.stdout.strip()
+    )
+
+
+def _can_fast_forward_prefix(
+    repo_dir: str,
+    base_sha: str,
+    commit_shas: Sequence[str],
+) -> Optional[str]:
+    """Return tip SHA if commit_shas is an exact contiguous first-parent prefix on base_sha."""
+    if not commit_shas:
+        return None
+    normalized = [str(s or "").strip().lower() for s in commit_shas]
+    if any(not _HEX40_RE.fullmatch(s) for s in normalized):
+        return None
+    tip_sha = normalized[-1]
+    anc = _run_git(repo_dir, ["merge-base", "--is-ancestor", base_sha, tip_sha])
+    if anc.returncode != 0:
+        return None
+    rev = _run_git(repo_dir, ["rev-list", "--first-parent", "--reverse", f"{base_sha}..{tip_sha}"])
+    if rev.returncode != 0:
+        return None
+    actual = [line.strip().lower() for line in rev.stdout.splitlines() if line.strip()]
+    return tip_sha if actual == normalized else None
 
 
 def _checkout_reset_staging(repo_dir: str, staging_branch: str, target_sha: str) -> None:
@@ -124,7 +169,7 @@ def collect_promoted_patch_ids(
         sha = line.strip().lower()
         if not _HEX40_RE.fullmatch(sha):
             continue
-        pid = _patch_id(sha, repo_dir)
+        pid = _call_patch_id(sha, repo_dir)
         if pid:
             patch_ids.add(pid)
     return patch_ids
@@ -194,12 +239,17 @@ def _classify_candidate_idempotency(
             return "invalid", err
         if not commit_shas:
             return "skip", None
-        pids = [p for p in (_patch_id(csha, repo_dir) for csha in commit_shas) if p is not None]
-        if not pids or all(p in promoted_patch_ids or p in seen_in_batch for p in pids):
-            return "skip", None
-        seen_in_batch.update(pids)
+        raw_pids = [_call_patch_id(csha, repo_dir) for csha in commit_shas]
+        if any(p is None for p in raw_pids):
+            # Fail-Closed: cannot prove idempotency when patch-id is unavailable; retain candidate.
+            seen_in_batch.update(p for p in raw_pids if p is not None)
+        else:
+            pids = [p for p in raw_pids if p is not None]
+            if all(p in promoted_patch_ids or p in seen_in_batch for p in pids):
+                return "skip", None
+            seen_in_batch.update(pids)
         return "keep", None
-    pid = _patch_id(sha, repo_dir)
+    pid = _call_patch_id(sha, repo_dir)
     if pid is not None and (pid in promoted_patch_ids or pid in seen_in_batch):
         return "skip", None
     if pid is not None:
@@ -285,6 +335,18 @@ def verify_candidate_evidence(
     return verified, failures
 
 
+def _filter_open_pr_commits(shas: Sequence[str], repo_dir: str, skip_pids: Set[str]) -> List[str]:
+    filtered: List[str] = []
+    for csha in shas:
+        pid = _call_patch_id(csha, repo_dir)
+        if pid is not None and pid in skip_pids:
+            continue
+        if pid is None and _is_empty_commit(repo_dir, csha):
+            continue
+        filtered.append(csha)
+    return filtered
+
+
 def _prepare_playable_candidates(
     candidates: Sequence[PromotionCandidate],
     repo_dir: str,
@@ -301,7 +363,7 @@ def _prepare_playable_candidates(
             ejected.append(IsolatedFailure(pr_number=cand.pr_number, sha=cand.sha, stage="replay", reason=err))
             continue
         if cand.is_open_pr:
-            shas = [csha for csha in shas if (pid := _patch_id(csha, repo_dir)) is not None and pid not in skip_pids]
+            shas = _filter_open_pr_commits(shas, repo_dir, skip_pids)
         if not shas:
             continue
         candidate_commits[(cand.pr_number, cand.sha.lower())] = shas
@@ -342,12 +404,22 @@ def _run_bisect_chunk(
 
     def test_subset(subset: Sequence[PromotionCandidate]) -> Tuple[bool, List[str]]:
         _checkout_reset_staging(repo_dir, staging_branch, chunk_base)
-        payload = [
-            {"commit": {"sha": csha}, "pr_number": c.pr_number}
+        subset_shas = [
+            csha
             for c in subset
             for csha in candidate_commits[(c.pr_number, c.sha.lower())]
         ]
-        _replayed, replay_bad = replay_verified_commits(payload, lambda args: _run_git(repo_dir, args))
+        ff_tip = _can_fast_forward_prefix(repo_dir, chunk_base, subset_shas)
+        if ff_tip is not None:
+            _checkout_reset_staging(repo_dir, staging_branch, ff_tip)
+            replay_bad: List[Dict[str, Any]] = []
+        else:
+            payload = [
+                {"commit": {"sha": csha}, "pr_number": c.pr_number}
+                for c in subset
+                for csha in candidate_commits[(c.pr_number, c.sha.lower())]
+            ]
+            _replayed, replay_bad = replay_verified_commits(payload, lambda args: _run_git(repo_dir, args))
         if replay_bad:
             reasons = _collect_replay_bad(replay_bad, conflict_shas, conflict_prs)
             _checkout_reset_staging(repo_dir, staging_branch, chunk_base)

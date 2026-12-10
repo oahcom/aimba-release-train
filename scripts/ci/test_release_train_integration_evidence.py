@@ -598,5 +598,60 @@ class IntegrationEvidenceContractTests(unittest.TestCase):
 
 
 
+
+    def test_ensure_git_supports_merge_tree_base_enforces_minimum_2_40(self) -> None:
+        from unittest import mock
+        from scripts.ci import release_train_integration_evidence as ev_mod
+
+        for ok_out, expected in (
+            ("git version 2.40.0\n", (2, 40)),
+            ("git version 2.43.0\n", (2, 43)),
+            ("git version 2.47.1 (Apple Git-154)\n", (2, 47)),
+            ("git version 3.0.0\n", (3, 0)),
+        ):
+            with self.subTest(ok_out=ok_out.strip()), mock.patch.object(
+                ev_mod, "_git", return_value=subprocess.CompletedProcess(["git", "--version"], 0, ok_out, "")
+            ):
+                self.assertEqual(ev_mod.ensure_git_supports_merge_tree_base(self.temp.name), expected)
+
+        for bad_proc in (
+            subprocess.CompletedProcess(["git", "--version"], 0, "git version 2.39.5\n", ""),
+            subprocess.CompletedProcess(["git", "--version"], 0, "git version 2.34.1\n", ""),
+            subprocess.CompletedProcess(["git", "--version"], 0, "git version unknown\n", ""),
+            subprocess.CompletedProcess(["git", "--version"], 1, "", "git failed"),
+        ):
+            with self.subTest(bad=bad_proc.stdout or bad_proc.stderr), mock.patch.object(
+                ev_mod, "_git", return_value=bad_proc
+            ):
+                with self.assertRaises(ev_mod.UnsupportedGitVersionError):
+                    ev_mod.ensure_git_supports_merge_tree_base(self.temp.name)
+
+    def test_verify_rebased_review_evidence_raises_env_error_on_old_git_instead_of_conflict(self) -> None:
+        from unittest import mock
+        from scripts.ci import release_train_integration_evidence as ev_mod
+
+        reviewed, integrated, _ = self._rebased_pair()
+        marker, real_verifier = self.real_session_fixture(reviewed)
+        real_git = ev_mod._git
+
+        def fake_git(repo_dir: str, *args: str) -> subprocess.CompletedProcess[str]:
+            if args == ("--version",):
+                return subprocess.CompletedProcess(["git", "--version"], 0, "git version 2.39.5\n", "")
+            return real_git(repo_dir, *args)
+
+        with mock.patch.object(ev_mod, "_git", side_effect=fake_git):
+            with self.assertRaisesRegex(ev_mod.UnsupportedGitVersionError, r"git >= 2\.40"):
+                verify_rebased_review_evidence(
+                    [{"body": marker, "createdAt": "2026-12-01T00:00:00Z"}],
+                    "f" * 40,
+                    integrated,
+                    review_verifier=rt.verify_review_evidence,
+                    session_verifier=real_verifier,
+                    pr_number=2847,
+                    repo="example/repo",
+                    repo_dir=self.temp.name,
+                )
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -26,6 +26,7 @@ from scripts.ci.release_train_integration import (
     initialize_staging_branch,
 )
 from scripts.ci.release_train_integration_evidence import verify_rebased_review_evidence
+from scripts.ci.release_train_promotion_split import PromotionCandidate, isolate_and_build_promotion_head
 from scripts.ci.release_train_selection import audit_and_replay_integration_branch
 
 
@@ -514,6 +515,87 @@ class Fix3MergeHeadAndPointerEvidenceTests(unittest.TestCase):
         )
         self.assertTrue(ok, reason)
         self.assertEqual(via, "rebase_tree_equivalence")
+
+
+
+class Fix4BridgeMergeTests(unittest.TestCase):
+    def _setup_bridge_repo(self, root: Path, *, mode: str = "clean"):
+        origin, work, clone = root / "origin.git", root / "work", root / "clone"
+        _git(root, "init", "--bare", "-q", str(origin))
+        _git(root, "clone", "-q", str(origin), str(work))
+        _git(work, "config", "user.email", "t@example.invalid"); _git(work, "config", "user.name", "Test")
+        main_sha = _commit_file(work, "README.md", "init\n", "init")
+        _git(work, "branch", "-M", "main")
+        _git(work, "push", "-q", "origin", "main")
+        _git(work, "checkout", "-qb", "release/2026-12-09")
+        c1 = _commit_file(work, "a.txt", "a\n", "feat: a (#11)")
+        c2 = _commit_file(work, "b.txt", "b\n", "feat: b (#12)")
+        _git(work, "push", "-q", "origin", "release/2026-12-09")
+        if mode in ("non_release", "octopus"):
+            _git(work, "checkout", "-qb", "feature/rogue", main_sha)
+            rogue = _commit_file(work, "r.txt", "r\n", "feat: rogue (#99)")
+            _git(work, "push", "-q", "origin", "feature/rogue")
+            _git(work, "checkout", "-qb", "release/2026-12-10", main_sha)
+            if mode == "non_release":
+                _git(work, "merge", "--no-ff", "-m", "bridge rogue", rogue)
+            else:
+                tree = _git(work, "rev-parse", f"{c2}^{{tree}}")
+                octo = _git(work, "commit-tree", tree, "-p", main_sha, "-p", c2, "-p", rogue, "-m", "octopus bridge")
+                _git(work, "reset", "--hard", octo)
+            c3 = _git(work, "rev-parse", "HEAD")
+        else:
+            _git(work, "checkout", "-qb", "release/2026-12-10", main_sha)
+            _git(work, "merge", "--no-ff", "-m", "chore: bridge release/2026-12-09", "release/2026-12-09")
+            if mode == "tampered":
+                (work / "stealth.txt").write_text("evil\n", encoding="utf-8")
+                _git(work, "add", "stealth.txt")
+                _git(work, "commit", "--amend", "--no-edit")
+            c3 = _commit_file(work, "c.txt", "c\n", "feat: c (#13)")
+        _git(work, "push", "-q", "origin", "release/2026-12-10")
+        _git(root, "clone", "-q", str(origin), str(clone))
+        _git(clone, "config", "user.email", "t@example.invalid"); _git(clone, "config", "user.name", "Test")
+        meta = lambda n, b, s: {"number": n, "state": "MERGED", "mergedAt": "2026-12-09T10:00:00Z", "baseRefName": b, "headRefOid": s, "mergeCommit": {"oid": s}, "comments": [], "title": f"p{n}", "createdAt": "2026-12-09T09:00:00Z"}
+        return clone, main_sha, c3, {11: meta(11, "release/2026-12-09", c1), 12: meta(12, "release/2026-12-09", c2), 13: meta(13, "release/2026-12-10", c3)}
+
+    def _run_audit(self, clone: Path, main_sha: str, metas: dict, out_shas: dict):
+        class FakeGH:
+            def _git_remote(self, args, cwd=None): return _git(Path(cwd), *args)
+            def _run(self, cmd, cwd=None): return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, check=True).stdout
+            def get_pr_metadata_for_integration_audit(self, n): return metas[n]
+            def get_check_runs(self, _sha): return []
+        return audit_and_replay_integration_branch(
+            FakeGH(), "example/repo", str(clone), main_sha, "release/2026-12-10", "staging/test", [],
+            timeout_per_pr=60, integration_sess_verifier=None, ejected=[], push_staging_fn=lambda: None,
+            fetch_release_branch_fn=fetch_release_branch, audit_integrated_commits_fn=audit_integrated_commits,
+            invoke_audit_fn=rt._invoke_audit_integrated_commits, emit_diagnostics_fn=lambda *_a, **_kw: {},
+            initialize_staging_branch_fn=initialize_staging_branch, eject_replay_failures_fn=lambda *_a, **_kw: None,
+            resolve_pr_number_by_commit_sha_fn=lambda *_a, **_kw: None, wait_for_checks_fn=lambda *_a, **_kw: (True, []),
+            verify_review_evidence_fn=lambda *_a, **_kw: (True, "ok"), integrated_commit_shas_out=out_shas,
+        )
+
+    def test_zero_diff_bridge_merge_passes_audit_replay_and_linear_promotion(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            clone, main_sha, c3, metas = self._setup_bridge_repo(Path(td), mode="clean")
+            out_shas: dict[int, str] = {}
+            staging_sha, prs = self._run_audit(clone, main_sha, metas, out_shas)
+            self.assertEqual([p.number for p in prs], [11, 12, 13])
+            self.assertEqual(_git(clone, "rev-list", "--merges", f"{main_sha}..{staging_sha}"), "")
+            self.assertEqual(_git(clone, "rev-parse", f"{staging_sha}^{{tree}}"), _git(clone, "rev-parse", f"{c3}^{{tree}}"))
+            cands = [PromotionCandidate(sha=out_shas[p.number], pr_number=p.number, head_sha=p.head_sha, is_open_pr=False) for p in prs]
+            promo_sha, accepted, ejected = isolate_and_build_promotion_head(
+                cands, base_sha=main_sha, staging_branch="staging/promo", repo_dir=str(clone), verify_candidate_ci=lambda *_a: (True, []),
+            )
+            self.assertEqual(([c.pr_number for c in accepted], ejected), ([11, 12, 13], []))
+            self.assertEqual(_git(clone, "rev-list", "--merges", f"{main_sha}..{promo_sha}"), "")
+            self.assertEqual(_git(clone, "rev-parse", f"{promo_sha}^{{tree}}"), _git(clone, "rev-parse", f"{c3}^{{tree}}"))
+
+    def test_invalid_bridge_merges_fail_closed(self) -> None:
+        for mode in ("tampered", "non_release", "octopus"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as td:
+                clone, main_sha, _c3, metas = self._setup_bridge_repo(Path(td), mode=mode)
+                with self.assertRaises(RuntimeError) as ctx:
+                    self._run_audit(clone, main_sha, metas, {})
+                self.assertIn("Fail-Closed integration-branch evidence audit failed", str(ctx.exception))
 
 
 if __name__ == "__main__":

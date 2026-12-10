@@ -16,12 +16,17 @@ if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
 from release_train_evidence import verify_review_evidence
+from release_train_integration import _parse_release_branch_date, _zero_diff_bridge_release_parent
 from release_train_integration_diagnostics import (
     _build_integrated_diag_record,
     _emit_integration_diagnostics_impl,
     _extract_changed_files,
     _extract_issue_numbers,
     _normalize_open_pr_item,
+    _parse_pr_check_runs,
+    _parse_pr_comments,
+    parse_pr_enrichment_details,
+    parse_pr_labels,
 )
 
 REQUIRED_CHECKS: Tuple[str, ...] = (
@@ -322,13 +327,32 @@ def _verify_batch_cut_boundary(
 def _collect_integrated_commits(
     gh: Any, tmpdir: str, main_sha: str, integration_ref: str,
     *, max_commits: int = 0, batch_state: Optional[Dict[str, Any]] = None,
+    today_branch: str = "",
+    list_earlier_release_bases: Optional[Callable[[], Sequence[str]]] = None,
+    verify_ancestor_release_base: Optional[Callable[[str, str], Tuple[bool, str]]] = None,
 ) -> Tuple[List[Dict[str, str]], bool, Optional[str]]:
     raw_commits = gh._run(
         ["git", "rev-list", "--first-parent", "--reverse", f"{main_sha}..{integration_ref}"],
         cwd=tmpdir,
     )
-    raw_commit_shas = [line.strip() for line in raw_commits.splitlines() if line.strip()]
-    already_replayed_shas = _find_already_replayed_shas(gh, tmpdir, main_sha, integration_ref)
+    raw_commit_shas: List[str] = []
+    bridge_expanded = False
+    for sha in (line.strip() for line in raw_commits.splitlines() if line.strip()):
+        rel_p = _zero_diff_bridge_release_parent(
+            sha, repo_dir=tmpdir, main_sha=main_sha, integration_branch=today_branch,
+            list_earlier_release_bases=list_earlier_release_bases,
+            verify_ancestor_release_base=verify_ancestor_release_base,
+        )
+        if rel_p and rel_p not in raw_commit_shas:
+            carry = [
+                s for ln in gh._run(["git", "rev-list", "--first-parent", "--reverse", f"{main_sha}..{rel_p}"], cwd=tmpdir).splitlines()
+                if (s := ln.strip()) and s not in raw_commit_shas
+            ]
+            raw_commit_shas.extend(carry)
+            bridge_expanded = bridge_expanded or bool(carry)
+        raw_commit_shas.append(sha)
+    mb_target = raw_commit_shas[0] if raw_commit_shas else integration_ref
+    already_replayed_shas = _find_already_replayed_shas(gh, tmpdir, main_sha, mb_target)
     commit_shas = [sha for sha in raw_commit_shas if sha not in already_replayed_shas]
     total_pending = len(commit_shas)
     effective_max = resolve_max_commits(max_commits)
@@ -336,7 +360,7 @@ def _collect_integrated_commits(
     if partial_batch:
         commit_shas = commit_shas[:effective_max]
     cut_sha = commit_shas[-1] if partial_batch else None
-    if cut_sha:
+    if cut_sha and not bridge_expanded:
         _verify_batch_cut_boundary(gh, tmpdir, main_sha, raw_commit_shas, already_replayed_shas, commit_shas, cut_sha)
     if batch_state is not None:
         batch_state["partial_batch"] = partial_batch
@@ -430,6 +454,30 @@ def _make_ancestor_release_base_verifier(
     return _verify_ancestor_release_base
 
 
+def _make_earlier_release_bases_lister(
+    gh: Any,
+    tmpdir: str,
+    today_branch: str,
+) -> Callable[[], List[str]]:
+    earlier_bases_cache: Optional[List[str]] = None
+
+    def _list_earlier_release_bases() -> List[str]:
+        nonlocal earlier_bases_cache
+        if earlier_bases_cache is None:
+            td = _parse_release_branch_date(today_branch)
+            out = gh._git_remote(["ls-remote", "--heads", "origin", "refs/heads/release/*"], cwd=tmpdir) if td else ""
+            parsed = [
+                (d, b) for ln in out.splitlines()
+                if len(ln.split()) >= 2 and ln.split()[1].startswith("refs/heads/")
+                for b in (ln.split()[1].removeprefix("refs/heads/"),)
+                if (d := _parse_release_branch_date(b)) and td and d < td
+            ]
+            earlier_bases_cache = [b for _, b in sorted(parsed, reverse=True)]
+        return earlier_bases_cache
+
+    return _list_earlier_release_bases
+
+
 def audit_and_replay_integration_branch(
     gh: Any,
     repo: str,
@@ -463,10 +511,14 @@ def audit_and_replay_integration_branch(
         lambda ref: gh._run(["git", "rev-parse", "--verify", ref], cwd=tmpdir),
         today_branch,
     )
+    verify_ancestor_release_base = _make_ancestor_release_base_verifier(gh, tmpdir, fetch_release_branch_fn)
+    list_earlier_release_bases = _make_earlier_release_bases_lister(gh, tmpdir, today_branch)
     integrated_commits, partial_batch, cut_sha = _collect_integrated_commits(
         gh, tmpdir, main_sha, integration_ref, max_commits=max_commits, batch_state=batch_state,
+        today_branch=today_branch,
+        list_earlier_release_bases=list_earlier_release_bases,
+        verify_ancestor_release_base=verify_ancestor_release_base,
     )
-    verify_ancestor_release_base = _make_ancestor_release_base_verifier(gh, tmpdir, fetch_release_branch_fn)
     verified_integrated, unverified_integrated = invoke_audit_fn(
         audit_integrated_commits_fn, integrated_commits, gh.get_pr_metadata_for_integration_audit,
         lambda meta: _verify_single_integrated_pr_meta(
@@ -482,6 +534,8 @@ def audit_and_replay_integration_branch(
             ),
             "integration_branch": today_branch,
             "verify_ancestor_release_base": verify_ancestor_release_base,
+            "main_sha": main_sha,
+            "list_earlier_release_bases": list_earlier_release_bases,
         },
     )
     emit_diagnostics_fn(gh, verified_integrated, today_branch)
@@ -491,7 +545,8 @@ def audit_and_replay_integration_branch(
 
     # Always anchor staging at main, even when release is its ancestor and the audited
     # main..release commit range is empty. Only audited commits are replayed.
-    staging_integration_ref = cut_sha if partial_batch else integration_ref
+    skipped_bridge = len(verified_integrated) < len(integrated_commits)
+    staging_integration_ref = None if skipped_bridge else (cut_sha if partial_batch else integration_ref)
     integration_base_sha, replayed_integrated, replay_ejections = initialize_staging_branch_fn(
         staging_branch, main_sha, verified_integrated,
         lambda args: subprocess.run(["git", *args], cwd=tmpdir, capture_output=True, text=True, timeout=120),
@@ -514,57 +569,3 @@ def audit_and_replay_integration_branch(
         if not checks_ok:
             raise RuntimeError("Replayed integration commits on current main failed required checks: " + ", ".join(check_errors))
     return integration_base_sha, integrated_prs
-
-
-def parse_pr_labels(raw_labels: Any, num: int) -> List[str]:
-    if raw_labels is None:
-        return []
-    if not isinstance(raw_labels, list):
-        raise ValueError(f"Malformed labels for PR #{num}: expected list or null")
-    labels: List[str] = []
-    for index, label in enumerate(raw_labels):
-        if not isinstance(label, dict) or not isinstance(label.get("name"), str):
-            raise ValueError(f"Malformed label at index {index} for PR #{num}: expected object with string name")
-        labels.append(label["name"])
-    return labels
-
-
-def _parse_pr_check_runs(raw_checks: Any, num: int) -> Dict[str, str]:
-    items = [] if raw_checks is None else raw_checks
-    if not isinstance(items, list):
-        raise ValueError(f"Malformed statusCheckRollup for PR #{num}: expected list or null")
-    checks: Dict[str, str] = {}
-    for index, c in enumerate(items):
-        if not isinstance(c, dict):
-            raise ValueError(f"Malformed statusCheckRollup entry at index {index} for PR #{num}: expected object")
-        name = c.get("name") or c.get("context") or ""
-        if name:
-            checks[name] = (c.get("conclusion") or c.get("state") or "").lower()
-    return checks
-
-
-def _parse_pr_comments(raw_comments: Any, num: int) -> List[str]:
-    items = [] if raw_comments is None else raw_comments
-    if not isinstance(items, list):
-        raise ValueError(f"Malformed comments for PR #{num}: expected list or null")
-    for index, comment in enumerate(items):
-        if not isinstance(comment, dict):
-            raise ValueError(f"Malformed comment entry at index {index} for PR #{num}: expected object")
-        if comment.get("body") is not None and not isinstance(comment.get("body"), str):
-            raise ValueError(f"Malformed comment body at index {index} for PR #{num}: expected string or null")
-    return [c.get("body") or "" for c in items]
-
-
-def parse_pr_enrichment_details(num: int, item: Dict[str, Any], details: Any) -> Tuple[Dict[str, str], List[str]]:
-    if not isinstance(details, dict):
-        raise ValueError(f"Malformed enrichment payload for PR #{num}: expected object")
-    if "headRefOid" in details:
-        detail_head_sha = details["headRefOid"]
-        if not isinstance(detail_head_sha, str):
-            raise ValueError(f"Malformed headRefOid for PR #{num}: expected string when present")
-        if detail_head_sha:
-            item["headRefOid"] = detail_head_sha
-    return (
-        _parse_pr_check_runs(details.get("statusCheckRollup"), num),
-        _parse_pr_comments(details.get("comments"), num),
-    )
