@@ -443,51 +443,110 @@ class SameDayMultiPromotionTests(unittest.TestCase):
                 self.assertNotIn("today_unlocked", checkpoints[-1]["completed_stages"])
                 self.assertIn("today_locked", checkpoints[-1]["completed_stages"])
 
-    def test_revb_p0_3_watchdog_auto_creates_today_only_when_prior_fully_promoted(self) -> None:
+    def test_revb_p0_3_watchdog_auto_creates_today_from_prior_release_branch(self) -> None:
         now = datetime(2026, 12, 8, 0, 5, tzinfo=rt.CST)
         today = "release/2026-12-08"
+        older = "release/2026-12-06"
         prior = "release/2026-12-07"
         main_sha = "1" * 40
+        prior_sha = "2" * 40
+        older_sha = "3" * 40
 
-        def _make_gh(compare_side_effect):
+        def _make_gh(compare_side_effect, *, branches=(prior,)):
             fake = mock.Mock()
             fake.tag_exists.return_value = False
             fake.branch_exists.return_value = False
-            fake.list_release_branches.return_value = [prior]
-            fake.get_branch_sha.return_value = main_sha
+            fake.list_release_branches.return_value = list(branches)
+            fake.get_branch_sha.side_effect = lambda ref: {
+                "main": main_sha,
+                prior: prior_sha,
+                older: older_sha,
+            }[ref]
             fake.compare_branches.side_effect = compare_side_effect
             return fake
 
-        # Case A: prior ahead == 0 -> auto-create today_branch unlocked
-        gh_ok = _make_gh(lambda _base, _head: {"status": "identical", "ahead_by": 0, "behind_by": 0})
+        # Case 1: prior ahead == 0, behind == 0 -> cuts from prior SHA unlocked
+        gh_ident = _make_gh(lambda _base, _head: {"status": "identical", "ahead_by": 0, "behind_by": 0})
         with (
-            mock.patch.object(rt, "GitHubCLI", return_value=gh_ok),
+            mock.patch.object(rt, "GitHubCLI", return_value=gh_ident),
             mock.patch.object(rt, "load_required_checks", return_value=("required-check",)),
         ):
             res = rt.ensure_branch_locks("oahcom/AiMemoryBrainArchitecture", now=now, lock_file=None)
         self.assertEqual(res["status"], "reconciled")
-        gh_ok.ensure_branch.assert_called_once_with(today, main_sha)
-        gh_ok.reconcile_integration_release_protection.assert_any_call(today, ("required-check",), locked=False)
+        gh_ident.get_branch_sha.assert_called_once_with(prior)
+        gh_ident.ensure_branch.assert_called_once_with(today, prior_sha)
+        gh_ident.reconcile_integration_release_protection.assert_any_call(today, ("required-check",), locked=False)
 
-        # Case B: prior ahead > 0 -> MUST NOT create today_branch
-        gh_ahead = _make_gh(lambda _base, _head: {"status": "ahead", "ahead_by": 2, "behind_by": 0})
+        # Case 2: prior ahead > 0 (both ahead-only and diverged) -> cuts DIRECTLY from prior SHA unlocked!
+        for cmp_payload in (
+            {"status": "ahead", "ahead_by": 2, "behind_by": 0},
+            {"status": "diverged", "ahead_by": 3, "behind_by": 1},
+        ):
+            with self.subTest(cmp_payload=cmp_payload):
+                gh_ahead = _make_gh(lambda _base, _head, p=cmp_payload: p)
+                with (
+                    mock.patch.object(rt, "GitHubCLI", return_value=gh_ahead),
+                    mock.patch.object(rt, "load_required_checks", return_value=("required-check",)),
+                ):
+                    res_a = rt.ensure_branch_locks("oahcom/AiMemoryBrainArchitecture", now=now, lock_file=None)
+                self.assertEqual(res_a["status"], "reconciled")
+                gh_ahead.get_branch_sha.assert_called_once_with(prior)
+                gh_ahead.ensure_branch.assert_called_once_with(today, prior_sha)
+                gh_ahead.reconcile_integration_release_protection.assert_any_call(today, ("required-check",), locked=False)
+
+        # Case 3: prior ahead == 0, behind > 0 -> main moved strictly ahead -> cuts from main SHA unlocked
+        gh_behind = _make_gh(lambda _base, _head: {"status": "behind", "ahead_by": 0, "behind_by": 2})
         with (
-            mock.patch.object(rt, "GitHubCLI", return_value=gh_ahead),
+            mock.patch.object(rt, "GitHubCLI", return_value=gh_behind),
             mock.patch.object(rt, "load_required_checks", return_value=("required-check",)),
         ):
             rt.ensure_branch_locks("oahcom/AiMemoryBrainArchitecture", now=now, lock_file=None)
-        gh_ahead.ensure_branch.assert_not_called()
+        gh_behind.get_branch_sha.assert_called_once_with("main")
+        gh_behind.ensure_branch.assert_called_once_with(today, main_sha)
+        gh_behind.reconcile_integration_release_protection.assert_any_call(today, ("required-check",), locked=False)
 
-        # Case C: compare_branches fails -> Fail-Closed, MUST NOT create today_branch
-        gh_err = _make_gh(RuntimeError("HTTP 502"))
+        # Case 4: multiple prior branches (unsorted) -> picks latest (release/2026-12-07)
+        gh_multi = _make_gh(
+            lambda _base, _head: {"status": "ahead", "ahead_by": 1, "behind_by": 0},
+            branches=[prior, older],
+        )
         with (
-            mock.patch.object(rt, "GitHubCLI", return_value=gh_err),
+            mock.patch.object(rt, "GitHubCLI", return_value=gh_multi),
             mock.patch.object(rt, "load_required_checks", return_value=("required-check",)),
         ):
             rt.ensure_branch_locks("oahcom/AiMemoryBrainArchitecture", now=now, lock_file=None)
-        gh_err.ensure_branch.assert_not_called()
+        gh_multi.compare_branches.assert_called_once_with("main", prior)
+        gh_multi.get_branch_sha.assert_called_once_with(prior)
+        gh_multi.ensure_branch.assert_called_once_with(today, prior_sha)
 
-        # Case D: active .tx.json checkpoint -> Fail-Closed, MUST NOT create today_branch
+        # Case 5: no prior branches (bootstrap) -> cuts from main SHA unlocked
+        gh_empty = _make_gh(lambda *_a: None, branches=[])
+        with (
+            mock.patch.object(rt, "GitHubCLI", return_value=gh_empty),
+            mock.patch.object(rt, "load_required_checks", return_value=("required-check",)),
+        ):
+            rt.ensure_branch_locks("oahcom/AiMemoryBrainArchitecture", now=now, lock_file=None)
+        gh_empty.compare_branches.assert_not_called()
+        gh_empty.get_branch_sha.assert_called_once_with("main")
+        gh_empty.ensure_branch.assert_called_once_with(today, main_sha)
+
+        # Case 6: compare_branches fails or returns malformed counts -> Fail-Closed, MUST NOT create
+        for bad_cmp in (
+            RuntimeError("HTTP 502"),
+            lambda *_a: {"ahead_by": None, "behind_by": 0},
+            lambda *_a: {"ahead_by": True, "behind_by": 0},
+            lambda *_a: {"ahead_by": 0, "behind_by": -1},
+        ):
+            with self.subTest(bad_cmp=bad_cmp):
+                gh_err = _make_gh(bad_cmp)
+                with (
+                    mock.patch.object(rt, "GitHubCLI", return_value=gh_err),
+                    mock.patch.object(rt, "load_required_checks", return_value=("required-check",)),
+                ):
+                    rt.ensure_branch_locks("oahcom/AiMemoryBrainArchitecture", now=now, lock_file=None)
+                gh_err.ensure_branch.assert_not_called()
+
+        # Case 7: active .tx.json checkpoint -> Fail-Closed, MUST NOT create today_branch
         with tempfile.TemporaryDirectory() as td:
             lock_path = Path(td) / "train.lock"
             rt._write_tx_checkpoint(lock_path, {

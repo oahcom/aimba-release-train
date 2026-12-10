@@ -458,33 +458,94 @@ def group_atomic_candidate_units(
                 has_edge = True
 
     if not has_edge:
-        return [(c,) for c in candidates]
+        return [_AtomicUnit((c,), min_idx=idx, max_idx=idx) for idx, c in enumerate(candidates)]
 
     groups: Dict[int, List[int]] = {}
     for idx in range(n):
         groups.setdefault(_find(idx), []).append(idx)
-    return [tuple(candidates[i] for i in groups[root]) for root in sorted(groups)]
+    return [
+        _AtomicUnit(
+            tuple(candidates[i] for i in groups[root]),
+            min_idx=groups[root][0],
+            max_idx=groups[root][-1],
+        )
+        for root in sorted(groups)
+    ]
+
+
+class _AtomicUnit(tuple):
+    """Tuple preserving exact Union-Find component plus original chronological index span."""
+
+    _min_idx: int
+    _max_idx: int
+
+    def __new__(cls, items: Sequence[Any], *, min_idx: int, max_idx: int) -> "_AtomicUnit":
+        obj = super().__new__(cls, items)
+        obj._min_idx = int(min_idx)
+        obj._max_idx = int(max_idx)
+        return obj
+
+
+def _unit_index_span(
+    unit: Tuple[T, ...],
+    fallback_pos: int,
+    item_order: Optional[Callable[[T], int]],
+) -> Tuple[int, int]:
+    if item_order is not None and unit:
+        idxs = [int(item_order(c)) for c in unit]
+        return min(idxs), max(idxs)
+    if isinstance(unit, _AtomicUnit):
+        return unit._min_idx, unit._max_idx
+    return fallback_pos, fallback_pos
 
 
 def chunk_atomic_units(
     units: Sequence[Tuple[T, ...]],
     batch_size: int,
+    *,
+    item_order: Optional[Callable[[T], int]] = None,
 ) -> List[List[Tuple[T, ...]]]:
-    """Pack indivisible atomic units into chunks without ever splitting a unit."""
+    """Pack indivisible atomic units into chunks while preserving strict chronological order across boundaries."""
     if batch_size < 1:
         raise ValueError("batch_size must be >= 1")
+    if not units:
+        return []
+    indexed = sorted(
+        ((_unit_index_span(u, pos, item_order), pos, u) for pos, u in enumerate(units)),
+        key=lambda item: (item[0][0], item[0][1], item[1]),
+    )
+    # Sweep-line merge overlapping chronological spans ONLY at chunk boundaries;
+    # individual Union-Find units stay distinct inside each chunk for minimal isolation.
+    blocks: List[List[Tuple[T, ...]]] = []
+    cur_block: List[Tuple[T, ...]] = []
+    cur_max = -1
+    for (u_min, u_max), _pos, unit in indexed:
+        if not cur_block:
+            cur_block = [unit]
+            cur_max = u_max
+        elif u_min < cur_max:
+            cur_block.append(unit)
+            if u_max > cur_max:
+                cur_max = u_max
+        else:
+            blocks.append(cur_block)
+            cur_block = [unit]
+            cur_max = u_max
+    if cur_block:
+        blocks.append(cur_block)
+
     chunks: List[List[Tuple[T, ...]]] = []
     current: List[Tuple[T, ...]] = []
     current_count = 0
-    for unit in units:
-        u_len = len(unit)
-        if current and current_count + u_len > batch_size:
+    for block in blocks:
+        b_len = sum(len(u) for u in block)
+        if current and current_count + b_len > batch_size:
             chunks.append(current)
-            current = [unit]
-            current_count = u_len
+            current = list(block)
+            current_count = b_len
         else:
-            current.append(unit)
-            current_count += u_len
+            current.extend(block)
+            current_count += b_len
     if current:
         chunks.append(current)
     return chunks
