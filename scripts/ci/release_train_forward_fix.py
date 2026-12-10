@@ -426,50 +426,44 @@ def group_atomic_candidate_units(
     *,
     repo_dir: str,
 ) -> List[Tuple[T, ...]]:
-    """Group candidates into indivisible atomic units so [C_old..C_fix] is never split."""
+    """Group candidates into indivisible atomic units via supersedes_commits connected components."""
     n = len(candidates)
     if n == 0:
         return []
     index_by_sha = {str(getattr(c, "sha", "") or "").strip().lower(): idx for idx, c in enumerate(candidates)}
-    spans: List[Tuple[int, int]] = []
+    parent = list(range(n))
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    has_edge = False
     for fix_idx, cand in enumerate(candidates):
         if getattr(cand, "is_open_pr", False):
             continue
         fix_sha = str(getattr(cand, "sha", "") or "").strip().lower()
         if not _HEX40_RE.fullmatch(fix_sha):
             continue
-        declared = extract_declared_supersedes_shas(getattr(cand, "comments", ()), self_sha=fix_sha)
-        for old_sha in declared:
+        for old_sha in extract_declared_supersedes_shas(getattr(cand, "comments", ()), self_sha=fix_sha):
             old_idx = index_by_sha.get(old_sha)
             if old_idx is None or old_idx >= fix_idx or getattr(candidates[old_idx], "is_open_pr", False):
                 continue
             anc_ok, _ = is_strict_ancestor(repo_dir, old_sha, fix_sha)
             if anc_ok:
-                spans.append((old_idx, fix_idx))
+                ra, rb = _find(old_idx), _find(fix_idx)
+                if ra != rb:
+                    parent[max(ra, rb)] = min(ra, rb)
+                has_edge = True
 
-    if not spans:
+    if not has_edge:
         return [(c,) for c in candidates]
 
-    spans.sort()
-    merged: List[Tuple[int, int]] = []
-    for start, end in spans:
-        if merged and start <= merged[-1][1]:
-            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
-        else:
-            merged.append((start, end))
-
-    units: List[Tuple[T, ...]] = []
-    cursor = 0
-    for start, end in merged:
-        while cursor < start:
-            units.append((candidates[cursor],))
-            cursor += 1
-        units.append(tuple(candidates[start : end + 1]))
-        cursor = end + 1
-    while cursor < n:
-        units.append((candidates[cursor],))
-        cursor += 1
-    return units
+    groups: Dict[int, List[int]] = {}
+    for idx in range(n):
+        groups.setdefault(_find(idx), []).append(idx)
+    return [tuple(candidates[i] for i in groups[root]) for root in sorted(groups)]
 
 
 def chunk_atomic_units(

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import uuid
 from datetime import datetime
@@ -105,17 +106,18 @@ def promote_approved_candidates(
 
         api_fn = getattr(gh, "_run_with_transient_retry", None)
         if callable(api_fn):
-            try:
-                raw_runs = api_fn([
-                    "gh", "api",
-                    f"repos/{repo}/actions/runs?event=push&status=success&per_page=30",
-                ])
-                payload = json.loads(raw_runs or "{}")
-                for run in payload.get("workflow_runs") or ():
-                    if isinstance(run, dict):
-                        _add_candidate(str(run.get("head_sha") or ""), str(run.get("head_branch") or ""))
-            except Exception:
-                pass
+            for run_status in ("success", "in_progress", "queued"):
+                try:
+                    raw_runs = api_fn([
+                        "gh", "api",
+                        f"repos/{repo}/actions/runs?event=push&status={run_status}&per_page=30",
+                    ])
+                    payload = json.loads(raw_runs or "{}")
+                    for run in payload.get("workflow_runs") or ():
+                        if isinstance(run, dict):
+                            _add_candidate(str(run.get("head_sha") or ""), str(run.get("head_branch") or ""))
+                except Exception:
+                    pass
 
         try:
             raw = gh._git_remote(
@@ -244,6 +246,7 @@ def promote_approved_candidates(
             partial_batch=partial_batch,
             sync_staging_ref=sync_staging_ref,
             reusable_staging_shas=reusable_shas,
+            isolate_owner_replay_conflicts=os.environ.get("AIMBA_ISOLATE_REPLAY_CONFLICTS", "1").strip() == "1",
         )
     finally:
         if staging_push_attempted and attempted_shas:

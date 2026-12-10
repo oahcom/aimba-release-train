@@ -5,6 +5,7 @@ import hashlib
 import ipaddress
 import json
 import os
+import re
 import sqlite3
 import stat
 import sys
@@ -21,10 +22,14 @@ if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
 import release_approval as ra
+from release_train_owner_state import (
+    ensure_owner_scope_index_schema,
+    record_owner_scope_index_row,
+)
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 DEFAULT_GEMINI_BRIDGE_URLS = "http://127.0.0.1:3391,http://127.0.0.1:3392"
-DEFAULT_GEMINI_TIMEOUT_MS = 600_000
+DEFAULT_GEMINI_TIMEOUT_MS = 840_000
 RECEIPTS_SUBDIR = "aimba-gemini-receipts"
 RECEIPTS_DB_NAME = "receipts.sqlite3"
 ARCHIVES_DIR_NAME = "archives"
@@ -110,16 +115,48 @@ def probe_gemini_bridge_health(url: str, *, timeout: float = 2.5) -> Optional[Di
     return {"url": url, "liveClients": live, "idleClients": idle, "inFlight": int(data.get("inFlight") or 0)}
 
 
+_GEMINI_TRANSIENT_REPLY_RES = (
+    re.compile(r"too\s+many\s+tasks\s+running", re.IGNORECASE),
+    re.compile(r"please\s+wait\s+for\s+some\s+to\s+complete", re.IGNORECASE),
+    re.compile(r"reached\s+your\s+(?:task|usage|message)\s+limit", re.IGNORECASE),
+    re.compile(r"something\s+went\s+wrong.*try\s+again", re.IGNORECASE | re.DOTALL),
+)
+_GEMINI_SIDEBAR_SCRAPE_TAIL_RE = re.compile(r"(?:^|\n)Gemini\s*(?:说|said)\s*$", re.IGNORECASE)
+
+
+def _rank_healthy_gemini_bridges(
+    urls: Sequence[str],
+    *,
+    probe_fn: Callable[[str], Optional[Dict[str, Any]]] = probe_gemini_bridge_health,
+) -> List[str]:
+    healthy = [info for u in urls if (info := probe_fn(u)) is not None]
+    if not healthy:
+        raise RuntimeError("No healthy Gemini bridge node available")
+    healthy.sort(key=lambda x: (x["idleClients"] > 0, x["idleClients"], -x["inFlight"]), reverse=True)
+    return [str(item["url"]) for item in healthy]
+
+
 def select_healthy_gemini_bridge(
     urls: Sequence[str],
     *,
     probe_fn: Callable[[str], Optional[Dict[str, Any]]] = probe_gemini_bridge_health,
 ) -> str:
-    healthy = [info for u in urls if (info := probe_fn(u)) is not None]
-    if not healthy:
-        raise RuntimeError("No healthy Gemini bridge node available")
-    healthy.sort(key=lambda x: (x["idleClients"] > 0, x["idleClients"], -x["inFlight"]), reverse=True)
-    return str(healthy[0]["url"])
+    return _rank_healthy_gemini_bridges(urls, probe_fn=probe_fn)[0]
+
+
+def detect_transient_gemini_bridge_reply(reply: str, *, prompt: str = "") -> Optional[str]:
+    """Detect transient Gemini UI limit/error banners or sidebar scrapes before persisting receipts."""
+    text = (reply or "").strip()
+    if not text:
+        return "empty Gemini bridge reply"
+    for pat in _GEMINI_TRANSIENT_REPLY_RES:
+        if pat.search(text):
+            return f"Gemini bridge rate/task limit reply ({pat.pattern})"
+    expects_approval_block = "AIMBA_RELEASE_APPROVAL:" in (prompt or "")
+    if expects_approval_block and "AIMBA_RELEASE_APPROVAL:" not in text:
+        if _GEMINI_SIDEBAR_SCRAPE_TAIL_RE.search(text):
+            return "Gemini bridge returned incomplete sidebar/UI scrape without AIMBA_RELEASE_APPROVAL block"
+    return None
 
 
 def post_gemini_bridge_send(
@@ -210,6 +247,7 @@ def _init_receipts_db(db_file: Path) -> sqlite3.Connection:
         "BEFORE DELETE ON gemini_owner_receipts "
         "BEGIN SELECT RAISE(ABORT, 'gemini receipt cannot be deleted'); END"
     )
+    ensure_owner_scope_index_schema(con)
     con.commit()
     try:
         os.chmod(db_file, 0o600)
@@ -226,20 +264,45 @@ def dispatch_gemini_bridge_with_receipt(
     probe_fn: Callable[[str], Optional[Dict[str, Any]]] = probe_gemini_bridge_health,
     send_fn: Callable[..., Dict[str, Any]] = post_gemini_bridge_send,
 ) -> Tuple[str, str, str]:
-    """Dispatch single-turn Gemini Neon prompt via HA bridge and persist create-once receipt."""
+    """Dispatch single-turn Gemini Neon prompt via HA bridge with multi-node failover & receipt."""
     urls = parse_gemini_bridge_urls(env)
-    chosen = select_healthy_gemini_bridge(urls, probe_fn=probe_fn)
+    ranked_urls = _rank_healthy_gemini_bridges(urls, probe_fn=probe_fn)
     timeout_ms = resolve_gemini_timeout_ms(env)
     model = (env.get("AIMBA_GEMINI_MODEL") or "Neon").strip() or "Neon"
     mode = (env.get("AIMBA_GEMINI_MODE") or "task").strip() or "task"
-    payload = send_fn(chosen, prompt=prompt, model=model, mode=mode, timeout_ms=timeout_ms)
-    reply = str(payload["reply"])
+    chosen = ""
+    payload: Optional[Dict[str, Any]] = None
+    reply = ""
+    errors: List[str] = []
+    for candidate_url in ranked_urls:
+        try:
+            cand_payload = send_fn(
+                candidate_url, prompt=prompt, model=model, mode=mode, timeout_ms=timeout_ms
+            )
+            cand_reply = str(cand_payload["reply"])
+            bad_reason = detect_transient_gemini_bridge_reply(cand_reply, prompt=prompt)
+            if bad_reason is not None:
+                errors.append(f"{candidate_url}: {bad_reason}")
+                continue
+            chosen = candidate_url
+            payload = cand_payload
+            reply = cand_reply
+            break
+        except Exception as exc:
+            errors.append(f"{candidate_url}: {type(exc).__name__}: {exc}")
+            continue
+    if payload is None:
+        raise RuntimeError(
+            "Gemini bridge transient failure across all healthy nodes (503 retryable): "
+            + "; ".join(errors)
+        )
     session_id = str(uuid.uuid4())
     r_db = receipts_db_path_for(session_db)
     archives_dir = r_db.parent / ARCHIVES_DIR_NAME
     archive_path, reply_sha, archive_size = _write_immutable_archive(archives_dir, session_id, reply)
     prompt_sha = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
     con = _init_receipts_db(r_db)
+    created_at = _now_iso()
     try:
         con.execute(
             """INSERT INTO gemini_owner_receipts
@@ -249,8 +312,16 @@ def dispatch_gemini_bridge_with_receipt(
             (
                 session_id, prompt, prompt_sha, reply_sha, archive_path, reply_sha, archive_size,
                 str(payload.get("model") or model), str(payload.get("mode") or mode),
-                chosen, str(payload.get("chatId") or "").strip(), _now_iso(),
+                chosen, str(payload.get("chatId") or "").strip(), created_at,
             ),
+        )
+        record_owner_scope_index_row(
+            con,
+            session_id=session_id,
+            prompt=prompt,
+            reply=reply,
+            env=env,
+            created_at=created_at,
         )
         con.commit()
     finally:
