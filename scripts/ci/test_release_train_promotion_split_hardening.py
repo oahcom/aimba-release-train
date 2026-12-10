@@ -506,6 +506,35 @@ class ReleaseTrainPromotionSplitHardeningTests(unittest.TestCase):
         self.assertTrue({"keep1.txt", "keep3.txt"}.issubset(files))
         self.assertNotIn("bad2.txt", files)
 
+    def test_p0_filter_retains_empty_patch_id_results_and_skips_only_known_ids(self) -> None:
+        from unittest import mock
+        import scripts.ci.release_train_promotion_split as ps
+
+        self.git.run("checkout", "-B", "pr-821", self.base)
+        c1 = self.git.commit("p821-a.txt", "a\n", "feat: p821 a")
+        c2 = self.git.commit("p821-b.txt", "b\n", "feat: p821 b")
+        self.git.run("checkout", "main")
+        cand = PromotionCandidate(sha=c2, pr_number=821, head_sha=c2, is_open_pr=True)
+
+        def run_filter(raw_pids: Sequence[Any], promoted: Sequence[str] = (), count: int = 1) -> Any:
+            candidates = [cand] * count
+            with mock.patch.object(ps, "_resolve_candidate_commit_shas", return_value=([c1] * len(raw_pids), None)), \\
+                 mock.patch.object(ps, "_patch_id", side_effect=list(raw_pids) * count):
+                return ps.filter_idempotent_candidates(candidates, str(self.work), promoted, base_sha=self.base)
+
+        for raw_pids in ([None], ["1" * 40, None], []):
+            remaining, skipped, invalid = run_filter(raw_pids, {"1" * 40})
+            self.assertEqual(remaining, [cand])
+            self.assertEqual(skipped, [])
+            self.assertEqual(invalid, [])
+
+        remaining, skipped, _ = run_filter(["1" * 40, "4" * 40], {"1" * 40, "4" * 40})
+        self.assertEqual((remaining, skipped), ([], [cand]))
+        remaining, skipped, _ = run_filter(["2" * 40], {"1" * 40})
+        self.assertEqual((remaining, skipped), ([cand], []))
+        remaining, skipped, _ = run_filter(["3" * 40, "5" * 40], count=2)
+        self.assertEqual((remaining, skipped), ([cand], [cand]))
+
     def test_p0_filter_idempotent_candidates_fail_closed_when_patch_id_is_none(self) -> None:
         from unittest import mock
         import scripts.ci.release_train_promotion_split as ps
