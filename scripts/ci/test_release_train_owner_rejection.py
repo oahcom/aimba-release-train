@@ -1031,5 +1031,22 @@ class OwnerRejectionIsolationTests(unittest.TestCase):
         self.assertEqual(list(res.accepted_prs), [201])
         self.assertEqual(sorted(f.pr_number for f in res.ejected), [202, 203])
 
+
+    def test_stdlib_only_venv_can_import_rejection_approval_and_dispatcher(self) -> None:
+        """Dispatcher venvs without PyYAML must import parse_rejection_scope and chatgpt_eval_dispatch cleanly."""
+        import subprocess
+        script = (
+            "import sys; sys.modules['yaml'] = None; "
+            "sys.path.insert(0, 'scripts/ci'); "
+            "import release_train_owner_rejection as r; "
+            "import release_approval as ra; "
+            "import release_train_gemini_receipts as gr; "
+            "import chatgpt_eval_dispatch as ced; "
+            "assert callable(r.parse_rejection_scope) and callable(ced.main)"
+        )
+        proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, f"Import failed without yaml: {proc.stderr}")
+
+
 if __name__ == "__main__":
     unittest.main()
