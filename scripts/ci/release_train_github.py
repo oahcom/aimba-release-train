@@ -23,6 +23,7 @@ from gh_transient_retry import (
     enrich_pr_via_rest,
     enrich_pr_with_rest_fallback,
     is_not_found_error,
+    is_transient_error,
     run_git_clone_with_retry,
     run_with_transient_retry,
 )
@@ -559,7 +560,9 @@ def wait_for_required_checks(
         try:
             runs = fetch_runs(sha)
             consecutive_timeouts = 0
-        except (TimeoutError, subprocess.TimeoutExpired) as exc:
+        except (TimeoutError, subprocess.TimeoutExpired, RuntimeError) as exc:
+            if isinstance(exc, RuntimeError) and not is_transient_error(exc):
+                raise
             consecutive_timeouts += 1
             if consecutive_timeouts > max_transient_timeouts:
                 raise RuntimeError(
