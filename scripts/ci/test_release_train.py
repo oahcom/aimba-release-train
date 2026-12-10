@@ -1178,6 +1178,7 @@ class ReleaseTrainTests(unittest.TestCase):
                      mock.patch.object(rt_mod, "daily_release_branches", return_value=(today_branch_test, "release/2026-12-05")), \
                      mock.patch.object(rt_mod, "daily_release_tag", return_value="v2026.12.04"), \
                      mock.patch.object(GitHubCLI, "branch_exists", return_value=False), \
+                 mock.patch.object(GitHubCLI, "list_release_branches", return_value=[]), \
                      mock.patch.object(GitHubCLI, "list_release_branches", return_value=[]), \
                      mock.patch.object(GitHubCLI, "set_branch_lock", return_value=None), \
                      mock.patch.object(GitHubCLI, "reconcile_main_protection", return_value=None), \
@@ -1469,6 +1470,7 @@ class ReleaseTrainTests(unittest.TestCase):
             with mock.patch.object(GitHubCLI, "_git_remote", fake_git_remote), \
                  mock.patch.object(GitHubCLI, "list_ready_prs", return_value=[cand_pr]), \
                  mock.patch.object(GitHubCLI, "branch_exists", return_value=False), \
+                 mock.patch.object(GitHubCLI, "list_release_branches", return_value=[]), \
                  mock.patch.object(GitHubCLI, "set_branch_lock", return_value=None), \
                  mock.patch.object(GitHubCLI, "reconcile_main_protection", return_value=None), \
                  mock.patch.object(GitHubCLI, "ensure_branch", return_value=None), \
@@ -1593,6 +1595,7 @@ class ReleaseTrainTests(unittest.TestCase):
                 mock.patch.object(GitHubCLI, "_git_remote", fake_git_remote),
                 mock.patch.object(GitHubCLI, "list_ready_prs", return_value=[cand_pr]),
                 mock.patch.object(GitHubCLI, "branch_exists", return_value=False),
+                mock.patch.object(GitHubCLI, "list_release_branches", return_value=[]),
                 mock.patch.object(GitHubCLI, "set_branch_lock", return_value=None),
                 mock.patch.object(GitHubCLI, "reconcile_main_protection", return_value=None),
                 mock.patch.object(GitHubCLI, "ensure_branch", return_value=None),
@@ -2289,6 +2292,8 @@ class ReleaseTrainTests(unittest.TestCase):
                 mock.patch.object(rt, "load_required_checks", return_value=("required-check",)),
                 mock.patch.object(rt.GitHubCLI, "_run", new=local_remote_run),
                 mock.patch.object(rt.GitHubCLI, "branch_exists", return_value=True),
+                mock.patch.object(rt.GitHubCLI, "list_release_branches", return_value=[]),
+                mock.patch.object(rt.GitHubCLI, "compare_branches", return_value={"ahead_by": 1}),
                 mock.patch.object(rt.GitHubCLI, "tag_exists", return_value=False),
                 mock.patch.object(rt.GitHubCLI, "list_ready_prs", return_value=[]),
                 mock.patch.object(rt.GitHubCLI, "set_branch_lock", return_value=None),
@@ -2315,6 +2320,8 @@ class ReleaseTrainTests(unittest.TestCase):
                 mock.patch.object(rt, "load_required_checks", return_value=("required-check",)),
                 mock.patch.object(rt.GitHubCLI, "_run", new=local_remote_run),
                 mock.patch.object(rt.GitHubCLI, "branch_exists", return_value=True),
+                mock.patch.object(rt.GitHubCLI, "list_release_branches", return_value=[]),
+                mock.patch.object(rt.GitHubCLI, "compare_branches", return_value={"ahead_by": 1}),
                 mock.patch.object(rt.GitHubCLI, "tag_exists", return_value=False),
                 mock.patch.object(rt.GitHubCLI, "list_ready_prs", return_value=[]),
                 mock.patch.object(rt.GitHubCLI, "set_branch_lock", return_value=None),
@@ -2352,6 +2359,8 @@ class ReleaseTrainTests(unittest.TestCase):
                 mock.patch.object(rt, "make_sqlite_session_verifier", return_value=mock.Mock()),
                 mock.patch.object(rt, "load_required_checks", return_value=("required-check",)),
                 mock.patch.object(rt.GitHubCLI, "branch_exists", return_value=True),
+                mock.patch.object(rt.GitHubCLI, "list_release_branches", return_value=[]),
+                mock.patch.object(rt.GitHubCLI, "compare_branches", return_value={"ahead_by": 0}),
                 mock.patch.object(rt.GitHubCLI, "tag_exists", return_value=False),
                 mock.patch.object(rt.GitHubCLI, "list_ready_prs", side_effect=RuntimeError("phase1 listing timeout")),
                 mock.patch.object(rt.GitHubCLI, "reconcile_integration_release_protection", side_effect=record_protection),
@@ -2376,6 +2385,8 @@ class ReleaseTrainTests(unittest.TestCase):
                 mock.patch.object(rt, "make_sqlite_session_verifier", return_value=mock.Mock()),
                 mock.patch.object(rt, "load_required_checks", return_value=("required-check",)),
                 mock.patch.object(rt.GitHubCLI, "branch_exists", return_value=True),
+                mock.patch.object(rt.GitHubCLI, "list_release_branches", return_value=[]),
+                mock.patch.object(rt.GitHubCLI, "compare_branches", return_value={"ahead_by": 0}),
                 mock.patch.object(rt.GitHubCLI, "tag_exists", return_value=False),
                 mock.patch.object(rt.GitHubCLI, "list_ready_prs", return_value=[]),
                 mock.patch.object(rt.GitHubCLI, "reconcile_integration_release_protection", side_effect=record_protection),
@@ -2398,6 +2409,8 @@ class ReleaseTrainTests(unittest.TestCase):
                 mock.patch.object(rt, "make_sqlite_session_verifier", return_value=mock.Mock()),
                 mock.patch.object(rt, "load_required_checks", return_value=("required-check",)),
                 mock.patch.object(rt.GitHubCLI, "branch_exists", return_value=True),
+                mock.patch.object(rt.GitHubCLI, "list_release_branches", return_value=[]),
+                mock.patch.object(rt.GitHubCLI, "compare_branches", return_value={"ahead_by": 0}),
                 mock.patch.object(rt.GitHubCLI, "tag_exists", return_value=True),
                 mock.patch.object(rt.GitHubCLI, "list_ready_prs", side_effect=RuntimeError("boom")),
                 mock.patch.object(rt.GitHubCLI, "reconcile_integration_release_protection", side_effect=record_protection),

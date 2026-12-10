@@ -492,6 +492,8 @@ class ReleaseTrainLockLifecycleTests(unittest.TestCase):
                 mock.patch.object(rt.ra, "load_release_owners_from_git", return_value={}),
                 mock.patch.object(rt.GitHubCLI, "_run", new=local_remote_run),
                 mock.patch.object(rt.GitHubCLI, "branch_exists", return_value=True),
+                mock.patch.object(rt.GitHubCLI, "list_release_branches", return_value=[]),
+                mock.patch.object(rt.GitHubCLI, "compare_branches", return_value={"ahead_by": 0}),
                 mock.patch.object(rt.GitHubCLI, "tag_exists", return_value=True),
                 mock.patch.object(rt.GitHubCLI, "list_ready_prs", return_value=[]),
                 mock.patch.object(rt.GitHubCLI, "set_branch_lock", return_value=None),
