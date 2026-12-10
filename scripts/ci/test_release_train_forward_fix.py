@@ -1,0 +1,460 @@
+"""Unit and integration tests for Fail-Closed Forward-Fix Superseding Bundles."""
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any, Dict, List, Sequence, Tuple
+from unittest import mock
+
+from scripts.ci import release_train as rt
+from scripts.ci.release_train_evidence import (
+    make_sqlite_session_verifier,
+    parse_strict_final_verdict,
+    verify_review_evidence,
+)
+from scripts.ci.release_train_forward_fix import (
+    chunk_atomic_units,
+    enforce_atomic_max_commits_prefix,
+    expand_rejected_prs_for_atomic_bundles,
+    group_atomic_candidate_units,
+    parse_supersedes_commits,
+)
+from scripts.ci.release_train_integration import (
+    audit_integrated_commits,
+    eject_replay_failures,
+    fetch_release_branch,
+    initialize_staging_branch,
+)
+from scripts.ci.release_train_promotion_split import (
+    PromotionCandidate,
+    isolate_and_build_promotion_head,
+    verify_candidate_evidence,
+)
+from scripts.ci.release_train_selection import audit_and_replay_integration_branch
+
+
+def _git(cwd: Path, *args: str) -> str:
+    proc = subprocess.run(["git", *args], cwd=cwd, text=True, capture_output=True)
+    if proc.returncode != 0:
+        raise AssertionError(f"git {' '.join(args)} failed: {proc.stderr}")
+    return proc.stdout.strip()
+
+
+def _commit(cwd: Path, filename: str, content: str, message: str) -> str:
+    (cwd / filename).write_text(content, encoding="utf-8")
+    _git(cwd, "add", filename)
+    _git(cwd, "commit", "-m", message)
+    return _git(cwd, "rev-parse", "HEAD")
+
+
+def _marker_comment(payload: Dict[str, Any]) -> str:
+    return f"<!-- AIMBA_REVIEW_EVIDENCE: {json.dumps(payload, ensure_ascii=False)} -->"
+
+
+def _create_so_mcp_db(
+    db_path: Path,
+    *,
+    worker: str,
+    rev1: str,
+    rev2: str,
+    r1_prompt: str,
+    r2_prompt: str,
+    r1_reply: str,
+    r2_reply: str,
+) -> Tuple[str, str]:
+    archive_dir = db_path.parent / "archives"
+    archive_dir.mkdir(parents=True, exist_ok=True)
+    r1_file = archive_dir / f"{rev1}.txt"
+    r2_file = archive_dir / f"{rev2}.txt"
+    r1_file.write_text(r1_reply, encoding="utf-8")
+    r2_file.write_text(r2_reply, encoding="utf-8")
+    r1_sha = hashlib.sha256(r1_reply.encode("utf-8")).hexdigest()
+    r2_sha = hashlib.sha256(r2_reply.encode("utf-8")).hexdigest()
+
+    con = sqlite3.connect(str(db_path))
+    try:
+        con.execute(
+            "CREATE TABLE chatgpt_jobs ("
+            "conversation_id TEXT, operation TEXT, status TEXT, arguments_json TEXT, result_json TEXT)"
+        )
+        con.execute(
+            "INSERT INTO chatgpt_jobs VALUES (?, 'session.send', 'succeeded', '{}', '{}')",
+            (worker,),
+        )
+        for sid, prompt, r_sha, a_path in (
+            (rev1, r1_prompt, r1_sha, str(r1_file)),
+            (rev2, r2_prompt, r2_sha, str(r2_file)),
+        ):
+            con.execute(
+                "INSERT INTO chatgpt_jobs VALUES (?, 'session.create', 'succeeded', '{}', '{}')",
+                (sid,),
+            )
+            con.execute(
+                "INSERT INTO chatgpt_jobs VALUES (?, 'session.send', 'succeeded', ?, ?)",
+                (
+                    sid,
+                    json.dumps({"prompt": prompt}),
+                    json.dumps({"reply_state": "captured", "receipt_durable": True, "reply_sha256": r_sha, "archive_path": a_path}),
+                ),
+            )
+        con.commit()
+    finally:
+        con.close()
+    return r1_sha, r2_sha
+
+
+class ForwardFixSchemaAndVerdictTest(unittest.TestCase):
+    def test_parse_supersedes_commits_valid_and_fail_closed_cases(self) -> None:
+        sha1 = "A" * 40
+        sha2 = "b" * 40
+        self.assertEqual(parse_supersedes_commits(None), (None, None))
+        self.assertEqual(parse_supersedes_commits([sha1, sha2]), (("a" * 40, "b" * 40), None))
+
+        for bad in ([], "a" * 40, {}, ["deadbeef"], ["z" * 40], [sha1, sha1.lower()], [123]):
+            parsed, err = parse_supersedes_commits(bad)
+            self.assertIsNone(parsed)
+            self.assertIsNotNone(err, f"Expected error for {bad!r}")
+
+        parsed_self, err_self = parse_supersedes_commits([sha1], self_sha=sha1.lower())
+        self.assertIsNone(parsed_self)
+        self.assertIn("self commit", err_self or "")
+
+    def test_parse_strict_final_verdict_preserves_fail_closed_on_parenthetical_suffix(self) -> None:
+        ok, _ = parse_strict_final_verdict("All 6 dimensions verified.\nVERDICT: APPROVE (0 P0 / 0 P1)\n")
+        self.assertFalse(ok)
+        ok_clean, _ = parse_strict_final_verdict("All 6 dimensions verified.\nVERDICT: APPROVE\n")
+        self.assertTrue(ok_clean)
+
+
+class ForwardFixSqliteProvenanceTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory(prefix="amba-ff-sql-")
+        self.db_path = Path(self.temp.name) / "work-items.sqlite3"
+        self.c_old = "1" * 40
+        self.c_fix = "2" * 40
+        self.worker = "11111111-1111-4111-8111-111111111111"
+        self.rev1 = "22222222-2222-4222-8222-222222222222"
+        self.rev2 = "33333333-3333-4333-8333-333333333333"
+        self.repo = "oahcom/AiMemoryBrainArchitecture"
+
+    def tearDown(self) -> None:
+        self.temp.cleanup()
+
+    def _evidence_comment(self, r1_sha: str, r2_sha: str) -> str:
+        return _marker_comment({
+            "head_sha": self.c_fix,
+            "worker_session": self.worker,
+            "reviewer_1": self.rev1,
+            "reviewer_2": self.rev2,
+            "verdict": "APPROVE_2X",
+            "reviewer_1_reply_sha256": r1_sha,
+            "reviewer_2_reply_sha256": r2_sha,
+            "supersedes_commits": [self.c_old],
+        })
+
+    def test_joint_2x_approve_binding_both_shas_passes(self) -> None:
+        prompt = f"Review {self.repo} PR #3139 forward-fix {self.c_fix} superseding {self.c_old}."
+        r1_sha, r2_sha = _create_so_mcp_db(
+            self.db_path,
+            worker=self.worker,
+            rev1=self.rev1,
+            rev2=self.rev2,
+            r1_prompt=prompt,
+            r2_prompt=prompt + " (independent)",
+            r1_reply="Reviewer 1 joint net-change audit.\nFinal Verdict: APPROVE\n",
+            r2_reply="Reviewer 2 joint net-change audit.\nFinal Verdict: APPROVE\n",
+        )
+        verifier = make_sqlite_session_verifier(self.db_path, repo=self.repo)
+        ok, reason = verify_review_evidence(
+            [self._evidence_comment(r1_sha, r2_sha)],
+            self.c_fix,
+            session_verifier=verifier,
+            pr_number=3139,
+            repo=self.repo,
+        )
+        self.assertTrue(ok, reason)
+
+    def test_missing_c_old_sha_in_one_reviewer_prompt_fails_closed(self) -> None:
+        p1 = f"Review {self.repo} PR #3139 forward-fix {self.c_fix} superseding {self.c_old}."
+        p2 = f"Review {self.repo} PR #3139 commit {self.c_fix} only."  # missing c_old!
+        r1_sha, r2_sha = _create_so_mcp_db(
+            self.db_path,
+            worker=self.worker,
+            rev1=self.rev1,
+            rev2=self.rev2,
+            r1_prompt=p1,
+            r2_prompt=p2,
+            r1_reply="Reviewer 1 ok.\nFinal Verdict: APPROVE\n",
+            r2_reply="Reviewer 2 ok.\nFinal Verdict: APPROVE\n",
+        )
+        verifier = make_sqlite_session_verifier(self.db_path, repo=self.repo)
+        ok, reason = verify_review_evidence(
+            [self._evidence_comment(r1_sha, r2_sha)],
+            self.c_fix,
+            session_verifier=verifier,
+            pr_number=3139,
+            repo=self.repo,
+        )
+        self.assertFalse(ok)
+        self.assertIn("not bound to superseded commit", reason)
+
+    def test_non_approve_verdict_on_forward_fix_fails_closed(self) -> None:
+        prompt = f"Review {self.repo} PR #3139 forward-fix {self.c_fix} superseding {self.c_old}."
+        r1_sha, r2_sha = _create_so_mcp_db(
+            self.db_path,
+            worker=self.worker,
+            rev1=self.rev1,
+            rev2=self.rev2,
+            r1_prompt=prompt,
+            r2_prompt=prompt + " (r2)",
+            r1_reply="Reviewer 1 ok.\nFinal Verdict: APPROVE\n",
+            r2_reply="Reviewer 2 found P1.\nFinal Verdict: REJECT\n",
+        )
+        verifier = make_sqlite_session_verifier(self.db_path, repo=self.repo)
+        ok, reason = verify_review_evidence(
+            [self._evidence_comment(r1_sha, r2_sha)],
+            self.c_fix,
+            session_verifier=verifier,
+            pr_number=3139,
+            repo=self.repo,
+        )
+        self.assertFalse(ok)
+        self.assertIn("strict verdict check failed", reason)
+
+
+class ForwardFixTopologyAndAtomicityTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory(prefix="amba-ff-git-")
+        self.root = Path(self.temp.name)
+        self.bare = self.root / "origin.git"
+        self.work = self.root / "work"
+        subprocess.run(["git", "init", "--bare", str(self.bare)], check=True, capture_output=True)
+        subprocess.run(["git", "init", "-b", "main", str(self.work)], check=True, capture_output=True)
+        _git(self.work, "config", "user.name", "AMBA Test")
+        _git(self.work, "config", "user.email", "amba-test@example.invalid")
+        self.main_sha = _commit(self.work, "base.txt", "base\n", "base commit")
+        _git(self.work, "remote", "add", "origin", str(self.bare))
+        _git(self.work, "push", "origin", "main")
+
+        self.today = "release/2026-12-10"
+        _git(self.work, "checkout", "-b", self.today)
+        self.c0 = _commit(self.work, "c0.txt", "c0\n", "feat: clean (#3060)")
+        self.c_old = _commit(self.work, "bug.txt", "buggy\n", "feat: buggy (#3066)")
+        self.c_fix = _commit(self.work, "bug.txt", "fixed\n", "fix: forward-fix (#3139)")
+        _git(self.work, "push", "origin", self.today)
+
+        # Diverged side branch commit (not an ancestor of c_fix, and not on release branch)
+        _git(self.work, "checkout", "-b", "side-branch", self.main_sha)
+        self.c_side = _commit(self.work, "side.txt", "side\n", "feat: side (#3999)")
+        _git(self.work, "checkout", "main")
+
+        self.worker = "11111111-1111-4111-8111-111111111111"
+        self.rev1 = "22222222-2222-4222-8222-222222222222"
+        self.rev2 = "33333333-3333-4333-8333-333333333333"
+
+    def tearDown(self) -> None:
+        self.temp.cleanup()
+
+    def _pr_meta(self, number: int, sha: str, comments: Sequence[str], base: str = "") -> Dict[str, Any]:
+        return {
+            "number": number,
+            "title": f"PR #{number}",
+            "state": "MERGED",
+            "mergedAt": "2026-12-10T01:00:00Z",
+            "baseRefName": base or self.today,
+            "headRefOid": sha,
+            "mergeCommit": {"oid": sha},
+            "createdAt": "2026-12-10T01:00:00Z",
+            "labels": [],
+            "comments": [{"body": c} for c in comments],
+            "statusCheckRollup": [],
+        }
+
+    def _good_marker(self, head_sha: str, supersedes: Sequence[str] | None = None) -> str:
+        payload: Dict[str, Any] = {
+            "head_sha": head_sha,
+            "worker_session": self.worker,
+            "reviewer_1": self.rev1,
+            "reviewer_2": self.rev2,
+            "verdict": "APPROVE_2X",
+        }
+        if supersedes is not None:
+            payload["supersedes_commits"] = list(supersedes)
+        return _marker_comment(payload)
+
+    def test_audit_integrated_commits_promotes_superseded_c_old_in_order(self) -> None:
+        metas = {
+            3060: self._pr_meta(3060, self.c0, [self._good_marker(self.c0)]),
+            3066: self._pr_meta(3066, self.c_old, []),  # missing own evidence
+            3139: self._pr_meta(3139, self.c_fix, [self._good_marker(self.c_fix, [self.c_old])]),
+        }
+        commits = [
+            {"sha": self.c0, "subject": "feat: clean (#3060)"},
+            {"sha": self.c_old, "subject": "feat: buggy (#3066)"},
+            {"sha": self.c_fix, "subject": "fix: forward-fix (#3139)"},
+        ]
+
+        def verify_ev(meta: Dict[str, Any]) -> Tuple[bool, str]:
+            bodies = [c["body"] for c in meta.get("comments") or []]
+            return verify_review_evidence(bodies, meta["headRefOid"])
+
+        verified, unverified = audit_integrated_commits(
+            commits,
+            lambda n: metas[n],
+            verify_ev,
+            repo_dir=str(self.work),
+            integration_branch=self.today,
+        )
+        self.assertEqual(unverified, [])
+        self.assertEqual([r["pr_number"] for r in verified], [3060, 3066, 3139])
+        self.assertEqual(verified[1]["verified_via"], "superseded_by_forward_fix")
+        self.assertEqual(verified[1]["superseded_by_commit"], self.c_fix)
+        self.assertEqual(verified[1]["superseded_by_pr"], 3139)
+
+    def test_audit_rejects_non_ancestor_and_cross_branch_and_spoofed_marker(self) -> None:
+        # 1) Non-ancestor: c_side is not an ancestor of c_fix
+        metas = {
+            3999: self._pr_meta(3999, self.c_side, []),
+            3139: self._pr_meta(3139, self.c_fix, [self._good_marker(self.c_fix, [self.c_side])]),
+        }
+        commits = [
+            {"sha": self.c_side, "subject": "feat: side (#3999)"},
+            {"sha": self.c_fix, "subject": "fix: forward-fix (#3139)"},
+        ]
+        verified, unverified = audit_integrated_commits(
+            commits,
+            lambda n: metas[n],
+            lambda m: verify_review_evidence([c["body"] for c in m.get("comments") or []], m["headRefOid"]),
+            repo_dir=str(self.work),
+            integration_branch=self.today,
+        )
+        self.assertEqual([r["pr_number"] for r in verified], [3139])
+        self.assertEqual([r["pr_number"] for r in unverified], [3999])
+
+        # 2) Missing c_fix in current batch (truncated / not in main..release) -> Fail-Closed
+        metas_trunc = {3066: self._pr_meta(3066, self.c_old, [])}
+        v2, u2 = audit_integrated_commits(
+            [{"sha": self.c_old, "subject": "feat: buggy (#3066)"}],
+            lambda n: metas_trunc[n],
+            lambda m: verify_review_evidence([c["body"] for c in m.get("comments") or []], m["headRefOid"]),
+            repo_dir=str(self.work),
+            integration_branch=self.today,
+        )
+        self.assertEqual(v2, [])
+        self.assertEqual([r["pr_number"] for r in u2], [3066])
+
+        # 3) Spoofed marker: older unverified marker has supersedes_commits, newer verified marker does NOT
+        spoofed = _marker_comment({
+            "head_sha": self.c_fix,
+            "worker_session": self.worker,
+            "reviewer_1": self.rev1,
+            "reviewer_2": self.rev2,
+            "verdict": "REJECT",
+            "supersedes_commits": [self.c_old],
+        })
+        legit_no_sup = self._good_marker(self.c_fix)
+        metas_spoof = {
+            3066: self._pr_meta(3066, self.c_old, []),
+            3139: self._pr_meta(3139, self.c_fix, [spoofed, legit_no_sup]),
+        }
+        v3, u3 = audit_integrated_commits(
+            [
+                {"sha": self.c_old, "subject": "feat: buggy (#3066)"},
+                {"sha": self.c_fix, "subject": "fix: forward-fix (#3139)"},
+            ],
+            lambda n: metas_spoof[n],
+            lambda m: verify_review_evidence([c["body"] for c in m.get("comments") or []], m["headRefOid"]),
+            repo_dir=str(self.work),
+            integration_branch=self.today,
+        )
+        self.assertEqual([r["pr_number"] for r in v3], [3139])
+        self.assertEqual([r["pr_number"] for r in u3], [3066])
+
+    def test_max_commits_never_splits_atomic_bundle(self) -> None:
+        comments_by_sha = {
+            self.c0: [self._good_marker(self.c0)],
+            self.c_old: [],
+            self.c_fix: [self._good_marker(self.c_fix, [self.c_old])],
+        }
+        # [c0, c_old, c_fix] with max_commits=2 shrinks cleanly to [c0]
+        selected = enforce_atomic_max_commits_prefix(
+            [self.c0, self.c_old, self.c_fix],
+            2,
+            repo_dir=str(self.work),
+            fetch_commit_comments=lambda sha: comments_by_sha.get(sha, []),
+        )
+        self.assertEqual(selected, [self.c0])
+
+        # [c_old, c_fix] with max_commits=1 cannot shrink to non-empty -> Fail-Closed RuntimeError
+        with self.assertRaises(RuntimeError) as ctx:
+            enforce_atomic_max_commits_prefix(
+                [self.c_old, self.c_fix],
+                1,
+                repo_dir=str(self.work),
+                fetch_commit_comments=lambda sha: comments_by_sha.get(sha, []),
+            )
+        self.assertIn("would split atomic forward-fix bundle", str(ctx.exception))
+
+    def test_promotion_split_evidence_chunking_bisect_and_owner_reject_atomicity(self) -> None:
+        cand0 = PromotionCandidate(sha=self.c0, pr_number=3060, head_sha=self.c0, comments=[self._good_marker(self.c0)], is_open_pr=False)
+        cand_old = PromotionCandidate(sha=self.c_old, pr_number=3066, head_sha=self.c_old, comments=[], is_open_pr=False)
+        cand_fix = PromotionCandidate(
+            sha=self.c_fix, pr_number=3139, head_sha=self.c_fix,
+            comments=[self._good_marker(self.c_fix, [self.c_old])], is_open_pr=False,
+        )
+
+        # 1) verify_candidate_evidence resolves C_old via C_fix
+        verified, failures = verify_candidate_evidence(
+            [cand0, cand_old, cand_fix],
+            repo="oahcom/AiMemoryBrainArchitecture",
+            repo_dir=str(self.work),
+            review_verifier=verify_review_evidence,
+        )
+        self.assertEqual(failures, [])
+        self.assertEqual([c.pr_number for c in verified], [3060, 3066, 3139])
+
+        # 2) Atomic grouping + chunking with batch_size=2 never splits [cand_old, cand_fix]
+        units = group_atomic_candidate_units([cand0, cand_old, cand_fix], repo_dir=str(self.work))
+        self.assertEqual([[c.pr_number for c in u] for u in units], [[3060], [3066, 3139]])
+        chunks = chunk_atomic_units(units, batch_size=2)
+        self.assertEqual(len(chunks), 2)
+        self.assertEqual([[c.pr_number for c in u] for u in chunks[0]], [[3060]])
+        self.assertEqual([[c.pr_number for c in u] for u in chunks[1]], [[3066, 3139]])
+
+        # 3) bisect_batch inside isolate_and_build_promotion_head NEVER tests cand_old alone
+        tested_subsets: List[Tuple[int, ...]] = []
+
+        def fake_ci(_sha: str, subset: Sequence[PromotionCandidate]) -> Tuple[bool, List[str]]:
+            prs = tuple(c.pr_number for c in subset)
+            tested_subsets.append(prs)
+            # Fail the bundle [3066, 3139], pass 3060 alone (and would pass 3066 alone if ever split!)
+            if 3139 in prs:
+                return False, ["bundle CI failure"]
+            return True, []
+
+        _head, accepted, ejected = isolate_and_build_promotion_head(
+            [cand0, cand_old, cand_fix],
+            base_sha=self.main_sha,
+            staging_branch="release-staging/test-ff-atomic",
+            repo_dir=str(self.work),
+            verify_candidate_ci=fake_ci,
+            batch_size=2,
+        )
+        self.assertNotIn((3066,), tested_subsets)
+        self.assertEqual([c.pr_number for c in accepted], [3060])
+        self.assertEqual([f.pr_number for f in ejected], [3066, 3139])
+
+        # 4) Owner A-I reject of ONLY #3139 (C_fix) expands to eject #3066 (C_old) too
+        expanded = expand_rejected_prs_for_atomic_bundles(
+            [3139], [cand0, cand_old, cand_fix], repo_dir=str(self.work)
+        )
+        self.assertEqual(expanded, [3066, 3139])
+
+
+if __name__ == "__main__":
+    unittest.main()

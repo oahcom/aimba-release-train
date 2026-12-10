@@ -16,7 +16,12 @@ if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
 from release_train_evidence import verify_review_evidence
-from release_train_integration import _parse_release_branch_date, _zero_diff_bridge_release_parent
+from release_train_forward_fix import enforce_atomic_max_commits_prefix
+from release_train_integration import (
+    _parse_release_branch_date,
+    _zero_diff_bridge_release_parent,
+    extract_pr_numbers_from_commits,
+)
 
 REQUIRED_CHECKS: Tuple[str, ...] = (
     "BMCP conformance suite (hard gate)",
@@ -456,7 +461,22 @@ def audit_and_replay_integration_branch(
     effective_max = resolve_max_commits(max_commits)
     partial_batch = effective_max > 0 and total_pending > effective_max
     if partial_batch:
-        commit_shas = commit_shas[:effective_max]
+        def _fetch_tail_comments(tail_sha: str) -> Sequence[Any]:
+            subj = gh._run(["git", "show", "-s", "--format=%s", tail_sha], cwd=tmpdir).strip()
+            nums = extract_pr_numbers_from_commits([subj])
+            pr_num = nums[0] if nums else resolve_pr_number_by_commit_sha_fn(
+                repo, tail_sha, gh._run, rate_limit_query_fn=lambda: json.loads(gh._run(["gh", "api", "rate_limit"])),
+            )
+            if not isinstance(pr_num, int) or isinstance(pr_num, bool) or pr_num <= 0:
+                return ()
+            try:
+                meta = gh.get_pr_metadata_for_integration_audit(pr_num)
+            except KeyError:
+                return ()
+            return meta.get("comments") or () if isinstance(meta, dict) else ()
+        commit_shas = enforce_atomic_max_commits_prefix(
+            commit_shas, effective_max, repo_dir=tmpdir, fetch_commit_comments=_fetch_tail_comments,
+        )
     cut_sha = commit_shas[-1] if partial_batch else None
     if cut_sha and not bridge_expanded:
         first_parent_count = gh._run(

@@ -14,6 +14,7 @@ if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
 import release_approval as ra
+from release_train_forward_fix import parse_supersedes_commits, verify_supersedes_prompt_binding
 
 # Machine-verifiable 2/2 independent review evidence marker in PR comments:
 # <!-- AIMBA_REVIEW_EVIDENCE: {"head_sha":"...","worker_session":"...","reviewer_1":"...","reviewer_2":"...","verdict":"APPROVE_2X"} -->
@@ -491,6 +492,9 @@ def make_sqlite_session_verifier(
                     target_repo = (str(evidence.get("repo") or "").strip() or (repo or "").strip())
                     if target_repo and target_repo.lower() not in latest_prompt_text.lower():
                         return False, f"{role} {sid} prompt is not bound to repository {target_repo}"
+                    ok_sup, sup_err = verify_supersedes_prompt_binding(latest_prompt_text, evidence.get("supersedes_commits") or (), role=role, sid=sid)
+                    if not ok_sup:
+                        return False, sup_err
                     ev_p_sha = str(evidence.get(f"{role}_prompt_sha256") or "").strip()
                     if ev_p_sha:
                         actual_p_sha = hashlib.sha256(latest_prompt_text.encode("utf-8")).hexdigest()
@@ -567,6 +571,9 @@ def verify_review_evidence(
                 return False, "missing worker_session, reviewer_1, or reviewer_2"
             if len({worker, rev1, rev2}) != 3:
                 return False, "worker_session, reviewer_1, and reviewer_2 must all be distinct"
+            sup_shas, sup_err = parse_supersedes_commits(obj.get("supersedes_commits"), self_sha=head_sha)
+            if sup_err is not None:
+                return False, sup_err
             if session_verifier is not None:
                 ev_map = {
                     "worker_session": worker,
@@ -580,6 +587,7 @@ def verify_review_evidence(
                     "reviewer_2_reply": str(obj.get("reviewer_2_reply") or ""),
                     "pr_number": str(pr_number) if pr_number is not None else "",
                     "repo": repo or "",
+                    "supersedes_commits": list(sup_shas or ()),
                 }
                 ok_s, s_reason = session_verifier(ev_map, head_sha)
                 if not ok_s:
