@@ -322,13 +322,15 @@ def resolve_promotion_split_superseding(
             continue
         old_sha = str(getattr(fail, "sha", "") or "").strip().lower()
         old_cand = cand_by_sha.get(old_sha)
-        if old_cand is None or old_sha not in index_by_sha:
+        if old_cand is None or old_sha not in index_by_sha or getattr(old_cand, "is_open_pr", False):
             remaining_failures.append(fail)
             continue
         old_idx = index_by_sha[old_sha]
         superseded = False
 
         for v_cand in verified:
+            if getattr(v_cand, "is_open_pr", False):
+                continue
             fix_sha = str(v_cand.sha or "").strip().lower()
             if fix_sha not in index_by_sha or index_by_sha[fix_sha] <= old_idx:
                 continue
@@ -377,13 +379,15 @@ def group_atomic_candidate_units(
     index_by_sha = {str(getattr(c, "sha", "") or "").strip().lower(): idx for idx, c in enumerate(candidates)}
     spans: List[Tuple[int, int]] = []
     for fix_idx, cand in enumerate(candidates):
+        if getattr(cand, "is_open_pr", False):
+            continue
         fix_sha = str(getattr(cand, "sha", "") or "").strip().lower()
         if not _HEX40_RE.fullmatch(fix_sha):
             continue
         declared = extract_declared_supersedes_shas(getattr(cand, "comments", ()), self_sha=fix_sha)
         for old_sha in declared:
             old_idx = index_by_sha.get(old_sha)
-            if old_idx is None or old_idx >= fix_idx:
+            if old_idx is None or old_idx >= fix_idx or getattr(candidates[old_idx], "is_open_pr", False):
                 continue
             anc_ok, _ = is_strict_ancestor(repo_dir, old_sha, fix_sha)
             if anc_ok:

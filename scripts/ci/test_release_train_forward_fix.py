@@ -455,6 +455,20 @@ class ForwardFixTopologyAndAtomicityTest(unittest.TestCase):
         )
         self.assertEqual(expanded, [3066, 3139])
 
+        # 5) Open PR (is_open_pr=True) is NOT in main..release and MUST NOT supersede integrated C_old
+        open_fix = PromotionCandidate(
+            sha=self.c_fix, pr_number=3140, head_sha=self.c_fix,
+            comments=[self._good_marker(self.c_fix, [self.c_old])], is_open_pr=True,
+        )
+        v_open, f_open = verify_candidate_evidence(
+            [cand_old, open_fix],
+            repo="oahcom/AiMemoryBrainArchitecture",
+            repo_dir=str(self.work),
+            review_verifier=verify_review_evidence,
+        )
+        self.assertEqual([c.pr_number for c in v_open], [3140])
+        self.assertEqual([f.pr_number for f in f_open], [3066])
+
 
 if __name__ == "__main__":
     unittest.main()

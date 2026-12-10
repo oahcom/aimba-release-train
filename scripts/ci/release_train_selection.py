@@ -464,15 +464,24 @@ def audit_and_replay_integration_branch(
         def _fetch_tail_comments(tail_sha: str) -> Sequence[Any]:
             subj = gh._run(["git", "show", "-s", "--format=%s", tail_sha], cwd=tmpdir).strip()
             nums = extract_pr_numbers_from_commits([subj])
-            pr_num = nums[0] if nums else resolve_pr_number_by_commit_sha_fn(
-                repo, tail_sha, gh._run, rate_limit_query_fn=lambda: json.loads(gh._run(["gh", "api", "rate_limit"])),
-            )
-            if not isinstance(pr_num, int) or isinstance(pr_num, bool) or pr_num <= 0:
-                return ()
-            try:
-                meta = gh.get_pr_metadata_for_integration_audit(pr_num)
-            except KeyError:
-                return ()
+            meta: Any = None
+            if nums:
+                try:
+                    cand = gh.get_pr_metadata_for_integration_audit(nums[0])
+                except Exception:
+                    cand = None
+                oid = str((cand.get("mergeCommit") or {}).get("oid") or "").strip().lower() if isinstance(cand, dict) else ""
+                if isinstance(cand, dict) and (not oid or oid == tail_sha.lower()):
+                    meta = cand
+            if meta is None:
+                pr_num = resolve_pr_number_by_commit_sha_fn(
+                    repo, tail_sha, gh._run, rate_limit_query_fn=lambda: json.loads(gh._run(["gh", "api", "rate_limit"])),
+                )
+                if isinstance(pr_num, int) and not isinstance(pr_num, bool) and pr_num > 0:
+                    try:
+                        meta = gh.get_pr_metadata_for_integration_audit(pr_num)
+                    except KeyError:
+                        meta = None
             return meta.get("comments") or () if isinstance(meta, dict) else ()
         commit_shas = enforce_atomic_max_commits_prefix(
             commit_shas, effective_max, repo_dir=tmpdir, fetch_commit_comments=_fetch_tail_comments,
