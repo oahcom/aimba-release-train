@@ -136,6 +136,39 @@ def _can_fast_forward_prefix(
     return tip_sha if actual == normalized else None
 
 
+def _find_patch_equivalent_staging_tip(
+    repo_dir: str,
+    base_sha: str,
+    subset_shas: Sequence[str],
+    reusable_staging_shas: Sequence[str],
+) -> Optional[str]:
+    """Return an existing remote staging tip SHA if base_sha..tip has the exact ordered patch-ids of subset_shas."""
+    if not subset_shas or not reusable_staging_shas:
+        return None
+    expected_pids = [_patch_id(s, repo_dir) for s in subset_shas]
+    if any(p is None for p in expected_pids):
+        return None
+    for raw_tip in reusable_staging_shas:
+        tip = str(raw_tip or "").strip().lower()
+        if not _HEX40_RE.fullmatch(tip):
+            continue
+        if _run_git(repo_dir, ["merge-base", "--is-ancestor", base_sha, tip]).returncode != 0:
+            continue
+        merges = _run_git(repo_dir, ["rev-list", "--merges", f"{base_sha}..{tip}"])
+        if merges.returncode != 0 or merges.stdout.strip():
+            continue
+        rev = _run_git(repo_dir, ["rev-list", "--first-parent", "--reverse", f"{base_sha}..{tip}"])
+        if rev.returncode != 0:
+            continue
+        actual_shas = [line.strip().lower() for line in rev.stdout.splitlines() if line.strip()]
+        if len(actual_shas) != len(expected_pids):
+            continue
+        actual_pids = [_patch_id(s, repo_dir) for s in actual_shas]
+        if actual_pids == expected_pids:
+            return tip
+    return None
+
+
 def _checkout_reset_staging(repo_dir: str, staging_branch: str, target_sha: str) -> None:
     co = _run_git(repo_dir, ["checkout", "-B", staging_branch, target_sha])
     if co.returncode != 0:
@@ -373,6 +406,7 @@ def isolate_and_build_promotion_head(
     batch_size: int = 4,
     exclude_refs: Sequence[str] = (),
     promoted_patch_ids: Optional[Set[str]] = None,
+    reusable_staging_shas: Sequence[str] = (),
 ) -> Tuple[str, List[PromotionCandidate], List[IsolatedFailure]]:
     """Build a verified promotion head via chunked bisect_batch + replay_verified_commits.
 
@@ -461,6 +495,10 @@ def isolate_and_build_promotion_head(
                     for csha in candidate_commits[(c.pr_number, c.sha.lower())]
                 ]
                 ff_tip = _can_fast_forward_prefix(repo_dir, chunk_base, subset_shas)
+                if ff_tip is None and reusable_staging_shas:
+                    ff_tip = _find_patch_equivalent_staging_tip(
+                        repo_dir, chunk_base, subset_shas, reusable_staging_shas
+                    )
                 if ff_tip is not None:
                     _checkout_reset_staging(repo_dir, staging_branch, ff_tip)
                     replay_bad: List[Dict[str, Any]] = []
@@ -584,6 +622,7 @@ def promote_decoupled_batch(
     partial_batch: bool = False,
     sync_staging_ref: Optional[Callable[[str], Any]] = None,
     max_owner_reject_rounds: int = DEFAULT_MAX_OWNER_REJECT_ROUNDS,
+    reusable_staging_shas: Sequence[str] = (),
 ) -> PromotionSplitResult:
     """Orchestrate decoupled promotion with HOL isolation, patch-id idempotency, and Phase 2 sync.
 
@@ -687,6 +726,7 @@ def promote_decoupled_batch(
         batch_size=batch_size,
         exclude_refs=exclude_refs,
         promoted_patch_ids=promoted_patch_ids,
+        reusable_staging_shas=reusable_staging_shas,
     )
     all_ejected.extend(bisect_failures)
 

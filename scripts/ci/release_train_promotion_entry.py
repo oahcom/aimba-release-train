@@ -9,6 +9,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from release_train_owner_rejection import notify_rejected_integrated_prs
 from release_train_promotion_split import PromotionCandidate, PromotionSplitResult, promote_decoupled_batch
+from release_train_selection import evaluate_checks
 
 
 def promote_approved_candidates(
@@ -81,10 +82,43 @@ def promote_approved_candidates(
             cwd=repo_dir,
         )
 
+    reusable_remote_shas: Dict[str, str] = {}
+    reused_verified_shas: Set[str] = set()
+
+    def _discover_reusable_staging_shas() -> Tuple[str, ...]:
+        split_prefix = today_branch.replace("release/", "release-staging/split-", 1)
+        try:
+            raw = gh._git_remote(
+                ["ls-remote", "--heads", "origin", f"refs/heads/{split_prefix}-*"],
+                cwd=repo_dir,
+            )
+        except Exception:
+            return ()
+        found: List[Tuple[str, str]] = []
+        for line in (raw or "").splitlines():
+            parts = line.strip().split()
+            if len(parts) != 2:
+                continue
+            sha_cand, ref_name = parts[0].lower(), parts[1]
+            if len(sha_cand) == 40 and all(c in "0123456789abcdef" for c in sha_cand) and ref_name.startswith(f"refs/heads/{split_prefix}-"):
+                branch_name = ref_name[len("refs/heads/"):]
+                if branch_name != staging_branch:
+                    found.append((sha_cand, branch_name))
+        if not found:
+            return ()
+        selected = found[:5]
+        try:
+            gh._git_remote(["fetch", "--no-tags", "origin", *[s for s, _ in selected]], cwd=repo_dir)
+        except Exception:
+            return ()
+        for sha_cand, branch_name in selected:
+            reusable_remote_shas[sha_cand] = branch_name
+        return tuple(s for s, _ in selected)
+
     def sync_staging_ref(target_sha: str) -> None:
         nonlocal staging_push_attempted, last_remote_sha
         clean_target = str(target_sha).strip().lower()
-        if last_remote_sha.lower() == clean_target:
+        if clean_target in reused_verified_shas or last_remote_sha.lower() == clean_target:
             return
         expected = last_remote_sha
         staging_push_attempted = True
@@ -100,6 +134,28 @@ def promote_approved_candidates(
     def verify_candidate_ci(candidate_sha: str, _subset: Sequence[PromotionCandidate]) -> Tuple[bool, List[str]]:
         nonlocal staging_push_attempted, last_remote_sha
         clean_sha = str(candidate_sha).strip().lower()
+        if clean_sha in reusable_remote_shas:
+            runs = gh.get_check_runs(clean_sha)
+            state, details = evaluate_checks(runs, required=required_checks)
+            if state == "SUCCESS":
+                reused_verified_shas.add(clean_sha)
+                print(
+                    f"INFO: reusing pre-verified CI-green remote staging commit {clean_sha[:12]} "
+                    f"({reusable_remote_shas[clean_sha]})",
+                    file=sys.stderr,
+                )
+                return True, []
+            if state == "FAILURE":
+                return False, details
+            ok, wait_details = wait_for_checks(
+                gh.get_check_runs,
+                clean_sha,
+                required=required_checks,
+                timeout_seconds=timeout_per_pr,
+            )
+            if ok:
+                reused_verified_shas.add(clean_sha)
+            return ok, wait_details
         expected = last_remote_sha
         staging_push_attempted = True
         attempted_shas.add(clean_sha)
@@ -124,6 +180,7 @@ def promote_approved_candidates(
         )
         if existing_ref.strip():
             raise RuntimeError(f"Fail-Closed: split CI staging branch already exists: {staging_branch}")
+        reusable_shas = _discover_reusable_staging_shas()
         return promote_decoupled_batch(
             gh,
             repo=repo,
@@ -148,6 +205,7 @@ def promote_approved_candidates(
             staging_branch=staging_branch,
             partial_batch=partial_batch,
             sync_staging_ref=sync_staging_ref,
+            reusable_staging_shas=reusable_shas,
         )
     finally:
         if staging_push_attempted and attempted_shas:
