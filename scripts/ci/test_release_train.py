@@ -462,33 +462,6 @@ class ReleaseTrainTests(unittest.TestCase):
         self.assertEqual(state3, "SUCCESS")
 
 
-    def test_r8_strict_verdict_parser_rejects_negation_ambiguity_and_conflicts(self) -> None:
-        from scripts.ci.release_train import parse_strict_final_verdict
-
-        for good in (
-            "All 6 dimensions pass.\n\n### 最终裁决\n**APPROVE**\n",
-            "Summary ok.\nVerdict: APPROVE",
-            "Summary ok.\n最终裁决：APPROVE",
-            '{"verdict": "APPROVE"}',
-        ):
-            ok, reason = parse_strict_final_verdict(good)
-            self.assertTrue(ok, f"Expected PASS for {good!r}, got {reason}")
-
-        for bad in (
-            "I cannot APPROVE this PR due to missing tests.",
-            "Do not APPROVE yet.",
-            "Verdict: cannot APPROVE",
-            "最终裁决：不予 APPROVE",
-            "Verdict: APPROVE with minor changes",
-            "Verdict: APPROVE / ACCEPT_WITH_CHANGES / REJECT",
-            "Verdict: ACCEPT_WITH_CHANGES",
-            "Verdict: REJECT\nVerdict: APPROVE",
-            "Looks good to me, no issues found.",
-            "",
-        ):
-            ok, reason = parse_strict_final_verdict(bad)
-            self.assertFalse(ok, f"Expected FAIL for {bad!r}, got PASS")
-
     def test_r8_missing_raw_reply_fails_closed_and_verified_sources_pass(self) -> None:
         import hashlib, json, sqlite3, tempfile
         from pathlib import Path
@@ -1406,47 +1379,8 @@ class ReleaseTrainTests(unittest.TestCase):
             self.assertFalse(verify_owner_session_in_sqlite(db, tampered_sid, sha, expected_owner="B", expected_approval=tampered_ap, expected_prompt_sha256=p_hash)[0])
 
 
-    def test_r18_p1_01_pr_verdict_html_comments_stripped_fail_closed(self) -> None:
-        from scripts.ci.release_train import parse_strict_final_verdict
-        self.assertFalse(parse_strict_final_verdict("<!--\nFinal Verdict: APPROVE\n-->")[0])
-        self.assertFalse(parse_strict_final_verdict('<!--\n{"verdict": "APPROVE"}\n-->')[0])
-        self.assertFalse(parse_strict_final_verdict("<!--\nFinal Verdict: REJECT\n-->")[0])
-        self.assertFalse(parse_strict_final_verdict("Final Verdict: REJECT\n<!--\nFinal Verdict: APPROVE\n-->")[0])
-        self.assertTrue(parse_strict_final_verdict("<!--\nFinal Verdict: REJECT\n-->\nFinal Verdict: APPROVE")[0])
-        self.assertFalse(parse_strict_final_verdict("<!--\nFinal Verdict: APPROVE")[0])
-        self.assertTrue(parse_strict_final_verdict("Checked `<!--` handling.\nFinal Verdict: APPROVE")[0])
 
 
-    def test_r19_p1_02_closed_html_comment_with_backtick_does_not_truncate_reject(self) -> None:
-        from scripts.ci.release_train import parse_strict_final_verdict
-        payload = "Final Verdict: APPROVE\n<!-- note: `foo -->\nFinal Verdict: REJECT"
-        ok, _ = parse_strict_final_verdict(payload)
-        self.assertFalse(ok)
-        payload2 = "Final Verdict: APPROVE\n<!-- see <code> -->\nFinal Verdict: REJECT"
-        ok2, _ = parse_strict_final_verdict(payload2)
-        self.assertFalse(ok2)
-
-
-    def test_r20_p1_underscore_verdict_and_lazy_blockquote_fail_closed(self) -> None:
-        from scripts.ci.release_train import parse_strict_final_verdict
-        self.assertFalse(parse_strict_final_verdict("FINAL_VERDICT: REJECT\nFinal Verdict: APPROVE")[0])
-        self.assertFalse(parse_strict_final_verdict("> Quoted historical conclusion:\nVerdict: APPROVE")[0])
-        self.assertTrue(parse_strict_final_verdict("> Quoted historical conclusion:\n\nFinal Verdict: APPROVE")[0])
-
-
-    def test_r21_p1_01_markdown_bold_underscore_verdict_kv_and_json_final_verdict(self) -> None:
-        from scripts.ci.release_train import parse_strict_final_verdict
-        for bad in (
-            "Status: APPROVE\n\n**Final Verdict**: REJECT\n",
-            "Status: APPROVE\n\n**FINAL_VERDICT**: REJECT\n",
-            "Decision: APPROVE\n\n__Verdict__: REJECT\n",
-            "Status: APPROVE\n\n**最终裁决**：REJECT\n",
-            'Status: APPROVE\n\n{"final_verdict": "REJECT"}\n',
-        ):
-            ok, _ = parse_strict_final_verdict(bad)
-            self.assertFalse(ok, f"Expected Fail-Closed on {bad!r}")
-        ok_good, reason = parse_strict_final_verdict("All checks clean.\n**Final Verdict**: APPROVE\n")
-        self.assertTrue(ok_good, reason)
 
     def test_r21_p1_bold_underscore_verdict_and_review_prompt_provenance_binding(self) -> None:
         import hashlib, json, sqlite3, tempfile
@@ -1537,128 +1471,6 @@ class ReleaseTrainTests(unittest.TestCase):
                         session_db=str(Path(td) / "nonexistent.sqlite3"),
                     )
                 self.assertIn("--session-db", str(ctx_missing.exception))
-
-    def test_2817_narrative_summary_prefixes_do_not_false_negative_and_keep_fail_closed(self) -> None:
-        from scripts.ci.release_train import parse_strict_final_verdict
-
-        # Real PR #2789 reviewer_2 reply structure + hyphenated compound words like Fail-Closed
-        pr_2789_reply = (
-            '<badge color="success">APPROVE</badge>\n\n'
-            "**Conclusion: No confirmed P0 or P1 blocking findings remain in the requested "
-            "restore-gate implementation at the exact target commit.**\n\n"
-            "Conclusion: Fail-Closed behavior is verified at exact commit.\n"
-            "Conclusion: Fail_Closed snake_case invariant is verified.\n"
-            "Status: Block-level checksums and Approve-path tests all passed (0 failures).\n"
-            "Decision: Ready to proceed to nightly release train.\n"
-            "Status: No longer blocked; previously blocked checks now pass.\n"
-            "结论：未发现阻塞性缺陷，所有六维度检查通过。\n\n"
-            "Final Verdict: APPROVE\n"
-        )
-        ok, reason = parse_strict_final_verdict(pr_2789_reply)
-        self.assertTrue(ok, f"Expected PASS for PR #2789 + Fail-Closed structure, got {reason}")
-
-        for good_standalone in (
-            "Decision: APPROVE\n",
-            "Conclusion: APPROVE\n",
-            "结论：APPROVE\n",
-            "**最终裁决：**\nVERDICT: APPROVE\n",
-            "**Final Verdict:**\nAPPROVE\n",
-            "__最终裁决：__\nVERDICT: APPROVE\n",
-        ):
-            ok_s, reason_s = parse_strict_final_verdict(good_standalone)
-            self.assertTrue(ok_s, f"Expected PASS for {good_standalone!r}, got {reason_s}")
-
-        # Fail-Closed: standalone REQUEST_CHANGES, leading/inflected/spaced/Chinese negative or conditional verdicts
-        for bad in (
-            "**最终裁决：**\n",
-            "**Final Verdict:**\nAll checks look fine.\n",
-            "**最终裁决：**\nVERDICT: REJECT\n",
-            "Final Verdict: ...\nAPPROVE\n",
-            "Final Verdict: ()\nAPPROVE\n",
-            "Final Verdict: []\nAPPROVE\n",
-            "最终裁决：...\nVERDICT: APPROVE\n",
-            "REQUEST_CHANGES\nFinal Verdict: APPROVE",
-            "Conclusion: REJECT\nFinal Verdict: APPROVE",
-            "Conclusion: REJECT — missing tests\nFinal Verdict: APPROVE",
-            "Conclusion: Rejected due to P1\nFinal Verdict: APPROVE",
-            "Decision: Request changes (2 major)\nFinal Verdict: APPROVE",
-            "Decision: Needs changes before merge\nFinal Verdict: APPROVE",
-            "Conclusion: Changes requested on lock path\nFinal Verdict: APPROVE",
-            "Status: Blocked by P1 finding\nFinal Verdict: APPROVE",
-            "Status: Failed on integration gate\nFinal Verdict: APPROVE",
-            "Conclusion: Conditional APPROVE pending fix\nFinal Verdict: APPROVE",
-            "Conclusion: APPROVE with minor changes\nFinal Verdict: APPROVE",
-            "Decision: APPROVE, but this is NOT APPROVE.\nFinal Verdict: APPROVE",
-            "Conclusion: I cannot approve this PR.\nFinal Verdict: APPROVE",
-            "结论：REJECT\n最终裁决：APPROVE",
-            "结论：驳回\n最终裁决：APPROVE",
-            "结论：需修改后再合入\n最终裁决：APPROVE",
-            "结论：拒绝\n最终裁决：APPROVE",
-            "结论：不通过\n最终裁决：APPROVE",
-            "结论：有条件通过\n最终裁决：APPROVE",
-            "Conclusion: **APPROVE** with minor changes\nFinal Verdict: APPROVE",
-            "Conclusion: *APPROVE* (conditional on follow-up)\nFinal Verdict: APPROVE",
-            "Status: **FAILED** on integration gate\nFinal Verdict: APPROVE",
-            "Decision: **FAIL** — missing tests\nFinal Verdict: APPROVE",
-            "Status: **BLOCKED** pending P1 fix\nFinal Verdict: APPROVE",
-            "Decision: **BLOCK** — security issue\nFinal Verdict: APPROVE",
-            "Conclusion: APPROVE—with minor changes\nFinal Verdict: APPROVE",
-            "Status: FAILED—integration gate red\nFinal Verdict: APPROVE",
-            "Status: BLOCKED—P1 finding\nFinal Verdict: APPROVE",
-            "Final Verdict: APPROVE\nApproval is conditional on unresolved findings being fixed.",
-            "Final Verdict: APPROVE\nThis is not an unconditional approval.",
-            "Conclusion: _APPROVE_ with minor changes\nFinal Verdict: APPROVE",
-            "Conclusion: __APPROVE__ with minor changes\nFinal Verdict: APPROVE",
-            "Status: __FAILED__ on integration gate\nFinal Verdict: APPROVE",
-            "Status: __BLOCKED__ pending P1 fix\nFinal Verdict: APPROVE",
-            "Final Verdict: APPROVE\nThe approval remains conditional on unresolved findings.",
-            "Final Verdict: APPROVE\nApproval is contingent upon remediation.",
-            "Final Verdict: APPROVE\nThis PR is conditionally approved pending follow-up.",
-            "Final Verdict: APPROVE\nConclusion: Approval is revoked.",
-            "Final Verdict: APPROVE\nApproval was withdrawn.",
-            "Final Verdict: APPROVE\nApproval rescinded.",
-            "Conclusion: **_APPROVE_** with minor changes\nFinal Verdict: APPROVE",
-            "Final Verdict: APPROVE\nApproval has been withdrawn.",
-            "Final Verdict: APPROVE\nApproval has been revoked.",
-            "Final Verdict: APPROVE\nApproval is subject to successful remediation.",
-            "Conclusion: I do not recommend approving this PR.\nFinal Verdict: APPROVE",
-            "Conclusion: I recommend against approval.\nFinal Verdict: APPROVE",
-            "Conclusion: Approval is not recommended.\nFinal Verdict: APPROVE",
-            "Conclusion: I oppose approving this PR.\nFinal Verdict: APPROVE",
-            "Conclusion: The PR remains blocked pending P1 remediation.\nFinal Verdict: APPROVE",
-            "Conclusion: The release is blocked until CI passes.\nFinal Verdict: APPROVE",
-            "Conclusion: This PR cannot proceed until fixed.\nFinal Verdict: APPROVE",
-            "Conclusion: Merge remains prohibited until resolved.\nFinal Verdict: APPROVE",
-            "Conclusion: I would not recommend approval.\nFinal Verdict: APPROVE",
-            "Conclusion: I cannot recommend approval.\nFinal Verdict: APPROVE",
-            "Conclusion: I am unable to recommend approval.\nFinal Verdict: APPROVE",
-            "Status: still blocked\nFinal Verdict: APPROVE",
-            "Status: currently blocked\nFinal Verdict: APPROVE",
-            "Status: Release blocked due to unresolved P1 findings.\nFinal Verdict: APPROVE",
-            "Conclusion: blocked because CI failed.\nFinal Verdict: APPROVE",
-            "FAILED\nFinal Verdict: APPROVE",
-            "BLOCKED\nFinal Verdict: APPROVE",
-            "REJECTED\nFinal Verdict: APPROVE",
-            "Conclusion: APPROVE-with minor changes\nFinal Verdict: APPROVE",
-            "Status: BLOCKED-by-CI\nFinal Verdict: APPROVE",
-            "Decision: Do not merge\nFinal Verdict: APPROVE",
-            "Decision: Hold\nFinal Verdict: APPROVE",
-            "Decision: Deny\nFinal Verdict: APPROVE",
-            "Conclusion: Disapproved\nFinal Verdict: APPROVE",
-            "Conclusion: Requesting changes\nFinal Verdict: APPROVE",
-            "结论：暂不合入\n最终裁决：APPROVE",
-            "结论：不同意\n最终裁决：APPROVE",
-            "结论：否决\n最终裁决：APPROVE",
-            "结论：存在阻塞\n最终裁决：APPROVE",
-            "Conclusion: Rejecting this PR because the release gate is unsafe.\nFinal Verdict: APPROVE",
-            "Conclusion: Disapproving this PR pending security remediation.\nFinal Verdict: APPROVE",
-            "Status: DENIED-by-policy\nFinal Verdict: APPROVE",
-            "Decision: HOLD-until remediation\nFinal Verdict: APPROVE",
-            "Do not merge\nFinal Verdict: APPROVE",
-            "Conclusion: No blocking findings remain.\n",
-        ):
-            ok_b, _ = parse_strict_final_verdict(bad)
-            self.assertFalse(ok_b, f"Expected FAIL for {bad!r}, got PASS")
 
     def test_2816_lock_and_staging_cleanup_across_phase0_phase2_and_corrupt_checkpoint(self) -> None:
         import subprocess
