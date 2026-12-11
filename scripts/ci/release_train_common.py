@@ -235,32 +235,10 @@ def isolate_unverified_with_atomic_bundles(
     get_pr_meta: Callable[[int], Any],
     ejected: List[Dict[str, Any]],
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """Isolate unverified commits plus any earlier verified C_old superseded by an unverified C_fix."""
-    from release_train_forward_fix import extract_declared_supersedes_shas
-
-    unverified_targets: set[str] = set()
-    for uitem in unverified_integrated:
-        u_pr = uitem.get("pr_number")
-        if isinstance(u_pr, int) and u_pr > 0:
-            u_meta = get_pr_meta(u_pr)
-            if isinstance(u_meta, dict):
-                unverified_targets.update(
-                    s.lower() for s in extract_declared_supersedes_shas(extract_pr_comment_bodies(u_meta))
-                )
-    kept_verified: List[Dict[str, Any]] = []
-    isolated: List[Dict[str, Any]] = []
-    for vitem in verified_integrated:
-        v_sha = str((vitem.get("commit") or {}).get("sha") or "").strip().lower()
-        v_head = str((vitem.get("pr_meta") or {}).get("headRefOid") or "").strip().lower()
-        if unverified_targets and (v_sha in unverified_targets or v_head in unverified_targets):
-            isolated.append({
-                "commit_sha": v_sha,
-                "pr_number": int((vitem.get("pr_meta") or {}).get("number") or 0) or None,
-                "reason": "isolated atomically because its superseding forward-fix commit is unverified",
-            })
-        else:
-            kept_verified.append(vitem)
-    isolated.extend(unverified_integrated)
+    """Isolate unverified commits while keeping verified commits eligible."""
+    del get_pr_meta
+    kept_verified = list(verified_integrated)
+    isolated = list(unverified_integrated)
     if kept_verified:
         for uitem in isolated:
             pr_num = uitem.get("pr_number")

@@ -17,7 +17,6 @@ sys.modules.setdefault("scripts.ci.release_train_selection_replay", sys.modules[
 
 from release_train_common import IntegrationLookupCache, extract_pr_comment_bodies
 from release_train_evidence_schema import normalize_timestamp_field
-from release_train_forward_fix import enforce_atomic_max_commits_prefix, fetch_tail_commit_comments
 from release_train_integration import (
     IntegrationAuditBlockedError,
     _parse_release_branch_date,
@@ -223,24 +222,12 @@ def _slice_and_verify_batch_prefix(
     is_bridge: Callable[[str], bool],
     batch_state: Optional[Dict[str, Any]],
 ) -> Tuple[List[str], bool, Optional[str]]:
-    """Filter out already-replayed commits, enforce atomic max_commits prefix, and record batch_state."""
+    """Filter out already-replayed commits, enforce max_commits prefix, and record batch_state."""
     commit_shas = [sha for sha in raw_commit_shas if sha not in already_replayed_shas]
     total_pending = len(commit_shas)
     partial_batch = effective_max > 0 and total_pending > effective_max
     if partial_batch:
-        commit_shas = enforce_atomic_max_commits_prefix(
-            commit_shas,
-            effective_max,
-            repo_dir=tmpdir,
-            fetch_commit_comments=lambda tail_sha: fetch_tail_commit_comments(
-                tail_sha,
-                get_subject=get_subject,
-                extract_pr_numbers=extract_pr_numbers_from_commits,
-                get_pr_metadata=get_pr_meta,
-                resolve_pr_number=resolve_pr_num,
-                is_zero_diff_bridge_commit=is_bridge,
-            ),
-        )
+        commit_shas = commit_shas[:effective_max]
         partial_batch = len(commit_shas) < total_pending
     cut_sha = commit_shas[-1] if partial_batch else None
     if cut_sha and not bridge_expanded:
@@ -388,22 +375,9 @@ def _audit_with_isolation_slot_budget(
     while cursor < max_scan and len(verified) < effective_max:
         need = effective_max - len(verified)
         next_end = min(max_scan, cursor + need)
-        expanded = enforce_atomic_max_commits_prefix(
-            pending,
-            next_end,
-            repo_dir=tmpdir,
-            fetch_commit_comments=lambda tail_sha: fetch_tail_commit_comments(
-                tail_sha,
-                get_subject=get_subject,
-                extract_pr_numbers=extract_pr_numbers_from_commits,
-                get_pr_metadata=get_pr_meta,
-                resolve_pr_number=resolve_pr_num,
-                is_zero_diff_bridge_commit=is_bridge,
-            ),
-        )
+        expanded = pending[:next_end]
         if len(expanded) <= cursor:
             break
-        # Audit full expanded prefix so cross-commit forward-fix superseding sees prior unverified commits.
         commit_shas = list(expanded)
         verified, unverified = run_audit_fn(commit_shas)
         cursor = len(commit_shas)

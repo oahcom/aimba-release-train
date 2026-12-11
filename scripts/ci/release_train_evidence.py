@@ -24,7 +24,6 @@ from release_train_evidence_schema import (
     _GLOBAL_CONFLICT_RE, _HARD_VETO_RE, _NARRATIVE_CONFLICT_RE,
     _crbo, _evcb, _has_global_conflict, _has_hard_veto, _rsr, _vrbo,
 )
-from release_train_forward_fix import parse_supersedes_commits, verify_supersedes_prompt_binding
 
 REVIEW_EVIDENCE_RE = re.compile(r"<!--\s*AIMBA_REVIEW_EVIDENCE:\s*(\{.*?\})\s*-->")
 DEFAULT_SESSION_DB = "/var/lib/so-mcp/work-items.sqlite3"
@@ -439,12 +438,6 @@ def extract_reviewer_receipt_from_sqlite(
     )
     if not ok_prompt:
         return None, prompt_err
-    ok_sup, sup_err = verify_supersedes_prompt_binding(
-        latest_prompt_text, supersedes_commits or (), role=role, sid=sid,
-        integration_commit_sha=(integration_commit_sha or None),
-    )
-    if not ok_sup:
-        return None, sup_err
     actual_p_sha, r_sha, digest_err = validate_reviewer_receipt_digests(
         latest_prompt_text, latest_res_obj, role=role, sid=sid,
         expected_prompt_sha256=expected_prompt_sha256, expected_reply_sha256=expected_reply_sha256,
@@ -557,17 +550,10 @@ def verify_review_evidence(
             if not ok_schema:
                 first_failure = first_failure or schema_err
                 continue
-            sup_shas, sup_err = parse_supersedes_commits(obj.get("supersedes_commits"), self_sha=head_sha)
-            if sup_err is not None:
-                first_failure = first_failure or sup_err
-                continue
-            if sup_shas and session_verifier is None:
-                first_failure = first_failure or "supersedes_commits requires session_verifier to prove dual-SHA 2/2 review binding"
-                continue
             if session_verifier is not None:
                 ev_map = build_session_verifier_evidence(
                     obj, worker=worker, rev1=rev1, rev2=rev2, pr_number=pr_number,
-                    repo=repo, sup_shas=sup_shas, integration_commit_sha=integration_commit_sha,
+                    repo=repo, sup_shas=(), integration_commit_sha=integration_commit_sha,
                 )
                 ok_s, s_reason = session_verifier(ev_map, head_sha)
                 if not ok_s:

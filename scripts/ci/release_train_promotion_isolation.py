@@ -15,18 +15,12 @@ _CI_DIR = str(Path(__file__).resolve().parent)
 if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
-from release_train_forward_fix import (
-    expand_rejected_prs_for_atomic_bundles,
-    group_atomic_candidate_units,
-)
 from release_train_git_utils import _HEX40_RE, _require_hex40, _run_git
 from release_train_integration import replay_verified_commits
 from release_train_integration_evidence import _patch_id
 from release_train_owner_rejection import (
     extract_owner_rejection_metadata,
     isolate_and_replay_remaining_prs,
-    isolate_and_replay_with_cascade_recovery,
-    prescreen_manifest_base_pointers,
     validate_rejection_decision,
 )
 from release_train_selection import bisect_batch
@@ -87,41 +81,6 @@ def _can_fast_forward_prefix(
         return None
     actual = [line.strip().lower() for line in rev.stdout.splitlines() if line.strip()]
     return tip_sha if actual == normalized else None
-
-
-def _find_patch_equivalent_staging_tip(
-    repo_dir: str,
-    base_sha: str,
-    subset_shas: Sequence[str],
-    reusable_staging_shas: Sequence[str],
-    *,
-    patch_id_fn: Callable[[str, str], Optional[str]] = _patch_id,
-) -> Optional[str]:
-    """Return an existing remote staging tip SHA if base_sha..tip has the exact ordered patch-ids of subset_shas."""
-    if not subset_shas or not reusable_staging_shas:
-        return None
-    expected_pids = [patch_id_fn(s, repo_dir) for s in subset_shas]
-    if any(p is None for p in expected_pids):
-        return None
-    for raw_tip in reusable_staging_shas:
-        tip = str(raw_tip or "").strip().lower()
-        if not _HEX40_RE.fullmatch(tip):
-            continue
-        if _run_git(repo_dir, ["merge-base", "--is-ancestor", base_sha, tip]).returncode != 0:
-            continue
-        merges = _run_git(repo_dir, ["rev-list", "--merges", f"{base_sha}..{tip}"])
-        if merges.returncode != 0 or merges.stdout.strip():
-            continue
-        rev = _run_git(repo_dir, ["rev-list", "--first-parent", "--reverse", f"{base_sha}..{tip}"])
-        if rev.returncode != 0:
-            continue
-        actual_shas = [line.strip().lower() for line in rev.stdout.splitlines() if line.strip()]
-        if len(actual_shas) != len(expected_pids):
-            continue
-        actual_pids = [patch_id_fn(s, repo_dir) for s in actual_shas]
-        if actual_pids == expected_pids:
-            return tip
-    return None
 
 
 def _checkout_reset_staging(repo_dir: str, staging_branch: str, target_sha: str) -> None:
@@ -230,59 +189,28 @@ def _resolve_playable_atomic_units(
     isolated_failure_cls: type,
     patch_id_fn: Callable[[str, str], Optional[str]] = _patch_id,
 ) -> Tuple[List[Tuple[Any, ...]], Dict[Tuple[int, str], List[str]], List[Any]]:
-    """Group candidates into atomic units and resolve playable commit SHAs per candidate."""
+    """Resolve playable commit SHAs per candidate."""
     candidate_commits: Dict[Tuple[int, str], List[str]] = {}
     atomic_units: List[Tuple[Any, ...]] = []
     ejected: List[Any] = []
     skip_pids = set(promoted_patch_ids or ())
 
-    for unit in group_atomic_candidate_units(candidates, repo_dir=repo_dir):
-        unit_shas: Dict[Tuple[int, str], List[str]] = {}
-        unit_errors: Dict[Tuple[int, str], str] = {}
-        empty_members: List[Any] = []
-        for cand in unit:
-            shas, err = resolve_candidate_commits_fn(
-                repo_dir, cand, clean_base, exclude_refs=exclude_refs
+    for cand in candidates:
+        shas, err = resolve_candidate_commits_fn(
+            repo_dir, cand, clean_base, exclude_refs=exclude_refs
+        )
+        if err is not None:
+            ejected.append(
+                isolated_failure_cls(
+                    pr_number=cand.pr_number, sha=cand.sha, stage="replay", reason=err
+                )
             )
-            if err is not None:
-                unit_errors[(cand.pr_number, cand.sha.lower())] = err
-                continue
-            shas = _filter_playable_candidate_commits(repo_dir, cand, shas, skip_pids, patch_id_fn)
-            if not shas:
-                empty_members.append(cand)
-                continue
-            unit_shas[(cand.pr_number, cand.sha.lower())] = shas
-
-        if unit_errors:
-            bundle_reason = "; ".join(f"#{pr}: {r}" for (pr, _), r in unit_errors.items())
-            for cand in unit:
-                reason = (
-                    unit_errors.get((cand.pr_number, cand.sha.lower()))
-                    or f"atomic_bundle_aborted: {bundle_reason}"
-                )
-                ejected.append(
-                    isolated_failure_cls(
-                        pr_number=cand.pr_number, sha=cand.sha, stage="replay", reason=reason
-                    )
-                )
             continue
-
-        if empty_members:
-            if unit_shas:
-                missing_prs = ", ".join(f"#{c.pr_number}" for c in empty_members)
-                for cand in unit:
-                    ejected.append(
-                        isolated_failure_cls(
-                            pr_number=cand.pr_number,
-                            sha=cand.sha,
-                            stage="replay",
-                            reason=f"atomic_bundle_aborted: member(s) {missing_prs} resolved to zero playable commits",
-                        )
-                    )
+        shas = _filter_playable_candidate_commits(repo_dir, cand, shas, skip_pids, patch_id_fn)
+        if not shas:
             continue
-
-        candidate_commits.update(unit_shas)
-        atomic_units.append(unit)
+        candidate_commits[(cand.pr_number, cand.sha.lower())] = shas
+        atomic_units.append((cand,))
 
     return atomic_units, candidate_commits, ejected
 
@@ -294,11 +222,9 @@ def _probe_promotion_subset(
     staging_branch: str,
     chunk_base: str,
     candidate_commits: Dict[Tuple[int, str], List[str]],
-    reusable_staging_shas: Sequence[str],
     verify_candidate_ci: Callable[[str, Sequence[Any]], Tuple[bool, List[str]]],
     conflict_shas: Set[str],
     conflict_prs: Set[int],
-    patch_id_fn: Callable[[str, str], Optional[str]] = _patch_id,
 ) -> Tuple[bool, List[str], Optional[str]]:
     """Replay or fast-forward a candidate subset on staging_branch and run CI verification."""
     _checkout_reset_staging(repo_dir, staging_branch, chunk_base)
@@ -308,10 +234,6 @@ def _probe_promotion_subset(
         for csha in candidate_commits[(c.pr_number, c.sha.lower())]
     ]
     ff_tip = _can_fast_forward_prefix(repo_dir, chunk_base, subset_shas)
-    if ff_tip is None and reusable_staging_shas:
-        ff_tip = _find_patch_equivalent_staging_tip(
-            repo_dir, chunk_base, subset_shas, reusable_staging_shas, patch_id_fn=patch_id_fn
-        )
 
     if ff_tip is not None:
         _checkout_reset_staging(repo_dir, staging_branch, ff_tip)
@@ -363,10 +285,8 @@ def _run_chunk_bisect_and_verify(
     candidate_commits: Dict[Tuple[int, str], List[str]],
     orig_order: Dict[Tuple[int, str], int],
     total_candidates: int,
-    reusable_staging_shas: Sequence[str],
     verify_candidate_ci: Callable[[str, Sequence[Any]], Tuple[bool, List[str]]],
     isolated_failure_cls: type,
-    patch_id_fn: Callable[[str, str], Optional[str]] = _patch_id,
 ) -> Tuple[str, List[Any], List[Any]]:
     """Bisect one chunk of atomic units and return (next_base, accepted_items, ejected_failures)."""
     conflict_shas: Set[str] = set()
@@ -385,11 +305,9 @@ def _run_chunk_bisect_and_verify(
             staging_branch=staging_branch,
             chunk_base=chunk_base,
             candidate_commits=candidate_commits,
-            reusable_staging_shas=reusable_staging_shas,
             verify_candidate_ci=verify_candidate_ci,
             conflict_shas=conflict_shas,
             conflict_prs=conflict_prs,
-            patch_id_fn=patch_id_fn,
         )
 
     ok_units, bad_units, probe_cache = run_bisect_probe(
@@ -432,11 +350,9 @@ def _run_chunk_bisect_and_verify(
         staging_branch=staging_branch,
         chunk_base=chunk_base,
         candidate_commits=candidate_commits,
-        reusable_staging_shas=reusable_staging_shas,
         verify_candidate_ci=verify_candidate_ci,
         conflict_shas=conflict_shas,
         conflict_prs=conflict_prs,
-        patch_id_fn=patch_id_fn,
     )
     if not comb_ok or not comb_sha:
         _checkout_reset_staging(repo_dir, staging_branch, chunk_base)
@@ -490,51 +406,6 @@ def _restore_checkout_and_delete_staging(
         )
 
 
-def _apply_manifest_prescreen(
-    verified: List[Any],
-    *,
-    main_before: str,
-    staging_branch: str,
-    repo_dir: str,
-    resolve_candidate_commits_fn: Callable[..., Tuple[List[str], Optional[str]]],
-    exclude_refs: Sequence[str],
-    promoted_patch_ids: Set[str],
-    all_ejected: List[Any],
-    diagnostics: List[str],
-    isolated_failure_cls: type,
-) -> List[Any]:
-    """Run local manifest base-pointer prescreen and record any isolated PRs."""
-    surviving, hygiene_isolated = prescreen_manifest_base_pointers(
-        verified,
-        base_sha=main_before,
-        staging_branch=staging_branch,
-        repo_dir=repo_dir,
-        resolve_candidate_commits=resolve_candidate_commits_fn,
-        exclude_refs=exclude_refs,
-        promoted_patch_ids=promoted_patch_ids,
-    )
-    if hygiene_isolated:
-        for h_item in hygiene_isolated:
-            all_ejected.append(
-                isolated_failure_cls(
-                    pr_number=int(h_item["pr_number"]),
-                    sha=str(h_item.get("sha") or ""),
-                    stage=str(h_item.get("stage") or "hygiene"),
-                    reason=str(h_item.get("reason") or "manifest_base_pointer_policy"),
-                )
-            )
-        diagnostics.append(
-            "manifest_base_pointer_prescreen_isolated="
-            + ",".join(f"#{int(it['pr_number'])}" for it in hygiene_isolated)
-        )
-        print(
-            "INFO: local manifest base-pointer prescreen isolated PR(s): "
-            + ", ".join(f"#{int(it['pr_number'])}" for it in hygiene_isolated),
-            file=sys.stderr,
-        )
-    return surviving
-
-
 def _record_owner_rejections(
     actionable_rejected: Sequence[int],
     approval_decision: Any,
@@ -582,40 +453,8 @@ def _replay_after_owner_reject(
     resolve_candidate_commits_fn: Callable[..., Tuple[List[str], Optional[str]]],
     exclude_refs: Sequence[str],
     promoted_patch_ids: Set[str],
-    isolate_owner_replay_conflicts: bool,
-    review_round: int,
-    all_ejected: List[Any],
-    diagnostics: List[str],
-    isolated_failure_cls: type,
 ) -> Tuple[str, List[Any]]:
-    """Rebuild staging head after removing owner-rejected PRs (with optional cascade recovery)."""
-    if isolate_owner_replay_conflicts:
-        target_sha, remaining, cascade_isolated = isolate_and_replay_with_cascade_recovery(
-            accepted_candidates,
-            rejected_prs=actionable_rejected,
-            base_sha=main_before,
-            staging_branch=staging_branch,
-            repo_dir=repo_dir,
-            resolve_candidate_commits=resolve_candidate_commits_fn,
-            exclude_refs=exclude_refs,
-            promoted_patch_ids=promoted_patch_ids,
-        )
-        for c_item in cascade_isolated:
-            all_ejected.append(
-                isolated_failure_cls(
-                    pr_number=int(c_item["pr_number"]),
-                    sha=str(c_item.get("sha") or ""),
-                    stage=str(c_item.get("stage") or "replay"),
-                    reason=str(c_item.get("reason") or "replay_conflict_cascade"),
-                )
-            )
-        if cascade_isolated:
-            diagnostics.append(
-                f"owner_reject_round_{review_round}_cascade="
-                + ",".join(f"#{int(it['pr_number'])}" for it in cascade_isolated)
-            )
-        return target_sha, remaining
-
+    """Rebuild staging head after removing owner-rejected PRs."""
     return isolate_and_replay_remaining_prs(
         accepted_candidates,
         rejected_prs=actionable_rejected,
@@ -648,7 +487,6 @@ def _run_owner_approval_isolation_loop(
     partial_batch: bool,
     isolated_integrated: bool,
     max_owner_reject_rounds: int,
-    isolate_owner_replay_conflicts: bool,
     resolve_candidate_commits_fn: Callable[..., Tuple[List[str], Optional[str]]],
     invoke_owner_approval_fn: Callable[..., Tuple[str, Any, Sequence[int]]],
     guard_main_unchanged_fn: Callable[..., None],
@@ -699,12 +537,6 @@ def _run_owner_approval_isolation_loop(
             approval_decision,
             active_pr_numbers=accepted_prs,
         )
-        if not batch_block:
-            actionable_rejected = expand_rejected_prs_for_atomic_bundles(
-                actionable_rejected,
-                accepted_candidates,
-                repo_dir=repo_dir,
-            )
         if batch_block:
             diagnostics.append("owner_batch_block")
             early = unpromoted_result_fn(
@@ -746,11 +578,6 @@ def _run_owner_approval_isolation_loop(
             resolve_candidate_commits_fn=resolve_candidate_commits_fn,
             exclude_refs=exclude_refs,
             promoted_patch_ids=promoted_patch_ids,
-            isolate_owner_replay_conflicts=isolate_owner_replay_conflicts,
-            review_round=review_round,
-            all_ejected=all_ejected,
-            diagnostics=diagnostics,
-            isolated_failure_cls=isolated_failure_cls,
         )
         accepted_prs = [c.pr_number for c in accepted_candidates]
         if not accepted_candidates or target_sha == main_before:
