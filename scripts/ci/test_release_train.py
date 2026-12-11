@@ -1199,7 +1199,12 @@ class ReleaseTrainTests(unittest.TestCase):
                 return result
 
             def _mk_block(owner: str, sha: str, sid: str, verdict: str = "APPROVE", rej: str = "none") -> str:
+                q_block = "\n".join(
+                    f"- Q{i}: Verified raw diff, invariants, and test logs for owner {owner}."
+                    for i in range(1, 12)
+                )
                 return (
+                    f"{q_block}\n\n"
                     f"AIMBA_RELEASE_APPROVAL:\nowner: {owner}\nrelease_sha: {sha}\n"
                     f"session_id: {sid}\nverdict: {verdict}\nrejected_prs: {rej}\nsummary: Storage transaction and rollback invariants verified.\n"
                 )

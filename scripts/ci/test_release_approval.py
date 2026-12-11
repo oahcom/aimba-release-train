@@ -873,7 +873,7 @@ class ReleaseApprovalTestCase(unittest.TestCase):
         }
         self.assertEqual(
             self.config.get("global_contract_path"),
-            "14-ai-development/prompts/global/chatgpt-session-contract-v2.en.md",
+            "14-ai-development/prompts/global/chatgpt-session-contract-v2.zh-CN.md",
         )
         for owner_id, expected_name in expected_versions.items():
             prompt_rel = self.config["owners"][owner_id]["prompt_path"]
