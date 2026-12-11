@@ -7,7 +7,6 @@ import unittest
 from datetime import datetime, timezone
 
 from scripts.ci.release_train import (
-    CandidatePR,
     READY_LABEL,
     REQUIRED_CHECKS,
     bisect_batch,
@@ -15,7 +14,6 @@ from scripts.ci.release_train import (
     daily_release_tag,
     evaluate_checks,
     format_release_notes,
-    verify_review_evidence,
 )
 
 
