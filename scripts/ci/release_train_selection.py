@@ -20,6 +20,7 @@ from release_train_evidence import verify_review_evidence
 from release_train_evidence_schema import resolve_selection_commit_timestamp
 from release_train_integration import (
     IntegrationAuditBlockedError,
+    _is_clean_main_convergence_merge,
     _zero_diff_bridge_release_parent,
 )
 from release_train_selection_replay import (
@@ -399,6 +400,11 @@ def audit_and_replay_integration_branch(
     )
     mb_target = raw_commit_shas[0] if raw_commit_shas else integration_ref
     already_replayed_shas = _find_already_replayed_shas(gh, tmpdir, main_sha, mb_target)
+    for sha in raw_commit_shas:
+        if sha not in already_replayed_shas and _is_clean_main_convergence_merge(
+            sha, repo_dir=tmpdir, main_sha=main_sha,
+        ):
+            already_replayed_shas.add(sha)
     get_pr_meta = lambda pr_num: lookup_cache.get_pr_metadata(pr_num, gh.get_pr_metadata_for_integration_audit)
     rate_limit_fn = lambda: json.loads(gh._run(["gh", "api", "rate_limit"]))
     resolve_pr_num = lambda s: lookup_cache.resolve_pr_number(
@@ -449,7 +455,7 @@ def audit_and_replay_integration_branch(
         isolate_unverified=isolate_unverified, get_pr_meta=get_pr_meta,
         ejected=ejected, partial_batch=partial_batch, batch_state=batch_state,
     )
-    skipped_bridge = len(verified_integrated) < len(integrated_commits)
+    skipped_bridge = len(verified_integrated) < len(integrated_commits) or bool(already_replayed_shas)
     staging_integration_ref = (
         None if (skipped_bridge or bool(isolated_unverified)) else (cut_sha if partial_batch else integration_ref)
     )

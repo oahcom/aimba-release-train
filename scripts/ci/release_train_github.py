@@ -307,7 +307,7 @@ class GitHubCLI:
         out = self._run_with_transient_retry(["gh", "api", f"repos/{self.repo}/branches/{urllib.parse.quote(branch, safe='')}/protection"])
         return json.loads(out)
 
-    def _update_protection(self, branch: str, *, allow_force: Optional[bool], locked: bool) -> None:
+    def _update_protection(self, branch: str, *, allow_force: Optional[bool], locked: bool, allow_merge_commit: Optional[bool] = None) -> None:
         if self.dry_run:
             return
         cur = self.get_branch_protection(branch)
@@ -321,7 +321,7 @@ class GitHubCLI:
             "enforce_admins": bool((cur.get("enforce_admins") or {}).get("enabled", True)),
             "required_pull_request_reviews": None,
             "restrictions": None,
-            "required_linear_history": bool((cur.get("required_linear_history") or {}).get("enabled", False)),
+            "required_linear_history": (not allow_merge_commit) if allow_merge_commit is not None else bool((cur.get("required_linear_history") or {}).get("enabled", False)),
             "allow_force_pushes": (
                 allow_force
                 if allow_force is not None
@@ -342,18 +342,20 @@ class GitHubCLI:
         self._update_protection(branch, allow_force=None, locked=locked)
 
     @contextlib.contextmanager
-    def brief_unlock(self, branch: str, *, allow_force_push: bool = False) -> Iterator[None]:
+    def brief_unlock(self, branch: str, *, allow_force_push: bool = False, allow_merge_commit: bool = False) -> Iterator[None]:
         if self.dry_run:
             yield
             return
+        merge_unlock = {"allow_merge_commit": True} if allow_merge_commit else {}
+        merge_relock = {"allow_merge_commit": False} if allow_merge_commit else {}
         try:
-            self._update_protection(branch, allow_force=True if allow_force_push else None, locked=False)
+            self._update_protection(branch, allow_force=True if allow_force_push else None, locked=False, **merge_unlock)
             yield
         finally:
             last_exc: Optional[Exception] = None
             for attempt in range(3):
                 try:
-                    self._update_protection(branch, allow_force=False if allow_force_push else None, locked=True)
+                    self._update_protection(branch, allow_force=False if allow_force_push else None, locked=True, **merge_relock)
                     last_exc = None
                     break
                 except Exception as exc:

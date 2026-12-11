@@ -1,6 +1,7 @@
 """Idempotent Phase 2 promotion shared by normal execution and recovery."""
 from __future__ import annotations
 
+import inspect
 import re
 import subprocess
 import sys
@@ -189,6 +190,84 @@ def _verify_today_snapshot_before_main_push(
         raise TodayBranchSnapshotDriftError(drift_reason)
 
 
+def _brief_unlock_for_merge(gh: Any, branch: str) -> Any:
+    """Unlock branch allowing merge commits if gh.brief_unlock supports allow_merge_commit."""
+    try:
+        params = inspect.signature(gh.brief_unlock).parameters
+    except (TypeError, ValueError):
+        params = {}
+    if "allow_merge_commit" in params:
+        return gh.brief_unlock(branch, allow_force_push=False, allow_merge_commit=True)
+    return gh.brief_unlock(branch, allow_force_push=False)
+
+
+def _merge_main_into_today_branch(
+    gh: Any,
+    cwd: str,
+    today_branch: str,
+    live_today_sha: str,
+    target_sha: str,
+) -> bool:
+    """Converge a diverged release branch by merging main (target_sha) into today_branch."""
+    prev_head = subprocess.run(
+        ["git", "symbolic-ref", "-q", "--short", "HEAD"],
+        cwd=cwd, capture_output=True, text=True, timeout=60,
+    )
+    restore_ref = prev_head.stdout.strip() if prev_head.returncode == 0 else None
+    if not restore_ref:
+        rev = subprocess.run(
+            ["git", "rev-parse", "--verify", "HEAD"],
+            cwd=cwd, capture_output=True, text=True, timeout=60,
+        )
+        restore_ref = rev.stdout.strip() if rev.returncode == 0 else None
+    try:
+        co = subprocess.run(
+            ["git", "checkout", "--detach", live_today_sha],
+            cwd=cwd, capture_output=True, text=True, timeout=120,
+        )
+        if co.returncode != 0:
+            print(
+                f"WARNING: could not checkout {today_branch} ({live_today_sha[:12]}) "
+                f"for merge convergence: {co.stderr.strip()}",
+                file=sys.stderr,
+            )
+            return False
+        merge = subprocess.run(
+            [
+                "git", "merge", "--no-ff", "--no-edit",
+                "-m", f"chore(release-train): merge main ({target_sha[:12]}) into {today_branch}",
+                target_sha,
+            ],
+            cwd=cwd, capture_output=True, text=True, timeout=120,
+        )
+        if merge.returncode != 0:
+            subprocess.run(["git", "merge", "--abort"], cwd=cwd, capture_output=True, text=True, timeout=60)
+            print(
+                f"WARNING: merge main ({target_sha[:12]}) into {today_branch} ({live_today_sha[:12]}) "
+                f"had conflicts; aborted merge and preserved {today_branch}: "
+                f"{(merge.stderr or merge.stdout).strip()}",
+                file=sys.stderr,
+            )
+            return False
+        merged_sha = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=cwd, capture_output=True, text=True, check=True, timeout=60,
+        ).stdout.strip()
+        with _brief_unlock_for_merge(gh, today_branch):
+            gh._git_remote(["push", "origin", f"{merged_sha}:refs/heads/{today_branch}"], cwd=cwd)
+        print(
+            f"[release-train] converged diverged {today_branch} via merge main ({target_sha[:12]}) -> {merged_sha[:12]}",
+            file=sys.stderr,
+        )
+        return True
+    finally:
+        if restore_ref:
+            subprocess.run(
+                ["git", "checkout", "-q", restore_ref],
+                cwd=cwd, capture_output=True, text=True, timeout=60,
+            )
+
+
 def run_phase2_promotion(
     gh: Any,
     cwd: str,
@@ -286,14 +365,9 @@ def run_phase2_promotion(
                 if reverse_ancestor.returncode == 0:
                     pass  # today_branch already contains target_sha; never move it backwards.
                 elif reverse_ancestor.returncode == 1:
-                    if partial_batch:
-                        pass  # Prefix sub-batch: preserve remaining unpromoted commits on today_branch.
-                    else:
-                        with gh.brief_unlock(today_branch, allow_force_push=True):
-                            gh._git_remote([
-                                "push", f"--force-with-lease=refs/heads/{today_branch}:{live_today_sha}",
-                                "origin", f"{target_sha}:refs/heads/{today_branch}",
-                            ], cwd=cwd)
+                    _merge_main_into_today_branch(
+                        gh, cwd, today_branch, live_today_sha, target_sha,
+                    )
                 else:
                     raise RuntimeError(
                         f"Phase 2 aborted: cannot verify reverse {today_branch} ancestry "
