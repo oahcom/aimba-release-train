@@ -757,6 +757,112 @@ class LocalGitReplayTests(unittest.TestCase):
             self.assertEqual((clone / "clean.txt").read_text(), "release payload\n")
             self.assertEqual(self._ok(clone, "status", "--porcelain"), "")
 
+    def test_merge_tree_precheck_skips_commit_that_would_conflict_on_release_merge(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="release-merge-tree-") as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            self._ok(repo, "init", "-b", "main")
+            self._ok(repo, "config", "user.name", "Tester")
+            self._ok(repo, "config", "user.email", "tester@example.com")
+            (repo / "shared.txt").write_text("v0\n")
+            self._ok(repo, "add", ".")
+            self._ok(repo, "commit", "-m", "base")
+            main_sha = self._ok(repo, "rev-parse", "HEAD")
+
+            # release has C1 (v0->v1), C2 (v1->v2 on same line, not in batch), C3 (unrelated clean.txt)
+            self._ok(repo, "checkout", "-b", "release/2026-12-11")
+            (repo / "shared.txt").write_text("v1\n")
+            self._ok(repo, "commit", "-am", "PR #201")
+            c1 = self._ok(repo, "rev-parse", "HEAD")
+            (repo / "shared.txt").write_text("v2\n")
+            self._ok(repo, "commit", "-am", "PR #202")
+            (repo / "clean.txt").write_text("clean\n")
+            self._ok(repo, "add", ".")
+            self._ok(repo, "commit", "-m", "PR #203")
+            c3 = self._ok(repo, "rev-parse", "HEAD")
+            release_sha = self._ok(repo, "rev-parse", "HEAD")
+
+            # Cherry-picking C1 alone onto main would conflict when release merges main (v0->v1 vs v0->v2)
+            self._ok(repo, "checkout", "-b", "release-staging/2026-12-11", main_sha)
+            verified = [
+                {"commit": {"sha": c1}, "pr_number": 201},
+                {"commit": {"sha": c3}, "pr_number": 203},
+            ]
+            replayed, ejected = replay_verified_commits(
+                verified, lambda args: self._git(repo, *args), convergence_ref=release_sha,
+            )
+            self.assertEqual([item["pr_number"] for item in replayed], [203])
+            self.assertEqual(len(ejected), 1)
+            self.assertEqual(ejected[0]["number"], 201)
+            self.assertIn("merge_back_conflict_with_release_branch", ejected[0]["reason"])
+            self.assertIn("shared.txt", ejected[0]["reason"])
+            # Resulting staging HEAD merges cleanly back into release
+            staging_head = self._ok(repo, "rev-parse", "HEAD")
+            mt = self._git(repo, "merge-tree", "--write-tree", release_sha, staging_head)
+            self.assertEqual(mt.returncode, 0)
+
+    def test_top_up_replayed_slots_counts_only_successful_cherry_picks(self) -> None:
+        from scripts.ci.release_train_selection_replay import _top_up_replayed_slots
+
+        with tempfile.TemporaryDirectory(prefix="release-top-up-") as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            self._ok(repo, "init", "-b", "main")
+            self._ok(repo, "config", "user.name", "Tester")
+            self._ok(repo, "config", "user.email", "tester@example.com")
+            (repo / "shared.txt").write_text("v0\n")
+            self._ok(repo, "add", ".")
+            self._ok(repo, "commit", "-m", "base")
+            main_sha = self._ok(repo, "rev-parse", "HEAD")
+
+            self._ok(repo, "checkout", "-b", "release/2026-12-11")
+            (repo / "shared.txt").write_text("v1\n")
+            self._ok(repo, "commit", "-am", "PR #301")
+            c1 = self._ok(repo, "rev-parse", "HEAD")
+            (repo / "shared.txt").write_text("v2\n")
+            self._ok(repo, "commit", "-am", "PR #302")
+            c2 = self._ok(repo, "rev-parse", "HEAD")
+            (repo / "ok1.txt").write_text("1\n")
+            self._ok(repo, "add", ".")
+            self._ok(repo, "commit", "-m", "PR #303")
+            c3 = self._ok(repo, "rev-parse", "HEAD")
+            (repo / "ok2.txt").write_text("2\n")
+            self._ok(repo, "add", ".")
+            self._ok(repo, "commit", "-m", "PR #304")
+            c4 = self._ok(repo, "rev-parse", "HEAD")
+            (repo / "ok3.txt").write_text("3\n")
+            self._ok(repo, "add", ".")
+            self._ok(repo, "commit", "-m", "PR #305")
+            c5 = self._ok(repo, "rev-parse", "HEAD")
+            release_sha = c5
+
+            # Initial slice of size 2 = [c1, c2]: c1 fails merge-tree, c2 fails cherry-pick -> 0 replayed
+            self._ok(repo, "checkout", "-b", "release-staging/2026-12-11", main_sha)
+            run_git = lambda args: self._git(repo, *args)
+            by_sha = {c1: 301, c2: 302, c3: 303, c4: 304, c5: 305}
+            replayed, ejected = replay_verified_commits(
+                [{"commit": {"sha": c1}, "pr_number": 301}, {"commit": {"sha": c2}, "pr_number": 302}],
+                run_git,
+                convergence_ref=release_sha,
+            )
+            self.assertEqual(replayed, [])
+            self.assertEqual(len(ejected), 2)
+
+            batch_state = {"partial_batch": True, "selected_commits": 2}
+            new_head = _top_up_replayed_slots(
+                None, str(repo), [c1, c2, c3, c4, c5], set(), 2, replayed, ejected,
+                effective_max=2, convergence_ref=release_sha,
+                run_audit_fn=lambda shas: ([{"commit": {"sha": s}, "pr_number": by_sha[s]} for s in shas], []),
+                run_git=run_git, batch_state=batch_state,
+            )
+            self.assertIsNotNone(new_head)
+            self.assertEqual([item["pr_number"] for item in replayed], [303, 304])
+            self.assertEqual(batch_state["selected_commits"], 2)
+            self.assertTrue(batch_state["partial_batch"])
+            self.assertTrue(batch_state["has_isolated_commits"])
+            # Resulting HEAD merges cleanly back into release
+            mt = self._git(repo, "merge-tree", "--write-tree", release_sha, new_head)
+            self.assertEqual(mt.returncode, 0)
 
 
 

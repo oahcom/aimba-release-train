@@ -752,14 +752,44 @@ def fetch_release_branch(
     return sha
 
 
+def _merge_tree_conflicts(
+    convergence_ref: str,
+    candidate_ref: str,
+    run_git: Callable[[Sequence[str]], Any],
+) -> Tuple[Optional[bool], List[str]]:
+    """Return (has_conflict, conflict_files) via in-memory git merge-tree (None if unsupported)."""
+    proc = run_git(["merge-tree", "--write-tree", "--name-only", convergence_ref, candidate_ref])
+    rc = getattr(proc, "returncode", None)
+    if rc == 0:
+        return False, []
+    if rc != 1:
+        return None, []
+    lines = str(getattr(proc, "stdout", "") or "").splitlines()
+    files: List[str] = []
+    for line in lines[1:]:
+        if not line.strip():
+            break
+        files.append(line.strip())
+    return True, files
+
+
 def replay_verified_commits(
     verified: Sequence[Mapping[str, Any]],
     run_git: Callable[[Sequence[str]], Any],
+    *,
+    convergence_ref: Optional[str] = None,
+    max_replayed: int = 0,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Cherry-pick audited commits in order; isolate conflicts and keep later commits eligible."""
     replayed: List[Dict[str, Any]] = []
     ejected: List[Dict[str, Any]] = []
+    check_convergence = False
+    if convergence_ref:
+        base_conflict, _ = _merge_tree_conflicts(convergence_ref, "HEAD", run_git)
+        check_convergence = base_conflict is False
     for item in verified:
+        if max_replayed > 0 and len(replayed) >= max_replayed:
+            break
         commit = item.get("commit")
         sha = str(commit.get("sha") or "").strip() if isinstance(commit, Mapping) else ""
         number = item.get("pr_number")
@@ -775,6 +805,17 @@ def replay_verified_commits(
             *cp_args,
         ])
         if getattr(proc, "returncode", 1) == 0:
+            if check_convergence and convergence_ref:
+                has_conflict, conflict_files = _merge_tree_conflicts(convergence_ref, "HEAD", run_git)
+                if has_conflict:
+                    run_git(["reset", "--hard", "HEAD~1"])
+                    detail = f": {', '.join(conflict_files[:5])}" if conflict_files else ""
+                    ejected.append({
+                        "number": number,
+                        "commit": sha,
+                        "reason": f"merge_back_conflict_with_release_branch{detail}",
+                    })
+                    continue
             replayed.append(dict(item))
             continue
         run_git(["cherry-pick", "--abort"])
@@ -793,6 +834,7 @@ def initialize_staging_branch(
     *,
     integration_ref: Optional[str] = None,
     has_unverified: bool = False,
+    convergence_ref: Optional[str] = None,
 ) -> Tuple[str, List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Preserve an already-integrated clean release DAG; otherwise replay on main."""
     if integration_ref and not has_unverified:
@@ -813,7 +855,7 @@ def initialize_staging_branch(
     checkout = run_git(["checkout", "-B", staging_branch, main_sha])
     if getattr(checkout, "returncode", 1) != 0:
         raise RuntimeError(f"Could not initialize {staging_branch} at main {main_sha}")
-    replayed, ejected = replay_verified_commits(verified, run_git)
+    replayed, ejected = replay_verified_commits(verified, run_git, convergence_ref=convergence_ref)
     head = run_git(["rev-parse", "HEAD"])
     if getattr(head, "returncode", 1) != 0:
         raise RuntimeError(f"Could not resolve staging HEAD for {staging_branch}")
