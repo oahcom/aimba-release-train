@@ -10,6 +10,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+try:
+    from scripts.ci.release_train_eleven_questions import prompt_requires_eleven_questions
+except ImportError:
+    from release_train_eleven_questions import prompt_requires_eleven_questions  # type: ignore[no-redef]
+
 
 @dataclass(frozen=True)
 class OwnerGateRoundContext:
@@ -191,13 +196,18 @@ def verify_issue_owner_comments(
     approval_diagnostics: List[Dict[str, Any]],
     ra_mod: Any,
     record_diag_fn: Callable[..., None],
+    expected_prompt: str = "",
 ) -> List[Any]:
     """Parse and SQLite-verify Owner approvals for one owner from approval_issue comments."""
     verified: List[Any] = []
+    require_eq = prompt_requires_eleven_questions(expected_prompt)
     for comment in raw_comments:
         body = str(comment.get("body") or "")
         parsed, _parse_reason = ra_mod.parse_owner_approval(
-            body, expected_owner=owner_id, expected_sha=last_good_sha
+            body,
+            expected_owner=owner_id,
+            expected_sha=last_good_sha,
+            require_eleven_questions=require_eq,
         )
         if parsed is None:
             continue
@@ -246,9 +256,8 @@ def collect_issue_owner_approvals(
     stage1_backup_collected: List[Any] = []
     stage1_backup_ok = True
     for oid in ctx.impacted_module_owners:
-        expected_p_sha = hashlib.sha256(
-            build_round_owner_prompt(ctx, oid, ra_mod=ra_mod).encode("utf-8")
-        ).hexdigest()
+        owner_prompt = build_round_owner_prompt(ctx, oid, ra_mod=ra_mod)
+        expected_p_sha = hashlib.sha256(owner_prompt.encode("utf-8")).hexdigest()
         oid_approvals = verify_issue_owner_comments(
             raw_comments,
             owner_id=oid,
@@ -261,6 +270,7 @@ def collect_issue_owner_approvals(
             approval_diagnostics=approval_diagnostics,
             ra_mod=ra_mod,
             record_diag_fn=record_diag_fn,
+            expected_prompt=owner_prompt,
         )
         collected.extend(oid_approvals)
         if not oid_approvals or any(ap.verdict != "APPROVE" for ap in oid_approvals):
@@ -289,6 +299,7 @@ def collect_issue_owner_approvals(
                 approval_diagnostics=approval_diagnostics,
                 ra_mod=ra_mod,
                 record_diag_fn=record_diag_fn,
+                expected_prompt=chief_prompt,
             )
         )
     return collected
