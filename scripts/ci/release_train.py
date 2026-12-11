@@ -317,6 +317,51 @@ def run_release_train(
                         write_tx_checkpoint_fn=_write_tx_checkpoint, clear_tx_checkpoint_fn=_clear_tx_checkpoint,
                         run_phase2_promotion_fn=run_phase2_promotion, promote_fn=promote_approved_candidates,
                     )
+                    if (
+                        prefix_truncated
+                        and eligible
+                        and not promoted
+                        and not accepted
+                        and approval_decision is None
+                    ):
+                        partial_batch = True
+                        fallback_eligible = (
+                            eligible[:effective_max_commits] if effective_max_commits > 0 else eligible
+                        )
+                        print(
+                            "INFO: truncated integration prefix yielded 0 surviving PRs after prescreen/isolation; "
+                            f"falling back to {len(fallback_eligible)} eligible OPEN PR(s) with partial_batch=True",
+                            file=sys.stderr,
+                        )
+                        gh._run(["git", "checkout", "-B", staging_branch, main_sha], cwd=tmpdir)
+                        last_good_sha, surviving_prs = run_staging_integration_batches(
+                            gh, tmpdir, fallback_eligible, today_branch, main_sha, active_required,
+                            batch_size=batch_size, timeout_per_pr=timeout_per_pr,
+                            push_staging_fn=_push_staging_branch,
+                            wait_for_checks_fn=wait_for_required_checks,
+                            ejected=ejected, bisect_batch_fn=bisect_batch,
+                        )
+                        rehearsal_ctx = RehearsalContext(last_good_sha, tuple(surviving_prs))
+                        if surviving_prs:
+                            (
+                                last_good_sha, accepted, approval_decision, approval_diagnostics,
+                                impacted_module_owners, chief_owner, release_tag, promoted,
+                            ) = run_decoupled_promotion_with_owner_gate(
+                                gh, repo=repo, repo_dir=tmpdir, lock_path=lock_path, today_branch=today_branch,
+                                staging_branch=staging_branch, tag_base=tag_base, main_sha=main_sha,
+                                last_good_sha=last_good_sha, integrated_prs=[], surviving_prs=surviving_prs,
+                                active_required=active_required, timeout_per_pr=timeout_per_pr, batch_size=batch_size,
+                                target_now=target_now, chatgpt_eval_cmd=chatgpt_eval_cmd, approval_issue=approval_issue,
+                                session_db=session_db, ejected=ejected, push_staging_fn=_push_staging_branch,
+                                skipped=skipped, partial_batch=True,
+                                integrated_commit_shas={},
+                                preverified_ci_shas=(),
+                                wait_for_checks_fn=wait_for_required_checks, verify_review_evidence_fn=verify_review_evidence,
+                                session_verifier=sess_verifier, verify_owner_session_fn=verify_owner_session_in_sqlite,
+                                run_owner_approval_gate_fn=run_owner_approval_gate, on_promotion_started=_mark_promotion_started,
+                                write_tx_checkpoint_fn=_write_tx_checkpoint, clear_tx_checkpoint_fn=_clear_tx_checkpoint,
+                                run_phase2_promotion_fn=run_phase2_promotion, promote_fn=promote_approved_candidates,
+                            )
                 else:
                     (
                         last_good_sha, accepted, approval_decision,
