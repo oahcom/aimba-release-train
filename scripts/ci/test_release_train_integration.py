@@ -816,21 +816,24 @@ class LocalGitReplayTests(unittest.TestCase):
             main_sha = self._ok(repo, "rev-parse", "HEAD")
 
             self._ok(repo, "checkout", "-b", "release/2026-12-11")
+            (repo / "dep.txt").write_text("dep0\n")
+            self._ok(repo, "add", ".")
+            self._ok(repo, "commit", "-m", "PR #300")
+            c0 = self._ok(repo, "rev-parse", "HEAD")
             (repo / "shared.txt").write_text("v1\n")
             self._ok(repo, "commit", "-am", "PR #301")
             c1 = self._ok(repo, "rev-parse", "HEAD")
-            (repo / "shared.txt").write_text("v2\n")
+            (repo / "dep.txt").write_text("dep1\n")
             self._ok(repo, "commit", "-am", "PR #302")
             c2 = self._ok(repo, "rev-parse", "HEAD")
-            (repo / "ok1.txt").write_text("1\n")
-            self._ok(repo, "add", ".")
-            self._ok(repo, "commit", "-m", "PR #303")
+            (repo / "shared.txt").write_text("v2\n")
+            self._ok(repo, "commit", "-am", "PR #303")
             c3 = self._ok(repo, "rev-parse", "HEAD")
-            (repo / "ok2.txt").write_text("2\n")
+            (repo / "ok1.txt").write_text("1\n")
             self._ok(repo, "add", ".")
             self._ok(repo, "commit", "-m", "PR #304")
             c4 = self._ok(repo, "rev-parse", "HEAD")
-            (repo / "ok3.txt").write_text("3\n")
+            (repo / "ok2.txt").write_text("2\n")
             self._ok(repo, "add", ".")
             self._ok(repo, "commit", "-m", "PR #305")
             c5 = self._ok(repo, "rev-parse", "HEAD")
@@ -839,7 +842,7 @@ class LocalGitReplayTests(unittest.TestCase):
             # Initial slice of size 2 = [c1, c2]: c1 fails merge-tree, c2 fails cherry-pick -> 0 replayed
             self._ok(repo, "checkout", "-b", "release-staging/2026-12-11", main_sha)
             run_git = lambda args: self._git(repo, *args)
-            by_sha = {c1: 301, c2: 302, c3: 303, c4: 304, c5: 305}
+            by_sha = {c0: 300, c1: 301, c2: 302, c3: 303, c4: 304, c5: 305}
             replayed, ejected = replay_verified_commits(
                 [{"commit": {"sha": c1}, "pr_number": 301}, {"commit": {"sha": c2}, "pr_number": 302}],
                 run_git,
@@ -850,19 +853,85 @@ class LocalGitReplayTests(unittest.TestCase):
 
             batch_state = {"partial_batch": True, "selected_commits": 2}
             new_head = _top_up_replayed_slots(
-                None, str(repo), [c1, c2, c3, c4, c5], set(), 2, replayed, ejected,
+                None, str(repo), [c1, c2, c4, c5], set(), 2, replayed, ejected,
                 effective_max=2, convergence_ref=release_sha,
                 run_audit_fn=lambda shas: ([{"commit": {"sha": s}, "pr_number": by_sha[s]} for s in shas], []),
                 run_git=run_git, batch_state=batch_state,
             )
             self.assertIsNotNone(new_head)
-            self.assertEqual([item["pr_number"] for item in replayed], [303, 304])
+            self.assertEqual([item["pr_number"] for item in replayed], [304, 305])
             self.assertEqual(batch_state["selected_commits"], 2)
             self.assertTrue(batch_state["partial_batch"])
             self.assertTrue(batch_state["has_isolated_commits"])
             # Resulting HEAD merges cleanly back into release
             mt = self._git(repo, "merge-tree", "--write-tree", release_sha, new_head)
             self.assertEqual(mt.returncode, 0)
+
+    def test_batch_merge_tree_allows_original_plus_fix_commit_together(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="release-batch-fix-") as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            self._ok(repo, "init", "-b", "main")
+            self._ok(repo, "config", "user.name", "Tester")
+            self._ok(repo, "config", "user.email", "tester@example.com")
+            (repo / "shared.txt").write_text("v0\n")
+            self._ok(repo, "add", ".")
+            self._ok(repo, "commit", "-m", "base")
+            main_sha = self._ok(repo, "rev-parse", "HEAD")
+
+            # C1 changes v0->v1, C2 (fix) changes v1->v2 on the same line
+            self._ok(repo, "checkout", "-b", "release/2026-12-11")
+            (repo / "shared.txt").write_text("v1\n")
+            self._ok(repo, "commit", "-am", "PR #401")
+            c1 = self._ok(repo, "rev-parse", "HEAD")
+            (repo / "shared.txt").write_text("v2\n")
+            self._ok(repo, "commit", "-am", "PR #402 fix")
+            c2 = self._ok(repo, "rev-parse", "HEAD")
+            release_sha = c2
+
+            self._ok(repo, "checkout", "-b", "release-staging/2026-12-11", main_sha)
+            replayed, ejected = replay_verified_commits(
+                [{"commit": {"sha": c1}, "pr_number": 401}, {"commit": {"sha": c2}, "pr_number": 402}],
+                lambda args: self._git(repo, *args),
+                convergence_ref=release_sha,
+            )
+            self.assertEqual([item["pr_number"] for item in replayed], [401, 402])
+            self.assertEqual(ejected, [])
+            self.assertEqual((repo / "shared.txt").read_text(), "v2\n")
+
+    def test_audit_skips_ejected_label_until_label_is_removed(self) -> None:
+        sha = "a" * 40
+        labels = [{"name": "release-ejected"}]
+        meta = {
+            "number": 501,
+            "state": "MERGED",
+            "mergedAt": "2026-12-11T00:00:00Z",
+            "baseRefName": "release/2026-12-11",
+            "mergeCommit": {"oid": sha},
+            "labels": labels,
+        }
+        verify_calls = []
+        verified, unverified = audit_integrated_commits(
+            [{"sha": sha, "subject": "feat: bad (#501)"}],
+            lambda _n: meta,
+            lambda m: (verify_calls.append(m["number"]), (True, "ok"))[1],
+            integration_branch="release/2026-12-11",
+        )
+        self.assertEqual(verified, [])
+        self.assertEqual(unverified, [])
+        self.assertEqual(verify_calls, [])
+
+        # Once the label is removed, the train audits it again normally
+        labels.clear()
+        verified2, unverified2 = audit_integrated_commits(
+            [{"sha": sha, "subject": "feat: bad (#501)"}],
+            lambda _n: meta,
+            lambda m: (verify_calls.append(m["number"]), (True, "ok"))[1],
+            integration_branch="release/2026-12-11",
+        )
+        self.assertEqual(len(verified2), 1)
+        self.assertEqual(unverified2, [])
+        self.assertEqual(verify_calls, [501])
 
 
 

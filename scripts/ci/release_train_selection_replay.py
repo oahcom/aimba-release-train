@@ -366,7 +366,8 @@ def _audit_with_isolation_slot_budget(
         resolve_pr_num=resolve_pr_num, is_bridge=is_bridge, batch_state=batch_state,
     )
     verified, unverified = run_audit_fn(commit_shas)
-    if not (isolate_unverified and partial_batch and unverified and effective_max > 0):
+    skipped_in_audit = len(verified) + len(unverified) < len(commit_shas)
+    if not (partial_batch and effective_max > 0 and len(verified) < effective_max and ((isolate_unverified and unverified) or skipped_in_audit)):
         return commit_shas, partial_batch, cut_sha, verified, unverified
 
     pending = [sha for sha in raw_commit_shas if sha not in already_replayed_shas]

@@ -100,7 +100,12 @@ from release_train_owner_gate import (
     delete_staging_with_lease, push_staging_with_lease,
     run_owner_approval_gate, run_staging_integration_batches,
 )
-from release_train_phase2 import BranchSelection, resolve_target_release_branch, run_phase2_promotion
+from release_train_phase2 import (
+    BranchSelection,
+    converge_diverged_today_branch,
+    resolve_target_release_branch,
+    run_phase2_promotion,
+)
 from release_train_promotion_entry import promote_approved_candidates, run_decoupled_promotion_with_owner_gate
 from chatgpt_eval_dispatch import _resolve_baseline_digest_path, _verify_baseline_digest
 from release_train_selection import (
@@ -350,6 +355,7 @@ def run_release_train(
                 staging_guard.close()
 
             if not promotion.promoted and preflight.today_branch_exists:
+                converge_diverged_today_branch(gh, tmpdir, today_branch, main_sha)
                 # Normal unpromoted exit: propagate unlock failure loudly; exception unwind uses release_guard.
                 unlock_guard.unlock_if_unpromoted(propagate_errors=True)
 

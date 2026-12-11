@@ -268,6 +268,35 @@ def _merge_main_into_today_branch(
             )
 
 
+def converge_diverged_today_branch(
+    gh: Any,
+    cwd: str,
+    today_branch: str,
+    main_sha: str,
+) -> bool:
+    """Best-effort merge of main into today_branch when diverged, even with 0 promoted PRs."""
+    if not today_branch or not main_sha or len(main_sha.strip()) < 7:
+        return False
+    try:
+        gh._git_remote(["fetch", "origin", today_branch], cwd=cwd)
+        live_today_sha = gh._run(["git", "rev-parse", "FETCH_HEAD"], cwd=cwd).strip()
+    except Exception:
+        return False
+    if not live_today_sha or live_today_sha == main_sha:
+        return False
+    anc = subprocess.run(
+        ["git", "merge-base", "--is-ancestor", live_today_sha, main_sha],
+        cwd=cwd, capture_output=True, text=True, timeout=60,
+    )
+    rev = subprocess.run(
+        ["git", "merge-base", "--is-ancestor", main_sha, live_today_sha],
+        cwd=cwd, capture_output=True, text=True, timeout=60,
+    )
+    if anc.returncode == 1 and rev.returncode == 1:
+        return _merge_main_into_today_branch(gh, cwd, today_branch, live_today_sha, main_sha)
+    return False
+
+
 def run_phase2_promotion(
     gh: Any,
     cwd: str,
