@@ -287,12 +287,18 @@ def run_release_train(
             )
 
             try:
+                defer_phase1b_kw = (
+                    {"defer_ci_to_promotion": True, "rehearsal_base_sha": main_sha}
+                    if defer_ci_to_promotion
+                    else {}
+                )
                 last_good_sha, surviving_prs = run_staging_integration_batches(
                     gh, tmpdir, [] if prefix_truncated else eligible, today_branch, last_good_sha, active_required,
                     batch_size=batch_size, timeout_per_pr=timeout_per_pr,
                     push_staging_fn=_push_staging_branch,
                     wait_for_checks_fn=wait_for_required_checks,
                     ejected=ejected, bisect_batch_fn=bisect_batch,
+                    **defer_phase1b_kw,
                 )
                 rehearsal_ctx = RehearsalContext(last_good_sha, tuple(surviving_prs))
                 _mark_promotion_started = unlock_guard.mark_promotion_started
@@ -340,6 +346,7 @@ def run_release_train(
                             push_staging_fn=_push_staging_branch,
                             wait_for_checks_fn=wait_for_required_checks,
                             ejected=ejected, bisect_batch_fn=bisect_batch,
+                            **defer_phase1b_kw,
                         )
                         rehearsal_ctx = RehearsalContext(last_good_sha, tuple(surviving_prs))
                         if surviving_prs:

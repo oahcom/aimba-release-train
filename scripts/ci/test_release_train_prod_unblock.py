@@ -432,7 +432,7 @@ class TestGeminiNeonAuditHardeningCases(unittest.TestCase):
             self.assertEqual(last_sha, main_sha)
             self.assertEqual(_git(work, "rev-parse", "HEAD"), main_sha)
             self.assertEqual(len(ejected), 2)
-            self.assertIn("merge conflict combining PR #6002", ejected[0]["reason"])
+            self.assertIn("merge conflict on PR #6002", ejected[0]["reason"])
 
     def test_slot_budget_with_already_replayed_cross_commit_supersede_and_full_exhaustion(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -489,6 +489,63 @@ class TestGeminiNeonAuditHardeningCases(unittest.TestCase):
             self.assertEqual([u["commit"]["sha"] for u in unverified], [shas[2]])
             self.assertEqual(batch_state["selected_commits"], 3)
             self.assertFalse(batch_state["partial_batch"])
+
+
+class TestDeferPhase1BStagingCI(unittest.TestCase):
+    def test_defer_ci_to_promotion_skips_phase1b_ci_and_rehearses_against_clean_main(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            _, work, main_sha, rel_sha = _init_diverged_repo(Path(td))
+            today = "release/2026-12-11"
+
+            # Poisoned un-prescreened integrated commit on staging (modifies app.txt)
+            _git(work, "checkout", "-B", "release-staging/poisoned", main_sha)
+            (work / "app.txt").write_text("poisoned-integrated-edit\n", encoding="utf-8")
+            _git(work, "add", "app.txt")
+            _git(work, "commit", "-m", "feat: poisoned integrated (#999)")
+            poisoned_base = _git(work, "rev-parse", "HEAD")
+
+            # Clean open PR #3347 touches app.txt cleanly relative to main/release, would conflict with poisoned_base
+            _git(work, "checkout", "-b", "pr-3347-clean", rel_sha)
+            (work / "app.txt").write_text("clean-open-pr-edit\n", encoding="utf-8")
+            _git(work, "add", "app.txt")
+            _git(work, "commit", "-m", "feat: clean open PR")
+            clean_head = _git(work, "rev-parse", "HEAD")
+            _git(work, "push", "origin", "HEAD:refs/pull/3347/head")
+
+            # Conflicting open PR #3549 conflicts with main itself (shared.md) -> MUST still be caught in Phase 1A!
+            _git(work, "checkout", "-b", "pr-3549-bad", rel_sha)
+            (work / "shared.md").write_text("bad-conflict\n", encoding="utf-8")
+            _git(work, "add", "shared.md")
+            _git(work, "commit", "-m", "feat: conflicting open PR")
+            bad_head = _git(work, "rev-parse", "HEAD")
+            _git(work, "push", "origin", "HEAD:refs/pull/3549/head")
+
+            _git(work, "checkout", "-B", "release-staging/poisoned", poisoned_base)
+            gh = _FakeGH()
+            ejected: List[Dict[str, Any]] = []
+            push_calls: List[int] = []
+            ci_calls: List[str] = []
+            prs = [
+                CandidatePR(3347, "clean", clean_head, "2026-12-11T00:00:00Z", False, [], {}, [], today),
+                CandidatePR(3549, "bad", bad_head, "2026-12-11T00:00:00Z", False, [], {}, [], today),
+            ]
+            last_sha, surviving = rtog.run_staging_integration_batches(
+                gh, str(work), prs, today, poisoned_base, ["ci"],
+                batch_size=4, timeout_per_pr=30, ejected=ejected,
+                push_staging_fn=lambda: push_calls.append(1),
+                wait_for_checks_fn=lambda _fn, sha, **_kw: (ci_calls.append(sha) or True, []),
+                defer_ci_to_promotion=True,
+                rehearsal_base_sha=main_sha,
+            )
+            # Zero Phase 1B pushes or CI waits; #3347 survived cleanly; #3549 caught fail-closed in Phase 1A!
+            self.assertEqual(push_calls, [])
+            self.assertEqual(ci_calls, [])
+            self.assertEqual([p.number for p in surviving], [3347])
+            self.assertEqual(len(ejected), 1)
+            self.assertEqual(ejected[0]["number"], 3549)
+            self.assertEqual(ejected[0]["reason"], "pre_merge_rehearsal_conflict")
+            self.assertEqual(last_sha, poisoned_base)
+            self.assertEqual(_git(work, "rev-parse", "HEAD"), poisoned_base)
 
 
 if __name__ == "__main__":
