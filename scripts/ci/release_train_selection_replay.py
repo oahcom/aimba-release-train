@@ -447,12 +447,14 @@ def _top_up_replayed_slots(
                 raw_csha = uitem.get("commit_sha") or uitem.get("sha") or (
                     commit_obj.get("sha") if isinstance(commit_obj, dict) else commit_obj
                 ) or ""
+                pr_num = uitem.get("pr_number")
+                valid_pr_num = isinstance(pr_num, int) and not isinstance(pr_num, bool) and pr_num > 0
                 entry = {
-                    "number": uitem.get("pr_number") if uitem.get("pr_number") is not None else 0,
+                    "number": pr_num if valid_pr_num else 0,
                     "commit": str(raw_csha),
                     "reason": f"evidence: {uitem.get('reason') or 'evidence verification failed'}",
                 }
-                if uitem.get("pr_number") is not None:
+                if valid_pr_num:
                     replay_ejections.append(entry)
                 elif ejected is not None:
                     ejected.append(entry)

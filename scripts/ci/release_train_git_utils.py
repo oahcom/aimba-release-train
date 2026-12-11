@@ -202,15 +202,25 @@ def merge_tree_conflicts(
     return True, files
 
 
+def _read_head_hex40(run_git: Callable[[Sequence[str]], Any]) -> str:
+    proc = run_git(["rev-parse", "HEAD"])
+    sha = str(getattr(proc, "stdout", "") or "").strip().lower()
+    if getattr(proc, "returncode", 1) == 0 and _HEX40_RE.fullmatch(sha):
+        return sha
+    return ""
+
+
 def _replay_one_commit(
     item: Mapping[str, Any],
     run_git: Callable[[Sequence[str]], Any],
-) -> Tuple[bool, Optional[Dict[str, Any]]]:
+) -> Tuple[str, Optional[Dict[str, Any]]]:
+    """Cherry-pick one commit; returns ('replayed'|'skipped_empty'|'failed', err)."""
     commit = item.get("commit")
     sha = str(commit.get("sha") or "").strip() if isinstance(commit, Mapping) else ""
     number = item.get("pr_number")
     if not sha:
-        return False, {"number": number, "reason": "verified commit has no SHA"}
+        return "failed", {"number": number, "reason": "verified commit has no SHA"}
+    prev_head = _read_head_hex40(run_git)
     parents_proc = run_git(["rev-list", "--parents", "-n", "1", sha])
     is_merge = getattr(parents_proc, "returncode", 1) == 0 and len(str(getattr(parents_proc, "stdout", "") or "").split()) >= 3
     cp_args = ["cherry-pick", "--no-edit", "-x", *(["-m", "1"] if is_merge else []), sha]
@@ -220,7 +230,10 @@ def _replay_one_commit(
         *cp_args,
     ])
     if getattr(proc, "returncode", 1) == 0:
-        return True, None
+        cur_head = _read_head_hex40(run_git)
+        if prev_head and cur_head and cur_head == prev_head:
+            return "skipped_empty", None
+        return "replayed", None
     unmerged = run_git(["diff", "--name-only", "--diff-filter=U"])
     cached = run_git(["diff", "--cached", "--quiet"])
     if (
@@ -230,13 +243,36 @@ def _replay_one_commit(
     ):
         skip = run_git(["cherry-pick", "--skip"])
         if getattr(skip, "returncode", 1) == 0:
-            return True, None
+            return "skipped_empty", None
     run_git(["cherry-pick", "--abort"])
-    return False, {
+    return "failed", {
         "number": number,
         "commit": sha,
         "reason": "cherry_pick_conflict_after_main_hotfix",
     }
+
+
+def _replay_commit_into(
+    item: Mapping[str, Any],
+    run_git: Callable[[Sequence[str]], Any],
+    target_list: List[Dict[str, Any]],
+    ejected: List[Dict[str, Any]],
+) -> None:
+    """Replay one item and append to target_list only when HEAD actually advances."""
+    prev_head = _read_head_hex40(run_git)
+    status, err = _replay_one_commit(item, run_git)
+    if status == "replayed":
+        cur_sha = _read_head_hex40(run_git)
+        if prev_head and cur_sha and cur_sha == prev_head:
+            return
+        rec = dict(item)
+        if cur_sha:
+            rec["replayed_sha"] = cur_sha
+        target_list.append(rec)
+    elif status == "skipped_empty":
+        return
+    elif err is not None:
+        ejected.append(err)
 
 
 def _changed_files_for_commit(sha: str, run_git: Callable[[Sequence[str]], Any]) -> set[str]:
@@ -279,18 +315,14 @@ def replay_verified_commits(
     for item in verified:
         if max_replayed > 0 and len(replayed) >= max_replayed:
             break
-        ok, err = _replay_one_commit(item, run_git)
-        if ok:
-            rec = dict(item)
-            cur_head = run_git(["rev-parse", "HEAD"])
-            cur_sha = str(getattr(cur_head, "stdout", "") or "").strip().lower()
-            if getattr(cur_head, "returncode", 1) == 0 and _HEX40_RE.fullmatch(cur_sha):
-                rec["replayed_sha"] = cur_sha
-            replayed.append(rec)
-        elif err is not None:
-            ejected.append(err)
+        _replay_commit_into(item, run_git, replayed, ejected)
     if check_convergence and convergence_ref and replayed:
         batch_conflict, conflict_files = merge_tree_conflicts(convergence_ref, "HEAD", run_git)
+        # File-level set-difference boundary: `git merge-tree --write-tree --name-only`
+        # reports conflicting file paths rather than hunk-level conflict regions, so
+        # subtracting `base_conflict_set` isolates newly conflicting files while
+        # additional hunks on an already-conflicting baseline file remain part of the
+        # pre-existing baseline conflict (handled by today_branch convergence).
         new_conflict_files = [f for f in conflict_files if f not in base_conflict_set]
         has_incremental_conflict = bool(batch_conflict) and (
             bool(new_conflict_files) if base_had_conflict else True
@@ -312,16 +344,7 @@ def replay_verified_commits(
             run_git(["reset", "--hard", base_head])
             surviving: List[Dict[str, Any]] = []
             for item in keep_items:
-                ok, err = _replay_one_commit(item, run_git)
-                if ok:
-                    rec = dict(item)
-                    cur_head = run_git(["rev-parse", "HEAD"])
-                    cur_sha = str(getattr(cur_head, "stdout", "") or "").strip().lower()
-                    if getattr(cur_head, "returncode", 1) == 0 and _HEX40_RE.fullmatch(cur_sha):
-                        rec["replayed_sha"] = cur_sha
-                    surviving.append(rec)
-                elif err is not None:
-                    ejected.append(err)
+                _replay_commit_into(item, run_git, surviving, ejected)
             if surviving:
                 still_conflict, still_files = merge_tree_conflicts(convergence_ref, "HEAD", run_git)
                 still_new = [f for f in still_files if f not in base_conflict_set]

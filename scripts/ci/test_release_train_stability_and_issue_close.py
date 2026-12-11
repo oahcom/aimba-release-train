@@ -4,13 +4,15 @@ from __future__ import annotations
 import io
 import json
 import os
+import fcntl
 import subprocess
 import sys
 import tempfile
 import unittest
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
 from unittest import mock
 
@@ -20,16 +22,27 @@ if _CI_DIR not in sys.path:
 
 import release_approval as ra
 import release_train as rt
+import release_train_status as rts
 from gh_transient_retry import RateLimitExceededError
 from release_train_git_utils import _replay_one_commit, replay_verified_commits
 from release_train_github import GitHubCLI
+from release_train_issue_close import _parse_closing_issue_refs
+from release_train_locking import (
+    _clear_tx_checkpoint,
+    _load_tx_checkpoint,
+    _write_tx_checkpoint,
+    recover_phase2_checkpoint,
+)
 from release_train_phase2 import (
+    BranchSelection,
     _merge_main_into_today_branch,
     close_issue_if_open,
     fetch_pr_closing_issues,
     run_phase2_promotion,
 )
+from release_train_promotion_entry import run_decoupled_promotion_with_owner_gate
 from release_train_promotion_isolation import CIQueueTimeoutError
+from release_train_promotion_split import PromotionSplitResult
 from release_train_selection import CST
 from release_train_selection_replay import _top_up_replayed_slots
 
@@ -165,6 +178,28 @@ class TestGitHubCLIIssueCloseHelpers(unittest.TestCase):
         self.assertIn("issues/101/comments", post_calls[0][-3])
         self.assertEqual(len(patch_calls), 1)
         self.assertIn("issues/101", patch_calls[0][-3])
+        # PATCH (state=closed) must execute strictly BEFORE POST /comments
+        patch_idx = next(i for i, c in enumerate(calls) if "PATCH" in c)
+        post_idx = next(i for i, c in enumerate(calls) if "POST" in c)
+        self.assertLess(patch_idx, post_idx)
+
+    def test_parse_closing_issue_refs_fail_closed_cross_repo_and_url(self) -> None:
+        repo = "oahcom/AiMemoryBrainArchitecture"
+        refs = [
+            {"number": 10, "repository": {"nameWithOwner": "OAHCOM/aimemorybrainarchitecture"}},
+            {"number": 11, "repository": {"nameWithOwner": "other/AiMemoryBrainArchitecture"}},
+            {"number": 12, "repository": {"owner": {"login": "oahcom"}, "name": "AiMemoryBrainArchitecture"}},
+            {"number": 13, "repository": {"name": "AiMemoryBrainArchitecture"}},  # missing owner -> fail-closed
+            {"number": 14, "repository": {"owner": {"login": "oahcom"}}},  # missing name -> fail-closed
+            {"number": 15, "repository": None},  # null repository -> fail-closed
+            {"number": 16, "repository": {}},  # empty repository -> fail-closed
+            {"number": 17, "url": "https://github.com/oahcom/AiMemoryBrainArchitecture/issues/17"},
+            {"number": 18, "url": "https://github.com/other/repo/issues/18"},
+            {"number": 19, "url": "not-a-valid-url"},
+            {"number": 20, "repository": {"nameWithOwner": repo}, "url": "https://github.com/other/repo/issues/20"},
+            {"number": 21},  # no repository/url metadata -> allowed
+        ]
+        self.assertEqual(_parse_closing_issue_refs(refs, repo), [10, 12, 17, 21])
 
     def test_close_issue_if_open_dry_run_makes_zero_calls(self) -> None:
         gh = GitHubCLI("oahcom/AiMemoryBrainArchitecture", dry_run=True)
@@ -504,13 +539,370 @@ class TestSelectionReplayAndGitUtilsFixes(unittest.TestCase):
             dup_sha = _git_ok(repo, "rev-parse", "HEAD")
 
             _git_ok(repo, "checkout", "-b", "release-staging/2026-12-12", main_sha)
-            ok, err = _replay_one_commit(
+            status, err = _replay_one_commit(
                 {"commit": {"sha": dup_sha}, "pr_number": 950},
                 lambda args: _git(repo, *args),
             )
-            self.assertTrue(ok)
+            self.assertEqual(status, "skipped_empty")
             self.assertIsNone(err)
+            self.assertEqual(_git_ok(repo, "rev-parse", "HEAD"), main_sha)
             self.assertEqual(_git_ok(repo, "status", "--porcelain"), "")
+
+    def test_replay_verified_commits_first_commit_empty_cherry_pick_not_counted(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="git-utils-empty-first-") as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            _git_ok(repo, "init", "-b", "main")
+            _git_ok(repo, "config", "user.name", "Tester")
+            _git_ok(repo, "config", "user.email", "tester@example.invalid")
+            (repo / "a.txt").write_text("v0\n", encoding="utf-8")
+            _git_ok(repo, "add", ".")
+            _git_ok(repo, "commit", "-m", "base")
+            base_sha = _git_ok(repo, "rev-parse", "HEAD")
+
+            (repo / "a.txt").write_text("v1\n", encoding="utf-8")
+            _git_ok(repo, "commit", "-am", "main already has v1")
+            main_sha = _git_ok(repo, "rev-parse", "HEAD")
+
+            _git_ok(repo, "checkout", "-b", "release/2026-12-12", base_sha)
+            (repo / "a.txt").write_text("v1\n", encoding="utf-8")
+            _git_ok(repo, "commit", "-am", "PR #951 empty duplicate")
+            dup_sha = _git_ok(repo, "rev-parse", "HEAD")
+
+            _git_ok(repo, "checkout", "-b", "release-staging/2026-12-12", main_sha)
+            replayed, ejected = replay_verified_commits(
+                [{"commit": {"sha": dup_sha}, "pr_number": 951}],
+                lambda args: _git(repo, *args),
+            )
+            self.assertEqual(replayed, [])
+            self.assertEqual(ejected, [])
+            self.assertEqual(_git_ok(repo, "rev-parse", "HEAD"), main_sha)
+
+    def test_replay_verified_commits_normal_then_empty_cherry_pick_preserves_unique_replayed_sha(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="git-utils-normal-then-empty-") as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            _git_ok(repo, "init", "-b", "main")
+            _git_ok(repo, "config", "user.name", "Tester")
+            _git_ok(repo, "config", "user.email", "tester@example.invalid")
+            (repo / "a.txt").write_text("v0\n", encoding="utf-8")
+            _git_ok(repo, "add", ".")
+            _git_ok(repo, "commit", "-m", "base")
+            base_sha = _git_ok(repo, "rev-parse", "HEAD")
+
+            (repo / "a.txt").write_text("v1\n", encoding="utf-8")
+            _git_ok(repo, "commit", "-am", "main already has v1")
+            main_sha = _git_ok(repo, "rev-parse", "HEAD")
+
+            _git_ok(repo, "checkout", "-b", "release/2026-12-12", base_sha)
+            (repo / "b.txt").write_text("feature A\n", encoding="utf-8")
+            _git_ok(repo, "add", ".")
+            _git_ok(repo, "commit", "-m", "PR #960 normal feature A")
+            sha_a = _git_ok(repo, "rev-parse", "HEAD")
+
+            (repo / "a.txt").write_text("v1\n", encoding="utf-8")
+            _git_ok(repo, "commit", "-am", "PR #961 empty duplicate B")
+            sha_b = _git_ok(repo, "rev-parse", "HEAD")
+
+            _git_ok(repo, "checkout", "-b", "release-staging/2026-12-12", main_sha)
+            replayed, ejected = replay_verified_commits(
+                [
+                    {"commit": {"sha": sha_a}, "pr_number": 960},
+                    {"commit": {"sha": sha_b}, "pr_number": 961},
+                ],
+                lambda args: _git(repo, *args),
+            )
+            head_after = _git_ok(repo, "rev-parse", "HEAD")
+            self.assertEqual(ejected, [])
+            self.assertEqual([r["pr_number"] for r in replayed], [960])
+            self.assertEqual(replayed[0]["replayed_sha"], head_after)
+            self.assertNotEqual(head_after, main_sha)
+
+    def test_top_up_replayed_slots_rejects_invalid_pr_number_types(self) -> None:
+        ejected: List[Dict[str, Any]] = []
+        replay_ejections: List[Dict[str, Any]] = []
+        replayed: List[Dict[str, Any]] = []
+        batch_state: Dict[str, Any] = {}
+
+        def fake_audit(shas: Any) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+            return [], [
+                {"pr_number": 0, "commit_sha": "1" * 40, "reason": "zero pr"},
+                {"pr_number": -3, "commit_sha": "2" * 40, "reason": "negative pr"},
+                {"pr_number": True, "commit_sha": "3" * 40, "reason": "bool pr"},
+                {"pr_number": "42", "commit_sha": "4" * 40, "reason": "str pr"},
+                {"pr_number": 777, "commit_sha": "5" * 40, "reason": "valid pr"},
+            ]
+
+        _top_up_replayed_slots(
+            None, "/tmp", ["0" * 40, "1" * 40], set(), 1,
+            replayed, replay_ejections,
+            effective_max=2, convergence_ref="HEAD",
+            run_audit_fn=fake_audit, run_git=lambda _a: None,
+            batch_state=batch_state, isolate_unverified=True, ejected=ejected,
+        )
+        self.assertEqual([e["number"] for e in replay_ejections], [777])
+        self.assertEqual([e["number"] for e in ejected], [0, 0, 0, 0])
+
+
+class TestPhase2RecoveryAndExecutePropagation(unittest.TestCase):
+    """Verify today_branch_converged/issue_close_summary propagation, recovery closure, and blocked flock unwind."""
+
+    def test_execute_path_propagates_today_branch_converged_and_issue_close_summary(self) -> None:
+        main_sha = "1" * 40
+        promoted_sha = "2" * 40
+        expected_issue_summary = {"closed": [500], "already_closed": [501], "skipped": [], "failed": []}
+        fake_split = PromotionSplitResult(
+            promoted=True,
+            main_before=main_sha,
+            promoted_main=promoted_sha,
+            today_branch="release/2026-12-12",
+            release_tag="v2026.12.12",
+            accepted_prs=(101,),
+            accepted_shas=(promoted_sha,),
+            skipped_idempotent_prs=(),
+            ejected=(),
+            diagnostics=(),
+            today_branch_converged=False,
+            issue_close_summary=expected_issue_summary,
+        )
+        meta_out: Dict[str, Any] = {}
+        with tempfile.TemporaryDirectory(prefix="p2-prop-") as td:
+            res = run_decoupled_promotion_with_owner_gate(
+                mock.MagicMock(),
+                repo="oahcom/AiMemoryBrainArchitecture",
+                repo_dir=td,
+                lock_path=Path(td) / "lock",
+                today_branch="release/2026-12-12",
+                staging_branch="release-staging/2026-12-12",
+                tag_base="v2026.12.12",
+                main_sha=main_sha,
+                last_good_sha=promoted_sha,
+                integrated_prs=[],
+                surviving_prs=[],
+                active_required=["pytest"],
+                timeout_per_pr=60,
+                batch_size=4,
+                target_now=datetime(2026, 12, 12, 22, 0, tzinfo=CST),
+                chatgpt_eval_cmd=None,
+                approval_issue=None,
+                session_db=None,
+                ejected=[],
+                push_staging_fn=lambda: None,
+                wait_for_checks_fn=lambda *_a, **_k: (True, []),
+                verify_review_evidence_fn=lambda *_a, **_k: (True, "ok"),
+                session_verifier=None,
+                verify_owner_session_fn=lambda *_a, **_k: (True, "ok"),
+                run_owner_approval_gate_fn=lambda *_a, **_k: (),
+                on_promotion_started=lambda: None,
+                write_tx_checkpoint_fn=lambda *_a: None,
+                clear_tx_checkpoint_fn=lambda *_a: None,
+                run_phase2_promotion_fn=lambda *_a, **_k: "v2026.12.12",
+                promote_fn=lambda *_a, **_k: fake_split,
+                phase2_meta_out=meta_out,
+            )
+        self.assertEqual(res[0], promoted_sha)
+        self.assertTrue(res[7])
+        self.assertFalse(meta_out["today_branch_converged"])
+        self.assertEqual(meta_out["issue_close_summary"], expected_issue_summary)
+
+        # Also verify run_release_train execute result exposes both fields
+        def fake_decoupled(*_a: Any, **kwargs: Any):
+            if kwargs.get("phase2_meta_out") is not None:
+                kwargs["phase2_meta_out"]["today_branch_converged"] = False
+                kwargs["phase2_meta_out"]["issue_close_summary"] = expected_issue_summary
+            approved = SimpleNamespace(approved=True, reason="all approved")
+            return promoted_sha, [101], approved, [], ["B"], "A", "v2026.12.12", True
+
+        with tempfile.TemporaryDirectory(prefix="rt-exec-prop-") as td:
+            root = Path(td)
+            db = root / "s.sqlite3"
+            db.touch()
+            gh = mock.MagicMock()
+            gh.repo = "oahcom/AiMemoryBrainArchitecture"
+            gh.dry_run = False
+            gh.list_ready_prs.return_value = []
+            gh._run.return_value = main_sha
+            with (
+                mock.patch.object(rt, "GitHubCLI", return_value=gh),
+                mock.patch.object(rt, "run_startup_drift_gate", return_value=None),
+                mock.patch.object(rt, "make_sqlite_session_verifier", return_value=lambda *_a, **_k: (True, "ok")),
+                mock.patch.object(rt, "load_required_checks", return_value=["pytest"]),
+                mock.patch.object(
+                    rt, "resolve_target_release_branch",
+                    return_value=BranchSelection(
+                        target_date=date(2026, 12, 12),
+                        today_branch="release/2026-12-12",
+                        next_branch="release/2026-12-13",
+                        today_branch_exists=False,
+                        selection_status="branch_missing",
+                    ),
+                ),
+                mock.patch.object(rt, "run_staging_integration_batches", return_value=(promoted_sha, [])),
+                mock.patch.object(rt, "run_decoupled_promotion_with_owner_gate", side_effect=fake_decoupled),
+            ):
+                summary = rt.run_release_train(
+                    "oahcom/AiMemoryBrainArchitecture",
+                    dry_run=False,
+                    lock_file=str(root / "train.lock"),
+                    status_file=str(root / "status.json"),
+                    require_review_evidence=True,
+                    session_db=str(db),
+                )
+            self.assertTrue(summary["promoted"])
+            self.assertFalse(summary["today_branch_converged"])
+            self.assertEqual(summary["issue_close_summary"], expected_issue_summary)
+
+    def test_phase2_today_branch_converged_false_crash_and_recover_phase2_checkpoint(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="p2-recover-conv-") as tmp:
+            root = Path(tmp)
+            bare = root / "origin.git"
+            work = root / "work"
+            subprocess.run(["git", "init", "--bare", str(bare)], check=True, capture_output=True)
+            subprocess.run(["git", "init", "-b", "main", str(work)], check=True, capture_output=True)
+            _git_ok(work, "config", "user.name", "Tester")
+            _git_ok(work, "config", "user.email", "tester@example.invalid")
+            (work / "shared.txt").write_text("base\n", encoding="utf-8")
+            _git_ok(work, "add", ".")
+            _git_ok(work, "commit", "-m", "base")
+            base_sha = _git_ok(work, "rev-parse", "HEAD")
+            _git_ok(work, "remote", "add", "origin", str(bare))
+            _git_ok(work, "push", "origin", "main")
+            today = "release/2026-12-12"
+            _git_ok(work, "checkout", "-b", today)
+            (work / "shared.txt").write_text("release version\n", encoding="utf-8")
+            _git_ok(work, "commit", "-am", "release conflict")
+            _git_ok(work, "push", "origin", today)
+
+            _git_ok(work, "checkout", "main")
+            (work / "shared.txt").write_text("main version\n", encoding="utf-8")
+            _git_ok(work, "commit", "-am", "main change (#301)")
+            target_sha = _git_ok(work, "rev-parse", "HEAD")
+
+            lock_path = root / "train.lock"
+            tx: Dict[str, Any] = {
+                "repo": "oahcom/AiMemoryBrainArchitecture",
+                "today_branch": today,
+                "next_branch": "release/2026-12-13",
+                "tag_base": "v2026.12.12",
+                "main_before": base_sha,
+                "target_sha": target_sha,
+                "accepted": [301],
+                "release_notes": "notes",
+                "completed_stages": [],
+                "partial_batch": True,
+            }
+            _write_tx_checkpoint(lock_path, tx)
+
+            class _CrashingGH(_Phase2FakeGH):
+                def create_github_release(self, tag: str, sha: str, notes: str) -> str:
+                    raise RuntimeError("simulated crash before release creation")
+
+            crash_gh = _CrashingGH(work, pr_closing_map={301: [701]}, issue_states={701: "open"})
+            with self.assertRaisesRegex(RuntimeError, "simulated crash"):
+                run_phase2_promotion(
+                    crash_gh, str(work), tx, lock_path, ["pytest"],
+                    _write_tx_checkpoint, _clear_tx_checkpoint,
+                    now=datetime(2026, 12, 12, 22, 0, tzinfo=CST),
+                )
+
+            pending = _load_tx_checkpoint(lock_path)
+            self.assertIsNotNone(pending)
+            assert pending is not None
+            self.assertIn("main_pushed", pending["completed_stages"])
+            self.assertNotIn("today_synced", pending["completed_stages"])
+            self.assertFalse(pending["today_branch_converged"])
+
+            # Now simulate recovery via recover_phase2_checkpoint (redirecting clone URL to local bare repo)
+            class _RecoverGH(_Phase2FakeGH):
+                def _git_remote(self, args: Any, *, cwd: Any = None, timeout: int = 180) -> str:
+                    fixed = [str(bare) if isinstance(a, str) and a.startswith("https://github.com/") else a for a in args]
+                    return super()._git_remote(fixed, cwd=cwd, timeout=timeout)
+
+            recover_gh = _RecoverGH(work, pr_closing_map={301: [701]}, issue_states={701: "open"})
+            status_mock = mock.MagicMock()
+            rec = recover_phase2_checkpoint(
+                recover_gh,
+                "oahcom/AiMemoryBrainArchitecture",
+                pending,
+                lock_path,
+                status_mock,
+                load_required_checks_fn=lambda: ["pytest"],
+                run_phase2_promotion_fn=lambda gh_, rdir, ptx, lp, req, wcp, ccp, ret: run_phase2_promotion(
+                    gh_, rdir, ptx, lp, req, wcp, ccp, ret,
+                    now=datetime(2026, 12, 12, 22, 5, tzinfo=CST),
+                ),
+            )
+            self.assertEqual(rec["mode"], "recovered_phase2")
+            self.assertTrue(rec["promoted"])
+            self.assertFalse(rec["today_branch_converged"])
+            self.assertEqual(rec["issue_close_summary"]["closed"], [701])
+            self.assertIsNone(_load_tx_checkpoint(lock_path))
+
+    def test_run_release_train_blocked_status_and_flock_release_on_queue_timeout_and_rate_limit(self) -> None:
+        for err_cls, err_inst in (
+            (CIQueueTimeoutError, CIQueueTimeoutError("CI queued past 2700s")),
+            (
+                RateLimitExceededError,
+                RateLimitExceededError(
+                    "core limit exhausted",
+                    resource="core",
+                    remaining=0,
+                    reset_epoch=1800000000,
+                    wait_seconds=300.0,
+                    max_wait_seconds=60.0,
+                ),
+            ),
+        ):
+            with self.subTest(error=err_cls.__name__), tempfile.TemporaryDirectory(prefix="rt-blocked-") as td:
+                root = Path(td)
+                lock_file = root / "train.lock"
+                status_file = root / "status.json"
+                db = root / "s.sqlite3"
+                db.touch()
+                gh = mock.MagicMock()
+                gh.repo = "oahcom/AiMemoryBrainArchitecture"
+                gh.dry_run = False
+                gh.list_ready_prs.return_value = []
+                gh._run.return_value = "1" * 40
+                with (
+                    mock.patch.object(rt, "GitHubCLI", return_value=gh),
+                    mock.patch.object(rt, "run_startup_drift_gate", return_value=None),
+                    mock.patch.object(rt, "make_sqlite_session_verifier", return_value=lambda *_a, **_k: (True, "ok")),
+                    mock.patch.object(rt, "load_required_checks", return_value=["pytest"]),
+                    mock.patch.object(
+                        rt, "resolve_target_release_branch",
+                        return_value=BranchSelection(
+                            target_date=date(2026, 12, 12),
+                            today_branch="release/2026-12-12",
+                            next_branch="release/2026-12-13",
+                            today_branch_exists=False,
+                            selection_status="branch_missing",
+                        ),
+                    ),
+                    mock.patch.object(rt, "run_staging_integration_batches", side_effect=err_inst),
+                ):
+                    with self.assertRaises(err_cls):
+                        rt.run_release_train(
+                            "oahcom/AiMemoryBrainArchitecture",
+                            dry_run=False,
+                            lock_file=str(lock_file),
+                            status_file=str(status_file),
+                            require_review_evidence=True,
+                            session_db=str(db),
+                        )
+                # Verify flock is cleanly released
+                fd = os.open(str(lock_file), os.O_RDWR)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(fd)
+                # Verify train_status.json recorded state="blocked"
+                saved = rts.read_train_status(status_file, check_pid=False)
+                self.assertIsNotNone(saved)
+                assert saved is not None
+                self.assertEqual(saved["state"], "blocked")
+                self.assertEqual(saved["phase"], "blocked")
 
 
 class TestReleaseApprovalBlockStartFailClosed(unittest.TestCase):

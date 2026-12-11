@@ -308,6 +308,7 @@ def run_release_train(
                 )
                 rehearsal_ctx = RehearsalContext(last_good_sha, tuple(surviving_prs))
                 _mark_promotion_started = unlock_guard.mark_promotion_started
+                phase2_meta: Dict[str, Any] = {}
                 if require_review_evidence:
                     preverified_sha = integration_base_sha if (integrated_prs and not defer_ci_to_promotion) else ""
                     (
@@ -323,6 +324,7 @@ def run_release_train(
                         skipped=skipped, partial_batch=partial_batch,
                         integrated_commit_shas=integrated_commit_shas,
                         preverified_ci_shas=(preverified_sha,) if preverified_sha else (),
+                        phase2_meta_out=phase2_meta,
                         wait_for_checks_fn=wait_for_required_checks, verify_review_evidence_fn=verify_review_evidence,
                         session_verifier=sess_verifier, verify_owner_session_fn=verify_owner_session_in_sqlite,
                         run_owner_approval_gate_fn=run_owner_approval_gate, on_promotion_started=_mark_promotion_started,
@@ -346,6 +348,8 @@ def run_release_train(
                 approval = ApprovalStageResult(
                     last_good_sha, tuple(accepted), approval_decision, tuple(approval_diagnostics),
                     tuple(impacted_module_owners), chief_owner, bool(promoted), release_tag,
+                    today_branch_converged=bool(phase2_meta.get("today_branch_converged", True)),
+                    issue_close_summary=dict(phase2_meta.get("issue_close_summary") or {}),
                 )
                 promotion = stage_promotion_and_rotation(
                     preflight, audit_ctx, approval,
@@ -381,6 +385,8 @@ def run_release_train(
             "main_after": last_good_sha if promoted else main_sha,
             "candidate_release_sha": last_good_sha,
             "promoted": promoted,
+            "today_branch_converged": bool(getattr(promotion, "today_branch_converged", True)),
+            "issue_close_summary": dict(getattr(promotion, "issue_close_summary", None) or {}),
             "max_commits": effective_max_commits,
             "partial_batch": partial_batch,
             "impacted_module_owners": impacted_module_owners,
