@@ -24,7 +24,7 @@ import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterator, Mapping, Optional, Sequence, Tuple
 
 UUID_SESSION_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
 NON_CHATGPT_WORKER_RE = re.compile(r"^(?:gemini|opencode)-[a-z0-9][a-z0-9._-]{2,63}$", re.IGNORECASE)
@@ -477,3 +477,33 @@ def _crbo(raw, oid, sha):
  rk = r"(?:release\s+sha|\\?['\"]?release_sha\\?['\"]?)\s*:"
  bnd = {m.group(1).lower() for m in re.finditer(rk + r"\s*\\?['\"]?([0-9a-fA-F]{40})\b", txt, _I)}
  return len(bnd) != 1 or len(re.findall(rk, low)) != 1 or {s.lower() for s in re.findall(r"\b[0-9a-fA-F]{40}\b", txt)} != bnd or sl in bnd
+
+
+REVIEW_EVIDENCE_RE = re.compile(r"<!--\s*AIMBA_REVIEW_EVIDENCE:\s*(\{.*?\})\s*-->")
+
+
+def is_valid_evidence_sha(raw: Any) -> bool:
+    return isinstance(raw, str) and bool(HEX_SHA_RE.fullmatch(raw))
+
+
+def evidence_sha_matches(head_sha: str, evidence_sha: str, *, case_insensitive: bool = False) -> bool:
+    h, e = (head_sha.lower(), evidence_sha.lower()) if case_insensitive else (head_sha, evidence_sha)
+    return bool(h and e) and (h.startswith(e) or e == h)
+
+
+def iter_review_evidence_markers(body: str, *, pattern: re.Pattern[str] = REVIEW_EVIDENCE_RE) -> Iterator[Tuple[str, Dict[str, Any]]]:
+    for match in pattern.finditer(body or ""):
+        try:
+            obj = json.loads(match.group(1))
+        except (TypeError, json.JSONDecodeError):
+            continue
+        if isinstance(obj, dict):
+            yield match.group(0), obj
+
+
+def format_review_evidence_marker(payload: Mapping[str, Any]) -> str:
+    return f"<!-- AIMBA_REVIEW_EVIDENCE: {json.dumps(dict(payload), ensure_ascii=False)} -->"
+
+
+def _ev_str(obj: Mapping[str, Any], key: str, *, strip: bool = True) -> str:
+    return str(obj.get(key) or "").strip() if strip else str(obj.get(key) or "")
