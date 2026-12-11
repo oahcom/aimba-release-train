@@ -547,6 +547,47 @@ class TestDeferPhase1BStagingCI(unittest.TestCase):
             self.assertEqual(last_sha, poisoned_base)
             self.assertEqual(_git(work, "rev-parse", "HEAD"), poisoned_base)
 
+    def test_defer_ci_preserves_open_pr_stacked_on_healthy_integrated_commit(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            _, work, main_sha, rel_sha = _init_diverged_repo(Path(td))
+            today = "release/2026-12-11"
+
+            _git(work, "checkout", today)
+            (work / "new_module.txt").write_text("line1\n", encoding="utf-8")
+            _git(work, "add", "new_module.txt")
+            _git(work, "commit", "-m", "feat: integrated A (#700)")
+            rel_with_a = _git(work, "rev-parse", "HEAD")
+            _git(work, "push", "origin", today)
+            _git(work, "fetch", "origin")
+
+            _git(work, "checkout", "-B", "release-staging/with-a", main_sha)
+            _git(work, "cherry-pick", rel_with_a)
+            integration_base = _git(work, "rev-parse", "HEAD")
+
+            _git(work, "checkout", "-b", "pr-701-stacked", rel_with_a)
+            (work / "new_module.txt").write_text("line1\nline2-from-B\n", encoding="utf-8")
+            _git(work, "add", "new_module.txt")
+            _git(work, "commit", "-m", "feat: extend new_module (#701)")
+            head_b = _git(work, "rev-parse", "HEAD")
+            _git(work, "push", "origin", "HEAD:refs/pull/701/head")
+
+            _git(work, "checkout", "-B", "release-staging/with-a", integration_base)
+            gh = _FakeGH()
+            ejected: List[Dict[str, Any]] = []
+            pr_b = CandidatePR(701, "stacked B", head_b, "2026-12-11T00:00:00Z", False, [], {}, [], today)
+            last_sha, surviving = rtog.run_staging_integration_batches(
+                gh, str(work), [pr_b], today, integration_base, ["ci"],
+                batch_size=4, timeout_per_pr=30, ejected=ejected,
+                push_staging_fn=lambda: self.fail("must not push in deferred mode"),
+                wait_for_checks_fn=lambda *_a, **_kw: self.fail("must not wait CI in deferred mode"),
+                defer_ci_to_promotion=True,
+                rehearsal_base_sha=main_sha,
+            )
+            self.assertEqual(ejected, [])
+            self.assertEqual([p.number for p in surviving], [701])
+            self.assertEqual(last_sha, integration_base)
+            self.assertEqual(_git(work, "rev-parse", "HEAD"), integration_base)
+
 
 if __name__ == "__main__":
     unittest.main()

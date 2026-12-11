@@ -134,6 +134,8 @@ def _rehearse_open_prs(
     today_branch: str,
     last_good_sha: str,
     ejected: List[Dict[str, Any]],
+    *,
+    fallback_base_sha: Optional[str] = None,
 ) -> Tuple[List[CandidatePR], Dict[int, List[str]]]:
     """Phase 1A: fetch PR heads, check TOCTOU, and rehearse atomic linear cherry-picks."""
     rehearsed_prs: List[CandidatePR] = []
@@ -169,6 +171,9 @@ def _rehearse_open_prs(
         if r_shas:
             gh._run(["git", "reset", "--hard", last_good_sha], cwd=tmpdir)
             rehearsal_ok = cherry_pick_replay_commits(tmpdir, r_shas)
+            if not rehearsal_ok and fallback_base_sha and fallback_base_sha != last_good_sha:
+                gh._run(["git", "reset", "--hard", fallback_base_sha], cwd=tmpdir)
+                rehearsal_ok = cherry_pick_replay_commits(tmpdir, r_shas)
             gh._run(["git", "reset", "--hard", last_good_sha], cwd=tmpdir)
             if not rehearsal_ok:
                 gh.eject_pr(pr.number, f"Failed pre-merge rehearsal against {today_branch} (merge conflict)")
@@ -223,6 +228,7 @@ def run_staging_integration_batches(
         gh, tmpdir, eligible, today_branch,
         (rehearsal_base_sha or last_good_sha) if defer_ci_to_promotion else last_good_sha,
         ejected,
+        fallback_base_sha=last_good_sha if defer_ci_to_promotion else None,
     )
     if defer_ci_to_promotion:
         gh._run(["git", "reset", "--hard", last_good_sha], cwd=tmpdir)
