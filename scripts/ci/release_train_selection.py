@@ -401,7 +401,9 @@ def audit_and_replay_integration_branch(
         gh, tmpdir, main_sha, today_branch, integration_ref, lookup_cache, base_resolver,
     )
     mb_target = raw_commit_shas[0] if raw_commit_shas else integration_ref
-    already_replayed_shas = _find_already_replayed_shas(gh, tmpdir, main_sha, mb_target)
+    already_replayed_shas = _find_already_replayed_shas(
+        gh, tmpdir, main_sha, mb_target, candidate_shas=set(raw_commit_shas),
+    )
     for sha in raw_commit_shas:
         if sha not in already_replayed_shas and _is_clean_main_convergence_merge(
             sha, repo_dir=tmpdir, main_sha=main_sha,
@@ -459,6 +461,19 @@ def audit_and_replay_integration_branch(
         isolate_unverified=isolate_unverified, get_pr_meta=get_pr_meta,
         ejected=ejected, partial_batch=partial_batch, batch_state=batch_state,
     )
+    eject_fn = getattr(gh, "eject_pr", None)
+    if isolated_unverified and callable(eject_fn):
+        for uitem in isolated_unverified:
+            pr_num = uitem.get("pr_number")
+            if pr_num is not None:
+                try:
+                    reason = f"Failed Phase 0 evidence audit on {today_branch}: {uitem.get('reason') or 'evidence verification failed'}"
+                    if "is_integrated" in inspect.signature(eject_fn).parameters:
+                        eject_fn(int(pr_num), reason, is_integrated=True)
+                    else:
+                        eject_fn(int(pr_num), reason)
+                except Exception as exc:
+                    print(f"WARNING: failed to label isolated PR #{pr_num}: {type(exc).__name__}: {exc}", file=sys.stderr)
     skipped_bridge = len(verified_integrated) < len(integrated_commits) or bool(already_replayed_shas)
     staging_integration_ref = (
         None if (skipped_bridge or bool(isolated_unverified)) else (cut_sha if partial_batch else integration_ref)
@@ -484,6 +499,7 @@ def audit_and_replay_integration_branch(
             replayed_integrated, replay_ejections,
             effective_max=effective_max, convergence_ref=integration_ref,
             run_audit_fn=run_audit, run_git=run_git, batch_state=batch_state,
+            isolate_unverified=isolate_unverified, ejected=ejected,
         )
         if new_head:
             integration_base_sha = new_head

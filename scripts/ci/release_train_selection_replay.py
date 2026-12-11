@@ -161,7 +161,14 @@ def _compute_verbatim_patch_id(gh: Any, tmpdir: str, sha: str, patch_ids: Dict[s
     return patch_ids[sha]
 
 
-def _find_already_replayed_shas(gh: Any, tmpdir: str, main_sha: str, mb_target: str) -> set[str]:
+def _find_already_replayed_shas(
+    gh: Any,
+    tmpdir: str,
+    main_sha: str,
+    mb_target: str,
+    *,
+    candidate_shas: Optional[set[str]] = None,
+) -> set[str]:
     """Identify original commit SHAs already cherry-picked verbatim onto main_sha."""
     already_replayed_shas: set[str] = set()
     merge_base = gh._run(["git", "merge-base", main_sha, mb_target], cwd=tmpdir).strip()
@@ -175,6 +182,8 @@ def _find_already_replayed_shas(gh: Any, tmpdir: str, main_sha: str, mb_target: 
     for replayed_sha in main_replay_shas:
         message = gh._run(["git", "show", "-s", "--format=%B", replayed_sha], cwd=tmpdir)
         for original_sha in _CHERRY_PICK_FOOTER_RE.findall(message):
+            if candidate_shas is not None and original_sha not in candidate_shas:
+                continue
             replayed_patch = _compute_verbatim_patch_id(gh, tmpdir, replayed_sha, patch_ids)
             if replayed_patch and replayed_patch == _compute_verbatim_patch_id(gh, tmpdir, original_sha, patch_ids):
                 already_replayed_shas.add(original_sha)
@@ -372,7 +381,7 @@ def _audit_with_isolation_slot_budget(
 
     pending = [sha for sha in raw_commit_shas if sha not in already_replayed_shas]
     cursor = len(commit_shas)
-    max_scan = min(len(pending), effective_max * 3)
+    max_scan = len(pending) if skipped_in_audit else min(len(pending), effective_max * 3)
     while cursor < max_scan and len(verified) < effective_max:
         need = effective_max - len(verified)
         next_end = min(max_scan, cursor + need)
@@ -381,6 +390,8 @@ def _audit_with_isolation_slot_budget(
             break
         commit_shas = list(expanded)
         verified, unverified = run_audit_fn(commit_shas)
+        if len(verified) + len(unverified) < len(commit_shas):
+            max_scan = len(pending)
         cursor = len(commit_shas)
 
     partial_batch = len(commit_shas) < len(pending)
@@ -409,6 +420,8 @@ def _top_up_replayed_slots(
     run_audit_fn: Callable[[Sequence[str]], Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]],
     run_git: Callable[[Sequence[str]], Any],
     batch_state: Optional[Dict[str, Any]],
+    isolate_unverified: bool = False,
+    ejected: Optional[List[Dict[str, Any]]] = None,
 ) -> Optional[str]:
     """Keep scanning past replay/merge-tree failures so failed cherry-picks never consume max_commits slots."""
     from release_train_integration import replay_verified_commits
@@ -423,7 +436,24 @@ def _top_up_replayed_slots(
         if not chunk:
             break
         cursor = next_end
-        more_verified, _more_unverified = run_audit_fn(chunk)
+        more_verified, more_unverified = run_audit_fn(chunk)
+        if more_unverified:
+            if not isolate_unverified:
+                raise IntegrationAuditBlockedError(more_unverified)
+            for uitem in more_unverified:
+                commit_obj = uitem.get("commit")
+                raw_csha = uitem.get("commit_sha") or uitem.get("sha") or (
+                    commit_obj.get("sha") if isinstance(commit_obj, dict) else commit_obj
+                ) or ""
+                entry = {
+                    "number": uitem.get("pr_number") if uitem.get("pr_number") is not None else 0,
+                    "commit": str(raw_csha),
+                    "reason": f"evidence: {uitem.get('reason') or 'evidence verification failed'}",
+                }
+                if ejected is not None:
+                    ejected.append(entry)
+                if uitem.get("pr_number") is not None:
+                    replay_ejections.append(entry)
         if not more_verified:
             continue
         more_replayed, more_ejected = replay_verified_commits(

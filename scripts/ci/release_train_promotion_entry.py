@@ -299,6 +299,15 @@ def run_decoupled_promotion_with_owner_gate(
                 )
         elif item.stage == "owner_reject" and item.pr_number in integrated_nums:
             rejected_integrated_prs.append(item.pr_number)
+        elif item.pr_number in integrated_nums:
+            eject_fn = getattr(gh, "eject_pr", None)
+            if callable(eject_fn):
+                try:
+                    eject_fn(item.pr_number, f"Failed promotion batch on {today_branch} ({reason})", is_integrated=True)
+                except TypeError:
+                    eject_fn(item.pr_number, f"Failed promotion batch on {today_branch} ({reason})")
+                except Exception as eject_exc:
+                    print(f"WARNING: failed to eject integrated PR #{item.pr_number}: {type(eject_exc).__name__}: {eject_exc}", file=sys.stderr)
         ejected.append({"number": item.pr_number, "reason": reason})
     if rejected_integrated_prs:
         notify_rejected_integrated_prs(

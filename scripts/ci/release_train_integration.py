@@ -934,9 +934,24 @@ def retarget_open_prs(gh: Any, old_base: str, new_base: str) -> List[int]:
 
 def eject_replay_failures(gh: Any, replay_ejections: Sequence[Mapping[str, Any]], today_branch: str) -> None:
     """Apply Phase 0 replay failures to GitHub PR state when a PR number exists."""
+    eject_fn = getattr(gh, "eject_pr", None)
+    accepts_integrated = False
+    if callable(eject_fn):
+        try:
+            accepts_integrated = "is_integrated" in inspect.signature(eject_fn).parameters
+        except (TypeError, ValueError):
+            pass
     for item in replay_ejections:
-        if item.get("number") is not None:
-            gh.eject_pr(
-                int(item["number"]),
-                f"Failed Phase 0 replay on {today_branch}: {item.get('reason') or 'replay_conflict'}",
+        if item.get("transient"):
+            print(
+                f"WARNING: deferring PR #{item.get('number') or 'unknown'} on {today_branch} "
+                f"without permanent ejection label: {item.get('reason')}",
+                file=sys.stderr,
             )
+            continue
+        if item.get("number") is not None:
+            reason = f"Failed Phase 0 replay on {today_branch}: {item.get('reason') or 'replay_conflict'}"
+            if accepts_integrated:
+                gh.eject_pr(int(item["number"]), reason, is_integrated=True)
+            else:
+                gh.eject_pr(int(item["number"]), reason)

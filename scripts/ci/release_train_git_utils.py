@@ -229,6 +229,13 @@ def _replay_one_commit(
     }
 
 
+def _changed_files_for_commit(sha: str, run_git: Callable[[Sequence[str]], Any]) -> set[str]:
+    proc = run_git(["diff-tree", "--no-commit-id", "--name-only", "-r", "-m", "--first-parent", sha])
+    if getattr(proc, "returncode", 1) != 0:
+        return set()
+    return {ln.strip() for ln in str(getattr(proc, "stdout", "") or "").splitlines() if ln.strip()}
+
+
 def replay_verified_commits(
     verified: Sequence[Mapping[str, Any]],
     run_git: Callable[[Sequence[str]], Any],
@@ -242,8 +249,13 @@ def replay_verified_commits(
     check_convergence = False
     base_head = ""
     if convergence_ref:
-        base_conflict, _ = merge_tree_conflicts(convergence_ref, "HEAD", run_git)
+        base_conflict, base_files = merge_tree_conflicts(convergence_ref, "HEAD", run_git)
         check_convergence = base_conflict is False
+        if base_conflict is True:
+            print(
+                f"WARNING: base main/release already conflicts on {base_files[:5]}; skipping merge-tree precheck",
+                file=sys.stderr,
+            )
         if check_convergence:
             head_proc = run_git(["rev-parse", "HEAD"])
             base_head = str(getattr(head_proc, "stdout", "") or "").strip()
@@ -258,28 +270,43 @@ def replay_verified_commits(
         elif err is not None:
             ejected.append(err)
     if check_convergence and convergence_ref and replayed:
-        batch_conflict, _ = merge_tree_conflicts(convergence_ref, "HEAD", run_git)
+        batch_conflict, conflict_files = merge_tree_conflicts(convergence_ref, "HEAD", run_git)
         if batch_conflict:
+            conflict_set = set(conflict_files)
+            detail = f": {', '.join(conflict_files[:5])}" if conflict_files else ""
+            conflicting_items: List[Dict[str, Any]] = []
+            keep_items: List[Dict[str, Any]] = []
+            for item in replayed:
+                commit = item.get("commit")
+                sha = str(commit.get("sha") or "").strip() if isinstance(commit, Mapping) else ""
+                if not conflict_set or (_changed_files_for_commit(sha, run_git) & conflict_set):
+                    conflicting_items.append(item)
+                else:
+                    keep_items.append(item)
+            if not conflicting_items:
+                conflicting_items, keep_items = replayed, []
             run_git(["reset", "--hard", base_head])
             surviving: List[Dict[str, Any]] = []
-            for item in replayed:
+            for item in keep_items:
                 ok, err = _replay_one_commit(item, run_git)
-                if not ok:
-                    if err is not None:
-                        ejected.append(err)
-                    continue
-                has_conflict, conflict_files = merge_tree_conflicts(convergence_ref, "HEAD", run_git)
-                if has_conflict:
-                    run_git(["reset", "--hard", "HEAD~1"])
-                    commit = item.get("commit")
-                    sha = str(commit.get("sha") or "").strip() if isinstance(commit, Mapping) else ""
-                    detail = f": {', '.join(conflict_files[:5])}" if conflict_files else ""
-                    ejected.append({
-                        "number": item.get("pr_number"),
-                        "commit": sha,
-                        "reason": f"merge_back_conflict_with_release_branch{detail}",
-                    })
-                    continue
-                surviving.append(item)
+                if ok:
+                    surviving.append(item)
+                elif err is not None:
+                    ejected.append(err)
+            if surviving:
+                still_conflict, _ = merge_tree_conflicts(convergence_ref, "HEAD", run_git)
+                if still_conflict:
+                    run_git(["reset", "--hard", base_head])
+                    conflicting_items.extend(surviving)
+                    surviving = []
+            for item in conflicting_items:
+                commit = item.get("commit")
+                sha = str(commit.get("sha") or "").strip() if isinstance(commit, Mapping) else ""
+                ejected.append({
+                    "number": item.get("pr_number"),
+                    "commit": sha,
+                    "reason": f"merge_back_conflict_with_release_branch{detail}",
+                    "transient": True,
+                })
             replayed = surviving
     return replayed, ejected

@@ -483,6 +483,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.ensure_locks:
         print(json.dumps(ensure_branch_locks(args.repo, lock_file=args.lock_file), ensure_ascii=False, indent=2))
         return 0
+    effective_timeout = args.timeout_per_pr
+    if effective_timeout is None:
+        raw_to = (os.environ.get("AIMBA_CI_TIMEOUT_SECONDS") or "").strip()
+        effective_timeout = int(raw_to) if raw_to.isdigit() and int(raw_to) >= 60 else 2700
     if args.revert_tag:
         print(json.dumps(emergency_revert_tag(args.repo, args.revert_tag, lock_file=args.lock_file, timeout_seconds=effective_timeout), ensure_ascii=False, indent=2))
         return 0
@@ -491,10 +495,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if effective_batch_size is None:
         raw_bs = (os.environ.get("AIMBA_PROMOTION_BATCH_SIZE") or "").strip()
         effective_batch_size = int(raw_bs) if raw_bs.isdigit() and int(raw_bs) >= 1 else 4
-    effective_timeout = args.timeout_per_pr
-    if effective_timeout is None:
-        raw_to = (os.environ.get("AIMBA_CI_TIMEOUT_SECONDS") or "").strip()
-        effective_timeout = int(raw_to) if raw_to.isdigit() and int(raw_to) >= 60 else 2700
     try:
         summary = run_release_train(
             args.repo, dry_run=args.dry_run, lock_file=args.lock_file,

@@ -302,6 +302,7 @@ def notify_rejected_integrated_prs(
     notified: List[int] = []
     errors: List[Dict[str, Any]] = []
     comment_fn = getattr(gh, "comment_pr", None)
+    label_fn = getattr(gh, "add_pr_label", None)
     for pr_num in sorted({int(n) for n in rejected_prs}):
         info = metadata_by_pr.get(pr_num, {})
         body = format_integrated_pr_rejection_comment(
@@ -312,6 +313,11 @@ def notify_rejected_integrated_prs(
             today_branch=today_branch,
             release_sha=str(info.get("release_sha") or ""),
         )
+        if callable(label_fn):
+            try:
+                label_fn(pr_num, "release-ejected")
+            except Exception as exc:
+                print(f"WARNING: failed to apply release-ejected label on PR #{pr_num}: {type(exc).__name__}: {exc}", file=sys.stderr)
         if not callable(comment_fn):
             errors.append({"pr_number": pr_num, "error": "comment_pr_unavailable"})
             continue
