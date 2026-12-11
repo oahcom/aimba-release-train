@@ -16,12 +16,16 @@ if _CI_DIR not in sys.path:
 import release_approval as ra
 from release_train_eleven_questions import prompt_requires_eleven_questions
 from release_train_evidence_schema import (
-    CANONICAL_EVIDENCE_FIELDS, DEFAULT_SCHEMA_V2_CUTOFF_UTC, EVIDENCE_SCHEMA_V1, EVIDENCE_SCHEMA_V2,
-    HEX40_RE, HEX_SHA_RE, LATEST_EVIDENCE_SCHEMA_VERSION, NON_CHATGPT_WORKER_RE, REVIEW_PROMPT_INTENT_RE,
-    SCHEMA_CUTOFF_ENV_VAR, SHA256_HEX_RE, UUID_SESSION_RE, build_session_verifier_evidence,
-    find_sha_bound_send_turn, get_schema_version_cutoffs, render_review_evidence_marker,
+    ALLOWED_REVIEW_PROVIDERS, CANONICAL_EVIDENCE_FIELDS, CHATGPT_REVIEW_PROVIDERS,
+    DEFAULT_SCHEMA_V2_CUTOFF_UTC, EVIDENCE_SCHEMA_V1, EVIDENCE_SCHEMA_V2, GEMINI_REVIEWER_RE,
+    GEMINI_REVIEW_PROVIDERS, HEX40_RE, HEX_SHA_RE, LATEST_EVIDENCE_SCHEMA_VERSION,
+    NON_CHATGPT_WORKER_RE, REVIEW_PROMPT_INTENT_RE, SCHEMA_CUTOFF_ENV_VAR, SHA256_HEX_RE,
+    UUID_SESSION_RE, build_session_verifier_evidence, find_sha_bound_send_turn,
+    get_schema_version_cutoffs, is_gemini_review_provider, normalize_review_provider,
+    render_review_evidence_marker,
     resolve_required_schema_version, sha256_text, validate_reviewer_prompt_bindings,
     validate_reviewer_receipt_digests, validate_schema_version_and_v2_fields, validate_session_ids,
+    verify_gemini_dual_review_evidence,
     _GLOBAL_CONFLICT_RE, _HARD_VETO_RE, _NARRATIVE_CONFLICT_RE,
     _crbo, _evcb, _has_global_conflict, _has_hard_veto, _rsr, _vrbo,
 )
@@ -466,14 +470,25 @@ def make_sqlite_session_verifier(
     """Return a read-only end-to-end provenance verifier against so-mcp SQLite (mode=ro, zero writes)."""
     def _verify(evidence: Dict[str, str], head_sha: str) -> Tuple[bool, str]:
         worker, rev1, rev2 = evidence.get("worker_session", ""), evidence.get("reviewer_1", ""), evidence.get("reviewer_2", "")
-        ok_ids, id_reason, worker_is_uuid = validate_session_ids(worker, rev1, rev2)
+        norm_provider, prov_err = normalize_review_provider(evidence.get("review_provider"))
+        if norm_provider is None:
+            return False, prov_err
+        ok_ids, id_reason, worker_is_uuid = validate_session_ids(
+            worker, rev1, rev2, review_provider=norm_provider,
+        )
         if not ok_ids:
             return False, id_reason
-        if not db_path.is_file():
-            return False, f"session provenance DB missing at {db_path}"
         ev_pr_raw = str(evidence.get("pr_number") or "").strip()
         ev_pr_num = int(ev_pr_raw) if ev_pr_raw.isdigit() else None
         target_repo = str(evidence.get("repo") or "").strip() or (repo or "").strip()
+        if is_gemini_review_provider(norm_provider):
+            return verify_gemini_dual_review_evidence(
+                evidence, head_sha, db_path=db_path, worker=worker, worker_is_uuid=worker_is_uuid,
+                rev1=rev1, rev2=rev2, pr_number=ev_pr_num, repo=target_repo or None,
+                strict_verdict_fn=parse_strict_final_verdict,
+            )
+        if not db_path.is_file():
+            return False, f"session provenance DB missing at {db_path}"
         try:
             con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
             try:
@@ -549,7 +564,22 @@ def verify_review_evidence(
             if len({worker.lower(), rev1.lower(), rev2.lower()}) != 3:
                 first_failure = first_failure or "worker_session, reviewer_1, and reviewer_2 must all be distinct"
                 continue
-            ok_schema, schema_err = validate_schema_version_and_v2_fields(obj, head_sha, required_ver, strict_verdict_fn=parse_strict_final_verdict)
+            norm_provider, prov_err = normalize_review_provider(obj.get("review_provider"))
+            if norm_provider is None:
+                first_failure = first_failure or prov_err
+                continue
+            effective_required_ver = required_ver
+            if is_gemini_review_provider(norm_provider):
+                ok_ids, id_reason, _ = validate_session_ids(
+                    worker, rev1, rev2, review_provider=norm_provider,
+                )
+                if not ok_ids:
+                    first_failure = first_failure or id_reason
+                    continue
+                effective_required_ver = max(required_ver, EVIDENCE_SCHEMA_V2)
+            ok_schema, schema_err = validate_schema_version_and_v2_fields(
+                obj, head_sha, effective_required_ver, strict_verdict_fn=parse_strict_final_verdict,
+            )
             if not ok_schema:
                 first_failure = first_failure or schema_err
                 continue

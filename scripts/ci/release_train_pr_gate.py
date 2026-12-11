@@ -24,6 +24,7 @@ _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _JWT = re.compile(r"^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$")
 _UUID = evidence.UUID_SESSION_RE
 _WORKER = evidence.NON_CHATGPT_WORKER_RE
+_GEMINI_REVIEWER = evidence.GEMINI_REVIEWER_RE
 _FIELDS = {
     "head_sha", "worker_session", "reviewer_1", "reviewer_2", "verdict",
     "reviewer_1_prompt_sha256", "reviewer_2_prompt_sha256",
@@ -162,16 +163,29 @@ def _validate_optional_evidence_fields(obj: dict[str, Any], head_sha: str) -> No
             evidence.EVIDENCE_SCHEMA_V2 <= sv <= evidence.LATEST_EVIDENCE_SCHEMA_VERSION
         ):
             raise GateError("EVIDENCE_FIELDS_INVALID")
+    if "review_provider" in obj:
+        norm_provider, _ = evidence.normalize_review_provider(obj["review_provider"])
+        if norm_provider is None:
+            raise GateError("EVIDENCE_FIELDS_INVALID")
 
 
 def _validate_evidence_sessions_and_digests(obj: dict[str, Any]) -> tuple[str, str, str]:
+    norm_provider, _ = evidence.normalize_review_provider(obj.get("review_provider"))
+    if norm_provider is None:
+        raise GateError("EVIDENCE_FIELDS_INVALID")
+    gemini_mode = evidence.is_gemini_review_provider(norm_provider)
     worker, reviewer1, reviewer2 = (
         obj[k].strip().lower() for k in ("worker_session", "reviewer_1", "reviewer_2")
     )
     if not (_UUID.fullmatch(worker) or _WORKER.fullmatch(worker)):
         raise GateError("WORKER_ID_INVALID")
-    if not (_UUID.fullmatch(reviewer1) and _UUID.fullmatch(reviewer2)):
-        raise GateError("REVIEWER_ID_INVALID")
+    if gemini_mode:
+        if not ((_UUID.fullmatch(reviewer1) or _GEMINI_REVIEWER.fullmatch(reviewer1))
+                and (_UUID.fullmatch(reviewer2) or _GEMINI_REVIEWER.fullmatch(reviewer2))):
+            raise GateError("REVIEWER_ID_INVALID")
+    else:
+        if not (_UUID.fullmatch(reviewer1) and _UUID.fullmatch(reviewer2)):
+            raise GateError("REVIEWER_ID_INVALID")
     if len({worker, reviewer1, reviewer2}) != 3:
         raise GateError("SESSION_ISOLATION_VIOLATION")
     for key in (
@@ -182,6 +196,14 @@ def _validate_evidence_sessions_and_digests(obj: dict[str, Any]) -> tuple[str, s
             raise GateError("EVIDENCE_DIGEST_INVALID")
     if obj["reviewer_1_reply_sha256"] == obj["reviewer_2_reply_sha256"]:
         raise GateError("REVIEWER_REPLY_DIGEST_DUPLICATE")
+    if gemini_mode:
+        for role in ("reviewer_1", "reviewer_2"):
+            reply = obj[f"{role}_reply"]
+            if evidence.sha256_text(reply) != obj[f"{role}_reply_sha256"].lower():
+                raise GateError("EVIDENCE_DIGEST_INVALID")
+            ok_v, _ = evidence.parse_strict_final_verdict(reply)
+            if not ok_v:
+                raise GateError("EVIDENCE_VERDICT_INVALID")
     return worker, reviewer1, reviewer2
 
 
@@ -215,7 +237,7 @@ def _extract_evidence(comments: list[str], head_sha: str,
     if not matching:
         raise GateError(first_error or "EVIDENCE_MISSING")
     obj = matching[0]
-    _optional = {"supersedes_commits", "schema_version"}
+    _optional = {"supersedes_commits", "schema_version", "review_provider"}
     if not _FIELDS.issubset(obj) or not set(obj).issubset(_FIELDS | _optional):
         raise GateError("EVIDENCE_FIELDS_INVALID")
     if any(not isinstance(obj.get(k), str) for k in _FIELDS):
@@ -224,7 +246,7 @@ def _extract_evidence(comments: list[str], head_sha: str,
     if obj["verdict"].upper() != "APPROVE_2X":
         raise GateError("EVIDENCE_VERDICT_INVALID")
     worker, reviewer1, reviewer2 = _validate_evidence_sessions_and_digests(obj)
-    return {
+    payload: dict[str, str | int] = {
         "head_ref_oid": head_sha,
         "worker_session": worker,
         "reviewer_1": reviewer1,
@@ -235,6 +257,10 @@ def _extract_evidence(comments: list[str], head_sha: str,
         "reviewer_2_reply_sha256": obj["reviewer_2_reply_sha256"],
         "pr_number": number,
     }
+    norm_provider, _ = evidence.normalize_review_provider(obj.get("review_provider"))
+    if evidence.is_gemini_review_provider(norm_provider):
+        payload["review_provider"] = str(norm_provider)
+    return payload
 
 
 def _oidc_token(audience: str, request_url: str, request_token: str,

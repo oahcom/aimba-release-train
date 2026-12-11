@@ -29,8 +29,12 @@ from release_train_evidence import (
     LATEST_EVIDENCE_SCHEMA_VERSION,
     UUID_SESSION_RE,
     extract_reviewer_receipt_from_sqlite,
+    is_gemini_review_provider,
     make_sqlite_session_verifier,
+    normalize_review_provider,
+    parse_strict_final_verdict,
     render_review_evidence_marker,
+    sha256_text,
     validate_session_ids,
     verify_review_evidence,
 )
@@ -92,6 +96,10 @@ def render_evidence_comment(
         "",
         f"- Head SHA: {payload['head_sha']}",
         f"- Verdict: {payload['verdict']}",
+    ]
+    if payload.get("review_provider"):
+        lines.append(f"- Review provider: {payload['review_provider']}")
+    lines.extend([
         f"- Worker session: {payload['worker_session']}",
         f"- Reviewer 1: {payload['reviewer_1']}",
         f"- Reviewer 2: {payload['reviewer_2']}",
@@ -99,7 +107,7 @@ def render_evidence_comment(
         f"- Reviewer 1 reply SHA256: {payload['reviewer_1_reply_sha256']}",
         f"- Reviewer 2 prompt SHA256: {payload['reviewer_2_prompt_sha256']}",
         f"- Reviewer 2 reply SHA256: {payload['reviewer_2_reply_sha256']}",
-    ]
+    ])
     sup = payload.get("supersedes_commits")
     if isinstance(sup, list) and sup:
         lines.append("- Supersedes commits: " + ", ".join(sup))
@@ -222,6 +230,66 @@ def collect_canonical_review_evidence(
     return payload, "ok"
 
 
+def collect_gemini_review_evidence(
+    *,
+    head_sha: str,
+    worker_session: str,
+    reviewer_1: str,
+    reviewer_2: str,
+    reviewer_1_prompt: str,
+    reviewer_1_reply: str,
+    reviewer_2_prompt: str,
+    reviewer_2_reply: str,
+    review_provider: str = "gemini",
+    supersedes_commits: Sequence[str] = (),
+) -> Tuple[Optional[Dict[str, Any]], str]:
+    """Build canonical V2 AIMBA_REVIEW_EVIDENCE payload for independent Gemini dual-review."""
+    norm_provider, prov_err = normalize_review_provider(review_provider)
+    if norm_provider is None or not is_gemini_review_provider(norm_provider):
+        return None, prov_err if norm_provider is None else f"review_provider must be gemini or gemini-subagent, got {review_provider!r}"
+    clean_sha = str(head_sha or "").strip().lower()
+    if not HEX40_RE.fullmatch(clean_sha):
+        return None, f"head_sha {head_sha!r} must be a 40-char hex SHA"
+    worker, rev1, rev2 = str(worker_session or ""), str(reviewer_1 or ""), str(reviewer_2 or "")
+    ok_ids, id_reason, _ = validate_session_ids(worker, rev1, rev2, review_provider=norm_provider)
+    if not ok_ids:
+        return None, id_reason
+    for label, text in (
+        ("reviewer_1_prompt", reviewer_1_prompt),
+        ("reviewer_2_prompt", reviewer_2_prompt),
+        ("reviewer_1_reply", reviewer_1_reply),
+        ("reviewer_2_reply", reviewer_2_reply),
+    ):
+        if not isinstance(text, str) or not text.strip():
+            return None, f"{label} must be a non-empty string"
+    for role, reply_text in (("reviewer_1", reviewer_1_reply), ("reviewer_2", reviewer_2_reply)):
+        ok_v, v_reason = parse_strict_final_verdict(reply_text)
+        if not ok_v:
+            return None, f"{role} strict verdict check failed: {v_reason}"
+    r1_sha = sha256_text(reviewer_1_reply)
+    r2_sha = sha256_text(reviewer_2_reply)
+    if r1_sha == r2_sha:
+        return None, "reviewer_1 and reviewer_2 share identical reply_sha256 (duplicated review output)"
+    payload: Dict[str, Any] = {
+        "head_sha": clean_sha,
+        "review_provider": norm_provider,
+        "worker_session": worker,
+        "reviewer_1": rev1,
+        "reviewer_2": rev2,
+        "verdict": "APPROVE_2X",
+        "reviewer_1_prompt_sha256": sha256_text(reviewer_1_prompt),
+        "reviewer_2_prompt_sha256": sha256_text(reviewer_2_prompt),
+        "reviewer_1_reply_sha256": r1_sha,
+        "reviewer_2_reply_sha256": r2_sha,
+        "reviewer_1_reply": reviewer_1_reply,
+        "reviewer_2_reply": reviewer_2_reply,
+    }
+    sup_list = [str(s).strip().lower() for s in (supersedes_commits or ()) if str(s).strip()]
+    if sup_list:
+        payload["supersedes_commits"] = sup_list
+    return payload, "ok"
+
+
 def build_and_verify_evidence_comment(
     *,
     db_path: Path,
@@ -233,6 +301,11 @@ def build_and_verify_evidence_comment(
     reviewer_2: str,
     supersedes_commits: Sequence[str] = (),
     integration_commit_sha: Optional[str] = None,
+    review_provider: Optional[str] = None,
+    reviewer_1_prompt: Optional[str] = None,
+    reviewer_1_reply: Optional[str] = None,
+    reviewer_2_prompt: Optional[str] = None,
+    reviewer_2_reply: Optional[str] = None,
 ) -> Tuple[Dict[str, Any], str]:
     """Collect canonical 11-field evidence from SQLite, render comment, and self-verify with V2 gate."""
     clean_repo = validate_repo_name(repo)
@@ -243,17 +316,35 @@ def build_and_verify_evidence_comment(
     if integration_commit_sha is not None and integration_commit_sha.strip():
         clean_integration_sha = resolve_head_sha(integration_commit_sha)
 
-    payload, reason = collect_canonical_review_evidence(
-        db_path,
-        head_sha=clean_sha,
-        worker_session=worker_session,
-        reviewer_1=reviewer_1,
-        reviewer_2=reviewer_2,
-        pr_number=pr_number,
-        repo=clean_repo,
-        supersedes_commits=supersedes_commits,
-        integration_commit_sha=clean_integration_sha,
-    )
+    norm_provider, prov_err = normalize_review_provider(review_provider)
+    if norm_provider is None:
+        raise PublishEvidenceError(f"invalid review_provider: {prov_err}")
+
+    if is_gemini_review_provider(norm_provider):
+        payload, reason = collect_gemini_review_evidence(
+            head_sha=clean_sha,
+            worker_session=worker_session,
+            reviewer_1=reviewer_1,
+            reviewer_2=reviewer_2,
+            reviewer_1_prompt=reviewer_1_prompt or "",
+            reviewer_1_reply=reviewer_1_reply or "",
+            reviewer_2_prompt=reviewer_2_prompt or "",
+            reviewer_2_reply=reviewer_2_reply or "",
+            review_provider=norm_provider,
+            supersedes_commits=supersedes_commits,
+        )
+    else:
+        payload, reason = collect_canonical_review_evidence(
+            db_path,
+            head_sha=clean_sha,
+            worker_session=worker_session,
+            reviewer_1=reviewer_1,
+            reviewer_2=reviewer_2,
+            pr_number=pr_number,
+            repo=clean_repo,
+            supersedes_commits=supersedes_commits,
+            integration_commit_sha=clean_integration_sha,
+        )
     if payload is None:
         raise PublishEvidenceError(f"evidence collection failed: {reason}")
 
@@ -306,6 +397,11 @@ def publish_review_evidence(
     integration_commit_sha: Optional[str] = None,
     dry_run: bool = False,
     post_comment_fn: Callable[[str, int, str], str] = post_pr_comment,
+    review_provider: Optional[str] = None,
+    reviewer_1_prompt: Optional[str] = None,
+    reviewer_1_reply: Optional[str] = None,
+    reviewer_2_prompt: Optional[str] = None,
+    reviewer_2_reply: Optional[str] = None,
 ) -> Dict[str, Any]:
     """End-to-end canonical evidence publication (Fail-Closed self-check before posting)."""
     resolved_sha = resolve_head_sha(head_sha, repo_dir=repo_dir)
@@ -320,6 +416,11 @@ def publish_review_evidence(
         reviewer_2=reviewer_2,
         supersedes_commits=supersedes_commits,
         integration_commit_sha=integration_commit_sha,
+        review_provider=review_provider,
+        reviewer_1_prompt=reviewer_1_prompt,
+        reviewer_1_reply=reviewer_1_reply,
+        reviewer_2_prompt=reviewer_2_prompt,
+        reviewer_2_reply=reviewer_2_reply,
     )
     comment_url = ""
     if not dry_run:
@@ -349,6 +450,11 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--worker-session", required=True, help="Worker session ID (UUID or gemini-/opencode- ID)")
     parser.add_argument("--reviewer-1", required=True, help="Reviewer 1 cold-start ChatGPT session UUID")
     parser.add_argument("--reviewer-2", required=True, help="Reviewer 2 cold-start ChatGPT session UUID")
+    parser.add_argument("--review-provider", default=None, help="Optional review provider (chatgpt, so-mcp, gemini, gemini-subagent)")
+    parser.add_argument("--reviewer-1-prompt-file", default=None, help="Path to reviewer 1 prompt text (for gemini review_provider)")
+    parser.add_argument("--reviewer-1-reply-file", default=None, help="Path to reviewer 1 reply text (for gemini review_provider)")
+    parser.add_argument("--reviewer-2-prompt-file", default=None, help="Path to reviewer 2 prompt text (for gemini review_provider)")
+    parser.add_argument("--reviewer-2-reply-file", default=None, help="Path to reviewer 2 reply text (for gemini review_provider)")
     parser.add_argument("--session-db", default=DEFAULT_SESSION_DB, help=f"Path to so-mcp SQLite DB (default: {DEFAULT_SESSION_DB})")
     parser.add_argument(
         "--supersedes-commit",
@@ -365,6 +471,14 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = _build_parser().parse_args(argv)
+    def _read_opt(path_str: Optional[str]) -> Optional[str]:
+        if not path_str:
+            return None
+        try:
+            return Path(path_str).read_text(encoding="utf-8")
+        except OSError as exc:
+            raise PublishEvidenceError(f"failed to read {path_str!r}: {exc}") from exc
+
     try:
         result = publish_review_evidence(
             db_path=Path(args.session_db),
@@ -378,6 +492,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             supersedes_commits=args.supersedes_commits,
             integration_commit_sha=args.integration_commit_sha,
             dry_run=args.dry_run,
+            review_provider=args.review_provider,
+            reviewer_1_prompt=_read_opt(args.reviewer_1_prompt_file),
+            reviewer_1_reply=_read_opt(args.reviewer_1_reply_file),
+            reviewer_2_prompt=_read_opt(args.reviewer_2_prompt_file),
+            reviewer_2_reply=_read_opt(args.reviewer_2_reply_file),
         )
     except PublishEvidenceError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

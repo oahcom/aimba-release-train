@@ -28,9 +28,14 @@ from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 
 UUID_SESSION_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
 NON_CHATGPT_WORKER_RE = re.compile(r"^(?:gemini|opencode)-[a-z0-9][a-z0-9._-]{2,63}$", re.IGNORECASE)
+GEMINI_REVIEWER_RE = re.compile(r"^gemini-[a-z0-9][a-z0-9._-]{2,63}$", re.IGNORECASE)
 HEX_SHA_RE = re.compile(r"^[0-9a-f]{12,40}$", re.IGNORECASE)
 HEX40_RE = re.compile(r"^[0-9a-f]{40}$", re.IGNORECASE)
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$", re.IGNORECASE)
+
+CHATGPT_REVIEW_PROVIDERS = frozenset({"chatgpt", "so-mcp"})
+GEMINI_REVIEW_PROVIDERS = frozenset({"gemini", "gemini-subagent"})
+ALLOWED_REVIEW_PROVIDERS = CHATGPT_REVIEW_PROVIDERS | GEMINI_REVIEW_PROVIDERS
 
 EVIDENCE_SCHEMA_V1 = 1
 EVIDENCE_SCHEMA_V2 = 2
@@ -67,8 +72,39 @@ def normalize_timestamp_field(value: Any) -> str:
     return str(value or "").strip()
 
 
-def validate_session_ids(worker: str, rev1: str, rev2: str) -> Tuple[bool, str, bool]:
+def normalize_review_provider(raw: Any) -> Tuple[Optional[str], str]:
+    """Normalize optional review_provider field (defaults to 'chatgpt'; Fail-Closed on unknown values)."""
+    if raw is None:
+        return "chatgpt", "ok"
+    if not isinstance(raw, str):
+        return None, f"invalid review_provider {raw!r}: must be a string"
+    cleaned = raw.strip().lower()
+    if not cleaned:
+        return None, "review_provider must not be empty"
+    if cleaned in ALLOWED_REVIEW_PROVIDERS:
+        return cleaned, "ok"
+    return None, (
+        f"unsupported review_provider {raw!r}; expected one of "
+        "chatgpt, so-mcp, gemini, gemini-subagent"
+    )
+
+
+def is_gemini_review_provider(provider: Optional[str]) -> bool:
+    """Return True iff the review provider designates independent Gemini dual-review."""
+    return str(provider or "").strip().lower() in GEMINI_REVIEW_PROVIDERS
+
+
+def validate_session_ids(
+    worker: str,
+    rev1: str,
+    rev2: str,
+    *,
+    review_provider: Optional[str] = None,
+) -> Tuple[bool, str, bool]:
     """Validate 3-session format and distinctness (Fail-Closed; rejects backticks and newlines)."""
+    norm_provider, prov_err = normalize_review_provider(review_provider)
+    if norm_provider is None:
+        return False, prov_err, False
     for role, sid in (("worker_session", worker), ("reviewer_1", rev1), ("reviewer_2", rev2)):
         if "`" in sid:
             return False, f"{role} {sid!r} must not contain backticks", False
@@ -78,9 +114,14 @@ def validate_session_ids(worker: str, rev1: str, rev2: str) -> Tuple[bool, str, 
             f"worker_session {worker!r} is neither a valid UUID nor a valid "
             "gemini/opencode session ID"
         ), False
+    gemini_mode = is_gemini_review_provider(norm_provider)
     for role, sid in (("reviewer_1", rev1), ("reviewer_2", rev2)):
-        if not UUID_SESSION_RE.fullmatch(sid):
-            return False, f"{role} {sid!r} is not a valid UUID", False
+        if gemini_mode:
+            if not (UUID_SESSION_RE.fullmatch(sid) or GEMINI_REVIEWER_RE.fullmatch(sid)):
+                return False, f"{role} {sid!r} is neither a valid UUID nor a valid gemini reviewer ID", False
+        else:
+            if not UUID_SESSION_RE.fullmatch(sid):
+                return False, f"{role} {sid!r} is not a valid UUID", False
     if len({worker.lower(), rev1.lower(), rev2.lower()}) != 3:
         return False, "worker_session, reviewer_1, and reviewer_2 must all be distinct", False
     return True, "ok", worker_is_uuid
@@ -332,7 +373,7 @@ def build_session_verifier_evidence(
     integration_commit_sha: Optional[str],
 ) -> Dict[str, Any]:
     """Build normalized evidence mapping passed to session_verifier."""
-    return {
+    ev: Dict[str, Any] = {
         "worker_session": worker, "reviewer_1": rev1, "reviewer_2": rev2,
         "reviewer_1_reply_sha256": str(obj.get("reviewer_1_reply_sha256") or "").strip(),
         "reviewer_2_reply_sha256": str(obj.get("reviewer_2_reply_sha256") or "").strip(),
@@ -345,6 +386,118 @@ def build_session_verifier_evidence(
         "supersedes_commits": list(sup_shas or ()),
         "integration_commit_sha": (integration_commit_sha or "").strip(),
     }
+    if "head_sha" in obj and obj.get("head_sha") is not None:
+        ev["head_sha"] = str(obj.get("head_sha") or "").strip()
+    if "verdict" in obj and obj.get("verdict") is not None:
+        ev["verdict"] = str(obj.get("verdict") or "").strip()
+    if "review_provider" in obj and obj.get("review_provider") is not None:
+        ev["review_provider"] = str(obj.get("review_provider") or "").strip()
+    return ev
+
+
+def verify_gemini_dual_review_evidence(
+    evidence: Mapping[str, Any],
+    head_sha: str,
+    *,
+    db_path: Path,
+    worker: str,
+    worker_is_uuid: bool,
+    rev1: str,
+    rev2: str,
+    pr_number: Optional[int],
+    repo: Optional[str],
+    strict_verdict_fn: Any,
+) -> Tuple[bool, str]:
+    """Fail-Closed verification for independent Gemini / gemini-subagent dual-review evidence."""
+    clean_head = str(head_sha or "").strip().lower()
+    if not HEX40_RE.fullmatch(clean_head):
+        return False, f"gemini review evidence requires full 40-char hex head_sha, got {head_sha!r}"
+    declared_sha = str(evidence.get("head_sha") or "").strip().lower()
+    if declared_sha and declared_sha != clean_head:
+        return False, f"gemini review evidence head_sha {declared_sha[:12]} does not match {clean_head[:12]}"
+    declared_verdict = str(evidence.get("verdict") or "").strip().upper()
+    if declared_verdict and declared_verdict != "APPROVE_2X":
+        return False, f"gemini review verdict is {declared_verdict!r}, expected APPROVE_2X"
+
+    for key in (
+        "reviewer_1_prompt_sha256",
+        "reviewer_2_prompt_sha256",
+        "reviewer_1_reply_sha256",
+        "reviewer_2_reply_sha256",
+    ):
+        if not SHA256_HEX_RE.fullmatch(str(evidence.get(key) or "").strip()):
+            return False, f"gemini review evidence invalid 64-char hex digest for {key}"
+
+    if str(evidence["reviewer_1_reply_sha256"]).strip().lower() == str(evidence["reviewer_2_reply_sha256"]).strip().lower():
+        return False, "reviewer_1 and reviewer_2 share identical reply_sha256 (duplicated review output)"
+
+    if worker_is_uuid:
+        if not db_path.is_file():
+            return False, f"session provenance DB missing at {db_path}"
+        try:
+            con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+            try:
+                if not con.execute(
+                    "SELECT 1 FROM chatgpt_jobs WHERE conversation_id = ? AND operation = 'session.send' AND status = 'succeeded' LIMIT 1",
+                    (worker,),
+                ).fetchone():
+                    return False, f"worker_session {worker} has no succeeded execution record in so-mcp"
+            finally:
+                con.close()
+        except sqlite3.Error as exc:
+            return False, f"session provenance DB read error: {exc}"
+
+    for role, sid in (("reviewer_1", rev1), ("reviewer_2", rev2)):
+        reply = evidence.get(f"{role}_reply")
+        expected_r_sha = str(evidence.get(f"{role}_reply_sha256") or "").strip().lower()
+        expected_p_sha = str(evidence.get(f"{role}_prompt_sha256") or "").strip().lower()
+        if not isinstance(reply, str) or not reply.strip():
+            return False, f"{role} {sid} missing non-empty reply text for gemini review evidence"
+        if sha256_text(reply) != expected_r_sha:
+            return False, f"{role} {sid} reply_sha256 mismatch against inline reply text"
+        ok_verdict, v_reason = strict_verdict_fn(reply)
+        if not ok_verdict:
+            return False, f"{role} {sid} strict verdict check failed: {v_reason}"
+        if UUID_SESSION_RE.fullmatch(sid) and db_path.is_file():
+            from release_train_gemini_receipts import (
+                _check_receipts_trust_boundary,
+                _read_verified_archive,
+                receipts_db_path_for,
+            )
+            r_db = receipts_db_path_for(db_path)
+            if r_db.is_file():
+                ok_tb, tb_reason = _check_receipts_trust_boundary(db_path, r_db)
+                if not ok_tb:
+                    return False, f"{role} {sid} {tb_reason}"
+                try:
+                    rcon = sqlite3.connect(f"file:{r_db}?mode=ro", uri=True, timeout=5.0)
+                    try:
+                        row = rcon.execute(
+                            "SELECT prompt_text,prompt_sha256,reply_sha256,archive_path,archive_sha256 "
+                            "FROM gemini_owner_receipts WHERE session_id=?",
+                            (sid,),
+                        ).fetchone()
+                    finally:
+                        rcon.close()
+                except sqlite3.Error as exc:
+                    return False, f"{role} {sid} gemini receipts DB read error: {exc}"
+                if row is not None:
+                    p_txt, p_sha, db_r_sha, arch_path, arch_sha = row
+                    if clean_head not in str(p_txt or "").lower():
+                        return False, f"{role} {sid} gemini receipt prompt not bound to head {clean_head[:12]}"
+                    ok_p, p_err = validate_reviewer_prompt_bindings(
+                        str(p_txt or ""), role=role, sid=sid, pr_number=pr_number, repo=repo,
+                    )
+                    if not ok_p:
+                        return False, p_err
+                    if sha256_text(str(p_txt or "")) != str(p_sha or "").lower() or str(p_sha or "").lower() != expected_p_sha:
+                        return False, f"{role} {sid} gemini receipt prompt_sha256 mismatch"
+                    if str(db_r_sha or "").lower() != str(arch_sha or "").lower() or str(db_r_sha or "").lower() != expected_r_sha:
+                        return False, f"{role} {sid} gemini receipt reply_sha256 mismatch"
+                    arch_text, arch_err = _read_verified_archive(r_db, str(arch_path or ""), expected_r_sha, db_path.stat().st_uid)
+                    if arch_text is None:
+                        return False, f"{role} {sid} {arch_err}"
+    return True, "ok"
 
 
 _RC, _I = re.compile, re.I
