@@ -163,29 +163,37 @@ def _validate_optional_evidence_fields(obj: dict[str, Any], head_sha: str) -> No
             evidence.EVIDENCE_SCHEMA_V2 <= sv <= evidence.LATEST_EVIDENCE_SCHEMA_VERSION
         ):
             raise GateError("EVIDENCE_FIELDS_INVALID")
-    if "review_provider" in obj:
-        norm_provider, _ = evidence.normalize_review_provider(obj["review_provider"])
-        if norm_provider is None:
-            raise GateError("EVIDENCE_FIELDS_INVALID")
+    norm_provider, _, _, _ = evidence.resolve_reviewer_providers(
+        obj.get("review_provider") if "review_provider" in obj else None,
+        obj.get("reviewer_1_provider") if "reviewer_1_provider" in obj else None,
+        obj.get("reviewer_2_provider") if "reviewer_2_provider" in obj else None,
+    )
+    if norm_provider is None or any(
+        k in obj and obj[k] is None for k in ("review_provider", "reviewer_1_provider", "reviewer_2_provider")
+    ):
+        raise GateError("EVIDENCE_FIELDS_INVALID")
 
 
 def _validate_evidence_sessions_and_digests(obj: dict[str, Any]) -> tuple[str, str, str]:
-    norm_provider, _ = evidence.normalize_review_provider(obj.get("review_provider"))
+    norm_provider, prov1, prov2, _ = evidence.resolve_reviewer_providers(
+        obj.get("review_provider"),
+        obj.get("reviewer_1_provider"),
+        obj.get("reviewer_2_provider"),
+    )
     if norm_provider is None:
         raise GateError("EVIDENCE_FIELDS_INVALID")
-    gemini_mode = evidence.is_gemini_review_provider(norm_provider)
     worker, reviewer1, reviewer2 = (
         obj[k].strip().lower() for k in ("worker_session", "reviewer_1", "reviewer_2")
     )
     if not (_UUID.fullmatch(worker) or _WORKER.fullmatch(worker)):
         raise GateError("WORKER_ID_INVALID")
-    if gemini_mode:
-        if not ((_UUID.fullmatch(reviewer1) or _GEMINI_REVIEWER.fullmatch(reviewer1))
-                and (_UUID.fullmatch(reviewer2) or _GEMINI_REVIEWER.fullmatch(reviewer2))):
-            raise GateError("REVIEWER_ID_INVALID")
-    else:
-        if not (_UUID.fullmatch(reviewer1) and _UUID.fullmatch(reviewer2)):
-            raise GateError("REVIEWER_ID_INVALID")
+    for sid, prov in ((reviewer1, prov1), (reviewer2, prov2)):
+        if evidence.is_gemini_review_provider(prov):
+            if not (_UUID.fullmatch(sid) or _GEMINI_REVIEWER.fullmatch(sid)):
+                raise GateError("REVIEWER_ID_INVALID")
+        else:
+            if not _UUID.fullmatch(sid):
+                raise GateError("REVIEWER_ID_INVALID")
     if len({worker, reviewer1, reviewer2}) != 3:
         raise GateError("SESSION_ISOLATION_VIOLATION")
     for key in (
@@ -196,8 +204,8 @@ def _validate_evidence_sessions_and_digests(obj: dict[str, Any]) -> tuple[str, s
             raise GateError("EVIDENCE_DIGEST_INVALID")
     if obj["reviewer_1_reply_sha256"] == obj["reviewer_2_reply_sha256"]:
         raise GateError("REVIEWER_REPLY_DIGEST_DUPLICATE")
-    if gemini_mode:
-        for role in ("reviewer_1", "reviewer_2"):
+    for role, prov in (("reviewer_1", prov1), ("reviewer_2", prov2)):
+        if evidence.is_gemini_review_provider(prov):
             reply = obj[f"{role}_reply"]
             if evidence.sha256_text(reply) != obj[f"{role}_reply_sha256"].lower():
                 raise GateError("EVIDENCE_DIGEST_INVALID")
@@ -237,7 +245,10 @@ def _extract_evidence(comments: list[str], head_sha: str,
     if not matching:
         raise GateError(first_error or "EVIDENCE_MISSING")
     obj = matching[0]
-    _optional = {"supersedes_commits", "schema_version", "review_provider"}
+    _optional = {
+        "supersedes_commits", "schema_version", "review_provider",
+        "reviewer_1_provider", "reviewer_2_provider",
+    }
     if not _FIELDS.issubset(obj) or not set(obj).issubset(_FIELDS | _optional):
         raise GateError("EVIDENCE_FIELDS_INVALID")
     if any(not isinstance(obj.get(k), str) for k in _FIELDS):
@@ -257,9 +268,16 @@ def _extract_evidence(comments: list[str], head_sha: str,
         "reviewer_2_reply_sha256": obj["reviewer_2_reply_sha256"],
         "pr_number": number,
     }
-    norm_provider, _ = evidence.normalize_review_provider(obj.get("review_provider"))
-    if evidence.is_gemini_review_provider(norm_provider):
-        payload["review_provider"] = str(norm_provider)
+    norm_provider, prov1, prov2, _ = evidence.resolve_reviewer_providers(
+        obj.get("review_provider"),
+        obj.get("reviewer_1_provider"),
+        obj.get("reviewer_2_provider"),
+    )
+    if evidence.is_gemini_review_provider(prov1) or evidence.is_gemini_review_provider(prov2):
+        if evidence.is_gemini_review_provider(norm_provider):
+            payload["review_provider"] = str(norm_provider)
+        payload["reviewer_1_provider"] = str(prov1)
+        payload["reviewer_2_provider"] = str(prov2)
     return payload
 
 

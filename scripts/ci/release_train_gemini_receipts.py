@@ -34,6 +34,7 @@ MAX_GEMINI_FAILOVER_BUDGET_MS = 840_000
 RECEIPTS_SUBDIR = "aimba-gemini-receipts"
 RECEIPTS_DB_NAME = "receipts.sqlite3"
 ARCHIVES_DIR_NAME = "archives"
+PR_REVIEW_RECEIPTS_TABLE = "gemini_pr_review_receipts"
 
 _BRIDGE_LOCK = threading.Lock()
 _LOCAL_IN_FLIGHT: Dict[str, int] = {}
@@ -497,6 +498,30 @@ def _init_receipts_db(db_file: Path) -> sqlite3.Connection:
                 "CREATE TRIGGER IF NOT EXISTS trg_gemini_receipts_no_delete "
                 "BEFORE DELETE ON gemini_owner_receipts "
                 "BEGIN SELECT RAISE(ABORT, 'gemini receipt cannot be deleted'); END"
+            )
+            con.execute(
+                """CREATE TABLE IF NOT EXISTS gemini_pr_review_receipts (
+                    review_id TEXT PRIMARY KEY NOT NULL,
+                    repo TEXT NOT NULL,
+                    pr_number INTEGER NOT NULL CHECK(pr_number > 0),
+                    head_sha TEXT NOT NULL,
+                    reviewer_slot TEXT NOT NULL CHECK(reviewer_slot IN ('reviewer_1', 'reviewer_2')),
+                    prompt TEXT NOT NULL,
+                    prompt_sha256 TEXT NOT NULL,
+                    reply TEXT NOT NULL,
+                    reply_sha256 TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )"""
+            )
+            con.execute(
+                "CREATE TRIGGER IF NOT EXISTS trg_gemini_pr_review_receipts_immutable "
+                "BEFORE UPDATE ON gemini_pr_review_receipts "
+                "BEGIN SELECT RAISE(ABORT, 'gemini pr review receipt is immutable'); END"
+            )
+            con.execute(
+                "CREATE TRIGGER IF NOT EXISTS trg_gemini_pr_review_receipts_no_delete "
+                "BEFORE DELETE ON gemini_pr_review_receipts "
+                "BEGIN SELECT RAISE(ABORT, 'gemini pr review receipt cannot be deleted'); END"
             )
             con.commit()
             try:
