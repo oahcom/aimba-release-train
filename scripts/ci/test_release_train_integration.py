@@ -933,6 +933,71 @@ class LocalGitReplayTests(unittest.TestCase):
         self.assertEqual(unverified2, [])
         self.assertEqual(verify_calls, [501])
 
+    def test_conflict_file_filtering_keeps_original_plus_fix_and_marks_transient(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="release-conflict-filter-") as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            self._ok(repo, "init", "-b", "main")
+            self._ok(repo, "config", "user.name", "Tester")
+            self._ok(repo, "config", "user.email", "tester@example.com")
+            (repo / "shared.txt").write_text("v0\n")
+            (repo / "other.txt").write_text("o0\n")
+            self._ok(repo, "add", ".")
+            self._ok(repo, "commit", "-m", "base")
+            main_sha = self._ok(repo, "rev-parse", "HEAD")
+
+            # release has: A (other.txt o0->o1), C1 (shared.txt v0->v1), C2 (shared.txt v1->v2), A2 (other.txt o1->o2, not in batch)
+            self._ok(repo, "checkout", "-b", "release/2026-12-11")
+            (repo / "other.txt").write_text("o1\n")
+            self._ok(repo, "commit", "-am", "PR #601")
+            a1 = self._ok(repo, "rev-parse", "HEAD")
+            (repo / "shared.txt").write_text("v1\n")
+            self._ok(repo, "commit", "-am", "PR #602")
+            c1 = self._ok(repo, "rev-parse", "HEAD")
+            (repo / "shared.txt").write_text("v2\n")
+            self._ok(repo, "commit", "-am", "PR #603 fix")
+            c2 = self._ok(repo, "rev-parse", "HEAD")
+            (repo / "other.txt").write_text("o2\n")
+            self._ok(repo, "commit", "-am", "PR #604")
+            release_sha = self._ok(repo, "rev-parse", "HEAD")
+
+            self._ok(repo, "checkout", "-b", "release-staging/2026-12-11", main_sha)
+            replayed, ejected = replay_verified_commits(
+                [
+                    {"commit": {"sha": a1}, "pr_number": 601},
+                    {"commit": {"sha": c1}, "pr_number": 602},
+                    {"commit": {"sha": c2}, "pr_number": 603},
+                ],
+                lambda args: self._git(repo, *args),
+                convergence_ref=release_sha,
+            )
+            # Only A (#601) touched conflicted other.txt; C1+C2 (#602, #603) stay together!
+            self.assertEqual([item["pr_number"] for item in replayed], [602, 603])
+            self.assertEqual(len(ejected), 1)
+            self.assertEqual(ejected[0]["number"], 601)
+            self.assertTrue(ejected[0].get("transient"))
+
+            # eject_replay_failures must NOT permanently stamp release-ejected on transient deferrals
+            from scripts.ci.release_train_integration import eject_replay_failures
+            called = []
+            class _StubGH:
+                def eject_pr(self, pr_num: int, reason: str, *, is_integrated: bool = False) -> None:
+                    called.append((pr_num, reason, is_integrated))
+            eject_replay_failures(_StubGH(), ejected, "release/2026-12-11")
+            self.assertEqual(called, [])
+
+    def test_top_up_replayed_slots_fails_closed_on_unverified_when_isolation_disabled(self) -> None:
+        from scripts.ci.release_train_selection_replay import _top_up_replayed_slots
+        from scripts.ci import release_train_selection_replay as rtsr
+
+        with self.assertRaises(rtsr.IntegrationAuditBlockedError):
+            _top_up_replayed_slots(
+                None, "/tmp", ["a" * 40, "b" * 40], set(), 1, [], [],
+                effective_max=2, convergence_ref="HEAD",
+                run_audit_fn=lambda shas: ([], [{"pr_number": 701, "reason": "missing evidence"}]),
+                run_git=lambda _a: None, batch_state={}, isolate_unverified=False,
+            )
+
 
 
 if __name__ == "__main__":

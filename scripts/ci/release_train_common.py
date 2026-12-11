@@ -255,7 +255,7 @@ def isolate_unverified_with_atomic_bundles(
             )
             ejected.append({
                 "number": pr_num if pr_num is not None else 0,
-                "commit": str(uitem.get("commit_sha") or ""),
+                "commit": str(raw_csha or ""),
                 "reason": f"evidence: {reason}",
             })
     return kept_verified, isolated

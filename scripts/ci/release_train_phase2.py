@@ -278,22 +278,29 @@ def converge_diverged_today_branch(
     if not today_branch or not main_sha or len(main_sha.strip()) < 7:
         return False
     try:
+        gh._git_remote(["fetch", "origin", "main"], cwd=cwd)
+        live_main_sha = gh._run(["git", "rev-parse", "FETCH_HEAD"], cwd=cwd).strip() or main_sha
         gh._git_remote(["fetch", "origin", today_branch], cwd=cwd)
         live_today_sha = gh._run(["git", "rev-parse", "FETCH_HEAD"], cwd=cwd).strip()
-    except Exception:
+    except Exception as exc:
+        print(f"WARNING: converge_diverged_today_branch fetch failed for {today_branch}: {type(exc).__name__}: {exc}", file=sys.stderr)
         return False
-    if not live_today_sha or live_today_sha == main_sha:
+    if not live_today_sha or live_today_sha == live_main_sha:
         return False
     anc = subprocess.run(
-        ["git", "merge-base", "--is-ancestor", live_today_sha, main_sha],
+        ["git", "merge-base", "--is-ancestor", live_today_sha, live_main_sha],
         cwd=cwd, capture_output=True, text=True, timeout=60,
     )
     rev = subprocess.run(
-        ["git", "merge-base", "--is-ancestor", main_sha, live_today_sha],
+        ["git", "merge-base", "--is-ancestor", live_main_sha, live_today_sha],
         cwd=cwd, capture_output=True, text=True, timeout=60,
     )
     if anc.returncode == 1 and rev.returncode == 1:
-        return _merge_main_into_today_branch(gh, cwd, today_branch, live_today_sha, main_sha)
+        try:
+            return _merge_main_into_today_branch(gh, cwd, today_branch, live_today_sha, live_main_sha)
+        except Exception as exc:
+            print(f"WARNING: converge_diverged_today_branch failed for {today_branch}: {type(exc).__name__}: {exc}", file=sys.stderr)
+            return False
     return False
 
 

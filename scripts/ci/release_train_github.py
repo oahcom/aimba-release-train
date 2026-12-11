@@ -318,7 +318,7 @@ class GitHubCLI:
                 if rsc
                 else None
             ),
-            "enforce_admins": bool((cur.get("enforce_admins") or {}).get("enabled", True)),
+            "enforce_admins": (not allow_merge_commit) if allow_merge_commit is not None else bool((cur.get("enforce_admins") or {}).get("enabled", True)),
             "required_pull_request_reviews": None,
             "restrictions": None,
             "required_linear_history": (not allow_merge_commit) if allow_merge_commit is not None else bool((cur.get("required_linear_history") or {}).get("enabled", False)),
@@ -369,10 +369,14 @@ class GitHubCLI:
                     live_prot = self.get_branch_protection(branch)
                     lb_obj = live_prot.get("lock_branch")
                     af_obj = live_prot.get("allow_force_pushes")
+                    rl_obj = live_prot.get("required_linear_history")
+                    ea_obj = live_prot.get("enforce_admins")
                     live_locked = lb_obj.get("enabled") if isinstance(lb_obj, dict) and "enabled" in lb_obj else "unknown"
                     live_force = af_obj.get("enabled") if isinstance(af_obj, dict) and "enabled" in af_obj else "unknown"
-                    restored = (live_locked is True) and (not allow_force_push or live_force is False)
-                    verify_status = f"live_locked={live_locked}, live_allow_force_pushes={live_force}"
+                    live_linear = rl_obj.get("enabled") if isinstance(rl_obj, dict) and "enabled" in rl_obj else "unknown"
+                    live_admins = ea_obj.get("enabled") if isinstance(ea_obj, dict) and "enabled" in ea_obj else "unknown"
+                    restored = (live_locked is True) and (not allow_force_push or live_force is False) and (not allow_merge_commit or (live_linear is True and live_admins is True))
+                    verify_status = f"live_locked={live_locked}, live_allow_force_pushes={live_force}, live_linear={live_linear}, live_admins={live_admins}"
                 except Exception as get_exc:
                     verify_status = f"independent_get_failed={type(get_exc).__name__}: {get_exc}"
                 if restored:
@@ -494,21 +498,36 @@ class GitHubCLI:
             sha,
         )
 
-    def eject_pr(self, pr_number: int, reason: str) -> None:
+    def add_pr_label(self, pr_number: int, label: str) -> None:
+        if self.dry_run:
+            return
+        self._run_with_transient_retry(
+            ["gh", "api", "-X", "POST", f"repos/{self.repo}/issues/{pr_number}/labels", "--input", "-"],
+            input_text=json.dumps({"labels": [label]}),
+        )
+
+    def comment_pr(self, pr_number: int, body: str) -> None:
+        if self.dry_run:
+            return
+        self._run_with_transient_retry(
+            ["gh", "api", "-X", "POST", f"repos/{self.repo}/issues/{pr_number}/comments", "--input", "-"],
+            input_text=json.dumps({"body": body}),
+        )
+
+    def eject_pr(self, pr_number: int, reason: str, *, is_integrated: bool = False) -> None:
         if self.dry_run:
             return
         subprocess.run(
             ["gh", "api", "-X", "DELETE", f"repos/{self.repo}/issues/{pr_number}/labels/{READY_LABEL}"],
             capture_output=True, timeout=60,
         )
-        self._run(
-            ["gh", "api", "-X", "POST", f"repos/{self.repo}/issues/{pr_number}/labels", "--input", "-"],
-            input_text=json.dumps({"labels": [EJECTED_LABEL]}),
+        self.add_pr_label(pr_number, EJECTED_LABEL)
+        prefix = (
+            f"**[Release Train Ejected]** Marked `{EJECTED_LABEL}` on integrated PR (skipped on future runs until label is removed; `main` untouched)."
+            if is_integrated
+            else f"**[Release Train Ejected]** Removed `{READY_LABEL}` and reverted release branch cleanly (`main` untouched)."
         )
-        self._run(
-            ["gh", "api", "-X", "POST", f"repos/{self.repo}/issues/{pr_number}/comments", "--input", "-"],
-            input_text=json.dumps({"body": f"**[Release Train Ejected]** Removed `{READY_LABEL}` and reverted release branch cleanly (`main` untouched).\n\nReason: {reason}"}),
-        )
+        self.comment_pr(pr_number, f"{prefix}\n\nReason: {reason}")
 
     def _resolve_tag_commit_sha(self, ref_payload: Dict[str, Any]) -> Optional[str]:
         obj = ref_payload.get("object") or {}
