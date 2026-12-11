@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 import subprocess
 import sys
-from typing import List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 sys.modules.setdefault("release_train_git_utils", sys.modules[__name__])
 sys.modules.setdefault("scripts.ci.release_train_git_utils", sys.modules[__name__])
@@ -179,3 +179,107 @@ def cherry_pick_replay_commits(
         _run_git(repo_dir, ["cherry-pick", "--abort"], timeout=30)
         return False
     return True
+
+
+def merge_tree_conflicts(
+    convergence_ref: str,
+    candidate_ref: str,
+    run_git: Callable[[Sequence[str]], Any],
+) -> Tuple[Optional[bool], List[str]]:
+    """Return (has_conflict, conflict_files) via in-memory git merge-tree (None if unsupported)."""
+    proc = run_git(["merge-tree", "--write-tree", "--name-only", convergence_ref, candidate_ref])
+    rc = getattr(proc, "returncode", None)
+    if rc == 0:
+        return False, []
+    if rc != 1:
+        return None, []
+    lines = str(getattr(proc, "stdout", "") or "").splitlines()
+    files: List[str] = []
+    for line in lines[1:]:
+        if not line.strip():
+            break
+        files.append(line.strip())
+    return True, files
+
+
+def _replay_one_commit(
+    item: Mapping[str, Any],
+    run_git: Callable[[Sequence[str]], Any],
+) -> Tuple[bool, Optional[Dict[str, Any]]]:
+    commit = item.get("commit")
+    sha = str(commit.get("sha") or "").strip() if isinstance(commit, Mapping) else ""
+    number = item.get("pr_number")
+    if not sha:
+        return False, {"number": number, "reason": "verified commit has no SHA"}
+    parents_proc = run_git(["rev-list", "--parents", "-n", "1", sha])
+    is_merge = getattr(parents_proc, "returncode", 1) == 0 and len(str(getattr(parents_proc, "stdout", "") or "").split()) >= 3
+    cp_args = ["cherry-pick", "--no-edit", "-x", *(["-m", "1"] if is_merge else []), sha]
+    proc = run_git([
+        "-c", "user.name=aimba-release-train",
+        "-c", "user.email=release-train@aimba.local",
+        *cp_args,
+    ])
+    if getattr(proc, "returncode", 1) == 0:
+        return True, None
+    run_git(["cherry-pick", "--abort"])
+    return False, {
+        "number": number,
+        "commit": sha,
+        "reason": "cherry_pick_conflict_after_main_hotfix",
+    }
+
+
+def replay_verified_commits(
+    verified: Sequence[Mapping[str, Any]],
+    run_git: Callable[[Sequence[str]], Any],
+    *,
+    convergence_ref: Optional[str] = None,
+    max_replayed: int = 0,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Cherry-pick audited commits in order; isolate conflicts and keep later commits eligible."""
+    replayed: List[Dict[str, Any]] = []
+    ejected: List[Dict[str, Any]] = []
+    check_convergence = False
+    base_head = ""
+    if convergence_ref:
+        base_conflict, _ = merge_tree_conflicts(convergence_ref, "HEAD", run_git)
+        check_convergence = base_conflict is False
+        if check_convergence:
+            head_proc = run_git(["rev-parse", "HEAD"])
+            base_head = str(getattr(head_proc, "stdout", "") or "").strip()
+            if getattr(head_proc, "returncode", 1) != 0 or not base_head:
+                check_convergence = False
+    for item in verified:
+        if max_replayed > 0 and len(replayed) >= max_replayed:
+            break
+        ok, err = _replay_one_commit(item, run_git)
+        if ok:
+            replayed.append(dict(item))
+        elif err is not None:
+            ejected.append(err)
+    if check_convergence and convergence_ref and replayed:
+        batch_conflict, _ = merge_tree_conflicts(convergence_ref, "HEAD", run_git)
+        if batch_conflict:
+            run_git(["reset", "--hard", base_head])
+            surviving: List[Dict[str, Any]] = []
+            for item in replayed:
+                ok, err = _replay_one_commit(item, run_git)
+                if not ok:
+                    if err is not None:
+                        ejected.append(err)
+                    continue
+                has_conflict, conflict_files = merge_tree_conflicts(convergence_ref, "HEAD", run_git)
+                if has_conflict:
+                    run_git(["reset", "--hard", "HEAD~1"])
+                    commit = item.get("commit")
+                    sha = str(commit.get("sha") or "").strip() if isinstance(commit, Mapping) else ""
+                    detail = f": {', '.join(conflict_files[:5])}" if conflict_files else ""
+                    ejected.append({
+                        "number": item.get("pr_number"),
+                        "commit": sha,
+                        "reason": f"merge_back_conflict_with_release_branch{detail}",
+                    })
+                    continue
+                surviving.append(item)
+            replayed = surviving
+    return replayed, ejected
