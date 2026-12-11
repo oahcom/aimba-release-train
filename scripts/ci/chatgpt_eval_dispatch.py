@@ -29,10 +29,7 @@ if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
 from release_train_common import make_outcome_unknown_retry_resolver
-from release_train_gemini_receipts import (
-    detect_transient_gemini_bridge_reply,
-    dispatch_gemini_bridge_with_receipt,
-)
+from release_train_gemini_receipts import dispatch_gemini_bridge_with_receipt
 try:
     from release_train_prompt_budget import MAX_PROMPT_UTF8_BYTES, PROMPT_HARD_BYTE_LIMIT
 except ImportError:
@@ -369,28 +366,11 @@ def _read_full_last_assistant_message(client, conversation_id: str) -> str:
     return "".join(chunks)
 
 
-_DUAL_PROVIDER_ALIASES = frozenset({"hybrid", "dual", "gemini_and_chatgpt"})
-
-
 def _resolve_eval_provider(env: dict[str, str]) -> str:
     raw = (env.get("AIMBA_EVAL_PROVIDER") or "chatgpt").strip().lower()
-    if raw in ("gemini", "chatgpt", "gemini_with_chatgpt_fallback", "chatgpt_with_gemini_fallback"):
+    if raw in ("gemini", "chatgpt", "gemini_with_chatgpt_fallback"):
         return raw
-    if raw in _DUAL_PROVIDER_ALIASES:
-        return "gemini_with_chatgpt_fallback"
     return "chatgpt"
-
-
-def _parse_cli_provider_override(argv: list[str] | None = None) -> str | None:
-    args = list(sys.argv[1:] if argv is None else argv)
-    for idx, tok in enumerate(args):
-        if tok == "--provider" and idx + 1 < len(args):
-            val = args[idx + 1].strip().lower()
-            return val or None
-        if tok.startswith("--provider="):
-            val = tok.split("=", 1)[1].strip().lower()
-            return val or None
-    return None
 
 
 def _dispatch_gemini_single_turn(
@@ -422,11 +402,6 @@ def _dispatch_gemini_single_turn(
         reply_text = Path(archive_path).read_text(encoding="utf-8", errors="replace")
     else:
         reply_text = _read_full_last_assistant_message(client, cid)
-    bad_reason = detect_transient_gemini_bridge_reply(
-        reply_text, prompt=prompt, expected_session_id=cid,
-    )
-    if bad_reason is not None:
-        raise RuntimeError(f"gemini so_mcp reply rejected: {bad_reason}")
     return cid, "gemini", reply_text
 
 
@@ -509,79 +484,65 @@ def _dispatch_with_retry(
                 ) from exc
         raise RuntimeError(f"so-mcp {op_label} exhausted retryable retries unexpectedly")
 
-    def _run_chatgpt_dispatch() -> tuple[str, str, str]:
-        for attempt in range(effective_retries + 1):
-            selected_account = _resolve_account(env) if attempt == 0 else DEFAULT_ACCOUNT
-            acct = selected_account
-            try:
-                if attempt == 0 and fixed_cid:
-                    cid = fixed_cid
-                else:
-                    def _create_once():
-                        c_sub = client.enqueue(
-                            principal_id=PRINCIPAL_ID,
-                            tenant_id=TENANT_ID,
-                            operation="session.create",
-                            arguments={"account": selected_account, "prompt": "ping", "work_item_id": None},
-                            idempotency_key=str(uuid.uuid4()),
-                        )
-                        return _poll_job(client, c_sub["job_id"], timeout_seconds=create_timeout, sleep_fn=sleep_fn)
-
-                    c_job = _run_with_retryable_backoff("session.create", _create_once)
-                    c_res = c_job.get("result") or {}
-                    cid = str(c_res.get("conversation_id") or c_job.get("conversation_id") or "").strip()
-                    resolved_acct = str(c_res.get("account") or c_job.get("resolved_account") or "").strip()
-                    acct = resolved_acct if (resolved_acct and resolved_acct.lower() != "unknown") else selected_account
-                    if not cid:
-                        raise RuntimeError(f"session.create succeeded without conversation_id: {c_job}")
-
-                send_account = acct if (acct and acct.lower() != "unknown") else selected_account
-
-                def _send_once():
-                    s_sub = client.enqueue(
+    for attempt in range(effective_retries + 1):
+        selected_account = _resolve_account(env) if attempt == 0 else DEFAULT_ACCOUNT
+        acct = selected_account
+        try:
+            if attempt == 0 and fixed_cid:
+                cid = fixed_cid
+            else:
+                def _create_once():
+                    c_sub = client.enqueue(
                         principal_id=PRINCIPAL_ID,
                         tenant_id=TENANT_ID,
-                        operation="session.send",
-                        arguments={
-                            "account": send_account,
-                            "conversation_id": cid,
-                            "prompt": prompt,
-                        },
+                        operation="session.create",
+                        arguments={"account": selected_account, "prompt": "ping", "work_item_id": None},
                         idempotency_key=str(uuid.uuid4()),
                     )
-                    return _poll_job(client, s_sub["job_id"], timeout_seconds=send_timeout, sleep_fn=sleep_fn)
+                    return _poll_job(client, c_sub["job_id"], timeout_seconds=create_timeout, sleep_fn=sleep_fn)
 
-                _run_with_retryable_backoff("session.send", _send_once)
-                reply_text = _read_full_last_assistant_message(client, cid)
-                return cid, acct, reply_text
-            except _OutcomeUnknownError as exc:
-                if attempt < effective_retries:
-                    print(
-                        f"chatgpt_eval_dispatch: OUTCOME_UNKNOWN on attempt {attempt + 1}/{effective_retries + 1} "
-                        f"(account={acct}); retrying with fresh session",
-                        file=sys.stderr,
-                    )
-                    if backoff > 0:
-                        sleep_fn(backoff * (attempt + 1))
-                    continue
-                raise RuntimeError(
-                    f"so-mcp dispatch failed after {attempt + 1} attempt(s) due to OUTCOME_UNKNOWN: {exc}"
-                ) from exc
-        raise RuntimeError("so-mcp dispatch exhausted retries unexpectedly")
+                c_job = _run_with_retryable_backoff("session.create", _create_once)
+                c_res = c_job.get("result") or {}
+                cid = str(c_res.get("conversation_id") or c_job.get("conversation_id") or "").strip()
+                resolved_acct = str(c_res.get("account") or c_job.get("resolved_account") or "").strip()
+                acct = resolved_acct if (resolved_acct and resolved_acct.lower() != "unknown") else selected_account
+                if not cid:
+                    raise RuntimeError(f"session.create succeeded without conversation_id: {c_job}")
 
-    if not fixed_cid and provider_mode == "chatgpt_with_gemini_fallback":
-        try:
-            return _run_chatgpt_dispatch()
-        except Exception as exc:
-            print(
-                f"chatgpt_eval_dispatch: ChatGPT provider unavailable ({type(exc).__name__}: {exc}); "
-                "falling back to Gemini",
-                file=sys.stderr,
-            )
-            return _dispatch_gemini_single_turn(
-                client, prompt, send_timeout=send_timeout, env=env, sleep_fn=sleep_fn,
-            )
-    return _run_chatgpt_dispatch()
+            send_account = acct if (acct and acct.lower() != "unknown") else selected_account
+
+            def _send_once():
+                s_sub = client.enqueue(
+                    principal_id=PRINCIPAL_ID,
+                    tenant_id=TENANT_ID,
+                    operation="session.send",
+                    arguments={
+                        "account": send_account,
+                        "conversation_id": cid,
+                        "prompt": prompt,
+                    },
+                    idempotency_key=str(uuid.uuid4()),
+                )
+                return _poll_job(client, s_sub["job_id"], timeout_seconds=send_timeout, sleep_fn=sleep_fn)
+
+            _run_with_retryable_backoff("session.send", _send_once)
+            reply_text = _read_full_last_assistant_message(client, cid)
+            return cid, acct, reply_text
+        except _OutcomeUnknownError as exc:
+            if attempt < effective_retries:
+                print(
+                    f"chatgpt_eval_dispatch: OUTCOME_UNKNOWN on attempt {attempt + 1}/{effective_retries + 1} "
+                    f"(account={acct}); retrying with fresh session",
+                    file=sys.stderr,
+                )
+                if backoff > 0:
+                    sleep_fn(backoff * (attempt + 1))
+                continue
+            raise RuntimeError(
+                f"so-mcp dispatch failed after {attempt + 1} attempt(s) due to OUTCOME_UNKNOWN: {exc}"
+            ) from exc
+
+    raise RuntimeError("so-mcp dispatch exhausted retries unexpectedly")
 
 
 def main() -> int:
@@ -614,9 +575,6 @@ def main() -> int:
     from src.session_ops.chatgpt_direct_client import ChatGPTDirectClient
 
     env = dict(os.environ)
-    cli_provider = _parse_cli_provider_override()
-    if cli_provider:
-        env["AIMBA_EVAL_PROVIDER"] = cli_provider
     create_timeout = int(env.get("AIMBA_OWNER_CREATE_TIMEOUT_SECONDS", "1800"))
     send_timeout = int(env.get("AIMBA_OWNER_SEND_TIMEOUT_SECONDS", "1800"))
     reuse_session_id = (env.get("AIMBA_OWNER_SESSION_ID") or "").strip() or None

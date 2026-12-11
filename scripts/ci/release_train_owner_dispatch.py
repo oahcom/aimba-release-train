@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import hashlib
-import os
 import sys
 import threading
 import time
@@ -19,77 +18,6 @@ from release_train_evidence import _owner_prompt_matches
 from release_train_owner_state import find_reusable_owner_approval_in_receipts
 
 DEFAULT_OWNER_MAX_WORKERS = 4
-_DUAL_CONCURRENT_MODES = frozenset({
-    "gemini_with_chatgpt_fallback",
-    "chatgpt_with_gemini_fallback",
-    "hybrid",
-    "dual",
-    "gemini_and_chatgpt",
-})
-
-
-def _is_chatgpt_eval_dispatcher(eval_argv: Sequence[str]) -> bool:
-    return any(str(tok).endswith("chatgpt_eval_dispatch.py") for tok in eval_argv)
-
-
-def _strip_provider_flag(eval_argv: Sequence[str]) -> Tuple[List[str], Optional[str]]:
-    cleaned: List[str] = []
-    existing: Optional[str] = None
-    idx = 0
-    items = [str(tok) for tok in eval_argv]
-    while idx < len(items):
-        tok = items[idx]
-        if tok == "--provider" and idx + 1 < len(items):
-            existing = items[idx + 1].strip().lower() or None
-            idx += 2
-            continue
-        if tok.startswith("--provider="):
-            existing = tok.split("=", 1)[1].strip().lower() or None
-            idx += 1
-            continue
-        cleaned.append(tok)
-        idx += 1
-    return cleaned, existing
-
-
-def _select_stage1_eval_argv(
-    eval_argv: Sequence[str],
-    *,
-    slot_index: int,
-    total_pending: int,
-    env: Optional[Dict[str, str]] = None,
-) -> List[str]:
-    """Split parallel Stage 1 owners across Gemini and ChatGPT simultaneously with mutual fallback."""
-    base_argv, explicit_provider = _strip_provider_flag(eval_argv)
-    if total_pending <= 1 or not _is_chatgpt_eval_dispatcher(base_argv):
-        return list(eval_argv)
-    eff_env = os.environ if env is None else env
-    if (eff_env.get("AIMBA_DUAL_CONCURRENT_PROVIDERS") or "1").strip().lower() in ("0", "false", "no"):
-        return list(eval_argv)
-    mode = (explicit_provider or eff_env.get("AIMBA_EVAL_PROVIDER") or "").strip().lower()
-    if mode not in _DUAL_CONCURRENT_MODES:
-        return list(eval_argv)
-    slot_provider = (
-        "gemini_with_chatgpt_fallback" if slot_index % 2 == 0 else "chatgpt_with_gemini_fallback"
-    )
-    return [*base_argv, "--provider", slot_provider]
-
-
-def _resolve_parse_fallback_argv(
-    eval_argv: Sequence[str],
-    env: Optional[Dict[str, str]] = None,
-) -> Optional[List[str]]:
-    """Return opposite-provider argv to rescue a malformed/unparseable reply once."""
-    base_argv, explicit_provider = _strip_provider_flag(eval_argv)
-    if not _is_chatgpt_eval_dispatcher(base_argv):
-        return None
-    eff_env = os.environ if env is None else env
-    mode = (explicit_provider or eff_env.get("AIMBA_EVAL_PROVIDER") or "").strip().lower()
-    if mode in ("gemini_with_chatgpt_fallback", "hybrid", "dual", "gemini_and_chatgpt"):
-        return [*base_argv, "--provider", "chatgpt"]
-    if mode == "chatgpt_with_gemini_fallback":
-        return [*base_argv, "--provider", "gemini"]
-    return None
 
 
 def _lookup_reusable_owner_approval(
@@ -149,76 +77,51 @@ def _dispatch_and_verify_owner(
     ra_mod: Any = _default_ra,
 ) -> Tuple[Optional[Any], Optional[Dict[str, Any]]]:
     """Dispatch, parse, and SQLite-verify one owner evaluation (thread-safe, Fail-Closed)."""
-    def _attempt(argv: Sequence[str]) -> Tuple[Optional[Any], Optional[Dict[str, Any]]]:
-        raw_reply, dispatched_sid = ra_mod.dispatch_owner_eval_with_retry(
-            argv,
-            prompt,
-            max_attempts=owner_retry_attempts,
-            fallback_eval_cmd=fallback_eval_cmd,
-            retry_delay_seconds=owner_retry_delay_seconds,
-            sleep_fn=sleep_fn,
-        )
-        parsed, parse_reason = ra_mod.parse_owner_approval(
-            raw_reply,
+    raw_reply, dispatched_sid = ra_mod.dispatch_owner_eval_with_retry(
+        eval_argv,
+        prompt,
+        max_attempts=owner_retry_attempts,
+        fallback_eval_cmd=fallback_eval_cmd,
+        retry_delay_seconds=owner_retry_delay_seconds,
+        sleep_fn=sleep_fn,
+    )
+    parsed, parse_reason = ra_mod.parse_owner_approval(
+        raw_reply,
+        expected_owner=owner_id,
+        expected_sha=last_good_sha,
+        expected_session_id=dispatched_sid,
+        require_expected_session_id=True,
+    )
+    if parsed is not None:
+        ok_os, verify_reason = verify_owner_session_fn(
+            Path(session_db),
+            dispatched_sid,
+            last_good_sha,
             expected_owner=owner_id,
-            expected_sha=last_good_sha,
-            expected_session_id=dispatched_sid,
-            require_expected_session_id=True,
+            expected_approval=parsed,
+            comment_body=raw_reply,
+            expected_prompt_sha256=prompt_sha,
         )
-        if parsed is not None:
-            ok_os, verify_reason = verify_owner_session_fn(
-                Path(session_db),
-                dispatched_sid,
-                last_good_sha,
-                expected_owner=owner_id,
-                expected_approval=parsed,
-                comment_body=raw_reply,
-                expected_prompt_sha256=prompt_sha,
-            )
-            if ok_os:
-                return parsed, None
-            return None, {
-                "round": round_num,
-                "source": "chatgpt_eval_cmd",
-                "stage": stage,
-                "owner": owner_id,
-                "session_id": dispatched_sid,
-                "phase": "sqlite_verify",
-                "reason": verify_reason,
-            }
+        if ok_os:
+            return parsed, None
         return None, {
             "round": round_num,
             "source": "chatgpt_eval_cmd",
             "stage": stage,
             "owner": owner_id,
             "session_id": dispatched_sid,
-            "phase": "parse",
-            "reason": parse_reason,
+            "phase": "sqlite_verify",
+            "reason": verify_reason,
         }
-
-    parsed, diag = _attempt(eval_argv)
-    if parsed is not None:
-        return parsed, None
-    if diag is not None and diag.get("phase") == "parse":
-        rescue_argv = _resolve_parse_fallback_argv(eval_argv)
-        if rescue_argv is not None:
-            print(
-                f"[release-train] Owner {owner_id} reply failed parse ({diag.get('reason')}); "
-                f"retrying on alternate provider ({rescue_argv[-1]})",
-                file=sys.stderr,
-            )
-            try:
-                rescued, rescue_diag = _attempt(rescue_argv)
-                if rescued is not None:
-                    return rescued, None
-                return None, rescue_diag
-            except Exception as rescue_exc:
-                print(
-                    f"WARNING: Owner {owner_id} alternate-provider rescue failed: "
-                    f"{type(rescue_exc).__name__}: {rescue_exc}",
-                    file=sys.stderr,
-                )
-    return None, diag
+    return None, {
+        "round": round_num,
+        "source": "chatgpt_eval_cmd",
+        "stage": stage,
+        "owner": owner_id,
+        "session_id": dispatched_sid,
+        "phase": "parse",
+        "reason": parse_reason,
+    }
 
 
 def eval_owner_via_cmd(
@@ -327,20 +230,12 @@ def dispatch_stage1_module_owners(
 
     abort_event = threading.Event()
 
-    def _run_one(
-        slot_index: int,
-        oid: str,
-        prompt: str,
-        prompt_sha: str,
-    ) -> Tuple[Optional[Any], Optional[Dict[str, Any]]]:
+    def _run_one(oid: str, prompt: str, prompt_sha: str) -> Tuple[Optional[Any], Optional[Dict[str, Any]]]:
         if abort_event.is_set():
             return None, None
-        slot_argv = _select_stage1_eval_argv(
-            eval_argv, slot_index=slot_index, total_pending=len(pending),
-        )
         try:
             return _dispatch_and_verify_owner(
-                eval_argv=slot_argv,
+                eval_argv=eval_argv,
                 prompt=prompt,
                 prompt_sha=prompt_sha,
                 owner_id=oid,
@@ -364,8 +259,8 @@ def dispatch_stage1_module_owners(
         first_err: Optional[Exception] = None
         with ThreadPoolExecutor(max_workers=workers) as pool:
             fut_to_oid = {
-                pool.submit(_run_one, idx, oid, prompt, p_sha): oid
-                for idx, (oid, prompt, p_sha) in enumerate(pending)
+                pool.submit(_run_one, oid, prompt, p_sha): oid
+                for oid, prompt, p_sha in pending
             }
             try:
                 for fut in as_completed(fut_to_oid):
@@ -389,7 +284,7 @@ def dispatch_stage1_module_owners(
         if first_err is not None:
             raise first_err
     else:
-        for idx, (oid, prompt, p_sha) in enumerate(pending):
-            results[oid] = _run_one(idx, oid, prompt, p_sha)
+        for oid, prompt, p_sha in pending:
+            results[oid] = _run_one(oid, prompt, p_sha)
 
     return [(oid, results[oid][0], results[oid][1]) for oid, _ in owner_prompts]
