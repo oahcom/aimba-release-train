@@ -364,23 +364,37 @@ class GitHubCLI:
             yield
             return
         try:
-            self._update_protection(
-                branch,
-                allow_force=True if allow_force_push else None,
-                locked=False,
-                allow_merge_commit=True if allow_merge_commit else None,
-            )
+            if allow_merge_commit:
+                self._update_protection(
+                    branch,
+                    allow_force=True if allow_force_push else None,
+                    locked=False,
+                    allow_merge_commit=True,
+                )
+            else:
+                self._update_protection(
+                    branch,
+                    allow_force=True if allow_force_push else None,
+                    locked=False,
+                )
             yield
         finally:
             last_exc: Optional[Exception] = None
             for attempt in range(3):
                 try:
-                    self._update_protection(
-                        branch,
-                        allow_force=False if allow_force_push else None,
-                        locked=True,
-                        allow_merge_commit=False if allow_merge_commit else None,
-                    )
+                    if allow_merge_commit:
+                        self._update_protection(
+                            branch,
+                            allow_force=False if allow_force_push else None,
+                            locked=True,
+                            allow_merge_commit=False,
+                        )
+                    else:
+                        self._update_protection(
+                            branch,
+                            allow_force=False if allow_force_push else None,
+                            locked=True,
+                        )
                     last_exc = None
                     break
                 except Exception as exc:
