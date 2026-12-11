@@ -32,6 +32,12 @@ from release_train_owner_gate_collectors import (
 )
 from release_train_promotion_isolation import SubsetProbeCache, run_bisect_probe
 from release_train_selection import CandidatePR, bisect_batch
+from release_train_staging_delta import (
+    apply_pr_sequence_onto_base as _apply_pr_sequence_onto_base,
+    integrate_pr_onto_head as _integrate_pr_onto_head,
+    is_decoupled_from_today_branch as _is_decoupled_from_today_branch,
+    reset_and_clean_worktree as _reset_and_clean_worktree,
+)
 
 _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 
@@ -103,16 +109,11 @@ def _sync_staging_branch(
     """Atomically reset -> rebuild surviving_prs -> push staging -> verify remote SHA == HEAD."""
     gh._run(["git", "reset", "--hard", integration_base_sha], cwd=tmpdir)
     rebuild_ok = True
-    for item in surviving_prs:
-        mproc = subprocess.run(
-            ["git", "merge", "--no-ff", "-m", f"Release train ({today_branch}): merge PR #{item.number}", f"pr-{item.number}"],
-            cwd=tmpdir, text=True, capture_output=True, timeout=120,
+    if surviving_prs:
+        decoupled = _is_decoupled_from_today_branch(tmpdir, today_branch, integration_base_sha)
+        rebuild_ok, _err = _apply_pr_sequence_onto_base(
+            gh, tmpdir, integration_base_sha, today_branch, surviving_prs, decoupled=decoupled
         )
-        if mproc.returncode != 0:
-            gh._run(["git", "merge", "--abort"], cwd=tmpdir)
-            gh._run(["git", "reset", "--hard", integration_base_sha], cwd=tmpdir)
-            rebuild_ok = False
-            break
     rebuilt_sha = gh._run(["git", "rev-parse", "HEAD"], cwd=tmpdir).strip().lower()
     if not _HEX40_RE.fullmatch(rebuilt_sha):
         raise RuntimeError(f"Invalid local staging HEAD SHA after sync: {rebuilt_sha!r} (Fail-Closed)")
@@ -124,6 +125,38 @@ def _sync_staging_branch(
     if remote_sha != rebuilt_sha:
         raise RuntimeError(f"Remote staging SHA mismatch for {staging_branch}: expected {rebuilt_sha}, got {remote_sha} (Fail-Closed)")
     return rebuilt_sha, rebuild_ok
+
+
+def _rehearse_eligible_prs(
+    gh: Any,
+    tmpdir: str,
+    eligible: Sequence[CandidatePR],
+    today_branch: str,
+    last_good_sha: str,
+    *,
+    decoupled: bool,
+    ejected: List[Dict[str, Any]],
+) -> List[CandidatePR]:
+    """Phase 1A: fetch eligible PR heads and perform pre-merge rehearsal strictly on staging."""
+    rehearsed_prs: List[CandidatePR] = []
+    for pr in eligible:
+        gh._git_remote(["fetch", "origin", f"pull/{pr.number}/head:pr-{pr.number}"], cwd=tmpdir)
+        pr_sha = gh._run(["git", "rev-parse", f"pr-{pr.number}"], cwd=tmpdir).strip()
+        if pr_sha != pr.head_sha:
+            gh.eject_pr(pr.number, f"PR HEAD moved after check verification ({pr.head_sha[:9]} -> {pr_sha[:9]})")
+            ejected.append({"number": pr.number, "reason": "head_moved"})
+            continue
+        _reset_and_clean_worktree(gh, tmpdir, last_good_sha)
+        rehearsal_ok, reason_code, detail = _integrate_pr_onto_head(
+            gh, tmpdir, today_branch, pr, decoupled=decoupled, commit=False
+        )
+        _reset_and_clean_worktree(gh, tmpdir, last_good_sha)
+        if not rehearsal_ok:
+            gh.eject_pr(pr.number, detail)
+            ejected.append({"number": pr.number, "reason": reason_code})
+            continue
+        rehearsed_prs.append(pr)
+    return rehearsed_prs
 
 
 def run_staging_integration_batches(
@@ -143,31 +176,10 @@ def run_staging_integration_batches(
 ) -> Tuple[str, List[CandidatePR]]:
     """Run Phase 1A (pre-merge rehearsal) and Phase 1B (speculative batch integration + bisect)."""
     surviving_prs: List[CandidatePR] = []
-
-    # Phase 1A: Fetch eligible PR heads & perform Pre-Merge Rehearsal strictly on staging (never touch official release/*)
-    rehearsed_prs: List[CandidatePR] = []
-    for pr in eligible:
-        gh._git_remote(["fetch", "origin", f"pull/{pr.number}/head:pr-{pr.number}"], cwd=tmpdir)
-        pr_sha = gh._run(["git", "rev-parse", f"pr-{pr.number}"], cwd=tmpdir).strip()
-        if pr_sha != pr.head_sha:
-            gh.eject_pr(pr.number, f"PR HEAD moved after check verification ({pr.head_sha[:9]} -> {pr_sha[:9]})")
-            ejected.append({"number": pr.number, "reason": "head_moved"})
-            continue
-        gh._run(["git", "reset", "--hard", last_good_sha], cwd=tmpdir)
-        rehearsal = subprocess.run(
-            ["git", "merge", "--no-commit", "--no-ff", f"pr-{pr.number}"],
-            cwd=tmpdir,
-            text=True,
-            capture_output=True,
-            timeout=120,
-        )
-        subprocess.run(["git", "merge", "--abort"], cwd=tmpdir, capture_output=True, timeout=30)
-        gh._run(["git", "reset", "--hard", last_good_sha], cwd=tmpdir)
-        if rehearsal.returncode != 0:
-            gh.eject_pr(pr.number, f"Failed pre-merge rehearsal against {today_branch} (merge conflict)")
-            ejected.append({"number": pr.number, "reason": "pre_merge_rehearsal_conflict"})
-            continue
-        rehearsed_prs.append(pr)
+    decoupled = bool(eligible) and _is_decoupled_from_today_branch(tmpdir, today_branch, last_good_sha)
+    rehearsed_prs = _rehearse_eligible_prs(
+        gh, tmpdir, eligible, today_branch, last_good_sha, decoupled=decoupled, ejected=ejected
+    )
 
     # Phase 1B: Speculative batch integration + fallback bisect on temporary staging branch
     step = max(1, batch_size)
@@ -178,19 +190,11 @@ def run_staging_integration_batches(
 
         def _probe_staging_subset(subset: Sequence[CandidatePR]) -> Tuple[bool, List[str], Optional[str]]:
             nonlocal last_pushed_sha
-            gh._run(["git", "reset", "--hard", batch_base], cwd=tmpdir)
-            for item in subset:
-                mproc = subprocess.run(
-                    ["git", "merge", "--no-ff", "-m", f"Release train ({today_branch}): merge PR #{item.number}", f"pr-{item.number}"],
-                    cwd=tmpdir,
-                    text=True,
-                    capture_output=True,
-                    timeout=120,
-                )
-                if mproc.returncode != 0:
-                    subprocess.run(["git", "merge", "--abort"], cwd=tmpdir, capture_output=True, timeout=30)
-                    gh._run(["git", "reset", "--hard", batch_base], cwd=tmpdir)
-                    return False, [f"merge conflict on PR #{item.number}"], None
+            apply_ok, apply_err = _apply_pr_sequence_onto_base(
+                gh, tmpdir, batch_base, today_branch, subset, decoupled=decoupled
+            )
+            if not apply_ok:
+                return False, [apply_err or "merge conflict"], None
             cand_sha = gh._run(["git", "rev-parse", "HEAD"], cwd=tmpdir).strip()
             push_staging_fn()
             last_pushed_sha = cand_sha
@@ -219,12 +223,14 @@ def run_staging_integration_batches(
                     last_pushed_sha = cached_sha
                 surviving_prs.extend(ok_items)
             else:
-                gh._run(["git", "reset", "--hard", batch_base], cwd=tmpdir)
-                for item in ok_items:
-                    gh._run(
-                        ["git", "merge", "--no-ff", "-m", f"Release train ({today_branch}): merge PR #{item.number}", f"pr-{item.number}"],
-                        cwd=tmpdir,
-                    )
+                combine_ok, combine_err = _apply_pr_sequence_onto_base(
+                    gh, tmpdir, batch_base, today_branch, ok_items, decoupled=decoupled
+                )
+                if not combine_ok:
+                    for item in ok_items:
+                        gh.eject_pr(item.number, combine_err or "merge conflict")
+                        ejected.append({"number": item.number, "reason": combine_err or "merge conflict"})
+                    continue
                 combined_sha = gh._run(["git", "rev-parse", "HEAD"], cwd=tmpdir).strip()
                 push_staging_fn()
                 last_pushed_sha = combined_sha
@@ -235,7 +241,7 @@ def run_staging_integration_batches(
                     last_good_sha = combined_sha
                     surviving_prs.extend(ok_items)
                 else:
-                    gh._run(["git", "reset", "--hard", batch_base], cwd=tmpdir)
+                    _reset_and_clean_worktree(gh, tmpdir, batch_base)
                     reason_str = "; ".join(comb_bad) or "failed combined staging checks"
                     for item in ok_items:
                         gh.eject_pr(item.number, reason_str)
