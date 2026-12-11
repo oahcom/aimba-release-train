@@ -116,6 +116,8 @@ def _scan_chatgpt_jobs_canonical(
     try:
         con = sqlite3.connect(f"file:{session_db}?mode=ro", uri=True, timeout=5.0)
         try:
+            con.execute("PRAGMA query_only = ON")
+            con.execute("PRAGMA busy_timeout = 5000")
             if not con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chatgpt_jobs'").fetchone():
                 return [], False
             cols = {str(r[1]) for r in con.execute("PRAGMA table_info(chatgpt_jobs)").fetchall()}
@@ -123,7 +125,12 @@ def _scan_chatgpt_jobs_canonical(
             ts_expr = f"COALESCE({', '.join(f"NULLIF({c}, '')" for c in ts_cols)})" if ts_cols else "NULL"
             rows = con.execute(
                 f"SELECT rowid,operation,conversation_id,status,arguments_json,result_json,{ts_expr} "
-                "FROM chatgpt_jobs WHERE operation IN ('session.send','session.create') ORDER BY rowid DESC"
+                "FROM chatgpt_jobs "
+                "WHERE status = 'succeeded' "
+                "AND operation IN ('session.send','session.create') "
+                "AND instr(arguments_json, ?) > 0 "
+                "ORDER BY rowid DESC",
+                (release_sha,),
             ).fetchall()
         finally:
             con.close()
