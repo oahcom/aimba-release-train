@@ -15,6 +15,8 @@ _CI_DIR = str(Path(__file__).resolve().parent)
 if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
+from release_train_git_utils import merge_tree_conflicts as _merge_tree_conflicts, replay_verified_commits
+
 
 _PR_SUBJECT_RE = re.compile(
     r"\(#([1-9][0-9]*)\)[ \t.,;:!?]*\Z"
@@ -128,6 +130,26 @@ def _commit_subject(commit: Any) -> str:
 
 _HEX40_RE = re.compile(r"[0-9a-fA-F]{40}")
 _RELEASE_BRANCH_DATE_RE = re.compile(r"release/([0-9]{4}-[0-9]{2}-[0-9]{2})")
+_BLOCKING_INTEGRATED_LABELS = frozenset({
+    "release-ejected",
+    "release-train-ejected",
+    "do-not-merge",
+    "needs-owner-triage",
+})
+
+
+def _has_blocking_label(meta: Any) -> bool:
+    """Return True if PR metadata carries an ejected or blocking label."""
+    if not isinstance(meta, Mapping):
+        return False
+    labels = meta.get("labels")
+    if not isinstance(labels, Sequence) or isinstance(labels, (str, bytes, bytearray)):
+        return False
+    for entry in labels:
+        name = entry.get("name") if isinstance(entry, Mapping) else entry
+        if isinstance(name, str) and name.strip() in _BLOCKING_INTEGRATED_LABELS:
+            return True
+    return False
 
 
 def _parse_release_branch_date(branch: Any) -> Optional[date]:
@@ -450,6 +472,9 @@ def audit_integrated_commits(
             merge_sha = str(merge_obj.get("oid") or "")
             record["pr_meta"] = meta
 
+            if _has_blocking_label(meta):
+                continue
+
             verify_meta = dict(meta) if isinstance(meta, Mapping) else meta
             if isinstance(verify_meta, dict):
                 verify_meta["_integration_commit_sha"] = commit_sha
@@ -751,80 +776,6 @@ def fetch_release_branch(
         raise RuntimeError(f"Fetched release branch ref is missing: {ref}")
     return sha
 
-
-def _merge_tree_conflicts(
-    convergence_ref: str,
-    candidate_ref: str,
-    run_git: Callable[[Sequence[str]], Any],
-) -> Tuple[Optional[bool], List[str]]:
-    """Return (has_conflict, conflict_files) via in-memory git merge-tree (None if unsupported)."""
-    proc = run_git(["merge-tree", "--write-tree", "--name-only", convergence_ref, candidate_ref])
-    rc = getattr(proc, "returncode", None)
-    if rc == 0:
-        return False, []
-    if rc != 1:
-        return None, []
-    lines = str(getattr(proc, "stdout", "") or "").splitlines()
-    files: List[str] = []
-    for line in lines[1:]:
-        if not line.strip():
-            break
-        files.append(line.strip())
-    return True, files
-
-
-def replay_verified_commits(
-    verified: Sequence[Mapping[str, Any]],
-    run_git: Callable[[Sequence[str]], Any],
-    *,
-    convergence_ref: Optional[str] = None,
-    max_replayed: int = 0,
-) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """Cherry-pick audited commits in order; isolate conflicts and keep later commits eligible."""
-    replayed: List[Dict[str, Any]] = []
-    ejected: List[Dict[str, Any]] = []
-    check_convergence = False
-    if convergence_ref:
-        base_conflict, _ = _merge_tree_conflicts(convergence_ref, "HEAD", run_git)
-        check_convergence = base_conflict is False
-    for item in verified:
-        if max_replayed > 0 and len(replayed) >= max_replayed:
-            break
-        commit = item.get("commit")
-        sha = str(commit.get("sha") or "").strip() if isinstance(commit, Mapping) else ""
-        number = item.get("pr_number")
-        if not sha:
-            ejected.append({"number": number, "reason": "verified commit has no SHA"})
-            continue
-        parents_proc = run_git(["rev-list", "--parents", "-n", "1", sha])
-        is_merge = getattr(parents_proc, "returncode", 1) == 0 and len(str(getattr(parents_proc, "stdout", "") or "").split()) >= 3
-        cp_args = ["cherry-pick", "--no-edit", "-x", *(["-m", "1"] if is_merge else []), sha]
-        proc = run_git([
-            "-c", "user.name=aimba-release-train",
-            "-c", "user.email=release-train@aimba.local",
-            *cp_args,
-        ])
-        if getattr(proc, "returncode", 1) == 0:
-            if check_convergence and convergence_ref:
-                has_conflict, conflict_files = _merge_tree_conflicts(convergence_ref, "HEAD", run_git)
-                if has_conflict:
-                    run_git(["reset", "--hard", "HEAD~1"])
-                    detail = f": {', '.join(conflict_files[:5])}" if conflict_files else ""
-                    ejected.append({
-                        "number": number,
-                        "commit": sha,
-                        "reason": f"merge_back_conflict_with_release_branch{detail}",
-                    })
-                    continue
-            replayed.append(dict(item))
-            continue
-        run_git(["cherry-pick", "--abort"])
-        ejected.append({
-            "number": number,
-            "commit": sha,
-            "reason": "cherry_pick_conflict_after_main_hotfix",
-        })
-    return replayed, ejected
 
 def initialize_staging_branch(
     staging_branch: str,
