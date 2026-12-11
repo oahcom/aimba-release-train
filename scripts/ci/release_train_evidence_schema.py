@@ -378,6 +378,47 @@ _VBC = (
 )
 _HARD_VETO_RE = _RC(_HVB, _I)
 _GLOBAL_CONFLICT_RE = _NARRATIVE_CONFLICT_RE = _RC(rf"(?:{_HVB}|{_VBC})", _I)
+_NEGATED_REJ_PREFIX_RE = _RC(
+    r"(?:(?:does|do|did|would|will|should)[ \t]+not[ \t]+(?:warrant|justify|require|merit)"
+    r"|(?:doesn['’]t|don['’]t|didn['’]t|wouldn['’]t|won['’]t)[ \t]+(?:warrant|justify|require|merit)"
+    r"|no[ \t]+(?:reason|need|basis|grounds)[ \t]+to|not[ \t]+(?:warranting|justifying|requiring))[ \t]+$",
+    _I,
+)
+_VERDICT_KEY_PREFIX_RE = _RC(
+    r'''(?:(?:verdict|decision|status|conclusion|审查结论|结论|裁决|判定)[ \t"'`*\]\)]*|^[^\n\w]*)[ \t]*[:：=][ \t"'\[\(`*]*$''',
+    _I,
+)
+_DOMAIN_REJECTED_SUFFIX_RE = _RC(
+    r"^(?:[ \t]*(?:与|和|/|or|and)[ \t]*consolidated|[ \t]+(?:state|status|lifecycle|variant|enum|状态|状态机)(?=$|[^A-Za-z]))",
+    _I,
+)
+
+
+def _has_hard_veto(text: str) -> bool:
+    for m in _HARD_VETO_RE.finditer(text):
+        if m.group(0).lower().startswith("reject"):
+            prefix = text[max(0, m.start() - 64) : m.start()]
+            if _NEGATED_REJ_PREFIX_RE.search(prefix):
+                continue
+        return True
+    return False
+
+
+def _has_global_conflict(vcb: str) -> bool:
+    for m in _GLOBAL_CONFLICT_RE.finditer(vcb):
+        tok = m.group(0).lower()
+        if tok.startswith("reject"):
+            prefix = vcb[max(0, m.start() - 64) : m.start()]
+            if _NEGATED_REJ_PREFIX_RE.search(prefix):
+                continue
+            if (
+                tok == "rejected"
+                and not _VERDICT_KEY_PREFIX_RE.search(prefix)
+                and _DOMAIN_REJECTED_SUFFIX_RE.search(vcb[m.end() : m.end() + 48])
+            ):
+                continue
+        return True
+    return False
 _PEO_RE = _RC(r"(?:^\s*[-*#]*\s*Role\s*:\s*Owner\s+([A-I])\b|^\s*owner\s*:\s*([A-I])\b)", _I | re.M)
 _OF_RE = _RC(r"^(?:Owner\s+)?([A-I])$", _I)
 def _evcb(text, jr, kr, sr, lr, tks, nrm):

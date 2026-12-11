@@ -31,6 +31,7 @@ from release_train_owner_gate_collectors import (
     collect_pr_worker_sessions,
 )
 from release_train_promotion_isolation import SubsetProbeCache, run_bisect_probe
+from release_train_git_utils import cherry_pick_replay_commits, resolve_open_pr_replay_commits
 from release_train_selection import CandidatePR, bisect_batch
 
 _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -126,6 +127,57 @@ def _sync_staging_branch(
     return rebuilt_sha, rebuild_ok
 
 
+def _rehearse_open_prs(
+    gh: Any,
+    tmpdir: str,
+    eligible: Sequence[CandidatePR],
+    today_branch: str,
+    last_good_sha: str,
+    ejected: List[Dict[str, Any]],
+) -> Tuple[List[CandidatePR], Dict[int, List[str]]]:
+    """Phase 1A: fetch PR heads, check TOCTOU, and rehearse atomic linear cherry-picks."""
+    rehearsed_prs: List[CandidatePR] = []
+    replay_shas: Dict[int, List[str]] = {}
+    effective_today = ""
+    if eligible and today_branch:
+        ls_today = gh._git_remote(
+            ["ls-remote", "--heads", "origin", f"refs/heads/{today_branch}"],
+            cwd=tmpdir,
+        )
+        if ls_today.strip():
+            gh._git_remote(
+                ["fetch", "--no-tags", "origin", f"+refs/heads/{today_branch}:refs/remotes/origin/{today_branch}"],
+                cwd=tmpdir,
+            )
+            effective_today = today_branch
+    for pr in eligible:
+        gh._git_remote(["fetch", "origin", f"pull/{pr.number}/head:pr-{pr.number}"], cwd=tmpdir)
+        pr_sha = gh._run(["git", "rev-parse", f"pr-{pr.number}"], cwd=tmpdir).strip()
+        if pr_sha != pr.head_sha:
+            gh.eject_pr(pr.number, f"PR HEAD moved after check verification ({pr.head_sha[:9]} -> {pr_sha[:9]})")
+            ejected.append({"number": pr.number, "reason": "head_moved"})
+            continue
+        r_shas, r_err = resolve_open_pr_replay_commits(
+            tmpdir, f"pr-{pr.number}", last_good_sha,
+            pr_number=pr.number, subject=pr.title, today_branch=effective_today,
+        )
+        if r_err is not None:
+            gh.eject_pr(pr.number, f"Failed pre-merge rehearsal against {today_branch} ({r_err})")
+            ejected.append({"number": pr.number, "reason": r_err})
+            continue
+        replay_shas[pr.number] = r_shas
+        if r_shas:
+            gh._run(["git", "reset", "--hard", last_good_sha], cwd=tmpdir)
+            rehearsal_ok = cherry_pick_replay_commits(tmpdir, r_shas)
+            gh._run(["git", "reset", "--hard", last_good_sha], cwd=tmpdir)
+            if not rehearsal_ok:
+                gh.eject_pr(pr.number, f"Failed pre-merge rehearsal against {today_branch} (merge conflict)")
+                ejected.append({"number": pr.number, "reason": "pre_merge_rehearsal_conflict"})
+                continue
+        rehearsed_prs.append(pr)
+    return rehearsed_prs, replay_shas
+
+
 def run_staging_integration_batches(
     gh: Any,
     tmpdir: str,
@@ -143,31 +195,9 @@ def run_staging_integration_batches(
 ) -> Tuple[str, List[CandidatePR]]:
     """Run Phase 1A (pre-merge rehearsal) and Phase 1B (speculative batch integration + bisect)."""
     surviving_prs: List[CandidatePR] = []
-
-    # Phase 1A: Fetch eligible PR heads & perform Pre-Merge Rehearsal strictly on staging (never touch official release/*)
-    rehearsed_prs: List[CandidatePR] = []
-    for pr in eligible:
-        gh._git_remote(["fetch", "origin", f"pull/{pr.number}/head:pr-{pr.number}"], cwd=tmpdir)
-        pr_sha = gh._run(["git", "rev-parse", f"pr-{pr.number}"], cwd=tmpdir).strip()
-        if pr_sha != pr.head_sha:
-            gh.eject_pr(pr.number, f"PR HEAD moved after check verification ({pr.head_sha[:9]} -> {pr_sha[:9]})")
-            ejected.append({"number": pr.number, "reason": "head_moved"})
-            continue
-        gh._run(["git", "reset", "--hard", last_good_sha], cwd=tmpdir)
-        rehearsal = subprocess.run(
-            ["git", "merge", "--no-commit", "--no-ff", f"pr-{pr.number}"],
-            cwd=tmpdir,
-            text=True,
-            capture_output=True,
-            timeout=120,
-        )
-        subprocess.run(["git", "merge", "--abort"], cwd=tmpdir, capture_output=True, timeout=30)
-        gh._run(["git", "reset", "--hard", last_good_sha], cwd=tmpdir)
-        if rehearsal.returncode != 0:
-            gh.eject_pr(pr.number, f"Failed pre-merge rehearsal against {today_branch} (merge conflict)")
-            ejected.append({"number": pr.number, "reason": "pre_merge_rehearsal_conflict"})
-            continue
-        rehearsed_prs.append(pr)
+    rehearsed_prs, replay_shas = _rehearse_open_prs(
+        gh, tmpdir, eligible, today_branch, last_good_sha, ejected,
+    )
 
     # Phase 1B: Speculative batch integration + fallback bisect on temporary staging branch
     step = max(1, batch_size)
@@ -180,15 +210,7 @@ def run_staging_integration_batches(
             nonlocal last_pushed_sha
             gh._run(["git", "reset", "--hard", batch_base], cwd=tmpdir)
             for item in subset:
-                mproc = subprocess.run(
-                    ["git", "merge", "--no-ff", "-m", f"Release train ({today_branch}): merge PR #{item.number}", f"pr-{item.number}"],
-                    cwd=tmpdir,
-                    text=True,
-                    capture_output=True,
-                    timeout=120,
-                )
-                if mproc.returncode != 0:
-                    subprocess.run(["git", "merge", "--abort"], cwd=tmpdir, capture_output=True, timeout=30)
+                if not cherry_pick_replay_commits(tmpdir, replay_shas.get(item.number, ())):
                     gh._run(["git", "reset", "--hard", batch_base], cwd=tmpdir)
                     return False, [f"merge conflict on PR #{item.number}"], None
             cand_sha = gh._run(["git", "rev-parse", "HEAD"], cwd=tmpdir).strip()
@@ -220,17 +242,23 @@ def run_staging_integration_batches(
                 surviving_prs.extend(ok_items)
             else:
                 gh._run(["git", "reset", "--hard", batch_base], cwd=tmpdir)
+                comb_apply_ok = True
+                comb_bad: List[str] = []
                 for item in ok_items:
-                    gh._run(
-                        ["git", "merge", "--no-ff", "-m", f"Release train ({today_branch}): merge PR #{item.number}", f"pr-{item.number}"],
-                        cwd=tmpdir,
+                    if not cherry_pick_replay_commits(tmpdir, replay_shas.get(item.number, ())):
+                        gh._run(["git", "reset", "--hard", batch_base], cwd=tmpdir)
+                        comb_apply_ok = False
+                        comb_bad = [f"merge conflict combining PR #{item.number}"]
+                        break
+                if comb_apply_ok:
+                    combined_sha = gh._run(["git", "rev-parse", "HEAD"], cwd=tmpdir).strip()
+                    push_staging_fn()
+                    last_pushed_sha = combined_sha
+                    comb_ok, comb_bad = wait_for_checks_fn(
+                        gh.get_check_runs, combined_sha, required=active_required, timeout_seconds=timeout_per_pr
                     )
-                combined_sha = gh._run(["git", "rev-parse", "HEAD"], cwd=tmpdir).strip()
-                push_staging_fn()
-                last_pushed_sha = combined_sha
-                comb_ok, comb_bad = wait_for_checks_fn(
-                    gh.get_check_runs, combined_sha, required=active_required, timeout_seconds=timeout_per_pr
-                )
+                else:
+                    comb_ok = False
                 if comb_ok:
                     last_good_sha = combined_sha
                     surviving_prs.extend(ok_items)

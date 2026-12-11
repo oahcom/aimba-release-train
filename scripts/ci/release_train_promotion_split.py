@@ -26,7 +26,7 @@ from release_train_forward_fix import (
     group_atomic_candidate_units,
     resolve_promotion_split_superseding,
 )
-from release_train_git_utils import _HEX40_RE, _require_hex40, _run_git
+from release_train_git_utils import _HEX40_RE, _require_hex40, _run_git, resolve_open_pr_replay_commits
 from release_train_integration import replay_verified_commits
 from release_train_integration_evidence import _patch_id, verify_rebased_review_evidence
 from release_train_locking import _clear_tx_checkpoint, _load_tx_checkpoint, _write_tx_checkpoint
@@ -211,28 +211,14 @@ def _resolve_candidate_commit_shas(
     *,
     exclude_refs: Sequence[str] = (),
 ) -> Tuple[List[str], Optional[str]]:
-    """Return ordered commit SHAs to replay atomically for a candidate PR."""
+    """Return ordered commit SHAs to replay atomically for a candidate PR (1 PR = 1 atomic commit)."""
     sha = str(cand.sha or "").strip().lower()
     if not cand.is_open_pr:
         return [sha], None
-    mb = _run_git(repo_dir, ["merge-base", base_sha, sha])
-    if mb.returncode != 0:
-        return [], f"cannot determine merge-base for PR #{cand.pr_number}: {mb.stderr.strip() or sha[:12]}"
-    rev_spec = [sha, f"^{base_sha}"]
-    for ex_ref in exclude_refs:
-        clean_ex = str(ex_ref or "").strip()
-        if clean_ex:
-            rev_spec.append(f"^{clean_ex}")
-    merges = _run_git(repo_dir, ["rev-list", "--merges", *rev_spec])
-    if merges.returncode != 0:
-        return [], f"cannot inspect merge commits for PR #{cand.pr_number}: {merges.stderr.strip() or sha[:12]}"
-    if merges.stdout.strip():
-        return [], f"merge_commit_requires_linear_history: PR #{cand.pr_number} contains merge commit(s)"
-    rev = _run_git(repo_dir, ["rev-list", "--reverse", *rev_spec])
-    if rev.returncode != 0:
-        return [], f"cannot enumerate commits for PR #{cand.pr_number}: {rev.stderr.strip() or sha[:12]}"
-    commits = [line.strip().lower() for line in rev.stdout.splitlines() if _HEX40_RE.fullmatch(line.strip())]
-    return commits, None
+    return resolve_open_pr_replay_commits(
+        repo_dir, sha, base_sha,
+        pr_number=cand.pr_number, subject=cand.subject, exclude_refs=exclude_refs,
+    )
 
 
 def _invoke_owner_approval_callback(
