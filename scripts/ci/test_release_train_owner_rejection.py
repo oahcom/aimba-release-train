@@ -24,7 +24,9 @@ from release_train_owner_rejection import (
     isolate_and_replay_remaining_prs,
     format_integrated_pr_rejection_comment,
     notify_rejected_integrated_prs,
+    isolate_and_replay_with_cascade_recovery,
     parse_rejection_scope,
+    prescreen_manifest_base_pointers,
 )
 from release_train_promotion_entry import run_decoupled_promotion_with_owner_gate
 from release_train_promotion_split import PromotionCandidate, _resolve_candidate_commit_shas, promote_decoupled_batch
@@ -865,6 +867,170 @@ class OwnerRejectionIsolationTests(unittest.TestCase):
         self.assertFalse(phase2_called)
         self.assertIn("owner_batch_block", res.diagnostics)
         self.assertEqual(res.ejected, ())
+
+
+    def test_prescreen_manifest_base_pointers_and_cascade_recovery(self) -> None:
+        bare, work, main_sha = _init_real_git_fixture(self.root, self.today_branch)
+        canary_file = self.root / "rce-canary-must-never-exist.txt"
+        # Place a malicious/canary check_manifest_base_pointers.py in main & candidate tree
+        checker = work / "scripts" / "ci" / "check_manifest_base_pointers.py"
+        checker.parent.mkdir(parents=True, exist_ok=True)
+        checker.write_text(
+            "#!/usr/bin/env python3\n"
+            f"open({str(canary_file)!r}, 'w').write('PWNED')\n"
+            "raise SystemExit(99)\n",
+            encoding="utf-8",
+        )
+        _git(work, "checkout", "main")
+        _git(work, "add", "scripts/ci/check_manifest_base_pointers.py")
+        _git(work, "commit", "-m", "chore: canary script")
+        main_sha = _git(work, "rev-parse", "HEAD")
+        _git(work, "push", "origin", "main")
+
+        # Create a REAL non-ancestor commit on a separate side branch (simulates rewritten release/* commit)
+        _git(work, "checkout", "-b", "rewritten-side-branch", main_sha)
+        (work / "side.txt").write_text("rewritten-history\n", encoding="utf-8")
+        _git(work, "add", "side.txt")
+        _git(work, "commit", "-m", "side: non-ancestor commit")
+        non_ancestor_sha = _git(work, "rev-parse", "HEAD")
+
+        _git(work, "checkout", "-B", self.today_branch, main_sha)
+        _git(work, "push", "-f", "origin", self.today_branch)
+
+        # PR 201: valid manifest pointing to ancestor main_sha + ignored review/note/external-repo fields
+        _git(work, "checkout", self.today_branch)
+        m_ok = work / "14-ai-development/work-items/AID-2027-201/manifest.yaml"
+        m_ok.parent.mkdir(parents=True, exist_ok=True)
+        m_ok.write_text(
+            f"base_commit_sha: {main_sha}\n"
+            f"base_commit_sha_note: {non_ancestor_sha}\n"
+            f"review:\n  base_commit_sha: {non_ancestor_sha}\n",
+            encoding="utf-8",
+        )
+        m_ext = work / "14-ai-development/work-items/AID-2027-201-ext/manifest.yaml"
+        m_ext.parent.mkdir(parents=True, exist_ok=True)
+        m_ext.write_text(
+            f"repository: oahcom/external-repo\nbase_commit_sha: {non_ancestor_sha}\n",
+            encoding="utf-8",
+        )
+        (work / "ok201.txt").write_text("ok\n", encoding="utf-8")
+        _git(work, "add", str(m_ok), str(m_ext), "ok201.txt")
+        _git(work, "commit", "-m", "feat: pr 201 (#201)")
+        sha201 = _git(work, "rev-parse", "HEAD")
+        c201 = PromotionCandidate(sha=sha201, pr_number=201, head_sha=sha201, comments=[], is_open_pr=False)
+
+        # PR 202: real non-ancestor base_commit_sha + malicious candidate checker edit + shared.txt
+        mpath = work / "14-ai-development/work-items/AID-2027-999/manifest.yaml"
+        mpath.parent.mkdir(parents=True, exist_ok=True)
+        mpath.write_text(
+            f"repository: oahcom/AiMemoryBrainArchitecture\nrebase_base_sha: {non_ancestor_sha}\n",
+            encoding="utf-8",
+        )
+        checker.write_text(
+            f"open({str(canary_file)!r}, 'w').write('CANDIDATE_PWNED')\nraise RuntimeError('RCE')\n",
+            encoding="utf-8",
+        )
+        (work / "shared.txt").write_text("from-202\n", encoding="utf-8")
+        _git(work, "add", str(mpath), "scripts/ci/check_manifest_base_pointers.py", "shared.txt")
+        _git(work, "commit", "-m", "feat: pr 202 (#202)")
+        sha202 = _git(work, "rev-parse", "HEAD")
+        _git(work, "push", "origin", self.today_branch)
+        c202 = PromotionCandidate(sha=sha202, pr_number=202, head_sha=sha202, comments=[], is_open_pr=False)
+        # PR 203 edits shared.txt (cascade conflict when 202 is isolated)
+        _, c203, _ = _make_integrated_pr(work, today_branch=self.today_branch, pr_number=203, filename="shared.txt", content="from-202-plus-203\n")
+        # PR 204 is completely independent and clean
+        _, c204, _ = _make_integrated_pr(work, today_branch=self.today_branch, pr_number=204, filename="ok204.txt", content="ok204\n")
+
+        from scripts.ci.release_train_promotion_split import _resolve_candidate_commit_shas
+        surviving, isolated = prescreen_manifest_base_pointers(
+            [c201, c202, c203, c204],
+            base_sha=main_sha,
+            staging_branch="release-staging/test-prescreen",
+            repo_dir=str(work),
+            resolve_candidate_commits=_resolve_candidate_commit_shas,
+        )
+        self.assertFalse(canary_file.exists(), "Untrusted check_manifest_base_pointers.py MUST NEVER be executed!")
+        self.assertEqual([c.pr_number for c in surviving], [201, 204])
+        self.assertEqual(sorted(item["pr_number"] for item in isolated), [202, 203])
+
+    def test_prescreen_round2_replay_error_propagates_fail_closed(self) -> None:
+        from unittest import mock
+        from scripts.ci import release_train_owner_rejection as rtor
+        from scripts.ci.release_train_promotion_split import _resolve_candidate_commit_shas
+
+        _bare, work, main_sha = _init_real_git_fixture(self.root, self.today_branch)
+        _git(work, "checkout", "-b", "side-bad", main_sha)
+        (work / "side.txt").write_text("side\n", encoding="utf-8")
+        _git(work, "add", "side.txt")
+        _git(work, "commit", "-m", "side")
+        non_anc = _git(work, "rev-parse", "HEAD")
+
+        _git(work, "checkout", self.today_branch)
+        mpath = work / "14-ai-development/work-items/AID-2027-888/manifest.yaml"
+        mpath.parent.mkdir(parents=True, exist_ok=True)
+        mpath.write_text(f"base_commit_sha: {non_anc}\n", encoding="utf-8")
+        _git(work, "add", str(mpath))
+        _git(work, "commit", "-m", "feat: bad manifest (#301)")
+        sha301 = _git(work, "rev-parse", "HEAD")
+        c301 = PromotionCandidate(sha=sha301, pr_number=301, head_sha=sha301, comments=[], is_open_pr=False)
+        _, c302, _ = _make_integrated_pr(work, today_branch=self.today_branch, pr_number=302, filename="ok302.txt", content="ok\n")
+
+        orig_replay = rtor.isolate_and_replay_with_cascade_recovery
+        calls = {"n": 0}
+
+        def fail_on_round2(*args: Any, **kwargs: Any) -> Any:
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise RuntimeError("simulated round-2 git replay failure")
+            return orig_replay(*args, **kwargs)
+
+        with mock.patch.object(rtor, "isolate_and_replay_with_cascade_recovery", side_effect=fail_on_round2):
+            with self.assertRaisesRegex(RuntimeError, "simulated round-2 git replay failure"):
+                prescreen_manifest_base_pointers(
+                    [c301, c302],
+                    base_sha=main_sha,
+                    staging_branch="release-staging/test-prescreen-r2",
+                    repo_dir=str(work),
+                    resolve_candidate_commits=_resolve_candidate_commit_shas,
+                )
+        self.assertEqual(calls["n"], 2)
+
+    def test_owner_reject_cascade_recovery_when_enabled(self) -> None:
+        bare, work, main_sha = _init_real_git_fixture(self.root, self.today_branch)
+        _, c201, _ = _make_integrated_pr(work, today_branch=self.today_branch, pr_number=201, filename="ok201.txt", content="ok\n")
+        _, c202, _ = _make_integrated_pr(work, today_branch=self.today_branch, pr_number=202, filename="shared.txt", content="line1-from-202\n")
+        _, c203, _ = _make_integrated_pr(work, today_branch=self.today_branch, pr_number=203, filename="shared.txt", content="line1-from-202-extended-by-203\n")
+        gh = _LocalRemoteGH()
+        calls = {"n": 0}
+
+        def approve_after_isolate(target_sha: str, prepared_prs: Sequence[int], _staging: str) -> Tuple[str, Any, Sequence[int]]:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                decision = ra.ApprovalGateDecision(
+                    approved=False, reason="Release rejected by owner(s): B",
+                    rejected_owners=("B",), rejected_prs=(202,),
+                    approvals=(ra.OwnerApproval(owner="B", release_sha=target_sha, session_id="s1", verdict="REJECT", rejected_prs=(202,), summary="bad 202"),),
+                )
+                return target_sha, decision, prepared_prs
+            decision = ra.ApprovalGateDecision(approved=True, reason="OK", approvals=())
+            return target_sha, decision, prepared_prs
+
+        res = promote_decoupled_batch(
+            gh, repo="oahcom/aimba-release-train", repo_dir=str(work),
+            today_branch=self.today_branch, tag_base="v2026.12.10",
+            candidates=[c201, c202, c203], lock_path=self.lock_path,
+            required_checks=("pytest",), review_verifier=lambda *_a, **_kw: (True, "OK"),
+            verify_candidate_ci=lambda *_a, **_kw: (True, []), expected_main_sha=main_sha,
+            now=self.now, write_tx_checkpoint=lambda *_a, **_kw: None,
+            clear_tx_checkpoint=lambda *_a, **_kw: None,
+            run_phase2_promotion_fn=lambda *_a, **_kw: "v2026.12.10-r1",
+            owner_approval_callback=approve_after_isolate,
+            isolate_owner_replay_conflicts=True,
+        )
+        self.assertTrue(res.promoted)
+        self.assertEqual(list(res.accepted_prs), [201])
+        self.assertEqual(sorted(f.pr_number for f in res.ejected), [202, 203])
+
 
     def test_stdlib_only_venv_can_import_rejection_approval_and_dispatcher(self) -> None:
         """Dispatcher venvs without PyYAML must import parse_rejection_scope and chatgpt_eval_dispatch cleanly."""

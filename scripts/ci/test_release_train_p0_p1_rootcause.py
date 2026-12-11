@@ -26,6 +26,12 @@ import release_train_git_utils as git_utils
 import release_train_owner_rejection as owner_rej
 import release_train_promotion_split as promo_split
 import release_train_status as rts
+from release_train_forward_fix import (
+    AtomicBundleBlockedError,
+    DEFAULT_ATOMIC_BUNDLE_MAX_COMMITS,
+    enforce_atomic_max_commits_prefix,
+    resolve_atomic_bundle_max_commits,
+)
 
 
 def _git(cwd: Path, *args: str) -> str:
@@ -68,6 +74,115 @@ def _marker_comment(head_sha: str, supersedes: list[str] | None = None) -> str:
     if supersedes:
         payload["supersedes_commits"] = supersedes
     return f"<!-- AIMBA_REVIEW_EVIDENCE: {json.dumps(payload)} -->"
+
+
+class P02ForwardFixBundleExpansionTests(unittest.TestCase):
+    def test_max_commits_10_expands_single_bundle_and_blocks_over_hard_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            work, shas = _init_linear_repo(Path(td), 15)
+            # Bundle spans indices 0..11 (12 commits > max_commits=10); indices 12..14 are unrelated.
+            comments = {shas[11]: [_marker_comment(shas[11], [shas[0]])]}
+
+            # Default hard cap (64) auto-expands to exact minimal closed prefix shas[:12]
+            selected = enforce_atomic_max_commits_prefix(
+                shas, 10, repo_dir=str(work), fetch_commit_comments=lambda s: comments.get(s, []),
+            )
+            self.assertEqual(selected, shas[:12])
+
+            # Bundle exactly at hard cap (12 == 12) succeeds
+            selected_exact = enforce_atomic_max_commits_prefix(
+                shas, 10, repo_dir=str(work),
+                fetch_commit_comments=lambda s: comments.get(s, []),
+                atomic_bundle_max_commits=12,
+            )
+            self.assertEqual(selected_exact, shas[:12])
+
+            # Bundle exceeding hard cap via env raises structured AtomicBundleBlockedError
+            with mock.patch.dict(os.environ, {"AIMBA_ATOMIC_BUNDLE_MAX_COMMITS": "11"}):
+                with self.assertRaises(AtomicBundleBlockedError) as ctx:
+                    enforce_atomic_max_commits_prefix(
+                        shas, 10, repo_dir=str(work),
+                        fetch_commit_comments=lambda s: comments.get(s, []),
+                    )
+                self.assertEqual(ctx.exception.train_state, "blocked")
+                self.assertEqual(ctx.exception.bundle_size, 12)
+                self.assertEqual(ctx.exception.max_commits, 10)
+                self.assertEqual(ctx.exception.hard_cap, 11)
+
+                # Explicit cap overrides env
+                override_sel = enforce_atomic_max_commits_prefix(
+                    shas, 10, repo_dir=str(work),
+                    fetch_commit_comments=lambda s: comments.get(s, []),
+                    atomic_bundle_max_commits=12,
+                )
+                self.assertEqual(override_sel, shas[:12])
+
+            # Transitive overlapping bundle: c11 supersedes c0, c13 supersedes c10 -> fixed-point shas[:14]
+            transitive = {
+                shas[11]: [_marker_comment(shas[11], [shas[0]])],
+                shas[13]: [_marker_comment(shas[13], [shas[10]])],
+            }
+            selected_trans = enforce_atomic_max_commits_prefix(
+                shas, 10, repo_dir=str(work), fetch_commit_comments=lambda s: transitive.get(s, []),
+            )
+            self.assertEqual(selected_trans, shas[:14])
+
+            # Unlimited max_commits=0 returns full list unchanged
+            self.assertEqual(
+                enforce_atomic_max_commits_prefix(
+                    shas, 0, repo_dir=str(work), fetch_commit_comments=lambda s: transitive.get(s, []),
+                ),
+                shas,
+            )
+
+    def test_resolve_atomic_bundle_max_commits_validation(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("AIMBA_ATOMIC_BUNDLE_MAX_COMMITS", None)
+            self.assertEqual(resolve_atomic_bundle_max_commits(), DEFAULT_ATOMIC_BUNDLE_MAX_COMMITS)
+        for bad in ("0", "-1", "abc"):
+            with mock.patch.dict(os.environ, {"AIMBA_ATOMIC_BUNDLE_MAX_COMMITS": bad}):
+                with self.assertRaises(ValueError):
+                    resolve_atomic_bundle_max_commits()
+        for bad_explicit in (0, -3, True):
+            with self.assertRaises(ValueError):
+                resolve_atomic_bundle_max_commits(bad_explicit)  # type: ignore[arg-type]
+
+    def test_cli_main_returns_structured_blocked_json_and_status_file(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            lock = str(Path(td) / "train.lock")
+            status_file = str(Path(td) / "status.json")
+            err = AtomicBundleBlockedError(
+                "Fail-Closed: single minimal atomic forward-fix bundle exceeds hard cap 11",
+                bundle_size=12,
+                max_commits=10,
+                hard_cap=11,
+                old_sha="a" * 40,
+                fix_sha="b" * 40,
+            )
+
+            def _fake_run(*args, **kwargs):
+                with rts.train_status_scope(lock, status_file=status_file) as scope:
+                    scope.mark_running("release/2026-12-10", "release/2026-12-11")
+                    raise err
+
+            buf = io.StringIO()
+            with (
+                mock.patch.object(release_train, "check_github_rate_limit_budget", return_value=None),
+                mock.patch.object(release_train, "run_release_train", side_effect=_fake_run),
+                redirect_stdout(buf),
+            ):
+                rc = release_train.main(["--lock-file", lock, "--status-file", status_file])
+
+            self.assertEqual(rc, release_train.BLOCKED_EXIT_CODE)
+            payload = json.loads(buf.getvalue())
+            self.assertEqual(payload["status"], "blocked")
+            self.assertTrue(payload["blocked"])
+            self.assertFalse(payload["promoted"])
+            self.assertEqual(payload["bundle_size"], 12)
+            self.assertEqual(payload["hard_cap"], 11)
+            saved = rts.read_train_status(status_file)
+            self.assertEqual(saved["state"], "blocked")
+            self.assertEqual(saved["phase"], "blocked")
 
 
 class P12StatusSignalAndStalePidTests(unittest.TestCase):
@@ -541,6 +656,33 @@ class P13PromotionSplitRemoteAndDedupTests(unittest.TestCase):
                 self.assertEqual(loaded["state"], "running", f"malformed pid {malformed_pid!r} must not reconcile to aborted")
                 on_disk = json.loads(sp.read_text(encoding="utf-8"))
                 self.assertEqual(on_disk["state"], "running")
+        with self.assertRaises(ValueError):
+            resolve_atomic_bundle_max_commits(1.5)  # type: ignore[arg-type]
+        for bad_cap in (True, 1.5, 0, -1):
+            with self.assertRaises(ValueError):
+                enforce_atomic_max_commits_prefix(
+                    ["a" * 40], 10, repo_dir=".", fetch_commit_comments=lambda _s: [],
+                    atomic_bundle_max_commits=bad_cap,  # type: ignore[arg-type]
+                )
+            with self.assertRaises(ValueError):
+                enforce_atomic_max_commits_prefix(
+                    ["a" * 40], 0, repo_dir=".", fetch_commit_comments=lambda _s: [],
+                    atomic_bundle_max_commits=bad_cap,  # type: ignore[arg-type]
+                )
+        self.assertEqual(
+            enforce_atomic_max_commits_prefix(
+                ["a" * 40], 10, repo_dir=".", fetch_commit_comments=lambda _s: [],
+                atomic_bundle_max_commits=32,
+            ),
+            ["a" * 40],
+        )
+        self.assertEqual(
+            enforce_atomic_max_commits_prefix(
+                ["a" * 40], 0, repo_dir=".", fetch_commit_comments=lambda _s: [],
+                atomic_bundle_max_commits=32,
+            ),
+            ["a" * 40],
+        )
 
 
 if __name__ == "__main__":

@@ -357,6 +357,58 @@ class TestHolEmptyPrefixFallback(unittest.TestCase):
         self.assertIn("prefix2.txt", main_files)
         self.assertNotIn("pr3347.txt", main_files)
 
+    def test_partial_batch_empty_prefix_after_manifest_prescreen_falls_back_to_eligible_open_prs(self) -> None:
+        _git(self.seed, "checkout", "-q", "-b", self.today_branch, self.main_sha)
+        bad1 = self._commit_file(
+            "14-ai-development/work-items/AID-2026-201/manifest.yaml",
+            f"repository: oahcom/AiMemoryBrainArchitecture\nbase_commit_sha: {self.non_ancestor_sha}\n",
+            "feat: bad manifest prefix 1 (#201)",
+        )
+        bad2 = self._commit_file(
+            "14-ai-development/work-items/AID-2026-202/manifest.yaml",
+            f"repository: oahcom/AiMemoryBrainArchitecture\nbase_commit_sha: {self.non_ancestor_sha}\n",
+            "feat: bad manifest prefix 2 (#202)",
+        )
+        tail3 = self._commit_file("tail203.txt", "tail\n", "feat: tail commit (#203)")
+        _git(self.seed, "push", "-q", "origin", self.today_branch)
+        _git(self.seed, "checkout", "-q", "main")
+
+        # Provide 3 clean ready OPEN PRs with max_commits=2 to verify both fallback and max_commits cap.
+        open_3347 = self._create_open_pr(3347, "pr3347.txt", 4)
+        open_3348 = self._create_open_pr(3348, "pr3348.txt", 5)
+        open_3349 = self._create_open_pr(3349, "pr3349.txt", 6)
+        pr_meta = {
+            201: self._make_merged_meta(201, bad1, "feat: bad manifest prefix 1", 1),
+            202: self._make_merged_meta(202, bad2, "feat: bad manifest prefix 2", 2),
+            203: self._make_merged_meta(203, tail3, "feat: tail commit", 3),
+        }
+        gh = _LocalBareGitHubCLI(self.bare, pr_meta, [open_3347, open_3348, open_3349])
+
+        summary, owner_calls = self._run_e2e(gh, max_commits=2, owner_approved=True)
+
+        self.assertTrue(summary["promoted"])
+        self.assertFalse(summary["blocked"])
+        self.assertEqual(summary["status"], "promoted")
+        self.assertTrue(summary["partial_batch"])
+        self.assertEqual(summary["accepted_prs"], [3347, 3348])
+        # Prefix PRs #201 and #202 remain audited in ejected_prs from real prescreen_manifest_base_pointers.
+        ejected_nums = {item["number"] for item in summary["ejected_prs"]}
+        self.assertTrue({201, 202}.issubset(ejected_nums))
+        # Owner review ran once on the fallback OPEN PRs with partial_batch=True.
+        self.assertEqual(len(owner_calls), 1)
+        self.assertEqual(owner_calls[0]["prs"], [3347, 3348])
+        self.assertTrue(owner_calls[0]["partial_batch"])
+        # main has ONLY clean fallback PRs #3347 & #3348; bad manifests and #3349 are absent.
+        main_files = self._remote_tree_files("main")
+        self.assertIn("pr3347.txt", main_files)
+        self.assertIn("pr3348.txt", main_files)
+        self.assertNotIn("pr3349.txt", main_files)
+        self.assertNotIn("14-ai-development/work-items/AID-2026-201/manifest.yaml", main_files)
+        self.assertNotIn("14-ai-development/work-items/AID-2026-202/manifest.yaml", main_files)
+        # Hard invariant: today_branch was NOT closed, rotated, or force-pushed.
+        self.assertEqual(self._remote_sha(self.today_branch), tail3)
+        today_pushes = [p for p in gh.pushes if any(self.today_branch in arg for arg in p)]
+        self.assertEqual(today_pushes, [])
 
     def test_partial_batch_owner_denied_prefix_does_not_bypass_owner_gate_via_fallback(self) -> None:
         _git(self.seed, "checkout", "-q", "-b", self.today_branch, self.main_sha)
