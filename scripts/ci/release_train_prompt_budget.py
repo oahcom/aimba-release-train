@@ -20,6 +20,7 @@ from dataclasses import dataclass
 PROMPT_HARD_BYTE_LIMIT = 28_000
 MAX_PROMPT_UTF8_BYTES = PROMPT_HARD_BYTE_LIMIT - 1  # Strictly < 28,000 bytes
 _OUTPUT_CONTRACT_ANCHOR = "## Mandatory Output Contract"
+_ELEVEN_QUESTIONS_MARKER = "AIMBA_ELEVEN_QUESTIONS_AUDIT"
 
 
 @dataclass(frozen=True)
@@ -162,6 +163,11 @@ def _enforce_last_resort_cap(
 ) -> str:
     """Last-resort deterministic cap preserving header identity, notice, and Output Contract."""
     anchor_idx = core_footer_block.find(_OUTPUT_CONTRACT_ANCHOR)
+    eq_marker_idx = core_footer_block.find(_ELEVEN_QUESTIONS_MARKER)
+    if eq_marker_idx != -1:
+        eq_line_start = core_footer_block.rfind("\n", 0, eq_marker_idx)
+        eq_start = 0 if eq_line_start == -1 else eq_line_start + 1
+        anchor_idx = eq_start if anchor_idx == -1 else min(anchor_idx, eq_start)
     if anchor_idx != -1:
         footer_prefix = core_footer_block[:anchor_idx]
         output_contract = core_footer_block[anchor_idx:]

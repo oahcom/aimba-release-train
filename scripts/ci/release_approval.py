@@ -56,9 +56,23 @@ try:
 except ImportError:
     from release_train_prompt_budget import enforce_owner_prompt_byte_budget  # type: ignore[no-redef]
 try:
-    from scripts.ci.release_train_eleven_questions import build_eleven_questions_prompt_block, extract_zh_owner_prompt, validate_eleven_questions_reply
+    from scripts.ci.release_train_eleven_questions import (
+        _strip_non_authoritative_text,
+        build_eleven_questions_prompt_block,
+        extract_zh_owner_prompt,
+        mask_inline_backticks_preserving_offsets,
+        strip_non_authoritative_block_markdown,
+        validate_eleven_questions_reply,
+    )
 except ImportError:
-    from release_train_eleven_questions import build_eleven_questions_prompt_block, extract_zh_owner_prompt, validate_eleven_questions_reply  # type: ignore[no-redef]
+    from release_train_eleven_questions import (  # type: ignore[no-redef]
+        _strip_non_authoritative_text,
+        build_eleven_questions_prompt_block,
+        extract_zh_owner_prompt,
+        mask_inline_backticks_preserving_offsets,
+        strip_non_authoritative_block_markdown,
+        validate_eleven_questions_reply,
+    )
 try:
     from scripts.ci.release_train_common import (
         make_outcome_unknown_retry_resolver as _make_outcome_unknown_retry_resolver,
@@ -74,10 +88,10 @@ except ImportError:
     from release_train_owner_rejection import parse_rejection_scope  # type: ignore[no-redef]
 
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent / "config" / "release-owners.json"
-DEFAULT_GLOBAL_CONTRACT_PATH = "14-ai-development/prompts/global/chatgpt-session-contract-v2.en.md"
+DEFAULT_GLOBAL_CONTRACT_PATH = "14-ai-development/prompts/global/chatgpt-session-contract-v2.zh-CN.md"
 _GLOBAL_CONTRACT_V2_FALLBACK = (
     "# Global ChatGPT Session Contract v2 (Authoritative Reference)\n"
-    "- Contract: `14-ai-development/prompts/global/chatgpt-session-contract-v2.en.md` (ACTIVE; supersedes v1)\n"
+    "- Contract: `14-ai-development/prompts/global/chatgpt-session-contract-v2.zh-CN.md` (ACTIVE; supersedes v1)\n"
     "- Local coding agents (OpenCode / Codex / Claude Code) after `claim_issue.py` and cold-start "
     "`so-mcp` release-train approval sessions are authorized channels. Do NOT report `BLOCKED` "
     "merely because a PR was authored by a local coding agent or dispatched via `so-mcp`.\n"
@@ -98,10 +112,6 @@ _TRAILING_FENCED_APPROVAL_RE = re.compile(
     r"[ \t]*\1[ \t]*\s*\Z",
     re.IGNORECASE | re.DOTALL,
 )
-_HTML_PRE_CODE_CLOSED_RE = re.compile(r"<(pre|code)\b[^>]*>.*?</\1\s*>", re.IGNORECASE | re.DOTALL)
-_HTML_PRE_CODE_UNCLOSED_RE = re.compile(r"<(pre|code)\b[^>]*>.*$", re.IGNORECASE | re.DOTALL)
-_HTML_COMMENT_CLOSED_RE = re.compile(r"<!--.*?-->", re.DOTALL)
-_HTML_COMMENT_UNCLOSED_RE = re.compile(r"<!--.*$", re.DOTALL)
 _DISPATCH_SESSION_RE = re.compile(r"verified_conversation_id=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})", re.IGNORECASE)
 _OWNER_BODY_CONFLICT_RE = re.compile(
     r"(?:^\s*(?:[#>*_\-\s]*)(?:final[\s_-]+verdict|verdict|decision|status|conclusion|最终裁决|裁决|结论)[*_\s]*[:：][*_\s]*(?:REJECT|ACCEPT_WITH_CHANGES|CHANGES_REQUESTED|BLOCK|FAIL)\b"
@@ -109,144 +119,6 @@ _OWNER_BODY_CONFLICT_RE = re.compile(
     r"|不予批准|不能批准|不予通过|拒绝合入|驳回发布)",
     re.IGNORECASE | re.MULTILINE,
 )
-
-
-def _strip_inline_code_spans(text: str) -> str:
-    """Strip single- and multi-line backtick inline code spans (Fail-Closed on unclosed backticks)."""
-    out: list[str] = []
-    i = 0
-    n = len(text)
-    while i < n:
-        if text[i] == "`":
-            j = i
-            while j < n and text[j] == "`":
-                j += 1
-            ticks = j - i
-            close_pat = "`" * ticks
-            k = j
-            found = -1
-            while True:
-                pos = text.find(close_pat, k)
-                if pos == -1:
-                    break
-                before_ok = pos == 0 or text[pos - 1] != "`"
-                after_ok = (pos + ticks) >= n or text[pos + ticks] != "`"
-                if before_ok and after_ok:
-                    found = pos
-                    break
-                k = pos + 1
-            if found == -1:
-                # Unclosed backtick span: Fail-Closed strip through EOF
-                break
-            i = found + ticks
-            continue
-        out.append(text[i])
-        i += 1
-    return "".join(out)
-
-
-_HTML_PRE_CODE_OPEN_RE = re.compile(r"<(pre|code)\b[^>]*>", re.IGNORECASE)
-_HTML_PRE_CLOSE_RE = re.compile(r"</pre\s*>", re.IGNORECASE)
-_HTML_CODE_CLOSE_RE = re.compile(r"</code\s*>", re.IGNORECASE)
-
-
-def _strip_non_authoritative_text(text: str) -> str:
-    """Single-pass left-to-right scanner stripping blockquotes, fences, HTML comments, <pre>/<code>, and inline backticks."""
-    s = text or ""
-    n = len(s)
-    out: list[str] = []
-    i = 0
-    while i < n:
-        at_line_start = i == 0 or s[i - 1] == "\n"
-        if at_line_start:
-            line_end = s.find("\n", i)
-            if line_end == -1:
-                line_end = n
-            line = s[i:line_end]
-            if line.lstrip().startswith(">"):
-                pos = line_end + 1 if line_end < n else n
-                while pos < n:
-                    next_end = s.find("\n", pos)
-                    if next_end == -1:
-                        next_end = n
-                    cur_line = s[pos:next_end]
-                    cur_stripped = cur_line.lstrip()
-                    if (
-                        not cur_stripped
-                        or _FENCE_LINE_RE.match(cur_line)
-                        or cur_stripped.startswith("<!--")
-                        or _HTML_PRE_CODE_OPEN_RE.match(cur_stripped)
-                        or cur_stripped.startswith("#")
-                    ):
-                        break
-                    pos = next_end + 1 if next_end < n else n
-                i = pos
-                continue
-            fm = _FENCE_LINE_RE.match(line)
-            if fm:
-                fence = fm.group(1)
-                fchar = fence[0]
-                flen = len(fence)
-                pos = line_end + 1 if line_end < n else n
-                while pos < n:
-                    next_end = s.find("\n", pos)
-                    if next_end == -1:
-                        next_end = n
-                    cur_line = s[pos:next_end]
-                    cm = _FENCE_LINE_RE.match(cur_line)
-                    pos = next_end + 1 if next_end < n else n
-                    if cm and cm.group(1)[0] == fchar and len(cm.group(1)) >= flen and not cm.group(2).strip():
-                        break
-                else:
-                    # Unclosed fence: Fail-Closed strip through EOF
-                    i = n
-                    break
-                i = pos
-                continue
-
-        if s.startswith("<!--", i):
-            end = s.find("-->", i + 4)
-            if end == -1:
-                break
-            i = end + 3
-            continue
-
-        pm = _HTML_PRE_CODE_OPEN_RE.match(s, i)
-        if pm:
-            tag = pm.group(1).lower()
-            close_re = _HTML_PRE_CLOSE_RE if tag == "pre" else _HTML_CODE_CLOSE_RE
-            cm = close_re.search(s, pm.end())
-            if cm is None:
-                break
-            i = cm.end()
-            continue
-
-        if s[i] == "`":
-            j = i
-            while j < n and s[j] == "`":
-                j += 1
-            ticks = j - i
-            close_pat = "`" * ticks
-            k = j
-            found = -1
-            while True:
-                pos = s.find(close_pat, k)
-                if pos == -1:
-                    break
-                before_ok = pos == 0 or s[pos - 1] != "`"
-                after_ok = (pos + ticks) >= n or s[pos + ticks] != "`"
-                if before_ok and after_ok:
-                    found = pos
-                    break
-                k = pos + 1
-            if found == -1:
-                break
-            i = found + ticks
-            continue
-
-        out.append(s[i])
-        i += 1
-    return "".join(out)
 
 
 def strip_non_authoritative_markdown(text: str) -> str:
@@ -617,11 +489,13 @@ def parse_owner_approval(
     if require_expected_session_id and not (expected_session_id and expected_session_id.strip()):
         return None, f"Owner {expected_owner}: missing required dispatcher expected_session_id (Fail-Closed)"
 
-    auth_text = strip_non_authoritative_markdown(text or "")
+    raw_text = text or ""
+    auth_text = strip_non_authoritative_markdown(raw_text)
     matches = list(APPROVAL_BLOCK_RE.finditer(auth_text))
     used_trailing_fence = False
+    tf_match: re.Match[str] | None = None
     if not matches and require_expected_session_id:
-        tf_match = _TRAILING_FENCED_APPROVAL_RE.search(text or "")
+        tf_match = _TRAILING_FENCED_APPROVAL_RE.search(raw_text)
         if tf_match is not None:
             inner = tf_match.group("inner")
             if not any(_FENCE_LINE_RE.match(ln) for ln in inner.splitlines()):
@@ -655,7 +529,18 @@ def parse_owner_approval(
         if _OWNER_BODY_CONFLICT_RE.search(outside_text):
             return None, f"Owner {expected_owner}: conflicting rejection phrase in authoritative body"
     if require_eleven_questions:
-        ok_q, q_reason = validate_eleven_questions_reply(auth_text if not used_trailing_fence else (text or ""), expected_owner=expected_owner)
+        if used_trailing_fence and tf_match is not None:
+            eq_prefix = strip_non_authoritative_block_markdown(raw_text[:tf_match.start()])
+        else:
+            block_clean = strip_non_authoritative_block_markdown(raw_text)
+            block_matches = list(
+                APPROVAL_BLOCK_RE.finditer(mask_inline_backticks_preserving_offsets(block_clean))
+            )
+            block_start = block_matches[-1].start() if block_matches else len(block_clean)
+            eq_prefix = block_clean[:block_start]
+        ok_q, q_reason = validate_eleven_questions_reply(
+            eq_prefix, expected_owner=expected_owner, pre_sliced=True
+        )
         if not ok_q:
             return None, q_reason
 

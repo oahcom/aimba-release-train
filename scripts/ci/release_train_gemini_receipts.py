@@ -699,6 +699,7 @@ def verify_gemini_owner_session_in_receipts(
     real_approval, parse_reason = ra.parse_owner_approval(
         reply_text, expected_owner=expected_owner, expected_sha=release_sha,
         expected_session_id=session_id, require_expected_session_id=True,
+        require_eleven_questions=prompt_requires_eleven_questions(prompt_text),
     )
     if real_approval is None:
         return False, f"gemini owner session {session_id} approval parse failed: {parse_reason}"
@@ -752,6 +753,7 @@ def find_verified_gemini_owner_session_in_receipts(
         parsed, _ = ra.parse_owner_approval(
             reply_text, expected_owner=expected_owner, expected_sha=release_sha,
             expected_session_id=sid, require_expected_session_id=True,
+            require_eleven_questions=prompt_requires_eleven_questions(prompt_text),
         )
         if parsed is None:
             continue
