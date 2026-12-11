@@ -56,6 +56,10 @@ try:
 except ImportError:
     from release_train_prompt_budget import enforce_owner_prompt_byte_budget  # type: ignore[no-redef]
 try:
+    from scripts.ci.release_train_eleven_questions import ELEVEN_QUESTIONS_PROMPT_BLOCK, validate_eleven_questions_reply
+except ImportError:
+    from release_train_eleven_questions import ELEVEN_QUESTIONS_PROMPT_BLOCK, validate_eleven_questions_reply  # type: ignore[no-redef]
+try:
     from scripts.ci.release_train_common import (
         make_outcome_unknown_retry_resolver as _make_outcome_unknown_retry_resolver,
     )
@@ -467,6 +471,7 @@ def build_owner_review_prompt(
         f"If your own `so-mcp` session UUID is not directly visible in-context, write `session_id: NOT_AVAILABLE`. Never fabricate a session UUID; the trusted dispatcher binds your verified `session_id` automatically.\n\n"
         f"{baseline_only_block}"
         f"{partial_batch_block}"
+        f"{ELEVEN_QUESTIONS_PROMPT_BLOCK}"
         f"## Mandatory Output Contract\n"
         f"Evaluate cross-PR semantic conflicts, domain/architecture invariants, "
         f"test blind spots, reversibility, and scope fidelity within your authority. "
@@ -606,6 +611,7 @@ def parse_owner_approval(
     expected_sha: str,
     expected_session_id: str | None = None,
     require_expected_session_id: bool = False,
+    require_eleven_questions: bool = False,
 ) -> tuple[OwnerApproval | None, str]:
     """Strictly parse authoritative `AIMBA_RELEASE_APPROVAL` block(s); Fail-Closed on code/quote spoofing, malformed blocks, or conflict."""
     if require_expected_session_id and not (expected_session_id and expected_session_id.strip()):
@@ -648,6 +654,10 @@ def parse_owner_approval(
         outside_text = auth_text if used_trailing_fence else APPROVAL_BLOCK_RE.sub("", auth_text)
         if _OWNER_BODY_CONFLICT_RE.search(outside_text):
             return None, f"Owner {expected_owner}: conflicting rejection phrase in authoritative body"
+    if require_eleven_questions:
+        ok_q, q_reason = validate_eleven_questions_reply(auth_text if not used_trailing_fence else (text or ""), expected_owner=expected_owner)
+        if not ok_q:
+            return None, q_reason
 
     return chosen, "OK"
 
