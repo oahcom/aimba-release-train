@@ -5,8 +5,7 @@ from __future__ import annotations
 import os
 import re
 import unicodedata
-from pathlib import Path
-from typing import Dict, Optional, Tuple, Union
+from typing import Dict, Optional, Tuple
 
 ELEVEN_QUESTIONS_MARKER = "AIMBA_ELEVEN_QUESTIONS_AUDIT"
 
@@ -36,14 +35,12 @@ ELEVEN_QUESTIONS_PROMPT_BLOCK = (
 
 def build_eleven_questions_prompt_block(
     *,
-    repo_root: Optional[Union[str, Path]] = None,
     release_sha: str = "",
     trusted_ref: Optional[str] = None,
     rmc_device: Optional[str] = None,
 ) -> str:
-    """Build the 11-question audit block with explicit Rmc repository inspection coordinates."""
+    """Build the deterministic 11-question audit block with canonical Rmc inspection coordinates."""
     device = (rmc_device or os.environ.get("AIMBA_RMC_DEVICE") or "vm-43-ubuntu").strip()
-    repo_str = str(repo_root).strip() if repo_root is not None else ""
     base_ref = (trusted_ref or "main").strip()
     sha_ref = (release_sha or "HEAD").strip()
     mirror = (os.environ.get("AIMBA_GIT_REFERENCE_REPO") or "").strip()
@@ -51,9 +48,7 @@ def build_eleven_questions_prompt_block(
         "## Direct Repository Inspection via Rmc (Mandatory Before Answering Q1-Q11)",
         f"- Rmc Device: `{device}`",
     ]
-    if repo_str:
-        lines.append(f"- Local Repository Path: `{repo_str}`")
-    if mirror and mirror != repo_str:
+    if mirror:
         lines.append(f"- Git Mirror Path: `{mirror}`")
     lines.extend([
         f"- Diff Range: `{base_ref}..{sha_ref}`",
