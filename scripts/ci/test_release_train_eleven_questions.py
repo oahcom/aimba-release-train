@@ -58,6 +58,8 @@ class TestElevenQuestionsReleaseGate(unittest.TestCase):
                 diff_summary="1 file changed, 2 insertions(+)",
             )
         self.assertTrue(eq.prompt_requires_eleven_questions(prompt))
+        self.assertIn("Direct Repository Inspection via Rmc", prompt)
+        self.assertIn(f"git diff main..{sha}", prompt)
         self.assertIn("Included PRs", prompt)
         self.assertIn("linked Issues", prompt)
         for qid, qtext in eq.ELEVEN_QUESTIONS:
