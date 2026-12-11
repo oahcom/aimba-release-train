@@ -56,9 +56,9 @@ try:
 except ImportError:
     from release_train_prompt_budget import enforce_owner_prompt_byte_budget  # type: ignore[no-redef]
 try:
-    from scripts.ci.release_train_eleven_questions import ELEVEN_QUESTIONS_PROMPT_BLOCK, validate_eleven_questions_reply
+    from scripts.ci.release_train_eleven_questions import build_eleven_questions_prompt_block, validate_eleven_questions_reply
 except ImportError:
-    from release_train_eleven_questions import ELEVEN_QUESTIONS_PROMPT_BLOCK, validate_eleven_questions_reply  # type: ignore[no-redef]
+    from release_train_eleven_questions import build_eleven_questions_prompt_block, validate_eleven_questions_reply  # type: ignore[no-redef]
 try:
     from scripts.ci.release_train_common import (
         make_outcome_unknown_retry_resolver as _make_outcome_unknown_retry_resolver,
@@ -471,7 +471,7 @@ def build_owner_review_prompt(
         f"If your own `so-mcp` session UUID is not directly visible in-context, write `session_id: NOT_AVAILABLE`. Never fabricate a session UUID; the trusted dispatcher binds your verified `session_id` automatically.\n\n"
         f"{baseline_only_block}"
         f"{partial_batch_block}"
-        f"{ELEVEN_QUESTIONS_PROMPT_BLOCK}"
+        f"{build_eleven_questions_prompt_block(repo_root=repo_root, release_sha=release_sha, trusted_ref=trusted_ref)}"
         f"## Mandatory Output Contract\n"
         f"Evaluate cross-PR semantic conflicts, domain/architecture invariants, "
         f"test blind spots, reversibility, and scope fidelity within your authority. "
