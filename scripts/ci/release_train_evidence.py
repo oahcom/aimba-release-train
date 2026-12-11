@@ -22,7 +22,7 @@ from release_train_evidence_schema import (
     resolve_required_schema_version, sha256_text, validate_reviewer_prompt_bindings,
     validate_reviewer_receipt_digests, validate_schema_version_and_v2_fields, validate_session_ids,
     _GLOBAL_CONFLICT_RE, _HARD_VETO_RE, _NARRATIVE_CONFLICT_RE,
-    _crbo, _evcb, _rsr, _vrbo,
+    _crbo, _evcb, _has_global_conflict, _has_hard_veto, _rsr, _vrbo,
 )
 from release_train_forward_fix import parse_supersedes_commits, verify_supersedes_prompt_binding
 
@@ -84,7 +84,7 @@ def parse_strict_final_verdict(reply_text: str) -> Tuple[bool, str]:
 
     stripped_code = _strip_markdown_code(reply_text)
     vcb = _evcb(stripped_code, _VERDICT_JSON_RE, _VERDICT_KV_LINE_RE, _NARRATIVE_SUMMARY_KV_LINE_RE, _LEADING_VERDICT_TOKEN_RE, _STANDALONE_VERDICT_TOKENS, _normalize_verdict_value)
-    if _HARD_VETO_RE.search(stripped_code) or (vcb and _GLOBAL_CONFLICT_RE.search(vcb)):
+    if _has_hard_veto(stripped_code) or (vcb and _has_global_conflict(vcb)):
         return False, "global negative or conditional verdict phrase detected"
 
     declarations: List[str] = []

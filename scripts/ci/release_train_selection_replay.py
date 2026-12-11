@@ -352,3 +352,69 @@ def _build_replayed_candidate_prs(
             base_branch=today_branch,
         ))
     return integrated_prs
+
+
+def _audit_with_isolation_slot_budget(
+    gh: Any,
+    tmpdir: str,
+    main_sha: str,
+    raw_commit_shas: Sequence[str],
+    already_replayed_shas: set[str],
+    *,
+    effective_max: int,
+    bridge_expanded: bool,
+    isolate_unverified: bool,
+    get_subject: Callable[[str], str],
+    get_pr_meta: Callable[[int], Any],
+    resolve_pr_num: Callable[[str], Optional[int]],
+    is_bridge: Callable[[str], bool],
+    batch_state: Optional[Dict[str, Any]],
+    run_audit_fn: Callable[[Sequence[str]], Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]],
+) -> Tuple[List[str], bool, Optional[str], List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Extend prefix scan past isolated unverified commits so head-of-line bad commits never starve max_commits."""
+    commit_shas, partial_batch, cut_sha = _slice_and_verify_batch_prefix(
+        gh, tmpdir, main_sha, raw_commit_shas, already_replayed_shas,
+        effective_max=effective_max, bridge_expanded=bridge_expanded,
+        get_subject=get_subject, get_pr_meta=get_pr_meta,
+        resolve_pr_num=resolve_pr_num, is_bridge=is_bridge, batch_state=batch_state,
+    )
+    verified, unverified = run_audit_fn(commit_shas)
+    if not (isolate_unverified and partial_batch and unverified and effective_max > 0):
+        return commit_shas, partial_batch, cut_sha, verified, unverified
+
+    pending = [sha for sha in raw_commit_shas if sha not in already_replayed_shas]
+    cursor = len(commit_shas)
+    max_scan = min(len(pending), effective_max * 3)
+    while cursor < max_scan and len(verified) < effective_max:
+        need = effective_max - len(verified)
+        next_end = min(max_scan, cursor + need)
+        expanded = enforce_atomic_max_commits_prefix(
+            pending,
+            next_end,
+            repo_dir=tmpdir,
+            fetch_commit_comments=lambda tail_sha: fetch_tail_commit_comments(
+                tail_sha,
+                get_subject=get_subject,
+                extract_pr_numbers=extract_pr_numbers_from_commits,
+                get_pr_metadata=get_pr_meta,
+                resolve_pr_number=resolve_pr_num,
+                is_zero_diff_bridge_commit=is_bridge,
+            ),
+        )
+        if len(expanded) <= cursor:
+            break
+        # Audit full expanded prefix so cross-commit forward-fix superseding sees prior unverified commits.
+        commit_shas = list(expanded)
+        verified, unverified = run_audit_fn(commit_shas)
+        cursor = len(commit_shas)
+
+    partial_batch = len(commit_shas) < len(pending)
+    cut_sha = commit_shas[-1] if partial_batch else None
+    if cut_sha and not bridge_expanded:
+        _verify_partial_batch_boundary(
+            gh, tmpdir, main_sha, cut_sha, raw_commit_shas, commit_shas, already_replayed_shas,
+        )
+    if batch_state is not None:
+        batch_state["partial_batch"] = partial_batch
+        batch_state["selected_commits"] = len(commit_shas)
+    return commit_shas, partial_batch, cut_sha, verified, unverified

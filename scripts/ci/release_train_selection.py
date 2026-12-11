@@ -28,6 +28,7 @@ from release_train_selection_replay import (
     _collect_raw_integration_commits,
     _find_already_replayed_shas,
     _resolve_unverified_isolation,
+    _audit_with_isolation_slot_budget,
     _slice_and_verify_batch_prefix,
     _verify_integrated_pr_evidence,
     _verify_partial_batch_boundary,
@@ -415,30 +416,33 @@ def audit_and_replay_integration_branch(
             verify_ancestor_release_base=base_resolver.verify_ancestor_release_base,
         ) is not None,
     )
-    commit_shas, partial_batch, cut_sha = _slice_and_verify_batch_prefix(
-        gh, tmpdir, main_sha, raw_commit_shas, already_replayed_shas,
-        effective_max=resolve_max_commits(max_commits), bridge_expanded=bridge_expanded,
-        get_subject=get_subject, get_pr_meta=get_pr_meta,
-        resolve_pr_num=resolve_pr_num, is_bridge=is_bridge, batch_state=batch_state,
-    )
-    integrated_commits = [{"sha": sha, "subject": get_subject(sha)} for sha in commit_shas]
     verify_integrated_pr = lambda meta: _verify_integrated_pr_evidence(
         meta, gh=gh, repo=repo, tmpdir=tmpdir,
         verify_review_evidence_fn=verify_review_evidence_fn,
         integration_sess_verifier=integration_sess_verifier,
     )
-    verified_integrated, unverified_integrated = invoke_audit_fn(
-        audit_integrated_commits_fn, integrated_commits, get_pr_meta, verify_integrated_pr,
-        {
-            "repo_dir": tmpdir,
-            "fetch_commit": lambda sha: gh._git_remote(["fetch", "--no-tags", "origin", "--", sha], cwd=tmpdir),
-            "resolve_pr_number": resolve_pr_num,
-            "integration_branch": today_branch,
-            "verify_ancestor_release_base": base_resolver.verify_ancestor_release_base,
-            "main_sha": main_sha,
-            "list_earlier_release_bases": base_resolver.list_earlier_release_bases,
-        },
+    audit_kwargs = {
+        "repo_dir": tmpdir,
+        "fetch_commit": lambda sha: gh._git_remote(["fetch", "--no-tags", "origin", "--", sha], cwd=tmpdir),
+        "resolve_pr_number": resolve_pr_num,
+        "integration_branch": today_branch,
+        "verify_ancestor_release_base": base_resolver.verify_ancestor_release_base,
+        "main_sha": main_sha,
+        "list_earlier_release_bases": base_resolver.list_earlier_release_bases,
+    }
+    commit_shas, partial_batch, cut_sha, verified_integrated, unverified_integrated = _audit_with_isolation_slot_budget(
+        gh, tmpdir, main_sha, raw_commit_shas, already_replayed_shas,
+        effective_max=resolve_max_commits(max_commits), bridge_expanded=bridge_expanded,
+        isolate_unverified=isolate_unverified,
+        get_subject=get_subject, get_pr_meta=get_pr_meta,
+        resolve_pr_num=resolve_pr_num, is_bridge=is_bridge, batch_state=batch_state,
+        run_audit_fn=lambda shas: invoke_audit_fn(
+            audit_integrated_commits_fn,
+            [{"sha": s, "subject": get_subject(s)} for s in shas],
+            get_pr_meta, verify_integrated_pr, audit_kwargs,
+        ),
     )
+    integrated_commits = [{"sha": sha, "subject": get_subject(sha)} for sha in commit_shas]
     emit_diagnostics_fn(gh, verified_integrated, today_branch)
     verified_integrated, isolated_unverified, partial_batch = _resolve_unverified_isolation(
         verified_integrated, unverified_integrated,
