@@ -297,6 +297,23 @@ def _zero_diff_bridge_release_parent(
     return next((rel for rel in rel_parents if any(verify_ancestor_release_base(base, rel)[0] for base in earlier)), None)
 
 
+def _is_clean_main_convergence_merge(
+    commit_sha: str, *, repo_dir: str | None, main_sha: str | None,
+) -> bool:
+    """Return True iff commit_sha is a clean 2-parent merge of an ancestor of main into release."""
+    if not (repo_dir and main_sha and _HEX40_RE.fullmatch(main_sha)):
+        return False
+    run = lambda *a: subprocess.run(["git", *a], cwd=repo_dir, capture_output=True, text=True, check=False, timeout=60)
+    parents = run("rev-list", "--parents", "-n", "1", commit_sha)
+    fields = parents.stdout.split() if parents.returncode == 0 else []
+    if len(fields) != 3 or fields[0].lower() != commit_sha.lower() or fields[1] == fields[2]:
+        return False
+    if run("merge-base", "--is-ancestor", fields[2], main_sha).returncode != 0:
+        return False
+    cc = run("show", "--cc", "--format=", commit_sha)
+    return cc.returncode == 0 and not cc.stdout.strip()
+
+
 def audit_integrated_commits(
     commits: Sequence[Any],
     fetch_pr_meta: Callable[[int], Any],
@@ -352,6 +369,11 @@ def audit_integrated_commits(
                 list_earlier_release_bases=list_earlier_release_bases,
                 verify_ancestor_release_base=verify_ancestor_release_base,
             ) is not None:
+                continue
+
+            if _is_clean_main_convergence_merge(
+                commit_sha, repo_dir=repo_dir, main_sha=main_sha,
+            ):
                 continue
 
             meta = fetch_pr_meta(number) if number is not None else None

@@ -197,8 +197,11 @@ class Phase2DAGTests(unittest.TestCase):
         self.assertEqual(ejected, [])
         self.promote(self.tx(target, hotfix))
         self.assertIn(("main", False), self.gh.unlocks)
-        self.assertIn((self.today, True), self.gh.unlocks)
-        self.assertEqual(self.git.run("ls-remote", "origin", f"refs/heads/{self.today}").split()[0], target)
+        self.assertIn((self.today, False), self.gh.unlocks)
+        self.assertNotIn((self.today, True), self.gh.unlocks)
+        today_head = self.git.run("ls-remote", "origin", f"refs/heads/{self.today}").split()[0]
+        parents = self.git.run("rev-list", "--parents", "-n", "1", today_head).split()[1:]
+        self.assertEqual(parents, [original_release, target])
 
     def test_partial_batch_preserves_release_commit_when_hotfix_has_identical_tree(self):
         self.git.run("checkout", self.today)
@@ -216,10 +219,9 @@ class Phase2DAGTests(unittest.TestCase):
         tx["partial_batch"] = True
         self.promote(tx)
 
-        self.assertEqual(
-            self.git.run("ls-remote", "origin", f"refs/heads/{self.today}").split()[0],
-            release_commit,
-        )
+        today_head = self.git.run("ls-remote", "origin", f"refs/heads/{self.today}").split()[0]
+        parents = self.git.run("rev-list", "--parents", "-n", "1", today_head).split()[1:]
+        self.assertEqual(parents, [release_commit, hotfix])
         self.assertFalse(any(any("--force-with-lease" in arg for arg in push) for push in self.gh.pushes))
         self.assertNotIn((self.today, True), self.gh.unlocks)
 
