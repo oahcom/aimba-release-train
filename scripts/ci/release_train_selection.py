@@ -1,6 +1,7 @@
 """Release train candidate PR selection, check evaluation, release notes, bisect, and integration replay."""
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import re
@@ -31,6 +32,7 @@ from release_train_selection_replay import (
     _resolve_unverified_isolation,
     _audit_with_isolation_slot_budget,
     _slice_and_verify_batch_prefix,
+    _top_up_replayed_slots,
     _verify_integrated_pr_evidence,
     _verify_partial_batch_boundary,
 )
@@ -436,17 +438,19 @@ def audit_and_replay_integration_branch(
         "main_sha": main_sha,
         "list_earlier_release_bases": base_resolver.list_earlier_release_bases,
     }
+    effective_max = resolve_max_commits(max_commits)
+    run_audit = lambda shas: invoke_audit_fn(
+        audit_integrated_commits_fn,
+        [{"sha": s, "subject": get_subject(s)} for s in shas],
+        get_pr_meta, verify_integrated_pr, audit_kwargs,
+    )
     commit_shas, partial_batch, cut_sha, verified_integrated, unverified_integrated = _audit_with_isolation_slot_budget(
         gh, tmpdir, main_sha, raw_commit_shas, already_replayed_shas,
-        effective_max=resolve_max_commits(max_commits), bridge_expanded=bridge_expanded,
+        effective_max=effective_max, bridge_expanded=bridge_expanded,
         isolate_unverified=isolate_unverified,
         get_subject=get_subject, get_pr_meta=get_pr_meta,
         resolve_pr_num=resolve_pr_num, is_bridge=is_bridge, batch_state=batch_state,
-        run_audit_fn=lambda shas: invoke_audit_fn(
-            audit_integrated_commits_fn,
-            [{"sha": s, "subject": get_subject(s)} for s in shas],
-            get_pr_meta, verify_integrated_pr, audit_kwargs,
-        ),
+        run_audit_fn=run_audit,
     )
     integrated_commits = [{"sha": sha, "subject": get_subject(sha)} for sha in commit_shas]
     emit_diagnostics_fn(gh, verified_integrated, today_branch)
@@ -459,12 +463,33 @@ def audit_and_replay_integration_branch(
     staging_integration_ref = (
         None if (skipped_bridge or bool(isolated_unverified)) else (cut_sha if partial_batch else integration_ref)
     )
+    init_kwargs: Dict[str, Any] = {
+        "integration_ref": staging_integration_ref,
+        "has_unverified": bool(unverified_integrated or isolated_unverified),
+    }
+    try:
+        if "convergence_ref" in inspect.signature(initialize_staging_branch_fn).parameters:
+            init_kwargs["convergence_ref"] = integration_ref
+    except (TypeError, ValueError):
+        pass
+    run_git = lambda args: subprocess.run(["git", *args], cwd=tmpdir, capture_output=True, text=True, timeout=120)
     integration_base_sha, replayed_integrated, replay_ejections = initialize_staging_branch_fn(
         staging_branch, main_sha, verified_integrated,
-        lambda args: subprocess.run(["git", *args], cwd=tmpdir, capture_output=True, text=True, timeout=120),
-        integration_ref=staging_integration_ref,
-        has_unverified=bool(unverified_integrated or isolated_unverified),
+        run_git,
+        **init_kwargs,
     )
+    if effective_max > 0 and replay_ejections and len(replayed_integrated) < effective_max:
+        new_head = _top_up_replayed_slots(
+            gh, tmpdir, raw_commit_shas, already_replayed_shas, len(commit_shas),
+            replayed_integrated, replay_ejections,
+            effective_max=effective_max, convergence_ref=integration_ref,
+            run_audit_fn=run_audit, run_git=run_git, batch_state=batch_state,
+        )
+        if new_head:
+            integration_base_sha = new_head
+    elif replay_ejections and batch_state is not None:
+        batch_state["partial_batch"] = True
+        batch_state["has_isolated_commits"] = True
     eject_replay_failures_fn(gh, replay_ejections, today_branch)
     ejected.extend(replay_ejections)
     integrated_prs = _build_replayed_candidate_prs(

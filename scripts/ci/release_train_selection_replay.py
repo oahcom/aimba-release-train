@@ -392,3 +392,56 @@ def _audit_with_isolation_slot_budget(
         batch_state["partial_batch"] = partial_batch
         batch_state["selected_commits"] = len(commit_shas)
     return commit_shas, partial_batch, cut_sha, verified, unverified
+
+
+def _top_up_replayed_slots(
+    gh: Any,
+    tmpdir: str,
+    raw_commit_shas: Sequence[str],
+    already_replayed_shas: set[str],
+    initial_cursor: int,
+    replayed: List[Dict[str, Any]],
+    replay_ejections: List[Dict[str, Any]],
+    *,
+    effective_max: int,
+    convergence_ref: str,
+    run_audit_fn: Callable[[Sequence[str]], Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]],
+    run_git: Callable[[Sequence[str]], Any],
+    batch_state: Optional[Dict[str, Any]],
+) -> Optional[str]:
+    """Keep scanning past replay/merge-tree failures so failed cherry-picks never consume max_commits slots."""
+    from release_train_integration import replay_verified_commits
+
+    pending = [sha for sha in raw_commit_shas if sha not in already_replayed_shas]
+    cursor = initial_cursor
+    added_any = False
+    while cursor < len(pending) and len(replayed) < effective_max:
+        need = effective_max - len(replayed)
+        next_end = min(len(pending), cursor + need)
+        chunk = pending[cursor:next_end]
+        if not chunk:
+            break
+        cursor = next_end
+        more_verified, _more_unverified = run_audit_fn(chunk)
+        if not more_verified:
+            continue
+        more_replayed, more_ejected = replay_verified_commits(
+            more_verified, run_git, convergence_ref=convergence_ref, max_replayed=need,
+        )
+        if more_replayed:
+            replayed.extend(more_replayed)
+            added_any = True
+        if more_ejected:
+            replay_ejections.extend(more_ejected)
+    if batch_state is not None:
+        batch_state["selected_commits"] = len(replayed)
+        if cursor < len(pending) or replay_ejections:
+            batch_state["partial_batch"] = True
+            if replay_ejections:
+                batch_state["has_isolated_commits"] = True
+    if not added_any:
+        return None
+    head = run_git(["rev-parse", "HEAD"])
+    if getattr(head, "returncode", 1) != 0:
+        raise RuntimeError("Could not resolve staging HEAD after replay top-up")
+    return str(head.stdout).strip()
