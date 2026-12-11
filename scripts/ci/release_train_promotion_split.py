@@ -10,6 +10,7 @@ Reuses existing release-train primitives:
 from __future__ import annotations
 
 import inspect
+import re
 import sys
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -247,6 +248,9 @@ def _invoke_owner_approval_callback(
     return callback(target_sha, accepted_prs, **kwargs)
 
 
+_CHERRY_PICK_FOOTER_RE = re.compile(r"\(cherry picked from commit ([0-9a-f]{40})\)", re.IGNORECASE)
+
+
 def verify_candidate_evidence(
     candidates: Sequence[PromotionCandidate],
     *,
@@ -273,6 +277,23 @@ def verify_candidate_evidence(
             repo_dir=repo_dir,
             fetch_commit=fetch_commit,
         )
+        if not ok and not cand.is_open_pr:
+            msg_proc = _run_git(repo_dir, ["show", "-s", "--format=%B", cand.sha])
+            m = _CHERRY_PICK_FOOTER_RE.search(msg_proc.stdout or "") if msg_proc.returncode == 0 else None
+            if m:
+                src_sha = m.group(1).lower()
+                if _run_git(repo_dir, ["rev-parse", "--verify", f"{src_sha}^{{commit}}"]).returncode == 0:
+                    ok, reason, _verified_via = verify_rebased_review_evidence(
+                        cand.comments,
+                        cand.head_sha,
+                        src_sha,
+                        review_verifier=review_verifier,
+                        session_verifier=session_verifier,
+                        pr_number=cand.pr_number,
+                        repo=repo,
+                        repo_dir=repo_dir,
+                        fetch_commit=fetch_commit,
+                    )
         if ok:
             verified.append(cand)
         else:
@@ -295,6 +316,7 @@ def isolate_and_build_promotion_head(
     batch_size: int = 4,
     exclude_refs: Sequence[str] = (),
     promoted_patch_ids: Optional[Set[str]] = None,
+    convergence_ref: Optional[str] = None,
 ) -> Tuple[str, List[PromotionCandidate], List[IsolatedFailure]]:
     """Build a verified promotion head via chunked bisect_batch + replay_verified_commits.
 
@@ -336,6 +358,7 @@ def isolate_and_build_promotion_head(
                 total_candidates=len(candidates),
                 verify_candidate_ci=verify_candidate_ci,
                 isolated_failure_cls=IsolatedFailure,
+                convergence_ref=convergence_ref,
             )
             ejected.extend(chunk_ejected)
             accepted.extend(chunk_accepted)
@@ -524,6 +547,7 @@ def promote_decoupled_batch(
         batch_size=batch_size,
         exclude_refs=exclude_refs,
         promoted_patch_ids=promoted_patch_ids,
+        convergence_ref=today_snapshot_sha,
     )
     all_ejected.extend(bisect_failures)
     if not accepted_candidates or target_sha == main_before:
@@ -579,6 +603,7 @@ def promote_decoupled_batch(
         guard_main_unchanged_fn=_guard_origin_main_unchanged,
         unpromoted_result_fn=_make_unpromoted_result,
         isolated_failure_cls=IsolatedFailure,
+        convergence_ref=today_snapshot_sha,
     )
     if early_result is not None:
         return early_result

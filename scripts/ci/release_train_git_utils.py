@@ -266,7 +266,12 @@ def replay_verified_commits(
             break
         ok, err = _replay_one_commit(item, run_git)
         if ok:
-            replayed.append(dict(item))
+            rec = dict(item)
+            cur_head = run_git(["rev-parse", "HEAD"])
+            cur_sha = str(getattr(cur_head, "stdout", "") or "").strip().lower()
+            if getattr(cur_head, "returncode", 1) == 0 and _HEX40_RE.fullmatch(cur_sha):
+                rec["replayed_sha"] = cur_sha
+            replayed.append(rec)
         elif err is not None:
             ejected.append(err)
     if check_convergence and convergence_ref and replayed:
@@ -290,7 +295,12 @@ def replay_verified_commits(
             for item in keep_items:
                 ok, err = _replay_one_commit(item, run_git)
                 if ok:
-                    surviving.append(item)
+                    rec = dict(item)
+                    cur_head = run_git(["rev-parse", "HEAD"])
+                    cur_sha = str(getattr(cur_head, "stdout", "") or "").strip().lower()
+                    if getattr(cur_head, "returncode", 1) == 0 and _HEX40_RE.fullmatch(cur_sha):
+                        rec["replayed_sha"] = cur_sha
+                    surviving.append(rec)
                 elif err is not None:
                     ejected.append(err)
             if surviving:

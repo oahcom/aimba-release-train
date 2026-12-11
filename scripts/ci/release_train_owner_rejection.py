@@ -17,7 +17,7 @@ if _CI_DIR not in sys.path:
 
 from release_train_integration import replay_verified_commits
 from release_train_integration_evidence import _patch_id
-from release_train_git_utils import _require_hex40, _run_git
+from release_train_git_utils import _require_hex40, _run_git, merge_tree_conflicts
 
 _PR_TOKEN_RE = re.compile(r"^(?:PR#?|#)?([1-9]\d*)$")
 _BATCH_BLOCK_TOKENS = frozenset({"batch_block", "[batch_block]"})
@@ -145,6 +145,7 @@ def isolate_and_replay_remaining_prs(
     resolve_candidate_commits: Callable[..., Tuple[List[str], Optional[str]]],
     exclude_refs: Sequence[str] = (),
     promoted_patch_ids: Optional[Set[str]] = None,
+    convergence_ref: Optional[str] = None,
 ) -> Tuple[str, List[Any]]:
     """Filter `rejected_prs` and replay surviving PR commits on a unique temporary local branch."""
     clean_base = _require_hex40(base_sha, "base_sha")
@@ -222,6 +223,26 @@ def isolate_and_replay_remaining_prs(
                 raise RuntimeError(f"Fail-Closed: cannot read HEAD after replaying PR #{cand.pr_number}: {head_proc.stderr.strip()}")
             current_sha = _require_hex40(head_proc.stdout, f"isolated replay head for PR #{cand.pr_number}")
             replayed_candidates.append(cand)
+        if convergence_ref and current_sha != clean_base:
+            run_git = lambda git_args: _run_git(repo_dir, git_args)
+            base_conflict, _ = merge_tree_conflicts(convergence_ref, clean_base, run_git)
+            if base_conflict is False:
+                has_conflict, conflict_files = merge_tree_conflicts(convergence_ref, current_sha, run_git)
+                if has_conflict:
+                    detail = f": {', '.join(conflict_files[:5])}" if conflict_files else ""
+                    chain = [
+                        {
+                            "pr_number": int(c.pr_number),
+                            "sha": str(c.sha),
+                            "reason": f"merge_back_conflict_with_release_branch{detail}",
+                        }
+                        for c in replayed_candidates
+                    ]
+                    raise ReplayConflictError(
+                        f"Fail-Closed: isolating rejected PR(s) {rejected_label} would cause release merge main conflict{detail}",
+                        rejected_prs=sorted(rejected_set),
+                        conflict_chain=chain,
+                    )
         return current_sha, replayed_candidates
     except BaseException as exc:
         active_exc = exc

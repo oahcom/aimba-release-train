@@ -15,7 +15,7 @@ _CI_DIR = str(Path(__file__).resolve().parent)
 if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
-from release_train_git_utils import _HEX40_RE, _require_hex40, _run_git
+from release_train_git_utils import _HEX40_RE, _require_hex40, _run_git, merge_tree_conflicts
 from release_train_integration import replay_verified_commits
 from release_train_integration_evidence import _patch_id
 from release_train_owner_rejection import (
@@ -225,6 +225,7 @@ def _probe_promotion_subset(
     verify_candidate_ci: Callable[[str, Sequence[Any]], Tuple[bool, List[str]]],
     conflict_shas: Set[str],
     conflict_prs: Set[int],
+    convergence_ref: Optional[str] = None,
 ) -> Tuple[bool, List[str], Optional[str]]:
     """Replay or fast-forward a candidate subset on staging_branch and run CI verification."""
     _checkout_reset_staging(repo_dir, staging_branch, chunk_base)
@@ -235,9 +236,26 @@ def _probe_promotion_subset(
     ]
     ff_tip = _can_fast_forward_prefix(repo_dir, chunk_base, subset_shas)
 
+    def run_git_for_replay(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        return _run_git(repo_dir, args)
+
     if ff_tip is not None:
         _checkout_reset_staging(repo_dir, staging_branch, ff_tip)
         replay_bad: List[Dict[str, Any]] = []
+        if convergence_ref:
+            base_conflict, _ = merge_tree_conflicts(convergence_ref, chunk_base, run_git_for_replay)
+            if base_conflict is False:
+                has_conflict, conflict_files = merge_tree_conflicts(convergence_ref, ff_tip, run_git_for_replay)
+                if has_conflict:
+                    detail = f": {', '.join(conflict_files[:5])}" if conflict_files else ""
+                    replay_bad = [
+                        {
+                            "number": c.pr_number,
+                            "commit": c.sha,
+                            "reason": f"merge_back_conflict_with_release_branch{detail}",
+                        }
+                        for c in subset
+                    ]
     else:
         payload = [
             {"commit": {"sha": csha}, "pr_number": c.pr_number}
@@ -245,10 +263,11 @@ def _probe_promotion_subset(
             for csha in candidate_commits[(c.pr_number, c.sha.lower())]
         ]
 
-        def run_git_for_replay(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
-            return _run_git(repo_dir, args)
-
-        _replayed, replay_bad = replay_verified_commits(payload, run_git_for_replay)
+        _replayed, replay_bad = replay_verified_commits(
+            payload,
+            run_git_for_replay,
+            convergence_ref=convergence_ref,
+        )
 
     if replay_bad:
         reasons: List[str] = []
@@ -287,6 +306,7 @@ def _run_chunk_bisect_and_verify(
     total_candidates: int,
     verify_candidate_ci: Callable[[str, Sequence[Any]], Tuple[bool, List[str]]],
     isolated_failure_cls: type,
+    convergence_ref: Optional[str] = None,
 ) -> Tuple[str, List[Any], List[Any]]:
     """Bisect one chunk of atomic units and return (next_base, accepted_items, ejected_failures)."""
     conflict_shas: Set[str] = set()
@@ -308,6 +328,7 @@ def _run_chunk_bisect_and_verify(
             verify_candidate_ci=verify_candidate_ci,
             conflict_shas=conflict_shas,
             conflict_prs=conflict_prs,
+            convergence_ref=convergence_ref,
         )
 
     ok_units, bad_units, probe_cache = run_bisect_probe(
@@ -353,6 +374,7 @@ def _run_chunk_bisect_and_verify(
         verify_candidate_ci=verify_candidate_ci,
         conflict_shas=conflict_shas,
         conflict_prs=conflict_prs,
+        convergence_ref=convergence_ref,
     )
     if not comb_ok or not comb_sha:
         _checkout_reset_staging(repo_dir, staging_branch, chunk_base)
@@ -453,6 +475,7 @@ def _replay_after_owner_reject(
     resolve_candidate_commits_fn: Callable[..., Tuple[List[str], Optional[str]]],
     exclude_refs: Sequence[str],
     promoted_patch_ids: Set[str],
+    convergence_ref: Optional[str] = None,
 ) -> Tuple[str, List[Any]]:
     """Rebuild staging head after removing owner-rejected PRs."""
     return isolate_and_replay_remaining_prs(
@@ -464,6 +487,7 @@ def _replay_after_owner_reject(
         resolve_candidate_commits=resolve_candidate_commits_fn,
         exclude_refs=exclude_refs,
         promoted_patch_ids=promoted_patch_ids,
+        convergence_ref=convergence_ref,
     )
 
 
@@ -492,6 +516,7 @@ def _run_owner_approval_isolation_loop(
     guard_main_unchanged_fn: Callable[..., None],
     unpromoted_result_fn: Callable[..., Any],
     isolated_failure_cls: type,
+    convergence_ref: Optional[str] = None,
 ) -> Tuple[Optional[Any], str, List[Any], List[int], Dict[int, Dict[str, str]], bool]:
     """Run Owner A-I approval rounds with PR-level REJECT isolation and CI/drift verification."""
     accepted_prs = [c.pr_number for c in accepted_candidates]
@@ -578,6 +603,7 @@ def _run_owner_approval_isolation_loop(
             resolve_candidate_commits_fn=resolve_candidate_commits_fn,
             exclude_refs=exclude_refs,
             promoted_patch_ids=promoted_patch_ids,
+            convergence_ref=convergence_ref,
         )
         accepted_prs = [c.pr_number for c in accepted_candidates]
         if not accepted_candidates or target_sha == main_before:

@@ -998,6 +998,118 @@ class LocalGitReplayTests(unittest.TestCase):
                 run_git=lambda _a: None, batch_state={}, isolate_unverified=False,
             )
 
+    def test_replay_records_replayed_sha_for_phase1c_zero_double_replay(self) -> None:
+        from scripts.ci.release_train_promotion_split import PromotionCandidate, isolate_and_build_promotion_head
+
+        with tempfile.TemporaryDirectory(prefix="release-zero-double-replay-") as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            self._ok(repo, "init", "-b", "main")
+            self._ok(repo, "config", "user.name", "Tester")
+            self._ok(repo, "config", "user.email", "tester@example.com")
+            (repo / "base.txt").write_text("base\n")
+            self._ok(repo, "add", ".")
+            self._ok(repo, "commit", "-m", "base")
+            base_sha = self._ok(repo, "rev-parse", "HEAD")
+
+            # Diverge main with an unrelated hotfix
+            (repo / "hotfix.txt").write_text("hotfix\n")
+            self._ok(repo, "add", ".")
+            self._ok(repo, "commit", "-m", "hotfix on main")
+            main_sha = self._ok(repo, "rev-parse", "HEAD")
+
+            # release/today branches from base_sha with two commits
+            self._ok(repo, "checkout", "-b", "release/2026-12-11", base_sha)
+            (repo / "a.txt").write_text("a\n")
+            self._ok(repo, "add", ".")
+            self._ok(repo, "commit", "-m", "PR #801")
+            c1 = self._ok(repo, "rev-parse", "HEAD")
+            (repo / "b.txt").write_text("b\n")
+            self._ok(repo, "add", ".")
+            self._ok(repo, "commit", "-m", "PR #802")
+            c2 = self._ok(repo, "rev-parse", "HEAD")
+            release_sha = c2
+
+            # Phase 0 replays c1, c2 onto main_sha
+            self._ok(repo, "checkout", "-b", "release-staging/2026-12-11", main_sha)
+            replayed, ejected = replay_verified_commits(
+                [{"commit": {"sha": c1}, "pr_number": 801}, {"commit": {"sha": c2}, "pr_number": 802}],
+                lambda args: self._git(repo, *args),
+                convergence_ref=release_sha,
+            )
+            self.assertEqual(ejected, [])
+            self.assertEqual(len(replayed), 2)
+            r1 = replayed[0]["replayed_sha"]
+            r2 = replayed[1]["replayed_sha"]
+            phase0_head = self._ok(repo, "rev-parse", "HEAD")
+            self.assertEqual(r2, phase0_head)
+            self.assertNotEqual(r1, c1)
+            self.assertNotEqual(r2, c2)
+
+            # Phase 1C receives replayed SHAs and fast-forwards directly to exact phase0_head (no second cherry-pick!)
+            cands = [
+                PromotionCandidate(sha=r1, pr_number=801, head_sha=c1, is_open_pr=False),
+                PromotionCandidate(sha=r2, pr_number=802, head_sha=c2, is_open_pr=False),
+            ]
+            seen_ci_shas = []
+            promo_sha, accepted, promo_ejected = isolate_and_build_promotion_head(
+                cands,
+                base_sha=main_sha,
+                staging_branch="release-staging/split-test",
+                repo_dir=str(repo),
+                verify_candidate_ci=lambda sha, _s: (seen_ci_shas.append(sha), (True, []))[1],
+                convergence_ref=release_sha,
+            )
+            self.assertEqual(promo_ejected, [])
+            self.assertEqual([c.pr_number for c in accepted], [801, 802])
+            self.assertEqual(promo_sha, phase0_head)
+            self.assertEqual(seen_ci_shas, [phase0_head])
+
+    def test_owner_reject_isolation_blocks_on_merge_tree_conflict_with_release(self) -> None:
+        from scripts.ci.release_train_owner_rejection import ReplayConflictError, isolate_and_replay_remaining_prs
+        from scripts.ci.release_train_promotion_split import PromotionCandidate, _resolve_candidate_commit_shas
+
+        with tempfile.TemporaryDirectory(prefix="release-owner-reject-mt-") as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            self._ok(repo, "init", "-b", "main")
+            self._ok(repo, "config", "user.name", "Tester")
+            self._ok(repo, "config", "user.email", "tester@example.com")
+            (repo / "shared.txt").write_text("v0\n")
+            self._ok(repo, "add", ".")
+            self._ok(repo, "commit", "-m", "base")
+            main_sha = self._ok(repo, "rev-parse", "HEAD")
+
+            # release has C1 (v0->v1) and C2 (v1->v2 on same line)
+            self._ok(repo, "checkout", "-b", "release/2026-12-11")
+            (repo / "shared.txt").write_text("v1\n")
+            self._ok(repo, "commit", "-am", "PR #901")
+            c1 = self._ok(repo, "rev-parse", "HEAD")
+            (repo / "shared.txt").write_text("v2\n")
+            self._ok(repo, "commit", "-am", "PR #902")
+            c2 = self._ok(repo, "rev-parse", "HEAD")
+            release_sha = c2
+
+            # If Owner rejects PR #902 and tries to replay PR #901 alone, main(v1) vs release(v2) conflicts on merge-back
+            cands = [
+                PromotionCandidate(sha=c1, pr_number=901, head_sha=c1, is_open_pr=False),
+                PromotionCandidate(sha=c2, pr_number=902, head_sha=c2, is_open_pr=False),
+            ]
+            with self.assertRaises(ReplayConflictError) as ctx:
+                isolate_and_replay_remaining_prs(
+                    cands,
+                    rejected_prs=[902],
+                    base_sha=main_sha,
+                    staging_branch="release-staging/owner-mt",
+                    repo_dir=str(repo),
+                    resolve_candidate_commits=_resolve_candidate_commit_shas,
+                    convergence_ref=release_sha,
+                )
+            self.assertIn("shared.txt", str(ctx.exception))
+            self.assertTrue(
+                any("merge_back_conflict_with_release_branch" in str(it.get("reason", "")) for it in ctx.exception.conflict_chain)
+            )
+
 
 
 if __name__ == "__main__":
