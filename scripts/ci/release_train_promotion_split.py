@@ -20,12 +20,6 @@ _CI_DIR = str(Path(__file__).resolve().parent)
 if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
-from release_train_forward_fix import (
-    chunk_atomic_units,
-    expand_rejected_prs_for_atomic_bundles,
-    group_atomic_candidate_units,
-    resolve_promotion_split_superseding,
-)
 from release_train_git_utils import _HEX40_RE, _require_hex40, _run_git, resolve_open_pr_replay_commits
 from release_train_integration import replay_verified_commits
 from release_train_integration_evidence import _patch_id, verify_rebased_review_evidence
@@ -35,18 +29,14 @@ from release_train_owner_rejection import (
     ReplayConflictError,
     extract_owner_rejection_metadata,
     isolate_and_replay_remaining_prs,
-    isolate_and_replay_with_cascade_recovery,
-    prescreen_manifest_base_pointers,
     validate_rejection_decision,
 )
 from release_train_phase2 import assert_not_future_release_branch, run_phase2_promotion
 from release_train_promotion_isolation import (
     CIQueueTimeoutError,
     SubsetProbeCache,
-    _apply_manifest_prescreen,
     _can_fast_forward_prefix,
     _checkout_reset_staging,
-    _find_patch_equivalent_staging_tip,
     _is_ci_queue_timeout,
     _is_empty_commit,
     _record_owner_rejections,
@@ -292,17 +282,7 @@ def verify_candidate_evidence(
                 stage="evidence",
                 reason=reason or "review evidence verification failed",
             ))
-    return resolve_promotion_split_superseding(
-        candidates,
-        verified,
-        failures,
-        repo=repo,
-        repo_dir=repo_dir,
-        review_verifier=review_verifier,
-        session_verifier=session_verifier,
-        fetch_commit=fetch_commit,
-        verify_rebased_fn=verify_rebased_review_evidence,
-    )
+    return verified, failures
 
 
 def isolate_and_build_promotion_head(
@@ -315,7 +295,6 @@ def isolate_and_build_promotion_head(
     batch_size: int = 4,
     exclude_refs: Sequence[str] = (),
     promoted_patch_ids: Optional[Set[str]] = None,
-    reusable_staging_shas: Sequence[str] = (),
 ) -> Tuple[str, List[PromotionCandidate], List[IsolatedFailure]]:
     """Build a verified promotion head via chunked bisect_batch + replay_verified_commits.
 
@@ -345,9 +324,8 @@ def isolate_and_build_promotion_head(
 
     try:
         _checkout_reset_staging(repo_dir, staging_branch, clean_base)
-        for chunk_units in chunk_atomic_units(
-            atomic_units, batch_size, item_order=lambda c: orig_order.get((c.pr_number, c.sha.lower()), len(candidates))
-        ):
+        for start in range(0, len(atomic_units), batch_size):
+            chunk_units = atomic_units[start : start + batch_size]
             current_base, chunk_accepted, chunk_ejected = _run_chunk_bisect_and_verify(
                 chunk_units=chunk_units,
                 chunk_base=current_base,
@@ -356,10 +334,8 @@ def isolate_and_build_promotion_head(
                 candidate_commits=candidate_commits,
                 orig_order=orig_order,
                 total_candidates=len(candidates),
-                reusable_staging_shas=reusable_staging_shas,
                 verify_candidate_ci=verify_candidate_ci,
                 isolated_failure_cls=IsolatedFailure,
-                patch_id_fn=_patch_id,
             )
             ejected.extend(chunk_ejected)
             accepted.extend(chunk_accepted)
@@ -475,8 +451,6 @@ def promote_decoupled_batch(
     partial_batch: bool = False,
     sync_staging_ref: Optional[Callable[[str], Any]] = None,
     max_owner_reject_rounds: int = DEFAULT_MAX_OWNER_REJECT_ROUNDS,
-    reusable_staging_shas: Sequence[str] = (),
-    isolate_owner_replay_conflicts: bool = False,
 ) -> PromotionSplitResult:
     """Orchestrate decoupled promotion with HOL isolation, patch-id idempotency, and Phase 2 sync.
 
@@ -541,27 +515,6 @@ def promote_decoupled_batch(
             diagnostics=diagnostics,
         )
 
-    verified = _apply_manifest_prescreen(
-        verified,
-        main_before=main_before,
-        staging_branch=staging_branch,
-        repo_dir=repo_dir,
-        resolve_candidate_commits_fn=_resolve_candidate_commit_shas,
-        exclude_refs=exclude_refs,
-        promoted_patch_ids=promoted_patch_ids,
-        all_ejected=all_ejected,
-        diagnostics=diagnostics,
-        isolated_failure_cls=IsolatedFailure,
-    )
-    if not verified:
-        return _make_unpromoted_result(
-            main_before=main_before,
-            today_branch=today_branch,
-            skipped_idempotent=skipped_idempotent,
-            all_ejected=all_ejected,
-            diagnostics=diagnostics,
-        )
-
     target_sha, accepted_candidates, bisect_failures = isolate_and_build_promotion_head(
         verified,
         base_sha=main_before,
@@ -571,7 +524,6 @@ def promote_decoupled_batch(
         batch_size=batch_size,
         exclude_refs=exclude_refs,
         promoted_patch_ids=promoted_patch_ids,
-        reusable_staging_shas=reusable_staging_shas,
     )
     all_ejected.extend(bisect_failures)
     if not accepted_candidates or target_sha == main_before:
@@ -622,7 +574,6 @@ def promote_decoupled_batch(
         partial_batch=partial_batch,
         isolated_integrated=isolated_integrated,
         max_owner_reject_rounds=max_owner_reject_rounds,
-        isolate_owner_replay_conflicts=isolate_owner_replay_conflicts,
         resolve_candidate_commits_fn=_resolve_candidate_commit_shas,
         invoke_owner_approval_fn=_invoke_owner_approval_callback,
         guard_main_unchanged_fn=_guard_origin_main_unchanged,

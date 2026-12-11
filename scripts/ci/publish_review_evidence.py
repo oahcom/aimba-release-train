@@ -34,7 +34,6 @@ from release_train_evidence import (
     validate_session_ids,
     verify_review_evidence,
 )
-from release_train_forward_fix import parse_supersedes_commits
 
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _EVIDENCE_MARKER_PREFIX = "<!-- AIMBA_REVIEW_EVIDENCE:"
@@ -179,11 +178,7 @@ def collect_canonical_review_evidence(
     ok_ids, id_reason, worker_is_uuid = validate_session_ids(worker, rev1, rev2)
     if not ok_ids:
         return None, id_reason
-    sup_list: Optional[Tuple[str, ...]] = None
-    if supersedes_commits:
-        sup_list, sup_err = parse_supersedes_commits(list(supersedes_commits), self_sha=clean_sha)
-        if sup_err is not None:
-            return None, sup_err
+    sup_list = tuple(str(s).strip().lower() for s in (supersedes_commits or ()) if str(s).strip())
     if not db_path.is_file():
         return None, f"session provenance DB missing at {db_path}"
     try:
