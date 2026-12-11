@@ -236,6 +236,38 @@ def collect_canonical_review_evidence(
     return payload, "ok"
 
 
+def _validate_gemini_slot_inputs(
+    *,
+    role: str,
+    sid: str,
+    prompt_text: Optional[str],
+    reply_text: Optional[str],
+    clean_sha: str,
+    pr_number: int,
+    repo: str,
+) -> Tuple[Optional[Dict[str, str]], str]:
+    """Validate and hash a single Gemini reviewer slot's prompt and reply (Fail-Closed)."""
+    if not isinstance(prompt_text, str) or not prompt_text.strip():
+        return None, f"{role}_prompt must be a non-empty string"
+    if not isinstance(reply_text, str) or not reply_text.strip():
+        return None, f"{role}_reply must be a non-empty string"
+    if clean_sha not in prompt_text.lower():
+        return None, f"{role} {sid} prompt is not bound to head {clean_sha[:12]}"
+    ok_bind, bind_err = validate_reviewer_prompt_bindings(
+        prompt_text, role=role, sid=sid, pr_number=pr_number, repo=repo,
+    )
+    if not ok_bind:
+        return None, bind_err
+    ok_v, v_reason = parse_strict_final_verdict(reply_text)
+    if not ok_v:
+        return None, f"{role} strict verdict check failed: {v_reason}"
+    return {
+        "prompt_sha256": sha256_text(prompt_text),
+        "reply_sha256": sha256_text(reply_text),
+        "reply": reply_text,
+    }, "ok"
+
+
 def collect_gemini_review_evidence(
     *,
     head_sha: str,
@@ -268,31 +300,19 @@ def collect_gemini_review_evidence(
     ok_ids, id_reason, _ = validate_session_ids(worker, rev1, rev2, review_provider=norm_provider)
     if not ok_ids:
         return None, id_reason
-    for label, text in (
-        ("reviewer_1_prompt", reviewer_1_prompt),
-        ("reviewer_2_prompt", reviewer_2_prompt),
-        ("reviewer_1_reply", reviewer_1_reply),
-        ("reviewer_2_reply", reviewer_2_reply),
-    ):
-        if not isinstance(text, str) or not text.strip():
-            return None, f"{label} must be a non-empty string"
+    receipts: Dict[str, Dict[str, str]] = {}
     for role, sid, prompt_text, reply_text in (
         ("reviewer_1", rev1, reviewer_1_prompt, reviewer_1_reply),
         ("reviewer_2", rev2, reviewer_2_prompt, reviewer_2_reply),
     ):
-        if clean_sha not in prompt_text.lower():
-            return None, f"{role} {sid} prompt is not bound to head {clean_sha[:12]}"
-        ok_bind, bind_err = validate_reviewer_prompt_bindings(
-            prompt_text, role=role, sid=sid, pr_number=pr_number, repo=clean_repo,
+        rec, rec_err = _validate_gemini_slot_inputs(
+            role=role, sid=sid, prompt_text=prompt_text, reply_text=reply_text,
+            clean_sha=clean_sha, pr_number=pr_number, repo=clean_repo,
         )
-        if not ok_bind:
-            return None, bind_err
-        ok_v, v_reason = parse_strict_final_verdict(reply_text)
-        if not ok_v:
-            return None, f"{role} strict verdict check failed: {v_reason}"
-    r1_sha = sha256_text(reviewer_1_reply)
-    r2_sha = sha256_text(reviewer_2_reply)
-    if r1_sha == r2_sha:
+        if rec is None:
+            return None, rec_err
+        receipts[role] = rec
+    if receipts["reviewer_1"]["reply_sha256"] == receipts["reviewer_2"]["reply_sha256"]:
         return None, "reviewer_1 and reviewer_2 share identical reply_sha256 (duplicated review output)"
     payload: Dict[str, Any] = {
         "head_sha": clean_sha,
@@ -301,12 +321,12 @@ def collect_gemini_review_evidence(
         "reviewer_1": rev1,
         "reviewer_2": rev2,
         "verdict": "APPROVE_2X",
-        "reviewer_1_prompt_sha256": sha256_text(reviewer_1_prompt),
-        "reviewer_2_prompt_sha256": sha256_text(reviewer_2_prompt),
-        "reviewer_1_reply_sha256": r1_sha,
-        "reviewer_2_reply_sha256": r2_sha,
-        "reviewer_1_reply": reviewer_1_reply,
-        "reviewer_2_reply": reviewer_2_reply,
+        "reviewer_1_prompt_sha256": receipts["reviewer_1"]["prompt_sha256"],
+        "reviewer_2_prompt_sha256": receipts["reviewer_2"]["prompt_sha256"],
+        "reviewer_1_reply_sha256": receipts["reviewer_1"]["reply_sha256"],
+        "reviewer_2_reply_sha256": receipts["reviewer_2"]["reply_sha256"],
+        "reviewer_1_reply": receipts["reviewer_1"]["reply"],
+        "reviewer_2_reply": receipts["reviewer_2"]["reply"],
     }
     sup_list = [str(s).strip().lower() for s in (supersedes_commits or ()) if str(s).strip()]
     if sup_list:
@@ -360,22 +380,13 @@ def _collect_mixed_review_evidence(
                 return None, f"worker_session {worker} has no succeeded execution record in so-mcp"
             for role, sid, prov in (("reviewer_1", rev1, reviewer_1_provider), ("reviewer_2", rev2, reviewer_2_provider)):
                 if is_gemini_review_provider(prov):
-                    p_txt, r_txt = prompts_in[role], replies_in[role]
-                    if not p_txt.strip() or not r_txt.strip():
-                        return None, f"{role} prompt and reply must be non-empty for gemini provider"
-                    if clean_sha not in p_txt.lower():
-                        return None, f"{role} {sid} prompt is not bound to head {clean_sha[:12]}"
-                    ok_b, b_err = validate_reviewer_prompt_bindings(p_txt, role=role, sid=sid, pr_number=pr_number, repo=repo)
-                    if not ok_b:
-                        return None, b_err
-                    ok_v, v_err = parse_strict_final_verdict(r_txt)
-                    if not ok_v:
-                        return None, f"{role} strict verdict check failed: {v_err}"
-                    receipts[role] = {
-                        "prompt_sha256": sha256_text(p_txt),
-                        "reply_sha256": sha256_text(r_txt),
-                        "reply": r_txt,
-                    }
+                    rec, reason = _validate_gemini_slot_inputs(
+                        role=role, sid=sid, prompt_text=prompts_in[role], reply_text=replies_in[role],
+                        clean_sha=clean_sha, pr_number=pr_number, repo=repo,
+                    )
+                    if rec is None:
+                        return None, reason
+                    receipts[role] = rec
                 else:
                     rec, reason = extract_reviewer_receipt_from_sqlite(
                         con, db_path, role=role, sid=sid, head_sha=clean_sha,

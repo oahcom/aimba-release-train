@@ -58,7 +58,7 @@ def record_gemini_pr_review_receipt(
         validate_reviewer_prompt_bindings,
     )
 
-    rid = str(review_id or "").strip()
+    rid = str(review_id or "").strip().lower()
     if not rid or "`" in rid or not (UUID_SESSION_RE.fullmatch(rid) or GEMINI_REVIEWER_RE.fullmatch(rid)):
         raise ValueError(f"invalid gemini review_id {review_id!r}")
     clean_repo = _validate_repo_slug(repo)
@@ -88,6 +88,10 @@ def record_gemini_pr_review_receipt(
     ok_v, v_err = strict_verdict_fn(reply)
     if not ok_v:
         raise ValueError(f"{slot} {rid} strict verdict check failed: {v_err}")
+
+    session_db = Path(session_db)
+    if not session_db.is_file():
+        raise ValueError(f"session provenance DB missing at {session_db}")
 
     prompt_sha = sha256_text(prompt)
     reply_sha = sha256_text(reply)
@@ -139,31 +143,34 @@ def verify_gemini_pr_review_receipt(
         validate_reviewer_prompt_bindings,
     )
 
+    norm_sid = str(sid or "").strip().lower()
+    if not norm_sid:
+        return None, f"{role} {sid!r} missing review_id for gemini receipt binding"
     clean_head = str(head_sha or "").strip().lower()
     if not HEX40_RE.fullmatch(clean_head):
-        return None, f"{role} {sid} requires full 40-char hex head_sha, got {head_sha!r}"
+        return None, f"{role} {norm_sid} requires full 40-char hex head_sha, got {head_sha!r}"
     clean_repo = _validate_repo_slug(repo)
     if not clean_repo:
-        return None, f"{role} {sid} missing or invalid target repo for gemini receipt binding"
+        return None, f"{role} {norm_sid} missing or invalid target repo for gemini receipt binding"
     if isinstance(pr_number, bool) or not isinstance(pr_number, int) or pr_number <= 0:
-        return None, f"{role} {sid} missing or invalid target pr_number for gemini receipt binding"
+        return None, f"{role} {norm_sid} missing or invalid target pr_number for gemini receipt binding"
     exp_p = str(expected_prompt_sha256 or "").strip().lower()
     exp_r = str(expected_reply_sha256 or "").strip().lower()
     if not SHA256_HEX_RE.fullmatch(exp_p) or not SHA256_HEX_RE.fullmatch(exp_r):
-        return None, f"{role} {sid} invalid 64-char hex prompt/reply digest"
+        return None, f"{role} {norm_sid} invalid 64-char hex prompt/reply digest"
     if not isinstance(inline_reply, str) or not inline_reply.strip():
-        return None, f"{role} {sid} missing non-empty reply text for gemini review evidence"
+        return None, f"{role} {norm_sid} missing non-empty reply text for gemini review evidence"
     if sha256_text(inline_reply) != exp_r:
-        return None, f"{role} {sid} reply_sha256 mismatch against inline reply text"
+        return None, f"{role} {norm_sid} reply_sha256 mismatch against inline reply text"
     ok_v, v_err = strict_verdict_fn(inline_reply)
     if not ok_v:
-        return None, f"{role} {sid} strict verdict check failed: {v_err}"
+        return None, f"{role} {norm_sid} strict verdict check failed: {v_err}"
     if not db_path or not db_path.is_file():
         return None, f"session provenance DB missing at {db_path}"
     r_db = receipts_db_path_for(db_path)
     ok_tb, tb_reason = _check_receipts_trust_boundary(db_path, r_db)
     if not ok_tb:
-        return None, f"{role} {sid} {tb_reason}"
+        return None, f"{role} {norm_sid} {tb_reason}"
 
     try:
         con = sqlite3.connect(f"file:{r_db}?mode=ro", uri=True, timeout=5.0)
@@ -176,72 +183,72 @@ def verify_gemini_pr_review_receipt(
                 ).fetchall()
             }
             if not tables:
-                return None, f"{role} {sid} gemini receipts table missing in {r_db}"
+                return None, f"{role} {norm_sid} gemini receipts table missing in {r_db}"
             if PR_REVIEW_RECEIPTS_TABLE in tables:
                 row = con.execute(
                     "SELECT repo, pr_number, head_sha, reviewer_slot, prompt, prompt_sha256, reply, reply_sha256 "
                     "FROM gemini_pr_review_receipts WHERE review_id = ?",
-                    (sid,),
+                    (norm_sid,),
                 ).fetchone()
                 if row is not None:
                     r_repo, r_pr, r_head, r_slot, r_prompt, r_psha, r_reply, r_rsha = row
                     if str(r_repo or "").strip().lower() != clean_repo.lower():
-                        return None, f"{role} {sid} gemini receipt repo {r_repo!r} does not match {clean_repo!r}"
+                        return None, f"{role} {norm_sid} gemini receipt repo {r_repo!r} does not match {clean_repo!r}"
                     if r_pr != pr_number:
-                        return None, f"{role} {sid} gemini receipt pr_number {r_pr!r} does not match {pr_number}"
+                        return None, f"{role} {norm_sid} gemini receipt pr_number {r_pr!r} does not match {pr_number}"
                     if str(r_head or "").strip().lower() != clean_head:
-                        return None, f"{role} {sid} gemini receipt head_sha {str(r_head)[:12]} does not match {clean_head[:12]}"
+                        return None, f"{role} {norm_sid} gemini receipt head_sha {str(r_head)[:12]} does not match {clean_head[:12]}"
                     if str(r_slot or "").strip() != role:
-                        return None, f"{role} {sid} gemini receipt slot {r_slot!r} does not match {role!r}"
+                        return None, f"{role} {norm_sid} gemini receipt slot {r_slot!r} does not match {role!r}"
                     prompt_str = str(r_prompt or "")
                     reply_str = str(r_reply or "")
                     if clean_head not in prompt_str.lower():
-                        return None, f"{role} {sid} gemini receipt prompt not bound to head {clean_head[:12]}"
+                        return None, f"{role} {norm_sid} gemini receipt prompt not bound to head {clean_head[:12]}"
                     ok_p, p_err = validate_reviewer_prompt_bindings(
-                        prompt_str, role=role, sid=sid, pr_number=pr_number, repo=clean_repo,
+                        prompt_str, role=role, sid=norm_sid, pr_number=pr_number, repo=clean_repo,
                     )
                     if not ok_p:
                         return None, p_err
                     if sha256_text(prompt_str) != str(r_psha or "").strip().lower() or str(r_psha or "").strip().lower() != exp_p:
-                        return None, f"{role} {sid} gemini receipt prompt_sha256 mismatch"
+                        return None, f"{role} {norm_sid} gemini receipt prompt_sha256 mismatch"
                     if sha256_text(reply_str) != str(r_rsha or "").strip().lower() or str(r_rsha or "").strip().lower() != exp_r:
-                        return None, f"{role} {sid} gemini receipt reply_sha256 mismatch"
+                        return None, f"{role} {norm_sid} gemini receipt reply_sha256 mismatch"
                     ok_rv, rv_err = strict_verdict_fn(reply_str)
                     if not ok_rv:
-                        return None, f"{role} {sid} gemini receipt strict verdict failed: {rv_err}"
-                    return {"session_id": sid, "prompt_sha256": exp_p, "reply_sha256": exp_r, "reply": reply_str}, "ok"
-            if UUID_SESSION_RE.fullmatch(sid) and "gemini_owner_receipts" in tables:
+                        return None, f"{role} {norm_sid} gemini receipt strict verdict failed: {rv_err}"
+                    return {"session_id": norm_sid, "prompt_sha256": exp_p, "reply_sha256": exp_r, "reply": reply_str}, "ok"
+            if UUID_SESSION_RE.fullmatch(norm_sid) and "gemini_owner_receipts" in tables:
                 orow = con.execute(
                     "SELECT prompt_text, prompt_sha256, reply_sha256, archive_path, archive_sha256 "
                     "FROM gemini_owner_receipts WHERE session_id = ?",
-                    (sid,),
+                    (norm_sid,),
                 ).fetchone()
                 if orow is not None:
                     p_txt, p_sha, db_r_sha, arch_path, arch_sha = orow
                     prompt_str = str(p_txt or "")
                     if clean_head not in prompt_str.lower():
-                        return None, f"{role} {sid} gemini receipt prompt not bound to head {clean_head[:12]}"
+                        return None, f"{role} {norm_sid} gemini receipt prompt not bound to head {clean_head[:12]}"
                     ok_p, p_err = validate_reviewer_prompt_bindings(
-                        prompt_str, role=role, sid=sid, pr_number=pr_number, repo=clean_repo,
+                        prompt_str, role=role, sid=norm_sid, pr_number=pr_number, repo=clean_repo,
                     )
                     if not ok_p:
                         return None, p_err
                     if sha256_text(prompt_str) != str(p_sha or "").strip().lower() or str(p_sha or "").strip().lower() != exp_p:
-                        return None, f"{role} {sid} gemini receipt prompt_sha256 mismatch"
+                        return None, f"{role} {norm_sid} gemini receipt prompt_sha256 mismatch"
                     if str(db_r_sha or "").strip().lower() != str(arch_sha or "").strip().lower() or str(db_r_sha or "").strip().lower() != exp_r:
-                        return None, f"{role} {sid} gemini receipt reply_sha256 mismatch"
+                        return None, f"{role} {norm_sid} gemini receipt reply_sha256 mismatch"
                     arch_text, arch_err = _read_verified_archive(r_db, str(arch_path or ""), exp_r, db_path.stat().st_uid)
                     if arch_text is None:
-                        return None, f"{role} {sid} {arch_err}"
+                        return None, f"{role} {norm_sid} {arch_err}"
                     ok_av, av_err = strict_verdict_fn(arch_text)
                     if not ok_av:
-                        return None, f"{role} {sid} gemini archive strict verdict failed: {av_err}"
-                    return {"session_id": sid, "prompt_sha256": exp_p, "reply_sha256": exp_r, "reply": arch_text}, "ok"
+                        return None, f"{role} {norm_sid} gemini archive strict verdict failed: {av_err}"
+                    return {"session_id": norm_sid, "prompt_sha256": exp_p, "reply_sha256": exp_r, "reply": arch_text}, "ok"
         finally:
             con.close()
     except sqlite3.Error as exc:
-        return None, f"{role} {sid} gemini receipts DB read error: {exc}"
-    return None, f"{role} {sid} not found in trusted gemini receipts DB"
+        return None, f"{role} {norm_sid} gemini receipts DB read error: {exc}"
+    return None, f"{role} {norm_sid} not found in trusted gemini receipts DB"
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:

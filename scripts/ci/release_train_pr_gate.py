@@ -257,7 +257,17 @@ def _extract_evidence(comments: list[str], head_sha: str,
     if obj["verdict"].upper() != "APPROVE_2X":
         raise GateError("EVIDENCE_VERDICT_INVALID")
     worker, reviewer1, reviewer2 = _validate_evidence_sessions_and_digests(obj)
-    payload: dict[str, str | int] = {
+    _, prov1, prov2, _ = evidence.resolve_reviewer_providers(
+        obj.get("review_provider"),
+        obj.get("reviewer_1_provider"),
+        obj.get("reviewer_2_provider"),
+    )
+    if evidence.is_gemini_review_provider(prov1) or evidence.is_gemini_review_provider(prov2):
+        raise GateError(
+            "GEMINI_REMOTE_VERIFIER_UNSUPPORTED: remote provenance-verifier (vm43-ops "
+            "/v1/provenance/verify) does not yet support Gemini or mixed review receipts"
+        )
+    return {
         "head_ref_oid": head_sha,
         "worker_session": worker,
         "reviewer_1": reviewer1,
@@ -268,17 +278,6 @@ def _extract_evidence(comments: list[str], head_sha: str,
         "reviewer_2_reply_sha256": obj["reviewer_2_reply_sha256"],
         "pr_number": number,
     }
-    norm_provider, prov1, prov2, _ = evidence.resolve_reviewer_providers(
-        obj.get("review_provider"),
-        obj.get("reviewer_1_provider"),
-        obj.get("reviewer_2_provider"),
-    )
-    if evidence.is_gemini_review_provider(prov1) or evidence.is_gemini_review_provider(prov2):
-        if evidence.is_gemini_review_provider(norm_provider):
-            payload["review_provider"] = str(norm_provider)
-        payload["reviewer_1_provider"] = str(prov1)
-        payload["reviewer_2_provider"] = str(prov2)
-    return payload
 
 
 def _oidc_token(audience: str, request_url: str, request_token: str,

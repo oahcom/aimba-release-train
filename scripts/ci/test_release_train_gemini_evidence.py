@@ -6,6 +6,7 @@ import os
 import sqlite3
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -556,17 +557,26 @@ class TestGeminiDualReviewEvidence(unittest.TestCase):
         self.assertFalse(ok_somcp)
         self.assertIn("not a valid UUID", reason_somcp)
 
-    def test_pr_gate_extract_evidence_supports_gemini_and_mixed_providers(self) -> None:
-        valid_comment = _make_marker(review_provider="gemini-subagent")
-        extracted = pr_gate._extract_evidence([valid_comment], HEAD_SHA, PR_NUM)
+    def test_pr_gate_fail_closed_on_gemini_and_mixed_providers_while_keeping_chatgpt(self) -> None:
+        # Pure ChatGPT 9-field payload remains 100% compatible with remote /v1/provenance/verify
+        chatgpt_comment = _make_marker(
+            review_provider="chatgpt",
+            worker_session=WORKER_UUID,
+            reviewer_1=REV1_UUID,
+            reviewer_2=REV2_UUID,
+        )
+        extracted = pr_gate._extract_evidence([chatgpt_comment], HEAD_SHA, PR_NUM)
+        self.assertEqual(set(extracted.keys()), {
+            "head_ref_oid", "worker_session", "reviewer_1", "reviewer_2",
+            "reviewer_1_prompt_sha256", "reviewer_2_prompt_sha256",
+            "reviewer_1_reply_sha256", "reviewer_2_reply_sha256", "pr_number",
+        })
         self.assertEqual(extracted["head_ref_oid"], HEAD_SHA)
-        self.assertEqual(extracted["review_provider"], "gemini-subagent")
-        self.assertEqual(extracted["reviewer_1_provider"], "gemini-subagent")
-        self.assertEqual(extracted["reviewer_2_provider"], "gemini-subagent")
-        self.assertEqual(extracted["reviewer_1"], REV1_ID)
-        self.assertEqual(extracted["reviewer_2"], REV2_ID)
+        self.assertEqual(extracted["reviewer_1"], REV1_UUID)
+        self.assertEqual(extracted["reviewer_2"], REV2_UUID)
 
-        # Mixed ChatGPT + Gemini provider contract
+        # Valid Gemini dual-review and mixed slots MUST fail closed for remote /v1/provenance/verify
+        valid_gemini = _make_marker(review_provider="gemini-subagent")
         mixed_comment = _make_marker(
             review_provider="chatgpt",
             reviewer_1_provider="chatgpt",
@@ -574,10 +584,12 @@ class TestGeminiDualReviewEvidence(unittest.TestCase):
             reviewer_1=REV1_UUID,
             reviewer_2=REV2_ID,
         )
-        mixed_extracted = pr_gate._extract_evidence([mixed_comment], HEAD_SHA, PR_NUM)
-        self.assertNotIn("review_provider", mixed_extracted)
-        self.assertEqual(mixed_extracted["reviewer_1_provider"], "chatgpt")
-        self.assertEqual(mixed_extracted["reviewer_2_provider"], "gemini-subagent")
+        for label, comment in (("pure_gemini", valid_gemini), ("mixed_gemini", mixed_comment)):
+            with self.subTest(label=label):
+                with self.assertRaises(pr_gate.GateError) as ctx:
+                    pr_gate._extract_evidence([comment], HEAD_SHA, PR_NUM)
+                self.assertIn("GEMINI_REMOTE_VERIFIER_UNSUPPORTED", str(ctx.exception))
+                self.assertIn("vm43-ops", str(ctx.exception))
 
         fail_cases = [
             ("mismatched reply_sha256", _make_marker(reviewer_1_reply_sha256="c" * 64), "EVIDENCE_DIGEST_INVALID"),
@@ -597,6 +609,125 @@ class TestGeminiDualReviewEvidence(unittest.TestCase):
                 with self.assertRaises(pr_gate.GateError) as ctx:
                     pr_gate._extract_evidence([comment], HEAD_SHA, PR_NUM)
                 self.assertEqual(str(ctx.exception), expected_code)
+
+    def test_review_id_case_normalization_write_upper_read_lower(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "work-items.sqlite3"
+            _init_so_mcp_db(db)
+            upper_1, upper_2 = "GEMINI-SUBAGENT-CASE-1", "GEMINI-SUBAGENT-CASE-2"
+            res1 = gpr.record_gemini_pr_review_receipt(
+                session_db=db, review_id=upper_1, repo=REPO, pr_number=PR_NUM,
+                head_sha=HEAD_SHA, reviewer_slot="reviewer_1", prompt=PROMPT_1, reply=REPLY_1,
+            )
+            res2 = gpr.record_gemini_pr_review_receipt(
+                session_db=db, review_id=upper_2, repo=REPO, pr_number=PR_NUM,
+                head_sha=HEAD_SHA, reviewer_slot="reviewer_2", prompt=PROMPT_2, reply=REPLY_2,
+            )
+            self.assertEqual(res1["review_id"], upper_1.lower())
+            self.assertEqual(res2["review_id"], upper_2.lower())
+
+            # Duplicate insert differing only by case MUST raise IntegrityError
+            with self.assertRaises(sqlite3.IntegrityError):
+                gpr.record_gemini_pr_review_receipt(
+                    session_db=db, review_id=upper_1.lower(), repo=REPO, pr_number=PR_NUM,
+                    head_sha=HEAD_SHA, reviewer_slot="reviewer_1", prompt=PROMPT_1, reply=REPLY_1,
+                )
+
+            # Lowercase query verifies cleanly against uppercase-recorded receipts
+            verifier = rte.make_sqlite_session_verifier(db, repo=REPO)
+            marker_lower = _make_marker(reviewer_1=upper_1.lower(), reviewer_2=upper_2.lower())
+            ok_l, reason_l = rte.verify_review_evidence(
+                [marker_lower], HEAD_SHA, session_verifier=verifier, pr_number=PR_NUM, repo=REPO,
+            )
+            self.assertTrue(ok_l, reason_l)
+
+            # Uppercase query also verifies cleanly
+            marker_upper = _make_marker(reviewer_1=upper_1, reviewer_2=upper_2)
+            ok_u, reason_u = rte.verify_review_evidence(
+                [marker_upper], HEAD_SHA, session_verifier=verifier, pr_number=PR_NUM, repo=REPO,
+            )
+            self.assertTrue(ok_u, reason_u)
+
+    def test_record_receipt_rejects_missing_session_db_without_orphan_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            missing_db = root / "does-not-exist.sqlite3"
+            with self.assertRaises(ValueError) as ctx:
+                gpr.record_gemini_pr_review_receipt(
+                    session_db=missing_db, review_id=REV1_ID, repo=REPO, pr_number=PR_NUM,
+                    head_sha=HEAD_SHA, reviewer_slot="reviewer_1", prompt=PROMPT_1, reply=REPLY_1,
+                )
+            self.assertIn("missing", str(ctx.exception))
+            self.assertFalse((root / "aimba-gemini-receipts").exists())
+
+    def test_concurrent_receipt_writes_readonly_verify_and_duplicate_integrity_error(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "work-items.sqlite3"
+            _seed_gemini_receipts(db)
+            barrier = threading.Barrier(12)
+            write_errors: list[Exception] = []
+            read_results: list[tuple[bool, str]] = []
+            dup_outcomes: list[str] = []
+            lock = threading.Lock()
+
+            def _writer(idx: int) -> None:
+                barrier.wait()
+                try:
+                    gpr.record_gemini_pr_review_receipt(
+                        session_db=db,
+                        review_id=f"gemini-concurrent-w-{idx}",
+                        repo=REPO,
+                        pr_number=PR_NUM,
+                        head_sha=HEAD_SHA,
+                        reviewer_slot="reviewer_1",
+                        prompt=PROMPT_1,
+                        reply=f"Concurrent reply {idx}.\nFINAL VERDICT: APPROVE\n",
+                    )
+                except Exception as exc:
+                    with lock:
+                        write_errors.append(exc)
+
+            def _reader() -> None:
+                barrier.wait()
+                rec, reason = gpr.verify_gemini_pr_review_receipt(
+                    db_path=db, role="reviewer_1", sid=REV1_ID, head_sha=HEAD_SHA,
+                    pr_number=PR_NUM, repo=REPO,
+                    expected_prompt_sha256=rte.sha256_text(PROMPT_1),
+                    expected_reply_sha256=rte.sha256_text(REPLY_1),
+                    inline_reply=REPLY_1,
+                    strict_verdict_fn=rte.parse_strict_final_verdict,
+                )
+                with lock:
+                    read_results.append((rec is not None, reason))
+
+            def _dup_racer(idx: int) -> None:
+                barrier.wait()
+                rid = "GEMINI-CONCURRENT-DUP" if idx % 2 == 0 else "gemini-concurrent-dup"
+                try:
+                    gpr.record_gemini_pr_review_receipt(
+                        session_db=db, review_id=rid, repo=REPO, pr_number=PR_NUM,
+                        head_sha=HEAD_SHA, reviewer_slot="reviewer_2", prompt=PROMPT_2, reply=REPLY_2,
+                    )
+                    outcome = "ok"
+                except sqlite3.IntegrityError:
+                    outcome = "integrity_error"
+                with lock:
+                    dup_outcomes.append(outcome)
+
+            threads = (
+                [threading.Thread(target=_writer, args=(i,)) for i in range(4)]
+                + [threading.Thread(target=_reader) for _ in range(4)]
+                + [threading.Thread(target=_dup_racer, args=(i,)) for i in range(4)]
+            )
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=15)
+            self.assertEqual(write_errors, [])
+            self.assertEqual(len(read_results), 4)
+            self.assertTrue(all(ok for ok, _ in read_results), read_results)
+            self.assertEqual(dup_outcomes.count("ok"), 1, dup_outcomes)
+            self.assertEqual(dup_outcomes.count("integrity_error"), 3, dup_outcomes)
 
     def test_publish_review_evidence_gemini_and_mixed_with_receipt_cli(self) -> None:
         with tempfile.TemporaryDirectory() as td:

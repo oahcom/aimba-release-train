@@ -420,6 +420,87 @@ def build_session_verifier_evidence(
     return ev
 
 
+def _verify_review_slots(
+    evidence: Mapping[str, Any],
+    head_sha: str,
+    *,
+    db_path: Path,
+    worker: str,
+    worker_is_uuid: bool,
+    rev1: str,
+    rev2: str,
+    g1: bool,
+    g2: bool,
+    pr_number: Optional[int],
+    repo: Optional[str],
+    extract_sqlite_fn: Any,
+    strict_verdict_fn: Any,
+) -> Tuple[bool, str]:
+    """Unified per-slot Fail-Closed verifier for ChatGPT so-mcp, Gemini receipts, and mixed dual-review."""
+    if g1 or g2:
+        clean_head = str(head_sha or "").strip().lower()
+        if not HEX40_RE.fullmatch(clean_head):
+            return False, f"gemini review evidence requires full 40-char hex head_sha, got {head_sha!r}"
+        declared_sha = str(evidence.get("head_sha") or "").strip().lower()
+        if not declared_sha:
+            return False, "gemini review evidence missing required head_sha"
+        if declared_sha != clean_head:
+            return False, f"gemini review evidence head_sha {declared_sha[:12]} does not match {clean_head[:12]}"
+        declared_verdict = str(evidence.get("verdict") or "").strip().upper()
+        if not declared_verdict:
+            return False, "gemini review evidence missing required verdict"
+        if declared_verdict != "APPROVE_2X":
+            return False, f"gemini review verdict is {declared_verdict!r}, expected APPROVE_2X"
+    r1_decl = str(evidence.get("reviewer_1_reply_sha256") or "").strip().lower()
+    r2_decl = str(evidence.get("reviewer_2_reply_sha256") or "").strip().lower()
+    if r1_decl and r2_decl and r1_decl == r2_decl:
+        return False, "reviewer_1 and reviewer_2 share identical reply_sha256 (duplicated review output)"
+    if not db_path or not db_path.is_file():
+        return False, f"session provenance DB missing at {db_path}"
+    con: Optional[sqlite3.Connection] = None
+    try:
+        if worker_is_uuid or not g1 or not g2:
+            con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+        if worker_is_uuid and con is not None and not con.execute(
+            "SELECT 1 FROM chatgpt_jobs WHERE conversation_id = ? AND operation = 'session.send' AND status = 'succeeded' LIMIT 1",
+            (worker,),
+        ).fetchone():
+            return False, f"worker_session {worker} has no succeeded execution record in so-mcp"
+        reply_digests: Dict[str, str] = {}
+        for role, sid, is_gem in (("reviewer_1", rev1, g1), ("reviewer_2", rev2, g2)):
+            if is_gem:
+                from release_train_gemini_pr_receipts import verify_gemini_pr_review_receipt
+                receipt, reason = verify_gemini_pr_review_receipt(
+                    db_path=db_path, role=role, sid=sid, head_sha=head_sha,
+                    pr_number=pr_number, repo=repo,
+                    expected_prompt_sha256=str(evidence.get(f"{role}_prompt_sha256") or "").strip(),
+                    expected_reply_sha256=str(evidence.get(f"{role}_reply_sha256") or "").strip(),
+                    inline_reply=str(evidence.get(f"{role}_reply") or ""),
+                    strict_verdict_fn=strict_verdict_fn,
+                )
+            else:
+                receipt, reason = extract_sqlite_fn(
+                    con, db_path, role=role, sid=sid, head_sha=head_sha,
+                    pr_number=pr_number, repo=repo,
+                    supersedes_commits=evidence.get("supersedes_commits") or (),
+                    integration_commit_sha=evidence.get("integration_commit_sha") or None,
+                    expected_prompt_sha256=str(evidence.get(f"{role}_prompt_sha256") or "").strip(),
+                    expected_reply_sha256=str(evidence.get(f"{role}_reply_sha256") or "").strip(),
+                    inline_reply=str(evidence.get(f"{role}_reply") or ""),
+                )
+            if receipt is None:
+                return False, reason
+            reply_digests[role] = receipt["reply_sha256"]
+        if reply_digests["reviewer_1"] == reply_digests["reviewer_2"]:
+            return False, "reviewer_1 and reviewer_2 share identical reply_sha256 (duplicated review output)"
+    except sqlite3.Error as exc:
+        return False, f"session provenance DB read error: {exc}"
+    finally:
+        if con is not None:
+            con.close()
+    return True, "ok"
+
+
 def verify_gemini_dual_review_evidence(
     evidence: Mapping[str, Any],
     head_sha: str,
@@ -433,66 +514,12 @@ def verify_gemini_dual_review_evidence(
     repo: Optional[str],
     strict_verdict_fn: Any,
 ) -> Tuple[bool, str]:
-    """Fail-Closed verification for independent Gemini / gemini-subagent dual-review evidence."""
-    clean_head = str(head_sha or "").strip().lower()
-    if not HEX40_RE.fullmatch(clean_head):
-        return False, f"gemini review evidence requires full 40-char hex head_sha, got {head_sha!r}"
-    declared_sha = str(evidence.get("head_sha") or "").strip().lower()
-    if not declared_sha:
-        return False, "gemini review evidence missing required head_sha"
-    if declared_sha != clean_head:
-        return False, f"gemini review evidence head_sha {declared_sha[:12]} does not match {clean_head[:12]}"
-    declared_verdict = str(evidence.get("verdict") or "").strip().upper()
-    if not declared_verdict:
-        return False, "gemini review evidence missing required verdict"
-    if declared_verdict != "APPROVE_2X":
-        return False, f"gemini review verdict is {declared_verdict!r}, expected APPROVE_2X"
-
-    for key in (
-        "reviewer_1_prompt_sha256",
-        "reviewer_2_prompt_sha256",
-        "reviewer_1_reply_sha256",
-        "reviewer_2_reply_sha256",
-    ):
-        if not SHA256_HEX_RE.fullmatch(str(evidence.get(key) or "").strip()):
-            return False, f"gemini review evidence invalid 64-char hex digest for {key}"
-
-    if str(evidence["reviewer_1_reply_sha256"]).strip().lower() == str(evidence["reviewer_2_reply_sha256"]).strip().lower():
-        return False, "reviewer_1 and reviewer_2 share identical reply_sha256 (duplicated review output)"
-
-    if not db_path or not db_path.is_file():
-        return False, f"session provenance DB missing at {db_path}"
-    if worker_is_uuid:
-        try:
-            con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
-            try:
-                if not con.execute(
-                    "SELECT 1 FROM chatgpt_jobs WHERE conversation_id = ? AND operation = 'session.send' AND status = 'succeeded' LIMIT 1",
-                    (worker,),
-                ).fetchone():
-                    return False, f"worker_session {worker} has no succeeded execution record in so-mcp"
-            finally:
-                con.close()
-        except sqlite3.Error as exc:
-            return False, f"session provenance DB read error: {exc}"
-
-    from release_train_gemini_pr_receipts import verify_gemini_pr_review_receipt
-    for role, sid in (("reviewer_1", rev1), ("reviewer_2", rev2)):
-        rec, reason = verify_gemini_pr_review_receipt(
-            db_path=db_path,
-            role=role,
-            sid=sid,
-            head_sha=clean_head,
-            pr_number=pr_number,
-            repo=repo,
-            expected_prompt_sha256=str(evidence.get(f"{role}_prompt_sha256") or "").strip(),
-            expected_reply_sha256=str(evidence.get(f"{role}_reply_sha256") or "").strip(),
-            inline_reply=str(evidence.get(f"{role}_reply") or ""),
-            strict_verdict_fn=strict_verdict_fn,
-        )
-        if rec is None:
-            return False, reason
-    return True, "ok"
+    """Compatibility wrapper delegating pure Gemini dual-review verification to _verify_review_slots."""
+    return _verify_review_slots(
+        evidence, head_sha, db_path=db_path, worker=worker, worker_is_uuid=worker_is_uuid,
+        rev1=rev1, rev2=rev2, g1=True, g2=True, pr_number=pr_number, repo=repo,
+        extract_sqlite_fn=None, strict_verdict_fn=strict_verdict_fn,
+    )
 
 
 def verify_review_sessions_with_providers(
@@ -526,65 +553,13 @@ def verify_review_sessions_with_providers(
     ev_pr_raw = str(evidence.get("pr_number") or "").strip()
     ev_pr_num = int(ev_pr_raw) if ev_pr_raw.isdigit() else None
     target_repo = str(evidence.get("repo") or "").strip() or (repo or "").strip()
-    g1, g2 = is_gemini_review_provider(prov1), is_gemini_review_provider(prov2)
-    if g1 and g2:
-        return verify_gemini_dual_review_evidence(
-            evidence, head_sha, db_path=db_path, worker=worker, worker_is_uuid=worker_is_uuid,
-            rev1=rev1, rev2=rev2, pr_number=ev_pr_num, repo=target_repo or None,
-            strict_verdict_fn=strict_verdict_fn,
-        )
-    if g1 or g2:
-        clean_head = str(head_sha or "").strip().lower()
-        if not HEX40_RE.fullmatch(clean_head):
-            return False, f"gemini review evidence requires full 40-char hex head_sha, got {head_sha!r}"
-        declared_sha = str(evidence.get("head_sha") or "").strip().lower()
-        if not declared_sha or declared_sha != clean_head:
-            return False, f"gemini review evidence head_sha {declared_sha[:12]!r} missing or does not match {clean_head[:12]}"
-        declared_verdict = str(evidence.get("verdict") or "").strip().upper()
-        if declared_verdict != "APPROVE_2X":
-            return False, f"gemini review verdict is {declared_verdict!r}, expected APPROVE_2X"
-    if not db_path.is_file():
-        return False, f"session provenance DB missing at {db_path}"
-    from release_train_gemini_pr_receipts import verify_gemini_pr_review_receipt
-    try:
-        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
-        try:
-            if worker_is_uuid and not con.execute(
-                "SELECT 1 FROM chatgpt_jobs WHERE conversation_id = ? AND operation = 'session.send' AND status = 'succeeded' LIMIT 1",
-                (worker,),
-            ).fetchone():
-                return False, f"worker_session {worker} has no succeeded execution record in so-mcp"
-            reply_digests: Dict[str, str] = {}
-            for role, sid, is_gem in (("reviewer_1", rev1, g1), ("reviewer_2", rev2, g2)):
-                if is_gem:
-                    receipt, reason = verify_gemini_pr_review_receipt(
-                        db_path=db_path, role=role, sid=sid, head_sha=head_sha,
-                        pr_number=ev_pr_num, repo=target_repo or None,
-                        expected_prompt_sha256=str(evidence.get(f"{role}_prompt_sha256") or "").strip(),
-                        expected_reply_sha256=str(evidence.get(f"{role}_reply_sha256") or "").strip(),
-                        inline_reply=str(evidence.get(f"{role}_reply") or ""),
-                        strict_verdict_fn=strict_verdict_fn,
-                    )
-                else:
-                    receipt, reason = extract_sqlite_fn(
-                        con, db_path, role=role, sid=sid, head_sha=head_sha,
-                        pr_number=ev_pr_num, repo=target_repo or None,
-                        supersedes_commits=evidence.get("supersedes_commits") or (),
-                        integration_commit_sha=evidence.get("integration_commit_sha") or None,
-                        expected_prompt_sha256=str(evidence.get(f"{role}_prompt_sha256") or "").strip(),
-                        expected_reply_sha256=str(evidence.get(f"{role}_reply_sha256") or "").strip(),
-                        inline_reply=str(evidence.get(f"{role}_reply") or ""),
-                    )
-                if receipt is None:
-                    return False, reason
-                reply_digests[role] = receipt["reply_sha256"]
-            if reply_digests["reviewer_1"] == reply_digests["reviewer_2"]:
-                return False, "reviewer_1 and reviewer_2 share identical reply_sha256 (duplicated review output)"
-        finally:
-            con.close()
-    except sqlite3.Error as exc:
-        return False, f"session provenance DB read error: {exc}"
-    return True, "ok"
+    return _verify_review_slots(
+        evidence, head_sha, db_path=db_path, worker=worker, worker_is_uuid=worker_is_uuid,
+        rev1=rev1, rev2=rev2,
+        g1=is_gemini_review_provider(prov1), g2=is_gemini_review_provider(prov2),
+        pr_number=ev_pr_num, repo=target_repo or None,
+        extract_sqlite_fn=extract_sqlite_fn, strict_verdict_fn=strict_verdict_fn,
+    )
 
 
 _RC, _I = re.compile, re.I
