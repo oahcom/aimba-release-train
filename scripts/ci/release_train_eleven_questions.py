@@ -2,10 +2,9 @@
 """Mandatory 11-Question Adversarial Release Audit contract & Fail-Closed validator."""
 from __future__ import annotations
 
-import os
 import re
 import unicodedata
-from typing import Dict, Optional, Tuple
+from typing import Dict, Tuple
 
 ELEVEN_QUESTIONS_MARKER = "AIMBA_ELEVEN_QUESTIONS_AUDIT"
 
@@ -25,37 +24,13 @@ ELEVEN_QUESTIONS: Tuple[Tuple[str, str], ...] = (
 
 ELEVEN_QUESTIONS_PROMPT_BLOCK = (
     f"## Mandatory 11-Question Release Audit ({ELEVEN_QUESTIONS_MARKER})\n"
-    "Before emitting `AIMBA_RELEASE_APPROVAL:`, you MUST answer ALL 11 questions below "
-    "with concrete, verifiable findings grounded in the raw diff, tests, and invariants "
+    "Before emitting `AIMBA_RELEASE_APPROVAL:`, you MUST independently inspect the Included PRs, "
+    "their linked Issues, raw diffs, and real test/CI logs, and answer ALL 11 questions below "
+    "with concrete, verifiable findings "
     "(one line per item using `Q1:` through `Q11:`; empty or boilerplate answers are rejected Fail-Closed):\n"
     + "".join(f"- {qid}: {qtext}\n" for qid, qtext in ELEVEN_QUESTIONS)
     + "\n"
 )
-
-
-def build_eleven_questions_prompt_block(
-    *,
-    release_sha: str = "",
-    trusted_ref: Optional[str] = None,
-    rmc_device: Optional[str] = None,
-) -> str:
-    """Build the deterministic 11-question audit block with canonical Rmc inspection coordinates."""
-    device = (rmc_device or os.environ.get("AIMBA_RMC_DEVICE") or "vm-43-ubuntu").strip()
-    base_ref = (trusted_ref or "main").strip()
-    sha_ref = (release_sha or "HEAD").strip()
-    mirror = (os.environ.get("AIMBA_GIT_REFERENCE_REPO") or "").strip()
-    lines = [
-        "## Direct Repository Inspection via Rmc (Mandatory Before Answering Q1-Q11)",
-        f"- Rmc Device: `{device}`",
-    ]
-    if mirror:
-        lines.append(f"- Git Mirror Path: `{mirror}`")
-    lines.extend([
-        f"- Diff Range: `{base_ref}..{sha_ref}`",
-        f"- Required Action: Use your Rmc tools (`read`, `search`, `exec_command`) on `{device}` to inspect the raw `git diff {base_ref}..{sha_ref}`, modified source files, and real test/CI logs directly. Do NOT rubber-stamp based on `Diff Summary` alone.",
-        "",
-    ])
-    return "\n".join(lines) + "\n" + ELEVEN_QUESTIONS_PROMPT_BLOCK
 
 _Q_LINE_RE = re.compile(
     r"^\s*(?:[-*+]|\d+[.)])?\s*(?:\*\*|__|`)*\s*(Q(?:10|11|[1-9]))\s*(?:\*\*|__|`)?\s*[:：]\s*(.+?)\s*$",
