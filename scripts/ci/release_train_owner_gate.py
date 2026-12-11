@@ -134,6 +134,8 @@ def _rehearse_open_prs(
     today_branch: str,
     last_good_sha: str,
     ejected: List[Dict[str, Any]],
+    *,
+    fallback_base_sha: Optional[str] = None,
 ) -> Tuple[List[CandidatePR], Dict[int, List[str]]]:
     """Phase 1A: fetch PR heads, check TOCTOU, and rehearse atomic linear cherry-picks."""
     rehearsed_prs: List[CandidatePR] = []
@@ -169,6 +171,9 @@ def _rehearse_open_prs(
         if r_shas:
             gh._run(["git", "reset", "--hard", last_good_sha], cwd=tmpdir)
             rehearsal_ok = cherry_pick_replay_commits(tmpdir, r_shas)
+            if not rehearsal_ok and fallback_base_sha and fallback_base_sha != last_good_sha:
+                gh._run(["git", "reset", "--hard", fallback_base_sha], cwd=tmpdir)
+                rehearsal_ok = cherry_pick_replay_commits(tmpdir, r_shas)
             gh._run(["git", "reset", "--hard", last_good_sha], cwd=tmpdir)
             if not rehearsal_ok:
                 gh.eject_pr(pr.number, f"Failed pre-merge rehearsal against {today_branch} (merge conflict)")
@@ -176,6 +181,22 @@ def _rehearse_open_prs(
                 continue
         rehearsed_prs.append(pr)
     return rehearsed_prs, replay_shas
+
+
+def _apply_replay_subset(
+    gh: Any,
+    tmpdir: str,
+    batch_base: str,
+    subset: Sequence[CandidatePR],
+    replay_shas: Dict[int, List[str]],
+) -> Tuple[bool, List[str]]:
+    """Reset to batch_base and cherry-pick subset sequentially; reset cleanly on conflict."""
+    gh._run(["git", "reset", "--hard", batch_base], cwd=tmpdir)
+    for item in subset:
+        if not cherry_pick_replay_commits(tmpdir, replay_shas.get(item.number, ())):
+            gh._run(["git", "reset", "--hard", batch_base], cwd=tmpdir)
+            return False, [f"merge conflict on PR #{item.number}"]
+    return True, []
 
 
 def run_staging_integration_batches(
@@ -192,12 +213,26 @@ def run_staging_integration_batches(
     wait_for_checks_fn: Callable[..., Tuple[bool, List[str]]],
     ejected: List[Dict[str, Any]],
     bisect_batch_fn: Callable[..., Tuple[List[Any], List[Tuple[Any, List[str]]]]] = bisect_batch,
+    defer_ci_to_promotion: bool = False,
+    rehearsal_base_sha: Optional[str] = None,
 ) -> Tuple[str, List[CandidatePR]]:
-    """Run Phase 1A (pre-merge rehearsal) and Phase 1B (speculative batch integration + bisect)."""
+    """Run Phase 1A (pre-merge rehearsal) and Phase 1B (speculative batch integration + bisect).
+
+    When ``defer_ci_to_promotion=True``, Phase 1A rehearses open PRs against
+    ``rehearsal_base_sha`` (clean ``main``) and defers staging CI pushes/bisect to
+    ``promote_decoupled_batch`` (which runs local manifest prescreening first so
+    un-prescreened integrated commits cannot falsely eject clean open PRs).
+    """
     surviving_prs: List[CandidatePR] = []
     rehearsed_prs, replay_shas = _rehearse_open_prs(
-        gh, tmpdir, eligible, today_branch, last_good_sha, ejected,
+        gh, tmpdir, eligible, today_branch,
+        (rehearsal_base_sha or last_good_sha) if defer_ci_to_promotion else last_good_sha,
+        ejected,
+        fallback_base_sha=last_good_sha if defer_ci_to_promotion else None,
     )
+    if defer_ci_to_promotion:
+        gh._run(["git", "reset", "--hard", last_good_sha], cwd=tmpdir)
+        return last_good_sha, rehearsed_prs
 
     # Phase 1B: Speculative batch integration + fallback bisect on temporary staging branch
     step = max(1, batch_size)
@@ -208,11 +243,9 @@ def run_staging_integration_batches(
 
         def _probe_staging_subset(subset: Sequence[CandidatePR]) -> Tuple[bool, List[str], Optional[str]]:
             nonlocal last_pushed_sha
-            gh._run(["git", "reset", "--hard", batch_base], cwd=tmpdir)
-            for item in subset:
-                if not cherry_pick_replay_commits(tmpdir, replay_shas.get(item.number, ())):
-                    gh._run(["git", "reset", "--hard", batch_base], cwd=tmpdir)
-                    return False, [f"merge conflict on PR #{item.number}"], None
+            apply_ok, apply_err = _apply_replay_subset(gh, tmpdir, batch_base, subset, replay_shas)
+            if not apply_ok:
+                return False, apply_err, None
             cand_sha = gh._run(["git", "rev-parse", "HEAD"], cwd=tmpdir).strip()
             push_staging_fn()
             last_pushed_sha = cand_sha
@@ -241,15 +274,7 @@ def run_staging_integration_batches(
                     last_pushed_sha = cached_sha
                 surviving_prs.extend(ok_items)
             else:
-                gh._run(["git", "reset", "--hard", batch_base], cwd=tmpdir)
-                comb_apply_ok = True
-                comb_bad: List[str] = []
-                for item in ok_items:
-                    if not cherry_pick_replay_commits(tmpdir, replay_shas.get(item.number, ())):
-                        gh._run(["git", "reset", "--hard", batch_base], cwd=tmpdir)
-                        comb_apply_ok = False
-                        comb_bad = [f"merge conflict combining PR #{item.number}"]
-                        break
+                comb_apply_ok, comb_bad = _apply_replay_subset(gh, tmpdir, batch_base, ok_items, replay_shas)
                 if comb_apply_ok:
                     combined_sha = gh._run(["git", "rev-parse", "HEAD"], cwd=tmpdir).strip()
                     push_staging_fn()
