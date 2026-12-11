@@ -43,8 +43,9 @@ if __name__ in ("release_train", "__main__"):
 BLOCKED_EXIT_CODE = 2
 
 from gh_transient_retry import (
-    check_github_rate_limit_budget, enrich_pr_via_rest, enrich_pr_with_rest_fallback,
-    is_not_found_error, resolve_pr_number_by_commit_sha, run_git_clone_with_retry, run_with_transient_retry,
+    RateLimitExceededError, check_github_rate_limit_budget, enrich_pr_via_rest,
+    enrich_pr_with_rest_fallback, is_not_found_error, resolve_pr_number_by_commit_sha,
+    run_git_clone_with_retry, run_with_transient_retry,
 )
 import release_approval as ra
 from release_train_evidence import (
@@ -106,6 +107,7 @@ from release_train_phase2 import (
     resolve_target_release_branch,
     run_phase2_promotion,
 )
+from release_train_promotion_isolation import CIQueueTimeoutError
 from release_train_promotion_entry import promote_approved_candidates, run_decoupled_promotion_with_owner_gate
 from chatgpt_eval_dispatch import _resolve_baseline_digest_path, _verify_baseline_digest
 from release_train_selection import (
@@ -490,12 +492,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.revert_tag:
         print(json.dumps(emergency_revert_tag(args.repo, args.revert_tag, lock_file=args.lock_file, timeout_seconds=effective_timeout), ensure_ascii=False, indent=2))
         return 0
-    check_github_rate_limit_budget(GitHubCLI(args.repo, dry_run=args.dry_run)._run)
     effective_batch_size = args.batch_size
     if effective_batch_size is None:
         raw_bs = (os.environ.get("AIMBA_PROMOTION_BATCH_SIZE") or "").strip()
         effective_batch_size = int(raw_bs) if raw_bs.isdigit() and int(raw_bs) >= 1 else 4
     try:
+        check_github_rate_limit_budget(GitHubCLI(args.repo, dry_run=args.dry_run)._run)
         summary = run_release_train(
             args.repo, dry_run=args.dry_run, lock_file=args.lock_file,
             timeout_per_pr=effective_timeout, batch_size=effective_batch_size,
@@ -508,6 +510,34 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(json.dumps({
             "mode": "execute", "repo": args.repo, "status": "blocked", "blocked": True,
             "promoted": False, "blocking_reason": str(exc), "unverified_commits": exc.unverified_commits,
+        }, ensure_ascii=False, indent=2))
+        return BLOCKED_EXIT_CODE
+    except CIQueueTimeoutError as exc:
+        print(json.dumps({
+            "mode": "dry_run" if args.dry_run else "execute",
+            "repo": args.repo,
+            "status": "blocked",
+            "blocked": True,
+            "promoted": False,
+            "error_type": "CIQueueTimeoutError",
+            "blocking_reason": str(exc),
+        }, ensure_ascii=False, indent=2))
+        return BLOCKED_EXIT_CODE
+    except RateLimitExceededError as exc:
+        print(json.dumps({
+            "mode": "dry_run" if args.dry_run else "execute",
+            "repo": args.repo,
+            "status": "blocked",
+            "blocked": True,
+            "promoted": False,
+            "error_type": "RateLimitExceededError",
+            "blocking_reason": str(exc),
+            "resource": exc.resource,
+            "remaining": exc.remaining,
+            "reset_epoch": exc.reset_epoch,
+            "wait_seconds": exc.wait_seconds,
+            "max_wait_seconds": exc.max_wait_seconds,
+            "is_secondary": exc.is_secondary,
         }, ensure_ascii=False, indent=2))
         return BLOCKED_EXIT_CODE
     print(json.dumps(summary, ensure_ascii=False, indent=2))

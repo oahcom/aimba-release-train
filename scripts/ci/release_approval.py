@@ -536,7 +536,7 @@ def parse_owner_approval(
             block_matches = list(
                 APPROVAL_BLOCK_RE.finditer(mask_inline_backticks_preserving_offsets(block_clean))
             )
-            block_start = block_matches[-1].start() if block_matches else len(block_clean)
+            block_start = block_matches[-1].start() if block_matches else 0
             eq_prefix = block_clean[:block_start]
         ok_q, q_reason = validate_eleven_questions_reply(
             eq_prefix, expected_owner=expected_owner, pre_sliced=True

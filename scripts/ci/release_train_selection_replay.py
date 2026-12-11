@@ -429,6 +429,7 @@ def _top_up_replayed_slots(
     pending = [sha for sha in raw_commit_shas if sha not in already_replayed_shas]
     cursor = initial_cursor
     added_any = False
+    isolated_any = False
     while cursor < len(pending) and len(replayed) < effective_max:
         need = effective_max - len(replayed)
         next_end = min(len(pending), cursor + need)
@@ -440,6 +441,7 @@ def _top_up_replayed_slots(
         if more_unverified:
             if not isolate_unverified:
                 raise IntegrationAuditBlockedError(more_unverified)
+            isolated_any = True
             for uitem in more_unverified:
                 commit_obj = uitem.get("commit")
                 raw_csha = uitem.get("commit_sha") or uitem.get("sha") or (
@@ -450,10 +452,10 @@ def _top_up_replayed_slots(
                     "commit": str(raw_csha),
                     "reason": f"evidence: {uitem.get('reason') or 'evidence verification failed'}",
                 }
-                if ejected is not None:
-                    ejected.append(entry)
                 if uitem.get("pr_number") is not None:
                     replay_ejections.append(entry)
+                elif ejected is not None:
+                    ejected.append(entry)
         if not more_verified:
             continue
         more_replayed, more_ejected = replay_verified_commits(
@@ -466,9 +468,9 @@ def _top_up_replayed_slots(
             replay_ejections.extend(more_ejected)
     if batch_state is not None:
         batch_state["selected_commits"] = len(replayed)
-        if cursor < len(pending) or replay_ejections:
+        if cursor < len(pending) or replay_ejections or isolated_any:
             batch_state["partial_batch"] = True
-            if replay_ejections:
+            if replay_ejections or isolated_any:
                 batch_state["has_isolated_commits"] = True
     if not added_any:
         return None

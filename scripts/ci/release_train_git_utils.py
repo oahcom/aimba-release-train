@@ -221,6 +221,16 @@ def _replay_one_commit(
     ])
     if getattr(proc, "returncode", 1) == 0:
         return True, None
+    unmerged = run_git(["diff", "--name-only", "--diff-filter=U"])
+    cached = run_git(["diff", "--cached", "--quiet"])
+    if (
+        getattr(unmerged, "returncode", 1) == 0
+        and not str(getattr(unmerged, "stdout", "") or "").strip()
+        and getattr(cached, "returncode", 1) == 0
+    ):
+        skip = run_git(["cherry-pick", "--skip"])
+        if getattr(skip, "returncode", 1) == 0:
+            return True, None
     run_git(["cherry-pick", "--abort"])
     return False, {
         "number": number,
@@ -247,13 +257,18 @@ def replay_verified_commits(
     replayed: List[Dict[str, Any]] = []
     ejected: List[Dict[str, Any]] = []
     check_convergence = False
+    base_had_conflict = False
+    base_conflict_set: set[str] = set()
     base_head = ""
     if convergence_ref:
         base_conflict, base_files = merge_tree_conflicts(convergence_ref, "HEAD", run_git)
-        check_convergence = base_conflict is False
+        check_convergence = base_conflict is not None
         if base_conflict is True:
+            base_had_conflict = True
+            base_conflict_set = set(base_files)
             print(
-                f"WARNING: base main/release already conflicts on {base_files[:5]}; skipping merge-tree precheck",
+                f"WARNING: base main/release already conflicts on {base_files[:5]}; "
+                "checking incremental merge-tree conflicts beyond baseline",
                 file=sys.stderr,
             )
         if check_convergence:
@@ -276,9 +291,13 @@ def replay_verified_commits(
             ejected.append(err)
     if check_convergence and convergence_ref and replayed:
         batch_conflict, conflict_files = merge_tree_conflicts(convergence_ref, "HEAD", run_git)
-        if batch_conflict:
-            conflict_set = set(conflict_files)
-            detail = f": {', '.join(conflict_files[:5])}" if conflict_files else ""
+        new_conflict_files = [f for f in conflict_files if f not in base_conflict_set]
+        has_incremental_conflict = bool(batch_conflict) and (
+            bool(new_conflict_files) if base_had_conflict else True
+        )
+        if has_incremental_conflict:
+            conflict_set = set(new_conflict_files)
+            detail = f": {', '.join(new_conflict_files[:5])}" if new_conflict_files else ""
             conflicting_items: List[Dict[str, Any]] = []
             keep_items: List[Dict[str, Any]] = []
             for item in replayed:
@@ -304,8 +323,9 @@ def replay_verified_commits(
                 elif err is not None:
                     ejected.append(err)
             if surviving:
-                still_conflict, _ = merge_tree_conflicts(convergence_ref, "HEAD", run_git)
-                if still_conflict:
+                still_conflict, still_files = merge_tree_conflicts(convergence_ref, "HEAD", run_git)
+                still_new = [f for f in still_files if f not in base_conflict_set]
+                if still_conflict and (bool(still_new) if base_had_conflict else True):
                     run_git(["reset", "--hard", base_head])
                     conflicting_items.extend(surviving)
                     surviving = []

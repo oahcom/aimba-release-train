@@ -200,12 +200,11 @@ def recover_phase2_checkpoint(
             target_sha=str(pending_tx["target_sha"]),
         )
         return {
-            "mode": "recovered_phase2", "repo": repo,
-            "today_branch": pending_tx["today_branch"],
-            "next_branch": pending_tx.get("next_branch") or "",
-            "release_tag": rec_tag,
-            "main_before": pending_tx["main_before"],
-            "main_after": pending_tx["target_sha"], "promoted": True,
+            "mode": "recovered_phase2", "repo": repo, "today_branch": pending_tx["today_branch"],
+            "next_branch": pending_tx.get("next_branch") or "", "release_tag": rec_tag,
+            "main_before": pending_tx["main_before"], "main_after": pending_tx["target_sha"],
+            "promoted": True, "today_branch_converged": bool(pending_tx.get("today_branch_converged", True)),
+            "issue_close_summary": pending_tx.get("issue_close_summary") or {},
         }
 
 
