@@ -1083,5 +1083,48 @@ class ReleaseTrainStatusFileForwardingTests(unittest.TestCase):
         )
 
 
+class ReleaseTrainBoardingPidOverflowTests(unittest.TestCase):
+
+    def test_classify_train_state_handles_overflow_pid(self):
+        import release_train_boarding_eval
+
+        self.assertIs(
+            status.classify_train_state,
+            release_train_boarding_eval.classify_train_state,
+        )
+        res = status.classify_train_state(
+            today_branch="release/2026-12-10",
+            next_branch="release/2026-12-11",
+            today_branch_locked=False,
+            staging_branch_active=False,
+            local_status={
+                "state": "running",
+                "pid": 10**100,
+                "updated_at": "2026-12-10T00:00:00Z",
+            },
+            now=dt.datetime(2026, 12, 10, 0, 1, tzinfo=dt.timezone.utc),
+        )
+        self.assertEqual(res["train_status"], "TRAIN_RUNNING")
+        self.assertIsNone(res["active_integration_branch"])
+
+    def test_classify_train_state_rejects_bool_and_string_pid(self):
+        for bad_pid in (True, "1"):
+            with self.subTest(pid=bad_pid):
+                res = status.classify_train_state(
+                    today_branch="release/2026-12-10",
+                    next_branch="release/2026-12-11",
+                    today_branch_locked=False,
+                    staging_branch_active=False,
+                    local_status={
+                        "state": "running",
+                        "pid": bad_pid,
+                        "updated_at": "2026-12-10T00:00:00Z",
+                    },
+                    now=dt.datetime(2026, 12, 10, 0, 1, tzinfo=dt.timezone.utc),
+                )
+                self.assertEqual(res["train_status"], "OPEN_FOR_INTEGRATION")
+                self.assertEqual(res["active_integration_branch"], "release/2026-12-10")
+
+
 if __name__ == "__main__":
     unittest.main()

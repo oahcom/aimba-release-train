@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import contextlib
 import datetime as dt
-import errno
 import fcntl
 import json
 import os
@@ -22,20 +21,31 @@ from typing import Any, Dict, List, Optional, Sequence
 
 try:
     from .gh_transient_retry import is_not_found_error, run_with_transient_retry
-    from .release_train_boarding_eval import _labels, evaluate_pr_boarding
+    from .release_train_boarding_eval import (
+        _MAX_VALID_PID,
+        _is_pid_alive,
+        _labels,
+        classify_train_state,
+        evaluate_pr_boarding,
+    )
     from .release_train_common import extract_pr_comment_bodies
 except ImportError:
     _ci_dir = str(Path(__file__).resolve().parent)
     if _ci_dir not in sys.path:
         sys.path.insert(0, _ci_dir)
     from gh_transient_retry import is_not_found_error, run_with_transient_retry
-    from release_train_boarding_eval import _labels, evaluate_pr_boarding
+    from release_train_boarding_eval import (
+        _MAX_VALID_PID,
+        _is_pid_alive,
+        _labels,
+        classify_train_state,
+        evaluate_pr_boarding,
+    )
     from release_train_common import extract_pr_comment_bodies
 
 DEFAULT_STATUS_FILE = "/var/lib/aimba-release-train/status.json"
 MAX_LOCK_HOLD_SECONDS = 5400
 NON_SUCCESS_TRAIN_STATES = frozenset({"blocked", "failed", "aborted", "interrupted"})
-_MAX_VALID_PID = (1 << 31) - 1
 
 
 class TrainSignalAbort(SystemExit):
@@ -49,23 +59,6 @@ class TrainSignalAbort(SystemExit):
 
     def __str__(self) -> str:
         return self.message
-
-
-def _is_pid_alive(pid: Any) -> bool:
-    """Return True if ``pid`` is a positive int matching a live (or non-ESRCH) OS process."""
-    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
-        return False
-    if pid > _MAX_VALID_PID:
-        return True
-    try:
-        os.kill(pid, 0)
-        return True
-    except OverflowError:
-        return True
-    except ProcessLookupError:
-        return False
-    except OSError as exc:
-        return exc.errno != errno.ESRCH
 
 
 def _reconcile_stale_running_payload(data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -477,94 +470,6 @@ def train_status_scope(
     status_file: Optional[str] = None,
 ) -> _TrainStatusScope:
     return _TrainStatusScope(lock_file, dry_run, status_file=status_file)
-
-
-def classify_train_state(
-    *,
-    today_branch: str,
-    next_branch: str,
-    promoted_today: bool = False,
-    today_branch_locked: Optional[bool],
-    staging_branch_active: bool,
-    local_status: Optional[Dict[str, Any]] = None,
-    now: Optional[dt.datetime] = None,
-    today_branch_exists: bool = True,
-    today_branch_protected: bool = True,
-    recovery_pending: bool = False,
-) -> Dict[str, Any]:
-    """Classify integration state (fail-closed when protection is missing or indeterminate).
-
-    ``promoted_today`` is retained for caller compatibility; same-day multi-promotion
-    keeps ``today_branch`` active regardless of tag presence.
-    """
-    local_running = (
-        isinstance(local_status, dict)
-        and local_status.get("state") == "running"
-    )
-
-    if local_running:
-        pid = local_status.get("pid")
-        if pid is not None:
-            local_running = _is_pid_alive(pid)
-
-    if local_running:
-        updated_at = local_status.get("updated_at")
-        if isinstance(updated_at, str) and updated_at.strip():
-            try:
-                updated_dt = dt.datetime.fromisoformat(
-                    updated_at.strip().replace("Z", "+00:00")
-                )
-                if updated_dt.tzinfo is None:
-                    updated_dt = updated_dt.replace(tzinfo=dt.timezone.utc)
-
-                ref_now = now or dt.datetime.now(dt.timezone.utc)
-                if ref_now.tzinfo is None:
-                    ref_now = ref_now.replace(tzinfo=dt.timezone.utc)
-
-                local_running = (
-                    (ref_now - updated_dt).total_seconds()
-                    <= MAX_LOCK_HOLD_SECONDS
-                )
-            except (TypeError, ValueError, OverflowError):
-                local_running = False
-
-    running = staging_branch_active or local_running
-
-    if running:
-        state = "TRAIN_RUNNING"
-        active = None
-        reason = "Release train is running; wait for it to finish."
-    elif recovery_pending:
-        state = "RECOVERY_PENDING"
-        active = None
-        reason = "Unfinished Phase 2 transaction checkpoint (.tx.json) is pending recovery; wait for recovery to complete."
-    elif not today_branch_exists:
-        state = "WAITING_PRIOR_RELEASE"
-        active = None
-        reason = f"Today's integration branch {today_branch} does not exist yet; wait for prior release promotion."
-    elif not today_branch_protected or not isinstance(today_branch_locked, bool):
-        state = "PROTECTION_MISSING"
-        active = None
-        reason = (
-            f"Today's integration branch {today_branch} lacks verifiable branch "
-            "protection; refusing to open for integration (fail-closed)."
-        )
-    elif not today_branch_locked:
-        state = "OPEN_FOR_INTEGRATION"
-        active = today_branch
-        reason = "Today's integration branch is open."
-    else:
-        state = "LOCKED_UNEXPECTED"
-        active = None
-        reason = "Today's branch is locked while the release train is not running."
-
-    return {
-        "train_status": state,
-        "active_integration_branch": active,
-        "reason": reason,
-        "today_branch": today_branch,
-        "next_branch": next_branch,
-    }
 
 
 def _gh_api(path: str, *, paginate: bool = False) -> Any:
