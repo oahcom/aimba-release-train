@@ -58,12 +58,27 @@ class TestElevenQuestionsReleaseGate(unittest.TestCase):
                 diff_summary="1 file changed, 2 insertions(+)",
             )
         self.assertTrue(eq.prompt_requires_eleven_questions(prompt))
-        self.assertIn("Direct Repository Inspection via Rmc", prompt)
+        self.assertIn("通过 Rmc 直接核查仓库", prompt)
         self.assertIn(f"git diff main..{sha}", prompt)
-        self.assertIn("Included PRs", prompt)
-        self.assertIn("linked Issues", prompt)
+        self.assertIn("包含的 PR", prompt)
+        self.assertIn("关联 Issue", prompt)
         for qid, qtext in eq.ELEVEN_QUESTIONS:
             self.assertIn(f"- {qid}: {qtext}", prompt)
+
+    def test_extract_zh_owner_prompt_strips_duplicate_english_section(self) -> None:
+        bilingual = (
+            "# Owner I\n\n"
+            "## English\n\nEnglish body line 1.\nEnglish body line 2.\n\n"
+            "## 中文\n\n你是 Owner I。\n"
+        )
+        extracted = eq.extract_zh_owner_prompt(bilingual)
+        self.assertIn("# Owner I", extracted)
+        self.assertIn("## 中文", extracted)
+        self.assertIn("你是 Owner I。", extracted)
+        self.assertNotIn("## English", extracted)
+        self.assertNotIn("English body line 1.", extracted)
+        # Non-bilingual prompt stays intact
+        self.assertEqual(eq.extract_zh_owner_prompt("# Owner B\nOnly one section."), "# Owner B\nOnly one section.")
 
     def test_parse_owner_approval_enforces_all_11_questions_fail_closed(self) -> None:
         sha = "b" * 40

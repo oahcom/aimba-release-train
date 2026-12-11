@@ -56,9 +56,9 @@ try:
 except ImportError:
     from release_train_prompt_budget import enforce_owner_prompt_byte_budget  # type: ignore[no-redef]
 try:
-    from scripts.ci.release_train_eleven_questions import build_eleven_questions_prompt_block, validate_eleven_questions_reply
+    from scripts.ci.release_train_eleven_questions import build_eleven_questions_prompt_block, extract_zh_owner_prompt, validate_eleven_questions_reply
 except ImportError:
-    from release_train_eleven_questions import build_eleven_questions_prompt_block, validate_eleven_questions_reply  # type: ignore[no-redef]
+    from release_train_eleven_questions import build_eleven_questions_prompt_block, extract_zh_owner_prompt, validate_eleven_questions_reply  # type: ignore[no-redef]
 try:
     from scripts.ci.release_train_common import (
         make_outcome_unknown_retry_resolver as _make_outcome_unknown_retry_resolver,
@@ -383,7 +383,7 @@ def build_owner_review_prompt(
             ).strip()
         except (FileNotFoundError, subprocess.CalledProcessError):
             global_contract = _GLOBAL_CONTRACT_V2_FALLBACK
-    baseline_prompt = _read_repo_file(repo_root, spec["prompt_path"], trusted_ref=trusted_ref).strip()
+    baseline_prompt = extract_zh_owner_prompt(_read_repo_file(repo_root, spec["prompt_path"], trusted_ref=trusted_ref).strip())
 
     role = spec["role"]
     is_chief = bool(spec.get("is_chief_owner"))

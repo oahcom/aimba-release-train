@@ -5,7 +5,7 @@
     "01-system-architecture/governance/MODULE_DOC_MAP.md",
     "01-system-architecture/responsibility-matrix.md"
   ],
-  "global_contract_path": "14-ai-development/prompts/global/chatgpt-session-contract-v2.en.md",
+  "global_contract_path": "14-ai-development/prompts/global/chatgpt-session-contract-v2.zh-CN.md",
   "chief_owner": "A",
   "owners": {
     "A": {

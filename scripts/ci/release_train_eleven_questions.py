@@ -24,14 +24,25 @@ ELEVEN_QUESTIONS: Tuple[Tuple[str, str], ...] = (
 )
 
 ELEVEN_QUESTIONS_PROMPT_BLOCK = (
-    f"## Mandatory 11-Question Release Audit ({ELEVEN_QUESTIONS_MARKER})\n"
-    "Before emitting `AIMBA_RELEASE_APPROVAL:`, you MUST independently inspect the Included PRs, "
-    "their linked Issues, raw diffs, and real test/CI logs, and answer ALL 11 questions below "
-    "with concrete, verifiable findings "
-    "(one line per item using `Q1:` through `Q11:`; empty or boilerplate answers are rejected Fail-Closed):\n"
+    f"## 强制十一问发布审计（{ELEVEN_QUESTIONS_MARKER}）\n"
+    "在输出 `AIMBA_RELEASE_APPROVAL:` 之前，必须独立核查包含的 PR、其关联 Issue、原始 diff 和真实测试/CI 日志，"
+    "并逐条用具体、可验证的发现回答以下全部 11 个问题"
+    "（每题一行，使用 `Q1:` 至 `Q11:`；空白或敷衍回答将触发 Fail-Closed 拒收）：\n"
     + "".join(f"- {qid}: {qtext}\n" for qid, qtext in ELEVEN_QUESTIONS)
     + "\n"
 )
+
+_EN_BEFORE_ZH_SECTION_RE = re.compile(
+    r"(?m)^##\s+English\s*$.*?(?=^##\s+中文\s*$)",
+    re.DOTALL,
+)
+
+
+def extract_zh_owner_prompt(text: str) -> str:
+    """Strip the duplicate `## English` section when an owner prompt contains both `## English` and `## 中文`."""
+    if not text:
+        return text
+    return _EN_BEFORE_ZH_SECTION_RE.sub("", text, count=1).strip()
 
 
 def build_eleven_questions_prompt_block(
@@ -40,20 +51,20 @@ def build_eleven_questions_prompt_block(
     trusted_ref: Optional[str] = None,
     rmc_device: Optional[str] = None,
 ) -> str:
-    """Build the deterministic 11-question audit block with explicit Rmc inspection coordinates."""
+    """Build the deterministic Chinese 11-question audit block with explicit Rmc inspection coordinates."""
     device = (rmc_device or os.environ.get("AIMBA_RMC_DEVICE") or "vm-43-ubuntu").strip()
     base_ref = (trusted_ref or "main").strip()
     sha_ref = (release_sha or "HEAD").strip()
     mirror = (os.environ.get("AIMBA_GIT_REFERENCE_REPO") or "").strip()
     lines = [
-        "## Direct Repository Inspection via Rmc (Mandatory Before Answering Q1-Q11)",
-        f"- Rmc Device: `{device}`",
+        "## 通过 Rmc 直接核查仓库（回答 Q1–Q11 前强制执行）",
+        f"- Rmc 设备：`{device}`",
     ]
     if mirror:
-        lines.append(f"- Git Mirror Path: `{mirror}`")
+        lines.append(f"- Git Mirror 路径：`{mirror}`")
     lines.extend([
-        f"- Diff Range: `{base_ref}..{sha_ref}`",
-        f"- Required Action: Use your Rmc tools (`read`, `search`, `exec_command`) on `{device}` to inspect the Included PRs, their linked Issues, raw `git diff {base_ref}..{sha_ref}`, modified source files, and real test/CI logs directly before answering Q1-Q11.",
+        f"- Diff 范围：`{base_ref}..{sha_ref}`",
+        f"- 必做动作：回答 Q1–Q11 之前，必须使用你在 `{device}` 上的 Rmc 工具（`read`、`search`、`exec_command`）直接核查包含的 PR、其关联 Issue、原始 `git diff {base_ref}..{sha_ref}`、修改的源码文件以及真实测试/CI 日志。",
         "",
     ])
     return "\n".join(lines) + "\n" + ELEVEN_QUESTIONS_PROMPT_BLOCK
