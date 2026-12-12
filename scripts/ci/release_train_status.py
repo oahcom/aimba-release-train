@@ -17,7 +17,7 @@ import threading
 import time
 import urllib.parse
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 try:
     from .gh_transient_retry import (
@@ -170,6 +170,39 @@ def _int_list(values: Sequence[Any]) -> List[int]:
     return result
 
 
+def _normalize_ejected_entry(item: Any) -> Optional[Any]:
+    if isinstance(item, dict):
+        try:
+            return {
+                "number": int(item["number"]),
+                "reason": _safe_error(item.get("reason") or "")[:200],
+            }
+        except (KeyError, TypeError, ValueError):
+            return None
+    try:
+        return int(item)
+    except (TypeError, ValueError):
+        return None
+
+
+def _normalize_ejected_prs(ejected_prs: Sequence[Any]) -> List[Any]:
+    result: List[Any] = []
+    for item in ejected_prs or ():
+        normalized = _normalize_ejected_entry(item)
+        if normalized is not None:
+            result.append(normalized)
+    return result
+
+
+def _cleanup_temp_file(tmp: Optional[str]) -> None:
+    if not tmp:
+        return
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+
+
 def write_train_status(
     status_path: Any,
     *,
@@ -187,22 +220,6 @@ def write_train_status(
     path = Path(status_path)
     now = dt.datetime.now(dt.timezone.utc).isoformat()
 
-    ejected = []
-    for item in ejected_prs or ():
-        if isinstance(item, dict):
-            try:
-                ejected.append({
-                    "number": int(item["number"]),
-                    "reason": _safe_error(item.get("reason") or "")[:200],
-                })
-            except (KeyError, TypeError, ValueError):
-                continue
-        else:
-            try:
-                ejected.append(int(item))
-            except (TypeError, ValueError):
-                continue
-
     payload = {
         "schema_version": 1,
         "state": str(state),
@@ -211,7 +228,7 @@ def write_train_status(
         "next_branch": str(next_branch),
         "target_sha": str(target_sha),
         "accepted_prs": _int_list(accepted_prs),
-        "ejected_prs": ejected,
+        "ejected_prs": _normalize_ejected_prs(ejected_prs),
         "error": _safe_error(error),
         "started_at": str(started_at),
         "updated_at": now,
@@ -239,11 +256,7 @@ def _atomic_write_json_unlocked(path: Path, payload: Dict[str, Any]) -> None:
         os.chmod(tmp, 0o644)
         os.replace(tmp, path)
     except Exception:
-        if tmp:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
+        _cleanup_temp_file(tmp)
         raise
 
 
@@ -264,6 +277,51 @@ def _status_io_lock(status_path: Path):
                 os.close(lock_fd)
 
 
+def _build_stale_aborted_payload(
+    live: Dict[str, Any],
+    live_rec: Dict[str, Any],
+) -> Dict[str, Any]:
+    raw_pid = live.get("pid")
+    saved_pid = (
+        int(raw_pid)
+        if raw_pid is not None and not isinstance(raw_pid, bool)
+        else None
+    )
+    return {
+        "schema_version": 1,
+        "state": "aborted",
+        "phase": "stale_pid",
+        "today_branch": str(live.get("today_branch") or ""),
+        "next_branch": str(live.get("next_branch") or ""),
+        "target_sha": str(live.get("target_sha") or ""),
+        "accepted_prs": _int_list(live.get("accepted_prs") or ()),
+        "ejected_prs": live.get("ejected_prs") or [],
+        "error": live_rec["error"],
+        "started_at": str(live.get("started_at") or ""),
+        "updated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "pid": int(saved_pid if saved_pid is not None else os.getpid()),
+    }
+
+
+def _persist_reconciled_stale_status(
+    path: Path,
+    reconciled: Dict[str, Any],
+) -> Optional[Dict[str, Any]]:
+    try:
+        with _status_io_lock(path):
+            live = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(live, dict):
+                return None
+            live_rec = _reconcile_stale_running_payload(live)
+            if live_rec is None:
+                return live
+            payload = _build_stale_aborted_payload(live, live_rec)
+            _atomic_write_json_unlocked(path, payload)
+            return live_rec
+    except Exception:
+        return reconciled
+
+
 def read_train_status(
     status_path: Any,
     *,
@@ -276,41 +334,46 @@ def read_train_status(
             return None
     except Exception:
         return None
-    if check_pid:
-        reconciled = _reconcile_stale_running_payload(data)
-        if reconciled is not None:
-            if reconcile_stale:
-                path = Path(status_path)
-                try:
-                    with _status_io_lock(path):
-                        live = json.loads(path.read_text(encoding="utf-8"))
-                        if not isinstance(live, dict):
-                            return None
-                        live_rec = _reconcile_stale_running_payload(live)
-                        if live_rec is None:
-                            return live
-                        raw_pid = live.get("pid")
-                        saved_pid = int(raw_pid) if raw_pid is not None and not isinstance(raw_pid, bool) else None
-                        payload = {
-                            "schema_version": 1,
-                            "state": "aborted",
-                            "phase": "stale_pid",
-                            "today_branch": str(live.get("today_branch") or ""),
-                            "next_branch": str(live.get("next_branch") or ""),
-                            "target_sha": str(live.get("target_sha") or ""),
-                            "accepted_prs": _int_list(live.get("accepted_prs") or ()),
-                            "ejected_prs": live.get("ejected_prs") or [],
-                            "error": live_rec["error"],
-                            "started_at": str(live.get("started_at") or ""),
-                            "updated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
-                            "pid": int(saved_pid if saved_pid is not None else os.getpid()),
-                        }
-                        _atomic_write_json_unlocked(path, payload)
-                        return live_rec
-                except Exception:
-                    return reconciled
-            return reconciled
-    return data
+    if not check_pid:
+        return data
+    reconciled = _reconcile_stale_running_payload(data)
+    if reconciled is None:
+        return data
+    if reconcile_stale:
+        return _persist_reconciled_stale_status(Path(status_path), reconciled)
+    return reconciled
+
+
+def _block_abort_signals() -> Tuple[Any, Optional[TrainSignalAbort]]:
+    sigs = {signal.SIGTERM, signal.SIGINT}
+    try:
+        if not (
+            hasattr(signal, "pthread_sigmask")
+            and threading.current_thread() is threading.main_thread()
+        ):
+            return None, None
+        return signal.pthread_sigmask(signal.SIG_BLOCK, sigs), None
+    except TrainSignalAbort as sig_exc:
+        if not (
+            hasattr(signal, "pthread_sigmask")
+            and threading.current_thread() is threading.main_thread()
+        ):
+            return None, sig_exc
+        try:
+            return signal.pthread_sigmask(signal.SIG_BLOCK, sigs), sig_exc
+        except (OSError, ValueError):
+            return None, sig_exc
+    except (OSError, ValueError):
+        return None, None
+
+
+def _restore_sigmask(prev_sigmask: Any) -> None:
+    if prev_sigmask is None:
+        return
+    try:
+        signal.pthread_sigmask(signal.SIG_SETMASK, prev_sigmask)
+    except (OSError, ValueError):
+        pass
 
 
 class _TrainStatusScope:
@@ -425,40 +488,33 @@ class _TrainStatusScope:
                     pass
         return self
 
+    def _resolve_exit_final(self, active_exc: Any) -> Optional[Dict[str, Any]]:
+        if active_exc is not None:
+            exc_state = str(getattr(active_exc, "train_state", "") or "").strip()
+            if not exc_state:
+                if isinstance(active_exc, KeyboardInterrupt):
+                    exc_state = "interrupted"
+                elif isinstance(active_exc, (CIQueueTimeoutError, RateLimitExceededError)):
+                    exc_state = "blocked"
+                else:
+                    exc_state = "failed"
+            return {"state": exc_state, "phase": exc_state, "error": str(active_exc)}
+        if self.finished:
+            return self.final
+        return None
+
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
         prev_sigmask = None
         pending_sig: Optional[TrainSignalAbort] = None
         try:
-            try:
-                if hasattr(signal, "pthread_sigmask") and threading.current_thread() is threading.main_thread():
-                    prev_sigmask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGINT})
-            except TrainSignalAbort as sig_exc:
-                pending_sig = sig_exc
-                if hasattr(signal, "pthread_sigmask") and threading.current_thread() is threading.main_thread():
-                    try:
-                        prev_sigmask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGINT})
-                    except (OSError, ValueError):
-                        prev_sigmask = None
-            except (OSError, ValueError):
-                prev_sigmask = None
+            prev_sigmask, pending_sig = _block_abort_signals()
             if self.dry_run or not self.running:
                 if pending_sig is not None:
                     raise pending_sig
                 return False
             active_exc = pending_sig if pending_sig is not None else exc
-            if active_exc is not None:
-                exc_state = str(getattr(active_exc, "train_state", "") or "").strip()
-                if not exc_state:
-                    if isinstance(active_exc, KeyboardInterrupt):
-                        exc_state = "interrupted"
-                    elif isinstance(active_exc, (CIQueueTimeoutError, RateLimitExceededError)):
-                        exc_state = "blocked"
-                    else:
-                        exc_state = "failed"
-                final = {"state": exc_state, "phase": exc_state, "error": str(active_exc)}
-            elif self.finished:
-                final = self.final
-            else:
+            final = self._resolve_exit_final(active_exc)
+            if final is None:
                 return False
             try:
                 write_train_status(
@@ -470,11 +526,7 @@ class _TrainStatusScope:
                 raise pending_sig
         finally:
             self._restore_signal_handlers()
-            if prev_sigmask is not None:
-                try:
-                    signal.pthread_sigmask(signal.SIG_SETMASK, prev_sigmask)
-                except (OSError, ValueError):
-                    pass
+            _restore_sigmask(prev_sigmask)
         return False
 
 
@@ -518,6 +570,90 @@ def _gh_optional(path: str) -> Optional[Any]:
         raise
 
 
+def _resolve_local_train_status(
+    lock_file: str,
+    status_file: Optional[str],
+) -> Tuple[Path, Optional[Dict[str, Any]]]:
+    local_path = Path(status_file) if status_file else status_path_for_lock(lock_file)
+    local = read_train_status(local_path)
+    default_path = Path(DEFAULT_STATUS_FILE)
+    if local is None and not status_file and local_path != default_path:
+        fallback = read_train_status(default_path)
+        if fallback is not None:
+            return default_path, fallback
+    return local_path, local
+
+
+def _has_pending_tx_checkpoint(lock_file: str) -> bool:
+    tx_path = tx_checkpoint_path_for_lock(lock_file)
+    try:
+        os.stat(tx_path)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def _extract_protection_lock_state(protection: Any) -> Tuple[bool, Optional[bool]]:
+    """Extract (today_protected, locked) from GitHub branch protection payload (fail-closed)."""
+    if not isinstance(protection, dict):
+        return False, None
+    lb = protection.get("lock_branch")
+    if isinstance(lb, dict) and isinstance(lb.get("enabled"), bool):
+        return True, lb["enabled"]
+    if isinstance(lb, bool):
+        return True, lb
+    return False, None
+
+
+def _flatten_paginated_comments(comments: Any) -> List[Any]:
+    if not isinstance(comments, list):
+        return []
+    flattened: List[Any] = []
+    for page in comments:
+        if isinstance(page, list):
+            flattened.extend(page)
+        else:
+            flattened.append(page)
+    return flattened
+
+
+def _merge_paginated_check_runs(checks: Any) -> List[Any]:
+    check_pages = checks if isinstance(checks, list) else [checks]
+    merged: List[Any] = []
+    for page in check_pages:
+        if not isinstance(page, dict):
+            continue
+        runs = page.get("check_runs") or []
+        if isinstance(runs, list):
+            merged.extend(runs)
+    return merged
+
+
+def _fetch_preflight_pr_data(repo: str, pr_number: int) -> Dict[str, Any]:
+    pr = _gh_api(f"repos/{repo}/pulls/{int(pr_number)}")
+    comments = _gh_api(
+        f"repos/{repo}/issues/{int(pr_number)}/comments?per_page=100",
+        paginate=True,
+    )
+    sha = str(pr.get("head", {}).get("sha") or "")
+    checks = _gh_api(
+        f"repos/{repo}/commits/{sha}/check-runs?per_page=100",
+        paginate=True,
+    )
+    return {
+        "number": pr.get("number"),
+        "head_sha": sha,
+        "base_branch": pr.get("base", {}).get("ref"),
+        "state": pr.get("state"),
+        "is_draft": pr.get("draft"),
+        "labels": pr.get("labels") or [],
+        "comments": _flatten_paginated_comments(comments),
+        "check_runs": _merge_paginated_check_runs(checks),
+    }
+
+
 def run_preflight(
     repo: str,
     *,
@@ -531,33 +667,8 @@ def run_preflight(
     today, nxt = rt.daily_release_branches(now)
     tag = rt.daily_release_tag(now)
 
-    local_path = (
-        Path(status_file)
-        if status_file
-        else status_path_for_lock(lock_file)
-    )
-    local = read_train_status(local_path)
-
-    default_path = Path(DEFAULT_STATUS_FILE)
-    if (
-        local is None
-        and not status_file
-        and local_path != default_path
-    ):
-        fallback = read_train_status(default_path)
-        if fallback is not None:
-            local = fallback
-            local_path = default_path
-
-    tx_path = tx_checkpoint_path_for_lock(lock_file)
-    try:
-        os.stat(tx_path)
-    except FileNotFoundError:
-        recovery_pending = False
-    except OSError:
-        recovery_pending = True
-    else:
-        recovery_pending = True
+    local_path, local = _resolve_local_train_status(lock_file, status_file)
+    recovery_pending = _has_pending_tx_checkpoint(lock_file)
 
     tag_ref = _gh_optional(f"repos/{repo}/git/ref/tags/{tag}")
     protection = _gh_optional(
@@ -584,18 +695,7 @@ def run_preflight(
         for ref in (refs or [])
     )
 
-    # GitHub returns lock_branch as {"enabled": bool} (or bool in tests).
-    # Missing or unreadable protection on an existing branch MUST fail closed.
-    today_protected = False
-    locked: Optional[bool] = None
-    if isinstance(protection, dict):
-        lb = protection.get("lock_branch")
-        if isinstance(lb, dict) and isinstance(lb.get("enabled"), bool):
-            today_protected = True
-            locked = lb["enabled"]
-        elif isinstance(lb, bool):
-            today_protected = True
-            locked = lb
+    today_protected, locked = _extract_protection_lock_state(protection)
 
     train = classify_train_state(
         today_branch=today,
@@ -619,48 +719,7 @@ def run_preflight(
     }
 
     if pr_number is not None:
-        pr = _gh_api(f"repos/{repo}/pulls/{int(pr_number)}")
-        comments = _gh_api(
-            f"repos/{repo}/issues/{int(pr_number)}/comments?per_page=100",
-            paginate=True,
-        )
-        sha = str(pr.get("head", {}).get("sha") or "")
-        checks = _gh_api(
-            f"repos/{repo}/commits/{sha}/check-runs?per_page=100",
-            paginate=True,
-        )
-
-        comment_pages = (
-            comments
-            if isinstance(comments, list)
-            else []
-        )
-        flattened_comments = []
-        for page in comment_pages:
-            if isinstance(page, list):
-                flattened_comments.extend(page)
-            else:
-                flattened_comments.append(page)
-
-        check_pages = checks if isinstance(checks, list) else [checks]
-        merged_check_runs = []
-        for page in check_pages:
-            if isinstance(page, dict):
-                runs = page.get("check_runs") or []
-                if isinstance(runs, list):
-                    merged_check_runs.extend(runs)
-
-        pr_data = {
-            "number": pr.get("number"),
-            "head_sha": sha,
-            "base_branch": pr.get("base", {}).get("ref"),
-            "state": pr.get("state"),
-            "is_draft": pr.get("draft"),
-            "labels": pr.get("labels") or [],
-            "comments": flattened_comments,
-            "check_runs": merged_check_runs,
-        }
-
+        pr_data = _fetch_preflight_pr_data(repo, pr_number)
         result["boarding"] = evaluate_pr_boarding(
             pr_data,
             train_state=train,
