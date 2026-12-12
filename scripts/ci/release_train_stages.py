@@ -3,10 +3,11 @@ from __future__ import annotations
 
 import os
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from release_train_issue_close import make_github_issue_verifier
 
 
 @dataclass(frozen=True)
@@ -42,11 +43,15 @@ class ApprovalStageResult:
     last_good_sha: str; accepted: Tuple[int, ...]; approval_decision: Any
     approval_diagnostics: Tuple[Dict[str, Any], ...]; impacted_module_owners: Tuple[str, ...]
     chief_owner: str; already_promoted: bool; release_tag: Optional[str]
+    today_branch_converged: bool = True
+    issue_close_summary: Dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
 class PromotionStageResult:
     promoted: bool; release_tag: Optional[str]
+    today_branch_converged: bool = True
+    issue_close_summary: Dict[str, Any] = field(default_factory=dict)
 
 
 class BranchUnlockGuard:
@@ -134,7 +139,14 @@ def stage_preflight_and_branch(
             ug.active_required = rt.load_required_checks()
             release_guard.callback(ug.unlock_if_unpromoted)
     prs = gh.list_ready_prs(today_branch=tb if sel.today_branch_exists else None)
-    elig, skip = rt.select_eligible_prs(prs, require_review_evidence=cfg.require_review_evidence, session_verifier=sv)
+    elig, skip = rt.select_eligible_prs(
+        prs,
+        require_review_evidence=cfg.require_review_evidence,
+        session_verifier=sv,
+        require_linked_issue=True,
+        issue_verifier=make_github_issue_verifier(gh),
+        repo_name=cfg.repo,
+    )
     return PreflightContext(cfg, gh, sel, td, tnow, tb, nb, rt.daily_release_tag(tnow), sel.today_branch_exists, sv, isv, tuple(elig), tuple(skip)), ug
 
 
@@ -180,10 +192,16 @@ def stage_promotion_and_rotation(
     on_promotion_started: Callable[[], None], ejected: List[Dict[str, Any]], rt: Any,
 ) -> PromotionStageResult:
     if ap.already_promoted:
-        return PromotionStageResult(True, ap.release_tag)
+        return PromotionStageResult(
+            True,
+            ap.release_tag,
+            today_branch_converged=bool(ap.today_branch_converged),
+            issue_close_summary=dict(ap.issue_close_summary or {}),
+        )
     dec = ap.approval_decision
     if pf.config.require_review_evidence or dec is None or not dec.approved or ap.last_good_sha == au.main_sha:
         return PromotionStageResult(False, None)
+    phase2_meta: Dict[str, Any] = {}
     tag = rt.execute_phase2_promotion_with_toctou(
         pf.gh, pf.config.repo, au.tmpdir, pf.config.lock_path, tag_base=pf.tag_base,
         today_branch=pf.today_branch, next_branch=pf.next_branch, main_sha=au.main_sha,
@@ -193,5 +211,11 @@ def stage_promotion_and_rotation(
         format_release_notes_fn=rt.format_release_notes, run_phase2_promotion_fn=rt.run_phase2_promotion,
         retarget_open_prs_fn=rt.retarget_open_prs, write_tx_checkpoint_fn=rt._write_tx_checkpoint,
         clear_tx_checkpoint_fn=rt._clear_tx_checkpoint,
+        phase2_meta_out=phase2_meta,
     )
-    return PromotionStageResult(True, tag)
+    return PromotionStageResult(
+        True,
+        tag,
+        today_branch_converged=bool(phase2_meta.get("today_branch_converged", True)),
+        issue_close_summary=dict(phase2_meta.get("issue_close_summary") or {}),
+    )
