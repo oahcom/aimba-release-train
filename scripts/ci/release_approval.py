@@ -32,18 +32,22 @@ from typing import Any, Callable, Mapping, Sequence
 try:
     from scripts.ci.release_approval_roster import (
         ALLOWED_ROSTER_STATUSES as _ALLOWED_ROSTER_STATUSES,
+        assert_no_orphan_paths,
         build_release_train_context_line as _build_release_train_context_line,
         build_stage1_prior_approvals_block as _build_stage1_prior_approvals_block,
         build_stage1_roster_block as _build_stage1_roster_block,
+        find_orphan_paths,
         map_changed_paths_to_owners,
         sanitize_path_for_prompt,
     )
 except ImportError:
     from release_approval_roster import (  # type: ignore[no-redef]
         ALLOWED_ROSTER_STATUSES as _ALLOWED_ROSTER_STATUSES,
+        assert_no_orphan_paths,
         build_release_train_context_line as _build_release_train_context_line,
         build_stage1_prior_approvals_block as _build_stage1_prior_approvals_block,
         build_stage1_roster_block as _build_stage1_roster_block,
+        find_orphan_paths,
         map_changed_paths_to_owners,
         sanitize_path_for_prompt,
     )
@@ -185,11 +189,39 @@ def _read_repo_file(repo_root: Path, rel_path: str, *, trusted_ref: str | None =
     return target.read_text(encoding="utf-8")
 
 
+def _validate_release_owners_config(data: Any, source: str) -> dict[str, Any]:
+    """Fail-closed schema validation for release-owners.json (v1 & v2)."""
+    if not isinstance(data, dict):
+        raise ValueError(f"Invalid release owners config ({source}): expected JSON object")
+    owners = data.get("owners")
+    chief = data.get("chief_owner")
+    if not isinstance(owners, dict) or not owners or not isinstance(chief, str) or not chief.strip():
+        raise ValueError(f"Invalid release owners config ({source}): missing owners or chief_owner")
+    schema_version = data.get("schema_version", 1)
+    if schema_version not in (1, 2) or isinstance(schema_version, bool):
+        raise ValueError(f"Unsupported release owners schema_version ({source}): {schema_version!r}")
+    for oid, spec in owners.items():
+        if not isinstance(spec, dict):
+            raise ValueError(f"Invalid owner entry {oid!r} ({source}): expected object")
+        for list_key in ("path_prefixes", "root_files", "bilateral_path_keywords", "trigger_extensions"):
+            if list_key in spec:
+                val = spec[list_key]
+                if not isinstance(val, list) or not all(isinstance(x, str) and x.strip() for x in val):
+                    raise ValueError(f"Invalid {list_key} for owner {oid!r} ({source})")
+    if schema_version == 2:
+        upper_keys = {str(k).upper(): v for k, v in owners.items()}
+        if chief.strip().upper() not in upper_keys:
+            raise ValueError(f"Invalid v2 release owners config ({source}): chief_owner {chief!r} not in owners")
+        if "J" not in upper_keys or "K" not in upper_keys:
+            raise ValueError(f"Invalid v2 release owners config ({source}): Owner J and Owner K are required")
+        if upper_keys["K"].get("cross_cutting") is not True:
+            raise ValueError(f"Invalid v2 release owners config ({source}): Owner K must set cross_cutting=true")
+    return data
+
+
 def load_release_owners(config_path: Path = DEFAULT_CONFIG_PATH) -> dict[str, Any]:
     data = json.loads(Path(config_path).read_text(encoding="utf-8"))
-    if not isinstance(data, dict) or "owners" not in data or "chief_owner" not in data:
-        raise ValueError(f"Invalid release owners config: {config_path}")
-    return data
+    return _validate_release_owners_config(data, str(config_path))
 
 
 def load_release_owners_from_git(
@@ -200,9 +232,7 @@ def load_release_owners_from_git(
     """Load release-owners.json strictly from a trusted Git ref (e.g. main_sha)."""
     raw = _read_repo_file(repo_root, rel_path, trusted_ref=ref)
     data = json.loads(raw)
-    if not isinstance(data, dict) or "owners" not in data or "chief_owner" not in data:
-        raise ValueError(f"Invalid release owners config at {ref}:{rel_path}")
-    return data
+    return _validate_release_owners_config(data, f"{ref}:{rel_path}")
 
 
 def resolve_impacted_owners(
@@ -233,6 +263,8 @@ def build_owner_review_prompt(
     source_release_branch: str | None = None,
     integrated_pr_numbers: Sequence[int] = (),
     domain_scoped: bool = False,
+    base_sha: str | None = None,
+    slim_prompt: bool = False,
 ) -> str:
     """Build a self-contained cold-start ChatGPT prompt prepending Global Contract v2 and the owner baseline prompt.
 
@@ -321,8 +353,9 @@ def build_owner_review_prompt(
         f"- Role: Owner {owner_id} — {role}\n"
         f"- Candidate Branch: `{release_branch}`\n"
         f"- Candidate HEAD SHA (must match verbatim): `{release_sha}`\n"
-        f"- Included PRs: {pr_list}\n\n"
-        f"{_build_release_train_context_line(release_branch=release_branch, pr_numbers=pr_numbers, integrated_pr_numbers=integrated_pr_numbers, baseline_only=baseline_only, partial_batch=partial_batch, source_release_branch=source_release_branch)}"
+        + (f"- Exact Diff Range (`base..head`): `{base_sha}..{release_sha}`\n" if base_sha else "")
+        + f"- Included PRs: {pr_list}\n\n"
+        + f"{_build_release_train_context_line(release_branch=release_branch, pr_numbers=pr_numbers, integrated_pr_numbers=integrated_pr_numbers, baseline_only=baseline_only, partial_batch=partial_batch, source_release_branch=source_release_branch)}"
     )
     core_footer_block = (
         f"## Anti-Bias & Independent Verification\n"
@@ -330,6 +363,8 @@ def build_owner_review_prompt(
         f"- Do NOT anchor on green CI checks, prior Stage 1 approvals, or another owner's conclusions; independently validate every material claim.\n"
         f"- Independently verify cross-PR semantic conflicts, architecture and security invariants, edge cases, reversibility/rollback safety, and test blind spots.\n"
         f"- Verify that each PR understands and preserves original code design intent, boundary contracts, and defensive guards (or explicitly justifies intentional contract evolution); reject symptom-only patches that silently weaken invariants.\n"
+        f"- Cross-Repo Business-Domain Responsibility: path prefixes are baseline trigger signals only, NEVER visibility boundaries; inspect your business domain across the full repository.\n"
+        f"- Anti-Over-Engineering & Anti-Scaffolding Gate: block ONLY P1 structural complexity (unnecessary scaffolding, dead abstractions, patch-on-patch workarounds, duplicated retry/account-switching logic that belongs in `so-mcp`); NEVER reject for style or formatting NITs.\n"
         f"- Cite exact repository file paths, symbols, or named invariants in `summary` so the rationale is concrete and auditable.\n"
         f"- Reject and populate exact offending PR numbers in `rejected_prs` if ANY real defect or material unverified risk exists; do not approve on absence of a reproduced failure.\n\n"
         f"## Baseline Noise & Legacy Process Scope (Non-Blocking)\n"
@@ -357,6 +392,13 @@ def build_owner_review_prompt(
         f"rejected_prs: <comma-separated PR numbers if REJECT, or batch_block for unattributable whole-batch block, else none>\n"
         f"summary: <concise one-line rationale>\n"
     )
+    diff_cap = 2000 if (slim_prompt or base_sha) else 6000
+    effective_diff_body = effective_diff[:diff_cap]
+    if base_sha and not effective_diff_body.strip():
+        effective_diff_body = (
+            f"(Slim prompt: inspect exact git range `{base_sha}..{release_sha}` and Included PRs {pr_list}; "
+            "raw diff intentionally omitted.)"
+        )
     budget_result = enforce_owner_prompt_byte_budget(
         global_contract=global_contract,
         baseline_prompt=baseline_prompt,
@@ -366,13 +408,50 @@ def build_owner_review_prompt(
         files_header=f"## Changed Files (`main..{release_branch}`)\n",
         files_body=files_preview,
         diff_header="## Diff Summary\n",
-        diff_body=effective_diff[:6000],
+        diff_body=effective_diff_body,
         core_footer_block=core_footer_block,
     )
     prompt_text = budget_result.prompt_text
     if scope_result is not None:
         log_domain_prompt_scope(scope_result, prompt_text, budget_result=budget_result)
     return prompt_text
+
+
+def build_pr_review_prompt(
+    *,
+    repo: str,
+    pr_number: int,
+    base_sha: str,
+    head_sha: str,
+    changed_files: Sequence[str],
+    pr_title: str = "",
+    impacted_owners: Sequence[str] = (),
+) -> str:
+    """Build a slim, drift-free Layer 1 PR review prompt shared by release-train and opt-in preflight CLI."""
+    files_list = "\n".join(f"- `{sanitize_path_for_prompt(f)}`" for f in changed_files[:80])
+    if len(changed_files) > 80:
+        files_list += f"\n- ... (+{len(changed_files) - 80} more files)"
+    if not files_list:
+        files_list = "- (none)"
+    owners_line = ", ".join(f"Owner {o}" for o in impacted_owners) if impacted_owners else "(none)"
+    title_line = f"- Title: {sanitize_path_for_prompt(pr_title)}\n" if pr_title else ""
+    return (
+        f"# Layer 1 Independent PR Review — {repo} PR #{pr_number}\n"
+        f"{title_line}"
+        f"- Exact Diff Range (`base..head`): `{base_sha}..{head_sha}`\n"
+        f"- Candidate HEAD SHA (must match verbatim): `{head_sha}`\n"
+        f"- Impacted Stage 1 Owners: {owners_line}\n\n"
+        f"## Changed Files ({len(changed_files)})\n"
+        f"{files_list}\n\n"
+        "## Review Rules (Slim Prompt — Inspect Exact `base..head` Range)\n"
+        "- Inspect the exact commit range above directly; raw diffs are intentionally omitted to keep signal high.\n"
+        "- Cross-Repo Business-Domain Responsibility: verify invariants, callers, tests, and contracts across the full repo.\n"
+        "- Anti-Over-Engineering & Anti-Scaffolding Gate: flag ONLY P1 structural complexity, unnecessary scaffolding, "
+        "dead abstractions, patch-on-patch workarounds, or duplicated retry/account-switching logic (retries stay in `so-mcp`); "
+        "do NOT block on style NITs.\n"
+        "- Cite exact file paths, symbols, or line invariants for any finding.\n"
+        "- Output clear `VERDICT: APPROVE` or `VERDICT: REQUEST_CHANGES` bound to `head_sha`.\n"
+    )
 
 
 def _parse_single_approval_block(
