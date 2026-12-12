@@ -227,6 +227,7 @@ def run_decoupled_promotion_with_owner_gate(
     partial_batch: bool = False,
     integrated_commit_shas: Optional[Dict[int, str]] = None,
     preverified_ci_shas: Optional[Sequence[str]] = None,
+    phase2_meta_out: Optional[Dict[str, Any]] = None,
 ) -> Tuple[str, List[int], Any, List[Dict[str, Any]], List[str], str, Optional[str], bool]:
     """Bind A-I owner approval to the exact prepared split SHA and run decoupled Phase 2."""
     approval_decision: Any = None
@@ -300,6 +301,13 @@ def run_decoupled_promotion_with_owner_gate(
         elif item.stage == "owner_reject" and item.pr_number in integrated_nums:
             rejected_integrated_prs.append(item.pr_number)
         elif item.pr_number in integrated_nums:
+            if item.stage == "owner_reject_cascade":
+                print(
+                    f"WARNING: deferring integrated PR #{item.pr_number} without release-ejected label ({reason})",
+                    file=sys.stderr,
+                )
+                ejected.append({"number": item.pr_number, "reason": reason})
+                continue
             if "merge_back_conflict_with_release_branch" in str(item.reason or ""):
                 print(
                     f"WARNING: deferring integrated PR #{item.pr_number} without release-ejected label ({reason})",
@@ -326,6 +334,13 @@ def run_decoupled_promotion_with_owner_gate(
     if skipped is not None:
         for pr_num in split_result.skipped_idempotent_prs:
             skipped.append((pr_num, "already_promoted_patch_id"))
+    if phase2_meta_out is not None:
+        phase2_meta_out["today_branch_converged"] = bool(
+            getattr(split_result, "today_branch_converged", True)
+        )
+        phase2_meta_out["issue_close_summary"] = dict(
+            getattr(split_result, "issue_close_summary", None) or {}
+        )
     final_sha = split_result.promoted_main if split_result.promoted else last_good_sha
     return (
         final_sha, accepted, approval_decision, approval_diagnostics,
