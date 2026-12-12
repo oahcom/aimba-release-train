@@ -200,12 +200,11 @@ def recover_phase2_checkpoint(
             target_sha=str(pending_tx["target_sha"]),
         )
         return {
-            "mode": "recovered_phase2", "repo": repo,
-            "today_branch": pending_tx["today_branch"],
-            "next_branch": pending_tx.get("next_branch") or "",
-            "release_tag": rec_tag,
-            "main_before": pending_tx["main_before"],
-            "main_after": pending_tx["target_sha"], "promoted": True,
+            "mode": "recovered_phase2", "repo": repo, "today_branch": pending_tx["today_branch"],
+            "next_branch": pending_tx.get("next_branch") or "", "release_tag": rec_tag,
+            "main_before": pending_tx["main_before"], "main_after": pending_tx["target_sha"],
+            "promoted": True, "today_branch_converged": bool(pending_tx.get("today_branch_converged", True)),
+            "issue_close_summary": pending_tx.get("issue_close_summary") or {},
         }
 
 
@@ -232,6 +231,7 @@ def execute_phase2_promotion_with_toctou(
     retarget_open_prs_fn: Callable[..., Any] = retarget_open_prs,
     write_tx_checkpoint_fn: Callable[..., Any] = _write_tx_checkpoint,
     clear_tx_checkpoint_fn: Callable[..., Any] = _clear_tx_checkpoint,
+    phase2_meta_out: Optional[Dict[str, Any]] = None,
 ) -> str:
     """Verify origin/main TOCTOU guard, persist Phase 2 tx checkpoint, and promote official branches."""
     notes = format_release_notes_fn(
@@ -240,10 +240,7 @@ def execute_phase2_promotion_with_toctou(
         accepted=accepted, ejected=ejected, skipped=skipped,
     )
     approval_lines = ["", "## Canonical Owner Approvals (B-I -> A)", ""]
-    for ap in approval_decision.approvals:
-        approval_lines.append(
-            f"- Owner `{ap.owner}`: `{ap.verdict}` (session `{ap.session_id}`) — {ap.summary}"
-        )
+    approval_lines.extend(f"- Owner `{ap.owner}`: `{ap.verdict}` (session `{ap.session_id}`) — {ap.summary}" for ap in approval_decision.approvals)
     full_notes = notes + "\n".join(approval_lines) + "\n"
     # TOCTOU guard: verify origin/main has not moved during approval
     gh._git_remote(["fetch", "origin", "main"], cwd=tmpdir)
@@ -261,10 +258,13 @@ def execute_phase2_promotion_with_toctou(
     }
     write_tx_checkpoint_fn(lock_path, phase2_tx)
     on_promotion_started()
-    return run_phase2_promotion_fn(
-        gh, tmpdir, phase2_tx, lock_path, active_required,
-        write_tx_checkpoint_fn, clear_tx_checkpoint_fn, retarget_open_prs_fn,
+    release_tag = run_phase2_promotion_fn(
+        gh, tmpdir, phase2_tx, lock_path, active_required, write_tx_checkpoint_fn, clear_tx_checkpoint_fn, retarget_open_prs_fn,
     )
+    if phase2_meta_out is not None:
+        phase2_meta_out["today_branch_converged"] = bool(phase2_tx.get("today_branch_converged", True))
+        phase2_meta_out["issue_close_summary"] = dict(phase2_tx.get("issue_close_summary") or {})
+    return release_tag
 
 
 def _maybe_create_today_branch(
