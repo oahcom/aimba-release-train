@@ -109,6 +109,9 @@ from release_train_phase2 import (
 )
 from release_train_promotion_isolation import CIQueueTimeoutError
 from release_train_promotion_entry import promote_approved_candidates, run_decoupled_promotion_with_owner_gate
+from release_train_preflight import (
+    audit_and_clean_stale_staging_branches, managed_temp_workspace, release_flock_safely, run_startup_preflight,
+)
 from chatgpt_eval_dispatch import _resolve_baseline_digest_path, _verify_baseline_digest
 from release_train_selection import (
     BLOCKING_LABELS, CST, CandidatePR, EJECTED_LABEL, READY_LABEL, REQUIRED_CHECKS, REQUIRED_CHECKS_APP_ID,
@@ -186,14 +189,15 @@ def run_release_train(
     lock_fd = _open_lock_file(lock_path)
     with (
         os.fdopen(lock_fd, "r+", encoding="utf-8") as lf,
+        contextlib.ExitStack() as release_guard,
         rts.train_status_scope(
             lock_file, dry_run=dry_run, status_file=status_file
         ) as _train_status,
-        contextlib.ExitStack() as release_guard,
     ):
         _acquire_flock_with_retry(
             lf.fileno(), lock_file=lock_file, timeout_seconds=30.0
         )
+        release_guard.callback(release_flock_safely, lf.fileno())
         _write_lock_metadata(lf.fileno())
         _train_status.reconcile_stale()
 
@@ -233,7 +237,7 @@ def run_release_train(
         gh.set_branch_lock("main", True)
 
         ejected: List[Dict[str, Any]] = []
-        with tempfile.TemporaryDirectory(prefix="aimba-release-train-") as tmpdir, contextlib.ExitStack() as staging_guard:
+        with managed_temp_workspace(prefix="aimba-release-train-") as tmpdir, contextlib.ExitStack() as staging_guard:
             main_sha, active_required, staging_branch, staging_lease = prepare_staging_workspace(
                 preflight, tmpdir=tmpdir, unlock_guard=unlock_guard, staging_guard=staging_guard, rt=_THIS_MODULE,
             )
