@@ -327,6 +327,60 @@ class TestGeminiReceiptSecurityRegressions(unittest.TestCase):
                         self.assertEqual(loaded, secret)
                         self.assertEqual(status, "ok")
 
+    def test_hmac_key_loader_rejects_fifo_nonblocking_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fifo_path = Path(td) / "hmac.fifo"
+            os.mkfifo(fifo_path, 0o600)
+            os.chmod(fifo_path, 0o600)
+            key, reason = gpr.load_gemini_receipt_hmac_key(fifo_path)
+            self.assertIsNone(key)
+            self.assertIn("regular file", reason)
+
+    def test_hmac_key_loader_rejects_directory_path_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            dir_path = Path(td) / "hmac-dir"
+            dir_path.mkdir(mode=0o700)
+            key, reason = gpr.load_gemini_receipt_hmac_key(dir_path)
+            self.assertIsNone(key)
+            self.assertIn("regular file", reason)
+
+    def test_hmac_key_loader_rejects_oversized_key_file_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            oversized = root / "oversized.key"
+            oversized.write_bytes(b"k" * (gpr._MAX_HMAC_KEY_FILE_BYTES + 1))
+            os.chmod(oversized, 0o600)
+
+            # 1. Rejected before read via st_size check
+            key, reason = gpr.load_gemini_receipt_hmac_key(oversized)
+            self.assertIsNone(key)
+            self.assertIn("exceeds maximum size", reason)
+
+            # 2. Rejected by bounded read loop even if fstat reports a smaller st_size
+            real_fstat = os.fstat
+
+            def _fstat_small_size(fd: int) -> os.stat_result:
+                st = real_fstat(fd)
+                return os.stat_result(
+                    (
+                        st.st_mode,
+                        st.st_ino,
+                        st.st_dev,
+                        st.st_nlink,
+                        st.st_uid,
+                        st.st_gid,
+                        128,
+                        st.st_atime,
+                        st.st_mtime,
+                        st.st_ctime,
+                    )
+                )
+
+            with mock.patch("release_train_gemini_pr_receipts.os.fstat", side_effect=_fstat_small_size):
+                key_stream, reason_stream = gpr.load_gemini_receipt_hmac_key(oversized)
+            self.assertIsNone(key_stream)
+            self.assertIn("exceeds maximum size", reason_stream)
+
 
 if __name__ == "__main__":
     unittest.main()

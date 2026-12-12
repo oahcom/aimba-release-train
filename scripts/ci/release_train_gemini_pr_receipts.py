@@ -40,7 +40,7 @@ def load_gemini_receipt_hmac_key(hmac_key_file: Optional[Path] = None) -> Tuple[
     """Fail-Closed loader for the external Gemini PR receipt HMAC-SHA256 key (0400/0600 regular file)."""
     raw_path = str(hmac_key_file) if hmac_key_file is not None else os.environ.get(HMAC_KEY_FILE_ENV, "").strip()
     key_path = Path(raw_path or DEFAULT_HMAC_KEY_FILE)
-    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(str(key_path), open_flags)
     except OSError as exc:
@@ -58,14 +58,25 @@ def load_gemini_receipt_hmac_key(hmac_key_file: Optional[Path] = None) -> Tuple[
                 None,
                 f"gemini receipt HMAC key file {key_path} owner uid {st.st_uid} untrusted (expected 0 or {euid})",
             )
+        if st.st_size > _MAX_HMAC_KEY_FILE_BYTES:
+            return (
+                None,
+                f"gemini receipt HMAC key file {key_path} exceeds maximum size ({_MAX_HMAC_KEY_FILE_BYTES} bytes)",
+            )
         chunks = []
-        remaining = _MAX_HMAC_KEY_FILE_BYTES
-        while remaining > 0:
-            chunk = os.read(fd, remaining)
+        total_read = 0
+        max_read = _MAX_HMAC_KEY_FILE_BYTES + 1
+        while total_read < max_read:
+            chunk = os.read(fd, max_read - total_read)
             if not chunk:
                 break
             chunks.append(chunk)
-            remaining -= len(chunk)
+            total_read += len(chunk)
+        if total_read > _MAX_HMAC_KEY_FILE_BYTES:
+            return (
+                None,
+                f"gemini receipt HMAC key file {key_path} exceeds maximum size ({_MAX_HMAC_KEY_FILE_BYTES} bytes)",
+            )
     except OSError as exc:
         return None, f"gemini receipt HMAC key read error at {key_path}: {exc}"
     finally:
