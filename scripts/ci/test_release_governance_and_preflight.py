@@ -169,6 +169,55 @@ class TestGovernanceAndPreflight(unittest.TestCase):
         self.assertEqual(captured.get("base_sha"), "1" * 40)
         self.assertTrue(captured.get("slim_prompt"))
 
+    def test_baseline_noise_scope_tightened_fail_closed_and_within_budget(self) -> None:
+        hard_floor = (
+            'ANY security, contract, gate/CI, invariant, or P1 structural complexity defect '
+            'introduced or touched by this batch (including any P0/P1 defect excused under a '
+            '"legacy" or "pre-existing" label) MUST still trigger a strict Fail-Closed `REJECT`.'
+        )
+        for owner_id in ("A", "I", "J", "K"):
+            prompt = ra.build_owner_review_prompt(
+                REPO_ROOT,
+                owner_id,
+                self.config,
+                release_branch="release/2026-12-12",
+                release_sha="a" * 40,
+                pr_numbers=(4056,),
+                changed_files=("scripts/ci/release_approval.py",),
+                diff_summary="",
+                base_sha="b" * 40,
+                slim_prompt=True,
+            )
+            self.assertIn("## Baseline Noise & Legacy Process Scope (Non-Blocking)", prompt)
+            self.assertIn(
+                "The baseline-noise exemptions below apply ONLY to pre-existing historical noise completely unrelated to this batch's diff",
+                prompt,
+            )
+            self.assertIn("Separate Conditional Process Exemption (Stage 1):", prompt)
+            self.assertIn("Fail-Closed Hard Floor", prompt)
+            self.assertIn(hard_floor, prompt)
+            self.assertLess(len(prompt.encode("utf-8")), 28000)
+
+        # Non-slim + multi-file/large-diff budget compression must still preserve Hard Floor
+        many_files = tuple(f"scripts/ci/module_{i:03d}.py" for i in range(250))
+        large_diff = "\n".join(f"+ line {i} " + ("x" * 120) for i in range(120))
+        compressed_prompt = ra.build_owner_review_prompt(
+            REPO_ROOT,
+            "A",
+            self.config,
+            release_branch="release/2026-12-12",
+            release_sha="a" * 40,
+            pr_numbers=(4056, 4057, 4058),
+            changed_files=many_files,
+            diff_summary=large_diff,
+            base_sha="",
+            slim_prompt=False,
+        )
+        self.assertIn("Fail-Closed Hard Floor", compressed_prompt)
+        self.assertIn(hard_floor, compressed_prompt)
+        self.assertIn("Separate Conditional Process Exemption (Stage 1):", compressed_prompt)
+        self.assertLessEqual(len(compressed_prompt.encode("utf-8")), 28000)
+
 
 if __name__ == "__main__":
     unittest.main()
