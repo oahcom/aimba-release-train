@@ -6,6 +6,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -58,6 +59,157 @@ def _lookup_reusable_owner_approval(
     if reused is not None:
         return reused, "sqlite_exact"
     return None, ""
+
+
+def _try_reuse_owner_approval(
+    *,
+    session_db: str,
+    last_good_sha: str,
+    owner_id: str,
+    prompt: str,
+    prompt_sha: str,
+    forbidden_sessions: Sequence[str],
+    verify_owner_session_fn: Callable[..., Tuple[bool, str]],
+    find_verified_owner_session_fn: Callable[..., Optional[Any]],
+    use_canonical_receipt_reuse: bool,
+) -> Optional[Any]:
+    """Return verified APPROVE from SQLite/receipts and log reuse to stderr, or None."""
+    reused, reuse_via = _lookup_reusable_owner_approval(
+        session_db=session_db,
+        last_good_sha=last_good_sha,
+        owner_id=owner_id,
+        prompt=prompt,
+        prompt_sha=prompt_sha,
+        forbidden_sessions=forbidden_sessions,
+        verify_owner_session_fn=verify_owner_session_fn,
+        find_verified_owner_session_fn=find_verified_owner_session_fn,
+        use_canonical_receipt_reuse=use_canonical_receipt_reuse,
+    )
+    if reused is not None and reused.verdict == "APPROVE":
+        print(
+            f"[release-train] reused verified Owner {owner_id} APPROVE from SQLite ({reuse_via}, "
+            f"sha={last_good_sha[:12]}, session={reused.session_id})",
+            file=sys.stderr,
+        )
+        return reused
+    return None
+
+
+def _partition_stage1_owners(
+    *,
+    owner_prompts: Sequence[Tuple[str, str]],
+    last_good_sha: str,
+    session_db: str,
+    base_forbidden_sessions: Sequence[str],
+    verify_owner_session_fn: Callable[..., Tuple[bool, str]],
+    find_verified_owner_session_fn: Callable[..., Optional[Any]],
+    use_canonical_receipt_reuse: bool,
+) -> Tuple[Dict[str, Tuple[Optional[Any], Optional[Dict[str, Any]]]], List[Tuple[str, str, str]]]:
+    """Resolve reusable Stage 1 approvals sequentially and return (results, pending)."""
+    results: Dict[str, Tuple[Optional[Any], Optional[Dict[str, Any]]]] = {}
+    active_forbidden = list(base_forbidden_sessions)
+    pending: List[Tuple[str, str, str]] = []
+    for oid, prompt in owner_prompts:
+        prompt_sha = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+        reused = _try_reuse_owner_approval(
+            session_db=session_db,
+            last_good_sha=last_good_sha,
+            owner_id=oid,
+            prompt=prompt,
+            prompt_sha=prompt_sha,
+            forbidden_sessions=active_forbidden,
+            verify_owner_session_fn=verify_owner_session_fn,
+            find_verified_owner_session_fn=find_verified_owner_session_fn,
+            use_canonical_receipt_reuse=use_canonical_receipt_reuse,
+        )
+        if reused is not None:
+            results[oid] = (reused, None)
+            active_forbidden.append(reused.session_id)
+        else:
+            pending.append((oid, prompt, prompt_sha))
+    return results, pending
+
+
+def _cancel_pending_futures(futures: Sequence[Any], *, exclude: Any = None) -> None:
+    """Best-effort cancel all futures except optional exclude."""
+    for fut in futures:
+        if fut is not exclude:
+            fut.cancel()
+
+
+def _run_stage1_owner_task(
+    abort_event: threading.Event,
+    dispatch_one: Callable[..., Tuple[Optional[Any], Optional[Dict[str, Any]]]],
+    oid: str,
+    prompt: str,
+    prompt_sha: str,
+) -> Tuple[Optional[Any], Optional[Dict[str, Any]]]:
+    """Execute one Stage 1 owner dispatch unless aborted, signalling abort on any BaseException."""
+    if abort_event.is_set():
+        return None, None
+    try:
+        return dispatch_one(owner_id=oid, prompt=prompt, prompt_sha=prompt_sha)
+    except BaseException:
+        abort_event.set()
+        raise
+
+
+def _collect_completed_future(
+    fut: Any,
+    abort_event: threading.Event,
+) -> Tuple[Optional[Tuple[Optional[Any], Optional[Dict[str, Any]]]], Optional[Exception]]:
+    """Collect one completed future; catch Exception and signal abort, let non-Exception BaseException propagate."""
+    try:
+        return fut.result(), None
+    except Exception as exc:
+        abort_event.set()
+        return None, exc
+
+
+def _drain_parallel_futures(
+    fut_to_oid: Dict[Any, str],
+    abort_event: threading.Event,
+) -> Tuple[Dict[str, Tuple[Optional[Any], Optional[Dict[str, Any]]]], Optional[Exception]]:
+    """Drain completed futures, recording results or the first Exception and cancelling peers."""
+    results: Dict[str, Tuple[Optional[Any], Optional[Dict[str, Any]]]] = {}
+    first_err: Optional[Exception] = None
+    all_futures = tuple(fut_to_oid)
+    for fut in as_completed(fut_to_oid):
+        if fut.cancelled():
+            continue
+        outcome, err = _collect_completed_future(fut, abort_event)
+        if err is None:
+            results[fut_to_oid[fut]] = outcome  # type: ignore[assignment]
+            continue
+        if first_err is None:
+            first_err = err
+            _cancel_pending_futures(all_futures, exclude=fut)
+    return results, first_err
+
+
+def _execute_pending_stage1_parallel(
+    pending: Sequence[Tuple[str, str, str]],
+    *,
+    owner_max_workers: int,
+    abort_event: threading.Event,
+    dispatch_one: Callable[..., Tuple[Optional[Any], Optional[Dict[str, Any]]]],
+) -> Dict[str, Tuple[Optional[Any], Optional[Dict[str, Any]]]]:
+    """Run pending Stage 1 owner dispatches in a bounded thread pool."""
+    workers = min(owner_max_workers, len(pending))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        fut_to_oid = {
+            pool.submit(_run_stage1_owner_task, abort_event, dispatch_one, oid, prompt, p_sha): oid
+            for oid, prompt, p_sha in pending
+        }
+        try:
+            batch_results, first_err = _drain_parallel_futures(fut_to_oid, abort_event)
+        except BaseException:
+            abort_event.set()
+            _cancel_pending_futures(tuple(fut_to_oid))
+            raise
+    if first_err is not None:
+        raise first_err
+    return batch_results
 
 
 def _dispatch_and_verify_owner(
@@ -148,7 +300,7 @@ def eval_owner_via_cmd(
 ) -> Tuple[Optional[Any], Optional[Dict[str, Any]]]:
     """Reuse verified SQLite/receipt APPROVE if present, otherwise dispatch with bounded retry."""
     prompt_sha = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
-    reused, reuse_via = _lookup_reusable_owner_approval(
+    reused = _try_reuse_owner_approval(
         session_db=session_db,
         last_good_sha=last_good_sha,
         owner_id=owner_id,
@@ -159,12 +311,7 @@ def eval_owner_via_cmd(
         find_verified_owner_session_fn=find_verified_owner_session_fn,
         use_canonical_receipt_reuse=use_canonical_receipt_reuse,
     )
-    if reused is not None and reused.verdict == "APPROVE":
-        print(
-            f"[release-train] reused verified Owner {owner_id} APPROVE from SQLite ({reuse_via}, "
-            f"sha={last_good_sha[:12]}, session={reused.session_id})",
-            file=sys.stderr,
-        )
+    if reused is not None:
         return reused, None
     return _dispatch_and_verify_owner(
         eval_argv=eval_argv,
@@ -203,91 +350,41 @@ def dispatch_stage1_module_owners(
     use_canonical_receipt_reuse: bool = False,
 ) -> List[Tuple[str, Optional[Any], Optional[Dict[str, Any]]]]:
     """Check SQLite/receipt resume sequentially, then dispatch remaining Stage 1 owners concurrently."""
-    results: Dict[str, Tuple[Optional[Any], Optional[Dict[str, Any]]]] = {}
-    active_forbidden = list(base_forbidden_sessions)
-    pending: List[Tuple[str, str, str]] = []
-
-    for oid, prompt in owner_prompts:
-        prompt_sha = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
-        reused, reuse_via = _lookup_reusable_owner_approval(
-            session_db=session_db,
-            last_good_sha=last_good_sha,
-            owner_id=oid,
-            prompt=prompt,
-            prompt_sha=prompt_sha,
-            forbidden_sessions=active_forbidden,
-            verify_owner_session_fn=verify_owner_session_fn,
-            find_verified_owner_session_fn=find_verified_owner_session_fn,
-            use_canonical_receipt_reuse=use_canonical_receipt_reuse,
-        )
-        if reused is not None and reused.verdict == "APPROVE":
-            print(
-                f"[release-train] reused verified Owner {oid} APPROVE from SQLite ({reuse_via}, "
-                f"sha={last_good_sha[:12]}, session={reused.session_id})",
-                file=sys.stderr,
-            )
-            results[oid] = (reused, None)
-            active_forbidden.append(reused.session_id)
-        else:
-            pending.append((oid, prompt, prompt_sha))
-
+    results, pending = _partition_stage1_owners(
+        owner_prompts=owner_prompts,
+        last_good_sha=last_good_sha,
+        session_db=session_db,
+        base_forbidden_sessions=base_forbidden_sessions,
+        verify_owner_session_fn=verify_owner_session_fn,
+        find_verified_owner_session_fn=find_verified_owner_session_fn,
+        use_canonical_receipt_reuse=use_canonical_receipt_reuse,
+    )
     abort_event = threading.Event()
-
-    def _run_one(oid: str, prompt: str, prompt_sha: str) -> Tuple[Optional[Any], Optional[Dict[str, Any]]]:
-        if abort_event.is_set():
-            return None, None
-        try:
-            return _dispatch_and_verify_owner(
-                eval_argv=eval_argv,
-                prompt=prompt,
-                prompt_sha=prompt_sha,
-                owner_id=oid,
-                stage="module",
-                round_num=round_num,
-                last_good_sha=last_good_sha,
-                session_db=session_db,
-                verify_owner_session_fn=verify_owner_session_fn,
-                owner_retry_attempts=owner_retry_attempts,
-                owner_retry_delay_seconds=owner_retry_delay_seconds,
-                fallback_eval_cmd=fallback_eval_cmd,
-                sleep_fn=sleep_fn,
-                ra_mod=ra_mod,
-            )
-        except BaseException:
-            abort_event.set()
-            raise
-
+    dispatch_one = partial(
+        _dispatch_and_verify_owner,
+        eval_argv=eval_argv,
+        stage="module",
+        round_num=round_num,
+        last_good_sha=last_good_sha,
+        session_db=session_db,
+        verify_owner_session_fn=verify_owner_session_fn,
+        owner_retry_attempts=owner_retry_attempts,
+        owner_retry_delay_seconds=owner_retry_delay_seconds,
+        fallback_eval_cmd=fallback_eval_cmd,
+        sleep_fn=sleep_fn,
+        ra_mod=ra_mod,
+    )
     if len(pending) > 1 and owner_max_workers > 1:
-        workers = min(owner_max_workers, len(pending))
-        first_err: Optional[Exception] = None
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            fut_to_oid = {
-                pool.submit(_run_one, oid, prompt, p_sha): oid
-                for oid, prompt, p_sha in pending
-            }
-            try:
-                for fut in as_completed(fut_to_oid):
-                    oid = fut_to_oid[fut]
-                    if fut.cancelled():
-                        continue
-                    try:
-                        results[oid] = fut.result()
-                    except Exception as exc:
-                        abort_event.set()
-                        if first_err is None:
-                            first_err = exc
-                            for other in fut_to_oid:
-                                if other is not fut:
-                                    other.cancel()
-            except BaseException:
-                abort_event.set()
-                for other in fut_to_oid:
-                    other.cancel()
-                raise
-        if first_err is not None:
-            raise first_err
+        results.update(
+            _execute_pending_stage1_parallel(
+                pending,
+                owner_max_workers=owner_max_workers,
+                abort_event=abort_event,
+                dispatch_one=dispatch_one,
+            )
+        )
     else:
         for oid, prompt, p_sha in pending:
-            results[oid] = _run_one(oid, prompt, p_sha)
+            results[oid] = _run_stage1_owner_task(abort_event, dispatch_one, oid, prompt, p_sha)
 
     return [(oid, results[oid][0], results[oid][1]) for oid, _ in owner_prompts]
