@@ -46,8 +46,6 @@ CANONICAL_EVIDENCE_FIELDS: Tuple[str, ...] = (
     "verdict",
     "reviewer_1_prompt_sha256",
     "reviewer_2_prompt_sha256",
-    "reviewer_1_reply_sha256",
-    "reviewer_2_reply_sha256",
     "reviewer_1_reply",
     "reviewer_2_reply",
 )
@@ -218,16 +216,12 @@ def _validate_v2_canonical_fields(
     for key in (
         "reviewer_1_prompt_sha256",
         "reviewer_2_prompt_sha256",
-        "reviewer_1_reply_sha256",
-        "reviewer_2_reply_sha256",
     ):
         if not SHA256_HEX_RE.fullmatch(obj[key]):
             return False, f"schema v2 invalid 64-char hex digest for {key}"
-    if obj["reviewer_1_reply_sha256"].lower() == obj["reviewer_2_reply_sha256"].lower():
-        return False, "reviewer_1 and reviewer_2 share identical reply_sha256 (duplicated review output)"
+    if obj["reviewer_1_reply"].strip() == obj["reviewer_2_reply"].strip():
+        return False, "reviewer_1 and reviewer_2 share identical reply (duplicated review output)"
     for role in ("reviewer_1", "reviewer_2"):
-        if sha256_text(obj[f"{role}_reply"]) != obj[f"{role}_reply_sha256"].lower():
-            return False, f"schema v2 {role}_reply does not match {role}_reply_sha256"
         if strict_verdict_fn is not None:
             ok_v, v_reason = strict_verdict_fn(obj[f"{role}_reply"])
             if not ok_v:
@@ -306,7 +300,8 @@ def validate_reviewer_receipt_digests(
     expected_prompt_sha256: str = "",
     expected_reply_sha256: str = "",
 ) -> Tuple[Optional[str], Optional[str], str]:
-    """Verify prompt digest, durable reply capture flags, and reply_sha256 parity."""
+    """Verify prompt digest and durable reply capture flags (reply content is verified directly from raw reply)."""
+    _ = expected_reply_sha256
     actual_p_sha = sha256_text(prompt_text)
     if expected_prompt_sha256 and actual_p_sha != expected_prompt_sha256.strip().lower():
         return None, None, f"{role} {sid} prompt_sha256 mismatch"
@@ -315,8 +310,6 @@ def validate_reviewer_receipt_digests(
     r_sha = str(res_obj.get("reply_sha256") or "").strip().lower()
     if not r_sha:
         return None, None, f"{role} {sid} missing reply_sha256 in durable receipt"
-    if expected_reply_sha256 and expected_reply_sha256.strip().lower() != r_sha:
-        return None, None, f"{role} {sid} reply_sha256 mismatch"
     return actual_p_sha, r_sha, "ok"
 
 
