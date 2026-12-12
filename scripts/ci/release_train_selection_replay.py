@@ -17,6 +17,11 @@ sys.modules.setdefault("scripts.ci.release_train_selection_replay", sys.modules[
 
 from release_train_common import IntegrationLookupCache, extract_pr_comment_bodies
 from release_train_evidence_schema import normalize_timestamp_field
+from release_train_issue_close import (
+    _parse_closing_issue_refs,
+    make_github_issue_verifier,
+    verify_pr_issue_binding,
+)
 from release_train_integration import (
     IntegrationAuditBlockedError,
     _parse_release_branch_date,
@@ -258,6 +263,7 @@ def _verify_integrated_pr_evidence(
     tmpdir: str,
     verify_review_evidence_fn: Callable[..., Tuple[bool, str]],
     integration_sess_verifier: Any,
+    issue_verifier: Optional[Callable[[int], Tuple[bool, str]]] = None,
 ) -> Tuple[bool, str]:
     """Validate mergedAt, headRefOid, and rebased review evidence for one integrated PR."""
     merged_at = normalize_timestamp_field(meta.get("mergedAt"))
@@ -266,6 +272,16 @@ def _verify_integrated_pr_evidence(
     head = str(meta.get("headRefOid") or "").strip()
     if not head:
         return False, "PR metadata has no headRefOid"
+    issue_ok, issue_reason = verify_pr_issue_binding(
+        pr_number=int(meta.get("number") or 0),
+        title=str(meta.get("title") or ""),
+        body=str(meta.get("body") or ""),
+        closing_issue_refs=meta.get("closingIssuesReferences"),
+        repo_name=repo,
+        issue_verifier=issue_verifier if issue_verifier is not None else make_github_issue_verifier(gh),
+    )
+    if not issue_ok:
+        return False, issue_reason
     from release_train_integration_evidence import verify_rebased_review_evidence
 
     evidence_ok, evidence_reason, _verified_via = verify_rebased_review_evidence(
@@ -292,21 +308,27 @@ def _resolve_unverified_isolation(
     ejected: List[Dict[str, Any]],
     partial_batch: bool,
     batch_state: Optional[Dict[str, Any]],
+    has_candidate_prs: bool = False,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], bool]:
-    """Fail-Closed on unverified commits unless isolation is enabled and verified survivors remain."""
+    """Fail-Closed on unverified commits unless isolation is enabled and verified survivors or candidates remain."""
     if not unverified_integrated:
         return list(verified_integrated), [], partial_batch
-    if not isolate_unverified or not verified_integrated:
+    if not isolate_unverified or (not verified_integrated and not has_candidate_prs):
         raise IntegrationAuditBlockedError(unverified_integrated)
     from release_train_common import isolate_unverified_with_atomic_bundles
 
     kept_verified, isolated_unverified = isolate_unverified_with_atomic_bundles(
         verified_integrated, unverified_integrated, get_pr_meta=get_pr_meta, ejected=ejected,
+        allow_empty_verified=has_candidate_prs,
     )
-    if not kept_verified:
+    if not kept_verified and not has_candidate_prs:
         raise IntegrationAuditBlockedError(unverified_integrated)
     if batch_state is not None:
-        batch_state.setdefault("prefix_truncated", bool(batch_state.get("partial_batch")))
+        if not kept_verified:
+            batch_state["prefix_truncated"] = False
+            batch_state["deferred_unverified_commits"] = list(unverified_integrated)
+        else:
+            batch_state.setdefault("prefix_truncated", bool(batch_state.get("partial_batch")))
         batch_state["has_isolated_commits"] = True
         batch_state["partial_batch"] = True
     return kept_verified, isolated_unverified, True
@@ -327,6 +349,8 @@ def _build_replayed_candidate_prs(
     today_branch: str,
     integrated_commit_shas_out: Optional[Dict[int, str]],
     candidate_cls: Any,
+    *,
+    repo_name: str = "",
 ) -> List[Any]:
     """Convert replayed integration records to CandidatePRs and populate commit SHA mapping."""
     integrated_prs: List[Any] = []
@@ -346,6 +370,8 @@ def _build_replayed_candidate_prs(
             checks=_extract_rollup_checks(meta.get("statusCheckRollup") or []),
             comments=extract_pr_comment_bodies(meta),
             base_branch=today_branch,
+            body=str(meta.get("body") or ""),
+            closing_issues=_parse_closing_issue_refs(meta.get("closingIssuesReferences"), repo_name),
         ))
     return integrated_prs
 

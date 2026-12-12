@@ -149,7 +149,7 @@ class TestGitHubCLIIssueCloseHelpers(unittest.TestCase):
         })
         with mock.patch.object(gh, "_run_with_transient_retry", return_value=raw) as retry_mock:
             issues = fetch_pr_closing_issues(gh, 42)
-        self.assertEqual(issues, [101, 202])
+        self.assertEqual(issues, [101])
         retry_mock.assert_called_once()
 
     def test_close_issue_if_open_idempotent_and_uses_transient_retry(self) -> None:
@@ -197,9 +197,9 @@ class TestGitHubCLIIssueCloseHelpers(unittest.TestCase):
             {"number": 18, "url": "https://github.com/other/repo/issues/18"},
             {"number": 19, "url": "not-a-valid-url"},
             {"number": 20, "repository": {"nameWithOwner": repo}, "url": "https://github.com/other/repo/issues/20"},
-            {"number": 21},  # no repository/url metadata -> allowed
+            {"number": 21},  # missing repository/url metadata -> fail-closed when repo is non-empty
         ]
-        self.assertEqual(_parse_closing_issue_refs(refs, repo), [10, 12, 17, 21])
+        self.assertEqual(_parse_closing_issue_refs(refs, repo), [10, 12, 17])
 
     def test_close_issue_if_open_dry_run_makes_zero_calls(self) -> None:
         gh = GitHubCLI("oahcom/AiMemoryBrainArchitecture", dry_run=True)
