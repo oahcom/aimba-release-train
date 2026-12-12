@@ -734,3 +734,203 @@ def test_cache_prune_float_flags_reject_invalid(flag: str, bad_val: str) -> None
     with pytest.raises(SystemExit) as exc:
         runner.build_parser().parse_args(["cache-prune", flag, bad_val])
     assert exc.value.code == 2
+
+
+@pytest.mark.parametrize(
+    "extra_args",
+    [
+        ["--only", "required-context-audit"],
+        ["--repo-dir", "/tmp"],
+        ["--no-fetch"],
+        ["--max-workers", "2"],
+    ],
+)
+def test_cache_prune_rejects_audit_only_flags(extra_args: list[str]) -> None:
+    with pytest.raises(SystemExit) as exc:
+        runner.build_parser().parse_args(["cache-prune", *extra_args])
+    assert exc.value.code == 2
+
+
+def test_list_actions_caches_retries_transient_and_fails_closed_on_max_pages() -> None:
+    page_ok = {"actions_caches": [{"id": 7, "ref": "refs/pull/7/merge"}]}
+    sleeps: list[float] = []
+    transient_responses = [
+        subprocess.CompletedProcess(["gh"], 1, "", "HTTP 429: secondary rate limit"),
+        subprocess.CompletedProcess(["gh"], 1, "", "HTTP 502 Bad Gateway"),
+        subprocess.CompletedProcess(["gh"], 0, json.dumps(page_ok), ""),
+    ]
+    with mock.patch.object(runner.subprocess, "run", side_effect=transient_responses) as m_run:
+        items = runner.list_actions_caches("oahcom/Test", timeout_seconds=30, sleep_fn=sleeps.append)
+    assert len(items) == 1 and items[0]["id"] == 7
+    assert m_run.call_count == 3
+    assert sleeps == [1.0, 2.0]
+
+    # Reaching CACHE_API_MAX_PAGES with a full last page must raise RuntimeError (fail-closed).
+    full_page = {"actions_caches": [{"id": i, "ref": f"refs/pull/{i}/merge"} for i in range(1, 3)]}
+    with mock.patch("local_ci_cache_prune.CACHE_API_PER_PAGE", 2),          mock.patch("local_ci_cache_prune.CACHE_API_MAX_PAGES", 2),          mock.patch.object(
+             runner.subprocess, "run",
+             return_value=subprocess.CompletedProcess(["gh"], 0, json.dumps(full_page), ""),
+         ):
+        with pytest.raises(RuntimeError, match="refusing to silently truncate"):
+            runner.list_actions_caches("oahcom/Test", timeout_seconds=30, sleep_fn=lambda _: None)
+
+
+def test_delete_actions_cache_retries_404_timeout_and_non_transient_paths(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    sleeps: list[float] = []
+    # Transient 503 then success
+    with mock.patch.object(
+        runner.subprocess, "run",
+        side_effect=[
+            subprocess.CompletedProcess(["gh"], 1, "", "HTTP 503 Service Unavailable"),
+            subprocess.CompletedProcess(["gh"], 0, "", ""),
+        ],
+    ) as m_run:
+        ok, rc, detail = runner.delete_actions_cache("oahcom/Test", 101, sleep_fn=sleeps.append)
+    assert (ok, rc, detail) == (True, 0, "")
+    assert m_run.call_count == 2 and sleeps == [1.0]
+
+    # Timeout retried up to max_attempts then fails with rc=124
+    sleeps.clear()
+    with mock.patch.object(
+        runner.subprocess, "run",
+        side_effect=subprocess.TimeoutExpired(cmd=["gh"], timeout=15),
+    ) as m_run:
+        ok, rc, detail = runner.delete_actions_cache(
+            "oahcom/Test", 102, timeout_seconds=15, max_attempts=3, sleep_fn=sleeps.append
+        )
+    assert ok is False and rc == 124 and "timed out after 15s" in detail
+    assert m_run.call_count == 3 and sleeps == [1.0, 2.0]
+
+    # HTTP 404 is classified as already_absent (ok=True, rc=0) without retrying
+    with mock.patch.object(
+        runner.subprocess, "run",
+        return_value=subprocess.CompletedProcess(["gh"], 1, "", "gh: Not Found (HTTP 404)"),
+    ) as m_run:
+        ok, rc, detail = runner.delete_actions_cache("oahcom/Test", 103, sleep_fn=lambda _: None)
+    assert (ok, rc, detail) == (True, 0, "already_absent")
+    assert m_run.call_count == 1
+
+    # Non-transient 403 fails immediately without retrying
+    with mock.patch.object(
+        runner.subprocess, "run",
+        return_value=subprocess.CompletedProcess(["gh"], 1, "", "gh: Forbidden (HTTP 403)"),
+    ) as m_run:
+        ok, rc, detail = runner.delete_actions_cache("oahcom/Test", 104, sleep_fn=lambda _: None)
+    assert ok is False and rc == 1 and "403" in detail
+    assert m_run.call_count == 1
+
+    # OSError fails immediately with rc=127
+    with mock.patch.object(runner.subprocess, "run", side_effect=OSError("gh not found")):
+        ok, rc, detail = runner.delete_actions_cache("oahcom/Test", 105, sleep_fn=lambda _: None)
+    assert ok is False and rc == 127 and "gh not found" in detail
+
+    # End-to-end cache-prune treats already_absent as non-failing
+    gib = runner.BYTES_PER_GB
+    caches = [{"id": 200, "ref": "refs/pull/200/merge", "key": "gone", "size_in_bytes": gib, "last_accessed_at": _iso_hours_ago(48)}]
+    rc_cli = runner.run_cli(
+        ["cache-prune", "--state-dir", str(tmp_path / "state"), "--repo", "oahcom/Test", "--json"],
+        meminfo_path=_write_meminfo(tmp_path),
+        now_epoch=BASE_EPOCH,
+        cache_lister=lambda repo, timeout: caches,
+        cache_deleter=lambda repo, cid, timeout: (True, 0, "already_absent"),
+    )
+    assert rc_cli == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["status"] == "passed"
+    assert out["deleted_count"] == 0
+    assert out["already_absent_count"] == 1 and out["already_absent_ids"] == [200]
+    assert out["failed_count"] == 0
+
+
+def test_write_run_report_rotates_and_caps_report_count(tmp_path: Path) -> None:
+    runs_dir = tmp_path / "runs"
+    created: list[Path] = []
+    for i in range(7):
+        p = runner.write_run_report(
+            runs_dir, "schedule-audits", {"seq": i}, now_epoch=BASE_EPOCH + i, max_reports=4
+        )
+        created.append(p)
+    remaining = sorted(runs_dir.glob("*.json"), key=lambda p: p.name)
+    assert len(remaining) == 4
+    assert [p.name for p in remaining] == [p.name for p in created[-4:]]
+
+
+def test_record_alert_prunes_entries_older_than_retention_window(tmp_path: Path) -> None:
+    alerts_path = tmp_path / "alerts.jsonl"
+    stale_epoch = BASE_EPOCH - (8 * 24 * 3600)
+    recent_epoch = BASE_EPOCH - (2 * 24 * 3600)
+    alerts_path.write_text(
+        "\n".join([
+            json.dumps({"ts": "old", "epoch": stale_epoch, "suite": "s", "check_name": "old-chk", "dedup_key": "k", "exit_code": 1, "summary": "old"}),
+            "not-valid-json",
+            json.dumps({"ts": "mid", "epoch": recent_epoch, "suite": "s", "check_name": "recent-chk", "dedup_key": "k", "exit_code": 1, "summary": "mid"}),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    emitted = runner.record_alert(
+        alerts_path, suite="schedule-audits", check_name="new-chk",
+        dedup_key="2026-12-13", exit_code=1, summary="fresh failure", now_epoch=BASE_EPOCH,
+    )
+    assert emitted is True
+    lines = [json.loads(line) for line in alerts_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert [entry["check_name"] for entry in lines] == ["recent-chk", "new-chk"]
+
+
+def test_emit_output_text_rendering_for_audits_and_cache_prune(capsys: pytest.CaptureFixture[str]) -> None:
+    audit_report = {
+        "suite": "main-audits",
+        "status": "failed",
+        "target_sha": SAMPLE_SHA,
+        "mem_available_mib": 1536.2,
+        "report_path": "/tmp/run.json",
+        "results": [
+            {"name": "chk-pass", "cmd": ["py", "a.py"], "ok": True, "exit_code": 0, "duration_sec": 0.5, "dry_run": False},
+            {"name": "chk-fail-new", "cmd": ["py", "b.py"], "ok": False, "exit_code": 1, "duration_sec": 1.2, "dry_run": False, "alert_emitted": True, "alert_deduped": False},
+            {"name": "chk-fail-dup", "cmd": ["py", "c.py"], "ok": False, "exit_code": 2, "duration_sec": 0.3, "dry_run": False, "alert_emitted": False, "alert_deduped": True},
+            {"name": "chk-dry", "cmd": ["py", "x" * 200], "ok": True, "exit_code": 0, "duration_sec": 0.0, "dry_run": True},
+        ],
+    }
+    runner.emit_output(audit_report, as_json=False)
+    text = capsys.readouterr().out
+    assert "[local-ci] suite=main-audits status=failed" in text
+    assert f"sha={SAMPLE_SHA[:12]}" in text
+    assert "mem_avail=1536.2MiB" in text
+    assert "[PASS] chk-pass (rc=0, 0.50s)" in text
+    assert "[FAIL] chk-fail-new (rc=1, 1.20s) [alert:sent]" in text
+    assert "[FAIL] chk-fail-dup (rc=2, 0.30s) [alert:dedup-24h]" in text
+    assert "[DRY] chk-dry (rc=0, 0.00s) :: " in text and "..." in text
+    assert "[local-ci] report=/tmp/run.json" in text
+
+    candidates = [
+        {"id": i, "ref": f"refs/pull/{i}/merge", "size_mib": 10.0, "age_hours": 30.0 if i % 2 else None, "reason": "expired_age", "key": f"k-{i}"}
+        for i in range(1, 28)
+    ]
+    prune_report = {
+        "suite": "cache-prune",
+        "status": "passed",
+        "dry_run": False,
+        "repo": "oahcom/Test",
+        "mem_available_mib": 1400.0,
+        "deleted_count": 26,
+        "deleted_gb": 0.25,
+        "already_absent_count": 1,
+        "failed_count": 0,
+        "plan": {
+            "total_caches": 30, "total_gb": 5.0,
+            "protected_caches": 3, "protected_gb": 2.0,
+            "unprotected_caches": 27, "unprotected_gb": 3.0,
+            "candidate_count": 27, "expired_age_count": 27, "lru_target_trim_count": 0,
+            "reclaim_gb": 3.0, "projected_remaining_gb": 2.0,
+            "target_gb": 7.5, "target_reached": True,
+            "candidates": candidates,
+        },
+        "results": [],
+    }
+    runner.emit_output(prune_report, as_json=False)
+    prune_text = capsys.readouterr().out
+    assert "[cache] repo=oahcom/Test total=30" in prune_text
+    assert "[apply] deleted=26 (0.250 GiB) already_absent=1 failed=0" in prune_text
+    assert "age=n/a" in prune_text
+    assert "... and 2 more candidate(s)" in prune_text
