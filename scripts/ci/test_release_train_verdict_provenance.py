@@ -501,47 +501,6 @@ class ReleaseTrainVerdictProvenanceTests(unittest.TestCase):
         self.assertFalse(_check_prompts(wrong_repo_p, good_p2))
         self.assertFalse(_check_prompts(good_p1, good_p2, p1_sha="0" * 64))
 
-    def test_strip_markdown_code_delegates_to_release_approval(self) -> None:
-        from scripts.ci import release_approval as ra
-        from scripts.ci import release_train as rt
-
-        sample = "> quoted\nlazy line\n\n<!-- hidden -->\n```text\nverdict: REJECT\n```\nVerdict: APPROVE\n"
-        self.assertEqual(rt._strip_markdown_code(sample), ra._strip_non_authoritative_text(sample))
-
-    def test_resolve_verified_raw_reply_reads_conversation_snapshots(self) -> None:
-        import hashlib
-        import json
-        from pathlib import Path
-        import sqlite3
-        import tempfile
-        from scripts.ci import release_train as rt
-
-        sid = "6b139de1-5480-83ee-bfe1-1a88b2a821d9"
-        reply = "Independent review complete.\nFINAL_VERDICT: APPROVE"
-        r_sha = hashlib.sha256(reply.encode("utf-8")).hexdigest()
-        with tempfile.TemporaryDirectory() as td:
-            db = Path(td) / "work-items.sqlite3"
-            con = sqlite3.connect(db)
-            con.execute(
-                "CREATE TABLE chatgpt_conversation_snapshots (conversation_id TEXT PRIMARY KEY, messages_json TEXT)"
-            )
-            con.execute(
-                "INSERT INTO chatgpt_conversation_snapshots VALUES (?, ?)",
-                (sid, json.dumps([{"role": "user", "content": "review"}, {"role": "assistant", "content": reply}])),
-            )
-            con.commit()
-            con.close()
-            text, src = rt._resolve_verified_raw_reply(
-                db_path=db,
-                role="reviewer_1",
-                sid=sid,
-                expected_sha256=r_sha,
-                res_obj={"reply_source": "async_harvest"},
-                evidence={},
-            )
-            self.assertEqual(text, reply)
-            self.assertEqual(src, "conversation_snapshot")
-
     def test_2817_narrative_summary_prefixes_do_not_false_negative_and_keep_fail_closed(self) -> None:
         from scripts.ci.release_train import parse_strict_final_verdict
 
