@@ -494,27 +494,6 @@ def _verify_review_slots(
     return True, "ok"
 
 
-def verify_gemini_dual_review_evidence(
-    evidence: Mapping[str, Any],
-    head_sha: str,
-    *,
-    db_path: Path,
-    worker: str,
-    worker_is_uuid: bool,
-    rev1: str,
-    rev2: str,
-    pr_number: Optional[int],
-    repo: Optional[str],
-    strict_verdict_fn: Any,
-) -> Tuple[bool, str]:
-    """Compatibility wrapper delegating pure Gemini dual-review verification to _verify_review_slots."""
-    return _verify_review_slots(
-        evidence, head_sha, db_path=db_path, worker=worker, worker_is_uuid=worker_is_uuid,
-        rev1=rev1, rev2=rev2, g1=True, g2=True, pr_number=pr_number, repo=repo,
-        extract_sqlite_fn=None, strict_verdict_fn=strict_verdict_fn,
-    )
-
-
 def verify_review_sessions_with_providers(
     evidence: Mapping[str, Any],
     head_sha: str,

@@ -1,0 +1,272 @@
+"""Security regression tests for Gemini PR receipt HMAC signing, isolation, chmod fail-closed, and PR gate."""
+from __future__ import annotations
+
+import argparse
+import os
+import sqlite3
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+_CI_DIR = str(Path(__file__).resolve().parent)
+if _CI_DIR not in sys.path:
+    sys.path.insert(0, _CI_DIR)
+
+import release_train_evidence as rte
+import release_train_gemini_pr_receipts as gpr
+import release_train_gemini_receipts as gr
+import release_train_pr_gate as pr_gate
+from test_release_train_gemini_evidence import (
+    HEAD_SHA,
+    PR_NUM,
+    PROMPT_1,
+    PROMPT_2,
+    REPLY_1,
+    REPLY_2,
+    REPO,
+    REV1_ID,
+    REV1_UUID,
+    REV2_ID,
+    REV2_UUID,
+    WORKER_ID,
+    _init_so_mcp_db,
+    _insert_so_mcp_reviewer,
+    _make_marker,
+    _seed_gemini_receipts,
+)
+
+
+class TestGeminiReceiptSecurityRegressions(unittest.TestCase):
+    def setUp(self) -> None:
+        self._key_dir = tempfile.TemporaryDirectory()
+        self._hmac_key_file = Path(self._key_dir.name) / "gemini-receipt-hmac.key"
+        self._hmac_key_file.write_bytes(b"unit-test-gemini-receipt-hmac-secret-key-0123456789\n")
+        os.chmod(self._hmac_key_file, 0o600)
+        self._env_patch = mock.patch.dict(os.environ, {gpr.HMAC_KEY_FILE_ENV: str(self._hmac_key_file)})
+        self._env_patch.start()
+
+    def tearDown(self) -> None:
+        self._env_patch.stop()
+        self._key_dir.cleanup()
+
+    def test_hmac_receipt_signing_tampering_missing_key_wrong_key_and_unsigned_db_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            db = root / "work-items.sqlite3"
+            _init_so_mcp_db(db)
+            key_ro = root / "hmac-0400.key"
+            key_ro.write_bytes(b"readonly-0400-hmac-secret-key-9876543210")
+            os.chmod(key_ro, 0o400)
+            wrong_key = root / "wrong.key"
+            wrong_key.write_bytes(b"completely-different-hmac-key-0000000000")
+            os.chmod(wrong_key, 0o600)
+            bad_perm_key = root / "world-readable.key"
+            bad_perm_key.write_bytes(b"world-readable-hmac-key-1111111111111111")
+            os.chmod(bad_perm_key, 0o644)
+
+            # 1. Missing HMAC key fails closed on record (without creating orphan dir)
+            with mock.patch.dict(os.environ, {gpr.HMAC_KEY_FILE_ENV: str(root / "missing.key")}):
+                with self.assertRaises(ValueError) as rec_ctx:
+                    gpr.record_gemini_pr_review_receipt(
+                        session_db=db, review_id=REV1_ID, repo=REPO, pr_number=PR_NUM,
+                        head_sha=HEAD_SHA, reviewer_slot="reviewer_1", prompt=PROMPT_1, reply=REPLY_1,
+                    )
+                self.assertIn("HMAC key", str(rec_ctx.exception))
+                self.assertFalse((root / "aimba-gemini-receipts").exists())
+
+            # 2. Insecure permissions (0644) rejected fail closed
+            with mock.patch.dict(os.environ, {gpr.HMAC_KEY_FILE_ENV: str(bad_perm_key)}):
+                with self.assertRaises(ValueError) as perm_ctx:
+                    gpr.record_gemini_pr_review_receipt(
+                        session_db=db, review_id=REV1_ID, repo=REPO, pr_number=PR_NUM,
+                        head_sha=HEAD_SHA, reviewer_slot="reviewer_1", prompt=PROMPT_1, reply=REPLY_1,
+                    )
+                self.assertIn("0400 or 0600", str(perm_ctx.exception))
+
+            # 3. Valid 0400 key signs & verifies cleanly
+            with mock.patch.dict(os.environ, {gpr.HMAC_KEY_FILE_ENV: str(key_ro)}):
+                _seed_gemini_receipts(db)
+                marker = _make_marker()
+                verifier = rte.make_sqlite_session_verifier(db, repo=REPO)
+                ok, reason = rte.verify_review_evidence(
+                    [marker], HEAD_SHA, session_verifier=verifier, pr_number=PR_NUM, repo=REPO
+                )
+                self.assertTrue(ok, reason)
+
+            # 4. Missing HMAC key on verify fails closed even when signed DB exists
+            with mock.patch.dict(os.environ, {gpr.HMAC_KEY_FILE_ENV: str(root / "missing.key")}):
+                ok_mk, reason_mk = rte.verify_review_evidence(
+                    [marker], HEAD_SHA, session_verifier=verifier, pr_number=PR_NUM, repo=REPO
+                )
+                self.assertFalse(ok_mk)
+                self.assertIn("HMAC key", reason_mk)
+
+            # 5. Wrong HMAC key fails closed
+            with mock.patch.dict(os.environ, {gpr.HMAC_KEY_FILE_ENV: str(wrong_key)}):
+                ok_wk, reason_wk = rte.verify_review_evidence(
+                    [marker], HEAD_SHA, session_verifier=verifier, pr_number=PR_NUM, repo=REPO
+                )
+                self.assertFalse(ok_wk)
+                self.assertIn("receipt_hmac verification failed", reason_wk)
+
+            # 6. Tampered receipt content or missing/forged receipt_hmac in SQLite fails closed
+            r_db = gr.receipts_db_path_for(db)
+            con = sqlite3.connect(str(r_db))
+            con.execute("DROP TRIGGER trg_gemini_pr_review_receipts_immutable")
+            con.execute("UPDATE gemini_pr_review_receipts SET receipt_hmac='' WHERE review_id=?", (REV1_ID,))
+            con.commit()
+            con.close()
+            with mock.patch.dict(os.environ, {gpr.HMAC_KEY_FILE_ENV: str(key_ro)}):
+                ok_em, reason_em = rte.verify_review_evidence(
+                    [marker], HEAD_SHA, session_verifier=verifier, pr_number=PR_NUM, repo=REPO
+                )
+                self.assertFalse(ok_em)
+                self.assertIn("missing or invalid receipt_hmac", reason_em)
+
+            con = sqlite3.connect(str(r_db))
+            con.execute("UPDATE gemini_pr_review_receipts SET receipt_hmac=? WHERE review_id=?", ("0" * 64, REV1_ID))
+            con.commit()
+            con.close()
+            with mock.patch.dict(os.environ, {gpr.HMAC_KEY_FILE_ENV: str(key_ro)}):
+                ok_tm, reason_tm = rte.verify_review_evidence(
+                    [marker], HEAD_SHA, session_verifier=verifier, pr_number=PR_NUM, repo=REPO
+                )
+                self.assertFalse(ok_tm)
+                self.assertIn("receipt_hmac verification failed", reason_tm)
+
+            # 7. Direct replacement with unsigned legacy SQLite DB (missing receipt_hmac column) fails closed
+            r_db.unlink()
+            ucon = sqlite3.connect(str(r_db))
+            ucon.execute(
+                "CREATE TABLE gemini_pr_review_receipts ("
+                "review_id TEXT PRIMARY KEY, repo TEXT, pr_number INTEGER, head_sha TEXT, "
+                "reviewer_slot TEXT, prompt TEXT, prompt_sha256 TEXT, reply TEXT, reply_sha256 TEXT, created_at TEXT)"
+            )
+            ucon.execute(
+                "INSERT INTO gemini_pr_review_receipts VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (REV1_ID, REPO, PR_NUM, HEAD_SHA, "reviewer_1", PROMPT_1, rte.sha256_text(PROMPT_1), REPLY_1, rte.sha256_text(REPLY_1), "2026-12-12T00:00:00Z"),
+            )
+            ucon.commit()
+            ucon.close()
+            os.chmod(r_db, 0o600)
+            with mock.patch.dict(os.environ, {gpr.HMAC_KEY_FILE_ENV: str(key_ro)}):
+                ok_un, reason_un = rte.verify_review_evidence(
+                    [marker], HEAD_SHA, session_verifier=verifier, pr_number=PR_NUM, repo=REPO
+                )
+                self.assertFalse(ok_un)
+                self.assertIn("receipt_hmac", reason_un)
+
+    def test_owner_receipt_cross_purpose_replay_rejected_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            session_db = root / "work-items.sqlite3"
+            _init_so_mcp_db(session_db)
+            _seed_gemini_receipts(session_db, rev1="", rev2=REV2_ID)
+            r_dir = root / "aimba-gemini-receipts"
+            a_dir = r_dir / "archives"
+            a_dir.mkdir(parents=True, exist_ok=True)
+            os.chmod(a_dir, 0o700)
+            arch1 = a_dir / f"reply-{REV1_UUID}.md"
+            arch1.write_text(REPLY_1, encoding="utf-8")
+            os.chmod(arch1, 0o600)
+            con = sqlite3.connect(str(r_dir / "receipts.sqlite3"))
+            con.execute(
+                "INSERT INTO gemini_owner_receipts VALUES (?,?,?,?,?,?,?,'gemini','Neon','task','http://127.0.0.1:3391','','2026-12-12T00:00:00Z')",
+                (REV1_UUID, PROMPT_1, rte.sha256_text(PROMPT_1), rte.sha256_text(REPLY_1), str(arch1), rte.sha256_text(REPLY_1), len(REPLY_1.encode("utf-8"))),
+            )
+            con.commit()
+            con.close()
+            verifier = rte.make_sqlite_session_verifier(session_db, repo=REPO)
+            marker = _make_marker(review_provider="gemini", reviewer_1=REV1_UUID, reviewer_2=REV2_ID)
+            ok, reason = rte.verify_review_evidence(
+                [marker], HEAD_SHA, session_verifier=verifier, pr_number=PR_NUM, repo=REPO
+            )
+            self.assertFalse(ok)
+            self.assertIn("not found in trusted gemini receipts DB", reason)
+
+    def test_init_receipts_db_chmod_failure_aborts_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "work-items.sqlite3"
+            _init_so_mcp_db(db)
+            r_db = gr.receipts_db_path_for(db)
+            real_chmod = os.chmod
+
+            def _fail_db_chmod(path, mode):
+                if Path(path) == r_db:
+                    raise PermissionError("simulated chmod failure on receipts DB")
+                return real_chmod(path, mode)
+
+            with mock.patch("release_train_gemini_receipts.os.chmod", side_effect=_fail_db_chmod):
+                with self.assertRaises(PermissionError):
+                    gpr.record_gemini_pr_review_receipt(
+                        session_db=db, review_id=REV1_ID, repo=REPO, pr_number=PR_NUM,
+                        head_sha=HEAD_SHA, reviewer_slot="reviewer_1", prompt=PROMPT_1, reply=REPLY_1,
+                    )
+            con = sqlite3.connect(str(r_db))
+            try:
+                count = con.execute("SELECT COUNT(*) FROM gemini_pr_review_receipts").fetchone()[0]
+            finally:
+                con.close()
+            self.assertEqual(count, 0)
+
+    def test_pr_gate_verify_rejects_gemini_and_mixed_before_oidc_and_post(self) -> None:
+        args = argparse.Namespace(
+            repo=REPO, pr_number=PR_NUM, head_sha=HEAD_SHA,
+            verifier_url="https://ops.example.test", oidc_audience="aimba-pr-gate",
+            github_api_url="https://api.github.com", timeout=15, allow_insecure_localhost=False,
+        )
+        pure_gemini = _make_marker(review_provider="gemini-subagent")
+        mixed = _make_marker(
+            review_provider="chatgpt", reviewer_1_provider="chatgpt", reviewer_2_provider="gemini-subagent",
+            reviewer_1=REV1_UUID, reviewer_2=REV2_ID,
+        )
+        env = {
+            "GITHUB_TOKEN": "ghs_test_token",
+            "ACTIONS_ID_TOKEN_REQUEST_URL": "https://oidc.example.test/token",
+            "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "oidc_req_token",
+        }
+        for label, comment in (("pure_gemini", pure_gemini), ("mixed", mixed)):
+            with self.subTest(label=label), mock.patch.dict(os.environ, env):
+                with mock.patch.object(pr_gate, "_comments", return_value=[comment]), \
+                     mock.patch.object(pr_gate, "_oidc_token") as mock_oidc, \
+                     mock.patch.object(pr_gate, "_request") as mock_req:
+                    with self.assertRaises(pr_gate.GateError) as ctx:
+                        pr_gate.verify(args)
+                    self.assertIn("GEMINI_REMOTE_VERIFIER_UNSUPPORTED", str(ctx.exception))
+                    self.assertEqual(mock_oidc.call_count, 0)
+                    self.assertEqual(mock_req.call_count, 0)
+
+    def test_chatgpt_v2_evidence_without_reply_sha256_passes_issue_176_contract(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "work-items.sqlite3"
+            _init_so_mcp_db(db)
+            _insert_so_mcp_reviewer(db, REV1_UUID, PROMPT_1, REPLY_1)
+            _insert_so_mcp_reviewer(db, REV2_UUID, PROMPT_2, REPLY_2)
+            payload = {
+                "head_sha": HEAD_SHA,
+                "worker_session": WORKER_ID,
+                "reviewer_1": REV1_UUID,
+                "reviewer_2": REV2_UUID,
+                "verdict": "APPROVE_2X",
+                "reviewer_1_prompt_sha256": rte.sha256_text(PROMPT_1),
+                "reviewer_2_prompt_sha256": rte.sha256_text(PROMPT_2),
+                "reviewer_1_reply": REPLY_1,
+                "reviewer_2_reply": REPLY_2,
+            }
+            marker = rte.render_review_evidence_marker(payload)
+            verifier = rte.make_sqlite_session_verifier(db, repo=REPO)
+            ok, reason = rte.verify_review_evidence(
+                [marker], HEAD_SHA, session_verifier=verifier, pr_number=PR_NUM, repo=REPO,
+                min_schema_version=rte.EVIDENCE_SCHEMA_V2,
+            )
+            self.assertTrue(ok, reason)
+            extracted = pr_gate._extract_evidence([marker], HEAD_SHA, PR_NUM)
+            self.assertNotIn("reviewer_1_reply_sha256", extracted)
+            self.assertNotIn("reviewer_2_reply_sha256", extracted)
+            self.assertEqual(extracted["head_ref_oid"], HEAD_SHA)
+
+
+if __name__ == "__main__":
+    unittest.main()

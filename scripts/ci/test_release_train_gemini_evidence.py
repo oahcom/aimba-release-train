@@ -9,6 +9,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 _CI_DIR = str(Path(__file__).resolve().parent)
 if _CI_DIR not in sys.path:
@@ -142,6 +143,18 @@ def _make_marker(**overrides) -> str:
 
 
 class TestGeminiDualReviewEvidence(unittest.TestCase):
+    def setUp(self) -> None:
+        self._key_dir = tempfile.TemporaryDirectory()
+        self._hmac_key_file = Path(self._key_dir.name) / "gemini-receipt-hmac.key"
+        self._hmac_key_file.write_bytes(b"unit-test-gemini-receipt-hmac-secret-key-0123456789\n")
+        os.chmod(self._hmac_key_file, 0o600)
+        self._env_patch = mock.patch.dict(os.environ, {gpr.HMAC_KEY_FILE_ENV: str(self._hmac_key_file)})
+        self._env_patch.start()
+
+    def tearDown(self) -> None:
+        self._env_patch.stop()
+        self._key_dir.cleanup()
+
     def test_valid_gemini_dual_review_passes_with_persisted_receipts(self) -> None:
         for provider in ("gemini", "gemini-subagent", "GEMINI", "Gemini-Subagent"):
             with self.subTest(provider=provider), tempfile.TemporaryDirectory() as td:
@@ -835,52 +848,6 @@ class TestGeminiDualReviewEvidence(unittest.TestCase):
             ])
             self.assertEqual(rc, 0)
 
-    def test_uuid_gemini_reviewer_verifies_immutable_receipt_archive(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            session_db = root / "work-items.sqlite3"
-            _init_so_mcp_db(session_db)
-            _seed_gemini_receipts(session_db, rev1="", rev2=REV2_ID)
-
-            r_dir = root / "aimba-gemini-receipts"
-            a_dir = r_dir / "archives"
-            a_dir.mkdir(parents=True, exist_ok=True)
-            os.chmod(a_dir, 0o700)
-
-            arch1 = a_dir / f"reply-{REV1_UUID}.md"
-            arch1.write_text(REPLY_1, encoding="utf-8")
-            os.chmod(arch1, 0o600)
-
-            r_db = r_dir / "receipts.sqlite3"
-            con = sqlite3.connect(str(r_db))
-            con.execute(
-                "INSERT INTO gemini_owner_receipts VALUES (?,?,?,?,?,?,?,'gemini','Neon','task','http://127.0.0.1:3391','','2026-12-12T00:00:00Z')",
-                (
-                    REV1_UUID,
-                    PROMPT_1,
-                    rte.sha256_text(PROMPT_1),
-                    rte.sha256_text(REPLY_1),
-                    str(arch1),
-                    rte.sha256_text(REPLY_1),
-                    len(REPLY_1.encode("utf-8")),
-                ),
-            )
-            con.commit()
-            con.close()
-
-            verifier = rte.make_sqlite_session_verifier(session_db, repo=REPO)
-            marker = _make_marker(review_provider="gemini", reviewer_1=REV1_UUID, reviewer_2=REV2_ID)
-            ok, reason = rte.verify_review_evidence(
-                [marker], HEAD_SHA, session_verifier=verifier, pr_number=PR_NUM, repo=REPO
-            )
-            self.assertTrue(ok, reason)
-
-            arch1.write_text("TAMPERED\nFINAL VERDICT: APPROVE\n", encoding="utf-8")
-            ok_tampered, reason_tampered = rte.verify_review_evidence(
-                [marker], HEAD_SHA, session_verifier=verifier, pr_number=PR_NUM, repo=REPO
-            )
-            self.assertFalse(ok_tampered)
-            self.assertIn("tampered", reason_tampered)
 
 
 if __name__ == "__main__":

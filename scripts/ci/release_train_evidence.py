@@ -25,7 +25,7 @@ from release_train_evidence_schema import (
     render_review_evidence_marker, resolve_required_schema_version, resolve_reviewer_providers,
     sha256_text, validate_reviewer_prompt_bindings,
     validate_reviewer_receipt_digests, validate_schema_version_and_v2_fields, validate_session_ids,
-    verify_gemini_dual_review_evidence, verify_review_sessions_with_providers,
+    verify_review_sessions_with_providers,
     _GLOBAL_CONFLICT_RE, _HARD_VETO_RE, _NARRATIVE_CONFLICT_RE,
     _crbo, _evcb, _has_global_conflict, _has_hard_veto, _rsr, _vrbo,
 )
