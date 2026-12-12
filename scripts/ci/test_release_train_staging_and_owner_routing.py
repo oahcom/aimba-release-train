@@ -115,6 +115,7 @@ class ReleaseTrainStagingAndOwnerRoutingTests(unittest.TestCase):
                     })
                     + " -->"
                 ],
+                closing_issues=[9202],
             )
 
             seen_prompts: list[str] = []
@@ -138,6 +139,7 @@ class ReleaseTrainStagingAndOwnerRoutingTests(unittest.TestCase):
                 )
 
             with mock.patch.object(GitHubCLI, "_git_remote", fake_git_remote), \
+                 mock.patch.object(GitHubCLI, "verify_issue_exists", create=True, return_value=(True, "ok")), \
                  mock.patch.object(GitHubCLI, "list_ready_prs", return_value=[cand_pr]), \
                  mock.patch.object(GitHubCLI, "branch_exists", return_value=False), \
                  mock.patch.object(GitHubCLI, "set_branch_lock", return_value=None), \

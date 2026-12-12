@@ -33,13 +33,14 @@ class ReleaseTrainEvidenceProvenanceTests(unittest.TestCase):
     def test_select_eligible_prs_enforces_review_evidence_and_sorts_oldest_first(self) -> None:
         all_green = {n: "success" for n in REQUIRED_CHECKS}
         prs = [
-            CandidatePR(102, "newer ok", "2222222222222222", "2026-12-04T02:00:00Z", False, [READY_LABEL], all_green, [_ev_comment("2222222222222222")]),
-            CandidatePR(101, "older ok", "1111111111111111", "2026-12-04T01:00:00Z", False, [READY_LABEL], all_green, [_ev_comment("1111111111111111")]),
-            CandidatePR(103, "no evidence", "3333333333333333", "2026-12-04T00:30:00Z", False, [READY_LABEL], all_green, []),
+            CandidatePR(102, "newer ok", "2222222222222222", "2026-12-04T02:00:00Z", False, [READY_LABEL], all_green, [_ev_comment("2222222222222222")], closing_issues=[9102]),
+            CandidatePR(101, "older ok", "1111111111111111", "2026-12-04T01:00:00Z", False, [READY_LABEL], all_green, [_ev_comment("1111111111111111")], closing_issues=[9101]),
+            CandidatePR(103, "no evidence", "3333333333333333", "2026-12-04T00:30:00Z", False, [READY_LABEL], all_green, [], closing_issues=[9103]),
         ]
         eligible, skipped = select_eligible_prs(
             prs,
             require_review_evidence=True,
+            issue_verifier=lambda _n: (True, "ok"),
             now=datetime(2026, 12, 4, 3, 0, tzinfo=timezone.utc),
         )
         self.assertEqual([p.number for p in eligible], [101, 102])
