@@ -167,8 +167,8 @@ class TestInlineEvidenceBundle(unittest.TestCase):
             sha = fx["cand_sha"]
             prs = [_make_pr(3928, sha, "chore: AID-2027-1015 evidence"), _make_pr(3989, sha, "fix: uniqueness baseline")]
             green_checks = [
-                {"id": 10, "name": "rt-gates", "status": "completed", "conclusion": "success"},
-                {"id": 11, "name": "GOV-DOC-001 structural checks", "status": "completed", "conclusion": "success"},
+                {"id": 10, "name": "rt-gates", "status": "completed", "conclusion": "success", "app": {"id": 15368}},
+                {"id": 11, "name": "GOV-DOC-001 structural checks", "status": "completed", "conclusion": "success", "app": {"id": 15368}},
             ]
             gh = _StubGH(check_runs=green_checks)
             dispatched: Dict[str, str] = {}
@@ -272,7 +272,7 @@ class TestInlineEvidenceBundle(unittest.TestCase):
             )
             sha = fx["cand_sha"]
             prs = [_make_pr(4100, sha, "feat(domain): bump version")]
-            green_checks = [{"id": 1, "name": "rust-workspace-test", "status": "completed", "conclusion": "success"}]
+            green_checks = [{"id": 1, "name": "rust-workspace-test", "status": "completed", "conclusion": "success", "app": {"id": 15368}}]
             gh = _StubGH(check_runs=green_checks)
             dispatched: Dict[str, str] = {}
 
@@ -321,7 +321,7 @@ class TestInlineEvidenceBundle(unittest.TestCase):
             fx = _init_repo(Path(td), change_body=big_body)
             sha = fx["cand_sha"]
             prs = [_make_pr(3928, sha)]
-            green_checks = [{"id": 1, "name": "rt-gates", "status": "completed", "conclusion": "success"}]
+            green_checks = [{"id": 1, "name": "rt-gates", "status": "completed", "conclusion": "success", "app": {"id": 15368}}]
 
             # Strict default: raises EvidenceBundleError before dispatch
             with self.assertRaises(eb.EvidenceBundleError) as ctx:
@@ -438,7 +438,7 @@ class TestInlineEvidenceBundle(unittest.TestCase):
                     changed_files=["scripts/ci/test_work_item_uniqueness.py"],
                     approval_prs=prs,
                     active_required_checks=("rt-gates",),
-                    check_runs=[{"id": 5, "name": "rt-gates", "status": "completed", "conclusion": "failure"}],
+                    check_runs=[{"id": 5, "name": "rt-gates", "status": "completed", "conclusion": "failure", "app": {"id": 15368}}],
                 )
             self.assertIn("required_ci_not_green", str(ctx2.exception))
 
@@ -538,7 +538,7 @@ class TestInlineEvidenceBundle(unittest.TestCase):
                 mock.patch.object(
                     gh,
                     "get_check_runs",
-                    return_value=[{"id": 1, "name": "rt-gates", "status": "completed", "conclusion": "success"}],
+                    return_value=[{"id": 1, "name": "rt-gates", "status": "completed", "conclusion": "success", "app": {"id": 15368}}],
                 ),
                 mock.patch.object(gate.ra, "dispatch_chatgpt_owner_eval_with_session", side_effect=fake_dispatch),
             ):
@@ -567,6 +567,229 @@ class TestInlineEvidenceBundle(unittest.TestCase):
             assert decision is not None
             self.assertTrue(decision.approved, decision.reason)
             self.assertIn(eb.EVIDENCE_BUNDLE_COMPLETE_MARKER, dispatched["A"])
+
+    def test_p1_1_spoofed_app_id_and_missing_app_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fx = _init_repo(Path(td))
+            sha = fx["cand_sha"]
+            prs = [_make_pr(3928, sha)]
+            for bad_checks in (
+                [{"id": 99, "name": "rt-gates", "status": "completed", "conclusion": "success", "app": {"id": 99999}}],
+                [{"id": 99, "name": "rt-gates", "status": "completed", "conclusion": "success"}],
+                [{"id": 99, "name": "rt-gates", "status": "completed", "conclusion": "success", "app": {"id": True}}],
+            ):
+                with self.assertRaises(eb.EvidenceBundleError) as ctx:
+                    eb.collect_owner_evidence_bundle(
+                        tmpdir=fx["work"],
+                        repo="oahcom/AiMemoryBrainArchitecture",
+                        main_sha=fx["main_sha"],
+                        release_sha=sha,
+                        changed_files=["scripts/ci/test_work_item_uniqueness.py"],
+                        approval_prs=prs,
+                        active_required_checks=("rt-gates",),
+                        check_runs=bad_checks,
+                    )
+                self.assertIn("required_ci_not_green (rt-gates:missing)", str(ctx.exception))
+
+    def test_p1_1_duplicate_check_runs_newest_first_without_id_and_by_timestamp(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fx = _init_repo(Path(td))
+            sha = fx["cand_sha"]
+            prs = [_make_pr(3928, sha)]
+
+            # GitHub API returns newest-first; missing id must keep index 0 (in_progress) over index 1 (success)
+            with self.assertRaises(eb.EvidenceBundleError) as ctx1:
+                eb.collect_owner_evidence_bundle(
+                    tmpdir=fx["work"],
+                    repo="oahcom/AiMemoryBrainArchitecture",
+                    main_sha=fx["main_sha"],
+                    release_sha=sha,
+                    changed_files=["scripts/ci/test_work_item_uniqueness.py"],
+                    approval_prs=prs,
+                    active_required_checks=("rt-gates",),
+                    check_runs=[
+                        {"name": "rt-gates", "status": "in_progress", "conclusion": None, "app": {"id": 15368}},
+                        {"name": "rt-gates", "status": "completed", "conclusion": "success", "app": {"id": 15368}},
+                    ],
+                )
+            self.assertIn("required_ci_not_green", str(ctx1.exception))
+
+            # Newer timestamp failure overrides older success regardless of list order
+            with self.assertRaises(eb.EvidenceBundleError) as ctx2:
+                eb.collect_owner_evidence_bundle(
+                    tmpdir=fx["work"],
+                    repo="oahcom/AiMemoryBrainArchitecture",
+                    main_sha=fx["main_sha"],
+                    release_sha=sha,
+                    changed_files=["scripts/ci/test_work_item_uniqueness.py"],
+                    approval_prs=prs,
+                    active_required_checks=("rt-gates",),
+                    check_runs=[
+                        {
+                            "id": 10,
+                            "name": "rt-gates",
+                            "status": "completed",
+                            "conclusion": "success",
+                            "created_at": "2026-12-12T01:00:00Z",
+                            "app": {"id": 15368},
+                        },
+                        {
+                            "id": 11,
+                            "name": "rt-gates",
+                            "status": "completed",
+                            "conclusion": "failure",
+                            "created_at": "2026-12-12T02:00:00Z",
+                            "app": {"id": 15368},
+                        },
+                    ],
+                )
+            self.assertIn("required_ci_not_green", str(ctx2.exception))
+
+    def test_p1_2_diff_containing_guard_literals_does_not_trigger_self_dos(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            payload = (
+                'MARKER_1 = "AIMBA_INLINE_EVIDENCE_BUNDLE: INCOMPLETE"\n'
+                'MARKER_2 = "[TRUNCATED: evidence_bundle (10/20 bytes)]"\n'
+                'MARKER_3 = "[PROMPT_BUDGET_TRUNCATED: raw_bytes=100 limit_bytes=50 trimmed=evidence_bundle]"\n'
+                'FENCE_LINE = "~~~"\n'
+            )
+            fx = _init_repo(Path(td), change_body=payload)
+            sha = fx["cand_sha"]
+            prs = [_make_pr(3928, sha)]
+            green_checks = [{"id": 1, "name": "rt-gates", "status": "completed", "conclusion": "success", "app": {"id": 15368}}]
+            bundle = eb.collect_owner_evidence_bundle(
+                tmpdir=fx["work"],
+                repo="oahcom/AiMemoryBrainArchitecture",
+                main_sha=fx["main_sha"],
+                release_sha=sha,
+                changed_files=["scripts/ci/test_work_item_uniqueness.py"],
+                approval_prs=prs,
+                active_required_checks=("rt-gates",),
+                check_runs=green_checks,
+            )
+            rendered = eb.render_owner_evidence_bundle(bundle, is_chief=True)
+            self.assertIn(eb.EVIDENCE_BUNDLE_COMPLETE_MARKER, rendered)
+            inc, reason = eb.prompt_has_incomplete_evidence_bundle(rendered)
+            self.assertFalse(inc, reason)
+
+            # Real outside-fence truncation must still fail closed
+            tampered = rendered + "\n[TRUNCATED: evidence_bundle (100/200 bytes)]\n"
+            inc2, reason2 = eb.prompt_has_incomplete_evidence_bundle(tampered)
+            self.assertTrue(inc2, reason2)
+
+    def test_p1_3_stage1_domain_slicing_handles_embedded_b_slash_c_quoted_and_empty_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fx = _init_repo(Path(td), change_path="other/z.txt", change_body="other change\n")
+            work = fx["work"]
+            spaced = work / "docs/a b/c.txt"
+            spaced.parent.mkdir(parents=True, exist_ok=True)
+            spaced.write_text("spaced file content\n", encoding="utf-8")
+            unicode_file = work / "docs/说明.txt"
+            unicode_file.write_text("unicode file content\n", encoding="utf-8")
+            _git(work, "add", ".")
+            _git(work, "commit", "-m", "feat: add spaced and unicode paths")
+            sha = _git(work, "rev-parse", "HEAD")
+            prs = [_make_pr(4200, sha)]
+            green_checks = [{"id": 1, "name": "rt-gates", "status": "completed", "conclusion": "success", "app": {"id": 15368}}]
+            bundle = eb.collect_owner_evidence_bundle(
+                tmpdir=work,
+                repo="oahcom/AiMemoryBrainArchitecture",
+                main_sha=fx["main_sha"],
+                release_sha=sha,
+                changed_files=["docs/a b/c.txt", "docs/说明.txt", "other/z.txt"],
+                approval_prs=prs,
+                active_required_checks=("rt-gates",),
+                check_runs=green_checks,
+            )
+
+            rendered_spaced = eb.render_owner_evidence_bundle(
+                bundle, is_chief=False, scoped_files=["docs/a b/c.txt"]
+            )
+            self.assertIn(eb.EVIDENCE_BUNDLE_COMPLETE_MARKER, rendered_spaced)
+            self.assertIn("spaced file content", rendered_spaced)
+            self.assertNotIn("other change", rendered_spaced)
+
+            rendered_unicode = eb.render_owner_evidence_bundle(
+                bundle, is_chief=False, scoped_files=["docs/说明.txt"]
+            )
+            self.assertIn(eb.EVIDENCE_BUNDLE_COMPLETE_MARKER, rendered_unicode)
+            self.assertIn("unicode file content", rendered_unicode)
+            self.assertNotIn("other change", rendered_unicode)
+
+            # Non-empty scoped_files with empty slice must fail closed
+            with self.assertRaises(eb.EvidenceBundleError) as ctx:
+                eb.render_owner_evidence_bundle(
+                    bundle, is_chief=False, scoped_files=["nonexistent/missing.py"]
+                )
+            self.assertIn("Domain-scoped unified diff slice is empty", str(ctx.exception))
+
+            rendered_inc = eb.render_owner_evidence_bundle(
+                bundle,
+                is_chief=False,
+                scoped_files=["nonexistent/missing.py"],
+                fail_closed_on_empty_scope=False,
+            )
+            self.assertIn(eb.EVIDENCE_BUNDLE_INCOMPLETE_MARKER, rendered_inc)
+            inc, reason = eb.prompt_has_incomplete_evidence_bundle(rendered_inc)
+            self.assertTrue(inc, reason)
+
+    def test_p2_1_invalid_max_patch_bytes_raises_evidence_bundle_error(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fx = _init_repo(Path(td))
+            sha = fx["cand_sha"]
+            prs = [_make_pr(3928, sha)]
+            green_checks = [{"id": 1, "name": "rt-gates", "status": "completed", "conclusion": "success", "app": {"id": 15368}}]
+            for bad_val in (True, False, 0, -5, "1024"):
+                with self.assertRaises(eb.EvidenceBundleError):
+                    eb.collect_owner_evidence_bundle(
+                        tmpdir=fx["work"],
+                        repo="oahcom/AiMemoryBrainArchitecture",
+                        main_sha=fx["main_sha"],
+                        release_sha=sha,
+                        changed_files=["scripts/ci/test_work_item_uniqueness.py"],
+                        approval_prs=prs,
+                        active_required_checks=("rt-gates",),
+                        check_runs=green_checks,
+                        max_patch_bytes=bad_val,  # type: ignore[arg-type]
+                    )
+
+    def test_p2_2_optional_non_required_checks_do_not_affect_bundle_sha256_or_render(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fx = _init_repo(Path(td))
+            sha = fx["cand_sha"]
+            prs = [_make_pr(3928, sha)]
+            base_checks = [{"id": 1, "name": "rt-gates", "status": "completed", "conclusion": "success", "app": {"id": 15368}}]
+            noisy_checks = [
+                *base_checks,
+                {"id": 2, "name": "optional-flaky-check", "status": "completed", "conclusion": "failure", "app": {"id": 15368}},
+                {"id": 3, "name": "third-party-bot", "status": "in_progress", "conclusion": None, "app": {"id": 99999}},
+            ]
+            b1 = eb.collect_owner_evidence_bundle(
+                tmpdir=fx["work"],
+                repo="oahcom/AiMemoryBrainArchitecture",
+                main_sha=fx["main_sha"],
+                release_sha=sha,
+                changed_files=["scripts/ci/test_work_item_uniqueness.py"],
+                approval_prs=prs,
+                active_required_checks=("rt-gates",),
+                check_runs=base_checks,
+            )
+            b2 = eb.collect_owner_evidence_bundle(
+                tmpdir=fx["work"],
+                repo="oahcom/AiMemoryBrainArchitecture",
+                main_sha=fx["main_sha"],
+                release_sha=sha,
+                changed_files=["scripts/ci/test_work_item_uniqueness.py"],
+                approval_prs=prs,
+                active_required_checks=("rt-gates",),
+                check_runs=noisy_checks,
+            )
+            self.assertEqual(b1.bundle_sha256, b2.bundle_sha256)
+            self.assertEqual(b1.ci_checks, b2.ci_checks)
+            self.assertEqual(
+                eb.render_owner_evidence_bundle(b1, is_chief=True),
+                eb.render_owner_evidence_bundle(b2, is_chief=True),
+            )
 
 
 if __name__ == "__main__":

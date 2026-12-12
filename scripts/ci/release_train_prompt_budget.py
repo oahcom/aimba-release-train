@@ -6,7 +6,7 @@ Ensures every assembled Owner review prompt strictly satisfies
 - Leaving prompts already under the limit byte-for-byte untouched (zero hash drift).
 - Trimming shrinkable sections in explicit priority order on UTF-8 safe boundaries
   (``diff_summary`` -> ``changed_files`` -> ``prior_approvals`` -> ``roster`` ->
-  ``baseline_prompt`` -> ``global_contract``).
+  ``baseline_prompt`` -> ``global_contract`` -> ``evidence_bundle``).
 - Preserving immutable identity/binding fields (owner, candidate branch, 40-char
   ``release_sha``) and the complete ``## Mandatory Output Contract`` /
   ``AIMBA_RELEASE_APPROVAL:`` verdict block.
