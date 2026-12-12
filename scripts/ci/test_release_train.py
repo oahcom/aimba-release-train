@@ -277,13 +277,14 @@ class ReleaseTrainTests(unittest.TestCase):
     def test_select_eligible_prs_enforces_review_evidence_and_sorts_oldest_first(self) -> None:
         all_green = {n: "success" for n in REQUIRED_CHECKS}
         prs = [
-            CandidatePR(102, "newer ok", "2222222222222222", "2026-12-04T02:00:00Z", False, [READY_LABEL], all_green, [_ev_comment("2222222222222222")]),
-            CandidatePR(101, "older ok", "1111111111111111", "2026-12-04T01:00:00Z", False, [READY_LABEL], all_green, [_ev_comment("1111111111111111")]),
-            CandidatePR(103, "no evidence", "3333333333333333", "2026-12-04T00:30:00Z", False, [READY_LABEL], all_green, []),
+            CandidatePR(102, "newer ok", "2222222222222222", "2026-12-04T02:00:00Z", False, [READY_LABEL], all_green, [_ev_comment("2222222222222222")], closing_issues=[9102]),
+            CandidatePR(101, "older ok", "1111111111111111", "2026-12-04T01:00:00Z", False, [READY_LABEL], all_green, [_ev_comment("1111111111111111")], closing_issues=[9101]),
+            CandidatePR(103, "no evidence", "3333333333333333", "2026-12-04T00:30:00Z", False, [READY_LABEL], all_green, [], closing_issues=[9103]),
         ]
         eligible, skipped = select_eligible_prs(
             prs,
             require_review_evidence=True,
+            issue_verifier=lambda _n: (True, "ok"),
             now=datetime(2026, 12, 4, 3, 0, tzinfo=timezone.utc),
         )
         self.assertEqual([p.number for p in eligible], [101, 102])
@@ -872,6 +873,7 @@ class ReleaseTrainTests(unittest.TestCase):
                 labels=[READY_LABEL],
                 checks={c: "success" for c in REQUIRED_CHECKS},
                 comments=[ev_comment],
+                closing_issues=[9101],
             )
 
             def run_scenario(scenario_name: str, setup_comments_and_db) -> dict:
@@ -916,6 +918,8 @@ class ReleaseTrainTests(unittest.TestCase):
                         assert state["cand_sha"], "expected staging candidate sha before approval issue fetch"
                         comments = setup_comments_and_db(db, state["cand_sha"])
                         return json.dumps(comments)
+                    if argv[:2] == ["gh", "api"] and any(str(a).endswith("/issues/9101") for a in argv):
+                        return json.dumps({"number": 9101, "state": "open"})
                     if argv[:1] == ["gh"]:
                         raise AssertionError(f"unexpected GitHub CLI call in offline test: {argv!r}")
                     return real_run(self_gh, args, input_text=input_text, cwd=cwd, env=env)
@@ -953,7 +957,12 @@ class ReleaseTrainTests(unittest.TestCase):
                 return result
 
             def _mk_block(owner: str, sha: str, sid: str, verdict: str = "APPROVE", rej: str = "none") -> str:
+                q_block = "\n".join(
+                    f"- Q{i}: Verified raw diff, invariants, and test logs for owner {owner}."
+                    for i in range(1, 12)
+                )
                 return (
+                    f"{q_block}\n\n"
                     f"AIMBA_RELEASE_APPROVAL:\nowner: {owner}\nrelease_sha: {sha}\n"
                     f"session_id: {sid}\nverdict: {verdict}\nrejected_prs: {rej}\nsummary: Storage transaction and rollback invariants verified.\n"
                 )
@@ -981,6 +990,9 @@ class ReleaseTrainTests(unittest.TestCase):
                     diff_summary=diff_stat,
                     prior_module_approvals=prior_approvals,
                     trusted_ref=main_sha,
+                    base_sha=main_sha,
+                    slim_prompt=True,
+                    repo="oahcom/AiMemoryBrainArchitecture",
                 )
 
             def _insert_owner(db: Path, sid: str, owner: str, sha: str, reply_txt: str, fname: str, *, prior_approvals=None, prompt_suffix: str = "") -> None:
@@ -1197,6 +1209,7 @@ class ReleaseTrainTests(unittest.TestCase):
                     })
                     + " -->"
                 ],
+                closing_issues=[9202],
             )
 
             seen_prompts: list[str] = []
@@ -1220,6 +1233,7 @@ class ReleaseTrainTests(unittest.TestCase):
                 )
 
             with mock.patch.object(GitHubCLI, "_git_remote", fake_git_remote), \
+                 mock.patch.object(GitHubCLI, "verify_issue_exists", create=True, return_value=(True, "ok")), \
                  mock.patch.object(GitHubCLI, "list_ready_prs", return_value=[cand_pr]), \
                  mock.patch.object(GitHubCLI, "branch_exists", return_value=False), \
                  mock.patch.object(GitHubCLI, "set_branch_lock", return_value=None), \
@@ -1315,6 +1329,7 @@ class ReleaseTrainTests(unittest.TestCase):
                 labels=[READY_LABEL],
                 checks={c: "success" for c in REQUIRED_CHECKS},
                 comments=[_ev_comment(pr_sha, w=w_sid, r1=r1_sid, r2=r2_sid)],
+                closing_issues=[9303],
             )
             db = root / "work-items-r15a.sqlite3"
             con = sqlite3.connect(str(db))
