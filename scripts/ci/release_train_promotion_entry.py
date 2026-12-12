@@ -301,6 +301,13 @@ def run_decoupled_promotion_with_owner_gate(
         elif item.stage == "owner_reject" and item.pr_number in integrated_nums:
             rejected_integrated_prs.append(item.pr_number)
         elif item.pr_number in integrated_nums:
+            if item.stage == "owner_reject_cascade":
+                print(
+                    f"WARNING: deferring integrated PR #{item.pr_number} without release-ejected label ({reason})",
+                    file=sys.stderr,
+                )
+                ejected.append({"number": item.pr_number, "reason": reason})
+                continue
             if "merge_back_conflict_with_release_branch" in str(item.reason or ""):
                 print(
                     f"WARNING: deferring integrated PR #{item.pr_number} without release-ejected label ({reason})",
