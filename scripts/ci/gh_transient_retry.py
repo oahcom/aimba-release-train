@@ -492,6 +492,7 @@ def enrich_pr_via_rest(
     ]
     return {
         "headRefOid": head_sha,
+        "body": pull.get("body") or "",
         "statusCheckRollup": rollup,
         "comments": [{"body": comment.get("body") or ""} for comment in comments],
     }
