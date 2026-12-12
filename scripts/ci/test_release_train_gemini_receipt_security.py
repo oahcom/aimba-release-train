@@ -375,6 +375,32 @@ class TestGeminiReceiptSecurityRegressions(unittest.TestCase):
                     ok, _msg = gpr._validate_hmac_key_stat(st, key_600, euid=euid, egid=egid)
                     self.assertIs(ok, expected_ok)
 
+            # 5. Supplementary groups contract for root-owned shared 0440 key
+            supp_matrix = [
+                ("supp_gid_hit_0440_ok", _mk_stat(0o440, 0, 2000), (2000, 3000), True),
+                ("supp_gid_miss_0440_reject", _mk_stat(0o440, 0, 9999), (2000, 3000), False),
+                ("supp_gid_hit_0640_reject", _mk_stat(0o640, 0, 2000), (2000, 3000), False),
+                ("supp_gid_hit_0444_reject", _mk_stat(0o444, 0, 2000), (2000, 3000), False),
+            ]
+            for label, st, supp_gids, expected_ok in supp_matrix:
+                with self.subTest(case=label):
+                    ok, _msg = gpr._validate_hmac_key_stat(
+                        st, key_600, euid=1000, egid=1000, supplementary_gids=supp_gids,
+                    )
+                    self.assertIs(ok, expected_ok)
+
+            # 6. load_gemini_receipt_hmac_key forwards os.getgroups() into _validate_hmac_key_stat
+            with mock.patch("release_train_gemini_pr_receipts.os.getgroups", return_value=[2000, 3000]), \
+                 mock.patch.object(
+                     gpr, "_validate_hmac_key_stat", wraps=gpr._validate_hmac_key_stat,
+                 ) as spy_validate:
+                loaded_supp, status_supp = gpr.load_gemini_receipt_hmac_key(key_600)
+                self.assertEqual(loaded_supp, secret)
+                self.assertEqual(status_supp, "ok")
+                self.assertEqual(
+                    spy_validate.call_args.kwargs.get("supplementary_gids"), [2000, 3000],
+                )
+
     def test_repo_slug_rejects_leading_dot_dash_and_double_dot(self) -> None:
         for bad_repo in (".evil/-repo", "-evil/repo", "evil/.repo", "evil/repo.", "a..b/c..d", "owner/a..b"):
             with self.subTest(bad_repo=bad_repo):

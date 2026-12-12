@@ -257,6 +257,75 @@ def _read_slot_receipts(
     return receipts, "ok"
 
 
+def _validate_gemini_slot_target(
+    repo: Optional[str],
+    pr_number: Optional[int],
+    sup_list: Tuple[str, ...],
+) -> Tuple[Optional[str], str]:
+    """Validate Fail-Closed Gemini target bindings (no supersedes_commits, valid repo and PR number)."""
+    if sup_list:
+        return None, "supersedes_commits is not supported for gemini reviewer slots (fail-closed)"
+    try:
+        clean_repo = validate_repo_name("" if repo is None else str(repo))
+    except PublishEvidenceError as exc:
+        return None, str(exc)
+    if isinstance(pr_number, bool) or not isinstance(pr_number, int) or pr_number <= 0:
+        return None, f"pr_number must be positive, got {pr_number!r}"
+    return clean_repo, "ok"
+
+
+def _normalize_slot_collection_inputs(
+    *,
+    head_sha: str,
+    worker_session: str,
+    reviewer_1: str,
+    reviewer_2: str,
+    pr_number: Optional[int],
+    repo: Optional[str],
+    reviewer_1_provider: str,
+    reviewer_2_provider: str,
+    review_provider: Optional[str],
+    supersedes_commits: Sequence[str],
+) -> Tuple[Optional[Dict[str, Any]], str]:
+    """Validate and normalize review evidence slot inputs before reading receipts."""
+    clean_sha = str(head_sha or "").strip().lower()
+    if not HEX40_RE.fullmatch(clean_sha):
+        return None, f"head_sha {head_sha!r} must be a 40-char hex SHA"
+    g1 = is_gemini_review_provider(reviewer_1_provider)
+    g2 = is_gemini_review_provider(reviewer_2_provider)
+    has_gemini = g1 or g2
+    needs_sqlite = not (g1 and g2)
+    sup_list = tuple(str(s).strip().lower() for s in (supersedes_commits or ()) if str(s).strip())
+    if has_gemini:
+        repo, target_err = _validate_gemini_slot_target(repo, pr_number, sup_list)
+        if repo is None:
+            return None, target_err
+    worker = "" if worker_session is None else str(worker_session)
+    rev1 = "" if reviewer_1 is None else str(reviewer_1)
+    rev2 = "" if reviewer_2 is None else str(reviewer_2)
+    ok_ids, id_reason, worker_is_uuid = validate_session_ids(
+        worker,
+        rev1,
+        rev2,
+        review_provider=review_provider,
+        reviewer_1_provider=reviewer_1_provider,
+        reviewer_2_provider=reviewer_2_provider,
+    )
+    if not ok_ids:
+        return None, id_reason
+    return {
+        "clean_sha": clean_sha,
+        "has_gemini": has_gemini,
+        "needs_sqlite": needs_sqlite,
+        "sup_list": sup_list,
+        "repo": repo,
+        "worker": worker,
+        "rev1": rev1,
+        "rev2": rev2,
+        "worker_is_uuid": worker_is_uuid,
+    }, "ok"
+
+
 def _collect_review_evidence_slots(
     db_path: Optional[Path],
     *,
@@ -278,65 +347,52 @@ def _collect_review_evidence_slots(
     integration_commit_sha: Optional[str] = None,
 ) -> Tuple[Optional[Dict[str, Any]], str]:
     """Unified Fail-Closed slot collector for ChatGPT, Gemini, and mixed dual-review evidence."""
-    clean_sha = str(head_sha or "").strip().lower()
-    if not HEX40_RE.fullmatch(clean_sha):
-        return None, f"head_sha {head_sha!r} must be a 40-char hex SHA"
-    g1 = is_gemini_review_provider(reviewer_1_provider)
-    g2 = is_gemini_review_provider(reviewer_2_provider)
-    has_gemini = g1 or g2
-    needs_sqlite = not (g1 and g2)
-    sup_list = tuple(str(s).strip().lower() for s in (supersedes_commits or ()) if str(s).strip())
-    if has_gemini and sup_list:
-        return None, "supersedes_commits is not supported for gemini reviewer slots (fail-closed)"
-    if has_gemini:
-        try:
-            repo = validate_repo_name(str(repo or ""))
-        except PublishEvidenceError as exc:
-            return None, str(exc)
-        if isinstance(pr_number, bool) or not isinstance(pr_number, int) or pr_number <= 0:
-            return None, f"pr_number must be positive, got {pr_number!r}"
-    worker, rev1, rev2 = str(worker_session or ""), str(reviewer_1 or ""), str(reviewer_2 or "")
-    ok_ids, id_reason, worker_is_uuid = validate_session_ids(
-        worker,
-        rev1,
-        rev2,
-        review_provider=review_provider,
+    norm, norm_err = _normalize_slot_collection_inputs(
+        head_sha=head_sha,
+        worker_session=worker_session,
+        reviewer_1=reviewer_1,
+        reviewer_2=reviewer_2,
+        pr_number=pr_number,
+        repo=repo,
         reviewer_1_provider=reviewer_1_provider,
         reviewer_2_provider=reviewer_2_provider,
+        review_provider=review_provider,
+        supersedes_commits=supersedes_commits,
     )
-    if not ok_ids:
-        return None, id_reason
+    if norm is None:
+        return None, norm_err
+    needs_sqlite = norm["needs_sqlite"]
     if needs_sqlite and (db_path is None or not db_path.is_file()):
         return None, f"session provenance DB missing at {db_path}"
 
     receipts, read_reason = _read_slot_receipts(
         db_path,
         needs_sqlite=needs_sqlite,
-        worker=worker,
-        worker_is_uuid=worker_is_uuid,
-        slots=(("reviewer_1", rev1, reviewer_1_provider), ("reviewer_2", rev2, reviewer_2_provider)),
+        worker=norm["worker"],
+        worker_is_uuid=norm["worker_is_uuid"],
+        slots=(("reviewer_1", norm["rev1"], reviewer_1_provider), ("reviewer_2", norm["rev2"], reviewer_2_provider)),
         prompts_in={"reviewer_1": reviewer_1_prompt or "", "reviewer_2": reviewer_2_prompt or ""},
         replies_in={"reviewer_1": reviewer_1_reply or "", "reviewer_2": reviewer_2_reply or ""},
-        clean_sha=clean_sha,
+        clean_sha=norm["clean_sha"],
         pr_number=pr_number,
-        repo=repo,
-        sup_list=sup_list,
+        repo=norm["repo"],
+        sup_list=norm["sup_list"],
         integration_commit_sha=integration_commit_sha,
     )
     if receipts is None:
         return None, read_reason
     return _assemble_evidence_payload(
-        clean_sha=clean_sha,
-        worker=worker,
-        rev1=rev1,
-        rev2=rev2,
+        clean_sha=norm["clean_sha"],
+        worker=norm["worker"],
+        rev1=norm["rev1"],
+        rev2=norm["rev2"],
         receipts=receipts,
-        has_gemini=has_gemini,
+        has_gemini=norm["has_gemini"],
         emit_slot_providers=emit_slot_providers,
         reviewer_1_provider=reviewer_1_provider,
         reviewer_2_provider=reviewer_2_provider,
         review_provider=review_provider,
-        sup_list=sup_list,
+        sup_list=norm["sup_list"],
     ), "ok"
 
 

@@ -378,6 +378,99 @@ def _emit_integration_diagnostics_impl(
     }
 
 
+def _eject_isolated_unverified_prs(gh: Any, isolated_unverified: Sequence[Dict[str, Any]], today_branch: str) -> None:
+    """Label isolated unverified integrated PRs when the GitHub client exposes eject_pr."""
+    eject_fn = getattr(gh, "eject_pr", None)
+    if not isolated_unverified or not callable(eject_fn):
+        return
+    supports_integrated = "is_integrated" in inspect.signature(eject_fn).parameters
+    for uitem in isolated_unverified:
+        pr_num = uitem.get("pr_number")
+        if pr_num is None:
+            continue
+        try:
+            reason = f"Failed Phase 0 evidence audit on {today_branch}: {uitem.get('reason') or 'evidence verification failed'}"
+            if supports_integrated:
+                eject_fn(int(pr_num), reason, is_integrated=True)
+            else:
+                eject_fn(int(pr_num), reason)
+        except Exception as exc:
+            print(f"WARNING: failed to label isolated PR #{pr_num}: {type(exc).__name__}: {exc}", file=sys.stderr)
+
+
+def _initialize_and_top_up_staging_branch(
+    gh: Any, tmpdir: str, main_sha: str, today_branch: str, staging_branch: str, integration_ref: str,
+    *, cut_sha: Optional[str], partial_batch: bool, raw_commit_shas: Sequence[str], already_replayed_shas: set[str],
+    commit_shas_count: int, verified_integrated: List[Dict[str, Any]], unverified_integrated: Sequence[Dict[str, Any]],
+    isolated_unverified: Sequence[Dict[str, Any]], effective_max: int, isolate_unverified: bool,
+    ejected: List[Dict[str, Any]], batch_state: Optional[Dict[str, Any]], run_audit_fn: Callable[[Sequence[str]], Any],
+    initialize_staging_branch_fn: Callable[..., Any], eject_replay_failures_fn: Callable[..., Any],
+) -> Tuple[str, List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Initialize staging branch from verified integrated commits, top up slots on replay ejections, and eject failures."""
+    skipped_bridge = len(verified_integrated) < commit_shas_count or bool(already_replayed_shas)
+    staging_integration_ref = (
+        None if (skipped_bridge or bool(isolated_unverified)) else (cut_sha if partial_batch else integration_ref)
+    )
+    init_kwargs: Dict[str, Any] = {
+        "integration_ref": staging_integration_ref,
+        "has_unverified": bool(unverified_integrated or isolated_unverified),
+    }
+    try:
+        if "convergence_ref" in inspect.signature(initialize_staging_branch_fn).parameters:
+            init_kwargs["convergence_ref"] = integration_ref
+    except (TypeError, ValueError):
+        pass
+    run_git = lambda args: subprocess.run(["git", *args], cwd=tmpdir, capture_output=True, text=True, timeout=120)
+    integration_base_sha, replayed_integrated, replay_ejections = initialize_staging_branch_fn(
+        staging_branch, main_sha, verified_integrated, run_git, **init_kwargs,
+    )
+    if effective_max > 0 and replay_ejections and len(replayed_integrated) < effective_max:
+        new_head = _top_up_replayed_slots(
+            gh, tmpdir, raw_commit_shas, already_replayed_shas, commit_shas_count,
+            replayed_integrated, replay_ejections,
+            effective_max=effective_max, convergence_ref=integration_ref,
+            run_audit_fn=run_audit_fn, run_git=run_git, batch_state=batch_state,
+            isolate_unverified=isolate_unverified, ejected=ejected,
+        )
+        if new_head:
+            integration_base_sha = new_head
+    elif replay_ejections and batch_state is not None:
+        batch_state["partial_batch"] = True
+        batch_state["has_isolated_commits"] = True
+    eject_replay_failures_fn(gh, replay_ejections, today_branch)
+    ejected.extend(replay_ejections)
+    return integration_base_sha, replayed_integrated, replay_ejections
+
+
+def _finalize_replayed_batch(
+    gh: Any, repo: str, today_branch: str, integration_base_sha: str,
+    replayed_integrated: Sequence[Dict[str, Any]], isolated_unverified: Sequence[Dict[str, Any]],
+    replay_ejections: Sequence[Dict[str, Any]], *, integrated_commit_shas_out: Optional[Dict[int, str]],
+    batch_state: Optional[Dict[str, Any]], has_candidate_prs: bool, defer_ci_to_promotion: bool,
+    active_required: Sequence[str], timeout_per_pr: int, push_staging_fn: Callable[[], None],
+    wait_for_checks_fn: Callable[..., Tuple[bool, List[str]]],
+) -> List[CandidatePR]:
+    """Build replayed CandidatePRs, apply 0-verified queue recovery, and gate on staging checks."""
+    integrated_prs = _build_replayed_candidate_prs(
+        replayed_integrated, today_branch, integrated_commit_shas_out, CandidatePR, repo_name=repo,
+    )
+    if batch_state is not None and not integrated_prs and has_candidate_prs and (isolated_unverified or replay_ejections):
+        batch_state["prefix_truncated"] = False
+        batch_state["partial_batch"] = False
+        if isolated_unverified:
+            batch_state["deferred_unverified_commits"] = list(isolated_unverified)
+    if replayed_integrated and not defer_ci_to_promotion:
+        push_staging_fn()
+        checks_ok, check_errors = wait_for_checks_fn(
+            gh.get_check_runs, integration_base_sha, required=active_required, timeout_seconds=timeout_per_pr,
+        )
+        if not checks_ok:
+            raise RuntimeError(
+                "Replayed integration commits on current main failed required checks: " + ", ".join(check_errors)
+            )
+    return integrated_prs
+
+
 def audit_and_replay_integration_branch(
     gh: Any,
     repo: str,
@@ -483,74 +576,21 @@ def audit_and_replay_integration_branch(
         ejected=ejected, partial_batch=partial_batch, batch_state=batch_state,
         has_candidate_prs=has_candidate_prs,
     )
-    eject_fn = getattr(gh, "eject_pr", None)
-    if isolated_unverified and callable(eject_fn):
-        for uitem in isolated_unverified:
-            pr_num = uitem.get("pr_number")
-            if pr_num is not None:
-                try:
-                    reason = f"Failed Phase 0 evidence audit on {today_branch}: {uitem.get('reason') or 'evidence verification failed'}"
-                    if "is_integrated" in inspect.signature(eject_fn).parameters:
-                        eject_fn(int(pr_num), reason, is_integrated=True)
-                    else:
-                        eject_fn(int(pr_num), reason)
-                except Exception as exc:
-                    print(f"WARNING: failed to label isolated PR #{pr_num}: {type(exc).__name__}: {exc}", file=sys.stderr)
-    skipped_bridge = len(verified_integrated) < len(integrated_commits) or bool(already_replayed_shas)
-    staging_integration_ref = (
-        None if (skipped_bridge or bool(isolated_unverified)) else (cut_sha if partial_batch else integration_ref)
+    _eject_isolated_unverified_prs(gh, isolated_unverified, today_branch)
+    integration_base_sha, replayed_integrated, replay_ejections = _initialize_and_top_up_staging_branch(
+        gh, tmpdir, main_sha, today_branch, staging_branch, integration_ref,
+        cut_sha=cut_sha, partial_batch=partial_batch, raw_commit_shas=raw_commit_shas,
+        already_replayed_shas=already_replayed_shas, commit_shas_count=len(integrated_commits),
+        verified_integrated=verified_integrated, unverified_integrated=unverified_integrated,
+        isolated_unverified=isolated_unverified, effective_max=effective_max, isolate_unverified=isolate_unverified,
+        ejected=ejected, batch_state=batch_state, run_audit_fn=run_audit,
+        initialize_staging_branch_fn=initialize_staging_branch_fn, eject_replay_failures_fn=eject_replay_failures_fn,
     )
-    init_kwargs: Dict[str, Any] = {
-        "integration_ref": staging_integration_ref,
-        "has_unverified": bool(unverified_integrated or isolated_unverified),
-    }
-    try:
-        if "convergence_ref" in inspect.signature(initialize_staging_branch_fn).parameters:
-            init_kwargs["convergence_ref"] = integration_ref
-    except (TypeError, ValueError):
-        pass
-    run_git = lambda args: subprocess.run(["git", *args], cwd=tmpdir, capture_output=True, text=True, timeout=120)
-    integration_base_sha, replayed_integrated, replay_ejections = initialize_staging_branch_fn(
-        staging_branch, main_sha, verified_integrated,
-        run_git,
-        **init_kwargs,
+    integrated_prs = _finalize_replayed_batch(
+        gh, repo, today_branch, integration_base_sha, replayed_integrated, isolated_unverified, replay_ejections,
+        integrated_commit_shas_out=integrated_commit_shas_out, batch_state=batch_state,
+        has_candidate_prs=has_candidate_prs, defer_ci_to_promotion=defer_ci_to_promotion,
+        active_required=active_required, timeout_per_pr=timeout_per_pr,
+        push_staging_fn=push_staging_fn, wait_for_checks_fn=wait_for_checks_fn,
     )
-    if effective_max > 0 and replay_ejections and len(replayed_integrated) < effective_max:
-        new_head = _top_up_replayed_slots(
-            gh, tmpdir, raw_commit_shas, already_replayed_shas, len(commit_shas),
-            replayed_integrated, replay_ejections,
-            effective_max=effective_max, convergence_ref=integration_ref,
-            run_audit_fn=run_audit, run_git=run_git, batch_state=batch_state,
-            isolate_unverified=isolate_unverified, ejected=ejected,
-        )
-        if new_head:
-            integration_base_sha = new_head
-    elif replay_ejections and batch_state is not None:
-        batch_state["partial_batch"] = True
-        batch_state["has_isolated_commits"] = True
-    eject_replay_failures_fn(gh, replay_ejections, today_branch)
-    ejected.extend(replay_ejections)
-    integrated_prs = _build_replayed_candidate_prs(
-        replayed_integrated, today_branch, integrated_commit_shas_out, CandidatePR,
-        repo_name=repo,
-    )
-    if (
-        batch_state is not None
-        and not integrated_prs
-        and has_candidate_prs
-        and (isolated_unverified or replay_ejections)
-    ):
-        batch_state["prefix_truncated"] = False
-        batch_state["partial_batch"] = False
-        if isolated_unverified:
-            batch_state["deferred_unverified_commits"] = list(isolated_unverified)
-    if replayed_integrated and not defer_ci_to_promotion:
-        push_staging_fn()
-        checks_ok, check_errors = wait_for_checks_fn(
-            gh.get_check_runs, integration_base_sha, required=active_required, timeout_seconds=timeout_per_pr,
-        )
-        if not checks_ok:
-            raise RuntimeError(
-                "Replayed integration commits on current main failed required checks: " + ", ".join(check_errors)
-            )
     return integration_base_sha, integrated_prs
