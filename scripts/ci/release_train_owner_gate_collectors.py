@@ -40,6 +40,7 @@ class OwnerGateRoundContext:
     baseline_only: bool
     partial_batch: bool
     source_release_branch: Optional[str]
+    repo: Optional[str] = None
 
 
 def build_round_owner_prompt(
@@ -70,6 +71,8 @@ def build_round_owner_prompt(
         kwargs["prior_module_approvals"] = prior_module_approvals
     if domain_scope_fingerprint is not None:
         kwargs["domain_scope_fingerprint"] = domain_scope_fingerprint
+    if ctx.repo is not None:
+        kwargs["repo"] = ctx.repo
     return ra_mod.build_owner_review_prompt(ctx.tmpdir, owner_id, ctx.owners_cfg, **kwargs)
 
 
@@ -130,6 +133,7 @@ def collect_cmd_owner_approvals(
             base_sha=ctx.main_sha,
             release_sha=ctx.last_good_sha,
             changed_files=ctx.changed_files,
+            repo=ctx.repo,
         )
         for oid in ctx.impacted_module_owners
     }
@@ -156,6 +160,7 @@ def collect_cmd_owner_approvals(
         base_sha=ctx.main_sha,
         domain_scope_fingerprints=stage1_scope_fps,
         chief_owner=ctx.chief_owner,
+        repo=ctx.repo,
     )
     for _oid, parsed, diag in stage1_results:
         append_diag_fn(approval_diagnostics, diag)
@@ -184,6 +189,7 @@ def collect_cmd_owner_approvals(
             sleep_fn=sleep_fn,
             ra_mod=ra_mod,
             use_canonical_receipt_reuse=use_canonical_receipt_reuse,
+            repo=ctx.repo,
         )
         append_diag_fn(approval_diagnostics, diag_chief)
         if parsed_chief is not None:
