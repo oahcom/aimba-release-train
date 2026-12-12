@@ -110,18 +110,16 @@ def _parse_utc_timestamp(raw: Any) -> Optional[float]:
 
 
 def _is_reject_blocking_approve(rej: _VerdictRecord, app: _VerdictRecord) -> bool:
-    """Fail-Closed: block reuse if REJECT is newer, concurrent, clock-skewed, or timestamp-incomparable."""
+    """Fail-Closed: block reuse on same-DB newer/concurrent/clock-skewed REJECT or any cross-DB REJECT."""
     rej_src, _rej_ap, rej_ts, rej_rowid = rej
     app_src, _app_ap, app_ts, app_rowid = app
-    if rej_src == app_src:
-        if rej_rowid > app_rowid:
-            return True
-        if rej_ts is not None and app_ts is not None and rej_ts >= app_ts:
-            return True
-        return False
-    if rej_ts is None or app_ts is None:
+    if rej_src != app_src:
         return True
-    return rej_ts >= app_ts
+    if rej_rowid > app_rowid:
+        return True
+    if rej_ts is not None and app_ts is not None and rej_ts >= app_ts:
+        return True
+    return False
 
 
 def _scan_gemini_receipts_canonical(

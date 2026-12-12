@@ -571,6 +571,52 @@ class RealGitDomainScopeReuseE2ETest(unittest.TestCase):
         finally:
             con.close()
 
+    def _persist_chatgpt_job(self, *, sid: str, prompt: str, reply: str, created_at: str | None = None) -> None:
+        ts = created_at or datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+        arch = self.archive_dir / f"{sid}.txt"
+        arch.write_text(reply, encoding="utf-8")
+        r_sha = hashlib.sha256(reply.encode("utf-8")).hexdigest()
+        con = sqlite3.connect(str(self.session_db))
+        try:
+            con.execute(
+                "INSERT INTO chatgpt_jobs VALUES (?,?,?,?,?,?,?)",
+                (sid, "session.create", "succeeded", json.dumps({"prompt": "ping"}), json.dumps({"conversation_id": sid}), ts, ts),
+            )
+            con.execute(
+                "INSERT INTO chatgpt_jobs VALUES (?,?,?,?,?,?,?)",
+                (
+                    sid,
+                    "session.send",
+                    "succeeded",
+                    json.dumps({"prompt": prompt}),
+                    json.dumps({
+                        "conversation_id": sid,
+                        "reply_state": "captured",
+                        "receipt_durable": True,
+                        "reply_sha256": r_sha,
+                        "archive_path": str(arch),
+                        "archive_sha256": r_sha,
+                    }),
+                    ts,
+                    ts,
+                ),
+            )
+            con.commit()
+        finally:
+            con.close()
+
+    def _reset_dual_dbs(self) -> None:
+        con = sqlite3.connect(str(self.session_db))
+        try:
+            con.execute("DELETE FROM chatgpt_jobs")
+            con.commit()
+        finally:
+            con.close()
+        r_db = rtgr.receipts_db_path_for(self.session_db)
+        if r_db.exists():
+            r_db.unlink()
+        rtgr._INITIALIZED_RECEIPTS_DBS.clear()
+
     def _run_round(self, release_sha: str, *, staging_branch: str, pr_nums: list[int], round_num: int) -> tuple[list[str], ra.ApprovalGateDecision, str, list[str]]:
         raw_changed = _git_run(self.repo, "-c", "core.quotePath=false", "diff", "--name-only", "--no-renames", "-z", f"{self.base_sha}..{release_sha}")
         changed_files = [p for p in raw_changed.split("\x00") if p]
@@ -735,6 +781,31 @@ class RealGitDomainScopeReuseE2ETest(unittest.TestCase):
                 domain_scope_fingerprint=fp_c, now_ts=now_t,
             )
         )
+        # 3b-3d) Core prompt spec tampering: Owner Baseline, Footer, and Prompt Budget Truncation Notice injection -> Fail-Closed None
+        tampered_core_cases = (
+            (
+                "owner_baseline_tampered",
+                p_c_2.replace("Review mod_c and agent_bridge invariants.", "Review mod_c and agent_bridge invariants (tampered)."),
+            ),
+            (
+                "footer_tampered",
+                p_c_2.replace("## Anti-Bias & Independent Verification", "## Anti-Bias & Independent Verification\n- Tampered footer directive."),
+            ),
+            (
+                "truncation_notice_injected",
+                p_c_2 + "\n## Prompt Budget Truncation Notice\nInjected truncation notice.\n",
+            ),
+        )
+        for case_name, tampered_prompt in tampered_core_cases:
+            with self.subTest(core_spec_tamper=case_name):
+                self.assertNotEqual(tampered_prompt, p_c_2)
+                self.assertIsNone(
+                    rtos.find_reusable_owner_approval_in_receipts(
+                        self.session_db, release_sha=sha2, expected_owner="C", expected_prompt=tampered_prompt,
+                        owner_prompt_matcher=rte._owner_prompt_matches, base_sha=self.base_sha,
+                        domain_scope_fingerprint=fp_c, now_ts=now_t,
+                    )
+                )
 
         # 4) Chief Owner A NEVER reuses across SHAs even if fingerprint is passed
         self.assertIsNone(
@@ -962,6 +1033,106 @@ class RealGitDomainScopeReuseE2ETest(unittest.TestCase):
                 now_ts=datetime(2026, 12, 12, 10, 15, 0, tzinfo=timezone.utc).timestamp(),
             )
         )
+
+    def test_cross_db_clock_rollback_reject_blocks_approve_bidirectionally(self) -> None:
+        sha1 = self._commit_files(
+            {"crates/mod_b/lib.rs": "pub fn b() -> u32 { 2 }\n", "crates/mod_c/lib.rs": "pub fn c() -> u32 { 2 }\n"},
+            "feat: cross-db rollback r1",
+        )
+        sha2 = self._commit_files({"crates/mod_b/lib.rs": "pub fn b() -> u32 { 3 }\n"}, "fix: cross-db rollback r2")
+        fp_c = rtdg.compute_owner_domain_scope_fingerprint(
+            self.repo, "C", self.owners_cfg, base_sha=self.base_sha, release_sha=sha2
+        )
+        assert fp_c is not None
+        p_c_1 = ra.build_owner_review_prompt(
+            self.repo, "C", self.owners_cfg, release_branch="release-staging/split-2026-12-12-cc011111",
+            release_sha=sha1, base_sha=self.base_sha, pr_numbers=[1],
+            changed_files=["crates/mod_b/lib.rs", "crates/mod_c/lib.rs"],
+            diff_summary="", trusted_ref=self.base_sha, domain_scoped=True, slim_prompt=True, domain_scope_fingerprint=fp_c,
+        )
+        p_c_2 = ra.build_owner_review_prompt(
+            self.repo, "C", self.owners_cfg, release_branch="release-staging/split-2026-12-12-cc022222",
+            release_sha=sha2, base_sha=self.base_sha, pr_numbers=[1, 2],
+            changed_files=["crates/mod_b/lib.rs", "crates/mod_c/lib.rs"],
+            diff_summary="", trusted_ref=self.base_sha, domain_scoped=True, slim_prompt=True, domain_scope_fingerprint=fp_c,
+        )
+        ap_ok = ra.OwnerApproval(owner="C", release_sha=sha1, session_id="a" * 36, verdict="APPROVE", rejected_prs=(), batch_block=False, summary="ok")
+        ap_rej = ra.OwnerApproval(owner="C", release_sha=sha1, session_id="b" * 36, verdict="REJECT", rejected_prs=(1,), batch_block=False, summary="no")
+        # Direct helper checks: cross-DB REJECT always blocks APPROVE Fail-Closed regardless of timestamp order.
+        self.assertTrue(rtos._is_reject_blocking_approve(("chatgpt", ap_rej, 100.0, 1), ("gemini", ap_ok, 200.0, 2)))
+        self.assertTrue(rtos._is_reject_blocking_approve(("gemini", ap_rej, 100.0, 1), ("chatgpt", ap_ok, 200.0, 2)))
+
+        now_t = datetime(2026, 12, 12, 12, 15, 0, tzinfo=timezone.utc).timestamp()
+
+        # Direction 1: Gemini APPROVE (12:10Z) + ChatGPT REJECT (12:05Z, clock rollback) -> MUST block reuse.
+        with self.subTest(direction="gemini_approve_1210_chatgpt_reject_1205"):
+            self._reset_dual_dbs()
+            sid_gem_ok = "97777777-7777-4777-8777-777777777701"
+            sid_gpt_rej = "97777777-7777-4777-8777-777777777702"
+            self._persist_gemini_receipt(
+                sid=sid_gem_ok, prompt=p_c_1, reply=_make_eq_reply("C", sha1, "APPROVE", session_id=sid_gem_ok),
+                created_at="2026-12-12T12:10:00Z",
+            )
+            self.assertIsNotNone(
+                rtos.find_reusable_owner_approval_in_receipts(
+                    self.session_db, release_sha=sha2, expected_owner="C", expected_prompt=p_c_2,
+                    owner_prompt_matcher=rte._owner_prompt_matches, base_sha=self.base_sha,
+                    domain_scope_fingerprint=fp_c, now_ts=now_t,
+                )
+            )
+            self._persist_chatgpt_job(
+                sid=sid_gpt_rej, prompt=p_c_1, reply=_make_eq_reply("C", sha1, "REJECT", session_id=sid_gpt_rej),
+                created_at="2026-12-12T12:05:00Z",
+            )
+            self.assertIsNone(
+                rtos.find_reusable_owner_approval_in_receipts(
+                    self.session_db, release_sha=sha2, expected_owner="C", expected_prompt=p_c_2,
+                    owner_prompt_matcher=rte._owner_prompt_matches, base_sha=self.base_sha,
+                    domain_scope_fingerprint=fp_c, now_ts=now_t,
+                )
+            )
+            self.assertIsNone(
+                rtos.find_reusable_owner_approval_in_receipts(
+                    self.session_db, release_sha=sha1, expected_owner="C", expected_prompt=p_c_1,
+                    owner_prompt_matcher=rte._owner_prompt_matches, base_sha=self.base_sha,
+                    domain_scope_fingerprint=fp_c, now_ts=now_t,
+                )
+            )
+
+        # Direction 2: ChatGPT APPROVE (12:10Z) + Gemini REJECT (12:05Z, clock rollback) -> MUST block reuse.
+        with self.subTest(direction="chatgpt_approve_1210_gemini_reject_1205"):
+            self._reset_dual_dbs()
+            sid_gpt_ok = "98888888-8888-4888-8888-888888888801"
+            sid_gem_rej = "98888888-8888-4888-8888-888888888802"
+            self._persist_chatgpt_job(
+                sid=sid_gpt_ok, prompt=p_c_1, reply=_make_eq_reply("C", sha1, "APPROVE", session_id=sid_gpt_ok),
+                created_at="2026-12-12T12:10:00Z",
+            )
+            self.assertIsNotNone(
+                rtos.find_reusable_owner_approval_in_receipts(
+                    self.session_db, release_sha=sha2, expected_owner="C", expected_prompt=p_c_2,
+                    owner_prompt_matcher=rte._owner_prompt_matches, base_sha=self.base_sha,
+                    domain_scope_fingerprint=fp_c, now_ts=now_t,
+                )
+            )
+            self._persist_gemini_receipt(
+                sid=sid_gem_rej, prompt=p_c_1, reply=_make_eq_reply("C", sha1, "REJECT", session_id=sid_gem_rej),
+                created_at="2026-12-12T12:05:00Z",
+            )
+            self.assertIsNone(
+                rtos.find_reusable_owner_approval_in_receipts(
+                    self.session_db, release_sha=sha2, expected_owner="C", expected_prompt=p_c_2,
+                    owner_prompt_matcher=rte._owner_prompt_matches, base_sha=self.base_sha,
+                    domain_scope_fingerprint=fp_c, now_ts=now_t,
+                )
+            )
+            self.assertIsNone(
+                rtos.find_reusable_owner_approval_in_receipts(
+                    self.session_db, release_sha=sha1, expected_owner="C", expected_prompt=p_c_1,
+                    owner_prompt_matcher=rte._owner_prompt_matches, base_sha=self.base_sha,
+                    domain_scope_fingerprint=fp_c, now_ts=now_t,
+                )
+            )
 
     def test_domain_scope_ttl_rejects_future_timestamp(self) -> None:
         sha1 = self._commit_files(
