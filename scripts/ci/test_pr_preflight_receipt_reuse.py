@@ -1669,6 +1669,29 @@ class PreflightReceiptReuseE2ETest(unittest.TestCase):
             "chore: add orphan path for strict_orphans noop regression test",
         )
         cfg_file = self.repo / "scripts/ci/config/release-owners.json"
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf):
+            rc_conflict = preflight.main(
+                [
+                    "--repo-root",
+                    str(self.repo),
+                    "--pr",
+                    "805",
+                    "--base",
+                    self.base_sha,
+                    "--head",
+                    orphan_sha,
+                    "--layer",
+                    "2",
+                    "--config",
+                    str(cfg_file),
+                    "--strict-orphans",
+                    "--allow-orphan-paths",
+                ]
+            )
+        self.assertEqual(rc_conflict, 2)
+        self.assertIn("mutually exclusive", err_buf.getvalue())
+
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             rc = preflight.main(
@@ -1686,7 +1709,6 @@ class PreflightReceiptReuseE2ETest(unittest.TestCase):
                     "--config",
                     str(cfg_file),
                     "--strict-orphans",
-                    "--allow-orphan-paths",
                 ]
             )
         self.assertEqual(rc, 1)
