@@ -81,13 +81,13 @@ _UUID_RE = re.compile(
 
 def _git_changed_files(repo_root: Path, base_sha: str, head_sha: str) -> list[str]:
     proc = subprocess.run(
-        ["git", "-c", "core.quotePath=false", "diff", "--name-only", "-z", f"{base_sha}..{head_sha}"],
+        ["git", "-c", "core.quotePath=false", "diff", "--name-only", "--no-renames", "-z", f"{base_sha}..{head_sha}"],
         cwd=str(repo_root),
         capture_output=True,
         text=True,
         check=True,
     )
-    return [line.strip() for line in proc.stdout.split("\x00") if line.strip()]
+    return [p for p in proc.stdout.split("\x00") if p]
 
 
 def _git_diff_stat(repo_root: Path, base_sha: str, head_sha: str) -> str:

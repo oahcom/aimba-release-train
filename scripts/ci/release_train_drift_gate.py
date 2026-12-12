@@ -105,8 +105,8 @@ def compute_owner_domain_scope_fingerprint(
     entries_by_path = _parse_git_raw_diff_z(proc.stdout)
     if entries_by_path is None:
         return None
-    effective_changed = list(changed_files) if changed_files is not None else sorted(entries_by_path)
-    matched_by_owner, _ = map_changed_paths_to_owners(effective_changed, config)
+    _ = changed_files  # Never trust caller-supplied paths that may have folded renames.
+    matched_by_owner, _ = map_changed_paths_to_owners(sorted(entries_by_path), config)
     scoped_paths = sorted(matched_by_owner.get(oid, ()))
     if not scoped_paths:
         return None
@@ -116,11 +116,15 @@ def compute_owner_domain_scope_fingerprint(
         if entry is None:
             return None
         scoped_records.append([rel_path, *entry])
-    payload = json.dumps(
-        {"v": 1, "owner": oid, "base_sha": b_sha, "files": scoped_records},
-        separators=(",", ":"),
-        ensure_ascii=True,
-    )
+    try:
+        payload = json.dumps(
+            {"v": 2, "owner": oid, "owner_spec": dict(spec), "base_sha": b_sha, "files": scoped_records},
+            separators=(",", ":"),
+            sort_keys=True,
+            ensure_ascii=True,
+        )
+    except (TypeError, ValueError):
+        return None
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
@@ -441,11 +445,7 @@ def verify_host_deployment_drift(
             msg = f"Host deployment directory missing: {host_dir} (Fail-Closed)"
             if allow_drift:
                 print(f"[release-train] WARNING: drift bypassed: {msg}", file=sys.stderr)
-                return DriftCheckResult(
-                    ok=False, bypassed=True, trusted_ref=clean_ref,
-                    host_dir=str(host_dir), checked_count=0,
-                    findings=(DriftFinding(".", "missing", "", ""),),
-                )
+                return DriftCheckResult(False, True, clean_ref, str(host_dir), 0, (DriftFinding(".", "missing", "", ""),))
             raise HostDeploymentDriftError(msg)
 
         try:
@@ -457,11 +457,7 @@ def verify_host_deployment_drift(
         except HostDeploymentDriftError as exc:
             if allow_drift:
                 print(f"[release-train] WARNING: drift bypassed: {exc}", file=sys.stderr)
-                return DriftCheckResult(
-                    ok=False, bypassed=True, trusted_ref=clean_ref,
-                    host_dir=str(host_dir), checked_count=0,
-                    findings=(DriftFinding("scripts/ci", "trusted_ref_error", "", ""),),
-                )
+                return DriftCheckResult(False, True, clean_ref, str(host_dir), 0, (DriftFinding("scripts/ci", "trusted_ref_error", "", ""),))
             raise
         if not rel_paths:
             findings.append(DriftFinding("scripts/ci", "empty_managed_set", "", ""))
@@ -534,30 +530,11 @@ def verify_host_deployment_drift(
             for f in findings
         )
         if allow_drift:
-            print(
-                f"[release-train] WARNING: host-vs-{clean_ref} deployment drift bypassed: {detail}",
-                file=sys.stderr,
-            )
-            return DriftCheckResult(
-                ok=False,
-                bypassed=True,
-                trusted_ref=clean_ref,
-                host_dir=str(host_dir or ""),
-                checked_count=checked_count,
-                findings=tuple(findings),
-            )
-        raise HostDeploymentDriftError(
-            f"Host deployment drift detected against {clean_ref} (Fail-Closed): {detail}"
-        )
+            print(f"[release-train] WARNING: host-vs-{clean_ref} deployment drift bypassed: {detail}", file=sys.stderr)
+            return DriftCheckResult(False, True, clean_ref, str(host_dir or ""), checked_count, tuple(findings))
+        raise HostDeploymentDriftError(f"Host deployment drift detected against {clean_ref} (Fail-Closed): {detail}")
 
-    return DriftCheckResult(
-        ok=True,
-        bypassed=False,
-        trusted_ref=clean_ref,
-        host_dir=str(host_dir or ""),
-        checked_count=checked_count,
-        findings=(),
-    )
+    return DriftCheckResult(True, False, clean_ref, str(host_dir or ""), checked_count, ())
 
 
 def _extract_dispatcher_path(chatgpt_eval_cmd: Optional[str]) -> Optional[Path]:
