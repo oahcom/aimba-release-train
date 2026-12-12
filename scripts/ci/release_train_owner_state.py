@@ -97,7 +97,7 @@ def _match_prompt_for_reuse(
     if not cand_repo_ok:
         return None
     if scope_match is None:
-        if expected_repo is not None and cand_repo is not None and cand_repo != expected_repo:
+        if expected_repo is not None and cand_repo != expected_repo:
             return None
         return release_sha if (release_sha in prompt_text and canonical_prompt_sha256(prompt_text) == canon_sha) else None
     if cand_repo != expected_repo:
@@ -362,7 +362,7 @@ def find_reusable_owner_approval_in_receipts(
         if norm_repo is None:
             return None
     prompt_repo, prompt_repo_ok = _extract_target_repo(expected_prompt)
-    if not prompt_repo_ok or (norm_repo is not None and prompt_repo is not None and norm_repo != prompt_repo):
+    if not prompt_repo_ok or (norm_repo is not None and prompt_repo != norm_repo):
         return None
     effective_repo = norm_repo if norm_repo is not None else prompt_repo
     canon_sha = canonical_prompt_sha256(expected_prompt)

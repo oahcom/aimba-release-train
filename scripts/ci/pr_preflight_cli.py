@@ -233,7 +233,10 @@ def build_preflight_plan(
     orphans = find_orphan_paths(files, cfg)
     impacted_owners, chief_owner = resolve_impacted_owners(files, cfg)
     chief_upper = str(chief_owner or "A").strip().upper()
-    orphan_fallback_owner = chief_upper if (orphans and not strict_orphans) else None
+    include_layer2 = layer in ("2", "both")
+    orphan_fallback_owner = (
+        chief_upper if (include_layer2 and orphans and not strict_orphans) else None
+    )
     owners_map = cfg.get("owners") or {}
 
     prompts: dict[str, dict[str, Any]] = {}
@@ -253,8 +256,8 @@ def build_preflight_plan(
             "bytes": len(l1.encode("utf-8")),
         }
 
-    owner_ids_for_plan: list[str] = list(impacted_owners) if layer in ("2", "both") else []
-    if orphan_fallback_owner and orphan_fallback_owner not in owner_ids_for_plan:
+    owner_ids_for_plan: list[str] = list(impacted_owners) if include_layer2 else []
+    if include_layer2 and orphan_fallback_owner and orphan_fallback_owner not in owner_ids_for_plan:
         owner_ids_for_plan.append(orphan_fallback_owner)
 
     if owner_ids_for_plan:
@@ -395,8 +398,12 @@ def dispatch_preflight_prompts(
     argv = shlex.split(eval_cmd)
     if not argv:
         raise ValueError("eval_cmd must be non-empty")
+    base_sha = str(plan.get("base_sha") or "").strip().lower()
     head_sha = str(plan.get("head_sha") or "").strip().lower()
     chief_owner = str(plan.get("chief_owner") or "A").strip().upper()
+    proc_env = dict(os.environ)
+    if base_sha:
+        proc_env["AIMBA_EXPECTED_MAIN_SHA"] = base_sha
 
     outputs: dict[str, dict[str, Any]] = {}
     for key, entry in (plan.get("prompts") or {}).items():
@@ -408,6 +415,7 @@ def dispatch_preflight_prompts(
             text=True,
             timeout=timeout_seconds,
             check=False,
+            env=proc_env,
         )
         m_sid = _DISPATCH_SESSION_RE.search(proc.stderr or "")
         sid = m_sid.group(1) if m_sid else None
