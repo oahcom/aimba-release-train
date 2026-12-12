@@ -55,12 +55,14 @@ try:
     from scripts.ci.release_train_drift_gate import (
         compute_owner_domain_scope_fingerprint,
         log_domain_prompt_scope,
+        normalize_repo_id,
         scope_owner_review_context,
     )
 except ImportError:
     from release_train_drift_gate import (  # type: ignore[no-redef]
         compute_owner_domain_scope_fingerprint,
         log_domain_prompt_scope,
+        normalize_repo_id,
         scope_owner_review_context,
     )
 try:
@@ -274,6 +276,7 @@ def build_owner_review_prompt(
     base_sha: str | None = None,
     slim_prompt: bool = False,
     domain_scope_fingerprint: str | None = None,
+    repo: str | None = None,
 ) -> str:
     """Build a self-contained cold-start ChatGPT prompt prepending Global Contract v2 and the owner baseline prompt.
 
@@ -283,6 +286,11 @@ def build_owner_review_prompt(
     """
     if partial_batch and not (source_release_branch and source_release_branch.strip()):
         raise ValueError("source_release_branch is required when partial_batch=True")
+    norm_repo: str | None = None
+    if repo is not None:
+        norm_repo = normalize_repo_id(repo)
+        if norm_repo is None:
+            raise ValueError(f"Invalid repository identifier: {repo!r}")
     spec = config["owners"][owner_id]
     explicit_global_path = config.get("global_contract_path")
     if explicit_global_path is not None:
@@ -366,11 +374,13 @@ def build_owner_review_prompt(
             base_sha=base_sha,
             release_sha=release_sha,
             changed_files=changed_files,
+            repo=norm_repo,
         )
     header_block = (
         f"# {stage_label}\n"
         f"- Role: Owner {owner_id} — {role}\n"
-        f"- Candidate Branch: `{release_branch}`\n"
+        + (f"- Target Repository: `{norm_repo}`\n" if norm_repo else "")
+        + f"- Candidate Branch: `{release_branch}`\n"
         f"- Candidate HEAD SHA (must match verbatim): `{release_sha}`\n"
         + (f"- Exact Diff Range (`base..head`): `{base_sha}..{release_sha}`\n" if base_sha else "")
         + (

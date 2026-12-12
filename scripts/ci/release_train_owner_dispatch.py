@@ -35,6 +35,7 @@ def _lookup_reusable_owner_approval(
     base_sha: Optional[str] = None,
     domain_scope_fingerprint: Optional[str] = None,
     chief_owner: str = "A",
+    repo: Optional[str] = None,
 ) -> Tuple[Optional[Any], str]:
     """Lookup reusable verified APPROVE via unified dual-DB canonical guard or injected test finder."""
     if use_canonical_receipt_reuse:
@@ -49,6 +50,7 @@ def _lookup_reusable_owner_approval(
             base_sha=base_sha,
             domain_scope_fingerprint=domain_scope_fingerprint,
             chief_owner=chief_owner,
+            repo=repo,
         )
         if hit is not None:
             return hit[0], hit[1]
@@ -151,6 +153,7 @@ def eval_owner_via_cmd(
     sleep_fn: Callable[[float], None] = time.sleep,
     ra_mod: Any = _default_ra,
     use_canonical_receipt_reuse: bool = False,
+    repo: Optional[str] = None,
 ) -> Tuple[Optional[Any], Optional[Dict[str, Any]]]:
     """Reuse verified SQLite/receipt APPROVE if present, otherwise dispatch with bounded retry."""
     prompt_sha = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
@@ -164,6 +167,7 @@ def eval_owner_via_cmd(
         verify_owner_session_fn=verify_owner_session_fn,
         find_verified_owner_session_fn=find_verified_owner_session_fn,
         use_canonical_receipt_reuse=use_canonical_receipt_reuse,
+        repo=repo,
     )
     if reused is not None and reused.verdict == "APPROVE":
         print(
@@ -210,6 +214,7 @@ def dispatch_stage1_module_owners(
     base_sha: Optional[str] = None,
     domain_scope_fingerprints: Optional[Mapping[str, Optional[str]]] = None,
     chief_owner: str = "A",
+    repo: Optional[str] = None,
 ) -> List[Tuple[str, Optional[Any], Optional[Dict[str, Any]]]]:
     """Check SQLite/receipt resume sequentially, then dispatch remaining Stage 1 owners concurrently."""
     results: Dict[str, Tuple[Optional[Any], Optional[Dict[str, Any]]]] = {}
@@ -233,6 +238,7 @@ def dispatch_stage1_module_owners(
             base_sha=base_sha,
             domain_scope_fingerprint=owner_fp,
             chief_owner=chief_owner,
+            repo=repo,
         )
         if reused is not None and reused.verdict == "APPROVE":
             fp_tag = f", base={base_sha[:12]}, fp={owner_fp[:12]}" if (base_sha and owner_fp) else ""
