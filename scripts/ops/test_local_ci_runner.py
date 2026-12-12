@@ -540,3 +540,197 @@ def test_all_manifest_scripts_exist_in_origin_main() -> None:
         ).returncode != 0
     ]
     assert missing == [], f"Paths missing from origin/main: {missing}"
+
+
+def test_git_helpers_convert_timeout_to_structured_errors(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    timeout_exc = subprocess.TimeoutExpired(cmd=["git"], timeout=60)
+
+    with mock.patch.object(runner.subprocess, "run", side_effect=timeout_exc):
+        with pytest.raises(RuntimeError, match="git fetch origin main timed out after 60s"):
+            runner.resolve_origin_main_sha(tmp_path, do_fetch=True)
+
+    with mock.patch.object(runner.subprocess, "run", side_effect=subprocess.TimeoutExpired(cmd=["git"], timeout=15)):
+        with pytest.raises(RuntimeError, match="git rev-parse origin/main timed out after 15s"):
+            runner.resolve_origin_main_sha(tmp_path, do_fetch=False)
+
+    with mock.patch.object(runner.subprocess, "run", side_effect=timeout_exc):
+        with pytest.raises(RuntimeError, match="git worktree add --detach timed out after 60s"):
+            with runner.isolated_worktree(tmp_path, SAMPLE_SHA):
+                pass
+
+    # Cleanup timeout in isolated_worktree must not raise and must fall back to prune.
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        if "add" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if "remove" in cmd:
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=60)
+        if "prune" in cmd:
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=30)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    with mock.patch.object(runner.subprocess, "run", side_effect=fake_run):
+        with runner.isolated_worktree(tmp_path, SAMPLE_SHA) as wt:
+            assert wt.parent.exists()
+    assert any("prune" in c for c in calls)
+
+    with mock.patch.object(runner.subprocess, "run", side_effect=timeout_exc):
+        ok, msg = runner.prepare_claim_authority_refs(tmp_path)
+    assert ok is False
+    assert "timed out after 60s" in msg
+
+    # End-to-end: resolve timeout inside run_cli emits structured JSON error + alert.
+    cache_dir = tmp_path / "cache"
+    with mock.patch.object(runner.subprocess, "run", side_effect=timeout_exc):
+        rc = runner.run_cli(
+            ["main-audits", "--state-dir", str(cache_dir), "--repo-dir", str(tmp_path), "--json"],
+            meminfo_path=_write_meminfo(tmp_path),
+            now_epoch=BASE_EPOCH,
+        )
+    assert rc == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["status"] == "error"
+    assert out["reason"] == "git_sha_resolve_failed"
+    assert "timed out" in out["error"]
+    assert (cache_dir / "alerts.jsonl").exists()
+
+
+def test_write_run_report_prevents_same_second_collisions(tmp_path: Path) -> None:
+    runs_dir = tmp_path / "runs"
+    p1 = runner.write_run_report(runs_dir, "main-audits", {"i": 1}, short_sha="abcdef123456", now_epoch=BASE_EPOCH + 0.000111)
+    p2 = runner.write_run_report(runs_dir, "main-audits", {"i": 2}, short_sha="abcdef123456", now_epoch=BASE_EPOCH + 0.000222)
+    assert p1 != p2
+    assert p1.is_file() and p2.is_file()
+    assert f"-p{os.getpid()}.json" in p1.name
+
+    with mock.patch.object(runner.os, "getpid", return_value=424242):
+        p3 = runner.write_run_report(runs_dir, "main-audits", {"i": 3}, short_sha="abcdef123456", now_epoch=BASE_EPOCH + 0.000111)
+    assert p3 != p1 and p3.name.endswith("-p424242.json")
+
+
+def _iso_hours_ago(hours: float) -> str:
+    return runner.utc_now(BASE_EPOCH - hours * 3600.0).isoformat().replace("+00:00", "Z")
+
+
+def test_cache_prune_never_deletes_protected_refs_even_when_old_and_over_target() -> None:
+    gib = runner.BYTES_PER_GB
+    caches = [
+        {"id": 1, "ref": "refs/heads/main", "key": "k-main", "size_in_bytes": 5 * gib, "last_accessed_at": _iso_hours_ago(200)},
+        {"id": 2, "ref": "refs/heads/release/2026-12-12", "key": "k-rel1", "size_in_bytes": 3 * gib, "last_accessed_at": _iso_hours_ago(150)},
+        {"id": 3, "ref": "refs/heads/release/2026-12-13", "key": "k-rel2", "size_in_bytes": 2 * gib, "last_accessed_at": _iso_hours_ago(100)},
+        {"id": 4, "ref": "", "key": "k-empty", "size_in_bytes": 1 * gib, "last_accessed_at": _iso_hours_ago(100)},
+        {"id": 5, "ref": None, "key": "k-none", "size_in_bytes": 1 * gib, "last_accessed_at": _iso_hours_ago(100)},
+    ]
+    plan = runner.plan_cache_prune(caches, now_epoch=BASE_EPOCH, min_age_hours=24.0, target_gb=7.5)
+    assert plan["protected_caches"] == 5
+    assert plan["unprotected_caches"] == 0
+    assert plan["candidate_count"] == 0
+    assert plan["candidates"] == []
+    assert plan["target_reached"] is False  # protected baseline alone exceeds 7.5 GiB, must still never touch
+
+
+def test_cache_prune_age_and_lru_trim_to_target_gb() -> None:
+    gib = runner.BYTES_PER_GB
+    caches = [
+        # Protected baseline: 4 GiB total (must never be touched)
+        {"id": 10, "ref": "refs/heads/main", "key": "main-rust", "size_in_bytes": 3 * gib, "last_accessed_at": _iso_hours_ago(96)},
+        {"id": 11, "ref": "refs/heads/release/2026-12-13", "key": "rel-rust", "size_in_bytes": 1 * gib, "last_accessed_at": _iso_hours_ago(72)},
+        # Unprotected & expired (>= 24h): 2 GiB
+        {"id": 20, "ref": "refs/pull/4001/merge", "key": "pr-old", "size_in_bytes": 2 * gib, "last_accessed_at": _iso_hours_ago(30)},
+        # Unprotected & fresh (< 24h): 4 GiB total (oldest first: 21=10h, 22=5h, 23=1h)
+        {"id": 21, "ref": "refs/pull/4002/merge", "key": "pr-lru-1", "size_in_bytes": 2 * gib, "last_accessed_at": _iso_hours_ago(10)},
+        {"id": 22, "ref": "refs/heads/feat/temp", "key": "feat-lru-2", "size_in_bytes": 1 * gib, "last_accessed_at": _iso_hours_ago(5)},
+        {"id": 23, "ref": "refs/pull/4003/merge", "key": "pr-newest", "size_in_bytes": 1 * gib, "last_accessed_at": _iso_hours_ago(1)},
+    ]
+    # Total = 10 GiB. After deleting expired id=20 (2 GiB), remaining = 8 GiB > 7.5 GiB.
+    # LRU trim must delete id=21 (2 GiB, oldest fresh) -> remaining = 6 GiB <= 7.5 GiB, keeping id=22 and id=23.
+    plan = runner.plan_cache_prune(caches, now_epoch=BASE_EPOCH, min_age_hours=24.0, target_gb=7.5)
+    assert plan["total_gb"] == 10.0
+    assert plan["protected_caches"] == 2 and plan["protected_gb"] == 4.0
+    assert plan["expired_age_count"] == 1
+    assert plan["lru_target_trim_count"] == 1
+    assert [c["id"] for c in plan["candidates"]] == [20, 21]
+    assert [c["reason"] for c in plan["candidates"]] == ["expired_age", "lru_target_trim"]
+    assert plan["reclaim_gb"] == 4.0
+    assert plan["projected_remaining_gb"] == 6.0
+    assert plan["target_reached"] is True
+
+
+def test_cache_prune_cli_dry_run_and_apply_and_guards(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    gib = runner.BYTES_PER_GB
+    sample_caches = [
+        {"id": 1, "ref": "refs/heads/main", "key": "main-k", "size_in_bytes": 4 * gib, "last_accessed_at": _iso_hours_ago(100)},
+        {"id": 2, "ref": "refs/pull/99/merge", "key": "pr-99", "size_in_bytes": 2 * gib, "last_accessed_at": _iso_hours_ago(48)},
+        {"id": 3, "ref": "refs/pull/100/merge", "key": "pr-100", "size_in_bytes": 3 * gib, "last_accessed_at": _iso_hours_ago(6)},
+    ]
+    cache_dir = tmp_path / "state"
+    deleted: list[int] = []
+
+    # Dry-run: zero delete calls, no runs/ or alerts.jsonl written.
+    rc_dry = runner.run_cli(
+        ["cache-prune", "--state-dir", str(cache_dir), "--repo", "oahcom/Test", "--dry-run", "--json"],
+        meminfo_path=_write_meminfo(tmp_path),
+        now_epoch=BASE_EPOCH,
+        cache_lister=lambda repo, timeout: sample_caches,
+        cache_deleter=lambda repo, cid, timeout: deleted.append(cid) or (True, 0, ""),
+    )
+    assert rc_dry == 0 and deleted == []
+    out_dry = json.loads(capsys.readouterr().out)
+    assert out_dry["status"] == "dry_run" and out_dry["deleted_count"] == 0
+    assert [c["id"] for c in out_dry["plan"]["candidates"]] == [2]
+    assert not (cache_dir / "runs").exists()
+    assert not (cache_dir / "alerts.jsonl").exists()
+
+    # Real apply with partial failure: deletes only candidate id=2, alerts on failure, writes report.
+    rc_fail = runner.run_cli(
+        ["cache-prune", "--state-dir", str(cache_dir), "--repo", "oahcom/Test", "--target-gb", "5.0", "--json"],
+        meminfo_path=_write_meminfo(tmp_path),
+        now_epoch=BASE_EPOCH,
+        cache_lister=lambda repo, timeout: sample_caches,
+        cache_deleter=lambda repo, cid, timeout: (
+            deleted.append(cid) or ((True, 0, "") if cid == 2 else (False, 1, "HTTP 500"))
+        ),
+    )
+    assert rc_fail == 1 and deleted == [2, 3]
+    out_fail = json.loads(capsys.readouterr().out)
+    assert out_fail["status"] == "failed" and out_fail["deleted_count"] == 1 and out_fail["failed_count"] == 1
+    assert Path(out_fail["report_path"]).is_file()
+    assert (cache_dir / "alerts.jsonl").exists()
+
+    # Memory guard protects cache-prune too.
+    rc_low = runner.run_cli(
+        ["cache-prune", "--state-dir", str(cache_dir), "--dry-run", "--json"],
+        meminfo_path=_write_meminfo(tmp_path, kb=400 * 1024),
+        now_epoch=BASE_EPOCH,
+        cache_lister=lambda repo, timeout: (_ for _ in ()).throw(AssertionError("must not list under low mem")),
+    )
+    assert rc_low == 0
+    assert json.loads(capsys.readouterr().out)["reason"] == "low_memory"
+
+
+def test_list_actions_caches_pagination_dedup_and_timeout() -> None:
+    page1 = {"total_count": 101, "actions_caches": [{"id": i, "ref": f"refs/pull/{i}/merge"} for i in range(1, 101)]}
+    page2 = {"total_count": 101, "actions_caches": [{"id": 100, "ref": "refs/pull/100/merge"}, {"id": 101, "ref": "refs/pull/101/merge"}]}
+    responses = [
+        subprocess.CompletedProcess(["gh"], 0, json.dumps(page1), ""),
+        subprocess.CompletedProcess(["gh"], 0, json.dumps(page2), ""),
+    ]
+    with mock.patch.object(runner.subprocess, "run", side_effect=responses) as m_run:
+        items = runner.list_actions_caches("oahcom/Test", timeout_seconds=30)
+    assert len(items) == 101
+    assert m_run.call_count == 2
+
+    with mock.patch.object(runner.subprocess, "run", side_effect=subprocess.TimeoutExpired(cmd=["gh"], timeout=30)):
+        with pytest.raises(RuntimeError, match="timed out after 30s"):
+            runner.list_actions_caches("oahcom/Test", timeout_seconds=30)
+
+
+@pytest.mark.parametrize("flag,bad_val", [("--min-age-hours", "-1"), ("--min-age-hours", "nan"), ("--target-gb", "-0.5"), ("--target-gb", "inf")])
+def test_cache_prune_float_flags_reject_invalid(flag: str, bad_val: str) -> None:
+    with pytest.raises(SystemExit) as exc:
+        runner.build_parser().parse_args(["cache-prune", flag, bad_val])
+    assert exc.value.code == 2
