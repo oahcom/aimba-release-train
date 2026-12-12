@@ -20,58 +20,32 @@ import sys
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-try:
-    from scripts.ci.release_approval import (
-        DEFAULT_CONFIG_PATH,
-        _DISPATCH_SESSION_RE,
-        build_owner_review_prompt,
-        build_pr_review_prompt,
-        find_orphan_paths,
-        load_release_owners,
-        parse_owner_approval,
-        resolve_impacted_owners,
-    )
-    from scripts.ci.release_train_drift_gate import (
-        compute_owner_domain_scope_fingerprint,
-        normalize_repo_id,
-    )
-    from scripts.ci.release_train_eleven_questions import prompt_requires_eleven_questions
-    from scripts.ci.release_train_evidence import DEFAULT_SESSION_DB, _owner_prompt_matches
-    from scripts.ci.release_train_gemini_receipts import receipts_db_path_for
-    from scripts.ci.release_train_owner_state import (
-        find_reusable_owner_approval_in_receipts,
-        prompt_core_spec_sha256,
-    )
-except ImportError:
-    _ci_dir = str(Path(__file__).resolve().parent)
-    if _ci_dir not in sys.path:
-        sys.path.insert(0, _ci_dir)
-    from release_approval import (  # type: ignore[no-redef]
-        DEFAULT_CONFIG_PATH,
-        _DISPATCH_SESSION_RE,
-        build_owner_review_prompt,
-        build_pr_review_prompt,
-        find_orphan_paths,
-        load_release_owners,
-        parse_owner_approval,
-        resolve_impacted_owners,
-    )
-    from release_train_drift_gate import (  # type: ignore[no-redef]
-        compute_owner_domain_scope_fingerprint,
-        normalize_repo_id,
-    )
-    from release_train_eleven_questions import (  # type: ignore[no-redef]
-        prompt_requires_eleven_questions,
-    )
-    from release_train_evidence import (  # type: ignore[no-redef]
-        DEFAULT_SESSION_DB,
-        _owner_prompt_matches,
-    )
-    from release_train_gemini_receipts import receipts_db_path_for  # type: ignore[no-redef]
-    from release_train_owner_state import (  # type: ignore[no-redef]
-        find_reusable_owner_approval_in_receipts,
-        prompt_core_spec_sha256,
-    )
+_REPO_ROOT = str(Path(__file__).resolve().parents[2])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from scripts.ci.release_approval import (
+    DEFAULT_CONFIG_PATH,
+    _DISPATCH_SESSION_RE,
+    build_owner_review_prompt,
+    build_pr_review_prompt,
+    find_orphan_paths,
+    load_release_owners,
+    parse_owner_approval,
+    resolve_impacted_owners,
+)
+from scripts.ci.release_train_drift_gate import (
+    collect_git_raw_diff_entries,
+    compute_owner_domain_scope_fingerprint,
+    normalize_repo_id,
+)
+from scripts.ci.release_train_eleven_questions import prompt_requires_eleven_questions
+from scripts.ci.release_train_evidence import DEFAULT_SESSION_DB, _owner_prompt_matches
+from scripts.ci.release_train_gemini_receipts import receipts_db_path_for
+from scripts.ci.release_train_owner_state import (
+    find_reusable_owner_approval_in_receipts,
+    prompt_core_spec_sha256,
+)
 
 _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 _UNSAFE_REF_CHARS_RE = re.compile(r"[\x00-\x1f\x7f\s]")
@@ -100,9 +74,45 @@ def _validate_and_resolve_commit_ref(repo_root: Path, ref: str, *, label: str) -
     return resolved
 
 
-def _git_changed_files(repo_root: Path, base_sha: str, head_sha: str) -> list[str]:
-    resolved_base = _validate_and_resolve_commit_ref(repo_root, base_sha, label="--base")
-    resolved_head = _validate_and_resolve_commit_ref(repo_root, head_sha, label="--head")
+def _resolve_explicit_file_ref(repo_root: Path, ref: str, *, label: str) -> str:
+    """Resolve a ref for --changed-file mode to a 40-hex commit SHA; never propagate symbolic refs."""
+    raw = _validate_ref_syntax(ref, label=label)
+    lower = raw.lower()
+    if _HEX40_RE.fullmatch(lower):
+        return lower
+    proc = subprocess.run(
+        ["git", "rev-parse", "--verify", "--end-of-options", f"{raw}^{{commit}}"],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    resolved = (proc.stdout or "").strip().lower()
+    if proc.returncode == 0 and _HEX40_RE.fullmatch(resolved):
+        return resolved
+    raise ValueError(
+        f"--changed-file requires a 40-hex commit SHA or git-resolvable {label} ref "
+        f"(refusing to propagate symbolic ref {ref!r})"
+    )
+
+
+def _git_changed_files(
+    repo_root: Path,
+    base_sha: str,
+    head_sha: str,
+    *,
+    resolved: bool = False,
+) -> list[str]:
+    resolved_base = (
+        base_sha.strip().lower()
+        if (resolved and _HEX40_RE.fullmatch(base_sha.strip().lower()))
+        else _validate_and_resolve_commit_ref(repo_root, base_sha, label="--base")
+    )
+    resolved_head = (
+        head_sha.strip().lower()
+        if (resolved and _HEX40_RE.fullmatch(head_sha.strip().lower()))
+        else _validate_and_resolve_commit_ref(repo_root, head_sha, label="--head")
+    )
     proc = subprocess.run(
         [
             "git",
@@ -123,9 +133,23 @@ def _git_changed_files(repo_root: Path, base_sha: str, head_sha: str) -> list[st
     return [p for p in proc.stdout.split("\x00") if p]
 
 
-def _git_diff_stat(repo_root: Path, base_sha: str, head_sha: str) -> str:
-    resolved_base = _validate_and_resolve_commit_ref(repo_root, base_sha, label="--base")
-    resolved_head = _validate_and_resolve_commit_ref(repo_root, head_sha, label="--head")
+def _git_diff_stat(
+    repo_root: Path,
+    base_sha: str,
+    head_sha: str,
+    *,
+    resolved: bool = False,
+) -> str:
+    resolved_base = (
+        base_sha.strip().lower()
+        if (resolved and _HEX40_RE.fullmatch(base_sha.strip().lower()))
+        else _validate_and_resolve_commit_ref(repo_root, base_sha, label="--base")
+    )
+    resolved_head = (
+        head_sha.strip().lower()
+        if (resolved and _HEX40_RE.fullmatch(head_sha.strip().lower()))
+        else _validate_and_resolve_commit_ref(repo_root, head_sha, label="--head")
+    )
     proc = subprocess.run(
         [
             "git",
@@ -175,7 +199,7 @@ def check_reusable_owner_receipts(
         if bool(entry.get("is_chief_owner")) or oid == chief_owner:
             results[key] = {"reusable": False, "status": "skipped_chief_owner"}
             continue
-        if not r_db.exists():
+        if not db_path.exists() and not r_db.exists():
             results[key] = {"reusable": False, "status": "no_receipts_db"}
             continue
         hit = find_reusable_owner_approval_in_receipts(
@@ -261,6 +285,18 @@ def build_preflight_plan(
         owner_ids_for_plan.append(orphan_fallback_owner)
 
     if owner_ids_for_plan:
+        has_non_chief = any(
+            not (
+                str(oid).strip().upper() == chief_upper
+                or bool((owners_map.get(oid) or {}).get("is_chief_owner"))
+            )
+            for oid in owner_ids_for_plan
+        )
+        raw_diff_entries = (
+            collect_git_raw_diff_entries(repo_root, norm_base, norm_head)
+            if has_non_chief
+            else None
+        )
         for oid in owner_ids_for_plan:
             oid_upper = str(oid).strip().upper()
             spec = owners_map.get(oid, {})
@@ -268,7 +304,7 @@ def build_preflight_plan(
             is_orphan_fallback = orphan_fallback_owner is not None and oid_upper == orphan_fallback_owner
             scope_fp = (
                 None
-                if is_chief
+                if (is_chief or raw_diff_entries is None)
                 else compute_owner_domain_scope_fingerprint(
                     repo_root,
                     oid_upper,
@@ -277,6 +313,7 @@ def build_preflight_plan(
                     release_sha=norm_head,
                     changed_files=files,
                     repo=norm_repo,
+                    raw_diff_entries=raw_diff_entries,
                 )
             )
             l2 = build_owner_review_prompt(
@@ -402,7 +439,8 @@ def dispatch_preflight_prompts(
     head_sha = str(plan.get("head_sha") or "").strip().lower()
     chief_owner = str(plan.get("chief_owner") or "A").strip().upper()
     proc_env = dict(os.environ)
-    if base_sha:
+    proc_env.pop("AIMBA_EXPECTED_MAIN_SHA", None)
+    if _HEX40_RE.fullmatch(base_sha):
         proc_env["AIMBA_EXPECTED_MAIN_SHA"] = base_sha
 
     outputs: dict[str, dict[str, Any]] = {}
@@ -488,21 +526,27 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--include-prompts", action="store_true", help="Include full prompt text in JSON output")
     args = parser.parse_args(argv)
+    if args.strict_orphans and args.allow_orphan_paths:
+        print(
+            "ERROR: --strict-orphans and --allow-orphan-paths are mutually exclusive",
+            file=sys.stderr,
+        )
+        return 2
 
     repo_root = Path(args.repo_root).resolve()
     try:
         if args.trusted_ref is not None:
             _validate_ref_syntax(args.trusted_ref, label="--trusted-ref")
         if args.changed_file:
-            base_sha = _validate_ref_syntax(args.base, label="--base")
-            head_sha = _validate_ref_syntax(args.head, label="--head")
+            base_sha = _resolve_explicit_file_ref(repo_root, args.base, label="--base")
+            head_sha = _resolve_explicit_file_ref(repo_root, args.head, label="--head")
             changed_files = list(args.changed_file)
             diff_summary = ""
         else:
             base_sha = _validate_and_resolve_commit_ref(repo_root, args.base, label="--base")
             head_sha = _validate_and_resolve_commit_ref(repo_root, args.head, label="--head")
-            changed_files = _git_changed_files(repo_root, base_sha, head_sha)
-            diff_summary = _git_diff_stat(repo_root, base_sha, head_sha)
+            changed_files = _git_changed_files(repo_root, base_sha, head_sha, resolved=True)
+            diff_summary = _git_diff_stat(repo_root, base_sha, head_sha, resolved=True)
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
@@ -519,7 +563,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         diff_summary=diff_summary,
         layer=args.layer,
         config=cfg,
-        strict_orphans=bool(args.strict_orphans and not args.allow_orphan_paths),
+        strict_orphans=bool(args.strict_orphans),
         trusted_ref=args.trusted_ref,
     )
     plan["reusable_receipts"] = check_reusable_owner_receipts(plan, session_db=args.session_db)

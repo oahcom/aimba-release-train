@@ -1480,6 +1480,188 @@ class PreflightReceiptReuseE2ETest(unittest.TestCase):
         self.assertIn("layer1", plan_both["prompts"])
         self.assertIn("owner_A", plan_both["prompts"])
 
+    def test_p0_pure_chatgpt_receipt_reuse_without_gemini_db(self) -> None:
+        pr_sha = self._commit_files(
+            {"crates/mod_c/lib.rs": "pub fn c() -> u32 { 301 }\n"},
+            "feat(mod_c): pure chatgpt reuse without gemini db",
+        )
+        plan = preflight.build_preflight_plan(
+            repo="oahcom/AiMemoryBrainArchitecture",
+            repo_root=self.repo,
+            pr_number=901,
+            base_sha=self.base_sha,
+            head_sha=pr_sha,
+            changed_files=["crates/mod_c/lib.rs"],
+            layer="2",
+            config=self.owners_cfg,
+        )
+        sid_c = "11111111-2222-4333-8444-555555555555"
+        reply_c = _make_11q_reply("C", pr_sha, verdict="APPROVE", session_id=sid_c)
+        arch_dir = self.root / "chatgpt-archives"
+        arch_dir.mkdir(parents=True, exist_ok=True)
+        arch = arch_dir / f"{sid_c}.txt"
+        arch.write_text(reply_c, encoding="utf-8")
+        r_sha = hashlib.sha256(reply_c.encode("utf-8")).hexdigest()
+        ts = "2026-12-12T12:00:00Z"
+        self.session_db.parent.mkdir(parents=True, exist_ok=True)
+        con = sqlite3.connect(str(self.session_db))
+        try:
+            con.execute(
+                "CREATE TABLE IF NOT EXISTS chatgpt_jobs ("
+                "conversation_id TEXT, operation TEXT, status TEXT, "
+                "arguments_json TEXT, result_json TEXT, created_at TEXT, completed_at TEXT)"
+            )
+            con.execute(
+                "INSERT INTO chatgpt_jobs VALUES (?,?,?,?,?,?,?)",
+                (sid_c, "session.create", "succeeded", json.dumps({"prompt": "ping"}), json.dumps({"conversation_id": sid_c}), ts, ts),
+            )
+            con.execute(
+                "INSERT INTO chatgpt_jobs VALUES (?,?,?,?,?,?,?)",
+                (
+                    sid_c, "session.send", "succeeded",
+                    json.dumps({"prompt": plan["prompts"]["owner_C"]["prompt"]}),
+                    json.dumps({
+                        "conversation_id": sid_c, "reply_state": "captured", "receipt_durable": True,
+                        "reply_sha256": r_sha, "archive_path": str(arch), "archive_sha256": r_sha,
+                    }),
+                    ts, ts,
+                ),
+            )
+            con.commit()
+        finally:
+            con.close()
+        os.chmod(self.session_db, 0o600)
+        # Ensure Gemini receipts DB does NOT exist
+        self.assertFalse(rtgr.receipts_db_path_for(self.session_db).exists())
+        reusable = preflight.check_reusable_owner_receipts(plan, session_db=self.session_db)
+        self.assertTrue(reusable["owner_C"]["reusable"], reusable)
+        self.assertEqual(reusable["owner_C"]["status"], "hit")
+        self.assertEqual(reusable["owner_C"]["session_id"], sid_c)
+        self.assertEqual(reusable["owner_C"]["verdict"], "APPROVE")
+
+    def test_p1_empty_or_symbolic_base_sha_clears_stale_aimba_expected_main_sha(self) -> None:
+        pr_sha = self._commit_files(
+            {"crates/mod_c/lib.rs": "pub fn c() -> u32 { 302 }\n"},
+            "feat(mod_c): clear stale env test",
+        )
+        env_capture = self.root / "captured_stale_env.txt"
+        script = self.root / "capture_stale_env.py"
+        script.write_text(
+            "import os, sys\n"
+            "from pathlib import Path\n"
+            "sys.stdin.read()\n"
+            f"Path({str(env_capture)!r}).write_text('UNSET' if 'AIMBA_EXPECTED_MAIN_SHA' not in os.environ else os.environ['AIMBA_EXPECTED_MAIN_SHA'], encoding='utf-8')\n"
+            "sys.stdout.write('L1_OK\\n')\n",
+            encoding="utf-8",
+        )
+        eval_cmd = f"{shlex.quote(sys.executable)} {shlex.quote(str(script))}"
+        for bad_base in ("", "main", "HEAD", "123456"):
+            plan = {
+                "base_sha": bad_base,
+                "head_sha": pr_sha,
+                "chief_owner": "A",
+                "prompts": {"layer1": {"prompt": "test prompt"}},
+            }
+            prev_env = os.environ.get("AIMBA_EXPECTED_MAIN_SHA")
+            try:
+                os.environ["AIMBA_EXPECTED_MAIN_SHA"] = "f" * 40
+                preflight.dispatch_preflight_prompts(plan, eval_cmd=eval_cmd)
+                self.assertEqual(os.environ.get("AIMBA_EXPECTED_MAIN_SHA"), "f" * 40)
+            finally:
+                if prev_env is None:
+                    os.environ.pop("AIMBA_EXPECTED_MAIN_SHA", None)
+                else:
+                    os.environ["AIMBA_EXPECTED_MAIN_SHA"] = prev_env
+            self.assertEqual(env_capture.read_text(encoding="utf-8"), "UNSET")
+
+    def test_p1_changed_file_mode_resolves_git_ref_and_rejects_unresolvable_symbolic_ref(self) -> None:
+        pr_sha = self._commit_files(
+            {"crates/mod_c/lib.rs": "pub fn c() -> u32 { 303 }\n"},
+            "feat(mod_c): changed-file ref resolution",
+        )
+        cfg_file = self.repo / "scripts/ci/config/release-owners.json"
+        # Resolvable symbolic ref in git repo -> resolved to 40-hex commit SHA
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = preflight.main(
+                [
+                    "--repo-root", str(self.repo), "--pr", "902",
+                    "--base", "HEAD~1", "--head", "HEAD",
+                    "--changed-file", "crates/mod_c/lib.rs",
+                    "--layer", "1", "--config", str(cfg_file),
+                    "--session-db", str(self.session_db),
+                ]
+            )
+        self.assertEqual(rc, 0)
+        plan = json.loads(buf.getvalue())
+        self.assertEqual(plan["base_sha"], self.base_sha)
+        self.assertEqual(plan["head_sha"], pr_sha)
+
+        # Unresolvable symbolic ref -> Fail-Closed exit 2 (never propagates "main" or bogus ref)
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf):
+            rc_bad = preflight.main(
+                [
+                    "--repo-root", str(self.root), "--pr", "902",
+                    "--base", "main", "--head", pr_sha,
+                    "--changed-file", "crates/mod_c/lib.rs",
+                    "--layer", "1", "--config", str(cfg_file),
+                    "--session-db", str(self.session_db),
+                ]
+            )
+        self.assertEqual(rc_bad, 2)
+        self.assertIn("refusing to propagate symbolic ref", err_buf.getvalue())
+
+    def test_p2_strict_orphans_and_allow_orphan_paths_mutually_exclusive_exit_2(self) -> None:
+        pr_sha = self._commit_files(
+            {"unmapped-dir/conflict_flags.txt": "orphan\n"},
+            "chore: mutually exclusive flags test",
+        )
+        cfg_file = self.repo / "scripts/ci/config/release-owners.json"
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf):
+            rc = preflight.main(
+                [
+                    "--repo-root", str(self.repo), "--pr", "903",
+                    "--base", self.base_sha, "--head", pr_sha,
+                    "--strict-orphans", "--allow-orphan-paths",
+                    "--config", str(cfg_file),
+                    "--session-db", str(self.session_db),
+                ]
+            )
+        self.assertEqual(rc, 2)
+        self.assertIn("mutually exclusive", err_buf.getvalue())
+
+    def test_structural_line_and_cc_guards_for_hardened_modules(self) -> None:
+        import ast
+
+        def _cc(node: ast.AST) -> int:
+            c = 1
+            for child in ast.walk(node):
+                if isinstance(child, (ast.If, ast.While, ast.For, ast.AsyncFor, ast.ExceptHandler, ast.With, ast.AsyncWith, ast.IfExp)):
+                    c += 1
+                elif isinstance(child, ast.BoolOp):
+                    c += len(child.values) - 1
+                elif isinstance(child, ast.comprehension):
+                    c += 1 + len(child.ifs)
+            return c
+
+        ci_dir = Path(__file__).resolve().parent
+        drift_src = (ci_dir / "release_train_drift_gate.py").read_text(encoding="utf-8")
+        self.assertLess(len(drift_src.splitlines()), 550)
+        for node in ast.walk(ast.parse(drift_src)):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                self.assertLessEqual(_cc(node), 20, f"release_train_drift_gate.py:{node.name} CC={_cc(node)}")
+
+        ra_src = (ci_dir / "release_approval.py").read_text(encoding="utf-8")
+        self.assertLess(len(ra_src.splitlines()), 850)
+
+        state_src = (ci_dir / "release_train_owner_state.py").read_text(encoding="utf-8")
+        self.assertLessEqual(len(state_src.splitlines()), 400)
+        for node in ast.walk(ast.parse(state_src)):
+            if isinstance(node, ast.FunctionDef) and node.name == "_scan_chatgpt_jobs_canonical":
+                self.assertLessEqual(_cc(node), 15, f"_scan_chatgpt_jobs_canonical CC={_cc(node)}")
+
 
 if __name__ == "__main__":
     unittest.main()

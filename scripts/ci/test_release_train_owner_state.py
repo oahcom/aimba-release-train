@@ -500,6 +500,7 @@ class RealGitDomainScopeReuseE2ETest(unittest.TestCase):
         _git_run(self.repo, "init", "-b", "main")
         _git_run(self.repo, "config", "user.email", "test@example.com")
         _git_run(self.repo, "config", "user.name", "Test User")
+        _git_run(self.repo, "remote", "add", "origin", "https://github.com/oahcom/AiMemoryBrainArchitecture.git")
         for rel, body in (
             ("prompts/global.md", "# Global Contract v2\nFollow strict independent review.\n"),
             ("prompts/owner_a.md", "# Owner A Chief Release Owner\nReview full repo release.\n"),
@@ -1486,6 +1487,93 @@ class RealGitDomainScopeReuseE2ETest(unittest.TestCase):
                     now_ts=bad_now,
                 )
             )
+
+    def test_repo_none_without_origin_remote_fails_closed(self) -> None:
+        sha1 = self._commit_files({"crates/mod_c/lib.rs": "pub fn c() -> u32 { 99 }\n"}, "feat: mod_c")
+        _git_run(self.repo, "remote", "remove", "origin")
+        self.assertIsNone(
+            rtdg.compute_owner_domain_scope_fingerprint(
+                self.repo, "C", self.owners_cfg, base_sha=self.base_sha, release_sha=sha1
+            )
+        )
+        # Explicit valid repo still succeeds
+        self.assertIsNotNone(
+            rtdg.compute_owner_domain_scope_fingerprint(
+                self.repo, "C", self.owners_cfg, base_sha=self.base_sha, release_sha=sha1,
+                repo="oahcom/AiMemoryBrainArchitecture",
+            )
+        )
+
+    def test_malformed_target_repo_headers_and_cross_state_fail_closed(self) -> None:
+        malformed_samples = [
+            "- Target Repository : evil/repo\n",
+            "- Target Repository: evil/repo\n",
+            "- Target Repository: `oahcom/AiMemoryBrainArchitecture`   \n",
+            "* Target Repository: `oahcom/AiMemoryBrainArchitecture`\n",
+            "  - Target Repository: `oahcom/AiMemoryBrainArchitecture`\n",
+            "- Target Repository: `oahcom/AiMemoryBrainArchitecture`\n- Target Repository: `evil/repo`\n",
+            "- Target Repository: `oahcom/AiMemoryBrainArchitecture`\n- Target Repository : evil/repo\n",
+        ]
+        for sample in malformed_samples:
+            with self.subTest(sample=sample):
+                self.assertEqual(rtos._extract_target_repo(sample), (None, False))
+        self.assertEqual(rtos._extract_target_repo("# no repo header here\n"), (None, True))
+        self.assertEqual(
+            rtos._extract_target_repo("- Target Repository: `oahcom/AiMemoryBrainArchitecture`\n"),
+            ("oahcom/aimemorybrainarchitecture", True),
+        )
+        # Cross-state rejection: expected_repo is None while candidate prompt has a repo
+        sha1 = self._commit_files({"crates/mod_c/lib.rs": "pub fn c() -> u32 { 77 }\n"}, "feat: mod_c cross-state")
+        p_with_repo = ra.build_owner_review_prompt(
+            self.repo, "C", self.owners_cfg, release_branch="release-staging/split-2026-12-12-cc011111",
+            release_sha=sha1, base_sha=self.base_sha, pr_numbers=[1], changed_files=["crates/mod_c/lib.rs"],
+            diff_summary="", trusted_ref=self.base_sha, domain_scoped=True, slim_prompt=True,
+            repo="oahcom/AiMemoryBrainArchitecture",
+        )
+        canon_sha = rtos.canonical_prompt_sha256(p_with_repo)
+        self.assertIsNone(
+            rtos._match_prompt_for_reuse(
+                p_with_repo, oid="C", release_sha=sha1, canon_sha=canon_sha,
+                owner_prompt_matcher=rte._owner_prompt_matches, scope_match=None, expected_repo=None,
+            )
+        )
+
+    def test_prompt_core_spec_sha256_uses_rfind_for_anchors(self) -> None:
+        sha1 = "a" * 40
+        base = (
+            "global prefix mentioning # MODULE OWNER RELEASE GATE and ## Anti-Bias & Independent Verification\n"
+            "# MODULE OWNER RELEASE GATE\n"
+            f"- Candidate HEAD SHA (must match verbatim): `{sha1}`\n"
+            "## Anti-Bias & Independent Verification\n"
+            f"footer bound to {sha1}\n"
+        )
+        mutated_prefix = base.replace("global prefix", "DIFFERENT global prefix", 1)
+        h1 = rtos.prompt_core_spec_sha256(base, release_sha=sha1)
+        h2 = rtos.prompt_core_spec_sha256(mutated_prefix, release_sha=sha1)
+        self.assertIsNotNone(h1)
+        self.assertNotEqual(h1, h2)
+
+    def test_collect_cmd_owner_approvals_reuses_single_git_diff_raw_across_owners(self) -> None:
+        sha1 = self._commit_files(
+            {"crates/mod_b/lib.rs": "pub fn b() -> u32 { 50 }\n", "crates/mod_c/lib.rs": "pub fn c() -> u32 { 50 }\n"},
+            "feat: touch B and C",
+        )
+        from scripts.ci import release_train_owner_gate_collectors as rtog_collectors
+        from scripts.ci import release_train_owner_scope as rtos_scope
+        diff_calls: list[tuple[str, str]] = []
+        orig_collect = rtos_scope.collect_git_raw_diff_entries
+
+        def spy_collect(repo_root, base_sha, release_sha):
+            diff_calls.append((base_sha, release_sha))
+            return orig_collect(repo_root, base_sha, release_sha)
+
+        with mock.patch.object(rtog_collectors, "collect_git_raw_diff_entries", side_effect=spy_collect):
+            dispatched, dec, _log, _prompts = self._run_round(
+                sha1, staging_branch="release-staging/split-2026-12-12-99990001", pr_nums=[90, 91], round_num=1
+            )
+        self.assertTrue(dec.approved, dec.reason)
+        self.assertEqual(dispatched, ["B", "C", "A"])
+        self.assertEqual(len(diff_calls), 1)
 
 if __name__ == "__main__":
     unittest.main()
