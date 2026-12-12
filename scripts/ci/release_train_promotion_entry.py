@@ -54,23 +54,24 @@ def promote_approved_candidates(
         timeout_per_pr=timeout_per_pr, wait_for_checks=wait_for_checks, preverified_ci_shas=preverified_ci_shas,
     )
 
-    def _owner_approval_with_real_branch(
-        target_sha: str,
-        prepared_prs: Sequence[int],
-        split_staging_branch: Optional[str] = None,
-        partial_batch: bool = False,
-    ) -> Tuple[str, Any, Sequence[int]]:
-        effective_branch = split_staging_branch or staging_branch
-        return _invoke_owner_approval_callback(
-            owner_approval_callback,
-            target_sha,
-            prepared_prs,
-            effective_branch,
-            partial_batch=bool(partial_batch),
-        )
-
     try:
         staging_mgr.assert_unused()
+
+        def _owner_approval_with_real_branch(
+            target_sha: str,
+            prepared_prs: Sequence[int],
+            split_staging_branch: Optional[str] = None,
+            partial_batch: bool = False,
+        ) -> Tuple[str, Any, Sequence[int]]:
+            effective_branch = split_staging_branch or staging_branch
+            return _invoke_owner_approval_callback(
+                owner_approval_callback,
+                target_sha,
+                prepared_prs,
+                effective_branch,
+                partial_batch=bool(partial_batch),
+            )
+
         return promote_decoupled_batch(
             gh,
             repo=repo,

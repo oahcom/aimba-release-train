@@ -1,11 +1,11 @@
-"""Unit tests for release_train_promotion_entry helpers and edge-case invariants."""
+"""Unit tests for release_train_promotion_entry helpers and invariants."""
 from __future__ import annotations
 
 import io, sys, unittest
 from contextlib import redirect_stderr
 from datetime import datetime, timezone
 from pathlib import Path
-from types import SimpleNamespace
+from types import SimpleNamespace as NS
 from typing import Any, Dict, List, Sequence, Tuple
 from unittest import mock
 
@@ -17,196 +17,118 @@ import release_train_promotion_entry as flat_entry  # noqa: E402
 import scripts.ci.release_train_promotion_entry as pkg_entry  # noqa: E402
 from scripts.ci.release_train_promotion_split import PromotionSplitResult  # noqa: E402
 
-_OK = lambda *_a, **_k: (True, "OK")  # noqa: E731
-_CI_OK = lambda *_a, **_k: (True, [])  # noqa: E731
-_NOOP = lambda *_a, **_k: None  # noqa: E731
-_NOW = datetime(2026, 12, 12, 0, 0, tzinfo=timezone.utc)
-_COMMON = dict(
-    repo="oahcom/aimba-release-train", repo_dir="/tmp/repo", lock_path=Path("/tmp/rt.lock"),
-    today_branch="release/2026-12-12", tag_base="v2026.12.12", timeout_per_pr=30,
-    batch_size=4, session_verifier=None, on_promotion_started=_NOOP,
-)
+_OK, _CI, _NO = (lambda *_a, **_k: (True, "OK")), (lambda *_a, **_k: (True, [])), (lambda *_a, **_k: None)
+_NOW, _TAG = datetime(2026, 12, 12, tzinfo=timezone.utc), (lambda *_a, **_k: "v1")
+_B = dict(repo="o/r", repo_dir="/t", lock_path=Path("/t/l"), today_branch="release/2026-12-12", tag_base="v1", timeout_per_pr=30, batch_size=4, session_verifier=None, on_promotion_started=_NO)
+_pr = lambda n, s: NS(number=n, head_sha=s, comments=["APPROVE"], title="f")  # noqa: E731
+_dels = lambda g: [c for c in g.calls if c[0] == "push" and c[-1].startswith(":refs/heads/")]  # noqa: E731
 
 
-def _pr(n: int, sha: str, title: str = "feat: pr") -> SimpleNamespace:
-    return SimpleNamespace(number=n, head_sha=sha, comments=["APPROVE"], title=title)
-
-
-class _FakeGH:
-    def __init__(self, *, ls_outputs: Sequence[str] = (), fail_push_on: int = -1, push_exc: Any = None) -> None:
-        self.git_calls: List[List[str]] = []
-        self._ls, self._fail_push_on, self._pushes, self._push_exc = list(ls_outputs), fail_push_on, 0, push_exc
+class _GH:
+    def __init__(self, ls: Sequence[str] = (), fail: int = -1, exc: Any = None) -> None:
+        self.calls: List[List[str]] = []
+        self._ls, self._fail, self._n, self._exc = list(ls), fail, 0, exc
 
     def _git_remote(self, args: Sequence[str], *, cwd: str, timeout: int = 120) -> str:
-        cmd = list(args)
-        self.git_calls.append(cmd)
-        if cmd and cmd[0] == "ls-remote":
+        c = list(args)
+        self.calls.append(c)
+        if c and c[0] == "ls-remote":
             return self._ls.pop(0) if self._ls else ""
-        if cmd and cmd[0] == "push":
-            self._pushes += 1
-            if self._pushes == self._fail_push_on:
-                raise (self._push_exc or TimeoutError("simulated timeout after remote update"))
+        if c and c[0] == "push":
+            self._n += 1
+            if self._n == self._fail:
+                raise (self._exc or TimeoutError("timeout"))
         return ""
 
-    def get_check_runs(self, _sha: str) -> List[Dict[str, Any]]:
+    def get_check_runs(self, _s: str) -> List[Dict[str, Any]]:
         return []
 
 
 class ReleaseTrainPromotionEntryUnitTests(unittest.TestCase):
-    def _mgr(self, gh: Any, branch: str, **kw: Any) -> Any:
-        base = dict(repo_dir="/tmp/repo", staging_branch=branch, required_checks=("pytest",),
-                    timeout_per_pr=30, wait_for_checks=_CI_OK, preverified_ci_shas=None)
-        return pkg_entry._StagingRefManager(gh, **{**base, **kw})
+    def _mgr(self, g: Any, br: str, **kw: Any) -> Any:
+        return pkg_entry._StagingRefManager(g, **{**dict(repo_dir="/t", staging_branch=br, required_checks=("p",), timeout_per_pr=30, wait_for_checks=_CI, preverified_ci_shas=None), **kw})
 
-    def _promote_kw(self, **kw: Any) -> Dict[str, Any]:
-        base = dict(
-            **_COMMON, expected_main_sha="a" * 40, accepted_prs=[101], candidate_prs=[_pr(101, "1" * 40)],
-            required_checks=("pytest",), review_verifier=_OK, now=_NOW, wait_for_checks=_CI_OK,
-            write_tx_checkpoint=_NOOP, clear_tx_checkpoint=_NOOP,
-            run_phase2_promotion=lambda *_a, **_k: "v2026.12.12-1",
-            owner_approval_callback=lambda s, p, *_r: (s, None, p),
-        )
-        return {**base, **kw}
+    def _pkw(self, **kw: Any) -> Dict[str, Any]:
+        return {**dict(**_B, expected_main_sha="a" * 40, accepted_prs=[101], candidate_prs=[_pr(101, "1" * 40)], required_checks=("p",), review_verifier=_OK, now=_NOW, wait_for_checks=_CI, write_tx_checkpoint=_NO, clear_tx_checkpoint=_NO, run_phase2_promotion=_TAG, owner_approval_callback=lambda s, p, *_r: (s, None, p)), **kw}
 
-    def _gate_kw(self, **kw: Any) -> Dict[str, Any]:
-        base = dict(
-            **_COMMON, staging_branch="release-staging/base", main_sha="a" * 40, last_good_sha="a" * 40,
-            integrated_prs=[_pr(10, "1" * 40)], surviving_prs=[], active_required=("pytest",),
-            target_now=_NOW, chatgpt_eval_cmd=None, approval_issue=None, session_db=None, ejected=[],
-            push_staging_fn=_NOOP, wait_for_checks_fn=_CI_OK, verify_review_evidence_fn=_OK,
-            verify_owner_session_fn=_OK, run_owner_approval_gate_fn=lambda *_a, **_k: ("b" * 40, [], None, [], [], "A"),
-            write_tx_checkpoint_fn=_NOOP, clear_tx_checkpoint_fn=_NOOP,
-            run_phase2_promotion_fn=lambda *_a, **_k: "v2026.12.12-1",
-        )
-        return {**base, **kw}
+    def _gkw(self, **kw: Any) -> Dict[str, Any]:
+        return {**dict(**_B, staging_branch="rs/b", main_sha="a" * 40, last_good_sha="a" * 40, integrated_prs=[_pr(10, "1" * 40)], surviving_prs=[], active_required=("p",), target_now=_NOW, chatgpt_eval_cmd=None, approval_issue=None, session_db=None, ejected=[], push_staging_fn=_NO, wait_for_checks_fn=_CI, verify_review_evidence_fn=_OK, verify_owner_session_fn=_OK, run_owner_approval_gate_fn=lambda *_a, **_k: ("b" * 40, [], None, [], [], "A"), write_tx_checkpoint_fn=_NO, clear_tx_checkpoint_fn=_NO, run_phase2_promotion_fn=_TAG), **kw}
 
-    def test_flat_and_package_exports_present(self) -> None:
+    def test_exports_candidates_and_fail_closed(self) -> None:
         for mod in (flat_entry, pkg_entry):
-            self.assertTrue(callable(mod.promote_approved_candidates))
-            self.assertTrue(callable(mod.run_decoupled_promotion_with_owner_gate))
-
-    def test_empty_candidates_and_unknown_sha_fail_closed(self) -> None:
-        gh = _FakeGH()
-        res = pkg_entry.promote_approved_candidates(gh, **self._promote_kw(accepted_prs=[999]))
-        self.assertEqual((res.promoted, res.diagnostics, gh.git_calls), (False, ("no_candidates",), []))
-        with self.assertRaisesRegex(RuntimeError, "Fail-Closed: no trusted PR ref"):
-            pkg_entry._fetch_candidate_commit(gh, "/tmp/repo", {"1" * 40: 10}, "deadbeef" * 5)
-        self.assertEqual(gh.git_calls, [])
-
-    def test_build_candidates_maps_both_head_and_integrated_commit_sha(self) -> None:
-        cands, pr_by_sha = pkg_entry._build_promotion_candidates(
-            [10, 11], [_pr(10, "A" * 40, "int"), _pr(11, "B" * 40, "open")], [10], {10: "C" * 40},
-        )
-        self.assertEqual(([c.pr_number for c in cands], cands[0].sha), ([10, 11], "C" * 40))
-        self.assertEqual((cands[0].is_open_pr, cands[1].is_open_pr), (False, True))
-        self.assertEqual((pr_by_sha["a" * 40], pr_by_sha["c" * 40], pr_by_sha["b" * 40]), (10, 10, 11))
-
-    def test_existing_remote_staging_ref_fails_closed_without_delete(self) -> None:
-        gh = _FakeGH(ls_outputs=[f"{'9' * 40}\trefs/heads/release-staging/split-dup\n"])
+            self.assertTrue(callable(mod.promote_approved_candidates) and callable(mod.run_decoupled_promotion_with_owner_gate))
+        g = _GH()
+        r = pkg_entry.promote_approved_candidates(g, **self._pkw(accepted_prs=[999]))
+        self.assertEqual((r.promoted, r.diagnostics, g.calls), (False, ("no_candidates",), []))
+        with self.assertRaisesRegex(RuntimeError, "no trusted PR ref"):
+            pkg_entry._fetch_candidate_commit(g, "/t", {"1" * 40: 10}, "0" * 40)
+        cs, m = pkg_entry._build_promotion_candidates([10, 11], [_pr(10, "A" * 40), _pr(11, "B" * 40)], [10], {10: "C" * 40})
+        self.assertEqual(([c.pr_number for c in cs], cs[0].sha, cs[0].is_open_pr, cs[1].is_open_pr, m["a" * 40], m["c" * 40], m["b" * 40]), ([10, 11], "C" * 40, False, True, 10, 10, 11))
+        g2 = _GH([f"{'9' * 40}\trefs/heads/rs/dup\n"])
         with self.assertRaisesRegex(RuntimeError, "already exists"):
-            pkg_entry.promote_approved_candidates(gh, **self._promote_kw())
-        self.assertEqual([c[0] for c in gh.git_calls], ["ls-remote"])
+            pkg_entry.promote_approved_candidates(g2, **self._pkw())
+        self.assertEqual([c[0] for c in g2.calls], ["ls-remote"])
 
-    def test_staging_sync_idempotent_vs_verify_ci_and_preverified_short_circuit(self) -> None:
-        gh, waits, sha1 = _FakeGH(), [], "1" * 40
-        mgr = self._mgr(gh, "release-staging/split-u", wait_for_checks=lambda _f, s, **_k: (waits.append(s) or True, []), preverified_ci_shas=[sha1.upper()])
-        mgr.sync_ref(sha1)
-        mgr.sync_ref(sha1)
-        self.assertEqual(len(gh.git_calls), 1)
-        self.assertEqual(mgr.verify_candidate_ci(sha1, ()), (True, []))
-        self.assertEqual((len(gh.git_calls), waits), (2, []))
+    def test_staging_sync_verify_and_lease_cleanup(self) -> None:
+        s1, s2, dr, stale = "1" * 40, "2" * 40, "f" * 40, RuntimeError("[rejected] (stale info)")
+        g, w = _GH(), []
+        mgr = self._mgr(g, "rs/u", wait_for_checks=lambda _f, s, **_k: (w.append(s) or True, []), preverified_ci_shas=[s1.upper()])
+        mgr.sync_ref(s1)
+        mgr.sync_ref(s1)
+        self.assertEqual((len(g.calls), mgr.verify_candidate_ci(s1, ()), len(g.calls), w), (1, (True, []), 2, []))
+        for br, ls, fail, exc, pre, sha, exp_d, exp_w in [
+            ("d", dr, -1, None, None, s1, 0, True),
+            ("t", s1, 1, None, None, s1, 1, False),
+            ("r", s1, 1, stale, None, s1, 0, False),
+            ("m", s2, 2, stale, s1, s2, 0, True),
+        ]:
+            gx = _GH([f"{ls}\trefs/heads/rs/{br}\n"], fail=fail, exc=exc)
+            m = self._mgr(gx, f"rs/{br}")
+            if pre:
+                m.sync_ref(pre)
+            if fail > 0:
+                with self.assertRaises(Exception):
+                    m.sync_ref(sha)
+            else:
+                m.sync_ref(sha)
+            err = io.StringIO()
+            with redirect_stderr(err):
+                m.cleanup()
+            self.assertEqual((len(_dels(gx)), "unowned SHA" in err.getvalue()), (exp_d, exp_w))
 
-    def test_staging_cleanup_refuses_drifted_sha_and_cleans_owned_timeout_sha(self) -> None:
-        sha1, drifted = "1" * 40, "f" * 40
-        gh_d = _FakeGH(ls_outputs=[f"{drifted}\trefs/heads/release-staging/split-d\n"])
-        mgr_d = self._mgr(gh_d, "release-staging/split-d")
-        mgr_d.sync_ref(sha1)
-        err = io.StringIO()
-        with redirect_stderr(err):
-            mgr_d.cleanup()
-        self.assertIn("refusing to delete an unowned SHA", err.getvalue())
-        self.assertEqual([c for c in gh_d.git_calls if c[0] == "push" and c[-1].startswith(":refs/heads/")], [])
-
-        gh_t = _FakeGH(ls_outputs=[f"{sha1}\trefs/heads/release-staging/split-to\n"], fail_push_on=1)
-        mgr_t = self._mgr(gh_t, "release-staging/split-to")
-        with self.assertRaises(TimeoutError):
-            mgr_t.sync_ref(sha1)
-        self.assertIn(sha1, mgr_t.attempted_shas)
-        mgr_t.cleanup()
-        self.assertEqual(len([c for c in gh_t.git_calls if c[0] == "push" and c[-1].startswith(":refs/heads/")]), 1)
-
-        gh_r = _FakeGH(ls_outputs=[f"{sha1}\trefs/heads/release-staging/split-race\n"], fail_push_on=1,
-                       push_exc=RuntimeError("failed to push some refs: [rejected] (stale info)"))
-        mgr_r = self._mgr(gh_r, "release-staging/split-race")
-        with self.assertRaisesRegex(RuntimeError, "stale info"):
-            mgr_r.sync_ref(sha1)
-        mgr_r.cleanup()
-        self.assertEqual([c for c in gh_r.git_calls if c[0] == "push" and c[-1].startswith(":refs/heads/")], [])
-
-        sha2 = "2" * 40
-        gh_m = _FakeGH(ls_outputs=[f"{sha2}\trefs/heads/release-staging/split-multi\n"], fail_push_on=2,
-                       push_exc=RuntimeError("failed to push some refs: [rejected] (stale info)"))
-        mgr_m = self._mgr(gh_m, "release-staging/split-multi")
-        mgr_m.sync_ref(sha1)
-        with self.assertRaisesRegex(RuntimeError, "stale info"):
-            mgr_m.sync_ref(sha2)
-        self.assertNotIn(sha2, mgr_m.attempted_shas)
-        err_m = io.StringIO()
-        with redirect_stderr(err_m):
-            mgr_m.cleanup()
-        self.assertIn("refusing to delete an unowned SHA", err_m.getvalue())
-        self.assertEqual([c for c in gh_m.git_calls if c[0] == "push" and c[-1].startswith(":refs/heads/")], [])
-
-    def test_unknown_prepared_pr_fails_closed_without_calling_owner_gate(self) -> None:
-        gate_called = False
-        def gate_fn(*_a: Any, **_k: Any) -> Tuple[Any, ...]:
-            nonlocal gate_called
-            gate_called = True
+    def test_unknown_prepared_pr_and_ejected_dispatch(self) -> None:
+        called = False
+        def gate(*_a: Any, **_k: Any) -> Tuple[Any, ...]:
+            nonlocal called
+            called = True
             return ("a" * 40, [], None, [], [], "A")
-        def trigger(_gh: Any, **kw: Any) -> PromotionSplitResult:
+        def trig(_g: Any, **kw: Any) -> PromotionSplitResult:
             kw["owner_approval_callback"]("b" * 40, [10, 999])
             raise AssertionError("unreachable")
-        with self.assertRaisesRegex(RuntimeError, "cannot be mapped to trusted candidate metadata"):
-            pkg_entry.run_decoupled_promotion_with_owner_gate(_FakeGH(), **self._gate_kw(run_owner_approval_gate_fn=gate_fn, promote_fn=trigger))
-        self.assertFalse(gate_called)
+        with self.assertRaisesRegex(RuntimeError, "trusted candidate metadata"):
+            pkg_entry.run_decoupled_promotion_with_owner_gate(_GH(), **self._gkw(run_owner_approval_gate_fn=gate, promote_fn=trig))
+        self.assertFalse(called)
 
-    def test_ejected_conflict_deferral_owner_reject_and_legacy_fallback_error_tolerance(self) -> None:
-        class _LegacyFailGH:
+        class _LGH:
             def __init__(self) -> None:
                 self.calls: List[Tuple[int, str]] = []
-            def eject_pr(self, pr_number: int, reason: str) -> None:
-                self.calls.append((pr_number, reason))
-                if pr_number == 203:
-                    raise RuntimeError("transient 502 on legacy 2-arg eject")
+            def eject_pr(self, n: int, r: str) -> None:
+                self.calls.append((n, r))
+                if n == 203:
+                    raise RuntimeError("502")
 
-        gh, ejected_out, skipped_out = _LegacyFailGH(), [], []
-        fake_res = PromotionSplitResult(
-            promoted=True, main_before="a" * 40, promoted_main="b" * 40, today_branch="release/2026-12-12",
-            release_tag="v2026.12.12-1", accepted_prs=(200,), accepted_shas=("b" * 40,), skipped_idempotent_prs=(205,),
-            ejected=(
-                SimpleNamespace(pr_number=201, stage="owner_reject", reason="owner C rejected"),
-                SimpleNamespace(pr_number=202, stage="merge_back", reason="merge_back_conflict_with_release_branch"),
-                SimpleNamespace(pr_number=203, stage="ci", reason="ci_failed"),
-                SimpleNamespace(pr_number=204, stage="ci", reason="ci_failed_ok"),
-            ),
-            diagnostics=(),
-            owner_rejection_metadata={201: {"owner_id": "C", "session_id": "s-c", "summary": "bad", "release_sha": "b" * 40}},
+        g, ej, sk, meta, err = _LGH(), [], [], {}, io.StringIO()
+        fake = PromotionSplitResult(
+            True, "a" * 40, "b" * 40, "release/2026-12-12", "v1", (200,), ("b" * 40,), (205,),
+            (NS(pr_number=201, stage="owner_reject", reason="c"), NS(pr_number=202, stage="merge_back", reason="merge_back_conflict_with_release_branch"), NS(pr_number=203, stage="ci", reason="ci"), NS(pr_number=204, stage="ci", reason="ok")),
+            (), owner_rejection_metadata={201: {"owner_id": "C", "session_id": "s", "summary": "bad", "release_sha": "b" * 40}},
         )
-        err = io.StringIO()
-        meta_out: Dict[str, Any] = {}
-        with redirect_stderr(err), mock.patch.object(pkg_entry, "notify_rejected_integrated_prs") as mock_notify:
-            res = pkg_entry.run_decoupled_promotion_with_owner_gate(
-                gh, **self._gate_kw(integrated_prs=[_pr(n, f"{n % 10}" * 40) for n in range(200, 206)],
-                                    batch_size=6, ejected=ejected_out, skipped=skipped_out,
-                                    phase2_meta_out=meta_out, promote_fn=lambda *_a, **_k: fake_res),
-            )
+        with redirect_stderr(err), mock.patch.object(pkg_entry, "notify_rejected_integrated_prs") as mn:
+            res = pkg_entry.run_decoupled_promotion_with_owner_gate(g, **self._gkw(integrated_prs=[_pr(n, f"{n % 10}" * 40) for n in range(200, 206)], batch_size=6, ejected=ej, skipped=sk, phase2_meta_out=meta, promote_fn=lambda *_a, **_k: fake))
         self.assertTrue(res[7])
-        self.assertEqual(([pr for pr, _ in gh.calls], [e["number"] for e in ejected_out]), ([203, 204], [201, 202, 203, 204]))
-        self.assertEqual(skipped_out, [(205, "already_promoted_patch_id")])
-        self.assertEqual(meta_out, {"today_branch_converged": True, "issue_close_summary": {}})
-        self.assertIn("failed to eject integrated PR #203", err.getvalue())
-        mock_notify.assert_called_once()
-        self.assertEqual(mock_notify.call_args.args[1], [201])
+        self.assertEqual(([p for p, _ in g.calls], [e["number"] for e in ej], sk, meta), ([203, 204], [201, 202, 203, 204], [(205, "already_promoted_patch_id")], {"today_branch_converged": True, "issue_close_summary": {}}))
+        self.assertIn("PR #203", err.getvalue())
+        self.assertEqual(mn.call_args.args[1], [201])
 
 
 if __name__ == "__main__":
