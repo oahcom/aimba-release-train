@@ -204,7 +204,8 @@ def run_decoupled_promotion_with_owner_gate(
             today_branch=today_branch,
         )
     if skipped is not None:
-        skipped.extend((pr_num, "already_promoted_patch_id") for pr_num in split_result.skipped_idempotent_prs)
+        for pr_num in split_result.skipped_idempotent_prs:
+            skipped.append((pr_num, "already_promoted_patch_id"))
     if phase2_meta_out is not None:
         phase2_meta_out["today_branch_converged"] = bool(
             getattr(split_result, "today_branch_converged", True)
@@ -372,8 +373,8 @@ def _invoke_integrated_eject(eject_fn: Callable[..., Any], pr_number: int, reaso
         eject_fn(pr_number, reason_text)
 
 
-def _eject_integrated_pr(gh: Any, pr_number: int, today_branch: str, raw_reason: Any, reason: str) -> None:
-    if "merge_back_conflict_with_release_branch" in str(raw_reason or ""):
+def _eject_integrated_pr(gh: Any, pr_number: int, today_branch: str, raw_reason: Any, reason: str, stage: str = "") -> None:
+    if stage == "owner_reject_cascade" or "merge_back_conflict_with_release_branch" in str(raw_reason or ""):
         print(f"WARNING: deferring integrated PR #{pr_number} without release-ejected label ({reason})", file=sys.stderr)
         return
     eject_fn = getattr(gh, "eject_pr", None)
@@ -395,7 +396,7 @@ def _dispatch_ejected_item(
     if item.stage == "owner_reject" and item.pr_number in integrated_nums:
         return item.pr_number
     if item.pr_number in integrated_nums:
-        _eject_integrated_pr(gh, item.pr_number, today_branch, item.reason, reason)
+        _eject_integrated_pr(gh, item.pr_number, today_branch, item.reason, reason, str(item.stage or ""))
     return None
 
 
