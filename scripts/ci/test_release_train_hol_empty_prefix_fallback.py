@@ -109,6 +109,9 @@ class _LocalBareGitHubCLI:
     def get_pr_metadata_for_integration_audit(self, pr_number: int) -> Dict[str, Any]:
         return self.pr_meta_by_number[pr_number]
 
+    def verify_issue_exists(self, issue_number: int) -> tuple[bool, str]:
+        return (True, "ok")
+
     def get_check_runs(self, sha: str) -> List[Dict[str, Any]]:
         return [
             {
@@ -219,6 +222,7 @@ class TestHolEmptyPrefixFallback(unittest.TestCase):
             "labels": [],
             "comments": [],
             "statusCheckRollup": [],
+            "closingIssuesReferences": [{"number": 9000 + pr_num, "repository": {"nameWithOwner": "oahcom/AiMemoryBrainArchitecture"}}],
         }
 
     def _create_open_pr(self, pr_num: int, filename: str, created_idx: int) -> CandidatePR:
@@ -236,6 +240,7 @@ class TestHolEmptyPrefixFallback(unittest.TestCase):
             checks={req: "success" for req in REQUIRED_CHECKS},
             comments=[],
             base_branch="main",
+            closing_issues=[9000 + pr_num],
         )
 
     def _run_e2e(
