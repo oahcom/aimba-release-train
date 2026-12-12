@@ -308,21 +308,27 @@ def _resolve_unverified_isolation(
     ejected: List[Dict[str, Any]],
     partial_batch: bool,
     batch_state: Optional[Dict[str, Any]],
+    has_candidate_prs: bool = False,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], bool]:
-    """Fail-Closed on unverified commits unless isolation is enabled and verified survivors remain."""
+    """Fail-Closed on unverified commits unless isolation is enabled and verified survivors or candidates remain."""
     if not unverified_integrated:
         return list(verified_integrated), [], partial_batch
-    if not isolate_unverified or not verified_integrated:
+    if not isolate_unverified or (not verified_integrated and not has_candidate_prs):
         raise IntegrationAuditBlockedError(unverified_integrated)
     from release_train_common import isolate_unverified_with_atomic_bundles
 
     kept_verified, isolated_unverified = isolate_unverified_with_atomic_bundles(
         verified_integrated, unverified_integrated, get_pr_meta=get_pr_meta, ejected=ejected,
+        allow_empty_verified=has_candidate_prs,
     )
-    if not kept_verified:
+    if not kept_verified and not has_candidate_prs:
         raise IntegrationAuditBlockedError(unverified_integrated)
     if batch_state is not None:
-        batch_state.setdefault("prefix_truncated", bool(batch_state.get("partial_batch")))
+        if not kept_verified:
+            batch_state["prefix_truncated"] = False
+            batch_state["deferred_unverified_commits"] = list(unverified_integrated)
+        else:
+            batch_state.setdefault("prefix_truncated", bool(batch_state.get("partial_batch")))
         batch_state["has_isolated_commits"] = True
         batch_state["partial_batch"] = True
     return kept_verified, isolated_unverified, True
