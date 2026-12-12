@@ -11,6 +11,11 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 try:
+    from scripts.ci.release_train_drift_gate import compute_owner_domain_scope_fingerprint
+except ImportError:
+    from release_train_drift_gate import compute_owner_domain_scope_fingerprint  # type: ignore[no-redef]
+
+try:
     from scripts.ci.release_train_eleven_questions import prompt_requires_eleven_questions
 except ImportError:
     from release_train_eleven_questions import prompt_requires_eleven_questions  # type: ignore[no-redef]
@@ -43,6 +48,7 @@ def build_round_owner_prompt(
     *,
     ra_mod: Any,
     prior_module_approvals: Optional[List[Any]] = None,
+    domain_scope_fingerprint: Optional[str] = None,
 ) -> str:
     """Build a domain-scoped Owner review prompt for the current approval round."""
     kwargs: Dict[str, Any] = {
@@ -62,6 +68,8 @@ def build_round_owner_prompt(
     }
     if prior_module_approvals is not None:
         kwargs["prior_module_approvals"] = prior_module_approvals
+    if domain_scope_fingerprint is not None:
+        kwargs["domain_scope_fingerprint"] = domain_scope_fingerprint
     return ra_mod.build_owner_review_prompt(ctx.tmpdir, owner_id, ctx.owners_cfg, **kwargs)
 
 
@@ -114,8 +122,19 @@ def collect_cmd_owner_approvals(
     eval_argv = shlex.split(chatgpt_eval_cmd)
     collected: List[Any] = []
     stage1_ok = True
+    stage1_scope_fps = {
+        oid: compute_owner_domain_scope_fingerprint(
+            ctx.tmpdir,
+            oid,
+            ctx.owners_cfg,
+            base_sha=ctx.main_sha,
+            release_sha=ctx.last_good_sha,
+            changed_files=ctx.changed_files,
+        )
+        for oid in ctx.impacted_module_owners
+    }
     module_prompts = [
-        (oid, build_round_owner_prompt(ctx, oid, ra_mod=ra_mod))
+        (oid, build_round_owner_prompt(ctx, oid, ra_mod=ra_mod, domain_scope_fingerprint=stage1_scope_fps.get(oid)))
         for oid in ctx.impacted_module_owners
     ]
     stage1_results = dispatch_stage1_fn(
@@ -134,6 +153,9 @@ def collect_cmd_owner_approvals(
         sleep_fn=sleep_fn,
         ra_mod=ra_mod,
         use_canonical_receipt_reuse=use_canonical_receipt_reuse,
+        base_sha=ctx.main_sha,
+        domain_scope_fingerprints=stage1_scope_fps,
+        chief_owner=ctx.chief_owner,
     )
     for _oid, parsed, diag in stage1_results:
         append_diag_fn(approval_diagnostics, diag)

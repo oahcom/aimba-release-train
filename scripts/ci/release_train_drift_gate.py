@@ -11,7 +11,7 @@ import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 try:
     from scripts.ci.release_approval_roster import (
@@ -29,6 +29,99 @@ _BRACED_RENAME_RE = re.compile(r"^(?P<prefix>.*?)\{(?P<old>[^{}]*?)\s*=>\s*(?P<n
 _HOTPATCH_SUFFIXES = (".bak", ".orig", ".rej", ".hotfix", ".tmp")
 _TRUTHY_ENV = frozenset({"1", "true", "yes", "on"})
 _MANAGED_EXTENSIONS = frozenset({".py", ".sh", ".json", ".yaml", ".yml"})
+_HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+_RAW_DIFF_HEADER_RE = re.compile(
+    r"^:(?P<src_mode>[0-7]{6})\s+(?P<dst_mode>[0-7]{6})\s+"
+    r"(?P<src_blob>[0-9a-f]{40,64})\s+(?P<dst_blob>[0-9a-f]{40,64})\s+"
+    r"(?P<status>[A-Z][0-9]*)$"
+)
+
+
+def _parse_git_raw_diff_z(raw_output: str) -> Optional[Dict[str, Tuple[str, str, str, str, str]]]:
+    """Parse NUL-delimited `git diff --raw --no-renames --full-index -z` output (Fail-Closed)."""
+    if not raw_output:
+        return {}
+    tokens = raw_output.split("\x00")
+    if tokens and tokens[-1] == "":
+        tokens.pop()
+    if len(tokens) % 2 != 0:
+        return None
+    entries: Dict[str, Tuple[str, str, str, str, str]] = {}
+    for idx in range(0, len(tokens), 2):
+        match = _RAW_DIFF_HEADER_RE.match(tokens[idx])
+        norm_path = normalize_changed_path(tokens[idx + 1])
+        if match is None or not norm_path:
+            return None
+        entries[norm_path] = (
+            match.group("src_mode"),
+            match.group("dst_mode"),
+            match.group("src_blob"),
+            match.group("dst_blob"),
+            match.group("status"),
+        )
+    return entries
+
+
+def compute_owner_domain_scope_fingerprint(
+    repo_root: Path,
+    owner_id: str,
+    config: Mapping[str, Any],
+    *,
+    base_sha: str,
+    release_sha: str,
+    changed_files: Optional[Sequence[str]] = None,
+) -> Optional[str]:
+    """Compute exact git tree/blob fingerprint for a non-chief Stage 1 Owner's full domain scope.
+
+    Covers all paths matched by the owner's `path_prefixes`, `root_files`,
+    `bilateral_path_keywords`, and `cross_cutting` `trigger_extensions` in `base_sha..release_sha`.
+    Returns None for Chief Owner A or on any git/input anomaly (Fail-Closed).
+    """
+    oid = str(owner_id or "").strip().upper()
+    chief = str(config.get("chief_owner", "A")).strip().upper()
+    owners = config.get("owners")
+    if not isinstance(owners, Mapping) or oid not in owners or oid == chief:
+        return None
+    spec = owners[oid]
+    if not isinstance(spec, Mapping) or bool(spec.get("is_chief_owner")):
+        return None
+    b_sha = str(base_sha or "").strip().lower()
+    r_sha = str(release_sha or "").strip().lower()
+    if not (_HEX40_RE.fullmatch(b_sha) and _HEX40_RE.fullmatch(r_sha)) or b_sha == r_sha:
+        return None
+    try:
+        proc = subprocess.run(
+            ["git", "-c", "core.quotePath=false", "diff", "--raw", "--no-abbrev", "--no-renames", "-z", b_sha, r_sha],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    entries_by_path = _parse_git_raw_diff_z(proc.stdout)
+    if entries_by_path is None:
+        return None
+    effective_changed = list(changed_files) if changed_files is not None else sorted(entries_by_path)
+    matched_by_owner, _ = map_changed_paths_to_owners(effective_changed, config)
+    scoped_paths = sorted(matched_by_owner.get(oid, ()))
+    if not scoped_paths:
+        return None
+    scoped_records: List[List[str]] = []
+    for rel_path in scoped_paths:
+        entry = entries_by_path.get(rel_path)
+        if entry is None:
+            return None
+        scoped_records.append([rel_path, *entry])
+    payload = json.dumps(
+        {"v": 1, "owner": oid, "base_sha": b_sha, "files": scoped_records},
+        separators=(",", ":"),
+        ensure_ascii=True,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 @dataclass(frozen=True)
