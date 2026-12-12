@@ -528,6 +528,15 @@ class GitHubCLI:
             else f"**[Release Train Ejected]** Removed `{READY_LABEL}` and reverted release branch cleanly (`main` untouched)."
         )
         self.comment_pr(pr_number, f"{prefix}\n\nReason: {reason}")
+        try:
+            from release_train_issue_close import bounce_back_linked_issues
+
+            bounce_back_linked_issues(self, pr_number, reason)
+        except Exception as exc:
+            print(
+                f"WARNING: failed to bounce back linked issues for PR #{pr_number}: {type(exc).__name__}: {exc}",
+                file=sys.stderr,
+            )
 
     def _resolve_tag_commit_sha(self, ref_payload: Dict[str, Any]) -> Optional[str]:
         obj = ref_payload.get("object") or {}
