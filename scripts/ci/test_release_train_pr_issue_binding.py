@@ -310,6 +310,8 @@ class TestPrIssueBindingUnit(unittest.TestCase):
             ("none", None),
             ("tuple_int_flag", (1, "ok")),
             ("tuple_str_flag", ("yes", "ok")),
+            ("tuple_int_flag_none", (1, None)),
+            ("tuple_str_flag_none", ("yes", None)),
             ("tuple_single_elem", (True,)),
             ("tuple_three_elems", (True, "ok", "extra")),
         ]
@@ -354,6 +356,34 @@ class TestPrIssueBindingUnit(unittest.TestCase):
         self.assertEqual(bare_false_calls, 1)
         self.assertEqual(false_verifier(799), (True, "ok"))
         self.assertEqual(bare_false_calls, 2)
+
+        # Strict bool tuples with None detail: (True, None) passes & caches; (False, None) rejects without negative cache
+        tuple_none_calls: Dict[int, int] = {797: 0, 798: 0}
+
+        class _TupleNoneGH:
+            repo = REPO
+
+            def verify_issue_exists(self, issue_num: int) -> Any:
+                tuple_none_calls[issue_num] += 1
+                if issue_num == 797:
+                    return (True, None)
+                if issue_num == 798:
+                    return (False, None)
+                raise AssertionError(f"Unexpected issue number: {issue_num}")
+
+        tuple_none_verifier = make_github_issue_verifier(_TupleNoneGH())
+        assert tuple_none_verifier is not None
+        ok_true, _ = tuple_none_verifier(797)
+        self.assertIs(ok_true, True)
+        ok_true_cached, _ = tuple_none_verifier(797)
+        self.assertIs(ok_true_cached, True)
+        self.assertEqual(tuple_none_calls[797], 1)
+
+        ok_false, _ = tuple_none_verifier(798)
+        self.assertIs(ok_false, False)
+        ok_false_retry, _ = tuple_none_verifier(798)
+        self.assertIs(ok_false_retry, False)
+        self.assertEqual(tuple_none_calls[798], 2)
 
     def test_replayed_candidate_prs_filters_cross_repo_and_unattributed_closing_refs(self) -> None:
         replayed = [{
