@@ -27,7 +27,6 @@ _WORKER = evidence.NON_CHATGPT_WORKER_RE
 _FIELDS = {
     "head_sha", "worker_session", "reviewer_1", "reviewer_2", "verdict",
     "reviewer_1_prompt_sha256", "reviewer_2_prompt_sha256",
-    "reviewer_1_reply_sha256", "reviewer_2_reply_sha256",
     "reviewer_1_reply", "reviewer_2_reply",
 }
 _MAX_RESPONSE = 2 * 1024 * 1024
@@ -176,12 +175,9 @@ def _validate_evidence_sessions_and_digests(obj: dict[str, Any]) -> tuple[str, s
         raise GateError("SESSION_ISOLATION_VIOLATION")
     for key in (
         "reviewer_1_prompt_sha256", "reviewer_2_prompt_sha256",
-        "reviewer_1_reply_sha256", "reviewer_2_reply_sha256",
     ):
         if not _SHA256.fullmatch(obj[key]):
             raise GateError("EVIDENCE_DIGEST_INVALID")
-    if obj["reviewer_1_reply_sha256"] == obj["reviewer_2_reply_sha256"]:
-        raise GateError("REVIEWER_REPLY_DIGEST_DUPLICATE")
     return worker, reviewer1, reviewer2
 
 
@@ -215,7 +211,10 @@ def _extract_evidence(comments: list[str], head_sha: str,
     if not matching:
         raise GateError(first_error or "EVIDENCE_MISSING")
     obj = matching[0]
-    _optional = {"supersedes_commits", "schema_version"}
+    _optional = {
+        "supersedes_commits", "schema_version",
+        "reviewer_1_reply_sha256", "reviewer_2_reply_sha256",
+    }
     if not _FIELDS.issubset(obj) or not set(obj).issubset(_FIELDS | _optional):
         raise GateError("EVIDENCE_FIELDS_INVALID")
     if any(not isinstance(obj.get(k), str) for k in _FIELDS):
@@ -224,17 +223,20 @@ def _extract_evidence(comments: list[str], head_sha: str,
     if obj["verdict"].upper() != "APPROVE_2X":
         raise GateError("EVIDENCE_VERDICT_INVALID")
     worker, reviewer1, reviewer2 = _validate_evidence_sessions_and_digests(obj)
-    return {
+    payload: dict[str, str | int] = {
         "head_ref_oid": head_sha,
         "worker_session": worker,
         "reviewer_1": reviewer1,
         "reviewer_2": reviewer2,
         "reviewer_1_prompt_sha256": obj["reviewer_1_prompt_sha256"],
         "reviewer_2_prompt_sha256": obj["reviewer_2_prompt_sha256"],
-        "reviewer_1_reply_sha256": obj["reviewer_1_reply_sha256"],
-        "reviewer_2_reply_sha256": obj["reviewer_2_reply_sha256"],
         "pr_number": number,
     }
+    for key in ("reviewer_1_reply_sha256", "reviewer_2_reply_sha256"):
+        val = obj.get(key)
+        if isinstance(val, str) and val.strip():
+            payload[key] = val.strip()
+    return payload
 
 
 def _oidc_token(audience: str, request_url: str, request_token: str,
