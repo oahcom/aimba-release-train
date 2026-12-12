@@ -494,8 +494,10 @@ class TestRunOwnerApprovalGateResume(unittest.TestCase):
     def _fake_prompt(self, _repo: Path, oid: str, _cfg: dict, **kwargs: object) -> str:
         prior = kwargs.get("prior_module_approvals") or []
         prior_str = ",".join(f"{ap.owner}:{ap.session_id}" for ap in prior)  # type: ignore[union-attr]
+        target_repo = str(kwargs.get("repo") or "oahcom/AiMemoryBrainArchitecture")
         return (
             f"Role: Owner {oid}\n"
+            f"- Target Repository: `{target_repo}`\n"
             f"release_sha: {kwargs['release_sha']}\n"
             f"branch: {kwargs['release_branch']}\n"
             f"prior: {prior_str}\n"
