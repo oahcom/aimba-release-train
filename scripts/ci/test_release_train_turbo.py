@@ -305,6 +305,52 @@ class TestReleaseTrainTurboSupervisor(unittest.TestCase):
         sup.request_stop()
         self.assertEqual(sup.run_forever(max_cycles=5), 0)
 
+    def test_21_direct_execution_import_safety_without_scripts_package(self) -> None:
+        import os
+        import subprocess
+        import sys
+
+        ci_dir = str(Path(__file__).resolve().parent)
+        repo_root = str(Path(__file__).resolve().parents[2])
+        probe = (
+            "import contextlib, importlib, io, json, sys\n"
+            f"sys.path = [p for p in sys.path if p not in ({repo_root!r}, '')]\n"
+            f"sys.path.insert(0, {ci_dir!r})\n"
+            "try:\n"
+            "    importlib.import_module('scripts')\n"
+            "    raise AssertionError('scripts package should not be importable')\n"
+            "except ModuleNotFoundError:\n"
+            "    pass\n"
+            "import release_train as rt\n"
+            "rt.check_github_rate_limit_budget = lambda *_a, **_k: None\n"
+            "cases = [\n"
+            "    ('CIQueueTimeoutError', lambda *_a, **_k: (_ for _ in ()).throw(rt.CIQueueTimeoutError('queue timeout'))),\n"
+            "    ('IntegrationAuditBlockedError', lambda *_a, **_k: (_ for _ in ()).throw(rt.IntegrationAuditBlockedError([{'sha': 'abc'}], message='audit blocked'))),\n"
+            "    ('RateLimitExceededError', lambda *_a, **_k: (_ for _ in ()).throw(rt.RateLimitExceededError('rate limited', wait_seconds=120))),\n"
+            "]\n"
+            "out = []\n"
+            "for name, fn in cases:\n"
+            "    rt.run_release_train = fn\n"
+            "    buf = io.StringIO()\n"
+            "    with contextlib.redirect_stdout(buf):\n"
+            "        rc = rt.main(['--repo', 'oahcom/AiMemoryBrainArchitecture', '--dry-run'])\n"
+            "    payload = json.loads(buf.getvalue())\n"
+            "    out.append((name, rc, payload['retry_class'], payload['blocker_kind']))\n"
+            "print(json.dumps(out))"
+        )
+        env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+        proc = subprocess.run(
+            [sys.executable, "-c", probe],
+            cwd=ci_dir, env=env, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=f"stderr={proc.stderr}")
+        results = json.loads(proc.stdout)
+        self.assertEqual(results, [
+            ["CIQueueTimeoutError", 2, "blocked_transient", "ci_timeout"],
+            ["IntegrationAuditBlockedError", 2, "blocked_permanent", "audit_blocked"],
+            ["RateLimitExceededError", 2, "blocked_transient", "rate_limit"],
+        ])
+
 
 if __name__ == "__main__":
     unittest.main()
