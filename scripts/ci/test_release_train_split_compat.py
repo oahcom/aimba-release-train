@@ -431,6 +431,63 @@ class ReleaseTrainSplitCompatTest(unittest.TestCase):
             self.assertIs(seen_cbs["write"], w_sentinel)
             self.assertIs(seen_cbs["clear"], c_sentinel)
 
+    def test_classify_retry_outcome_import_works_under_direct_script_and_package_modes(self):
+        """Direct `python3 scripts/ci/release_train.py` (sys.path[0] == scripts/ci) must not fail with ModuleNotFoundError."""
+        import os
+
+        ci_dir = str(Path(__file__).resolve().parent)
+        repo_root = str(Path(__file__).resolve().parents[2])
+
+        # 1. Direct script mode: sys.path[0] is scripts/ci and repo root is absent from sys.path.
+        direct_script = (
+            "import json, sys, unittest.mock as mock\n"
+            f"ci_dir = {ci_dir!r}\n"
+            f"repo_root = {repo_root!r}\n"
+            "sys.path[:] = [ci_dir] + [p for p in sys.path if p not in (repo_root, '', '.')]\n"
+            "import release_train as rt\n"
+            "fn = rt._load_classify_retry_outcome()\n"
+            "rc_pkg = fn(status='blocked', promoted=False, error_type='CIQueueTimeoutError', blocking_reason='timeout')\n"
+            "assert rc_pkg[0] == 'blocked_transient' and rc_pkg[2] == 'ci_timeout', rc_pkg\n"
+            "for exc_cls, err_name in [\n"
+            "    (rt.CIQueueTimeoutError, 'CIQueueTimeoutError'),\n"
+            "    (rt.IntegrationAuditBlockedError, 'IntegrationAuditBlockedError'),\n"
+            "    (rt.RateLimitExceededError, 'RateLimitExceededError'),\n"
+            "]:\n"
+            "    exc = exc_cls([], message='boom') if err_name == 'IntegrationAuditBlockedError' else (\n"
+            "        exc_cls('rate limited', wait_seconds=120) if err_name == 'RateLimitExceededError' else exc_cls('ci timeout')\n"
+            "    )\n"
+            "    with mock.patch.object(rt, 'check_github_rate_limit_budget'), \\\n"
+            "         mock.patch.object(rt, 'run_release_train', side_effect=exc):\n"
+            "        code = rt.main(['--repo', 'oahcom/test', '--dry-run'])\n"
+            "    assert code == rt.BLOCKED_EXIT_CODE, (err_name, code)\n"
+            "print(json.dumps({'ok': True}))\n"
+        )
+        env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+        proc = subprocess.run(
+            [sys.executable, "-c", direct_script],
+            cwd=ci_dir,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"stderr:\n{proc.stderr}\nstdout:\n{proc.stdout}")
+        self.assertIn('"ok": true', proc.stdout)
+
+        # 2. Package import mode: scripts.ci.release_train
+        import scripts.ci.release_train as pkg_rt
+
+        pkg_fn = pkg_rt._load_classify_retry_outcome()
+        retry_class, retry_after, blocker_kind = pkg_fn(
+            status="blocked",
+            promoted=False,
+            error_type="CIQueueTimeoutError",
+            blocking_reason="timeout",
+        )
+        self.assertEqual(retry_class, "blocked_transient")
+        self.assertEqual(blocker_kind, "ci_timeout")
+        self.assertGreater(retry_after, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
