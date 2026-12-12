@@ -15,7 +15,6 @@ import json
 import os
 import re
 import shlex
-import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -37,16 +36,10 @@ try:
         normalize_repo_id,
     )
     from scripts.ci.release_train_eleven_questions import prompt_requires_eleven_questions
-    from scripts.ci.release_train_evidence import DEFAULT_SESSION_DB
-    from scripts.ci.release_train_gemini_receipts import (
-        ARCHIVES_DIR_NAME,
-        _init_receipts_db,
-        _now_iso,
-        _write_immutable_archive,
-        receipts_db_path_for,
-    )
+    from scripts.ci.release_train_evidence import DEFAULT_SESSION_DB, _owner_prompt_matches
+    from scripts.ci.release_train_gemini_receipts import receipts_db_path_for
     from scripts.ci.release_train_owner_state import (
-        _extract_target_repo,
+        find_reusable_owner_approval_in_receipts,
         prompt_core_spec_sha256,
     )
 except ImportError:
@@ -70,28 +63,58 @@ except ImportError:
     from release_train_eleven_questions import (  # type: ignore[no-redef]
         prompt_requires_eleven_questions,
     )
-    from release_train_evidence import DEFAULT_SESSION_DB  # type: ignore[no-redef]
-    from release_train_gemini_receipts import (  # type: ignore[no-redef]
-        ARCHIVES_DIR_NAME,
-        _init_receipts_db,
-        _now_iso,
-        _write_immutable_archive,
-        receipts_db_path_for,
+    from release_train_evidence import (  # type: ignore[no-redef]
+        DEFAULT_SESSION_DB,
+        _owner_prompt_matches,
     )
+    from release_train_gemini_receipts import receipts_db_path_for  # type: ignore[no-redef]
     from release_train_owner_state import (  # type: ignore[no-redef]
-        _extract_target_repo,
+        find_reusable_owner_approval_in_receipts,
         prompt_core_spec_sha256,
     )
 
-_UUID_RE = re.compile(
-    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
-    re.IGNORECASE,
-)
+_HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+_UNSAFE_REF_CHARS_RE = re.compile(r"[\x00-\x1f\x7f\s]")
+
+
+def _validate_ref_syntax(ref: str, *, label: str) -> str:
+    raw = (ref or "").strip()
+    if not raw or raw.startswith("-") or _UNSAFE_REF_CHARS_RE.search(raw):
+        raise ValueError(f"Invalid {label} git ref (option-like or unsafe): {ref!r}")
+    return raw
+
+
+def _validate_and_resolve_commit_ref(repo_root: Path, ref: str, *, label: str) -> str:
+    """Strictly validate a git ref (reject '-' option injection) and resolve to a 40-hex commit SHA."""
+    raw = _validate_ref_syntax(ref, label=label)
+    proc = subprocess.run(
+        ["git", "rev-parse", "--verify", "--end-of-options", f"{raw}^{{commit}}"],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    resolved = (proc.stdout or "").strip().lower()
+    if proc.returncode != 0 or not _HEX40_RE.fullmatch(resolved):
+        raise ValueError(f"Unable to resolve {label} git ref to a 40-hex commit SHA: {ref!r}")
+    return resolved
 
 
 def _git_changed_files(repo_root: Path, base_sha: str, head_sha: str) -> list[str]:
+    resolved_base = _validate_and_resolve_commit_ref(repo_root, base_sha, label="--base")
+    resolved_head = _validate_and_resolve_commit_ref(repo_root, head_sha, label="--head")
     proc = subprocess.run(
-        ["git", "-c", "core.quotePath=false", "diff", "--name-only", "--no-renames", "-z", f"{base_sha}..{head_sha}"],
+        [
+            "git",
+            "-c",
+            "core.quotePath=false",
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            f"{resolved_base}..{resolved_head}",
+            "--",
+        ],
         cwd=str(repo_root),
         capture_output=True,
         text=True,
@@ -101,8 +124,18 @@ def _git_changed_files(repo_root: Path, base_sha: str, head_sha: str) -> list[st
 
 
 def _git_diff_stat(repo_root: Path, base_sha: str, head_sha: str) -> str:
+    resolved_base = _validate_and_resolve_commit_ref(repo_root, base_sha, label="--base")
+    resolved_head = _validate_and_resolve_commit_ref(repo_root, head_sha, label="--head")
     proc = subprocess.run(
-        ["git", "-c", "core.quotePath=false", "diff", "--stat", f"{base_sha}..{head_sha}"],
+        [
+            "git",
+            "-c",
+            "core.quotePath=false",
+            "diff",
+            "--stat",
+            f"{resolved_base}..{resolved_head}",
+            "--",
+        ],
         cwd=str(repo_root),
         capture_output=True,
         text=True,
@@ -119,124 +152,55 @@ def _resolve_default_session_db() -> str:
     )
 
 
-def _ensure_session_db_anchor(session_db: Path) -> None:
-    """Ensure an explicit custom session_db anchor exists without ever mutating an existing DB."""
-    if session_db.exists():
-        return
-    session_db.parent.mkdir(parents=True, exist_ok=True)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        fd = os.open(str(session_db), flags, 0o600)
-        os.close(fd)
-    except FileExistsError:
-        pass
-
-
-def persist_preflight_owner_receipt(
+def check_reusable_owner_receipts(
+    plan: Mapping[str, Any],
     *,
-    session_db: Path,
-    session_id: str,
-    prompt: str,
-    reply: str,
-    repo: str | None = None,
-    provider: str = "gemini",
-    model: str = "preflight",
-    mode: str = "preflight",
-    bridge_url: str = "preflight-cli://local",
-    bridge_chat_id: str = "",
-    created_at: str | None = None,
-) -> dict[str, Any]:
-    """Persist a validated Stage 1 Owner APPROVE receipt using the exact release-train SQLite schema."""
-    sid = (session_id or "").strip()
-    if not _UUID_RE.fullmatch(sid):
-        raise ValueError(f"Invalid verified_conversation_id UUID: {session_id!r}")
-    if not prompt or not reply:
-        raise ValueError("Both prompt and reply must be non-empty to persist a receipt")
-    if repo is not None:
-        norm_repo = normalize_repo_id(repo)
-        if norm_repo is None:
-            raise ValueError(f"Invalid repository identifier: {repo!r}")
-        prompt_repo, prompt_repo_ok = _extract_target_repo(prompt)
-        if not prompt_repo_ok or prompt_repo != norm_repo:
-            raise ValueError(
-                f"Prompt Target Repository {prompt_repo!r} does not match repo {norm_repo!r} (Fail-Closed)"
-            )
+    session_db: Path | str | None,
+) -> dict[str, dict[str, Any]]:
+    """Read-only lookup of existing trusted Stage 1 Owner B-K receipts (NEVER writes or creates DB files)."""
+    results: dict[str, dict[str, Any]] = {}
+    if session_db is None or not str(session_db).strip():
+        return results
+    db_path = Path(session_db)
+    r_db = receipts_db_path_for(db_path)
+    base_sha = str(plan.get("base_sha") or "").strip().lower()
+    head_sha = str(plan.get("head_sha") or "").strip().lower()
+    chief_owner = str(plan.get("chief_owner") or "A").strip().upper()
+    plan_repo = plan.get("repo_normalized") or plan.get("repo")
 
-    _ensure_session_db_anchor(session_db)
-    r_db = receipts_db_path_for(session_db)
-    archives_dir = r_db.parent / ARCHIVES_DIR_NAME
-    prompt_sha = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
-    reply_sha = hashlib.sha256(reply.encode("utf-8")).hexdigest()
-    ts = created_at or _now_iso()
-
-    con: sqlite3.Connection | None = None
-    archive_path: str | None = None
-    try:
-        con = _init_receipts_db(r_db)
-        existing = con.execute(
-            "SELECT prompt_sha256, reply_sha256, archive_path, archive_sha256 "
-            "FROM gemini_owner_receipts WHERE session_id=?",
-            (sid,),
-        ).fetchone()
-        if existing is not None:
-            ex_psha, ex_rsha, ex_apath, ex_asha = existing
-            if ex_psha == prompt_sha and ex_rsha == reply_sha and ex_asha == reply_sha:
-                return {
-                    "persisted": True,
-                    "status": "already_persisted",
-                    "session_id": sid,
-                    "receipt_db": str(r_db),
-                    "archive_path": str(ex_apath),
-                    "prompt_sha256": prompt_sha,
-                    "reply_sha256": reply_sha,
-                }
-            raise RuntimeError(
-                f"Conflicting receipt already exists for session_id={sid} (Fail-Closed)"
-            )
-
-        archive_path, arch_sha, arch_size = _write_immutable_archive(archives_dir, sid, reply)
-        con.execute(
-            """INSERT INTO gemini_owner_receipts
-               (session_id,prompt_text,prompt_sha256,reply_sha256,archive_path,archive_sha256,archive_size,
-                provider,model,mode,bridge_url,bridge_chat_id,created_at)
-               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-            (
-                sid,
-                prompt,
-                prompt_sha,
-                arch_sha,
-                archive_path,
-                arch_sha,
-                arch_size,
-                provider,
-                model,
-                mode,
-                bridge_url,
-                bridge_chat_id,
-                ts,
-            ),
+    for key, entry in (plan.get("prompts") or {}).items():
+        if "owner" not in entry:
+            continue
+        oid = str(entry["owner"]).strip().upper()
+        if bool(entry.get("is_chief_owner")) or oid == chief_owner:
+            results[key] = {"reusable": False, "status": "skipped_chief_owner"}
+            continue
+        if not r_db.exists():
+            results[key] = {"reusable": False, "status": "no_receipts_db"}
+            continue
+        hit = find_reusable_owner_approval_in_receipts(
+            db_path,
+            release_sha=head_sha,
+            expected_owner=oid,
+            expected_prompt=str(entry.get("prompt") or ""),
+            owner_prompt_matcher=_owner_prompt_matches,
+            base_sha=base_sha,
+            domain_scope_fingerprint=entry.get("domain_scope_fingerprint"),
+            chief_owner=chief_owner,
+            repo=str(plan_repo) if plan_repo else None,
         )
-        con.commit()
-    except Exception:
-        if archive_path is not None:
-            try:
-                os.unlink(archive_path)
-            except OSError:
-                pass
-        raise
-    finally:
-        if con is not None:
-            con.close()
-
-    return {
-        "persisted": True,
-        "status": "written",
-        "session_id": sid,
-        "receipt_db": str(r_db),
-        "archive_path": archive_path,
-        "prompt_sha256": prompt_sha,
-        "reply_sha256": reply_sha,
-    }
+        if hit is None:
+            results[key] = {"reusable": False, "status": "miss"}
+        else:
+            approval, via = hit
+            results[key] = {
+                "reusable": True,
+                "status": "hit",
+                "session_id": approval.session_id,
+                "verdict": approval.verdict,
+                "via": via,
+            }
+    return results
 
 
 def build_preflight_plan(
@@ -252,7 +216,7 @@ def build_preflight_plan(
     diff_summary: str = "",
     layer: str = "both",
     config: Mapping[str, Any] | None = None,
-    strict_orphans: bool = True,
+    strict_orphans: bool = False,
     trusted_ref: str | None = None,
 ) -> dict[str, Any]:
     """Build exact Layer 1 and/or Layer 2 slim prompts aligned 100% with release-train reuse."""
@@ -361,20 +325,17 @@ def build_preflight_plan(
     }
 
 
-def _validate_and_persist_owner_dispatch(
+def _validate_owner_dispatch(
     *,
     entry: Mapping[str, Any],
     prompt_text: str,
     head_sha: str,
     chief_owner: str,
-    repo: str | None = None,
     returncode: int,
     stdout: str,
     session_id: str | None,
-    session_db: Path | None,
-    persist_receipts: bool,
 ) -> dict[str, Any]:
-    """Validate an Owner dispatch via parse_owner_approval + 11Q (Fail-Closed) and persist APPROVE."""
+    """Read-only validation of an Owner dispatch via parse_owner_approval + 11Q (NEVER writes receipts)."""
     oid = str(entry["owner"]).strip().upper()
     is_chief = bool(entry.get("is_chief_owner")) or oid == chief_owner
     if returncode != 0:
@@ -419,25 +380,8 @@ def _validate_and_persist_owner_dispatch(
     if is_chief:
         out["receipt_status"] = "skipped_chief_owner"
         return out
-    if not persist_receipts or session_db is None:
-        out["receipt_status"] = "skipped_disabled"
-        return out
-
-    rec = persist_preflight_owner_receipt(
-        session_db=session_db,
-        session_id=session_id,
-        prompt=prompt_text,
-        reply=stdout,
-        repo=repo,
-    )
-    out.update(
-        {
-            "receipt_persisted": True,
-            "receipt_status": rec["status"],
-            "receipt_db": rec["receipt_db"],
-            "archive_path": rec["archive_path"],
-        }
-    )
+    # Authoritative receipts may only be persisted by trusted dispatchers (chatgpt_eval_dispatch / Gemini bridge).
+    out["receipt_status"] = "read_only_not_persisted"
     return out
 
 
@@ -446,17 +390,13 @@ def dispatch_preflight_prompts(
     *,
     eval_cmd: str,
     timeout_seconds: int = 900,
-    session_db: Path | str | None = None,
-    persist_receipts: bool = True,
 ) -> dict[str, dict[str, Any]]:
-    """Optional live dispatch of preflight prompts via an external eval command (e.g. so-mcp)."""
+    """Optional live dispatch of preflight prompts via an external eval command (strictly read-only; never writes receipts)."""
     argv = shlex.split(eval_cmd)
     if not argv:
         raise ValueError("eval_cmd must be non-empty")
     head_sha = str(plan.get("head_sha") or "").strip().lower()
     chief_owner = str(plan.get("chief_owner") or "A").strip().upper()
-    plan_repo = plan.get("repo_normalized") or plan.get("repo")
-    db_path = Path(session_db) if (session_db is not None and str(session_db).strip()) else None
 
     outputs: dict[str, dict[str, Any]] = {}
     for key, entry in (plan.get("prompts") or {}).items():
@@ -480,17 +420,14 @@ def dispatch_preflight_prompts(
         }
         if "owner" in entry:
             result.update(
-                _validate_and_persist_owner_dispatch(
+                _validate_owner_dispatch(
                     entry=entry,
                     prompt_text=prompt_text,
                     head_sha=head_sha,
                     chief_owner=chief_owner,
-                    repo=str(plan_repo) if plan_repo else None,
                     returncode=proc.returncode,
                     stdout=proc.stdout,
                     session_id=sid,
-                    session_db=db_path,
-                    persist_receipts=persist_receipts,
                 )
             )
         outputs[key] = result
@@ -524,41 +461,60 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--layer", choices=("1", "2", "both"), default="both")
     parser.add_argument("--config", default=str(DEFAULT_CONFIG_PATH))
     parser.add_argument("--trusted-ref", default=None, help="Trusted Git ref for baseline prompts (default: --base)")
-    parser.add_argument("--allow-orphan-paths", action="store_true")
+    parser.add_argument(
+        "--strict-orphans",
+        action="store_true",
+        help="Fail closed on unmapped paths instead of safe fallback to Chief Owner A",
+    )
+    parser.add_argument(
+        "--allow-orphan-paths",
+        action="store_true",
+        help="Deprecated no-op (safe fallback to Chief Owner A is now the default)",
+    )
     parser.add_argument("--dispatch", action="store_true", help="Dispatch prompts via --eval-cmd")
     parser.add_argument("--eval-cmd", default="", help="Stateless command reading prompt on stdin")
     parser.add_argument(
         "--session-db",
         default=_resolve_default_session_db(),
-        help="Path to so-mcp SQLite DB anchoring the private receipts ledger (pass an isolated path for dry runs)",
-    )
-    parser.add_argument(
-        "--no-persist-receipts",
-        action="store_true",
-        help="Do not write validated Stage 1 Owner APPROVE receipts to SQLite",
+        help="Read-only path to so-mcp SQLite DB for checking reusable Stage 1 Owner receipts (never written)",
     )
     parser.add_argument("--include-prompts", action="store_true", help="Include full prompt text in JSON output")
     args = parser.parse_args(argv)
 
     repo_root = Path(args.repo_root).resolve()
-    changed_files = list(args.changed_file) if args.changed_file else _git_changed_files(repo_root, args.base, args.head)
-    diff_summary = "" if args.changed_file else _git_diff_stat(repo_root, args.base, args.head)
+    try:
+        if args.trusted_ref is not None:
+            _validate_ref_syntax(args.trusted_ref, label="--trusted-ref")
+        if args.changed_file:
+            base_sha = _validate_ref_syntax(args.base, label="--base")
+            head_sha = _validate_ref_syntax(args.head, label="--head")
+            changed_files = list(args.changed_file)
+            diff_summary = ""
+        else:
+            base_sha = _validate_and_resolve_commit_ref(repo_root, args.base, label="--base")
+            head_sha = _validate_and_resolve_commit_ref(repo_root, args.head, label="--head")
+            changed_files = _git_changed_files(repo_root, base_sha, head_sha)
+            diff_summary = _git_diff_stat(repo_root, base_sha, head_sha)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
     cfg = load_release_owners(Path(args.config))
 
     plan = build_preflight_plan(
         repo=args.repo,
         repo_root=repo_root,
         pr_number=args.pr,
-        base_sha=args.base,
-        head_sha=args.head,
+        base_sha=base_sha,
+        head_sha=head_sha,
         changed_files=changed_files,
         pr_title=args.title,
         diff_summary=diff_summary,
         layer=args.layer,
         config=cfg,
-        strict_orphans=not args.allow_orphan_paths,
+        strict_orphans=bool(args.strict_orphans and not args.allow_orphan_paths),
         trusted_ref=args.trusted_ref,
     )
+    plan["reusable_receipts"] = check_reusable_owner_receipts(plan, session_db=args.session_db)
 
     dispatch_ok = True
     if args.dispatch:
@@ -568,8 +524,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         plan["dispatch_results"] = dispatch_preflight_prompts(
             plan,
             eval_cmd=args.eval_cmd,
-            session_db=args.session_db,
-            persist_receipts=not args.no_persist_receipts,
         )
         dispatch_ok = _dispatch_succeeded(plan["dispatch_results"])
 

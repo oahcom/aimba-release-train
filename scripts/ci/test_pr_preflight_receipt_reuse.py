@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -177,6 +178,49 @@ class PreflightReceiptReuseE2ETest(unittest.TestCase):
         finally:
             con.close()
 
+    def _persist_trusted_receipt(
+        self,
+        *,
+        session_id: str,
+        prompt: str,
+        reply: str,
+    ) -> Path:
+        """Simulate authoritative receipt persistence by a trusted dispatcher (chatgpt_eval_dispatch / Gemini bridge)."""
+        self.session_db.parent.mkdir(parents=True, exist_ok=True)
+        if not self.session_db.exists():
+            self.session_db.write_bytes(b"")
+        r_db = rtgr.receipts_db_path_for(self.session_db)
+        archives_dir = r_db.parent / rtgr.ARCHIVES_DIR_NAME
+        prompt_sha = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+        archive_path, arch_sha, arch_size = rtgr._write_immutable_archive(archives_dir, session_id, reply)
+        con = rtgr._init_receipts_db(r_db)
+        try:
+            con.execute(
+                """INSERT INTO gemini_owner_receipts
+                   (session_id,prompt_text,prompt_sha256,reply_sha256,archive_path,archive_sha256,archive_size,
+                    provider,model,mode,bridge_url,bridge_chat_id,created_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    session_id,
+                    prompt,
+                    prompt_sha,
+                    arch_sha,
+                    archive_path,
+                    arch_sha,
+                    arch_size,
+                    "gemini",
+                    "trusted-bridge",
+                    "trusted",
+                    "http://127.0.0.1:3391",
+                    "trusted-chat",
+                    rtgr._now_iso(),
+                ),
+            )
+            con.commit()
+        finally:
+            con.close()
+        return Path(archive_path)
+
     def test_preflight_prompt_core_spec_sha256_byte_for_byte_matches_release_train(self) -> None:
         pr_sha = self._commit_files(
             {"crates/mod_c/lib.rs": "pub fn c() -> u32 { 2 }\n"},
@@ -245,7 +289,7 @@ class PreflightReceiptReuseE2ETest(unittest.TestCase):
         self.assertEqual(owner_c_entry["prompt_core_spec_sha256"], preflight_core_sha)
         self.assertEqual(preflight_core_sha, train_core_sha)
 
-    def test_preflight_dispatch_persists_receipt_and_release_train_reuses_hit_and_cross_dir_miss(
+    def test_preflight_read_only_validation_and_trusted_receipt_reuse_hit_and_cross_dir_miss(
         self,
     ) -> None:
         pr_sha = self._commit_files(
@@ -264,7 +308,6 @@ class PreflightReceiptReuseE2ETest(unittest.TestCase):
             changed_files=["crates/mod_c/lib.rs", "scripts/tool.py"],
             layer="2",
             config=self.owners_cfg,
-            strict_orphans=False,
         )
         self.assertEqual(plan["impacted_owners"], ["C", "K"])
         self.assertEqual(plan["orphan_fallback_owner"], "A")
@@ -272,48 +315,49 @@ class PreflightReceiptReuseE2ETest(unittest.TestCase):
         sid_c = "11111111-2222-4333-8444-555555555555"
         sid_k = "22222222-3333-4444-8555-666666666666"
         sid_a = "77777777-8888-4999-8aaa-bbbbbbbbbbbb"
+        reply_c = _make_11q_reply("C", pr_sha, verdict="APPROVE", session_id=sid_c)
+        reply_k = _make_11q_reply("K", pr_sha, verdict="APPROVE", session_id="NOT_AVAILABLE")
+        reply_a = _make_11q_reply("A", pr_sha, verdict="APPROVE", session_id=sid_a)
         eval_cmd = _write_fake_eval_script(
             self.root,
             name="eval_ok",
             replies_by_owner={
-                "C": (
-                    _make_11q_reply("C", pr_sha, verdict="APPROVE", session_id=sid_c),
-                    f"verified_conversation_id={sid_c}\n",
-                    0,
-                ),
-                "K": (
-                    _make_11q_reply("K", pr_sha, verdict="APPROVE", session_id="NOT_AVAILABLE"),
-                    f"verified_conversation_id={sid_k}\n",
-                    0,
-                ),
-                "A": (
-                    _make_11q_reply("A", pr_sha, verdict="APPROVE", session_id=sid_a),
-                    f"verified_conversation_id={sid_a}\n",
-                    0,
-                ),
+                "C": (reply_c, f"verified_conversation_id={sid_c}\n", 0),
+                "K": (reply_k, f"verified_conversation_id={sid_k}\n", 0),
+                "A": (reply_a, f"verified_conversation_id={sid_a}\n", 0),
             },
         )
 
-        dispatched = preflight.dispatch_preflight_prompts(
-            plan,
-            eval_cmd=eval_cmd,
-            session_db=self.session_db,
-            persist_receipts=True,
-        )
+        # Preflight dispatch validates replies read-only and NEVER persists receipts
+        dispatched = preflight.dispatch_preflight_prompts(plan, eval_cmd=eval_cmd)
         for oid, expected_sid in (("C", sid_c), ("K", sid_k)):
             res = dispatched[f"owner_{oid}"]
             self.assertEqual(res["returncode"], 0)
             self.assertEqual(res["verified_conversation_id"], expected_sid)
             self.assertTrue(res["validation_ok"], res.get("validation_reason"))
             self.assertEqual(res["verdict"], "APPROVE")
-            self.assertTrue(res["receipt_persisted"])
-            self.assertEqual(res["receipt_status"], "written")
+            self.assertFalse(res["receipt_persisted"])
+            self.assertEqual(res["receipt_status"], "read_only_not_persisted")
         res_a = dispatched["owner_A"]
         self.assertTrue(res_a["validation_ok"], res_a.get("validation_reason"))
         self.assertEqual(res_a["verdict"], "APPROVE")
         self.assertFalse(res_a["receipt_persisted"])
         self.assertEqual(res_a["receipt_status"], "skipped_chief_owner")
+        self.assertFalse(self.session_db.exists())
+        self.assertEqual(self._receipt_rows(), [])
+
+        # Only trusted dispatchers persist authoritative receipts; once persisted, preflight & train reuse them
+        self._persist_trusted_receipt(session_id=sid_c, prompt=plan["prompts"]["owner_C"]["prompt"], reply=reply_c)
+        self._persist_trusted_receipt(session_id=sid_k, prompt=plan["prompts"]["owner_K"]["prompt"], reply=reply_k)
         self.assertEqual(len(self._receipt_rows()), 2)
+
+        reusable = preflight.check_reusable_owner_receipts(plan, session_db=self.session_db)
+        self.assertTrue(reusable["owner_C"]["reusable"])
+        self.assertEqual(reusable["owner_C"]["session_id"], sid_c)
+        self.assertTrue(reusable["owner_K"]["reusable"])
+        self.assertEqual(reusable["owner_K"]["session_id"], sid_k)
+        self.assertFalse(reusable["owner_A"]["reusable"])
+        self.assertEqual(reusable["owner_A"]["status"], "skipped_chief_owner")
 
         # Next: release train builds a new batch SHA adding an unrelated PR touching only mod_b!
         batch_sha = self._commit_files(
@@ -506,8 +550,6 @@ class PreflightReceiptReuseE2ETest(unittest.TestCase):
                 out = preflight.dispatch_preflight_prompts(
                     plan,
                     eval_cmd=eval_cmd,
-                    session_db=self.session_db,
-                    persist_receipts=True,
                 )["owner_C"]
                 self.assertEqual(out["validation_ok"], expect_valid, out)
                 self.assertFalse(out["receipt_persisted"], out)
@@ -562,8 +604,6 @@ class PreflightReceiptReuseE2ETest(unittest.TestCase):
         res = preflight.dispatch_preflight_prompts(
             fake_plan,
             eval_cmd=eval_cmd,
-            session_db=self.session_db,
-            persist_receipts=True,
         )["owner_A"]
         self.assertTrue(res["validation_ok"])
         self.assertEqual(res["verdict"], "APPROVE")
@@ -594,42 +634,21 @@ class PreflightReceiptReuseE2ETest(unittest.TestCase):
             )
         )
 
-    def test_idempotent_receipt_persistence_and_conflict_fail_closed(self) -> None:
-        sid = "55555555-6666-4777-8888-999999999999"
-        rec1 = preflight.persist_preflight_owner_receipt(
-            session_db=self.session_db,
-            session_id=sid,
-            prompt="prompt-body",
-            reply="reply-body",
-        )
-        self.assertEqual(rec1["status"], "written")
-        rec2 = preflight.persist_preflight_owner_receipt(
-            session_db=self.session_db,
-            session_id=sid,
-            prompt="prompt-body",
-            reply="reply-body",
-        )
-        self.assertEqual(rec2["status"], "already_persisted")
-        with self.assertRaisesRegex(RuntimeError, "Conflicting receipt"):
-            preflight.persist_preflight_owner_receipt(
-                session_db=self.session_db,
-                session_id=sid,
-                prompt="prompt-body",
-                reply="tampered-reply-body",
-            )
-
-    def test_cli_main_isolated_session_db_and_no_persist_flag(self) -> None:
+    def test_p1_1_fake_eval_cmd_cannot_forge_or_pollute_production_gemini_owner_receipts(self) -> None:
+        self.assertFalse(hasattr(preflight, "persist_preflight_owner_receipt"))
+        self.assertFalse(hasattr(preflight, "_ensure_session_db_anchor"))
         pr_sha = self._commit_files(
             {"crates/mod_c/lib.rs": "pub fn c() -> u32 { 7 }\n"},
             "feat(mod_c): cli main test",
         )
         sid = "66666666-7777-4888-8999-aaaaaaaaaaaa"
+        reply = _make_11q_reply("C", pr_sha, verdict="APPROVE", session_id=sid)
         eval_cmd = _write_fake_eval_script(
             self.root,
             name="eval_cli",
             replies_by_owner={
                 "C": (
-                    _make_11q_reply("C", pr_sha, verdict="APPROVE", session_id=sid),
+                    reply,
                     f"verified_conversation_id={sid}\n",
                     0,
                 )
@@ -637,8 +656,7 @@ class PreflightReceiptReuseE2ETest(unittest.TestCase):
         )
         cfg_file = self.repo / "scripts/ci/config/release-owners.json"
 
-        # 1) --no-persist-receipts does not create receipts DB
-        no_persist_db = self.root / "no-persist" / "work-items.sqlite3"
+        # 1) Even with a forged --eval-cmd emitting valid 11Q APPROVE + UUID, CLI MUST NOT create or write receipts DB
         buf1 = io.StringIO()
         with contextlib.redirect_stdout(buf1):
             rc1 = preflight.main(
@@ -659,17 +677,38 @@ class PreflightReceiptReuseE2ETest(unittest.TestCase):
                     "--eval-cmd",
                     eval_cmd,
                     "--session-db",
-                    str(no_persist_db),
-                    "--no-persist-receipts",
+                    str(self.session_db),
+                    "--include-prompts",
                 ]
             )
         self.assertEqual(rc1, 0)
         data1 = json.loads(buf1.getvalue())
+        self.assertTrue(data1["dispatch_results"]["owner_C"]["validation_ok"])
+        self.assertEqual(data1["dispatch_results"]["owner_C"]["verdict"], "APPROVE")
         self.assertFalse(data1["dispatch_results"]["owner_C"]["receipt_persisted"])
-        self.assertEqual(data1["dispatch_results"]["owner_C"]["receipt_status"], "skipped_disabled")
-        self.assertFalse(rtgr.receipts_db_path_for(no_persist_db).exists())
+        self.assertEqual(data1["dispatch_results"]["owner_C"]["receipt_status"], "read_only_not_persisted")
+        self.assertFalse(self.session_db.exists())
+        self.assertFalse(rtgr.receipts_db_path_for(self.session_db).exists())
+        self.assertEqual(self._receipt_rows(), [])
 
-        # 2) Explicit --session-db persists receipt into isolated ledger
+        # Production release-train receipt reuse MUST NOT see any forged receipt
+        prompt_c = data1["prompts"]["owner_C"]["prompt"]
+        fp_c = data1["prompts"]["owner_C"]["domain_scope_fingerprint"]
+        self.assertIsNone(
+            rtos.find_reusable_owner_approval_in_receipts(
+                self.session_db,
+                release_sha=pr_sha,
+                expected_owner="C",
+                expected_prompt=prompt_c,
+                owner_prompt_matcher=rte._owner_prompt_matches,
+                base_sha=self.base_sha,
+                domain_scope_fingerprint=fp_c,
+                repo="oahcom/AiMemoryBrainArchitecture",
+            )
+        )
+
+        # 2) Once a trusted dispatcher writes the receipt, CLI read-only lookup reports reusable hit
+        self._persist_trusted_receipt(session_id=sid, prompt=prompt_c, reply=reply)
         buf2 = io.StringIO()
         with contextlib.redirect_stdout(buf2):
             rc2 = preflight.main(
@@ -686,17 +725,15 @@ class PreflightReceiptReuseE2ETest(unittest.TestCase):
                     "2",
                     "--config",
                     str(cfg_file),
-                    "--dispatch",
-                    "--eval-cmd",
-                    eval_cmd,
                     "--session-db",
                     str(self.session_db),
                 ]
             )
         self.assertEqual(rc2, 0)
         data2 = json.loads(buf2.getvalue())
-        self.assertTrue(data2["dispatch_results"]["owner_C"]["receipt_persisted"])
-        self.assertEqual(data2["dispatch_results"]["owner_C"]["verified_conversation_id"], sid)
+        self.assertTrue(data2["reusable_receipts"]["owner_C"]["reusable"])
+        self.assertEqual(data2["reusable_receipts"]["owner_C"]["status"], "hit")
+        self.assertEqual(data2["reusable_receipts"]["owner_C"]["session_id"], sid)
         self.assertEqual(len(self._receipt_rows()), 1)
 
     def test_p1_1_cross_repo_receipt_reuse_rejected_fail_closed(self) -> None:
@@ -733,21 +770,11 @@ class PreflightReceiptReuseE2ETest(unittest.TestCase):
         self.assertNotEqual(fp_a, fp_b)
 
         sid = "88888888-9999-4aaa-8bbb-cccccccccccc"
-        eval_cmd = _write_fake_eval_script(
-            self.root,
-            name="eval_repo_a",
-            replies_by_owner={
-                "C": (
-                    _make_11q_reply("C", pr_sha, verdict="APPROVE", session_id=sid),
-                    f"verified_conversation_id={sid}\n",
-                    0,
-                )
-            },
+        self._persist_trusted_receipt(
+            session_id=sid,
+            prompt=plan_a["prompts"]["owner_C"]["prompt"],
+            reply=_make_11q_reply("C", pr_sha, verdict="APPROVE", session_id=sid),
         )
-        out = preflight.dispatch_preflight_prompts(
-            plan_a, eval_cmd=eval_cmd, session_db=self.session_db, persist_receipts=True
-        )["owner_C"]
-        self.assertTrue(out["receipt_persisted"])
 
         # Same repo HIT (case-insensitive normalization)
         hit_same = rtos.find_reusable_owner_approval_in_receipts(
@@ -817,14 +844,6 @@ class PreflightReceiptReuseE2ETest(unittest.TestCase):
                 self.repo, "C", self.owners_cfg, base_sha=self.base_sha, release_sha=pr_sha, repo="../evil"
             )
         )
-        with self.assertRaises(ValueError):
-            preflight.persist_preflight_owner_receipt(
-                session_db=self.session_db,
-                session_id="99999999-aaaa-4bbb-8ccc-dddddddddddd",
-                prompt=plan_a["prompts"]["owner_C"]["prompt"],
-                reply=_make_11q_reply("C", pr_sha, verdict="APPROVE", session_id=sid),
-                repo=repo_b,
-            )
 
     def test_p1_2_tampered_prompt_text_or_prompt_sha256_mismatch_rejected_fail_closed(self) -> None:
         pr_sha = self._commit_files(
@@ -843,19 +862,10 @@ class PreflightReceiptReuseE2ETest(unittest.TestCase):
             config=self.owners_cfg,
         )
         sid = "12121212-3434-4565-8787-909090909090"
-        eval_cmd = _write_fake_eval_script(
-            self.root,
-            name="eval_tamper",
-            replies_by_owner={
-                "C": (
-                    _make_11q_reply("C", pr_sha, verdict="APPROVE", session_id=sid),
-                    f"verified_conversation_id={sid}\n",
-                    0,
-                )
-            },
-        )
-        preflight.dispatch_preflight_prompts(
-            plan, eval_cmd=eval_cmd, session_db=self.session_db, persist_receipts=True
+        self._persist_trusted_receipt(
+            session_id=sid,
+            prompt=plan["prompts"]["owner_C"]["prompt"],
+            reply=_make_11q_reply("C", pr_sha, verdict="APPROVE", session_id=sid),
         )
         batch_sha = self._commit_files(
             {"crates/mod_b/lib.rs": "pub fn b() -> u32 { 12 }\n"},
@@ -941,32 +951,7 @@ class PreflightReceiptReuseE2ETest(unittest.TestCase):
         )
         cfg_file = self.repo / "scripts/ci/config/release-owners.json"
 
-        # 1) Without --allow-orphan-paths -> strict Fail-Closed exit 1
-        buf_strict = io.StringIO()
-        with contextlib.redirect_stdout(buf_strict):
-            rc_strict = preflight.main(
-                [
-                    "--repo-root",
-                    str(self.repo),
-                    "--pr",
-                    "601",
-                    "--base",
-                    self.base_sha,
-                    "--head",
-                    orphan_sha,
-                    "--layer",
-                    "2",
-                    "--config",
-                    str(cfg_file),
-                ]
-            )
-        self.assertEqual(rc_strict, 1)
-        strict_plan = json.loads(buf_strict.getvalue())
-        self.assertFalse(strict_plan["orphan_check_passed"])
-        self.assertEqual(strict_plan["orphan_paths"], ["unmapped-dir/mystery.txt"])
-        self.assertIsNone(strict_plan["orphan_fallback_owner"])
-
-        # 2) With --allow-orphan-paths -> MUST route to Chief Owner A (domain_scoped=False, no fp)
+        # 1) Default behavior (no flags) -> safe fallback to Chief Owner A (exit 0, domain_scoped=False, no fp)
         buf_plan = io.StringIO()
         with contextlib.redirect_stdout(buf_plan):
             rc_plan = preflight.main(
@@ -983,13 +968,13 @@ class PreflightReceiptReuseE2ETest(unittest.TestCase):
                     "2",
                     "--config",
                     str(cfg_file),
-                    "--allow-orphan-paths",
                     "--include-prompts",
                 ]
             )
         self.assertEqual(rc_plan, 0)
         orphan_plan = json.loads(buf_plan.getvalue())
         self.assertTrue(orphan_plan["orphan_check_passed"])
+        self.assertEqual(orphan_plan["orphan_paths"], ["unmapped-dir/mystery.txt"])
         self.assertEqual(orphan_plan["orphan_fallback_owner"], "A")
         self.assertIn("owner_A", orphan_plan["prompts"])
         entry_a = orphan_plan["prompts"]["owner_A"]
@@ -1001,7 +986,33 @@ class PreflightReceiptReuseE2ETest(unittest.TestCase):
         self.assertNotIn("Domain Scope Fingerprint", entry_a["prompt"])
         self.assertIn("unmapped-dir/mystery.txt", entry_a["prompt"])
 
-        # 3) --allow-orphan-paths --dispatch with Chief Owner A REJECT -> MUST exit 1
+        # 2) Explicit --strict-orphans -> Fail-Closed exit 1
+        buf_strict = io.StringIO()
+        with contextlib.redirect_stdout(buf_strict):
+            rc_strict = preflight.main(
+                [
+                    "--repo-root",
+                    str(self.repo),
+                    "--pr",
+                    "601",
+                    "--base",
+                    self.base_sha,
+                    "--head",
+                    orphan_sha,
+                    "--layer",
+                    "2",
+                    "--config",
+                    str(cfg_file),
+                    "--strict-orphans",
+                ]
+            )
+        self.assertEqual(rc_strict, 1)
+        strict_plan = json.loads(buf_strict.getvalue())
+        self.assertFalse(strict_plan["orphan_check_passed"])
+        self.assertEqual(strict_plan["orphan_paths"], ["unmapped-dir/mystery.txt"])
+        self.assertIsNone(strict_plan["orphan_fallback_owner"])
+
+        # 3) Default --dispatch with Chief Owner A REJECT -> MUST exit 1
         sid_rej = "abababab-cdcd-4efe-8123-456789abcdef"
         eval_rej = _write_fake_eval_script(
             self.root,
@@ -1037,7 +1048,6 @@ class PreflightReceiptReuseE2ETest(unittest.TestCase):
                     "2",
                     "--config",
                     str(cfg_file),
-                    "--allow-orphan-paths",
                     "--dispatch",
                     "--eval-cmd",
                     eval_rej,
@@ -1048,7 +1058,7 @@ class PreflightReceiptReuseE2ETest(unittest.TestCase):
         self.assertEqual(rc_rej, 1)
         self.assertEqual(self._receipt_rows(), [])
 
-        # 4) --allow-orphan-paths --dispatch with Chief Owner A APPROVE -> exit 0, NEVER persisted
+        # 4) Default --dispatch with Chief Owner A APPROVE -> exit 0, NEVER persisted
         sid_ok = "cdcdcdcd-efef-4123-8456-789abcdef012"
         eval_ok = _write_fake_eval_script(
             self.root,
@@ -1077,7 +1087,6 @@ class PreflightReceiptReuseE2ETest(unittest.TestCase):
                     "2",
                     "--config",
                     str(cfg_file),
-                    "--allow-orphan-paths",
                     "--dispatch",
                     "--eval-cmd",
                     eval_ok,
@@ -1093,6 +1102,41 @@ class PreflightReceiptReuseE2ETest(unittest.TestCase):
         self.assertFalse(res_a["receipt_persisted"])
         self.assertEqual(res_a["receipt_status"], "skipped_chief_owner")
         self.assertEqual(self._receipt_rows(), [])
+
+    def test_p1_3_base_and_head_option_injection_rejected_fail_closed(self) -> None:
+        cfg_file = self.repo / "scripts/ci/config/release-owners.json"
+        pwned = self.root / "pwned_git_diff.txt"
+        injected = f"--output={pwned}"
+
+        with self.assertRaises(ValueError):
+            preflight._git_changed_files(self.repo, injected, self.base_sha)
+        with self.assertRaises(ValueError):
+            preflight._git_changed_files(self.repo, self.base_sha, injected)
+        with self.assertRaises(ValueError):
+            preflight._git_diff_stat(self.repo, injected, self.base_sha)
+        with self.assertRaises(ValueError):
+            preflight._git_diff_stat(self.repo, self.base_sha, injected)
+        self.assertFalse(pwned.exists())
+
+        for base_arg, head_arg in ((injected, self.base_sha), (self.base_sha, injected)):
+            buf_err = io.StringIO()
+            with contextlib.redirect_stderr(buf_err):
+                rc = preflight.main(
+                    [
+                        "--repo-root",
+                        str(self.repo),
+                        "--pr",
+                        "999",
+                        f"--base={base_arg}",
+                        f"--head={head_arg}",
+                        "--layer",
+                        "2",
+                        "--config",
+                        str(cfg_file),
+                    ]
+                )
+            self.assertEqual(rc, 2)
+            self.assertFalse(pwned.exists())
 
     def test_p2_1_malformed_sqlite_corrupted_archive_and_missing_fields_fail_closed(self) -> None:
         pr_sha = self._commit_files(
@@ -1113,22 +1157,11 @@ class PreflightReceiptReuseE2ETest(unittest.TestCase):
         fp = plan["prompts"]["owner_C"]["domain_scope_fingerprint"]
         prompt_c = plan["prompts"]["owner_C"]["prompt"]
         sid = "efefefef-1212-4343-8565-787878787878"
-        eval_cmd = _write_fake_eval_script(
-            self.root,
-            name="eval_corrupt",
-            replies_by_owner={
-                "C": (
-                    _make_11q_reply("C", pr_sha, verdict="APPROVE", session_id=sid),
-                    f"verified_conversation_id={sid}\n",
-                    0,
-                )
-            },
+        archive_file = self._persist_trusted_receipt(
+            session_id=sid,
+            prompt=prompt_c,
+            reply=_make_11q_reply("C", pr_sha, verdict="APPROVE", session_id=sid),
         )
-        out = preflight.dispatch_preflight_prompts(
-            plan, eval_cmd=eval_cmd, session_db=self.session_db, persist_receipts=True
-        )["owner_C"]
-        self.assertTrue(out["receipt_persisted"])
-        archive_file = Path(out["archive_path"])
         r_db = rtgr.receipts_db_path_for(self.session_db)
 
         def _lookup() -> object:
