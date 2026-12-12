@@ -182,6 +182,100 @@ class TestPrIssueBindingUnit(unittest.TestCase):
         prs_empty_repo = _build_replayed_candidate_prs(replayed, "release/2026-12-12", {}, CandidatePR, repo_name="")
         self.assertEqual(prs_empty_repo[0].closing_issues, [])
 
+    def test_closing_issue_ref_without_repo_or_url_fails_closed_when_repo_non_empty(self) -> None:
+        verifier_calls: List[int] = []
+
+        def fake_verifier(issue_num: int) -> tuple[bool, str]:
+            verifier_calls.append(issue_num)
+            return (False, "not_found")
+
+        ok, reason = verify_pr_issue_binding(
+            pr_number=510,
+            body="",
+            closing_issue_refs=[{"number": 999}],
+            repo_name=REPO,
+            issue_verifier=fake_verifier,
+        )
+        self.assertFalse(ok)
+        self.assertIn("missing_linked_issue", reason)
+        self.assertEqual(verifier_calls, [])
+
+        # With matching text ref, missing identity in closing_issue_refs must NOT short-circuit past issue_verifier
+        ok2, reason2 = verify_pr_issue_binding(
+            pr_number=511,
+            body="Closes #999",
+            closing_issue_refs=[{"number": 999}],
+            repo_name=REPO,
+            issue_verifier=fake_verifier,
+        )
+        self.assertFalse(ok2)
+        self.assertIn("linked_issue_not_found_or_is_pr", reason2)
+        self.assertEqual(verifier_calls, [999])
+
+    def test_issue_verifier_does_not_negative_cache_transient_gone_or_410_request_id(self) -> None:
+        gh = GitHubCLI(REPO)
+        attempts: Dict[int, int] = {501: 0, 502: 0, 503: 0, 504: 0}
+
+        def fake_retry(args: List[str], **_kwargs: Any) -> str:
+            issue_num = int(args[-1].rsplit("/", 1)[-1])
+            attempts[issue_num] += 1
+            if issue_num == 501:
+                if attempts[501] == 1:
+                    raise RuntimeError("Post https://api.github.com/repos/...: connection gone")
+                return json.dumps({"number": 501, "state": "open"})
+            if issue_num == 502:
+                if attempts[502] == 1:
+                    raise RuntimeError("HTTP 502 Bad Gateway (request-id: 41099)")
+                return json.dumps({"number": 502, "state": "open"})
+            if issue_num == 503:
+                raise RuntimeError("gh: This issue was deleted (HTTP 410)")
+            if issue_num == 504:
+                raise RuntimeError("gh: Not Found (HTTP 404)")
+            raise AssertionError(f"Unexpected args: {args}")
+
+        with mock.patch.object(gh, "_run_with_transient_retry", side_effect=fake_retry):
+            verifier = make_github_issue_verifier(gh)
+            assert verifier is not None
+
+            # Transient errors containing "gone" or "410" must NOT be negative-cached and must recover on retry
+            self.assertEqual(verifier(501), (False, "api_error:RuntimeError"))
+            self.assertEqual(verifier(501), (True, "ok"))
+            self.assertEqual(attempts[501], 2)
+
+            self.assertEqual(verifier(502), (False, "api_error:RuntimeError"))
+            self.assertEqual(verifier(502), (True, "ok"))
+            self.assertEqual(attempts[502], 2)
+
+            # Explicit HTTP 410 and HTTP 404 ARE negative-cached
+            self.assertEqual(verifier(503), (False, "not_found"))
+            self.assertEqual(verifier(503), (False, "not_found"))
+            self.assertEqual(attempts[503], 1)
+
+            self.assertEqual(verifier(504), (False, "not_found"))
+            self.assertEqual(verifier(504), (False, "not_found"))
+            self.assertEqual(attempts[504], 1)
+
+    def test_replayed_candidate_prs_filters_cross_repo_and_unattributed_closing_refs(self) -> None:
+        replayed = [{
+            "replayed_sha": "e" * 40,
+            "pr_meta": {
+                "number": 778,
+                "title": "feat: replayed with mixed closing refs",
+                "headRefOid": "e" * 40,
+                "createdAt": "2026-12-12T01:00:00Z",
+                "body": "",
+                "closingIssuesReferences": [
+                    {"number": 41, "repository": {"nameWithOwner": "other/repo"}},
+                    {"number": 42, "url": "https://github.com/other/repo/issues/42"},
+                    {"number": 43},
+                    {"number": 88, "repository": {"nameWithOwner": REPO}},
+                    {"number": 89, "url": f"https://github.com/{REPO}/issues/89"},
+                ],
+            },
+        }]
+        prs = _build_replayed_candidate_prs(replayed, "release/2026-12-12", {}, CandidatePR, repo_name=REPO)
+        self.assertEqual(prs[0].closing_issues, [88, 89])
+
     def test_zero_issue_pr_is_blocked_fail_closed(self) -> None:
         prs = [
             _make_pr(4046, title="fix(bmcp): align crosswalk", body="no-issue-required\nRelated issue(s): NONE"),

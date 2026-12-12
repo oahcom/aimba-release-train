@@ -72,7 +72,10 @@ class FakeBatchGitHub:
 
     def get_pr_metadata_for_integration_audit(self, pr_number: int) -> Dict[str, Any]:
         meta = dict(self.pr_meta_by_number[pr_number])
-        meta.setdefault("closingIssuesReferences", [{"number": 9000 + pr_number}])
+        meta.setdefault(
+            "closingIssuesReferences",
+            [{"number": 9000 + pr_number, "repository": {"nameWithOwner": "oahcom/AiMemoryBrainArchitecture"}}],
+        )
         return meta
 
     def get_check_runs(self, sha: str) -> List[Dict[str, Any]]:

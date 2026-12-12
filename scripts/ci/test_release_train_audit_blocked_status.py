@@ -151,7 +151,7 @@ class ReleaseTrainAuditBlockedStatusTests(unittest.TestCase):
                 "comments": [],
                 "labels": [],
                 "statusCheckRollup": [],
-                "closingIssuesReferences": [{"number": 93051}],
+                "closingIssuesReferences": [{"number": 93051, "repository": {"nameWithOwner": "oahcom/AiMemoryBrainArchitecture"}}],
             }
 
             buf = io.StringIO()

@@ -219,7 +219,7 @@ class TestHolEmptyPrefixFallback(unittest.TestCase):
             "labels": [],
             "comments": [],
             "statusCheckRollup": [],
-            "closingIssuesReferences": [{"number": 9000 + pr_num}],
+            "closingIssuesReferences": [{"number": 9000 + pr_num, "repository": {"nameWithOwner": "oahcom/AiMemoryBrainArchitecture"}}],
         }
 
     def _create_open_pr(self, pr_num: int, filename: str, created_idx: int) -> CandidatePR:

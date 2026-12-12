@@ -15,7 +15,7 @@ if _CI_DIR not in sys.path:
 sys.modules.setdefault("release_train_issue_close", sys.modules[__name__])
 sys.modules.setdefault("scripts.ci.release_train_issue_close", sys.modules[__name__])
 
-from gh_transient_retry import is_not_found_error
+from gh_transient_retry import is_not_found_error, is_rate_limit_error, is_transient_error
 
 _ISSUE_URL_RE = re.compile(
     r"https?://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/issues/(\d+)\b",
@@ -32,6 +32,20 @@ _HTML_COMMENT_RE = re.compile(r"<!--[\s\S]*?-->")
 _HTML_COMMENT_UNCLOSED_RE = re.compile(r"<!--[\s\S]*\Z")
 _FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 _INLINE_CODE_RE = re.compile(r"(`+)[\s\S]*?\1")
+_HTTP_404_RE = re.compile(r"\b(?:http\s*404|404\s+not\s+found)\b", re.IGNORECASE)
+_HTTP_410_RE = re.compile(r"\b(?:http\s*410|410\s+gone)\b", re.IGNORECASE)
+_NON_404_410_HTTP_STATUS_RE = re.compile(r"\bhttp\s*(?!404\b|410\b)[45]\d{2}\b", re.IGNORECASE)
+
+
+def _is_permanent_missing_issue_error(message: str) -> bool:
+    """Return True only for explicit HTTP 404/410 responses without transient/5xx/other-4xx errors."""
+    text = (message or "").strip()
+    if not text:
+        return False
+    err = RuntimeError(text)
+    if _NON_404_410_HTTP_STATUS_RE.search(text) or is_transient_error(err) or is_rate_limit_error(err):
+        return False
+    return bool(_HTTP_404_RE.search(text) or _HTTP_410_RE.search(text))
 
 
 def _strip_markdown_non_prose(text: str) -> str:
@@ -137,7 +151,7 @@ def make_github_issue_verifier(gh: Any) -> Optional[Callable[[int], Tuple[bool, 
             out = retry_fn(["gh", "api", f"repos/{repo_name}/issues/{issue_number}"])
         except RuntimeError as exc:
             msg = str(exc)
-            if is_not_found_error(msg) or "410" in msg or "gone" in msg.lower():
+            if _is_permanent_missing_issue_error(msg):
                 cache[issue_number] = (False, "not_found")
                 return cache[issue_number]
             return False, f"api_error:{type(exc).__name__}"
@@ -180,12 +194,9 @@ def verify_pr_issue_binding(
             verified_closing.append(num)
     if verified_closing:
         return True, f"linked_issue:#{verified_closing[0]}"
-    raw_text_refs = _parse_text_issue_refs(title or "", target_repo) + [
-        n for n in _parse_text_issue_refs(body or "", target_repo)
-    ]
-    candidates = list(dict.fromkeys(n for n in raw_text_refs if n != excluded))
+    candidates = extract_linked_issue_numbers(title, body, repo_name=target_repo, pr_number=pr_number)
     if not candidates:
-        if excluded is not None and excluded in raw_text_refs:
+        if excluded is not None and excluded in extract_linked_issue_numbers(title, body, repo_name=target_repo):
             return False, f"missing_linked_issue: PR #{excluded} cannot reference itself as an issue"
         return False, "missing_linked_issue: PR title/body must reference at least one same-repo issue"
     if issue_verifier is None:
@@ -231,11 +242,9 @@ def _url_matches_target_repo(raw_url: Any, target_repo: str) -> bool:
 def _parse_closing_issue_refs(refs: Any, repo_name: str) -> List[int]:
     """Parse same-repo closing issue numbers from GraphQL ``closingIssuesReferences`` (Fail-Closed).
 
-    When ``ref`` includes ``repository``, it must resolve to a complete ``owner/name``
-    (via ``nameWithOwner`` or ``owner.login`` + ``name``) matching ``repo_name``
-    case-insensitively; missing or malformed repository fields are skipped Fail-Closed.
-    When ``ref`` includes ``url``, its ``/{owner}/{repo}/...`` path prefix must also
-    match ``repo_name`` case-insensitively.
+    When ``repo_name`` is non-empty, each entry must carry at least one valid repo-identity
+    field (``repository`` or ``url``) matching ``repo_name`` case-insensitively; entries
+    missing both identity fields or with malformed/mismatched fields are skipped Fail-Closed.
     """
     if not isinstance(refs, list):
         return []
@@ -244,11 +253,15 @@ def _parse_closing_issue_refs(refs: Any, repo_name: str) -> List[int]:
     for ref in refs:
         if not isinstance(ref, dict):
             continue
-        if "repository" in ref:
+        has_repo = "repository" in ref
+        has_url = "url" in ref
+        if target_repo and not (has_repo or has_url):
+            continue
+        if has_repo:
             full_repo = _extract_repo_full_name(ref.get("repository"))
             if not target_repo or not full_repo or full_repo != target_repo:
                 continue
-        if "url" in ref:
+        if has_url:
             if not target_repo or not _url_matches_target_repo(ref.get("url"), target_repo):
                 continue
         num = ref.get("number")
