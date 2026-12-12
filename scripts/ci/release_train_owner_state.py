@@ -211,6 +211,7 @@ def _scan_chatgpt_jobs_canonical(
     if not session_db.is_file() or session_db.stat().st_size == 0:
         return [], False
     verify_fn = verify_owner_session_fn or verify_owner_session_in_sqlite
+    needle = scope_match[1] if scope_match is not None else release_sha
     records: List[_VerdictRecord] = []
     try:
         con = sqlite3.connect(f"file:{session_db}?mode=ro", uri=True, timeout=5.0)
@@ -224,12 +225,9 @@ def _scan_chatgpt_jobs_canonical(
             ts_expr = f"COALESCE({', '.join(f"NULLIF({c}, '')" for c in ts_cols)})" if ts_cols else "NULL"
             rows = con.execute(
                 f"SELECT rowid,operation,conversation_id,status,arguments_json,result_json,{ts_expr} "
-                "FROM chatgpt_jobs "
-                "WHERE status = 'succeeded' "
-                "AND operation IN ('session.send','session.create') "
-                "AND instr(arguments_json, ?) > 0 "
-                "ORDER BY rowid DESC",
-                (release_sha,),
+                "FROM chatgpt_jobs WHERE status = 'succeeded' AND operation IN ('session.send','session.create') "
+                "AND instr(arguments_json, ?) > 0 ORDER BY rowid DESC",
+                (needle,),
             ).fetchall()
         finally:
             con.close()
