@@ -20,7 +20,11 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 try:
-    from .gh_transient_retry import is_not_found_error, run_with_transient_retry
+    from .gh_transient_retry import (
+        RateLimitExceededError,
+        is_not_found_error,
+        run_with_transient_retry,
+    )
     from .release_train_boarding_eval import (
         _MAX_VALID_PID,
         _is_pid_alive,
@@ -29,11 +33,16 @@ try:
         evaluate_pr_boarding,
     )
     from .release_train_common import extract_pr_comment_bodies
+    from .release_train_promotion_isolation import CIQueueTimeoutError
 except ImportError:
     _ci_dir = str(Path(__file__).resolve().parent)
     if _ci_dir not in sys.path:
         sys.path.insert(0, _ci_dir)
-    from gh_transient_retry import is_not_found_error, run_with_transient_retry
+    from gh_transient_retry import (
+        RateLimitExceededError,
+        is_not_found_error,
+        run_with_transient_retry,
+    )
     from release_train_boarding_eval import (
         _MAX_VALID_PID,
         _is_pid_alive,
@@ -42,9 +51,10 @@ except ImportError:
         evaluate_pr_boarding,
     )
     from release_train_common import extract_pr_comment_bodies
+    from release_train_promotion_isolation import CIQueueTimeoutError
 
 DEFAULT_STATUS_FILE = "/var/lib/aimba-release-train/status.json"
-MAX_LOCK_HOLD_SECONDS = 5400
+MAX_LOCK_HOLD_SECONDS = 12600
 NON_SUCCESS_TRAIN_STATES = frozenset({"blocked", "failed", "aborted", "interrupted"})
 
 
@@ -480,9 +490,14 @@ class _TrainStatusScope:
 
     def _resolve_exit_final(self, active_exc: Any) -> Optional[Dict[str, Any]]:
         if active_exc is not None:
-            exc_state = str(getattr(active_exc, "train_state", "") or "").strip() or (
-                "interrupted" if isinstance(active_exc, KeyboardInterrupt) else "failed"
-            )
+            exc_state = str(getattr(active_exc, "train_state", "") or "").strip()
+            if not exc_state:
+                if isinstance(active_exc, KeyboardInterrupt):
+                    exc_state = "interrupted"
+                elif isinstance(active_exc, (CIQueueTimeoutError, RateLimitExceededError)):
+                    exc_state = "blocked"
+                else:
+                    exc_state = "failed"
             return {"state": exc_state, "phase": exc_state, "error": str(active_exc)}
         if self.finished:
             return self.final
