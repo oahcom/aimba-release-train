@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from release_train_issue_close import make_github_issue_verifier
 
 
 @dataclass(frozen=True)
@@ -137,7 +138,14 @@ def stage_preflight_and_branch(
             ug.active_required = rt.load_required_checks()
             release_guard.callback(ug.unlock_if_unpromoted)
     prs = gh.list_ready_prs(today_branch=tb if sel.today_branch_exists else None)
-    elig, skip = rt.select_eligible_prs(prs, require_review_evidence=cfg.require_review_evidence, session_verifier=sv)
+    elig, skip = rt.select_eligible_prs(
+        prs,
+        require_review_evidence=cfg.require_review_evidence,
+        session_verifier=sv,
+        require_linked_issue=True,
+        issue_verifier=make_github_issue_verifier(gh),
+        repo_name=cfg.repo,
+    )
     return PreflightContext(cfg, gh, sel, td, tnow, tb, nb, rt.daily_release_tag(tnow), sel.today_branch_exists, sv, isv, tuple(elig), tuple(skip)), ug
 
 
