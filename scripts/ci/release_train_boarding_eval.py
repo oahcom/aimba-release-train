@@ -23,7 +23,7 @@ except ImportError:
         sys.path.insert(0, _ci_dir)
     from release_train_common import extract_pr_comment_bodies
 
-MAX_LOCK_HOLD_SECONDS = 5400
+MAX_LOCK_HOLD_SECONDS = 12600
 _MAX_VALID_PID = (1 << 31) - 1
 
 _TRAIN_STATE_ACTIONS: Dict[str, str] = {
