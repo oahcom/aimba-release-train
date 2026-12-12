@@ -52,9 +52,17 @@ except ImportError:
         sanitize_path_for_prompt,
     )
 try:
-    from scripts.ci.release_train_drift_gate import log_domain_prompt_scope, scope_owner_review_context
+    from scripts.ci.release_train_drift_gate import (
+        compute_owner_domain_scope_fingerprint,
+        log_domain_prompt_scope,
+        scope_owner_review_context,
+    )
 except ImportError:
-    from release_train_drift_gate import log_domain_prompt_scope, scope_owner_review_context  # type: ignore[no-redef]
+    from release_train_drift_gate import (  # type: ignore[no-redef]
+        compute_owner_domain_scope_fingerprint,
+        log_domain_prompt_scope,
+        scope_owner_review_context,
+    )
 try:
     from scripts.ci.release_train_prompt_budget import enforce_owner_prompt_byte_budget
 except ImportError:
@@ -265,6 +273,7 @@ def build_owner_review_prompt(
     domain_scoped: bool = False,
     base_sha: str | None = None,
     slim_prompt: bool = False,
+    domain_scope_fingerprint: str | None = None,
 ) -> str:
     """Build a self-contained cold-start ChatGPT prompt prepending Global Contract v2 and the owner baseline prompt.
 
@@ -348,12 +357,27 @@ def build_owner_review_prompt(
             "- If any included PR in this batch has a real defect or material unverified risk, output `verdict: REJECT` and cite the exact offending positive PR number(s) from `Included PRs` in `rejected_prs` (which isolates only the offending PR(s) and git-conflicting dependents so unrelated passing PRs can still promote); NEVER output `verdict: REJECT` with `rejected_prs: none` or `[]`.\n\n"
         )
 
+    effective_scope_fp = domain_scope_fingerprint
+    if not is_chief and effective_scope_fp is None and base_sha:
+        effective_scope_fp = compute_owner_domain_scope_fingerprint(
+            repo_root,
+            owner_id,
+            config,
+            base_sha=base_sha,
+            release_sha=release_sha,
+            changed_files=changed_files,
+        )
     header_block = (
         f"# {stage_label}\n"
         f"- Role: Owner {owner_id} — {role}\n"
         f"- Candidate Branch: `{release_branch}`\n"
         f"- Candidate HEAD SHA (must match verbatim): `{release_sha}`\n"
         + (f"- Exact Diff Range (`base..head`): `{base_sha}..{release_sha}`\n" if base_sha else "")
+        + (
+            f"- Domain Scope Fingerprint (`base..head`): `{effective_scope_fp}`\n"
+            if (not is_chief and effective_scope_fp)
+            else ""
+        )
         + f"- Included PRs: {pr_list}\n\n"
         + f"{_build_release_train_context_line(release_branch=release_branch, pr_numbers=pr_numbers, integrated_pr_numbers=integrated_pr_numbers, baseline_only=baseline_only, partial_batch=partial_batch, source_release_branch=source_release_branch)}"
     )

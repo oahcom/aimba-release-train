@@ -48,7 +48,7 @@ _GEMINI_TRANSIENT_REPLY_RES = (
     re.compile(r"\b(?:gemini_task_limit|resource_exhausted)\b", re.IGNORECASE),
 )
 _PROMPT_APPROVAL_OWNER_RE = re.compile(
-    r"(?:^\s*owner\s*:\s*([A-I])\b|^\s*[-*#]*\s*Role\s*:\s*Owner\s+([A-I])\b)",
+    r"(?:^\s*owner\s*:\s*([A-K])\b|^\s*[-*#]*\s*Role\s*:\s*Owner\s+([A-K])\b)",
     re.IGNORECASE | re.MULTILINE,
 )
 _PROMPT_APPROVAL_SHA_RE = re.compile(
