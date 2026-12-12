@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 import urllib.parse
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 _CI_DIR = str(Path(__file__).resolve().parent)
 if _CI_DIR not in sys.path:
@@ -15,6 +16,154 @@ sys.modules.setdefault("release_train_issue_close", sys.modules[__name__])
 sys.modules.setdefault("scripts.ci.release_train_issue_close", sys.modules[__name__])
 
 from gh_transient_retry import is_not_found_error
+
+_ISSUE_URL_RE = re.compile(
+    r"https?://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/issues/(\d+)\b",
+    re.IGNORECASE,
+)
+_ISSUE_KEYWORD_CLAUSE_RE = re.compile(
+    r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|refs?|references|part\s+of|issues?|tracks?|tracking|relat(?:es?|ed)\s+to)\b"
+    r"(?:\s*[:=]\s*|\s+)"
+    r"(`?(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#\d+`?(?:\s*(?:,|&|\band\b)\s*`?(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#\d+`?)*)",
+    re.IGNORECASE,
+)
+_ISSUE_TOKEN_RE = re.compile(r"(?:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+))?#(\d+)\b")
+
+
+def _parse_text_issue_refs(text: str, target_repo: str) -> List[int]:
+    """Extract same-repo issue numbers from explicit keyword refs and full GitHub issue URLs."""
+    found: List[int] = []
+    if not text:
+        return found
+    for url_match in _ISSUE_URL_RE.finditer(text):
+        if target_repo and not _url_matches_target_repo(url_match.group(0), target_repo):
+            continue
+        num = int(url_match.group(2))
+        if num > 0 and num not in found:
+            found.append(num)
+    for clause_match in _ISSUE_KEYWORD_CLAUSE_RE.finditer(text):
+        for ref_repo, raw_num in _ISSUE_TOKEN_RE.findall(clause_match.group(1)):
+            if ref_repo and target_repo and ref_repo.strip().lower() != target_repo:
+                continue
+            num = int(raw_num)
+            if num > 0 and num not in found:
+                found.append(num)
+    return found
+
+
+def extract_linked_issue_numbers(
+    title: str = "",
+    body: str = "",
+    *,
+    repo_name: str = "",
+    closing_issue_refs: Any = None,
+    pr_number: Optional[int] = None,
+) -> List[int]:
+    """Extract deduplicated same-repo issue numbers from GraphQL refs and PR title/body."""
+    target_repo = str(repo_name or "").strip().lower()
+    excluded = pr_number if isinstance(pr_number, int) and not isinstance(pr_number, bool) and pr_number > 0 else None
+    ordered: List[int] = []
+    for num in _parse_closing_issue_refs(closing_issue_refs, target_repo):
+        if num != excluded and num not in ordered:
+            ordered.append(num)
+    for chunk in (title or "", body or ""):
+        for num in _parse_text_issue_refs(chunk, target_repo):
+            if num != excluded and num not in ordered:
+                ordered.append(num)
+    return ordered
+
+
+def _extract_enrichment_issue_fields(details: Dict[str, Any], repo_name: str, pr_number: int) -> Tuple[str, List[int]]:
+    """Validate and extract PR body and same-repo closing issue numbers from enrichment payload."""
+    raw_body = details.get("body")
+    if raw_body is not None and not isinstance(raw_body, str):
+        raise ValueError(f"Malformed body for PR #{pr_number}: expected string or null")
+    return raw_body or "", _parse_closing_issue_refs(details.get("closingIssuesReferences"), repo_name)
+
+
+def make_github_issue_verifier(gh: Any) -> Optional[Callable[[int], Tuple[bool, str]]]:
+    """Build a memoized Fail-Closed GitHub issue verifier (exists and is not a PR)."""
+    custom = getattr(gh, "verify_issue_exists", None)
+    retry_fn = getattr(gh, "_run_with_transient_retry", None)
+    repo_name = str(getattr(gh, "repo", "") or "").strip()
+    if not callable(custom) and not (callable(retry_fn) and repo_name):
+        return None
+    cache: Dict[int, Tuple[bool, str]] = {}
+
+    def _verify(issue_number: int) -> Tuple[bool, str]:
+        if isinstance(issue_number, bool) or not isinstance(issue_number, int) or issue_number <= 0:
+            return False, "invalid_issue_number"
+        if issue_number in cache:
+            return cache[issue_number]
+        if callable(custom):
+            res = custom(issue_number)
+            result = (bool(res[0]), str(res[1])) if isinstance(res, tuple) and len(res) == 2 else (bool(res), "ok" if res else "not_found")
+            cache[issue_number] = result
+            return result
+        try:
+            out = retry_fn(["gh", "api", f"repos/{repo_name}/issues/{issue_number}"])
+        except RuntimeError as exc:
+            msg = str(exc)
+            if is_not_found_error(msg) or "410" in msg or "gone" in msg.lower():
+                cache[issue_number] = (False, "not_found")
+                return cache[issue_number]
+            return False, f"api_error:{type(exc).__name__}"
+        except Exception as exc:
+            return False, f"api_error:{type(exc).__name__}"
+        try:
+            payload = json.loads(out)
+        except (TypeError, ValueError):
+            return False, "malformed_api_response"
+        if not isinstance(payload, dict):
+            return False, "malformed_api_response"
+        if "pull_request" in payload:
+            cache[issue_number] = (False, "is_pull_request")
+            return cache[issue_number]
+        if payload.get("number") != issue_number:
+            cache[issue_number] = (False, "number_mismatch")
+            return cache[issue_number]
+        cache[issue_number] = (True, "ok")
+        return cache[issue_number]
+
+    return _verify
+
+
+def verify_pr_issue_binding(
+    *,
+    pr_number: int,
+    title: str = "",
+    body: str = "",
+    closing_issues: Sequence[int] = (),
+    closing_issue_refs: Any = None,
+    repo_name: str = "",
+    issue_verifier: Optional[Callable[[int], Tuple[bool, str]]] = None,
+) -> Tuple[bool, str]:
+    """Fail-Closed hard gate: every PR must link >=1 valid same-repo Issue (1 Issue -> N PRs allowed)."""
+    target_repo = str(repo_name or "").strip().lower()
+    excluded = pr_number if isinstance(pr_number, int) and not isinstance(pr_number, bool) and pr_number > 0 else None
+    verified_closing: List[int] = []
+    for num in list(closing_issues) + _parse_closing_issue_refs(closing_issue_refs, target_repo):
+        if isinstance(num, int) and not isinstance(num, bool) and num > 0 and num != excluded and num not in verified_closing:
+            verified_closing.append(num)
+    if verified_closing:
+        return True, f"linked_issue:#{verified_closing[0]}"
+    raw_text_refs = _parse_text_issue_refs(title or "", target_repo) + [
+        n for n in _parse_text_issue_refs(body or "", target_repo)
+    ]
+    candidates = list(dict.fromkeys(n for n in raw_text_refs if n != excluded))
+    if not candidates:
+        if excluded is not None and excluded in raw_text_refs:
+            return False, f"missing_linked_issue: PR #{excluded} cannot reference itself as an issue"
+        return False, "missing_linked_issue: PR title/body must reference at least one same-repo issue"
+    if issue_verifier is None:
+        return False, "linked_issue_verifier_unavailable: cannot verify issue existence without GitHub API verifier"
+    failures: List[str] = []
+    for num in candidates:
+        ok, detail = issue_verifier(num)
+        if ok:
+            return True, f"linked_issue:#{num}"
+        failures.append(f"#{num}({detail})")
+    return False, "linked_issue_not_found_or_is_pr: " + ", ".join(failures)
 
 
 def _extract_repo_full_name(repo_info: Any) -> str:

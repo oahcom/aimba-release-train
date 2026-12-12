@@ -151,6 +151,7 @@ class ReleaseTrainAuditBlockedStatusTests(unittest.TestCase):
                 "comments": [],
                 "labels": [],
                 "statusCheckRollup": [],
+                "closingIssuesReferences": [{"number": 93051}],
             }
 
             buf = io.StringIO()

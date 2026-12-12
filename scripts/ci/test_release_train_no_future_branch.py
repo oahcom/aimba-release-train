@@ -233,6 +233,7 @@ class ReleaseTrainNoFutureBranchTests(unittest.TestCase):
                 checks={c: "success" for c in rt.REQUIRED_CHECKS},
                 is_draft=False,
                 comments=[],
+                closing_issues=[9201],
             )
             ensure_calls: list[tuple[str, str]] = []
             protection_calls: list[tuple[str, bool]] = []
@@ -310,6 +311,7 @@ class ReleaseTrainNoFutureBranchTests(unittest.TestCase):
                 checks={c: "success" for c in rt.REQUIRED_CHECKS},
                 is_draft=False,
                 comments=[],
+                closing_issues=[9202],
             )
             ensure_calls: list[tuple[str, str]] = []
             protection_calls: list[tuple[str, bool]] = []
@@ -413,6 +415,7 @@ class ReleaseTrainNoFutureBranchTests(unittest.TestCase):
                 checks={c: "success" for c in rt.REQUIRED_CHECKS},
                 is_draft=False,
                 comments=[],
+                closing_issues=[9203],
             )
             ensure_calls: list[tuple[str, str]] = []
             protection_calls: list[tuple[str, bool]] = []

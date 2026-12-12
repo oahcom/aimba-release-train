@@ -219,6 +219,7 @@ class TestHolEmptyPrefixFallback(unittest.TestCase):
             "labels": [],
             "comments": [],
             "statusCheckRollup": [],
+            "closingIssuesReferences": [{"number": 9000 + pr_num}],
         }
 
     def _create_open_pr(self, pr_num: int, filename: str, created_idx: int) -> CandidatePR:
@@ -236,6 +237,7 @@ class TestHolEmptyPrefixFallback(unittest.TestCase):
             checks={req: "success" for req in REQUIRED_CHECKS},
             comments=[],
             base_branch="main",
+            closing_issues=[9000 + pr_num],
         )
 
     def _run_e2e(

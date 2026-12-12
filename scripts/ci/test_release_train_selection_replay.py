@@ -76,6 +76,7 @@ class _BareGitHarness:
             "labels": [{"name": lb} for lb in (labels or [])],
             "comments": comments or [],
             "statusCheckRollup": checks or [],
+            "closingIssuesReferences": [{"number": 9000 + pr_num}],
         }
 
 

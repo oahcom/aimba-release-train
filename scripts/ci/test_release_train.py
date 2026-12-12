@@ -277,9 +277,9 @@ class ReleaseTrainTests(unittest.TestCase):
     def test_select_eligible_prs_enforces_review_evidence_and_sorts_oldest_first(self) -> None:
         all_green = {n: "success" for n in REQUIRED_CHECKS}
         prs = [
-            CandidatePR(102, "newer ok", "2222222222222222", "2026-12-04T02:00:00Z", False, [READY_LABEL], all_green, [_ev_comment("2222222222222222")]),
-            CandidatePR(101, "older ok", "1111111111111111", "2026-12-04T01:00:00Z", False, [READY_LABEL], all_green, [_ev_comment("1111111111111111")]),
-            CandidatePR(103, "no evidence", "3333333333333333", "2026-12-04T00:30:00Z", False, [READY_LABEL], all_green, []),
+            CandidatePR(102, "newer ok", "2222222222222222", "2026-12-04T02:00:00Z", False, [READY_LABEL], all_green, [_ev_comment("2222222222222222")], closing_issues=[9102]),
+            CandidatePR(101, "older ok", "1111111111111111", "2026-12-04T01:00:00Z", False, [READY_LABEL], all_green, [_ev_comment("1111111111111111")], closing_issues=[9101]),
+            CandidatePR(103, "no evidence", "3333333333333333", "2026-12-04T00:30:00Z", False, [READY_LABEL], all_green, [], closing_issues=[9103]),
         ]
         eligible, skipped = select_eligible_prs(
             prs,
@@ -1118,6 +1118,7 @@ class ReleaseTrainTests(unittest.TestCase):
                 labels=[READY_LABEL],
                 checks={c: "success" for c in REQUIRED_CHECKS},
                 comments=[ev_comment],
+                closing_issues=[9101],
             )
 
             def run_scenario(scenario_name: str, setup_comments_and_db) -> dict:
@@ -1450,6 +1451,7 @@ class ReleaseTrainTests(unittest.TestCase):
                     })
                     + " -->"
                 ],
+                closing_issues=[9202],
             )
 
             seen_prompts: list[str] = []
@@ -1568,6 +1570,7 @@ class ReleaseTrainTests(unittest.TestCase):
                 labels=[READY_LABEL],
                 checks={c: "success" for c in REQUIRED_CHECKS},
                 comments=[_ev_comment(pr_sha, w=w_sid, r1=r1_sid, r2=r2_sid)],
+                closing_issues=[9303],
             )
             db = root / "work-items-r15a.sqlite3"
             con = sqlite3.connect(str(db))
@@ -2044,6 +2047,7 @@ class ReleaseTrainTests(unittest.TestCase):
                 checks={c: "success" for c in rt.REQUIRED_CHECKS},
                 comments=[],
                 base_branch="main",
+                closing_issues=[9101],
             )
             with (
                 mock.patch.object(rt.GitHubCLI, "_run", new=fake_run),

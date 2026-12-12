@@ -263,7 +263,7 @@ class Fix1CarryoverAncestryTests(unittest.TestCase):
                     return res.stdout
 
                 def get_pr_metadata_for_integration_audit(self, number):
-                    return metas[number]
+                    return {**metas[number], "closingIssuesReferences": [{"number": 9000 + number}]}
 
                 def get_check_runs(self, _sha):
                     return []
@@ -554,7 +554,7 @@ class Fix4BridgeMergeTests(unittest.TestCase):
         _git(work, "push", "-q", "origin", "release/2026-12-10")
         _git(root, "clone", "-q", str(origin), str(clone))
         _git(clone, "config", "user.email", "t@example.invalid"); _git(clone, "config", "user.name", "Test")
-        meta = lambda n, b, s: {"number": n, "state": "MERGED", "mergedAt": "2026-12-09T10:00:00Z", "baseRefName": b, "headRefOid": s, "mergeCommit": {"oid": s}, "comments": [], "title": f"p{n}", "createdAt": "2026-12-09T09:00:00Z"}
+        meta = lambda n, b, s: {"number": n, "state": "MERGED", "mergedAt": "2026-12-09T10:00:00Z", "baseRefName": b, "headRefOid": s, "mergeCommit": {"oid": s}, "comments": [], "title": f"p{n}", "createdAt": "2026-12-09T09:00:00Z", "closingIssuesReferences": [{"number": 9000 + n}]}
         return clone, main_sha, c3, {11: meta(11, "release/2026-12-09", c1), 12: meta(12, "release/2026-12-09", c2), 13: meta(13, "release/2026-12-10", c3)}
 
     def _run_audit(self, clone: Path, main_sha: str, metas: dict, out_shas: dict, *, max_commits: int = 0):
