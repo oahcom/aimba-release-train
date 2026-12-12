@@ -148,12 +148,13 @@ def scope_owner_review_context(
     chief = str(config.get("chief_owner", "A")).strip().upper()
     spec = config["owners"][oid]
     is_chief = (oid == chief) or bool(spec.get("is_chief_owner"))
+    is_cross_cutting = bool(spec.get("cross_cutting"))
     raw_diff_bytes = len((diff_summary or "").encode("utf-8"))
 
-    if is_chief:
+    if is_chief or is_cross_cutting:
         return DomainScopeResult(
             owner_id=oid,
-            is_chief=True,
+            is_chief=is_chief,
             raw_file_count=len(changed_files),
             scoped_file_count=len(changed_files),
             raw_diff_bytes=raw_diff_bytes,
