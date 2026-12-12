@@ -33,6 +33,16 @@ def normalize_changed_path(raw_path: str) -> str:
     return norm.lstrip("/")
 
 
+def _matches_prefix(norm: str, prefix: str) -> bool:
+    """Match a directory or exact path prefix on path-separator boundaries."""
+    p = normalize_changed_path(prefix)
+    if not p:
+        return False
+    if p.endswith("/"):
+        return norm.startswith(p)
+    return norm == p or norm.startswith(p + "/")
+
+
 def sanitize_path_for_prompt(path: str) -> str:
     """Escape newlines, carriage returns, line/paragraph separators, control chars, and backticks."""
     out: list[str] = []
@@ -78,14 +88,66 @@ def map_changed_paths_to_owners(
             oid = str(owner_id).upper()
             if oid == chief:
                 continue
+            if spec.get("cross_cutting"):
+                trigger_exts = tuple(str(ext).lower() for ext in (spec.get("trigger_extensions") or ()))
+                if not trigger_exts or any(lower.endswith(ext) for ext in trigger_exts):
+                    matched_by_owner.setdefault(oid, set()).add(norm)
+                continue
             prefixes = spec.get("path_prefixes") or []
             keywords = spec.get("bilateral_path_keywords") or []
-            if any(norm.startswith(p) for p in prefixes) or any(
+            root_files = {str(f).strip() for f in (spec.get("root_files") or ())}
+            if any(_matches_prefix(norm, p) for p in prefixes) or any(
                 kw.lower() in lower for kw in keywords
-            ):
+            ) or norm in root_files:
                 matched_by_owner.setdefault(oid, set()).add(norm)
 
     return {oid: sorted(matched_by_owner[oid]) for oid in sorted(matched_by_owner)}, chief
+
+
+def find_orphan_paths(
+    changed_paths: Sequence[str],
+    config: Mapping[str, Any],
+) -> list[str]:
+    """Return normalized paths not covered by any concrete (non-cross-cutting) Owner."""
+    owners_map = config["owners"]
+    orphans: set[str] = set()
+    for raw_path in changed_paths:
+        norm = normalize_changed_path(raw_path)
+        if not norm:
+            continue
+        lower = norm.lower()
+        covered = False
+        for spec in owners_map.values():
+            if spec.get("cross_cutting"):
+                continue
+            prefixes = spec.get("path_prefixes") or []
+            keywords = spec.get("bilateral_path_keywords") or []
+            root_files = {str(f).strip() for f in (spec.get("root_files") or ())}
+            if (
+                any(_matches_prefix(norm, p) for p in prefixes)
+                or any(kw.lower() in lower for kw in keywords)
+                or norm in root_files
+            ):
+                covered = True
+                break
+        if not covered:
+            orphans.add(norm)
+    return sorted(orphans)
+
+
+def assert_no_orphan_paths(
+    changed_paths: Sequence[str],
+    config: Mapping[str, Any],
+) -> None:
+    """Fail-Closed guard: raise ValueError if any path lacks a concrete Owner."""
+    orphans = find_orphan_paths(changed_paths, config)
+    if orphans:
+        preview = ", ".join(orphans[:20])
+        suffix = f" (+{len(orphans) - 20} more)" if len(orphans) > 20 else ""
+        raise ValueError(
+            f"Unowned orphan path(s) detected ({len(orphans)}) with no concrete Owner "
+            f"(Fail-Closed): {preview}{suffix}"
+        )
 
 
 def _resolve_effective_impacted_owners(
@@ -298,6 +360,9 @@ def build_stage1_roster_block(
         "- Coordination Rule: `PENDING` means that impacted Owner is queued for independent Stage 1 review "
         "on this exact `release_sha` (not bypassed). Each Stage 1 Owner reviews ONLY the changes within "
         "their own ownership scope and MUST NOT `REJECT` on behalf of another Owner's owned directories. "
+        "Path prefixes are baseline trigger signals only, NEVER visibility boundaries: every Owner is "
+        "responsible for their business domain across the entire repository (cross-module contracts, "
+        "callers, tests, and invariants). "
         "Do NOT `REJECT` merely because another impacted Owner is still `PENDING` or because a non-impacted "
         "Owner is not participating; conversely, NEVER skip or soften a `REJECT` for any real technical, "
         "protocol, architecture, or security defect within your scope."

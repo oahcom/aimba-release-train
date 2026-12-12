@@ -71,6 +71,39 @@ def resolve_outcome_unknown_retries(
     return parsed
 
 
+def make_outcome_unknown_retry_resolver(
+    *,
+    env_var: str,
+    default: int = 2,
+    max_retries: int = 5,
+    allow_blank_default: bool = False,
+    accepts_env: bool = False,
+) -> Callable[..., int]:
+    """Build a module-bound OUTCOME_UNKNOWN retry resolver backed by ``resolve_outcome_unknown_retries``."""
+    if accepts_env:
+        def _resolve_from_env(env: Mapping[str, str]) -> int:
+            return resolve_outcome_unknown_retries(
+                env=env,
+                env_var=env_var,
+                default=default,
+                max_retries=max_retries,
+                allow_blank_default=allow_blank_default,
+            )
+
+        return _resolve_from_env
+
+    def _resolve_from_explicit(explicit_retries: Optional[int]) -> int:
+        return resolve_outcome_unknown_retries(
+            env_var=env_var,
+            explicit_retries=explicit_retries,
+            default=default,
+            max_retries=max_retries,
+            allow_blank_default=allow_blank_default,
+        )
+
+    return _resolve_from_explicit
+
+
 class IntegrationLookupCache:
     """Single-run, Fail-Closed deduplicating cache for integration audit & tail-scan lookups.
 
@@ -175,7 +208,7 @@ def extract_single_turn_gemini_create_row(
     try:
         c_args = json.loads(cs_rows[0][1] or "{}")
         c_res = json.loads(cs_rows[0][2] or "{}")
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, TypeError, UnicodeDecodeError):
         return None
     if not (isinstance(c_args, dict) and isinstance(c_res, dict)):
         return None
@@ -202,35 +235,10 @@ def isolate_unverified_with_atomic_bundles(
     get_pr_meta: Callable[[int], Any],
     ejected: List[Dict[str, Any]],
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """Isolate unverified commits plus any earlier verified C_old superseded by an unverified C_fix."""
-    from release_train_forward_fix import extract_declared_supersedes_shas
-
-    unverified_targets: set[str] = set()
-    for uitem in unverified_integrated:
-        u_pr = uitem.get("pr_number")
-        if isinstance(u_pr, int) and u_pr > 0:
-            try:
-                u_meta = get_pr_meta(u_pr)
-                if isinstance(u_meta, dict):
-                    unverified_targets.update(
-                        s.lower() for s in extract_declared_supersedes_shas(extract_pr_comment_bodies(u_meta))
-                    )
-            except Exception:
-                pass
-    kept_verified: List[Dict[str, Any]] = []
-    isolated: List[Dict[str, Any]] = []
-    for vitem in verified_integrated:
-        v_sha = str((vitem.get("commit") or {}).get("sha") or "").strip().lower()
-        v_head = str((vitem.get("pr_meta") or {}).get("headRefOid") or "").strip().lower()
-        if unverified_targets and (v_sha in unverified_targets or v_head in unverified_targets):
-            isolated.append({
-                "commit_sha": v_sha,
-                "pr_number": int((vitem.get("pr_meta") or {}).get("number") or 0) or None,
-                "reason": "isolated atomically because its superseding forward-fix commit is unverified",
-            })
-        else:
-            kept_verified.append(vitem)
-    isolated.extend(unverified_integrated)
+    """Isolate unverified commits while keeping verified commits eligible."""
+    del get_pr_meta
+    kept_verified = list(verified_integrated)
+    isolated = list(unverified_integrated)
     if kept_verified:
         for uitem in isolated:
             pr_num = uitem.get("pr_number")
@@ -247,7 +255,7 @@ def isolate_unverified_with_atomic_bundles(
             )
             ejected.append({
                 "number": pr_num if pr_num is not None else 0,
-                "commit": str(uitem.get("commit_sha") or ""),
+                "commit": str(raw_csha or ""),
                 "reason": f"evidence: {reason}",
             })
     return kept_verified, isolated

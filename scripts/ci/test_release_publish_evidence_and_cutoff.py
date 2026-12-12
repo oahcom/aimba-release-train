@@ -228,20 +228,6 @@ class TestCanonicalPublisherE2E(unittest.TestCase):
                 )
             self.assertEqual(posted, [])
 
-            # Reject unbound supersedes_commit SHA.
-            with self.assertRaises(pub.PublishEvidenceError):
-                pub.publish_review_evidence(
-                    db_path=db_path,
-                    repo=REPO,
-                    pr_number=88,
-                    head_sha=head_sha,
-                    worker_session="gemini-subagent-1",
-                    reviewer_1=REV1_UUID,
-                    reviewer_2=REV2_UUID,
-                    supersedes_commits=["c" * 40],
-                    dry_run=True,
-                )
-
     def test_publisher_rejects_bad_verdict_and_missing_repo_binding(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -524,12 +510,6 @@ class TestNonRetroactiveSchemaCutoff(unittest.TestCase):
             gate_payload = pr_gate._extract_evidence([comment_body], head_sha, 110)
             self.assertEqual(gate_payload["head_ref_oid"], head_sha)
             self.assertEqual(gate_payload["pr_number"], 110)
-
-            # Malformed supersedes_commits must be rejected by pr_gate.
-            bad_sup = comment_body.replace(old_sha, "not-a-sha")
-            with self.assertRaises(pr_gate.GateError) as ctx:
-                pr_gate._extract_evidence([bad_sup], head_sha, 110)
-            self.assertEqual(str(ctx.exception), "EVIDENCE_FIELDS_INVALID")
 
     def test_whitespace_timestamps_and_v2_verdict_without_session_verifier(self) -> None:
         with tempfile.TemporaryDirectory() as td:

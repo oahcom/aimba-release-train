@@ -111,7 +111,7 @@ class ReleaseTrainAuditBlockedStatusTests(unittest.TestCase):
                     "--session-db", str(db),
                 ])
 
-            self.assertEqual(rc, 1)
+            self.assertEqual(rc, rt.BLOCKED_EXIT_CODE)
             payload = json.loads(buf.getvalue())
             self.assertEqual(payload["status"], "blocked")
             self.assertTrue(payload["blocked"])
@@ -179,7 +179,7 @@ class ReleaseTrainAuditBlockedStatusTests(unittest.TestCase):
                     "--session-db", str(db),
                 ])
 
-            self.assertEqual(rc, 1)
+            self.assertEqual(rc, rt.BLOCKED_EXIT_CODE)
             payload = json.loads(buf.getvalue())
             self.assertEqual(payload["status"], "blocked")
             self.assertTrue(payload["blocked"])
@@ -235,7 +235,7 @@ class ReleaseTrainAuditBlockedStatusTests(unittest.TestCase):
                     "--session-db", str(db),
                 ])
 
-            self.assertEqual(rc, 1)
+            self.assertEqual(rc, rt.BLOCKED_EXIT_CODE)
             payload = json.loads(buf.getvalue())
             self.assertEqual(payload["status"], "blocked")
             self.assertIn("audit error: gh 502 bad gateway", payload["blocking_reason"])
@@ -329,7 +329,7 @@ class ReleaseTrainAuditBlockedStatusTests(unittest.TestCase):
                     "--session-db", str(db),
                 ])
 
-            self.assertEqual(rc, 1)
+            self.assertEqual(rc, rt.BLOCKED_EXIT_CODE)
             payload = json.loads(buf.getvalue())
             self.assertEqual(payload["status"], "blocked")
             self.assertTrue(payload["blocked"])

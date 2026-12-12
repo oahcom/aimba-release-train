@@ -394,13 +394,22 @@ class PrefixBatchPromotionIntegrationTest(unittest.TestCase):
             self.gh, str(self.work), tx, self.lock_path, ("rust-workspace-test",),
             self._write_cp, self._clear_cp, lambda *_a: [], now=self.same_day_now,
         )
-        # main advances to replayed prefix; today_branch MUST stay at C5 without force-push!
+        # main advances to replayed prefix; today_branch converges via merge main without force-push!
         self.assertEqual(self._remote_sha("main"), target_sha)
-        self.assertEqual(self._remote_sha(self.today), self.commits[4])
+        converged_today = self._remote_sha(self.today)
+        self.git.run("fetch", "origin", self.today)
+        parents = self.git.run("rev-list", "--parents", "-n", "1", converged_today).split()[1:]
+        self.assertEqual(parents, [self.commits[4], target_sha])
         force_pushes = [p for p in self.gh.pushes if any("--force" in arg for arg in p)]
         self.assertEqual(force_pushes, [])
         self.assertNotIn((self.today, True), self.gh.unlocks)
         self.assertEqual(self.gh.protections[-1], (self.today, False))
+
+        # Next run after convergence cleanly skips [101, 102] + merge commit and cherry-picks [103, 104] linearly!
+        target2, prs2, state2 = self._run_audit_batch(target_sha, max_commits=2)
+        self.assertEqual([p.number for p in prs2], [103, 104])
+        self.assertEqual(self.git.run("rev-list", "--merges", f"{target_sha}..{target2}"), "")
+        self.assertTrue(state2["partial_batch"])
 
         # Cross-midnight check: past release date keeps today_branch locked after partial batch.
         after_midnight = datetime(2026, 12, 9, 0, 5, tzinfo=CST)
@@ -543,7 +552,10 @@ class PrefixBatchPromotionIntegrationTest(unittest.TestCase):
             self._write_cp, self._clear_cp, lambda *_a: [], now=self.same_day_now,
         )
         self.assertEqual(self._remote_sha("main"), target1)
-        self.assertEqual(self._remote_sha(self.today), self.commits[4])
+        converged_today = self._remote_sha(self.today)
+        self.git.run("fetch", "origin", self.today)
+        parents = self.git.run("rev-list", "--parents", "-n", "1", converged_today).split()[1:]
+        self.assertEqual(parents, [self.commits[4], target1])
         self.assertFalse(any(any("--force" in arg for arg in p) for p in self.gh.pushes))
         self.assertNotIn((self.today, True), self.gh.unlocks)
 
