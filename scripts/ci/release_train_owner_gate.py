@@ -128,37 +128,34 @@ def _sync_staging_branch(
 
 
 def _rehearse_replay_commits(
-    gh: Any,
-    tmpdir: str,
-    r_shas: Sequence[str],
-    last_good_sha: str,
-    fallback_base_sha: Optional[str],
-    today_rehearsal_ref: str,
-) -> bool:
-    """Try cherry-picking r_shas onto last_good_sha, fallback_base_sha, or ahead-only today_rehearsal_ref."""
-    if today_rehearsal_ref and _is_git_ancestor(tmpdir, f"{r_shas[0]}^", last_good_sha) is False:
+    gh: Any, tmpdir: str, r_shas: Sequence[str], last_good_sha: str,
+    fallback_base_sha: Optional[str], today_rehearsal_ref: str, *, defer_today_only: bool = False,
+) -> str:
+    """Rehearse r_shas onto last_good_sha, fallback_base_sha, or ahead-only today_rehearsal_ref."""
+    ahead_of_base = bool(today_rehearsal_ref) and _is_git_ancestor(tmpdir, f"{r_shas[0]}^", last_good_sha) is False
+    if not defer_today_only and ahead_of_base:
         gh._run(["git", "reset", "--hard", today_rehearsal_ref], cwd=tmpdir)
         ok = cherry_pick_replay_commits(tmpdir, r_shas)
         gh._run(["git", "reset", "--hard", last_good_sha], cwd=tmpdir)
-        return ok
+        return "ok" if ok else "conflict"
     gh._run(["git", "reset", "--hard", last_good_sha], cwd=tmpdir)
     ok = cherry_pick_replay_commits(tmpdir, r_shas)
     if not ok and fallback_base_sha and fallback_base_sha != last_good_sha:
         gh._run(["git", "reset", "--hard", fallback_base_sha], cwd=tmpdir)
         ok = cherry_pick_replay_commits(tmpdir, r_shas)
+    if not ok and ahead_of_base:
+        gh._run(["git", "reset", "--hard", today_rehearsal_ref], cwd=tmpdir)
+        ok = cherry_pick_replay_commits(tmpdir, r_shas)
+        gh._run(["git", "reset", "--hard", last_good_sha], cwd=tmpdir)
+        return "deferred" if ok else "conflict"
     gh._run(["git", "reset", "--hard", last_good_sha], cwd=tmpdir)
-    return ok
+    return "ok" if ok else "conflict"
 
 
 def _rehearse_open_prs(
-    gh: Any,
-    tmpdir: str,
-    eligible: Sequence[CandidatePR],
-    today_branch: str,
-    last_good_sha: str,
-    ejected: List[Dict[str, Any]],
-    *,
-    fallback_base_sha: Optional[str] = None,
+    gh: Any, tmpdir: str, eligible: Sequence[CandidatePR], today_branch: str, last_good_sha: str,
+    ejected: List[Dict[str, Any]], *, fallback_base_sha: Optional[str] = None,
+    backlog_ancestor_sha: Optional[str] = None, defer_today_only: bool = False,
 ) -> Tuple[List[CandidatePR], Dict[int, List[str]]]:
     """Phase 1A: fetch PR heads, check TOCTOU, and rehearse atomic linear cherry-picks."""
     rehearsed_prs: List[CandidatePR] = []
@@ -177,7 +174,8 @@ def _rehearse_open_prs(
             )
             effective_today = today_branch
             cand_today_ref = f"refs/remotes/origin/{today_branch}"
-            if _is_git_ancestor(tmpdir, last_good_sha, cand_today_ref) is True:
+            ancestor_ref = backlog_ancestor_sha or last_good_sha
+            if _is_git_ancestor(tmpdir, ancestor_ref, cand_today_ref) is True:
                 today_rehearsal_ref = cand_today_ref
     for pr in eligible:
         gh._git_remote(["fetch", "origin", f"pull/{pr.number}/head:pr-{pr.number}"], cwd=tmpdir)
@@ -195,12 +193,18 @@ def _rehearse_open_prs(
             ejected.append({"number": pr.number, "reason": r_err})
             continue
         replay_shas[pr.number] = r_shas
-        if r_shas and not _rehearse_replay_commits(
-            gh, tmpdir, r_shas, last_good_sha, fallback_base_sha, today_rehearsal_ref,
-        ):
-            gh.eject_pr(pr.number, f"Failed pre-merge rehearsal against {today_branch} (merge conflict)")
-            ejected.append({"number": pr.number, "reason": "pre_merge_rehearsal_conflict"})
-            continue
+        if r_shas:
+            outcome = _rehearse_replay_commits(
+                gh, tmpdir, r_shas, last_good_sha, fallback_base_sha, today_rehearsal_ref,
+                defer_today_only=defer_today_only,
+            )
+            if outcome == "deferred":
+                print(f"[release-train] deferring PR #{pr.number}: awaiting {effective_today} backlog promotion", file=sys.stderr)
+                continue
+            if outcome != "ok":
+                gh.eject_pr(pr.number, f"Failed pre-merge rehearsal against {today_branch} (merge conflict)")
+                ejected.append({"number": pr.number, "reason": "pre_merge_rehearsal_conflict"})
+                continue
         rehearsed_prs.append(pr)
     return rehearsed_prs, replay_shas
 
@@ -237,6 +241,7 @@ def run_staging_integration_batches(
     bisect_batch_fn: Callable[..., Tuple[List[Any], List[Tuple[Any, List[str]]]]] = bisect_batch,
     defer_ci_to_promotion: bool = False,
     rehearsal_base_sha: Optional[str] = None,
+    backlog_ancestor_sha: Optional[str] = None,
 ) -> Tuple[str, List[CandidatePR]]:
     """Run Phase 1A (pre-merge rehearsal) and Phase 1B (speculative batch integration + bisect).
 
@@ -251,6 +256,8 @@ def run_staging_integration_batches(
         (rehearsal_base_sha or last_good_sha) if defer_ci_to_promotion else last_good_sha,
         ejected,
         fallback_base_sha=last_good_sha if defer_ci_to_promotion else None,
+        backlog_ancestor_sha=backlog_ancestor_sha,
+        defer_today_only=not defer_ci_to_promotion,
     )
     if defer_ci_to_promotion:
         gh._run(["git", "reset", "--hard", last_good_sha], cwd=tmpdir)
