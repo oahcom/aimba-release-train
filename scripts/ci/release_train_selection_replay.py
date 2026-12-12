@@ -429,6 +429,7 @@ def _top_up_replayed_slots(
     pending = [sha for sha in raw_commit_shas if sha not in already_replayed_shas]
     cursor = initial_cursor
     added_any = False
+    isolated_any = False
     while cursor < len(pending) and len(replayed) < effective_max:
         need = effective_max - len(replayed)
         next_end = min(len(pending), cursor + need)
@@ -440,20 +441,23 @@ def _top_up_replayed_slots(
         if more_unverified:
             if not isolate_unverified:
                 raise IntegrationAuditBlockedError(more_unverified)
+            isolated_any = True
             for uitem in more_unverified:
                 commit_obj = uitem.get("commit")
                 raw_csha = uitem.get("commit_sha") or uitem.get("sha") or (
                     commit_obj.get("sha") if isinstance(commit_obj, dict) else commit_obj
                 ) or ""
+                pr_num = uitem.get("pr_number")
+                valid_pr_num = isinstance(pr_num, int) and not isinstance(pr_num, bool) and pr_num > 0
                 entry = {
-                    "number": uitem.get("pr_number") if uitem.get("pr_number") is not None else 0,
+                    "number": pr_num if valid_pr_num else 0,
                     "commit": str(raw_csha),
                     "reason": f"evidence: {uitem.get('reason') or 'evidence verification failed'}",
                 }
-                if ejected is not None:
-                    ejected.append(entry)
-                if uitem.get("pr_number") is not None:
+                if valid_pr_num:
                     replay_ejections.append(entry)
+                elif ejected is not None:
+                    ejected.append(entry)
         if not more_verified:
             continue
         more_replayed, more_ejected = replay_verified_commits(
@@ -466,9 +470,9 @@ def _top_up_replayed_slots(
             replay_ejections.extend(more_ejected)
     if batch_state is not None:
         batch_state["selected_commits"] = len(replayed)
-        if cursor < len(pending) or replay_ejections:
+        if cursor < len(pending) or replay_ejections or isolated_any:
             batch_state["partial_batch"] = True
-            if replay_ejections:
+            if replay_ejections or isolated_any:
                 batch_state["has_isolated_commits"] = True
     if not added_any:
         return None

@@ -15,6 +15,7 @@ if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
 import release_approval as ra
+from release_train_eleven_questions import prompt_requires_eleven_questions
 
 _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 _OWNER_ID_RE = re.compile(r"^[A-Z]$")
@@ -95,6 +96,7 @@ def _scan_gemini_receipts_canonical(
         parsed, _ = ra.parse_owner_approval(
             reply_text, expected_owner=oid, expected_sha=release_sha,
             expected_session_id=sid, require_expected_session_id=True,
+            require_eleven_questions=prompt_requires_eleven_questions(prompt_text),
         )
         if parsed is not None:  # Poison-pill safe: ignore unparseable UNKNOWN transport-error rows
             records.append(("gemini", parsed, _parse_utc_timestamp(created_at), int(rowid)))
@@ -155,6 +157,7 @@ def _scan_chatgpt_jobs_canonical(
         parsed, _ = ra.parse_owner_approval(
             reply_text, expected_owner=oid, expected_sha=release_sha,
             expected_session_id=sid, require_expected_session_id=True,
+            require_eleven_questions=prompt_requires_eleven_questions(prompt_text),
         )
         if parsed is None:
             continue
