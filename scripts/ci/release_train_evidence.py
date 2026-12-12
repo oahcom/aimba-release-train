@@ -181,7 +181,7 @@ def _resolve_verified_raw_reply(
 
 
 _PROMPT_EXPLICIT_OWNER_RE = re.compile(
-    r"(?:^\s*[-*#]*\s*Role\s*:\s*Owner\s+([A-I])\b|^\s*owner\s*:\s*([A-I])\b)",
+    r"(?:^\s*[-*#]*\s*Role\s*:\s*Owner\s+([A-Z])\b|^\s*owner\s*:\s*([A-Z])\b)",
     re.IGNORECASE | re.MULTILINE,
 )
 

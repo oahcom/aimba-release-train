@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path
+import subprocess
 import unittest
 
 from scripts.ci import pr_preflight_cli as preflight
@@ -74,7 +75,13 @@ class TestGovernanceAndPreflight(unittest.TestCase):
         self.assertIn(f"`{'b' * 40}..{'a' * 40}`", prompt)
 
     def test_req4_and_req5_opt_in_preflight_cli_reuses_exact_builders_zero_drift(self) -> None:
-        base_sha = "1" * 40
+        base_sha = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip().lower()
         head_sha = "2" * 40
         files = ["crates/bmcp-protocol/src/lib.rs", "scripts/ci/release_train.py"]
         plan = preflight.build_preflight_plan(
@@ -91,6 +98,7 @@ class TestGovernanceAndPreflight(unittest.TestCase):
         self.assertTrue(plan["opt_in"])
         self.assertTrue(plan["orphan_check_passed"])
         self.assertEqual(plan["impacted_owners"], ["H", "J", "K"])
+        self.assertEqual(plan["trusted_ref"], base_sha)
 
         direct_l1 = ra.build_pr_review_prompt(
             repo="oahcom/AiMemoryBrainArchitecture",
@@ -114,7 +122,9 @@ class TestGovernanceAndPreflight(unittest.TestCase):
             pr_numbers=(4046,),
             changed_files=files,
             diff_summary="",
+            trusted_ref=base_sha,
             impacted_owners=["H", "J", "K"],
+            domain_scoped=True,
             base_sha=base_sha,
             slim_prompt=True,
         )
@@ -122,6 +132,8 @@ class TestGovernanceAndPreflight(unittest.TestCase):
             plan["prompts"]["owner_H"]["sha256"],
             hashlib.sha256(direct_h.encode("utf-8")).hexdigest(),
         )
+        self.assertTrue(plan["prompts"]["owner_H"]["domain_scoped"])
+        self.assertEqual(plan["prompts"]["owner_H"]["trusted_ref"], base_sha)
 
     def test_07_prefix_boundary_and_v2_schema_validation_fail_closed(self) -> None:
         # Exact README paths in root_files must NOT match colliding filenames
