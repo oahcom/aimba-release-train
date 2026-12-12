@@ -34,7 +34,7 @@ from release_train_selection import (
     audit_and_replay_integration_branch,
     select_eligible_prs,
 )
-from release_train_selection_replay import _verify_integrated_pr_evidence
+from release_train_selection_replay import _build_replayed_candidate_prs, _verify_integrated_pr_evidence
 
 REPO = "oahcom/AiMemoryBrainArchitecture"
 ALL_GREEN = {name: "success" for name in REQUIRED_CHECKS}
@@ -77,7 +77,7 @@ class TestPrIssueBindingUnit(unittest.TestCase):
         body = (
             "Closes #102\n"
             "Fixes: #103, #104 and oahcom/AiMemoryBrainArchitecture#105\n"
-            "Resolves `#106`\n"
+            "Resolves #106\n"
             "Refs #107\n"
             "Part of #108\n"
             "See https://github.com/oahcom/AiMemoryBrainArchitecture/issues/109\n"
@@ -89,6 +89,98 @@ class TestPrIssueBindingUnit(unittest.TestCase):
             extract_linked_issue_numbers("", body, repo_name=REPO, pr_number=500),
             [109, 102, 103, 104, 105, 106, 107, 108],
         )
+
+    def test_markdown_code_and_html_comment_spoofing_rejected_fail_closed(self) -> None:
+        spoofed_bodies = [
+            ("html_comment", "<!-- Closes #101 -->"),
+            ("backtick_fence", "```markdown\nCloses #102\n```"),
+            ("tilde_fence", "~~~\nFixes #103\n~~~"),
+            ("indented_code_spaces", "    Resolves #104"),
+            ("indented_code_tab", "\tRefs #104"),
+            ("inline_code_clause", "Example: `Closes #105`"),
+            ("inline_code_hash", "Resolves `#105`"),
+            ("inline_code_double_backtick", "``Part of #105``"),
+            ("url_in_html_comment", f"<!-- https://github.com/{REPO}/issues/106 -->"),
+            ("url_in_backtick_fence", f"```\nhttps://github.com/{REPO}/issues/106\n```"),
+            ("url_in_tilde_fence", f"~~~\nhttps://github.com/{REPO}/issues/106\n~~~"),
+            ("url_in_inline_code", f"`https://github.com/{REPO}/issues/106`"),
+            ("unclosed_html_comment", "<!-- hidden\nCloses #107"),
+            ("unclosed_backtick_fence", "```python\nCloses #108"),
+            ("unclosed_tilde_fence", "~~~\nFixes #109"),
+        ]
+        for label, body in spoofed_bodies:
+            with self.subTest(label=label):
+                self.assertEqual(extract_linked_issue_numbers("", body, repo_name=REPO, pr_number=500), [])
+                ok, reason = verify_pr_issue_binding(
+                    pr_number=500,
+                    body=body,
+                    repo_name=REPO,
+                    issue_verifier=lambda _n: (True, "ok"),
+                )
+                self.assertFalse(ok)
+                self.assertIn("missing_linked_issue", reason)
+
+        # Legitimate prose outside closed comments/fences still extracts cleanly
+        mixed_body = (
+            "<!-- Closes #901 -->\n"
+            "```\nFixes #902\n```\n"
+            "~~~\nRefs #903\n~~~\n"
+            "    Resolves #904\n"
+            "Inline `Closes #905` and Fixes `#906`\n"
+            "Closes #201\n"
+        )
+        self.assertEqual(extract_linked_issue_numbers("", mixed_body, repo_name=REPO, pr_number=500), [201])
+
+    def test_empty_repo_name_cross_repo_refs_fail_closed(self) -> None:
+        cases = [
+            ("cross_repo_shorthand", "Fixes other/repo#42", None),
+            ("cross_repo_url", "See https://github.com/other/repo/issues/42", None),
+            (
+                "cross_repo_closing_ref_repo",
+                "",
+                [{"number": 42, "repository": {"nameWithOwner": "other/repo"}}],
+            ),
+            (
+                "cross_repo_closing_ref_url",
+                "",
+                [{"number": 42, "url": "https://github.com/other/repo/issues/42"}],
+            ),
+        ]
+        for label, body, closing_refs in cases:
+            with self.subTest(label=label):
+                self.assertEqual(
+                    extract_linked_issue_numbers("", body, repo_name="", closing_issue_refs=closing_refs, pr_number=500),
+                    [],
+                )
+                ok, reason = verify_pr_issue_binding(
+                    pr_number=500,
+                    body=body,
+                    closing_issue_refs=closing_refs,
+                    repo_name="",
+                    issue_verifier=lambda _n: (True, "ok"),
+                )
+                self.assertFalse(ok)
+                self.assertIn("missing_linked_issue", reason)
+
+        # _build_replayed_candidate_prs enforces repo_name filtering on closingIssuesReferences
+        replayed = [{
+            "replayed_sha": "d" * 40,
+            "pr_meta": {
+                "number": 777,
+                "title": "feat: replayed",
+                "headRefOid": "d" * 40,
+                "createdAt": "2026-12-12T01:00:00Z",
+                "body": "",
+                "closingIssuesReferences": [
+                    {"number": 42, "repository": {"nameWithOwner": "other/repo"}},
+                    {"number": 88, "repository": {"nameWithOwner": REPO}},
+                ],
+            },
+        }]
+        prs_with_repo = _build_replayed_candidate_prs(replayed, "release/2026-12-12", {}, CandidatePR, repo_name=REPO)
+        self.assertEqual(prs_with_repo[0].closing_issues, [88])
+        prs_empty_repo = _build_replayed_candidate_prs(replayed, "release/2026-12-12", {}, CandidatePR, repo_name="")
+        self.assertEqual(prs_empty_repo[0].closing_issues, [])
 
     def test_zero_issue_pr_is_blocked_fail_closed(self) -> None:
         prs = [

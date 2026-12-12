@@ -224,6 +224,7 @@ class ZeroVerifiedContinueQueueBareGitE2ETests(unittest.TestCase):
             701: {
                 "number": 701,
                 "title": "feat: bad integrated",
+                "body": "Closes #9001",
                 "state": "MERGED",
                 "mergedAt": "2026-12-12T01:00:00Z",
                 "baseRefName": self.TODAY,
@@ -232,6 +233,7 @@ class ZeroVerifiedContinueQueueBareGitE2ETests(unittest.TestCase):
                 "createdAt": "2026-12-12T00:30:00Z",
                 "labels": [],
                 "comments": [],
+                "closingIssuesReferences": [{"number": 9001, "repository": {"nameWithOwner": self.REPO}}],
                 "statusCheckRollup": [],
             },
         }

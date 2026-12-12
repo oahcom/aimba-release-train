@@ -532,6 +532,7 @@ def audit_and_replay_integration_branch(
     ejected.extend(replay_ejections)
     integrated_prs = _build_replayed_candidate_prs(
         replayed_integrated, today_branch, integrated_commit_shas_out, CandidatePR,
+        repo_name=repo,
     )
     if replayed_integrated and not defer_ci_to_promotion:
         push_staging_fn()

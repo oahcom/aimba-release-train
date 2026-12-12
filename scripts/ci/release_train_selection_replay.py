@@ -349,6 +349,8 @@ def _build_replayed_candidate_prs(
     today_branch: str,
     integrated_commit_shas_out: Optional[Dict[int, str]],
     candidate_cls: Any,
+    *,
+    repo_name: str = "",
 ) -> List[Any]:
     """Convert replayed integration records to CandidatePRs and populate commit SHA mapping."""
     integrated_prs: List[Any] = []
@@ -369,7 +371,7 @@ def _build_replayed_candidate_prs(
             comments=extract_pr_comment_bodies(meta),
             base_branch=today_branch,
             body=str(meta.get("body") or ""),
-            closing_issues=_parse_closing_issue_refs(meta.get("closingIssuesReferences"), ""),
+            closing_issues=_parse_closing_issue_refs(meta.get("closingIssuesReferences"), repo_name),
         ))
     return integrated_prs
 

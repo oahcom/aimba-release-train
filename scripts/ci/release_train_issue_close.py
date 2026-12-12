@@ -24,10 +24,41 @@ _ISSUE_URL_RE = re.compile(
 _ISSUE_KEYWORD_CLAUSE_RE = re.compile(
     r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|refs?|references|part\s+of|issues?|tracks?|tracking|relat(?:es?|ed)\s+to)\b"
     r"(?:\s*[:=]\s*|\s+)"
-    r"(`?(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#\d+`?(?:\s*(?:,|&|\band\b)\s*`?(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#\d+`?)*)",
+    r"((?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#\d+(?:\s*(?:,|&|\band\b)\s*(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#\d+)*)",
     re.IGNORECASE,
 )
 _ISSUE_TOKEN_RE = re.compile(r"(?:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+))?#(\d+)\b")
+_HTML_COMMENT_RE = re.compile(r"<!--[\s\S]*?-->")
+_HTML_COMMENT_UNCLOSED_RE = re.compile(r"<!--[\s\S]*\Z")
+_FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+_INLINE_CODE_RE = re.compile(r"(`+)[\s\S]*?\1")
+
+
+def _strip_markdown_non_prose(text: str) -> str:
+    """Strip HTML comments, fenced/indented code blocks, and inline code (Fail-Closed on unclosed blocks)."""
+    cleaned = _HTML_COMMENT_RE.sub(" ", text)
+    kept_lines: List[str] = []
+    fence_char: Optional[str] = None
+    fence_len = 0
+    for line in cleaned.splitlines():
+        if fence_char is not None:
+            close_re = rf"^ {{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$"
+            if re.match(close_re, line):
+                fence_char = None
+                fence_len = 0
+            continue
+        fence_match = _FENCE_OPEN_RE.match(line)
+        if fence_match:
+            fence_char = fence_match.group(1)[0]
+            fence_len = len(fence_match.group(1))
+            continue
+        if line.startswith("    ") or line.startswith("\t"):
+            continue
+        kept_lines.append(line)
+    cleaned = "\n".join(kept_lines)
+    cleaned = _HTML_COMMENT_UNCLOSED_RE.sub(" ", cleaned)
+    cleaned = _INLINE_CODE_RE.sub(" ", cleaned)
+    return cleaned
 
 
 def _parse_text_issue_refs(text: str, target_repo: str) -> List[int]:
@@ -35,15 +66,17 @@ def _parse_text_issue_refs(text: str, target_repo: str) -> List[int]:
     found: List[int] = []
     if not text:
         return found
-    for url_match in _ISSUE_URL_RE.finditer(text):
-        if target_repo and not _url_matches_target_repo(url_match.group(0), target_repo):
+    cleaned = _strip_markdown_non_prose(text)
+    norm_target = str(target_repo or "").strip().lower()
+    for url_match in _ISSUE_URL_RE.finditer(cleaned):
+        if not norm_target or not _url_matches_target_repo(url_match.group(0), norm_target):
             continue
         num = int(url_match.group(2))
         if num > 0 and num not in found:
             found.append(num)
-    for clause_match in _ISSUE_KEYWORD_CLAUSE_RE.finditer(text):
+    for clause_match in _ISSUE_KEYWORD_CLAUSE_RE.finditer(cleaned):
         for ref_repo, raw_num in _ISSUE_TOKEN_RE.findall(clause_match.group(1)):
-            if ref_repo and target_repo and ref_repo.strip().lower() != target_repo:
+            if ref_repo and (not norm_target or ref_repo.strip().lower() != norm_target):
                 continue
             num = int(raw_num)
             if num > 0 and num not in found:
@@ -211,14 +244,13 @@ def _parse_closing_issue_refs(refs: Any, repo_name: str) -> List[int]:
     for ref in refs:
         if not isinstance(ref, dict):
             continue
-        if target_repo:
-            if "repository" in ref:
-                full_repo = _extract_repo_full_name(ref.get("repository"))
-                if not full_repo or full_repo != target_repo:
-                    continue
-            if "url" in ref:
-                if not _url_matches_target_repo(ref.get("url"), target_repo):
-                    continue
+        if "repository" in ref:
+            full_repo = _extract_repo_full_name(ref.get("repository"))
+            if not target_repo or not full_repo or full_repo != target_repo:
+                continue
+        if "url" in ref:
+            if not target_repo or not _url_matches_target_repo(ref.get("url"), target_repo):
+                continue
         num = ref.get("number")
         if isinstance(num, int) and not isinstance(num, bool) and num > 0 and num not in result:
             result.append(num)
