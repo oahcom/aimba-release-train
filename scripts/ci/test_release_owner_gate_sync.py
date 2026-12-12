@@ -139,7 +139,12 @@ def _setup_fixture_repo(root: Path) -> Dict[str, Any]:
 
 
 def _approval_text(owner: str, sha: str, sid: str, verdict: str = "APPROVE", rejected_prs: str = "none") -> str:
+    q_lines = "\n".join(
+        f"- Q{i}: Verified raw diff, tests, and invariants for owner {owner} on {sha[:12]}."
+        for i in range(1, 12)
+    )
     return (
+        f"{q_lines}\n\n"
         "AIMBA_RELEASE_APPROVAL:\n"
         f"owner: {owner}\n"
         f"release_sha: {sha}\n"

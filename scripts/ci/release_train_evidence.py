@@ -15,6 +15,7 @@ if _CI_DIR not in sys.path:
 
 sys.modules.setdefault("release_train_evidence", sys.modules[__name__])
 sys.modules.setdefault("scripts.ci.release_train_evidence", sys.modules[__name__])
+from release_train_eleven_questions import prompt_requires_eleven_questions
 from release_train_evidence_schema import (
     CANONICAL_EVIDENCE_FIELDS, DEFAULT_SCHEMA_V2_CUTOFF_UTC, EVIDENCE_SCHEMA_V1, EVIDENCE_SCHEMA_V2,
     HEX40_RE, HEX_SHA_RE, LATEST_EVIDENCE_SCHEMA_VERSION, NON_CHATGPT_WORKER_RE, REVIEW_PROMPT_INTENT_RE,
@@ -302,6 +303,7 @@ def verify_owner_session_in_sqlite(
                 expected_sha=release_sha,
                 expected_session_id=session_id,
                 require_expected_session_id=True,
+                require_eleven_questions=prompt_requires_eleven_questions(latest_prompt),
             )
             if real_approval is None:
                 return False, f"owner session {session_id} real reply approval parse failed: {parse_reason}"
@@ -395,6 +397,7 @@ def find_verified_owner_session_in_sqlite(
                 parsed, _ = ra.parse_owner_approval(
                     reply_text, expected_owner=oid, expected_sha=release_sha,
                     expected_session_id=sid, require_expected_session_id=True,
+                    require_eleven_questions=prompt_requires_eleven_questions(prompt_text),
                 )
                 if parsed is None:
                     return None
