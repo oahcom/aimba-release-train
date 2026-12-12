@@ -24,7 +24,7 @@ from release_train_integration import (
 from release_train_phase2 import run_phase2_promotion
 from release_train_selection import CST, format_release_notes, may_unlock_release_date
 
-MAX_LOCK_HOLD_SECONDS = 5400
+MAX_LOCK_HOLD_SECONDS = 12600
 DEFAULT_LOCK_FILE = "/var/lib/aimba-release-train/release-train.lock"
 
 

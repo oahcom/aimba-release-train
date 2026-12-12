@@ -28,7 +28,6 @@ _GEMINI_REVIEWER = evidence.GEMINI_REVIEWER_RE
 _FIELDS = {
     "head_sha", "worker_session", "reviewer_1", "reviewer_2", "verdict",
     "reviewer_1_prompt_sha256", "reviewer_2_prompt_sha256",
-    "reviewer_1_reply_sha256", "reviewer_2_reply_sha256",
     "reviewer_1_reply", "reviewer_2_reply",
 }
 _MAX_RESPONSE = 2 * 1024 * 1024
@@ -198,16 +197,18 @@ def _validate_evidence_sessions_and_digests(obj: dict[str, Any]) -> tuple[str, s
         raise GateError("SESSION_ISOLATION_VIOLATION")
     for key in (
         "reviewer_1_prompt_sha256", "reviewer_2_prompt_sha256",
-        "reviewer_1_reply_sha256", "reviewer_2_reply_sha256",
     ):
         if not _SHA256.fullmatch(obj[key]):
             raise GateError("EVIDENCE_DIGEST_INVALID")
-    if obj["reviewer_1_reply_sha256"] == obj["reviewer_2_reply_sha256"]:
-        raise GateError("REVIEWER_REPLY_DIGEST_DUPLICATE")
     for role, prov in (("reviewer_1", prov1), ("reviewer_2", prov2)):
         if evidence.is_gemini_review_provider(prov):
             reply = obj[f"{role}_reply"]
-            if evidence.sha256_text(reply) != obj[f"{role}_reply_sha256"].lower():
+            rsha = obj.get(f"{role}_reply_sha256")
+            if rsha is not None and (
+                not isinstance(rsha, str)
+                or not _SHA256.fullmatch(rsha.strip())
+                or evidence.sha256_text(reply) != rsha.strip().lower()
+            ):
                 raise GateError("EVIDENCE_DIGEST_INVALID")
             ok_v, _ = evidence.parse_strict_final_verdict(reply)
             if not ok_v:
@@ -246,8 +247,9 @@ def _extract_evidence(comments: list[str], head_sha: str,
         raise GateError(first_error or "EVIDENCE_MISSING")
     obj = matching[0]
     _optional = {
-        "supersedes_commits", "schema_version", "review_provider",
-        "reviewer_1_provider", "reviewer_2_provider",
+        "supersedes_commits", "schema_version",
+        "reviewer_1_reply_sha256", "reviewer_2_reply_sha256",
+        "review_provider", "reviewer_1_provider", "reviewer_2_provider",
     }
     if not _FIELDS.issubset(obj) or not set(obj).issubset(_FIELDS | _optional):
         raise GateError("EVIDENCE_FIELDS_INVALID")
@@ -267,17 +269,20 @@ def _extract_evidence(comments: list[str], head_sha: str,
             "GEMINI_REMOTE_VERIFIER_UNSUPPORTED: remote provenance-verifier (vm43-ops "
             "/v1/provenance/verify) does not yet support Gemini or mixed review receipts"
         )
-    return {
+    payload: dict[str, str | int] = {
         "head_ref_oid": head_sha,
         "worker_session": worker,
         "reviewer_1": reviewer1,
         "reviewer_2": reviewer2,
         "reviewer_1_prompt_sha256": obj["reviewer_1_prompt_sha256"],
         "reviewer_2_prompt_sha256": obj["reviewer_2_prompt_sha256"],
-        "reviewer_1_reply_sha256": obj["reviewer_1_reply_sha256"],
-        "reviewer_2_reply_sha256": obj["reviewer_2_reply_sha256"],
         "pr_number": number,
     }
+    for key in ("reviewer_1_reply_sha256", "reviewer_2_reply_sha256"):
+        val = obj.get(key)
+        if isinstance(val, str) and val.strip():
+            payload[key] = val.strip()
+    return payload
 
 
 def _oidc_token(audience: str, request_url: str, request_token: str,

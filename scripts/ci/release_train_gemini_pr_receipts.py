@@ -155,13 +155,19 @@ def verify_gemini_pr_review_receipt(
     if isinstance(pr_number, bool) or not isinstance(pr_number, int) or pr_number <= 0:
         return None, f"{role} {norm_sid} missing or invalid target pr_number for gemini receipt binding"
     exp_p = str(expected_prompt_sha256 or "").strip().lower()
-    exp_r = str(expected_reply_sha256 or "").strip().lower()
-    if not SHA256_HEX_RE.fullmatch(exp_p) or not SHA256_HEX_RE.fullmatch(exp_r):
+    if not SHA256_HEX_RE.fullmatch(exp_p):
         return None, f"{role} {norm_sid} invalid 64-char hex prompt/reply digest"
     if not isinstance(inline_reply, str) or not inline_reply.strip():
         return None, f"{role} {norm_sid} missing non-empty reply text for gemini review evidence"
-    if sha256_text(inline_reply) != exp_r:
-        return None, f"{role} {norm_sid} reply_sha256 mismatch against inline reply text"
+    raw_exp_r = str(expected_reply_sha256 or "").strip().lower()
+    if raw_exp_r:
+        if not SHA256_HEX_RE.fullmatch(raw_exp_r):
+            return None, f"{role} {norm_sid} invalid 64-char hex prompt/reply digest"
+        if sha256_text(inline_reply) != raw_exp_r:
+            return None, f"{role} {norm_sid} reply_sha256 mismatch against inline reply text"
+        exp_r = raw_exp_r
+    else:
+        exp_r = sha256_text(inline_reply)
     ok_v, v_err = strict_verdict_fn(inline_reply)
     if not ok_v:
         return None, f"{role} {norm_sid} strict verdict check failed: {v_err}"

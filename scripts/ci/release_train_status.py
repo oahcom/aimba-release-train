@@ -43,7 +43,7 @@ except ImportError:
     from release_train_promotion_isolation import CIQueueTimeoutError
 
 DEFAULT_STATUS_FILE = "/var/lib/aimba-release-train/status.json"
-MAX_LOCK_HOLD_SECONDS = 5400
+MAX_LOCK_HOLD_SECONDS = 12600
 NON_SUCCESS_TRAIN_STATES = frozenset({"blocked", "failed", "aborted", "interrupted"})
 _MAX_VALID_PID = (1 << 31) - 1
 

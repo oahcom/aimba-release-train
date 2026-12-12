@@ -458,7 +458,7 @@ class TestGeminiDualReviewEvidence(unittest.TestCase):
                 HEAD_SHA, session_verifier=verifier, pr_number=PR_NUM, repo=REPO,
             )
             self.assertFalse(ok_tamper1)
-            self.assertIn("does not match", reason1)
+            self.assertIn("reply_sha256 mismatch", reason1)
 
             ev_tamper2 = _make_gemini_payload(reviewer_2_reply_sha256="e" * 64, pr_number=str(PR_NUM), repo=REPO)
             ok_tamper2, reason2 = verifier(ev_tamper2, HEAD_SHA)
@@ -470,7 +470,7 @@ class TestGeminiDualReviewEvidence(unittest.TestCase):
                 HEAD_SHA, session_verifier=verifier, pr_number=PR_NUM, repo=REPO,
             )
             self.assertFalse(ok_dup)
-            self.assertIn("identical reply_sha256", reason_dup)
+            self.assertIn("identical reply", reason_dup)
 
     def test_duplicate_reviewer_ids_and_self_review_rejected_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory() as td:

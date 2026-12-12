@@ -42,6 +42,16 @@ if __name__ in ("release_train", "__main__"):
 
 BLOCKED_EXIT_CODE = 2
 
+
+def _load_classify_retry_outcome() -> Callable[..., Tuple[str, int, str]]:
+    """Load classify_retry_outcome under both package and direct-script sys.path modes."""
+    try:
+        from scripts.ci.release_train_turbo import classify_retry_outcome
+    except ImportError:
+        from release_train_turbo import classify_retry_outcome  # type: ignore[no-redef]
+    return classify_retry_outcome
+
+
 from gh_transient_retry import (
     RateLimitExceededError, check_github_rate_limit_budget, enrich_pr_via_rest,
     enrich_pr_with_rest_fallback, is_not_found_error, resolve_pr_number_by_commit_sha,
@@ -264,22 +274,14 @@ def run_release_train(
                     initialize_staging_branch_fn=initialize_staging_branch,
                     eject_replay_failures_fn=eject_replay_failures,
                     resolve_pr_number_by_commit_sha_fn=lambda r, sha, run_fn, **kw: resolve_pr_number_by_commit_sha(
-                        r,
-                        sha,
-                        run_fn,
-                        rate_limit_query_fn=kw.pop(
-                            "rate_limit_query_fn",
-                            lambda: json.loads(gh._run(["gh", "api", "rate_limit"])),
-                        ),
+                        r, sha, run_fn,
+                        rate_limit_query_fn=kw.pop("rate_limit_query_fn", lambda: json.loads(gh._run(["gh", "api", "rate_limit"]))),
                         **kw,
                     ),
-                    wait_for_checks_fn=wait_for_required_checks,
-                    verify_review_evidence_fn=verify_review_evidence,
-                    max_commits=effective_max_commits,
-                    batch_state=batch_state,
-                    integrated_commit_shas_out=integrated_commit_shas,
-                    isolate_unverified=isolate_unverified,
-                    defer_ci_to_promotion=defer_ci_to_promotion,
+                    wait_for_checks_fn=wait_for_required_checks, verify_review_evidence_fn=verify_review_evidence,
+                    max_commits=effective_max_commits, batch_state=batch_state,
+                    integrated_commit_shas_out=integrated_commit_shas, isolate_unverified=isolate_unverified,
+                    defer_ci_to_promotion=defer_ci_to_promotion, has_candidate_prs=bool(eligible),
                 )
             partial_batch = bool(batch_state.get("partial_batch"))
             prefix_truncated = bool(
@@ -306,6 +308,9 @@ def run_release_train(
                     ejected=ejected, bisect_batch_fn=bisect_batch,
                     **defer_phase1b_kw,
                 )
+                deferred_unverified = batch_state.get("deferred_unverified_commits")
+                if deferred_unverified and not (integrated_prs or surviving_prs):
+                    raise IntegrationAuditBlockedError(deferred_unverified)
                 rehearsal_ctx = RehearsalContext(last_good_sha, tuple(surviving_prs))
                 _mark_promotion_started = unlock_guard.mark_promotion_started
                 phase2_meta: Dict[str, Any] = {}
@@ -370,11 +375,25 @@ def run_release_train(
             promoted=promoted, main_sha=main_sha, last_good_sha=last_good_sha,
             approval_decision=approval_decision, ejected=ejected,
         )
+        classify_retry_outcome = _load_classify_retry_outcome()
+        retry_class, retry_after_seconds, blocker_kind = classify_retry_outcome(
+            status=run_state,
+            promoted=promoted,
+            main_before=main_sha,
+            main_after=last_good_sha if promoted else main_sha,
+            partial_batch=partial_batch,
+            ejected=ejected,
+            blocking_reason=blocking_reason,
+            has_tx_checkpoint=rts.tx_checkpoint_path_for_lock(lock_file).exists() if lock_file else False,
+        )
         result = {
             "mode": "execute",
             "status": run_state,
             "blocked": is_blocked,
             "blocking_reason": blocking_reason,
+            "retry_class": retry_class,
+            "retry_after_seconds": retry_after_seconds,
+            "blocker_kind": blocker_kind,
             "repo": repo,
             "today_branch": today_branch,
             "next_branch": next_branch,
@@ -513,12 +532,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             release_date=args.release_date, max_commits=resolve_max_commits(args.max_commits),
         )
     except IntegrationAuditBlockedError as exc:
+        classify_retry_outcome = _load_classify_retry_outcome()
+        retry_class, retry_after_seconds, blocker_kind = classify_retry_outcome(
+            status="blocked", promoted=False, error_type="IntegrationAuditBlockedError", blocking_reason=str(exc),
+        )
         print(json.dumps({
             "mode": "execute", "repo": args.repo, "status": "blocked", "blocked": True,
             "promoted": False, "blocking_reason": str(exc), "unverified_commits": exc.unverified_commits,
+            "retry_class": retry_class, "retry_after_seconds": retry_after_seconds, "blocker_kind": blocker_kind,
         }, ensure_ascii=False, indent=2))
         return BLOCKED_EXIT_CODE
     except CIQueueTimeoutError as exc:
+        classify_retry_outcome = _load_classify_retry_outcome()
+        retry_class, retry_after_seconds, blocker_kind = classify_retry_outcome(
+            status="blocked", promoted=False, error_type="CIQueueTimeoutError", blocking_reason=str(exc),
+        )
         print(json.dumps({
             "mode": "dry_run" if args.dry_run else "execute",
             "repo": args.repo,
@@ -527,9 +555,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "promoted": False,
             "error_type": "CIQueueTimeoutError",
             "blocking_reason": str(exc),
+            "retry_class": retry_class,
+            "retry_after_seconds": retry_after_seconds,
+            "blocker_kind": blocker_kind,
         }, ensure_ascii=False, indent=2))
         return BLOCKED_EXIT_CODE
     except RateLimitExceededError as exc:
+        classify_retry_outcome = _load_classify_retry_outcome()
+        retry_class, retry_after_seconds, blocker_kind = classify_retry_outcome(
+            status="blocked", promoted=False, error_type="RateLimitExceededError",
+            blocking_reason=str(exc), wait_seconds=exc.wait_seconds,
+        )
         print(json.dumps({
             "mode": "dry_run" if args.dry_run else "execute",
             "repo": args.repo,
@@ -544,6 +580,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "wait_seconds": exc.wait_seconds,
             "max_wait_seconds": exc.max_wait_seconds,
             "is_secondary": exc.is_secondary,
+            "retry_class": retry_class,
+            "retry_after_seconds": retry_after_seconds,
+            "blocker_kind": blocker_kind,
         }, ensure_ascii=False, indent=2))
         return BLOCKED_EXIT_CODE
     print(json.dumps(summary, ensure_ascii=False, indent=2))
