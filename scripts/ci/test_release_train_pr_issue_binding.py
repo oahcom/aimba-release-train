@@ -302,6 +302,59 @@ class TestPrIssueBindingUnit(unittest.TestCase):
         self.assertEqual(verifier(604), (False, "number_mismatch"))
         self.assertEqual(attempts[604], 1)
 
+    def test_custom_issue_verifier_adapter_rejects_non_bool_and_malformed_results_without_caching(self) -> None:
+        malformed_cases: List[tuple[str, Any]] = [
+            ("int_one", 1),
+            ("str_yes", "yes"),
+            ("list_truthy", ["x"]),
+            ("none", None),
+            ("tuple_int_flag", (1, "ok")),
+            ("tuple_str_flag", ("yes", "ok")),
+            ("tuple_single_elem", (True,)),
+            ("tuple_three_elems", (True, "ok", "extra")),
+        ]
+        for idx, (label, bad_return) in enumerate(malformed_cases, start=700):
+            with self.subTest(label=label, bad_return=bad_return):
+                responses: List[Any] = [bad_return, True]
+                calls = 0
+
+                class _BadCustomGH:
+                    repo = REPO
+
+                    def verify_issue_exists(self, _issue_num: int) -> Any:
+                        nonlocal calls
+                        calls += 1
+                        return responses.pop(0)
+
+                verifier = make_github_issue_verifier(_BadCustomGH())
+                assert verifier is not None
+                self.assertEqual(verifier(idx), (False, "invalid_issue_verifier_result"))
+                self.assertEqual(calls, 1)
+                # Subsequent strict True succeeds and is positively cached
+                self.assertEqual(verifier(idx), (True, "ok"))
+                self.assertEqual(calls, 2)
+                self.assertEqual(verifier(idx), (True, "ok"))
+                self.assertEqual(calls, 2)
+
+        # Bare False returns issue_verification_failed and is NOT negatively cached
+        bare_false_responses: List[Any] = [False, True]
+        bare_false_calls = 0
+
+        class _BareFalseGH:
+            repo = REPO
+
+            def verify_issue_exists(self, _issue_num: int) -> Any:
+                nonlocal bare_false_calls
+                bare_false_calls += 1
+                return bare_false_responses.pop(0)
+
+        false_verifier = make_github_issue_verifier(_BareFalseGH())
+        assert false_verifier is not None
+        self.assertEqual(false_verifier(799), (False, "issue_verification_failed"))
+        self.assertEqual(bare_false_calls, 1)
+        self.assertEqual(false_verifier(799), (True, "ok"))
+        self.assertEqual(bare_false_calls, 2)
+
     def test_replayed_candidate_prs_filters_cross_repo_and_unattributed_closing_refs(self) -> None:
         replayed = [{
             "replayed_sha": "e" * 40,

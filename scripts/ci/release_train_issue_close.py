@@ -155,10 +155,23 @@ def make_github_issue_verifier(gh: Any) -> Optional[Callable[[int], Tuple[bool, 
             return cache[issue_number]
         if callable(custom):
             res = custom(issue_number)
-            result = (bool(res[0]), str(res[1])) if isinstance(res, tuple) and len(res) == 2 else (bool(res), "ok" if res else "not_found")
-            if result[0] or result[1] in _PERMANENT_NEGATIVE_ISSUE_REASONS:
-                cache[issue_number] = result
-            return result
+            if isinstance(res, tuple):
+                if len(res) != 2 or not isinstance(res[0], bool):
+                    return False, "invalid_issue_verifier_result"
+                ok_flag, raw_reason = res
+                reason = raw_reason if isinstance(raw_reason, str) else str(raw_reason)
+                result = (ok_flag, reason)
+                if ok_flag is True or (
+                    isinstance(raw_reason, str) and raw_reason in _PERMANENT_NEGATIVE_ISSUE_REASONS
+                ):
+                    cache[issue_number] = result
+                return result
+            if res is True:
+                cache[issue_number] = (True, "ok")
+                return cache[issue_number]
+            if res is False:
+                return False, "issue_verification_failed"
+            return False, "invalid_issue_verifier_result"
         try:
             out = retry_fn(["gh", "api", f"repos/{repo_name}/issues/{issue_number}"])
         except RuntimeError as exc:
