@@ -152,6 +152,29 @@ class TestGovernanceAndPreflight(unittest.TestCase):
         self.assertEqual(captured.get("base_sha"), "1" * 40)
         self.assertTrue(captured.get("slim_prompt"))
 
+    def test_baseline_noise_scope_tightened_fail_closed_and_within_budget(self) -> None:
+        for owner_id in ("A", "I", "J", "K"):
+            prompt = ra.build_owner_review_prompt(
+                REPO_ROOT,
+                owner_id,
+                self.config,
+                release_branch="release/2026-12-12",
+                release_sha="a" * 40,
+                pr_numbers=(4056,),
+                changed_files=("scripts/ci/release_approval.py",),
+                diff_summary="",
+                base_sha="b" * 40,
+                slim_prompt=True,
+            )
+            self.assertIn("## Baseline Noise & Legacy Process Scope (Non-Blocking)", prompt)
+            self.assertIn("apply ONLY to pre-existing historical noise completely unrelated to this batch's diff", prompt)
+            self.assertIn("Fail-Closed Hard Floor", prompt)
+            self.assertIn(
+                'ANY security, contract, gate/CI, invariant, or P1 structural complexity defect introduced or touched by this batch (including any P0/P1 defect excused under a "legacy" or "pre-existing" label) MUST still trigger a strict Fail-Closed `REJECT`.',
+                prompt,
+            )
+            self.assertLess(len(prompt.encode("utf-8")), 28000)
+
 
 if __name__ == "__main__":
     unittest.main()
