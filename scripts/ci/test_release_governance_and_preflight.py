@@ -39,14 +39,19 @@ class TestGovernanceAndPreflight(unittest.TestCase):
         self.assertIn("J", impacted)
         self.assertIn("K", impacted)
 
-    def test_req1_fail_closed_orphan_path_guard(self) -> None:
+    def test_req1_orphan_path_falls_back_to_chief_owner(self) -> None:
         orphans = roster.find_orphan_paths(
             ["unmapped-dir/mystery.py", "crates/memory-domain/src/lib.rs"],
             self.config,
         )
         self.assertEqual(orphans, ["unmapped-dir/mystery.py"])
-        with self.assertRaisesRegex(ValueError, "Unowned orphan path"):
-            roster.assert_no_orphan_paths(["unmapped-dir/mystery.py"], self.config)
+        self.assertEqual(
+            roster.assert_no_orphan_paths(["unmapped-dir/mystery.py"], self.config),
+            ["unmapped-dir/mystery.py"],
+        )
+        impacted, chief = ra.resolve_impacted_owners(["unmapped-dir/mystery.txt"], self.config)
+        self.assertEqual(impacted, [])
+        self.assertEqual(chief, "A")
 
     def test_req2_and_req3_cross_repo_domain_and_simplicity_owner_k(self) -> None:
         spec_k = self.config["owners"]["K"]
