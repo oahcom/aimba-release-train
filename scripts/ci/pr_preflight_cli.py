@@ -519,7 +519,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         diff_summary=diff_summary,
         layer=args.layer,
         config=cfg,
-        strict_orphans=bool(args.strict_orphans and not args.allow_orphan_paths),
+        strict_orphans=bool(args.strict_orphans),
         trusted_ref=args.trusted_ref,
     )
     plan["reusable_receipts"] = check_reusable_owner_receipts(plan, session_db=args.session_db)
