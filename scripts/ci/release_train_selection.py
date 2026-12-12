@@ -19,6 +19,7 @@ if _CI_DIR not in sys.path:
 from release_train_common import IntegrationLookupCache, extract_pr_comment_bodies
 from release_train_evidence import verify_review_evidence
 from release_train_evidence_schema import resolve_selection_commit_timestamp
+from release_train_issue_close import make_github_issue_verifier, verify_pr_issue_binding
 from release_train_integration import (
     IntegrationAuditBlockedError,
     _is_clean_main_convergence_merge,
@@ -119,6 +120,8 @@ class CandidatePR:
     checks: Dict[str, str] = field(default_factory=dict)
     comments: List[str] = field(default_factory=list)
     base_branch: str = "main"
+    body: str = ""
+    closing_issues: List[int] = field(default_factory=list)
 
 
 def evaluate_checks(check_runs: Sequence[Dict[str, Any]], required: Sequence[str] = REQUIRED_CHECKS) -> Tuple[str, List[str]]:
@@ -167,6 +170,9 @@ def select_eligible_prs(
     require_ready_label: bool = False,
     session_verifier: Optional[Callable[[str, str], Tuple[bool, str]]] = None,
     now: Optional[datetime] = None,
+    require_linked_issue: bool = True,
+    issue_verifier: Optional[Callable[[int], Tuple[bool, str]]] = None,
+    repo_name: str = "",
 ) -> Tuple[List[CandidatePR], List[Tuple[int, str]]]:
     eligible: List[CandidatePR] = []
     skipped: List[Tuple[int, str]] = []
@@ -185,6 +191,18 @@ def select_eligible_prs(
         if missing_or_bad:
             skipped.append((pr.number, "pr head checks not all green: " + ", ".join(missing_or_bad)))
             continue
+        if require_linked_issue:
+            ok_issue, issue_reason = verify_pr_issue_binding(
+                pr_number=pr.number,
+                title=pr.title,
+                body=pr.body,
+                closing_issues=pr.closing_issues,
+                repo_name=repo_name,
+                issue_verifier=issue_verifier,
+            )
+            if not ok_issue:
+                skipped.append((pr.number, issue_reason))
+                continue
         if require_review_evidence:
             ok_rev, rev_reason = verify_review_evidence(
                 pr.comments,
@@ -387,6 +405,7 @@ def audit_and_replay_integration_branch(
     integrated_commit_shas_out: Optional[Dict[int, str]] = None,
     isolate_unverified: bool = False,
     defer_ci_to_promotion: bool = False,
+    has_candidate_prs: bool = False,
 ) -> Tuple[str, List[CandidatePR]]:
     """Audit pre-integrated commits on today_branch and replay verified ones onto staging_branch."""
     integration_ref = f"refs/remotes/origin/{today_branch}"
@@ -426,10 +445,12 @@ def audit_and_replay_integration_branch(
             verify_ancestor_release_base=base_resolver.verify_ancestor_release_base,
         ) is not None,
     )
+    issue_verifier = make_github_issue_verifier(gh)
     verify_integrated_pr = lambda meta: _verify_integrated_pr_evidence(
         meta, gh=gh, repo=repo, tmpdir=tmpdir,
         verify_review_evidence_fn=verify_review_evidence_fn,
         integration_sess_verifier=integration_sess_verifier,
+        issue_verifier=issue_verifier,
     )
     audit_kwargs = {
         "repo_dir": tmpdir,
@@ -460,6 +481,7 @@ def audit_and_replay_integration_branch(
         verified_integrated, unverified_integrated,
         isolate_unverified=isolate_unverified, get_pr_meta=get_pr_meta,
         ejected=ejected, partial_batch=partial_batch, batch_state=batch_state,
+        has_candidate_prs=has_candidate_prs,
     )
     eject_fn = getattr(gh, "eject_pr", None)
     if isolated_unverified and callable(eject_fn):
@@ -510,6 +532,7 @@ def audit_and_replay_integration_branch(
     ejected.extend(replay_ejections)
     integrated_prs = _build_replayed_candidate_prs(
         replayed_integrated, today_branch, integrated_commit_shas_out, CandidatePR,
+        repo_name=repo,
     )
     if replayed_integrated and not defer_ci_to_promotion:
         push_staging_fn()

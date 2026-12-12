@@ -76,6 +76,7 @@ class _BareGitHarness:
             "labels": [{"name": lb} for lb in (labels or [])],
             "comments": comments or [],
             "statusCheckRollup": checks or [],
+            "closingIssuesReferences": [{"number": 9000 + pr_num, "repository": {"nameWithOwner": "oahcom/AiMemoryBrainArchitecture"}}],
         }
 
 
@@ -105,6 +106,9 @@ class _LocalGitGH:
 
     def get_check_runs(self, _sha: str) -> List[Dict[str, Any]]:
         return []
+
+    def verify_issue_exists(self, _issue_number: int) -> tuple[bool, str]:
+        return (True, "ok")
 
 
 class AuditAndReplayIntegrationBranchBareGitTest(unittest.TestCase):
