@@ -15,7 +15,8 @@ _CI_DIR = str(Path(__file__).resolve().parent)
 if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
-from release_train_forward_fix import resolve_forward_fix_superseding_audit
+from release_train_git_utils import merge_tree_conflicts as _merge_tree_conflicts, replay_verified_commits
+
 
 _PR_SUBJECT_RE = re.compile(
     r"\(#([1-9][0-9]*)\)[ \t.,;:!?]*\Z"
@@ -129,6 +130,26 @@ def _commit_subject(commit: Any) -> str:
 
 _HEX40_RE = re.compile(r"[0-9a-fA-F]{40}")
 _RELEASE_BRANCH_DATE_RE = re.compile(r"release/([0-9]{4}-[0-9]{2}-[0-9]{2})")
+_BLOCKING_INTEGRATED_LABELS = frozenset({
+    "release-ejected",
+    "release-train-ejected",
+    "do-not-merge",
+    "needs-owner-triage",
+})
+
+
+def _has_blocking_label(meta: Any) -> bool:
+    """Return True if PR metadata carries an ejected or blocking label."""
+    if not isinstance(meta, Mapping):
+        return False
+    labels = meta.get("labels")
+    if not isinstance(labels, Sequence) or isinstance(labels, (str, bytes, bytearray)):
+        return False
+    for entry in labels:
+        name = entry.get("name") if isinstance(entry, Mapping) else entry
+        if isinstance(name, str) and name.strip() in _BLOCKING_INTEGRATED_LABELS:
+            return True
+    return False
 
 
 def _parse_release_branch_date(branch: Any) -> Optional[date]:
@@ -298,6 +319,23 @@ def _zero_diff_bridge_release_parent(
     return next((rel for rel in rel_parents if any(verify_ancestor_release_base(base, rel)[0] for base in earlier)), None)
 
 
+def _is_clean_main_convergence_merge(
+    commit_sha: str, *, repo_dir: str | None, main_sha: str | None,
+) -> bool:
+    """Return True iff commit_sha is a clean 2-parent merge of an ancestor of main into release."""
+    if not (repo_dir and main_sha and _HEX40_RE.fullmatch(main_sha)):
+        return False
+    run = lambda *a: subprocess.run(["git", *a], cwd=repo_dir, capture_output=True, text=True, check=False, timeout=60)
+    parents = run("rev-list", "--parents", "-n", "1", commit_sha)
+    fields = parents.stdout.split() if parents.returncode == 0 else []
+    if len(fields) != 3 or fields[0].lower() != commit_sha.lower() or fields[1] == fields[2]:
+        return False
+    if run("merge-base", "--is-ancestor", fields[2], main_sha).returncode != 0:
+        return False
+    cc = run("show", "--cc", "--format=", commit_sha)
+    return cc.returncode == 0 and not cc.stdout.strip()
+
+
 def audit_integrated_commits(
     commits: Sequence[Any],
     fetch_pr_meta: Callable[[int], Any],
@@ -353,6 +391,11 @@ def audit_integrated_commits(
                 list_earlier_release_bases=list_earlier_release_bases,
                 verify_ancestor_release_base=verify_ancestor_release_base,
             ) is not None:
+                continue
+
+            if _is_clean_main_convergence_merge(
+                commit_sha, repo_dir=repo_dir, main_sha=main_sha,
+            ):
                 continue
 
             meta = fetch_pr_meta(number) if number is not None else None
@@ -429,6 +472,9 @@ def audit_integrated_commits(
             merge_sha = str(merge_obj.get("oid") or "")
             record["pr_meta"] = meta
 
+            if _has_blocking_label(meta):
+                continue
+
             verify_meta = dict(meta) if isinstance(meta, Mapping) else meta
             if isinstance(verify_meta, dict):
                 verify_meta["_integration_commit_sha"] = commit_sha
@@ -460,14 +506,6 @@ def audit_integrated_commits(
             record["reason"] = f"audit error: {exc}"
             unverified.append(record)
 
-    verified, unverified = resolve_forward_fix_superseding_audit(
-        commits,
-        verified,
-        unverified,
-        verify_evidence,
-        repo_dir=repo_dir,
-        append_verified_via=_append_verified_via,
-    )
     return verified, unverified
 
 
@@ -739,39 +777,6 @@ def fetch_release_branch(
     return sha
 
 
-def replay_verified_commits(
-    verified: Sequence[Mapping[str, Any]],
-    run_git: Callable[[Sequence[str]], Any],
-) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """Cherry-pick audited commits in order; isolate conflicts and keep later commits eligible."""
-    replayed: List[Dict[str, Any]] = []
-    ejected: List[Dict[str, Any]] = []
-    for item in verified:
-        commit = item.get("commit")
-        sha = str(commit.get("sha") or "").strip() if isinstance(commit, Mapping) else ""
-        number = item.get("pr_number")
-        if not sha:
-            ejected.append({"number": number, "reason": "verified commit has no SHA"})
-            continue
-        parents_proc = run_git(["rev-list", "--parents", "-n", "1", sha])
-        is_merge = getattr(parents_proc, "returncode", 1) == 0 and len(str(getattr(parents_proc, "stdout", "") or "").split()) >= 3
-        cp_args = ["cherry-pick", "--no-edit", "-x", *(["-m", "1"] if is_merge else []), sha]
-        proc = run_git([
-            "-c", "user.name=aimba-release-train",
-            "-c", "user.email=release-train@aimba.local",
-            *cp_args,
-        ])
-        if getattr(proc, "returncode", 1) == 0:
-            replayed.append(dict(item))
-            continue
-        run_git(["cherry-pick", "--abort"])
-        ejected.append({
-            "number": number,
-            "commit": sha,
-            "reason": "cherry_pick_conflict_after_main_hotfix",
-        })
-    return replayed, ejected
-
 def initialize_staging_branch(
     staging_branch: str,
     main_sha: str,
@@ -780,6 +785,7 @@ def initialize_staging_branch(
     *,
     integration_ref: Optional[str] = None,
     has_unverified: bool = False,
+    convergence_ref: Optional[str] = None,
 ) -> Tuple[str, List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Preserve an already-integrated clean release DAG; otherwise replay on main."""
     if integration_ref and not has_unverified:
@@ -800,7 +806,7 @@ def initialize_staging_branch(
     checkout = run_git(["checkout", "-B", staging_branch, main_sha])
     if getattr(checkout, "returncode", 1) != 0:
         raise RuntimeError(f"Could not initialize {staging_branch} at main {main_sha}")
-    replayed, ejected = replay_verified_commits(verified, run_git)
+    replayed, ejected = replay_verified_commits(verified, run_git, convergence_ref=convergence_ref)
     head = run_git(["rev-parse", "HEAD"])
     if getattr(head, "returncode", 1) != 0:
         raise RuntimeError(f"Could not resolve staging HEAD for {staging_branch}")
@@ -928,9 +934,24 @@ def retarget_open_prs(gh: Any, old_base: str, new_base: str) -> List[int]:
 
 def eject_replay_failures(gh: Any, replay_ejections: Sequence[Mapping[str, Any]], today_branch: str) -> None:
     """Apply Phase 0 replay failures to GitHub PR state when a PR number exists."""
+    eject_fn = getattr(gh, "eject_pr", None)
+    accepts_integrated = False
+    if callable(eject_fn):
+        try:
+            accepts_integrated = "is_integrated" in inspect.signature(eject_fn).parameters
+        except (TypeError, ValueError):
+            pass
     for item in replay_ejections:
-        if item.get("number") is not None:
-            gh.eject_pr(
-                int(item["number"]),
-                f"Failed Phase 0 replay on {today_branch}: {item.get('reason') or 'replay_conflict'}",
+        if item.get("transient"):
+            print(
+                f"WARNING: deferring PR #{item.get('number') or 'unknown'} on {today_branch} "
+                f"without permanent ejection label: {item.get('reason')}",
+                file=sys.stderr,
             )
+            continue
+        if item.get("number") is not None:
+            reason = f"Failed Phase 0 replay on {today_branch}: {item.get('reason') or 'replay_conflict'}"
+            if accepts_integrated:
+                gh.eject_pr(int(item["number"]), reason, is_integrated=True)
+            else:
+                gh.eject_pr(int(item["number"]), reason)

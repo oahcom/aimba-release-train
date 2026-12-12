@@ -2,11 +2,11 @@
 from __future__ import annotations
 
 import re
-import subprocess
 import sys
 import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+
 
 sys.modules.setdefault("release_train_owner_rejection", sys.modules[__name__])
 sys.modules.setdefault("scripts.ci.release_train_owner_rejection", sys.modules[__name__])
@@ -15,10 +15,9 @@ _CI_DIR = str(Path(__file__).resolve().parent)
 if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
-from release_train_forward_fix import expand_rejected_prs_for_atomic_bundles
 from release_train_integration import replay_verified_commits
 from release_train_integration_evidence import _patch_id
-from release_train_git_utils import _HEX40_RE, _require_hex40, _run_git
+from release_train_git_utils import _require_hex40, _run_git, merge_tree_conflicts
 
 _PR_TOKEN_RE = re.compile(r"^(?:PR#?|#)?([1-9]\d*)$")
 _BATCH_BLOCK_TOKENS = frozenset({"batch_block", "[batch_block]"})
@@ -146,6 +145,8 @@ def isolate_and_replay_remaining_prs(
     resolve_candidate_commits: Callable[..., Tuple[List[str], Optional[str]]],
     exclude_refs: Sequence[str] = (),
     promoted_patch_ids: Optional[Set[str]] = None,
+    convergence_ref: Optional[str] = None,
+    cascade_skipped_out: Optional[List[Dict[str, Any]]] = None,
 ) -> Tuple[str, List[Any]]:
     """Filter `rejected_prs` and replay surviving PR commits on a unique temporary local branch."""
     clean_base = _require_hex40(base_sha, "base_sha")
@@ -180,6 +181,30 @@ def isolate_and_replay_remaining_prs(
         current_sha = clean_base
         replayed_candidates: List[Any] = []
         rejected_label = ", ".join(f"#{n}" for n in sorted(rejected_set))
+        run_git = lambda git_args: _run_git(repo_dir, git_args)
+        base_conflict = False
+        base_conflict_set: set[str] = set()
+        if convergence_ref:
+            initial_conflict, initial_files = merge_tree_conflicts(convergence_ref, clean_base, run_git)
+            if initial_conflict is None:
+                raise RuntimeError("Fail-Closed: merge-tree convergence check unavailable")
+            base_conflict = bool(initial_conflict)
+            base_conflict_set = set(initial_files) if base_conflict else set()
+
+        def _reset_to_current_sha(pr_num: int) -> None:
+            _run_git(repo_dir, ["cherry-pick", "--abort"])
+            rst = _run_git(repo_dir, ["reset", "--hard", current_sha])
+            if rst.returncode != 0:
+                raise RuntimeError(
+                    f"Fail-Closed: cannot reset temporary isolation branch after skipping PR #{pr_num}: {rst.stderr.strip()}"
+                )
+            verify_head = _run_git(repo_dir, ["rev-parse", "HEAD"])
+            if verify_head.returncode != 0 or verify_head.stdout.strip() != current_sha:
+                raise RuntimeError(
+                    f"Fail-Closed: temporary isolation branch HEAD mismatch after skipping PR #{pr_num}: "
+                    f"expected {current_sha}, got {verify_head.stdout.strip() or verify_head.stderr.strip()}"
+                )
+
         for cand in surviving:
             commits, resolve_err = resolve_candidate_commits(repo_dir, cand, clean_base, exclude_refs=exclude_refs)
             if resolve_err:
@@ -202,8 +227,21 @@ def isolate_and_replay_remaining_prs(
                     conflict_chain=[{"pr_number": cand.pr_number, "sha": cand.sha, "reason": "no_replayable_commits"}],
                 )
             payload = [{"commit": {"sha": csha}, "pr_number": int(cand.pr_number)} for csha in commits]
-            _replayed, replay_bad = replay_verified_commits(payload, lambda git_args: _run_git(repo_dir, git_args))
+            _replayed, replay_bad = replay_verified_commits(payload, run_git)
             if replay_bad:
+                if cascade_skipped_out is not None:
+                    _reset_to_current_sha(int(cand.pr_number))
+                    bad_desc = "; ".join(
+                        f"{str(it.get('commit') or cand.sha)[:12]}: {str(it.get('reason') or 'replay_failed')}"
+                        for it in replay_bad
+                    )
+                    cascade_skipped_out.append({
+                        "pr_number": int(cand.pr_number),
+                        "sha": str(cand.sha),
+                        "stage": "owner_reject_cascade",
+                        "reason": f"cascade_replay_conflict({rejected_label}): {bad_desc}",
+                    })
+                    continue
                 chain = [
                     {
                         "pr_number": int(item.get("number") or cand.pr_number),
@@ -221,8 +259,50 @@ def isolate_and_replay_remaining_prs(
             head_proc = _run_git(repo_dir, ["rev-parse", "HEAD"])
             if head_proc.returncode != 0:
                 raise RuntimeError(f"Fail-Closed: cannot read HEAD after replaying PR #{cand.pr_number}: {head_proc.stderr.strip()}")
-            current_sha = _require_hex40(head_proc.stdout, f"isolated replay head for PR #{cand.pr_number}")
+            new_sha = _require_hex40(head_proc.stdout, f"isolated replay head for PR #{cand.pr_number}")
+            if convergence_ref and cascade_skipped_out is not None:
+                has_conflict, conflict_files = merge_tree_conflicts(convergence_ref, new_sha, run_git)
+                if has_conflict is None:
+                    raise RuntimeError(
+                        f"Fail-Closed: merge-tree convergence check unavailable after replaying PR #{cand.pr_number}"
+                    )
+                if has_conflict:
+                    new_conflicts = [f for f in conflict_files if f not in base_conflict_set]
+                    if not base_conflict or new_conflicts:
+                        _reset_to_current_sha(int(cand.pr_number))
+                        shown_files = new_conflicts if base_conflict else conflict_files
+                        detail = f": {', '.join(shown_files[:5])}" if shown_files else ""
+                        cascade_skipped_out.append({
+                            "pr_number": int(cand.pr_number),
+                            "sha": str(cand.sha),
+                            "stage": "owner_reject_cascade",
+                            "reason": f"merge_back_conflict_with_release_branch{detail}",
+                        })
+                        continue
+            current_sha = new_sha
             replayed_candidates.append(cand)
+        if convergence_ref and current_sha != clean_base and cascade_skipped_out is None:
+            has_conflict, conflict_files = merge_tree_conflicts(convergence_ref, current_sha, run_git)
+            if has_conflict is None:
+                raise RuntimeError("Fail-Closed: merge-tree convergence check unavailable for isolated replay")
+            if has_conflict:
+                new_conflicts = [f for f in conflict_files if f not in base_conflict_set]
+                if not base_conflict or new_conflicts:
+                    shown_files = new_conflicts if base_conflict else conflict_files
+                    detail = f": {', '.join(shown_files[:5])}" if shown_files else ""
+                    chain = [
+                        {
+                            "pr_number": int(c.pr_number),
+                            "sha": str(c.sha),
+                            "reason": f"merge_back_conflict_with_release_branch{detail}",
+                        }
+                        for c in replayed_candidates
+                    ]
+                    raise ReplayConflictError(
+                        f"Fail-Closed: isolating rejected PR(s) {rejected_label} would cause release merge main conflict{detail}",
+                        rejected_prs=sorted(rejected_set),
+                        conflict_chain=chain,
+                    )
         return current_sha, replayed_candidates
     except BaseException as exc:
         active_exc = exc
@@ -303,6 +383,7 @@ def notify_rejected_integrated_prs(
     notified: List[int] = []
     errors: List[Dict[str, Any]] = []
     comment_fn = getattr(gh, "comment_pr", None)
+    label_fn = getattr(gh, "add_pr_label", None)
     for pr_num in sorted({int(n) for n in rejected_prs}):
         info = metadata_by_pr.get(pr_num, {})
         body = format_integrated_pr_rejection_comment(
@@ -313,6 +394,11 @@ def notify_rejected_integrated_prs(
             today_branch=today_branch,
             release_sha=str(info.get("release_sha") or ""),
         )
+        if callable(label_fn):
+            try:
+                label_fn(pr_num, "release-ejected")
+            except Exception as exc:
+                print(f"WARNING: failed to apply release-ejected label on PR #{pr_num}: {type(exc).__name__}: {exc}", file=sys.stderr)
         if not callable(comment_fn):
             errors.append({"pr_number": pr_num, "error": "comment_pr_unavailable"})
             continue
@@ -324,270 +410,3 @@ def notify_rejected_integrated_prs(
             errors.append({"pr_number": pr_num, "error": err_msg})
             print(f"WARNING: failed to post Owner REJECT isolation comment on integrated PR #{pr_num}: {err_msg}", file=sys.stderr)
     return notified, errors
-
-
-_MANIFEST_POLICY_RE = re.compile(
-    r"^POLICY\s+(\S+)\s+::.*\breason=commit_is_not_ancestor\b"
-)
-_MANIFEST_CHECKER_REL = "scripts/ci/check_manifest_base_pointers.py"
-
-
-def _commits_touch_paths(repo_dir: str, commits: Sequence[str], target_paths: Set[str]) -> bool:
-    """Return True if any commit in `commits` modifies a path in `target_paths`."""
-    if not target_paths:
-        return False
-    for csha in commits:
-        proc = _run_git(repo_dir, ["diff-tree", "--no-commit-id", "--name-only", "-r", "--root", csha])
-        if proc.returncode != 0:
-            continue
-        for line in proc.stdout.splitlines():
-            if line.strip() in target_paths:
-                return True
-    return False
-
-
-def isolate_and_replay_with_cascade_recovery(
-    candidates: Sequence[Any],
-    *,
-    rejected_prs: Sequence[int],
-    base_sha: str,
-    staging_branch: str,
-    repo_dir: str,
-    resolve_candidate_commits: Callable[..., Tuple[List[str], Optional[str]]],
-    exclude_refs: Sequence[str] = (),
-    promoted_patch_ids: Optional[Set[str]] = None,
-    max_cascade_passes: int = 32,
-) -> Tuple[str, List[Any], List[Dict[str, Any]]]:
-    """Isolate `rejected_prs` and atomically recover from cascade cherry-pick conflicts.
-
-    Unlike `isolate_and_replay_remaining_prs` (which raises `ReplayConflictError` on the
-    first conflict), when a surviving PR conflicts after removing `rejected_prs`, this
-    expands that conflicted PR through `expand_rejected_prs_for_atomic_bundles` (preserving
-    supersedes_commits atomicity), records exact cascade-isolation diagnostics, and replays
-    the remaining conflict-free PRs cleanly on `base_sha`.
-    """
-    clean_base = _require_hex40(base_sha, "base_sha")
-    excluded_set: Set[int] = {int(n) for n in rejected_prs}
-    cascade_isolated: List[Dict[str, Any]] = []
-    cand_by_pr = {int(c.pr_number): c for c in candidates}
-
-    for _ in range(max(1, int(max_cascade_passes))):
-        try:
-            head_sha, replayed = isolate_and_replay_remaining_prs(
-                candidates,
-                rejected_prs=sorted(excluded_set),
-                base_sha=clean_base,
-                staging_branch=staging_branch,
-                repo_dir=repo_dir,
-                resolve_candidate_commits=resolve_candidate_commits,
-                exclude_refs=exclude_refs,
-                promoted_patch_ids=promoted_patch_ids,
-            )
-            return head_sha, replayed, cascade_isolated
-        except ReplayConflictError as exc:
-            conflict_prs = [
-                int(item["pr_number"])
-                for item in exc.conflict_chain
-                if item.get("pr_number") is not None
-            ]
-            if not conflict_prs:
-                raise
-            surviving_now = [c for c in candidates if int(c.pr_number) not in excluded_set]
-            expanded = expand_rejected_prs_for_atomic_bundles(
-                conflict_prs, surviving_now, repo_dir=repo_dir
-            )
-            newly_added = [pr for pr in expanded if pr not in excluded_set]
-            if not newly_added:
-                raise
-            direct_set = set(conflict_prs)
-            conflict_desc = ", ".join(f"#{n}" for n in sorted(direct_set))
-            for pr_num in newly_added:
-                excluded_set.add(pr_num)
-                cand_obj = cand_by_pr.get(pr_num)
-                if pr_num in direct_set:
-                    reason = f"replay_conflict_cascade: {exc}"
-                else:
-                    reason = (
-                        f"atomic_bundle_co_isolated: forward-fix bundle partner of "
-                        f"conflicted PR(s) {conflict_desc}"
-                    )
-                cascade_isolated.append(
-                    {
-                        "pr_number": pr_num,
-                        "sha": getattr(cand_obj, "sha", "") if cand_obj is not None else "",
-                        "stage": "replay",
-                        "reason": reason,
-                    }
-                )
-    raise RuntimeError(
-        f"Fail-Closed: exceeded max_cascade_passes ({max_cascade_passes}) during cascade conflict recovery"
-    )
-
-
-def prescreen_manifest_base_pointers(
-    candidates: Sequence[Any],
-    *,
-    base_sha: str,
-    staging_branch: str,
-    repo_dir: str,
-    resolve_candidate_commits: Callable[..., Tuple[List[str], Optional[str]]],
-    exclude_refs: Sequence[str] = (),
-    promoted_patch_ids: Optional[Set[str]] = None,
-    max_passes: int = 8,
-) -> Tuple[List[Any], List[Dict[str, Any]]]:
-    """Locally isolate cherry-picked PRs that break `check_manifest_base_pointers.py` POLICY rules.
-
-    When isolating unverified commits rewrites commit SHAs relative to `release/*`, later
-    PR manifests whose `base_commit_sha`/`rebase_base_sha` point to rewritten release commits
-    fail `Repository hygiene (hard gate)` with `POLICY ... reason=commit_is_not_ancestor`.
-    Running this local ~1s check before pushing remote staging CI catches and isolates only
-    those exact PRs (plus their minimal atomic bundle and any conflicted dependents) up front.
-    """
-    if not candidates:
-        return [], []
-    clean_base = _require_hex40(base_sha, "base_sha")
-    checker_in_base = _run_git(repo_dir, ["cat-file", "-e", f"{clean_base}:{_MANIFEST_CHECKER_REL}"])
-    if checker_in_base.returncode != 0 and not (Path(repo_dir) / _MANIFEST_CHECKER_REL).is_file():
-        return list(candidates), []
-
-    orig_head = _run_git(repo_dir, ["rev-parse", "HEAD"])
-    if orig_head.returncode != 0:
-        return list(candidates), []
-    original_sha = _require_hex40(orig_head.stdout, "original HEAD")
-    sym = _run_git(repo_dir, ["symbolic-ref", "--short", "-q", "HEAD"])
-    original_ref = sym.stdout.strip() if sym.returncode == 0 else None
-
-    cand_by_pr = {int(c.pr_number): c for c in candidates}
-    excluded_set: Set[int] = set()
-    isolated_records: List[Dict[str, Any]] = []
-    recorded_prs: Set[int] = set()
-    temp_branch = f"{staging_branch}-hygiene-{uuid.uuid4().hex[:8]}"
-    branch_ref = f"refs/heads/{temp_branch}"
-    created_temp_branch = False
-
-    try:
-        surviving = list(candidates)
-        for _ in range(max(1, int(max_passes))):
-            if not surviving:
-                break
-            try:
-                head_sha, replayed, cascade = isolate_and_replay_with_cascade_recovery(
-                    candidates,
-                    rejected_prs=sorted(excluded_set),
-                    base_sha=clean_base,
-                    staging_branch=staging_branch,
-                    repo_dir=repo_dir,
-                    resolve_candidate_commits=resolve_candidate_commits,
-                    exclude_refs=exclude_refs,
-                    promoted_patch_ids=promoted_patch_ids,
-                )
-            except Exception as exc:
-                print(
-                    f"WARNING: manifest base-pointer prescreen replay skipped ({type(exc).__name__}: {exc})",
-                    file=sys.stderr,
-                )
-                return list(candidates), []
-            for item in cascade:
-                pr_num = int(item["pr_number"])
-                excluded_set.add(pr_num)
-                if pr_num not in recorded_prs:
-                    recorded_prs.add(pr_num)
-                    isolated_records.append(item)
-            surviving = replayed
-            if not surviving or head_sha == clean_base:
-                break
-
-            checkout_cmd = ["checkout", "-B", temp_branch, head_sha]
-            co = _run_git(repo_dir, checkout_cmd)
-            if co.returncode != 0:
-                print(
-                    f"WARNING: manifest base-pointer prescreen checkout failed: {co.stderr.strip()}",
-                    file=sys.stderr,
-                )
-                return list(candidates), []
-            created_temp_branch = True
-
-            checker_file = Path(repo_dir) / _MANIFEST_CHECKER_REL
-            if not checker_file.is_file():
-                break
-            try:
-                chk = subprocess.run(
-                    [sys.executable, str(checker_file), "--commit", head_sha],
-                    cwd=repo_dir,
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                    timeout=120,
-                )
-            except (OSError, subprocess.SubprocessError) as exc:
-                print(
-                    f"WARNING: manifest base-pointer prescreen execution error: {exc}",
-                    file=sys.stderr,
-                )
-                break
-            if chk.returncode == 0:
-                return surviving, isolated_records
-
-            offending_paths: Set[str] = set()
-            for line in (chk.stdout or "").splitlines():
-                m = _MANIFEST_POLICY_RE.match(line.strip())
-                if m:
-                    offending_paths.add(m.group(1).strip())
-            if not offending_paths:
-                # Non-ancestor POLICY not present (e.g. exit 2 INCOMPLETE or unrelated check)
-                break
-
-            offending_prs: List[int] = []
-            for cand in surviving:
-                commits, err = resolve_candidate_commits(
-                    repo_dir, cand, clean_base, exclude_refs=exclude_refs
-                )
-                if err or not commits:
-                    continue
-                if _commits_touch_paths(repo_dir, commits, offending_paths):
-                    offending_prs.append(int(cand.pr_number))
-            if not offending_prs:
-                break
-
-            expanded = expand_rejected_prs_for_atomic_bundles(
-                offending_prs, surviving, repo_dir=repo_dir
-            )
-            newly_added = [pr for pr in expanded if pr not in excluded_set]
-            if not newly_added:
-                break
-            direct_offenders = set(offending_prs)
-            offender_label = ", ".join(f"#{n}" for n in sorted(direct_offenders))
-            paths_label = ", ".join(sorted(offending_paths)[:6])
-            for pr_num in newly_added:
-                excluded_set.add(pr_num)
-                if pr_num not in recorded_prs:
-                    recorded_prs.add(pr_num)
-                    cand_obj = cand_by_pr.get(pr_num)
-                    if pr_num in direct_offenders:
-                        reason = (
-                            f"manifest_base_pointer_policy: non-ancestor base_commit_sha/rebase_base_sha "
-                            f"after decoupled cherry-pick ({paths_label})"
-                        )
-                        stage = "hygiene"
-                    else:
-                        reason = (
-                            f"atomic_bundle_co_isolated: forward-fix bundle partner of "
-                            f"manifest-pointer-isolated PR(s) {offender_label}"
-                        )
-                        stage = "hygiene"
-                    isolated_records.append(
-                        {
-                            "pr_number": pr_num,
-                            "sha": getattr(cand_obj, "sha", "") if cand_obj is not None else "",
-                            "stage": stage,
-                            "reason": reason,
-                        }
-                    )
-            surviving = [c for c in surviving if int(c.pr_number) not in excluded_set]
-
-        return surviving, isolated_records
-    finally:
-        _run_git(repo_dir, ["checkout", original_ref] if original_ref else ["checkout", "--detach", original_sha])
-        if created_temp_branch:
-            if _run_git(repo_dir, ["show-ref", "--verify", "--quiet", branch_ref]).returncode == 0:
-                _run_git(repo_dir, ["branch", "-D", temp_branch])

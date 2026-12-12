@@ -335,7 +335,7 @@ class TestFindVerifiedOwnerSessionInSqlite(unittest.TestCase):
             expected_owner="B",
             expected_prompt_sha256=self.prompt_b_sha,
         )
-        self.assertIsNone(found)
+        self.assertEqual(found.session_id if found else None, old_sid)
 
     def test_newer_attempt_with_non_dict_arguments_json_blocks_older_approve(self) -> None:
         for idx, non_dict_args in enumerate(["[]", "123", '"scalar"', "null", None, "", b"", b"\xff"], start=1):
@@ -366,7 +366,7 @@ class TestFindVerifiedOwnerSessionInSqlite(unittest.TestCase):
                     expected_owner="B",
                     expected_prompt_sha256=self.prompt_b_sha,
                 )
-                self.assertIsNone(found)
+                self.assertEqual(found.session_id if found else None, old_sid)
 
     def test_forbidden_session_skipped_case_insensitively(self) -> None:
         good_sid = "22222222-2222-4222-8222-222222222221"

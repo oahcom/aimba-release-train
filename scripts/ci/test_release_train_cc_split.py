@@ -58,10 +58,6 @@ class TestProductionLineBudgetsAndExports(unittest.TestCase):
         self.assertIs(promo_split.CIQueueTimeoutError, promo_iso.CIQueueTimeoutError)
         self.assertIs(promo_split._is_ci_queue_timeout, promo_iso._is_ci_queue_timeout)
         self.assertIs(promo_split._can_fast_forward_prefix, promo_iso._can_fast_forward_prefix)
-        self.assertIs(
-            promo_split._find_patch_equivalent_staging_tip,
-            promo_iso._find_patch_equivalent_staging_tip,
-        )
         self.assertIs(promo_split._checkout_reset_staging, promo_iso._checkout_reset_staging)
         self.assertIs(promo_split.SubsetProbeCache, promo_iso.SubsetProbeCache)
         self.assertIs(promo_split.run_bisect_probe, promo_iso.run_bisect_probe)

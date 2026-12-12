@@ -1,0 +1,397 @@
+"""Real bare-git integration regression tests for audit_and_replay_integration_branch."""
+from __future__ import annotations
+
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+from unittest import mock
+
+from scripts.ci import release_train as rt
+from scripts.ci.release_train_integration import (
+    audit_integrated_commits,
+    fetch_release_branch,
+    initialize_staging_branch,
+)
+from scripts.ci.release_train_selection import (
+    IntegrationAuditBlockedError,
+    _ReleaseBaseResolver,
+    _verify_integrated_pr_evidence,
+    _verify_partial_batch_boundary,
+    audit_and_replay_integration_branch,
+)
+
+
+class _BareGitHarness:
+    """Real local bare remote + working tree harness for integration replay tests."""
+
+    def __init__(self, root: Path, today_branch: str = "release/2026-12-10") -> None:
+        self.root = root
+        self.bare = root / "origin.git"
+        self.work = root / "work"
+        self.today = today_branch
+        subprocess.run(["git", "init", "--bare", str(self.bare)], check=True, capture_output=True)
+        subprocess.run(["git", "init", "-b", "main", str(self.work)], check=True, capture_output=True)
+        self.git("config", "user.name", "AMBA Replay Test")
+        self.git("config", "user.email", "amba-replay-test@example.invalid")
+        self.main_sha = self.commit("base.txt", "base\n", "chore: initial base")
+        self.git("remote", "add", "origin", str(self.bare))
+        self.git("push", "origin", "main")
+
+    def git(self, *args: str) -> str:
+        proc = subprocess.run(["git", *args], cwd=self.work, text=True, capture_output=True)
+        if proc.returncode != 0:
+            raise AssertionError(f"git {' '.join(args)} failed: {proc.stderr or proc.stdout}")
+        return proc.stdout.strip()
+
+    def commit(self, filename: str, content: str, message: str) -> str:
+        target = self.work / filename
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+        self.git("add", filename)
+        self.git("commit", "-m", message)
+        return self.git("rev-parse", "HEAD")
+
+    def make_pr_meta(
+        self,
+        pr_num: int,
+        sha: str,
+        *,
+        title: str,
+        base_branch: Optional[str] = None,
+        labels: Optional[List[str]] = None,
+        checks: Optional[List[Dict[str, Any]]] = None,
+        comments: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        return {
+            "number": pr_num,
+            "title": title,
+            "state": "MERGED",
+            "mergedAt": "2026-12-10T01:00:00Z",
+            "baseRefName": base_branch or self.today,
+            "headRefOid": sha,
+            "mergeCommit": {"oid": sha},
+            "createdAt": "2026-12-10T00:30:00Z",
+            "labels": [{"name": lb} for lb in (labels or [])],
+            "comments": comments or [],
+            "statusCheckRollup": checks or [],
+        }
+
+
+class _LocalGitGH:
+    """Minimal GitHub facade backed by real local git commands."""
+
+    def __init__(self, cwd: Path, pr_meta: Dict[int, Dict[str, Any]]) -> None:
+        self.cwd = cwd
+        self.pr_meta = pr_meta
+
+    def _git_remote(self, args: List[str], *, cwd: Optional[str] = None, timeout: int = 120) -> str:
+        proc = subprocess.run(
+            ["git", *args], cwd=cwd or str(self.cwd), text=True, capture_output=True, timeout=timeout,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(proc.stderr or proc.stdout)
+        return proc.stdout
+
+    def _run(self, args: List[str], *, cwd: Optional[str] = None, **kwargs: Any) -> str:
+        proc = subprocess.run(args, cwd=cwd or str(self.cwd), text=True, capture_output=True, **kwargs)
+        if proc.returncode != 0:
+            raise RuntimeError(proc.stderr or proc.stdout)
+        return proc.stdout
+
+    def get_pr_metadata_for_integration_audit(self, pr_number: int) -> Optional[Dict[str, Any]]:
+        return self.pr_meta.get(pr_number)
+
+    def get_check_runs(self, _sha: str) -> List[Dict[str, Any]]:
+        return []
+
+
+class AuditAndReplayIntegrationBranchBareGitTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory(prefix="amba-selection-replay-")
+        self.harness = _BareGitHarness(Path(self.temp.name))
+
+    def tearDown(self) -> None:
+        self.temp.cleanup()
+
+    def _run_replay(
+        self,
+        gh: _LocalGitGH,
+        main_sha: str,
+        *,
+        ejected: Optional[List[Dict[str, Any]]] = None,
+        batch_state: Optional[Dict[str, Any]] = None,
+        commit_shas_out: Optional[Dict[int, str]] = None,
+        isolate_unverified: bool = False,
+        defer_ci_to_promotion: bool = False,
+        push_calls: Optional[List[bool]] = None,
+        wait_result: Tuple[bool, List[str]] = (True, []),
+        wait_calls: Optional[List[str]] = None,
+        ejected_callback_records: Optional[List[Dict[str, Any]]] = None,
+        verify_side_effect: Any = None,
+    ) -> Tuple[str, List[Any]]:
+        ejected_list = ejected if ejected is not None else []
+        staging = self.harness.today.replace("release/", "release-staging/", 1)
+
+        def _push() -> None:
+            if push_calls is not None:
+                push_calls.append(True)
+
+        def _wait(_get_runs: Any, sha: str, **_kw: Any) -> Tuple[bool, List[str]]:
+            if wait_calls is not None:
+                wait_calls.append(sha)
+            return wait_result
+
+        def _eject_cb(_gh: Any, records: List[Dict[str, Any]], _branch: str) -> None:
+            if ejected_callback_records is not None:
+                ejected_callback_records.extend(records)
+
+        patch_kwargs: Dict[str, Any] = (
+            {"side_effect": verify_side_effect}
+            if verify_side_effect is not None
+            else {"return_value": (True, "ok", "exact")}
+        )
+        with mock.patch("release_train_integration_evidence.verify_rebased_review_evidence", **patch_kwargs):
+            return audit_and_replay_integration_branch(
+                gh,
+                "oahcom/AiMemoryBrainArchitecture",
+                str(self.harness.work),
+                main_sha,
+                self.harness.today,
+                staging,
+                ("rt-gates",),
+                timeout_per_pr=60,
+                integration_sess_verifier=None,
+                ejected=ejected_list,
+                push_staging_fn=_push,
+                fetch_release_branch_fn=fetch_release_branch,
+                audit_integrated_commits_fn=audit_integrated_commits,
+                invoke_audit_fn=rt._invoke_audit_integrated_commits,
+                emit_diagnostics_fn=lambda *_a, **_kw: {},
+                initialize_staging_branch_fn=initialize_staging_branch,
+                eject_replay_failures_fn=_eject_cb,
+                resolve_pr_number_by_commit_sha_fn=lambda *_a, **_kw: None,
+                wait_for_checks_fn=_wait,
+                batch_state=batch_state,
+                integrated_commit_shas_out=commit_shas_out,
+                isolate_unverified=isolate_unverified,
+                defer_ci_to_promotion=defer_ci_to_promotion,
+            )
+
+    def test_normal_replay_populates_candidates_shas_and_runs_phase0_ci(self) -> None:
+        self.harness.git("checkout", "-b", self.harness.today)
+        c1 = self.harness.commit("a.txt", "alpha\n", "feat: alpha (#201)")
+        c2 = self.harness.commit("b.txt", "beta\n", "feat: beta (#202)")
+        self.harness.git("push", "origin", self.harness.today)
+        self.harness.git("checkout", "main")
+
+        pr_meta = {
+            201: self.harness.make_pr_meta(
+                201, c1, title="feat: alpha", labels=["ready-for-release"],
+                checks=[{"name": "rt-gates", "conclusion": "SUCCESS"}],
+                comments=[{"body": "lgtm"}],
+            ),
+            202: self.harness.make_pr_meta(
+                202, c2, title="feat: beta",
+                checks=[{"context": "rt-gates", "state": "SUCCESS"}],
+            ),
+        }
+        gh = _LocalGitGH(self.harness.work, pr_meta)
+        batch_state: Dict[str, Any] = {}
+        commit_shas_out: Dict[int, str] = {}
+        push_calls: List[bool] = []
+        wait_calls: List[str] = []
+
+        base_sha, prs = self._run_replay(
+            gh, self.harness.main_sha,
+            batch_state=batch_state, commit_shas_out=commit_shas_out,
+            push_calls=push_calls, wait_calls=wait_calls,
+        )
+        self.assertEqual(base_sha, c2)
+        self.assertEqual([p.number for p in prs], [201, 202])
+        self.assertEqual(prs[0].labels, ["ready-for-release"])
+        self.assertEqual(prs[0].checks, {"rt-gates": "success"})
+        self.assertEqual(prs[0].comments, ["lgtm"])
+        self.assertEqual(prs[1].checks, {"rt-gates": "success"})
+        self.assertEqual(commit_shas_out, {201: c1, 202: c2})
+        self.assertEqual(batch_state, {"partial_batch": False, "total_pending_commits": 2, "selected_commits": 2})
+        self.assertEqual(push_calls, [True])
+        self.assertEqual(wait_calls, [c2])
+
+    def test_already_replayed_verbatim_cherry_pick_is_skipped(self) -> None:
+        self.harness.git("checkout", "-b", self.harness.today)
+        c1 = self.harness.commit("a.txt", "alpha\n", "feat: alpha (#301)")
+        c2 = self.harness.commit("b.txt", "beta\n", "feat: beta (#302)")
+        self.harness.git("push", "origin", self.harness.today)
+
+        # Replay c1 verbatim onto main via cherry-pick -x; main advances past merge-base.
+        self.harness.git("checkout", "main")
+        self.harness.git("cherry-pick", "-x", c1)
+        new_main = self.harness.git("rev-parse", "HEAD")
+        self.harness.git("push", "origin", "main")
+
+        pr_meta = {
+            301: self.harness.make_pr_meta(301, c1, title="feat: alpha"),
+            302: self.harness.make_pr_meta(302, c2, title="feat: beta"),
+        }
+        gh = _LocalGitGH(self.harness.work, pr_meta)
+        batch_state: Dict[str, Any] = {}
+        base_sha, prs = self._run_replay(gh, new_main, batch_state=batch_state)
+
+        self.assertEqual([p.number for p in prs], [302])
+        self.assertEqual(batch_state, {"partial_batch": False, "total_pending_commits": 1, "selected_commits": 1})
+        self.assertEqual(self.harness.git("show", f"{base_sha}:b.txt"), "beta")
+
+    def test_unverified_isolation_and_fail_closed_modes(self) -> None:
+        self.harness.git("checkout", "-b", self.harness.today)
+        c1 = self.harness.commit("good.txt", "good\n", "feat: good (#401)")
+        c2 = self.harness.commit("bad.txt", "bad\n", "feat: bad (#402)")
+        self.harness.git("push", "origin", self.harness.today)
+        self.harness.git("checkout", "main")
+
+        pr_meta = {
+            401: self.harness.make_pr_meta(401, c1, title="feat: good"),
+            402: self.harness.make_pr_meta(402, c2, title="feat: bad"),
+        }
+        gh = _LocalGitGH(self.harness.work, pr_meta)
+
+        def _verify_only_401(_comments, head, *_a, **_kw):
+            if head == c1:
+                return (True, "ok", "exact")
+            return (False, "missing reviewer 2", "")
+
+        # Fail-Closed when isolate_unverified=False
+        with self.assertRaises(IntegrationAuditBlockedError):
+            self._run_replay(gh, self.harness.main_sha, isolate_unverified=False, verify_side_effect=_verify_only_401)
+
+        # Fail-Closed when isolate_unverified=True but ZERO verified commits survive
+        with self.assertRaises(IntegrationAuditBlockedError):
+            self._run_replay(
+                gh,
+                self.harness.main_sha,
+                isolate_unverified=True,
+                verify_side_effect=lambda *_a, **_kw: (False, "all unverified", ""),
+            )
+
+        # Isolates #402 when isolate_unverified=True and replays #401 cleanly
+        ejected: List[Dict[str, Any]] = []
+        batch_state: Dict[str, Any] = {}
+        base_sha, prs = self._run_replay(
+            gh, self.harness.main_sha,
+            ejected=ejected, batch_state=batch_state,
+            isolate_unverified=True, defer_ci_to_promotion=True,
+            verify_side_effect=_verify_only_401,
+        )
+        self.assertEqual([p.number for p in prs], [401])
+        self.assertTrue(batch_state["partial_batch"])
+        self.assertEqual(len(ejected), 1)
+        self.assertEqual(ejected[0]["number"], 402)
+        self.assertEqual(self.harness.git("show", f"{base_sha}:good.txt"), "good")
+        # bad.txt must NOT exist on replayed staging tip
+        proc = subprocess.run(
+            ["git", "cat-file", "-e", f"{base_sha}:bad.txt"],
+            cwd=self.harness.work, capture_output=True,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+
+    def test_conflict_replay_failure_rolls_back_and_ejects_conflicting_pr(self) -> None:
+        self.harness.git("checkout", "-b", self.harness.today)
+        c1 = self.harness.commit("clean.txt", "clean\n", "feat: clean (#501)")
+        c2 = self.harness.commit("base.txt", "release-branch-edit\n", "feat: conflicting (#502)")
+        self.harness.git("push", "origin", self.harness.today)
+
+        # Advance main with a conflicting edit to base.txt
+        self.harness.git("checkout", "main")
+        new_main = self.harness.commit("base.txt", "main-conflicting-edit\n", "fix: main edit")
+        self.harness.git("push", "origin", "main")
+
+        pr_meta = {
+            501: self.harness.make_pr_meta(501, c1, title="feat: clean"),
+            502: self.harness.make_pr_meta(502, c2, title="feat: conflicting"),
+        }
+        gh = _LocalGitGH(self.harness.work, pr_meta)
+        ejected: List[Dict[str, Any]] = []
+        cb_records: List[Dict[str, Any]] = []
+        base_sha, prs = self._run_replay(
+            gh, new_main, ejected=ejected, ejected_callback_records=cb_records, defer_ci_to_promotion=True,
+        )
+        self.assertEqual([p.number for p in prs], [501])
+        self.assertEqual(len(ejected), 1)
+        self.assertEqual(ejected[0]["number"], 502)
+        self.assertEqual(len(cb_records), 1)
+        # Working tree must be clean (cherry-pick --abort succeeded) and staging tip keeps clean.txt + main base.txt
+        self.assertEqual(self.harness.git("status", "--porcelain"), "")
+        self.assertEqual(self.harness.git("show", f"{base_sha}:clean.txt"), "clean")
+        self.assertEqual(self.harness.git("show", f"{base_sha}:base.txt"), "main-conflicting-edit")
+
+    def test_phase0_ci_failure_raises_runtime_error_and_defer_skips_ci(self) -> None:
+        self.harness.git("checkout", "-b", self.harness.today)
+        c1 = self.harness.commit("ci.txt", "ci\n", "feat: ci (#601)")
+        self.harness.git("push", "origin", self.harness.today)
+        self.harness.git("checkout", "main")
+
+        pr_meta = {601: self.harness.make_pr_meta(601, c1, title="feat: ci")}
+        gh = _LocalGitGH(self.harness.work, pr_meta)
+
+        with self.assertRaisesRegex(RuntimeError, "failed required checks: rt-gates:failure"):
+            self._run_replay(gh, self.harness.main_sha, wait_result=(False, ["rt-gates:failure"]))
+
+        push_calls: List[bool] = []
+        wait_calls: List[str] = []
+        _sha, prs = self._run_replay(
+            gh, self.harness.main_sha,
+            defer_ci_to_promotion=True, push_calls=push_calls, wait_calls=wait_calls,
+        )
+        self.assertEqual([p.number for p in prs], [601])
+        self.assertEqual(push_calls, [])
+        self.assertEqual(wait_calls, [])
+
+    def test_helper_fail_closed_boundaries(self) -> None:
+        gh = _LocalGitGH(self.harness.work, {})
+        ok, reason = _verify_integrated_pr_evidence(
+            {"mergedAt": None, "headRefOid": "a" * 40},
+            gh=gh, repo="oahcom/repo", tmpdir=str(self.harness.work),
+            verify_review_evidence_fn=lambda *_a, **_kw: (True, "ok"),
+            integration_sess_verifier=None,
+        )
+        self.assertEqual((ok, reason), (False, "referenced PR is not recorded as merged"))
+
+        ok2, reason2 = _verify_integrated_pr_evidence(
+            {"mergedAt": "2026-12-10T01:00:00Z", "headRefOid": ""},
+            gh=gh, repo="oahcom/repo", tmpdir=str(self.harness.work),
+            verify_review_evidence_fn=lambda *_a, **_kw: (True, "ok"),
+            integration_sess_verifier=None,
+        )
+        self.assertEqual((ok2, reason2), (False, "PR metadata has no headRefOid"))
+
+        # _ReleaseBaseResolver caches fetch failure cleanly and handles non-date branches
+        fetch_attempts = 0
+
+        def _failing_fetch(*_a: Any) -> str:
+            nonlocal fetch_attempts
+            fetch_attempts += 1
+            raise RuntimeError("remote missing")
+
+        resolver = _ReleaseBaseResolver(gh, str(self.harness.work), "not-a-date", _failing_fetch)
+        self.assertEqual(resolver.list_earlier_release_bases(), [])
+        res1 = resolver.verify_ancestor_release_base("release/2026-12-09", self.harness.main_sha)
+        res2 = resolver.verify_ancestor_release_base("release/2026-12-09", self.harness.main_sha)
+        self.assertFalse(res1[0])
+        self.assertEqual(res1, res2)
+        self.assertEqual(fetch_attempts, 1)
+
+        # _verify_partial_batch_boundary fails closed on mismatch
+        class _BadCountGH:
+            def _run(self, _args: List[str], cwd: Optional[str] = None) -> str:
+                return "99\n"
+
+        with self.assertRaisesRegex(RuntimeError, "Fail-Closed integration batch boundary mismatch"):
+            _verify_partial_batch_boundary(
+                _BadCountGH(), str(self.harness.work), self.harness.main_sha,
+                "a" * 40, ["a" * 40, "b" * 40], ["a" * 40], set(),
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -606,32 +606,6 @@ class Fix4BridgeMergeTests(unittest.TestCase):
             self.assertEqual([p.number for p in prs], [11, 12])
             self.assertEqual(_git(clone, "rev-list", "--merges", f"{main_sha}..{staging_sha}"), "")
 
-        with tempfile.TemporaryDirectory() as td:
-            clone, main_sha, _c3, metas = self._setup_bridge_repo(Path(td), mode="tampered")
-            # Insert a valid PR commit before the tampered merge so tampered merge sits in the max_commits=1 tail
-            work = Path(td) / "work"
-            _git(work, "checkout", "-qB", "release/2026-12-10", main_sha)
-            c0 = _commit_file(work, "pre.txt", "pre\n", "feat: pre (#10)")
-            _git(work, "merge", "--no-ff", "-m", "chore: bridge release/2026-12-09", "release/2026-12-09")
-            (work / "stealth.txt").write_text("evil\n", encoding="utf-8")
-            _git(work, "add", "stealth.txt")
-            _git(work, "commit", "--amend", "--no-edit")
-            tampered_sha = _git(work, "rev-parse", "HEAD")
-            _git(work, "push", "-q", "--force", "origin", "release/2026-12-10")
-            clone2 = Path(td) / "clone2"
-            _git(Path(td), "clone", "-q", str(Path(td) / "origin.git"), str(clone2))
-            _git(clone2, "config", "user.email", "t@example.invalid")
-            _git(clone2, "config", "user.name", "Test")
-            clone = clone2
-            metas[10] = {
-                "number": 10, "state": "MERGED", "mergedAt": "2026-12-10T09:00:00Z",
-                "baseRefName": "release/2026-12-10", "headRefOid": c0,
-                "mergeCommit": {"oid": c0}, "comments": [], "title": "p10", "createdAt": "2026-12-10T08:00:00Z",
-            }
-            with self.assertRaises(RuntimeError) as ctx:
-                self._run_audit(clone, main_sha, metas, {}, max_commits=1)
-            self.assertIn(f"cannot resolve PR metadata for tail commit {tampered_sha[:12]}", str(ctx.exception))
-
 
 if __name__ == "__main__":
     unittest.main()

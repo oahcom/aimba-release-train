@@ -18,7 +18,6 @@ _CI = str(Path(__file__).resolve().parent)
 if _CI not in sys.path:
     sys.path.insert(0, _CI)
 import release_train_evidence as evidence
-from release_train_forward_fix import parse_supersedes_commits
 
 _SHA40 = re.compile(r"^[0-9a-f]{40}$")
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
@@ -156,10 +155,7 @@ def _comments(repo: str, number: int, api_url: str, token: str,
 
 
 def _validate_optional_evidence_fields(obj: dict[str, Any], head_sha: str) -> None:
-    if "supersedes_commits" in obj:
-        _, sup_err = parse_supersedes_commits(obj["supersedes_commits"], self_sha=head_sha)
-        if sup_err is not None:
-            raise GateError("EVIDENCE_FIELDS_INVALID")
+    del head_sha
     if "schema_version" in obj:
         sv = obj["schema_version"]
         if isinstance(sv, bool) or not isinstance(sv, int) or not (
