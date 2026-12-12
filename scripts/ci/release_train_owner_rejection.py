@@ -409,4 +409,19 @@ def notify_rejected_integrated_prs(
             err_msg = f"{type(exc).__name__}: {exc}"
             errors.append({"pr_number": pr_num, "error": err_msg})
             print(f"WARNING: failed to post Owner REJECT isolation comment on integrated PR #{pr_num}: {err_msg}", file=sys.stderr)
+        try:
+            from release_train_issue_close import bounce_back_linked_issues
+
+            owner_id = str(info.get("owner_id") or "UNKNOWN")
+            verdict_summary = str(info.get("summary") or fallback_reason)
+            bounce_back_linked_issues(
+                gh,
+                pr_num,
+                f"Owner {owner_id} REJECT on {today_branch}: {verdict_summary}",
+            )
+        except Exception as exc:
+            print(
+                f"WARNING: failed to bounce back linked issues for Owner-rejected PR #{pr_num}: {type(exc).__name__}: {exc}",
+                file=sys.stderr,
+            )
     return notified, errors
