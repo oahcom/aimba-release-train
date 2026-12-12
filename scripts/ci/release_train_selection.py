@@ -534,6 +534,16 @@ def audit_and_replay_integration_branch(
         replayed_integrated, today_branch, integrated_commit_shas_out, CandidatePR,
         repo_name=repo,
     )
+    if (
+        batch_state is not None
+        and not integrated_prs
+        and has_candidate_prs
+        and (isolated_unverified or replay_ejections)
+    ):
+        batch_state["prefix_truncated"] = False
+        batch_state["partial_batch"] = False
+        if isolated_unverified:
+            batch_state["deferred_unverified_commits"] = list(isolated_unverified)
     if replayed_integrated and not defer_ci_to_promotion:
         push_staging_fn()
         checks_ok, check_errors = wait_for_checks_fn(

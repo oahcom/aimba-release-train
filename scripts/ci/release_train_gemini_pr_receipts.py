@@ -27,13 +27,51 @@ from release_train_gemini_receipts import (
 )
 
 _PR_REVIEW_SLOTS = frozenset({"reviewer_1", "reviewer_2"})
-_REPO_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_REPO_NAME_RE = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9])?/[A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9])?$"
+)
 HMAC_KEY_FILE_ENV = "AIMBA_GEMINI_RECEIPT_HMAC_KEY_FILE"
 DEFAULT_HMAC_KEY_FILE = "/etc/aimba/gemini-receipt-hmac.key"
-_ALLOWED_KEY_MODES = frozenset({0o400, 0o600})
+_ALLOWED_SELF_KEY_MODES = frozenset({0o400, 0o600})
+_ALLOWED_ROOT_EUID_KEY_MODES = frozenset({0o400, 0o600, 0o440})
+_ALLOWED_ROOT_SHARED_KEY_MODE = 0o440
 _MIN_HMAC_KEY_BYTES = 16
 _MAX_HMAC_KEY_FILE_BYTES = 4096
 _RECEIPT_HMAC_DOMAIN = "aimba-gemini-pr-review-receipt-v1"
+
+
+def _validate_hmac_key_stat(
+    st: os.stat_result,
+    key_path: Path,
+    *,
+    euid: int,
+    egid: int,
+) -> Tuple[bool, str]:
+    """Validate HMAC key file type, owner/group, and mode against the real POSIX permission contract."""
+    if not stat.S_ISREG(st.st_mode):
+        return False, f"gemini receipt HMAC key path must be a regular file: {key_path}"
+    mode = stat.S_IMODE(st.st_mode)
+    if euid == 0:
+        if st.st_uid != 0:
+            return False, f"gemini receipt HMAC key file {key_path} owner uid {st.st_uid} untrusted (expected 0)"
+        if mode not in _ALLOWED_ROOT_EUID_KEY_MODES:
+            return False, (
+                f"gemini receipt HMAC key file {key_path} permissions must be 0400, 0600, or 0440 (got {oct(mode)})"
+            )
+        return True, "ok"
+    if st.st_uid == euid:
+        if mode not in _ALLOWED_SELF_KEY_MODES:
+            return False, f"gemini receipt HMAC key file {key_path} permissions must be 0400 or 0600 (got {oct(mode)})"
+        return True, "ok"
+    if st.st_uid == 0:
+        if st.st_gid != egid:
+            return False, f"gemini receipt HMAC key file {key_path} group gid {st.st_gid} untrusted (expected {egid})"
+        if mode != _ALLOWED_ROOT_SHARED_KEY_MODE:
+            return False, (
+                f"gemini receipt HMAC key file {key_path} permissions must be 0440 for root-owned shared key (got {oct(mode)})"
+            )
+        return True, "ok"
+    return False, f"gemini receipt HMAC key file {key_path} owner uid {st.st_uid} untrusted (expected 0 or {euid})"
 
 
 def load_gemini_receipt_hmac_key(hmac_key_file: Optional[Path] = None) -> Tuple[Optional[bytes], str]:
@@ -47,17 +85,9 @@ def load_gemini_receipt_hmac_key(hmac_key_file: Optional[Path] = None) -> Tuple[
         return None, f"gemini receipt HMAC key unavailable at {key_path}: {exc}"
     try:
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            return None, f"gemini receipt HMAC key path must be a regular file: {key_path}"
-        mode = stat.S_IMODE(st.st_mode)
-        if mode not in _ALLOWED_KEY_MODES:
-            return None, f"gemini receipt HMAC key file {key_path} permissions must be 0400 or 0600 (got {oct(mode)})"
-        euid = os.geteuid()
-        if st.st_uid not in (0, euid):
-            return (
-                None,
-                f"gemini receipt HMAC key file {key_path} owner uid {st.st_uid} untrusted (expected 0 or {euid})",
-            )
+        ok_st, st_err = _validate_hmac_key_stat(st, key_path, euid=os.geteuid(), egid=os.getegid())
+        if not ok_st:
+            return None, st_err
         if st.st_size > _MAX_HMAC_KEY_FILE_BYTES:
             return (
                 None,
@@ -81,7 +111,7 @@ def load_gemini_receipt_hmac_key(hmac_key_file: Optional[Path] = None) -> Tuple[
         return None, f"gemini receipt HMAC key read error at {key_path}: {exc}"
     finally:
         os.close(fd)
-    key_bytes = b"".join(chunks).strip()
+    key_bytes = b"".join(chunks).rstrip(b"\r\n")
     if len(key_bytes) < _MIN_HMAC_KEY_BYTES:
         return None, f"gemini receipt HMAC key too short (minimum {_MIN_HMAC_KEY_BYTES} bytes required)"
     return key_bytes, "ok"
@@ -123,7 +153,7 @@ def _validate_repo_slug(repo: Optional[str]) -> Optional[str]:
     if not _REPO_NAME_RE.fullmatch(cleaned):
         return None
     owner, name = cleaned.split("/", 1)
-    if owner in {".", ".."} or name in {".", ".."}:
+    if ".." in owner or ".." in name:
         return None
     return cleaned
 
@@ -203,6 +233,9 @@ def record_gemini_pr_review_receipt(
         created_at=created_at,
     )
     r_db = receipts_db_path_for(session_db)
+    ok_tb, tb_reason = _check_receipts_trust_boundary(session_db, r_db, allow_missing=True)
+    if not ok_tb:
+        raise ValueError(tb_reason)
     con = _init_receipts_db(r_db)
     try:
         con.execute(

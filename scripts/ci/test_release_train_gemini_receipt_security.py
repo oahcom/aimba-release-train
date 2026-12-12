@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import os
 import sqlite3
+import stat
 import sys
 import tempfile
 import unittest
@@ -17,6 +18,7 @@ if _CI_DIR not in sys.path:
 import release_train_evidence as rte
 import release_train_gemini_pr_receipts as gpr
 import release_train_gemini_receipts as gr
+import publish_review_evidence as pub
 import release_train_pr_gate as pr_gate
 from test_release_train_gemini_evidence import (
     HEAD_SHA,
@@ -191,6 +193,10 @@ class TestGeminiReceiptSecurityRegressions(unittest.TestCase):
             db = Path(td) / "work-items.sqlite3"
             _init_so_mcp_db(db)
             r_db = gr.receipts_db_path_for(db)
+            r_db.parent.mkdir(parents=True, exist_ok=True)
+            os.chmod(r_db.parent, 0o700)
+            r_db.write_bytes(b"")
+            os.chmod(r_db, 0o644)
             real_chmod = os.chmod
 
             def _fail_db_chmod(path, mode):
@@ -200,16 +206,53 @@ class TestGeminiReceiptSecurityRegressions(unittest.TestCase):
 
             with mock.patch("release_train_gemini_receipts.os.chmod", side_effect=_fail_db_chmod):
                 with self.assertRaises(PermissionError):
-                    gpr.record_gemini_pr_review_receipt(
-                        session_db=db, review_id=REV1_ID, repo=REPO, pr_number=PR_NUM,
-                        head_sha=HEAD_SHA, reviewer_slot="reviewer_1", prompt=PROMPT_1, reply=REPLY_1,
-                    )
-            con = sqlite3.connect(str(r_db))
-            try:
-                count = con.execute("SELECT COUNT(*) FROM gemini_pr_review_receipts").fetchone()[0]
-            finally:
-                con.close()
-            self.assertEqual(count, 0)
+                    gr._init_receipts_db(r_db)
+            self.assertNotIn((str(r_db.resolve()), r_db.lstat().st_ino), gr._INITIALIZED_RECEIPTS_DBS)
+
+    def test_new_receipts_db_created_0600_without_redundant_chmod_and_rejects_symlinks(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            db = root / "work-items.sqlite3"
+            _init_so_mcp_db(db)
+            r_db = gr.receipts_db_path_for(db)
+
+            # 1. Symlink directory rejected Fail-Closed before DB creation
+            outside = root / "outside"
+            outside.mkdir(mode=0o700)
+            r_db.parent.symlink_to(outside)
+            with self.assertRaises(ValueError) as sym_dir_ctx:
+                gpr.record_gemini_pr_review_receipt(
+                    session_db=db, review_id=REV1_ID, repo=REPO, pr_number=PR_NUM,
+                    head_sha=HEAD_SHA, reviewer_slot="reviewer_1", prompt=PROMPT_1, reply=REPLY_1,
+                )
+            self.assertIn("symlink", str(sym_dir_ctx.exception))
+            r_db.parent.unlink()
+
+            # 2. Symlink DB rejected Fail-Closed before opening
+            r_db.parent.mkdir(mode=0o700)
+            os.chmod(r_db.parent, 0o700)
+            target_file = outside / "fake.sqlite3"
+            target_file.write_bytes(b"")
+            os.chmod(target_file, 0o600)
+            r_db.symlink_to(target_file)
+            with self.assertRaises(ValueError) as sym_db_ctx:
+                gpr.record_gemini_pr_review_receipt(
+                    session_db=db, review_id=REV1_ID, repo=REPO, pr_number=PR_NUM,
+                    head_sha=HEAD_SHA, reviewer_slot="reviewer_1", prompt=PROMPT_1, reply=REPLY_1,
+                )
+            self.assertIn("symlink", str(sym_db_ctx.exception))
+            r_db.unlink()
+
+            # 3. Fresh DB is pre-created directly at 0600 (no 0644 -> 0600 window, no redundant chmod)
+            chmod_calls = []
+            real_chmod = os.chmod
+            with mock.patch("release_train_gemini_receipts.os.chmod", side_effect=lambda p, m: (chmod_calls.append((Path(p), m)), real_chmod(p, m))[1]):
+                gpr.record_gemini_pr_review_receipt(
+                    session_db=db, review_id=REV1_ID, repo=REPO, pr_number=PR_NUM,
+                    head_sha=HEAD_SHA, reviewer_slot="reviewer_1", prompt=PROMPT_1, reply=REPLY_1,
+                )
+            self.assertEqual(stat.S_IMODE(r_db.lstat().st_mode), 0o600)
+            self.assertNotIn((r_db, 0o600), chmod_calls)
 
     def test_pr_gate_verify_rejects_gemini_and_mixed_before_oidc_and_post(self) -> None:
         args = argparse.Namespace(
@@ -267,17 +310,22 @@ class TestGeminiReceiptSecurityRegressions(unittest.TestCase):
             self.assertNotIn("reviewer_2_reply_sha256", extracted)
             self.assertEqual(extracted["head_ref_oid"], HEAD_SHA)
 
-    def test_hmac_key_loader_rejects_symlink_and_untrusted_uid_and_allows_root_or_euid(self) -> None:
+    def test_hmac_key_loader_real_permissions_and_posix_contract_matrix(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            secret = b"hmac-secret-key-for-fd-toctou-and-uid-tests"
+            # Binary key containing leading/trailing 0x20, 0x09, and internal 0x0a must NOT be corrupted by strip()
+            secret = b" \tbinary-hmac-\x0a-secret-key-0123456789\t "
             key_600 = root / "key-0600.key"
-            key_600.write_bytes(secret + b"\n")
+            key_600.write_bytes(secret + b"\r\n")
             os.chmod(key_600, 0o600)
 
             key_400 = root / "key-0400.key"
             key_400.write_bytes(secret)
             os.chmod(key_400, 0o400)
+
+            key_440 = root / "key-0440.key"
+            key_440.write_bytes(secret)
+            os.chmod(key_440, 0o440)
 
             symlink_key = root / "symlink.key"
             symlink_key.symlink_to(key_600)
@@ -287,45 +335,93 @@ class TestGeminiReceiptSecurityRegressions(unittest.TestCase):
             self.assertIsNone(key)
             self.assertIn("HMAC key unavailable", reason)
 
-            real_fstat = os.fstat
-
-            def _fstat_with_uid(uid: int):
-                def _wrapped(fd: int) -> os.stat_result:
-                    st = real_fstat(fd)
-                    return os.stat_result(
-                        (
-                            st.st_mode,
-                            st.st_ino,
-                            st.st_dev,
-                            st.st_nlink,
-                            uid,
-                            st.st_gid,
-                            st.st_size,
-                            st.st_atime,
-                            st.st_mtime,
-                            st.st_ctime,
-                        )
-                    )
-                return _wrapped
-
-            # 2. Untrusted owner UID rejected (Fail-Closed)
-            untrusted_uid = os.geteuid() + 12345
-            with mock.patch("release_train_gemini_pr_receipts.os.fstat", side_effect=_fstat_with_uid(untrusted_uid)):
-                key_bad, reason_bad = gpr.load_gemini_receipt_hmac_key(key_600)
-            self.assertIsNone(key_bad)
-            self.assertIn("untrusted", reason_bad)
-
-            # 3. root (uid 0) and current euid with 0400/0600 both succeed
+            # 2. Real current-euid 0400/0600 keys succeed and preserve 0x20/0x09/0x0a verbatim
             for key_path in (key_400, key_600):
-                for trusted_uid in (0, os.geteuid()):
-                    with self.subTest(path=key_path.name, uid=trusted_uid):
-                        with mock.patch(
-                            "release_train_gemini_pr_receipts.os.fstat",
-                            side_effect=_fstat_with_uid(trusted_uid),
-                        ):
-                            loaded, status = gpr.load_gemini_receipt_hmac_key(key_path)
-                        self.assertEqual(loaded, secret)
-                        self.assertEqual(status, "ok")
+                with self.subTest(path=key_path.name):
+                    loaded, status = gpr.load_gemini_receipt_hmac_key(key_path)
+                    self.assertEqual(loaded, secret)
+                    self.assertEqual(status, "ok")
+
+            # 3. Real current-euid 0440 key is rejected when running as non-root
+            if os.geteuid() != 0:
+                loaded_440, reason_440 = gpr.load_gemini_receipt_hmac_key(key_440)
+                self.assertIsNone(loaded_440)
+                self.assertIn("0400 or 0600", reason_440)
+
+            # 4. Explicit POSIX permission contract boundary matrix (no fake fstat masking EACCES)
+            def _mk_stat(mode: int, uid: int, gid: int) -> os.stat_result:
+                return os.stat_result((stat.S_IFREG | mode, 1, 1, 1, uid, gid, 32, 0, 0, 0))
+
+            matrix = [
+                # Non-root service account (euid=1000, egid=1000)
+                ("nonroot_self_0400", _mk_stat(0o400, 1000, 1000), 1000, 1000, True),
+                ("nonroot_self_0600", _mk_stat(0o600, 1000, 1000), 1000, 1000, True),
+                ("nonroot_self_0440_reject", _mk_stat(0o440, 1000, 1000), 1000, 1000, False),
+                ("nonroot_root_shared_0440_ok", _mk_stat(0o440, 0, 1000), 1000, 1000, True),
+                ("nonroot_root_0400_dead_branch_reject", _mk_stat(0o400, 0, 1000), 1000, 1000, False),
+                ("nonroot_root_0600_dead_branch_reject", _mk_stat(0o600, 0, 1000), 1000, 1000, False),
+                ("nonroot_root_0640_reject", _mk_stat(0o640, 0, 1000), 1000, 1000, False),
+                ("nonroot_root_wrong_gid_reject", _mk_stat(0o440, 0, 9999), 1000, 1000, False),
+                ("nonroot_other_uid_reject", _mk_stat(0o600, 2000, 1000), 1000, 1000, False),
+                # Root account (euid=0, egid=0)
+                ("root_0400_ok", _mk_stat(0o400, 0, 0), 0, 0, True),
+                ("root_0600_ok", _mk_stat(0o600, 0, 0), 0, 0, True),
+                ("root_0440_ok", _mk_stat(0o440, 0, 1000), 0, 0, True),
+                ("root_0640_reject", _mk_stat(0o640, 0, 0), 0, 0, False),
+                ("root_nonroot_uid_reject", _mk_stat(0o600, 1000, 1000), 0, 0, False),
+            ]
+            for label, st, euid, egid, expected_ok in matrix:
+                with self.subTest(case=label):
+                    ok, _msg = gpr._validate_hmac_key_stat(st, key_600, euid=euid, egid=egid)
+                    self.assertIs(ok, expected_ok)
+
+    def test_repo_slug_rejects_leading_dot_dash_and_double_dot(self) -> None:
+        for bad_repo in (".evil/-repo", "-evil/repo", "evil/.repo", "evil/repo.", "a..b/c..d", "owner/a..b"):
+            with self.subTest(bad_repo=bad_repo):
+                self.assertIsNone(gpr._validate_repo_slug(bad_repo))
+                with self.assertRaises(pub.PublishEvidenceError):
+                    pub.validate_repo_name(bad_repo)
+        self.assertEqual(gpr._validate_repo_slug("oahcom/aimba-release-train"), "oahcom/aimba-release-train")
+
+    def test_publish_review_evidence_rejects_supersedes_commits_on_gemini_slots(self) -> None:
+        sup = ("b" * 40,)
+        payload, err = pub.collect_gemini_review_evidence(
+            head_sha=HEAD_SHA,
+            worker_session=WORKER_ID,
+            reviewer_1=REV1_ID,
+            reviewer_2=REV2_ID,
+            reviewer_1_prompt=PROMPT_1,
+            reviewer_1_reply=REPLY_1,
+            reviewer_2_prompt=PROMPT_2,
+            reviewer_2_reply=REPLY_2,
+            repo=REPO,
+            pr_number=PR_NUM,
+            review_provider="gemini-subagent",
+            supersedes_commits=sup,
+        )
+        self.assertIsNone(payload)
+        self.assertIn("supersedes_commits", err)
+
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "work-items.sqlite3"
+            _init_so_mcp_db(db)
+            _insert_so_mcp_reviewer(db, REV1_UUID, PROMPT_1, REPLY_1)
+            with self.assertRaises(pub.PublishEvidenceError) as mixed_ctx:
+                pub.build_and_verify_evidence_comment(
+                    db_path=db,
+                    repo=REPO,
+                    pr_number=PR_NUM,
+                    head_sha=HEAD_SHA,
+                    worker_session=WORKER_ID,
+                    reviewer_1=REV1_UUID,
+                    reviewer_2=REV2_ID,
+                    reviewer_1_provider="chatgpt",
+                    reviewer_2_provider="gemini-subagent",
+                    reviewer_2_prompt=PROMPT_2,
+                    reviewer_2_reply=REPLY_2,
+                    supersedes_commits=sup,
+                )
+            self.assertIn("supersedes_commits", str(mixed_ctx.exception))
 
     def test_hmac_key_loader_rejects_fifo_nonblocking_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory() as td:
