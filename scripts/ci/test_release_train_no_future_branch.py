@@ -84,6 +84,9 @@ def _make_local_remote_run(bare: Path):
         argv = list(args)
         if argv[:2] == ["gh", "pr"] and argv[2:3] in (["list"], ["edit"]):
             return "[]" if argv[2] == "list" else ""
+        if argv[:2] == ["gh", "api"] and len(argv) >= 3 and "/issues/" in str(argv[2]):
+            issue_num = int(str(argv[2]).rsplit("/", 1)[-1])
+            return f'{{"number": {issue_num}, "state": "open"}}'
         rewritten = [
             str(bare) if str(arg).startswith("https://github.com/") else arg
             for arg in argv
@@ -233,6 +236,7 @@ class ReleaseTrainNoFutureBranchTests(unittest.TestCase):
                 checks={c: "success" for c in rt.REQUIRED_CHECKS},
                 is_draft=False,
                 comments=[],
+                closing_issues=[9201],
             )
             ensure_calls: list[tuple[str, str]] = []
             protection_calls: list[tuple[str, bool]] = []
@@ -310,6 +314,7 @@ class ReleaseTrainNoFutureBranchTests(unittest.TestCase):
                 checks={c: "success" for c in rt.REQUIRED_CHECKS},
                 is_draft=False,
                 comments=[],
+                closing_issues=[9202],
             )
             ensure_calls: list[tuple[str, str]] = []
             protection_calls: list[tuple[str, bool]] = []
@@ -413,6 +418,7 @@ class ReleaseTrainNoFutureBranchTests(unittest.TestCase):
                 checks={c: "success" for c in rt.REQUIRED_CHECKS},
                 is_draft=False,
                 comments=[],
+                closing_issues=[9203],
             )
             ensure_calls: list[tuple[str, str]] = []
             protection_calls: list[tuple[str, bool]] = []
