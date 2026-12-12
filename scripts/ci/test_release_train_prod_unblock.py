@@ -588,6 +588,298 @@ class TestDeferPhase1BStagingCI(unittest.TestCase):
             self.assertEqual(last_sha, integration_base)
             self.assertEqual(_git(work, "rev-parse", "HEAD"), integration_base)
 
+    def test_defer_ci_rehearses_clean_pr_based_on_ahead_release_branch_without_false_conflict(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            bare = tmp / "origin.git"
+            work = tmp / "work"
+            bare.mkdir()
+            _git(bare, "init", "--bare", "-b", "main")
+            _git(tmp, "clone", str(bare), str(work))
+            _git(work, "config", "user.name", "tester")
+            _git(work, "config", "user.email", "tester@example.com")
+
+            (work / "base.txt").write_text("base\n", encoding="utf-8")
+            _git(work, "add", "base.txt")
+            _git(work, "commit", "-m", "init")
+            main_sha = _git(work, "rev-parse", "HEAD")
+            _git(work, "push", "origin", "main")
+
+            # release/2026-12-12 is strictly ahead of main with un-integrated commit adding feature_rel.py
+            today = "release/2026-12-12"
+            _git(work, "checkout", "-b", today, main_sha)
+            (work / "feature_rel.py").write_text("def hello():\n    return 1\n", encoding="utf-8")
+            _git(work, "add", "feature_rel.py")
+            _git(work, "commit", "-m", "feat: add feature_rel (#700)")
+            rel_x = _git(work, "rev-parse", "HEAD")
+            (work / "conflict_target.py").write_text("line = 'release-tip'\n", encoding="utf-8")
+            _git(work, "add", "conflict_target.py")
+            _git(work, "commit", "-m", "feat: update conflict_target (#701)")
+            _git(work, "push", "origin", today)
+            _git(work, "fetch", "origin")
+
+            # Clean PR #702 based on rel_x modifies feature_rel.py (not in main_sha or integration_base=main_sha)
+            _git(work, "checkout", "-b", "pr-702-clean", rel_x)
+            (work / "feature_rel.py").write_text("def hello():\n    return 2\n", encoding="utf-8")
+            _git(work, "add", "feature_rel.py")
+            _git(work, "commit", "-m", "feat: update feature_rel (#702)")
+            head_clean = _git(work, "rev-parse", "HEAD")
+            _git(work, "push", "origin", "HEAD:refs/pull/702/head")
+
+            # Conflicting PR #703 based on rel_x genuinely conflicts with release/2026-12-12 tip (#701)
+            _git(work, "checkout", "-b", "pr-703-conflict", rel_x)
+            (work / "conflict_target.py").write_text("line = 'pr-conflict'\n", encoding="utf-8")
+            _git(work, "add", "conflict_target.py")
+            _git(work, "commit", "-m", "feat: conflicting change (#703)")
+            head_bad = _git(work, "rev-parse", "HEAD")
+            _git(work, "push", "origin", "HEAD:refs/pull/703/head")
+
+            _git(work, "checkout", "-B", "release-staging/base", main_sha)
+            gh = _FakeGH()
+            ejected: List[Dict[str, Any]] = []
+            prs = [
+                CandidatePR(702, "clean on release", head_clean, "2026-12-12T00:00:00Z", False, [], {}, [], today),
+                CandidatePR(703, "conflict on release", head_bad, "2026-12-12T00:00:00Z", False, [], {}, [], today),
+            ]
+            last_sha, surviving = rtog.run_staging_integration_batches(
+                gh, str(work), prs, today, main_sha, ["ci"],
+                batch_size=4, timeout_per_pr=30, ejected=ejected,
+                push_staging_fn=lambda: self.fail("must not push in deferred mode"),
+                wait_for_checks_fn=lambda *_a, **_kw: self.fail("must not wait CI in deferred mode"),
+                defer_ci_to_promotion=True,
+                rehearsal_base_sha=main_sha,
+            )
+            self.assertEqual([p.number for p in surviving], [702])
+            self.assertEqual(ejected, [{"number": 703, "reason": "pre_merge_rehearsal_conflict"}])
+            self.assertEqual(last_sha, main_sha)
+            self.assertEqual(_git(work, "rev-parse", "HEAD"), main_sha)
+
+
+    def test_non_deferred_phase1b_defers_today_only_pr_without_secondary_ejection(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            bare = tmp / "origin.git"
+            work = tmp / "work"
+            bare.mkdir()
+            _git(bare, "init", "--bare", "-b", "main")
+            _git(tmp, "clone", str(bare), str(work))
+            _git(work, "config", "user.name", "tester")
+            _git(work, "config", "user.email", "tester@example.com")
+
+            (work / "base.txt").write_text("base\n", encoding="utf-8")
+            _git(work, "add", "base.txt")
+            _git(work, "commit", "-m", "init")
+            main_sha = _git(work, "rev-parse", "HEAD")
+            _git(work, "push", "origin", "main")
+
+            today = "release/2026-12-12"
+            _git(work, "checkout", "-b", today, main_sha)
+            (work / "feature_rel.py").write_text("x = 1\n", encoding="utf-8")
+            _git(work, "add", "feature_rel.py")
+            _git(work, "commit", "-m", "feat: add feature_rel (#710)")
+            rel_tip = _git(work, "rev-parse", "HEAD")
+            _git(work, "push", "origin", today)
+            _git(work, "fetch", "origin")
+
+            # Clean PR based on today_branch modifies feature_rel.py (absent from main_sha)
+            _git(work, "checkout", "-b", "pr-711", rel_tip)
+            (work / "feature_rel.py").write_text("x = 2\n", encoding="utf-8")
+            _git(work, "add", "feature_rel.py")
+            _git(work, "commit", "-m", "feat: update feature_rel (#711)")
+            pr_head = _git(work, "rev-parse", "HEAD")
+            _git(work, "push", "origin", "HEAD:refs/pull/711/head")
+
+            _git(work, "checkout", "-B", "release-staging/base", main_sha)
+            gh = _FakeGH()
+            ejected: List[Dict[str, Any]] = []
+            prs = [CandidatePR(711, "update feature_rel", pr_head, "2026-12-12T00:00:00Z", False, [], {}, [], today)]
+            last_sha, surviving = rtog.run_staging_integration_batches(
+                gh, str(work), prs, today, main_sha, ["ci"],
+                batch_size=4, timeout_per_pr=30, ejected=ejected,
+                push_staging_fn=lambda: self.fail("deferred PR must not trigger Phase 1B staging push"),
+                wait_for_checks_fn=lambda *_a, **_kw: self.fail("deferred PR must not trigger Phase 1B CI"),
+                defer_ci_to_promotion=False,
+                backlog_ancestor_sha=main_sha,
+            )
+            self.assertEqual(ejected, [])
+            self.assertEqual(gh.ejected, [])
+            self.assertEqual(surviving, [])
+            self.assertEqual(last_sha, main_sha)
+
+    def test_cherry_picked_staging_last_good_uses_backlog_ancestor_sha_for_today_rehearsal(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            bare = tmp / "origin.git"
+            work = tmp / "work"
+            bare.mkdir()
+            _git(bare, "init", "--bare", "-b", "main")
+            _git(tmp, "clone", str(bare), str(work))
+            _git(work, "config", "user.name", "tester")
+            _git(work, "config", "user.email", "tester@example.com")
+
+            (work / "base.txt").write_text("base\n", encoding="utf-8")
+            _git(work, "add", "base.txt")
+            _git(work, "commit", "-m", "init")
+            main_sha = _git(work, "rev-parse", "HEAD")
+            _git(work, "push", "origin", "main")
+
+            today = "release/2026-12-12"
+            _git(work, "checkout", "-b", today, main_sha)
+            (work / "c1.txt").write_text("c1\n", encoding="utf-8")
+            _git(work, "add", "c1.txt")
+            _git(work, "commit", "-m", "feat: c1 (#720)")
+            (work / "feature_rel.py").write_text("y = 1\n", encoding="utf-8")
+            _git(work, "add", "feature_rel.py")
+            _git(work, "commit", "-m", "feat: feature_rel (#721)")
+            rel_tip = _git(work, "rev-parse", "HEAD")
+            _git(work, "push", "origin", today)
+            _git(work, "fetch", "origin")
+
+            # Clean PR based on today_branch modifies feature_rel.py
+            _git(work, "checkout", "-b", "pr-722", rel_tip)
+            (work / "feature_rel.py").write_text("y = 2\n", encoding="utf-8")
+            _git(work, "add", "feature_rel.py")
+            _git(work, "commit", "-m", "feat: update feature_rel (#722)")
+            pr_head = _git(work, "rev-parse", "HEAD")
+            _git(work, "push", "origin", "HEAD:refs/pull/722/head")
+
+            # Simulate cherry-picked staging last_good_sha that diverged from origin/today_branch
+            _git(work, "checkout", "-B", "release-staging/base", main_sha)
+            (work / "staged_cherry_pick.txt").write_text("picked\n", encoding="utf-8")
+            _git(work, "add", "staged_cherry_pick.txt")
+            _git(work, "commit", "-m", "chore: cherry-picked staging commit")
+            diverged_last_good = _git(work, "rev-parse", "HEAD")
+
+            gh = _FakeGH()
+            ejected: List[Dict[str, Any]] = []
+            prs = [CandidatePR(722, "update feature_rel", pr_head, "2026-12-12T00:00:00Z", False, [], {}, [], today)]
+            last_sha, surviving = rtog.run_staging_integration_batches(
+                gh, str(work), prs, today, diverged_last_good, ["ci"],
+                batch_size=4, timeout_per_pr=30, ejected=ejected,
+                push_staging_fn=lambda: self.fail("must not push"),
+                wait_for_checks_fn=lambda *_a, **_kw: self.fail("must not wait"),
+                defer_ci_to_promotion=False,
+                backlog_ancestor_sha=main_sha,
+            )
+            self.assertEqual(ejected, [])
+            self.assertEqual(gh.ejected, [])
+            self.assertEqual(surviving, [])
+            self.assertEqual(last_sha, diverged_last_good)
+
+    def test_non_deferred_phase1b_survives_independent_pr_based_on_today_branch_with_diverged_staging(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            bare = tmp / "origin.git"
+            work = tmp / "work"
+            bare.mkdir()
+            _git(bare, "init", "--bare", "-b", "main")
+            _git(tmp, "clone", str(bare), str(work))
+            _git(work, "config", "user.name", "tester")
+            _git(work, "config", "user.email", "tester@example.com")
+
+            (work / "base.txt").write_text("base\n", encoding="utf-8")
+            _git(work, "add", "base.txt")
+            _git(work, "commit", "-m", "init")
+            main_sha = _git(work, "rev-parse", "HEAD")
+            _git(work, "push", "origin", "main")
+
+            today = "release/2026-12-12"
+            _git(work, "checkout", "-b", today, main_sha)
+            (work / "feature_rel.py").write_text("z = 1\n", encoding="utf-8")
+            _git(work, "add", "feature_rel.py")
+            _git(work, "commit", "-m", "feat: add feature_rel (#730)")
+            rel_tip = _git(work, "rev-parse", "HEAD")
+            _git(work, "push", "origin", today)
+            _git(work, "fetch", "origin")
+
+            # PR based on today_branch modifies an independent file -> replays cleanly onto diverged last_good_sha
+            _git(work, "checkout", "-b", "pr-731", rel_tip)
+            (work / "independent.py").write_text("ok = True\n", encoding="utf-8")
+            _git(work, "add", "independent.py")
+            _git(work, "commit", "-m", "feat: add independent (#731)")
+            pr_head = _git(work, "rev-parse", "HEAD")
+            _git(work, "push", "origin", "HEAD:refs/pull/731/head")
+
+            # Phase 0 cherry-pick diverges staging last_good_sha from origin/today_branch
+            _git(work, "checkout", "-B", "release-staging/base", main_sha)
+            (work / "staged_cherry_pick.txt").write_text("picked\n", encoding="utf-8")
+            _git(work, "add", "staged_cherry_pick.txt")
+            _git(work, "commit", "-m", "chore: phase0 cherry-pick")
+            diverged_last_good = _git(work, "rev-parse", "HEAD")
+
+            gh = _FakeGH()
+            ejected: List[Dict[str, Any]] = []
+            push_calls: List[int] = []
+            prs = [CandidatePR(731, "add independent", pr_head, "2026-12-12T00:00:00Z", False, [], {}, [], today)]
+            last_sha, surviving = rtog.run_staging_integration_batches(
+                gh, str(work), prs, today, diverged_last_good, ["ci"],
+                batch_size=4, timeout_per_pr=30, ejected=ejected,
+                push_staging_fn=lambda: push_calls.append(1),
+                wait_for_checks_fn=lambda *_a, **_kw: (True, []),
+                defer_ci_to_promotion=False,
+                backlog_ancestor_sha=main_sha,
+            )
+            self.assertEqual(ejected, [])
+            self.assertEqual(gh.ejected, [])
+            self.assertEqual([p.number for p in surviving], [731])
+            self.assertEqual(len(push_calls), 1)
+            self.assertNotEqual(last_sha, diverged_last_good)
+            self.assertTrue((work / "independent.py").exists())
+
+    def test_non_deferred_phase1b_ejects_pr_with_real_today_branch_conflict(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            bare = tmp / "origin.git"
+            work = tmp / "work"
+            bare.mkdir()
+            _git(bare, "init", "--bare", "-b", "main")
+            _git(tmp, "clone", str(bare), str(work))
+            _git(work, "config", "user.name", "tester")
+            _git(work, "config", "user.email", "tester@example.com")
+
+            (work / "base.txt").write_text("base\n", encoding="utf-8")
+            _git(work, "add", "base.txt")
+            _git(work, "commit", "-m", "init")
+            main_sha = _git(work, "rev-parse", "HEAD")
+            _git(work, "push", "origin", "main")
+
+            today = "release/2026-12-12"
+            _git(work, "checkout", "-b", today, main_sha)
+            (work / "feature_rel.py").write_text("v = 1\n", encoding="utf-8")
+            _git(work, "add", "feature_rel.py")
+            _git(work, "commit", "-m", "feat: add feature_rel (#740)")
+            rel_x = _git(work, "rev-parse", "HEAD")
+            (work / "feature_rel.py").write_text("v = 2\n", encoding="utf-8")
+            _git(work, "add", "feature_rel.py")
+            _git(work, "commit", "-m", "feat: update feature_rel on today (#741)")
+            _git(work, "push", "origin", today)
+            _git(work, "fetch", "origin")
+
+            # PR based on older today commit genuinely conflicts with both main_sha and today_branch tip
+            _git(work, "checkout", "-b", "pr-742", rel_x)
+            (work / "feature_rel.py").write_text("v = 999\n", encoding="utf-8")
+            _git(work, "add", "feature_rel.py")
+            _git(work, "commit", "-m", "feat: conflicting change (#742)")
+            pr_head = _git(work, "rev-parse", "HEAD")
+            _git(work, "push", "origin", "HEAD:refs/pull/742/head")
+
+            _git(work, "checkout", "-B", "release-staging/base", main_sha)
+            gh = _FakeGH()
+            ejected: List[Dict[str, Any]] = []
+            prs = [CandidatePR(742, "conflicting change", pr_head, "2026-12-12T00:00:00Z", False, [], {}, [], today)]
+            last_sha, surviving = rtog.run_staging_integration_batches(
+                gh, str(work), prs, today, main_sha, ["ci"],
+                batch_size=4, timeout_per_pr=30, ejected=ejected,
+                push_staging_fn=lambda: self.fail("conflicting PR must not trigger Phase 1B push"),
+                wait_for_checks_fn=lambda *_a, **_kw: self.fail("conflicting PR must not trigger Phase 1B CI"),
+                defer_ci_to_promotion=False,
+                backlog_ancestor_sha=main_sha,
+            )
+            self.assertEqual(ejected, [{"number": 742, "reason": "pre_merge_rehearsal_conflict"}])
+            self.assertEqual(len(gh.ejected), 1)
+            self.assertEqual(gh.ejected[0][0], 742)
+            self.assertEqual(surviving, [])
+            self.assertEqual(last_sha, main_sha)
 
 if __name__ == "__main__":
     unittest.main()
