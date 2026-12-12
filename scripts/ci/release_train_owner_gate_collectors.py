@@ -74,17 +74,26 @@ def collect_pr_worker_sessions(
     pr_worker_sessions: List[str] = []
     for pr in approval_prs:
         for cbody in pr.comments or []:
-            for m_ev in review_evidence_re.finditer(cbody or ""):
-                try:
-                    ev_obj = json.loads(m_ev.group(1))
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(ev_obj, dict):
-                    continue
-                ws = str(ev_obj.get("worker_session") or "").strip()
-                if ws:
-                    pr_worker_sessions.append(ws)
+            pr_worker_sessions.extend(_extract_worker_sessions_from_comment(cbody or "", review_evidence_re))
     return pr_worker_sessions
+
+
+def _extract_worker_sessions_from_comment(
+    cbody: str,
+    review_evidence_re: re.Pattern[str],
+) -> List[str]:
+    sessions: List[str] = []
+    for m_ev in review_evidence_re.finditer(cbody):
+        try:
+            ev_obj = json.loads(m_ev.group(1))
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(ev_obj, dict):
+            continue
+        ws = str(ev_obj.get("worker_session") or "").strip()
+        if ws:
+            sessions.append(ws)
+    return sessions
 
 
 def collect_cmd_owner_approvals(
