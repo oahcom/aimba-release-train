@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import sqlite3
 import sys
@@ -251,12 +252,19 @@ def _select_unblocked_approve(
     now_ts: Optional[float] = None,
 ) -> Tuple[Optional[_VerdictRecord], bool]:
     rejects = [rec for rec in all_records if rec[1].verdict == "REJECT"]
+    if max_age_seconds is not None and not (math.isfinite(max_age_seconds) and max_age_seconds >= 0.0):
+        return None, bool(rejects)
     eff_now = time.time() if now_ts is None else float(now_ts)
+    if not math.isfinite(eff_now):
+        return None, bool(rejects)
     approves = [
         rec for rec in all_records
         if rec[1].verdict == "APPROVE"
         and rec[1].session_id.lower() not in forbidden
-        and (max_age_seconds is None or (rec[2] is not None and 0.0 <= (eff_now - rec[2]) <= max_age_seconds))
+        and (
+            max_age_seconds is None
+            or (rec[2] is not None and math.isfinite(rec[2]) and 0.0 <= (eff_now - rec[2]) <= max_age_seconds)
+        )
     ]
     if not approves:
         return None, bool(rejects)
