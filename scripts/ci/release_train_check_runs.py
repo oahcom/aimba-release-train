@@ -84,12 +84,60 @@ def fetch_check_runs(
             "gh", "api", "--paginate", "--slurp",
             f"repos/{repo}/commits/{sha}/check-runs?per_page=100",
         ])
-        try:
-            return parse_check_runs(sha, out)
-        except ValueError:
-            if attempt == 1:
-                raise
+        parsed = _try_parse_check_runs(sha, out, reraise=(attempt == 1))
+        if parsed is not None:
+            return parsed
     raise AssertionError("unreachable")
+
+
+def _try_parse_check_runs(sha: str, out: str, *, reraise: bool) -> List[Dict[str, Any]] | None:
+    try:
+        return parse_check_runs(sha, out)
+    except ValueError:
+        if reraise:
+            raise
+        return None
+
+
+def _handle_transient_poll_error(
+    exc: Exception,
+    *,
+    sha: str,
+    consecutive_transient: int,
+    max_transient_timeouts: int,
+    poll_interval_seconds: int,
+    timeout_seconds: int,
+    deadline: float,
+    clock_fn: Callable[[], float],
+    exponential_backoff: bool,
+) -> float:
+    if exponential_backoff and not is_transient_error(exc):
+        raise exc
+    if consecutive_transient > max_transient_timeouts:
+        suffix = f": {exc}" if exponential_backoff else ""
+        raise RuntimeError(
+            f"transient timeout limit exceeded ({max_transient_timeouts}) for {sha[:12]}{suffix}"
+        ) from exc
+    if exponential_backoff:
+        delay = min(float(poll_interval_seconds) * (2 ** (consecutive_transient - 1)), 120.0)
+        msg = (
+            f"WARNING: transient timeout ({consecutive_transient}/{max_transient_timeouts}) "
+            f"polling required checks for {sha[:12]}: {exc}; backing off {delay:.1f}s"
+        )
+        timeout_suffix = f": {exc}"
+    else:
+        delay = float(poll_interval_seconds)
+        msg = (
+            f"WARNING: transient timeout ({consecutive_transient}/{max_transient_timeouts}) "
+            f"polling required checks for {sha[:12]}: {type(exc).__name__}"
+        )
+        timeout_suffix = ""
+    print(msg, file=sys.stderr)
+    if clock_fn() >= deadline:
+        raise RuntimeError(
+            f"timeout after {timeout_seconds}s during check polling for {sha[:12]}{timeout_suffix}"
+        ) from exc
+    return delay
 
 
 def wait_for_required_checks_loop(
@@ -113,39 +161,32 @@ def wait_for_required_checks_loop(
             consecutive_transient = 0
         except (TimeoutError, subprocess.TimeoutExpired) as exc:
             consecutive_transient += 1
-            if consecutive_transient > max_transient_timeouts:
-                raise RuntimeError(
-                    f"transient timeout limit exceeded ({max_transient_timeouts}) for {sha[:12]}"
-                ) from exc
-            print(
-                f"WARNING: transient timeout ({consecutive_transient}/{max_transient_timeouts}) "
-                f"polling required checks for {sha[:12]}: {type(exc).__name__}",
-                file=sys.stderr,
+            delay = _handle_transient_poll_error(
+                exc,
+                sha=sha,
+                consecutive_transient=consecutive_transient,
+                max_transient_timeouts=max_transient_timeouts,
+                poll_interval_seconds=poll_interval_seconds,
+                timeout_seconds=timeout_seconds,
+                deadline=deadline,
+                clock_fn=clock_fn,
+                exponential_backoff=False,
             )
-            if clock_fn() >= deadline:
-                raise RuntimeError(
-                    f"timeout after {timeout_seconds}s during check polling for {sha[:12]}"
-                ) from exc
-            sleep_fn(poll_interval_seconds)
+            sleep_fn(delay)
             continue
         except RuntimeError as exc:
-            if not is_transient_error(exc):
-                raise
             consecutive_transient += 1
-            if consecutive_transient > max_transient_timeouts:
-                raise RuntimeError(
-                    f"transient timeout limit exceeded ({max_transient_timeouts}) for {sha[:12]}: {exc}"
-                ) from exc
-            backoff = min(float(poll_interval_seconds) * (2 ** (consecutive_transient - 1)), 120.0)
-            print(
-                f"WARNING: transient timeout ({consecutive_transient}/{max_transient_timeouts}) "
-                f"polling required checks for {sha[:12]}: {exc}; backing off {backoff:.1f}s",
-                file=sys.stderr,
+            backoff = _handle_transient_poll_error(
+                exc,
+                sha=sha,
+                consecutive_transient=consecutive_transient,
+                max_transient_timeouts=max_transient_timeouts,
+                poll_interval_seconds=poll_interval_seconds,
+                timeout_seconds=timeout_seconds,
+                deadline=deadline,
+                clock_fn=clock_fn,
+                exponential_backoff=True,
             )
-            if clock_fn() >= deadline:
-                raise RuntimeError(
-                    f"timeout after {timeout_seconds}s during check polling for {sha[:12]}: {exc}"
-                ) from exc
             sleep_fn(backoff)
             continue
         except ValueError as exc:
