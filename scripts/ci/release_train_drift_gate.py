@@ -11,7 +11,7 @@ import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 try:
     from scripts.ci.release_approval_roster import (
@@ -29,6 +29,170 @@ _BRACED_RENAME_RE = re.compile(r"^(?P<prefix>.*?)\{(?P<old>[^{}]*?)\s*=>\s*(?P<n
 _HOTPATCH_SUFFIXES = (".bak", ".orig", ".rej", ".hotfix", ".tmp")
 _TRUTHY_ENV = frozenset({"1", "true", "yes", "on"})
 _MANAGED_EXTENSIONS = frozenset({".py", ".sh", ".json", ".yaml", ".yml"})
+_HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+_REPO_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*$")
+_GIT_REMOTE_REPO_RE = re.compile(
+    r"(?:^(?:https?|ssh)://[^/]+/|^[a-z0-9._-]+@[^:]+:)(?P<slug>[^/\s]+/[^/\s]+?)(?:\.git)?/?$",
+    re.IGNORECASE,
+)
+_RAW_DIFF_HEADER_RE = re.compile(
+    r"^:(?P<src_mode>[0-7]{6})\s+(?P<dst_mode>[0-7]{6})\s+"
+    r"(?P<src_blob>[0-9a-f]{40,64})\s+(?P<dst_blob>[0-9a-f]{40,64})\s+"
+    r"(?P<status>[A-Z][0-9]*)$"
+)
+
+
+def _parse_git_raw_diff_z(raw_output: str) -> Optional[Dict[str, Tuple[str, str, str, str, str]]]:
+    """Parse NUL-delimited `git diff --raw --no-renames --full-index -z` output (Fail-Closed)."""
+    if not raw_output:
+        return {}
+    tokens = raw_output.split("\x00")
+    if tokens and tokens[-1] == "":
+        tokens.pop()
+    if len(tokens) % 2 != 0:
+        return None
+    entries: Dict[str, Tuple[str, str, str, str, str]] = {}
+    for idx in range(0, len(tokens), 2):
+        match = _RAW_DIFF_HEADER_RE.match(tokens[idx])
+        raw_path = tokens[idx + 1]
+        if raw_path != raw_path.strip():
+            return None
+        norm_path = normalize_changed_path(raw_path)
+        if match is None or not norm_path or norm_path in entries:
+            return None
+        entries[norm_path] = (
+            match.group("src_mode"),
+            match.group("dst_mode"),
+            match.group("src_blob"),
+            match.group("dst_blob"),
+            match.group("status"),
+        )
+    return entries
+
+
+def normalize_repo_id(repo: Optional[str]) -> Optional[str]:
+    """Normalize and strictly validate a GitHub-style `owner/repo` identifier (Fail-Closed)."""
+    if repo is None or not isinstance(repo, str):
+        return None
+    raw = repo.strip()
+    if raw.lower().endswith(".git"):
+        raw = raw[:-4]
+    raw = raw.strip("/").lower()
+    if not raw or ".." in raw or not _REPO_ID_RE.fullmatch(raw):
+        return None
+    return raw
+
+
+def _resolve_repo_id_from_git_remote(repo_root: Path) -> Optional[str]:
+    """Best-effort resolution of normalized `owner/repo` from git remote `origin`."""
+    try:
+        proc = subprocess.run(
+            ["git", "config", "--get", "remote.origin.url"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
+        return None
+    if proc.returncode != 0:
+        return None
+    raw_url = (proc.stdout or "").strip()
+    match = _GIT_REMOTE_REPO_RE.match(raw_url)
+    if match is None:
+        return None
+    return normalize_repo_id(match.group("slug"))
+
+
+def compute_owner_domain_scope_fingerprint(
+    repo_root: Path,
+    owner_id: str,
+    config: Mapping[str, Any],
+    *,
+    base_sha: str,
+    release_sha: str,
+    changed_files: Optional[Sequence[str]] = None,
+    repo: Optional[str] = None,
+) -> Optional[str]:
+    """Compute exact git tree/blob fingerprint for a non-chief Stage 1 Owner's full domain scope.
+
+    Covers all paths matched by the owner's `path_prefixes`, `root_files`,
+    `bilateral_path_keywords`, and `cross_cutting` `trigger_extensions` in `base_sha..release_sha`.
+    Returns None for Chief Owner A or on any git/input anomaly (Fail-Closed).
+    """
+    oid = str(owner_id or "").strip().upper()
+    chief = str(config.get("chief_owner", "A")).strip().upper()
+    owners = config.get("owners")
+    if not isinstance(owners, Mapping) or oid not in owners or oid == chief:
+        return None
+    spec = owners[oid]
+    if not isinstance(spec, Mapping) or bool(spec.get("is_chief_owner")):
+        return None
+    b_sha = str(base_sha or "").strip().lower()
+    r_sha = str(release_sha or "").strip().lower()
+    if not (_HEX40_RE.fullmatch(b_sha) and _HEX40_RE.fullmatch(r_sha)) or b_sha == r_sha:
+        return None
+    if repo is not None:
+        norm_repo = normalize_repo_id(repo)
+        if norm_repo is None:
+            return None
+    else:
+        norm_repo = _resolve_repo_id_from_git_remote(repo_root) or ""
+    try:
+        proc = subprocess.run(
+            ["git", "-c", "core.quotePath=false", "diff", "--raw", "--no-abbrev", "--no-renames", "-z", b_sha, r_sha],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
+        return None
+    if proc.returncode != 0:
+        return None
+    entries_by_path = _parse_git_raw_diff_z(proc.stdout)
+    if entries_by_path is None:
+        return None
+    if changed_files is not None:
+        normalized_changed: set[str] = set()
+        for raw_changed in changed_files:
+            if raw_changed != raw_changed.strip():
+                return None
+            norm_changed = normalize_changed_path(raw_changed)
+            if not norm_changed or norm_changed in normalized_changed:
+                return None
+            normalized_changed.add(norm_changed)
+        if normalized_changed != set(entries_by_path):
+            return None
+    matched_by_owner, _ = map_changed_paths_to_owners(sorted(entries_by_path), config)
+    scoped_paths = sorted(matched_by_owner.get(oid, ()))
+    if not scoped_paths:
+        return None
+    scoped_records: List[List[str]] = []
+    for rel_path in scoped_paths:
+        entry = entries_by_path.get(rel_path)
+        if entry is None:
+            return None
+        scoped_records.append([rel_path, *entry])
+    try:
+        payload = json.dumps(
+            {
+                "v": 3,
+                "repo": norm_repo,
+                "owner": oid,
+                "owner_spec": dict(spec),
+                "base_sha": b_sha,
+                "files": scoped_records,
+            },
+            separators=(",", ":"),
+            sort_keys=True,
+            ensure_ascii=True,
+        )
+    except (TypeError, ValueError):
+        return None
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -500,14 +664,7 @@ def verify_host_deployment_drift(
             checked_count=checked_count, findings=findings,
         )
 
-    return DriftCheckResult(
-        ok=True,
-        bypassed=False,
-        trusted_ref=clean_ref,
-        host_dir=str(host_dir or ""),
-        checked_count=checked_count,
-        findings=(),
-    )
+    return DriftCheckResult(True, False, clean_ref, str(host_dir or ""), checked_count, ())
 
 
 def _extract_dispatcher_path(chatgpt_eval_cmd: Optional[str]) -> Optional[Path]:
