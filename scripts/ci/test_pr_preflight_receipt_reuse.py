@@ -1663,5 +1663,38 @@ class PreflightReceiptReuseE2ETest(unittest.TestCase):
                 self.assertLessEqual(_cc(node), 15, f"_scan_chatgpt_jobs_canonical CC={_cc(node)}")
 
 
+    def test_p1_02_strict_orphans_ignores_deprecated_allow_orphan_paths_noop(self) -> None:
+        orphan_sha = self._commit_files(
+            {"unmapped-dir/strict_noop.txt": "orphan path\n"},
+            "chore: add orphan path for strict_orphans noop regression test",
+        )
+        cfg_file = self.repo / "scripts/ci/config/release-owners.json"
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = preflight.main(
+                [
+                    "--repo-root",
+                    str(self.repo),
+                    "--pr",
+                    "805",
+                    "--base",
+                    self.base_sha,
+                    "--head",
+                    orphan_sha,
+                    "--layer",
+                    "2",
+                    "--config",
+                    str(cfg_file),
+                    "--strict-orphans",
+                    "--allow-orphan-paths",
+                ]
+            )
+        self.assertEqual(rc, 1)
+        plan = json.loads(buf.getvalue())
+        self.assertFalse(plan["orphan_check_passed"])
+        self.assertEqual(plan["orphan_paths"], ["unmapped-dir/strict_noop.txt"])
+        self.assertIsNone(plan["orphan_fallback_owner"])
+
+
 if __name__ == "__main__":
     unittest.main()
