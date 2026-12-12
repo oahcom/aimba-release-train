@@ -476,6 +476,7 @@ def _replay_after_owner_reject(
     exclude_refs: Sequence[str],
     promoted_patch_ids: Set[str],
     convergence_ref: Optional[str] = None,
+    cascade_skipped_out: Optional[List[Dict[str, Any]]] = None,
 ) -> Tuple[str, List[Any]]:
     """Rebuild staging head after removing owner-rejected PRs."""
     return isolate_and_replay_remaining_prs(
@@ -488,6 +489,7 @@ def _replay_after_owner_reject(
         exclude_refs=exclude_refs,
         promoted_patch_ids=promoted_patch_ids,
         convergence_ref=convergence_ref,
+        cascade_skipped_out=cascade_skipped_out,
     )
 
 
@@ -594,6 +596,7 @@ def _run_owner_approval_isolation_loop(
                 f"Fail-Closed: exceeded max_owner_reject_rounds ({max_rounds}) during Owner PR-level REJECT isolation"
             )
 
+        cascade_skipped: List[Dict[str, Any]] = []
         target_sha, accepted_candidates = _replay_after_owner_reject(
             accepted_candidates,
             actionable_rejected=actionable_rejected,
@@ -604,7 +607,22 @@ def _run_owner_approval_isolation_loop(
             exclude_refs=exclude_refs,
             promoted_patch_ids=promoted_patch_ids,
             convergence_ref=convergence_ref,
+            cascade_skipped_out=cascade_skipped,
         )
+        if cascade_skipped:
+            for item in cascade_skipped:
+                all_ejected.append(
+                    isolated_failure_cls(
+                        pr_number=int(item["pr_number"]),
+                        sha=str(item.get("sha") or target_sha),
+                        stage=str(item.get("stage") or "owner_reject_cascade"),
+                        reason=str(item.get("reason") or "cascade_conflict"),
+                    )
+                )
+            diagnostics.append(
+                f"owner_reject_cascade_round_{review_round}="
+                + ",".join(f"#{int(item['pr_number'])}" for item in cascade_skipped)
+            )
         accepted_prs = [c.pr_number for c in accepted_candidates]
         if not accepted_candidates or target_sha == main_before:
             early = unpromoted_result_fn(

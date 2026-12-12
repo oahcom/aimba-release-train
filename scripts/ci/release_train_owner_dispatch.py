@@ -14,6 +14,7 @@ if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
 import release_approval as _default_ra
+from release_train_eleven_questions import prompt_requires_eleven_questions
 from release_train_evidence import _owner_prompt_matches
 from release_train_owner_state import find_reusable_owner_approval_in_receipts
 
@@ -85,13 +86,15 @@ def _dispatch_and_verify_owner(
         retry_delay_seconds=owner_retry_delay_seconds,
         sleep_fn=sleep_fn,
     )
-    parsed, parse_reason = ra_mod.parse_owner_approval(
-        raw_reply,
-        expected_owner=owner_id,
-        expected_sha=last_good_sha,
-        expected_session_id=dispatched_sid,
-        require_expected_session_id=True,
-    )
+    parse_kw: Dict[str, Any] = {
+        "expected_owner": owner_id,
+        "expected_sha": last_good_sha,
+        "expected_session_id": dispatched_sid,
+        "require_expected_session_id": True,
+    }
+    if prompt_requires_eleven_questions(prompt):
+        parse_kw["require_eleven_questions"] = True
+    parsed, parse_reason = ra_mod.parse_owner_approval(raw_reply, **parse_kw)
     if parsed is not None:
         ok_os, verify_reason = verify_owner_session_fn(
             Path(session_db),

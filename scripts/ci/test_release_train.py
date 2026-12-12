@@ -1199,7 +1199,12 @@ class ReleaseTrainTests(unittest.TestCase):
                 return result
 
             def _mk_block(owner: str, sha: str, sid: str, verdict: str = "APPROVE", rej: str = "none") -> str:
+                q_block = "\n".join(
+                    f"- Q{i}: Verified raw diff, invariants, and test logs for owner {owner}."
+                    for i in range(1, 12)
+                )
                 return (
+                    f"{q_block}\n\n"
                     f"AIMBA_RELEASE_APPROVAL:\nowner: {owner}\nrelease_sha: {sha}\n"
                     f"session_id: {sid}\nverdict: {verdict}\nrejected_prs: {rej}\nsummary: Storage transaction and rollback invariants verified.\n"
                 )
@@ -1227,6 +1232,8 @@ class ReleaseTrainTests(unittest.TestCase):
                     diff_summary=diff_stat,
                     prior_module_approvals=prior_approvals,
                     trusted_ref=main_sha,
+                    base_sha=main_sha,
+                    slim_prompt=True,
                 )
 
             def _insert_owner(db: Path, sid: str, owner: str, sha: str, reply_txt: str, fname: str, *, prior_approvals=None, prompt_suffix: str = "") -> None:
