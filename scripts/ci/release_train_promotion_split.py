@@ -94,6 +94,8 @@ class PromotionSplitResult:
     ejected: Tuple[IsolatedFailure, ...]
     diagnostics: Tuple[str, ...]
     owner_rejection_metadata: Dict[int, Dict[str, str]] = field(default_factory=dict)
+    today_branch_converged: bool = True
+    issue_close_summary: Dict[str, Any] = field(default_factory=dict)
 
 
 def collect_promoted_patch_ids(
@@ -668,4 +670,6 @@ def promote_decoupled_batch(
         ejected=tuple(all_ejected),
         diagnostics=tuple(diagnostics),
         owner_rejection_metadata=owner_rejection_metadata,
+        today_branch_converged=bool(phase2_tx.get("today_branch_converged", True)),
+        issue_close_summary=dict(phase2_tx.get("issue_close_summary") or {}),
     )

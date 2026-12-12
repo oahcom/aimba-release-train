@@ -26,7 +26,7 @@ class Stage1ImpactedOwnerRosterTests(unittest.TestCase):
 
     def test_backward_compatible_default_renders_resolved_impacted_and_non_impacted_owners(self) -> None:
         impacted, chief = ra.resolve_impacted_owners(self.changed_dehi, self.config)
-        self.assertEqual(impacted, ["D", "E", "H", "I"])
+        self.assertEqual(impacted, ["D", "E", "H", "I", "K"])
         self.assertEqual(chief, "A")
         self.assertIs(ra._build_stage1_roster_block, roster.build_stage1_roster_block)
 
@@ -41,7 +41,7 @@ class Stage1ImpactedOwnerRosterTests(unittest.TestCase):
             diff_summary="3 files changed, 42 insertions(+)",
         )
         self.assertIn("## Stage 1 Impacted Owner Roster", prompt)
-        self.assertIn("Impacted Stage 1 Owners (4): Owner D, Owner E, Owner H, Owner I", prompt)
+        self.assertIn("Impacted Stage 1 Owners (5): Owner D, Owner E, Owner H, Owner I, Owner K", prompt)
         self.assertIn("Owner D (Memory Brain Architect): `PENDING`", prompt)
         self.assertIn("Owner E (Memory Compiler Architect): `PENDING`", prompt)
         self.assertIn("Owner H (BMCP Protocol Architect): `PENDING` (current reviewer)", prompt)
@@ -96,10 +96,10 @@ class Stage1ImpactedOwnerRosterTests(unittest.TestCase):
             release_sha=SHA,
             changed_files=["crates/memory-domain/src/entity.rs"],
         )
-        self.assertIn("- Impacted Stage 1 Owners (1): Owner B", block)
+        self.assertIn("- Impacted Stage 1 Owners (2): Owner B, Owner K", block)
         self.assertIn("Owner B (Domain Model Architect): `PENDING` (current reviewer)", block)
         self.assertIn("Matched paths (1): `crates/memory-domain/src/entity.rs`", block)
-        for oid in ("C", "D", "E", "F", "G", "H", "I"):
+        for oid in ("C", "D", "E", "F", "G", "H", "I", "J"):
             self.assertIn(f"Owner {oid} (", block)
 
     def test_all_eight_impacted_owners_renders_non_impacted_none(self) -> None:
@@ -112,6 +112,7 @@ class Stage1ImpactedOwnerRosterTests(unittest.TestCase):
             "crates/memory-context/src/a.rs",
             "crates/bmcp-server/src/a.rs",
             "crates/memory-authorization/src/a.rs",
+            ".github/workflows/ci.yml",
         ]
         block = ra._build_stage1_roster_block(
             "B",
@@ -120,7 +121,7 @@ class Stage1ImpactedOwnerRosterTests(unittest.TestCase):
             changed_files=all_eight_files,
         )
         self.assertIn(
-            "- Impacted Stage 1 Owners (8): Owner B, Owner C, Owner D, Owner E, Owner F, Owner G, Owner H, Owner I",
+            "- Impacted Stage 1 Owners (10): Owner B, Owner C, Owner D, Owner E, Owner F, Owner G, Owner H, Owner I, Owner J, Owner K",
             block,
         )
         self.assertIn("- Non-Impacted Module Owners: (none)", block)
@@ -138,7 +139,7 @@ class Stage1ImpactedOwnerRosterTests(unittest.TestCase):
             hashlib.sha256(b1.encode("utf-8")).hexdigest(),
             hashlib.sha256(b2.encode("utf-8")).hexdigest(),
         )
-        self.assertIn("- Impacted Stage 1 Owners (2): Owner B, Owner H", b1)
+        self.assertIn("- Impacted Stage 1 Owners (3): Owner B, Owner H, Owner K", b1)
         self.assertIn("Matched paths (85):", b1)
         self.assertIn("... (+75 more)", b1)
         self.assertIn("Matched paths (1): `crates/bmcp-server/src/late_tail.rs`", b1)
@@ -169,7 +170,7 @@ class Stage1ImpactedOwnerRosterTests(unittest.TestCase):
             changed_files=[evil_path],
         )
         matched_lines = [ln for ln in block.splitlines() if "Matched paths (1):" in ln]
-        self.assertEqual(len(matched_lines), 1)
+        self.assertEqual(len(matched_lines), 2)
         line = matched_lines[0]
         # Exactly one inline-code backtick pair around the sanitized path
         self.assertEqual(line.count("`"), 2)
@@ -317,8 +318,8 @@ class Stage1ImpactedOwnerRosterTests(unittest.TestCase):
             changed_files=self.changed_dehi,
             diff_summary="3 files changed",
             prior_module_approvals=[prior_d, prior_e],
-            impacted_owners=["D", "E", "H", "I"],
-            owner_statuses={"D": "APPROVED", "E": "APPROVED", "H": "PENDING", "I": "PENDING"},
+            impacted_owners=["D", "E", "H", "I", "K"],
+            owner_statuses={"D": "APPROVED", "E": "APPROVED", "H": "PENDING", "I": "PENDING", "K": "PENDING"},
         )
         self.assertIn("Owner D (Memory Brain Architect): `APPROVED`", prompt)
         self.assertIn("Owner E (Memory Compiler Architect): `APPROVED`", prompt)
