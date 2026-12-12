@@ -59,6 +59,7 @@ try:
     from scripts.ci.release_train_eleven_questions import (
         _strip_non_authoritative_text,
         build_eleven_questions_prompt_block,
+        collect_inline_git_evidence,
         extract_zh_owner_prompt,
         mask_inline_backticks_preserving_offsets,
         strip_non_authoritative_block_markdown,
@@ -68,6 +69,7 @@ except ImportError:
     from release_train_eleven_questions import (  # type: ignore[no-redef]
         _strip_non_authoritative_text,
         build_eleven_questions_prompt_block,
+        collect_inline_git_evidence,
         extract_zh_owner_prompt,
         mask_inline_backticks_preserving_offsets,
         strip_non_authoritative_block_markdown,
@@ -287,6 +289,17 @@ def build_owner_review_prompt(
     )
     effective_files = scope_result.scoped_changed_files if scope_result is not None else changed_files
     effective_diff = scope_result.scoped_diff_summary if scope_result is not None else diff_summary
+    inline_git_evidence = collect_inline_git_evidence(
+        repo_root,
+        trusted_ref=trusted_ref,
+        release_sha=release_sha,
+        scoped_files=effective_files if (scope_result is not None and not is_chief) else None,
+        all_files_count=len(changed_files),
+    )
+    diff_body_parts = [effective_diff[:6000]] if effective_diff else []
+    if inline_git_evidence:
+        diff_body_parts.append(inline_git_evidence)
+    combined_diff_body = "\n\n".join(diff_body_parts)
     files_preview = "\n".join(f"- `{sanitize_path_for_prompt(f)}`" for f in effective_files[:80])
     if len(effective_files) > 80:
         files_preview += f"\n- ... ({len(effective_files) - 80} more files)"
@@ -337,7 +350,7 @@ def build_owner_review_prompt(
         f"- Pre-existing `main`-baseline failures on non-required workflows (such as `Repository hygiene` legacy `AID-2027-018` `prompt_file_bytes` or `Work Item manifest schema` with `regressions: 0`) are NOT regressions introduced by the candidate and MUST NOT be used as grounds for `REJECT` when the 6 required CI checks pass.\n"
         f"- Do NOT `REJECT` already-integrated PRs solely for minor historical reviewer formatting variations (e.g. `VERDICT: APPROVE` vs `Final Verdict: APPROVE`) when `so-mcp` records show genuine independent approval.\n"
         f"- Do NOT `REJECT` in Stage 1 solely for missing a separate pre-train cross-owner sign-off memo when both impacted Owners are independently reviewing this exact candidate in Stage 1/Stage 2 and no technical conflict exists.\n"
-        f"- Pre-Gate Machine Evidence Verification: `verify_review_evidence` has ALREADY machine-verified all included PRs' review evidence, exact HEAD SHA bindings, and worker/reviewer independence before entering this Owner Gate.\n"
+        f"- Pre-Gate Machine Evidence Verification: `verify_review_evidence` has ALREADY machine-verified all included PRs' review evidence, exact HEAD SHA bindings, and worker/reviewer independence, and the trusted release-train runner ALREADY machine-verified all required CI checks on `{release_sha}` before entering this Owner Gate (Stage 1 Module Owner approvals are included above whenever module owners B–I are impacted).\n"
         f"- Non-ChatGPT Worker Sessions: `worker_session` identifiers matching `NON_CHATGPT_WORKER_RE` (`gemini-*` / `opencode-*`, pattern `^(?:gemini|opencode)-[a-z0-9][a-z0-9._-]{{2,63}}$`) are authorized, policy-compliant worker identifiers (not ChatGPT `so-mcp` UUIDs); do NOT `REJECT` because a PR's `worker_session` uses a compliant `gemini-*` or `opencode-*` identifier.\n\n"
         f"## Trusted Session ID Handling\n"
         f"If your own `so-mcp` session UUID is not directly visible in-context, write `session_id: NOT_AVAILABLE`. Never fabricate a session UUID; the trusted dispatcher binds your verified `session_id` automatically.\n\n"
@@ -366,7 +379,7 @@ def build_owner_review_prompt(
         files_header=f"## Changed Files (`main..{release_branch}`)\n",
         files_body=files_preview,
         diff_header="## Diff Summary\n",
-        diff_body=effective_diff[:6000],
+        diff_body=combined_diff_body,
         core_footer_block=core_footer_block,
     )
     prompt_text = budget_result.prompt_text

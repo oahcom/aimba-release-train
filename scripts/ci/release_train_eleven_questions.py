@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import re
+import subprocess
 import unicodedata
-from typing import Dict, Optional, Tuple
+from pathlib import Path
+from typing import Dict, Optional, Sequence, Tuple
 
 ELEVEN_QUESTIONS_MARKER = "AIMBA_ELEVEN_QUESTIONS_AUDIT"
 
@@ -25,10 +27,12 @@ ELEVEN_QUESTIONS: Tuple[Tuple[str, str], ...] = (
 _ELEVEN_QUESTIONS_MAP: Dict[str, str] = dict(ELEVEN_QUESTIONS)
 DEFAULT_RMC_DEVICE = "vm-43-ubuntu"
 DEFAULT_TARGET_REPO = "oahcom/AiMemoryBrainArchitecture"
+DEFAULT_INLINE_DIFF_MAX_CHARS = 16_000
+DEFAULT_INLINE_COMMITS_MAX_LINES = 40
 
 ELEVEN_QUESTIONS_PROMPT_BLOCK = (
     f"## 强制十一问发布审计（{ELEVEN_QUESTIONS_MARKER}）\n"
-    "在输出 `AIMBA_RELEASE_APPROVAL:` 之前，必须独立核查包含的 PR、其关联 Issue、原始 diff 和真实测试/CI 日志，"
+    "在输出 `AIMBA_RELEASE_APPROVAL:` 之前，必须独立核查包含的 PR、其关联 Issue、原始 diff（工具核查或本提示词内联权威 diff）和真实测试/CI 证据，"
     "并逐条用具体、可验证的发现回答以下全部 11 个问题"
     "（每题一行，使用 `Q1:` 至 `Q11:`；空白或敷衍回答将触发 Fail-Closed 拒收）：\n"
     + "".join(f"- {qid}: {qtext}\n" for qid, qtext in ELEVEN_QUESTIONS)
@@ -48,6 +52,67 @@ def extract_zh_owner_prompt(text: str) -> str:
     return _EN_BEFORE_ZH_SECTION_RE.sub("", text, count=1).strip()
 
 
+def collect_inline_git_evidence(
+    repo_root: Path,
+    *,
+    trusted_ref: Optional[str],
+    release_sha: str,
+    scoped_files: Optional[Sequence[str]] = None,
+    all_files_count: Optional[int] = None,
+    max_diff_chars: int = DEFAULT_INLINE_DIFF_MAX_CHARS,
+) -> str:
+    """Collect deterministic runner-supplied commit list and inline unified diff for stateless sessions."""
+    base_ref = (trusted_ref or "").strip()
+    sha_ref = (release_sha or "").strip()
+    if not base_ref or not sha_ref or base_ref.startswith("-") or sha_ref.startswith("-"):
+        return ""
+    if not (repo_root / ".git").exists():
+        return ""
+
+    rev_range = f"{base_ref}..{sha_ref}"
+    sections: list[str] = []
+
+    log_proc = subprocess.run(
+        ["git", "-c", "core.quotePath=false", "log", "--no-decorate", "--oneline", rev_range],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    if log_proc.returncode == 0 and log_proc.stdout.strip():
+        commit_lines = log_proc.stdout.strip().splitlines()
+        preview = commit_lines[:DEFAULT_INLINE_COMMITS_MAX_LINES]
+        if len(commit_lines) > DEFAULT_INLINE_COMMITS_MAX_LINES:
+            preview.append(f"... ({len(commit_lines) - DEFAULT_INLINE_COMMITS_MAX_LINES} more commits)")
+        sections.append(f"### Included Commits (`{rev_range}`)\n" + "\n".join(preview))
+
+    diff_cmd = ["git", "-c", "core.quotePath=false", "diff", "--no-color", "-U2", rev_range]
+    if (
+        scoped_files is not None
+        and all_files_count is not None
+        and 0 < len(scoped_files) < all_files_count
+    ):
+        diff_cmd.append("--")
+        diff_cmd.extend(scoped_files)
+
+    diff_proc = subprocess.run(
+        diff_cmd,
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    if diff_proc.returncode == 0 and diff_proc.stdout.strip():
+        raw_diff = diff_proc.stdout.strip()
+        if len(raw_diff) > max_diff_chars:
+            raw_diff = raw_diff[:max_diff_chars].rstrip() + "\n... [inline diff clipped; see budget marker if truncated]"
+        sections.append(f"### Inline Unified Diff (`{rev_range}`)\n```diff\n{raw_diff}\n```")
+
+    return "\n\n".join(sections)
+
+
 def build_eleven_questions_prompt_block(
     *,
     release_sha: str = "",
@@ -61,14 +126,21 @@ def build_eleven_questions_prompt_block(
     base_ref = (trusted_ref or "main").strip()
     sha_ref = (release_sha or "HEAD").strip()
     lines = [
-        "## 通过 Rmc 直接核查仓库（回答 Q1–Q11 前强制执行）",
+        "## 核查依据与通过 Rmc 直接核查仓库（回答 Q1–Q11 前强制执行）",
         f"- Rmc 设备：`{device}`",
         f"- 目标仓库：`{target_repo}`",
         f"- Diff 范围：`{base_ref}..{sha_ref}`",
         (
-            f"- 核查方式：回答 Q1–Q11 之前，必须使用你在 `{device}` 上的 Rmc 工具（`exec_command`、`read`、`search`），"
+            f"- 工具可用时：若当前会话具备 `{device}` 上的 Rmc 工具（`exec_command`、`read`、`search`）或 GitHub 工具，"
             f"通过 `gh api repos/{target_repo}/compare/{base_ref}...{sha_ref}`、`gh pr view`、`gh issue view` "
             f"或用户可读工作区中的 `git diff {base_ref}..{sha_ref}` 直接核查包含的 PR、其关联 Issue、原始 diff、修改的源码文件以及真实测试/CI 日志。"
+        ),
+        (
+            "- 无工具无状态会话（如 Gemini Bridge 或未挂载 Rmc/GitHub MCP 的 `chatgpt.com` 会话）："
+            "严禁仅因当前会话未挂载 Rmc 或 GitHub 工具而直接 Fail-Closed `REJECT`。"
+            "本提示词中由可信 release-train runner 采集并内联的 `## Changed Files`、`## Diff Summary`（含 `### Included Commits` 与 `### Inline Unified Diff`）、"
+            "Stage 1 Owner 审批记录（若本次变更触发模块主理人）及 `Pre-Gate Machine Evidence Verification`（含必需 CI 门禁与审阅证据校验）即为本次审计的权威证据包；"
+            "请直接基于这些内联 diff 与证据逐条严格回答 Q1–Q11。若内联 diff 暴露真实技术/安全/契约缺陷，或内联 diff/关键证据缺失导致实质风险无法核验，仍必须 Fail-Closed `REJECT`。"
         ),
         "",
     ]

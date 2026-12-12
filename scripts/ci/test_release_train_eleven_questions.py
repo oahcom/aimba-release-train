@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import subprocess
 import tempfile
 from unittest import mock
 
@@ -611,6 +612,162 @@ class TestElevenQuestionsReleaseGate(unittest.TestCase):
             )
             self.assertEqual(len(verified_good), 1)
             self.assertEqual(verified_good[0].session_id, sid_good)
+
+    def test_stateless_session_guidance_and_inline_git_evidence_domain_scoping(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            subprocess.run(["git", "init", "-b", "main"], cwd=str(repo), check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "tester"], cwd=str(repo), check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "tester@example.com"], cwd=str(repo), check=True, capture_output=True)
+            (repo / "prompts").mkdir(parents=True, exist_ok=True)
+            (repo / "02-domain-model").mkdir(parents=True, exist_ok=True)
+            (repo / "09-security-governance").mkdir(parents=True, exist_ok=True)
+            (repo / "prompts/owner-a.md").write_text("# Owner A\n", encoding="utf-8")
+            (repo / "prompts/owner-b.md").write_text("# Owner B\n", encoding="utf-8")
+            (repo / "02-domain-model/spec.md").write_text("domain v1\n", encoding="utf-8")
+            (repo / "09-security-governance/sec.md").write_text("security v1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=str(repo), check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "chore: base"], cwd=str(repo), check=True, capture_output=True)
+            main_sha = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=str(repo), check=True, text=True, capture_output=True
+            ).stdout.strip()
+
+            (repo / "02-domain-model/spec.md").write_text("domain v1\ndomain_marker_token_b\n", encoding="utf-8")
+            (repo / "09-security-governance/sec.md").write_text("security v1\nsecurity_marker_token_i\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=str(repo), check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "fix: domain and security updates (#3989)"], cwd=str(repo), check=True, capture_output=True)
+            head_sha = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=str(repo), check=True, text=True, capture_output=True
+            ).stdout.strip()
+
+            diff_stat = subprocess.run(
+                ["git", "-c", "core.quotePath=false", "diff", "--stat", f"{main_sha}..{head_sha}"],
+                cwd=str(repo), check=True, text=True, capture_output=True,
+            ).stdout
+            cfg = {
+                "chief_owner": "A",
+                "owners": {
+                    "A": {
+                        "role": "Chief Release Owner",
+                        "prompt_path": "prompts/owner-a.md",
+                        "is_chief_owner": True,
+                        "path_prefixes": ["scripts/"],
+                    },
+                    "B": {
+                        "role": "Domain Model Owner",
+                        "prompt_path": "prompts/owner-b.md",
+                        "is_chief_owner": False,
+                        "path_prefixes": ["02-domain-model/"],
+                    },
+                },
+            }
+            changed = ["02-domain-model/spec.md", "09-security-governance/sec.md"]
+
+            prompt_a = ra.build_owner_review_prompt(
+                repo,
+                "A",
+                cfg,
+                release_branch="release-staging/2026-12-12",
+                release_sha=head_sha,
+                pr_numbers=[3989],
+                changed_files=changed,
+                diff_summary=diff_stat,
+                trusted_ref=main_sha,
+                domain_scoped=True,
+            )
+            prompt_b = ra.build_owner_review_prompt(
+                repo,
+                "B",
+                cfg,
+                release_branch="release-staging/2026-12-12",
+                release_sha=head_sha,
+                pr_numbers=[3989],
+                changed_files=changed,
+                diff_summary=diff_stat,
+                trusted_ref=main_sha,
+                domain_scoped=True,
+            )
+
+            # Chief Owner A gets full inline commits + full unified diff + stateless guidance
+            self.assertIn("### Included Commits", prompt_a)
+            self.assertIn("fix: domain and security updates (#3989)", prompt_a)
+            self.assertIn("### Inline Unified Diff", prompt_a)
+            self.assertIn("+domain_marker_token_b", prompt_a)
+            self.assertIn("+security_marker_token_i", prompt_a)
+            self.assertIn("严禁仅因当前会话未挂载 Rmc 或 GitHub 工具而直接 Fail-Closed `REJECT`", prompt_a)
+            self.assertIn("仍必须 Fail-Closed `REJECT`", prompt_a)
+            self.assertLess(len(prompt_a.encode("utf-8")), rpb.PROMPT_HARD_BYTE_LIMIT)
+
+            # Module Owner B gets domain-scoped unified diff only (no cross-domain leak)
+            self.assertIn("+domain_marker_token_b", prompt_b)
+            self.assertNotIn("+security_marker_token_i", prompt_b)
+            self.assertLess(len(prompt_b.encode("utf-8")), rpb.PROMPT_HARD_BYTE_LIMIT)
+
+            # Prompt hash is strictly deterministic across repeated builds
+            prompt_a_repeat = ra.build_owner_review_prompt(
+                repo,
+                "A",
+                cfg,
+                release_branch="release-staging/2026-12-12",
+                release_sha=head_sha,
+                pr_numbers=[3989],
+                changed_files=changed,
+                diff_summary=diff_stat,
+                trusted_ref=main_sha,
+                domain_scoped=True,
+            )
+            self.assertEqual(prompt_a, prompt_a_repeat)
+
+    def test_large_inline_diff_still_obeys_hard_28kb_prompt_budget(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            subprocess.run(["git", "init", "-b", "main"], cwd=str(repo), check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "tester"], cwd=str(repo), check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "tester@example.com"], cwd=str(repo), check=True, capture_output=True)
+            (repo / "prompts").mkdir(parents=True, exist_ok=True)
+            (repo / "prompts/owner-a.md").write_text("# Owner A\n", encoding="utf-8")
+            (repo / "big.txt").write_text("base\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=str(repo), check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "base"], cwd=str(repo), check=True, capture_output=True)
+            main_sha = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=str(repo), check=True, text=True, capture_output=True
+            ).stdout.strip()
+
+            (repo / "big.txt").write_text("\n".join(f"line_{i:04d}_" + "x" * 60 for i in range(600)) + "\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=str(repo), check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "feat: large diff"], cwd=str(repo), check=True, capture_output=True)
+            head_sha = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=str(repo), check=True, text=True, capture_output=True
+            ).stdout.strip()
+
+            cfg = {
+                "chief_owner": "A",
+                "owners": {
+                    "A": {
+                        "role": "Chief Release Owner",
+                        "prompt_path": "prompts/owner-a.md",
+                        "is_chief_owner": True,
+                        "path_prefixes": ["**"],
+                    },
+                },
+            }
+            prompt = ra.build_owner_review_prompt(
+                repo,
+                "A",
+                cfg,
+                release_branch="release-staging/2026-12-12",
+                release_sha=head_sha,
+                pr_numbers=[4000],
+                changed_files=["big.txt"],
+                diff_summary=" big.txt | 600 +++\n 1 file changed, 600 insertions(+)",
+                trusted_ref=main_sha,
+                domain_scoped=True,
+            )
+            self.assertLess(len(prompt.encode("utf-8")), rpb.PROMPT_HARD_BYTE_LIMIT)
+            self.assertIn(eq.ELEVEN_QUESTIONS_MARKER, prompt)
+            self.assertIn("## Mandatory Output Contract", prompt)
+            for qid, _ in eq.ELEVEN_QUESTIONS:
+                self.assertIn(f"- {qid}:", prompt)
 
 
 if __name__ == "__main__":
