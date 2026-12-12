@@ -30,6 +30,11 @@ _HOTPATCH_SUFFIXES = (".bak", ".orig", ".rej", ".hotfix", ".tmp")
 _TRUTHY_ENV = frozenset({"1", "true", "yes", "on"})
 _MANAGED_EXTENSIONS = frozenset({".py", ".sh", ".json", ".yaml", ".yml"})
 _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+_REPO_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*$")
+_GIT_REMOTE_REPO_RE = re.compile(
+    r"(?:^(?:https?|ssh)://[^/]+/|^[a-z0-9._-]+@[^:]+:)(?P<slug>[^/\s]+/[^/\s]+?)(?:\.git)?/?$",
+    re.IGNORECASE,
+)
 _RAW_DIFF_HEADER_RE = re.compile(
     r"^:(?P<src_mode>[0-7]{6})\s+(?P<dst_mode>[0-7]{6})\s+"
     r"(?P<src_blob>[0-9a-f]{40,64})\s+(?P<dst_blob>[0-9a-f]{40,64})\s+"
@@ -65,6 +70,41 @@ def _parse_git_raw_diff_z(raw_output: str) -> Optional[Dict[str, Tuple[str, str,
     return entries
 
 
+def normalize_repo_id(repo: Optional[str]) -> Optional[str]:
+    """Normalize and strictly validate a GitHub-style `owner/repo` identifier (Fail-Closed)."""
+    if repo is None or not isinstance(repo, str):
+        return None
+    raw = repo.strip()
+    if raw.lower().endswith(".git"):
+        raw = raw[:-4]
+    raw = raw.strip("/").lower()
+    if not raw or ".." in raw or not _REPO_ID_RE.fullmatch(raw):
+        return None
+    return raw
+
+
+def _resolve_repo_id_from_git_remote(repo_root: Path) -> Optional[str]:
+    """Best-effort resolution of normalized `owner/repo` from git remote `origin`."""
+    try:
+        proc = subprocess.run(
+            ["git", "config", "--get", "remote.origin.url"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
+        return None
+    if proc.returncode != 0:
+        return None
+    raw_url = (proc.stdout or "").strip()
+    match = _GIT_REMOTE_REPO_RE.match(raw_url)
+    if match is None:
+        return None
+    return normalize_repo_id(match.group("slug"))
+
+
 def compute_owner_domain_scope_fingerprint(
     repo_root: Path,
     owner_id: str,
@@ -73,6 +113,7 @@ def compute_owner_domain_scope_fingerprint(
     base_sha: str,
     release_sha: str,
     changed_files: Optional[Sequence[str]] = None,
+    repo: Optional[str] = None,
 ) -> Optional[str]:
     """Compute exact git tree/blob fingerprint for a non-chief Stage 1 Owner's full domain scope.
 
@@ -92,6 +133,12 @@ def compute_owner_domain_scope_fingerprint(
     r_sha = str(release_sha or "").strip().lower()
     if not (_HEX40_RE.fullmatch(b_sha) and _HEX40_RE.fullmatch(r_sha)) or b_sha == r_sha:
         return None
+    if repo is not None:
+        norm_repo = normalize_repo_id(repo)
+        if norm_repo is None:
+            return None
+    else:
+        norm_repo = _resolve_repo_id_from_git_remote(repo_root) or ""
     try:
         proc = subprocess.run(
             ["git", "-c", "core.quotePath=false", "diff", "--raw", "--no-abbrev", "--no-renames", "-z", b_sha, r_sha],
@@ -131,7 +178,14 @@ def compute_owner_domain_scope_fingerprint(
         scoped_records.append([rel_path, *entry])
     try:
         payload = json.dumps(
-            {"v": 2, "owner": oid, "owner_spec": dict(spec), "base_sha": b_sha, "files": scoped_records},
+            {
+                "v": 3,
+                "repo": norm_repo,
+                "owner": oid,
+                "owner_spec": dict(spec),
+                "base_sha": b_sha,
+                "files": scoped_records,
+            },
             separators=(",", ":"),
             sort_keys=True,
             ensure_ascii=True,

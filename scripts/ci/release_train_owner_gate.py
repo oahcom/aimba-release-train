@@ -495,6 +495,7 @@ def run_owner_approval_gate(
             baseline_only=not surviving_prs and bool(integrated_prs),
             partial_batch=partial_batch,
             source_release_branch=src_release_branch,
+            repo=repo,
         )
         pr_worker_sessions = collect_pr_worker_sessions(approval_prs, review_evidence_re=REVIEW_EVIDENCE_RE)
 

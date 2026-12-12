@@ -32,7 +32,10 @@ try:
         parse_owner_approval,
         resolve_impacted_owners,
     )
-    from scripts.ci.release_train_drift_gate import compute_owner_domain_scope_fingerprint
+    from scripts.ci.release_train_drift_gate import (
+        compute_owner_domain_scope_fingerprint,
+        normalize_repo_id,
+    )
     from scripts.ci.release_train_eleven_questions import prompt_requires_eleven_questions
     from scripts.ci.release_train_evidence import DEFAULT_SESSION_DB
     from scripts.ci.release_train_gemini_receipts import (
@@ -42,7 +45,10 @@ try:
         _write_immutable_archive,
         receipts_db_path_for,
     )
-    from scripts.ci.release_train_owner_state import prompt_core_spec_sha256
+    from scripts.ci.release_train_owner_state import (
+        _extract_target_repo,
+        prompt_core_spec_sha256,
+    )
 except ImportError:
     _ci_dir = str(Path(__file__).resolve().parent)
     if _ci_dir not in sys.path:
@@ -59,6 +65,7 @@ except ImportError:
     )
     from release_train_drift_gate import (  # type: ignore[no-redef]
         compute_owner_domain_scope_fingerprint,
+        normalize_repo_id,
     )
     from release_train_eleven_questions import (  # type: ignore[no-redef]
         prompt_requires_eleven_questions,
@@ -71,7 +78,10 @@ except ImportError:
         _write_immutable_archive,
         receipts_db_path_for,
     )
-    from release_train_owner_state import prompt_core_spec_sha256  # type: ignore[no-redef]
+    from release_train_owner_state import (  # type: ignore[no-redef]
+        _extract_target_repo,
+        prompt_core_spec_sha256,
+    )
 
 _UUID_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
@@ -128,6 +138,7 @@ def persist_preflight_owner_receipt(
     session_id: str,
     prompt: str,
     reply: str,
+    repo: str | None = None,
     provider: str = "gemini",
     model: str = "preflight",
     mode: str = "preflight",
@@ -141,6 +152,15 @@ def persist_preflight_owner_receipt(
         raise ValueError(f"Invalid verified_conversation_id UUID: {session_id!r}")
     if not prompt or not reply:
         raise ValueError("Both prompt and reply must be non-empty to persist a receipt")
+    if repo is not None:
+        norm_repo = normalize_repo_id(repo)
+        if norm_repo is None:
+            raise ValueError(f"Invalid repository identifier: {repo!r}")
+        prompt_repo, prompt_repo_ok = _extract_target_repo(prompt)
+        if not prompt_repo_ok or prompt_repo != norm_repo:
+            raise ValueError(
+                f"Prompt Target Repository {prompt_repo!r} does not match repo {norm_repo!r} (Fail-Closed)"
+            )
 
     _ensure_session_db_anchor(session_db)
     r_db = receipts_db_path_for(session_db)
@@ -237,6 +257,9 @@ def build_preflight_plan(
 ) -> dict[str, Any]:
     """Build exact Layer 1 and/or Layer 2 slim prompts aligned 100% with release-train reuse."""
     cfg = dict(config) if config is not None else load_release_owners(DEFAULT_CONFIG_PATH)
+    norm_repo = normalize_repo_id(repo)
+    if norm_repo is None:
+        raise ValueError(f"Invalid repository identifier: {repo!r}")
     files = list(changed_files)
     norm_base = base_sha.strip().lower()
     norm_head = head_sha.strip().lower()
@@ -246,6 +269,7 @@ def build_preflight_plan(
     orphans = find_orphan_paths(files, cfg)
     impacted_owners, chief_owner = resolve_impacted_owners(files, cfg)
     chief_upper = str(chief_owner or "A").strip().upper()
+    orphan_fallback_owner = chief_upper if (orphans and not strict_orphans) else None
     owners_map = cfg.get("owners") or {}
 
     prompts: dict[str, dict[str, Any]] = {}
@@ -265,11 +289,16 @@ def build_preflight_plan(
             "bytes": len(l1.encode("utf-8")),
         }
 
-    if layer in ("2", "both"):
-        for oid in impacted_owners:
+    owner_ids_for_plan: list[str] = list(impacted_owners) if layer in ("2", "both") else []
+    if orphan_fallback_owner and orphan_fallback_owner not in owner_ids_for_plan:
+        owner_ids_for_plan.append(orphan_fallback_owner)
+
+    if owner_ids_for_plan:
+        for oid in owner_ids_for_plan:
             oid_upper = str(oid).strip().upper()
             spec = owners_map.get(oid, {})
             is_chief = (oid_upper == chief_upper) or bool(spec.get("is_chief_owner"))
+            is_orphan_fallback = orphan_fallback_owner is not None and oid_upper == orphan_fallback_owner
             scope_fp = (
                 None
                 if is_chief
@@ -280,6 +309,7 @@ def build_preflight_plan(
                     base_sha=norm_base,
                     release_sha=norm_head,
                     changed_files=files,
+                    repo=norm_repo,
                 )
             )
             l2 = build_owner_review_prompt(
@@ -297,11 +327,13 @@ def build_preflight_plan(
                 base_sha=norm_base,
                 slim_prompt=True,
                 domain_scope_fingerprint=scope_fp,
+                repo=norm_repo,
             )
             core_sha = None if is_chief else prompt_core_spec_sha256(l2, release_sha=norm_head)
             prompts[f"owner_{oid_upper}"] = {
                 "owner": oid_upper,
                 "is_chief_owner": is_chief,
+                "orphan_fallback": is_orphan_fallback,
                 "prompt": l2,
                 "sha256": hashlib.sha256(l2.encode("utf-8")).hexdigest(),
                 "prompt_core_spec_sha256": core_sha,
@@ -314,6 +346,7 @@ def build_preflight_plan(
     return {
         "opt_in": True,
         "repo": repo,
+        "repo_normalized": norm_repo,
         "pr_number": pr_number,
         "base_sha": norm_base,
         "head_sha": norm_head,
@@ -322,6 +355,7 @@ def build_preflight_plan(
         "impacted_owners": impacted_owners,
         "chief_owner": chief_upper,
         "orphan_paths": orphans,
+        "orphan_fallback_owner": orphan_fallback_owner,
         "orphan_check_passed": (len(orphans) == 0) if strict_orphans else True,
         "prompts": prompts,
     }
@@ -333,6 +367,7 @@ def _validate_and_persist_owner_dispatch(
     prompt_text: str,
     head_sha: str,
     chief_owner: str,
+    repo: str | None = None,
     returncode: int,
     stdout: str,
     session_id: str | None,
@@ -393,6 +428,7 @@ def _validate_and_persist_owner_dispatch(
         session_id=session_id,
         prompt=prompt_text,
         reply=stdout,
+        repo=repo,
     )
     out.update(
         {
@@ -419,6 +455,7 @@ def dispatch_preflight_prompts(
         raise ValueError("eval_cmd must be non-empty")
     head_sha = str(plan.get("head_sha") or "").strip().lower()
     chief_owner = str(plan.get("chief_owner") or "A").strip().upper()
+    plan_repo = plan.get("repo_normalized") or plan.get("repo")
     db_path = Path(session_db) if (session_db is not None and str(session_db).strip()) else None
 
     outputs: dict[str, dict[str, Any]] = {}
@@ -448,6 +485,7 @@ def dispatch_preflight_prompts(
                     prompt_text=prompt_text,
                     head_sha=head_sha,
                     chief_owner=chief_owner,
+                    repo=str(plan_repo) if plan_repo else None,
                     returncode=proc.returncode,
                     stdout=proc.stdout,
                     session_id=sid,
@@ -460,6 +498,8 @@ def dispatch_preflight_prompts(
 
 
 def _dispatch_succeeded(dispatch_results: Mapping[str, Mapping[str, Any]]) -> bool:
+    if not dispatch_results:
+        return False
     for entry in dispatch_results.values():
         if entry.get("returncode") != 0:
             return False

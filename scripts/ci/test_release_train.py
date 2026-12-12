@@ -1238,6 +1238,7 @@ class ReleaseTrainTests(unittest.TestCase):
                     trusted_ref=main_sha,
                     base_sha=main_sha,
                     slim_prompt=True,
+                    repo="oahcom/AiMemoryBrainArchitecture",
                 )
 
             def _insert_owner(db: Path, sid: str, owner: str, sha: str, reply_txt: str, fname: str, *, prior_approvals=None, prompt_suffix: str = "") -> None:

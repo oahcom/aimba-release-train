@@ -17,12 +17,14 @@ if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
 import release_approval as ra
+from release_train_drift_gate import normalize_repo_id
 from release_train_eleven_questions import prompt_requires_eleven_questions
 
 _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _OWNER_ID_RE = re.compile(r"^[A-Z]$")
 EPHEMERAL_STAGING_BRANCH_RE = re.compile(r"\brelease-staging/split-(\d{4}-\d{2}-\d{2})-[0-9a-f]{6,16}\b")
+_TARGET_REPO_RE = re.compile(r"^-\s*Target Repository:\s*`([^`\n]+)`$", re.MULTILINE)
 _EXACT_DIFF_RANGE_RE = re.compile(r"^-\s*Exact Diff Range \(`base\.\.head`\):\s*`([0-9a-f]{40})\.\.([0-9a-f]{40})`$", re.MULTILINE)
 _CANDIDATE_HEAD_SHA_RE = re.compile(r"^-\s*Candidate HEAD SHA \(must match verbatim\):\s*`([0-9a-f]{40})`$", re.MULTILINE)
 _DOMAIN_SCOPE_FP_RE = re.compile(r"^-\s*Domain Scope Fingerprint \(`base\.\.head`\):\s*`([0-9a-f]{64})`$", re.MULTILINE)
@@ -73,14 +75,33 @@ def _extract_domain_scope_binding(prompt_text: str) -> Optional[Tuple[str, str, 
     return b_sha, r_sha, fp_m[0].lower()
 
 
+def _extract_target_repo(prompt_text: str) -> Tuple[Optional[str], bool]:
+    """Extract strictly unique normalized `Target Repository` header (Fail-Closed on duplicates/invalid)."""
+    matches = _TARGET_REPO_RE.findall(prompt_text or "")
+    if not matches:
+        return None, True
+    if len(matches) != 1:
+        return None, False
+    norm = normalize_repo_id(matches[0])
+    return (norm, True) if norm is not None else (None, False)
+
+
 def _match_prompt_for_reuse(
     prompt_text: str, *, oid: str, release_sha: str, canon_sha: str,
     owner_prompt_matcher: Callable[[str, str], bool], scope_match: Optional[_ScopeMatchSpec],
+    expected_repo: Optional[str] = None,
 ) -> Optional[str]:
     if not owner_prompt_matcher(prompt_text, oid):
         return None
+    cand_repo, cand_repo_ok = _extract_target_repo(prompt_text)
+    if not cand_repo_ok:
+        return None
     if scope_match is None:
+        if expected_repo is not None and cand_repo is not None and cand_repo != expected_repo:
+            return None
         return release_sha if (release_sha in prompt_text and canonical_prompt_sha256(prompt_text) == canon_sha) else None
+    if cand_repo != expected_repo:
+        return None
     base_sha, fp, core_sha, req_eq = scope_match
     if fp not in prompt_text:
         return None
@@ -124,7 +145,7 @@ def _is_reject_blocking_approve(rej: _VerdictRecord, app: _VerdictRecord) -> boo
 
 def _scan_gemini_receipts_canonical(
     session_db: Path, *, release_sha: str, oid: str, canon_sha: str, owner_prompt_matcher: Callable[[str, str], bool],
-    scope_match: Optional[_ScopeMatchSpec] = None,
+    scope_match: Optional[_ScopeMatchSpec] = None, expected_repo: Optional[str] = None,
 ) -> Tuple[List[_VerdictRecord], bool]:
     from release_train_gemini_receipts import _check_receipts_trust_boundary, _read_verified_archive, receipts_db_path_for
 
@@ -140,7 +161,7 @@ def _scan_gemini_receipts_canonical(
         con = sqlite3.connect(f"file:{r_db}?mode=ro", uri=True, timeout=5.0)
         try:
             rows = con.execute(
-                "SELECT rowid,session_id,prompt_text,reply_sha256,archive_path,archive_sha256,created_at "
+                "SELECT rowid,session_id,prompt_text,prompt_sha256,reply_sha256,archive_path,archive_sha256,created_at "
                 "FROM gemini_owner_receipts WHERE instr(prompt_text, ?) > 0 ORDER BY rowid DESC",
                 (needle,),
             ).fetchall()
@@ -148,10 +169,18 @@ def _scan_gemini_receipts_canonical(
             con.close()
     except sqlite3.Error:
         return [], True
-    for rowid, sid, prompt_text, reply_sha, archive_path, archive_sha, created_at in rows:
+    for rowid, sid, prompt_text, prompt_sha, reply_sha, archive_path, archive_sha, created_at in rows:
+        norm_prompt_sha = str(prompt_sha or "").strip().lower()
+        if (
+            not isinstance(prompt_text, str)
+            or not prompt_text
+            or not _HEX64_RE.fullmatch(norm_prompt_sha)
+            or hashlib.sha256(prompt_text.encode("utf-8")).hexdigest() != norm_prompt_sha
+        ):
+            return [], True
         matched_sha = _match_prompt_for_reuse(
             prompt_text, oid=oid, release_sha=release_sha, canon_sha=canon_sha,
-            owner_prompt_matcher=owner_prompt_matcher, scope_match=scope_match,
+            owner_prompt_matcher=owner_prompt_matcher, scope_match=scope_match, expected_repo=expected_repo,
         )
         if matched_sha is None:
             continue
@@ -174,7 +203,7 @@ def _scan_chatgpt_jobs_canonical(
     session_db: Path, *, release_sha: str, oid: str, canon_sha: str,
     owner_prompt_matcher: Callable[[str, str], bool],
     verify_owner_session_fn: Optional[Callable[..., Tuple[bool, str]]] = None,
-    scope_match: Optional[_ScopeMatchSpec] = None,
+    scope_match: Optional[_ScopeMatchSpec] = None, expected_repo: Optional[str] = None,
 ) -> Tuple[List[_VerdictRecord], bool]:
     from release_train_evidence import _resolve_verified_raw_reply, verify_owner_session_in_sqlite
     from release_train_evidence_schema import UUID_SESSION_RE
@@ -213,7 +242,7 @@ def _scan_chatgpt_jobs_canonical(
             continue
         matched_sha = _match_prompt_for_reuse(
             prompt_text, oid=oid, release_sha=release_sha, canon_sha=canon_sha,
-            owner_prompt_matcher=owner_prompt_matcher, scope_match=scope_match,
+            owner_prompt_matcher=owner_prompt_matcher, scope_match=scope_match, expected_repo=expected_repo,
         )
         if matched_sha is None:
             continue
@@ -277,7 +306,7 @@ def _find_domain_scope_approval(
     session_db: Path, *, oid: str, r_sha: str, b_sha: str, fp: str, canon_sha: str,
     expected_prompt: str, owner_prompt_matcher: Callable[[str, str], bool],
     forbidden: set[str], verify_owner_session_fn: Optional[Callable[..., Tuple[bool, str]]],
-    max_age_seconds: Optional[float], now_ts: Optional[float],
+    max_age_seconds: Optional[float], now_ts: Optional[float], expected_repo: Optional[str] = None,
 ) -> Optional[Tuple[ra.OwnerApproval, str]]:
     if not (_HEX40_RE.fullmatch(b_sha) and _HEX64_RE.fullmatch(fp)):
         return None
@@ -287,14 +316,14 @@ def _find_domain_scope_approval(
     scope_match: _ScopeMatchSpec = (b_sha, fp, core_sha, prompt_requires_eleven_questions(expected_prompt))
     gem_s, gem_sb = _scan_gemini_receipts_canonical(
         session_db, release_sha=r_sha, oid=oid, canon_sha=canon_sha,
-        owner_prompt_matcher=owner_prompt_matcher, scope_match=scope_match,
+        owner_prompt_matcher=owner_prompt_matcher, scope_match=scope_match, expected_repo=expected_repo,
     )
     if gem_sb:
         return None
     gpt_s, gpt_sb = _scan_chatgpt_jobs_canonical(
         session_db, release_sha=r_sha, oid=oid, canon_sha=canon_sha,
         owner_prompt_matcher=owner_prompt_matcher, verify_owner_session_fn=verify_owner_session_fn,
-        scope_match=scope_match,
+        scope_match=scope_match, expected_repo=expected_repo,
     )
     if gpt_sb:
         return None
@@ -321,21 +350,32 @@ def find_reusable_owner_approval_in_receipts(
     chief_owner: str = "A",
     domain_scope_max_age_seconds: Optional[float] = DEFAULT_DOMAIN_SCOPE_MAX_AGE_SECONDS,
     now_ts: Optional[float] = None,
+    repo: Optional[str] = None,
 ) -> Optional[Tuple[ra.OwnerApproval, str]]:
     """Fail-Closed unified dual-DB lookup of exact-SHA or Stage 1 domain-scope Owner APPROVE."""
     oid, r_sha = (expected_owner or "").strip().upper(), (release_sha or "").strip().lower()
     if not (_OWNER_ID_RE.fullmatch(oid) and _HEX40_RE.fullmatch(r_sha) and session_db and session_db.exists()):
         return None
+    norm_repo: Optional[str] = None
+    if repo is not None:
+        norm_repo = normalize_repo_id(repo)
+        if norm_repo is None:
+            return None
+    prompt_repo, prompt_repo_ok = _extract_target_repo(expected_prompt)
+    if not prompt_repo_ok or (norm_repo is not None and prompt_repo is not None and norm_repo != prompt_repo):
+        return None
+    effective_repo = norm_repo if norm_repo is not None else prompt_repo
     canon_sha = canonical_prompt_sha256(expected_prompt)
     forbidden = {s.strip().lower() for s in (forbidden_sessions or ()) if s and s.strip()}
     gem_recs, gem_blocked = _scan_gemini_receipts_canonical(
-        session_db, release_sha=r_sha, oid=oid, canon_sha=canon_sha, owner_prompt_matcher=owner_prompt_matcher,
+        session_db, release_sha=r_sha, oid=oid, canon_sha=canon_sha,
+        owner_prompt_matcher=owner_prompt_matcher, expected_repo=effective_repo,
     )
     if gem_blocked:
         return None
     gpt_recs, gpt_blocked = _scan_chatgpt_jobs_canonical(
         session_db, release_sha=r_sha, oid=oid, canon_sha=canon_sha,
-        owner_prompt_matcher=owner_prompt_matcher, verify_owner_session_fn=verify_owner_session_fn,
+        owner_prompt_matcher=owner_prompt_matcher, verify_owner_session_fn=verify_owner_session_fn, expected_repo=effective_repo,
     )
     if gpt_blocked:
         return None
@@ -351,5 +391,5 @@ def find_reusable_owner_approval_in_receipts(
         fp=domain_scope_fingerprint.strip().lower(), canon_sha=canon_sha,
         expected_prompt=expected_prompt, owner_prompt_matcher=owner_prompt_matcher,
         forbidden=forbidden, verify_owner_session_fn=verify_owner_session_fn,
-        max_age_seconds=domain_scope_max_age_seconds, now_ts=now_ts,
+        max_age_seconds=domain_scope_max_age_seconds, now_ts=now_ts, expected_repo=effective_repo,
     )

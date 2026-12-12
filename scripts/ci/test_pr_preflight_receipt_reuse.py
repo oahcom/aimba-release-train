@@ -206,7 +206,12 @@ class PreflightReceiptReuseE2ETest(unittest.TestCase):
         self.assertNotIn("DIRTY WORKING TREE EDIT", owner_c_entry["prompt"])
 
         train_fp = rtdg.compute_owner_domain_scope_fingerprint(
-            self.repo, "C", self.owners_cfg, base_sha=self.base_sha, release_sha=batch_sha
+            self.repo,
+            "C",
+            self.owners_cfg,
+            base_sha=self.base_sha,
+            release_sha=batch_sha,
+            repo="oahcom/AiMemoryBrainArchitecture",
         )
         self.assertIsNotNone(train_fp)
         self.assertEqual(owner_c_entry["domain_scope_fingerprint"], train_fp)
@@ -227,6 +232,7 @@ class PreflightReceiptReuseE2ETest(unittest.TestCase):
             baseline_only=False,
             partial_batch=False,
             source_release_branch=None,
+            repo="oahcom/AiMemoryBrainArchitecture",
         )
         train_prompt = rtogc.build_round_owner_prompt(
             ctx, "C", ra_mod=ra, domain_scope_fingerprint=train_fp
@@ -261,8 +267,11 @@ class PreflightReceiptReuseE2ETest(unittest.TestCase):
             strict_orphans=False,
         )
         self.assertEqual(plan["impacted_owners"], ["C", "K"])
+        self.assertEqual(plan["orphan_fallback_owner"], "A")
+        self.assertIn("owner_A", plan["prompts"])
         sid_c = "11111111-2222-4333-8444-555555555555"
         sid_k = "22222222-3333-4444-8555-666666666666"
+        sid_a = "77777777-8888-4999-8aaa-bbbbbbbbbbbb"
         eval_cmd = _write_fake_eval_script(
             self.root,
             name="eval_ok",
@@ -275,6 +284,11 @@ class PreflightReceiptReuseE2ETest(unittest.TestCase):
                 "K": (
                     _make_11q_reply("K", pr_sha, verdict="APPROVE", session_id="NOT_AVAILABLE"),
                     f"verified_conversation_id={sid_k}\n",
+                    0,
+                ),
+                "A": (
+                    _make_11q_reply("A", pr_sha, verdict="APPROVE", session_id=sid_a),
+                    f"verified_conversation_id={sid_a}\n",
                     0,
                 ),
             },
@@ -294,6 +308,11 @@ class PreflightReceiptReuseE2ETest(unittest.TestCase):
             self.assertEqual(res["verdict"], "APPROVE")
             self.assertTrue(res["receipt_persisted"])
             self.assertEqual(res["receipt_status"], "written")
+        res_a = dispatched["owner_A"]
+        self.assertTrue(res_a["validation_ok"], res_a.get("validation_reason"))
+        self.assertEqual(res_a["verdict"], "APPROVE")
+        self.assertFalse(res_a["receipt_persisted"])
+        self.assertEqual(res_a["receipt_status"], "skipped_chief_owner")
         self.assertEqual(len(self._receipt_rows()), 2)
 
         # Next: release train builds a new batch SHA adding an unrelated PR touching only mod_b!
@@ -303,7 +322,12 @@ class PreflightReceiptReuseE2ETest(unittest.TestCase):
         )
         for oid, expected_sid in (("C", sid_c), ("K", sid_k)):
             fp = rtdg.compute_owner_domain_scope_fingerprint(
-                self.repo, oid, self.owners_cfg, base_sha=self.base_sha, release_sha=batch_sha
+                self.repo,
+                oid,
+                self.owners_cfg,
+                base_sha=self.base_sha,
+                release_sha=batch_sha,
+                repo="oahcom/AiMemoryBrainArchitecture",
             )
             self.assertIsNotNone(fp)
             train_prompt = ra.build_owner_review_prompt(
@@ -320,6 +344,7 @@ class PreflightReceiptReuseE2ETest(unittest.TestCase):
                 base_sha=self.base_sha,
                 slim_prompt=True,
                 domain_scope_fingerprint=fp,
+                repo="oahcom/AiMemoryBrainArchitecture",
             )
             hit = rtos.find_reusable_owner_approval_in_receipts(
                 self.session_db,
@@ -329,6 +354,7 @@ class PreflightReceiptReuseE2ETest(unittest.TestCase):
                 owner_prompt_matcher=rte._owner_prompt_matches,
                 base_sha=self.base_sha,
                 domain_scope_fingerprint=fp,
+                repo="oahcom/AiMemoryBrainArchitecture",
             )
             self.assertIsNotNone(hit, f"Expected release-train reuse HIT for Owner {oid}")
             approval, via = hit
@@ -344,7 +370,12 @@ class PreflightReceiptReuseE2ETest(unittest.TestCase):
             "feat(mod_b): cross-dir agent_bridge hook",
         )
         fp_c_cross = rtdg.compute_owner_domain_scope_fingerprint(
-            self.repo, "C", self.owners_cfg, base_sha=self.base_sha, release_sha=cross_sha
+            self.repo,
+            "C",
+            self.owners_cfg,
+            base_sha=self.base_sha,
+            release_sha=cross_sha,
+            repo="oahcom/AiMemoryBrainArchitecture",
         )
         self.assertIsNotNone(fp_c_cross)
         self.assertNotEqual(fp_c_cross, plan["prompts"]["owner_C"]["domain_scope_fingerprint"])
@@ -367,6 +398,7 @@ class PreflightReceiptReuseE2ETest(unittest.TestCase):
             base_sha=self.base_sha,
             slim_prompt=True,
             domain_scope_fingerprint=fp_c_cross,
+            repo="oahcom/AiMemoryBrainArchitecture",
         )
         self.assertIsNone(
             rtos.find_reusable_owner_approval_in_receipts(
@@ -377,6 +409,7 @@ class PreflightReceiptReuseE2ETest(unittest.TestCase):
                 owner_prompt_matcher=rte._owner_prompt_matches,
                 base_sha=self.base_sha,
                 domain_scope_fingerprint=fp_c_cross,
+                repo="oahcom/AiMemoryBrainArchitecture",
             )
         )
 
@@ -665,6 +698,479 @@ class PreflightReceiptReuseE2ETest(unittest.TestCase):
         self.assertTrue(data2["dispatch_results"]["owner_C"]["receipt_persisted"])
         self.assertEqual(data2["dispatch_results"]["owner_C"]["verified_conversation_id"], sid)
         self.assertEqual(len(self._receipt_rows()), 1)
+
+    def test_p1_1_cross_repo_receipt_reuse_rejected_fail_closed(self) -> None:
+        pr_sha = self._commit_files(
+            {"crates/mod_c/lib.rs": "pub fn c() -> u32 { 11 }\n"},
+            "feat(mod_c): shared git object across repos",
+        )
+        repo_a = "oahcom/repo-alpha"
+        repo_b = "oahcom/repo-beta"
+        plan_a = preflight.build_preflight_plan(
+            repo=repo_a,
+            repo_root=self.repo,
+            pr_number=501,
+            base_sha=self.base_sha,
+            head_sha=pr_sha,
+            changed_files=["crates/mod_c/lib.rs"],
+            layer="2",
+            config=self.owners_cfg,
+        )
+        plan_b = preflight.build_preflight_plan(
+            repo=repo_b,
+            repo_root=self.repo,
+            pr_number=501,
+            base_sha=self.base_sha,
+            head_sha=pr_sha,
+            changed_files=["crates/mod_c/lib.rs"],
+            layer="2",
+            config=self.owners_cfg,
+        )
+        fp_a = plan_a["prompts"]["owner_C"]["domain_scope_fingerprint"]
+        fp_b = plan_b["prompts"]["owner_C"]["domain_scope_fingerprint"]
+        self.assertIsNotNone(fp_a)
+        self.assertIsNotNone(fp_b)
+        self.assertNotEqual(fp_a, fp_b)
+
+        sid = "88888888-9999-4aaa-8bbb-cccccccccccc"
+        eval_cmd = _write_fake_eval_script(
+            self.root,
+            name="eval_repo_a",
+            replies_by_owner={
+                "C": (
+                    _make_11q_reply("C", pr_sha, verdict="APPROVE", session_id=sid),
+                    f"verified_conversation_id={sid}\n",
+                    0,
+                )
+            },
+        )
+        out = preflight.dispatch_preflight_prompts(
+            plan_a, eval_cmd=eval_cmd, session_db=self.session_db, persist_receipts=True
+        )["owner_C"]
+        self.assertTrue(out["receipt_persisted"])
+
+        # Same repo HIT (case-insensitive normalization)
+        hit_same = rtos.find_reusable_owner_approval_in_receipts(
+            self.session_db,
+            release_sha=pr_sha,
+            expected_owner="C",
+            expected_prompt=plan_a["prompts"]["owner_C"]["prompt"],
+            owner_prompt_matcher=rte._owner_prompt_matches,
+            base_sha=self.base_sha,
+            domain_scope_fingerprint=fp_a,
+            repo="OAHCOM/Repo-Alpha.git",
+        )
+        self.assertIsNotNone(hit_same)
+
+        # Different repo sharing identical git commits & diff -> MUST MISS (Fail-Closed)
+        batch_sha = self._commit_files(
+            {"crates/mod_b/lib.rs": "pub fn b() -> u32 { 11 }\n"},
+            "feat(mod_b): unrelated change",
+        )
+        fp_b_batch = rtdg.compute_owner_domain_scope_fingerprint(
+            self.repo, "C", self.owners_cfg, base_sha=self.base_sha, release_sha=batch_sha, repo=repo_b
+        )
+        prompt_b_batch = ra.build_owner_review_prompt(
+            self.repo,
+            "C",
+            self.owners_cfg,
+            release_branch="release-staging/split-2026-12-12-aaaaaaaa",
+            release_sha=batch_sha,
+            pr_numbers=(501, 502),
+            changed_files=["crates/mod_b/lib.rs", "crates/mod_c/lib.rs"],
+            diff_summary="",
+            trusted_ref=self.base_sha,
+            domain_scoped=True,
+            base_sha=self.base_sha,
+            slim_prompt=True,
+            domain_scope_fingerprint=fp_b_batch,
+            repo=repo_b,
+        )
+        self.assertIsNone(
+            rtos.find_reusable_owner_approval_in_receipts(
+                self.session_db,
+                release_sha=batch_sha,
+                expected_owner="C",
+                expected_prompt=prompt_b_batch,
+                owner_prompt_matcher=rte._owner_prompt_matches,
+                base_sha=self.base_sha,
+                domain_scope_fingerprint=fp_b_batch,
+                repo=repo_b,
+            )
+        )
+        # Even exact-SHA lookup with mismatched repo parameter MUST fail closed
+        self.assertIsNone(
+            rtos.find_reusable_owner_approval_in_receipts(
+                self.session_db,
+                release_sha=pr_sha,
+                expected_owner="C",
+                expected_prompt=plan_a["prompts"]["owner_C"]["prompt"],
+                owner_prompt_matcher=rte._owner_prompt_matches,
+                base_sha=self.base_sha,
+                domain_scope_fingerprint=fp_a,
+                repo=repo_b,
+            )
+        )
+        # Invalid repo identifiers fail closed everywhere
+        self.assertIsNone(
+            rtdg.compute_owner_domain_scope_fingerprint(
+                self.repo, "C", self.owners_cfg, base_sha=self.base_sha, release_sha=pr_sha, repo="../evil"
+            )
+        )
+        with self.assertRaises(ValueError):
+            preflight.persist_preflight_owner_receipt(
+                session_db=self.session_db,
+                session_id="99999999-aaaa-4bbb-8ccc-dddddddddddd",
+                prompt=plan_a["prompts"]["owner_C"]["prompt"],
+                reply=_make_11q_reply("C", pr_sha, verdict="APPROVE", session_id=sid),
+                repo=repo_b,
+            )
+
+    def test_p1_2_tampered_prompt_text_or_prompt_sha256_mismatch_rejected_fail_closed(self) -> None:
+        pr_sha = self._commit_files(
+            {"crates/mod_c/lib.rs": "pub fn c() -> u32 { 12 }\n"},
+            "feat(mod_c): prompt sha256 tamper test",
+        )
+        repo_id = "oahcom/AiMemoryBrainArchitecture"
+        plan = preflight.build_preflight_plan(
+            repo=repo_id,
+            repo_root=self.repo,
+            pr_number=502,
+            base_sha=self.base_sha,
+            head_sha=pr_sha,
+            changed_files=["crates/mod_c/lib.rs"],
+            layer="2",
+            config=self.owners_cfg,
+        )
+        sid = "12121212-3434-4565-8787-909090909090"
+        eval_cmd = _write_fake_eval_script(
+            self.root,
+            name="eval_tamper",
+            replies_by_owner={
+                "C": (
+                    _make_11q_reply("C", pr_sha, verdict="APPROVE", session_id=sid),
+                    f"verified_conversation_id={sid}\n",
+                    0,
+                )
+            },
+        )
+        preflight.dispatch_preflight_prompts(
+            plan, eval_cmd=eval_cmd, session_db=self.session_db, persist_receipts=True
+        )
+        batch_sha = self._commit_files(
+            {"crates/mod_b/lib.rs": "pub fn b() -> u32 { 12 }\n"},
+            "feat(mod_b): unrelated commit for tamper check",
+        )
+        fp = rtdg.compute_owner_domain_scope_fingerprint(
+            self.repo, "C", self.owners_cfg, base_sha=self.base_sha, release_sha=batch_sha, repo=repo_id
+        )
+        train_prompt = ra.build_owner_review_prompt(
+            self.repo,
+            "C",
+            self.owners_cfg,
+            release_branch="release-staging/split-2026-12-12-bbbbbbbb",
+            release_sha=batch_sha,
+            pr_numbers=(502, 503),
+            changed_files=["crates/mod_b/lib.rs", "crates/mod_c/lib.rs"],
+            diff_summary="",
+            trusted_ref=self.base_sha,
+            domain_scoped=True,
+            base_sha=self.base_sha,
+            slim_prompt=True,
+            domain_scope_fingerprint=fp,
+            repo=repo_id,
+        )
+        # Baseline HIT before tampering
+        self.assertIsNotNone(
+            rtos.find_reusable_owner_approval_in_receipts(
+                self.session_db,
+                release_sha=batch_sha,
+                expected_owner="C",
+                expected_prompt=train_prompt,
+                owner_prompt_matcher=rte._owner_prompt_matches,
+                base_sha=self.base_sha,
+                domain_scope_fingerprint=fp,
+                repo=repo_id,
+            )
+        )
+
+        # Tamper prompt_text inside SQLite while leaving prompt_sha256 unchanged
+        r_db = rtgr.receipts_db_path_for(self.session_db)
+        con = sqlite3.connect(str(r_db))
+        try:
+            con.execute("DROP TRIGGER IF EXISTS trg_gemini_receipts_immutable")
+            con.execute(
+                "UPDATE gemini_owner_receipts SET prompt_text = prompt_text || '\n<!-- tampered -->' "
+                "WHERE session_id = ?",
+                (sid,),
+            )
+            con.commit()
+        finally:
+            con.close()
+
+        # Both domain-scope reuse AND exact-SHA lookup MUST fail closed
+        self.assertIsNone(
+            rtos.find_reusable_owner_approval_in_receipts(
+                self.session_db,
+                release_sha=batch_sha,
+                expected_owner="C",
+                expected_prompt=train_prompt,
+                owner_prompt_matcher=rte._owner_prompt_matches,
+                base_sha=self.base_sha,
+                domain_scope_fingerprint=fp,
+                repo=repo_id,
+            )
+        )
+        self.assertIsNone(
+            rtos.find_reusable_owner_approval_in_receipts(
+                self.session_db,
+                release_sha=pr_sha,
+                expected_owner="C",
+                expected_prompt=plan["prompts"]["owner_C"]["prompt"],
+                owner_prompt_matcher=rte._owner_prompt_matches,
+                base_sha=self.base_sha,
+                domain_scope_fingerprint=fp,
+                repo=repo_id,
+            )
+        )
+
+    def test_p1_01_allow_orphan_paths_requires_chief_owner_a_full_scope_non_reusable(self) -> None:
+        orphan_sha = self._commit_files(
+            {"unmapped-dir/mystery.txt": "orphan content\n"},
+            "chore: add unmapped orphan path",
+        )
+        cfg_file = self.repo / "scripts/ci/config/release-owners.json"
+
+        # 1) Without --allow-orphan-paths -> strict Fail-Closed exit 1
+        buf_strict = io.StringIO()
+        with contextlib.redirect_stdout(buf_strict):
+            rc_strict = preflight.main(
+                [
+                    "--repo-root",
+                    str(self.repo),
+                    "--pr",
+                    "601",
+                    "--base",
+                    self.base_sha,
+                    "--head",
+                    orphan_sha,
+                    "--layer",
+                    "2",
+                    "--config",
+                    str(cfg_file),
+                ]
+            )
+        self.assertEqual(rc_strict, 1)
+        strict_plan = json.loads(buf_strict.getvalue())
+        self.assertFalse(strict_plan["orphan_check_passed"])
+        self.assertEqual(strict_plan["orphan_paths"], ["unmapped-dir/mystery.txt"])
+        self.assertIsNone(strict_plan["orphan_fallback_owner"])
+
+        # 2) With --allow-orphan-paths -> MUST route to Chief Owner A (domain_scoped=False, no fp)
+        buf_plan = io.StringIO()
+        with contextlib.redirect_stdout(buf_plan):
+            rc_plan = preflight.main(
+                [
+                    "--repo-root",
+                    str(self.repo),
+                    "--pr",
+                    "601",
+                    "--base",
+                    self.base_sha,
+                    "--head",
+                    orphan_sha,
+                    "--layer",
+                    "2",
+                    "--config",
+                    str(cfg_file),
+                    "--allow-orphan-paths",
+                    "--include-prompts",
+                ]
+            )
+        self.assertEqual(rc_plan, 0)
+        orphan_plan = json.loads(buf_plan.getvalue())
+        self.assertTrue(orphan_plan["orphan_check_passed"])
+        self.assertEqual(orphan_plan["orphan_fallback_owner"], "A")
+        self.assertIn("owner_A", orphan_plan["prompts"])
+        entry_a = orphan_plan["prompts"]["owner_A"]
+        self.assertTrue(entry_a["is_chief_owner"])
+        self.assertTrue(entry_a["orphan_fallback"])
+        self.assertFalse(entry_a["domain_scoped"])
+        self.assertIsNone(entry_a["domain_scope_fingerprint"])
+        self.assertIsNone(entry_a["prompt_core_spec_sha256"])
+        self.assertNotIn("Domain Scope Fingerprint", entry_a["prompt"])
+        self.assertIn("unmapped-dir/mystery.txt", entry_a["prompt"])
+
+        # 3) --allow-orphan-paths --dispatch with Chief Owner A REJECT -> MUST exit 1
+        sid_rej = "abababab-cdcd-4efe-8123-456789abcdef"
+        eval_rej = _write_fake_eval_script(
+            self.root,
+            name="eval_orphan_rej",
+            replies_by_owner={
+                "A": (
+                    _make_11q_reply(
+                        "A",
+                        orphan_sha,
+                        verdict="REJECT",
+                        session_id=sid_rej,
+                        rejected_prs="601",
+                        summary="Unmapped orphan file introduces unreviewed risk.",
+                    ),
+                    f"verified_conversation_id={sid_rej}\n",
+                    0,
+                )
+            },
+        )
+        buf_rej = io.StringIO()
+        with contextlib.redirect_stdout(buf_rej):
+            rc_rej = preflight.main(
+                [
+                    "--repo-root",
+                    str(self.repo),
+                    "--pr",
+                    "601",
+                    "--base",
+                    self.base_sha,
+                    "--head",
+                    orphan_sha,
+                    "--layer",
+                    "2",
+                    "--config",
+                    str(cfg_file),
+                    "--allow-orphan-paths",
+                    "--dispatch",
+                    "--eval-cmd",
+                    eval_rej,
+                    "--session-db",
+                    str(self.session_db),
+                ]
+            )
+        self.assertEqual(rc_rej, 1)
+        self.assertEqual(self._receipt_rows(), [])
+
+        # 4) --allow-orphan-paths --dispatch with Chief Owner A APPROVE -> exit 0, NEVER persisted
+        sid_ok = "cdcdcdcd-efef-4123-8456-789abcdef012"
+        eval_ok = _write_fake_eval_script(
+            self.root,
+            name="eval_orphan_ok",
+            replies_by_owner={
+                "A": (
+                    _make_11q_reply("A", orphan_sha, verdict="APPROVE", session_id=sid_ok),
+                    f"verified_conversation_id={sid_ok}\n",
+                    0,
+                )
+            },
+        )
+        buf_ok = io.StringIO()
+        with contextlib.redirect_stdout(buf_ok):
+            rc_ok = preflight.main(
+                [
+                    "--repo-root",
+                    str(self.repo),
+                    "--pr",
+                    "601",
+                    "--base",
+                    self.base_sha,
+                    "--head",
+                    orphan_sha,
+                    "--layer",
+                    "2",
+                    "--config",
+                    str(cfg_file),
+                    "--allow-orphan-paths",
+                    "--dispatch",
+                    "--eval-cmd",
+                    eval_ok,
+                    "--session-db",
+                    str(self.session_db),
+                ]
+            )
+        self.assertEqual(rc_ok, 0)
+        data_ok = json.loads(buf_ok.getvalue())
+        res_a = data_ok["dispatch_results"]["owner_A"]
+        self.assertTrue(res_a["validation_ok"])
+        self.assertEqual(res_a["verdict"], "APPROVE")
+        self.assertFalse(res_a["receipt_persisted"])
+        self.assertEqual(res_a["receipt_status"], "skipped_chief_owner")
+        self.assertEqual(self._receipt_rows(), [])
+
+    def test_p2_1_malformed_sqlite_corrupted_archive_and_missing_fields_fail_closed(self) -> None:
+        pr_sha = self._commit_files(
+            {"crates/mod_c/lib.rs": "pub fn c() -> u32 { 13 }\n"},
+            "feat(mod_c): corrupted storage fail-closed test",
+        )
+        repo_id = "oahcom/AiMemoryBrainArchitecture"
+        plan = preflight.build_preflight_plan(
+            repo=repo_id,
+            repo_root=self.repo,
+            pr_number=701,
+            base_sha=self.base_sha,
+            head_sha=pr_sha,
+            changed_files=["crates/mod_c/lib.rs"],
+            layer="2",
+            config=self.owners_cfg,
+        )
+        fp = plan["prompts"]["owner_C"]["domain_scope_fingerprint"]
+        prompt_c = plan["prompts"]["owner_C"]["prompt"]
+        sid = "efefefef-1212-4343-8565-787878787878"
+        eval_cmd = _write_fake_eval_script(
+            self.root,
+            name="eval_corrupt",
+            replies_by_owner={
+                "C": (
+                    _make_11q_reply("C", pr_sha, verdict="APPROVE", session_id=sid),
+                    f"verified_conversation_id={sid}\n",
+                    0,
+                )
+            },
+        )
+        out = preflight.dispatch_preflight_prompts(
+            plan, eval_cmd=eval_cmd, session_db=self.session_db, persist_receipts=True
+        )["owner_C"]
+        self.assertTrue(out["receipt_persisted"])
+        archive_file = Path(out["archive_path"])
+        r_db = rtgr.receipts_db_path_for(self.session_db)
+
+        def _lookup() -> object:
+            return rtos.find_reusable_owner_approval_in_receipts(
+                self.session_db,
+                release_sha=pr_sha,
+                expected_owner="C",
+                expected_prompt=prompt_c,
+                owner_prompt_matcher=rte._owner_prompt_matches,
+                base_sha=self.base_sha,
+                domain_scope_fingerprint=fp,
+                repo=repo_id,
+            )
+
+        self.assertIsNotNone(_lookup())
+
+        # 1) Corrupted archive bytes (archive_sha256 mismatch) -> Fail-Closed
+        orig_bytes = archive_file.read_bytes()
+        os.chmod(archive_file, 0o600)
+        archive_file.write_bytes(orig_bytes + b"X")
+        self.assertIsNone(_lookup())
+
+        # 2) Missing archive file -> Fail-Closed
+        archive_file.unlink()
+        self.assertIsNone(_lookup())
+        archive_file.write_bytes(orig_bytes)
+        os.chmod(archive_file, 0o400)
+        self.assertIsNotNone(_lookup())
+
+        # 3) Missing required fields in SQLite row (empty prompt_sha256 / reply_sha256) -> Fail-Closed
+        con = sqlite3.connect(str(r_db))
+        try:
+            con.execute("DROP TRIGGER IF EXISTS trg_gemini_receipts_immutable")
+            con.execute("UPDATE gemini_owner_receipts SET prompt_sha256 = '' WHERE session_id = ?", (sid,))
+            con.commit()
+        finally:
+            con.close()
+        self.assertIsNone(_lookup())
+
+        # 4) Malformed / non-SQLite receipts DB file -> Fail-Closed
+        r_db.write_bytes(b"THIS IS NOT A VALID SQLITE DATABASE FILE")
+        self.assertIsNone(_lookup())
 
 
 if __name__ == "__main__":
