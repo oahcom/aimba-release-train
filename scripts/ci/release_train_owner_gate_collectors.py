@@ -48,6 +48,7 @@ def build_round_owner_prompt(
     kwargs: Dict[str, Any] = {
         "release_branch": ctx.staging_branch,
         "release_sha": ctx.last_good_sha,
+        "base_sha": ctx.main_sha,
         "pr_numbers": ctx.accepted,
         "changed_files": ctx.changed_files,
         "diff_summary": ctx.diff_summary,
@@ -57,6 +58,7 @@ def build_round_owner_prompt(
         "source_release_branch": ctx.source_release_branch,
         "integrated_pr_numbers": ctx.integrated_pr_nums,
         "domain_scoped": True,
+        "slim_prompt": True,
     }
     if prior_module_approvals is not None:
         kwargs["prior_module_approvals"] = prior_module_approvals

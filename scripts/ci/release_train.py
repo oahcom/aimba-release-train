@@ -370,11 +370,25 @@ def run_release_train(
             promoted=promoted, main_sha=main_sha, last_good_sha=last_good_sha,
             approval_decision=approval_decision, ejected=ejected,
         )
+        from scripts.ci.release_train_turbo import classify_retry_outcome
+        retry_class, retry_after_seconds, blocker_kind = classify_retry_outcome(
+            status=run_state,
+            promoted=promoted,
+            main_before=main_sha,
+            main_after=last_good_sha if promoted else main_sha,
+            partial_batch=partial_batch,
+            ejected=ejected,
+            blocking_reason=blocking_reason,
+            has_tx_checkpoint=rts.tx_checkpoint_path_for_lock(lock_file).exists() if lock_file else False,
+        )
         result = {
             "mode": "execute",
             "status": run_state,
             "blocked": is_blocked,
             "blocking_reason": blocking_reason,
+            "retry_class": retry_class,
+            "retry_after_seconds": retry_after_seconds,
+            "blocker_kind": blocker_kind,
             "repo": repo,
             "today_branch": today_branch,
             "next_branch": next_branch,
@@ -513,12 +527,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             release_date=args.release_date, max_commits=resolve_max_commits(args.max_commits),
         )
     except IntegrationAuditBlockedError as exc:
+        from scripts.ci.release_train_turbo import classify_retry_outcome
+        retry_class, retry_after_seconds, blocker_kind = classify_retry_outcome(
+            status="blocked", promoted=False, error_type="IntegrationAuditBlockedError", blocking_reason=str(exc),
+        )
         print(json.dumps({
             "mode": "execute", "repo": args.repo, "status": "blocked", "blocked": True,
             "promoted": False, "blocking_reason": str(exc), "unverified_commits": exc.unverified_commits,
+            "retry_class": retry_class, "retry_after_seconds": retry_after_seconds, "blocker_kind": blocker_kind,
         }, ensure_ascii=False, indent=2))
         return BLOCKED_EXIT_CODE
     except CIQueueTimeoutError as exc:
+        from scripts.ci.release_train_turbo import classify_retry_outcome
+        retry_class, retry_after_seconds, blocker_kind = classify_retry_outcome(
+            status="blocked", promoted=False, error_type="CIQueueTimeoutError", blocking_reason=str(exc),
+        )
         print(json.dumps({
             "mode": "dry_run" if args.dry_run else "execute",
             "repo": args.repo,
@@ -527,9 +550,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "promoted": False,
             "error_type": "CIQueueTimeoutError",
             "blocking_reason": str(exc),
+            "retry_class": retry_class,
+            "retry_after_seconds": retry_after_seconds,
+            "blocker_kind": blocker_kind,
         }, ensure_ascii=False, indent=2))
         return BLOCKED_EXIT_CODE
     except RateLimitExceededError as exc:
+        from scripts.ci.release_train_turbo import classify_retry_outcome
+        retry_class, retry_after_seconds, blocker_kind = classify_retry_outcome(
+            status="blocked", promoted=False, error_type="RateLimitExceededError",
+            blocking_reason=str(exc), wait_seconds=exc.wait_seconds,
+        )
         print(json.dumps({
             "mode": "dry_run" if args.dry_run else "execute",
             "repo": args.repo,
@@ -544,6 +575,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "wait_seconds": exc.wait_seconds,
             "max_wait_seconds": exc.max_wait_seconds,
             "is_secondary": exc.is_secondary,
+            "retry_class": retry_class,
+            "retry_after_seconds": retry_after_seconds,
+            "blocker_kind": blocker_kind,
         }, ensure_ascii=False, indent=2))
         return BLOCKED_EXIT_CODE
     print(json.dumps(summary, ensure_ascii=False, indent=2))
