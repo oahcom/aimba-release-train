@@ -7,7 +7,7 @@ import re
 import sys
 import urllib.parse
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 _CI_DIR = str(Path(__file__).resolve().parent)
 if _CI_DIR not in sys.path:
@@ -16,7 +16,237 @@ if _CI_DIR not in sys.path:
 sys.modules.setdefault("release_train_issue_close", sys.modules[__name__])
 sys.modules.setdefault("scripts.ci.release_train_issue_close", sys.modules[__name__])
 
-from gh_transient_retry import is_not_found_error
+from gh_transient_retry import is_not_found_error, is_rate_limit_error, is_transient_error
+
+_ISSUE_URL_RE = re.compile(
+    r"https?://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/issues/(\d+)\b",
+    re.IGNORECASE,
+)
+_ISSUE_KEYWORD_CLAUSE_RE = re.compile(
+    r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|refs?|references|part\s+of|issues?|tracks?|tracking|relat(?:es?|ed)\s+to)\b"
+    r"(?:\s*[:=]\s*|\s+)"
+    r"((?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#\d+(?:\s*(?:,|&|\band\b)\s*(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#\d+)*)",
+    re.IGNORECASE,
+)
+_ISSUE_TOKEN_RE = re.compile(r"(?:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+))?#(\d+)\b")
+_HTML_COMMENT_RE = re.compile(r"<!--[\s\S]*?-->")
+_HTML_COMMENT_UNCLOSED_RE = re.compile(r"<!--[\s\S]*\Z")
+_FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+_INLINE_CODE_RE = re.compile(r"(`+)[\s\S]*?\1")
+_HTTP_404_RE = re.compile(
+    r"\(\s*HTTP\s+404\s*\)|(?:^|[\r\n])\s*HTTP(?:/\d(?:\.\d)?)?\s+404(?:\s+Not\s+Found\b|\s*:|\s*$)",
+    re.IGNORECASE,
+)
+_HTTP_410_RE = re.compile(
+    r"\(\s*HTTP\s+410\s*\)|(?:^|[\r\n])\s*HTTP(?:/\d(?:\.\d)?)?\s+410(?:\s+Gone\b|\s*:|\s*$)",
+    re.IGNORECASE,
+)
+_NON_404_410_HTTP_STATUS_RE = re.compile(
+    r"\bhttp(?:/\d(?:\.\d)?)?\s*(?!404\b|410\b)[45]\d{2}\b"
+    r"|\b(?:500\s+internal\s+server\s+error|401\s+unauthorized|403\s+forbidden|422\s+unprocessable)\b",
+    re.IGNORECASE,
+)
+_PERMANENT_NEGATIVE_ISSUE_REASONS = frozenset({"not_found", "is_pull_request", "number_mismatch"})
+
+
+def _is_permanent_missing_issue_error(message: str) -> bool:
+    """Return True only for explicit HTTP 404/410 responses without transient/5xx/other-4xx errors."""
+    text = (message or "").strip()
+    if not text:
+        return False
+    err = RuntimeError(text)
+    if _NON_404_410_HTTP_STATUS_RE.search(text) or is_transient_error(err) or is_rate_limit_error(err):
+        return False
+    return bool(_HTTP_404_RE.search(text) or _HTTP_410_RE.search(text))
+
+
+def _strip_markdown_non_prose(text: str) -> str:
+    """Strip HTML comments, fenced/indented code blocks, and inline code (Fail-Closed on unclosed blocks)."""
+    cleaned = _HTML_COMMENT_RE.sub(" ", text)
+    kept_lines: List[str] = []
+    fence_char: Optional[str] = None
+    fence_len = 0
+    for line in cleaned.splitlines():
+        if fence_char is not None:
+            close_re = rf"^ {{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$"
+            if re.match(close_re, line):
+                fence_char = None
+                fence_len = 0
+            continue
+        fence_match = _FENCE_OPEN_RE.match(line)
+        if fence_match:
+            fence_char = fence_match.group(1)[0]
+            fence_len = len(fence_match.group(1))
+            continue
+        if line.startswith("    ") or line.startswith("\t"):
+            continue
+        kept_lines.append(line)
+    cleaned = "\n".join(kept_lines)
+    cleaned = _HTML_COMMENT_UNCLOSED_RE.sub(" ", cleaned)
+    cleaned = _INLINE_CODE_RE.sub(" ", cleaned)
+    return cleaned
+
+
+def _parse_text_issue_refs(text: str, target_repo: str) -> List[int]:
+    """Extract same-repo issue numbers from explicit keyword refs and full GitHub issue URLs."""
+    found: List[int] = []
+    if not text:
+        return found
+    cleaned = _strip_markdown_non_prose(text)
+    norm_target = str(target_repo or "").strip().lower()
+    for url_match in _ISSUE_URL_RE.finditer(cleaned):
+        if not norm_target or not _url_matches_target_repo(url_match.group(0), norm_target):
+            continue
+        num = int(url_match.group(2))
+        if num > 0 and num not in found:
+            found.append(num)
+    for clause_match in _ISSUE_KEYWORD_CLAUSE_RE.finditer(cleaned):
+        for ref_repo, raw_num in _ISSUE_TOKEN_RE.findall(clause_match.group(1)):
+            if ref_repo and (not norm_target or ref_repo.strip().lower() != norm_target):
+                continue
+            num = int(raw_num)
+            if num > 0 and num not in found:
+                found.append(num)
+    return found
+
+
+def extract_linked_issue_numbers(
+    title: str = "",
+    body: str = "",
+    *,
+    repo_name: str = "",
+    closing_issue_refs: Any = None,
+    pr_number: Optional[int] = None,
+) -> List[int]:
+    """Extract deduplicated same-repo issue numbers from GraphQL refs and PR title/body."""
+    target_repo = str(repo_name or "").strip().lower()
+    excluded = pr_number if isinstance(pr_number, int) and not isinstance(pr_number, bool) and pr_number > 0 else None
+    ordered: List[int] = []
+    for num in _parse_closing_issue_refs(closing_issue_refs, target_repo):
+        if num != excluded and num not in ordered:
+            ordered.append(num)
+    for chunk in (title or "", body or ""):
+        for num in _parse_text_issue_refs(chunk, target_repo):
+            if num != excluded and num not in ordered:
+                ordered.append(num)
+    return ordered
+
+
+def _extract_enrichment_issue_fields(details: Dict[str, Any], repo_name: str, pr_number: int) -> Tuple[str, List[int]]:
+    """Validate and extract PR body and same-repo closing issue numbers from enrichment payload."""
+    raw_body = details.get("body")
+    if raw_body is not None and not isinstance(raw_body, str):
+        raise ValueError(f"Malformed body for PR #{pr_number}: expected string or null")
+    return raw_body or "", _parse_closing_issue_refs(details.get("closingIssuesReferences"), repo_name)
+
+
+def make_github_issue_verifier(gh: Any) -> Optional[Callable[[int], Tuple[bool, str]]]:
+    """Build a memoized Fail-Closed GitHub issue verifier (exists and is not a PR)."""
+    custom = getattr(gh, "verify_issue_exists", None)
+    retry_fn = getattr(gh, "_run_with_transient_retry", None)
+    repo_name = str(getattr(gh, "repo", "") or "").strip()
+    if not callable(custom) and not (callable(retry_fn) and repo_name):
+        return None
+    cache: Dict[int, Tuple[bool, str]] = {}
+
+    def _verify(issue_number: int) -> Tuple[bool, str]:
+        if isinstance(issue_number, bool) or not isinstance(issue_number, int) or issue_number <= 0:
+            return False, "invalid_issue_number"
+        if issue_number in cache:
+            return cache[issue_number]
+        if callable(custom):
+            res = custom(issue_number)
+            if isinstance(res, tuple):
+                if len(res) != 2 or not isinstance(res[0], bool):
+                    return False, "invalid_issue_verifier_result"
+                ok_flag, raw_reason = res
+                reason = raw_reason if isinstance(raw_reason, str) else str(raw_reason)
+                result = (ok_flag, reason)
+                if ok_flag is True or (
+                    isinstance(raw_reason, str) and raw_reason in _PERMANENT_NEGATIVE_ISSUE_REASONS
+                ):
+                    cache[issue_number] = result
+                return result
+            if res is True:
+                cache[issue_number] = (True, "ok")
+                return cache[issue_number]
+            if res is False:
+                return False, "issue_verification_failed"
+            return False, "invalid_issue_verifier_result"
+        try:
+            out = retry_fn(["gh", "api", f"repos/{repo_name}/issues/{issue_number}"])
+        except RuntimeError as exc:
+            msg = str(exc)
+            if _is_permanent_missing_issue_error(msg):
+                cache[issue_number] = (False, "not_found")
+                return cache[issue_number]
+            return False, f"api_error:{type(exc).__name__}"
+        except Exception as exc:
+            return False, f"api_error:{type(exc).__name__}"
+        try:
+            payload = json.loads(out)
+        except (TypeError, ValueError):
+            return False, "malformed_api_response"
+        if not isinstance(payload, dict):
+            return False, "malformed_api_response"
+        if "pull_request" in payload:
+            cache[issue_number] = (False, "is_pull_request")
+            return cache[issue_number]
+        if payload.get("number") != issue_number:
+            cache[issue_number] = (False, "number_mismatch")
+            return cache[issue_number]
+        cache[issue_number] = (True, "ok")
+        return cache[issue_number]
+
+    return _verify
+
+
+def verify_pr_issue_binding(
+    *,
+    pr_number: int,
+    title: str = "",
+    body: str = "",
+    closing_issues: Optional[Sequence[int]] = (),
+    closing_issue_refs: Any = None,
+    repo_name: str = "",
+    issue_verifier: Optional[Callable[[int], Tuple[bool, str]]] = None,
+) -> Tuple[bool, str]:
+    """Fail-Closed hard gate: every PR must link >=1 valid same-repo Issue (1 Issue -> N PRs allowed)."""
+    target_repo = str(repo_name or "").strip().lower()
+    excluded = pr_number if isinstance(pr_number, int) and not isinstance(pr_number, bool) and pr_number > 0 else None
+    raw_closing: List[Any] = []
+    if closing_issues is not None:
+        if isinstance(closing_issues, (list, tuple, set, frozenset)) or (
+            isinstance(closing_issues, Sequence) and not isinstance(closing_issues, (str, bytes, bytearray))
+        ):
+            raw_closing = list(closing_issues)
+    candidates: List[int] = []
+    closing_self_ref = False
+    for num in raw_closing + _parse_closing_issue_refs(closing_issue_refs, target_repo):
+        if isinstance(num, int) and not isinstance(num, bool) and num > 0:
+            if num == excluded:
+                closing_self_ref = True
+                continue
+            if num not in candidates:
+                candidates.append(num)
+    for num in extract_linked_issue_numbers(title, body, repo_name=target_repo, pr_number=pr_number):
+        if num not in candidates:
+            candidates.append(num)
+    if not candidates:
+        if excluded is not None and (
+            closing_self_ref or excluded in extract_linked_issue_numbers(title, body, repo_name=target_repo)
+        ):
+            return False, f"missing_linked_issue: PR #{excluded} cannot reference itself as an issue"
+        return False, "missing_linked_issue: PR title/body must reference at least one same-repo issue"
+    if issue_verifier is None:
+        return False, "linked_issue_verifier_unavailable: cannot verify issue existence without GitHub API verifier"
+    failures: List[str] = []
+    for num in candidates:
+        ok, detail = issue_verifier(num)
+        if ok:
+            return True, f"linked_issue:#{num}"
+        failures.append(f"#{num}({detail})")
+    return False, "linked_issue_not_found_or_is_pr: " + ", ".join(failures)
 
 
 def _extract_repo_full_name(repo_info: Any) -> str:
@@ -38,40 +268,46 @@ def _extract_repo_full_name(repo_info: Any) -> str:
 
 
 def _url_matches_target_repo(raw_url: Any, target_repo: str) -> bool:
-    """Return True iff ``raw_url`` is an http(s) URL whose ``/owner/repo/...`` prefix matches ``target_repo``."""
-    if not isinstance(raw_url, str) or not raw_url.strip():
+    """Return True iff ``raw_url`` is an http(s) github.com URL whose ``/owner/repo/...`` prefix matches ``target_repo``."""
+    norm_target = str(target_repo or "").strip().lower()
+    if not norm_target or not isinstance(raw_url, str) or not raw_url.strip():
         return False
     parsed = urllib.parse.urlparse(raw_url.strip())
-    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+    if parsed.scheme.lower() not in ("http", "https"):
+        return False
+    if (parsed.hostname or "").lower() != "github.com" or parsed.username is not None or parsed.password is not None:
         return False
     parts = [p for p in parsed.path.split("/") if p]
-    return len(parts) >= 2 and f"{parts[0]}/{parts[1]}".lower() == target_repo
+    return len(parts) >= 2 and f"{parts[0]}/{parts[1]}".lower() == norm_target
 
 
 def _parse_closing_issue_refs(refs: Any, repo_name: str) -> List[int]:
     """Parse same-repo closing issue numbers from GraphQL ``closingIssuesReferences`` (Fail-Closed).
 
-    When ``ref`` includes ``repository``, it must resolve to a complete ``owner/name``
-    (via ``nameWithOwner`` or ``owner.login`` + ``name``) matching ``repo_name``
-    case-insensitively; missing or malformed repository fields are skipped Fail-Closed.
-    When ``ref`` includes ``url``, its ``/{owner}/{repo}/...`` path prefix must also
-    match ``repo_name`` case-insensitively.
+    Requires a non-empty ``repo_name`` and at least one valid repo-identity field
+    (``repository`` or ``url``) per entry matching ``repo_name`` case-insensitively;
+    entries missing both identity fields or with malformed/mismatched fields are skipped Fail-Closed.
     """
     if not isinstance(refs, list):
         return []
     target_repo = str(repo_name or "").strip().lower()
+    if not target_repo:
+        return []
     result: List[int] = []
     for ref in refs:
         if not isinstance(ref, dict):
             continue
-        if target_repo:
-            if "repository" in ref:
-                full_repo = _extract_repo_full_name(ref.get("repository"))
-                if not full_repo or full_repo != target_repo:
-                    continue
-            if "url" in ref:
-                if not _url_matches_target_repo(ref.get("url"), target_repo):
-                    continue
+        has_repo = "repository" in ref
+        has_url = "url" in ref
+        if not (has_repo or has_url):
+            continue
+        if has_repo:
+            full_repo = _extract_repo_full_name(ref.get("repository"))
+            if not full_repo or full_repo != target_repo:
+                continue
+        if has_url:
+            if not _url_matches_target_repo(ref.get("url"), target_repo):
+                continue
         num = ref.get("number")
         if isinstance(num, int) and not isinstance(num, bool) and num > 0 and num not in result:
             result.append(num)
