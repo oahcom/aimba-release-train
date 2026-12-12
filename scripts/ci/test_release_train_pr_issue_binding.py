@@ -258,6 +258,50 @@ class TestPrIssueBindingUnit(unittest.TestCase):
             self.assertEqual(verifier(504), (False, "not_found"))
             self.assertEqual(attempts[504], 1)
 
+    def test_custom_issue_verifier_adapter_caches_only_success_and_permanent_failures(self) -> None:
+        attempts: Dict[int, int] = {601: 0, 602: 0, 603: 0, 604: 0}
+
+        class _CustomGH:
+            repo = REPO
+
+            def verify_issue_exists(self, issue_num: int) -> tuple[bool, str]:
+                attempts[issue_num] += 1
+                if issue_num == 601:
+                    if attempts[601] == 1:
+                        return (False, "api_error:RuntimeError")
+                    return (True, "issue")
+                if issue_num == 602:
+                    return (False, "not_found")
+                if issue_num == 603:
+                    return (False, "is_pull_request")
+                if issue_num == 604:
+                    return (False, "number_mismatch")
+                raise AssertionError(f"Unexpected issue number: {issue_num}")
+
+        verifier = make_github_issue_verifier(_CustomGH())
+        assert verifier is not None
+
+        # Transient custom adapter error must NOT be negative-cached; subsequent success recovers and caches
+        self.assertEqual(verifier(601), (False, "api_error:RuntimeError"))
+        self.assertEqual(attempts[601], 1)
+        self.assertEqual(verifier(601), (True, "issue"))
+        self.assertEqual(attempts[601], 2)
+        self.assertEqual(verifier(601), (True, "issue"))
+        self.assertEqual(attempts[601], 2)
+
+        # Permanent missing/invalid reasons ARE negative-cached without re-invoking custom adapter
+        self.assertEqual(verifier(602), (False, "not_found"))
+        self.assertEqual(verifier(602), (False, "not_found"))
+        self.assertEqual(attempts[602], 1)
+
+        self.assertEqual(verifier(603), (False, "is_pull_request"))
+        self.assertEqual(verifier(603), (False, "is_pull_request"))
+        self.assertEqual(attempts[603], 1)
+
+        self.assertEqual(verifier(604), (False, "number_mismatch"))
+        self.assertEqual(verifier(604), (False, "number_mismatch"))
+        self.assertEqual(attempts[604], 1)
+
     def test_replayed_candidate_prs_filters_cross_repo_and_unattributed_closing_refs(self) -> None:
         replayed = [{
             "replayed_sha": "e" * 40,

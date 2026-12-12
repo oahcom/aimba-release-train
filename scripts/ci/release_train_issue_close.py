@@ -45,6 +45,7 @@ _NON_404_410_HTTP_STATUS_RE = re.compile(
     r"|\b(?:500\s+internal\s+server\s+error|401\s+unauthorized|403\s+forbidden|422\s+unprocessable)\b",
     re.IGNORECASE,
 )
+_PERMANENT_NEGATIVE_ISSUE_REASONS = frozenset({"not_found", "is_pull_request", "number_mismatch"})
 
 
 def _is_permanent_missing_issue_error(message: str) -> bool:
@@ -155,7 +156,8 @@ def make_github_issue_verifier(gh: Any) -> Optional[Callable[[int], Tuple[bool, 
         if callable(custom):
             res = custom(issue_number)
             result = (bool(res[0]), str(res[1])) if isinstance(res, tuple) and len(res) == 2 else (bool(res), "ok" if res else "not_found")
-            cache[issue_number] = result
+            if result[0] or result[1] in _PERMANENT_NEGATIVE_ISSUE_REASONS:
+                cache[issue_number] = result
             return result
         try:
             out = retry_fn(["gh", "api", f"repos/{repo_name}/issues/{issue_number}"])
