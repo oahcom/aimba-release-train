@@ -267,6 +267,66 @@ class TestGeminiReceiptSecurityRegressions(unittest.TestCase):
             self.assertNotIn("reviewer_2_reply_sha256", extracted)
             self.assertEqual(extracted["head_ref_oid"], HEAD_SHA)
 
+    def test_hmac_key_loader_rejects_symlink_and_untrusted_uid_and_allows_root_or_euid(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            secret = b"hmac-secret-key-for-fd-toctou-and-uid-tests"
+            key_600 = root / "key-0600.key"
+            key_600.write_bytes(secret + b"\n")
+            os.chmod(key_600, 0o600)
+
+            key_400 = root / "key-0400.key"
+            key_400.write_bytes(secret)
+            os.chmod(key_400, 0o400)
+
+            symlink_key = root / "symlink.key"
+            symlink_key.symlink_to(key_600)
+
+            # 1. Symlink rejected via O_NOFOLLOW (Fail-Closed)
+            key, reason = gpr.load_gemini_receipt_hmac_key(symlink_key)
+            self.assertIsNone(key)
+            self.assertIn("HMAC key unavailable", reason)
+
+            real_fstat = os.fstat
+
+            def _fstat_with_uid(uid: int):
+                def _wrapped(fd: int) -> os.stat_result:
+                    st = real_fstat(fd)
+                    return os.stat_result(
+                        (
+                            st.st_mode,
+                            st.st_ino,
+                            st.st_dev,
+                            st.st_nlink,
+                            uid,
+                            st.st_gid,
+                            st.st_size,
+                            st.st_atime,
+                            st.st_mtime,
+                            st.st_ctime,
+                        )
+                    )
+                return _wrapped
+
+            # 2. Untrusted owner UID rejected (Fail-Closed)
+            untrusted_uid = os.geteuid() + 12345
+            with mock.patch("release_train_gemini_pr_receipts.os.fstat", side_effect=_fstat_with_uid(untrusted_uid)):
+                key_bad, reason_bad = gpr.load_gemini_receipt_hmac_key(key_600)
+            self.assertIsNone(key_bad)
+            self.assertIn("untrusted", reason_bad)
+
+            # 3. root (uid 0) and current euid with 0400/0600 both succeed
+            for key_path in (key_400, key_600):
+                for trusted_uid in (0, os.geteuid()):
+                    with self.subTest(path=key_path.name, uid=trusted_uid):
+                        with mock.patch(
+                            "release_train_gemini_pr_receipts.os.fstat",
+                            side_effect=_fstat_with_uid(trusted_uid),
+                        ):
+                            loaded, status = gpr.load_gemini_receipt_hmac_key(key_path)
+                        self.assertEqual(loaded, secret)
+                        self.assertEqual(status, "ok")
+
 
 if __name__ == "__main__":
     unittest.main()

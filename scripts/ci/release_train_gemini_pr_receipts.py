@@ -32,6 +32,7 @@ HMAC_KEY_FILE_ENV = "AIMBA_GEMINI_RECEIPT_HMAC_KEY_FILE"
 DEFAULT_HMAC_KEY_FILE = "/etc/aimba/gemini-receipt-hmac.key"
 _ALLOWED_KEY_MODES = frozenset({0o400, 0o600})
 _MIN_HMAC_KEY_BYTES = 16
+_MAX_HMAC_KEY_FILE_BYTES = 4096
 _RECEIPT_HMAC_DOMAIN = "aimba-gemini-pr-review-receipt-v1"
 
 
@@ -39,19 +40,37 @@ def load_gemini_receipt_hmac_key(hmac_key_file: Optional[Path] = None) -> Tuple[
     """Fail-Closed loader for the external Gemini PR receipt HMAC-SHA256 key (0400/0600 regular file)."""
     raw_path = str(hmac_key_file) if hmac_key_file is not None else os.environ.get(HMAC_KEY_FILE_ENV, "").strip()
     key_path = Path(raw_path or DEFAULT_HMAC_KEY_FILE)
+    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
-        st = os.lstat(key_path)
+        fd = os.open(str(key_path), open_flags)
     except OSError as exc:
         return None, f"gemini receipt HMAC key unavailable at {key_path}: {exc}"
-    if not stat.S_ISREG(st.st_mode):
-        return None, f"gemini receipt HMAC key path must be a regular file: {key_path}"
-    mode = stat.S_IMODE(st.st_mode)
-    if mode not in _ALLOWED_KEY_MODES:
-        return None, f"gemini receipt HMAC key file {key_path} permissions must be 0400 or 0600 (got {oct(mode)})"
     try:
-        key_bytes = key_path.read_bytes().strip()
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None, f"gemini receipt HMAC key path must be a regular file: {key_path}"
+        mode = stat.S_IMODE(st.st_mode)
+        if mode not in _ALLOWED_KEY_MODES:
+            return None, f"gemini receipt HMAC key file {key_path} permissions must be 0400 or 0600 (got {oct(mode)})"
+        euid = os.geteuid()
+        if st.st_uid not in (0, euid):
+            return (
+                None,
+                f"gemini receipt HMAC key file {key_path} owner uid {st.st_uid} untrusted (expected 0 or {euid})",
+            )
+        chunks = []
+        remaining = _MAX_HMAC_KEY_FILE_BYTES
+        while remaining > 0:
+            chunk = os.read(fd, remaining)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
     except OSError as exc:
         return None, f"gemini receipt HMAC key read error at {key_path}: {exc}"
+    finally:
+        os.close(fd)
+    key_bytes = b"".join(chunks).strip()
     if len(key_bytes) < _MIN_HMAC_KEY_BYTES:
         return None, f"gemini receipt HMAC key too short (minimum {_MIN_HMAC_KEY_BYTES} bytes required)"
     return key_bytes, "ok"
