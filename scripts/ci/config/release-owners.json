@@ -1,11 +1,12 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "source_baseline": [
     "14-ai-development/prompts/owners/README.md",
     "01-system-architecture/governance/MODULE_DOC_MAP.md",
     "01-system-architecture/responsibility-matrix.md"
   ],
   "global_contract_path": "14-ai-development/prompts/global/chatgpt-session-contract-v2.zh-CN.md",
+  "cross_repo_domain_responsibility": true,
   "chief_owner": "A",
   "owners": {
     "A": {
@@ -14,13 +15,30 @@
       "is_chief_owner": true,
       "path_prefixes": [
         "01-system-architecture/",
+        "docs/en/01-system-architecture/",
+        "docs/zh-CN/01-system-architecture/",
         "13-engineering-decisions/",
+        "docs/en/13-engineering-decisions/",
+        "docs/zh-CN/13-engineering-decisions/",
         "14-ai-development/",
+        "docs/en/14-ai-development/",
+        "docs/zh-CN/14-ai-development/",
         "crates/brain-cli/",
-        "docs/zh-CN/12-testing-and-acceptance/",
-        "docs/en/12-testing-and-acceptance/",
-        "scripts/",
-        ".github/"
+        "docs/en/README.md",
+        "docs/zh-CN/README.md",
+        "docs/README.md"
+      ],
+      "root_files": [
+        "AGENTS.md",
+        "CLAUDE.md",
+        "Cargo.lock",
+        "Cargo.toml",
+        "LICENSE",
+        "README.md",
+        "rust-toolchain.toml",
+        ".gitignore",
+        ".editorconfig",
+        ".markdownlint.json"
       ]
     },
     "B": {
@@ -114,6 +132,8 @@
       "is_chief_owner": false,
       "path_prefixes": [
         "crates/memory-authorization/",
+        ".governance/",
+        "docs/governance/",
         "00-governance/",
         "09-security-governance/",
         "docs/en/00-governance/",
@@ -128,6 +148,39 @@
         "security",
         "retention",
         "legal_hold"
+      ]
+    },
+    "J": {
+      "role": "CI, Testing & Release Quality Architect",
+      "prompt_path": "14-ai-development/prompts/owners/J/owner-session-v1.md",
+      "is_chief_owner": false,
+      "path_prefixes": [
+        ".github/",
+        "scripts/",
+        "tests/",
+        "12-testing-and-acceptance/",
+        "docs/en/12-testing-and-acceptance/",
+        "docs/zh-CN/12-testing-and-acceptance/"
+      ]
+    },
+    "K": {
+      "role": "Anti-Over-Engineering & Simplicity Architect",
+      "prompt_path": "14-ai-development/prompts/owners/K/owner-session-v1.md",
+      "is_chief_owner": false,
+      "cross_cutting": true,
+      "blocks_on_style_nits": false,
+      "path_prefixes": [],
+      "trigger_extensions": [
+        ".rs",
+        ".py",
+        ".sh",
+        ".yml",
+        ".yaml",
+        ".toml",
+        ".json",
+        ".ts",
+        ".js",
+        ".go"
       ]
     }
   }
