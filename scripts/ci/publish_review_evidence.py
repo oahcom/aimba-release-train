@@ -96,9 +96,7 @@ def render_evidence_comment(
         f"- Reviewer 1: {payload['reviewer_1']}",
         f"- Reviewer 2: {payload['reviewer_2']}",
         f"- Reviewer 1 prompt SHA256: {payload['reviewer_1_prompt_sha256']}",
-        f"- Reviewer 1 reply SHA256: {payload['reviewer_1_reply_sha256']}",
         f"- Reviewer 2 prompt SHA256: {payload['reviewer_2_prompt_sha256']}",
-        f"- Reviewer 2 reply SHA256: {payload['reviewer_2_reply_sha256']}",
     ]
     sup = payload.get("supersedes_commits")
     if isinstance(sup, list) and sup:
@@ -212,8 +210,6 @@ def collect_canonical_review_evidence(
         "verdict": "APPROVE_2X",
         "reviewer_1_prompt_sha256": receipts["reviewer_1"]["prompt_sha256"],
         "reviewer_2_prompt_sha256": receipts["reviewer_2"]["prompt_sha256"],
-        "reviewer_1_reply_sha256": receipts["reviewer_1"]["reply_sha256"],
-        "reviewer_2_reply_sha256": receipts["reviewer_2"]["reply_sha256"],
         "reviewer_1_reply": receipts["reviewer_1"]["reply"],
         "reviewer_2_reply": receipts["reviewer_2"]["reply"],
     }
