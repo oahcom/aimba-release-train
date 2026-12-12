@@ -253,12 +253,13 @@ def isolate_unverified_with_atomic_bundles(
     *,
     get_pr_meta: Callable[[int], Any],
     ejected: List[Dict[str, Any]],
+    allow_empty_verified: bool = False,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Isolate unverified commits while keeping verified commits eligible."""
     del get_pr_meta
     kept_verified = list(verified_integrated)
     isolated = list(unverified_integrated)
-    if kept_verified:
+    if kept_verified or allow_empty_verified:
         for uitem in isolated:
             pr_num = uitem.get("pr_number")
             reason = str(uitem.get("reason") or "evidence verification failed")
