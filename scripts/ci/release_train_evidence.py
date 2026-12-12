@@ -13,22 +13,30 @@ _CI_DIR = str(Path(__file__).resolve().parent)
 if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
-import release_approval as ra
+sys.modules.setdefault("release_train_evidence", sys.modules[__name__])
+sys.modules.setdefault("scripts.ci.release_train_evidence", sys.modules[__name__])
 from release_train_eleven_questions import prompt_requires_eleven_questions
 from release_train_evidence_schema import (
     CANONICAL_EVIDENCE_FIELDS, DEFAULT_SCHEMA_V2_CUTOFF_UTC, EVIDENCE_SCHEMA_V1, EVIDENCE_SCHEMA_V2,
     HEX40_RE, HEX_SHA_RE, LATEST_EVIDENCE_SCHEMA_VERSION, NON_CHATGPT_WORKER_RE, REVIEW_PROMPT_INTENT_RE,
-    SCHEMA_CUTOFF_ENV_VAR, SHA256_HEX_RE, UUID_SESSION_RE, build_session_verifier_evidence,
-    find_sha_bound_send_turn, get_schema_version_cutoffs, render_review_evidence_marker,
-    resolve_required_schema_version, sha256_text, validate_reviewer_prompt_bindings,
-    validate_reviewer_receipt_digests, validate_schema_version_and_v2_fields, validate_session_ids,
+    REVIEW_EVIDENCE_RE, SCHEMA_CUTOFF_ENV_VAR, SHA256_HEX_RE, UUID_SESSION_RE, _ev_str,
+    build_session_verifier_evidence, evidence_sha_matches, find_sha_bound_send_turn,
+    format_review_evidence_marker, get_schema_version_cutoffs, is_valid_evidence_sha,
+    iter_review_evidence_markers, render_review_evidence_marker, resolve_required_schema_version, sha256_text,
+    validate_reviewer_prompt_bindings, validate_reviewer_receipt_digests,
+    validate_schema_version_and_v2_fields, validate_session_ids,
     _GLOBAL_CONFLICT_RE, _HARD_VETO_RE, _NARRATIVE_CONFLICT_RE,
     _crbo, _evcb, _has_global_conflict, _has_hard_veto, _rsr, _vrbo,
 )
 
-REVIEW_EVIDENCE_RE = re.compile(r"<!--\s*AIMBA_REVIEW_EVIDENCE:\s*(\{.*?\})\s*-->")
 DEFAULT_SESSION_DB = "/var/lib/so-mcp/work-items.sqlite3"
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
+
+class _RA:
+    def __getattr__(self, k):
+        import release_approval as m
+        return getattr(m, k)
+ra: Any = _RA()
 
 
 def _strip_markdown_code(text: str) -> str:
@@ -523,27 +531,19 @@ def verify_review_evidence(
         return False, ver_err or "failed to resolve required evidence schema version"
     first_failure: Optional[str] = None
     for body in reversed(comments or []):
-        for m in REVIEW_EVIDENCE_RE.finditer(body or ""):
-            try:
-                obj = json.loads(m.group(1))
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(obj, dict):
-                continue
-            ev_sha = str(obj.get("head_sha") or "")
-            worker = str(obj.get("worker_session") or "").strip()
-            rev1 = str(obj.get("reviewer_1") or "").strip()
-            rev2 = str(obj.get("reviewer_2") or "").strip()
-            verdict = str(obj.get("verdict") or "").strip().upper()
-            if not ev_sha or len(ev_sha) < 12 or not HEX_SHA_RE.match(ev_sha):
+        for _, obj in iter_review_evidence_markers(body or "", pattern=REVIEW_EVIDENCE_RE):
+            ev_sha = _ev_str(obj, "head_sha", strip=False)
+            worker, rev1, rev2 = (_ev_str(obj, k) for k in ("worker_session", "reviewer_1", "reviewer_2"))
+            verdict = _ev_str(obj, "verdict").upper()
+            if not is_valid_evidence_sha(ev_sha):
                 first_failure = first_failure or f"invalid or too-short evidence head_sha {ev_sha!r} (minimum 12 hex chars required)"
                 continue
-            if not (head_sha.startswith(ev_sha) or ev_sha == head_sha):
+            if not evidence_sha_matches(head_sha, ev_sha):
                 continue
             if verdict != "APPROVE_2X":
                 first_failure = first_failure or f"review verdict is {verdict!r}, expected APPROVE_2X"
                 continue
-            if not worker or not rev1 or not rev2:
+            if not all((worker, rev1, rev2)):
                 first_failure = first_failure or "missing worker_session, reviewer_1, or reviewer_2"
                 continue
             if len({worker.lower(), rev1.lower(), rev2.lower()}) != 3:
