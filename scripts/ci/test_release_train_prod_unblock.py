@@ -588,6 +588,72 @@ class TestDeferPhase1BStagingCI(unittest.TestCase):
             self.assertEqual(last_sha, integration_base)
             self.assertEqual(_git(work, "rev-parse", "HEAD"), integration_base)
 
+    def test_defer_ci_rehearses_clean_pr_based_on_ahead_release_branch_without_false_conflict(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            bare = tmp / "origin.git"
+            work = tmp / "work"
+            bare.mkdir()
+            _git(bare, "init", "--bare", "-b", "main")
+            _git(tmp, "clone", str(bare), str(work))
+            _git(work, "config", "user.name", "tester")
+            _git(work, "config", "user.email", "tester@example.com")
+
+            (work / "base.txt").write_text("base\n", encoding="utf-8")
+            _git(work, "add", "base.txt")
+            _git(work, "commit", "-m", "init")
+            main_sha = _git(work, "rev-parse", "HEAD")
+            _git(work, "push", "origin", "main")
+
+            # release/2026-12-12 is strictly ahead of main with un-integrated commit adding feature_rel.py
+            today = "release/2026-12-12"
+            _git(work, "checkout", "-b", today, main_sha)
+            (work / "feature_rel.py").write_text("def hello():\n    return 1\n", encoding="utf-8")
+            _git(work, "add", "feature_rel.py")
+            _git(work, "commit", "-m", "feat: add feature_rel (#700)")
+            rel_x = _git(work, "rev-parse", "HEAD")
+            (work / "conflict_target.py").write_text("line = 'release-tip'\n", encoding="utf-8")
+            _git(work, "add", "conflict_target.py")
+            _git(work, "commit", "-m", "feat: update conflict_target (#701)")
+            _git(work, "push", "origin", today)
+            _git(work, "fetch", "origin")
+
+            # Clean PR #702 based on rel_x modifies feature_rel.py (not in main_sha or integration_base=main_sha)
+            _git(work, "checkout", "-b", "pr-702-clean", rel_x)
+            (work / "feature_rel.py").write_text("def hello():\n    return 2\n", encoding="utf-8")
+            _git(work, "add", "feature_rel.py")
+            _git(work, "commit", "-m", "feat: update feature_rel (#702)")
+            head_clean = _git(work, "rev-parse", "HEAD")
+            _git(work, "push", "origin", "HEAD:refs/pull/702/head")
+
+            # Conflicting PR #703 based on rel_x genuinely conflicts with release/2026-12-12 tip (#701)
+            _git(work, "checkout", "-b", "pr-703-conflict", rel_x)
+            (work / "conflict_target.py").write_text("line = 'pr-conflict'\n", encoding="utf-8")
+            _git(work, "add", "conflict_target.py")
+            _git(work, "commit", "-m", "feat: conflicting change (#703)")
+            head_bad = _git(work, "rev-parse", "HEAD")
+            _git(work, "push", "origin", "HEAD:refs/pull/703/head")
+
+            _git(work, "checkout", "-B", "release-staging/base", main_sha)
+            gh = _FakeGH()
+            ejected: List[Dict[str, Any]] = []
+            prs = [
+                CandidatePR(702, "clean on release", head_clean, "2026-12-12T00:00:00Z", False, [], {}, [], today),
+                CandidatePR(703, "conflict on release", head_bad, "2026-12-12T00:00:00Z", False, [], {}, [], today),
+            ]
+            last_sha, surviving = rtog.run_staging_integration_batches(
+                gh, str(work), prs, today, main_sha, ["ci"],
+                batch_size=4, timeout_per_pr=30, ejected=ejected,
+                push_staging_fn=lambda: self.fail("must not push in deferred mode"),
+                wait_for_checks_fn=lambda *_a, **_kw: self.fail("must not wait CI in deferred mode"),
+                defer_ci_to_promotion=True,
+                rehearsal_base_sha=main_sha,
+            )
+            self.assertEqual([p.number for p in surviving], [702])
+            self.assertEqual(ejected, [{"number": 703, "reason": "pre_merge_rehearsal_conflict"}])
+            self.assertEqual(last_sha, main_sha)
+            self.assertEqual(_git(work, "rev-parse", "HEAD"), main_sha)
+
 
 if __name__ == "__main__":
     unittest.main()
