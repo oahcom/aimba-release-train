@@ -337,20 +337,20 @@ def _acquire_watchdog_lock(
     lp = Path(lock_file)
     lf = os.fdopen(open_lock_file_fn(lp), "r+", encoding="utf-8")
     try:
-        fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
         try:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
             return lf, build_skipped_train_active_result(
                 repo, lp, read_lock_hold_age_fn, max_lock_hold_seconds, load_tx_checkpoint_fn, validate_checkpoint_fn
             )
-        except Exception:
-            try:
-                lf.close()
-            except OSError:
-                pass
-            raise
-    write_lock_metadata_fn(lf.fileno())
-    return lf, None
+        write_lock_metadata_fn(lf.fileno())
+        return lf, None
+    except BaseException:
+        try:
+            lf.close()
+        except OSError:
+            pass
+        raise
 
 
 def _ensure_branch_locks_impl(
