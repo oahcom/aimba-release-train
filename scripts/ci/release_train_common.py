@@ -198,6 +198,36 @@ def parse_ordered_status_check_rollup(raw_checks: Sequence[Dict[str, Any]]) -> D
     return checks
 
 
+def _load_create_payload_dicts(
+    raw_args: Any,
+    raw_res: Any,
+) -> Optional[Tuple[Dict[str, Any], Dict[str, Any]]]:
+    try:
+        c_args = json.loads(raw_args or "{}")
+        c_res = json.loads(raw_res or "{}")
+    except (json.JSONDecodeError, TypeError, UnicodeDecodeError):
+        return None
+    if not (isinstance(c_args, dict) and isinstance(c_res, dict)):
+        return None
+    return c_args, c_res
+
+
+def _is_durable_create_receipt(c_res: Mapping[str, Any]) -> bool:
+    if c_res.get("reply_state") != "captured" or not c_res.get("receipt_durable"):
+        return False
+    digest = c_res.get("reply_sha256") or c_res.get("archive_sha256")
+    return bool(str(digest or "").strip())
+
+
+def _is_gemini_provider_pair(
+    c_args: Mapping[str, Any],
+    c_res: Mapping[str, Any],
+) -> bool:
+    args_provider = str(c_args.get("provider") or "").strip().lower()
+    res_provider = str(c_res.get("provider") or "").strip().lower()
+    return args_provider == "gemini" and res_provider == "gemini"
+
+
 def extract_single_turn_gemini_create_row(
     cs_rows: Sequence[Tuple[Any, Any, Any]],
     total_sends: int,
@@ -205,25 +235,14 @@ def extract_single_turn_gemini_create_row(
     """Return single-element [(args_json, res_json)] if session is a cold-start single-turn durable create."""
     if total_sends != 0 or len(cs_rows) != 1 or cs_rows[0][0] != "succeeded":
         return None
-    try:
-        c_args = json.loads(cs_rows[0][1] or "{}")
-        c_res = json.loads(cs_rows[0][2] or "{}")
-    except (json.JSONDecodeError, TypeError, UnicodeDecodeError):
+    parsed = _load_create_payload_dicts(cs_rows[0][1], cs_rows[0][2])
+    if parsed is None:
         return None
-    if not (isinstance(c_args, dict) and isinstance(c_res, dict)):
-        return None
+    c_args, c_res = parsed
     prompt_val = str(c_args.get("prompt") or "").strip()
     if not prompt_val or prompt_val.lower() == "ping":
         return None
-    has_durable = bool(
-        c_res.get("reply_state") == "captured"
-        and c_res.get("receipt_durable")
-        and str(c_res.get("reply_sha256") or c_res.get("archive_sha256") or "").strip()
-    )
-    if has_durable or (
-        str(c_args.get("provider") or "").strip().lower() == "gemini"
-        and str(c_res.get("provider") or "").strip().lower() == "gemini"
-    ):
+    if _is_durable_create_receipt(c_res) or _is_gemini_provider_pair(c_args, c_res):
         return [(cs_rows[0][1], cs_rows[0][2])]
     return None
 
