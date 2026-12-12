@@ -16,6 +16,7 @@ if _CI_DIR not in sys.path:
 import release_approval as _default_ra
 from release_train_eleven_questions import prompt_requires_eleven_questions
 from release_train_evidence import _owner_prompt_matches
+from release_train_evidence_bundle import prompt_has_incomplete_evidence_bundle
 from release_train_owner_state import find_reusable_owner_approval_in_receipts
 
 DEFAULT_OWNER_MAX_WORKERS = 4
@@ -78,6 +79,17 @@ def _dispatch_and_verify_owner(
     ra_mod: Any = _default_ra,
 ) -> Tuple[Optional[Any], Optional[Dict[str, Any]]]:
     """Dispatch, parse, and SQLite-verify one owner evaluation (thread-safe, Fail-Closed)."""
+    incomplete, inc_reason = prompt_has_incomplete_evidence_bundle(prompt)
+    if incomplete:
+        return None, {
+            "round": round_num,
+            "source": "chatgpt_eval_cmd",
+            "stage": stage,
+            "owner": owner_id,
+            "session_id": None,
+            "phase": "evidence_bundle_guard",
+            "reason": inc_reason,
+        }
     raw_reply, dispatched_sid = ra_mod.dispatch_owner_eval_with_retry(
         eval_argv,
         prompt,
@@ -147,6 +159,17 @@ def eval_owner_via_cmd(
     use_canonical_receipt_reuse: bool = False,
 ) -> Tuple[Optional[Any], Optional[Dict[str, Any]]]:
     """Reuse verified SQLite/receipt APPROVE if present, otherwise dispatch with bounded retry."""
+    incomplete, inc_reason = prompt_has_incomplete_evidence_bundle(prompt)
+    if incomplete:
+        return None, {
+            "round": round_num,
+            "source": "chatgpt_eval_cmd",
+            "stage": stage,
+            "owner": owner_id,
+            "session_id": None,
+            "phase": "evidence_bundle_guard",
+            "reason": inc_reason,
+        }
     prompt_sha = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
     reused, reuse_via = _lookup_reusable_owner_approval(
         session_db=session_db,
@@ -208,6 +231,21 @@ def dispatch_stage1_module_owners(
     pending: List[Tuple[str, str, str]] = []
 
     for oid, prompt in owner_prompts:
+        incomplete, inc_reason = prompt_has_incomplete_evidence_bundle(prompt)
+        if incomplete:
+            results[oid] = (
+                None,
+                {
+                    "round": round_num,
+                    "source": "chatgpt_eval_cmd",
+                    "stage": "module",
+                    "owner": oid,
+                    "session_id": None,
+                    "phase": "evidence_bundle_guard",
+                    "reason": inc_reason,
+                },
+            )
+            continue
         prompt_sha = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
         reused, reuse_via = _lookup_reusable_owner_approval(
             session_db=session_db,

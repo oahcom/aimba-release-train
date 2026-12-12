@@ -233,6 +233,7 @@ def build_owner_review_prompt(
     source_release_branch: str | None = None,
     integrated_pr_numbers: Sequence[int] = (),
     domain_scoped: bool = False,
+    evidence_bundle: str | None = None,
 ) -> str:
     """Build a self-contained cold-start ChatGPT prompt prepending Global Contract v2 and the owner baseline prompt.
 
@@ -343,7 +344,7 @@ def build_owner_review_prompt(
         f"If your own `so-mcp` session UUID is not directly visible in-context, write `session_id: NOT_AVAILABLE`. Never fabricate a session UUID; the trusted dispatcher binds your verified `session_id` automatically.\n\n"
         f"{baseline_only_block}"
         f"{partial_batch_block}"
-        f"{build_eleven_questions_prompt_block(release_sha=release_sha, trusted_ref=trusted_ref)}"
+        f"{build_eleven_questions_prompt_block(release_sha=release_sha, trusted_ref=trusted_ref, inline_evidence_provided=bool(evidence_bundle and evidence_bundle.strip()))}"
         f"## Mandatory Output Contract\n"
         f"Evaluate cross-PR semantic conflicts, domain/architecture invariants, "
         f"test blind spots, reversibility, and scope fidelity within your authority. "
@@ -368,6 +369,7 @@ def build_owner_review_prompt(
         diff_header="## Diff Summary\n",
         diff_body=effective_diff[:6000],
         core_footer_block=core_footer_block,
+        evidence_bundle_block=(evidence_bundle or ""),
     )
     prompt_text = budget_result.prompt_text
     if scope_result is not None:

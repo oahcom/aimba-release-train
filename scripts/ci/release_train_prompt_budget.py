@@ -118,6 +118,7 @@ def _assemble_prompt(
     files_body: str,
     diff_header: str,
     diff_body: str,
+    evidence_bundle_block: str = "",
     core_footer_block: str,
     truncation_notice: str = "",
 ) -> str:
@@ -134,6 +135,7 @@ def _assemble_prompt(
         f"{files_body}\n\n"
         f"{diff_header}"
         f"{diff_body}\n\n"
+        f"{evidence_bundle_block}"
         f"{core_footer_block}"
     )
 
@@ -211,6 +213,7 @@ def enforce_owner_prompt_byte_budget(
     diff_header: str,
     diff_body: str,
     core_footer_block: str,
+    evidence_bundle_block: str = "",
     max_bytes: int = MAX_PROMPT_UTF8_BYTES,
 ) -> PromptBudgetResult:
     """Assemble an Owner review prompt and enforce a strict ``<= max_bytes`` UTF-8 byte cap.
@@ -231,6 +234,7 @@ def enforce_owner_prompt_byte_budget(
         files_body=files_body,
         diff_header=diff_header,
         diff_body=diff_body,
+        evidence_bundle_block=evidence_bundle_block,
         core_footer_block=core_footer_block,
     )
     raw_bytes = utf8_byte_len(raw_prompt)
@@ -251,6 +255,7 @@ def enforce_owner_prompt_byte_budget(
         "roster": roster_block,
         "baseline_prompt": baseline_prompt,
         "global_contract": global_contract,
+        "evidence_bundle": evidence_bundle_block,
     }
     shrink_order = (
         "diff_summary",
@@ -259,6 +264,7 @@ def enforce_owner_prompt_byte_budget(
         "roster",
         "baseline_prompt",
         "global_contract",
+        "evidence_bundle",
     )
     trimmed_sections: list[str] = []
 
@@ -279,6 +285,7 @@ def enforce_owner_prompt_byte_budget(
             files_body=sections["changed_files"],
             diff_header=diff_header,
             diff_body=sections["diff_summary"],
+            evidence_bundle_block=sections["evidence_bundle"],
             core_footer_block=core_footer_block,
             truncation_notice=notice,
         )
@@ -301,7 +308,7 @@ def enforce_owner_prompt_byte_budget(
         excess = rendered_bytes - max_bytes
         current_sec_bytes = utf8_byte_len(current_text)
         # Preserve trailing double newline for block sections (prior_approvals / roster)
-        preserve_trailing_nl = sec_name in ("prior_approvals", "roster") and current_text.endswith("\n\n")
+        preserve_trailing_nl = sec_name in ("prior_approvals", "roster", "evidence_bundle") and current_text.endswith("\n\n")
         suffix_nl = "\n\n" if preserve_trailing_nl else ""
         target_sec_bytes = max(0, current_sec_bytes - excess - len(suffix_nl))
         shrunk = _shrink_text_with_marker(

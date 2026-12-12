@@ -54,12 +54,39 @@ def build_eleven_questions_prompt_block(
     trusted_ref: Optional[str] = None,
     rmc_device: Optional[str] = None,
     repo: Optional[str] = None,
+    inline_evidence_provided: bool = False,
 ) -> str:
-    """Build the deterministic Chinese 11-question audit block with explicit Rmc inspection coordinates."""
+    """Build the deterministic Chinese 11-question audit block.
+
+    When ``inline_evidence_provided=True`` (the stateless ChatGPT / so-mcp
+    production path), instruct the Owner to audit directly against the
+    control-plane-collected inline evidence bundle (raw diff + SHA-256 + CI
+    checks + Stage 1 status) rather than demanding unavailable Rmc/GitHub tools,
+    while keeping strict Fail-Closed rejection if the bundle is incomplete or
+    truncated.
+    """
     device = (rmc_device or DEFAULT_RMC_DEVICE).strip()
     target_repo = (repo or DEFAULT_TARGET_REPO).strip()
     base_ref = (trusted_ref or "main").strip()
     sha_ref = (release_sha or "HEAD").strip()
+    if inline_evidence_provided:
+        lines = [
+            "## 基于控制面内联证据包直接审计（回答 Q1–Q11 前强制执行）",
+            f"- 目标仓库：`{target_repo}`",
+            f"- Diff 范围：`{base_ref}..{sha_ref}`",
+            (
+                "- 核查方式（无状态会话适配）：当前评审会话为无状态冷启动会话，不依赖 Rmc（"
+                f"`{device}`）或直接 GitHub 访问权限；**严禁**仅因当前会话缺少 Rmc 或 GitHub 工具访问而 `REJECT`。"
+                "列车控制面已在本地采集并校验了上方 `## Dispatcher-Verified Inline Evidence Bundle`（包含精确 Diff 范围、"
+                "带 SHA-256 校验的原始 unified diff、包含的 PR 元数据、已核验的必需 CI 检查结果及 Stage 1 Owner 审批状态）。"
+                "回答 Q1–Q11 之前，必须直接逐项核查上方内联证据包中的原始 diff、CI 检查摘要与 Stage 1 记录；"
+                "若内联证据包标记为 `INCOMPLETE`、发生截断（`PROMPT_BUDGET_TRUNCATED`）或与 `release_sha` 不一致，"
+                "则必须严格 Fail-Closed 输出 `verdict: REJECT`（绝不允许猜测或放水）。"
+                f"若当前会话恰好具备 `{device}` Rmc 或 GitHub 工具，可额外交叉核查（如 `git diff {base_ref}..{sha_ref}`），但该工具权限不是批准前提。"
+            ),
+            "",
+        ]
+        return "\n".join(lines) + "\n" + ELEVEN_QUESTIONS_PROMPT_BLOCK
     lines = [
         "## 通过 Rmc 直接核查仓库（回答 Q1–Q11 前强制执行）",
         f"- Rmc 设备：`{device}`",

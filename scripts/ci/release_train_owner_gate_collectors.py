@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -11,9 +12,19 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 try:
+    from scripts.ci.release_approval_roster import map_changed_paths_to_owners
     from scripts.ci.release_train_eleven_questions import prompt_requires_eleven_questions
+    from scripts.ci.release_train_evidence_bundle import (
+        prompt_has_incomplete_evidence_bundle,
+        render_owner_evidence_bundle,
+    )
 except ImportError:
+    from release_approval_roster import map_changed_paths_to_owners  # type: ignore[no-redef]
     from release_train_eleven_questions import prompt_requires_eleven_questions  # type: ignore[no-redef]
+    from release_train_evidence_bundle import (  # type: ignore[no-redef]
+        prompt_has_incomplete_evidence_bundle,
+        render_owner_evidence_bundle,
+    )
 
 
 @dataclass(frozen=True)
@@ -35,6 +46,7 @@ class OwnerGateRoundContext:
     baseline_only: bool
     partial_batch: bool
     source_release_branch: Optional[str]
+    evidence_bundle: Optional[Any] = None
 
 
 def build_round_owner_prompt(
@@ -60,6 +72,26 @@ def build_round_owner_prompt(
     }
     if prior_module_approvals is not None:
         kwargs["prior_module_approvals"] = prior_module_approvals
+    if ctx.evidence_bundle is not None:
+        try:
+            sig = inspect.signature(ra_mod.build_owner_review_prompt)
+            accepts_bundle = "evidence_bundle" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+        except (TypeError, ValueError):
+            accepts_bundle = True
+        if accepts_bundle:
+            is_chief = str(owner_id).strip().upper() == str(ctx.chief_owner).strip().upper()
+            scoped_files: Optional[List[str]] = None
+            if not is_chief:
+                matched_by_owner, _ = map_changed_paths_to_owners(ctx.changed_files, ctx.owners_cfg)
+                scoped_files = matched_by_owner.get(str(owner_id).strip().upper(), [])
+            kwargs["evidence_bundle"] = render_owner_evidence_bundle(
+                ctx.evidence_bundle,
+                stage1_approvals=prior_module_approvals or (),
+                is_chief=is_chief,
+                scoped_files=scoped_files,
+            )
     return ra_mod.build_owner_review_prompt(ctx.tmpdir, owner_id, ctx.owners_cfg, **kwargs)
 
 
@@ -200,6 +232,19 @@ def verify_issue_owner_comments(
 ) -> List[Any]:
     """Parse and SQLite-verify Owner approvals for one owner from approval_issue comments."""
     verified: List[Any] = []
+    incomplete, inc_reason = prompt_has_incomplete_evidence_bundle(expected_prompt)
+    if incomplete:
+        record_diag_fn(
+            approval_diagnostics,
+            round_num=round_num,
+            source="approval_issue",
+            stage=stage,
+            owner=owner_id,
+            session_id=None,
+            phase="evidence_bundle_guard",
+            reason=inc_reason,
+        )
+        return verified
     require_eq = prompt_requires_eleven_questions(expected_prompt)
     for comment in raw_comments:
         body = str(comment.get("body") or "")

@@ -1217,10 +1217,32 @@ class ReleaseTrainTests(unittest.TestCase):
             active_staging = {"branch": today_branch_test.replace("release/", "release-staging/", 1)}
 
             def _canonical_owner_prompt(owner: str, sha: str, prior_approvals=None) -> str:
+                import scripts.ci.release_train_evidence_bundle as eb_mod
                 diff_stat = subprocess.run(
                     ["git", "-c", "core.quotePath=false", "diff", "--stat", f"{main_sha}..{sha}"],
                     cwd=bare, check=True, text=True, capture_output=True,
                 ).stdout
+                bundle = eb_mod.collect_owner_evidence_bundle(
+                    tmpdir=bare,
+                    repo="oahcom/AiMemoryBrainArchitecture",
+                    main_sha=main_sha,
+                    release_sha=sha,
+                    changed_files=["crates/lib.rs"],
+                    approval_prs=[cand_pr],
+                    integrated_pr_nums=[],
+                    impacted_module_owners=["B"],
+                    active_required_checks=REQUIRED_CHECKS,
+                    check_runs=[{"name": c, "status": "completed", "conclusion": "success", "app": {"id": 15368}} for c in REQUIRED_CHECKS],
+                    require_ci_check_runs=True,
+                    fail_closed_on_incomplete=True,
+                )
+                is_chief = owner.upper() == "A"
+                rendered_bundle = eb_mod.render_owner_evidence_bundle(
+                    bundle,
+                    stage1_approvals=prior_approvals or (),
+                    is_chief=is_chief,
+                    scoped_files=None if is_chief else ["crates/lib.rs"],
+                )
                 return ra_mod.build_owner_review_prompt(
                     work,
                     owner,
@@ -1232,6 +1254,7 @@ class ReleaseTrainTests(unittest.TestCase):
                     diff_summary=diff_stat,
                     prior_module_approvals=prior_approvals,
                     trusted_ref=main_sha,
+                    evidence_bundle=rendered_bundle,
                 )
 
             def _insert_owner(db: Path, sid: str, owner: str, sha: str, reply_txt: str, fname: str, *, prior_approvals=None, prompt_suffix: str = "") -> None:

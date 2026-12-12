@@ -19,6 +19,11 @@ from release_train_evidence import (
     find_verified_owner_session_in_sqlite,
     verify_owner_session_in_sqlite,
 )
+from release_train_evidence_bundle import (
+    EvidenceBundleError,
+    collect_owner_evidence_bundle,
+)
+from release_train_github import GitHubCLI
 from release_train_owner_dispatch import (
     DEFAULT_OWNER_MAX_WORKERS,
     dispatch_stage1_module_owners,
@@ -382,6 +387,52 @@ def _eject_rejected_and_rebuild_staging(
     return rebuilt_sha, remaining_surviving, next_accepted, True
 
 
+def _maybe_collect_round_evidence_bundle(
+    gh: Any,
+    *,
+    repo: str,
+    tmpdir: str,
+    main_sha: str,
+    last_good_sha: str,
+    changed_files: Sequence[str],
+    approval_prs: Sequence[Any],
+    integrated_prs: Sequence[Any],
+    impacted_module_owners: Sequence[str],
+    active_required: Sequence[str],
+    require_inline_evidence_bundle: Optional[bool],
+) -> Optional[Any]:
+    use_inline_bundle = (
+        isinstance(gh, GitHubCLI)
+        if require_inline_evidence_bundle is None
+        else bool(require_inline_evidence_bundle)
+    )
+    if not use_inline_bundle:
+        return None
+    bundle_check_runs: Optional[Sequence[Dict[str, Any]]] = None
+    if hasattr(gh, "get_check_runs"):
+        try:
+            bundle_check_runs = gh.get_check_runs(last_good_sha)
+        except Exception as exc:
+            raise EvidenceBundleError(
+                f"Failed to fetch CI check runs for {last_good_sha[:12]}: {exc} (Fail-Closed)"
+            ) from exc
+    return collect_owner_evidence_bundle(
+        tmpdir=Path(tmpdir),
+        repo=repo,
+        main_sha=main_sha,
+        release_sha=last_good_sha,
+        changed_files=changed_files,
+        approval_prs=approval_prs,
+        integrated_pr_nums=[p.number for p in integrated_prs],
+        impacted_module_owners=impacted_module_owners,
+        active_required_checks=active_required,
+        check_runs=bundle_check_runs,
+        require_ci_check_runs=True,
+        fail_closed_on_incomplete=True,
+        run_git_fn=lambda argv: gh._run(argv, cwd=tmpdir),
+    )
+
+
 def run_owner_approval_gate(
     gh: Any,
     repo: str,
@@ -411,6 +462,7 @@ def run_owner_approval_gate(
     sleep_fn: Callable[[float], None] = time.sleep,
     preserve_target_sha: bool = False,
     partial_batch: bool = False,
+    require_inline_evidence_bundle: Optional[bool] = None,
 ) -> Tuple[str, List[int], Optional[ra.ApprovalGateDecision], List[Dict[str, Any]], List[str], str]:
     """Run Phase 1C canonical A-I owner approval gate with reject -> eject -> rebuild -> re-verify loop."""
     accepted: List[int] = []
@@ -437,6 +489,19 @@ def run_owner_approval_gate(
             cwd=tmpdir,
         )
         impacted_module_owners, chief_owner = ra.resolve_impacted_owners(changed_files, owners_cfg)
+        evidence_bundle = _maybe_collect_round_evidence_bundle(
+            gh,
+            repo=repo,
+            tmpdir=tmpdir,
+            main_sha=main_sha,
+            last_good_sha=last_good_sha,
+            changed_files=changed_files,
+            approval_prs=approval_prs,
+            integrated_prs=integrated_prs,
+            impacted_module_owners=impacted_module_owners,
+            active_required=active_required,
+            require_inline_evidence_bundle=require_inline_evidence_bundle,
+        )
         round_ctx = OwnerGateRoundContext(
             tmpdir=Path(tmpdir),
             main_sha=main_sha,
@@ -453,6 +518,7 @@ def run_owner_approval_gate(
             baseline_only=not surviving_prs and bool(integrated_prs),
             partial_batch=partial_batch,
             source_release_branch=src_release_branch,
+            evidence_bundle=evidence_bundle,
         )
         pr_worker_sessions = collect_pr_worker_sessions(approval_prs, review_evidence_re=REVIEW_EVIDENCE_RE)
 
