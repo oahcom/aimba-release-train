@@ -295,50 +295,131 @@ class OwnerRejectionIsolationTests(unittest.TestCase):
         today_sha_before = _git(bare, "rev-parse", f"refs/heads/{self.today_branch}")
         gh = _LocalRemoteGH()
 
-        def reject_202(target_sha: str, prepared_prs: Sequence[int], _staging: str) -> Tuple[str, Any, Sequence[int]]:
-            decision = ra.ApprovalGateDecision(
-                approved=False,
-                reason="Release rejected by owner(s): B",
-                rejected_owners=("B",),
-                rejected_prs=(202,),
-                approvals=(
-                    ra.OwnerApproval(
-                        owner="B",
-                        release_sha=target_sha,
-                        session_id="sess-b-conflict",
-                        verdict="REJECT",
-                        rejected_prs=(202,),
-                        summary="PR #202 has a bug in shared.txt",
-                    ),
-                ),
-            )
-            return target_sha, decision, prepared_prs
-
+        # Direct call without cascade_skipped_out keeps strict fail-closed ReplayConflictError
         with self.assertRaises(ReplayConflictError) as ctx:
-            promote_decoupled_batch(
-                gh,
-                repo="oahcom/aimba-release-train",
+            isolate_and_replay_remaining_prs(
+                [c201, c202, c203],
+                rejected_prs=[202],
+                base_sha=main_sha,
+                staging_branch="release-staging/strict-check",
                 repo_dir=str(work),
-                today_branch=self.today_branch,
-                tag_base="v2026.12.09",
-                candidates=[c201, c202, c203],
-                lock_path=self.lock_path,
-                required_checks=("pytest",),
-                review_verifier=lambda *_a, **_kw: (True, "OK"),
-                verify_candidate_ci=lambda *_a, **_kw: (True, []),
-                expected_main_sha=main_sha,
-                now=self.now,
-                write_tx_checkpoint=lambda *_a, **_kw: None,
-                clear_tx_checkpoint=lambda *_a, **_kw: None,
-                owner_approval_callback=reject_202,
+                resolve_candidate_commits=lambda _d, c, _b, exclude_refs=(): ([c.sha], None),
             )
-
         self.assertEqual(ctx.exception.rejected_prs, (202,))
         self.assertTrue(any(item["pr_number"] == 203 for item in ctx.exception.conflict_chain))
         self.assertIn("PR #203", str(ctx.exception))
-        # Neither main nor today_branch was mutated
         self.assertEqual(_git(bare, "rev-parse", "refs/heads/main"), main_sha)
         self.assertEqual(_git(bare, "rev-parse", f"refs/heads/{self.today_branch}"), today_sha_before)
+
+        # Decoupled promotion cascade-skips dependent #203 and still cherry-picks independent #201 onto main
+        def reject_202_then_approve(target_sha: str, prepared_prs: Sequence[int], _staging: str) -> Tuple[str, Any, Sequence[int]]:
+            if 202 in prepared_prs:
+                decision = ra.ApprovalGateDecision(
+                    approved=False,
+                    reason="Release rejected by owner(s): B",
+                    rejected_owners=("B",),
+                    rejected_prs=(202,),
+                    approvals=(
+                        ra.OwnerApproval(
+                            owner="B",
+                            release_sha=target_sha,
+                            session_id="sess-b-conflict",
+                            verdict="REJECT",
+                            rejected_prs=(202,),
+                            summary="PR #202 has a bug in shared.txt",
+                        ),
+                    ),
+                )
+                return target_sha, decision, prepared_prs
+            decision = ra.ApprovalGateDecision(
+                approved=True,
+                reason="All required owners approved",
+                approvals=(),
+            )
+            return target_sha, decision, prepared_prs
+
+        res = promote_decoupled_batch(
+            gh,
+            repo="oahcom/aimba-release-train",
+            repo_dir=str(work),
+            today_branch=self.today_branch,
+            tag_base="v2026.12.09",
+            candidates=[c201, c202, c203],
+            lock_path=self.lock_path,
+            required_checks=("pytest",),
+            review_verifier=lambda *_a, **_kw: (True, "OK"),
+            verify_candidate_ci=lambda *_a, **_kw: (True, []),
+            expected_main_sha=main_sha,
+            now=self.now,
+            write_tx_checkpoint=lambda *_a, **_kw: None,
+            clear_tx_checkpoint=lambda *_a, **_kw: None,
+            run_phase2_promotion_fn=lambda _g, cwd, tx, *_a, **_kw: (
+                _git(Path(cwd), "push", "origin", f"{tx['target_sha']}:refs/heads/main"),
+                "v2026.12.09-1",
+            )[1],
+            owner_approval_callback=reject_202_then_approve,
+        )
+        self.assertTrue(res.promoted)
+        self.assertEqual(res.accepted_prs, (201,))
+        stages_by_pr = {item.pr_number: item.stage for item in res.ejected}
+        self.assertEqual(stages_by_pr.get(202), "owner_reject")
+        self.assertEqual(stages_by_pr.get(203), "owner_reject_cascade")
+        # main received #201 (independent.txt) while today_branch was not rewritten
+        self.assertIn("independent.txt", _git(bare, "ls-tree", "--name-only", "refs/heads/main"))
+        self.assertNotIn("shared.txt", _git(bare, "ls-tree", "--name-only", "refs/heads/main"))
+        self.assertEqual(_git(bare, "rev-parse", f"refs/heads/{self.today_branch}"), today_sha_before)
+
+    def test_2b_per_pr_merge_back_conflict_skips_only_conflicting_pr(self) -> None:
+        bare, work, main_sha = _init_real_git_fixture(self.root, self.today_branch)
+        _, c211, _ = _make_integrated_pr(
+            work, today_branch=self.today_branch, pr_number=211,
+            filename="clean_a.txt", content="a\n",
+        )
+        _, c212, _ = _make_integrated_pr(
+            work, today_branch=self.today_branch, pr_number=212,
+            filename="conflict.txt", content="from-212\n",
+        )
+        _, c213, _ = _make_integrated_pr(
+            work, today_branch=self.today_branch, pr_number=213,
+            filename="clean_b.txt", content="b\n",
+        )
+        today_sha = _git(bare, "rev-parse", f"refs/heads/{self.today_branch}")
+        cascade_skipped: List[Dict[str, Any]] = []
+        # Simulate merge_tree_conflicts flagging only the replay containing c213 while c211 is clean
+        orig_mtc = __import__("scripts.ci.release_train_owner_rejection", fromlist=["merge_tree_conflicts"]).merge_tree_conflicts
+        call_idx = [0]
+
+        def fake_mtc(ref_a: str, ref_b: str, run_git_fn: Any) -> Tuple[Optional[bool], List[str]]:
+            call_idx[0] += 1
+            if call_idx[0] == 1:
+                return False, []  # base vs convergence_ref is clean
+            if call_idx[0] == 2:
+                return False, []  # after c211 is clean
+            return True, ["conflict.txt"]  # after c213 triggers merge-back conflict
+
+        import scripts.ci.release_train_owner_rejection as rej_mod
+        rej_mod.merge_tree_conflicts = fake_mtc  # type: ignore[assignment]
+        try:
+            replayed_sha, replayed_cands = isolate_and_replay_remaining_prs(
+                [c211, c212, c213],
+                rejected_prs=[212],
+                base_sha=main_sha,
+                staging_branch="release-staging/merge-back-per-pr",
+                repo_dir=str(work),
+                resolve_candidate_commits=lambda _d, c, _b, exclude_refs=(): ([c.sha], None),
+                convergence_ref=today_sha,
+                cascade_skipped_out=cascade_skipped,
+            )
+        finally:
+            rej_mod.merge_tree_conflicts = orig_mtc  # type: ignore[assignment]
+
+        self.assertEqual([c.pr_number for c in replayed_cands], [211])
+        self.assertEqual(len(cascade_skipped), 1)
+        self.assertEqual(cascade_skipped[0]["pr_number"], 213)
+        self.assertEqual(cascade_skipped[0]["stage"], "owner_reject_cascade")
+        self.assertIn("merge_back_conflict_with_release_branch", cascade_skipped[0]["reason"])
+        self.assertIn("clean_a.txt", _git(work, "ls-tree", "--name-only", replayed_sha))
+        self.assertNotIn("clean_b.txt", _git(work, "ls-tree", "--name-only", replayed_sha))
 
     def test_3_missing_rejected_prs_without_batch_block_fails_closed(self) -> None:
         # 3a. Parser-level Fail-Closed
@@ -881,6 +962,181 @@ class OwnerRejectionIsolationTests(unittest.TestCase):
         proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False)
         self.assertEqual(proc.returncode, 0, f"Import failed without yaml: {proc.stderr}")
 
+
+    def test_merge_tree_unavailable_fails_closed_initial_and_per_pr(self) -> None:
+        """merge_tree_conflicts returning None must fail-closed both initially and per-PR."""
+        from unittest import mock
+        import release_train_owner_rejection as ror
+
+        bare, work, main_sha = _init_real_git_fixture(self.root, self.today_branch)
+        _, c1, _ = _make_integrated_pr(work, today_branch=self.today_branch, pr_number=921, filename="a921.txt", content="a\n")
+        _, c2, _ = _make_integrated_pr(work, today_branch=self.today_branch, pr_number=922, filename="b922.txt", content="b\n")
+        today_sha = _git(bare, "rev-parse", f"refs/heads/{self.today_branch}")
+
+        with mock.patch.object(ror, "merge_tree_conflicts", return_value=(None, [])):
+            with self.assertRaisesRegex(RuntimeError, "merge-tree convergence check unavailable"):
+                isolate_and_replay_remaining_prs(
+                    [c1, c2], rejected_prs=[921], base_sha=main_sha,
+                    staging_branch="release-staging/mt-none-init", repo_dir=str(work),
+                    resolve_candidate_commits=lambda _d, c, _b, exclude_refs=(): ([c.sha], None),
+                    convergence_ref=today_sha, cascade_skipped_out=[],
+                )
+
+        with mock.patch.object(ror, "merge_tree_conflicts", side_effect=[(False, []), (None, [])]):
+            with self.assertRaisesRegex(RuntimeError, "merge-tree convergence check unavailable"):
+                isolate_and_replay_remaining_prs(
+                    [c1, c2], rejected_prs=[921], base_sha=main_sha,
+                    staging_branch="release-staging/mt-none-per-pr", repo_dir=str(work),
+                    resolve_candidate_commits=lambda _d, c, _b, exclude_refs=(): ([c.sha], None),
+                    convergence_ref=today_sha, cascade_skipped_out=[],
+                )
+
+    def test_base_conflict_allows_clean_pr_and_skips_new_conflict_pr(self) -> None:
+        """Pre-existing base conflict must allow PRs adding no new conflict files and skip only new conflicts."""
+        from unittest import mock
+        import release_train_owner_rejection as ror
+
+        bare, work, main_sha = _init_real_git_fixture(self.root, self.today_branch)
+        _, c1, _ = _make_integrated_pr(work, today_branch=self.today_branch, pr_number=931, filename="ok931.txt", content="ok\n")
+        _, c2, _ = _make_integrated_pr(work, today_branch=self.today_branch, pr_number=932, filename="rej932.txt", content="rej\n")
+        _, c3, _ = _make_integrated_pr(work, today_branch=self.today_branch, pr_number=933, filename="bad933.txt", content="bad\n")
+        today_sha = _git(bare, "rev-parse", f"refs/heads/{self.today_branch}")
+        cascade_skipped: List[Dict[str, Any]] = []
+
+        side_effects = [
+            (True, ["preexisting.txt"]),              # initial base vs convergence_ref
+            (True, ["preexisting.txt"]),              # after c1: no new conflict
+            (True, ["preexisting.txt", "new_c.txt"]), # after c3: introduces new_c.txt
+        ]
+        with mock.patch.object(ror, "merge_tree_conflicts", side_effect=side_effects):
+            replayed_sha, replayed_cands = isolate_and_replay_remaining_prs(
+                [c1, c2, c3], rejected_prs=[932], base_sha=main_sha,
+                staging_branch="release-staging/base-conflict-inc", repo_dir=str(work),
+                resolve_candidate_commits=lambda _d, c, _b, exclude_refs=(): ([c.sha], None),
+                convergence_ref=today_sha, cascade_skipped_out=cascade_skipped,
+            )
+        self.assertEqual([c.pr_number for c in replayed_cands], [931])
+        self.assertEqual(len(cascade_skipped), 1)
+        self.assertEqual(cascade_skipped[0]["pr_number"], 933)
+        self.assertIn("new_c.txt", cascade_skipped[0]["reason"])
+        self.assertIn("ok931.txt", _git(work, "ls-tree", "--name-only", replayed_sha))
+        self.assertNotIn("bad933.txt", _git(work, "ls-tree", "--name-only", replayed_sha))
+
+    def test_resolve_err_stays_fail_closed_with_cascade_skipped_out(self) -> None:
+        """resolve_candidate_commits errors must remain Fail-Closed even when cascade_skipped_out is passed."""
+        _bare, work, main_sha = _init_real_git_fixture(self.root, self.today_branch)
+        _, c1, _ = _make_integrated_pr(work, today_branch=self.today_branch, pr_number=941, filename="f941.txt", content="a\n")
+        _, c2, _ = _make_integrated_pr(work, today_branch=self.today_branch, pr_number=942, filename="f942.txt", content="b\n")
+        cascade_skipped: List[Dict[str, Any]] = []
+        with self.assertRaises(ReplayConflictError):
+            isolate_and_replay_remaining_prs(
+                [c1, c2], rejected_prs=[941], base_sha=main_sha,
+                staging_branch="release-staging/resolve-err-fc", repo_dir=str(work),
+                resolve_candidate_commits=lambda *_a, **_kw: ([], "corrupt_commit_resolution"),
+                cascade_skipped_out=cascade_skipped,
+            )
+        self.assertEqual(cascade_skipped, [])
+
+    def test_multi_commit_pr_second_commit_conflict_rolls_back_atomically(self) -> None:
+        """If commit 2 of a multi-commit PR conflicts, commit 1 is rolled back cleanly before replaying the next PR."""
+        _bare, work, main_sha = _init_real_git_fixture(self.root, self.today_branch)
+        _, c_rej, _ = _make_integrated_pr(work, today_branch=self.today_branch, pr_number=951, filename="shared951.txt", content="from-951\n")
+        _git(work, "checkout", self.today_branch)
+        (work / "partial952.txt").write_text("commit1-of-952\n", encoding="utf-8")
+        _git(work, "add", "partial952.txt")
+        _git(work, "commit", "-m", "feat: PR #952 commit 1")
+        sha_952_1 = _git(work, "rev-parse", "HEAD")
+        (work / "shared951.txt").write_text("from-951-plus-952\n", encoding="utf-8")
+        _git(work, "add", "shared951.txt")
+        _git(work, "commit", "-m", "feat: PR #952 commit 2")
+        sha_952_2 = _git(work, "rev-parse", "HEAD")
+        c_952 = PromotionCandidate(sha=sha_952_2, pr_number=952, head_sha=sha_952_2, comments=(), subject="PR #952", is_open_pr=False)
+        _, c_953, _ = _make_integrated_pr(work, today_branch=self.today_branch, pr_number=953, filename="clean953.txt", content="ok\n")
+
+        commit_map = {952: [sha_952_1, sha_952_2], 953: [c_953.sha]}
+        cascade_skipped: List[Dict[str, Any]] = []
+        replayed_sha, replayed_cands = isolate_and_replay_remaining_prs(
+            [c_rej, c_952, c_953], rejected_prs=[951], base_sha=main_sha,
+            staging_branch="release-staging/atomic-rollback", repo_dir=str(work),
+            resolve_candidate_commits=lambda _d, c, _b, exclude_refs=(): (commit_map[c.pr_number], None),
+            cascade_skipped_out=cascade_skipped,
+        )
+        self.assertEqual([c.pr_number for c in replayed_cands], [953])
+        self.assertEqual(len(cascade_skipped), 1)
+        self.assertEqual(cascade_skipped[0]["pr_number"], 952)
+        files = set(_git(work, "ls-tree", "--name-only", replayed_sha).splitlines())
+        self.assertIn("clean953.txt", files)
+        self.assertNotIn("partial952.txt", files)
+        self.assertNotIn("shared951.txt", files)
+
+    def test_promotion_entry_cascade_skips_eject_for_integrated_only_not_open_pr(self) -> None:
+        """owner_reject_cascade skips gh.eject_pr for integrated PRs but still ejects open PRs."""
+        from types import SimpleNamespace
+        from unittest import mock
+        import release_train_promotion_entry as entry_mod
+
+        class _StubGH:
+            def __init__(self) -> None:
+                self.ejected_calls: List[Tuple[int, str]] = []
+                self.comments: List[Tuple[int, str]] = []
+
+            def eject_pr(self, pr_num: int, reason: str, **_kw: Any) -> None:
+                self.ejected_calls.append((pr_num, reason))
+
+            def comment_pr(self, pr_num: int, body: str) -> None:
+                self.comments.append((pr_num, body))
+
+        gh = _StubGH()
+        integrated = [SimpleNamespace(number=961, title="rej", head_sha="1" * 40, comments=()), SimpleNamespace(number=962, title="cascade-int", head_sha="2" * 40, comments=())]
+        surviving = [SimpleNamespace(number=963, title="cascade-open", head_sha="c" * 40, comments=())]
+        fake_split = SimpleNamespace(
+            promoted=True,
+            promoted_main="a" * 40,
+            release_tag="v2026.12.12-1",
+            accepted_prs=(964,),
+            skipped_idempotent_prs=(),
+            today_branch_converged=True,
+            diagnostics=(),
+            ejected=(
+                SimpleNamespace(pr_number=961, stage="owner_reject", reason="bad"),
+                SimpleNamespace(pr_number=962, stage="owner_reject_cascade", reason="cascade_replay_conflict(#961)"),
+                SimpleNamespace(pr_number=963, stage="owner_reject_cascade", reason="cascade_replay_conflict(#961)"),
+            ),
+            owner_rejection_metadata={961: {"owner": "C", "session_id": "s1", "summary": "bad 961"}},
+        )
+        ejected_log: List[Dict[str, Any]] = []
+        with mock.patch.object(entry_mod, "promote_approved_candidates", return_value=fake_split):
+            entry_mod.run_decoupled_promotion_with_owner_gate(
+                gh, repo="oahcom/aimba-release-train", repo_dir=str(self.root),
+                lock_path=self.lock_path, today_branch=self.today_branch,
+                staging_branch="release-staging/base", tag_base="v2026.12.12",
+                main_sha="b" * 40, last_good_sha="b" * 40,
+                integrated_prs=integrated, surviving_prs=surviving,
+                active_required=("pytest",), timeout_per_pr=60, batch_size=4,
+                target_now=self.now, chatgpt_eval_cmd=None, approval_issue=None,
+                session_db=None, ejected=ejected_log,
+                push_staging_fn=lambda: None, wait_for_checks_fn=lambda *_a, **_kw: (True, []),
+                verify_review_evidence_fn=lambda *_a, **_kw: (True, "OK"),
+                session_verifier=None, verify_owner_session_fn=lambda *_a, **_kw: (True, "OK"),
+                run_owner_approval_gate_fn=lambda *_a, **_kw: ("a" * 40, [], None, [], [], "A"),
+                on_promotion_started=lambda: None, write_tx_checkpoint_fn=lambda *_a, **_kw: None,
+                clear_tx_checkpoint_fn=lambda *_a, **_kw: None, run_phase2_promotion_fn=lambda *_a, **_kw: "v1",
+                promote_fn=lambda *_a, **_kw: fake_split,
+            )
+        self.assertEqual([pr for pr, _ in gh.ejected_calls], [963])
+        self.assertEqual([pr for pr, _ in gh.comments], [961])
+
+    def test_release_train_direct_script_import_classify_retry_outcome(self) -> None:
+        """Running release_train.py directly (sys.path[0]=scripts/ci) must import classify_retry_outcome cleanly."""
+        import subprocess
+        script = (
+            "import sys; sys.path = ['scripts/ci'] + [p for p in sys.path if p not in ('', '.')]; "
+            "from release_train_turbo import classify_retry_outcome; "
+            "r = classify_retry_outcome(status='blocked', promoted=False, error_type='CIQueueTimeoutError', blocking_reason='timeout'); "
+            "assert r[0] == 'blocked_transient'"
+        )
+        proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, f"Direct script import failed: {proc.stderr}")
 
 if __name__ == "__main__":
     unittest.main()

@@ -146,6 +146,7 @@ def isolate_and_replay_remaining_prs(
     exclude_refs: Sequence[str] = (),
     promoted_patch_ids: Optional[Set[str]] = None,
     convergence_ref: Optional[str] = None,
+    cascade_skipped_out: Optional[List[Dict[str, Any]]] = None,
 ) -> Tuple[str, List[Any]]:
     """Filter `rejected_prs` and replay surviving PR commits on a unique temporary local branch."""
     clean_base = _require_hex40(base_sha, "base_sha")
@@ -180,6 +181,30 @@ def isolate_and_replay_remaining_prs(
         current_sha = clean_base
         replayed_candidates: List[Any] = []
         rejected_label = ", ".join(f"#{n}" for n in sorted(rejected_set))
+        run_git = lambda git_args: _run_git(repo_dir, git_args)
+        base_conflict = False
+        base_conflict_set: set[str] = set()
+        if convergence_ref:
+            initial_conflict, initial_files = merge_tree_conflicts(convergence_ref, clean_base, run_git)
+            if initial_conflict is None:
+                raise RuntimeError("Fail-Closed: merge-tree convergence check unavailable")
+            base_conflict = bool(initial_conflict)
+            base_conflict_set = set(initial_files) if base_conflict else set()
+
+        def _reset_to_current_sha(pr_num: int) -> None:
+            _run_git(repo_dir, ["cherry-pick", "--abort"])
+            rst = _run_git(repo_dir, ["reset", "--hard", current_sha])
+            if rst.returncode != 0:
+                raise RuntimeError(
+                    f"Fail-Closed: cannot reset temporary isolation branch after skipping PR #{pr_num}: {rst.stderr.strip()}"
+                )
+            verify_head = _run_git(repo_dir, ["rev-parse", "HEAD"])
+            if verify_head.returncode != 0 or verify_head.stdout.strip() != current_sha:
+                raise RuntimeError(
+                    f"Fail-Closed: temporary isolation branch HEAD mismatch after skipping PR #{pr_num}: "
+                    f"expected {current_sha}, got {verify_head.stdout.strip() or verify_head.stderr.strip()}"
+                )
+
         for cand in surviving:
             commits, resolve_err = resolve_candidate_commits(repo_dir, cand, clean_base, exclude_refs=exclude_refs)
             if resolve_err:
@@ -202,8 +227,21 @@ def isolate_and_replay_remaining_prs(
                     conflict_chain=[{"pr_number": cand.pr_number, "sha": cand.sha, "reason": "no_replayable_commits"}],
                 )
             payload = [{"commit": {"sha": csha}, "pr_number": int(cand.pr_number)} for csha in commits]
-            _replayed, replay_bad = replay_verified_commits(payload, lambda git_args: _run_git(repo_dir, git_args))
+            _replayed, replay_bad = replay_verified_commits(payload, run_git)
             if replay_bad:
+                if cascade_skipped_out is not None:
+                    _reset_to_current_sha(int(cand.pr_number))
+                    bad_desc = "; ".join(
+                        f"{str(it.get('commit') or cand.sha)[:12]}: {str(it.get('reason') or 'replay_failed')}"
+                        for it in replay_bad
+                    )
+                    cascade_skipped_out.append({
+                        "pr_number": int(cand.pr_number),
+                        "sha": str(cand.sha),
+                        "stage": "owner_reject_cascade",
+                        "reason": f"cascade_replay_conflict({rejected_label}): {bad_desc}",
+                    })
+                    continue
                 chain = [
                     {
                         "pr_number": int(item.get("number") or cand.pr_number),
@@ -221,15 +259,37 @@ def isolate_and_replay_remaining_prs(
             head_proc = _run_git(repo_dir, ["rev-parse", "HEAD"])
             if head_proc.returncode != 0:
                 raise RuntimeError(f"Fail-Closed: cannot read HEAD after replaying PR #{cand.pr_number}: {head_proc.stderr.strip()}")
-            current_sha = _require_hex40(head_proc.stdout, f"isolated replay head for PR #{cand.pr_number}")
-            replayed_candidates.append(cand)
-        if convergence_ref and current_sha != clean_base:
-            run_git = lambda git_args: _run_git(repo_dir, git_args)
-            base_conflict, _ = merge_tree_conflicts(convergence_ref, clean_base, run_git)
-            if base_conflict is False:
-                has_conflict, conflict_files = merge_tree_conflicts(convergence_ref, current_sha, run_git)
+            new_sha = _require_hex40(head_proc.stdout, f"isolated replay head for PR #{cand.pr_number}")
+            if convergence_ref and cascade_skipped_out is not None:
+                has_conflict, conflict_files = merge_tree_conflicts(convergence_ref, new_sha, run_git)
+                if has_conflict is None:
+                    raise RuntimeError(
+                        f"Fail-Closed: merge-tree convergence check unavailable after replaying PR #{cand.pr_number}"
+                    )
                 if has_conflict:
-                    detail = f": {', '.join(conflict_files[:5])}" if conflict_files else ""
+                    new_conflicts = [f for f in conflict_files if f not in base_conflict_set]
+                    if not base_conflict or new_conflicts:
+                        _reset_to_current_sha(int(cand.pr_number))
+                        shown_files = new_conflicts if base_conflict else conflict_files
+                        detail = f": {', '.join(shown_files[:5])}" if shown_files else ""
+                        cascade_skipped_out.append({
+                            "pr_number": int(cand.pr_number),
+                            "sha": str(cand.sha),
+                            "stage": "owner_reject_cascade",
+                            "reason": f"merge_back_conflict_with_release_branch{detail}",
+                        })
+                        continue
+            current_sha = new_sha
+            replayed_candidates.append(cand)
+        if convergence_ref and current_sha != clean_base and cascade_skipped_out is None:
+            has_conflict, conflict_files = merge_tree_conflicts(convergence_ref, current_sha, run_git)
+            if has_conflict is None:
+                raise RuntimeError("Fail-Closed: merge-tree convergence check unavailable for isolated replay")
+            if has_conflict:
+                new_conflicts = [f for f in conflict_files if f not in base_conflict_set]
+                if not base_conflict or new_conflicts:
+                    shown_files = new_conflicts if base_conflict else conflict_files
+                    detail = f": {', '.join(shown_files[:5])}" if shown_files else ""
                     chain = [
                         {
                             "pr_number": int(c.pr_number),

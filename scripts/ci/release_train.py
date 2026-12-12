@@ -370,7 +370,7 @@ def run_release_train(
             promoted=promoted, main_sha=main_sha, last_good_sha=last_good_sha,
             approval_decision=approval_decision, ejected=ejected,
         )
-        from scripts.ci.release_train_turbo import classify_retry_outcome
+        from release_train_turbo import classify_retry_outcome
         retry_class, retry_after_seconds, blocker_kind = classify_retry_outcome(
             status=run_state,
             promoted=promoted,
@@ -527,7 +527,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             release_date=args.release_date, max_commits=resolve_max_commits(args.max_commits),
         )
     except IntegrationAuditBlockedError as exc:
-        from scripts.ci.release_train_turbo import classify_retry_outcome
+        from release_train_turbo import classify_retry_outcome
         retry_class, retry_after_seconds, blocker_kind = classify_retry_outcome(
             status="blocked", promoted=False, error_type="IntegrationAuditBlockedError", blocking_reason=str(exc),
         )
@@ -538,7 +538,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         }, ensure_ascii=False, indent=2))
         return BLOCKED_EXIT_CODE
     except CIQueueTimeoutError as exc:
-        from scripts.ci.release_train_turbo import classify_retry_outcome
+        from release_train_turbo import classify_retry_outcome
         retry_class, retry_after_seconds, blocker_kind = classify_retry_outcome(
             status="blocked", promoted=False, error_type="CIQueueTimeoutError", blocking_reason=str(exc),
         )
@@ -556,7 +556,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         }, ensure_ascii=False, indent=2))
         return BLOCKED_EXIT_CODE
     except RateLimitExceededError as exc:
-        from scripts.ci.release_train_turbo import classify_retry_outcome
+        from release_train_turbo import classify_retry_outcome
         retry_class, retry_after_seconds, blocker_kind = classify_retry_outcome(
             status="blocked", promoted=False, error_type="RateLimitExceededError",
             blocking_reason=str(exc), wait_seconds=exc.wait_seconds,
