@@ -10,14 +10,15 @@ from datetime import date, datetime
 from pathlib import Path
 import sys
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
-try:
-    from scripts.ci import _release_train_integration_helpers as _int_helpers
-except ImportError:  # pragma: no cover
-    import _release_train_integration_helpers as _int_helpers  # type: ignore[no-redef]
 
 _CI_DIR = str(Path(__file__).resolve().parent)
 if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
+
+try:
+    from scripts.ci import _release_train_integration_helpers as _int_helpers
+except ImportError:  # pragma: no cover
+    import _release_train_integration_helpers as _int_helpers  # type: ignore[no-redef]
 
 from release_train_git_utils import merge_tree_conflicts as _merge_tree_conflicts, replay_verified_commits
 
