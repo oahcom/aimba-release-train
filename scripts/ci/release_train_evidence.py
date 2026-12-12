@@ -14,15 +14,21 @@ if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
 import release_approval as ra
+from release_train_eleven_questions import prompt_requires_eleven_questions
 from release_train_evidence_schema import (
-    CANONICAL_EVIDENCE_FIELDS, DEFAULT_SCHEMA_V2_CUTOFF_UTC, EVIDENCE_SCHEMA_V1, EVIDENCE_SCHEMA_V2,
-    HEX40_RE, HEX_SHA_RE, LATEST_EVIDENCE_SCHEMA_VERSION, NON_CHATGPT_WORKER_RE, REVIEW_PROMPT_INTENT_RE,
-    SCHEMA_CUTOFF_ENV_VAR, SHA256_HEX_RE, UUID_SESSION_RE, build_session_verifier_evidence,
-    find_sha_bound_send_turn, get_schema_version_cutoffs, render_review_evidence_marker,
-    resolve_required_schema_version, sha256_text, validate_reviewer_prompt_bindings,
+    ALLOWED_REVIEW_PROVIDERS, CANONICAL_EVIDENCE_FIELDS, CHATGPT_REVIEW_PROVIDERS,
+    DEFAULT_SCHEMA_V2_CUTOFF_UTC, EVIDENCE_SCHEMA_V1, EVIDENCE_SCHEMA_V2, GEMINI_REVIEWER_RE,
+    GEMINI_REVIEW_PROVIDERS, HEX40_RE, HEX_SHA_RE, LATEST_EVIDENCE_SCHEMA_VERSION,
+    NON_CHATGPT_WORKER_RE, REVIEW_PROMPT_INTENT_RE, SCHEMA_CUTOFF_ENV_VAR, SHA256_HEX_RE,
+    UUID_SESSION_RE, build_session_verifier_evidence, find_sha_bound_send_turn,
+    get_schema_version_cutoffs, is_gemini_review_provider, normalize_review_provider,
+    render_review_evidence_marker, resolve_required_schema_version, resolve_reviewer_providers,
+    sha256_text, validate_reviewer_prompt_bindings,
     validate_reviewer_receipt_digests, validate_schema_version_and_v2_fields, validate_session_ids,
+    verify_review_sessions_with_providers,
+    _GLOBAL_CONFLICT_RE, _HARD_VETO_RE, _NARRATIVE_CONFLICT_RE,
+    _crbo, _evcb, _has_global_conflict, _has_hard_veto, _rsr, _vrbo,
 )
-from release_train_forward_fix import parse_supersedes_commits, verify_supersedes_prompt_binding
 
 REVIEW_EVIDENCE_RE = re.compile(r"<!--\s*AIMBA_REVIEW_EVIDENCE:\s*(\{.*?\})\s*-->")
 DEFAULT_SESSION_DB = "/var/lib/so-mcp/work-items.sqlite3"
@@ -39,22 +45,14 @@ _VERDICT_KV_LINE_RE = re.compile(
     re.IGNORECASE,
 )
 _NARRATIVE_SUMMARY_KV_LINE_RE = re.compile(
-    r"^\s*(?:[#>*_\-\s]*)(?:decision|status|conclusion|结论)[*_\s]*[:：]\s*(.+?)\s*$",
+    r"^\s*(?:[#>*_\-\s]*)(?:decision|status|conclusion|recommendation|outcome|结论)[*_\s]*[:：]\s*(.+?)\s*$",
     re.IGNORECASE,
 )
 _LEADING_VERDICT_TOKEN_RE = re.compile(
     r"^(?:(?:APPROVE|REJECT|REJECTED|REQUEST_CHANGES|CHANGES_REQUESTED|ACCEPT_WITH_CHANGES|NEEDS_CHANGES|NOT_APPROVE|NO_APPROVE|BLOCK|BLOCKED|DENY|DENIED|HOLD|DISAPPROVED|FAIL|FAILED)(?=$|[\s*:：,，;；.。!！()（）【】/—–]|_+(?=$|[\s*:：,，;；.。!！()（）【】/—–]))|(?:REJECTED|BLOCKED|FAILED|DENY|DENIED|HOLD|REQUEST_CHANGES|CHANGES_REQUESTED|NOT_APPROVE|NO_APPROVE|DISAPPROVED)-|APPROVE-(?:with|but|if|pending|conditional)\b)",
     re.IGNORECASE,
 )
-_NARRATIVE_CONFLICT_RE = re.compile(
-    r"(?:(?<![A-Za-z])(?:request(?:ing)?[\s_-]+changes|changes[\s_-]+requested|accept[\s_-]+with[\s_-]+changes|needs[\s_-]+changes|not[\s_-]+approve(?:d)?|no[\s_-]+approve|disapprov(?:e|es|ed|ing|al)|conditional(?:ly)?[\s_-]+approv\w*|reject(?:s|ed|ing)?|(?:is|are|remains?|still|currently)\s+blocked|blocked\s+(?:by|pending|until|on|due\s+to|because)|(?:do\s+not|don't|cannot|can't)\s+merge|cannot\s+proceed|prohibited)(?=$|[^A-Za-z])|驳回|打回|退回修改|需修改|需要修改|不通过|拒绝|有条件通过|有条件批准|暂不合入|不同意|否决|被阻塞|仍阻塞|存在阻塞|受阻)",
-    re.IGNORECASE,
-)
 _VERDICT_JSON_RE = re.compile(r'"(?:final[\s_-]+)?verdict"\s*:\s*"([^"]+)"', re.IGNORECASE)
-_GLOBAL_CONFLICT_RE = re.compile(
-    r"(?:\b(?:cannot\s+approve|do\s+not\s+approve|don't\s+approve|not\s+approved|unable\s+to\s+approve|(?:do\s+not|don't|cannot|can't)\s+merge|accept_with_changes|changes_requested|approval\s+(?:(?:is|was|remains|has\s+been)\s+)?(?:conditional|contingent|subject\s+to|revoked|withdrawn|rescinded)|(?:conditional|revoked|withdrawn|rescinded)\s+approval|conditionally\s+approved|not\s+an\s+unconditional\s+approval|(?:do\s+not|don't|cannot|can't|would\s+not|wouldn't|unable\s+to|not)\s+recommend(?:ing)?\s+approv\w*|recommend\s+against\s+approv\w*|approval\s+is\s+not\s+recommended|oppose\s+approv\w*)\b|不予批准|不能批准|不予通过|拒绝合入|驳回发布|有条件批准|有条件通过|暂不合入)",
-    re.IGNORECASE,
-)
 _STANDALONE_VERDICT_TOKENS = frozenset({
     "APPROVE",
     "REJECT",
@@ -89,7 +87,8 @@ def parse_strict_final_verdict(reply_text: str) -> Tuple[bool, str]:
         return False, "empty review reply"
 
     stripped_code = _strip_markdown_code(reply_text)
-    if _GLOBAL_CONFLICT_RE.search(stripped_code):
+    vcb = _evcb(stripped_code, _VERDICT_JSON_RE, _VERDICT_KV_LINE_RE, _NARRATIVE_SUMMARY_KV_LINE_RE, _LEADING_VERDICT_TOKEN_RE, _STANDALONE_VERDICT_TOKENS, _normalize_verdict_value)
+    if _has_hard_veto(stripped_code) or (vcb and _has_global_conflict(vcb)):
         return False, "global negative or conditional verdict phrase detected"
 
     declarations: List[str] = []
@@ -138,6 +137,7 @@ def _resolve_verified_raw_reply(
     expected_sha256: str,
     res_obj: Dict[str, Any],
     evidence: Dict[str, str],
+    con: Optional[sqlite3.Connection] = None,
 ) -> Tuple[Optional[str], str]:
     """Resolve raw reply text from a verifiable source and require exact SHA256 match (Fail-Closed)."""
     archive_path = str(res_obj.get("archive_path") or "").strip()
@@ -152,6 +152,10 @@ def _resolve_verified_raw_reply(
         if hashlib.sha256(reply_bytes).hexdigest() != expected_sha256:
             return None, f"{role} {sid} archive SHA256 tampered"
         return reply_bytes.decode("utf-8", errors="replace"), "archive_path"
+
+    snap_reply = _rsr(db_path, sid, expected_sha256, con=con)
+    if snap_reply is not None:
+        return snap_reply, "conversation_snapshot"
 
     conv_log = db_path.parent / "chatgpt-session-ops" / "logs" / "conversations" / f"{sid}.jsonl"
     if conv_log.is_file():
@@ -170,32 +174,6 @@ def _resolve_verified_raw_reply(
         except (OSError, json.JSONDecodeError):
             pass
 
-    if db_path.is_file():
-        try:
-            snap_con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
-            try:
-                snap_row = snap_con.execute(
-                    "SELECT messages_json FROM chatgpt_conversation_snapshots WHERE conversation_id = ? LIMIT 1",
-                    (sid,),
-                ).fetchone()
-            finally:
-                snap_con.close()
-            if snap_row and snap_row[0]:
-                msgs = json.loads(snap_row[0])
-                if isinstance(msgs, list):
-                    for msg in reversed(msgs):
-                        if not isinstance(msg, dict):
-                            continue
-                        if str(msg.get("role") or "").lower() != "assistant":
-                            continue
-                        candidate = msg.get("content")
-                        if isinstance(candidate, str) and candidate:
-                            if hashlib.sha256(candidate.encode("utf-8")).hexdigest() == expected_sha256:
-                                print(f"WARNING: {role} {sid} raw reply resolved via fallback=conversation_snapshot (sha256={expected_sha256[:12]})", file=sys.stderr)
-                                return candidate, "conversation_snapshot"
-        except (sqlite3.Error, json.JSONDecodeError):
-            pass
-
     inline_reply = evidence.get(f"{role}_reply")
     if isinstance(inline_reply, str) and inline_reply:
         if hashlib.sha256(inline_reply.encode("utf-8")).hexdigest() != expected_sha256:
@@ -207,7 +185,7 @@ def _resolve_verified_raw_reply(
 
 
 _PROMPT_EXPLICIT_OWNER_RE = re.compile(
-    r"(?:^\s*[-*#]*\s*Role\s*:\s*Owner\s+([A-I])\b|^\s*owner\s*:\s*([A-I])\b)",
+    r"(?:^\s*[-*#]*\s*Role\s*:\s*Owner\s+([A-K])\b|^\s*owner\s*:\s*([A-K])\b)",
     re.IGNORECASE | re.MULTILINE,
 )
 
@@ -261,6 +239,12 @@ def verify_owner_session_in_sqlite(
             from release_train_common import extract_single_turn_gemini_create_row
             rows = extract_single_turn_gemini_create_row(cs_rows, total_sends)
             if rows is None:
+                for b in (x for st, a, r in cs_rows if st == "succeeded" for x in (a, r)):
+                    try: o = json.loads(b or "{}")
+                    except (json.JSONDecodeError, TypeError, UnicodeDecodeError):
+                        return False, f"owner session {session_id} has corrupt/non-dict session.create record"
+                    if not isinstance(o, dict): return False, f"owner session {session_id} has corrupt/non-dict session.create record"
+                    if str(o.get("provider") or "").strip().lower() == "gemini": return False, f"owner session {session_id} gemini provider must be single-turn session.create with 0 session.send turns (found {total_sends})"
                 if total_sends != 1:
                     return False, f"owner session {session_id} must have exactly 1 cold-start session.send turn (found {total_sends})"
                 rows = con.execute(
@@ -276,7 +260,7 @@ def verify_owner_session_in_sqlite(
                 try:
                     args_obj = json.loads(raw_args or "{}")
                     res_obj = json.loads(raw_res or "{}")
-                except json.JSONDecodeError:
+                except (json.JSONDecodeError, TypeError, UnicodeDecodeError):
                     continue
                 if not isinstance(args_obj, dict) or not isinstance(res_obj, dict):
                     continue
@@ -305,6 +289,7 @@ def verify_owner_session_in_sqlite(
                 expected_sha256=r_sha,
                 res_obj=latest_res_obj,
                 evidence={"owner_reply": comment_body},
+                con=con,
             )
             if reply_text is None:
                 return False, src_or_err
@@ -314,6 +299,7 @@ def verify_owner_session_in_sqlite(
                 expected_sha=release_sha,
                 expected_session_id=session_id,
                 require_expected_session_id=True,
+                require_eleven_questions=prompt_requires_eleven_questions(latest_prompt),
             )
             if real_approval is None:
                 return False, f"owner session {session_id} real reply approval parse failed: {parse_reason}"
@@ -356,25 +342,27 @@ def find_verified_owner_session_in_sqlite(
         con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
         try:
             cur = con.execute(
-                "SELECT operation, conversation_id, status, arguments_json, result_json FROM chatgpt_jobs "
-                "WHERE operation IN ('session.send', 'session.create') ORDER BY rowid DESC"
+                "SELECT rowid, operation, conversation_id, status, arguments_json, result_json FROM chatgpt_jobs "
+                "WHERE operation IN ('session.send', 'session.create') AND arguments_json IS NOT NULL "
+                "AND arguments_json != '' AND (instr(lower(CAST(arguments_json AS TEXT)), ?) > 0 "
+                "OR instr(lower(CAST(arguments_json AS TEXT)), 'owner') > 0 OR instr(CAST(arguments_json AS TEXT), char(92) || 'u') > 0) "
+                "ORDER BY rowid DESC",
+                (release_sha[:7].lower(),),
             )
-            for op, raw_sid, status, raw_args, raw_res in cur:
-                if raw_args is None or raw_args == "" or raw_args == b"":
-                    if op == "session.send":
-                        return None
-                    continue
+            for row_id, op, raw_sid, status, raw_args, raw_res in cur:
                 try:
-                    args_obj = json.loads(raw_args)
+                    args_obj = json.loads(raw_args) if raw_args not in (None, "", b"") else None
                 except (json.JSONDecodeError, TypeError, UnicodeDecodeError):
-                    if op == "session.send":
-                        return None
-                    continue
+                    args_obj = None
                 if not isinstance(args_obj, dict):
-                    if op == "session.send":
+                    raw_text = (raw_args.decode("utf-8", errors="ignore") if isinstance(raw_args, (bytes, bytearray)) else str(raw_args or "")).replace("\\r\\n", "\n").replace("\\n", "\n")
+                    if _crbo(raw_text, oid, release_sha):
+                        print(f"WARNING: fail-closed corrupt owner {oid} rowid={row_id}", file=sys.stderr)
                         return None
+                    print(f"WARNING: skipping corrupt/non-dict arguments_json rowid={row_id}", file=sys.stderr)
                     continue
                 if op == "session.create" and str(args_obj.get("prompt") or "").strip().lower() in ("", "ping"):
+                    if _vrbo(args_obj, oid, release_sha): return None
                     continue
                 prompt_text = str(args_obj.get("prompt") or "")
                 if (
@@ -382,13 +370,15 @@ def find_verified_owner_session_in_sqlite(
                     or hashlib.sha256(prompt_text.encode("utf-8")).hexdigest() != prompt_sha
                     or not _owner_prompt_matches(prompt_text, oid)
                 ):
+                    if _vrbo(args_obj, oid, release_sha):
+                        return None
                     continue
                 sid = str(raw_sid or "").strip()
                 if status != "succeeded" or not UUID_SESSION_RE.match(sid):
                     return None
                 try:
                     res_obj = json.loads(raw_res or "{}")
-                except json.JSONDecodeError:
+                except (json.JSONDecodeError, TypeError, UnicodeDecodeError):
                     return None
                 if not isinstance(res_obj, dict):
                     return None
@@ -396,13 +386,14 @@ def find_verified_owner_session_in_sqlite(
                 if res_obj.get("reply_state") != "captured" or not res_obj.get("receipt_durable") or not r_sha:
                     return None
                 reply_text, _ = _resolve_verified_raw_reply(
-                    db_path=db_path, role="owner", sid=sid, expected_sha256=r_sha, res_obj=res_obj, evidence={},
+                    db_path=db_path, role="owner", sid=sid, expected_sha256=r_sha, res_obj=res_obj, evidence={}, con=con,
                 )
                 if reply_text is None:
                     return None
                 parsed, _ = ra.parse_owner_approval(
                     reply_text, expected_owner=oid, expected_sha=release_sha,
                     expected_session_id=sid, require_expected_session_id=True,
+                    require_eleven_questions=prompt_requires_eleven_questions(prompt_text),
                 )
                 if parsed is None:
                     return None
@@ -454,12 +445,6 @@ def extract_reviewer_receipt_from_sqlite(
     )
     if not ok_prompt:
         return None, prompt_err
-    ok_sup, sup_err = verify_supersedes_prompt_binding(
-        latest_prompt_text, supersedes_commits or (), role=role, sid=sid,
-        integration_commit_sha=(integration_commit_sha or None),
-    )
-    if not ok_sup:
-        return None, sup_err
     actual_p_sha, r_sha, digest_err = validate_reviewer_receipt_digests(
         latest_prompt_text, latest_res_obj, role=role, sid=sid,
         expected_prompt_sha256=expected_prompt_sha256, expected_reply_sha256=expected_reply_sha256,
@@ -469,6 +454,7 @@ def extract_reviewer_receipt_from_sqlite(
     reply_text, src_or_err = _resolve_verified_raw_reply(
         db_path=db_path, role=role, sid=sid, expected_sha256=r_sha,
         res_obj=latest_res_obj, evidence={f"{role}_reply": inline_reply} if inline_reply else {},
+        con=con,
     )
     if reply_text is None:
         return None, src_or_err
@@ -483,44 +469,14 @@ def make_sqlite_session_verifier(
 ) -> Callable[[Dict[str, str], str], Tuple[bool, str]]:
     """Return a read-only end-to-end provenance verifier against so-mcp SQLite (mode=ro, zero writes)."""
     def _verify(evidence: Dict[str, str], head_sha: str) -> Tuple[bool, str]:
-        worker, rev1, rev2 = evidence.get("worker_session", ""), evidence.get("reviewer_1", ""), evidence.get("reviewer_2", "")
-        ok_ids, id_reason, worker_is_uuid = validate_session_ids(worker, rev1, rev2)
-        if not ok_ids:
-            return False, id_reason
-        if not db_path.is_file():
-            return False, f"session provenance DB missing at {db_path}"
-        ev_pr_raw = str(evidence.get("pr_number") or "").strip()
-        ev_pr_num = int(ev_pr_raw) if ev_pr_raw.isdigit() else None
-        target_repo = str(evidence.get("repo") or "").strip() or (repo or "").strip()
-        try:
-            con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
-            try:
-                if worker_is_uuid and not con.execute(
-                    "SELECT 1 FROM chatgpt_jobs WHERE conversation_id = ? AND operation = 'session.send' AND status = 'succeeded' LIMIT 1",
-                    (worker,),
-                ).fetchone():
-                    return False, f"worker_session {worker} has no succeeded execution record in so-mcp"
-                reply_digests: Dict[str, str] = {}
-                for role, sid in (("reviewer_1", rev1), ("reviewer_2", rev2)):
-                    receipt, reason = extract_reviewer_receipt_from_sqlite(
-                        con, db_path, role=role, sid=sid, head_sha=head_sha,
-                        pr_number=ev_pr_num, repo=target_repo or None,
-                        supersedes_commits=evidence.get("supersedes_commits") or (),
-                        integration_commit_sha=evidence.get("integration_commit_sha") or None,
-                        expected_prompt_sha256=str(evidence.get(f"{role}_prompt_sha256") or "").strip(),
-                        expected_reply_sha256=str(evidence.get(f"{role}_reply_sha256") or "").strip(),
-                        inline_reply=str(evidence.get(f"{role}_reply") or ""),
-                    )
-                    if receipt is None:
-                        return False, reason
-                    reply_digests[role] = receipt["reply_sha256"]
-                if reply_digests["reviewer_1"] == reply_digests["reviewer_2"]:
-                    return False, "reviewer_1 and reviewer_2 share identical reply_sha256 (duplicated review output)"
-            finally:
-                con.close()
-        except sqlite3.Error as exc:
-            return False, f"session provenance DB read error: {exc}"
-        return True, "ok"
+        return verify_review_sessions_with_providers(
+            evidence,
+            head_sha,
+            db_path=db_path,
+            repo=repo,
+            extract_sqlite_fn=extract_reviewer_receipt_from_sqlite,
+            strict_verdict_fn=parse_strict_final_verdict,
+        )
     return _verify
 
 
@@ -567,21 +523,36 @@ def verify_review_evidence(
             if len({worker.lower(), rev1.lower(), rev2.lower()}) != 3:
                 first_failure = first_failure or "worker_session, reviewer_1, and reviewer_2 must all be distinct"
                 continue
-            ok_schema, schema_err = validate_schema_version_and_v2_fields(obj, head_sha, required_ver, strict_verdict_fn=parse_strict_final_verdict)
+            norm_provider, prov1, prov2, prov_err = resolve_reviewer_providers(
+                obj.get("review_provider"),
+                obj.get("reviewer_1_provider"),
+                obj.get("reviewer_2_provider"),
+            )
+            if norm_provider is None:
+                first_failure = first_failure or prov_err
+                continue
+            effective_required_ver = required_ver
+            if is_gemini_review_provider(prov1) or is_gemini_review_provider(prov2):
+                ok_ids, id_reason, _ = validate_session_ids(
+                    worker, rev1, rev2,
+                    review_provider=norm_provider,
+                    reviewer_1_provider=prov1,
+                    reviewer_2_provider=prov2,
+                )
+                if not ok_ids:
+                    first_failure = first_failure or id_reason
+                    continue
+                effective_required_ver = max(required_ver, EVIDENCE_SCHEMA_V2)
+            ok_schema, schema_err = validate_schema_version_and_v2_fields(
+                obj, head_sha, effective_required_ver, strict_verdict_fn=parse_strict_final_verdict,
+            )
             if not ok_schema:
                 first_failure = first_failure or schema_err
-                continue
-            sup_shas, sup_err = parse_supersedes_commits(obj.get("supersedes_commits"), self_sha=head_sha)
-            if sup_err is not None:
-                first_failure = first_failure or sup_err
-                continue
-            if sup_shas and session_verifier is None:
-                first_failure = first_failure or "supersedes_commits requires session_verifier to prove dual-SHA 2/2 review binding"
                 continue
             if session_verifier is not None:
                 ev_map = build_session_verifier_evidence(
                     obj, worker=worker, rev1=rev1, rev2=rev2, pr_number=pr_number,
-                    repo=repo, sup_shas=sup_shas, integration_commit_sha=integration_commit_sha,
+                    repo=repo, sup_shas=(), integration_commit_sha=integration_commit_sha,
                 )
                 ok_s, s_reason = session_verifier(ev_map, head_sha)
                 if not ok_s:

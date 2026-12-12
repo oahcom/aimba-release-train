@@ -456,9 +456,15 @@ class Phase1LockDecoupleBareGitE2ETests(unittest.TestCase):
         self.assertEqual(self._remote_ref("refs/heads/main"), res.promoted_main)
         self.assertIn("good.txt", self._tree_files(res.promoted_main))
         self.assertNotIn("rejected.txt", self._tree_files(res.promoted_main))
-        # Unpromoted PR #502 commit MUST be preserved on bare origin/<today_branch> (no force-push overwrite).
-        self.assertEqual(self._remote_ref(f"refs/heads/{self.today}"), original_today_head)
-        self.assertIn("rejected.txt", self._tree_files(original_today_head))
+        # Unpromoted PR #502 commit MUST be preserved on bare origin/<today_branch> while converging with main via merge.
+        today_head = self._remote_ref(f"refs/heads/{self.today}")
+        self.assertIn("rejected.txt", self._tree_files(today_head))
+        self.assertIn("good.txt", self._tree_files(today_head))
+        parents = subprocess.run(
+            ["git", "--git-dir", str(self.bare), "rev-list", "--parents", "-n", "1", today_head],
+            capture_output=True, text=True, check=True,
+        ).stdout.split()[1:]
+        self.assertEqual(parents, [original_today_head, res.promoted_main])
         self.assertEqual(self.gh.protections, [(self.today, True), (self.today, False)])
         self.assertIsNone(_load_tx_checkpoint(self.lock_path))
 

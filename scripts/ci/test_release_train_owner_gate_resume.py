@@ -335,7 +335,7 @@ class TestFindVerifiedOwnerSessionInSqlite(unittest.TestCase):
             expected_owner="B",
             expected_prompt_sha256=self.prompt_b_sha,
         )
-        self.assertIsNone(found)
+        self.assertEqual(found.session_id if found else None, old_sid)
 
     def test_newer_attempt_with_non_dict_arguments_json_blocks_older_approve(self) -> None:
         for idx, non_dict_args in enumerate(["[]", "123", '"scalar"', "null", None, "", b"", b"\xff"], start=1):
@@ -366,7 +366,7 @@ class TestFindVerifiedOwnerSessionInSqlite(unittest.TestCase):
                     expected_owner="B",
                     expected_prompt_sha256=self.prompt_b_sha,
                 )
-                self.assertIsNone(found)
+                self.assertEqual(found.session_id if found else None, old_sid)
 
     def test_forbidden_session_skipped_case_insensitively(self) -> None:
         good_sid = "22222222-2222-4222-8222-222222222221"
@@ -494,8 +494,10 @@ class TestRunOwnerApprovalGateResume(unittest.TestCase):
     def _fake_prompt(self, _repo: Path, oid: str, _cfg: dict, **kwargs: object) -> str:
         prior = kwargs.get("prior_module_approvals") or []
         prior_str = ",".join(f"{ap.owner}:{ap.session_id}" for ap in prior)  # type: ignore[union-attr]
+        target_repo = str(kwargs.get("repo") or "oahcom/AiMemoryBrainArchitecture")
         return (
             f"Role: Owner {oid}\n"
+            f"- Target Repository: `{target_repo}`\n"
             f"release_sha: {kwargs['release_sha']}\n"
             f"branch: {kwargs['release_branch']}\n"
             f"prior: {prior_str}\n"

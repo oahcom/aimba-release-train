@@ -17,7 +17,11 @@ sys.modules.setdefault("scripts.ci.release_train_selection_replay", sys.modules[
 
 from release_train_common import IntegrationLookupCache, extract_pr_comment_bodies
 from release_train_evidence_schema import normalize_timestamp_field
-from release_train_forward_fix import enforce_atomic_max_commits_prefix, fetch_tail_commit_comments
+from release_train_issue_close import (
+    _parse_closing_issue_refs,
+    make_github_issue_verifier,
+    verify_pr_issue_binding,
+)
 from release_train_integration import (
     IntegrationAuditBlockedError,
     _parse_release_branch_date,
@@ -162,7 +166,14 @@ def _compute_verbatim_patch_id(gh: Any, tmpdir: str, sha: str, patch_ids: Dict[s
     return patch_ids[sha]
 
 
-def _find_already_replayed_shas(gh: Any, tmpdir: str, main_sha: str, mb_target: str) -> set[str]:
+def _find_already_replayed_shas(
+    gh: Any,
+    tmpdir: str,
+    main_sha: str,
+    mb_target: str,
+    *,
+    candidate_shas: Optional[set[str]] = None,
+) -> set[str]:
     """Identify original commit SHAs already cherry-picked verbatim onto main_sha."""
     already_replayed_shas: set[str] = set()
     merge_base = gh._run(["git", "merge-base", main_sha, mb_target], cwd=tmpdir).strip()
@@ -176,6 +187,8 @@ def _find_already_replayed_shas(gh: Any, tmpdir: str, main_sha: str, mb_target: 
     for replayed_sha in main_replay_shas:
         message = gh._run(["git", "show", "-s", "--format=%B", replayed_sha], cwd=tmpdir)
         for original_sha in _CHERRY_PICK_FOOTER_RE.findall(message):
+            if candidate_shas is not None and original_sha not in candidate_shas:
+                continue
             replayed_patch = _compute_verbatim_patch_id(gh, tmpdir, replayed_sha, patch_ids)
             if replayed_patch and replayed_patch == _compute_verbatim_patch_id(gh, tmpdir, original_sha, patch_ids):
                 already_replayed_shas.add(original_sha)
@@ -223,24 +236,12 @@ def _slice_and_verify_batch_prefix(
     is_bridge: Callable[[str], bool],
     batch_state: Optional[Dict[str, Any]],
 ) -> Tuple[List[str], bool, Optional[str]]:
-    """Filter out already-replayed commits, enforce atomic max_commits prefix, and record batch_state."""
+    """Filter out already-replayed commits, enforce max_commits prefix, and record batch_state."""
     commit_shas = [sha for sha in raw_commit_shas if sha not in already_replayed_shas]
     total_pending = len(commit_shas)
     partial_batch = effective_max > 0 and total_pending > effective_max
     if partial_batch:
-        commit_shas = enforce_atomic_max_commits_prefix(
-            commit_shas,
-            effective_max,
-            repo_dir=tmpdir,
-            fetch_commit_comments=lambda tail_sha: fetch_tail_commit_comments(
-                tail_sha,
-                get_subject=get_subject,
-                extract_pr_numbers=extract_pr_numbers_from_commits,
-                get_pr_metadata=get_pr_meta,
-                resolve_pr_number=resolve_pr_num,
-                is_zero_diff_bridge_commit=is_bridge,
-            ),
-        )
+        commit_shas = commit_shas[:effective_max]
         partial_batch = len(commit_shas) < total_pending
     cut_sha = commit_shas[-1] if partial_batch else None
     if cut_sha and not bridge_expanded:
@@ -262,6 +263,7 @@ def _verify_integrated_pr_evidence(
     tmpdir: str,
     verify_review_evidence_fn: Callable[..., Tuple[bool, str]],
     integration_sess_verifier: Any,
+    issue_verifier: Optional[Callable[[int], Tuple[bool, str]]] = None,
 ) -> Tuple[bool, str]:
     """Validate mergedAt, headRefOid, and rebased review evidence for one integrated PR."""
     merged_at = normalize_timestamp_field(meta.get("mergedAt"))
@@ -270,6 +272,16 @@ def _verify_integrated_pr_evidence(
     head = str(meta.get("headRefOid") or "").strip()
     if not head:
         return False, "PR metadata has no headRefOid"
+    issue_ok, issue_reason = verify_pr_issue_binding(
+        pr_number=int(meta.get("number") or 0),
+        title=str(meta.get("title") or ""),
+        body=str(meta.get("body") or ""),
+        closing_issue_refs=meta.get("closingIssuesReferences"),
+        repo_name=repo,
+        issue_verifier=issue_verifier if issue_verifier is not None else make_github_issue_verifier(gh),
+    )
+    if not issue_ok:
+        return False, issue_reason
     from release_train_integration_evidence import verify_rebased_review_evidence
 
     evidence_ok, evidence_reason, _verified_via = verify_rebased_review_evidence(
@@ -296,20 +308,28 @@ def _resolve_unverified_isolation(
     ejected: List[Dict[str, Any]],
     partial_batch: bool,
     batch_state: Optional[Dict[str, Any]],
+    has_candidate_prs: bool = False,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], bool]:
-    """Fail-Closed on unverified commits unless isolation is enabled and verified survivors remain."""
+    """Fail-Closed on unverified commits unless isolation is enabled and verified survivors or candidates remain."""
     if not unverified_integrated:
         return list(verified_integrated), [], partial_batch
-    if not isolate_unverified or not verified_integrated:
+    if not isolate_unverified or (not verified_integrated and not has_candidate_prs):
         raise IntegrationAuditBlockedError(unverified_integrated)
     from release_train_common import isolate_unverified_with_atomic_bundles
 
     kept_verified, isolated_unverified = isolate_unverified_with_atomic_bundles(
         verified_integrated, unverified_integrated, get_pr_meta=get_pr_meta, ejected=ejected,
+        allow_empty_verified=has_candidate_prs,
     )
-    if not kept_verified:
+    if not kept_verified and not has_candidate_prs:
         raise IntegrationAuditBlockedError(unverified_integrated)
     if batch_state is not None:
+        if not kept_verified:
+            batch_state["prefix_truncated"] = False
+            batch_state["deferred_unverified_commits"] = list(unverified_integrated)
+        else:
+            batch_state.setdefault("prefix_truncated", bool(batch_state.get("partial_batch")))
+        batch_state["has_isolated_commits"] = True
         batch_state["partial_batch"] = True
     return kept_verified, isolated_unverified, True
 
@@ -329,13 +349,15 @@ def _build_replayed_candidate_prs(
     today_branch: str,
     integrated_commit_shas_out: Optional[Dict[int, str]],
     candidate_cls: Any,
+    *,
+    repo_name: str = "",
 ) -> List[Any]:
     """Convert replayed integration records to CandidatePRs and populate commit SHA mapping."""
     integrated_prs: List[Any] = []
     for item in replayed_integrated:
         meta = item["pr_meta"]
         pr_num = int(meta["number"])
-        commit_sha = str((item.get("commit") or {}).get("sha") or "").strip()
+        commit_sha = str(item.get("replayed_sha") or (item.get("commit") or {}).get("sha") or "").strip()
         if commit_sha and integrated_commit_shas_out is not None:
             integrated_commit_shas_out[pr_num] = commit_sha
         integrated_prs.append(candidate_cls(
@@ -348,5 +370,139 @@ def _build_replayed_candidate_prs(
             checks=_extract_rollup_checks(meta.get("statusCheckRollup") or []),
             comments=extract_pr_comment_bodies(meta),
             base_branch=today_branch,
+            body=str(meta.get("body") or ""),
+            closing_issues=_parse_closing_issue_refs(meta.get("closingIssuesReferences"), repo_name),
         ))
     return integrated_prs
+
+
+def _audit_with_isolation_slot_budget(
+    gh: Any,
+    tmpdir: str,
+    main_sha: str,
+    raw_commit_shas: Sequence[str],
+    already_replayed_shas: set[str],
+    *,
+    effective_max: int,
+    bridge_expanded: bool,
+    isolate_unverified: bool,
+    get_subject: Callable[[str], str],
+    get_pr_meta: Callable[[int], Any],
+    resolve_pr_num: Callable[[str], Optional[int]],
+    is_bridge: Callable[[str], bool],
+    batch_state: Optional[Dict[str, Any]],
+    run_audit_fn: Callable[[Sequence[str]], Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]],
+) -> Tuple[List[str], bool, Optional[str], List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Extend prefix scan past isolated unverified commits so head-of-line bad commits never starve max_commits."""
+    commit_shas, partial_batch, cut_sha = _slice_and_verify_batch_prefix(
+        gh, tmpdir, main_sha, raw_commit_shas, already_replayed_shas,
+        effective_max=effective_max, bridge_expanded=bridge_expanded,
+        get_subject=get_subject, get_pr_meta=get_pr_meta,
+        resolve_pr_num=resolve_pr_num, is_bridge=is_bridge, batch_state=batch_state,
+    )
+    verified, unverified = run_audit_fn(commit_shas)
+    skipped_in_audit = len(verified) + len(unverified) < len(commit_shas)
+    if not (partial_batch and effective_max > 0 and len(verified) < effective_max and ((isolate_unverified and unverified) or skipped_in_audit)):
+        return commit_shas, partial_batch, cut_sha, verified, unverified
+
+    pending = [sha for sha in raw_commit_shas if sha not in already_replayed_shas]
+    cursor = len(commit_shas)
+    max_scan = len(pending) if skipped_in_audit else min(len(pending), effective_max * 3)
+    while cursor < max_scan and len(verified) < effective_max:
+        need = effective_max - len(verified)
+        next_end = min(max_scan, cursor + need)
+        expanded = pending[:next_end]
+        if len(expanded) <= cursor:
+            break
+        commit_shas = list(expanded)
+        verified, unverified = run_audit_fn(commit_shas)
+        if len(verified) + len(unverified) < len(commit_shas):
+            max_scan = len(pending)
+        cursor = len(commit_shas)
+
+    partial_batch = len(commit_shas) < len(pending)
+    cut_sha = commit_shas[-1] if partial_batch else None
+    if cut_sha and not bridge_expanded:
+        _verify_partial_batch_boundary(
+            gh, tmpdir, main_sha, cut_sha, raw_commit_shas, commit_shas, already_replayed_shas,
+        )
+    if batch_state is not None:
+        batch_state["partial_batch"] = partial_batch
+        batch_state["selected_commits"] = len(commit_shas)
+    return commit_shas, partial_batch, cut_sha, verified, unverified
+
+
+def _top_up_replayed_slots(
+    gh: Any,
+    tmpdir: str,
+    raw_commit_shas: Sequence[str],
+    already_replayed_shas: set[str],
+    initial_cursor: int,
+    replayed: List[Dict[str, Any]],
+    replay_ejections: List[Dict[str, Any]],
+    *,
+    effective_max: int,
+    convergence_ref: str,
+    run_audit_fn: Callable[[Sequence[str]], Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]],
+    run_git: Callable[[Sequence[str]], Any],
+    batch_state: Optional[Dict[str, Any]],
+    isolate_unverified: bool = False,
+    ejected: Optional[List[Dict[str, Any]]] = None,
+) -> Optional[str]:
+    """Keep scanning past replay/merge-tree failures so failed cherry-picks never consume max_commits slots."""
+    from release_train_integration import replay_verified_commits
+
+    pending = [sha for sha in raw_commit_shas if sha not in already_replayed_shas]
+    cursor = initial_cursor
+    added_any = False
+    isolated_any = False
+    while cursor < len(pending) and len(replayed) < effective_max:
+        need = effective_max - len(replayed)
+        next_end = min(len(pending), cursor + need)
+        chunk = pending[cursor:next_end]
+        if not chunk:
+            break
+        cursor = next_end
+        more_verified, more_unverified = run_audit_fn(chunk)
+        if more_unverified:
+            if not isolate_unverified:
+                raise IntegrationAuditBlockedError(more_unverified)
+            isolated_any = True
+            for uitem in more_unverified:
+                commit_obj = uitem.get("commit")
+                raw_csha = uitem.get("commit_sha") or uitem.get("sha") or (
+                    commit_obj.get("sha") if isinstance(commit_obj, dict) else commit_obj
+                ) or ""
+                pr_num = uitem.get("pr_number")
+                valid_pr_num = isinstance(pr_num, int) and not isinstance(pr_num, bool) and pr_num > 0
+                entry = {
+                    "number": pr_num if valid_pr_num else 0,
+                    "commit": str(raw_csha),
+                    "reason": f"evidence: {uitem.get('reason') or 'evidence verification failed'}",
+                }
+                if valid_pr_num:
+                    replay_ejections.append(entry)
+                elif ejected is not None:
+                    ejected.append(entry)
+        if not more_verified:
+            continue
+        more_replayed, more_ejected = replay_verified_commits(
+            more_verified, run_git, convergence_ref=convergence_ref, max_replayed=need,
+        )
+        if more_replayed:
+            replayed.extend(more_replayed)
+            added_any = True
+        if more_ejected:
+            replay_ejections.extend(more_ejected)
+    if batch_state is not None:
+        batch_state["selected_commits"] = len(replayed)
+        if cursor < len(pending) or replay_ejections or isolated_any:
+            batch_state["partial_batch"] = True
+            if replay_ejections or isolated_any:
+                batch_state["has_isolated_commits"] = True
+    if not added_any:
+        return None
+    head = run_git(["rev-parse", "HEAD"])
+    if getattr(head, "returncode", 1) != 0:
+        raise RuntimeError("Could not resolve staging HEAD after replay top-up")
+    return str(head.stdout).strip()

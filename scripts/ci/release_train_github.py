@@ -28,8 +28,9 @@ from gh_transient_retry import (
     run_with_transient_retry,
 )
 _DEFAULT_RUN_WITH_TRANSIENT_RETRY = run_with_transient_retry
-from release_train_check_runs import fetch_check_runs
+from release_train_check_runs import fetch_check_runs, wait_for_required_checks_loop
 from release_train_integration import build_integration_protection_payload
+from release_train_issue_close import _extract_enrichment_issue_fields
 from release_train_selection import (
     BLOCKING_LABELS, CandidatePR, EJECTED_LABEL, READY_LABEL,
     REQUIRED_CHECKS, REQUIRED_CHECKS_APP_ID, evaluate_checks,
@@ -244,7 +245,7 @@ class GitHubCLI:
     def get_pr_metadata(self, pr_number: int) -> Dict[str, Any]:
         out = self._run_with_transient_retry([
             "gh", "pr", "view", str(pr_number), "-R", self.repo,
-            "--json", "number,title,headRefOid,createdAt,isDraft,labels,statusCheckRollup,comments,baseRefName,state,mergedAt,mergeCommit,closingIssuesReferences,files",
+            "--json", "number,title,body,headRefOid,createdAt,isDraft,labels,statusCheckRollup,comments,baseRefName,state,mergedAt,mergeCommit,closingIssuesReferences,files",
         ])
         return json.loads(out)
 
@@ -307,7 +308,7 @@ class GitHubCLI:
         out = self._run_with_transient_retry(["gh", "api", f"repos/{self.repo}/branches/{urllib.parse.quote(branch, safe='')}/protection"])
         return json.loads(out)
 
-    def _update_protection(self, branch: str, *, allow_force: Optional[bool], locked: bool) -> None:
+    def _update_protection(self, branch: str, *, allow_force: Optional[bool], locked: bool, allow_merge_commit: Optional[bool] = None) -> None:
         if self.dry_run:
             return
         cur = self.get_branch_protection(branch)
@@ -318,10 +319,10 @@ class GitHubCLI:
                 if rsc
                 else None
             ),
-            "enforce_admins": bool((cur.get("enforce_admins") or {}).get("enabled", True)),
+            "enforce_admins": (not allow_merge_commit) if allow_merge_commit is not None else bool((cur.get("enforce_admins") or {}).get("enabled", True)),
             "required_pull_request_reviews": None,
             "restrictions": None,
-            "required_linear_history": bool((cur.get("required_linear_history") or {}).get("enabled", False)),
+            "required_linear_history": (not allow_merge_commit) if allow_merge_commit is not None else bool((cur.get("required_linear_history") or {}).get("enabled", False)),
             "allow_force_pushes": (
                 allow_force
                 if allow_force is not None
@@ -342,18 +343,20 @@ class GitHubCLI:
         self._update_protection(branch, allow_force=None, locked=locked)
 
     @contextlib.contextmanager
-    def brief_unlock(self, branch: str, *, allow_force_push: bool = False) -> Iterator[None]:
+    def brief_unlock(self, branch: str, *, allow_force_push: bool = False, allow_merge_commit: bool = False) -> Iterator[None]:
         if self.dry_run:
             yield
             return
+        merge_unlock = {"allow_merge_commit": True} if allow_merge_commit else {}
+        merge_relock = {"allow_merge_commit": False} if allow_merge_commit else {}
         try:
-            self._update_protection(branch, allow_force=True if allow_force_push else None, locked=False)
+            self._update_protection(branch, allow_force=True if allow_force_push else None, locked=False, **merge_unlock)
             yield
         finally:
             last_exc: Optional[Exception] = None
             for attempt in range(3):
                 try:
-                    self._update_protection(branch, allow_force=False if allow_force_push else None, locked=True)
+                    self._update_protection(branch, allow_force=False if allow_force_push else None, locked=True, **merge_relock)
                     last_exc = None
                     break
                 except Exception as exc:
@@ -367,10 +370,14 @@ class GitHubCLI:
                     live_prot = self.get_branch_protection(branch)
                     lb_obj = live_prot.get("lock_branch")
                     af_obj = live_prot.get("allow_force_pushes")
+                    rl_obj = live_prot.get("required_linear_history")
+                    ea_obj = live_prot.get("enforce_admins")
                     live_locked = lb_obj.get("enabled") if isinstance(lb_obj, dict) and "enabled" in lb_obj else "unknown"
                     live_force = af_obj.get("enabled") if isinstance(af_obj, dict) and "enabled" in af_obj else "unknown"
-                    restored = (live_locked is True) and (not allow_force_push or live_force is False)
-                    verify_status = f"live_locked={live_locked}, live_allow_force_pushes={live_force}"
+                    live_linear = rl_obj.get("enabled") if isinstance(rl_obj, dict) and "enabled" in rl_obj else "unknown"
+                    live_admins = ea_obj.get("enabled") if isinstance(ea_obj, dict) and "enabled" in ea_obj else "unknown"
+                    restored = (live_locked is True) and (not allow_force_push or live_force is False) and (not allow_merge_commit or (live_linear is True and live_admins is True))
+                    verify_status = f"live_locked={live_locked}, live_allow_force_pushes={live_force}, live_linear={live_linear}, live_admins={live_admins}"
                 except Exception as get_exc:
                     verify_status = f"independent_get_failed={type(get_exc).__name__}: {get_exc}"
                 if restored:
@@ -435,7 +442,7 @@ class GitHubCLI:
             [num for num, _item, _labels, _is_draft, should in items_meta if should],
             lambda num: enrich_pr_with_rest_fallback(
                 lambda: self._run_with_transient_retry([
-                    "gh", "pr", "view", str(num), "-R", self.repo, "--json", "headRefOid,statusCheckRollup,comments",
+                    "gh", "pr", "view", str(num), "-R", self.repo, "--json", "headRefOid,statusCheckRollup,comments,body,closingIssuesReferences",
                 ]),
                 lambda: self._enrich_pr_via_rest(num),
             ),
@@ -444,10 +451,12 @@ class GitHubCLI:
         for num, item, labels, is_draft, should_enrich in items_meta:
             checks: Dict[str, str] = {}
             comments: List[str] = []
+            body, closing_issues = "", []
             if should_enrich:
                 details = enriched_by_num[num]
                 if not isinstance(details, dict):
                     raise ValueError(f"Malformed enrichment payload for PR #{num}: expected object")
+                body, closing_issues = _extract_enrichment_issue_fields(details, self.repo, num)
                 if "headRefOid" in details:
                     detail_head_sha = details["headRefOid"]
                     if not isinstance(detail_head_sha, str):
@@ -477,32 +486,53 @@ class GitHubCLI:
                 title=str(item.get("title") or ""),
                 head_sha=str(item.get("headRefOid") or ""),
                 created_at=str(item.get("createdAt") or item.get("updatedAt") or ""),
-                is_draft=is_draft,
-                labels=labels,
-                checks=checks,
-                comments=comments,
-                base_branch=str(item["_actual_base"]),
+                is_draft=is_draft, labels=labels, checks=checks, comments=comments,
+                base_branch=str(item["_actual_base"]), body=body, closing_issues=closing_issues,
             ))
         return candidates
 
     def get_check_runs(self, sha: str) -> List[Dict[str, Any]]:
-        return fetch_check_runs(self._run_with_transient_retry, self.repo, sha)
+        return fetch_check_runs(
+            lambda args: self._run_with_transient_retry(args, attempts=5, backoff_seconds=1.0),
+            self.repo,
+            sha,
+        )
 
-    def eject_pr(self, pr_number: int, reason: str) -> None:
+    def add_pr_label(self, pr_number: int, label: str) -> None:
+        if self.dry_run:
+            return
+        self._run_with_transient_retry(
+            ["gh", "api", "-X", "POST", f"repos/{self.repo}/issues/{pr_number}/labels", "--input", "-"],
+            input_text=json.dumps({"labels": [label]}),
+        )
+
+    def comment_pr(self, pr_number: int, body: str) -> None:
+        if self.dry_run:
+            return
+        self._run_with_transient_retry(
+            ["gh", "api", "-X", "POST", f"repos/{self.repo}/issues/{pr_number}/comments", "--input", "-"],
+            input_text=json.dumps({"body": body}),
+        )
+
+    def eject_pr(self, pr_number: int, reason: str, *, is_integrated: bool = False) -> None:
         if self.dry_run:
             return
         subprocess.run(
             ["gh", "api", "-X", "DELETE", f"repos/{self.repo}/issues/{pr_number}/labels/{READY_LABEL}"],
             capture_output=True, timeout=60,
         )
-        self._run(
-            ["gh", "api", "-X", "POST", f"repos/{self.repo}/issues/{pr_number}/labels", "--input", "-"],
-            input_text=json.dumps({"labels": [EJECTED_LABEL]}),
+        self.add_pr_label(pr_number, EJECTED_LABEL)
+        prefix = (
+            f"**[Release Train Ejected]** Marked `{EJECTED_LABEL}` on integrated PR (skipped on future runs until label is removed; `main` untouched)."
+            if is_integrated
+            else f"**[Release Train Ejected]** Removed `{READY_LABEL}` and reverted release branch cleanly (`main` untouched)."
         )
-        self._run(
-            ["gh", "api", "-X", "POST", f"repos/{self.repo}/issues/{pr_number}/comments", "--input", "-"],
-            input_text=json.dumps({"body": f"**[Release Train Ejected]** Removed `{READY_LABEL}` and reverted release branch cleanly (`main` untouched).\n\nReason: {reason}"}),
-        )
+        self.comment_pr(pr_number, f"{prefix}\n\nReason: {reason}")
+        try:
+            from release_train_issue_close import bounce_back_linked_issues
+            bounce_back_linked_issues(self, pr_number, reason)
+        except Exception as exc:
+            print(f"WARNING: failed to bounce back linked issues for PR #{pr_number}: {type(exc).__name__}: {exc}", file=sys.stderr)
 
     def _resolve_tag_commit_sha(self, ref_payload: Dict[str, Any]) -> Optional[str]:
         obj = ref_payload.get("object") or {}
@@ -553,41 +583,14 @@ def wait_for_required_checks(
     sleep_fn: Callable[[float], None] = time.sleep,
     clock_fn: Callable[[], float] = time.monotonic,
 ) -> Tuple[bool, List[str]]:
-    deadline = clock_fn() + timeout_seconds
-    last_details: List[str] = []
-    consecutive_timeouts = 0
-    while True:
-        try:
-            runs = fetch_runs(sha)
-            consecutive_timeouts = 0
-        except (TimeoutError, subprocess.TimeoutExpired, RuntimeError) as exc:
-            if isinstance(exc, RuntimeError) and not is_transient_error(exc):
-                raise
-            consecutive_timeouts += 1
-            if consecutive_timeouts > max_transient_timeouts:
-                raise RuntimeError(
-                    f"transient timeout limit exceeded ({max_transient_timeouts}) for {sha[:12]}"
-                ) from exc
-            print(
-                f"WARNING: transient timeout ({consecutive_timeouts}/{max_transient_timeouts}) "
-                f"polling required checks for {sha[:12]}: {type(exc).__name__}",
-                file=sys.stderr,
-            )
-            if clock_fn() >= deadline:
-                raise RuntimeError(
-                    f"timeout after {timeout_seconds}s during check polling for {sha[:12]}"
-                ) from exc
-            sleep_fn(poll_interval_seconds)
-            continue
-        except ValueError as exc:
-            # Abort: a payload we cannot read says nothing about the PRs, and False feeds eject.
-            raise RuntimeError(f"unreadable check-runs for {sha[:12]}: {exc}") from exc
-        state, details = evaluate_checks(runs, required=required)
-        last_details = details
-        if state == "SUCCESS":
-            return True, []
-        if state == "FAILURE":
-            return False, details
-        if clock_fn() >= deadline:
-            return False, [f"timeout after {timeout_seconds}s: " + ", ".join(last_details)]
-        sleep_fn(poll_interval_seconds)
+    return wait_for_required_checks_loop(
+        fetch_runs,
+        sha,
+        required=required,
+        evaluate_checks_fn=evaluate_checks,
+        timeout_seconds=timeout_seconds,
+        poll_interval_seconds=poll_interval_seconds,
+        max_transient_timeouts=max_transient_timeouts,
+        sleep_fn=sleep_fn,
+        clock_fn=clock_fn,
+    )

@@ -25,6 +25,7 @@ if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
 import release_approval as ra
+from release_train_eleven_questions import prompt_requires_eleven_questions
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 DEFAULT_GEMINI_BRIDGE_URLS = "http://127.0.0.1:3391,http://127.0.0.1:3392,http://127.0.0.1:3393"
@@ -33,6 +34,7 @@ MAX_GEMINI_FAILOVER_BUDGET_MS = 840_000
 RECEIPTS_SUBDIR = "aimba-gemini-receipts"
 RECEIPTS_DB_NAME = "receipts.sqlite3"
 ARCHIVES_DIR_NAME = "archives"
+PR_REVIEW_RECEIPTS_TABLE = "gemini_pr_review_receipts"
 
 _BRIDGE_LOCK = threading.Lock()
 _LOCAL_IN_FLIGHT: Dict[str, int] = {}
@@ -47,20 +49,33 @@ _GEMINI_TRANSIENT_REPLY_RES = (
     re.compile(r"\b(?:gemini_task_limit|resource_exhausted)\b", re.IGNORECASE),
 )
 _PROMPT_APPROVAL_OWNER_RE = re.compile(
-    r"(?:^\s*owner\s*:\s*([A-I])\b|^\s*[-*#]*\s*Role\s*:\s*Owner\s+([A-I])\b)",
+    r"(?:^\s*owner\s*:\s*([A-K])\b|^\s*[-*#]*\s*Role\s*:\s*Owner\s+([A-K])\b)",
     re.IGNORECASE | re.MULTILINE,
 )
 _PROMPT_APPROVAL_SHA_RE = re.compile(
     r"(?:^\s*release_sha\s*:\s*`?([0-9a-fA-F]{40})`?\b|Candidate\s+HEAD\s+SHA[^`\n]*`([0-9a-fA-F]{40})`)",
     re.IGNORECASE | re.MULTILINE,
 )
+_MAX_HTTP_ERROR_BODY_BYTES = 4096
+_SAFE_502_ERROR_CODES = frozenset({
+    "EXTENSION_DISCONNECTED",
+    "SEND_BUTTON_NOT_READY",
+    "TAB_NOT_FOUND",
+    "GEMINI_CLIENTS_BUSY",
+    "GEMINI_TASK_LIMIT",
+    "GEMINI_ERROR_BANNER",
+})
 _SAFE_FAILOVER_RUNTIME_RE = re.compile(
-    r"(?:\b(?:http\s*(?:error\s*)?(?:429|502|503)|50[23]\s*:?\s*(?:bad\s+gateway|service\s+unavailable)"
-    r"|connection\s+(?:refused|reset|aborted)|too\s+many\s+tasks|gemini_task_limit|resource_exhausted"
-    r"|failed\s+or\s+empty\s+reply|empty\s+reply)\b)",
+    r"(?:\b(?:http\s*(?:error\s*)?(?:429|503)|503\s*:?\s*service\s+unavailable"
+    r"|connection\s+(?:refused|reset|aborted)|too\s+many\s+tasks|resource_exhausted"
+    r"|extension_disconnected|send_button_not_ready|tab_not_found"
+    r"|gemini_clients_busy|gemini_task_limit|gemini_error_banner)\b)",
     re.IGNORECASE,
 )
-_TIMEOUT_TEXT_RE = re.compile(r"\b(?:timed?\s*out|timeout|deadline\s+exceeded)\b", re.IGNORECASE)
+_TIMEOUT_TEXT_RE = re.compile(
+    r"\b(?:timed?\s*out|timeout|deadline\s+exceeded|gemini_reply_timeout|bridge_action_timeout)\b",
+    re.IGNORECASE,
+)
 _CHAT_URL_ID_RE = re.compile(r"/app/([0-9a-f]+)", re.IGNORECASE)
 
 
@@ -269,6 +284,7 @@ def detect_transient_gemini_bridge_reply(
                 expected_sha=exp_sha,
                 expected_session_id=temp_sid,
                 require_expected_session_id=True,
+                require_eleven_questions=prompt_requires_eleven_questions(prompt),
             )
             if parsed is None:
                 return f"Gemini bridge reply rejected by structured approval guard ({parse_reason})"
@@ -281,14 +297,76 @@ def detect_transient_gemini_bridge_reply(
     return None
 
 
+def _read_http_error_body(exc: urllib.error.HTTPError) -> str:
+    """Read and cache a bounded (<=4KB) HTTP error body safely (compatible with mocked fp=None)."""
+    cached = getattr(exc, "_aimba_error_body", None)
+    if isinstance(cached, str):
+        return cached
+    body = ""
+    if getattr(exc, "fp", None) is not None:
+        try:
+            raw = exc.read(_MAX_HTTP_ERROR_BODY_BYTES)
+            if isinstance(raw, bytes):
+                body = raw.decode("utf-8", errors="replace")
+            elif isinstance(raw, str):
+                body = raw[:_MAX_HTTP_ERROR_BODY_BYTES]
+        except Exception:
+            body = ""
+        finally:
+            try:
+                exc.close()
+            except Exception:
+                pass
+    try:
+        setattr(exc, "_aimba_error_body", body)
+    except Exception:
+        pass
+    return body
+
+
+def _has_safe_502_error_code(body: str) -> bool:
+    """Return True ONLY when a 502 JSON body carries an exact allowlisted structured errorCode/code."""
+    text = (body or "").strip()
+    if not text:
+        return False
+    try:
+        parsed = json.loads(text)
+    except (ValueError, TypeError):
+        # Allow exact structured errorCode/code extraction ONLY when a JSON object was truncated at our 4KB read cap.
+        if len(body or "") >= _MAX_HTTP_ERROR_BODY_BYTES and text.startswith("{"):
+            code_m = re.search(r'(?:^|[{,])\s*"(?:errorCode|code)"\s*:\s*"([A-Za-z0-9_]+)"', text)
+            if code_m:
+                return code_m.group(1).strip().upper() in _SAFE_502_ERROR_CODES
+        return False
+    if not isinstance(parsed, Mapping):
+        return False
+    for key in ("errorCode", "code"):
+        val = parsed.get(key)
+        if isinstance(val, str):
+            raw_code = val.strip().upper()
+            if raw_code:
+                return raw_code in _SAFE_502_ERROR_CODES
+    return False
+
+
 def _is_safe_failover_exception(exc: BaseException) -> bool:
-    """Return True ONLY on definite non-execution / explicit rejection (never client-side read timeout)."""
+    """Return True ONLY on definite pre-dispatch / explicit refusal (never timeout or ambiguous 502)."""
     if isinstance(exc, (TimeoutError, socket.timeout)):
         return False
     if isinstance(exc, urllib.error.HTTPError):
-        return exc.code in (429, 502, 503)
+        body = _read_http_error_body(exc)
+        combined = f"{exc}\n{body}" if body else str(exc)
+        if exc.code == 504 or _TIMEOUT_TEXT_RE.search(combined):
+            return False
+        if exc.code in (429, 503):
+            return True
+        if exc.code == 502:
+            return _has_safe_502_error_code(body)
+        return False
     if isinstance(exc, urllib.error.URLError):
         if isinstance(exc.reason, (TimeoutError, socket.timeout)):
+            return False
+        if _TIMEOUT_TEXT_RE.search(f"{exc}\n{exc.reason}"):
             return False
         return isinstance(exc.reason, OSError)
     if isinstance(exc, (ConnectionRefusedError, ConnectionResetError, ConnectionAbortedError, BrokenPipeError)):
@@ -323,14 +401,23 @@ def post_gemini_bridge_send(
         ensure_ascii=False,
     ).encode("utf-8")
     req = urllib.request.Request(f"{url}/send", data=body, headers={"Content-Type": "application/json"}, method="POST")
-    with _no_proxy_opener().open(req, timeout=(timeout_ms / 1000.0) + 30.0) as resp:
-        status = getattr(resp, "status", 200)
-        raw = resp.read().decode("utf-8", errors="replace")
+    try:
+        with _no_proxy_opener().open(req, timeout=(timeout_ms / 1000.0) + 30.0) as resp:
+            status = getattr(resp, "status", 200)
+            raw = resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        _read_http_error_body(exc)
+        raise
     if status != 200:
         raise RuntimeError(f"Gemini bridge /send returned HTTP {status}")
     payload = json.loads(raw)
     if not isinstance(payload, dict) or not payload.get("ok") or not str(payload.get("reply") or "").strip():
-        raise RuntimeError(f"Gemini bridge /send failed or empty reply: {payload.get('error') if isinstance(payload, dict) else 'malformed'}")
+        detail = "malformed"
+        if isinstance(payload, dict):
+            code = str(payload.get("errorCode") or payload.get("code") or "").strip()
+            err = str(payload.get("error") or "").strip()
+            detail = ": ".join(p for p in (code, err) if p) or "empty reply"
+        raise RuntimeError(f"Gemini bridge /send failed or empty reply: {detail}")
     return payload
 
 
@@ -377,16 +464,14 @@ def _init_receipts_db(db_file: Path) -> sqlite3.Connection:
         st_ino = db_file.stat().st_ino if db_file.is_file() else -1
         already_ready = st_ino >= 0 and (resolved, st_ino) in _INITIALIZED_RECEIPTS_DBS
         if not already_ready:
-            try:
-                os.chmod(db_file.parent, 0o700)
-            except OSError as exc:
-                print(f"WARNING: failed to chmod receipts dir {db_file.parent}: {exc}", file=sys.stderr)
+            os.chmod(db_file.parent, 0o700)
         con = sqlite3.connect(str(db_file), timeout=15.0)
-        con.execute("PRAGMA busy_timeout=15000")
-        if not already_ready:
-            con.execute("PRAGMA journal_mode=WAL")
-            con.execute(
-                """CREATE TABLE IF NOT EXISTS gemini_owner_receipts (
+        try:
+            con.execute("PRAGMA busy_timeout=15000")
+            if not already_ready:
+                con.execute("PRAGMA journal_mode=WAL")
+                con.execute(
+                    """CREATE TABLE IF NOT EXISTS gemini_owner_receipts (
                     session_id TEXT PRIMARY KEY NOT NULL,
                     prompt_text TEXT NOT NULL,
                     prompt_sha256 TEXT NOT NULL,
@@ -401,26 +486,48 @@ def _init_receipts_db(db_file: Path) -> sqlite3.Connection:
                     bridge_chat_id TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL
                 )"""
-            )
-            con.execute(
-                "CREATE TRIGGER IF NOT EXISTS trg_gemini_receipts_immutable "
-                "BEFORE UPDATE ON gemini_owner_receipts "
-                "BEGIN SELECT RAISE(ABORT, 'gemini receipt is immutable'); END"
-            )
-            con.execute(
-                "CREATE TRIGGER IF NOT EXISTS trg_gemini_receipts_no_delete "
-                "BEFORE DELETE ON gemini_owner_receipts "
-                "BEGIN SELECT RAISE(ABORT, 'gemini receipt cannot be deleted'); END"
-            )
-            con.commit()
-            try:
+                )
+                con.execute(
+                    "CREATE TRIGGER IF NOT EXISTS trg_gemini_receipts_immutable "
+                    "BEFORE UPDATE ON gemini_owner_receipts "
+                    "BEGIN SELECT RAISE(ABORT, 'gemini receipt is immutable'); END"
+                )
+                con.execute(
+                    "CREATE TRIGGER IF NOT EXISTS trg_gemini_receipts_no_delete "
+                    "BEFORE DELETE ON gemini_owner_receipts "
+                    "BEGIN SELECT RAISE(ABORT, 'gemini receipt cannot be deleted'); END"
+                )
+                con.execute(
+                    """CREATE TABLE IF NOT EXISTS gemini_pr_review_receipts (
+                    review_id TEXT PRIMARY KEY NOT NULL,
+                    repo TEXT NOT NULL,
+                    pr_number INTEGER NOT NULL CHECK(pr_number > 0),
+                    head_sha TEXT NOT NULL,
+                    reviewer_slot TEXT NOT NULL CHECK(reviewer_slot IN ('reviewer_1', 'reviewer_2')),
+                    prompt TEXT NOT NULL,
+                    prompt_sha256 TEXT NOT NULL,
+                    reply TEXT NOT NULL,
+                    reply_sha256 TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    receipt_hmac TEXT NOT NULL
+                )"""
+                )
+                con.execute(
+                    "CREATE TRIGGER IF NOT EXISTS trg_gemini_pr_review_receipts_immutable "
+                    "BEFORE UPDATE ON gemini_pr_review_receipts "
+                    "BEGIN SELECT RAISE(ABORT, 'gemini pr review receipt is immutable'); END"
+                )
+                con.execute(
+                    "CREATE TRIGGER IF NOT EXISTS trg_gemini_pr_review_receipts_no_delete "
+                    "BEFORE DELETE ON gemini_pr_review_receipts "
+                    "BEGIN SELECT RAISE(ABORT, 'gemini pr review receipt cannot be deleted'); END"
+                )
+                con.commit()
                 os.chmod(db_file, 0o600)
-            except OSError as exc:
-                print(f"WARNING: failed to chmod receipts DB {db_file}: {exc}", file=sys.stderr)
-            try:
                 _INITIALIZED_RECEIPTS_DBS.add((resolved, db_file.stat().st_ino))
-            except OSError as exc:
-                print(f"WARNING: failed to stat receipts DB {db_file}: {exc}", file=sys.stderr)
+        except Exception:
+            con.close()
+            raise
         return con
 
 
@@ -464,21 +571,25 @@ def dispatch_gemini_bridge_with_receipt(
                     candidate_url, prompt=prompt, model=model, mode=mode, timeout_ms=attempt_timeout_ms
                 )
             except Exception as exc:
+                err_body = _read_http_error_body(exc) if isinstance(exc, urllib.error.HTTPError) else ""
+                body_preview = " ".join(err_body.split())[:240]
+                err_detail = f"{exc} | body={body_preview}" if body_preview else str(exc)
                 if not _is_safe_failover_exception(exc):
                     is_timeout = (
                         isinstance(exc, (TimeoutError, socket.timeout))
                         or (isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, (TimeoutError, socket.timeout)))
-                        or _TIMEOUT_TEXT_RE.search(str(exc)) is not None
+                        or (isinstance(exc, urllib.error.HTTPError) and exc.code == 504)
+                        or _TIMEOUT_TEXT_RE.search(f"{exc}\n{err_body}") is not None
                     )
                     if is_timeout:
                         raise RuntimeError(
                             f"Gemini bridge request timeout on {candidate_url} "
-                            f"(aborted failover to prevent duplicate submission): {type(exc).__name__}: {exc}"
+                            f"(aborted failover to prevent duplicate submission): {type(exc).__name__}: {err_detail}"
                         ) from exc
                     raise RuntimeError(
-                        f"Gemini bridge non-failover error on {candidate_url}: {type(exc).__name__}: {exc}"
+                        f"Gemini bridge non-failover error on {candidate_url}: {type(exc).__name__}: {err_detail}"
                     ) from exc
-                errors.append(f"{candidate_url}: {type(exc).__name__}: {exc}")
+                errors.append(f"{candidate_url}: {type(exc).__name__}: {err_detail}")
                 continue
             cand_reply = str(cand_payload["reply"])
             bad_reason = detect_transient_gemini_bridge_reply(
@@ -609,6 +720,7 @@ def verify_gemini_owner_session_in_receipts(
     real_approval, parse_reason = ra.parse_owner_approval(
         reply_text, expected_owner=expected_owner, expected_sha=release_sha,
         expected_session_id=session_id, require_expected_session_id=True,
+        require_eleven_questions=prompt_requires_eleven_questions(prompt_text),
     )
     if real_approval is None:
         return False, f"gemini owner session {session_id} approval parse failed: {parse_reason}"
@@ -662,6 +774,7 @@ def find_verified_gemini_owner_session_in_receipts(
         parsed, _ = ra.parse_owner_approval(
             reply_text, expected_owner=expected_owner, expected_sha=release_sha,
             expected_session_id=sid, require_expected_session_id=True,
+            require_eleven_questions=prompt_requires_eleven_questions(prompt_text),
         )
         if parsed is None:
             continue
