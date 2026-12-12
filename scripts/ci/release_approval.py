@@ -32,18 +32,22 @@ from typing import Any, Callable, Mapping, Sequence
 try:
     from scripts.ci.release_approval_roster import (
         ALLOWED_ROSTER_STATUSES as _ALLOWED_ROSTER_STATUSES,
+        assert_no_orphan_paths,
         build_release_train_context_line as _build_release_train_context_line,
         build_stage1_prior_approvals_block as _build_stage1_prior_approvals_block,
         build_stage1_roster_block as _build_stage1_roster_block,
+        find_orphan_paths,
         map_changed_paths_to_owners,
         sanitize_path_for_prompt,
     )
 except ImportError:
     from release_approval_roster import (  # type: ignore[no-redef]
         ALLOWED_ROSTER_STATUSES as _ALLOWED_ROSTER_STATUSES,
+        assert_no_orphan_paths,
         build_release_train_context_line as _build_release_train_context_line,
         build_stage1_prior_approvals_block as _build_stage1_prior_approvals_block,
         build_stage1_roster_block as _build_stage1_roster_block,
+        find_orphan_paths,
         map_changed_paths_to_owners,
         sanitize_path_for_prompt,
     )
@@ -55,6 +59,24 @@ try:
     from scripts.ci.release_train_prompt_budget import enforce_owner_prompt_byte_budget
 except ImportError:
     from release_train_prompt_budget import enforce_owner_prompt_byte_budget  # type: ignore[no-redef]
+try:
+    from scripts.ci.release_train_eleven_questions import (
+        _strip_non_authoritative_text,
+        build_eleven_questions_prompt_block,
+        extract_zh_owner_prompt,
+        mask_inline_backticks_preserving_offsets,
+        strip_non_authoritative_block_markdown,
+        validate_eleven_questions_reply,
+    )
+except ImportError:
+    from release_train_eleven_questions import (  # type: ignore[no-redef]
+        _strip_non_authoritative_text,
+        build_eleven_questions_prompt_block,
+        extract_zh_owner_prompt,
+        mask_inline_backticks_preserving_offsets,
+        strip_non_authoritative_block_markdown,
+        validate_eleven_questions_reply,
+    )
 try:
     from scripts.ci.release_train_common import (
         make_outcome_unknown_retry_resolver as _make_outcome_unknown_retry_resolver,
@@ -70,10 +92,10 @@ except ImportError:
     from release_train_owner_rejection import parse_rejection_scope  # type: ignore[no-redef]
 
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent / "config" / "release-owners.json"
-DEFAULT_GLOBAL_CONTRACT_PATH = "14-ai-development/prompts/global/chatgpt-session-contract-v2.en.md"
+DEFAULT_GLOBAL_CONTRACT_PATH = "14-ai-development/prompts/global/chatgpt-session-contract-v2.zh-CN.md"
 _GLOBAL_CONTRACT_V2_FALLBACK = (
     "# Global ChatGPT Session Contract v2 (Authoritative Reference)\n"
-    "- Contract: `14-ai-development/prompts/global/chatgpt-session-contract-v2.en.md` (ACTIVE; supersedes v1)\n"
+    "- Contract: `14-ai-development/prompts/global/chatgpt-session-contract-v2.zh-CN.md` (ACTIVE; supersedes v1)\n"
     "- Local coding agents (OpenCode / Codex / Claude Code) after `claim_issue.py` and cold-start "
     "`so-mcp` release-train approval sessions are authorized channels. Do NOT report `BLOCKED` "
     "merely because a PR was authored by a local coding agent or dispatched via `so-mcp`.\n"
@@ -94,10 +116,6 @@ _TRAILING_FENCED_APPROVAL_RE = re.compile(
     r"[ \t]*\1[ \t]*\s*\Z",
     re.IGNORECASE | re.DOTALL,
 )
-_HTML_PRE_CODE_CLOSED_RE = re.compile(r"<(pre|code)\b[^>]*>.*?</\1\s*>", re.IGNORECASE | re.DOTALL)
-_HTML_PRE_CODE_UNCLOSED_RE = re.compile(r"<(pre|code)\b[^>]*>.*$", re.IGNORECASE | re.DOTALL)
-_HTML_COMMENT_CLOSED_RE = re.compile(r"<!--.*?-->", re.DOTALL)
-_HTML_COMMENT_UNCLOSED_RE = re.compile(r"<!--.*$", re.DOTALL)
 _DISPATCH_SESSION_RE = re.compile(r"verified_conversation_id=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})", re.IGNORECASE)
 _OWNER_BODY_CONFLICT_RE = re.compile(
     r"(?:^\s*(?:[#>*_\-\s]*)(?:final[\s_-]+verdict|verdict|decision|status|conclusion|最终裁决|裁决|结论)[*_\s]*[:：][*_\s]*(?:REJECT|ACCEPT_WITH_CHANGES|CHANGES_REQUESTED|BLOCK|FAIL)\b"
@@ -105,144 +123,6 @@ _OWNER_BODY_CONFLICT_RE = re.compile(
     r"|不予批准|不能批准|不予通过|拒绝合入|驳回发布)",
     re.IGNORECASE | re.MULTILINE,
 )
-
-
-def _strip_inline_code_spans(text: str) -> str:
-    """Strip single- and multi-line backtick inline code spans (Fail-Closed on unclosed backticks)."""
-    out: list[str] = []
-    i = 0
-    n = len(text)
-    while i < n:
-        if text[i] == "`":
-            j = i
-            while j < n and text[j] == "`":
-                j += 1
-            ticks = j - i
-            close_pat = "`" * ticks
-            k = j
-            found = -1
-            while True:
-                pos = text.find(close_pat, k)
-                if pos == -1:
-                    break
-                before_ok = pos == 0 or text[pos - 1] != "`"
-                after_ok = (pos + ticks) >= n or text[pos + ticks] != "`"
-                if before_ok and after_ok:
-                    found = pos
-                    break
-                k = pos + 1
-            if found == -1:
-                # Unclosed backtick span: Fail-Closed strip through EOF
-                break
-            i = found + ticks
-            continue
-        out.append(text[i])
-        i += 1
-    return "".join(out)
-
-
-_HTML_PRE_CODE_OPEN_RE = re.compile(r"<(pre|code)\b[^>]*>", re.IGNORECASE)
-_HTML_PRE_CLOSE_RE = re.compile(r"</pre\s*>", re.IGNORECASE)
-_HTML_CODE_CLOSE_RE = re.compile(r"</code\s*>", re.IGNORECASE)
-
-
-def _strip_non_authoritative_text(text: str) -> str:
-    """Single-pass left-to-right scanner stripping blockquotes, fences, HTML comments, <pre>/<code>, and inline backticks."""
-    s = text or ""
-    n = len(s)
-    out: list[str] = []
-    i = 0
-    while i < n:
-        at_line_start = i == 0 or s[i - 1] == "\n"
-        if at_line_start:
-            line_end = s.find("\n", i)
-            if line_end == -1:
-                line_end = n
-            line = s[i:line_end]
-            if line.lstrip().startswith(">"):
-                pos = line_end + 1 if line_end < n else n
-                while pos < n:
-                    next_end = s.find("\n", pos)
-                    if next_end == -1:
-                        next_end = n
-                    cur_line = s[pos:next_end]
-                    cur_stripped = cur_line.lstrip()
-                    if (
-                        not cur_stripped
-                        or _FENCE_LINE_RE.match(cur_line)
-                        or cur_stripped.startswith("<!--")
-                        or _HTML_PRE_CODE_OPEN_RE.match(cur_stripped)
-                        or cur_stripped.startswith("#")
-                    ):
-                        break
-                    pos = next_end + 1 if next_end < n else n
-                i = pos
-                continue
-            fm = _FENCE_LINE_RE.match(line)
-            if fm:
-                fence = fm.group(1)
-                fchar = fence[0]
-                flen = len(fence)
-                pos = line_end + 1 if line_end < n else n
-                while pos < n:
-                    next_end = s.find("\n", pos)
-                    if next_end == -1:
-                        next_end = n
-                    cur_line = s[pos:next_end]
-                    cm = _FENCE_LINE_RE.match(cur_line)
-                    pos = next_end + 1 if next_end < n else n
-                    if cm and cm.group(1)[0] == fchar and len(cm.group(1)) >= flen and not cm.group(2).strip():
-                        break
-                else:
-                    # Unclosed fence: Fail-Closed strip through EOF
-                    i = n
-                    break
-                i = pos
-                continue
-
-        if s.startswith("<!--", i):
-            end = s.find("-->", i + 4)
-            if end == -1:
-                break
-            i = end + 3
-            continue
-
-        pm = _HTML_PRE_CODE_OPEN_RE.match(s, i)
-        if pm:
-            tag = pm.group(1).lower()
-            close_re = _HTML_PRE_CLOSE_RE if tag == "pre" else _HTML_CODE_CLOSE_RE
-            cm = close_re.search(s, pm.end())
-            if cm is None:
-                break
-            i = cm.end()
-            continue
-
-        if s[i] == "`":
-            j = i
-            while j < n and s[j] == "`":
-                j += 1
-            ticks = j - i
-            close_pat = "`" * ticks
-            k = j
-            found = -1
-            while True:
-                pos = s.find(close_pat, k)
-                if pos == -1:
-                    break
-                before_ok = pos == 0 or s[pos - 1] != "`"
-                after_ok = (pos + ticks) >= n or s[pos + ticks] != "`"
-                if before_ok and after_ok:
-                    found = pos
-                    break
-                k = pos + 1
-            if found == -1:
-                break
-            i = found + ticks
-            continue
-
-        out.append(s[i])
-        i += 1
-    return "".join(out)
 
 
 def strip_non_authoritative_markdown(text: str) -> str:
@@ -309,11 +189,39 @@ def _read_repo_file(repo_root: Path, rel_path: str, *, trusted_ref: str | None =
     return target.read_text(encoding="utf-8")
 
 
+def _validate_release_owners_config(data: Any, source: str) -> dict[str, Any]:
+    """Fail-closed schema validation for release-owners.json (v1 & v2)."""
+    if not isinstance(data, dict):
+        raise ValueError(f"Invalid release owners config ({source}): expected JSON object")
+    owners = data.get("owners")
+    chief = data.get("chief_owner")
+    if not isinstance(owners, dict) or not owners or not isinstance(chief, str) or not chief.strip():
+        raise ValueError(f"Invalid release owners config ({source}): missing owners or chief_owner")
+    schema_version = data.get("schema_version", 1)
+    if schema_version not in (1, 2) or isinstance(schema_version, bool):
+        raise ValueError(f"Unsupported release owners schema_version ({source}): {schema_version!r}")
+    for oid, spec in owners.items():
+        if not isinstance(spec, dict):
+            raise ValueError(f"Invalid owner entry {oid!r} ({source}): expected object")
+        for list_key in ("path_prefixes", "root_files", "bilateral_path_keywords", "trigger_extensions"):
+            if list_key in spec:
+                val = spec[list_key]
+                if not isinstance(val, list) or not all(isinstance(x, str) and x.strip() for x in val):
+                    raise ValueError(f"Invalid {list_key} for owner {oid!r} ({source})")
+    if schema_version == 2:
+        upper_keys = {str(k).upper(): v for k, v in owners.items()}
+        if chief.strip().upper() not in upper_keys:
+            raise ValueError(f"Invalid v2 release owners config ({source}): chief_owner {chief!r} not in owners")
+        if "J" not in upper_keys or "K" not in upper_keys:
+            raise ValueError(f"Invalid v2 release owners config ({source}): Owner J and Owner K are required")
+        if upper_keys["K"].get("cross_cutting") is not True:
+            raise ValueError(f"Invalid v2 release owners config ({source}): Owner K must set cross_cutting=true")
+    return data
+
+
 def load_release_owners(config_path: Path = DEFAULT_CONFIG_PATH) -> dict[str, Any]:
     data = json.loads(Path(config_path).read_text(encoding="utf-8"))
-    if not isinstance(data, dict) or "owners" not in data or "chief_owner" not in data:
-        raise ValueError(f"Invalid release owners config: {config_path}")
-    return data
+    return _validate_release_owners_config(data, str(config_path))
 
 
 def load_release_owners_from_git(
@@ -324,9 +232,7 @@ def load_release_owners_from_git(
     """Load release-owners.json strictly from a trusted Git ref (e.g. main_sha)."""
     raw = _read_repo_file(repo_root, rel_path, trusted_ref=ref)
     data = json.loads(raw)
-    if not isinstance(data, dict) or "owners" not in data or "chief_owner" not in data:
-        raise ValueError(f"Invalid release owners config at {ref}:{rel_path}")
-    return data
+    return _validate_release_owners_config(data, f"{ref}:{rel_path}")
 
 
 def resolve_impacted_owners(
@@ -357,6 +263,8 @@ def build_owner_review_prompt(
     source_release_branch: str | None = None,
     integrated_pr_numbers: Sequence[int] = (),
     domain_scoped: bool = False,
+    base_sha: str | None = None,
+    slim_prompt: bool = False,
 ) -> str:
     """Build a self-contained cold-start ChatGPT prompt prepending Global Contract v2 and the owner baseline prompt.
 
@@ -379,7 +287,7 @@ def build_owner_review_prompt(
             ).strip()
         except (FileNotFoundError, subprocess.CalledProcessError):
             global_contract = _GLOBAL_CONTRACT_V2_FALLBACK
-    baseline_prompt = _read_repo_file(repo_root, spec["prompt_path"], trusted_ref=trusted_ref).strip()
+    baseline_prompt = extract_zh_owner_prompt(_read_repo_file(repo_root, spec["prompt_path"], trusted_ref=trusted_ref).strip())
 
     role = spec["role"]
     is_chief = bool(spec.get("is_chief_owner"))
@@ -445,8 +353,9 @@ def build_owner_review_prompt(
         f"- Role: Owner {owner_id} — {role}\n"
         f"- Candidate Branch: `{release_branch}`\n"
         f"- Candidate HEAD SHA (must match verbatim): `{release_sha}`\n"
-        f"- Included PRs: {pr_list}\n\n"
-        f"{_build_release_train_context_line(release_branch=release_branch, pr_numbers=pr_numbers, integrated_pr_numbers=integrated_pr_numbers, baseline_only=baseline_only, partial_batch=partial_batch, source_release_branch=source_release_branch)}"
+        + (f"- Exact Diff Range (`base..head`): `{base_sha}..{release_sha}`\n" if base_sha else "")
+        + f"- Included PRs: {pr_list}\n\n"
+        + f"{_build_release_train_context_line(release_branch=release_branch, pr_numbers=pr_numbers, integrated_pr_numbers=integrated_pr_numbers, baseline_only=baseline_only, partial_batch=partial_batch, source_release_branch=source_release_branch)}"
     )
     core_footer_block = (
         f"## Anti-Bias & Independent Verification\n"
@@ -454,6 +363,8 @@ def build_owner_review_prompt(
         f"- Do NOT anchor on green CI checks, prior Stage 1 approvals, or another owner's conclusions; independently validate every material claim.\n"
         f"- Independently verify cross-PR semantic conflicts, architecture and security invariants, edge cases, reversibility/rollback safety, and test blind spots.\n"
         f"- Verify that each PR understands and preserves original code design intent, boundary contracts, and defensive guards (or explicitly justifies intentional contract evolution); reject symptom-only patches that silently weaken invariants.\n"
+        f"- Cross-Repo Business-Domain Responsibility: path prefixes are baseline trigger signals only, NEVER visibility boundaries; inspect your business domain across the full repository.\n"
+        f"- Anti-Over-Engineering & Anti-Scaffolding Gate: block ONLY P1 structural complexity (unnecessary scaffolding, dead abstractions, patch-on-patch workarounds, duplicated retry/account-switching logic that belongs in `so-mcp`); NEVER reject for style or formatting NITs.\n"
         f"- Cite exact repository file paths, symbols, or named invariants in `summary` so the rationale is concrete and auditable.\n"
         f"- Reject and populate exact offending PR numbers in `rejected_prs` if ANY real defect or material unverified risk exists; do not approve on absence of a reproduced failure.\n\n"
         f"## Baseline Noise & Legacy Process Scope (Non-Blocking)\n"
@@ -467,6 +378,7 @@ def build_owner_review_prompt(
         f"If your own `so-mcp` session UUID is not directly visible in-context, write `session_id: NOT_AVAILABLE`. Never fabricate a session UUID; the trusted dispatcher binds your verified `session_id` automatically.\n\n"
         f"{baseline_only_block}"
         f"{partial_batch_block}"
+        f"{build_eleven_questions_prompt_block(release_sha=release_sha, trusted_ref=trusted_ref)}"
         f"## Mandatory Output Contract\n"
         f"Evaluate cross-PR semantic conflicts, domain/architecture invariants, "
         f"test blind spots, reversibility, and scope fidelity within your authority. "
@@ -480,6 +392,13 @@ def build_owner_review_prompt(
         f"rejected_prs: <comma-separated PR numbers if REJECT, or batch_block for unattributable whole-batch block, else none>\n"
         f"summary: <concise one-line rationale>\n"
     )
+    diff_cap = 2000 if (slim_prompt or base_sha) else 6000
+    effective_diff_body = effective_diff[:diff_cap]
+    if base_sha and not effective_diff_body.strip():
+        effective_diff_body = (
+            f"(Slim prompt: inspect exact git range `{base_sha}..{release_sha}` and Included PRs {pr_list}; "
+            "raw diff intentionally omitted.)"
+        )
     budget_result = enforce_owner_prompt_byte_budget(
         global_contract=global_contract,
         baseline_prompt=baseline_prompt,
@@ -489,13 +408,50 @@ def build_owner_review_prompt(
         files_header=f"## Changed Files (`main..{release_branch}`)\n",
         files_body=files_preview,
         diff_header="## Diff Summary\n",
-        diff_body=effective_diff[:6000],
+        diff_body=effective_diff_body,
         core_footer_block=core_footer_block,
     )
     prompt_text = budget_result.prompt_text
     if scope_result is not None:
         log_domain_prompt_scope(scope_result, prompt_text, budget_result=budget_result)
     return prompt_text
+
+
+def build_pr_review_prompt(
+    *,
+    repo: str,
+    pr_number: int,
+    base_sha: str,
+    head_sha: str,
+    changed_files: Sequence[str],
+    pr_title: str = "",
+    impacted_owners: Sequence[str] = (),
+) -> str:
+    """Build a slim, drift-free Layer 1 PR review prompt shared by release-train and opt-in preflight CLI."""
+    files_list = "\n".join(f"- `{sanitize_path_for_prompt(f)}`" for f in changed_files[:80])
+    if len(changed_files) > 80:
+        files_list += f"\n- ... (+{len(changed_files) - 80} more files)"
+    if not files_list:
+        files_list = "- (none)"
+    owners_line = ", ".join(f"Owner {o}" for o in impacted_owners) if impacted_owners else "(none)"
+    title_line = f"- Title: {sanitize_path_for_prompt(pr_title)}\n" if pr_title else ""
+    return (
+        f"# Layer 1 Independent PR Review — {repo} PR #{pr_number}\n"
+        f"{title_line}"
+        f"- Exact Diff Range (`base..head`): `{base_sha}..{head_sha}`\n"
+        f"- Candidate HEAD SHA (must match verbatim): `{head_sha}`\n"
+        f"- Impacted Stage 1 Owners: {owners_line}\n\n"
+        f"## Changed Files ({len(changed_files)})\n"
+        f"{files_list}\n\n"
+        "## Review Rules (Slim Prompt — Inspect Exact `base..head` Range)\n"
+        "- Inspect the exact commit range above directly; raw diffs are intentionally omitted to keep signal high.\n"
+        "- Cross-Repo Business-Domain Responsibility: verify invariants, callers, tests, and contracts across the full repo.\n"
+        "- Anti-Over-Engineering & Anti-Scaffolding Gate: flag ONLY P1 structural complexity, unnecessary scaffolding, "
+        "dead abstractions, patch-on-patch workarounds, or duplicated retry/account-switching logic (retries stay in `so-mcp`); "
+        "do NOT block on style NITs.\n"
+        "- Cite exact file paths, symbols, or line invariants for any finding.\n"
+        "- Output clear `VERDICT: APPROVE` or `VERDICT: REQUEST_CHANGES` bound to `head_sha`.\n"
+    )
 
 
 def _parse_single_approval_block(
@@ -606,16 +562,19 @@ def parse_owner_approval(
     expected_sha: str,
     expected_session_id: str | None = None,
     require_expected_session_id: bool = False,
+    require_eleven_questions: bool = False,
 ) -> tuple[OwnerApproval | None, str]:
     """Strictly parse authoritative `AIMBA_RELEASE_APPROVAL` block(s); Fail-Closed on code/quote spoofing, malformed blocks, or conflict."""
     if require_expected_session_id and not (expected_session_id and expected_session_id.strip()):
         return None, f"Owner {expected_owner}: missing required dispatcher expected_session_id (Fail-Closed)"
 
-    auth_text = strip_non_authoritative_markdown(text or "")
+    raw_text = text or ""
+    auth_text = strip_non_authoritative_markdown(raw_text)
     matches = list(APPROVAL_BLOCK_RE.finditer(auth_text))
     used_trailing_fence = False
+    tf_match: re.Match[str] | None = None
     if not matches and require_expected_session_id:
-        tf_match = _TRAILING_FENCED_APPROVAL_RE.search(text or "")
+        tf_match = _TRAILING_FENCED_APPROVAL_RE.search(raw_text)
         if tf_match is not None:
             inner = tf_match.group("inner")
             if not any(_FENCE_LINE_RE.match(ln) for ln in inner.splitlines()):
@@ -648,6 +607,21 @@ def parse_owner_approval(
         outside_text = auth_text if used_trailing_fence else APPROVAL_BLOCK_RE.sub("", auth_text)
         if _OWNER_BODY_CONFLICT_RE.search(outside_text):
             return None, f"Owner {expected_owner}: conflicting rejection phrase in authoritative body"
+    if require_eleven_questions:
+        if used_trailing_fence and tf_match is not None:
+            eq_prefix = strip_non_authoritative_block_markdown(raw_text[:tf_match.start()])
+        else:
+            block_clean = strip_non_authoritative_block_markdown(raw_text)
+            block_matches = list(
+                APPROVAL_BLOCK_RE.finditer(mask_inline_backticks_preserving_offsets(block_clean))
+            )
+            block_start = block_matches[-1].start() if block_matches else 0
+            eq_prefix = block_clean[:block_start]
+        ok_q, q_reason = validate_eleven_questions_reply(
+            eq_prefix, expected_owner=expected_owner, pre_sliced=True
+        )
+        if not ok_q:
+            return None, q_reason
 
     return chosen, "OK"
 
