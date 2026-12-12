@@ -11,12 +11,32 @@ Stage 1 owners and Anti-Bias independent review isolation is preserved.
 
 from __future__ import annotations
 
+import sys
 import unicodedata
 from typing import Any, Mapping, Protocol, Sequence
+
+_mod = sys.modules.setdefault("release_approval_roster", sys.modules[__name__])
+try:
+    import scripts.ci as _scripts_ci_pkg
+except ModuleNotFoundError as _exc:
+    if _exc.name not in ("scripts", "scripts.ci"):
+        raise
+else:
+    if sys.modules.get("scripts.ci.release_approval_roster") in (None, sys.modules[__name__]):
+        sys.modules["scripts.ci.release_approval_roster"] = _mod
+    if not hasattr(_scripts_ci_pkg, "release_approval_roster"):
+        _scripts_ci_pkg.release_approval_roster = sys.modules["scripts.ci.release_approval_roster"]
 
 ALLOWED_ROSTER_STATUSES = frozenset({"APPROVED", "PENDING", "REJECTED"})
 ALLOWED_APPROVAL_VERDICTS = frozenset({"APPROVE", "REJECT"})
 MAX_PATHS_PER_OWNER = 10
+
+_PROMPT_ESCAPE_MAP = {
+    "\r": "\\r",
+    "\n": "\\n",
+    "\t": "\\t",
+    "`": "\\x60",
+}
 
 
 class OwnerApprovalLike(Protocol):
@@ -33,6 +53,21 @@ def normalize_changed_path(raw_path: str) -> str:
     return norm.lstrip("/")
 
 
+def _escape_prompt_char(ch: str) -> str:
+    mapped = _PROMPT_ESCAPE_MAP.get(ch)
+    if mapped is not None:
+        return mapped
+    category = unicodedata.category(ch)
+    if not (category.startswith("C") or category in ("Zl", "Zp")):
+        return ch
+    code = ord(ch)
+    if code < 0x100:
+        return f"\\x{code:02x}"
+    if code < 0x10000:
+        return f"\\u{code:04x}"
+    return f"\\U{code:08x}"
+
+
 def _matches_prefix(norm: str, prefix: str) -> bool:
     """Match a directory or exact path prefix on path-separator boundaries."""
     p = normalize_changed_path(prefix)
@@ -45,29 +80,7 @@ def _matches_prefix(norm: str, prefix: str) -> bool:
 
 def sanitize_path_for_prompt(path: str) -> str:
     """Escape newlines, carriage returns, line/paragraph separators, control chars, and backticks."""
-    out: list[str] = []
-    for ch in path:
-        if ch == "\r":
-            out.append("\\r")
-        elif ch == "\n":
-            out.append("\\n")
-        elif ch == "\t":
-            out.append("\\t")
-        elif ch == "`":
-            out.append("\\x60")
-        else:
-            category = unicodedata.category(ch)
-            if category.startswith("C") or category in ("Zl", "Zp"):
-                code = ord(ch)
-                if code < 0x100:
-                    out.append(f"\\x{code:02x}")
-                elif code < 0x10000:
-                    out.append(f"\\u{code:04x}")
-                else:
-                    out.append(f"\\U{code:08x}")
-            else:
-                out.append(ch)
-    return "".join(out)
+    return "".join(_escape_prompt_char(ch) for ch in path)
 
 
 def map_changed_paths_to_owners(
@@ -214,6 +227,50 @@ def _collect_verified_statuses(
     return verified_statuses
 
 
+def _apply_single_owner_status(
+    raw_oid: Any,
+    raw_status: Any,
+    resolved_statuses: dict[str, str],
+    verified_statuses: Mapping[str, str],
+    current_owner: str,
+) -> None:
+    if not isinstance(raw_oid, str):
+        raise ValueError(
+            f"owner_statuses key must be a string, got {type(raw_oid).__name__}"
+        )
+    if not isinstance(raw_status, str):
+        raise ValueError(
+            f"Invalid Stage 1 roster status {raw_status!r} for Owner {raw_oid!r} "
+            "(must be a string)"
+        )
+    oid = raw_oid.strip().upper()
+    status = raw_status.strip().upper()
+    if status not in ALLOWED_ROSTER_STATUSES:
+        raise ValueError(
+            f"Invalid Stage 1 roster status {raw_status!r} for Owner {oid} "
+            "(allowed: APPROVED, PENDING, REJECTED)"
+        )
+    if oid not in resolved_statuses:
+        raise ValueError(
+            f"owner_statuses includes non-impacted or unknown Owner {raw_oid!r}"
+        )
+    if oid == current_owner and status == "APPROVED":
+        raise ValueError(
+            f"Current Stage 1 reviewer Owner {current_owner} cannot be pre-marked APPROVED"
+        )
+    if oid in verified_statuses and verified_statuses[oid] != status:
+        raise ValueError(
+            f"owner_statuses conflicts with prior_module_approvals for Owner {oid}: "
+            f"{status!r} != {verified_statuses[oid]!r}"
+        )
+    if oid not in verified_statuses and status in ("APPROVED", "REJECTED"):
+        raise ValueError(
+            f"owner_statuses cannot mark Owner {oid} as {status} without a matching "
+            "prior_module_approvals record for this release_sha"
+        )
+    resolved_statuses[oid] = status
+
+
 def _merge_owner_statuses(
     resolved_statuses: dict[str, str],
     verified_statuses: Mapping[str, str],
@@ -222,48 +279,66 @@ def _merge_owner_statuses(
 ) -> None:
     if owner_statuses is not None:
         for raw_oid, raw_status in owner_statuses.items():
-            if not isinstance(raw_oid, str):
-                raise ValueError(
-                    f"owner_statuses key must be a string, got {type(raw_oid).__name__}"
-                )
-            if not isinstance(raw_status, str):
-                raise ValueError(
-                    f"Invalid Stage 1 roster status {raw_status!r} for Owner {raw_oid!r} "
-                    "(must be a string)"
-                )
-            oid = raw_oid.strip().upper()
-            status = raw_status.strip().upper()
-            if status not in ALLOWED_ROSTER_STATUSES:
-                raise ValueError(
-                    f"Invalid Stage 1 roster status {raw_status!r} for Owner {oid} "
-                    "(allowed: APPROVED, PENDING, REJECTED)"
-                )
-            if oid not in resolved_statuses:
-                raise ValueError(
-                    f"owner_statuses includes non-impacted or unknown Owner {raw_oid!r}"
-                )
-            if oid == current_owner and status == "APPROVED":
-                raise ValueError(
-                    f"Current Stage 1 reviewer Owner {current_owner} cannot be pre-marked APPROVED"
-                )
-            if oid in verified_statuses:
-                if verified_statuses[oid] != status:
-                    raise ValueError(
-                        f"owner_statuses conflicts with prior_module_approvals for Owner {oid}: "
-                        f"{status!r} != {verified_statuses[oid]!r}"
-                    )
-            elif status in ("APPROVED", "REJECTED"):
-                raise ValueError(
-                    f"owner_statuses cannot mark Owner {oid} as {status} without a matching "
-                    "prior_module_approvals record for this release_sha"
-                )
-            resolved_statuses[oid] = status
+            _apply_single_owner_status(
+                raw_oid, raw_status, resolved_statuses, verified_statuses, current_owner
+            )
 
     # Uniform anti-self-approval guard after merging prior_module_approvals and owner_statuses.
     if resolved_statuses.get(current_owner) == "APPROVED":
         raise ValueError(
             f"Current Stage 1 reviewer Owner {current_owner} cannot be pre-marked APPROVED"
         )
+
+
+def _format_owner_paths_line(raw_paths: Sequence[str]) -> str:
+    matched_paths = [sanitize_path_for_prompt(p) for p in raw_paths]
+    if not matched_paths:
+        return "    - Matched paths (0): (explicitly included; no direct path match)"
+    shown = matched_paths[:MAX_PATHS_PER_OWNER]
+    formatted = ", ".join(f"`{p}`" for p in shown)
+    if len(matched_paths) > MAX_PATHS_PER_OWNER:
+        formatted += f", ... (+{len(matched_paths) - MAX_PATHS_PER_OWNER} more)"
+    return f"    - Matched paths ({len(matched_paths)}): {formatted}"
+
+
+def _render_impacted_section(
+    effective_impacted: Sequence[str],
+    owners_by_upper: Mapping[str, Any],
+    resolved_statuses: Mapping[str, str],
+    matched_by_owner: Mapping[str, Sequence[str]],
+    current_owner: str,
+) -> list[str]:
+    if not effective_impacted:
+        return ["- Impacted Stage 1 Owners (0): (none)"]
+    lines = [
+        f"- Impacted Stage 1 Owners ({len(effective_impacted)}): "
+        + ", ".join(f"Owner {oid}" for oid in effective_impacted)
+    ]
+    for oid in effective_impacted:
+        role = str(owners_by_upper[oid].get("role", ""))
+        suffix = " (current reviewer)" if oid == current_owner else ""
+        lines.append(f"  - Owner {oid} ({role}): `{resolved_statuses[oid]}`{suffix}")
+        lines.append(_format_owner_paths_line(matched_by_owner.get(oid, ())))
+    return lines
+
+
+def _render_non_impacted_section(
+    non_impacted: Sequence[str],
+    owners_by_upper: Mapping[str, Any],
+) -> list[str]:
+    if not non_impacted:
+        return ["- Non-Impacted Module Owners: (none)"]
+    lines = [
+        "- Non-Impacted Module Owners "
+        "(not matched by changed-path ownership map; no approval required for this release):"
+    ]
+    for oid in non_impacted:
+        role = str(owners_by_upper[oid].get("role", ""))
+        lines.append(
+            f"  - Owner {oid} ({role}): `NOT_IMPACTED_BY_CHANGED_PATH_OWNERSHIP_MAP` "
+            "(no approval required for this release)"
+        )
+    return lines
 
 
 def build_stage1_roster_block(
@@ -314,43 +389,17 @@ def build_stage1_roster_block(
             "performs Stage 2 final sign-off."
         ),
     ]
-    if effective_impacted:
-        lines.append(
-            f"- Impacted Stage 1 Owners ({len(effective_impacted)}): "
-            + ", ".join(f"Owner {oid}" for oid in effective_impacted)
+    lines.extend(
+        _render_impacted_section(
+            effective_impacted,
+            owners_by_upper,
+            resolved_statuses,
+            matched_by_owner,
+            current_owner,
         )
-        for oid in effective_impacted:
-            role = str(owners_by_upper[oid].get("role", ""))
-            suffix = " (current reviewer)" if oid == current_owner else ""
-            lines.append(f"  - Owner {oid} ({role}): `{resolved_statuses[oid]}`{suffix}")
-            matched_paths = [
-                sanitize_path_for_prompt(p) for p in matched_by_owner.get(oid, ())
-            ]
-            if matched_paths:
-                shown = matched_paths[:MAX_PATHS_PER_OWNER]
-                formatted = ", ".join(f"`{p}`" for p in shown)
-                if len(matched_paths) > MAX_PATHS_PER_OWNER:
-                    formatted += f", ... (+{len(matched_paths) - MAX_PATHS_PER_OWNER} more)"
-                lines.append(f"    - Matched paths ({len(matched_paths)}): {formatted}")
-            else:
-                lines.append("    - Matched paths (0): (explicitly included; no direct path match)")
-    else:
-        lines.append("- Impacted Stage 1 Owners (0): (none)")
-
+    )
     non_impacted = [oid for oid in all_module_owners if oid not in resolved_statuses]
-    if non_impacted:
-        lines.append(
-            "- Non-Impacted Module Owners "
-            "(not matched by changed-path ownership map; no approval required for this release):"
-        )
-        for oid in non_impacted:
-            role = str(owners_by_upper[oid].get("role", ""))
-            lines.append(
-                f"  - Owner {oid} ({role}): `NOT_IMPACTED_BY_CHANGED_PATH_OWNERSHIP_MAP` "
-                "(no approval required for this release)"
-            )
-    else:
-        lines.append("- Non-Impacted Module Owners: (none)")
+    lines.extend(_render_non_impacted_section(non_impacted, owners_by_upper))
 
     lines.append(
         f"- Stage 2 Final Gate: Owner {chief} (Chief Release Owner) — `PENDING_STAGE_2` "
@@ -402,6 +451,41 @@ def build_stage1_prior_approvals_block(
     return "\n".join(lines) + "\n\n"
 
 
+def _select_release_train_state_note(
+    merged_prs: Sequence[int],
+    open_prs: Sequence[int],
+    src_branch: str,
+    *,
+    baseline_only: bool,
+    partial_batch: bool,
+) -> str:
+    if merged_prs and open_prs:
+        merged_list = ", ".join(f"#{n}" for n in merged_prs)
+        open_list = ", ".join(f"#{n}" for n in open_prs)
+        return (
+            f"Already-integrated PRs ({merged_list}) are ALREADY `MERGED` on GitHub into {src_branch} "
+            "(expect GitHub state `MERGED`, NOT `OPEN`); do NOT `REJECT` because GitHub reports them as `MERGED`. "
+            f"Newly queued staging PRs ({open_list}) intentionally remain `OPEN` on GitHub until Phase 2 "
+            "atomic fast-forward promotion after Owner approval."
+        )
+    if merged_prs:
+        merged_list = ", ".join(f"#{n}" for n in merged_prs)
+        return (
+            f"Included PRs ({merged_list}) are ALREADY `MERGED` on GitHub into {src_branch} "
+            "(expect GitHub state `MERGED`, NOT `OPEN`); do NOT `REJECT` solely because GitHub reports them as `MERGED`."
+        )
+    if baseline_only or partial_batch:
+        return (
+            f"Included PRs already merged into {src_branch} show GitHub state `MERGED` (NOT `OPEN`); "
+            "do NOT `REJECT` solely because GitHub reports them as `MERGED`. Any newly queued staging PRs "
+            "intentionally remain `OPEN` on GitHub until Phase 2 atomic fast-forward promotion after Owner approval."
+        )
+    return (
+        "Newly queued staging PRs intentionally remain `OPEN` on GitHub until Phase 2 atomic fast-forward "
+        f"promotion after Owner approval (any PR already merged into {src_branch} naturally shows GitHub state `MERGED`)."
+    )
+
+
 def build_release_train_context_line(
     *,
     release_branch: str,
@@ -420,32 +504,13 @@ def build_release_train_context_line(
         if (source_release_branch and source_release_branch.strip())
         else "the daily `release/YYYY-MM-DD` integration branch"
     )
-    if merged_prs and open_prs:
-        merged_list = ", ".join(f"#{n}" for n in merged_prs)
-        open_list = ", ".join(f"#{n}" for n in open_prs)
-        state_note = (
-            f"Already-integrated PRs ({merged_list}) are ALREADY `MERGED` on GitHub into {src_branch} "
-            "(expect GitHub state `MERGED`, NOT `OPEN`); do NOT `REJECT` because GitHub reports them as `MERGED`. "
-            f"Newly queued staging PRs ({open_list}) intentionally remain `OPEN` on GitHub until Phase 2 "
-            "atomic fast-forward promotion after Owner approval."
-        )
-    elif merged_prs:
-        merged_list = ", ".join(f"#{n}" for n in merged_prs)
-        state_note = (
-            f"Included PRs ({merged_list}) are ALREADY `MERGED` on GitHub into {src_branch} "
-            "(expect GitHub state `MERGED`, NOT `OPEN`); do NOT `REJECT` solely because GitHub reports them as `MERGED`."
-        )
-    elif baseline_only or partial_batch:
-        state_note = (
-            f"Included PRs already merged into {src_branch} show GitHub state `MERGED` (NOT `OPEN`); "
-            "do NOT `REJECT` solely because GitHub reports them as `MERGED`. Any newly queued staging PRs "
-            "intentionally remain `OPEN` on GitHub until Phase 2 atomic fast-forward promotion after Owner approval."
-        )
-    else:
-        state_note = (
-            "Newly queued staging PRs intentionally remain `OPEN` on GitHub until Phase 2 atomic fast-forward "
-            f"promotion after Owner approval (any PR already merged into {src_branch} naturally shows GitHub state `MERGED`)."
-        )
+    state_note = _select_release_train_state_note(
+        merged_prs,
+        open_prs,
+        src_branch,
+        baseline_only=baseline_only,
+        partial_batch=partial_batch,
+    )
     return (
         f"- Release Train Context: `{release_branch}` is the pre-promotion staging branch already merged "
         f"with the included PRs and verified green on all required CI checks. {state_note}\n\n"
