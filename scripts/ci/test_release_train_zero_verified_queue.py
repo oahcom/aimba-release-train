@@ -149,6 +149,9 @@ class _RealBareGitTrainGH:
     def set_branch_lock(self, branch: str, locked: bool) -> None:
         self.locks.append((branch, locked))
 
+    def verify_issue_exists(self, _issue_number: int) -> Tuple[bool, str]:
+        return (True, "ok")
+
     def reconcile_main_protection(self, checks: Sequence[str], *, locked: bool = True) -> None:
         _ = checks
         self.locks.append(("main", locked))
@@ -224,6 +227,7 @@ class ZeroVerifiedContinueQueueBareGitE2ETests(unittest.TestCase):
             701: {
                 "number": 701,
                 "title": "feat: bad integrated",
+                "body": "Closes #9001",
                 "state": "MERGED",
                 "mergedAt": "2026-12-12T01:00:00Z",
                 "baseRefName": self.TODAY,
@@ -232,6 +236,7 @@ class ZeroVerifiedContinueQueueBareGitE2ETests(unittest.TestCase):
                 "createdAt": "2026-12-12T00:30:00Z",
                 "labels": [],
                 "comments": [],
+                "closingIssuesReferences": [{"number": 9001, "repository": {"nameWithOwner": self.REPO}}],
                 "statusCheckRollup": [],
             },
         }
