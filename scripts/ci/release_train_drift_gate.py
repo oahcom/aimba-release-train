@@ -49,8 +49,11 @@ def _parse_git_raw_diff_z(raw_output: str) -> Optional[Dict[str, Tuple[str, str,
     entries: Dict[str, Tuple[str, str, str, str, str]] = {}
     for idx in range(0, len(tokens), 2):
         match = _RAW_DIFF_HEADER_RE.match(tokens[idx])
-        norm_path = normalize_changed_path(tokens[idx + 1])
-        if match is None or not norm_path:
+        raw_path = tokens[idx + 1]
+        if raw_path != raw_path.strip():
+            return None
+        norm_path = normalize_changed_path(raw_path)
+        if match is None or not norm_path or norm_path in entries:
             return None
         entries[norm_path] = (
             match.group("src_mode"),
@@ -98,14 +101,24 @@ def compute_owner_domain_scope_fingerprint(
             timeout=60,
             check=False,
         )
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
         return None
     if proc.returncode != 0:
         return None
     entries_by_path = _parse_git_raw_diff_z(proc.stdout)
     if entries_by_path is None:
         return None
-    _ = changed_files  # Never trust caller-supplied paths that may have folded renames.
+    if changed_files is not None:
+        normalized_changed: set[str] = set()
+        for raw_changed in changed_files:
+            if raw_changed != raw_changed.strip():
+                return None
+            norm_changed = normalize_changed_path(raw_changed)
+            if not norm_changed or norm_changed in normalized_changed:
+                return None
+            normalized_changed.add(norm_changed)
+        if normalized_changed != set(entries_by_path):
+            return None
     matched_by_owner, _ = map_changed_paths_to_owners(sorted(entries_by_path), config)
     scoped_paths = sorted(matched_by_owner.get(oid, ()))
     if not scoped_paths:

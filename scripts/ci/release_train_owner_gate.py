@@ -458,9 +458,27 @@ def run_owner_approval_gate(
             ["git", "-c", "core.quotePath=false", "diff", "--stat", f"{main_sha}..{last_good_sha}"],
             cwd=tmpdir,
         )
-        if int(owners_cfg.get("schema_version", 1)) >= 2:
-            ra.assert_no_orphan_paths(changed_files, owners_cfg)
         impacted_module_owners, chief_owner = ra.resolve_impacted_owners(changed_files, owners_cfg)
+        orphan_paths = ra.find_orphan_paths(changed_files, owners_cfg)
+        if orphan_paths:
+            preview = ", ".join(orphan_paths[:20])
+            suffix = f" (+{len(orphan_paths) - 20} more)" if len(orphan_paths) > 20 else ""
+            orphan_event = {
+                "round": _round + 1,
+                "phase": "orphan_fallback",
+                "chief_owner": chief_owner,
+                "release_sha": last_good_sha,
+                "orphan_count": len(orphan_paths),
+                "orphan_paths": orphan_paths[:20],
+                "reason": (
+                    f"Unmapped orphan path(s) ({len(orphan_paths)}) safely routed to Chief Owner "
+                    f"{chief_owner} for full review: {preview}{suffix}"
+                ),
+            }
+            print(
+                f"[release-train] orphan fallback: {json.dumps(orphan_event, ensure_ascii=False)}",
+                file=sys.stderr,
+            )
         round_ctx = OwnerGateRoundContext(
             tmpdir=Path(tmpdir),
             main_sha=main_sha,

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import sqlite3
 import sys
@@ -109,16 +110,16 @@ def _parse_utc_timestamp(raw: Any) -> Optional[float]:
 
 
 def _is_reject_blocking_approve(rej: _VerdictRecord, app: _VerdictRecord) -> bool:
-    """Fail-Closed: block reuse if REJECT is newer, concurrent, or timestamp-incomparable across DBs."""
+    """Fail-Closed: block reuse on same-DB newer/concurrent/clock-skewed REJECT or any cross-DB REJECT."""
     rej_src, _rej_ap, rej_ts, rej_rowid = rej
     app_src, _app_ap, app_ts, app_rowid = app
-    if rej_src == app_src:
-        if rej_ts is not None and app_ts is not None and rej_ts != app_ts:
-            return rej_ts > app_ts
-        return rej_rowid > app_rowid
-    if rej_ts is None or app_ts is None:
+    if rej_src != app_src:
         return True
-    return rej_ts >= app_ts
+    if rej_rowid > app_rowid:
+        return True
+    if rej_ts is not None and app_ts is not None and rej_ts >= app_ts:
+        return True
+    return False
 
 
 def _scan_gemini_receipts_canonical(
@@ -249,12 +250,19 @@ def _select_unblocked_approve(
     now_ts: Optional[float] = None,
 ) -> Tuple[Optional[_VerdictRecord], bool]:
     rejects = [rec for rec in all_records if rec[1].verdict == "REJECT"]
+    if max_age_seconds is not None and not (math.isfinite(max_age_seconds) and max_age_seconds >= 0.0):
+        return None, bool(rejects)
     eff_now = time.time() if now_ts is None else float(now_ts)
+    if not math.isfinite(eff_now):
+        return None, bool(rejects)
     approves = [
         rec for rec in all_records
         if rec[1].verdict == "APPROVE"
         and rec[1].session_id.lower() not in forbidden
-        and (max_age_seconds is None or (rec[2] is not None and (eff_now - rec[2]) <= max_age_seconds))
+        and (
+            max_age_seconds is None
+            or (rec[2] is not None and math.isfinite(rec[2]) and 0.0 <= (eff_now - rec[2]) <= max_age_seconds)
+        )
     ]
     if not approves:
         return None, bool(rejects)
