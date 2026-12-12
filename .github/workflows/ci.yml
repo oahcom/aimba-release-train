@@ -21,4 +21,4 @@ jobs:
       - name: Verify production contract consistency
         run: python3 scripts/ci/release_train_preflight.py --ci-contract-check
       - name: Run release-train unit & integration tests
-        run: python3 -m pytest -q scripts/ci/test_release_*.py
+        run: python3 -m pytest -q scripts/ci/

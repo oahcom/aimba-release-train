@@ -232,7 +232,7 @@ class ReleaseApprovalTestCase(unittest.TestCase):
         self.assertIsNotNone(parsed)
 
     def test_all_nine_baseline_owner_prompts_exist(self) -> None:
-        self.assertEqual(set(self.config["owners"].keys()), set("ABCDEFGHI"))
+        self.assertEqual(set(self.config["owners"].keys()), set("ABCDEFGHIJK"))
         for owner_id, spec in self.config["owners"].items():
             prompt_path = REPO_ROOT / spec["prompt_path"]
             self.assertTrue(
@@ -252,8 +252,8 @@ class ReleaseApprovalTestCase(unittest.TestCase):
         )
         self.assertEqual(chief, "A")
         # B (memory-domain), D (memory-storage-sqlite), H (bmcp-server),
-        # I (bilateral forget/fence co-trigger).
-        self.assertEqual(module_owners, ["B", "D", "H", "I"])
+        # I (bilateral forget/fence co-trigger), J (scripts/ci), K (cross-cutting code).
+        self.assertEqual(module_owners, ["B", "D", "H", "I", "J", "K"])
 
     def test_build_prompt_reuses_baseline_prompt_and_exact_sha(self) -> None:
         prompt = ra.build_owner_review_prompt(
@@ -873,7 +873,7 @@ class ReleaseApprovalTestCase(unittest.TestCase):
         }
         self.assertEqual(
             self.config.get("global_contract_path"),
-            "14-ai-development/prompts/global/chatgpt-session-contract-v2.en.md",
+            "14-ai-development/prompts/global/chatgpt-session-contract-v2.zh-CN.md",
         )
         for owner_id, expected_name in expected_versions.items():
             prompt_rel = self.config["owners"][owner_id]["prompt_path"]

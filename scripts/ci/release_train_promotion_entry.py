@@ -227,6 +227,7 @@ def run_decoupled_promotion_with_owner_gate(
     partial_batch: bool = False,
     integrated_commit_shas: Optional[Dict[int, str]] = None,
     preverified_ci_shas: Optional[Sequence[str]] = None,
+    phase2_meta_out: Optional[Dict[str, Any]] = None,
 ) -> Tuple[str, List[int], Any, List[Dict[str, Any]], List[str], str, Optional[str], bool]:
     """Bind A-I owner approval to the exact prepared split SHA and run decoupled Phase 2."""
     approval_decision: Any = None
@@ -326,6 +327,13 @@ def run_decoupled_promotion_with_owner_gate(
     if skipped is not None:
         for pr_num in split_result.skipped_idempotent_prs:
             skipped.append((pr_num, "already_promoted_patch_id"))
+    if phase2_meta_out is not None:
+        phase2_meta_out["today_branch_converged"] = bool(
+            getattr(split_result, "today_branch_converged", True)
+        )
+        phase2_meta_out["issue_close_summary"] = dict(
+            getattr(split_result, "issue_close_summary", None) or {}
+        )
     final_sha = split_result.promoted_main if split_result.promoted else last_good_sha
     return (
         final_sha, accepted, approval_decision, approval_diagnostics,
