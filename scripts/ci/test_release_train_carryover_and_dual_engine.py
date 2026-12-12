@@ -263,10 +263,13 @@ class Fix1CarryoverAncestryTests(unittest.TestCase):
                     return res.stdout
 
                 def get_pr_metadata_for_integration_audit(self, number):
-                    return metas[number]
+                    return {**metas[number], "closingIssuesReferences": [{"number": 9000 + number, "repository": {"nameWithOwner": "example/repo"}}]}
 
                 def get_check_runs(self, _sha):
                     return []
+
+                def verify_issue_exists(self, _issue_number):
+                    return (True, "ok")
 
             fetched_branches: list[str] = []
 
@@ -554,7 +557,7 @@ class Fix4BridgeMergeTests(unittest.TestCase):
         _git(work, "push", "-q", "origin", "release/2026-12-10")
         _git(root, "clone", "-q", str(origin), str(clone))
         _git(clone, "config", "user.email", "t@example.invalid"); _git(clone, "config", "user.name", "Test")
-        meta = lambda n, b, s: {"number": n, "state": "MERGED", "mergedAt": "2026-12-09T10:00:00Z", "baseRefName": b, "headRefOid": s, "mergeCommit": {"oid": s}, "comments": [], "title": f"p{n}", "createdAt": "2026-12-09T09:00:00Z"}
+        meta = lambda n, b, s: {"number": n, "state": "MERGED", "mergedAt": "2026-12-09T10:00:00Z", "baseRefName": b, "headRefOid": s, "mergeCommit": {"oid": s}, "comments": [], "title": f"p{n}", "createdAt": "2026-12-09T09:00:00Z", "closingIssuesReferences": [{"number": 9000 + n, "repository": {"nameWithOwner": "example/repo"}}]}
         return clone, main_sha, c3, {11: meta(11, "release/2026-12-09", c1), 12: meta(12, "release/2026-12-09", c2), 13: meta(13, "release/2026-12-10", c3)}
 
     def _run_audit(self, clone: Path, main_sha: str, metas: dict, out_shas: dict, *, max_commits: int = 0):
@@ -563,6 +566,7 @@ class Fix4BridgeMergeTests(unittest.TestCase):
             def _run(self, cmd, cwd=None): return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, check=True).stdout
             def get_pr_metadata_for_integration_audit(self, n): return metas[n]
             def get_check_runs(self, _sha): return []
+            def verify_issue_exists(self, _issue_number): return (True, "ok")
         return audit_and_replay_integration_branch(
             FakeGH(), "example/repo", str(clone), main_sha, "release/2026-12-10", "staging/test", [],
             timeout_per_pr=60, integration_sess_verifier=None, ejected=[], push_staging_fn=lambda: None,
