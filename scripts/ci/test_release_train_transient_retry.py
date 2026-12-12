@@ -431,9 +431,11 @@ class TestGitHubCLITransientRetry(unittest.TestCase):
         joined = " ".join(str(part) for part in proc_mock.call_args.args[0])
         self.assertIn("DELETE", joined)
         self.assertIn("ready-for-release", joined)
-        label_call, comment_call = run_mock.call_args_list
+        label_call, comment_call = run_mock.call_args_list[:2]
         self.assertEqual(json.loads(label_call.kwargs["input_text"]), {"labels": ["release-ejected"]})
         self.assertIn("checks failed", json.loads(comment_call.kwargs["input_text"])["body"])
+        self.assertGreaterEqual(len(run_mock.call_args_list), 3)
+        self.assertIn("closingIssuesReferences,title,body", " ".join(run_mock.call_args_list[2].args[0]))
 
     def test_git_remote_retries_fetch_and_transient_push_but_never_deterministic_push_errors(self) -> None:
         gh = GitHubCLI("oahcom/AiMemoryBrainArchitecture")
@@ -990,8 +992,8 @@ class TestRateLimitRecoveryAndBudgetPreflight(unittest.TestCase):
             "check_github_rate_limit_budget",
             side_effect=RateLimitExceededError("budget exhausted", resource="core", remaining=0, reset_epoch=9999),
         ) as budget_mock, mock.patch.object(rt, "run_release_train") as train_mock:
-            with self.assertRaises(RateLimitExceededError):
-                rt.main(["--dry-run"])
+            rc = rt.main(["--dry-run"])
+        self.assertEqual(rc, rt.BLOCKED_EXIT_CODE)
         budget_mock.assert_called_once()
         train_mock.assert_not_called()
 
