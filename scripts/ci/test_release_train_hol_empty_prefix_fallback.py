@@ -109,6 +109,9 @@ class _LocalBareGitHubCLI:
     def get_pr_metadata_for_integration_audit(self, pr_number: int) -> Dict[str, Any]:
         return self.pr_meta_by_number[pr_number]
 
+    def verify_issue_exists(self, issue_number: int) -> tuple[bool, str]:
+        return (True, "ok")
+
     def get_check_runs(self, sha: str) -> List[Dict[str, Any]]:
         return [
             {

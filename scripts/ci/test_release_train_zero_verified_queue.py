@@ -149,6 +149,9 @@ class _RealBareGitTrainGH:
     def set_branch_lock(self, branch: str, locked: bool) -> None:
         self.locks.append((branch, locked))
 
+    def verify_issue_exists(self, _issue_number: int) -> Tuple[bool, str]:
+        return (True, "ok")
+
     def reconcile_main_protection(self, checks: Sequence[str], *, locked: bool = True) -> None:
         _ = checks
         self.locks.append(("main", locked))

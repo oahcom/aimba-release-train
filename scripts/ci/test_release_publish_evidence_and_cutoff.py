@@ -434,6 +434,7 @@ class TestNonRetroactiveSchemaCutoff(unittest.TestCase):
             elig, skip = sel.select_eligible_prs(
                 [pr_old, pr_new_bad, pr_new_ok],
                 session_verifier=verifier,
+                issue_verifier=lambda _n: (True, "ok"),
                 now=datetime(2026, 12, 10, 5, 59, 59, tzinfo=timezone.utc),
             )
             self.assertEqual([p.title for p in elig], ["old", "new ok"])
@@ -457,7 +458,12 @@ class TestNonRetroactiveSchemaCutoff(unittest.TestCase):
             pr_v2 = sel.CandidatePR(115, "pre-cutoff-created v2", head_sha, "2026-12-10T05:00:00Z", False, [], all_green, [canonical_comment], closing_issues=[9115])
 
             post_cutoff_now = datetime(2026, 12, 10, 6, 0, 0, tzinfo=timezone.utc)
-            elig, skip = sel.select_eligible_prs([pr_v1, pr_v2], session_verifier=verifier, now=post_cutoff_now)
+            elig, skip = sel.select_eligible_prs(
+                [pr_v1, pr_v2],
+                session_verifier=verifier,
+                issue_verifier=lambda _n: (True, "ok"),
+                now=post_cutoff_now,
+            )
             self.assertEqual([p.title for p in elig], ["pre-cutoff-created v2"])
             self.assertEqual(len(skip), 1)
             self.assertIn("schema v2", skip[0][1])
@@ -536,7 +542,11 @@ class TestNonRetroactiveSchemaCutoff(unittest.TestCase):
             # Whitespace-only created_at must NOT downgrade to V1; must fail closed in select_eligible_prs.
             all_green = {r: "success" for r in sel.REQUIRED_CHECKS}
             pr_ws = sel.CandidatePR(112, "ws created_at", head_sha, "   ", False, [], all_green, [canonical_comment], closing_issues=[9112])
-            elig, skip = sel.select_eligible_prs([pr_ws], session_verifier=verifier)
+            elig, skip = sel.select_eligible_prs(
+                [pr_ws],
+                session_verifier=verifier,
+                issue_verifier=lambda _n: (True, "ok"),
+            )
             self.assertEqual(elig, [])
             self.assertEqual(len(skip), 1)
             self.assertIn("invalid commit_timestamp", skip[0][1])

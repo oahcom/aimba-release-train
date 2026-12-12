@@ -32,9 +32,19 @@ _HTML_COMMENT_RE = re.compile(r"<!--[\s\S]*?-->")
 _HTML_COMMENT_UNCLOSED_RE = re.compile(r"<!--[\s\S]*\Z")
 _FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 _INLINE_CODE_RE = re.compile(r"(`+)[\s\S]*?\1")
-_HTTP_404_RE = re.compile(r"\b(?:http\s*404|404\s+not\s+found)\b", re.IGNORECASE)
-_HTTP_410_RE = re.compile(r"\b(?:http\s*410|410\s+gone)\b", re.IGNORECASE)
-_NON_404_410_HTTP_STATUS_RE = re.compile(r"\bhttp\s*(?!404\b|410\b)[45]\d{2}\b", re.IGNORECASE)
+_HTTP_404_RE = re.compile(
+    r"\(\s*HTTP\s+404\s*\)|(?:^|[\r\n])\s*HTTP(?:/\d(?:\.\d)?)?\s+404(?:\s+Not\s+Found\b|\s*:|\s*$)",
+    re.IGNORECASE,
+)
+_HTTP_410_RE = re.compile(
+    r"\(\s*HTTP\s+410\s*\)|(?:^|[\r\n])\s*HTTP(?:/\d(?:\.\d)?)?\s+410(?:\s+Gone\b|\s*:|\s*$)",
+    re.IGNORECASE,
+)
+_NON_404_410_HTTP_STATUS_RE = re.compile(
+    r"\bhttp(?:/\d(?:\.\d)?)?\s*(?!404\b|410\b)[45]\d{2}\b"
+    r"|\b(?:500\s+internal\s+server\s+error|401\s+unauthorized|403\s+forbidden|422\s+unprocessable)\b",
+    re.IGNORECASE,
+)
 
 
 def _is_permanent_missing_issue_error(message: str) -> bool:
@@ -180,7 +190,7 @@ def verify_pr_issue_binding(
     pr_number: int,
     title: str = "",
     body: str = "",
-    closing_issues: Sequence[int] = (),
+    closing_issues: Optional[Sequence[int]] = (),
     closing_issue_refs: Any = None,
     repo_name: str = "",
     issue_verifier: Optional[Callable[[int], Tuple[bool, str]]] = None,
@@ -188,15 +198,28 @@ def verify_pr_issue_binding(
     """Fail-Closed hard gate: every PR must link >=1 valid same-repo Issue (1 Issue -> N PRs allowed)."""
     target_repo = str(repo_name or "").strip().lower()
     excluded = pr_number if isinstance(pr_number, int) and not isinstance(pr_number, bool) and pr_number > 0 else None
-    verified_closing: List[int] = []
-    for num in list(closing_issues) + _parse_closing_issue_refs(closing_issue_refs, target_repo):
-        if isinstance(num, int) and not isinstance(num, bool) and num > 0 and num != excluded and num not in verified_closing:
-            verified_closing.append(num)
-    if verified_closing:
-        return True, f"linked_issue:#{verified_closing[0]}"
-    candidates = extract_linked_issue_numbers(title, body, repo_name=target_repo, pr_number=pr_number)
+    raw_closing: List[Any] = []
+    if closing_issues is not None:
+        if isinstance(closing_issues, (list, tuple, set, frozenset)) or (
+            isinstance(closing_issues, Sequence) and not isinstance(closing_issues, (str, bytes, bytearray))
+        ):
+            raw_closing = list(closing_issues)
+    candidates: List[int] = []
+    closing_self_ref = False
+    for num in raw_closing + _parse_closing_issue_refs(closing_issue_refs, target_repo):
+        if isinstance(num, int) and not isinstance(num, bool) and num > 0:
+            if num == excluded:
+                closing_self_ref = True
+                continue
+            if num not in candidates:
+                candidates.append(num)
+    for num in extract_linked_issue_numbers(title, body, repo_name=target_repo, pr_number=pr_number):
+        if num not in candidates:
+            candidates.append(num)
     if not candidates:
-        if excluded is not None and excluded in extract_linked_issue_numbers(title, body, repo_name=target_repo):
+        if excluded is not None and (
+            closing_self_ref or excluded in extract_linked_issue_numbers(title, body, repo_name=target_repo)
+        ):
             return False, f"missing_linked_issue: PR #{excluded} cannot reference itself as an issue"
         return False, "missing_linked_issue: PR title/body must reference at least one same-repo issue"
     if issue_verifier is None:
@@ -229,40 +252,45 @@ def _extract_repo_full_name(repo_info: Any) -> str:
 
 
 def _url_matches_target_repo(raw_url: Any, target_repo: str) -> bool:
-    """Return True iff ``raw_url`` is an http(s) URL whose ``/owner/repo/...`` prefix matches ``target_repo``."""
-    if not isinstance(raw_url, str) or not raw_url.strip():
+    """Return True iff ``raw_url`` is an http(s) github.com URL whose ``/owner/repo/...`` prefix matches ``target_repo``."""
+    norm_target = str(target_repo or "").strip().lower()
+    if not norm_target or not isinstance(raw_url, str) or not raw_url.strip():
         return False
     parsed = urllib.parse.urlparse(raw_url.strip())
-    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+    if parsed.scheme.lower() not in ("http", "https"):
+        return False
+    if (parsed.hostname or "").lower() != "github.com" or parsed.username is not None or parsed.password is not None:
         return False
     parts = [p for p in parsed.path.split("/") if p]
-    return len(parts) >= 2 and f"{parts[0]}/{parts[1]}".lower() == target_repo
+    return len(parts) >= 2 and f"{parts[0]}/{parts[1]}".lower() == norm_target
 
 
 def _parse_closing_issue_refs(refs: Any, repo_name: str) -> List[int]:
     """Parse same-repo closing issue numbers from GraphQL ``closingIssuesReferences`` (Fail-Closed).
 
-    When ``repo_name`` is non-empty, each entry must carry at least one valid repo-identity
-    field (``repository`` or ``url``) matching ``repo_name`` case-insensitively; entries
-    missing both identity fields or with malformed/mismatched fields are skipped Fail-Closed.
+    Requires a non-empty ``repo_name`` and at least one valid repo-identity field
+    (``repository`` or ``url``) per entry matching ``repo_name`` case-insensitively;
+    entries missing both identity fields or with malformed/mismatched fields are skipped Fail-Closed.
     """
     if not isinstance(refs, list):
         return []
     target_repo = str(repo_name or "").strip().lower()
+    if not target_repo:
+        return []
     result: List[int] = []
     for ref in refs:
         if not isinstance(ref, dict):
             continue
         has_repo = "repository" in ref
         has_url = "url" in ref
-        if target_repo and not (has_repo or has_url):
+        if not (has_repo or has_url):
             continue
         if has_repo:
             full_repo = _extract_repo_full_name(ref.get("repository"))
-            if not target_repo or not full_repo or full_repo != target_repo:
+            if not full_repo or full_repo != target_repo:
                 continue
         if has_url:
-            if not target_repo or not _url_matches_target_repo(ref.get("url"), target_repo):
+            if not _url_matches_target_repo(ref.get("url"), target_repo):
                 continue
         num = ref.get("number")
         if isinstance(num, int) and not isinstance(num, bool) and num > 0 and num not in result:

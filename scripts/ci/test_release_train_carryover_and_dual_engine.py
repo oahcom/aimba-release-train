@@ -268,6 +268,9 @@ class Fix1CarryoverAncestryTests(unittest.TestCase):
                 def get_check_runs(self, _sha):
                     return []
 
+                def verify_issue_exists(self, _issue_number):
+                    return (True, "ok")
+
             fetched_branches: list[str] = []
 
             def counting_fetch(fetch_refspec, verify_ref, branch):
@@ -563,6 +566,7 @@ class Fix4BridgeMergeTests(unittest.TestCase):
             def _run(self, cmd, cwd=None): return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, check=True).stdout
             def get_pr_metadata_for_integration_audit(self, n): return metas[n]
             def get_check_runs(self, _sha): return []
+            def verify_issue_exists(self, _issue_number): return (True, "ok")
         return audit_and_replay_integration_branch(
             FakeGH(), "example/repo", str(clone), main_sha, "release/2026-12-10", "staging/test", [],
             timeout_per_pr=60, integration_sess_verifier=None, ejected=[], push_staging_fn=lambda: None,

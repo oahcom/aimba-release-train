@@ -107,6 +107,9 @@ class _LocalGitGH:
     def get_check_runs(self, _sha: str) -> List[Dict[str, Any]]:
         return []
 
+    def verify_issue_exists(self, _issue_number: int) -> tuple[bool, str]:
+        return (True, "ok")
+
 
 class AuditAndReplayIntegrationBranchBareGitTest(unittest.TestCase):
     def setUp(self) -> None:

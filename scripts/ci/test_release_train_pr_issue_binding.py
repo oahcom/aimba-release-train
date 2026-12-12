@@ -24,6 +24,9 @@ from release_train_integration import (
     initialize_staging_branch,
 )
 from release_train_issue_close import (
+    _is_permanent_missing_issue_error,
+    _parse_closing_issue_refs,
+    _url_matches_target_repo,
     extract_linked_issue_numbers,
     make_github_issue_verifier,
     verify_pr_issue_binding,
@@ -358,8 +361,215 @@ class TestPrIssueBindingUnit(unittest.TestCase):
 
         self.assertEqual(skipped, [])
         self.assertEqual([p.number for p in elig], [701, 702, 703, 704])
-        # #3426 is memoized across PR #701 and PR #702; #4041 checked once for #703 (GraphQL closing_issues skips extra REST call for #704)
+        # #3426 is memoized across PR #701 and PR #702; #4041 is verified once for #703 and hits the memoized verifier cache for #704
         self.assertEqual(api_calls, [f"repos/{REPO}/issues/3426", f"repos/{REPO}/issues/4041"])
+
+    def test_closing_issues_and_refs_cannot_bypass_issue_verifier(self) -> None:
+        gh = GitHubCLI(REPO)
+        api_calls: List[str] = []
+
+        def fake_run(args: List[str], **_kwargs: Any) -> str:
+            api_calls.append(args[2])
+            if args[2] == f"repos/{REPO}/issues/4042":
+                return json.dumps({"number": 4042, "state": "open", "pull_request": {"url": "https://api.github.com/pulls/4042"}})
+            if args[2] == f"repos/{REPO}/issues/999999":
+                raise RuntimeError("gh: Not Found (HTTP 404)")
+            raise AssertionError(f"Unexpected command: {args}")
+
+        with mock.patch.object(gh, "_run", side_effect=fake_run):
+            verifier = make_github_issue_verifier(gh)
+            assert verifier is not None
+
+            # closing_issue_refs pointing to a PR number MUST be blocked by issue_verifier
+            ok_pr_ref, reason_pr_ref = verify_pr_issue_binding(
+                pr_number=810,
+                body="",
+                closing_issue_refs=[{"number": 4042, "repository": {"nameWithOwner": REPO}}],
+                repo_name=REPO,
+                issue_verifier=verifier,
+            )
+            self.assertFalse(ok_pr_ref)
+            self.assertIn("linked_issue_not_found_or_is_pr", reason_pr_ref)
+            self.assertIn("is_pull_request", reason_pr_ref)
+
+            # closing_issue_refs pointing to a nonexistent issue MUST be blocked by issue_verifier
+            ok_missing_ref, reason_missing_ref = verify_pr_issue_binding(
+                pr_number=811,
+                body="",
+                closing_issue_refs=[{"number": 999999, "url": f"https://github.com/{REPO}/issues/999999"}],
+                repo_name=REPO,
+                issue_verifier=verifier,
+            )
+            self.assertFalse(ok_missing_ref)
+            self.assertIn("linked_issue_not_found_or_is_pr", reason_missing_ref)
+            self.assertIn("not_found", reason_missing_ref)
+
+            # closing_issues pointing to a PR number or nonexistent issue MUST also go through issue_verifier (cached)
+            ok_closing_list, reason_closing_list = verify_pr_issue_binding(
+                pr_number=812,
+                body="",
+                closing_issues=[4042, 999999],
+                repo_name=REPO,
+                issue_verifier=verifier,
+            )
+            self.assertFalse(ok_closing_list)
+            self.assertIn("is_pull_request", reason_closing_list)
+            self.assertIn("not_found", reason_closing_list)
+
+            # Self-reference only in closing_issue_refs fails closed without hitting verifier
+            ok_self_ref, reason_self_ref = verify_pr_issue_binding(
+                pr_number=813,
+                body="",
+                closing_issue_refs=[{"number": 813, "repository": {"nameWithOwner": REPO}}],
+                repo_name=REPO,
+                issue_verifier=verifier,
+            )
+            self.assertFalse(ok_self_ref)
+            self.assertIn("missing_linked_issue", reason_self_ref)
+            self.assertIn("cannot reference itself", reason_self_ref)
+
+        self.assertEqual(api_calls, [f"repos/{REPO}/issues/4042", f"repos/{REPO}/issues/999999"])
+
+    def test_closing_issues_and_refs_fail_closed_when_issue_verifier_is_none(self) -> None:
+        ok_list, reason_list = verify_pr_issue_binding(
+            pr_number=820,
+            body="",
+            closing_issues=[4041],
+            repo_name=REPO,
+            issue_verifier=None,
+        )
+        self.assertFalse(ok_list)
+        self.assertIn("linked_issue_verifier_unavailable", reason_list)
+
+        ok_refs, reason_refs = verify_pr_issue_binding(
+            pr_number=821,
+            body="",
+            closing_issue_refs=[{"number": 4041, "repository": {"nameWithOwner": REPO}}],
+            repo_name=REPO,
+            issue_verifier=None,
+        )
+        self.assertFalse(ok_refs)
+        self.assertIn("linked_issue_verifier_unavailable", reason_refs)
+
+    def test_valid_same_repo_closing_issue_refs_verified_and_cached(self) -> None:
+        gh = GitHubCLI(REPO)
+        api_calls: List[str] = []
+
+        def fake_run(args: List[str], **_kwargs: Any) -> str:
+            api_calls.append(args[2])
+            if args[2] == f"repos/{REPO}/issues/4041":
+                return json.dumps({"number": 4041, "state": "open"})
+            raise AssertionError(f"Unexpected command: {args}")
+
+        with mock.patch.object(gh, "_run", side_effect=fake_run):
+            verifier = make_github_issue_verifier(gh)
+            assert verifier is not None
+            ref = [{"number": 4041, "repository": {"nameWithOwner": REPO}}]
+            ok1, reason1 = verify_pr_issue_binding(
+                pr_number=830,
+                body="",
+                closing_issue_refs=ref,
+                repo_name=REPO,
+                issue_verifier=verifier,
+            )
+            ok2, reason2 = verify_pr_issue_binding(
+                pr_number=831,
+                body="",
+                closing_issue_refs=ref,
+                repo_name=REPO,
+                issue_verifier=verifier,
+            )
+        self.assertTrue(ok1)
+        self.assertEqual(reason1, "linked_issue:#4041")
+        self.assertTrue(ok2)
+        self.assertEqual(reason2, "linked_issue:#4041")
+        self.assertEqual(api_calls, [f"repos/{REPO}/issues/4041"])
+
+    def test_url_matches_target_repo_rejects_non_github_hosts_and_userinfo(self) -> None:
+        norm_repo = REPO.lower()
+        self.assertTrue(_url_matches_target_repo(f"https://github.com/{REPO}/issues/17", norm_repo))
+        self.assertTrue(_url_matches_target_repo(f"http://GITHUB.COM/{REPO.upper()}/issues/17", norm_repo))
+        for bad_url in (
+            f"https://evil.example/{REPO}/issues/17",
+            f"https://github.com.evil.example/{REPO}/issues/17",
+            f"https://user@github.com/{REPO}/issues/17",
+            f"https://user:pass@github.com/{REPO}/issues/17",
+            f"ftp://github.com/{REPO}/issues/17",
+            f"https://github.com/{REPO}/issues/17",
+        ):
+            target = "" if bad_url == f"https://github.com/{REPO}/issues/17" else norm_repo
+            with self.subTest(bad_url=bad_url, target=target):
+                self.assertFalse(_url_matches_target_repo(bad_url, target))
+        self.assertEqual(
+            _parse_closing_issue_refs([{"number": 17, "url": f"https://evil.example/{REPO}/issues/17"}], REPO),
+            [],
+        )
+
+    def test_parse_closing_issue_refs_empty_target_repo_fails_closed(self) -> None:
+        self.assertEqual(_parse_closing_issue_refs([{"number": 42}], ""), [])
+        self.assertEqual(
+            _parse_closing_issue_refs([{"number": 42, "repository": {"nameWithOwner": REPO}}], ""),
+            [],
+        )
+        ok, reason = verify_pr_issue_binding(
+            pr_number=840,
+            body="",
+            closing_issue_refs=[{"number": 42}],
+            repo_name="",
+            issue_verifier=lambda _n: (True, "ok"),
+        )
+        self.assertFalse(ok)
+        self.assertIn("missing_linked_issue", reason)
+
+    def test_verify_pr_issue_binding_handles_none_and_unexpected_closing_issues_safely(self) -> None:
+        ok_none_with_body, reason_none_with_body = verify_pr_issue_binding(
+            pr_number=850,
+            body="Closes #42",
+            closing_issues=None,
+            repo_name=REPO,
+            issue_verifier=lambda n: (True, "ok") if n == 42 else (False, "not_found"),
+        )
+        self.assertTrue(ok_none_with_body)
+        self.assertEqual(reason_none_with_body, "linked_issue:#42")
+
+        for bad_closing in (None, "42", 42, {"number": 42}):
+            with self.subTest(closing_issues=bad_closing):
+                ok, reason = verify_pr_issue_binding(
+                    pr_number=851,
+                    body="",
+                    closing_issues=bad_closing,  # type: ignore[arg-type]
+                    repo_name=REPO,
+                    issue_verifier=lambda _n: (True, "ok"),
+                )
+                self.assertFalse(ok)
+                self.assertIn("missing_linked_issue", reason)
+
+    def test_is_permanent_missing_issue_error_strict_github_http_semantics(self) -> None:
+        for permanent_msg in (
+            "gh: Not Found (HTTP 404)",
+            "Command failed (1): gh api repos/o/r/issues/1\ngh: Not Found (HTTP 404)",
+            "gh: This issue was deleted (HTTP 410)",
+            "HTTP 404: Not Found",
+            "HTTP/1.1 404 Not Found",
+            "HTTP/2 410 Gone",
+            "HTTP 410: Gone",
+        ):
+            with self.subTest(permanent_msg=permanent_msg):
+                self.assertTrue(_is_permanent_missing_issue_error(permanent_msg))
+
+        for non_permanent_msg in (
+            "",
+            "proxy returned 404 not found in cache",
+            "ticket 410 gone from board",
+            "See docs about HTTP 404 handling",
+            "warning: HTTP 410 deprecation notice",
+            "500 Internal Server Error: gh: Not Found (HTTP 404)",
+            "HTTP/1.1 503 Service Unavailable\ngh: Not Found (HTTP 404)",
+            "403 Forbidden (HTTP 404)",
+            "HTTP 502 Bad Gateway (request-id: 41099)",
+        ):
+            with self.subTest(non_permanent_msg=non_permanent_msg):
+                self.assertFalse(_is_permanent_missing_issue_error(non_permanent_msg))
 
     def test_mixed_pr_and_valid_issue_passes_and_missing_verifier_fails_closed(self) -> None:
         ok, reason = verify_pr_issue_binding(

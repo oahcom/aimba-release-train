@@ -81,6 +81,9 @@ class FakeBatchGitHub:
     def get_check_runs(self, sha: str) -> List[Dict[str, Any]]:
         return []
 
+    def verify_issue_exists(self, issue_number: int) -> tuple[bool, str]:
+        return (True, "ok")
+
     @contextmanager
     def brief_unlock(self, branch: str, *, allow_force_push: bool = False):
         self.unlocks.append((branch, allow_force_push))

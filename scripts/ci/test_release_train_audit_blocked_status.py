@@ -55,9 +55,13 @@ def _local_remote_run(bare: Path):
     real_run = rt.GitHubCLI._run
 
     def _runner(self_gh, args, *, input_text=None, cwd=None, env=None, timeout=None):
+        argv = list(args)
+        if argv[:2] == ["gh", "api"] and len(argv) >= 3 and "/issues/" in str(argv[2]):
+            issue_num = int(str(argv[2]).rsplit("/", 1)[-1])
+            return json.dumps({"number": issue_num, "state": "open"})
         rewritten = [
             str(bare) if str(arg).startswith("https://github.com/") else arg
-            for arg in args
+            for arg in argv
         ]
         return real_run(self_gh, rewritten, input_text=input_text, cwd=cwd, env=env, timeout=timeout)
 
