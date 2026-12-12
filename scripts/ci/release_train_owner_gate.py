@@ -31,7 +31,7 @@ from release_train_owner_gate_collectors import (
     collect_pr_worker_sessions,
 )
 from release_train_promotion_isolation import SubsetProbeCache, run_bisect_probe
-from release_train_git_utils import cherry_pick_replay_commits, resolve_open_pr_replay_commits
+from release_train_git_utils import _is_git_ancestor, cherry_pick_replay_commits, resolve_open_pr_replay_commits
 from release_train_selection import CandidatePR, bisect_batch
 
 _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -127,6 +127,29 @@ def _sync_staging_branch(
     return rebuilt_sha, rebuild_ok
 
 
+def _rehearse_replay_commits(
+    gh: Any,
+    tmpdir: str,
+    r_shas: Sequence[str],
+    last_good_sha: str,
+    fallback_base_sha: Optional[str],
+    today_rehearsal_ref: str,
+) -> bool:
+    """Try cherry-picking r_shas onto last_good_sha, fallback_base_sha, or ahead-only today_rehearsal_ref."""
+    if today_rehearsal_ref and _is_git_ancestor(tmpdir, f"{r_shas[0]}^", last_good_sha) is False:
+        gh._run(["git", "reset", "--hard", today_rehearsal_ref], cwd=tmpdir)
+        ok = cherry_pick_replay_commits(tmpdir, r_shas)
+        gh._run(["git", "reset", "--hard", last_good_sha], cwd=tmpdir)
+        return ok
+    gh._run(["git", "reset", "--hard", last_good_sha], cwd=tmpdir)
+    ok = cherry_pick_replay_commits(tmpdir, r_shas)
+    if not ok and fallback_base_sha and fallback_base_sha != last_good_sha:
+        gh._run(["git", "reset", "--hard", fallback_base_sha], cwd=tmpdir)
+        ok = cherry_pick_replay_commits(tmpdir, r_shas)
+    gh._run(["git", "reset", "--hard", last_good_sha], cwd=tmpdir)
+    return ok
+
+
 def _rehearse_open_prs(
     gh: Any,
     tmpdir: str,
@@ -141,6 +164,7 @@ def _rehearse_open_prs(
     rehearsed_prs: List[CandidatePR] = []
     replay_shas: Dict[int, List[str]] = {}
     effective_today = ""
+    today_rehearsal_ref = ""
     if eligible and today_branch:
         ls_today = gh._git_remote(
             ["ls-remote", "--heads", "origin", f"refs/heads/{today_branch}"],
@@ -152,6 +176,9 @@ def _rehearse_open_prs(
                 cwd=tmpdir,
             )
             effective_today = today_branch
+            cand_today_ref = f"refs/remotes/origin/{today_branch}"
+            if _is_git_ancestor(tmpdir, last_good_sha, cand_today_ref) is True:
+                today_rehearsal_ref = cand_today_ref
     for pr in eligible:
         gh._git_remote(["fetch", "origin", f"pull/{pr.number}/head:pr-{pr.number}"], cwd=tmpdir)
         pr_sha = gh._run(["git", "rev-parse", f"pr-{pr.number}"], cwd=tmpdir).strip()
@@ -168,17 +195,12 @@ def _rehearse_open_prs(
             ejected.append({"number": pr.number, "reason": r_err})
             continue
         replay_shas[pr.number] = r_shas
-        if r_shas:
-            gh._run(["git", "reset", "--hard", last_good_sha], cwd=tmpdir)
-            rehearsal_ok = cherry_pick_replay_commits(tmpdir, r_shas)
-            if not rehearsal_ok and fallback_base_sha and fallback_base_sha != last_good_sha:
-                gh._run(["git", "reset", "--hard", fallback_base_sha], cwd=tmpdir)
-                rehearsal_ok = cherry_pick_replay_commits(tmpdir, r_shas)
-            gh._run(["git", "reset", "--hard", last_good_sha], cwd=tmpdir)
-            if not rehearsal_ok:
-                gh.eject_pr(pr.number, f"Failed pre-merge rehearsal against {today_branch} (merge conflict)")
-                ejected.append({"number": pr.number, "reason": "pre_merge_rehearsal_conflict"})
-                continue
+        if r_shas and not _rehearse_replay_commits(
+            gh, tmpdir, r_shas, last_good_sha, fallback_base_sha, today_rehearsal_ref,
+        ):
+            gh.eject_pr(pr.number, f"Failed pre-merge rehearsal against {today_branch} (merge conflict)")
+            ejected.append({"number": pr.number, "reason": "pre_merge_rehearsal_conflict"})
+            continue
         rehearsed_prs.append(pr)
     return rehearsed_prs, replay_shas
 
@@ -428,7 +450,7 @@ def run_owner_approval_gate(
         approval_prs = [*integrated_prs, *surviving_prs]
         accepted = [p.number for p in approval_prs]
         raw_changed = gh._run(
-            ["git", "-c", "core.quotePath=false", "diff", "--name-only", "-z", f"{main_sha}..{last_good_sha}"],
+            ["git", "-c", "core.quotePath=false", "diff", "--name-only", "--no-renames", "-z", f"{main_sha}..{last_good_sha}"],
             cwd=tmpdir,
         )
         changed_files = [p for p in raw_changed.split("\x00") if p]
@@ -436,9 +458,27 @@ def run_owner_approval_gate(
             ["git", "-c", "core.quotePath=false", "diff", "--stat", f"{main_sha}..{last_good_sha}"],
             cwd=tmpdir,
         )
-        if int(owners_cfg.get("schema_version", 1)) >= 2:
-            ra.assert_no_orphan_paths(changed_files, owners_cfg)
         impacted_module_owners, chief_owner = ra.resolve_impacted_owners(changed_files, owners_cfg)
+        orphan_paths = ra.find_orphan_paths(changed_files, owners_cfg)
+        if orphan_paths:
+            preview = ", ".join(orphan_paths[:20])
+            suffix = f" (+{len(orphan_paths) - 20} more)" if len(orphan_paths) > 20 else ""
+            orphan_event = {
+                "round": _round + 1,
+                "phase": "orphan_fallback",
+                "chief_owner": chief_owner,
+                "release_sha": last_good_sha,
+                "orphan_count": len(orphan_paths),
+                "orphan_paths": orphan_paths[:20],
+                "reason": (
+                    f"Unmapped orphan path(s) ({len(orphan_paths)}) safely routed to Chief Owner "
+                    f"{chief_owner} for full review: {preview}{suffix}"
+                ),
+            }
+            print(
+                f"[release-train] orphan fallback: {json.dumps(orphan_event, ensure_ascii=False)}",
+                file=sys.stderr,
+            )
         round_ctx = OwnerGateRoundContext(
             tmpdir=Path(tmpdir),
             main_sha=main_sha,
@@ -455,6 +495,7 @@ def run_owner_approval_gate(
             baseline_only=not surviving_prs and bool(integrated_prs),
             partial_batch=partial_batch,
             source_release_branch=src_release_branch,
+            repo=repo,
         )
         pr_worker_sessions = collect_pr_worker_sessions(approval_prs, review_evidence_re=REVIEW_EVIDENCE_RE)
 

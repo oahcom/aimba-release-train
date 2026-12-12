@@ -274,22 +274,14 @@ def run_release_train(
                     initialize_staging_branch_fn=initialize_staging_branch,
                     eject_replay_failures_fn=eject_replay_failures,
                     resolve_pr_number_by_commit_sha_fn=lambda r, sha, run_fn, **kw: resolve_pr_number_by_commit_sha(
-                        r,
-                        sha,
-                        run_fn,
-                        rate_limit_query_fn=kw.pop(
-                            "rate_limit_query_fn",
-                            lambda: json.loads(gh._run(["gh", "api", "rate_limit"])),
-                        ),
+                        r, sha, run_fn,
+                        rate_limit_query_fn=kw.pop("rate_limit_query_fn", lambda: json.loads(gh._run(["gh", "api", "rate_limit"]))),
                         **kw,
                     ),
-                    wait_for_checks_fn=wait_for_required_checks,
-                    verify_review_evidence_fn=verify_review_evidence,
-                    max_commits=effective_max_commits,
-                    batch_state=batch_state,
-                    integrated_commit_shas_out=integrated_commit_shas,
-                    isolate_unverified=isolate_unverified,
-                    defer_ci_to_promotion=defer_ci_to_promotion,
+                    wait_for_checks_fn=wait_for_required_checks, verify_review_evidence_fn=verify_review_evidence,
+                    max_commits=effective_max_commits, batch_state=batch_state,
+                    integrated_commit_shas_out=integrated_commit_shas, isolate_unverified=isolate_unverified,
+                    defer_ci_to_promotion=defer_ci_to_promotion, has_candidate_prs=bool(eligible),
                 )
             partial_batch = bool(batch_state.get("partial_batch"))
             prefix_truncated = bool(
@@ -316,6 +308,9 @@ def run_release_train(
                     ejected=ejected, bisect_batch_fn=bisect_batch,
                     **defer_phase1b_kw,
                 )
+                deferred_unverified = batch_state.get("deferred_unverified_commits")
+                if deferred_unverified and not (integrated_prs or surviving_prs):
+                    raise IntegrationAuditBlockedError(deferred_unverified)
                 rehearsal_ctx = RehearsalContext(last_good_sha, tuple(surviving_prs))
                 _mark_promotion_started = unlock_guard.mark_promotion_started
                 phase2_meta: Dict[str, Any] = {}

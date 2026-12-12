@@ -186,6 +186,8 @@ class ReleaseTrainApprovalDiagnosticsTests(unittest.TestCase):
                 if args and args[0] == "git":
                     rewritten = [str(bare) if a.startswith("https://github.com/") else a for a in args]
                     return real_run(self_gh, rewritten, input_text=input_text, cwd=cwd, env=env, timeout=timeout)
+                if list(args)[:2] == ["gh", "api"] and any(str(a).endswith("/issues/9101") for a in args):
+                    return json.dumps({"number": 9101, "state": "open"})
                 return ""
 
             cand = rt.CandidatePR(
@@ -198,6 +200,7 @@ class ReleaseTrainApprovalDiagnosticsTests(unittest.TestCase):
                 checks={c: "success" for c in rt.REQUIRED_CHECKS},
                 comments=[],
                 base_branch="main",
+                closing_issues=[9101],
             )
             with (
                 mock.patch.object(rt.GitHubCLI, "_run", new=fake_run),
