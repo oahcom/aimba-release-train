@@ -178,6 +178,16 @@ class TestCanonicalPublisherE2E(unittest.TestCase):
                 [body], head_sha, session_verifier=verifier, pr_number=75, repo=REPO, min_schema_version=2
             )
             self.assertTrue(ok, msg=reason)
+
+            # Legacy or mismatched reply_sha256 fields in comment must not block when prompt_sha256 and raw APPROVE pass.
+            legacy_payload = dict(payload)
+            legacy_payload["reviewer_1_reply_sha256"] = "0" * 64
+            legacy_payload["reviewer_2_reply_sha256"] = "0" * 64
+            legacy_body = ev.render_review_evidence_marker(legacy_payload)
+            ok_legacy, reason_legacy = ev.verify_review_evidence(
+                [legacy_body], head_sha, session_verifier=verifier, pr_number=75, repo=REPO, min_schema_version=2
+            )
+            self.assertTrue(ok_legacy, msg=reason_legacy)
             gate_payload = pr_gate._extract_evidence([body], head_sha, 75)
             self.assertEqual(gate_payload["head_ref_oid"], head_sha)
             self.assertEqual(gate_payload["reviewer_1_prompt_sha256"], ev.sha256_text(p1))
