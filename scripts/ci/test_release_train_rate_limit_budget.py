@@ -181,8 +181,8 @@ class TestRateLimitRecoveryAndBudgetPreflight(unittest.TestCase):
             "check_github_rate_limit_budget",
             side_effect=RateLimitExceededError("budget exhausted", resource="core", remaining=0, reset_epoch=9999),
         ) as budget_mock, mock.patch.object(rt, "run_release_train") as train_mock:
-            with self.assertRaises(RateLimitExceededError):
-                rt.main(["--dry-run"])
+            rc = rt.main(["--dry-run"])
+        self.assertEqual(rc, rt.BLOCKED_EXIT_CODE)
         budget_mock.assert_called_once()
         train_mock.assert_not_called()
 
