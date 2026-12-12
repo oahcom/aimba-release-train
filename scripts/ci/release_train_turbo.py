@@ -532,7 +532,14 @@ class TurboSupervisor:
 
         # Cheap eligibility rescan if partial_batch or ejected_prs
         ejected = outcome.summary.get("ejected_prs") or ()
-        post_identity = self._fetch_work_identity_fn(current_cst_date(self._now_utc_fn()))
+        try:
+            post_identity = self._fetch_work_identity_fn(current_cst_date(self._now_utc_fn()))
+        except WorkIdentityFetchError:
+            self._last_blocked_identity = None
+            self._last_idle_identity = None
+            self._transient_streak += 1
+            delay = min(self.transient_base_seconds * (2 ** (self._transient_streak - 1)), self.transient_max_seconds)
+            return "work_identity_error", delay
         if should_retry_immediately(
             outcome,
             has_tx_checkpoint=post_tx,

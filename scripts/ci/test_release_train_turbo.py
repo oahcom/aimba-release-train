@@ -264,6 +264,21 @@ class TestReleaseTrainTurboSupervisor(unittest.TestCase):
         self.assertIsNone(sup._last_idle_identity)
         self.assertIsNone(sup._last_blocked_identity)
 
+    def test_18b_post_cycle_work_identity_fetch_error_enters_bounded_backoff(self) -> None:
+        calls = [0]
+        def flaky_fetch(_d: str) -> turbo.WorkIdentity:
+            calls[0] += 1
+            if calls[0] == 1:
+                return _id(prs=(101,))
+            raise turbo.WorkIdentityFetchError("gh api 502 on post-cycle rescan")
+        out = json.dumps({"status": "idle", "retry_class": "idle"})
+        sup = self._make_sup(lambda _c, _d: (0, out, ""), flaky_fetch)
+        action, delay = sup.run_once()
+        self.assertEqual(action, "work_identity_error")
+        self.assertEqual(delay, 60.0)
+        self.assertIsNone(sup._last_idle_identity)
+        self.assertIsNone(sup._last_blocked_identity)
+
     def test_18_baseline_digest_wait_bounded_timeout(self) -> None:
         t = [0.0]
         def fake_sleep(s: float) -> None:
