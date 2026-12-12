@@ -105,7 +105,10 @@ def compute_owner_domain_scope_fingerprint(
     entries_by_path = _parse_git_raw_diff_z(proc.stdout)
     if entries_by_path is None:
         return None
-    _ = changed_files  # Never trust caller-supplied paths that may have folded renames.
+    if changed_files is not None:
+        normalized_changed = {normalize_changed_path(p) for p in changed_files}
+        if "" in normalized_changed or normalized_changed != set(entries_by_path):
+            return None
     matched_by_owner, _ = map_changed_paths_to_owners(sorted(entries_by_path), config)
     scoped_paths = sorted(matched_by_owner.get(oid, ()))
     if not scoped_paths:

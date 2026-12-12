@@ -109,13 +109,15 @@ def _parse_utc_timestamp(raw: Any) -> Optional[float]:
 
 
 def _is_reject_blocking_approve(rej: _VerdictRecord, app: _VerdictRecord) -> bool:
-    """Fail-Closed: block reuse if REJECT is newer, concurrent, or timestamp-incomparable across DBs."""
+    """Fail-Closed: block reuse if REJECT is newer, concurrent, clock-skewed, or timestamp-incomparable."""
     rej_src, _rej_ap, rej_ts, rej_rowid = rej
     app_src, _app_ap, app_ts, app_rowid = app
     if rej_src == app_src:
-        if rej_ts is not None and app_ts is not None and rej_ts != app_ts:
-            return rej_ts > app_ts
-        return rej_rowid > app_rowid
+        if rej_rowid > app_rowid:
+            return True
+        if rej_ts is not None and app_ts is not None and rej_ts >= app_ts:
+            return True
+        return False
     if rej_ts is None or app_ts is None:
         return True
     return rej_ts >= app_ts
@@ -254,7 +256,7 @@ def _select_unblocked_approve(
         rec for rec in all_records
         if rec[1].verdict == "APPROVE"
         and rec[1].session_id.lower() not in forbidden
-        and (max_age_seconds is None or (rec[2] is not None and (eff_now - rec[2]) <= max_age_seconds))
+        and (max_age_seconds is None or (rec[2] is not None and 0.0 <= (eff_now - rec[2]) <= max_age_seconds))
     ]
     if not approves:
         return None, bool(rejects)

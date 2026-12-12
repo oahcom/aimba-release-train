@@ -19,6 +19,7 @@ from unittest import mock
 import scripts.ci.release_approval as ra
 import scripts.ci.release_train_drift_gate as rtdg
 import scripts.ci.release_train_evidence as rte
+import scripts.ci.release_train_evidence_schema as rtes
 import scripts.ci.release_train_gemini_receipts as rtgr
 import scripts.ci.release_train_owner_dispatch as rtod
 import scripts.ci.release_train_owner_gate_collectors as rtogc
@@ -795,18 +796,28 @@ class RealGitDomainScopeReuseE2ETest(unittest.TestCase):
         self.assertNotEqual(fp_c_before, fp_c_with_folded)
 
         # Also verify cross-dir move from base commit itself (where old.py existed in base_sha):
-        # even if caller passes ONLY destination path ["crates/mod_b/moved_from_base.py"],
-        # Owner C's deletion of crates/mod_c/lib.rs is still captured from --no-renames raw diff.
+        # if caller passes ONLY destination path ["crates/mod_b/moved_from_base.rs"], it mismatches
+        # the authoritative --no-renames diff and MUST Fail-Closed (None); with authoritative paths
+        # (or changed_files=None), Owner C's deletion of crates/mod_c/lib.rs is captured.
         _git_run(self.repo, "mv", "crates/mod_c/lib.rs", "crates/mod_b/moved_from_base.rs")
         _git_run(self.repo, "commit", "-m", "refactor: move base mod_c/lib.rs to mod_b")
         sha_mv_base = _git_run(self.repo, "rev-parse", "HEAD").lower()
+        self.assertIsNone(
+            rtdg.compute_owner_domain_scope_fingerprint(
+                self.repo,
+                "C",
+                self.owners_cfg,
+                base_sha=self.base_sha,
+                release_sha=sha_mv_base,
+                changed_files=["crates/mod_b/moved_from_base.rs"],
+            )
+        )
         fp_c_base_mv = rtdg.compute_owner_domain_scope_fingerprint(
             self.repo,
             "C",
             self.owners_cfg,
             base_sha=self.base_sha,
             release_sha=sha_mv_base,
-            changed_files=["crates/mod_b/moved_from_base.rs"],
         )
         self.assertIsNotNone(fp_c_base_mv)
         self.assertNotEqual(fp_c_before, fp_c_base_mv)
@@ -850,6 +861,241 @@ class RealGitDomainScopeReuseE2ETest(unittest.TestCase):
                 self.repo, "A", mutated_c_cfg, base_sha=self.base_sha, release_sha=sha1
             )
         )
+
+    def test_compute_owner_domain_scope_fingerprint_fails_closed_on_changed_files_mismatch(self) -> None:
+        sha1 = self._commit_files(
+            {"crates/mod_b/lib.rs": "pub fn b() -> u32 { 2 }\n", "crates/mod_c/lib.rs": "pub fn c() -> u32 { 2 }\n"},
+            "feat: update mod_b and mod_c",
+        )
+        fp_auth = rtdg.compute_owner_domain_scope_fingerprint(
+            self.repo, "C", self.owners_cfg, base_sha=self.base_sha, release_sha=sha1
+        )
+        self.assertIsNotNone(fp_auth)
+        # Normalized matching paths succeed and match authoritative fingerprint.
+        fp_norm = rtdg.compute_owner_domain_scope_fingerprint(
+            self.repo,
+            "C",
+            self.owners_cfg,
+            base_sha=self.base_sha,
+            release_sha=sha1,
+            changed_files=["./crates/mod_b/lib.rs", "crates/mod_c/lib.rs"],
+        )
+        self.assertEqual(fp_norm, fp_auth)
+        # Missing path -> Fail-Closed None.
+        self.assertIsNone(
+            rtdg.compute_owner_domain_scope_fingerprint(
+                self.repo,
+                "C",
+                self.owners_cfg,
+                base_sha=self.base_sha,
+                release_sha=sha1,
+                changed_files=["crates/mod_c/lib.rs"],
+            )
+        )
+        # Extra path -> Fail-Closed None.
+        self.assertIsNone(
+            rtdg.compute_owner_domain_scope_fingerprint(
+                self.repo,
+                "C",
+                self.owners_cfg,
+                base_sha=self.base_sha,
+                release_sha=sha1,
+                changed_files=["crates/mod_b/lib.rs", "crates/mod_c/lib.rs", "crates/mod_c/extra.rs"],
+            )
+        )
+        # Empty path entry -> Fail-Closed None.
+        self.assertIsNone(
+            rtdg.compute_owner_domain_scope_fingerprint(
+                self.repo,
+                "C",
+                self.owners_cfg,
+                base_sha=self.base_sha,
+                release_sha=sha1,
+                changed_files=["crates/mod_b/lib.rs", "crates/mod_c/lib.rs", ""],
+            )
+        )
+
+    def test_same_db_clock_rollback_reject_still_blocks_earlier_approve(self) -> None:
+        sha1 = self._commit_files({"crates/mod_c/lib.rs": "pub fn c() -> u32 { 2 }\n"}, "feat: mod_c")
+        fp_c = rtdg.compute_owner_domain_scope_fingerprint(
+            self.repo, "C", self.owners_cfg, base_sha=self.base_sha, release_sha=sha1
+        )
+        assert fp_c is not None
+        p_c = ra.build_owner_review_prompt(
+            self.repo, "C", self.owners_cfg, release_branch="release-staging/split-2026-12-12-cccc1111",
+            release_sha=sha1, base_sha=self.base_sha, pr_numbers=[1], changed_files=["crates/mod_c/lib.rs"],
+            diff_summary="", trusted_ref=self.base_sha, domain_scoped=True, slim_prompt=True, domain_scope_fingerprint=fp_c,
+        )
+        # Direct helper checks for same-DB clock rollback and concurrent timestamps.
+        ap_ok = ra.OwnerApproval(owner="C", release_sha=sha1, session_id="a" * 36, verdict="APPROVE", rejected_prs=(), batch_block=False, summary="ok")
+        ap_rej = ra.OwnerApproval(owner="C", release_sha=sha1, session_id="b" * 36, verdict="REJECT", rejected_prs=(1,), batch_block=False, summary="no")
+        # Later rowid REJECT with rolled-back (smaller) timestamp MUST block earlier APPROVE.
+        self.assertTrue(rtos._is_reject_blocking_approve(("gemini", ap_rej, 100.0, 2), ("gemini", ap_ok, 200.0, 1)))
+        # Earlier rowid REJECT with equal or greater timestamp (clock rollback before APPROVE) MUST block.
+        self.assertTrue(rtos._is_reject_blocking_approve(("gemini", ap_rej, 200.0, 1), ("gemini", ap_ok, 200.0, 2)))
+        self.assertTrue(rtos._is_reject_blocking_approve(("gemini", ap_rej, 250.0, 1), ("gemini", ap_ok, 200.0, 2)))
+        # Strictly earlier rowid AND strictly earlier timestamp REJECT does NOT block newer APPROVE.
+        self.assertFalse(rtos._is_reject_blocking_approve(("gemini", ap_rej, 100.0, 1), ("gemini", ap_ok, 200.0, 2)))
+
+        # End-to-end SQLite check: rowid 1 APPROVE at T=10:10Z, rowid 2 REJECT at T=10:05Z (clock rollback).
+        sid_ok = "93333333-3333-4333-8333-333333333331"
+        sid_rej = "93333333-3333-4333-8333-333333333332"
+        self._persist_gemini_receipt(
+            sid=sid_ok, prompt=p_c, reply=_make_eq_reply("C", sha1, "APPROVE", session_id=sid_ok),
+            created_at="2026-12-12T10:10:00Z",
+        )
+        self._persist_gemini_receipt(
+            sid=sid_rej, prompt=p_c, reply=_make_eq_reply("C", sha1, "REJECT", session_id=sid_rej),
+            created_at="2026-12-12T10:05:00Z",
+        )
+        self.assertIsNone(
+            rtos.find_reusable_owner_approval_in_receipts(
+                self.session_db,
+                release_sha=sha1,
+                expected_owner="C",
+                expected_prompt=p_c,
+                owner_prompt_matcher=rte._owner_prompt_matches,
+                base_sha=self.base_sha,
+                domain_scope_fingerprint=fp_c,
+                now_ts=datetime(2026, 12, 12, 10, 15, 0, tzinfo=timezone.utc).timestamp(),
+            )
+        )
+
+    def test_domain_scope_ttl_rejects_future_timestamp(self) -> None:
+        sha1 = self._commit_files(
+            {"crates/mod_b/lib.rs": "pub fn b() -> u32 { 2 }\n", "crates/mod_c/lib.rs": "pub fn c() -> u32 { 2 }\n"},
+            "feat: round 1",
+        )
+        sha2 = self._commit_files({"crates/mod_b/lib.rs": "pub fn b() -> u32 { 3 }\n"}, "fix: mod_b only")
+        fp_c = rtdg.compute_owner_domain_scope_fingerprint(
+            self.repo, "C", self.owners_cfg, base_sha=self.base_sha, release_sha=sha2
+        )
+        assert fp_c is not None
+        p_c_1 = ra.build_owner_review_prompt(
+            self.repo, "C", self.owners_cfg, release_branch="release-staging/split-2026-12-12-dddd1111",
+            release_sha=sha1, base_sha=self.base_sha, pr_numbers=[1], changed_files=["crates/mod_b/lib.rs", "crates/mod_c/lib.rs"],
+            diff_summary="", trusted_ref=self.base_sha, domain_scoped=True, slim_prompt=True, domain_scope_fingerprint=fp_c,
+        )
+        p_c_2 = ra.build_owner_review_prompt(
+            self.repo, "C", self.owners_cfg, release_branch="release-staging/split-2026-12-12-dddd2222",
+            release_sha=sha2, base_sha=self.base_sha, pr_numbers=[1, 2], changed_files=["crates/mod_b/lib.rs", "crates/mod_c/lib.rs"],
+            diff_summary="", trusted_ref=self.base_sha, domain_scoped=True, slim_prompt=True, domain_scope_fingerprint=fp_c,
+        )
+        now_t = 1797070000.0
+        ts_future = datetime.fromtimestamp(now_t + 60.0, tz=timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+        sid_fut = "94444444-4444-4444-8444-444444444441"
+        self._persist_gemini_receipt(
+            sid=sid_fut, prompt=p_c_1, reply=_make_eq_reply("C", sha1, "APPROVE", session_id=sid_fut), created_at=ts_future
+        )
+        # Future timestamp (eff_now - rec_ts < 0) MUST be rejected Fail-Closed.
+        self.assertIsNone(
+            rtos.find_reusable_owner_approval_in_receipts(
+                self.session_db,
+                release_sha=sha2,
+                expected_owner="C",
+                expected_prompt=p_c_2,
+                owner_prompt_matcher=rte._owner_prompt_matches,
+                base_sha=self.base_sha,
+                domain_scope_fingerprint=fp_c,
+                now_ts=now_t,
+            )
+        )
+        # Exact boundary (eff_now == rec_ts, age == 0.0) is accepted.
+        hit_zero_age = rtos.find_reusable_owner_approval_in_receipts(
+            self.session_db,
+            release_sha=sha2,
+            expected_owner="C",
+            expected_prompt=p_c_2,
+            owner_prompt_matcher=rte._owner_prompt_matches,
+            base_sha=self.base_sha,
+            domain_scope_fingerprint=fp_c,
+            now_ts=now_t + 60.0,
+        )
+        self.assertIsNotNone(hit_zero_age)
+
+    def test_owners_j_and_k_prompt_matching_and_domain_scope_reuse(self) -> None:
+        # Extend repo & owners config with Owner J and Owner K.
+        cfg_jk = json.loads(json.dumps(self.owners_cfg))
+        cfg_jk["owners"]["J"] = {
+            "role": "Anti-Over-Engineering & Complexity Owner",
+            "prompt_path": "prompts/owner_j.md",
+            "is_chief_owner": False,
+            "path_prefixes": ["crates/mod_j/"],
+        }
+        cfg_jk["owners"]["K"] = {
+            "role": "Cross-Repo Release Discipline Owner",
+            "prompt_path": "prompts/owner_k.md",
+            "is_chief_owner": False,
+            "path_prefixes": ["crates/mod_k/"],
+        }
+        base_jk = self._commit_files(
+            {
+                "prompts/owner_j.md": "# Owner J Anti-Over-Engineering\nReview mod_j.\n",
+                "prompts/owner_k.md": "# Owner K Release Discipline\nReview mod_k.\n",
+                "crates/mod_j/lib.rs": "pub fn j() -> u32 { 1 }\n",
+                "crates/mod_k/lib.rs": "pub fn k() -> u32 { 1 }\n",
+            },
+            "chore: add owner J and K baseline",
+        )
+        sha1 = self._commit_files(
+            {
+                "crates/mod_b/lib.rs": "pub fn b() -> u32 { 2 }\n",
+                "crates/mod_j/lib.rs": "pub fn j() -> u32 { 2 }\n",
+                "crates/mod_k/lib.rs": "pub fn k() -> u32 { 2 }\n",
+            },
+            "feat: update mod_b, mod_j, mod_k",
+        )
+        sha2 = self._commit_files({"crates/mod_b/lib.rs": "pub fn b() -> u32 { 3 }\n"}, "fix: mod_b only")
+        changed = ["crates/mod_b/lib.rs", "crates/mod_j/lib.rs", "crates/mod_k/lib.rs"]
+        now_t = time.time()
+        ts_ok = datetime.fromtimestamp(now_t - 30.0, tz=timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+        for idx, oid in enumerate(("J", "K"), start=1):
+            other = "K" if oid == "J" else "J"
+            fp = rtdg.compute_owner_domain_scope_fingerprint(
+                self.repo, oid, cfg_jk, base_sha=base_jk, release_sha=sha2, changed_files=changed
+            )
+            self.assertIsNotNone(fp)
+            assert fp is not None
+            p1 = ra.build_owner_review_prompt(
+                self.repo, oid, cfg_jk, release_branch=f"release-staging/split-2026-12-12-ee0{idx}1111",
+                release_sha=sha1, base_sha=base_jk, pr_numbers=[1], changed_files=changed,
+                diff_summary="", trusted_ref=base_jk, domain_scoped=True, slim_prompt=True, domain_scope_fingerprint=fp,
+            )
+            p2 = ra.build_owner_review_prompt(
+                self.repo, oid, cfg_jk, release_branch=f"release-staging/split-2026-12-12-ee0{idx}2222",
+                release_sha=sha2, base_sha=base_jk, pr_numbers=[1, 2], changed_files=changed,
+                diff_summary="", trusted_ref=base_jk, domain_scoped=True, slim_prompt=True, domain_scope_fingerprint=fp,
+            )
+            # Explicit regex matching in evidence, evidence_schema, and gemini_receipts.
+            self.assertTrue(rte._owner_prompt_matches(p1, oid))
+            self.assertFalse(rte._owner_prompt_matches(p1, other))
+            self.assertFalse(rte._owner_prompt_matches(p1, "B"))
+            self.assertIsNotNone(rtgr._PROMPT_APPROVAL_OWNER_RE.search(p1))
+            self.assertIsNotNone(rtes._PEO_RE.search(p1))
+            self.assertIsNotNone(rtes._OF_RE.match(f"Owner {oid}"))
+            self.assertTrue(rtes._crbo(json.dumps({"owner": oid, "release_sha": sha1}), oid, sha1))
+            self.assertFalse(rtes._crbo(json.dumps({"owner": oid, "release_sha": sha1}), other, sha1))
+
+            sid = f"95555555-5555-4555-8555-55555555550{idx}"
+            self._persist_gemini_receipt(
+                sid=sid, prompt=p1, reply=_make_eq_reply(oid, sha1, "APPROVE", session_id=sid), created_at=ts_ok
+            )
+            hit = rtos.find_reusable_owner_approval_in_receipts(
+                self.session_db,
+                release_sha=sha2,
+                expected_owner=oid,
+                expected_prompt=p2,
+                owner_prompt_matcher=rte._owner_prompt_matches,
+                base_sha=base_jk,
+                domain_scope_fingerprint=fp,
+                now_ts=now_t,
+            )
+            self.assertIsNotNone(hit, f"Owner {oid} domain-scope approval should be reused")
+            assert hit is not None
+            self.assertEqual(hit[0].owner, oid)
+            self.assertEqual(hit[0].session_id, sid)
+            self.assertEqual(hit[0].release_sha, sha2)
 
 if __name__ == "__main__":
     unittest.main()
