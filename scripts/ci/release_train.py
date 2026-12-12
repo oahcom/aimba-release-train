@@ -313,7 +313,7 @@ def run_release_train(
                     batch_size=batch_size, timeout_per_pr=timeout_per_pr,
                     push_staging_fn=_push_staging_branch,
                     wait_for_checks_fn=wait_for_required_checks,
-                    ejected=ejected, bisect_batch_fn=bisect_batch,
+                    ejected=ejected, bisect_batch_fn=bisect_batch, skipped=skipped,
                     **defer_phase1b_kw,
                 )
                 rehearsal_ctx = RehearsalContext(last_good_sha, tuple(surviving_prs))

@@ -31,7 +31,11 @@ from release_train_owner_gate_collectors import (
     collect_pr_worker_sessions,
 )
 from release_train_promotion_isolation import SubsetProbeCache, run_bisect_probe
-from release_train_git_utils import cherry_pick_replay_commits, resolve_open_pr_replay_commits
+from release_train_git_utils import (
+    check_today_branch_rehearsal,
+    cherry_pick_replay_commits,
+    resolve_open_pr_replay_commits,
+)
 from release_train_selection import CandidatePR, bisect_batch
 
 _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -136,11 +140,13 @@ def _rehearse_open_prs(
     ejected: List[Dict[str, Any]],
     *,
     fallback_base_sha: Optional[str] = None,
+    skipped: Optional[List[Tuple[int, str]]] = None,
 ) -> Tuple[List[CandidatePR], Dict[int, List[str]]]:
     """Phase 1A: fetch PR heads, check TOCTOU, and rehearse atomic linear cherry-picks."""
     rehearsed_prs: List[CandidatePR] = []
     replay_shas: Dict[int, List[str]] = {}
     effective_today = ""
+    today_sha = ""
     if eligible and today_branch:
         ls_today = gh._git_remote(
             ["ls-remote", "--heads", "origin", f"refs/heads/{today_branch}"],
@@ -152,6 +158,10 @@ def _rehearse_open_prs(
                 cwd=tmpdir,
             )
             effective_today = today_branch
+            today_sha = gh._run(
+                ["git", "rev-parse", f"refs/remotes/origin/{effective_today}"],
+                cwd=tmpdir,
+            ).strip()
     for pr in eligible:
         gh._git_remote(["fetch", "origin", f"pull/{pr.number}/head:pr-{pr.number}"], cwd=tmpdir)
         pr_sha = gh._run(["git", "rev-parse", f"pr-{pr.number}"], cwd=tmpdir).strip()
@@ -176,7 +186,35 @@ def _rehearse_open_prs(
                 rehearsal_ok = cherry_pick_replay_commits(tmpdir, r_shas)
             gh._run(["git", "reset", "--hard", last_good_sha], cwd=tmpdir)
             if not rehearsal_ok:
-                gh.eject_pr(pr.number, f"Failed pre-merge rehearsal against {today_branch} (merge conflict)")
+                eject_reason = (
+                    f"Failed pre-merge rehearsal against {today_branch or last_good_sha[:12]} "
+                    f"({last_good_sha[:12]}) (merge conflict)"
+                )
+                if today_sha and today_sha not in (last_good_sha, fallback_base_sha or ""):
+                    today_ok, defer_unpromoted = check_today_branch_rehearsal(
+                        tmpdir, r_shas, last_good_sha, today_sha,
+                    )
+                    if defer_unpromoted:
+                        if skipped is not None:
+                            skipped.append((pr.number, "waiting_for_release_branch_promotion"))
+                        print(
+                            f"[release-train] deferring PR #{pr.number}: clean against {effective_today} "
+                            f"({today_sha[:12]}), waiting for unpromoted release-branch commits to reach "
+                            f"rehearsal base ({last_good_sha[:12]})",
+                            file=sys.stderr,
+                        )
+                        continue
+                    if today_ok:
+                        eject_reason = (
+                            f"Failed pre-merge rehearsal against {last_good_sha[:12]} "
+                            f"(merge conflict; diverged from {today_branch} {today_sha[:12]})"
+                        )
+                    else:
+                        eject_reason = (
+                            f"Failed pre-merge rehearsal against {today_branch} "
+                            f"({today_sha[:12]}) (merge conflict)"
+                        )
+                gh.eject_pr(pr.number, eject_reason)
                 ejected.append({"number": pr.number, "reason": "pre_merge_rehearsal_conflict"})
                 continue
         rehearsed_prs.append(pr)
@@ -215,6 +253,7 @@ def run_staging_integration_batches(
     bisect_batch_fn: Callable[..., Tuple[List[Any], List[Tuple[Any, List[str]]]]] = bisect_batch,
     defer_ci_to_promotion: bool = False,
     rehearsal_base_sha: Optional[str] = None,
+    skipped: Optional[List[Tuple[int, str]]] = None,
 ) -> Tuple[str, List[CandidatePR]]:
     """Run Phase 1A (pre-merge rehearsal) and Phase 1B (speculative batch integration + bisect).
 
@@ -229,6 +268,7 @@ def run_staging_integration_batches(
         (rehearsal_base_sha or last_good_sha) if defer_ci_to_promotion else last_good_sha,
         ejected,
         fallback_base_sha=last_good_sha if defer_ci_to_promotion else None,
+        skipped=skipped,
     )
     if defer_ci_to_promotion:
         gh._run(["git", "reset", "--hard", last_good_sha], cwd=tmpdir)

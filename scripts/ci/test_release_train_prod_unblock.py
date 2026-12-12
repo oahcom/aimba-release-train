@@ -588,6 +588,126 @@ class TestDeferPhase1BStagingCI(unittest.TestCase):
             self.assertEqual(last_sha, integration_base)
             self.assertEqual(_git(work, "rev-parse", "HEAD"), integration_base)
 
+    def test_rehearsal_defers_pr_depending_on_unpromoted_release_branch_commits(self) -> None:
+        """Case A: PR clean on origin/<today_branch> but missing prereq files on main/staging must defer, not eject."""
+        with tempfile.TemporaryDirectory() as td:
+            bare = Path(td) / "origin.git"
+            work = Path(td) / "work"
+            bare.mkdir()
+            _git(bare, "init", "--bare", "-b", "main")
+            _git(Path(td), "clone", str(bare), str(work))
+            _git(work, "config", "user.name", "tester")
+            _git(work, "config", "user.email", "tester@example.com")
+
+            (work / "README.md").write_text("base\n", encoding="utf-8")
+            _git(work, "add", ".")
+            _git(work, "commit", "-m", "init")
+            main_sha = _git(work, "rev-parse", "HEAD")
+            _git(work, "push", "origin", "main")
+
+            today = "release/2026-12-12"
+            _git(work, "checkout", "-b", today, main_sha)
+            (work / "pr_issue_lifecycle.py").write_text("v1\n", encoding="utf-8")
+            _git(work, "add", "pr_issue_lifecycle.py")
+            _git(work, "commit", "-m", "feat: add lifecycle script (#4021)")
+            rel_sha = _git(work, "rev-parse", "HEAD")
+            _git(work, "push", "origin", today)
+            _git(work, "fetch", "origin")
+
+            # Open PR #4030 modifies pr_issue_lifecycle.py cleanly relative to release/2026-12-12
+            _git(work, "checkout", "-b", "pr-4030", rel_sha)
+            (work / "pr_issue_lifecycle.py").write_text("v1\nv2-from-4030\n", encoding="utf-8")
+            _git(work, "add", "pr_issue_lifecycle.py")
+            _git(work, "commit", "-m", "fix: extend lifecycle script (#4030)")
+            pr_head = _git(work, "rev-parse", "HEAD")
+            _git(work, "push", "origin", "HEAD:refs/pull/4030/head")
+
+            # Staging only has main (unpromoted #4021 absent from both main and integration_base)
+            _git(work, "checkout", "-B", "release-staging/test", main_sha)
+            gh = _FakeGH()
+            ejected: List[Dict[str, Any]] = []
+            skipped: List[Tuple[int, str]] = []
+            pr_4030 = CandidatePR(4030, "fix lifecycle", pr_head, "2026-12-12T00:00:00Z", False, [], {}, [], today)
+            last_sha, surviving = rtog.run_staging_integration_batches(
+                gh, str(work), [pr_4030], today, main_sha, ["ci"],
+                batch_size=4, timeout_per_pr=30, ejected=ejected, skipped=skipped,
+                push_staging_fn=lambda: self.fail("must not push in deferred mode"),
+                wait_for_checks_fn=lambda *_a, **_kw: self.fail("must not wait CI in deferred mode"),
+                defer_ci_to_promotion=True,
+                rehearsal_base_sha=main_sha,
+            )
+            self.assertEqual(gh.ejected, [])
+            self.assertEqual(ejected, [])
+            self.assertEqual(surviving, [])
+            self.assertEqual(skipped, [(4030, "waiting_for_release_branch_promotion")])
+            self.assertEqual(last_sha, main_sha)
+            self.assertEqual(_git(work, "rev-parse", "HEAD"), main_sha)
+
+    def test_rehearsal_ejects_pr_with_real_conflict_on_today_branch(self) -> None:
+        """Case B: PR with genuine merge conflict against origin/<today_branch> must still be ejected."""
+        with tempfile.TemporaryDirectory() as td:
+            bare = Path(td) / "origin.git"
+            work = Path(td) / "work"
+            bare.mkdir()
+            _git(bare, "init", "--bare", "-b", "main")
+            _git(Path(td), "clone", str(bare), str(work))
+            _git(work, "config", "user.name", "tester")
+            _git(work, "config", "user.email", "tester@example.com")
+
+            (work / "README.md").write_text("base\n", encoding="utf-8")
+            _git(work, "add", ".")
+            _git(work, "commit", "-m", "init")
+            main_sha = _git(work, "rev-parse", "HEAD")
+            _git(work, "push", "origin", "main")
+
+            today = "release/2026-12-12"
+            _git(work, "checkout", "-b", today, main_sha)
+            (work / "shared_rel.md").write_text("line-v1\n", encoding="utf-8")
+            _git(work, "add", "shared_rel.md")
+            _git(work, "commit", "-m", "feat: rel v1 (#4021)")
+            rel_v1 = _git(work, "rev-parse", "HEAD")
+
+            # PR #4099 branches off rel_v1 and edits shared_rel.md
+            _git(work, "checkout", "-b", "pr-4099", rel_v1)
+            (work / "shared_rel.md").write_text("line-pr-4099\n", encoding="utf-8")
+            _git(work, "add", "shared_rel.md")
+            _git(work, "commit", "-m", "feat: pr 4099 conflicting edit")
+            pr_head = _git(work, "rev-parse", "HEAD")
+            _git(work, "push", "origin", "HEAD:refs/pull/4099/head")
+
+            # Advance today_branch on the same line -> real conflict on origin/release/2026-12-12
+            _git(work, "checkout", today)
+            (work / "shared_rel.md").write_text("line-rel-v2\n", encoding="utf-8")
+            _git(work, "add", "shared_rel.md")
+            _git(work, "commit", "-m", "feat: rel v2 (#4022)")
+            rel_v2 = _git(work, "rev-parse", "HEAD")
+            _git(work, "push", "origin", today)
+            _git(work, "fetch", "origin")
+
+            _git(work, "checkout", "-B", "release-staging/test", main_sha)
+            gh = _FakeGH()
+            ejected: List[Dict[str, Any]] = []
+            skipped: List[Tuple[int, str]] = []
+            pr_4099 = CandidatePR(4099, "conflict pr", pr_head, "2026-12-12T00:00:00Z", False, [], {}, [], today)
+            last_sha, surviving = rtog.run_staging_integration_batches(
+                gh, str(work), [pr_4099], today, main_sha, ["ci"],
+                batch_size=4, timeout_per_pr=30, ejected=ejected, skipped=skipped,
+                push_staging_fn=lambda: self.fail("must not push in deferred mode"),
+                wait_for_checks_fn=lambda *_a, **_kw: self.fail("must not wait CI in deferred mode"),
+                defer_ci_to_promotion=True,
+                rehearsal_base_sha=main_sha,
+            )
+            self.assertEqual(surviving, [])
+            self.assertEqual(skipped, [])
+            self.assertEqual(ejected, [{"number": 4099, "reason": "pre_merge_rehearsal_conflict"}])
+            self.assertEqual(len(gh.ejected), 1)
+            self.assertEqual(gh.ejected[0][0], 4099)
+            self.assertIn(today, gh.ejected[0][1])
+            self.assertIn(rel_v2[:12], gh.ejected[0][1])
+            self.assertIn("(merge conflict)", gh.ejected[0][1])
+            self.assertEqual(last_sha, main_sha)
+            self.assertEqual(_git(work, "rev-parse", "HEAD"), main_sha)
+
 
 if __name__ == "__main__":
     unittest.main()

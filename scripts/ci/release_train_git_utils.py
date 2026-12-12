@@ -181,6 +181,43 @@ def cherry_pick_replay_commits(
     return True
 
 
+def check_today_branch_rehearsal(
+    repo_dir: str,
+    r_shas: Sequence[str],
+    rehearsal_base_sha: str,
+    today_sha: str,
+) -> Tuple[bool, bool]:
+    """Rehearse r_shas on today_sha; return (today_ok, defer_unpromoted_dep).
+
+    ``defer_unpromoted_dep`` is True only when ``r_shas`` applies cleanly onto
+    ``today_sha`` AND does not touch any file modified on ``rehearsal_base_sha``
+    since ``merge-base(rehearsal_base_sha, today_sha)`` (automatically satisfied
+    whenever ``rehearsal_base_sha`` is an ancestor of ``today_sha``).
+    """
+    try:
+        reset_proc = _run_git(repo_dir, ["reset", "--hard", today_sha], timeout=60)
+        today_ok = reset_proc.returncode == 0 and cherry_pick_replay_commits(repo_dir, r_shas)
+    finally:
+        _run_git(repo_dir, ["reset", "--hard", rehearsal_base_sha], timeout=60)
+    if not today_ok:
+        return False, False
+    if _is_git_ancestor(repo_dir, rehearsal_base_sha, today_sha) is True:
+        return True, True
+    div = _run_git(repo_dir, ["diff", "--name-only", f"{today_sha}...{rehearsal_base_sha}"], timeout=30)
+    if div.returncode != 0:
+        return True, False
+    diverged_files = {ln.strip() for ln in div.stdout.splitlines() if ln.strip()}
+    if not diverged_files:
+        return True, True
+    pr_files: set[str] = set()
+    for csha in r_shas:
+        df = _run_git(repo_dir, ["diff-tree", "--no-commit-id", "--name-only", "-r", "-m", "--first-parent", csha], timeout=30)
+        if df.returncode != 0:
+            return True, False
+        pr_files.update(ln.strip() for ln in df.stdout.splitlines() if ln.strip())
+    return True, not bool(pr_files & diverged_files)
+
+
 def merge_tree_conflicts(
     convergence_ref: str,
     candidate_ref: str,
