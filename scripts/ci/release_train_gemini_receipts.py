@@ -25,6 +25,7 @@ if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
 import release_approval as ra
+from release_train_eleven_questions import prompt_requires_eleven_questions
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 DEFAULT_GEMINI_BRIDGE_URLS = "http://127.0.0.1:3391,http://127.0.0.1:3392,http://127.0.0.1:3393"
@@ -282,6 +283,7 @@ def detect_transient_gemini_bridge_reply(
                 expected_sha=exp_sha,
                 expected_session_id=temp_sid,
                 require_expected_session_id=True,
+                require_eleven_questions=prompt_requires_eleven_questions(prompt),
             )
             if parsed is None:
                 return f"Gemini bridge reply rejected by structured approval guard ({parse_reason})"
@@ -697,6 +699,7 @@ def verify_gemini_owner_session_in_receipts(
     real_approval, parse_reason = ra.parse_owner_approval(
         reply_text, expected_owner=expected_owner, expected_sha=release_sha,
         expected_session_id=session_id, require_expected_session_id=True,
+        require_eleven_questions=prompt_requires_eleven_questions(prompt_text),
     )
     if real_approval is None:
         return False, f"gemini owner session {session_id} approval parse failed: {parse_reason}"
@@ -750,6 +753,7 @@ def find_verified_gemini_owner_session_in_receipts(
         parsed, _ = ra.parse_owner_approval(
             reply_text, expected_owner=expected_owner, expected_sha=release_sha,
             expected_session_id=sid, require_expected_session_id=True,
+            require_eleven_questions=prompt_requires_eleven_questions(prompt_text),
         )
         if parsed is None:
             continue
