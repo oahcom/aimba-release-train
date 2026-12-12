@@ -288,7 +288,7 @@ class ClassificationTests(unittest.TestCase):
         result = self.classify(
             local_status={
                 "state": "running",
-                "updated_at": "2026-12-05T18:29:59Z",
+                "updated_at": "2026-12-05T16:29:59Z",
             },
             now=now,
         )
