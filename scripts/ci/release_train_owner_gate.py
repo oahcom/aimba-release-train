@@ -31,7 +31,7 @@ from release_train_owner_gate_collectors import (
     collect_pr_worker_sessions,
 )
 from release_train_promotion_isolation import SubsetProbeCache, run_bisect_probe
-from release_train_git_utils import cherry_pick_replay_commits, resolve_open_pr_replay_commits
+from release_train_git_utils import _is_git_ancestor, cherry_pick_replay_commits, resolve_open_pr_replay_commits
 from release_train_selection import CandidatePR, bisect_batch
 
 _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -127,6 +127,29 @@ def _sync_staging_branch(
     return rebuilt_sha, rebuild_ok
 
 
+def _rehearse_replay_commits(
+    gh: Any,
+    tmpdir: str,
+    r_shas: Sequence[str],
+    last_good_sha: str,
+    fallback_base_sha: Optional[str],
+    today_rehearsal_ref: str,
+) -> bool:
+    """Try cherry-picking r_shas onto last_good_sha, fallback_base_sha, or ahead-only today_rehearsal_ref."""
+    if today_rehearsal_ref and _is_git_ancestor(tmpdir, f"{r_shas[0]}^", last_good_sha) is False:
+        gh._run(["git", "reset", "--hard", today_rehearsal_ref], cwd=tmpdir)
+        ok = cherry_pick_replay_commits(tmpdir, r_shas)
+        gh._run(["git", "reset", "--hard", last_good_sha], cwd=tmpdir)
+        return ok
+    gh._run(["git", "reset", "--hard", last_good_sha], cwd=tmpdir)
+    ok = cherry_pick_replay_commits(tmpdir, r_shas)
+    if not ok and fallback_base_sha and fallback_base_sha != last_good_sha:
+        gh._run(["git", "reset", "--hard", fallback_base_sha], cwd=tmpdir)
+        ok = cherry_pick_replay_commits(tmpdir, r_shas)
+    gh._run(["git", "reset", "--hard", last_good_sha], cwd=tmpdir)
+    return ok
+
+
 def _rehearse_open_prs(
     gh: Any,
     tmpdir: str,
@@ -141,6 +164,7 @@ def _rehearse_open_prs(
     rehearsed_prs: List[CandidatePR] = []
     replay_shas: Dict[int, List[str]] = {}
     effective_today = ""
+    today_rehearsal_ref = ""
     if eligible and today_branch:
         ls_today = gh._git_remote(
             ["ls-remote", "--heads", "origin", f"refs/heads/{today_branch}"],
@@ -152,6 +176,9 @@ def _rehearse_open_prs(
                 cwd=tmpdir,
             )
             effective_today = today_branch
+            cand_today_ref = f"refs/remotes/origin/{today_branch}"
+            if _is_git_ancestor(tmpdir, last_good_sha, cand_today_ref) is True:
+                today_rehearsal_ref = cand_today_ref
     for pr in eligible:
         gh._git_remote(["fetch", "origin", f"pull/{pr.number}/head:pr-{pr.number}"], cwd=tmpdir)
         pr_sha = gh._run(["git", "rev-parse", f"pr-{pr.number}"], cwd=tmpdir).strip()
@@ -168,17 +195,12 @@ def _rehearse_open_prs(
             ejected.append({"number": pr.number, "reason": r_err})
             continue
         replay_shas[pr.number] = r_shas
-        if r_shas:
-            gh._run(["git", "reset", "--hard", last_good_sha], cwd=tmpdir)
-            rehearsal_ok = cherry_pick_replay_commits(tmpdir, r_shas)
-            if not rehearsal_ok and fallback_base_sha and fallback_base_sha != last_good_sha:
-                gh._run(["git", "reset", "--hard", fallback_base_sha], cwd=tmpdir)
-                rehearsal_ok = cherry_pick_replay_commits(tmpdir, r_shas)
-            gh._run(["git", "reset", "--hard", last_good_sha], cwd=tmpdir)
-            if not rehearsal_ok:
-                gh.eject_pr(pr.number, f"Failed pre-merge rehearsal against {today_branch} (merge conflict)")
-                ejected.append({"number": pr.number, "reason": "pre_merge_rehearsal_conflict"})
-                continue
+        if r_shas and not _rehearse_replay_commits(
+            gh, tmpdir, r_shas, last_good_sha, fallback_base_sha, today_rehearsal_ref,
+        ):
+            gh.eject_pr(pr.number, f"Failed pre-merge rehearsal against {today_branch} (merge conflict)")
+            ejected.append({"number": pr.number, "reason": "pre_merge_rehearsal_conflict"})
+            continue
         rehearsed_prs.append(pr)
     return rehearsed_prs, replay_shas
 
