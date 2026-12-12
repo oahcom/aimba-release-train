@@ -312,10 +312,6 @@ def enforce_owner_prompt_byte_budget(
         rendered_bytes = utf8_byte_len(rendered)
         if rendered_bytes <= max_bytes:
             # Already fits if we didn't need to trim this section
-            if trimmed_sections:
-                check_prev = _render(trimmed_sections)
-                if utf8_byte_len(check_prev) <= max_bytes:
-                    break
             break
 
         excess = rendered_bytes - max_bytes
