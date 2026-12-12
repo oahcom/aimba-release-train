@@ -36,6 +36,7 @@ from _release_train_github_helpers import (
     collect_ready_pr_metadata,
     relock_after_brief_unlock,
 )
+from release_train_issue_close import _extract_enrichment_issue_fields
 from release_train_selection import (
     BLOCKING_LABELS, CandidatePR, EJECTED_LABEL, READY_LABEL,
     REQUIRED_CHECKS, REQUIRED_CHECKS_APP_ID, evaluate_checks,
@@ -250,7 +251,7 @@ class GitHubCLI:
     def get_pr_metadata(self, pr_number: int) -> Dict[str, Any]:
         out = self._run_with_transient_retry([
             "gh", "pr", "view", str(pr_number), "-R", self.repo,
-            "--json", "number,title,headRefOid,createdAt,isDraft,labels,statusCheckRollup,comments,baseRefName,state,mergedAt,mergeCommit,closingIssuesReferences,files",
+            "--json", "number,title,body,headRefOid,createdAt,isDraft,labels,statusCheckRollup,comments,baseRefName,state,mergedAt,mergeCommit,closingIssuesReferences,files",
         ])
         return json.loads(out)
 
@@ -382,12 +383,17 @@ class GitHubCLI:
             [num for num, _item, _labels, _is_draft, should in items_meta if should],
             lambda num: enrich_pr_with_rest_fallback(
                 lambda: self._run_with_transient_retry([
-                    "gh", "pr", "view", str(num), "-R", self.repo, "--json", "headRefOid,statusCheckRollup,comments",
+                    "gh", "pr", "view", str(num), "-R", self.repo, "--json", "headRefOid,statusCheckRollup,comments,body,closingIssuesReferences",
                 ]),
                 lambda: self._enrich_pr_via_rest(num),
             ),
         )
-        return build_candidate_prs(items_meta, enriched_by_num, parse_ordered_status_check_rollup)
+        return build_candidate_prs(
+            items_meta,
+            enriched_by_num,
+            parse_ordered_status_check_rollup,
+            extract_issue_fields_fn=lambda details, num: _extract_enrichment_issue_fields(details, self.repo, num),
+        )
 
     def get_check_runs(self, sha: str) -> List[Dict[str, Any]]:
         return fetch_check_runs(
@@ -426,6 +432,11 @@ class GitHubCLI:
             else f"**[Release Train Ejected]** Removed `{READY_LABEL}` and reverted release branch cleanly (`main` untouched)."
         )
         self.comment_pr(pr_number, f"{prefix}\n\nReason: {reason}")
+        try:
+            from release_train_issue_close import bounce_back_linked_issues
+            bounce_back_linked_issues(self, pr_number, reason)
+        except Exception as exc:
+            print(f"WARNING: failed to bounce back linked issues for PR #{pr_number}: {type(exc).__name__}: {exc}", file=sys.stderr)
 
     def _resolve_tag_commit_sha(self, ref_payload: Dict[str, Any]) -> Optional[str]:
         obj = ref_payload.get("object") or {}

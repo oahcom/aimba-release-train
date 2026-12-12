@@ -182,13 +182,18 @@ def build_candidate_prs(
     items_meta: Sequence[Tuple[int, Dict[str, Any], List[str], bool, bool]],
     enriched_by_num: Dict[int, Any],
     parse_checks_fn: Callable[[List[Dict[str, Any]]], Dict[str, str]],
+    extract_issue_fields_fn: Optional[Callable[[Dict[str, Any], int], Tuple[str, List[int]]]] = None,
 ) -> List[CandidatePR]:
     candidates: List[CandidatePR] = []
     for num, item, labels, is_draft, should_enrich in items_meta:
         checks: Dict[str, str] = {}
         comments: List[str] = []
+        body, closing_issues = "", []
         if should_enrich:
-            checks, comments = parse_enriched_pr_payload(num, item, enriched_by_num[num], parse_checks_fn)
+            details = enriched_by_num[num]
+            checks, comments = parse_enriched_pr_payload(num, item, details, parse_checks_fn)
+            if extract_issue_fields_fn is not None:
+                body, closing_issues = extract_issue_fields_fn(details, num)
         candidates.append(CandidatePR(
             number=num,
             title=str(item.get("title") or ""),
@@ -199,5 +204,7 @@ def build_candidate_prs(
             checks=checks,
             comments=comments,
             base_branch=str(item["_actual_base"]),
+            body=body,
+            closing_issues=closing_issues,
         ))
     return candidates
