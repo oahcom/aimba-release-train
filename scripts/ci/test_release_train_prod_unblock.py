@@ -655,5 +655,123 @@ class TestDeferPhase1BStagingCI(unittest.TestCase):
             self.assertEqual(_git(work, "rev-parse", "HEAD"), main_sha)
 
 
+    def test_non_deferred_phase1b_defers_today_only_pr_without_secondary_ejection(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            bare = tmp / "origin.git"
+            work = tmp / "work"
+            bare.mkdir()
+            _git(bare, "init", "--bare", "-b", "main")
+            _git(tmp, "clone", str(bare), str(work))
+            _git(work, "config", "user.name", "tester")
+            _git(work, "config", "user.email", "tester@example.com")
+
+            (work / "base.txt").write_text("base\n", encoding="utf-8")
+            _git(work, "add", "base.txt")
+            _git(work, "commit", "-m", "init")
+            main_sha = _git(work, "rev-parse", "HEAD")
+            _git(work, "push", "origin", "main")
+
+            today = "release/2026-12-12"
+            _git(work, "checkout", "-b", today, main_sha)
+            (work / "feature_rel.py").write_text("x = 1\n", encoding="utf-8")
+            _git(work, "add", "feature_rel.py")
+            _git(work, "commit", "-m", "feat: add feature_rel (#710)")
+            rel_tip = _git(work, "rev-parse", "HEAD")
+            _git(work, "push", "origin", today)
+            _git(work, "fetch", "origin")
+
+            # Clean PR based on today_branch modifies feature_rel.py (absent from main_sha)
+            _git(work, "checkout", "-b", "pr-711", rel_tip)
+            (work / "feature_rel.py").write_text("x = 2\n", encoding="utf-8")
+            _git(work, "add", "feature_rel.py")
+            _git(work, "commit", "-m", "feat: update feature_rel (#711)")
+            pr_head = _git(work, "rev-parse", "HEAD")
+            _git(work, "push", "origin", "HEAD:refs/pull/711/head")
+
+            _git(work, "checkout", "-B", "release-staging/base", main_sha)
+            gh = _FakeGH()
+            ejected: List[Dict[str, Any]] = []
+            deferred: List[Dict[str, Any]] = []
+            prs = [CandidatePR(711, "update feature_rel", pr_head, "2026-12-12T00:00:00Z", False, [], {}, [], today)]
+            last_sha, surviving = rtog.run_staging_integration_batches(
+                gh, str(work), prs, today, main_sha, ["ci"],
+                batch_size=4, timeout_per_pr=30, ejected=ejected,
+                push_staging_fn=lambda: self.fail("deferred PR must not trigger Phase 1B staging push"),
+                wait_for_checks_fn=lambda *_a, **_kw: self.fail("deferred PR must not trigger Phase 1B CI"),
+                defer_ci_to_promotion=False,
+                deferred=deferred,
+                backlog_ancestor_sha=main_sha,
+            )
+            self.assertEqual(ejected, [])
+            self.assertEqual(gh.ejected, [])
+            self.assertEqual(surviving, [])
+            self.assertEqual(len(deferred), 1)
+            self.assertEqual(deferred[0]["number"], 711)
+            self.assertEqual(last_sha, main_sha)
+
+    def test_cherry_picked_staging_last_good_uses_backlog_ancestor_sha_for_today_rehearsal(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            bare = tmp / "origin.git"
+            work = tmp / "work"
+            bare.mkdir()
+            _git(bare, "init", "--bare", "-b", "main")
+            _git(tmp, "clone", str(bare), str(work))
+            _git(work, "config", "user.name", "tester")
+            _git(work, "config", "user.email", "tester@example.com")
+
+            (work / "base.txt").write_text("base\n", encoding="utf-8")
+            _git(work, "add", "base.txt")
+            _git(work, "commit", "-m", "init")
+            main_sha = _git(work, "rev-parse", "HEAD")
+            _git(work, "push", "origin", "main")
+
+            today = "release/2026-12-12"
+            _git(work, "checkout", "-b", today, main_sha)
+            (work / "c1.txt").write_text("c1\n", encoding="utf-8")
+            _git(work, "add", "c1.txt")
+            _git(work, "commit", "-m", "feat: c1 (#720)")
+            (work / "feature_rel.py").write_text("y = 1\n", encoding="utf-8")
+            _git(work, "add", "feature_rel.py")
+            _git(work, "commit", "-m", "feat: feature_rel (#721)")
+            rel_tip = _git(work, "rev-parse", "HEAD")
+            _git(work, "push", "origin", today)
+            _git(work, "fetch", "origin")
+
+            # Clean PR based on today_branch modifies feature_rel.py
+            _git(work, "checkout", "-b", "pr-722", rel_tip)
+            (work / "feature_rel.py").write_text("y = 2\n", encoding="utf-8")
+            _git(work, "add", "feature_rel.py")
+            _git(work, "commit", "-m", "feat: update feature_rel (#722)")
+            pr_head = _git(work, "rev-parse", "HEAD")
+            _git(work, "push", "origin", "HEAD:refs/pull/722/head")
+
+            # Simulate cherry-picked staging last_good_sha that diverged from origin/today_branch
+            _git(work, "checkout", "-B", "release-staging/base", main_sha)
+            (work / "staged_cherry_pick.txt").write_text("picked\n", encoding="utf-8")
+            _git(work, "add", "staged_cherry_pick.txt")
+            _git(work, "commit", "-m", "chore: cherry-picked staging commit")
+            diverged_last_good = _git(work, "rev-parse", "HEAD")
+
+            gh = _FakeGH()
+            ejected: List[Dict[str, Any]] = []
+            deferred: List[Dict[str, Any]] = []
+            prs = [CandidatePR(722, "update feature_rel", pr_head, "2026-12-12T00:00:00Z", False, [], {}, [], today)]
+            last_sha, surviving = rtog.run_staging_integration_batches(
+                gh, str(work), prs, today, diverged_last_good, ["ci"],
+                batch_size=4, timeout_per_pr=30, ejected=ejected,
+                push_staging_fn=lambda: self.fail("must not push"),
+                wait_for_checks_fn=lambda *_a, **_kw: self.fail("must not wait"),
+                defer_ci_to_promotion=False,
+                deferred=deferred,
+                backlog_ancestor_sha=main_sha,
+            )
+            self.assertEqual(ejected, [])
+            self.assertEqual(gh.ejected, [])
+            self.assertEqual(surviving, [])
+            self.assertEqual([d["number"] for d in deferred], [722])
+            self.assertEqual(last_sha, diverged_last_good)
+
 if __name__ == "__main__":
     unittest.main()
