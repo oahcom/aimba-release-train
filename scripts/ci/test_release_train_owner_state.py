@@ -569,7 +569,7 @@ class RealGitDomainScopeReuseE2ETest(unittest.TestCase):
             con.close()
 
     def _run_round(self, release_sha: str, *, staging_branch: str, pr_nums: list[int], round_num: int) -> tuple[list[str], ra.ApprovalGateDecision, str, list[str]]:
-        raw_changed = _git_run(self.repo, "-c", "core.quotePath=false", "diff", "--name-only", "-z", f"{self.base_sha}..{release_sha}")
+        raw_changed = _git_run(self.repo, "-c", "core.quotePath=false", "diff", "--name-only", "--no-renames", "-z", f"{self.base_sha}..{release_sha}")
         changed_files = [p for p in raw_changed.split("\x00") if p]
         diff_summary = _git_run(self.repo, "-c", "core.quotePath=false", "diff", "--stat", f"{self.base_sha}..{release_sha}")
         impacted, chief = ra.resolve_impacted_owners(changed_files, self.owners_cfg)
@@ -759,6 +759,97 @@ class RealGitDomainScopeReuseE2ETest(unittest.TestCase):
             rtdg.compute_owner_domain_scope_fingerprint(self.root / "nonexistent", "C", self.owners_cfg, base_sha=self.base_sha, release_sha=sha2)
         )
 
+    def test_cross_dir_git_mv_rename_invalidates_source_owner_fingerprint_even_with_folded_changed_files(self) -> None:
+        # Seed a file in Owner C's directory, then rename it into Owner B's directory via `git mv`.
+        sha1 = self._commit_files(
+            {
+                "crates/mod_c/old.py": "def legacy_handler():\n    return 'owner-c-v1'\n",
+                "crates/mod_c/lib.rs": "pub fn c() -> u32 { 2 }\n",
+            },
+            "feat(mod_c): add old.py and update lib.rs",
+        )
+        fp_c_before = rtdg.compute_owner_domain_scope_fingerprint(
+            self.repo, "C", self.owners_cfg, base_sha=self.base_sha, release_sha=sha1
+        )
+        self.assertIsNotNone(fp_c_before)
+
+        _git_run(self.repo, "mv", "crates/mod_c/old.py", "crates/mod_b/moved.py")
+        _git_run(self.repo, "commit", "-m", "refactor: move old.py from mod_c to mod_b")
+        sha_mv = _git_run(self.repo, "rev-parse", "HEAD").lower()
+
+        # Simulate a buggy/stale caller passing rename-folded changed_files (only destination path).
+        folded_changed_files = ["crates/mod_b/moved.py", "crates/mod_c/lib.rs"]
+        fp_c_with_folded = rtdg.compute_owner_domain_scope_fingerprint(
+            self.repo,
+            "C",
+            self.owners_cfg,
+            base_sha=self.base_sha,
+            release_sha=sha_mv,
+            changed_files=folded_changed_files,
+        )
+        fp_c_unfolded = rtdg.compute_owner_domain_scope_fingerprint(
+            self.repo, "C", self.owners_cfg, base_sha=self.base_sha, release_sha=sha_mv
+        )
+        self.assertIsNotNone(fp_c_with_folded)
+        self.assertEqual(fp_c_with_folded, fp_c_unfolded)
+        self.assertNotEqual(fp_c_before, fp_c_with_folded)
+
+        # Also verify cross-dir move from base commit itself (where old.py existed in base_sha):
+        # even if caller passes ONLY destination path ["crates/mod_b/moved_from_base.py"],
+        # Owner C's deletion of crates/mod_c/lib.rs is still captured from --no-renames raw diff.
+        _git_run(self.repo, "mv", "crates/mod_c/lib.rs", "crates/mod_b/moved_from_base.rs")
+        _git_run(self.repo, "commit", "-m", "refactor: move base mod_c/lib.rs to mod_b")
+        sha_mv_base = _git_run(self.repo, "rev-parse", "HEAD").lower()
+        fp_c_base_mv = rtdg.compute_owner_domain_scope_fingerprint(
+            self.repo,
+            "C",
+            self.owners_cfg,
+            base_sha=self.base_sha,
+            release_sha=sha_mv_base,
+            changed_files=["crates/mod_b/moved_from_base.rs"],
+        )
+        self.assertIsNotNone(fp_c_base_mv)
+        self.assertNotEqual(fp_c_before, fp_c_base_mv)
+        self.assertNotEqual(fp_c_unfolded, fp_c_base_mv)
+        # Chief Owner A still never gets a reusable fingerprint.
+        self.assertIsNone(
+            rtdg.compute_owner_domain_scope_fingerprint(
+                self.repo, "A", self.owners_cfg, base_sha=self.base_sha, release_sha=sha_mv_base
+            )
+        )
+
+    def test_owner_config_role_change_invalidates_fingerprint_fail_closed(self) -> None:
+        sha1 = self._commit_files(
+            {"crates/mod_c/lib.rs": "pub fn c() -> u32 { 2 }\n"},
+            "feat(mod_c): update lib.rs",
+        )
+        fp_c_orig = rtdg.compute_owner_domain_scope_fingerprint(
+            self.repo, "C", self.owners_cfg, base_sha=self.base_sha, release_sha=sha1
+        )
+        self.assertIsNotNone(fp_c_orig)
+
+        mutated_c_cfg = json.loads(json.dumps(self.owners_cfg))
+        mutated_c_cfg["owners"]["C"]["role"] = "Owner C — Expanded Security Role"
+        fp_c_mutated = rtdg.compute_owner_domain_scope_fingerprint(
+            self.repo, "C", mutated_c_cfg, base_sha=self.base_sha, release_sha=sha1
+        )
+        self.assertIsNotNone(fp_c_mutated)
+        self.assertNotEqual(fp_c_orig, fp_c_mutated)
+
+        # Changing an unrelated owner's role does not disturb Owner C's fingerprint.
+        mutated_b_cfg = json.loads(json.dumps(self.owners_cfg))
+        mutated_b_cfg["owners"]["B"]["role"] = "Owner B — Updated Role"
+        fp_c_other_role = rtdg.compute_owner_domain_scope_fingerprint(
+            self.repo, "C", mutated_b_cfg, base_sha=self.base_sha, release_sha=sha1
+        )
+        self.assertEqual(fp_c_orig, fp_c_other_role)
+
+        # Chief Owner A remains non-reusable even after config mutation.
+        self.assertIsNone(
+            rtdg.compute_owner_domain_scope_fingerprint(
+                self.repo, "A", mutated_c_cfg, base_sha=self.base_sha, release_sha=sha1
+            )
+        )
 
 if __name__ == "__main__":
     unittest.main()

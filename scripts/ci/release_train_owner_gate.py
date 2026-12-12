@@ -450,7 +450,7 @@ def run_owner_approval_gate(
         approval_prs = [*integrated_prs, *surviving_prs]
         accepted = [p.number for p in approval_prs]
         raw_changed = gh._run(
-            ["git", "-c", "core.quotePath=false", "diff", "--name-only", "-z", f"{main_sha}..{last_good_sha}"],
+            ["git", "-c", "core.quotePath=false", "diff", "--name-only", "--no-renames", "-z", f"{main_sha}..{last_good_sha}"],
             cwd=tmpdir,
         )
         changed_files = [p for p in raw_changed.split("\x00") if p]
