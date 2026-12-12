@@ -486,13 +486,8 @@ class GitHubCLI:
                 title=str(item.get("title") or ""),
                 head_sha=str(item.get("headRefOid") or ""),
                 created_at=str(item.get("createdAt") or item.get("updatedAt") or ""),
-                is_draft=is_draft,
-                labels=labels,
-                checks=checks,
-                comments=comments,
-                base_branch=str(item["_actual_base"]),
-                body=body,
-                closing_issues=closing_issues,
+                is_draft=is_draft, labels=labels, checks=checks, comments=comments,
+                base_branch=str(item["_actual_base"]), body=body, closing_issues=closing_issues,
             ))
         return candidates
 
