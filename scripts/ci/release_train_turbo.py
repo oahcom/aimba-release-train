@@ -47,6 +47,9 @@ except ImportError:
         tx_checkpoint_path_for_lock,
     )
 
+sys.modules.setdefault("release_train_turbo", sys.modules[__name__])
+sys.modules.setdefault("scripts.ci.release_train_turbo", sys.modules[__name__])
+
 
 def classify_retry_outcome(
     *,
