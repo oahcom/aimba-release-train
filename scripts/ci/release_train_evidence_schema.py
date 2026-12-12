@@ -412,8 +412,8 @@ def _has_global_conflict(vcb: str) -> bool:
                 continue
         return True
     return False
-_PEO_RE = _RC(r"(?:^\s*[-*#]*\s*Role\s*:\s*Owner\s+([A-I])\b|^\s*owner\s*:\s*([A-I])\b)", _I | re.M)
-_OF_RE = _RC(r"^(?:Owner\s+)?([A-I])$", _I)
+_PEO_RE = _RC(r"(?:^\s*[-*#]*\s*Role\s*:\s*Owner\s+([A-K])\b|^\s*owner\s*:\s*([A-K])\b)", _I | re.M)
+_OF_RE = _RC(r"^(?:Owner\s+)?([A-K])$", _I)
 def _evcb(text, jr, kr, sr, lr, tks, nrm):
  def _hv(ls):
   if jr.search("\n".join(ls)): return True
@@ -462,7 +462,7 @@ def _vrbo(obj, oid, sha):
 def _crbo(raw, oid, sha):
  txt = re.sub(r"\\u([0-9a-fA-F]{4})", lambda m: chr(int(m.group(1), 16)), raw or "")
  low, sl = txt.lower(), sha.lower()
- ow = {m.group(1).upper() for m in re.finditer(r"(?:Role\s*:\s*Owner\s+|\\?['\"]?owner\\?['\"]?\s*:\s*\\?['\"]?|\bOwner\s+)([A-I])\b", txt, _I)}
+ ow = {m.group(1).upper() for m in re.finditer(r"(?:Role\s*:\s*Owner\s+|\\?['\"]?owner\\?['\"]?\s*:\s*\\?['\"]?|\bOwner\s+)([A-K])\b", txt, _I)}
  ht = _hts(low, sl)
  if not ow: return ht
  if oid not in ow: return False
