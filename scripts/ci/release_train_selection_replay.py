@@ -17,6 +17,11 @@ sys.modules.setdefault("scripts.ci.release_train_selection_replay", sys.modules[
 
 from release_train_common import IntegrationLookupCache, extract_pr_comment_bodies
 from release_train_evidence_schema import normalize_timestamp_field
+from release_train_issue_close import (
+    _parse_closing_issue_refs,
+    make_github_issue_verifier,
+    verify_pr_issue_binding,
+)
 from release_train_integration import (
     IntegrationAuditBlockedError,
     _parse_release_branch_date,
@@ -258,6 +263,7 @@ def _verify_integrated_pr_evidence(
     tmpdir: str,
     verify_review_evidence_fn: Callable[..., Tuple[bool, str]],
     integration_sess_verifier: Any,
+    issue_verifier: Optional[Callable[[int], Tuple[bool, str]]] = None,
 ) -> Tuple[bool, str]:
     """Validate mergedAt, headRefOid, and rebased review evidence for one integrated PR."""
     merged_at = normalize_timestamp_field(meta.get("mergedAt"))
@@ -266,6 +272,16 @@ def _verify_integrated_pr_evidence(
     head = str(meta.get("headRefOid") or "").strip()
     if not head:
         return False, "PR metadata has no headRefOid"
+    issue_ok, issue_reason = verify_pr_issue_binding(
+        pr_number=int(meta.get("number") or 0),
+        title=str(meta.get("title") or ""),
+        body=str(meta.get("body") or ""),
+        closing_issue_refs=meta.get("closingIssuesReferences"),
+        repo_name=repo,
+        issue_verifier=issue_verifier if issue_verifier is not None else make_github_issue_verifier(gh),
+    )
+    if not issue_ok:
+        return False, issue_reason
     from release_train_integration_evidence import verify_rebased_review_evidence
 
     evidence_ok, evidence_reason, _verified_via = verify_rebased_review_evidence(
@@ -292,21 +308,27 @@ def _resolve_unverified_isolation(
     ejected: List[Dict[str, Any]],
     partial_batch: bool,
     batch_state: Optional[Dict[str, Any]],
+    has_candidate_prs: bool = False,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], bool]:
-    """Fail-Closed on unverified commits unless isolation is enabled and verified survivors remain."""
+    """Fail-Closed on unverified commits unless isolation is enabled and verified survivors or candidates remain."""
     if not unverified_integrated:
         return list(verified_integrated), [], partial_batch
-    if not isolate_unverified or not verified_integrated:
+    if not isolate_unverified or (not verified_integrated and not has_candidate_prs):
         raise IntegrationAuditBlockedError(unverified_integrated)
     from release_train_common import isolate_unverified_with_atomic_bundles
 
     kept_verified, isolated_unverified = isolate_unverified_with_atomic_bundles(
         verified_integrated, unverified_integrated, get_pr_meta=get_pr_meta, ejected=ejected,
+        allow_empty_verified=has_candidate_prs,
     )
-    if not kept_verified:
+    if not kept_verified and not has_candidate_prs:
         raise IntegrationAuditBlockedError(unverified_integrated)
     if batch_state is not None:
-        batch_state.setdefault("prefix_truncated", bool(batch_state.get("partial_batch")))
+        if not kept_verified:
+            batch_state["prefix_truncated"] = False
+            batch_state["deferred_unverified_commits"] = list(unverified_integrated)
+        else:
+            batch_state.setdefault("prefix_truncated", bool(batch_state.get("partial_batch")))
         batch_state["has_isolated_commits"] = True
         batch_state["partial_batch"] = True
     return kept_verified, isolated_unverified, True
@@ -327,6 +349,8 @@ def _build_replayed_candidate_prs(
     today_branch: str,
     integrated_commit_shas_out: Optional[Dict[int, str]],
     candidate_cls: Any,
+    *,
+    repo_name: str = "",
 ) -> List[Any]:
     """Convert replayed integration records to CandidatePRs and populate commit SHA mapping."""
     integrated_prs: List[Any] = []
@@ -346,6 +370,8 @@ def _build_replayed_candidate_prs(
             checks=_extract_rollup_checks(meta.get("statusCheckRollup") or []),
             comments=extract_pr_comment_bodies(meta),
             base_branch=today_branch,
+            body=str(meta.get("body") or ""),
+            closing_issues=_parse_closing_issue_refs(meta.get("closingIssuesReferences"), repo_name),
         ))
     return integrated_prs
 
@@ -429,6 +455,7 @@ def _top_up_replayed_slots(
     pending = [sha for sha in raw_commit_shas if sha not in already_replayed_shas]
     cursor = initial_cursor
     added_any = False
+    isolated_any = False
     while cursor < len(pending) and len(replayed) < effective_max:
         need = effective_max - len(replayed)
         next_end = min(len(pending), cursor + need)
@@ -440,20 +467,23 @@ def _top_up_replayed_slots(
         if more_unverified:
             if not isolate_unverified:
                 raise IntegrationAuditBlockedError(more_unverified)
+            isolated_any = True
             for uitem in more_unverified:
                 commit_obj = uitem.get("commit")
                 raw_csha = uitem.get("commit_sha") or uitem.get("sha") or (
                     commit_obj.get("sha") if isinstance(commit_obj, dict) else commit_obj
                 ) or ""
+                pr_num = uitem.get("pr_number")
+                valid_pr_num = isinstance(pr_num, int) and not isinstance(pr_num, bool) and pr_num > 0
                 entry = {
-                    "number": uitem.get("pr_number") if uitem.get("pr_number") is not None else 0,
+                    "number": pr_num if valid_pr_num else 0,
                     "commit": str(raw_csha),
                     "reason": f"evidence: {uitem.get('reason') or 'evidence verification failed'}",
                 }
-                if ejected is not None:
-                    ejected.append(entry)
-                if uitem.get("pr_number") is not None:
+                if valid_pr_num:
                     replay_ejections.append(entry)
+                elif ejected is not None:
+                    ejected.append(entry)
         if not more_verified:
             continue
         more_replayed, more_ejected = replay_verified_commits(
@@ -466,9 +496,9 @@ def _top_up_replayed_slots(
             replay_ejections.extend(more_ejected)
     if batch_state is not None:
         batch_state["selected_commits"] = len(replayed)
-        if cursor < len(pending) or replay_ejections:
+        if cursor < len(pending) or replay_ejections or isolated_any:
             batch_state["partial_batch"] = True
-            if replay_ejections:
+            if replay_ejections or isolated_any:
                 batch_state["has_isolated_commits"] = True
     if not added_any:
         return None
