@@ -33,6 +33,16 @@ def normalize_changed_path(raw_path: str) -> str:
     return norm.lstrip("/")
 
 
+def _matches_prefix(norm: str, prefix: str) -> bool:
+    """Match a directory or exact path prefix on path-separator boundaries."""
+    p = normalize_changed_path(prefix)
+    if not p:
+        return False
+    if p.endswith("/"):
+        return norm.startswith(p)
+    return norm == p or norm.startswith(p + "/")
+
+
 def sanitize_path_for_prompt(path: str) -> str:
     """Escape newlines, carriage returns, line/paragraph separators, control chars, and backticks."""
     out: list[str] = []
@@ -86,7 +96,7 @@ def map_changed_paths_to_owners(
             prefixes = spec.get("path_prefixes") or []
             keywords = spec.get("bilateral_path_keywords") or []
             root_files = {str(f).strip() for f in (spec.get("root_files") or ())}
-            if any(norm.startswith(p) for p in prefixes) or any(
+            if any(_matches_prefix(norm, p) for p in prefixes) or any(
                 kw.lower() in lower for kw in keywords
             ) or norm in root_files:
                 matched_by_owner.setdefault(oid, set()).add(norm)
@@ -114,7 +124,7 @@ def find_orphan_paths(
             keywords = spec.get("bilateral_path_keywords") or []
             root_files = {str(f).strip() for f in (spec.get("root_files") or ())}
             if (
-                any(norm.startswith(p) for p in prefixes)
+                any(_matches_prefix(norm, p) for p in prefixes)
                 or any(kw.lower() in lower for kw in keywords)
                 or norm in root_files
             ):

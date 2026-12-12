@@ -243,25 +243,68 @@ def check_eval_backends_health(
     return HealthCheckResult(healthy=False, reason="eval_backends_unreachable")
 
 
+VALID_RETRY_CLASSES = frozenset({
+    "idle",
+    "immediate",
+    "blocked_transient",
+    "blocked_permanent",
+    "recovery_required",
+    "fatal",
+})
+
+_HEX_SHA_RE = re.compile(r"^[0-9a-f]{40,64}$")
+
+
+class WorkIdentityFetchError(RuntimeError):
+    """Raised when live GitHub work-identity polling fails (fail-closed)."""
+
+
 def parse_cycle_outcome(exit_code: int, stdout: str, *, lock_file: str) -> CycleOutcome:
     """Parse JSON summary emitted by single-cycle release_train.py."""
     summary: dict[str, Any] = {}
     text = (stdout or "").strip()
+    parse_ok = False
     if text:
         brace_idx = text.rfind("\n{")
         candidate = text[brace_idx + 1 :] if brace_idx != -1 else text
         try:
             parsed = json.loads(candidate)
-            if isinstance(parsed, dict):
+            has_status = isinstance(parsed, dict) and isinstance(parsed.get("status"), str) and bool(parsed["status"].strip())
+            has_retry_class = isinstance(parsed, dict) and isinstance(parsed.get("retry_class"), str) and bool(parsed["retry_class"].strip())
+            if has_status or has_retry_class:
                 summary = parsed
+                parse_ok = True
         except json.JSONDecodeError:
             summary = {}
 
     has_tx = has_pending_tx_checkpoint(lock_file)
+    if not parse_ok:
+        if has_tx:
+            return CycleOutcome(
+                exit_code=exit_code,
+                summary={},
+                retry_class="recovery_required",
+                retry_after_seconds=0,
+                blocker_kind="tx_checkpoint",
+            )
+        return CycleOutcome(
+            exit_code=exit_code,
+            summary={},
+            retry_class="blocked_transient",
+            retry_after_seconds=120,
+            blocker_kind="invalid_cycle_output",
+        )
+
     if "retry_class" in summary and not has_tx:
-        retry_class = str(summary["retry_class"])
-        retry_after = int(summary.get("retry_after_seconds", 120))
-        blocker_kind = str(summary.get("blocker_kind", "none"))
+        raw_rc = str(summary["retry_class"])
+        if raw_rc not in VALID_RETRY_CLASSES or (exit_code != 0 and raw_rc == "idle"):
+            retry_class = "blocked_transient"
+            retry_after = 120
+            blocker_kind = "invalid_cycle_output"
+        else:
+            retry_class = raw_rc
+            retry_after = int(summary.get("retry_after_seconds", 120))
+            blocker_kind = str(summary.get("blocker_kind", "none"))
     else:
         status = str(summary.get("status") or ("failed" if exit_code == 1 else "blocked" if exit_code == 2 else "idle"))
         retry_class, retry_after, blocker_kind = classify_retry_outcome(
@@ -276,6 +319,10 @@ def parse_cycle_outcome(exit_code: int, stdout: str, *, lock_file: str) -> Cycle
             wait_seconds=summary.get("wait_seconds"),
             has_tx_checkpoint=has_tx,
         )
+        if exit_code != 0 and retry_class == "idle":
+            retry_class = "blocked_transient"
+            retry_after = 120
+            blocker_kind = "unexpected_exit_code"
     return CycleOutcome(
         exit_code=exit_code,
         summary=summary,
@@ -386,30 +433,40 @@ class TurboSupervisor:
                 ["gh", "api", f"repos/{self.repo}/git/ref/heads/main", "--jq", ".object.sha"],
                 capture_output=True, text=True, timeout=20, check=False,
             )
-            if p.returncode == 0:
-                main_sha = p.stdout.strip()
-        except Exception:
-            pass
+        except Exception as exc:
+            raise WorkIdentityFetchError(f"failed to query main ref: {exc}") from exc
+        if p.returncode != 0:
+            raise WorkIdentityFetchError(f"gh api main ref failed (rc={p.returncode}): {p.stderr.strip()}")
+        main_sha = p.stdout.strip().lower()
+        if not _HEX_SHA_RE.fullmatch(main_sha):
+            raise WorkIdentityFetchError(f"invalid main_sha returned: {main_sha!r}")
         try:
             p = subprocess.run(
                 ["gh", "api", f"repos/{self.repo}/git/ref/heads/{branch}", "--jq", ".object.sha"],
                 capture_output=True, text=True, timeout=20, check=False,
             )
-            if p.returncode == 0:
-                branch_sha = p.stdout.strip()
-        except Exception:
-            pass
+        except Exception as exc:
+            raise WorkIdentityFetchError(f"failed to query {branch} ref: {exc}") from exc
+        if p.returncode == 0:
+            branch_sha = p.stdout.strip().lower()
+        elif "404" not in (p.stderr or "") and "Not Found" not in (p.stderr or ""):
+            raise WorkIdentityFetchError(f"gh api {branch} ref failed (rc={p.returncode}): {p.stderr.strip()}")
         try:
             p = subprocess.run(
                 ["gh", "pr", "list", "--repo", self.repo, "--base", branch, "--state", "open", "--json", "number"],
                 capture_output=True, text=True, timeout=20, check=False,
             )
-            if p.returncode == 0 and p.stdout.strip():
-                items = json.loads(p.stdout)
-                if isinstance(items, list):
-                    eligible = [int(i["number"]) for i in items if isinstance(i, dict) and "number" in i]
-        except Exception:
-            pass
+        except Exception as exc:
+            raise WorkIdentityFetchError(f"failed to list open PRs for {branch}: {exc}") from exc
+        if p.returncode != 0:
+            raise WorkIdentityFetchError(f"gh pr list failed (rc={p.returncode}): {p.stderr.strip()}")
+        try:
+            items = json.loads(p.stdout or "[]")
+        except json.JSONDecodeError as exc:
+            raise WorkIdentityFetchError(f"invalid JSON from gh pr list: {exc}") from exc
+        if not isinstance(items, list):
+            raise WorkIdentityFetchError("gh pr list returned non-list JSON")
+        eligible = [int(i["number"]) for i in items if isinstance(i, dict) and "number" in i]
         return compute_work_identity(
             cst_date=cst_date,
             main_sha=main_sha,
@@ -431,7 +488,12 @@ class TurboSupervisor:
                 delay = min(self.transient_base_seconds * (2 ** (self._transient_streak - 1)), self.transient_max_seconds)
                 return f"health_wait:{health.reason}", delay
 
-            identity = self._fetch_work_identity_fn(cst_date)
+            try:
+                identity = self._fetch_work_identity_fn(cst_date)
+            except WorkIdentityFetchError:
+                self._transient_streak += 1
+                delay = min(self.transient_base_seconds * (2 ** (self._transient_streak - 1)), self.transient_max_seconds)
+                return "work_identity_error", delay
             if self._last_blocked_identity is not None and identity == self._last_blocked_identity:
                 return "wait_blocked_unchanged", self.permanent_poll_seconds
             if self._last_idle_identity is not None and identity == self._last_idle_identity:
@@ -439,7 +501,12 @@ class TurboSupervisor:
             self._last_blocked_identity = None
             self._last_idle_identity = None
         else:
-            identity = self._fetch_work_identity_fn(cst_date)
+            try:
+                identity = self._fetch_work_identity_fn(cst_date)
+            except WorkIdentityFetchError:
+                identity = compute_work_identity(
+                    cst_date=cst_date, main_sha="", today_branch=f"release/{cst_date}", today_branch_sha="", eligible_prs=()
+                )
 
         exit_code, stdout, _stderr = self._run_cycle_fn(self.release_train_cmd, cst_date)
         outcome = parse_cycle_outcome(exit_code, stdout, lock_file=self.lock_file)

@@ -23,12 +23,12 @@
         "14-ai-development/",
         "docs/en/14-ai-development/",
         "docs/zh-CN/14-ai-development/",
-        "crates/brain-cli/",
-        "docs/en/README.md",
-        "docs/zh-CN/README.md",
-        "docs/README.md"
+        "crates/brain-cli/"
       ],
       "root_files": [
+        "docs/en/README.md",
+        "docs/zh-CN/README.md",
+        "docs/README.md",
         "AGENTS.md",
         "CLAUDE.md",
         "Cargo.lock",

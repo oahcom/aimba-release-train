@@ -123,6 +123,35 @@ class TestGovernanceAndPreflight(unittest.TestCase):
             hashlib.sha256(direct_h.encode("utf-8")).hexdigest(),
         )
 
+    def test_07_prefix_boundary_and_v2_schema_validation_fail_closed(self) -> None:
+        # Exact README paths in root_files must NOT match colliding filenames
+        orphans = ra.find_orphan_paths(["docs/en/README.md.backup", "docs/README.md-unowned.py"], self.config)
+        self.assertEqual(orphans, ["docs/README.md-unowned.py", "docs/en/README.md.backup"])
+        # v2 schema validation must reject missing Owner J/K or bad schema_version
+        bad_v2 = {"schema_version": 2, "chief_owner": "A", "owners": {"A": {"path_prefixes": ["docs/"]}}}
+        with self.assertRaises(ValueError):
+            ra._validate_release_owners_config(bad_v2, "test")
+        bad_ver = {"schema_version": 99, "chief_owner": "A", "owners": {"A": {}}}
+        with self.assertRaises(ValueError):
+            ra._validate_release_owners_config(bad_ver, "test")
+        # Production build_round_owner_prompt must plumb base_sha + slim_prompt=True
+        from scripts.ci.release_train_owner_gate_collectors import OwnerGateRoundContext, build_round_owner_prompt
+        captured: dict = {}
+        class _DummyRA:
+            @staticmethod
+            def build_owner_review_prompt(*args, **kwargs):
+                captured.update(kwargs)
+                return "ok"
+        ctx = OwnerGateRoundContext(
+            tmpdir=REPO_ROOT, main_sha="1" * 40, staging_branch="release/staging", last_good_sha="2" * 40,
+            round_num=1, owners_cfg=self.config, accepted=[1], integrated_pr_nums=[],
+            changed_files=["README.md"], diff_summary="", impacted_module_owners=["K"],
+            chief_owner="A", baseline_only=False, partial_batch=False, source_release_branch=None,
+        )
+        build_round_owner_prompt(ctx, "K", ra_mod=_DummyRA)
+        self.assertEqual(captured.get("base_sha"), "1" * 40)
+        self.assertTrue(captured.get("slim_prompt"))
+
 
 if __name__ == "__main__":
     unittest.main()

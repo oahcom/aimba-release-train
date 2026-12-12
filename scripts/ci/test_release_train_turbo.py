@@ -248,6 +248,22 @@ class TestReleaseTrainTurboSupervisor(unittest.TestCase):
             turbo.check_baseline_digest(self.digest_path, expected_main_sha=sha, now_epoch=st.st_mtime + 10).ready
         )
 
+    def test_18_fail_closed_invalid_cycle_output_and_work_identity_error(self) -> None:
+        # Malformed JSON, empty stdout, and unknown retry_class must NEVER silently default to idle
+        for rc, out in ((0, ""), (0, "not-json"), (0, json.dumps({"status": "idle", "retry_class": "bogus"})), (1, json.dumps({"status": "idle", "retry_class": "idle"}))):
+            outcome = turbo.parse_cycle_outcome(rc, out, lock_file=self.lock_file)
+            self.assertEqual(outcome.retry_class, "blocked_transient")
+            self.assertEqual(outcome.blocker_kind, "invalid_cycle_output")
+        # Work identity fetch error must enter bounded backoff without caching idle/blocked state
+        def fail_fetch(_d: str) -> turbo.WorkIdentity:
+            raise turbo.WorkIdentityFetchError("gh api timeout")
+        sup = self._make_sup(lambda _c, _d: (0, "{}", ""), fail_fetch)
+        action, delay = sup.run_once()
+        self.assertEqual(action, "work_identity_error")
+        self.assertEqual(delay, 60.0)
+        self.assertIsNone(sup._last_idle_identity)
+        self.assertIsNone(sup._last_blocked_identity)
+
     def test_18_baseline_digest_wait_bounded_timeout(self) -> None:
         t = [0.0]
         def fake_sleep(s: float) -> None:

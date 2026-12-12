@@ -189,11 +189,39 @@ def _read_repo_file(repo_root: Path, rel_path: str, *, trusted_ref: str | None =
     return target.read_text(encoding="utf-8")
 
 
+def _validate_release_owners_config(data: Any, source: str) -> dict[str, Any]:
+    """Fail-closed schema validation for release-owners.json (v1 & v2)."""
+    if not isinstance(data, dict):
+        raise ValueError(f"Invalid release owners config ({source}): expected JSON object")
+    owners = data.get("owners")
+    chief = data.get("chief_owner")
+    if not isinstance(owners, dict) or not owners or not isinstance(chief, str) or not chief.strip():
+        raise ValueError(f"Invalid release owners config ({source}): missing owners or chief_owner")
+    schema_version = data.get("schema_version", 1)
+    if schema_version not in (1, 2) or isinstance(schema_version, bool):
+        raise ValueError(f"Unsupported release owners schema_version ({source}): {schema_version!r}")
+    for oid, spec in owners.items():
+        if not isinstance(spec, dict):
+            raise ValueError(f"Invalid owner entry {oid!r} ({source}): expected object")
+        for list_key in ("path_prefixes", "root_files", "bilateral_path_keywords", "trigger_extensions"):
+            if list_key in spec:
+                val = spec[list_key]
+                if not isinstance(val, list) or not all(isinstance(x, str) and x.strip() for x in val):
+                    raise ValueError(f"Invalid {list_key} for owner {oid!r} ({source})")
+    if schema_version == 2:
+        upper_keys = {str(k).upper(): v for k, v in owners.items()}
+        if chief.strip().upper() not in upper_keys:
+            raise ValueError(f"Invalid v2 release owners config ({source}): chief_owner {chief!r} not in owners")
+        if "J" not in upper_keys or "K" not in upper_keys:
+            raise ValueError(f"Invalid v2 release owners config ({source}): Owner J and Owner K are required")
+        if upper_keys["K"].get("cross_cutting") is not True:
+            raise ValueError(f"Invalid v2 release owners config ({source}): Owner K must set cross_cutting=true")
+    return data
+
+
 def load_release_owners(config_path: Path = DEFAULT_CONFIG_PATH) -> dict[str, Any]:
     data = json.loads(Path(config_path).read_text(encoding="utf-8"))
-    if not isinstance(data, dict) or "owners" not in data or "chief_owner" not in data:
-        raise ValueError(f"Invalid release owners config: {config_path}")
-    return data
+    return _validate_release_owners_config(data, str(config_path))
 
 
 def load_release_owners_from_git(
@@ -204,9 +232,7 @@ def load_release_owners_from_git(
     """Load release-owners.json strictly from a trusted Git ref (e.g. main_sha)."""
     raw = _read_repo_file(repo_root, rel_path, trusted_ref=ref)
     data = json.loads(raw)
-    if not isinstance(data, dict) or "owners" not in data or "chief_owner" not in data:
-        raise ValueError(f"Invalid release owners config at {ref}:{rel_path}")
-    return data
+    return _validate_release_owners_config(data, f"{ref}:{rel_path}")
 
 
 def resolve_impacted_owners(
