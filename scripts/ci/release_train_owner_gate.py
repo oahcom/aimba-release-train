@@ -436,6 +436,8 @@ def run_owner_approval_gate(
             ["git", "-c", "core.quotePath=false", "diff", "--stat", f"{main_sha}..{last_good_sha}"],
             cwd=tmpdir,
         )
+        if int(owners_cfg.get("schema_version", 1)) >= 2:
+            ra.assert_no_orphan_paths(changed_files, owners_cfg)
         impacted_module_owners, chief_owner = ra.resolve_impacted_owners(changed_files, owners_cfg)
         round_ctx = OwnerGateRoundContext(
             tmpdir=Path(tmpdir),
