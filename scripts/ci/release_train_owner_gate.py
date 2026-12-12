@@ -128,48 +128,34 @@ def _sync_staging_branch(
 
 
 def _rehearse_replay_commits(
-    gh: Any,
-    tmpdir: str,
-    r_shas: Sequence[str],
-    last_good_sha: str,
-    fallback_base_sha: Optional[str],
-    today_rehearsal_ref: str,
-    *,
-    defer_today_only: bool = False,
+    gh: Any, tmpdir: str, r_shas: Sequence[str], last_good_sha: str,
+    fallback_base_sha: Optional[str], today_rehearsal_ref: str, *, defer_today_only: bool = False,
 ) -> str:
-    """Try cherry-picking r_shas onto last_good_sha, fallback_base_sha, or ahead-only today_rehearsal_ref.
-
-    Returns ``"ok"``, ``"deferred"`` (clean on ``today_rehearsal_ref`` when Phase 1B runs
-    against an older ``last_good_sha``), or ``"conflict"``.
-    """
-    if today_rehearsal_ref and _is_git_ancestor(tmpdir, f"{r_shas[0]}^", last_good_sha) is False:
+    """Rehearse r_shas onto last_good_sha, fallback_base_sha, or ahead-only today_rehearsal_ref."""
+    ahead_of_base = bool(today_rehearsal_ref) and _is_git_ancestor(tmpdir, f"{r_shas[0]}^", last_good_sha) is False
+    if not defer_today_only and ahead_of_base:
         gh._run(["git", "reset", "--hard", today_rehearsal_ref], cwd=tmpdir)
         ok = cherry_pick_replay_commits(tmpdir, r_shas)
         gh._run(["git", "reset", "--hard", last_good_sha], cwd=tmpdir)
-        if not ok:
-            return "conflict"
-        return "deferred" if defer_today_only else "ok"
+        return "ok" if ok else "conflict"
     gh._run(["git", "reset", "--hard", last_good_sha], cwd=tmpdir)
     ok = cherry_pick_replay_commits(tmpdir, r_shas)
     if not ok and fallback_base_sha and fallback_base_sha != last_good_sha:
         gh._run(["git", "reset", "--hard", fallback_base_sha], cwd=tmpdir)
         ok = cherry_pick_replay_commits(tmpdir, r_shas)
+    if not ok and ahead_of_base:
+        gh._run(["git", "reset", "--hard", today_rehearsal_ref], cwd=tmpdir)
+        ok = cherry_pick_replay_commits(tmpdir, r_shas)
+        gh._run(["git", "reset", "--hard", last_good_sha], cwd=tmpdir)
+        return "deferred" if ok else "conflict"
     gh._run(["git", "reset", "--hard", last_good_sha], cwd=tmpdir)
     return "ok" if ok else "conflict"
 
 
 def _rehearse_open_prs(
-    gh: Any,
-    tmpdir: str,
-    eligible: Sequence[CandidatePR],
-    today_branch: str,
-    last_good_sha: str,
-    ejected: List[Dict[str, Any]],
-    *,
-    fallback_base_sha: Optional[str] = None,
-    deferred: Optional[List[Dict[str, Any]]] = None,
-    backlog_ancestor_sha: Optional[str] = None,
-    defer_today_only: bool = False,
+    gh: Any, tmpdir: str, eligible: Sequence[CandidatePR], today_branch: str, last_good_sha: str,
+    ejected: List[Dict[str, Any]], *, fallback_base_sha: Optional[str] = None,
+    backlog_ancestor_sha: Optional[str] = None, defer_today_only: bool = False,
 ) -> Tuple[List[CandidatePR], Dict[int, List[str]]]:
     """Phase 1A: fetch PR heads, check TOCTOU, and rehearse atomic linear cherry-picks."""
     rehearsed_prs: List[CandidatePR] = []
@@ -213,12 +199,7 @@ def _rehearse_open_prs(
                 defer_today_only=defer_today_only,
             )
             if outcome == "deferred":
-                if deferred is not None:
-                    deferred.append({
-                        "number": pr.number,
-                        "reason": "deferred_waiting_backlog_promotion",
-                        "today_branch": effective_today,
-                    })
+                print(f"[release-train] deferring PR #{pr.number}: awaiting {effective_today} backlog promotion", file=sys.stderr)
                 continue
             if outcome != "ok":
                 gh.eject_pr(pr.number, f"Failed pre-merge rehearsal against {today_branch} (merge conflict)")
@@ -260,7 +241,6 @@ def run_staging_integration_batches(
     bisect_batch_fn: Callable[..., Tuple[List[Any], List[Tuple[Any, List[str]]]]] = bisect_batch,
     defer_ci_to_promotion: bool = False,
     rehearsal_base_sha: Optional[str] = None,
-    deferred: Optional[List[Dict[str, Any]]] = None,
     backlog_ancestor_sha: Optional[str] = None,
 ) -> Tuple[str, List[CandidatePR]]:
     """Run Phase 1A (pre-merge rehearsal) and Phase 1B (speculative batch integration + bisect).
@@ -276,7 +256,6 @@ def run_staging_integration_batches(
         (rehearsal_base_sha or last_good_sha) if defer_ci_to_promotion else last_good_sha,
         ejected,
         fallback_base_sha=last_good_sha if defer_ci_to_promotion else None,
-        deferred=deferred,
         backlog_ancestor_sha=backlog_ancestor_sha,
         defer_today_only=not defer_ci_to_promotion,
     )
@@ -478,7 +457,7 @@ def run_owner_approval_gate(
         approval_prs = [*integrated_prs, *surviving_prs]
         accepted = [p.number for p in approval_prs]
         raw_changed = gh._run(
-            ["git", "-c", "core.quotePath=false", "diff", "--name-only", "-z", f"{main_sha}..{last_good_sha}"],
+            ["git", "-c", "core.quotePath=false", "diff", "--name-only", "--no-renames", "-z", f"{main_sha}..{last_good_sha}"],
             cwd=tmpdir,
         )
         changed_files = [p for p in raw_changed.split("\x00") if p]
@@ -486,9 +465,27 @@ def run_owner_approval_gate(
             ["git", "-c", "core.quotePath=false", "diff", "--stat", f"{main_sha}..{last_good_sha}"],
             cwd=tmpdir,
         )
-        if int(owners_cfg.get("schema_version", 1)) >= 2:
-            ra.assert_no_orphan_paths(changed_files, owners_cfg)
         impacted_module_owners, chief_owner = ra.resolve_impacted_owners(changed_files, owners_cfg)
+        orphan_paths = ra.find_orphan_paths(changed_files, owners_cfg)
+        if orphan_paths:
+            preview = ", ".join(orphan_paths[:20])
+            suffix = f" (+{len(orphan_paths) - 20} more)" if len(orphan_paths) > 20 else ""
+            orphan_event = {
+                "round": _round + 1,
+                "phase": "orphan_fallback",
+                "chief_owner": chief_owner,
+                "release_sha": last_good_sha,
+                "orphan_count": len(orphan_paths),
+                "orphan_paths": orphan_paths[:20],
+                "reason": (
+                    f"Unmapped orphan path(s) ({len(orphan_paths)}) safely routed to Chief Owner "
+                    f"{chief_owner} for full review: {preview}{suffix}"
+                ),
+            }
+            print(
+                f"[release-train] orphan fallback: {json.dumps(orphan_event, ensure_ascii=False)}",
+                file=sys.stderr,
+            )
         round_ctx = OwnerGateRoundContext(
             tmpdir=Path(tmpdir),
             main_sha=main_sha,

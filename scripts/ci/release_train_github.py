@@ -30,6 +30,7 @@ from gh_transient_retry import (
 _DEFAULT_RUN_WITH_TRANSIENT_RETRY = run_with_transient_retry
 from release_train_check_runs import fetch_check_runs, wait_for_required_checks_loop
 from release_train_integration import build_integration_protection_payload
+from release_train_issue_close import _extract_enrichment_issue_fields
 from release_train_selection import (
     BLOCKING_LABELS, CandidatePR, EJECTED_LABEL, READY_LABEL,
     REQUIRED_CHECKS, REQUIRED_CHECKS_APP_ID, evaluate_checks,
@@ -244,7 +245,7 @@ class GitHubCLI:
     def get_pr_metadata(self, pr_number: int) -> Dict[str, Any]:
         out = self._run_with_transient_retry([
             "gh", "pr", "view", str(pr_number), "-R", self.repo,
-            "--json", "number,title,headRefOid,createdAt,isDraft,labels,statusCheckRollup,comments,baseRefName,state,mergedAt,mergeCommit,closingIssuesReferences,files",
+            "--json", "number,title,body,headRefOid,createdAt,isDraft,labels,statusCheckRollup,comments,baseRefName,state,mergedAt,mergeCommit,closingIssuesReferences,files",
         ])
         return json.loads(out)
 
@@ -441,7 +442,7 @@ class GitHubCLI:
             [num for num, _item, _labels, _is_draft, should in items_meta if should],
             lambda num: enrich_pr_with_rest_fallback(
                 lambda: self._run_with_transient_retry([
-                    "gh", "pr", "view", str(num), "-R", self.repo, "--json", "headRefOid,statusCheckRollup,comments",
+                    "gh", "pr", "view", str(num), "-R", self.repo, "--json", "headRefOid,statusCheckRollup,comments,body,closingIssuesReferences",
                 ]),
                 lambda: self._enrich_pr_via_rest(num),
             ),
@@ -450,10 +451,12 @@ class GitHubCLI:
         for num, item, labels, is_draft, should_enrich in items_meta:
             checks: Dict[str, str] = {}
             comments: List[str] = []
+            body, closing_issues = "", []
             if should_enrich:
                 details = enriched_by_num[num]
                 if not isinstance(details, dict):
                     raise ValueError(f"Malformed enrichment payload for PR #{num}: expected object")
+                body, closing_issues = _extract_enrichment_issue_fields(details, self.repo, num)
                 if "headRefOid" in details:
                     detail_head_sha = details["headRefOid"]
                     if not isinstance(detail_head_sha, str):
@@ -483,11 +486,8 @@ class GitHubCLI:
                 title=str(item.get("title") or ""),
                 head_sha=str(item.get("headRefOid") or ""),
                 created_at=str(item.get("createdAt") or item.get("updatedAt") or ""),
-                is_draft=is_draft,
-                labels=labels,
-                checks=checks,
-                comments=comments,
-                base_branch=str(item["_actual_base"]),
+                is_draft=is_draft, labels=labels, checks=checks, comments=comments,
+                base_branch=str(item["_actual_base"]), body=body, closing_issues=closing_issues,
             ))
         return candidates
 
@@ -528,6 +528,11 @@ class GitHubCLI:
             else f"**[Release Train Ejected]** Removed `{READY_LABEL}` and reverted release branch cleanly (`main` untouched)."
         )
         self.comment_pr(pr_number, f"{prefix}\n\nReason: {reason}")
+        try:
+            from release_train_issue_close import bounce_back_linked_issues
+            bounce_back_linked_issues(self, pr_number, reason)
+        except Exception as exc:
+            print(f"WARNING: failed to bounce back linked issues for PR #{pr_number}: {type(exc).__name__}: {exc}", file=sys.stderr)
 
     def _resolve_tag_commit_sha(self, ref_payload: Dict[str, Any]) -> Optional[str]:
         obj = ref_payload.get("object") or {}
