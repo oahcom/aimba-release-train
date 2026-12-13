@@ -506,5 +506,70 @@ class TestReleaseTrainTurboSupervisor(unittest.TestCase):
         outcome = turbo.parse_cycle_outcome(rc, out, lock_file=self.lock_file)
         self.assertEqual(outcome.retry_class, "idle")
 
+    def test_28_leader_exits_early_grandchild_holding_stdout_terminated_by_sigterm(self) -> None:
+        pid_file = self.tmp / "grandchild.pid"
+        grandchild = self.tmp / "grandchild.py"
+        grandchild.write_text(
+            "import os, signal, sys, time\n"
+            "from pathlib import Path\n"
+            "signal.signal(signal.SIGTERM, lambda s, f: sys.exit(143))\n"
+            f"Path({str(pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8')\n"
+            "print('GRANDCHILD_READY', flush=True)\n"
+            "time.sleep(30)\n",
+            encoding="utf-8",
+        )
+        leader = self.tmp / "leader_exit_early.py"
+        leader.write_text(
+            "import subprocess, sys\n"
+            f"subprocess.Popen([sys.executable, {str(grandchild)!r}])\n"
+            "sys.exit(0)\n",
+            encoding="utf-8",
+        )
+        sup = turbo.TurboSupervisor(
+            repo="oahcom/AiMemoryBrainArchitecture",
+            release_train_cmd=(sys.executable, str(leader)),
+            lock_file=self.lock_file,
+            baseline_digest_path=self.digest_path,
+        )
+
+        def _wait_for_zombie_leader_then_stop() -> None:
+            deadline = time.monotonic() + 5.0
+            while (sup._active_proc is None or not pid_file.exists()) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            proc = sup._active_proc
+            if proc is not None:
+                stat_path = Path(f"/proc/{proc.pid}/stat")
+                while time.monotonic() < deadline and stat_path.exists():
+                    try:
+                        if ") Z " in stat_path.read_text(encoding="utf-8", errors="replace"):
+                            break
+                    except OSError:
+                        break
+                    time.sleep(0.02)
+            sup.request_stop(signal.SIGTERM)
+
+        stopper = threading.Thread(target=_wait_for_zombie_leader_then_stop, daemon=True)
+        stopper.start()
+        t0 = time.monotonic()
+        with contextlib.redirect_stdout(io.StringIO()):
+            _rc, out, _err = sup._default_run_cycle(sup.release_train_cmd, "2026-12-13")
+        elapsed = time.monotonic() - t0
+        stopper.join(timeout=5.0)
+
+        self.assertLess(elapsed, 5.0)
+        self.assertIn("GRANDCHILD_READY", out)
+        self.assertIsNone(sup._active_proc)
+        gc_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        deadline = time.monotonic() + 3.0
+        alive = True
+        while time.monotonic() < deadline:
+            try:
+                os.kill(gc_pid, 0)
+                time.sleep(0.05)
+            except ProcessLookupError:
+                alive = False
+                break
+        self.assertFalse(alive, f"grandchild PID {gc_pid} survived SIGTERM as orphan")
+
 if __name__ == "__main__":
     unittest.main()

@@ -140,8 +140,8 @@ def compute_transient_backoff(streak: int, base_seconds: float, max_seconds: flo
 
 
 def signal_process_group(proc: Optional[subprocess.Popen[str]], signum: int) -> None:
-    """Best-effort propagate a signal to an active child process group."""
-    if proc is not None and proc.poll() is None:
+    """Best-effort propagate a signal to an active child process group (valid until reaped)."""
+    if proc is not None and proc.pid > 0:
         try:
             os.killpg(proc.pid, signum)
         except (ProcessLookupError, PermissionError, OSError):
@@ -168,6 +168,7 @@ def run_cycle_streaming(
     set_active_proc(proc)
     if is_stop_requested():
         signal_process_group(proc, signal.SIGTERM)
+    reaped = False
     stdout_chunks: list[str] = []
     try:
         if proc.stdout is not None:
@@ -175,16 +176,21 @@ def run_cycle_streaming(
                 sys.stdout.write(line)
                 sys.stdout.flush()
                 stdout_chunks.append(line)
+        if is_stop_requested():
+            signal_process_group(proc, signal.SIGTERM)
         returncode = proc.wait()
+        reaped = True
+        set_active_proc(None)
     finally:
         if proc.stdout is not None:
             proc.stdout.close()
-        if proc.poll() is None:
+        if not reaped:
             signal_process_group(proc, signal.SIGTERM)
             try:
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 signal_process_group(proc, signal.SIGKILL)
                 proc.wait()
+            reaped = True
         set_active_proc(None)
     return returncode, "".join(stdout_chunks), ""
