@@ -1,0 +1,432 @@
+"""Real-git E2E tests for Fail-Closed retroactive PR attestation and direct_base_ref bridge handling."""
+from __future__ import annotations
+
+import json
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+from unittest import mock
+
+from scripts.ci import release_train as rt
+from scripts.ci.release_train_integration import (
+    audit_integrated_commits,
+    fetch_release_branch,
+    initialize_staging_branch,
+    parse_retroactive_attestation_commits,
+)
+from scripts.ci.release_train_selection import audit_and_replay_integration_branch
+
+
+def _attestation_block(shas: List[str], *, version: Any = 1, reason: Optional[str] = None) -> str:
+    payload: Dict[str, Any] = {"version": version, "attested_commits": shas}
+    if reason is not None:
+        payload["reason"] = reason
+    return f"<!-- aimba-retroactive-attestation: {json.dumps(payload)} -->"
+
+
+class _RealGitRepo:
+    def __init__(self, root: Path, today_branch: str = "release/2026-12-14") -> None:
+        self.root = root
+        self.bare = root / "origin.git"
+        self.work = root / "work"
+        self.today = today_branch
+        subprocess.run(["git", "init", "--bare", str(self.bare)], check=True, capture_output=True)
+        subprocess.run(["git", "init", "-b", "main", str(self.work)], check=True, capture_output=True)
+        self.git("config", "user.name", "AIMBA Attestation Test")
+        self.git("config", "user.email", "aimba-attest@example.invalid")
+        self.main_sha = self.commit("base.txt", "base\n", "chore: base")
+        self.git("remote", "add", "origin", str(self.bare))
+        self.git("push", "origin", "main")
+
+    def git(self, *args: str) -> str:
+        proc = subprocess.run(["git", *args], cwd=self.work, text=True, capture_output=True)
+        if proc.returncode != 0:
+            raise AssertionError(f"git {' '.join(args)} failed: {proc.stderr or proc.stdout}")
+        return proc.stdout.strip()
+
+    def commit(self, filename: str, content: str, message: str) -> str:
+        target = self.work / filename
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+        self.git("add", filename)
+        self.git("commit", "-m", message)
+        return self.git("rev-parse", "HEAD")
+
+    def make_evil_merge_from_main(self, main_sha: str, extra_file: str, extra_content: str) -> str:
+        self.git("merge", "--no-ff", "--no-commit", main_sha)
+        target = self.work / extra_file
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(extra_content, encoding="utf-8")
+        self.git("add", extra_file)
+        self.git("commit", "-m", "merge main into release (with manual resolution)")
+        sha = self.git("rev-parse", "HEAD")
+        cc = self.git("show", "--cc", "--format=", sha)
+        assert cc.strip(), "expected non-empty git show --cc for evil merge test setup"
+        return sha
+
+    def make_pr_meta(
+        self,
+        pr_num: int,
+        sha: str,
+        *,
+        title: str = "feat: pr",
+        body: str = "",
+        base_branch: Optional[str] = None,
+        state: str = "MERGED",
+        merged_at: Optional[str] = "2026-12-14T01:00:00Z",
+        labels: Optional[List[str]] = None,
+        comments: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        return {
+            "number": pr_num,
+            "title": title,
+            "body": body,
+            "state": state,
+            "mergedAt": merged_at,
+            "baseRefName": base_branch or self.today,
+            "headRefOid": sha,
+            "mergeCommit": {"oid": sha},
+            "createdAt": "2026-12-14T00:30:00Z",
+            "labels": [{"name": lb} for lb in (labels or [])],
+            "comments": comments or [],
+            "statusCheckRollup": [{"name": "rt-gates", "conclusion": "SUCCESS"}],
+            "closingIssuesReferences": [
+                {"number": 9000 + pr_num, "repository": {"nameWithOwner": "oahcom/AiMemoryBrainArchitecture"}}
+            ],
+        }
+
+
+class _LocalGH:
+    def __init__(self, cwd: Path, pr_meta: Dict[int, Dict[str, Any]]) -> None:
+        self.cwd = cwd
+        self.pr_meta = pr_meta
+
+    def _git_remote(self, args: List[str], *, cwd: Optional[str] = None, timeout: int = 120) -> str:
+        proc = subprocess.run(["git", *args], cwd=cwd or str(self.cwd), text=True, capture_output=True, timeout=timeout)
+        if proc.returncode != 0:
+            raise RuntimeError(proc.stderr or proc.stdout)
+        return proc.stdout
+
+    def _run(self, args: List[str], *, cwd: Optional[str] = None, **kwargs: Any) -> str:
+        proc = subprocess.run(args, cwd=cwd or str(self.cwd), text=True, capture_output=True, **kwargs)
+        if proc.returncode != 0:
+            raise RuntimeError(proc.stderr or proc.stdout)
+        return proc.stdout
+
+    def get_pr_metadata_for_integration_audit(self, pr_number: int) -> Optional[Dict[str, Any]]:
+        return self.pr_meta.get(pr_number)
+
+    def get_check_runs(self, _sha: str) -> List[Dict[str, Any]]:
+        return []
+
+    def verify_issue_exists(self, _issue_number: int) -> tuple[bool, str]:
+        return (True, "ok")
+
+
+class RetroactiveAttestationUnitAndGitTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory(prefix="aimba-retro-attest-")
+        self.repo = _RealGitRepo(Path(self.temp.name))
+
+    def tearDown(self) -> None:
+        self.temp.cleanup()
+
+    def test_parser_strict_fail_closed_rules(self) -> None:
+        good_sha = "a" * 40
+        self.assertEqual(
+            parse_retroactive_attestation_commits(_attestation_block([good_sha], reason="audited")),
+            frozenset({good_sha}),
+        )
+        # Reject short SHA, uppercase hex, bad version, unknown keys, empty list, fenced/inline code
+        bad_bodies = [
+            _attestation_block([good_sha[:12]]),
+            _attestation_block([good_sha[:39]]),
+            _attestation_block(["A" * 40]),
+            _attestation_block(["g" * 40]),
+            _attestation_block([f" {good_sha} "]),
+            _attestation_block([]),
+            _attestation_block([good_sha], version=2),
+            _attestation_block([good_sha], version=True),
+            _attestation_block([good_sha], reason="   "),
+            f'<!-- aimba-retroactive-attestation: {{"version": 1, "attested_commits": ["{good_sha}"], "extra": 1}} -->',
+            "<!-- aimba-retroactive-attestation: {not json} -->",
+            f"```markdown\n{_attestation_block([good_sha])}\n```",
+            f"Inline example `{_attestation_block([good_sha])}` only",
+            # One valid + one malformed block -> Fail-Closed entire PR
+            f"{_attestation_block([good_sha])}\n{_attestation_block(['deadbeef'])}",
+        ]
+        for body in bad_bodies:
+            with self.subTest(body=body):
+                self.assertEqual(parse_retroactive_attestation_commits(body), frozenset())
+
+    def test_evil_merge_without_attestation_remains_fail_closed(self) -> None:
+        self.repo.git("checkout", "-b", self.repo.today)
+        self.repo.commit("rel.txt", "rel\n", "feat: rel (#101)")
+        self.repo.git("checkout", "main")
+        main2 = self.repo.commit("main2.txt", "main2\n", "fix: main2")
+        self.repo.git("checkout", self.repo.today)
+        evil_sha = self.repo.make_evil_merge_from_main(main2, "sneaky.txt", "evil\n")
+
+        verified, unverified = audit_integrated_commits(
+            [{"sha": evil_sha, "subject": "merge main into release (with manual resolution)"}],
+            lambda _n: None,
+            lambda _m: (True, "ok"),
+            repo_dir=str(self.repo.work),
+            main_sha=main2,
+            integration_branch=self.repo.today,
+        )
+        self.assertEqual(verified, [])
+        self.assertEqual(len(unverified), 1)
+        self.assertEqual(unverified[0]["commit"]["sha"], evil_sha)
+
+    def test_valid_merged_dual_reviewed_attestation_pr_promotes_ancestors(self) -> None:
+        self.repo.git("checkout", "-b", self.repo.today)
+        direct_sha = self.repo.commit("ci.txt", "direct\n", "chore(ci): direct push without PR")
+        self.repo.git("checkout", "main")
+        main2 = self.repo.commit("main2.txt", "main2\n", "fix: main2")
+        self.repo.git("checkout", self.repo.today)
+        evil_sha = self.repo.make_evil_merge_from_main(main2, "resolved.txt", "conflict resolution\n")
+        missing_ev_sha = self.repo.commit("ev.txt", "ev\n", "fix: missing evidence (#201)")
+        attest_sha = self.repo.commit("attest.txt", "attested\n", "chore(audit): retroactive attestation (#202)")
+
+        pr_meta = {
+            201: self.repo.make_pr_meta(201, missing_ev_sha, title="fix: missing evidence"),
+            202: self.repo.make_pr_meta(
+                202,
+                attest_sha,
+                title="chore(audit): retroactive attestation",
+                body=f"Audited historical commits.\n{_attestation_block([direct_sha, evil_sha, missing_ev_sha], reason='retro-audit')}",
+            ),
+        }
+
+        def _verify(meta: Dict[str, Any]) -> tuple[bool, str]:
+            if meta.get("number") == 202:
+                return True, "valid dual-engine evidence"
+            return False, "missing AIMBA_REVIEW_EVIDENCE"
+
+        commits = [
+            {"sha": direct_sha, "subject": "chore(ci): direct push without PR"},
+            {"sha": evil_sha, "subject": "merge main into release (with manual resolution)"},
+            {"sha": missing_ev_sha, "subject": "fix: missing evidence (#201)"},
+            {"sha": attest_sha, "subject": "chore(audit): retroactive attestation (#202)"},
+        ]
+        verified, unverified = audit_integrated_commits(
+            commits,
+            lambda n: pr_meta.get(n),
+            _verify,
+            repo_dir=str(self.repo.work),
+            main_sha=main2,
+            integration_branch=self.repo.today,
+        )
+        self.assertEqual(unverified, [])
+        self.assertEqual([v["commit"]["sha"] for v in verified], [direct_sha, evil_sha, missing_ev_sha, attest_sha])
+        for rec in verified[:3]:
+            self.assertEqual(rec["verified_via"], "retroactive_pr_attestation")
+            self.assertEqual(rec["attested_by_pr"], 202)
+            self.assertNotIn("reason", rec)
+        self.assertNotIn("attested_by_pr", verified[3])
+
+    def test_negative_attestation_rejections_fail_closed(self) -> None:
+        self.repo.git("checkout", "-b", self.repo.today)
+        direct_sha = self.repo.commit("direct.txt", "d\n", "chore: direct push")
+        attest_sha = self.repo.commit("att.txt", "a\n", "chore: attest (#301)")
+        future_sha = self.repo.commit("future.txt", "f\n", "chore: future direct push")
+
+        # 1) Attesting PR missing evidence -> rejected
+        meta_valid_body = self.repo.make_pr_meta(
+            301, attest_sha, body=_attestation_block([direct_sha, future_sha]),
+        )
+        v1, u1 = audit_integrated_commits(
+            [{"sha": direct_sha, "subject": "chore: direct push"}, {"sha": attest_sha, "subject": "chore: attest (#301)"}],
+            lambda n: meta_valid_body if n == 301 else None,
+            lambda _m: (False, "no evidence"),
+            repo_dir=str(self.repo.work),
+            integration_branch=self.repo.today,
+        )
+        self.assertEqual(v1, [])
+        self.assertEqual(len(u1), 2)
+
+        # 2) Attesting PR unmerged -> rejected
+        meta_open = self.repo.make_pr_meta(
+            301, attest_sha, state="OPEN", merged_at=None, body=_attestation_block([direct_sha]),
+        )
+        v2, u2 = audit_integrated_commits(
+            [{"sha": direct_sha, "subject": "chore: direct push"}, {"sha": attest_sha, "subject": "chore: attest (#301)"}],
+            lambda n: meta_open if n == 301 else None,
+            lambda _m: (True, "ok"),
+            repo_dir=str(self.repo.work),
+            integration_branch=self.repo.today,
+        )
+        self.assertEqual(v2, [])
+        self.assertEqual(len(u2), 2)
+
+        # 3) Future commit (not ancestor of attest_sha) -> rejected while ancestor passes
+        v3, u3 = audit_integrated_commits(
+            [
+                {"sha": direct_sha, "subject": "chore: direct push"},
+                {"sha": attest_sha, "subject": "chore: attest (#301)"},
+                {"sha": future_sha, "subject": "chore: future direct push"},
+            ],
+            lambda n: meta_valid_body if n == 301 else None,
+            lambda _m: (True, "ok"),
+            repo_dir=str(self.repo.work),
+            integration_branch=self.repo.today,
+        )
+        self.assertEqual([x["commit"]["sha"] for x in v3], [direct_sha, attest_sha])
+        self.assertEqual([x["commit"]["sha"] for x in u3], [future_sha])
+
+        # 4) Attestation only in PR comments (forged commenter) -> rejected
+        meta_comment_only = self.repo.make_pr_meta(
+            301, attest_sha, body="no attestation here",
+            comments=[{"body": _attestation_block([direct_sha])}],
+        )
+        v4, u4 = audit_integrated_commits(
+            [{"sha": direct_sha, "subject": "chore: direct push"}, {"sha": attest_sha, "subject": "chore: attest (#301)"}],
+            lambda n: meta_comment_only if n == 301 else None,
+            lambda _m: (True, "ok"),
+            repo_dir=str(self.repo.work),
+            integration_branch=self.repo.today,
+        )
+        self.assertEqual([x["commit"]["sha"] for x in v4], [attest_sha])
+        self.assertEqual([x["commit"]["sha"] for x in u4], [direct_sha])
+
+        # 5) repo_dir=None -> cannot prove Git ancestry -> Fail-Closed rejected
+        v5, u5 = audit_integrated_commits(
+            [{"sha": direct_sha, "subject": "chore: direct push"}, {"sha": attest_sha, "subject": "chore: attest (#301)"}],
+            lambda n: meta_valid_body if n == 301 else None,
+            lambda _m: (True, "ok"),
+            repo_dir=None,
+            integration_branch=self.repo.today,
+        )
+        self.assertEqual([x["commit"]["sha"] for x in v5], [attest_sha])
+        self.assertEqual([x["commit"]["sha"] for x in u5], [direct_sha])
+
+    def test_linear_release_with_retroactive_attestation_uses_direct_base_ref(self) -> None:
+        self.repo.git("checkout", "-b", self.repo.today)
+        c401 = self.repo.commit("feat.txt", "feat\n", "feat: normal (#401)")
+        direct_sha = self.repo.commit("ci-fix.txt", "ci\n", "chore(ci): direct push")
+        c402 = self.repo.commit("attest.txt", "ok\n", "chore: attest direct push (#402)")
+        self.repo.git("push", "origin", self.repo.today)
+        self.repo.git("checkout", "main")
+
+        pr_meta = {
+            401: self.repo.make_pr_meta(401, c401, title="feat: normal"),
+            402: self.repo.make_pr_meta(
+                402, c402, title="chore: attest direct push",
+                body=_attestation_block([direct_sha], reason="audited direct push"),
+            ),
+        }
+        gh = _LocalGH(self.repo.work, pr_meta)
+        staging = self.repo.today.replace("release/", "release-staging/", 1)
+
+        with (
+            mock.patch("release_train_integration_evidence.verify_rebased_review_evidence", return_value=(True, "ok", "exact")),
+            mock.patch("scripts.ci._release_train_integration_sync.replay_verified_commits", side_effect=AssertionError("must not degrade to cherry-pick replay")) as replay_spy,
+        ):
+            base_sha, prs = audit_and_replay_integration_branch(
+                gh, "oahcom/AiMemoryBrainArchitecture", str(self.repo.work), self.repo.main_sha,
+                self.repo.today, staging, ("rt-gates",), timeout_per_pr=60,
+                integration_sess_verifier=None, ejected=[],
+                push_staging_fn=lambda: None, fetch_release_branch_fn=fetch_release_branch,
+                audit_integrated_commits_fn=audit_integrated_commits,
+                invoke_audit_fn=rt._invoke_audit_integrated_commits,
+                emit_diagnostics_fn=lambda *_a, **_kw: {},
+                initialize_staging_branch_fn=initialize_staging_branch,
+                eject_replay_failures_fn=lambda *_a, **_kw: None,
+                resolve_pr_number_by_commit_sha_fn=lambda *_a, **_kw: None,
+                wait_for_checks_fn=lambda *_a, **_kw: (True, []),
+                defer_ci_to_promotion=True,
+            )
+
+        replay_spy.assert_not_called()
+        self.assertEqual(base_sha, c402)
+        self.assertEqual([p.number for p in prs], [401, 402])
+
+    def test_bridge_and_main_merge_preserve_linear_history_with_retroactive_attestation(self) -> None:
+        self.repo.git("checkout", "-b", "release/2026-12-13")
+        c411 = self.repo.commit("day13.txt", "day13\n", "feat: day13 (#411)")
+        self.repo.git("push", "origin", "release/2026-12-13")
+
+        self.repo.git("checkout", "-b", self.repo.today, "main")
+        self.repo.git("merge", "--no-ff", "release/2026-12-13", "-m", "chore: bridge release/2026-12-13 into release/2026-12-14")
+        self.repo.git("checkout", "main")
+        main2 = self.repo.commit("hotfix.txt", "hotfix\n", "fix: hotfix on main")
+        self.repo.git("push", "origin", "main")
+        self.repo.git("checkout", self.repo.today)
+        self.repo.git("merge", "--no-ff", "main", "-m", "merge main into release/2026-12-14")
+        direct_sha = self.repo.commit("ci-fix.txt", "ci\n", "chore(ci): direct push")
+        c412 = self.repo.commit("attest.txt", "ok\n", "chore: attest direct push (#412)")
+        self.repo.git("push", "origin", self.repo.today)
+        self.repo.git("checkout", "main")
+
+        pr_meta = {
+            411: self.repo.make_pr_meta(411, c411, title="feat: day13", base_branch="release/2026-12-13"),
+            412: self.repo.make_pr_meta(
+                412, c412, title="chore: attest direct push",
+                body=_attestation_block([direct_sha], reason="audited direct push"),
+            ),
+        }
+        gh = _LocalGH(self.repo.work, pr_meta)
+        staging = self.repo.today.replace("release/", "release-staging/", 1)
+
+        with mock.patch("release_train_integration_evidence.verify_rebased_review_evidence", return_value=(True, "ok", "exact")):
+            base_sha, prs = audit_and_replay_integration_branch(
+                gh, "oahcom/AiMemoryBrainArchitecture", str(self.repo.work), main2,
+                self.repo.today, staging, ("rt-gates",), timeout_per_pr=60,
+                integration_sess_verifier=None, ejected=[],
+                push_staging_fn=lambda: None, fetch_release_branch_fn=fetch_release_branch,
+                audit_integrated_commits_fn=audit_integrated_commits,
+                invoke_audit_fn=rt._invoke_audit_integrated_commits,
+                emit_diagnostics_fn=lambda *_a, **_kw: {},
+                initialize_staging_branch_fn=initialize_staging_branch,
+                eject_replay_failures_fn=lambda *_a, **_kw: None,
+                resolve_pr_number_by_commit_sha_fn=lambda *_a, **_kw: None,
+                wait_for_checks_fn=lambda *_a, **_kw: (True, []),
+                defer_ci_to_promotion=True,
+            )
+
+        self.assertEqual([p.number for p in prs], [411, 412])
+        # Linear history on main is preserved (zero merge commits in main2..base_sha)
+        self.assertEqual(self.repo.git("rev-list", "--merges", f"{main2}..{base_sha}"), "")
+        self.assertEqual(self.repo.git("rev-parse", f"{base_sha}^{{tree}}"), self.repo.git("rev-parse", f"{c412}^{{tree}}"))
+
+    def test_blocking_labeled_pr_still_forces_cherry_pick_replay_exclusion(self) -> None:
+        self.repo.git("checkout", "-b", self.repo.today)
+        c501 = self.repo.commit("good.txt", "good\n", "feat: good (#501)")
+        c502 = self.repo.commit("ejected.txt", "ejected\n", "feat: ejected (#502)")
+        self.repo.git("push", "origin", self.repo.today)
+        self.repo.git("checkout", "main")
+
+        pr_meta = {
+            501: self.repo.make_pr_meta(501, c501, title="feat: good"),
+            502: self.repo.make_pr_meta(502, c502, title="feat: ejected", labels=["release-ejected"]),
+        }
+        gh = _LocalGH(self.repo.work, pr_meta)
+        staging = self.repo.today.replace("release/", "release-staging/", 1)
+
+        with mock.patch("release_train_integration_evidence.verify_rebased_review_evidence", return_value=(True, "ok", "exact")):
+            base_sha, prs = audit_and_replay_integration_branch(
+                gh, "oahcom/AiMemoryBrainArchitecture", str(self.repo.work), self.repo.main_sha,
+                self.repo.today, staging, ("rt-gates",), timeout_per_pr=60,
+                integration_sess_verifier=None, ejected=[],
+                push_staging_fn=lambda: None, fetch_release_branch_fn=fetch_release_branch,
+                audit_integrated_commits_fn=audit_integrated_commits,
+                invoke_audit_fn=rt._invoke_audit_integrated_commits,
+                emit_diagnostics_fn=lambda *_a, **_kw: {},
+                initialize_staging_branch_fn=initialize_staging_branch,
+                eject_replay_failures_fn=lambda *_a, **_kw: None,
+                resolve_pr_number_by_commit_sha_fn=lambda *_a, **_kw: None,
+                wait_for_checks_fn=lambda *_a, **_kw: (True, []),
+                defer_ci_to_promotion=True,
+            )
+
+        self.assertEqual([p.number for p in prs], [501])
+        self.assertEqual(self.repo.git("show", f"{base_sha}:good.txt"), "good")
+        proc = subprocess.run(["git", "cat-file", "-e", f"{base_sha}:ejected.txt"], cwd=self.repo.work, capture_output=True)
+        self.assertNotEqual(proc.returncode, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

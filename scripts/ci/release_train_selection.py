@@ -340,12 +340,12 @@ def _emit_integration_diagnostics_impl(
 
     integrated_records: List[Dict[str, Any]] = []
     for item in verified_integrated:
+        if item.get("pr_number") is None: continue
         meta = item.get("pr_meta") or {}
         issue_refs = meta.get("closingIssuesReferences") or []
         issue_numbers = [
             issue.get("number") for issue in issue_refs
-            if isinstance(issue, dict) and isinstance(issue.get("number"), int)
-            and not isinstance(issue.get("number"), bool)
+            if isinstance(issue, dict) and isinstance(issue.get("number"), int) and not isinstance(issue.get("number"), bool)
         ]
         commit = item.get("commit") or {}
         integrated_records.append({

@@ -2,11 +2,21 @@
 from __future__ import annotations
 
 from datetime import date, datetime
+import json
 import posixpath
 import re
+import subprocess
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 _RELEASE_BRANCH_DATE_RE = re.compile(r"release/([0-9]{4}-[0-9]{2}-[0-9]{2})")
+_LOWER_HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+_FENCED_CODE_RE = re.compile(r"(?ms)^[ \t]*(`{3,}|~{3,})[^\n]*\n.*?^[ \t]*\1[ \t]*$")
+_INLINE_CODE_RE = re.compile(r"`[^`\n]*`")
+_RETROACTIVE_ATTESTATION_RE = re.compile(
+    r"<!--\s*aimba-retroactive-attestation\s*:\s*(\{.*?\})\s*-->",
+    re.DOTALL,
+)
+_ALLOWED_ATTESTATION_KEYS = frozenset({"version", "attested_commits", "reason"})
 
 
 def _is_strict_int(value: Any) -> bool:
@@ -346,3 +356,119 @@ def diagnose_nonstandard_pr_bases(
         report["status"] = "incomplete"
 
     return report
+
+
+def parse_retroactive_attestation_commits(body: Any) -> frozenset[str]:
+    """Parse strict 40-char lowercase hex commit SHAs from PR body attestation blocks.
+
+    Fail-Closed: returns an empty frozenset if any attestation block in ``body``
+    is malformed, has unsupported keys/version, or contains a non-40-lowercase-hex SHA.
+    """
+    if not isinstance(body, str) or "aimba-retroactive-attestation" not in body:
+        return frozenset()
+    cleaned = _INLINE_CODE_RE.sub("", _FENCED_CODE_RE.sub("", body))
+    matches = _RETROACTIVE_ATTESTATION_RE.findall(cleaned)
+    if not matches:
+        return frozenset()
+    attested: set[str] = set()
+    for raw_json in matches:
+        try:
+            data = json.loads(raw_json)
+        except (ValueError, TypeError):
+            return frozenset()
+        if not isinstance(data, dict):
+            return frozenset()
+        keys = set(data.keys())
+        if not ({"version", "attested_commits"} <= keys <= _ALLOWED_ATTESTATION_KEYS):
+            return frozenset()
+        if not _is_strict_int(data.get("version")) or data.get("version") != 1:
+            return frozenset()
+        if "reason" in data and (not isinstance(data["reason"], str) or not data["reason"].strip()):
+            return frozenset()
+        commits = data.get("attested_commits")
+        if not isinstance(commits, list) or not commits:
+            return frozenset()
+        for sha in commits:
+            if not isinstance(sha, str) or _LOWER_HEX40_RE.fullmatch(sha) is None:
+                return frozenset()
+            attested.add(sha)
+    return frozenset(attested)
+
+
+def _is_strict_git_ancestor(repo_dir: str, ancestor_sha: str, descendant_sha: str) -> bool:
+    if ancestor_sha == descendant_sha:
+        return False
+    proc = subprocess.run(
+        ["git", "merge-base", "--is-ancestor", ancestor_sha, descendant_sha],
+        cwd=repo_dir,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    return proc.returncode == 0
+
+
+def _collect_verified_attestors(
+    verified: Sequence[Mapping[str, Any]],
+) -> List[Tuple[int, str, frozenset[str]]]:
+    attestors: List[Tuple[int, str, frozenset[str]]] = []
+    for item in verified:
+        pr_num = item.get("pr_number")
+        meta = item.get("pr_meta")
+        commit = item.get("commit")
+        v_sha = str(commit.get("sha") or "").strip().lower() if isinstance(commit, Mapping) else ""
+        if not (_is_strict_int(pr_num) and pr_num > 0 and isinstance(meta, Mapping) and _LOWER_HEX40_RE.fullmatch(v_sha)):
+            continue
+        merge_obj = meta.get("mergeCommit")
+        merge_sha = str(merge_obj.get("oid") or "").strip().lower() if isinstance(merge_obj, Mapping) else ""
+        if str(meta.get("state") or "").upper() != "MERGED" or not meta.get("mergedAt") or merge_sha != v_sha:
+            continue
+        attested = parse_retroactive_attestation_commits(meta.get("body"))
+        if attested:
+            attestors.append((pr_num, v_sha, attested))
+    return attestors
+
+
+def apply_retroactive_pr_attestations(
+    verified: Sequence[Dict[str, Any]],
+    unverified: Sequence[Dict[str, Any]],
+    *,
+    repo_dir: Optional[str],
+    commit_order: Mapping[str, int],
+    append_verified_via_fn: Callable[[Dict[str, Any], str], None],
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Promote unverified historical commits covered by a later verified merged PR attestation."""
+    if not (unverified and verified and repo_dir):
+        return list(verified), list(unverified)
+    attestors = _collect_verified_attestors(verified)
+    if not attestors:
+        return list(verified), list(unverified)
+    promoted: List[Dict[str, Any]] = []
+    remaining: List[Dict[str, Any]] = []
+    for rec in unverified:
+        commit = rec.get("commit")
+        u_sha = str(commit.get("sha") or "").strip().lower() if isinstance(commit, Mapping) else ""
+        matched_pr: Optional[int] = None
+        if _LOWER_HEX40_RE.fullmatch(u_sha):
+            for pr_num, attest_sha, attested_set in attestors:
+                if u_sha in attested_set and _is_strict_git_ancestor(repo_dir, u_sha, attest_sha):
+                    matched_pr = pr_num
+                    break
+        if matched_pr is None:
+            remaining.append(rec)
+            continue
+        upgraded = dict(rec)
+        upgraded.pop("reason", None)
+        append_verified_via_fn(upgraded, "retroactive_pr_attestation")
+        upgraded["attested_by_pr"] = matched_pr
+        promoted.append(upgraded)
+    if not promoted:
+        return list(verified), remaining
+    combined = list(verified) + promoted
+    combined.sort(key=lambda item: commit_order.get(
+        str((item.get("commit") or {}).get("sha") or "").strip().lower()
+        if isinstance(item.get("commit"), Mapping) else "",
+        len(commit_order),
+    ))
+    return combined, remaining

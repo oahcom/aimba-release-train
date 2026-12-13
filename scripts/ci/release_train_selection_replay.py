@@ -358,7 +358,9 @@ def _build_replayed_candidate_prs(
     """Convert replayed integration records to CandidatePRs and populate commit SHA mapping."""
     integrated_prs: List[Any] = []
     for item in replayed_integrated:
-        meta = item["pr_meta"]
+        meta = item.get("pr_meta")
+        if not isinstance(meta, dict) or not meta.get("number"):
+            continue
         pr_num = int(meta["number"])
         commit_sha = str(item.get("replayed_sha") or (item.get("commit") or {}).get("sha") or "").strip()
         if commit_sha and integrated_commit_shas_out is not None:
