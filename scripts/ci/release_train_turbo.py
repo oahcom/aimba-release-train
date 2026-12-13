@@ -46,6 +46,10 @@ except ImportError:
         DEFAULT_STATUS_FILE,
         tx_checkpoint_path_for_lock,
     )
+try:
+    from scripts.ci import _release_train_turbo_helpers as _turbo_helpers
+except ImportError:  # pragma: no cover
+    import _release_train_turbo_helpers as _turbo_helpers  # type: ignore[no-redef]
 
 
 def classify_retry_outcome(
@@ -62,34 +66,11 @@ def classify_retry_outcome(
     has_tx_checkpoint: bool = False,
 ) -> tuple[str, int, str]:
     """Classify a single release-train cycle into (retry_class, retry_after_seconds, blocker_kind)."""
-    if has_tx_checkpoint:
-        return "recovery_required", 0, "phase2_recovery"
-    if promoted or (main_before and main_after and main_after != main_before):
-        return "progress", 0, "none"
-    if error_type == "RateLimitExceededError":
-        retry_after = max(30, min(int(wait_seconds or 300), 3600))
-        return "blocked_transient", retry_after, "rate_limit"
-    if error_type == "CIQueueTimeoutError":
-        return "blocked_transient", 120, "ci_timeout"
-    if error_type == "IntegrationAuditBlockedError":
-        return "blocked_permanent", 300, "audit_blocked"
-    norm_status = str(status or "").strip().lower()
-    reason_l = str(blocking_reason or "").lower()
-    if norm_status == "idle":
-        return "idle", 120, "none"
-    if "lock" in reason_l and ("held" in reason_l or "contention" in reason_l or "busy" in reason_l):
-        return "blocked_transient", 60, "lock_contention"
-    if norm_status in ("failed", "aborted", "interrupted"):
-        return "fatal", 60, "infra_error"
-    if norm_status == "blocked":
-        if "owner" in reason_l or "reject" in reason_l or "approval" in reason_l:
-            return "blocked_permanent", 300, "owner_rejected"
-        if ejected:
-            return "blocked_permanent", 120, "ejected_prs"
-        if partial_batch:
-            return "progress", 0, "none"
-        return "blocked_permanent", 300, "owner_rejected"
-    return "idle", 120, "none"
+    return _turbo_helpers.classify_retry_outcome_impl(
+        status=status, promoted=promoted, main_before=main_before, main_after=main_after,
+        partial_batch=partial_batch, ejected=ejected, blocking_reason=blocking_reason,
+        error_type=error_type, wait_seconds=wait_seconds, has_tx_checkpoint=has_tx_checkpoint,
+    )
 
 CST_TZ = ZoneInfo("Asia/Shanghai")
 DEFAULT_LOCK_FILE = "/var/lib/aimba-release-train/release-train.lock"
@@ -261,76 +242,26 @@ class WorkIdentityFetchError(RuntimeError):
 
 def parse_cycle_outcome(exit_code: int, stdout: str, *, lock_file: str) -> CycleOutcome:
     """Parse JSON summary emitted by single-cycle release_train.py."""
-    summary: dict[str, Any] = {}
-    text = (stdout or "").strip()
-    parse_ok = False
-    if text:
-        brace_idx = text.rfind("\n{")
-        candidate = text[brace_idx + 1 :] if brace_idx != -1 else text
-        try:
-            parsed = json.loads(candidate)
-            has_status = isinstance(parsed, dict) and isinstance(parsed.get("status"), str) and bool(parsed["status"].strip())
-            has_retry_class = isinstance(parsed, dict) and isinstance(parsed.get("retry_class"), str) and bool(parsed["retry_class"].strip())
-            if has_status or has_retry_class:
-                summary = parsed
-                parse_ok = True
-        except json.JSONDecodeError:
-            summary = {}
-
+    summary, parse_ok = _turbo_helpers.parse_cycle_summary_json(stdout)
     has_tx = has_pending_tx_checkpoint(lock_file)
     if not parse_ok:
         if has_tx:
             return CycleOutcome(
-                exit_code=exit_code,
-                summary={},
-                retry_class="recovery_required",
-                retry_after_seconds=0,
-                blocker_kind="tx_checkpoint",
+                exit_code=exit_code, summary={}, retry_class="recovery_required",
+                retry_after_seconds=0, blocker_kind="tx_checkpoint",
             )
         return CycleOutcome(
-            exit_code=exit_code,
-            summary={},
-            retry_class="blocked_transient",
-            retry_after_seconds=120,
-            blocker_kind="invalid_cycle_output",
+            exit_code=exit_code, summary={}, retry_class="blocked_transient",
+            retry_after_seconds=120, blocker_kind="invalid_cycle_output",
         )
-
-    if "retry_class" in summary and not has_tx:
-        raw_rc = str(summary["retry_class"])
-        if raw_rc not in VALID_RETRY_CLASSES or (exit_code != 0 and raw_rc == "idle"):
-            retry_class = "blocked_transient"
-            retry_after = 120
-            blocker_kind = "invalid_cycle_output"
-        else:
-            retry_class = raw_rc
-            retry_after = int(summary.get("retry_after_seconds", 120))
-            blocker_kind = str(summary.get("blocker_kind", "none"))
-    else:
-        status = str(summary.get("status") or ("failed" if exit_code == 1 else "blocked" if exit_code == 2 else "idle"))
-        retry_class, retry_after, blocker_kind = classify_retry_outcome(
-            status=status,
-            promoted=bool(summary.get("promoted")),
-            main_before=str(summary.get("main_before") or ""),
-            main_after=str(summary.get("main_after") or ""),
-            partial_batch=bool(summary.get("partial_batch")),
-            ejected=summary.get("ejected_prs") or (),
-            blocking_reason=str(summary.get("blocking_reason") or ""),
-            error_type=str(summary.get("error_type") or ""),
-            wait_seconds=summary.get("wait_seconds"),
-            has_tx_checkpoint=has_tx,
-        )
-        if exit_code != 0 and retry_class == "idle":
-            retry_class = "blocked_transient"
-            retry_after = 120
-            blocker_kind = "unexpected_exit_code"
-    return CycleOutcome(
-        exit_code=exit_code,
-        summary=summary,
-        retry_class=retry_class,
-        retry_after_seconds=max(0, retry_after),
-        blocker_kind=blocker_kind,
+    retry_class, retry_after, blocker_kind = _turbo_helpers.resolve_parsed_retry_fields(
+        exit_code, summary, has_tx=has_tx,
+        valid_retry_classes=VALID_RETRY_CLASSES, classify_fn=classify_retry_outcome,
     )
-
+    return CycleOutcome(
+        exit_code=exit_code, summary=summary, retry_class=retry_class,
+        retry_after_seconds=max(0, retry_after), blocker_kind=blocker_kind,
+    )
 
 def should_retry_immediately(
     outcome: CycleOutcome,
@@ -475,98 +406,91 @@ class TurboSupervisor:
             eligible_prs=eligible,
         )
 
-    def run_once(self) -> tuple[str, float]:
-        """Execute one supervisor decision step. Returns (action, sleep_seconds)."""
-        cst_date = current_cst_date(self._now_utc_fn())
-        has_tx = has_pending_tx_checkpoint(self.lock_file)
+    def _next_transient_delay(self) -> float:
+        self._transient_streak += 1
+        return _turbo_helpers.compute_transient_backoff(
+            self._transient_streak, self.transient_base_seconds, self.transient_max_seconds,
+        )
 
-        # Unconditional Phase 2 checkpoint override: bypass idle/blocked/health waits
-        if not has_tx:
-            health = self._health_check_fn()
-            if not health.healthy:
-                self._transient_streak += 1
-                delay = min(self.transient_base_seconds * (2 ** (self._transient_streak - 1)), self.transient_max_seconds)
-                return f"health_wait:{health.reason}", delay
-
+    def _prepare_cycle_identity(
+        self, cst_date: str, has_tx: bool,
+    ) -> tuple[Optional[WorkIdentity], Optional[tuple[str, float]]]:
+        if has_tx:
             try:
-                identity = self._fetch_work_identity_fn(cst_date)
+                return self._fetch_work_identity_fn(cst_date), None
             except WorkIdentityFetchError:
-                self._transient_streak += 1
-                delay = min(self.transient_base_seconds * (2 ** (self._transient_streak - 1)), self.transient_max_seconds)
-                return "work_identity_error", delay
-            if self._last_blocked_identity is not None and identity == self._last_blocked_identity:
-                return "wait_blocked_unchanged", self.permanent_poll_seconds
-            if self._last_idle_identity is not None and identity == self._last_idle_identity:
-                return "wait_idle_unchanged", self.idle_poll_seconds
-            self._last_blocked_identity = None
-            self._last_idle_identity = None
-        else:
-            try:
-                identity = self._fetch_work_identity_fn(cst_date)
-            except WorkIdentityFetchError:
-                identity = compute_work_identity(
-                    cst_date=cst_date, main_sha="", today_branch=f"release/{cst_date}", today_branch_sha="", eligible_prs=()
+                empty_id = compute_work_identity(
+                    cst_date=cst_date, main_sha="", today_branch=f"release/{cst_date}",
+                    today_branch_sha="", eligible_prs=(),
                 )
+                return empty_id, None
+        health = self._health_check_fn()
+        if not health.healthy:
+            return None, (f"health_wait:{health.reason}", self._next_transient_delay())
+        try:
+            identity = self._fetch_work_identity_fn(cst_date)
+        except WorkIdentityFetchError:
+            return None, ("work_identity_error", self._next_transient_delay())
+        if self._last_blocked_identity is not None and identity == self._last_blocked_identity:
+            return None, ("wait_blocked_unchanged", self.permanent_poll_seconds)
+        if self._last_idle_identity is not None and identity == self._last_idle_identity:
+            return None, ("wait_idle_unchanged", self.idle_poll_seconds)
+        self._last_blocked_identity = None
+        self._last_idle_identity = None
+        return identity, None
 
-        exit_code, stdout, _stderr = self._run_cycle_fn(self.release_train_cmd, cst_date)
-        outcome = parse_cycle_outcome(exit_code, stdout, lock_file=self.lock_file)
-        post_tx = has_pending_tx_checkpoint(self.lock_file)
-
-        if outcome.retry_class == "fatal":
-            return "fatal_exit", 0.0
-
-        if post_tx or outcome.retry_class == "recovery_required":
-            self._recovery_streak += 1
-            if self._recovery_streak > self.max_consecutive_recovery_failures:
-                return "fatal_exit", 0.0
-            return "recovery_immediate", 0.0
-        self._recovery_streak = 0
-
-        # If main advanced, wait boundedly for atomic baseline_digest.md (never holding lock)
+    def _decide_post_cycle(
+        self, outcome: CycleOutcome, identity: WorkIdentity, post_tx: bool,
+    ) -> tuple[str, float]:
         main_before = str(outcome.summary.get("main_before") or "")
         main_after = str(outcome.summary.get("main_after") or "")
         if main_before and main_after and main_after != main_before:
             self._transient_streak = 0
             self._digest_wait_fn(main_after)
             return "progress_immediate", 0.0
-
-        # Cheap eligibility rescan if partial_batch or ejected_prs
-        ejected = outcome.summary.get("ejected_prs") or ()
         try:
             post_identity = self._fetch_work_identity_fn(current_cst_date(self._now_utc_fn()))
         except WorkIdentityFetchError:
             self._last_blocked_identity = None
             self._last_idle_identity = None
-            self._transient_streak += 1
-            delay = min(self.transient_base_seconds * (2 ** (self._transient_streak - 1)), self.transient_max_seconds)
-            return "work_identity_error", delay
-        if should_retry_immediately(
-            outcome,
-            has_tx_checkpoint=post_tx,
-            remaining_eligible_prs=post_identity.eligible_prs,
-        ):
+            return "work_identity_error", self._next_transient_delay()
+        if should_retry_immediately(outcome, has_tx_checkpoint=post_tx, remaining_eligible_prs=post_identity.eligible_prs):
             self._transient_streak = 0
             return "partial_batch_immediate", 0.0
-
-        if ejected and post_identity != identity and post_identity.eligible_prs:
+        if (outcome.summary.get("ejected_prs") or ()) and post_identity != identity and post_identity.eligible_prs:
             self._transient_streak = 0
             return "ejected_rescan_immediate", 0.0
-
         if outcome.retry_class == "blocked_transient":
-            self._transient_streak += 1
+            delay = self._next_transient_delay()
             if outcome.blocker_kind == "rate_limit":
                 delay = float(max(30, min(outcome.retry_after_seconds, 3600)))
-            else:
-                delay = min(self.transient_base_seconds * (2 ** (self._transient_streak - 1)), self.transient_max_seconds)
             return f"backoff_transient:{outcome.blocker_kind}", delay
-
         self._transient_streak = 0
         if outcome.retry_class == "blocked_permanent":
             self._last_blocked_identity = post_identity
             return f"wait_blocked:{outcome.blocker_kind}", self.permanent_poll_seconds
-
         self._last_idle_identity = post_identity
         return "wait_idle", self.idle_poll_seconds
+
+    def run_once(self) -> tuple[str, float]:
+        """Execute one supervisor decision step. Returns (action, sleep_seconds)."""
+        cst_date = current_cst_date(self._now_utc_fn())
+        has_tx = has_pending_tx_checkpoint(self.lock_file)
+        identity, pre_result = self._prepare_cycle_identity(cst_date, has_tx)
+        if pre_result is not None or identity is None:
+            return pre_result or ("work_identity_error", self._next_transient_delay())
+        exit_code, stdout, _stderr = self._run_cycle_fn(self.release_train_cmd, cst_date)
+        outcome = parse_cycle_outcome(exit_code, stdout, lock_file=self.lock_file)
+        post_tx = has_pending_tx_checkpoint(self.lock_file)
+        if outcome.retry_class == "fatal":
+            return "fatal_exit", 0.0
+        if post_tx or outcome.retry_class == "recovery_required":
+            self._recovery_streak += 1
+            if self._recovery_streak > self.max_consecutive_recovery_failures:
+                return "fatal_exit", 0.0
+            return "recovery_immediate", 0.0
+        self._recovery_streak = 0
+        return self._decide_post_cycle(outcome, identity, post_tx)
 
     def run_forever(self, *, max_cycles: Optional[int] = None) -> int:
         cycles = 0
