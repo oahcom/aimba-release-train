@@ -479,19 +479,28 @@ class ReleaseTrainChecksAndReleasesTests(unittest.TestCase):
                     load_required_checks(repo)
 
     def test_load_required_checks_fails_closed_on_dangling_gitdir_pointer_or_broken_symlink(self) -> None:
+        import subprocess
         import tempfile
         from pathlib import Path
+        from unittest import mock
+        from scripts.ci import release_train_common as rtc
         from scripts.ci.release_train_selection import load_required_checks
 
         with tempfile.TemporaryDirectory() as td:
-            # Dangling worktree .git pointer file -> git rev-parse returns rc=128 "not a git repository"
+            # Dangling worktree .git pointer file -> git rev-parse returns rc=128
             repo = Path(td) / "dangling_wt"
             cfg = repo / "scripts" / "ci" / "config" / "main-required-contexts.json"
             cfg.parent.mkdir(parents=True)
             cfg.write_text(json.dumps({"inventories": [{"effective_until": None, "contexts": ["stale-local"]}]}), encoding="utf-8")
             (repo / ".git").write_text("gitdir: /nonexistent/worktree/gitdir\n", encoding="utf-8")
-            with self.assertRaisesRegex(RuntimeError, "not a git repository"):
+            with self.assertRaisesRegex(RuntimeError, "Failed to verify origin/main"):
                 load_required_checks(repo)
+
+            # Deterministic cross-git-version check: rc=128 "not a git repository" when .git exists -> must fail closed
+            not_git = subprocess.CompletedProcess(["git"], 128, "", "fatal: not a git repository\n")
+            with mock.patch.object(rtc.subprocess, "run", return_value=not_git):
+                with self.assertRaisesRegex(RuntimeError, "not a git repository"):
+                    load_required_checks(repo)
 
             # Broken .git symlink -> os.path.lexists is True -> must also fail closed
             sym_repo = Path(td) / "broken_symlink_wt"
@@ -499,7 +508,7 @@ class ReleaseTrainChecksAndReleasesTests(unittest.TestCase):
             sym_cfg.parent.mkdir(parents=True)
             sym_cfg.write_text(json.dumps({"inventories": [{"effective_until": None, "contexts": ["stale-local"]}]}), encoding="utf-8")
             (sym_repo / ".git").symlink_to("/nonexistent/symlink/gitdir")
-            with self.assertRaisesRegex(RuntimeError, "not a git repository"):
+            with self.assertRaisesRegex(RuntimeError, "Failed to verify origin/main"):
                 load_required_checks(sym_repo)
 
 
