@@ -47,8 +47,10 @@ class TestGovernanceAndPreflight(unittest.TestCase):
             self.config,
         )
         self.assertEqual(orphans, ["unmapped-dir/mystery.py"])
+        with self.assertRaisesRegex(ValueError, "unmapped-dir/mystery.py"):
+            roster.assert_no_orphan_paths(["unmapped-dir/mystery.py"], self.config)
         self.assertEqual(
-            roster.assert_no_orphan_paths(["unmapped-dir/mystery.py"], self.config),
+            roster.assert_no_orphan_paths(["unmapped-dir/mystery.py"], self.config, strict=False),
             ["unmapped-dir/mystery.py"],
         )
         impacted, chief = ra.resolve_impacted_owners(["unmapped-dir/mystery.txt"], self.config)
@@ -253,6 +255,54 @@ class TestGovernanceAndPreflight(unittest.TestCase):
         self.assertIn(hard_floor, compressed_prompt)
         self.assertIn("Separate Conditional Process Exemption (Stage 1):", compressed_prompt)
         self.assertLessEqual(len(compressed_prompt.encode("utf-8")), 28000)
+
+    def test_last_resort_budget_cap_preserves_fail_closed_hard_floor(self) -> None:
+        from scripts.ci.release_train_prompt_budget import enforce_owner_prompt_byte_budget
+
+        hard_floor_line = (
+            '- Fail-Closed Hard Floor: ANY security, contract, gate/CI, invariant, or P1 structural complexity '
+            'defect introduced or touched by this batch MUST still trigger a strict Fail-Closed `REJECT`.'
+        )
+        core_footer = (
+            "## Anti-Bias & Independent Verification\n"
+            + ("- verbose anti-bias detail line\n" * 60)
+            + "\n## Baseline Noise & Legacy Process Scope (Non-Blocking)\n"
+            + f"{hard_floor_line}\n"
+            + ("- non-blocking baseline noise detail line\n" * 40)
+            + "\n## Mandatory Output Contract\n"
+            "AIMBA_RELEASE_APPROVAL:\n"
+            "owner: A\n"
+            "release_sha: " + ("a" * 40) + "\n"
+            "session_id: NOT_AVAILABLE\n"
+            "verdict: APPROVE or REJECT\n"
+            "rejected_prs: none\n"
+            "summary: concise\n"
+        )
+        huge_header = (
+            "# CHIEF RELEASE OWNER GATE\n"
+            "- Role: Owner A\n"
+            f"- Candidate HEAD SHA (must match verbatim): `{'a' * 40}`\n"
+            + ("- extra header context line\n" * 80)
+        )
+        res = enforce_owner_prompt_byte_budget(
+            global_contract="global " * 200,
+            baseline_prompt="baseline " * 200,
+            header_block=huge_header,
+            roster_block="",
+            prior_block="",
+            files_header="## Changed Files\n",
+            files_body="- scripts/ci/a.py\n" * 100,
+            diff_header="## Diff Summary\n",
+            diff_body="diff " * 200,
+            core_footer_block=core_footer,
+            max_bytes=1600,
+        )
+        self.assertTrue(res.truncated)
+        self.assertIn("last_resort_context", res.truncated_sections)
+        self.assertLessEqual(len(res.prompt_text.encode("utf-8")), 1600)
+        self.assertIn("Fail-Closed Hard Floor", res.prompt_text)
+        self.assertIn(hard_floor_line, res.prompt_text)
+        self.assertIn("## Mandatory Output Contract", res.prompt_text)
 
 
 if __name__ == "__main__":

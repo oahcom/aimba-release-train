@@ -11,7 +11,7 @@ import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 try:
     from scripts.ci.release_approval_roster import (
@@ -23,176 +23,36 @@ except ImportError:
         map_changed_paths_to_owners,
         normalize_changed_path,
     )
+try:
+    from scripts.ci.release_train_owner_scope import (
+        _GIT_REMOTE_REPO_RE,
+        _HEX40_RE,
+        _RAW_DIFF_HEADER_RE,
+        _REPO_ID_RE,
+        _parse_git_raw_diff_z,
+        _resolve_repo_id_from_git_remote,
+        collect_git_raw_diff_entries,
+        compute_owner_domain_scope_fingerprint,
+        normalize_repo_id,
+    )
+except ImportError:
+    from release_train_owner_scope import (  # type: ignore[no-redef]
+        _GIT_REMOTE_REPO_RE,
+        _HEX40_RE,
+        _RAW_DIFF_HEADER_RE,
+        _REPO_ID_RE,
+        _parse_git_raw_diff_z,
+        _resolve_repo_id_from_git_remote,
+        collect_git_raw_diff_entries,
+        compute_owner_domain_scope_fingerprint,
+        normalize_repo_id,
+    )
 
 _DIFF_STAT_TOTAL_RE = re.compile(r"^\s*\d+\s+files?\s+changed\b")
 _BRACED_RENAME_RE = re.compile(r"^(?P<prefix>.*?)\{(?P<old>[^{}]*?)\s*=>\s*(?P<new>[^{}]*?)\}(?P<suffix>.*)$")
 _HOTPATCH_SUFFIXES = (".bak", ".orig", ".rej", ".hotfix", ".tmp")
 _TRUTHY_ENV = frozenset({"1", "true", "yes", "on"})
 _MANAGED_EXTENSIONS = frozenset({".py", ".sh", ".json", ".yaml", ".yml"})
-_HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
-_REPO_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*$")
-_GIT_REMOTE_REPO_RE = re.compile(
-    r"(?:^(?:https?|ssh)://[^/]+/|^[a-z0-9._-]+@[^:]+:)(?P<slug>[^/\s]+/[^/\s]+?)(?:\.git)?/?$",
-    re.IGNORECASE,
-)
-_RAW_DIFF_HEADER_RE = re.compile(
-    r"^:(?P<src_mode>[0-7]{6})\s+(?P<dst_mode>[0-7]{6})\s+"
-    r"(?P<src_blob>[0-9a-f]{40,64})\s+(?P<dst_blob>[0-9a-f]{40,64})\s+"
-    r"(?P<status>[A-Z][0-9]*)$"
-)
-
-
-def _parse_git_raw_diff_z(raw_output: str) -> Optional[Dict[str, Tuple[str, str, str, str, str]]]:
-    """Parse NUL-delimited `git diff --raw --no-renames --full-index -z` output (Fail-Closed)."""
-    if not raw_output:
-        return {}
-    tokens = raw_output.split("\x00")
-    if tokens and tokens[-1] == "":
-        tokens.pop()
-    if len(tokens) % 2 != 0:
-        return None
-    entries: Dict[str, Tuple[str, str, str, str, str]] = {}
-    for idx in range(0, len(tokens), 2):
-        match = _RAW_DIFF_HEADER_RE.match(tokens[idx])
-        raw_path = tokens[idx + 1]
-        if raw_path != raw_path.strip():
-            return None
-        norm_path = normalize_changed_path(raw_path)
-        if match is None or not norm_path or norm_path in entries:
-            return None
-        entries[norm_path] = (
-            match.group("src_mode"),
-            match.group("dst_mode"),
-            match.group("src_blob"),
-            match.group("dst_blob"),
-            match.group("status"),
-        )
-    return entries
-
-
-def normalize_repo_id(repo: Optional[str]) -> Optional[str]:
-    """Normalize and strictly validate a GitHub-style `owner/repo` identifier (Fail-Closed)."""
-    if repo is None or not isinstance(repo, str):
-        return None
-    raw = repo.strip()
-    if raw.lower().endswith(".git"):
-        raw = raw[:-4]
-    raw = raw.strip("/").lower()
-    if not raw or ".." in raw or not _REPO_ID_RE.fullmatch(raw):
-        return None
-    return raw
-
-
-def _resolve_repo_id_from_git_remote(repo_root: Path) -> Optional[str]:
-    """Best-effort resolution of normalized `owner/repo` from git remote `origin`."""
-    try:
-        proc = subprocess.run(
-            ["git", "config", "--get", "remote.origin.url"],
-            cwd=str(repo_root),
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
-        return None
-    if proc.returncode != 0:
-        return None
-    raw_url = (proc.stdout or "").strip()
-    match = _GIT_REMOTE_REPO_RE.match(raw_url)
-    if match is None:
-        return None
-    return normalize_repo_id(match.group("slug"))
-
-
-def compute_owner_domain_scope_fingerprint(
-    repo_root: Path,
-    owner_id: str,
-    config: Mapping[str, Any],
-    *,
-    base_sha: str,
-    release_sha: str,
-    changed_files: Optional[Sequence[str]] = None,
-    repo: Optional[str] = None,
-) -> Optional[str]:
-    """Compute exact git tree/blob fingerprint for a non-chief Stage 1 Owner's full domain scope.
-
-    Covers all paths matched by the owner's `path_prefixes`, `root_files`,
-    `bilateral_path_keywords`, and `cross_cutting` `trigger_extensions` in `base_sha..release_sha`.
-    Returns None for Chief Owner A or on any git/input anomaly (Fail-Closed).
-    """
-    oid = str(owner_id or "").strip().upper()
-    chief = str(config.get("chief_owner", "A")).strip().upper()
-    owners = config.get("owners")
-    if not isinstance(owners, Mapping) or oid not in owners or oid == chief:
-        return None
-    spec = owners[oid]
-    if not isinstance(spec, Mapping) or bool(spec.get("is_chief_owner")):
-        return None
-    b_sha = str(base_sha or "").strip().lower()
-    r_sha = str(release_sha or "").strip().lower()
-    if not (_HEX40_RE.fullmatch(b_sha) and _HEX40_RE.fullmatch(r_sha)) or b_sha == r_sha:
-        return None
-    if repo is not None:
-        norm_repo = normalize_repo_id(repo)
-        if norm_repo is None:
-            return None
-    else:
-        norm_repo = _resolve_repo_id_from_git_remote(repo_root) or ""
-    try:
-        proc = subprocess.run(
-            ["git", "-c", "core.quotePath=false", "diff", "--raw", "--no-abbrev", "--no-renames", "-z", b_sha, r_sha],
-            cwd=str(repo_root),
-            capture_output=True,
-            text=True,
-            timeout=60,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
-        return None
-    if proc.returncode != 0:
-        return None
-    entries_by_path = _parse_git_raw_diff_z(proc.stdout)
-    if entries_by_path is None:
-        return None
-    if changed_files is not None:
-        normalized_changed: set[str] = set()
-        for raw_changed in changed_files:
-            if raw_changed != raw_changed.strip():
-                return None
-            norm_changed = normalize_changed_path(raw_changed)
-            if not norm_changed or norm_changed in normalized_changed:
-                return None
-            normalized_changed.add(norm_changed)
-        if normalized_changed != set(entries_by_path):
-            return None
-    matched_by_owner, _ = map_changed_paths_to_owners(sorted(entries_by_path), config)
-    scoped_paths = sorted(matched_by_owner.get(oid, ()))
-    if not scoped_paths:
-        return None
-    scoped_records: List[List[str]] = []
-    for rel_path in scoped_paths:
-        entry = entries_by_path.get(rel_path)
-        if entry is None:
-            return None
-        scoped_records.append([rel_path, *entry])
-    try:
-        payload = json.dumps(
-            {
-                "v": 3,
-                "repo": norm_repo,
-                "owner": oid,
-                "owner_spec": dict(spec),
-                "base_sha": b_sha,
-                "files": scoped_records,
-            },
-            separators=(",", ":"),
-            sort_keys=True,
-            ensure_ascii=True,
-        )
-    except (TypeError, ValueError):
-        return None
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -258,8 +118,10 @@ def _matches_domain_stat_path(stat_path: str, domain_set: set[str], domain_files
             continue
         if norm in domain_set:
             return True
-        if norm.startswith(".../") and any(df.endswith(norm[3:]) for df in domain_files):
-            return True
+        if norm.startswith(".../"):
+            suffix = norm[3:]
+            if any(df.endswith(suffix) for df in domain_files):
+                return True
     return False
 
 
@@ -458,11 +320,7 @@ def _is_hotpatch_artifact(path: Path) -> bool:
     return any(sfx in name for sfx in _HOTPATCH_SUFFIXES)
 
 
-def _file_sha256(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
-
-
-def _find_symlink_component(path: Path, rel: str) -> Optional[DriftFinding]:
+def _symlink_finding(path: Path, rel: str) -> Optional[DriftFinding]:
     absolute = path.absolute()
     for component in reversed((absolute, *absolute.parents)):
         if component.is_symlink():
@@ -470,124 +328,100 @@ def _find_symlink_component(path: Path, rel: str) -> Optional[DriftFinding]:
     return None
 
 
-def _resolve_pinned_commit_sha(repo_root: Path, clean_ref: str) -> str:
-    # Pin mutable names (for example origin/main) once. Every subsequent Git
-    # read must address this immutable commit, never the original ref name.
+def _pin_trusted_commit(repo_root: Path, clean_ref: str) -> str:
+    """Pin a mutable Git ref once to an immutable 40-hex commit SHA (Fail-Closed)."""
     try:
         resolved = subprocess.run(
             ["git", "rev-parse", "--verify", f"{clean_ref}^{{commit}}"],
-            cwd=str(repo_root), capture_output=True, text=True, check=True,
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            check=True,
         )
     except (subprocess.CalledProcessError, OSError) as exc:
         raise HostDeploymentDriftError(
             f"Trusted ref {clean_ref!r} cannot be resolved in {repo_root} (Fail-Closed): {exc}"
         ) from exc
     pinned_sha = (resolved.stdout or "").strip().lower()
-    if not re.fullmatch(r"[0-9a-f]{40}", pinned_sha):
+    if not _HEX40_RE.fullmatch(pinned_sha):
         raise HostDeploymentDriftError(
             f"Trusted ref {clean_ref!r} did not resolve to a valid 40-character commit SHA (Fail-Closed)"
         )
     return pinned_sha
 
 
-def _bypass_or_raise_drift(
-    *,
-    allow_drift: bool,
-    warning_msg: str,
-    error_msg: str,
-    trusted_ref: str,
-    host_dir: str,
-    checked_count: int,
-    findings: Sequence[DriftFinding],
-) -> DriftCheckResult:
-    if allow_drift:
-        print(warning_msg, file=sys.stderr)
-        return DriftCheckResult(
-            ok=False, bypassed=True, trusted_ref=trusted_ref,
-            host_dir=host_dir, checked_count=checked_count, findings=tuple(findings),
-        )
-    raise HostDeploymentDriftError(error_msg)
-
-
-def _check_file_against_trusted_blob(
+def _check_single_file_drift(
     repo_root: Path,
     pinned_sha: str,
-    clean_rel: str,
+    rel: str,
     target: Path,
     *,
-    finding_label: Optional[str] = None,
+    finding_label: str,
 ) -> Optional[DriftFinding]:
-    label = clean_rel if finding_label is None else finding_label
-    link = _find_symlink_component(target, clean_rel)
+    link = _symlink_finding(target, rel)
     if link is not None:
         return link
     try:
-        expected_sha = _git_blob_sha256(repo_root, pinned_sha, clean_rel)
+        expected_sha = _git_blob_sha256(repo_root, pinned_sha, rel)
     except HostDeploymentDriftError:
-        actual_sha = _file_sha256(target) if target.is_file() else ""
-        return DriftFinding(label, "trusted_blob_missing", "", actual_sha)
+        actual_sha = hashlib.sha256(target.read_bytes()).hexdigest() if target.is_file() else ""
+        return DriftFinding(finding_label, "trusted_blob_missing", "", actual_sha)
     if not target.is_file():
-        return DriftFinding(label, "missing", expected_sha, "")
-    actual_sha = _file_sha256(target)
+        return DriftFinding(finding_label, "missing", expected_sha, "")
+    actual_sha = hashlib.sha256(target.read_bytes()).hexdigest()
     if actual_sha != expected_sha:
-        return DriftFinding(label, "modified", expected_sha, actual_sha)
+        return DriftFinding(finding_label, "modified", expected_sha, actual_sha)
     return None
 
 
-def _check_untracked_ci_item(item: Path, host_dir: Path, rel_set: set[str]) -> Optional[DriftFinding]:
-    if "__pycache__" in item.parts:
-        return None
-    rel_posix = item.relative_to(host_dir).as_posix()
-    item_link = _find_symlink_component(item, rel_posix)
-    if item_link is not None:
-        return item_link
-    if not item.is_file():
-        return None
-    rel = normalize_changed_path(rel_posix)
-    is_untracked_managed = (
-        item.suffix in _MANAGED_EXTENSIONS and not item.name.startswith("test_") and rel not in rel_set
-    )
-    if _is_hotpatch_artifact(item) or is_untracked_managed:
-        return DriftFinding(rel, "untracked_hotpatch", "", _file_sha256(item))
-    return None
-
-
-def _scan_ci_dir_drift(host_dir: Path, rel_set: set[str], *, scan_untracked: bool) -> List[DriftFinding]:
+def _scan_host_dir_untracked_hotpatches(host_dir: Path, rel_set: set[str]) -> List[DriftFinding]:
+    findings: List[DriftFinding] = []
     ci_dir = host_dir / "scripts" / "ci"
-    ci_link = _find_symlink_component(ci_dir, "scripts/ci")
+    ci_link = _symlink_finding(ci_dir, "scripts/ci")
     if ci_link is not None:
         return [ci_link]
-    if not (scan_untracked and ci_dir.is_dir()):
-        return []
-    findings: List[DriftFinding] = []
+    if not ci_dir.is_dir():
+        return findings
     for item in sorted(ci_dir.rglob("*")):
-        finding = _check_untracked_ci_item(item, host_dir, rel_set)
-        if finding is not None:
-            findings.append(finding)
+        if "__pycache__" in item.parts:
+            continue
+        rel_raw = item.relative_to(host_dir).as_posix()
+        item_link = _symlink_finding(item, rel_raw)
+        if item_link is not None:
+            findings.append(item_link)
+            continue
+        if not item.is_file():
+            continue
+        rel = normalize_changed_path(rel_raw)
+        if _is_hotpatch_artifact(item) or (
+            item.suffix in _MANAGED_EXTENSIONS and not item.name.startswith("test_") and rel not in rel_set
+        ):
+            actual_sha = hashlib.sha256(item.read_bytes()).hexdigest()
+            findings.append(DriftFinding(rel, "untracked_hotpatch", "", actual_sha))
     return findings
 
 
-def _verify_host_dir_drift(
-    repo_root: Path, pinned_sha: str, host_dir: Path, *,
-    clean_ref: str, tracked_rel_paths: Optional[Sequence[str]], allow_drift: bool,
-) -> tuple[Optional[DriftCheckResult], int, List[DriftFinding]]:
-    host_link = _find_symlink_component(host_dir, ".")
+def _check_host_dir_drift(
+    repo_root: Path,
+    host_dir: Path,
+    pinned_sha: str,
+    clean_ref: str,
+    tracked_rel_paths: Optional[Sequence[str]],
+    allow_drift: bool,
+) -> tuple[Optional[DriftCheckResult], List[DriftFinding], int]:
+    host_link = _symlink_finding(host_dir, ".")
     if host_link is not None:
         detail = f"{host_link.rel_path} [{host_link.status}]"
-        early = _bypass_or_raise_drift(
-            allow_drift=allow_drift, warning_msg=f"[release-train] WARNING: drift bypassed: {detail}",
-            error_msg=f"Host deployment drift detected against {clean_ref} (Fail-Closed): {detail}",
-            trusted_ref=clean_ref, host_dir=str(host_dir), checked_count=0, findings=(host_link,),
-        )
-        return early, 0, []
+        if allow_drift:
+            print(f"[release-train] WARNING: drift bypassed: {detail}", file=sys.stderr)
+            return DriftCheckResult(False, True, clean_ref, str(host_dir), 0, (host_link,)), [], 0
+        raise HostDeploymentDriftError(f"Host deployment drift detected against {clean_ref} (Fail-Closed): {detail}")
     if not host_dir.is_dir():
         msg = f"Host deployment directory missing: {host_dir} (Fail-Closed)"
-        early = _bypass_or_raise_drift(
-            allow_drift=allow_drift, warning_msg=f"[release-train] WARNING: drift bypassed: {msg}",
-            error_msg=msg, trusted_ref=clean_ref, host_dir=str(host_dir),
-            checked_count=0, findings=(DriftFinding(".", "missing", "", ""),),
-        )
-        return early, 0, []
+        if allow_drift:
+            print(f"[release-train] WARNING: drift bypassed: {msg}", file=sys.stderr)
+            return DriftCheckResult(False, True, clean_ref, str(host_dir), 0, (DriftFinding(".", "missing", "", ""),)), [], 0
+        raise HostDeploymentDriftError(msg)
     try:
         rel_paths = (
             [normalize_changed_path(p) for p in tracked_rel_paths]
@@ -595,26 +429,24 @@ def _verify_host_dir_drift(
             else _list_managed_rel_paths(repo_root, pinned_sha)
         )
     except HostDeploymentDriftError as exc:
-        if not allow_drift:
-            raise
-        print(f"[release-train] WARNING: drift bypassed: {exc}", file=sys.stderr)
-        early = DriftCheckResult(
-            ok=False, bypassed=True, trusted_ref=clean_ref, host_dir=str(host_dir),
-            checked_count=0, findings=(DriftFinding("scripts/ci", "trusted_ref_error", "", ""),),
-        )
-        return early, 0, []
-
+        if allow_drift:
+            print(f"[release-train] WARNING: drift bypassed: {exc}", file=sys.stderr)
+            return DriftCheckResult(False, True, clean_ref, str(host_dir), 0, (DriftFinding("scripts/ci", "trusted_ref_error", "", ""),)), [], 0
+        raise
     findings: List[DriftFinding] = []
     if not rel_paths:
         findings.append(DriftFinding("scripts/ci", "empty_managed_set", "", ""))
-    checked_count = 0
     for rel in rel_paths:
-        checked_count += 1
-        finding = _check_file_against_trusted_blob(repo_root, pinned_sha, rel, host_dir / rel)
+        finding = _check_single_file_drift(repo_root, pinned_sha, rel, host_dir / rel, finding_label=rel)
         if finding is not None:
             findings.append(finding)
-    findings.extend(_scan_ci_dir_drift(host_dir, set(rel_paths), scan_untracked=tracked_rel_paths is None))
-    return None, checked_count, findings
+    if tracked_rel_paths is None:
+        findings.extend(_scan_host_dir_untracked_hotpatches(host_dir, set(rel_paths)))
+    else:
+        ci_link = _symlink_finding(host_dir / "scripts" / "ci", "scripts/ci")
+        if ci_link is not None:
+            findings.append(ci_link)
+    return None, findings, len(rel_paths)
 
 
 def verify_host_deployment_drift(
@@ -628,24 +460,24 @@ def verify_host_deployment_drift(
 ) -> DriftCheckResult:
     """Verify host deployment scripts match `trusted_ref` SHA256 (Fail-Closed by default)."""
     clean_ref = _validate_git_ref(trusted_ref)
-    pinned_sha = _resolve_pinned_commit_sha(repo_root, clean_ref)
     findings: List[DriftFinding] = []
     checked_count = 0
+    pinned_sha = _pin_trusted_commit(repo_root, clean_ref)
 
     if host_dir is not None:
-        early, checked_count, host_findings = _verify_host_dir_drift(
-            repo_root, pinned_sha, host_dir,
-            clean_ref=clean_ref, tracked_rel_paths=tracked_rel_paths, allow_drift=allow_drift,
+        early_result, host_findings, host_checked = _check_host_dir_drift(
+            repo_root, host_dir, pinned_sha, clean_ref, tracked_rel_paths, allow_drift
         )
-        if early is not None:
-            return early
+        if early_result is not None:
+            return early_result
         findings.extend(host_findings)
+        checked_count += host_checked
 
     for rel_path, disk_path in sorted((extra_file_checks or {}).items()):
         clean_rel = normalize_changed_path(rel_path)
         checked_count += 1
-        finding = _check_file_against_trusted_blob(
-            repo_root, pinned_sha, clean_rel, disk_path, finding_label=f"{clean_rel} ({disk_path})",
+        finding = _check_single_file_drift(
+            repo_root, pinned_sha, clean_rel, disk_path, finding_label=f"{clean_rel} ({disk_path})"
         )
         if finding is not None:
             findings.append(finding)
@@ -656,13 +488,10 @@ def verify_host_deployment_drift(
             f"actual={f.actual_sha256[:12] or 'missing'}]"
             for f in findings
         )
-        return _bypass_or_raise_drift(
-            allow_drift=allow_drift,
-            warning_msg=f"[release-train] WARNING: host-vs-{clean_ref} deployment drift bypassed: {detail}",
-            error_msg=f"Host deployment drift detected against {clean_ref} (Fail-Closed): {detail}",
-            trusted_ref=clean_ref, host_dir=str(host_dir or ""),
-            checked_count=checked_count, findings=findings,
-        )
+        if allow_drift:
+            print(f"[release-train] WARNING: host-vs-{clean_ref} deployment drift bypassed: {detail}", file=sys.stderr)
+            return DriftCheckResult(False, True, clean_ref, str(host_dir or ""), checked_count, tuple(findings))
+        raise HostDeploymentDriftError(f"Host deployment drift detected against {clean_ref} (Fail-Closed): {detail}")
 
     return DriftCheckResult(True, False, clean_ref, str(host_dir or ""), checked_count, ())
 

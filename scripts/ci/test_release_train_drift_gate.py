@@ -676,7 +676,7 @@ class TestHostDeploymentDriftGate(unittest.TestCase):
             fake_proc = subprocess.CompletedProcess(["git"], 0, stdout="not-a-sha\n", stderr="")
             with mock.patch.object(dg.subprocess, "run", return_value=fake_proc):
                 with self.assertRaisesRegex(dg.HostDeploymentDriftError, "40-character commit SHA"):
-                    dg._resolve_pinned_commit_sha(repo, "origin/main")
+                    dg._pin_trusted_commit(repo, "origin/main")
 
 
 if __name__ == "__main__":
