@@ -47,6 +47,7 @@ from scripts.ci._release_train_owner_gate_state import (
     MAX_ALLOWED_TIME_BUDGET_SECONDS,
     MAX_OWNER_GATE_DISPATCH_TIMEOUT_SECONDS,
     MAX_PRS_PER_CYCLE_ENV,
+    MAX_TRANSIENT_RETRIES,
     MAX_TRANSIENT_ROLLBACKS_PER_ATTEMPT,
     TIME_BUDGET_SECONDS_ENV,
     _entry_run_int,
@@ -150,6 +151,19 @@ class PRGateAction:
     bug_diagnostics: tuple[dict[str, Any], ...] = ()
 
 
+class TransientOwnerReviewError(RuntimeError):
+    """Explicitly transient owner-review failure eligible for bounded attempt rollback."""
+    transient = True
+
+
+_TRANSIENT_DISPATCH_ERROR_RE = re.compile(
+    r"(?:timeout|timed\s+out|outcome_unknown|rate[_ -]?limit|cooldown|connection|"
+    r"econnreset|econnrefused|socket\s+hang\s+up|could\s+not\s+resolve\s+host|"
+    r"\b(?:408|429|502|503|504)\b)",
+    re.IGNORECASE,
+)
+
+
 def resolve_trusted_logins(trusted_logins: Sequence[str] | None = None) -> frozenset[str]:
     if trusted_logins is not None:
         return frozenset(x.strip().lower() for x in trusted_logins if x and x.strip())
@@ -170,9 +184,23 @@ def _pr_has_conflict(pr: Mapping[str, Any]) -> bool:
 
 def _is_transient_owner_review_error(exc: BaseException) -> bool:
     return (
-        isinstance(exc, (TimeoutError, subprocess.TimeoutExpired, ConnectionError))
+        isinstance(exc, (TimeoutError, subprocess.TimeoutExpired, ConnectionError, TransientOwnerReviewError))
         or getattr(exc, "transient", False) is True
     )
+
+
+def _is_transient_dispatch_failure(res: Mapping[str, Any]) -> bool:
+    reason = str(res.get("validation_reason") or "")
+    if _TRANSIENT_DISPATCH_ERROR_RE.search(reason):
+        return True
+    rc = res.get("returncode")
+    if rc is not None and rc != 0:
+        if rc == 124:
+            return True
+        stderr = str(res.get("stderr") or "")
+        if _TRANSIENT_DISPATCH_ERROR_RE.search(stderr):
+            return True
+    return False
 
 
 def _pr_scan_priority(pr: Mapping[str, Any]) -> int:
@@ -187,57 +215,7 @@ def _pr_scan_priority(pr: Mapping[str, Any]) -> int:
     return 1
 
 
-def strip_markdown_non_prose(text: str) -> str:
-    """Strip fenced/indented code blocks and blockquotes (aligned 1:1 with AIMBA markdown_strip.py)."""
-    kept: list[str] = []
-    fence: tuple[str, int] | None = None
-    bq_fence: tuple[str, int] | None = None
-    para = indented = in_blockquote = False
-    for line in (text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n"):
-        if fence is not None:
-            m = _FENCE_CLOSE_RE.fullmatch(line)
-            if m and m.group(1)[0] == fence[0] and len(m.group(1)) >= fence[1]:
-                para, fence = False, None
-            continue
-        if _BQ_LINE_RE.match(line):
-            rem = _BQ_PREFIX_RE.sub("", line)
-            if bq_fence is not None:
-                m = _FENCE_CLOSE_RE.fullmatch(rem)
-                if m and m.group(1)[0] == bq_fence[0] and len(m.group(1)) >= bq_fence[1]:
-                    bq_fence = None
-                in_blockquote = False
-            else:
-                op = _FENCE_OPEN_RE.match(rem)
-                if op and (op.group(1)[0] == "~" or "`" not in op.group(2)):
-                    bq_fence, in_blockquote = (op.group(1)[0], len(op.group(1))), False
-                else:
-                    in_blockquote = bool(rem.strip(" \t"))
-            para, indented = False, False
-            continue
-        bq_fence = None
-        if in_blockquote:
-            if not line.strip(" \t") or _BQ_BREAK_RE.match(line):
-                in_blockquote = False
-            else:
-                continue
-        opened = _FENCE_OPEN_RE.match(line)
-        if opened and (opened.group(1)[0] == "~" or "`" not in opened.group(2)):
-            fence = (opened.group(1)[0], len(opened.group(1)))
-            continue
-        is_blank = not line.strip(" \t")
-        exp = line.expandtabs(4)
-        cols = len(exp) - len(exp.lstrip(" "))
-        if indented and (is_blank or cols >= 4):
-            if is_blank:
-                kept.append("")
-            continue
-        indented = False
-        if cols >= 4 and not para:
-            indented = True
-            continue
-        para = not (is_blank or bool(_NONPARA_RE.match(line)))
-        kept.append(line)
-    return "\n".join(kept)
+from scripts.ci._release_train_pr_owner_gate_gh import strip_markdown_non_prose
 
 
 def _parse_iso_utc(ts: str) -> dt.datetime | None:
@@ -334,11 +312,24 @@ def has_explicit_retry_trigger(
     return False
 
 
+from scripts.ci._release_train_pr_owner_gate_gh import (
+    _OPEN_PRS_GRAPHQL_QUERY,
+    _normalize_graphql_pr,
+    _normalize_rest_pr,
+)
+
 def _gh_json(args: Sequence[str], *, timeout: int = 30) -> Any:
     proc = subprocess.run(["gh", *args], capture_output=True, text=True, timeout=timeout, check=False)
     if proc.returncode != 0:
-        raise RuntimeError(f"gh {' '.join(args[:4])} failed (rc={proc.returncode}): {proc.stderr.strip()[:300]}")
-    return json.loads(proc.stdout or "[]")
+        stderr = proc.stderr.strip()[:300]
+        msg = f"gh {' '.join(args[:4])} failed (rc={proc.returncode}): {stderr}"
+        if _TRANSIENT_DISPATCH_ERROR_RE.search(stderr):
+            raise TransientOwnerReviewError(msg)
+        raise RuntimeError(msg)
+    try:
+        return json.loads(proc.stdout or "[]")
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"gh {' '.join(args[:4])} returned invalid JSON: {exc}") from exc
 
 
 def _gh_api_paginate_list(endpoint: str, *, timeout: int = 45) -> list[dict[str, Any]]:
@@ -350,83 +341,6 @@ def _gh_api_paginate_list(endpoint: str, *, timeout: int = 45) -> list[dict[str,
         elif isinstance(page, dict):
             out.append(page)
     return out
-
-
-def _normalize_rest_pr(raw: Mapping[str, Any]) -> dict[str, Any]:
-    base = raw.get("base") if isinstance(raw.get("base"), Mapping) else {}
-    head = raw.get("head") if isinstance(raw.get("head"), Mapping) else {}
-    base_repo = (base.get("repo") or {}).get("full_name") if isinstance(base.get("repo"), Mapping) else ""
-    head_repo = (head.get("repo") or {}).get("full_name") if isinstance(head.get("repo"), Mapping) else ""
-    return {
-        "number": raw.get("number"), "title": raw.get("title") or "",
-        "baseRefName": base.get("ref") or raw.get("baseRefName") or "",
-        "baseRefOid": base.get("sha") or raw.get("baseRefOid") or "",
-        "headRefName": head.get("ref") or raw.get("headRefName") or "",
-        "headRefOid": head.get("sha") or raw.get("headRefOid") or "",
-        "isDraft": bool(raw.get("draft") or raw.get("isDraft")),
-        "isCrossRepository": bool(base_repo and head_repo and str(base_repo).lower() != str(head_repo).lower()),
-        "author": raw.get("user") or raw.get("author") or {},
-        "labels": raw.get("labels") or [],
-        "mergeable": raw.get("mergeable"),
-        "mergeable_state": raw.get("mergeable_state") or raw.get("mergeStateStatus") or "",
-    }
-
-
-_OPEN_PRS_GRAPHQL_QUERY = """
-query($owner: String!, $name: String!, $baseRefName: String, $endCursor: String) {
-  repository(owner: $owner, name: $name) {
-    pullRequests(
-      states: OPEN
-      baseRefName: $baseRefName
-      orderBy: {field: CREATED_AT, direction: DESC}
-      first: 100
-      after: $endCursor
-    ) {
-      pageInfo { hasNextPage endCursor }
-      nodes {
-        number
-        title
-        baseRefName
-        baseRefOid
-        headRefName
-        headRefOid
-        isDraft
-        isCrossRepository
-        mergeable
-        mergeStateStatus
-        author { login }
-        labels(first: 50) { nodes { name } }
-      }
-    }
-  }
-}
-""".strip()
-
-
-def _normalize_graphql_pr(raw: Mapping[str, Any]) -> dict[str, Any]:
-    raw_labels = raw.get("labels")
-    if isinstance(raw_labels, Mapping) and isinstance(raw_labels.get("nodes"), list):
-        labels = [n for n in raw_labels["nodes"] if isinstance(n, Mapping)]
-    elif isinstance(raw_labels, list):
-        labels = raw_labels
-    else:
-        labels = []
-    merge_state = str(raw.get("mergeStateStatus") or raw.get("mergeable_state") or "")
-    return {
-        "number": raw.get("number"),
-        "title": raw.get("title") or "",
-        "baseRefName": raw.get("baseRefName") or "",
-        "baseRefOid": raw.get("baseRefOid") or "",
-        "headRefName": raw.get("headRefName") or "",
-        "headRefOid": raw.get("headRefOid") or "",
-        "isDraft": bool(raw.get("isDraft")),
-        "isCrossRepository": bool(raw.get("isCrossRepository")),
-        "author": raw.get("author") if isinstance(raw.get("author"), Mapping) else {},
-        "labels": labels,
-        "mergeable": raw.get("mergeable"),
-        "mergeable_state": merge_state,
-        "mergeStateStatus": merge_state,
-    }
 
 
 def _default_list_open_prs(repo: str, active_release_branch: str | None) -> list[dict[str, Any]]:
@@ -531,7 +445,11 @@ def _default_run_owner_review(
         if fetch.returncode != 0:
             fetch = subprocess.run(["git", "fetch", "origin", "main", base_sha, head_sha], cwd=str(repo_root), capture_output=True, text=True, timeout=60, check=False, env=git_env)
         if fetch.returncode != 0:
-            raise RuntimeError(f"PR #{pr_number} git fetch failed: {fetch.stderr.strip()[:250]}")
+            fetch_err = fetch.stderr.strip()[:250]
+            msg = f"PR #{pr_number} git fetch failed: {fetch_err}"
+            if _TRANSIENT_DISPATCH_ERROR_RE.search(fetch_err):
+                raise TransientOwnerReviewError(msg)
+            raise RuntimeError(msg)
         main_res = subprocess.run(["git", "rev-parse", "--verify", "origin/main^{commit}"], cwd=str(repo_root), capture_output=True, text=True, timeout=15, check=False, env=git_env)
         main_sha = (main_res.stdout or "").strip().lower()
         if main_res.returncode != 0 or not _HEX40_RE.fullmatch(main_sha):
@@ -561,8 +479,14 @@ def _default_run_owner_review(
         )
         raise OwnerReviewProtocolBugError(msg, pr_number=pr_number, bug_diagnostics=(diag,), bug_code="dispatch_protocol_error")
     bug_diagnostics: list[dict[str, Any]] = []
+    transient_errors: list[str] = []
     reject_summaries: list[str] = []
     for key, res in results.items():
+        if (res.get("returncode") != 0 or not res.get("validation_ok")) and _is_transient_dispatch_failure(res):
+            transient_errors.append(
+                f"PR #{pr_number} {key} dispatch failed: {res.get('validation_reason') or res.get('returncode')}"
+            )
+            continue
         owner_label = str(res.get("owner") or (key[6:] if key.startswith("owner_") else key)).strip().upper()
         session_id = res.get("verified_conversation_id")
         raw_verdict = res.get("verdict")
@@ -594,6 +518,8 @@ def _default_run_owner_review(
             bug_diagnostics=bug_diagnostics,
             bug_code=bug_diagnostics[0]["bug_code"],
         )
+    if transient_errors:
+        raise TransientOwnerReviewError("; ".join(transient_errors))
     if pr_preflight_cli._dispatch_succeeded(results):
         return OwnerReviewOutcome(
             status="passed",
@@ -640,8 +566,8 @@ def _try_reserve_attempt(path: Path | None, repo: str, pr_number: int, run_numbe
     return try_reserve_attempt_with_lock(path, repo, pr_number, run_number, head_sha, lock_fn=managed_repo_lock, max_runs=MAX_OWNER_GATE_RUNS)
 
 
-def _release_reserved_attempt(path: Path | None, repo: str, pr_number: int, run_number: int, head_sha: str) -> None:
-    release_reserved_attempt_with_lock(path, repo, pr_number, run_number, head_sha, lock_fn=managed_repo_lock)
+def _release_reserved_attempt(path: Path | None, repo: str, pr_number: int, run_number: int, head_sha: str) -> bool:
+    return release_reserved_attempt_with_lock(path, repo, pr_number, run_number, head_sha, lock_fn=managed_repo_lock)
 
 
 def _release_reserved_attempt_on_transient_error(
@@ -715,7 +641,8 @@ def evaluate_pr_owner_gate(
                 raise ValueError(f"Invalid owner review outcome status: {outcome.status!r}")
             comment_body = _build_receipt_comment(1, head_sha, outcome.status, outcome.summary)
         except InterruptedError:
-            _release_reserved_attempt(attempt_state_path, repo, pr_number, 1, head_sha)
+            if not _release_reserved_attempt(attempt_state_path, repo, pr_number, 1, head_sha):
+                print(f"[owner-gate] WARNING: PR #{pr_number} run 1 interrupt rollback failed; attempt kept fail-closed", file=sys.stderr)
             return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="stopped")
         except OwnerReviewProtocolBugError as exc:
             print(
@@ -739,7 +666,7 @@ def evaluate_pr_owner_gate(
         except Exception as exc:
             if _is_transient_owner_review_error(exc):
                 rolled_back = _release_reserved_attempt_on_transient_error(attempt_state_path, repo, pr_number, 1, head_sha)
-                suffix = "transient attempt rolled back" if rolled_back else "transient rollback cap reached; attempt kept fail-closed"
+                suffix = "transient attempt rolled back" if rolled_back else "transient rollback cap reached or release failed; attempt kept fail-closed"
             else:
                 suffix = "non-transient error; attempt kept fail-closed"
             print(f"[owner-gate] WARNING: PR #{pr_number} run 1 failed safely ({suffix}): {exc}", file=sys.stderr)
@@ -816,8 +743,9 @@ def evaluate_pr_owner_gate(
                     raise ValueError(f"Invalid owner review outcome status: {outcome.status!r}")
                 comment_body = _build_receipt_comment(2, head_sha, outcome.status, outcome.summary)
             except InterruptedError:
-                preserve_retry_label = True
-                _release_reserved_attempt(attempt_state_path, repo, pr_number, 2, head_sha)
+                preserve_retry_label = _release_reserved_attempt(attempt_state_path, repo, pr_number, 2, head_sha)
+                if not preserve_retry_label:
+                    print(f"[owner-gate] WARNING: PR #{pr_number} run 2 interrupt rollback failed; attempt kept fail-closed", file=sys.stderr)
                 return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="stopped", run_number=1)
             except OwnerReviewProtocolBugError as exc:
                 print(
@@ -843,7 +771,7 @@ def evaluate_pr_owner_gate(
                 if _is_transient_owner_review_error(exc):
                     rolled_back = _release_reserved_attempt_on_transient_error(attempt_state_path, repo, pr_number, 2, head_sha)
                     preserve_retry_label = rolled_back
-                    suffix = "transient attempt rolled back" if rolled_back else "transient rollback cap reached; attempt kept fail-closed"
+                    suffix = "transient attempt rolled back" if rolled_back else "transient rollback cap reached or release failed; attempt kept fail-closed"
                 else:
                     suffix = "non-transient error; attempt kept fail-closed"
                 print(f"[owner-gate] WARNING: PR #{pr_number} run 2 failed safely ({suffix}): {exc}", file=sys.stderr)
@@ -911,6 +839,9 @@ def scan_release_prs_for_owner_gate(
     stop_requested_fn: Callable[[], bool] | None = None,
 ) -> list[PRGateAction]:
     trusted, cap, actions, dispatched = resolve_trusted_logins(trusted_logins), resolve_max_prs_per_cycle(max_prs_per_cycle), [], 0
+    # `time_budget_seconds` is a per-cycle admission time budget for starting new reviews
+    # (checked before fetching comments and re-checked before dispatching `evaluate_pr_owner_gate`);
+    # it does not hard-kill an in-flight review.
     budget, started = resolve_time_budget_seconds(time_budget_seconds), clock_fn()
     if stop_requested_fn is not None and stop_requested_fn(): return actions
     eligible_prs = [
@@ -932,7 +863,7 @@ def scan_release_prs_for_owner_gate(
         if elapsed >= budget:
             remaining_unchecked = len(eligible_prs) - idx
             print(
-                f"[owner-gate] INFO: per-cycle time budget reached "
+                f"[owner-gate] INFO: per-cycle admission time budget reached "
                 f"time_budget_reached=True elapsed_seconds={elapsed:.1f} budget_seconds={budget:.1f} "
                 f"dispatched={dispatched} remaining_unchecked={remaining_unchecked}",
                 file=sys.stderr,
@@ -947,8 +878,47 @@ def scan_release_prs_for_owner_gate(
             return run_owner_review_fn(*args, **kwargs)
 
         try:
+            comments = get_comments_fn(repo, pr_number)
+        except Exception as exc:
+            print(f"[owner-gate] WARNING: PR #{pr_number} unexpected error: {exc}", file=sys.stderr)
+            head_sha = str(pr.get("headRefOid") or "").lower()
+            bug_code = classify_unknown_bug_code(str(exc))
+            diag = build_unknown_bug_diagnostic(
+                owner="",
+                pr_number=pr_number,
+                release_sha=head_sha,
+                phase="pr_owner_gate",
+                reason=str(exc),
+                bug_code=bug_code,
+            )
+            act = PRGateAction(
+                pr_number=pr_number,
+                head_sha=head_sha,
+                action="error",
+                detail=str(exc),
+                verdict=VERDICT_UNKNOWN,
+                verdict_classification=VERDICT_CLASSIFICATION_BUG,
+                is_bug=True,
+                bug_code=bug_code,
+                bug_diagnostics=(diag,),
+            )
+            actions.append(act)
+            if stop_requested_fn is not None and stop_requested_fn(): break
+            continue
+        if stop_requested_fn is not None and stop_requested_fn(): break
+        elapsed = max(0.0, clock_fn() - started)
+        if elapsed >= budget:
+            remaining_unchecked = len(eligible_prs) - idx
+            print(
+                f"[owner-gate] INFO: per-cycle admission time budget reached after comment fetch "
+                f"time_budget_reached=True elapsed_seconds={elapsed:.1f} budget_seconds={budget:.1f} "
+                f"dispatched={dispatched} remaining_unchecked={remaining_unchecked}",
+                file=sys.stderr,
+            )
+            break
+        try:
             act = evaluate_pr_owner_gate(
-                repo, pr, comments=get_comments_fn(repo, pr_number), trusted_logins=trusted,
+                repo, pr, comments=comments, trusted_logins=trusted,
                 eval_cmd=eval_cmd, repo_root=repo_root, attempt_state_path=attempt_state_path, run_owner_review_fn=_counted_run_owner_review,
                 post_comment_fn=post_comment_fn, rerun_pr_gate_fn=rerun_pr_gate_fn,
                 remove_retry_label_fn=remove_retry_label_fn, stop_requested_fn=stop_requested_fn,

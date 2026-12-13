@@ -1,0 +1,145 @@
+"""GitHub normalization and markdown helpers for release_train_pr_owner_gate."""
+from __future__ import annotations
+
+import re
+from typing import Any, Mapping
+
+_FENCE_OPEN_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
+_FENCE_CLOSE_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})[ \t]*$")
+_BQ_LINE_RE = re.compile(r"^[ ]{0,3}>")
+_BQ_PREFIX_RE = re.compile(r"^(?:[ ]{0,3}>[ \t]?)+")
+_BQ_BREAK_RE = re.compile(r"^[ ]{0,3}(?:#{1,6}(?:[ \t]|$)|(?:`{3,}|~{3,})|(?:[*][ \t]*){3,}$|(?:-[ \t]*){3,}$|(?:_[ \t]*){3,}$|(?:[-*+]|1[.)])[ \t]+)")
+_NONPARA_RE = re.compile(r"^[ ]{0,3}(?:#{1,6}(?:[ \t]+|$)|(?:[*][ \t]*){3,}$|(?:-[ \t]*){3,}$|(?:_[ \t]*){3,}$)")
+RETRY_LABEL = "owner-review-retry"
+
+
+def strip_markdown_non_prose(text: str) -> str:
+    """Strip fenced/indented code blocks and blockquotes (aligned 1:1 with AIMBA markdown_strip.py)."""
+    kept: list[str] = []
+    fence: tuple[str, int] | None = None
+    bq_fence: tuple[str, int] | None = None
+    para = indented = in_blockquote = False
+    for line in (text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        if fence is not None:
+            m = _FENCE_CLOSE_RE.fullmatch(line)
+            if m and m.group(1)[0] == fence[0] and len(m.group(1)) >= fence[1]:
+                para, fence = False, None
+            continue
+        if _BQ_LINE_RE.match(line):
+            rem = _BQ_PREFIX_RE.sub("", line)
+            if bq_fence is not None:
+                m = _FENCE_CLOSE_RE.fullmatch(rem)
+                if m and m.group(1)[0] == bq_fence[0] and len(m.group(1)) >= bq_fence[1]:
+                    bq_fence = None
+                in_blockquote = False
+            else:
+                op = _FENCE_OPEN_RE.match(rem)
+                if op and (op.group(1)[0] == "~" or "`" not in op.group(2)):
+                    bq_fence, in_blockquote = (op.group(1)[0], len(op.group(1))), False
+                else:
+                    in_blockquote = bool(rem.strip(" \t"))
+            para, indented = False, False
+            continue
+        bq_fence = None
+        if in_blockquote:
+            if not line.strip(" \t") or _BQ_BREAK_RE.match(line):
+                in_blockquote = False
+            else:
+                continue
+        opened = _FENCE_OPEN_RE.match(line)
+        if opened and (opened.group(1)[0] == "~" or "`" not in opened.group(2)):
+            fence = (opened.group(1)[0], len(opened.group(1)))
+            continue
+        is_blank = not line.strip(" \t")
+        exp = line.expandtabs(4)
+        cols = len(exp) - len(exp.lstrip(" "))
+        if indented and (is_blank or cols >= 4):
+            if is_blank:
+                kept.append("")
+            continue
+        indented = False
+        if cols >= 4 and not para:
+            indented = True
+            continue
+        para = not (is_blank or bool(_NONPARA_RE.match(line)))
+        kept.append(line)
+    return "\n".join(kept)
+
+
+def _normalize_rest_pr(raw: Mapping[str, Any]) -> dict[str, Any]:
+    base = raw.get("base") if isinstance(raw.get("base"), Mapping) else {}
+    head = raw.get("head") if isinstance(raw.get("head"), Mapping) else {}
+    base_repo = (base.get("repo") or {}).get("full_name") if isinstance(base.get("repo"), Mapping) else ""
+    head_repo = (head.get("repo") or {}).get("full_name") if isinstance(head.get("repo"), Mapping) else ""
+    return {
+        "number": raw.get("number"), "title": raw.get("title") or "",
+        "baseRefName": base.get("ref") or raw.get("baseRefName") or "",
+        "baseRefOid": base.get("sha") or raw.get("baseRefOid") or "",
+        "headRefName": head.get("ref") or raw.get("headRefName") or "",
+        "headRefOid": head.get("sha") or raw.get("headRefOid") or "",
+        "isDraft": bool(raw.get("draft") or raw.get("isDraft")),
+        "isCrossRepository": bool(base_repo and head_repo and str(base_repo).lower() != str(head_repo).lower()),
+        "author": raw.get("user") or raw.get("author") or {},
+        "labels": raw.get("labels") or [],
+        "mergeable": raw.get("mergeable"),
+        "mergeable_state": raw.get("mergeable_state") or raw.get("mergeStateStatus") or "",
+    }
+
+
+_OPEN_PRS_GRAPHQL_QUERY = """
+query($owner: String!, $name: String!, $baseRefName: String, $endCursor: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequests(
+      states: OPEN
+      baseRefName: $baseRefName
+      orderBy: {field: CREATED_AT, direction: DESC}
+      first: 100
+      after: $endCursor
+    ) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        number
+        title
+        baseRefName
+        baseRefOid
+        headRefName
+        headRefOid
+        isDraft
+        isCrossRepository
+        mergeable
+        mergeStateStatus
+        author { login }
+        labels(first: 50) { nodes { name } }
+      }
+    }
+  }
+}
+""".strip()
+
+
+def _normalize_graphql_pr(raw: Mapping[str, Any]) -> dict[str, Any]:
+    raw_labels = raw.get("labels")
+    if isinstance(raw_labels, Mapping) and isinstance(raw_labels.get("nodes"), list):
+        labels = [n for n in raw_labels["nodes"] if isinstance(n, Mapping)]
+    elif isinstance(raw_labels, list):
+        labels = raw_labels
+    else:
+        labels = []
+    merge_state = str(raw.get("mergeStateStatus") or raw.get("mergeable_state") or "")
+    return {
+        "number": raw.get("number"),
+        "title": raw.get("title") or "",
+        "baseRefName": raw.get("baseRefName") or "",
+        "baseRefOid": raw.get("baseRefOid") or "",
+        "headRefName": raw.get("headRefName") or "",
+        "headRefOid": raw.get("headRefOid") or "",
+        "isDraft": bool(raw.get("isDraft")),
+        "isCrossRepository": bool(raw.get("isCrossRepository")),
+        "author": raw.get("author") if isinstance(raw.get("author"), Mapping) else {},
+        "labels": labels,
+        "mergeable": raw.get("mergeable"),
+        "mergeable_state": merge_state,
+        "mergeStateStatus": merge_state,
+    }
+
+
