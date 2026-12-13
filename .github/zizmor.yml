@@ -1,0 +1,3 @@
+# Baseline zizmor configuration (Refs oahcom/AiMemoryBrainArchitecture#4159).
+# All default security audits remain enabled; repo-specific suppressions go here only with rationale.
+rules: {}

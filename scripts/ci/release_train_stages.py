@@ -43,14 +43,14 @@ class ApprovalStageResult:
     last_good_sha: str; accepted: Tuple[int, ...]; approval_decision: Any
     approval_diagnostics: Tuple[Dict[str, Any], ...]; impacted_module_owners: Tuple[str, ...]
     chief_owner: str; already_promoted: bool; release_tag: Optional[str]
-    today_branch_converged: bool = True
+    today_branch_converged: bool = False
     issue_close_summary: Dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
 class PromotionStageResult:
     promoted: bool; release_tag: Optional[str]
-    today_branch_converged: bool = True
+    today_branch_converged: bool = False
     issue_close_summary: Dict[str, Any] = field(default_factory=dict)
 
 
@@ -200,7 +200,11 @@ def stage_promotion_and_rotation(
         return PromotionStageResult(
             True,
             ap.release_tag,
-            today_branch_converged=bool(ap.today_branch_converged),
+            today_branch_converged=(
+                False
+                if pf.branch_sel.selection_status == "branch_missing"
+                else bool(ap.today_branch_converged)
+            ),
             issue_close_summary=dict(ap.issue_close_summary or {}),
         )
     dec = ap.approval_decision
@@ -221,6 +225,10 @@ def stage_promotion_and_rotation(
     return PromotionStageResult(
         True,
         tag,
-        today_branch_converged=bool(phase2_meta.get("today_branch_converged", True)),
+        today_branch_converged=(
+            False
+            if pf.branch_sel.selection_status == "branch_missing"
+            else bool(phase2_meta.get("today_branch_converged", False))
+        ),
         issue_close_summary=dict(phase2_meta.get("issue_close_summary") or {}),
     )
