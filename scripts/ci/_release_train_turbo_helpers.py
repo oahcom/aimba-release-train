@@ -1,12 +1,13 @@
 """Private stdlib-only helpers for release_train_turbo retry classification and cycle parsing."""
 from __future__ import annotations
 
-import codecs, inspect, json, os, re, selectors, shutil, signal, subprocess, sys, time
+import codecs, datetime as dt, inspect, json, math, os, re, selectors, shutil, signal, subprocess, sys, time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Sequence
+from zoneinfo import ZoneInfo
 
 _REPO_ROOT = str(Path(__file__).resolve().parents[2])
 if _REPO_ROOT not in sys.path:
@@ -241,7 +242,91 @@ def resolve_parsed_retry_fields(
 
 
 def compute_transient_backoff(streak: int, base_seconds: float, max_seconds: float) -> float:
-    return min(base_seconds * (2 ** (streak - 1)), max_seconds)
+    base = float(base_seconds)
+    cap = float(max_seconds)
+    if not (math.isfinite(base) and math.isfinite(cap)) or base <= 0 or cap <= 0 or base > cap:
+        raise ValueError(
+            f"invalid backoff bounds: base_seconds={base_seconds!r}, max_seconds={max_seconds!r}"
+        )
+    if streak <= 1:
+        return min(base, cap)
+    if base >= cap:
+        return cap
+    max_exp = math.ceil(math.log2(cap) - math.log2(base))
+    exp = int(streak) - 1
+    if exp >= max_exp:
+        return cap
+    try:
+        return min(math.ldexp(base, exp), cap)
+    except OverflowError:
+        return cap
+
+
+def parse_bounded_float_env(
+    env_name: str,
+    default: float,
+    *,
+    min_value: float = 0.0,
+    max_value: float,
+    strict_min: bool = True,
+    explicit: Optional[float] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> float:
+    """Resolve a finite bounded float from explicit value or env (fail-closed)."""
+    if explicit is not None:
+        if isinstance(explicit, bool):
+            raise ValueError(f"invalid {env_name}={explicit!r}: must be a finite number")
+        try:
+            val = float(explicit)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"invalid {env_name}={explicit!r}: must be a finite number") from exc
+    else:
+        em = os.environ if env is None else env
+        raw = (em.get(env_name) or "").strip()
+        if not raw:
+            val = float(default)
+        else:
+            try:
+                val = float(raw)
+            except ValueError as exc:
+                raise ValueError(f"invalid {env_name}={raw!r}: must be a finite number") from exc
+    if not math.isfinite(val):
+        raise ValueError(f"invalid {env_name}={val!r}: must be finite")
+    if (val <= min_value) if strict_min else (val < min_value):
+        op = ">" if strict_min else ">="
+        raise ValueError(f"invalid {env_name}={val!r}: must be {op} {min_value}")
+    if val > max_value:
+        raise ValueError(f"invalid {env_name}={val!r}: must be <= {max_value}")
+    return val
+
+
+def parse_bounded_int_env(
+    env_name: str,
+    default: int,
+    *,
+    min_value: int = 1,
+    max_value: int,
+    explicit: Optional[int] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> int:
+    """Resolve a bounded integer from explicit value or env (fail-closed)."""
+    if explicit is not None:
+        if isinstance(explicit, bool) or not isinstance(explicit, int):
+            raise ValueError(f"invalid {env_name}={explicit!r}: must be an integer")
+        val = explicit
+    else:
+        em = os.environ if env is None else env
+        raw = (em.get(env_name) or "").strip()
+        if not raw:
+            val = int(default)
+        else:
+            try:
+                val = int(raw, 10)
+            except ValueError as exc:
+                raise ValueError(f"invalid {env_name}={raw!r}: must be an integer") from exc
+    if val < min_value or val > max_value:
+        raise ValueError(f"invalid {env_name}={val!r}: must be in [{min_value}, {max_value}]")
+    return val
 
 
 def signal_process_group(proc: Optional[subprocess.Popen[Any]], signum: int) -> None:
@@ -494,15 +579,68 @@ MAIN_SYNC_PASS_ACTIONS = frozenset({"in_sync", "already_synced", "merged", "bran
 MAIN_SYNC_WAIT_ACTIONS = frozenset({"pr_created", "pr_pending", "pr_updated", "lock_timeout", "snapshot_drifted"})
 
 
+def _sanitize_error(exc: BaseException) -> str:
+    from scripts.ci.release_train_status import _safe_error
+
+    return _safe_error(str(exc))
+
+
+def resolve_active_release_branch_for_cst_date(repo: str, cst_date: str) -> str:
+    """Resolve active release branch for cst_date using carryover selection."""
+    from scripts.ci.release_train_github import GitHubCLI
+    from scripts.ci.release_train_phase2 import resolve_target_release_branch
+
+    target_dt = dt.datetime.combine(
+        dt.date.fromisoformat(cst_date), dt.time(12, 0), tzinfo=ZoneInfo("Asia/Shanghai"),
+    )
+    sel = resolve_target_release_branch(
+        GitHubCLI(repo, dry_run=True),
+        release_date=None,
+        now=target_dt,
+    )
+    return sel.today_branch
+
+
 def run_pre_cycle_governance_hooks(
     *, repo: str, cst_date: str, eval_cmd: str | None = None, repo_dir: Path | str | None = None,
-    max_prs_per_cycle: int | None = None, main_sync_fn: Optional[Callable[..., Any]] = None,
+    max_prs_per_cycle: int | None = None, time_budget_seconds: float | int | None = None,
+    main_sync_fn: Optional[Callable[..., Any]] = None,
     owner_gate_fn: Optional[Callable[..., Any]] = None, ensure_repo_fn: Optional[Callable[..., Path]] = None,
     stop_requested_fn: Optional[Callable[[], bool]] = None, run_main_sync: bool = True, run_owner_gate: bool = True,
+    active_release_branch: Optional[str] = None,
+    resolve_branch_fn: Optional[Callable[[str, str], str]] = None,
 ) -> dict[str, Any]:
     """Run Module B (main->release sync) then Module A (initial-PR Owner gate) with fault isolation."""
     _stopped = lambda: stop_requested_fn is not None and bool(stop_requested_fn())
-    active_release_branch, resolved_eval_cmd = f"release/{cst_date}", (eval_cmd or "").strip()
+    resolved_eval_cmd = (eval_cmd or "").strip()
+    fallback_branch = f"release/{cst_date}"
+    try:
+        if active_release_branch is not None:
+            resolved_branch = str(active_release_branch).strip()
+            if not resolved_branch:
+                raise ValueError("active_release_branch must be a non-empty string")
+        elif resolve_branch_fn is not None:
+            resolved_branch = str(resolve_branch_fn(repo, cst_date) or "").strip()
+            if not resolved_branch:
+                raise ValueError("resolve_branch_fn returned empty active_release_branch")
+        elif ensure_repo_fn is None and main_sync_fn is None and owner_gate_fn is None:
+            resolved_branch = str(resolve_active_release_branch_for_cst_date(repo, cst_date) or "").strip()
+            if not resolved_branch:
+                raise ValueError("carryover branch resolution returned empty active_release_branch")
+        else:
+            resolved_branch = fallback_branch
+    except Exception as exc:
+        safe_err = _sanitize_error(exc)
+        log_turbo_event("branch_resolve_error", branch=fallback_branch, error=type(exc).__name__)
+        print(f"[turbo] WARNING: carryover branch resolution failed: {safe_err}", file=sys.stderr)
+        return {
+            "active_release_branch": fallback_branch,
+            "main_sync": {"action": "branch_resolve_failed", "error": safe_err},
+            "owner_gate": None,
+            "main_sync_blocked": True,
+            "main_sync_wait_mode": "permanent",
+        }
+    active_release_branch = resolved_branch
     sync_repo_dir: Optional[Path] = Path(repo_dir) if (repo_dir is not None and str(repo_dir).strip()) else None
     summary: dict[str, Any] = {
         "active_release_branch": active_release_branch, "main_sync": None, "owner_gate": None,
@@ -519,11 +657,12 @@ def run_pre_cycle_governance_hooks(
                 ensure_repo_fn = ensure_managed_target_repo
             sync_repo_dir = ensure_repo_fn(repo)
         except Exception as exc:
-            summary["main_sync"] = {"action": "repo_init_failed", "error": str(exc)}
+            safe_err = _sanitize_error(exc)
+            summary["main_sync"] = {"action": "repo_init_failed", "error": safe_err}
             summary["main_sync_blocked"] = True
             summary["main_sync_wait_mode"] = "permanent"
             log_turbo_event("main_sync_error", branch=active_release_branch, error=type(exc).__name__)
-            print(f"[turbo] WARNING: managed target repo setup failed: {exc}", file=sys.stderr)
+            print(f"[turbo] WARNING: managed target repo setup failed: {safe_err}", file=sys.stderr)
 
     if _stopped():
         log_turbo_event("pre_cycle_stopped", branch=active_release_branch, stage="before_main_sync")
@@ -546,11 +685,12 @@ def run_pre_cycle_governance_hooks(
             summary["main_sync_wait_mode"] = "waiting" if action in MAIN_SYNC_WAIT_ACTIONS else ("permanent" if blocked else "none")
             log_turbo_event("main_sync", branch=active_release_branch, action=action, pr_number=pr_num, blocked=blocked, wait_mode=summary["main_sync_wait_mode"])
         except Exception as exc:
-            summary["main_sync"] = {"action": "error", "error": str(exc)}
+            safe_err = _sanitize_error(exc)
+            summary["main_sync"] = {"action": "error", "error": safe_err}
             summary["main_sync_blocked"] = True
             summary["main_sync_wait_mode"] = "permanent"
             log_turbo_event("main_sync_error", branch=active_release_branch, error=type(exc).__name__)
-            print(f"[turbo] WARNING: main_sync hook failed: {exc}", file=sys.stderr)
+            print(f"[turbo] WARNING: main_sync hook failed: {safe_err}", file=sys.stderr)
 
     if _stopped():
         log_turbo_event("pre_cycle_stopped", branch=active_release_branch, stage="before_owner_gate")
@@ -568,11 +708,14 @@ def run_pre_cycle_governance_hooks(
             }
             if max_prs_per_cycle is not None:
                 gate_kwargs["max_prs_per_cycle"] = max_prs_per_cycle
+            if time_budget_seconds is not None:
+                gate_kwargs["time_budget_seconds"] = time_budget_seconds
             if owner_gate_fn is None:
                 from scripts.ci.release_train_pr_owner_gate import default_attempt_state_path, scan_release_prs_for_owner_gate
                 owner_gate_fn = scan_release_prs_for_owner_gate
                 gate_kwargs["attempt_state_path"] = default_attempt_state_path()
                 gate_kwargs["max_prs_per_cycle"] = max_prs_per_cycle
+                gate_kwargs["time_budget_seconds"] = time_budget_seconds
             if stop_requested_fn is not None:
                 sig = inspect.signature(owner_gate_fn)
                 if "stop_requested_fn" in sig.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
@@ -581,8 +724,9 @@ def run_pre_cycle_governance_hooks(
             summary["owner_gate"] = [{"pr": getattr(a, "pr_number", None), "action": getattr(a, "action", str(a))} for a in gate_actions]
             log_turbo_event("owner_gate", branch=active_release_branch, scanned=len(gate_actions))
         except Exception as exc:
-            summary["owner_gate"] = {"action": "error", "error": str(exc)}
+            safe_err = _sanitize_error(exc)
+            summary["owner_gate"] = {"action": "error", "error": safe_err}
             log_turbo_event("owner_gate_error", branch=active_release_branch, error=type(exc).__name__)
-            print(f"[turbo] WARNING: owner_gate hook failed: {exc}", file=sys.stderr)
+            print(f"[turbo] WARNING: owner_gate hook failed: {safe_err}", file=sys.stderr)
 
     return summary

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import inspect
 import json
 import os
 import re
@@ -88,6 +89,14 @@ def classify_retry_outcome(
 CST_TZ = ZoneInfo("Asia/Shanghai")
 DEFAULT_LOCK_FILE = "/var/lib/aimba-release-train/release-train.lock"
 DEFAULT_BASELINE_DIGEST_PATH = "/var/lib/aimba/baseline_digest.md"
+IDLE_POLL_SECONDS_ENV = "AIMBA_TURBO_IDLE_POLL_SECONDS"
+TRANSIENT_BASE_SECONDS_ENV = "AIMBA_TURBO_TRANSIENT_BASE_SECONDS"
+TRANSIENT_MAX_SECONDS_ENV = "AIMBA_TURBO_TRANSIENT_MAX_SECONDS"
+PERMANENT_POLL_SECONDS_ENV = "AIMBA_TURBO_PERMANENT_POLL_SECONDS"
+DIGEST_WAIT_TIMEOUT_SECONDS_ENV = "AIMBA_TURBO_DIGEST_WAIT_TIMEOUT_SECONDS"
+MAX_CONSECUTIVE_RECOVERY_FAILURES_ENV = "AIMBA_TURBO_MAX_CONSECUTIVE_RECOVERY_FAILURES"
+GH_QUERY_TIMEOUT_SECONDS_ENV = "AIMBA_TURBO_GH_QUERY_TIMEOUT_SECONDS"
+GH_PR_LIST_LIMIT_ENV = "AIMBA_TURBO_GH_PR_LIST_LIMIT"
 BASELINE_DIGEST_MAX_AGE_SECONDS = _turbo_helpers.BASELINE_DIGEST_MAX_AGE_SECONDS
 DigestCheckResult = _turbo_helpers.DigestCheckResult
 HealthCheckResult = _turbo_helpers.HealthCheckResult
@@ -206,12 +215,14 @@ class TurboSupervisor:
         release_train_cmd: Sequence[str],
         lock_file: str = DEFAULT_LOCK_FILE,
         baseline_digest_path: Path = Path(DEFAULT_BASELINE_DIGEST_PATH),
-        idle_poll_seconds: float = 30.0,
-        transient_base_seconds: float = 60.0,
-        transient_max_seconds: float = 600.0,
-        permanent_poll_seconds: float = 60.0,
-        digest_wait_timeout_seconds: int = 180,
-        max_consecutive_recovery_failures: int = 3,
+        idle_poll_seconds: Optional[float] = None,
+        transient_base_seconds: Optional[float] = None,
+        transient_max_seconds: Optional[float] = None,
+        permanent_poll_seconds: Optional[float] = None,
+        digest_wait_timeout_seconds: Optional[int] = None,
+        max_consecutive_recovery_failures: Optional[int] = None,
+        gh_query_timeout_seconds: Optional[float] = None,
+        gh_pr_list_limit: Optional[int] = None,
         bridge_urls: Sequence[str] = (),
         so_mcp_url: str = "",
         run_cycle_fn: Optional[Callable[[Sequence[str], str], tuple[int, str, str]]] = None,
@@ -227,12 +238,36 @@ class TurboSupervisor:
         self.release_train_cmd = tuple(release_train_cmd)
         self.lock_file = lock_file
         self.baseline_digest_path = baseline_digest_path
-        self.idle_poll_seconds = idle_poll_seconds
-        self.transient_base_seconds = transient_base_seconds
-        self.transient_max_seconds = transient_max_seconds
-        self.permanent_poll_seconds = permanent_poll_seconds
-        self.digest_wait_timeout_seconds = digest_wait_timeout_seconds
-        self.max_consecutive_recovery_failures = max_consecutive_recovery_failures
+        self.idle_poll_seconds = _turbo_helpers.parse_bounded_float_env(
+            IDLE_POLL_SECONDS_ENV, 30.0, min_value=0.0, max_value=3600.0, explicit=idle_poll_seconds,
+        )
+        self.transient_base_seconds = _turbo_helpers.parse_bounded_float_env(
+            TRANSIENT_BASE_SECONDS_ENV, 60.0, min_value=0.0, max_value=3600.0, explicit=transient_base_seconds,
+        )
+        self.transient_max_seconds = _turbo_helpers.parse_bounded_float_env(
+            TRANSIENT_MAX_SECONDS_ENV, 600.0, min_value=0.0, max_value=86400.0, explicit=transient_max_seconds,
+        )
+        if self.transient_base_seconds > self.transient_max_seconds:
+            raise ValueError(
+                f"invalid backoff bounds: {TRANSIENT_BASE_SECONDS_ENV}={self.transient_base_seconds!r} "
+                f"> {TRANSIENT_MAX_SECONDS_ENV}={self.transient_max_seconds!r}"
+            )
+        self.permanent_poll_seconds = _turbo_helpers.parse_bounded_float_env(
+            PERMANENT_POLL_SECONDS_ENV, 60.0, min_value=0.0, max_value=3600.0, explicit=permanent_poll_seconds,
+        )
+        self.digest_wait_timeout_seconds = _turbo_helpers.parse_bounded_int_env(
+            DIGEST_WAIT_TIMEOUT_SECONDS_ENV, 180, min_value=1, max_value=3600, explicit=digest_wait_timeout_seconds,
+        )
+        self.max_consecutive_recovery_failures = _turbo_helpers.parse_bounded_int_env(
+            MAX_CONSECUTIVE_RECOVERY_FAILURES_ENV, 3, min_value=1, max_value=100,
+            explicit=max_consecutive_recovery_failures,
+        )
+        self.gh_query_timeout_seconds = _turbo_helpers.parse_bounded_float_env(
+            GH_QUERY_TIMEOUT_SECONDS_ENV, 20.0, min_value=0.0, max_value=300.0, explicit=gh_query_timeout_seconds,
+        )
+        self.gh_pr_list_limit = _turbo_helpers.parse_bounded_int_env(
+            GH_PR_LIST_LIMIT_ENV, 200, min_value=1, max_value=1000, explicit=gh_pr_list_limit,
+        )
         self.bridge_urls = tuple(bridge_urls)
         self.so_mcp_url = so_mcp_url
         self._run_cycle_fn = run_cycle_fn or self._default_run_cycle
@@ -289,7 +324,7 @@ class TurboSupervisor:
         try:
             p = subprocess.run(
                 ["gh", "api", f"repos/{self.repo}/git/ref/heads/main", "--jq", ".object.sha"],
-                capture_output=True, text=True, timeout=20, check=False,
+                capture_output=True, text=True, timeout=self.gh_query_timeout_seconds, check=False,
             )
         except Exception as exc:
             raise WorkIdentityFetchError(f"failed to query main ref: {exc}") from exc
@@ -314,18 +349,23 @@ class TurboSupervisor:
             try:
                 p = subprocess.run(
                     ["gh", "api", f"repos/{self.repo}/git/ref/heads/{branch}", "--jq", ".object.sha"],
-                    capture_output=True, text=True, timeout=20, check=False,
+                    capture_output=True, text=True, timeout=self.gh_query_timeout_seconds, check=False,
                 )
             except Exception as exc:
                 raise WorkIdentityFetchError(f"failed to query {branch} ref: {exc}") from exc
             if p.returncode == 0:
                 branch_sha = p.stdout.strip().lower()
+                if not _HEX_SHA_RE.fullmatch(branch_sha):
+                    raise WorkIdentityFetchError(f"invalid {branch} branch_sha returned: {branch_sha!r}")
             elif "404" not in (p.stderr or "") and "Not Found" not in (p.stderr or ""):
                 raise WorkIdentityFetchError(f"gh api {branch} ref failed (rc={p.returncode}): {p.stderr.strip()}")
             try:
                 p = subprocess.run(
-                    ["gh", "pr", "list", "--repo", self.repo, "--base", branch, "--state", "open", "--json", "number"],
-                    capture_output=True, text=True, timeout=20, check=False,
+                    [
+                        "gh", "pr", "list", "--repo", self.repo, "--base", branch,
+                        "--state", "open", "--limit", str(self.gh_pr_list_limit), "--json", "number",
+                    ],
+                    capture_output=True, text=True, timeout=self.gh_query_timeout_seconds, check=False,
                 )
             except Exception as exc:
                 raise WorkIdentityFetchError(f"failed to list open PRs for {branch}: {exc}") from exc
@@ -434,8 +474,11 @@ class TurboSupervisor:
         """Execute one supervisor decision step. Returns (action, sleep_seconds)."""
         cst_date = current_cst_date(self._now_utc_fn())
         has_tx = has_pending_tx_checkpoint(self.lock_file)
+        resolved_hook_branch: Optional[str] = None
         if not has_tx and self._pre_cycle_hooks_fn is not None:
             hook_res = self._pre_cycle_hooks_fn(cst_date)
+            if isinstance(hook_res, Mapping) and hook_res.get("active_release_branch"):
+                resolved_hook_branch = str(hook_res["active_release_branch"]).strip() or None
             if self._stop_requested:
                 _turbo_helpers.log_turbo_event("cycle_end", cst_date=cst_date, action="stop_requested", retry_class="none", blocker_kind="none", sleep_seconds=0.0, exit_code="none")
                 return "stop_requested", 0.0
@@ -446,7 +489,7 @@ class TurboSupervisor:
                 _turbo_helpers.log_turbo_event("cycle_end", cst_date=cst_date, action=act, retry_class="blocked_transient" if is_wait else "blocked_permanent", blocker_kind="main_sync_pending" if is_wait else "main_sync_blocked", sleep_seconds=delay, exit_code="none")
                 return act, delay
         if not has_tx:
-            self._maybe_start_owner_gate_bg(cst_date)
+            self._maybe_start_owner_gate_bg(cst_date, active_branch=resolved_hook_branch)
         identity, pre_result = self._prepare_cycle_identity(cst_date, has_tx)
         if pre_result is not None or identity is None:
             action, sleep_seconds = pre_result or ("work_identity_error", self._next_transient_delay())
@@ -479,14 +522,20 @@ class TurboSupervisor:
         )
         return action, sleep_seconds
 
-    def _maybe_start_owner_gate_bg(self, cst_date: str) -> None:
+    def _maybe_start_owner_gate_bg(self, cst_date: str, *, active_branch: Optional[str] = None) -> None:
         if self._owner_gate_bg_fn is None or self._stop_requested:
             return
         if self._owner_gate_thread is not None and self._owner_gate_thread.is_alive():
             return
         def _worker() -> None:
             try:
-                self._owner_gate_bg_fn(cst_date)
+                sig = inspect.signature(self._owner_gate_bg_fn)
+                if "active_branch" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                ):
+                    self._owner_gate_bg_fn(cst_date, active_branch=active_branch)
+                else:
+                    self._owner_gate_bg_fn(cst_date)
             except Exception as exc:
                 _turbo_helpers.log_turbo_event("owner_gate_bg_error", cst_date=cst_date, error=type(exc).__name__)
                 print(f"[turbo] WARNING: background owner_gate failed: {exc}", file=sys.stderr)
@@ -522,9 +571,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--lock-file", default=DEFAULT_LOCK_FILE)
     parser.add_argument("--status-file", default=DEFAULT_STATUS_FILE)
     parser.add_argument("--baseline-digest", default=DEFAULT_BASELINE_DIGEST_PATH)
-    parser.add_argument("--idle-poll-seconds", type=float, default=30.0)
-    parser.add_argument("--permanent-poll-seconds", type=float, default=60.0)
-    parser.add_argument("--digest-wait-timeout", type=int, default=180)
+    parser.add_argument("--idle-poll-seconds", type=float, default=None)
+    parser.add_argument("--permanent-poll-seconds", type=float, default=None)
+    parser.add_argument("--digest-wait-timeout", type=int, default=None)
     parser.add_argument("--max-cycles", type=int, default=None)
     parser.add_argument("--require-review-evidence", action="store_true", default=True)
     parser.add_argument("--session-db", default=None)
@@ -563,11 +612,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             run_owner_gate=False,
             stop_requested_fn=lambda: sup._stop_requested,
         ),
-        owner_gate_bg_fn=lambda d: _turbo_helpers.run_pre_cycle_governance_hooks(
+        owner_gate_bg_fn=lambda d, active_branch=None: _turbo_helpers.run_pre_cycle_governance_hooks(
             repo=args.repo,
             cst_date=d,
             eval_cmd=args.chatgpt_eval_cmd,
             run_main_sync=False,
+            active_release_branch=active_branch,
             stop_requested_fn=lambda: sup._stop_requested,
         ),
     )
