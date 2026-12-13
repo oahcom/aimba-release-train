@@ -480,7 +480,10 @@ class TurboSupervisor:
         cst_date = current_cst_date(self._now_utc_fn())
         has_tx = has_pending_tx_checkpoint(self.lock_file)
         if not has_tx and self._pre_cycle_hooks_fn is not None:
-            self._pre_cycle_hooks_fn(cst_date)
+            hook_res = self._pre_cycle_hooks_fn(cst_date)
+            if isinstance(hook_res, Mapping) and hook_res.get("main_sync_blocked"):
+                _turbo_helpers.log_turbo_event("cycle_end", cst_date=cst_date, action="wait_blocked:main_sync_blocked", retry_class="blocked_permanent", blocker_kind="main_sync_blocked", sleep_seconds=self.permanent_poll_seconds, exit_code="none")
+                return "wait_blocked:main_sync_blocked", self.permanent_poll_seconds
         identity, pre_result = self._prepare_cycle_identity(cst_date, has_tx)
         if pre_result is not None or identity is None:
             action, sleep_seconds = pre_result or ("work_identity_error", self._next_transient_delay())

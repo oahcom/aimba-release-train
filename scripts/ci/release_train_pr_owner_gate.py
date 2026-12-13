@@ -5,13 +5,13 @@ Enforces the hard 2-run Owner review cap on open, non-draft PRs targeting `relea
 - Run 1: automatic once on initial PR creation.
 - Run 2: ONLY on explicit retry (`/owner-review` comment or `owner-review-retry` label) after
   Run 1 returned `changes_requested` (never on ordinary `synchronize` pushes).
-- Cap (>= 2): strictly 0 AI calls; on new commit or retry after `changes_requested`, posts
-  `status=auto_bypassed` idempotently per head SHA and reruns failed `PR Gate` runs.
-- Skips non-`release/*` bases (e.g. `hotfix/*`, `main`) and same-repo `sync/main-to-release-*` PRs.
+- Cap (>= 2): strictly 0 AI calls; on new commit after `changes_requested`, posts
+  `status=auto_bypassed` and reruns failed `pr-gate.yml` runs; never spams once `auto_bypassed`.
+- Skips non-`release/*` bases (`hotfix/*`, `main`) and trusted same-repo `sync/main-to-release-*` PRs.
 """
 from __future__ import annotations
 
-import json, os, re, subprocess, sys
+import json, re, subprocess, sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -21,21 +21,26 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 from scripts.ci import pr_preflight_cli
+from scripts.ci._release_train_git_auth import (
+    DEFAULT_TRUSTED_LOGINS,
+    build_github_git_env,
+    is_valid_calendar_date,
+    resolve_trusted_logins,
+    strip_markdown_quotes_and_code,
+)
 
-RELEASE_BRANCH_RE = re.compile(r"^release/\d{4}-\d{2}-\d{2}$")
+RELEASE_BRANCH_RE = re.compile(r"^release/(\d{4}-\d{2}-\d{2})$")
+SYNC_BRANCH_RE = re.compile(r"^sync/main-to-release-(\d{4}-\d{2}-\d{2})$")
 SYNC_BRANCH_PREFIX = "sync/main-to-release-"
 RETRY_LABEL = "owner-review-retry"
 RETRY_COMMAND_RE = re.compile(r"(?im)^\s*/owner-review(?:\s|$)")
 HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 MAX_OWNER_GATE_RUNS = 2
-PR_GATE_WORKFLOW_NAME = "PR Gate"
-TRUSTED_AUTHOR_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
-DEFAULT_TRUSTED_LOGINS = frozenset({"oahcom", "aimba-release-train", "github-actions[bot]"})
+PR_GATE_WORKFLOW_NAME = "pr-gate.yml"
 RECEIPT_RE = re.compile(
-    r"<!--\s*aimba-owner-gate:\s*run=(?P<run>[1-9]\d*)/2\s+"
+    r"(?im)^[ \t]*<!--\s*aimba-owner-gate:\s*run=(?P<run>[12])/2\s+"
     r"head=(?P<head>[0-9a-f]{40})\s+"
-    r"status=(?P<status>passed|changes_requested|auto_bypassed)\s*-->",
-    re.IGNORECASE,
+    r"status=(?P<status>passed|changes_requested|auto_bypassed)\s*-->[ \t]*$"
 )
 
 
@@ -68,11 +73,7 @@ def format_owner_gate_receipt(run: int, head_sha: str, status: str) -> str:
 
 
 def _resolve_trusted_logins(trusted_logins: Sequence[str] | None = None) -> frozenset[str]:
-    if trusted_logins is not None:
-        return frozenset(x.strip().lower() for x in trusted_logins if x and x.strip())
-    raw = (os.environ.get("AIMBA_OWNER_GATE_TRUSTED_LOGINS") or "").strip()
-    extra = {x.strip().lower() for x in raw.split(",") if x.strip()} if raw else set()
-    return frozenset(x.lower() for x in DEFAULT_TRUSTED_LOGINS) | extra
+    return resolve_trusted_logins(trusted_logins)
 
 
 def _comment_author_login(item: Mapping[str, Any]) -> str:
@@ -84,21 +85,29 @@ def _comment_author_login(item: Mapping[str, Any]) -> str:
 
 
 def _is_trusted_comment(comment: Mapping[str, Any], trusted_logins: frozenset[str]) -> bool:
-    assoc = str(comment.get("authorAssociation") or comment.get("author_association") or "").strip().upper()
-    return assoc in TRUSTED_AUTHOR_ASSOCIATIONS or _comment_author_login(comment) in trusted_logins
+    return _comment_author_login(comment) in trusted_logins
 
 
-def is_eligible_release_pr(pr: Mapping[str, Any], *, active_release_branch: str | None = None) -> bool:
+def is_eligible_release_pr(
+    pr: Mapping[str, Any],
+    *,
+    active_release_branch: str | None = None,
+    trusted_logins: frozenset[str] | None = None,
+) -> bool:
     if bool(pr.get("isDraft") or pr.get("draft")):
         return False
     base_ref = str(pr.get("baseRefName") or "").strip()
-    if not RELEASE_BRANCH_RE.fullmatch(base_ref):
+    m_base = RELEASE_BRANCH_RE.fullmatch(base_ref)
+    if not m_base or not is_valid_calendar_date(m_base.group(1)):
         return False
     if active_release_branch and base_ref != active_release_branch:
         return False
     head_ref = str(pr.get("headRefName") or "").strip()
-    if not bool(pr.get("isCrossRepository")) and head_ref.startswith(SYNC_BRANCH_PREFIX):
-        return False
+    m_sync = SYNC_BRANCH_RE.fullmatch(head_ref)
+    if not bool(pr.get("isCrossRepository")) and m_sync and is_valid_calendar_date(m_sync.group(1)):
+        trusted = trusted_logins if trusted_logins is not None else resolve_trusted_logins()
+        if _comment_author_login(pr) in trusted:
+            return False
     return True
 
 
@@ -109,7 +118,8 @@ def parse_trusted_receipts(
     for idx, comment in enumerate(comments):
         if not _is_trusted_comment(comment, trusted_logins):
             continue
-        for m in RECEIPT_RE.finditer(str(comment.get("body") or "")):
+        cleaned = strip_markdown_quotes_and_code(str(comment.get("body") or ""))
+        for m in RECEIPT_RE.finditer(cleaned):
             receipts.append(OwnerGateReceipt(
                 run=int(m.group("run")), head=m.group("head").lower(), status=m.group("status").lower(),
                 created_at=str(comment.get("createdAt") or comment.get("created_at") or ""),
@@ -138,7 +148,8 @@ def has_explicit_retry_trigger(
         login = _comment_author_login(comment)
         if not (_is_trusted_comment(comment, trusted_logins) or (pr_author and login == pr_author)):
             continue
-        if RETRY_COMMAND_RE.search(str(comment.get("body") or "")):
+        cleaned = strip_markdown_quotes_and_code(str(comment.get("body") or ""))
+        if RETRY_COMMAND_RE.search(cleaned):
             return True
     return False
 
@@ -150,21 +161,45 @@ def _gh_json(args: Sequence[str], *, timeout: int = 30) -> Any:
     return json.loads(proc.stdout or "[]")
 
 
+def _gh_api_paginate_list(endpoint: str, *, timeout: int = 45) -> list[dict[str, Any]]:
+    data = _gh_json(["api", "--paginate", "--slurp", endpoint], timeout=timeout)
+    out: list[dict[str, Any]] = []
+    for page in (data if isinstance(data, list) else ()):
+        if isinstance(page, list):
+            out.extend(item for item in page if isinstance(item, dict))
+        elif isinstance(page, dict):
+            out.append(page)
+    return out
+
+
+def _normalize_rest_pr(raw: Mapping[str, Any]) -> dict[str, Any]:
+    base = raw.get("base") if isinstance(raw.get("base"), Mapping) else {}
+    head = raw.get("head") if isinstance(raw.get("head"), Mapping) else {}
+    base_repo = (base.get("repo") or {}).get("full_name") if isinstance(base.get("repo"), Mapping) else ""
+    head_repo = (head.get("repo") or {}).get("full_name") if isinstance(head.get("repo"), Mapping) else ""
+    return {
+        "number": raw.get("number"),
+        "title": raw.get("title") or "",
+        "baseRefName": base.get("ref") or raw.get("baseRefName") or "",
+        "baseRefOid": base.get("sha") or raw.get("baseRefOid") or "",
+        "headRefName": head.get("ref") or raw.get("headRefName") or "",
+        "headRefOid": head.get("sha") or raw.get("headRefOid") or "",
+        "isDraft": bool(raw.get("draft") or raw.get("isDraft")),
+        "isCrossRepository": bool(base_repo and head_repo and str(base_repo).lower() != str(head_repo).lower()),
+        "author": raw.get("user") or raw.get("author") or {},
+        "labels": raw.get("labels") or [],
+    }
+
+
 def _default_list_open_prs(repo: str, active_release_branch: str | None) -> list[dict[str, Any]]:
-    args = [
-        "pr", "list", "--repo", repo, "--state", "open", "--limit", "100",
-        "--json", "number,title,baseRefName,baseRefOid,headRefName,headRefOid,isDraft,isCrossRepository,author,labels",
-    ]
+    query = "state=open&per_page=100"
     if active_release_branch:
-        args.extend(["--base", active_release_branch])
-    data = _gh_json(args)
-    return [item for item in data if isinstance(item, dict)] if isinstance(data, list) else []
+        query += f"&base={active_release_branch}"
+    return [_normalize_rest_pr(p) for p in _gh_api_paginate_list(f"repos/{repo}/pulls?{query}")]
 
 
 def _default_get_pr_comments(repo: str, pr_number: int) -> list[dict[str, Any]]:
-    data = _gh_json(["pr", "view", str(pr_number), "--repo", repo, "--json", "comments"])
-    comments = data.get("comments") if isinstance(data, dict) else []
-    return [c for c in comments if isinstance(c, dict)] if isinstance(comments, list) else []
+    return _gh_api_paginate_list(f"repos/{repo}/issues/{pr_number}/comments?per_page=100")
 
 
 def _default_post_pr_comment(repo: str, pr_number: int, body: str) -> None:
@@ -174,25 +209,33 @@ def _default_post_pr_comment(repo: str, pr_number: int, body: str) -> None:
 
 
 def _default_remove_retry_label(repo: str, pr_number: int) -> None:
-    subprocess.run(["gh", "pr", "edit", str(pr_number), "--repo", repo, "--remove-label", RETRY_LABEL], capture_output=True, text=True, timeout=20, check=False)
+    proc = subprocess.run(["gh", "pr", "edit", str(pr_number), "--repo", repo, "--remove-label", RETRY_LABEL], capture_output=True, text=True, timeout=20, check=False)
+    if proc.returncode != 0:
+        print(f"[owner-gate] INFO: remove label {RETRY_LABEL} on PR #{pr_number} rc={proc.returncode}", file=sys.stderr)
 
 
 def _default_rerun_failed_pr_gate(repo: str, head_sha: str) -> int:
     data = _gh_json([
         "run", "list", "--repo", repo, "--workflow", PR_GATE_WORKFLOW_NAME,
-        "--commit", head_sha, "--json", "databaseId,conclusion,status",
+        "--commit", head_sha, "--json", "databaseId,conclusion,status,createdAt",
     ])
-    rerun_count = 0
-    for item in (data if isinstance(data, list) else ()):
-        if not isinstance(item, dict) or str(item.get("conclusion") or "").lower() != "failure":
-            continue
-        run_id = item.get("databaseId")
-        if not run_id:
-            continue
-        proc = subprocess.run(["gh", "run", "rerun", str(run_id), "--repo", repo, "--failed"], capture_output=True, text=True, timeout=30, check=False)
-        if proc.returncode == 0:
-            rerun_count += 1
-    return rerun_count
+    runs = [item for item in (data if isinstance(data, list) else ()) if isinstance(item, dict) and item.get("databaseId")]
+    if not runs:
+        return 0
+    runs.sort(key=lambda r: (str(r.get("createdAt") or ""), int(r.get("databaseId") or 0)), reverse=True)
+    latest = runs[0]
+    if str(latest.get("conclusion") or "").lower() != "failure":
+        return 0
+    proc = subprocess.run(["gh", "run", "rerun", str(latest["databaseId"]), "--repo", repo, "--failed"], capture_output=True, text=True, timeout=30, check=False)
+    return 1 if proc.returncode == 0 else 0
+
+
+def _safe_rerun_pr_gate(rerun_fn: Callable[[str, str], int], repo: str, head_sha: str, pr_number: int) -> int:
+    try:
+        return int(rerun_fn(repo, head_sha))
+    except Exception as exc:
+        print(f"[owner-gate] WARNING: PR #{pr_number} pr-gate rerun failed safely: {exc}", file=sys.stderr)
+        return 0
 
 
 def _default_run_owner_review(
@@ -205,6 +248,20 @@ def _default_run_owner_review(
     head_sha = str(pr.get("headRefOid") or "").strip().lower()
     if not (HEX40_RE.fullmatch(base_sha) and HEX40_RE.fullmatch(head_sha)):
         raise RuntimeError(f"PR #{pr_number} missing 40-hex base/head SHA")
+    git_env = build_github_git_env()
+    fetch = subprocess.run(
+        ["git", "fetch", "origin", "main", base_sha, head_sha],
+        cwd=str(repo_root), capture_output=True, text=True, timeout=60, check=False, env=git_env,
+    )
+    if fetch.returncode != 0:
+        raise RuntimeError(f"PR #{pr_number} git fetch failed: {fetch.stderr.strip()[:250]}")
+    main_res = subprocess.run(
+        ["git", "rev-parse", "--verify", "origin/main^{commit}"],
+        cwd=str(repo_root), capture_output=True, text=True, timeout=15, check=False, env=git_env,
+    )
+    main_sha = (main_res.stdout or "").strip().lower()
+    if main_res.returncode != 0 or not HEX40_RE.fullmatch(main_sha):
+        raise RuntimeError(f"PR #{pr_number} unable to resolve origin/main SHA in {repo_root}")
     files_data = _gh_json(["pr", "view", str(pr_number), "--repo", repo, "--json", "files"])
     changed_files = [
         str(f.get("path")) for f in (files_data.get("files") or [])
@@ -219,7 +276,7 @@ def _default_run_owner_review(
     )
     if not plan.get("prompts"):
         return OwnerReviewOutcome(status="passed", summary="No impacted owners require Layer-2 review.")
-    results = pr_preflight_cli.dispatch_preflight_prompts(plan, eval_cmd=eval_cmd)
+    results = pr_preflight_cli.dispatch_preflight_prompts(plan, eval_cmd=eval_cmd, expected_main_sha=main_sha)
     if not results:
         raise RuntimeError(f"PR #{pr_number}: empty dispatch results")
     for key, res in results.items():
@@ -275,13 +332,16 @@ def evaluate_pr_owner_gate(
             return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="error", detail=str(exc))
         post_comment_fn(repo, pr_number, _build_receipt_comment(1, head_sha, outcome.status, outcome.summary))
         if outcome.status == "passed":
-            rerun_pr_gate_fn(repo, head_sha)
+            _safe_rerun_pr_gate(rerun_pr_gate_fn, repo, head_sha, pr_number)
         return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="reviewed_run1", run_number=1, status=outcome.status)
 
     assert latest is not None
+    if latest.status in ("passed", "auto_bypassed"):
+        _safe_rerun_pr_gate(rerun_pr_gate_fn, repo, head_sha, pr_number)
+        act = "already_bypassed" if latest.status == "auto_bypassed" else "already_passed"
+        return PRGateAction(pr_number=pr_number, head_sha=head_sha, action=act, run_number=run_count, status=latest.status)
+
     if run_count == 1:
-        if latest.status in ("passed", "auto_bypassed"):
-            return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="already_passed", run_number=1, status=latest.status)
         if not has_explicit_retry_trigger(pr, comments, after_receipt=latest, trusted_logins=trusted_logins):
             return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="awaiting_explicit_retry", run_number=1, status=latest.status)
         try:
@@ -292,22 +352,17 @@ def evaluate_pr_owner_gate(
         post_comment_fn(repo, pr_number, _build_receipt_comment(2, head_sha, outcome.status, outcome.summary))
         remove_retry_label_fn(repo, pr_number)
         if outcome.status == "passed":
-            rerun_pr_gate_fn(repo, head_sha)
+            _safe_rerun_pr_gate(rerun_pr_gate_fn, repo, head_sha, pr_number)
         return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="reviewed_run2", run_number=2, status=outcome.status)
 
-    # Hard cap reached (run_count >= 2): strictly 0 AI calls allowed.
-    if latest.status == "passed":
-        return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="already_passed", run_number=run_count, status="passed")
-    if latest.status == "auto_bypassed" and latest.head == head_sha:
-        return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="already_bypassed", run_number=run_count, status="auto_bypassed")
-    if latest.head == head_sha and not has_explicit_retry_trigger(pr, comments, after_receipt=latest, trusted_logins=trusted_logins):
-        return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="cap_reached_awaiting_update", run_number=run_count, status=latest.status)
+    # Hard cap reached (run_count >= 2) and latest.status == "changes_requested": strictly 0 AI calls.
+    if head_sha == latest.head:
+        return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="waiting_for_new_commit", run_number=run_count, status=latest.status)
     post_comment_fn(
         repo, pr_number,
         _build_receipt_comment(MAX_OWNER_GATE_RUNS, head_sha, "auto_bypassed", "2-run Owner review hard cap reached; skipping AI review and auto-bypassing gate."),
     )
-    remove_retry_label_fn(repo, pr_number)
-    rerun_pr_gate_fn(repo, head_sha)
+    _safe_rerun_pr_gate(rerun_pr_gate_fn, repo, head_sha, pr_number)
     return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="auto_bypassed", run_number=MAX_OWNER_GATE_RUNS, status="auto_bypassed")
 
 
@@ -325,10 +380,10 @@ def scan_release_prs_for_owner_gate(
     rerun_pr_gate_fn: Callable[[str, str], int] = _default_rerun_failed_pr_gate,
     remove_retry_label_fn: Callable[[str, int], None] = _default_remove_retry_label,
 ) -> list[PRGateAction]:
-    trusted = _resolve_trusted_logins(trusted_logins)
+    trusted = resolve_trusted_logins(trusted_logins)
     actions: list[PRGateAction] = []
     for pr in list_prs_fn(repo, active_release_branch):
-        if not is_eligible_release_pr(pr, active_release_branch=active_release_branch):
+        if not is_eligible_release_pr(pr, active_release_branch=active_release_branch, trusted_logins=trusted):
             continue
         pr_number = int(pr["number"])
         try:

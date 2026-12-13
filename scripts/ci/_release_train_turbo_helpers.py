@@ -271,6 +271,16 @@ def run_cycle_streaming(
     return returncode, "".join(stdout_chunks), ""
 
 
+MAIN_SYNC_BLOCKING_ACTIONS = frozenset({
+    "conflict_resolution_failed",
+    "conflict_file_too_large",
+    "unsupported_conflict_type",
+    "fetch_failed",
+    "push_failed",
+    "error",
+})
+
+
 def run_pre_cycle_governance_hooks(
     *,
     repo: str,
@@ -279,38 +289,61 @@ def run_pre_cycle_governance_hooks(
     repo_dir: Path | str | None = None,
     main_sync_fn: Optional[Callable[..., Any]] = None,
     owner_gate_fn: Optional[Callable[..., Any]] = None,
+    ensure_repo_fn: Optional[Callable[..., Path]] = None,
 ) -> dict[str, Any]:
     """Run Module B (main->release sync) then Module A (initial-PR Owner gate) with fault isolation."""
     active_release_branch = f"release/{cst_date}"
     resolved_eval_cmd = (eval_cmd or "").strip()
-    raw_repo_dir = repo_dir if repo_dir is not None else (os.environ.get("AIMBA_SYNC_REPO_DIR") or "").strip()
-    sync_repo_dir = Path(raw_repo_dir) if raw_repo_dir else None
-    summary: dict[str, Any] = {"active_release_branch": active_release_branch, "main_sync": None, "owner_gate": None}
+    sync_repo_dir: Optional[Path] = Path(repo_dir) if (repo_dir is not None and str(repo_dir).strip()) else None
+    summary: dict[str, Any] = {
+        "active_release_branch": active_release_branch,
+        "main_sync": None,
+        "owner_gate": None,
+        "main_sync_blocked": False,
+    }
 
-    try:
-        if main_sync_fn is None:
-            from scripts.ci.release_train_main_sync import sync_main_to_active_release
-            main_sync_fn = sync_main_to_active_release
-        sync_res = main_sync_fn(
-            repo=repo, repo_dir=sync_repo_dir,
-            active_release_branch=active_release_branch, eval_cmd=resolved_eval_cmd,
-        )
-        action = getattr(sync_res, "action", str(sync_res))
-        pr_num = getattr(sync_res, "pr_number", None)
-        summary["main_sync"] = {"action": action, "pr_number": pr_num}
-        log_turbo_event("main_sync", branch=active_release_branch, action=action, pr_number=pr_num)
-    except Exception as exc:
-        summary["main_sync"] = {"action": "error", "error": str(exc)}
-        log_turbo_event("main_sync_error", branch=active_release_branch, error=type(exc).__name__)
-        print(f"[turbo] WARNING: main_sync hook failed: {exc}", file=sys.stderr)
+    if sync_repo_dir is None and (ensure_repo_fn is not None or main_sync_fn is None or owner_gate_fn is None):
+        try:
+            if ensure_repo_fn is None:
+                from scripts.ci._release_train_git_auth import ensure_managed_target_repo
+                ensure_repo_fn = ensure_managed_target_repo
+            sync_repo_dir = ensure_repo_fn(repo)
+        except Exception as exc:
+            summary["main_sync"] = {"action": "error", "error": str(exc)}
+            summary["main_sync_blocked"] = True
+            log_turbo_event("main_sync_error", branch=active_release_branch, error=type(exc).__name__)
+            print(f"[turbo] WARNING: managed target repo setup failed: {exc}", file=sys.stderr)
+
+    if not summary["main_sync_blocked"]:
+        try:
+            if main_sync_fn is None:
+                from scripts.ci.release_train_main_sync import sync_main_to_active_release
+                main_sync_fn = sync_main_to_active_release
+            sync_res = main_sync_fn(
+                repo=repo, repo_dir=sync_repo_dir,
+                active_release_branch=active_release_branch, eval_cmd=resolved_eval_cmd,
+            )
+            action = getattr(sync_res, "action", str(sync_res))
+            pr_num = getattr(sync_res, "pr_number", None)
+            summary["main_sync"] = {"action": action, "pr_number": pr_num}
+            summary["main_sync_blocked"] = action in MAIN_SYNC_BLOCKING_ACTIONS
+            log_turbo_event("main_sync", branch=active_release_branch, action=action, pr_number=pr_num, blocked=summary["main_sync_blocked"])
+        except Exception as exc:
+            summary["main_sync"] = {"action": "error", "error": str(exc)}
+            summary["main_sync_blocked"] = True
+            log_turbo_event("main_sync_error", branch=active_release_branch, error=type(exc).__name__)
+            print(f"[turbo] WARNING: main_sync hook failed: {exc}", file=sys.stderr)
 
     try:
         if owner_gate_fn is None:
             from scripts.ci.release_train_pr_owner_gate import scan_release_prs_for_owner_gate
             owner_gate_fn = scan_release_prs_for_owner_gate
-        gate_actions = list(owner_gate_fn(
-            repo=repo, active_release_branch=active_release_branch, eval_cmd=resolved_eval_cmd,
-        ))
+        gate_kwargs: dict[str, Any] = {
+            "repo": repo, "active_release_branch": active_release_branch, "eval_cmd": resolved_eval_cmd,
+        }
+        if sync_repo_dir is not None:
+            gate_kwargs["repo_root"] = sync_repo_dir
+        gate_actions = list(owner_gate_fn(**gate_kwargs))
         summary["owner_gate"] = [{"pr": getattr(a, "pr_number", None), "action": getattr(a, "action", str(a))} for a in gate_actions]
         log_turbo_event("owner_gate", branch=active_release_branch, scanned=len(gate_actions))
     except Exception as exc:

@@ -3,18 +3,18 @@
 
 Handles pure main-ahead (e.g. post-hotfix) and strict divergence while respecting
 `required_linear_history: true` on `release/*`:
-- Skips when `merge-base --is-ancestor` holds OR `Synced-Main-SHA: <main_sha>` is already
-  present in `release/*` history (prevents infinite loops after `--squash` merges).
-- Reuses an open `sync/main-to-release-YYYY-MM-DD` PR covering `main_sha`: auto-merges via
-  `gh pr merge --squash` once all required PR Gate checks pass and PR is MERGEABLE.
-- On conflict: invokes injectable `ai_conflict_resolver` (defaulting to stateless `eval_cmd`
-  preserving `main` hotfix logic and `release/*` changes), enforces local conflict-marker +
-  `git diff --cached --check` gates, and aborts cleanly on any violation.
+- Skips when `merge-base --is-ancestor` holds OR `Synced-Main-SHA: <main_sha>` exists anywhere
+  in `release/*` history (prevents infinite loops after `--squash` merges).
+- Reuses a trusted open `sync/main-to-release-YYYY-MM-DD` PR covering `main_sha` and auto-merges
+  via `gh pr merge --squash --body "...Synced-Main-SHA: <main_sha>"` once required checks pass.
+- On conflict: Fail-Closed on oversized (>20000 chars), binary, symlink, or modify/delete
+  conflicts (0 AI calls); otherwise invokes `ai_conflict_resolver` with `AIMBA_EXPECTED_MAIN_SHA`
+  and enforces conflict-marker + `git diff --cached --check` gates before commit/push.
 - NEVER force-pushes `main` or `release/*`.
 """
 from __future__ import annotations
 
-import json, re, shlex, shutil, subprocess, sys, tempfile
+import json, os, re, shlex, shutil, subprocess, sys, tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -23,6 +23,11 @@ _REPO_ROOT = str(Path(__file__).resolve().parents[2])
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
+from scripts.ci._release_train_git_auth import (
+    build_github_git_env,
+    is_valid_calendar_date,
+    resolve_trusted_logins,
+)
 from scripts.ci.release_train_selection import load_required_checks
 
 RELEASE_BRANCH_RE = re.compile(r"^release/(\d{4}-\d{2}-\d{2})$")
@@ -32,33 +37,26 @@ HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 SYNCED_TRAILER_RE = re.compile(r"(?im)^Synced-Main-SHA:\s*([0-9a-f]{40})\s*$")
 CONFLICT_MARKER_RE = re.compile(r"^(<{7}\s|={7}\s*$|>{7}\s)", re.MULTILINE)
 FAILED_CHECK_CONCLUSIONS = frozenset({"FAILURE", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE", "STALE"})
+REGULAR_FILE_MODES = frozenset({"100644", "100755"})
+MAX_CONFLICT_FILE_CHARS = 20000
 
 
 @dataclass(frozen=True)
 class ConflictContext:
-    repo: str
-    active_release_branch: str
-    main_sha: str
-    release_sha: str
-    conflict_files: Mapping[str, str]
-    main_hotfix_diff: str
+    repo: str; active_release_branch: str; main_sha: str; release_sha: str
+    conflict_files: Mapping[str, str]; main_hotfix_diff: str
 
 
 @dataclass(frozen=True)
 class MainSyncResult:
-    action: str
-    active_release_branch: str
-    sync_branch: str
-    main_sha: str = ""
-    release_sha: str = ""
-    pr_number: int | None = None
-    had_conflicts: bool = False
-    detail: str = ""
+    action: str; active_release_branch: str; sync_branch: str
+    main_sha: str = ""; release_sha: str = ""; pr_number: int | None = None
+    had_conflicts: bool = False; detail: str = ""
 
 
 def sync_branch_for_release(active_release_branch: str) -> str:
     m = RELEASE_BRANCH_RE.fullmatch(active_release_branch.strip())
-    if not m:
+    if not m or not is_valid_calendar_date(m.group(1)):
         raise ValueError(f"Invalid active release branch: {active_release_branch!r}")
     return f"{SYNC_BRANCH_PREFIX}{m.group(1)}"
 
@@ -67,10 +65,15 @@ def _assert_safe_sync_branch(branch: str) -> None:
     b = branch.strip()
     if b == "main" or b.startswith("release/") or not b.startswith(SYNC_BRANCH_PREFIX):
         raise ValueError(f"Refusing to push protected/non-sync branch: {branch!r}")
+    if not is_valid_calendar_date(b.removeprefix(SYNC_BRANCH_PREFIX)):
+        raise ValueError(f"Refusing to push sync branch with invalid date: {branch!r}")
 
 
-def _run_git(args: Sequence[str], *, cwd: Path, check: bool = False, timeout: int = 60) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True, timeout=timeout, check=check)
+def _run_git(
+    args: Sequence[str], *, cwd: Path, check: bool = False, timeout: int = 60, auth: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    env = build_github_git_env() if auth else None
+    return subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True, timeout=timeout, check=check, env=env)
 
 
 def _gh_run(args: Sequence[str], *, timeout: int = 30) -> subprocess.CompletedProcess[str]:
@@ -81,11 +84,41 @@ def _extract_synced_shas(text: str) -> set[str]:
     return {m.group(1).lower() for m in SYNCED_TRAILER_RE.finditer(text or "")}
 
 
-def is_main_already_synced(repo_dir: Path, *, main_sha: str, release_sha: str, lookback: int = 50) -> bool:
+def _pr_author_login(pr: Mapping[str, Any]) -> str:
+    for key in ("author", "user"):
+        obj = pr.get(key)
+        if isinstance(obj, Mapping):
+            return str(obj.get("login") or "").strip().lower()
+    return str(pr.get("author_login") or "").strip().lower()
+
+
+def is_trusted_sync_pr_for_main(
+    pr: Mapping[str, Any], *, main_sha: str, trusted_logins: frozenset[str],
+) -> bool:
+    if _pr_author_login(pr) not in trusted_logins:
+        return False
+    norm = main_sha.strip().lower()
+    if norm not in _extract_synced_shas(str(pr.get("body") or "")):
+        return False
+    commits = pr.get("commits")
+    if isinstance(commits, Sequence) and not isinstance(commits, (str, bytes)) and len(commits) > 0:
+        commit_texts = [
+            f"{c.get('messageHeadline') or ''}\n{c.get('messageBody') or ''}\n{c.get('message') or ''}"
+            for c in commits if isinstance(c, Mapping)
+        ]
+        if not any(norm in _extract_synced_shas(t) for t in commit_texts):
+            return False
+    return True
+
+
+def is_main_already_synced(repo_dir: Path, *, main_sha: str, release_sha: str) -> bool:
     if _run_git(["merge-base", "--is-ancestor", main_sha, release_sha], cwd=repo_dir).returncode == 0:
         return True
-    log = _run_git(["log", f"-n{lookback}", "--format=%B", release_sha], cwd=repo_dir)
-    return log.returncode == 0 and main_sha.lower() in _extract_synced_shas(log.stdout)
+    log = _run_git(
+        ["log", f"--grep=Synced-Main-SHA: {main_sha.lower()}", "--fixed-strings", "-n", "1", "--format=%H", release_sha],
+        cwd=repo_dir,
+    )
+    return log.returncode == 0 and bool(log.stdout.strip())
 
 
 def classify_sync_pr_checks(pr: Mapping[str, Any], *, required_checks: Sequence[str]) -> str:
@@ -120,7 +153,8 @@ def classify_sync_pr_checks(pr: Mapping[str, Any], *, required_checks: Sequence[
 def _default_find_open_sync_pr(repo: str, sync_branch: str, active_release_branch: str) -> dict[str, Any] | None:
     proc = _gh_run([
         "pr", "list", "--repo", repo, "--head", sync_branch, "--base", active_release_branch,
-        "--state", "open", "--limit", "5", "--json", "number,body,headRefOid,mergeable,statusCheckRollup",
+        "--state", "open", "--limit", "5",
+        "--json", "number,body,headRefOid,mergeable,statusCheckRollup,author,commits",
     ])
     if proc.returncode != 0:
         raise RuntimeError(f"gh pr list sync PR failed (rc={proc.returncode}): {proc.stderr.strip()[:300]}")
@@ -128,8 +162,11 @@ def _default_find_open_sync_pr(repo: str, sync_branch: str, active_release_branc
     return items[0] if (isinstance(items, list) and items and isinstance(items[0], dict)) else None
 
 
-def _default_merge_sync_pr(repo: str, pr_number: int) -> None:
-    proc = _gh_run(["pr", "merge", str(pr_number), "--repo", repo, "--squash", "--delete-branch"], timeout=60)
+def _default_merge_sync_pr(repo: str, pr_number: int, *, main_sha: str = "") -> None:
+    cmd = ["pr", "merge", str(pr_number), "--repo", repo, "--squash", "--delete-branch"]
+    if main_sha and HEX40_RE.fullmatch(main_sha.strip().lower()):
+        cmd.extend(["--body", f"Automated main-to-release sync.\n\nSynced-Main-SHA: {main_sha.strip().lower()}"])
+    proc = _gh_run(cmd, timeout=60)
     if proc.returncode != 0:
         raise RuntimeError(f"gh pr merge #{pr_number} --squash failed (rc={proc.returncode}): {proc.stderr.strip()[:300]}")
 
@@ -172,7 +209,7 @@ def build_conflict_resolution_prompt(ctx: ConflictContext) -> str:
         "\n### Main Hotfix Diff Context (truncated)", ctx.main_hotfix_diff[:20000], "\n### Conflicted Files",
     ]
     for path, content in sorted(ctx.conflict_files.items()):
-        parts.append(f"--- FILE: {path} ---\n{content[:20000]}")
+        parts.append(f"--- FILE: {path} ---\n{content}")
     return "\n".join(parts)
 
 
@@ -193,13 +230,54 @@ def _extract_json_object(raw: str) -> dict[str, Any]:
 def default_ai_conflict_resolver(ctx: ConflictContext, *, eval_cmd: str, timeout_seconds: int = 600) -> dict[str, str]:
     if not (eval_cmd or "").strip():
         raise RuntimeError("eval_cmd is not configured for AI conflict resolution")
+    proc_env = dict(os.environ)
+    proc_env["AIMBA_EXPECTED_MAIN_SHA"] = ctx.main_sha.strip().lower()
     proc = subprocess.run(
         shlex.split(eval_cmd), input=build_conflict_resolution_prompt(ctx),
-        capture_output=True, text=True, timeout=timeout_seconds, check=False,
+        capture_output=True, text=True, timeout=timeout_seconds, check=False, env=proc_env,
     )
     if proc.returncode != 0:
         raise RuntimeError(f"AI conflict resolver exited {proc.returncode}: {proc.stderr.strip()[:300]}")
     return {str(k): str(v) for k, v in _extract_json_object(proc.stdout)["files"].items()}
+
+
+def _collect_safe_conflict_files(
+    wt_dir: Path, conflict_paths: Sequence[str], *, max_chars: int = MAX_CONFLICT_FILE_CHARS,
+) -> tuple[dict[str, str] | None, str, str]:
+    """Fail-closed preflight for conflicts. Returns (files_map, error_action, detail)."""
+    ls_u = _run_git(["ls-files", "-u", "--", *conflict_paths], cwd=wt_dir)
+    if ls_u.returncode != 0:
+        return None, "unsupported_conflict_type", f"git ls-files -u failed: {ls_u.stderr.strip()[:200]}"
+    stages_by_path: dict[str, dict[str, str]] = {}
+    for line in ls_u.stdout.splitlines():
+        if "\t" not in line:
+            continue
+        meta, rel = line.split("\t", 1)
+        parts = meta.split()
+        if len(parts) >= 3:
+            stages_by_path.setdefault(rel, {})[parts[2]] = parts[0]
+
+    conflict_files: dict[str, str] = {}
+    for rel in conflict_paths:
+        stages = stages_by_path.get(rel, {})
+        if "2" not in stages or "3" not in stages:
+            return None, "unsupported_conflict_type", f"modify/delete or non-content conflict on {rel}"
+        if any(mode not in REGULAR_FILE_MODES for mode in stages.values()):
+            return None, "unsupported_conflict_type", f"non-regular file mode on {rel}: {stages}"
+        fp = wt_dir / rel
+        if fp.is_symlink() or not fp.is_file():
+            return None, "unsupported_conflict_type", f"missing or non-regular file on disk: {rel}"
+        raw = fp.read_bytes()
+        if b"\x00" in raw:
+            return None, "unsupported_conflict_type", f"binary file conflict on {rel}"
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return None, "unsupported_conflict_type", f"non-UTF-8 file conflict on {rel}"
+        if len(text) > max_chars:
+            return None, "conflict_file_too_large", f"{rel} length {len(text)} > {max_chars} chars"
+        conflict_files[rel] = text
+    return conflict_files, "", ""
 
 
 def _apply_and_verify_conflict_resolution(
@@ -252,12 +330,12 @@ def _create_linear_sync_commit(wt_dir: Path, *, release_sha: str, main_sha: str,
 
 def _default_push_sync_branch(wt_dir: Path, *, sync_branch: str, commit_sha: str) -> None:
     _assert_safe_sync_branch(sync_branch)
-    ls = _run_git(["ls-remote", "--heads", "origin", f"refs/heads/{sync_branch}"], cwd=wt_dir)
+    ls = _run_git(["ls-remote", "--heads", "origin", f"refs/heads/{sync_branch}"], cwd=wt_dir, auth=True)
     push_args = ["push"]
     if ls.returncode == 0 and ls.stdout.strip():
         push_args.append(f"--force-with-lease=refs/heads/{sync_branch}:{ls.stdout.strip().split()[0]}")
     push_args.extend(["origin", f"{commit_sha}:refs/heads/{sync_branch}"])
-    proc = _run_git(push_args, cwd=wt_dir, timeout=60)
+    proc = _run_git(push_args, cwd=wt_dir, timeout=60, auth=True)
     if proc.returncode != 0:
         raise RuntimeError(f"git push {sync_branch} failed: {proc.stderr.strip()[:300]}")
 
@@ -269,9 +347,11 @@ def sync_main_to_active_release(
     active_release_branch: str,
     eval_cmd: str = "",
     required_checks: Sequence[str] | None = None,
+    trusted_logins: Sequence[str] | None = None,
+    max_conflict_file_chars: int = MAX_CONFLICT_FILE_CHARS,
     ai_conflict_resolver: Callable[[ConflictContext], Mapping[str, str]] | None = None,
     find_open_sync_pr_fn: Callable[[str, str, str], dict[str, Any] | None] = _default_find_open_sync_pr,
-    merge_sync_pr_fn: Callable[[str, int], None] = _default_merge_sync_pr,
+    merge_sync_pr_fn: Callable[..., None] = _default_merge_sync_pr,
     create_or_update_pr_fn: Callable[..., int] = _default_create_or_update_sync_pr,
     push_sync_branch_fn: Callable[..., None] = _default_push_sync_branch,
     fetch_remote: bool = True,
@@ -281,7 +361,7 @@ def sync_main_to_active_release(
         return MainSyncResult(action="skipped_no_repo_dir", active_release_branch=active_release_branch, sync_branch=sync_branch)
     repo_path = Path(repo_dir)
     if fetch_remote:
-        f = _run_git(["fetch", "origin", "main", active_release_branch], cwd=repo_path, timeout=60)
+        f = _run_git(["fetch", "origin", "main", active_release_branch], cwd=repo_path, timeout=60, auth=True)
         if f.returncode != 0:
             return MainSyncResult(action="fetch_failed", active_release_branch=active_release_branch, sync_branch=sync_branch, detail=f.stderr.strip()[:300])
     main_res = _run_git(["rev-parse", "--verify", "origin/main^{commit}"], cwd=repo_path)
@@ -293,13 +373,14 @@ def sync_main_to_active_release(
     if is_main_already_synced(repo_path, main_sha=main_sha, release_sha=release_sha):
         return MainSyncResult(action="already_synced", active_release_branch=active_release_branch, sync_branch=sync_branch, main_sha=main_sha, release_sha=release_sha)
 
-    req_checks = list(required_checks) if required_checks is not None else list(load_required_checks(Path(_REPO_ROOT)))
+    trusted = resolve_trusted_logins(trusted_logins)
+    req_checks = list(required_checks) if required_checks is not None else list(load_required_checks(repo_path))
     open_pr = find_open_sync_pr_fn(repo, sync_branch, active_release_branch)
-    if open_pr is not None and main_sha in _extract_synced_shas(str(open_pr.get("body") or "")):
+    if open_pr is not None and is_trusted_sync_pr_for_main(open_pr, main_sha=main_sha, trusted_logins=trusted):
         pr_num = int(open_pr["number"])
         state = classify_sync_pr_checks(open_pr, required_checks=req_checks)
         if state == "ready_to_merge":
-            merge_sync_pr_fn(repo, pr_num)
+            merge_sync_pr_fn(repo, pr_num, main_sha=main_sha)
             return MainSyncResult(action="merged", active_release_branch=active_release_branch, sync_branch=sync_branch, main_sha=main_sha, release_sha=release_sha, pr_number=pr_num)
         action = "pr_checks_failed" if state == "failed" else "pr_pending"
         return MainSyncResult(action=action, active_release_branch=active_release_branch, sync_branch=sync_branch, main_sha=main_sha, release_sha=release_sha, pr_number=pr_num)
@@ -318,10 +399,13 @@ def sync_main_to_active_release(
             if not conflict_paths:
                 _run_git(["merge", "--abort"], cwd=wt_dir)
                 return MainSyncResult(action="conflict_resolution_failed", active_release_branch=active_release_branch, sync_branch=sync_branch, main_sha=main_sha, release_sha=release_sha, had_conflicts=True, detail="merge failed with no unmerged file list")
+            conflict_files, err_action, err_detail = _collect_safe_conflict_files(wt_dir, conflict_paths, max_chars=max_conflict_file_chars)
+            if conflict_files is None:
+                _run_git(["merge", "--abort"], cwd=wt_dir)
+                return MainSyncResult(action=err_action, active_release_branch=active_release_branch, sync_branch=sync_branch, main_sha=main_sha, release_sha=release_sha, had_conflicts=True, detail=err_detail)
             ctx = ConflictContext(
                 repo=repo, active_release_branch=active_release_branch, main_sha=main_sha, release_sha=release_sha,
-                conflict_files={p: (wt_dir / p).read_text(encoding="utf-8", errors="replace") for p in conflict_paths if (wt_dir / p).is_file()},
-                main_hotfix_diff=_run_git(["diff", f"{release_sha}...{main_sha}"], cwd=wt_dir).stdout,
+                conflict_files=conflict_files, main_hotfix_diff=_run_git(["diff", f"{release_sha}...{main_sha}"], cwd=wt_dir).stdout,
             )
             resolver = ai_conflict_resolver or (lambda c: default_ai_conflict_resolver(c, eval_cmd=eval_cmd))
             try:
@@ -331,8 +415,11 @@ def sync_main_to_active_release(
                 return MainSyncResult(action="conflict_resolution_failed", active_release_branch=active_release_branch, sync_branch=sync_branch, main_sha=main_sha, release_sha=release_sha, had_conflicts=True, detail=str(exc))
 
         commit_sha = _create_linear_sync_commit(wt_dir, release_sha=release_sha, main_sha=main_sha, active_release_branch=active_release_branch)
-        push_sync_branch_fn(wt_dir, sync_branch=sync_branch, commit_sha=commit_sha)
-        existing_num = int(open_pr["number"]) if open_pr is not None else None
+        try:
+            push_sync_branch_fn(wt_dir, sync_branch=sync_branch, commit_sha=commit_sha)
+        except Exception as exc:
+            return MainSyncResult(action="push_failed", active_release_branch=active_release_branch, sync_branch=sync_branch, main_sha=main_sha, release_sha=release_sha, had_conflicts=had_conflicts, detail=str(exc))
+        existing_num = int(open_pr["number"]) if (open_pr is not None and _pr_author_login(open_pr) in trusted) else None
         pr_num = create_or_update_pr_fn(
             repo, sync_branch=sync_branch, active_release_branch=active_release_branch,
             main_sha=main_sha, had_conflicts=had_conflicts, existing_pr_number=existing_num,
