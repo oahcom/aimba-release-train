@@ -278,93 +278,30 @@ def _poll_job(client, job_id: str, timeout_seconds: int = 1800, sleep_fn=time.sl
     raise RuntimeError(f"so-mcp job {job_id} timed out after {timeout_seconds}s")
 
 
+try:
+    from scripts.ci._chatgpt_eval_dispatch_helpers import (
+        create_and_resolve_session as _create_and_resolve_session,
+        read_full_last_assistant_message as _read_full_last_assistant_message_impl,
+        run_with_retryable_backoff as _run_with_retryable_backoff_impl,
+        send_and_harvest_reply as _send_and_harvest_reply,
+    )
+except ImportError:
+    from _chatgpt_eval_dispatch_helpers import (  # type: ignore[no-redef]
+        create_and_resolve_session as _create_and_resolve_session,
+        read_full_last_assistant_message as _read_full_last_assistant_message_impl,
+        run_with_retryable_backoff as _run_with_retryable_backoff_impl,
+        send_and_harvest_reply as _send_and_harvest_reply,
+    )
+
+
 def _read_full_last_assistant_message(client, conversation_id: str) -> str:
-    first = client.read_session(
+    return _read_full_last_assistant_message_impl(
+        client,
+        conversation_id,
         principal_id=PRINCIPAL_ID,
         tenant_id=TENANT_ID,
-        conversation_id=conversation_id,
-        limit=10,
+        max_pagination_pages=MAX_PAGINATION_PAGES,
     )
-    messages = first.get("messages") or []
-    target = None
-    for msg in reversed(messages):
-        if str(msg.get("role") or "").lower() == "assistant":
-            target = msg
-            break
-    if not target:
-        raise RuntimeError(f"No assistant message harvested for {conversation_id}")
-
-    piece = str(target.get("content") or target.get("text") or "")
-    chunks = [piece]
-    msg_id = target.get("message_id")
-    last_offset = 0
-    page_start = 0
-    pages_fetched = 0
-    next_offset = target.get("next_content_offset")
-
-    while bool(target.get("content_truncated") or target.get("truncated")):
-        if (
-            not msg_id
-            or not isinstance(next_offset, int)
-            or isinstance(next_offset, bool)
-            or next_offset <= last_offset
-        ):
-            raise RuntimeError(
-                f"Incomplete paginated reply for {conversation_id}: "
-                f"invalid/non-advancing next_content_offset={next_offset!r} "
-                f"(last={last_offset})"
-            )
-
-        expected_offset = page_start + len(piece)
-        if next_offset != expected_offset:
-            raise RuntimeError(
-                f"Incomplete paginated reply for {conversation_id}: "
-                f"non-contiguous content offset: "
-                f"next_content_offset={next_offset}, "
-                f"expected_offset={expected_offset}, "
-                f"page_start={page_start}, chunk_length={len(piece)}"
-            )
-
-        if pages_fetched >= MAX_PAGINATION_PAGES:
-            raise RuntimeError(
-                f"Incomplete paginated reply for {conversation_id}: "
-                f"exceeded MAX_PAGINATION_PAGES={MAX_PAGINATION_PAGES}"
-            )
-
-        pages_fetched += 1
-        last_offset = next_offset
-        page_start = next_offset
-
-        page = client.read_session(
-            principal_id=PRINCIPAL_ID,
-            tenant_id=TENANT_ID,
-            conversation_id=conversation_id,
-            limit=1,
-            message_id=msg_id,
-            content_offset=next_offset,
-        )
-
-        p_msgs = page.get("messages") or []
-        if not p_msgs:
-            raise RuntimeError(
-                f"Incomplete paginated reply for {conversation_id}: "
-                f"empty page at content_offset={next_offset}"
-            )
-
-        target = p_msgs[0]
-        piece = str(target.get("content") or target.get("text") or "")
-
-        if not piece:
-            raise RuntimeError(
-                f"Incomplete paginated reply for {conversation_id}: "
-                f"empty content chunk at content_offset={next_offset}"
-            )
-
-        chunks.append(piece)
-        next_offset = target.get("next_content_offset")
-
-    return "".join(chunks)
-
 
 def _resolve_eval_provider(env: dict[str, str]) -> str:
     raw = (env.get("AIMBA_EVAL_PROVIDER") or "chatgpt").strip().lower()
@@ -405,6 +342,33 @@ def _dispatch_gemini_single_turn(
     return cid, "gemini", reply_text
 
 
+def _try_gemini_primary(
+    client,
+    prompt: str,
+    *,
+    fixed_cid: str,
+    send_timeout: int,
+    env: dict[str, str],
+    sleep_fn=time.sleep,
+) -> tuple[str, str, str] | None:
+    provider_mode = _resolve_eval_provider(env)
+    if fixed_cid or provider_mode not in ("gemini", "gemini_with_chatgpt_fallback"):
+        return None
+    try:
+        return _dispatch_gemini_single_turn(
+            client, prompt, send_timeout=send_timeout, env=env, sleep_fn=sleep_fn,
+        )
+    except Exception as exc:
+        if provider_mode == "gemini":
+            raise
+        print(
+            f"chatgpt_eval_dispatch: Gemini provider unavailable ({type(exc).__name__}: {exc}); "
+            "falling back to ChatGPT",
+            file=sys.stderr,
+        )
+        return None
+
+
 def _dispatch_with_retry(
     client,
     prompt: str,
@@ -427,20 +391,11 @@ def _dispatch_with_retry(
             f"hard limit ({prompt_bytes} >= {PROMPT_HARD_BYTE_LIMIT})"
         )
     fixed_cid = (reuse_session_id or "").strip()
-    provider_mode = _resolve_eval_provider(env)
-    if not fixed_cid and provider_mode in ("gemini", "gemini_with_chatgpt_fallback"):
-        try:
-            return _dispatch_gemini_single_turn(
-                client, prompt, send_timeout=send_timeout, env=env, sleep_fn=sleep_fn,
-            )
-        except Exception as exc:
-            if provider_mode == "gemini":
-                raise
-            print(
-                f"chatgpt_eval_dispatch: Gemini provider unavailable ({type(exc).__name__}: {exc}); "
-                "falling back to ChatGPT",
-                file=sys.stderr,
-            )
+    gemini_result = _try_gemini_primary(
+        client, prompt, fixed_cid=fixed_cid, send_timeout=send_timeout, env=env, sleep_fn=sleep_fn,
+    )
+    if gemini_result is not None:
+        return gemini_result
 
     retries = (
         _resolve_outcome_unknown_retries(env)
@@ -457,32 +412,16 @@ def _dispatch_with_retry(
         if max_retryable_retries is None
         else max(0, min(int(max_retryable_retries), MAX_RETRYABLE_ERROR_RETRIES))
     )
-    can_retry_new_session = (not fixed_cid) or allow_new_session_on_retry
-    effective_retries = retries if can_retry_new_session else 0
-
-    def _run_with_retryable_backoff(op_label: str, fn):
-        for retry_idx in range(retryable_retries + 1):
-            try:
-                return fn()
-            except _RetryableJobError as exc:
-                if retry_idx < retryable_retries:
-                    delay = _compute_retryable_delay(
-                        retry_idx, exc.retry_after, retryable_backoff_seconds
-                    )
-                    print(
-                        f"chatgpt_eval_dispatch: retryable {exc.code or 'TRANSIENT'} on {op_label} "
-                        f"(attempt {retry_idx + 1}/{retryable_retries + 1}); "
-                        f"sleeping {delay:.1f}s before retry",
-                        file=sys.stderr,
-                    )
-                    if delay > 0:
-                        sleep_fn(delay)
-                    continue
-                raise RuntimeError(
-                    f"so-mcp {op_label} failed after {retry_idx + 1} attempt(s) "
-                    f"due to retryable {exc.code or 'TRANSIENT'}: {exc}"
-                ) from exc
-        raise RuntimeError(f"so-mcp {op_label} exhausted retryable retries unexpectedly")
+    effective_retries = retries if ((not fixed_cid) or allow_new_session_on_retry) else 0
+    run_retryable = lambda op_label, fn: _run_with_retryable_backoff_impl(
+        op_label,
+        fn,
+        retryable_retries=retryable_retries,
+        retryable_backoff_seconds=retryable_backoff_seconds,
+        retryable_exc_cls=_RetryableJobError,
+        compute_delay_fn=_compute_retryable_delay,
+        sleep_fn=sleep_fn,
+    )
 
     for attempt in range(effective_retries + 1):
         selected_account = _resolve_account(env) if attempt == 0 else DEFAULT_ACCOUNT
@@ -491,59 +430,35 @@ def _dispatch_with_retry(
             if attempt == 0 and fixed_cid:
                 cid = fixed_cid
             else:
-                def _create_once():
-                    c_sub = client.enqueue(
-                        principal_id=PRINCIPAL_ID,
-                        tenant_id=TENANT_ID,
-                        operation="session.create",
-                        arguments={"account": selected_account, "prompt": "ping", "work_item_id": None},
-                        idempotency_key=str(uuid.uuid4()),
-                    )
-                    return _poll_job(client, c_sub["job_id"], timeout_seconds=create_timeout, sleep_fn=sleep_fn)
-
-                c_job = _run_with_retryable_backoff("session.create", _create_once)
-                c_res = c_job.get("result") or {}
-                cid = str(c_res.get("conversation_id") or c_job.get("conversation_id") or "").strip()
-                resolved_acct = str(c_res.get("account") or c_job.get("resolved_account") or "").strip()
-                acct = resolved_acct if (resolved_acct and resolved_acct.lower() != "unknown") else selected_account
-                if not cid:
-                    raise RuntimeError(f"session.create succeeded without conversation_id: {c_job}")
-
-            send_account = acct if (acct and acct.lower() != "unknown") else selected_account
-
-            def _send_once():
-                s_sub = client.enqueue(
-                    principal_id=PRINCIPAL_ID,
-                    tenant_id=TENANT_ID,
-                    operation="session.send",
-                    arguments={
-                        "account": send_account,
-                        "conversation_id": cid,
-                        "prompt": prompt,
-                    },
-                    idempotency_key=str(uuid.uuid4()),
+                cid, acct = _create_and_resolve_session(
+                    client, selected_account,
+                    principal_id=PRINCIPAL_ID, tenant_id=TENANT_ID,
+                    create_timeout=create_timeout, run_retryable_fn=run_retryable,
+                    poll_job_fn=_poll_job, sleep_fn=sleep_fn,
                 )
-                return _poll_job(client, s_sub["job_id"], timeout_seconds=send_timeout, sleep_fn=sleep_fn)
-
-            _run_with_retryable_backoff("session.send", _send_once)
-            reply_text = _read_full_last_assistant_message(client, cid)
+            send_account = acct if (acct and acct.lower() != "unknown") else selected_account
+            reply_text = _send_and_harvest_reply(
+                client, cid, send_account, prompt,
+                principal_id=PRINCIPAL_ID, tenant_id=TENANT_ID,
+                send_timeout=send_timeout, run_retryable_fn=run_retryable,
+                poll_job_fn=_poll_job, read_reply_fn=_read_full_last_assistant_message,
+                sleep_fn=sleep_fn,
+            )
             return cid, acct, reply_text
         except _OutcomeUnknownError as exc:
-            if attempt < effective_retries:
-                print(
-                    f"chatgpt_eval_dispatch: OUTCOME_UNKNOWN on attempt {attempt + 1}/{effective_retries + 1} "
-                    f"(account={acct}); retrying with fresh session",
-                    file=sys.stderr,
-                )
-                if backoff > 0:
-                    sleep_fn(backoff * (attempt + 1))
-                continue
-            raise RuntimeError(
-                f"so-mcp dispatch failed after {attempt + 1} attempt(s) due to OUTCOME_UNKNOWN: {exc}"
-            ) from exc
+            if attempt >= effective_retries:
+                raise RuntimeError(
+                    f"so-mcp dispatch failed after {attempt + 1} attempt(s) due to OUTCOME_UNKNOWN: {exc}"
+                ) from exc
+            print(
+                f"chatgpt_eval_dispatch: OUTCOME_UNKNOWN on attempt {attempt + 1}/{effective_retries + 1} "
+                f"(account={acct}); retrying with fresh session",
+                file=sys.stderr,
+            )
+            if backoff > 0:
+                sleep_fn(backoff * (attempt + 1))
 
     raise RuntimeError("so-mcp dispatch exhausted retries unexpectedly")
-
 
 def main() -> int:
     prompt = sys.stdin.read()
