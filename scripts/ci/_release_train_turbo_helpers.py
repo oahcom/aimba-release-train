@@ -506,13 +506,15 @@ def run_pre_cycle_governance_hooks(
         log_turbo_event("owner_gate_skipped", branch=active_release_branch, reason="no_repo_dir")
     else:
         try:
+            gate_kwargs: dict[str, Any] = {
+                "repo": repo, "active_release_branch": active_release_branch,
+                "eval_cmd": resolved_eval_cmd, "repo_root": sync_repo_dir,
+            }
             if owner_gate_fn is None:
-                from scripts.ci.release_train_pr_owner_gate import scan_release_prs_for_owner_gate
+                from scripts.ci.release_train_pr_owner_gate import default_attempt_state_path, scan_release_prs_for_owner_gate
                 owner_gate_fn = scan_release_prs_for_owner_gate
-            gate_actions = list(owner_gate_fn(
-                repo=repo, active_release_branch=active_release_branch,
-                eval_cmd=resolved_eval_cmd, repo_root=sync_repo_dir,
-            ))
+                gate_kwargs["attempt_state_path"] = default_attempt_state_path()
+            gate_actions = list(owner_gate_fn(**gate_kwargs))
             summary["owner_gate"] = [{"pr": getattr(a, "pr_number", None), "action": getattr(a, "action", str(a))} for a in gate_actions]
             log_turbo_event("owner_gate", branch=active_release_branch, scanned=len(gate_actions))
         except Exception as exc:

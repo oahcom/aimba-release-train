@@ -53,6 +53,8 @@ def _init_test_repos() -> tuple[Path, Path, Path]:
 
 
 class _DummyPhase2GH:
+    repo = "oahcom/AiMemoryBrainArchitecture"
+
     def _git_remote(self, subargs: list[str], *, cwd: str) -> str:
         return _git(Path(cwd), *subargs)
 
@@ -128,8 +130,17 @@ class TestMainSyncLogic(unittest.TestCase):
         )
         self.assertEqual(res.action, "already_synced")
 
-        # phase2.converge_diverged_today_branch MUST recognize Synced-Main-SHA and skip _merge_main_into_today_branch!
-        with mock.patch.object(phase2, "_merge_main_into_today_branch") as merge_mock:
+        # P1-1: has_synced_main_trailer MUST fail-closed (False) when verify_commit_trusted_fn is None!
+        rel_sha_after = _git(self.work, "rev-parse", "origin/release/2026-12-13")
+        self.assertFalse(git_utils.has_synced_main_trailer(str(self.work), rel_sha_after, main_sha))
+
+        # P1-1: phase2 passes REST verifier; when REST rejects -> does NOT skip merge; when REST verifies -> skips merge!
+        with mock.patch.object(msync, "_default_verify_commit_trusted", return_value=False),              mock.patch.object(phase2, "_merge_main_into_today_branch", return_value=True) as merge_mock_reject:
+            converged_reject = phase2.converge_diverged_today_branch(_DummyPhase2GH(), str(self.work), "release/2026-12-13", main_sha)
+        self.assertTrue(converged_reject)
+        merge_mock_reject.assert_called_once()
+
+        with mock.patch.object(msync, "_default_verify_commit_trusted", return_value=True),              mock.patch.object(phase2, "_merge_main_into_today_branch") as merge_mock:
             converged = phase2.converge_diverged_today_branch(_DummyPhase2GH(), str(self.work), "release/2026-12-13", main_sha)
         self.assertFalse(converged)
         merge_mock.assert_not_called()
@@ -340,6 +351,11 @@ class TestMainSyncLogic(unittest.TestCase):
         author_email = _git(self.work, "show", "-s", "--format=%ae", commit_sha)
         self.assertTrue(author_email.endswith("@users.noreply.github.com"))
         self.assertNotIn(".local", author_email)
+        # P2-1: Non-routable or empty AIMBA_SYNC_GIT_EMAIL MUST raise ValueError fail-closed!
+        for bad_email in ("", "   ", "not-an-email", "bot@aimba.local", "x@y.invalid", "x@dev.localhost"):
+            with mock.patch.dict("os.environ", {"AIMBA_SYNC_GIT_EMAIL": bad_email}):
+                with self.assertRaises(ValueError):
+                    msync._create_linear_sync_commit(self.work, release_sha=rel_sha, main_sha=main_sha, active_release_branch="release/2026-12-13")
         _git(self.work, "checkout", "main")
 
         # P2-1: If origin/main advances while ai_conflict_resolver runs, push MUST be aborted with snapshot_drifted!

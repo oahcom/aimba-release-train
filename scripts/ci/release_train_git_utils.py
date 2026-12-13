@@ -44,56 +44,28 @@ def _is_git_ancestor(repo_dir: str, anc: str, desc: str) -> Optional[bool]:
     return None
 
 
-_DEFAULT_TRUSTED_SYNC_AUTHORS = frozenset({"oahcom", "aimba-release-train", "github-actions[bot]"})
-
-
-def resolve_trusted_sync_authors(trusted_authors: Sequence[str] | None = None) -> frozenset[str]:
-    if trusted_authors is not None:
-        return frozenset(x.strip().lower() for x in trusted_authors if x and x.strip())
-    extra: set[str] = set()
-    for var in ("AIMBA_OWNER_GATE_TRUSTED_LOGINS", "AIMBA_SYNC_TRUSTED_AUTHORS"):
-        extra.update(x.strip().lower() for x in (os.environ.get(var) or "").split(",") if x.strip())
-    return _DEFAULT_TRUSTED_SYNC_AUTHORS | extra
-
-
-def is_trusted_sync_commit_author(author_name: str, author_email: str, trusted: frozenset[str]) -> bool:
-    ae = (author_email or "").strip().lower()
-    if ae in trusted:
-        return True
-    if ae.endswith("@users.noreply.github.com"):
-        login = ae[: -len("@users.noreply.github.com")].split("+", 1)[-1]
-        if login in trusted:
-            return True
-    return False
-
-
 def has_synced_main_trailer(
     repo_dir: str,
     release_ref: str,
     main_sha: str,
     *,
-    trusted_authors: Sequence[str] | None = None,
     verify_commit_trusted_fn: Optional[Callable[[str], bool]] = None,
 ) -> bool:
-    """Return True iff `release_ref` has a trusted commit with exact `Synced-Main-SHA` trailer."""
+    """Return True iff `release_ref` has a REST-verified trusted commit with exact `Synced-Main-SHA` trailer."""
     target = (main_sha or "").strip().lower()
-    if not _HEX40_RE.fullmatch(target):
+    if verify_commit_trusted_fn is None or not _HEX40_RE.fullmatch(target):
         return False
-    trusted = resolve_trusted_sync_authors(trusted_authors)
-    proc = _run_git(repo_dir, ["log", "--format=%x1e%H%x1f%an%x1f%ae%x1f%(trailers:key=Synced-Main-SHA,valueonly)", release_ref])
+    proc = _run_git(repo_dir, ["log", "--format=%x1e%H%x1f%(trailers:key=Synced-Main-SHA,valueonly)", release_ref])
     if proc.returncode != 0:
         return False
     for rec in proc.stdout.split("\x1e"):
-        parts = rec.split("\x1f", 3)
-        if len(parts) != 4:
+        parts = rec.split("\x1f", 1)
+        if len(parts) != 2:
             continue
-        commit_sha, an, ae, trailers = parts[0].strip().lower(), parts[1], parts[2], parts[3]
+        commit_sha, trailers = parts[0].strip().lower(), parts[1]
         if not any(ln.strip().lower() == target for ln in trailers.splitlines()):
             continue
-        if verify_commit_trusted_fn is not None:
-            if _HEX40_RE.fullmatch(commit_sha) and verify_commit_trusted_fn(commit_sha):
-                return True
-        elif is_trusted_sync_commit_author(an, ae, trusted):
+        if _HEX40_RE.fullmatch(commit_sha) and verify_commit_trusted_fn(commit_sha):
             return True
     return False
 

@@ -174,7 +174,7 @@ def is_main_already_synced(
     trusted = resolve_trusted_logins(trusted_authors)
     verifier = verify_commit_trusted_fn or ((lambda sha: _default_verify_commit_trusted(repo, sha, trusted)) if repo else None)
     return has_synced_main_trailer(
-        str(repo_dir), release_sha, main_sha, trusted_authors=trusted, verify_commit_trusted_fn=verifier,
+        str(repo_dir), release_sha, main_sha, verify_commit_trusted_fn=verifier,
     )
 
 
@@ -362,12 +362,26 @@ def _apply_and_verify_conflict_resolution(
         raise RuntimeError(f"git diff --cached --check failed: {diff_chk.stdout.strip()[:300]}")
 
 
+_FORBIDDEN_EMAIL_TLDS = (".local", ".invalid", ".localhost")
+
+
+def _validate_sync_git_email(email: str) -> str:
+    clean = (email or "").strip()
+    if not clean or "@" not in clean:
+        raise ValueError(f"Invalid AIMBA_SYNC_GIT_EMAIL: {email!r}")
+    domain = clean.rsplit("@", 1)[1].strip().lower()
+    if not domain or domain == "localhost" or any(domain.endswith(suf) for suf in _FORBIDDEN_EMAIL_TLDS):
+        raise ValueError(f"Refusing non-routable AIMBA_SYNC_GIT_EMAIL: {email!r}")
+    return clean
+
+
 def _create_linear_sync_commit(wt_dir: Path, *, release_sha: str, main_sha: str, active_release_branch: str) -> str:
     tree = _run_git(["write-tree"], cwd=wt_dir)
     if tree.returncode != 0 or not tree.stdout.strip():
         raise RuntimeError(f"git write-tree failed: {tree.stderr.strip()}")
     git_name = (os.environ.get("AIMBA_SYNC_GIT_NAME") or "").strip() or DEFAULT_SYNC_GIT_NAME
-    git_email = (os.environ.get("AIMBA_SYNC_GIT_EMAIL") or "").strip() or DEFAULT_SYNC_GIT_EMAIL
+    raw_email = os.environ.get("AIMBA_SYNC_GIT_EMAIL")
+    git_email = DEFAULT_SYNC_GIT_EMAIL if raw_email is None else _validate_sync_git_email(raw_email)
     msg = f"chore(release-train): sync main ({main_sha[:12]}) into {active_release_branch}\n\nSynced-Main-SHA: {main_sha}\n"
     commit = subprocess.run(
         [

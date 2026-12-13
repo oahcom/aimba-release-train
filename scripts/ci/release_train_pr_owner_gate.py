@@ -13,7 +13,7 @@ Enforces the hard 2-run Owner review cap on open, non-draft PRs targeting `relea
 from __future__ import annotations
 
 import datetime as dt
-import inspect, json, os, re, subprocess, sys
+import inspect, json, os, re, subprocess, sys, tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -385,6 +385,72 @@ def _build_receipt_comment(run: int, head_sha: str, status: str, summary: str) -
     return f"{receipt}\n{titles[status]}\n- Head: `{head_sha[:12]}`{detail}\n"
 
 
+DEFAULT_ATTEMPT_STATE_FILENAME = "pr_owner_gate_attempts.json"
+
+
+def default_attempt_state_path() -> Path:
+    state_dir = (os.environ.get("AIMBA_STATE_DIR") or "/var/lib/aimba-release-train").strip() or "/var/lib/aimba-release-train"
+    return Path(state_dir) / DEFAULT_ATTEMPT_STATE_FILENAME
+
+
+def _load_attempt_state(path: Path) -> dict[str, list[dict[str, Any]]]:
+    if not path.exists():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def _save_attempt_state_atomic(path: Path, data: Mapping[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, sort_keys=True)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _attempt_blocked(path: Path | None, repo: str, pr_number: int, run_number: int, head_sha: str) -> bool:
+    if path is None:
+        return False
+    entries = _load_attempt_state(path).get(f"{repo.lower()}#{pr_number}", [])
+    if not isinstance(entries, list):
+        return False
+    if len(entries) >= MAX_OWNER_GATE_RUNS:
+        return True
+    return any(isinstance(e, Mapping) and int(e.get("run") or 0) == run_number and str(e.get("head") or "").lower() == head_sha for e in entries)
+
+
+def _record_attempt(path: Path | None, repo: str, pr_number: int, run_number: int, head_sha: str) -> None:
+    if path is None:
+        return
+    state = _load_attempt_state(path)
+    key = f"{repo.lower()}#{pr_number}"
+    entries = state.get(key)
+    if not isinstance(entries, list):
+        entries = []
+    entries.append({"run": run_number, "head": head_sha})
+    state[key] = entries
+    _save_attempt_state_atomic(path, state)
+
+
+def _safe_remove_retry_label(remove_retry_label_fn: Callable[[str, int], None], repo: str, pr_number: int) -> None:
+    try:
+        remove_retry_label_fn(repo, pr_number)
+    except Exception as exc:
+        print(f"[owner-gate] WARNING: PR #{pr_number} remove retry label failed safely: {exc}", file=sys.stderr)
+
+
 def evaluate_pr_owner_gate(
     repo: str,
     pr: Mapping[str, Any],
@@ -393,6 +459,7 @@ def evaluate_pr_owner_gate(
     trusted_logins: frozenset[str],
     eval_cmd: str = "",
     repo_root: Path = Path(_REPO_ROOT),
+    attempt_state_path: Path | None = None,
     run_owner_review_fn: Callable[..., OwnerReviewOutcome] = _default_run_owner_review,
     post_comment_fn: Callable[[str, int, str], None] = _default_post_pr_comment,
     rerun_pr_gate_fn: Callable[..., int] = _default_rerun_failed_pr_gate,
@@ -408,6 +475,9 @@ def evaluate_pr_owner_gate(
     latest = receipts[-1] if receipts else None
 
     if run_count == 0:
+        if _attempt_blocked(attempt_state_path, repo, pr_number, 1, head_sha):
+            return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="attempt_already_recorded", run_number=1)
+        _record_attempt(attempt_state_path, repo, pr_number, 1, head_sha)
         try:
             outcome = run_owner_review_fn(repo, pr, eval_cmd=eval_cmd, repo_root=repo_root)
         except Exception as exc:
@@ -428,16 +498,22 @@ def evaluate_pr_owner_gate(
     if run_count == 1:
         if not has_explicit_retry_trigger(pr, comments, after_receipt=latest, trusted_logins=trusted_logins):
             return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="awaiting_explicit_retry", run_number=1, status=latest.status)
+        if _attempt_blocked(attempt_state_path, repo, pr_number, 2, head_sha):
+            _safe_remove_retry_label(remove_retry_label_fn, repo, pr_number)
+            return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="attempt_already_recorded", run_number=2)
+        _record_attempt(attempt_state_path, repo, pr_number, 2, head_sha)
         try:
-            outcome = run_owner_review_fn(repo, pr, eval_cmd=eval_cmd, repo_root=repo_root)
-        except Exception as exc:
-            print(f"[owner-gate] WARNING: PR #{pr_number} run 2 failed safely: {exc}", file=sys.stderr)
-            return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="error", run_number=1, detail=str(exc))
-        post_comment_fn(repo, pr_number, _build_receipt_comment(2, head_sha, outcome.status, outcome.summary))
-        remove_retry_label_fn(repo, pr_number)
-        if outcome.status == "passed":
-            _safe_rerun_pr_gate(rerun_pr_gate_fn, repo, head_sha, pr_number)
-        return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="reviewed_run2", run_number=2, status=outcome.status)
+            try:
+                outcome = run_owner_review_fn(repo, pr, eval_cmd=eval_cmd, repo_root=repo_root)
+            except Exception as exc:
+                print(f"[owner-gate] WARNING: PR #{pr_number} run 2 failed safely: {exc}", file=sys.stderr)
+                return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="error", run_number=1, detail=str(exc))
+            post_comment_fn(repo, pr_number, _build_receipt_comment(2, head_sha, outcome.status, outcome.summary))
+            if outcome.status == "passed":
+                _safe_rerun_pr_gate(rerun_pr_gate_fn, repo, head_sha, pr_number)
+            return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="reviewed_run2", run_number=2, status=outcome.status)
+        finally:
+            _safe_remove_retry_label(remove_retry_label_fn, repo, pr_number)
 
     # Hard cap reached (run_count >= 2) and latest.status == "changes_requested": strictly 0 AI calls.
     if head_sha == latest.head:
@@ -456,6 +532,7 @@ def scan_release_prs_for_owner_gate(
     active_release_branch: str | None = None,
     eval_cmd: str = "",
     repo_root: Path = Path(_REPO_ROOT),
+    attempt_state_path: Path | None = None,
     trusted_logins: Sequence[str] | None = None,
     list_prs_fn: Callable[[str, str | None], Sequence[Mapping[str, Any]]] = _default_list_open_prs,
     get_comments_fn: Callable[[str, int], Sequence[Mapping[str, Any]]] = _default_get_pr_comments,
@@ -473,7 +550,7 @@ def scan_release_prs_for_owner_gate(
         try:
             act = evaluate_pr_owner_gate(
                 repo, pr, comments=get_comments_fn(repo, pr_number), trusted_logins=trusted,
-                eval_cmd=eval_cmd, repo_root=repo_root, run_owner_review_fn=run_owner_review_fn,
+                eval_cmd=eval_cmd, repo_root=repo_root, attempt_state_path=attempt_state_path, run_owner_review_fn=run_owner_review_fn,
                 post_comment_fn=post_comment_fn, rerun_pr_gate_fn=rerun_pr_gate_fn,
                 remove_retry_label_fn=remove_retry_label_fn,
             )

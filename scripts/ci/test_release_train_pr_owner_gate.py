@@ -318,5 +318,57 @@ class TestOwnerGateStateMachineAndContracts(unittest.TestCase):
         self.assertNotIn(receipt, gate.strip_markdown_non_prose(body_code_indent))
 
 
+    def test_persistent_attempt_idempotency_prevents_retry_loop_on_error_and_cleans_label(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            state_path = Path(td) / "pr_owner_gate_attempts.json"
+            ai_calls: list[int] = []
+            removed_labels: list[int] = []
+
+            # Cycle 1 (Run 1): run_owner_review_fn raises -> recorded before dispatch.
+            act1 = gate.evaluate_pr_owner_gate(
+                "oahcom/AiMemoryBrainArchitecture", _make_pr(401, head_sha=SHA_A),
+                comments=[], trusted_logins=frozenset({"oahcom"}), attempt_state_path=state_path,
+                run_owner_review_fn=lambda *_a, **_k: (ai_calls.append(1), (_ for _ in ()).throw(RuntimeError("timeout")))[1],
+                post_comment_fn=lambda *_a: None,
+            )
+            self.assertEqual(act1.action, "error")
+            self.assertEqual(len(ai_calls), 1)
+
+            # Cycle 2 (Run 1): still 0 receipts on GitHub -> MUST NOT dispatch AI again!
+            act2 = gate.evaluate_pr_owner_gate(
+                "oahcom/AiMemoryBrainArchitecture", _make_pr(401, head_sha=SHA_A),
+                comments=[], trusted_logins=frozenset({"oahcom"}), attempt_state_path=state_path,
+                run_owner_review_fn=lambda *_a, **_k: (ai_calls.append(2), gate.OwnerReviewOutcome("passed"))[1],
+                post_comment_fn=lambda *_a: None,
+            )
+            self.assertEqual(act2.action, "attempt_already_recorded")
+            self.assertEqual(len(ai_calls), 1)
+
+            # Cycle 3 (Run 2): post_comment_fn raises -> retry label STILL removed in finally, attempt recorded!
+            pr_run2 = _make_pr(402, head_sha=SHA_B, labels=[gate.RETRY_LABEL])
+            comments_run2 = [_comment(gate.format_owner_gate_receipt(1, SHA_A, "changes_requested"))]
+            with self.assertRaises(RuntimeError):
+                gate.evaluate_pr_owner_gate(
+                    "oahcom/AiMemoryBrainArchitecture", pr_run2,
+                    comments=comments_run2, trusted_logins=frozenset({"oahcom"}), attempt_state_path=state_path,
+                    run_owner_review_fn=lambda *_a, **_k: (ai_calls.append(3), gate.OwnerReviewOutcome("passed"))[1],
+                    post_comment_fn=lambda *_a: (_ for _ in ()).throw(RuntimeError("comment 502")),
+                    remove_retry_label_fn=lambda _r, n: removed_labels.append(n),
+                )
+            self.assertEqual(removed_labels, [402])
+            self.assertEqual(len(ai_calls), 2)
+
+            # Cycle 4 (Run 2): next cycle sees persisted attempt -> 0 AI calls!
+            act4 = gate.evaluate_pr_owner_gate(
+                "oahcom/AiMemoryBrainArchitecture", pr_run2,
+                comments=comments_run2, trusted_logins=frozenset({"oahcom"}), attempt_state_path=state_path,
+                run_owner_review_fn=lambda *_a, **_k: (ai_calls.append(4), gate.OwnerReviewOutcome("passed"))[1],
+                post_comment_fn=lambda *_a: None,
+                remove_retry_label_fn=lambda _r, n: removed_labels.append(n),
+            )
+            self.assertEqual(act4.action, "attempt_already_recorded")
+            self.assertEqual(len(ai_calls), 2)
+
+
 if __name__ == "__main__":
     unittest.main()
