@@ -5,7 +5,6 @@ from __future__ import annotations
 import unittest
 
 from scripts.ci.release_train import READY_LABEL
-from scripts.ci.test_release_train import _ev_comment
 
 
 class ReleaseTrainStagingAndOwnerRoutingTests(unittest.TestCase):

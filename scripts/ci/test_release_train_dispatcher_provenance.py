@@ -11,10 +11,10 @@ from scripts.ci.test_release_train import _ev_comment
 
 class ReleaseTrainDispatcherProvenanceTests(unittest.TestCase):
     def test_r15a_p1_02_dispatcher_path_enforces_sqlite_provenance_fail_closed(self) -> None:
-        import hashlib, json, sqlite3, subprocess, tempfile
+        import hashlib, sqlite3, subprocess, tempfile
         from pathlib import Path
         from unittest import mock
-        from scripts.ci.release_train import CandidatePR, GitHubCLI, REQUIRED_CHECKS, run_release_train
+        from scripts.ci.release_train import GitHubCLI, run_release_train
 
         w_sid = "11111111-1111-4111-8111-111111111111"
         r1_sid = "22222222-2222-4222-8222-222222222222"
@@ -128,7 +128,7 @@ class ReleaseTrainDispatcherProvenanceTests(unittest.TestCase):
             self.assertFalse(res["promoted"])
 
     def test_r16_a03_owner_sqlite_enforces_exact_prompt_sha256_and_baseline_prompt(self) -> None:
-        import hashlib, json, sqlite3, tempfile
+        import hashlib, sqlite3, tempfile
         from pathlib import Path
         from scripts.ci.release_approval import OwnerApproval
         from scripts.ci.release_train import verify_owner_session_in_sqlite

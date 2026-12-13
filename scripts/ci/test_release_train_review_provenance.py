@@ -11,7 +11,7 @@ from scripts.ci.test_release_train import _ev_comment
 
 class ReleaseTrainReviewProvenanceTests(unittest.TestCase):
     def test_r8_missing_raw_reply_fails_closed_and_verified_sources_pass(self) -> None:
-        import hashlib, json, sqlite3, tempfile
+        import hashlib, sqlite3, tempfile
         from pathlib import Path
         from scripts.ci.release_train import make_sqlite_session_verifier
 
@@ -79,7 +79,7 @@ class ReleaseTrainReviewProvenanceTests(unittest.TestCase):
             self.assertFalse(ok_neg)
 
     def test_r9_global_conflict_code_fence_and_latest_turn_and_mandatory_session_db(self) -> None:
-        import hashlib, json, os, sqlite3, tempfile
+        import hashlib, sqlite3, tempfile
         from pathlib import Path
         from unittest import mock
         from scripts.ci.release_train import (
