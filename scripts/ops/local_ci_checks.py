@@ -11,12 +11,13 @@ import os
 from pathlib import Path
 import re
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
 import time
 from typing import Callable, Iterator, Mapping, Sequence
+
+from local_ci_stream import StreamSink, collect_process_output
 
 DEFAULT_TIMEOUT_SECONDS = 300
 RED_REQUIRED_MERGES_SINCE = "2026-11-29T10:57:57Z"
@@ -132,8 +133,9 @@ class CheckResult:
     alert_deduped: bool = False
     degraded: bool = False
     degraded_reason: str = ""
-    stdout_full: str = field(default="", repr=False, compare=False)
-    stderr_full: str = field(default="", repr=False, compare=False)
+    pf_summary_drift: bool = field(default=False, repr=False, compare=False)
+    pf_degraded_seen: bool = field(default=False, repr=False, compare=False)
+    pf_unverifiable_seen: bool = field(default=False, repr=False, compare=False)
 
     def to_report_dict(self) -> dict[str, object]:
         return {
@@ -263,26 +265,6 @@ def build_subprocess_env(extra_env: Mapping[str, str], *, prefer_admin_token: bo
     return env
 
 
-def _kill_process_group(pid: int, sig: int) -> None:
-    try:
-        os.killpg(pid, sig)
-    except OSError:
-        pass
-
-
-def _terminate_process_group(proc: subprocess.Popen[str]) -> tuple[str, str]:
-    """Terminate an entire process group: SIGTERM -> grace wait -> SIGKILL."""
-    _kill_process_group(proc.pid, signal.SIGTERM)
-    try:
-        out, err = proc.communicate(timeout=TERM_GRACE_SECONDS)
-        return out or "", err or ""
-    except subprocess.TimeoutExpired:
-        _kill_process_group(proc.pid, signal.SIGKILL)
-        out, err = proc.communicate()
-        proc.wait()
-        return out or "", err or ""
-
-
 def _is_transient_network_error(stdout: str, stderr: str) -> bool:
     combined = f"{stdout}\n{stderr}"
     if TRANSIENT_HTTP_STATUS_RE.search(combined):
@@ -293,37 +275,44 @@ def _is_transient_network_error(stdout: str, stderr: str) -> bool:
 
 def _execute_check_once(
     spec: CheckSpec, work_dir: Path, env: dict[str, str], timeout_seconds: int
-) -> tuple[CheckResult, str, str]:
+) -> tuple[CheckResult, bool]:
     started = time.monotonic()
-    keep_full = spec.name == "protection-fingerprint"
+    scan_pf = spec.name == "protection-fingerprint"
     try:
         proc = subprocess.Popen(
             list(spec.cmd), cwd=str(work_dir), env=env,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, errors="replace", start_new_session=True,
         )
     except OSError as exc:
         err = str(exc)
         return CheckResult(
             spec.name, list(spec.cmd), False, 127, round(time.monotonic() - started, 3),
-            stderr_tail=err[-SUMMARY_SNIPPET_CHARS:], stderr_full=err if keep_full else "",
-        ), "", err
-    try:
-        stdout, stderr = proc.communicate(timeout=timeout_seconds)
-        out_s, err_s = stdout or "", stderr or ""
-        return CheckResult(
-            spec.name, list(spec.cmd), proc.returncode == 0, proc.returncode,
-            round(time.monotonic() - started, 3),
-            stdout_tail=out_s[-SUMMARY_SNIPPET_CHARS:], stderr_tail=err_s[-SUMMARY_SNIPPET_CHARS:],
-            stdout_full=out_s if keep_full else "", stderr_full=err_s if keep_full else "",
-        ), out_s, err_s
-    except subprocess.TimeoutExpired:
-        stdout, stderr = _terminate_process_group(proc)
-        err_s = stderr or f"Timed out after {timeout_seconds}s"
-        return CheckResult(
-            spec.name, list(spec.cmd), False, 124, round(time.monotonic() - started, 3),
-            stdout_tail=stdout[-SUMMARY_SNIPPET_CHARS:], stderr_tail=err_s[-SUMMARY_SNIPPET_CHARS:],
-            timed_out=True, stdout_full=stdout if keep_full else "", stderr_full=err_s if keep_full else "",
-        ), stdout, err_s
+            stderr_tail=err[-SUMMARY_SNIPPET_CHARS:],
+        ), _is_transient_network_error("", err)
+    sink_kw = dict(
+        tail_chars=SUMMARY_SNIPPET_CHARS,
+        transient_matcher=lambda text: _is_transient_network_error(text, ""),
+        scan_protection=scan_pf,
+        drift_re=PROTECTION_FINGERPRINT_DRIFT_RE,
+        violation_marker=PROTECTION_FINGERPRINT_VIOLATION_MARKER,
+        degraded_marker=PROTECTION_FINGERPRINT_DEGRADED_MARKER,
+    )
+    out_sink, err_sink = StreamSink(**sink_kw), StreamSink(**sink_kw)
+    timed_out, rc = collect_process_output(
+        proc, timeout_seconds, grace_seconds=TERM_GRACE_SECONDS, out_sink=out_sink, err_sink=err_sink,
+    )
+    out_tail, err_tail = out_sink.finish(), err_sink.finish()
+    if timed_out and not err_tail:
+        err_tail = f"Timed out after {timeout_seconds}s"[-SUMMARY_SNIPPET_CHARS:]
+    return CheckResult(
+        spec.name, list(spec.cmd), (not timed_out) and rc == 0, rc,
+        round(time.monotonic() - started, 3),
+        stdout_tail=out_tail, stderr_tail=err_tail, timed_out=timed_out,
+        pf_summary_drift=out_sink.pf_summary_drift or err_sink.pf_summary_drift,
+        pf_degraded_seen=out_sink.pf_degraded_seen or err_sink.pf_degraded_seen,
+        pf_unverifiable_seen=out_sink.pf_unverifiable_seen or err_sink.pf_unverifiable_seen,
+    ), (out_sink.transient_error or err_sink.transient_error)
 
 
 def run_single_check(
@@ -343,10 +332,8 @@ def run_single_check(
     attempts = max(1, 1 + max_transient_retries)
     res: CheckResult | None = None
     for attempt in range(attempts):
-        res, out_s, err_s = _execute_check_once(spec, work_dir, env, timeout_seconds)
-        if res.ok or res.timed_out or attempt + 1 >= attempts:
-            break
-        if not _is_transient_network_error(out_s, err_s):
+        res, is_transient = _execute_check_once(spec, work_dir, env, timeout_seconds)
+        if res.ok or res.timed_out or attempt + 1 >= attempts or not is_transient:
             break
         sleep_fn(retry_backoff_seconds)
     assert res is not None
@@ -579,10 +566,12 @@ def is_degraded_no_admin_token(res: CheckResult, env: Mapping[str, str] | None =
     source = os.environ if env is None else env
     if (source.get("REPO_ADMIN_TOKEN") or "").strip() or (source.get("PROTECTION_FINGERPRINT_TOKEN") or "").strip():
         return False
-    combined = f"{res.stdout_full or res.stdout_tail}\n{res.stderr_full or res.stderr_tail}"
-    if PROTECTION_FINGERPRINT_DRIFT_RE.search(combined) or PROTECTION_FINGERPRINT_VIOLATION_MARKER in combined:
+    combined = f"{res.stdout_tail}\n{res.stderr_tail}"
+    if res.pf_summary_drift or PROTECTION_FINGERPRINT_DRIFT_RE.search(combined) or PROTECTION_FINGERPRINT_VIOLATION_MARKER in combined:
         return False
-    return PROTECTION_FINGERPRINT_DEGRADED_MARKER in combined and "unverifiable" in combined.lower()
+    has_degraded = res.pf_degraded_seen or (PROTECTION_FINGERPRINT_DEGRADED_MARKER in combined)
+    has_unverifiable = res.pf_unverifiable_seen or ("unverifiable" in combined.lower())
+    return has_degraded and has_unverifiable
 
 
 def summarize_audit_counts(results: Sequence[CheckResult], *, dry_run: bool) -> tuple[str, int, int, int]:

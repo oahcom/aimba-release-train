@@ -325,7 +325,9 @@ def read_origin_main_required_checks_raw(repo_root: Path) -> Optional[str]:
     if verify.returncode != 0:
         err = (verify.stderr or "").strip()
         if (verify.returncode == 1 and not err) or (
-            verify.returncode == 128 and "not a git repository" in err.lower()
+            verify.returncode == 128
+            and "not a git repository" in err.lower()
+            and not os.path.lexists(repo_root / ".git")
         ):
             return None
         detail = err or (verify.stdout or "").strip() or f"exit_code={verify.returncode}"
