@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 from unittest import mock
 
+from scripts.ci import _release_train_integration_helpers as int_helpers
 from scripts.ci import release_train as rt
 from scripts.ci.release_train_integration import (
     audit_integrated_commits,
@@ -154,8 +155,13 @@ class RetroactiveAttestationUnitAndGitTests(unittest.TestCase):
             "<!-- aimba-retroactive-attestation: {not json} -->",
             f"```markdown\n{_attestation_block([good_sha])}\n```",
             f"Inline example `{_attestation_block([good_sha])}` only",
-            # One valid + one malformed block -> Fail-Closed entire PR
+            # One valid + one malformed block -> Fail-Closed entire carrier
             f"{_attestation_block([good_sha])}\n{_attestation_block(['deadbeef'])}",
+            f"{_attestation_block([good_sha])}\n<!-- aimba-retroactive-attestation: not-braces -->",
+            f"{_attestation_block([good_sha])}\n<!-- aimba-retroactive-attestation: [1, 2] -->",
+            f"{_attestation_block([good_sha])}\n<!-- aimba-retroactive-attestation: {{\"version\": 1",
+            f"{_attestation_block([good_sha])}\naimba-retroactive-attestation: malformed",
+            f'<!-- AIMBA-RETROACTIVE-ATTESTATION: {{"version": 1, "attested_commits": ["{good_sha}"]}} -->',
         ]
         for body in bad_bodies:
             with self.subTest(body=body):
@@ -189,7 +195,11 @@ class RetroactiveAttestationUnitAndGitTests(unittest.TestCase):
         self.repo.git("checkout", self.repo.today)
         evil_sha = self.repo.make_evil_merge_from_main(main2, "resolved.txt", "conflict resolution\n")
         missing_ev_sha = self.repo.commit("ev.txt", "ev\n", "fix: missing evidence (#201)")
-        attest_sha = self.repo.commit("attest.txt", "attested\n", "chore(audit): retroactive attestation (#202)")
+        attest_msg = (
+            "chore(audit): retroactive attestation (#202)\n\n"
+            f"Audited historical commits.\n{_attestation_block([direct_sha, evil_sha, missing_ev_sha], reason='retro-audit')}"
+        )
+        attest_sha = self.repo.commit("attest.txt", "attested\n", attest_msg)
 
         pr_meta = {
             201: self.repo.make_pr_meta(201, missing_ev_sha, title="fix: missing evidence"),
@@ -197,7 +207,7 @@ class RetroactiveAttestationUnitAndGitTests(unittest.TestCase):
                 202,
                 attest_sha,
                 title="chore(audit): retroactive attestation",
-                body=f"Audited historical commits.\n{_attestation_block([direct_sha, evil_sha, missing_ev_sha], reason='retro-audit')}",
+                body="Mutable PR body intentionally without attestation block.",
             ),
         }
 
@@ -231,7 +241,18 @@ class RetroactiveAttestationUnitAndGitTests(unittest.TestCase):
     def test_negative_attestation_rejections_fail_closed(self) -> None:
         self.repo.git("checkout", "-b", self.repo.today)
         direct_sha = self.repo.commit("direct.txt", "d\n", "chore: direct push")
-        attest_sha = self.repo.commit("att.txt", "a\n", "chore: attest (#301)")
+        self.repo.git("checkout", "-b", "branch-no-msg-attest")
+        no_msg_attest_sha = self.repo.commit("att_nom.txt", "nm\n", "chore: merged PR without commit attestation (#302)")
+        self.repo.git("checkout", self.repo.today)
+        # Create future_sha on a side branch? No, create attest_sha first then future_sha so future_sha is NOT ancestor of attest_sha.
+        # Put valid attestation for direct_sha and a non-ancestor SHA in attest_sha's immutable commit message.
+        # We compute future_sha after attest_sha; also test a random non-ancestor SHA in commit message.
+        non_ancestor_sha = "f" * 40
+        attest_sha = self.repo.commit(
+            "att.txt",
+            "a\n",
+            f"chore: attest (#301)\n\n{_attestation_block([direct_sha, non_ancestor_sha])}",
+        )
         future_sha = self.repo.commit("future.txt", "f\n", "chore: future direct push")
 
         # 1) Attesting PR missing evidence -> rejected
@@ -277,19 +298,23 @@ class RetroactiveAttestationUnitAndGitTests(unittest.TestCase):
         self.assertEqual([x["commit"]["sha"] for x in v3], [direct_sha, attest_sha])
         self.assertEqual([x["commit"]["sha"] for x in u3], [future_sha])
 
-        # 4) Attestation only in PR comments (forged commenter) -> rejected
-        meta_comment_only = self.repo.make_pr_meta(
-            301, attest_sha, body="no attestation here",
+        # 4) Post-merge edit of mutable PR body (or PR comments) without commit message attestation -> rejected
+        meta_mutable_body_only = self.repo.make_pr_meta(
+            302, no_msg_attest_sha,
+            body=_attestation_block([direct_sha], reason="post-merge body edit"),
             comments=[{"body": _attestation_block([direct_sha])}],
         )
         v4, u4 = audit_integrated_commits(
-            [{"sha": direct_sha, "subject": "chore: direct push"}, {"sha": attest_sha, "subject": "chore: attest (#301)"}],
-            lambda n: meta_comment_only if n == 301 else None,
+            [
+                {"sha": direct_sha, "subject": "chore: direct push"},
+                {"sha": no_msg_attest_sha, "subject": "chore: merged PR without commit attestation (#302)"},
+            ],
+            lambda n: meta_mutable_body_only if n == 302 else None,
             lambda _m: (True, "ok"),
             repo_dir=str(self.repo.work),
             integration_branch=self.repo.today,
         )
-        self.assertEqual([x["commit"]["sha"] for x in v4], [attest_sha])
+        self.assertEqual([x["commit"]["sha"] for x in v4], [no_msg_attest_sha])
         self.assertEqual([x["commit"]["sha"] for x in u4], [direct_sha])
 
         # 5) repo_dir=None -> cannot prove Git ancestry -> Fail-Closed rejected
@@ -307,7 +332,11 @@ class RetroactiveAttestationUnitAndGitTests(unittest.TestCase):
         self.repo.git("checkout", "-b", self.repo.today)
         c401 = self.repo.commit("feat.txt", "feat\n", "feat: normal (#401)")
         direct_sha = self.repo.commit("ci-fix.txt", "ci\n", "chore(ci): direct push")
-        c402 = self.repo.commit("attest.txt", "ok\n", "chore: attest direct push (#402)")
+        c402 = self.repo.commit(
+            "attest.txt",
+            "ok\n",
+            f"chore: attest direct push (#402)\n\n{_attestation_block([direct_sha], reason='audited direct push')}",
+        )
         self.repo.git("push", "origin", self.repo.today)
         self.repo.git("checkout", "main")
 
@@ -357,7 +386,11 @@ class RetroactiveAttestationUnitAndGitTests(unittest.TestCase):
         self.repo.git("checkout", self.repo.today)
         self.repo.git("merge", "--no-ff", "main", "-m", "merge main into release/2026-12-14")
         direct_sha = self.repo.commit("ci-fix.txt", "ci\n", "chore(ci): direct push")
-        c412 = self.repo.commit("attest.txt", "ok\n", "chore: attest direct push (#412)")
+        c412 = self.repo.commit(
+            "attest.txt",
+            "ok\n",
+            f"chore: attest direct push (#412)\n\n{_attestation_block([direct_sha], reason='audited direct push')}",
+        )
         self.repo.git("push", "origin", self.repo.today)
         self.repo.git("checkout", "main")
 
@@ -427,6 +460,90 @@ class RetroactiveAttestationUnitAndGitTests(unittest.TestCase):
         proc = subprocess.run(["git", "cat-file", "-e", f"{base_sha}:ejected.txt"], cwd=self.repo.work, capture_output=True)
         self.assertNotEqual(proc.returncode, 0)
 
+
+    def test_is_strict_git_ancestor_handles_timeout_and_oserror_fail_closed(self) -> None:
+        self.repo.git("checkout", "-b", self.repo.today)
+        direct_sha = self.repo.commit("d.txt", "d\n", "chore: direct")
+        attest_sha = self.repo.commit(
+            "a.txt",
+            "a\n",
+            f"chore: attest (#601)\n\n{_attestation_block([direct_sha])}",
+        )
+        for exc in (subprocess.TimeoutExpired(cmd=["git"], timeout=60), OSError("git unavailable")):
+            with self.subTest(exc=type(exc).__name__):
+                with mock.patch("scripts.ci._release_train_integration_helpers.subprocess.run", side_effect=exc):
+                    self.assertFalse(int_helpers._is_strict_git_ancestor(str(self.repo.work), direct_sha, attest_sha))
+
+        meta = self.repo.make_pr_meta(601, attest_sha, title="chore: attest")
+        orig_run = subprocess.run
+
+        def _timeout_merge_base(cmd: Any, *args: Any, **kwargs: Any) -> Any:
+            if isinstance(cmd, list) and "merge-base" in cmd:
+                raise subprocess.TimeoutExpired(cmd=cmd, timeout=60)
+            return orig_run(cmd, *args, **kwargs)
+
+        with mock.patch("scripts.ci._release_train_integration_helpers.subprocess.run", side_effect=_timeout_merge_base):
+            verified, unverified = audit_integrated_commits(
+                [
+                    {"sha": direct_sha, "subject": "chore: direct"},
+                    {"sha": attest_sha, "subject": "chore: attest (#601)"},
+                ],
+                lambda n: meta if n == 601 else None,
+                lambda _m: (True, "ok"),
+                repo_dir=str(self.repo.work),
+                integration_branch=self.repo.today,
+            )
+        self.assertEqual([x["commit"]["sha"] for x in verified], [attest_sha])
+        self.assertEqual([x["commit"]["sha"] for x in unverified], [direct_sha])
+
+    def test_chained_attestation_a_attests_b_b_attests_c_is_rejected(self) -> None:
+        self.repo.git("checkout", "-b", self.repo.today)
+        sha_c = self.repo.commit("c.txt", "c\n", "chore: unverified C")
+        sha_b = self.repo.commit(
+            "b.txt",
+            "b\n",
+            f"chore: unverified B attesting C (#701)\n\n{_attestation_block([sha_c], reason='chain attempt')}",
+        )
+        sha_a = self.repo.commit(
+            "a.txt",
+            "a\n",
+            f"chore: verified A attesting B (#702)\n\n{_attestation_block([sha_b], reason='attest B only')}",
+        )
+        pr_meta = {
+            701: self.repo.make_pr_meta(701, sha_b, title="chore: unverified B attesting C"),
+            702: self.repo.make_pr_meta(702, sha_a, title="chore: verified A attesting B"),
+        }
+
+        def _verify(meta: Dict[str, Any]) -> tuple[bool, str]:
+            if meta.get("number") == 702:
+                return True, "valid dual-engine evidence"
+            return False, "missing AIMBA_REVIEW_EVIDENCE"
+
+        commits = [
+            {"sha": sha_c, "subject": "chore: unverified C"},
+            {"sha": sha_b, "subject": "chore: unverified B attesting C (#701)"},
+            {"sha": sha_a, "subject": "chore: verified A attesting B (#702)"},
+        ]
+        verified, unverified = audit_integrated_commits(
+            commits,
+            lambda n: pr_meta.get(n),
+            _verify,
+            repo_dir=str(self.repo.work),
+            integration_branch=self.repo.today,
+        )
+        self.assertEqual([x["commit"]["sha"] for x in verified], [sha_b, sha_a])
+        self.assertEqual([x["commit"]["sha"] for x in unverified], [sha_c])
+
+        # Even if apply_retroactive_pr_attestations is invoked again, retroactively-promoted B cannot attest C
+        verified_2, unverified_2 = int_helpers.apply_retroactive_pr_attestations(
+            verified,
+            unverified,
+            repo_dir=str(self.repo.work),
+            commit_order={sha_c: 0, sha_b: 1, sha_a: 2},
+            append_verified_via_fn=lambda rec, m: rec.__setitem__("verified_via", m),
+        )
+        self.assertEqual([x["commit"]["sha"] for x in verified_2], [sha_b, sha_a])
+        self.assertEqual([x["commit"]["sha"] for x in unverified_2], [sha_c])
 
 if __name__ == "__main__":
     unittest.main()

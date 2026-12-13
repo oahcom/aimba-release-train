@@ -12,6 +12,10 @@ _RELEASE_BRANCH_DATE_RE = re.compile(r"release/([0-9]{4}-[0-9]{2}-[0-9]{2})")
 _LOWER_HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 _FENCED_CODE_RE = re.compile(r"(?ms)^[ \t]*(`{3,}|~{3,})[^\n]*\n.*?^[ \t]*\1[ \t]*$")
 _INLINE_CODE_RE = re.compile(r"`[^`\n]*`")
+_RETROACTIVE_ATTESTATION_MARKER_RE = re.compile(
+    r"<!--\s*aimba-retroactive-attestation\b|aimba-retroactive-attestation\s*:",
+    re.IGNORECASE,
+)
 _RETROACTIVE_ATTESTATION_RE = re.compile(
     r"<!--\s*aimba-retroactive-attestation\s*:\s*(\{.*?\})\s*-->",
     re.DOTALL,
@@ -358,17 +362,22 @@ def diagnose_nonstandard_pr_bases(
     return report
 
 
-def parse_retroactive_attestation_commits(body: Any) -> frozenset[str]:
-    """Parse strict 40-char lowercase hex commit SHAs from PR body attestation blocks.
+def parse_retroactive_attestation_commits(carrier: Any) -> frozenset[str]:
+    """Parse strict 40-char lowercase hex commit SHAs from immutable commit-message attestation blocks.
 
-    Fail-Closed: returns an empty frozenset if any attestation block in ``body``
-    is malformed, has unsupported keys/version, or contains a non-40-lowercase-hex SHA.
+    Fail-Closed: scans all ``aimba-retroactive-attestation`` declarations (including
+    non-JSON, non-``{...}``, or truncated blocks) and returns an empty frozenset if
+    any declaration in ``carrier`` is malformed, has unsupported keys/version, or
+    contains a non-40-lowercase-hex SHA.
     """
-    if not isinstance(body, str) or "aimba-retroactive-attestation" not in body:
+    if not isinstance(carrier, str) or "aimba-retroactive-attestation" not in carrier.lower():
         return frozenset()
-    cleaned = _INLINE_CODE_RE.sub("", _FENCED_CODE_RE.sub("", body))
+    cleaned = _INLINE_CODE_RE.sub("", _FENCED_CODE_RE.sub("", carrier))
+    marker_matches = _RETROACTIVE_ATTESTATION_MARKER_RE.findall(cleaned)
+    if not marker_matches:
+        return frozenset()
     matches = _RETROACTIVE_ATTESTATION_RE.findall(cleaned)
-    if not matches:
+    if len(matches) != len(marker_matches):
         return frozenset()
     attested: set[str] = set()
     for raw_json in matches:
@@ -398,22 +407,54 @@ def parse_retroactive_attestation_commits(body: Any) -> frozenset[str]:
 def _is_strict_git_ancestor(repo_dir: str, ancestor_sha: str, descendant_sha: str) -> bool:
     if ancestor_sha == descendant_sha:
         return False
-    proc = subprocess.run(
-        ["git", "merge-base", "--is-ancestor", ancestor_sha, descendant_sha],
-        cwd=repo_dir,
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=60,
-    )
+    try:
+        proc = subprocess.run(
+            ["git", "merge-base", "--is-ancestor", ancestor_sha, descendant_sha],
+            cwd=repo_dir,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return False
     return proc.returncode == 0
+
+
+def _read_git_commit_message(repo_dir: str, commit_sha: str) -> Optional[str]:
+    try:
+        proc = subprocess.run(
+            ["git", "show", "-s", "--format=%B", commit_sha],
+            cwd=repo_dir,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return proc.stdout
+
+
+def _is_retroactively_promoted(item: Mapping[str, Any]) -> bool:
+    if item.get("attested_by_pr") is not None:
+        return True
+    verified_via = str(item.get("verified_via") or "")
+    methods = {part.strip().lower() for part in verified_via.split("+") if part.strip()}
+    return "retroactive_pr_attestation" in methods
 
 
 def _collect_verified_attestors(
     verified: Sequence[Mapping[str, Any]],
+    *,
+    repo_dir: Optional[str] = None,
 ) -> List[Tuple[int, str, frozenset[str]]]:
     attestors: List[Tuple[int, str, frozenset[str]]] = []
     for item in verified:
+        if _is_retroactively_promoted(item):
+            continue
         pr_num = item.get("pr_number")
         meta = item.get("pr_meta")
         commit = item.get("commit")
@@ -424,7 +465,14 @@ def _collect_verified_attestors(
         merge_sha = str(merge_obj.get("oid") or "").strip().lower() if isinstance(merge_obj, Mapping) else ""
         if str(meta.get("state") or "").upper() != "MERGED" or not meta.get("mergedAt") or merge_sha != v_sha:
             continue
-        attested = parse_retroactive_attestation_commits(meta.get("body"))
+        raw_message = commit.get("message") if isinstance(commit, Mapping) else None
+        if isinstance(raw_message, str) and raw_message.strip():
+            commit_message: Optional[str] = raw_message
+        elif repo_dir:
+            commit_message = _read_git_commit_message(repo_dir, v_sha)
+        else:
+            commit_message = None
+        attested = parse_retroactive_attestation_commits(commit_message)
         if attested:
             attestors.append((pr_num, v_sha, attested))
     return attestors
@@ -441,7 +489,7 @@ def apply_retroactive_pr_attestations(
     """Promote unverified historical commits covered by a later verified merged PR attestation."""
     if not (unverified and verified and repo_dir):
         return list(verified), list(unverified)
-    attestors = _collect_verified_attestors(verified)
+    attestors = _collect_verified_attestors(verified, repo_dir=repo_dir)
     if not attestors:
         return list(verified), list(unverified)
     promoted: List[Dict[str, Any]] = []
