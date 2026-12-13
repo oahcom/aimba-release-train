@@ -557,7 +557,8 @@ class TestPROwnerGateReusableReceipts(unittest.TestCase):
 
             # Simulate clock advancing so only 8.0s remain before failover_deadline
             budget_sec = gemini_receipts.MAX_GEMINI_FAILOVER_BUDGET_MS / 1000.0
-            ticks = iter([1000.0, 1000.0 + budget_sec - 8.0, 1000.0 + budget_sec - 8.0])
+            t_rem8 = 1000.0 + budget_sec - 8.0
+            ticks = iter([1000.0])
             observed_timeouts: list[float] = []
 
             class _FakeResp:
@@ -583,7 +584,7 @@ class TestPROwnerGateReusableReceipts(unittest.TestCase):
                         "AIMBA_GEMINI_TIMEOUT_MS": "120000",
                     },
                     probe_fn=lambda u: {"ok": True, "url": u, "instanceId": u},
-                    clock_fn=lambda: next(ticks),
+                    clock_fn=lambda: next(ticks, t_rem8),
                 )
             self.assertEqual(len(observed_timeouts), 1)
             self.assertLessEqual(observed_timeouts[0], 8.0)

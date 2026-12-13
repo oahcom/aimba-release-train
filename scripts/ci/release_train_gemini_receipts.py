@@ -455,14 +455,21 @@ def post_gemini_bridge_send(
     mode: str = "task",
     timeout_ms: int = DEFAULT_GEMINI_TIMEOUT_MS,
     socket_timeout_seconds: Optional[float] = None,
+    deadline_monotonic: Optional[float] = None,
+    clock_fn: Callable[[], float] = time.monotonic,
 ) -> Dict[str, Any]:
     default_socket_timeout = (timeout_ms / 1000.0) + 30.0
+    effective_socket_timeout = default_socket_timeout
     if socket_timeout_seconds is not None:
         if float(socket_timeout_seconds) <= 0.0:
             raise TimeoutError("Gemini bridge socket timeout budget exhausted")
-        effective_socket_timeout = min(default_socket_timeout, float(socket_timeout_seconds))
-    else:
-        effective_socket_timeout = default_socket_timeout
+        effective_socket_timeout = min(effective_socket_timeout, float(socket_timeout_seconds))
+    abs_deadline = float(deadline_monotonic) if deadline_monotonic is not None else None
+    if abs_deadline is not None:
+        remaining = abs_deadline - clock_fn()
+        if remaining <= 0.0:
+            raise TimeoutError("Gemini bridge wall-clock deadline exhausted before send")
+        effective_socket_timeout = min(effective_socket_timeout, remaining)
     body = json.dumps(
         {"prompt": prompt, "mode": mode, "model": model, "newChat": True, "timeoutMs": timeout_ms},
         ensure_ascii=False,
@@ -471,7 +478,9 @@ def post_gemini_bridge_send(
     try:
         with _no_proxy_opener().open(req, timeout=effective_socket_timeout) as resp:
             status = getattr(resp, "status", 200)
-            raw = resp.read().decode("utf-8", errors="replace")
+            raw = _read_response_with_deadline(
+                resp, deadline_monotonic=abs_deadline, clock_fn=clock_fn,
+            ).decode("utf-8", errors="replace")
     except urllib.error.HTTPError as exc:
         _read_http_error_body(exc)
         raise
@@ -486,6 +495,55 @@ def post_gemini_bridge_send(
             detail = ": ".join(p for p in (code, err) if p) or "empty reply"
         raise RuntimeError(f"Gemini bridge /send failed or empty reply: {detail}")
     return payload
+
+
+def _set_response_socket_timeout(resp: Any, timeout: float) -> None:
+    for candidate in (
+        getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None),
+        getattr(getattr(getattr(getattr(resp, "fp", None), "fp", None), "raw", None), "_sock", None),
+        getattr(getattr(resp, "fp", None), "_sock", None),
+        getattr(resp, "_sock", None),
+    ):
+        if candidate is not None and hasattr(candidate, "settimeout"):
+            try:
+                candidate.settimeout(timeout)
+                return
+            except OSError:
+                pass
+
+
+def _read_response_with_deadline(
+    resp: Any, *, deadline_monotonic: Optional[float], clock_fn: Callable[[], float],
+) -> bytes:
+    if deadline_monotonic is None:
+        return resp.read()
+    read_fn = getattr(resp, "read1", None) or resp.read
+    accepts_size = True
+    try:
+        accepts_size = bool(inspect.signature(read_fn).parameters)
+    except (TypeError, ValueError):
+        accepts_size = True
+    chunks: List[bytes] = []
+    def _abort_timeout() -> None:
+        try:
+            resp.close()
+        except Exception:
+            pass
+        raise TimeoutError("Gemini bridge response read exceeded wall-clock deadline")
+    while True:
+        remaining = deadline_monotonic - clock_fn()
+        if remaining <= 0.0:
+            _abort_timeout()
+        _set_response_socket_timeout(resp, remaining)
+        chunk = read_fn(65536) if accepts_size else read_fn()
+        if clock_fn() > deadline_monotonic:
+            _abort_timeout()
+        if not chunk:
+            break
+        chunks.append(chunk)
+        if not accepts_size:
+            break
+    return b"".join(chunks)
 
 
 def receipts_db_path_for(session_db: Path) -> Path:
@@ -689,10 +747,13 @@ def dispatch_gemini_bridge_with_receipt(
                 }
                 try:
                     send_params = inspect.signature(send_fn).parameters
-                    if "socket_timeout_seconds" in send_params or any(
-                        p.kind == inspect.Parameter.VAR_KEYWORD for p in send_params.values()
-                    ):
+                    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in send_params.values())
+                    if "socket_timeout_seconds" in send_params or has_var_kw:
                         send_kw["socket_timeout_seconds"] = remaining_ms / 1000.0
+                    if "deadline_monotonic" in send_params or has_var_kw:
+                        send_kw["deadline_monotonic"] = deadline
+                    if clock_fn is not time.monotonic and ("clock_fn" in send_params or has_var_kw):
+                        send_kw["clock_fn"] = clock_fn
                 except (TypeError, ValueError):
                     pass
                 cand_payload = send_fn(candidate_url, **send_kw)

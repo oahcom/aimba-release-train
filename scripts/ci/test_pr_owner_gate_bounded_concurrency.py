@@ -540,7 +540,7 @@ class TestPROwnerGateBoundedConcurrency(unittest.TestCase):
             ]
             with mock.patch.object(gate.subprocess, "run", side_effect=_fake_subproc_git), \
                  mock.patch.object(pr_preflight_cli, "build_preflight_plan", side_effect=_fake_plan):
-                # Attempt 1 (exit 5): transient -> rolled back (1/2)
+                # Attempt 1 (exit 5): transient -> rolled back (1/1 per MAX_TRANSIENT_ROLLBACKS_PER_ATTEMPT)
                 a1 = gate.evaluate_pr_owner_gate(
                     "oahcom/AiMemoryBrainArchitecture", pr, comments=[], trusted_logins=frozenset({"oahcom"}),
                     eval_cmd=cmds[0], repo_root=td_path, attempt_state_path=attempt_state,
@@ -550,7 +550,7 @@ class TestPROwnerGateBoundedConcurrency(unittest.TestCase):
                 raw1 = json.loads(attempt_state.read_text(encoding="utf-8"))
                 self.assertNotIn("oahcom/aimemorybrainarchitecture#201", raw1)
 
-                # Attempt 2 (exit 7): transient -> rolled back (2/2)
+                # Attempt 2 (exit 7): transient rollback cap (1/1) reached -> kept locked Fail-Closed!
                 a2 = gate.evaluate_pr_owner_gate(
                     "oahcom/AiMemoryBrainArchitecture", pr, comments=[], trusted_logins=frozenset({"oahcom"}),
                     eval_cmd=cmds[1], repo_root=td_path, attempt_state_path=attempt_state,
@@ -558,25 +558,27 @@ class TestPROwnerGateBoundedConcurrency(unittest.TestCase):
                 )
                 self.assertEqual(a2.action, "error")
                 raw2 = json.loads(attempt_state.read_text(encoding="utf-8"))
-                self.assertNotIn("oahcom/aimemorybrainarchitecture#201", raw2)
+                self.assertIn("oahcom/aimemorybrainarchitecture#201", raw2)
 
-                # Attempt 3 (503): transient rollback cap (2/2) reached -> kept locked Fail-Closed!
+                # Attempt 3: blocked as attempt_already_recorded (0 AI calls)
                 a3 = gate.evaluate_pr_owner_gate(
-                    "oahcom/AiMemoryBrainArchitecture", pr, comments=[], trusted_logins=frozenset({"oahcom"}),
-                    eval_cmd=cmds[2], repo_root=td_path, attempt_state_path=attempt_state,
-                    session_db=td_path / "missing.sqlite3",
-                )
-                self.assertEqual(a3.action, "error")
-                raw3 = json.loads(attempt_state.read_text(encoding="utf-8"))
-                self.assertIn("oahcom/aimemorybrainarchitecture#201", raw3)
-
-                # Attempt 4: blocked as attempt_already_recorded (0 AI calls)
-                a4 = gate.evaluate_pr_owner_gate(
                     "oahcom/AiMemoryBrainArchitecture", pr, comments=[], trusted_logins=frozenset({"oahcom"}),
                     eval_cmd=cmds[0], repo_root=td_path, attempt_state_path=attempt_state,
                     session_db=td_path / "missing.sqlite3",
                 )
-                self.assertEqual(a4.action, "attempt_already_recorded")
+                self.assertEqual(a3.action, "attempt_already_recorded")
+
+                # Verify exit 7 and HTTP 503 also roll back on fresh PRs
+                for extra_num, extra_cmd in ((203, cmds[1]), (204, cmds[2])):
+                    extra_pr = _make_pr(extra_num, head_sha=HEAD_SHA_1)
+                    a_extra = gate.evaluate_pr_owner_gate(
+                        "oahcom/AiMemoryBrainArchitecture", extra_pr, comments=[], trusted_logins=frozenset({"oahcom"}),
+                        eval_cmd=extra_cmd, repo_root=td_path, attempt_state_path=attempt_state,
+                        session_db=td_path / "missing.sqlite3",
+                    )
+                    self.assertEqual(a_extra.action, "error")
+                    raw_extra = json.loads(attempt_state.read_text(encoding="utf-8"))
+                    self.assertNotIn(f"oahcom/aimemorybrainarchitecture#{extra_num}", raw_extra)
 
                 # Non-transient error (401 Unauthorized) locks immediately on 1st failure (no rollback)
                 pr_nt = _make_pr(202, head_sha=HEAD_SHA_2)
@@ -913,6 +915,82 @@ class TestPROwnerGateBoundedConcurrency(unittest.TestCase):
             # TimeoutExpired is transient -> attempt reservation rolled back cleanly
             raw = json.loads(attempt_state.read_text(encoding="utf-8"))
             self.assertNotIn("oahcom/aimemorybrainarchitecture#401", raw)
+
+    def test_p2_01_slow_drip_http_response_aborts_at_wall_clock_deadline_without_failover(self) -> None:
+        """P2-01: Real loopback slow-drip 200 OK (0.15s/chunk over 1.5s) aborts at wall-clock deadline with 0 retries/failover."""
+        counts = {"primary": 0}
+        lock = threading.Lock()
+        full_body = json.dumps({"ok": True, "reply": "X" * 200, "conversationId": "c-slow"}).encode("utf-8")
+
+        class _SlowDripHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, _fmt: str, *_args: Any) -> None: return
+            def do_GET(self) -> None:
+                body = json.dumps({"ok": True, "extensionConnected": True, "instanceId": "drip-1", "liveClients": 5, "idleClients": 5, "inFlight": 0}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                if length > 0:
+                    self.rfile.read(length)
+                with lock:
+                    counts["primary"] += 1
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(full_body)))
+                self.end_headers()
+                self.wfile.flush()
+                step = max(1, len(full_body) // 10)
+                try:
+                    for off in range(0, len(full_body), step):
+                        time.sleep(0.15)
+                        self.wfile.write(full_body[off : off + step])
+                        self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    return
+
+        backup_state = _FakeGeminiBridgeState()
+        primary_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _SlowDripHandler)
+        primary_url = f"http://127.0.0.1:{primary_srv.server_address[1]}"
+        threading.Thread(target=primary_srv.serve_forever, daemon=True).start()
+        backup_srv, backup_url, _ = _start_fake_bridge(backup_state)
+        try:
+            # 1) Direct post_gemini_bridge_send must abort near deadline (~0.45s < 1.0s), NOT wait 1.5s
+            t0 = time.monotonic()
+            with self.assertRaises(TimeoutError):
+                gemini_receipts.post_gemini_bridge_send(
+                    primary_url, prompt="ping", timeout_ms=5000, socket_timeout_seconds=5.0, deadline_monotonic=t0 + 0.45,
+                )
+            self.assertLess(time.monotonic() - t0, 1.0)
+            # 2) dispatch_gemini_bridge_with_receipt must abort near deadline with 0 retries & 0 cross-node failover
+            with lock:
+                counts["primary"] = 0
+            with tempfile.TemporaryDirectory() as td:
+                session_db = Path(td) / "work-items.sqlite3"
+                session_db.write_bytes(b"")
+                os.chmod(session_db, 0o600)
+                calls, base_t = [0], time.monotonic()
+                def _shifted_clock() -> float:
+                    calls[0] += 1
+                    return base_t if calls[0] <= 2 else time.monotonic() + 5.0
+                t1 = time.monotonic()
+                with mock.patch.object(gemini_receipts, "MAX_GEMINI_FAILOVER_BUDGET_MS", 5450):
+                    with self.assertRaises(RuntimeError) as ctx:
+                        gemini_receipts.dispatch_gemini_bridge_with_receipt(
+                            "ping", session_db=session_db, env={"AIMBA_GEMINI_BRIDGE_URLS": f"{primary_url},{backup_url}"}, clock_fn=_shifted_clock,
+                        )
+                self.assertLess(time.monotonic() - t1, 1.0)
+                self.assertIn("aborted failover", str(ctx.exception))
+                with lock:
+                    self.assertEqual(counts["primary"], 1)
+                with backup_state.lock:
+                    self.assertEqual(backup_state.send_count, 0)
+        finally:
+            for srv in (primary_srv, backup_srv):
+                srv.shutdown()
+                srv.server_close()
 
 
 if __name__ == "__main__":

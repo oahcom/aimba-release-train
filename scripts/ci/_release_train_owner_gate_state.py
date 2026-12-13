@@ -187,7 +187,9 @@ class _SubmitStaggerGate:
 def is_transient_dispatch_result(res: Mapping[str, Any]) -> bool:
     rc = res.get("returncode")
     if isinstance(rc, int) and not isinstance(rc, bool) and rc == 0:
-        return False
+        if res.get("validation_ok"):
+            return False
+        return re.search(r"outcome_unknown", str(res.get("validation_reason") or ""), re.IGNORECASE) is not None
     stderr = str(res.get("stderr") or "")
     stdout = str(res.get("stdout") or "")
     reason = str(res.get("validation_reason") or "")
@@ -212,6 +214,8 @@ def is_transient_dispatch_result(res: Mapping[str, Any]) -> bool:
                 and _OWNER_NON_TRANSIENT_ERROR_RE.search(drift_combined) is None
                 and _NON_TRANSIENT_DISPATCH_EXTRA_RE.search(drift_combined) is None
             )
+        if rc == 124:
+            return _OWNER_NON_TRANSIENT_ERROR_RE.search(combined) is None and _NON_TRANSIENT_DISPATCH_EXTRA_RE.search(combined) is None
     if not combined:
         return False
     if (

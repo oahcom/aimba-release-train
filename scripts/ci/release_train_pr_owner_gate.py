@@ -478,7 +478,7 @@ def _default_run_owner_review(
             if stderr_excerpt:
                 detail = f"{detail} | stderr={stderr_excerpt}"
             failed_entries.append((key, res, f"{key}: {detail}"))
-            if rc == 0:
+            if rc == 0 and not _is_transient_dispatch_result(res):
                 reason = str(res.get("validation_reason") or f"invalid/unknown verdict {raw_verdict!r}")
                 protocol_bug_diagnostics.append(
                     build_unknown_bug_diagnostic(
@@ -517,25 +517,14 @@ def _default_run_owner_review(
         joined = "; ".join(d for _, _, d in failed_entries)
         if all_transient and not has_business_reject:
             raise TransientOwnerReviewError(f"PR #{pr_number} dispatch failed: {joined}")
-        if protocol_bug_diagnostics:
-            parts = [f"{d['owner'] or 'UNKNOWN'}[{d['bug_code']}]: {d['reason']}" for d in protocol_bug_diagnostics]
-            raise OwnerReviewProtocolBugError(
-                f"PR #{pr_number} owner review protocol BUG (verdict=UNKNOWN): {'; '.join(parts)}",
-                pr_number=pr_number,
-                bug_diagnostics=protocol_bug_diagnostics,
-                bug_code=protocol_bug_diagnostics[0]["bug_code"],
-            )
-        raise RuntimeError(f"PR #{pr_number} dispatch failed: {joined}")
+        if not protocol_bug_diagnostics:
+            raise RuntimeError(f"PR #{pr_number} dispatch failed: {joined}")
     if protocol_bug_diagnostics:
         parts = [f"{d['owner'] or 'UNKNOWN'}[{d['bug_code']}]: {d['reason']}" for d in protocol_bug_diagnostics]
         raise OwnerReviewProtocolBugError(
             f"PR #{pr_number} owner review protocol BUG (verdict=UNKNOWN): {'; '.join(parts)}",
-            pr_number=pr_number,
-            bug_diagnostics=protocol_bug_diagnostics,
-            bug_code=protocol_bug_diagnostics[0]["bug_code"],
+            pr_number=pr_number, bug_diagnostics=protocol_bug_diagnostics, bug_code=protocol_bug_diagnostics[0]["bug_code"],
         )
-    if transient_errors:
-        raise TransientOwnerReviewError("; ".join(transient_errors))
     if pr_preflight_cli._dispatch_succeeded(results):
         return OwnerReviewOutcome(
             status="passed",
