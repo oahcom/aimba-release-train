@@ -49,7 +49,7 @@ class ReleaseApprovalContractV2TestCase(unittest.TestCase):
             self.assertNotIn("不得声称 GitHub 事件或 Ubuntu Runner 可以调用 ChatGPT", content)
 
     def test_build_prompt_prepends_global_contract_v2_from_trusted_ref(self) -> None:
-        import json, subprocess, tempfile
+        import json, tempfile
 
         # Real repo working tree prepends actual Global Contract v2
         prompt_real = ra.build_owner_review_prompt(
