@@ -27,6 +27,7 @@ from release_train_issue_close import (
     _is_permanent_missing_issue_error,
     _parse_closing_issue_refs,
     _url_matches_target_repo,
+    extract_issue_numbers_from_text,
     extract_linked_issue_numbers,
     make_github_issue_verifier,
     verify_pr_issue_binding,
@@ -881,6 +882,60 @@ class TestPrIssueBindingUnit(unittest.TestCase):
             )
             self.assertEqual([p.number for p in replayed], [701])
             self.assertEqual([e["number"] for e in ejected], [702])
+
+
+class TestPrIssueBindingHardeningRegressions(unittest.TestCase):
+    def test_verify_pr_issue_binding_strict_verifier_fail_closed_on_truthy_and_exception(self) -> None:
+        def _raising_verifier(_n: int) -> Any:
+            raise RuntimeError("boom")
+
+        for label, bad_verifier in (
+            ("truthy_str_false", lambda _n: ("false", "x")),
+            ("truthy_int_one", lambda _n: (1, "x")),
+            ("bare_true", lambda _n: True),
+            ("raising_exception", _raising_verifier),
+        ):
+            with self.subTest(label=label):
+                ok, reason = verify_pr_issue_binding(
+                    pr_number=500,
+                    body="Closes #101",
+                    repo_name=REPO,
+                    issue_verifier=bad_verifier,  # type: ignore[arg-type]
+                )
+                self.assertFalse(ok)
+                self.assertIn("linked_issue_not_found_or_is_pr", reason)
+
+    def test_github_api_verifier_rejects_boolean_number_true_for_issue_1(self) -> None:
+        gh = GitHubCLI(REPO)
+        with mock.patch.object(gh, "_run_with_transient_retry", return_value=json.dumps({"number": True, "state": "open"})):
+            verifier = make_github_issue_verifier(gh)
+            assert verifier is not None
+            self.assertEqual(verifier(1), (False, "number_mismatch"))
+
+    def test_markdown_strip_fenced_html_comment_and_unclosed_inline_backtick(self) -> None:
+        # Fenced code block containing <!-- must not swallow subsequent prose
+        body_fence_comment = "```html\n<!--\n```\nCloses #201\n```html\n-->\n```\n"
+        self.assertEqual(extract_linked_issue_numbers("", body_fence_comment, repo_name=REPO, pr_number=500), [201])
+
+        # Unclosed inline backtick must fail-closed to end-of-line without swallowing next line
+        body_unclosed_tick = "Example `Closes #105\nCloses #202\n"
+        self.assertEqual(extract_linked_issue_numbers("", body_unclosed_tick, repo_name=REPO, pr_number=500), [202])
+        self.assertEqual(extract_linked_issue_numbers("", "Example `Closes #105", repo_name=REPO, pr_number=500), [])
+
+    def test_issue_184_and_192_parsers_are_canonical_and_consistent(self) -> None:
+        body = (
+            "<!-- Refs #901 -->\n"
+            "```\nFixes #902\n```\n"
+            "Unclosed `Closes #903\n"
+            "Refs #401\n"
+            "- Related issue(s): #402, other/repo#999\n"
+            "| #403 | YES | evidence.md |\n"
+        )
+        self.assertEqual(
+            extract_linked_issue_numbers("", body, repo_name=REPO, pr_number=500),
+            extract_issue_numbers_from_text(body, exclude_pr=500, repo_name=REPO),
+        )
+        self.assertEqual(extract_issue_numbers_from_text(body, exclude_pr=500, repo_name=REPO), [401, 402, 403])
 
 
 if __name__ == "__main__":
