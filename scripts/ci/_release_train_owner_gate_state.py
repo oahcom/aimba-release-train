@@ -26,6 +26,8 @@ MAX_ALLOWED_TIME_BUDGET_SECONDS = 3600
 TIME_BUDGET_SECONDS_ENV = "AIMBA_OWNER_GATE_TIME_BUDGET_SECONDS"
 DEFAULT_OWNER_GATE_DISPATCH_TIMEOUT_SECONDS = 7200
 MAX_OWNER_GATE_DISPATCH_TIMEOUT_SECONDS = 86400
+MAX_TRANSIENT_ROLLBACKS_PER_ATTEMPT = 2
+TRANSIENT_ROLLBACKS_STATE_KEY = "_transient_rollbacks"
 
 
 def default_attempt_state_path() -> Path:
@@ -212,3 +214,60 @@ def release_reserved_attempt_with_lock(
             _save_attempt_state_atomic(path, raw)
     except (OSError, json.JSONDecodeError, TimeoutError) as exc:
         print(f"[owner-gate] WARNING: release attempt {key} run {run_number} failed: {exc}", file=sys.stderr)
+def release_reserved_attempt_on_transient_error_with_lock(
+    path: Path | None, repo: str, pr_number: int, run_number: int, head_sha: str,
+    *, lock_fn: Callable[..., Any], max_rollbacks: int = MAX_TRANSIENT_ROLLBACKS_PER_ATTEMPT,
+) -> bool:
+    """Atomically roll back a reserved attempt on transient error up to max_rollbacks; fail-closed once cap reached."""
+    if max_rollbacks <= 0:
+        return False
+    if path is None:
+        return True
+    if not path.exists():
+        return False
+    head_lc = head_sha.lower()
+    key = f"{repo.lower()}#{pr_number}"
+    rb_key = f"{key}:{run_number}:{head_lc}"
+    try:
+        with lock_fn(path, timeout_seconds=15.0):
+            if not path.exists():
+                return False
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                return False
+            entries = raw.get(key)
+            if not isinstance(entries, list):
+                return False
+            kept = [
+                e for e in entries
+                if not (isinstance(e, Mapping) and _entry_run_int(e.get("run")) == run_number and str(e.get("head") or "").lower() == head_lc)
+            ]
+            if len(kept) == len(entries):
+                return False
+            raw_rb = raw.get(TRANSIENT_ROLLBACKS_STATE_KEY)
+            if raw_rb is not None and not isinstance(raw_rb, dict):
+                print(f"[owner-gate] WARNING: invalid {TRANSIENT_ROLLBACKS_STATE_KEY} in {path} (fail-closed)", file=sys.stderr)
+                return False
+            rb_map: dict[str, int] = dict(raw_rb) if isinstance(raw_rb, dict) else {}
+            try:
+                prior_count = int(rb_map.get(rb_key, 0))
+            except (TypeError, ValueError):
+                return False
+            if prior_count >= max_rollbacks:
+                print(
+                    f"[owner-gate] WARNING: transient rollback cap reached for {rb_key} "
+                    f"({prior_count}/{max_rollbacks}); keeping attempt reservation fail-closed",
+                    file=sys.stderr,
+                )
+                return False
+            rb_map[rb_key] = prior_count + 1
+            raw[TRANSIENT_ROLLBACKS_STATE_KEY] = rb_map
+            if kept:
+                raw[key] = kept
+            else:
+                raw.pop(key, None)
+            _save_attempt_state_atomic(path, raw)
+            return True
+    except (OSError, json.JSONDecodeError, TimeoutError) as exc:
+        print(f"[owner-gate] WARNING: transient rollback for {rb_key} failed (fail-closed): {exc}", file=sys.stderr)
+        return False

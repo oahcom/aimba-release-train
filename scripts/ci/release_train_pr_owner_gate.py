@@ -36,10 +36,12 @@ from scripts.ci._release_train_owner_gate_state import (
     MAX_ALLOWED_TIME_BUDGET_SECONDS,
     MAX_OWNER_GATE_DISPATCH_TIMEOUT_SECONDS,
     MAX_PRS_PER_CYCLE_ENV,
+    MAX_TRANSIENT_ROLLBACKS_PER_ATTEMPT,
     TIME_BUDGET_SECONDS_ENV,
     _entry_run_int,
     _save_attempt_state_atomic,
     default_attempt_state_path,
+    release_reserved_attempt_on_transient_error_with_lock,
     release_reserved_attempt_with_lock,
     resolve_max_prs_per_cycle,
     resolve_owner_gate_dispatch_timeout,
@@ -95,10 +97,20 @@ def resolve_trusted_logins(trusted_logins: Sequence[str] | None = None) -> froze
 
 
 def _pr_has_conflict(pr: Mapping[str, Any]) -> bool:
-    if pr.get("mergeable") is False:
+    mergeable = pr.get("mergeable")
+    if mergeable is False:
+        return True
+    if isinstance(mergeable, str) and mergeable.strip().upper() == "CONFLICTING":
         return True
     state = str(pr.get("mergeable_state") or pr.get("mergeStateStatus") or "").strip().lower()
     return state in ("dirty", "conflicting")
+
+
+def _is_transient_owner_review_error(exc: BaseException) -> bool:
+    return (
+        isinstance(exc, (TimeoutError, subprocess.TimeoutExpired, ConnectionError))
+        or getattr(exc, "transient", False) is True
+    )
 
 
 def _pr_scan_priority(pr: Mapping[str, Any]) -> int:
@@ -298,9 +310,86 @@ def _normalize_rest_pr(raw: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+_OPEN_PRS_GRAPHQL_QUERY = """
+query($owner: String!, $name: String!, $baseRefName: String, $endCursor: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequests(
+      states: OPEN
+      baseRefName: $baseRefName
+      orderBy: {field: CREATED_AT, direction: DESC}
+      first: 100
+      after: $endCursor
+    ) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        number
+        title
+        baseRefName
+        baseRefOid
+        headRefName
+        headRefOid
+        isDraft
+        isCrossRepository
+        mergeable
+        mergeStateStatus
+        author { login }
+        labels(first: 50) { nodes { name } }
+      }
+    }
+  }
+}
+""".strip()
+
+
+def _normalize_graphql_pr(raw: Mapping[str, Any]) -> dict[str, Any]:
+    raw_labels = raw.get("labels")
+    if isinstance(raw_labels, Mapping) and isinstance(raw_labels.get("nodes"), list):
+        labels = [n for n in raw_labels["nodes"] if isinstance(n, Mapping)]
+    elif isinstance(raw_labels, list):
+        labels = raw_labels
+    else:
+        labels = []
+    merge_state = str(raw.get("mergeStateStatus") or raw.get("mergeable_state") or "")
+    return {
+        "number": raw.get("number"),
+        "title": raw.get("title") or "",
+        "baseRefName": raw.get("baseRefName") or "",
+        "baseRefOid": raw.get("baseRefOid") or "",
+        "headRefName": raw.get("headRefName") or "",
+        "headRefOid": raw.get("headRefOid") or "",
+        "isDraft": bool(raw.get("isDraft")),
+        "isCrossRepository": bool(raw.get("isCrossRepository")),
+        "author": raw.get("author") if isinstance(raw.get("author"), Mapping) else {},
+        "labels": labels,
+        "mergeable": raw.get("mergeable"),
+        "mergeable_state": merge_state,
+        "mergeStateStatus": merge_state,
+    }
+
+
 def _default_list_open_prs(repo: str, active_release_branch: str | None) -> list[dict[str, Any]]:
-    query = "state=open&per_page=100" + (f"&base={active_release_branch}" if active_release_branch else "")
-    return [_normalize_rest_pr(p) for p in _gh_api_paginate_list(f"repos/{repo}/pulls?{query}")]
+    if "/" not in repo:
+        raise ValueError(f"Invalid repo format (expected owner/name): {repo!r}")
+    owner, name = repo.split("/", 1)
+    args = [
+        "api", "graphql", "--paginate", "--slurp",
+        "-F", f"owner={owner}",
+        "-F", f"name={name}",
+        "-f", f"query={_OPEN_PRS_GRAPHQL_QUERY}",
+    ]
+    if active_release_branch:
+        args.extend(["-F", f"baseRefName={active_release_branch}"])
+    pages = _gh_json(args, timeout=45)
+    out: list[dict[str, Any]] = []
+    for page in (pages if isinstance(pages, list) else ()):
+        if not isinstance(page, Mapping):
+            continue
+        prs_conn = (((page.get("data") or {}).get("repository") or {}).get("pullRequests") or {})
+        nodes = prs_conn.get("nodes") if isinstance(prs_conn, Mapping) else None
+        for node in (nodes if isinstance(nodes, list) else ()):
+            if isinstance(node, Mapping):
+                out.append(_normalize_graphql_pr(node))
+    return out
 
 
 def _default_get_pr_comments(repo: str, pr_number: int) -> list[dict[str, Any]]:
@@ -426,6 +515,16 @@ def _release_reserved_attempt(path: Path | None, repo: str, pr_number: int, run_
     release_reserved_attempt_with_lock(path, repo, pr_number, run_number, head_sha, lock_fn=managed_repo_lock)
 
 
+def _release_reserved_attempt_on_transient_error(
+    path: Path | None, repo: str, pr_number: int, run_number: int, head_sha: str,
+    *, max_rollbacks: int = MAX_TRANSIENT_ROLLBACKS_PER_ATTEMPT,
+) -> bool:
+    return release_reserved_attempt_on_transient_error_with_lock(
+        path, repo, pr_number, run_number, head_sha,
+        lock_fn=managed_repo_lock, max_rollbacks=max_rollbacks,
+    )
+
+
 def _safe_remove_retry_label(remove_retry_label_fn: Callable[[str, int], None], repo: str, pr_number: int) -> None:
     try:
         remove_retry_label_fn(repo, pr_number)
@@ -471,8 +570,12 @@ def evaluate_pr_owner_gate(
             _release_reserved_attempt(attempt_state_path, repo, pr_number, 1, head_sha)
             return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="stopped")
         except Exception as exc:
-            _release_reserved_attempt(attempt_state_path, repo, pr_number, 1, head_sha)
-            print(f"[owner-gate] WARNING: PR #{pr_number} run 1 failed safely (attempt rolled back): {exc}", file=sys.stderr)
+            if _is_transient_owner_review_error(exc):
+                rolled_back = _release_reserved_attempt_on_transient_error(attempt_state_path, repo, pr_number, 1, head_sha)
+                suffix = "transient attempt rolled back" if rolled_back else "transient rollback cap reached; attempt kept fail-closed"
+            else:
+                suffix = "non-transient error; attempt kept fail-closed"
+            print(f"[owner-gate] WARNING: PR #{pr_number} run 1 failed safely ({suffix}): {exc}", file=sys.stderr)
             return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="error", detail=str(exc))
         post_comment_fn(repo, pr_number, comment_body)
         if outcome.status == "passed":
@@ -503,9 +606,13 @@ def evaluate_pr_owner_gate(
                 _release_reserved_attempt(attempt_state_path, repo, pr_number, 2, head_sha)
                 return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="stopped", run_number=1)
             except Exception as exc:
-                preserve_retry_label = True
-                _release_reserved_attempt(attempt_state_path, repo, pr_number, 2, head_sha)
-                print(f"[owner-gate] WARNING: PR #{pr_number} run 2 failed safely (attempt rolled back): {exc}", file=sys.stderr)
+                if _is_transient_owner_review_error(exc):
+                    rolled_back = _release_reserved_attempt_on_transient_error(attempt_state_path, repo, pr_number, 2, head_sha)
+                    preserve_retry_label = rolled_back
+                    suffix = "transient attempt rolled back" if rolled_back else "transient rollback cap reached; attempt kept fail-closed"
+                else:
+                    suffix = "non-transient error; attempt kept fail-closed"
+                print(f"[owner-gate] WARNING: PR #{pr_number} run 2 failed safely ({suffix}): {exc}", file=sys.stderr)
                 return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="error", run_number=1, detail=str(exc))
             post_comment_fn(repo, pr_number, comment_body)
             if outcome.status == "passed":
