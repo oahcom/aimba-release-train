@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import sys
+import textwrap
 import unittest
 from pathlib import Path
 from typing import Any, Dict, List
@@ -72,18 +73,18 @@ class FakeBounceGH:
 
 class TestIssueBounceBack(unittest.TestCase):
     def test_extract_issue_numbers_from_text_parses_refs_related_and_table_only(self) -> None:
-        body = """
-        ## Work item and traceability
-        - Related issue(s): #3582, #3779
-        - Related PR(s): #4021
-        Refs #4038
-        Fixes #4038, #4040
-        Supersedes #3934
+        body = textwrap.dedent("""
+            ## Work item and traceability
+            - Related issue(s): #3582, #3779
+            - Related PR(s): #4021
+            Refs #4038
+            Fixes #4038, #4040
+            Supersedes #3934
 
-        | Related Issue | Issue AI-assisted work | Evidence |
-        | --- | --- | --- |
-        | #4055 | YES | evidence.md |
-        """
+            | Related Issue | Issue AI-assisted work | Evidence |
+            | --- | --- | --- |
+            | #4055 | YES | evidence.md |
+        """)
         nums = extract_issue_numbers_from_text(body, exclude_pr=4049)
         self.assertEqual(nums, [4038, 4040, 3582, 3779, 4055])
         self.assertNotIn(4021, nums)

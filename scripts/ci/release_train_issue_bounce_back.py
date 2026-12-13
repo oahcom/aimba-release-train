@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
@@ -16,18 +15,12 @@ sys.modules.setdefault("release_train_issue_bounce_back", sys.modules[__name__])
 sys.modules.setdefault("scripts.ci.release_train_issue_bounce_back", sys.modules[__name__])
 
 from gh_transient_retry import is_not_found_error
+from release_train_issue_binding import (
+    extract_issue_numbers_from_text,
+    extract_linked_issue_numbers,
+)
 
 ISSUE_BOUNCE_BACK_LABEL = "release-ejected"
-
-_ISSUE_KEYWORD_RE = re.compile(
-    r"(?i)\b(?:refs?|closes?|closed|fixes?|fixed|resolves?|resolved)\s*[:#]?\s*(#[0-9]+(?:\s*[,/&]\s*#[0-9]+)*)"
-)
-_RELATED_ISSUE_LINE_RE = re.compile(
-    r"(?im)^\s*[-*]?\s*related\s+issue(?:\(s\))?\s*:\s*(.+)$"
-)
-_PER_ISSUE_TABLE_ROW_RE = re.compile(r"(?m)^\s*\|\s*#([0-9]+)\s*\|")
-_HASH_NUM_RE = re.compile(r"#([0-9]+)")
-
 
 def _is_valid_issue_number(num: Any, *, exclude_pr: Optional[int] = None) -> bool:
     return isinstance(num, int) and not isinstance(num, bool) and num > 0 and num != exclude_pr
@@ -44,44 +37,16 @@ def _append_unique_issue_numbers(
             target.append(num)
 
 
-def extract_issue_numbers_from_text(text: str, *, exclude_pr: Optional[int] = None) -> List[int]:
-    """Extract explicitly referenced same-repo issue numbers from PR title/body text.
-
-    Captures ``Refs/Closes/Fixes/Resolves #N``, ``Related issue(s): #N``, and
-    Per-Issue evidence table rows ``| #N | ... |`` while avoiding unrelated PR
-    cross-references like ``Related PR(s): #N`` or ``supersedes #N``.
-    """
-    if not isinstance(text, str) or not text.strip():
-        return []
-    found: List[int] = []
-    for pattern in (_ISSUE_KEYWORD_RE, _RELATED_ISSUE_LINE_RE):
-        for match in pattern.finditer(text):
-            nums = [int(m.group(1)) for m in _HASH_NUM_RE.finditer(match.group(1))]
-            _append_unique_issue_numbers(found, nums, exclude_pr=exclude_pr)
-    table_nums = [int(match.group(1)) for match in _PER_ISSUE_TABLE_ROW_RE.finditer(text)]
-    _append_unique_issue_numbers(found, table_nums, exclude_pr=exclude_pr)
-    return found
-
-
 def _extract_issues_from_pr_payload(payload: Any, *, repo_name: str, pr_number: int) -> List[int]:
     if not isinstance(payload, dict):
         return []
-    from release_train_issue_close import _parse_closing_issue_refs
-
-    result: List[int] = []
-    _append_unique_issue_numbers(
-        result,
-        _parse_closing_issue_refs(payload.get("closingIssuesReferences"), repo_name),
-        exclude_pr=pr_number,
+    return extract_linked_issue_numbers(
+        str(payload.get("title") or ""),
+        str(payload.get("body") or ""),
+        repo_name=repo_name,
+        closing_issue_refs=payload.get("closingIssuesReferences"),
+        pr_number=pr_number,
     )
-    title = str(payload.get("title") or "")
-    body = str(payload.get("body") or "")
-    _append_unique_issue_numbers(
-        result,
-        extract_issue_numbers_from_text(f"{title}\n{body}", exclude_pr=pr_number),
-        exclude_pr=pr_number,
-    )
-    return result
 
 
 def _fetch_pr_payload_for_bounce_back(gh: Any, pr_number: int, repo_name: str) -> Any:
