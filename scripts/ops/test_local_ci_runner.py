@@ -18,6 +18,7 @@ from unittest import mock
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import local_ci_checks as checks  # noqa: E402
 import local_ci_runner as runner  # noqa: E402
 
 SAMPLE_SHA = "a" * 40
@@ -944,3 +945,117 @@ def test_emit_output_text_rendering_for_audits_and_cache_prune(capsys: pytest.Ca
     assert "[apply] deleted=26 (0.250 GiB) already_absent=1 failed=0" in prune_text
     assert "age=n/a" in prune_text
     assert "... and 2 more candidate(s)" in prune_text
+
+
+def test_build_subprocess_env_falls_back_to_cached_gh_auth_token() -> None:
+    checks._resolve_gh_auth_token.cache_clear()
+    try:
+        with mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin"}, clear=True), mock.patch.object(
+            checks.subprocess,
+            "run",
+            return_value=subprocess.CompletedProcess(["gh", "auth", "token"], 0, "gho_mock_token_123\n", ""),
+        ) as m_run:
+            env1 = runner.build_subprocess_env({})
+            env2 = runner.build_subprocess_env({"EXTRA": "1"}, prefer_admin_token=True)
+        assert env1["GITHUB_TOKEN"] == "gho_mock_token_123"
+        assert env1["GH_TOKEN"] == "gho_mock_token_123"
+        assert env2["GITHUB_TOKEN"] == "gho_mock_token_123"
+        assert env2["GH_TOKEN"] == "gho_mock_token_123"
+        assert env2["EXTRA"] == "1"
+        m_run.assert_called_once_with(
+            ["gh", "auth", "token"],
+            capture_output=True,
+            text=True,
+            timeout=checks.GH_AUTH_TOKEN_TIMEOUT_SECONDS,
+            check=False,
+        )
+    finally:
+        checks._resolve_gh_auth_token.cache_clear()
+
+
+def test_build_subprocess_env_skips_gh_auth_when_token_present_and_handles_failures() -> None:
+    checks._resolve_gh_auth_token.cache_clear()
+    try:
+        with mock.patch.dict(os.environ, {"GH_TOKEN": "already-set"}, clear=True), mock.patch.object(
+            checks.subprocess, "run"
+        ) as m_run:
+            env = runner.build_subprocess_env({})
+        assert env["GITHUB_TOKEN"] == "already-set"
+        assert env["GH_TOKEN"] == "already-set"
+        m_run.assert_not_called()
+
+        for side_effect in (
+            [subprocess.CompletedProcess(["gh", "auth", "token"], 1, "", "not logged in")],
+            [OSError("gh not found")],
+            [subprocess.TimeoutExpired(cmd=["gh", "auth", "token"], timeout=10)],
+        ):
+            checks._resolve_gh_auth_token.cache_clear()
+            with mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin"}, clear=True), mock.patch.object(
+                checks.subprocess, "run", side_effect=side_effect
+            ):
+                env_fail = runner.build_subprocess_env({})
+            assert "GITHUB_TOKEN" not in env_fail
+            assert "GH_TOKEN" not in env_fail
+    finally:
+        checks._resolve_gh_auth_token.cache_clear()
+
+
+@pytest.mark.parametrize(
+    "stdout_msg,stderr_msg",
+    [
+        ("", "http.client.IncompleteRead: IncompleteRead(123 bytes read)"),
+        ("", "http.client.RemoteDisconnected: Remote end closed connection"),
+        ("", "ConnectionResetError: [Errno 104] Connection reset by peer"),
+        ("urllib.error.URLError: <urlopen error timed out>", ""),
+    ],
+)
+def test_run_single_check_retries_once_on_transient_network_error(
+    tmp_path: Path, stdout_msg: str, stderr_msg: str
+) -> None:
+    spec = runner.CheckSpec(name="issue-closure-audit", cmd=("python3", "audit.py"))
+    sleeps: list[float] = []
+    first_proc = mock.MagicMock(returncode=1)
+    first_proc.communicate.return_value = (stdout_msg, stderr_msg)
+    second_proc = mock.MagicMock(returncode=0)
+    second_proc.communicate.return_value = ("audit ok\n", "")
+
+    with mock.patch.dict(os.environ, {"GITHUB_TOKEN": "tok"}, clear=True), mock.patch.object(
+        checks.subprocess, "Popen", side_effect=[first_proc, second_proc]
+    ) as m_popen:
+        res = checks.run_single_check(spec, tmp_path, timeout_seconds=30, dry_run=False, sleep_fn=sleeps.append)
+
+    assert res.ok is True and res.exit_code == 0
+    assert "audit ok" in res.stdout_tail
+    assert m_popen.call_count == 2
+    assert sleeps == [2.0]
+
+
+def test_run_single_check_retry_bounds_and_non_transient_no_retry(tmp_path: Path) -> None:
+    spec = runner.CheckSpec(name="required-context-audit", cmd=("python3", "audit.py"))
+
+    # Persistent transient error retries only once (2 total attempts).
+    sleeps: list[float] = []
+    fail_p1 = mock.MagicMock(returncode=1)
+    fail_p1.communicate.return_value = ("", "IncompleteRead: first")
+    fail_p2 = mock.MagicMock(returncode=1)
+    fail_p2.communicate.return_value = ("", "IncompleteRead: second")
+    with mock.patch.dict(os.environ, {"GITHUB_TOKEN": "tok"}, clear=True), mock.patch.object(
+        checks.subprocess, "Popen", side_effect=[fail_p1, fail_p2]
+    ) as m_popen:
+        res = checks.run_single_check(spec, tmp_path, timeout_seconds=30, dry_run=False, sleep_fn=sleeps.append)
+    assert res.ok is False and res.exit_code == 1
+    assert "second" in res.stderr_tail
+    assert m_popen.call_count == 2
+    assert sleeps == [2.0]
+
+    # Non-transient error does not retry.
+    sleeps.clear()
+    non_transient = mock.MagicMock(returncode=1)
+    non_transient.communicate.return_value = ("", "HTTP 403 Forbidden")
+    with mock.patch.dict(os.environ, {"GITHUB_TOKEN": "tok"}, clear=True), mock.patch.object(
+        checks.subprocess, "Popen", return_value=non_transient
+    ) as m_popen:
+        res_nt = checks.run_single_check(spec, tmp_path, timeout_seconds=30, dry_run=False, sleep_fn=sleeps.append)
+    assert res_nt.ok is False and res_nt.exit_code == 1
+    assert m_popen.call_count == 1
+    assert sleeps == []
