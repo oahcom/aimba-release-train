@@ -31,6 +31,12 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Sequence
 from zoneinfo import ZoneInfo
 
+_REPO_ROOT = str(Path(__file__).resolve().parents[2])
+_CI_DIR = str(Path(__file__).resolve().parent)
+for _p in (_CI_DIR, _REPO_ROOT):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
 try:
     from scripts.ci.release_train_status import (
         DEFAULT_STATUS_FILE,
