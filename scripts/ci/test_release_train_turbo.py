@@ -5,6 +5,7 @@ import datetime as dt
 import contextlib
 import io
 import json
+import os
 import signal
 import sys
 import threading
@@ -445,6 +446,65 @@ class TestReleaseTrainTurboSupervisor(unittest.TestCase):
         self.assertIn("blocker_kind=none", out)
         self.assertIn("sleep_seconds=30.0", out)
         self.assertIn("exit_code=0", out)
+
+    def test_26_main_thread_sigterm_signal_handler_reentry_does_not_deadlock(self) -> None:
+        sleeper = self.tmp / "sleep_reentry.py"
+        sleeper.write_text(
+            "import signal, sys, time\n"
+            "signal.signal(signal.SIGTERM, lambda s, f: sys.exit(143))\n"
+            "print('READY', flush=True)\n"
+            "time.sleep(30)\n",
+            encoding="utf-8",
+        )
+        sup = turbo.TurboSupervisor(
+            repo="oahcom/AiMemoryBrainArchitecture",
+            release_train_cmd=(sys.executable, str(sleeper)),
+            lock_file=self.lock_file,
+            baseline_digest_path=self.digest_path,
+        )
+        prev_handler = signal.getsignal(signal.SIGTERM)
+
+        def _send_sigterm_to_self() -> None:
+            deadline = time.monotonic() + 5.0
+            while sup._active_proc is None and time.monotonic() < deadline:
+                time.sleep(0.02)
+            os.kill(os.getpid(), signal.SIGTERM)
+
+        signal.signal(signal.SIGTERM, lambda signum, _frame: sup.request_stop(signum))
+        sender = threading.Thread(target=_send_sigterm_to_self, daemon=True)
+        sender.start()
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc, _out, _err = sup._default_run_cycle(sup.release_train_cmd, "2026-12-13")
+        finally:
+            signal.signal(signal.SIGTERM, prev_handler)
+            sender.join(timeout=5.0)
+        self.assertTrue(sup._stop_requested)
+        self.assertIsNone(sup._active_proc)
+        self.assertNotEqual(rc, 0)
+
+    def test_27_default_run_cycle_handles_non_utf8_bytes_without_crashing(self) -> None:
+        script = self.tmp / "non_utf8_cycle.py"
+        script.write_text(
+            "import json, sys\n"
+            "sys.stdout.buffer.write(b'\\xff\\xfe invalid bytes\\n')\n"
+            "sys.stdout.buffer.flush()\n"
+            "print(json.dumps({'status': 'idle', 'promoted': False, 'retry_class': 'idle', 'retry_after_seconds': 30, 'blocker_kind': 'none'}), flush=True)\n",
+            encoding="utf-8",
+        )
+        sup = turbo.TurboSupervisor(
+            repo="oahcom/AiMemoryBrainArchitecture",
+            release_train_cmd=(sys.executable, str(script)),
+            lock_file=self.lock_file,
+            baseline_digest_path=self.digest_path,
+        )
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc, out, _err = sup._default_run_cycle(sup.release_train_cmd, "2026-12-13")
+        self.assertEqual(rc, 0)
+        self.assertIn("\ufffd", out)
+        outcome = turbo.parse_cycle_outcome(rc, out, lock_file=self.lock_file)
+        self.assertEqual(outcome.retry_class, "idle")
 
 if __name__ == "__main__":
     unittest.main()

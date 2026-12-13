@@ -25,7 +25,6 @@ import re
 import signal
 import subprocess
 import sys
-import threading
 import time
 import urllib.error
 import urllib.request
@@ -330,7 +329,6 @@ class TurboSupervisor:
         self._sleep_fn = sleep_fn
         self._now_utc_fn = now_utc_fn
         self._stop_requested = False
-        self._proc_lock = threading.Lock()
         self._active_proc: Optional[subprocess.Popen[str]] = None
         self._transient_streak = 0
         self._recovery_streak = 0
@@ -339,8 +337,7 @@ class TurboSupervisor:
 
     def request_stop(self, signum: int = signal.SIGTERM) -> None:
         self._stop_requested = True
-        with self._proc_lock:
-            proc = self._active_proc
+        proc = self._active_proc
         _turbo_helpers.signal_process_group(proc, signum)
 
     def _sleep_interruptible(self, seconds: float) -> None:
@@ -354,7 +351,6 @@ class TurboSupervisor:
 
         return _turbo_helpers.run_cycle_streaming(
             [*cmd, "--release-date", cst_date],
-            proc_lock=self._proc_lock,
             set_active_proc=_set_proc,
             is_stop_requested=lambda: self._stop_requested,
         )

@@ -6,7 +6,6 @@ import os
 import signal
 import subprocess
 import sys
-import threading
 from typing import Any, Callable, Mapping, Optional, Sequence
 
 VALID_RETRY_CLASSES = frozenset({
@@ -152,7 +151,6 @@ def signal_process_group(proc: Optional[subprocess.Popen[str]], signum: int) -> 
 def run_cycle_streaming(
     full_cmd: Sequence[str],
     *,
-    proc_lock: threading.Lock,
     set_active_proc: Callable[[Optional[subprocess.Popen[str]]], None],
     is_stop_requested: Callable[[], bool],
 ) -> tuple[int, str, str]:
@@ -162,13 +160,13 @@ def run_cycle_streaming(
         stdout=subprocess.PIPE,
         stderr=None,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         bufsize=1,
         start_new_session=True,
     )
-    with proc_lock:
-        set_active_proc(proc)
-        stop_now = is_stop_requested()
-    if stop_now:
+    set_active_proc(proc)
+    if is_stop_requested():
         signal_process_group(proc, signal.SIGTERM)
     stdout_chunks: list[str] = []
     try:
@@ -181,6 +179,12 @@ def run_cycle_streaming(
     finally:
         if proc.stdout is not None:
             proc.stdout.close()
-        with proc_lock:
-            set_active_proc(None)
+        if proc.poll() is None:
+            signal_process_group(proc, signal.SIGTERM)
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                signal_process_group(proc, signal.SIGKILL)
+                proc.wait()
+        set_active_proc(None)
     return returncode, "".join(stdout_chunks), ""

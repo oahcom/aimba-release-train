@@ -304,10 +304,15 @@ def _read_full_last_assistant_message(client, conversation_id: str) -> str:
     )
 
 def _resolve_eval_provider(env: dict[str, str]) -> str:
-    raw = (env.get("AIMBA_EVAL_PROVIDER") or "chatgpt").strip().lower()
-    if raw in VALID_EVAL_PROVIDERS:
-        return raw
-    return "chatgpt"
+    env_val = env.get("AIMBA_EVAL_PROVIDER")
+    raw = (env_val or "").strip().lower()
+    if not raw:
+        return "chatgpt"
+    if raw not in VALID_EVAL_PROVIDERS:
+        raise ValueError(
+            f"Invalid AIMBA_EVAL_PROVIDER value {env_val!r}; expected one of {', '.join(VALID_EVAL_PROVIDERS)}"
+        )
+    return raw
 
 
 def _dispatch_gemini_single_turn(
