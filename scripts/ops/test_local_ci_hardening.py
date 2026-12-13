@@ -251,3 +251,139 @@ def test_protection_fingerprint_real_drift_or_admin_token_rc2_strictly_fails_and
     assert len(alerts) == 1
     assert alerts[0]["check_name"] == "protection-fingerprint"
     assert alerts[0]["exit_code"] == exit_code
+
+
+def _build_upstream_degraded_summary_output(contexts_direction: str) -> str:
+    """Build exact multi-line stdout matching upstream check_protection_fingerprint.py (>600 chars)."""
+    unverifiable_fields = (
+        "strict", "required_signatures", "enforce_admins",
+        "required_linear_history", "allow_force_pushes", "allow_deletions",
+        "block_creations", "required_conversation_resolution", "lock_branch",
+        "allow_fork_syncing", "required_pull_request_reviews",
+    )
+    lines = [
+        "REST_QUOTA_EXHAUSTED: /protection returned HTTP 403",
+        "DEGRADED: /protection returned HTTP 403; attempting GraphQL before the branch summary endpoint.",
+        "GRAPHQL_DEGRADED: GraphQL forbidden; using the branch summary endpoint.",
+        "FIELD enabled: recorded=true live=true DIRECTION=UNCHANGED",
+        f'FIELD contexts: recorded=["a","b","c"] live=["a","b"] DIRECTION={contexts_direction}',
+        'FIELD enforcement_level: recorded="everyone" live="everyone" DIRECTION=UNCHANGED',
+    ]
+    if contexts_direction == "TIGHTENED":
+        lines.append("NOTICE: contexts tightened; review and synchronize the fingerprint baseline.")
+    for field_name in unverifiable_fields:
+        lines.append(
+            f"UNVERIFIABLE {field_name} (requires a successful Administration-authorized /protection read)"
+        )
+    lines.append(
+        "INCOMPLETE: full branch-protection fingerprint was not verified; "
+        "summary-only results cannot establish full compliance."
+    )
+    lines.append(
+        "PROTECTION FINGERPRINT: DEGRADED 3 summary field(s) compared, "
+        "11 full-fingerprint field(s) unverifiable"
+    )
+    return "\n".join(lines) + "\n"
+
+
+@pytest.mark.parametrize("drift_direction", ["LOOSENED", "TIGHTENED", "CHANGED"])
+def test_protection_fingerprint_summary_drift_beyond_400_char_tail_fails_closed_and_alerts(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    drift_direction: str,
+) -> None:
+    """Contract regression: >600-char upstream output with summary drift must never degrade."""
+    cache_dir = tmp_path / "cache"
+    full_out = _build_upstream_degraded_summary_output(drift_direction)
+    assert len(full_out) > 600
+    assert f"DIRECTION={drift_direction}" not in full_out[-checks.SUMMARY_SNIPPET_CHARS:]
+
+    script = tmp_path / "fake_protection_check.py"
+    script.write_text(
+        f"import sys\nsys.stdout.write({full_out!r})\nraise SystemExit(2)\n",
+        encoding="utf-8",
+    )
+
+    def exec_real_check(spec: runner.CheckSpec, work_dir: Path, timeout: int, dry_run: bool) -> runner.CheckResult:
+        work_dir.mkdir(parents=True, exist_ok=True)
+        patched_spec = checks.CheckSpec(spec.name, (sys.executable, str(script)))
+        return checks.run_single_check(patched_spec, work_dir, timeout, dry_run, max_transient_retries=0)
+
+    # Direct check via _execute_check_once / run_single_check + is_degraded_no_admin_token
+    direct_res = exec_real_check(
+        checks.CheckSpec("protection-fingerprint", (sys.executable, str(script))),
+        tmp_path / "direct", 30, False,
+    )
+    assert direct_res.exit_code == 2
+    assert f"DIRECTION={drift_direction}" not in direct_res.stdout_tail
+    assert f"DIRECTION={drift_direction}" in direct_res.stdout_full
+    assert checks.is_degraded_no_admin_token(direct_res, env={"GITHUB_TOKEN": "basic-tok"}) is False
+
+    # End-to-end via run_cli: must strictly fail (rc=1) and call record_alert()
+    with mock.patch.dict(os.environ, {"GITHUB_TOKEN": "basic-tok"}, clear=True), \
+         mock.patch.object(runner, "record_alert", wraps=runner.record_alert) as m_alert:
+        rc = runner.run_cli(
+            ["schedule-audits", "--cache-dir", str(cache_dir), "--repo-dir", str(tmp_path),
+             "--only", "protection-fingerprint", "--json"],
+            meminfo_path=_write_meminfo(tmp_path),
+            now_epoch=BASE_EPOCH,
+            runner_fn=exec_real_check,
+            sha_resolver=lambda rd, df: SAMPLE_SHA,
+            worktree_ctx=_fake_worktree,
+        )
+
+    assert rc == 1
+    m_alert.assert_called_once()
+    out = json.loads(capsys.readouterr().out)
+    assert out["status"] == "failed"
+    assert out["degraded"] == 0
+    assert out["failed"] == 1
+    fp = out["results"][0]
+    assert fp["degraded"] is False
+    assert fp["alert_emitted"] is True
+    assert "stdout_full" not in fp
+    assert "stderr_full" not in fp
+    alerts = [json.loads(line) for line in (cache_dir / "alerts.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert len(alerts) == 1
+    assert alerts[0]["check_name"] == "protection-fingerprint"
+    assert alerts[0]["exit_code"] == 2
+
+
+def test_protection_fingerprint_zero_drift_full_contract_output_degrades_without_admin_token(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Contract regression: >600-char upstream output with all DIRECTION=UNCHANGED degrades cleanly."""
+    cache_dir = tmp_path / "cache"
+    full_out = _build_upstream_degraded_summary_output("UNCHANGED")
+    assert len(full_out) > 600
+
+    script = tmp_path / "fake_protection_unchanged.py"
+    script.write_text(
+        f"import sys\nsys.stdout.write({full_out!r})\nraise SystemExit(2)\n",
+        encoding="utf-8",
+    )
+
+    def exec_real_check(spec: runner.CheckSpec, work_dir: Path, timeout: int, dry_run: bool) -> runner.CheckResult:
+        work_dir.mkdir(parents=True, exist_ok=True)
+        patched_spec = checks.CheckSpec(spec.name, (sys.executable, str(script)))
+        return checks.run_single_check(patched_spec, work_dir, timeout, dry_run, max_transient_retries=0)
+
+    with mock.patch.dict(os.environ, {"GITHUB_TOKEN": "basic-tok"}, clear=True):
+        rc = runner.run_cli(
+            ["schedule-audits", "--cache-dir", str(cache_dir), "--repo-dir", str(tmp_path),
+             "--only", "protection-fingerprint", "--json"],
+            meminfo_path=_write_meminfo(tmp_path),
+            now_epoch=BASE_EPOCH,
+            runner_fn=exec_real_check,
+            sha_resolver=lambda rd, df: SAMPLE_SHA,
+            worktree_ctx=_fake_worktree,
+        )
+
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["status"] == "degraded_no_admin_token"
+    assert out["degraded"] == 1
+    assert out["failed"] == 0
+    assert out["results"][0]["degraded"] is True
+    assert out["results"][0]["degraded_reason"] == "degraded_no_admin_token"
+    assert not (cache_dir / "alerts.jsonl").exists()
