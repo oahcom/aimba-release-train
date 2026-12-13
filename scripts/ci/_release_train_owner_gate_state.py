@@ -267,14 +267,9 @@ def release_reserved_attempt_on_transient_error_with_lock(
                 return False
             rb_map: dict[str, int] = dict(raw_rb) if isinstance(raw_rb, dict) else {}
             raw_prior = rb_map.get(rb_key, 0)
-            if isinstance(raw_prior, bool):
+            if not isinstance(raw_prior, int) or isinstance(raw_prior, bool) or raw_prior < 0:
                 return False
-            try:
-                prior_count = int(raw_prior)
-            except (TypeError, ValueError):
-                return False
-            if prior_count < 0:
-                return False
+            prior_count = raw_prior
             if prior_count >= max_rollbacks:
                 print(
                     f"[owner-gate] WARNING: transient rollback cap reached for {rb_key} "

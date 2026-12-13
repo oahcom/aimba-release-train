@@ -89,6 +89,17 @@ class PRGateAction:
     run_number: int = 0; status: str = ""; detail: str = ""
 
 
+class TransientOwnerReviewError(RuntimeError):
+    """Explicitly transient owner-review failure eligible for bounded attempt rollback."""
+    transient = True
+
+
+_TRANSIENT_DISPATCH_ERROR_RE = re.compile(
+    r"(?:timeout|timed\s+out|outcome_unknown|rate[_ -]?limit|cooldown|connection|\b(?:429|502|503|504)\b)",
+    re.IGNORECASE,
+)
+
+
 def resolve_trusted_logins(trusted_logins: Sequence[str] | None = None) -> frozenset[str]:
     if trusted_logins is not None:
         return frozenset(x.strip().lower() for x in trusted_logins if x and x.strip())
@@ -109,9 +120,23 @@ def _pr_has_conflict(pr: Mapping[str, Any]) -> bool:
 
 def _is_transient_owner_review_error(exc: BaseException) -> bool:
     return (
-        isinstance(exc, (TimeoutError, subprocess.TimeoutExpired, ConnectionError, RuntimeError))
+        isinstance(exc, (TimeoutError, subprocess.TimeoutExpired, ConnectionError, TransientOwnerReviewError))
         or getattr(exc, "transient", False) is True
     )
+
+
+def _is_transient_dispatch_failure(res: Mapping[str, Any]) -> bool:
+    reason = str(res.get("validation_reason") or "")
+    if _TRANSIENT_DISPATCH_ERROR_RE.search(reason):
+        return True
+    rc = res.get("returncode")
+    if rc is not None and rc != 0:
+        if rc == 124:
+            return True
+        stderr = str(res.get("stderr") or "")
+        if _TRANSIENT_DISPATCH_ERROR_RE.search(stderr):
+            return True
+    return False
 
 
 def _pr_scan_priority(pr: Mapping[str, Any]) -> int:
@@ -470,7 +495,11 @@ def _default_run_owner_review(
         if fetch.returncode != 0:
             fetch = subprocess.run(["git", "fetch", "origin", "main", base_sha, head_sha], cwd=str(repo_root), capture_output=True, text=True, timeout=60, check=False, env=git_env)
         if fetch.returncode != 0:
-            raise RuntimeError(f"PR #{pr_number} git fetch failed: {fetch.stderr.strip()[:250]}")
+            fetch_err = fetch.stderr.strip()[:250]
+            msg = f"PR #{pr_number} git fetch failed: {fetch_err}"
+            if _TRANSIENT_DISPATCH_ERROR_RE.search(fetch_err):
+                raise TransientOwnerReviewError(msg)
+            raise RuntimeError(msg)
         main_res = subprocess.run(["git", "rev-parse", "--verify", "origin/main^{commit}"], cwd=str(repo_root), capture_output=True, text=True, timeout=15, check=False, env=git_env)
         main_sha = (main_res.stdout or "").strip().lower()
         if main_res.returncode != 0 or not _HEX40_RE.fullmatch(main_sha):
@@ -487,7 +516,10 @@ def _default_run_owner_review(
         raise RuntimeError(f"PR #{pr_number}: empty dispatch results")
     for key, res in results.items():
         if res.get("returncode") != 0 or not res.get("validation_ok"):
-            raise RuntimeError(f"PR #{pr_number} {key} dispatch failed: {res.get('validation_reason') or res.get('returncode')}")
+            msg = f"PR #{pr_number} {key} dispatch failed: {res.get('validation_reason') or res.get('returncode')}"
+            if _is_transient_dispatch_failure(res):
+                raise TransientOwnerReviewError(msg)
+            raise RuntimeError(msg)
     if pr_preflight_cli._dispatch_succeeded(results):
         return OwnerReviewOutcome(status="passed", summary="All impacted Owners approved.")
     summaries = [

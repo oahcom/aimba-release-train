@@ -2,6 +2,7 @@
 """Unit tests for scripts/ci/release_train_pr_owner_gate.py and governance hooks."""
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import os
@@ -882,7 +883,7 @@ class TestOwnerGateStateMachineAndContracts(unittest.TestCase):
                 comments=[], trusted_logins=frozenset({"oahcom"}), attempt_state_path=state_path,
                 run_owner_review_fn=lambda *_a, **_k: (
                     ai_calls.append(99),
-                    (_ for _ in ()).throw(RuntimeError("dispatch failed: OUTCOME_UNKNOWN")),
+                    (_ for _ in ()).throw(gate.TransientOwnerReviewError("dispatch failed: OUTCOME_UNKNOWN")),
                 )[1],
                 post_comment_fn=lambda *_a: None,
             )
@@ -934,7 +935,7 @@ class TestOwnerGateStateMachineAndContracts(unittest.TestCase):
                 comments=comments, trusted_logins=frozenset({"oahcom"}), attempt_state_path=state_path,
                 run_owner_review_fn=lambda *_a, **_k: (
                     ai_calls.append(2),
-                    (_ for _ in ()).throw(RuntimeError("dispatch failed: timeout")),
+                    (_ for _ in ()).throw(gate.TransientOwnerReviewError("dispatch failed: timeout")),
                 )[1],
                 post_comment_fn=lambda *_a: None,
                 remove_retry_label_fn=lambda _r, n: removed_labels.append(n),
@@ -1205,6 +1206,182 @@ class TestOwnerGateStateMachineAndContracts(unittest.TestCase):
         )
         self.assertEqual(dispatched_prs, [903, 901])
         self.assertEqual([a.pr_number for a in actions], [903, 901])
+
+    def test_plain_runtime_error_does_not_rollback_run1_or_run2_and_cleans_retry_label(self) -> None:
+        self.assertFalse(gate._is_transient_owner_review_error(RuntimeError("missing authoritative AIMBA_RELEASE_APPROVAL block")))
+        self.assertFalse(gate._is_transient_owner_review_error(RuntimeError("eval_cmd is not configured for owner gate dispatch")))
+        self.assertTrue(gate._is_transient_owner_review_error(gate.TransientOwnerReviewError("dispatch failed: timeout")))
+        self.assertTrue(gate._is_transient_owner_review_error(TimeoutError("bridge timeout")))
+
+        with tempfile.TemporaryDirectory() as td:
+            # Run 1: plain RuntimeError (e.g. missing approval block) keeps reservation fail-closed.
+            state_path1 = Path(td) / "attempts_run1.json"
+            ai_calls_r1: list[int] = []
+            act1 = gate.evaluate_pr_owner_gate(
+                "oahcom/AiMemoryBrainArchitecture", _make_pr(710, head_sha=SHA_A),
+                comments=[], trusted_logins=frozenset({"oahcom"}), attempt_state_path=state_path1,
+                run_owner_review_fn=lambda *_a, **_k: (
+                    ai_calls_r1.append(1),
+                    (_ for _ in ()).throw(RuntimeError("PR #710 owner_A dispatch failed: missing authoritative AIMBA_RELEASE_APPROVAL block")),
+                )[1],
+                post_comment_fn=lambda *_a: None,
+            )
+            self.assertEqual(act1.action, "error")
+            act1_next = gate.evaluate_pr_owner_gate(
+                "oahcom/AiMemoryBrainArchitecture", _make_pr(710, head_sha=SHA_A),
+                comments=[], trusted_logins=frozenset({"oahcom"}), attempt_state_path=state_path1,
+                run_owner_review_fn=lambda *_a, **_k: (ai_calls_r1.append(2), gate.OwnerReviewOutcome("passed"))[1],
+                post_comment_fn=lambda *_a: None,
+            )
+            self.assertEqual(act1_next.action, "attempt_already_recorded")
+            self.assertEqual(ai_calls_r1, [1])
+
+            # Run 2: plain RuntimeError (e.g. eval_cmd not configured) keeps reservation fail-closed and cleans retry label.
+            state_path2 = Path(td) / "attempts_run2.json"
+            state_path2.write_text(
+                json.dumps({"oahcom/aimemorybrainarchitecture#711": [{"run": 1, "head": SHA_A}]}),
+                encoding="utf-8",
+            )
+            pr2 = _make_pr(711, head_sha=SHA_B, labels=[gate.RETRY_LABEL])
+            comments2 = [_comment(gate.format_owner_gate_receipt(1, SHA_A, "changes_requested"))]
+            removed_labels: list[int] = []
+            ai_calls_r2: list[int] = []
+            act2 = gate.evaluate_pr_owner_gate(
+                "oahcom/AiMemoryBrainArchitecture", pr2,
+                comments=comments2, trusted_logins=frozenset({"oahcom"}), attempt_state_path=state_path2,
+                run_owner_review_fn=lambda *_a, **_k: (
+                    ai_calls_r2.append(1),
+                    (_ for _ in ()).throw(RuntimeError("eval_cmd is not configured for owner gate dispatch")),
+                )[1],
+                post_comment_fn=lambda *_a: None,
+                remove_retry_label_fn=lambda _r, n: removed_labels.append(n),
+            )
+            self.assertEqual(act2.action, "error")
+            self.assertEqual(removed_labels, [711])
+            act2_next = gate.evaluate_pr_owner_gate(
+                "oahcom/AiMemoryBrainArchitecture", pr2,
+                comments=comments2, trusted_logins=frozenset({"oahcom"}), attempt_state_path=state_path2,
+                run_owner_review_fn=lambda *_a, **_k: (ai_calls_r2.append(2), gate.OwnerReviewOutcome("passed"))[1],
+                post_comment_fn=lambda *_a: None,
+                remove_retry_label_fn=lambda _r, n: removed_labels.append(n),
+            )
+            self.assertEqual(act2_next.action, "attempt_already_recorded")
+            self.assertEqual(ai_calls_r2, [1])
+            saved2 = json.loads(state_path2.read_text(encoding="utf-8"))
+            self.assertEqual(
+                saved2["oahcom/aimemorybrainarchitecture#711"],
+                [{"run": 1, "head": SHA_A}, {"run": 2, "head": SHA_B}],
+            )
+
+    def test_transient_owner_review_error_rolls_back_once_then_locks_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            state_path = Path(td) / "attempts_transient.json"
+            state_path.write_text(
+                json.dumps({"oahcom/aimemorybrainarchitecture#712": [{"run": 1, "head": SHA_A}]}),
+                encoding="utf-8",
+            )
+            pr = _make_pr(712, head_sha=SHA_B, labels=[gate.RETRY_LABEL])
+            comments = [_comment(gate.format_owner_gate_receipt(1, SHA_A, "changes_requested"))]
+            removed_labels: list[int] = []
+            ai_calls: list[int] = []
+
+            # 1st TransientOwnerReviewError rolls back once and preserves retry label.
+            act1 = gate.evaluate_pr_owner_gate(
+                "oahcom/AiMemoryBrainArchitecture", pr,
+                comments=comments, trusted_logins=frozenset({"oahcom"}), attempt_state_path=state_path,
+                run_owner_review_fn=lambda *_a, **_k: (
+                    ai_calls.append(1),
+                    (_ for _ in ()).throw(gate.TransientOwnerReviewError("dispatch failed: 429 rate_limit")),
+                )[1],
+                post_comment_fn=lambda *_a: None,
+                remove_retry_label_fn=lambda _r, n: removed_labels.append(n),
+            )
+            self.assertEqual(act1.action, "error")
+            self.assertEqual(removed_labels, [])
+            saved1 = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved1["oahcom/aimemorybrainarchitecture#712"], [{"run": 1, "head": SHA_A}])
+
+            # 2nd TransientOwnerReviewError hits cap -> locks fail-closed and cleans retry label.
+            act2 = gate.evaluate_pr_owner_gate(
+                "oahcom/AiMemoryBrainArchitecture", pr,
+                comments=comments, trusted_logins=frozenset({"oahcom"}), attempt_state_path=state_path,
+                run_owner_review_fn=lambda *_a, **_k: (
+                    ai_calls.append(2),
+                    (_ for _ in ()).throw(gate.TransientOwnerReviewError("dispatch failed: OUTCOME_UNKNOWN")),
+                )[1],
+                post_comment_fn=lambda *_a: None,
+                remove_retry_label_fn=lambda _r, n: removed_labels.append(n),
+            )
+            self.assertEqual(act2.action, "error")
+            self.assertEqual(removed_labels, [712])
+            act3 = gate.evaluate_pr_owner_gate(
+                "oahcom/AiMemoryBrainArchitecture", pr,
+                comments=comments, trusted_logins=frozenset({"oahcom"}), attempt_state_path=state_path,
+                run_owner_review_fn=lambda *_a, **_k: (ai_calls.append(3), gate.OwnerReviewOutcome("passed"))[1],
+                post_comment_fn=lambda *_a: None,
+                remove_retry_label_fn=lambda _r, n: removed_labels.append(n),
+            )
+            self.assertEqual(act3.action, "attempt_already_recorded")
+            self.assertEqual(ai_calls, [1, 2])
+
+    def test_default_run_owner_review_error_classification(self) -> None:
+        pr = _make_pr(713, head_sha=SHA_A)
+        with self.assertRaises(RuntimeError) as ctx_cfg:
+            gate._default_run_owner_review("oahcom/AiMemoryBrainArchitecture", pr, eval_cmd="", repo_root=Path("/tmp"))
+        self.assertFalse(gate._is_transient_owner_review_error(ctx_cfg.exception))
+
+        bad_pr = dict(pr, headRefOid="not-a-sha")
+        with self.assertRaises(RuntimeError) as ctx_sha:
+            gate._default_run_owner_review("oahcom/AiMemoryBrainArchitecture", bad_pr, eval_cmd="echo ok", repo_root=Path("/tmp"))
+        self.assertFalse(gate._is_transient_owner_review_error(ctx_sha.exception))
+
+        ok_proc = subprocess.CompletedProcess(["git"], 0, stdout=f"{BASE_SHA}\n", stderr="")
+        fake_plan = {"prompts": {"owner_A": {"owner": "A", "prompt": "review"}}}
+        with mock.patch.object(gate, "managed_repo_lock", return_value=contextlib.nullcontext()), \
+             mock.patch.object(gate, "build_github_git_env", return_value={}), \
+             mock.patch.object(gate.subprocess, "run", return_value=ok_proc), \
+             mock.patch.object(gate, "_gh_api_paginate_list", return_value=[{"filename": "src/a.py"}]), \
+             mock.patch.object(gate.pr_preflight_cli, "build_preflight_plan", return_value=fake_plan):
+            # Deterministic missing approval block -> plain RuntimeError (not transient).
+            with mock.patch.object(
+                gate.pr_preflight_cli,
+                "dispatch_preflight_prompts",
+                return_value={"owner_A": {"returncode": 0, "validation_ok": False, "validation_reason": "missing authoritative AIMBA_RELEASE_APPROVAL block", "stderr": "connection established"}},
+            ):
+                with self.assertRaises(RuntimeError) as ctx_perm:
+                    gate._default_run_owner_review("oahcom/AiMemoryBrainArchitecture", pr, eval_cmd="echo ok", repo_root=Path("/tmp"))
+                self.assertNotIsInstance(ctx_perm.exception, gate.TransientOwnerReviewError)
+                self.assertFalse(gate._is_transient_owner_review_error(ctx_perm.exception))
+
+            # Transient dispatch outcomes -> TransientOwnerReviewError.
+            for res in (
+                {"returncode": 0, "validation_ok": False, "validation_reason": "OUTCOME_UNKNOWN"},
+                {"returncode": 1, "validation_ok": False, "validation_reason": "nonzero_exit", "stderr": "HTTP 429 rate_limit cooldown"},
+                {"returncode": 1, "validation_ok": False, "validation_reason": "nonzero_exit", "stderr": "503 Service Unavailable"},
+            ):
+                with mock.patch.object(gate.pr_preflight_cli, "dispatch_preflight_prompts", return_value={"owner_A": res}):
+                    with self.assertRaises(gate.TransientOwnerReviewError) as ctx_tr:
+                        gate._default_run_owner_review("oahcom/AiMemoryBrainArchitecture", pr, eval_cmd="echo ok", repo_root=Path("/tmp"))
+                    self.assertTrue(gate._is_transient_owner_review_error(ctx_tr.exception))
+
+    def test_transient_rollback_rejects_float_prior_count_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            state_path = Path(td) / "pr_owner_gate_attempts.json"
+            rb_key = f"oahcom/aimemorybrainarchitecture#714:1:{SHA_A}"
+            state_path.write_text(
+                json.dumps({
+                    "oahcom/aimemorybrainarchitecture#714": [{"run": 1, "head": SHA_A}],
+                    "_transient_rollbacks": {rb_key: 0.9},
+                }),
+                encoding="utf-8",
+            )
+            rolled_back = gate._release_reserved_attempt_on_transient_error(
+                state_path, "oahcom/AiMemoryBrainArchitecture", 714, 1, SHA_A,
+            )
+            self.assertFalse(rolled_back)
+            saved = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["oahcom/aimemorybrainarchitecture#714"], [{"run": 1, "head": SHA_A}])
+            self.assertEqual(saved["_transient_rollbacks"][rb_key], 0.9)
 
 if __name__ == "__main__":
     unittest.main()
