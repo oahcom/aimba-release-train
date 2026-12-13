@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import os
+import signal
 import subprocess
 import sys
+import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -37,7 +40,7 @@ class TestOwnerMaxWorkersConcurrency(unittest.TestCase):
         active = 0
         peak = 0
 
-        def fake_run(argv, *, input, capture_output, text, timeout, check, env):
+        def fake_run(argv, *, input_text, timeout_seconds, env, stop_requested_fn):
             nonlocal active, peak
             with lock:
                 active += 1
@@ -47,7 +50,7 @@ class TestOwnerMaxWorkersConcurrency(unittest.TestCase):
             finally:
                 with lock:
                     active -= 1
-            return subprocess.CompletedProcess(argv, 0, stdout=f"ok:{input}", stderr="")
+            return subprocess.CompletedProcess(argv, 0, stdout=f"ok:{input_text}", stderr="")
 
         plan = {
             "base_sha": "a" * 40,
@@ -60,7 +63,10 @@ class TestOwnerMaxWorkersConcurrency(unittest.TestCase):
             },
         }
         with mock.patch.dict(os.environ, {"AIMBA_OWNER_MAX_WORKERS": "11"}, clear=False):
-            with mock.patch.object(pr_preflight_cli.subprocess, "run", side_effect=fake_run):
+            with mock.patch(
+                "scripts.ci._release_train_turbo_helpers.run_interruptible_subprocess",
+                side_effect=fake_run,
+            ):
                 results = pr_preflight_cli.dispatch_preflight_prompts(plan, eval_cmd="echo ok")
 
         self.assertGreaterEqual(peak, 3)
@@ -117,6 +123,119 @@ class TestOwnerMaxWorkersConcurrency(unittest.TestCase):
 
         self.assertEqual(captured["workers"], 11)
         self.assertEqual([oid for oid, _, _ in out], ["B", "C"])
+
+    def _wait_for_pid_files(self, pid_dir: Path, expected: int, timeout: float = 5.0) -> list[int]:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            files = sorted(pid_dir.glob("*.pid"))
+            if len(files) >= expected:
+                pids = [int(f.read_text(encoding="utf-8").strip()) for f in files]
+                if all(p > 0 for p in pids):
+                    return pids
+            time.sleep(0.05)
+        self.fail(f"timed out waiting for {expected} pid files in {pid_dir}")
+        return []
+
+    def _assert_pids_terminated(self, pids: list[int], timeout: float = 3.0) -> None:
+        deadline = time.monotonic() + timeout
+        remaining = set(pids)
+        while remaining and time.monotonic() < deadline:
+            for pid in list(remaining):
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    remaining.discard(pid)
+                except PermissionError:
+                    remaining.discard(pid)
+            if remaining:
+                time.sleep(0.05)
+        self.assertEqual(remaining, set(), f"child processes still alive: {remaining}")
+
+    def test_dispatch_preflight_prompts_base_exception_aborts_real_workers_promptly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pid_dir = Path(tmp)
+            child_script = (
+                "import os, pathlib, sys, time; "
+                "tag = sys.stdin.read().strip(); "
+                f"pathlib.Path({str(pid_dir)!r}, tag + '.pid').write_text(str(os.getpid())); "
+                "time.sleep(60)"
+            )
+            eval_cmd = f"{sys.executable} -c {child_script!r}"
+            plan = {
+                "base_sha": "a" * 40,
+                "head_sha": "b" * 40,
+                "chief_owner": "A",
+                "prompts": {
+                    "owner_B": {"prompt": "pB"},
+                    "owner_C": {"prompt": "pC"},
+                },
+            }
+
+            def _send_sigint_when_ready() -> None:
+                self._wait_for_pid_files(pid_dir, 2)
+                os.kill(os.getpid(), signal.SIGINT)
+
+            trigger = threading.Thread(target=_send_sigint_when_ready, daemon=True)
+            trigger.start()
+            t0 = time.monotonic()
+            try:
+                with self.assertRaises(KeyboardInterrupt):
+                    pr_preflight_cli.dispatch_preflight_prompts(
+                        plan,
+                        eval_cmd=eval_cmd,
+                        timeout_seconds=7200,
+                        max_workers=2,
+                    )
+            finally:
+                trigger.join(timeout=5.0)
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 5.0)
+            pids = self._wait_for_pid_files(pid_dir, 2)
+            self._assert_pids_terminated(pids)
+
+    def test_dispatch_preflight_prompts_stop_fn_aborts_real_parallel_workers_promptly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pid_dir = Path(tmp)
+            child_script = (
+                "import os, pathlib, sys, time; "
+                "tag = sys.stdin.read().strip(); "
+                f"pathlib.Path({str(pid_dir)!r}, tag + '.pid').write_text(str(os.getpid())); "
+                "time.sleep(60)"
+            )
+            eval_cmd = f"{sys.executable} -c {child_script!r}"
+            plan = {
+                "base_sha": "a" * 40,
+                "head_sha": "b" * 40,
+                "chief_owner": "A",
+                "prompts": {
+                    "owner_B": {"prompt": "pB"},
+                    "owner_C": {"prompt": "pC"},
+                },
+            }
+            stop = {"flag": False}
+
+            def _flip_stop_when_ready() -> None:
+                self._wait_for_pid_files(pid_dir, 2)
+                stop["flag"] = True
+
+            trigger = threading.Thread(target=_flip_stop_when_ready, daemon=True)
+            trigger.start()
+            t0 = time.monotonic()
+            try:
+                with self.assertRaises(InterruptedError):
+                    pr_preflight_cli.dispatch_preflight_prompts(
+                        plan,
+                        eval_cmd=eval_cmd,
+                        timeout_seconds=7200,
+                        stop_requested_fn=lambda: stop["flag"],
+                        max_workers=2,
+                    )
+            finally:
+                trigger.join(timeout=5.0)
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 5.0)
+            pids = self._wait_for_pid_files(pid_dir, 2)
+            self._assert_pids_terminated(pids)
 
 
 if __name__ == "__main__":

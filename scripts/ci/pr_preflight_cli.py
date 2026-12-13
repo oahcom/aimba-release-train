@@ -17,6 +17,7 @@ import re
 import shlex
 import subprocess
 import sys
+import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -527,27 +528,48 @@ def dispatch_preflight_prompts(
 
     raw_results: dict[str, dict[str, Any]] = {}
     workers = min(eff_workers, len(prompt_items))
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        fut_to_key = {
-            pool.submit(
-                _dispatch_single_preflight_prompt,
-                entry=entry,
+    abort_event = threading.Event()
+
+    def _effective_stop_requested() -> bool:
+        return abort_event.is_set() or (stop_requested_fn is not None and bool(stop_requested_fn()))
+
+    def _run_worker(item_entry: Mapping[str, Any]) -> dict[str, Any]:
+        if _effective_stop_requested():
+            raise InterruptedError("stop requested before preflight dispatch")
+        try:
+            return _dispatch_single_preflight_prompt(
+                entry=item_entry,
                 argv=argv,
                 eff_timeout=eff_timeout,
                 proc_env=proc_env,
                 head_sha=head_sha,
                 chief_owner=chief_owner,
-                stop_requested_fn=stop_requested_fn,
-            ): key
+                stop_requested_fn=_effective_stop_requested,
+            )
+        except BaseException:
+            abort_event.set()
+            raise
+
+    pool = ThreadPoolExecutor(max_workers=workers)
+    fut_to_key: dict[Any, str] = {}
+    aborted = False
+    try:
+        fut_to_key = {
+            pool.submit(_run_worker, entry): key
             for key, entry in prompt_items
         }
-        try:
-            for fut in as_completed(fut_to_key):
-                raw_results[fut_to_key[fut]] = fut.result()
-        except BaseException:
-            for f in fut_to_key:
-                f.cancel()
-            raise
+        for fut in as_completed(fut_to_key):
+            raw_results[fut_to_key[fut]] = fut.result()
+    except BaseException:
+        aborted = True
+        abort_event.set()
+        for f in fut_to_key:
+            f.cancel()
+        pool.shutdown(wait=False, cancel_futures=True)
+        raise
+    finally:
+        if not aborted:
+            pool.shutdown(wait=True)
     return {key: raw_results[key] for key, _ in prompt_items}
 
 
