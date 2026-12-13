@@ -31,9 +31,16 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Sequence
 from zoneinfo import ZoneInfo
 
+_REPO_ROOT = str(Path(__file__).resolve().parents[2])
+_CI_DIR = str(Path(__file__).resolve().parent)
+for _p in (_CI_DIR, _REPO_ROOT):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
 try:
     from scripts.ci.release_train_status import (
         DEFAULT_STATUS_FILE,
+        _safe_error,
         tx_checkpoint_path_for_lock,
     )
 except ImportError:
@@ -42,12 +49,19 @@ except ImportError:
         sys.path.insert(0, _ci_dir)
     from release_train_status import (  # type: ignore[no-redef]
         DEFAULT_STATUS_FILE,
+        _safe_error,
         tx_checkpoint_path_for_lock,
     )
 try:
     from scripts.ci import _release_train_turbo_helpers as _turbo_helpers
 except ImportError:  # pragma: no cover
     import _release_train_turbo_helpers as _turbo_helpers  # type: ignore[no-redef]
+try:
+    from scripts.ci.release_train_github import GitHubCLI
+    from scripts.ci.release_train_phase2 import resolve_target_release_branch
+except ImportError:  # pragma: no cover
+    from release_train_github import GitHubCLI  # type: ignore[no-redef]
+    from release_train_phase2 import resolve_target_release_branch  # type: ignore[no-redef]
 
 
 def classify_retry_outcome(
@@ -258,7 +272,7 @@ class TurboSupervisor:
             self._active_proc = p
 
         return _turbo_helpers.run_cycle_streaming(
-            [*cmd, "--release-date", cst_date],
+            list(cmd),
             set_active_proc=_set_proc,
             is_stop_requested=lambda: self._stop_requested,
         )
@@ -281,32 +295,45 @@ class TurboSupervisor:
         if not _HEX_SHA_RE.fullmatch(main_sha):
             raise WorkIdentityFetchError(f"invalid main_sha returned: {main_sha!r}")
         try:
-            p = subprocess.run(
-                ["gh", "api", f"repos/{self.repo}/git/ref/heads/{branch}", "--jq", ".object.sha"],
-                capture_output=True, text=True, timeout=20, check=False,
+            target_dt = dt.datetime.combine(
+                dt.date.fromisoformat(cst_date), dt.time(12, 0), tzinfo=CST_TZ,
+            )
+            sel = resolve_target_release_branch(
+                GitHubCLI(self.repo, dry_run=True),
+                release_date=None,
+                now=target_dt,
             )
         except Exception as exc:
-            raise WorkIdentityFetchError(f"failed to query {branch} ref: {exc}") from exc
-        if p.returncode == 0:
-            branch_sha = p.stdout.strip().lower()
-        elif "404" not in (p.stderr or "") and "Not Found" not in (p.stderr or ""):
-            raise WorkIdentityFetchError(f"gh api {branch} ref failed (rc={p.returncode}): {p.stderr.strip()}")
-        try:
-            p = subprocess.run(
-                ["gh", "pr", "list", "--repo", self.repo, "--base", branch, "--state", "open", "--json", "number"],
-                capture_output=True, text=True, timeout=20, check=False,
-            )
-        except Exception as exc:
-            raise WorkIdentityFetchError(f"failed to list open PRs for {branch}: {exc}") from exc
-        if p.returncode != 0:
-            raise WorkIdentityFetchError(f"gh pr list failed (rc={p.returncode}): {p.stderr.strip()}")
-        try:
-            items = json.loads(p.stdout or "[]")
-        except json.JSONDecodeError as exc:
-            raise WorkIdentityFetchError(f"invalid JSON from gh pr list: {exc}") from exc
-        if not isinstance(items, list):
-            raise WorkIdentityFetchError("gh pr list returned non-list JSON")
-        eligible = [int(i["number"]) for i in items if isinstance(i, dict) and "number" in i]
+            raise WorkIdentityFetchError(f"failed to resolve target release branch: {exc}") from exc
+        branch = sel.today_branch
+        if sel.today_branch_exists:
+            try:
+                p = subprocess.run(
+                    ["gh", "api", f"repos/{self.repo}/git/ref/heads/{branch}", "--jq", ".object.sha"],
+                    capture_output=True, text=True, timeout=20, check=False,
+                )
+            except Exception as exc:
+                raise WorkIdentityFetchError(f"failed to query {branch} ref: {exc}") from exc
+            if p.returncode == 0:
+                branch_sha = p.stdout.strip().lower()
+            elif "404" not in (p.stderr or "") and "Not Found" not in (p.stderr or ""):
+                raise WorkIdentityFetchError(f"gh api {branch} ref failed (rc={p.returncode}): {p.stderr.strip()}")
+            try:
+                p = subprocess.run(
+                    ["gh", "pr", "list", "--repo", self.repo, "--base", branch, "--state", "open", "--json", "number"],
+                    capture_output=True, text=True, timeout=20, check=False,
+                )
+            except Exception as exc:
+                raise WorkIdentityFetchError(f"failed to list open PRs for {branch}: {exc}") from exc
+            if p.returncode != 0:
+                raise WorkIdentityFetchError(f"gh pr list failed (rc={p.returncode}): {p.stderr.strip()}")
+            try:
+                items = json.loads(p.stdout or "[]")
+            except json.JSONDecodeError as exc:
+                raise WorkIdentityFetchError(f"invalid JSON from gh pr list: {exc}") from exc
+            if not isinstance(items, list):
+                raise WorkIdentityFetchError("gh pr list returned non-list JSON")
+            eligible = [int(i["number"]) for i in items if isinstance(i, dict) and "number" in i]
         return compute_work_identity(
             cst_date=cst_date,
             main_sha=main_sha,
@@ -327,7 +354,13 @@ class TurboSupervisor:
         if has_tx:
             try:
                 return self._fetch_work_identity_fn(cst_date), None
-            except WorkIdentityFetchError:
+            except WorkIdentityFetchError as exc:
+                _turbo_helpers.log_turbo_event(
+                    "work_identity_error",
+                    phase="prepare_tx",
+                    cst_date=cst_date,
+                    error=repr(_safe_error(str(exc))),
+                )
                 empty_id = compute_work_identity(
                     cst_date=cst_date, main_sha="", today_branch=f"release/{cst_date}",
                     today_branch_sha="", eligible_prs=(),
@@ -338,7 +371,13 @@ class TurboSupervisor:
             return None, (f"health_wait:{health.reason}", self._next_transient_delay())
         try:
             identity = self._fetch_work_identity_fn(cst_date)
-        except WorkIdentityFetchError:
+        except WorkIdentityFetchError as exc:
+            _turbo_helpers.log_turbo_event(
+                "work_identity_error",
+                phase="prepare",
+                cst_date=cst_date,
+                error=repr(_safe_error(str(exc))),
+            )
             return None, ("work_identity_error", self._next_transient_delay())
         if self._last_blocked_identity is not None and identity == self._last_blocked_identity:
             return None, ("wait_blocked_unchanged", self.permanent_poll_seconds)
@@ -359,7 +398,13 @@ class TurboSupervisor:
             return "progress_immediate", 0.0
         try:
             post_identity = self._fetch_work_identity_fn(current_cst_date(self._now_utc_fn()))
-        except WorkIdentityFetchError:
+        except WorkIdentityFetchError as exc:
+            _turbo_helpers.log_turbo_event(
+                "work_identity_error",
+                phase="post_cycle",
+                cst_date=identity.cst_date,
+                error=repr(_safe_error(str(exc))),
+            )
             self._last_blocked_identity = None
             self._last_idle_identity = None
             return "work_identity_error", self._next_transient_delay()
