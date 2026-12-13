@@ -85,7 +85,8 @@ class TestGeminiReceiptSecurityRegressions(unittest.TestCase):
                         session_db=db, review_id=REV1_ID, repo=REPO, pr_number=PR_NUM,
                         head_sha=HEAD_SHA, reviewer_slot="reviewer_1", prompt=PROMPT_1, reply=REPLY_1,
                     )
-                self.assertIn("0400 or 0600", str(perm_ctx.exception))
+                expected_modes = "0400, 0600, or 0440" if os.geteuid() == 0 else "0400 or 0600"
+                self.assertIn(f"permissions must be {expected_modes} (got 0o644)", str(perm_ctx.exception))
 
             # 3. Valid 0400 key signs & verifies cleanly
             with mock.patch.dict(os.environ, {gpr.HMAC_KEY_FILE_ENV: str(key_ro)}):
