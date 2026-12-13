@@ -31,11 +31,14 @@ from local_ci_cache_prune import (  # noqa: E402
 )
 from local_ci_checks import (  # noqa: E402
     AID_2026_001_MANIFEST_VALIDATION_CODE, DEFAULT_TIMEOUT_SECONDS,
-    RED_REQUIRED_MERGES_SINCE, SUMMARY_SNIPPET_CHARS, TERM_GRACE_SECONDS,
+    DEGRADED_NO_ADMIN_TOKEN, RED_REQUIRED_MERGES_SINCE, SUMMARY_SNIPPET_CHARS,
+    TERM_GRACE_SECONDS,
     CheckResult, CheckSpec, build_main_checks, build_schedule_checks,
-    build_subprocess_env, execute_checks_concurrently, isolated_worktree,
+    build_subprocess_env, execute_checks_concurrently,
+    is_degraded_no_admin_token, isolated_worktree,
     prepare_claim_authority_refs, prepare_claim_preset,
     resolve_origin_main_sha, run_in_worktree, run_single_check, select_checks,
+    summarize_audit_counts,
 )
 
 DEFAULT_REPO_DIR = Path("/home/ubuntu/AiMemoryBrainArchitecture")
@@ -244,12 +247,16 @@ def execute_suite(
     for spec in specs:
         res = results_by_name[spec.name]
         if not dry_run and not res.ok:
-            summary = res.stderr_tail.strip() or res.stdout_tail.strip() or f"exit_code={res.exit_code}"
-            emitted = record_alert(
-                alerts_path, suite=suite, check_name=res.name, dedup_key=dedup_key,
-                exit_code=res.exit_code, summary=summary, now_epoch=now_epoch,
-            )
-            res.alert_emitted, res.alert_deduped = emitted, not emitted
+            if is_degraded_no_admin_token(res):
+                res.degraded = True
+                res.degraded_reason = DEGRADED_NO_ADMIN_TOKEN
+            else:
+                summary = res.stderr_tail.strip() or res.stdout_tail.strip() or f"exit_code={res.exit_code}"
+                emitted = record_alert(
+                    alerts_path, suite=suite, check_name=res.name, dedup_key=dedup_key,
+                    exit_code=res.exit_code, summary=summary, now_epoch=now_epoch,
+                )
+                res.alert_emitted, res.alert_deduped = emitted, not emitted
         ordered.append(res)
     return ordered
 
@@ -347,20 +354,23 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _format_result_line(item: dict) -> str:
+    flag = "DRY" if item.get("dry_run") else ("PASS" if item.get("ok") else ("DEGRADED" if item.get("degraded") else "FAIL"))
+    line = f"  [{flag}] {item['name']} (rc={item['exit_code']}, {item['duration_sec']:.2f}s)"
+    if item.get("dry_run"):
+        cmd_preview = " ".join(item["cmd"])
+        return f"{line} :: {cmd_preview[:157] + '...' if len(cmd_preview) > 160 else cmd_preview}"
+    if item.get("degraded"):
+        return f"{line} [{item.get('degraded_reason') or 'degraded'}]"
+    if not item.get("ok"):
+        suffix = " [alert:sent]" if item.get("alert_emitted") else (" [alert:dedup-24h]" if item.get("alert_deduped") else "")
+        return line + suffix
+    return line
+
+
 def _emit_result_lines(results: Sequence[dict]) -> None:
     for item in results:
-        flag = "DRY" if item.get("dry_run") else ("PASS" if item.get("ok") else "FAIL")
-        line = f"  [{flag}] {item['name']} (rc={item['exit_code']}, {item['duration_sec']:.2f}s)"
-        if item.get("dry_run"):
-            cmd_preview = " ".join(item["cmd"])
-            cmd_preview = cmd_preview[:157] + "..." if len(cmd_preview) > 160 else cmd_preview
-            line += f" :: {cmd_preview}"
-        elif not item.get("ok"):
-            suffix = " [alert:sent]" if item.get("alert_emitted") else (
-                " [alert:dedup-24h]" if item.get("alert_deduped") else ""
-            )
-            line += suffix
-        print(line)
+        print(_format_result_line(item))
 
 
 def emit_output(report: dict, as_json: bool) -> None:
@@ -415,14 +425,15 @@ def _finalize_audit_report(
     args: argparse.Namespace, *, results: Sequence[CheckResult], target_sha: str | None,
     mem_mib: float, ts_iso: str, now_ts: float, runs_dir: Path, last_sha_path: Path,
 ) -> int:
-    passed = sum(1 for r in results if r.ok)
-    all_ok = passed == len(results)
+    status, passed, degraded, failed = summarize_audit_counts(results, dry_run=args.dry_run)
+    all_ok = failed == 0 and degraded == 0
     report: dict = {
         "ts": ts_iso, "suite": args.command,
-        "status": "dry_run" if args.dry_run else ("passed" if all_ok else "failed"),
+        "status": status,
         "repo_dir": str(args.repo_dir), "repo": args.repo, "max_workers": args.max_workers,
         "mem_available_mib": round(mem_mib, 1), "total": len(results),
-        "passed": passed, "failed": len(results) - passed, "results": [asdict(r) for r in results],
+        "passed": passed, "degraded": degraded, "failed": failed,
+        "results": [asdict(r) for r in results],
     }
     if target_sha:
         report["target_sha"] = target_sha
@@ -437,7 +448,7 @@ def _finalize_audit_report(
                 atomic_write_text(last_sha_path, target_sha + "\n")
             report["last_main_sha_updated"] = updated
     emit_output(report, args.as_json)
-    return 0 if (args.dry_run or all_ok) else 1
+    return 0 if (args.dry_run or failed == 0) else 1
 
 
 def _run_audit_cli(

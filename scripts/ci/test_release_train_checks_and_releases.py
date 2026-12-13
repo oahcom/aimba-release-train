@@ -269,6 +269,90 @@ class ReleaseTrainChecksAndReleasesTests(unittest.TestCase):
         self.assertEqual(len(creates), 1)
         sleep_mock.assert_not_called()
 
+    def test_load_required_checks_prefers_origin_main_over_old_release_checkout(self) -> None:
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        from scripts.ci.release_train_selection import load_required_checks
+
+        old_six = [
+            "BMCP conformance suite (hard gate)",
+            "GOV-DOC-001 structural checks",
+            "Test reachability",
+            "crate-layering",
+            "rt-gates",
+            "rust-workspace-test",
+        ]
+        new_three = [
+            "BMCP conformance suite (hard gate)",
+            "GOV-DOC-001 structural checks",
+            "Test reachability",
+        ]
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "target"
+            repo.mkdir()
+            git = lambda *a: subprocess.run(["git", "-C", str(repo), *a], check=True, capture_output=True, text=True)
+            git("init", "-b", "main")
+            git("config", "user.email", "test@example.com")
+            git("config", "user.name", "Test")
+            cfg = repo / "scripts" / "ci" / "config" / "main-required-contexts.json"
+            cfg.parent.mkdir(parents=True)
+
+            # Initial old commit (6 checks) -> branch release/old
+            cfg.write_text(json.dumps({"inventories": [{"effective_until": None, "contexts": old_six}]}), encoding="utf-8")
+            git("add", ".")
+            git("commit", "-m", "old 6-check config")
+            git("branch", "release/old")
+
+            # Advance main to 3 checks and point refs/remotes/origin/main to it
+            cfg.write_text(json.dumps({"inventories": [{"effective_until": None, "contexts": new_three}]}), encoding="utf-8")
+            git("add", ".")
+            git("commit", "-m", "new 3-check config")
+            main_sha = git("rev-parse", "HEAD").stdout.strip()
+            git("update-ref", "refs/remotes/origin/main", main_sha)
+
+            # Checkout old release branch whose working tree has 6 checks
+            git("checkout", "release/old")
+            self.assertEqual(load_required_checks(repo), tuple(new_three))
+
+    def test_load_required_checks_falls_back_to_working_tree_when_no_origin_main(self) -> None:
+        import tempfile
+        from pathlib import Path
+        from scripts.ci.release_train_selection import load_required_checks
+
+        custom = ["custom-gate-a", "custom-gate-b"]
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = root / "scripts" / "ci" / "config" / "main-required-contexts.json"
+            cfg.parent.mkdir(parents=True)
+            cfg.write_text(json.dumps({"inventories": [{"effective_until": None, "contexts": custom}]}), encoding="utf-8")
+            self.assertEqual(load_required_checks(root), tuple(custom))
+
+    def test_load_required_checks_fails_closed_on_corrupt_origin_main_json(self) -> None:
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        from scripts.ci.release_train_selection import load_required_checks
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "corrupt"
+            repo.mkdir()
+            git = lambda *a: subprocess.run(["git", "-C", str(repo), *a], check=True, capture_output=True, text=True)
+            git("init", "-b", "main")
+            git("config", "user.email", "test@example.com")
+            git("config", "user.name", "Test")
+            cfg = repo / "scripts" / "ci" / "config" / "main-required-contexts.json"
+            cfg.parent.mkdir(parents=True)
+            cfg.write_text("{not valid json", encoding="utf-8")
+            git("add", ".")
+            git("commit", "-m", "corrupt config")
+            main_sha = git("rev-parse", "HEAD").stdout.strip()
+            git("update-ref", "refs/remotes/origin/main", main_sha)
+
+            with self.assertRaises(RuntimeError):
+                load_required_checks(repo)
+
 
 if __name__ == "__main__":
     unittest.main()
