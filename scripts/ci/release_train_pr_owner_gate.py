@@ -18,10 +18,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
-_CI_DIR = str(Path(__file__).resolve().parent)
-_REPO_ROOT = str(Path(__file__).resolve().parents[2])
+_PARENTS = Path(__file__).resolve().parents
+_CI_DIR = str(_PARENTS[0])
+_REPO_ROOT = str(_PARENTS[2]) if len(_PARENTS) > 2 else None
 for _p in (_REPO_ROOT, _CI_DIR):
-    if _p not in sys.path:
+    if _p and _p not in sys.path:
         sys.path.insert(0, _p)
 
 sys.modules.setdefault("release_train_pr_owner_gate", sys.modules[__name__])

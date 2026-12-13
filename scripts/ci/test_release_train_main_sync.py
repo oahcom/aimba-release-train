@@ -441,5 +441,48 @@ class TestMainSyncLogic(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, msg=f"stdout={proc.stdout}\nstderr={proc.stderr}")
 
 
+    def test_flat_snapshot_dir_without_scripts_ci_parent_imports_and_runs(self) -> None:
+        # Copies scripts/ci/*.py (non-test) into a flat temp directory with NO scripts/ci/ parent
+        # hierarchy and verifies direct script execution + transitive imports with NO PYTHONPATH.
+        env = {k: v for k, v in subprocess.os.environ.items() if k != "PYTHONPATH"}
+        src_ci_dir = Path(_REPO_ROOT) / "scripts" / "ci"
+        with tempfile.TemporaryDirectory() as td:
+            flat_dir = Path(td) / "flat-snapshot"
+            flat_dir.mkdir(parents=True, exist_ok=True)
+            for py_file in src_ci_dir.glob("*.py"):
+                if py_file.name.startswith("test_"):
+                    continue
+                shutil.copy2(py_file, flat_dir / py_file.name)
+
+            help_proc = subprocess.run(
+                [sys.executable, str(flat_dir / "release_train_turbo.py"), "--help"],
+                cwd=td, env=env, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(help_proc.returncode, 0, msg=f"stderr={help_proc.stderr}")
+
+            clone_dest = Path(td) / "managed-sync-repo"
+            code = (
+                f"import sys; sys.path.insert(0, {str(flat_dir)!r}); "
+                "import _release_train_turbo_helpers as th; "
+                "import release_train_turbo as rt; "
+                "import release_train_main_sync as ms; "
+                "import release_train_pr_owner_gate as og; "
+                "import pr_preflight_cli as ppc; "
+                "import release_train_check_runs as cr; "
+                "import chatgpt_eval_dispatch as ced; "
+                "assert callable(ppc.main) and callable(cr.parse_check_runs) and callable(ced.main); "
+                f"dest = th.ensure_managed_target_repo('oahcom/AiMemoryBrainArchitecture', target_dir={str(clone_dest)!r}, remote_url={str(self.bare)!r}); "
+                "assert (dest / '.git').exists(); "
+                "ms.sync_main_to_active_release = lambda **kw: ms.MainSyncResult('in_sync', kw['active_release_branch'], 'sync/main-to-release-2026-12-13'); "
+                "og.scan_release_prs_for_owner_gate = lambda **kw: []; "
+                "summary = th.run_pre_cycle_governance_hooks(repo='oahcom/AiMemoryBrainArchitecture', cst_date='2026-12-13', repo_dir=dest); "
+                "assert summary['main_sync'] == {'action': 'in_sync', 'pr_number': None}, summary; "
+                "assert summary['owner_gate'] == [], summary; "
+                "assert summary['main_sync_blocked'] is False, summary"
+            )
+            proc = subprocess.run([sys.executable, "-c", code], cwd=td, env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(proc.returncode, 0, msg=f"stdout={proc.stdout}\nstderr={proc.stderr}")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -20,36 +20,64 @@ import sys
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-_REPO_ROOT = str(Path(__file__).resolve().parents[2])
-if _REPO_ROOT not in sys.path:
-    sys.path.insert(0, _REPO_ROOT)
+_PARENTS = Path(__file__).resolve().parents
+_CI_DIR = str(_PARENTS[0])
+_REPO_ROOT = str(_PARENTS[2]) if len(_PARENTS) > 2 else None
+for _p in (_REPO_ROOT, _CI_DIR):
+    if _p and _p not in sys.path:
+        sys.path.insert(0, _p)
 
 sys.modules.setdefault("pr_preflight_cli", sys.modules[__name__])
 sys.modules.setdefault("scripts.ci.pr_preflight_cli", sys.modules[__name__])
 
-from scripts.ci.release_approval import (
-    DEFAULT_CONFIG_PATH,
-    _DISPATCH_SESSION_RE,
-    build_owner_review_prompt,
-    build_pr_review_prompt,
-    find_orphan_paths,
-    load_release_owners,
-    parse_owner_approval,
-    resolve_impacted_owners,
-)
-from scripts.ci.release_train_drift_gate import (
-    collect_git_raw_diff_entries,
-    compute_owner_domain_scope_fingerprint,
-    normalize_repo_id,
-)
-from scripts.ci.release_train_common import VALID_EVAL_PROVIDERS
-from scripts.ci.release_train_eleven_questions import prompt_requires_eleven_questions
-from scripts.ci.release_train_evidence import DEFAULT_SESSION_DB, _owner_prompt_matches
-from scripts.ci.release_train_gemini_receipts import receipts_db_path_for
-from scripts.ci.release_train_owner_state import (
-    find_reusable_owner_approval_in_receipts,
-    prompt_core_spec_sha256,
-)
+try:
+    from scripts.ci.release_approval import (
+        DEFAULT_CONFIG_PATH,
+        _DISPATCH_SESSION_RE,
+        build_owner_review_prompt,
+        build_pr_review_prompt,
+        find_orphan_paths,
+        load_release_owners,
+        parse_owner_approval,
+        resolve_impacted_owners,
+    )
+    from scripts.ci.release_train_drift_gate import (
+        collect_git_raw_diff_entries,
+        compute_owner_domain_scope_fingerprint,
+        normalize_repo_id,
+    )
+    from scripts.ci.release_train_common import VALID_EVAL_PROVIDERS
+    from scripts.ci.release_train_eleven_questions import prompt_requires_eleven_questions
+    from scripts.ci.release_train_evidence import DEFAULT_SESSION_DB, _owner_prompt_matches
+    from scripts.ci.release_train_gemini_receipts import receipts_db_path_for
+    from scripts.ci.release_train_owner_state import (
+        find_reusable_owner_approval_in_receipts,
+        prompt_core_spec_sha256,
+    )
+except ImportError:
+    from release_approval import (  # type: ignore[no-redef]
+        DEFAULT_CONFIG_PATH,
+        _DISPATCH_SESSION_RE,
+        build_owner_review_prompt,
+        build_pr_review_prompt,
+        find_orphan_paths,
+        load_release_owners,
+        parse_owner_approval,
+        resolve_impacted_owners,
+    )
+    from release_train_drift_gate import (  # type: ignore[no-redef]
+        collect_git_raw_diff_entries,
+        compute_owner_domain_scope_fingerprint,
+        normalize_repo_id,
+    )
+    from release_train_common import VALID_EVAL_PROVIDERS  # type: ignore[no-redef]
+    from release_train_eleven_questions import prompt_requires_eleven_questions  # type: ignore[no-redef]
+    from release_train_evidence import DEFAULT_SESSION_DB, _owner_prompt_matches  # type: ignore[no-redef]
+    from release_train_gemini_receipts import receipts_db_path_for  # type: ignore[no-redef]
+    from release_train_owner_state import (  # type: ignore[no-redef]
+        find_reusable_owner_approval_in_receipts,
+        prompt_core_spec_sha256,
+    )
 
 _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 _UNSAFE_REF_CHARS_RE = re.compile(r"[\x00-\x1f\x7f\s]")
@@ -503,7 +531,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         description="Opt-in self-service PR preflight CLI (reuses exact release-train prompt builders & receipts)."
     )
     parser.add_argument("--repo", default="oahcom/AiMemoryBrainArchitecture")
-    parser.add_argument("--repo-root", default=str(Path(__file__).resolve().parents[2]))
+    parser.add_argument("--repo-root", default=_REPO_ROOT or _CI_DIR)
     parser.add_argument("--pr", type=int, required=True, help="PR number")
     parser.add_argument("--base", required=True, help="Base commit SHA")
     parser.add_argument("--head", required=True, help="Head commit SHA")
