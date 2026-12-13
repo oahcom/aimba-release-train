@@ -496,21 +496,24 @@ class TurboSupervisor:
     def run_forever(self, *, max_cycles: Optional[int] = None) -> int:
         cycles = 0
         _turbo_helpers.log_turbo_event("supervisor_start", repo=self.repo)
-        while not self._stop_requested:
-            action, sleep_seconds = self.run_once()
-            cycles += 1
-            if action == "fatal_exit":
-                _turbo_helpers.log_turbo_event("supervisor_exit", action=action, cycles=cycles, exit_code=1)
-                return 1
-            if max_cycles is not None and cycles >= max_cycles:
-                _turbo_helpers.log_turbo_event("supervisor_exit", action=action, cycles=cycles, exit_code=0)
-                return 0
-            if sleep_seconds > 0 and not self._stop_requested:
-                self._sleep_interruptible(sleep_seconds)
-        if self._owner_gate_thread is not None and self._owner_gate_thread.is_alive():
-            self._owner_gate_thread.join(timeout=5.0)
-        _turbo_helpers.log_turbo_event("supervisor_exit", action="stop_requested", cycles=cycles, exit_code=0)
-        return 0
+        try:
+            while not self._stop_requested:
+                action, sleep_seconds = self.run_once()
+                cycles += 1
+                if action == "fatal_exit":
+                    _turbo_helpers.log_turbo_event("supervisor_exit", action=action, cycles=cycles, exit_code=1)
+                    return 1
+                if max_cycles is not None and cycles >= max_cycles:
+                    _turbo_helpers.log_turbo_event("supervisor_exit", action=action, cycles=cycles, exit_code=0)
+                    return 0
+                if sleep_seconds > 0 and not self._stop_requested:
+                    self._sleep_interruptible(sleep_seconds)
+            _turbo_helpers.log_turbo_event("supervisor_exit", action="stop_requested", cycles=cycles, exit_code=0)
+            return 0
+        finally:
+            self._stop_requested = True
+            if self._owner_gate_thread is not None and self._owner_gate_thread.is_alive():
+                self._owner_gate_thread.join(timeout=10.0)
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:

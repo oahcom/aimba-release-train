@@ -23,6 +23,8 @@ from typing import Any, Mapping, Sequence
 _REPO_ROOT = str(Path(__file__).resolve().parents[2])
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
+sys.modules.setdefault("pr_preflight_cli", sys.modules[__name__])
+sys.modules.setdefault("scripts.ci.pr_preflight_cli", sys.modules[__name__])
 
 from scripts.ci.release_approval import (
     DEFAULT_CONFIG_PATH,
@@ -436,7 +438,7 @@ def dispatch_preflight_prompts(
     argv = shlex.split(eval_cmd)
     if not argv:
         raise ValueError("eval_cmd must be non-empty")
-    eff_timeout = int(timeout_seconds) if (timeout_seconds is not None and int(timeout_seconds) > 0) else 7200
+    eff_timeout = int(timeout_seconds) if (timeout_seconds is not None and not isinstance(timeout_seconds, bool) and int(timeout_seconds) > 0) else 7200
     base_sha = str(plan.get("base_sha") or "").strip().lower()
     head_sha = str(plan.get("head_sha") or "").strip().lower()
     chief_owner = str(plan.get("chief_owner") or "A").strip().upper()

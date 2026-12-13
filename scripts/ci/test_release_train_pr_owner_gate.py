@@ -557,5 +557,138 @@ class TestOwnerGateStateMachineAndContracts(unittest.TestCase):
                 sup._owner_gate_thread.join(timeout=2.0)
 
 
+    def test_interrupted_run1_and_run2_release_attempt_and_preserve_retry_label(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            state_path = Path(td) / "pr_owner_gate_attempts.json"
+            pr = _make_pr(number=910, head_sha=SHA_A)
+            # (a) Run 1 interrupted -> reservation rolled back -> restart runs Run 1 cleanly.
+            run1_calls = 0
+
+            def _run1_flaky(*_a: Any, **_kw: Any) -> gate.OwnerReviewOutcome:
+                nonlocal run1_calls
+                run1_calls += 1
+                if run1_calls == 1:
+                    raise InterruptedError("sigterm during run 1")
+                return gate.OwnerReviewOutcome(status="changes_requested", summary="fix needed")
+
+            posted: list[str] = []
+            act1 = gate.evaluate_pr_owner_gate(
+                "oahcom/AiMemoryBrainArchitecture", pr, comments=[], trusted_logins=gate.DEFAULT_TRUSTED_LOGINS,
+                attempt_state_path=state_path, run_owner_review_fn=_run1_flaky,
+                post_comment_fn=lambda _r, _n, b: posted.append(b), rerun_pr_gate_fn=lambda *_a, **_kw: 0,
+            )
+            self.assertEqual(act1.action, "stopped")
+            self.assertEqual(json.loads(state_path.read_text(encoding="utf-8")), {})
+            act1_retry = gate.evaluate_pr_owner_gate(
+                "oahcom/AiMemoryBrainArchitecture", pr, comments=[], trusted_logins=gate.DEFAULT_TRUSTED_LOGINS,
+                attempt_state_path=state_path, run_owner_review_fn=_run1_flaky,
+                post_comment_fn=lambda _r, _n, b: posted.append(b), rerun_pr_gate_fn=lambda *_a, **_kw: 0,
+            )
+            self.assertEqual(act1_retry.action, "reviewed_run1")
+            self.assertEqual(run1_calls, 2)
+
+            # (b) Run 2 interrupted -> run=2 reservation rolled back & owner-review-retry label NOT removed.
+            pr_retry = _make_pr(number=910, head_sha=SHA_B, labels=[gate.RETRY_LABEL])
+            comments_after_r1 = [{"author": {"login": "oahcom"}, "createdAt": "2026-12-13T00:00:00Z", "body": posted[0]}]
+            removed_labels: list[int] = []
+            run2_calls = 0
+
+            def _run2_flaky(*_a: Any, **_kw: Any) -> gate.OwnerReviewOutcome:
+                nonlocal run2_calls
+                run2_calls += 1
+                if run2_calls == 1:
+                    raise InterruptedError("sigterm during run 2")
+                return gate.OwnerReviewOutcome(status="passed", summary="lgtm")
+
+            act2 = gate.evaluate_pr_owner_gate(
+                "oahcom/AiMemoryBrainArchitecture", pr_retry, comments=comments_after_r1,
+                trusted_logins=gate.DEFAULT_TRUSTED_LOGINS, attempt_state_path=state_path,
+                run_owner_review_fn=_run2_flaky, post_comment_fn=lambda _r, _n, b: posted.append(b),
+                rerun_pr_gate_fn=lambda *_a, **_kw: 0, remove_retry_label_fn=lambda _r, n: removed_labels.append(n),
+            )
+            self.assertEqual(act2.action, "stopped")
+            self.assertEqual(removed_labels, [])
+            saved_after_int = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved_after_int.get("oahcom/aimemorybrainarchitecture#910"), [{"head": SHA_A, "run": 1}])
+
+            # Restarting Run 2 succeeds and now removes the retry label.
+            act2_retry = gate.evaluate_pr_owner_gate(
+                "oahcom/AiMemoryBrainArchitecture", pr_retry, comments=comments_after_r1,
+                trusted_logins=gate.DEFAULT_TRUSTED_LOGINS, attempt_state_path=state_path,
+                run_owner_review_fn=_run2_flaky, post_comment_fn=lambda _r, _n, b: posted.append(b),
+                rerun_pr_gate_fn=lambda *_a, **_kw: 0, remove_retry_label_fn=lambda _r, n: removed_labels.append(n),
+            )
+            self.assertEqual(act2_retry.action, "reviewed_run2")
+            self.assertEqual(removed_labels, [910])
+
+    def test_timeout_validation_bounds_and_preflight_module_alias(self) -> None:
+        self.assertEqual(gate.resolve_owner_gate_dispatch_timeout({"AIMBA_OWNER_GATE_DISPATCH_TIMEOUT_SECONDS": True}), 7200)  # type: ignore[dict-item]
+        self.assertEqual(gate.resolve_owner_gate_dispatch_timeout({"AIMBA_OWNER_GATE_DISPATCH_TIMEOUT_SECONDS": False}), 7200)  # type: ignore[dict-item]
+        self.assertEqual(gate.resolve_owner_gate_dispatch_timeout({"AIMBA_OWNER_GATE_DISPATCH_TIMEOUT_SECONDS": 3600}), 7200)  # type: ignore[dict-item]
+        self.assertEqual(gate.resolve_owner_gate_dispatch_timeout({"AIMBA_OWNER_GATE_DISPATCH_TIMEOUT_SECONDS": "0"}), 7200)
+        self.assertEqual(gate.resolve_owner_gate_dispatch_timeout({"AIMBA_OWNER_GATE_DISPATCH_TIMEOUT_SECONDS": "-10"}), 7200)
+        self.assertEqual(gate.resolve_owner_gate_dispatch_timeout({"AIMBA_OWNER_GATE_DISPATCH_TIMEOUT_SECONDS": "86401"}), 7200)
+        self.assertEqual(gate.resolve_owner_gate_dispatch_timeout({"AIMBA_OWNER_GATE_DISPATCH_TIMEOUT_SECONDS": "86400"}), 86400)
+
+        captured_timeouts: list[Any] = []
+        plan = {"base_sha": BASE_SHA, "head_sha": SHA_A, "chief_owner": "A", "prompts": {"owner_A": {"owner": "A", "prompt": "p"}}}
+        with mock.patch("subprocess.run", side_effect=lambda *a, **kw: (captured_timeouts.append(kw.get("timeout")), subprocess.CompletedProcess(a[0], 0, "", ""))[1]):
+            pr_preflight_cli.dispatch_preflight_prompts(plan, eval_cmd="echo ok", timeout_seconds=True)  # type: ignore[arg-type]
+        self.assertEqual(captured_timeouts, [7200])
+        self.assertIs(sys.modules.get("pr_preflight_cli"), sys.modules.get("scripts.ci.pr_preflight_cli"))
+
+    def test_turbo_run_forever_max_cycles_stops_and_kills_bg_subprocess_group(self) -> None:
+        import os, threading, time
+        from scripts.ci import _release_train_turbo_helpers as helpers
+        from scripts.ci import release_train_turbo as turbo
+        child_pid_box: list[int] = []
+        bg_interrupted = threading.Event()
+        sup_holder: list[turbo.TurboSupervisor] = []
+        with tempfile.TemporaryDirectory() as td:
+            pid_file = Path(td) / "child.pid"
+
+            def _bg_with_real_child(_cst_date: str) -> None:
+                try:
+                    helpers.run_interruptible_subprocess(
+                        [sys.executable, "-c", f"import os, time; open({str(pid_file)!r}, 'w').write(str(os.getpid())); time.sleep(60)"],
+                        timeout_seconds=120,
+                        stop_requested_fn=lambda: bool(sup_holder and sup_holder[0]._stop_requested),
+                        poll_interval=0.05,
+                        grace_seconds=0.2,
+                    )
+                except InterruptedError:
+                    if pid_file.exists():
+                        child_pid_box.append(int(pid_file.read_text(encoding="utf-8").strip()))
+                    bg_interrupted.set()
+
+            def _cycle(_cmd: Any, _d: str) -> tuple[int, str, str]:
+                deadline = time.monotonic() + 5.0
+                while not pid_file.exists() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                return (0, '{"status":"idle"}', "")
+
+            sup = turbo.TurboSupervisor(
+                repo="oahcom/AiMemoryBrainArchitecture",
+                release_train_cmd=["echo", "ok"],
+                pre_cycle_hooks_fn=lambda _d: {"main_sync_blocked": False},
+                owner_gate_bg_fn=_bg_with_real_child,
+                health_check_fn=lambda: turbo.HealthCheckResult(True, "ok"),
+                fetch_work_identity_fn=lambda d: turbo.compute_work_identity(
+                    cst_date=d, main_sha=MAIN_SHA, today_branch=f"release/{d}", today_branch_sha=SHA_A, eligible_prs=(101,),
+                ),
+                run_cycle_fn=_cycle,
+                sleep_fn=lambda _s: None,
+            )
+            sup_holder.append(sup)
+            rc = sup.run_forever(max_cycles=1)
+            self.assertEqual(rc, 0)
+            self.assertTrue(sup._stop_requested)
+            self.assertIsNotNone(sup._owner_gate_thread)
+            self.assertFalse(sup._owner_gate_thread.is_alive())
+            self.assertTrue(bg_interrupted.is_set())
+            self.assertEqual(len(child_pid_box), 1)
+            with self.assertRaises(ProcessLookupError):
+                os.kill(child_pid_box[0], 0)
+
 if __name__ == "__main__":
     unittest.main()

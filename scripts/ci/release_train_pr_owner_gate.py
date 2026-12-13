@@ -35,7 +35,7 @@ SYNC_BRANCH_RE = re.compile(r"^sync/main-to-release-(\d{4}-\d{2}-\d{2})$")
 RETRY_LABEL = "owner-review-retry"
 RETRY_COMMAND_RE = re.compile(r"(?im)^\s*/owner-review(?:\s|$)")
 MAX_OWNER_GATE_RUNS = 2
-DEFAULT_OWNER_GATE_DISPATCH_TIMEOUT_SECONDS = 7200
+DEFAULT_OWNER_GATE_DISPATCH_TIMEOUT_SECONDS, MAX_OWNER_GATE_DISPATCH_TIMEOUT_SECONDS = 7200, 86400
 PR_GATE_WORKFLOW_NAME = "pr-gate.yml"
 _FENCE_OPEN_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
 _FENCE_CLOSE_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})[ \t]*$")
@@ -386,13 +386,15 @@ def default_attempt_state_path() -> Path:
     return Path(state_dir) / DEFAULT_ATTEMPT_STATE_FILENAME
 
 
-def resolve_owner_gate_dispatch_timeout(env: Mapping[str, str] | None = None) -> int:
-    raw = ((os.environ if env is None else env).get("AIMBA_OWNER_GATE_DISPATCH_TIMEOUT_SECONDS") or "").strip()
+def resolve_owner_gate_dispatch_timeout(env: Mapping[str, Any] | None = None) -> int:
+    raw = (os.environ if env is None else env).get("AIMBA_OWNER_GATE_DISPATCH_TIMEOUT_SECONDS")
+    if isinstance(raw, bool) or not isinstance(raw, str):
+        return DEFAULT_OWNER_GATE_DISPATCH_TIMEOUT_SECONDS
     try:
-        val = int(raw)
-        return val if val > 0 else DEFAULT_OWNER_GATE_DISPATCH_TIMEOUT_SECONDS
+        val = int(raw.strip())
     except ValueError:
         return DEFAULT_OWNER_GATE_DISPATCH_TIMEOUT_SECONDS
+    return val if 0 < val <= MAX_OWNER_GATE_DISPATCH_TIMEOUT_SECONDS else DEFAULT_OWNER_GATE_DISPATCH_TIMEOUT_SECONDS
 
 
 def _entry_run_int(val: Any) -> int:
@@ -407,55 +409,57 @@ def _save_attempt_state_atomic(path: Path, data: Mapping[str, Any]) -> None:
     fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(data, fh, sort_keys=True)
-            fh.flush()
-            os.fsync(fh.fileno())
+            json.dump(data, fh, sort_keys=True); fh.flush(); os.fsync(fh.fileno())
         os.replace(tmp_name, path)
     except BaseException:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
+        try: os.unlink(tmp_name)
+        except OSError: pass
         raise
 
 
 def _try_reserve_attempt(path: Path | None, repo: str, pr_number: int, run_number: int, head_sha: str) -> bool:
     """Atomically check-and-reserve an attempt under bounded lock; fail-closed (False) on timeout/corrupt state."""
-    if path is None:
-        return True
+    if path is None: return True
     try:
         with managed_repo_lock(path, timeout_seconds=15.0):
             state: dict[str, Any] = {}
             if path.exists():
-                try:
-                    raw = json.loads(path.read_text(encoding="utf-8"))
+                try: raw = json.loads(path.read_text(encoding="utf-8"))
                 except json.JSONDecodeError as exc:
-                    print(f"[owner-gate] WARNING: corrupt attempt state {path} (fail-closed): {exc}", file=sys.stderr)
-                    return False
+                    print(f"[owner-gate] WARNING: corrupt attempt state {path} (fail-closed): {exc}", file=sys.stderr); return False
                 if not isinstance(raw, dict):
-                    print(f"[owner-gate] WARNING: invalid attempt state root in {path} (fail-closed)", file=sys.stderr)
-                    return False
+                    print(f"[owner-gate] WARNING: invalid attempt state root in {path} (fail-closed)", file=sys.stderr); return False
                 state = raw
-            key = f"{repo.lower()}#{pr_number}"
-            raw_entries = state.get(key)
-            if raw_entries is None:
-                entries: list[Any] = []
-            elif isinstance(raw_entries, list):
-                entries = raw_entries
-            else:
-                print(f"[owner-gate] WARNING: invalid attempt entries for {key} in {path} (fail-closed)", file=sys.stderr)
+            key, raw_entries = f"{repo.lower()}#{pr_number}", state.get(f"{repo.lower()}#{pr_number}")
+            if raw_entries is not None and not isinstance(raw_entries, list):
+                print(f"[owner-gate] WARNING: invalid attempt entries for {key} in {path} (fail-closed)", file=sys.stderr); return False
+            entries: list[Any] = list(raw_entries) if isinstance(raw_entries, list) else []
+            if len(entries) >= MAX_OWNER_GATE_RUNS or any(isinstance(e, Mapping) and _entry_run_int(e.get("run")) == run_number and str(e.get("head") or "").lower() == head_sha for e in entries):
                 return False
-            if len(entries) >= MAX_OWNER_GATE_RUNS:
-                return False
-            if any(isinstance(e, Mapping) and _entry_run_int(e.get("run")) == run_number and str(e.get("head") or "").lower() == head_sha for e in entries):
-                return False
-            entries.append({"run": run_number, "head": head_sha})
-            state[key] = entries
-            _save_attempt_state_atomic(path, state)
-            return True
+            entries.append({"run": run_number, "head": head_sha}); state[key] = entries
+            _save_attempt_state_atomic(path, state); return True
     except TimeoutError as exc:
-        print(f"[owner-gate] WARNING: attempt state lock timeout for {path} (fail-closed): {exc}", file=sys.stderr)
-        return False
+        print(f"[owner-gate] WARNING: attempt state lock timeout for {path} (fail-closed): {exc}", file=sys.stderr); return False
+
+
+def _release_reserved_attempt(path: Path | None, repo: str, pr_number: int, run_number: int, head_sha: str) -> None:
+    """Atomically roll back a freshly reserved attempt under bounded lock on interruption."""
+    if path is None or not path.exists():
+        return
+    head_lc, key = head_sha.lower(), f"{repo.lower()}#{pr_number}"
+    try:
+        with managed_repo_lock(path, timeout_seconds=15.0):
+            if not path.exists(): return
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            entries = raw.get(key) if isinstance(raw, dict) else None
+            if not isinstance(entries, list): return
+            kept = [e for e in entries if not (isinstance(e, Mapping) and _entry_run_int(e.get("run")) == run_number and str(e.get("head") or "").lower() == head_lc)]
+            if len(kept) == len(entries): return
+            if kept: raw[key] = kept
+            else: raw.pop(key, None)
+            _save_attempt_state_atomic(path, raw)
+    except (OSError, json.JSONDecodeError, TimeoutError) as exc:
+        print(f"[owner-gate] WARNING: release attempt {key} run {run_number} failed: {exc}", file=sys.stderr)
 
 
 def _safe_remove_retry_label(remove_retry_label_fn: Callable[[str, int], None], repo: str, pr_number: int) -> None:
@@ -466,14 +470,8 @@ def _safe_remove_retry_label(remove_retry_label_fn: Callable[[str, int], None], 
 
 
 def evaluate_pr_owner_gate(
-    repo: str,
-    pr: Mapping[str, Any],
-    *,
-    comments: Sequence[Mapping[str, Any]],
-    trusted_logins: frozenset[str],
-    eval_cmd: str = "",
-    repo_root: Path = Path(_REPO_ROOT),
-    attempt_state_path: Path | None = None,
+    repo: str, pr: Mapping[str, Any], *, comments: Sequence[Mapping[str, Any]], trusted_logins: frozenset[str],
+    eval_cmd: str = "", repo_root: Path = Path(_REPO_ROOT), attempt_state_path: Path | None = None,
     run_owner_review_fn: Callable[..., OwnerReviewOutcome] = _default_run_owner_review,
     post_comment_fn: Callable[[str, int, str], None] = _default_post_pr_comment,
     rerun_pr_gate_fn: Callable[..., int] = _default_rerun_failed_pr_gate,
@@ -503,6 +501,7 @@ def evaluate_pr_owner_gate(
         try:
             outcome = _invoke_review()
         except InterruptedError:
+            _release_reserved_attempt(attempt_state_path, repo, pr_number, 1, head_sha)
             return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="stopped")
         except Exception as exc:
             print(f"[owner-gate] WARNING: PR #{pr_number} run 1 failed safely: {exc}", file=sys.stderr)
@@ -522,12 +521,15 @@ def evaluate_pr_owner_gate(
     if run_count == 1:
         if not has_explicit_retry_trigger(pr, comments, after_receipt=latest, trusted_logins=trusted_logins):
             return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="awaiting_explicit_retry", run_number=1, status=latest.status)
+        interrupted = False
         try:
             if not _try_reserve_attempt(attempt_state_path, repo, pr_number, 2, head_sha):
                 return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="attempt_already_recorded", run_number=2)
             try:
                 outcome = _invoke_review()
             except InterruptedError:
+                interrupted = True
+                _release_reserved_attempt(attempt_state_path, repo, pr_number, 2, head_sha)
                 return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="stopped", run_number=1)
             except Exception as exc:
                 print(f"[owner-gate] WARNING: PR #{pr_number} run 2 failed safely: {exc}", file=sys.stderr)
@@ -537,7 +539,8 @@ def evaluate_pr_owner_gate(
                 _safe_rerun_pr_gate(rerun_pr_gate_fn, repo, head_sha, pr_number)
             return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="reviewed_run2", run_number=2, status=outcome.status)
         finally:
-            _safe_remove_retry_label(remove_retry_label_fn, repo, pr_number)
+            if not interrupted:
+                _safe_remove_retry_label(remove_retry_label_fn, repo, pr_number)
 
     # Hard cap reached (run_count >= 2) and latest.status == "changes_requested": strictly 0 AI calls.
     if head_sha == latest.head:
@@ -551,12 +554,8 @@ def evaluate_pr_owner_gate(
 
 
 def scan_release_prs_for_owner_gate(
-    repo: str,
-    *,
-    active_release_branch: str | None = None,
-    eval_cmd: str = "",
-    repo_root: Path = Path(_REPO_ROOT),
-    attempt_state_path: Path | None = None,
+    repo: str, *, active_release_branch: str | None = None, eval_cmd: str = "",
+    repo_root: Path = Path(_REPO_ROOT), attempt_state_path: Path | None = None,
     trusted_logins: Sequence[str] | None = None,
     list_prs_fn: Callable[[str, str | None], Sequence[Mapping[str, Any]]] = _default_list_open_prs,
     get_comments_fn: Callable[[str, int], Sequence[Mapping[str, Any]]] = _default_get_pr_comments,
