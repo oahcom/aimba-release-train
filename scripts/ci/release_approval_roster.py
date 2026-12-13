@@ -140,13 +140,19 @@ def find_orphan_paths(
 def assert_no_orphan_paths(
     changed_paths: Sequence[str],
     config: Mapping[str, Any],
+    *,
+    strict: bool = True,
 ) -> list[str]:
-    """Return unowned orphan paths for Chief Owner fallback (never raises ValueError).
+    """Assert all changed paths are owned by a concrete Owner (raises ValueError when strict=True).
 
-    Unmapped paths safely fall back to Chief Owner full review instead of crashing
-    the release train; callers may log the returned paths to expand ownership mappings.
+    Pass ``strict=False`` to return unowned orphan paths without raising (for Chief Owner A fallback).
     """
-    return find_orphan_paths(changed_paths, config)
+    orphans = find_orphan_paths(changed_paths, config)
+    if strict and orphans:
+        raise ValueError(
+            f"Unowned orphan path(s) not mapped to any concrete Owner: {', '.join(orphans)}"
+        )
+    return orphans
 
 
 def _resolve_effective_impacted_owners(
