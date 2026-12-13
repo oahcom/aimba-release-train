@@ -51,10 +51,10 @@ class ResolveUnverifiedZeroVerifiedUnitTests(unittest.TestCase):
         )
         self.assertEqual(kept, [])
         self.assertEqual(len(isolated), 1)
-        self.assertTrue(pb)
+        self.assertFalse(pb)
         self.assertFalse(batch_state["prefix_truncated"])
         self.assertTrue(batch_state["has_isolated_commits"])
-        self.assertTrue(batch_state["partial_batch"])
+        self.assertFalse(batch_state["partial_batch"])
         self.assertEqual(len(batch_state["deferred_unverified_commits"]), 1)
         self.assertEqual(len(ejected), 1)
         self.assertEqual(ejected[0]["number"], 701)
@@ -362,7 +362,7 @@ class ZeroVerifiedContinueQueueBareGitE2ETests(unittest.TestCase):
         self.assertEqual(summary["accepted_prs"], [702, 703])
         self.assertEqual(captured["integrated_prs"], [])
         self.assertEqual(captured["surviving_prs"], [702, 703])
-        self.assertTrue(captured["partial_batch"])
+        self.assertFalse(captured["partial_batch"])
         self.assertNotEqual(captured["last_good_sha"], self.main_sha)
         # Real git tree verification: bad_701.txt excluded, good_702.txt & good_703.txt present
         self.assertNotIn("bad_701.txt", captured["files_in_staging"])
@@ -388,6 +388,87 @@ class ZeroVerifiedContinueQueueBareGitE2ETests(unittest.TestCase):
         self.assertEqual(ctx.exception.unverified_commits[0]["pr_number"], 701)
         self.assertEqual(ctx.exception.unverified_commits[0]["commit_sha"], self.bad_sha)
         self.assertIn("missing reviewer 2 evidence", str(ctx.exception))
+
+    def test_e2e_initial_verified_all_fail_replay_still_promotes_open_candidates(self) -> None:
+        # Add a second integrated commit (#705) that passes initial audit but fails cherry-pick replay
+        self._git("checkout", self.TODAY)
+        conflict_sha = self._commit("base.txt", "release-conflict-705\n", "feat: verified but replay-fails (#705)")
+        self._git("push", "origin", self.TODAY)
+        # Advance main on the same file so cherry-picking #705 conflicts during replay
+        self._git("checkout", "main")
+        self.main_sha = self._commit("base.txt", "main-diverged\n", "fix: advance main base.txt")
+        self._git("push", "origin", "main")
+        self.pr_meta[705] = {
+            "number": 705,
+            "title": "feat: verified but replay-fails",
+            "body": "Closes #9005",
+            "state": "MERGED",
+            "mergedAt": "2026-12-12T01:10:00Z",
+            "baseRefName": self.TODAY,
+            "headRefOid": conflict_sha,
+            "mergeCommit": {"oid": conflict_sha},
+            "createdAt": "2026-12-12T00:40:00Z",
+            "labels": [],
+            "comments": [],
+            "closingIssuesReferences": [{"number": 9005, "repository": {"nameWithOwner": self.REPO}}],
+            "statusCheckRollup": [],
+        }
+        pr706 = self._add_open_pr(706, "good_706.txt", "clean 706\n", "feat: clean candidate 706")
+        captured: Dict[str, Any] = {}
+
+        def _selective_evidence(_comments, head, *_args, **_kwargs):
+            if head == conflict_sha:
+                return (True, "ok", "direct")
+            return (False, "missing reviewer 2 evidence", "")
+
+        with mock.patch("release_train_integration_evidence.verify_rebased_review_evidence", side_effect=_selective_evidence):
+            gh = _RealBareGitTrainGH(self.REPO, self.bare, pr_meta=self.pr_meta, open_prs=[pr706])
+            root = Path(self.tmp.name)
+            dummy_db = root / "dummy_replay.sqlite3"
+            dummy_db.write_bytes(b"")
+            env_patch = {"AIMBA_ISOLATE_UNVERIFIED_INTEGRATED": "1", "AIMBA_DEFER_PHASE0_CI": "0"}
+
+            def _fake_promote(_gh: Any, **kwargs: Any):
+                captured["integrated_prs"] = [p.number for p in kwargs["integrated_prs"]]
+                captured["surviving_prs"] = [p.number for p in kwargs["surviving_prs"]]
+                captured["partial_batch"] = kwargs["partial_batch"]
+                accepted = [p.number for p in kwargs["surviving_prs"]]
+                decision = mock.MagicMock(approved=bool(accepted), reason="approved")
+                return kwargs["last_good_sha"], accepted, decision, [], [], "A", "release-2026-12-12", bool(accepted)
+
+            with (
+                mock.patch.dict(os.environ, env_patch, clear=False),
+                mock.patch.object(rt, "GitHubCLI", return_value=gh),
+                mock.patch.object(rt, "load_required_checks", return_value=["pytest"]),
+                mock.patch.object(rt, "run_startup_drift_gate", return_value=None),
+                mock.patch.object(
+                    rt, "resolve_target_release_branch",
+                    return_value=rtp2.BranchSelection(
+                        target_date=date(2026, 12, 12),
+                        today_branch=self.TODAY,
+                        next_branch=self.NEXT,
+                        today_branch_exists=True,
+                        selection_status="today_branch",
+                    ),
+                ),
+                mock.patch.object(rt, "select_eligible_prs", return_value=([pr706], [])),
+                mock.patch.object(rt, "wait_for_required_checks", return_value=(True, [])),
+                mock.patch.object(rt, "run_decoupled_promotion_with_owner_gate", side_effect=_fake_promote),
+            ):
+                summary = rt.run_release_train(
+                    self.REPO,
+                    dry_run=False,
+                    lock_file=str(root / "train_replay.lock"),
+                    status_file=str(root / "status_replay.json"),
+                    require_review_evidence=True,
+                    session_db=str(dummy_db),
+                )
+
+        self.assertTrue(summary["promoted"])
+        self.assertEqual(captured["integrated_prs"], [])
+        self.assertEqual(captured["surviving_prs"], [706])
+        self.assertFalse(captured["partial_batch"])
+        self.assertTrue(any(e.get("number") == 705 for e in summary["ejected_prs"]))
 
 
 if __name__ == "__main__":

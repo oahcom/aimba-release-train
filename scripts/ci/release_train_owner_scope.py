@@ -1,0 +1,219 @@
+#!/usr/bin/env python3
+"""Owner domain-scope fingerprint computation and repository identifier normalization.
+
+Extracted from `scripts/ci/release_train_drift_gate.py` so both modules remain
+compact and below cyclomatic complexity thresholds.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import subprocess
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+try:
+    from scripts.ci.release_approval_roster import (
+        map_changed_paths_to_owners,
+        normalize_changed_path,
+    )
+except ImportError:
+    from release_approval_roster import (  # type: ignore[no-redef]
+        map_changed_paths_to_owners,
+        normalize_changed_path,
+    )
+
+_HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+_REPO_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*$")
+_GIT_REMOTE_REPO_RE = re.compile(
+    r"(?:^(?:https?|ssh)://[^/]+/|^[a-z0-9._-]+@[^:]+:)(?P<slug>[^/\s]+/[^/\s]+?)(?:\.git)?/?$",
+    re.IGNORECASE,
+)
+_RAW_DIFF_HEADER_RE = re.compile(
+    r"^:(?P<src_mode>[0-7]{6})\s+(?P<dst_mode>[0-7]{6})\s+"
+    r"(?P<src_blob>[0-9a-f]{40,64})\s+(?P<dst_blob>[0-9a-f]{40,64})\s+"
+    r"(?P<status>[A-Z][0-9]*)$"
+)
+
+RawDiffEntry = Tuple[str, str, str, str, str]
+
+
+def _parse_git_raw_diff_z(raw_output: str) -> Optional[Dict[str, RawDiffEntry]]:
+    """Parse NUL-delimited `git diff --raw --no-renames --full-index -z` output (Fail-Closed)."""
+    if not raw_output:
+        return {}
+    tokens = raw_output.split("\x00")
+    if tokens and tokens[-1] == "":
+        tokens.pop()
+    if len(tokens) % 2 != 0:
+        return None
+    entries: Dict[str, RawDiffEntry] = {}
+    for idx in range(0, len(tokens), 2):
+        match = _RAW_DIFF_HEADER_RE.match(tokens[idx])
+        raw_path = tokens[idx + 1]
+        if raw_path != raw_path.strip():
+            return None
+        norm_path = normalize_changed_path(raw_path)
+        if match is None or not norm_path or norm_path in entries:
+            return None
+        entries[norm_path] = (
+            match.group("src_mode"),
+            match.group("dst_mode"),
+            match.group("src_blob"),
+            match.group("dst_blob"),
+            match.group("status"),
+        )
+    return entries
+
+
+def normalize_repo_id(repo: Optional[str]) -> Optional[str]:
+    """Normalize and strictly validate a GitHub-style `owner/repo` identifier (Fail-Closed)."""
+    if repo is None or not isinstance(repo, str):
+        return None
+    raw = repo.strip()
+    if raw.lower().endswith(".git"):
+        raw = raw[:-4]
+    raw = raw.strip("/").lower()
+    if not raw or ".." in raw or not _REPO_ID_RE.fullmatch(raw):
+        return None
+    return raw
+
+
+def _resolve_repo_id_from_git_remote(repo_root: Path) -> Optional[str]:
+    """Resolve normalized `owner/repo` from git remote `origin` (returns None on failure)."""
+    try:
+        proc = subprocess.run(
+            ["git", "config", "--get", "remote.origin.url"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
+        return None
+    if proc.returncode != 0:
+        return None
+    raw_url = (proc.stdout or "").strip()
+    match = _GIT_REMOTE_REPO_RE.match(raw_url)
+    if match is None:
+        return None
+    return normalize_repo_id(match.group("slug"))
+
+
+def collect_git_raw_diff_entries(
+    repo_root: Path,
+    base_sha: str,
+    release_sha: str,
+) -> Optional[Dict[str, RawDiffEntry]]:
+    """Run `git diff --raw --no-abbrev --no-renames -z` once for a validated 40-hex commit range."""
+    b_sha = str(base_sha or "").strip().lower()
+    r_sha = str(release_sha or "").strip().lower()
+    if not (_HEX40_RE.fullmatch(b_sha) and _HEX40_RE.fullmatch(r_sha)) or b_sha == r_sha:
+        return None
+    try:
+        proc = subprocess.run(
+            ["git", "-c", "core.quotePath=false", "diff", "--raw", "--no-abbrev", "--no-renames", "-z", b_sha, r_sha],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return _parse_git_raw_diff_z(proc.stdout)
+
+
+def _resolve_non_chief_owner_spec(
+    owner_id: str,
+    config: Mapping[str, Any],
+) -> Optional[Tuple[str, Mapping[str, Any]]]:
+    oid = str(owner_id or "").strip().upper()
+    chief = str(config.get("chief_owner", "A")).strip().upper()
+    owners = config.get("owners")
+    if not isinstance(owners, Mapping) or oid not in owners or oid == chief:
+        return None
+    spec = owners[oid]
+    if not isinstance(spec, Mapping) or bool(spec.get("is_chief_owner")):
+        return None
+    return oid, spec
+
+
+def _changed_files_match_diff(
+    changed_files: Sequence[str],
+    entries_by_path: Mapping[str, RawDiffEntry],
+) -> bool:
+    normalized_changed: set[str] = set()
+    for raw_changed in changed_files:
+        if raw_changed != raw_changed.strip():
+            return False
+        norm_changed = normalize_changed_path(raw_changed)
+        if not norm_changed or norm_changed in normalized_changed:
+            return False
+        normalized_changed.add(norm_changed)
+    return normalized_changed == set(entries_by_path)
+
+
+def compute_owner_domain_scope_fingerprint(
+    repo_root: Path,
+    owner_id: str,
+    config: Mapping[str, Any],
+    *,
+    base_sha: str,
+    release_sha: str,
+    changed_files: Optional[Sequence[str]] = None,
+    repo: Optional[str] = None,
+    raw_diff_entries: Optional[Mapping[str, RawDiffEntry]] = None,
+) -> Optional[str]:
+    """Compute exact git tree/blob fingerprint for a non-chief Stage 1 Owner's full domain scope.
+
+    Covers all paths matched by the owner's `path_prefixes`, `root_files`,
+    `bilateral_path_keywords`, and `cross_cutting` `trigger_extensions` in `base_sha..release_sha`.
+    Returns None for Chief Owner A, unresolvable repository slug, or any git/input anomaly (Fail-Closed).
+    """
+    resolved_owner = _resolve_non_chief_owner_spec(owner_id, config)
+    if resolved_owner is None:
+        return None
+    oid, spec = resolved_owner
+    b_sha = str(base_sha or "").strip().lower()
+    r_sha = str(release_sha or "").strip().lower()
+    if not (_HEX40_RE.fullmatch(b_sha) and _HEX40_RE.fullmatch(r_sha)) or b_sha == r_sha:
+        return None
+    norm_repo = normalize_repo_id(repo) if repo is not None else _resolve_repo_id_from_git_remote(repo_root)
+    if norm_repo is None:
+        return None
+    entries_by_path = (
+        raw_diff_entries
+        if raw_diff_entries is not None
+        else collect_git_raw_diff_entries(repo_root, b_sha, r_sha)
+    )
+    if entries_by_path is None:
+        return None
+    if changed_files is not None and not _changed_files_match_diff(changed_files, entries_by_path):
+        return None
+    matched_by_owner, _ = map_changed_paths_to_owners(sorted(entries_by_path), config)
+    scoped_paths = sorted(matched_by_owner.get(oid, ()))
+    if not scoped_paths:
+        return None
+    scoped_records: List[List[str]] = [[rel_path, *entries_by_path[rel_path]] for rel_path in scoped_paths]
+    try:
+        payload = json.dumps(
+            {
+                "v": 3,
+                "repo": norm_repo,
+                "owner": oid,
+                "owner_spec": dict(spec),
+                "base_sha": b_sha,
+                "files": scoped_records,
+            },
+            separators=(",", ":"),
+            sort_keys=True,
+            ensure_ascii=True,
+        )
+    except (TypeError, ValueError):
+        return None
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()

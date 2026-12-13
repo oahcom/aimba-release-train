@@ -48,22 +48,21 @@ def promote_approved_candidates(
     if not candidates:
         return _empty_promotion_result(expected_main_sha, today_branch)
 
-    staging_branch = today_branch.replace("release/", "release-staging/split-", 1) + "-" + uuid.uuid4().hex[:10]
+    staging_prefix = today_branch.replace("release/", "release-staging/split-", 1)
+    local_staging_branch = f"{staging_prefix}-{uuid.uuid4().hex[:10]}"
     staging_mgr = _StagingRefManager(
-        gh, repo_dir=repo_dir, staging_branch=staging_branch, required_checks=required_checks,
+        gh, repo_dir=repo_dir, staging_prefix=staging_prefix, required_checks=required_checks,
         timeout_per_pr=timeout_per_pr, wait_for_checks=wait_for_checks, preverified_ci_shas=preverified_ci_shas,
     )
 
     try:
-        staging_mgr.assert_unused()
-
         def _owner_approval_with_real_branch(
             target_sha: str,
             prepared_prs: Sequence[int],
             split_staging_branch: Optional[str] = None,
             partial_batch: bool = False,
         ) -> Tuple[str, Any, Sequence[int]]:
-            effective_branch = split_staging_branch or staging_branch
+            effective_branch = staging_mgr.active_remote_branch or split_staging_branch or local_staging_branch
             return _invoke_owner_approval_callback(
                 owner_approval_callback,
                 target_sha,
@@ -93,7 +92,7 @@ def promote_approved_candidates(
             on_promotion_started=on_promotion_started,
             fetch_candidate_commit=lambda sha: _fetch_candidate_commit(gh, repo_dir, pr_by_sha, sha),
             owner_approval_callback=_owner_approval_with_real_branch,
-            staging_branch=staging_branch,
+            staging_branch=local_staging_branch,
             partial_batch=partial_batch,
             sync_staging_ref=staging_mgr.sync_ref,
         )
@@ -264,88 +263,98 @@ def _is_lease_rejection(exc: Exception) -> bool:
 
 
 class _StagingRefManager:
-    """Lease-protected staging ref push, CI verification, and orphan cleanup."""
+    """Tracks fresh per-push split-CI staging branches with lease-protected cleanup."""
 
     def __init__(
-        self, gh: Any, *, repo_dir: str, staging_branch: str, required_checks: Sequence[str],
+        self, gh: Any, *, repo_dir: str, staging_prefix: str, required_checks: Sequence[str],
         timeout_per_pr: int, wait_for_checks: Callable[..., Tuple[bool, List[str]]],
         preverified_ci_shas: Optional[Sequence[str]],
     ) -> None:
-        self.gh, self.repo_dir, self.staging_branch = gh, repo_dir, staging_branch
-        self.required_checks, self.timeout_per_pr = required_checks, timeout_per_pr
+        self.gh = gh
+        self.repo_dir = repo_dir
+        self.staging_prefix = staging_prefix
+        self.required_checks = required_checks
+        self.timeout_per_pr = timeout_per_pr
         self.wait_for_checks = wait_for_checks
-        self.preverified_set: Set[str] = {
-            str(s).strip().lower() for s in (preverified_ci_shas or ()) if s and str(s).strip()
-        }
-        self.push_attempted = False
+        self.preverified_set = {str(s).strip().lower() for s in (preverified_ci_shas or ()) if s and str(s).strip()}
+        self.active_remote_branch: Optional[str] = None
         self.last_remote_sha = ""
-        self.attempted_shas: Set[str] = set()
+        self.tracked_remote_branches: Dict[str, Set[str]] = {}
 
-    def assert_unused(self) -> None:
+    def _allocate_fresh_remote_branch(self) -> str:
+        branch = f"{self.staging_prefix}-{uuid.uuid4().hex[:10]}"
+        while branch in self.tracked_remote_branches:
+            branch = f"{self.staging_prefix}-{uuid.uuid4().hex[:10]}"
         existing_ref = self.gh._git_remote(
-            ["ls-remote", "--heads", "origin", f"refs/heads/{self.staging_branch}"], cwd=self.repo_dir,
+            ["ls-remote", "--heads", "origin", f"refs/heads/{branch}"], cwd=self.repo_dir,
         )
         if existing_ref.strip():
-            raise RuntimeError(f"Fail-Closed: split CI staging branch already exists: {self.staging_branch}")
+            raise RuntimeError(f"Fail-Closed: split CI staging branch already exists: {branch}")
+        return branch
 
-    def push_ref(self, target_sha: str, *, skip_if_same: bool = False) -> str:
-        clean_target = str(target_sha).strip().lower()
-        if skip_if_same and self.last_remote_sha.lower() == clean_target:
-            return clean_target
-        expected = self.last_remote_sha
-        had_target = clean_target in self.attempted_shas
-        self.push_attempted = True
-        self.attempted_shas.add(clean_target)
+    def _delete_remote_staging_branch(self, branch: str, allowed_shas: Set[str]) -> bool:
+        try:
+            current = self.gh._git_remote(
+                ["ls-remote", "--heads", "origin", f"refs/heads/{branch}"], cwd=self.repo_dir,
+            ).strip().split()
+            if current:
+                remote_sha = current[0].lower()
+                if remote_sha not in allowed_shas:
+                    raise RuntimeError("remote staging ref moved; refusing to delete an unowned SHA")
+                self.gh._git_remote(
+                    ["push", f"--force-with-lease=refs/heads/{branch}:{remote_sha}", "origin", f":refs/heads/{branch}"],
+                    cwd=self.repo_dir, timeout=30,
+                )
+            return True
+        except Exception as cleanup_exc:
+            print(
+                f"WARNING: failed to delete split CI staging branch {branch}: "
+                f"{type(cleanup_exc).__name__}: {cleanup_exc}",
+                file=sys.stderr,
+            )
+            return False
+
+    def push_to_fresh_remote_staging(self, target_sha: str) -> str:
+        clean_sha = str(target_sha).strip().lower()
+        new_branch = self._allocate_fresh_remote_branch()
+        self.tracked_remote_branches.setdefault(new_branch, set()).add(clean_sha)
         try:
             self.gh._git_remote(
-                ["push", f"--force-with-lease=refs/heads/{self.staging_branch}:{expected}", "origin", f"{clean_target}:refs/heads/{self.staging_branch}"],
+                ["push", f"--force-with-lease=refs/heads/{new_branch}:", "origin", f"{clean_sha}:refs/heads/{new_branch}"],
                 cwd=self.repo_dir,
             )
         except Exception as push_exc:
-            if not had_target and _is_lease_rejection(push_exc):
-                self.attempted_shas.discard(clean_target)
-                self.push_attempted = bool(self.attempted_shas)
+            if _is_lease_rejection(push_exc):
+                self.tracked_remote_branches[new_branch].discard(clean_sha)
+                if not self.tracked_remote_branches[new_branch]:
+                    self.tracked_remote_branches.pop(new_branch, None)
             raise
-        self.last_remote_sha = clean_target
-        return clean_target
+        prev_branch = self.active_remote_branch
+        self.active_remote_branch = new_branch
+        self.last_remote_sha = clean_sha
+        if prev_branch and prev_branch != new_branch:
+            if self._delete_remote_staging_branch(prev_branch, self.tracked_remote_branches.get(prev_branch, set())):
+                self.tracked_remote_branches.pop(prev_branch, None)
+        return new_branch
 
     def sync_ref(self, target_sha: str) -> None:
-        self.push_ref(target_sha, skip_if_same=True)
+        clean_target = str(target_sha).strip().lower()
+        if self.active_remote_branch is not None and self.last_remote_sha.lower() == clean_target:
+            return
+        self.push_to_fresh_remote_staging(clean_target)
 
     def verify_candidate_ci(self, candidate_sha: str, _subset: Sequence[PromotionCandidate]) -> Tuple[bool, List[str]]:
-        clean_sha = self.push_ref(candidate_sha, skip_if_same=False)
+        clean_sha = str(candidate_sha).strip().lower()
+        self.push_to_fresh_remote_staging(clean_sha)
         if clean_sha in self.preverified_set:
             return True, []
         return self.wait_for_checks(
             self.gh.get_check_runs, clean_sha, required=self.required_checks, timeout_seconds=self.timeout_per_pr,
         )
 
-    def _delete_owned_remote_ref(self) -> None:
-        current = self.gh._git_remote(
-            ["ls-remote", "--heads", "origin", f"refs/heads/{self.staging_branch}"], cwd=self.repo_dir,
-        ).strip().split()
-        if not current:
-            return
-        remote_sha = current[0].lower()
-        if remote_sha not in self.attempted_shas:
-            raise RuntimeError("remote staging ref moved; refusing to delete an unowned SHA")
-        self.gh._git_remote(
-            ["push", f"--force-with-lease=refs/heads/{self.staging_branch}:{remote_sha}", "origin", f":refs/heads/{self.staging_branch}"],
-            cwd=self.repo_dir, timeout=30,
-        )
-
     def cleanup(self) -> None:
-        if not (self.push_attempted and self.attempted_shas):
-            return
-        try:
-            self._delete_owned_remote_ref()
-        except Exception as cleanup_exc:
-            print(
-                f"WARNING: failed to delete split CI staging branch {self.staging_branch}: "
-                f"{type(cleanup_exc).__name__}: {cleanup_exc}",
-                file=sys.stderr,
-            )
-
+        for branch, allowed_shas in list(self.tracked_remote_branches.items()):
+            self._delete_remote_staging_branch(branch, allowed_shas)
 
 def _resolve_exact_candidates(
     prepared_prs: Sequence[int], by_number: Dict[int, Any], integrated_nums: Set[int],

@@ -46,7 +46,7 @@ class _GH:
 
 class ReleaseTrainPromotionEntryUnitTests(unittest.TestCase):
     def _mgr(self, g: Any, br: str, **kw: Any) -> Any:
-        return pkg_entry._StagingRefManager(g, **{**dict(repo_dir="/t", staging_branch=br, required_checks=("p",), timeout_per_pr=30, wait_for_checks=_CI, preverified_ci_shas=None), **kw})
+        return pkg_entry._StagingRefManager(g, **{**dict(repo_dir="/t", staging_prefix=br, required_checks=("p",), timeout_per_pr=30, wait_for_checks=_CI, preverified_ci_shas=None), **kw})
 
     def _pkw(self, **kw: Any) -> Dict[str, Any]:
         return {**dict(**_B, expected_main_sha="a" * 40, accepted_prs=[101], candidate_prs=[_pr(101, "1" * 40)], required_checks=("p",), review_verifier=_OK, now=_NOW, wait_for_checks=_CI, write_tx_checkpoint=_NO, clear_tx_checkpoint=_NO, run_phase2_promotion=_TAG, owner_approval_callback=lambda s, p, *_r: (s, None, p)), **kw}
@@ -66,35 +66,35 @@ class ReleaseTrainPromotionEntryUnitTests(unittest.TestCase):
         self.assertEqual(([c.pr_number for c in cs], cs[0].sha, cs[0].is_open_pr, cs[1].is_open_pr, m["a" * 40], m["c" * 40], m["b" * 40]), ([10, 11], "C" * 40, False, True, 10, 10, 11))
         g2 = _GH([f"{'9' * 40}\trefs/heads/rs/dup\n"])
         with self.assertRaisesRegex(RuntimeError, "already exists"):
-            pkg_entry.promote_approved_candidates(g2, **self._pkw())
+            self._mgr(g2, "rs/dup").sync_ref("1" * 40)
         self.assertEqual([c[0] for c in g2.calls], ["ls-remote"])
 
     def test_staging_sync_verify_and_lease_cleanup(self) -> None:
         s1, s2, dr, stale = "1" * 40, "2" * 40, "f" * 40, RuntimeError("[rejected] (stale info)")
-        g, w = _GH(), []
+        g, w = _GH(["", "", f"{s1}\trefs/heads/rs/u-prev\n"]), []
         mgr = self._mgr(g, "rs/u", wait_for_checks=lambda _f, s, **_k: (w.append(s) or True, []), preverified_ci_shas=[s1.upper()])
         mgr.sync_ref(s1)
-        mgr.sync_ref(s1)
-        self.assertEqual((len(g.calls), mgr.verify_candidate_ci(s1, ()), len(g.calls), w), (1, (True, []), 2, []))
-        for br, ls, fail, exc, pre, sha, exp_d, exp_w in [
-            ("d", dr, -1, None, None, s1, 0, True),
-            ("t", s1, 1, None, None, s1, 1, False),
-            ("r", s1, 1, stale, None, s1, 0, False),
-            ("m", s2, 2, stale, s1, s2, 0, True),
-        ]:
-            gx = _GH([f"{ls}\trefs/heads/rs/{br}\n"], fail=fail, exc=exc)
-            m = self._mgr(gx, f"rs/{br}")
-            if pre:
-                m.sync_ref(pre)
-            if fail > 0:
-                with self.assertRaises(Exception):
-                    m.sync_ref(sha)
-            else:
-                m.sync_ref(sha)
-            err = io.StringIO()
-            with redirect_stderr(err):
-                m.cleanup()
-            self.assertEqual((len(_dels(gx)), "unowned SHA" in err.getvalue()), (exp_d, exp_w))
+        mgr.sync_ref(s1)  # idempotent when active_remote_branch & last_remote_sha match
+        self.assertEqual((len(g.calls), mgr.verify_candidate_ci(s1, ()), w), (2, (True, []), []))
+        # verify_candidate_ci allocates a fresh branch and deletes previous one
+        self.assertGreaterEqual(len(_dels(g)), 1)
+
+        # Unowned remote SHA refuses delete with warning
+        gx1 = _GH(["", f"{dr}\trefs/heads/rs/d\n"])
+        m1 = self._mgr(gx1, "rs/d")
+        m1.sync_ref(s1)
+        err1 = io.StringIO()
+        with redirect_stderr(err1):
+            m1.cleanup()
+        self.assertEqual((len(_dels(gx1)), "unowned SHA" in err1.getvalue()), (0, True))
+
+        # Lease rejection on initial push removes tracked branch so cleanup does not delete
+        gx2 = _GH([""], fail=1, exc=stale)
+        m2 = self._mgr(gx2, "rs/r")
+        with self.assertRaises(Exception):
+            m2.sync_ref(s1)
+        m2.cleanup()
+        self.assertEqual(len(_dels(gx2)), 0)
 
     def test_unknown_prepared_pr_and_ejected_dispatch(self) -> None:
         called = False
