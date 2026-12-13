@@ -6,6 +6,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+import functools
 import os
 from pathlib import Path
 import shutil
@@ -19,6 +20,14 @@ DEFAULT_TIMEOUT_SECONDS = 300
 RED_REQUIRED_MERGES_SINCE = "2026-11-29T10:57:57Z"
 SUMMARY_SNIPPET_CHARS = 400
 TERM_GRACE_SECONDS = 3.0
+GH_AUTH_TOKEN_TIMEOUT_SECONDS = 10
+TRANSIENT_RETRY_BACKOFF_SECONDS = 2.0
+TRANSIENT_NETWORK_ERROR_MARKERS = (
+    "incompleteread",
+    "remotedisconnected",
+    "connectionreseterror",
+    "timed out",
+)
 
 # Mirrors .github/workflows/aid-2026-001-manifest-validation.yml verbatim.
 AID_2026_001_MANIFEST_VALIDATION_CODE = """
@@ -201,17 +210,32 @@ def select_checks(all_checks: Sequence[CheckSpec], only_raw: Sequence[str] | Non
     return [by_name[n] for n in requested if not (n in seen or seen.add(n))]
 
 
+@functools.lru_cache(maxsize=1)
+def _resolve_gh_auth_token() -> str | None:
+    """Resolve a GitHub token via `gh auth token` once per process (never logs token)."""
+    try:
+        proc = subprocess.run(
+            ["gh", "auth", "token"],
+            capture_output=True,
+            text=True,
+            timeout=GH_AUTH_TOKEN_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    token = (proc.stdout or "").strip()
+    return token or None
+
+
 def build_subprocess_env(extra_env: Mapping[str, str], *, prefer_admin_token: bool = False) -> dict[str, str]:
     env = dict(os.environ)
-    if prefer_admin_token:
-        admin_tok = env.get("REPO_ADMIN_TOKEN") or env.get("PROTECTION_FINGERPRINT_TOKEN")
-        if admin_tok:
-            env["GITHUB_TOKEN"] = admin_tok
-            env["GH_TOKEN"] = admin_tok
-    if "GITHUB_TOKEN" in env and "GH_TOKEN" not in env:
-        env["GH_TOKEN"] = env["GITHUB_TOKEN"]
-    elif "GH_TOKEN" in env and "GITHUB_TOKEN" not in env:
-        env["GITHUB_TOKEN"] = env["GH_TOKEN"]
+    admin_tok = (env.get("REPO_ADMIN_TOKEN") or env.get("PROTECTION_FINGERPRINT_TOKEN")) if prefer_admin_token else None
+    token = admin_tok or env.get("GITHUB_TOKEN") or env.get("GH_TOKEN") or _resolve_gh_auth_token()
+    if token:
+        env["GITHUB_TOKEN"] = token
+        env["GH_TOKEN"] = token
     env.update(extra_env)
     return env
 
@@ -236,37 +260,72 @@ def _terminate_process_group(proc: subprocess.Popen[str]) -> tuple[str, str]:
         return out or "", err or ""
 
 
-def run_single_check(spec: CheckSpec, work_dir: Path, timeout_seconds: int, dry_run: bool) -> CheckResult:
-    if dry_run:
-        return CheckResult(spec.name, list(spec.cmd), True, 0, 0.0, dry_run=True)
+def _is_transient_network_error(stdout: str, stderr: str) -> bool:
+    combined = f"{stdout}\n{stderr}".lower()
+    return any(marker in combined for marker in TRANSIENT_NETWORK_ERROR_MARKERS)
+
+
+def _execute_check_once(
+    spec: CheckSpec, work_dir: Path, env: dict[str, str], timeout_seconds: int
+) -> tuple[CheckResult, str, str]:
     started = time.monotonic()
-    env = build_subprocess_env(spec.extra_env, prefer_admin_token=spec.prefer_admin_token)
     try:
         proc = subprocess.Popen(
             list(spec.cmd), cwd=str(work_dir), env=env,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
         )
     except OSError as exc:
+        err = str(exc)
         return CheckResult(
             spec.name, list(spec.cmd), False, 127, round(time.monotonic() - started, 3),
-            stderr_tail=str(exc)[-SUMMARY_SNIPPET_CHARS:],
-        )
+            stderr_tail=err[-SUMMARY_SNIPPET_CHARS:],
+        ), "", err
     try:
         stdout, stderr = proc.communicate(timeout=timeout_seconds)
+        out_s, err_s = stdout or "", stderr or ""
         return CheckResult(
             spec.name, list(spec.cmd), proc.returncode == 0, proc.returncode,
             round(time.monotonic() - started, 3),
-            stdout_tail=(stdout or "")[-SUMMARY_SNIPPET_CHARS:],
-            stderr_tail=(stderr or "")[-SUMMARY_SNIPPET_CHARS:],
-        )
+            stdout_tail=out_s[-SUMMARY_SNIPPET_CHARS:],
+            stderr_tail=err_s[-SUMMARY_SNIPPET_CHARS:],
+        ), out_s, err_s
     except subprocess.TimeoutExpired:
         stdout, stderr = _terminate_process_group(proc)
+        err_s = stderr or f"Timed out after {timeout_seconds}s"
         return CheckResult(
             spec.name, list(spec.cmd), False, 124, round(time.monotonic() - started, 3),
             stdout_tail=stdout[-SUMMARY_SNIPPET_CHARS:],
-            stderr_tail=(stderr or f"Timed out after {timeout_seconds}s")[-SUMMARY_SNIPPET_CHARS:],
+            stderr_tail=err_s[-SUMMARY_SNIPPET_CHARS:],
             timed_out=True,
-        )
+        ), stdout, err_s
+
+
+def run_single_check(
+    spec: CheckSpec,
+    work_dir: Path,
+    timeout_seconds: int,
+    dry_run: bool,
+    *,
+    max_transient_retries: int = 1,
+    retry_backoff_seconds: float = TRANSIENT_RETRY_BACKOFF_SECONDS,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> CheckResult:
+    if dry_run:
+        return CheckResult(spec.name, list(spec.cmd), True, 0, 0.0, dry_run=True)
+    started = time.monotonic()
+    env = build_subprocess_env(spec.extra_env, prefer_admin_token=spec.prefer_admin_token)
+    attempts = max(1, 1 + max_transient_retries)
+    res: CheckResult | None = None
+    for attempt in range(attempts):
+        res, out_s, err_s = _execute_check_once(spec, work_dir, env, timeout_seconds)
+        if res.ok or res.timed_out or attempt + 1 >= attempts:
+            break
+        if not _is_transient_network_error(out_s, err_s):
+            break
+        sleep_fn(retry_backoff_seconds)
+    assert res is not None
+    res.duration_sec = round(time.monotonic() - started, 3)
+    return res
 
 
 def _run_git_cmd(cmd: list[str], *, timeout: int, label: str) -> subprocess.CompletedProcess[str]:
