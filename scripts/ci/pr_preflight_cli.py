@@ -30,12 +30,16 @@ sys.modules.setdefault("scripts.ci.pr_preflight_cli", sys.modules[__name__])
 
 from scripts.ci.release_approval import (
     DEFAULT_CONFIG_PATH,
+    VERDICT_APPROVE,
+    VERDICT_CLASSIFICATION_BUG,
+    VERDICT_UNKNOWN,
     _DISPATCH_SESSION_RE,
     build_owner_review_prompt,
     build_pr_review_prompt,
     find_orphan_paths,
     load_release_owners,
     parse_owner_approval,
+    parse_owner_approval_tristate,
     resolve_impacted_owners,
 )
 from scripts.ci.release_train_drift_gate import (
@@ -377,13 +381,17 @@ def _validate_owner_dispatch(
     stdout: str,
     session_id: str | None,
 ) -> dict[str, Any]:
-    """Read-only validation of an Owner dispatch via parse_owner_approval + 11Q (NEVER writes receipts)."""
+    """Read-only tri-state validation of an Owner dispatch via parse_owner_approval_tristate + 11Q (NEVER writes receipts)."""
     oid = str(entry["owner"]).strip().upper()
     is_chief = bool(entry.get("is_chief_owner")) or oid == chief_owner
     if returncode != 0:
         return {
             "validation_ok": False,
             "validation_reason": f"Owner {oid}: eval_cmd exited with status {returncode}",
+            "verdict": VERDICT_UNKNOWN,
+            "verdict_classification": VERDICT_CLASSIFICATION_BUG,
+            "is_bug": True,
+            "bug_code": "dispatch_protocol_error",
             "receipt_persisted": False,
             "receipt_status": "skipped_nonzero_exit",
         }
@@ -391,10 +399,14 @@ def _validate_owner_dispatch(
         return {
             "validation_ok": False,
             "validation_reason": f"Owner {oid}: missing verified_conversation_id on stderr (Fail-Closed)",
+            "verdict": VERDICT_UNKNOWN,
+            "verdict_classification": VERDICT_CLASSIFICATION_BUG,
+            "is_bug": True,
+            "bug_code": "dispatch_protocol_error",
             "receipt_persisted": False,
             "receipt_status": "skipped_missing_session_id",
         }
-    parsed, reason = parse_owner_approval(
+    parsed, reason = parse_owner_approval_tristate(
         stdout,
         expected_owner=oid,
         expected_sha=head_sha,
@@ -402,10 +414,14 @@ def _validate_owner_dispatch(
         require_expected_session_id=True,
         require_eleven_questions=prompt_requires_eleven_questions(prompt_text),
     )
-    if parsed is None:
+    if parsed.is_bug or parsed.verdict == VERDICT_UNKNOWN:
         return {
             "validation_ok": False,
             "validation_reason": reason,
+            "verdict": VERDICT_UNKNOWN,
+            "verdict_classification": VERDICT_CLASSIFICATION_BUG,
+            "is_bug": True,
+            "bug_code": parsed.bug_code,
             "receipt_persisted": False,
             "receipt_status": "skipped_validation_failed",
         }
@@ -413,10 +429,13 @@ def _validate_owner_dispatch(
         "validation_ok": True,
         "validation_reason": reason,
         "verdict": parsed.verdict,
+        "verdict_classification": parsed.verdict_classification,
+        "is_bug": False,
+        "bug_code": "",
         "summary": parsed.summary,
         "receipt_persisted": False,
     }
-    if parsed.verdict != "APPROVE":
+    if parsed.verdict != VERDICT_APPROVE:
         out["receipt_status"] = "skipped_non_approve"
         return out
     if is_chief:
