@@ -49,6 +49,27 @@ from scripts.ci.release_train_owner_state import (
 
 _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 _UNSAFE_REF_CHARS_RE = re.compile(r"[\x00-\x1f\x7f\s]")
+DEFAULT_EVAL_PROVIDER = "gemini_with_chatgpt_fallback"
+VALID_EVAL_PROVIDERS = ("gemini_with_chatgpt_fallback", "gemini", "chatgpt")
+
+
+def _resolve_eval_provider(
+    provider: str | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> str:
+    if provider is not None and provider.strip():
+        normalized = provider.strip().lower()
+        if normalized not in VALID_EVAL_PROVIDERS:
+            raise ValueError(
+                f"Invalid --provider value {provider!r}; expected one of {', '.join(VALID_EVAL_PROVIDERS)}"
+            )
+        return normalized
+    env_map = os.environ if env is None else env
+    env_raw = (env_map.get("AIMBA_EVAL_PROVIDER") or "").strip().lower()
+    if env_raw in VALID_EVAL_PROVIDERS:
+        return env_raw
+    return DEFAULT_EVAL_PROVIDER
 
 
 def _validate_ref_syntax(ref: str, *, label: str) -> str:
@@ -430,6 +451,7 @@ def dispatch_preflight_prompts(
     *,
     eval_cmd: str,
     timeout_seconds: int = 900,
+    provider: str | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Optional live dispatch of preflight prompts via an external eval command (strictly read-only; never writes receipts)."""
     argv = shlex.split(eval_cmd)
@@ -442,6 +464,7 @@ def dispatch_preflight_prompts(
     proc_env.pop("AIMBA_EXPECTED_MAIN_SHA", None)
     if _HEX40_RE.fullmatch(base_sha):
         proc_env["AIMBA_EXPECTED_MAIN_SHA"] = base_sha
+    proc_env["AIMBA_EVAL_PROVIDER"] = _resolve_eval_provider(provider, env=proc_env)
 
     outputs: dict[str, dict[str, Any]] = {}
     for key, entry in (plan.get("prompts") or {}).items():
@@ -520,6 +543,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--dispatch", action="store_true", help="Dispatch prompts via --eval-cmd")
     parser.add_argument("--eval-cmd", default="", help="Stateless command reading prompt on stdin")
     parser.add_argument(
+        "--provider",
+        choices=VALID_EVAL_PROVIDERS,
+        default=None,
+        help=(
+            "Eval provider injected as AIMBA_EVAL_PROVIDER on --dispatch "
+            "(default: inherit AIMBA_EVAL_PROVIDER if set, else gemini_with_chatgpt_fallback)"
+        ),
+    )
+    parser.add_argument(
         "--session-db",
         default=_resolve_default_session_db(),
         help="Read-only path to so-mcp SQLite DB for checking reusable Stage 1 Owner receipts (never written)",
@@ -566,6 +598,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         strict_orphans=bool(args.strict_orphans),
         trusted_ref=args.trusted_ref,
     )
+    resolved_provider = _resolve_eval_provider(args.provider)
+    plan["eval_provider"] = resolved_provider
     plan["reusable_receipts"] = check_reusable_owner_receipts(plan, session_db=args.session_db)
 
     dispatch_ok = True
@@ -576,6 +610,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         plan["dispatch_results"] = dispatch_preflight_prompts(
             plan,
             eval_cmd=args.eval_cmd,
+            provider=resolved_provider,
         )
         dispatch_ok = _dispatch_succeeded(plan["dispatch_results"])
 

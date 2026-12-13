@@ -450,6 +450,88 @@ class PreflightOrphanAndRefsE2ETest(PreflightReceiptReuseTestBase):
         self.assertEqual(rc_bad, 2)
         self.assertIn("refusing to propagate symbolic ref", err_buf.getvalue())
 
+    def test_eval_provider_defaults_to_gemini_first_inherits_env_and_allows_cli_override(self) -> None:
+        pr_sha = self._commit_files(
+            {"crates/mod_c/lib.rs": "pub fn c() -> u32 { 404 }\n"},
+            "feat(mod_c): eval provider env propagation test",
+        )
+        cfg_file = self.repo / "scripts/ci/config/release-owners.json"
+        env_capture = self.root / "captured_eval_provider.txt"
+        script = self.root / "capture_provider_eval.py"
+        script.write_text(
+            "import os, sys\n"
+            "from pathlib import Path\n"
+            "sys.stdin.read()\n"
+            f"Path({str(env_capture)!r}).write_text(os.environ.get('AIMBA_EVAL_PROVIDER', ''), encoding='utf-8')\n"
+            "sys.stdout.write('L1_OK\\n')\n",
+            encoding="utf-8",
+        )
+        eval_cmd = f"{shlex.quote(sys.executable)} {shlex.quote(str(script))}"
+        base_args = [
+            "--repo-root", str(self.repo),
+            "--pr", "910",
+            "--base", self.base_sha,
+            "--head", pr_sha,
+            "--layer", "1",
+            "--config", str(cfg_file),
+            "--dispatch",
+            "--eval-cmd", eval_cmd,
+            "--session-db", str(self.session_db),
+        ]
+
+        prev_env = os.environ.get("AIMBA_EVAL_PROVIDER")
+        try:
+            # 1) Unset env + no --provider -> defaults to gemini_with_chatgpt_fallback
+            os.environ.pop("AIMBA_EVAL_PROVIDER", None)
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = preflight.main(base_args)
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(buf.getvalue())["eval_provider"], "gemini_with_chatgpt_fallback")
+            self.assertEqual(env_capture.read_text(encoding="utf-8"), "gemini_with_chatgpt_fallback")
+            self.assertNotIn("AIMBA_EVAL_PROVIDER", os.environ)
+
+            # 2) Inherit valid AIMBA_EVAL_PROVIDER from env when --provider is omitted
+            os.environ["AIMBA_EVAL_PROVIDER"] = "chatgpt"
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = preflight.main(base_args)
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(buf.getvalue())["eval_provider"], "chatgpt")
+            self.assertEqual(env_capture.read_text(encoding="utf-8"), "chatgpt")
+
+            # 3) Explicit --provider gemini overrides env AIMBA_EVAL_PROVIDER=chatgpt
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = preflight.main(base_args + ["--provider", "gemini"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(buf.getvalue())["eval_provider"], "gemini")
+            self.assertEqual(env_capture.read_text(encoding="utf-8"), "gemini")
+            self.assertEqual(os.environ.get("AIMBA_EVAL_PROVIDER"), "chatgpt")
+
+            # 4) Explicit --provider chatgpt overrides env AIMBA_EVAL_PROVIDER=gemini
+            os.environ["AIMBA_EVAL_PROVIDER"] = "gemini"
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = preflight.main(base_args + ["--provider", "chatgpt"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(buf.getvalue())["eval_provider"], "chatgpt")
+            self.assertEqual(env_capture.read_text(encoding="utf-8"), "chatgpt")
+            self.assertEqual(os.environ.get("AIMBA_EVAL_PROVIDER"), "gemini")
+
+            # 5) Direct dispatch_preflight_prompts rejects invalid explicit provider
+            with self.assertRaises(ValueError):
+                preflight.dispatch_preflight_prompts(
+                    {"base_sha": self.base_sha, "head_sha": pr_sha, "prompts": {"layer1": {"prompt": "hi"}}},
+                    eval_cmd=eval_cmd,
+                    provider="invalid_provider",
+                )
+        finally:
+            if prev_env is None:
+                os.environ.pop("AIMBA_EVAL_PROVIDER", None)
+            else:
+                os.environ["AIMBA_EVAL_PROVIDER"] = prev_env
+
 
 
 if __name__ == "__main__":
