@@ -457,14 +457,27 @@ def _write_immutable_archive(archives_dir: Path, session_id: str, reply: str) ->
     return str(archives_dir / final_name), sha, len(raw)
 
 
+def _ensure_private_mode(path: Path, target_mode: int) -> None:
+    st = path.lstat()
+    if stat.S_IMODE(st.st_mode) != target_mode:
+        os.chmod(path, target_mode)
+
+
 def _init_receipts_db(db_file: Path) -> sqlite3.Connection:
     with _DB_INIT_LOCK:
-        db_file.parent.mkdir(parents=True, exist_ok=True)
+        if db_file.parent.is_symlink():
+            raise OSError(f"gemini receipts directory must not be a symlink: {db_file.parent}")
+        if db_file.is_symlink():
+            raise OSError(f"gemini receipts DB must not be a symlink: {db_file}")
+        db_file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         resolved = str(db_file.resolve())
-        st_ino = db_file.stat().st_ino if db_file.is_file() else -1
+        st_ino = db_file.lstat().st_ino if db_file.is_file() else -1
         already_ready = st_ino >= 0 and (resolved, st_ino) in _INITIALIZED_RECEIPTS_DBS
         if not already_ready:
-            os.chmod(db_file.parent, 0o700)
+            _ensure_private_mode(db_file.parent, 0o700)
+            open_flags = os.O_CREAT | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(str(db_file), open_flags, 0o600)
+            os.close(fd)
         con = sqlite3.connect(str(db_file), timeout=15.0)
         try:
             con.execute("PRAGMA busy_timeout=15000")
@@ -523,8 +536,8 @@ def _init_receipts_db(db_file: Path) -> sqlite3.Connection:
                     "BEGIN SELECT RAISE(ABORT, 'gemini pr review receipt cannot be deleted'); END"
                 )
                 con.commit()
-                os.chmod(db_file, 0o600)
-                _INITIALIZED_RECEIPTS_DBS.add((resolved, db_file.stat().st_ino))
+                _ensure_private_mode(db_file, 0o600)
+                _INITIALIZED_RECEIPTS_DBS.add((resolved, db_file.lstat().st_ino))
         except Exception:
             con.close()
             raise
@@ -643,19 +656,38 @@ def dispatch_gemini_bridge_with_receipt(
     return session_id, "gemini", reply
 
 
-def _check_receipts_trust_boundary(session_db: Path, r_db: Path) -> Tuple[bool, str]:
-    if not r_db.is_file():
-        return False, f"gemini receipts DB absent at {r_db}"
+def _check_receipts_trust_boundary(
+    session_db: Path,
+    r_db: Path,
+    *,
+    allow_missing: bool = False,
+) -> Tuple[bool, str]:
+    if r_db.parent.is_symlink():
+        return False, f"gemini receipts directory must not be a symlink: {r_db.parent}"
+    if r_db.is_symlink():
+        return False, f"gemini receipts DB must not be a symlink: {r_db}"
     try:
         base_st = session_db.stat()
-        dir_st = r_db.parent.stat()
-        db_st = r_db.stat()
     except OSError as exc:
         return False, f"gemini receipts stat error: {exc}"
-    if dir_st.st_uid != base_st.st_uid or db_st.st_uid != base_st.st_uid:
-        return False, "gemini receipts UID mismatch against session_db authority"
-    if (stat.S_IMODE(dir_st.st_mode) & 0o077) != 0 or (stat.S_IMODE(db_st.st_mode) & 0o077) != 0:
-        return False, "gemini receipts directory/DB permissions must be private (0700/0600)"
+    for target, expect_dir, label in (
+        (r_db.parent, True, "directory"),
+        (r_db, False, "DB"),
+    ):
+        try:
+            st = target.lstat()
+        except FileNotFoundError:
+            if allow_missing:
+                continue
+            return False, f"gemini receipts DB absent at {r_db}"
+        except OSError as exc:
+            return False, f"gemini receipts stat error: {exc}"
+        if (expect_dir and not stat.S_ISDIR(st.st_mode)) or (not expect_dir and not stat.S_ISREG(st.st_mode)):
+            return False, f"gemini receipts {label} has invalid file type: {target}"
+        if st.st_uid != base_st.st_uid:
+            return False, "gemini receipts UID mismatch against session_db authority"
+        if (stat.S_IMODE(st.st_mode) & 0o077) != 0:
+            return False, "gemini receipts directory/DB permissions must be private (0700/0600)"
     return True, "ok"
 
 
