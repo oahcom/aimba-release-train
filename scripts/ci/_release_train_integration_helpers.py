@@ -1,8 +1,38 @@
-"""Private stdlib-only helpers for release_train_integration audit and superseded diagnostics."""
+"""Private stdlib-only helpers for release_train_integration audit and PR diagnostics."""
 from __future__ import annotations
 
+from datetime import date, datetime
 import posixpath
+import re
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+
+_RELEASE_BRANCH_DATE_RE = re.compile(r"release/([0-9]{4}-[0-9]{2}-[0-9]{2})")
+
+
+def _is_strict_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _parse_release_branch_date(branch: Any) -> Optional[date]:
+    """Parse a strict release/YYYY-MM-DD branch name into a real calendar date."""
+    if not isinstance(branch, str):
+        return None
+    match = _RELEASE_BRANCH_DATE_RE.fullmatch(branch)
+    if match is None:
+        return None
+    try:
+        return date.fromisoformat(match.group(1))
+    except ValueError:
+        return None
+
+
+def _is_valid_release_branch_date(branch: str) -> bool:
+    """Return whether a release branch suffix is a real YYYY-MM-DD calendar date."""
+    try:
+        datetime.strptime(branch.removeprefix("release/"), "%Y-%m-%d")
+    except ValueError:
+        return False
+    return True
 
 
 def find_zero_diff_release_parents(
@@ -109,7 +139,7 @@ def is_valid_issue_numbers(value: Any, is_strict_int_fn: Callable[[Any], bool]) 
 
 def normalize_changed_files(value: Any) -> Tuple[Optional[List[str]], str]:
     if not is_valid_sequence(value):
-        return None, "changed_files must be a sequence of repository-relative paths"
+        return None, "changed_files must be a sequence"
     normalized: List[str] = []
     for raw_path in value:
         if not isinstance(raw_path, str) or not raw_path.strip():
@@ -228,3 +258,91 @@ def match_open_pr_against_integrations(
             {"sha": it["sha"], "pr_number": it["pr_number"]} for it in matched_integrations
         ],
     }
+
+
+def diagnose_nonstandard_pr_bases(
+    open_prs: Sequence[Mapping[str, Any]],
+    today_branch: str,
+) -> Dict[str, Any]:
+    """Diagnose open PRs targeting neither main nor today's release branch.
+
+    The function is pure and accepts only already-fetched PR metadata.
+    Missing or malformed baseRefName values are reported as incomplete,
+    never silently treated as an allowed base.
+    """
+
+    report: Dict[str, Any] = {
+        "status": "complete",
+        "diagnostics": [],
+        "invalid_open_prs": [],
+    }
+
+    if (
+        not isinstance(today_branch, str)
+        or re.fullmatch(
+            r"release/[0-9]{4}-[0-9]{2}-[0-9]{2}",
+            today_branch,
+        ) is None
+        or _is_valid_release_branch_date(today_branch) is False
+    ):
+        report["status"] = "incomplete"
+        report["invalid_open_prs"].append({
+            "index": None,
+            "reason": "today_branch must match release/YYYY-MM-DD",
+        })
+        return report
+
+    if (
+        not isinstance(open_prs, Sequence)
+        or isinstance(open_prs, (str, bytes, bytearray))
+    ):
+        report["status"] = "incomplete"
+        report["invalid_open_prs"].append({
+            "index": None,
+            "reason": "open_prs must be a sequence",
+        })
+        return report
+
+    expected_bases = ["main", today_branch]
+
+    for index, item in enumerate(open_prs):
+        if not isinstance(item, Mapping):
+            report["invalid_open_prs"].append({
+                "index": index,
+                "reason": "open PR must be a mapping",
+            })
+            continue
+
+        pr_number = item.get("number")
+        base_ref = item.get("baseRefName")
+
+        if not _is_strict_int(pr_number) or pr_number <= 0:
+            reason = "missing or invalid PR number"
+        elif not isinstance(base_ref, str) or not base_ref.strip():
+            reason = "missing or invalid baseRefName"
+        else:
+            reason = ""
+
+        if reason:
+            report["invalid_open_prs"].append({
+                "index": index,
+                "reason": reason,
+            })
+            continue
+
+        base_ref = base_ref.strip()
+
+        if base_ref in expected_bases:
+            continue
+
+        report["diagnostics"].append({
+            "status": "nonstandard-base",
+            "pr_number": pr_number,
+            "baseRefName": base_ref,
+            "expected_bases": expected_bases,
+        })
+
+    if report["invalid_open_prs"]:
+        report["status"] = "incomplete"
+
+    return report
