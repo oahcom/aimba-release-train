@@ -414,15 +414,7 @@ def run_release_train(
             "partial_batch": partial_batch,
             "impacted_module_owners": impacted_module_owners,
             "chief_owner": chief_owner,
-            "approval_status": approval_decision.reason if approval_decision else "no_changes",
-            "approval_verdict": getattr(approval_decision, "verdict", None) if approval_decision else None,
-            "approval_verdict_classification": (
-                getattr(approval_decision, "verdict_classification", None) if approval_decision else None
-            ),
-            "approval_is_bug": bool(getattr(approval_decision, "is_bug", False)) if approval_decision else False,
-            "approval_bug_diagnostics": (
-                list(getattr(approval_decision, "bug_diagnostics", ()) or ()) if approval_decision else []
-            ),
+            **ra.approval_decision_result_fields(approval_decision),
             "approval_diagnostics": approval_diagnostics,
             "accepted_prs": accepted,
             "ejected_prs": ejected,

@@ -453,3 +453,35 @@ def verify_all_owner_approvals(
         verdict=VERDICT_APPROVE,
         verdict_classification=VERDICT_CLASSIFICATION_APPROVED,
     )
+
+
+def format_approval_blocking_reason(approval_decision: Any) -> str:
+    """Format a non-approved decision reason, explicitly tagging verdict=UNKNOWN protocol bugs."""
+    raw_reason = str(getattr(approval_decision, "reason", "") or "owner approval denied")
+    if (
+        getattr(approval_decision, "is_bug", False)
+        and getattr(approval_decision, "unknown_owners", ())
+        and "PROTOCOL_BUG" not in raw_reason
+        and "verdict=UNKNOWN" not in raw_reason
+    ):
+        return f"[PROTOCOL_BUG verdict=UNKNOWN] {raw_reason}"
+    return raw_reason
+
+
+def approval_decision_result_fields(approval_decision: Any) -> dict[str, Any]:
+    """Return execute-result JSON fields summarizing tri-state approval verdict & bug diagnostics."""
+    if approval_decision is None:
+        return {
+            "approval_status": "no_changes",
+            "approval_verdict": None,
+            "approval_verdict_classification": None,
+            "approval_is_bug": False,
+            "approval_bug_diagnostics": [],
+        }
+    return {
+        "approval_status": approval_decision.reason,
+        "approval_verdict": getattr(approval_decision, "verdict", None),
+        "approval_verdict_classification": getattr(approval_decision, "verdict_classification", None),
+        "approval_is_bug": bool(getattr(approval_decision, "is_bug", False)),
+        "approval_bug_diagnostics": list(getattr(approval_decision, "bug_diagnostics", ()) or ()),
+    }

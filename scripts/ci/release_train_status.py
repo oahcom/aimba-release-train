@@ -115,15 +115,8 @@ def classify_execute_outcome(
         return "promoted", False, ""
     reasons: List[str] = []
     if approval_decision is not None and not getattr(approval_decision, "approved", False):
-        raw_reason = str(getattr(approval_decision, "reason", "") or "owner approval denied")
-        if (
-            getattr(approval_decision, "is_bug", False)
-            and getattr(approval_decision, "unknown_owners", ())
-            and "PROTOCOL_BUG" not in raw_reason
-            and "verdict=UNKNOWN" not in raw_reason
-        ):
-            raw_reason = f"[PROTOCOL_BUG verdict=UNKNOWN] {raw_reason}"
-        reasons.append(raw_reason)
+        from _release_approval_verdict import format_approval_blocking_reason
+        reasons.append(format_approval_blocking_reason(approval_decision))
     if ejected:
         reasons.append(
             "; ".join(

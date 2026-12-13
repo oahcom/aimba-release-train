@@ -115,9 +115,11 @@ try:
         VERDICT_CLASSIFICATION_BUSINESS_REJECT,
         VERDICT_REJECT,
         VERDICT_UNKNOWN,
+        approval_decision_result_fields,
         build_unknown_bug_diagnostic,
         classify_unknown_bug_code,
         classify_verdict,
+        format_approval_blocking_reason,
         verify_all_owner_approvals,
     )
 except ImportError:
@@ -131,9 +133,11 @@ except ImportError:
         VERDICT_CLASSIFICATION_BUSINESS_REJECT,
         VERDICT_REJECT,
         VERDICT_UNKNOWN,
+        approval_decision_result_fields,
         build_unknown_bug_diagnostic,
         classify_unknown_bug_code,
         classify_verdict,
+        format_approval_blocking_reason,
         verify_all_owner_approvals,
     )
 
