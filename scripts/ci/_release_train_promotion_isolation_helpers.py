@@ -1,0 +1,118 @@
+"""Private stdlib-only helpers for release_train_promotion_isolation."""
+from __future__ import annotations
+
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+
+
+def check_ff_convergence_conflicts(
+    subset: Sequence[Any],
+    convergence_ref: Optional[str],
+    chunk_base: str,
+    ff_tip: str,
+    run_git_fn: Callable[[Sequence[str]], Any],
+    merge_tree_conflicts_fn: Callable[..., Tuple[Optional[bool], List[str]]],
+) -> List[Dict[str, Any]]:
+    if not convergence_ref:
+        return []
+    base_conflict, _ = merge_tree_conflicts_fn(convergence_ref, chunk_base, run_git_fn)
+    if base_conflict is not False:
+        return []
+    has_conflict, conflict_files = merge_tree_conflicts_fn(convergence_ref, ff_tip, run_git_fn)
+    if not has_conflict:
+        return []
+    detail = f": {', '.join(conflict_files[:5])}" if conflict_files else ""
+    return [
+        {
+            "number": c.pr_number,
+            "commit": c.sha,
+            "reason": f"merge_back_conflict_with_release_branch{detail}",
+        }
+        for c in subset
+    ]
+
+
+def record_replay_conflicts(
+    replay_bad: Sequence[Dict[str, Any]],
+    conflict_shas: Set[str],
+    conflict_prs: Set[int],
+) -> List[str]:
+    reasons: List[str] = []
+    for item in replay_bad:
+        bad_sha = str(item.get("commit") or "").strip().lower()
+        if bad_sha:
+            conflict_shas.add(bad_sha)
+        bad_num = item.get("number")
+        if bad_num is not None:
+            conflict_prs.add(int(bad_num))
+        reasons.append(f"replay conflict on PR #{item.get('number')}: {item.get('reason')}")
+    return reasons
+
+
+def classify_owner_non_approval(
+    approval_decision: Any,
+    accepted_prs: Sequence[int],
+    *,
+    main_before: str,
+    today_branch: str,
+    skipped_idempotent: Sequence[Any],
+    all_ejected: List[Any],
+    diagnostics: List[str],
+    owner_rejection_metadata: Dict[int, Dict[str, str]],
+    unpromoted_result_fn: Callable[..., Any],
+    validate_rejection_fn: Callable[..., Tuple[Tuple[int, ...], bool]],
+) -> Tuple[Optional[Any], Tuple[int, ...], Sequence[Any]]:
+    rejected_owners = getattr(approval_decision, "rejected_owners", ()) or ()
+    raw_rejected_prs = getattr(approval_decision, "rejected_prs", ()) or ()
+    is_explicit_batch_block = bool(getattr(approval_decision, "batch_block", False))
+    if not rejected_owners and not raw_rejected_prs and not is_explicit_batch_block:
+        early = unpromoted_result_fn(
+            main_before=main_before,
+            today_branch=today_branch,
+            skipped_idempotent=skipped_idempotent,
+            all_ejected=all_ejected,
+            diagnostics=[*diagnostics, "owner_approval_denied"],
+            owner_rejection_metadata=owner_rejection_metadata,
+        )
+        return early, (), rejected_owners
+
+    actionable_rejected, batch_block = validate_rejection_fn(
+        approval_decision,
+        active_pr_numbers=accepted_prs,
+    )
+    if batch_block:
+        diagnostics.append("owner_batch_block")
+        early = unpromoted_result_fn(
+            main_before=main_before,
+            today_branch=today_branch,
+            skipped_idempotent=skipped_idempotent,
+            all_ejected=all_ejected,
+            diagnostics=[*diagnostics, "owner_approval_denied"],
+            owner_rejection_metadata=owner_rejection_metadata,
+        )
+        return early, (), rejected_owners
+    return None, actionable_rejected, rejected_owners
+
+
+def append_cascade_skipped_failures(
+    cascade_skipped: Sequence[Dict[str, Any]],
+    target_sha: str,
+    review_round: int,
+    all_ejected: List[Any],
+    diagnostics: List[str],
+    isolated_failure_cls: type,
+) -> None:
+    if not cascade_skipped:
+        return
+    for item in cascade_skipped:
+        all_ejected.append(
+            isolated_failure_cls(
+                pr_number=int(item["pr_number"]),
+                sha=str(item.get("sha") or target_sha),
+                stage=str(item.get("stage") or "owner_reject_cascade"),
+                reason=str(item.get("reason") or "cascade_conflict"),
+            )
+        )
+    diagnostics.append(
+        f"owner_reject_cascade_round_{review_round}="
+        + ",".join(f"#{int(item['pr_number'])}" for item in cascade_skipped)
+    )
