@@ -119,6 +119,9 @@ from release_train_phase2 import (
 )
 from release_train_promotion_isolation import CIQueueTimeoutError
 from release_train_promotion_entry import promote_approved_candidates, run_decoupled_promotion_with_owner_gate
+from release_train_preflight import (
+    audit_and_clean_stale_staging_branches, managed_temp_workspace, release_flock_safely, run_startup_preflight,
+)
 from chatgpt_eval_dispatch import _resolve_baseline_digest_path, _verify_baseline_digest
 from release_train_selection import (
     BLOCKING_LABELS, CST, CandidatePR, EJECTED_LABEL, READY_LABEL, REQUIRED_CHECKS, REQUIRED_CHECKS_APP_ID,
@@ -196,14 +199,15 @@ def run_release_train(
     lock_fd = _open_lock_file(lock_path)
     with (
         os.fdopen(lock_fd, "r+", encoding="utf-8") as lf,
+        contextlib.ExitStack() as release_guard,
         rts.train_status_scope(
             lock_file, dry_run=dry_run, status_file=status_file
         ) as _train_status,
-        contextlib.ExitStack() as release_guard,
     ):
         _acquire_flock_with_retry(
             lf.fileno(), lock_file=lock_file, timeout_seconds=30.0
         )
+        release_guard.callback(release_flock_safely, lf.fileno())
         _write_lock_metadata(lf.fileno())
         _train_status.reconcile_stale()
 
@@ -243,7 +247,7 @@ def run_release_train(
         gh.set_branch_lock("main", True)
 
         ejected: List[Dict[str, Any]] = []
-        with tempfile.TemporaryDirectory(prefix="aimba-release-train-") as tmpdir, contextlib.ExitStack() as staging_guard:
+        with managed_temp_workspace(prefix="aimba-release-train-") as tmpdir, contextlib.ExitStack() as staging_guard:
             main_sha, active_required, staging_branch, staging_lease = prepare_staging_workspace(
                 preflight, tmpdir=tmpdir, unlock_guard=unlock_guard, staging_guard=staging_guard, rt=_THIS_MODULE,
             )
@@ -274,22 +278,14 @@ def run_release_train(
                     initialize_staging_branch_fn=initialize_staging_branch,
                     eject_replay_failures_fn=eject_replay_failures,
                     resolve_pr_number_by_commit_sha_fn=lambda r, sha, run_fn, **kw: resolve_pr_number_by_commit_sha(
-                        r,
-                        sha,
-                        run_fn,
-                        rate_limit_query_fn=kw.pop(
-                            "rate_limit_query_fn",
-                            lambda: json.loads(gh._run(["gh", "api", "rate_limit"])),
-                        ),
+                        r, sha, run_fn,
+                        rate_limit_query_fn=kw.pop("rate_limit_query_fn", lambda: json.loads(gh._run(["gh", "api", "rate_limit"]))),
                         **kw,
                     ),
-                    wait_for_checks_fn=wait_for_required_checks,
-                    verify_review_evidence_fn=verify_review_evidence,
-                    max_commits=effective_max_commits,
-                    batch_state=batch_state,
-                    integrated_commit_shas_out=integrated_commit_shas,
-                    isolate_unverified=isolate_unverified,
-                    defer_ci_to_promotion=defer_ci_to_promotion,
+                    wait_for_checks_fn=wait_for_required_checks, verify_review_evidence_fn=verify_review_evidence,
+                    max_commits=effective_max_commits, batch_state=batch_state,
+                    integrated_commit_shas_out=integrated_commit_shas, isolate_unverified=isolate_unverified,
+                    defer_ci_to_promotion=defer_ci_to_promotion, has_candidate_prs=bool(eligible),
                 )
             partial_batch = bool(batch_state.get("partial_batch"))
             prefix_truncated = bool(
@@ -313,9 +309,12 @@ def run_release_train(
                     batch_size=batch_size, timeout_per_pr=timeout_per_pr,
                     push_staging_fn=_push_staging_branch,
                     wait_for_checks_fn=wait_for_required_checks,
-                    ejected=ejected, bisect_batch_fn=bisect_batch,
+                    ejected=ejected, bisect_batch_fn=bisect_batch, backlog_ancestor_sha=main_sha,
                     **defer_phase1b_kw,
                 )
+                deferred_unverified = batch_state.get("deferred_unverified_commits")
+                if deferred_unverified and not (integrated_prs or surviving_prs):
+                    raise IntegrationAuditBlockedError(deferred_unverified)
                 rehearsal_ctx = RehearsalContext(last_good_sha, tuple(surviving_prs))
                 _mark_promotion_started = unlock_guard.mark_promotion_started
                 phase2_meta: Dict[str, Any] = {}

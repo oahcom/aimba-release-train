@@ -2,9 +2,14 @@
 from __future__ import annotations
 
 import re
+import contextlib
+import fcntl
+import os
 import subprocess
 import sys
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+import time
+from pathlib import Path
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 sys.modules.setdefault("release_train_git_utils", sys.modules[__name__])
 sys.modules.setdefault("scripts.ci.release_train_git_utils", sys.modules[__name__])
@@ -39,6 +44,160 @@ def _is_git_ancestor(repo_dir: str, anc: str, desc: str) -> Optional[bool]:
     return None
 
 
+def has_synced_main_trailer(
+    repo_dir: str,
+    release_ref: str,
+    main_sha: str,
+    *,
+    verify_commit_trusted_fn: Optional[Callable[[str], bool]] = None,
+) -> bool:
+    """Return True iff `release_ref` has a REST-verified trusted commit with exact `Synced-Main-SHA` trailer."""
+    target = (main_sha or "").strip().lower()
+    if verify_commit_trusted_fn is None or not _HEX40_RE.fullmatch(target):
+        return False
+    proc = _run_git(repo_dir, ["log", "--format=%x1e%H%x1f%(trailers:key=Synced-Main-SHA,valueonly)", release_ref])
+    if proc.returncode != 0:
+        return False
+    for rec in proc.stdout.split("\x1e"):
+        parts = rec.split("\x1f", 1)
+        if len(parts) != 2:
+            continue
+        commit_sha, trailers = parts[0].strip().lower(), parts[1]
+        if not any(ln.strip().lower() == target for ln in trailers.splitlines()):
+            continue
+        if _HEX40_RE.fullmatch(commit_sha) and verify_commit_trusted_fn(commit_sha):
+            return True
+    return False
+
+
+@contextlib.contextmanager
+def managed_repo_lock(repo_dir: Path, *, timeout_seconds: float = 60.0) -> Iterator[None]:
+    """Serialize concurrent access to a shared managed git clone via non-blocking fcntl.flock."""
+    lock_path = Path(f"{repo_dir}.lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + max(0.0, float(timeout_seconds))
+    with open(lock_path, "a+", encoding="utf-8") as fh:
+        while True:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError as exc:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"Timed out after {timeout_seconds}s waiting for repo lock: {lock_path}") from exc
+                time.sleep(0.1)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+def _collect_exclude_refs(
+    repo_dir: str,
+    exclude_refs: Sequence[str],
+    today_branch: str,
+    pr_number: int,
+) -> Tuple[List[str], Optional[str]]:
+    cand_refs: List[str] = []
+    for ref in exclude_refs:
+        c = str(ref or "").strip()
+        if not c or c in cand_refs:
+            continue
+        chk = _run_git(repo_dir, ["rev-parse", "--verify", "--quiet", f"{c}^{{commit}}"])
+        if chk.returncode != 0:
+            return [], f"missing_exclude_ref: exclude ref {c!r} unavailable for PR #{pr_number}"
+        cand_refs.append(c)
+    if today_branch:
+        tb_ref = f"refs/remotes/origin/{today_branch}"
+        chk = _run_git(repo_dir, ["rev-parse", "--verify", "--quiet", f"{tb_ref}^{{commit}}"])
+        if chk.returncode != 0:
+            return [], f"missing_today_branch_ref: {tb_ref} unavailable for PR #{pr_number}"
+        if tb_ref not in cand_refs:
+            cand_refs.append(tb_ref)
+    return cand_refs, None
+
+
+def _select_closest_merge_base(
+    repo_dir: str,
+    pr_head: str,
+    clean_base: str,
+    chosen_mb: str,
+    cand_refs: Sequence[str],
+    pr_number: int,
+) -> Tuple[str, List[str], Optional[str]]:
+    valid_base_refs: List[str] = [clean_base]
+    for ex_ref in cand_refs:
+        ex_mb_proc = _run_git(repo_dir, ["merge-base", ex_ref, pr_head])
+        if ex_mb_proc.returncode != 0:
+            return "", [], f"cannot determine exclude merge-base ({ex_ref}) for PR #{pr_number}: {ex_mb_proc.stderr.strip()}"
+        valid_base_refs.append(ex_ref)
+        ex_mb = _require_hex40(ex_mb_proc.stdout, f"PR #{pr_number} exclude merge-base")
+        if ex_mb == chosen_mb:
+            continue
+        if _is_git_ancestor(repo_dir, chosen_mb, ex_mb) is True:
+            chosen_mb = ex_mb
+            continue
+        if _is_git_ancestor(repo_dir, ex_mb, chosen_mb) is True:
+            continue
+        return "", [], f"diverged_pr_merge_base: PR #{pr_number} has incomparable merge-bases ({chosen_mb[:12]} vs {ex_mb[:12]})"
+    return chosen_mb, valid_base_refs, None
+
+
+def _validate_merge_commits(
+    repo_dir: str,
+    chosen_mb: str,
+    pr_head: str,
+    valid_base_refs: Sequence[str],
+    pr_number: int,
+) -> Tuple[List[str], Optional[str]]:
+    merges = _run_git(repo_dir, ["rev-list", "--merges", f"{chosen_mb}..{pr_head}"])
+    if merges.returncode != 0:
+        return [], f"cannot inspect merge commits for PR #{pr_number}: {merges.stderr.strip() or pr_head[:12]}"
+    merge_shas = [ln.strip() for ln in merges.stdout.splitlines() if ln.strip()]
+    allowed_bases = (chosen_mb, *valid_base_refs)
+    for msha in merge_shas:
+        p_proc = _run_git(repo_dir, ["rev-list", "--parents", "-n", "1", msha])
+        if p_proc.returncode != 0:
+            return [], f"cannot inspect merge parents for PR #{pr_number}: {p_proc.stderr.strip()}"
+        parents = p_proc.stdout.strip().split()[1:]
+        for side_parent in parents[1:]:
+            if not any(_is_git_ancestor(repo_dir, side_parent, bref) is True for bref in allowed_bases):
+                return [], f"merge_commit_requires_linear_history: PR #{pr_number} contains merge commit(s)"
+    return merge_shas, None
+
+
+def _build_pr_squash_commit(
+    repo_dir: str,
+    chosen_mb: str,
+    pr_head: str,
+    pr_number: int,
+    subject: str,
+) -> Tuple[List[str], Optional[str]]:
+    mb_tree = _run_git(repo_dir, ["rev-parse", f"{chosen_mb}^{{tree}}"])
+    pr_tree = _run_git(repo_dir, ["rev-parse", f"{pr_head}^{{tree}}"])
+    if mb_tree.returncode != 0 or pr_tree.returncode != 0:
+        return [], f"cannot inspect tree for PR #{pr_number}"
+    if mb_tree.stdout.strip() == pr_tree.stdout.strip():
+        return [], None
+    clean_lines = str(subject or "").strip().splitlines()
+    clean_subj = clean_lines[0] if clean_lines else f"PR #{pr_number}"
+    if f"(#{pr_number})" not in clean_subj:
+        clean_subj = f"{clean_subj} (#{pr_number})"
+    msg = f"{clean_subj}\n\n(squashed from PR #{pr_number} head {pr_head})\n"
+    ct = _run_git(
+        repo_dir,
+        [
+            "-c", "user.name=aimba-release-train",
+            "-c", "user.email=release-train@aimba.local",
+            "commit-tree", pr_tree.stdout.strip(),
+            "-p", chosen_mb,
+            "-m", msg,
+        ],
+    )
+    if ct.returncode != 0:
+        return [], f"cannot build squash commit for PR #{pr_number}: {ct.stderr.strip()}"
+    return [_require_hex40(ct.stdout, f"PR #{pr_number} squash commit")], None
+
+
 def resolve_open_pr_replay_commits(
     repo_dir: str,
     pr_ref: str,
@@ -71,56 +230,17 @@ def resolve_open_pr_replay_commits(
         return [], f"cannot determine merge-base for PR #{pr_number}: {mb_proc.stderr.strip() or pr_head[:12]}"
     chosen_mb = _require_hex40(mb_proc.stdout, f"PR #{pr_number} merge-base")
 
-    cand_refs: List[str] = []
-    for ref in exclude_refs:
-        c = str(ref or "").strip()
-        if c and c not in cand_refs:
-            chk = _run_git(repo_dir, ["rev-parse", "--verify", "--quiet", f"{c}^{{commit}}"])
-            if chk.returncode != 0:
-                return [], f"missing_exclude_ref: exclude ref {c!r} unavailable for PR #{pr_number}"
-            cand_refs.append(c)
-    if today_branch:
-        tb_ref = f"refs/remotes/origin/{today_branch}"
-        chk = _run_git(repo_dir, ["rev-parse", "--verify", "--quiet", f"{tb_ref}^{{commit}}"])
-        if chk.returncode != 0:
-            return [], f"missing_today_branch_ref: {tb_ref} unavailable for PR #{pr_number}"
-        if tb_ref not in cand_refs:
-            cand_refs.append(tb_ref)
-
-    valid_base_refs: List[str] = [clean_base]
-    for ex_ref in cand_refs:
-        ex_mb_proc = _run_git(repo_dir, ["merge-base", ex_ref, pr_head])
-        if ex_mb_proc.returncode != 0:
-            return [], f"cannot determine exclude merge-base ({ex_ref}) for PR #{pr_number}: {ex_mb_proc.stderr.strip()}"
-        valid_base_refs.append(ex_ref)
-        ex_mb = _require_hex40(ex_mb_proc.stdout, f"PR #{pr_number} exclude merge-base")
-        if ex_mb == chosen_mb:
-            continue
-        fwd = _is_git_ancestor(repo_dir, chosen_mb, ex_mb)
-        if fwd is True:
-            chosen_mb = ex_mb
-            continue
-        rev = _is_git_ancestor(repo_dir, ex_mb, chosen_mb)
-        if rev is True:
-            continue
-        return [], f"diverged_pr_merge_base: PR #{pr_number} has incomparable merge-bases ({chosen_mb[:12]} vs {ex_mb[:12]})"
-
-    merges = _run_git(repo_dir, ["rev-list", "--merges", f"{chosen_mb}..{pr_head}"])
-    if merges.returncode != 0:
-        return [], f"cannot inspect merge commits for PR #{pr_number}: {merges.stderr.strip() or pr_head[:12]}"
-    merge_shas = [ln.strip() for ln in merges.stdout.splitlines() if ln.strip()]
-    for msha in merge_shas:
-        p_proc = _run_git(repo_dir, ["rev-list", "--parents", "-n", "1", msha])
-        if p_proc.returncode != 0:
-            return [], f"cannot inspect merge parents for PR #{pr_number}: {p_proc.stderr.strip()}"
-        parents = p_proc.stdout.strip().split()[1:]
-        for side_parent in parents[1:]:
-            is_base_sync = any(
-                _is_git_ancestor(repo_dir, side_parent, bref) is True
-                for bref in (chosen_mb, *valid_base_refs)
-            )
-            if not is_base_sync:
-                return [], f"merge_commit_requires_linear_history: PR #{pr_number} contains merge commit(s)"
+    cand_refs, err = _collect_exclude_refs(repo_dir, exclude_refs, today_branch, pr_number)
+    if err is not None:
+        return [], err
+    chosen_mb, valid_base_refs, err = _select_closest_merge_base(
+        repo_dir, pr_head, clean_base, chosen_mb, cand_refs, pr_number
+    )
+    if err is not None:
+        return [], err
+    merge_shas, err = _validate_merge_commits(repo_dir, chosen_mb, pr_head, valid_base_refs, pr_number)
+    if err is not None:
+        return [], err
 
     if not merge_shas:
         rev = _run_git(repo_dir, ["rev-list", "--reverse", f"{chosen_mb}..{pr_head}"])
@@ -132,31 +252,7 @@ def resolve_open_pr_replay_commits(
         if len(commits) == 1 or chosen_mb == clean_base:
             return commits, None
 
-    mb_tree = _run_git(repo_dir, ["rev-parse", f"{chosen_mb}^{{tree}}"])
-    pr_tree = _run_git(repo_dir, ["rev-parse", f"{pr_head}^{{tree}}"])
-    if mb_tree.returncode != 0 or pr_tree.returncode != 0:
-        return [], f"cannot inspect tree for PR #{pr_number}"
-    if mb_tree.stdout.strip() == pr_tree.stdout.strip():
-        return [], None
-
-    clean_lines = str(subject or "").strip().splitlines()
-    clean_subj = clean_lines[0] if clean_lines else f"PR #{pr_number}"
-    if f"(#{pr_number})" not in clean_subj:
-        clean_subj = f"{clean_subj} (#{pr_number})"
-    msg = f"{clean_subj}\n\n(squashed from PR #{pr_number} head {pr_head})\n"
-    ct = _run_git(
-        repo_dir,
-        [
-            "-c", "user.name=aimba-release-train",
-            "-c", "user.email=release-train@aimba.local",
-            "commit-tree", pr_tree.stdout.strip(),
-            "-p", chosen_mb,
-            "-m", msg,
-        ],
-    )
-    if ct.returncode != 0:
-        return [], f"cannot build squash commit for PR #{pr_number}: {ct.stderr.strip()}"
-    return [_require_hex40(ct.stdout, f"PR #{pr_number} squash commit")], None
+    return _build_pr_squash_commit(repo_dir, chosen_mb, pr_head, pr_number, subject)
 
 
 def cherry_pick_replay_commits(
@@ -210,6 +306,42 @@ def _read_head_hex40(run_git: Callable[[Sequence[str]], Any]) -> str:
     return ""
 
 
+def _is_missing_ancestor_cherry_pick_conflict(
+    sha: str,
+    run_git: Callable[[Sequence[str]], Any],
+    *,
+    unmerged_files: Optional[set[str]] = None,
+) -> bool:
+    """Return True iff cherry-pick failed due to omitted release ancestors, not a real HEAD conflict."""
+    second_parent_proc = run_git(["rev-parse", "--verify", "--quiet", f"{sha}^2"])
+    if getattr(second_parent_proc, "returncode", 1) == 0:
+        return False
+    parent_proc = run_git(["rev-parse", "--verify", "--quiet", f"{sha}^1"])
+    if getattr(parent_proc, "returncode", 1) != 0:
+        return False
+    parent_sha = str(getattr(parent_proc, "stdout", "") or "").strip()
+    if not parent_sha:
+        return False
+    anc_proc = run_git(["merge-base", "--is-ancestor", parent_sha, "HEAD"])
+    if getattr(anc_proc, "returncode", 1) != 1:
+        return False
+    if unmerged_files is None:
+        unmerged_proc = run_git(["diff", "--name-only", "--diff-filter=U"])
+        if getattr(unmerged_proc, "returncode", 1) != 0:
+            return False
+        unmerged_files = {
+            ln.strip() for ln in str(getattr(unmerged_proc, "stdout", "") or "").splitlines() if ln.strip()
+        }
+    if not unmerged_files:
+        return False
+    mt_conflict, mt_files = merge_tree_conflicts("HEAD", sha, run_git)
+    if mt_conflict is None:
+        return False
+    if not mt_conflict:
+        return True
+    return not bool(unmerged_files & set(mt_files))
+
+
 def _replay_one_commit(
     item: Mapping[str, Any],
     run_git: Callable[[Sequence[str]], Any],
@@ -235,16 +367,35 @@ def _replay_one_commit(
             return "skipped_empty", None
         return "replayed", None
     unmerged = run_git(["diff", "--name-only", "--diff-filter=U"])
+    unmerged_ok = getattr(unmerged, "returncode", 1) == 0
+    unmerged_files = (
+        {ln.strip() for ln in str(getattr(unmerged, "stdout", "") or "").splitlines() if ln.strip()}
+        if unmerged_ok
+        else set()
+    )
     cached = run_git(["diff", "--cached", "--quiet"])
-    if (
-        getattr(unmerged, "returncode", 1) == 0
-        and not str(getattr(unmerged, "stdout", "") or "").strip()
-        and getattr(cached, "returncode", 1) == 0
-    ):
+    if unmerged_ok and not unmerged_files and getattr(cached, "returncode", 1) == 0:
         skip = run_git(["cherry-pick", "--skip"])
         if getattr(skip, "returncode", 1) == 0:
             return "skipped_empty", None
-    run_git(["cherry-pick", "--abort"])
+    missing_ancestor = (
+        _is_missing_ancestor_cherry_pick_conflict(sha, run_git, unmerged_files=unmerged_files)
+        if (unmerged_ok and unmerged_files)
+        else False
+    )
+    abort_proc = run_git(["cherry-pick", "--abort"])
+    if getattr(abort_proc, "returncode", 1) != 0:
+        detail = str(getattr(abort_proc, "stderr", "") or getattr(abort_proc, "stdout", "") or "").strip()
+        raise RuntimeError(
+            f"Fail-Closed: git cherry-pick --abort failed for PR #{number} ({sha[:12]}): {detail}"
+        )
+    if missing_ancestor:
+        return "failed", {
+            "number": number,
+            "commit": sha,
+            "reason": "cherry_pick_blocked_by_missing_ancestor",
+            "transient": True,
+        }
     return "failed", {
         "number": number,
         "commit": sha,
@@ -282,6 +433,89 @@ def _changed_files_for_commit(sha: str, run_git: Callable[[Sequence[str]], Any])
     return {ln.strip() for ln in str(getattr(proc, "stdout", "") or "").splitlines() if ln.strip()}
 
 
+def _item_commit_sha(item: Mapping[str, Any]) -> str:
+    commit = item.get("commit")
+    return str(commit.get("sha") or "").strip() if isinstance(commit, Mapping) else ""
+
+
+def _init_convergence_baseline(
+    convergence_ref: Optional[str],
+    run_git: Callable[[Sequence[str]], Any],
+) -> Tuple[bool, bool, set[str], str]:
+    if not convergence_ref:
+        return False, False, set(), ""
+    base_conflict, base_files = merge_tree_conflicts(convergence_ref, "HEAD", run_git)
+    if base_conflict is None:
+        return False, False, set(), ""
+    base_had_conflict = base_conflict is True
+    base_conflict_set = set(base_files) if base_had_conflict else set()
+    if base_had_conflict:
+        print(
+            f"WARNING: base main/release already conflicts on {base_files[:5]}; "
+            "checking incremental merge-tree conflicts beyond baseline",
+            file=sys.stderr,
+        )
+    head_proc = run_git(["rev-parse", "HEAD"])
+    base_head = str(getattr(head_proc, "stdout", "") or "").strip()
+    if getattr(head_proc, "returncode", 1) != 0 or not base_head:
+        return False, base_had_conflict, base_conflict_set, ""
+    return True, base_had_conflict, base_conflict_set, base_head
+
+
+def _isolate_convergence_conflicts(
+    convergence_ref: str,
+    base_head: str,
+    base_had_conflict: bool,
+    base_conflict_set: set[str],
+    replayed: List[Dict[str, Any]],
+    ejected: List[Dict[str, Any]],
+    run_git: Callable[[Sequence[str]], Any],
+) -> List[Dict[str, Any]]:
+    batch_conflict, conflict_files = merge_tree_conflicts(convergence_ref, "HEAD", run_git)
+    # File-level set-difference boundary: `git merge-tree --write-tree --name-only`
+    # reports conflicting file paths rather than hunk-level conflict regions, so
+    # subtracting `base_conflict_set` isolates newly conflicting files while
+    # additional hunks on an already-conflicting baseline file remain part of the
+    # pre-existing baseline conflict (handled by today_branch convergence).
+    new_conflict_files = [f for f in conflict_files if f not in base_conflict_set]
+    has_incremental_conflict = bool(batch_conflict) and (
+        bool(new_conflict_files) if base_had_conflict else True
+    )
+    if not has_incremental_conflict:
+        return replayed
+    conflict_set = set(new_conflict_files)
+    detail = f": {', '.join(new_conflict_files[:5])}" if new_conflict_files else ""
+    conflicting_items: List[Dict[str, Any]] = []
+    keep_items: List[Dict[str, Any]] = []
+    for item in replayed:
+        sha = _item_commit_sha(item)
+        if not conflict_set or (_changed_files_for_commit(sha, run_git) & conflict_set):
+            conflicting_items.append(item)
+        else:
+            keep_items.append(item)
+    if not conflicting_items:
+        conflicting_items, keep_items = replayed, []
+    run_git(["reset", "--hard", base_head])
+    surviving: List[Dict[str, Any]] = []
+    for item in keep_items:
+        _replay_commit_into(item, run_git, surviving, ejected)
+    if surviving:
+        still_conflict, still_files = merge_tree_conflicts(convergence_ref, "HEAD", run_git)
+        still_new = [f for f in still_files if f not in base_conflict_set]
+        if still_conflict and (bool(still_new) if base_had_conflict else True):
+            run_git(["reset", "--hard", base_head])
+            conflicting_items.extend(surviving)
+            surviving = []
+    for item in conflicting_items:
+        ejected.append({
+            "number": item.get("pr_number"),
+            "commit": _item_commit_sha(item),
+            "reason": f"merge_back_conflict_with_release_branch{detail}",
+            "transient": True,
+        })
+    return surviving
+
+
 def replay_verified_commits(
     verified: Sequence[Mapping[str, Any]],
     run_git: Callable[[Sequence[str]], Any],
@@ -292,74 +526,15 @@ def replay_verified_commits(
     """Cherry-pick audited commits in order; isolate conflicts and keep later commits eligible."""
     replayed: List[Dict[str, Any]] = []
     ejected: List[Dict[str, Any]] = []
-    check_convergence = False
-    base_had_conflict = False
-    base_conflict_set: set[str] = set()
-    base_head = ""
-    if convergence_ref:
-        base_conflict, base_files = merge_tree_conflicts(convergence_ref, "HEAD", run_git)
-        check_convergence = base_conflict is not None
-        if base_conflict is True:
-            base_had_conflict = True
-            base_conflict_set = set(base_files)
-            print(
-                f"WARNING: base main/release already conflicts on {base_files[:5]}; "
-                "checking incremental merge-tree conflicts beyond baseline",
-                file=sys.stderr,
-            )
-        if check_convergence:
-            head_proc = run_git(["rev-parse", "HEAD"])
-            base_head = str(getattr(head_proc, "stdout", "") or "").strip()
-            if getattr(head_proc, "returncode", 1) != 0 or not base_head:
-                check_convergence = False
+    check_convergence, base_had_conflict, base_conflict_set, base_head = _init_convergence_baseline(
+        convergence_ref, run_git
+    )
     for item in verified:
         if max_replayed > 0 and len(replayed) >= max_replayed:
             break
         _replay_commit_into(item, run_git, replayed, ejected)
     if check_convergence and convergence_ref and replayed:
-        batch_conflict, conflict_files = merge_tree_conflicts(convergence_ref, "HEAD", run_git)
-        # File-level set-difference boundary: `git merge-tree --write-tree --name-only`
-        # reports conflicting file paths rather than hunk-level conflict regions, so
-        # subtracting `base_conflict_set` isolates newly conflicting files while
-        # additional hunks on an already-conflicting baseline file remain part of the
-        # pre-existing baseline conflict (handled by today_branch convergence).
-        new_conflict_files = [f for f in conflict_files if f not in base_conflict_set]
-        has_incremental_conflict = bool(batch_conflict) and (
-            bool(new_conflict_files) if base_had_conflict else True
+        replayed = _isolate_convergence_conflicts(
+            convergence_ref, base_head, base_had_conflict, base_conflict_set, replayed, ejected, run_git
         )
-        if has_incremental_conflict:
-            conflict_set = set(new_conflict_files)
-            detail = f": {', '.join(new_conflict_files[:5])}" if new_conflict_files else ""
-            conflicting_items: List[Dict[str, Any]] = []
-            keep_items: List[Dict[str, Any]] = []
-            for item in replayed:
-                commit = item.get("commit")
-                sha = str(commit.get("sha") or "").strip() if isinstance(commit, Mapping) else ""
-                if not conflict_set or (_changed_files_for_commit(sha, run_git) & conflict_set):
-                    conflicting_items.append(item)
-                else:
-                    keep_items.append(item)
-            if not conflicting_items:
-                conflicting_items, keep_items = replayed, []
-            run_git(["reset", "--hard", base_head])
-            surviving: List[Dict[str, Any]] = []
-            for item in keep_items:
-                _replay_commit_into(item, run_git, surviving, ejected)
-            if surviving:
-                still_conflict, still_files = merge_tree_conflicts(convergence_ref, "HEAD", run_git)
-                still_new = [f for f in still_files if f not in base_conflict_set]
-                if still_conflict and (bool(still_new) if base_had_conflict else True):
-                    run_git(["reset", "--hard", base_head])
-                    conflicting_items.extend(surviving)
-                    surviving = []
-            for item in conflicting_items:
-                commit = item.get("commit")
-                sha = str(commit.get("sha") or "").strip() if isinstance(commit, Mapping) else ""
-                ejected.append({
-                    "number": item.get("pr_number"),
-                    "commit": sha,
-                    "reason": f"merge_back_conflict_with_release_branch{detail}",
-                    "transient": True,
-                })
-            replayed = surviving
     return replayed, ejected

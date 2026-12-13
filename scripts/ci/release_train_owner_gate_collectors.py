@@ -11,6 +11,17 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 try:
+    from scripts.ci.release_train_drift_gate import (
+        collect_git_raw_diff_entries,
+        compute_owner_domain_scope_fingerprint,
+    )
+except ImportError:
+    from release_train_drift_gate import (  # type: ignore[no-redef]
+        collect_git_raw_diff_entries,
+        compute_owner_domain_scope_fingerprint,
+    )
+
+try:
     from scripts.ci.release_train_eleven_questions import prompt_requires_eleven_questions
 except ImportError:
     from release_train_eleven_questions import prompt_requires_eleven_questions  # type: ignore[no-redef]
@@ -35,6 +46,7 @@ class OwnerGateRoundContext:
     baseline_only: bool
     partial_batch: bool
     source_release_branch: Optional[str]
+    repo: Optional[str] = None
 
 
 def build_round_owner_prompt(
@@ -43,6 +55,7 @@ def build_round_owner_prompt(
     *,
     ra_mod: Any,
     prior_module_approvals: Optional[List[Any]] = None,
+    domain_scope_fingerprint: Optional[str] = None,
 ) -> str:
     """Build a domain-scoped Owner review prompt for the current approval round."""
     kwargs: Dict[str, Any] = {
@@ -62,6 +75,10 @@ def build_round_owner_prompt(
     }
     if prior_module_approvals is not None:
         kwargs["prior_module_approvals"] = prior_module_approvals
+    if domain_scope_fingerprint is not None:
+        kwargs["domain_scope_fingerprint"] = domain_scope_fingerprint
+    if ctx.repo is not None:
+        kwargs["repo"] = ctx.repo
     return ra_mod.build_owner_review_prompt(ctx.tmpdir, owner_id, ctx.owners_cfg, **kwargs)
 
 
@@ -74,17 +91,26 @@ def collect_pr_worker_sessions(
     pr_worker_sessions: List[str] = []
     for pr in approval_prs:
         for cbody in pr.comments or []:
-            for m_ev in review_evidence_re.finditer(cbody or ""):
-                try:
-                    ev_obj = json.loads(m_ev.group(1))
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(ev_obj, dict):
-                    continue
-                ws = str(ev_obj.get("worker_session") or "").strip()
-                if ws:
-                    pr_worker_sessions.append(ws)
+            pr_worker_sessions.extend(_extract_worker_sessions_from_comment(cbody or "", review_evidence_re))
     return pr_worker_sessions
+
+
+def _extract_worker_sessions_from_comment(
+    cbody: str,
+    review_evidence_re: re.Pattern[str],
+) -> List[str]:
+    sessions: List[str] = []
+    for m_ev in review_evidence_re.finditer(cbody):
+        try:
+            ev_obj = json.loads(m_ev.group(1))
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(ev_obj, dict):
+            continue
+        ws = str(ev_obj.get("worker_session") or "").strip()
+        if ws:
+            sessions.append(ws)
+    return sessions
 
 
 def collect_cmd_owner_approvals(
@@ -114,8 +140,30 @@ def collect_cmd_owner_approvals(
     eval_argv = shlex.split(chatgpt_eval_cmd)
     collected: List[Any] = []
     stage1_ok = True
+    raw_diff_entries = (
+        collect_git_raw_diff_entries(ctx.tmpdir, ctx.main_sha, ctx.last_good_sha)
+        if ctx.impacted_module_owners
+        else {}
+    )
+    stage1_scope_fps = {
+        oid: (
+            None
+            if raw_diff_entries is None
+            else compute_owner_domain_scope_fingerprint(
+                ctx.tmpdir,
+                oid,
+                ctx.owners_cfg,
+                base_sha=ctx.main_sha,
+                release_sha=ctx.last_good_sha,
+                changed_files=ctx.changed_files,
+                repo=ctx.repo,
+                raw_diff_entries=raw_diff_entries,
+            )
+        )
+        for oid in ctx.impacted_module_owners
+    }
     module_prompts = [
-        (oid, build_round_owner_prompt(ctx, oid, ra_mod=ra_mod))
+        (oid, build_round_owner_prompt(ctx, oid, ra_mod=ra_mod, domain_scope_fingerprint=stage1_scope_fps.get(oid)))
         for oid in ctx.impacted_module_owners
     ]
     stage1_results = dispatch_stage1_fn(
@@ -134,6 +182,10 @@ def collect_cmd_owner_approvals(
         sleep_fn=sleep_fn,
         ra_mod=ra_mod,
         use_canonical_receipt_reuse=use_canonical_receipt_reuse,
+        base_sha=ctx.main_sha,
+        domain_scope_fingerprints=stage1_scope_fps,
+        chief_owner=ctx.chief_owner,
+        repo=ctx.repo,
     )
     for _oid, parsed, diag in stage1_results:
         append_diag_fn(approval_diagnostics, diag)
@@ -162,6 +214,7 @@ def collect_cmd_owner_approvals(
             sleep_fn=sleep_fn,
             ra_mod=ra_mod,
             use_canonical_receipt_reuse=use_canonical_receipt_reuse,
+            repo=ctx.repo,
         )
         append_diag_fn(approval_diagnostics, diag_chief)
         if parsed_chief is not None:
