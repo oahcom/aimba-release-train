@@ -21,6 +21,7 @@ PROMPT_HARD_BYTE_LIMIT = 28_000
 MAX_PROMPT_UTF8_BYTES = PROMPT_HARD_BYTE_LIMIT - 1  # Strictly < 28,000 bytes
 _OUTPUT_CONTRACT_ANCHOR = "## Mandatory Output Contract"
 _ELEVEN_QUESTIONS_MARKER = "AIMBA_ELEVEN_QUESTIONS_AUDIT"
+_HARD_FLOOR_MARKER = "Fail-Closed Hard Floor"
 
 
 @dataclass(frozen=True)
@@ -154,6 +155,16 @@ def _build_truncation_notice(
     )
 
 
+def _extract_hard_floor_block(footer_prefix: str) -> str:
+    """Extract the `Fail-Closed Hard Floor` rule line from `footer_prefix` so last-resort caps never drop it."""
+    if _HARD_FLOOR_MARKER not in footer_prefix:
+        return ""
+    for line in footer_prefix.splitlines():
+        if _HARD_FLOOR_MARKER in line:
+            return f"{line.strip()}\n\n"
+    return ""
+
+
 def _enforce_last_resort_cap(
     *,
     header_block: str,
@@ -161,7 +172,7 @@ def _enforce_last_resort_cap(
     truncation_notice: str,
     max_bytes: int,
 ) -> str:
-    """Last-resort deterministic cap preserving header identity, notice, and Output Contract."""
+    """Last-resort deterministic cap preserving header identity, notice, Hard Floor, and Output Contract."""
     anchor_idx = core_footer_block.find(_OUTPUT_CONTRACT_ANCHOR)
     eq_marker_idx = core_footer_block.find(_ELEVEN_QUESTIONS_MARKER)
     if eq_marker_idx != -1:
@@ -175,7 +186,20 @@ def _enforce_last_resort_cap(
         footer_prefix = ""
         output_contract = core_footer_block
 
-    essential_tail = f"{truncation_notice}{output_contract}"
+    base_tail = f"{truncation_notice}{output_contract}"
+    base_tail_bytes = utf8_byte_len(base_tail)
+    if base_tail_bytes >= max_bytes:
+        raise ValueError(
+            f"Prompt byte budget {max_bytes} too small to hold mandatory output contract "
+            f"({base_tail_bytes} bytes)"
+        )
+
+    # Preserve identity lines at the top of header_block (stage_label, Role, Branch, SHA).
+    if utf8_byte_len(header_block) + utf8_byte_len(footer_prefix) <= max_bytes - base_tail_bytes:
+        return f"{header_block}{footer_prefix}{base_tail}"
+
+    hard_floor_block = _extract_hard_floor_block(footer_prefix)
+    essential_tail = f"{truncation_notice}{hard_floor_block}{output_contract}"
     essential_tail_bytes = utf8_byte_len(essential_tail)
     if essential_tail_bytes >= max_bytes:
         raise ValueError(
@@ -183,11 +207,7 @@ def _enforce_last_resort_cap(
             f"({essential_tail_bytes} bytes)"
         )
 
-    # Preserve identity lines at the top of header_block (stage_label, Role, Branch, SHA).
     header_budget = max_bytes - essential_tail_bytes
-    if utf8_byte_len(header_block) + utf8_byte_len(footer_prefix) <= header_budget:
-        return f"{header_block}{footer_prefix}{essential_tail}"
-
     trimmed_header = _shrink_text_with_marker(
         header_block,
         header_budget,
