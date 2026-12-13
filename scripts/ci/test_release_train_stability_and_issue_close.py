@@ -904,6 +904,51 @@ class TestPhase2RecoveryAndExecutePropagation(unittest.TestCase):
                 self.assertEqual(saved["state"], "blocked")
                 self.assertEqual(saved["phase"], "blocked")
 
+    def test_today_branch_converged_defaults_false_on_missing_meta_and_branch_missing(self) -> None:
+        from scripts.ci.release_train_stages import ApprovalStageResult, PromotionStageResult
+
+        self.assertFalse(ApprovalStageResult("a" * 40, (), None, (), (), "", False, None).today_branch_converged)
+        self.assertFalse(PromotionStageResult(False, None).today_branch_converged)
+
+        main_sha = "1" * 40
+        with tempfile.TemporaryDirectory(prefix="rt-branch-missing-") as td:
+            root = Path(td)
+            gh = mock.MagicMock()
+            gh.repo = "oahcom/AiMemoryBrainArchitecture"
+            gh.dry_run = False
+            gh.list_ready_prs.return_value = []
+            gh._run.return_value = main_sha
+            with (
+                mock.patch.object(rt, "GitHubCLI", return_value=gh),
+                mock.patch.object(rt, "run_startup_drift_gate", return_value=None),
+                mock.patch.object(rt, "load_required_checks", return_value=["pytest"]),
+                mock.patch.object(
+                    rt, "resolve_target_release_branch",
+                    return_value=BranchSelection(
+                        target_date=date(2026, 12, 14),
+                        today_branch="release/2026-12-14",
+                        next_branch="release/2026-12-15",
+                        today_branch_exists=False,
+                        selection_status="branch_missing",
+                    ),
+                ),
+                mock.patch.object(rt, "run_staging_integration_batches", return_value=(main_sha, [])),
+                mock.patch.object(
+                    rt, "run_owner_approval_gate",
+                    return_value=(main_sha, [], SimpleNamespace(approved=False, reason="no_changes"), [], [], ""),
+                ),
+            ):
+                summary = rt.run_release_train(
+                    "oahcom/AiMemoryBrainArchitecture",
+                    dry_run=False,
+                    lock_file=str(root / "train.lock"),
+                    status_file=str(root / "status.json"),
+                    require_review_evidence=False,
+                    session_db=None,
+                )
+            self.assertFalse(summary["promoted"])
+            self.assertFalse(summary["today_branch_converged"])
+
 
 class TestReleaseApprovalBlockStartFailClosed(unittest.TestCase):
     """Verify block_start falls back to 0 (Fail-Closed) when block_matches is empty."""
