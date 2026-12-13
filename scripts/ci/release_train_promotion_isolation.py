@@ -215,6 +215,22 @@ def _resolve_playable_atomic_units(
     return atomic_units, candidate_commits, ejected
 
 
+try:
+    from scripts.ci._release_train_promotion_isolation_helpers import (
+        append_cascade_skipped_failures,
+        check_ff_convergence_conflicts,
+        classify_owner_non_approval,
+        record_replay_conflicts,
+    )
+except ImportError:
+    from _release_train_promotion_isolation_helpers import (  # type: ignore[no-redef]
+        append_cascade_skipped_failures,
+        check_ff_convergence_conflicts,
+        classify_owner_non_approval,
+        record_replay_conflicts,
+    )
+
+
 def _probe_promotion_subset(
     subset: Sequence[Any],
     *,
@@ -235,50 +251,25 @@ def _probe_promotion_subset(
         for csha in candidate_commits[(c.pr_number, c.sha.lower())]
     ]
     ff_tip = _can_fast_forward_prefix(repo_dir, chunk_base, subset_shas)
-
-    def run_git_for_replay(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
-        return _run_git(repo_dir, args)
+    run_git_for_replay = lambda args: _run_git(repo_dir, args)
 
     if ff_tip is not None:
         _checkout_reset_staging(repo_dir, staging_branch, ff_tip)
-        replay_bad: List[Dict[str, Any]] = []
-        if convergence_ref:
-            base_conflict, _ = merge_tree_conflicts(convergence_ref, chunk_base, run_git_for_replay)
-            if base_conflict is False:
-                has_conflict, conflict_files = merge_tree_conflicts(convergence_ref, ff_tip, run_git_for_replay)
-                if has_conflict:
-                    detail = f": {', '.join(conflict_files[:5])}" if conflict_files else ""
-                    replay_bad = [
-                        {
-                            "number": c.pr_number,
-                            "commit": c.sha,
-                            "reason": f"merge_back_conflict_with_release_branch{detail}",
-                        }
-                        for c in subset
-                    ]
+        replay_bad = check_ff_convergence_conflicts(
+            subset, convergence_ref, chunk_base, ff_tip, run_git_for_replay, merge_tree_conflicts
+        )
     else:
         payload = [
             {"commit": {"sha": csha}, "pr_number": c.pr_number}
             for c in subset
             for csha in candidate_commits[(c.pr_number, c.sha.lower())]
         ]
-
         _replayed, replay_bad = replay_verified_commits(
-            payload,
-            run_git_for_replay,
-            convergence_ref=convergence_ref,
+            payload, run_git_for_replay, convergence_ref=convergence_ref,
         )
 
     if replay_bad:
-        reasons: List[str] = []
-        for item in replay_bad:
-            bad_sha = str(item.get("commit") or "").strip().lower()
-            if bad_sha:
-                conflict_shas.add(bad_sha)
-            bad_num = item.get("number")
-            if bad_num is not None:
-                conflict_prs.add(int(bad_num))
-            reasons.append(f"replay conflict on PR #{item.get('number')}: {item.get('reason')}")
+        reasons = record_replay_conflicts(replay_bad, conflict_shas, conflict_prs)
         _checkout_reset_staging(repo_dir, staging_branch, chunk_base)
         return False, reasons, None
 
@@ -293,7 +284,6 @@ def _probe_promotion_subset(
             + "; ".join(str(r) for r in (ci_reasons or ()))
         )
     return bool(ok), list(ci_reasons or []), (cand_sha if ok else None)
-
 
 def _run_chunk_bisect_and_verify(
     *,
@@ -531,10 +521,7 @@ def _run_owner_approval_isolation_loop(
             sync_staging_ref(target_sha)
         effective_partial_batch = bool(partial_batch) or isolated_integrated or owner_isolated_any
         approved_sha, approval_decision, approved_prs = invoke_owner_approval_fn(
-            owner_approval_callback,
-            target_sha,
-            accepted_prs,
-            staging_branch,
+            owner_approval_callback, target_sha, accepted_prs, staging_branch,
             partial_batch=effective_partial_batch,
         )
         if approved_sha != target_sha:
@@ -546,51 +533,24 @@ def _run_owner_approval_isolation_loop(
                 raise RuntimeError("Fail-Closed: Owner approval PR set does not exactly match prepared accepted PRs")
             return None, target_sha, accepted_candidates, accepted_prs, owner_rejection_metadata, owner_isolated_any
 
-        rejected_owners = getattr(approval_decision, "rejected_owners", ()) or ()
-        raw_rejected_prs = getattr(approval_decision, "rejected_prs", ()) or ()
-        is_explicit_batch_block = bool(getattr(approval_decision, "batch_block", False))
-        if not rejected_owners and not raw_rejected_prs and not is_explicit_batch_block:
-            early = unpromoted_result_fn(
-                main_before=main_before,
-                today_branch=today_branch,
-                skipped_idempotent=skipped_idempotent,
-                all_ejected=all_ejected,
-                diagnostics=[*diagnostics, "owner_approval_denied"],
-                owner_rejection_metadata=owner_rejection_metadata,
-            )
-            return early, target_sha, accepted_candidates, accepted_prs, owner_rejection_metadata, owner_isolated_any
-
-        actionable_rejected, batch_block = validate_rejection_decision(
-            approval_decision,
-            active_pr_numbers=accepted_prs,
+        early, actionable_rejected, rejected_owners = classify_owner_non_approval(
+            approval_decision, accepted_prs,
+            main_before=main_before, today_branch=today_branch,
+            skipped_idempotent=skipped_idempotent, all_ejected=all_ejected,
+            diagnostics=diagnostics, owner_rejection_metadata=owner_rejection_metadata,
+            unpromoted_result_fn=unpromoted_result_fn, validate_rejection_fn=validate_rejection_decision,
         )
-        if batch_block:
-            diagnostics.append("owner_batch_block")
-            early = unpromoted_result_fn(
-                main_before=main_before,
-                today_branch=today_branch,
-                skipped_idempotent=skipped_idempotent,
-                all_ejected=all_ejected,
-                diagnostics=[*diagnostics, "owner_approval_denied"],
-                owner_rejection_metadata=owner_rejection_metadata,
-            )
+        if early is not None:
             return early, target_sha, accepted_candidates, accepted_prs, owner_rejection_metadata, owner_isolated_any
 
         _record_owner_rejections(
-            actionable_rejected,
-            approval_decision,
-            rejected_owners,
-            accepted_candidates,
-            target_sha,
-            owner_rejection_metadata,
-            all_ejected,
-            isolated_failure_cls,
+            actionable_rejected, approval_decision, rejected_owners, accepted_candidates,
+            target_sha, owner_rejection_metadata, all_ejected, isolated_failure_cls,
         )
         owner_isolated_any = True
         diagnostics.append(
             f"owner_reject_round_{review_round}=" + ",".join(f"#{n}" for n in actionable_rejected)
         )
-
         if review_round >= max_rounds:
             raise RuntimeError(
                 f"Fail-Closed: exceeded max_owner_reject_rounds ({max_rounds}) during Owner PR-level REJECT isolation"
@@ -598,38 +558,20 @@ def _run_owner_approval_isolation_loop(
 
         cascade_skipped: List[Dict[str, Any]] = []
         target_sha, accepted_candidates = _replay_after_owner_reject(
-            accepted_candidates,
-            actionable_rejected=actionable_rejected,
-            main_before=main_before,
-            staging_branch=staging_branch,
-            repo_dir=repo_dir,
+            accepted_candidates, actionable_rejected=actionable_rejected,
+            main_before=main_before, staging_branch=staging_branch, repo_dir=repo_dir,
             resolve_candidate_commits_fn=resolve_candidate_commits_fn,
-            exclude_refs=exclude_refs,
-            promoted_patch_ids=promoted_patch_ids,
-            convergence_ref=convergence_ref,
-            cascade_skipped_out=cascade_skipped,
+            exclude_refs=exclude_refs, promoted_patch_ids=promoted_patch_ids,
+            convergence_ref=convergence_ref, cascade_skipped_out=cascade_skipped,
         )
-        if cascade_skipped:
-            for item in cascade_skipped:
-                all_ejected.append(
-                    isolated_failure_cls(
-                        pr_number=int(item["pr_number"]),
-                        sha=str(item.get("sha") or target_sha),
-                        stage=str(item.get("stage") or "owner_reject_cascade"),
-                        reason=str(item.get("reason") or "cascade_conflict"),
-                    )
-                )
-            diagnostics.append(
-                f"owner_reject_cascade_round_{review_round}="
-                + ",".join(f"#{int(item['pr_number'])}" for item in cascade_skipped)
-            )
+        append_cascade_skipped_failures(
+            cascade_skipped, target_sha, review_round, all_ejected, diagnostics, isolated_failure_cls
+        )
         accepted_prs = [c.pr_number for c in accepted_candidates]
         if not accepted_candidates or target_sha == main_before:
             early = unpromoted_result_fn(
-                main_before=main_before,
-                today_branch=today_branch,
-                skipped_idempotent=skipped_idempotent,
-                all_ejected=all_ejected,
+                main_before=main_before, today_branch=today_branch,
+                skipped_idempotent=skipped_idempotent, all_ejected=all_ejected,
                 diagnostics=[*diagnostics, "owner_reject_all_isolated"],
                 owner_rejection_metadata=owner_rejection_metadata,
             )
@@ -641,11 +583,8 @@ def _run_owner_approval_isolation_loop(
                 "Fail-Closed: isolated replay target failed Required CI before Owner re-review: "
                 + ("; ".join(ci_reasons) or "unknown CI failure")
             )
-
         guard_main_unchanged_fn(
-            gh,
-            repo_dir,
-            main_before,
+            gh, repo_dir, main_before,
             "Baseline drift during Owner REJECT isolation",
             "aborted Fail-Closed without modifying official branches",
         )
