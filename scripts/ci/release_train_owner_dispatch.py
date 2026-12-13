@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import sys
 import threading
 import time
@@ -20,6 +21,26 @@ from release_train_evidence import _owner_prompt_matches
 from release_train_owner_state import find_reusable_owner_approval_in_receipts
 
 DEFAULT_OWNER_MAX_WORKERS = 4
+MAX_ALLOWED_OWNER_WORKERS = 16
+OWNER_MAX_WORKERS_ENV = "AIMBA_OWNER_MAX_WORKERS"
+
+
+def resolve_owner_max_workers(
+    env: Optional[Mapping[str, str]] = None,
+    *,
+    default: int = DEFAULT_OWNER_MAX_WORKERS,
+) -> int:
+    """Resolve owner-level concurrency from AIMBA_OWNER_MAX_WORKERS, clamped to [1, MAX_ALLOWED_OWNER_WORKERS]."""
+    raw = ((os.environ if env is None else env).get(OWNER_MAX_WORKERS_ENV) or "").strip()
+    if not raw:
+        return max(1, min(int(default), MAX_ALLOWED_OWNER_WORKERS))
+    try:
+        parsed = int(raw)
+    except ValueError:
+        return max(1, min(int(default), MAX_ALLOWED_OWNER_WORKERS))
+    if parsed <= 0:
+        return max(1, min(int(default), MAX_ALLOWED_OWNER_WORKERS))
+    return min(parsed, MAX_ALLOWED_OWNER_WORKERS)
 
 
 def _lookup_reusable_owner_approval(
@@ -374,7 +395,7 @@ def dispatch_stage1_module_owners(
     base_forbidden_sessions: Sequence[str],
     verify_owner_session_fn: Callable[..., Tuple[bool, str]],
     find_verified_owner_session_fn: Callable[..., Optional[Any]],
-    owner_max_workers: int = DEFAULT_OWNER_MAX_WORKERS,
+    owner_max_workers: Optional[int] = None,
     owner_retry_attempts: int = _default_ra.DEFAULT_OWNER_RETRY_ATTEMPTS,
     owner_retry_delay_seconds: float = 2.0,
     fallback_eval_cmd: Optional[str] = None,
@@ -415,11 +436,16 @@ def dispatch_stage1_module_owners(
         sleep_fn=sleep_fn,
         ra_mod=ra_mod,
     )
-    if len(pending) > 1 and owner_max_workers > 1:
+    eff_workers = (
+        resolve_owner_max_workers()
+        if owner_max_workers is None
+        else min(int(owner_max_workers), MAX_ALLOWED_OWNER_WORKERS)
+    )
+    if len(pending) > 1 and eff_workers > 1:
         results.update(
             _execute_pending_stage1_parallel(
                 pending,
-                owner_max_workers=owner_max_workers,
+                owner_max_workers=eff_workers,
                 abort_event=abort_event,
                 dispatch_one=dispatch_one,
             )

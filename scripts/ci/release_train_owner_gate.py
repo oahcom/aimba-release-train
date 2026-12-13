@@ -23,6 +23,7 @@ from release_train_owner_dispatch import (
     DEFAULT_OWNER_MAX_WORKERS,
     dispatch_stage1_module_owners,
     eval_owner_via_cmd,
+    resolve_owner_max_workers,
 )
 from release_train_owner_gate_collectors import (
     OwnerGateRoundContext,
@@ -433,7 +434,7 @@ def run_owner_approval_gate(
     ejected: List[Dict[str, Any]],
     verify_owner_session_fn: Callable[..., Tuple[bool, str]] = verify_owner_session_in_sqlite,
     find_verified_owner_session_fn: Callable[..., Optional[ra.OwnerApproval]] = find_verified_owner_session_in_sqlite,
-    owner_max_workers: int = DEFAULT_OWNER_MAX_WORKERS,
+    owner_max_workers: Optional[int] = None,
     owner_retry_attempts: int = ra.DEFAULT_OWNER_RETRY_ATTEMPTS,
     owner_retry_delay_seconds: float = 2.0,
     fallback_eval_cmd: Optional[str] = None,
@@ -449,6 +450,9 @@ def run_owner_approval_gate(
     chief_owner = "A"
 
     owners_cfg = ra.load_release_owners_from_git(Path(tmpdir), main_sha)
+    eff_owner_max_workers = (
+        resolve_owner_max_workers() if owner_max_workers is None else int(owner_max_workers)
+    )
     src_release_branch = today_branch if partial_batch else None
     max_approval_rounds = max(1, len(surviving_prs) + 1)
     for _round in range(max_approval_rounds):
@@ -517,7 +521,7 @@ def run_owner_approval_gate(
                     approval_diagnostics=approval_diagnostics,
                     verify_owner_session_fn=verify_owner_session_fn,
                     find_verified_owner_session_fn=find_verified_owner_session_fn,
-                    owner_max_workers=owner_max_workers,
+                    owner_max_workers=eff_owner_max_workers,
                     owner_retry_attempts=owner_retry_attempts,
                     owner_retry_delay_seconds=owner_retry_delay_seconds,
                     fallback_eval_cmd=fallback_eval_cmd,

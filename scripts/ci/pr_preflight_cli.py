@@ -17,6 +17,7 @@ import re
 import shlex
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -425,6 +426,55 @@ def _validate_owner_dispatch(
     return out
 
 
+def _dispatch_single_preflight_prompt(
+    *,
+    entry: Mapping[str, Any],
+    argv: Sequence[str],
+    eff_timeout: int,
+    proc_env: Mapping[str, str],
+    head_sha: str,
+    chief_owner: str,
+    stop_requested_fn: Any,
+) -> dict[str, Any]:
+    if stop_requested_fn is not None and stop_requested_fn():
+        raise InterruptedError("stop requested before preflight dispatch")
+    prompt_text = str(entry["prompt"])
+    if stop_requested_fn is not None:
+        try:
+            from scripts.ci._release_train_turbo_helpers import run_interruptible_subprocess
+        except ImportError:
+            from _release_train_turbo_helpers import run_interruptible_subprocess  # type: ignore[no-redef]
+        proc = run_interruptible_subprocess(
+            argv, input_text=prompt_text, timeout_seconds=eff_timeout, env=proc_env, stop_requested_fn=stop_requested_fn
+        )
+    else:
+        proc = subprocess.run(
+            argv, input=prompt_text, capture_output=True, text=True, timeout=eff_timeout, check=False, env=proc_env
+        )
+    m_sid = _DISPATCH_SESSION_RE.search(proc.stderr or "")
+    sid = m_sid.group(1) if m_sid else None
+    result: dict[str, Any] = {
+        "returncode": proc.returncode,
+        "stdout": proc.stdout,
+        "stderr": proc.stderr[:2000],
+        "verified_conversation_id": sid,
+        "receipt_persisted": False,
+    }
+    if "owner" in entry:
+        result.update(
+            _validate_owner_dispatch(
+                entry=entry,
+                prompt_text=prompt_text,
+                head_sha=head_sha,
+                chief_owner=chief_owner,
+                returncode=proc.returncode,
+                stdout=proc.stdout,
+                session_id=sid,
+            )
+        )
+    return result
+
+
 def dispatch_preflight_prompts(
     plan: Mapping[str, Any],
     *,
@@ -433,6 +483,7 @@ def dispatch_preflight_prompts(
     provider: str | None = None,
     expected_main_sha: str | None = None,
     stop_requested_fn: Any = None,
+    max_workers: int | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Optional live dispatch of preflight prompts via an external eval command (strictly read-only; never writes receipts)."""
     argv = shlex.split(eval_cmd)
@@ -449,42 +500,55 @@ def dispatch_preflight_prompts(
         proc_env["AIMBA_EXPECTED_MAIN_SHA"] = effective_main_sha
     proc_env["AIMBA_EVAL_PROVIDER"] = _resolve_eval_provider(provider, env=proc_env)
 
-    outputs: dict[str, dict[str, Any]] = {}
-    for key, entry in (plan.get("prompts") or {}).items():
-        if stop_requested_fn is not None and stop_requested_fn():
-            raise InterruptedError("stop requested before preflight dispatch")
-        prompt_text = str(entry["prompt"])
-        if stop_requested_fn is not None:
-            try:
-                from scripts.ci._release_train_turbo_helpers import run_interruptible_subprocess
-            except ImportError:
-                from _release_train_turbo_helpers import run_interruptible_subprocess  # type: ignore[no-redef]
-            proc = run_interruptible_subprocess(argv, input_text=prompt_text, timeout_seconds=eff_timeout, env=proc_env, stop_requested_fn=stop_requested_fn)
-        else:
-            proc = subprocess.run(argv, input=prompt_text, capture_output=True, text=True, timeout=eff_timeout, check=False, env=proc_env)
-        m_sid = _DISPATCH_SESSION_RE.search(proc.stderr or "")
-        sid = m_sid.group(1) if m_sid else None
-        result: dict[str, Any] = {
-            "returncode": proc.returncode,
-            "stdout": proc.stdout,
-            "stderr": proc.stderr[:2000],
-            "verified_conversation_id": sid,
-            "receipt_persisted": False,
-        }
-        if "owner" in entry:
-            result.update(
-                _validate_owner_dispatch(
-                    entry=entry,
-                    prompt_text=prompt_text,
-                    head_sha=head_sha,
-                    chief_owner=chief_owner,
-                    returncode=proc.returncode,
-                    stdout=proc.stdout,
-                    session_id=sid,
-                )
+    try:
+        from scripts.ci.release_train_owner_dispatch import MAX_ALLOWED_OWNER_WORKERS, resolve_owner_max_workers
+    except ImportError:
+        from release_train_owner_dispatch import MAX_ALLOWED_OWNER_WORKERS, resolve_owner_max_workers  # type: ignore[no-redef]
+
+    prompt_items = list((plan.get("prompts") or {}).items())
+    if max_workers is None:
+        eff_workers = resolve_owner_max_workers(proc_env)
+    else:
+        eff_workers = min(int(max_workers), MAX_ALLOWED_OWNER_WORKERS)
+
+    if len(prompt_items) <= 1 or eff_workers <= 1:
+        return {
+            key: _dispatch_single_preflight_prompt(
+                entry=entry,
+                argv=argv,
+                eff_timeout=eff_timeout,
+                proc_env=proc_env,
+                head_sha=head_sha,
+                chief_owner=chief_owner,
+                stop_requested_fn=stop_requested_fn,
             )
-        outputs[key] = result
-    return outputs
+            for key, entry in prompt_items
+        }
+
+    raw_results: dict[str, dict[str, Any]] = {}
+    workers = min(eff_workers, len(prompt_items))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        fut_to_key = {
+            pool.submit(
+                _dispatch_single_preflight_prompt,
+                entry=entry,
+                argv=argv,
+                eff_timeout=eff_timeout,
+                proc_env=proc_env,
+                head_sha=head_sha,
+                chief_owner=chief_owner,
+                stop_requested_fn=stop_requested_fn,
+            ): key
+            for key, entry in prompt_items
+        }
+        try:
+            for fut in as_completed(fut_to_key):
+                raw_results[fut_to_key[fut]] = fut.result()
+        except BaseException:
+            for f in fut_to_key:
+                f.cancel()
+            raise
+    return {key: raw_results[key] for key, _ in prompt_items}
 
 
 def _dispatch_succeeded(dispatch_results: Mapping[str, Mapping[str, Any]]) -> bool:
