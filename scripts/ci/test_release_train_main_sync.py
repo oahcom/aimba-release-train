@@ -16,6 +16,8 @@ _REPO_ROOT = str(Path(__file__).resolve().parents[2])
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
+from scripts.ci import _release_train_turbo_helpers as turbo_helpers
+from scripts.ci import release_train_git_utils as git_utils
 from scripts.ci import release_train_main_sync as msync
 from scripts.ci import release_train_phase2 as phase2
 
@@ -90,11 +92,26 @@ class TestMainSyncLogic(unittest.TestCase):
         rel_sha_before = _git(self.work, "rev-parse", "origin/release/2026-12-13")
         self.assertFalse(msync.is_main_already_synced(self.work, main_sha=main_sha, release_sha=rel_sha_before))
 
-        # Real --squash commit with proper Synced-Main-SHA trailer IS recognized by both Module B & phase2!
+        # P1-1: Untrusted author (or spoofed name with untrusted email) forging Synced-Main-SHA MUST be rejected!
+        _git(self.work, "checkout", "release/2026-12-13")
+        (self.work / "spoof.txt").write_text("spoof=1\n", encoding="utf-8")
+        _git(self.work, "add", "spoof.txt")
+        _git(self.work, "-c", "user.name=oahcom", "-c", "user.email=evil@attacker.invalid", "commit", "-m", f"chore: spoof\n\nSynced-Main-SHA: {main_sha}")
+        _git(self.work, "push", "origin", "release/2026-12-13")
+        _git(self.work, "checkout", "main")
+        rel_sha_spoof = _git(self.work, "rev-parse", "origin/release/2026-12-13")
+        self.assertFalse(msync.is_main_already_synced(self.work, main_sha=main_sha, release_sha=rel_sha_spoof))
+
+        # Real --squash commit by trusted author (oahcom noreply) IS recognized by both Module B & phase2!
         _git(self.work, "checkout", "release/2026-12-13")
         (self.work / "hotfix.txt").write_text("hotfix=1\n", encoding="utf-8")
         _git(self.work, "add", "hotfix.txt")
-        _git(self.work, "commit", "-m", f"chore: squash sync\n\nSynced-Main-SHA: {main_sha}")
+        _git(
+            self.work,
+            "-c", "user.name=oahcom",
+            "-c", "user.email=81014746+oahcom@users.noreply.github.com",
+            "commit", "-m", f"chore: squash sync\n\nSynced-Main-SHA: {main_sha}",
+        )
         _git(self.work, "push", "origin", "release/2026-12-13")
         _git(self.work, "checkout", "main")
 
@@ -112,21 +129,39 @@ class TestMainSyncLogic(unittest.TestCase):
 
     def test_fork_shadowing_and_empty_commits_rejected_and_merge_body_trailer(self) -> None:
         main_sha = "a" * 40
-        trusted = frozenset({"oahcom"})
+        head_oid = "b" * 40
+        prev_oid = "c" * 40
+        trusted = frozenset({"oahcom", "aimba-release-train"})
+        good_commit = {"oid": head_oid, "authors": [{"login": "oahcom"}], "messageBody": f"Synced-Main-SHA: {main_sha}"}
+        bot_commit = {"oid": head_oid, "authors": [{"login": "", "name": "aimba-release-train", "email": "release-train@aimba.local"}], "messageBody": f"Synced-Main-SHA: {main_sha}"}
         fork_pr = {
-            "number": 700, "isCrossRepository": True, "author": {"login": "oahcom"},
-            "body": f"Synced-Main-SHA: {main_sha}", "commits": [{"messageBody": f"Synced-Main-SHA: {main_sha}"}],
+            "number": 700, "isCrossRepository": True, "author": {"login": "oahcom"}, "headRefOid": head_oid,
+            "body": f"Synced-Main-SHA: {main_sha}", "commits": [good_commit],
         }
         empty_commits_pr = {
-            "number": 701, "isCrossRepository": False, "author": {"login": "oahcom"},
+            "number": 701, "isCrossRepository": False, "author": {"login": "oahcom"}, "headRefOid": head_oid,
             "body": f"Synced-Main-SHA: {main_sha}", "commits": [],
         }
         good_pr = {
-            "number": 702, "isCrossRepository": False, "author": {"login": "oahcom"},
-            "body": f"Synced-Main-SHA: {main_sha}", "commits": [{"messageBody": f"Synced-Main-SHA: {main_sha}"}],
+            "number": 702, "isCrossRepository": False, "author": {"login": "oahcom"}, "headRefOid": head_oid,
+            "body": f"Synced-Main-SHA: {main_sha}", "commits": [bot_commit],
+        }
+        hijacked_pr = {
+            "number": 703, "isCrossRepository": False, "author": {"login": "oahcom"}, "headRefOid": head_oid,
+            "body": f"Synced-Main-SHA: {main_sha}",
+            "commits": [
+                {"oid": prev_oid, "authors": [{"login": "oahcom"}], "messageBody": f"Synced-Main-SHA: {main_sha}"},
+                {"oid": head_oid, "authors": [{"login": "attacker"}], "messageBody": f"Synced-Main-SHA: {main_sha}"},
+            ],
+        }
+        mismatched_head_pr = {
+            "number": 704, "isCrossRepository": False, "author": {"login": "oahcom"}, "headRefOid": "d" * 40,
+            "body": f"Synced-Main-SHA: {main_sha}", "commits": [good_commit],
         }
         self.assertFalse(msync.is_trusted_sync_pr_for_main(fork_pr, main_sha=main_sha, trusted_logins=trusted))
         self.assertFalse(msync.is_trusted_sync_pr_for_main(empty_commits_pr, main_sha=main_sha, trusted_logins=trusted))
+        self.assertFalse(msync.is_trusted_sync_pr_for_main(hijacked_pr, main_sha=main_sha, trusted_logins=trusted))
+        self.assertFalse(msync.is_trusted_sync_pr_for_main(mismatched_head_pr, main_sha=main_sha, trusted_logins=trusted))
         self.assertTrue(msync.is_trusted_sync_pr_for_main(good_pr, main_sha=main_sha, trusted_logins=trusted))
 
         # _default_find_open_sync_pr skips Fork PR at items[0] and picks same-repo trusted PR!
@@ -203,6 +238,80 @@ class TestMainSyncLogic(unittest.TestCase):
             out = msync.default_ai_conflict_resolver(ctx, eval_cmd="fake-eval")
         self.assertEqual(out, {"a.txt": "clean\n"})
         self.assertEqual(captured_env.get("AIMBA_EXPECTED_MAIN_SHA"), "a" * 40)
+
+
+    def test_ensure_managed_target_repo_cold_clone_and_rev_parse_guard(self) -> None:
+        # P0-1: Real cold clone from local bare repo via run_git_clone_with_retry MUST succeed end-to-end!
+        dest = self.root / "cold-clone"
+        cloned = turbo_helpers.ensure_managed_target_repo(
+            "oahcom/AiMemoryBrainArchitecture", target_dir=dest, remote_url=str(self.bare), env={},
+        )
+        self.assertEqual(cloned, dest)
+        self.assertTrue((dest / ".git").is_dir())
+        self.assertEqual(_git(dest, "rev-parse", "--is-bare-repository"), "false")
+
+        # P2-1: Transient rev-parse failure (rc=2) MUST NOT delete existing repo dir!
+        marker = dest / "keep-me.txt"
+        marker.write_text("alive\n", encoding="utf-8")
+        with self.assertRaises(RuntimeError):
+            turbo_helpers.ensure_managed_target_repo(
+                "oahcom/AiMemoryBrainArchitecture", target_dir=dest, remote_url=str(self.bare), env={},
+                run_fn=lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 2, "", "transient error"),
+            )
+        self.assertTrue(marker.exists())
+
+    def test_midnight_rollover_missing_release_branch_is_non_blocking(self) -> None:
+        # P0-2: release/2026-12-14 does not exist yet on origin -> branch_missing & turbo hook unblocked!
+        res = msync.sync_main_to_active_release(
+            "oahcom/AiMemoryBrainArchitecture", self.work, active_release_branch="release/2026-12-14",
+            required_checks=REQUIRED_CHECKS, find_open_sync_pr_fn=lambda *_a: None,
+        )
+        self.assertEqual(res.action, "branch_missing")
+        summary = turbo_helpers.run_pre_cycle_governance_hooks(
+            repo="oahcom/AiMemoryBrainArchitecture", cst_date="2026-12-14", repo_dir=self.work,
+            main_sync_fn=lambda **_k: res, owner_gate_fn=lambda **_k: [],
+        )
+        self.assertFalse(summary["main_sync_blocked"])
+        self.assertEqual(summary["main_sync_wait_mode"], "none")
+
+    def test_managed_repo_lock_timeout_and_released_during_ai_resolver(self) -> None:
+        # P2-2: Non-blocking flock times out cleanly instead of hanging forever.
+        with git_utils.managed_repo_lock(self.work, timeout_seconds=1.0):
+            with self.assertRaises(TimeoutError):
+                with git_utils.managed_repo_lock(self.work, timeout_seconds=0.15):
+                    pass
+
+        # P2-2: Lock MUST be released while ai_conflict_resolver runs!
+        (self.work / "app.txt").write_text("hotfix-side\n", encoding="utf-8")
+        _git(self.work, "add", "app.txt")
+        _git(self.work, "commit", "-m", "fix: hotfix conflict")
+        _git(self.work, "push", "origin", "main")
+        _git(self.work, "checkout", "release/2026-12-13")
+        (self.work / "app.txt").write_text("release-side\n", encoding="utf-8")
+        _git(self.work, "add", "app.txt")
+        _git(self.work, "commit", "-m", "feat: release conflict")
+        _git(self.work, "push", "origin", "release/2026-12-13")
+        _git(self.work, "checkout", "main")
+
+        lock_acquired_in_ai: list[bool] = []
+
+        def _ai_resolver(_ctx: msync.ConflictContext) -> dict[str, str]:
+            with git_utils.managed_repo_lock(self.work, timeout_seconds=0.2):
+                lock_acquired_in_ai.append(True)
+            return {"app.txt": "resolved-both\n"}
+
+        pushed: list[str] = []
+        res = msync.sync_main_to_active_release(
+            "oahcom/AiMemoryBrainArchitecture", self.work, active_release_branch="release/2026-12-13",
+            required_checks=REQUIRED_CHECKS, find_open_sync_pr_fn=lambda *_a: None,
+            ai_conflict_resolver=_ai_resolver,
+            push_sync_branch_fn=lambda _wt, *, sync_branch, commit_sha: pushed.append(f"{sync_branch}:{commit_sha}"),
+            create_or_update_pr_fn=lambda *_a, **_k: 999,
+        )
+        self.assertEqual(lock_acquired_in_ai, [True])
+        self.assertEqual(res.action, "pr_created")
+        self.assertEqual(res.pr_number, 999)
+        self.assertEqual(len(pushed), 1)
 
 
 if __name__ == "__main__":

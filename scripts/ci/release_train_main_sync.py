@@ -29,6 +29,7 @@ from scripts.ci.release_train_git_utils import (
     _HEX40_RE,
     _is_git_ancestor,
     has_synced_main_trailer,
+    is_trusted_sync_commit_author,
     managed_repo_lock,
 )
 from scripts.ci.release_train_github import build_github_git_env
@@ -97,30 +98,55 @@ def _pr_author_login(pr: Mapping[str, Any]) -> str:
     return str(pr.get("author_login") or "").strip().lower()
 
 
+def _commit_authors_trusted(commit: Mapping[str, Any], trusted_logins: frozenset[str]) -> bool:
+    raw = commit.get("authors")
+    if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+        authors = list(raw)
+    elif isinstance(commit.get("author"), Mapping):
+        authors = [commit["author"]]
+    else:
+        return False
+    if not authors:
+        return False
+    for entry in authors:
+        if not isinstance(entry, Mapping):
+            return False
+        login = str(entry.get("login") or "").strip().lower()
+        if login:
+            if login not in trusted_logins:
+                return False
+        elif not is_trusted_sync_commit_author(str(entry.get("name") or ""), str(entry.get("email") or ""), trusted_logins):
+            return False
+    return True
+
+
 def is_trusted_sync_pr_for_main(
     pr: Mapping[str, Any], *, main_sha: str, trusted_logins: frozenset[str],
 ) -> bool:
-    if bool(pr.get("isCrossRepository")):
-        return False
-    if _pr_author_login(pr) not in trusted_logins:
+    if bool(pr.get("isCrossRepository")) or _pr_author_login(pr) not in trusted_logins:
         return False
     norm = main_sha.strip().lower()
-    if norm not in _extract_synced_shas(str(pr.get("body") or "")):
+    head_oid = str(pr.get("headRefOid") or "").strip().lower()
+    if not _HEX40_RE.fullmatch(head_oid) or norm not in _extract_synced_shas(str(pr.get("body") or "")):
         return False
     commits = pr.get("commits")
     if not isinstance(commits, Sequence) or isinstance(commits, (str, bytes)) or len(commits) == 0:
         return False
-    commit_texts = [
-        f"{c.get('messageHeadline') or ''}\n{c.get('messageBody') or ''}\n{c.get('message') or ''}"
-        for c in commits if isinstance(c, Mapping)
-    ]
-    return any(norm in _extract_synced_shas(t) for t in commit_texts)
+    if not all(isinstance(c, Mapping) and _commit_authors_trusted(c, trusted_logins) for c in commits):
+        return False
+    last = commits[-1]
+    if str(last.get("oid") or "").strip().lower() != head_oid:
+        return False
+    last_text = f"{last.get('messageHeadline') or ''}\n{last.get('messageBody') or ''}\n{last.get('message') or ''}"
+    return norm in _extract_synced_shas(last_text)
 
 
-def is_main_already_synced(repo_dir: Path, *, main_sha: str, release_sha: str) -> bool:
+def is_main_already_synced(
+    repo_dir: Path, *, main_sha: str, release_sha: str, trusted_authors: Sequence[str] | None = None,
+) -> bool:
     if _is_git_ancestor(str(repo_dir), main_sha, release_sha) is True:
         return True
-    return has_synced_main_trailer(str(repo_dir), release_sha, main_sha)
+    return has_synced_main_trailer(str(repo_dir), release_sha, main_sha, trusted_authors=trusted_authors)
 
 
 def _evaluate_sync_pr_checks(pr: Mapping[str, Any], *, required_checks: Sequence[str]) -> str:
@@ -360,79 +386,107 @@ def sync_main_to_active_release(
     repo_path = Path(repo_dir)
     trusted = resolve_trusted_logins(trusted_logins)
 
-    with managed_repo_lock(repo_path):
-        if fetch_remote:
-            f = _run_git(["fetch", "origin", "main", active_release_branch], cwd=repo_path, timeout=60, auth=True)
-            if f.returncode != 0:
-                return MainSyncResult(action="fetch_failed", active_release_branch=active_release_branch, sync_branch=sync_branch, detail=f.stderr.strip()[:300])
-        main_res = _run_git(["rev-parse", "--verify", "origin/main^{commit}"], cwd=repo_path)
-        rel_res = _run_git(["rev-parse", "--verify", f"origin/{active_release_branch}^{{commit}}"], cwd=repo_path)
-        if main_res.returncode != 0 or rel_res.returncode != 0:
-            return MainSyncResult(action="branch_missing", active_release_branch=active_release_branch, sync_branch=sync_branch, detail="origin/main or active release branch not found")
-        main_sha, release_sha = main_res.stdout.strip().lower(), rel_res.stdout.strip().lower()
+    wt_parent: Path | None = None
+    wt_dir: Path | None = None
+    try:
+        with managed_repo_lock(repo_path):
+            if fetch_remote:
+                fm = _run_git(["fetch", "origin", "main"], cwd=repo_path, timeout=60, auth=True)
+                if fm.returncode != 0:
+                    return MainSyncResult(action="fetch_failed", active_release_branch=active_release_branch, sync_branch=sync_branch, detail=fm.stderr.strip()[:300])
+                ls_rel = _run_git(["ls-remote", "--heads", "origin", f"refs/heads/{active_release_branch}"], cwd=repo_path, timeout=30, auth=True)
+                if ls_rel.returncode != 0:
+                    return MainSyncResult(action="fetch_failed", active_release_branch=active_release_branch, sync_branch=sync_branch, detail=ls_rel.stderr.strip()[:300])
+                if not ls_rel.stdout.strip():
+                    return MainSyncResult(action="branch_missing", active_release_branch=active_release_branch, sync_branch=sync_branch, detail=f"origin/{active_release_branch} does not exist yet")
+                fr = _run_git(["fetch", "origin", active_release_branch], cwd=repo_path, timeout=60, auth=True)
+                if fr.returncode != 0:
+                    return MainSyncResult(action="fetch_failed", active_release_branch=active_release_branch, sync_branch=sync_branch, detail=fr.stderr.strip()[:300])
+            main_res = _run_git(["rev-parse", "--verify", "origin/main^{commit}"], cwd=repo_path)
+            if main_res.returncode != 0:
+                return MainSyncResult(action="fetch_failed", active_release_branch=active_release_branch, sync_branch=sync_branch, detail="origin/main not found")
+            rel_res = _run_git(["rev-parse", "--verify", f"origin/{active_release_branch}^{{commit}}"], cwd=repo_path)
+            if rel_res.returncode != 0:
+                return MainSyncResult(action="branch_missing", active_release_branch=active_release_branch, sync_branch=sync_branch, detail=f"origin/{active_release_branch} not found")
+            main_sha, release_sha = main_res.stdout.strip().lower(), rel_res.stdout.strip().lower()
 
-        if is_main_already_synced(repo_path, main_sha=main_sha, release_sha=release_sha):
-            return MainSyncResult(action="already_synced", active_release_branch=active_release_branch, sync_branch=sync_branch, main_sha=main_sha, release_sha=release_sha)
+            if is_main_already_synced(repo_path, main_sha=main_sha, release_sha=release_sha, trusted_authors=trusted):
+                return MainSyncResult(action="already_synced", active_release_branch=active_release_branch, sync_branch=sync_branch, main_sha=main_sha, release_sha=release_sha)
 
-        req_checks = list(required_checks) if required_checks is not None else list(load_required_checks(repo_path))
-        open_pr = (
-            find_open_sync_pr_fn(repo, sync_branch, active_release_branch, trusted_logins=trusted)
-            if find_open_sync_pr_fn is _default_find_open_sync_pr
-            else find_open_sync_pr_fn(repo, sync_branch, active_release_branch)
-        )
-        if open_pr is not None and is_trusted_sync_pr_for_main(open_pr, main_sha=main_sha, trusted_logins=trusted):
-            pr_num = int(open_pr["number"])
-            state = _evaluate_sync_pr_checks(open_pr, required_checks=req_checks)
-            if state == "ready_to_merge":
-                merge_sync_pr_fn(repo, pr_num, main_sha=main_sha)
-                return MainSyncResult(action="merged", active_release_branch=active_release_branch, sync_branch=sync_branch, main_sha=main_sha, release_sha=release_sha, pr_number=pr_num)
-            action = "pr_checks_failed" if state == "failed" else "pr_pending"
-            return MainSyncResult(action=action, active_release_branch=active_release_branch, sync_branch=sync_branch, main_sha=main_sha, release_sha=release_sha, pr_number=pr_num)
+            req_checks = list(required_checks) if required_checks is not None else list(load_required_checks(repo_path))
+            open_pr = (
+                find_open_sync_pr_fn(repo, sync_branch, active_release_branch, trusted_logins=trusted)
+                if find_open_sync_pr_fn is _default_find_open_sync_pr
+                else find_open_sync_pr_fn(repo, sync_branch, active_release_branch)
+            )
+            if open_pr is not None and is_trusted_sync_pr_for_main(open_pr, main_sha=main_sha, trusted_logins=trusted):
+                pr_num = int(open_pr["number"])
+                state = _evaluate_sync_pr_checks(open_pr, required_checks=req_checks)
+                if state == "ready_to_merge":
+                    merge_sync_pr_fn(repo, pr_num, main_sha=main_sha)
+                    return MainSyncResult(action="merged", active_release_branch=active_release_branch, sync_branch=sync_branch, main_sha=main_sha, release_sha=release_sha, pr_number=pr_num)
+                action = "pr_checks_failed" if state == "failed" else "pr_pending"
+                return MainSyncResult(action=action, active_release_branch=active_release_branch, sync_branch=sync_branch, main_sha=main_sha, release_sha=release_sha, pr_number=pr_num)
 
-        wt_parent = Path(tempfile.mkdtemp(prefix="aimba-main-sync-"))
-        wt_dir = wt_parent / "wt"
-        had_conflicts = False
-        try:
+            wt_parent = Path(tempfile.mkdtemp(prefix="aimba-main-sync-"))
+            wt_dir = wt_parent / "wt"
             add_wt = _run_git(["worktree", "add", "--detach", str(wt_dir), release_sha], cwd=repo_path)
             if add_wt.returncode != 0:
                 raise RuntimeError(f"git worktree add failed: {add_wt.stderr.strip()[:200]}")
-            merge_proc = _run_git(["merge", "--no-commit", "--no-ff", main_sha], cwd=wt_dir)
-            if merge_proc.returncode != 0:
-                had_conflicts = True
-                conflict_paths = [p.strip() for p in _run_git(["diff", "--name-only", "--diff-filter=U"], cwd=wt_dir).stdout.splitlines() if p.strip()]
-                if not conflict_paths:
-                    _run_git(["merge", "--abort"], cwd=wt_dir)
-                    return MainSyncResult(action="conflict_resolution_failed", active_release_branch=active_release_branch, sync_branch=sync_branch, main_sha=main_sha, release_sha=release_sha, had_conflicts=True, detail="merge failed with no unmerged file list")
-                conflict_files, err_action, err_detail = _collect_safe_conflict_files(wt_dir, conflict_paths, max_chars=max_conflict_file_chars)
-                if conflict_files is None:
-                    _run_git(["merge", "--abort"], cwd=wt_dir)
-                    return MainSyncResult(action=err_action, active_release_branch=active_release_branch, sync_branch=sync_branch, main_sha=main_sha, release_sha=release_sha, had_conflicts=True, detail=err_detail)
-                ctx = ConflictContext(
-                    repo=repo, active_release_branch=active_release_branch, main_sha=main_sha, release_sha=release_sha,
-                    conflict_files=conflict_files, main_hotfix_diff=_run_git(["diff", f"{release_sha}...{main_sha}"], cwd=wt_dir).stdout,
-                )
-                resolver = ai_conflict_resolver or (lambda c: default_ai_conflict_resolver(c, eval_cmd=eval_cmd))
-                try:
-                    _apply_and_verify_conflict_resolution(wt_dir, conflict_paths, resolver(ctx))
-                except Exception as exc:
-                    _run_git(["merge", "--abort"], cwd=wt_dir)
-                    return MainSyncResult(action="conflict_resolution_failed", active_release_branch=active_release_branch, sync_branch=sync_branch, main_sha=main_sha, release_sha=release_sha, had_conflicts=True, detail=str(exc))
+    except TimeoutError as exc:
+        if wt_parent is not None:
+            shutil.rmtree(wt_parent, ignore_errors=True)
+        return MainSyncResult(action="lock_timeout", active_release_branch=active_release_branch, sync_branch=sync_branch, detail=str(exc))
 
-            commit_sha = _create_linear_sync_commit(wt_dir, release_sha=release_sha, main_sha=main_sha, active_release_branch=active_release_branch)
+    had_conflicts = False
+    try:
+        assert wt_dir is not None
+        merge_proc = _run_git(["merge", "--no-commit", "--no-ff", main_sha], cwd=wt_dir)
+        if merge_proc.returncode != 0:
+            had_conflicts = True
+            conflict_paths = [p.strip() for p in _run_git(["diff", "--name-only", "--diff-filter=U"], cwd=wt_dir).stdout.splitlines() if p.strip()]
+            if not conflict_paths:
+                _run_git(["merge", "--abort"], cwd=wt_dir)
+                return MainSyncResult(action="conflict_resolution_failed", active_release_branch=active_release_branch, sync_branch=sync_branch, main_sha=main_sha, release_sha=release_sha, had_conflicts=True, detail="merge failed with no unmerged file list")
+            conflict_files, err_action, err_detail = _collect_safe_conflict_files(wt_dir, conflict_paths, max_chars=max_conflict_file_chars)
+            if conflict_files is None:
+                _run_git(["merge", "--abort"], cwd=wt_dir)
+                return MainSyncResult(action=err_action, active_release_branch=active_release_branch, sync_branch=sync_branch, main_sha=main_sha, release_sha=release_sha, had_conflicts=True, detail=err_detail)
+            ctx = ConflictContext(
+                repo=repo, active_release_branch=active_release_branch, main_sha=main_sha, release_sha=release_sha,
+                conflict_files=conflict_files, main_hotfix_diff=_run_git(["diff", f"{release_sha}...{main_sha}"], cwd=wt_dir).stdout,
+            )
+            resolver = ai_conflict_resolver or (lambda c: default_ai_conflict_resolver(c, eval_cmd=eval_cmd))
             try:
-                push_sync_branch_fn(wt_dir, sync_branch=sync_branch, commit_sha=commit_sha)
+                _apply_and_verify_conflict_resolution(wt_dir, conflict_paths, resolver(ctx))
             except Exception as exc:
-                return MainSyncResult(action="push_failed", active_release_branch=active_release_branch, sync_branch=sync_branch, main_sha=main_sha, release_sha=release_sha, had_conflicts=had_conflicts, detail=str(exc))
-            existing_num = int(open_pr["number"]) if (open_pr is not None and not bool(open_pr.get("isCrossRepository")) and _pr_author_login(open_pr) in trusted) else None
-            pr_num = create_or_update_pr_fn(
-                repo, sync_branch=sync_branch, active_release_branch=active_release_branch,
-                main_sha=main_sha, had_conflicts=had_conflicts, existing_pr_number=existing_num,
-            )
-            return MainSyncResult(
-                action="pr_updated" if existing_num is not None else "pr_created",
-                active_release_branch=active_release_branch, sync_branch=sync_branch,
-                main_sha=main_sha, release_sha=release_sha, pr_number=pr_num, had_conflicts=had_conflicts,
-            )
-        finally:
-            _run_git(["worktree", "remove", "--force", str(wt_dir)], cwd=repo_path)
+                _run_git(["merge", "--abort"], cwd=wt_dir)
+                return MainSyncResult(action="conflict_resolution_failed", active_release_branch=active_release_branch, sync_branch=sync_branch, main_sha=main_sha, release_sha=release_sha, had_conflicts=True, detail=str(exc))
+
+        commit_sha = _create_linear_sync_commit(wt_dir, release_sha=release_sha, main_sha=main_sha, active_release_branch=active_release_branch)
+        try:
+            with managed_repo_lock(repo_path):
+                push_sync_branch_fn(wt_dir, sync_branch=sync_branch, commit_sha=commit_sha)
+        except TimeoutError as exc:
+            return MainSyncResult(action="lock_timeout", active_release_branch=active_release_branch, sync_branch=sync_branch, main_sha=main_sha, release_sha=release_sha, had_conflicts=had_conflicts, detail=str(exc))
+        except Exception as exc:
+            return MainSyncResult(action="push_failed", active_release_branch=active_release_branch, sync_branch=sync_branch, main_sha=main_sha, release_sha=release_sha, had_conflicts=had_conflicts, detail=str(exc))
+        existing_num = int(open_pr["number"]) if (open_pr is not None and not bool(open_pr.get("isCrossRepository")) and _pr_author_login(open_pr) in trusted) else None
+        pr_num = create_or_update_pr_fn(
+            repo, sync_branch=sync_branch, active_release_branch=active_release_branch,
+            main_sha=main_sha, had_conflicts=had_conflicts, existing_pr_number=existing_num,
+        )
+        return MainSyncResult(
+            action="pr_updated" if existing_num is not None else "pr_created",
+            active_release_branch=active_release_branch, sync_branch=sync_branch,
+            main_sha=main_sha, release_sha=release_sha, pr_number=pr_num, had_conflicts=had_conflicts,
+        )
+    finally:
+        if wt_dir is not None:
+            try:
+                with managed_repo_lock(repo_path, timeout_seconds=15.0):
+                    _run_git(["worktree", "remove", "--force", str(wt_dir)], cwd=repo_path)
+            except TimeoutError:
+                pass
+        if wt_parent is not None:
             shutil.rmtree(wt_parent, ignore_errors=True)

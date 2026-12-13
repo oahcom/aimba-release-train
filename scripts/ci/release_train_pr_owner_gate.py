@@ -34,8 +34,12 @@ RETRY_LABEL = "owner-review-retry"
 RETRY_COMMAND_RE = re.compile(r"(?im)^\s*/owner-review(?:\s|$)")
 MAX_OWNER_GATE_RUNS = 2
 PR_GATE_WORKFLOW_NAME = "pr-gate.yml"
-_FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
-_BLOCKQUOTE_RE = re.compile(r"^ {0,3}>")
+_FENCE_OPEN_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
+_FENCE_CLOSE_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})[ \t]*$")
+_BQ_LINE_RE = re.compile(r"^[ ]{0,3}>")
+_BQ_PREFIX_RE = re.compile(r"^(?:[ ]{0,3}>[ \t]?)+")
+_BQ_BREAK_RE = re.compile(r"^[ ]{0,3}(?:#{1,6}(?:[ \t]|$)|(?:`{3,}|~{3,})|(?:[*][ \t]*){3,}$|(?:-[ \t]*){3,}$|(?:_[ \t]*){3,}$|(?:[-*+]|1[.)])[ \t]+)")
+_NONPARA_RE = re.compile(r"^[ ]{0,3}(?:#{1,6}(?:[ \t]+|$)|(?:[*][ \t]*){3,}$|(?:-[ \t]*){3,}$|(?:_[ \t]*){3,}$)")
 RECEIPT_RE = re.compile(
     r"(?m)^[ \t]*<!--\s*aimba-owner-gate:\s*run=(?P<run>[12])/2\s+"
     r"head=(?P<head>[0-9a-fA-F]{40})\s+"
@@ -69,37 +73,56 @@ def resolve_trusted_logins(trusted_logins: Sequence[str] | None = None) -> froze
 
 
 def strip_markdown_non_prose(text: str) -> str:
-    """Strip fenced/indented code blocks and blockquotes (including lazy continuations)."""
-    normalized = (text or "").replace("\r\n", "\n").replace("\r", "\n")
-    out: list[str] = []
-    fence_char = ""
-    fence_len = 0
-    in_quote = False
-    for line in normalized.split("\n"):
-        if fence_char:
-            m_close = re.match(rf"^ {{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$", line)
-            if m_close:
-                fence_char, fence_len = "", 0
+    """Strip fenced/indented code blocks and blockquotes (aligned 1:1 with AIMBA markdown_strip.py)."""
+    kept: list[str] = []
+    fence: tuple[str, int] | None = None
+    bq_fence: tuple[str, int] | None = None
+    para = indented = in_blockquote = False
+    for line in (text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        if fence is not None:
+            m = _FENCE_CLOSE_RE.fullmatch(line)
+            if m and m.group(1)[0] == fence[0] and len(m.group(1)) >= fence[1]:
+                para, fence = False, None
             continue
-        m_open = _FENCE_OPEN_RE.match(line)
-        if m_open:
-            tok = m_open.group(1)
-            if tok[0] != "`" or "`" not in line[m_open.end():]:
-                fence_char, fence_len, in_quote = tok[0], len(tok), False
+        if _BQ_LINE_RE.match(line):
+            rem = _BQ_PREFIX_RE.sub("", line)
+            if bq_fence is not None:
+                m = _FENCE_CLOSE_RE.fullmatch(rem)
+                if m and m.group(1)[0] == bq_fence[0] and len(m.group(1)) >= bq_fence[1]:
+                    bq_fence = None
+                in_blockquote = False
+            else:
+                op = _FENCE_OPEN_RE.match(rem)
+                if op and (op.group(1)[0] == "~" or "`" not in op.group(2)):
+                    bq_fence, in_blockquote = (op.group(1)[0], len(op.group(1))), False
+                else:
+                    in_blockquote = bool(rem.strip(" \t"))
+            para, indented = False, False
+            continue
+        bq_fence = None
+        if in_blockquote:
+            if not line.strip(" \t") or _BQ_BREAK_RE.match(line):
+                in_blockquote = False
+            else:
                 continue
-        if not line.strip():
-            in_quote = False
-            out.append(line)
+        opened = _FENCE_OPEN_RE.match(line)
+        if opened and (opened.group(1)[0] == "~" or "`" not in opened.group(2)):
+            fence = (opened.group(1)[0], len(opened.group(1)))
             continue
-        if _BLOCKQUOTE_RE.match(line):
-            in_quote = True
+        is_blank = not line.strip(" \t")
+        exp = line.expandtabs(4)
+        cols = len(exp) - len(exp.lstrip(" "))
+        if indented and (is_blank or cols >= 4):
+            if is_blank:
+                kept.append("")
             continue
-        if in_quote:
+        indented = False
+        if cols >= 4 and not para:
+            indented = True
             continue
-        if line.startswith("    ") or line.startswith("\t"):
-            continue
-        out.append(line)
-    return "\n".join(out)
+        para = not (is_blank or bool(_NONPARA_RE.match(line)))
+        kept.append(line)
+    return "\n".join(kept)
 
 
 def _parse_iso_utc(ts: str) -> dt.datetime | None:
@@ -253,22 +276,27 @@ def _default_remove_retry_label(repo: str, pr_number: int) -> None:
         print(f"[owner-gate] INFO: remove label {RETRY_LABEL} on PR #{pr_number} rc={proc.returncode}", file=sys.stderr)
 
 
+def _effective_run_dt(run: Mapping[str, Any]) -> dt.datetime | None:
+    cands = [t for k in ("startedAt", "updatedAt") if (t := _parse_iso_utc(str(run.get(k) or ""))) is not None]
+    return max(cands) if cands else _parse_iso_utc(str(run.get("createdAt") or ""))
+
+
 def _default_rerun_failed_pr_gate(
     repo: str, head_sha: str, *, only_before_created_at: str | None = None,
 ) -> int:
     data = _gh_json([
         "run", "list", "--repo", repo, "--workflow", PR_GATE_WORKFLOW_NAME,
-        "--commit", head_sha, "--json", "databaseId,conclusion,status,createdAt",
+        "--commit", head_sha, "--json", "databaseId,conclusion,status,createdAt,startedAt,updatedAt",
     ])
     runs = [item for item in (data if isinstance(data, list) else ()) if isinstance(item, dict) and item.get("databaseId")]
     if not runs:
         return 0
-    runs.sort(key=lambda r: (str(r.get("createdAt") or ""), int(r.get("databaseId") or 0)), reverse=True)
+    runs.sort(key=lambda r: (str(r.get("updatedAt") or r.get("startedAt") or r.get("createdAt") or ""), int(r.get("databaseId") or 0)), reverse=True)
     latest = runs[0]
     if str(latest.get("conclusion") or "").lower() != "failure":
         return 0
     if only_before_created_at is not None:
-        run_dt, receipt_dt = _parse_iso_utc(str(latest.get("createdAt") or "")), _parse_iso_utc(only_before_created_at)
+        run_dt, receipt_dt = _effective_run_dt(latest), _parse_iso_utc(only_before_created_at)
         if run_dt is None or receipt_dt is None or run_dt >= receipt_dt:
             return 0
     proc = subprocess.run(["gh", "run", "rerun", str(latest["databaseId"]), "--repo", repo, "--failed"], capture_output=True, text=True, timeout=30, check=False)

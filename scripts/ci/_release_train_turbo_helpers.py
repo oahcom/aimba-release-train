@@ -6,6 +6,7 @@ import json
 import os
 import re
 import selectors
+import shutil
 import signal
 import subprocess
 import sys
@@ -373,8 +374,72 @@ def run_cycle_streaming(
     return returncode, "".join(stdout_chunks), ""
 
 
-MAIN_SYNC_PASS_ACTIONS = frozenset({"in_sync", "already_synced", "merged"})
-MAIN_SYNC_WAIT_ACTIONS = frozenset({"pr_created", "pr_pending", "pr_updated"})
+def ensure_managed_target_repo(
+    repo_slug: str,
+    *,
+    target_dir: Path | str | None = None,
+    reference_repo: Path | str | None = None,
+    remote_url: str | None = None,
+    env: Mapping[str, str] | None = None,
+    run_fn: Callable[..., Any] = subprocess.run,
+) -> Path:
+    """Ensure a writable non-bare clone of `repo_slug` exists with authenticated HTTPS origin."""
+    from scripts.ci.gh_transient_retry_helpers import run_git_clone_with_retry
+    from scripts.ci.release_train_git_utils import managed_repo_lock
+    from scripts.ci.release_train_github import build_github_git_env
+
+    em = os.environ if env is None else env
+    git_env = build_github_git_env(dict(em))
+    if target_dir is not None and str(target_dir).strip():
+        dest = Path(target_dir)
+    elif (em.get("AIMBA_SYNC_REPO_DIR") or "").strip():
+        dest = Path(em["AIMBA_SYNC_REPO_DIR"].strip())
+    else:
+        dest = Path((em.get("AIMBA_STATE_DIR") or "/var/lib/aimba-release-train").strip() or "/var/lib/aimba-release-train") / "aimba-sync-repo"
+    url = (remote_url or "").strip() or f"https://github.com/{repo_slug.strip()}.git"
+
+    with managed_repo_lock(dest):
+        need_clone = False
+        if not dest.exists():
+            need_clone = True
+        elif not (dest / ".git").exists():
+            shutil.rmtree(dest)
+            need_clone = True
+        else:
+            chk = run_fn(["git", "rev-parse", "--is-bare-repository"], cwd=str(dest), capture_output=True, text=True, timeout=15, check=False, env=git_env)
+            bare_out = (chk.stdout or "").strip().lower()
+            if chk.returncode == 0 and bare_out == "false":
+                need_clone = False
+            elif (chk.returncode == 0 and bare_out == "true") or chk.returncode == 128:
+                shutil.rmtree(dest)
+                need_clone = True
+            else:
+                raise RuntimeError(f"git rev-parse failed for {dest} (rc={chk.returncode}): {(chk.stderr or '').strip()[:200]}")
+        if need_clone:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            subargs: List[str] = ["clone"]
+            raw_ref = reference_repo if reference_repo is not None else (em.get("AIMBA_GIT_REFERENCE_REPO") or "").strip()
+            if raw_ref and Path(raw_ref).exists() and os.access(raw_ref, os.R_OK):
+                subargs.extend(["--reference-if-able", str(raw_ref)])
+            subargs.extend([url, str(dest)])
+
+            def _do_clone(args: Sequence[str] = subargs) -> str:
+                p = run_fn(["git", *args], capture_output=True, text=True, timeout=300, check=False, env=git_env)
+                if p.returncode != 0:
+                    raise RuntimeError(f"git clone {repo_slug} failed (rc={p.returncode}): {(p.stderr or '').strip()[:300]}")
+                return p.stdout or ""
+
+            run_git_clone_with_retry(subargs, _do_clone)
+        cur = run_fn(["git", "remote", "get-url", "origin"], cwd=str(dest), capture_output=True, text=True, timeout=15, check=False, env=git_env)
+        if cur.returncode != 0 or (cur.stdout or "").strip() != url:
+            p = run_fn(["git", "remote", "set-url", "origin", url], cwd=str(dest), capture_output=True, text=True, timeout=15, check=False, env=git_env)
+            if p.returncode != 0:
+                raise RuntimeError(f"git remote set-url origin failed: {(p.stderr or '').strip()[:200]}")
+    return dest
+
+
+MAIN_SYNC_PASS_ACTIONS = frozenset({"in_sync", "already_synced", "merged", "branch_missing"})
+MAIN_SYNC_WAIT_ACTIONS = frozenset({"pr_created", "pr_pending", "pr_updated", "lock_timeout"})
 
 
 def run_pre_cycle_governance_hooks(
@@ -402,7 +467,6 @@ def run_pre_cycle_governance_hooks(
     if sync_repo_dir is None and (ensure_repo_fn is not None or main_sync_fn is None or owner_gate_fn is None):
         try:
             if ensure_repo_fn is None:
-                from scripts.ci.release_train_git_utils import ensure_managed_target_repo
                 ensure_repo_fn = ensure_managed_target_repo
             sync_repo_dir = ensure_repo_fn(repo)
         except Exception as exc:

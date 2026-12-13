@@ -264,5 +264,61 @@ class TestOwnerGateStateMachineAndContracts(unittest.TestCase):
         self.assertEqual(cycle_called, [])
 
 
+    def test_rerun_uses_max_started_updated_at_to_prevent_rerun_loop(self) -> None:
+        # P0-3: GitHub rerun preserves createdAt (< receipt_ts) but updates startedAt/updatedAt (>= receipt_ts).
+        receipt_ts = "2026-12-13T10:02:00Z"
+        rerun_calls: list[list[str]] = []
+
+        def _fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            if cmd[:3] == ["gh", "run", "list"]:
+                payload = [{
+                    "databaseId": 555, "conclusion": "failure", "status": "completed",
+                    "createdAt": "2026-12-13T10:00:00Z",
+                    "startedAt": "2026-12-13T10:03:00Z",
+                    "updatedAt": "2026-12-13T10:05:00Z",
+                }]
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(payload), "")
+            rerun_calls.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with mock.patch("subprocess.run", side_effect=_fake_run):
+            count = gate._default_rerun_failed_pr_gate("oahcom/AiMemoryBrainArchitecture", SHA_A, only_before_created_at=receipt_ts)
+        self.assertEqual(count, 0)
+        self.assertEqual(rerun_calls, [])
+
+        # When both startedAt and updatedAt are strictly before receipt_ts -> triggers 1 compensation rerun.
+        def _fake_run_old(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            if cmd[:3] == ["gh", "run", "list"]:
+                payload = [{
+                    "databaseId": 556, "conclusion": "failure", "status": "completed",
+                    "createdAt": "2026-12-13T10:00:00Z",
+                    "startedAt": "2026-12-13T10:00:10Z",
+                    "updatedAt": "2026-12-13T10:01:30Z",
+                }]
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(payload), "")
+            rerun_calls.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with mock.patch("subprocess.run", side_effect=_fake_run_old):
+            count_old = gate._default_rerun_failed_pr_gate("oahcom/AiMemoryBrainArchitecture", SHA_A, only_before_created_at=receipt_ts)
+        self.assertEqual(count_old, 1)
+        self.assertEqual(len(rerun_calls), 1)
+
+    def test_markdown_strip_aligned_with_aimba_edge_cases(self) -> None:
+        # P2-3: Empty `>` line does NOT swallow following prose; `# Heading` breaks blockquote; 4-space in paragraph kept.
+        receipt = gate.format_owner_gate_receipt(1, SHA_A, "passed")
+        body_empty_bq = f">\n{receipt}"
+        self.assertIn(receipt, gate.strip_markdown_non_prose(body_empty_bq))
+
+        body_bq_break = f"> quoted text\n# Heading\n{receipt}"
+        self.assertIn(receipt, gate.strip_markdown_non_prose(body_bq_break))
+
+        body_para_indent = f"normal paragraph line\n    {receipt}"
+        self.assertIn(receipt, gate.strip_markdown_non_prose(body_para_indent))
+
+        body_code_indent = f"\n    {receipt}"
+        self.assertNotIn(receipt, gate.strip_markdown_non_prose(body_code_indent))
+
+
 if __name__ == "__main__":
     unittest.main()
