@@ -435,6 +435,57 @@ def _audit_with_isolation_slot_budget(
     return commit_shas, partial_batch, cut_sha, verified, unverified
 
 
+def _build_top_up_ejection_entry(uitem: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
+    commit_obj = uitem.get("commit")
+    raw_csha = uitem.get("commit_sha") or uitem.get("sha") or (
+        commit_obj.get("sha") if isinstance(commit_obj, dict) else commit_obj
+    ) or ""
+    pr_num = uitem.get("pr_number")
+    valid_pr_num = isinstance(pr_num, int) and not isinstance(pr_num, bool) and pr_num > 0
+    entry = {
+        "number": pr_num if valid_pr_num else 0,
+        "commit": str(raw_csha),
+        "reason": f"evidence: {uitem.get('reason') or 'evidence verification failed'}",
+    }
+    return entry, valid_pr_num
+
+
+def _record_top_up_unverified(
+    more_unverified: Sequence[Dict[str, Any]],
+    *,
+    isolate_unverified: bool,
+    replay_ejections: List[Dict[str, Any]],
+    ejected: Optional[List[Dict[str, Any]]],
+) -> bool:
+    if not more_unverified:
+        return False
+    if not isolate_unverified:
+        raise IntegrationAuditBlockedError(more_unverified)
+    for uitem in more_unverified:
+        entry, valid_pr_num = _build_top_up_ejection_entry(uitem)
+        if valid_pr_num:
+            replay_ejections.append(entry)
+        elif ejected is not None:
+            ejected.append(entry)
+    return True
+
+
+def _update_top_up_batch_state(
+    batch_state: Optional[Dict[str, Any]],
+    *,
+    replayed_count: int,
+    has_remaining: bool,
+    has_isolated: bool,
+) -> None:
+    if batch_state is None:
+        return
+    batch_state["selected_commits"] = replayed_count
+    if has_remaining or has_isolated:
+        batch_state["partial_batch"] = True
+    if has_isolated:
+        batch_state["has_isolated_commits"] = True
+
+
 def _top_up_replayed_slots(
     gh: Any,
     tmpdir: str,
@@ -467,26 +518,13 @@ def _top_up_replayed_slots(
             break
         cursor = next_end
         more_verified, more_unverified = run_audit_fn(chunk)
-        if more_unverified:
-            if not isolate_unverified:
-                raise IntegrationAuditBlockedError(more_unverified)
+        if _record_top_up_unverified(
+            more_unverified,
+            isolate_unverified=isolate_unverified,
+            replay_ejections=replay_ejections,
+            ejected=ejected,
+        ):
             isolated_any = True
-            for uitem in more_unverified:
-                commit_obj = uitem.get("commit")
-                raw_csha = uitem.get("commit_sha") or uitem.get("sha") or (
-                    commit_obj.get("sha") if isinstance(commit_obj, dict) else commit_obj
-                ) or ""
-                pr_num = uitem.get("pr_number")
-                valid_pr_num = isinstance(pr_num, int) and not isinstance(pr_num, bool) and pr_num > 0
-                entry = {
-                    "number": pr_num if valid_pr_num else 0,
-                    "commit": str(raw_csha),
-                    "reason": f"evidence: {uitem.get('reason') or 'evidence verification failed'}",
-                }
-                if valid_pr_num:
-                    replay_ejections.append(entry)
-                elif ejected is not None:
-                    ejected.append(entry)
         if not more_verified:
             continue
         more_replayed, more_ejected = replay_verified_commits(
@@ -497,12 +535,12 @@ def _top_up_replayed_slots(
             added_any = True
         if more_ejected:
             replay_ejections.extend(more_ejected)
-    if batch_state is not None:
-        batch_state["selected_commits"] = len(replayed)
-        if cursor < len(pending) or replay_ejections or isolated_any:
-            batch_state["partial_batch"] = True
-            if replay_ejections or isolated_any:
-                batch_state["has_isolated_commits"] = True
+    _update_top_up_batch_state(
+        batch_state,
+        replayed_count=len(replayed),
+        has_remaining=cursor < len(pending),
+        has_isolated=bool(replay_ejections or isolated_any),
+    )
     if not added_any:
         return None
     head = run_git(["rev-parse", "HEAD"])
