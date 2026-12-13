@@ -12,7 +12,7 @@ Enforces the hard 2-run Owner review cap on open, non-draft PRs targeting `relea
 """
 from __future__ import annotations
 
-import datetime as dt, functools, inspect, json, os, re, subprocess, sys
+import datetime as dt, functools, inspect, json, os, re, subprocess, sys, time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -31,14 +31,19 @@ from scripts.ci._release_train_owner_gate_state import (
     DEFAULT_ATTEMPT_STATE_FILENAME,
     DEFAULT_MAX_PRS_PER_CYCLE,
     DEFAULT_OWNER_GATE_DISPATCH_TIMEOUT_SECONDS,
+    DEFAULT_TIME_BUDGET_SECONDS,
+    MAX_ALLOWED_PRS_PER_CYCLE,
+    MAX_ALLOWED_TIME_BUDGET_SECONDS,
     MAX_OWNER_GATE_DISPATCH_TIMEOUT_SECONDS,
     MAX_PRS_PER_CYCLE_ENV,
+    TIME_BUDGET_SECONDS_ENV,
     _entry_run_int,
     _save_attempt_state_atomic,
     default_attempt_state_path,
     release_reserved_attempt_with_lock,
     resolve_max_prs_per_cycle,
     resolve_owner_gate_dispatch_timeout,
+    resolve_time_budget_seconds,
     try_reserve_attempt_with_lock,
 )
 from scripts.ci.release_train_github import build_github_git_env
@@ -47,6 +52,7 @@ DEFAULT_TRUSTED_LOGINS = frozenset({"oahcom", "aimba-release-train", "github-act
 RELEASE_BRANCH_RE = re.compile(r"^release/(\d{4}-\d{2}-\d{2})$")
 SYNC_BRANCH_RE = re.compile(r"^sync/main-to-release-(\d{4}-\d{2}-\d{2})$")
 RETRY_LABEL = "owner-review-retry"
+READY_FOR_RELEASE_LABEL = "ready-for-release"
 RETRY_COMMAND_RE = re.compile(r"(?im)^\s*/owner-review(?:\s|$)")
 MAX_OWNER_GATE_RUNS = 2
 PR_GATE_WORKFLOW_NAME = "pr-gate.yml"
@@ -86,6 +92,25 @@ def resolve_trusted_logins(trusted_logins: Sequence[str] | None = None) -> froze
     raw = (os.environ.get("AIMBA_OWNER_GATE_TRUSTED_LOGINS") or "").strip()
     extra = {x.strip().lower() for x in raw.split(",") if x.strip()} if raw else set()
     return frozenset(x.lower() for x in DEFAULT_TRUSTED_LOGINS) | extra
+
+
+def _pr_has_conflict(pr: Mapping[str, Any]) -> bool:
+    if pr.get("mergeable") is False:
+        return True
+    state = str(pr.get("mergeable_state") or pr.get("mergeStateStatus") or "").strip().lower()
+    return state in ("dirty", "conflicting")
+
+
+def _pr_scan_priority(pr: Mapping[str, Any]) -> int:
+    if _pr_has_conflict(pr):
+        return 2
+    labels = {
+        str(lbl.get("name") if isinstance(lbl, Mapping) else lbl).strip().lower()
+        for lbl in (pr.get("labels") or ())
+    }
+    if READY_FOR_RELEASE_LABEL in labels:
+        return 0
+    return 1
 
 
 def strip_markdown_non_prose(text: str) -> str:
@@ -268,6 +293,8 @@ def _normalize_rest_pr(raw: Mapping[str, Any]) -> dict[str, Any]:
         "isCrossRepository": bool(base_repo and head_repo and str(base_repo).lower() != str(head_repo).lower()),
         "author": raw.get("user") or raw.get("author") or {},
         "labels": raw.get("labels") or [],
+        "mergeable": raw.get("mergeable"),
+        "mergeable_state": raw.get("mergeable_state") or raw.get("mergeStateStatus") or "",
     }
 
 
@@ -437,13 +464,17 @@ def evaluate_pr_owner_gate(
             return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="attempt_already_recorded", run_number=1)
         try:
             outcome = _invoke_review()
+            if outcome.status not in ("passed", "changes_requested"):
+                raise ValueError(f"Invalid owner review outcome status: {outcome.status!r}")
+            comment_body = _build_receipt_comment(1, head_sha, outcome.status, outcome.summary)
         except InterruptedError:
             _release_reserved_attempt(attempt_state_path, repo, pr_number, 1, head_sha)
             return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="stopped")
         except Exception as exc:
-            print(f"[owner-gate] WARNING: PR #{pr_number} run 1 failed safely: {exc}", file=sys.stderr)
+            _release_reserved_attempt(attempt_state_path, repo, pr_number, 1, head_sha)
+            print(f"[owner-gate] WARNING: PR #{pr_number} run 1 failed safely (attempt rolled back): {exc}", file=sys.stderr)
             return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="error", detail=str(exc))
-        post_comment_fn(repo, pr_number, _build_receipt_comment(1, head_sha, outcome.status, outcome.summary))
+        post_comment_fn(repo, pr_number, comment_body)
         if outcome.status == "passed":
             _safe_rerun_pr_gate(rerun_pr_gate_fn, repo, head_sha, pr_number)
         return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="reviewed_run1", run_number=1, status=outcome.status)
@@ -458,25 +489,30 @@ def evaluate_pr_owner_gate(
     if run_count == 1:
         if not has_explicit_retry_trigger(pr, comments, after_receipt=latest, trusted_logins=trusted_logins):
             return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="awaiting_explicit_retry", run_number=1, status=latest.status)
-        interrupted = False
+        preserve_retry_label = False
         try:
             if not _try_reserve_attempt(attempt_state_path, repo, pr_number, 2, head_sha):
                 return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="attempt_already_recorded", run_number=2)
             try:
                 outcome = _invoke_review()
+                if outcome.status not in ("passed", "changes_requested"):
+                    raise ValueError(f"Invalid owner review outcome status: {outcome.status!r}")
+                comment_body = _build_receipt_comment(2, head_sha, outcome.status, outcome.summary)
             except InterruptedError:
-                interrupted = True
+                preserve_retry_label = True
                 _release_reserved_attempt(attempt_state_path, repo, pr_number, 2, head_sha)
                 return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="stopped", run_number=1)
             except Exception as exc:
-                print(f"[owner-gate] WARNING: PR #{pr_number} run 2 failed safely: {exc}", file=sys.stderr)
+                preserve_retry_label = True
+                _release_reserved_attempt(attempt_state_path, repo, pr_number, 2, head_sha)
+                print(f"[owner-gate] WARNING: PR #{pr_number} run 2 failed safely (attempt rolled back): {exc}", file=sys.stderr)
                 return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="error", run_number=1, detail=str(exc))
-            post_comment_fn(repo, pr_number, _build_receipt_comment(2, head_sha, outcome.status, outcome.summary))
+            post_comment_fn(repo, pr_number, comment_body)
             if outcome.status == "passed":
                 _safe_rerun_pr_gate(rerun_pr_gate_fn, repo, head_sha, pr_number)
             return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="reviewed_run2", run_number=2, status=outcome.status)
         finally:
-            if not interrupted:
+            if not preserve_retry_label:
                 _safe_remove_retry_label(remove_retry_label_fn, repo, pr_number)
 
     # Hard cap reached (run_count >= 2) and latest.status == "changes_requested": strictly 0 AI calls.
@@ -494,6 +530,8 @@ def scan_release_prs_for_owner_gate(
     repo: str, *, active_release_branch: str | None = None, eval_cmd: str = "",
     repo_root: Path = Path(_REPO_ROOT), attempt_state_path: Path | None = None,
     trusted_logins: Sequence[str] | None = None, max_prs_per_cycle: int | None = None,
+    time_budget_seconds: float | int | None = None,
+    clock_fn: Callable[[], float] = time.monotonic,
     list_prs_fn: Callable[[str, str | None], Sequence[Mapping[str, Any]]] = _default_list_open_prs,
     get_comments_fn: Callable[[str, int], Sequence[Mapping[str, Any]]] = _default_get_pr_comments,
     run_owner_review_fn: Callable[..., OwnerReviewOutcome] = _default_run_owner_review,
@@ -503,17 +541,30 @@ def scan_release_prs_for_owner_gate(
     stop_requested_fn: Callable[[], bool] | None = None,
 ) -> list[PRGateAction]:
     trusted, cap, actions, dispatched = resolve_trusted_logins(trusted_logins), resolve_max_prs_per_cycle(max_prs_per_cycle), [], 0
+    budget, started = resolve_time_budget_seconds(time_budget_seconds), clock_fn()
     if stop_requested_fn is not None and stop_requested_fn(): return actions
-    prs = list(list_prs_fn(repo, active_release_branch))
-    for idx, pr in enumerate(prs):
+    eligible_prs = [
+        pr for pr in list_prs_fn(repo, active_release_branch)
+        if is_eligible_release_pr(pr, active_release_branch=active_release_branch, trusted_logins=trusted)
+    ]
+    eligible_prs.sort(key=_pr_scan_priority)
+    for idx, pr in enumerate(eligible_prs):
         if stop_requested_fn is not None and stop_requested_fn(): break
-        if not is_eligible_release_pr(pr, active_release_branch=active_release_branch, trusted_logins=trusted):
-            continue
         if dispatched >= cap:
-            remaining_unchecked = len(prs) - idx
+            remaining_unchecked = len(eligible_prs) - idx
             print(
                 f"[owner-gate] INFO: per-cycle cap reached "
                 f"cap_reached=True dispatched={dispatched} cap={cap} remaining_unchecked={remaining_unchecked}",
+                file=sys.stderr,
+            )
+            break
+        elapsed = max(0.0, clock_fn() - started)
+        if elapsed >= budget:
+            remaining_unchecked = len(eligible_prs) - idx
+            print(
+                f"[owner-gate] INFO: per-cycle time budget reached "
+                f"time_budget_reached=True elapsed_seconds={elapsed:.1f} budget_seconds={budget:.1f} "
+                f"dispatched={dispatched} remaining_unchecked={remaining_unchecked}",
                 file=sys.stderr,
             )
             break
