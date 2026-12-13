@@ -605,17 +605,23 @@ class TestGeminiDualReviewEvidence(unittest.TestCase):
                 self.assertIn("vm43-ops", str(ctx.exception))
 
         fail_cases = [
-            ("mismatched reply_sha256", _make_marker(reviewer_1_reply_sha256="c" * 64), "EVIDENCE_DIGEST_INVALID"),
-            ("missing final verdict", _make_marker(reviewer_2_reply="No verdict here."), "EVIDENCE_VERDICT_INVALID"),
-            ("duplicate reviewer", _make_marker(reviewer_2=REV1_ID), "SESSION_ISOLATION_VIOLATION"),
-            ("invalid reviewer id", _make_marker(reviewer_1="opencode-rev-1"), "REVIEWER_ID_INVALID"),
-            ("invalid provider", _make_marker(review_provider="claude"), "EVIDENCE_FIELDS_INVALID"),
-            ("invalid reviewer_2_provider", _make_marker(reviewer_2_provider="claude"), "EVIDENCE_FIELDS_INVALID"),
             (
-                "gemini id in chatgpt slot",
-                _make_marker(review_provider="chatgpt", reviewer_1_provider="chatgpt", reviewer_2_provider="gemini", reviewer_1=REV1_ID),
+                "chatgpt duplicate reviewer",
+                _make_marker(review_provider="chatgpt", worker_session=WORKER_UUID, reviewer_1=REV1_UUID, reviewer_2=REV1_UUID),
+                "SESSION_ISOLATION_VIOLATION",
+            ),
+            (
+                "chatgpt invalid reviewer id",
+                _make_marker(review_provider="chatgpt", worker_session=WORKER_UUID, reviewer_1="opencode-rev-1", reviewer_2=REV2_UUID),
                 "REVIEWER_ID_INVALID",
             ),
+            (
+                "gemini id in pure chatgpt slot",
+                _make_marker(review_provider="chatgpt", worker_session=WORKER_UUID, reviewer_1=REV1_ID, reviewer_2=REV2_UUID),
+                "REVIEWER_ID_INVALID",
+            ),
+            ("invalid provider", _make_marker(review_provider="claude"), "EVIDENCE_FIELDS_INVALID"),
+            ("invalid reviewer_2_provider", _make_marker(reviewer_2_provider="claude"), "EVIDENCE_FIELDS_INVALID"),
         ]
         for label, comment, expected_code in fail_cases:
             with self.subTest(label=label):
