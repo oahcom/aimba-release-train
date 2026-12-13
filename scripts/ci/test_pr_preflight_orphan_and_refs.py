@@ -526,6 +526,23 @@ class PreflightOrphanAndRefsE2ETest(PreflightReceiptReuseTestBase):
                     eval_cmd=eval_cmd,
                     provider="invalid_provider",
                 )
+
+            # 6) Non-empty invalid AIMBA_EVAL_PROVIDER env fails closed with ValueError / exit 2
+            from scripts.ci import chatgpt_eval_dispatch as eval_dispatch
+            self.assertIs(preflight.VALID_EVAL_PROVIDERS, eval_dispatch.VALID_EVAL_PROVIDERS)
+            with self.assertRaises(ValueError):
+                preflight._resolve_eval_provider(env={"AIMBA_EVAL_PROVIDER": "invalid_env_provider"})
+            os.environ["AIMBA_EVAL_PROVIDER"] = "invalid_env_provider"
+            with self.assertRaises(ValueError):
+                preflight.dispatch_preflight_prompts(
+                    {"base_sha": self.base_sha, "head_sha": pr_sha, "prompts": {"layer1": {"prompt": "hi"}}},
+                    eval_cmd=eval_cmd,
+                )
+            err_buf = io.StringIO()
+            with contextlib.redirect_stderr(err_buf):
+                rc_invalid_env = preflight.main(base_args)
+            self.assertEqual(rc_invalid_env, 2)
+            self.assertIn("Invalid AIMBA_EVAL_PROVIDER", err_buf.getvalue())
         finally:
             if prev_env is None:
                 os.environ.pop("AIMBA_EVAL_PROVIDER", None)

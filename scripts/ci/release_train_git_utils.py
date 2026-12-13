@@ -257,8 +257,13 @@ def _read_head_hex40(run_git: Callable[[Sequence[str]], Any]) -> str:
 def _is_missing_ancestor_cherry_pick_conflict(
     sha: str,
     run_git: Callable[[Sequence[str]], Any],
+    *,
+    unmerged_files: Optional[set[str]] = None,
 ) -> bool:
     """Return True iff cherry-pick failed due to omitted release ancestors, not a real HEAD conflict."""
+    second_parent_proc = run_git(["rev-parse", "--verify", "--quiet", f"{sha}^2"])
+    if getattr(second_parent_proc, "returncode", 1) == 0:
+        return False
     parent_proc = run_git(["rev-parse", "--verify", "--quiet", f"{sha}^1"])
     if getattr(parent_proc, "returncode", 1) != 0:
         return False
@@ -268,12 +273,13 @@ def _is_missing_ancestor_cherry_pick_conflict(
     anc_proc = run_git(["merge-base", "--is-ancestor", parent_sha, "HEAD"])
     if getattr(anc_proc, "returncode", 1) != 1:
         return False
-    unmerged_proc = run_git(["diff", "--name-only", "--diff-filter=U"])
-    if getattr(unmerged_proc, "returncode", 1) != 0:
-        return False
-    unmerged_files = {
-        ln.strip() for ln in str(getattr(unmerged_proc, "stdout", "") or "").splitlines() if ln.strip()
-    }
+    if unmerged_files is None:
+        unmerged_proc = run_git(["diff", "--name-only", "--diff-filter=U"])
+        if getattr(unmerged_proc, "returncode", 1) != 0:
+            return False
+        unmerged_files = {
+            ln.strip() for ln in str(getattr(unmerged_proc, "stdout", "") or "").splitlines() if ln.strip()
+        }
     if not unmerged_files:
         return False
     mt_conflict, mt_files = merge_tree_conflicts("HEAD", sha, run_git)
@@ -309,17 +315,28 @@ def _replay_one_commit(
             return "skipped_empty", None
         return "replayed", None
     unmerged = run_git(["diff", "--name-only", "--diff-filter=U"])
+    unmerged_ok = getattr(unmerged, "returncode", 1) == 0
+    unmerged_files = (
+        {ln.strip() for ln in str(getattr(unmerged, "stdout", "") or "").splitlines() if ln.strip()}
+        if unmerged_ok
+        else set()
+    )
     cached = run_git(["diff", "--cached", "--quiet"])
-    if (
-        getattr(unmerged, "returncode", 1) == 0
-        and not str(getattr(unmerged, "stdout", "") or "").strip()
-        and getattr(cached, "returncode", 1) == 0
-    ):
+    if unmerged_ok and not unmerged_files and getattr(cached, "returncode", 1) == 0:
         skip = run_git(["cherry-pick", "--skip"])
         if getattr(skip, "returncode", 1) == 0:
             return "skipped_empty", None
-    missing_ancestor = _is_missing_ancestor_cherry_pick_conflict(sha, run_git)
-    run_git(["cherry-pick", "--abort"])
+    missing_ancestor = (
+        _is_missing_ancestor_cherry_pick_conflict(sha, run_git, unmerged_files=unmerged_files)
+        if (unmerged_ok and unmerged_files)
+        else False
+    )
+    abort_proc = run_git(["cherry-pick", "--abort"])
+    if getattr(abort_proc, "returncode", 1) != 0:
+        detail = str(getattr(abort_proc, "stderr", "") or getattr(abort_proc, "stdout", "") or "").strip()
+        raise RuntimeError(
+            f"Fail-Closed: git cherry-pick --abort failed for PR #{number} ({sha[:12]}): {detail}"
+        )
     if missing_ancestor:
         return "failed", {
             "number": number,

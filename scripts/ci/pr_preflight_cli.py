@@ -39,6 +39,7 @@ from scripts.ci.release_train_drift_gate import (
     compute_owner_domain_scope_fingerprint,
     normalize_repo_id,
 )
+from scripts.ci.release_train_common import VALID_EVAL_PROVIDERS
 from scripts.ci.release_train_eleven_questions import prompt_requires_eleven_questions
 from scripts.ci.release_train_evidence import DEFAULT_SESSION_DB, _owner_prompt_matches
 from scripts.ci.release_train_gemini_receipts import receipts_db_path_for
@@ -50,7 +51,6 @@ from scripts.ci.release_train_owner_state import (
 _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 _UNSAFE_REF_CHARS_RE = re.compile(r"[\x00-\x1f\x7f\s]")
 DEFAULT_EVAL_PROVIDER = "gemini_with_chatgpt_fallback"
-VALID_EVAL_PROVIDERS = ("gemini_with_chatgpt_fallback", "gemini", "chatgpt")
 
 
 def _resolve_eval_provider(
@@ -66,8 +66,13 @@ def _resolve_eval_provider(
             )
         return normalized
     env_map = os.environ if env is None else env
-    env_raw = (env_map.get("AIMBA_EVAL_PROVIDER") or "").strip().lower()
-    if env_raw in VALID_EVAL_PROVIDERS:
+    env_val = env_map.get("AIMBA_EVAL_PROVIDER")
+    env_raw = (env_val or "").strip().lower()
+    if env_raw:
+        if env_raw not in VALID_EVAL_PROVIDERS:
+            raise ValueError(
+                f"Invalid AIMBA_EVAL_PROVIDER value {env_val!r}; expected one of {', '.join(VALID_EVAL_PROVIDERS)}"
+            )
         return env_raw
     return DEFAULT_EVAL_PROVIDER
 
@@ -117,6 +122,20 @@ def _resolve_explicit_file_ref(repo_root: Path, ref: str, *, label: str) -> str:
     )
 
 
+def _resolve_diff_refs(repo_root: Path, base_sha: str, head_sha: str, *, resolved: bool) -> tuple[str, str]:
+    rb = (
+        base_sha.strip().lower()
+        if (resolved and _HEX40_RE.fullmatch(base_sha.strip().lower()))
+        else _validate_and_resolve_commit_ref(repo_root, base_sha, label="--base")
+    )
+    rh = (
+        head_sha.strip().lower()
+        if (resolved and _HEX40_RE.fullmatch(head_sha.strip().lower()))
+        else _validate_and_resolve_commit_ref(repo_root, head_sha, label="--head")
+    )
+    return rb, rh
+
+
 def _git_changed_files(
     repo_root: Path,
     base_sha: str,
@@ -124,32 +143,10 @@ def _git_changed_files(
     *,
     resolved: bool = False,
 ) -> list[str]:
-    resolved_base = (
-        base_sha.strip().lower()
-        if (resolved and _HEX40_RE.fullmatch(base_sha.strip().lower()))
-        else _validate_and_resolve_commit_ref(repo_root, base_sha, label="--base")
-    )
-    resolved_head = (
-        head_sha.strip().lower()
-        if (resolved and _HEX40_RE.fullmatch(head_sha.strip().lower()))
-        else _validate_and_resolve_commit_ref(repo_root, head_sha, label="--head")
-    )
+    resolved_base, resolved_head = _resolve_diff_refs(repo_root, base_sha, head_sha, resolved=resolved)
     proc = subprocess.run(
-        [
-            "git",
-            "-c",
-            "core.quotePath=false",
-            "diff",
-            "--name-only",
-            "--no-renames",
-            "-z",
-            f"{resolved_base}..{resolved_head}",
-            "--",
-        ],
-        cwd=str(repo_root),
-        capture_output=True,
-        text=True,
-        check=True,
+        ["git", "-c", "core.quotePath=false", "diff", "--name-only", "--no-renames", "-z", f"{resolved_base}..{resolved_head}", "--"],
+        cwd=str(repo_root), capture_output=True, text=True, check=True,
     )
     return [p for p in proc.stdout.split("\x00") if p]
 
@@ -161,30 +158,10 @@ def _git_diff_stat(
     *,
     resolved: bool = False,
 ) -> str:
-    resolved_base = (
-        base_sha.strip().lower()
-        if (resolved and _HEX40_RE.fullmatch(base_sha.strip().lower()))
-        else _validate_and_resolve_commit_ref(repo_root, base_sha, label="--base")
-    )
-    resolved_head = (
-        head_sha.strip().lower()
-        if (resolved and _HEX40_RE.fullmatch(head_sha.strip().lower()))
-        else _validate_and_resolve_commit_ref(repo_root, head_sha, label="--head")
-    )
+    resolved_base, resolved_head = _resolve_diff_refs(repo_root, base_sha, head_sha, resolved=resolved)
     proc = subprocess.run(
-        [
-            "git",
-            "-c",
-            "core.quotePath=false",
-            "diff",
-            "--stat",
-            f"{resolved_base}..{resolved_head}",
-            "--",
-        ],
-        cwd=str(repo_root),
-        capture_output=True,
-        text=True,
-        check=True,
+        ["git", "-c", "core.quotePath=false", "diff", "--stat", f"{resolved_base}..{resolved_head}", "--"],
+        cwd=str(repo_root), capture_output=True, text=True, check=True,
     )
     return proc.stdout.strip()
 
@@ -530,43 +507,27 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--layer", choices=("1", "2", "both"), default="both")
     parser.add_argument("--config", default=str(DEFAULT_CONFIG_PATH))
     parser.add_argument("--trusted-ref", default=None, help="Trusted Git ref for baseline prompts (default: --base)")
-    parser.add_argument(
-        "--strict-orphans",
-        action="store_true",
-        help="Fail closed on unmapped paths instead of safe fallback to Chief Owner A",
-    )
-    parser.add_argument(
-        "--allow-orphan-paths",
-        action="store_true",
-        help="Deprecated no-op (safe fallback to Chief Owner A is now the default)",
-    )
+    parser.add_argument("--strict-orphans", action="store_true", help="Fail closed on unmapped paths instead of safe fallback to Chief Owner A")
+    parser.add_argument("--allow-orphan-paths", action="store_true", help="Deprecated no-op (safe fallback to Chief Owner A is now the default)")
     parser.add_argument("--dispatch", action="store_true", help="Dispatch prompts via --eval-cmd")
     parser.add_argument("--eval-cmd", default="", help="Stateless command reading prompt on stdin")
     parser.add_argument(
-        "--provider",
-        choices=VALID_EVAL_PROVIDERS,
-        default=None,
-        help=(
-            "Eval provider injected as AIMBA_EVAL_PROVIDER on --dispatch "
-            "(default: inherit AIMBA_EVAL_PROVIDER if set, else gemini_with_chatgpt_fallback)"
-        ),
+        "--provider", choices=VALID_EVAL_PROVIDERS, default=None,
+        help="Eval provider injected as AIMBA_EVAL_PROVIDER on --dispatch (default: inherit AIMBA_EVAL_PROVIDER if set, else gemini_with_chatgpt_fallback)",
     )
     parser.add_argument(
-        "--session-db",
-        default=_resolve_default_session_db(),
+        "--session-db", default=_resolve_default_session_db(),
         help="Read-only path to so-mcp SQLite DB for checking reusable Stage 1 Owner receipts (never written)",
     )
     parser.add_argument("--include-prompts", action="store_true", help="Include full prompt text in JSON output")
     args = parser.parse_args(argv)
     if args.strict_orphans and args.allow_orphan_paths:
-        print(
-            "ERROR: --strict-orphans and --allow-orphan-paths are mutually exclusive",
-            file=sys.stderr,
-        )
+        print("ERROR: --strict-orphans and --allow-orphan-paths are mutually exclusive", file=sys.stderr)
         return 2
 
     repo_root = Path(args.repo_root).resolve()
     try:
+        resolved_provider = _resolve_eval_provider(args.provider)
         if args.trusted_ref is not None:
             _validate_ref_syntax(args.trusted_ref, label="--trusted-ref")
         if args.changed_file:
@@ -598,7 +559,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         strict_orphans=bool(args.strict_orphans),
         trusted_ref=args.trusted_ref,
     )
-    resolved_provider = _resolve_eval_provider(args.provider)
     plan["eval_provider"] = resolved_provider
     plan["reusable_receipts"] = check_reusable_owner_receipts(plan, session_db=args.session_db)
 

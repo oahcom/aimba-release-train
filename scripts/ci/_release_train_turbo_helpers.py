@@ -2,7 +2,34 @@
 from __future__ import annotations
 
 import json
+import os
+import signal
+import subprocess
+import sys
+import threading
 from typing import Any, Callable, Mapping, Optional, Sequence
+
+VALID_RETRY_CLASSES = frozenset({
+    "progress",
+    "idle",
+    "immediate",
+    "blocked_transient",
+    "blocked_permanent",
+    "recovery_required",
+    "fatal",
+})
+
+
+def log_turbo_event(event: str, **fields: Any) -> None:
+    """Emit a single-line structured supervisor transition log to stdout (flushed for journald)."""
+    parts = [f"event={event}"]
+    for key, val in fields.items():
+        parts.append(f"{key}={val}")
+    print(f"[turbo] {' '.join(parts)}", file=sys.stdout, flush=True)
+
+
+def _is_transient_ejection(item: Any) -> bool:
+    return isinstance(item, Mapping) and bool(item.get("transient"))
 
 
 def _classify_blocked_outcome(
@@ -13,7 +40,11 @@ def _classify_blocked_outcome(
     if "owner" in reason_l or "reject" in reason_l or "approval" in reason_l:
         return "blocked_permanent", 300, "owner_rejected"
     if ejected:
-        return "blocked_permanent", 120, "ejected_prs"
+        if any(not _is_transient_ejection(item) for item in ejected):
+            return "blocked_permanent", 120, "ejected_prs"
+        if partial_batch:
+            return "progress", 0, "none"
+        return "blocked_transient", 120, "transient_replay_blocked"
     if partial_batch:
         return "progress", 0, "none"
     return "blocked_permanent", 300, "owner_rejected"
@@ -107,3 +138,49 @@ def resolve_parsed_retry_fields(
 
 def compute_transient_backoff(streak: int, base_seconds: float, max_seconds: float) -> float:
     return min(base_seconds * (2 ** (streak - 1)), max_seconds)
+
+
+def signal_process_group(proc: Optional[subprocess.Popen[str]], signum: int) -> None:
+    """Best-effort propagate a signal to an active child process group."""
+    if proc is not None and proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signum)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+
+
+def run_cycle_streaming(
+    full_cmd: Sequence[str],
+    *,
+    proc_lock: threading.Lock,
+    set_active_proc: Callable[[Optional[subprocess.Popen[str]]], None],
+    is_stop_requested: Callable[[], bool],
+) -> tuple[int, str, str]:
+    """Run a single cycle in its own session, inheriting stderr and tee-streaming stdout."""
+    proc = subprocess.Popen(
+        list(full_cmd),
+        stdout=subprocess.PIPE,
+        stderr=None,
+        text=True,
+        bufsize=1,
+        start_new_session=True,
+    )
+    with proc_lock:
+        set_active_proc(proc)
+        stop_now = is_stop_requested()
+    if stop_now:
+        signal_process_group(proc, signal.SIGTERM)
+    stdout_chunks: list[str] = []
+    try:
+        if proc.stdout is not None:
+            for line in proc.stdout:
+                sys.stdout.write(line)
+                sys.stdout.flush()
+                stdout_chunks.append(line)
+        returncode = proc.wait()
+    finally:
+        if proc.stdout is not None:
+            proc.stdout.close()
+        with proc_lock:
+            set_active_proc(None)
+    return returncode, "".join(stdout_chunks), ""

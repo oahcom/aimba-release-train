@@ -78,15 +78,28 @@ class TestGeminiReceiptSecurityRegressions(unittest.TestCase):
                 self.assertIn("HMAC key", str(rec_ctx.exception))
                 self.assertFalse((root / "aimba-gemini-receipts").exists())
 
-            # 2. Insecure permissions (0644) rejected fail closed
+            # 2. Insecure permissions (0644) rejected fail closed (both root and non-root branches)
             with mock.patch.dict(os.environ, {gpr.HMAC_KEY_FILE_ENV: str(bad_perm_key)}):
-                with self.assertRaises(ValueError) as perm_ctx:
-                    gpr.record_gemini_pr_review_receipt(
-                        session_db=db, review_id=REV1_ID, repo=REPO, pr_number=PR_NUM,
-                        head_sha=HEAD_SHA, reviewer_slot="reviewer_1", prompt=PROMPT_1, reply=REPLY_1,
-                    )
-                expected_modes = "0400, 0600, or 0440" if os.geteuid() == 0 else "0400 or 0600"
-                self.assertIn(f"permissions must be {expected_modes} (got 0o644)", str(perm_ctx.exception))
+                real_fstat = os.fstat
+                for fake_euid, expected_modes in ((0, "0400, 0600, or 0440"), (1000, "0400 or 0600")):
+                    def _fake_fstat(fd: int, _uid: int = fake_euid) -> os.stat_result:
+                        st = real_fstat(fd)
+                        return os.stat_result((
+                            st.st_mode, st.st_ino, st.st_dev, st.st_nlink,
+                            _uid, st.st_gid, st.st_size, st.st_atime, st.st_mtime, st.st_ctime,
+                        ))
+
+                    with (
+                        self.subTest(euid=fake_euid),
+                        mock.patch("os.geteuid", return_value=fake_euid),
+                        mock.patch("os.fstat", side_effect=_fake_fstat),
+                    ):
+                        with self.assertRaises(ValueError) as perm_ctx:
+                            gpr.record_gemini_pr_review_receipt(
+                                session_db=db, review_id=REV1_ID, repo=REPO, pr_number=PR_NUM,
+                                head_sha=HEAD_SHA, reviewer_slot="reviewer_1", prompt=PROMPT_1, reply=REPLY_1,
+                            )
+                        self.assertIn(f"permissions must be {expected_modes} (got 0o644)", str(perm_ctx.exception))
 
             # 3. Valid 0400 key signs & verifies cleanly
             with mock.patch.dict(os.environ, {gpr.HMAC_KEY_FILE_ENV: str(key_ro)}):

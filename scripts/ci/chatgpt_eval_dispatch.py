@@ -28,7 +28,7 @@ _CI_DIR = str(Path(__file__).resolve().parent)
 if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
-from release_train_common import make_outcome_unknown_retry_resolver
+from release_train_common import VALID_EVAL_PROVIDERS, make_outcome_unknown_retry_resolver
 from release_train_gemini_receipts import dispatch_gemini_bridge_with_receipt
 try:
     from release_train_prompt_budget import MAX_PROMPT_UTF8_BYTES, PROMPT_HARD_BYTE_LIMIT
@@ -305,7 +305,7 @@ def _read_full_last_assistant_message(client, conversation_id: str) -> str:
 
 def _resolve_eval_provider(env: dict[str, str]) -> str:
     raw = (env.get("AIMBA_EVAL_PROVIDER") or "chatgpt").strip().lower()
-    if raw in ("gemini", "chatgpt", "gemini_with_chatgpt_fallback"):
+    if raw in VALID_EVAL_PROVIDERS:
         return raw
     return "chatgpt"
 
