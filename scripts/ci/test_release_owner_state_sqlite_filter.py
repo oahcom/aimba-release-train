@@ -13,6 +13,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import release_train_owner_state as ros
+import release_train_gemini_receipts as rgr
 
 
 def _make_reply(owner: str, sha: str, session_id: str) -> str:
@@ -182,6 +183,99 @@ class OwnerStateSqliteFilterTests(unittest.TestCase):
                 )
                 self.assertFalse(scope_err)
                 self.assertEqual(scope_records, [])
+
+    def test_gemini_receipts_empty_needle_short_circuit_and_readonly_pragma(self) -> None:
+        release_sha = "c" * 40
+        match_sid = "22222222-3333-4444-5555-666666666666"
+        match_prompt = f"Owner A review {release_sha}"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            session_db = root / "work-items.sqlite3"
+            session_db.write_bytes(b"")
+            os.chmod(session_db, 0o600)
+            r_db = rgr.receipts_db_path_for(session_db)
+            reply_text = _make_reply("A", release_sha, match_sid)
+            arch_path, reply_sha, arch_size = rgr._write_immutable_archive(
+                r_db.parent / rgr.ARCHIVES_DIR_NAME, match_sid, reply_text
+            )
+            prompt_sha = hashlib.sha256(match_prompt.encode("utf-8")).hexdigest()
+            con = rgr._init_receipts_db(r_db)
+            try:
+                con.execute(
+                    "INSERT INTO gemini_owner_receipts "
+                    "(session_id,prompt_text,prompt_sha256,reply_sha256,archive_path,archive_sha256,archive_size,"
+                    "provider,model,mode,bridge_url,bridge_chat_id,created_at) "
+                    "VALUES(?,?,?,?,?,?,?,'gemini','Neon','task','http://127.0.0.1:3391','',?)",
+                    (
+                        match_sid, match_prompt, prompt_sha, reply_sha, arch_path, reply_sha, arch_size,
+                        "2026-12-11T00:00:05Z",
+                    ),
+                )
+                con.commit()
+            finally:
+                con.close()
+
+            with mock.patch.object(
+                ros.sqlite3, "connect", side_effect=AssertionError("empty needle must not scan sqlite")
+            ):
+                recs, err = ros._scan_gemini_receipts_canonical(
+                    session_db,
+                    release_sha="",
+                    oid="A",
+                    canon_sha=ros.canonical_prompt_sha256(match_prompt),
+                    owner_prompt_matcher=lambda p, o: True,
+                )
+                self.assertFalse(err)
+                self.assertEqual(recs, [])
+
+                scope_recs, scope_err = ros._scan_gemini_receipts_canonical(
+                    session_db,
+                    release_sha=release_sha,
+                    oid="A",
+                    canon_sha=ros.canonical_prompt_sha256(match_prompt),
+                    owner_prompt_matcher=lambda p, o: True,
+                    scope_match=("d" * 40, "", "e" * 64, False),
+                )
+                self.assertFalse(scope_err)
+                self.assertEqual(scope_recs, [])
+
+            real_connect = sqlite3.connect
+            connect_calls = []
+            executed_sql = []
+
+            class _SpyConnection:
+                def __init__(self, inner: sqlite3.Connection) -> None:
+                    self._inner = inner
+
+                def execute(self, sql: str, *args, **kwargs):
+                    executed_sql.append(sql)
+                    return self._inner.execute(sql, *args, **kwargs)
+
+                def close(self) -> None:
+                    self._inner.close()
+
+            def _spy_connect(target, *args, **kwargs):
+                connect_calls.append((target, kwargs))
+                return _SpyConnection(real_connect(target, *args, **kwargs))
+
+            with mock.patch.object(ros.sqlite3, "connect", side_effect=_spy_connect):
+                recs, err = ros._scan_gemini_receipts_canonical(
+                    session_db,
+                    release_sha=release_sha,
+                    oid="A",
+                    canon_sha=ros.canonical_prompt_sha256(match_prompt),
+                    owner_prompt_matcher=lambda p, o: True,
+                )
+            self.assertFalse(err)
+            self.assertEqual(len(recs), 1)
+            self.assertEqual(recs[0][0], "gemini")
+            self.assertEqual(recs[0][1].session_id, match_sid)
+            self.assertEqual(len(connect_calls), 1)
+            self.assertEqual(connect_calls[0][0], f"file:{r_db}?mode=ro")
+            self.assertTrue(connect_calls[0][1].get("uri"))
+            self.assertIn("PRAGMA query_only = ON", executed_sql)
+            self.assertIn("PRAGMA busy_timeout = 5000", executed_sql)
+            self.assertTrue(any("WHERE instr(prompt_text, ?) > 0" in sql for sql in executed_sql))
 
 
 if __name__ == "__main__":
