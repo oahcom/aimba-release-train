@@ -321,9 +321,45 @@ def _safe_rerun_pr_gate(
         return 0
 
 
-def _default_run_owner_review(
-    repo: str, pr: Mapping[str, Any], *, eval_cmd: str, repo_root: Path,
+def _accepts_kwarg(fn: Callable[..., Any], name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return name in sig.parameters or any(
+        param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
+    )
+
+
+def _call_owner_review(
+    run_owner_review_fn: Callable[..., OwnerReviewOutcome],
+    repo: str,
+    pr: Mapping[str, Any],
+    *,
+    eval_cmd: str,
+    repo_root: Path,
+    stop_requested_fn: Callable[[], bool] | None = None,
+    set_active_proc: Callable[[subprocess.Popen[Any] | None], None] | None = None,
 ) -> OwnerReviewOutcome:
+    kwargs: dict[str, Any] = {"eval_cmd": eval_cmd, "repo_root": repo_root}
+    if stop_requested_fn is not None and _accepts_kwarg(run_owner_review_fn, "stop_requested_fn"):
+        kwargs["stop_requested_fn"] = stop_requested_fn
+    if set_active_proc is not None and _accepts_kwarg(run_owner_review_fn, "set_active_proc"):
+        kwargs["set_active_proc"] = set_active_proc
+    return run_owner_review_fn(repo, pr, **kwargs)
+
+
+def _default_run_owner_review(
+    repo: str,
+    pr: Mapping[str, Any],
+    *,
+    eval_cmd: str,
+    repo_root: Path,
+    stop_requested_fn: Callable[[], bool] | None = None,
+    set_active_proc: Callable[[subprocess.Popen[Any] | None], None] | None = None,
+) -> OwnerReviewOutcome:
+    if stop_requested_fn is not None and stop_requested_fn():
+        raise RuntimeError("owner review interrupted by stop request")
     if not (eval_cmd or "").strip():
         raise RuntimeError("eval_cmd is not configured for owner gate dispatch")
     pr_number = int(pr["number"])
@@ -362,7 +398,14 @@ def _default_run_owner_review(
         )
     if not plan.get("prompts"):
         return OwnerReviewOutcome(status="passed", summary="No impacted owners require Layer-2 review.")
-    results = pr_preflight_cli.dispatch_preflight_prompts(plan, eval_cmd=eval_cmd, expected_main_sha=main_sha)
+    if stop_requested_fn is not None and stop_requested_fn():
+        raise RuntimeError("owner review interrupted by stop request")
+    dispatch_kwargs: dict[str, Any] = {"eval_cmd": eval_cmd, "expected_main_sha": main_sha}
+    if stop_requested_fn is not None:
+        dispatch_kwargs["stop_requested_fn"] = stop_requested_fn
+    if set_active_proc is not None:
+        dispatch_kwargs["set_active_proc"] = set_active_proc
+    results = pr_preflight_cli.dispatch_preflight_prompts(plan, **dispatch_kwargs)
     if not results:
         raise RuntimeError(f"PR #{pr_number}: empty dispatch results")
     for key, res in results.items():
@@ -479,6 +522,8 @@ def evaluate_pr_owner_gate(
     post_comment_fn: Callable[[str, int, str], None] = _default_post_pr_comment,
     rerun_pr_gate_fn: Callable[..., int] = _default_rerun_failed_pr_gate,
     remove_retry_label_fn: Callable[[str, int], None] = _default_remove_retry_label,
+    stop_requested_fn: Callable[[], bool] | None = None,
+    set_active_proc: Callable[[subprocess.Popen[Any] | None], None] | None = None,
 ) -> PRGateAction:
     pr_number = int(pr["number"])
     head_sha = str(pr.get("headRefOid") or "").strip().lower()
@@ -493,7 +538,10 @@ def evaluate_pr_owner_gate(
         if not _try_reserve_attempt(attempt_state_path, repo, pr_number, 1, head_sha):
             return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="attempt_already_recorded", run_number=1)
         try:
-            outcome = run_owner_review_fn(repo, pr, eval_cmd=eval_cmd, repo_root=repo_root)
+            outcome = _call_owner_review(
+                run_owner_review_fn, repo, pr, eval_cmd=eval_cmd, repo_root=repo_root,
+                stop_requested_fn=stop_requested_fn, set_active_proc=set_active_proc,
+            )
         except Exception as exc:
             print(f"[owner-gate] WARNING: PR #{pr_number} run 1 failed safely: {exc}", file=sys.stderr)
             return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="error", detail=str(exc))
@@ -516,7 +564,10 @@ def evaluate_pr_owner_gate(
             if not _try_reserve_attempt(attempt_state_path, repo, pr_number, 2, head_sha):
                 return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="attempt_already_recorded", run_number=2)
             try:
-                outcome = run_owner_review_fn(repo, pr, eval_cmd=eval_cmd, repo_root=repo_root)
+                outcome = _call_owner_review(
+                    run_owner_review_fn, repo, pr, eval_cmd=eval_cmd, repo_root=repo_root,
+                    stop_requested_fn=stop_requested_fn, set_active_proc=set_active_proc,
+                )
             except Exception as exc:
                 print(f"[owner-gate] WARNING: PR #{pr_number} run 2 failed safely: {exc}", file=sys.stderr)
                 return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="error", run_number=1, detail=str(exc))
@@ -552,10 +603,16 @@ def scan_release_prs_for_owner_gate(
     post_comment_fn: Callable[[str, int, str], None] = _default_post_pr_comment,
     rerun_pr_gate_fn: Callable[..., int] = _default_rerun_failed_pr_gate,
     remove_retry_label_fn: Callable[[str, int], None] = _default_remove_retry_label,
+    stop_requested_fn: Callable[[], bool] | None = None,
+    set_active_proc: Callable[[subprocess.Popen[Any] | None], None] | None = None,
 ) -> list[PRGateAction]:
     trusted = resolve_trusted_logins(trusted_logins)
     actions: list[PRGateAction] = []
+    if stop_requested_fn is not None and stop_requested_fn():
+        return actions
     for pr in list_prs_fn(repo, active_release_branch):
+        if stop_requested_fn is not None and stop_requested_fn():
+            break
         if not is_eligible_release_pr(pr, active_release_branch=active_release_branch, trusted_logins=trusted):
             continue
         pr_number = int(pr["number"])
@@ -565,9 +622,12 @@ def scan_release_prs_for_owner_gate(
                 eval_cmd=eval_cmd, repo_root=repo_root, attempt_state_path=attempt_state_path, run_owner_review_fn=run_owner_review_fn,
                 post_comment_fn=post_comment_fn, rerun_pr_gate_fn=rerun_pr_gate_fn,
                 remove_retry_label_fn=remove_retry_label_fn,
+                stop_requested_fn=stop_requested_fn, set_active_proc=set_active_proc,
             )
         except Exception as exc:
             print(f"[owner-gate] WARNING: PR #{pr_number} unexpected error: {exc}", file=sys.stderr)
             act = PRGateAction(pr_number=pr_number, head_sha=str(pr.get("headRefOid") or "").lower(), action="error", detail=str(exc))
         actions.append(act)
+        if stop_requested_fn is not None and stop_requested_fn():
+            break
     return actions

@@ -423,5 +423,46 @@ class TestOwnerGateStateMachineAndContracts(unittest.TestCase):
             self.assertEqual(removed, [413])
 
 
+    def test_scan_stops_immediately_on_stop_requested_after_first_pr_error(self) -> None:
+        stop_flag = {"stopped": False}
+        reviewed: list[int] = []
+        prs = [
+            _make_pr(501, base="release/2026-12-14", head_sha=SHA_A, author="oahcom"),
+            _make_pr(502, base="release/2026-12-14", head_sha=SHA_B, author="oahcom"),
+        ]
+
+        def _failing_review(_repo, pr, **_kwargs):
+            reviewed.append(int(pr["number"]))
+            stop_flag["stopped"] = True
+            raise subprocess.TimeoutExpired(cmd=["chatgpt_eval_dispatch.py"], timeout=10)
+
+        actions = gate.scan_release_prs_for_owner_gate(
+            "oahcom/AiMemoryBrainArchitecture",
+            active_release_branch="release/2026-12-14",
+            eval_cmd="echo ok",
+            trusted_logins=("oahcom",),
+            list_prs_fn=lambda _r, _b: prs,
+            get_comments_fn=lambda _r, _n: [],
+            run_owner_review_fn=_failing_review,
+            post_comment_fn=lambda *_a, **_k: None,
+            rerun_pr_gate_fn=lambda *_a, **_k: 0,
+            stop_requested_fn=lambda: stop_flag["stopped"],
+        )
+        self.assertEqual(reviewed, [501])
+        self.assertEqual([a.pr_number for a in actions], [501])
+        self.assertEqual(actions[0].action, "error")
+
+    def test_scan_skips_all_prs_when_already_stopped(self) -> None:
+        called: list[int] = []
+        actions = gate.scan_release_prs_for_owner_gate(
+            "oahcom/AiMemoryBrainArchitecture",
+            active_release_branch="release/2026-12-14",
+            trusted_logins=("oahcom",),
+            list_prs_fn=lambda _r, _b: (called.append(1), [_make_pr(503, head_sha=SHA_A)])[1],
+            stop_requested_fn=lambda: True,
+        )
+        self.assertEqual(actions, [])
+        self.assertEqual(called, [])
+
 if __name__ == "__main__":
     unittest.main()

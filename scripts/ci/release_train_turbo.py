@@ -257,6 +257,11 @@ class TurboSupervisor:
         self._last_blocked_identity: Optional[WorkIdentity] = None
         self._last_idle_identity: Optional[WorkIdentity] = None
 
+    def _set_active_proc(self, proc: Optional[subprocess.Popen[Any]]) -> None:
+        self._active_proc = proc
+        if proc is not None and self._stop_requested:
+            _turbo_helpers.signal_process_group(proc, signal.SIGTERM)
+
     def request_stop(self, signum: int = signal.SIGTERM) -> None:
         self._stop_requested = True
         proc = self._active_proc
@@ -268,12 +273,9 @@ class TurboSupervisor:
         self._sleep_fn(seconds)
 
     def _default_run_cycle(self, cmd: Sequence[str], cst_date: str) -> tuple[int, str, str]:
-        def _set_proc(p: Optional[subprocess.Popen[str]]) -> None:
-            self._active_proc = p
-
         return _turbo_helpers.run_cycle_streaming(
             list(cmd),
-            set_active_proc=_set_proc,
+            set_active_proc=self._set_active_proc,
             is_stop_requested=lambda: self._stop_requested,
         )
 
@@ -430,8 +432,12 @@ class TurboSupervisor:
         """Execute one supervisor decision step. Returns (action, sleep_seconds)."""
         cst_date = current_cst_date(self._now_utc_fn())
         has_tx = has_pending_tx_checkpoint(self.lock_file)
+        if self._stop_requested:
+            return "stopped", 0.0
         if not has_tx and self._pre_cycle_hooks_fn is not None:
             hook_res = self._pre_cycle_hooks_fn(cst_date)
+            if self._stop_requested:
+                return "stopped", 0.0
             if isinstance(hook_res, Mapping) and hook_res.get("main_sync_blocked"):
                 is_wait = hook_res.get("main_sync_wait_mode") == "waiting"
                 act = "wait_main_sync_pending" if is_wait else "wait_blocked:main_sync_blocked"
@@ -528,11 +534,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         digest_wait_timeout_seconds=args.digest_wait_timeout,
         bridge_urls=bridge_urls,
         so_mcp_url=so_mcp_url,
-        pre_cycle_hooks_fn=lambda d: _turbo_helpers.run_pre_cycle_governance_hooks(
-            repo=args.repo,
-            cst_date=d,
-            eval_cmd=args.chatgpt_eval_cmd,
-        ),
+    )
+    sup._pre_cycle_hooks_fn = lambda d: _turbo_helpers.run_pre_cycle_governance_hooks(
+        repo=args.repo,
+        cst_date=d,
+        eval_cmd=args.chatgpt_eval_cmd,
+        stop_requested_fn=lambda: sup._stop_requested,
+        set_active_proc=sup._set_active_proc,
     )
 
     def _handle_signal(signum: int, _frame: Any) -> None:

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import codecs
+import inspect
 import json
 import os
 import re
@@ -451,6 +452,16 @@ MAIN_SYNC_PASS_ACTIONS = frozenset({"in_sync", "already_synced", "merged", "bran
 MAIN_SYNC_WAIT_ACTIONS = frozenset({"pr_created", "pr_pending", "pr_updated", "lock_timeout", "snapshot_drifted"})
 
 
+def _fn_accepts_kwarg(fn: Callable[..., Any], name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return name in sig.parameters or any(
+        param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
+    )
+
+
 def run_pre_cycle_governance_hooks(
     *,
     repo: str,
@@ -460,6 +471,8 @@ def run_pre_cycle_governance_hooks(
     main_sync_fn: Optional[Callable[..., Any]] = None,
     owner_gate_fn: Optional[Callable[..., Any]] = None,
     ensure_repo_fn: Optional[Callable[..., Path]] = None,
+    stop_requested_fn: Optional[Callable[[], bool]] = None,
+    set_active_proc: Optional[Callable[[Optional[subprocess.Popen[Any]]], None]] = None,
 ) -> dict[str, Any]:
     """Run Module B (main->release sync) then Module A (initial-PR Owner gate) with fault isolation."""
     active_release_branch = f"release/{cst_date}"
@@ -485,6 +498,10 @@ def run_pre_cycle_governance_hooks(
             log_turbo_event("main_sync_error", branch=active_release_branch, error=type(exc).__name__)
             print(f"[turbo] WARNING: managed target repo setup failed: {exc}", file=sys.stderr)
 
+    if stop_requested_fn is not None and stop_requested_fn():
+        summary["stopped"] = True
+        return summary
+
     if not summary["main_sync_blocked"]:
         try:
             if main_sync_fn is None:
@@ -508,6 +525,10 @@ def run_pre_cycle_governance_hooks(
             log_turbo_event("main_sync_error", branch=active_release_branch, error=type(exc).__name__)
             print(f"[turbo] WARNING: main_sync hook failed: {exc}", file=sys.stderr)
 
+    if stop_requested_fn is not None and stop_requested_fn():
+        summary["stopped"] = True
+        return summary
+
     if sync_repo_dir is None:
         summary["owner_gate"] = {"action": "owner_gate_skipped_no_repo_dir"}
         log_turbo_event("owner_gate_skipped", branch=active_release_branch, reason="no_repo_dir")
@@ -521,6 +542,10 @@ def run_pre_cycle_governance_hooks(
                 from scripts.ci.release_train_pr_owner_gate import default_attempt_state_path, scan_release_prs_for_owner_gate
                 owner_gate_fn = scan_release_prs_for_owner_gate
                 gate_kwargs["attempt_state_path"] = default_attempt_state_path()
+            if stop_requested_fn is not None and _fn_accepts_kwarg(owner_gate_fn, "stop_requested_fn"):
+                gate_kwargs["stop_requested_fn"] = stop_requested_fn
+            if set_active_proc is not None and _fn_accepts_kwarg(owner_gate_fn, "set_active_proc"):
+                gate_kwargs["set_active_proc"] = set_active_proc
             gate_actions = list(owner_gate_fn(**gate_kwargs))
             summary["owner_gate"] = [{"pr": getattr(a, "pr_number", None), "action": getattr(a, "action", str(a))} for a in gate_actions]
             log_turbo_event("owner_gate", branch=active_release_branch, scanned=len(gate_actions))

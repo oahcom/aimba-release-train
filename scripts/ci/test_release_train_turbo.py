@@ -918,5 +918,109 @@ class TestReleaseTrainTurboSupervisor(unittest.TestCase):
         self.assertEqual(proc2.returncode, 0, f"stdout={proc2.stdout!r} stderr={proc2.stderr!r}")
         self.assertIn("OK_TURBO", proc2.stdout)
 
+    def test_request_stop_interrupts_pre_cycle_owner_gate_subprocess(self) -> None:
+        from scripts.ci import _release_train_turbo_helpers as helpers
+        from scripts.ci import pr_preflight_cli
+        from scripts.ci import release_train_pr_owner_gate as owner_gate
+
+        cycle_calls: list[str] = []
+        reviewed_prs: list[int] = []
+        proc_started = threading.Event()
+
+        with tempfile.TemporaryDirectory() as td:
+            sup = turbo.TurboSupervisor(
+                repo="oahcom/AiMemoryBrainArchitecture",
+                release_train_cmd=["true"],
+                lock_file=Path(td) / "lock.json",
+                baseline_digest_path=Path(td) / "digest.json",
+                run_cycle_fn=lambda _cmd, d: (cycle_calls.append(d), (0, "", ""))[1],
+            )
+
+            orig_set_active = sup._set_active_proc
+
+            def _tracking_set_active(proc):
+                orig_set_active(proc)
+                if proc is not None:
+                    proc_started.set()
+
+            def _fake_owner_review(_repo, pr, *, eval_cmd, repo_root, stop_requested_fn=None, set_active_proc=None):
+                reviewed_prs.append(int(pr["number"]))
+                plan = {
+                    "base_sha": "a" * 40,
+                    "head_sha": "b" * 40,
+                    "chief_owner": "A",
+                    "prompts": {"owner_A": {"prompt": "test prompt"}},
+                }
+                pr_preflight_cli.dispatch_preflight_prompts(
+                    plan,
+                    eval_cmd=f"{sys.executable} -c 'import time; time.sleep(60)'",
+                    timeout_seconds=30,
+                    stop_requested_fn=stop_requested_fn,
+                    set_active_proc=set_active_proc,
+                )
+                return owner_gate.OwnerReviewOutcome(status="passed")
+
+            prs = [
+                {
+                    "number": 901,
+                    "baseRefName": "release/2026-12-14",
+                    "baseRefOid": "a" * 40,
+                    "headRefOid": "b" * 40,
+                    "author": {"login": "oahcom"},
+                    "labels": [],
+                    "isDraft": False,
+                },
+                {
+                    "number": 902,
+                    "baseRefName": "release/2026-12-14",
+                    "baseRefOid": "a" * 40,
+                    "headRefOid": "c" * 40,
+                    "author": {"login": "oahcom"},
+                    "labels": [],
+                    "isDraft": False,
+                },
+            ]
+
+            sup._pre_cycle_hooks_fn = lambda d: helpers.run_pre_cycle_governance_hooks(
+                repo="oahcom/AiMemoryBrainArchitecture",
+                cst_date=d,
+                eval_cmd="stub",
+                repo_dir=Path(td),
+                main_sync_fn=lambda **_k: type("R", (), {"action": "in_sync", "pr_number": None})(),
+                owner_gate_fn=lambda **kw: owner_gate.scan_release_prs_for_owner_gate(
+                    kw["repo"],
+                    active_release_branch=kw["active_release_branch"],
+                    eval_cmd=kw["eval_cmd"],
+                    repo_root=kw["repo_root"],
+                    trusted_logins=("oahcom",),
+                    list_prs_fn=lambda _r, _b: prs,
+                    get_comments_fn=lambda _r, _n: [],
+                    run_owner_review_fn=_fake_owner_review,
+                    post_comment_fn=lambda *_a, **_k: None,
+                    rerun_pr_gate_fn=lambda *_a, **_k: 0,
+                    stop_requested_fn=kw.get("stop_requested_fn"),
+                    set_active_proc=kw.get("set_active_proc"),
+                ),
+                stop_requested_fn=lambda: sup._stop_requested,
+                set_active_proc=_tracking_set_active,
+            )
+
+            def _stopper() -> None:
+                self.assertTrue(proc_started.wait(timeout=5.0))
+                sup.request_stop(signal.SIGTERM)
+
+            t = threading.Thread(target=_stopper, daemon=True)
+            t.start()
+            t0 = time.monotonic()
+            action, sleep_sec = sup.run_once()
+            elapsed = time.monotonic() - t0
+            t.join(timeout=5.0)
+
+        self.assertEqual((action, sleep_sec), ("stopped", 0.0))
+        self.assertLess(elapsed, 5.0, f"request_stop took too long: {elapsed:.2f}s")
+        self.assertEqual(reviewed_prs, [901], "must not start second PR after stop request")
+        self.assertEqual(cycle_calls, [], "must not start release train cycle after stop request")
+        self.assertIsNone(sup._active_proc)
+
 if __name__ == "__main__":
     unittest.main()

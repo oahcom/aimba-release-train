@@ -15,10 +15,12 @@ import json
 import os
 import re
 import shlex
+import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Callable, Any, Mapping, Sequence
 
 _REPO_ROOT = str(Path(__file__).resolve().parents[2])
 if _REPO_ROOT not in sys.path:
@@ -423,6 +425,78 @@ def _validate_owner_dispatch(
     return out
 
 
+def _terminate_proc_group(proc: subprocess.Popen[Any], *, grace_seconds: float = 1.0) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError):
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+    deadline = time.monotonic() + max(0.0, grace_seconds)
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            return
+        time.sleep(0.05)
+    if proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+
+def _run_interruptible_eval(
+    argv: Sequence[str],
+    *,
+    prompt_text: str,
+    timeout_seconds: int,
+    env: Mapping[str, str],
+    stop_requested_fn: Callable[[], bool] | None,
+    set_active_proc: Callable[[subprocess.Popen[Any] | None], None] | None,
+) -> subprocess.CompletedProcess[str]:
+    if stop_requested_fn is not None and stop_requested_fn():
+        raise RuntimeError("owner dispatch interrupted by stop request")
+    proc = subprocess.Popen(
+        list(argv),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=dict(env),
+        start_new_session=True,
+    )
+    if set_active_proc is not None:
+        set_active_proc(proc)
+    try:
+        if stop_requested_fn is not None and stop_requested_fn():
+            _terminate_proc_group(proc, grace_seconds=0.5)
+            proc.communicate()
+            raise RuntimeError("owner dispatch interrupted by stop request")
+        stdout, stderr = proc.communicate(input=prompt_text, timeout=timeout_seconds)
+        return subprocess.CompletedProcess(list(argv), proc.returncode, stdout, stderr)
+    except subprocess.TimeoutExpired:
+        _terminate_proc_group(proc, grace_seconds=0.5)
+        try:
+            proc.communicate(timeout=2)
+        except Exception:
+            pass
+        raise
+    finally:
+        if proc.poll() is None:
+            _terminate_proc_group(proc, grace_seconds=0.2)
+            try:
+                proc.communicate(timeout=2)
+            except Exception:
+                pass
+        if set_active_proc is not None:
+            set_active_proc(None)
+
+
 def dispatch_preflight_prompts(
     plan: Mapping[str, Any],
     *,
@@ -430,6 +504,8 @@ def dispatch_preflight_prompts(
     timeout_seconds: int = 900,
     provider: str | None = None,
     expected_main_sha: str | None = None,
+    stop_requested_fn: Callable[[], bool] | None = None,
+    set_active_proc: Callable[[subprocess.Popen[Any] | None], None] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Optional live dispatch of preflight prompts via an external eval command (strictly read-only; never writes receipts)."""
     argv = shlex.split(eval_cmd)
@@ -447,16 +523,28 @@ def dispatch_preflight_prompts(
 
     outputs: dict[str, dict[str, Any]] = {}
     for key, entry in (plan.get("prompts") or {}).items():
+        if stop_requested_fn is not None and stop_requested_fn():
+            raise RuntimeError("owner dispatch interrupted by stop request")
         prompt_text = str(entry["prompt"])
-        proc = subprocess.run(
-            argv,
-            input=prompt_text,
-            capture_output=True,
-            text=True,
-            timeout=timeout_seconds,
-            check=False,
-            env=proc_env,
-        )
+        if stop_requested_fn is not None or set_active_proc is not None:
+            proc = _run_interruptible_eval(
+                argv,
+                prompt_text=prompt_text,
+                timeout_seconds=timeout_seconds,
+                env=proc_env,
+                stop_requested_fn=stop_requested_fn,
+                set_active_proc=set_active_proc,
+            )
+        else:
+            proc = subprocess.run(
+                argv,
+                input=prompt_text,
+                capture_output=True,
+                text=True,
+                timeout=timeout_seconds,
+                check=False,
+                env=proc_env,
+            )
         m_sid = _DISPATCH_SESSION_RE.search(proc.stderr or "")
         sid = m_sid.group(1) if m_sid else None
         result: dict[str, Any] = {
