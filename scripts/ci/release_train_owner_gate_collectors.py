@@ -11,9 +11,15 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 try:
-    from scripts.ci.release_train_drift_gate import compute_owner_domain_scope_fingerprint
+    from scripts.ci.release_train_drift_gate import (
+        collect_git_raw_diff_entries,
+        compute_owner_domain_scope_fingerprint,
+    )
 except ImportError:
-    from release_train_drift_gate import compute_owner_domain_scope_fingerprint  # type: ignore[no-redef]
+    from release_train_drift_gate import (  # type: ignore[no-redef]
+        collect_git_raw_diff_entries,
+        compute_owner_domain_scope_fingerprint,
+    )
 
 try:
     from scripts.ci.release_train_eleven_questions import prompt_requires_eleven_questions
@@ -134,15 +140,25 @@ def collect_cmd_owner_approvals(
     eval_argv = shlex.split(chatgpt_eval_cmd)
     collected: List[Any] = []
     stage1_ok = True
+    raw_diff_entries = (
+        collect_git_raw_diff_entries(ctx.tmpdir, ctx.main_sha, ctx.last_good_sha)
+        if ctx.impacted_module_owners
+        else {}
+    )
     stage1_scope_fps = {
-        oid: compute_owner_domain_scope_fingerprint(
-            ctx.tmpdir,
-            oid,
-            ctx.owners_cfg,
-            base_sha=ctx.main_sha,
-            release_sha=ctx.last_good_sha,
-            changed_files=ctx.changed_files,
-            repo=ctx.repo,
+        oid: (
+            None
+            if raw_diff_entries is None
+            else compute_owner_domain_scope_fingerprint(
+                ctx.tmpdir,
+                oid,
+                ctx.owners_cfg,
+                base_sha=ctx.main_sha,
+                release_sha=ctx.last_good_sha,
+                changed_files=ctx.changed_files,
+                repo=ctx.repo,
+                raw_diff_entries=raw_diff_entries,
+            )
         )
         for oid in ctx.impacted_module_owners
     }

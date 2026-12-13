@@ -123,6 +123,20 @@ def collect_promoted_patch_ids(
     return patch_ids
 
 
+try:
+    from scripts.ci._release_train_promotion_split_helpers import (
+        classify_candidate_idempotency,
+        execute_phase2_split_promotion,
+        verify_single_candidate_evidence,
+    )
+except ImportError:
+    from _release_train_promotion_split_helpers import (  # type: ignore[no-redef]
+        classify_candidate_idempotency,
+        execute_phase2_split_promotion,
+        verify_single_candidate_evidence,
+    )
+
+
 def filter_idempotent_candidates(
     candidates: Sequence[PromotionCandidate],
     repo_dir: str,
@@ -139,63 +153,20 @@ def filter_idempotent_candidates(
     seen_in_batch: Set[str] = set()
 
     for cand in candidates:
-        sha = str(cand.sha or "").strip().lower()
-        if not _HEX40_RE.fullmatch(sha):
-            invalid.append(IsolatedFailure(
-                pr_number=cand.pr_number,
-                sha=str(cand.sha or ""),
-                stage="validation",
-                reason="candidate commit SHA is not a valid 40-char hex SHA",
-            ))
-            continue
-        resolved = _run_git(repo_dir, ["rev-parse", "--verify", f"{sha}^{{commit}}"])
-        if resolved.returncode != 0 and fetch_commit is not None:
-            try:
-                fetch_commit(sha)
-            except Exception:
-                pass
-            resolved = _run_git(repo_dir, ["rev-parse", "--verify", f"{sha}^{{commit}}"])
-        if resolved.returncode != 0:
-            invalid.append(IsolatedFailure(
-                pr_number=cand.pr_number,
-                sha=sha,
-                stage="validation",
-                reason=f"candidate commit object unavailable: {resolved.stderr.strip() or sha[:12]}",
-            ))
-            continue
-        if base_sha is not None and cand.is_open_pr:
-            commit_shas, err = _resolve_candidate_commit_shas(
-                repo_dir, cand, base_sha, exclude_refs=exclude_refs,
-            )
-            if err is not None:
-                invalid.append(IsolatedFailure(
-                    pr_number=cand.pr_number,
-                    sha=sha,
-                    stage="validation",
-                    reason=err,
-                ))
-                continue
-            raw_pids = [_patch_id(csha, repo_dir) for csha in commit_shas]
-            if any(p is None for p in raw_pids):
-                # Fail-Closed: cannot prove idempotency when patch-id is unavailable; retain candidate.
-                seen_in_batch.update(p for p in raw_pids if p is not None)
-            else:
-                pids = [p for p in raw_pids if p is not None]
-                if raw_pids and all(p in promoted_patch_ids or p in seen_in_batch for p in pids):
-                    skipped_idempotent.append(cand)
-                    continue
-                seen_in_batch.update(pids)
+        status, failure = classify_candidate_idempotency(
+            cand, repo_dir, promoted_patch_ids, seen_in_batch,
+            fetch_commit=fetch_commit, base_sha=base_sha, exclude_refs=exclude_refs,
+            hex40_re=_HEX40_RE, run_git_fn=_run_git, patch_id_fn=_patch_id,
+            resolve_commits_fn=_resolve_candidate_commit_shas, isolated_failure_cls=IsolatedFailure,
+        )
+        if status == "invalid" and failure is not None:
+            invalid.append(failure)
+        elif status == "skipped":
+            skipped_idempotent.append(cand)
         else:
-            pid = _patch_id(sha, repo_dir)
-            if pid is not None and (pid in promoted_patch_ids or pid in seen_in_batch):
-                skipped_idempotent.append(cand)
-                continue
-            if pid is not None:
-                seen_in_batch.add(pid)
-        remaining.append(cand)
+            remaining.append(cand)
 
     return remaining, skipped_idempotent, invalid
-
 
 def _resolve_candidate_commit_shas(
     repo_dir: str,
@@ -268,34 +239,13 @@ def verify_candidate_evidence(
     verified: List[PromotionCandidate] = []
     failures: List[IsolatedFailure] = []
     for cand in candidates:
-        ok, reason, _verified_via = verify_rebased_review_evidence(
-            cand.comments,
-            cand.head_sha,
-            cand.sha,
-            review_verifier=review_verifier,
-            session_verifier=session_verifier,
-            pr_number=cand.pr_number,
-            repo=repo,
-            repo_dir=repo_dir,
-            fetch_commit=fetch_commit,
+        ok, reason = verify_single_candidate_evidence(
+            cand, repo=repo, repo_dir=repo_dir,
+            review_verifier=review_verifier, session_verifier=session_verifier,
+            fetch_commit=fetch_commit, run_git_fn=_run_git,
+            verify_evidence_fn=verify_rebased_review_evidence,
+            cherry_pick_footer_re=_CHERRY_PICK_FOOTER_RE,
         )
-        if not ok and not cand.is_open_pr:
-            msg_proc = _run_git(repo_dir, ["show", "-s", "--format=%B", cand.sha])
-            m = _CHERRY_PICK_FOOTER_RE.search(msg_proc.stdout or "") if msg_proc.returncode == 0 else None
-            if m:
-                src_sha = m.group(1).lower()
-                if _run_git(repo_dir, ["rev-parse", "--verify", f"{src_sha}^{{commit}}"]).returncode == 0:
-                    ok, reason, _verified_via = verify_rebased_review_evidence(
-                        cand.comments,
-                        cand.head_sha,
-                        src_sha,
-                        review_verifier=review_verifier,
-                        session_verifier=session_verifier,
-                        pr_number=cand.pr_number,
-                        repo=repo,
-                        repo_dir=repo_dir,
-                        fetch_commit=fetch_commit,
-                    )
         if ok:
             verified.append(cand)
         else:
@@ -306,7 +256,6 @@ def verify_candidate_evidence(
                 reason=reason or "review evidence verification failed",
             ))
     return verified, failures
-
 
 def isolate_and_build_promotion_head(
     candidates: Sequence[PromotionCandidate],
@@ -618,58 +567,30 @@ def promote_decoupled_batch(
         "aborted Fail-Closed without writing checkpoint or modifying official branches",
     )
 
-    release_notes = format_release_notes(
-        tag=tag_base,
-        today_branch=today_branch,
-        next_branch="",
-        main_before=main_before,
-        main_after=target_sha,
-        accepted=accepted_prs,
-        ejected=[{"number": f.pr_number, "reason": f"{f.stage}: {f.reason}"} for f in all_ejected],
-        skipped=[(c.pr_number, "already_promoted_patch_id") for c in skipped_idempotent],
-    )
     effective_partial = bool(partial_batch) or isolated_integrated or owner_isolated_any
-    phase2_tx: Dict[str, Any] = {
-        "repo": repo,
-        "today_branch": today_branch,
-        "next_branch": "",
-        "tag_base": tag_base,
-        "main_before": main_before,
-        "target_sha": target_sha,
-        "accepted": accepted_prs,
-        "release_notes": release_notes,
-        "completed_stages": [],
-        "partial_batch": effective_partial,
-    }
-    if today_snapshot_sha is not None and not effective_partial:
-        phase2_tx["expected_today_sha"] = today_snapshot_sha
-    write_tx_checkpoint(lock_path, phase2_tx)
-    if on_promotion_started is not None:
-        on_promotion_started()
-    release_tag = run_phase2_promotion_fn(
+    return execute_phase2_split_promotion(
         gh,
-        repo_dir,
-        phase2_tx,
-        lock_path,
-        required_checks,
-        write_tx_checkpoint,
-        clear_tx_checkpoint,
-        lambda _gh, _old, _new: [],
-        # Forward injected `now` consistently (when `now=None`, Phase 2 evaluates live CST wall clock).
-        now=now,
-    )
-    return PromotionSplitResult(
-        promoted=True,
-        main_before=main_before,
-        promoted_main=target_sha,
+        repo=repo,
+        repo_dir=repo_dir,
         today_branch=today_branch,
-        release_tag=release_tag,
-        accepted_prs=tuple(accepted_prs),
-        accepted_shas=tuple(c.sha for c in accepted_candidates),
-        skipped_idempotent_prs=tuple(c.pr_number for c in skipped_idempotent),
-        ejected=tuple(all_ejected),
-        diagnostics=tuple(diagnostics),
+        tag_base=tag_base,
+        main_before=main_before,
+        target_sha=target_sha,
+        accepted_candidates=accepted_candidates,
+        accepted_prs=accepted_prs,
+        skipped_idempotent=skipped_idempotent,
+        all_ejected=all_ejected,
+        diagnostics=diagnostics,
         owner_rejection_metadata=owner_rejection_metadata,
-        today_branch_converged=bool(phase2_tx.get("today_branch_converged", True)),
-        issue_close_summary=dict(phase2_tx.get("issue_close_summary") or {}),
+        today_snapshot_sha=today_snapshot_sha,
+        effective_partial=effective_partial,
+        lock_path=lock_path,
+        required_checks=required_checks,
+        now=now,
+        write_tx_checkpoint=write_tx_checkpoint,
+        clear_tx_checkpoint=clear_tx_checkpoint,
+        run_phase2_promotion_fn=run_phase2_promotion_fn,
+        on_promotion_started=on_promotion_started,
+        format_release_notes_fn=format_release_notes,
+        promotion_split_result_cls=PromotionSplitResult,
     )
