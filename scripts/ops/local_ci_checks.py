@@ -136,6 +136,7 @@ class CheckResult:
     pf_summary_drift: bool = field(default=False, repr=False, compare=False)
     pf_degraded_seen: bool = field(default=False, repr=False, compare=False)
     pf_unverifiable_seen: bool = field(default=False, repr=False, compare=False)
+    stream_incomplete: bool = field(default=False, repr=False, compare=False)
 
     def to_report_dict(self) -> dict[str, object]:
         return {
@@ -282,7 +283,7 @@ def _execute_check_once(
         proc = subprocess.Popen(
             list(spec.cmd), cwd=str(work_dir), env=env,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, errors="replace", start_new_session=True,
+            start_new_session=True,
         )
     except OSError as exc:
         err = str(exc)
@@ -299,20 +300,28 @@ def _execute_check_once(
         degraded_marker=PROTECTION_FINGERPRINT_DEGRADED_MARKER,
     )
     out_sink, err_sink = StreamSink(**sink_kw), StreamSink(**sink_kw)
-    timed_out, rc = collect_process_output(
+    timed_out, rc, stream_alive = collect_process_output(
         proc, timeout_seconds, grace_seconds=TERM_GRACE_SECONDS, out_sink=out_sink, err_sink=err_sink,
     )
-    out_tail, err_tail = out_sink.finish(), err_sink.finish()
+    out_tail, out_meta = out_sink.finish()
+    err_tail, err_meta = err_sink.finish()
+    read_err = str(out_meta["read_error"] or err_meta["read_error"] or "")
+    incomplete = stream_alive or bool(read_err)
+    if incomplete:
+        note = f"Stream read error: {read_err}" if read_err else "Incomplete subprocess output stream"
+        err_tail = (f"{err_tail}\n{note}" if err_tail else note)[-SUMMARY_SNIPPET_CHARS:]
+        rc = rc if rc != 0 else 2
     if timed_out and not err_tail:
         err_tail = f"Timed out after {timeout_seconds}s"[-SUMMARY_SNIPPET_CHARS:]
     return CheckResult(
-        spec.name, list(spec.cmd), (not timed_out) and rc == 0, rc,
+        spec.name, list(spec.cmd), (not timed_out) and (not incomplete) and rc == 0, rc,
         round(time.monotonic() - started, 3),
         stdout_tail=out_tail, stderr_tail=err_tail, timed_out=timed_out,
-        pf_summary_drift=out_sink.pf_summary_drift or err_sink.pf_summary_drift,
-        pf_degraded_seen=out_sink.pf_degraded_seen or err_sink.pf_degraded_seen,
-        pf_unverifiable_seen=out_sink.pf_unverifiable_seen or err_sink.pf_unverifiable_seen,
-    ), (out_sink.transient_error or err_sink.transient_error)
+        pf_summary_drift=bool(out_meta["pf_summary_drift"] or err_meta["pf_summary_drift"]),
+        pf_degraded_seen=bool(out_meta["pf_degraded_seen"] or err_meta["pf_degraded_seen"]),
+        pf_unverifiable_seen=bool(out_meta["pf_unverifiable_seen"] or err_meta["pf_unverifiable_seen"]),
+        stream_incomplete=incomplete,
+    ), bool(out_meta["transient_error"] or err_meta["transient_error"])
 
 
 def run_single_check(
@@ -561,7 +570,7 @@ def run_in_worktree(
 
 def is_degraded_no_admin_token(res: CheckResult, env: Mapping[str, str] | None = None) -> bool:
     """Classify protection-fingerprint rc=2 DEGRADED when no admin token is configured and zero summary drift occurred."""
-    if res.dry_run or res.ok or res.name != "protection-fingerprint" or res.exit_code != 2:
+    if res.dry_run or res.ok or res.stream_incomplete or res.name != "protection-fingerprint" or res.exit_code != 2:
         return False
     source = os.environ if env is None else env
     if (source.get("REPO_ADMIN_TOKEN") or "").strip() or (source.get("PROTECTION_FINGERPRINT_TOKEN") or "").strip():
