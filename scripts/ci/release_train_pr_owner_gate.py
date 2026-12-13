@@ -36,6 +36,8 @@ SYNC_BRANCH_RE = re.compile(r"^sync/main-to-release-(\d{4}-\d{2}-\d{2})$")
 RETRY_LABEL = "owner-review-retry"
 RETRY_COMMAND_RE = re.compile(r"(?im)^\s*/owner-review(?:\s|$)")
 MAX_OWNER_GATE_RUNS = 2
+DEFAULT_MAX_PRS_PER_CYCLE = 2
+MAX_PRS_PER_CYCLE_ENV = "AIMBA_OWNER_GATE_MAX_PRS_PER_CYCLE"
 PR_GATE_WORKFLOW_NAME = "pr-gate.yml"
 _FENCE_OPEN_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
 _FENCE_CLOSE_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})[ \t]*$")
@@ -73,6 +75,38 @@ def resolve_trusted_logins(trusted_logins: Sequence[str] | None = None) -> froze
     raw = (os.environ.get("AIMBA_OWNER_GATE_TRUSTED_LOGINS") or "").strip()
     extra = {x.strip().lower() for x in raw.split(",") if x.strip()} if raw else set()
     return frozenset(x.lower() for x in DEFAULT_TRUSTED_LOGINS) | extra
+
+
+def resolve_max_prs_per_cycle(max_prs_per_cycle: int | None = None) -> int:
+    if max_prs_per_cycle is not None:
+        if isinstance(max_prs_per_cycle, bool) or not isinstance(max_prs_per_cycle, int) or max_prs_per_cycle <= 0:
+            print(
+                f"[owner-gate] WARNING: invalid max_prs_per_cycle={max_prs_per_cycle!r}; "
+                f"falling back to {DEFAULT_MAX_PRS_PER_CYCLE}",
+                file=sys.stderr,
+            )
+            return DEFAULT_MAX_PRS_PER_CYCLE
+        return max_prs_per_cycle
+    raw = os.environ.get(MAX_PRS_PER_CYCLE_ENV)
+    if raw is None or not raw.strip():
+        return DEFAULT_MAX_PRS_PER_CYCLE
+    try:
+        parsed = int(raw.strip())
+    except ValueError:
+        print(
+            f"[owner-gate] WARNING: invalid {MAX_PRS_PER_CYCLE_ENV}={raw!r}; "
+            f"falling back to {DEFAULT_MAX_PRS_PER_CYCLE}",
+            file=sys.stderr,
+        )
+        return DEFAULT_MAX_PRS_PER_CYCLE
+    if parsed <= 0:
+        print(
+            f"[owner-gate] WARNING: non-positive {MAX_PRS_PER_CYCLE_ENV}={raw!r}; "
+            f"falling back to {DEFAULT_MAX_PRS_PER_CYCLE}",
+            file=sys.stderr,
+        )
+        return DEFAULT_MAX_PRS_PER_CYCLE
+    return parsed
 
 
 def strip_markdown_non_prose(text: str) -> str:
@@ -546,6 +580,7 @@ def scan_release_prs_for_owner_gate(
     repo_root: Path = Path(_REPO_ROOT),
     attempt_state_path: Path | None = None,
     trusted_logins: Sequence[str] | None = None,
+    max_prs_per_cycle: int | None = None,
     list_prs_fn: Callable[[str, str | None], Sequence[Mapping[str, Any]]] = _default_list_open_prs,
     get_comments_fn: Callable[[str, int], Sequence[Mapping[str, Any]]] = _default_get_pr_comments,
     run_owner_review_fn: Callable[..., OwnerReviewOutcome] = _default_run_owner_review,
@@ -554,20 +589,40 @@ def scan_release_prs_for_owner_gate(
     remove_retry_label_fn: Callable[[str, int], None] = _default_remove_retry_label,
 ) -> list[PRGateAction]:
     trusted = resolve_trusted_logins(trusted_logins)
+    cap = resolve_max_prs_per_cycle(max_prs_per_cycle)
     actions: list[PRGateAction] = []
-    for pr in list_prs_fn(repo, active_release_branch):
+    dispatched = 0
+    prs = list(list_prs_fn(repo, active_release_branch))
+    for idx, pr in enumerate(prs):
         if not is_eligible_release_pr(pr, active_release_branch=active_release_branch, trusted_logins=trusted):
             continue
+        if dispatched >= cap:
+            remaining_unchecked = len(prs) - idx
+            print(
+                f"[owner-gate] INFO: per-cycle cap reached "
+                f"cap_reached=True dispatched={dispatched} cap={cap} remaining_unchecked={remaining_unchecked}",
+                file=sys.stderr,
+            )
+            break
         pr_number = int(pr["number"])
+        pr_dispatched = False
+
+        def _counted_run_owner_review(*args: Any, **kwargs: Any) -> OwnerReviewOutcome:
+            nonlocal pr_dispatched
+            pr_dispatched = True
+            return run_owner_review_fn(*args, **kwargs)
+
         try:
             act = evaluate_pr_owner_gate(
                 repo, pr, comments=get_comments_fn(repo, pr_number), trusted_logins=trusted,
-                eval_cmd=eval_cmd, repo_root=repo_root, attempt_state_path=attempt_state_path, run_owner_review_fn=run_owner_review_fn,
+                eval_cmd=eval_cmd, repo_root=repo_root, attempt_state_path=attempt_state_path, run_owner_review_fn=_counted_run_owner_review,
                 post_comment_fn=post_comment_fn, rerun_pr_gate_fn=rerun_pr_gate_fn,
                 remove_retry_label_fn=remove_retry_label_fn,
             )
         except Exception as exc:
             print(f"[owner-gate] WARNING: PR #{pr_number} unexpected error: {exc}", file=sys.stderr)
             act = PRGateAction(pr_number=pr_number, head_sha=str(pr.get("headRefOid") or "").lower(), action="error", detail=str(exc))
+        if pr_dispatched:
+            dispatched += 1
         actions.append(act)
     return actions
