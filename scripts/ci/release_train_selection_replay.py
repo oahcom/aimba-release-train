@@ -323,15 +323,17 @@ def _resolve_unverified_isolation(
     )
     if not kept_verified and not has_candidate_prs:
         raise IntegrationAuditBlockedError(unverified_integrated)
+    is_partial = bool(kept_verified)
     if batch_state is not None:
         if not kept_verified:
             batch_state["prefix_truncated"] = False
+            batch_state["partial_batch"] = False
             batch_state["deferred_unverified_commits"] = list(unverified_integrated)
         else:
             batch_state.setdefault("prefix_truncated", bool(batch_state.get("partial_batch")))
+            batch_state["partial_batch"] = True
         batch_state["has_isolated_commits"] = True
-        batch_state["partial_batch"] = True
-    return kept_verified, isolated_unverified, True
+    return kept_verified, isolated_unverified, is_partial
 
 
 def _extract_rollup_checks(status_rollup: Sequence[Dict[str, Any]]) -> Dict[str, str]:
