@@ -2,12 +2,24 @@
 from __future__ import annotations
 
 import json
+import sys
 import textwrap
 import unittest
+from pathlib import Path
 from typing import Any, Dict, List
 from unittest import mock
 
+_CI_DIR = Path(__file__).resolve().parent
+_REPO_ROOT = _CI_DIR.parent.parent
+for _path in (str(_REPO_ROOT), str(_CI_DIR)):
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
+
 from scripts.ci.release_train_github import GitHubCLI
+from scripts.ci.release_train_issue_bounce_back import (
+    _bounce_back_marker,
+    _parse_paginated_comments,
+)
 from scripts.ci.release_train_issue_close import (
     ISSUE_BOUNCE_BACK_LABEL,
     bounce_back_issue,
@@ -19,12 +31,23 @@ from scripts.ci.release_train_owner_rejection import notify_rejected_integrated_
 
 
 class FakeBounceGH:
-    def __init__(self, *, issues: Dict[int, Dict[str, Any]], pr_payload: Dict[str, Any], comments: Dict[int, List[Dict[str, Any]]] | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        issues: Dict[int, Dict[str, Any]],
+        pr_payload: Dict[str, Any],
+        comments: Dict[int, Any] | None = None,
+        raw_comments: Dict[int, str] | None = None,
+        issue_errors: Dict[int, Exception] | None = None,
+        dry_run: bool = False,
+    ) -> None:
         self.repo = "oahcom/AiMemoryBrainArchitecture"
-        self.dry_run = False
+        self.dry_run = dry_run
         self.issues = issues
         self.pr_payload = pr_payload
         self.comments = comments or {}
+        self.raw_comments = raw_comments or {}
+        self.issue_errors = issue_errors or {}
         self.calls: List[tuple[List[str], Any]] = []
 
     def _run_with_transient_retry(self, cmd: List[str], *, input_text: str | None = None, **_kwargs: Any) -> str:
@@ -32,12 +55,16 @@ class FakeBounceGH:
         if cmd[:3] == ["gh", "pr", "view"]:
             return json.dumps(self.pr_payload)
         if cmd[:2] == ["gh", "api"] and "-X" not in cmd:
-            endpoint = cmd[2]
-            if endpoint.endswith("/comments?per_page=100"):
+            endpoint = next((arg for arg in cmd[2:] if not arg.startswith("-")), "")
+            if "/comments" in endpoint:
                 issue_num = int(endpoint.split("/issues/")[1].split("/")[0])
+                if issue_num in self.raw_comments:
+                    return self.raw_comments[issue_num]
                 return json.dumps(self.comments.get(issue_num, []))
             if "/issues/" in endpoint:
                 issue_num = int(endpoint.split("/issues/")[1].split("/")[0])
+                if issue_num in self.issue_errors:
+                    raise self.issue_errors[issue_num]
                 if issue_num not in self.issues:
                     raise RuntimeError("HTTP 404 Not Found")
                 return json.dumps(self.issues[issue_num])
@@ -106,6 +133,72 @@ class TestIssueBounceBack(unittest.TestCase):
         gh.comments[3582] = [{"body": posted_body}]
         status = bounce_back_issue(gh, 3582, pr_number=3934, reason="cherry_pick_conflict_after_main_hotfix")
         self.assertEqual(status, "already_bounced")
+
+    def test_bounce_back_issue_paginates_over_100_comments_and_skips_duplicate(self) -> None:
+        reason = "owner_reject_p1_defect"
+        marker = _bounce_back_marker(3934, reason)
+        page1 = [{"body": f"comment {i}"} for i in range(100)]
+        page2 = [{"body": "follow-up"}, {"body": f"Previous bounce-back\n\n{marker}"}]
+
+        # Case 1: --paginate --slurp nested 2D JSON array (marker on page 2, >100 comments)
+        gh_slurp = FakeBounceGH(
+            issues={3582: {"number": 3582, "state": "open", "labels": [{"name": ISSUE_BOUNCE_BACK_LABEL}]}},
+            pr_payload={},
+            comments={3582: [page1, page2]},
+        )
+        status = bounce_back_issue(gh_slurp, 3582, pr_number=3934, reason=reason)
+        self.assertEqual(status, "already_bounced")
+        get_comment_calls = [c[0] for c in gh_slurp.calls if "/comments" in " ".join(c[0]) and "-X" not in c[0]]
+        self.assertEqual(len(get_comment_calls), 1)
+        self.assertIn("--paginate", get_comment_calls[0])
+        self.assertIn("--slurp", get_comment_calls[0])
+        post_comment_calls = [c for c in gh_slurp.calls if "/comments" in " ".join(c[0]) and "POST" in c[0]]
+        self.assertEqual(post_comment_calls, [])
+
+        # Case 2: concatenated multi-page JSON arrays without --slurp wrapping
+        concat_raw = json.dumps(page1) + "\n" + json.dumps(page2)
+        self.assertEqual(len(_parse_paginated_comments(concat_raw)), 102)
+        gh_concat = FakeBounceGH(
+            issues={3582: {"number": 3582, "state": "open", "labels": [{"name": ISSUE_BOUNCE_BACK_LABEL}]}},
+            pr_payload={},
+            raw_comments={3582: concat_raw},
+        )
+        status_concat = bounce_back_issue(gh_concat, 3582, pr_number=3934, reason=reason)
+        self.assertEqual(status_concat, "already_bounced")
+        post_concat_calls = [c for c in gh_concat.calls if "/comments" in " ".join(c[0]) and "POST" in c[0]]
+        self.assertEqual(post_concat_calls, [])
+
+    def test_bounce_back_linked_issues_degrades_on_single_issue_api_error(self) -> None:
+        gh = FakeBounceGH(
+            issues={
+                3583: {"number": 3583, "state": "open", "labels": []},
+            },
+            pr_payload={"closingIssuesReferences": [], "title": "", "body": "Refs #3582, #3583"},
+            issue_errors={3582: RuntimeError("HTTP 500 Internal Server Error")},
+        )
+        summary = bounce_back_linked_issues(gh, 3934, "ci_replay_failed")
+        self.assertEqual(summary["bounced"], [3583])
+        self.assertEqual(len(summary["failed"]), 1)
+        self.assertEqual(summary["failed"][0]["issue"], 3582)
+        self.assertEqual(summary["failed"][0]["pr_number"], 3934)
+        self.assertIn("HTTP 500", summary["failed"][0]["error"])
+
+    def test_bounce_back_dry_run_performs_zero_write_operations(self) -> None:
+        gh = FakeBounceGH(
+            issues={3582: {"number": 3582, "state": "closed", "labels": []}},
+            pr_payload={"closingIssuesReferences": [], "title": "", "body": "Refs #3582"},
+            dry_run=True,
+        )
+        self.assertEqual(
+            bounce_back_issue(gh, 3582, pr_number=3934, reason="dry_run_check"),
+            "dry_run",
+        )
+        summary = bounce_back_linked_issues(gh, 3934, "dry_run_check")
+        self.assertEqual(
+            summary,
+            {"bounced": [], "reopened": [], "already_bounced": [], "skipped": [], "failed": []},
+        )
+        self.assertEqual(gh.calls, [])
 
     def test_eject_pr_and_owner_rejection_both_trigger_issue_bounce_back(self) -> None:
         gh = GitHubCLI("oahcom/AiMemoryBrainArchitecture", dry_run=False)
