@@ -1,16 +1,7 @@
 """Private stdlib-only helpers for release_train_turbo retry classification and cycle parsing."""
 from __future__ import annotations
 
-import codecs
-import json
-import os
-import re
-import selectors
-import shutil
-import signal
-import subprocess
-import sys
-import time
+import codecs, inspect, json, os, re, selectors, shutil, signal, subprocess, sys, time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -381,6 +372,58 @@ def run_cycle_streaming(
     return returncode, "".join(stdout_chunks), ""
 
 
+def run_interruptible_subprocess(
+    argv: Sequence[str],
+    *,
+    input_text: str = "",
+    timeout_seconds: float = 7200.0,
+    env: Optional[Mapping[str, str]] = None,
+    stop_requested_fn: Optional[Callable[[], bool]] = None,
+    poll_interval: float = 0.25,
+    grace_seconds: float = 2.0,
+) -> subprocess.CompletedProcess[str]:
+    """Run argv in its own process group, aborting promptly via SIGTERM->SIGKILL on stop_requested_fn."""
+    if stop_requested_fn is not None and stop_requested_fn():
+        raise InterruptedError("stop requested before subprocess launch")
+    proc = subprocess.Popen(
+        list(argv), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, env=None if env is None else dict(env), start_new_session=True,
+    )
+    eff_limit = float(timeout_seconds) if (timeout_seconds is not None and float(timeout_seconds) > 0) else 7200.0
+    deadline = time.monotonic() + eff_limit
+    first = True
+    try:
+        while True:
+            if stop_requested_fn is not None and stop_requested_fn():
+                raise InterruptedError("stop requested during subprocess execution")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(list(argv), eff_limit)
+            try:
+                out, err = proc.communicate(input=input_text if first else None, timeout=min(poll_interval, remaining))
+                return subprocess.CompletedProcess(list(argv), proc.returncode, out, err)
+            except subprocess.TimeoutExpired:
+                first = False
+    except BaseException:
+        signal_process_group(proc, signal.SIGTERM)
+        try:
+            proc.wait(timeout=max(0.05, float(grace_seconds)))
+        except subprocess.TimeoutExpired:
+            signal_process_group(proc, signal.SIGKILL)
+            try:
+                proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                pass
+        _terminate_remaining_process_group(proc.pid, grace_seconds=0.2)
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        raise
+
+
 def ensure_managed_target_repo(
     repo_slug: str,
     *,
@@ -452,29 +495,25 @@ MAIN_SYNC_WAIT_ACTIONS = frozenset({"pr_created", "pr_pending", "pr_updated", "l
 
 
 def run_pre_cycle_governance_hooks(
-    *,
-    repo: str,
-    cst_date: str,
-    eval_cmd: str | None = None,
-    repo_dir: Path | str | None = None,
-    max_prs_per_cycle: int | None = None,
-    main_sync_fn: Optional[Callable[..., Any]] = None,
-    owner_gate_fn: Optional[Callable[..., Any]] = None,
-    ensure_repo_fn: Optional[Callable[..., Path]] = None,
+    *, repo: str, cst_date: str, eval_cmd: str | None = None, repo_dir: Path | str | None = None,
+    max_prs_per_cycle: int | None = None, main_sync_fn: Optional[Callable[..., Any]] = None,
+    owner_gate_fn: Optional[Callable[..., Any]] = None, ensure_repo_fn: Optional[Callable[..., Path]] = None,
+    stop_requested_fn: Optional[Callable[[], bool]] = None, run_main_sync: bool = True, run_owner_gate: bool = True,
 ) -> dict[str, Any]:
     """Run Module B (main->release sync) then Module A (initial-PR Owner gate) with fault isolation."""
-    active_release_branch = f"release/{cst_date}"
-    resolved_eval_cmd = (eval_cmd or "").strip()
+    _stopped = lambda: stop_requested_fn is not None and bool(stop_requested_fn())
+    active_release_branch, resolved_eval_cmd = f"release/{cst_date}", (eval_cmd or "").strip()
     sync_repo_dir: Optional[Path] = Path(repo_dir) if (repo_dir is not None and str(repo_dir).strip()) else None
     summary: dict[str, Any] = {
-        "active_release_branch": active_release_branch,
-        "main_sync": None,
-        "owner_gate": None,
-        "main_sync_blocked": False,
-        "main_sync_wait_mode": "none",
+        "active_release_branch": active_release_branch, "main_sync": None, "owner_gate": None,
+        "main_sync_blocked": False, "main_sync_wait_mode": "none",
     }
 
-    if sync_repo_dir is None and (ensure_repo_fn is not None or main_sync_fn is None or owner_gate_fn is None):
+    if _stopped():
+        log_turbo_event("pre_cycle_stopped", branch=active_release_branch, stage="before_repo_init")
+        return summary
+
+    if sync_repo_dir is None and (ensure_repo_fn is not None or (run_main_sync and main_sync_fn is None) or (run_owner_gate and owner_gate_fn is None)):
         try:
             if ensure_repo_fn is None:
                 ensure_repo_fn = ensure_managed_target_repo
@@ -486,7 +525,11 @@ def run_pre_cycle_governance_hooks(
             log_turbo_event("main_sync_error", branch=active_release_branch, error=type(exc).__name__)
             print(f"[turbo] WARNING: managed target repo setup failed: {exc}", file=sys.stderr)
 
-    if not summary["main_sync_blocked"]:
+    if _stopped():
+        log_turbo_event("pre_cycle_stopped", branch=active_release_branch, stage="before_main_sync")
+        return summary
+
+    if run_main_sync and not summary["main_sync_blocked"]:
         try:
             if main_sync_fn is None:
                 from scripts.ci.release_train_main_sync import sync_main_to_active_release
@@ -509,6 +552,11 @@ def run_pre_cycle_governance_hooks(
             log_turbo_event("main_sync_error", branch=active_release_branch, error=type(exc).__name__)
             print(f"[turbo] WARNING: main_sync hook failed: {exc}", file=sys.stderr)
 
+    if _stopped():
+        log_turbo_event("pre_cycle_stopped", branch=active_release_branch, stage="before_owner_gate")
+        return summary
+    if not run_owner_gate:
+        return summary
     if sync_repo_dir is None:
         summary["owner_gate"] = {"action": "owner_gate_skipped_no_repo_dir"}
         log_turbo_event("owner_gate_skipped", branch=active_release_branch, reason="no_repo_dir")
@@ -525,6 +573,10 @@ def run_pre_cycle_governance_hooks(
                 owner_gate_fn = scan_release_prs_for_owner_gate
                 gate_kwargs["attempt_state_path"] = default_attempt_state_path()
                 gate_kwargs["max_prs_per_cycle"] = max_prs_per_cycle
+            if stop_requested_fn is not None:
+                sig = inspect.signature(owner_gate_fn)
+                if "stop_requested_fn" in sig.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+                    gate_kwargs["stop_requested_fn"] = stop_requested_fn
             gate_actions = list(owner_gate_fn(**gate_kwargs))
             summary["owner_gate"] = [{"pr": getattr(a, "pr_number", None), "action": getattr(a, "action", str(a))} for a in gate_actions]
             log_turbo_event("owner_gate", branch=active_release_branch, scanned=len(gate_actions))
