@@ -277,6 +277,7 @@ def _verify_integrated_pr_evidence(
         title=str(meta.get("title") or ""),
         body=str(meta.get("body") or ""),
         closing_issue_refs=meta.get("closingIssuesReferences"),
+        labels=meta.get("labels"),
         repo_name=repo,
         issue_verifier=issue_verifier if issue_verifier is not None else make_github_issue_verifier(gh),
     )

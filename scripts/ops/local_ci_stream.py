@@ -149,12 +149,12 @@ def _drain_pipe_to_sink(pipe: object, sink: StreamSink) -> None:
         tail = decoder.decode(b"", final=True)
         if tail:
             sink.feed(tail)
-    except OSError as exc:
-        sink.record_read_error(str(exc))
+    except Exception as exc:
+        sink.record_read_error(f"{type(exc).__name__}: {exc}")
     finally:
         try:
             pipe.close()  # type: ignore[attr-defined]
-        except OSError:
+        except (OSError, ValueError):
             pass
 
 

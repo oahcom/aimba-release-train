@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import sys
 import urllib.parse
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 _CI_DIR = str(Path(__file__).resolve().parent)
 if _CI_DIR not in sys.path:
@@ -16,6 +17,9 @@ sys.modules.setdefault("release_train_issue_binding", sys.modules[__name__])
 sys.modules.setdefault("scripts.ci.release_train_issue_binding", sys.modules[__name__])
 
 from gh_transient_retry import is_rate_limit_error, is_transient_error
+
+_LOGGER = logging.getLogger(__name__)
+ISSUE_BINDING_EXEMPTION_LABEL = "no-issue-required"
 
 _ISSUE_URL_RE = re.compile(r"https?://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/issues/(\d+)\b", re.IGNORECASE)
 _ISSUE_KEYWORD_CLAUSE_RE = re.compile(
@@ -272,12 +276,37 @@ def _collect_binding_candidates(pr_number: int, title: str, body: str, closing_i
     return candidates, excluded, closing_self_ref
 
 
+def _has_issue_exemption_label(labels: Any) -> bool:
+    """Return True iff ``labels`` explicitly carries ``no-issue-required`` (symmetric with AMBA lifecycle gate)."""
+    if not labels or isinstance(labels, (str, bytes, bytearray, dict)) or not isinstance(labels, Iterable):
+        return False
+    for entry in labels:
+        if isinstance(entry, str):
+            name = entry.strip().casefold()
+        elif isinstance(entry, dict):
+            raw_name = entry.get("name")
+            name = raw_name.strip().casefold() if isinstance(raw_name, str) else ""
+        else:
+            continue
+        if name == ISSUE_BINDING_EXEMPTION_LABEL:
+            return True
+    return False
+
+
 def verify_pr_issue_binding(
     *, pr_number: int, title: str = "", body: str = "",
     closing_issues: Optional[Sequence[int]] = (), closing_issue_refs: Any = None,
+    labels: Any = None,
     repo_name: str = "", issue_verifier: Optional[Callable[[int], Tuple[bool, str]]] = None,
 ) -> Tuple[bool, str]:
-    """Fail-Closed hard gate: every PR must link >=1 valid same-repo Issue (1 Issue -> N PRs allowed)."""
+    """Fail-Closed hard gate: every PR must link >=1 valid same-repo Issue unless carrying ``no-issue-required``."""
+    if _has_issue_exemption_label(labels):
+        _LOGGER.info(
+            "PR #%s exempted from same-repo issue binding via explicit label %r",
+            pr_number,
+            ISSUE_BINDING_EXEMPTION_LABEL,
+        )
+        return True, f"exempted_label:{ISSUE_BINDING_EXEMPTION_LABEL}"
     target_repo = str(repo_name or "").strip().lower()
     candidates, excluded, closing_self_ref = _collect_binding_candidates(pr_number, title, body, closing_issues, closing_issue_refs, target_repo)
     if not candidates:

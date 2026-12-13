@@ -154,3 +154,59 @@ def test_stream_incomplete_fails_closed_and_blocks_degraded_classification(tmp_p
     assert res.stream_incomplete is True
     assert "Incomplete subprocess output stream" in res.stderr_tail
     assert checks.is_degraded_no_admin_token(res, env={"GITHUB_TOKEN": "basic-tok"}) is False
+
+
+def test_pipe_read_value_error_fails_closed_even_when_process_exits_zero(tmp_path: Path) -> None:
+    """P1-01: non-OSError (ValueError on closed file) during pipe drain/close must fail closed."""
+
+    class ClosedPipe(io.BytesIO):
+        def __init__(self) -> None:
+            super().__init__()
+            self._close_raised = False
+
+        def read1(self, size: int = -1) -> bytes:
+            raise ValueError("I/O operation on closed file")
+
+        def close(self) -> None:
+            if not self._close_raised:
+                self._close_raised = True
+                raise ValueError("I/O operation on closed file")
+            super().close()
+
+    fake_proc = mock.MagicMock()
+    fake_proc.pid = 999998
+    fake_proc.stdout = ClosedPipe()
+    fake_proc.stderr = io.BytesIO(b"")
+    fake_proc.wait.return_value = 0
+
+    spec = checks.CheckSpec("red-required-merges", ("python3", "audit.py"))
+    with mock.patch.object(checks.subprocess, "Popen", return_value=fake_proc):
+        res = checks.run_single_check(spec, tmp_path, timeout_seconds=10, dry_run=False, max_transient_retries=0)
+
+    assert res.ok is False
+    assert res.exit_code == 2
+    assert res.stream_incomplete is True
+    assert "ValueError: I/O operation on closed file" in res.stderr_tail
+
+
+def test_pipe_read_empty_message_oserror_fails_closed(tmp_path: Path) -> None:
+    """P1-01: empty-message OSError() must still produce a truthy read_error and fail closed."""
+
+    class SilentBrokenPipe(io.BytesIO):
+        def read1(self, size: int = -1) -> bytes:
+            raise OSError()
+
+    fake_proc = mock.MagicMock()
+    fake_proc.pid = 999997
+    fake_proc.stdout = SilentBrokenPipe()
+    fake_proc.stderr = io.BytesIO(b"")
+    fake_proc.wait.return_value = 0
+
+    spec = checks.CheckSpec("red-required-merges", ("python3", "audit.py"))
+    with mock.patch.object(checks.subprocess, "Popen", return_value=fake_proc):
+        res = checks.run_single_check(spec, tmp_path, timeout_seconds=10, dry_run=False, max_transient_retries=0)
+
+    assert res.ok is False
+    assert res.exit_code == 2
+    assert res.stream_incomplete is True
+    assert "OSError:" in res.stderr_tail
