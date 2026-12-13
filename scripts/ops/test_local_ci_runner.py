@@ -513,7 +513,7 @@ def test_all_manifest_scripts_exist_in_origin_main() -> None:
     repo = runner.DEFAULT_REPO_DIR
     try:
         has_git = (repo / ".git").exists()
-    except PermissionError as exc:
+    except OSError as exc:
         pytest.skip(f"Target repo {repo} not accessible in this environment: {exc}")
     if not has_git:
         pytest.skip(f"Target repo {repo} not present in this environment")
