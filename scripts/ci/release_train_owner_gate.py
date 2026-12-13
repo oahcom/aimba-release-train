@@ -336,6 +336,10 @@ def _record_approval_diag(
     session_id: Optional[str],
     phase: str,
     reason: str,
+    verdict: str = ra.VERDICT_UNKNOWN,
+    verdict_classification: str = ra.VERDICT_CLASSIFICATION_BUG,
+    is_bug: bool = True,
+    bug_code: Optional[str] = None,
 ) -> None:
     diag = {
         "round": round_num,
@@ -345,6 +349,10 @@ def _record_approval_diag(
         "session_id": session_id,
         "phase": phase,
         "reason": reason,
+        "verdict": verdict,
+        "verdict_classification": verdict_classification,
+        "is_bug": bool(is_bug),
+        "bug_code": (bug_code or "").strip() or ra.classify_unknown_bug_code(reason),
     }
     diagnostics.append(diag)
     print(f"[release-train] approval diagnostic: {json.dumps(diag, ensure_ascii=False)}", file=sys.stderr)
@@ -375,6 +383,9 @@ def _eject_rejected_and_rebuild_staging(
     ejected: List[Dict[str, Any]],
 ) -> Tuple[str, List[CandidatePR], List[int], bool]:
     """Eject rejected surviving PRs, rebuild staging atomically, and re-verify required CI."""
+    if getattr(approval_decision, "unknown_owners", ()) and not getattr(approval_decision, "rejected_owners", ()):
+        # System/protocol BUG (verdict=UNKNOWN): fail-closed without blaming/ejecting PR authors.
+        return last_good_sha, surviving_prs, accepted, False
     surviving_nums = {p.number for p in surviving_prs}
     integrated_nums = {p.number for p in integrated_prs}
     rejected_integrated = set(approval_decision.rejected_prs) & integrated_nums

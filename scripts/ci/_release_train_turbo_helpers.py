@@ -721,8 +721,30 @@ def run_pre_cycle_governance_hooks(
                 if "stop_requested_fn" in sig.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
                     gate_kwargs["stop_requested_fn"] = stop_requested_fn
             gate_actions = list(owner_gate_fn(**gate_kwargs))
-            summary["owner_gate"] = [{"pr": getattr(a, "pr_number", None), "action": getattr(a, "action", str(a))} for a in gate_actions]
-            log_turbo_event("owner_gate", branch=active_release_branch, scanned=len(gate_actions))
+            summary["owner_gate"] = [
+                {
+                    "pr": getattr(a, "pr_number", None),
+                    "action": getattr(a, "action", str(a)),
+                    **(
+                        {
+                            "verdict": getattr(a, "verdict", ""),
+                            "verdict_classification": getattr(a, "verdict_classification", ""),
+                            "is_bug": True,
+                            "bug_code": getattr(a, "bug_code", ""),
+                        }
+                        if getattr(a, "is_bug", False)
+                        else {}
+                    ),
+                }
+                for a in gate_actions
+            ]
+            bug_count = sum(1 for a in gate_actions if getattr(a, "is_bug", False))
+            log_turbo_event("owner_gate", branch=active_release_branch, scanned=len(gate_actions), protocol_bugs=bug_count)
+            if bug_count:
+                print(
+                    f"[turbo] ERROR [PROTOCOL_BUG]: owner_gate detected {bug_count} PR(s) with verdict=UNKNOWN (classification=bug)",
+                    file=sys.stderr,
+                )
         except Exception as exc:
             safe_err = _sanitize_error(exc)
             summary["owner_gate"] = {"action": "error", "error": safe_err}

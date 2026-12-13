@@ -1,0 +1,455 @@
+#!/usr/bin/env python3
+"""Canonical tri-state release approval verdict model and fail-closed verification.
+
+Extracted from `scripts/ci/release_approval.py` to keep both modules concise and
+well below maintainability line and cyclomatic-complexity caps.
+
+Enforces three explicit verdict states:
+  - ``APPROVE``: valid approval block bound to owner/SHA/session -> pass.
+  - ``REJECT``: valid rejection block with non-empty rejection scope -> business rejection (not a bug).
+  - ``UNKNOWN``: missing/malformed/conflicting block, invalid verdict token, or
+    protocol/dispatch/binding error -> explicitly classified as a system/protocol Bug
+    (``verdict_classification="bug"``, ``is_bug=True``) and kept Fail-Closed.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, Sequence
+
+VERDICT_APPROVE = "APPROVE"
+VERDICT_REJECT = "REJECT"
+VERDICT_UNKNOWN = "UNKNOWN"
+VALID_TRI_STATE_VERDICTS = frozenset({VERDICT_APPROVE, VERDICT_REJECT, VERDICT_UNKNOWN})
+VERDICT_CLASSIFICATION_APPROVED = "approved"
+VERDICT_CLASSIFICATION_BUSINESS_REJECT = "business_reject"
+VERDICT_CLASSIFICATION_BUG = "bug"
+
+
+def classify_verdict(verdict: str | None) -> tuple[str, str, bool]:
+    """Normalize any verdict into canonical tri-state ``(verdict, classification, is_bug)``."""
+    norm = str(verdict or "").strip().upper()
+    if norm == VERDICT_APPROVE:
+        return VERDICT_APPROVE, VERDICT_CLASSIFICATION_APPROVED, False
+    if norm == VERDICT_REJECT:
+        return VERDICT_REJECT, VERDICT_CLASSIFICATION_BUSINESS_REJECT, False
+    return VERDICT_UNKNOWN, VERDICT_CLASSIFICATION_BUG, True
+
+
+def classify_unknown_bug_code(reason: str) -> str:
+    """Map a parser/protocol failure reason to a canonical machine-readable bug code."""
+    low = str(reason or "").strip().lower()
+    if not low:
+        return "unknown_protocol_bug"
+    if "missing authoritative aimba_release_approval" in low or "missing aimba_release_approval" in low:
+        return "missing_approval_block"
+    if "invalid verdict" in low:
+        return "invalid_verdict_token"
+    if any(
+        tok in low
+        for tok in (
+            "session_id",
+            "owner mismatch",
+            "release_sha mismatch",
+            "reused approval session",
+            "collides with pr worker session",
+        )
+    ):
+        return "binding_protocol_error"
+    if any(
+        tok in low
+        for tok in (
+            "unknown field",
+            "duplicate field",
+            "missing required field",
+            "empty summary",
+            "boilerplate",
+            "rejected_prs",
+            "batch_block",
+        )
+    ):
+        return "malformed_approval_block"
+    if any(
+        tok in low
+        for tok in (
+            "conflicting aimba_release_approval blocks",
+            "conflicting rejection phrase",
+            "conflicting approvals",
+        )
+    ):
+        return "conflicting_verdict_declaration"
+    if any(tok in low for tok in ("eleven", "11", "q1", "question")):
+        return "eleven_questions_protocol_error"
+    if any(
+        tok in low
+        for tok in (
+            "exited with status",
+            "verified_conversation_id",
+            "empty dispatch",
+            "dispatch failed",
+            "eval_cmd",
+        )
+    ):
+        return "dispatch_protocol_error"
+    if "malformed" in low:
+        return "malformed_approval_block"
+    if "missing required release approval" in low:
+        return "missing_approval_block"
+    return "unknown_protocol_bug"
+
+
+def build_unknown_bug_diagnostic(
+    *,
+    owner: str,
+    reason: str,
+    pr_number: int | None = None,
+    session_id: str | None = None,
+    release_sha: str = "",
+    phase: str = "parse",
+    bug_code: str | None = None,
+) -> dict[str, Any]:
+    """Build a structured bug diagnostic payload for a ``verdict=UNKNOWN`` incident."""
+    return {
+        "verdict": VERDICT_UNKNOWN,
+        "verdict_classification": VERDICT_CLASSIFICATION_BUG,
+        "is_bug": True,
+        "bug_code": (bug_code or "").strip() or classify_unknown_bug_code(reason),
+        "owner": str(owner or "").strip().upper(),
+        "pr_number": pr_number,
+        "session_id": str(session_id or "").strip() or None,
+        "release_sha": str(release_sha or "").strip(),
+        "phase": str(phase or "parse").strip(),
+        "reason": str(reason or "").strip(),
+    }
+
+
+@dataclass(frozen=True)
+class OwnerApproval:
+    owner: str
+    release_sha: str
+    session_id: str
+    verdict: str  # "APPROVE" | "REJECT" | "UNKNOWN"
+    rejected_prs: tuple[int, ...] = ()
+    summary: str = ""
+    batch_block: bool = False
+    verdict_classification: str = ""  # "approved" | "business_reject" | "bug"
+    bug_code: str = ""
+
+    def __post_init__(self) -> None:
+        norm_verdict, default_cls, _is_bug = classify_verdict(self.verdict)
+        if not self.verdict_classification:
+            object.__setattr__(self, "verdict_classification", default_cls)
+        if norm_verdict == VERDICT_UNKNOWN and not self.bug_code:
+            object.__setattr__(self, "bug_code", classify_unknown_bug_code(self.summary))
+
+    @property
+    def is_bug(self) -> bool:
+        return (
+            str(self.verdict or "").strip().upper() not in (VERDICT_APPROVE, VERDICT_REJECT)
+            or self.verdict_classification == VERDICT_CLASSIFICATION_BUG
+        )
+
+
+@dataclass(frozen=True)
+class ApprovalGateDecision:
+    approved: bool
+    reason: str
+    missing_owners: tuple[str, ...] = ()
+    rejected_owners: tuple[str, ...] = ()
+    rejected_prs: tuple[int, ...] = ()
+    approvals: tuple[OwnerApproval, ...] = field(default_factory=tuple)
+    batch_block: bool = False
+    unknown_owners: tuple[str, ...] = ()
+    verdict: str = ""  # "APPROVE" | "REJECT" | "UNKNOWN"
+    verdict_classification: str = ""  # "approved" | "business_reject" | "bug"
+    bug_diagnostics: tuple[dict[str, Any], ...] = ()
+
+    def __post_init__(self) -> None:
+        if not self.verdict:
+            if self.approved:
+                derived_verdict = VERDICT_APPROVE
+            elif self.unknown_owners or self.bug_diagnostics:
+                derived_verdict = VERDICT_UNKNOWN
+            elif self.rejected_owners and not self.missing_owners:
+                derived_verdict = VERDICT_REJECT
+            else:
+                derived_verdict = VERDICT_UNKNOWN
+            object.__setattr__(self, "verdict", derived_verdict)
+        if not self.verdict_classification:
+            _, derived_cls, _ = classify_verdict(self.verdict)
+            object.__setattr__(self, "verdict_classification", derived_cls)
+
+    @property
+    def is_bug(self) -> bool:
+        return (
+            self.verdict == VERDICT_UNKNOWN
+            or self.verdict_classification == VERDICT_CLASSIFICATION_BUG
+            or bool(self.unknown_owners)
+            or bool(self.bug_diagnostics)
+        )
+
+
+def _group_approvals_by_owner(
+    approvals: Sequence[OwnerApproval],
+    expected_sha: str,
+) -> tuple[dict[str, list[OwnerApproval]], dict[str, OwnerApproval], list[str], set[int]]:
+    all_by_owner: dict[str, list[OwnerApproval]] = {}
+    for item in approvals:
+        if item.release_sha == expected_sha:
+            all_by_owner.setdefault(item.owner.upper(), []).append(item)
+
+    conflict_owners: list[str] = []
+    conflict_rejected_prs: set[int] = set()
+    by_owner: dict[str, OwnerApproval] = {}
+    for owner, items in all_by_owner.items():
+        verdicts = {classify_verdict(it.verdict)[0] for it in items}
+        if len(verdicts) > 1:
+            conflict_owners.append(owner)
+            for it in items:
+                if classify_verdict(it.verdict)[0] != VERDICT_APPROVE:
+                    conflict_rejected_prs.update(it.rejected_prs)
+                    by_owner[owner] = it
+        else:
+            by_owner[owner] = items[-1]
+    return all_by_owner, by_owner, conflict_owners, conflict_rejected_prs
+
+
+def _build_rejected_decision(
+    *,
+    required_all: Sequence[str],
+    all_by_owner: dict[str, list[OwnerApproval]],
+    by_owner: dict[str, OwnerApproval],
+    rejected_owners: Sequence[str],
+    rejected_prs: set[int],
+    conflict_owners: Sequence[str],
+    batch_block: bool,
+    bug_diagnostics: Sequence[dict[str, Any]],
+    expected_sha: str,
+) -> ApprovalGateDecision:
+    rejected_approvals: list[OwnerApproval] = []
+    for owner in required_all:
+        if owner in rejected_owners and owner in all_by_owner:
+            rejected_approvals.extend(all_by_owner[owner])
+        elif owner in by_owner:
+            rejected_approvals.append(by_owner[owner])
+    decision_approvals = tuple(rejected_approvals) if rejected_approvals else tuple(by_owner.values())
+    if conflict_owners:
+        return ApprovalGateDecision(
+            approved=False,
+            reason=f"Conflicting approvals across comments/sessions for owner(s): {', '.join(sorted(set(conflict_owners)))} (Fail-Closed)",
+            rejected_owners=tuple(rejected_owners),
+            rejected_prs=tuple(sorted(rejected_prs)),
+            approvals=decision_approvals,
+            batch_block=True,
+            verdict=VERDICT_UNKNOWN,
+            verdict_classification=VERDICT_CLASSIFICATION_BUG,
+            bug_diagnostics=tuple(bug_diagnostics),
+        )
+    if not rejected_prs and not batch_block:
+        reason = f"Release rejected by owner(s): {', '.join(rejected_owners)} without rejected_prs or batch_block (Fail-Closed)"
+        return ApprovalGateDecision(
+            approved=False,
+            reason=reason,
+            rejected_owners=tuple(rejected_owners),
+            rejected_prs=(),
+            approvals=decision_approvals,
+            batch_block=False,
+            verdict=VERDICT_UNKNOWN,
+            verdict_classification=VERDICT_CLASSIFICATION_BUG,
+            bug_diagnostics=(
+                build_unknown_bug_diagnostic(
+                    owner=",".join(rejected_owners),
+                    reason=reason,
+                    release_sha=expected_sha,
+                    phase="gate_verify",
+                    bug_code="malformed_approval_block",
+                ),
+            ),
+        )
+    return ApprovalGateDecision(
+        approved=False,
+        reason=f"Release rejected by owner(s): {', '.join(rejected_owners)}",
+        rejected_owners=tuple(rejected_owners),
+        rejected_prs=tuple(sorted(rejected_prs)),
+        approvals=decision_approvals,
+        batch_block=batch_block,
+        verdict=VERDICT_REJECT,
+        verdict_classification=VERDICT_CLASSIFICATION_BUSINESS_REJECT,
+    )
+
+
+def verify_all_owner_approvals(
+    required_module_owners: Sequence[str],
+    chief_owner: str,
+    approvals: Sequence[OwnerApproval],
+    *,
+    expected_sha: str,
+    forbidden_sessions: Sequence[str] = (),
+) -> ApprovalGateDecision:
+    """Verify every required B-I owner + Chief Owner A approved with distinct sessions (Fail-Closed tri-state)."""
+    required_all = [o.upper() for o in required_module_owners] + [chief_owner.upper()]
+    all_by_owner, by_owner, conflict_owners, conflict_rejected_prs = _group_approvals_by_owner(
+        approvals, expected_sha
+    )
+    missing = [o for o in required_all if o not in by_owner]
+    rejected_owners: list[str] = []
+    unknown_owners: list[str] = []
+    bug_diagnostics: list[dict[str, Any]] = []
+    rejected_prs: set[int] = set()
+    batch_block = False
+    used_sessions: set[str] = set()
+    forbidden = {s.strip() for s in forbidden_sessions if s and s.strip()}
+
+    for owner in required_all:
+        owner_items = all_by_owner.get(owner, [])
+        unknown_items = [it for it in owner_items if it.is_bug or classify_verdict(it.verdict)[0] == VERDICT_UNKNOWN]
+        if unknown_items:
+            unknown_owners.append(owner)
+            for it in unknown_items:
+                bug_diagnostics.append(
+                    build_unknown_bug_diagnostic(
+                        owner=owner,
+                        reason=it.summary or f"Owner {owner} returned UNKNOWN verdict",
+                        session_id=it.session_id,
+                        release_sha=expected_sha,
+                        phase="gate_verify",
+                        bug_code=it.bug_code or None,
+                    )
+                )
+            for it in owner_items:
+                if classify_verdict(it.verdict)[0] == VERDICT_REJECT:
+                    if owner not in rejected_owners:
+                        rejected_owners.append(owner)
+                    rejected_prs.update(it.rejected_prs)
+                    if getattr(it, "batch_block", False):
+                        batch_block = True
+            continue
+        if owner in conflict_owners:
+            rejected_owners.append(owner)
+            rejected_prs.update(conflict_rejected_prs)
+            if any(getattr(it, "batch_block", False) for it in owner_items):
+                batch_block = True
+            bug_diagnostics.append(
+                build_unknown_bug_diagnostic(
+                    owner=owner,
+                    reason=f"Conflicting approvals across comments/sessions for owner {owner}",
+                    session_id=by_owner[owner].session_id if owner in by_owner else None,
+                    release_sha=expected_sha,
+                    phase="gate_verify",
+                    bug_code="conflicting_verdict_declaration",
+                )
+            )
+            continue
+        item = by_owner.get(owner)
+        if item is None:
+            continue
+        owner_items = owner_items or [item]
+        if classify_verdict(item.verdict)[0] == VERDICT_REJECT:
+            rejected_owners.append(owner)
+            for it in owner_items:
+                rejected_prs.update(it.rejected_prs)
+                if getattr(it, "batch_block", False):
+                    batch_block = True
+            continue
+        for it in owner_items:
+            if it.session_id in forbidden:
+                reason = f"Owner {owner} session {it.session_id!r} collides with PR worker session"
+                return ApprovalGateDecision(
+                    approved=False,
+                    reason=reason,
+                    rejected_owners=(owner,),
+                    approvals=tuple(by_owner.values()),
+                    verdict=VERDICT_UNKNOWN,
+                    verdict_classification=VERDICT_CLASSIFICATION_BUG,
+                    bug_diagnostics=(
+                        build_unknown_bug_diagnostic(
+                            owner=owner,
+                            reason=reason,
+                            session_id=it.session_id,
+                            release_sha=expected_sha,
+                            phase="gate_verify",
+                            bug_code="binding_protocol_error",
+                        ),
+                    ),
+                )
+        if item.session_id in used_sessions:
+            reason = f"Owner {owner} reused approval session {item.session_id!r}"
+            return ApprovalGateDecision(
+                approved=False,
+                reason=reason,
+                rejected_owners=(owner,),
+                approvals=tuple(by_owner.values()),
+                verdict=VERDICT_UNKNOWN,
+                verdict_classification=VERDICT_CLASSIFICATION_BUG,
+                bug_diagnostics=(
+                    build_unknown_bug_diagnostic(
+                        owner=owner,
+                        reason=reason,
+                        session_id=item.session_id,
+                        release_sha=expected_sha,
+                        phase="gate_verify",
+                        bug_code="binding_protocol_error",
+                    ),
+                ),
+            )
+        used_sessions.add(item.session_id)
+
+    if unknown_owners:
+        decision_approvals_list = [it for o in required_all if o in all_by_owner for it in all_by_owner[o]]
+        reason = f"System/protocol BUG (verdict=UNKNOWN) from owner(s): {', '.join(unknown_owners)} (Fail-Closed)"
+        if rejected_owners:
+            reason += f"; business REJECT from owner(s): {', '.join(rejected_owners)}"
+        return ApprovalGateDecision(
+            approved=False,
+            reason=reason,
+            missing_owners=tuple(missing),
+            rejected_owners=tuple(rejected_owners),
+            rejected_prs=tuple(sorted(rejected_prs)),
+            approvals=tuple(decision_approvals_list) if decision_approvals_list else tuple(by_owner.values()),
+            batch_block=batch_block,
+            unknown_owners=tuple(unknown_owners),
+            verdict=VERDICT_UNKNOWN,
+            verdict_classification=VERDICT_CLASSIFICATION_BUG,
+            bug_diagnostics=tuple(bug_diagnostics),
+        )
+
+    if rejected_owners:
+        return _build_rejected_decision(
+            required_all=required_all,
+            all_by_owner=all_by_owner,
+            by_owner=by_owner,
+            rejected_owners=rejected_owners,
+            rejected_prs=rejected_prs,
+            conflict_owners=conflict_owners,
+            batch_block=batch_block,
+            bug_diagnostics=bug_diagnostics,
+            expected_sha=expected_sha,
+        )
+
+    if missing:
+        return ApprovalGateDecision(
+            approved=False,
+            reason=f"Missing required release approval(s): {', '.join(missing)}",
+            missing_owners=tuple(missing),
+            approvals=tuple(by_owner.values()),
+            verdict=VERDICT_UNKNOWN,
+            verdict_classification=VERDICT_CLASSIFICATION_BUG,
+            bug_diagnostics=tuple(
+                build_unknown_bug_diagnostic(
+                    owner=o,
+                    reason=f"Owner {o}: missing required release approval",
+                    release_sha=expected_sha,
+                    phase="gate_verify",
+                    bug_code="missing_approval_block",
+                )
+                for o in missing
+            ),
+        )
+
+    return ApprovalGateDecision(
+        approved=True,
+        reason=f"All required owners approved ({', '.join(required_all)})",
+        approvals=tuple(by_owner[o] for o in required_all),
+        verdict=VERDICT_APPROVE,
+        verdict_classification=VERDICT_CLASSIFICATION_APPROVED,
+    )
