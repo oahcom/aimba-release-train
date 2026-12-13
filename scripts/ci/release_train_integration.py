@@ -27,6 +27,7 @@ _parse_release_branch_date = _int_helpers._parse_release_branch_date
 _is_valid_release_branch_date = _int_helpers._is_valid_release_branch_date
 _RELEASE_BRANCH_DATE_RE = _int_helpers._RELEASE_BRANCH_DATE_RE
 diagnose_nonstandard_pr_bases = _int_helpers.diagnose_nonstandard_pr_bases
+parse_retroactive_attestation_commits = _int_helpers.parse_retroactive_attestation_commits
 fetch_release_branch = _int_sync.fetch_release_branch
 initialize_staging_branch = _int_sync.initialize_staging_branch
 should_keep_release_branch_locked = _int_sync.should_keep_release_branch_locked
@@ -375,8 +376,9 @@ def audit_integrated_commits(
     """
     verified: List[Dict[str, Any]] = []
     unverified: List[Dict[str, Any]] = []
+    commit_order: Dict[str, int] = {}
 
-    for commit in commits:
+    for idx, commit in enumerate(commits):
         subject = _commit_subject(commit)
         numbers = extract_pr_numbers_from_commits([subject])
 
@@ -400,6 +402,7 @@ def audit_integrated_commits(
                 record["reason"] = "integrated commit SHA is missing or invalid"
                 unverified.append(record)
                 continue
+            commit_order.setdefault(commit_sha.lower(), idx)
 
             if _zero_diff_bridge_release_parent(
                 commit_sha, repo_dir=repo_dir, main_sha=main_sha, integration_branch=integration_branch,
@@ -461,7 +464,13 @@ def audit_integrated_commits(
         except Exception as exc:
             _record_audit_exception(exc, record, unverified)
 
-    return verified, unverified
+    return _int_helpers.apply_retroactive_pr_attestations(
+        verified,
+        unverified,
+        repo_dir=repo_dir,
+        commit_order=commit_order,
+        append_verified_via_fn=_append_verified_via,
+    )
 
 
 
