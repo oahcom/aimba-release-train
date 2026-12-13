@@ -414,7 +414,7 @@ def run_release_train(
             "partial_batch": partial_batch,
             "impacted_module_owners": impacted_module_owners,
             "chief_owner": chief_owner,
-            "approval_status": approval_decision.reason if approval_decision else "no_changes",
+            **ra.approval_decision_result_fields(approval_decision),
             "approval_diagnostics": approval_diagnostics,
             "accepted_prs": accepted,
             "ejected_prs": ejected,

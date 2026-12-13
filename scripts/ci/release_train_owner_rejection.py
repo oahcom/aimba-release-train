@@ -87,6 +87,11 @@ def parse_rejection_scope(
             parsed_nums.append(int(match.group(1)))
         return tuple(sorted(set(parsed_nums))), False, "OK"
 
+    if verdict != "APPROVE":
+        return None, False, (
+            f"Owner {expected_owner}: unsupported verdict {verdict!r} for rejected_prs validation (Fail-Closed)"
+        )
+
     if lowered in _BATCH_BLOCK_TOKENS:
         return None, False, f"Owner {expected_owner}: contradictory APPROVE verdict with batch_block in rejected_prs (Fail-Closed)"
     if lowered not in ("none", "[]"):
@@ -109,6 +114,11 @@ def validate_rejection_decision(
     """Validate an Owner `REJECT` decision before PR-level isolation (Fail-Closed)."""
     if getattr(approval_decision, "approved", None) is True:
         return (), False
+    if getattr(approval_decision, "unknown_owners", ()) and not getattr(approval_decision, "rejected_owners", ()):
+        reason = str(getattr(approval_decision, "reason", "") or "unknown_protocol_bug")
+        raise RuntimeError(
+            f"Fail-Closed: Owner gate encountered system/protocol BUG (verdict=UNKNOWN), not business REJECT (reason={reason})"
+        )
     if bool(getattr(approval_decision, "batch_block", False)):
         return (), True
     raw_rejected = getattr(approval_decision, "rejected_prs", ()) or ()
