@@ -157,7 +157,9 @@ class TransientOwnerReviewError(RuntimeError):
 
 
 _TRANSIENT_DISPATCH_ERROR_RE = re.compile(
-    r"(?:timeout|timed\s+out|outcome_unknown|rate[_ -]?limit|cooldown|connection|\b(?:429|502|503|504)\b)",
+    r"(?:timeout|timed\s+out|outcome_unknown|rate[_ -]?limit|cooldown|connection|"
+    r"econnreset|econnrefused|socket\s+hang\s+up|could\s+not\s+resolve\s+host|"
+    r"\b(?:408|429|502|503|504)\b)",
     re.IGNORECASE,
 )
 
@@ -319,8 +321,15 @@ from scripts.ci._release_train_pr_owner_gate_gh import (
 def _gh_json(args: Sequence[str], *, timeout: int = 30) -> Any:
     proc = subprocess.run(["gh", *args], capture_output=True, text=True, timeout=timeout, check=False)
     if proc.returncode != 0:
-        raise RuntimeError(f"gh {' '.join(args[:4])} failed (rc={proc.returncode}): {proc.stderr.strip()[:300]}")
-    return json.loads(proc.stdout or "[]")
+        stderr = proc.stderr.strip()[:300]
+        msg = f"gh {' '.join(args[:4])} failed (rc={proc.returncode}): {stderr}"
+        if _TRANSIENT_DISPATCH_ERROR_RE.search(stderr):
+            raise TransientOwnerReviewError(msg)
+        raise RuntimeError(msg)
+    try:
+        return json.loads(proc.stdout or "[]")
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"gh {' '.join(args[:4])} returned invalid JSON: {exc}") from exc
 
 
 def _gh_api_paginate_list(endpoint: str, *, timeout: int = 45) -> list[dict[str, Any]]:
@@ -470,11 +479,14 @@ def _default_run_owner_review(
         )
         raise OwnerReviewProtocolBugError(msg, pr_number=pr_number, bug_diagnostics=(diag,), bug_code="dispatch_protocol_error")
     bug_diagnostics: list[dict[str, Any]] = []
+    transient_errors: list[str] = []
     reject_summaries: list[str] = []
     for key, res in results.items():
         if (res.get("returncode") != 0 or not res.get("validation_ok")) and _is_transient_dispatch_failure(res):
-            msg = f"PR #{pr_number} {key} dispatch failed: {res.get('validation_reason') or res.get('returncode')}"
-            raise TransientOwnerReviewError(msg)
+            transient_errors.append(
+                f"PR #{pr_number} {key} dispatch failed: {res.get('validation_reason') or res.get('returncode')}"
+            )
+            continue
         owner_label = str(res.get("owner") or (key[6:] if key.startswith("owner_") else key)).strip().upper()
         session_id = res.get("verified_conversation_id")
         raw_verdict = res.get("verdict")
@@ -506,6 +518,8 @@ def _default_run_owner_review(
             bug_diagnostics=bug_diagnostics,
             bug_code=bug_diagnostics[0]["bug_code"],
         )
+    if transient_errors:
+        raise TransientOwnerReviewError("; ".join(transient_errors))
     if pr_preflight_cli._dispatch_succeeded(results):
         return OwnerReviewOutcome(
             status="passed",

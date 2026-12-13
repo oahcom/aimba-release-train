@@ -709,6 +709,170 @@ class TestOwnerGateBudgetAndRollbackState(unittest.TestCase):
             self.assertEqual(saved["oahcom/aimemorybrainarchitecture#714"], [{"run": 1, "head": SHA_A}])
             self.assertEqual(saved["_transient_rollbacks"][rb_key], 0.9)
 
+    def test_default_run_owner_review_gh_api_transient_vs_fail_closed(self) -> None:
+        pr = _make_pr(715, head_sha=SHA_A)
+        git_ok = subprocess.CompletedProcess(["git"], 0, stdout=f"{BASE_SHA}\n", stderr="")
+
+        def _make_subprocess_side_effect(gh_proc: subprocess.CompletedProcess[str]):
+            def _run(cmd, **_kwargs):
+                if cmd and cmd[0] == "gh":
+                    return gh_proc
+                return git_ok
+            return _run
+
+        transient_stderrs = (
+            "gh: Service Unavailable (HTTP 503)",
+            "gh: API rate limit exceeded (HTTP 429)",
+            "read tcp 10.0.0.1:443: ECONNRESET",
+            "gh: Request Timeout (HTTP 408)",
+            "dial tcp 140.82.114.6:443: connect: ECONNREFUSED",
+            "Post https://api.github.com: socket hang up",
+            "Could not resolve host: api.github.com",
+        )
+        with mock.patch.object(gate, "managed_repo_lock", return_value=contextlib.nullcontext()), \
+             mock.patch.object(gate, "build_github_git_env", return_value={}):
+            for stderr in transient_stderrs:
+                with self.subTest(transient_stderr=stderr):
+                    gh_fail = subprocess.CompletedProcess(["gh"], 1, stdout="", stderr=stderr)
+                    with mock.patch.object(gate.subprocess, "run", side_effect=_make_subprocess_side_effect(gh_fail)):
+                        with self.assertRaises(gate.TransientOwnerReviewError) as ctx_tr:
+                            gate._default_run_owner_review(
+                                "oahcom/AiMemoryBrainArchitecture", pr, eval_cmd="echo ok", repo_root=Path("/tmp"),
+                            )
+                        self.assertTrue(gate._is_transient_owner_review_error(ctx_tr.exception))
+
+            non_transient_procs = (
+                ("http_404", subprocess.CompletedProcess(["gh"], 1, stdout="", stderr="gh: Not Found (HTTP 404)")),
+                ("http_403_non_rate_limit", subprocess.CompletedProcess(["gh"], 1, stdout="", stderr="gh: Resource not accessible by integration (HTTP 403)")),
+                ("invalid_json", subprocess.CompletedProcess(["gh"], 0, stdout="{invalid-json", stderr="")),
+            )
+            for label, gh_proc in non_transient_procs:
+                with self.subTest(non_transient=label):
+                    with mock.patch.object(gate.subprocess, "run", side_effect=_make_subprocess_side_effect(gh_proc)):
+                        with self.assertRaises(RuntimeError) as ctx_perm:
+                            gate._default_run_owner_review(
+                                "oahcom/AiMemoryBrainArchitecture", pr, eval_cmd="echo ok", repo_root=Path("/tmp"),
+                            )
+                        self.assertNotIsInstance(ctx_perm.exception, gate.TransientOwnerReviewError)
+                        self.assertFalse(gate._is_transient_owner_review_error(ctx_perm.exception))
+
+    def test_evaluate_pr_owner_gate_gh_api_transient_rollback_once_and_non_transient_locks(self) -> None:
+        git_ok = subprocess.CompletedProcess(["git"], 0, stdout=f"{BASE_SHA}\n", stderr="")
+
+        with tempfile.TemporaryDirectory() as td:
+            # Transient gh api errors: 1st rolls back, 2nd locks fail-closed.
+            state_tr = Path(td) / "attempts_gh_transient.json"
+            pr_tr = _make_pr(716, head_sha=SHA_A)
+            gh_calls = [0]
+            gh_responses = [
+                subprocess.CompletedProcess(["gh"], 1, stdout="", stderr="gh: Service Unavailable (HTTP 503)"),
+                subprocess.CompletedProcess(["gh"], 1, stdout="", stderr="read tcp 10.0.0.1:443: ECONNRESET"),
+            ]
+
+            def _run_tr(cmd, **_kwargs):
+                if cmd and cmd[0] == "gh":
+                    idx = gh_calls[0]
+                    gh_calls[0] += 1
+                    return gh_responses[idx]
+                return git_ok
+
+            with mock.patch.object(gate, "managed_repo_lock", return_value=contextlib.nullcontext()), \
+                 mock.patch.object(gate, "build_github_git_env", return_value={}), \
+                 mock.patch.object(gate.subprocess, "run", side_effect=_run_tr):
+                act1 = gate.evaluate_pr_owner_gate(
+                    "oahcom/AiMemoryBrainArchitecture", pr_tr, comments=[],
+                    trusted_logins=frozenset({"oahcom"}), eval_cmd="echo ok",
+                    repo_root=Path("/tmp"), attempt_state_path=state_tr,
+                    post_comment_fn=lambda *_a: None,
+                )
+                self.assertEqual(act1.action, "error")
+                saved1 = json.loads(state_tr.read_text(encoding="utf-8"))
+                self.assertNotIn("oahcom/aimemorybrainarchitecture#716", saved1)
+                self.assertEqual(saved1["_transient_rollbacks"][f"oahcom/aimemorybrainarchitecture#716:1:{SHA_A}"], 1)
+
+                act2 = gate.evaluate_pr_owner_gate(
+                    "oahcom/AiMemoryBrainArchitecture", pr_tr, comments=[],
+                    trusted_logins=frozenset({"oahcom"}), eval_cmd="echo ok",
+                    repo_root=Path("/tmp"), attempt_state_path=state_tr,
+                    post_comment_fn=lambda *_a: None,
+                )
+                self.assertEqual(act2.action, "error")
+                saved2 = json.loads(state_tr.read_text(encoding="utf-8"))
+                self.assertEqual(saved2["oahcom/aimemorybrainarchitecture#716"], [{"run": 1, "head": SHA_A}])
+
+                act3 = gate.evaluate_pr_owner_gate(
+                    "oahcom/AiMemoryBrainArchitecture", pr_tr, comments=[],
+                    trusted_logins=frozenset({"oahcom"}), eval_cmd="echo ok",
+                    repo_root=Path("/tmp"), attempt_state_path=state_tr,
+                    post_comment_fn=lambda *_a: None,
+                )
+                self.assertEqual(act3.action, "attempt_already_recorded")
+                self.assertEqual(gh_calls[0], 2)
+
+            # Non-transient gh api errors (404 / 403 non-rate-limit / invalid JSON): lock immediately without rollback.
+            for offset, gh_proc in enumerate((
+                subprocess.CompletedProcess(["gh"], 1, stdout="", stderr="gh: Not Found (HTTP 404)"),
+                subprocess.CompletedProcess(["gh"], 1, stdout="", stderr="gh: Forbidden (HTTP 403)"),
+                subprocess.CompletedProcess(["gh"], 0, stdout="not-json", stderr=""),
+            )):
+                pr_num = 717 + offset
+                state_perm = Path(td) / f"attempts_gh_perm_{pr_num}.json"
+                pr_perm = _make_pr(pr_num, head_sha=SHA_A)
+                perm_calls = [0]
+
+                def _run_perm(cmd, _proc=gh_proc, _calls=perm_calls, **_kwargs):
+                    if cmd and cmd[0] == "gh":
+                        _calls[0] += 1
+                        return _proc
+                    return git_ok
+
+                with mock.patch.object(gate, "managed_repo_lock", return_value=contextlib.nullcontext()), \
+                     mock.patch.object(gate, "build_github_git_env", return_value={}), \
+                     mock.patch.object(gate.subprocess, "run", side_effect=_run_perm):
+                    a1 = gate.evaluate_pr_owner_gate(
+                        "oahcom/AiMemoryBrainArchitecture", pr_perm, comments=[],
+                        trusted_logins=frozenset({"oahcom"}), eval_cmd="echo ok",
+                        repo_root=Path("/tmp"), attempt_state_path=state_perm,
+                        post_comment_fn=lambda *_a: None,
+                    )
+                    self.assertEqual(a1.action, "error")
+                    a2 = gate.evaluate_pr_owner_gate(
+                        "oahcom/AiMemoryBrainArchitecture", pr_perm, comments=[],
+                        trusted_logins=frozenset({"oahcom"}), eval_cmd="echo ok",
+                        repo_root=Path("/tmp"), attempt_state_path=state_perm,
+                        post_comment_fn=lambda *_a: None,
+                    )
+                    self.assertEqual(a2.action, "attempt_already_recorded")
+                    self.assertEqual(perm_calls[0], 1)
+
+    def test_default_run_owner_review_mixed_protocol_bug_and_transient_stays_fail_closed(self) -> None:
+        pr = _make_pr(720, head_sha=SHA_A)
+        ok_proc = subprocess.CompletedProcess(["git"], 0, stdout=f"{BASE_SHA}\n", stderr="")
+        fake_plan = {"prompts": {"owner_A": {"owner": "A"}, "owner_B": {"owner": "B"}}}
+        mixed_results = {
+            "owner_A": {
+                "returncode": 0, "validation_ok": False,
+                "validation_reason": "missing authoritative AIMBA_RELEASE_APPROVAL block",
+                "verdict": "UNKNOWN", "is_bug": True, "bug_code": "missing_approval_block",
+            },
+            "owner_B": {
+                "returncode": 1, "validation_ok": False,
+                "validation_reason": "nonzero_exit", "stderr": "HTTP 503 Service Unavailable",
+            },
+        }
+        with mock.patch.object(gate, "managed_repo_lock", return_value=contextlib.nullcontext()), \
+             mock.patch.object(gate, "build_github_git_env", return_value={}), \
+             mock.patch.object(gate.subprocess, "run", return_value=ok_proc), \
+             mock.patch.object(gate, "_gh_api_paginate_list", return_value=[{"filename": "src/a.py"}]), \
+             mock.patch.object(gate.pr_preflight_cli, "build_preflight_plan", return_value=fake_plan), \
+             mock.patch.object(gate.pr_preflight_cli, "dispatch_preflight_prompts", return_value=mixed_results):
+            with self.assertRaises(gate.OwnerReviewProtocolBugError) as ctx:
+                gate._default_run_owner_review(
+                    "oahcom/AiMemoryBrainArchitecture", pr, eval_cmd="echo ok", repo_root=Path("/tmp"),
+                )
+            self.assertEqual(ctx.exception.bug_code, "missing_approval_block")
+            self.assertFalse(gate._is_transient_owner_review_error(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()
