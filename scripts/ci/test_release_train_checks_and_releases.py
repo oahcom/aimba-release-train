@@ -36,7 +36,15 @@ class ReleaseTrainChecksAndReleasesTests(unittest.TestCase):
 
         self.assertIn(EJECTED_LABEL, BLOCKING_LABELS)
         checks = load_required_checks(Path(__file__).resolve().parents[2])
-        self.assertEqual(len(checks), 6)
+        self.assertEqual(len(checks), 3)
+        self.assertEqual(
+            set(checks),
+            {
+                "BMCP conformance suite (hard gate)",
+                "GOV-DOC-001 structural checks",
+                "Test reachability",
+            },
+        )
         self.assertIn("Test reachability", checks)
         pr_ejected = CandidatePR(
             number=999,
