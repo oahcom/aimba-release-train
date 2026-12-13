@@ -30,10 +30,57 @@ from gh_transient_retry import (
 _DEFAULT_RUN_WITH_TRANSIENT_RETRY = run_with_transient_retry
 from release_train_check_runs import fetch_check_runs, wait_for_required_checks_loop
 from release_train_integration import build_integration_protection_payload
+from _release_train_github_helpers import (
+    build_candidate_prs,
+    build_enrichment_plan,
+    collect_ready_pr_metadata,
+    relock_after_brief_unlock,
+)
+from release_train_issue_close import _extract_enrichment_issue_fields
 from release_train_selection import (
     BLOCKING_LABELS, CandidatePR, EJECTED_LABEL, READY_LABEL,
     REQUIRED_CHECKS, REQUIRED_CHECKS_APP_ID, evaluate_checks,
 )
+
+_AUTH_DEDUP_KEYS = frozenset({"http.https://github.com/.extraheader", "credential.helper"})
+
+
+def build_github_git_env(
+    base_env: Optional[Dict[str, str]] = None,
+    *,
+    token: Optional[str] = None,
+) -> Dict[str, str]:
+    """Build git env with deduplicated in-memory GitHub HTTPS extraheader auth."""
+    env = dict(os.environ if base_env is None else base_env)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    existing: List[Tuple[str, str]] = []
+    try:
+        raw_count = int((env.get("GIT_CONFIG_COUNT") or "0").strip() or "0")
+    except ValueError:
+        raw_count = 0
+    for idx in range(max(0, raw_count)):
+        k = env.pop(f"GIT_CONFIG_KEY_{idx}", None)
+        v = env.pop(f"GIT_CONFIG_VALUE_{idx}", None)
+        if k is not None and v is not None and k.strip().lower() not in _AUTH_DEDUP_KEYS:
+            existing.append((k, v))
+    tok = (token if token is not None else (env.get("GH_TOKEN") or env.get("GITHUB_TOKEN") or "")).strip()
+    cfg_items: List[Tuple[str, str]] = [
+        *existing,
+        ("http.version", "HTTP/1.1"),
+        ("http.lowSpeedLimit", "1000"),
+        ("http.lowSpeedTime", "30"),
+    ]
+    if tok:
+        b64 = base64.b64encode(f"x-access-token:{tok}".encode("utf-8")).decode("ascii")
+        cfg_items.extend([
+            ("credential.helper", ""),
+            ("http.https://github.com/.extraheader", f"AUTHORIZATION: basic {b64}"),
+        ])
+    env["GIT_CONFIG_COUNT"] = str(len(cfg_items))
+    for idx, (k, v) in enumerate(cfg_items):
+        env[f"GIT_CONFIG_KEY_{idx}"] = k
+        env[f"GIT_CONFIG_VALUE_{idx}"] = v
+    return env
 
 
 class GitHubCLI:
@@ -107,23 +154,7 @@ class GitHubCLI:
 
     def _git_remote(self, subargs: Sequence[str], *, cwd: Optional[str] = None, timeout: Optional[int] = 180) -> str:
         """Run a remote git command with GH_TOKEN injected strictly via env (zero argv /proc/cmdline or disk exposure)."""
-        token = (os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or "").strip()
-        env = dict(os.environ)
-        cfg_items = [
-            ("http.version", "HTTP/1.1"),
-            ("http.lowSpeedLimit", "1000"),
-            ("http.lowSpeedTime", "30"),
-        ]
-        if token:
-            b64 = base64.b64encode(f"x-access-token:{token}".encode("utf-8")).decode("ascii")
-            cfg_items.extend([
-                ("credential.helper", ""),
-                ("http.https://github.com/.extraheader", f"AUTHORIZATION: basic {b64}"),
-            ])
-        env["GIT_CONFIG_COUNT"] = str(len(cfg_items))
-        for idx, (k, v) in enumerate(cfg_items):
-            env[f"GIT_CONFIG_KEY_{idx}"] = k
-            env[f"GIT_CONFIG_VALUE_{idx}"] = v
+        env = build_github_git_env()
         if subargs and subargs[0] in ("fetch", "ls-remote", "push"):
             return self._run_with_transient_retry(["git", *subargs], cwd=cwd, env=env, timeout=timeout)
         if subargs and subargs[0] == "clone":
@@ -244,7 +275,7 @@ class GitHubCLI:
     def get_pr_metadata(self, pr_number: int) -> Dict[str, Any]:
         out = self._run_with_transient_retry([
             "gh", "pr", "view", str(pr_number), "-R", self.repo,
-            "--json", "number,title,headRefOid,createdAt,isDraft,labels,statusCheckRollup,comments,baseRefName,state,mergedAt,mergeCommit,closingIssuesReferences,files",
+            "--json", "number,title,body,headRefOid,createdAt,isDraft,labels,statusCheckRollup,comments,baseRefName,state,mergedAt,mergeCommit,closingIssuesReferences,files",
         ])
         return json.loads(out)
 
@@ -347,52 +378,18 @@ class GitHubCLI:
             yield
             return
         merge_unlock = {"allow_merge_commit": True} if allow_merge_commit else {}
-        merge_relock = {"allow_merge_commit": False} if allow_merge_commit else {}
         try:
             self._update_protection(branch, allow_force=True if allow_force_push else None, locked=False, **merge_unlock)
             yield
         finally:
-            last_exc: Optional[Exception] = None
-            for attempt in range(3):
-                try:
-                    self._update_protection(branch, allow_force=False if allow_force_push else None, locked=True, **merge_relock)
-                    last_exc = None
-                    break
-                except Exception as exc:
-                    last_exc = exc
-                    if attempt < 2:
-                        time.sleep(1.0 * (attempt + 1))
-            if last_exc is not None:
-                verify_status = "unknown"
-                restored = False
-                try:
-                    live_prot = self.get_branch_protection(branch)
-                    lb_obj = live_prot.get("lock_branch")
-                    af_obj = live_prot.get("allow_force_pushes")
-                    rl_obj = live_prot.get("required_linear_history")
-                    ea_obj = live_prot.get("enforce_admins")
-                    live_locked = lb_obj.get("enabled") if isinstance(lb_obj, dict) and "enabled" in lb_obj else "unknown"
-                    live_force = af_obj.get("enabled") if isinstance(af_obj, dict) and "enabled" in af_obj else "unknown"
-                    live_linear = rl_obj.get("enabled") if isinstance(rl_obj, dict) and "enabled" in rl_obj else "unknown"
-                    live_admins = ea_obj.get("enabled") if isinstance(ea_obj, dict) and "enabled" in ea_obj else "unknown"
-                    restored = (live_locked is True) and (not allow_force_push or live_force is False) and (not allow_merge_commit or (live_linear is True and live_admins is True))
-                    verify_status = f"live_locked={live_locked}, live_allow_force_pushes={live_force}, live_linear={live_linear}, live_admins={live_admins}"
-                except Exception as get_exc:
-                    verify_status = f"independent_get_failed={type(get_exc).__name__}: {get_exc}"
-                if restored:
-                    print(
-                        f"WARNING: brief_unlock relock PUT failed on {branch} after 3 attempts "
-                        f"({type(last_exc).__name__}: {last_exc}), but independent GET confirmed "
-                        f"protection restored ({verify_status})",
-                        file=sys.stderr,
-                    )
-                else:
-                    print(
-                        f"CRITICAL: brief_unlock failed to restore lock on {branch} after 3 attempts "
-                        f"({type(last_exc).__name__}: {last_exc}); {verify_status}",
-                        file=sys.stderr,
-                    )
-                    raise last_exc
+            relock_after_brief_unlock(
+                self._update_protection,
+                self.get_branch_protection,
+                branch,
+                allow_force_push=allow_force_push,
+                allow_merge_commit=allow_merge_commit,
+                sleep_fn=time.sleep,
+            )
 
     def _enrich_pr_via_rest(self, pr_number: int) -> Dict[str, Any]:
         return enrich_pr_via_rest(self.repo, pr_number, self._run)
@@ -401,95 +398,26 @@ class GitHubCLI:
         bases = ["main"]
         if today_branch and re.fullmatch(r"release/\d{4}-\d{2}-\d{2}", today_branch) and today_branch not in bases:
             bases.append(today_branch)
-        metadata_by_number: Dict[int, Dict[str, Any]] = {}
-        for base in bases:
-            out = self._run_with_transient_retry([
-                "gh", "pr", "list", "-R", self.repo,
-                "--base", base,
-                "--state", "open",
-                "--limit", "500",
-                "--json", "number,title,headRefOid,baseRefName,isDraft,labels,createdAt,updatedAt",
-            ])
-            for item in json.loads(out):
-                if not isinstance(item, dict):
-                    raise ValueError(f"Malformed PR metadata entry for base {base}: expected object")
-                num = int(item["number"])
-                if num in metadata_by_number:
-                    continue
-                actual_base = item.get("baseRefName") or base
-                if not isinstance(actual_base, str) or actual_base not in bases:
-                    continue
-                item["_actual_base"] = actual_base
-                metadata_by_number[num] = item
+        metadata_by_number = collect_ready_pr_metadata(self._run_with_transient_retry, self.repo, bases)
 
         from release_train_common import enrich_prs_parallel, parse_ordered_status_check_rollup
 
-        items_meta: List[Tuple[int, Dict[str, Any], List[str], bool, bool]] = []
-        for num, item in metadata_by_number.items():
-            raw_labels = [] if item.get("labels") is None else item.get("labels")
-            if not isinstance(raw_labels, list):
-                raise ValueError(f"Malformed labels for PR #{num}: expected list or null")
-            labels: List[str] = []
-            for index, label in enumerate(raw_labels):
-                if not isinstance(label, dict) or not isinstance(label.get("name"), str):
-                    raise ValueError(f"Malformed label at index {index} for PR #{num}: expected object with string name")
-                labels.append(label["name"])
-            is_draft = bool(item.get("isDraft", False))
-            items_meta.append((num, item, labels, is_draft, not is_draft and not any(lb in BLOCKING_LABELS for lb in labels)))
-
+        items_meta = build_enrichment_plan(metadata_by_number)
         enriched_by_num = enrich_prs_parallel(
             [num for num, _item, _labels, _is_draft, should in items_meta if should],
             lambda num: enrich_pr_with_rest_fallback(
                 lambda: self._run_with_transient_retry([
-                    "gh", "pr", "view", str(num), "-R", self.repo, "--json", "headRefOid,statusCheckRollup,comments",
+                    "gh", "pr", "view", str(num), "-R", self.repo, "--json", "headRefOid,statusCheckRollup,comments,body,closingIssuesReferences",
                 ]),
                 lambda: self._enrich_pr_via_rest(num),
             ),
         )
-        candidates: List[CandidatePR] = []
-        for num, item, labels, is_draft, should_enrich in items_meta:
-            checks: Dict[str, str] = {}
-            comments: List[str] = []
-            if should_enrich:
-                details = enriched_by_num[num]
-                if not isinstance(details, dict):
-                    raise ValueError(f"Malformed enrichment payload for PR #{num}: expected object")
-                if "headRefOid" in details:
-                    detail_head_sha = details["headRefOid"]
-                    if not isinstance(detail_head_sha, str):
-                        raise ValueError(f"Malformed headRefOid for PR #{num}: expected string when present")
-                    if detail_head_sha:
-                        item["headRefOid"] = detail_head_sha
-                raw_checks = [] if details.get("statusCheckRollup") is None else details.get("statusCheckRollup")
-                if not isinstance(raw_checks, list):
-                    raise ValueError(f"Malformed statusCheckRollup for PR #{num}: expected list or null")
-                for index, c in enumerate(raw_checks):
-                    if not isinstance(c, dict):
-                        raise ValueError(f"Malformed statusCheckRollup entry at index {index} for PR #{num}: expected object")
-                checks = parse_ordered_status_check_rollup(raw_checks)
-                raw_comments = details.get("comments")
-                if raw_comments is None:
-                    raw_comments = []
-                if not isinstance(raw_comments, list):
-                    raise ValueError(f"Malformed comments for PR #{num}: expected list or null")
-                for index, comment in enumerate(raw_comments):
-                    if not isinstance(comment, dict):
-                        raise ValueError(f"Malformed comment entry at index {index} for PR #{num}: expected object")
-                    if comment.get("body") is not None and not isinstance(comment.get("body"), str):
-                        raise ValueError(f"Malformed comment body at index {index} for PR #{num}: expected string or null")
-                comments = [c.get("body") or "" for c in raw_comments]
-            candidates.append(CandidatePR(
-                number=num,
-                title=str(item.get("title") or ""),
-                head_sha=str(item.get("headRefOid") or ""),
-                created_at=str(item.get("createdAt") or item.get("updatedAt") or ""),
-                is_draft=is_draft,
-                labels=labels,
-                checks=checks,
-                comments=comments,
-                base_branch=str(item["_actual_base"]),
-            ))
-        return candidates
+        return build_candidate_prs(
+            items_meta,
+            enriched_by_num,
+            parse_ordered_status_check_rollup,
+            extract_issue_fields_fn=lambda details, num: _extract_enrichment_issue_fields(details, self.repo, num),
+        )
 
     def get_check_runs(self, sha: str) -> List[Dict[str, Any]]:
         return fetch_check_runs(
@@ -528,6 +456,11 @@ class GitHubCLI:
             else f"**[Release Train Ejected]** Removed `{READY_LABEL}` and reverted release branch cleanly (`main` untouched)."
         )
         self.comment_pr(pr_number, f"{prefix}\n\nReason: {reason}")
+        try:
+            from release_train_issue_close import bounce_back_linked_issues
+            bounce_back_linked_issues(self, pr_number, reason)
+        except Exception as exc:
+            print(f"WARNING: failed to bounce back linked issues for PR #{pr_number}: {type(exc).__name__}: {exc}", file=sys.stderr)
 
     def _resolve_tag_commit_sha(self, ref_payload: Dict[str, Any]) -> Optional[str]:
         obj = ref_payload.get("object") or {}

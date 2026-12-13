@@ -13,22 +13,33 @@ _CI_DIR = str(Path(__file__).resolve().parent)
 if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
-import release_approval as ra
+sys.modules.setdefault("release_train_evidence", sys.modules[__name__])
+sys.modules.setdefault("scripts.ci.release_train_evidence", sys.modules[__name__])
 from release_train_eleven_questions import prompt_requires_eleven_questions
 from release_train_evidence_schema import (
-    CANONICAL_EVIDENCE_FIELDS, DEFAULT_SCHEMA_V2_CUTOFF_UTC, EVIDENCE_SCHEMA_V1, EVIDENCE_SCHEMA_V2,
-    HEX40_RE, HEX_SHA_RE, LATEST_EVIDENCE_SCHEMA_VERSION, NON_CHATGPT_WORKER_RE, REVIEW_PROMPT_INTENT_RE,
-    SCHEMA_CUTOFF_ENV_VAR, SHA256_HEX_RE, UUID_SESSION_RE, build_session_verifier_evidence,
-    find_sha_bound_send_turn, get_schema_version_cutoffs, render_review_evidence_marker,
-    resolve_required_schema_version, sha256_text, validate_reviewer_prompt_bindings,
+    ALLOWED_REVIEW_PROVIDERS, CANONICAL_EVIDENCE_FIELDS, CHATGPT_REVIEW_PROVIDERS,
+    DEFAULT_SCHEMA_V2_CUTOFF_UTC, EVIDENCE_SCHEMA_V1, EVIDENCE_SCHEMA_V2, GEMINI_REVIEWER_RE,
+    GEMINI_REVIEW_PROVIDERS, HEX40_RE, HEX_SHA_RE, LATEST_EVIDENCE_SCHEMA_VERSION,
+    NON_CHATGPT_WORKER_RE, REVIEW_EVIDENCE_RE, REVIEW_PROMPT_INTENT_RE, SCHEMA_CUTOFF_ENV_VAR,
+    SHA256_HEX_RE, UUID_SESSION_RE, _ev_str, build_session_verifier_evidence, evidence_sha_matches,
+    find_sha_bound_send_turn, format_review_evidence_marker, get_schema_version_cutoffs,
+    is_gemini_review_provider, is_valid_evidence_sha, iter_review_evidence_markers,
+    normalize_review_provider, render_review_evidence_marker, resolve_required_schema_version,
+    resolve_reviewer_providers, sha256_text, validate_reviewer_prompt_bindings,
     validate_reviewer_receipt_digests, validate_schema_version_and_v2_fields, validate_session_ids,
+    verify_review_sessions_with_providers,
     _GLOBAL_CONFLICT_RE, _HARD_VETO_RE, _NARRATIVE_CONFLICT_RE,
     _crbo, _evcb, _has_global_conflict, _has_hard_veto, _rsr, _vrbo,
 )
 
-REVIEW_EVIDENCE_RE = re.compile(r"<!--\s*AIMBA_REVIEW_EVIDENCE:\s*(\{.*?\})\s*-->")
 DEFAULT_SESSION_DB = "/var/lib/so-mcp/work-items.sqlite3"
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
+
+class _RA:
+    def __getattr__(self, k):
+        import release_approval as m
+        return getattr(m, k)
+ra: Any = _RA()
 
 
 def _strip_markdown_code(text: str) -> str:
@@ -181,7 +192,7 @@ def _resolve_verified_raw_reply(
 
 
 _PROMPT_EXPLICIT_OWNER_RE = re.compile(
-    r"(?:^\s*[-*#]*\s*Role\s*:\s*Owner\s+([A-I])\b|^\s*owner\s*:\s*([A-I])\b)",
+    r"(?:^\s*[-*#]*\s*Role\s*:\s*Owner\s+([A-K])\b|^\s*owner\s*:\s*([A-K])\b)",
     re.IGNORECASE | re.MULTILINE,
 )
 
@@ -465,44 +476,14 @@ def make_sqlite_session_verifier(
 ) -> Callable[[Dict[str, str], str], Tuple[bool, str]]:
     """Return a read-only end-to-end provenance verifier against so-mcp SQLite (mode=ro, zero writes)."""
     def _verify(evidence: Dict[str, str], head_sha: str) -> Tuple[bool, str]:
-        worker, rev1, rev2 = evidence.get("worker_session", ""), evidence.get("reviewer_1", ""), evidence.get("reviewer_2", "")
-        ok_ids, id_reason, worker_is_uuid = validate_session_ids(worker, rev1, rev2)
-        if not ok_ids:
-            return False, id_reason
-        if not db_path.is_file():
-            return False, f"session provenance DB missing at {db_path}"
-        ev_pr_raw = str(evidence.get("pr_number") or "").strip()
-        ev_pr_num = int(ev_pr_raw) if ev_pr_raw.isdigit() else None
-        target_repo = str(evidence.get("repo") or "").strip() or (repo or "").strip()
-        try:
-            con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
-            try:
-                if worker_is_uuid and not con.execute(
-                    "SELECT 1 FROM chatgpt_jobs WHERE conversation_id = ? AND operation = 'session.send' AND status = 'succeeded' LIMIT 1",
-                    (worker,),
-                ).fetchone():
-                    return False, f"worker_session {worker} has no succeeded execution record in so-mcp"
-                reply_digests: Dict[str, str] = {}
-                for role, sid in (("reviewer_1", rev1), ("reviewer_2", rev2)):
-                    receipt, reason = extract_reviewer_receipt_from_sqlite(
-                        con, db_path, role=role, sid=sid, head_sha=head_sha,
-                        pr_number=ev_pr_num, repo=target_repo or None,
-                        supersedes_commits=evidence.get("supersedes_commits") or (),
-                        integration_commit_sha=evidence.get("integration_commit_sha") or None,
-                        expected_prompt_sha256=str(evidence.get(f"{role}_prompt_sha256") or "").strip(),
-                        expected_reply_sha256=str(evidence.get(f"{role}_reply_sha256") or "").strip(),
-                        inline_reply=str(evidence.get(f"{role}_reply") or ""),
-                    )
-                    if receipt is None:
-                        return False, reason
-                    reply_digests[role] = receipt["reply_sha256"]
-                if reply_digests["reviewer_1"] == reply_digests["reviewer_2"]:
-                    return False, "reviewer_1 and reviewer_2 share identical reply_sha256 (duplicated review output)"
-            finally:
-                con.close()
-        except sqlite3.Error as exc:
-            return False, f"session provenance DB read error: {exc}"
-        return True, "ok"
+        return verify_review_sessions_with_providers(
+            evidence,
+            head_sha,
+            db_path=db_path,
+            repo=repo,
+            extract_sqlite_fn=extract_reviewer_receipt_from_sqlite,
+            strict_verdict_fn=parse_strict_final_verdict,
+        )
     return _verify
 
 
@@ -523,33 +504,47 @@ def verify_review_evidence(
         return False, ver_err or "failed to resolve required evidence schema version"
     first_failure: Optional[str] = None
     for body in reversed(comments or []):
-        for m in REVIEW_EVIDENCE_RE.finditer(body or ""):
-            try:
-                obj = json.loads(m.group(1))
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(obj, dict):
-                continue
-            ev_sha = str(obj.get("head_sha") or "")
-            worker = str(obj.get("worker_session") or "").strip()
-            rev1 = str(obj.get("reviewer_1") or "").strip()
-            rev2 = str(obj.get("reviewer_2") or "").strip()
-            verdict = str(obj.get("verdict") or "").strip().upper()
-            if not ev_sha or len(ev_sha) < 12 or not HEX_SHA_RE.match(ev_sha):
+        for _, obj in iter_review_evidence_markers(body or "", pattern=REVIEW_EVIDENCE_RE):
+            ev_sha = _ev_str(obj, "head_sha", strip=False)
+            worker, rev1, rev2 = (_ev_str(obj, k) for k in ("worker_session", "reviewer_1", "reviewer_2"))
+            verdict = _ev_str(obj, "verdict").upper()
+            if not is_valid_evidence_sha(ev_sha):
                 first_failure = first_failure or f"invalid or too-short evidence head_sha {ev_sha!r} (minimum 12 hex chars required)"
                 continue
-            if not (head_sha.startswith(ev_sha) or ev_sha == head_sha):
+            if not evidence_sha_matches(head_sha, ev_sha):
                 continue
             if verdict != "APPROVE_2X":
                 first_failure = first_failure or f"review verdict is {verdict!r}, expected APPROVE_2X"
                 continue
-            if not worker or not rev1 or not rev2:
+            if not all((worker, rev1, rev2)):
                 first_failure = first_failure or "missing worker_session, reviewer_1, or reviewer_2"
                 continue
             if len({worker.lower(), rev1.lower(), rev2.lower()}) != 3:
                 first_failure = first_failure or "worker_session, reviewer_1, and reviewer_2 must all be distinct"
                 continue
-            ok_schema, schema_err = validate_schema_version_and_v2_fields(obj, head_sha, required_ver, strict_verdict_fn=parse_strict_final_verdict)
+            norm_provider, prov1, prov2, prov_err = resolve_reviewer_providers(
+                obj.get("review_provider"),
+                obj.get("reviewer_1_provider"),
+                obj.get("reviewer_2_provider"),
+            )
+            if norm_provider is None:
+                first_failure = first_failure or prov_err
+                continue
+            effective_required_ver = required_ver
+            if is_gemini_review_provider(prov1) or is_gemini_review_provider(prov2):
+                ok_ids, id_reason, _ = validate_session_ids(
+                    worker, rev1, rev2,
+                    review_provider=norm_provider,
+                    reviewer_1_provider=prov1,
+                    reviewer_2_provider=prov2,
+                )
+                if not ok_ids:
+                    first_failure = first_failure or id_reason
+                    continue
+                effective_required_ver = max(required_ver, EVIDENCE_SCHEMA_V2)
+            ok_schema, schema_err = validate_schema_version_and_v2_fields(
+                obj, head_sha, effective_required_ver, strict_verdict_fn=parse_strict_final_verdict,
+            )
             if not ok_schema:
                 first_failure = first_failure or schema_err
                 continue

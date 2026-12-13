@@ -109,7 +109,9 @@ def find_orphan_paths(
     config: Mapping[str, Any],
 ) -> list[str]:
     """Return normalized paths not covered by any concrete (non-cross-cutting) Owner."""
-    owners_map = config["owners"]
+    owners_map = config.get("owners")
+    if not isinstance(owners_map, Mapping):
+        return []
     orphans: set[str] = set()
     for raw_path in changed_paths:
         norm = normalize_changed_path(raw_path)
@@ -138,16 +140,19 @@ def find_orphan_paths(
 def assert_no_orphan_paths(
     changed_paths: Sequence[str],
     config: Mapping[str, Any],
-) -> None:
-    """Fail-Closed guard: raise ValueError if any path lacks a concrete Owner."""
+    *,
+    strict: bool = True,
+) -> list[str]:
+    """Assert all changed paths are owned by a concrete Owner (raises ValueError when strict=True).
+
+    Pass ``strict=False`` to return unowned orphan paths without raising (for Chief Owner A fallback).
+    """
     orphans = find_orphan_paths(changed_paths, config)
-    if orphans:
-        preview = ", ".join(orphans[:20])
-        suffix = f" (+{len(orphans) - 20} more)" if len(orphans) > 20 else ""
+    if strict and orphans:
         raise ValueError(
-            f"Unowned orphan path(s) detected ({len(orphans)}) with no concrete Owner "
-            f"(Fail-Closed): {preview}{suffix}"
+            f"Unowned orphan path(s) not mapped to any concrete Owner: {', '.join(orphans)}"
         )
+    return orphans
 
 
 def _resolve_effective_impacted_owners(

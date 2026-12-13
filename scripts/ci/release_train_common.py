@@ -4,12 +4,16 @@ from __future__ import annotations
 import copy
 import json
 import os
+import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 sys.modules.setdefault("release_train_common", sys.modules[__name__])
 sys.modules.setdefault("scripts.ci.release_train_common", sys.modules[__name__])
+
+VALID_EVAL_PROVIDERS = ("gemini_with_chatgpt_fallback", "gemini", "chatgpt")
 
 
 def extract_comment_body(comment: Any) -> str:
@@ -198,6 +202,36 @@ def parse_ordered_status_check_rollup(raw_checks: Sequence[Dict[str, Any]]) -> D
     return checks
 
 
+def _load_create_payload_dicts(
+    raw_args: Any,
+    raw_res: Any,
+) -> Optional[Tuple[Dict[str, Any], Dict[str, Any]]]:
+    try:
+        c_args = json.loads(raw_args or "{}")
+        c_res = json.loads(raw_res or "{}")
+    except (json.JSONDecodeError, TypeError, UnicodeDecodeError):
+        return None
+    if not (isinstance(c_args, dict) and isinstance(c_res, dict)):
+        return None
+    return c_args, c_res
+
+
+def _is_durable_create_receipt(c_res: Mapping[str, Any]) -> bool:
+    if c_res.get("reply_state") != "captured" or not c_res.get("receipt_durable"):
+        return False
+    digest = c_res.get("reply_sha256") or c_res.get("archive_sha256")
+    return bool(str(digest or "").strip())
+
+
+def _is_gemini_provider_pair(
+    c_args: Mapping[str, Any],
+    c_res: Mapping[str, Any],
+) -> bool:
+    args_provider = str(c_args.get("provider") or "").strip().lower()
+    res_provider = str(c_res.get("provider") or "").strip().lower()
+    return args_provider == "gemini" and res_provider == "gemini"
+
+
 def extract_single_turn_gemini_create_row(
     cs_rows: Sequence[Tuple[Any, Any, Any]],
     total_sends: int,
@@ -205,25 +239,14 @@ def extract_single_turn_gemini_create_row(
     """Return single-element [(args_json, res_json)] if session is a cold-start single-turn durable create."""
     if total_sends != 0 or len(cs_rows) != 1 or cs_rows[0][0] != "succeeded":
         return None
-    try:
-        c_args = json.loads(cs_rows[0][1] or "{}")
-        c_res = json.loads(cs_rows[0][2] or "{}")
-    except (json.JSONDecodeError, TypeError, UnicodeDecodeError):
+    parsed = _load_create_payload_dicts(cs_rows[0][1], cs_rows[0][2])
+    if parsed is None:
         return None
-    if not (isinstance(c_args, dict) and isinstance(c_res, dict)):
-        return None
+    c_args, c_res = parsed
     prompt_val = str(c_args.get("prompt") or "").strip()
     if not prompt_val or prompt_val.lower() == "ping":
         return None
-    has_durable = bool(
-        c_res.get("reply_state") == "captured"
-        and c_res.get("receipt_durable")
-        and str(c_res.get("reply_sha256") or c_res.get("archive_sha256") or "").strip()
-    )
-    if has_durable or (
-        str(c_args.get("provider") or "").strip().lower() == "gemini"
-        and str(c_res.get("provider") or "").strip().lower() == "gemini"
-    ):
+    if _is_durable_create_receipt(c_res) or _is_gemini_provider_pair(c_args, c_res):
         return [(cs_rows[0][1], cs_rows[0][2])]
     return None
 
@@ -234,12 +257,13 @@ def isolate_unverified_with_atomic_bundles(
     *,
     get_pr_meta: Callable[[int], Any],
     ejected: List[Dict[str, Any]],
+    allow_empty_verified: bool = False,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Isolate unverified commits while keeping verified commits eligible."""
     del get_pr_meta
     kept_verified = list(verified_integrated)
     isolated = list(unverified_integrated)
-    if kept_verified:
+    if kept_verified or allow_empty_verified:
         for uitem in isolated:
             pr_num = uitem.get("pr_number")
             reason = str(uitem.get("reason") or "evidence verification failed")
@@ -259,3 +283,77 @@ def isolate_unverified_with_atomic_bundles(
                 "reason": f"evidence: {reason}",
             })
     return kept_verified, isolated
+
+
+REQUIRED_CHECKS_REL_PATH = "scripts/ci/config/main-required-contexts.json"
+
+
+def parse_required_checks_json(raw: str, source_label: str) -> Tuple[str, ...]:
+    """Parse main-required-contexts.json content (Fail-Closed on corrupt or missing contexts)."""
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"Invalid main-required-contexts.json at {source_label}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise RuntimeError(f"Invalid main-required-contexts.json at {source_label}: root must be an object")
+    invs = data.get("inventories") or []
+    if not isinstance(invs, list):
+        raise RuntimeError(f"Invalid main-required-contexts.json at {source_label}: inventories must be a list")
+    active = [inv for inv in invs if isinstance(inv, dict) and inv.get("effective_until") is None]
+    chosen = active[-1] if active else (invs[-1] if invs and isinstance(invs[-1], dict) else None)
+    if not (chosen and isinstance(chosen.get("contexts"), list) and chosen["contexts"]):
+        raise RuntimeError(f"Invalid main-required-contexts.json at {source_label}: missing contexts")
+    return tuple(str(c) for c in chosen["contexts"])
+
+
+def read_origin_main_required_checks_raw(repo_root: Path) -> Optional[str]:
+    """Read main-required-contexts.json from origin/main when repo_root is a git repo with origin/main.
+
+    Returns None only when repo_root is not a git repository or refs/remotes/origin/main
+    is absent in a healthy git repository. Any git timeout, OSError, repository/ownership
+    error, or git show failure raises RuntimeError (Fail-Closed).
+    """
+    try:
+        verify = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", "--verify", "--quiet", "refs/remotes/origin/main"],
+            capture_output=True, text=True, timeout=15, check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(
+            f"Failed to verify origin/main in {repo_root}: git rev-parse timed out after {exc.timeout}s"
+        ) from exc
+    except OSError as exc:
+        raise RuntimeError(f"Failed to verify origin/main in {repo_root}: {exc}") from exc
+    if verify.returncode != 0:
+        err = (verify.stderr or "").strip()
+        if (verify.returncode == 1 and not err) or (
+            verify.returncode == 128
+            and "not a git repository" in err.lower()
+            and not os.path.lexists(repo_root / ".git")
+        ):
+            return None
+        detail = err or (verify.stdout or "").strip() or f"exit_code={verify.returncode}"
+        raise RuntimeError(
+            f"Failed to verify origin/main in {repo_root} (rc={verify.returncode}): {detail}"
+        )
+    try:
+        show = subprocess.run(
+            ["git", "-C", str(repo_root), "show", f"origin/main:{REQUIRED_CHECKS_REL_PATH}"],
+            capture_output=True, text=True, timeout=15, check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(
+            f"Failed to read origin/main:{REQUIRED_CHECKS_REL_PATH} in {repo_root}: "
+            f"git show timed out after {exc.timeout}s"
+        ) from exc
+    except OSError as exc:
+        raise RuntimeError(
+            f"Failed to read origin/main:{REQUIRED_CHECKS_REL_PATH} in {repo_root}: {exc}"
+        ) from exc
+    if show.returncode != 0:
+        detail = (show.stderr or show.stdout or "").strip() or f"exit_code={show.returncode}"
+        raise RuntimeError(
+            f"Failed to read origin/main:{REQUIRED_CHECKS_REL_PATH} in {repo_root} "
+            f"(rc={show.returncode}): {detail}"
+        )
+    return show.stdout

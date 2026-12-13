@@ -178,6 +178,16 @@ class TestCanonicalPublisherE2E(unittest.TestCase):
                 [body], head_sha, session_verifier=verifier, pr_number=75, repo=REPO, min_schema_version=2
             )
             self.assertTrue(ok, msg=reason)
+
+            # Legacy or mismatched reply_sha256 fields in comment must not block when prompt_sha256 and raw APPROVE pass.
+            legacy_payload = dict(payload)
+            legacy_payload["reviewer_1_reply_sha256"] = "0" * 64
+            legacy_payload["reviewer_2_reply_sha256"] = "0" * 64
+            legacy_body = ev.render_review_evidence_marker(legacy_payload)
+            ok_legacy, reason_legacy = ev.verify_review_evidence(
+                [legacy_body], head_sha, session_verifier=verifier, pr_number=75, repo=REPO, min_schema_version=2
+            )
+            self.assertTrue(ok_legacy, msg=reason_legacy)
             gate_payload = pr_gate._extract_evidence([body], head_sha, 75)
             self.assertEqual(gate_payload["head_ref_oid"], head_sha)
             self.assertEqual(gate_payload["reviewer_1_prompt_sha256"], ev.sha256_text(p1))
@@ -417,13 +427,14 @@ class TestNonRetroactiveSchemaCutoff(unittest.TestCase):
 
             # select_eligible_prs: before cutoff, pre-cutoff PR passes with V1 while post-cutoff PR requires V2.
             all_green = {r: "success" for r in sel.REQUIRED_CHECKS}
-            pr_old = sel.CandidatePR(105, "old", head_sha, "2026-12-10T05:59:59Z", False, [], all_green, [legacy_comment])
-            pr_new_bad = sel.CandidatePR(105, "new bad", head_sha, "2026-12-10T06:00:00Z", False, [], all_green, [legacy_comment])
-            pr_new_ok = sel.CandidatePR(105, "new ok", head_sha, "2026-12-10T06:00:00Z", False, [], all_green, [canonical_comment])
+            pr_old = sel.CandidatePR(105, "old", head_sha, "2026-12-10T05:59:59Z", False, [], all_green, [legacy_comment], closing_issues=[9105])
+            pr_new_bad = sel.CandidatePR(105, "new bad", head_sha, "2026-12-10T06:00:00Z", False, [], all_green, [legacy_comment], closing_issues=[9105])
+            pr_new_ok = sel.CandidatePR(105, "new ok", head_sha, "2026-12-10T06:00:00Z", False, [], all_green, [canonical_comment], closing_issues=[9105])
 
             elig, skip = sel.select_eligible_prs(
                 [pr_old, pr_new_bad, pr_new_ok],
                 session_verifier=verifier,
+                issue_verifier=lambda _n: (True, "ok"),
                 now=datetime(2026, 12, 10, 5, 59, 59, tzinfo=timezone.utc),
             )
             self.assertEqual([p.title for p in elig], ["old", "new ok"])
@@ -443,11 +454,16 @@ class TestNonRetroactiveSchemaCutoff(unittest.TestCase):
                 worker_session=WORKER_UUID, reviewer_1=REV1_UUID, reviewer_2=REV2_UUID,
             )
             all_green = {r: "success" for r in sel.REQUIRED_CHECKS}
-            pr_v1 = sel.CandidatePR(115, "pre-cutoff-created v1", head_sha, "2026-12-10T05:00:00Z", False, [], all_green, [legacy_comment])
-            pr_v2 = sel.CandidatePR(115, "pre-cutoff-created v2", head_sha, "2026-12-10T05:00:00Z", False, [], all_green, [canonical_comment])
+            pr_v1 = sel.CandidatePR(115, "pre-cutoff-created v1", head_sha, "2026-12-10T05:00:00Z", False, [], all_green, [legacy_comment], closing_issues=[9115])
+            pr_v2 = sel.CandidatePR(115, "pre-cutoff-created v2", head_sha, "2026-12-10T05:00:00Z", False, [], all_green, [canonical_comment], closing_issues=[9115])
 
             post_cutoff_now = datetime(2026, 12, 10, 6, 0, 0, tzinfo=timezone.utc)
-            elig, skip = sel.select_eligible_prs([pr_v1, pr_v2], session_verifier=verifier, now=post_cutoff_now)
+            elig, skip = sel.select_eligible_prs(
+                [pr_v1, pr_v2],
+                session_verifier=verifier,
+                issue_verifier=lambda _n: (True, "ok"),
+                now=post_cutoff_now,
+            )
             self.assertEqual([p.title for p in elig], ["pre-cutoff-created v2"])
             self.assertEqual(len(skip), 1)
             self.assertIn("schema v2", skip[0][1])
@@ -525,8 +541,12 @@ class TestNonRetroactiveSchemaCutoff(unittest.TestCase):
 
             # Whitespace-only created_at must NOT downgrade to V1; must fail closed in select_eligible_prs.
             all_green = {r: "success" for r in sel.REQUIRED_CHECKS}
-            pr_ws = sel.CandidatePR(112, "ws created_at", head_sha, "   ", False, [], all_green, [canonical_comment])
-            elig, skip = sel.select_eligible_prs([pr_ws], session_verifier=verifier)
+            pr_ws = sel.CandidatePR(112, "ws created_at", head_sha, "   ", False, [], all_green, [canonical_comment], closing_issues=[9112])
+            elig, skip = sel.select_eligible_prs(
+                [pr_ws],
+                session_verifier=verifier,
+                issue_verifier=lambda _n: (True, "ok"),
+            )
             self.assertEqual(elig, [])
             self.assertEqual(len(skip), 1)
             self.assertIn("invalid commit_timestamp", skip[0][1])

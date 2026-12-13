@@ -1,9 +1,8 @@
-"""Best-effort idempotent GitHub Issue auto-close helpers after Phase 2 main push."""
+"""Best-effort idempotent GitHub Issue auto-close and bounce-back helpers."""
 from __future__ import annotations
 
 import json
 import sys
-import urllib.parse
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
@@ -15,73 +14,56 @@ sys.modules.setdefault("release_train_issue_close", sys.modules[__name__])
 sys.modules.setdefault("scripts.ci.release_train_issue_close", sys.modules[__name__])
 
 from gh_transient_retry import is_not_found_error
+from release_train_issue_binding import (
+    _PERMANENT_NEGATIVE_ISSUE_REASONS,
+    _extract_enrichment_issue_fields,
+    _extract_repo_full_name,
+    _invoke_issue_verifier_strict,
+    _is_permanent_missing_issue_error,
+    _parse_closing_issue_refs,
+    _parse_text_issue_refs,
+    _strip_markdown_non_prose,
+    _url_matches_target_repo,
+    extract_issue_numbers_from_text,
+    extract_linked_issue_numbers,
+    make_github_issue_verifier,
+    verify_pr_issue_binding,
+)
+from release_train_issue_bounce_back import (
+    ISSUE_BOUNCE_BACK_LABEL,
+    _bounce_back_marker,
+    bounce_back_issue,
+    bounce_back_linked_issues,
+    fetch_pr_linked_issues,
+)
 
-
-def _extract_repo_full_name(repo_info: Any) -> str:
-    """Resolve lowercase ``owner/name`` from a GraphQL repository object, or ``""``."""
-    if not isinstance(repo_info, dict):
-        return ""
-    name_with_owner = repo_info.get("nameWithOwner")
-    if isinstance(name_with_owner, str):
-        parts = [p.strip() for p in name_with_owner.strip().split("/")]
-        if len(parts) == 2 and parts[0] and parts[1]:
-            return f"{parts[0]}/{parts[1]}".lower()
-        return ""
-    owner_info = repo_info.get("owner")
-    owner_login = owner_info.get("login") if isinstance(owner_info, dict) else None
-    rname = repo_info.get("name")
-    if isinstance(owner_login, str) and owner_login.strip() and isinstance(rname, str) and rname.strip():
-        return f"{owner_login.strip()}/{rname.strip()}".lower()
-    return ""
-
-
-def _url_matches_target_repo(raw_url: Any, target_repo: str) -> bool:
-    """Return True iff ``raw_url`` is an http(s) URL whose ``/owner/repo/...`` prefix matches ``target_repo``."""
-    if not isinstance(raw_url, str) or not raw_url.strip():
-        return False
-    parsed = urllib.parse.urlparse(raw_url.strip())
-    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
-        return False
-    parts = [p for p in parsed.path.split("/") if p]
-    return len(parts) >= 2 and f"{parts[0]}/{parts[1]}".lower() == target_repo
-
-
-def _parse_closing_issue_refs(refs: Any, repo_name: str) -> List[int]:
-    """Parse same-repo closing issue numbers from GraphQL ``closingIssuesReferences`` (Fail-Closed).
-
-    When ``ref`` includes ``repository``, it must resolve to a complete ``owner/name``
-    (via ``nameWithOwner`` or ``owner.login`` + ``name``) matching ``repo_name``
-    case-insensitively; missing or malformed repository fields are skipped Fail-Closed.
-    When ``ref`` includes ``url``, its ``/{owner}/{repo}/...`` path prefix must also
-    match ``repo_name`` case-insensitively.
-    """
-    if not isinstance(refs, list):
-        return []
-    target_repo = str(repo_name or "").strip().lower()
-    result: List[int] = []
-    for ref in refs:
-        if not isinstance(ref, dict):
-            continue
-        if target_repo:
-            if "repository" in ref:
-                full_repo = _extract_repo_full_name(ref.get("repository"))
-                if not full_repo or full_repo != target_repo:
-                    continue
-            if "url" in ref:
-                if not _url_matches_target_repo(ref.get("url"), target_repo):
-                    continue
-        num = ref.get("number")
-        if isinstance(num, int) and not isinstance(num, bool) and num > 0 and num not in result:
-            result.append(num)
-    return result
+__all__ = [
+    "ISSUE_BOUNCE_BACK_LABEL",
+    "_PERMANENT_NEGATIVE_ISSUE_REASONS",
+    "_bounce_back_marker",
+    "_close_linked_issues_after_main_push",
+    "_extract_enrichment_issue_fields",
+    "_extract_repo_full_name",
+    "_invoke_issue_verifier_strict",
+    "_is_permanent_missing_issue_error",
+    "_parse_closing_issue_refs",
+    "_parse_text_issue_refs",
+    "_strip_markdown_non_prose",
+    "_url_matches_target_repo",
+    "bounce_back_issue",
+    "bounce_back_linked_issues",
+    "close_issue_if_open",
+    "extract_issue_numbers_from_text",
+    "extract_linked_issue_numbers",
+    "fetch_pr_closing_issues",
+    "fetch_pr_linked_issues",
+    "make_github_issue_verifier",
+    "verify_pr_issue_binding",
+]
 
 
 def fetch_pr_closing_issues(gh: Any, pr_number: int) -> Optional[List[int]]:
-    """Query same-repo closing issue numbers for a PR via GitHubCLI with transient retry.
-
-    Note: ``gh pr view --json closingIssuesReferences`` uses GitHub's GraphQL connection
-    with a per-PR upper bound of 100 linked closing issues.
-    """
+    """Query same-repo closing issue numbers for a PR via GitHubCLI with transient retry."""
     repo_name = str(getattr(gh, "repo", "") or "")
     closing_fn = getattr(gh, "get_pr_closing_issues", None)
     if callable(closing_fn):
@@ -102,9 +84,7 @@ def fetch_pr_closing_issues(gh: Any, pr_number: int) -> Optional[List[int]]:
     if not callable(meta_fn):
         return None
     meta = meta_fn(pr_number)
-    if not isinstance(meta, dict):
-        return []
-    return _parse_closing_issue_refs(meta.get("closingIssuesReferences"), repo_name)
+    return _parse_closing_issue_refs(meta.get("closingIssuesReferences"), repo_name) if isinstance(meta, dict) else []
 
 
 def close_issue_if_open(gh: Any, issue_number: int, *, comment: str) -> Optional[str]:
@@ -114,9 +94,6 @@ def close_issue_if_open(gh: Any, issue_number: int, *, comment: str) -> Optional
     prevents duplicate comment spam if a crash occurs mid-operation and Phase 2 recovery
     re-runs: once closed, subsequent runs observe ``state != "open"`` and return
     ``"already_closed"`` without posting another comment.
-
-    Best-effort contract: callers handle per-issue exceptions without retrying individual
-    issue failures or blocking promotion completion.
     """
     if getattr(gh, "dry_run", False):
         return "dry_run"
@@ -136,8 +113,7 @@ def close_issue_if_open(gh: Any, issue_number: int, *, comment: str) -> Optional
     payload = json.loads(out)
     if not isinstance(payload, dict) or "pull_request" in payload:
         return "not_found"
-    state = str(payload.get("state") or "").strip().lower()
-    if state != "open":
+    if str(payload.get("state") or "").strip().lower() != "open":
         return "already_closed"
     retry_fn(
         ["gh", "api", "-X", "PATCH", f"repos/{repo_name}/issues/{issue_number}", "--input", "-"],
@@ -150,26 +126,11 @@ def close_issue_if_open(gh: Any, issue_number: int, *, comment: str) -> Optional
     return "closed"
 
 
-def _close_linked_issues_after_main_push(
+def _collect_issue_to_prs_for_close(
     gh: Any,
     accepted_prs: Sequence[Any],
-    target_sha: str,
-    release_tag: str,
-) -> Dict[str, Any]:
-    """Best-effort idempotent close of open closingIssuesReferences after main push succeeds.
-
-    Contract:
-    - Subject to GitHub GraphQL's 100-item ``closingIssuesReferences`` limit per PR.
-    - Single-issue failure does not retry (beyond transient transport retry inside ``gh``)
-      and never blocks Phase 2 completion; failures are logged to stderr and recorded in
-      ``summary["failed"]``.
-    """
-    summary: Dict[str, Any] = {"closed": [], "already_closed": [], "skipped": [], "failed": []}
-    can_close = callable(getattr(gh, "close_issue_if_open", None)) or (
-        callable(getattr(gh, "_run_with_transient_retry", None)) and bool(getattr(gh, "repo", ""))
-    )
-    if not accepted_prs or not can_close:
-        return summary
+    summary: Dict[str, Any],
+) -> Optional[Dict[int, List[int]]]:
     issue_to_prs: Dict[int, List[int]] = {}
     for raw_pr in accepted_prs:
         if isinstance(raw_pr, bool) or not isinstance(raw_pr, int) or raw_pr <= 0:
@@ -178,18 +139,43 @@ def _close_linked_issues_after_main_push(
             linked = fetch_pr_closing_issues(gh, raw_pr)
         except Exception as exc:
             err = f"{type(exc).__name__}: {exc}"
-            print(
-                f"WARNING: failed to query closingIssuesReferences for PR #{raw_pr}: {err}",
-                file=sys.stderr,
-            )
+            print(f"WARNING: failed to query closingIssuesReferences for PR #{raw_pr}: {err}", file=sys.stderr)
             summary["failed"].append({"pr_number": raw_pr, "error": err})
             continue
         if linked is None:
-            return summary
+            return None
         for issue_num in linked:
             prs_for_issue = issue_to_prs.setdefault(issue_num, [])
             if raw_pr not in prs_for_issue:
                 prs_for_issue.append(raw_pr)
+    return issue_to_prs
+
+
+def _record_close_status(summary: Dict[str, Any], issue_num: int, status: Optional[str]) -> None:
+    if status == "closed":
+        summary["closed"].append(issue_num)
+    elif status == "already_closed":
+        summary["already_closed"].append(issue_num)
+    elif status is not None:
+        summary["skipped"].append({"issue": issue_num, "status": str(status)})
+
+
+def _close_linked_issues_after_main_push(
+    gh: Any,
+    accepted_prs: Sequence[Any],
+    target_sha: str,
+    release_tag: str,
+) -> Dict[str, Any]:
+    """Best-effort idempotent close of open closingIssuesReferences after main push succeeds."""
+    summary: Dict[str, Any] = {"closed": [], "already_closed": [], "skipped": [], "failed": []}
+    can_close = callable(getattr(gh, "close_issue_if_open", None)) or (
+        callable(getattr(gh, "_run_with_transient_retry", None)) and bool(getattr(gh, "repo", ""))
+    )
+    if not accepted_prs or not can_close:
+        return summary
+    issue_to_prs = _collect_issue_to_prs_for_close(gh, accepted_prs, summary)
+    if issue_to_prs is None:
+        return summary
     for issue_num, pr_nums in issue_to_prs.items():
         pr_refs = ", ".join(f"#{n}" for n in pr_nums)
         comment = (
@@ -202,16 +188,8 @@ def _close_linked_issues_after_main_push(
             status = close_issue_if_open(gh, issue_num, comment=comment)
         except Exception as exc:
             err = f"{type(exc).__name__}: {exc}"
-            print(
-                f"WARNING: failed to close linked issue #{issue_num} (PR {pr_refs}): {err}",
-                file=sys.stderr,
-            )
+            print(f"WARNING: failed to close linked issue #{issue_num} (PR {pr_refs}): {err}", file=sys.stderr)
             summary["failed"].append({"issue": issue_num, "prs": pr_nums, "error": err})
             continue
-        if status == "closed":
-            summary["closed"].append(issue_num)
-        elif status == "already_closed":
-            summary["already_closed"].append(issue_num)
-        elif status is not None:
-            summary["skipped"].append({"issue": issue_num, "status": str(status)})
+        _record_close_status(summary, issue_num, status)
     return summary

@@ -1,65 +1,228 @@
 #!/usr/bin/env python3
-"""Opt-in self-service PR preflight CLI reusing exact release-train prompt builders.
+"""Opt-in self-service PR preflight CLI reusing exact release-train prompt builders & receipts.
 
 Strictly opt-in for developer/agent self-checks before opening or merging a PR.
 NOT a mandatory CI gate. Reuses `build_pr_review_prompt`, `build_owner_review_prompt`,
-`map_changed_paths_to_owners`, and `find_orphan_paths` directly so preflight prompts
-never drift from the production release train.
+`compute_owner_domain_scope_fingerprint`, `prompt_core_spec_sha256`, `parse_owner_approval`,
+`prompt_requires_eleven_questions`, and the immutable SQLite receipts ledger directly so
+preflight prompts and Stage 1 Owner B-K receipts never drift from the production release train.
 """
 from __future__ import annotations
 
 import argparse
 import hashlib
 import json
+import os
+import re
 import shlex
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-try:
-    from scripts.ci.release_approval import (
-        DEFAULT_CONFIG_PATH,
-        build_owner_review_prompt,
-        build_pr_review_prompt,
-        find_orphan_paths,
-        load_release_owners,
-        resolve_impacted_owners,
-    )
-except ImportError:
-    _ci_dir = str(Path(__file__).resolve().parent)
-    if _ci_dir not in sys.path:
-        sys.path.insert(0, _ci_dir)
-    from release_approval import (  # type: ignore[no-redef]
-        DEFAULT_CONFIG_PATH,
-        build_owner_review_prompt,
-        build_pr_review_prompt,
-        find_orphan_paths,
-        load_release_owners,
-        resolve_impacted_owners,
-    )
+_REPO_ROOT = str(Path(__file__).resolve().parents[2])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from scripts.ci.release_approval import (
+    DEFAULT_CONFIG_PATH,
+    _DISPATCH_SESSION_RE,
+    build_owner_review_prompt,
+    build_pr_review_prompt,
+    find_orphan_paths,
+    load_release_owners,
+    parse_owner_approval,
+    resolve_impacted_owners,
+)
+from scripts.ci.release_train_drift_gate import (
+    collect_git_raw_diff_entries,
+    compute_owner_domain_scope_fingerprint,
+    normalize_repo_id,
+)
+from scripts.ci.release_train_common import VALID_EVAL_PROVIDERS
+from scripts.ci.release_train_eleven_questions import prompt_requires_eleven_questions
+from scripts.ci.release_train_evidence import DEFAULT_SESSION_DB, _owner_prompt_matches
+from scripts.ci.release_train_gemini_receipts import receipts_db_path_for
+from scripts.ci.release_train_owner_state import (
+    find_reusable_owner_approval_in_receipts,
+    prompt_core_spec_sha256,
+)
+
+_HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+_UNSAFE_REF_CHARS_RE = re.compile(r"[\x00-\x1f\x7f\s]")
+DEFAULT_EVAL_PROVIDER = "gemini_with_chatgpt_fallback"
 
 
-def _git_changed_files(repo_root: Path, base_sha: str, head_sha: str) -> list[str]:
+def _resolve_eval_provider(
+    provider: str | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> str:
+    if provider is not None and provider.strip():
+        normalized = provider.strip().lower()
+        if normalized not in VALID_EVAL_PROVIDERS:
+            raise ValueError(
+                f"Invalid --provider value {provider!r}; expected one of {', '.join(VALID_EVAL_PROVIDERS)}"
+            )
+        return normalized
+    env_map = os.environ if env is None else env
+    env_val = env_map.get("AIMBA_EVAL_PROVIDER")
+    env_raw = (env_val or "").strip().lower()
+    if env_raw:
+        if env_raw not in VALID_EVAL_PROVIDERS:
+            raise ValueError(
+                f"Invalid AIMBA_EVAL_PROVIDER value {env_val!r}; expected one of {', '.join(VALID_EVAL_PROVIDERS)}"
+            )
+        return env_raw
+    return DEFAULT_EVAL_PROVIDER
+
+
+def _validate_ref_syntax(ref: str, *, label: str) -> str:
+    raw = (ref or "").strip()
+    if not raw or raw.startswith("-") or _UNSAFE_REF_CHARS_RE.search(raw):
+        raise ValueError(f"Invalid {label} git ref (option-like or unsafe): {ref!r}")
+    return raw
+
+
+def _validate_and_resolve_commit_ref(repo_root: Path, ref: str, *, label: str) -> str:
+    """Strictly validate a git ref (reject '-' option injection) and resolve to a 40-hex commit SHA."""
+    raw = _validate_ref_syntax(ref, label=label)
     proc = subprocess.run(
-        ["git", "diff", "--name-only", f"{base_sha}..{head_sha}"],
+        ["git", "rev-parse", "--verify", "--end-of-options", f"{raw}^{{commit}}"],
         cwd=str(repo_root),
         capture_output=True,
         text=True,
-        check=True,
+        check=False,
     )
-    return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+    resolved = (proc.stdout or "").strip().lower()
+    if proc.returncode != 0 or not _HEX40_RE.fullmatch(resolved):
+        raise ValueError(f"Unable to resolve {label} git ref to a 40-hex commit SHA: {ref!r}")
+    return resolved
 
 
-def _git_diff_stat(repo_root: Path, base_sha: str, head_sha: str) -> str:
+def _resolve_explicit_file_ref(repo_root: Path, ref: str, *, label: str) -> str:
+    """Resolve a ref for --changed-file mode to a 40-hex commit SHA; never propagate symbolic refs."""
+    raw = _validate_ref_syntax(ref, label=label)
+    lower = raw.lower()
+    if _HEX40_RE.fullmatch(lower):
+        return lower
     proc = subprocess.run(
-        ["git", "diff", "--stat", f"{base_sha}..{head_sha}"],
+        ["git", "rev-parse", "--verify", "--end-of-options", f"{raw}^{{commit}}"],
         cwd=str(repo_root),
         capture_output=True,
         text=True,
-        check=True,
+        check=False,
+    )
+    resolved = (proc.stdout or "").strip().lower()
+    if proc.returncode == 0 and _HEX40_RE.fullmatch(resolved):
+        return resolved
+    raise ValueError(
+        f"--changed-file requires a 40-hex commit SHA or git-resolvable {label} ref "
+        f"(refusing to propagate symbolic ref {ref!r})"
+    )
+
+
+def _resolve_diff_refs(repo_root: Path, base_sha: str, head_sha: str, *, resolved: bool) -> tuple[str, str]:
+    rb = (
+        base_sha.strip().lower()
+        if (resolved and _HEX40_RE.fullmatch(base_sha.strip().lower()))
+        else _validate_and_resolve_commit_ref(repo_root, base_sha, label="--base")
+    )
+    rh = (
+        head_sha.strip().lower()
+        if (resolved and _HEX40_RE.fullmatch(head_sha.strip().lower()))
+        else _validate_and_resolve_commit_ref(repo_root, head_sha, label="--head")
+    )
+    return rb, rh
+
+
+def _git_changed_files(
+    repo_root: Path,
+    base_sha: str,
+    head_sha: str,
+    *,
+    resolved: bool = False,
+) -> list[str]:
+    resolved_base, resolved_head = _resolve_diff_refs(repo_root, base_sha, head_sha, resolved=resolved)
+    proc = subprocess.run(
+        ["git", "-c", "core.quotePath=false", "diff", "--name-only", "--no-renames", "-z", f"{resolved_base}..{resolved_head}", "--"],
+        cwd=str(repo_root), capture_output=True, text=True, check=True,
+    )
+    return [p for p in proc.stdout.split("\x00") if p]
+
+
+def _git_diff_stat(
+    repo_root: Path,
+    base_sha: str,
+    head_sha: str,
+    *,
+    resolved: bool = False,
+) -> str:
+    resolved_base, resolved_head = _resolve_diff_refs(repo_root, base_sha, head_sha, resolved=resolved)
+    proc = subprocess.run(
+        ["git", "-c", "core.quotePath=false", "diff", "--stat", f"{resolved_base}..{resolved_head}", "--"],
+        cwd=str(repo_root), capture_output=True, text=True, check=True,
     )
     return proc.stdout.strip()
+
+
+def _resolve_default_session_db() -> str:
+    return (
+        os.environ.get("AIMBA_PREFLIGHT_SESSION_DB")
+        or os.environ.get("AIMBA_SESSION_DB")
+        or DEFAULT_SESSION_DB
+    )
+
+
+def check_reusable_owner_receipts(
+    plan: Mapping[str, Any],
+    *,
+    session_db: Path | str | None,
+) -> dict[str, dict[str, Any]]:
+    """Read-only lookup of existing trusted Stage 1 Owner B-K receipts (NEVER writes or creates DB files)."""
+    results: dict[str, dict[str, Any]] = {}
+    if session_db is None or not str(session_db).strip():
+        return results
+    db_path = Path(session_db)
+    r_db = receipts_db_path_for(db_path)
+    base_sha = str(plan.get("base_sha") or "").strip().lower()
+    head_sha = str(plan.get("head_sha") or "").strip().lower()
+    chief_owner = str(plan.get("chief_owner") or "A").strip().upper()
+    plan_repo = plan.get("repo_normalized") or plan.get("repo")
+
+    for key, entry in (plan.get("prompts") or {}).items():
+        if "owner" not in entry:
+            continue
+        oid = str(entry["owner"]).strip().upper()
+        if bool(entry.get("is_chief_owner")) or oid == chief_owner:
+            results[key] = {"reusable": False, "status": "skipped_chief_owner"}
+            continue
+        if not db_path.exists() and not r_db.exists():
+            results[key] = {"reusable": False, "status": "no_receipts_db"}
+            continue
+        hit = find_reusable_owner_approval_in_receipts(
+            db_path,
+            release_sha=head_sha,
+            expected_owner=oid,
+            expected_prompt=str(entry.get("prompt") or ""),
+            owner_prompt_matcher=_owner_prompt_matches,
+            base_sha=base_sha,
+            domain_scope_fingerprint=entry.get("domain_scope_fingerprint"),
+            chief_owner=chief_owner,
+            repo=str(plan_repo) if plan_repo else None,
+        )
+        if hit is None:
+            results[key] = {"reusable": False, "status": "miss"}
+        else:
+            approval, via = hit
+            results[key] = {
+                "reusable": True,
+                "status": "hit",
+                "session_id": approval.session_id,
+                "verdict": approval.verdict,
+                "via": via,
+            }
+    return results
 
 
 def build_preflight_plan(
@@ -75,21 +238,36 @@ def build_preflight_plan(
     diff_summary: str = "",
     layer: str = "both",
     config: Mapping[str, Any] | None = None,
-    strict_orphans: bool = True,
+    strict_orphans: bool = False,
+    trusted_ref: str | None = None,
 ) -> dict[str, Any]:
-    """Build exact Layer 1 and/or Layer 2 slim prompts plus owner/orphan diagnostics."""
+    """Build exact Layer 1 and/or Layer 2 slim prompts aligned 100% with release-train reuse."""
     cfg = dict(config) if config is not None else load_release_owners(DEFAULT_CONFIG_PATH)
+    norm_repo = normalize_repo_id(repo)
+    if norm_repo is None:
+        raise ValueError(f"Invalid repository identifier: {repo!r}")
     files = list(changed_files)
+    norm_base = base_sha.strip().lower()
+    norm_head = head_sha.strip().lower()
+    effective_trusted_ref = (
+        trusted_ref.strip() if (trusted_ref and trusted_ref.strip()) else norm_base
+    )
     orphans = find_orphan_paths(files, cfg)
     impacted_owners, chief_owner = resolve_impacted_owners(files, cfg)
+    chief_upper = str(chief_owner or "A").strip().upper()
+    include_layer2 = layer in ("2", "both")
+    orphan_fallback_owner = (
+        chief_upper if (include_layer2 and orphans and not strict_orphans) else None
+    )
+    owners_map = cfg.get("owners") or {}
 
     prompts: dict[str, dict[str, Any]] = {}
     if layer in ("1", "both"):
         l1 = build_pr_review_prompt(
             repo=repo,
             pr_number=pr_number,
-            base_sha=base_sha,
-            head_sha=head_sha,
+            base_sha=norm_base,
+            head_sha=norm_head,
             changed_files=files,
             pr_title=pr_title,
             impacted_owners=impacted_owners,
@@ -100,41 +278,149 @@ def build_preflight_plan(
             "bytes": len(l1.encode("utf-8")),
         }
 
-    if layer in ("2", "both"):
-        for oid in impacted_owners:
+    owner_ids_for_plan: list[str] = list(impacted_owners) if include_layer2 else []
+    if include_layer2 and orphan_fallback_owner and orphan_fallback_owner not in owner_ids_for_plan:
+        owner_ids_for_plan.append(orphan_fallback_owner)
+
+    if owner_ids_for_plan:
+        has_non_chief = any(
+            not (
+                str(oid).strip().upper() == chief_upper
+                or bool((owners_map.get(oid) or {}).get("is_chief_owner"))
+            )
+            for oid in owner_ids_for_plan
+        )
+        raw_diff_entries = (
+            collect_git_raw_diff_entries(repo_root, norm_base, norm_head)
+            if has_non_chief
+            else None
+        )
+        for oid in owner_ids_for_plan:
+            oid_upper = str(oid).strip().upper()
+            spec = owners_map.get(oid, {})
+            is_chief = (oid_upper == chief_upper) or bool(spec.get("is_chief_owner"))
+            is_orphan_fallback = orphan_fallback_owner is not None and oid_upper == orphan_fallback_owner
+            scope_fp = (
+                None
+                if (is_chief or raw_diff_entries is None)
+                else compute_owner_domain_scope_fingerprint(
+                    repo_root,
+                    oid_upper,
+                    cfg,
+                    base_sha=norm_base,
+                    release_sha=norm_head,
+                    changed_files=files,
+                    repo=norm_repo,
+                    raw_diff_entries=raw_diff_entries,
+                )
+            )
             l2 = build_owner_review_prompt(
                 repo_root,
-                oid,
+                oid_upper,
                 cfg,
                 release_branch=release_branch,
-                release_sha=head_sha,
+                release_sha=norm_head,
                 pr_numbers=(pr_number,),
                 changed_files=files,
                 diff_summary=diff_summary,
+                trusted_ref=effective_trusted_ref,
                 impacted_owners=impacted_owners,
-                base_sha=base_sha,
+                domain_scoped=not is_chief,
+                base_sha=norm_base,
                 slim_prompt=True,
+                domain_scope_fingerprint=scope_fp,
+                repo=norm_repo,
             )
-            prompts[f"owner_{oid}"] = {
-                "owner": oid,
+            core_sha = None if is_chief else prompt_core_spec_sha256(l2, release_sha=norm_head)
+            prompts[f"owner_{oid_upper}"] = {
+                "owner": oid_upper,
+                "is_chief_owner": is_chief,
+                "orphan_fallback": is_orphan_fallback,
                 "prompt": l2,
                 "sha256": hashlib.sha256(l2.encode("utf-8")).hexdigest(),
+                "prompt_core_spec_sha256": core_sha,
+                "domain_scope_fingerprint": scope_fp,
+                "domain_scoped": not is_chief,
+                "trusted_ref": effective_trusted_ref,
                 "bytes": len(l2.encode("utf-8")),
             }
 
     return {
         "opt_in": True,
         "repo": repo,
+        "repo_normalized": norm_repo,
         "pr_number": pr_number,
-        "base_sha": base_sha,
-        "head_sha": head_sha,
+        "base_sha": norm_base,
+        "head_sha": norm_head,
+        "trusted_ref": effective_trusted_ref,
         "changed_files_count": len(files),
         "impacted_owners": impacted_owners,
-        "chief_owner": chief_owner,
+        "chief_owner": chief_upper,
         "orphan_paths": orphans,
+        "orphan_fallback_owner": orphan_fallback_owner,
         "orphan_check_passed": (len(orphans) == 0) if strict_orphans else True,
         "prompts": prompts,
     }
+
+
+def _validate_owner_dispatch(
+    *,
+    entry: Mapping[str, Any],
+    prompt_text: str,
+    head_sha: str,
+    chief_owner: str,
+    returncode: int,
+    stdout: str,
+    session_id: str | None,
+) -> dict[str, Any]:
+    """Read-only validation of an Owner dispatch via parse_owner_approval + 11Q (NEVER writes receipts)."""
+    oid = str(entry["owner"]).strip().upper()
+    is_chief = bool(entry.get("is_chief_owner")) or oid == chief_owner
+    if returncode != 0:
+        return {
+            "validation_ok": False,
+            "validation_reason": f"Owner {oid}: eval_cmd exited with status {returncode}",
+            "receipt_persisted": False,
+            "receipt_status": "skipped_nonzero_exit",
+        }
+    if not session_id:
+        return {
+            "validation_ok": False,
+            "validation_reason": f"Owner {oid}: missing verified_conversation_id on stderr (Fail-Closed)",
+            "receipt_persisted": False,
+            "receipt_status": "skipped_missing_session_id",
+        }
+    parsed, reason = parse_owner_approval(
+        stdout,
+        expected_owner=oid,
+        expected_sha=head_sha,
+        expected_session_id=session_id,
+        require_expected_session_id=True,
+        require_eleven_questions=prompt_requires_eleven_questions(prompt_text),
+    )
+    if parsed is None:
+        return {
+            "validation_ok": False,
+            "validation_reason": reason,
+            "receipt_persisted": False,
+            "receipt_status": "skipped_validation_failed",
+        }
+    out: dict[str, Any] = {
+        "validation_ok": True,
+        "validation_reason": reason,
+        "verdict": parsed.verdict,
+        "summary": parsed.summary,
+        "receipt_persisted": False,
+    }
+    if parsed.verdict != "APPROVE":
+        out["receipt_status"] = "skipped_non_approve"
+        return out
+    if is_chief:
+        out["receipt_status"] = "skipped_chief_owner"
+        return out
+    # Authoritative receipts may only be persisted by trusted dispatchers (chatgpt_eval_dispatch / Gemini bridge).
+    out["receipt_status"] = "read_only_not_persisted"
+    return out
 
 
 def dispatch_preflight_prompts(
@@ -142,32 +428,76 @@ def dispatch_preflight_prompts(
     *,
     eval_cmd: str,
     timeout_seconds: int = 900,
+    provider: str | None = None,
+    expected_main_sha: str | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Optional live dispatch of preflight prompts via an external eval command (e.g. so-mcp)."""
+    """Optional live dispatch of preflight prompts via an external eval command (strictly read-only; never writes receipts)."""
     argv = shlex.split(eval_cmd)
     if not argv:
         raise ValueError("eval_cmd must be non-empty")
+    base_sha = str(plan.get("base_sha") or "").strip().lower()
+    head_sha = str(plan.get("head_sha") or "").strip().lower()
+    chief_owner = str(plan.get("chief_owner") or "A").strip().upper()
+    proc_env = dict(os.environ)
+    proc_env.pop("AIMBA_EXPECTED_MAIN_SHA", None)
+    effective_main_sha = (expected_main_sha or "").strip().lower() or base_sha
+    if _HEX40_RE.fullmatch(effective_main_sha):
+        proc_env["AIMBA_EXPECTED_MAIN_SHA"] = effective_main_sha
+    proc_env["AIMBA_EVAL_PROVIDER"] = _resolve_eval_provider(provider, env=proc_env)
+
     outputs: dict[str, dict[str, Any]] = {}
     for key, entry in (plan.get("prompts") or {}).items():
+        prompt_text = str(entry["prompt"])
         proc = subprocess.run(
             argv,
-            input=str(entry["prompt"]),
+            input=prompt_text,
             capture_output=True,
             text=True,
             timeout=timeout_seconds,
             check=False,
+            env=proc_env,
         )
-        outputs[key] = {
+        m_sid = _DISPATCH_SESSION_RE.search(proc.stderr or "")
+        sid = m_sid.group(1) if m_sid else None
+        result: dict[str, Any] = {
             "returncode": proc.returncode,
             "stdout": proc.stdout,
             "stderr": proc.stderr[:2000],
+            "verified_conversation_id": sid,
+            "receipt_persisted": False,
         }
+        if "owner" in entry:
+            result.update(
+                _validate_owner_dispatch(
+                    entry=entry,
+                    prompt_text=prompt_text,
+                    head_sha=head_sha,
+                    chief_owner=chief_owner,
+                    returncode=proc.returncode,
+                    stdout=proc.stdout,
+                    session_id=sid,
+                )
+            )
+        outputs[key] = result
     return outputs
+
+
+def _dispatch_succeeded(dispatch_results: Mapping[str, Mapping[str, Any]]) -> bool:
+    if not dispatch_results:
+        return False
+    for entry in dispatch_results.values():
+        if entry.get("returncode") != 0:
+            return False
+        if "validation_ok" in entry and (
+            not entry.get("validation_ok") or entry.get("verdict") != "APPROVE"
+        ):
+            return False
+    return True
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Opt-in self-service PR preflight CLI (reuses exact release-train prompt builders)."
+        description="Opt-in self-service PR preflight CLI (reuses exact release-train prompt builders & receipts)."
     )
     parser.add_argument("--repo", default="oahcom/AiMemoryBrainArchitecture")
     parser.add_argument("--repo-root", default=str(Path(__file__).resolve().parents[2]))
@@ -178,43 +508,80 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--changed-file", action="append", default=[], help="Explicit changed file (repeatable)")
     parser.add_argument("--layer", choices=("1", "2", "both"), default="both")
     parser.add_argument("--config", default=str(DEFAULT_CONFIG_PATH))
-    parser.add_argument("--allow-orphan-paths", action="store_true")
+    parser.add_argument("--trusted-ref", default=None, help="Trusted Git ref for baseline prompts (default: --base)")
+    parser.add_argument("--strict-orphans", action="store_true", help="Fail closed on unmapped paths instead of safe fallback to Chief Owner A")
+    parser.add_argument("--allow-orphan-paths", action="store_true", help="Deprecated no-op (safe fallback to Chief Owner A is now the default)")
     parser.add_argument("--dispatch", action="store_true", help="Dispatch prompts via --eval-cmd")
     parser.add_argument("--eval-cmd", default="", help="Stateless command reading prompt on stdin")
+    parser.add_argument(
+        "--provider", choices=VALID_EVAL_PROVIDERS, default=None,
+        help="Eval provider injected as AIMBA_EVAL_PROVIDER on --dispatch (default: inherit AIMBA_EVAL_PROVIDER if set, else gemini_with_chatgpt_fallback)",
+    )
+    parser.add_argument(
+        "--session-db", default=_resolve_default_session_db(),
+        help="Read-only path to so-mcp SQLite DB for checking reusable Stage 1 Owner receipts (never written)",
+    )
     parser.add_argument("--include-prompts", action="store_true", help="Include full prompt text in JSON output")
     args = parser.parse_args(argv)
+    if args.strict_orphans and args.allow_orphan_paths:
+        print("ERROR: --strict-orphans and --allow-orphan-paths are mutually exclusive", file=sys.stderr)
+        return 2
 
     repo_root = Path(args.repo_root).resolve()
-    changed_files = list(args.changed_file) if args.changed_file else _git_changed_files(repo_root, args.base, args.head)
-    diff_summary = "" if args.changed_file else _git_diff_stat(repo_root, args.base, args.head)
+    try:
+        resolved_provider = _resolve_eval_provider(args.provider)
+        if args.trusted_ref is not None:
+            _validate_ref_syntax(args.trusted_ref, label="--trusted-ref")
+        if args.changed_file:
+            base_sha = _resolve_explicit_file_ref(repo_root, args.base, label="--base")
+            head_sha = _resolve_explicit_file_ref(repo_root, args.head, label="--head")
+            changed_files = list(args.changed_file)
+            diff_summary = ""
+        else:
+            base_sha = _validate_and_resolve_commit_ref(repo_root, args.base, label="--base")
+            head_sha = _validate_and_resolve_commit_ref(repo_root, args.head, label="--head")
+            changed_files = _git_changed_files(repo_root, base_sha, head_sha, resolved=True)
+            diff_summary = _git_diff_stat(repo_root, base_sha, head_sha, resolved=True)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
     cfg = load_release_owners(Path(args.config))
 
     plan = build_preflight_plan(
         repo=args.repo,
         repo_root=repo_root,
         pr_number=args.pr,
-        base_sha=args.base,
-        head_sha=args.head,
+        base_sha=base_sha,
+        head_sha=head_sha,
         changed_files=changed_files,
         pr_title=args.title,
         diff_summary=diff_summary,
         layer=args.layer,
         config=cfg,
-        strict_orphans=not args.allow_orphan_paths,
+        strict_orphans=bool(args.strict_orphans),
+        trusted_ref=args.trusted_ref,
     )
+    plan["eval_provider"] = resolved_provider
+    plan["reusable_receipts"] = check_reusable_owner_receipts(plan, session_db=args.session_db)
 
+    dispatch_ok = True
     if args.dispatch:
         if not args.eval_cmd.strip():
             print("ERROR: --eval-cmd is required with --dispatch", file=sys.stderr)
             return 2
-        plan["dispatch_results"] = dispatch_preflight_prompts(plan, eval_cmd=args.eval_cmd)
+        plan["dispatch_results"] = dispatch_preflight_prompts(
+            plan,
+            eval_cmd=args.eval_cmd,
+            provider=resolved_provider,
+        )
+        dispatch_ok = _dispatch_succeeded(plan["dispatch_results"])
 
     if not args.include_prompts:
         for entry in plan["prompts"].values():
             entry.pop("prompt", None)
 
     print(json.dumps(plan, ensure_ascii=False, indent=2))
-    return 0 if plan["orphan_check_passed"] else 1
+    return 0 if (plan["orphan_check_passed"] and dispatch_ok) else 1
 
 
 if __name__ == "__main__":

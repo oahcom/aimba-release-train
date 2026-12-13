@@ -215,5 +215,57 @@ class TestBoardingEvalDecomposition(unittest.TestCase):
         self.assertEqual(action_draft, "Mark PR #42 ready for review, then rerun preflight.")
 
 
+
+class TestOpsProductionComplexityAndLineBudgets(unittest.TestCase):
+    """AST complexity, nesting depth, and line-budget gate for scripts/ops/ production modules."""
+
+    def test_ops_production_modules_under_600_lines_cc20_depth3(self) -> None:
+        import ast
+
+        ops_dir = _CI_DIR.parent / "ops"
+        prod_files = sorted(p for p in ops_dir.glob("*.py") if not p.name.startswith("test_"))
+        self.assertGreaterEqual(len(prod_files), 3, "Expected split scripts/ops/ production modules")
+
+        control_nodes = (ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith, ast.Try)
+
+        def calc_cc(node: ast.AST) -> int:
+            cc = 1
+            for n in ast.walk(node):
+                if isinstance(n, (ast.If, ast.For, ast.AsyncFor, ast.While, ast.ExceptHandler, ast.IfExp)):
+                    cc += 1
+                elif isinstance(n, ast.BoolOp):
+                    cc += len(n.values) - 1
+                elif isinstance(n, ast.comprehension):
+                    cc += 1 + len(n.ifs)
+            return cc
+
+        def calc_depth(node: ast.AST, current: int = 0) -> int:
+            best = current
+            for child in ast.iter_child_nodes(node):
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    continue
+                inc = 1 if isinstance(child, control_nodes) else 0
+                best = max(best, calc_depth(child, current + inc))
+            return best
+
+        line_violations: List[Tuple[str, int]] = []
+        fn_violations: List[Tuple[str, str, int, int]] = []
+        for py in prod_files:
+            src = py.read_text(encoding="utf-8")
+            line_count = len(src.splitlines())
+            if line_count >= 600:
+                line_violations.append((py.name, line_count))
+            tree = ast.parse(src, filename=str(py))
+            for n in ast.walk(tree):
+                if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    cc = calc_cc(n)
+                    depth = calc_depth(n)
+                    if cc > 20 or depth > 3:
+                        fn_violations.append((py.name, n.name, cc, depth))
+
+        self.assertEqual(line_violations, [], f"scripts/ops/ files >= 600 lines: {line_violations}")
+        self.assertEqual(fn_violations, [], f"scripts/ops/ functions violating CC<=20/Depth<=3: {fn_violations}")
+
+
 if __name__ == "__main__":
     unittest.main()

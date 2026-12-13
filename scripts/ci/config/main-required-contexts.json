@@ -18,7 +18,7 @@
     },
     {
       "effective_from": "2026-12-04T00:00:00Z",
-      "effective_until": null,
+      "effective_until": "2026-12-13T00:00:00Z",
       "expected_app_id": 15368,
       "source": "Observed main branch required-context snapshot from GraphQL repository.branchProtectionRules (pattern main); the set of three was re-verified at 2026-12-01T14:50:00Z for AID-2026-565 with requiresStatusChecks=true and requiresStrictStatusChecks=false. The 2026-12-01 AID-2026-600 record named GOV-DOC-002 metadata checks for the third context; the platform requires GOV-DOC-001 structural checks. Re-observed at 2026-12-03 with an Administration-authorized GET /branches/main/protection: the platform requires a fourth context, \"Test reachability\", so the snapshot records four. Re-observed on 2026-12-04 via GET /branches/main/protection (HTTP 200): the platform requires six contexts, adding \"crate-layering\" and \"rt-gates\" to the previously recorded four. The observation date does not establish the exact time at which either additional context became effective.",
       "note": "This is an explicitly bounded observational inventory, not an authoritative GitHub branch-protection or ruleset declaration. Do not infer required contexts from Check Runs present on a PR head. This snapshot is strictly compared as a set against the platform-observed required contexts by scripts/ci/check_required_context_drift.py.",
@@ -29,6 +29,18 @@
         "crate-layering",
         "rt-gates",
         "rust-workspace-test"
+      ]
+    },
+    {
+      "effective_from": "2026-12-13T00:00:00Z",
+      "effective_until": null,
+      "expected_app_id": 15368,
+      "source": "Updated on 2026-12-13 for pure-architecture cutover: retired the three Rust workspace checks (crate-layering, rt-gates, rust-workspace-test), leaving the three pure-architecture required contexts with app_id=15368.",
+      "note": "This is an explicitly bounded observational inventory, not an authoritative GitHub branch-protection or ruleset declaration. Do not infer required contexts from Check Runs present on a PR head. This snapshot is strictly compared as a set against the platform-observed required contexts by scripts/ci/check_required_context_drift.py.",
+      "contexts": [
+        "BMCP conformance suite (hard gate)",
+        "GOV-DOC-001 structural checks",
+        "Test reachability"
       ]
     }
   ]

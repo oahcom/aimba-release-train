@@ -9,14 +9,15 @@ import sys
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
-sys.modules.setdefault("release_train_integration_evidence", sys.modules[__name__])
-sys.modules.setdefault("scripts.ci.release_train_integration_evidence", sys.modules[__name__])
-
 _CI_DIR = str(Path(__file__).resolve().parent)
 if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
+sys.modules.setdefault("release_train_integration_evidence", sys.modules[__name__])
+sys.modules.setdefault("scripts.ci.release_train_integration_evidence", sys.modules[__name__])
+
 from release_train_common import extract_comment_body as _comment_body
+from release_train_evidence import evidence_sha_matches, format_review_evidence_marker, is_valid_evidence_sha, iter_review_evidence_markers
 
 _HEX40 = re.compile(r"^[0-9a-fA-F]{40}$")
 _HEX_PREFIX = re.compile(r"^[0-9a-fA-F]{12,39}$")
@@ -179,6 +180,29 @@ def _resolve_evidence_sha(raw: str, repo_dir: str) -> str | None:
     return value if _HEX40.fullmatch(value) else None
 
 
+def _collect_rebased_evidence_candidates(comments: Sequence[Any], head_sha: str) -> tuple[list[tuple[str, str]], bool]:
+    cands: list[tuple[str, str]] = []
+    ordered = sorted(enumerate(comments or []), key=lambda pair: (_comment_time(pair[1]), pair[0]), reverse=True)
+    for _, comment in ordered:
+        for raw, marker in iter_review_evidence_markers(_comment_body(comment), pattern=_MARKER):
+            raw_sha = str(marker.get("head_sha") or "")
+            seen: set[str] = set()
+            if is_valid_evidence_sha(raw_sha):
+                cands.append((raw, raw_sha))
+                seen.add(raw_sha.lower())
+            for k in ("tree_identical_rebase_from", "tree_identical_merge_from"):
+                p = marker.get(k)
+                if isinstance(p, str) and _HEX40.fullmatch(p) and p.lower() not in seen:
+                    cands.append((format_review_evidence_marker({**marker, "head_sha": p.lower()}), p.lower()))
+                    seen.add(p.lower())
+    return cands, any(evidence_sha_matches(str(head_sha or ""), s, case_insensitive=True) for _, s in cands)
+
+
+def _with_detail(prefix: str, proc: subprocess.CompletedProcess[str]) -> str:
+    detail = (proc.stderr or proc.stdout).strip()
+    return f"{prefix}: {detail}" if detail else prefix
+
+
 def _invoke_review_verifier(
     review_verifier: Callable[..., tuple[bool, str]],
     comments: Sequence[str],
@@ -207,6 +231,66 @@ def _invoke_review_verifier(
         if accepts_ts:
             kwargs["commit_timestamp"] = commit_timestamp
     return review_verifier(comments, sha, **kwargs)
+
+
+def _verify_rebased_candidate(
+    marker: str,
+    raw_sha: str,
+    c_sha: str,
+    rv: Callable[..., tuple[bool, str]],
+    sv: Any,
+    pr_num: int,
+    repo: str,
+    rdir: str,
+    fc: Any,
+    commit_timestamp: str | None = None,
+) -> tuple[bool, str]:
+    ev_sha = _resolve_evidence_sha(raw_sha, rdir)
+    if not ev_sha:
+        return False, f"review evidence commit {raw_sha[:12]} is unavailable or ambiguous"
+    try:
+        valid, rr = _invoke_review_verifier(
+            rv, [marker], ev_sha, session_verifier=sv,
+            pr_number=pr_num, repo=repo, integration_commit_sha=c_sha,
+            commit_timestamp=commit_timestamp,
+        )
+    except Exception as exc:
+        return False, f"review verification error: {exc}"
+    if not valid:
+        return False, rr
+    try:
+        rev, itg = _ensure_commit(ev_sha, rdir, fc), _ensure_commit(c_sha, rdir, fc)
+        if not rev or not itg:
+            return False, "reviewed or integrated commit object is unavailable"
+        if not _has_parent(rev, rdir):
+            return False, "reviewed evidence commit has no parent commit"
+        parent = _single_parent(itg, rdir)
+        if not parent:
+            return False, "integrated commit is not a single-parent commit"
+        if not _ensure_commit(parent, rdir, fc):
+            return False, "integrated commit parent object is unavailable"
+        br = _git(rdir, "merge-base", parent, rev)
+        if br.returncode != 0:
+            return False, _with_detail("reviewed and integrated histories have no merge base", br)
+        base = br.stdout.strip().lower()
+        if not _HEX40.fullmatch(base):
+            return False, "git merge-base returned an invalid base SHA"
+        ensure_git_supports_merge_tree_base(rdir)
+        mt = _git(rdir, "merge-tree", "--write-tree", f"--merge-base={base}", parent, rev)
+        if mt.returncode != 0:
+            return False, _with_detail("rebase tree verification failed: merge-tree reported a conflict", mt)
+        tl = mt.stdout.splitlines()
+        if not tl:
+            return False, "rebase tree verification failed: merge-tree returned no tree SHA"
+        target = _git(rdir, "rev-parse", "--verify", f"{itg}^{{tree}}")
+        if target.returncode != 0:
+            return False, "integrated commit tree object is unavailable"
+        tree = tl[0].strip().lower()
+        if _HEX40.fullmatch(tree) and tree == target.stdout.strip().lower():
+            return True, "verified_via=rebase_tree_equivalence"
+        return False, "rebase tree mismatch: reviewed changes do not reproduce the integrated commit tree"
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return False, "rebase tree verification failed due to a git execution error"
 
 
 def verify_rebased_review_evidence(
@@ -244,123 +328,17 @@ def verify_rebased_review_evidence(
     except Exception as exc:
         reason = f"head evidence verification error: {exc}"
 
-    candidates: list[tuple[str, str]] = []
-    ordered = sorted(
-        enumerate(comments or []),
-        key=lambda pair: (_comment_time(pair[1]), pair[0]),
-        reverse=True,
-    )
-    for _, comment in ordered:
-        body = _comment_body(comment)
-        for match in _MARKER.finditer(body):
-            try:
-                marker = json.loads(match.group(1))
-            except (TypeError, json.JSONDecodeError):
-                continue
-            if not isinstance(marker, dict):
-                continue
-            raw_sha = str(marker.get("head_sha") or "")
-            seen_in_marker: set[str] = set()
-            if _HEX40.fullmatch(raw_sha) or _HEX_PREFIX.fullmatch(raw_sha):
-                candidates.append((match.group(0), raw_sha))
-                seen_in_marker.add(raw_sha.lower())
-            for ptr_key in ("tree_identical_rebase_from", "tree_identical_merge_from"):
-                ptr_sha = marker.get(ptr_key)
-                if (
-                    isinstance(ptr_sha, str)
-                    and _HEX40.fullmatch(ptr_sha)
-                    and ptr_sha.lower() not in seen_in_marker
-                ):
-                    rebound = dict(marker)
-                    rebound["head_sha"] = ptr_sha.lower()
-                    candidates.append((
-                        f"<!-- AIMBA_REVIEW_EVIDENCE: {json.dumps(rebound, ensure_ascii=False)} -->",
-                        ptr_sha.lower(),
-                    ))
-                    seen_in_marker.add(ptr_sha.lower())
-
-    head_lower = str(head_sha or "").lower()
-    head_matched = bool(head_lower) and any(
-        head_lower == raw_sha.lower() or head_lower.startswith(raw_sha.lower())
-        for _, raw_sha in candidates
-    )
+    candidates, head_matched = _collect_rebased_evidence_candidates(comments, head_sha)
     head_failure_reason = str(reason or "") if head_matched else ""
 
     for marker, raw_sha in candidates:
-        ev_sha = _resolve_evidence_sha(raw_sha, repo_dir)
-        if not ev_sha:
-            reason = f"review evidence commit {raw_sha[:12]} is unavailable or ambiguous"
-            continue
-        try:
-            valid, review_reason = _invoke_review_verifier(
-                review_verifier, [marker], ev_sha, session_verifier=session_verifier,
-                pr_number=pr_number, repo=repo, integration_commit_sha=commit_sha,
-                commit_timestamp=commit_timestamp,
-            )
-        except Exception as exc:
-            review_reason = f"review verification error: {exc}"
-            valid = False
-        if not valid:
-            reason = review_reason
-            continue
-
-        try:
-            reviewed = _ensure_commit(ev_sha, repo_dir, fetch_commit)
-            integrated = _ensure_commit(commit_sha, repo_dir, fetch_commit)
-            if not reviewed or not integrated:
-                reason = "reviewed or integrated commit object is unavailable"
-                continue
-            if not _has_parent(reviewed, repo_dir):
-                reason = "reviewed evidence commit has no parent commit"
-                continue
-            parent = _single_parent(integrated, repo_dir)
-            if not parent:
-                reason = "integrated commit is not a single-parent commit"
-                continue
-            if not _ensure_commit(parent, repo_dir, fetch_commit):
-                reason = "integrated commit parent object is unavailable"
-                continue
-            base_result = _git(repo_dir, "merge-base", parent, reviewed)
-            if base_result.returncode != 0:
-                detail = (base_result.stderr or base_result.stdout).strip()
-                reason = "reviewed and integrated histories have no merge base"
-                if detail:
-                    reason += f": {detail}"
-                continue
-            base = base_result.stdout.strip().lower()
-            if not _HEX40.fullmatch(base):
-                reason = "git merge-base returned an invalid base SHA"
-                continue
-            ensure_git_supports_merge_tree_base(repo_dir)
-            merged_tree = _git(
-                repo_dir, "merge-tree", "--write-tree",
-                f"--merge-base={base}", parent, reviewed,
-            )
-            if merged_tree.returncode != 0:
-                detail = (merged_tree.stderr or merged_tree.stdout).strip()
-                reason = "rebase tree verification failed: merge-tree reported a conflict"
-                if detail:
-                    reason += f": {detail}"
-                continue
-            tree_lines = merged_tree.stdout.splitlines()
-            if not tree_lines:
-                reason = "rebase tree verification failed: merge-tree returned no tree SHA"
-                continue
-            tree = tree_lines[0].strip().lower()
-            target = _git(repo_dir, "rev-parse", "--verify", f"{integrated}^{{tree}}")
-            if target.returncode != 0:
-                reason = "integrated commit tree object is unavailable"
-                continue
-            target_tree = target.stdout.strip().lower()
-            if _HEX40.fullmatch(tree) and tree == target_tree:
-                return True, "verified_via=rebase_tree_equivalence", "rebase_tree_equivalence"
-            reason = (
-                "rebase tree mismatch: reviewed changes do not reproduce "
-                "the integrated commit tree"
-            )
-        except (OSError, subprocess.SubprocessError, ValueError):
-            reason = "rebase tree verification failed due to a git execution error"
-            continue
+        ok_rebase, rebase_reason = _verify_rebased_candidate(
+            marker, raw_sha, commit_sha, review_verifier, session_verifier,
+            pr_number, repo, repo_dir, fetch_commit, commit_timestamp=commit_timestamp,
+        )
+        if ok_rebase:
+            return True, rebase_reason, "rebase_tree_equivalence"
+        reason = rebase_reason
     final_reason = str(reason or "no valid review evidence")
     if head_failure_reason and head_failure_reason not in final_reason:
         final_reason = f"head_sha review failed: {head_failure_reason}; fallback failed: {final_reason}"

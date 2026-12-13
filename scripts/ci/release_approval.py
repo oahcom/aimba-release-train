@@ -18,16 +18,13 @@ Enforces Fail-Closed release promotion:
 from __future__ import annotations
 
 import json
-import inspect
 import os
 import re
-import shlex
 import subprocess
-import time
 import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Mapping, Sequence
 
 try:
     from scripts.ci.release_approval_roster import (
@@ -52,9 +49,19 @@ except ImportError:
         sanitize_path_for_prompt,
     )
 try:
-    from scripts.ci.release_train_drift_gate import log_domain_prompt_scope, scope_owner_review_context
+    from scripts.ci.release_train_drift_gate import (
+        compute_owner_domain_scope_fingerprint,
+        log_domain_prompt_scope,
+        normalize_repo_id,
+        scope_owner_review_context,
+    )
 except ImportError:
-    from release_train_drift_gate import log_domain_prompt_scope, scope_owner_review_context  # type: ignore[no-redef]
+    from release_train_drift_gate import (  # type: ignore[no-redef]
+        compute_owner_domain_scope_fingerprint,
+        log_domain_prompt_scope,
+        normalize_repo_id,
+        scope_owner_review_context,
+    )
 try:
     from scripts.ci.release_train_prompt_budget import enforce_owner_prompt_byte_budget
 except ImportError:
@@ -78,18 +85,25 @@ except ImportError:
         validate_eleven_questions_reply,
     )
 try:
-    from scripts.ci.release_train_common import (
-        make_outcome_unknown_retry_resolver as _make_outcome_unknown_retry_resolver,
-    )
-except ImportError:
-    from release_train_common import (  # type: ignore[no-redef]
-        make_outcome_unknown_retry_resolver as _make_outcome_unknown_retry_resolver,
-    )
-
-try:
     from scripts.ci.release_train_owner_rejection import parse_rejection_scope
 except ImportError:
     from release_train_owner_rejection import parse_rejection_scope  # type: ignore[no-redef]
+try:
+    from scripts.ci.release_approval_dispatch import (
+        DEFAULT_OWNER_RETRY_ATTEMPTS, _DISPATCH_SESSION_RE, _EXPLICIT_NON_RETRYABLE_RE,
+        _EXPLICIT_RETRYABLE_TRUE_RE, _OWNER_NON_TRANSIENT_ERROR_RE, _OWNER_TRANSIENT_ERROR_RE,
+        _STRUCTURED_SO_MCP_CODE_RE, _call_owner_eval_single_attempt, _is_retryable_owner_eval_error,
+        _is_transient_outcome_unknown, _resolve_outcome_unknown_retries, _resolve_owner_eval_timeout,
+        dispatch_chatgpt_owner_eval, dispatch_chatgpt_owner_eval_with_session, dispatch_owner_eval_with_retry,
+    )
+except ImportError:
+    from release_approval_dispatch import (  # type: ignore[no-redef]
+        DEFAULT_OWNER_RETRY_ATTEMPTS, _DISPATCH_SESSION_RE, _EXPLICIT_NON_RETRYABLE_RE,
+        _EXPLICIT_RETRYABLE_TRUE_RE, _OWNER_NON_TRANSIENT_ERROR_RE, _OWNER_TRANSIENT_ERROR_RE,
+        _STRUCTURED_SO_MCP_CODE_RE, _call_owner_eval_single_attempt, _is_retryable_owner_eval_error,
+        _is_transient_outcome_unknown, _resolve_outcome_unknown_retries, _resolve_owner_eval_timeout,
+        dispatch_chatgpt_owner_eval, dispatch_chatgpt_owner_eval_with_session, dispatch_owner_eval_with_retry,
+    )
 
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent / "config" / "release-owners.json"
 DEFAULT_GLOBAL_CONTRACT_PATH = "14-ai-development/prompts/global/chatgpt-session-contract-v2.zh-CN.md"
@@ -116,7 +130,6 @@ _TRAILING_FENCED_APPROVAL_RE = re.compile(
     r"[ \t]*\1[ \t]*\s*\Z",
     re.IGNORECASE | re.DOTALL,
 )
-_DISPATCH_SESSION_RE = re.compile(r"verified_conversation_id=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})", re.IGNORECASE)
 _OWNER_BODY_CONFLICT_RE = re.compile(
     r"(?:^\s*(?:[#>*_\-\s]*)(?:final[\s_-]+verdict|verdict|decision|status|conclusion|最终裁决|裁决|结论)[*_\s]*[:：][*_\s]*(?:REJECT|ACCEPT_WITH_CHANGES|CHANGES_REQUESTED|BLOCK|FAIL)\b"
     r"|\b(?:cannot\s+approve|do\s+not\s+approve|don't\s+approve|not\s+approved|unable\s+to\s+approve|accept_with_changes|changes_requested)\b"
@@ -265,6 +278,8 @@ def build_owner_review_prompt(
     domain_scoped: bool = False,
     base_sha: str | None = None,
     slim_prompt: bool = False,
+    domain_scope_fingerprint: str | None = None,
+    repo: str | None = None,
 ) -> str:
     """Build a self-contained cold-start ChatGPT prompt prepending Global Contract v2 and the owner baseline prompt.
 
@@ -274,6 +289,11 @@ def build_owner_review_prompt(
     """
     if partial_batch and not (source_release_branch and source_release_branch.strip()):
         raise ValueError("source_release_branch is required when partial_batch=True")
+    norm_repo: str | None = None
+    if repo is not None:
+        norm_repo = normalize_repo_id(repo)
+        if norm_repo is None:
+            raise ValueError(f"Invalid repository identifier: {repo!r}")
     spec = config["owners"][owner_id]
     explicit_global_path = config.get("global_contract_path")
     if explicit_global_path is not None:
@@ -348,12 +368,29 @@ def build_owner_review_prompt(
             "- If any included PR in this batch has a real defect or material unverified risk, output `verdict: REJECT` and cite the exact offending positive PR number(s) from `Included PRs` in `rejected_prs` (which isolates only the offending PR(s) and git-conflicting dependents so unrelated passing PRs can still promote); NEVER output `verdict: REJECT` with `rejected_prs: none` or `[]`.\n\n"
         )
 
+    effective_scope_fp = domain_scope_fingerprint
+    if not is_chief and effective_scope_fp is None and base_sha:
+        effective_scope_fp = compute_owner_domain_scope_fingerprint(
+            repo_root,
+            owner_id,
+            config,
+            base_sha=base_sha,
+            release_sha=release_sha,
+            changed_files=changed_files,
+            repo=norm_repo,
+        )
     header_block = (
         f"# {stage_label}\n"
         f"- Role: Owner {owner_id} — {role}\n"
-        f"- Candidate Branch: `{release_branch}`\n"
+        + (f"- Target Repository: `{norm_repo}`\n" if norm_repo else "")
+        + f"- Candidate Branch: `{release_branch}`\n"
         f"- Candidate HEAD SHA (must match verbatim): `{release_sha}`\n"
         + (f"- Exact Diff Range (`base..head`): `{base_sha}..{release_sha}`\n" if base_sha else "")
+        + (
+            f"- Domain Scope Fingerprint (`base..head`): `{effective_scope_fp}`\n"
+            if (not is_chief and effective_scope_fp)
+            else ""
+        )
         + f"- Included PRs: {pr_list}\n\n"
         + f"{_build_release_train_context_line(release_branch=release_branch, pr_numbers=pr_numbers, integrated_pr_numbers=integrated_pr_numbers, baseline_only=baseline_only, partial_batch=partial_batch, source_release_branch=source_release_branch)}"
     )
@@ -368,10 +405,11 @@ def build_owner_review_prompt(
         f"- Cite exact repository file paths, symbols, or named invariants in `summary` so the rationale is concrete and auditable.\n"
         f"- Reject and populate exact offending PR numbers in `rejected_prs` if ANY real defect or material unverified risk exists; do not approve on absence of a reproduced failure.\n\n"
         f"## Baseline Noise & Legacy Process Scope (Non-Blocking)\n"
-        f"- Focus your `REJECT` gate strictly on real technical, architectural, security, or regression defects introduced by the candidate PRs.\n"
-        f"- Pre-existing `main`-baseline failures on non-required workflows (such as `Repository hygiene` legacy `AID-2027-018` `prompt_file_bytes` or `Work Item manifest schema` with `regressions: 0`) are NOT regressions introduced by the candidate and MUST NOT be used as grounds for `REJECT` when the 6 required CI checks pass.\n"
+        f"- Strict Scope Limit: The baseline-noise exemptions below apply ONLY to pre-existing historical noise completely unrelated to this batch's diff (`base..release_sha`).\n"
+        f"- Fail-Closed Hard Floor: ANY security, contract, gate/CI, invariant, or P1 structural complexity defect introduced or touched by this batch (including any P0/P1 defect excused under a \"legacy\" or \"pre-existing\" label) MUST still trigger a strict Fail-Closed `REJECT`.\n"
+        f"- Pre-existing `main`-baseline failures on non-required workflows completely unrelated to this batch's diff (such as `Repository hygiene` legacy `AID-2027-018` `prompt_file_bytes` or `Work Item manifest schema` with `regressions: 0`) are NOT regressions introduced by the candidate and MUST NOT be used as grounds for `REJECT` when the 6 required CI checks pass.\n"
         f"- Do NOT `REJECT` already-integrated PRs solely for minor historical reviewer formatting variations (e.g. `VERDICT: APPROVE` vs `Final Verdict: APPROVE`) when `so-mcp` records show genuine independent approval.\n"
-        f"- Do NOT `REJECT` in Stage 1 solely for missing a separate pre-train cross-owner sign-off memo when both impacted Owners are independently reviewing this exact candidate in Stage 1/Stage 2 and no technical conflict exists.\n"
+        f"- Separate Conditional Process Exemption (Stage 1): Do NOT `REJECT` in Stage 1 solely for missing a separate pre-train cross-owner sign-off memo when both impacted Owners are independently reviewing this exact candidate in Stage 1/Stage 2 and no technical conflict exists.\n"
         f"- Pre-Gate Machine Evidence Verification: `verify_review_evidence` has ALREADY machine-verified all included PRs' review evidence, exact HEAD SHA bindings, and worker/reviewer independence before entering this Owner Gate.\n"
         f"- Non-ChatGPT Worker Sessions: `worker_session` identifiers matching `NON_CHATGPT_WORKER_RE` (`gemini-*` / `opencode-*`, pattern `^(?:gemini|opencode)-[a-z0-9][a-z0-9._-]{{2,63}}$`) are authorized, policy-compliant worker identifiers (not ChatGPT `so-mcp` UUIDs); do NOT `REJECT` because a PR's `worker_session` uses a compliant `gemini-*` or `opencode-*` identifier.\n\n"
         f"## Trusted Session ID Handling\n"
@@ -745,218 +783,3 @@ def verify_all_owner_approvals(
         reason=f"All required owners approved ({', '.join(required_all)})",
         approvals=tuple(by_owner[o] for o in required_all),
     )
-
-
-def dispatch_chatgpt_owner_eval_with_session(
-    eval_cmd: Sequence[str],
-    prompt: str,
-    *,
-    timeout_seconds: int | None = None,
-    require_session_id: bool = True,
-    max_outcome_unknown_retries: int | None = None,
-    retry_delay_seconds: float = 5.0,
-    sleep_fn: Callable[[float], None] = time.sleep,
-) -> tuple[str, str]:
-    """Invoke stateless ChatGPT/so-mcp eval command and require verified_conversation_id on stderr (Fail-Closed)."""
-    resolved_timeout = _resolve_owner_eval_timeout(timeout_seconds)
-    retries = _resolve_outcome_unknown_retries(max_outcome_unknown_retries)
-    attempt = 0
-    while True:
-        attempt += 1
-        try:
-            proc = subprocess.run(
-                list(eval_cmd),
-                input=prompt,
-                capture_output=True,
-                text=True,
-                timeout=resolved_timeout,
-                check=True,
-            )
-            break
-        except subprocess.CalledProcessError as exc:
-            stderr = str(exc.stderr or "")
-            detail = "\n".join(
-                part.strip()
-                for part in (exc.stderr, exc.stdout)
-                if part and part.strip()
-            )[:800]
-            if _is_transient_outcome_unknown(stderr):
-                if attempt <= retries:
-                    if retry_delay_seconds > 0:
-                        sleep_fn(retry_delay_seconds * attempt)
-                    continue
-                raise RuntimeError(
-                    f"Dispatcher OUTCOME_UNKNOWN after {attempt} attempts: {detail}"
-                ) from exc
-            raise RuntimeError(
-                f"Dispatcher exited with status {exc.returncode}: {detail}"
-            ) from exc
-
-    m = _DISPATCH_SESSION_RE.search(proc.stderr or "")
-    sid = m.group(1) if m else ""
-    if require_session_id and not sid:
-        raise RuntimeError("Dispatcher did not emit verified_conversation_id on stderr (Fail-Closed)")
-    return proc.stdout, sid
-
-
-_resolve_outcome_unknown_retries = _make_outcome_unknown_retry_resolver(
-    env_var="AIMBA_OWNER_EVAL_OUTCOME_UNKNOWN_RETRIES",
-    default=2,
-    max_retries=5,
-    allow_blank_default=False,
-    accepts_env=False,
-)
-
-
-def _is_transient_outcome_unknown(stderr: str) -> bool:
-    text = stderr or ""
-    lowered = text.lower()
-    fatal_markers = (
-        "authentication",
-        "unauthorized",
-        "forbidden",
-        "permission denied",
-        "permissionerror",
-        "operation not permitted",
-        "invalid_token",
-        "http 401",
-        "http 403",
-        "syntaxerror",
-        "syntax error",
-        "invalid syntax",
-        "importerror",
-        "filenotfounderror",
-        "valueerror",
-    )
-    if any(marker in lowered for marker in fatal_markers):
-        return False
-    return re.search(r"\boutcome_unknown\b", text, re.IGNORECASE) is not None
-
-
-def dispatch_chatgpt_owner_eval(
-    eval_cmd: Sequence[str],
-    prompt: str,
-    *,
-    timeout_seconds: int | None = None,
-) -> str:
-    """Invoke an external stateless ChatGPT/so-mcp evaluation command via stdin/stdout."""
-    out, _ = dispatch_chatgpt_owner_eval_with_session(
-        eval_cmd, prompt, timeout_seconds=timeout_seconds, require_session_id=False
-    )
-    return out
-
-
-def _resolve_owner_eval_timeout(explicit_timeout: int | None) -> int:
-    """Resolve the owner evaluator deadline, failing loudly on unsafe configuration."""
-    if explicit_timeout is not None:
-        if isinstance(explicit_timeout, bool) or not isinstance(explicit_timeout, int) or explicit_timeout < 60:
-            raise ValueError("Owner evaluation timeout must be an integer of at least 60 seconds")
-        return explicit_timeout
-
-    raw_timeout = os.environ.get("AIMBA_OWNER_EVAL_TIMEOUT_SECONDS")
-    if raw_timeout is None:
-        return 2400
-    try:
-        timeout = int(raw_timeout.strip())
-    except (AttributeError, ValueError) as exc:
-        raise ValueError(
-            "AIMBA_OWNER_EVAL_TIMEOUT_SECONDS must be a positive integer of at least 60 seconds"
-        ) from exc
-    if timeout < 60:
-        raise ValueError(
-            "AIMBA_OWNER_EVAL_TIMEOUT_SECONDS must be a positive integer of at least 60 seconds"
-        )
-    return timeout
-
-
-DEFAULT_OWNER_RETRY_ATTEMPTS = 3
-
-_OWNER_NON_TRANSIENT_ERROR_RE = re.compile(
-    r"(?:verified_conversation_id"
-    r"|\b(?:authentication|unauthorized|forbidden|permission\s+denied|permissionerror"
-    r"|operation\s+not\s+permitted|invalid_token|http\s*(?:400|401|403|404|422)"
-    r"|401\s+unauthorized|403\s+forbidden|422\s+unprocessable"
-    r"|x509|certificate|verification\s+failed|verify\s+failed|untrusted|self[- ]signed|unknown\s+authority"
-    r"|syntaxerror|syntax\s+error|invalid\s+syntax|importerror|modulenotfounderror"
-    r"|filenotfounderror|valueerror|typeerror|keyerror|attributeerror|nameerror|assertionerror)\b)",
-    re.IGNORECASE,
-)
-_OWNER_TRANSIENT_ERROR_RE = re.compile(
-    r"(?:\b(?:http\s*(?:error\s*)?5\d{2}|50[0234]\s*:?\s*(?:internal\s+server\s+error|bad\s+gateway|service\s+unavailable|gateway\s+timeout)"
-    r"|http\s*(?:error\s*)?429|429\s+too\s+many\s+requests|status(?:_code)?\s*[:=]?\s*429|too\s+many\s+requests|rate[ -]?limit(?:ed|ing|\s+exceeded)?"
-    r"|resource_exhausted|too\s+many\s+tasks|gemini_task_limit"
-    r"|timed?\s*out|timeout|deadline\s+exceeded|outcome_unknown"
-    r"|connection\s+(?:reset|refused|aborted|closed)|broken\s+pipe|network\s+(?:is\s+)?unreachable"
-    r"|could\s+not\s+resolve\s+host|temporary\s+failure\s+in\s+name\s+resolution|remote\s+end\s+hung\s+up"
-    r"|gnutls|tls\s+(?:handshake|connection)|remote\s+error:\s*tls:|bad\s+record\s+mac|goaway|stream\s+error)\b"
-    r"|(?:^|[\s:\"'`])(?:unexpected\s+)?eof(?:\s|$|[\"',.]))",
-    re.IGNORECASE,
-)
-_EXPLICIT_NON_RETRYABLE_RE = re.compile(r'(?:"retryable"\s*:\s*false\b|\bretryable\s*=\s*false\b)', re.IGNORECASE)
-_EXPLICIT_RETRYABLE_TRUE_RE = re.compile(r'(?:"retryable"\s*:\s*true\b|\bretryable\s*=\s*true\b)', re.IGNORECASE)
-_STRUCTURED_SO_MCP_CODE_RE = re.compile(r'"code"\s*:\s*"(?:RESOURCE_EXHAUSTED|DEPENDENCY_UNAVAILABLE)"', re.IGNORECASE)
-
-
-def _is_retryable_owner_eval_error(exc: BaseException) -> bool:
-    """Return True only for explicit transient network/timeout/rate-limit/5xx/EOF or retryable so-mcp errors."""
-    if isinstance(exc, (subprocess.TimeoutExpired, TimeoutError)):
-        return True
-    if not isinstance(exc, RuntimeError):
-        return False
-    msg = str(exc)
-    if _OWNER_NON_TRANSIENT_ERROR_RE.search(msg) or _EXPLICIT_NON_RETRYABLE_RE.search(msg):
-        return False
-    if _STRUCTURED_SO_MCP_CODE_RE.search(msg):
-        return _EXPLICIT_RETRYABLE_TRUE_RE.search(msg) is not None
-    if re.search(r"\bdependency_unavailable\b", msg, re.IGNORECASE):
-        return _EXPLICIT_RETRYABLE_TRUE_RE.search(msg) is not None
-    return _OWNER_TRANSIENT_ERROR_RE.search(msg) is not None
-
-
-def _call_owner_eval_single_attempt(eval_argv: Sequence[str], prompt: str) -> tuple[str, str]:
-    """Invoke dispatch_chatgpt_owner_eval_with_session with inner OUTCOME_UNKNOWN retries disabled."""
-    fn = dispatch_chatgpt_owner_eval_with_session
-    target = getattr(fn, "side_effect", None)
-    sig_target = target if callable(target) else fn
-    try:
-        params = inspect.signature(sig_target).parameters
-        accepts_retries = "max_outcome_unknown_retries" in params or any(
-            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
-        )
-    except (TypeError, ValueError):
-        accepts_retries = True
-    if accepts_retries:
-        return fn(eval_argv, prompt, require_session_id=True, max_outcome_unknown_retries=0)
-    return fn(eval_argv, prompt, require_session_id=True)
-
-
-def dispatch_owner_eval_with_retry(
-    eval_argv: Sequence[str],
-    prompt: str,
-    *,
-    max_attempts: int = DEFAULT_OWNER_RETRY_ATTEMPTS,
-    fallback_eval_cmd: str | None = None,
-    retry_delay_seconds: float = 2.0,
-    sleep_fn: Callable[[float], None] = time.sleep,
-) -> tuple[str, str]:
-    """Invoke primary owner dispatcher with bounded in-step retries and optional fallback."""
-    attempts = max(1, max_attempts)
-    last_exc: BaseException | None = None
-    for attempt in range(1, attempts + 1):
-        try:
-            return _call_owner_eval_single_attempt(eval_argv, prompt)
-        except (RuntimeError, subprocess.TimeoutExpired, TimeoutError) as exc:
-            if not _is_retryable_owner_eval_error(exc):
-                raise
-            last_exc = exc
-            if attempt < attempts and retry_delay_seconds > 0:
-                sleep_fn(retry_delay_seconds * attempt)
-    fb_raw = (
-        fallback_eval_cmd
-        if fallback_eval_cmd is not None
-        else os.environ.get("AIMBA_OWNER_FALLBACK_DISPATCHER_CMD", "")
-    ).strip()
-    if fb_raw:
-        return _call_owner_eval_single_attempt(shlex.split(fb_raw), prompt)
-    assert last_exc is not None
-    raise last_exc
