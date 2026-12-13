@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 import functools
 import os
 from pathlib import Path
@@ -28,25 +28,14 @@ GIT_FETCH_MAX_RETRIES = 2
 GIT_FETCH_BACKOFF_BASE_SECONDS = 1.0
 DEGRADED_NO_ADMIN_TOKEN = "degraded_no_admin_token"
 PROTECTION_FINGERPRINT_DEGRADED_MARKER = "PROTECTION FINGERPRINT: DEGRADED"
+PROTECTION_FINGERPRINT_DRIFT_RE = re.compile(r"\bDIRECTION=(?!UNCHANGED\b)\S+", re.IGNORECASE)
+PROTECTION_FINGERPRINT_VIOLATION_MARKER = "POLICY_VIOLATION:"
 TRANSIENT_HTTP_STATUS_RE = re.compile(r"\b(?:429|500|502|503|504)\b")
 TRANSIENT_NETWORK_ERROR_MARKERS = (
-    "incompleteread",
-    "remotedisconnected",
-    "connectionreseterror",
-    "connection reset",
-    "connection refused",
-    "timed out",
-    "timeout",
-    "rate limit",
-    "secondary rate limit",
-    "temporary failure",
-    "temporarily unavailable",
-    "bad gateway",
-    "service unavailable",
-    "gateway timeout",
-    "eof",
-    "tls handshake",
-    "proxy",
+    "incompleteread", "remotedisconnected", "connectionreseterror", "connection reset",
+    "connection refused", "timed out", "timeout", "rate limit", "secondary rate limit",
+    "temporary failure", "temporarily unavailable", "bad gateway", "service unavailable",
+    "gateway timeout", "eof", "tls handshake", "proxy",
 )
 
 # Mirrors .github/workflows/aid-2026-001-manifest-validation.yml verbatim.
@@ -143,6 +132,11 @@ class CheckResult:
     alert_deduped: bool = False
     degraded: bool = False
     degraded_reason: str = ""
+    stdout_full: str = field(default="", repr=False, compare=False)
+    stderr_full: str = field(default="", repr=False, compare=False)
+
+    def to_report_dict(self) -> dict[str, object]:
+        return {k: v for k, v in asdict(self).items() if k not in ("stdout_full", "stderr_full")}
 
 
 def build_schedule_checks(py: str, repo: str) -> tuple[CheckSpec, ...]:
@@ -303,7 +297,7 @@ def _execute_check_once(
         err = str(exc)
         return CheckResult(
             spec.name, list(spec.cmd), False, 127, round(time.monotonic() - started, 3),
-            stderr_tail=err[-SUMMARY_SNIPPET_CHARS:],
+            stderr_tail=err[-SUMMARY_SNIPPET_CHARS:], stderr_full=err,
         ), "", err
     try:
         stdout, stderr = proc.communicate(timeout=timeout_seconds)
@@ -311,17 +305,16 @@ def _execute_check_once(
         return CheckResult(
             spec.name, list(spec.cmd), proc.returncode == 0, proc.returncode,
             round(time.monotonic() - started, 3),
-            stdout_tail=out_s[-SUMMARY_SNIPPET_CHARS:],
-            stderr_tail=err_s[-SUMMARY_SNIPPET_CHARS:],
+            stdout_tail=out_s[-SUMMARY_SNIPPET_CHARS:], stderr_tail=err_s[-SUMMARY_SNIPPET_CHARS:],
+            stdout_full=out_s, stderr_full=err_s,
         ), out_s, err_s
     except subprocess.TimeoutExpired:
         stdout, stderr = _terminate_process_group(proc)
         err_s = stderr or f"Timed out after {timeout_seconds}s"
         return CheckResult(
             spec.name, list(spec.cmd), False, 124, round(time.monotonic() - started, 3),
-            stdout_tail=stdout[-SUMMARY_SNIPPET_CHARS:],
-            stderr_tail=err_s[-SUMMARY_SNIPPET_CHARS:],
-            timed_out=True,
+            stdout_tail=stdout[-SUMMARY_SNIPPET_CHARS:], stderr_tail=err_s[-SUMMARY_SNIPPET_CHARS:],
+            timed_out=True, stdout_full=stdout, stderr_full=err_s,
         ), stdout, err_s
 
 
@@ -572,13 +565,15 @@ def run_in_worktree(
 
 
 def is_degraded_no_admin_token(res: CheckResult, env: Mapping[str, str] | None = None) -> bool:
-    """Classify protection-fingerprint rc=2 DEGRADED when no admin token is configured."""
+    """Classify protection-fingerprint rc=2 DEGRADED when no admin token is configured and zero summary drift occurred."""
     if res.dry_run or res.ok or res.name != "protection-fingerprint" or res.exit_code != 2:
         return False
     source = os.environ if env is None else env
     if (source.get("REPO_ADMIN_TOKEN") or "").strip() or (source.get("PROTECTION_FINGERPRINT_TOKEN") or "").strip():
         return False
-    combined = f"{res.stdout_tail}\n{res.stderr_tail}"
+    combined = f"{res.stdout_full or res.stdout_tail}\n{res.stderr_full or res.stderr_tail}"
+    if PROTECTION_FINGERPRINT_DRIFT_RE.search(combined) or PROTECTION_FINGERPRINT_VIOLATION_MARKER in combined:
+        return False
     return PROTECTION_FINGERPRINT_DEGRADED_MARKER in combined and "unverifiable" in combined.lower()
 
 

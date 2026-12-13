@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import argparse
-from dataclasses import asdict
 from datetime import datetime, timezone
 import fcntl
 import json
@@ -433,7 +432,7 @@ def _finalize_audit_report(
         "repo_dir": str(args.repo_dir), "repo": args.repo, "max_workers": args.max_workers,
         "mem_available_mib": round(mem_mib, 1), "total": len(results),
         "passed": passed, "degraded": degraded, "failed": failed,
-        "results": [asdict(r) for r in results],
+        "results": [r.to_report_dict() for r in results],
     }
     if target_sha:
         report["target_sha"] = target_sha

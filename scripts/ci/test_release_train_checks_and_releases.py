@@ -353,6 +353,89 @@ class ReleaseTrainChecksAndReleasesTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 load_required_checks(repo)
 
+    def test_load_required_checks_fails_closed_when_origin_main_exists_and_git_show_fails(self) -> None:
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        from scripts.ci.release_train_selection import load_required_checks
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "missing_on_origin_main"
+            repo.mkdir()
+            git = lambda *a: subprocess.run(["git", "-C", str(repo), *a], check=True, capture_output=True, text=True)
+            git("init", "-b", "main")
+            git("config", "user.email", "test@example.com")
+            git("config", "user.name", "Test")
+            # Commit without main-required-contexts.json on origin/main
+            (repo / "README.md").write_text("hello\n", encoding="utf-8")
+            git("add", ".")
+            git("commit", "-m", "initial without config")
+            main_sha = git("rev-parse", "HEAD").stdout.strip()
+            git("update-ref", "refs/remotes/origin/main", main_sha)
+
+            # Put a valid stale config only in the local working tree
+            cfg = repo / "scripts" / "ci" / "config" / "main-required-contexts.json"
+            cfg.parent.mkdir(parents=True)
+            cfg.write_text(json.dumps({"inventories": [{"effective_until": None, "contexts": ["stale-local"]}]}), encoding="utf-8")
+
+            with self.assertRaisesRegex(RuntimeError, "Failed to read origin/main:"):
+                load_required_checks(repo)
+
+    def test_load_required_checks_fails_closed_when_origin_main_git_show_times_out_or_oserror(self) -> None:
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+        from scripts.ci import release_train_common as rtc
+        from scripts.ci.release_train_selection import load_required_checks
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "mocked_repo"
+            cfg = repo / "scripts" / "ci" / "config" / "main-required-contexts.json"
+            cfg.parent.mkdir(parents=True)
+            cfg.write_text(json.dumps({"inventories": [{"effective_until": None, "contexts": ["stale-local"]}]}), encoding="utf-8")
+
+            verify_ok = subprocess.CompletedProcess(["git"], 0, "abc123\n", "")
+            # Case (b): TimeoutExpired on git show -> RuntimeError
+            with mock.patch.object(
+                rtc.subprocess,
+                "run",
+                side_effect=[verify_ok, subprocess.TimeoutExpired(cmd=["git", "show"], timeout=15)],
+            ):
+                with self.assertRaisesRegex(RuntimeError, "timed out"):
+                    load_required_checks(repo)
+
+            # Case (c): OSError on git show -> RuntimeError
+            with mock.patch.object(
+                rtc.subprocess,
+                "run",
+                side_effect=[verify_ok, OSError("git executable disappeared")],
+            ):
+                with self.assertRaisesRegex(RuntimeError, "git executable disappeared"):
+                    load_required_checks(repo)
+
+    def test_load_required_checks_falls_back_in_git_repo_without_origin_main(self) -> None:
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        from scripts.ci.release_train_selection import load_required_checks
+
+        custom = ["local-only-gate"]
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "no_origin_main"
+            repo.mkdir()
+            git = lambda *a: subprocess.run(["git", "-C", str(repo), *a], check=True, capture_output=True, text=True)
+            git("init", "-b", "main")
+            git("config", "user.email", "test@example.com")
+            git("config", "user.name", "Test")
+            cfg = repo / "scripts" / "ci" / "config" / "main-required-contexts.json"
+            cfg.parent.mkdir(parents=True)
+            cfg.write_text(json.dumps({"inventories": [{"effective_until": None, "contexts": custom}]}), encoding="utf-8")
+            git("add", ".")
+            git("commit", "-m", "local only")
+
+            self.assertEqual(load_required_checks(repo), tuple(custom))
+
 
 if __name__ == "__main__":
     unittest.main()

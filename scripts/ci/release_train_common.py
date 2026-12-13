@@ -305,7 +305,12 @@ def parse_required_checks_json(raw: str, source_label: str) -> Tuple[str, ...]:
 
 
 def read_origin_main_required_checks_raw(repo_root: Path) -> Optional[str]:
-    """Read main-required-contexts.json from origin/main when repo_root is a git repo with origin/main."""
+    """Read main-required-contexts.json from origin/main when repo_root is a git repo with origin/main.
+
+    Once refs/remotes/origin/main is confirmed to exist, any git show failure, timeout,
+    or OSError raises RuntimeError (Fail-Closed) instead of silently falling back to
+    a potentially stale local working tree.
+    """
     try:
         verify = subprocess.run(
             ["git", "-C", str(repo_root), "rev-parse", "--verify", "--quiet", "refs/remotes/origin/main"],
@@ -320,8 +325,19 @@ def read_origin_main_required_checks_raw(repo_root: Path) -> Optional[str]:
             ["git", "-C", str(repo_root), "show", f"origin/main:{REQUIRED_CHECKS_REL_PATH}"],
             capture_output=True, text=True, timeout=15, check=False,
         )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(
+            f"Failed to read origin/main:{REQUIRED_CHECKS_REL_PATH} in {repo_root}: "
+            f"git show timed out after {exc.timeout}s"
+        ) from exc
+    except OSError as exc:
+        raise RuntimeError(
+            f"Failed to read origin/main:{REQUIRED_CHECKS_REL_PATH} in {repo_root}: {exc}"
+        ) from exc
     if show.returncode != 0:
-        return None
+        detail = (show.stderr or show.stdout or "").strip() or f"exit_code={show.returncode}"
+        raise RuntimeError(
+            f"Failed to read origin/main:{REQUIRED_CHECKS_REL_PATH} in {repo_root} "
+            f"(rc={show.returncode}): {detail}"
+        )
     return show.stdout
