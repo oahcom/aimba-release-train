@@ -307,23 +307,53 @@ def parse_required_checks_json(raw: str, source_label: str) -> Tuple[str, ...]:
 
 
 def read_origin_main_required_checks_raw(repo_root: Path) -> Optional[str]:
-    """Read main-required-contexts.json from origin/main when repo_root is a git repo with origin/main."""
+    """Read main-required-contexts.json from origin/main when repo_root is a git repo with origin/main.
+
+    Returns None only when repo_root is not a git repository or refs/remotes/origin/main
+    is absent in a healthy git repository. Any git timeout, OSError, repository/ownership
+    error, or git show failure raises RuntimeError (Fail-Closed).
+    """
     try:
         verify = subprocess.run(
             ["git", "-C", str(repo_root), "rev-parse", "--verify", "--quiet", "refs/remotes/origin/main"],
             capture_output=True, text=True, timeout=15, check=False,
         )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(
+            f"Failed to verify origin/main in {repo_root}: git rev-parse timed out after {exc.timeout}s"
+        ) from exc
+    except OSError as exc:
+        raise RuntimeError(f"Failed to verify origin/main in {repo_root}: {exc}") from exc
     if verify.returncode != 0:
-        return None
+        err = (verify.stderr or "").strip()
+        if (verify.returncode == 1 and not err) or (
+            verify.returncode == 128
+            and "not a git repository" in err.lower()
+            and not os.path.lexists(repo_root / ".git")
+        ):
+            return None
+        detail = err or (verify.stdout or "").strip() or f"exit_code={verify.returncode}"
+        raise RuntimeError(
+            f"Failed to verify origin/main in {repo_root} (rc={verify.returncode}): {detail}"
+        )
     try:
         show = subprocess.run(
             ["git", "-C", str(repo_root), "show", f"origin/main:{REQUIRED_CHECKS_REL_PATH}"],
             capture_output=True, text=True, timeout=15, check=False,
         )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(
+            f"Failed to read origin/main:{REQUIRED_CHECKS_REL_PATH} in {repo_root}: "
+            f"git show timed out after {exc.timeout}s"
+        ) from exc
+    except OSError as exc:
+        raise RuntimeError(
+            f"Failed to read origin/main:{REQUIRED_CHECKS_REL_PATH} in {repo_root}: {exc}"
+        ) from exc
     if show.returncode != 0:
-        return None
+        detail = (show.stderr or show.stdout or "").strip() or f"exit_code={show.returncode}"
+        raise RuntimeError(
+            f"Failed to read origin/main:{REQUIRED_CHECKS_REL_PATH} in {repo_root} "
+            f"(rc={show.returncode}): {detail}"
+        )
     return show.stdout

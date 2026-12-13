@@ -353,6 +353,164 @@ class ReleaseTrainChecksAndReleasesTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 load_required_checks(repo)
 
+    def test_load_required_checks_fails_closed_when_origin_main_exists_and_git_show_fails(self) -> None:
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        from scripts.ci.release_train_selection import load_required_checks
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "missing_on_origin_main"
+            repo.mkdir()
+            git = lambda *a: subprocess.run(["git", "-C", str(repo), *a], check=True, capture_output=True, text=True)
+            git("init", "-b", "main")
+            git("config", "user.email", "test@example.com")
+            git("config", "user.name", "Test")
+            # Commit without main-required-contexts.json on origin/main
+            (repo / "README.md").write_text("hello\n", encoding="utf-8")
+            git("add", ".")
+            git("commit", "-m", "initial without config")
+            main_sha = git("rev-parse", "HEAD").stdout.strip()
+            git("update-ref", "refs/remotes/origin/main", main_sha)
+
+            # Put a valid stale config only in the local working tree
+            cfg = repo / "scripts" / "ci" / "config" / "main-required-contexts.json"
+            cfg.parent.mkdir(parents=True)
+            cfg.write_text(json.dumps({"inventories": [{"effective_until": None, "contexts": ["stale-local"]}]}), encoding="utf-8")
+
+            with self.assertRaisesRegex(RuntimeError, "Failed to read origin/main:"):
+                load_required_checks(repo)
+
+    def test_load_required_checks_fails_closed_when_origin_main_git_show_times_out_or_oserror(self) -> None:
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+        from scripts.ci import release_train_common as rtc
+        from scripts.ci.release_train_selection import load_required_checks
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "mocked_repo"
+            cfg = repo / "scripts" / "ci" / "config" / "main-required-contexts.json"
+            cfg.parent.mkdir(parents=True)
+            cfg.write_text(json.dumps({"inventories": [{"effective_until": None, "contexts": ["stale-local"]}]}), encoding="utf-8")
+
+            verify_ok = subprocess.CompletedProcess(["git"], 0, "abc123\n", "")
+            # Case (b): TimeoutExpired on git show -> RuntimeError
+            with mock.patch.object(
+                rtc.subprocess,
+                "run",
+                side_effect=[verify_ok, subprocess.TimeoutExpired(cmd=["git", "show"], timeout=15)],
+            ):
+                with self.assertRaisesRegex(RuntimeError, "timed out"):
+                    load_required_checks(repo)
+
+            # Case (c): OSError on git show -> RuntimeError
+            with mock.patch.object(
+                rtc.subprocess,
+                "run",
+                side_effect=[verify_ok, OSError("git executable disappeared")],
+            ):
+                with self.assertRaisesRegex(RuntimeError, "git executable disappeared"):
+                    load_required_checks(repo)
+
+    def test_load_required_checks_falls_back_in_git_repo_without_origin_main(self) -> None:
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        from scripts.ci.release_train_selection import load_required_checks
+
+        custom = ["local-only-gate"]
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "no_origin_main"
+            repo.mkdir()
+            git = lambda *a: subprocess.run(["git", "-C", str(repo), *a], check=True, capture_output=True, text=True)
+            git("init", "-b", "main")
+            git("config", "user.email", "test@example.com")
+            git("config", "user.name", "Test")
+            cfg = repo / "scripts" / "ci" / "config" / "main-required-contexts.json"
+            cfg.parent.mkdir(parents=True)
+            cfg.write_text(json.dumps({"inventories": [{"effective_until": None, "contexts": custom}]}), encoding="utf-8")
+            git("add", ".")
+            git("commit", "-m", "local only")
+
+            self.assertEqual(load_required_checks(repo), tuple(custom))
+
+    def test_load_required_checks_fails_closed_on_rev_parse_timeout_oserror_and_repo_errors(self) -> None:
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+        from scripts.ci import release_train_common as rtc
+        from scripts.ci.release_train_selection import load_required_checks
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "bad_git"
+            cfg = repo / "scripts" / "ci" / "config" / "main-required-contexts.json"
+            cfg.parent.mkdir(parents=True)
+            cfg.write_text(json.dumps({"inventories": [{"effective_until": None, "contexts": ["stale-local"]}]}), encoding="utf-8")
+
+            # rev-parse TimeoutExpired -> Fail-Closed RuntimeError
+            with mock.patch.object(
+                rtc.subprocess, "run", side_effect=subprocess.TimeoutExpired(cmd=["git", "rev-parse"], timeout=15)
+            ):
+                with self.assertRaisesRegex(RuntimeError, "git rev-parse timed out"):
+                    load_required_checks(repo)
+
+            # rev-parse OSError -> Fail-Closed RuntimeError
+            with mock.patch.object(rtc.subprocess, "run", side_effect=OSError("git binary missing")):
+                with self.assertRaisesRegex(RuntimeError, "git binary missing"):
+                    load_required_checks(repo)
+
+            # rev-parse rc=128 dubious ownership -> Fail-Closed RuntimeError
+            dubious = subprocess.CompletedProcess(
+                ["git"], 128, "", "fatal: detected dubious ownership in repository at '/repo'\n"
+            )
+            with mock.patch.object(rtc.subprocess, "run", return_value=dubious):
+                with self.assertRaisesRegex(RuntimeError, "dubious ownership"):
+                    load_required_checks(repo)
+
+            # rev-parse rc=128 corrupt repo metadata -> Fail-Closed RuntimeError
+            corrupt = subprocess.CompletedProcess(
+                ["git"], 128, "", "fatal: bad object refs/remotes/origin/main\n"
+            )
+            with mock.patch.object(rtc.subprocess, "run", return_value=corrupt):
+                with self.assertRaisesRegex(RuntimeError, "bad object"):
+                    load_required_checks(repo)
+
+    def test_load_required_checks_fails_closed_on_dangling_gitdir_pointer_or_broken_symlink(self) -> None:
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+        from scripts.ci import release_train_common as rtc
+        from scripts.ci.release_train_selection import load_required_checks
+
+        with tempfile.TemporaryDirectory() as td:
+            # Dangling worktree .git pointer file -> git rev-parse returns rc=128
+            repo = Path(td) / "dangling_wt"
+            cfg = repo / "scripts" / "ci" / "config" / "main-required-contexts.json"
+            cfg.parent.mkdir(parents=True)
+            cfg.write_text(json.dumps({"inventories": [{"effective_until": None, "contexts": ["stale-local"]}]}), encoding="utf-8")
+            (repo / ".git").write_text("gitdir: /nonexistent/worktree/gitdir\n", encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "Failed to verify origin/main"):
+                load_required_checks(repo)
+
+            # Deterministic cross-git-version check: rc=128 "not a git repository" when .git exists -> must fail closed
+            not_git = subprocess.CompletedProcess(["git"], 128, "", "fatal: not a git repository\n")
+            with mock.patch.object(rtc.subprocess, "run", return_value=not_git):
+                with self.assertRaisesRegex(RuntimeError, "not a git repository"):
+                    load_required_checks(repo)
+
+            # Broken .git symlink -> os.path.lexists is True -> must also fail closed
+            sym_repo = Path(td) / "broken_symlink_wt"
+            sym_cfg = sym_repo / "scripts" / "ci" / "config" / "main-required-contexts.json"
+            sym_cfg.parent.mkdir(parents=True)
+            sym_cfg.write_text(json.dumps({"inventories": [{"effective_until": None, "contexts": ["stale-local"]}]}), encoding="utf-8")
+            (sym_repo / ".git").symlink_to("/nonexistent/symlink/gitdir")
+            with self.assertRaisesRegex(RuntimeError, "Failed to verify origin/main"):
+                load_required_checks(sym_repo)
+
 
 if __name__ == "__main__":
     unittest.main()
