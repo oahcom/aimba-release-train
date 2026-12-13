@@ -457,6 +457,7 @@ def run_pre_cycle_governance_hooks(
     cst_date: str,
     eval_cmd: str | None = None,
     repo_dir: Path | str | None = None,
+    max_prs_per_cycle: int | None = None,
     main_sync_fn: Optional[Callable[..., Any]] = None,
     owner_gate_fn: Optional[Callable[..., Any]] = None,
     ensure_repo_fn: Optional[Callable[..., Path]] = None,
@@ -517,10 +518,13 @@ def run_pre_cycle_governance_hooks(
                 "repo": repo, "active_release_branch": active_release_branch,
                 "eval_cmd": resolved_eval_cmd, "repo_root": sync_repo_dir,
             }
+            if max_prs_per_cycle is not None:
+                gate_kwargs["max_prs_per_cycle"] = max_prs_per_cycle
             if owner_gate_fn is None:
                 from scripts.ci.release_train_pr_owner_gate import default_attempt_state_path, scan_release_prs_for_owner_gate
                 owner_gate_fn = scan_release_prs_for_owner_gate
                 gate_kwargs["attempt_state_path"] = default_attempt_state_path()
+                gate_kwargs["max_prs_per_cycle"] = max_prs_per_cycle
             gate_actions = list(owner_gate_fn(**gate_kwargs))
             summary["owner_gate"] = [{"pr": getattr(a, "pr_number", None), "action": getattr(a, "action", str(a))} for a in gate_actions]
             log_turbo_event("owner_gate", branch=active_release_branch, scanned=len(gate_actions))
