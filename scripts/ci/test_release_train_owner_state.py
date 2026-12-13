@@ -450,3 +450,7 @@ class ReleaseTrainOwnerStateTest(unittest.TestCase):
                 owner_prompt_matcher=rte._owner_prompt_matches,
             )
         )
+
+
+if __name__ == "__main__":
+    unittest.main()

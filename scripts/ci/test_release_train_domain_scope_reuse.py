@@ -1,8 +1,7 @@
-"""Unit & Fail-Closed security tests for simplified exact-SHA Owner state reuse & Dual-DB Verdict Guard."""
+"""Real-git E2E tests for Stage 1 Owner domain-scope fingerprint reuse and invalidation."""
 from __future__ import annotations
 
 import hashlib
-import inspect
 import io
 import json
 import os
@@ -25,236 +24,19 @@ import scripts.ci.release_train_owner_dispatch as rtod
 import scripts.ci.release_train_owner_gate as rtog
 import scripts.ci.release_train_owner_gate_collectors as rtogc
 import scripts.ci.release_train_owner_state as rtos
+from scripts.ci.release_train_owner_state_helpers import (
+    RealGitDomainScopeReuseTestBase,
+    _git_run,
+    _make_eq_reply,
+    _make_prompt,
+    _make_reply,
+)
 from scripts.ci.release_train_selection import CandidatePR
-from scripts.ci.test_release_train_owner_state import _make_reply
 
 
-def _git_run(cwd: Path, *args: str) -> str:
-    proc = subprocess.run(
-        ["git", *args],
-        cwd=str(cwd),
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    return proc.stdout.strip()
+class RealGitDomainScopeReuseE2ETest(RealGitDomainScopeReuseTestBase):
+    """Unit + real-git E2E tests for Stage 1 Owner domain-scope fingerprint reuse."""
 
-
-def _make_eq_reply(owner: str, sha: str, verdict: str = "APPROVE", session_id: str = "NOT_AVAILABLE") -> str:
-    q_lines = "\n".join(
-        f"- Q{i}: Verified `crates/mod_{owner.lower()}/lib.rs` diff, invariants, and rollback path for question {i}."
-        for i in range(1, 12)
-    )
-    return f"{q_lines}\n\n{_make_reply(owner, sha, verdict=verdict, session_id=session_id)}"
-
-
-
-class _RealGitDomainScopeReuseMixin:
-    def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self._tmp.name)
-        self.repo = self.root / "repo"
-        self.repo.mkdir()
-        self.session_db = self.root / "work-items.sqlite3"
-        self.archive_dir = self.root / "chatgpt-archives"
-        self.archive_dir.mkdir(parents=True, exist_ok=True)
-        con = sqlite3.connect(str(self.session_db))
-        con.execute(
-            "CREATE TABLE chatgpt_jobs ("
-            "conversation_id TEXT, operation TEXT, status TEXT, "
-            "arguments_json TEXT, result_json TEXT, created_at TEXT, completed_at TEXT)"
-        )
-        con.commit()
-        con.close()
-        os.chmod(self.session_db, 0o600)
-        self.owners_cfg, self.base_sha = self._init_real_git_repo()
-
-    def tearDown(self) -> None:
-        self._tmp.cleanup()
-
-    def _init_real_git_repo(self) -> tuple[dict, str]:
-        _git_run(self.repo, "init", "-b", "main")
-        _git_run(self.repo, "config", "user.email", "test@example.com")
-        _git_run(self.repo, "config", "user.name", "Test User")
-        for rel, body in (
-            ("prompts/global.md", "# Global Contract v2\nFollow strict independent review.\n"),
-            ("prompts/owner_a.md", "# Owner A Chief Release Owner\nReview full repo release.\n"),
-            ("prompts/owner_b.md", "# Owner B Domain Model\nReview mod_b domain invariants.\n"),
-            ("prompts/owner_c.md", "# Owner C Agent Integration\nReview mod_c and agent_bridge invariants.\n"),
-            ("crates/mod_b/lib.rs", "pub fn b() -> u32 { 1 }\n"),
-            ("crates/mod_c/lib.rs", "pub fn c() -> u32 { 1 }\n"),
-        ):
-            p = self.repo / rel
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(body, encoding="utf-8")
-        cfg = {
-            "schema_version": 1,
-            "global_contract_path": "prompts/global.md",
-            "chief_owner": "A",
-            "owners": {
-                "A": {
-                    "role": "Chief Release Owner",
-                    "prompt_path": "prompts/owner_a.md",
-                    "is_chief_owner": True,
-                    "path_prefixes": ["prompts/"],
-                },
-                "B": {
-                    "role": "Domain Model Architect",
-                    "prompt_path": "prompts/owner_b.md",
-                    "is_chief_owner": False,
-                    "path_prefixes": ["crates/mod_b/"],
-                },
-                "C": {
-                    "role": "Agent Integration Architect",
-                    "prompt_path": "prompts/owner_c.md",
-                    "is_chief_owner": False,
-                    "path_prefixes": ["crates/mod_c/"],
-                    "bilateral_path_keywords": ["agent_bridge"],
-                },
-            },
-        }
-        cfg_path = self.repo / "scripts/ci/config/release-owners.json"
-        cfg_path.parent.mkdir(parents=True, exist_ok=True)
-        cfg_path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
-        _git_run(self.repo, "add", ".")
-        _git_run(self.repo, "commit", "-m", "chore: baseline")
-        return cfg, _git_run(self.repo, "rev-parse", "HEAD").lower()
-
-    def _commit_files(self, updates: dict[str, str], msg: str) -> str:
-        for rel, content in updates.items():
-            p = self.repo / rel
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(content, encoding="utf-8")
-        _git_run(self.repo, "add", ".")
-        _git_run(self.repo, "commit", "-m", msg)
-        return _git_run(self.repo, "rev-parse", "HEAD").lower()
-
-    def _persist_gemini_receipt(self, *, sid: str, prompt: str, reply: str, created_at: str | None = None) -> None:
-        ts = created_at or datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
-        r_db = rtgr.receipts_db_path_for(self.session_db)
-        archives_dir = r_db.parent / rtgr.ARCHIVES_DIR_NAME
-        arch_path, reply_sha, arch_size = rtgr._write_immutable_archive(archives_dir, sid, reply)
-        con = rtgr._init_receipts_db(r_db)
-        try:
-            con.execute(
-                """INSERT INTO gemini_owner_receipts
-                   (session_id,prompt_text,prompt_sha256,reply_sha256,archive_path,archive_sha256,archive_size,
-                    provider,model,mode,bridge_url,bridge_chat_id,created_at)
-                   VALUES(?,?,?,?,?,?,?,'gemini','Neon','task','http://127.0.0.1:3391','c1',?)""",
-                (sid, prompt, hashlib.sha256(prompt.encode("utf-8")).hexdigest(), reply_sha, arch_path, reply_sha, arch_size, ts),
-            )
-            con.commit()
-        finally:
-            con.close()
-
-    def _persist_chatgpt_job(self, *, sid: str, prompt: str, reply: str, created_at: str | None = None) -> None:
-        ts = created_at or datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
-        arch = self.archive_dir / f"{sid}.txt"
-        arch.write_text(reply, encoding="utf-8")
-        r_sha = hashlib.sha256(reply.encode("utf-8")).hexdigest()
-        con = sqlite3.connect(str(self.session_db))
-        try:
-            con.execute(
-                "INSERT INTO chatgpt_jobs VALUES (?,?,?,?,?,?,?)",
-                (sid, "session.create", "succeeded", json.dumps({"prompt": "ping"}), json.dumps({"conversation_id": sid}), ts, ts),
-            )
-            con.execute(
-                "INSERT INTO chatgpt_jobs VALUES (?,?,?,?,?,?,?)",
-                (
-                    sid,
-                    "session.send",
-                    "succeeded",
-                    json.dumps({"prompt": prompt}),
-                    json.dumps({
-                        "conversation_id": sid,
-                        "reply_state": "captured",
-                        "receipt_durable": True,
-                        "reply_sha256": r_sha,
-                        "archive_path": str(arch),
-                        "archive_sha256": r_sha,
-                    }),
-                    ts,
-                    ts,
-                ),
-            )
-            con.commit()
-        finally:
-            con.close()
-
-    def _reset_dual_dbs(self) -> None:
-        con = sqlite3.connect(str(self.session_db))
-        try:
-            con.execute("DELETE FROM chatgpt_jobs")
-            con.commit()
-        finally:
-            con.close()
-        r_db = rtgr.receipts_db_path_for(self.session_db)
-        if r_db.exists():
-            r_db.unlink()
-        rtgr._INITIALIZED_RECEIPTS_DBS.clear()
-
-    def _run_round(self, release_sha: str, *, staging_branch: str, pr_nums: list[int], round_num: int) -> tuple[list[str], ra.ApprovalGateDecision, str, list[str]]:
-        raw_changed = _git_run(self.repo, "-c", "core.quotePath=false", "diff", "--name-only", "--no-renames", "-z", f"{self.base_sha}..{release_sha}")
-        changed_files = [p for p in raw_changed.split("\x00") if p]
-        diff_summary = _git_run(self.repo, "-c", "core.quotePath=false", "diff", "--stat", f"{self.base_sha}..{release_sha}")
-        impacted, chief = ra.resolve_impacted_owners(changed_files, self.owners_cfg)
-        ctx = rtogc.OwnerGateRoundContext(
-            tmpdir=self.repo,
-            main_sha=self.base_sha,
-            staging_branch=staging_branch,
-            last_good_sha=release_sha,
-            round_num=round_num,
-            owners_cfg=self.owners_cfg,
-            accepted=pr_nums,
-            integrated_pr_nums=[],
-            changed_files=changed_files,
-            diff_summary=diff_summary,
-            impacted_module_owners=impacted,
-            chief_owner=chief,
-            baseline_only=False,
-            partial_batch=False,
-            source_release_branch=None,
-        )
-        dispatched_owners: list[str] = []
-        dispatched_prompts: list[str] = []
-        counter = {"n": round_num * 100}
-
-        def fake_dispatch(_argv, prompt: str, **_kw):
-            counter["n"] += 1
-            oid = next(o for o in ("A", "B", "C") if rte._owner_prompt_matches(prompt, o))
-            sid = f"{counter['n']:08d}-1111-4111-8111-111111111111"
-            reply = _make_eq_reply(oid, release_sha, "APPROVE", session_id=sid)
-            self._persist_gemini_receipt(sid=sid, prompt=prompt, reply=reply)
-            dispatched_owners.append(oid)
-            dispatched_prompts.append(prompt)
-            return reply, sid
-
-        stderr_buf = io.StringIO()
-        with mock.patch.object(ra, "dispatch_owner_eval_with_retry", side_effect=fake_dispatch), redirect_stderr(stderr_buf):
-            collected = rtogc.collect_cmd_owner_approvals(
-                ctx,
-                chatgpt_eval_cmd="fake-eval",
-                session_db=str(self.session_db),
-                pr_worker_sessions=[],
-                approval_diagnostics=[],
-                verify_owner_session_fn=rte.verify_owner_session_in_sqlite,
-                find_verified_owner_session_fn=rte.find_verified_owner_session_in_sqlite,
-                owner_max_workers=1,
-                owner_retry_attempts=1,
-                owner_retry_delay_seconds=0.0,
-                fallback_eval_cmd=None,
-                sleep_fn=lambda _: None,
-                ra_mod=ra,
-                dispatch_stage1_fn=rtod.dispatch_stage1_module_owners,
-                eval_owner_fn=rtod.eval_owner_via_cmd,
-                append_diag_fn=lambda diags, d: diags.append(d) if d is not None else None,
-                use_canonical_receipt_reuse=True,
-            )
-        decision = ra.verify_all_owner_approvals(impacted, chief, collected, expected_sha=release_sha)
-        return dispatched_owners, decision, stderr_buf.getvalue(), dispatched_prompts
-
-
-class RealGitDomainScopeReuseE2ETest(_RealGitDomainScopeReuseMixin, unittest.TestCase):
     def test_e2e_scenario1_and_scenario2_real_git_scope_reuse_and_cross_dir_invalidation(self) -> None:
         # Round 1: touch both mod_b and mod_c -> release_sha_1
         sha1 = self._commit_files(
@@ -566,3 +348,242 @@ class RealGitDomainScopeReuseE2ETest(_RealGitDomainScopeReuseMixin, unittest.Tes
             )
         )
 
+    def test_owners_j_and_k_prompt_matching_and_domain_scope_reuse(self) -> None:
+        # Load real production scripts/ci/config/release-owners.json (not a synthetic J/K config).
+        repo_root = Path(__file__).resolve().parents[2]
+        prod_cfg = ra.load_release_owners()
+        self.assertEqual(prod_cfg["owners"]["J"]["role"], "CI, Testing & Release Quality Architect")
+        self.assertEqual(prod_cfg["owners"]["K"]["role"], "Anti-Over-Engineering & Simplicity Architect")
+        self.assertTrue(prod_cfg["owners"]["K"].get("cross_cutting"))
+        prod_prompt_files: dict[str, str] = {}
+        for rel_prompt in (
+            prod_cfg["global_contract_path"],
+            prod_cfg["owners"]["J"]["prompt_path"],
+            prod_cfg["owners"]["K"]["prompt_path"],
+        ):
+            prod_prompt_files[rel_prompt] = (repo_root / rel_prompt).read_text(encoding="utf-8")
+        base_jk = self._commit_files(
+            {
+                **prod_prompt_files,
+                "scripts/ci/sample_gate.py": "VALUE = 1\n",
+                "crates/memory-domain/src/lib.rs": "pub fn mem() -> u32 { 1 }\n",
+                "docs/en/01-system-architecture/overview.md": "# Overview v1\n",
+            },
+            "chore: add production owner J and K baseline",
+        )
+        sha1 = self._commit_files(
+            {
+                "scripts/ci/sample_gate.py": "VALUE = 2\n",
+                "crates/memory-domain/src/lib.rs": "pub fn mem() -> u32 { 2 }\n",
+            },
+            "feat: update scripts/ci and memory-domain",
+        )
+        # Round 2 modifies only a .md doc (outside J's path_prefixes and K's trigger_extensions).
+        sha2 = self._commit_files(
+            {"docs/en/01-system-architecture/overview.md": "# Overview v2\n"},
+            "docs: update architecture overview only",
+        )
+        changed_r1 = ["crates/memory-domain/src/lib.rs", "scripts/ci/sample_gate.py"]
+        changed_r2 = [
+            "crates/memory-domain/src/lib.rs",
+            "docs/en/01-system-architecture/overview.md",
+            "scripts/ci/sample_gate.py",
+        ]
+        now_t = time.time()
+        ts_ok = datetime.fromtimestamp(now_t - 30.0, tz=timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+        fps_r1: dict[str, str] = {}
+        for idx, oid in enumerate(("J", "K"), start=1):
+            other = "K" if oid == "J" else "J"
+            fp1 = rtdg.compute_owner_domain_scope_fingerprint(
+                self.repo, oid, prod_cfg, base_sha=base_jk, release_sha=sha1, changed_files=changed_r1
+            )
+            fp2 = rtdg.compute_owner_domain_scope_fingerprint(
+                self.repo, oid, prod_cfg, base_sha=base_jk, release_sha=sha2, changed_files=changed_r2
+            )
+            self.assertIsNotNone(fp1)
+            self.assertEqual(fp1, fp2)
+            assert fp1 is not None and fp2 is not None
+            fps_r1[oid] = fp1
+            p1 = ra.build_owner_review_prompt(
+                self.repo, oid, prod_cfg, release_branch=f"release-staging/split-2026-12-12-ee0{idx}1111",
+                release_sha=sha1, base_sha=base_jk, pr_numbers=[1], changed_files=changed_r1,
+                diff_summary="", trusted_ref=base_jk, domain_scoped=True, slim_prompt=True, domain_scope_fingerprint=fp1,
+            )
+            p2 = ra.build_owner_review_prompt(
+                self.repo, oid, prod_cfg, release_branch=f"release-staging/split-2026-12-12-ee0{idx}2222",
+                release_sha=sha2, base_sha=base_jk, pr_numbers=[1, 2], changed_files=changed_r2,
+                diff_summary="", trusted_ref=base_jk, domain_scoped=True, slim_prompt=True, domain_scope_fingerprint=fp2,
+            )
+            # Explicit regex matching in evidence, evidence_schema, and gemini_receipts.
+            self.assertTrue(rte._owner_prompt_matches(p1, oid))
+            self.assertFalse(rte._owner_prompt_matches(p1, other))
+            self.assertFalse(rte._owner_prompt_matches(p1, "B"))
+            self.assertIsNotNone(rtgr._PROMPT_APPROVAL_OWNER_RE.search(p1))
+            self.assertIsNotNone(rtes._PEO_RE.search(p1))
+            self.assertIsNotNone(rtes._OF_RE.match(f"Owner {oid}"))
+            self.assertTrue(rtes._crbo(json.dumps({"owner": oid, "release_sha": sha1}), oid, sha1))
+            self.assertFalse(rtes._crbo(json.dumps({"owner": oid, "release_sha": sha1}), other, sha1))
+
+            sid = f"95555555-5555-4555-8555-55555555550{idx}"
+            self._persist_gemini_receipt(
+                sid=sid, prompt=p1, reply=_make_eq_reply(oid, sha1, "APPROVE", session_id=sid), created_at=ts_ok
+            )
+            hit = rtos.find_reusable_owner_approval_in_receipts(
+                self.session_db,
+                release_sha=sha2,
+                expected_owner=oid,
+                expected_prompt=p2,
+                owner_prompt_matcher=rte._owner_prompt_matches,
+                base_sha=base_jk,
+                domain_scope_fingerprint=fp2,
+                now_ts=now_t,
+            )
+            self.assertIsNotNone(hit, f"Owner {oid} domain-scope approval should be reused")
+            assert hit is not None
+            self.assertEqual(hit[0].owner, oid)
+            self.assertEqual(hit[0].session_id, sid)
+            self.assertEqual(hit[0].release_sha, sha2)
+
+        # Round 3 modifies a .rs file: cross-cutting Owner K MUST invalidate, while Owner J still reuses!
+        sha3 = self._commit_files(
+            {"crates/memory-domain/src/lib.rs": "pub fn mem() -> u32 { 3 }\n"},
+            "fix(memory-domain): touch .rs file",
+        )
+        fp_j_3 = rtdg.compute_owner_domain_scope_fingerprint(
+            self.repo, "J", prod_cfg, base_sha=base_jk, release_sha=sha3, changed_files=changed_r2
+        )
+        fp_k_3 = rtdg.compute_owner_domain_scope_fingerprint(
+            self.repo, "K", prod_cfg, base_sha=base_jk, release_sha=sha3, changed_files=changed_r2
+        )
+        self.assertEqual(fp_j_3, fps_r1["J"])
+        self.assertIsNotNone(fp_k_3)
+        self.assertNotEqual(fp_k_3, fps_r1["K"])
+        assert fp_k_3 is not None
+        p_k_3 = ra.build_owner_review_prompt(
+            self.repo, "K", prod_cfg, release_branch="release-staging/split-2026-12-12-ee023333",
+            release_sha=sha3, base_sha=base_jk, pr_numbers=[1, 2, 3], changed_files=changed_r2,
+            diff_summary="", trusted_ref=base_jk, domain_scoped=True, slim_prompt=True, domain_scope_fingerprint=fp_k_3,
+        )
+        self.assertIsNone(
+            rtos.find_reusable_owner_approval_in_receipts(
+                self.session_db,
+                release_sha=sha3,
+                expected_owner="K",
+                expected_prompt=p_k_3,
+                owner_prompt_matcher=rte._owner_prompt_matches,
+                base_sha=base_jk,
+                domain_scope_fingerprint=fp_k_3,
+                now_ts=now_t,
+            )
+        )
+
+    def test_orphan_paths_and_unmapped_git_mv_fallback_to_chief_owner_a_e2e(self) -> None:
+        # Scenario A: unmapped orphan file in schema_version=2 must NOT raise ValueError; falls back to Chief Owner A.
+        sha_orphan = self._commit_files(
+            {"unmapped-dir/edge_note.txt": "orphan content v1\n"},
+            "chore: add unmapped orphan file",
+        )
+        # Scenario B: git mv from unmapped-dir -> Owner B dir (--no-renames enumerates both orphan source & mod_b dest).
+        _git_run(self.repo, "mv", "unmapped-dir/edge_note.txt", "crates/mod_b/edge_note.rs")
+        _git_run(self.repo, "commit", "-m", "refactor: move unmapped file into mod_b")
+        sha_mv = _git_run(self.repo, "rev-parse", "HEAD").lower()
+
+        class _LocalGitGH:
+            def _run(self, argv: list[str], cwd: str) -> str:
+                return subprocess.run(argv, cwd=cwd, capture_output=True, text=True, check=True).stdout
+
+            def eject_pr(self, *_a, **_kw) -> None:
+                raise AssertionError("eject_pr should not be called on valid chief fallback")
+
+        counter = {"n": 0}
+
+        def _run_gate_for(base_sha: str, target_sha: str, expected_owners: list[str]) -> tuple[list[str], str]:
+            dispatched: list[str] = []
+
+            def fake_dispatch(_argv, prompt: str, **_kw):
+                counter["n"] += 1
+                oid = next(o for o in ("A", "B", "C") if rte._owner_prompt_matches(prompt, o))
+                sid = f"{counter['n']:08d}-2222-4222-8222-222222222222"
+                reply = _make_eq_reply(oid, target_sha, "APPROVE", session_id=sid)
+                self._persist_gemini_receipt(sid=sid, prompt=prompt, reply=reply)
+                dispatched.append(oid)
+                return reply, sid
+
+            pr = CandidatePR(
+                number=201, title="orphan fallback test", head_sha=target_sha,
+                base_branch="main", created_at="2026-12-12T00:00:00Z",
+                labels=[], checks={}, is_draft=False, comments=[],
+            )
+            stderr_buf = io.StringIO()
+            with mock.patch.object(rtog.ra, "dispatch_owner_eval_with_retry", side_effect=fake_dispatch), redirect_stderr(stderr_buf):
+                _sha, _acc, decision, diags, impacted, chief = rtog.run_owner_approval_gate(
+                    _LocalGitGH(),
+                    "oahcom/aimba-release-train",
+                    str(self.repo),
+                    base_sha,
+                    base_sha,
+                    target_sha,
+                    "release/2026-12-12",
+                    "release-staging/split-2026-12-12-ff001122",
+                    [],
+                    [pr],
+                    ["pytest"],
+                    timeout_per_pr=60,
+                    chatgpt_eval_cmd="fake-eval",
+                    approval_issue=None,
+                    session_db=str(self.session_db),
+                    push_staging_fn=lambda: None,
+                    wait_for_checks_fn=lambda *_a, **_k: (True, []),
+                    ejected=[],
+                    verify_owner_session_fn=rte.verify_owner_session_in_sqlite,
+                    find_verified_owner_session_fn=rte.find_verified_owner_session_in_sqlite,
+                    owner_max_workers=1,
+                    owner_retry_attempts=1,
+                    owner_retry_delay_seconds=0.0,
+                    sleep_fn=lambda _: None,
+                )
+            self.assertIsNotNone(decision)
+            assert decision is not None
+            self.assertTrue(decision.approved, decision.reason)
+            self.assertEqual(diags, [])
+            self.assertEqual(chief, "A")
+            self.assertEqual(impacted, [o for o in expected_owners if o != "A"])
+            return dispatched, stderr_buf.getvalue()
+
+        dispatched_a, log_a = _run_gate_for(self.base_sha, sha_orphan, ["A"])
+        self.assertEqual(dispatched_a, ["A"])
+        self.assertIn("orphan_fallback", log_a)
+        self.assertIn("unmapped-dir/edge_note.txt", log_a)
+
+        dispatched_b, log_b = _run_gate_for(sha_orphan, sha_mv, ["B", "A"])
+        self.assertEqual(dispatched_b, ["B", "A"])
+        self.assertIn("orphan_fallback", log_b)
+        self.assertIn("unmapped-dir/edge_note.txt", log_b)
+
+    def test_collect_cmd_owner_approvals_reuses_single_git_diff_raw_across_owners(self) -> None:
+        sha1 = self._commit_files(
+            {"crates/mod_b/lib.rs": "pub fn b() -> u32 { 50 }\n", "crates/mod_c/lib.rs": "pub fn c() -> u32 { 50 }\n"},
+            "feat: touch B and C",
+        )
+        from scripts.ci import release_train_owner_gate_collectors as rtog_collectors
+        from scripts.ci import release_train_owner_scope as rtos_scope
+        diff_calls: list[tuple[str, str]] = []
+        orig_collect = rtos_scope.collect_git_raw_diff_entries
+
+        def spy_collect(repo_root, base_sha, release_sha):
+            diff_calls.append((base_sha, release_sha))
+            return orig_collect(repo_root, base_sha, release_sha)
+
+        with mock.patch.object(rtog_collectors, "collect_git_raw_diff_entries", side_effect=spy_collect):
+            dispatched, dec, _log, _prompts = self._run_round(
+                sha1, staging_branch="release-staging/split-2026-12-12-99990001", pr_nums=[90, 91], round_num=1
+            )
+        self.assertTrue(dec.approved, dec.reason)
+        self.assertEqual(dispatched, ["B", "C", "A"])
+        self.assertEqual(len(diff_calls), 1)
+
+
+
+if __name__ == "__main__":
+    unittest.main()

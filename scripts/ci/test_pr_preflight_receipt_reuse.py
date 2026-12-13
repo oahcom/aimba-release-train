@@ -1,4 +1,4 @@
-"""Unit & real-git E2E tests for opt-in pr_preflight_cli receipt reuse alignment (#182)."""
+"""Core unit & real-git E2E tests for opt-in pr_preflight_cli receipt reuse (#182)."""
 from __future__ import annotations
 
 import contextlib
@@ -6,10 +6,7 @@ import hashlib
 import io
 import json
 import os
-import shlex
 import sqlite3
-import subprocess
-import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -21,207 +18,17 @@ import scripts.ci.release_train_evidence as rte
 import scripts.ci.release_train_gemini_receipts as rtgr
 import scripts.ci.release_train_owner_gate_collectors as rtogc
 import scripts.ci.release_train_owner_state as rtos
+from scripts.ci.pr_preflight_receipt_reuse_helpers import (
+    PreflightReceiptReuseTestBase,
+    _git_run,
+    _make_11q_reply,
+    _write_fake_eval_script,
+)
 
 
-def _git_run(cwd: Path, *args: str) -> str:
-    proc = subprocess.run(
-        ["git", *args],
-        cwd=str(cwd),
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    return proc.stdout.strip()
+class PreflightReceiptReuseE2ETest(PreflightReceiptReuseTestBase):
+    """Real-git & real-SQLite core tests aligning pr_preflight_cli with #182 domain-scope reuse."""
 
-
-def _make_11q_reply(
-    owner: str,
-    sha: str,
-    *,
-    verdict: str = "APPROVE",
-    session_id: str = "NOT_AVAILABLE",
-    rejected_prs: str = "none",
-    summary: str = "Verified domain diff, invariants, tests, and rollback path cleanly.",
-    q_count: int = 11,
-) -> str:
-    q_lines = "\n".join(
-        f"- Q{i}: Verified `crates/mod_{owner.lower()}/lib.rs` diff, invariants, and rollback path for question {i}."
-        for i in range(1, q_count + 1)
-    )
-    return (
-        f"{q_lines}\n\n"
-        f"AIMBA_RELEASE_APPROVAL:\n"
-        f"owner: {owner}\n"
-        f"release_sha: {sha}\n"
-        f"session_id: {session_id}\n"
-        f"verdict: {verdict}\n"
-        f"rejected_prs: {rejected_prs}\n"
-        f"summary: {summary}\n"
-    )
-
-
-def _write_fake_eval_script(
-    root: Path,
-    *,
-    name: str,
-    replies_by_owner: dict[str, tuple[str, str, int]],
-) -> str:
-    """Create a real executable Python eval_cmd reading prompt on stdin and writing stdout/stderr."""
-    script_path = root / f"{name}.py"
-    payload_path = root / f"{name}.json"
-    payload_path.write_text(json.dumps(replies_by_owner), encoding="utf-8")
-    script_path.write_text(
-        "import json, re, sys\n"
-        "from pathlib import Path\n"
-        f"table = json.loads(Path({str(payload_path)!r}).read_text(encoding='utf-8'))\n"
-        "prompt = sys.stdin.read()\n"
-        "m = re.search(r'^\\s*-\\s*Role:\\s*Owner\\s+([A-Z])\\b', prompt, re.MULTILINE)\n"
-        "key = m.group(1) if m else 'layer1'\n"
-        "stdout_txt, stderr_txt, rc = table.get(key, ('ok', '', 0))\n"
-        "sys.stdout.write(stdout_txt)\n"
-        "sys.stderr.write(stderr_txt)\n"
-        "raise SystemExit(int(rc))\n",
-        encoding="utf-8",
-    )
-    return f"{shlex.quote(sys.executable)} {shlex.quote(str(script_path))}"
-
-
-
-class _PreflightReceiptReuseMixin:
-    def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self._tmp.name)
-        self.repo = self.root / "repo"
-        self.repo.mkdir()
-        self.session_db = self.root / "isolated" / "work-items.sqlite3"
-        self.owners_cfg, self.base_sha = self._init_real_git_repo()
-
-    def tearDown(self) -> None:
-        self._tmp.cleanup()
-
-    def _init_real_git_repo(self) -> tuple[dict, str]:
-        _git_run(self.repo, "init", "-b", "main")
-        _git_run(self.repo, "config", "user.email", "test@example.com")
-        _git_run(self.repo, "config", "user.name", "Test User")
-        for rel, body in (
-            ("prompts/global.md", "# Global Contract v2\nFollow strict independent review.\n"),
-            ("prompts/owner_a.md", "# Owner A Chief Release Owner\nReview full repo release.\n"),
-            ("prompts/owner_b.md", "# Owner B Domain Model\nReview mod_b domain invariants.\n"),
-            ("prompts/owner_c.md", "# Owner C Agent Integration\nReview mod_c and agent_bridge invariants.\n"),
-            ("prompts/owner_k.md", "# Owner K Simplicity Gate\nReview cross-cutting complexity.\n"),
-            ("crates/mod_b/lib.rs", "pub fn b() -> u32 { 1 }\n"),
-            ("crates/mod_c/lib.rs", "pub fn c() -> u32 { 1 }\n"),
-        ):
-            p = self.repo / rel
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(body, encoding="utf-8")
-        cfg = {
-            "schema_version": 1,
-            "global_contract_path": "prompts/global.md",
-            "chief_owner": "A",
-            "owners": {
-                "A": {
-                    "role": "Chief Release Owner",
-                    "prompt_path": "prompts/owner_a.md",
-                    "is_chief_owner": True,
-                    "path_prefixes": ["prompts/"],
-                },
-                "B": {
-                    "role": "Domain Model Architect",
-                    "prompt_path": "prompts/owner_b.md",
-                    "is_chief_owner": False,
-                    "path_prefixes": ["crates/mod_b/"],
-                },
-                "C": {
-                    "role": "Agent Integration Architect",
-                    "prompt_path": "prompts/owner_c.md",
-                    "is_chief_owner": False,
-                    "path_prefixes": ["crates/mod_c/"],
-                    "bilateral_path_keywords": ["agent_bridge"],
-                },
-                "K": {
-                    "role": "Simplicity & Anti-Over-Engineering Owner",
-                    "prompt_path": "prompts/owner_k.md",
-                    "is_chief_owner": False,
-                    "cross_cutting": True,
-                    "trigger_extensions": [".py"],
-                },
-            },
-        }
-        cfg_path = self.repo / "scripts/ci/config/release-owners.json"
-        cfg_path.parent.mkdir(parents=True, exist_ok=True)
-        cfg_path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
-        _git_run(self.repo, "add", ".")
-        _git_run(self.repo, "commit", "-m", "chore: baseline")
-        return cfg, _git_run(self.repo, "rev-parse", "HEAD").lower()
-
-    def _commit_files(self, updates: dict[str, str], msg: str) -> str:
-        for rel, content in updates.items():
-            p = self.repo / rel
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(content, encoding="utf-8")
-        _git_run(self.repo, "add", ".")
-        _git_run(self.repo, "commit", "-m", msg)
-        return _git_run(self.repo, "rev-parse", "HEAD").lower()
-
-    def _receipt_rows(self) -> list[tuple]:
-        r_db = rtgr.receipts_db_path_for(self.session_db)
-        if not r_db.exists():
-            return []
-        con = sqlite3.connect(str(r_db))
-        try:
-            return con.execute(
-                "SELECT session_id, prompt_sha256, reply_sha256, archive_path, archive_sha256 "
-                "FROM gemini_owner_receipts"
-            ).fetchall()
-        finally:
-            con.close()
-
-    def _persist_trusted_receipt(
-        self,
-        *,
-        session_id: str,
-        prompt: str,
-        reply: str,
-    ) -> Path:
-        """Simulate authoritative receipt persistence by a trusted dispatcher (chatgpt_eval_dispatch / Gemini bridge)."""
-        self.session_db.parent.mkdir(parents=True, exist_ok=True)
-        if not self.session_db.exists():
-            self.session_db.write_bytes(b"")
-        r_db = rtgr.receipts_db_path_for(self.session_db)
-        archives_dir = r_db.parent / rtgr.ARCHIVES_DIR_NAME
-        prompt_sha = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
-        archive_path, arch_sha, arch_size = rtgr._write_immutable_archive(archives_dir, session_id, reply)
-        con = rtgr._init_receipts_db(r_db)
-        try:
-            con.execute(
-                """INSERT INTO gemini_owner_receipts
-                   (session_id,prompt_text,prompt_sha256,reply_sha256,archive_path,archive_sha256,archive_size,
-                    provider,model,mode,bridge_url,bridge_chat_id,created_at)
-                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (
-                    session_id,
-                    prompt,
-                    prompt_sha,
-                    arch_sha,
-                    archive_path,
-                    arch_sha,
-                    arch_size,
-                    "gemini",
-                    "trusted-bridge",
-                    "trusted",
-                    "http://127.0.0.1:3391",
-                    "trusted-chat",
-                    rtgr._now_iso(),
-                ),
-            )
-            con.commit()
-        finally:
-            con.close()
-        return Path(archive_path)
-
-
-class PreflightReceiptReuseE2ETest(_PreflightReceiptReuseMixin, unittest.TestCase):
     def test_preflight_prompt_core_spec_sha256_byte_for_byte_matches_release_train(self) -> None:
         pr_sha = self._commit_files(
             {"crates/mod_c/lib.rs": "pub fn c() -> u32 { 2 }\n"},
@@ -458,105 +265,6 @@ class PreflightReceiptReuseE2ETest(_PreflightReceiptReuseMixin, unittest.TestCas
             )
         )
 
-    def test_negative_poc_rejects_missing_sid_incomplete_11q_malformed_reject_and_nonzero(
-        self,
-    ) -> None:
-        pr_sha = self._commit_files(
-            {"crates/mod_c/lib.rs": "pub fn c() -> u32 { 3 }\n"},
-            "feat(mod_c): negative poc test",
-        )
-        plan = preflight.build_preflight_plan(
-            repo="oahcom/AiMemoryBrainArchitecture",
-            repo_root=self.repo,
-            pr_number=201,
-            base_sha=self.base_sha,
-            head_sha=pr_sha,
-            changed_files=["crates/mod_c/lib.rs"],
-            layer="2",
-            config=self.owners_cfg,
-        )
-        sid = "33333333-4444-4555-8666-777777777777"
-        cases = [
-            (
-                "missing_session_id",
-                _make_11q_reply("C", pr_sha, verdict="APPROVE", session_id="NOT_AVAILABLE"),
-                "no session id emitted\n",
-                0,
-                False,
-                "skipped_missing_session_id",
-            ),
-            (
-                "incomplete_11q",
-                _make_11q_reply("C", pr_sha, verdict="APPROVE", session_id=sid, q_count=10),
-                f"verified_conversation_id={sid}\n",
-                0,
-                False,
-                "skipped_validation_failed",
-            ),
-            (
-                "boilerplate_summary",
-                _make_11q_reply("C", pr_sha, verdict="APPROVE", session_id=sid, summary="LGTM"),
-                f"verified_conversation_id={sid}\n",
-                0,
-                False,
-                "skipped_validation_failed",
-            ),
-            (
-                "wrong_sha",
-                _make_11q_reply("C", "f" * 40, verdict="APPROVE", session_id=sid),
-                f"verified_conversation_id={sid}\n",
-                0,
-                False,
-                "skipped_validation_failed",
-            ),
-            (
-                "malformed_no_block",
-                "Looks fine to me without any structured block.",
-                f"verified_conversation_id={sid}\n",
-                0,
-                False,
-                "skipped_validation_failed",
-            ),
-            (
-                "valid_reject_not_written_as_approve",
-                _make_11q_reply(
-                    "C",
-                    pr_sha,
-                    verdict="REJECT",
-                    session_id=sid,
-                    rejected_prs="201",
-                    summary="Found real invariant regression in crates/mod_c/lib.rs.",
-                ),
-                f"verified_conversation_id={sid}\n",
-                0,
-                True,
-                "skipped_non_approve",
-            ),
-            (
-                "nonzero_exit",
-                _make_11q_reply("C", pr_sha, verdict="APPROVE", session_id=sid),
-                f"verified_conversation_id={sid}\n",
-                1,
-                False,
-                "skipped_nonzero_exit",
-            ),
-        ]
-        for name, stdout_txt, stderr_txt, rc, expect_valid, expect_status in cases:
-            with self.subTest(case=name):
-                eval_cmd = _write_fake_eval_script(
-                    self.root,
-                    name=f"neg_{name}",
-                    replies_by_owner={"C": (stdout_txt, stderr_txt, rc)},
-                )
-                out = preflight.dispatch_preflight_prompts(
-                    plan,
-                    eval_cmd=eval_cmd,
-                )["owner_C"]
-                self.assertEqual(out["validation_ok"], expect_valid, out)
-                self.assertFalse(out["receipt_persisted"], out)
-                self.assertEqual(out["receipt_status"], expect_status, out)
-        self.assertEqual(self._receipt_rows(), [])
-
     def test_chief_owner_a_never_persists_or_reuses_receipts(self) -> None:
         pr_sha = self._commit_files(
             {"prompts/owner_b.md": "# Owner B v2\nUpdated instructions.\n"},
@@ -635,214 +343,96 @@ class PreflightReceiptReuseE2ETest(_PreflightReceiptReuseMixin, unittest.TestCas
             )
         )
 
-    def test_p1_1_fake_eval_cmd_cannot_forge_or_pollute_production_gemini_owner_receipts(self) -> None:
-        self.assertFalse(hasattr(preflight, "persist_preflight_owner_receipt"))
-        self.assertFalse(hasattr(preflight, "_ensure_session_db_anchor"))
+    def test_p0_pure_chatgpt_receipt_reuse_without_gemini_db(self) -> None:
         pr_sha = self._commit_files(
-            {"crates/mod_c/lib.rs": "pub fn c() -> u32 { 7 }\n"},
-            "feat(mod_c): cli main test",
+            {"crates/mod_c/lib.rs": "pub fn c() -> u32 { 301 }\n"},
+            "feat(mod_c): pure chatgpt reuse without gemini db",
         )
-        sid = "66666666-7777-4888-8999-aaaaaaaaaaaa"
-        reply = _make_11q_reply("C", pr_sha, verdict="APPROVE", session_id=sid)
-        eval_cmd = _write_fake_eval_script(
-            self.root,
-            name="eval_cli",
-            replies_by_owner={
-                "C": (
-                    reply,
-                    f"verified_conversation_id={sid}\n",
-                    0,
-                )
-            },
+        plan = preflight.build_preflight_plan(
+            repo="oahcom/AiMemoryBrainArchitecture",
+            repo_root=self.repo,
+            pr_number=901,
+            base_sha=self.base_sha,
+            head_sha=pr_sha,
+            changed_files=["crates/mod_c/lib.rs"],
+            layer="2",
+            config=self.owners_cfg,
         )
-        cfg_file = self.repo / "scripts/ci/config/release-owners.json"
-
-        # 1) Even with a forged --eval-cmd emitting valid 11Q APPROVE + UUID, CLI MUST NOT create or write receipts DB
-        buf1 = io.StringIO()
-        with contextlib.redirect_stdout(buf1):
-            rc1 = preflight.main(
-                [
-                    "--repo-root",
-                    str(self.repo),
-                    "--pr",
-                    "401",
-                    "--base",
-                    self.base_sha,
-                    "--head",
-                    pr_sha,
-                    "--layer",
-                    "2",
-                    "--config",
-                    str(cfg_file),
-                    "--dispatch",
-                    "--eval-cmd",
-                    eval_cmd,
-                    "--session-db",
-                    str(self.session_db),
-                    "--include-prompts",
-                ]
+        sid_c = "11111111-2222-4333-8444-555555555555"
+        reply_c = _make_11q_reply("C", pr_sha, verdict="APPROVE", session_id=sid_c)
+        arch_dir = self.root / "chatgpt-archives"
+        arch_dir.mkdir(parents=True, exist_ok=True)
+        arch = arch_dir / f"{sid_c}.txt"
+        arch.write_text(reply_c, encoding="utf-8")
+        r_sha = hashlib.sha256(reply_c.encode("utf-8")).hexdigest()
+        ts = "2026-12-12T12:00:00Z"
+        self.session_db.parent.mkdir(parents=True, exist_ok=True)
+        con = sqlite3.connect(str(self.session_db))
+        try:
+            con.execute(
+                "CREATE TABLE IF NOT EXISTS chatgpt_jobs ("
+                "conversation_id TEXT, operation TEXT, status TEXT, "
+                "arguments_json TEXT, result_json TEXT, created_at TEXT, completed_at TEXT)"
             )
-        self.assertEqual(rc1, 0)
-        data1 = json.loads(buf1.getvalue())
-        self.assertTrue(data1["dispatch_results"]["owner_C"]["validation_ok"])
-        self.assertEqual(data1["dispatch_results"]["owner_C"]["verdict"], "APPROVE")
-        self.assertFalse(data1["dispatch_results"]["owner_C"]["receipt_persisted"])
-        self.assertEqual(data1["dispatch_results"]["owner_C"]["receipt_status"], "read_only_not_persisted")
-        self.assertFalse(self.session_db.exists())
+            con.execute(
+                "INSERT INTO chatgpt_jobs VALUES (?,?,?,?,?,?,?)",
+                (sid_c, "session.create", "succeeded", json.dumps({"prompt": "ping"}), json.dumps({"conversation_id": sid_c}), ts, ts),
+            )
+            con.execute(
+                "INSERT INTO chatgpt_jobs VALUES (?,?,?,?,?,?,?)",
+                (
+                    sid_c, "session.send", "succeeded",
+                    json.dumps({"prompt": plan["prompts"]["owner_C"]["prompt"]}),
+                    json.dumps({
+                        "conversation_id": sid_c, "reply_state": "captured", "receipt_durable": True,
+                        "reply_sha256": r_sha, "archive_path": str(arch), "archive_sha256": r_sha,
+                    }),
+                    ts, ts,
+                ),
+            )
+            con.commit()
+        finally:
+            con.close()
+        os.chmod(self.session_db, 0o600)
+        # Ensure Gemini receipts DB does NOT exist
         self.assertFalse(rtgr.receipts_db_path_for(self.session_db).exists())
-        self.assertEqual(self._receipt_rows(), [])
+        reusable = preflight.check_reusable_owner_receipts(plan, session_db=self.session_db)
+        self.assertTrue(reusable["owner_C"]["reusable"], reusable)
+        self.assertEqual(reusable["owner_C"]["status"], "hit")
+        self.assertEqual(reusable["owner_C"]["session_id"], sid_c)
+        self.assertEqual(reusable["owner_C"]["verdict"], "APPROVE")
 
-        # Production release-train receipt reuse MUST NOT see any forged receipt
-        prompt_c = data1["prompts"]["owner_C"]["prompt"]
-        fp_c = data1["prompts"]["owner_C"]["domain_scope_fingerprint"]
-        self.assertIsNone(
-            rtos.find_reusable_owner_approval_in_receipts(
-                self.session_db,
-                release_sha=pr_sha,
-                expected_owner="C",
-                expected_prompt=prompt_c,
-                owner_prompt_matcher=rte._owner_prompt_matches,
-                base_sha=self.base_sha,
-                domain_scope_fingerprint=fp_c,
-                repo="oahcom/AiMemoryBrainArchitecture",
-            )
-        )
+    def test_structural_line_and_cc_guards_for_hardened_modules(self) -> None:
+        import ast
 
-        # 2) Once a trusted dispatcher writes the receipt, CLI read-only lookup reports reusable hit
-        self._persist_trusted_receipt(session_id=sid, prompt=prompt_c, reply=reply)
-        buf2 = io.StringIO()
-        with contextlib.redirect_stdout(buf2):
-            rc2 = preflight.main(
-                [
-                    "--repo-root",
-                    str(self.repo),
-                    "--pr",
-                    "401",
-                    "--base",
-                    self.base_sha,
-                    "--head",
-                    pr_sha,
-                    "--layer",
-                    "2",
-                    "--config",
-                    str(cfg_file),
-                    "--session-db",
-                    str(self.session_db),
-                ]
-            )
-        self.assertEqual(rc2, 0)
-        data2 = json.loads(buf2.getvalue())
-        self.assertTrue(data2["reusable_receipts"]["owner_C"]["reusable"])
-        self.assertEqual(data2["reusable_receipts"]["owner_C"]["status"], "hit")
-        self.assertEqual(data2["reusable_receipts"]["owner_C"]["session_id"], sid)
-        self.assertEqual(len(self._receipt_rows()), 1)
+        def _cc(node: ast.AST) -> int:
+            c = 1
+            for child in ast.walk(node):
+                if isinstance(child, (ast.If, ast.While, ast.For, ast.AsyncFor, ast.ExceptHandler, ast.With, ast.AsyncWith, ast.IfExp)):
+                    c += 1
+                elif isinstance(child, ast.BoolOp):
+                    c += len(child.values) - 1
+                elif isinstance(child, ast.comprehension):
+                    c += 1 + len(child.ifs)
+            return c
 
-    def test_p1_1_cross_repo_receipt_reuse_rejected_fail_closed(self) -> None:
-        pr_sha = self._commit_files(
-            {"crates/mod_c/lib.rs": "pub fn c() -> u32 { 11 }\n"},
-            "feat(mod_c): shared git object across repos",
-        )
-        repo_a = "oahcom/repo-alpha"
-        repo_b = "oahcom/repo-beta"
-        plan_a = preflight.build_preflight_plan(
-            repo=repo_a,
-            repo_root=self.repo,
-            pr_number=501,
-            base_sha=self.base_sha,
-            head_sha=pr_sha,
-            changed_files=["crates/mod_c/lib.rs"],
-            layer="2",
-            config=self.owners_cfg,
-        )
-        plan_b = preflight.build_preflight_plan(
-            repo=repo_b,
-            repo_root=self.repo,
-            pr_number=501,
-            base_sha=self.base_sha,
-            head_sha=pr_sha,
-            changed_files=["crates/mod_c/lib.rs"],
-            layer="2",
-            config=self.owners_cfg,
-        )
-        fp_a = plan_a["prompts"]["owner_C"]["domain_scope_fingerprint"]
-        fp_b = plan_b["prompts"]["owner_C"]["domain_scope_fingerprint"]
-        self.assertIsNotNone(fp_a)
-        self.assertIsNotNone(fp_b)
-        self.assertNotEqual(fp_a, fp_b)
+        ci_dir = Path(__file__).resolve().parent
+        drift_src = (ci_dir / "release_train_drift_gate.py").read_text(encoding="utf-8")
+        self.assertLess(len(drift_src.splitlines()), 550)
+        for node in ast.walk(ast.parse(drift_src)):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                self.assertLessEqual(_cc(node), 20, f"release_train_drift_gate.py:{node.name} CC={_cc(node)}")
 
-        sid = "88888888-9999-4aaa-8bbb-cccccccccccc"
-        self._persist_trusted_receipt(
-            session_id=sid,
-            prompt=plan_a["prompts"]["owner_C"]["prompt"],
-            reply=_make_11q_reply("C", pr_sha, verdict="APPROVE", session_id=sid),
-        )
+        ra_src = (ci_dir / "release_approval.py").read_text(encoding="utf-8")
+        self.assertLess(len(ra_src.splitlines()), 850)
 
-        # Same repo HIT (case-insensitive normalization)
-        hit_same = rtos.find_reusable_owner_approval_in_receipts(
-            self.session_db,
-            release_sha=pr_sha,
-            expected_owner="C",
-            expected_prompt=plan_a["prompts"]["owner_C"]["prompt"],
-            owner_prompt_matcher=rte._owner_prompt_matches,
-            base_sha=self.base_sha,
-            domain_scope_fingerprint=fp_a,
-            repo="OAHCOM/Repo-Alpha.git",
-        )
-        self.assertIsNotNone(hit_same)
+        state_src = (ci_dir / "release_train_owner_state.py").read_text(encoding="utf-8")
+        self.assertLessEqual(len(state_src.splitlines()), 400)
+        for node in ast.walk(ast.parse(state_src)):
+            if isinstance(node, ast.FunctionDef) and node.name == "_scan_chatgpt_jobs_canonical":
+                self.assertLessEqual(_cc(node), 15, f"_scan_chatgpt_jobs_canonical CC={_cc(node)}")
 
-        # Different repo sharing identical git commits & diff -> MUST MISS (Fail-Closed)
-        batch_sha = self._commit_files(
-            {"crates/mod_b/lib.rs": "pub fn b() -> u32 { 11 }\n"},
-            "feat(mod_b): unrelated change",
-        )
-        fp_b_batch = rtdg.compute_owner_domain_scope_fingerprint(
-            self.repo, "C", self.owners_cfg, base_sha=self.base_sha, release_sha=batch_sha, repo=repo_b
-        )
-        prompt_b_batch = ra.build_owner_review_prompt(
-            self.repo,
-            "C",
-            self.owners_cfg,
-            release_branch="release-staging/split-2026-12-12-aaaaaaaa",
-            release_sha=batch_sha,
-            pr_numbers=(501, 502),
-            changed_files=["crates/mod_b/lib.rs", "crates/mod_c/lib.rs"],
-            diff_summary="",
-            trusted_ref=self.base_sha,
-            domain_scoped=True,
-            base_sha=self.base_sha,
-            slim_prompt=True,
-            domain_scope_fingerprint=fp_b_batch,
-            repo=repo_b,
-        )
-        self.assertIsNone(
-            rtos.find_reusable_owner_approval_in_receipts(
-                self.session_db,
-                release_sha=batch_sha,
-                expected_owner="C",
-                expected_prompt=prompt_b_batch,
-                owner_prompt_matcher=rte._owner_prompt_matches,
-                base_sha=self.base_sha,
-                domain_scope_fingerprint=fp_b_batch,
-                repo=repo_b,
-            )
-        )
-        # Even exact-SHA lookup with mismatched repo parameter MUST fail closed
-        self.assertIsNone(
-            rtos.find_reusable_owner_approval_in_receipts(
-                self.session_db,
-                release_sha=pr_sha,
-                expected_owner="C",
-                expected_prompt=plan_a["prompts"]["owner_C"]["prompt"],
-                owner_prompt_matcher=rte._owner_prompt_matches,
-                base_sha=self.base_sha,
-                domain_scope_fingerprint=fp_a,
-                repo=repo_b,
-            )
-        )
-        # Invalid repo identifiers fail closed everywhere
-        self.assertIsNone(
-            rtdg.compute_owner_domain_scope_fingerprint(
-                self.repo, "C", self.owners_cfg, base_sha=self.base_sha, release_sha=pr_sha, repo="../evil"
-            )
-        )
 
+
+if __name__ == "__main__":
+    unittest.main()
