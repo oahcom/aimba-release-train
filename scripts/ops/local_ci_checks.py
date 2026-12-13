@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 import functools
 import os
 from pathlib import Path
@@ -136,7 +136,14 @@ class CheckResult:
     stderr_full: str = field(default="", repr=False, compare=False)
 
     def to_report_dict(self) -> dict[str, object]:
-        return {k: v for k, v in asdict(self).items() if k not in ("stdout_full", "stderr_full")}
+        return {
+            "name": self.name, "cmd": list(self.cmd), "ok": self.ok,
+            "exit_code": self.exit_code, "duration_sec": self.duration_sec,
+            "stdout_tail": self.stdout_tail, "stderr_tail": self.stderr_tail,
+            "timed_out": self.timed_out, "dry_run": self.dry_run,
+            "alert_emitted": self.alert_emitted, "alert_deduped": self.alert_deduped,
+            "degraded": self.degraded, "degraded_reason": self.degraded_reason,
+        }
 
 
 def build_schedule_checks(py: str, repo: str) -> tuple[CheckSpec, ...]:
@@ -288,6 +295,7 @@ def _execute_check_once(
     spec: CheckSpec, work_dir: Path, env: dict[str, str], timeout_seconds: int
 ) -> tuple[CheckResult, str, str]:
     started = time.monotonic()
+    keep_full = spec.name == "protection-fingerprint"
     try:
         proc = subprocess.Popen(
             list(spec.cmd), cwd=str(work_dir), env=env,
@@ -297,7 +305,7 @@ def _execute_check_once(
         err = str(exc)
         return CheckResult(
             spec.name, list(spec.cmd), False, 127, round(time.monotonic() - started, 3),
-            stderr_tail=err[-SUMMARY_SNIPPET_CHARS:], stderr_full=err,
+            stderr_tail=err[-SUMMARY_SNIPPET_CHARS:], stderr_full=err if keep_full else "",
         ), "", err
     try:
         stdout, stderr = proc.communicate(timeout=timeout_seconds)
@@ -306,7 +314,7 @@ def _execute_check_once(
             spec.name, list(spec.cmd), proc.returncode == 0, proc.returncode,
             round(time.monotonic() - started, 3),
             stdout_tail=out_s[-SUMMARY_SNIPPET_CHARS:], stderr_tail=err_s[-SUMMARY_SNIPPET_CHARS:],
-            stdout_full=out_s, stderr_full=err_s,
+            stdout_full=out_s if keep_full else "", stderr_full=err_s if keep_full else "",
         ), out_s, err_s
     except subprocess.TimeoutExpired:
         stdout, stderr = _terminate_process_group(proc)
@@ -314,7 +322,7 @@ def _execute_check_once(
         return CheckResult(
             spec.name, list(spec.cmd), False, 124, round(time.monotonic() - started, 3),
             stdout_tail=stdout[-SUMMARY_SNIPPET_CHARS:], stderr_tail=err_s[-SUMMARY_SNIPPET_CHARS:],
-            timed_out=True, stdout_full=stdout, stderr_full=err_s,
+            timed_out=True, stdout_full=stdout if keep_full else "", stderr_full=err_s if keep_full else "",
         ), stdout, err_s
 
 
