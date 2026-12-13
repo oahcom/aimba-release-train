@@ -26,8 +26,6 @@ import signal
 import subprocess
 import sys
 import time
-import urllib.error
-import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Sequence
@@ -75,8 +73,13 @@ def classify_retry_outcome(
 CST_TZ = ZoneInfo("Asia/Shanghai")
 DEFAULT_LOCK_FILE = "/var/lib/aimba-release-train/release-train.lock"
 DEFAULT_BASELINE_DIGEST_PATH = "/var/lib/aimba/baseline_digest.md"
-BASELINE_DIGEST_MAX_AGE_SECONDS = 3600
-_HEAD_SHA_RE = re.compile(r"(?im)\bhead_sha\s*[:=]\s*`?([0-9a-f]{40})`?")
+BASELINE_DIGEST_MAX_AGE_SECONDS = _turbo_helpers.BASELINE_DIGEST_MAX_AGE_SECONDS
+DigestCheckResult = _turbo_helpers.DigestCheckResult
+HealthCheckResult = _turbo_helpers.HealthCheckResult
+check_baseline_digest = _turbo_helpers.check_baseline_digest
+wait_for_baseline_digest = _turbo_helpers.wait_for_baseline_digest
+probe_endpoint_health = _turbo_helpers.probe_endpoint_health
+check_eval_backends_health = _turbo_helpers.check_eval_backends_health
 
 
 @dataclass(frozen=True)
@@ -95,20 +98,6 @@ class CycleOutcome:
     retry_class: str
     retry_after_seconds: int
     blocker_kind: str
-
-
-@dataclass(frozen=True)
-class DigestCheckResult:
-    ready: bool
-    reason: str
-    head_sha: str = ""
-    age_seconds: Optional[float] = None
-
-
-@dataclass(frozen=True)
-class HealthCheckResult:
-    healthy: bool
-    reason: str
 
 
 def current_cst_date(now_utc: Optional[dt.datetime] = None) -> str:
@@ -139,89 +128,6 @@ def compute_work_identity(
 def has_pending_tx_checkpoint(lock_file: str) -> bool:
     """Return True iff the Phase 2 transaction checkpoint exists."""
     return tx_checkpoint_path_for_lock(lock_file).is_file()
-
-
-def check_baseline_digest(
-    digest_path: Path,
-    *,
-    expected_main_sha: str,
-    max_age_seconds: int = BASELINE_DIGEST_MAX_AGE_SECONDS,
-    now_epoch: Optional[float] = None,
-) -> DigestCheckResult:
-    """Verify atomic baseline_digest.md matches expected_main_sha and is fresh (<3600s)."""
-    if not digest_path.is_file():
-        return DigestCheckResult(ready=False, reason="digest_missing")
-    try:
-        st = digest_path.stat()
-        now = time.time() if now_epoch is None else now_epoch
-        age = max(0.0, now - st.st_mtime)
-        if age >= max_age_seconds:
-            return DigestCheckResult(ready=False, reason="digest_stale", age_seconds=age)
-        text = digest_path.read_text(encoding="utf-8", errors="replace")
-    except OSError as exc:
-        return DigestCheckResult(ready=False, reason=f"digest_io_error:{exc}")
-    m = _HEAD_SHA_RE.search(text)
-    if not m:
-        return DigestCheckResult(ready=False, reason="digest_head_sha_missing", age_seconds=age)
-    found_sha = m.group(1).lower()
-    if found_sha != expected_main_sha.strip().lower():
-        return DigestCheckResult(
-            ready=False, reason="digest_head_sha_mismatch", head_sha=found_sha, age_seconds=age
-        )
-    return DigestCheckResult(ready=True, reason="ok", head_sha=found_sha, age_seconds=age)
-
-
-def wait_for_baseline_digest(
-    digest_path: Path,
-    *,
-    expected_main_sha: str,
-    timeout_seconds: int = 180,
-    poll_interval_seconds: float = 5.0,
-    sleep_fn: Callable[[float], None] = time.sleep,
-    clock_fn: Callable[[], float] = time.monotonic,
-    now_epoch_fn: Callable[[], float] = time.time,
-    stop_requested_fn: Callable[[], bool] = lambda: False,
-) -> DigestCheckResult:
-    """Bounded wait for baseline_digest.md synchronization without holding release-train.lock."""
-    deadline = clock_fn() + max(0, timeout_seconds)
-    last = check_baseline_digest(digest_path, expected_main_sha=expected_main_sha, now_epoch=now_epoch_fn())
-    while not last.ready and not stop_requested_fn():
-        remaining = deadline - clock_fn()
-        if remaining <= 0:
-            break
-        sleep_fn(min(poll_interval_seconds, remaining))
-        last = check_baseline_digest(digest_path, expected_main_sha=expected_main_sha, now_epoch=now_epoch_fn())
-    return last
-
-
-def probe_endpoint_health(url: str, *, timeout_seconds: float = 3.0) -> bool:
-    """Lightweight HTTP reachability probe (no account enumeration or cooldown duplication)."""
-    try:
-        req = urllib.request.Request(url, method="GET")
-        with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:
-            return 200 <= int(getattr(resp, "status", 200)) < 500
-    except urllib.error.HTTPError as exc:
-        return 200 <= int(exc.code) < 500
-    except Exception:
-        return False
-
-
-def check_eval_backends_health(
-    *,
-    bridge_urls: Sequence[str] = (),
-    so_mcp_url: str = "",
-    probe_fn: Callable[[str], bool] = probe_endpoint_health,
-) -> HealthCheckResult:
-    """Lightweight liveness check: at least one Gemini bridge OR so-mcp endpoint is reachable."""
-    urls = [u.strip() for u in bridge_urls if u and u.strip()]
-    mcp = (so_mcp_url or "").strip()
-    if not urls and not mcp:
-        return HealthCheckResult(healthy=True, reason="no_health_endpoints_configured")
-    bridge_ok = any(probe_fn(u) for u in urls) if urls else False
-    mcp_ok = probe_fn(mcp) if mcp else False
-    if bridge_ok or mcp_ok:
-        return HealthCheckResult(healthy=True, reason="ok")
-    return HealthCheckResult(healthy=False, reason="eval_backends_unreachable")
 
 
 VALID_RETRY_CLASSES = _turbo_helpers.VALID_RETRY_CLASSES
@@ -482,8 +388,11 @@ class TurboSupervisor:
         if not has_tx and self._pre_cycle_hooks_fn is not None:
             hook_res = self._pre_cycle_hooks_fn(cst_date)
             if isinstance(hook_res, Mapping) and hook_res.get("main_sync_blocked"):
-                _turbo_helpers.log_turbo_event("cycle_end", cst_date=cst_date, action="wait_blocked:main_sync_blocked", retry_class="blocked_permanent", blocker_kind="main_sync_blocked", sleep_seconds=self.permanent_poll_seconds, exit_code="none")
-                return "wait_blocked:main_sync_blocked", self.permanent_poll_seconds
+                is_wait = hook_res.get("main_sync_wait_mode") == "waiting"
+                act = "wait_main_sync_pending" if is_wait else "wait_blocked:main_sync_blocked"
+                delay = self.idle_poll_seconds if is_wait else self.permanent_poll_seconds
+                _turbo_helpers.log_turbo_event("cycle_end", cst_date=cst_date, action=act, retry_class="blocked_transient" if is_wait else "blocked_permanent", blocker_kind="main_sync_pending" if is_wait else "main_sync_blocked", sleep_seconds=delay, exit_code="none")
+                return act, delay
         identity, pre_result = self._prepare_cycle_identity(cst_date, has_tx)
         if pre_result is not None or identity is None:
             action, sleep_seconds = pre_result or ("work_identity_error", self._next_transient_delay())

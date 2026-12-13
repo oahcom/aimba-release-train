@@ -2,9 +2,14 @@
 from __future__ import annotations
 
 import re
+import contextlib
+import fcntl
+import os
+import shutil
 import subprocess
 import sys
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from pathlib import Path
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 sys.modules.setdefault("release_train_git_utils", sys.modules[__name__])
 sys.modules.setdefault("scripts.ci.release_train_git_utils", sys.modules[__name__])
@@ -37,6 +42,82 @@ def _is_git_ancestor(repo_dir: str, anc: str, desc: str) -> Optional[bool]:
     if proc.returncode == 1:
         return False
     return None
+
+
+def has_synced_main_trailer(repo_dir: str, release_ref: str, main_sha: str) -> bool:
+    """Return True iff `release_ref` history has an exact `Synced-Main-SHA` trailer matching `main_sha`."""
+    target = (main_sha or "").strip().lower()
+    if not _HEX40_RE.fullmatch(target):
+        return False
+    proc = _run_git(repo_dir, ["log", "--format=%(trailers:key=Synced-Main-SHA,valueonly)", release_ref])
+    if proc.returncode != 0:
+        return False
+    return any(ln.strip().lower() == target for ln in proc.stdout.splitlines())
+
+
+@contextlib.contextmanager
+def managed_repo_lock(repo_dir: Path) -> Iterator[None]:
+    """Serialize concurrent access to a shared managed git clone via fcntl.flock."""
+    lock_path = Path(f"{repo_dir}.lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, "a+", encoding="utf-8") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+def ensure_managed_target_repo(
+    repo_slug: str,
+    *,
+    target_dir: Path | str | None = None,
+    reference_repo: Path | str | None = None,
+    env: Mapping[str, str] | None = None,
+    run_fn: Callable[..., Any] = subprocess.run,
+) -> Path:
+    """Ensure a writable non-bare clone of `repo_slug` exists with authenticated HTTPS origin."""
+    from scripts.ci.gh_transient_retry_helpers import run_git_clone_with_retry
+    from scripts.ci.release_train_github import build_github_git_env
+
+    em = os.environ if env is None else env
+    git_env = build_github_git_env(dict(em))
+    if target_dir is not None and str(target_dir).strip():
+        dest = Path(target_dir)
+    elif (em.get("AIMBA_SYNC_REPO_DIR") or "").strip():
+        dest = Path(em["AIMBA_SYNC_REPO_DIR"].strip())
+    else:
+        dest = Path((em.get("AIMBA_STATE_DIR") or "/var/lib/aimba-release-train").strip() or "/var/lib/aimba-release-train") / "aimba-sync-repo"
+    remote_url = f"https://github.com/{repo_slug.strip()}.git"
+
+    with managed_repo_lock(dest):
+        is_valid = (dest / ".git").exists() and run_fn(
+            ["git", "rev-parse", "--is-bare-repository"],
+            cwd=str(dest), capture_output=True, text=True, timeout=15, check=False, env=git_env,
+        ).stdout.strip().lower() == "false"
+        if not is_valid:
+            if dest.exists():
+                shutil.rmtree(dest)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            subargs: List[str] = ["clone"]
+            raw_ref = reference_repo if reference_repo is not None else (em.get("AIMBA_GIT_REFERENCE_REPO") or "").strip()
+            if raw_ref and Path(raw_ref).exists() and os.access(raw_ref, os.R_OK):
+                subargs.extend(["--reference-if-able", str(raw_ref)])
+            subargs.extend([remote_url, str(dest)])
+
+            def _do_clone() -> str:
+                p = run_fn(["git", *subargs], capture_output=True, text=True, timeout=300, check=False, env=git_env)
+                if p.returncode != 0:
+                    raise RuntimeError(f"git clone {repo_slug} failed (rc={p.returncode}): {(p.stderr or '').strip()[:300]}")
+                return p.stdout or ""
+
+            run_git_clone_with_retry(subargs, _do_clone)
+        cur = run_fn(["git", "remote", "get-url", "origin"], cwd=str(dest), capture_output=True, text=True, timeout=15, check=False, env=git_env)
+        if cur.returncode != 0 or (cur.stdout or "").strip() != remote_url:
+            p = run_fn(["git", "remote", "set-url", "origin", remote_url], cwd=str(dest), capture_output=True, text=True, timeout=15, check=False, env=git_env)
+            if p.returncode != 0:
+                raise RuntimeError(f"git remote set-url origin failed: {(p.stderr or '').strip()[:200]}")
+    return dest
 
 
 def _collect_exclude_refs(

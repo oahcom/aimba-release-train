@@ -42,6 +42,46 @@ from release_train_selection import (
     REQUIRED_CHECKS, REQUIRED_CHECKS_APP_ID, evaluate_checks,
 )
 
+_AUTH_DEDUP_KEYS = frozenset({"http.https://github.com/.extraheader", "credential.helper"})
+
+
+def build_github_git_env(
+    base_env: Optional[Dict[str, str]] = None,
+    *,
+    token: Optional[str] = None,
+) -> Dict[str, str]:
+    """Build git env with deduplicated in-memory GitHub HTTPS extraheader auth."""
+    env = dict(os.environ if base_env is None else base_env)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    existing: List[Tuple[str, str]] = []
+    try:
+        raw_count = int((env.get("GIT_CONFIG_COUNT") or "0").strip() or "0")
+    except ValueError:
+        raw_count = 0
+    for idx in range(max(0, raw_count)):
+        k = env.pop(f"GIT_CONFIG_KEY_{idx}", None)
+        v = env.pop(f"GIT_CONFIG_VALUE_{idx}", None)
+        if k is not None and v is not None and k.strip().lower() not in _AUTH_DEDUP_KEYS:
+            existing.append((k, v))
+    tok = (token if token is not None else (env.get("GH_TOKEN") or env.get("GITHUB_TOKEN") or "")).strip()
+    cfg_items: List[Tuple[str, str]] = [
+        *existing,
+        ("http.version", "HTTP/1.1"),
+        ("http.lowSpeedLimit", "1000"),
+        ("http.lowSpeedTime", "30"),
+    ]
+    if tok:
+        b64 = base64.b64encode(f"x-access-token:{tok}".encode("utf-8")).decode("ascii")
+        cfg_items.extend([
+            ("credential.helper", ""),
+            ("http.https://github.com/.extraheader", f"AUTHORIZATION: basic {b64}"),
+        ])
+    env["GIT_CONFIG_COUNT"] = str(len(cfg_items))
+    for idx, (k, v) in enumerate(cfg_items):
+        env[f"GIT_CONFIG_KEY_{idx}"] = k
+        env[f"GIT_CONFIG_VALUE_{idx}"] = v
+    return env
+
 
 class GitHubCLI:
     def __init__(self, repo: str, dry_run: bool = False) -> None:
@@ -114,23 +154,7 @@ class GitHubCLI:
 
     def _git_remote(self, subargs: Sequence[str], *, cwd: Optional[str] = None, timeout: Optional[int] = 180) -> str:
         """Run a remote git command with GH_TOKEN injected strictly via env (zero argv /proc/cmdline or disk exposure)."""
-        token = (os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or "").strip()
-        env = dict(os.environ)
-        cfg_items = [
-            ("http.version", "HTTP/1.1"),
-            ("http.lowSpeedLimit", "1000"),
-            ("http.lowSpeedTime", "30"),
-        ]
-        if token:
-            b64 = base64.b64encode(f"x-access-token:{token}".encode("utf-8")).decode("ascii")
-            cfg_items.extend([
-                ("credential.helper", ""),
-                ("http.https://github.com/.extraheader", f"AUTHORIZATION: basic {b64}"),
-            ])
-        env["GIT_CONFIG_COUNT"] = str(len(cfg_items))
-        for idx, (k, v) in enumerate(cfg_items):
-            env[f"GIT_CONFIG_KEY_{idx}"] = k
-            env[f"GIT_CONFIG_VALUE_{idx}"] = v
+        env = build_github_git_env()
         if subargs and subargs[0] in ("fetch", "ls-remote", "push"):
             return self._run_with_transient_retry(["git", *subargs], cwd=cwd, env=env, timeout=timeout)
         if subargs and subargs[0] == "clone":

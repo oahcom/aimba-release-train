@@ -305,6 +305,9 @@ def converge_diverged_today_branch(
         cwd=cwd, capture_output=True, text=True, timeout=60,
     )
     if anc.returncode == 1 and rev.returncode == 1:
+        from release_train_git_utils import has_synced_main_trailer
+        if has_synced_main_trailer(cwd, live_today_sha, live_main_sha):
+            return False
         try:
             return _merge_main_into_today_branch(gh, cwd, today_branch, live_today_sha, live_main_sha)
         except Exception as exc:

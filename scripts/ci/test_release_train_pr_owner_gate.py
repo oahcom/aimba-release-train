@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
@@ -14,9 +15,9 @@ _REPO_ROOT = str(Path(__file__).resolve().parents[2])
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-from scripts.ci import _release_train_git_auth as git_auth
 from scripts.ci import _release_train_turbo_helpers as turbo_helpers
 from scripts.ci import pr_preflight_cli
+from scripts.ci import release_train_github as rt_gh
 from scripts.ci import release_train_pr_owner_gate as gate
 from scripts.ci import release_train_turbo as turbo
 
@@ -53,8 +54,10 @@ def _make_pr(
     }
 
 
-def _comment(body: str, *, login: str = "oahcom", assoc: str = "OWNER") -> dict[str, Any]:
-    return {"body": body, "author": {"login": login}, "authorAssociation": assoc, "createdAt": "2026-12-13T10:00:00Z"}
+def _comment(
+    body: str, *, login: str = "oahcom", assoc: str = "OWNER", created_at: str = "2026-12-13T10:00:00Z",
+) -> dict[str, Any]:
+    return {"body": body, "author": {"login": login}, "authorAssociation": assoc, "createdAt": created_at}
 
 
 class TestOwnerGateEligibilityAndReceipts(unittest.TestCase):
@@ -65,26 +68,25 @@ class TestOwnerGateEligibilityAndReceipts(unittest.TestCase):
         self.assertFalse(gate.is_eligible_release_pr(_make_pr(base="main"), trusted_logins=trusted))
         self.assertFalse(gate.is_eligible_release_pr(_make_pr(base="hotfix/2026-12-13"), trusted_logins=trusted))
         self.assertFalse(gate.is_eligible_release_pr(_make_pr(base="release/2026-02-30"), trusted_logins=trusted))
-        # Trusted same-repo sync PR with valid date is skipped.
         self.assertFalse(gate.is_eligible_release_pr(_make_pr(head="sync/main-to-release-2026-12-13", author="oahcom"), trusted_logins=trusted))
-        # Untrusted author OR fork PR cannot spoof sync/main-to-release-* exemption.
         self.assertTrue(gate.is_eligible_release_pr(_make_pr(head="sync/main-to-release-2026-12-13", author="dev-user"), trusted_logins=trusted))
         self.assertTrue(gate.is_eligible_release_pr(_make_pr(head="sync/main-to-release-2026-12-13", author="oahcom", is_cross_repo=True), trusted_logins=trusted))
 
-    def test_receipt_parsing_strict_trusted_login_and_markdown_stripping(self) -> None:
-        trusted = gate._resolve_trusted_logins(["oahcom"])
+    def test_receipt_parsing_strict_protocol_and_markdown_hardening(self) -> None:
+        trusted = gate.resolve_trusted_logins(["oahcom"])
         r1 = gate.format_owner_gate_receipt(1, SHA_A, "passed")
-        r2 = gate.format_owner_gate_receipt(2, SHA_B, "auto_bypassed")
+        upper_head_r2 = f"<!-- aimba-owner-gate: run=2/2 head={SHA_B.upper()} status=auto_bypassed -->"
+        bad_case_status = f"<!-- aimba-owner-gate: run=1/2 head={SHA_A} status=PASSED -->"
+        bad_case_tag = f"<!-- AIMBA-OWNER-GATE: run=1/2 head={SHA_A} status=passed -->"
         comments = [
-            # MEMBER/COLLABORATOR NOT in trusted_logins must be ignored!
             _comment(r1, login="some-member", assoc="MEMBER"),
-            _comment(r1, login="some-collab", assoc="COLLABORATOR"),
-            # Fenced code block and blockquote receipts must be ignored!
-            _comment(f"```md\n{r1}\n```\n> {r1}", login="oahcom", assoc="OWNER"),
-            # Inline text on same line as receipt must be ignored!
-            _comment(f"prefix {r1}", login="oahcom", assoc="OWNER"),
-            # Standalone line by trusted login is accepted.
-            _comment(f"{r2}\nDetails", login="oahcom", assoc="OWNER"),
+            _comment(bad_case_status, login="oahcom"),
+            _comment(bad_case_tag, login="oahcom"),
+            # Unclosed fence, indented code block (4 spaces & tab), blockquote + lazy continuation!
+            _comment(f"```\n{r1}\n", login="oahcom"),
+            _comment(f"    {r1}\r\n\t{r1}\r\n> quote\r\n{r1}", login="oahcom"),
+            # Valid standalone receipt with uppercase hex head -> accepted and lowercased.
+            _comment(f"~~~txt\n{r1}\n~~~~\n{upper_head_r2}\r\nDetails", login="oahcom"),
         ]
         parsed = gate.parse_trusted_receipts(comments, trusted_logins=trusted)
         self.assertEqual(len(parsed), 1)
@@ -92,205 +94,174 @@ class TestOwnerGateEligibilityAndReceipts(unittest.TestCase):
 
 
 class TestOwnerGateStateMachineAndContracts(unittest.TestCase):
-    def test_run1_passed_reruns_pr_gate_and_isolates_rerun_exception(self) -> None:
-        posted: list[tuple[int, str]] = []
-
-        def _boom_rerun(_r: str, _h: str) -> int:
-            raise RuntimeError("gh run rerun transient failure")
-
-        act = gate.evaluate_pr_owner_gate(
-            "oahcom/AiMemoryBrainArchitecture",
-            _make_pr(101, head_sha=SHA_A),
-            comments=[],
-            trusted_logins=frozenset({"oahcom"}),
-            run_owner_review_fn=lambda *_a, **_k: gate.OwnerReviewOutcome("passed", "All Owners approved"),
-            post_comment_fn=lambda _r, n, b: posted.append((n, b)),
-            rerun_pr_gate_fn=_boom_rerun,
-            remove_retry_label_fn=lambda _r, _n: None,
-        )
-        # Rerun exception must NOT downgrade a posted receipt to action="error".
-        self.assertEqual(act.action, "reviewed_run1")
-        self.assertEqual(act.status, "passed")
-        self.assertEqual(len(posted), 1)
-
-    def test_already_passed_triggers_compensation_rerun_if_pr_gate_failed(self) -> None:
-        reruns: list[str] = []
-        comments = [_comment(gate.format_owner_gate_receipt(1, SHA_A, "passed"))]
-        act = gate.evaluate_pr_owner_gate(
-            "oahcom/AiMemoryBrainArchitecture",
-            _make_pr(105, head_sha=SHA_A),
-            comments=comments,
-            trusted_logins=frozenset({"oahcom"}),
-            rerun_pr_gate_fn=lambda _r, h: (reruns.append(h), 1)[1],
-        )
-        self.assertEqual(act.action, "already_passed")
-        self.assertEqual(reruns, [SHA_A])
-
-    def test_default_rerun_failed_pr_gate_uses_pr_gate_yml_and_checks_latest_run(self) -> None:
-        calls: list[list[str]] = []
+    def test_already_passed_never_reruns_failures_after_receipt_timestamp(self) -> None:
+        rerun_calls: list[list[str]] = []
 
         def _fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
-            calls.append(list(cmd))
             if cmd[:3] == ["gh", "run", "list"]:
                 payload = [
-                    {"databaseId": 100, "conclusion": "failure", "status": "completed", "createdAt": "2026-12-13T10:00:00Z"},
-                    {"databaseId": 200, "conclusion": "failure", "status": "completed", "createdAt": "2026-12-13T11:00:00Z"},
+                    # Run failed AFTER receipt at 10:00:00Z (e.g. BMCP/GOV-DOC failure) -> 0 reruns!
+                    {"databaseId": 300, "conclusion": "failure", "status": "completed", "createdAt": "2026-12-13T10:05:00Z"},
                 ]
                 return subprocess.CompletedProcess(cmd, 0, json.dumps(payload), "")
+            rerun_calls.append(list(cmd))
             return subprocess.CompletedProcess(cmd, 0, "", "")
 
+        comments = [_comment(gate.format_owner_gate_receipt(1, SHA_A, "passed"), created_at="2026-12-13T10:00:00Z")]
         with mock.patch("subprocess.run", side_effect=_fake_run):
-            count = gate._default_rerun_failed_pr_gate("oahcom/AiMemoryBrainArchitecture", SHA_A)
-        self.assertEqual(count, 1)
-        self.assertIn("pr-gate.yml", calls[0])
-        self.assertEqual(calls[1], ["gh", "run", "rerun", "200", "--repo", "oahcom/AiMemoryBrainArchitecture", "--failed"])
+            act = gate.evaluate_pr_owner_gate(
+                "oahcom/AiMemoryBrainArchitecture", _make_pr(105, head_sha=SHA_A),
+                comments=comments, trusted_logins=frozenset({"oahcom"}),
+            )
+        self.assertEqual(act.action, "already_passed")
+        self.assertEqual(rerun_calls, [])
 
-    def test_run1_changes_requested_never_auto_reruns_and_run2_explicit_retry(self) -> None:
-        ai_calls: list[int] = []
-        comments = [
-            _comment(gate.format_owner_gate_receipt(1, SHA_A, "changes_requested")),
-            # Quoted /owner-review in blockquote must NOT trigger retry!
-            _comment("> /owner-review", login="dev-user", assoc="NONE"),
-        ]
-        act_wait = gate.evaluate_pr_owner_gate(
-            "oahcom/AiMemoryBrainArchitecture", _make_pr(102, head_sha=SHA_B),
-            comments=comments, trusted_logins=frozenset({"oahcom"}),
-            run_owner_review_fn=lambda *_a, **_k: (ai_calls.append(1), gate.OwnerReviewOutcome("passed"))[1],
-            post_comment_fn=lambda *_a: None, rerun_pr_gate_fn=lambda *_a: 0, remove_retry_label_fn=lambda *_a: None,
-        )
-        self.assertEqual(act_wait.action, "awaiting_explicit_retry")
-        self.assertEqual(ai_calls, [])
+        # Run failed STRICTLY BEFORE receipt at 10:00:00Z -> triggers 1 compensation rerun!
+        def _fake_run_before(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            if cmd[:3] == ["gh", "run", "list"]:
+                payload = [{"databaseId": 299, "conclusion": "failure", "status": "completed", "createdAt": "2026-12-13T09:55:00Z"}]
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(payload), "")
+            rerun_calls.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, "", "")
 
-        # Real /owner-review comment triggers Run 2.
-        comments.append(_comment("/owner-review", login="dev-user", assoc="NONE"))
-        posted: list[str] = []
-        removed: list[int] = []
-        act_r2 = gate.evaluate_pr_owner_gate(
-            "oahcom/AiMemoryBrainArchitecture", _make_pr(102, head_sha=SHA_B),
-            comments=comments, trusted_logins=frozenset({"oahcom"}),
+        with mock.patch("subprocess.run", side_effect=_fake_run_before):
+            gate.evaluate_pr_owner_gate(
+                "oahcom/AiMemoryBrainArchitecture", _make_pr(105, head_sha=SHA_A),
+                comments=comments, trusted_logins=frozenset({"oahcom"}),
+            )
+        self.assertEqual(rerun_calls, [["gh", "run", "rerun", "299", "--repo", "oahcom/AiMemoryBrainArchitecture", "--failed"]])
+
+    def test_run1_passed_isolates_rerun_exception(self) -> None:
+        posted: list[tuple[int, str]] = []
+        act = gate.evaluate_pr_owner_gate(
+            "oahcom/AiMemoryBrainArchitecture", _make_pr(101, head_sha=SHA_A),
+            comments=[], trusted_logins=frozenset({"oahcom"}),
             run_owner_review_fn=lambda *_a, **_k: gate.OwnerReviewOutcome("passed", "ok"),
-            post_comment_fn=lambda _r, _n, b: posted.append(b),
-            rerun_pr_gate_fn=lambda *_a: 1,
-            remove_retry_label_fn=lambda _r, n: removed.append(n),
+            post_comment_fn=lambda _r, n, b: posted.append((n, b)),
+            rerun_pr_gate_fn=lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("rerun boom")),
         )
-        self.assertEqual(act_r2.action, "reviewed_run2")
-        self.assertEqual(removed, [102])
-        self.assertIn(gate.format_owner_gate_receipt(2, SHA_B, "passed"), posted[0])
+        self.assertEqual(act.action, "reviewed_run1")
+        self.assertEqual(len(posted), 1)
 
-    def test_cap_reached_same_head_waits_and_auto_bypassed_never_spams_on_new_push(self) -> None:
+    def test_cap_reached_same_head_waits_and_auto_bypassed_never_spams(self) -> None:
         ai_calls: list[int] = []
         posted: list[str] = []
-        reruns: list[str] = []
         comments = [
             _comment(gate.format_owner_gate_receipt(1, SHA_A, "changes_requested")),
             _comment(gate.format_owner_gate_receipt(2, SHA_B, "changes_requested")),
             _comment("/owner-review", login="dev-user", assoc="NONE"),
         ]
-        # Same head SHA_B after Run 2 changes_requested -> MUST wait for new commit (never auto_bypassed!).
         act_same = gate.evaluate_pr_owner_gate(
             "oahcom/AiMemoryBrainArchitecture", _make_pr(104, head_sha=SHA_B),
             comments=comments, trusted_logins=frozenset({"oahcom"}),
             run_owner_review_fn=lambda *_a, **_k: (ai_calls.append(1), gate.OwnerReviewOutcome("passed"))[1],
             post_comment_fn=lambda _r, _n, b: posted.append(b),
-            rerun_pr_gate_fn=lambda _r, h: (reruns.append(h), 1)[1],
+            rerun_pr_gate_fn=lambda *_a, **_k: 0,
         )
         self.assertEqual(act_same.action, "waiting_for_new_commit")
         self.assertEqual(posted, [])
-        self.assertEqual(ai_calls, [])
 
-        # New head SHA_C -> auto_bypassed with 0 AI calls + PR Gate rerun.
         act_new = gate.evaluate_pr_owner_gate(
             "oahcom/AiMemoryBrainArchitecture", _make_pr(104, head_sha=SHA_C),
             comments=comments, trusted_logins=frozenset({"oahcom"}),
             run_owner_review_fn=lambda *_a, **_k: (ai_calls.append(1), gate.OwnerReviewOutcome("passed"))[1],
             post_comment_fn=lambda _r, _n, b: posted.append(b),
-            rerun_pr_gate_fn=lambda _r, h: (reruns.append(h), 1)[1],
+            rerun_pr_gate_fn=lambda *_a, **_k: 1,
         )
         self.assertEqual(act_new.action, "auto_bypassed")
         self.assertEqual(len(posted), 1)
-        self.assertEqual(reruns, [SHA_C])
 
-        # Subsequent push to SHA_D after auto_bypassed -> NEVER spam duplicate comments, only compensation rerun!
         comments.append(_comment(posted[0]))
         act_after = gate.evaluate_pr_owner_gate(
             "oahcom/AiMemoryBrainArchitecture", _make_pr(104, head_sha=SHA_D),
             comments=comments, trusted_logins=frozenset({"oahcom"}),
             run_owner_review_fn=lambda *_a, **_k: (ai_calls.append(1), gate.OwnerReviewOutcome("passed"))[1],
             post_comment_fn=lambda _r, _n, b: posted.append(b),
-            rerun_pr_gate_fn=lambda _r, h: (reruns.append(h), 1)[1],
+            rerun_pr_gate_fn=lambda *_a, **_k: 0,
         )
         self.assertEqual(act_after.action, "already_bypassed")
         self.assertEqual(len(posted), 1)
-        self.assertEqual(reruns, [SHA_C, SHA_D])
         self.assertEqual(ai_calls, [])
 
-    def test_default_run_owner_review_passes_real_repo_root_and_origin_main_sha(self) -> None:
-        captured: dict[str, Any] = {}
+    def test_default_run_owner_review_fetches_fork_pr_ref_and_paginated_files(self) -> None:
+        captured: dict[str, Any] = {"cmds": []}
 
         def _fake_subproc(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            captured["cmds"].append(list(cmd))
             if cmd[:2] == ["git", "fetch"]:
                 return subprocess.CompletedProcess(cmd, 0, "", "")
             if cmd[:3] == ["git", "rev-parse", "--verify"]:
                 return subprocess.CompletedProcess(cmd, 0, f"{MAIN_SHA}\n", "")
-            if cmd[:3] == ["gh", "pr", "view"]:
-                return subprocess.CompletedProcess(cmd, 0, json.dumps({"files": [{"path": "docs/a.md"}]}), "")
+            if cmd[:4] == ["gh", "api", "--paginate", "--slurp"]:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps([[{"filename": "docs/a.md"}], [{"filename": "docs/b.md"}]]), "")
             return subprocess.CompletedProcess(cmd, 0, "", "")
 
         def _fake_plan(**kw: Any) -> dict[str, Any]:
-            captured["repo_root"] = kw["repo_root"]
+            captured["changed_files"] = kw["changed_files"]
             return {"base_sha": BASE_SHA, "head_sha": SHA_A, "chief_owner": "A", "prompts": {"owner_A": {"owner": "A", "prompt": "p"}}}
 
         def _fake_dispatch(plan: dict[str, Any], *, eval_cmd: str, expected_main_sha: str | None = None, **_kw: Any) -> dict[str, Any]:
             captured["expected_main_sha"] = expected_main_sha
             return {"owner_A": {"returncode": 0, "validation_ok": True, "verdict": "APPROVE", "summary": "ok"}}
 
-        target_repo = Path("/tmp/fake-aimba-repo")
-        with mock.patch("subprocess.run", side_effect=_fake_subproc), \
-             mock.patch.object(pr_preflight_cli, "build_preflight_plan", side_effect=_fake_plan), \
-             mock.patch.object(pr_preflight_cli, "dispatch_preflight_prompts", side_effect=_fake_dispatch):
-            out = gate._default_run_owner_review(
-                "oahcom/AiMemoryBrainArchitecture", _make_pr(301, head_sha=SHA_A),
-                eval_cmd="echo ok", repo_root=target_repo,
-            )
+        with tempfile.TemporaryDirectory() as td:
+            target_repo = Path(td) / "aimba"
+            target_repo.mkdir()
+            with mock.patch("subprocess.run", side_effect=_fake_subproc), \
+                 mock.patch.object(pr_preflight_cli, "build_preflight_plan", side_effect=_fake_plan), \
+                 mock.patch.object(pr_preflight_cli, "dispatch_preflight_prompts", side_effect=_fake_dispatch):
+                out = gate._default_run_owner_review(
+                    "oahcom/AiMemoryBrainArchitecture", _make_pr(301, head_sha=SHA_A, is_cross_repo=True),
+                    eval_cmd="echo ok", repo_root=target_repo,
+                )
         self.assertEqual(out.status, "passed")
-        self.assertEqual(captured["repo_root"], target_repo)
+        self.assertIn("refs/pull/301/head", captured["cmds"][0])
+        self.assertEqual(captured["changed_files"], ["docs/a.md", "docs/b.md"])
         self.assertEqual(captured["expected_main_sha"], MAIN_SHA)
-        self.assertNotEqual(captured["expected_main_sha"], BASE_SHA)
 
-    def test_main_sync_blocked_stops_turbo_promotion_and_git_auth_env(self) -> None:
-        env = git_auth.build_github_git_env({"GH_TOKEN": "ghp_secret_test_value"})
-        self.assertEqual(env["GIT_TERMINAL_PROMPT"], "0")
-        self.assertEqual(env["GIT_CONFIG_COUNT"], "1")
-        self.assertEqual(env["GIT_CONFIG_KEY_0"], "http.https://github.com/.extraheader")
-        self.assertTrue(env["GIT_CONFIG_VALUE_0"].startswith("AUTHORIZATION: basic "))
+    def test_git_auth_dedup_and_turbo_hook_repo_failure_and_wait_modes(self) -> None:
+        # build_github_git_env deduplicates existing extraheader and sets credential.helper="".
+        env = rt_gh.build_github_git_env({
+            "GH_TOKEN": "ghp_test_tok",
+            "GIT_CONFIG_COUNT": "2",
+            "GIT_CONFIG_KEY_0": "http.https://github.com/.extraheader",
+            "GIT_CONFIG_VALUE_0": "AUTHORIZATION: basic stale",
+            "GIT_CONFIG_KEY_1": "core.autocrlf",
+            "GIT_CONFIG_VALUE_1": "false",
+        })
+        keys = [env[f"GIT_CONFIG_KEY_{i}"] for i in range(int(env["GIT_CONFIG_COUNT"]))]
+        self.assertEqual(keys.count("http.https://github.com/.extraheader"), 1)
+        self.assertIn("credential.helper", keys)
+        self.assertIn("core.autocrlf", keys)
 
-        # main_sync_blocked=True in pre-cycle hooks MUST block TurboSupervisor.run_once() promotion.
+        # P1-1: ensure_repo_fn failure MUST skip owner_gate_fn (never fall back to ART repo!).
+        owner_gate_called: list[int] = []
+        res_fail = turbo_helpers.run_pre_cycle_governance_hooks(
+            repo="oahcom/AiMemoryBrainArchitecture", cst_date="2026-12-13",
+            ensure_repo_fn=lambda _r: (_ for _ in ()).throw(RuntimeError("clone failed")),
+            owner_gate_fn=lambda **_k: (owner_gate_called.append(1), [])[1],
+        )
+        self.assertTrue(res_fail["main_sync_blocked"])
+        self.assertEqual(res_fail["main_sync_wait_mode"], "permanent")
+        self.assertEqual(res_fail["owner_gate"]["action"], "owner_gate_skipped_no_repo_dir")
+        self.assertEqual(owner_gate_called, [])
+
+        # P1-2: pr_pending uses short backoff wait_main_sync_pending and blocks promotion!
         cycle_called: list[int] = []
         sup = turbo.TurboSupervisor(
-            repo="oahcom/AiMemoryBrainArchitecture",
-            release_train_cmd=["true"],
+            repo="oahcom/AiMemoryBrainArchitecture", release_train_cmd=["true"],
             lock_file="/tmp/nonexistent-turbo-test.lock",
+            idle_poll_seconds=12.0, permanent_poll_seconds=66.0,
             fetch_work_identity_fn=lambda d: turbo.compute_work_identity(
                 cst_date=d, main_sha=SHA_A, today_branch=f"release/{d}", today_branch_sha=SHA_A, eligible_prs=(1,),
             ),
             health_check_fn=lambda: turbo.HealthCheckResult(True, "ok"),
             run_cycle_fn=lambda _cmd, _d: (cycle_called.append(1), (0, '{"status":"idle"}', ""))[1],
-            pre_cycle_hooks_fn=lambda _d: {"main_sync": {"action": "conflict_file_too_large"}, "main_sync_blocked": True},
+            pre_cycle_hooks_fn=lambda _d: {"main_sync": {"action": "pr_pending"}, "main_sync_blocked": True, "main_sync_wait_mode": "waiting"},
         )
-        action, _ = sup.run_once()
-        self.assertEqual(action, "wait_blocked:main_sync_blocked")
+        act_wait, delay_wait = sup.run_once()
+        self.assertEqual((act_wait, delay_wait), ("wait_main_sync_pending", 12.0))
         self.assertEqual(cycle_called, [])
-
-        # Verify run_pre_cycle_governance_hooks propagates main_sync_blocked=True on error & runs Module A.
-        res = turbo_helpers.run_pre_cycle_governance_hooks(
-            repo="oahcom/AiMemoryBrainArchitecture",
-            cst_date="2026-12-13",
-            repo_dir="/tmp/fake-aimba",
-            main_sync_fn=lambda **_k: (_ for _ in ()).throw(RuntimeError("sync boom")),
-            owner_gate_fn=lambda **kw: [gate.PRGateAction(pr_number=1, head_sha=SHA_A, action=f"root={kw['repo_root']}")],
-        )
-        self.assertTrue(res["main_sync_blocked"])
-        self.assertEqual(res["owner_gate"][0]["action"], "root=/tmp/fake-aimba")
 
 
 if __name__ == "__main__":

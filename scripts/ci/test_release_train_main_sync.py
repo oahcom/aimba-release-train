@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for scripts/ci/release_train_main_sync.py."""
+"""Unit tests for scripts/ci/release_train_main_sync.py and phase2 squash-trailer alignment."""
 from __future__ import annotations
 
 import json
@@ -17,6 +17,7 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 from scripts.ci import release_train_main_sync as msync
+from scripts.ci import release_train_phase2 as phase2
 
 REQUIRED_CHECKS = (
     "BMCP conformance suite (hard gate)",
@@ -49,6 +50,14 @@ def _init_test_repos() -> tuple[Path, Path, Path]:
     return root, bare, work
 
 
+class _DummyPhase2GH:
+    def _git_remote(self, subargs: list[str], *, cwd: str) -> str:
+        return _git(Path(cwd), *subargs)
+
+    def _run(self, args: list[str], *, cwd: str) -> str:
+        return _git(Path(cwd), *args[1:])
+
+
 class TestMainSyncLogic(unittest.TestCase):
     def setUp(self) -> None:
         self.root, self.bare, self.work = _init_test_repos()
@@ -64,89 +73,76 @@ class TestMainSyncLogic(unittest.TestCase):
             msync.sync_branch_for_release("release/2026-02-30")
         msync._assert_safe_sync_branch("sync/main-to-release-2026-12-13")
 
-    def test_main_pure_ahead_creates_sync_pr_and_unbounded_squash_trailer_prevents_loop(self) -> None:
+    def test_strict_trailer_dedup_and_phase2_converge_recognizes_squash_sync(self) -> None:
         (self.work / "hotfix.txt").write_text("hotfix=1\n", encoding="utf-8")
         _git(self.work, "add", "hotfix.txt")
         _git(self.work, "commit", "-m", "fix: emergency hotfix")
         _git(self.work, "push", "origin", "main")
         main_sha = _git(self.work, "rev-parse", "origin/main")
 
-        created_prs: list[dict[str, Any]] = []
-        res = msync.sync_main_to_active_release(
-            "oahcom/AiMemoryBrainArchitecture", self.work, active_release_branch="release/2026-12-13",
-            required_checks=REQUIRED_CHECKS,
-            find_open_sync_pr_fn=lambda *_a: None,
-            create_or_update_pr_fn=lambda _repo, **kw: (created_prs.append(kw), 501)[1],
-        )
-        self.assertEqual(res.action, "pr_created")
-        self.assertEqual(res.pr_number, 501)
-        self.assertFalse(res.had_conflicts)
+        # Body mention (NOT a real trailer) must NOT trick is_main_already_synced!
+        _git(self.work, "checkout", "release/2026-12-13")
+        (self.work / "rel.txt").write_text("rel=1\n", encoding="utf-8")
+        _git(self.work, "add", "rel.txt")
+        _git(self.work, "commit", "-m", f"feat: note mentions Synced-Main-SHA: {main_sha} mid-line")
+        _git(self.work, "push", "origin", "release/2026-12-13")
+        _git(self.work, "checkout", "main")
+        rel_sha_before = _git(self.work, "rev-parse", "origin/release/2026-12-13")
+        self.assertFalse(msync.is_main_already_synced(self.work, main_sha=main_sha, release_sha=rel_sha_before))
 
-        # Simulate --squash merge onto release/2026-12-13 followed by 60 more commits (>50 lookback!).
+        # Real --squash commit with proper Synced-Main-SHA trailer IS recognized by both Module B & phase2!
         _git(self.work, "checkout", "release/2026-12-13")
         (self.work / "hotfix.txt").write_text("hotfix=1\n", encoding="utf-8")
         _git(self.work, "add", "hotfix.txt")
-        _git(self.work, "commit", "-m", f"squash sync\n\nSynced-Main-SHA: {main_sha}")
-        for idx in range(55):
-            (self.work / "noise.txt").write_text(f"n={idx}\n", encoding="utf-8")
-            _git(self.work, "add", "noise.txt")
-            _git(self.work, "commit", "-m", f"chore: release commit {idx}")
+        _git(self.work, "commit", "-m", f"chore: squash sync\n\nSynced-Main-SHA: {main_sha}")
         _git(self.work, "push", "origin", "release/2026-12-13")
         _git(self.work, "checkout", "main")
 
-        # Unbounded --grep lookup still detects Synced-Main-SHA and prevents loop!
-        res2 = msync.sync_main_to_active_release(
+        res = msync.sync_main_to_active_release(
             "oahcom/AiMemoryBrainArchitecture", self.work, active_release_branch="release/2026-12-13",
             required_checks=REQUIRED_CHECKS, find_open_sync_pr_fn=lambda *_a: None,
         )
-        self.assertEqual(res2.action, "already_synced")
+        self.assertEqual(res.action, "already_synced")
 
-    def test_untrusted_sync_pr_not_auto_merged_and_default_merge_passes_explicit_body(self) -> None:
-        (self.work / "hotfix2.txt").write_text("hotfix=2\n", encoding="utf-8")
-        _git(self.work, "add", "hotfix2.txt")
-        _git(self.work, "commit", "-m", "fix: hotfix 2")
-        _git(self.work, "push", "origin", "main")
-        main_sha = _git(self.work, "rev-parse", "origin/main")
+        # phase2.converge_diverged_today_branch MUST recognize Synced-Main-SHA and skip _merge_main_into_today_branch!
+        with mock.patch.object(phase2, "_merge_main_into_today_branch") as merge_mock:
+            converged = phase2.converge_diverged_today_branch(_DummyPhase2GH(), str(self.work), "release/2026-12-13", main_sha)
+        self.assertFalse(converged)
+        merge_mock.assert_not_called()
 
-        green_rollup = [{"name": c, "status": "COMPLETED", "conclusion": "SUCCESS"} for c in REQUIRED_CHECKS]
-        # Untrusted author spoofing sync PR must NOT be auto-merged!
-        untrusted_pr = {
-            "number": 600, "author": {"login": "random-dev"}, "body": f"Synced-Main-SHA: {main_sha}",
-            "mergeable": "MERGEABLE", "statusCheckRollup": green_rollup,
-            "commits": [{"messageBody": f"Synced-Main-SHA: {main_sha}"}],
+    def test_fork_shadowing_and_empty_commits_rejected_and_merge_body_trailer(self) -> None:
+        main_sha = "a" * 40
+        trusted = frozenset({"oahcom"})
+        fork_pr = {
+            "number": 700, "isCrossRepository": True, "author": {"login": "oahcom"},
+            "body": f"Synced-Main-SHA: {main_sha}", "commits": [{"messageBody": f"Synced-Main-SHA: {main_sha}"}],
         }
-        merged: list[int] = []
-        r_untrusted = msync.sync_main_to_active_release(
-            "oahcom/AiMemoryBrainArchitecture", self.work, active_release_branch="release/2026-12-13",
-            required_checks=REQUIRED_CHECKS, trusted_logins=("oahcom",),
-            find_open_sync_pr_fn=lambda *_a: untrusted_pr,
-            merge_sync_pr_fn=lambda _r, n, **_k: merged.append(n),
-            create_or_update_pr_fn=lambda _r, **_k: 602,
-        )
-        self.assertEqual(merged, [])
-        self.assertEqual(r_untrusted.action, "pr_created")
+        empty_commits_pr = {
+            "number": 701, "isCrossRepository": False, "author": {"login": "oahcom"},
+            "body": f"Synced-Main-SHA: {main_sha}", "commits": [],
+        }
+        good_pr = {
+            "number": 702, "isCrossRepository": False, "author": {"login": "oahcom"},
+            "body": f"Synced-Main-SHA: {main_sha}", "commits": [{"messageBody": f"Synced-Main-SHA: {main_sha}"}],
+        }
+        self.assertFalse(msync.is_trusted_sync_pr_for_main(fork_pr, main_sha=main_sha, trusted_logins=trusted))
+        self.assertFalse(msync.is_trusted_sync_pr_for_main(empty_commits_pr, main_sha=main_sha, trusted_logins=trusted))
+        self.assertTrue(msync.is_trusted_sync_pr_for_main(good_pr, main_sha=main_sha, trusted_logins=trusted))
 
-        # Trusted author with matching commit trailer IS auto-merged.
-        trusted_pr = dict(untrusted_pr, number=601, author={"login": "oahcom"})
-        r_trusted = msync.sync_main_to_active_release(
-            "oahcom/AiMemoryBrainArchitecture", self.work, active_release_branch="release/2026-12-13",
-            required_checks=REQUIRED_CHECKS, trusted_logins=("oahcom",),
-            find_open_sync_pr_fn=lambda *_a: trusted_pr,
-            merge_sync_pr_fn=lambda _r, n, **_k: merged.append(n),
-        )
-        self.assertEqual(r_trusted.action, "merged")
-        self.assertEqual(merged, [601])
+        # _default_find_open_sync_pr skips Fork PR at items[0] and picks same-repo trusted PR!
+        with mock.patch("subprocess.run", return_value=subprocess.CompletedProcess(["gh"], 0, json.dumps([fork_pr, good_pr]), "")):
+            found = msync._default_find_open_sync_pr("oahcom/AiMemoryBrainArchitecture", "sync/main-to-release-2026-12-13", "release/2026-12-13", trusted_logins=trusted)
+        self.assertIsNotNone(found)
+        self.assertEqual(found["number"], 702)
 
         # Verify _default_merge_sync_pr passes explicit --body with Synced-Main-SHA.
         seen_cmd: list[list[str]] = []
         with mock.patch("subprocess.run", side_effect=lambda cmd, **_kw: (seen_cmd.append(list(cmd)), subprocess.CompletedProcess(cmd, 0, "", ""))[1]):
-            msync._default_merge_sync_pr("oahcom/AiMemoryBrainArchitecture", 601, main_sha=main_sha)
+            msync._default_merge_sync_pr("oahcom/AiMemoryBrainArchitecture", 702, main_sha=main_sha)
         self.assertIn("--squash", seen_cmd[0])
-        self.assertIn("--body", seen_cmd[0])
         self.assertIn(f"Synced-Main-SHA: {main_sha}", seen_cmd[0][seen_cmd[0].index("--body") + 1])
 
     def test_conflict_fail_closed_oversized_binary_and_modify_delete(self) -> None:
-        # 1) Oversized conflict file -> conflict_file_too_large (0 AI calls).
         (self.work / "app.txt").write_text("hotfix-" + ("x" * 200) + "\n", encoding="utf-8")
         _git(self.work, "add", "app.txt")
         _git(self.work, "commit", "-m", "fix: big hotfix")
@@ -168,7 +164,6 @@ class TestMainSyncLogic(unittest.TestCase):
         self.assertEqual(r_big.action, "conflict_file_too_large")
         self.assertEqual(ai_calls, [])
 
-        # 2) modify/delete conflict -> unsupported_conflict_type (0 AI calls).
         _git(self.work, "rm", "app.txt")
         _git(self.work, "commit", "-m", "fix: delete app.txt")
         _git(self.work, "push", "origin", "main")
@@ -180,7 +175,6 @@ class TestMainSyncLogic(unittest.TestCase):
         self.assertEqual(r_md.action, "unsupported_conflict_type")
         self.assertEqual(ai_calls, [])
 
-        # 3) Binary conflict -> unsupported_conflict_type (0 AI calls).
         (self.work / "bin.dat").write_bytes(b"\x00\x01\x02hotfix")
         _git(self.work, "add", "bin.dat")
         _git(self.work, "commit", "-m", "fix: binary hotfix")
@@ -202,19 +196,10 @@ class TestMainSyncLogic(unittest.TestCase):
     def test_default_ai_conflict_resolver_sets_expected_main_sha(self) -> None:
         captured_env: dict[str, str] = {}
         ctx = msync.ConflictContext(
-            repo="oahcom/AiMemoryBrainArchitecture",
-            active_release_branch="release/2026-12-13",
-            main_sha="a" * 40,
-            release_sha="b" * 40,
-            conflict_files={"a.txt": "conflict"},
-            main_hotfix_diff="diff",
+            repo="oahcom/AiMemoryBrainArchitecture", active_release_branch="release/2026-12-13",
+            main_sha="a" * 40, release_sha="b" * 40, conflict_files={"a.txt": "conflict"}, main_hotfix_diff="diff",
         )
-
-        def _fake_run(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
-            captured_env.update(kw.get("env") or {})
-            return subprocess.CompletedProcess(cmd, 0, json.dumps({"files": {"a.txt": "clean\n"}}), "")
-
-        with mock.patch("subprocess.run", side_effect=_fake_run):
+        with mock.patch("subprocess.run", side_effect=lambda cmd, **kw: (captured_env.update(kw.get("env") or {}), subprocess.CompletedProcess(cmd, 0, json.dumps({"files": {"a.txt": "clean\n"}}), ""))[1]):
             out = msync.default_ai_conflict_resolver(ctx, eval_cmd="fake-eval")
         self.assertEqual(out, {"a.txt": "clean\n"})
         self.assertEqual(captured_env.get("AIMBA_EXPECTED_MAIN_SHA"), "a" * 40)

@@ -7,11 +7,13 @@ Enforces the hard 2-run Owner review cap on open, non-draft PRs targeting `relea
   Run 1 returned `changes_requested` (never on ordinary `synchronize` pushes).
 - Cap (>= 2): strictly 0 AI calls; on new commit after `changes_requested`, posts
   `status=auto_bypassed` and reruns failed `pr-gate.yml` runs; never spams once `auto_bypassed`.
-- Skips non-`release/*` bases (`hotfix/*`, `main`) and trusted same-repo `sync/main-to-release-*` PRs.
+- Steady-state (`already_passed`/`already_bypassed`): ONLY compensates a failed `pr-gate.yml`
+  run created strictly BEFORE the latest receipt timestamp (zero infinite rerun loops).
 """
 from __future__ import annotations
 
-import json, re, subprocess, sys
+import datetime as dt
+import inspect, json, os, re, subprocess, sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -21,25 +23,22 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 from scripts.ci import pr_preflight_cli
-from scripts.ci._release_train_git_auth import (
-    DEFAULT_TRUSTED_LOGINS,
-    build_github_git_env,
-    is_valid_calendar_date,
-    resolve_trusted_logins,
-    strip_markdown_quotes_and_code,
-)
+from scripts.ci._release_train_integration_helpers import _is_valid_release_branch_date
+from scripts.ci.release_train_git_utils import _HEX40_RE, managed_repo_lock
+from scripts.ci.release_train_github import build_github_git_env
 
+DEFAULT_TRUSTED_LOGINS = frozenset({"oahcom", "aimba-release-train", "github-actions[bot]"})
 RELEASE_BRANCH_RE = re.compile(r"^release/(\d{4}-\d{2}-\d{2})$")
 SYNC_BRANCH_RE = re.compile(r"^sync/main-to-release-(\d{4}-\d{2}-\d{2})$")
-SYNC_BRANCH_PREFIX = "sync/main-to-release-"
 RETRY_LABEL = "owner-review-retry"
 RETRY_COMMAND_RE = re.compile(r"(?im)^\s*/owner-review(?:\s|$)")
-HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 MAX_OWNER_GATE_RUNS = 2
 PR_GATE_WORKFLOW_NAME = "pr-gate.yml"
+_FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+_BLOCKQUOTE_RE = re.compile(r"^ {0,3}>")
 RECEIPT_RE = re.compile(
-    r"(?im)^[ \t]*<!--\s*aimba-owner-gate:\s*run=(?P<run>[12])/2\s+"
-    r"head=(?P<head>[0-9a-f]{40})\s+"
+    r"(?m)^[ \t]*<!--\s*aimba-owner-gate:\s*run=(?P<run>[12])/2\s+"
+    r"head=(?P<head>[0-9a-fA-F]{40})\s+"
     r"status=(?P<status>passed|changes_requested|auto_bypassed)\s*-->[ \t]*$"
 )
 
@@ -61,9 +60,62 @@ class PRGateAction:
     run_number: int = 0; status: str = ""; detail: str = ""
 
 
+def resolve_trusted_logins(trusted_logins: Sequence[str] | None = None) -> frozenset[str]:
+    if trusted_logins is not None:
+        return frozenset(x.strip().lower() for x in trusted_logins if x and x.strip())
+    raw = (os.environ.get("AIMBA_OWNER_GATE_TRUSTED_LOGINS") or "").strip()
+    extra = {x.strip().lower() for x in raw.split(",") if x.strip()} if raw else set()
+    return frozenset(x.lower() for x in DEFAULT_TRUSTED_LOGINS) | extra
+
+
+def strip_markdown_non_prose(text: str) -> str:
+    """Strip fenced/indented code blocks and blockquotes (including lazy continuations)."""
+    normalized = (text or "").replace("\r\n", "\n").replace("\r", "\n")
+    out: list[str] = []
+    fence_char = ""
+    fence_len = 0
+    in_quote = False
+    for line in normalized.split("\n"):
+        if fence_char:
+            m_close = re.match(rf"^ {{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$", line)
+            if m_close:
+                fence_char, fence_len = "", 0
+            continue
+        m_open = _FENCE_OPEN_RE.match(line)
+        if m_open:
+            tok = m_open.group(1)
+            if tok[0] != "`" or "`" not in line[m_open.end():]:
+                fence_char, fence_len, in_quote = tok[0], len(tok), False
+                continue
+        if not line.strip():
+            in_quote = False
+            out.append(line)
+            continue
+        if _BLOCKQUOTE_RE.match(line):
+            in_quote = True
+            continue
+        if in_quote:
+            continue
+        if line.startswith("    ") or line.startswith("\t"):
+            continue
+        out.append(line)
+    return "\n".join(out)
+
+
+def _parse_iso_utc(ts: str) -> dt.datetime | None:
+    raw = (ts or "").strip()
+    if not raw:
+        return None
+    try:
+        parsed = dt.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        return parsed.replace(tzinfo=dt.timezone.utc) if parsed.tzinfo is None else parsed.astimezone(dt.timezone.utc)
+    except ValueError:
+        return None
+
+
 def format_owner_gate_receipt(run: int, head_sha: str, status: str) -> str:
     norm_head = head_sha.strip().lower()
-    if not HEX40_RE.fullmatch(norm_head):
+    if not _HEX40_RE.fullmatch(norm_head):
         raise ValueError(f"Invalid 40-hex head_sha: {head_sha!r}")
     if status not in ("passed", "changes_requested", "auto_bypassed"):
         raise ValueError(f"Invalid owner gate status: {status!r}")
@@ -72,20 +124,12 @@ def format_owner_gate_receipt(run: int, head_sha: str, status: str) -> str:
     return f"<!-- aimba-owner-gate: run={run}/2 head={norm_head} status={status} -->"
 
 
-def _resolve_trusted_logins(trusted_logins: Sequence[str] | None = None) -> frozenset[str]:
-    return resolve_trusted_logins(trusted_logins)
-
-
 def _comment_author_login(item: Mapping[str, Any]) -> str:
     for key in ("author", "user"):
         obj = item.get(key)
         if isinstance(obj, Mapping):
             return str(obj.get("login") or "").strip().lower()
     return str(item.get("author_login") or "").strip().lower()
-
-
-def _is_trusted_comment(comment: Mapping[str, Any], trusted_logins: frozenset[str]) -> bool:
-    return _comment_author_login(comment) in trusted_logins
 
 
 def is_eligible_release_pr(
@@ -97,14 +141,13 @@ def is_eligible_release_pr(
     if bool(pr.get("isDraft") or pr.get("draft")):
         return False
     base_ref = str(pr.get("baseRefName") or "").strip()
-    m_base = RELEASE_BRANCH_RE.fullmatch(base_ref)
-    if not m_base or not is_valid_calendar_date(m_base.group(1)):
+    if not RELEASE_BRANCH_RE.fullmatch(base_ref) or not _is_valid_release_branch_date(base_ref):
         return False
     if active_release_branch and base_ref != active_release_branch:
         return False
     head_ref = str(pr.get("headRefName") or "").strip()
     m_sync = SYNC_BRANCH_RE.fullmatch(head_ref)
-    if not bool(pr.get("isCrossRepository")) and m_sync and is_valid_calendar_date(m_sync.group(1)):
+    if not bool(pr.get("isCrossRepository")) and m_sync and _is_valid_release_branch_date(f"release/{m_sync.group(1)}"):
         trusted = trusted_logins if trusted_logins is not None else resolve_trusted_logins()
         if _comment_author_login(pr) in trusted:
             return False
@@ -116,12 +159,12 @@ def parse_trusted_receipts(
 ) -> list[OwnerGateReceipt]:
     receipts: list[OwnerGateReceipt] = []
     for idx, comment in enumerate(comments):
-        if not _is_trusted_comment(comment, trusted_logins):
+        if _comment_author_login(comment) not in trusted_logins:
             continue
-        cleaned = strip_markdown_quotes_and_code(str(comment.get("body") or ""))
+        cleaned = strip_markdown_non_prose(str(comment.get("body") or ""))
         for m in RECEIPT_RE.finditer(cleaned):
             receipts.append(OwnerGateReceipt(
-                run=int(m.group("run")), head=m.group("head").lower(), status=m.group("status").lower(),
+                run=int(m.group("run")), head=m.group("head").lower(), status=m.group("status"),
                 created_at=str(comment.get("createdAt") or comment.get("created_at") or ""),
                 author=_comment_author_login(comment), comment_index=idx,
             ))
@@ -146,10 +189,9 @@ def has_explicit_retry_trigger(
         if idx <= after_receipt.comment_index:
             continue
         login = _comment_author_login(comment)
-        if not (_is_trusted_comment(comment, trusted_logins) or (pr_author and login == pr_author)):
+        if not (login in trusted_logins or (pr_author and login == pr_author)):
             continue
-        cleaned = strip_markdown_quotes_and_code(str(comment.get("body") or ""))
-        if RETRY_COMMAND_RE.search(cleaned):
+        if RETRY_COMMAND_RE.search(strip_markdown_non_prose(str(comment.get("body") or ""))):
             return True
     return False
 
@@ -178,8 +220,7 @@ def _normalize_rest_pr(raw: Mapping[str, Any]) -> dict[str, Any]:
     base_repo = (base.get("repo") or {}).get("full_name") if isinstance(base.get("repo"), Mapping) else ""
     head_repo = (head.get("repo") or {}).get("full_name") if isinstance(head.get("repo"), Mapping) else ""
     return {
-        "number": raw.get("number"),
-        "title": raw.get("title") or "",
+        "number": raw.get("number"), "title": raw.get("title") or "",
         "baseRefName": base.get("ref") or raw.get("baseRefName") or "",
         "baseRefOid": base.get("sha") or raw.get("baseRefOid") or "",
         "headRefName": head.get("ref") or raw.get("headRefName") or "",
@@ -192,9 +233,7 @@ def _normalize_rest_pr(raw: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _default_list_open_prs(repo: str, active_release_branch: str | None) -> list[dict[str, Any]]:
-    query = "state=open&per_page=100"
-    if active_release_branch:
-        query += f"&base={active_release_branch}"
+    query = "state=open&per_page=100" + (f"&base={active_release_branch}" if active_release_branch else "")
     return [_normalize_rest_pr(p) for p in _gh_api_paginate_list(f"repos/{repo}/pulls?{query}")]
 
 
@@ -214,7 +253,9 @@ def _default_remove_retry_label(repo: str, pr_number: int) -> None:
         print(f"[owner-gate] INFO: remove label {RETRY_LABEL} on PR #{pr_number} rc={proc.returncode}", file=sys.stderr)
 
 
-def _default_rerun_failed_pr_gate(repo: str, head_sha: str) -> int:
+def _default_rerun_failed_pr_gate(
+    repo: str, head_sha: str, *, only_before_created_at: str | None = None,
+) -> int:
     data = _gh_json([
         "run", "list", "--repo", repo, "--workflow", PR_GATE_WORKFLOW_NAME,
         "--commit", head_sha, "--json", "databaseId,conclusion,status,createdAt",
@@ -226,12 +267,24 @@ def _default_rerun_failed_pr_gate(repo: str, head_sha: str) -> int:
     latest = runs[0]
     if str(latest.get("conclusion") or "").lower() != "failure":
         return 0
+    if only_before_created_at is not None:
+        run_dt, receipt_dt = _parse_iso_utc(str(latest.get("createdAt") or "")), _parse_iso_utc(only_before_created_at)
+        if run_dt is None or receipt_dt is None or run_dt >= receipt_dt:
+            return 0
     proc = subprocess.run(["gh", "run", "rerun", str(latest["databaseId"]), "--repo", repo, "--failed"], capture_output=True, text=True, timeout=30, check=False)
     return 1 if proc.returncode == 0 else 0
 
 
-def _safe_rerun_pr_gate(rerun_fn: Callable[[str, str], int], repo: str, head_sha: str, pr_number: int) -> int:
+def _safe_rerun_pr_gate(
+    rerun_fn: Callable[..., int], repo: str, head_sha: str, pr_number: int,
+    *, only_before_created_at: str | None = None,
+) -> int:
     try:
+        sig = inspect.signature(rerun_fn)
+        if "only_before_created_at" in sig.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+            return int(rerun_fn(repo, head_sha, only_before_created_at=only_before_created_at))
+        if only_before_created_at is not None:
+            return 0
         return int(rerun_fn(repo, head_sha))
     except Exception as exc:
         print(f"[owner-gate] WARNING: PR #{pr_number} pr-gate rerun failed safely: {exc}", file=sys.stderr)
@@ -246,34 +299,37 @@ def _default_run_owner_review(
     pr_number = int(pr["number"])
     base_sha = str(pr.get("baseRefOid") or "").strip().lower()
     head_sha = str(pr.get("headRefOid") or "").strip().lower()
-    if not (HEX40_RE.fullmatch(base_sha) and HEX40_RE.fullmatch(head_sha)):
+    if not (_HEX40_RE.fullmatch(base_sha) and _HEX40_RE.fullmatch(head_sha)):
         raise RuntimeError(f"PR #{pr_number} missing 40-hex base/head SHA")
     git_env = build_github_git_env()
-    fetch = subprocess.run(
-        ["git", "fetch", "origin", "main", base_sha, head_sha],
-        cwd=str(repo_root), capture_output=True, text=True, timeout=60, check=False, env=git_env,
-    )
-    if fetch.returncode != 0:
-        raise RuntimeError(f"PR #{pr_number} git fetch failed: {fetch.stderr.strip()[:250]}")
-    main_res = subprocess.run(
-        ["git", "rev-parse", "--verify", "origin/main^{commit}"],
-        cwd=str(repo_root), capture_output=True, text=True, timeout=15, check=False, env=git_env,
-    )
-    main_sha = (main_res.stdout or "").strip().lower()
-    if main_res.returncode != 0 or not HEX40_RE.fullmatch(main_sha):
-        raise RuntimeError(f"PR #{pr_number} unable to resolve origin/main SHA in {repo_root}")
-    files_data = _gh_json(["pr", "view", str(pr_number), "--repo", repo, "--json", "files"])
-    changed_files = [
-        str(f.get("path")) for f in (files_data.get("files") or [])
-        if isinstance(f, Mapping) and f.get("path")
-    ]
-    plan = pr_preflight_cli.build_preflight_plan(
-        repo=repo, repo_root=repo_root, pr_number=pr_number,
-        base_sha=base_sha, head_sha=head_sha, changed_files=changed_files,
-        pr_title=str(pr.get("title") or ""),
-        release_branch=str(pr.get("baseRefName") or "release/preflight"),
-        layer="2",
-    )
+    with managed_repo_lock(repo_root):
+        fetch = subprocess.run(
+            ["git", "fetch", "origin", "main", base_sha, f"refs/pull/{pr_number}/head"],
+            cwd=str(repo_root), capture_output=True, text=True, timeout=60, check=False, env=git_env,
+        )
+        if fetch.returncode != 0:
+            fetch = subprocess.run(
+                ["git", "fetch", "origin", "main", base_sha, head_sha],
+                cwd=str(repo_root), capture_output=True, text=True, timeout=60, check=False, env=git_env,
+            )
+        if fetch.returncode != 0:
+            raise RuntimeError(f"PR #{pr_number} git fetch failed: {fetch.stderr.strip()[:250]}")
+        main_res = subprocess.run(
+            ["git", "rev-parse", "--verify", "origin/main^{commit}"],
+            cwd=str(repo_root), capture_output=True, text=True, timeout=15, check=False, env=git_env,
+        )
+        main_sha = (main_res.stdout or "").strip().lower()
+        if main_res.returncode != 0 or not _HEX40_RE.fullmatch(main_sha):
+            raise RuntimeError(f"PR #{pr_number} unable to resolve origin/main SHA in {repo_root}")
+        files = _gh_api_paginate_list(f"repos/{repo}/pulls/{pr_number}/files?per_page=100")
+        changed_files = [str(f["filename"]) for f in files if f.get("filename")]
+        plan = pr_preflight_cli.build_preflight_plan(
+            repo=repo, repo_root=repo_root, pr_number=pr_number,
+            base_sha=base_sha, head_sha=head_sha, changed_files=changed_files,
+            pr_title=str(pr.get("title") or ""),
+            release_branch=str(pr.get("baseRefName") or "release/preflight"),
+            layer="2",
+        )
     if not plan.get("prompts"):
         return OwnerReviewOutcome(status="passed", summary="No impacted owners require Layer-2 review.")
     results = pr_preflight_cli.dispatch_preflight_prompts(plan, eval_cmd=eval_cmd, expected_main_sha=main_sha)
@@ -312,12 +368,12 @@ def evaluate_pr_owner_gate(
     repo_root: Path = Path(_REPO_ROOT),
     run_owner_review_fn: Callable[..., OwnerReviewOutcome] = _default_run_owner_review,
     post_comment_fn: Callable[[str, int, str], None] = _default_post_pr_comment,
-    rerun_pr_gate_fn: Callable[[str, str], int] = _default_rerun_failed_pr_gate,
+    rerun_pr_gate_fn: Callable[..., int] = _default_rerun_failed_pr_gate,
     remove_retry_label_fn: Callable[[str, int], None] = _default_remove_retry_label,
 ) -> PRGateAction:
     pr_number = int(pr["number"])
     head_sha = str(pr.get("headRefOid") or "").strip().lower()
-    if not HEX40_RE.fullmatch(head_sha):
+    if not _HEX40_RE.fullmatch(head_sha):
         return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="skipped_invalid_head")
 
     receipts = parse_trusted_receipts(comments, trusted_logins=trusted_logins)
@@ -337,7 +393,8 @@ def evaluate_pr_owner_gate(
 
     assert latest is not None
     if latest.status in ("passed", "auto_bypassed"):
-        _safe_rerun_pr_gate(rerun_pr_gate_fn, repo, head_sha, pr_number)
+        if latest.created_at:
+            _safe_rerun_pr_gate(rerun_pr_gate_fn, repo, head_sha, pr_number, only_before_created_at=latest.created_at)
         act = "already_bypassed" if latest.status == "auto_bypassed" else "already_passed"
         return PRGateAction(pr_number=pr_number, head_sha=head_sha, action=act, run_number=run_count, status=latest.status)
 
@@ -377,7 +434,7 @@ def scan_release_prs_for_owner_gate(
     get_comments_fn: Callable[[str, int], Sequence[Mapping[str, Any]]] = _default_get_pr_comments,
     run_owner_review_fn: Callable[..., OwnerReviewOutcome] = _default_run_owner_review,
     post_comment_fn: Callable[[str, int, str], None] = _default_post_pr_comment,
-    rerun_pr_gate_fn: Callable[[str, str], int] = _default_rerun_failed_pr_gate,
+    rerun_pr_gate_fn: Callable[..., int] = _default_rerun_failed_pr_gate,
     remove_retry_label_fn: Callable[[str, int], None] = _default_remove_retry_label,
 ) -> list[PRGateAction]:
     trusted = resolve_trusted_logins(trusted_logins)
