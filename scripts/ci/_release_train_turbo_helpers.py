@@ -1,12 +1,13 @@
 """Private stdlib-only helpers for release_train_turbo retry classification and cycle parsing."""
 from __future__ import annotations
 
-import codecs, inspect, json, os, re, selectors, shutil, signal, subprocess, sys, time
+import codecs, datetime as dt, inspect, json, math, os, re, selectors, shutil, signal, subprocess, sys, time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Sequence
+from zoneinfo import ZoneInfo
 
 _REPO_ROOT = str(Path(__file__).resolve().parents[2])
 if _REPO_ROOT not in sys.path:
@@ -241,7 +242,89 @@ def resolve_parsed_retry_fields(
 
 
 def compute_transient_backoff(streak: int, base_seconds: float, max_seconds: float) -> float:
-    return min(base_seconds * (2 ** (streak - 1)), max_seconds)
+    base = float(base_seconds)
+    cap = float(max_seconds)
+    if not (math.isfinite(base) and math.isfinite(cap)) or base <= 0 or cap <= 0 or base > cap:
+        raise ValueError(
+            f"invalid backoff bounds: base_seconds={base_seconds!r}, max_seconds={max_seconds!r}"
+        )
+    if streak <= 1:
+        return min(base, cap)
+    ratio = cap / base
+    if ratio <= 1.0:
+        return cap
+    max_exp = math.ceil(math.log2(ratio))
+    exp = int(streak) - 1
+    if exp >= max_exp:
+        return cap
+    return min(math.ldexp(base, exp), cap)
+
+
+def parse_bounded_float_env(
+    env_name: str,
+    default: float,
+    *,
+    min_value: float = 0.0,
+    max_value: float,
+    strict_min: bool = True,
+    explicit: Optional[float] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> float:
+    """Resolve a finite bounded float from explicit value or env (fail-closed)."""
+    if explicit is not None:
+        if isinstance(explicit, bool):
+            raise ValueError(f"invalid {env_name}={explicit!r}: must be a finite number")
+        try:
+            val = float(explicit)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"invalid {env_name}={explicit!r}: must be a finite number") from exc
+    else:
+        em = os.environ if env is None else env
+        raw = (em.get(env_name) or "").strip()
+        if not raw:
+            val = float(default)
+        else:
+            try:
+                val = float(raw)
+            except ValueError as exc:
+                raise ValueError(f"invalid {env_name}={raw!r}: must be a finite number") from exc
+    if not math.isfinite(val):
+        raise ValueError(f"invalid {env_name}={val!r}: must be finite")
+    if (val <= min_value) if strict_min else (val < min_value):
+        op = ">" if strict_min else ">="
+        raise ValueError(f"invalid {env_name}={val!r}: must be {op} {min_value}")
+    if val > max_value:
+        raise ValueError(f"invalid {env_name}={val!r}: must be <= {max_value}")
+    return val
+
+
+def parse_bounded_int_env(
+    env_name: str,
+    default: int,
+    *,
+    min_value: int = 1,
+    max_value: int,
+    explicit: Optional[int] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> int:
+    """Resolve a bounded integer from explicit value or env (fail-closed)."""
+    if explicit is not None:
+        if isinstance(explicit, bool) or not isinstance(explicit, int):
+            raise ValueError(f"invalid {env_name}={explicit!r}: must be an integer")
+        val = explicit
+    else:
+        em = os.environ if env is None else env
+        raw = (em.get(env_name) or "").strip()
+        if not raw:
+            val = int(default)
+        else:
+            try:
+                val = int(raw, 10)
+            except ValueError as exc:
+                raise ValueError(f"invalid {env_name}={raw!r}: must be an integer") from exc
+    if val < min_value or val > max_value:
+        raise ValueError(f"invalid {env_name}={val!r}: must be in [{min_value}, {max_value}]")
+    return val
 
 
 def signal_process_group(proc: Optional[subprocess.Popen[Any]], signum: int) -> None:
@@ -494,15 +577,54 @@ MAIN_SYNC_PASS_ACTIONS = frozenset({"in_sync", "already_synced", "merged", "bran
 MAIN_SYNC_WAIT_ACTIONS = frozenset({"pr_created", "pr_pending", "pr_updated", "lock_timeout", "snapshot_drifted"})
 
 
+def resolve_active_release_branch_for_cst_date(repo: str, cst_date: str) -> str:
+    """Resolve active release branch for cst_date using carryover selection."""
+    from scripts.ci.release_train_github import GitHubCLI
+    from scripts.ci.release_train_phase2 import resolve_target_release_branch
+
+    target_dt = dt.datetime.combine(
+        dt.date.fromisoformat(cst_date), dt.time(12, 0), tzinfo=ZoneInfo("Asia/Shanghai"),
+    )
+    sel = resolve_target_release_branch(
+        GitHubCLI(repo, dry_run=True),
+        release_date=None,
+        now=target_dt,
+    )
+    return sel.today_branch
+
+
 def run_pre_cycle_governance_hooks(
     *, repo: str, cst_date: str, eval_cmd: str | None = None, repo_dir: Path | str | None = None,
     max_prs_per_cycle: int | None = None, main_sync_fn: Optional[Callable[..., Any]] = None,
     owner_gate_fn: Optional[Callable[..., Any]] = None, ensure_repo_fn: Optional[Callable[..., Path]] = None,
     stop_requested_fn: Optional[Callable[[], bool]] = None, run_main_sync: bool = True, run_owner_gate: bool = True,
+    active_release_branch: Optional[str] = None,
+    resolve_branch_fn: Optional[Callable[[str, str], str]] = None,
 ) -> dict[str, Any]:
     """Run Module B (main->release sync) then Module A (initial-PR Owner gate) with fault isolation."""
     _stopped = lambda: stop_requested_fn is not None and bool(stop_requested_fn())
-    active_release_branch, resolved_eval_cmd = f"release/{cst_date}", (eval_cmd or "").strip()
+    resolved_eval_cmd = (eval_cmd or "").strip()
+    resolved_branch = (active_release_branch or "").strip()
+    if not resolved_branch:
+        if resolve_branch_fn is not None:
+            resolved_branch = str(resolve_branch_fn(repo, cst_date)).strip()
+        elif ensure_repo_fn is None and main_sync_fn is None and owner_gate_fn is None:
+            try:
+                resolved_branch = resolve_active_release_branch_for_cst_date(repo, cst_date)
+            except Exception as exc:
+                fallback_branch = f"release/{cst_date}"
+                log_turbo_event("branch_resolve_error", branch=fallback_branch, error=type(exc).__name__)
+                print(f"[turbo] WARNING: carryover branch resolution failed: {exc}", file=sys.stderr)
+                return {
+                    "active_release_branch": fallback_branch,
+                    "main_sync": {"action": "branch_resolve_failed", "error": str(exc)},
+                    "owner_gate": None,
+                    "main_sync_blocked": True,
+                    "main_sync_wait_mode": "permanent",
+                }
+        else:
+            resolved_branch = f"release/{cst_date}"
+    active_release_branch = resolved_branch
     sync_repo_dir: Optional[Path] = Path(repo_dir) if (repo_dir is not None and str(repo_dir).strip()) else None
     summary: dict[str, Any] = {
         "active_release_branch": active_release_branch, "main_sync": None, "owner_gate": None,

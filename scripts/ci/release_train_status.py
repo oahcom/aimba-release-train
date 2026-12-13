@@ -158,6 +158,16 @@ def _safe_error(value: str) -> str:
         flags=re.IGNORECASE,
     )
     text = re.sub(
+        r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^\s/@:]+(?::[^\s/@]*)?@)",
+        r"\1[REDACTED]@",
+        text,
+    )
+    text = re.sub(
+        r"(?i)\b(Authorization[ \t]*:[ \t]*)(?:Basic|token|Bearer)[ \t]+\S+",
+        r"\1[REDACTED]",
+        text,
+    )
+    text = re.sub(
         r"(?i)\b(?:GH_TOKEN|GITHUB_TOKEN|AIMBA_[A-Z0-9_]+)\s*[=:]\s*\S+",
         "[REDACTED]",
         text,

@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 import inspect
+import os
 import re
 import subprocess
 import sys
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 _CI_DIR = str(Path(__file__).resolve().parent)
 _REPO_ROOT = str(Path(__file__).resolve().parents[2])
@@ -34,6 +35,28 @@ class TodayBranchSnapshotDriftError(RuntimeError):
 
 
 CARRYOVER_LOOKBACK_DAYS = 14
+CARRYOVER_LOOKBACK_DAYS_ENV = "AIMBA_CARRYOVER_LOOKBACK_DAYS"
+MAX_CARRYOVER_LOOKBACK_DAYS = 90
+
+
+def resolve_carryover_lookback_days(env: Optional[Mapping[str, str]] = None) -> int:
+    """Resolve carryover lookback days from env with strict fail-closed bounds [1, 90]."""
+    em = os.environ if env is None else env
+    raw = (em.get(CARRYOVER_LOOKBACK_DAYS_ENV) or "").strip()
+    if not raw:
+        val = CARRYOVER_LOOKBACK_DAYS
+    else:
+        try:
+            val = int(raw, 10)
+        except ValueError as exc:
+            raise ValueError(
+                f"invalid {CARRYOVER_LOOKBACK_DAYS_ENV}={raw!r}: must be an integer"
+            ) from exc
+    if isinstance(val, bool) or not isinstance(val, int) or val < 1 or val > MAX_CARRYOVER_LOOKBACK_DAYS:
+        raise ValueError(
+            f"invalid {CARRYOVER_LOOKBACK_DAYS_ENV}={val!r}: must be in [1, {MAX_CARRYOVER_LOOKBACK_DAYS}]"
+        )
+    return val
 
 
 @dataclass
@@ -72,8 +95,9 @@ def resolve_target_release_branch(
             target_date=current_cst_date, today_branch=natural_today, next_branch=natural_next,
             today_branch_exists=True, selection_status="today_branch",
         )
+    lookback_days = resolve_carryover_lookback_days()
     pending: List[Tuple[date, str, int, Dict[str, Any]]] = []
-    for offset in range(CARRYOVER_LOOKBACK_DAYS, 0, -1):
+    for offset in range(lookback_days, 0, -1):
         b_date = natural_today_date - timedelta(days=offset)
         b_name = f"release/{b_date.isoformat()}"
         if not gh.branch_exists(b_name):
@@ -104,7 +128,7 @@ def resolve_target_release_branch(
         listing = ", ".join(f"{name} (ahead_by={ahead})" for _d, name, ahead, _cmp in pending)
         raise RuntimeError(
             f"Fail-Closed: multiple unpromoted historical release branches detected in last "
-            f"{CARRYOVER_LOOKBACK_DAYS} days ({len(pending)}): "
+            f"{lookback_days} days ({len(pending)}): "
             f"{listing}. Clear them in chronological order starting with --release-date {pending[0][0].isoformat()}."
         )
     if len(pending) == 1:
