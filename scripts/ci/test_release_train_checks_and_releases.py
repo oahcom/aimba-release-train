@@ -436,6 +436,48 @@ class ReleaseTrainChecksAndReleasesTests(unittest.TestCase):
 
             self.assertEqual(load_required_checks(repo), tuple(custom))
 
+    def test_load_required_checks_fails_closed_on_rev_parse_timeout_oserror_and_repo_errors(self) -> None:
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+        from scripts.ci import release_train_common as rtc
+        from scripts.ci.release_train_selection import load_required_checks
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "bad_git"
+            cfg = repo / "scripts" / "ci" / "config" / "main-required-contexts.json"
+            cfg.parent.mkdir(parents=True)
+            cfg.write_text(json.dumps({"inventories": [{"effective_until": None, "contexts": ["stale-local"]}]}), encoding="utf-8")
+
+            # rev-parse TimeoutExpired -> Fail-Closed RuntimeError
+            with mock.patch.object(
+                rtc.subprocess, "run", side_effect=subprocess.TimeoutExpired(cmd=["git", "rev-parse"], timeout=15)
+            ):
+                with self.assertRaisesRegex(RuntimeError, "git rev-parse timed out"):
+                    load_required_checks(repo)
+
+            # rev-parse OSError -> Fail-Closed RuntimeError
+            with mock.patch.object(rtc.subprocess, "run", side_effect=OSError("git binary missing")):
+                with self.assertRaisesRegex(RuntimeError, "git binary missing"):
+                    load_required_checks(repo)
+
+            # rev-parse rc=128 dubious ownership -> Fail-Closed RuntimeError
+            dubious = subprocess.CompletedProcess(
+                ["git"], 128, "", "fatal: detected dubious ownership in repository at '/repo'\n"
+            )
+            with mock.patch.object(rtc.subprocess, "run", return_value=dubious):
+                with self.assertRaisesRegex(RuntimeError, "dubious ownership"):
+                    load_required_checks(repo)
+
+            # rev-parse rc=128 corrupt repo metadata -> Fail-Closed RuntimeError
+            corrupt = subprocess.CompletedProcess(
+                ["git"], 128, "", "fatal: bad object refs/remotes/origin/main\n"
+            )
+            with mock.patch.object(rtc.subprocess, "run", return_value=corrupt):
+                with self.assertRaisesRegex(RuntimeError, "bad object"):
+                    load_required_checks(repo)
+
 
 if __name__ == "__main__":
     unittest.main()

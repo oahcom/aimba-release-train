@@ -261,12 +261,19 @@ def _build_upstream_degraded_summary_output(contexts_direction: str) -> str:
         "block_creations", "required_conversation_resolution", "lock_branch",
         "allow_fork_syncing", "required_pull_request_reviews",
     )
+    contexts_by_direction = {
+        "UNCHANGED": ('["a","b","c"]', '["a","b","c"]'),
+        "LOOSENED": ('["a","b","c"]', '["a","b"]'),
+        "TIGHTENED": ('["a","b"]', '["a","b","c"]'),
+        "CHANGED": ('["a","b"]', '["a","c"]'),
+    }
+    recorded_ctx, live_ctx = contexts_by_direction[contexts_direction]
     lines = [
         "REST_QUOTA_EXHAUSTED: /protection returned HTTP 403",
         "DEGRADED: /protection returned HTTP 403; attempting GraphQL before the branch summary endpoint.",
         "GRAPHQL_DEGRADED: GraphQL forbidden; using the branch summary endpoint.",
         "FIELD enabled: recorded=true live=true DIRECTION=UNCHANGED",
-        f'FIELD contexts: recorded=["a","b","c"] live=["a","b"] DIRECTION={contexts_direction}',
+        f"FIELD contexts: recorded={recorded_ctx} live={live_ctx} DIRECTION={contexts_direction}",
         'FIELD enforcement_level: recorded="everyone" live="everyone" DIRECTION=UNCHANGED',
     ]
     if contexts_direction == "TIGHTENED":
@@ -387,3 +394,28 @@ def test_protection_fingerprint_zero_drift_full_contract_output_degrades_without
     assert out["results"][0]["degraded"] is True
     assert out["results"][0]["degraded_reason"] == "degraded_no_admin_token"
     assert not (cache_dir / "alerts.jsonl").exists()
+
+
+def test_non_protection_fingerprint_check_does_not_retain_full_output_in_check_result(tmp_path: Path) -> None:
+    """Memory hygiene: only protection-fingerprint retains stdout_full/stderr_full on CheckResult."""
+    big_out = "O" * 800 + "TAIL_OUT"
+    big_err = "E" * 800 + "TAIL_ERR"
+    script = tmp_path / "noisy_check.py"
+    script.write_text(
+        f"import sys\nsys.stdout.write({big_out!r})\nsys.stderr.write({big_err!r})\nraise SystemExit(1)\n",
+        encoding="utf-8",
+    )
+    spec = checks.CheckSpec("red-required-merges", (sys.executable, str(script)))
+    res = checks.run_single_check(spec, tmp_path, 30, False, max_transient_retries=0)
+    assert res.ok is False
+    assert res.exit_code == 1
+    assert res.stdout_tail.endswith("TAIL_OUT")
+    assert len(res.stdout_tail) == checks.SUMMARY_SNIPPET_CHARS
+    assert res.stderr_tail.endswith("TAIL_ERR")
+    assert len(res.stderr_tail) == checks.SUMMARY_SNIPPET_CHARS
+    assert res.stdout_full == ""
+    assert res.stderr_full == ""
+    report_dict = res.to_report_dict()
+    assert "stdout_full" not in report_dict
+    assert "stderr_full" not in report_dict
+    assert report_dict["name"] == "red-required-merges"
