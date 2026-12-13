@@ -298,7 +298,14 @@ def _dispatch_and_verify_owner(
             "session_id": dispatched_sid,
             "phase": "sqlite_verify",
             "reason": verify_reason,
+            "verdict": getattr(ra_mod, "VERDICT_UNKNOWN", _default_ra.VERDICT_UNKNOWN),
+            "verdict_classification": getattr(
+                ra_mod, "VERDICT_CLASSIFICATION_BUG", _default_ra.VERDICT_CLASSIFICATION_BUG
+            ),
+            "is_bug": True,
+            "bug_code": "binding_protocol_error",
         }
+    classify_bug_code = getattr(ra_mod, "classify_unknown_bug_code", _default_ra.classify_unknown_bug_code)
     return None, {
         "round": round_num,
         "source": "chatgpt_eval_cmd",
@@ -307,6 +314,12 @@ def _dispatch_and_verify_owner(
         "session_id": dispatched_sid,
         "phase": "parse",
         "reason": parse_reason,
+        "verdict": getattr(ra_mod, "VERDICT_UNKNOWN", _default_ra.VERDICT_UNKNOWN),
+        "verdict_classification": getattr(
+            ra_mod, "VERDICT_CLASSIFICATION_BUG", _default_ra.VERDICT_CLASSIFICATION_BUG
+        ),
+        "is_bug": True,
+        "bug_code": classify_bug_code(parse_reason),
     }
 
 
