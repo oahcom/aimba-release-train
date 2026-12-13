@@ -2,9 +2,14 @@
 from __future__ import annotations
 
 import re
+import contextlib
+import fcntl
+import os
 import subprocess
 import sys
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+import time
+from pathlib import Path
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 sys.modules.setdefault("release_train_git_utils", sys.modules[__name__])
 sys.modules.setdefault("scripts.ci.release_train_git_utils", sys.modules[__name__])
@@ -37,6 +42,53 @@ def _is_git_ancestor(repo_dir: str, anc: str, desc: str) -> Optional[bool]:
     if proc.returncode == 1:
         return False
     return None
+
+
+def has_synced_main_trailer(
+    repo_dir: str,
+    release_ref: str,
+    main_sha: str,
+    *,
+    verify_commit_trusted_fn: Optional[Callable[[str], bool]] = None,
+) -> bool:
+    """Return True iff `release_ref` has a REST-verified trusted commit with exact `Synced-Main-SHA` trailer."""
+    target = (main_sha or "").strip().lower()
+    if verify_commit_trusted_fn is None or not _HEX40_RE.fullmatch(target):
+        return False
+    proc = _run_git(repo_dir, ["log", "--format=%x1e%H%x1f%(trailers:key=Synced-Main-SHA,valueonly)", release_ref])
+    if proc.returncode != 0:
+        return False
+    for rec in proc.stdout.split("\x1e"):
+        parts = rec.split("\x1f", 1)
+        if len(parts) != 2:
+            continue
+        commit_sha, trailers = parts[0].strip().lower(), parts[1]
+        if not any(ln.strip().lower() == target for ln in trailers.splitlines()):
+            continue
+        if _HEX40_RE.fullmatch(commit_sha) and verify_commit_trusted_fn(commit_sha):
+            return True
+    return False
+
+
+@contextlib.contextmanager
+def managed_repo_lock(repo_dir: Path, *, timeout_seconds: float = 60.0) -> Iterator[None]:
+    """Serialize concurrent access to a shared managed git clone via non-blocking fcntl.flock."""
+    lock_path = Path(f"{repo_dir}.lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + max(0.0, float(timeout_seconds))
+    with open(lock_path, "a+", encoding="utf-8") as fh:
+        while True:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError as exc:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"Timed out after {timeout_seconds}s waiting for repo lock: {lock_path}") from exc
+                time.sleep(0.1)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 
 def _collect_exclude_refs(
