@@ -680,5 +680,60 @@ class TestReleaseTrainTurboSupervisor(unittest.TestCase):
                 break
         self.assertFalse(alive, f"SIGTERM-ignoring grandchild PID {gc_pid} survived SIGKILL escalation")
 
+    def test_31_closed_stdout_sigterm_ignoring_leader_escalates_to_sigkill_during_wait(self) -> None:
+        closed_marker = self.tmp / "stdout_closed.flag"
+        child = self.tmp / "close_stdout_and_hang.py"
+        child.write_text(
+            "import os, signal, time\n"
+            "from pathlib import Path\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "print('BEFORE_CLOSE', flush=True)\n"
+            "os.close(1)\n"
+            f"Path({str(closed_marker)!r}).write_text(str(os.getpid()), encoding='utf-8')\n"
+            "time.sleep(30)\n",
+            encoding="utf-8",
+        )
+        stop_flag = [False]
+        active_box: list[object] = [None]
+
+        def _trigger_stop_after_eof() -> None:
+            deadline = time.monotonic() + 5.0
+            while (active_box[0] is None or not closed_marker.exists()) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            # Give run_cycle_streaming time to observe EOF and enter the post-EOF wait loop
+            time.sleep(0.15)
+            stop_flag[0] = True
+            turbo_helpers.signal_process_group(active_box[0], signal.SIGTERM)
+
+        stopper = threading.Thread(target=_trigger_stop_after_eof, daemon=True)
+        stopper.start()
+        t0 = time.monotonic()
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc, out, _err = turbo_helpers.run_cycle_streaming(
+                [sys.executable, str(child)],
+                set_active_proc=lambda p: active_box.__setitem__(0, p),
+                is_stop_requested=lambda: stop_flag[0],
+                stop_grace_seconds=0.4,
+                poll_interval_seconds=0.05,
+            )
+        elapsed = time.monotonic() - t0
+        stopper.join(timeout=5.0)
+
+        self.assertLess(elapsed, 5.0)
+        self.assertIn("BEFORE_CLOSE", out)
+        self.assertIsNone(active_box[0])
+        self.assertNotEqual(rc, 0)
+        child_pid = int(closed_marker.read_text(encoding="utf-8").strip())
+        deadline = time.monotonic() + 3.0
+        alive = True
+        while time.monotonic() < deadline:
+            try:
+                os.kill(child_pid, 0)
+                time.sleep(0.05)
+            except ProcessLookupError:
+                alive = False
+                break
+        self.assertFalse(alive, f"closed-stdout leader PID {child_pid} survived SIGKILL escalation")
+
 if __name__ == "__main__":
     unittest.main()

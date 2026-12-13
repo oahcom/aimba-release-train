@@ -228,22 +228,24 @@ def run_cycle_streaming(
                     sys.stdout.write(text)
                     sys.stdout.flush()
                     stdout_chunks.append(text)
-        if stop_deadline is not None or is_stop_requested():
-            if stop_deadline is None:
+        while True:
+            if stop_deadline is None and is_stop_requested():
                 stop_deadline = time.monotonic() + max(0.0, stop_grace_seconds)
                 signal_process_group(proc, signal.SIGTERM)
-            remaining = max(0.0, stop_deadline - time.monotonic())
-            if remaining > 0:
-                try:
-                    returncode = proc.wait(timeout=remaining)
-                except subprocess.TimeoutExpired:
+            if stop_deadline is not None:
+                remaining = stop_deadline - time.monotonic()
+                if remaining <= 0:
                     signal_process_group(proc, signal.SIGKILL)
                     returncode = proc.wait()
+                    break
+                wait_t = min(poll_interval_seconds, remaining)
             else:
-                signal_process_group(proc, signal.SIGKILL)
-                returncode = proc.wait()
-        else:
-            returncode = proc.wait()
+                wait_t = poll_interval_seconds
+            try:
+                returncode = proc.wait(timeout=wait_t)
+                break
+            except subprocess.TimeoutExpired:
+                continue
         reaped = True
         set_active_proc(None)
     finally:
