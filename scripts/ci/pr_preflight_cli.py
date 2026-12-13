@@ -429,6 +429,7 @@ def dispatch_preflight_prompts(
     eval_cmd: str,
     timeout_seconds: int = 900,
     provider: str | None = None,
+    expected_main_sha: str | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Optional live dispatch of preflight prompts via an external eval command (strictly read-only; never writes receipts)."""
     argv = shlex.split(eval_cmd)
@@ -439,8 +440,9 @@ def dispatch_preflight_prompts(
     chief_owner = str(plan.get("chief_owner") or "A").strip().upper()
     proc_env = dict(os.environ)
     proc_env.pop("AIMBA_EXPECTED_MAIN_SHA", None)
-    if _HEX40_RE.fullmatch(base_sha):
-        proc_env["AIMBA_EXPECTED_MAIN_SHA"] = base_sha
+    effective_main_sha = (expected_main_sha or "").strip().lower() or base_sha
+    if _HEX40_RE.fullmatch(effective_main_sha):
+        proc_env["AIMBA_EXPECTED_MAIN_SHA"] = effective_main_sha
     proc_env["AIMBA_EVAL_PROVIDER"] = _resolve_eval_provider(provider, env=proc_env)
 
     outputs: dict[str, dict[str, Any]] = {}
