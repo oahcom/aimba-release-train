@@ -150,9 +150,13 @@ def _scan_gemini_receipts_canonical(
     base_uid = session_db.stat().st_uid
     records: List[_VerdictRecord] = []
     needle = scope_match[1] if scope_match is not None else release_sha
+    if not needle:
+        return [], False
     try:
         con = sqlite3.connect(f"file:{r_db}?mode=ro", uri=True, timeout=5.0)
         try:
+            con.execute("PRAGMA query_only = ON")
+            con.execute("PRAGMA busy_timeout = 5000")
             rows = con.execute(
                 "SELECT rowid,session_id,prompt_text,prompt_sha256,reply_sha256,archive_path,archive_sha256,created_at "
                 "FROM gemini_owner_receipts WHERE instr(prompt_text, ?) > 0 ORDER BY rowid DESC",
@@ -235,6 +239,8 @@ def _scan_chatgpt_jobs_canonical(
         return [], False
     verify_fn = verify_owner_session_fn or verify_owner_session_in_sqlite
     needle = scope_match[1] if scope_match is not None else release_sha
+    if not needle:
+        return [], False
     records: List[_VerdictRecord] = []
     try:
         con = sqlite3.connect(f"file:{session_db}?mode=ro", uri=True, timeout=5.0)
@@ -244,8 +250,8 @@ def _scan_chatgpt_jobs_canonical(
             if not con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chatgpt_jobs'").fetchone():
                 return [], False
             cols = {str(r[1]) for r in con.execute("PRAGMA table_info(chatgpt_jobs)").fetchall()}
-            ts_cols = [c for c in ("completed_at", "updated_at", "created_at") if c in cols]
-            ts_expr = f"COALESCE({', '.join(f"NULLIF({c}, '')" for c in ts_cols)})" if ts_cols else "NULL"
+            ts_parts = [f"NULLIF({c}, '')" for c in ("completed_at", "updated_at", "created_at") if c in cols]
+            ts_expr = f"COALESCE({', '.join(ts_parts)})" if ts_parts else "NULL"
             rows = con.execute(
                 f"SELECT rowid,operation,conversation_id,status,arguments_json,result_json,{ts_expr} "
                 "FROM chatgpt_jobs WHERE operation IN ('session.send','session.create') "
