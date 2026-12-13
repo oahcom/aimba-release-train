@@ -4,12 +4,116 @@ from __future__ import annotations
 import codecs
 import json
 import os
+import re
 import selectors
+import shutil
 import signal
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Sequence
+
+BASELINE_DIGEST_MAX_AGE_SECONDS = 3600
+_HEAD_SHA_RE = re.compile(r"(?im)\bhead_sha\s*[:=]\s*`?([0-9a-f]{40})`?")
+
+
+@dataclass(frozen=True)
+class DigestCheckResult:
+    ready: bool
+    reason: str
+    head_sha: str = ""
+    age_seconds: Optional[float] = None
+
+
+@dataclass(frozen=True)
+class HealthCheckResult:
+    healthy: bool
+    reason: str
+
+
+def check_baseline_digest(
+    digest_path: Path,
+    *,
+    expected_main_sha: str,
+    max_age_seconds: int = BASELINE_DIGEST_MAX_AGE_SECONDS,
+    now_epoch: Optional[float] = None,
+) -> DigestCheckResult:
+    """Verify atomic baseline_digest.md matches expected_main_sha and is fresh (<3600s)."""
+    if not digest_path.is_file():
+        return DigestCheckResult(ready=False, reason="digest_missing")
+    try:
+        st = digest_path.stat()
+        now = time.time() if now_epoch is None else now_epoch
+        age = max(0.0, now - st.st_mtime)
+        if age >= max_age_seconds:
+            return DigestCheckResult(ready=False, reason="digest_stale", age_seconds=age)
+        text = digest_path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        return DigestCheckResult(ready=False, reason=f"digest_io_error:{exc}")
+    m = _HEAD_SHA_RE.search(text)
+    if not m:
+        return DigestCheckResult(ready=False, reason="digest_head_sha_missing", age_seconds=age)
+    found_sha = m.group(1).lower()
+    if found_sha != expected_main_sha.strip().lower():
+        return DigestCheckResult(ready=False, reason="digest_head_sha_mismatch", head_sha=found_sha, age_seconds=age)
+    return DigestCheckResult(ready=True, reason="ok", head_sha=found_sha, age_seconds=age)
+
+
+def wait_for_baseline_digest(
+    digest_path: Path,
+    *,
+    expected_main_sha: str,
+    timeout_seconds: int = 180,
+    poll_interval_seconds: float = 5.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    clock_fn: Callable[[], float] = time.monotonic,
+    now_epoch_fn: Callable[[], float] = time.time,
+    stop_requested_fn: Callable[[], bool] = lambda: False,
+) -> DigestCheckResult:
+    """Bounded wait for baseline_digest.md synchronization without holding release-train.lock."""
+    deadline = clock_fn() + max(0, timeout_seconds)
+    last = check_baseline_digest(digest_path, expected_main_sha=expected_main_sha, now_epoch=now_epoch_fn())
+    while not last.ready and not stop_requested_fn():
+        remaining = deadline - clock_fn()
+        if remaining <= 0:
+            break
+        sleep_fn(min(poll_interval_seconds, remaining))
+        last = check_baseline_digest(digest_path, expected_main_sha=expected_main_sha, now_epoch=now_epoch_fn())
+    return last
+
+
+def probe_endpoint_health(url: str, *, timeout_seconds: float = 3.0) -> bool:
+    """Lightweight HTTP reachability probe (no account enumeration or cooldown duplication)."""
+    try:
+        req = urllib.request.Request(url, method="GET")
+        with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:
+            return 200 <= int(getattr(resp, "status", 200)) < 500
+    except urllib.error.HTTPError as exc:
+        return 200 <= int(exc.code) < 500
+    except Exception:
+        return False
+
+
+def check_eval_backends_health(
+    *,
+    bridge_urls: Sequence[str] = (),
+    so_mcp_url: str = "",
+    probe_fn: Callable[[str], bool] = probe_endpoint_health,
+) -> HealthCheckResult:
+    """Lightweight liveness check: at least one Gemini bridge OR so-mcp endpoint is reachable."""
+    urls = [u.strip() for u in bridge_urls if u and u.strip()]
+    mcp = (so_mcp_url or "").strip()
+    if not urls and not mcp:
+        return HealthCheckResult(healthy=True, reason="no_health_endpoints_configured")
+    bridge_ok = any(probe_fn(u) for u in urls) if urls else False
+    mcp_ok = probe_fn(mcp) if mcp else False
+    if bridge_ok or mcp_ok:
+        return HealthCheckResult(healthy=True, reason="ok")
+    return HealthCheckResult(healthy=False, reason="eval_backends_unreachable")
 
 VALID_RETRY_CLASSES = frozenset({
     "progress",
@@ -268,3 +372,154 @@ def run_cycle_streaming(
         )
         _terminate_remaining_process_group(pgid, grace_seconds=remaining_grace)
     return returncode, "".join(stdout_chunks), ""
+
+
+def ensure_managed_target_repo(
+    repo_slug: str,
+    *,
+    target_dir: Path | str | None = None,
+    reference_repo: Path | str | None = None,
+    remote_url: str | None = None,
+    env: Mapping[str, str] | None = None,
+    run_fn: Callable[..., Any] = subprocess.run,
+) -> Path:
+    """Ensure a writable non-bare clone of `repo_slug` exists with authenticated HTTPS origin."""
+    from scripts.ci.gh_transient_retry_helpers import run_git_clone_with_retry
+    from scripts.ci.release_train_git_utils import managed_repo_lock
+    from scripts.ci.release_train_github import build_github_git_env
+
+    em = os.environ if env is None else env
+    git_env = build_github_git_env(dict(em))
+    if target_dir is not None and str(target_dir).strip():
+        dest = Path(target_dir)
+    elif (em.get("AIMBA_SYNC_REPO_DIR") or "").strip():
+        dest = Path(em["AIMBA_SYNC_REPO_DIR"].strip())
+    else:
+        dest = Path((em.get("AIMBA_STATE_DIR") or "/var/lib/aimba-release-train").strip() or "/var/lib/aimba-release-train") / "aimba-sync-repo"
+    url = (remote_url or "").strip() or f"https://github.com/{repo_slug.strip()}.git"
+
+    with managed_repo_lock(dest):
+        need_clone = False
+        if not dest.exists():
+            need_clone = True
+        elif not (dest / ".git").exists():
+            shutil.rmtree(dest)
+            need_clone = True
+        else:
+            chk = run_fn(["git", "rev-parse", "--is-bare-repository"], cwd=str(dest), capture_output=True, text=True, timeout=15, check=False, env=git_env)
+            bare_out = (chk.stdout or "").strip().lower()
+            if chk.returncode == 0 and bare_out == "false":
+                need_clone = False
+            elif (chk.returncode == 0 and bare_out == "true") or (
+                chk.returncode == 128 and "not a git repository" in (chk.stderr or "").lower()
+            ):
+                shutil.rmtree(dest)
+                need_clone = True
+            else:
+                raise RuntimeError(f"git rev-parse failed for {dest} (rc={chk.returncode}): {(chk.stderr or '').strip()[:200]}")
+        if need_clone:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            subargs: list[str] = ["clone"]
+            raw_ref = reference_repo if reference_repo is not None else (em.get("AIMBA_GIT_REFERENCE_REPO") or "").strip()
+            if raw_ref and Path(raw_ref).exists() and os.access(raw_ref, os.R_OK):
+                subargs.extend(["--reference-if-able", str(raw_ref)])
+            subargs.extend([url, str(dest)])
+
+            def _do_clone(args: Sequence[str] = subargs) -> str:
+                p = run_fn(["git", *args], capture_output=True, text=True, timeout=300, check=False, env=git_env)
+                if p.returncode != 0:
+                    raise RuntimeError(f"git clone {repo_slug} failed (rc={p.returncode}): {(p.stderr or '').strip()[:300]}")
+                return p.stdout or ""
+
+            run_git_clone_with_retry(subargs, _do_clone)
+        cur = run_fn(["git", "remote", "get-url", "origin"], cwd=str(dest), capture_output=True, text=True, timeout=15, check=False, env=git_env)
+        if cur.returncode != 0 or (cur.stdout or "").strip() != url:
+            p = run_fn(["git", "remote", "set-url", "origin", url], cwd=str(dest), capture_output=True, text=True, timeout=15, check=False, env=git_env)
+            if p.returncode != 0:
+                raise RuntimeError(f"git remote set-url origin failed: {(p.stderr or '').strip()[:200]}")
+    return dest
+
+
+MAIN_SYNC_PASS_ACTIONS = frozenset({"in_sync", "already_synced", "merged", "branch_missing"})
+MAIN_SYNC_WAIT_ACTIONS = frozenset({"pr_created", "pr_pending", "pr_updated", "lock_timeout", "snapshot_drifted"})
+
+
+def run_pre_cycle_governance_hooks(
+    *,
+    repo: str,
+    cst_date: str,
+    eval_cmd: str | None = None,
+    repo_dir: Path | str | None = None,
+    main_sync_fn: Optional[Callable[..., Any]] = None,
+    owner_gate_fn: Optional[Callable[..., Any]] = None,
+    ensure_repo_fn: Optional[Callable[..., Path]] = None,
+) -> dict[str, Any]:
+    """Run Module B (main->release sync) then Module A (initial-PR Owner gate) with fault isolation."""
+    active_release_branch = f"release/{cst_date}"
+    resolved_eval_cmd = (eval_cmd or "").strip()
+    sync_repo_dir: Optional[Path] = Path(repo_dir) if (repo_dir is not None and str(repo_dir).strip()) else None
+    summary: dict[str, Any] = {
+        "active_release_branch": active_release_branch,
+        "main_sync": None,
+        "owner_gate": None,
+        "main_sync_blocked": False,
+        "main_sync_wait_mode": "none",
+    }
+
+    if sync_repo_dir is None and (ensure_repo_fn is not None or main_sync_fn is None or owner_gate_fn is None):
+        try:
+            if ensure_repo_fn is None:
+                ensure_repo_fn = ensure_managed_target_repo
+            sync_repo_dir = ensure_repo_fn(repo)
+        except Exception as exc:
+            summary["main_sync"] = {"action": "repo_init_failed", "error": str(exc)}
+            summary["main_sync_blocked"] = True
+            summary["main_sync_wait_mode"] = "permanent"
+            log_turbo_event("main_sync_error", branch=active_release_branch, error=type(exc).__name__)
+            print(f"[turbo] WARNING: managed target repo setup failed: {exc}", file=sys.stderr)
+
+    if not summary["main_sync_blocked"]:
+        try:
+            if main_sync_fn is None:
+                from scripts.ci.release_train_main_sync import sync_main_to_active_release
+                main_sync_fn = sync_main_to_active_release
+            sync_res = main_sync_fn(
+                repo=repo, repo_dir=sync_repo_dir,
+                active_release_branch=active_release_branch, eval_cmd=resolved_eval_cmd,
+            )
+            action = getattr(sync_res, "action", str(sync_res))
+            pr_num = getattr(sync_res, "pr_number", None)
+            summary["main_sync"] = {"action": action, "pr_number": pr_num}
+            blocked = action not in MAIN_SYNC_PASS_ACTIONS
+            summary["main_sync_blocked"] = blocked
+            summary["main_sync_wait_mode"] = "waiting" if action in MAIN_SYNC_WAIT_ACTIONS else ("permanent" if blocked else "none")
+            log_turbo_event("main_sync", branch=active_release_branch, action=action, pr_number=pr_num, blocked=blocked, wait_mode=summary["main_sync_wait_mode"])
+        except Exception as exc:
+            summary["main_sync"] = {"action": "error", "error": str(exc)}
+            summary["main_sync_blocked"] = True
+            summary["main_sync_wait_mode"] = "permanent"
+            log_turbo_event("main_sync_error", branch=active_release_branch, error=type(exc).__name__)
+            print(f"[turbo] WARNING: main_sync hook failed: {exc}", file=sys.stderr)
+
+    if sync_repo_dir is None:
+        summary["owner_gate"] = {"action": "owner_gate_skipped_no_repo_dir"}
+        log_turbo_event("owner_gate_skipped", branch=active_release_branch, reason="no_repo_dir")
+    else:
+        try:
+            gate_kwargs: dict[str, Any] = {
+                "repo": repo, "active_release_branch": active_release_branch,
+                "eval_cmd": resolved_eval_cmd, "repo_root": sync_repo_dir,
+            }
+            if owner_gate_fn is None:
+                from scripts.ci.release_train_pr_owner_gate import default_attempt_state_path, scan_release_prs_for_owner_gate
+                owner_gate_fn = scan_release_prs_for_owner_gate
+                gate_kwargs["attempt_state_path"] = default_attempt_state_path()
+            gate_actions = list(owner_gate_fn(**gate_kwargs))
+            summary["owner_gate"] = [{"pr": getattr(a, "pr_number", None), "action": getattr(a, "action", str(a))} for a in gate_actions]
+            log_turbo_event("owner_gate", branch=active_release_branch, scanned=len(gate_actions))
+        except Exception as exc:
+            summary["owner_gate"] = {"action": "error", "error": str(exc)}
+            log_turbo_event("owner_gate_error", branch=active_release_branch, error=type(exc).__name__)
+            print(f"[turbo] WARNING: owner_gate hook failed: {exc}", file=sys.stderr)
+
+    return summary
