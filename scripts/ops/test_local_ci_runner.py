@@ -511,7 +511,11 @@ def test_record_alert_multithreaded_concurrency(tmp_path: Path) -> None:
 
 def test_all_manifest_scripts_exist_in_origin_main() -> None:
     repo = runner.DEFAULT_REPO_DIR
-    if not (repo / ".git").exists():
+    try:
+        has_git = (repo / ".git").exists()
+    except PermissionError as exc:
+        pytest.skip(f"Target repo {repo} not accessible in this environment: {exc}")
+    if not has_git:
         pytest.skip(f"Target repo {repo} not present in this environment")
     rev = subprocess.run(
         ["git", "-C", str(repo), "rev-parse", "--verify", "origin/main"],
@@ -540,6 +544,12 @@ def test_all_manifest_scripts_exist_in_origin_main() -> None:
         ).returncode != 0
     ]
     assert missing == [], f"Paths missing from origin/main: {missing}"
+
+
+def test_all_manifest_scripts_exist_skips_on_permission_error() -> None:
+    with mock.patch.object(Path, "exists", side_effect=PermissionError(13, "Permission denied")):
+        with pytest.raises(pytest.skip.Exception, match="not accessible in this environment"):
+            test_all_manifest_scripts_exist_in_origin_main()
 
 
 def test_git_helpers_convert_timeout_to_structured_errors(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
