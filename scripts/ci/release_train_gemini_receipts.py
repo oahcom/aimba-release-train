@@ -4,7 +4,9 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import json
+import math
 import os
+import random
 import re
 import socket
 import sqlite3
@@ -31,6 +33,10 @@ _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 DEFAULT_GEMINI_BRIDGE_URLS = "http://127.0.0.1:3391,http://127.0.0.1:3392,http://127.0.0.1:3393"
 DEFAULT_GEMINI_TIMEOUT_MS = 420_000
 MAX_GEMINI_FAILOVER_BUDGET_MS = 840_000
+DEFAULT_GEMINI_BUSY_RETRIES = 2
+MAX_GEMINI_BUSY_RETRIES = 5
+DEFAULT_GEMINI_BUSY_BACKOFF_SECONDS = 15.0
+MAX_GEMINI_BUSY_BACKOFF_SECONDS = 120.0
 RECEIPTS_SUBDIR = "aimba-gemini-receipts"
 RECEIPTS_DB_NAME = "receipts.sqlite3"
 ARCHIVES_DIR_NAME = "archives"
@@ -140,6 +146,30 @@ def resolve_gemini_timeout_ms(env: Mapping[str, str]) -> int:
     ).strip()
     ms = int(raw) if raw.isdigit() else DEFAULT_GEMINI_TIMEOUT_MS
     return max(30_000, min(ms, MAX_GEMINI_FAILOVER_BUDGET_MS))
+
+
+def resolve_gemini_busy_retries(env: Mapping[str, str]) -> int:
+    raw = env.get("AIMBA_GEMINI_BUSY_RETRIES")
+    if raw is None or not str(raw).strip():
+        return DEFAULT_GEMINI_BUSY_RETRIES
+    try:
+        val = int(str(raw).strip())
+    except ValueError:
+        return DEFAULT_GEMINI_BUSY_RETRIES
+    return max(0, min(val, MAX_GEMINI_BUSY_RETRIES))
+
+
+def resolve_gemini_busy_backoff_seconds(env: Mapping[str, str]) -> float:
+    raw = env.get("AIMBA_GEMINI_BUSY_BACKOFF_SECONDS")
+    if raw is None or not str(raw).strip():
+        return DEFAULT_GEMINI_BUSY_BACKOFF_SECONDS
+    try:
+        val = float(str(raw).strip())
+    except ValueError:
+        return DEFAULT_GEMINI_BUSY_BACKOFF_SECONDS
+    if not math.isfinite(val) or val < 0.0:
+        return DEFAULT_GEMINI_BUSY_BACKOFF_SECONDS
+    return min(val, MAX_GEMINI_BUSY_BACKOFF_SECONDS)
 
 
 def probe_gemini_bridge_health(url: str, *, timeout: float = 2.5) -> Optional[Dict[str, Any]]:
@@ -350,7 +380,7 @@ def _has_safe_502_error_code(body: str) -> bool:
 
 
 def _is_safe_failover_exception(exc: BaseException) -> bool:
-    """Return True ONLY on definite pre-dispatch / explicit refusal (never timeout or ambiguous 502)."""
+    """Return True ONLY on definite pre-dispatch / explicit refusal (never timeout or ambiguous 502/503)."""
     if isinstance(exc, (TimeoutError, socket.timeout)):
         return False
     if isinstance(exc, urllib.error.HTTPError):
@@ -358,8 +388,10 @@ def _is_safe_failover_exception(exc: BaseException) -> bool:
         combined = f"{exc}\n{body}" if body else str(exc)
         if exc.code == 504 or _TIMEOUT_TEXT_RE.search(combined):
             return False
-        if exc.code in (429, 503):
+        if exc.code == 429:
             return True
+        if exc.code == 503:
+            return _is_gemini_clients_busy_error(exc)
         if exc.code == 502:
             return _has_safe_502_error_code(body)
         return False
@@ -376,6 +408,31 @@ def _is_safe_failover_exception(exc: BaseException) -> bool:
         if _TIMEOUT_TEXT_RE.search(msg):
             return False
         return _SAFE_FAILOVER_RUNTIME_RE.search(msg) is not None
+    return False
+
+
+def _is_gemini_clients_busy_error(exc: BaseException) -> bool:
+    """Return True ONLY on HTTP 503 whose JSON body explicitly sets errorCode/code == GEMINI_CLIENTS_BUSY."""
+    if not isinstance(exc, urllib.error.HTTPError) or exc.code != 503:
+        return False
+    body = _read_http_error_body(exc)
+    text = (body or "").strip()
+    if not text or _TIMEOUT_TEXT_RE.search(f"{exc}\n{text}"):
+        return False
+    try:
+        parsed = json.loads(text)
+    except (ValueError, TypeError):
+        if len(body or "") >= _MAX_HTTP_ERROR_BODY_BYTES and text.startswith("{"):
+            code_m = re.search(r'(?:^|[{,])\s*"(?:errorCode|code)"\s*:\s*"([A-Za-z0-9_]+)"', text)
+            if code_m:
+                return code_m.group(1).strip().upper() == "GEMINI_CLIENTS_BUSY"
+        return False
+    if not isinstance(parsed, Mapping):
+        return False
+    for key in ("errorCode", "code"):
+        val = parsed.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip().upper() == "GEMINI_CLIENTS_BUSY"
     return False
 
 
@@ -552,11 +609,16 @@ def dispatch_gemini_bridge_with_receipt(
     probe_fn: Callable[[str], Optional[Dict[str, Any]]] = probe_gemini_bridge_health,
     send_fn: Callable[..., Dict[str, Any]] = post_gemini_bridge_send,
     clock_fn: Callable[[], float] = time.monotonic,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    jitter_fn: Callable[[float, float], float] = random.uniform,
+    abort_event: Optional[threading.Event] = None,
 ) -> Tuple[str, str, str]:
     """Dispatch single-turn Gemini Neon prompt via HA bridge with bounded failover & immutable receipt."""
     urls = parse_gemini_bridge_urls(env)
     healthy_nodes = _collect_unique_healthy_bridges(urls, probe_fn=probe_fn)
     timeout_ms = resolve_gemini_timeout_ms(env)
+    busy_retries = resolve_gemini_busy_retries(env)
+    busy_backoff_base = resolve_gemini_busy_backoff_seconds(env)
     model = (env.get("AIMBA_GEMINI_MODEL") or "Neon").strip() or "Neon"
     mode = (env.get("AIMBA_GEMINI_MODE") or "task").strip() or "task"
     session_id = str(uuid.uuid4())
@@ -567,17 +629,49 @@ def dispatch_gemini_bridge_with_receipt(
     reply = ""
     errors: List[str] = []
     tried_keys: Set[str] = set()
+    busy_round = 0
+    round_attempt_count = 0
+    round_all_busy = True
 
     while True:
+        if abort_event is not None and abort_event.is_set():
+            raise InterruptedError("stop requested during Gemini bridge dispatch")
         remaining_ms = int((deadline - clock_fn()) * 1000.0)
-        if errors and remaining_ms < 5_000:
+        if remaining_ms < 5_000:
             errors.append(f"failover wall-clock budget ({MAX_GEMINI_FAILOVER_BUDGET_MS}ms) exhausted")
             break
         reserved = _reserve_next_healthy_node(healthy_nodes, tried_keys)
         if reserved is None:
+            if round_attempt_count > 0 and round_all_busy and busy_round < busy_retries:
+                remaining_sec = deadline - clock_fn()
+                if remaining_sec <= 5.0:
+                    errors.append(f"failover wall-clock budget ({MAX_GEMINI_FAILOVER_BUDGET_MS}ms) exhausted")
+                    break
+                if busy_backoff_base > 0.0:
+                    jitter_factor = max(0.5, min(1.5, float(jitter_fn(0.75, 1.25))))
+                    raw_delay = busy_backoff_base * (busy_round + 1) * jitter_factor
+                    sleep_sec = min(raw_delay, max(0.0, remaining_sec - 5.0))
+                else:
+                    sleep_sec = 0.0
+                busy_round += 1
+                if abort_event is not None and abort_event.is_set():
+                    raise InterruptedError("stop requested before Gemini bridge 503 backoff")
+                if sleep_sec > 0.0:
+                    if abort_event is not None:
+                        if abort_event.wait(timeout=sleep_sec):
+                            raise InterruptedError("stop requested during Gemini bridge 503 backoff")
+                    else:
+                        sleep_fn(sleep_sec)
+                if (deadline - clock_fn()) <= 5.0:
+                    errors.append(f"failover wall-clock budget ({MAX_GEMINI_FAILOVER_BUDGET_MS}ms) exhausted")
+                    break
+                tried_keys.clear()
+                round_attempt_count = 0
+                round_all_busy = True
+                continue
             break
         candidate_url, node_key = reserved
-        attempt_timeout_ms = min(timeout_ms, max(5_000, remaining_ms))
+        attempt_timeout_ms = min(timeout_ms, remaining_ms)
         try:
             try:
                 cand_payload = send_fn(
@@ -602,6 +696,9 @@ def dispatch_gemini_bridge_with_receipt(
                     raise RuntimeError(
                         f"Gemini bridge non-failover error on {candidate_url}: {type(exc).__name__}: {err_detail}"
                     ) from exc
+                round_attempt_count += 1
+                if not _is_gemini_clients_busy_error(exc):
+                    round_all_busy = False
                 errors.append(f"{candidate_url}: {type(exc).__name__}: {err_detail}")
                 continue
             cand_reply = str(cand_payload["reply"])
@@ -609,6 +706,8 @@ def dispatch_gemini_bridge_with_receipt(
                 cand_reply, prompt=prompt, expected_session_id=session_id
             )
             if bad_reason is not None:
+                round_attempt_count += 1
+                round_all_busy = False
                 errors.append(f"{candidate_url}: {bad_reason}")
                 continue
             chosen = candidate_url

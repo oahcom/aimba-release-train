@@ -17,8 +17,9 @@ import re
 import shlex
 import subprocess
 import sys
+import time
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 _REPO_ROOT = str(Path(__file__).resolve().parents[2])
 if _REPO_ROOT not in sys.path:
@@ -444,20 +445,52 @@ def _validate_owner_dispatch(
     return out
 
 
+def _acquire_semaphore_interruptible(
+    semaphore: Any,
+    *,
+    stop_requested_fn: Any = None,
+    deadline_monotonic: float | None = None,
+    clock_fn: Callable[[], float] = time.monotonic,
+) -> bool:
+    while True:
+        if stop_requested_fn is not None and stop_requested_fn():
+            raise InterruptedError("stop requested while waiting for dispatch slot")
+        if deadline_monotonic is not None and clock_fn() >= deadline_monotonic:
+            raise TimeoutError("cycle deadline reached while waiting for dispatch slot")
+        if semaphore.acquire(timeout=0.05):
+            return True
+
+
 def dispatch_preflight_prompts(
     plan: Mapping[str, Any],
     *,
     eval_cmd: str,
-    timeout_seconds: int = 7200,
+    timeout_seconds: int | float = 7200,
     provider: str | None = None,
     expected_main_sha: str | None = None,
     stop_requested_fn: Any = None,
+    reusable_receipts: Mapping[str, Mapping[str, Any]] | None = None,
+    dispatch_semaphore: Any = None,
+    submit_stagger_fn: Callable[[], None] | None = None,
+    deadline_monotonic: float | None = None,
+    min_dispatch_budget_seconds: float = 0.0,
+    clock_fn: Callable[[], float] = time.monotonic,
+    shutdown_deadline_fn: Callable[[], float | None] | None = None,
+    grace_seconds: float | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Optional live dispatch of preflight prompts via an external eval command (strictly read-only; never writes receipts)."""
     argv = shlex.split(eval_cmd)
     if not argv:
         raise ValueError("eval_cmd must be non-empty")
-    eff_timeout = int(timeout_seconds) if (timeout_seconds is not None and not isinstance(timeout_seconds, bool) and int(timeout_seconds) > 0) else 7200
+    if (
+        timeout_seconds is not None
+        and not isinstance(timeout_seconds, bool)
+        and isinstance(timeout_seconds, (int, float))
+        and float(timeout_seconds) > 0
+    ):
+        eff_timeout: int | float = int(timeout_seconds) if isinstance(timeout_seconds, int) else float(timeout_seconds)
+    else:
+        eff_timeout = 7200
     base_sha = str(plan.get("base_sha") or "").strip().lower()
     head_sha = str(plan.get("head_sha") or "").strip().lower()
     chief_owner = str(plan.get("chief_owner") or "A").strip().upper()
@@ -472,15 +505,75 @@ def dispatch_preflight_prompts(
     for key, entry in (plan.get("prompts") or {}).items():
         if stop_requested_fn is not None and stop_requested_fn():
             raise InterruptedError("stop requested before preflight dispatch")
+        if "owner" in entry and isinstance(reusable_receipts, Mapping):
+            oid = str(entry["owner"]).strip().upper()
+            is_chief = bool(entry.get("is_chief_owner")) or oid == chief_owner
+            reused = reusable_receipts.get(key)
+            if (
+                not is_chief
+                and isinstance(reused, Mapping)
+                and reused.get("reusable") is True
+                and str(reused.get("verdict") or "").strip().upper() == "APPROVE"
+                and str(reused.get("session_id") or "").strip()
+            ):
+                outputs[key] = {
+                    "returncode": 0,
+                    "stdout": "",
+                    "stderr": "",
+                    "verified_conversation_id": str(reused["session_id"]).strip(),
+                    "receipt_persisted": True,
+                    "receipt_status": "reused",
+                    "reused": True,
+                    "reused_via": str(reused.get("via") or "receipts"),
+                    "validation_ok": True,
+                    "validation_reason": "reused verified APPROVE receipt",
+                    "verdict": "APPROVE",
+                    "summary": "",
+                }
+                continue
         prompt_text = str(entry["prompt"])
-        if stop_requested_fn is not None:
-            try:
-                from scripts.ci._release_train_turbo_helpers import run_interruptible_subprocess
-            except ImportError:
-                from _release_train_turbo_helpers import run_interruptible_subprocess  # type: ignore[no-redef]
-            proc = run_interruptible_subprocess(argv, input_text=prompt_text, timeout_seconds=eff_timeout, env=proc_env, stop_requested_fn=stop_requested_fn)
-        else:
-            proc = subprocess.run(argv, input=prompt_text, capture_output=True, text=True, timeout=eff_timeout, check=False, env=proc_env)
+        acquired = False
+        if dispatch_semaphore is not None:
+            acquired = _acquire_semaphore_interruptible(
+                dispatch_semaphore,
+                stop_requested_fn=stop_requested_fn,
+                deadline_monotonic=deadline_monotonic,
+                clock_fn=clock_fn,
+            )
+        try:
+            if submit_stagger_fn is not None:
+                submit_stagger_fn()
+            if stop_requested_fn is not None and stop_requested_fn():
+                raise InterruptedError("stop requested before preflight dispatch")
+            attempt_timeout: int | float = eff_timeout
+            if deadline_monotonic is not None:
+                remaining = deadline_monotonic - clock_fn()
+                if remaining <= max(0.0, float(min_dispatch_budget_seconds)):
+                    raise TimeoutError(
+                        f"cycle deadline budget exhausted before preflight dispatch ({remaining:.1f}s remaining)"
+                    )
+                attempt_timeout = min(float(eff_timeout), remaining)
+            if stop_requested_fn is not None:
+                try:
+                    from scripts.ci._release_train_turbo_helpers import run_interruptible_subprocess
+                except ImportError:
+                    from _release_train_turbo_helpers import run_interruptible_subprocess  # type: ignore[no-redef]
+                run_kw: dict[str, Any] = {
+                    "input_text": prompt_text,
+                    "timeout_seconds": attempt_timeout,
+                    "env": proc_env,
+                    "stop_requested_fn": stop_requested_fn,
+                }
+                if shutdown_deadline_fn is not None:
+                    run_kw["shutdown_deadline_fn"] = shutdown_deadline_fn
+                if grace_seconds is not None:
+                    run_kw["grace_seconds"] = grace_seconds
+                proc = run_interruptible_subprocess(argv, **run_kw)
+            else:
+                proc = subprocess.run(argv, input=prompt_text, capture_output=True, text=True, timeout=attempt_timeout, check=False, env=proc_env)
+        finally:
+            if acquired:
+                dispatch_semaphore.release()
         m_sid = _DISPATCH_SESSION_RE.search(proc.stderr or "")
         sid = m_sid.group(1) if m_sid else None
         result: dict[str, Any] = {
