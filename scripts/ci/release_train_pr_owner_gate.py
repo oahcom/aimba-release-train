@@ -36,6 +36,7 @@ from scripts.ci._release_train_owner_gate_state import (
     MAX_ALLOWED_TIME_BUDGET_SECONDS,
     MAX_OWNER_GATE_DISPATCH_TIMEOUT_SECONDS,
     MAX_PRS_PER_CYCLE_ENV,
+    MAX_TRANSIENT_RETRIES,
     MAX_TRANSIENT_ROLLBACKS_PER_ATTEMPT,
     TIME_BUDGET_SECONDS_ENV,
     _entry_run_int,
@@ -108,7 +109,7 @@ def _pr_has_conflict(pr: Mapping[str, Any]) -> bool:
 
 def _is_transient_owner_review_error(exc: BaseException) -> bool:
     return (
-        isinstance(exc, (TimeoutError, subprocess.TimeoutExpired, ConnectionError))
+        isinstance(exc, (TimeoutError, subprocess.TimeoutExpired, ConnectionError, RuntimeError))
         or getattr(exc, "transient", False) is True
     )
 
@@ -511,8 +512,8 @@ def _try_reserve_attempt(path: Path | None, repo: str, pr_number: int, run_numbe
     return try_reserve_attempt_with_lock(path, repo, pr_number, run_number, head_sha, lock_fn=managed_repo_lock, max_runs=MAX_OWNER_GATE_RUNS)
 
 
-def _release_reserved_attempt(path: Path | None, repo: str, pr_number: int, run_number: int, head_sha: str) -> None:
-    release_reserved_attempt_with_lock(path, repo, pr_number, run_number, head_sha, lock_fn=managed_repo_lock)
+def _release_reserved_attempt(path: Path | None, repo: str, pr_number: int, run_number: int, head_sha: str) -> bool:
+    return release_reserved_attempt_with_lock(path, repo, pr_number, run_number, head_sha, lock_fn=managed_repo_lock)
 
 
 def _release_reserved_attempt_on_transient_error(
@@ -567,12 +568,13 @@ def evaluate_pr_owner_gate(
                 raise ValueError(f"Invalid owner review outcome status: {outcome.status!r}")
             comment_body = _build_receipt_comment(1, head_sha, outcome.status, outcome.summary)
         except InterruptedError:
-            _release_reserved_attempt(attempt_state_path, repo, pr_number, 1, head_sha)
+            if not _release_reserved_attempt(attempt_state_path, repo, pr_number, 1, head_sha):
+                print(f"[owner-gate] WARNING: PR #{pr_number} run 1 interrupt rollback failed; attempt kept fail-closed", file=sys.stderr)
             return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="stopped")
         except Exception as exc:
             if _is_transient_owner_review_error(exc):
                 rolled_back = _release_reserved_attempt_on_transient_error(attempt_state_path, repo, pr_number, 1, head_sha)
-                suffix = "transient attempt rolled back" if rolled_back else "transient rollback cap reached; attempt kept fail-closed"
+                suffix = "transient attempt rolled back" if rolled_back else "transient rollback cap reached or release failed; attempt kept fail-closed"
             else:
                 suffix = "non-transient error; attempt kept fail-closed"
             print(f"[owner-gate] WARNING: PR #{pr_number} run 1 failed safely ({suffix}): {exc}", file=sys.stderr)
@@ -602,14 +604,15 @@ def evaluate_pr_owner_gate(
                     raise ValueError(f"Invalid owner review outcome status: {outcome.status!r}")
                 comment_body = _build_receipt_comment(2, head_sha, outcome.status, outcome.summary)
             except InterruptedError:
-                preserve_retry_label = True
-                _release_reserved_attempt(attempt_state_path, repo, pr_number, 2, head_sha)
+                preserve_retry_label = _release_reserved_attempt(attempt_state_path, repo, pr_number, 2, head_sha)
+                if not preserve_retry_label:
+                    print(f"[owner-gate] WARNING: PR #{pr_number} run 2 interrupt rollback failed; attempt kept fail-closed", file=sys.stderr)
                 return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="stopped", run_number=1)
             except Exception as exc:
                 if _is_transient_owner_review_error(exc):
                     rolled_back = _release_reserved_attempt_on_transient_error(attempt_state_path, repo, pr_number, 2, head_sha)
                     preserve_retry_label = rolled_back
-                    suffix = "transient attempt rolled back" if rolled_back else "transient rollback cap reached; attempt kept fail-closed"
+                    suffix = "transient attempt rolled back" if rolled_back else "transient rollback cap reached or release failed; attempt kept fail-closed"
                 else:
                     suffix = "non-transient error; attempt kept fail-closed"
                 print(f"[owner-gate] WARNING: PR #{pr_number} run 2 failed safely ({suffix}): {exc}", file=sys.stderr)
@@ -648,6 +651,9 @@ def scan_release_prs_for_owner_gate(
     stop_requested_fn: Callable[[], bool] | None = None,
 ) -> list[PRGateAction]:
     trusted, cap, actions, dispatched = resolve_trusted_logins(trusted_logins), resolve_max_prs_per_cycle(max_prs_per_cycle), [], 0
+    # `time_budget_seconds` is a per-cycle admission time budget for starting new reviews
+    # (checked before fetching comments and re-checked before dispatching `evaluate_pr_owner_gate`);
+    # it does not hard-kill an in-flight review.
     budget, started = resolve_time_budget_seconds(time_budget_seconds), clock_fn()
     if stop_requested_fn is not None and stop_requested_fn(): return actions
     eligible_prs = [
@@ -669,7 +675,7 @@ def scan_release_prs_for_owner_gate(
         if elapsed >= budget:
             remaining_unchecked = len(eligible_prs) - idx
             print(
-                f"[owner-gate] INFO: per-cycle time budget reached "
+                f"[owner-gate] INFO: per-cycle admission time budget reached "
                 f"time_budget_reached=True elapsed_seconds={elapsed:.1f} budget_seconds={budget:.1f} "
                 f"dispatched={dispatched} remaining_unchecked={remaining_unchecked}",
                 file=sys.stderr,
@@ -684,8 +690,27 @@ def scan_release_prs_for_owner_gate(
             return run_owner_review_fn(*args, **kwargs)
 
         try:
+            comments = get_comments_fn(repo, pr_number)
+        except Exception as exc:
+            print(f"[owner-gate] WARNING: PR #{pr_number} unexpected error: {exc}", file=sys.stderr)
+            act = PRGateAction(pr_number=pr_number, head_sha=str(pr.get("headRefOid") or "").lower(), action="error", detail=str(exc))
+            actions.append(act)
+            if stop_requested_fn is not None and stop_requested_fn(): break
+            continue
+        if stop_requested_fn is not None and stop_requested_fn(): break
+        elapsed = max(0.0, clock_fn() - started)
+        if elapsed >= budget:
+            remaining_unchecked = len(eligible_prs) - idx
+            print(
+                f"[owner-gate] INFO: per-cycle admission time budget reached after comment fetch "
+                f"time_budget_reached=True elapsed_seconds={elapsed:.1f} budget_seconds={budget:.1f} "
+                f"dispatched={dispatched} remaining_unchecked={remaining_unchecked}",
+                file=sys.stderr,
+            )
+            break
+        try:
             act = evaluate_pr_owner_gate(
-                repo, pr, comments=get_comments_fn(repo, pr_number), trusted_logins=trusted,
+                repo, pr, comments=comments, trusted_logins=trusted,
                 eval_cmd=eval_cmd, repo_root=repo_root, attempt_state_path=attempt_state_path, run_owner_review_fn=_counted_run_owner_review,
                 post_comment_fn=post_comment_fn, rerun_pr_gate_fn=rerun_pr_gate_fn,
                 remove_retry_label_fn=remove_retry_label_fn, stop_requested_fn=stop_requested_fn,

@@ -791,6 +791,7 @@ class TestOwnerGateStateMachineAndContracts(unittest.TestCase):
 
         self.assertEqual(gate.resolve_time_budget_seconds(True), float(gate.DEFAULT_TIME_BUDGET_SECONDS))  # type: ignore[arg-type]
         self.assertEqual(gate.resolve_time_budget_seconds(float("inf")), float(gate.DEFAULT_TIME_BUDGET_SECONDS))
+        self.assertEqual(gate.resolve_time_budget_seconds(10**400), 180.0)
 
         with mock.patch.dict(os.environ, {gate.TIME_BUDGET_SECONDS_ENV: "90.5"}, clear=False):
             self.assertEqual(gate.resolve_time_budget_seconds(), 90.5)
@@ -854,11 +855,13 @@ class TestOwnerGateStateMachineAndContracts(unittest.TestCase):
             )
 
     def test_transient_rollback_enforces_bounded_cap_and_fail_closes(self) -> None:
+        self.assertEqual(gate.MAX_TRANSIENT_RETRIES, 1)
+        self.assertEqual(gate.MAX_TRANSIENT_ROLLBACKS_PER_ATTEMPT, 1)
         with tempfile.TemporaryDirectory() as td:
             state_path = Path(td) / "pr_owner_gate_attempts.json"
             pr = _make_pr(702, head_sha=SHA_A)
             ai_calls: list[int] = []
-            # First 2 transient failures roll back (cap = MAX_TRANSIENT_ROLLBACKS_PER_ATTEMPT = 2).
+            # First transient failure rolls back once (cap = MAX_TRANSIENT_RETRIES = 1).
             for idx in range(gate.MAX_TRANSIENT_ROLLBACKS_PER_ATTEMPT):
                 act = gate.evaluate_pr_owner_gate(
                     "oahcom/AiMemoryBrainArchitecture", pr,
@@ -873,13 +876,13 @@ class TestOwnerGateStateMachineAndContracts(unittest.TestCase):
                 saved = json.loads(state_path.read_text(encoding="utf-8"))
                 self.assertNotIn("oahcom/aimemorybrainarchitecture#702", saved)
 
-            # 3rd transient failure hits cap -> fail-closed (keeps reservation).
+            # 2nd transient failure hits cap -> fail-closed (keeps reservation).
             act_cap = gate.evaluate_pr_owner_gate(
                 "oahcom/AiMemoryBrainArchitecture", pr,
                 comments=[], trusted_logins=frozenset({"oahcom"}), attempt_state_path=state_path,
                 run_owner_review_fn=lambda *_a, **_k: (
                     ai_calls.append(99),
-                    (_ for _ in ()).throw(ConnectionError("reset by peer")),
+                    (_ for _ in ()).throw(RuntimeError("dispatch failed: OUTCOME_UNKNOWN")),
                 )[1],
                 post_comment_fn=lambda *_a: None,
             )
@@ -887,7 +890,7 @@ class TestOwnerGateStateMachineAndContracts(unittest.TestCase):
             saved = json.loads(state_path.read_text(encoding="utf-8"))
             self.assertEqual(saved["oahcom/aimemorybrainarchitecture#702"], [{"run": 1, "head": SHA_A}])
 
-            # 4th cycle -> blocked immediately with 0 AI calls.
+            # 3rd cycle -> blocked immediately with 0 AI calls.
             act_blocked = gate.evaluate_pr_owner_gate(
                 "oahcom/AiMemoryBrainArchitecture", pr,
                 comments=[], trusted_logins=frozenset({"oahcom"}), attempt_state_path=state_path,
@@ -896,6 +899,149 @@ class TestOwnerGateStateMachineAndContracts(unittest.TestCase):
             )
             self.assertEqual(act_blocked.action, "attempt_already_recorded")
             self.assertEqual(len(ai_calls), gate.MAX_TRANSIENT_ROLLBACKS_PER_ATTEMPT + 1)
+
+    def test_run2_second_transient_failure_locks_fail_closed_and_removes_retry_label(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            state_path = Path(td) / "pr_owner_gate_attempts.json"
+            state_path.write_text(
+                json.dumps({"oahcom/aimemorybrainarchitecture#704": [{"run": 1, "head": SHA_A}]}),
+                encoding="utf-8",
+            )
+            pr = _make_pr(704, head_sha=SHA_B, labels=[gate.RETRY_LABEL])
+            comments = [_comment(gate.format_owner_gate_receipt(1, SHA_A, "changes_requested"))]
+            removed_labels: list[int] = []
+            ai_calls: list[int] = []
+
+            # 1st transient failure on Run 2 -> rolled back once, retry label preserved.
+            act1 = gate.evaluate_pr_owner_gate(
+                "oahcom/AiMemoryBrainArchitecture", pr,
+                comments=comments, trusted_logins=frozenset({"oahcom"}), attempt_state_path=state_path,
+                run_owner_review_fn=lambda *_a, **_k: (
+                    ai_calls.append(1),
+                    (_ for _ in ()).throw(subprocess.TimeoutExpired(["chatgpt_eval_dispatch.py"], 900)),
+                )[1],
+                post_comment_fn=lambda *_a: None,
+                remove_retry_label_fn=lambda _r, n: removed_labels.append(n),
+            )
+            self.assertEqual(act1.action, "error")
+            self.assertEqual(removed_labels, [])
+            saved1 = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved1["oahcom/aimemorybrainarchitecture#704"], [{"run": 1, "head": SHA_A}])
+
+            # 2nd transient failure on Run 2 -> cap exhausted, locked fail-closed, retry label removed.
+            act2 = gate.evaluate_pr_owner_gate(
+                "oahcom/AiMemoryBrainArchitecture", pr,
+                comments=comments, trusted_logins=frozenset({"oahcom"}), attempt_state_path=state_path,
+                run_owner_review_fn=lambda *_a, **_k: (
+                    ai_calls.append(2),
+                    (_ for _ in ()).throw(RuntimeError("dispatch failed: timeout")),
+                )[1],
+                post_comment_fn=lambda *_a: None,
+                remove_retry_label_fn=lambda _r, n: removed_labels.append(n),
+            )
+            self.assertEqual(act2.action, "error")
+            self.assertEqual(removed_labels, [704])
+            saved2 = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(
+                saved2["oahcom/aimemorybrainarchitecture#704"],
+                [{"run": 1, "head": SHA_A}, {"run": 2, "head": SHA_B}],
+            )
+
+            # 3rd cycle -> blocked immediately with 0 AI calls.
+            act3 = gate.evaluate_pr_owner_gate(
+                "oahcom/AiMemoryBrainArchitecture", pr,
+                comments=comments, trusted_logins=frozenset({"oahcom"}), attempt_state_path=state_path,
+                run_owner_review_fn=lambda *_a, **_k: (ai_calls.append(3), gate.OwnerReviewOutcome("passed"))[1],
+                post_comment_fn=lambda *_a: None,
+                remove_retry_label_fn=lambda _r, n: removed_labels.append(n),
+            )
+            self.assertEqual(act3.action, "attempt_already_recorded")
+            self.assertEqual(ai_calls, [1, 2])
+
+    def test_rollback_failure_returns_false_does_not_preserve_retry_label_or_claim_rolled_back(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            state_path = Path(td) / "pr_owner_gate_attempts.json"
+            state_path.write_text(
+                json.dumps({"oahcom/aimemorybrainarchitecture#705": [{"run": 1, "head": SHA_A}]}),
+                encoding="utf-8",
+            )
+            pr = _make_pr(705, head_sha=SHA_B, labels=[gate.RETRY_LABEL])
+            comments = [_comment(gate.format_owner_gate_receipt(1, SHA_A, "changes_requested"))]
+            removed_labels: list[int] = []
+            stderr_buf = io.StringIO()
+
+            with mock.patch.object(gate, "_release_reserved_attempt_on_transient_error", return_value=False), \
+                 mock.patch("sys.stderr", stderr_buf):
+                act = gate.evaluate_pr_owner_gate(
+                    "oahcom/AiMemoryBrainArchitecture", pr,
+                    comments=comments, trusted_logins=frozenset({"oahcom"}), attempt_state_path=state_path,
+                    run_owner_review_fn=lambda *_a, **_k: (_ for _ in ()).throw(TimeoutError("bridge timeout")),
+                    post_comment_fn=lambda *_a: None,
+                    remove_retry_label_fn=lambda _r, n: removed_labels.append(n),
+                )
+            self.assertEqual(act.action, "error")
+            self.assertEqual(removed_labels, [705])
+            self.assertNotIn("attempt rolled back", stderr_buf.getvalue())
+
+            # Also verify InterruptedError rollback failure returns False and removes Run 2 retry label.
+            state_path2 = Path(td) / "pr_owner_gate_attempts_int.json"
+            state_path2.write_text(
+                json.dumps({"oahcom/aimemorybrainarchitecture#706": [{"run": 1, "head": SHA_A}]}),
+                encoding="utf-8",
+            )
+            pr2 = _make_pr(706, head_sha=SHA_B, labels=[gate.RETRY_LABEL])
+            removed_labels2: list[int] = []
+            stderr_buf2 = io.StringIO()
+            with mock.patch.object(gate, "_release_reserved_attempt", return_value=False), \
+                 mock.patch("sys.stderr", stderr_buf2):
+                act_int = gate.evaluate_pr_owner_gate(
+                    "oahcom/AiMemoryBrainArchitecture", pr2,
+                    comments=comments, trusted_logins=frozenset({"oahcom"}), attempt_state_path=state_path2,
+                    run_owner_review_fn=lambda *_a, **_k: (_ for _ in ()).throw(InterruptedError("sigterm")),
+                    post_comment_fn=lambda *_a: None,
+                    remove_retry_label_fn=lambda _r, n: removed_labels2.append(n),
+                )
+            self.assertEqual(act_int.action, "stopped")
+            self.assertEqual(removed_labels2, [706])
+            self.assertIn("interrupt rollback failed", stderr_buf2.getvalue())
+
+    def test_scan_admission_budget_recheck_after_comment_fetch_skips_review(self) -> None:
+        prs = [_make_pr(n, head_sha=SHA_A) for n in (811, 812)]
+        now = [2000.0]
+        comment_fetches: list[int] = []
+        dispatched_prs: list[int] = []
+        stderr_buf = io.StringIO()
+
+        def _slow_comments(_r: str, pr_number: int) -> list[dict[str, Any]]:
+            comment_fetches.append(pr_number)
+            now[0] += 181.0
+            return []
+
+        with mock.patch("sys.stderr", stderr_buf):
+            actions = gate.scan_release_prs_for_owner_gate(
+                "oahcom/AiMemoryBrainArchitecture",
+                active_release_branch="release/2026-12-13",
+                trusted_logins=["oahcom"],
+                max_prs_per_cycle=5,
+                time_budget_seconds=180,
+                clock_fn=lambda: now[0],
+                list_prs_fn=lambda _r, _b: prs,
+                get_comments_fn=_slow_comments,
+                run_owner_review_fn=lambda _r, pr, **_k: (
+                    dispatched_prs.append(int(pr["number"])),
+                    gate.OwnerReviewOutcome("passed", "ok"),
+                )[1],
+                post_comment_fn=lambda *_a: None,
+                rerun_pr_gate_fn=lambda *_a, **_k: 0,
+            )
+        self.assertEqual(comment_fetches, [811])
+        self.assertEqual(dispatched_prs, [])
+        self.assertEqual(actions, [])
+        err = stderr_buf.getvalue()
+        self.assertIn("admission time budget reached", err)
+        self.assertIn("time_budget_reached=True", err)
+        self.assertIn("dispatched=0", err)
+        self.assertIn("remaining_unchecked=2", err)
 
     def test_run2_transient_timeout_rollback_preserves_run1_and_retry_label_until_cap(self) -> None:
         with tempfile.TemporaryDirectory() as td:
