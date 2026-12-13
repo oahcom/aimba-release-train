@@ -2,11 +2,20 @@
 from __future__ import annotations
 
 import datetime as dt
+import contextlib
+import io
 import json
+import os
+import signal
+import sys
+import threading
+import time
 from pathlib import Path
 import tempfile
 import unittest
 
+from scripts.ci import _release_train_turbo_helpers as turbo_helpers
+from scripts.ci import chatgpt_eval_dispatch as eval_dispatch
 from scripts.ci import release_train_locking as rtl
 from scripts.ci import release_train_status as rts
 from scripts.ci import release_train_turbo as turbo
@@ -305,6 +314,426 @@ class TestReleaseTrainTurboSupervisor(unittest.TestCase):
         sup.request_stop()
         self.assertEqual(sup.run_forever(max_cycles=5), 0)
 
+    def test_21_valid_retry_classes_single_source_and_parse_roundtrip_all_branches(self) -> None:
+        self.assertIs(turbo.VALID_RETRY_CLASSES, turbo_helpers.VALID_RETRY_CLASSES)
+        self.assertIn("progress", turbo.VALID_RETRY_CLASSES)
+        cases = [
+            (0, {"status": "promoted", "promoted": True, "main_before": "a" * 40, "main_after": "b" * 40}, "progress", "none"),
+            (0, {"status": "idle", "promoted": False}, "idle", "none"),
+            (0, {"status": "promoted", "retry_class": "immediate", "retry_after_seconds": 0, "blocker_kind": "none"}, "immediate", "none"),
+            (2, {"status": "blocked", "promoted": False, "error_type": "RateLimitExceededError", "wait_seconds": 180}, "blocked_transient", "rate_limit"),
+            (2, {"status": "blocked", "promoted": False, "error_type": "CIQueueTimeoutError"}, "blocked_transient", "ci_timeout"),
+            (2, {"status": "blocked", "promoted": False, "error_type": "IntegrationAuditBlockedError"}, "blocked_permanent", "audit_blocked"),
+            (2, {"status": "blocked", "promoted": False, "blocking_reason": "Owner B rejected"}, "blocked_permanent", "owner_rejected"),
+            (2, {"status": "blocked", "promoted": False, "ejected_prs": [{"number": 101, "reason": "conflict"}]}, "blocked_permanent", "ejected_prs"),
+            (2, {"status": "blocked", "promoted": False, "retry_class": "recovery_required", "retry_after_seconds": 0, "blocker_kind": "phase2_recovery"}, "recovery_required", "phase2_recovery"),
+            (1, {"status": "failed", "promoted": False}, "fatal", "infra_error"),
+        ]
+        for rc, summary, expected_rc, expected_blocker in cases:
+            if "retry_class" not in summary:
+                cls, after, blk = turbo.classify_retry_outcome(
+                    status=summary["status"],
+                    promoted=bool(summary.get("promoted")),
+                    main_before=str(summary.get("main_before") or ""),
+                    main_after=str(summary.get("main_after") or ""),
+                    ejected=summary.get("ejected_prs") or (),
+                    blocking_reason=str(summary.get("blocking_reason") or ""),
+                    error_type=str(summary.get("error_type") or ""),
+                    wait_seconds=summary.get("wait_seconds"),
+                )
+                payload = dict(summary, retry_class=cls, retry_after_seconds=after, blocker_kind=blk)
+            else:
+                payload = dict(summary)
+            outcome = turbo.parse_cycle_outcome(rc, f"log line\n{json.dumps(payload)}\n", lock_file=self.lock_file)
+            self.assertEqual(outcome.retry_class, expected_rc, msg=f"failed for {payload}")
+            self.assertEqual(outcome.blocker_kind, expected_blocker, msg=f"failed for {payload}")
+
+    def test_22_transient_only_ejected_not_classified_as_blocked_permanent(self) -> None:
+        transient_only = [{"number": 4029, "reason": "cherry_pick_blocked_by_missing_ancestor", "transient": True}]
+        rc, after, blk = turbo.classify_retry_outcome(
+            status="blocked", promoted=False, ejected=transient_only,
+            blocking_reason="#4029: cherry_pick_blocked_by_missing_ancestor",
+        )
+        self.assertEqual(rc, "blocked_transient")
+        self.assertEqual(blk, "transient_replay_blocked")
+        self.assertGreater(after, 0)
+
+        rc_pb, after_pb, blk_pb = turbo.classify_retry_outcome(
+            status="blocked", promoted=False, partial_batch=True, ejected=transient_only,
+            blocking_reason="#4029: cherry_pick_blocked_by_missing_ancestor",
+        )
+        self.assertEqual((rc_pb, after_pb, blk_pb), ("progress", 0, "none"))
+
+        mixed = transient_only + [{"number": 5002, "reason": "cherry_pick_conflict_after_main_hotfix"}]
+        rc_mix, _after_mix, blk_mix = turbo.classify_retry_outcome(
+            status="blocked", promoted=False, ejected=mixed,
+            blocking_reason="#5002: cherry_pick_conflict_after_main_hotfix",
+        )
+        self.assertEqual((rc_mix, blk_mix), ("blocked_permanent", "ejected_prs"))
+
+    def test_23_baseline_digest_default_path_aligned_with_eval_dispatch(self) -> None:
+        self.assertEqual(turbo.DEFAULT_BASELINE_DIGEST_PATH, "/var/lib/aimba/baseline_digest.md")
+        self.assertEqual(turbo.DEFAULT_BASELINE_DIGEST_PATH, eval_dispatch.DEFAULT_BASELINE_DIGEST_PATH)
+
+    def test_24_default_run_cycle_streams_stdout_and_propagates_sigterm_to_process_group(self) -> None:
+        script = self.tmp / "emit_cycle.py"
+        script.write_text(
+            "import json, sys\n"
+            "print('streaming progress line', flush=True)\n"
+            "print(json.dumps({'status': 'promoted', 'promoted': True, 'retry_class': 'progress', 'retry_after_seconds': 0, 'blocker_kind': 'none'}), flush=True)\n",
+            encoding="utf-8",
+        )
+        sup = turbo.TurboSupervisor(
+            repo="oahcom/AiMemoryBrainArchitecture",
+            release_train_cmd=(sys.executable, str(script)),
+            lock_file=self.lock_file,
+            baseline_digest_path=self.digest_path,
+        )
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc, out, _err = sup._default_run_cycle(sup.release_train_cmd, "2026-12-13")
+        self.assertEqual(rc, 0)
+        self.assertIn("streaming progress line", buf.getvalue())
+        outcome = turbo.parse_cycle_outcome(rc, out, lock_file=self.lock_file)
+        self.assertEqual(outcome.retry_class, "progress")
+
+        sleeper = self.tmp / "sleep_cycle.py"
+        sleeper.write_text(
+            "import signal, sys, time\n"
+            "signal.signal(signal.SIGTERM, lambda s, f: sys.exit(143))\n"
+            "print('READY', flush=True)\n"
+            "time.sleep(30)\n",
+            encoding="utf-8",
+        )
+        sup2 = turbo.TurboSupervisor(
+            repo="oahcom/AiMemoryBrainArchitecture",
+            release_train_cmd=(sys.executable, str(sleeper)),
+            lock_file=self.lock_file,
+            baseline_digest_path=self.digest_path,
+        )
+        result_box: list[int] = []
+
+        def _runner() -> None:
+            rc2, _out2, _err2 = sup2._default_run_cycle(sup2.release_train_cmd, "2026-12-13")
+            result_box.append(rc2)
+
+        t = threading.Thread(target=_runner, daemon=True)
+        t.start()
+        deadline = time.monotonic() + 5.0
+        while sup2._active_proc is None and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertIsNotNone(sup2._active_proc)
+        sup2.request_stop(signal.SIGTERM)
+        t.join(timeout=5.0)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(len(result_box), 1)
+        self.assertNotEqual(result_box[0], 0)
+
+    def test_25_structured_transition_logs_emitted_on_run_once(self) -> None:
+        payload = json.dumps({
+            "status": "idle", "promoted": False,
+            "retry_class": "idle", "retry_after_seconds": 30, "blocker_kind": "none",
+        })
+        sup = self._make_sup(lambda _c, _d: (0, payload, ""), lambda _d: _id(prs=()))
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            sup.run_once()
+        out = buf.getvalue()
+        self.assertIn("event=cycle_start", out)
+        self.assertIn("event=cycle_end", out)
+        self.assertIn("action=wait_idle", out)
+        self.assertIn("retry_class=idle", out)
+        self.assertIn("blocker_kind=none", out)
+        self.assertIn("sleep_seconds=30.0", out)
+        self.assertIn("exit_code=0", out)
+
+    def test_26_main_thread_sigterm_signal_handler_reentry_does_not_deadlock(self) -> None:
+        sleeper = self.tmp / "sleep_reentry.py"
+        sleeper.write_text(
+            "import signal, sys, time\n"
+            "signal.signal(signal.SIGTERM, lambda s, f: sys.exit(143))\n"
+            "print('READY', flush=True)\n"
+            "time.sleep(30)\n",
+            encoding="utf-8",
+        )
+        sup = turbo.TurboSupervisor(
+            repo="oahcom/AiMemoryBrainArchitecture",
+            release_train_cmd=(sys.executable, str(sleeper)),
+            lock_file=self.lock_file,
+            baseline_digest_path=self.digest_path,
+        )
+        prev_handler = signal.getsignal(signal.SIGTERM)
+
+        def _send_sigterm_to_self() -> None:
+            deadline = time.monotonic() + 5.0
+            while sup._active_proc is None and time.monotonic() < deadline:
+                time.sleep(0.02)
+            os.kill(os.getpid(), signal.SIGTERM)
+
+        signal.signal(signal.SIGTERM, lambda signum, _frame: sup.request_stop(signum))
+        sender = threading.Thread(target=_send_sigterm_to_self, daemon=True)
+        sender.start()
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc, _out, _err = sup._default_run_cycle(sup.release_train_cmd, "2026-12-13")
+        finally:
+            signal.signal(signal.SIGTERM, prev_handler)
+            sender.join(timeout=5.0)
+        self.assertTrue(sup._stop_requested)
+        self.assertIsNone(sup._active_proc)
+        self.assertNotEqual(rc, 0)
+
+    def test_27_default_run_cycle_handles_non_utf8_bytes_without_crashing(self) -> None:
+        script = self.tmp / "non_utf8_cycle.py"
+        script.write_text(
+            "import json, sys\n"
+            "sys.stdout.buffer.write(b'\\xff\\xfe invalid bytes\\n')\n"
+            "sys.stdout.buffer.flush()\n"
+            "print(json.dumps({'status': 'idle', 'promoted': False, 'retry_class': 'idle', 'retry_after_seconds': 30, 'blocker_kind': 'none'}), flush=True)\n",
+            encoding="utf-8",
+        )
+        sup = turbo.TurboSupervisor(
+            repo="oahcom/AiMemoryBrainArchitecture",
+            release_train_cmd=(sys.executable, str(script)),
+            lock_file=self.lock_file,
+            baseline_digest_path=self.digest_path,
+        )
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc, out, _err = sup._default_run_cycle(sup.release_train_cmd, "2026-12-13")
+        self.assertEqual(rc, 0)
+        self.assertIn("\ufffd", out)
+        outcome = turbo.parse_cycle_outcome(rc, out, lock_file=self.lock_file)
+        self.assertEqual(outcome.retry_class, "idle")
+
+    def test_28_leader_exits_early_grandchild_holding_stdout_terminated_by_sigterm(self) -> None:
+        pid_file = self.tmp / "grandchild.pid"
+        grandchild = self.tmp / "grandchild.py"
+        grandchild.write_text(
+            "import os, signal, sys, time\n"
+            "from pathlib import Path\n"
+            "signal.signal(signal.SIGTERM, lambda s, f: sys.exit(143))\n"
+            f"Path({str(pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8')\n"
+            "print('GRANDCHILD_READY', flush=True)\n"
+            "time.sleep(30)\n",
+            encoding="utf-8",
+        )
+        leader = self.tmp / "leader_exit_early.py"
+        leader.write_text(
+            "import subprocess, sys\n"
+            f"subprocess.Popen([sys.executable, {str(grandchild)!r}])\n"
+            "sys.exit(0)\n",
+            encoding="utf-8",
+        )
+        sup = turbo.TurboSupervisor(
+            repo="oahcom/AiMemoryBrainArchitecture",
+            release_train_cmd=(sys.executable, str(leader)),
+            lock_file=self.lock_file,
+            baseline_digest_path=self.digest_path,
+        )
+
+        def _wait_for_zombie_leader_then_stop() -> None:
+            deadline = time.monotonic() + 5.0
+            while (sup._active_proc is None or not pid_file.exists()) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            proc = sup._active_proc
+            if proc is not None:
+                stat_path = Path(f"/proc/{proc.pid}/stat")
+                while time.monotonic() < deadline and stat_path.exists():
+                    try:
+                        if ") Z " in stat_path.read_text(encoding="utf-8", errors="replace"):
+                            break
+                    except OSError:
+                        break
+                    time.sleep(0.02)
+            sup.request_stop(signal.SIGTERM)
+
+        stopper = threading.Thread(target=_wait_for_zombie_leader_then_stop, daemon=True)
+        stopper.start()
+        t0 = time.monotonic()
+        with contextlib.redirect_stdout(io.StringIO()):
+            _rc, out, _err = sup._default_run_cycle(sup.release_train_cmd, "2026-12-13")
+        elapsed = time.monotonic() - t0
+        stopper.join(timeout=5.0)
+
+        self.assertLess(elapsed, 5.0)
+        self.assertIn("GRANDCHILD_READY", out)
+        self.assertIsNone(sup._active_proc)
+        gc_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        deadline = time.monotonic() + 3.0
+        alive = True
+        while time.monotonic() < deadline:
+            try:
+                os.kill(gc_pid, 0)
+                time.sleep(0.05)
+            except ProcessLookupError:
+                alive = False
+                break
+        self.assertFalse(alive, f"grandchild PID {gc_pid} survived SIGTERM as orphan")
+
+    def test_29_leader_exits_after_spawning_detached_stdout_grandchild_no_orphan_left(self) -> None:
+        pid_file = self.tmp / "orphan_gc.pid"
+        grandchild = self.tmp / "orphan_gc.py"
+        grandchild.write_text(
+            "import os, signal, sys, time\n"
+            "from pathlib import Path\n"
+            "signal.signal(signal.SIGTERM, lambda s, f: sys.exit(143))\n"
+            f"Path({str(pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8')\n"
+            "time.sleep(30)\n",
+            encoding="utf-8",
+        )
+        leader = self.tmp / "leader_spawn_detached_gc.py"
+        leader.write_text(
+            "import json, subprocess, sys, time\n"
+            "from pathlib import Path\n"
+            f"subprocess.Popen([sys.executable, {str(grandchild)!r}], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+            f"deadline = time.monotonic() + 5.0\n"
+            f"while not Path({str(pid_file)!r}).exists() and time.monotonic() < deadline:\n"
+            "    time.sleep(0.02)\n"
+            "print(json.dumps({'status': 'idle', 'promoted': False, 'retry_class': 'idle', 'retry_after_seconds': 30, 'blocker_kind': 'none'}), flush=True)\n"
+            "sys.exit(0)\n",
+            encoding="utf-8",
+        )
+        active_box: list[object] = [None]
+        t0 = time.monotonic()
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc, out, _err = turbo_helpers.run_cycle_streaming(
+                [sys.executable, str(leader)],
+                set_active_proc=lambda p: active_box.__setitem__(0, p),
+                is_stop_requested=lambda: False,
+                stop_grace_seconds=0.5,
+            )
+        elapsed = time.monotonic() - t0
+        self.assertEqual(rc, 0)
+        self.assertLess(elapsed, 5.0)
+        self.assertIsNone(active_box[0])
+        self.assertEqual(turbo.parse_cycle_outcome(rc, out, lock_file=self.lock_file).retry_class, "idle")
+        gc_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        deadline = time.monotonic() + 3.0
+        alive = True
+        while time.monotonic() < deadline:
+            try:
+                os.kill(gc_pid, 0)
+                time.sleep(0.05)
+            except ProcessLookupError:
+                alive = False
+                break
+        self.assertFalse(alive, f"detached-stdout grandchild PID {gc_pid} survived as orphan")
+
+    def test_30_sigterm_ignoring_grandchild_holding_stdout_escalates_to_sigkill(self) -> None:
+        pid_file = self.tmp / "stubborn_gc.pid"
+        grandchild = self.tmp / "stubborn_gc.py"
+        grandchild.write_text(
+            "import os, signal, time\n"
+            "from pathlib import Path\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            f"Path({str(pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8')\n"
+            "print('STUBBORN_READY', flush=True)\n"
+            "time.sleep(30)\n",
+            encoding="utf-8",
+        )
+        leader = self.tmp / "leader_stubborn.py"
+        leader.write_text(
+            "import signal, subprocess, sys, time\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            f"subprocess.Popen([sys.executable, {str(grandchild)!r}])\n"
+            "time.sleep(30)\n",
+            encoding="utf-8",
+        )
+        stop_flag = [False]
+        active_box: list[object] = [None]
+
+        def _trigger_stop() -> None:
+            deadline = time.monotonic() + 5.0
+            while (active_box[0] is None or not pid_file.exists()) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            stop_flag[0] = True
+            turbo_helpers.signal_process_group(active_box[0], signal.SIGTERM)
+
+        stopper = threading.Thread(target=_trigger_stop, daemon=True)
+        stopper.start()
+        t0 = time.monotonic()
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc, out, _err = turbo_helpers.run_cycle_streaming(
+                [sys.executable, str(leader)],
+                set_active_proc=lambda p: active_box.__setitem__(0, p),
+                is_stop_requested=lambda: stop_flag[0],
+                stop_grace_seconds=0.4,
+                poll_interval_seconds=0.05,
+            )
+        elapsed = time.monotonic() - t0
+        stopper.join(timeout=5.0)
+
+        self.assertLess(elapsed, 5.0)
+        self.assertIn("STUBBORN_READY", out)
+        self.assertIsNone(active_box[0])
+        self.assertNotEqual(rc, 0)
+        gc_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        deadline = time.monotonic() + 3.0
+        alive = True
+        while time.monotonic() < deadline:
+            try:
+                os.kill(gc_pid, 0)
+                time.sleep(0.05)
+            except ProcessLookupError:
+                alive = False
+                break
+        self.assertFalse(alive, f"SIGTERM-ignoring grandchild PID {gc_pid} survived SIGKILL escalation")
+
+    def test_31_closed_stdout_sigterm_ignoring_leader_escalates_to_sigkill_during_wait(self) -> None:
+        closed_marker = self.tmp / "stdout_closed.flag"
+        child = self.tmp / "close_stdout_and_hang.py"
+        child.write_text(
+            "import os, signal, time\n"
+            "from pathlib import Path\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "print('BEFORE_CLOSE', flush=True)\n"
+            "os.close(1)\n"
+            f"Path({str(closed_marker)!r}).write_text(str(os.getpid()), encoding='utf-8')\n"
+            "time.sleep(30)\n",
+            encoding="utf-8",
+        )
+        stop_flag = [False]
+        active_box: list[object] = [None]
+
+        def _trigger_stop_after_eof() -> None:
+            deadline = time.monotonic() + 5.0
+            while (active_box[0] is None or not closed_marker.exists()) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            # Give run_cycle_streaming time to observe EOF and enter the post-EOF wait loop
+            time.sleep(0.15)
+            stop_flag[0] = True
+            turbo_helpers.signal_process_group(active_box[0], signal.SIGTERM)
+
+        stopper = threading.Thread(target=_trigger_stop_after_eof, daemon=True)
+        stopper.start()
+        t0 = time.monotonic()
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc, out, _err = turbo_helpers.run_cycle_streaming(
+                [sys.executable, str(child)],
+                set_active_proc=lambda p: active_box.__setitem__(0, p),
+                is_stop_requested=lambda: stop_flag[0],
+                stop_grace_seconds=0.4,
+                poll_interval_seconds=0.05,
+            )
+        elapsed = time.monotonic() - t0
+        stopper.join(timeout=5.0)
+
+        self.assertLess(elapsed, 5.0)
+        self.assertIn("BEFORE_CLOSE", out)
+        self.assertIsNone(active_box[0])
+        self.assertNotEqual(rc, 0)
+        child_pid = int(closed_marker.read_text(encoding="utf-8").strip())
+        deadline = time.monotonic() + 3.0
+        alive = True
+        while time.monotonic() < deadline:
+            try:
+                os.kill(child_pid, 0)
+                time.sleep(0.05)
+            except ProcessLookupError:
+                alive = False
+                break
+        self.assertFalse(alive, f"closed-stdout leader PID {child_pid} survived SIGKILL escalation")
 
 if __name__ == "__main__":
     unittest.main()

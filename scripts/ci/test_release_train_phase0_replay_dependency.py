@@ -7,7 +7,10 @@ import unittest
 from pathlib import Path
 from typing import List, Sequence, Tuple
 
-from scripts.ci.release_train_git_utils import replay_verified_commits
+from scripts.ci.release_train_git_utils import (
+    _is_missing_ancestor_cherry_pick_conflict,
+    replay_verified_commits,
+)
 from scripts.ci.release_train_integration import eject_replay_failures
 
 
@@ -178,3 +181,70 @@ class Phase0ReplayMissingAncestorTests(unittest.TestCase):
             self.assertEqual(ejected[0]["number"], 6002)
             self.assertEqual(ejected[0]["reason"], "cherry_pick_blocked_by_missing_ancestor")
             self.assertTrue(ejected[0].get("transient"))
+
+    def test_merge_tree_unsupported_returns_false_fail_closed(self) -> None:
+        def fake_git(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
+            cmd = list(args)
+            if cmd[:3] == ["rev-parse", "--verify", "--quiet"] and cmd[3].endswith("^2"):
+                return subprocess.CompletedProcess(cmd, 1, "", "")
+            if cmd[:3] == ["rev-parse", "--verify", "--quiet"] and cmd[3].endswith("^1"):
+                return subprocess.CompletedProcess(cmd, 0, "a" * 40 + "\n", "")
+            if cmd[:2] == ["merge-base", "--is-ancestor"]:
+                return subprocess.CompletedProcess(cmd, 1, "", "")
+            if cmd[:1] == ["merge-tree"]:
+                return subprocess.CompletedProcess(cmd, 129, "", "unknown option --write-tree")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        self.assertFalse(
+            _is_missing_ancestor_cherry_pick_conflict("b" * 40, fake_git, unmerged_files={"dep.txt"})
+        )
+
+    def test_merge_commit_rejected_fail_closed_in_missing_ancestor_check(self) -> None:
+        def fake_git(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
+            cmd = list(args)
+            if cmd[:3] == ["rev-parse", "--verify", "--quiet"] and cmd[3].endswith("^2"):
+                return subprocess.CompletedProcess(cmd, 0, "c" * 40 + "\n", "")
+            raise AssertionError(f"unexpected git call after merge-commit short-circuit: {cmd}")
+
+        self.assertFalse(
+            _is_missing_ancestor_cherry_pick_conflict("b" * 40, fake_git, unmerged_files={"dep.txt"})
+        )
+
+    def test_cherry_pick_abort_failure_raises_and_halts_subsequent_replay(self) -> None:
+        called_shas: List[str] = []
+        diff_u_calls = 0
+
+        def fake_git(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
+            nonlocal diff_u_calls
+            cmd = list(args)
+            if cmd[:2] == ["rev-parse", "HEAD"]:
+                return subprocess.CompletedProcess(cmd, 0, "1" * 40 + "\n", "")
+            if cmd[:3] == ["rev-list", "--parents", "-n"]:
+                return subprocess.CompletedProcess(cmd, 0, f"{cmd[4]} {'1' * 40}\n", "")
+            if "cherry-pick" in cmd and "--abort" in cmd:
+                return subprocess.CompletedProcess(cmd, 1, "", "fatal: cannot abort dirty worktree")
+            if "cherry-pick" in cmd:
+                called_shas.append(cmd[-1])
+                return subprocess.CompletedProcess(cmd, 1, "", "CONFLICT")
+            if cmd == ["diff", "--name-only", "--diff-filter=U"]:
+                diff_u_calls += 1
+                return subprocess.CompletedProcess(cmd, 0, "conflict.txt\n", "")
+            if cmd == ["diff", "--cached", "--quiet"]:
+                return subprocess.CompletedProcess(cmd, 1, "", "")
+            if cmd[:3] == ["rev-parse", "--verify", "--quiet"] and cmd[3].endswith("^2"):
+                return subprocess.CompletedProcess(cmd, 1, "", "")
+            if cmd[:3] == ["rev-parse", "--verify", "--quiet"] and cmd[3].endswith("^1"):
+                return subprocess.CompletedProcess(cmd, 0, "2" * 40 + "\n", "")
+            if cmd[:2] == ["merge-base", "--is-ancestor"]:
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        verified = [
+            {"commit": {"sha": "a" * 40}, "pr_number": 7001},
+            {"commit": {"sha": "b" * 40}, "pr_number": 7002},
+        ]
+        with self.assertRaises(RuntimeError) as ctx:
+            replay_verified_commits(verified, fake_git)
+        self.assertIn("cherry-pick --abort failed", str(ctx.exception))
+        self.assertEqual(called_shas, ["a" * 40])
+        self.assertEqual(diff_u_calls, 1)

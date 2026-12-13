@@ -1,8 +1,37 @@
 """Private stdlib-only helpers for release_train_turbo retry classification and cycle parsing."""
 from __future__ import annotations
 
+import codecs
 import json
+import os
+import selectors
+import signal
+import subprocess
+import sys
+import time
 from typing import Any, Callable, Mapping, Optional, Sequence
+
+VALID_RETRY_CLASSES = frozenset({
+    "progress",
+    "idle",
+    "immediate",
+    "blocked_transient",
+    "blocked_permanent",
+    "recovery_required",
+    "fatal",
+})
+
+
+def log_turbo_event(event: str, **fields: Any) -> None:
+    """Emit a single-line structured supervisor transition log to stdout (flushed for journald)."""
+    parts = [f"event={event}"]
+    for key, val in fields.items():
+        parts.append(f"{key}={val}")
+    print(f"[turbo] {' '.join(parts)}", file=sys.stdout, flush=True)
+
+
+def _is_transient_ejection(item: Any) -> bool:
+    return isinstance(item, Mapping) and bool(item.get("transient"))
 
 
 def _classify_blocked_outcome(
@@ -13,7 +42,11 @@ def _classify_blocked_outcome(
     if "owner" in reason_l or "reject" in reason_l or "approval" in reason_l:
         return "blocked_permanent", 300, "owner_rejected"
     if ejected:
-        return "blocked_permanent", 120, "ejected_prs"
+        if any(not _is_transient_ejection(item) for item in ejected):
+            return "blocked_permanent", 120, "ejected_prs"
+        if partial_batch:
+            return "progress", 0, "none"
+        return "blocked_transient", 120, "transient_replay_blocked"
     if partial_batch:
         return "progress", 0, "none"
     return "blocked_permanent", 300, "owner_rejected"
@@ -107,3 +140,131 @@ def resolve_parsed_retry_fields(
 
 def compute_transient_backoff(streak: int, base_seconds: float, max_seconds: float) -> float:
     return min(base_seconds * (2 ** (streak - 1)), max_seconds)
+
+
+def signal_process_group(proc: Optional[subprocess.Popen[Any]], signum: int) -> None:
+    """Best-effort propagate a signal to an active child process group (valid until reaped)."""
+    if proc is not None and proc.pid > 0:
+        try:
+            os.killpg(proc.pid, signum)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+
+
+def _terminate_remaining_process_group(pgid: int, *, grace_seconds: float) -> None:
+    """Ensure no descendant remains alive in pgid (SIGTERM -> bounded wait -> SIGKILL)."""
+    if pgid <= 0:
+        return
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError):
+        return
+    deadline = time.monotonic() + max(0.0, grace_seconds)
+    while time.monotonic() < deadline:
+        try:
+            os.killpg(pgid, 0)
+        except (ProcessLookupError, PermissionError, OSError):
+            return
+        time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
+
+def run_cycle_streaming(
+    full_cmd: Sequence[str],
+    *,
+    set_active_proc: Callable[[Optional[subprocess.Popen[Any]]], None],
+    is_stop_requested: Callable[[], bool],
+    stop_grace_seconds: float = 5.0,
+    poll_interval_seconds: float = 0.1,
+) -> tuple[int, str, str]:
+    """Run a single cycle in its own session, inheriting stderr and tee-streaming stdout."""
+    proc = subprocess.Popen(
+        list(full_cmd),
+        stdout=subprocess.PIPE,
+        stderr=None,
+        bufsize=0,
+        start_new_session=True,
+    )
+    pgid = proc.pid
+    set_active_proc(proc)
+    stop_deadline: Optional[float] = None
+    if is_stop_requested():
+        stop_deadline = time.monotonic() + max(0.0, stop_grace_seconds)
+        signal_process_group(proc, signal.SIGTERM)
+    reaped = False
+    stdout_chunks: list[str] = []
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    sel = selectors.DefaultSelector()
+    try:
+        if proc.stdout is not None:
+            fd = proc.stdout.fileno()
+            sel.register(fd, selectors.EVENT_READ)
+            while True:
+                if stop_deadline is None and is_stop_requested():
+                    stop_deadline = time.monotonic() + max(0.0, stop_grace_seconds)
+                    signal_process_group(proc, signal.SIGTERM)
+                if stop_deadline is not None:
+                    remaining = stop_deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    wait_t = min(poll_interval_seconds, remaining)
+                else:
+                    wait_t = poll_interval_seconds
+                if not sel.select(timeout=wait_t):
+                    continue
+                chunk = os.read(fd, 4096)
+                if not chunk:
+                    tail = decoder.decode(b"", final=True)
+                    if tail:
+                        sys.stdout.write(tail)
+                        sys.stdout.flush()
+                        stdout_chunks.append(tail)
+                    break
+                text = decoder.decode(chunk)
+                if text:
+                    sys.stdout.write(text)
+                    sys.stdout.flush()
+                    stdout_chunks.append(text)
+        while True:
+            if stop_deadline is None and is_stop_requested():
+                stop_deadline = time.monotonic() + max(0.0, stop_grace_seconds)
+                signal_process_group(proc, signal.SIGTERM)
+            if stop_deadline is not None:
+                remaining = stop_deadline - time.monotonic()
+                if remaining <= 0:
+                    signal_process_group(proc, signal.SIGKILL)
+                    returncode = proc.wait()
+                    break
+                wait_t = min(poll_interval_seconds, remaining)
+            else:
+                wait_t = poll_interval_seconds
+            try:
+                returncode = proc.wait(timeout=wait_t)
+                break
+            except subprocess.TimeoutExpired:
+                continue
+        reaped = True
+        set_active_proc(None)
+    finally:
+        sel.close()
+        if proc.stdout is not None:
+            proc.stdout.close()
+        if not reaped:
+            signal_process_group(proc, signal.SIGTERM)
+            try:
+                proc.wait(timeout=max(0.0, stop_grace_seconds))
+            except subprocess.TimeoutExpired:
+                signal_process_group(proc, signal.SIGKILL)
+                proc.wait()
+            reaped = True
+        set_active_proc(None)
+        remaining_grace = (
+            max(0.0, stop_deadline - time.monotonic())
+            if stop_deadline is not None
+            else max(0.0, stop_grace_seconds)
+        )
+        _terminate_remaining_process_group(pgid, grace_seconds=remaining_grace)
+    return returncode, "".join(stdout_chunks), ""

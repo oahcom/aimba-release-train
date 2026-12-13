@@ -74,7 +74,7 @@ def classify_retry_outcome(
 
 CST_TZ = ZoneInfo("Asia/Shanghai")
 DEFAULT_LOCK_FILE = "/var/lib/aimba-release-train/release-train.lock"
-DEFAULT_BASELINE_DIGEST_PATH = "/var/lib/aimba-release-train/baseline_digest.md"
+DEFAULT_BASELINE_DIGEST_PATH = "/var/lib/aimba/baseline_digest.md"
 BASELINE_DIGEST_MAX_AGE_SECONDS = 3600
 _HEAD_SHA_RE = re.compile(r"(?im)\bhead_sha\s*[:=]\s*`?([0-9a-f]{40})`?")
 
@@ -224,14 +224,7 @@ def check_eval_backends_health(
     return HealthCheckResult(healthy=False, reason="eval_backends_unreachable")
 
 
-VALID_RETRY_CLASSES = frozenset({
-    "idle",
-    "immediate",
-    "blocked_transient",
-    "blocked_permanent",
-    "recovery_required",
-    "fatal",
-})
+VALID_RETRY_CLASSES = _turbo_helpers.VALID_RETRY_CLASSES
 
 _HEX_SHA_RE = re.compile(r"^[0-9a-f]{40,64}$")
 
@@ -336,13 +329,16 @@ class TurboSupervisor:
         self._sleep_fn = sleep_fn
         self._now_utc_fn = now_utc_fn
         self._stop_requested = False
+        self._active_proc: Optional[subprocess.Popen[str]] = None
         self._transient_streak = 0
         self._recovery_streak = 0
         self._last_blocked_identity: Optional[WorkIdentity] = None
         self._last_idle_identity: Optional[WorkIdentity] = None
 
-    def request_stop(self) -> None:
+    def request_stop(self, signum: int = signal.SIGTERM) -> None:
         self._stop_requested = True
+        proc = self._active_proc
+        _turbo_helpers.signal_process_group(proc, signum)
 
     def _sleep_interruptible(self, seconds: float) -> None:
         if seconds <= 0 or self._stop_requested:
@@ -350,9 +346,14 @@ class TurboSupervisor:
         self._sleep_fn(seconds)
 
     def _default_run_cycle(self, cmd: Sequence[str], cst_date: str) -> tuple[int, str, str]:
-        full_cmd = [*cmd, "--release-date", cst_date]
-        proc = subprocess.run(full_cmd, capture_output=True, text=True, check=False)
-        return proc.returncode, proc.stdout, proc.stderr
+        def _set_proc(p: Optional[subprocess.Popen[str]]) -> None:
+            self._active_proc = p
+
+        return _turbo_helpers.run_cycle_streaming(
+            [*cmd, "--release-date", cst_date],
+            set_active_proc=_set_proc,
+            is_stop_requested=lambda: self._stop_requested,
+        )
 
     def _default_fetch_work_identity(self, cst_date: str) -> WorkIdentity:
         branch = f"release/{cst_date}"
@@ -478,31 +479,51 @@ class TurboSupervisor:
         has_tx = has_pending_tx_checkpoint(self.lock_file)
         identity, pre_result = self._prepare_cycle_identity(cst_date, has_tx)
         if pre_result is not None or identity is None:
-            return pre_result or ("work_identity_error", self._next_transient_delay())
+            action, sleep_seconds = pre_result or ("work_identity_error", self._next_transient_delay())
+            _turbo_helpers.log_turbo_event(
+                "cycle_end", cst_date=cst_date, action=action, retry_class="none",
+                blocker_kind="none", sleep_seconds=sleep_seconds, exit_code="none",
+            )
+            return action, sleep_seconds
+        _turbo_helpers.log_turbo_event(
+            "cycle_start", cst_date=cst_date, has_tx=has_tx,
+            eligible_prs=len(identity.eligible_prs),
+        )
         exit_code, stdout, _stderr = self._run_cycle_fn(self.release_train_cmd, cst_date)
         outcome = parse_cycle_outcome(exit_code, stdout, lock_file=self.lock_file)
         post_tx = has_pending_tx_checkpoint(self.lock_file)
         if outcome.retry_class == "fatal":
-            return "fatal_exit", 0.0
-        if post_tx or outcome.retry_class == "recovery_required":
+            action, sleep_seconds = "fatal_exit", 0.0
+        elif post_tx or outcome.retry_class == "recovery_required":
             self._recovery_streak += 1
             if self._recovery_streak > self.max_consecutive_recovery_failures:
-                return "fatal_exit", 0.0
-            return "recovery_immediate", 0.0
-        self._recovery_streak = 0
-        return self._decide_post_cycle(outcome, identity, post_tx)
+                action, sleep_seconds = "fatal_exit", 0.0
+            else:
+                action, sleep_seconds = "recovery_immediate", 0.0
+        else:
+            self._recovery_streak = 0
+            action, sleep_seconds = self._decide_post_cycle(outcome, identity, post_tx)
+        _turbo_helpers.log_turbo_event(
+            "cycle_end", cst_date=cst_date, action=action, retry_class=outcome.retry_class,
+            blocker_kind=outcome.blocker_kind, sleep_seconds=sleep_seconds, exit_code=outcome.exit_code,
+        )
+        return action, sleep_seconds
 
     def run_forever(self, *, max_cycles: Optional[int] = None) -> int:
         cycles = 0
+        _turbo_helpers.log_turbo_event("supervisor_start", repo=self.repo)
         while not self._stop_requested:
             action, sleep_seconds = self.run_once()
             cycles += 1
             if action == "fatal_exit":
+                _turbo_helpers.log_turbo_event("supervisor_exit", action=action, cycles=cycles, exit_code=1)
                 return 1
             if max_cycles is not None and cycles >= max_cycles:
+                _turbo_helpers.log_turbo_event("supervisor_exit", action=action, cycles=cycles, exit_code=0)
                 return 0
             if sleep_seconds > 0 and not self._stop_requested:
                 self._sleep_interruptible(sleep_seconds)
+        _turbo_helpers.log_turbo_event("supervisor_exit", action="stop_requested", cycles=cycles, exit_code=0)
         return 0
 
 
@@ -548,8 +569,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         so_mcp_url=so_mcp_url,
     )
 
-    def _handle_signal(_signum: int, _frame: Any) -> None:
-        sup.request_stop()
+    def _handle_signal(signum: int, _frame: Any) -> None:
+        sup.request_stop(signum)
 
     signal.signal(signal.SIGTERM, _handle_signal)
     signal.signal(signal.SIGINT, _handle_signal)
