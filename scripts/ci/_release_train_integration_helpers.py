@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 from datetime import date, datetime
+import math
+import os
 import posixpath
 import re
+import subprocess
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 _RELEASE_BRANCH_DATE_RE = re.compile(r"release/([0-9]{4}-[0-9]{2}-[0-9]{2})")
@@ -346,3 +349,215 @@ def diagnose_nonstandard_pr_bases(
         report["status"] = "incomplete"
 
     return report
+
+
+MERGE_AUDIT_TIMEOUT_ENV = "AIMBA_MERGE_AUDIT_TIMEOUT_SECONDS"
+DEFAULT_MERGE_AUDIT_TIMEOUT_SECONDS = 60.0
+MAX_MERGE_AUDIT_TIMEOUT_SECONDS = 300.0
+_HEX40_ASCII_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+_HEX40_BYTES_RE = re.compile(rb"^[0-9a-fA-F]{40}$")
+_ALLOWED_DIFF_TREE_STATUSES = frozenset({b"A", b"M", b"D", b"T"})
+
+
+def resolve_merge_audit_timeout(
+    env: Optional[Mapping[str, str]] = None,
+) -> float:
+    """Resolve bounded subprocess timeout for merge-convergence audit (fail-closed)."""
+    source = os.environ if env is None else env
+    raw = str(source.get(MERGE_AUDIT_TIMEOUT_ENV, "")).strip()
+    if not raw:
+        return DEFAULT_MERGE_AUDIT_TIMEOUT_SECONDS
+    try:
+        val = float(raw)
+    except ValueError as exc:
+        raise ValueError(f"invalid {MERGE_AUDIT_TIMEOUT_ENV}: {raw!r}") from exc
+    if not math.isfinite(val) or val <= 0.0 or val > MAX_MERGE_AUDIT_TIMEOUT_SECONDS:
+        raise ValueError(
+            f"{MERGE_AUDIT_TIMEOUT_ENV} out of bounds (0, {MAX_MERGE_AUDIT_TIMEOUT_SECONDS}]: {raw!r}"
+        )
+    return val
+
+
+def _run_git_bytes(
+    repo_dir: str,
+    args: Sequence[bytes | str],
+    *,
+    timeout: float,
+) -> subprocess.CompletedProcess[bytes]:
+    cmd: List[bytes] = [b"git"]
+    for arg in args:
+        cmd.append(arg if isinstance(arg, bytes) else arg.encode("utf-8"))
+    return subprocess.run(
+        cmd,
+        cwd=repo_dir,
+        capture_output=True,
+        check=False,
+        timeout=timeout,
+    )
+
+
+def _parse_merge_tree_output(
+    stdout: bytes,
+    returncode: int,
+) -> Optional[Tuple[str, set[bytes]]]:
+    """Parse `git merge-tree --write-tree -z --name-only` output fail-closed."""
+    parts = stdout.split(b"\x00")
+    if not parts or not _HEX40_BYTES_RE.fullmatch(parts[0]):
+        return None
+    merged_tree = parts[0].decode("ascii").lower()
+    if returncode == 0:
+        return merged_tree, set()
+    if returncode != 1:
+        return None
+    try:
+        sep_idx = parts.index(b"", 1)
+    except ValueError:
+        return None
+    conflicts = {p for p in parts[1:sep_idx] if p}
+    if not conflicts:
+        return None
+    return merged_tree, conflicts
+
+
+def _diff_tree_paths_within(
+    repo_dir: str,
+    merged_tree: str,
+    cur_tree: str,
+    allowed_paths: set[bytes],
+    *,
+    timeout: float,
+) -> bool:
+    """Return True iff every path differing between merged_tree and cur_tree is in allowed_paths."""
+    diff = _run_git_bytes(
+        repo_dir,
+        ["diff-tree", "-r", "-z", "--no-renames", "--raw", merged_tree, cur_tree],
+        timeout=timeout,
+    )
+    if diff.returncode != 0:
+        return False
+    raw = diff.stdout
+    if not raw:
+        return True
+    if not raw.endswith(b"\x00"):
+        return False
+    tokens = raw[:-1].split(b"\x00")
+    if len(tokens) % 2 != 0:
+        return False
+    for idx in range(0, len(tokens), 2):
+        header, path = tokens[idx], tokens[idx + 1]
+        if not header.startswith(b":") or not path:
+            return False
+        status = header.rsplit(b" ", 1)[-1]
+        if status not in _ALLOWED_DIFF_TREE_STATUSES:
+            return False
+        if path not in allowed_paths:
+            return False
+    return True
+
+
+def _tree_entry_state(
+    repo_dir: str,
+    rev: str,
+    path: bytes,
+    *,
+    timeout: float,
+) -> Optional[Tuple[bytes, bytes, bytes]]:
+    """Return exact (mode, obj_type, sha_lower) for literal path at rev, or None if absent."""
+    res = _run_git_bytes(
+        repo_dir,
+        [b"ls-tree", b"-z", rev.encode("ascii"), b"--", b":(literal)" + path],
+        timeout=timeout,
+    )
+    if res.returncode != 0:
+        raise ValueError(f"git ls-tree failed for {rev}")
+    raw = res.stdout
+    if not raw:
+        return None
+    if not raw.endswith(b"\x00"):
+        raise ValueError("unterminated git ls-tree -z output")
+    entries = raw[:-1].split(b"\x00")
+    if len(entries) != 1 or b"	" not in entries[0]:
+        raise ValueError("unexpected git ls-tree entry count or format")
+    meta, found_path = entries[0].split(b"	", 1)
+    if found_path != path:
+        raise ValueError("git ls-tree returned non-exact path")
+    cols = meta.split(b" ")
+    if len(cols) != 3 or not _HEX40_BYTES_RE.fullmatch(cols[2]):
+        raise ValueError("malformed git ls-tree metadata")
+    return cols[0], cols[1], cols[2].lower()
+
+
+def is_clean_main_convergence_merge(
+    commit_sha: str,
+    *,
+    repo_dir: str | None,
+    main_sha: str | None,
+) -> bool:
+    """Return True iff commit_sha is a fail-closed verified 2-parent merge from main into release."""
+    if not (
+        repo_dir
+        and commit_sha
+        and main_sha
+        and _HEX40_ASCII_RE.fullmatch(commit_sha)
+        and _HEX40_ASCII_RE.fullmatch(main_sha)
+    ):
+        return False
+    try:
+        timeout = resolve_merge_audit_timeout()
+        parents = _run_git_bytes(
+            repo_dir,
+            ["rev-list", "--parents", "-n", "1", commit_sha],
+            timeout=timeout,
+        )
+        if parents.returncode != 0:
+            return False
+        fields = [tok.decode("ascii") for tok in parents.stdout.split()]
+        if (
+            len(fields) != 3
+            or not all(_HEX40_ASCII_RE.fullmatch(f) for f in fields)
+            or fields[0].lower() != commit_sha.lower()
+            or fields[1].lower() == fields[2].lower()
+        ):
+            return False
+        p1, p2 = fields[1].lower(), fields[2].lower()
+        anc = _run_git_bytes(
+            repo_dir,
+            ["merge-base", "--is-ancestor", p2, main_sha],
+            timeout=timeout,
+        )
+        if anc.returncode != 0:
+            return False
+        tree_res = _run_git_bytes(
+            repo_dir,
+            ["rev-parse", "--verify", f"{commit_sha}^{{tree}}"],
+            timeout=timeout,
+        )
+        if tree_res.returncode != 0:
+            return False
+        cur_tree = tree_res.stdout.strip().decode("ascii").lower()
+        if not _HEX40_ASCII_RE.fullmatch(cur_tree):
+            return False
+        mt = _run_git_bytes(
+            repo_dir,
+            ["merge-tree", "--write-tree", "-z", "--name-only", p1, p2],
+            timeout=timeout,
+        )
+        parsed = _parse_merge_tree_output(mt.stdout, mt.returncode)
+        if parsed is None:
+            return False
+        merged_tree, conflict_paths = parsed
+        if mt.returncode == 0:
+            return merged_tree == cur_tree
+        if not _diff_tree_paths_within(
+            repo_dir, merged_tree, cur_tree, conflict_paths, timeout=timeout
+        ):
+            return False
+        for path in conflict_paths:
+            cur_state = _tree_entry_state(repo_dir, cur_tree, path, timeout=timeout)
+            p1_state = _tree_entry_state(repo_dir, p1, path, timeout=timeout)
+            p2_state = _tree_entry_state(repo_dir, p2, path, timeout=timeout)
+            if cur_state not in (p1_state, p2_state):
+                return False
+        return True
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError, ValueError):
+        return False
