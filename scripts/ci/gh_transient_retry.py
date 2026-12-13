@@ -72,6 +72,7 @@ _TRANSIENT_PATTERNS = (
     re.compile(r"\b(?:i/o\s+timeout|request\s+timeout|client\.timeout\s+exceeded|context\s+deadline\s+exceeded|timed\s+out)\b", re.IGNORECASE),
     re.compile(r"\b(?:stream\s+error|http2:\s*client\s+connection\s+lost|(?:server\s+sent\s+)?goaway)\b", re.IGNORECASE),
     re.compile(r"\b(?:gnutls|tls\s+handshake\s+timeout|tls\s+connection\b|remote\s+error:\s*tls:|bad\s+record\s+mac|could\s+not\s+resolve\s+host)\b", re.IGNORECASE),
+    re.compile(r"\bunexpected\s+end\s+of\s+(?:json\s+input|stream)\b", re.IGNORECASE),
 )
 
 _RATE_LIMIT_PATTERNS = (
