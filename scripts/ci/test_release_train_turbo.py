@@ -7,6 +7,7 @@ import io
 import json
 import os
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -734,6 +735,188 @@ class TestReleaseTrainTurboSupervisor(unittest.TestCase):
                 alive = False
                 break
         self.assertFalse(alive, f"closed-stdout leader PID {child_pid} survived SIGKILL escalation")
+
+    def test_32_default_run_cycle_does_not_force_release_date_flag(self) -> None:
+        script = self.tmp / "echo_argv.py"
+        script.write_text(
+            "import json, sys\n"
+            "print(json.dumps({'status': 'idle', 'promoted': False, 'argv': sys.argv[1:]}), flush=True)\n",
+            encoding="utf-8",
+        )
+        sup = turbo.TurboSupervisor(
+            repo="oahcom/AiMemoryBrainArchitecture",
+            release_train_cmd=(sys.executable, str(script), "--repo", "oahcom/AiMemoryBrainArchitecture"),
+            lock_file=self.lock_file,
+            baseline_digest_path=self.digest_path,
+        )
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc, out, _err = sup._default_run_cycle(sup.release_train_cmd, "2026-12-14")
+        self.assertEqual(rc, 0)
+        parsed = json.loads(out.strip())
+        self.assertNotIn("--release-date", parsed["argv"])
+        self.assertEqual(parsed["argv"], ["--repo", "oahcom/AiMemoryBrainArchitecture"])
+
+    def test_33_default_fetch_work_identity_aligns_with_carryover_and_skips_missing_branch(self) -> None:
+        main_sha = "1" * 40
+        carryover_sha = "2" * 40
+        fake_bin = self.tmp / "bin"
+        fake_bin.mkdir()
+        gh_path = fake_bin / "gh"
+        pr_log = self.tmp / "pr_list_calls.log"
+        gh_path.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "args = sys.argv[1:]\n"
+            "mode = os.environ.get('FAKE_GH_MODE', 'carryover')\n"
+            "if args[:2] == ['api', 'repos/oahcom/AiMemoryBrainArchitecture/git/ref/heads/main']:\n"
+            f"    print({main_sha!r} if '--jq' in args else json.dumps({{'object': {{'sha': {main_sha!r}}}}}))\n"
+            "    sys.exit(0)\n"
+            "if args[:2] == ['api', 'repos/oahcom/AiMemoryBrainArchitecture/git/ref/heads/release/2026-12-13'] and mode == 'carryover':\n"
+            f"    print({carryover_sha!r} if '--jq' in args else json.dumps({{'object': {{'sha': {carryover_sha!r}}}}}))\n"
+            "    sys.exit(0)\n"
+            "if args[:2] == ['api', 'repos/oahcom/AiMemoryBrainArchitecture/compare/main...release%2F2026-12-13'] and mode == 'carryover':\n"
+            "    print(json.dumps({'ahead_by': 2}))\n"
+            "    sys.exit(0)\n"
+            "if args[:1] == ['pr'] and 'list' in args:\n"
+            f"    open({str(pr_log)!r}, 'a', encoding='utf-8').write(' '.join(args) + '\\n')\n"
+            "    print(json.dumps([{'number': 301}]))\n"
+            "    sys.exit(0)\n"
+            "sys.stderr.write('HTTP 404 Not Found\\n')\n"
+            "sys.exit(1)\n",
+            encoding="utf-8",
+        )
+        gh_path.chmod(0o755)
+        sup = turbo.TurboSupervisor(
+            repo="oahcom/AiMemoryBrainArchitecture",
+            release_train_cmd=("python3", "release_train.py"),
+            lock_file=self.lock_file,
+            baseline_digest_path=self.digest_path,
+        )
+        old_path = os.environ.get("PATH", "")
+        old_mode = os.environ.get("FAKE_GH_MODE")
+        try:
+            os.environ["PATH"] = f"{fake_bin}:{old_path}"
+            os.environ["FAKE_GH_MODE"] = "carryover"
+            wid_carry = sup._default_fetch_work_identity("2026-12-14")
+            self.assertEqual(wid_carry.cst_date, "2026-12-14")
+            self.assertEqual(wid_carry.main_sha, main_sha)
+            self.assertEqual(wid_carry.today_branch, "release/2026-12-13")
+            self.assertEqual(wid_carry.today_branch_sha, carryover_sha)
+            self.assertEqual(wid_carry.eligible_prs, (301,))
+
+            pr_log.unlink(missing_ok=True)
+            os.environ["FAKE_GH_MODE"] = "missing"
+            wid_missing = sup._default_fetch_work_identity("2026-12-14")
+            self.assertEqual(wid_missing.today_branch, "release/2026-12-14")
+            self.assertEqual(wid_missing.today_branch_sha, "")
+            self.assertEqual(wid_missing.eligible_prs, ())
+            self.assertFalse(pr_log.exists())
+        finally:
+            os.environ["PATH"] = old_path
+            if old_mode is None:
+                os.environ.pop("FAKE_GH_MODE", None)
+            else:
+                os.environ["FAKE_GH_MODE"] = old_mode
+
+    def test_34_work_identity_fetch_error_logs_sanitized_summary_without_credentials(self) -> None:
+        secret_err = "gh api failed: ghp_secret1234567890abcdef token=abc123"
+        sup = self._make_sup(
+            lambda _c, _d: (0, json.dumps({"status": "idle", "retry_class": "idle"}), ""),
+            lambda _d: (_ for _ in ()).throw(turbo.WorkIdentityFetchError(secret_err)),
+        )
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            action, _delay = sup.run_once()
+        self.assertEqual(action, "work_identity_error")
+        out = buf.getvalue()
+        self.assertIn("event=work_identity_error", out)
+        self.assertIn("phase=prepare", out)
+        self.assertIn("[REDACTED]", out)
+        self.assertNotIn("ghp_secret1234567890abcdef", out)
+        self.assertNotIn("abc123", out)
+
+        tx_path = rts.tx_checkpoint_path_for_lock(self.lock_file)
+        tx_path.write_text('{"phase":"phase2"}', encoding="utf-8")
+        buf_tx = io.StringIO()
+        with contextlib.redirect_stdout(buf_tx):
+            ident, pre = sup._prepare_cycle_identity("2026-12-14", True)
+        self.assertIsNotNone(ident)
+        self.assertIsNone(pre)
+        self.assertIn("phase=prepare_tx", buf_tx.getvalue())
+        self.assertNotIn("ghp_secret1234567890abcdef", buf_tx.getvalue())
+
+        buf_post = io.StringIO()
+        with contextlib.redirect_stdout(buf_post):
+            post_act, _post_delay = sup._decide_post_cycle(
+                turbo.CycleOutcome(0, {"status": "idle"}, "idle", 30, "none"),
+                _id(),
+                False,
+            )
+        self.assertEqual(post_act, "work_identity_error")
+        self.assertIn("phase=post_cycle", buf_post.getvalue())
+        self.assertNotIn("ghp_secret1234567890abcdef", buf_post.getvalue())
+    def test_standalone_script_import_outside_repo_root_resolves_scripts_package(self) -> None:
+        """Regression (#221): standalone execution from outside repo root must resolve scripts.ci.*."""
+        ci_dir = Path(__file__).resolve().parent
+        repo_root = ci_dir.parents[1]
+        fake_repo = self.tmp / "managed-repo"
+        (fake_repo / ".git").mkdir(parents=True)
+        clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+
+        probe = (
+            "import subprocess, sys\n"
+            "from pathlib import Path\n"
+            f"repo_root = {str(repo_root)!r}\n"
+            f"ci_dir = {str(ci_dir)!r}\n"
+            "sys.path = [p for p in sys.path if p != repo_root]\n"
+            "sys.path.insert(0, ci_dir)\n"
+            "import _release_train_turbo_helpers as h\n"
+            "def fake_run(cmd, **kw):\n"
+            "    if cmd[:3] == ['git', 'rev-parse', '--is-bare-repository']:\n"
+            "        return subprocess.CompletedProcess(cmd, 0, 'false\\n', '')\n"
+            "    if cmd[:3] == ['git', 'remote', 'get-url']:\n"
+            "        return subprocess.CompletedProcess(cmd, 0, 'https://github.com/oahcom/AiMemoryBrainArchitecture.git\\n', '')\n"
+            "    return subprocess.CompletedProcess(cmd, 0, '', '')\n"
+            f"dest = h.ensure_managed_target_repo('oahcom/AiMemoryBrainArchitecture', target_dir=Path({str(fake_repo)!r}), run_fn=fake_run)\n"
+            "assert dest == Path("
+            f"{str(fake_repo)!r}), f'unexpected dest: {{dest}}'\n"
+            "from scripts.ci.release_train_main_sync import sync_main_to_active_release\n"
+            "from scripts.ci.release_train_pr_owner_gate import default_attempt_state_path, scan_release_prs_for_owner_gate\n"
+            "assert callable(sync_main_to_active_release) and callable(scan_release_prs_for_owner_gate) and callable(default_attempt_state_path)\n"
+            "print('OK_HELPERS')\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", probe],
+            cwd=tempfile.gettempdir(),
+            env=clean_env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout!r} stderr={proc.stderr!r}")
+        self.assertIn("OK_HELPERS", proc.stdout)
+
+        turbo_script = ci_dir / "release_train_turbo.py"
+        turbo_probe = (
+            "import runpy, sys\n"
+            f"repo_root = {str(repo_root)!r}\n"
+            "sys.path = [p for p in sys.path if p != repo_root]\n"
+            f"ns = runpy.run_path({str(turbo_script)!r}, run_name='turbo_standalone_probe')\n"
+            "assert repo_root in sys.path, 'repo root missing from sys.path'\n"
+            "assert 'scripts.ci._release_train_turbo_helpers' in sys.modules\n"
+            "assert callable(ns['_turbo_helpers'].run_pre_cycle_governance_hooks)\n"
+            "print('OK_TURBO')\n"
+        )
+        proc2 = subprocess.run(
+            [sys.executable, "-c", turbo_probe],
+            cwd=tempfile.gettempdir(),
+            env=clean_env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(proc2.returncode, 0, f"stdout={proc2.stdout!r} stderr={proc2.stderr!r}")
+        self.assertIn("OK_TURBO", proc2.stdout)
 
 if __name__ == "__main__":
     unittest.main()
