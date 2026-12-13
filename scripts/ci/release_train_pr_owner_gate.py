@@ -277,8 +277,7 @@ def _default_remove_retry_label(repo: str, pr_number: int) -> None:
 
 
 def _effective_run_dt(run: Mapping[str, Any]) -> dt.datetime | None:
-    cands = [t for k in ("startedAt", "updatedAt") if (t := _parse_iso_utc(str(run.get(k) or ""))) is not None]
-    return max(cands) if cands else _parse_iso_utc(str(run.get("createdAt") or ""))
+    return _parse_iso_utc(str(run.get("startedAt") or "")) or _parse_iso_utc(str(run.get("createdAt") or ""))
 
 
 def _default_rerun_failed_pr_gate(
@@ -286,12 +285,12 @@ def _default_rerun_failed_pr_gate(
 ) -> int:
     data = _gh_json([
         "run", "list", "--repo", repo, "--workflow", PR_GATE_WORKFLOW_NAME,
-        "--commit", head_sha, "--json", "databaseId,conclusion,status,createdAt,startedAt,updatedAt",
+        "--commit", head_sha, "--json", "databaseId,conclusion,status,createdAt,startedAt",
     ])
     runs = [item for item in (data if isinstance(data, list) else ()) if isinstance(item, dict) and item.get("databaseId")]
     if not runs:
         return 0
-    runs.sort(key=lambda r: (str(r.get("updatedAt") or r.get("startedAt") or r.get("createdAt") or ""), int(r.get("databaseId") or 0)), reverse=True)
+    runs.sort(key=lambda r: (str(r.get("startedAt") or r.get("createdAt") or ""), int(r.get("databaseId") or 0)), reverse=True)
     latest = runs[0]
     if str(latest.get("conclusion") or "").lower() != "failure":
         return 0

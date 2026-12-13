@@ -115,9 +115,16 @@ class TestMainSyncLogic(unittest.TestCase):
         _git(self.work, "push", "origin", "release/2026-12-13")
         _git(self.work, "checkout", "main")
 
+        # P1-1: Without GitHub REST verification (e.g. API returns 404/null author), fail-closed!
+        with mock.patch("subprocess.run", return_value=subprocess.CompletedProcess(["gh"], 0, json.dumps({"author": None, "committer": None}), "")):
+            self.assertFalse(msync._default_verify_commit_trusted("oahcom/AiMemoryBrainArchitecture", main_sha, frozenset({"oahcom"})))
+        with mock.patch("subprocess.run", return_value=subprocess.CompletedProcess(["gh"], 0, json.dumps({"author": {"login": "oahcom"}, "committer": {"login": "web-flow"}}), "")):
+            self.assertTrue(msync._default_verify_commit_trusted("oahcom/AiMemoryBrainArchitecture", main_sha, frozenset({"oahcom"})))
+
         res = msync.sync_main_to_active_release(
             "oahcom/AiMemoryBrainArchitecture", self.work, active_release_branch="release/2026-12-13",
             required_checks=REQUIRED_CHECKS, find_open_sync_pr_fn=lambda *_a: None,
+            verify_commit_trusted_fn=lambda _sha: True,
         )
         self.assertEqual(res.action, "already_synced")
 
@@ -133,7 +140,7 @@ class TestMainSyncLogic(unittest.TestCase):
         prev_oid = "c" * 40
         trusted = frozenset({"oahcom", "aimba-release-train"})
         good_commit = {"oid": head_oid, "authors": [{"login": "oahcom"}], "messageBody": f"Synced-Main-SHA: {main_sha}"}
-        bot_commit = {"oid": head_oid, "authors": [{"login": "", "name": "aimba-release-train", "email": "release-train@aimba.local"}], "messageBody": f"Synced-Main-SHA: {main_sha}"}
+        empty_login_local_commit = {"oid": head_oid, "authors": [{"login": "", "name": "aimba-release-train", "email": "release-train@aimba.local"}], "messageBody": f"Synced-Main-SHA: {main_sha}"}
         fork_pr = {
             "number": 700, "isCrossRepository": True, "author": {"login": "oahcom"}, "headRefOid": head_oid,
             "body": f"Synced-Main-SHA: {main_sha}", "commits": [good_commit],
@@ -142,9 +149,13 @@ class TestMainSyncLogic(unittest.TestCase):
             "number": 701, "isCrossRepository": False, "author": {"login": "oahcom"}, "headRefOid": head_oid,
             "body": f"Synced-Main-SHA: {main_sha}", "commits": [],
         }
+        empty_login_pr = {
+            "number": 705, "isCrossRepository": False, "author": {"login": "oahcom"}, "headRefOid": head_oid,
+            "body": f"Synced-Main-SHA: {main_sha}", "commits": [empty_login_local_commit],
+        }
         good_pr = {
             "number": 702, "isCrossRepository": False, "author": {"login": "oahcom"}, "headRefOid": head_oid,
-            "body": f"Synced-Main-SHA: {main_sha}", "commits": [bot_commit],
+            "body": f"Synced-Main-SHA: {main_sha}", "commits": [good_commit],
         }
         hijacked_pr = {
             "number": 703, "isCrossRepository": False, "author": {"login": "oahcom"}, "headRefOid": head_oid,
@@ -161,6 +172,7 @@ class TestMainSyncLogic(unittest.TestCase):
         self.assertFalse(msync.is_trusted_sync_pr_for_main(fork_pr, main_sha=main_sha, trusted_logins=trusted))
         self.assertFalse(msync.is_trusted_sync_pr_for_main(empty_commits_pr, main_sha=main_sha, trusted_logins=trusted))
         self.assertFalse(msync.is_trusted_sync_pr_for_main(hijacked_pr, main_sha=main_sha, trusted_logins=trusted))
+        self.assertFalse(msync.is_trusted_sync_pr_for_main(empty_login_pr, main_sha=main_sha, trusted_logins=trusted))
         self.assertFalse(msync.is_trusted_sync_pr_for_main(mismatched_head_pr, main_sha=main_sha, trusted_logins=trusted))
         self.assertTrue(msync.is_trusted_sync_pr_for_main(good_pr, main_sha=main_sha, trusted_logins=trusted))
 
@@ -250,15 +262,16 @@ class TestMainSyncLogic(unittest.TestCase):
         self.assertTrue((dest / ".git").is_dir())
         self.assertEqual(_git(dest, "rev-parse", "--is-bare-repository"), "false")
 
-        # P2-1: Transient rev-parse failure (rc=2) MUST NOT delete existing repo dir!
+        # P2-1 & P2-3: Transient rc=2 AND rc=128 dubious ownership MUST NOT delete existing repo dir!
         marker = dest / "keep-me.txt"
         marker.write_text("alive\n", encoding="utf-8")
-        with self.assertRaises(RuntimeError):
-            turbo_helpers.ensure_managed_target_repo(
-                "oahcom/AiMemoryBrainArchitecture", target_dir=dest, remote_url=str(self.bare), env={},
-                run_fn=lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 2, "", "transient error"),
-            )
-        self.assertTrue(marker.exists())
+        for rc, err in ((2, "transient error"), (128, "fatal: detected dubious ownership in repository")):
+            with self.assertRaises(RuntimeError):
+                turbo_helpers.ensure_managed_target_repo(
+                    "oahcom/AiMemoryBrainArchitecture", target_dir=dest, remote_url=str(self.bare), env={},
+                    run_fn=lambda cmd, _rc=rc, _err=err, **_kw: subprocess.CompletedProcess(cmd, _rc, "", _err),
+                )
+            self.assertTrue(marker.exists())
 
     def test_midnight_rollover_missing_release_branch_is_non_blocking(self) -> None:
         # P0-2: release/2026-12-14 does not exist yet on origin -> branch_missing & turbo hook unblocked!
@@ -312,6 +325,58 @@ class TestMainSyncLogic(unittest.TestCase):
         self.assertEqual(res.action, "pr_created")
         self.assertEqual(res.pr_number, 999)
         self.assertEqual(len(pushed), 1)
+
+
+    def test_linear_sync_commit_uses_verified_noreply_email_and_snapshot_drift_aborts_push(self) -> None:
+        # P0-1: Default sync commit author email MUST be verified GitHub noreply (never .local).
+        (self.work / "app.txt").write_text("hotfix-v1\n", encoding="utf-8")
+        _git(self.work, "add", "app.txt")
+        _git(self.work, "commit", "-m", "fix: hotfix v1")
+        _git(self.work, "push", "origin", "main")
+        main_sha = _git(self.work, "rev-parse", "origin/main")
+        _git(self.work, "checkout", "release/2026-12-13")
+        rel_sha = _git(self.work, "rev-parse", "HEAD")
+        commit_sha = msync._create_linear_sync_commit(self.work, release_sha=rel_sha, main_sha=main_sha, active_release_branch="release/2026-12-13")
+        author_email = _git(self.work, "show", "-s", "--format=%ae", commit_sha)
+        self.assertTrue(author_email.endswith("@users.noreply.github.com"))
+        self.assertNotIn(".local", author_email)
+        _git(self.work, "checkout", "main")
+
+        # P2-1: If origin/main advances while ai_conflict_resolver runs, push MUST be aborted with snapshot_drifted!
+        (self.work / "app.txt").write_text("hotfix-conflict\n", encoding="utf-8")
+        _git(self.work, "add", "app.txt")
+        _git(self.work, "commit", "-m", "fix: hotfix conflict")
+        _git(self.work, "push", "origin", "main")
+        _git(self.work, "checkout", "release/2026-12-13")
+        (self.work / "app.txt").write_text("release-conflict\n", encoding="utf-8")
+        _git(self.work, "add", "app.txt")
+        _git(self.work, "commit", "-m", "feat: release conflict")
+        _git(self.work, "push", "origin", "release/2026-12-13")
+        _git(self.work, "checkout", "main")
+
+        other = self.root / "other-clone"
+        _git(self.root, "clone", str(self.bare), str(other))
+        _git(other, "config", "user.name", "oahcom")
+        _git(other, "config", "user.email", "81014746+oahcom@users.noreply.github.com")
+        _git(other, "checkout", "main")
+
+        pushed: list[str] = []
+
+        def _drifting_resolver(_ctx: msync.ConflictContext) -> dict[str, str]:
+            (other / "extra.txt").write_text("concurrent-main-commit\n", encoding="utf-8")
+            _git(other, "add", "extra.txt")
+            _git(other, "commit", "-m", "fix: concurrent hotfix")
+            _git(other, "push", "origin", "main")
+            return {"app.txt": "resolved\n"}
+
+        res = msync.sync_main_to_active_release(
+            "oahcom/AiMemoryBrainArchitecture", self.work, active_release_branch="release/2026-12-13",
+            required_checks=REQUIRED_CHECKS, find_open_sync_pr_fn=lambda *_a: None,
+            ai_conflict_resolver=_drifting_resolver,
+            push_sync_branch_fn=lambda _wt, *, sync_branch, commit_sha: pushed.append(commit_sha),
+        )
+        self.assertEqual(res.action, "snapshot_drifted")
+        self.assertEqual(pushed, [])
 
 
 if __name__ == "__main__":

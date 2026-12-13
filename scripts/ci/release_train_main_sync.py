@@ -29,7 +29,6 @@ from scripts.ci.release_train_git_utils import (
     _HEX40_RE,
     _is_git_ancestor,
     has_synced_main_trailer,
-    is_trusted_sync_commit_author,
     managed_repo_lock,
 )
 from scripts.ci.release_train_github import build_github_git_env
@@ -44,6 +43,8 @@ CONFLICT_MARKER_RE = re.compile(r"^(<{7}\s|={7}\s*$|>{7}\s)", re.MULTILINE)
 FAILED_CHECK_CONCLUSIONS = frozenset({"failure", "cancelled", "timed_out", "action_required", "startup_failure", "stale"})
 REGULAR_FILE_MODES = frozenset({"100644", "100755"})
 MAX_CONFLICT_FILE_CHARS = 20000
+DEFAULT_SYNC_GIT_NAME = "oahcom"
+DEFAULT_SYNC_GIT_EMAIL = "81014746+oahcom@users.noreply.github.com"
 
 
 @dataclass(frozen=True)
@@ -111,11 +112,9 @@ def _commit_authors_trusted(commit: Mapping[str, Any], trusted_logins: frozenset
     for entry in authors:
         if not isinstance(entry, Mapping):
             return False
-        login = str(entry.get("login") or "").strip().lower()
-        if login:
-            if login not in trusted_logins:
-                return False
-        elif not is_trusted_sync_commit_author(str(entry.get("name") or ""), str(entry.get("email") or ""), trusted_logins):
+        user_obj = entry.get("user")
+        login = str(entry.get("login") or (user_obj.get("login") if isinstance(user_obj, Mapping) else "") or "").strip().lower()
+        if not login or login not in trusted_logins:
             return False
     return True
 
@@ -141,12 +140,42 @@ def is_trusted_sync_pr_for_main(
     return norm in _extract_synced_shas(last_text)
 
 
+def _default_verify_commit_trusted(repo: str, commit_sha: str, trusted_logins: frozenset[str]) -> bool:
+    norm = (commit_sha or "").strip().lower()
+    if not repo or not _HEX40_RE.fullmatch(norm):
+        return False
+    proc = _gh_run(["api", f"repos/{repo}/commits/{norm}"], timeout=20)
+    if proc.returncode != 0:
+        return False
+    try:
+        data = json.loads(proc.stdout or "{}")
+    except json.JSONDecodeError:
+        return False
+    if not isinstance(data, Mapping):
+        return False
+    author = data.get("author")
+    committer = data.get("committer")
+    a_login = str(author.get("login") or "").strip().lower() if isinstance(author, Mapping) else ""
+    c_login = str(committer.get("login") or "").strip().lower() if isinstance(committer, Mapping) else ""
+    return bool(a_login and a_login in trusted_logins and c_login and c_login in (trusted_logins | {"web-flow"}))
+
+
 def is_main_already_synced(
-    repo_dir: Path, *, main_sha: str, release_sha: str, trusted_authors: Sequence[str] | None = None,
+    repo_dir: Path,
+    *,
+    main_sha: str,
+    release_sha: str,
+    repo: str = "",
+    trusted_authors: Sequence[str] | None = None,
+    verify_commit_trusted_fn: Callable[[str], bool] | None = None,
 ) -> bool:
     if _is_git_ancestor(str(repo_dir), main_sha, release_sha) is True:
         return True
-    return has_synced_main_trailer(str(repo_dir), release_sha, main_sha, trusted_authors=trusted_authors)
+    trusted = resolve_trusted_logins(trusted_authors)
+    verifier = verify_commit_trusted_fn or ((lambda sha: _default_verify_commit_trusted(repo, sha, trusted)) if repo else None)
+    return has_synced_main_trailer(
+        str(repo_dir), release_sha, main_sha, trusted_authors=trusted, verify_commit_trusted_fn=verifier,
+    )
 
 
 def _evaluate_sync_pr_checks(pr: Mapping[str, Any], *, required_checks: Sequence[str]) -> str:
@@ -337,10 +366,12 @@ def _create_linear_sync_commit(wt_dir: Path, *, release_sha: str, main_sha: str,
     tree = _run_git(["write-tree"], cwd=wt_dir)
     if tree.returncode != 0 or not tree.stdout.strip():
         raise RuntimeError(f"git write-tree failed: {tree.stderr.strip()}")
+    git_name = (os.environ.get("AIMBA_SYNC_GIT_NAME") or "").strip() or DEFAULT_SYNC_GIT_NAME
+    git_email = (os.environ.get("AIMBA_SYNC_GIT_EMAIL") or "").strip() or DEFAULT_SYNC_GIT_EMAIL
     msg = f"chore(release-train): sync main ({main_sha[:12]}) into {active_release_branch}\n\nSynced-Main-SHA: {main_sha}\n"
     commit = subprocess.run(
         [
-            "git", "-c", "user.name=aimba-release-train", "-c", "user.email=release-train@aimba.local",
+            "git", "-c", f"user.name={git_name}", "-c", f"user.email={git_email}",
             "commit-tree", tree.stdout.strip(), "-p", release_sha, "-m", msg,
         ],
         cwd=str(wt_dir), capture_output=True, text=True, timeout=30, check=False,
@@ -378,6 +409,7 @@ def sync_main_to_active_release(
     merge_sync_pr_fn: Callable[..., None] = _default_merge_sync_pr,
     create_or_update_pr_fn: Callable[..., int] = _default_create_or_update_sync_pr,
     push_sync_branch_fn: Callable[..., None] = _default_push_sync_branch,
+    verify_commit_trusted_fn: Callable[[str], bool] | None = None,
     fetch_remote: bool = True,
 ) -> MainSyncResult:
     sync_branch = sync_branch_for_release(active_release_branch)
@@ -410,7 +442,7 @@ def sync_main_to_active_release(
                 return MainSyncResult(action="branch_missing", active_release_branch=active_release_branch, sync_branch=sync_branch, detail=f"origin/{active_release_branch} not found")
             main_sha, release_sha = main_res.stdout.strip().lower(), rel_res.stdout.strip().lower()
 
-            if is_main_already_synced(repo_path, main_sha=main_sha, release_sha=release_sha, trusted_authors=trusted):
+            if is_main_already_synced(repo_path, main_sha=main_sha, release_sha=release_sha, repo=repo, trusted_authors=trusted, verify_commit_trusted_fn=verify_commit_trusted_fn):
                 return MainSyncResult(action="already_synced", active_release_branch=active_release_branch, sync_branch=sync_branch, main_sha=main_sha, release_sha=release_sha)
 
             req_checks = list(required_checks) if required_checks is not None else list(load_required_checks(repo_path))
@@ -437,6 +469,10 @@ def sync_main_to_active_release(
         if wt_parent is not None:
             shutil.rmtree(wt_parent, ignore_errors=True)
         return MainSyncResult(action="lock_timeout", active_release_branch=active_release_branch, sync_branch=sync_branch, detail=str(exc))
+    except BaseException:
+        if wt_parent is not None:
+            shutil.rmtree(wt_parent, ignore_errors=True)
+        raise
 
     had_conflicts = False
     try:
@@ -466,6 +502,14 @@ def sync_main_to_active_release(
         commit_sha = _create_linear_sync_commit(wt_dir, release_sha=release_sha, main_sha=main_sha, active_release_branch=active_release_branch)
         try:
             with managed_repo_lock(repo_path):
+                if fetch_remote:
+                    fm2 = _run_git(["fetch", "origin", "main", active_release_branch], cwd=repo_path, timeout=60, auth=True)
+                    if fm2.returncode != 0:
+                        return MainSyncResult(action="fetch_failed", active_release_branch=active_release_branch, sync_branch=sync_branch, main_sha=main_sha, release_sha=release_sha, had_conflicts=had_conflicts, detail=fm2.stderr.strip()[:300])
+                cur_m = _run_git(["rev-parse", "--verify", "origin/main^{commit}"], cwd=repo_path)
+                cur_r = _run_git(["rev-parse", "--verify", f"origin/{active_release_branch}^{{commit}}"], cwd=repo_path)
+                if cur_m.returncode != 0 or cur_r.returncode != 0 or cur_m.stdout.strip().lower() != main_sha or cur_r.stdout.strip().lower() != release_sha:
+                    return MainSyncResult(action="snapshot_drifted", active_release_branch=active_release_branch, sync_branch=sync_branch, main_sha=main_sha, release_sha=release_sha, had_conflicts=had_conflicts, detail="origin/main or active release branch drifted during sync")
                 push_sync_branch_fn(wt_dir, sync_branch=sync_branch, commit_sha=commit_sha)
         except TimeoutError as exc:
             return MainSyncResult(action="lock_timeout", active_release_branch=active_release_branch, sync_branch=sync_branch, main_sha=main_sha, release_sha=release_sha, had_conflicts=had_conflicts, detail=str(exc))

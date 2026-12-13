@@ -410,14 +410,16 @@ def ensure_managed_target_repo(
             bare_out = (chk.stdout or "").strip().lower()
             if chk.returncode == 0 and bare_out == "false":
                 need_clone = False
-            elif (chk.returncode == 0 and bare_out == "true") or chk.returncode == 128:
+            elif (chk.returncode == 0 and bare_out == "true") or (
+                chk.returncode == 128 and "not a git repository" in (chk.stderr or "").lower()
+            ):
                 shutil.rmtree(dest)
                 need_clone = True
             else:
                 raise RuntimeError(f"git rev-parse failed for {dest} (rc={chk.returncode}): {(chk.stderr or '').strip()[:200]}")
         if need_clone:
             dest.parent.mkdir(parents=True, exist_ok=True)
-            subargs: List[str] = ["clone"]
+            subargs: list[str] = ["clone"]
             raw_ref = reference_repo if reference_repo is not None else (em.get("AIMBA_GIT_REFERENCE_REPO") or "").strip()
             if raw_ref and Path(raw_ref).exists() and os.access(raw_ref, os.R_OK):
                 subargs.extend(["--reference-if-able", str(raw_ref)])
@@ -439,7 +441,7 @@ def ensure_managed_target_repo(
 
 
 MAIN_SYNC_PASS_ACTIONS = frozenset({"in_sync", "already_synced", "merged", "branch_missing"})
-MAIN_SYNC_WAIT_ACTIONS = frozenset({"pr_created", "pr_pending", "pr_updated", "lock_timeout"})
+MAIN_SYNC_WAIT_ACTIONS = frozenset({"pr_created", "pr_pending", "pr_updated", "lock_timeout", "snapshot_drifted"})
 
 
 def run_pre_cycle_governance_hooks(

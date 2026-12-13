@@ -58,7 +58,7 @@ def resolve_trusted_sync_authors(trusted_authors: Sequence[str] | None = None) -
 
 def is_trusted_sync_commit_author(author_name: str, author_email: str, trusted: frozenset[str]) -> bool:
     ae = (author_email or "").strip().lower()
-    if ae in trusted or (ae == "release-train@aimba.local" and "aimba-release-train" in trusted):
+    if ae in trusted:
         return True
     if ae.endswith("@users.noreply.github.com"):
         login = ae[: -len("@users.noreply.github.com")].split("+", 1)[-1]
@@ -68,21 +68,33 @@ def is_trusted_sync_commit_author(author_name: str, author_email: str, trusted: 
 
 
 def has_synced_main_trailer(
-    repo_dir: str, release_ref: str, main_sha: str, *, trusted_authors: Sequence[str] | None = None,
+    repo_dir: str,
+    release_ref: str,
+    main_sha: str,
+    *,
+    trusted_authors: Sequence[str] | None = None,
+    verify_commit_trusted_fn: Optional[Callable[[str], bool]] = None,
 ) -> bool:
     """Return True iff `release_ref` has a trusted commit with exact `Synced-Main-SHA` trailer."""
     target = (main_sha or "").strip().lower()
     if not _HEX40_RE.fullmatch(target):
         return False
     trusted = resolve_trusted_sync_authors(trusted_authors)
-    proc = _run_git(repo_dir, ["log", "--format=%x1e%an%x1f%ae%x1f%(trailers:key=Synced-Main-SHA,valueonly)", release_ref])
+    proc = _run_git(repo_dir, ["log", "--format=%x1e%H%x1f%an%x1f%ae%x1f%(trailers:key=Synced-Main-SHA,valueonly)", release_ref])
     if proc.returncode != 0:
         return False
     for rec in proc.stdout.split("\x1e"):
-        parts = rec.split("\x1f", 2)
-        if len(parts) == 3 and is_trusted_sync_commit_author(parts[0], parts[1], trusted):
-            if any(ln.strip().lower() == target for ln in parts[2].splitlines()):
+        parts = rec.split("\x1f", 3)
+        if len(parts) != 4:
+            continue
+        commit_sha, an, ae, trailers = parts[0].strip().lower(), parts[1], parts[2], parts[3]
+        if not any(ln.strip().lower() == target for ln in trailers.splitlines()):
+            continue
+        if verify_commit_trusted_fn is not None:
+            if _HEX40_RE.fullmatch(commit_sha) and verify_commit_trusted_fn(commit_sha):
                 return True
+        elif is_trusted_sync_commit_author(an, ae, trusted):
+            return True
     return False
 
 

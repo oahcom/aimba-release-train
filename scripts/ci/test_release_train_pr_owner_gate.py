@@ -264,12 +264,12 @@ class TestOwnerGateStateMachineAndContracts(unittest.TestCase):
         self.assertEqual(cycle_called, [])
 
 
-    def test_rerun_uses_max_started_updated_at_to_prevent_rerun_loop(self) -> None:
-        # P0-3: GitHub rerun preserves createdAt (< receipt_ts) but updates startedAt/updatedAt (>= receipt_ts).
+    def test_rerun_uses_started_at_for_parallel_run_and_prevents_rerun_loop(self) -> None:
+        # P1-2 (b): createdAt < receipt < startedAt (already rerun after receipt) -> 0 reruns.
         receipt_ts = "2026-12-13T10:02:00Z"
         rerun_calls: list[list[str]] = []
 
-        def _fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        def _fake_after(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
             if cmd[:3] == ["gh", "run", "list"]:
                 payload = [{
                     "databaseId": 555, "conclusion": "failure", "status": "completed",
@@ -281,27 +281,25 @@ class TestOwnerGateStateMachineAndContracts(unittest.TestCase):
             rerun_calls.append(list(cmd))
             return subprocess.CompletedProcess(cmd, 0, "", "")
 
-        with mock.patch("subprocess.run", side_effect=_fake_run):
-            count = gate._default_rerun_failed_pr_gate("oahcom/AiMemoryBrainArchitecture", SHA_A, only_before_created_at=receipt_ts)
-        self.assertEqual(count, 0)
+        with mock.patch("subprocess.run", side_effect=_fake_after):
+            self.assertEqual(gate._default_rerun_failed_pr_gate("oahcom/AiMemoryBrainArchitecture", SHA_A, only_before_created_at=receipt_ts), 0)
         self.assertEqual(rerun_calls, [])
 
-        # When both startedAt and updatedAt are strictly before receipt_ts -> triggers 1 compensation rerun.
-        def _fake_run_old(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        # P1-2 (a): startedAt < receipt < updatedAt (parallel run finished after receipt) -> 1 compensation rerun!
+        def _fake_parallel(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
             if cmd[:3] == ["gh", "run", "list"]:
                 payload = [{
                     "databaseId": 556, "conclusion": "failure", "status": "completed",
                     "createdAt": "2026-12-13T10:00:00Z",
                     "startedAt": "2026-12-13T10:00:10Z",
-                    "updatedAt": "2026-12-13T10:01:30Z",
+                    "updatedAt": "2026-12-13T10:04:00Z",
                 }]
                 return subprocess.CompletedProcess(cmd, 0, json.dumps(payload), "")
             rerun_calls.append(list(cmd))
             return subprocess.CompletedProcess(cmd, 0, "", "")
 
-        with mock.patch("subprocess.run", side_effect=_fake_run_old):
-            count_old = gate._default_rerun_failed_pr_gate("oahcom/AiMemoryBrainArchitecture", SHA_A, only_before_created_at=receipt_ts)
-        self.assertEqual(count_old, 1)
+        with mock.patch("subprocess.run", side_effect=_fake_parallel):
+            self.assertEqual(gate._default_rerun_failed_pr_gate("oahcom/AiMemoryBrainArchitecture", SHA_A, only_before_created_at=receipt_ts), 1)
         self.assertEqual(len(rerun_calls), 1)
 
     def test_markdown_strip_aligned_with_aimba_edge_cases(self) -> None:
