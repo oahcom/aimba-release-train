@@ -78,6 +78,7 @@ def resolve_target_release_branch(
     """Resolve active release branch with bounded cross-midnight carryover and multi-branch Fail-Closed."""
     if now is not None and (now.tzinfo is None or now.utcoffset() is None):
         raise ValueError("now must be timezone-aware")
+    lookback_days = resolve_carryover_lookback_days()
     current_cst_date = (now or datetime.now(CST)).astimezone(CST).date()
     if release_date is not None:
         target_now = datetime.combine(release_date, datetime.min.time(), tzinfo=CST)
@@ -95,7 +96,6 @@ def resolve_target_release_branch(
             target_date=current_cst_date, today_branch=natural_today, next_branch=natural_next,
             today_branch_exists=True, selection_status="today_branch",
         )
-    lookback_days = resolve_carryover_lookback_days()
     pending: List[Tuple[date, str, int, Dict[str, Any]]] = []
     for offset in range(lookback_days, 0, -1):
         b_date = natural_today_date - timedelta(days=offset)

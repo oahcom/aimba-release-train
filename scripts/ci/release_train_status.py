@@ -158,7 +158,7 @@ def _safe_error(value: str) -> str:
         flags=re.IGNORECASE,
     )
     text = re.sub(
-        r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^\s/@:]+(?::[^\s/@]*)?@)",
+        r"([a-zA-Z][a-zA-Z0-9+.-]*://)[^\s/]+@",
         r"\1[REDACTED]@",
         text,
     )

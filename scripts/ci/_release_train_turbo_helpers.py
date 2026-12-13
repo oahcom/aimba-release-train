@@ -250,14 +250,16 @@ def compute_transient_backoff(streak: int, base_seconds: float, max_seconds: flo
         )
     if streak <= 1:
         return min(base, cap)
-    ratio = cap / base
-    if ratio <= 1.0:
+    if base >= cap:
         return cap
-    max_exp = math.ceil(math.log2(ratio))
+    max_exp = math.ceil(math.log2(cap) - math.log2(base))
     exp = int(streak) - 1
     if exp >= max_exp:
         return cap
-    return min(math.ldexp(base, exp), cap)
+    try:
+        return min(math.ldexp(base, exp), cap)
+    except OverflowError:
+        return cap
 
 
 def parse_bounded_float_env(
@@ -577,6 +579,12 @@ MAIN_SYNC_PASS_ACTIONS = frozenset({"in_sync", "already_synced", "merged", "bran
 MAIN_SYNC_WAIT_ACTIONS = frozenset({"pr_created", "pr_pending", "pr_updated", "lock_timeout", "snapshot_drifted"})
 
 
+def _sanitize_error(exc: BaseException) -> str:
+    from scripts.ci.release_train_status import _safe_error
+
+    return _safe_error(str(exc))
+
+
 def resolve_active_release_branch_for_cst_date(repo: str, cst_date: str) -> str:
     """Resolve active release branch for cst_date using carryover selection."""
     from scripts.ci.release_train_github import GitHubCLI
@@ -604,26 +612,33 @@ def run_pre_cycle_governance_hooks(
     """Run Module B (main->release sync) then Module A (initial-PR Owner gate) with fault isolation."""
     _stopped = lambda: stop_requested_fn is not None and bool(stop_requested_fn())
     resolved_eval_cmd = (eval_cmd or "").strip()
-    resolved_branch = (active_release_branch or "").strip()
-    if not resolved_branch:
-        if resolve_branch_fn is not None:
-            resolved_branch = str(resolve_branch_fn(repo, cst_date)).strip()
+    fallback_branch = f"release/{cst_date}"
+    try:
+        if active_release_branch is not None:
+            resolved_branch = str(active_release_branch).strip()
+            if not resolved_branch:
+                raise ValueError("active_release_branch must be a non-empty string")
+        elif resolve_branch_fn is not None:
+            resolved_branch = str(resolve_branch_fn(repo, cst_date) or "").strip()
+            if not resolved_branch:
+                raise ValueError("resolve_branch_fn returned empty active_release_branch")
         elif ensure_repo_fn is None and main_sync_fn is None and owner_gate_fn is None:
-            try:
-                resolved_branch = resolve_active_release_branch_for_cst_date(repo, cst_date)
-            except Exception as exc:
-                fallback_branch = f"release/{cst_date}"
-                log_turbo_event("branch_resolve_error", branch=fallback_branch, error=type(exc).__name__)
-                print(f"[turbo] WARNING: carryover branch resolution failed: {exc}", file=sys.stderr)
-                return {
-                    "active_release_branch": fallback_branch,
-                    "main_sync": {"action": "branch_resolve_failed", "error": str(exc)},
-                    "owner_gate": None,
-                    "main_sync_blocked": True,
-                    "main_sync_wait_mode": "permanent",
-                }
+            resolved_branch = str(resolve_active_release_branch_for_cst_date(repo, cst_date) or "").strip()
+            if not resolved_branch:
+                raise ValueError("carryover branch resolution returned empty active_release_branch")
         else:
-            resolved_branch = f"release/{cst_date}"
+            resolved_branch = fallback_branch
+    except Exception as exc:
+        safe_err = _sanitize_error(exc)
+        log_turbo_event("branch_resolve_error", branch=fallback_branch, error=type(exc).__name__)
+        print(f"[turbo] WARNING: carryover branch resolution failed: {safe_err}", file=sys.stderr)
+        return {
+            "active_release_branch": fallback_branch,
+            "main_sync": {"action": "branch_resolve_failed", "error": safe_err},
+            "owner_gate": None,
+            "main_sync_blocked": True,
+            "main_sync_wait_mode": "permanent",
+        }
     active_release_branch = resolved_branch
     sync_repo_dir: Optional[Path] = Path(repo_dir) if (repo_dir is not None and str(repo_dir).strip()) else None
     summary: dict[str, Any] = {
@@ -641,11 +656,12 @@ def run_pre_cycle_governance_hooks(
                 ensure_repo_fn = ensure_managed_target_repo
             sync_repo_dir = ensure_repo_fn(repo)
         except Exception as exc:
-            summary["main_sync"] = {"action": "repo_init_failed", "error": str(exc)}
+            safe_err = _sanitize_error(exc)
+            summary["main_sync"] = {"action": "repo_init_failed", "error": safe_err}
             summary["main_sync_blocked"] = True
             summary["main_sync_wait_mode"] = "permanent"
             log_turbo_event("main_sync_error", branch=active_release_branch, error=type(exc).__name__)
-            print(f"[turbo] WARNING: managed target repo setup failed: {exc}", file=sys.stderr)
+            print(f"[turbo] WARNING: managed target repo setup failed: {safe_err}", file=sys.stderr)
 
     if _stopped():
         log_turbo_event("pre_cycle_stopped", branch=active_release_branch, stage="before_main_sync")
@@ -668,11 +684,12 @@ def run_pre_cycle_governance_hooks(
             summary["main_sync_wait_mode"] = "waiting" if action in MAIN_SYNC_WAIT_ACTIONS else ("permanent" if blocked else "none")
             log_turbo_event("main_sync", branch=active_release_branch, action=action, pr_number=pr_num, blocked=blocked, wait_mode=summary["main_sync_wait_mode"])
         except Exception as exc:
-            summary["main_sync"] = {"action": "error", "error": str(exc)}
+            safe_err = _sanitize_error(exc)
+            summary["main_sync"] = {"action": "error", "error": safe_err}
             summary["main_sync_blocked"] = True
             summary["main_sync_wait_mode"] = "permanent"
             log_turbo_event("main_sync_error", branch=active_release_branch, error=type(exc).__name__)
-            print(f"[turbo] WARNING: main_sync hook failed: {exc}", file=sys.stderr)
+            print(f"[turbo] WARNING: main_sync hook failed: {safe_err}", file=sys.stderr)
 
     if _stopped():
         log_turbo_event("pre_cycle_stopped", branch=active_release_branch, stage="before_owner_gate")
@@ -703,8 +720,9 @@ def run_pre_cycle_governance_hooks(
             summary["owner_gate"] = [{"pr": getattr(a, "pr_number", None), "action": getattr(a, "action", str(a))} for a in gate_actions]
             log_turbo_event("owner_gate", branch=active_release_branch, scanned=len(gate_actions))
         except Exception as exc:
-            summary["owner_gate"] = {"action": "error", "error": str(exc)}
+            safe_err = _sanitize_error(exc)
+            summary["owner_gate"] = {"action": "error", "error": safe_err}
             log_turbo_event("owner_gate_error", branch=active_release_branch, error=type(exc).__name__)
-            print(f"[turbo] WARNING: owner_gate hook failed: {exc}", file=sys.stderr)
+            print(f"[turbo] WARNING: owner_gate hook failed: {safe_err}", file=sys.stderr)
 
     return summary

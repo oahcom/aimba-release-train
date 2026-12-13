@@ -530,7 +530,9 @@ class TurboSupervisor:
         def _worker() -> None:
             try:
                 sig = inspect.signature(self._owner_gate_bg_fn)
-                if "active_branch" in sig.parameters:
+                if "active_branch" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                ):
                     self._owner_gate_bg_fn(cst_date, active_branch=active_branch)
                 else:
                     self._owner_gate_bg_fn(cst_date)

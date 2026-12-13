@@ -68,6 +68,9 @@ class TurboHardeningTests(unittest.TestCase):
         self.assertEqual(helpers.compute_transient_backoff(1025, 60.0, 600.0), 600.0)
         self.assertEqual(helpers.compute_transient_backoff(10_000, 1.0, 600.0), 600.0)
         self.assertEqual(helpers.compute_transient_backoff(10**6, 0.5, 30.0), 30.0)
+        # Extremely small base (where cap / base overflows float to inf) must not raise OverflowError.
+        self.assertEqual(helpers.compute_transient_backoff(2, 1e-308, 600.0), 2e-308)
+        self.assertEqual(helpers.compute_transient_backoff(2000, 1e-308, 600.0), 600.0)
         # Normal exponential doubling and non-positive streak clamping.
         self.assertEqual(
             [helpers.compute_transient_backoff(s, 60.0, 600.0) for s in (0, 1, 2, 3, 4, 5)],
@@ -106,6 +109,14 @@ class TurboHardeningTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {phase2.CARRYOVER_LOOKBACK_DAYS_ENV: bad}, clear=False):
                 with self.assertRaises(ValueError, msg=f"expected ValueError for {bad!r}"):
                     phase2.resolve_carryover_lookback_days()
+                # Must fail closed at entry even when today's release branch already exists.
+                gh_today = mock.MagicMock()
+                gh_today.branch_exists.return_value = True
+                with self.assertRaises(ValueError, msg=f"expected entry fail-closed for {bad!r}"):
+                    phase2.resolve_target_release_branch(
+                        gh_today, now=datetime(2026, 12, 14, 12, 0, tzinfo=CST),
+                    )
+                self.assertEqual(gh_today.branch_exists.call_count, 0)
 
     def test_03_turbo_supervisor_env_overrides_and_fail_closed_bounds(self) -> None:
         valid_env = {
@@ -167,6 +178,8 @@ class TurboHardeningTests(unittest.TestCase):
     def test_04_safe_error_redacts_url_userinfo_and_auth_headers_multiline(self) -> None:
         raw = (
             "remote: failed to fetch https://deploy-bot:s3cr3tPass!@github.com/oahcom/repo.git\n"
+            "remote2: https://:emptyUserSecret@github.com/oahcom/repo.git\n"
+            "remote3: https://user:p@ssword@github.com/oahcom/repo.git\n"
             "header1: Authorization: Basic dXNlcjpwYXNzMTIz\n"
             "header2: authorization: token tok_secret_xyz987\n"
             "status: HTTP 401 Unauthorized"
@@ -175,7 +188,10 @@ class TurboHardeningTests(unittest.TestCase):
         self.assertIn("[REDACTED]", sanitized)
         self.assertIn("https://[REDACTED]@github.com/oahcom/repo.git", sanitized)
         self.assertIn("HTTP 401 Unauthorized", sanitized)
-        for secret in ("deploy-bot", "s3cr3tPass!", "dXNlcjpwYXNzMTIz", "tok_secret_xyz987"):
+        for secret in (
+            "deploy-bot", "s3cr3tPass!", "emptyUserSecret", "p@ssword", "ssword",
+            "dXNlcjpwYXNzMTIz", "tok_secret_xyz987",
+        ):
             self.assertNotIn(secret, sanitized)
 
     def test_05_real_subprocess_nonzero_multiline_credentials_redacted_end_to_end(self) -> None:
@@ -311,6 +327,104 @@ class TurboHardeningTests(unittest.TestCase):
         self.assertEqual(summary["active_release_branch"], "release/2026-12-13")
         self.assertEqual(seen_sync["active_release_branch"], "release/2026-12-13")
         self.assertEqual(seen_gate["active_release_branch"], "release/2026-12-13")
+
+    def test_09_pre_cycle_hooks_fail_closed_on_empty_or_failing_branch_resolution_and_redact(self) -> None:
+        called: list[str] = []
+        # Empty/whitespace branch from resolve_branch_fn must fail closed without invoking hooks.
+        for bad_branch in ("", "   "):
+            err_buf = io.StringIO()
+            with contextlib.redirect_stderr(err_buf):
+                res = helpers.run_pre_cycle_governance_hooks(
+                    repo="oahcom/AiMemoryBrainArchitecture",
+                    cst_date="2026-12-14",
+                    repo_dir=self.tmp,
+                    resolve_branch_fn=lambda _r, _d, b=bad_branch: b,
+                    main_sync_fn=lambda **_kw: (called.append("sync"), None)[1],
+                    owner_gate_fn=lambda **_kw: (called.append("gate"), [])[1],
+                )
+            self.assertTrue(res["main_sync_blocked"])
+            self.assertEqual(res["main_sync"]["action"], "branch_resolve_failed")
+            self.assertEqual(res["active_release_branch"], "release/2026-12-14")
+        self.assertEqual(called, [])
+
+        # Exception from resolve_branch_fn containing credentials must be caught and redacted.
+        secret_exc = RuntimeError(
+            "fatal https://:topSecretPass@github.com/o/r Authorization: Basic dXNlcjpwYXNz"
+        )
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf):
+            res_exc = helpers.run_pre_cycle_governance_hooks(
+                repo="oahcom/AiMemoryBrainArchitecture",
+                cst_date="2026-12-14",
+                repo_dir=self.tmp,
+                resolve_branch_fn=lambda _r, _d: (_ for _ in ()).throw(secret_exc),
+                main_sync_fn=lambda **_kw: (called.append("sync"), None)[1],
+            )
+        self.assertTrue(res_exc["main_sync_blocked"])
+        self.assertEqual(res_exc["main_sync"]["action"], "branch_resolve_failed")
+        self.assertEqual(called, [])
+        for secret in ("topSecretPass", "dXNlcjpwYXNz"):
+            self.assertNotIn(secret, res_exc["main_sync"]["error"])
+            self.assertNotIn(secret, err_buf.getvalue())
+        self.assertIn("[REDACTED]", res_exc["main_sync"]["error"])
+        self.assertIn("[REDACTED]", err_buf.getvalue())
+
+        # Production default path (resolve_branch_fn=None, all hooks None) uses carryover subprocess and redacts errors.
+        fake_bin = self._write_fake_gh(
+            "import sys\n"
+            "sys.stderr.write('https://user:p@ss99@github.com/o/r Authorization: token prodTok77\\n')\n"
+            "sys.exit(1)\n"
+        )
+        err_prod = io.StringIO()
+        with _PathEnvGuard(fake_bin), contextlib.redirect_stderr(err_prod):
+            res_prod = helpers.run_pre_cycle_governance_hooks(
+                repo="oahcom/AiMemoryBrainArchitecture",
+                cst_date="2026-12-14",
+                repo_dir=self.tmp,
+                run_owner_gate=False,
+            )
+        self.assertTrue(res_prod["main_sync_blocked"])
+        self.assertEqual(res_prod["main_sync"]["action"], "branch_resolve_failed")
+        for secret in ("p@ss99", "ss99", "prodTok77"):
+            self.assertNotIn(secret, res_prod["main_sync"]["error"])
+            self.assertNotIn(secret, err_prod.getvalue())
+
+    def test_10_supervisor_run_once_propagates_resolved_hook_branch_to_owner_gate_bg(self) -> None:
+        for mode in ("explicit", "kwargs"):
+            received: list[tuple[str, str | None]] = []
+            if mode == "explicit":
+                def _bg(cst_date: str, active_branch: str | None = None) -> None:
+                    received.append((cst_date, active_branch))
+            else:
+                def _bg(cst_date: str, **kwargs: Any) -> None:
+                    received.append((cst_date, kwargs.get("active_branch")))
+
+            sup = turbo.TurboSupervisor(
+                repo="oahcom/AiMemoryBrainArchitecture",
+                release_train_cmd=("true",),
+                lock_file=self.lock_file,
+                baseline_digest_path=self.digest_path,
+                health_check_fn=lambda: turbo.HealthCheckResult(True, "ok"),
+                fetch_work_identity_fn=lambda d: turbo.compute_work_identity(
+                    cst_date=d, main_sha="a" * 40, today_branch="release/2026-12-13",
+                    today_branch_sha="b" * 40, eligible_prs=(),
+                ),
+                run_cycle_fn=lambda _cmd, _d: (0, json.dumps({"status": "idle", "retry_class": "idle"}), ""),
+                pre_cycle_hooks_fn=lambda _d: {
+                    "active_release_branch": "release/2026-12-13",
+                    "main_sync": {"action": "in_sync"},
+                    "main_sync_blocked": False,
+                    "main_sync_wait_mode": "none",
+                },
+                owner_gate_bg_fn=_bg,
+                now_utc_fn=lambda: datetime(2026, 12, 14, 4, 0, tzinfo=CST),
+            )
+            with contextlib.redirect_stdout(io.StringIO()):
+                action, _delay = sup.run_once()
+            if sup._owner_gate_thread is not None:
+                sup._owner_gate_thread.join(timeout=5.0)
+            self.assertEqual(action, "wait_idle")
+            self.assertEqual(received, [("2026-12-14", "release/2026-12-13")], msg=f"mode={mode}")
 
 
 if __name__ == "__main__":
