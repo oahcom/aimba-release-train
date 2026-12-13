@@ -4,8 +4,10 @@ from __future__ import annotations
 import copy
 import json
 import os
+import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 sys.modules.setdefault("release_train_common", sys.modules[__name__])
@@ -279,3 +281,47 @@ def isolate_unverified_with_atomic_bundles(
                 "reason": f"evidence: {reason}",
             })
     return kept_verified, isolated
+
+
+REQUIRED_CHECKS_REL_PATH = "scripts/ci/config/main-required-contexts.json"
+
+
+def parse_required_checks_json(raw: str, source_label: str) -> Tuple[str, ...]:
+    """Parse main-required-contexts.json content (Fail-Closed on corrupt or missing contexts)."""
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"Invalid main-required-contexts.json at {source_label}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise RuntimeError(f"Invalid main-required-contexts.json at {source_label}: root must be an object")
+    invs = data.get("inventories") or []
+    if not isinstance(invs, list):
+        raise RuntimeError(f"Invalid main-required-contexts.json at {source_label}: inventories must be a list")
+    active = [inv for inv in invs if isinstance(inv, dict) and inv.get("effective_until") is None]
+    chosen = active[-1] if active else (invs[-1] if invs and isinstance(invs[-1], dict) else None)
+    if not (chosen and isinstance(chosen.get("contexts"), list) and chosen["contexts"]):
+        raise RuntimeError(f"Invalid main-required-contexts.json at {source_label}: missing contexts")
+    return tuple(str(c) for c in chosen["contexts"])
+
+
+def read_origin_main_required_checks_raw(repo_root: Path) -> Optional[str]:
+    """Read main-required-contexts.json from origin/main when repo_root is a git repo with origin/main."""
+    try:
+        verify = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", "--verify", "--quiet", "refs/remotes/origin/main"],
+            capture_output=True, text=True, timeout=15, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if verify.returncode != 0:
+        return None
+    try:
+        show = subprocess.run(
+            ["git", "-C", str(repo_root), "show", f"origin/main:{REQUIRED_CHECKS_REL_PATH}"],
+            capture_output=True, text=True, timeout=15, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if show.returncode != 0:
+        return None
+    return show.stdout

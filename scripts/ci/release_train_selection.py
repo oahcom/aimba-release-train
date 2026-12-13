@@ -16,7 +16,13 @@ _CI_DIR = str(Path(__file__).resolve().parent)
 if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
-from release_train_common import IntegrationLookupCache, extract_pr_comment_bodies
+from release_train_common import (
+    IntegrationLookupCache,
+    REQUIRED_CHECKS_REL_PATH,
+    extract_pr_comment_bodies,
+    parse_required_checks_json,
+    read_origin_main_required_checks_raw,
+)
 from release_train_evidence import verify_review_evidence
 from release_train_evidence_schema import resolve_selection_commit_timestamp
 from release_train_issue_close import make_github_issue_verifier, verify_pr_issue_binding
@@ -77,20 +83,18 @@ def may_unlock_release_date(target_date: date, now: Optional[datetime] = None) -
     return target_date >= (now or datetime.now(CST)).astimezone(CST).date()
 
 def load_required_checks(repo_root: Optional[Path] = None) -> Tuple[str, ...]:
-    """Load authoritative required check contexts from main-required-contexts.json (Fail-Closed on corrupt file)."""
+    """Load authoritative required check contexts from origin/main (falling back to working tree / local config), Fail-Closed on corrupt JSON."""
+    if repo_root is not None:
+        origin_raw = read_origin_main_required_checks_raw(repo_root)
+        if origin_raw is not None:
+            return parse_required_checks_json(origin_raw, f"{repo_root} (origin/main:{REQUIRED_CHECKS_REL_PATH})")
     candidates: List[Path] = []
     if repo_root is not None:
         candidates.append(repo_root / "scripts" / "ci" / "config" / "main-required-contexts.json")
     candidates.append(Path(__file__).resolve().parent / "config" / "main-required-contexts.json")
     for cfg_path in candidates:
         if cfg_path.is_file():
-            data = json.loads(cfg_path.read_text(encoding="utf-8"))
-            invs = data.get("inventories") or []
-            active = [inv for inv in invs if inv.get("effective_until") is None]
-            chosen = active[-1] if active else (invs[-1] if invs else None)
-            if not (chosen and isinstance(chosen.get("contexts"), list) and chosen["contexts"]):
-                raise RuntimeError(f"Invalid main-required-contexts.json at {cfg_path}: missing contexts")
-            return tuple(str(c) for c in chosen["contexts"])
+            return parse_required_checks_json(cfg_path.read_text(encoding="utf-8"), str(cfg_path))
     return REQUIRED_CHECKS
 
 

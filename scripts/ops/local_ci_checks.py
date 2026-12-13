@@ -9,9 +9,11 @@ from dataclasses import dataclass, field
 import functools
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 from typing import Callable, Iterator, Mapping, Sequence
@@ -22,11 +24,29 @@ SUMMARY_SNIPPET_CHARS = 400
 TERM_GRACE_SECONDS = 3.0
 GH_AUTH_TOKEN_TIMEOUT_SECONDS = 10
 TRANSIENT_RETRY_BACKOFF_SECONDS = 2.0
+GIT_FETCH_MAX_RETRIES = 2
+GIT_FETCH_BACKOFF_BASE_SECONDS = 1.0
+DEGRADED_NO_ADMIN_TOKEN = "degraded_no_admin_token"
+PROTECTION_FINGERPRINT_DEGRADED_MARKER = "PROTECTION FINGERPRINT: DEGRADED"
+TRANSIENT_HTTP_STATUS_RE = re.compile(r"\b(?:429|500|502|503|504)\b")
 TRANSIENT_NETWORK_ERROR_MARKERS = (
     "incompleteread",
     "remotedisconnected",
     "connectionreseterror",
+    "connection reset",
+    "connection refused",
     "timed out",
+    "timeout",
+    "rate limit",
+    "secondary rate limit",
+    "temporary failure",
+    "temporarily unavailable",
+    "bad gateway",
+    "service unavailable",
+    "gateway timeout",
+    "eof",
+    "tls handshake",
+    "proxy",
 )
 
 # Mirrors .github/workflows/aid-2026-001-manifest-validation.yml verbatim.
@@ -121,6 +141,8 @@ class CheckResult:
     dry_run: bool = False
     alert_emitted: bool = False
     alert_deduped: bool = False
+    degraded: bool = False
+    degraded_reason: str = ""
 
 
 def build_schedule_checks(py: str, repo: str) -> tuple[CheckSpec, ...]:
@@ -261,8 +283,11 @@ def _terminate_process_group(proc: subprocess.Popen[str]) -> tuple[str, str]:
 
 
 def _is_transient_network_error(stdout: str, stderr: str) -> bool:
-    combined = f"{stdout}\n{stderr}".lower()
-    return any(marker in combined for marker in TRANSIENT_NETWORK_ERROR_MARKERS)
+    combined = f"{stdout}\n{stderr}"
+    if TRANSIENT_HTTP_STATUS_RE.search(combined):
+        return True
+    lowered = combined.lower()
+    return any(marker in lowered for marker in TRANSIENT_NETWORK_ERROR_MARKERS)
 
 
 def _execute_check_once(
@@ -338,11 +363,45 @@ def _run_git_cmd(cmd: list[str], *, timeout: int, label: str) -> subprocess.Comp
     return proc
 
 
-def resolve_origin_main_sha(repo_dir: Path, *, do_fetch: bool) -> str:
+def _run_git_fetch_with_retry(
+    cmd: list[str],
+    *,
+    timeout: int,
+    label: str,
+    max_retries: int = GIT_FETCH_MAX_RETRIES,
+    backoff_base_seconds: float = GIT_FETCH_BACKOFF_BASE_SECONDS,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> subprocess.CompletedProcess[str]:
+    attempts = max(1, 1 + max_retries)
+    last_proc: subprocess.CompletedProcess[str] | None = None
+    for attempt in range(attempts):
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(f"{label} timed out after {exc.timeout}s") from exc
+        if proc.returncode == 0:
+            return proc
+        last_proc = proc
+        if attempt + 1 >= attempts or not _is_transient_network_error(proc.stdout or "", proc.stderr or ""):
+            break
+        sleep_fn(backoff_base_seconds * (2 ** attempt))
+    assert last_proc is not None
+    raise RuntimeError(f"{label} failed (rc={last_proc.returncode}): {last_proc.stderr.strip()}")
+
+
+def resolve_origin_main_sha(
+    repo_dir: Path,
+    *,
+    do_fetch: bool,
+    max_retries: int = GIT_FETCH_MAX_RETRIES,
+    backoff_base_seconds: float = GIT_FETCH_BACKOFF_BASE_SECONDS,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> str:
     if do_fetch:
-        _run_git_cmd(
+        _run_git_fetch_with_retry(
             ["git", "-C", str(repo_dir), "fetch", "--quiet", "origin", "main"],
             timeout=60, label="git fetch origin main",
+            max_retries=max_retries, backoff_base_seconds=backoff_base_seconds, sleep_fn=sleep_fn,
         )
     rev = _run_git_cmd(
         ["git", "-C", str(repo_dir), "rev-parse", "origin/main"],
@@ -354,6 +413,10 @@ def resolve_origin_main_sha(repo_dir: Path, *, do_fetch: bool) -> str:
     return sha
 
 
+def _warn_cleanup(message: str) -> None:
+    print(f"[local-ci] WARNING: {message}", file=sys.stderr)
+
+
 def _cleanup_isolated_worktree(repo_dir: Path, wt_dir: Path) -> None:
     needs_prune = False
     try:
@@ -362,18 +425,29 @@ def _cleanup_isolated_worktree(repo_dir: Path, wt_dir: Path) -> None:
             capture_output=True, text=True, timeout=60, check=False,
         )
         needs_prune = rm.returncode != 0
+        if needs_prune:
+            detail = (rm.stderr or rm.stdout or "").strip() or f"exit_code={rm.returncode}"
+            _warn_cleanup(f"git worktree remove failed for {wt_dir}: {detail}")
     except subprocess.TimeoutExpired:
         needs_prune = True
+        _warn_cleanup(f"git worktree remove timed out after 60s for {wt_dir}")
     if not needs_prune:
         return
-    shutil.rmtree(wt_dir, ignore_errors=True)
+    if wt_dir.exists():
+        try:
+            shutil.rmtree(wt_dir)
+        except OSError as exc:
+            _warn_cleanup(f"failed to remove worktree directory {wt_dir}: {exc}")
     try:
-        subprocess.run(
+        prune = subprocess.run(
             ["git", "-C", str(repo_dir), "worktree", "prune"],
             capture_output=True, text=True, timeout=30, check=False,
         )
+        if prune.returncode != 0:
+            detail = (prune.stderr or prune.stdout or "").strip() or f"exit_code={prune.returncode}"
+            _warn_cleanup(f"git worktree prune failed for {repo_dir}: {detail}")
     except subprocess.TimeoutExpired:
-        pass
+        _warn_cleanup(f"git worktree prune timed out after 30s for {repo_dir}")
 
 
 @contextmanager
@@ -392,27 +466,46 @@ def isolated_worktree(repo_dir: Path, target_sha: str) -> Iterator[Path]:
     finally:
         if created:
             _cleanup_isolated_worktree(repo_dir, wt_dir)
-        shutil.rmtree(parent, ignore_errors=True)
+        if parent.exists():
+            try:
+                shutil.rmtree(parent)
+            except OSError as exc:
+                _warn_cleanup(f"failed to remove temporary worktree parent {parent}: {exc}")
 
 
-def prepare_claim_authority_refs(work_dir: Path) -> tuple[bool, str]:
+def prepare_claim_authority_refs(
+    work_dir: Path,
+    *,
+    max_retries: int = GIT_FETCH_MAX_RETRIES,
+    backoff_base_seconds: float = GIT_FETCH_BACKOFF_BASE_SECONDS,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> tuple[bool, str]:
     """Fetch A/B claim refs required by claim-authority-drift; fail closed on error."""
     steps = (
         ("fetch A claim refs", ["git", "-C", str(work_dir), "fetch", "--no-tags", "origin",
-                                "+refs/heads/aid-claims/*:refs/remotes/origin/aid-claims/*"]),
+                                "+refs/heads/aid-claims/*:refs/remotes/origin/aid-claims/*"], True),
         ("fetch B claim ledger ref", ["git", "-C", str(work_dir), "fetch", "--no-tags", "origin",
-                                      "+refs/heads/work-item-claims:refs/remotes/origin/work-item-claims"]),
+                                      "+refs/heads/work-item-claims:refs/remotes/origin/work-item-claims"], True),
         ("verify B work-item-claims ref", ["git", "-C", str(work_dir), "show-ref", "--verify", "--quiet",
-                                           "refs/remotes/origin/work-item-claims"]),
+                                           "refs/remotes/origin/work-item-claims"], False),
     )
-    for label, cmd in steps:
-        try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
-        except subprocess.TimeoutExpired as exc:
-            return False, f"claim-authority-drift pre-fetch failed ({label}): timed out after {exc.timeout}s"
-        if proc.returncode != 0:
-            detail = proc.stderr.strip() or f"exit_code={proc.returncode}"
-            return False, f"claim-authority-drift pre-fetch failed ({label}): {detail}"
+    for label, cmd, retryable in steps:
+        attempts = max(1, 1 + max_retries) if retryable else 1
+        last_detail = ""
+        for attempt in range(attempts):
+            try:
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
+            except subprocess.TimeoutExpired as exc:
+                return False, f"claim-authority-drift pre-fetch failed ({label}): timed out after {exc.timeout}s"
+            if proc.returncode == 0:
+                last_detail = ""
+                break
+            last_detail = proc.stderr.strip() or f"exit_code={proc.returncode}"
+            if attempt + 1 >= attempts or not _is_transient_network_error(proc.stdout or "", proc.stderr or ""):
+                return False, f"claim-authority-drift pre-fetch failed ({label}): {last_detail}"
+            sleep_fn(backoff_base_seconds * (2 ** attempt))
+        if last_detail:
+            return False, f"claim-authority-drift pre-fetch failed ({label}): {last_detail}"
     return True, ""
 
 
@@ -476,3 +569,28 @@ def run_in_worktree(
     wt_factory = worktree_ctx or isolated_worktree
     with wt_factory(repo_dir, target_sha) as exec_dir:
         return callback(exec_dir)
+
+
+def is_degraded_no_admin_token(res: CheckResult, env: Mapping[str, str] | None = None) -> bool:
+    """Classify protection-fingerprint rc=2 DEGRADED when no admin token is configured."""
+    if res.dry_run or res.ok or res.name != "protection-fingerprint" or res.exit_code != 2:
+        return False
+    source = os.environ if env is None else env
+    if (source.get("REPO_ADMIN_TOKEN") or "").strip() or (source.get("PROTECTION_FINGERPRINT_TOKEN") or "").strip():
+        return False
+    combined = f"{res.stdout_tail}\n{res.stderr_tail}"
+    return PROTECTION_FINGERPRINT_DEGRADED_MARKER in combined and "unverifiable" in combined.lower()
+
+
+def summarize_audit_counts(results: Sequence[CheckResult], *, dry_run: bool) -> tuple[str, int, int, int]:
+    passed = sum(1 for r in results if r.ok)
+    degraded = sum(1 for r in results if (not r.ok and r.degraded))
+    failed = len(results) - passed - degraded
+    if dry_run:
+        return "dry_run", passed, degraded, failed
+    if failed > 0:
+        return "failed", passed, degraded, failed
+    if degraded > 0:
+        reasons = {r.degraded_reason for r in results if (not r.ok and r.degraded and r.degraded_reason)}
+        return (next(iter(reasons)) if len(reasons) == 1 else "degraded"), passed, degraded, failed
+    return "passed", passed, degraded, failed
