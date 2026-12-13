@@ -30,54 +30,29 @@ for _p in (_REPO_ROOT, _CI_DIR):
 sys.modules.setdefault("pr_preflight_cli", sys.modules[__name__])
 sys.modules.setdefault("scripts.ci.pr_preflight_cli", sys.modules[__name__])
 
-try:
-    from scripts.ci.release_approval import (
-        DEFAULT_CONFIG_PATH,
-        _DISPATCH_SESSION_RE,
-        build_owner_review_prompt,
-        build_pr_review_prompt,
-        find_orphan_paths,
-        load_release_owners,
-        parse_owner_approval,
-        resolve_impacted_owners,
-    )
-    from scripts.ci.release_train_drift_gate import (
-        collect_git_raw_diff_entries,
-        compute_owner_domain_scope_fingerprint,
-        normalize_repo_id,
-    )
-    from scripts.ci.release_train_common import VALID_EVAL_PROVIDERS
-    from scripts.ci.release_train_eleven_questions import prompt_requires_eleven_questions
-    from scripts.ci.release_train_evidence import DEFAULT_SESSION_DB, _owner_prompt_matches
-    from scripts.ci.release_train_gemini_receipts import receipts_db_path_for
-    from scripts.ci.release_train_owner_state import (
-        find_reusable_owner_approval_in_receipts,
-        prompt_core_spec_sha256,
-    )
-except ImportError:
-    from release_approval import (  # type: ignore[no-redef]
-        DEFAULT_CONFIG_PATH,
-        _DISPATCH_SESSION_RE,
-        build_owner_review_prompt,
-        build_pr_review_prompt,
-        find_orphan_paths,
-        load_release_owners,
-        parse_owner_approval,
-        resolve_impacted_owners,
-    )
-    from release_train_drift_gate import (  # type: ignore[no-redef]
-        collect_git_raw_diff_entries,
-        compute_owner_domain_scope_fingerprint,
-        normalize_repo_id,
-    )
-    from release_train_common import VALID_EVAL_PROVIDERS  # type: ignore[no-redef]
-    from release_train_eleven_questions import prompt_requires_eleven_questions  # type: ignore[no-redef]
-    from release_train_evidence import DEFAULT_SESSION_DB, _owner_prompt_matches  # type: ignore[no-redef]
-    from release_train_gemini_receipts import receipts_db_path_for  # type: ignore[no-redef]
-    from release_train_owner_state import (  # type: ignore[no-redef]
-        find_reusable_owner_approval_in_receipts,
-        prompt_core_spec_sha256,
-    )
+from release_approval import (
+    DEFAULT_CONFIG_PATH,
+    _DISPATCH_SESSION_RE,
+    build_owner_review_prompt,
+    build_pr_review_prompt,
+    find_orphan_paths,
+    load_release_owners,
+    parse_owner_approval,
+    resolve_impacted_owners,
+)
+from release_train_drift_gate import (
+    collect_git_raw_diff_entries,
+    compute_owner_domain_scope_fingerprint,
+    normalize_repo_id,
+)
+from release_train_common import VALID_EVAL_PROVIDERS
+from release_train_eleven_questions import prompt_requires_eleven_questions
+from release_train_evidence import DEFAULT_SESSION_DB, _owner_prompt_matches
+from release_train_gemini_receipts import receipts_db_path_for
+from release_train_owner_state import (
+    find_reusable_owner_approval_in_receipts,
+    prompt_core_spec_sha256,
+)
 
 _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 _UNSAFE_REF_CHARS_RE = re.compile(r"[\x00-\x1f\x7f\s]")

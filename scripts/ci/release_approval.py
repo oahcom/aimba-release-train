@@ -21,10 +21,14 @@ import json
 import os
 import re
 import subprocess
+import sys
 import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping, Sequence
+
+sys.modules.setdefault("release_approval", sys.modules[__name__])
+sys.modules.setdefault("scripts.ci.release_approval", sys.modules[__name__])
 
 try:
     from scripts.ci.release_approval_roster import (

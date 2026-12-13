@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import re
+import sys
 import unicodedata
 from typing import Dict, Optional, Tuple
+
+sys.modules.setdefault("release_train_eleven_questions", sys.modules[__name__])
+sys.modules.setdefault("scripts.ci.release_train_eleven_questions", sys.modules[__name__])
 
 ELEVEN_QUESTIONS_MARKER = "AIMBA_ELEVEN_QUESTIONS_AUDIT"
 

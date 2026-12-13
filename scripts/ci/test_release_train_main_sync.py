@@ -435,7 +435,18 @@ class TestMainSyncLogic(unittest.TestCase):
                 "summary = th.run_pre_cycle_governance_hooks(repo='oahcom/AiMemoryBrainArchitecture', cst_date='2026-12-13', repo_dir=dest); "
                 "assert summary['main_sync'] == {'action': 'in_sync', 'pr_number': None}, summary; "
                 "assert summary['owner_gate'] == [], summary; "
-                "assert summary['main_sync_blocked'] is False, summary"
+                "assert summary['main_sync_blocked'] is False, summary\n"
+                "from pathlib import Path\n"
+                f"ci_root = Path({ci_dir!r}).resolve()\n"
+                "by_file = {}\n"
+                "for m in list(sys.modules.values()):\n"
+                "    f = getattr(m, '__file__', None)\n"
+                "    if not f: continue\n"
+                "    p = Path(f).resolve()\n"
+                "    if p.parent == ci_root and p.suffix == '.py':\n"
+                "        by_file.setdefault(str(p), set()).add(id(m))\n"
+                "dups = {k: len(v) for k, v in by_file.items() if len(v) != 1}\n"
+                "assert by_file and not dups, f'dual-loaded scripts/ci modules: {dups}'\n"
             )
             proc = subprocess.run([sys.executable, "-c", code], cwd=td, env=env, capture_output=True, text=True, check=False)
             self.assertEqual(proc.returncode, 0, msg=f"stdout={proc.stdout}\nstderr={proc.stderr}")

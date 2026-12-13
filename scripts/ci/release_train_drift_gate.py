@@ -2,16 +2,13 @@
 """Domain-scoped Owner prompt helper and host-vs-origin/main deployment drift gate."""
 from __future__ import annotations
 
-import hashlib
-import json
-import os
-import re
-import shlex
-import subprocess
-import sys
+import hashlib, json, os, re, shlex, subprocess, sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence
+
+sys.modules.setdefault("release_train_drift_gate", sys.modules[__name__])
+sys.modules.setdefault("scripts.ci.release_train_drift_gate", sys.modules[__name__])
 
 try:
     from scripts.ci.release_approval_roster import (

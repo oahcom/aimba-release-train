@@ -4,7 +4,11 @@ from __future__ import annotations
 from datetime import date, datetime
 import posixpath
 import re
+import sys
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+
+sys.modules.setdefault("_release_train_integration_helpers", sys.modules[__name__])
+sys.modules.setdefault("scripts.ci._release_train_integration_helpers", sys.modules[__name__])
 
 _RELEASE_BRANCH_DATE_RE = re.compile(r"release/([0-9]{4}-[0-9]{2}-[0-9]{2})")
 
