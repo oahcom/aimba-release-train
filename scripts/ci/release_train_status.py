@@ -21,11 +21,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
 try:
-    from .gh_transient_retry import (
-        RateLimitExceededError,
-        is_not_found_error,
-        run_with_transient_retry,
-    )
+    from ._release_approval_verdict import format_approval_blocking_reason
+    from .gh_transient_retry import RateLimitExceededError, is_not_found_error, run_with_transient_retry
     from .release_train_boarding_eval import _labels, evaluate_pr_boarding
     from .release_train_common import extract_pr_comment_bodies
     from .release_train_promotion_isolation import CIQueueTimeoutError
@@ -33,11 +30,8 @@ except ImportError:
     _ci_dir = str(Path(__file__).resolve().parent)
     if _ci_dir not in sys.path:
         sys.path.insert(0, _ci_dir)
-    from gh_transient_retry import (
-        RateLimitExceededError,
-        is_not_found_error,
-        run_with_transient_retry,
-    )
+    from _release_approval_verdict import format_approval_blocking_reason
+    from gh_transient_retry import RateLimitExceededError, is_not_found_error, run_with_transient_retry
     from release_train_boarding_eval import _labels, evaluate_pr_boarding
     from release_train_common import extract_pr_comment_bodies
     from release_train_promotion_isolation import CIQueueTimeoutError
@@ -115,7 +109,7 @@ def classify_execute_outcome(
         return "promoted", False, ""
     reasons: List[str] = []
     if approval_decision is not None and not getattr(approval_decision, "approved", False):
-        reasons.append(str(getattr(approval_decision, "reason", "") or "owner approval denied"))
+        reasons.append(format_approval_blocking_reason(approval_decision))
     if ejected:
         reasons.append(
             "; ".join(
