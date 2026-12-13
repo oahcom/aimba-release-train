@@ -13,7 +13,7 @@ Enforces the hard 2-run Owner review cap on open, non-draft PRs targeting `relea
 from __future__ import annotations
 
 import datetime as dt
-import fcntl, inspect, json, os, re, subprocess, sys, tempfile
+import inspect, json, os, re, subprocess, sys, tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -421,14 +421,11 @@ def _save_attempt_state_atomic(path: Path, data: Mapping[str, Any]) -> None:
 
 
 def _try_reserve_attempt(path: Path | None, repo: str, pr_number: int, run_number: int, head_sha: str) -> bool:
-    """Atomically check-and-reserve an attempt under flock; fail-closed (False) on corrupt state."""
+    """Atomically check-and-reserve an attempt under bounded lock; fail-closed (False) on timeout/corrupt state."""
     if path is None:
         return True
-    path.parent.mkdir(parents=True, exist_ok=True)
-    lock_path = Path(f"{path}.lock")
-    with open(lock_path, "a+", encoding="utf-8") as lock_fh:
-        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
-        try:
+    try:
+        with managed_repo_lock(path, timeout_seconds=15.0):
             state: dict[str, Any] = {}
             if path.exists():
                 try:
@@ -457,8 +454,9 @@ def _try_reserve_attempt(path: Path | None, repo: str, pr_number: int, run_numbe
             state[key] = entries
             _save_attempt_state_atomic(path, state)
             return True
-        finally:
-            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+    except TimeoutError as exc:
+        print(f"[owner-gate] WARNING: attempt state lock timeout for {path} (fail-closed): {exc}", file=sys.stderr)
+        return False
 
 
 def _safe_remove_retry_label(remove_retry_label_fn: Callable[[str, int], None], repo: str, pr_number: int) -> None:

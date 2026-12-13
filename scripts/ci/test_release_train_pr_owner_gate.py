@@ -402,6 +402,26 @@ class TestOwnerGateStateMachineAndContracts(unittest.TestCase):
                     )
             self.assertEqual(removed, [412])
 
+    def test_attempt_lock_timeout_fails_closed_and_run2_cleans_retry_label(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            state_path = Path(td) / "attempts.json"
+            ai_calls: list[int] = []
+            removed: list[int] = []
+            pr_run2 = _make_pr(413, head_sha=SHA_B, labels=[gate.RETRY_LABEL])
+            comments_run2 = [_comment(gate.format_owner_gate_receipt(1, SHA_A, "changes_requested"))]
+            with mock.patch.object(gate, "managed_repo_lock", side_effect=TimeoutError("lock busy")):
+                self.assertFalse(gate._try_reserve_attempt(state_path, "oahcom/AiMemoryBrainArchitecture", 413, 2, SHA_B))
+                act = gate.evaluate_pr_owner_gate(
+                    "oahcom/AiMemoryBrainArchitecture", pr_run2,
+                    comments=comments_run2, trusted_logins=frozenset({"oahcom"}),
+                    attempt_state_path=state_path,
+                    run_owner_review_fn=lambda *_a, **_k: (ai_calls.append(1), gate.OwnerReviewOutcome("passed"))[1],
+                    remove_retry_label_fn=lambda _r, n: removed.append(n),
+                )
+            self.assertEqual(act.action, "attempt_already_recorded")
+            self.assertEqual(ai_calls, [])
+            self.assertEqual(removed, [413])
+
 
 if __name__ == "__main__":
     unittest.main()
