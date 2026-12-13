@@ -496,7 +496,8 @@ MAIN_SYNC_WAIT_ACTIONS = frozenset({"pr_created", "pr_pending", "pr_updated", "l
 
 def run_pre_cycle_governance_hooks(
     *, repo: str, cst_date: str, eval_cmd: str | None = None, repo_dir: Path | str | None = None,
-    max_prs_per_cycle: int | None = None, main_sync_fn: Optional[Callable[..., Any]] = None,
+    max_prs_per_cycle: int | None = None, time_budget_seconds: float | int | None = None,
+    main_sync_fn: Optional[Callable[..., Any]] = None,
     owner_gate_fn: Optional[Callable[..., Any]] = None, ensure_repo_fn: Optional[Callable[..., Path]] = None,
     stop_requested_fn: Optional[Callable[[], bool]] = None, run_main_sync: bool = True, run_owner_gate: bool = True,
 ) -> dict[str, Any]:
@@ -568,11 +569,14 @@ def run_pre_cycle_governance_hooks(
             }
             if max_prs_per_cycle is not None:
                 gate_kwargs["max_prs_per_cycle"] = max_prs_per_cycle
+            if time_budget_seconds is not None:
+                gate_kwargs["time_budget_seconds"] = time_budget_seconds
             if owner_gate_fn is None:
                 from scripts.ci.release_train_pr_owner_gate import default_attempt_state_path, scan_release_prs_for_owner_gate
                 owner_gate_fn = scan_release_prs_for_owner_gate
                 gate_kwargs["attempt_state_path"] = default_attempt_state_path()
                 gate_kwargs["max_prs_per_cycle"] = max_prs_per_cycle
+                gate_kwargs["time_budget_seconds"] = time_budget_seconds
             if stop_requested_fn is not None:
                 sig = inspect.signature(owner_gate_fn)
                 if "stop_requested_fn" in sig.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
