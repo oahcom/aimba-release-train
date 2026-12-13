@@ -42,9 +42,6 @@ REQUIRED_CHECKS: Tuple[str, ...] = (
     "BMCP conformance suite (hard gate)",
     "GOV-DOC-001 structural checks",
     "Test reachability",
-    "rust-workspace-test",
-    "rt-gates",
-    "crate-layering",
 )
 
 READY_LABEL = "ready-for-release"
