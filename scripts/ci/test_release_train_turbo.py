@@ -571,5 +571,114 @@ class TestReleaseTrainTurboSupervisor(unittest.TestCase):
                 break
         self.assertFalse(alive, f"grandchild PID {gc_pid} survived SIGTERM as orphan")
 
+    def test_29_leader_exits_after_spawning_detached_stdout_grandchild_no_orphan_left(self) -> None:
+        pid_file = self.tmp / "orphan_gc.pid"
+        grandchild = self.tmp / "orphan_gc.py"
+        grandchild.write_text(
+            "import os, signal, sys, time\n"
+            "from pathlib import Path\n"
+            "signal.signal(signal.SIGTERM, lambda s, f: sys.exit(143))\n"
+            f"Path({str(pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8')\n"
+            "time.sleep(30)\n",
+            encoding="utf-8",
+        )
+        leader = self.tmp / "leader_spawn_detached_gc.py"
+        leader.write_text(
+            "import json, subprocess, sys, time\n"
+            "from pathlib import Path\n"
+            f"subprocess.Popen([sys.executable, {str(grandchild)!r}], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+            f"deadline = time.monotonic() + 5.0\n"
+            f"while not Path({str(pid_file)!r}).exists() and time.monotonic() < deadline:\n"
+            "    time.sleep(0.02)\n"
+            "print(json.dumps({'status': 'idle', 'promoted': False, 'retry_class': 'idle', 'retry_after_seconds': 30, 'blocker_kind': 'none'}), flush=True)\n"
+            "sys.exit(0)\n",
+            encoding="utf-8",
+        )
+        active_box: list[object] = [None]
+        t0 = time.monotonic()
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc, out, _err = turbo_helpers.run_cycle_streaming(
+                [sys.executable, str(leader)],
+                set_active_proc=lambda p: active_box.__setitem__(0, p),
+                is_stop_requested=lambda: False,
+                stop_grace_seconds=0.5,
+            )
+        elapsed = time.monotonic() - t0
+        self.assertEqual(rc, 0)
+        self.assertLess(elapsed, 5.0)
+        self.assertIsNone(active_box[0])
+        self.assertEqual(turbo.parse_cycle_outcome(rc, out, lock_file=self.lock_file).retry_class, "idle")
+        gc_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        deadline = time.monotonic() + 3.0
+        alive = True
+        while time.monotonic() < deadline:
+            try:
+                os.kill(gc_pid, 0)
+                time.sleep(0.05)
+            except ProcessLookupError:
+                alive = False
+                break
+        self.assertFalse(alive, f"detached-stdout grandchild PID {gc_pid} survived as orphan")
+
+    def test_30_sigterm_ignoring_grandchild_holding_stdout_escalates_to_sigkill(self) -> None:
+        pid_file = self.tmp / "stubborn_gc.pid"
+        grandchild = self.tmp / "stubborn_gc.py"
+        grandchild.write_text(
+            "import os, signal, time\n"
+            "from pathlib import Path\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            f"Path({str(pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8')\n"
+            "print('STUBBORN_READY', flush=True)\n"
+            "time.sleep(30)\n",
+            encoding="utf-8",
+        )
+        leader = self.tmp / "leader_stubborn.py"
+        leader.write_text(
+            "import signal, subprocess, sys, time\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            f"subprocess.Popen([sys.executable, {str(grandchild)!r}])\n"
+            "time.sleep(30)\n",
+            encoding="utf-8",
+        )
+        stop_flag = [False]
+        active_box: list[object] = [None]
+
+        def _trigger_stop() -> None:
+            deadline = time.monotonic() + 5.0
+            while (active_box[0] is None or not pid_file.exists()) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            stop_flag[0] = True
+            turbo_helpers.signal_process_group(active_box[0], signal.SIGTERM)
+
+        stopper = threading.Thread(target=_trigger_stop, daemon=True)
+        stopper.start()
+        t0 = time.monotonic()
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc, out, _err = turbo_helpers.run_cycle_streaming(
+                [sys.executable, str(leader)],
+                set_active_proc=lambda p: active_box.__setitem__(0, p),
+                is_stop_requested=lambda: stop_flag[0],
+                stop_grace_seconds=0.4,
+                poll_interval_seconds=0.05,
+            )
+        elapsed = time.monotonic() - t0
+        stopper.join(timeout=5.0)
+
+        self.assertLess(elapsed, 5.0)
+        self.assertIn("STUBBORN_READY", out)
+        self.assertIsNone(active_box[0])
+        self.assertNotEqual(rc, 0)
+        gc_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        deadline = time.monotonic() + 3.0
+        alive = True
+        while time.monotonic() < deadline:
+            try:
+                os.kill(gc_pid, 0)
+                time.sleep(0.05)
+            except ProcessLookupError:
+                alive = False
+                break
+        self.assertFalse(alive, f"SIGTERM-ignoring grandchild PID {gc_pid} survived SIGKILL escalation")
+
 if __name__ == "__main__":
     unittest.main()
