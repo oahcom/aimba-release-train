@@ -299,6 +299,7 @@ class TurboSupervisor:
         digest_wait_fn: Optional[Callable[[str], DigestCheckResult]] = None,
         sleep_fn: Callable[[float], None] = time.sleep,
         now_utc_fn: Callable[[], dt.datetime] = lambda: dt.datetime.now(dt.timezone.utc),
+        pre_cycle_hooks_fn: Optional[Callable[[str], Any]] = None,
     ) -> None:
         self.repo = repo
         self.release_train_cmd = tuple(release_train_cmd)
@@ -328,6 +329,7 @@ class TurboSupervisor:
         )
         self._sleep_fn = sleep_fn
         self._now_utc_fn = now_utc_fn
+        self._pre_cycle_hooks_fn = pre_cycle_hooks_fn
         self._stop_requested = False
         self._active_proc: Optional[subprocess.Popen[str]] = None
         self._transient_streak = 0
@@ -477,6 +479,8 @@ class TurboSupervisor:
         """Execute one supervisor decision step. Returns (action, sleep_seconds)."""
         cst_date = current_cst_date(self._now_utc_fn())
         has_tx = has_pending_tx_checkpoint(self.lock_file)
+        if not has_tx and self._pre_cycle_hooks_fn is not None:
+            self._pre_cycle_hooks_fn(cst_date)
         identity, pre_result = self._prepare_cycle_identity(cst_date, has_tx)
         if pre_result is not None or identity is None:
             action, sleep_seconds = pre_result or ("work_identity_error", self._next_transient_delay())
@@ -567,6 +571,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         digest_wait_timeout_seconds=args.digest_wait_timeout,
         bridge_urls=bridge_urls,
         so_mcp_url=so_mcp_url,
+        pre_cycle_hooks_fn=lambda d: _turbo_helpers.run_pre_cycle_governance_hooks(
+            repo=args.repo,
+            cst_date=d,
+            eval_cmd=args.chatgpt_eval_cmd,
+        ),
     )
 
     def _handle_signal(signum: int, _frame: Any) -> None:
