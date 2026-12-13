@@ -623,6 +623,21 @@ class IntegrationEvidenceContractTests(unittest.TestCase):
                     repo_dir=self.temp.name,
                 )
 
+    def test_shared_evidence_primitives_and_singleton_guard(self) -> None:
+        import os, sys
+        from scripts.ci import release_train_evidence as ev
+        s = "a" * 40
+        self.assertTrue(ev.is_valid_evidence_sha(s) and ev.evidence_sha_matches(s, "A" * 12, case_insensitive=True))
+        self.assertFalse(ev.evidence_sha_matches(s, "A" * 12, case_insensitive=False))
+        for bad in ("abcdef12345", f" {s} ", None):
+            self.assertFalse(ev.is_valid_evidence_sha(bad))
+        p = {"head_sha": s, "verdict": "APPROVE_2X"}
+        raw = ev.format_review_evidence_marker(p)
+        self.assertEqual(list(ev.iter_review_evidence_markers(f"<!-- AIMBA_REVIEW_EVIDENCE: {{bad}} -->\n{raw}")), [(raw, p)])
+        self.assertIs(rt._resolve_verified_raw_reply, ev._resolve_verified_raw_reply)
+        for c in ("import scripts.ci.release_train_evidence as a, release_train_evidence as b; assert a is b", *(f"import {x}release_{m}" for m in ("approval", "train_evidence", "train_integration_evidence", "train_owner_rejection") for x in ("scripts.ci.", ""))):
+            subprocess.run([sys.executable, "-c", c], cwd=Path(__file__).resolve().parents[2], env={**os.environ, "PYTHONPATH": ".:scripts/ci"}, check=True)
+
 
 if __name__ == "__main__":
     unittest.main()
