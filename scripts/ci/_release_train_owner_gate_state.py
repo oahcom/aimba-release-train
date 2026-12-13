@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import sys
 import tempfile
@@ -18,9 +19,15 @@ sys.modules.setdefault("scripts.ci._release_train_owner_gate_state", sys.modules
 
 DEFAULT_ATTEMPT_STATE_FILENAME = "pr_owner_gate_attempts.json"
 DEFAULT_MAX_PRS_PER_CYCLE = 2
+MAX_ALLOWED_PRS_PER_CYCLE = 50
 MAX_PRS_PER_CYCLE_ENV = "AIMBA_OWNER_GATE_MAX_PRS_PER_CYCLE"
+DEFAULT_TIME_BUDGET_SECONDS = 180
+MAX_ALLOWED_TIME_BUDGET_SECONDS = 3600
+TIME_BUDGET_SECONDS_ENV = "AIMBA_OWNER_GATE_TIME_BUDGET_SECONDS"
 DEFAULT_OWNER_GATE_DISPATCH_TIMEOUT_SECONDS = 7200
 MAX_OWNER_GATE_DISPATCH_TIMEOUT_SECONDS = 86400
+MAX_TRANSIENT_ROLLBACKS_PER_ATTEMPT = 2
+TRANSIENT_ROLLBACKS_STATE_KEY = "_transient_rollbacks"
 
 
 def default_attempt_state_path() -> Path:
@@ -30,7 +37,12 @@ def default_attempt_state_path() -> Path:
 
 def resolve_max_prs_per_cycle(max_prs_per_cycle: int | None = None) -> int:
     if max_prs_per_cycle is not None:
-        if isinstance(max_prs_per_cycle, bool) or not isinstance(max_prs_per_cycle, int) or max_prs_per_cycle <= 0:
+        if (
+            isinstance(max_prs_per_cycle, bool)
+            or not isinstance(max_prs_per_cycle, int)
+            or max_prs_per_cycle <= 0
+            or max_prs_per_cycle > MAX_ALLOWED_PRS_PER_CYCLE
+        ):
             print(
                 f"[owner-gate] WARNING: invalid max_prs_per_cycle={max_prs_per_cycle!r}; "
                 f"falling back to {DEFAULT_MAX_PRS_PER_CYCLE}",
@@ -50,13 +62,51 @@ def resolve_max_prs_per_cycle(max_prs_per_cycle: int | None = None) -> int:
             file=sys.stderr,
         )
         return DEFAULT_MAX_PRS_PER_CYCLE
-    if parsed <= 0:
+    if parsed <= 0 or parsed > MAX_ALLOWED_PRS_PER_CYCLE:
         print(
-            f"[owner-gate] WARNING: non-positive {MAX_PRS_PER_CYCLE_ENV}={raw!r}; "
+            f"[owner-gate] WARNING: out-of-range {MAX_PRS_PER_CYCLE_ENV}={raw!r}; "
             f"falling back to {DEFAULT_MAX_PRS_PER_CYCLE}",
             file=sys.stderr,
         )
         return DEFAULT_MAX_PRS_PER_CYCLE
+    return parsed
+
+
+def resolve_time_budget_seconds(time_budget_seconds: float | int | None = None) -> float:
+    if time_budget_seconds is not None:
+        if (
+            isinstance(time_budget_seconds, bool)
+            or not isinstance(time_budget_seconds, (int, float))
+            or not math.isfinite(float(time_budget_seconds))
+            or float(time_budget_seconds) <= 0.0
+            or float(time_budget_seconds) > MAX_ALLOWED_TIME_BUDGET_SECONDS
+        ):
+            print(
+                f"[owner-gate] WARNING: invalid time_budget_seconds={time_budget_seconds!r}; "
+                f"falling back to {DEFAULT_TIME_BUDGET_SECONDS}",
+                file=sys.stderr,
+            )
+            return float(DEFAULT_TIME_BUDGET_SECONDS)
+        return float(time_budget_seconds)
+    raw = os.environ.get(TIME_BUDGET_SECONDS_ENV)
+    if raw is None or not raw.strip():
+        return float(DEFAULT_TIME_BUDGET_SECONDS)
+    try:
+        parsed = float(raw.strip())
+    except ValueError:
+        print(
+            f"[owner-gate] WARNING: invalid {TIME_BUDGET_SECONDS_ENV}={raw!r}; "
+            f"falling back to {DEFAULT_TIME_BUDGET_SECONDS}",
+            file=sys.stderr,
+        )
+        return float(DEFAULT_TIME_BUDGET_SECONDS)
+    if not math.isfinite(parsed) or parsed <= 0.0 or parsed > MAX_ALLOWED_TIME_BUDGET_SECONDS:
+        print(
+            f"[owner-gate] WARNING: out-of-range {TIME_BUDGET_SECONDS_ENV}={raw!r}; "
+            f"falling back to {DEFAULT_TIME_BUDGET_SECONDS}",
+            file=sys.stderr,
+        )
+        return float(DEFAULT_TIME_BUDGET_SECONDS)
     return parsed
 
 
@@ -164,3 +214,60 @@ def release_reserved_attempt_with_lock(
             _save_attempt_state_atomic(path, raw)
     except (OSError, json.JSONDecodeError, TimeoutError) as exc:
         print(f"[owner-gate] WARNING: release attempt {key} run {run_number} failed: {exc}", file=sys.stderr)
+def release_reserved_attempt_on_transient_error_with_lock(
+    path: Path | None, repo: str, pr_number: int, run_number: int, head_sha: str,
+    *, lock_fn: Callable[..., Any], max_rollbacks: int = MAX_TRANSIENT_ROLLBACKS_PER_ATTEMPT,
+) -> bool:
+    """Atomically roll back a reserved attempt on transient error up to max_rollbacks; fail-closed once cap reached."""
+    if max_rollbacks <= 0:
+        return False
+    if path is None:
+        return True
+    if not path.exists():
+        return False
+    head_lc = head_sha.lower()
+    key = f"{repo.lower()}#{pr_number}"
+    rb_key = f"{key}:{run_number}:{head_lc}"
+    try:
+        with lock_fn(path, timeout_seconds=15.0):
+            if not path.exists():
+                return False
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                return False
+            entries = raw.get(key)
+            if not isinstance(entries, list):
+                return False
+            kept = [
+                e for e in entries
+                if not (isinstance(e, Mapping) and _entry_run_int(e.get("run")) == run_number and str(e.get("head") or "").lower() == head_lc)
+            ]
+            if len(kept) == len(entries):
+                return False
+            raw_rb = raw.get(TRANSIENT_ROLLBACKS_STATE_KEY)
+            if raw_rb is not None and not isinstance(raw_rb, dict):
+                print(f"[owner-gate] WARNING: invalid {TRANSIENT_ROLLBACKS_STATE_KEY} in {path} (fail-closed)", file=sys.stderr)
+                return False
+            rb_map: dict[str, int] = dict(raw_rb) if isinstance(raw_rb, dict) else {}
+            try:
+                prior_count = int(rb_map.get(rb_key, 0))
+            except (TypeError, ValueError):
+                return False
+            if prior_count >= max_rollbacks:
+                print(
+                    f"[owner-gate] WARNING: transient rollback cap reached for {rb_key} "
+                    f"({prior_count}/{max_rollbacks}); keeping attempt reservation fail-closed",
+                    file=sys.stderr,
+                )
+                return False
+            rb_map[rb_key] = prior_count + 1
+            raw[TRANSIENT_ROLLBACKS_STATE_KEY] = rb_map
+            if kept:
+                raw[key] = kept
+            else:
+                raw.pop(key, None)
+            _save_attempt_state_atomic(path, raw)
+            return True
+    except (OSError, json.JSONDecodeError, TimeoutError) as exc:
+        print(f"[owner-gate] WARNING: transient rollback for {rb_key} failed (fail-closed): {exc}", file=sys.stderr)
+        return False
