@@ -17,6 +17,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Sequence
 
+_CI_DIR = str(Path(__file__).resolve().parent)
+_REPO_ROOT = str(Path(__file__).resolve().parents[2])
+for _p in (_REPO_ROOT, _CI_DIR):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+sys.modules.setdefault("_release_train_turbo_helpers", sys.modules[__name__])
+sys.modules.setdefault("scripts.ci._release_train_turbo_helpers", sys.modules[__name__])
+
 BASELINE_DIGEST_MAX_AGE_SECONDS = 3600
 _HEAD_SHA_RE = re.compile(r"(?im)\bhead_sha\s*[:=]\s*`?([0-9a-f]{40})`?")
 
@@ -384,9 +393,9 @@ def ensure_managed_target_repo(
     run_fn: Callable[..., Any] = subprocess.run,
 ) -> Path:
     """Ensure a writable non-bare clone of `repo_slug` exists with authenticated HTTPS origin."""
-    from scripts.ci.gh_transient_retry_helpers import run_git_clone_with_retry
-    from scripts.ci.release_train_git_utils import managed_repo_lock
-    from scripts.ci.release_train_github import build_github_git_env
+    from gh_transient_retry_helpers import run_git_clone_with_retry
+    from release_train_git_utils import managed_repo_lock
+    from release_train_github import build_github_git_env
 
     em = os.environ if env is None else env
     git_env = build_github_git_env(dict(em))
@@ -481,7 +490,7 @@ def run_pre_cycle_governance_hooks(
     if not summary["main_sync_blocked"]:
         try:
             if main_sync_fn is None:
-                from scripts.ci.release_train_main_sync import sync_main_to_active_release
+                from release_train_main_sync import sync_main_to_active_release
                 main_sync_fn = sync_main_to_active_release
             sync_res = main_sync_fn(
                 repo=repo, repo_dir=sync_repo_dir,
@@ -511,7 +520,7 @@ def run_pre_cycle_governance_hooks(
                 "eval_cmd": resolved_eval_cmd, "repo_root": sync_repo_dir,
             }
             if owner_gate_fn is None:
-                from scripts.ci.release_train_pr_owner_gate import default_attempt_state_path, scan_release_prs_for_owner_gate
+                from release_train_pr_owner_gate import default_attempt_state_path, scan_release_prs_for_owner_gate
                 owner_gate_fn = scan_release_prs_for_owner_gate
                 gate_kwargs["attempt_state_path"] = default_attempt_state_path()
             gate_actions = list(owner_gate_fn(**gate_kwargs))

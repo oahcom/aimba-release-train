@@ -18,17 +18,19 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
+_CI_DIR = str(Path(__file__).resolve().parent)
 _REPO_ROOT = str(Path(__file__).resolve().parents[2])
-if _REPO_ROOT not in sys.path:
-    sys.path.insert(0, _REPO_ROOT)
+for _p in (_REPO_ROOT, _CI_DIR):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 sys.modules.setdefault("release_train_pr_owner_gate", sys.modules[__name__])
 sys.modules.setdefault("scripts.ci.release_train_pr_owner_gate", sys.modules[__name__])
 
-from scripts.ci import pr_preflight_cli
-from scripts.ci._release_train_integration_helpers import _is_valid_release_branch_date
-from scripts.ci.release_train_git_utils import _HEX40_RE, managed_repo_lock
-from scripts.ci.release_train_github import build_github_git_env
+import pr_preflight_cli
+from _release_train_integration_helpers import _is_valid_release_branch_date
+from release_train_git_utils import _HEX40_RE, managed_repo_lock
+from release_train_github import build_github_git_env
 
 DEFAULT_TRUSTED_LOGINS = frozenset({"oahcom", "aimba-release-train", "github-actions[bot]"})
 RELEASE_BRANCH_RE = re.compile(r"^release/(\d{4}-\d{2}-\d{2})$")

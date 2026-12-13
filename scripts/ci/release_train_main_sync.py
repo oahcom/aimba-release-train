@@ -19,24 +19,26 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
+_CI_DIR = str(Path(__file__).resolve().parent)
 _REPO_ROOT = str(Path(__file__).resolve().parents[2])
-if _REPO_ROOT not in sys.path:
-    sys.path.insert(0, _REPO_ROOT)
+for _p in (_REPO_ROOT, _CI_DIR):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 sys.modules.setdefault("release_train_main_sync", sys.modules[__name__])
 sys.modules.setdefault("scripts.ci.release_train_main_sync", sys.modules[__name__])
 
-from scripts.ci._release_train_integration_helpers import _is_valid_release_branch_date
-from scripts.ci.release_train_common import parse_ordered_status_check_rollup
-from scripts.ci.release_train_git_utils import (
+from _release_train_integration_helpers import _is_valid_release_branch_date
+from release_train_common import parse_ordered_status_check_rollup
+from release_train_git_utils import (
     _HEX40_RE,
     _is_git_ancestor,
     has_synced_main_trailer,
     managed_repo_lock,
 )
-from scripts.ci.release_train_github import build_github_git_env
-from scripts.ci.release_train_pr_owner_gate import resolve_trusted_logins
-from scripts.ci.release_train_selection import load_required_checks
+from release_train_github import build_github_git_env
+from release_train_pr_owner_gate import resolve_trusted_logins
+from release_train_selection import load_required_checks
 
 RELEASE_BRANCH_RE = re.compile(r"^release/(\d{4}-\d{2}-\d{2})$")
 SYNC_BRANCH_PREFIX = "sync/main-to-release-"

@@ -24,6 +24,9 @@ _REPO_ROOT = str(Path(__file__).resolve().parents[2])
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
+sys.modules.setdefault("pr_preflight_cli", sys.modules[__name__])
+sys.modules.setdefault("scripts.ci.pr_preflight_cli", sys.modules[__name__])
+
 from scripts.ci.release_approval import (
     DEFAULT_CONFIG_PATH,
     _DISPATCH_SESSION_RE,

@@ -409,6 +409,37 @@ class TestMainSyncLogic(unittest.TestCase):
         proc = subprocess.run([sys.executable, "-c", code], cwd=_REPO_ROOT, env=env, capture_output=True, text=True, check=False)
         self.assertEqual(proc.returncode, 0, msg=f"stderr={proc.stderr}")
 
+    def test_turbo_direct_script_imports_and_pre_cycle_hooks_without_pythonpath(self) -> None:
+        # Direct script invocation outside repo root with NO PYTHONPATH must never raise ModuleNotFoundError.
+        env = {k: v for k, v in subprocess.os.environ.items() if k != "PYTHONPATH"}
+        turbo_script = Path(_REPO_ROOT) / "scripts" / "ci" / "release_train_turbo.py"
+        ci_dir = str(turbo_script.parent)
+        with tempfile.TemporaryDirectory() as td:
+            help_proc = subprocess.run(
+                [sys.executable, str(turbo_script), "--help"],
+                cwd=td, env=env, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(help_proc.returncode, 0, msg=f"stderr={help_proc.stderr}")
+
+            clone_dest = Path(td) / "managed-sync-repo"
+            code = (
+                f"import sys; sys.path.insert(0, {ci_dir!r}); "
+                "import _release_train_turbo_helpers as th; "
+                "import release_train_turbo as rt; "
+                "import release_train_main_sync as ms; "
+                "import release_train_pr_owner_gate as og; "
+                f"dest = th.ensure_managed_target_repo('oahcom/AiMemoryBrainArchitecture', target_dir={str(clone_dest)!r}, remote_url={str(self.bare)!r}); "
+                "assert (dest / '.git').exists(); "
+                "ms.sync_main_to_active_release = lambda **kw: ms.MainSyncResult('in_sync', kw['active_release_branch'], 'sync/main-to-release-2026-12-13'); "
+                "og.scan_release_prs_for_owner_gate = lambda **kw: []; "
+                "summary = th.run_pre_cycle_governance_hooks(repo='oahcom/AiMemoryBrainArchitecture', cst_date='2026-12-13', repo_dir=dest); "
+                "assert summary['main_sync'] == {'action': 'in_sync', 'pr_number': None}, summary; "
+                "assert summary['owner_gate'] == [], summary; "
+                "assert summary['main_sync_blocked'] is False, summary"
+            )
+            proc = subprocess.run([sys.executable, "-c", code], cwd=td, env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(proc.returncode, 0, msg=f"stdout={proc.stdout}\nstderr={proc.stderr}")
+
 
 if __name__ == "__main__":
     unittest.main()

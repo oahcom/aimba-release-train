@@ -31,15 +31,18 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Sequence
 from zoneinfo import ZoneInfo
 
+_CI_DIR = str(Path(__file__).resolve().parent)
+_REPO_ROOT = str(Path(__file__).resolve().parents[2])
+for _p in (_REPO_ROOT, _CI_DIR):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
 try:
     from scripts.ci.release_train_status import (
         DEFAULT_STATUS_FILE,
         tx_checkpoint_path_for_lock,
     )
 except ImportError:
-    _ci_dir = str(Path(__file__).resolve().parent)
-    if _ci_dir not in sys.path:
-        sys.path.insert(0, _ci_dir)
     from release_train_status import (  # type: ignore[no-redef]
         DEFAULT_STATUS_FILE,
         tx_checkpoint_path_for_lock,
