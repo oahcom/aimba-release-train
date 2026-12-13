@@ -198,6 +198,7 @@ def select_eligible_prs(
                 title=pr.title,
                 body=pr.body,
                 closing_issues=pr.closing_issues,
+                labels=pr.labels,
                 repo_name=repo_name,
                 issue_verifier=issue_verifier,
             )
