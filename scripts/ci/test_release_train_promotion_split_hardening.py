@@ -578,5 +578,148 @@ class ReleaseTrainPromotionSplitHardeningTests(unittest.TestCase):
         self.assertEqual(head_sha, c2)
 
 
+
+    def test_issue_203_fresh_staging_branch_allocated_per_split_push_and_old_branch_cleaned(self) -> None:
+        c1 = self._make_candidate_commit(761, "good-761.txt", "good1\n")
+        c2 = self._make_candidate_commit(762, "bad-762.txt", "bad2\n")
+        pr1 = _make_candidate_pr(761, c1.head_sha)
+        pr2 = _make_candidate_pr(762, c2.head_sha)
+
+        real_git_remote = self.gh._git_remote
+        created_branches: List[str] = []
+        deleted_branches: List[str] = []
+        approval_branches: List[str] = []
+
+        def tracking_git_remote(args: Sequence[str], *, cwd: str, timeout: int = 120) -> str:
+            if args and args[0] == "push":
+                refspec = args[-1]
+                lease = args[1] if len(args) > 1 else ""
+                if refspec.startswith(":refs/heads/release-staging/split-"):
+                    deleted_branches.append(refspec.split(":refs/heads/", 1)[1])
+                elif ":refs/heads/release-staging/split-" in refspec:
+                    branch_name = refspec.split(":refs/heads/", 1)[1]
+                    self.assertEqual(lease, f"--force-with-lease=refs/heads/{branch_name}:")
+                    created_branches.append(branch_name)
+            return real_git_remote(args, cwd=cwd, timeout=timeout)
+
+        self.gh._git_remote = tracking_git_remote  # type: ignore[method-assign]
+
+        def selective_wait(_get_runs, sha: str, **_kw):
+            # Reject combined commit (contains bad-762.txt) and bad-only commit; pass good-only commit
+            files = subprocess.run(
+                ["git", "-C", str(self.work), "ls-tree", "-r", "--name-only", sha],
+                check=True, capture_output=True, text=True,
+            ).stdout.splitlines()
+            if "bad-762.txt" in files:
+                return False, ["rust-workspace-test"]
+            return True, []
+
+        def approve_cb(sha: str, prs: Sequence[int], branch: str = "", **_kw):
+            approval_branches.append(branch)
+            return sha, SimpleNamespace(approved=True), list(prs)
+
+        res = promote_approved_candidates(
+            self.gh,
+            repo="oahcom/AiMemoryBrainArchitecture",
+            repo_dir=str(self.work),
+            lock_path=self.lock_path,
+            today_branch=self.today,
+            tag_base="v2026.12.09",
+            expected_main_sha=self.base,
+            accepted_prs=[761, 762],
+            candidate_prs=[pr1, pr2],
+            required_checks=("rust-workspace-test",),
+            review_verifier=_make_review_verifier({c1.head_sha, c2.head_sha}),
+            session_verifier=None,
+            batch_size=4,
+            timeout_per_pr=30,
+            now=self.now,
+            wait_for_checks=selective_wait,
+            on_promotion_started=lambda: None,
+            write_tx_checkpoint=release_train._write_tx_checkpoint,
+            clear_tx_checkpoint=release_train._clear_tx_checkpoint,
+            run_phase2_promotion=release_train.run_phase2_promotion,
+            owner_approval_callback=approve_cb,
+        )
+
+        self.assertTrue(res.promoted)
+        self.assertEqual(res.accepted_prs, (761,))
+        self.assertGreaterEqual(len(created_branches), 2)
+        self.assertEqual(len(created_branches), len(set(created_branches)))
+        # Every superseded branch and the final active branch must have been deleted
+        self.assertEqual(set(deleted_branches), set(created_branches))
+        self.assertEqual(approval_branches, [created_branches[-1]])
+        remote_heads = subprocess.run(
+            ["git", "--git-dir", str(self.bare), "for-each-ref", "--format=%(refname)", "refs/heads/release-staging/"],
+            check=True, capture_output=True, text=True,
+        ).stdout.strip()
+        self.assertEqual(remote_heads, "")
+
+    def test_issue_203_superseded_staging_delete_failure_warns_and_does_not_block(self) -> None:
+        import io
+        from contextlib import redirect_stderr
+
+        c1 = self._make_candidate_commit(771, "good-771.txt", "good1\n")
+        c2 = self._make_candidate_commit(772, "bad-772.txt", "bad2\n")
+        pr1 = _make_candidate_pr(771, c1.head_sha)
+        pr2 = _make_candidate_pr(772, c2.head_sha)
+
+        real_git_remote = self.gh._git_remote
+        failed_once = False
+
+        def flaky_delete_git_remote(args: Sequence[str], *, cwd: str, timeout: int = 120) -> str:
+            nonlocal failed_once
+            if not failed_once and args and args[0] == "push" and args[-1].startswith(":refs/heads/release-staging/split-"):
+                failed_once = True
+                raise RuntimeError("simulated transient delete failure")
+            return real_git_remote(args, cwd=cwd, timeout=timeout)
+
+        self.gh._git_remote = flaky_delete_git_remote  # type: ignore[method-assign]
+
+        def selective_wait(_get_runs, sha: str, **_kw):
+            files = subprocess.run(
+                ["git", "-C", str(self.work), "ls-tree", "-r", "--name-only", sha],
+                check=True, capture_output=True, text=True,
+            ).stdout.splitlines()
+            return ("bad-772.txt" not in files), ([] if "bad-772.txt" not in files else ["rust-workspace-test"])
+
+        err_buf = io.StringIO()
+        with redirect_stderr(err_buf):
+            res = promote_approved_candidates(
+                self.gh,
+                repo="oahcom/AiMemoryBrainArchitecture",
+                repo_dir=str(self.work),
+                lock_path=self.lock_path,
+                today_branch=self.today,
+                tag_base="v2026.12.09",
+                expected_main_sha=self.base,
+                accepted_prs=[771, 772],
+                candidate_prs=[pr1, pr2],
+                required_checks=("rust-workspace-test",),
+                review_verifier=_make_review_verifier({c1.head_sha, c2.head_sha}),
+                session_verifier=None,
+                batch_size=4,
+                timeout_per_pr=30,
+                now=self.now,
+                wait_for_checks=selective_wait,
+                on_promotion_started=lambda: None,
+                write_tx_checkpoint=release_train._write_tx_checkpoint,
+                clear_tx_checkpoint=release_train._clear_tx_checkpoint,
+                run_phase2_promotion=release_train.run_phase2_promotion,
+                owner_approval_callback=lambda sha, prs, *_r: (sha, SimpleNamespace(approved=True), list(prs)),
+            )
+
+        self.assertTrue(res.promoted)
+        self.assertTrue(failed_once)
+        self.assertIn("WARNING: failed to delete split CI staging branch", err_buf.getvalue())
+        self.assertIn("simulated transient delete failure", err_buf.getvalue())
+        # Finally block retries cleanup so zero staging refs remain
+        remote_heads = subprocess.run(
+            ["git", "--git-dir", str(self.bare), "for-each-ref", "--format=%(refname)", "refs/heads/release-staging/"],
+            check=True, capture_output=True, text=True,
+        ).stdout.strip()
+        self.assertEqual(remote_heads, "")
+
+
 if __name__ == "__main__":
     unittest.main()
