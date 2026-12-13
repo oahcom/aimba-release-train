@@ -6,6 +6,7 @@ import json
 import math
 import random
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -22,6 +23,33 @@ else:
         sys.modules["scripts.ci.gh_transient_retry"] = _gh_mod
     if not hasattr(_scripts_ci_pkg, "gh_transient_retry"):
         _scripts_ci_pkg.gh_transient_retry = sys.modules["scripts.ci.gh_transient_retry"]
+
+try:
+    from .gh_transient_retry_helpers import (
+        RateLimitExceededError, _CLONE_FLAGS_WITH_VALUE, _RateLimitRetryContext,
+        _collect_paginated_items, _compute_backoff_delay, _default_log,
+        _env_float, _env_int, _extract_clone_dest, _extract_reset_from_rate_limit_payload,
+        _find_clone_dest_index, _finite_non_negative, _flatten_commit_pulls_payload,
+        _format_reset_utc, _handle_rate_limit_error, _invoke_clone,
+        _match_merged_pr_numbers, _parse_rate_limit_buckets, _parse_reset_from_msg,
+        _parse_retry_after_date, _parse_unsigned_int_token, _raise_rl,
+        _require_finite_non_negative_float, _require_non_negative_int,
+        _safe_float, _safe_now, _safe_unit_rand,
+        enrich_pr_via_rest, run_git_clone_with_retry,
+    )
+except ImportError:
+    from gh_transient_retry_helpers import (  # type: ignore[no-redef]
+        RateLimitExceededError, _CLONE_FLAGS_WITH_VALUE, _RateLimitRetryContext,
+        _collect_paginated_items, _compute_backoff_delay, _default_log,
+        _env_float, _env_int, _extract_clone_dest, _extract_reset_from_rate_limit_payload,
+        _find_clone_dest_index, _finite_non_negative, _flatten_commit_pulls_payload,
+        _format_reset_utc, _handle_rate_limit_error, _invoke_clone,
+        _match_merged_pr_numbers, _parse_rate_limit_buckets, _parse_reset_from_msg,
+        _parse_retry_after_date, _parse_unsigned_int_token, _raise_rl,
+        _require_finite_non_negative_float, _require_non_negative_int,
+        _safe_float, _safe_now, _safe_unit_rand,
+        enrich_pr_via_rest, run_git_clone_with_retry,
+    )
 
 T = TypeVar("T")
 
@@ -92,12 +120,6 @@ _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
 _COMMIT_PR_CACHE: Dict[tuple[str, str], int | None] = {}
 _COMMIT_PR_CACHE_STATS: Dict[str, int] = {"hits": 0, "misses": 0}
-
-try:
-    from . import gh_transient_retry_helpers as _h
-except ImportError:
-    import gh_transient_retry_helpers as _h
-globals().update({k: v for k, v in vars(_h).items() if not k.startswith("__")})
 
 
 def clear_commit_pr_cache() -> None:
@@ -214,34 +236,6 @@ def parse_rate_limit_info(
     }
 
 
-def _extract_reset_from_rate_limit_payload(
-    payload: Any,
-    *,
-    preferred_resource: str,
-    clock_fn: Callable[[], float],
-    reset_buffer_seconds: float,
-) -> tuple[str, int | None, int | None, float | None]:
-    if not isinstance(payload, dict):
-        return preferred_resource, None, None, None
-    resources = payload.get("resources")
-    if not isinstance(resources, dict):
-        return preferred_resource, None, None, None
-    reset_buf = _finite_non_negative(reset_buffer_seconds, DEFAULT_RATE_LIMIT_RESET_BUFFER_SECONDS)
-    order = [preferred_resource, "graphql" if preferred_resource == "core" else "core"]
-    for name in order:
-        bucket = resources.get(name)
-        if not isinstance(bucket, dict):
-            continue
-        remaining = bucket.get("remaining")
-        reset = bucket.get("reset")
-        if isinstance(remaining, int) and not isinstance(remaining, bool) and remaining == 0:
-            if isinstance(reset, int) and not isinstance(reset, bool) and reset > 0:
-                wait = max(0.0, reset - _safe_now(clock_fn)) + reset_buf
-                return name, remaining, reset, wait
-            return name, remaining, None, None
-    return preferred_resource, None, None, None
-
-
 def check_github_rate_limit_budget(
     run_fn: Callable[[Sequence[str]], str],
     *,
@@ -290,29 +284,7 @@ def check_github_rate_limit_budget(
             clock_fn=clock_fn,
             log_fn=emit,
         )
-        try:
-            payload = json.loads(raw)
-        except Exception as exc:
-            raise ValueError(f"Malformed /rate_limit JSON: {exc}") from exc
-        if not isinstance(payload, dict) or not isinstance(payload.get("resources"), dict):
-            raise ValueError("Malformed /rate_limit payload: missing resources object")
-        resources = payload["resources"]
-        parsed: Dict[str, Dict[str, int]] = {}
-        for key in ("core", "graphql"):
-            bucket = resources.get(key)
-            if not isinstance(bucket, dict):
-                raise ValueError(f"Malformed /rate_limit payload: missing resources.{key}")
-            rem = bucket.get("remaining")
-            lim = bucket.get("limit", 0)
-            rst = bucket.get("reset")
-            if (
-                not isinstance(rem, int) or isinstance(rem, bool)
-                or not isinstance(lim, int) or isinstance(lim, bool)
-                or not isinstance(rst, int) or isinstance(rst, bool)
-            ):
-                raise ValueError(f"Malformed /rate_limit payload: invalid integer fields in resources.{key}")
-            parsed[key] = {"remaining": rem, "limit": lim, "reset": rst}
-        return parsed["core"], parsed["graphql"]
+        return _parse_rate_limit_buckets(raw)
 
     def _find_deficits(core: Dict[str, int], graphql: Dict[str, int]) -> list[tuple[str, Dict[str, int], int]]:
         deficits: list[tuple[str, Dict[str, int], int]] = []
@@ -413,6 +385,20 @@ def run_with_transient_retry(
         else _finite_non_negative(secondary_backoff_seconds, DEFAULT_SECONDARY_RATE_LIMIT_BACKOFF_SECONDS)
     )
     emit = log_fn or _default_log
+    rl_ctx = _RateLimitRetryContext(
+        max_wait_seconds=max_rl_wait,
+        secondary_backoff_seconds=sec_backoff,
+        jitter_ratio=jitter_r,
+        reset_buffer_seconds=reset_buf,
+        max_transient_backoff_seconds=DEFAULT_MAX_TRANSIENT_BACKOFF_SECONDS,
+        clock_fn=clock_fn,
+        rand_fn=rand_fn,
+        sleep_fn=sleep_fn,
+        rate_limit_query_fn=rate_limit_query_fn,
+        emit_fn=emit,
+        parse_info_fn=parse_rate_limit_info,
+        extract_reset_fn=_extract_reset_from_rate_limit_payload,
+    )
     total_rl_wait = 0.0
 
     for attempt in range(attempts):
@@ -420,7 +406,13 @@ def run_with_transient_retry(
             return operation()
         except Exception as exc:
             if is_rate_limit_error(exc):
-                total_rl_wait = _handle_rate_limit_error(exc, attempt, attempts, total_rl_wait, max_rl_wait, sec_backoff, jitter_r, reset_buf, clock_fn, rand_fn, sleep_fn, rate_limit_query_fn, emit, parse_rate_limit_info, _extract_reset_from_rate_limit_payload)
+                total_rl_wait = _handle_rate_limit_error(
+                    exc,
+                    attempt=attempt,
+                    attempts=attempts,
+                    total_wait_seconds=total_rl_wait,
+                    ctx=rl_ctx,
+                )
                 continue
 
             if not is_transient_error(exc) or attempt + 1 >= attempts:
@@ -431,71 +423,6 @@ def run_with_transient_retry(
             )
             sleep_fn(delay)
     raise AssertionError("unreachable retry loop")
-
-
-def _collect_paginated_items(payload: Any, key: str, *, label: str) -> list[Any]:
-    if isinstance(payload, dict):
-        pages: list[Any] = [payload]
-    elif isinstance(payload, list):
-        pages = payload
-    else:
-        raise ValueError(f"Malformed REST {label} response")
-    items: list[Any] = []
-    for page in pages:
-        if not isinstance(page, dict):
-            raise ValueError(f"Malformed REST {label} page")
-        raw = page.get(key, [])
-        if not isinstance(raw, list):
-            raise ValueError(f"Malformed REST {label} {key} list")
-        items.extend(raw)
-    return items
-
-
-def enrich_pr_via_rest(
-    repo: str,
-    pr_number: int,
-    run_fn: Callable[[Sequence[str]], str],
-) -> Dict[str, Any]:
-    """Fetch PR enrichment through single-attempt REST calls after transient GraphQL failure."""
-    pull = json.loads(run_fn(["gh", "api", f"repos/{repo}/pulls/{pr_number}"]))
-    head_sha = str(((pull.get("head") or {}).get("sha")) or "").strip()
-    if not head_sha:
-        raise ValueError(f"REST PR response for #{pr_number} has no head SHA")
-    check_runs_payload = json.loads(run_fn([
-        "gh", "api", "--paginate", "--slurp",
-        f"repos/{repo}/commits/{head_sha}/check-runs?per_page=100",
-    ]))
-    check_runs = _collect_paginated_items(check_runs_payload, "check_runs", label=f"check-runs for #{pr_number}")
-    statuses_payload = json.loads(run_fn([
-        "gh", "api", "--paginate", "--slurp",
-        f"repos/{repo}/commits/{head_sha}/status?per_page=100",
-    ]))
-    statuses = _collect_paginated_items(statuses_payload, "statuses", label=f"status for #{pr_number}")
-    pages = json.loads(run_fn([
-        "gh", "api", "--paginate", "--slurp",
-        f"repos/{repo}/issues/{pr_number}/comments?per_page=100",
-    ]))
-    rollup = [
-        {"name": check.get("name"), "conclusion": check.get("conclusion"), "state": check.get("status")}
-        for check in check_runs
-    ]
-    rollup.extend(
-        {"context": status.get("context"), "state": status.get("state")}
-        for status in statuses
-    )
-    if not isinstance(pages, list):
-        raise ValueError(f"Malformed REST comments response for PR #{pr_number}")
-    comments = [
-        comment
-        for page in pages
-        for comment in (page if isinstance(page, list) else [page])
-    ]
-    return {
-        "headRefOid": head_sha,
-        "body": pull.get("body") or "",
-        "statusCheckRollup": rollup,
-        "comments": [{"body": comment.get("body") or ""} for comment in comments],
-    }
 
 
 def enrich_pr_with_rest_fallback(
@@ -515,22 +442,6 @@ def enrich_pr_with_rest_fallback(
             return rest_fallback_fn()
         except Exception:
             raise original_exc
-
-
-def _flatten_commit_pulls_payload(payload: Any, *, commit_sha: str) -> list[Dict[str, Any]]:
-    """Flatten single-page or --slurp paginated commit-pulls JSON strictly."""
-    if not isinstance(payload, list):
-        raise ValueError(f"Malformed commit-pulls response for {commit_sha}: expected list")
-    if not payload:
-        return []
-    if all(isinstance(page, list) for page in payload):
-        items = [entry for page in payload for entry in page]
-        if any(not isinstance(entry, dict) for entry in items):
-            raise ValueError(f"Malformed commit-pulls entry for {commit_sha}: expected object")
-        return items
-    if all(isinstance(entry, dict) for entry in payload):
-        return list(payload)
-    raise ValueError(f"Malformed commit-pulls response for {commit_sha}: mixed or invalid elements")
 
 
 def resolve_pr_number_by_commit_sha(
@@ -590,7 +501,11 @@ def resolve_pr_number_by_commit_sha(
         payload = json.loads(raw)
     except Exception as exc:
         raise ValueError(f"Malformed commit-pulls JSON for {sha_clean}: {exc}") from exc
-    resolved = _match_merged_pr_numbers(_flatten_commit_pulls_payload(payload, commit_sha=sha_clean), target_sha, sha_clean)
+    resolved = _match_merged_pr_numbers(
+        _flatten_commit_pulls_payload(payload, commit_sha=sha_clean),
+        target_sha,
+        sha_clean,
+    )
     if active_cache is not None:
         active_cache[cache_key] = resolved
         if cache is None:
