@@ -7,6 +7,7 @@ import io
 import json
 import os
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -734,6 +735,69 @@ class TestReleaseTrainTurboSupervisor(unittest.TestCase):
                 alive = False
                 break
         self.assertFalse(alive, f"closed-stdout leader PID {child_pid} survived SIGKILL escalation")
+
+    def test_standalone_script_import_outside_repo_root_resolves_scripts_package(self) -> None:
+        """Regression (#221): standalone execution from outside repo root must resolve scripts.ci.*."""
+        ci_dir = Path(__file__).resolve().parent
+        repo_root = ci_dir.parents[1]
+        fake_repo = self.tmp / "managed-repo"
+        (fake_repo / ".git").mkdir(parents=True)
+        clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+
+        probe = (
+            "import subprocess, sys\n"
+            "from pathlib import Path\n"
+            f"repo_root = {str(repo_root)!r}\n"
+            f"ci_dir = {str(ci_dir)!r}\n"
+            "sys.path = [p for p in sys.path if p != repo_root]\n"
+            "sys.path.insert(0, ci_dir)\n"
+            "import _release_train_turbo_helpers as h\n"
+            "def fake_run(cmd, **kw):\n"
+            "    if cmd[:3] == ['git', 'rev-parse', '--is-bare-repository']:\n"
+            "        return subprocess.CompletedProcess(cmd, 0, 'false\\n', '')\n"
+            "    if cmd[:3] == ['git', 'remote', 'get-url']:\n"
+            "        return subprocess.CompletedProcess(cmd, 0, 'https://github.com/oahcom/AiMemoryBrainArchitecture.git\\n', '')\n"
+            "    return subprocess.CompletedProcess(cmd, 0, '', '')\n"
+            f"dest = h.ensure_managed_target_repo('oahcom/AiMemoryBrainArchitecture', target_dir=Path({str(fake_repo)!r}), run_fn=fake_run)\n"
+            "assert dest == Path("
+            f"{str(fake_repo)!r}), f'unexpected dest: {{dest}}'\n"
+            "from scripts.ci.release_train_main_sync import sync_main_to_active_release\n"
+            "from scripts.ci.release_train_pr_owner_gate import default_attempt_state_path, scan_release_prs_for_owner_gate\n"
+            "assert callable(sync_main_to_active_release) and callable(scan_release_prs_for_owner_gate) and callable(default_attempt_state_path)\n"
+            "print('OK_HELPERS')\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", probe],
+            cwd=tempfile.gettempdir(),
+            env=clean_env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout!r} stderr={proc.stderr!r}")
+        self.assertIn("OK_HELPERS", proc.stdout)
+
+        turbo_script = ci_dir / "release_train_turbo.py"
+        turbo_probe = (
+            "import runpy, sys\n"
+            f"repo_root = {str(repo_root)!r}\n"
+            "sys.path = [p for p in sys.path if p != repo_root]\n"
+            f"ns = runpy.run_path({str(turbo_script)!r}, run_name='turbo_standalone_probe')\n"
+            "assert repo_root in sys.path, 'repo root missing from sys.path'\n"
+            "assert 'scripts.ci._release_train_turbo_helpers' in sys.modules\n"
+            "assert callable(ns['_turbo_helpers'].run_pre_cycle_governance_hooks)\n"
+            "print('OK_TURBO')\n"
+        )
+        proc2 = subprocess.run(
+            [sys.executable, "-c", turbo_probe],
+            cwd=tempfile.gettempdir(),
+            env=clean_env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(proc2.returncode, 0, f"stdout={proc2.stdout!r} stderr={proc2.stderr!r}")
+        self.assertIn("OK_TURBO", proc2.stdout)
 
 if __name__ == "__main__":
     unittest.main()
