@@ -383,8 +383,11 @@ def _eject_rejected_and_rebuild_staging(
     ejected: List[Dict[str, Any]],
 ) -> Tuple[str, List[CandidatePR], List[int], bool]:
     """Eject rejected surviving PRs, rebuild staging atomically, and re-verify required CI."""
-    if getattr(approval_decision, "unknown_owners", ()) and not getattr(approval_decision, "rejected_owners", ()):
-        # System/protocol BUG (verdict=UNKNOWN): fail-closed without blaming/ejecting PR authors.
+    if getattr(approval_decision, "is_bug", False) and (
+        getattr(approval_decision, "batch_block", False)
+        or not getattr(approval_decision, "rejected_owners", ())
+    ):
+        # System/protocol BUG (verdict=UNKNOWN or conflicting batch_block): fail-closed without ejecting PR authors.
         return last_good_sha, surviving_prs, accepted, False
     surviving_nums = {p.number for p in surviving_prs}
     integrated_nums = {p.number for p in integrated_prs}

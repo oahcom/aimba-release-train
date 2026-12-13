@@ -117,17 +117,18 @@ class OwnerReviewOutcome:
     bug_diagnostics: tuple[dict[str, Any], ...] = ()
 
     def __post_init__(self) -> None:
-        if not self.verdict:
+        raw_verdict = self.verdict
+        if not raw_verdict:
             if self.status == "passed":
-                derived = VERDICT_APPROVE
+                raw_verdict = VERDICT_APPROVE
             elif self.status == "changes_requested":
-                derived = VERDICT_REJECT
+                raw_verdict = VERDICT_REJECT
             else:
-                derived = VERDICT_UNKNOWN
-            object.__setattr__(self, "verdict", derived)
-        if not self.verdict_classification:
-            _, cls, _ = classify_verdict(self.verdict)
-            object.__setattr__(self, "verdict_classification", cls)
+                raw_verdict = VERDICT_UNKNOWN
+        norm_verdict, norm_cls, _ = classify_verdict(raw_verdict)
+        object.__setattr__(self, "verdict", norm_verdict)
+        if not self.verdict_classification or norm_verdict == VERDICT_UNKNOWN:
+            object.__setattr__(self, "verdict_classification", norm_cls)
 
     @property
     def is_bug(self) -> bool:
@@ -691,7 +692,7 @@ def evaluate_pr_owner_gate(
             return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="attempt_already_recorded", run_number=1)
         try:
             outcome = _invoke_review()
-            if outcome.status == "unknown_bug" or outcome.verdict == VERDICT_UNKNOWN:
+            if outcome.status == "unknown_bug" or outcome.is_bug:
                 if outcome.status not in ("unknown_bug", "passed", "changes_requested"):
                     raise ValueError(f"Invalid owner review outcome status: {outcome.status!r}")
                 diags = outcome.bug_diagnostics or (
@@ -792,7 +793,7 @@ def evaluate_pr_owner_gate(
                 return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="attempt_already_recorded", run_number=2)
             try:
                 outcome = _invoke_review()
-                if outcome.status == "unknown_bug" or outcome.verdict == VERDICT_UNKNOWN:
+                if outcome.status == "unknown_bug" or outcome.is_bug:
                     if outcome.status not in ("unknown_bug", "passed", "changes_requested"):
                         raise ValueError(f"Invalid owner review outcome status: {outcome.status!r}")
                     diags = outcome.bug_diagnostics or (
@@ -954,7 +955,27 @@ def scan_release_prs_for_owner_gate(
             )
         except Exception as exc:
             print(f"[owner-gate] WARNING: PR #{pr_number} unexpected error: {exc}", file=sys.stderr)
-            act = PRGateAction(pr_number=pr_number, head_sha=str(pr.get("headRefOid") or "").lower(), action="error", detail=str(exc))
+            head_sha = str(pr.get("headRefOid") or "").lower()
+            bug_code = classify_unknown_bug_code(str(exc))
+            diag = build_unknown_bug_diagnostic(
+                owner="",
+                pr_number=pr_number,
+                release_sha=head_sha,
+                phase="pr_owner_gate",
+                reason=str(exc),
+                bug_code=bug_code,
+            )
+            act = PRGateAction(
+                pr_number=pr_number,
+                head_sha=head_sha,
+                action="error",
+                detail=str(exc),
+                verdict=VERDICT_UNKNOWN,
+                verdict_classification=VERDICT_CLASSIFICATION_BUG,
+                is_bug=True,
+                bug_code=bug_code,
+                bug_diagnostics=(diag,),
+            )
         if pr_dispatched:
             dispatched += 1
         actions.append(act)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -17,10 +18,12 @@ _REPO_ROOT = str(Path(__file__).resolve().parents[2])
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
+from scripts.ci import _release_approval_verdict as rav
 from scripts.ci import _release_train_turbo_helpers as turbo_helpers
 from scripts.ci import pr_preflight_cli
 from scripts.ci import release_approval as ra
 from scripts.ci import release_train_owner_dispatch as owner_dispatch
+from scripts.ci import release_train_owner_gate as owner_gate
 from scripts.ci import release_train_owner_rejection as owner_rejection
 from scripts.ci import release_train_pr_owner_gate as gate
 from scripts.ci import release_train_status as rts
@@ -459,6 +462,95 @@ class TestPreflightAndOwnerGateTriState(unittest.TestCase):
         self.assertIn("verdict=UNKNOWN", stderr_buf.getvalue())
         self.assertIn("classification=bug", stderr_buf.getvalue())
 
+    def test_owner_review_outcome_canonicalizes_invalid_verdict_and_blocks_bypass(self) -> None:
+        bad_verdict = gate.OwnerReviewOutcome(status="passed", verdict="MAYBE", summary="bogus")
+        self.assertEqual(bad_verdict.verdict, "UNKNOWN")
+        self.assertEqual(bad_verdict.verdict_classification, "bug")
+        self.assertTrue(bad_verdict.is_bug)
+
+        diag_outcome = gate.OwnerReviewOutcome(
+            status="passed",
+            verdict="APPROVE",
+            summary="had bug diagnostic",
+            bug_diagnostics=({"bug_code": "injected_protocol_bug", "reason": "bad"},),
+        )
+        self.assertTrue(diag_outcome.is_bug)
+
+        for label, outcome in (("invalid_verdict", bad_verdict), ("bug_diagnostics", diag_outcome)):
+            with self.subTest(case=label):
+                posted: list[str] = []
+                stderr_buf = io.StringIO()
+                with tempfile.TemporaryDirectory() as td:
+                    state_path = Path(td) / "attempts.json"
+                    with redirect_stderr(stderr_buf):
+                        act = gate.evaluate_pr_owner_gate(
+                            "oahcom/AiMemoryBrainArchitecture",
+                            _make_pr(4201),
+                            comments=[],
+                            trusted_logins=frozenset({"oahcom"}),
+                            attempt_state_path=state_path,
+                            run_owner_review_fn=lambda *_a, **_k: outcome,
+                            post_comment_fn=lambda _r, _n, body: posted.append(body),
+                        )
+                self.assertEqual(act.action, "protocol_bug")
+                self.assertEqual(act.status, "unknown_bug")
+                self.assertEqual(act.verdict, "UNKNOWN")
+                self.assertEqual(act.verdict_classification, "bug")
+                self.assertTrue(act.is_bug)
+                self.assertEqual(posted, [])
+
+                # Also verify Run 2 cannot bypass when a retry trigger is present.
+                posted_r2: list[str] = []
+                run1_receipt = {
+                    "author": {"login": "oahcom"},
+                    "createdAt": "2026-12-14T00:00:00Z",
+                    "body": gate._build_receipt_comment(1, SHA_HEAD, "changes_requested", "prior reject"),
+                }
+                retry_comment = {
+                    "author": {"login": "oahcom"},
+                    "createdAt": "2026-12-14T00:05:00Z",
+                    "body": "/owner-review",
+                }
+                with tempfile.TemporaryDirectory() as td:
+                    state_path = Path(td) / "attempts.json"
+                    with redirect_stderr(io.StringIO()):
+                        act2 = gate.evaluate_pr_owner_gate(
+                            "oahcom/AiMemoryBrainArchitecture",
+                            _make_pr(4202),
+                            comments=[run1_receipt, retry_comment],
+                            trusted_logins=frozenset({"oahcom"}),
+                            attempt_state_path=state_path,
+                            run_owner_review_fn=lambda *_a, **_k: outcome,
+                            post_comment_fn=lambda _r, _n, body: posted_r2.append(body),
+                        )
+                self.assertEqual(act2.action, "protocol_bug")
+                self.assertEqual(act2.status, "unknown_bug")
+                self.assertEqual(act2.verdict, "UNKNOWN")
+                self.assertTrue(act2.is_bug)
+                self.assertEqual(posted_r2, [])
+
+    def test_scan_outer_exception_populates_unknown_bug_metadata(self) -> None:
+        def _boom_comments(_repo: str, _pr_number: int) -> list[dict[str, Any]]:
+            raise RuntimeError("gh api unreachable")
+
+        with tempfile.TemporaryDirectory() as td, redirect_stderr(io.StringIO()):
+            actions = gate.scan_release_prs_for_owner_gate(
+                "oahcom/AiMemoryBrainArchitecture",
+                trusted_logins=frozenset({"oahcom"}),
+                attempt_state_path=Path(td) / "attempts.json",
+                list_prs_fn=lambda _r, _b: [_make_pr(4205)],
+                get_comments_fn=_boom_comments,
+            )
+        self.assertEqual(len(actions), 1)
+        act = actions[0]
+        self.assertEqual(act.action, "error")
+        self.assertEqual(act.verdict, "UNKNOWN")
+        self.assertEqual(act.verdict_classification, "bug")
+        self.assertTrue(act.is_bug)
+        self.assertTrue(act.bug_code)
+        self.assertEqual(len(act.bug_diagnostics), 1)
+        self.assertEqual(act.bug_diagnostics[0]["pr_number"], 4205)
+
 
 class TestDownstreamConsumersTriState(unittest.TestCase):
     def test_owner_rejection_rejects_unknown_verdict_fail_closed(self) -> None:
@@ -552,6 +644,104 @@ class TestDownstreamConsumersTriState(unittest.TestCase):
         self.assertTrue(summary["owner_gate"][0]["is_bug"])
         self.assertEqual(summary["owner_gate"][0]["bug_code"], "missing_approval_block")
         self.assertIn("ERROR [PROTOCOL_BUG]", stderr_buf.getvalue())
+
+    def test_release_train_status_clean_package_import_in_isolated_subprocess(self) -> None:
+        env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+        code = (
+            "from scripts.ci import release_train_status as rts; "
+            "from scripts.ci import release_approval as ra; "
+            "d = ra.ApprovalGateDecision("
+            "approved=False, reason='Missing required release approval(s): J', "
+            "missing_owners=('J',), verdict='UNKNOWN', verdict_classification='bug'); "
+            "st, blk, rsn = rts.classify_execute_outcome("
+            "promoted=False, main_sha='1'*40, last_good_sha='2'*40, "
+            "approval_decision=d, ejected=[]); "
+            "assert st == 'blocked' and blk is True and '[PROTOCOL_BUG verdict=UNKNOWN]' in rsn, (st, blk, rsn); "
+            "print('OK')"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            cwd=_REPO_ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout!r} stderr={proc.stderr!r}")
+        self.assertEqual(proc.stdout.strip(), "OK")
+
+    def test_eject_skips_pr_ejection_on_conflict_bug_with_batch_block(self) -> None:
+        conflict_dec = ra.ApprovalGateDecision(
+            approved=False,
+            reason="Owner A conflicting verdicts (APPROVE + REJECT); fail-closed",
+            rejected_owners=("A",),
+            rejected_prs=(101,),
+            batch_block=True,
+            verdict="UNKNOWN",
+            verdict_classification="bug",
+            bug_diagnostics=({"bug_code": "conflicting_approval_blocks", "owner": "A"},),
+        )
+        self.assertTrue(conflict_dec.is_bug)
+        self.assertIn("[PROTOCOL_BUG verdict=UNKNOWN]", rav.format_approval_blocking_reason(conflict_dec))
+
+        gh = mock.MagicMock()
+        pr = owner_gate.CandidatePR(
+            number=101,
+            title="Test PR",
+            head_sha=SHA_HEAD,
+            created_at="2026-12-14T00:00:00Z",
+            is_draft=False,
+            labels=["ready-for-release"],
+            comments=[],
+        )
+        ejected: list[dict[str, Any]] = []
+        sha, surviving, accepted, rebuilt = owner_gate._eject_rejected_and_rebuild_staging(
+            gh,
+            tmpdir="/tmp",
+            integration_base_sha=SHA_BASE,
+            last_good_sha=SHA_HEAD,
+            today_branch="release/2026-12-14",
+            staging_branch="release/2026-12-14-staging",
+            integrated_prs=[],
+            surviving_prs=[pr],
+            accepted=[101],
+            active_required=[],
+            timeout_per_pr=10,
+            approval_decision=conflict_dec,
+            push_staging_fn=lambda: None,
+            wait_for_checks_fn=lambda *_a, **_k: (True, []),
+            ejected=ejected,
+        )
+        self.assertEqual(sha, SHA_HEAD)
+        self.assertEqual([p.number for p in surviving], [101])
+        self.assertEqual(accepted, [101])
+        self.assertFalse(rebuilt)
+        self.assertEqual(ejected, [])
+        gh.eject_pr.assert_not_called()
+
+    def test_format_approval_blocking_reason_tags_all_bugs_not_business_reject(self) -> None:
+        missing_dec = ra.ApprovalGateDecision(
+            approved=False,
+            reason="Missing required release approval(s): J",
+            missing_owners=("J",),
+            verdict="UNKNOWN",
+            verdict_classification="bug",
+        )
+        self.assertEqual(
+            rav.format_approval_blocking_reason(missing_dec),
+            "[PROTOCOL_BUG verdict=UNKNOWN] Missing required release approval(s): J",
+        )
+        reject_dec = ra.ApprovalGateDecision(
+            approved=False,
+            reason="Rejected by owner(s): A",
+            rejected_owners=("A",),
+            verdict="REJECT",
+            verdict_classification="business_reject",
+        )
+        self.assertEqual(
+            rav.format_approval_blocking_reason(reject_dec),
+            "Rejected by owner(s): A",
+        )
 
 
 if __name__ == "__main__":

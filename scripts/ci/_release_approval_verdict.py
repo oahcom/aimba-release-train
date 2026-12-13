@@ -170,7 +170,7 @@ class ApprovalGateDecision:
                 derived_verdict = VERDICT_APPROVE
             elif self.unknown_owners or self.bug_diagnostics:
                 derived_verdict = VERDICT_UNKNOWN
-            elif self.rejected_owners and not self.missing_owners:
+            elif (self.rejected_owners or self.rejected_prs) and not self.missing_owners:
                 derived_verdict = VERDICT_REJECT
             else:
                 derived_verdict = VERDICT_UNKNOWN
@@ -460,7 +460,6 @@ def format_approval_blocking_reason(approval_decision: Any) -> str:
     raw_reason = str(getattr(approval_decision, "reason", "") or "owner approval denied")
     if (
         getattr(approval_decision, "is_bug", False)
-        and getattr(approval_decision, "unknown_owners", ())
         and "PROTOCOL_BUG" not in raw_reason
         and "verdict=UNKNOWN" not in raw_reason
     ):
