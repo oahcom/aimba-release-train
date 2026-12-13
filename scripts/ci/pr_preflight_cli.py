@@ -584,7 +584,7 @@ def dispatch_preflight_prompts(
         abort_event.set()
         for f in fut_to_key:
             f.cancel()
-        pool.shutdown(wait=False, cancel_futures=True)
+        pool.shutdown(wait=True, cancel_futures=True)
         raise
     finally:
         if not aborted:

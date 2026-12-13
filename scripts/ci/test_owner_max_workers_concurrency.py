@@ -237,6 +237,42 @@ class TestOwnerMaxWorkersConcurrency(unittest.TestCase):
             pids = self._wait_for_pid_files(pid_dir, 2)
             self._assert_pids_terminated(pids)
 
+    def test_dispatch_preflight_prompts_worker_timeout_cancels_peer_and_reaps_before_return(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pid_dir = Path(tmp)
+            # pB ignores SIGTERM briefly (0.3s) so pool.shutdown(wait=False) would leave it alive at return.
+            child_script = (
+                "import os, pathlib, signal, sys, time; "
+                "tag = sys.stdin.read().strip(); "
+                "signal.signal(signal.SIGTERM, (lambda s, f: (time.sleep(0.3), sys.exit(0))) if tag == 'pB' else signal.SIG_DFL); "
+                f"pathlib.Path({str(pid_dir)!r}, tag + '.pid').write_text(str(os.getpid())); "
+                "time.sleep(60)"
+            )
+            eval_cmd = f"{sys.executable} -c {child_script!r}"
+            plan = {
+                "base_sha": "a" * 40,
+                "head_sha": "b" * 40,
+                "chief_owner": "A",
+                "prompts": {
+                    "owner_B": {"prompt": "pB"},
+                    "owner_C": {"prompt": "pC"},
+                },
+            }
+            t0 = time.monotonic()
+            with self.assertRaises(subprocess.TimeoutExpired):
+                pr_preflight_cli.dispatch_preflight_prompts(
+                    plan,
+                    eval_cmd=eval_cmd,
+                    timeout_seconds=1,
+                    max_workers=2,
+                )
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 8.0)
+            pids = self._wait_for_pid_files(pid_dir, 2, timeout=0.5)
+            for pid in pids:
+                with self.assertRaises(ProcessLookupError, msg=f"child {pid} still alive at return boundary"):
+                    os.kill(pid, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

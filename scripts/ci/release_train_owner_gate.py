@@ -464,9 +464,7 @@ def run_owner_approval_gate(
     chief_owner = "A"
 
     owners_cfg = ra.load_release_owners_from_git(Path(tmpdir), main_sha)
-    eff_owner_max_workers = (
-        resolve_owner_max_workers() if owner_max_workers is None else int(owner_max_workers)
-    )
+    eff_owner_max_workers = resolve_owner_max_workers() if owner_max_workers is None else int(owner_max_workers)
     src_release_branch = today_branch if partial_batch else None
     max_approval_rounds = max(1, len(surviving_prs) + 1)
     for _round in range(max_approval_rounds):
