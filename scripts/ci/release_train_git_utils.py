@@ -254,6 +254,36 @@ def _read_head_hex40(run_git: Callable[[Sequence[str]], Any]) -> str:
     return ""
 
 
+def _is_missing_ancestor_cherry_pick_conflict(
+    sha: str,
+    run_git: Callable[[Sequence[str]], Any],
+) -> bool:
+    """Return True iff cherry-pick failed due to omitted release ancestors, not a real HEAD conflict."""
+    parent_proc = run_git(["rev-parse", "--verify", "--quiet", f"{sha}^1"])
+    if getattr(parent_proc, "returncode", 1) != 0:
+        return False
+    parent_sha = str(getattr(parent_proc, "stdout", "") or "").strip()
+    if not parent_sha:
+        return False
+    anc_proc = run_git(["merge-base", "--is-ancestor", parent_sha, "HEAD"])
+    if getattr(anc_proc, "returncode", 1) != 1:
+        return False
+    unmerged_proc = run_git(["diff", "--name-only", "--diff-filter=U"])
+    if getattr(unmerged_proc, "returncode", 1) != 0:
+        return False
+    unmerged_files = {
+        ln.strip() for ln in str(getattr(unmerged_proc, "stdout", "") or "").splitlines() if ln.strip()
+    }
+    if not unmerged_files:
+        return False
+    mt_conflict, mt_files = merge_tree_conflicts("HEAD", sha, run_git)
+    if mt_conflict is None:
+        return False
+    if not mt_conflict:
+        return True
+    return not bool(unmerged_files & set(mt_files))
+
+
 def _replay_one_commit(
     item: Mapping[str, Any],
     run_git: Callable[[Sequence[str]], Any],
@@ -288,7 +318,15 @@ def _replay_one_commit(
         skip = run_git(["cherry-pick", "--skip"])
         if getattr(skip, "returncode", 1) == 0:
             return "skipped_empty", None
+    missing_ancestor = _is_missing_ancestor_cherry_pick_conflict(sha, run_git)
     run_git(["cherry-pick", "--abort"])
+    if missing_ancestor:
+        return "failed", {
+            "number": number,
+            "commit": sha,
+            "reason": "cherry_pick_blocked_by_missing_ancestor",
+            "transient": True,
+        }
     return "failed", {
         "number": number,
         "commit": sha,
