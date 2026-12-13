@@ -370,5 +370,38 @@ class TestOwnerGateStateMachineAndContracts(unittest.TestCase):
             self.assertEqual(len(ai_calls), 2)
 
 
+    def test_corrupt_attempt_state_fails_closed_and_non_int_run_and_oserror_cleans_label(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            corrupt_path = Path(td) / "corrupt.json"
+            corrupt_path.write_text("{not valid json", encoding="utf-8")
+            ai_calls: list[int] = []
+            act = gate.evaluate_pr_owner_gate(
+                "oahcom/AiMemoryBrainArchitecture", _make_pr(410, head_sha=SHA_A),
+                comments=[], trusted_logins=frozenset({"oahcom"}), attempt_state_path=corrupt_path,
+                run_owner_review_fn=lambda *_a, **_k: (ai_calls.append(1), gate.OwnerReviewOutcome("passed"))[1],
+            )
+            self.assertEqual(act.action, "attempt_already_recorded")
+            self.assertEqual(ai_calls, [])
+
+            # Non-integer run field in state file must NOT crash.
+            bad_run_path = Path(td) / "bad_run.json"
+            bad_run_path.write_text(json.dumps({"oahcom/aimemorybrainarchitecture#411": [{"run": "oops", "head": SHA_A}]}), encoding="utf-8")
+            self.assertTrue(gate._try_reserve_attempt(bad_run_path, "oahcom/AiMemoryBrainArchitecture", 411, 1, SHA_A))
+
+            # Run 2: OSError from _try_reserve_attempt MUST still clean owner-review-retry in finally!
+            removed: list[int] = []
+            pr_run2 = _make_pr(412, head_sha=SHA_B, labels=[gate.RETRY_LABEL])
+            comments_run2 = [_comment(gate.format_owner_gate_receipt(1, SHA_A, "changes_requested"))]
+            with mock.patch.object(gate, "_try_reserve_attempt", side_effect=OSError("read-only fs")):
+                with self.assertRaises(OSError):
+                    gate.evaluate_pr_owner_gate(
+                        "oahcom/AiMemoryBrainArchitecture", pr_run2,
+                        comments=comments_run2, trusted_logins=frozenset({"oahcom"}),
+                        attempt_state_path=Path(td) / "ro.json",
+                        remove_retry_label_fn=lambda _r, n: removed.append(n),
+                    )
+            self.assertEqual(removed, [412])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -352,7 +352,7 @@ class TestMainSyncLogic(unittest.TestCase):
         self.assertTrue(author_email.endswith("@users.noreply.github.com"))
         self.assertNotIn(".local", author_email)
         # P2-1: Non-routable or empty AIMBA_SYNC_GIT_EMAIL MUST raise ValueError fail-closed!
-        for bad_email in ("", "   ", "not-an-email", "bot@aimba.local", "x@y.invalid", "x@dev.localhost"):
+        for bad_email in ("", "   ", "not-an-email", "@example.com", "foo@@example.com", "foo bar@example.com", "bot@aimba.local", "x@y.invalid", "x@dev.localhost"):
             with mock.patch.dict("os.environ", {"AIMBA_SYNC_GIT_EMAIL": bad_email}):
                 with self.assertRaises(ValueError):
                     msync._create_linear_sync_commit(self.work, release_sha=rel_sha, main_sha=main_sha, active_release_branch="release/2026-12-13")
@@ -393,6 +393,21 @@ class TestMainSyncLogic(unittest.TestCase):
         )
         self.assertEqual(res.action, "snapshot_drifted")
         self.assertEqual(pushed, [])
+
+
+    def test_phase2_script_direct_import_without_pythonpath(self) -> None:
+        # P1-1: Running release_train_phase2 directly with NO PYTHONPATH must NOT raise ModuleNotFoundError!
+        env = {k: v for k, v in subprocess.os.environ.items() if k != "PYTHONPATH"}
+        code = (
+            "import sys; sys.path.insert(0, 'scripts/ci'); "
+            "import release_train_phase2 as p2; "
+            "from release_train_git_utils import has_synced_main_trailer; "
+            "from release_train_main_sync import _default_verify_commit_trusted; "
+            "from release_train_pr_owner_gate import resolve_trusted_logins; "
+            "assert callable(has_synced_main_trailer) and callable(_default_verify_commit_trusted) and bool(resolve_trusted_logins())"
+        )
+        proc = subprocess.run([sys.executable, "-c", code], cwd=_REPO_ROOT, env=env, capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, msg=f"stderr={proc.stderr}")
 
 
 if __name__ == "__main__":

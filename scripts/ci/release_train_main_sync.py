@@ -23,6 +23,9 @@ _REPO_ROOT = str(Path(__file__).resolve().parents[2])
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
+sys.modules.setdefault("release_train_main_sync", sys.modules[__name__])
+sys.modules.setdefault("scripts.ci.release_train_main_sync", sys.modules[__name__])
+
 from scripts.ci._release_train_integration_helpers import _is_valid_release_branch_date
 from scripts.ci.release_train_common import parse_ordered_status_check_rollup
 from scripts.ci.release_train_git_utils import (
@@ -367,10 +370,11 @@ _FORBIDDEN_EMAIL_TLDS = (".local", ".invalid", ".localhost")
 
 def _validate_sync_git_email(email: str) -> str:
     clean = (email or "").strip()
-    if not clean or "@" not in clean:
+    if not clean or clean.count("@") != 1 or any(ch.isspace() for ch in clean):
         raise ValueError(f"Invalid AIMBA_SYNC_GIT_EMAIL: {email!r}")
-    domain = clean.rsplit("@", 1)[1].strip().lower()
-    if not domain or domain == "localhost" or any(domain.endswith(suf) for suf in _FORBIDDEN_EMAIL_TLDS):
+    local, domain = clean.split("@", 1)
+    domain = domain.lower()
+    if not local or not domain or domain == "localhost" or any(domain.endswith(suf) for suf in _FORBIDDEN_EMAIL_TLDS):
         raise ValueError(f"Refusing non-routable AIMBA_SYNC_GIT_EMAIL: {email!r}")
     return clean
 

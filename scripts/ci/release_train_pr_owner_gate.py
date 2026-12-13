@@ -13,7 +13,7 @@ Enforces the hard 2-run Owner review cap on open, non-draft PRs targeting `relea
 from __future__ import annotations
 
 import datetime as dt
-import inspect, json, os, re, subprocess, sys, tempfile
+import fcntl, inspect, json, os, re, subprocess, sys, tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -21,6 +21,9 @@ from typing import Any, Callable, Mapping, Sequence
 _REPO_ROOT = str(Path(__file__).resolve().parents[2])
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
+
+sys.modules.setdefault("release_train_pr_owner_gate", sys.modules[__name__])
+sys.modules.setdefault("scripts.ci.release_train_pr_owner_gate", sys.modules[__name__])
 
 from scripts.ci import pr_preflight_cli
 from scripts.ci._release_train_integration_helpers import _is_valid_release_branch_date
@@ -393,14 +396,11 @@ def default_attempt_state_path() -> Path:
     return Path(state_dir) / DEFAULT_ATTEMPT_STATE_FILENAME
 
 
-def _load_attempt_state(path: Path) -> dict[str, list[dict[str, Any]]]:
-    if not path.exists():
-        return {}
+def _entry_run_int(val: Any) -> int:
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
-    return raw if isinstance(raw, dict) else {}
+        return int(val)
+    except (TypeError, ValueError):
+        return 0
 
 
 def _save_attempt_state_atomic(path: Path, data: Mapping[str, Any]) -> None:
@@ -420,28 +420,45 @@ def _save_attempt_state_atomic(path: Path, data: Mapping[str, Any]) -> None:
         raise
 
 
-def _attempt_blocked(path: Path | None, repo: str, pr_number: int, run_number: int, head_sha: str) -> bool:
+def _try_reserve_attempt(path: Path | None, repo: str, pr_number: int, run_number: int, head_sha: str) -> bool:
+    """Atomically check-and-reserve an attempt under flock; fail-closed (False) on corrupt state."""
     if path is None:
-        return False
-    entries = _load_attempt_state(path).get(f"{repo.lower()}#{pr_number}", [])
-    if not isinstance(entries, list):
-        return False
-    if len(entries) >= MAX_OWNER_GATE_RUNS:
         return True
-    return any(isinstance(e, Mapping) and int(e.get("run") or 0) == run_number and str(e.get("head") or "").lower() == head_sha for e in entries)
-
-
-def _record_attempt(path: Path | None, repo: str, pr_number: int, run_number: int, head_sha: str) -> None:
-    if path is None:
-        return
-    state = _load_attempt_state(path)
-    key = f"{repo.lower()}#{pr_number}"
-    entries = state.get(key)
-    if not isinstance(entries, list):
-        entries = []
-    entries.append({"run": run_number, "head": head_sha})
-    state[key] = entries
-    _save_attempt_state_atomic(path, state)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = Path(f"{path}.lock")
+    with open(lock_path, "a+", encoding="utf-8") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        try:
+            state: dict[str, Any] = {}
+            if path.exists():
+                try:
+                    raw = json.loads(path.read_text(encoding="utf-8"))
+                except json.JSONDecodeError as exc:
+                    print(f"[owner-gate] WARNING: corrupt attempt state {path} (fail-closed): {exc}", file=sys.stderr)
+                    return False
+                if not isinstance(raw, dict):
+                    print(f"[owner-gate] WARNING: invalid attempt state root in {path} (fail-closed)", file=sys.stderr)
+                    return False
+                state = raw
+            key = f"{repo.lower()}#{pr_number}"
+            raw_entries = state.get(key)
+            if raw_entries is None:
+                entries: list[Any] = []
+            elif isinstance(raw_entries, list):
+                entries = raw_entries
+            else:
+                print(f"[owner-gate] WARNING: invalid attempt entries for {key} in {path} (fail-closed)", file=sys.stderr)
+                return False
+            if len(entries) >= MAX_OWNER_GATE_RUNS:
+                return False
+            if any(isinstance(e, Mapping) and _entry_run_int(e.get("run")) == run_number and str(e.get("head") or "").lower() == head_sha for e in entries):
+                return False
+            entries.append({"run": run_number, "head": head_sha})
+            state[key] = entries
+            _save_attempt_state_atomic(path, state)
+            return True
+        finally:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
 
 
 def _safe_remove_retry_label(remove_retry_label_fn: Callable[[str, int], None], repo: str, pr_number: int) -> None:
@@ -475,9 +492,8 @@ def evaluate_pr_owner_gate(
     latest = receipts[-1] if receipts else None
 
     if run_count == 0:
-        if _attempt_blocked(attempt_state_path, repo, pr_number, 1, head_sha):
+        if not _try_reserve_attempt(attempt_state_path, repo, pr_number, 1, head_sha):
             return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="attempt_already_recorded", run_number=1)
-        _record_attempt(attempt_state_path, repo, pr_number, 1, head_sha)
         try:
             outcome = run_owner_review_fn(repo, pr, eval_cmd=eval_cmd, repo_root=repo_root)
         except Exception as exc:
@@ -498,11 +514,9 @@ def evaluate_pr_owner_gate(
     if run_count == 1:
         if not has_explicit_retry_trigger(pr, comments, after_receipt=latest, trusted_logins=trusted_logins):
             return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="awaiting_explicit_retry", run_number=1, status=latest.status)
-        if _attempt_blocked(attempt_state_path, repo, pr_number, 2, head_sha):
-            _safe_remove_retry_label(remove_retry_label_fn, repo, pr_number)
-            return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="attempt_already_recorded", run_number=2)
-        _record_attempt(attempt_state_path, repo, pr_number, 2, head_sha)
         try:
+            if not _try_reserve_attempt(attempt_state_path, repo, pr_number, 2, head_sha):
+                return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="attempt_already_recorded", run_number=2)
             try:
                 outcome = run_owner_review_fn(repo, pr, eval_cmd=eval_cmd, repo_root=repo_root)
             except Exception as exc:
