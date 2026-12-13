@@ -76,6 +76,7 @@ class ReleaseTrainDispatcherProvenanceTests(unittest.TestCase):
                 labels=[READY_LABEL],
                 checks={c: "success" for c in REQUIRED_CHECKS},
                 comments=[_ev_comment(pr_sha, w=w_sid, r1=r1_sid, r2=r2_sid)],
+                closing_issues=[9303],
             )
             db = root / "work-items-r15a.sqlite3"
             con = sqlite3.connect(str(db))
