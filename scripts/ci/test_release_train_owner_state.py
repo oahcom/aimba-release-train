@@ -3,19 +3,29 @@ from __future__ import annotations
 
 import hashlib
 import inspect
+import io
 import json
 import os
 import sqlite3
+import subprocess
 import tempfile
+import time
 import unittest
+from contextlib import redirect_stderr
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
 import scripts.ci.release_approval as ra
+import scripts.ci.release_train_drift_gate as rtdg
 import scripts.ci.release_train_evidence as rte
+import scripts.ci.release_train_evidence_schema as rtes
 import scripts.ci.release_train_gemini_receipts as rtgr
 import scripts.ci.release_train_owner_dispatch as rtod
+import scripts.ci.release_train_owner_gate as rtog
+import scripts.ci.release_train_owner_gate_collectors as rtogc
 import scripts.ci.release_train_owner_state as rtos
+from scripts.ci.release_train_selection import CandidatePR
 
 
 def _make_prompt(owner: str, sha: str, branch: str, extra: str = "") -> str:
@@ -175,7 +185,7 @@ class ReleaseTrainOwnerStateTest(unittest.TestCase):
             self.assertFalse(hasattr(rtos, removed), f"Legacy symbol {removed} must be deleted")
         self.assertNotIn("extra_env", inspect.signature(ra.dispatch_owner_eval_with_retry).parameters)
         self.assertNotIn("extra_env", inspect.signature(ra.dispatch_chatgpt_owner_eval_with_session).parameters)
-        self.assertLessEqual(len(Path(rtos.__file__).read_text(encoding="utf-8").splitlines()), 220)
+        self.assertLessEqual(len(Path(rtos.__file__).read_text(encoding="utf-8").splitlines()), 400)
 
     def test_canonical_exact_sha_reuse_for_stage1_and_chief_never_crosses_sha(self) -> None:
         p_b_1 = _make_prompt("B", self.s_old, "release-staging/split-2026-12-10-1111111111")

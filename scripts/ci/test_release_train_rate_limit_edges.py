@@ -4,13 +4,20 @@ from __future__ import annotations
 
 import json
 import os
+import sys
+import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
+import scripts.ci.gh_transient_retry as gtr
+import scripts.ci.gh_transient_retry_helpers as gtr_helpers
 from scripts.ci.gh_transient_retry import (
     _format_reset_utc,
     check_github_rate_limit_budget,
     parse_rate_limit_info,
+    run_git_clone_with_retry,
+    run_with_transient_retry,
 )
 
 
@@ -95,6 +102,86 @@ class RateLimitEdgeTests(unittest.TestCase):
             result = check_github_rate_limit_budget(lambda _cmd: ok_payload)
         self.assertTrue(result["ok"])
         self.assertEqual(result["waited_seconds"], 0.0)
+
+    def test_explicit_reexports_do_not_pollute_namespace_and_dual_alias_singleton_holds(self) -> None:
+        for leaked in ("inspect", "os", "tempfile", "parsedate_to_datetime", "Path", "dataclass"):
+            self.assertFalse(hasattr(gtr, leaked), f"Unexpected leaked helper import {leaked!r}")
+        self.assertIs(sys.modules["gh_transient_retry"], sys.modules["scripts.ci.gh_transient_retry"])
+        self.assertIs(
+            sys.modules["gh_transient_retry_helpers"],
+            sys.modules["scripts.ci.gh_transient_retry_helpers"],
+        )
+        self.assertIs(gtr.run_git_clone_with_retry, gtr_helpers.run_git_clone_with_retry)
+
+    def test_secondary_rate_limit_backoff_honors_monkeypatched_max_transient_backoff(self) -> None:
+        def _op() -> str:
+            raise RuntimeError("HTTP 403: You have exceeded a secondary rate limit")
+
+        with mock.patch.object(gtr, "DEFAULT_MAX_TRANSIENT_BACKOFF_SECONDS", 50.0):
+            with self.assertRaises(gtr.RateLimitExceededError) as ctx:
+                run_with_transient_retry(
+                    _op,
+                    attempts=2,
+                    secondary_backoff_seconds=500.0,
+                    jitter_ratio=0.0,
+                    max_rate_limit_wait_seconds=40.0,
+                    sleep_fn=lambda _s: None,
+                    log_fn=lambda _m: None,
+                )
+        self.assertEqual(ctx.exception.wait_seconds, 50.0)
+
+    def test_run_git_clone_with_retry_lazy_import_and_monkeypatch_compat(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            dest = Path(td) / "repo"
+            seen_retry_calls: list[dict[str, object]] = []
+
+            def _fake_retry(fn, **kwargs):
+                seen_retry_calls.append(kwargs)
+                return fn()
+
+            with mock.patch.object(gtr, "run_with_transient_retry", side_effect=_fake_retry):
+                out = run_git_clone_with_retry(
+                    ["clone", "https://example.invalid/repo.git", str(dest)],
+                    lambda args: (Path(args[-1]).mkdir(exist_ok=True), "cloned")[1],
+                    attempts=2,
+                )
+            self.assertEqual(out, "cloned")
+            self.assertEqual(len(seen_retry_calls), 1)
+            self.assertEqual(seen_retry_calls[0]["attempts"], 2)
+
+            # Standalone helper fallback when gh_transient_retry is absent from sys.modules
+            dest2 = Path(td) / "repo2"
+            saved = {
+                k: sys.modules.pop(k)
+                for k in ("gh_transient_retry", "scripts.ci.gh_transient_retry")
+                if k in sys.modules
+            }
+            try:
+                out2 = gtr_helpers.run_git_clone_with_retry(
+                    ["clone", "https://example.invalid/repo.git", str(dest2)],
+                    lambda args: (Path(args[-1]).mkdir(exist_ok=True), "cloned2")[1],
+                    attempts=2,
+                )
+            finally:
+                sys.modules.update(saved)
+            self.assertEqual(out2, "cloned2")
+
+            # Explicit retry_fn injection
+            dest3 = Path(td) / "repo3"
+            injected_called = False
+
+            def _injected(fn, **_kwargs):
+                nonlocal injected_called
+                injected_called = True
+                return fn()
+
+            out3 = gtr_helpers.run_git_clone_with_retry(
+                ["clone", "https://example.invalid/repo.git", str(dest3)],
+                lambda args: (Path(args[-1]).mkdir(exist_ok=True), "cloned3")[1],
+                retry_fn=_injected,
+            )
+            self.assertEqual(out3, "cloned3")
+            self.assertTrue(injected_called)
 
 
 if __name__ == "__main__":

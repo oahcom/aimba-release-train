@@ -26,8 +26,6 @@ import signal
 import subprocess
 import sys
 import time
-import urllib.error
-import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Sequence
@@ -46,6 +44,10 @@ except ImportError:
         DEFAULT_STATUS_FILE,
         tx_checkpoint_path_for_lock,
     )
+try:
+    from scripts.ci import _release_train_turbo_helpers as _turbo_helpers
+except ImportError:  # pragma: no cover
+    import _release_train_turbo_helpers as _turbo_helpers  # type: ignore[no-redef]
 
 
 def classify_retry_outcome(
@@ -62,40 +64,22 @@ def classify_retry_outcome(
     has_tx_checkpoint: bool = False,
 ) -> tuple[str, int, str]:
     """Classify a single release-train cycle into (retry_class, retry_after_seconds, blocker_kind)."""
-    if has_tx_checkpoint:
-        return "recovery_required", 0, "phase2_recovery"
-    if promoted or (main_before and main_after and main_after != main_before):
-        return "progress", 0, "none"
-    if error_type == "RateLimitExceededError":
-        retry_after = max(30, min(int(wait_seconds or 300), 3600))
-        return "blocked_transient", retry_after, "rate_limit"
-    if error_type == "CIQueueTimeoutError":
-        return "blocked_transient", 120, "ci_timeout"
-    if error_type == "IntegrationAuditBlockedError":
-        return "blocked_permanent", 300, "audit_blocked"
-    norm_status = str(status or "").strip().lower()
-    reason_l = str(blocking_reason or "").lower()
-    if norm_status == "idle":
-        return "idle", 120, "none"
-    if "lock" in reason_l and ("held" in reason_l or "contention" in reason_l or "busy" in reason_l):
-        return "blocked_transient", 60, "lock_contention"
-    if norm_status in ("failed", "aborted", "interrupted"):
-        return "fatal", 60, "infra_error"
-    if norm_status == "blocked":
-        if "owner" in reason_l or "reject" in reason_l or "approval" in reason_l:
-            return "blocked_permanent", 300, "owner_rejected"
-        if ejected:
-            return "blocked_permanent", 120, "ejected_prs"
-        if partial_batch:
-            return "progress", 0, "none"
-        return "blocked_permanent", 300, "owner_rejected"
-    return "idle", 120, "none"
+    return _turbo_helpers.classify_retry_outcome_impl(
+        status=status, promoted=promoted, main_before=main_before, main_after=main_after,
+        partial_batch=partial_batch, ejected=ejected, blocking_reason=blocking_reason,
+        error_type=error_type, wait_seconds=wait_seconds, has_tx_checkpoint=has_tx_checkpoint,
+    )
 
 CST_TZ = ZoneInfo("Asia/Shanghai")
 DEFAULT_LOCK_FILE = "/var/lib/aimba-release-train/release-train.lock"
-DEFAULT_BASELINE_DIGEST_PATH = "/var/lib/aimba-release-train/baseline_digest.md"
-BASELINE_DIGEST_MAX_AGE_SECONDS = 3600
-_HEAD_SHA_RE = re.compile(r"(?im)\bhead_sha\s*[:=]\s*`?([0-9a-f]{40})`?")
+DEFAULT_BASELINE_DIGEST_PATH = "/var/lib/aimba/baseline_digest.md"
+BASELINE_DIGEST_MAX_AGE_SECONDS = _turbo_helpers.BASELINE_DIGEST_MAX_AGE_SECONDS
+DigestCheckResult = _turbo_helpers.DigestCheckResult
+HealthCheckResult = _turbo_helpers.HealthCheckResult
+check_baseline_digest = _turbo_helpers.check_baseline_digest
+wait_for_baseline_digest = _turbo_helpers.wait_for_baseline_digest
+probe_endpoint_health = _turbo_helpers.probe_endpoint_health
+check_eval_backends_health = _turbo_helpers.check_eval_backends_health
 
 
 @dataclass(frozen=True)
@@ -114,20 +98,6 @@ class CycleOutcome:
     retry_class: str
     retry_after_seconds: int
     blocker_kind: str
-
-
-@dataclass(frozen=True)
-class DigestCheckResult:
-    ready: bool
-    reason: str
-    head_sha: str = ""
-    age_seconds: Optional[float] = None
-
-
-@dataclass(frozen=True)
-class HealthCheckResult:
-    healthy: bool
-    reason: str
 
 
 def current_cst_date(now_utc: Optional[dt.datetime] = None) -> str:
@@ -160,97 +130,7 @@ def has_pending_tx_checkpoint(lock_file: str) -> bool:
     return tx_checkpoint_path_for_lock(lock_file).is_file()
 
 
-def check_baseline_digest(
-    digest_path: Path,
-    *,
-    expected_main_sha: str,
-    max_age_seconds: int = BASELINE_DIGEST_MAX_AGE_SECONDS,
-    now_epoch: Optional[float] = None,
-) -> DigestCheckResult:
-    """Verify atomic baseline_digest.md matches expected_main_sha and is fresh (<3600s)."""
-    if not digest_path.is_file():
-        return DigestCheckResult(ready=False, reason="digest_missing")
-    try:
-        st = digest_path.stat()
-        now = time.time() if now_epoch is None else now_epoch
-        age = max(0.0, now - st.st_mtime)
-        if age >= max_age_seconds:
-            return DigestCheckResult(ready=False, reason="digest_stale", age_seconds=age)
-        text = digest_path.read_text(encoding="utf-8", errors="replace")
-    except OSError as exc:
-        return DigestCheckResult(ready=False, reason=f"digest_io_error:{exc}")
-    m = _HEAD_SHA_RE.search(text)
-    if not m:
-        return DigestCheckResult(ready=False, reason="digest_head_sha_missing", age_seconds=age)
-    found_sha = m.group(1).lower()
-    if found_sha != expected_main_sha.strip().lower():
-        return DigestCheckResult(
-            ready=False, reason="digest_head_sha_mismatch", head_sha=found_sha, age_seconds=age
-        )
-    return DigestCheckResult(ready=True, reason="ok", head_sha=found_sha, age_seconds=age)
-
-
-def wait_for_baseline_digest(
-    digest_path: Path,
-    *,
-    expected_main_sha: str,
-    timeout_seconds: int = 180,
-    poll_interval_seconds: float = 5.0,
-    sleep_fn: Callable[[float], None] = time.sleep,
-    clock_fn: Callable[[], float] = time.monotonic,
-    now_epoch_fn: Callable[[], float] = time.time,
-    stop_requested_fn: Callable[[], bool] = lambda: False,
-) -> DigestCheckResult:
-    """Bounded wait for baseline_digest.md synchronization without holding release-train.lock."""
-    deadline = clock_fn() + max(0, timeout_seconds)
-    last = check_baseline_digest(digest_path, expected_main_sha=expected_main_sha, now_epoch=now_epoch_fn())
-    while not last.ready and not stop_requested_fn():
-        remaining = deadline - clock_fn()
-        if remaining <= 0:
-            break
-        sleep_fn(min(poll_interval_seconds, remaining))
-        last = check_baseline_digest(digest_path, expected_main_sha=expected_main_sha, now_epoch=now_epoch_fn())
-    return last
-
-
-def probe_endpoint_health(url: str, *, timeout_seconds: float = 3.0) -> bool:
-    """Lightweight HTTP reachability probe (no account enumeration or cooldown duplication)."""
-    try:
-        req = urllib.request.Request(url, method="GET")
-        with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:
-            return 200 <= int(getattr(resp, "status", 200)) < 500
-    except urllib.error.HTTPError as exc:
-        return 200 <= int(exc.code) < 500
-    except Exception:
-        return False
-
-
-def check_eval_backends_health(
-    *,
-    bridge_urls: Sequence[str] = (),
-    so_mcp_url: str = "",
-    probe_fn: Callable[[str], bool] = probe_endpoint_health,
-) -> HealthCheckResult:
-    """Lightweight liveness check: at least one Gemini bridge OR so-mcp endpoint is reachable."""
-    urls = [u.strip() for u in bridge_urls if u and u.strip()]
-    mcp = (so_mcp_url or "").strip()
-    if not urls and not mcp:
-        return HealthCheckResult(healthy=True, reason="no_health_endpoints_configured")
-    bridge_ok = any(probe_fn(u) for u in urls) if urls else False
-    mcp_ok = probe_fn(mcp) if mcp else False
-    if bridge_ok or mcp_ok:
-        return HealthCheckResult(healthy=True, reason="ok")
-    return HealthCheckResult(healthy=False, reason="eval_backends_unreachable")
-
-
-VALID_RETRY_CLASSES = frozenset({
-    "idle",
-    "immediate",
-    "blocked_transient",
-    "blocked_permanent",
-    "recovery_required",
-    "fatal",
-})
+VALID_RETRY_CLASSES = _turbo_helpers.VALID_RETRY_CLASSES
 
 _HEX_SHA_RE = re.compile(r"^[0-9a-f]{40,64}$")
 
@@ -261,76 +141,26 @@ class WorkIdentityFetchError(RuntimeError):
 
 def parse_cycle_outcome(exit_code: int, stdout: str, *, lock_file: str) -> CycleOutcome:
     """Parse JSON summary emitted by single-cycle release_train.py."""
-    summary: dict[str, Any] = {}
-    text = (stdout or "").strip()
-    parse_ok = False
-    if text:
-        brace_idx = text.rfind("\n{")
-        candidate = text[brace_idx + 1 :] if brace_idx != -1 else text
-        try:
-            parsed = json.loads(candidate)
-            has_status = isinstance(parsed, dict) and isinstance(parsed.get("status"), str) and bool(parsed["status"].strip())
-            has_retry_class = isinstance(parsed, dict) and isinstance(parsed.get("retry_class"), str) and bool(parsed["retry_class"].strip())
-            if has_status or has_retry_class:
-                summary = parsed
-                parse_ok = True
-        except json.JSONDecodeError:
-            summary = {}
-
+    summary, parse_ok = _turbo_helpers.parse_cycle_summary_json(stdout)
     has_tx = has_pending_tx_checkpoint(lock_file)
     if not parse_ok:
         if has_tx:
             return CycleOutcome(
-                exit_code=exit_code,
-                summary={},
-                retry_class="recovery_required",
-                retry_after_seconds=0,
-                blocker_kind="tx_checkpoint",
+                exit_code=exit_code, summary={}, retry_class="recovery_required",
+                retry_after_seconds=0, blocker_kind="tx_checkpoint",
             )
         return CycleOutcome(
-            exit_code=exit_code,
-            summary={},
-            retry_class="blocked_transient",
-            retry_after_seconds=120,
-            blocker_kind="invalid_cycle_output",
+            exit_code=exit_code, summary={}, retry_class="blocked_transient",
+            retry_after_seconds=120, blocker_kind="invalid_cycle_output",
         )
-
-    if "retry_class" in summary and not has_tx:
-        raw_rc = str(summary["retry_class"])
-        if raw_rc not in VALID_RETRY_CLASSES or (exit_code != 0 and raw_rc == "idle"):
-            retry_class = "blocked_transient"
-            retry_after = 120
-            blocker_kind = "invalid_cycle_output"
-        else:
-            retry_class = raw_rc
-            retry_after = int(summary.get("retry_after_seconds", 120))
-            blocker_kind = str(summary.get("blocker_kind", "none"))
-    else:
-        status = str(summary.get("status") or ("failed" if exit_code == 1 else "blocked" if exit_code == 2 else "idle"))
-        retry_class, retry_after, blocker_kind = classify_retry_outcome(
-            status=status,
-            promoted=bool(summary.get("promoted")),
-            main_before=str(summary.get("main_before") or ""),
-            main_after=str(summary.get("main_after") or ""),
-            partial_batch=bool(summary.get("partial_batch")),
-            ejected=summary.get("ejected_prs") or (),
-            blocking_reason=str(summary.get("blocking_reason") or ""),
-            error_type=str(summary.get("error_type") or ""),
-            wait_seconds=summary.get("wait_seconds"),
-            has_tx_checkpoint=has_tx,
-        )
-        if exit_code != 0 and retry_class == "idle":
-            retry_class = "blocked_transient"
-            retry_after = 120
-            blocker_kind = "unexpected_exit_code"
-    return CycleOutcome(
-        exit_code=exit_code,
-        summary=summary,
-        retry_class=retry_class,
-        retry_after_seconds=max(0, retry_after),
-        blocker_kind=blocker_kind,
+    retry_class, retry_after, blocker_kind = _turbo_helpers.resolve_parsed_retry_fields(
+        exit_code, summary, has_tx=has_tx,
+        valid_retry_classes=VALID_RETRY_CLASSES, classify_fn=classify_retry_outcome,
     )
-
+    return CycleOutcome(
+        exit_code=exit_code, summary=summary, retry_class=retry_class,
+        retry_after_seconds=max(0, retry_after), blocker_kind=blocker_kind,
+    )
 
 def should_retry_immediately(
     outcome: CycleOutcome,
@@ -375,6 +205,7 @@ class TurboSupervisor:
         digest_wait_fn: Optional[Callable[[str], DigestCheckResult]] = None,
         sleep_fn: Callable[[float], None] = time.sleep,
         now_utc_fn: Callable[[], dt.datetime] = lambda: dt.datetime.now(dt.timezone.utc),
+        pre_cycle_hooks_fn: Optional[Callable[[str], Any]] = None,
     ) -> None:
         self.repo = repo
         self.release_train_cmd = tuple(release_train_cmd)
@@ -404,14 +235,18 @@ class TurboSupervisor:
         )
         self._sleep_fn = sleep_fn
         self._now_utc_fn = now_utc_fn
+        self._pre_cycle_hooks_fn = pre_cycle_hooks_fn
         self._stop_requested = False
+        self._active_proc: Optional[subprocess.Popen[str]] = None
         self._transient_streak = 0
         self._recovery_streak = 0
         self._last_blocked_identity: Optional[WorkIdentity] = None
         self._last_idle_identity: Optional[WorkIdentity] = None
 
-    def request_stop(self) -> None:
+    def request_stop(self, signum: int = signal.SIGTERM) -> None:
         self._stop_requested = True
+        proc = self._active_proc
+        _turbo_helpers.signal_process_group(proc, signum)
 
     def _sleep_interruptible(self, seconds: float) -> None:
         if seconds <= 0 or self._stop_requested:
@@ -419,9 +254,14 @@ class TurboSupervisor:
         self._sleep_fn(seconds)
 
     def _default_run_cycle(self, cmd: Sequence[str], cst_date: str) -> tuple[int, str, str]:
-        full_cmd = [*cmd, "--release-date", cst_date]
-        proc = subprocess.run(full_cmd, capture_output=True, text=True, check=False)
-        return proc.returncode, proc.stdout, proc.stderr
+        def _set_proc(p: Optional[subprocess.Popen[str]]) -> None:
+            self._active_proc = p
+
+        return _turbo_helpers.run_cycle_streaming(
+            [*cmd, "--release-date", cst_date],
+            set_active_proc=_set_proc,
+            is_stop_requested=lambda: self._stop_requested,
+        )
 
     def _default_fetch_work_identity(self, cst_date: str) -> WorkIdentity:
         branch = f"release/{cst_date}"
@@ -475,110 +315,131 @@ class TurboSupervisor:
             eligible_prs=eligible,
         )
 
-    def run_once(self) -> tuple[str, float]:
-        """Execute one supervisor decision step. Returns (action, sleep_seconds)."""
-        cst_date = current_cst_date(self._now_utc_fn())
-        has_tx = has_pending_tx_checkpoint(self.lock_file)
+    def _next_transient_delay(self) -> float:
+        self._transient_streak += 1
+        return _turbo_helpers.compute_transient_backoff(
+            self._transient_streak, self.transient_base_seconds, self.transient_max_seconds,
+        )
 
-        # Unconditional Phase 2 checkpoint override: bypass idle/blocked/health waits
-        if not has_tx:
-            health = self._health_check_fn()
-            if not health.healthy:
-                self._transient_streak += 1
-                delay = min(self.transient_base_seconds * (2 ** (self._transient_streak - 1)), self.transient_max_seconds)
-                return f"health_wait:{health.reason}", delay
-
+    def _prepare_cycle_identity(
+        self, cst_date: str, has_tx: bool,
+    ) -> tuple[Optional[WorkIdentity], Optional[tuple[str, float]]]:
+        if has_tx:
             try:
-                identity = self._fetch_work_identity_fn(cst_date)
+                return self._fetch_work_identity_fn(cst_date), None
             except WorkIdentityFetchError:
-                self._transient_streak += 1
-                delay = min(self.transient_base_seconds * (2 ** (self._transient_streak - 1)), self.transient_max_seconds)
-                return "work_identity_error", delay
-            if self._last_blocked_identity is not None and identity == self._last_blocked_identity:
-                return "wait_blocked_unchanged", self.permanent_poll_seconds
-            if self._last_idle_identity is not None and identity == self._last_idle_identity:
-                return "wait_idle_unchanged", self.idle_poll_seconds
-            self._last_blocked_identity = None
-            self._last_idle_identity = None
-        else:
-            try:
-                identity = self._fetch_work_identity_fn(cst_date)
-            except WorkIdentityFetchError:
-                identity = compute_work_identity(
-                    cst_date=cst_date, main_sha="", today_branch=f"release/{cst_date}", today_branch_sha="", eligible_prs=()
+                empty_id = compute_work_identity(
+                    cst_date=cst_date, main_sha="", today_branch=f"release/{cst_date}",
+                    today_branch_sha="", eligible_prs=(),
                 )
+                return empty_id, None
+        health = self._health_check_fn()
+        if not health.healthy:
+            return None, (f"health_wait:{health.reason}", self._next_transient_delay())
+        try:
+            identity = self._fetch_work_identity_fn(cst_date)
+        except WorkIdentityFetchError:
+            return None, ("work_identity_error", self._next_transient_delay())
+        if self._last_blocked_identity is not None and identity == self._last_blocked_identity:
+            return None, ("wait_blocked_unchanged", self.permanent_poll_seconds)
+        if self._last_idle_identity is not None and identity == self._last_idle_identity:
+            return None, ("wait_idle_unchanged", self.idle_poll_seconds)
+        self._last_blocked_identity = None
+        self._last_idle_identity = None
+        return identity, None
 
-        exit_code, stdout, _stderr = self._run_cycle_fn(self.release_train_cmd, cst_date)
-        outcome = parse_cycle_outcome(exit_code, stdout, lock_file=self.lock_file)
-        post_tx = has_pending_tx_checkpoint(self.lock_file)
-
-        if outcome.retry_class == "fatal":
-            return "fatal_exit", 0.0
-
-        if post_tx or outcome.retry_class == "recovery_required":
-            self._recovery_streak += 1
-            if self._recovery_streak > self.max_consecutive_recovery_failures:
-                return "fatal_exit", 0.0
-            return "recovery_immediate", 0.0
-        self._recovery_streak = 0
-
-        # If main advanced, wait boundedly for atomic baseline_digest.md (never holding lock)
+    def _decide_post_cycle(
+        self, outcome: CycleOutcome, identity: WorkIdentity, post_tx: bool,
+    ) -> tuple[str, float]:
         main_before = str(outcome.summary.get("main_before") or "")
         main_after = str(outcome.summary.get("main_after") or "")
         if main_before and main_after and main_after != main_before:
             self._transient_streak = 0
             self._digest_wait_fn(main_after)
             return "progress_immediate", 0.0
-
-        # Cheap eligibility rescan if partial_batch or ejected_prs
-        ejected = outcome.summary.get("ejected_prs") or ()
         try:
             post_identity = self._fetch_work_identity_fn(current_cst_date(self._now_utc_fn()))
         except WorkIdentityFetchError:
             self._last_blocked_identity = None
             self._last_idle_identity = None
-            self._transient_streak += 1
-            delay = min(self.transient_base_seconds * (2 ** (self._transient_streak - 1)), self.transient_max_seconds)
-            return "work_identity_error", delay
-        if should_retry_immediately(
-            outcome,
-            has_tx_checkpoint=post_tx,
-            remaining_eligible_prs=post_identity.eligible_prs,
-        ):
+            return "work_identity_error", self._next_transient_delay()
+        if should_retry_immediately(outcome, has_tx_checkpoint=post_tx, remaining_eligible_prs=post_identity.eligible_prs):
             self._transient_streak = 0
             return "partial_batch_immediate", 0.0
-
-        if ejected and post_identity != identity and post_identity.eligible_prs:
+        if (outcome.summary.get("ejected_prs") or ()) and post_identity != identity and post_identity.eligible_prs:
             self._transient_streak = 0
             return "ejected_rescan_immediate", 0.0
-
         if outcome.retry_class == "blocked_transient":
-            self._transient_streak += 1
+            delay = self._next_transient_delay()
             if outcome.blocker_kind == "rate_limit":
                 delay = float(max(30, min(outcome.retry_after_seconds, 3600)))
-            else:
-                delay = min(self.transient_base_seconds * (2 ** (self._transient_streak - 1)), self.transient_max_seconds)
             return f"backoff_transient:{outcome.blocker_kind}", delay
-
         self._transient_streak = 0
         if outcome.retry_class == "blocked_permanent":
             self._last_blocked_identity = post_identity
             return f"wait_blocked:{outcome.blocker_kind}", self.permanent_poll_seconds
-
         self._last_idle_identity = post_identity
         return "wait_idle", self.idle_poll_seconds
 
+    def run_once(self) -> tuple[str, float]:
+        """Execute one supervisor decision step. Returns (action, sleep_seconds)."""
+        cst_date = current_cst_date(self._now_utc_fn())
+        has_tx = has_pending_tx_checkpoint(self.lock_file)
+        if not has_tx and self._pre_cycle_hooks_fn is not None:
+            hook_res = self._pre_cycle_hooks_fn(cst_date)
+            if isinstance(hook_res, Mapping) and hook_res.get("main_sync_blocked"):
+                is_wait = hook_res.get("main_sync_wait_mode") == "waiting"
+                act = "wait_main_sync_pending" if is_wait else "wait_blocked:main_sync_blocked"
+                delay = self.idle_poll_seconds if is_wait else self.permanent_poll_seconds
+                _turbo_helpers.log_turbo_event("cycle_end", cst_date=cst_date, action=act, retry_class="blocked_transient" if is_wait else "blocked_permanent", blocker_kind="main_sync_pending" if is_wait else "main_sync_blocked", sleep_seconds=delay, exit_code="none")
+                return act, delay
+        identity, pre_result = self._prepare_cycle_identity(cst_date, has_tx)
+        if pre_result is not None or identity is None:
+            action, sleep_seconds = pre_result or ("work_identity_error", self._next_transient_delay())
+            _turbo_helpers.log_turbo_event(
+                "cycle_end", cst_date=cst_date, action=action, retry_class="none",
+                blocker_kind="none", sleep_seconds=sleep_seconds, exit_code="none",
+            )
+            return action, sleep_seconds
+        _turbo_helpers.log_turbo_event(
+            "cycle_start", cst_date=cst_date, has_tx=has_tx,
+            eligible_prs=len(identity.eligible_prs),
+        )
+        exit_code, stdout, _stderr = self._run_cycle_fn(self.release_train_cmd, cst_date)
+        outcome = parse_cycle_outcome(exit_code, stdout, lock_file=self.lock_file)
+        post_tx = has_pending_tx_checkpoint(self.lock_file)
+        if outcome.retry_class == "fatal":
+            action, sleep_seconds = "fatal_exit", 0.0
+        elif post_tx or outcome.retry_class == "recovery_required":
+            self._recovery_streak += 1
+            if self._recovery_streak > self.max_consecutive_recovery_failures:
+                action, sleep_seconds = "fatal_exit", 0.0
+            else:
+                action, sleep_seconds = "recovery_immediate", 0.0
+        else:
+            self._recovery_streak = 0
+            action, sleep_seconds = self._decide_post_cycle(outcome, identity, post_tx)
+        _turbo_helpers.log_turbo_event(
+            "cycle_end", cst_date=cst_date, action=action, retry_class=outcome.retry_class,
+            blocker_kind=outcome.blocker_kind, sleep_seconds=sleep_seconds, exit_code=outcome.exit_code,
+        )
+        return action, sleep_seconds
+
     def run_forever(self, *, max_cycles: Optional[int] = None) -> int:
         cycles = 0
+        _turbo_helpers.log_turbo_event("supervisor_start", repo=self.repo)
         while not self._stop_requested:
             action, sleep_seconds = self.run_once()
             cycles += 1
             if action == "fatal_exit":
+                _turbo_helpers.log_turbo_event("supervisor_exit", action=action, cycles=cycles, exit_code=1)
                 return 1
             if max_cycles is not None and cycles >= max_cycles:
+                _turbo_helpers.log_turbo_event("supervisor_exit", action=action, cycles=cycles, exit_code=0)
                 return 0
             if sleep_seconds > 0 and not self._stop_requested:
                 self._sleep_interruptible(sleep_seconds)
+        _turbo_helpers.log_turbo_event("supervisor_exit", action="stop_requested", cycles=cycles, exit_code=0)
         return 0
 
 
@@ -622,10 +483,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         digest_wait_timeout_seconds=args.digest_wait_timeout,
         bridge_urls=bridge_urls,
         so_mcp_url=so_mcp_url,
+        pre_cycle_hooks_fn=lambda d: _turbo_helpers.run_pre_cycle_governance_hooks(
+            repo=args.repo,
+            cst_date=d,
+            eval_cmd=args.chatgpt_eval_cmd,
+        ),
     )
 
-    def _handle_signal(_signum: int, _frame: Any) -> None:
-        sup.request_stop()
+    def _handle_signal(signum: int, _frame: Any) -> None:
+        sup.request_stop(signum)
 
     signal.signal(signal.SIGTERM, _handle_signal)
     signal.signal(signal.SIGINT, _handle_signal)

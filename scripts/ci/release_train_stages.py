@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from release_train_issue_close import make_github_issue_verifier
 
 
 @dataclass(frozen=True)
@@ -118,11 +119,10 @@ def stage_preflight_and_branch(
 ) -> Tuple[PreflightContext, BranchUnlockGuard]:
     gh = rt.GitHubCLI(cfg.repo, dry_run=cfg.dry_run)
     sv = _resolve_session_verifier(cfg, rt)
-    if not cfg.dry_run and cfg.chatgpt_eval_cmd:
-        env = dict(os.environ)
-        rc = rt._verify_baseline_digest(env, require_expected_sha=False)
-        if rc != 0:
-            raise RuntimeError(f"Fail-Closed preflight: baseline_digest contract check failed (exit_code={rc}, path={rt._resolve_baseline_digest_path(env)})")
+    rt.run_startup_preflight(
+        dict(os.environ), dry_run=cfg.dry_run, chatgpt_eval_cmd=cfg.chatgpt_eval_cmd,
+        verify_baseline_fn=rt._verify_baseline_digest, resolve_baseline_path_fn=rt._resolve_baseline_digest_path,
+    )
     sel = rt.resolve_target_release_branch(gh, release_date=release_date, now=rt.datetime.now(rt.CST), daily_release_branches_fn=rt.daily_release_branches)
     td = sel.target_date
     tnow = rt.datetime.combine(td, rt.datetime.min.time(), tzinfo=rt.CST)
@@ -138,7 +138,14 @@ def stage_preflight_and_branch(
             ug.active_required = rt.load_required_checks()
             release_guard.callback(ug.unlock_if_unpromoted)
     prs = gh.list_ready_prs(today_branch=tb if sel.today_branch_exists else None)
-    elig, skip = rt.select_eligible_prs(prs, require_review_evidence=cfg.require_review_evidence, session_verifier=sv)
+    elig, skip = rt.select_eligible_prs(
+        prs,
+        require_review_evidence=cfg.require_review_evidence,
+        session_verifier=sv,
+        require_linked_issue=True,
+        issue_verifier=make_github_issue_verifier(gh),
+        repo_name=cfg.repo,
+    )
     return PreflightContext(cfg, gh, sel, td, tnow, tb, nb, rt.daily_release_tag(tnow), sel.today_branch_exists, sv, isv, tuple(elig), tuple(skip)), ug
 
 
@@ -174,6 +181,12 @@ def prepare_staging_workspace(
     gh.reconcile_main_protection(req, locked=True)
     main_sha = gh._run(["git", "rev-parse", "HEAD"], cwd=tmpdir).strip()
     sbr = pf.today_branch.replace("release/", "release-staging/", 1)
+    hygiene_mode = os.environ.get("AIMBA_STAGING_HYGIENE_MODE", "").strip().lower()
+    if hygiene_mode in ("warn", "prune"):
+        rt.audit_and_clean_stale_staging_branches(
+            gh, repo_dir=tmpdir, active_staging_branches=(sbr,),
+            delete_stale=(hygiene_mode == "prune"), now=rt.datetime.now(rt.CST),
+        )
     lease = StagingBranchGuard(gh, tmpdir, sbr, rt)
     staging_guard.callback(lease.cleanup)
     return main_sha, req, sbr, lease

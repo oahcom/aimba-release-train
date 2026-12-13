@@ -11,8 +11,10 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 _CI_DIR = str(Path(__file__).resolve().parent)
-if _CI_DIR not in sys.path:
-    sys.path.insert(0, _CI_DIR)
+_REPO_ROOT = str(Path(__file__).resolve().parents[2])
+for _p in (_REPO_ROOT, _CI_DIR):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 sys.modules.setdefault("release_train_phase2", sys.modules[__name__])
 sys.modules.setdefault("scripts.ci.release_train_phase2", sys.modules[__name__])
@@ -305,6 +307,15 @@ def converge_diverged_today_branch(
         cwd=cwd, capture_output=True, text=True, timeout=60,
     )
     if anc.returncode == 1 and rev.returncode == 1:
+        from release_train_git_utils import has_synced_main_trailer
+        from release_train_main_sync import _default_verify_commit_trusted
+        from release_train_pr_owner_gate import resolve_trusted_logins
+
+        repo_slug = str(getattr(gh, "repo", "") or "").strip()
+        trusted = resolve_trusted_logins()
+        verifier = (lambda sha: _default_verify_commit_trusted(repo_slug, sha, trusted)) if repo_slug else None
+        if has_synced_main_trailer(cwd, live_today_sha, live_main_sha, verify_commit_trusted_fn=verifier):
+            return False
         try:
             return _merge_main_into_today_branch(gh, cwd, today_branch, live_today_sha, live_main_sha)
         except Exception as exc:
