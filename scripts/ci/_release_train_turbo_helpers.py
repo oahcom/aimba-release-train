@@ -495,29 +495,18 @@ MAIN_SYNC_WAIT_ACTIONS = frozenset({"pr_created", "pr_pending", "pr_updated", "l
 
 
 def run_pre_cycle_governance_hooks(
-    *,
-    repo: str,
-    cst_date: str,
-    eval_cmd: str | None = None,
-    repo_dir: Path | str | None = None,
-    main_sync_fn: Optional[Callable[..., Any]] = None,
-    owner_gate_fn: Optional[Callable[..., Any]] = None,
-    ensure_repo_fn: Optional[Callable[..., Path]] = None,
-    stop_requested_fn: Optional[Callable[[], bool]] = None,
-    run_main_sync: bool = True,
-    run_owner_gate: bool = True,
+    *, repo: str, cst_date: str, eval_cmd: str | None = None, repo_dir: Path | str | None = None,
+    max_prs_per_cycle: int | None = None, main_sync_fn: Optional[Callable[..., Any]] = None,
+    owner_gate_fn: Optional[Callable[..., Any]] = None, ensure_repo_fn: Optional[Callable[..., Path]] = None,
+    stop_requested_fn: Optional[Callable[[], bool]] = None, run_main_sync: bool = True, run_owner_gate: bool = True,
 ) -> dict[str, Any]:
     """Run Module B (main->release sync) then Module A (initial-PR Owner gate) with fault isolation."""
     _stopped = lambda: stop_requested_fn is not None and bool(stop_requested_fn())
-    active_release_branch = f"release/{cst_date}"
-    resolved_eval_cmd = (eval_cmd or "").strip()
+    active_release_branch, resolved_eval_cmd = f"release/{cst_date}", (eval_cmd or "").strip()
     sync_repo_dir: Optional[Path] = Path(repo_dir) if (repo_dir is not None and str(repo_dir).strip()) else None
     summary: dict[str, Any] = {
-        "active_release_branch": active_release_branch,
-        "main_sync": None,
-        "owner_gate": None,
-        "main_sync_blocked": False,
-        "main_sync_wait_mode": "none",
+        "active_release_branch": active_release_branch, "main_sync": None, "owner_gate": None,
+        "main_sync_blocked": False, "main_sync_wait_mode": "none",
     }
 
     if _stopped():
@@ -577,10 +566,13 @@ def run_pre_cycle_governance_hooks(
                 "repo": repo, "active_release_branch": active_release_branch,
                 "eval_cmd": resolved_eval_cmd, "repo_root": sync_repo_dir,
             }
+            if max_prs_per_cycle is not None:
+                gate_kwargs["max_prs_per_cycle"] = max_prs_per_cycle
             if owner_gate_fn is None:
                 from scripts.ci.release_train_pr_owner_gate import default_attempt_state_path, scan_release_prs_for_owner_gate
                 owner_gate_fn = scan_release_prs_for_owner_gate
                 gate_kwargs["attempt_state_path"] = default_attempt_state_path()
+                gate_kwargs["max_prs_per_cycle"] = max_prs_per_cycle
             if stop_requested_fn is not None:
                 sig = inspect.signature(owner_gate_fn)
                 if "stop_requested_fn" in sig.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):

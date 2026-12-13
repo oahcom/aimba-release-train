@@ -2,7 +2,9 @@
 """Unit tests for scripts/ci/release_train_pr_owner_gate.py and governance hooks."""
 from __future__ import annotations
 
+import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -689,6 +691,90 @@ class TestOwnerGateStateMachineAndContracts(unittest.TestCase):
             self.assertEqual(len(child_pid_box), 1)
             with self.assertRaises(ProcessLookupError):
                 os.kill(child_pid_box[0], 0)
+
+    def test_scan_per_cycle_cap_stops_after_dispatched_limit_and_logs(self) -> None:
+        prs = [_make_pr(n, head_sha=SHA_A) for n in (501, 502, 503, 504)]
+        dispatched_prs: list[int] = []
+        comment_fetches: list[int] = []
+        stderr_buf = io.StringIO()
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(gate.MAX_PRS_PER_CYCLE_ENV, None)
+            with mock.patch("sys.stderr", stderr_buf):
+                actions = gate.scan_release_prs_for_owner_gate(
+                    "oahcom/AiMemoryBrainArchitecture",
+                    active_release_branch="release/2026-12-13",
+                    trusted_logins=["oahcom"],
+                    list_prs_fn=lambda _r, _b: prs,
+                    get_comments_fn=lambda _r, n: (comment_fetches.append(n), [])[1],
+                    run_owner_review_fn=lambda _r, pr, **_k: (dispatched_prs.append(int(pr["number"])), gate.OwnerReviewOutcome("passed", "ok"))[1],
+                    post_comment_fn=lambda *_a: None,
+                    rerun_pr_gate_fn=lambda *_a, **_k: 0,
+                )
+        self.assertEqual(dispatched_prs, [501, 502])
+        self.assertEqual(comment_fetches, [501, 502])
+        self.assertEqual([a.pr_number for a in actions], [501, 502])
+        self.assertIn("cap_reached=True", stderr_buf.getvalue())
+        self.assertIn("dispatched=2", stderr_buf.getvalue())
+        self.assertIn("remaining_unchecked=2", stderr_buf.getvalue())
+
+    def test_scan_skipped_and_already_receipted_prs_do_not_consume_cap(self) -> None:
+        prs = [
+            _make_pr(601, is_draft=True),
+            _make_pr(602, head="sync/main-to-release-2026-12-13", author="oahcom"),
+            _make_pr(603, head_sha=SHA_A),  # already passed
+            _make_pr(604, head_sha=SHA_B),  # cap 2/2 already reached, waiting_for_new_commit
+            _make_pr(605, head_sha=SHA_A),  # dispatched #1
+            _make_pr(606, head_sha=SHA_A),  # dispatched #2
+            _make_pr(607, head_sha=SHA_A),  # should NOT be dispatched
+        ]
+        comments_map = {
+            603: [_comment(gate.format_owner_gate_receipt(1, SHA_A, "passed"))],
+            604: [
+                _comment(gate.format_owner_gate_receipt(1, SHA_A, "changes_requested")),
+                _comment(gate.format_owner_gate_receipt(2, SHA_B, "changes_requested")),
+            ],
+        }
+        dispatched_prs: list[int] = []
+        actions = gate.scan_release_prs_for_owner_gate(
+            "oahcom/AiMemoryBrainArchitecture",
+            active_release_branch="release/2026-12-13",
+            trusted_logins=["oahcom"],
+            max_prs_per_cycle=2,
+            list_prs_fn=lambda _r, _b: prs,
+            get_comments_fn=lambda _r, n: comments_map.get(n, []),
+            run_owner_review_fn=lambda _r, pr, **_k: (dispatched_prs.append(int(pr["number"])), gate.OwnerReviewOutcome("passed", "ok"))[1],
+            post_comment_fn=lambda *_a: None,
+            rerun_pr_gate_fn=lambda *_a, **_k: 0,
+        )
+        self.assertEqual(dispatched_prs, [605, 606])
+        self.assertEqual([(a.pr_number, a.action) for a in actions], [
+            (603, "already_passed"),
+            (604, "waiting_for_new_commit"),
+            (605, "reviewed_run1"),
+            (606, "reviewed_run1"),
+        ])
+
+    def test_resolve_max_prs_per_cycle_env_fallback_and_hook_passthrough(self) -> None:
+        for bad_val in ("0", "-3", "abc", "1.5"):
+            stderr_buf = io.StringIO()
+            with mock.patch.dict(os.environ, {gate.MAX_PRS_PER_CYCLE_ENV: bad_val}, clear=False), \
+                 mock.patch("sys.stderr", stderr_buf):
+                self.assertEqual(gate.resolve_max_prs_per_cycle(), 2)
+            self.assertIn("WARNING", stderr_buf.getvalue())
+
+        with mock.patch.dict(os.environ, {gate.MAX_PRS_PER_CYCLE_ENV: "4"}, clear=False):
+            self.assertEqual(gate.resolve_max_prs_per_cycle(), 4)
+
+        captured: dict[str, Any] = {}
+        turbo_helpers.run_pre_cycle_governance_hooks(
+            repo="oahcom/AiMemoryBrainArchitecture",
+            cst_date="2026-12-13",
+            repo_dir="/tmp",
+            max_prs_per_cycle=3,
+            main_sync_fn=lambda **_k: type("R", (), {"action": "in_sync", "pr_number": None})(),
+            owner_gate_fn=lambda **kw: (captured.update(kw), [])[1],
+        )
+        self.assertEqual(captured.get("max_prs_per_cycle"), 3)
 
 if __name__ == "__main__":
     unittest.main()
