@@ -150,9 +150,13 @@ def _scan_gemini_receipts_canonical(
     base_uid = session_db.stat().st_uid
     records: List[_VerdictRecord] = []
     needle = scope_match[1] if scope_match is not None else release_sha
+    if not needle:
+        return [], False
     try:
         con = sqlite3.connect(f"file:{r_db}?mode=ro", uri=True, timeout=5.0)
         try:
+            con.execute("PRAGMA query_only = ON")
+            con.execute("PRAGMA busy_timeout = 5000")
             rows = con.execute(
                 "SELECT rowid,session_id,prompt_text,prompt_sha256,reply_sha256,archive_path,archive_sha256,created_at "
                 "FROM gemini_owner_receipts WHERE instr(prompt_text, ?) > 0 ORDER BY rowid DESC",
@@ -235,15 +239,19 @@ def _scan_chatgpt_jobs_canonical(
         return [], False
     verify_fn = verify_owner_session_fn or verify_owner_session_in_sqlite
     needle = scope_match[1] if scope_match is not None else release_sha
+    if not needle:
+        return [], False
     records: List[_VerdictRecord] = []
     try:
         con = sqlite3.connect(f"file:{session_db}?mode=ro", uri=True, timeout=5.0)
         try:
+            con.execute("PRAGMA query_only = ON")
+            con.execute("PRAGMA busy_timeout = 5000")
             if not con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chatgpt_jobs'").fetchone():
                 return [], False
             cols = {str(r[1]) for r in con.execute("PRAGMA table_info(chatgpt_jobs)").fetchall()}
-            ts_cols = [c for c in ("completed_at", "updated_at", "created_at") if c in cols]
-            ts_expr = f"COALESCE({', '.join(f"NULLIF({c}, '')" for c in ts_cols)})" if ts_cols else "NULL"
+            ts_parts = [f"NULLIF({c}, '')" for c in ("completed_at", "updated_at", "created_at") if c in cols]
+            ts_expr = f"COALESCE({', '.join(ts_parts)})" if ts_parts else "NULL"
             rows = con.execute(
                 f"SELECT rowid,operation,conversation_id,status,arguments_json,result_json,{ts_expr} "
                 "FROM chatgpt_jobs WHERE operation IN ('session.send','session.create') "
@@ -258,8 +266,7 @@ def _scan_chatgpt_jobs_canonical(
         rec, blocked = _evaluate_chatgpt_job_row(
             row, session_db=session_db, release_sha=release_sha, oid=oid, canon_sha=canon_sha,
             owner_prompt_matcher=owner_prompt_matcher, verify_fn=verify_fn, scope_match=scope_match,
-            expected_repo=expected_repo, uuid_session_re=UUID_SESSION_RE,
-            resolve_raw_reply_fn=_resolve_verified_raw_reply,
+            expected_repo=expected_repo, uuid_session_re=UUID_SESSION_RE, resolve_raw_reply_fn=_resolve_verified_raw_reply,
         )
         if blocked:
             return [], True
@@ -269,11 +276,8 @@ def _scan_chatgpt_jobs_canonical(
 
 
 def _select_unblocked_approve(
-    all_records: Sequence[_VerdictRecord],
-    forbidden: set[str],
-    *,
-    max_age_seconds: Optional[float] = None,
-    now_ts: Optional[float] = None,
+    all_records: Sequence[_VerdictRecord], forbidden: set[str], *,
+    max_age_seconds: Optional[float] = None, now_ts: Optional[float] = None,
 ) -> Tuple[Optional[_VerdictRecord], bool]:
     rejects = [rec for rec in all_records if rec[1].verdict == "REJECT"]
     if max_age_seconds is not None and not (math.isfinite(max_age_seconds) and max_age_seconds >= 0.0):
@@ -282,13 +286,8 @@ def _select_unblocked_approve(
     if not math.isfinite(eff_now):
         return None, bool(rejects)
     approves = [
-        rec for rec in all_records
-        if rec[1].verdict == "APPROVE"
-        and rec[1].session_id.lower() not in forbidden
-        and (
-            max_age_seconds is None
-            or (rec[2] is not None and math.isfinite(rec[2]) and 0.0 <= (eff_now - rec[2]) <= max_age_seconds)
-        )
+        rec for rec in all_records if rec[1].verdict == "APPROVE" and rec[1].session_id.lower() not in forbidden
+        and (max_age_seconds is None or (rec[2] is not None and math.isfinite(rec[2]) and 0.0 <= (eff_now - rec[2]) <= max_age_seconds))
     ]
     if not approves:
         return None, bool(rejects)
@@ -349,15 +348,9 @@ def _find_domain_scope_approval(
     return rebound, f"domain_scope_fingerprint:{fp[:12]}:from:{orig.release_sha[:12]}"
 
 
-def find_reusable_owner_approval_in_receipts(
-    session_db: Path, *, release_sha: str, expected_owner: str, expected_prompt: str,
-    owner_prompt_matcher: Callable[[str, str], bool], forbidden_sessions: Sequence[str] = (),
-    verify_owner_session_fn: Optional[Callable[..., Tuple[bool, str]]] = None,
-    base_sha: Optional[str] = None, domain_scope_fingerprint: Optional[str] = None, chief_owner: str = "A",
-    domain_scope_max_age_seconds: Optional[float] = DEFAULT_DOMAIN_SCOPE_MAX_AGE_SECONDS,
-    now_ts: Optional[float] = None, repo: Optional[str] = None,
-) -> Optional[Tuple[ra.OwnerApproval, str]]:
-    """Fail-Closed unified dual-DB lookup of exact-SHA or Stage 1 domain-scope Owner APPROVE."""
+def _validate_reuse_lookup_inputs(
+    session_db: Path, *, expected_owner: str, release_sha: str, expected_prompt: str, repo: Optional[str],
+) -> Optional[Tuple[str, str, Optional[str]]]:
     oid, r_sha = (expected_owner or "").strip().upper(), (release_sha or "").strip().lower()
     if not (_OWNER_ID_RE.fullmatch(oid) and _HEX40_RE.fullmatch(r_sha) and session_db and session_db.exists()):
         return None
@@ -367,7 +360,22 @@ def find_reusable_owner_approval_in_receipts(
     prompt_repo, prompt_repo_ok = _extract_target_repo(expected_prompt)
     if not prompt_repo_ok or (norm_repo is not None and prompt_repo != norm_repo):
         return None
-    effective_repo = norm_repo if norm_repo is not None else prompt_repo
+    return oid, r_sha, (norm_repo if norm_repo is not None else prompt_repo)
+
+
+def find_reusable_owner_approval_in_receipts(
+    session_db: Path, *, release_sha: str, expected_owner: str, expected_prompt: str,
+    owner_prompt_matcher: Callable[[str, str], bool], forbidden_sessions: Sequence[str] = (),
+    verify_owner_session_fn: Optional[Callable[..., Tuple[bool, str]]] = None,
+    base_sha: Optional[str] = None, domain_scope_fingerprint: Optional[str] = None, chief_owner: str = "A",
+    domain_scope_max_age_seconds: Optional[float] = DEFAULT_DOMAIN_SCOPE_MAX_AGE_SECONDS,
+    now_ts: Optional[float] = None, repo: Optional[str] = None,
+) -> Optional[Tuple[ra.OwnerApproval, str]]:
+    """Fail-Closed unified dual-DB lookup of exact-SHA or Stage 1 domain-scope Owner APPROVE."""
+    validated = _validate_reuse_lookup_inputs(session_db, expected_owner=expected_owner, release_sha=release_sha, expected_prompt=expected_prompt, repo=repo)
+    if validated is None:
+        return None
+    oid, r_sha, effective_repo = validated
     canon_sha = canonical_prompt_sha256(expected_prompt)
     forbidden = {s.strip().lower() for s in (forbidden_sessions or ()) if s and s.strip()}
     exact_recs = _scan_dual_db(
