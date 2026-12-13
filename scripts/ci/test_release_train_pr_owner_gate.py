@@ -422,6 +422,140 @@ class TestOwnerGateStateMachineAndContracts(unittest.TestCase):
             self.assertEqual(ai_calls, [])
             self.assertEqual(removed, [413])
 
+    def test_owner_gate_scan_stops_immediately_when_stop_requested(self) -> None:
+        stop = {"flag": False}
+        reviewed: list[int] = []
+        comment_fetches: list[int] = []
+        prs = [_make_pr(501, head_sha=SHA_A), _make_pr(502, head_sha=SHA_B), _make_pr(503, head_sha=SHA_C)]
+
+        def _review_timeout_then_stop(_repo: str, pr: dict[str, Any], **_kw: Any) -> gate.OwnerReviewOutcome:
+            reviewed.append(int(pr["number"]))
+            stop["flag"] = True
+            raise subprocess.TimeoutExpired(["chatgpt_eval_dispatch.py"], 900)
+
+        actions = gate.scan_release_prs_for_owner_gate(
+            "oahcom/AiMemoryBrainArchitecture",
+            active_release_branch="release/2026-12-13",
+            trusted_logins=["oahcom"],
+            list_prs_fn=lambda _r, _b: prs,
+            get_comments_fn=lambda _r, n: (comment_fetches.append(n), [])[1],
+            run_owner_review_fn=_review_timeout_then_stop,
+            stop_requested_fn=lambda: stop["flag"],
+        )
+        self.assertEqual(reviewed, [501])
+        self.assertEqual(comment_fetches, [501])
+        self.assertEqual([a.pr_number for a in actions], [501])
+        self.assertEqual(actions[0].action, "error")
+
+        # Pre-set stop flag skips listing PRs altogether.
+        listed: list[int] = []
+        actions2 = gate.scan_release_prs_for_owner_gate(
+            "oahcom/AiMemoryBrainArchitecture",
+            active_release_branch="release/2026-12-13",
+            trusted_logins=["oahcom"],
+            list_prs_fn=lambda _r, _b: (listed.append(1), prs)[1],
+            stop_requested_fn=lambda: True,
+        )
+        self.assertEqual(actions2, [])
+        self.assertEqual(listed, [])
+
+    def test_interruptible_subprocess_terminates_quickly_on_stop_requested(self) -> None:
+        import threading, time
+        from scripts.ci._release_train_turbo_helpers import run_interruptible_subprocess
+
+        # 1) dispatch_preflight_prompts aborts a long-running child promptly when stop_requested_fn flips.
+        stop = {"flag": False}
+        timer = threading.Timer(0.25, lambda: stop.__setitem__("flag", True))
+        timer.start()
+        t0 = time.monotonic()
+        try:
+            plan = {"base_sha": BASE_SHA, "head_sha": SHA_A, "chief_owner": "A", "prompts": {"owner_A": {"owner": "A", "prompt": "hi"}}}
+            with self.assertRaises(InterruptedError):
+                pr_preflight_cli.dispatch_preflight_prompts(
+                    plan,
+                    eval_cmd=f"{sys.executable} -c 'import time; time.sleep(60)'",
+                    timeout_seconds=900,
+                    stop_requested_fn=lambda: stop["flag"],
+                )
+        finally:
+            timer.cancel()
+        self.assertLess(time.monotonic() - t0, 5.0)
+
+        # 2) Child ignoring SIGTERM is escalated to SIGKILL within grace_seconds.
+        stop2 = {"flag": False}
+        timer2 = threading.Timer(0.2, lambda: stop2.__setitem__("flag", True))
+        timer2.start()
+        t1 = time.monotonic()
+        try:
+            with self.assertRaises(InterruptedError):
+                run_interruptible_subprocess(
+                    [sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"],
+                    timeout_seconds=900,
+                    stop_requested_fn=lambda: stop2["flag"],
+                    poll_interval=0.1,
+                    grace_seconds=0.2,
+                )
+        finally:
+            timer2.cancel()
+        self.assertLess(time.monotonic() - t1, 3.0)
+
+    def test_turbo_supervisor_decouples_owner_gate_and_enforces_7200s_default_timeout(self) -> None:
+        import threading, time
+        from scripts.ci import release_train_turbo as turbo
+
+        # 1) AIMBA_OWNER_GATE_DISPATCH_TIMEOUT_SECONDS defaults to 7200s, rejects <=0/invalid, accepts positive int.
+        self.assertEqual(gate.resolve_owner_gate_dispatch_timeout({}), 7200)
+        self.assertEqual(gate.resolve_owner_gate_dispatch_timeout({"AIMBA_OWNER_GATE_DISPATCH_TIMEOUT_SECONDS": "0"}), 7200)
+        self.assertEqual(gate.resolve_owner_gate_dispatch_timeout({"AIMBA_OWNER_GATE_DISPATCH_TIMEOUT_SECONDS": "-5"}), 7200)
+        self.assertEqual(gate.resolve_owner_gate_dispatch_timeout({"AIMBA_OWNER_GATE_DISPATCH_TIMEOUT_SECONDS": "bad"}), 7200)
+        self.assertEqual(gate.resolve_owner_gate_dispatch_timeout({"AIMBA_OWNER_GATE_DISPATCH_TIMEOUT_SECONDS": "3600"}), 3600)
+        captured_timeouts: list[Any] = []
+        plan = {"base_sha": BASE_SHA, "head_sha": SHA_A, "chief_owner": "A", "prompts": {"owner_A": {"owner": "A", "prompt": "p"}}}
+        with mock.patch("subprocess.run", side_effect=lambda *a, **kw: (captured_timeouts.append(kw.get("timeout")), subprocess.CompletedProcess(a[0], 0, "", ""))[1]):
+            pr_preflight_cli.dispatch_preflight_prompts(plan, eval_cmd="echo ok", timeout_seconds=0)
+        self.assertEqual(captured_timeouts, [7200])
+
+        # 2) TurboSupervisor runs release_train.py immediately even while owner_gate_bg_fn blocks in background,
+        #    never spawns duplicate background workers, and stops cleanly on request_stop().
+        bg_started = threading.Event()
+        bg_release = threading.Event()
+        bg_calls: list[str] = []
+        train_cycles: list[str] = []
+
+        def _slow_owner_gate(cst_date: str) -> None:
+            bg_calls.append(cst_date)
+            bg_started.set()
+            bg_release.wait(timeout=5.0)
+
+        sup = turbo.TurboSupervisor(
+            repo="oahcom/AiMemoryBrainArchitecture",
+            release_train_cmd=["echo", "ok"],
+            pre_cycle_hooks_fn=lambda _d: {"main_sync_blocked": False},
+            owner_gate_bg_fn=_slow_owner_gate,
+            health_check_fn=lambda: turbo.HealthCheckResult(True, "ok"),
+            fetch_work_identity_fn=lambda d: turbo.compute_work_identity(
+                cst_date=d, main_sha=MAIN_SHA, today_branch=f"release/{d}", today_branch_sha=SHA_A, eligible_prs=(101,),
+            ),
+            run_cycle_fn=lambda _cmd, d: (train_cycles.append(d), (0, '{"status":"idle"}', ""))[1],
+            sleep_fn=lambda _s: None,
+        )
+        t0 = time.monotonic()
+        try:
+            sup.run_once()
+            self.assertTrue(bg_started.wait(timeout=2.0))
+            self.assertEqual(len(train_cycles), 1)
+            self.assertLess(time.monotonic() - t0, 2.0)
+            # Second cycle must NOT spawn a duplicate concurrent owner_gate worker while first is active.
+            sup._last_idle_identity = None
+            sup.run_once()
+            self.assertEqual(len(train_cycles), 2)
+            self.assertEqual(len(bg_calls), 1)
+        finally:
+            bg_release.set()
+            sup.request_stop()
+            if sup._owner_gate_thread is not None:
+                sup._owner_gate_thread.join(timeout=2.0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -427,14 +427,16 @@ def dispatch_preflight_prompts(
     plan: Mapping[str, Any],
     *,
     eval_cmd: str,
-    timeout_seconds: int = 900,
+    timeout_seconds: int = 7200,
     provider: str | None = None,
     expected_main_sha: str | None = None,
+    stop_requested_fn: Any = None,
 ) -> dict[str, dict[str, Any]]:
     """Optional live dispatch of preflight prompts via an external eval command (strictly read-only; never writes receipts)."""
     argv = shlex.split(eval_cmd)
     if not argv:
         raise ValueError("eval_cmd must be non-empty")
+    eff_timeout = int(timeout_seconds) if (timeout_seconds is not None and int(timeout_seconds) > 0) else 7200
     base_sha = str(plan.get("base_sha") or "").strip().lower()
     head_sha = str(plan.get("head_sha") or "").strip().lower()
     chief_owner = str(plan.get("chief_owner") or "A").strip().upper()
@@ -447,16 +449,17 @@ def dispatch_preflight_prompts(
 
     outputs: dict[str, dict[str, Any]] = {}
     for key, entry in (plan.get("prompts") or {}).items():
+        if stop_requested_fn is not None and stop_requested_fn():
+            raise InterruptedError("stop requested before preflight dispatch")
         prompt_text = str(entry["prompt"])
-        proc = subprocess.run(
-            argv,
-            input=prompt_text,
-            capture_output=True,
-            text=True,
-            timeout=timeout_seconds,
-            check=False,
-            env=proc_env,
-        )
+        if stop_requested_fn is not None:
+            try:
+                from scripts.ci._release_train_turbo_helpers import run_interruptible_subprocess
+            except ImportError:
+                from _release_train_turbo_helpers import run_interruptible_subprocess  # type: ignore[no-redef]
+            proc = run_interruptible_subprocess(argv, input_text=prompt_text, timeout_seconds=eff_timeout, env=proc_env, stop_requested_fn=stop_requested_fn)
+        else:
+            proc = subprocess.run(argv, input=prompt_text, capture_output=True, text=True, timeout=eff_timeout, check=False, env=proc_env)
         m_sid = _DISPATCH_SESSION_RE.search(proc.stderr or "")
         sid = m_sid.group(1) if m_sid else None
         result: dict[str, Any] = {

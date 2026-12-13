@@ -25,6 +25,7 @@ import re
 import signal
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -220,6 +221,7 @@ class TurboSupervisor:
         sleep_fn: Callable[[float], None] = time.sleep,
         now_utc_fn: Callable[[], dt.datetime] = lambda: dt.datetime.now(dt.timezone.utc),
         pre_cycle_hooks_fn: Optional[Callable[[str], Any]] = None,
+        owner_gate_bg_fn: Optional[Callable[[str], Any]] = None,
     ) -> None:
         self.repo = repo
         self.release_train_cmd = tuple(release_train_cmd)
@@ -250,8 +252,10 @@ class TurboSupervisor:
         self._sleep_fn = sleep_fn
         self._now_utc_fn = now_utc_fn
         self._pre_cycle_hooks_fn = pre_cycle_hooks_fn
+        self._owner_gate_bg_fn = owner_gate_bg_fn
         self._stop_requested = False
         self._active_proc: Optional[subprocess.Popen[str]] = None
+        self._owner_gate_thread: Optional[threading.Thread] = None
         self._transient_streak = 0
         self._recovery_streak = 0
         self._last_blocked_identity: Optional[WorkIdentity] = None
@@ -432,12 +436,17 @@ class TurboSupervisor:
         has_tx = has_pending_tx_checkpoint(self.lock_file)
         if not has_tx and self._pre_cycle_hooks_fn is not None:
             hook_res = self._pre_cycle_hooks_fn(cst_date)
+            if self._stop_requested:
+                _turbo_helpers.log_turbo_event("cycle_end", cst_date=cst_date, action="stop_requested", retry_class="none", blocker_kind="none", sleep_seconds=0.0, exit_code="none")
+                return "stop_requested", 0.0
             if isinstance(hook_res, Mapping) and hook_res.get("main_sync_blocked"):
                 is_wait = hook_res.get("main_sync_wait_mode") == "waiting"
                 act = "wait_main_sync_pending" if is_wait else "wait_blocked:main_sync_blocked"
                 delay = self.idle_poll_seconds if is_wait else self.permanent_poll_seconds
                 _turbo_helpers.log_turbo_event("cycle_end", cst_date=cst_date, action=act, retry_class="blocked_transient" if is_wait else "blocked_permanent", blocker_kind="main_sync_pending" if is_wait else "main_sync_blocked", sleep_seconds=delay, exit_code="none")
                 return act, delay
+        if not has_tx:
+            self._maybe_start_owner_gate_bg(cst_date)
         identity, pre_result = self._prepare_cycle_identity(cst_date, has_tx)
         if pre_result is not None or identity is None:
             action, sleep_seconds = pre_result or ("work_identity_error", self._next_transient_delay())
@@ -470,6 +479,20 @@ class TurboSupervisor:
         )
         return action, sleep_seconds
 
+    def _maybe_start_owner_gate_bg(self, cst_date: str) -> None:
+        if self._owner_gate_bg_fn is None or self._stop_requested:
+            return
+        if self._owner_gate_thread is not None and self._owner_gate_thread.is_alive():
+            return
+        def _worker() -> None:
+            try:
+                self._owner_gate_bg_fn(cst_date)
+            except Exception as exc:
+                _turbo_helpers.log_turbo_event("owner_gate_bg_error", cst_date=cst_date, error=type(exc).__name__)
+                print(f"[turbo] WARNING: background owner_gate failed: {exc}", file=sys.stderr)
+        self._owner_gate_thread = threading.Thread(target=_worker, name="owner-gate-bg", daemon=True)
+        self._owner_gate_thread.start()
+
     def run_forever(self, *, max_cycles: Optional[int] = None) -> int:
         cycles = 0
         _turbo_helpers.log_turbo_event("supervisor_start", repo=self.repo)
@@ -484,6 +507,8 @@ class TurboSupervisor:
                 return 0
             if sleep_seconds > 0 and not self._stop_requested:
                 self._sleep_interruptible(sleep_seconds)
+        if self._owner_gate_thread is not None and self._owner_gate_thread.is_alive():
+            self._owner_gate_thread.join(timeout=5.0)
         _turbo_helpers.log_turbo_event("supervisor_exit", action="stop_requested", cycles=cycles, exit_code=0)
         return 0
 
@@ -532,6 +557,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             repo=args.repo,
             cst_date=d,
             eval_cmd=args.chatgpt_eval_cmd,
+            run_owner_gate=False,
+            stop_requested_fn=lambda: sup._stop_requested,
+        ),
+        owner_gate_bg_fn=lambda d: _turbo_helpers.run_pre_cycle_governance_hooks(
+            repo=args.repo,
+            cst_date=d,
+            eval_cmd=args.chatgpt_eval_cmd,
+            run_main_sync=False,
+            stop_requested_fn=lambda: sup._stop_requested,
         ),
     )
 
