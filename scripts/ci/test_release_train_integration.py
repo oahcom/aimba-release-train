@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import unittest
 from unittest import mock
-from datetime import datetime, timezone
 import json
 import subprocess
 import tempfile
@@ -14,7 +13,6 @@ from scripts.ci.release_train_integration import (
     audit_integrated_commits,
     build_integration_protection_payload,
     diagnose_nonstandard_pr_bases,
-    diagnose_superseded_integrations,
     extract_pr_numbers_from_commits,
     fetch_release_branch,
     initialize_staging_branch,
