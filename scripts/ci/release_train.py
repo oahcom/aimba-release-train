@@ -357,7 +357,7 @@ def run_release_train(
                 approval = ApprovalStageResult(
                     last_good_sha, tuple(accepted), approval_decision, tuple(approval_diagnostics),
                     tuple(impacted_module_owners), chief_owner, bool(promoted), release_tag,
-                    today_branch_converged=bool(phase2_meta.get("today_branch_converged", True)),
+                    today_branch_converged=(False if branch_sel.selection_status == "branch_missing" else bool(phase2_meta.get("today_branch_converged", False))),
                     issue_close_summary=dict(phase2_meta.get("issue_close_summary") or {}),
                 )
                 promotion = stage_promotion_and_rotation(
@@ -408,7 +408,7 @@ def run_release_train(
             "main_after": last_good_sha if promoted else main_sha,
             "candidate_release_sha": last_good_sha,
             "promoted": promoted,
-            "today_branch_converged": bool(getattr(promotion, "today_branch_converged", True)),
+            "today_branch_converged": (False if branch_sel.selection_status == "branch_missing" else bool(getattr(promotion, "today_branch_converged", False))),
             "issue_close_summary": dict(getattr(promotion, "issue_close_summary", None) or {}),
             "max_commits": effective_max_commits,
             "partial_batch": partial_batch,
