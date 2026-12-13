@@ -399,11 +399,15 @@ def _default_run_owner_review(
         files = _gh_api_paginate_list(f"repos/{repo}/pulls/{pr_number}/files?per_page=100", timeout=_prep_timeout(45.0))
         changed_files = [str(f["filename"]) for f in files if f.get("filename")]
         _prep_timeout(1.0)
-        plan = pr_preflight_cli.build_preflight_plan(
-            repo=repo, repo_root=repo_root, pr_number=pr_number, base_sha=base_sha, head_sha=head_sha,
-            changed_files=changed_files, pr_title=str(pr.get("title") or ""),
-            release_branch=str(pr.get("baseRefName") or "release/preflight"), layer="2",
-        )
+        plan_kw: dict[str, Any] = {
+            "repo": repo, "repo_root": repo_root, "pr_number": pr_number, "base_sha": base_sha, "head_sha": head_sha,
+            "changed_files": changed_files, "pr_title": str(pr.get("title") or ""),
+            "release_branch": str(pr.get("baseRefName") or "release/preflight"), "layer": "2",
+            "deadline_monotonic": cycle_deadline,
+        }
+        if clock_fn is not time.monotonic:
+            plan_kw["clock_fn"] = clock_fn
+        plan = pr_preflight_cli.build_preflight_plan(**plan_kw)
     if stop_requested_fn is not None and stop_requested_fn():
         raise InterruptedError("stop requested before owner review dispatch")
     if not plan.get("prompts"):

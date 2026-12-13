@@ -10,6 +10,7 @@ serialization + 429 retry, and hard cycle deadline truncation.
 from __future__ import annotations
 
 import http.server
+import io
 import json
 import os
 import socketserver
@@ -19,6 +20,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -30,6 +32,7 @@ if _REPO_ROOT not in sys.path:
 from scripts.ci import pr_preflight_cli
 from scripts.ci import release_approval as ra
 from scripts.ci import release_train_gemini_receipts as gemini_receipts
+from scripts.ci import release_train_owner_scope as owner_scope
 from scripts.ci import release_train_pr_owner_gate as gate
 from scripts.ci.release_train_eleven_questions import (
     ELEVEN_QUESTIONS,
@@ -1228,6 +1231,248 @@ class TestPROwnerGateBoundedConcurrency(unittest.TestCase):
             finally:
                 srv.shutdown()
                 srv.server_close()
+
+    def test_r2_01_outcome_status_verdict_and_classification_must_match_strictly(self) -> None:
+        """R2-01: Any status/verdict/verdict_classification mismatch MUST raise OwnerReviewProtocolBugError."""
+        gate._validate_outcome_for_receipt(
+            gate.OwnerReviewOutcome(status="passed", verdict="APPROVE"), 911, HEAD_SHA_1
+        )
+        gate._validate_outcome_for_receipt(
+            gate.OwnerReviewOutcome(status="changes_requested", verdict="REJECT"), 911, HEAD_SHA_1
+        )
+        mismatches = (
+            gate.OwnerReviewOutcome(status="passed", verdict="REJECT"),
+            gate.OwnerReviewOutcome(status="changes_requested", verdict="APPROVE"),
+            gate.OwnerReviewOutcome(status="passed", verdict="APPROVE", verdict_classification="business_reject"),
+            gate.OwnerReviewOutcome(status="changes_requested", verdict="REJECT", verdict_classification="approved"),
+        )
+        for bad in mismatches:
+            with self.assertRaises(gate.OwnerReviewProtocolBugError) as ctx:
+                gate._validate_outcome_for_receipt(bad, 911, HEAD_SHA_1)
+            self.assertEqual(ctx.exception.bug_code, "outcome_verdict_mismatch")
+
+    def test_r2_02_build_preflight_plan_propagates_deadline_to_all_internal_git_subprocesses(self) -> None:
+        """R2-02: build_preflight_plan enforces deadline_monotonic across git diff/show and truncates git fetch."""
+        minimal_cfg = {
+            "schema_version": 1,
+            "chief_owner": "A",
+            "owners": {
+                "A": {"role": "Chief", "is_chief_owner": True, "prompt_path": "prompts/A.md", "path_prefixes": []},
+                "B": {"role": "Mod B", "is_chief_owner": False, "prompt_path": "prompts/B.md", "path_prefixes": ["src/"]},
+            },
+        }
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            # 1) Already-expired deadline raises TimeoutError immediately without spawning git
+            with mock.patch.object(owner_scope.subprocess, "run") as m_scope, \
+                 mock.patch.object(ra.subprocess, "run") as m_ra:
+                with self.assertRaises(TimeoutError):
+                    pr_preflight_cli.build_preflight_plan(
+                        repo="oahcom/AiMemoryBrainArchitecture",
+                        repo_root=td_path,
+                        pr_number=912,
+                        base_sha=BASE_SHA,
+                        head_sha=HEAD_SHA_1,
+                        changed_files=["src/app.py"],
+                        layer="2",
+                        config=minimal_cfg,
+                        deadline_monotonic=50.0,
+                        clock_fn=lambda: 50.1,
+                    )
+                m_scope.assert_not_called()
+                m_ra.assert_not_called()
+
+            # 2) Tight remaining budget (2.5s) truncates timeouts on git diff --raw and git show
+            raw_diff_z = f":100644 100644 {'2' * 40} {'3' * 40} M\x00src/app.py\x00"
+            diff_timeouts: list[float] = []
+            show_timeouts: list[float] = []
+
+            def _fake_git_run(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+                if "diff" in cmd:
+                    diff_timeouts.append(float(kw["timeout"]))
+                    return subprocess.CompletedProcess(cmd, 0, raw_diff_z, "")
+                if "show" in cmd:
+                    show_timeouts.append(float(kw["timeout"]))
+                    return subprocess.CompletedProcess(cmd, 0, "Owner B baseline prompt", "")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            with mock.patch.object(subprocess, "run", side_effect=_fake_git_run):
+                plan = pr_preflight_cli.build_preflight_plan(
+                    repo="oahcom/AiMemoryBrainArchitecture",
+                    repo_root=td_path,
+                    pr_number=912,
+                    base_sha=BASE_SHA,
+                    head_sha=HEAD_SHA_1,
+                    changed_files=["src/app.py"],
+                    layer="2",
+                    config=minimal_cfg,
+                    deadline_monotonic=102.5,
+                    clock_fn=lambda: 100.0,
+                )
+            self.assertIn("owner_B", plan["prompts"])
+            self.assertIsNotNone(plan["prompts"]["owner_B"]["domain_scope_fingerprint"])
+            self.assertTrue(diff_timeouts and all(0.0 < t <= 2.5 for t in diff_timeouts))
+            self.assertTrue(show_timeouts and all(0.0 < t <= 2.5 for t in show_timeouts))
+
+            # 3) Subprocess TimeoutExpired inside git diff --raw converts to TimeoutError under deadline
+            with mock.patch.object(
+                owner_scope.subprocess,
+                "run",
+                side_effect=subprocess.TimeoutExpired(cmd=["git", "diff"], timeout=1.0),
+            ):
+                with self.assertRaises(TimeoutError):
+                    pr_preflight_cli.build_preflight_plan(
+                        repo="oahcom/AiMemoryBrainArchitecture",
+                        repo_root=td_path,
+                        pr_number=912,
+                        base_sha=BASE_SHA,
+                        head_sha=HEAD_SHA_1,
+                        changed_files=["src/app.py"],
+                        layer="2",
+                        config=minimal_cfg,
+                        deadline_monotonic=101.0,
+                        clock_fn=lambda: 100.0,
+                    )
+
+            # 4) _default_run_owner_review passes cycle_deadline into build_preflight_plan and truncates git fetch
+            fetch_timeouts: list[float] = []
+            plan_deadlines: list[float | None] = []
+
+            def _capture_gate_run(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+                if cmd[:2] == ["git", "fetch"]:
+                    fetch_timeouts.append(float(kw["timeout"]))
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                if cmd[:3] == ["git", "rev-parse", "--verify"]:
+                    return subprocess.CompletedProcess(cmd, 0, f"{MAIN_SHA}\n", "")
+                if cmd[:4] == ["gh", "api", "--paginate", "--slurp"]:
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps([[{"filename": "docs/a.md"}]]), "")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            def _spy_plan(**kw: Any) -> dict[str, Any]:
+                plan_deadlines.append(kw.get("deadline_monotonic"))
+                return {"repo": kw["repo"], "prompts": {}}
+
+            with mock.patch.object(gate.subprocess, "run", side_effect=_capture_gate_run), \
+                 mock.patch.object(pr_preflight_cli, "build_preflight_plan", side_effect=_spy_plan):
+                outcome = gate._default_run_owner_review(
+                    "oahcom/AiMemoryBrainArchitecture",
+                    _make_pr(912, head_sha=HEAD_SHA_1),
+                    eval_cmd="echo ok",
+                    repo_root=td_path,
+                    cycle_deadline=102.5,
+                    clock_fn=lambda: 100.0,
+                )
+            self.assertEqual(outcome.status, "passed")
+            self.assertEqual(plan_deadlines, [102.5])
+            self.assertTrue(fetch_timeouts and all(0.0 < t <= 2.5 for t in fetch_timeouts))
+
+    def test_r2_03_truncated_nested_json_and_forged_503_fail_closed_no_retry_no_failover(self) -> None:
+        """R2-03: >4KB truncated nested JSON and forged 503 strings fail closed (no retry, no failover)."""
+        def _mk_503(body_bytes: bytes) -> urllib.error.HTTPError:
+            return urllib.error.HTTPError(
+                url="http://127.0.0.1:3391/send",
+                code=503,
+                msg="Service Unavailable",
+                hdrs=None,  # type: ignore[arg-type]
+                fp=io.BytesIO(body_bytes),
+            )
+
+        nested_over_4kb = (
+            '{"error": {"code": "GEMINI_CLIENTS_BUSY"}, "padding": "' + ("x" * 5000) + '"}'
+        ).encode("utf-8")
+        top_level_over_4kb = (
+            '{"errorCode": "GEMINI_CLIENTS_BUSY", "padding": "' + ("y" * 5000) + '"}'
+        ).encode("utf-8")
+        nested_small = b'{"error": {"code": "GEMINI_CLIENTS_BUSY"}}'
+        forged_text = b"503 Service Unavailable GEMINI_CLIENTS_BUSY"
+
+        for payload in (nested_over_4kb, top_level_over_4kb, nested_small, forged_text):
+            err = _mk_503(payload)
+            self.assertFalse(gemini_receipts._is_gemini_clients_busy_error(err))
+            self.assertFalse(gemini_receipts._is_safe_failover_exception(err))
+
+        # Valid small top-level JSON still recognized as GEMINI_CLIENTS_BUSY
+        valid_err = _mk_503(b'{"ok":false,"errorCode":"GEMINI_CLIENTS_BUSY","error":"busy"}')
+        self.assertTrue(gemini_receipts._is_gemini_clients_busy_error(valid_err))
+
+        # End-to-end dispatch: 2 healthy nodes, node 1 returns truncated nested JSON 503 -> 1 call only (no retry/failover)
+        with tempfile.TemporaryDirectory() as td:
+            session_db = Path(td) / "work-items.sqlite3"
+            session_db.write_bytes(b"")
+            os.chmod(session_db, 0o600)
+            for bad_body in (nested_over_4kb, forged_text):
+                seen_urls: list[str] = []
+
+                def _send_bad(url: str, **kw: Any) -> dict[str, Any]:
+                    seen_urls.append(url)
+                    raise _mk_503(bad_body)
+
+                with self.assertRaises(RuntimeError) as ctx:
+                    gemini_receipts.dispatch_gemini_bridge_with_receipt(
+                        "test prompt",
+                        session_db=session_db,
+                        env={
+                            "AIMBA_GEMINI_BRIDGE_URLS": "http://127.0.0.1:3391,http://127.0.0.1:3392",
+                            "AIMBA_GEMINI_BUSY_RETRIES": "3",
+                            "AIMBA_GEMINI_BUSY_BACKOFF_SECONDS": "0",
+                        },
+                        probe_fn=lambda u: {"ok": True, "url": u, "instanceId": u},
+                        send_fn=_send_bad,
+                    )
+                self.assertIn("non-failover error", str(ctx.exception))
+                self.assertEqual(len(seen_urls), 1)
+
+    def test_r2_04_gemini_socket_timeout_strictly_bounded_by_failover_deadline(self) -> None:
+        """R2-04: Underlying HTTP socket timeout MUST NOT overshoot failover_deadline by +30s."""
+        with tempfile.TemporaryDirectory() as td:
+            session_db = Path(td) / "work-items.sqlite3"
+            session_db.write_bytes(b"")
+            os.chmod(session_db, 0o600)
+
+            # Simulate clock advancing so only 8.0s remain before failover_deadline
+            budget_sec = gemini_receipts.MAX_GEMINI_FAILOVER_BUDGET_MS / 1000.0
+            ticks = iter([1000.0, 1000.0 + budget_sec - 8.0, 1000.0 + budget_sec - 8.0])
+            observed_timeouts: list[float] = []
+
+            class _FakeResp:
+                status = 200
+                def __enter__(self) -> "_FakeResp":
+                    return self
+                def __exit__(self, *args: Any) -> None:
+                    return None
+                def read(self) -> bytes:
+                    return json.dumps({"ok": True, "reply": "AIMBA_RELEASE_APPROVAL:\nverdict: APPROVE"}).encode("utf-8")
+
+            class _FakeOpener:
+                def open(self, req: Any, timeout: float | None = None) -> _FakeResp:
+                    observed_timeouts.append(float(timeout))  # type: ignore[arg-type]
+                    return _FakeResp()
+
+            with mock.patch.object(gemini_receipts, "_no_proxy_opener", return_value=_FakeOpener()):
+                gemini_receipts.dispatch_gemini_bridge_with_receipt(
+                    "test prompt",
+                    session_db=session_db,
+                    env={
+                        "AIMBA_GEMINI_BRIDGE_URLS": "http://127.0.0.1:3391",
+                        "AIMBA_GEMINI_TIMEOUT_MS": "120000",
+                    },
+                    probe_fn=lambda u: {"ok": True, "url": u, "instanceId": u},
+                    clock_fn=lambda: next(ticks),
+                )
+            self.assertEqual(len(observed_timeouts), 1)
+            self.assertLessEqual(observed_timeouts[0], 8.0)
+            self.assertGreater(observed_timeouts[0], 0.0)
+
+            # When remaining budget is ample, +30s headroom over timeout_ms is preserved
+            observed_timeouts.clear()
+            with mock.patch.object(gemini_receipts, "_no_proxy_opener", return_value=_FakeOpener()):
+                gemini_receipts.post_gemini_bridge_send(
+                    "http://127.0.0.1:3391",
+                    prompt="test prompt",
+                    timeout_ms=60_000,
+                    socket_timeout_seconds=500.0,
+                )
+            self.assertEqual(observed_timeouts, [90.0])
 
 
 if __name__ == "__main__":

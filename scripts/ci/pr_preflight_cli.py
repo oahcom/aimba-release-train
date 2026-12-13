@@ -91,15 +91,61 @@ def _validate_ref_syntax(ref: str, *, label: str) -> str:
     return raw
 
 
-def _validate_and_resolve_commit_ref(repo_root: Path, ref: str, *, label: str) -> str:
+def _remaining_git_timeout(
+    default_timeout: float | None,
+    deadline_monotonic: float | None,
+    *,
+    clock_fn: Callable[[], float] = time.monotonic,
+    context: str = "git subprocess",
+) -> float | None:
+    if deadline_monotonic is None:
+        return default_timeout
+    remaining = deadline_monotonic - clock_fn()
+    if remaining <= 0.0:
+        raise TimeoutError(f"deadline reached before {context}")
+    return remaining if default_timeout is None else min(float(default_timeout), remaining)
+
+
+def _run_git_with_deadline(
+    cmd: Sequence[str],
+    *,
+    cwd: Path,
+    check: bool,
+    default_timeout: float | None = None,
+    deadline_monotonic: float | None = None,
+    clock_fn: Callable[[], float] = time.monotonic,
+    context: str = "git subprocess",
+) -> subprocess.CompletedProcess[str]:
+    timeout = _remaining_git_timeout(default_timeout, deadline_monotonic, clock_fn=clock_fn, context=context)
+    run_kw: dict[str, Any] = {"cwd": str(cwd), "capture_output": True, "text": True, "check": check}
+    if timeout is not None:
+        run_kw["timeout"] = timeout
+    try:
+        return subprocess.run(list(cmd), **run_kw)
+    except subprocess.TimeoutExpired as exc:
+        if deadline_monotonic is not None:
+            raise TimeoutError(f"deadline reached during {context}") from exc
+        raise
+
+
+def _validate_and_resolve_commit_ref(
+    repo_root: Path,
+    ref: str,
+    *,
+    label: str,
+    deadline_monotonic: float | None = None,
+    clock_fn: Callable[[], float] = time.monotonic,
+) -> str:
     """Strictly validate a git ref (reject '-' option injection) and resolve to a 40-hex commit SHA."""
     raw = _validate_ref_syntax(ref, label=label)
-    proc = subprocess.run(
+    proc = _run_git_with_deadline(
         ["git", "rev-parse", "--verify", "--end-of-options", f"{raw}^{{commit}}"],
-        cwd=str(repo_root),
-        capture_output=True,
-        text=True,
+        cwd=repo_root,
         check=False,
+        default_timeout=30.0 if deadline_monotonic is not None else None,
+        deadline_monotonic=deadline_monotonic,
+        clock_fn=clock_fn,
+        context=f"git rev-parse ({label})",
     )
     resolved = (proc.stdout or "").strip().lower()
     if proc.returncode != 0 or not _HEX40_RE.fullmatch(resolved):
@@ -107,18 +153,27 @@ def _validate_and_resolve_commit_ref(repo_root: Path, ref: str, *, label: str) -
     return resolved
 
 
-def _resolve_explicit_file_ref(repo_root: Path, ref: str, *, label: str) -> str:
+def _resolve_explicit_file_ref(
+    repo_root: Path,
+    ref: str,
+    *,
+    label: str,
+    deadline_monotonic: float | None = None,
+    clock_fn: Callable[[], float] = time.monotonic,
+) -> str:
     """Resolve a ref for --changed-file mode to a 40-hex commit SHA; never propagate symbolic refs."""
     raw = _validate_ref_syntax(ref, label=label)
     lower = raw.lower()
     if _HEX40_RE.fullmatch(lower):
         return lower
-    proc = subprocess.run(
+    proc = _run_git_with_deadline(
         ["git", "rev-parse", "--verify", "--end-of-options", f"{raw}^{{commit}}"],
-        cwd=str(repo_root),
-        capture_output=True,
-        text=True,
+        cwd=repo_root,
         check=False,
+        default_timeout=30.0 if deadline_monotonic is not None else None,
+        deadline_monotonic=deadline_monotonic,
+        clock_fn=clock_fn,
+        context=f"git rev-parse ({label})",
     )
     resolved = (proc.stdout or "").strip().lower()
     if proc.returncode == 0 and _HEX40_RE.fullmatch(resolved):
@@ -129,16 +184,28 @@ def _resolve_explicit_file_ref(repo_root: Path, ref: str, *, label: str) -> str:
     )
 
 
-def _resolve_diff_refs(repo_root: Path, base_sha: str, head_sha: str, *, resolved: bool) -> tuple[str, str]:
+def _resolve_diff_refs(
+    repo_root: Path,
+    base_sha: str,
+    head_sha: str,
+    *,
+    resolved: bool,
+    deadline_monotonic: float | None = None,
+    clock_fn: Callable[[], float] = time.monotonic,
+) -> tuple[str, str]:
     rb = (
         base_sha.strip().lower()
         if (resolved and _HEX40_RE.fullmatch(base_sha.strip().lower()))
-        else _validate_and_resolve_commit_ref(repo_root, base_sha, label="--base")
+        else _validate_and_resolve_commit_ref(
+            repo_root, base_sha, label="--base", deadline_monotonic=deadline_monotonic, clock_fn=clock_fn
+        )
     )
     rh = (
         head_sha.strip().lower()
         if (resolved and _HEX40_RE.fullmatch(head_sha.strip().lower()))
-        else _validate_and_resolve_commit_ref(repo_root, head_sha, label="--head")
+        else _validate_and_resolve_commit_ref(
+            repo_root, head_sha, label="--head", deadline_monotonic=deadline_monotonic, clock_fn=clock_fn
+        )
     )
     return rb, rh
 
@@ -149,11 +216,18 @@ def _git_changed_files(
     head_sha: str,
     *,
     resolved: bool = False,
+    deadline_monotonic: float | None = None,
+    clock_fn: Callable[[], float] = time.monotonic,
 ) -> list[str]:
-    resolved_base, resolved_head = _resolve_diff_refs(repo_root, base_sha, head_sha, resolved=resolved)
-    proc = subprocess.run(
+    resolved_base, resolved_head = _resolve_diff_refs(
+        repo_root, base_sha, head_sha, resolved=resolved,
+        deadline_monotonic=deadline_monotonic, clock_fn=clock_fn,
+    )
+    proc = _run_git_with_deadline(
         ["git", "-c", "core.quotePath=false", "diff", "--name-only", "--no-renames", "-z", f"{resolved_base}..{resolved_head}", "--"],
-        cwd=str(repo_root), capture_output=True, text=True, check=True,
+        cwd=repo_root, check=True,
+        default_timeout=60.0 if deadline_monotonic is not None else None,
+        deadline_monotonic=deadline_monotonic, clock_fn=clock_fn, context="git diff --name-only",
     )
     return [p for p in proc.stdout.split("\x00") if p]
 
@@ -164,11 +238,18 @@ def _git_diff_stat(
     head_sha: str,
     *,
     resolved: bool = False,
+    deadline_monotonic: float | None = None,
+    clock_fn: Callable[[], float] = time.monotonic,
 ) -> str:
-    resolved_base, resolved_head = _resolve_diff_refs(repo_root, base_sha, head_sha, resolved=resolved)
-    proc = subprocess.run(
+    resolved_base, resolved_head = _resolve_diff_refs(
+        repo_root, base_sha, head_sha, resolved=resolved,
+        deadline_monotonic=deadline_monotonic, clock_fn=clock_fn,
+    )
+    proc = _run_git_with_deadline(
         ["git", "-c", "core.quotePath=false", "diff", "--stat", f"{resolved_base}..{resolved_head}", "--"],
-        cwd=str(repo_root), capture_output=True, text=True, check=True,
+        cwd=repo_root, check=True,
+        default_timeout=60.0 if deadline_monotonic is not None else None,
+        deadline_monotonic=deadline_monotonic, clock_fn=clock_fn, context="git diff --stat",
     )
     return proc.stdout.strip()
 
@@ -247,8 +328,11 @@ def build_preflight_plan(
     config: Mapping[str, Any] | None = None,
     strict_orphans: bool = False,
     trusted_ref: str | None = None,
+    deadline_monotonic: float | None = None,
+    clock_fn: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
     """Build exact Layer 1 and/or Layer 2 slim prompts aligned 100% with release-train reuse."""
+    _remaining_git_timeout(None, deadline_monotonic, clock_fn=clock_fn, context="build_preflight_plan")
     cfg = dict(config) if config is not None else load_release_owners(DEFAULT_CONFIG_PATH)
     norm_repo = normalize_repo_id(repo)
     if norm_repo is None:
@@ -298,11 +382,15 @@ def build_preflight_plan(
             for oid in owner_ids_for_plan
         )
         raw_diff_entries = (
-            collect_git_raw_diff_entries(repo_root, norm_base, norm_head)
+            collect_git_raw_diff_entries(
+                repo_root, norm_base, norm_head,
+                deadline_monotonic=deadline_monotonic, clock_fn=clock_fn,
+            )
             if has_non_chief
             else None
         )
         for oid in owner_ids_for_plan:
+            _remaining_git_timeout(None, deadline_monotonic, clock_fn=clock_fn, context=f"build_preflight_plan owner_{oid}")
             oid_upper = str(oid).strip().upper()
             spec = owners_map.get(oid, {})
             is_chief = (oid_upper == chief_upper) or bool(spec.get("is_chief_owner"))
@@ -319,6 +407,8 @@ def build_preflight_plan(
                     changed_files=files,
                     repo=norm_repo,
                     raw_diff_entries=raw_diff_entries,
+                    deadline_monotonic=deadline_monotonic,
+                    clock_fn=clock_fn,
                 )
             )
             l2 = build_owner_review_prompt(
@@ -337,6 +427,8 @@ def build_preflight_plan(
                 slim_prompt=True,
                 domain_scope_fingerprint=scope_fp,
                 repo=norm_repo,
+                deadline_monotonic=deadline_monotonic,
+                clock_fn=clock_fn,
             )
             core_sha = None if is_chief else prompt_core_spec_sha256(l2, release_sha=norm_head)
             prompts[f"owner_{oid_upper}"] = {

@@ -18,7 +18,9 @@ from typing import Any, Callable, Mapping, Sequence
 
 from scripts.ci.release_approval import (
     VERDICT_APPROVE,
+    VERDICT_CLASSIFICATION_APPROVED,
     VERDICT_CLASSIFICATION_BUG,
+    VERDICT_CLASSIFICATION_BUSINESS_REJECT,
     VERDICT_REJECT,
     VERDICT_UNKNOWN,
     build_unknown_bug_diagnostic,
@@ -947,6 +949,24 @@ def _validate_outcome_for_receipt(outcome: OwnerReviewOutcome, pr_number: int, h
         )
     if outcome.status not in ("passed", "changes_requested"):
         raise ValueError(f"Invalid owner review outcome status: {outcome.status!r}")
+    expected_pair = (
+        (VERDICT_APPROVE, VERDICT_CLASSIFICATION_APPROVED)
+        if outcome.status == "passed"
+        else (VERDICT_REJECT, VERDICT_CLASSIFICATION_BUSINESS_REJECT)
+    )
+    if (outcome.verdict, outcome.verdict_classification) != expected_pair:
+        reason = (
+            f"PR #{pr_number} owner review outcome mismatch: status={outcome.status!r} "
+            f"requires verdict={expected_pair[0]!r}/classification={expected_pair[1]!r}, "
+            f"got verdict={outcome.verdict!r}/classification={outcome.verdict_classification!r}"
+        )
+        diags = (
+            build_unknown_bug_diagnostic(
+                owner="", pr_number=pr_number, release_sha=head_sha, phase="pr_owner_gate",
+                reason=reason, bug_code="outcome_verdict_mismatch",
+            ),
+        )
+        raise OwnerReviewProtocolBugError(reason, pr_number=pr_number, bug_diagnostics=diags, bug_code="outcome_verdict_mismatch")
 
 
 def _make_unexpected_error_action(

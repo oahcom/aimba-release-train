@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import ipaddress
 import json
 import math
@@ -422,12 +423,8 @@ def _is_gemini_clients_busy_error(exc: BaseException) -> bool:
     try:
         parsed = json.loads(text)
     except (ValueError, TypeError):
-        if len(body or "") >= _MAX_HTTP_ERROR_BODY_BYTES and text.startswith("{"):
-            code_m = re.search(r'(?:^|[{,])\s*"(?:errorCode|code)"\s*:\s*"([A-Za-z0-9_]+)"', text)
-            if code_m:
-                return code_m.group(1).strip().upper() == "GEMINI_CLIENTS_BUSY"
         return False
-    if not isinstance(parsed, Mapping):
+    if not isinstance(parsed, dict):
         return False
     for key in ("errorCode", "code"):
         val = parsed.get(key)
@@ -451,15 +448,28 @@ def _extract_bridge_chat_id(payload: Mapping[str, Any]) -> str:
 
 
 def post_gemini_bridge_send(
-    url: str, *, prompt: str, model: str = "Neon", mode: str = "task", timeout_ms: int = DEFAULT_GEMINI_TIMEOUT_MS,
+    url: str,
+    *,
+    prompt: str,
+    model: str = "Neon",
+    mode: str = "task",
+    timeout_ms: int = DEFAULT_GEMINI_TIMEOUT_MS,
+    socket_timeout_seconds: Optional[float] = None,
 ) -> Dict[str, Any]:
+    default_socket_timeout = (timeout_ms / 1000.0) + 30.0
+    if socket_timeout_seconds is not None:
+        if float(socket_timeout_seconds) <= 0.0:
+            raise TimeoutError("Gemini bridge socket timeout budget exhausted")
+        effective_socket_timeout = min(default_socket_timeout, float(socket_timeout_seconds))
+    else:
+        effective_socket_timeout = default_socket_timeout
     body = json.dumps(
         {"prompt": prompt, "mode": mode, "model": model, "newChat": True, "timeoutMs": timeout_ms},
         ensure_ascii=False,
     ).encode("utf-8")
     req = urllib.request.Request(f"{url}/send", data=body, headers={"Content-Type": "application/json"}, method="POST")
     try:
-        with _no_proxy_opener().open(req, timeout=(timeout_ms / 1000.0) + 30.0) as resp:
+        with _no_proxy_opener().open(req, timeout=effective_socket_timeout) as resp:
             status = getattr(resp, "status", 200)
             raw = resp.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as exc:
@@ -674,9 +684,18 @@ def dispatch_gemini_bridge_with_receipt(
         attempt_timeout_ms = min(timeout_ms, remaining_ms)
         try:
             try:
-                cand_payload = send_fn(
-                    candidate_url, prompt=prompt, model=model, mode=mode, timeout_ms=attempt_timeout_ms
-                )
+                send_kw: Dict[str, Any] = {
+                    "prompt": prompt, "model": model, "mode": mode, "timeout_ms": attempt_timeout_ms,
+                }
+                try:
+                    send_params = inspect.signature(send_fn).parameters
+                    if "socket_timeout_seconds" in send_params or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in send_params.values()
+                    ):
+                        send_kw["socket_timeout_seconds"] = remaining_ms / 1000.0
+                except (TypeError, ValueError):
+                    pass
+                cand_payload = send_fn(candidate_url, **send_kw)
             except Exception as exc:
                 err_body = _read_http_error_body(exc) if isinstance(exc, urllib.error.HTTPError) else ""
                 body_preview = " ".join(err_body.split())[:240]
