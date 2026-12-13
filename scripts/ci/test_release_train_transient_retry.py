@@ -607,5 +607,72 @@ class TestGitHubCLITransientRetry(unittest.TestCase):
         self.assertEqual(err_calls["n"], 1)
 
 
+    def test_truncated_json_and_stream_retry_and_non_transient_json_syntax_fails_closed(self) -> None:
+        transient_truncated = [
+            "unexpected end of JSON input",
+            "Command failed (1): gh api --paginate --slurp repos/oahcom/repo/pulls\nunexpected end of JSON input",
+            "UNEXPECTED END OF JSON INPUT",
+            "unexpected end of stream",
+        ]
+        for msg in transient_truncated:
+            with self.subTest(transient_truncated=msg):
+                self.assertTrue(is_transient_error(RuntimeError(msg)))
+                self.assertFalse(is_rate_limit_error(RuntimeError(msg)))
+
+        non_transient_json = [
+            "invalid character '<' looking for beginning of value",
+            "json: cannot unmarshal string into Go value of type int",
+            "JSONDecodeError: Expecting property name enclosed in double quotes",
+            "HTTP 422: Unprocessable Entity: unexpected end of JSON input",
+        ]
+        for msg in non_transient_json:
+            with self.subTest(non_transient_json=msg):
+                self.assertFalse(is_transient_error(RuntimeError(msg)))
+                self.assertFalse(is_rate_limit_error(RuntimeError(msg)))
+
+        # End-to-end retry recovers when gh api --paginate --slurp hits truncated JSON once
+        attempts = {"n": 0}
+        sleeps: list[float] = []
+
+        def flaky_slurp() -> list[dict[str, int]]:
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                raise RuntimeError(
+                    "Command failed (1): gh api --paginate --slurp repos/oahcom/repo/pulls\n"
+                    "unexpected end of JSON input"
+                )
+            return [{"number": 42}]
+
+        result = run_with_transient_retry(
+            flaky_slurp,
+            attempts=3,
+            backoff_seconds=0.1,
+            sleep_fn=sleeps.append,
+            rand_fn=lambda: 0.5,
+        )
+        self.assertEqual(result, [{"number": 42}])
+        self.assertEqual(attempts["n"], 2)
+        self.assertEqual(len(sleeps), 1)
+
+        # Non-transient JSON syntax error fails closed on attempt 1 without sleeping
+        bad_attempts = {"n": 0}
+        bad_sleeps: list[float] = []
+
+        def bad_json() -> None:
+            bad_attempts["n"] += 1
+            raise RuntimeError("invalid character '<' looking for beginning of value")
+
+        with self.assertRaisesRegex(RuntimeError, "invalid character"):
+            run_with_transient_retry(
+                bad_json,
+                attempts=3,
+                backoff_seconds=0.1,
+                sleep_fn=bad_sleeps.append,
+                rand_fn=lambda: 0.5,
+            )
+        self.assertEqual(bad_attempts["n"], 1)
+        self.assertEqual(bad_sleeps, [])
+
+
 if __name__ == "__main__":
     unittest.main()
