@@ -12,7 +12,7 @@ Enforces the hard 2-run Owner review cap on open, non-draft PRs targeting `relea
 """
 from __future__ import annotations
 
-import concurrent.futures, datetime as dt, functools, inspect, json, os, re, subprocess, sys, threading, time
+import concurrent.futures, functools, inspect, json, os, re, subprocess, sys, threading, time
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -238,8 +238,16 @@ def _default_list_open_prs(repo: str, active_release_branch: str | None) -> list
     return out
 
 
-def _default_get_pr_comments(repo: str, pr_number: int) -> list[dict[str, Any]]:
-    return _gh_api_paginate_list(f"repos/{repo}/issues/{pr_number}/comments?per_page=100")
+def _default_get_pr_comments(
+    repo: str,
+    pr_number: int,
+    *,
+    timeout: int | float | None = None,
+    attempts: int | None = None,
+) -> list[dict[str, Any]]:
+    _ = attempts  # Single-shot _gh_api_paginate_list never sleeps or retries.
+    eff_timeout = 45 if timeout is None else timeout
+    return _gh_api_paginate_list(f"repos/{repo}/issues/{pr_number}/comments?per_page=100", timeout=eff_timeout)
 
 
 def _default_post_pr_comment(
