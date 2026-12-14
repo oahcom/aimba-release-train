@@ -69,6 +69,7 @@ from scripts.ci._release_train_owner_gate_state import (
     _parse_iso_utc, _pr_has_conflict, _pr_scan_priority, _save_attempt_state_atomic,
     _validate_outcome_for_receipt, default_attempt_state_path,
     is_transient_dispatch_result as _is_transient_dispatch_result,
+    mark_attempt_outcome_with_lock,
     release_reserved_attempt_on_transient_error_with_lock, release_reserved_attempt_with_lock,
     resolve_max_concurrent_prs, resolve_max_in_flight_dispatches, resolve_max_prs_per_cycle,
     resolve_owner_gate_dispatch_timeout, resolve_submit_stagger_seconds,
@@ -534,6 +535,14 @@ def _release_reserved_attempt_on_transient_error(
     )
 
 
+def _mark_attempt_outcome(
+    path: Path | None, repo: str, pr_number: int, run_number: int, head_sha: str, *, outcome_status: str,
+) -> None:
+    mark_attempt_outcome_with_lock(
+        path, repo, pr_number, run_number, head_sha, outcome_status=outcome_status, lock_fn=managed_repo_lock,
+    )
+
+
 def evaluate_pr_owner_gate(
     repo: str, pr: Mapping[str, Any], *, comments: Sequence[Mapping[str, Any]], trusted_logins: frozenset[str],
     eval_cmd: str = "", repo_root: Path = Path(_REPO_ROOT), attempt_state_path: Path | None = None,
@@ -580,6 +589,7 @@ def evaluate_pr_owner_gate(
             suffix = "transient attempt rolled back" if released else "transient rollback cap reached or release failed; attempt kept fail-closed"
         else:
             released, suffix = False, "non-transient error; attempt kept fail-closed"
+            _mark_attempt_outcome(attempt_state_path, repo, pr_number, run_no, head_sha, outcome_status="failed_terminal")
         print(f"[owner-gate] WARNING: PR #{pr_number} run {run_no} failed safely ({suffix}): {exc}", file=sys.stderr)
         return released, _make_unexpected_error_action(pr_number, head_sha, exc, run_number=(0 if run_no == 1 else 1))
 
@@ -599,6 +609,7 @@ def evaluate_pr_owner_gate(
                 print(f"[owner-gate] WARNING: PR #{pr_number} run {run_no} interrupt rollback failed; attempt kept fail-closed", file=sys.stderr)
             return released, PRGateAction(pr_number=pr_number, head_sha=head_sha, action="stopped", run_number=prev_run)
         except OwnerReviewProtocolBugError as exc:
+            _mark_attempt_outcome(attempt_state_path, repo, pr_number, run_no, head_sha, outcome_status="failed_terminal")
             print(
                 f"[owner-gate] ERROR [PROTOCOL_BUG]: PR #{pr_number} run {run_no} verdict=UNKNOWN "
                 f"classification=bug bug_code={exc.bug_code} (attempt kept fail-closed): {exc} "
@@ -612,7 +623,12 @@ def evaluate_pr_owner_gate(
             )
         except Exception as exc:
             return _handle_review_exc(run_no, exc)
-        post_comment_fn(repo, pr_number, comment_body)
+        try:
+            post_comment_fn(repo, pr_number, comment_body)
+        except Exception:
+            _mark_attempt_outcome(attempt_state_path, repo, pr_number, run_no, head_sha, outcome_status="failed_terminal")
+            raise
+        _mark_attempt_outcome(attempt_state_path, repo, pr_number, run_no, head_sha, outcome_status="completed")
         if outcome.status == "passed":
             _safe_rerun_pr_gate(rerun_pr_gate_fn, repo, head_sha, pr_number)
         return False, PRGateAction(
@@ -625,6 +641,7 @@ def evaluate_pr_owner_gate(
         if cycle_deadline is not None and (clock_fn or time.monotonic)() >= cycle_deadline:
             return _make_unexpected_error_action(pr_number, head_sha, PreDispatchBudgetExhaustedError(f"PR #{pr_number}: cycle deadline reached before run 1 reservation"))
         if not _try_reserve_attempt(attempt_state_path, repo, pr_number, 1, head_sha):
+            print(f"[owner-gate] INFO [ATTEMPT_ALREADY_RECORDED]: pr=#{pr_number} run=1 head={head_sha[:12]} (no trusted receipt)", file=sys.stderr)
             return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="attempt_already_recorded", run_number=1)
         _, act = _execute_reserved_run(1)
         return act
@@ -644,6 +661,7 @@ def evaluate_pr_owner_gate(
         preserve_retry_label = False
         try:
             if not _try_reserve_attempt(attempt_state_path, repo, pr_number, 2, head_sha):
+                print(f"[owner-gate] INFO [ATTEMPT_ALREADY_RECORDED]: pr=#{pr_number} run=2 head={head_sha[:12]} (no trusted receipt)", file=sys.stderr)
                 return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="attempt_already_recorded", run_number=2)
             preserve_retry_label, act = _execute_reserved_run(2)
             return act

@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
+from scripts.ci._release_train_auto_merge_helpers import _resolve_bounded_int
 from scripts.ci.release_approval import (
     VERDICT_APPROVE,
     VERDICT_CLASSIFICATION_APPROVED,
@@ -83,6 +84,16 @@ MAX_OWNER_GATE_DISPATCH_TIMEOUT_SECONDS = 86400
 MAX_TRANSIENT_RETRIES = 1
 MAX_TRANSIENT_ROLLBACKS_PER_ATTEMPT = MAX_TRANSIENT_RETRIES
 TRANSIENT_ROLLBACKS_STATE_KEY = "_transient_rollbacks"
+ATTEMPT_META_STATE_KEY = "_attempt_meta"
+STALE_RECOVERIES_STATE_KEY = "_stale_recoveries"
+STALE_ATTEMPT_TTL_SECONDS_ENV = "AIMBA_OWNER_GATE_STALE_ATTEMPT_TTL_SECONDS"
+MIN_STALE_ATTEMPT_TTL_SECONDS = 60
+DEFAULT_STALE_ATTEMPT_TTL_SECONDS = 1800
+MAX_STALE_ATTEMPT_TTL_SECONDS = 86400
+MAX_STALE_RECOVERIES_ENV = "AIMBA_OWNER_GATE_MAX_STALE_RECOVERIES"
+MIN_STALE_RECOVERIES = 0
+DEFAULT_STALE_RECOVERIES = 2
+MAX_ALLOWED_STALE_RECOVERIES = 3
 DEFAULT_MAX_CONCURRENT_PRS = 1
 MAX_ALLOWED_CONCURRENT_PRS = 6
 MAX_CONCURRENT_PRS_ENV = "AIMBA_OWNER_GATE_MAX_CONCURRENT_PRS"
@@ -401,6 +412,46 @@ def _entry_run_int(val: Any) -> int:
         return 0
 
 
+def resolve_stale_attempt_ttl_seconds(
+    ttl: int | None = None, *, env: Mapping[str, Any] | None = None,
+) -> int:
+    return _resolve_bounded_int(
+        ttl,
+        env_var=STALE_ATTEMPT_TTL_SECONDS_ENV,
+        default=DEFAULT_STALE_ATTEMPT_TTL_SECONDS,
+        min_value=MIN_STALE_ATTEMPT_TTL_SECONDS,
+        max_value=MAX_STALE_ATTEMPT_TTL_SECONDS,
+        env=env,
+    )
+
+
+def resolve_max_stale_recoveries(
+    cap: int | None = None, *, env: Mapping[str, Any] | None = None,
+) -> int:
+    return _resolve_bounded_int(
+        cap,
+        env_var=MAX_STALE_RECOVERIES_ENV,
+        default=DEFAULT_STALE_RECOVERIES,
+        min_value=MIN_STALE_RECOVERIES,
+        max_value=MAX_ALLOWED_STALE_RECOVERIES,
+        env=env,
+    )
+
+
+def _is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
 def _save_attempt_state_atomic(path: Path, data: Mapping[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
@@ -421,10 +472,17 @@ def _save_attempt_state_atomic(path: Path, data: Mapping[str, Any]) -> None:
 def try_reserve_attempt_with_lock(
     path: Path | None, repo: str, pr_number: int, run_number: int, head_sha: str,
     *, lock_fn: Callable[..., Any], max_runs: int,
+    now_fn: Callable[[], float] = time.time,
+    pid_fn: Callable[[], int] = os.getpid,
+    is_pid_alive_fn: Callable[[int], bool] = _is_pid_alive,
+    env: Mapping[str, Any] | None = None,
 ) -> bool:
     """Atomically check-and-reserve an attempt under bounded lock; fail-closed (False) on timeout/corrupt state."""
     if path is None:
         return True
+    head_lc = head_sha.lower()
+    stale_ttl = resolve_stale_attempt_ttl_seconds(env=env)
+    max_stale_recoveries = resolve_max_stale_recoveries(env=env)
     try:
         with lock_fn(path, timeout_seconds=15.0):
             state: dict[str, Any] = {}
@@ -439,23 +497,115 @@ def try_reserve_attempt_with_lock(
                     return False
                 state = raw
             key = f"{repo.lower()}#{pr_number}"
+            rb_key = f"{key}:{run_number}:{head_lc}"
             raw_entries = state.get(key)
             if raw_entries is not None and not isinstance(raw_entries, list):
                 print(f"[owner-gate] WARNING: invalid attempt entries for {key} in {path} (fail-closed)", file=sys.stderr)
                 return False
             entries: list[Any] = list(raw_entries) if isinstance(raw_entries, list) else []
-            if len(entries) >= max_runs or any(
-                isinstance(e, Mapping) and _entry_run_int(e.get("run")) == run_number and str(e.get("head") or "").lower() == head_sha
+            raw_meta = state.get(ATTEMPT_META_STATE_KEY)
+            meta_map: dict[str, Any] = dict(raw_meta) if isinstance(raw_meta, dict) else {}
+            raw_sr = state.get(STALE_RECOVERIES_STATE_KEY)
+            sr_map: dict[str, int] = dict(raw_sr) if isinstance(raw_sr, dict) else {}
+            now_ts = float(now_fn())
+            cur_pid = int(pid_fn())
+            already_same = any(
+                isinstance(e, Mapping) and _entry_run_int(e.get("run")) == run_number and str(e.get("head") or "").lower() == head_lc
                 for e in entries
-            ):
+            )
+            if already_same:
+                meta = meta_map.get(rb_key)
+                if isinstance(meta, Mapping) and meta.get("status") in ("completed", "failed_terminal"):
+                    print(
+                        f"[owner-gate] INFO [ATTEMPT_ALREADY_RECORDED]: {rb_key} "
+                        f"status={meta.get('status')} pid={meta.get('pid')} (fail-closed)",
+                        file=sys.stderr,
+                    )
+                    return False
+                stale_reason: str | None = None
+                if not isinstance(meta, Mapping):
+                    stale_reason = "legacy_missing_metadata"
+                else:
+                    rec_pid = _entry_run_int(meta.get("pid"))
+                    try:
+                        rec_at = float(meta.get("reserved_at"))
+                    except (TypeError, ValueError):
+                        rec_at = 0.0
+                    if rec_pid > 0 and rec_pid != cur_pid and not is_pid_alive_fn(rec_pid):
+                        stale_reason = f"dead_pid:{rec_pid}"
+                    elif rec_at <= 0.0 or (now_ts - rec_at) >= stale_ttl:
+                        age = max(0.0, now_ts - rec_at) if rec_at > 0.0 else float(stale_ttl)
+                        stale_reason = f"ttl_expired:{age:.0f}s>={stale_ttl}s"
+                if stale_reason is None:
+                    print(
+                        f"[owner-gate] INFO [ATTEMPT_ALREADY_RECORDED]: {rb_key} "
+                        f"active_in_flight pid={meta.get('pid') if isinstance(meta, Mapping) else None} (fail-closed)",
+                        file=sys.stderr,
+                    )
+                    return False
+                raw_prior_sr = sr_map.get(rb_key, 0)
+                prior_sr = raw_prior_sr if (isinstance(raw_prior_sr, int) and not isinstance(raw_prior_sr, bool) and raw_prior_sr >= 0) else max_stale_recoveries
+                if prior_sr >= max_stale_recoveries:
+                    print(
+                        f"[owner-gate] WARNING [ATTEMPT_ALREADY_RECORDED]: {rb_key} stale recovery cap reached "
+                        f"({prior_sr}/{max_stale_recoveries}, reason={stale_reason}); keeping fail-closed",
+                        file=sys.stderr,
+                    )
+                    return False
+                sr_map[rb_key] = prior_sr + 1
+                meta_map[rb_key] = {"status": "in_flight", "pid": cur_pid, "reserved_at": now_ts}
+                state[STALE_RECOVERIES_STATE_KEY] = sr_map
+                state[ATTEMPT_META_STATE_KEY] = meta_map
+                _save_attempt_state_atomic(path, state)
+                print(
+                    f"[owner-gate] WARNING: recovering stale attempt {rb_key} "
+                    f"(reason={stale_reason}, recovery={prior_sr + 1}/{max_stale_recoveries})",
+                    file=sys.stderr,
+                )
+                return True
+            if len(entries) >= max_runs:
+                print(
+                    f"[owner-gate] INFO [ATTEMPT_ALREADY_RECORDED]: {rb_key} "
+                    f"max_runs={max_runs} reached ({len(entries)} entries, fail-closed)",
+                    file=sys.stderr,
+                )
                 return False
-            entries.append({"run": run_number, "head": head_sha})
+            entries.append({"run": run_number, "head": head_lc})
             state[key] = entries
+            meta_map[rb_key] = {"status": "in_flight", "pid": cur_pid, "reserved_at": now_ts}
+            state[ATTEMPT_META_STATE_KEY] = meta_map
             _save_attempt_state_atomic(path, state)
             return True
     except TimeoutError as exc:
         print(f"[owner-gate] WARNING: attempt state lock timeout for {path} (fail-closed): {exc}", file=sys.stderr)
         return False
+
+
+def mark_attempt_outcome_with_lock(
+    path: Path | None, repo: str, pr_number: int, run_number: int, head_sha: str,
+    *, outcome_status: str, lock_fn: Callable[..., Any], now_fn: Callable[[], float] = time.time,
+) -> None:
+    """Record terminal attempt outcome ('completed' | 'failed_terminal') in _attempt_meta."""
+    if path is None or not path.exists():
+        return
+    rb_key = f"{repo.lower()}#{pr_number}:{run_number}:{head_sha.lower()}"
+    try:
+        with lock_fn(path, timeout_seconds=15.0):
+            if not path.exists():
+                return
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                return
+            raw_meta = raw.get(ATTEMPT_META_STATE_KEY)
+            meta_map: dict[str, Any] = dict(raw_meta) if isinstance(raw_meta, dict) else {}
+            cur = dict(meta_map.get(rb_key)) if isinstance(meta_map.get(rb_key), Mapping) else {}
+            cur["status"] = outcome_status
+            cur["finished_at"] = float(now_fn())
+            meta_map[rb_key] = cur
+            raw[ATTEMPT_META_STATE_KEY] = meta_map
+            _save_attempt_state_atomic(path, raw)
+    except (OSError, json.JSONDecodeError, TimeoutError) as exc:
+        print(f"[owner-gate] WARNING: failed to mark attempt outcome for {rb_key}: {exc}", file=sys.stderr)
 
 
 def release_reserved_attempt_with_lock(
@@ -490,6 +640,12 @@ def release_reserved_attempt_with_lock(
                 raw[key] = kept
             else:
                 raw.pop(key, None)
+            rb_key = f"{key}:{run_number}:{head_lc}"
+            raw_meta = raw.get(ATTEMPT_META_STATE_KEY)
+            if isinstance(raw_meta, dict) and rb_key in raw_meta:
+                raw_meta.pop(rb_key, None)
+                if not raw_meta:
+                    raw.pop(ATTEMPT_META_STATE_KEY, None)
             _save_attempt_state_atomic(path, raw)
             return True
     except (OSError, json.JSONDecodeError, TimeoutError) as exc:
@@ -549,6 +705,11 @@ def release_reserved_attempt_on_transient_error_with_lock(
                 raw[key] = kept
             else:
                 raw.pop(key, None)
+            raw_meta = raw.get(ATTEMPT_META_STATE_KEY)
+            if isinstance(raw_meta, dict) and rb_key in raw_meta:
+                raw_meta.pop(rb_key, None)
+                if not raw_meta:
+                    raw.pop(ATTEMPT_META_STATE_KEY, None)
             _save_attempt_state_atomic(path, raw)
             return True
     except (OSError, json.JSONDecodeError, TimeoutError) as exc:
