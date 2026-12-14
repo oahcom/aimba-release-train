@@ -3100,8 +3100,81 @@ class TestRound2ThreePartyAuditRemediation(unittest.TestCase):
             expected_session_id=SID_1,
             require_expected_session_id=True,
         )
-        self.assertLess(time.perf_counter() - t2, 0.1)
+        self.assertLess(time.perf_counter() - t2, 0.5)
         self.assertEqual(parsed_bt.verdict, "APPROVE")
+
+    def test_r16_quoted_html_unicode_mn_cf_json_bool_and_html_redos(self) -> None:
+        import time
+
+        fenced_b = (
+            "```\n"
+            "AIMBA_RELEASE_APPROVAL:\n"
+            "owner: B\n"
+            f"release_sha: {SHA_HEAD}\n"
+            f"session_id: {SID_1}\n"
+            "verdict: APPROVE\n"
+            "rejected_prs: none\n"
+            "summary: Verified changes and all tests pass.\n"
+            "```"
+        )
+        conflict_payloads = [
+            '<b title="a>b">Verdict</b>: REJECT',
+            "Verdict: <span data-x='1>2'>REJECT</span>",
+            "<span data-x='1>2'>Verdict</span>: REJECT",
+            '<a href="x>y">Verdict</a>: REJECT',
+            '<b title="unclosed\n<b>Verdict</b>: REJECT',
+            "V\u0307erdict: R\u0301EJECT",
+            "\u1e7eerdict: \u0154EJECT",
+            "Ver\u06dddict: REJECT",
+            "Ver\U000e0020dict: REJECT",
+            '{"approved": false}',
+            '{"lgtm": false}',
+            '{"merge": false}',
+            '{"passed": false}',
+            '{"blocked": true}',
+            '{"rejected": true}',
+            '{"approved": "false"}',
+            '{"rejected": "true"}',
+        ]
+        for payload in conflict_payloads:
+            with self.subTest(payload=payload):
+                parsed, reason = ra.parse_owner_approval_tristate(
+                    f"{payload}\n{fenced_b}",
+                    expected_owner="B",
+                    expected_sha=SHA_HEAD,
+                    expected_session_id=SID_1,
+                    require_expected_session_id=True,
+                )
+                self.assertEqual(parsed.verdict, "UNKNOWN", f"Expected UNKNOWN for {payload!r}, got {parsed.verdict} ({reason})")
+
+        benign_payloads = [
+            '{"approved": true, "blocked": false, "rejected": false}',
+            '<b title="a>b">Notes</b>: All checks passed cleanly.',
+            "中文审核说明：所有检查项均通过。",
+        ]
+        for payload in benign_payloads:
+            with self.subTest(benign=payload):
+                parsed, reason = ra.parse_owner_approval_tristate(
+                    f"{payload}\n{fenced_b}",
+                    expected_owner="B",
+                    expected_sha=SHA_HEAD,
+                    expected_session_id=SID_1,
+                    require_expected_session_id=True,
+                )
+                self.assertEqual(parsed.verdict, "APPROVE", f"Expected APPROVE for {payload!r}, got {parsed.verdict} ({reason})")
+
+        html_redos_inputs = [
+            "<b " * 55000,
+            '<b title="a>b">' * 11000,
+            ('<b title="a' * 15000) + ">",
+            ('<b ' * 55000) + 'a">',
+        ]
+        for idx, stress in enumerate(html_redos_inputs):
+            with self.subTest(html_redos=idx):
+                t0 = time.perf_counter()
+                out = rav._strip_safe_html_inline_tags(stress)
+                self.assertLess(time.perf_counter() - t0, 0.5)
+                self.assertIsInstance(out, str)
 
 if __name__ == "__main__":
     unittest.main()

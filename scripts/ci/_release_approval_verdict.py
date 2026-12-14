@@ -852,7 +852,11 @@ _OWNER_VERDICT_LINE_PAT = (
     rf"(?>{_HWS}|[*_`~])*[:：](?>{_HWS}|[*_`~])*{_CONFLICT_TOKENS_PAT}\b"
 )
 _OWNER_JSON_CONFLICT_PAT = (
+    r"(?:"
     rf"""["'](?:final[\s_-]*verdict|verdict|decision|status|conclusion|outcome|result|recommendation)["']{_HWS}*:{_HWS}*["']{_CONFLICT_TOKENS_PAT}["']"""
+    rf"""|["'](?:approved|lgtm|merge|passed)["']{_HWS}*:{_HWS}*(?:false\b|["']false["'])"""
+    rf"""|["'](?:blocked|rejected)["']{_HWS}*:{_HWS}*(?:true\b|["']true["'])"""
+    r")"
 )
 _OWNER_VERDICT_LINE_CONFLICT_RE = re.compile(_OWNER_VERDICT_LINE_PAT, re.IGNORECASE | re.MULTILINE)
 _OWNER_JSON_CONFLICT_RE = re.compile(_OWNER_JSON_CONFLICT_PAT, re.IGNORECASE)
@@ -883,14 +887,13 @@ _VERDICT_LINE_KEYWORDS_LOWER = (
     "veto",
     "decline",
     "abort",
+    "false",
 )
 _PHRASE_HINT_KEYWORDS_LOWER = ("approve", "changes", "do_not_merge", "不予", "不能批准", "拒绝合入", "驳回发布")
 _RE_IGNORECASE_FOLD = str.maketrans({"\u0130": "i", "\u0131": "i", "\u017f": "s", "\u212a": "k"})
-_INVISIBLE_CHAR_RE = re.compile(
-    r"[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\uffa0]"
-)
-_SAFE_HTML_INLINE_TAG_RE = re.compile(
-    r"</?(?:b|strong|em|i|u|s|strike|del|ins|span|font|mark|small|big|sub|sup|kbd|samp|var|cite|q|abbr|a|p|div|li|td|th|h[1-6]|br|wbr)(?=[\s/>])[^>]*>",
+_EXTRA_INVISIBLE_CHARS = frozenset("\u115f\u1160\u3164\uffa0")
+_SAFE_HTML_INLINE_TAG_START_RE = re.compile(
+    r"</?(?:b|strong|em|i|u|s|strike|del|ins|span|font|mark|small|big|sub|sup|kbd|samp|var|cite|q|abbr|a|p|div|li|td|th|h[1-6]|br|wbr)(?=[\s/>])",
     re.IGNORECASE,
 )
 _HOMOGLYPH_TRANS = str.maketrans({
@@ -932,14 +935,38 @@ class _OwnerBodyConflictMatcher:
 _OWNER_BODY_CONFLICT_RE = _OwnerBodyConflictMatcher()
 
 
+def _strip_safe_html_inline_tags(text: str) -> str:
+    """Strip safe inline HTML tags using quote-aware O(N) scanning."""
+    out: list[str] = []
+    pos = 0
+    last = 0
+    next_gt = -2
+    while True:
+        m = _SAFE_HTML_INLINE_TAG_START_RE.search(text, pos)
+        if m is None:
+            break
+        tag_end, next_gt = _find_html_tag_end(text, m.end(), next_gt)
+        if tag_end == -1:
+            if next_gt == -1:
+                break
+            nl = text.find("\n", m.end(), next_gt)
+            pos = nl + 1 if nl != -1 else next_gt + 1
+            continue
+        out.append(text[last:m.start()])
+        last = pos = tag_end + 1
+    if last == 0:
+        return text
+    out.append(text[last:])
+    return "".join(out)
+
+
 def _normalize_conflict_text(text: str) -> str:
-    """Normalize line breaks, invisible chars, NFKC/homoglyphs, and safe inline HTML tags."""
+    """Normalize line breaks, NFKD + Mn/Cf invisible chars, homoglyphs, and safe inline HTML tags."""
     norm = _LINE_BREAK_RE.sub("\n", text)
     if not norm.isascii():
-        norm = _INVISIBLE_CHAR_RE.sub("", norm)
-        norm = unicodedata.normalize("NFKC", norm).translate(_HOMOGLYPH_TRANS)
+        norm = "".join(ch for ch in unicodedata.normalize("NFKD", norm) if ch not in _EXTRA_INVISIBLE_CHARS and unicodedata.category(ch) not in ("Mn", "Cf")).translate(_HOMOGLYPH_TRANS)
     if "<" in norm:
-        norm = _SAFE_HTML_INLINE_TAG_RE.sub("", norm)
+        norm = _strip_safe_html_inline_tags(norm)
     return norm
 
 

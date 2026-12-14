@@ -512,7 +512,15 @@ def strip_non_authoritative_both_with_meta(text: str) -> Tuple[str, str, bool]:
             while j < n and s[j] == "`":
                 j += 1
             ticks = j - i
-            found = _find_closing_backticks(s, j, ticks)
+            if ticks == 1:
+                cand = s.find("`", j)
+                if cand != -1 and (cand + 1 >= n or s[cand + 1] != "`"):
+                    out_block.append(s[i : cand + 1])
+                    i = cand + 1
+                    continue
+                found = -1 if cand == -1 else _find_closing_backticks(s, cand, 1)
+            else:
+                found = _find_closing_backticks(s, j, ticks)
             if found == -1:
                 full_frozen = True
                 out_block.append(s[i:j])
@@ -661,36 +669,38 @@ def strip_code_for_conflict_scan(text: str, *, strip_block_markdown: bool = True
     i = 0
     line_end = -1
     while i < n:
-        if s[i] == "`":
-            j = i
-            while j < n and s[j] == "`":
-                j += 1
-            ticks = j - i
-            if line_end < j:
-                line_end = s.find("\n", j)
-            limit = n if line_end == -1 else line_end
-            k = j
-            found = -1
-            while k < limit:
-                if s[k] == "`":
-                    m = k
-                    while m < limit and s[m] == "`":
-                        m += 1
-                    if m - k == ticks:
-                        found = k
-                        break
-                    k = m
-                else:
-                    k += 1
-            if found != -1:
-                out.append(" ")
-                i = found + ticks
-                continue
-            out.append(s[i:j])
-            i = j
+        bt = s.find("`", i)
+        if bt == -1:
+            out.append(s[i:])
+            break
+        if bt > i:
+            out.append(s[i:bt])
+        j = bt
+        while j < n and s[j] == "`":
+            j += 1
+        ticks = j - bt
+        if line_end < j:
+            line_end = s.find("\n", j)
+        limit = n if line_end == -1 else line_end
+        k = j
+        found = -1
+        while k < limit:
+            nxt = s.find("`", k, limit)
+            if nxt == -1:
+                break
+            m = nxt
+            while m < limit and s[m] == "`":
+                m += 1
+            if m - nxt == ticks:
+                found = nxt
+                break
+            k = m
+        if found != -1:
+            out.append(" ")
+            i = found + ticks
             continue
-        out.append(s[i])
-        i += 1
+        out.append(s[bt:j])
+        i = j
     return "".join(out)
 
 
