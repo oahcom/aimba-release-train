@@ -1577,5 +1577,61 @@ class ConflictScanBacktickMaskingTests(unittest.TestCase):
         assert p_sym is not None
         self.assertIn("`release_approval.py`", p_sym.summary)
 
+
+    def test_safe_html_inline_tags_use_line_anchored_scanner(self) -> None:
+        sid = "s-html-line-anchored"
+        benign_html_body = (
+            "Q1: Checked <b>invariant 1</b>.<br>\n"
+            "Q2: Gate behavior:\n"
+            "- Not approved PRs cannot enter the release branch.\n"
+            "<table><tr><td>Note: not approved entries stay queued.</td></tr></table>\n"
+        )
+        self.assertFalse(ra.has_outside_body_rejection_conflict(benign_html_body))
+        parsed_ok, reason_ok = ra.parse_owner_approval(
+            f"{benign_html_body}\n"
+            "AIMBA_RELEASE_APPROVAL:\n"
+            "owner: K\n"
+            f"release_sha: {SHA}\n"
+            f"session_id: {sid}\n"
+            "verdict: APPROVE\n"
+            "rejected_prs: none\n"
+            "summary: Verified PR #4187 with inline HTML formatting\n",
+            expected_owner="K",
+            expected_sha=SHA,
+            expected_session_id=sid,
+            require_expected_session_id=True,
+        )
+        self.assertIsNotNone(parsed_ok, reason_ok)
+        assert parsed_ok is not None
+        self.assertEqual(parsed_ok.verdict, "APPROVE")
+
+        for label, bad_outside in (
+            ("split_verdict_tag", "Verdict: <b>RE</b>JECT"),
+            ("split_phrase_tag", "I <b>cannot</b> approve this PR."),
+            ("intra_word_cannot_tag", "I can<b>not</b> approve this PR."),
+            ("br_then_split_verdict", "Q1: Checked.<br>Verdict: <b>RE</b>JECT"),
+        ):
+            with self.subTest(case=label):
+                self.assertTrue(
+                    ra.has_outside_body_rejection_conflict(bad_outside),
+                    f"Expected fail-closed conflict for {label}",
+                )
+                parsed_bad, reason_bad = ra.parse_owner_approval(
+                    f"{bad_outside}\n\n"
+                    "AIMBA_RELEASE_APPROVAL:\n"
+                    "owner: K\n"
+                    f"release_sha: {SHA}\n"
+                    f"session_id: {sid}\n"
+                    "verdict: APPROVE\n"
+                    "rejected_prs: none\n"
+                    "summary: Verified PR #4187\n",
+                    expected_owner="K",
+                    expected_sha=SHA,
+                    expected_session_id=sid,
+                    require_expected_session_id=True,
+                )
+                self.assertIsNone(parsed_bad)
+                self.assertIn("conflicting rejection phrase", reason_bad)
+
 if __name__ == "__main__":
     unittest.main()

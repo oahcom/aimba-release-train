@@ -576,8 +576,6 @@ def has_outside_body_rejection_conflict(outside_text: str) -> bool:
         ).translate(_HOMOGLYPH_TRANS)
     if "<" in norm_pre_html:
         norm = _strip_safe_html_inline_tags(norm_pre_html)
-        if norm != norm_pre_html and _OWNER_BODY_CONFLICT_RE.search(norm) is not None:
-            return True
         if "<" in norm and _has_unclosed_html_tag_conflict(norm, line_only=False):
             return True
     else:
