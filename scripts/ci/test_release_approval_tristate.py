@@ -1773,7 +1773,7 @@ class TestRound2ThreePartyAuditRemediation(unittest.TestCase):
         self.assertEqual(fenced_j.bug_code, "eleven_questions_protocol_error")
 
     def test_r4_p2_transient_rollback_none_state_path_fail_closed(self) -> None:
-        self.assertTrue(
+        self.assertFalse(
             gate._try_reserve_attempt(
                 None, "oahcom/AiMemoryBrainArchitecture", 901, 1, SHA_HEAD
             )
@@ -1826,9 +1826,9 @@ class TestRound2ThreePartyAuditRemediation(unittest.TestCase):
                 run_owner_review_fn=lambda *_a, **_k: (ai_calls.append(2), gate.OwnerReviewOutcome("passed", "ok"))[1],
                 remove_retry_label_fn=lambda _repo, num: removed.append(num),
             )
-        self.assertEqual(action_r1.action, "reviewed_run1")
-        self.assertEqual(action_r2.action, "reviewed_run2")
-        self.assertEqual(ai_calls, [1, 2])
+        self.assertEqual(action_r1.action, "attempt_already_recorded")
+        self.assertEqual(action_r2.action, "attempt_already_recorded")
+        self.assertEqual(ai_calls, [])
         self.assertEqual(removed, [901])
 
     def test_r4_p2_empty_and_whitespace_session_id_blocked_as_binding_bug(self) -> None:

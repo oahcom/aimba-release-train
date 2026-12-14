@@ -479,7 +479,7 @@ def try_reserve_attempt_with_lock(
 ) -> bool:
     """Atomically check-and-reserve an attempt under bounded lock; fail-closed (False) on timeout/corrupt state."""
     if path is None:
-        return True
+        return False
     head_lc = head_sha.lower()
     stale_ttl = resolve_stale_attempt_ttl_seconds(env=env)
     max_stale_recoveries = resolve_max_stale_recoveries(env=env)
@@ -907,50 +907,3 @@ def _make_unexpected_error_action(
         verdict=VERDICT_UNKNOWN, verdict_classification=VERDICT_CLASSIFICATION_BUG,
         is_bug=True, bug_code=bug_code, bug_diagnostics=(diag,),
     )
-
-
-from scripts.ci.release_approval import build_unknown_bug_diagnostic, classify_unknown_bug_code
-_DETERMINISTIC_PROTOCOL_BUG_CODES = frozenset({
-    "missing_approval_block", "invalid_verdict_token", "binding_protocol_error",
-    "malformed_approval_block", "conflicting_verdict_declaration", "eleven_questions_protocol_error",
-})
-_NON_DETERMINISTIC_TRANSPORT_BUG_CODES = frozenset({"dispatch_protocol_error"})
-
-
-def _has_deterministic_protocol_bug_code(res: Mapping[str, Any]) -> bool:
-    raw_code = str(res.get("bug_code") or "").strip().lower()
-    if raw_code in _NON_DETERMINISTIC_TRANSPORT_BUG_CODES:
-        return False
-    reason = str(res.get("validation_reason") or "")
-    structured = None if raw_code in ("", "unknown_protocol_bug") else raw_code
-    return classify_unknown_bug_code(reason, structured_code=structured) in _DETERMINISTIC_PROTOCOL_BUG_CODES
-
-
-def _is_transient_dispatch_failure(res: Mapping[str, Any]) -> bool:
-    rc = res.get("returncode")
-    if rc == 0:
-        if _has_deterministic_protocol_bug_code(res):
-            return False
-        if is_transient_dispatch_result(res):
-            return True
-        raw_code = str(res.get("bug_code") or "").strip().lower()
-        return raw_code in _NON_DETERMINISTIC_TRANSPORT_BUG_CODES and bool(re.search(r'(?:\b429\b|\b502\b|\b503\b|\b504\b|timed?\s*out|timeout|rate\s*limit|temporarily\s*unavailable|connection\s*(?:reset|refused|aborted)|gateway\s+timeout)', str(res.get("validation_reason") or ""), re.IGNORECASE))
-    return is_transient_dispatch_result(res)
-
-
-def _check_dispatch_session_uniqueness(
-    pr_number: int, head_sha: str, key: str, res: Mapping[str, Any], seen_sessions: dict[str, str],
-) -> dict[str, Any] | None:
-    owner_label = str(res.get("owner") or (key[6:] if key.startswith("owner_") else key)).strip().upper()
-    sid = str(res.get("verified_conversation_id") or "").strip()
-    if not sid:
-        return None
-    prev_owner = seen_sessions.get(sid)
-    if prev_owner is not None and prev_owner != owner_label:
-        return build_unknown_bug_diagnostic(
-            owner=owner_label, pr_number=pr_number, session_id=sid, release_sha=head_sha,
-            phase="pr_owner_gate_dispatch", bug_code="binding_protocol_error",
-            reason=f"Owner {owner_label} reused verified_conversation_id {sid!r} already used by Owner {prev_owner}",
-        )
-    seen_sessions[sid] = owner_label
-    return None
