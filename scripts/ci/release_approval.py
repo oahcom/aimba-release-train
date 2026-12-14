@@ -248,6 +248,7 @@ def build_owner_review_prompt(
     deadline_monotonic: float | None = None,
     clock_fn: Callable[[], float] = time.monotonic,
     pr_candidate_mode: bool = False,
+    total_batch_pr_count: int | None = None,
 ) -> str:
     """Build a self-contained cold-start ChatGPT prompt prepending Global Contract v2 and the owner baseline prompt.
 
@@ -404,6 +405,15 @@ def build_owner_review_prompt(
             + pr_context_line
         )
     else:
+        pr_scope_line = (
+            f"- PR Scope: Showing {len(pr_numbers)}/{total_batch_pr_count} batch PRs impacting Owner {owner_id}\n"
+            if (
+                not is_chief
+                and total_batch_pr_count is not None
+                and total_batch_pr_count > len(pr_numbers)
+            )
+            else ""
+        )
         header_block = (
             f"# {stage_label}\n"
             f"- Role: Owner {owner_id} — {role}\n"
@@ -416,7 +426,9 @@ def build_owner_review_prompt(
                 if (not is_chief and effective_scope_fp)
                 else ""
             )
-            + f"- Included PRs: {pr_list}\n\n"
+            + f"- Included PRs: {pr_list}\n"
+            + pr_scope_line
+            + "\n"
             + f"{_build_release_train_context_line(release_branch=release_branch, pr_numbers=pr_numbers, integrated_pr_numbers=integrated_pr_numbers, baseline_only=baseline_only, partial_batch=partial_batch, source_release_branch=source_release_branch)}"
         )
     core_footer_block = (
