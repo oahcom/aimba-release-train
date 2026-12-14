@@ -618,6 +618,117 @@ class Phase0ReplayHotfixReconciliationTests(unittest.TestCase):
             self.assertEqual(ejected6, [])
             self.assertEqual([item["pr_number"] for item in replayed6], [5050, 5051])
 
+    def test_missing_head_ref_oid_or_item_sha_rejected_by_extract_verified_pr_body(self) -> None:
+        import hashlib
+        from scripts.ci.release_train_git_utils import _extract_verified_pr_body
+
+        body = "<!-- aimba-supersedes-commit: abcdef123456 -->"
+        digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
+        sha = "a" * 40
+        self.assertEqual(
+            _extract_verified_pr_body(
+                {
+                    "pr_meta": {"body": body},
+                    "review_evidence": {"verified_pr_body_sha256": digest, "verified_head_sha": sha},
+                },
+                sha,
+            ),
+            "",
+        )
+        self.assertEqual(
+            _extract_verified_pr_body(
+                {
+                    "pr_meta": {"body": body, "headRefOid": sha},
+                    "review_evidence": {"verified_pr_body_sha256": digest, "verified_head_sha": sha},
+                },
+                "",
+            ),
+            "",
+        )
+        self.assertEqual(
+            _extract_verified_pr_body(
+                {
+                    "pr_meta": {"body": body, "headRefOid": sha},
+                    "review_evidence": {"verified_pr_body_sha256": digest, "verified_head_sha": sha},
+                },
+                sha,
+            ),
+            body,
+        )
+
+    def test_audit_integrated_commits_wires_review_evidence_to_replay_e2e(self) -> None:
+        import hashlib
+        import json
+        from scripts.ci.release_train_integration import audit_integrated_commits
+
+        with tempfile.TemporaryDirectory(prefix="art-e2e-ev-") as tmp:
+            repo, _ = _init_repo(Path(tmp))
+            (repo / "hotfix.txt").write_text("v0\n", encoding="utf-8")
+            (repo / "helper.txt").write_text("h0\n", encoding="utf-8")
+            _ok(repo, "add", ".")
+            _ok(repo, "commit", "-m", "init files")
+            common_sha = _ok(repo, "rev-parse", "HEAD")
+
+            (repo / "hotfix.txt").write_text("main hotfix\n", encoding="utf-8")
+            _ok(repo, "commit", "-am", "main hotfix")
+            main_sha = _ok(repo, "rev-parse", "HEAD")
+
+            _ok(repo, "checkout", "-b", "release/2026-12-15", common_sha)
+            (repo / "hotfix.txt").write_text("old release\n", encoding="utf-8")
+            (repo / "helper.txt").write_text("h1\n", encoding="utf-8")
+            _ok(repo, "commit", "-am", "old feature (#5060)")
+            c_old = _ok(repo, "rev-parse", "HEAD")
+
+            (repo / "unrelated.txt").write_text("u1\n", encoding="utf-8")
+            _ok(repo, "add", "unrelated.txt")
+            _ok(repo, "commit", "-m", "supersede via verified review_evidence (#5061)")
+            c_new = _ok(repo, "rev-parse", "HEAD")
+
+            (repo / "hotfix.txt").write_text("main hotfix\n", encoding="utf-8")
+            _ok(repo, "commit", "-am", "converge hotfix (#5062)")
+            release_sha = _ok(repo, "rev-parse", "HEAD")
+
+            pr_body = f"<!-- aimba-supersedes-commit: {c_old[:12]} -->"
+            pr_body_sha = hashlib.sha256(pr_body.encode("utf-8")).hexdigest()
+            ev_old = json.dumps({"head_sha": c_old, "verdict": "APPROVE_2X"})
+            ev_new = json.dumps({
+                "head_sha": c_new,
+                "verdict": "APPROVE_2X",
+                "pr_body_sha256": pr_body_sha,
+            })
+            metas = {
+                5060: {
+                    "number": 5060, "state": "MERGED", "mergedAt": "2026-12-14T10:00:00Z",
+                    "baseRefName": "release/2026-12-15", "headRefOid": c_old,
+                    "mergeCommit": {"oid": c_old}, "body": "", "labels": [],
+                    "comments": [{"body": f"<!-- AIMBA_REVIEW_EVIDENCE: {ev_old} -->"}],
+                },
+                5061: {
+                    "number": 5061, "state": "MERGED", "mergedAt": "2026-12-14T10:05:00Z",
+                    "baseRefName": "release/2026-12-15", "headRefOid": c_new,
+                    "mergeCommit": {"oid": c_new}, "body": pr_body, "labels": [],
+                    "comments": [{"body": f"<!-- AIMBA_REVIEW_EVIDENCE: {ev_new} -->"}],
+                },
+            }
+            verified, unverified = audit_integrated_commits(
+                [{"sha": c_old, "subject": "old feature (#5060)"}, {"sha": c_new, "subject": "supersede via verified review_evidence (#5061)"}],
+                lambda n: metas.get(n),
+                lambda _m: (True, "ok"),
+                integration_branch="release/2026-12-15",
+                repo_dir=str(repo),
+                main_sha=main_sha,
+            )
+            self.assertEqual(unverified, [])
+            self.assertIn("review_evidence", verified[1])
+            self.assertEqual(verified[1]["review_evidence"]["verified_pr_body_sha256"], pr_body_sha)
+
+            _ok(repo, "checkout", "-b", "release-staging/2026-12-15", main_sha)
+            replayed, ejected = replay_verified_commits(
+                verified, lambda args: _run_git(repo, args), convergence_ref=release_sha,
+            )
+            self.assertEqual(ejected, [])
+            self.assertEqual([item["pr_number"] for item in replayed], [5060, 5061])
+
     def test_ambiguous_short_supersedes_prefix_rejected_fail_closed(self) -> None:
         from scripts.ci.release_train_git_utils import _matches_commit_sha
 

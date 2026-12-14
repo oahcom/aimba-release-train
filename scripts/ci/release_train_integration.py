@@ -22,6 +22,7 @@ except ImportError:  # pragma: no cover
 
 from release_train_git_utils import merge_tree_conflicts as _merge_tree_conflicts, replay_verified_commits
 from release_train_common import extract_pr_comment_bodies
+from release_train_evidence_schema import REVIEW_EVIDENCE_RE, iter_review_evidence_markers
 
 _is_strict_int = _int_helpers._is_strict_int
 _parse_release_branch_date = _int_helpers._parse_release_branch_date
@@ -369,6 +370,38 @@ def _record_audit_outcome(
         unverified.append(record)
 
 
+def _build_verified_review_evidence(
+    meta: Mapping[str, Any],
+    commit_sha: str,
+) -> Dict[str, Any]:
+    """Extract trusted supersession/body-digest bindings from verified AIMBA_REVIEW_EVIDENCE."""
+    head_ref_oid = str(meta.get("headRefOid") or "").strip().lower()
+    norm_commit_sha = str(commit_sha or "").strip().lower()
+    target_sha = head_ref_oid if re.fullmatch(r"[0-9a-f]{40}", head_ref_oid) else norm_commit_sha
+    out: Dict[str, Any] = {}
+    if re.fullmatch(r"[0-9a-f]{40}", target_sha):
+        out["verified_head_sha"] = target_sha
+    for body in reversed(extract_pr_comment_bodies(meta)):
+        for _, obj in iter_review_evidence_markers(body or "", pattern=REVIEW_EVIDENCE_RE):
+            if str(obj.get("verdict") or "").strip().upper() != "APPROVE_2X":
+                continue
+            ev_sha = str(obj.get("head_sha") or "").strip().lower()
+            if not ev_sha or (target_sha and not (target_sha == ev_sha or target_sha.startswith(ev_sha))):
+                continue
+            if re.fullmatch(r"[0-9a-f]{40}", ev_sha):
+                out["verified_head_sha"] = ev_sha
+            digest = str(
+                obj.get("verified_pr_body_sha256") or obj.get("pr_body_sha256") or ""
+            ).strip().lower()
+            if re.fullmatch(r"[0-9a-f]{64}", digest):
+                out["verified_pr_body_sha256"] = digest
+            sup_list = obj.get("supersedes_commits")
+            if isinstance(sup_list, Sequence) and not isinstance(sup_list, (str, bytes, bytearray)):
+                out["supersedes_commits"] = [str(x).strip().lower() for x in sup_list if str(x or "").strip()]
+            return out
+    return out
+
+
 def audit_integrated_commits(
     commits: Sequence[Any],
     fetch_pr_meta: Callable[[int], Any],
@@ -478,6 +511,8 @@ def audit_integrated_commits(
             if isinstance(verify_meta, dict):
                 verify_meta["_integration_commit_sha"] = commit_sha
             ok, reason = _int_helpers.evaluate_evidence_outcome(verify_evidence(verify_meta))
+            if ok and isinstance(meta, Mapping):
+                record["review_evidence"] = _build_verified_review_evidence(meta, commit_sha)
             _record_audit_outcome(ok, reason, record, verified, unverified)
 
         except Exception as exc:

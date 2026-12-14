@@ -424,15 +424,14 @@ def _extract_verified_pr_body(
     verified_head = str(
         review_evidence.get("verified_head_sha") or ""
     ).strip().lower()
-    if not re.fullmatch(r"[0-9a-f]{40}", verified_head):
-        return ""
     head_ref_oid = str(pr_meta.get("headRefOid") or "").strip().lower()
-    if head_ref_oid and verified_head != head_ref_oid:
-        return ""
     norm_item_sha = item_sha.strip().lower()
-    if norm_item_sha and verified_head != norm_item_sha:
-        return ""
-    if not head_ref_oid and not norm_item_sha:
+    if not (
+        re.fullmatch(r"[0-9a-f]{40}", verified_head)
+        and re.fullmatch(r"[0-9a-f]{40}", head_ref_oid)
+        and re.fullmatch(r"[0-9a-f]{40}", norm_item_sha)
+        and verified_head == head_ref_oid == norm_item_sha
+    ):
         return ""
     return body
 
