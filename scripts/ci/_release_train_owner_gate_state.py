@@ -59,6 +59,7 @@ from scripts.ci._release_train_pr_owner_gate_gh import (
     _FENCE_OPEN_RE,
     _NONPARA_RE,
     _OPEN_PRS_GRAPHQL_QUERY,
+    _comment_author_login,
     _parse_iso_utc,
     _normalize_graphql_pr,
     _normalize_rest_pr,
@@ -784,14 +785,6 @@ def _pr_scan_priority(pr: Mapping[str, Any]) -> tuple[int, int]:
     if _READY_FOR_RELEASE_LABEL in labels:
         return (0, pr_number)
     return (1, pr_number)
-
-
-def _comment_author_login(item: Mapping[str, Any]) -> str:
-    for key in ("author", "user"):
-        obj = item.get(key)
-        if isinstance(obj, Mapping):
-            return str(obj.get("login") or "").strip().lower()
-    return str(item.get("author_login") or "").strip().lower()
 
 
 @dataclass(frozen=True)
