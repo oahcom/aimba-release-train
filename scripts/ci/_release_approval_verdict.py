@@ -53,15 +53,14 @@ _BLOCK_SHA_LINE_RE = re.compile(r"(?im)^\s*release_sha\s*:\s*`?([0-9a-fA-F]{40})
 
 def block_targets_owner_sha(block_body: str, *, expected_owner: str, expected_sha: str) -> bool:
     """Return True when a single authoritative approval block targets ``(expected_owner, expected_sha)``."""
-    owner_m = _BLOCK_OWNER_LINE_RE.search(block_body or "")
-    sha_m = _BLOCK_SHA_LINE_RE.search(block_body or "")
-    block_owner = owner_m.group(1).upper() if owner_m else None
-    block_sha = sha_m.group(1).lower() if sha_m else None
-    if block_owner is None and block_sha is None:
+    body = block_body or ""
+    owners = [m.group(1).upper() for m in _BLOCK_OWNER_LINE_RE.finditer(body)]
+    shas = [m.group(1).lower() for m in _BLOCK_SHA_LINE_RE.finditer(body)]
+    if not owners and not shas:
         return False
-    if block_owner is not None and block_owner != expected_owner.upper():
+    if owners and expected_owner.upper() not in owners:
         return False
-    if block_sha is not None and block_sha != expected_sha.lower():
+    if shas and expected_sha.lower() not in shas:
         return False
     return True
 

@@ -1779,6 +1779,11 @@ class TestRound2ThreePartyAuditRemediation(unittest.TestCase):
             )
         )
         self.assertFalse(
+            gate._release_reserved_attempt(
+                None, "oahcom/AiMemoryBrainArchitecture", 901, 1, SHA_HEAD
+            )
+        )
+        self.assertFalse(
             gate._release_reserved_attempt_on_transient_error(
                 None, "oahcom/AiMemoryBrainArchitecture", 901, 2, SHA_HEAD
             )
@@ -1944,6 +1949,60 @@ class TestRound2ThreePartyAuditRemediation(unittest.TestCase):
                 with self.assertRaises(RuntimeError) as exc_ctx:
                     rejection.validate_rejection_decision(decision, active_pr_numbers=(101,))
                 self.assertIn("Fail-Closed", str(exc_ctx.exception))
+
+    def test_r6_p1_block_targets_owner_sha_duplicate_identity_fields_fail_closed(self) -> None:
+        wrong_sha = "b" * 40
+        valid_b = _block(owner="B", sha=SHA_HEAD, session_id=SID_1, verdict="APPROVE", rejected_prs="none")
+        dup_owner_block = (
+            "AIMBA_RELEASE_APPROVAL:\n"
+            "owner: C\n"
+            "owner: B\n"
+            f"release_sha: {SHA_HEAD}\n"
+            f"session_id: {SID_2}\n"
+            "verdict: APPROVE\n"
+            "rejected_prs: none\n"
+            "summary: Verified duplicate owner identity block should fail closed.\n"
+        )
+        dup_sha_block = (
+            "AIMBA_RELEASE_APPROVAL:\n"
+            "owner: B\n"
+            f"release_sha: {wrong_sha}\n"
+            f"release_sha: {SHA_HEAD}\n"
+            f"session_id: {SID_2}\n"
+            "verdict: APPROVE\n"
+            "rejected_prs: none\n"
+            "summary: Verified duplicate release_sha identity block should fail closed.\n"
+        )
+        # (a) dup owner (C then B) + valid B APPROVE -> UNKNOWN
+        # (b) dup release_sha (wrong then target) + valid B APPROVE -> UNKNOWN
+        # (c) single duplicate identity block -> UNKNOWN
+        for label, payload in (
+            ("dup_owner_plus_valid_b", f"{dup_owner_block}\n\n{valid_b}"),
+            ("dup_sha_plus_valid_b", f"{dup_sha_block}\n\n{valid_b}"),
+            ("single_dup_owner", dup_owner_block),
+            ("single_dup_sha", dup_sha_block),
+        ):
+            with self.subTest(case=label):
+                parsed, _ = ra.parse_owner_approval_tristate(
+                    payload,
+                    expected_owner="B",
+                    expected_sha=SHA_HEAD,
+                    ignore_other_target_blocks=True,
+                )
+                self.assertEqual(parsed.verdict, "UNKNOWN")
+                self.assertTrue(parsed.is_bug)
+                self.assertEqual(parsed.bug_code, "malformed_approval_block")
+
+        # Pure other-owner duplicate block (C then D) must NOT false-kill valid B APPROVE
+        other_dup_block = dup_owner_block.replace("owner: B", "owner: D")
+        parsed_ok, _ = ra.parse_owner_approval_tristate(
+            f"{other_dup_block}\n\n{valid_b}",
+            expected_owner="B",
+            expected_sha=SHA_HEAD,
+            ignore_other_target_blocks=True,
+        )
+        self.assertEqual(parsed_ok.verdict, "APPROVE")
+        self.assertFalse(parsed_ok.is_bug)
 
 
 if __name__ == "__main__":

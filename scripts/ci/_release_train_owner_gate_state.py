@@ -464,11 +464,11 @@ def release_reserved_attempt_with_lock(
 ) -> bool:
     """Atomically roll back a freshly reserved attempt under bounded lock on interruption.
 
-    Returns True only when the reservation was actually removed and persisted (or when
-    attempt-state persistence is disabled via path=None); returns False on failure.
+    Returns True only when the reservation was actually removed and persisted;
+    returns False (Fail-Closed) when path is None or on failure.
     """
     if path is None:
-        return True
+        return False
     if not path.exists():
         return False
     head_lc, key = head_sha.lower(), f"{repo.lower()}#{pr_number}"
