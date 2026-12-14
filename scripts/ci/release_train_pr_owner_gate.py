@@ -24,6 +24,7 @@ sys.modules.setdefault("release_train_pr_owner_gate", sys.modules[__name__])
 sys.modules.setdefault("scripts.ci.release_train_pr_owner_gate", sys.modules[__name__])
 
 from scripts.ci import pr_preflight_cli
+from scripts.ci._release_train_owner_gate_stale_head import handle_stale_passed_or_bypassed_receipt
 from scripts.ci.release_approval import (
     VERDICT_APPROVE, VERDICT_CLASSIFICATION_APPROVED, VERDICT_CLASSIFICATION_BUG,
     VERDICT_CLASSIFICATION_BUSINESS_REJECT, VERDICT_REJECT, VERDICT_UNKNOWN,
@@ -661,7 +662,6 @@ def evaluate_pr_owner_gate(
                 _safe_rerun_pr_gate(rerun_pr_gate_fn, repo, head_sha, pr_number, only_before_created_at=latest.created_at)
             act = "already_bypassed" if latest.status == "auto_bypassed" else "already_passed"
             return PRGateAction(pr_number=pr_number, head_sha=head_sha, action=act, run_number=run_count, status=latest.status)
-        from scripts.ci._release_train_owner_gate_stale_head import handle_stale_passed_or_bypassed_receipt
         return handle_stale_passed_or_bypassed_receipt(
             repo=repo, pr=pr, pr_number=pr_number, head_sha=head_sha, comments=comments, latest=latest,
             run_count=run_count, trusted_logins=trusted_logins, max_runs=MAX_OWNER_GATE_RUNS,

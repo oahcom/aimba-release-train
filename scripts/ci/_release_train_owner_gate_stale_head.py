@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Stale-head handling for passed/auto_bypassed Owner gate receipts."""
 from __future__ import annotations
 
@@ -34,7 +33,7 @@ def handle_stale_passed_or_bypassed_receipt(
 ) -> Any:
     """Evaluate a PR whose latest trusted receipt is passed/auto_bypassed on a stale head."""
     has_retry_label = any(
-        str(lbl.get("name") if isinstance(lbl, Mapping) else lbl).strip().lower() == retry_label
+        str(lbl.get("name") if isinstance(lbl, Mapping) else lbl).strip().lower() == retry_label.strip().lower()
         for lbl in (pr.get("labels") or ())
     )
     if latest.status == "auto_bypassed":
