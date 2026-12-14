@@ -160,14 +160,30 @@ def _atomic_write_json(path: Path, payload: Dict[str, Any]) -> None:
         raise
 
 
+def _build_uncancellable_git_env() -> Dict[str, str]:
+    try:
+        from scripts.ci.release_train_github import build_github_git_env
+    except ImportError:  # pragma: no cover
+        from release_train_github import build_github_git_env  # type: ignore[no-redef]
+    tok: Optional[str] = None
+    if not (os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or "").strip():
+        try:
+            gh_p = subprocess.run(["gh", "auth", "token"], text=True, capture_output=True, check=False, timeout=5)
+            if gh_p.returncode == 0 and gh_p.stdout.strip():
+                tok = gh_p.stdout.strip()
+        except (subprocess.SubprocessError, OSError):
+            pass
+    env = build_github_git_env(token=tok)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return env
+
+
 def _run_git_uncancellable(repo_dir: str, args: Sequence[str], *, timeout: int = 30) -> Optional[subprocess.CompletedProcess[str]]:
     try:
-        env = dict(os.environ)
-        env.setdefault("GIT_TERMINAL_PROMPT", "0")
         return subprocess.run(
             ["git", *SAFE_GIT_CONFIG_FLAGS, *args],
             cwd=repo_dir,
-            env=env,
+            env=_build_uncancellable_git_env(),
             text=True,
             capture_output=True,
             check=False,
