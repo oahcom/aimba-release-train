@@ -854,10 +854,33 @@ class ReleaseApprovalConflictCasesTestCase(unittest.TestCase):
                     self.assertIn("conflicting rejection phrase", reason)
 
         # Benign controls MUST remain APPROVE
+        # Namespaced HTML tags MUST NOT bypass outside-body or attribute conflict detection
+        ns_cases = (
+            ("ns_tag_attr_reject", '<x:widget title="VERDICT: REJECT">ok</x:widget>'),
+            ("ns_tag_body_reject", "<x:widget>VERDICT: REJECT</x:widget>"),
+            ("ns_tag_bt_split", "`Final`<x:widget>`Verdict`: `REJECT`"),
+        )
+        for label, bad_line in ns_cases:
+            with self.subTest(ns_html=label):
+                self.assertTrue(ra.has_outside_body_rejection_conflict(bad_line))
+                for slot, body in (
+                    ("body", _block(outside=bad_line)),
+                    ("summary", _block(summary=bad_line)),
+                    ("extra", _block(extra=f"- {bad_line}")),
+                    ("trailing_fence", _trailing_fence(bad_line)),
+                ):
+                    parsed, reason = ra.parse_owner_approval(
+                        body, expected_owner="K", expected_sha=SHA,
+                        expected_session_id=sid, require_expected_session_id=True,
+                    )
+                    self.assertIsNone(parsed, f"Expected fail-closed for {label} in {slot}")
+                    self.assertIn("conflicting rejection phrase", reason)
+
         for label, body in (
             ("benign_prose_bt_literal", _block(outside="Checked that `Verdict: REJECT` is handled")),
             ("benign_we_reject_stale", _block(outside="Q3: Verified that we reject stale SHAs in unit tests.")),
             ("benign_we_block_bad", _block(outside="Q4: Confirmed that we block bad inputs in middleware.")),
+            ("benign_autolink_url", _block(outside="See <https://example.com/status> for details.")),
         ):
             with self.subTest(benign=label):
                 parsed_ok, reason_ok = ra.parse_owner_approval(

@@ -38,7 +38,7 @@ _SAFE_HTML_INLINE_TAG_START_RE = re.compile(
     r"|hr|thead|tbody|tfoot|dl|dt|dd|header|footer|main|nav|aside|figure|figcaption)(?=[\s/>])",
     re.IGNORECASE,
 )
-_ANY_HTML_TAG_START_RE = re.compile(r"</?([a-zA-Z][a-zA-Z0-9-]*)(?=[\s/>])")
+_ANY_HTML_TAG_START_RE = re.compile(r"</?([a-zA-Z][a-zA-Z0-9._-]*(?::[a-zA-Z_][a-zA-Z0-9._-]*)?)(?=[\s/>])")
 _HTML_INLINE_TAGS = frozenset({
     "b", "strong", "em", "i", "u", "s", "strike", "del", "ins", "span", "font", "mark",
     "small", "big", "sub", "sup", "kbd", "samp", "var", "cite", "q", "abbr", "a", "wbr",
