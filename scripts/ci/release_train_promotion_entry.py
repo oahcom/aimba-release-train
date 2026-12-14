@@ -9,7 +9,7 @@ import hashlib
 import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 from release_train_owner_rejection import notify_rejected_integrated_prs
 from release_train_promotion_split import (
@@ -195,15 +195,10 @@ def run_decoupled_promotion_with_owner_gate(
         preverified_ci_shas=preverified_ci_shas,
     )
     accepted = list(split_result.accepted_prs)
-    conflict_state_path = (
-        Path(lock_path).parent / _DEFAULT_INTEGRATED_CONFLICT_STATE_FILENAME
-        if lock_path is not None
-        else None
-    )
     rejected_integrated_prs = _process_ejected_items(
         gh, split_result.ejected, today_branch=today_branch,
         surviving_nums=surviving_nums, integrated_nums=integrated_nums, ejected=ejected,
-        main_sha=main_sha, conflict_state_path=conflict_state_path,
+        main_sha=main_sha, lock_file=lock_path,
     )
     if rejected_integrated_prs:
         notify_rejected_integrated_prs(
@@ -395,6 +390,7 @@ def _invoke_integrated_eject(eject_fn: Callable[..., Any], pr_number: int, reaso
 NEEDS_OWNER_TRIAGE_LABEL = "needs-owner-triage"
 INTEGRATED_CONFLICT_ESCALATION_THRESHOLD = 2
 _DEFAULT_INTEGRATED_CONFLICT_STATE_FILENAME = "integrated_conflict_replay_state.json"
+_DEFAULT_PERSISTENT_STATE_DIR = "/var/lib/aimba-release-train"
 
 
 def _conflict_detail_fingerprint(raw_reason: Any) -> str:
@@ -402,11 +398,22 @@ def _conflict_detail_fingerprint(raw_reason: Any) -> str:
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:16]
 
 
-def _default_conflict_state_path(conflict_state_path: Optional[Path] = None) -> Path:
+def _default_conflict_state_path(
+    conflict_state_path: Optional[Path] = None,
+    *,
+    lock_file: Optional[Union[str, Path]] = None,
+) -> Path:
     if conflict_state_path is not None:
         return Path(conflict_state_path)
-    state_dir = (os.environ.get("AIMBA_RELEASE_TRAIN_STATE_DIR") or "").strip() or "/var/tmp"
-    return Path(state_dir) / _DEFAULT_INTEGRATED_CONFLICT_STATE_FILENAME
+    state_dir = (
+        (os.environ.get("AIMBA_RELEASE_TRAIN_STATE_DIR") or "").strip()
+        or (os.environ.get("AIMBA_STATE_DIR") or "").strip()
+    )
+    if state_dir:
+        return Path(state_dir) / _DEFAULT_INTEGRATED_CONFLICT_STATE_FILENAME
+    if lock_file is not None and str(lock_file).strip():
+        return Path(str(lock_file).strip()).parent / _DEFAULT_INTEGRATED_CONFLICT_STATE_FILENAME
+    return Path(_DEFAULT_PERSISTENT_STATE_DIR) / _DEFAULT_INTEGRATED_CONFLICT_STATE_FILENAME
 
 
 def _record_integrated_conflict_hit(
@@ -529,13 +536,14 @@ def _eject_integrated_pr(
     *,
     main_sha: str = "",
     conflict_state_path: Optional[Path] = None,
+    lock_file: Optional[Union[str, Path]] = None,
 ) -> None:
     if stage == "owner_reject_cascade":
         print(f"WARNING: deferring integrated PR #{pr_number} without release-ejected label ({reason})", file=sys.stderr)
         return
     if "merge_back_conflict_with_release_branch" in str(raw_reason or ""):
         fp = _conflict_detail_fingerprint(raw_reason)
-        state_file = _default_conflict_state_path(conflict_state_path)
+        state_file = _default_conflict_state_path(conflict_state_path, lock_file=lock_file)
         try:
             count, newly_escalated = _record_integrated_conflict_hit(
                 state_file, pr_number=pr_number, main_sha=str(main_sha or ""), fingerprint=fp,
@@ -577,6 +585,7 @@ def _eject_integrated_pr(
 def _dispatch_ejected_item(
     gh: Any, item: Any, *, today_branch: str, surviving_nums: Set[int], integrated_nums: Set[int],
     main_sha: str = "", conflict_state_path: Optional[Path] = None,
+    lock_file: Optional[Union[str, Path]] = None,
 ) -> Optional[int]:
     reason = f"{item.stage}: {item.reason}"
     if item.pr_number in surviving_nums:
@@ -587,7 +596,7 @@ def _dispatch_ejected_item(
     if item.pr_number in integrated_nums:
         _eject_integrated_pr(
             gh, item.pr_number, today_branch, item.reason, reason, str(item.stage or ""),
-            main_sha=main_sha, conflict_state_path=conflict_state_path,
+            main_sha=main_sha, conflict_state_path=conflict_state_path, lock_file=lock_file,
         )
     return None
 
@@ -596,13 +605,14 @@ def _process_ejected_items(
     gh: Any, split_ejected: Sequence[Any], *, today_branch: str,
     surviving_nums: Set[int], integrated_nums: Set[int], ejected: List[Dict[str, Any]],
     main_sha: str = "", conflict_state_path: Optional[Path] = None,
+    lock_file: Optional[Union[str, Path]] = None,
 ) -> List[int]:
     rejected_integrated_prs: List[int] = []
     for item in split_ejected:
         rejected_pr = _dispatch_ejected_item(
             gh, item, today_branch=today_branch,
             surviving_nums=surviving_nums, integrated_nums=integrated_nums,
-            main_sha=main_sha, conflict_state_path=conflict_state_path,
+            main_sha=main_sha, conflict_state_path=conflict_state_path, lock_file=lock_file,
         )
         if rejected_pr is not None:
             rejected_integrated_prs.append(rejected_pr)
