@@ -661,66 +661,21 @@ def evaluate_pr_owner_gate(
                 _safe_rerun_pr_gate(rerun_pr_gate_fn, repo, head_sha, pr_number, only_before_created_at=latest.created_at)
             act = "already_bypassed" if latest.status == "auto_bypassed" else "already_passed"
             return PRGateAction(pr_number=pr_number, head_sha=head_sha, action=act, run_number=run_count, status=latest.status)
-        has_retry_label = any(
-            str(lbl.get("name") if isinstance(lbl, Mapping) else lbl).strip().lower() == RETRY_LABEL
-            for lbl in (pr.get("labels") or ())
+        from scripts.ci._release_train_owner_gate_stale_head import handle_stale_passed_or_bypassed_receipt
+        return handle_stale_passed_or_bypassed_receipt(
+            repo=repo, pr=pr, pr_number=pr_number, head_sha=head_sha, comments=comments, latest=latest,
+            run_count=run_count, trusted_logins=trusted_logins, max_runs=MAX_OWNER_GATE_RUNS,
+            retry_label=RETRY_LABEL, attempt_state_path=attempt_state_path,
+            cycle_deadline=cycle_deadline, clock_fn=clock_fn,
+            has_explicit_retry_trigger_fn=has_explicit_retry_trigger,
+            remove_retry_label_fn=remove_retry_label_fn,
+            safe_remove_retry_label_fn=_safe_remove_retry_label,
+            try_reserve_attempt_fn=_try_reserve_attempt,
+            execute_reserved_run_fn=_execute_reserved_run,
+            make_transient_rollback_action_fn=_make_transient_rollback_action,
+            pre_dispatch_budget_error_cls=PreDispatchBudgetExhaustedError,
+            action_cls=PRGateAction,
         )
-        if latest.status == "auto_bypassed":
-            if has_retry_label:
-                _safe_remove_retry_label(remove_retry_label_fn, repo, pr_number)
-            print(
-                f"[owner-gate] INFO [STALE_HEAD_ALREADY_BYPASSED]: pr=#{pr_number} "
-                f"head={head_sha[:12]} receipt_head={latest.head[:12]} "
-                f"(terminal auto_bypassed; 0 AI calls)",
-                file=sys.stderr,
-            )
-            return PRGateAction(
-                pr_number=pr_number, head_sha=head_sha, action="already_bypassed",
-                run_number=run_count, status=latest.status,
-                detail=f"terminal auto_bypassed receipt on {latest.head[:12]}",
-            )
-        if run_count >= MAX_OWNER_GATE_RUNS:
-            if has_retry_label:
-                _safe_remove_retry_label(remove_retry_label_fn, repo, pr_number)
-            print(
-                f"[owner-gate] INFO [ATTEMPT_ALREADY_RECORDED]: pr=#{pr_number} run_count={run_count} "
-                f"head={head_sha[:12]} (cap reached on stale passed head; fail-closed)",
-                file=sys.stderr,
-            )
-            return PRGateAction(
-                pr_number=pr_number, head_sha=head_sha, action="attempt_already_recorded",
-                run_number=run_count,
-                detail=f"{MAX_OWNER_GATE_RUNS}-run Owner review hard cap reached; fail-closed on stale head {head_sha[:12]}",
-            )
-        if not has_explicit_retry_trigger(pr, comments, after_receipt=latest, trusted_logins=trusted_logins):
-            print(
-                f"[owner-gate] INFO [STALE_HEAD_AWAITING_RETRY]: pr=#{pr_number} "
-                f"head={head_sha[:12]} receipt_head={latest.head[:12]} receipt_status={latest.status} "
-                f"(skipping without explicit retry trigger)",
-                file=sys.stderr,
-            )
-            return PRGateAction(
-                pr_number=pr_number, head_sha=head_sha, action="awaiting_explicit_retry",
-                run_number=run_count, status=latest.status,
-                detail=f"latest {latest.status} receipt is for stale head {latest.head[:12]}; awaiting explicit retry",
-            )
-        next_run = run_count + 1
-        if cycle_deadline is not None and (clock_fn or time.monotonic)() >= cycle_deadline:
-            return _make_transient_rollback_action(
-                pr_number, head_sha,
-                PreDispatchBudgetExhaustedError(f"PR #{pr_number}: cycle deadline reached before run {next_run} reservation"),
-                run_number=run_count,
-            )
-        if not _try_reserve_attempt(attempt_state_path, repo, pr_number, next_run, head_sha):
-            print(f"[owner-gate] INFO [ATTEMPT_ALREADY_RECORDED]: pr=#{pr_number} run={next_run} head={head_sha[:12]} (stale head retry)", file=sys.stderr)
-            return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="attempt_already_recorded", run_number=next_run)
-        preserve_retry_label = True
-        try:
-            preserve_retry_label, act = _execute_reserved_run(next_run)
-            return act
-        finally:
-            if not preserve_retry_label and has_retry_label:
-                _safe_remove_retry_label(remove_retry_label_fn, repo, pr_number)
 
     if run_count == 1:
         if not has_explicit_retry_trigger(pr, comments, after_receipt=latest, trusted_logins=trusted_logins):
