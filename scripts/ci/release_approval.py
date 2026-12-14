@@ -111,6 +111,7 @@ try:
         BUG_CODE_DISPATCH_PROTOCOL, BUG_CODE_ELEVEN_QUESTIONS, BUG_CODE_INVALID_VERDICT_TOKEN,
         BUG_CODE_MALFORMED_APPROVAL_BLOCK, BUG_CODE_MISSING_APPROVAL_BLOCK, BUG_CODE_UNKNOWN, KV_RE,
         KNOWN_UNKNOWN_BUG_CODES, OwnerApproval, VALID_TRI_STATE_VERDICTS, _ALLOWED_APPROVAL_KEYS,
+        _TRAILING_FENCED_APPROVAL_RE,
         VERDICT_APPROVE, VERDICT_CLASSIFICATION_APPROVED, VERDICT_CLASSIFICATION_BUG,
         VERDICT_CLASSIFICATION_BUSINESS_REJECT, VERDICT_REJECT, VERDICT_UNKNOWN,
         _approval_match_kv_end, _extract_eleven_questions_prefix,
@@ -124,6 +125,7 @@ except ImportError:
         BUG_CODE_DISPATCH_PROTOCOL, BUG_CODE_ELEVEN_QUESTIONS, BUG_CODE_INVALID_VERDICT_TOKEN,
         BUG_CODE_MALFORMED_APPROVAL_BLOCK, BUG_CODE_MISSING_APPROVAL_BLOCK, BUG_CODE_UNKNOWN, KV_RE,
         KNOWN_UNKNOWN_BUG_CODES, OwnerApproval, VALID_TRI_STATE_VERDICTS, _ALLOWED_APPROVAL_KEYS,
+        _TRAILING_FENCED_APPROVAL_RE,
         VERDICT_APPROVE, VERDICT_CLASSIFICATION_APPROVED, VERDICT_CLASSIFICATION_BUG,
         VERDICT_CLASSIFICATION_BUSINESS_REJECT, VERDICT_REJECT, VERDICT_UNKNOWN,
         _approval_match_kv_end, _extract_eleven_questions_prefix,
@@ -147,12 +149,6 @@ _GLOBAL_CONTRACT_V2_FALLBACK = (
 
 PR_NUM_RE = re.compile(r"#?(\d+)")
 _FENCE_LINE_RE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
-_TRAILING_FENCED_APPROVAL_RE = re.compile(
-    r"(?:^|\n)[ \t]*(`{3,}|~{3,})[a-zA-Z0-9_-]*[ \t]*\n"
-    r"(?P<inner>[ \t]*AIMBA_RELEASE_APPROVAL[ \t]*:.*?)\n"
-    r"[ \t]*\1[ \t]*\s*\Z",
-    re.IGNORECASE | re.DOTALL,
-)
 _OWNER_BODY_CONFLICT_RE = re.compile(
     r"(?:^\s*(?:[#>*_\-\s]*)(?:final[\s_-]+verdict|verdict|decision|status|conclusion|最终裁决|裁决|结论)[*_\s]*[:：][*_\s]*(?:REJECT|ACCEPT_WITH_CHANGES|CHANGES_REQUESTED|BLOCK|FAIL)\b"
     r"|\b(?:cannot\s+approve|do\s+not\s+approve|don't\s+approve|not\s+approved|unable\s+to\s+approve|accept_with_changes|changes_requested)\b"

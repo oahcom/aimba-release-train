@@ -58,8 +58,13 @@ KNOWN_UNKNOWN_BUG_CODES = frozenset({
 
 
 
-_BLOCK_OWNER_LINE_RE = re.compile(r"(?im)^[^\S\r\n]*owner[^\S\r\n]*:[^\S\r\n]*`?([A-Za-z0-9_-]+)`?")
-_BLOCK_SHA_LINE_RE = re.compile(r"(?im)^[^\S\r\n]*release_sha[^\S\r\n]*:[^\S\r\n]*`?([0-9a-fA-F]{40})`?")
+_BLOCK_OWNER_KEY_RE = re.compile(r"^\s*owner\s*:\s*(.*)$", re.IGNORECASE)
+_BLOCK_SHA_KEY_RE = re.compile(r"^\s*release_sha\s*:\s*(.*)$", re.IGNORECASE)
+_BLOCK_OWNER_VAL_RE = re.compile(r"^`?([A-Za-z0-9_-]+)`?$")
+_BLOCK_SHA_VAL_RE = re.compile(r"^`?([0-9a-fA-F]{40})`?$")
+_CLOSE_FENCE_LINE_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})[ \t]*$")
+_OPEN_FENCE_LINE_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})[a-zA-Z0-9_-]*[ \t]*$")
+_INNER_APPROVAL_HEADER_RE = re.compile(r"^[ \t]*AIMBA_RELEASE_APPROVAL[ \t]*:", re.IGNORECASE)
 APPROVAL_BLOCK_RE = re.compile(
     r"AIMBA_RELEASE_APPROVAL\s*:\s*(?P<body>(?:(?!\s*AIMBA_RELEASE_APPROVAL\s*:)[^\n]*\n?){1,12})",
     re.IGNORECASE,
@@ -68,20 +73,87 @@ KV_RE = re.compile(r"^\s*([a-zA-Z0-9_-]+)\s*:\s*(.*?)\s*$")
 _ALLOWED_APPROVAL_KEYS = frozenset({"owner", "release_sha", "session_id", "verdict", "rejected_prs", "summary"})
 
 
+@dataclass(frozen=True)
+class _TrailingFenceMatch:
+    start_pos: int
+    inner: str
+
+    def start(self) -> int:
+        return self.start_pos
+
+    def group(self, name: str) -> str:
+        if name == "inner":
+            return self.inner
+        raise IndexError(name)
+
+
+def find_trailing_fenced_approval(text: str) -> _TrailingFenceMatch | None:
+    """O(N) trailing fenced approval locator (ReDoS-safe replacement for backtracking regex)."""
+    trimmed = (text or "").rstrip()
+    if not trimmed:
+        return None
+    last_nl = trimmed.rfind("\n")
+    if last_nl < 0:
+        return None
+    close_m = _CLOSE_FENCE_LINE_RE.match(trimmed[last_nl + 1:].rstrip("\r"))
+    if close_m is None:
+        return None
+    fence = close_m.group(1)
+    pos = last_nl
+    while pos > 0:
+        prev_nl = trimmed.rfind("\n", 0, pos)
+        line = trimmed[prev_nl + 1:pos].rstrip("\r")
+        open_m = _OPEN_FENCE_LINE_RE.match(line)
+        if open_m is not None:
+            if open_m.group(1) != fence:
+                return None
+            inner = trimmed[pos + 1:last_nl]
+            if _INNER_APPROVAL_HEADER_RE.match(inner):
+                return _TrailingFenceMatch(start_pos=prev_nl if prev_nl >= 0 else 0, inner=inner)
+            return None
+        if prev_nl < 0:
+            break
+        pos = prev_nl
+    return None
+
+
+class _TrailingFencedApprovalMatcher:
+    def search(self, text: str) -> _TrailingFenceMatch | None:
+        return find_trailing_fenced_approval(text)
+
+
+_TRAILING_FENCED_APPROVAL_RE = _TrailingFencedApprovalMatcher()
+
+
 def block_targets_owner_sha(block_body: str, *, expected_owner: str, expected_sha: str) -> bool:
     """Return True when a block targets ``(expected_owner, expected_sha)`` or has incomplete
-    identity fields that may still match the target (retained for downstream Fail-Closed parsing).
+    or malformed identity fields that may still match the target (retained for Fail-Closed parsing).
     """
-    body = block_body or ""
-    owners = [m.group(1).upper() for m in _BLOCK_OWNER_LINE_RE.finditer(body)]
-    shas = [m.group(1).lower() for m in _BLOCK_SHA_LINE_RE.finditer(body)]
-    if not owners and not shas:
+    owners: list[str] = []
+    shas: list[str] = []
+    malformed_owner = False
+    malformed_sha = False
+    for line in (block_body or "").splitlines():
+        om = _BLOCK_OWNER_KEY_RE.match(line)
+        if om is not None:
+            vm = _BLOCK_OWNER_VAL_RE.match(om.group(1).strip())
+            if vm is not None:
+                owners.append(vm.group(1).upper())
+            else:
+                malformed_owner = True
+            continue
+        sm = _BLOCK_SHA_KEY_RE.match(line)
+        if sm is not None:
+            vm = _BLOCK_SHA_VAL_RE.match(sm.group(1).strip())
+            if vm is not None:
+                shas.append(vm.group(1).lower())
+            else:
+                malformed_sha = True
+    if not (owners or shas or malformed_owner or malformed_sha):
         return False
-    if owners and expected_owner.upper() not in owners:
-        return False
-    if shas and expected_sha.lower() not in shas:
-        return False
-    return True
+    owner_ok = malformed_owner or not owners or (expected_owner.upper() in owners)
+    sha_ok = malformed_sha or not shas or (expected_sha.lower() in shas)
+    return owner_ok and sha_ok
 
 
 def filter_target_approval_matches(
@@ -524,22 +596,28 @@ def verify_all_owner_approvals(
             bug_diagnostics=tuple(bug_diagnostics),
         )
 
-    if rejected_owners:
-        return _build_rejected_decision(
-            required_all=required_all,
-            all_by_owner=all_by_owner,
-            by_owner=by_owner,
-            rejected_owners=rejected_owners,
-            rejected_prs=rejected_prs,
-            batch_block=batch_block,
-        )
-
-    if missing:
+    # Stage-1 short-circuit: when all Stage-1 module owners responded and at least one
+    # returned a valid business REJECT, Stage-2 chief_owner is intentionally not dispatched.
+    # Any other missing required owner (e.g. a missing Stage-1 module owner, or missing
+    # chief_owner with no rejection) is a Fail-Closed protocol BUG (verdict=UNKNOWN).
+    is_stage1_reject_short_circuit = bool(rejected_owners) and set(missing) == {chief_owner.upper()}
+    if missing and not is_stage1_reject_short_circuit:
+        decision_approvals_list = [it for o in required_all if o in all_by_owner for it in all_by_owner[o]]
+        reason = f"Missing required release approval(s): {', '.join(missing)}"
+        if rejected_owners:
+            reason += f"; business REJECT from owner(s): {', '.join(rejected_owners)}"
         return ApprovalGateDecision(
             approved=False,
-            reason=f"Missing required release approval(s): {', '.join(missing)}",
+            reason=reason,
             missing_owners=tuple(missing),
-            approvals=tuple(by_owner[o] for o in required_all if o in by_owner),
+            rejected_owners=tuple(rejected_owners),
+            rejected_prs=tuple(sorted(rejected_prs)),
+            approvals=(
+                tuple(decision_approvals_list)
+                if decision_approvals_list
+                else tuple(by_owner[o] for o in required_all if o in by_owner)
+            ),
+            batch_block=batch_block,
             verdict=VERDICT_UNKNOWN,
             verdict_classification=VERDICT_CLASSIFICATION_BUG,
             bug_diagnostics=tuple(
@@ -552,6 +630,16 @@ def verify_all_owner_approvals(
                 )
                 for o in missing
             ),
+        )
+
+    if rejected_owners:
+        return _build_rejected_decision(
+            required_all=required_all,
+            all_by_owner=all_by_owner,
+            by_owner=by_owner,
+            rejected_owners=rejected_owners,
+            rejected_prs=rejected_prs,
+            batch_block=batch_block,
         )
 
     return ApprovalGateDecision(

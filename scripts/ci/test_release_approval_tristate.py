@@ -2097,6 +2097,128 @@ class TestRound2ThreePartyAuditRemediation(unittest.TestCase):
         self.assertTrue(isolated_missing.is_bug)
         self.assertEqual(isolated_missing.bug_code, "eleven_questions_protocol_error")
 
+    def test_r8_p1_1_reject_plus_missing_owner_returns_unknown_bug_and_blocks_rejection_validation(self) -> None:
+        from scripts.ci import release_train_owner_rejection as rejection
+        dec = rav.verify_all_owner_approvals(
+            ["B", "C"],
+            "A",
+            [
+                rav.OwnerApproval(
+                    owner="B", release_sha=SHA_HEAD, session_id=SID_1,
+                    verdict="REJECT", rejected_prs=(101,), summary="PR #101 breaks invariant",
+                ),
+                rav.OwnerApproval(
+                    owner="A", release_sha=SHA_HEAD, session_id=SID_2,
+                    verdict="APPROVE", rejected_prs=(), summary="Chief review ok",
+                ),
+            ],
+            expected_sha=SHA_HEAD,
+        )
+        self.assertFalse(dec.approved)
+        self.assertEqual(dec.verdict, "UNKNOWN")
+        self.assertEqual(dec.verdict_classification, "bug")
+        self.assertTrue(dec.is_bug)
+        self.assertEqual(dec.missing_owners, ("C",))
+        self.assertEqual(dec.rejected_owners, ("B",))
+        self.assertEqual(dec.rejected_prs, (101,))
+        self.assertTrue(dec.bug_diagnostics)
+        self.assertEqual(dec.bug_diagnostics[0]["bug_code"], "missing_approval_block")
+        with self.assertRaises(RuntimeError) as exc_ctx:
+            rejection.validate_rejection_decision(dec, active_pr_numbers=(101,))
+        self.assertIn("Fail-Closed", str(exc_ctx.exception))
+
+        # Stage-1 short-circuit (all Stage-1 owners responded with REJECT, only Stage-2 chief A not dispatched) -> business REJECT
+        dec_s1 = rav.verify_all_owner_approvals(
+            ["B"],
+            "A",
+            [
+                rav.OwnerApproval(
+                    owner="B", release_sha=SHA_HEAD, session_id=SID_1,
+                    verdict="REJECT", rejected_prs=(101,), summary="PR #101 breaks invariant",
+                ),
+            ],
+            expected_sha=SHA_HEAD,
+        )
+        self.assertFalse(dec_s1.approved)
+        self.assertEqual(dec_s1.verdict, "REJECT")
+        self.assertFalse(dec_s1.is_bug)
+        self.assertEqual(dec_s1.missing_owners, ())
+        self.assertEqual(dec_s1.rejected_owners, ("B",))
+
+    def test_r8_p1_2_splitlines_parity_and_malformed_identity_blocks_fail_closed(self) -> None:
+        valid_b = _block(owner="B", sha=SHA_HEAD, session_id=SID_1, verdict="APPROVE", rejected_prs="none")
+        for sep_name, sep in (
+            ("cr", "\r"),
+            ("vt", "\x0b"),
+            ("ff", "\x0c"),
+            ("nel", "\x85"),
+            ("ls", "\u2028"),
+            ("ps", "\u2029"),
+        ):
+            with self.subTest(sep=sep_name):
+                conflict_reject = (
+                    "AIMBA_RELEASE_APPROVAL:\n"
+                    + sep.join([
+                        "owner: B",
+                        f"release_sha: {SHA_HEAD}",
+                        f"session_id: {SID_2}",
+                        "verdict: REJECT",
+                        "rejected_prs: #101",
+                        "summary: Non-LF line separator reject must not be silently dropped.",
+                    ])
+                    + "\n"
+                )
+                parsed, _ = ra.parse_owner_approval_tristate(
+                    f"{conflict_reject}\n\n{valid_b}",
+                    expected_owner="B",
+                    expected_sha=SHA_HEAD,
+                    ignore_other_target_blocks=True,
+                )
+                self.assertEqual(parsed.verdict, "UNKNOWN")
+                self.assertTrue(parsed.is_bug)
+
+        malformed_cases = (
+            (
+                "trailing_bang_owner",
+                f"AIMBA_RELEASE_APPROVAL:\nowner: B!\nrelease_sha: {SHA_HEAD}\nsession_id: {SID_2}\nverdict: REJECT\nrejected_prs: #101\nsummary: Malformed owner token.\n",
+            ),
+            (
+                "trailing_zzz_sha",
+                f"AIMBA_RELEASE_APPROVAL:\nowner: B\nrelease_sha: {SHA_HEAD}zzz\nsession_id: {SID_2}\nverdict: REJECT\nrejected_prs: #101\nsummary: Malformed sha token.\n",
+            ),
+            (
+                "double_empty_identity",
+                f"AIMBA_RELEASE_APPROVAL:\nowner:\nrelease_sha:\nsession_id: {SID_2}\nverdict: REJECT\nrejected_prs: #101\nsummary: Double empty identity fields.\n",
+            ),
+        )
+        for label, bad_block in malformed_cases:
+            with self.subTest(case=label):
+                parsed, _ = ra.parse_owner_approval_tristate(
+                    f"{bad_block}\n\n{valid_b}",
+                    expected_owner="B",
+                    expected_sha=SHA_HEAD,
+                    ignore_other_target_blocks=True,
+                )
+                self.assertEqual(parsed.verdict, "UNKNOWN")
+                self.assertTrue(parsed.is_bug)
+
+    def test_r8_p2_redos_164kb_unclosed_fences_linear_time(self) -> None:
+        import time
+        payload = "```yaml\nAIMBA_RELEASE_APPROVAL:\n" * 5200
+        self.assertGreaterEqual(len(payload), 160_000)
+        t0 = time.perf_counter()
+        parsed, _ = ra.parse_owner_approval_tristate(
+            payload,
+            expected_owner="B",
+            expected_sha=SHA_HEAD,
+            expected_session_id=SID_1,
+            require_expected_session_id=True,
+        )
+        elapsed = time.perf_counter() - t0
+        self.assertLess(elapsed, 0.5, f"ReDoS regression: took {elapsed:.3f}s on {len(payload)}B payload")
+        self.assertEqual(parsed.verdict, "UNKNOWN")
+        self.assertTrue(parsed.is_bug)
+
 
 if __name__ == "__main__":
     unittest.main()
