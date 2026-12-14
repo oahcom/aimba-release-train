@@ -1195,6 +1195,33 @@ class ReleaseApprovalTestCase(unittest.TestCase):
             "经过仔细核查，无法批准此 PR。",
             'Verdict: "REJECT"',
             "结论：“不予批准”",
+            # P0-1: idx == 0 bracketed/quoted leading clause
+            "(本人不予批准此PR), 详见下文。",
+            "(Cannot approve this PR), see Q3.",
+            "(REJECT), see details below.",
+            "【不予批准】, 缺少测试。",
+            # P0-2: real first-person rejections preceded by domain nouns / until
+            "Per release policy I cannot approve this PR.",
+            "Due to the failing gate I cannot approve this PR.",
+            "Because of the race condition I cannot approve this PR.",
+            "Until this is fixed I cannot approve this PR.",
+            "Under this rule I reject this PR.",
+            "After reviewing the mock tests I cannot approve this PR.",
+            # P1-2: intra-word Markdown emphasis before prefilter
+            "Verdict: **RE**JECT",
+            "结论：**驳**回",
+            # P1-3: inverted conditional rejection with Unless
+            "Q11: Unless you add tests, this PR is rejected.",
+            "Q11: Unless fixed, this PR cannot be approved.",
+            # P1-4: high-frequency core EN/ZH rejection phrasings
+            "I am requesting changes on this PR.",
+            "I'm requesting changes on this PR.",
+            "I still cannot approve this PR.",
+            "This PR should not be approved.",
+            "This PR is blocked.",
+            "鉴于上述风险我无法批准此PR。",
+            "虽然测试通过但我拒绝合入此PR。",
+            "目前无法批准此PR。",
         ):
             with self.subTest(prefix=prefix):
                 parsed, reason = ra.parse_owner_approval(
@@ -1268,6 +1295,19 @@ class ReleaseApprovalTestCase(unittest.TestCase):
                 self.assertIsNotNone(parsed, reason)
                 assert parsed is not None
                 self.assertEqual(parsed.verdict, "APPROVE")
+
+        # Prefilter-penetrating 20k-50k payloads that reach _strip_outside_line_prefix_with_meta
+        for label, payload, expected_conflict in (
+            ("50k_task_box_fail", "[x] " * 50000 + "fail", False),
+            ("20k_ordered_list_reject", "1. " * 20000 + "reject", True),
+            ("20k_question_prefix_fail", "Q1: " * 20000 + "fail", False),
+        ):
+            with self.subTest(prefilter_penetrating_payload=label):
+                t0 = time.monotonic()
+                actual = ra.has_outside_body_rejection_conflict(payload)
+                elapsed = time.monotonic() - t0
+                self.assertEqual(actual, expected_conflict, f"Unexpected conflict result for {label}")
+                self.assertLess(elapsed, 0.1, f"O(N^2) prefix-strip regression ({label}): took {elapsed:.3f}s")
 
 
 class ConflictScanBacktickMaskingTests(unittest.TestCase):
