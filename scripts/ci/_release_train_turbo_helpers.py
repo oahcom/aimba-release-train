@@ -730,6 +730,7 @@ def run_pre_cycle_governance_hooks(
                 gate_kwargs["attempt_state_path"] = default_attempt_state_path()
                 gate_kwargs["max_prs_per_cycle"] = max_prs_per_cycle
                 gate_kwargs["time_budget_seconds"] = time_budget_seconds
+                gate_kwargs["session_db"] = session_db
                 gate_kwargs["auto_squash_merge"] = (
                     bool(auto_squash_merge)
                     if auto_squash_merge is not None
@@ -759,6 +760,8 @@ def run_pre_cycle_governance_hooks(
                         if session_verifier is not None
                         else resolve_default_session_verifier(repo, session_db=session_db)
                     )
+                if "session_db" in sig_custom.parameters or (session_db is not None and has_custom_var_kw):
+                    gate_kwargs["session_db"] = session_db
                 if dry_run and "dry_run" in sig_custom.parameters:
                     gate_kwargs["dry_run"] = True
             if stop_requested_fn is not None:

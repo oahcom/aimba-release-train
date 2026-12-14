@@ -1,12 +1,15 @@
 """Fail-Closed head-SHA-pinned auto-squash-merge with strict %B preservation."""
 from __future__ import annotations
 
+import contextlib
 import inspect
 import json
 import os
 import re
 import subprocess
 import sys
+import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -18,6 +21,7 @@ from scripts.ci._release_train_integration_helpers import (
     _is_valid_release_branch_date,
     parse_retroactive_attestation_commits,
 )
+from scripts.ci._release_train_owner_gate_concurrency import _GITHUB_WRITE_LOCK
 from scripts.ci._release_train_pr_owner_gate_gh import RELEASE_BRANCH_RE, _normalize_graphql_pr
 from scripts.ci.gh_transient_retry import (
     is_rate_limit_error,
@@ -32,12 +36,33 @@ from scripts.ci.release_train_evidence import (
 from scripts.ci.release_train_git_utils import _HEX40_RE
 from scripts.ci.release_train_selection import (
     BLOCKING_LABELS,
+    READY_LABEL,
     evaluate_checks,
     load_required_checks,
     resolve_selection_commit_timestamp,
 )
 
 AUTO_SQUASH_MERGE_ENV = "AIMBA_OWNER_GATE_AUTO_SQUASH_MERGE"
+MAX_AUTO_MERGES_PER_CYCLE_ENV = "AIMBA_OWNER_GATE_MAX_AUTO_MERGES_PER_CYCLE"
+MIN_AUTO_MERGES_PER_CYCLE = 1
+DEFAULT_MAX_AUTO_MERGES_PER_CYCLE = 5
+MAX_ALLOWED_AUTO_MERGES_PER_CYCLE = 20
+
+AUTO_MERGE_GH_READ_TIMEOUT_ENV = "AIMBA_AUTO_MERGE_GH_READ_TIMEOUT_SECONDS"
+MIN_GH_READ_TIMEOUT_SECONDS = 5
+DEFAULT_GH_READ_TIMEOUT_SECONDS = 30
+MAX_GH_READ_TIMEOUT_SECONDS = 120
+
+AUTO_MERGE_GH_READ_RETRIES_ENV = "AIMBA_AUTO_MERGE_GH_READ_RETRIES"
+MIN_GH_READ_RETRIES = 1
+DEFAULT_GH_READ_RETRIES = 3
+MAX_GH_READ_RETRIES = 5
+
+AUTO_MERGE_GH_MERGE_TIMEOUT_ENV = "AIMBA_AUTO_MERGE_GH_MERGE_TIMEOUT_SECONDS"
+MIN_GH_MERGE_TIMEOUT_SECONDS = 10
+DEFAULT_GH_MERGE_TIMEOUT_SECONDS = 60
+MAX_GH_MERGE_TIMEOUT_SECONDS = 300
+
 _LIVE_PR_JSON_FIELDS = (
     "number,title,body,state,isDraft,mergeable,mergeStateStatus,"
     "baseRefName,headRefOid,createdAt,isCrossRepository,labels"
@@ -51,10 +76,124 @@ _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
 class AutoMergeResult:
     pr_number: int
     head_sha: str
-    status: str  # "merged" | "dry_run" | "disabled" | "refused" | "attestation_abort" | "transient_error" | "merge_failed" | "error"
+    status: str  # "merged" | "dry_run" | "disabled" | "refused" | "attestation_abort" | "aborted" | "skipped" | "transient_error" | "merge_failed" | "error"
     merged: bool = False
     reason: str = ""
     command: tuple[str, ...] = ()
+
+
+def _resolve_bounded_int(
+    explicit: int | None,
+    *,
+    env_var: str,
+    default: int,
+    min_value: int,
+    max_value: int,
+    env: Mapping[str, Any] | None = None,
+) -> int:
+    if explicit is not None:
+        if isinstance(explicit, bool) or not isinstance(explicit, int) or explicit < min_value:
+            print(
+                f"[owner-gate] WARNING: invalid {env_var} override={explicit!r}; falling back to {default}",
+                file=sys.stderr,
+            )
+            return default
+        if explicit > max_value:
+            print(
+                f"[owner-gate] WARNING: clamping {env_var} override={explicit} to {max_value}",
+                file=sys.stderr,
+            )
+            return max_value
+        return explicit
+    raw = (os.environ if env is None else env).get(env_var)
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return default
+    if isinstance(raw, bool) or not isinstance(raw, (str, int)):
+        print(f"[owner-gate] WARNING: invalid {env_var}={raw!r}; falling back to {default}", file=sys.stderr)
+        return default
+    try:
+        parsed = int(str(raw).strip())
+    except ValueError:
+        print(f"[owner-gate] WARNING: invalid {env_var}={raw!r}; falling back to {default}", file=sys.stderr)
+        return default
+    if parsed < min_value:
+        print(f"[owner-gate] WARNING: out-of-range {env_var}={raw!r}; falling back to {default}", file=sys.stderr)
+        return default
+    if parsed > max_value:
+        print(f"[owner-gate] WARNING: clamping {env_var}={parsed} to {max_value}", file=sys.stderr)
+        return max_value
+    return parsed
+
+
+def resolve_max_auto_merges_per_cycle(
+    max_auto_merges_per_cycle: int | None = None,
+    *,
+    env: Mapping[str, Any] | None = None,
+) -> int:
+    return _resolve_bounded_int(
+        max_auto_merges_per_cycle,
+        env_var=MAX_AUTO_MERGES_PER_CYCLE_ENV,
+        default=DEFAULT_MAX_AUTO_MERGES_PER_CYCLE,
+        min_value=MIN_AUTO_MERGES_PER_CYCLE,
+        max_value=MAX_ALLOWED_AUTO_MERGES_PER_CYCLE,
+        env=env,
+    )
+
+
+def resolve_gh_read_timeout_seconds(
+    timeout: int | None = None,
+    *,
+    env: Mapping[str, Any] | None = None,
+) -> int:
+    return _resolve_bounded_int(
+        timeout,
+        env_var=AUTO_MERGE_GH_READ_TIMEOUT_ENV,
+        default=DEFAULT_GH_READ_TIMEOUT_SECONDS,
+        min_value=MIN_GH_READ_TIMEOUT_SECONDS,
+        max_value=MAX_GH_READ_TIMEOUT_SECONDS,
+        env=env,
+    )
+
+
+def resolve_gh_read_retries(
+    attempts: int | None = None,
+    *,
+    env: Mapping[str, Any] | None = None,
+) -> int:
+    return _resolve_bounded_int(
+        attempts,
+        env_var=AUTO_MERGE_GH_READ_RETRIES_ENV,
+        default=DEFAULT_GH_READ_RETRIES,
+        min_value=MIN_GH_READ_RETRIES,
+        max_value=MAX_GH_READ_RETRIES,
+        env=env,
+    )
+
+
+def resolve_gh_merge_timeout_seconds(
+    timeout: int | None = None,
+    *,
+    env: Mapping[str, Any] | None = None,
+) -> int:
+    return _resolve_bounded_int(
+        timeout,
+        env_var=AUTO_MERGE_GH_MERGE_TIMEOUT_ENV,
+        default=DEFAULT_GH_MERGE_TIMEOUT_SECONDS,
+        min_value=MIN_GH_MERGE_TIMEOUT_SECONDS,
+        max_value=MAX_GH_MERGE_TIMEOUT_SECONDS,
+        env=env,
+    )
+
+
+def _is_aborted(
+    stop_requested_fn: Callable[[], bool] | None,
+    abort_event: threading.Event | None,
+) -> bool:
+    if abort_event is not None and abort_event.is_set():
+        return True
+    if stop_requested_fn is not None and bool(stop_requested_fn()):
+        return True
+    return False
 
 
 def is_auto_squash_merge_enabled(
@@ -111,14 +250,24 @@ def _has_retroactive_attestation_marker(text: str) -> bool:
     return _RETROACTIVE_ATTESTATION_MARKER_RE.search(cleaned) is not None
 
 
-def _default_get_pr(repo: str, pr_number: int, *, timeout: int = 30) -> dict[str, Any]:
+def _default_get_pr(
+    repo: str,
+    pr_number: int,
+    *,
+    timeout: int | None = None,
+    attempts: int | None = None,
+    env: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     """Fetch fresh single-PR state from GitHub before merge to close TOCTOU windows."""
+    eff_timeout = resolve_gh_read_timeout_seconds(timeout, env=env)
+    eff_attempts = resolve_gh_read_retries(attempts, env=env)
+
     def _fetch() -> dict[str, Any]:
         proc = subprocess.run(
             ["gh", "pr", "view", str(pr_number), "--repo", repo, "--json", _LIVE_PR_JSON_FIELDS],
             capture_output=True,
             text=True,
-            timeout=timeout,
+            timeout=eff_timeout,
             check=False,
         )
         if proc.returncode != 0:
@@ -132,16 +281,26 @@ def _default_get_pr(repo: str, pr_number: int, *, timeout: int = 30) -> dict[str
             raise RuntimeError(f"gh pr view #{pr_number} returned non-object JSON")
         return _normalize_graphql_pr(raw)
 
-    return run_with_transient_retry(_fetch, attempts=3)
+    return run_with_transient_retry(_fetch, attempts=eff_attempts)
 
 
-def _default_get_check_runs(repo: str, head_sha: str, *, timeout: int = 30) -> list[dict[str, Any]]:
+def _default_get_check_runs(
+    repo: str,
+    head_sha: str,
+    *,
+    timeout: int | None = None,
+    attempts: int | None = None,
+    env: Mapping[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    eff_timeout = resolve_gh_read_timeout_seconds(timeout, env=env)
+    eff_attempts = resolve_gh_read_retries(attempts, env=env)
+
     def _fetch() -> list[dict[str, Any]]:
         proc = subprocess.run(
             ["gh", "api", "--paginate", "--slurp", f"repos/{repo}/commits/{head_sha}/check-runs?per_page=100"],
             capture_output=True,
             text=True,
-            timeout=timeout,
+            timeout=eff_timeout,
             check=False,
         )
         if proc.returncode != 0:
@@ -157,21 +316,23 @@ def _default_get_check_runs(repo: str, head_sha: str, *, timeout: int = 30) -> l
                 out.extend(item for item in page["check_runs"] if isinstance(item, dict))
         return out
 
-    return run_with_transient_retry(_fetch, attempts=3)
+    return run_with_transient_retry(_fetch, attempts=eff_attempts)
 
 
 def _default_run_merge(
     cmd: Sequence[str],
     *,
     input_text: str | None = None,
-    timeout: int = 60,
+    timeout: int | None = None,
+    env: Mapping[str, Any] | None = None,
 ) -> subprocess.CompletedProcess[str]:
+    eff_timeout = resolve_gh_merge_timeout_seconds(timeout, env=env)
     return subprocess.run(
         list(cmd),
         input=input_text,
         capture_output=True,
         text=True,
-        timeout=timeout,
+        timeout=eff_timeout,
         check=False,
     )
 
@@ -238,6 +399,9 @@ def _validate_live_pr_state(
     if blocking:
         return f"blocked by label(s): {', '.join(blocking)}"
 
+    if READY_LABEL.lower() not in labels:
+        return f"missing required label {READY_LABEL!r}"
+
     mergeable = pr.get("mergeable")
     mergeable_ok = (mergeable is True) or (isinstance(mergeable, str) and mergeable.strip().upper() == "MERGEABLE")
     if not mergeable_ok:
@@ -259,9 +423,19 @@ def _prepare_and_validate_merge_body(
     head_sha: str,
     pr: Mapping[str, Any],
     *,
+    subject: str = "",
     body_builder_fn: Callable[[Mapping[str, Any], str], str] | None = None,
 ) -> tuple[str | None, str | None]:
     """Return (merge_body, abort_reason). Aborts Fail-Closed with [ATTESTATION_ABORT] on attestation loss/corruption."""
+    if _has_retroactive_attestation_marker(subject):
+        reason = "commit subject contains disallowed aimba-retroactive-attestation marker"
+        print(
+            f"[owner-gate] ERROR [ATTESTATION_ABORT]: PR #{pr_number} head={head_sha[:12]} "
+            f"reason={reason} expected=[] actual=[]",
+            file=sys.stderr,
+        )
+        return None, reason
+
     pr_body = str(pr.get("body") or "")
     has_marker = _has_retroactive_attestation_marker(pr_body)
     expected_attested = parse_retroactive_attestation_commits(pr_body) if has_marker else frozenset()
@@ -284,11 +458,13 @@ def _prepare_and_validate_merge_body(
         )
         return None, reason
 
+    full_commit_message = f"{subject}\n\n{merge_body}"
+    full_has_marker = _has_retroactive_attestation_marker(full_commit_message)
+    actual_attested = parse_retroactive_attestation_commits(full_commit_message)
     if has_marker:
-        actual_attested = parse_retroactive_attestation_commits(merge_body)
         if not actual_attested or actual_attested != expected_attested:
             reason = (
-                "pre-merge --body retroactive attestation mismatch or loss "
+                "pre-merge %B (subject+body) retroactive attestation mismatch or loss "
                 f"(expected {len(expected_attested)} SHA(s), got {len(actual_attested)})"
             )
             print(
@@ -297,6 +473,14 @@ def _prepare_and_validate_merge_body(
                 file=sys.stderr,
             )
             return None, reason
+    elif full_has_marker or actual_attested:
+        reason = "pre-merge %B (subject+body) contains unexpected aimba-retroactive-attestation marker"
+        print(
+            f"[owner-gate] ERROR [ATTESTATION_ABORT]: PR #{pr_number} head={head_sha[:12]} "
+            f"reason={reason} expected=[] actual={sorted(actual_attested)}",
+            file=sys.stderr,
+        )
+        return None, reason
     return merge_body, None
 
 
@@ -316,6 +500,11 @@ def maybe_auto_squash_merge(
     get_check_runs_fn: Callable[[str, str], Sequence[Mapping[str, Any]]] = _default_get_check_runs,
     run_merge_fn: Callable[..., Any] = _default_run_merge,
     body_builder_fn: Callable[[Mapping[str, Any], str], str] | None = None,
+    stop_requested_fn: Callable[[], bool] | None = None,
+    abort_event: threading.Event | None = None,
+    write_lock: Any = _GITHUB_WRITE_LOCK,
+    cycle_deadline: float | None = None,
+    clock_fn: Callable[[], float] = time.monotonic,
 ) -> AutoMergeResult:
     """Execute Fail-Closed head-SHA-pinned non-admin squash merge when ALL live gates pass."""
     try:
@@ -328,6 +517,23 @@ def maybe_auto_squash_merge(
     head_sha = str(pr.get("headRefOid") or "").strip().lower()
     if not _HEX40_RE.fullmatch(head_sha):
         return _refuse(pr_number, head_sha, "invalid 40-hex head_sha")
+
+    if _is_aborted(stop_requested_fn, abort_event):
+        return AutoMergeResult(
+            pr_number=pr_number,
+            head_sha=head_sha,
+            status="aborted",
+            merged=False,
+            reason="stop requested before auto-squash-merge preflight",
+        )
+    if cycle_deadline is not None and clock_fn() >= cycle_deadline:
+        return AutoMergeResult(
+            pr_number=pr_number,
+            head_sha=head_sha,
+            status="skipped",
+            merged=False,
+            reason="cycle_deadline exhausted before auto-squash-merge preflight",
+        )
 
     if not is_auto_squash_merge_enabled(env, default=True):
         return AutoMergeResult(
@@ -369,6 +575,15 @@ def maybe_auto_squash_merge(
     )
     if pre_err is not None:
         return _refuse(pr_number, head_sha, pre_err)
+
+    if _is_aborted(stop_requested_fn, abort_event):
+        return AutoMergeResult(
+            pr_number=pr_number,
+            head_sha=head_sha,
+            status="aborted",
+            merged=False,
+            reason="stop requested after live PR refresh",
+        )
 
     from scripts.ci.release_train_pr_owner_gate import parse_trusted_receipts
 
@@ -412,6 +627,15 @@ def maybe_auto_squash_merge(
             f"required checks not SUCCESS ({check_status}): {', '.join(check_details)}",
         )
 
+    if _is_aborted(stop_requested_fn, abort_event):
+        return AutoMergeResult(
+            pr_number=pr_number,
+            head_sha=head_sha,
+            status="aborted",
+            merged=False,
+            reason="stop requested before review evidence verification",
+        )
+
     raw_created_at = str(live_pr.get("createdAt") or live_pr.get("created_at") or "").strip()
     commit_ts = resolve_selection_commit_timestamp(raw_created_at)
     if not commit_ts:
@@ -437,7 +661,7 @@ def maybe_auto_squash_merge(
     subject = f"{raw_title} (#{pr_number})"
 
     merge_body, abort_reason = _prepare_and_validate_merge_body(
-        pr_number, head_sha, live_pr, body_builder_fn=body_builder_fn
+        pr_number, head_sha, live_pr, subject=subject, body_builder_fn=body_builder_fn
     )
     if abort_reason is not None or merge_body is None:
         return AutoMergeResult(
@@ -472,12 +696,51 @@ def maybe_auto_squash_merge(
             command=cmd,
         )
 
+    if _is_aborted(stop_requested_fn, abort_event):
+        return AutoMergeResult(
+            pr_number=pr_number,
+            head_sha=head_sha,
+            status="aborted",
+            merged=False,
+            reason="stop requested before acquiring GitHub write lock",
+            command=cmd,
+        )
+    if cycle_deadline is not None and clock_fn() >= cycle_deadline:
+        return AutoMergeResult(
+            pr_number=pr_number,
+            head_sha=head_sha,
+            status="skipped",
+            merged=False,
+            reason="cycle_deadline exhausted before acquiring GitHub write lock",
+            command=cmd,
+        )
+
+    lock_ctx = write_lock if write_lock is not None else contextlib.nullcontext()
     try:
         sig = inspect.signature(run_merge_fn)
         accepts_input = "input_text" in sig.parameters or any(
             p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
         )
-        proc = run_merge_fn(cmd, input_text=merge_body) if accepts_input else run_merge_fn(cmd)
+        with lock_ctx:
+            if _is_aborted(stop_requested_fn, abort_event):
+                return AutoMergeResult(
+                    pr_number=pr_number,
+                    head_sha=head_sha,
+                    status="aborted",
+                    merged=False,
+                    reason="stop requested after acquiring GitHub write lock",
+                    command=cmd,
+                )
+            if cycle_deadline is not None and clock_fn() >= cycle_deadline:
+                return AutoMergeResult(
+                    pr_number=pr_number,
+                    head_sha=head_sha,
+                    status="skipped",
+                    merged=False,
+                    reason="cycle_deadline exhausted after acquiring GitHub write lock",
+                    command=cmd,
+                )
+            proc = run_merge_fn(cmd, input_text=merge_body) if accepts_input else run_merge_fn(cmd)
     except Exception as exc:
         status = "transient_error" if _is_transient_error(exc) else "error"
         print(
@@ -532,20 +795,43 @@ def apply_auto_squash_merge_for_action(
     session_verifier: Callable[[dict[str, str], str], tuple[bool, str]] | None = None,
     auto_merge_fn: Callable[..., Any] | None = None,
     action_cls: Callable[..., Any],
+    stop_requested_fn: Callable[[], bool] | None = None,
+    abort_event: threading.Event | None = None,
+    cycle_deadline: float | None = None,
+    clock_fn: Callable[[], float] = time.monotonic,
 ) -> Any:
     """Invoke auto-squash-merge for an `already_passed` PRGateAction with fault isolation."""
-    merge_fn = auto_merge_fn or maybe_auto_squash_merge
-    try:
-        merge_res = merge_fn(
-            repo,
-            pr,
-            comments=comments,
-            active_release_branch=active_release_branch,
-            trusted_logins=trusted_logins,
-            repo_root=repo_root,
-            dry_run=dry_run,
-            session_verifier=session_verifier,
+    if _is_aborted(stop_requested_fn, abort_event):
+        return action_cls(
+            pr_number=act.pr_number, head_sha=act.head_sha, action="auto_merge_aborted",
+            run_number=act.run_number, status="aborted", detail="stop requested before auto-squash-merge",
         )
+    if cycle_deadline is not None and clock_fn() >= cycle_deadline:
+        return act
+    merge_fn = auto_merge_fn or maybe_auto_squash_merge
+    call_kwargs: dict[str, Any] = {
+        "comments": comments,
+        "active_release_branch": active_release_branch,
+        "trusted_logins": trusted_logins,
+        "repo_root": repo_root,
+        "dry_run": dry_run,
+        "session_verifier": session_verifier,
+    }
+    try:
+        sig = inspect.signature(merge_fn)
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        for opt_key, opt_val in (
+            ("stop_requested_fn", stop_requested_fn),
+            ("abort_event", abort_event),
+            ("cycle_deadline", cycle_deadline),
+            ("clock_fn", clock_fn),
+        ):
+            if opt_val is not None and (has_var_kw or opt_key in sig.parameters):
+                call_kwargs[opt_key] = opt_val
+    except (TypeError, ValueError):
+        pass
+    try:
+        merge_res = merge_fn(repo, pr, **call_kwargs)
     except Exception as exc:
         print(
             f"[owner-gate] WARNING: PR #{act.pr_number} auto-squash-merge unexpected error: {exc}",
@@ -564,6 +850,13 @@ def apply_auto_squash_merge_for_action(
             pr_number=act.pr_number, head_sha=act.head_sha, action="auto_merge_dry_run",
             run_number=act.run_number, status="dry_run", detail=m_reason,
         )
+    if m_status == "aborted":
+        return action_cls(
+            pr_number=act.pr_number, head_sha=act.head_sha, action="auto_merge_aborted",
+            run_number=act.run_number, status="aborted", detail=m_reason,
+        )
+    if m_status == "skipped":
+        return act
     if m_status == "attestation_abort":
         return action_cls(
             pr_number=act.pr_number, head_sha=act.head_sha, action="auto_merge_attestation_abort",
