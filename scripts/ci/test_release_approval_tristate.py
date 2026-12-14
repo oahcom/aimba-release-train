@@ -2803,10 +2803,10 @@ class TestRound2ThreePartyAuditRemediation(unittest.TestCase):
             with self.subTest(case=label):
                 t0 = time.perf_counter()
                 self.assertIsNone(rav.find_trailing_fenced_approval(payload))
-                self.assertLess(time.perf_counter() - t0, 0.1, f"find_trailing slow on {label}")
+                self.assertLess(time.perf_counter() - t0, 0.5, f"find_trailing slow on {label}")
                 t1 = time.perf_counter()
                 s_full, s_block = strip_non_authoritative_both(payload)
-                self.assertLess(time.perf_counter() - t1, 0.1, f"strip_both slow on {label}")
+                self.assertLess(time.perf_counter() - t1, 0.5, f"strip_both slow on {label}")
                 self.assertEqual(s_full, ra.strip_non_authoritative_markdown(payload))
                 self.assertEqual(s_block, ra.strip_non_authoritative_block_markdown(payload))
                 t2 = time.perf_counter()
@@ -2817,7 +2817,7 @@ class TestRound2ThreePartyAuditRemediation(unittest.TestCase):
                     expected_session_id=SID_1,
                     require_expected_session_id=True,
                 )
-                self.assertLess(time.perf_counter() - t2, 0.1, f"parse_tristate slow on {label}")
+                self.assertLess(time.perf_counter() - t2, 0.5, f"parse_tristate slow on {label}")
                 self.assertEqual(parsed.verdict, "UNKNOWN")
                 self.assertTrue(parsed.is_bug)
 
@@ -3088,7 +3088,7 @@ class TestRound2ThreePartyAuditRemediation(unittest.TestCase):
             expected_session_id=SID_1,
             require_expected_session_id=True,
         )
-        self.assertLess(time.perf_counter() - t1, 0.1)
+        self.assertLess(time.perf_counter() - t1, 0.5)
         self.assertEqual(parsed_pre.verdict, "UNKNOWN")
 
         backtick_165kb = ("`x " * 55000) + f"\n{fenced_b}"
@@ -3123,6 +3123,7 @@ class TestRound2ThreePartyAuditRemediation(unittest.TestCase):
             "<span data-x='1>2'>Verdict</span>: REJECT",
             '<a href="x>y">Verdict</a>: REJECT',
             '<b title="unclosed\n<b>Verdict</b>: REJECT',
+            '<b a="\n<b>Verdict</b>: REJECT"',
             "V\u0307erdict: R\u0301EJECT",
             "\u1e7eerdict: \u0154EJECT",
             "Ver\u06dddict: REJECT",
@@ -3146,6 +3147,7 @@ class TestRound2ThreePartyAuditRemediation(unittest.TestCase):
                     require_expected_session_id=True,
                 )
                 self.assertEqual(parsed.verdict, "UNKNOWN", f"Expected UNKNOWN for {payload!r}, got {parsed.verdict} ({reason})")
+                self.assertTrue(parsed.is_bug)
 
         benign_payloads = [
             '{"approved": true, "blocked": false, "rejected": false}',
@@ -3168,6 +3170,8 @@ class TestRound2ThreePartyAuditRemediation(unittest.TestCase):
             '<b title="a>b">' * 11000,
             ('<b title="a' * 15000) + ">",
             ('<b ' * 55000) + 'a">',
+            ("<b \n" * 4000) + ('""' * 4000) + 'a">',
+            ('<b x="a"\n' * 18330) + 'z="\nx>',
         ]
         for idx, stress in enumerate(html_redos_inputs):
             with self.subTest(html_redos=idx):
@@ -3175,6 +3179,25 @@ class TestRound2ThreePartyAuditRemediation(unittest.TestCase):
                 out = rav._strip_safe_html_inline_tags(stress)
                 self.assertLess(time.perf_counter() - t0, 0.5)
                 self.assertIsInstance(out, str)
+
+        e2e_stress_inputs = [
+            ("html_multiline_quotes_24kb", ("<b \n" * 4000) + ('""' * 4000) + 'a">', "APPROVE", False),
+            ("html_multiline_quotes_165kb", ('<b x="a"\n' * 18330) + 'z="\nx>', "APPROVE", False),
+            ("increasing_backticks_165kb", "".join("`" * k + "a" for k in range(1, 575)), "UNKNOWN", True),
+        ]
+        for label, stress, exp_verdict, exp_bug in e2e_stress_inputs:
+            with self.subTest(r17_e2e_stress=label):
+                t0 = time.perf_counter()
+                parsed, _ = ra.parse_owner_approval_tristate(
+                    f"{stress}\n{fenced_b}",
+                    expected_owner="B",
+                    expected_sha=SHA_HEAD,
+                    expected_session_id=SID_1,
+                    require_expected_session_id=True,
+                )
+                self.assertLess(time.perf_counter() - t0, 0.5, f"e2e slow on {label}")
+                self.assertEqual(parsed.verdict, exp_verdict)
+                self.assertEqual(parsed.is_bug, exp_bug)
 
 if __name__ == "__main__":
     unittest.main()

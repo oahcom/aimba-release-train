@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from bisect import bisect_left
 from typing import Any, Dict, Optional, Tuple
 
 ELEVEN_QUESTIONS_MARKER = "AIMBA_ELEVEN_QUESTIONS_AUDIT"
@@ -122,13 +123,18 @@ def _skip_blockquote_lines(s: str, pos: int) -> int:
     return pos
 
 
-def _find_html_tag_end(s: str, start: int, next_gt: int) -> Tuple[int, int]:
+def _find_html_tag_end(
+    s: str, start: int, next_gt: int, memo: Optional[list[Any]] = None
+) -> Tuple[int, int]:
     """Find the unquoted ``>`` closing an HTML start tag from ``start``.
 
     Returns ``(tag_end, updated_next_gt)`` in strict O(N) amortized time:
     when ``[start, next_gt)`` contains no ``"`` or ``'``, ``next_gt`` is
     returned in O(1); otherwise single/double-quoted attribute spans are
     skipped so ``>`` inside quotes never terminates the tag prematurely.
+    When ``memo`` (``[next_dq, next_sq, failed_quotes]``) is passed by a
+    caller that recovers after ``tag_end == -1``, quote cursors and failed
+    unquoted quote-entry indices are cached so repeated recoveries stay O(N).
     """
     if next_gt == -1:
         return -1, -1
@@ -137,33 +143,61 @@ def _find_html_tag_end(s: str, start: int, next_gt: int) -> Tuple[int, int]:
         if next_gt == -1:
             return -1, -1
     gt = next_gt
-    next_dq = s.find('"', start, gt)
-    next_sq = s.find("'", start, gt)
-    if next_dq == -1 and next_sq == -1:
+    if memo is None:
+        next_dq = s.find('"', start, gt)
+        next_sq = s.find("'", start, gt)
+        dq_in, sq_in = next_dq, next_sq
+    else:
+        next_dq, next_sq, failed_quotes = memo
+        if next_dq != -1 and next_dq < start:
+            next_dq = memo[0] = s.find('"', start)
+        if next_sq != -1 and next_sq < start:
+            next_sq = memo[1] = s.find("'", start)
+        dq_in = next_dq if next_dq != -1 and next_dq < gt else -1
+        sq_in = next_sq if next_sq != -1 and next_sq < gt else -1
+    if dq_in == -1 and sq_in == -1:
         return gt, gt
-    pos = next_dq if next_sq == -1 or (next_dq != -1 and next_dq < next_sq) else next_sq
-    quote = s[pos]
-    pos += 1
+    pos = dq_in if sq_in == -1 or (dq_in != -1 and dq_in < sq_in) else sq_in
+    visited: list[int] = []
+    cur_dq, cur_sq = next_dq, next_sq
     while True:
-        close_q = s.find(quote, pos)
+        if memo is not None:
+            if pos in failed_quotes:
+                failed_quotes.update(visited)
+                return -1, next_gt
+            visited.append(pos)
+        close_q = s.find(s[pos], pos + 1)
         if close_q == -1:
+            if memo is not None:
+                failed_quotes.update(visited)
+                return -1, next_gt
             return -1, gt
-        pos = close_q + 1
-        if pos > gt:
-            gt = s.find(">", pos)
+        p = close_q + 1
+        if p > gt:
+            gt = s.find(">", p)
             if gt == -1:
+                if memo is not None:
+                    failed_quotes.update(visited)
+                    return -1, next_gt
                 return -1, -1
-            next_dq = -2
-            next_sq = -2
-        if next_dq != -1 and next_dq < pos:
-            next_dq = s.find('"', pos, gt)
-        if next_sq != -1 and next_sq < pos:
-            next_sq = s.find("'", pos, gt)
-        if next_dq == -1 and next_sq == -1:
+            if memo is None:
+                cur_dq = cur_sq = -2
+        if memo is None:
+            if cur_dq != -1 and cur_dq < p:
+                cur_dq = s.find('"', p, gt)
+            if cur_sq != -1 and cur_sq < p:
+                cur_sq = s.find("'", p, gt)
+            dq_in, sq_in = cur_dq, cur_sq
+        else:
+            if cur_dq != -1 and cur_dq < p:
+                cur_dq = s.find('"', p)
+            if cur_sq != -1 and cur_sq < p:
+                cur_sq = s.find("'", p)
+            dq_in = cur_dq if cur_dq != -1 and cur_dq < gt else -1
+            sq_in = cur_sq if cur_sq != -1 and cur_sq < gt else -1
+        if dq_in == -1 and sq_in == -1:
             return gt, gt
-        pos = next_dq if next_sq == -1 or (next_dq != -1 and next_dq < next_sq) else next_sq
-        quote = s[pos]
-        pos += 1
+        pos = dq_in if sq_in == -1 or (dq_in != -1 and dq_in < sq_in) else sq_in
 
 
 def _find_html_comment_end(s: str, lt: int) -> int:
@@ -309,11 +343,43 @@ def _find_closing_backticks(s: str, start: int, ticks: int, end: Optional[int] =
         pos = s.find(close_pat, k, n)
         if pos == -1:
             return -1
-        before_ok = pos == 0 or s[pos - 1] != "`"
-        after_ok = (pos + ticks) >= n or s[pos + ticks] != "`"
-        if before_ok and after_ok:
+        run_end = pos + ticks
+        while run_end < n and s[run_end] == "`":
+            run_end += 1
+        if (pos == 0 or s[pos - 1] != "`") and run_end == pos + ticks:
             return pos
-        k = pos + 1
+        k = run_end
+
+
+def _find_closing_backticks_cached(
+    s: str, j: int, ticks: int, limit: int, bt_runs: Optional[Dict[int, list[int]]]
+) -> Tuple[int, Optional[Dict[int, list[int]]]]:
+    """O(N)-amortized closing backtick matcher using a lazy per-length run index."""
+    if bt_runs is None:
+        if ticks == 1:
+            cand = s.find("`", j, limit)
+            if cand == -1:
+                return -1, None
+            if cand + 1 >= limit or s[cand + 1] != "`":
+                return cand, None
+        bt_runs = {}
+        n, k = len(s), j
+        while k < n:
+            pos = s.find("`", k)
+            if pos == -1:
+                break
+            run_end = pos + 1
+            while run_end < n and s[run_end] == "`":
+                run_end += 1
+            bt_runs.setdefault(run_end - pos, []).append(pos)
+            k = run_end
+    positions = bt_runs.get(ticks)
+    if not positions:
+        return -1, bt_runs
+    idx = bisect_left(positions, j)
+    if idx < len(positions) and positions[idx] < limit:
+        return positions[idx], bt_runs
+    return -1, bt_runs
 
 
 def _strip_non_authoritative_text(text: str, *, strip_inline_backticks: bool = True) -> str:
@@ -330,6 +396,7 @@ def _strip_non_authoritative_text_with_meta(
     out: list[str] = []
     i = 0
     next_gt = -2
+    bt_runs: Optional[Dict[int, list[int]]] = None
     aborted_unclosed = False
     while i < n:
         at_line_start = i == 0 or s[i - 1] in _LINE_BREAK_CHARS
@@ -397,7 +464,7 @@ def _strip_non_authoritative_text_with_meta(
             while j < n and s[j] == "`":
                 j += 1
             ticks = j - i
-            found = _find_closing_backticks(s, j, ticks)
+            found, bt_runs = _find_closing_backticks_cached(s, j, ticks, n, bt_runs)
             if found == -1:
                 if strip_inline_backticks:
                     break
@@ -446,6 +513,7 @@ def strip_non_authoritative_both_with_meta(text: str) -> Tuple[str, str, bool]:
     full_frozen = False
     i = 0
     next_gt = -2
+    bt_runs: Optional[Dict[int, list[int]]] = None
     aborted_unclosed = False
     while i < n:
         at_line_start = i == 0 or s[i - 1] in _LINE_BREAK_CHARS
@@ -512,15 +580,7 @@ def strip_non_authoritative_both_with_meta(text: str) -> Tuple[str, str, bool]:
             while j < n and s[j] == "`":
                 j += 1
             ticks = j - i
-            if ticks == 1:
-                cand = s.find("`", j)
-                if cand != -1 and (cand + 1 >= n or s[cand + 1] != "`"):
-                    out_block.append(s[i : cand + 1])
-                    i = cand + 1
-                    continue
-                found = -1 if cand == -1 else _find_closing_backticks(s, cand, 1)
-            else:
-                found = _find_closing_backticks(s, j, ticks)
+            found, bt_runs = _find_closing_backticks_cached(s, j, ticks, n, bt_runs)
             if found == -1:
                 full_frozen = True
                 out_block.append(s[i:j])
@@ -668,6 +728,7 @@ def strip_code_for_conflict_scan(text: str, *, strip_block_markdown: bool = True
     out: list[str] = []
     i = 0
     line_end = -1
+    bt_runs: Optional[Dict[int, list[int]]] = None
     while i < n:
         bt = s.find("`", i)
         if bt == -1:
@@ -681,20 +742,9 @@ def strip_code_for_conflict_scan(text: str, *, strip_block_markdown: bool = True
         ticks = j - bt
         if line_end < j:
             line_end = s.find("\n", j)
-        limit = n if line_end == -1 else line_end
-        k = j
-        found = -1
-        while k < limit:
-            nxt = s.find("`", k, limit)
-            if nxt == -1:
-                break
-            m = nxt
-            while m < limit and s[m] == "`":
-                m += 1
-            if m - nxt == ticks:
-                found = nxt
-                break
-            k = m
+            if line_end == -1:
+                line_end = n
+        found, bt_runs = _find_closing_backticks_cached(s, j, ticks, line_end, bt_runs)
         if found != -1:
             out.append(" ")
             i = found + ticks

@@ -941,11 +941,12 @@ def _strip_safe_html_inline_tags(text: str) -> str:
     pos = 0
     last = 0
     next_gt = -2
+    memo: list[Any] = [-2, -2, set()]
     while True:
         m = _SAFE_HTML_INLINE_TAG_START_RE.search(text, pos)
         if m is None:
             break
-        tag_end, next_gt = _find_html_tag_end(text, m.end(), next_gt)
+        tag_end, next_gt = _find_html_tag_end(text, m.end(), next_gt, memo=memo)
         if tag_end == -1:
             if next_gt == -1:
                 break
