@@ -745,15 +745,15 @@ def _parse_owner_approval_with_code(
 
     chosen = parsed_blocks[-1]
     if chosen.verdict == "APPROVE":
-        outside_text = APPROVAL_BLOCK_RE.sub("", auth_text)
-        block_outside = outside_text if block_auth_text is auth_text else APPROVAL_BLOCK_RE.sub("", block_auth_text)
+        outside_text = auth_text if used_trailing_fence else APPROVAL_BLOCK_RE.sub("", auth_text)
+        block_outside = outside_text if block_auth_text is auth_text else (block_auth_text if used_trailing_fence else APPROVAL_BLOCK_RE.sub("", block_auth_text))
         inner_outside = APPROVAL_BLOCK_RE.sub("", tf_match.group("inner")) if used_trailing_fence and tf_match is not None else ""
         block_conflict_scan = strip_code_for_conflict_scan(block_outside, strip_block_markdown=False)
         if (
             has_outside_body_rejection_conflict(outside_text)
-            or has_outside_body_rejection_conflict(inner_outside)
+            or (inner_outside and has_outside_body_rejection_conflict(inner_outside))
             or _has_outside_backtick_verdict_line_conflict(block_outside)
-            or has_outside_body_rejection_conflict(block_conflict_scan)
+            or (block_conflict_scan != outside_text and has_outside_body_rejection_conflict(block_conflict_scan))
         ):
             return None, f"Owner {expected_owner}: conflicting rejection phrase in authoritative body", BUG_CODE_CONFLICTING_VERDICT
     if require_eleven_questions:

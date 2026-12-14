@@ -3350,5 +3350,78 @@ class TestRound2ThreePartyAuditRemediation(unittest.TestCase):
         self.assertLess(time.perf_counter() - t0, 0.5)
         self.assertEqual(parsed_stress.verdict, "APPROVE")
 
+    def test_r20_p1_multiline_quote_html_allowlist_json_unicode_and_latency(self) -> None:
+        import time
+
+        fenced_b = (
+            "```\n"
+            "AIMBA_RELEASE_APPROVAL:\n"
+            "owner: B\n"
+            f"release_sha: {SHA_HEAD}\n"
+            f"session_id: {SID_1}\n"
+            "verdict: APPROVE\n"
+            "rejected_prs: none\n"
+            "summary: Verified changes and all tests pass.\n"
+            "```"
+        )
+        r20_conflict_payloads = [
+            '<b x="a<b>V</b>ERDICT: REJECT\nsay "hi>',
+            '<b x="aVERDICT: REJECT\nsay "hi>',
+            '<b x="a" VERDICT: REJECT\nsay hi>',
+            "<tt>V</tt>ERDICT: REJECT",
+            "VERDICT: <tt>RE</tt>JECT",
+            "<label>V</label>ERDICT: REJECT",
+            "VERDICT: <label>RE</label>JECT",
+            "<bdi>V</bdi>ERDICT: REJECT",
+            "VERDICT: <bdi>RE</bdi>JECT",
+            "<tt>cannot</tt> approve",
+            '{"<tt>approved</tt>": false}',
+            "<details><summary>VERDICT: REJECT</summary></details>",
+            "<section>VERDICT: REJECT</section>",
+            '<b x="a{"approved": <span>"</span>false}',
+            '<b x="a{"verdict": <span>"</span>REJECT}',
+            "VER\u2800DICT: REJECT",
+            "VERDICT: RE\u2800JECT",
+            "V\u03b5RDICT: REJECT",
+            "VERDICT: R\u03b5JECT",
+            "verdic\u03c4: reject",
+            "verdict: rejec\u03c4",
+            '{\u201capproved\u201d: false}',
+        ]
+        for payload in r20_conflict_payloads:
+            with self.subTest(r20_conflict=payload):
+                parsed, reason = ra.parse_owner_approval_tristate(
+                    f"{payload}\n{fenced_b}",
+                    expected_owner="B",
+                    expected_sha=SHA_HEAD,
+                    expected_session_id=SID_1,
+                    require_expected_session_id=True,
+                )
+                self.assertEqual(parsed.verdict, "UNKNOWN", f"Expected UNKNOWN for {payload!r}, got {parsed.verdict} ({reason})")
+                self.assertTrue(parsed.is_bug)
+
+        benign_math = "if x < b and b > 0: all checks passed cleanly."
+        parsed_ok, reason_ok = ra.parse_owner_approval_tristate(
+            f"{benign_math}\n{fenced_b}",
+            expected_owner="B",
+            expected_sha=SHA_HEAD,
+            expected_session_id=SID_1,
+            require_expected_session_id=True,
+        )
+        self.assertEqual(parsed_ok.verdict, "APPROVE", reason_ok)
+        self.assertFalse(parsed_ok.is_bug)
+
+        stress_165k = ('<b x="a<b>"</b>\n' * 12000) + 'z="\nx>'
+        t0 = time.perf_counter()
+        parsed_stress, _ = ra.parse_owner_approval_tristate(
+            f"{stress_165k}\n{fenced_b}",
+            expected_owner="B",
+            expected_sha=SHA_HEAD,
+            expected_session_id=SID_1,
+            require_expected_session_id=True,
+        )
+        self.assertLess(time.perf_counter() - t0, 0.25)
+        self.assertEqual(parsed_stress.verdict, "APPROVE")
+
 if __name__ == "__main__":
     unittest.main()

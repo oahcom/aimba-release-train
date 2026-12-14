@@ -93,6 +93,7 @@ _HTML_COMMENT_END_RE = re.compile(r"--!?>")
 _LINE_BREAK_CHARS = frozenset("\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029")
 _LINE_BREAK_RE = re.compile(r"\r\n|[\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]")
 _STRIP_SPECIAL_RE = re.compile(r"[<`\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]")
+_AUTH_LT_SECOND_CHARS = frozenset("!pcstinxPCSTINX")
 
 
 def _next_line_span(s: str, start: int) -> Tuple[int, int]:
@@ -143,6 +144,7 @@ def _find_html_tag_end(
         if next_gt == -1:
             return -1, -1
     gt = next_gt
+    if gt == start: return gt, gt
     if memo is None:
         next_dq = s.find('"', start, gt)
         next_sq = s.find("'", start, gt)
@@ -158,18 +160,20 @@ def _find_html_tag_end(
     if dq_in == -1 and sq_in == -1:
         return gt, gt
     pos = dq_in if sq_in == -1 or (dq_in != -1 and dq_in < sq_in) else sq_in
-    visited: list[int] = []
+    first_pos = pos
+    extra_visited: list[int] | None = None
     cur_dq, cur_sq = next_dq, next_sq
     while True:
         if memo is not None:
             if pos in failed_quotes:
-                failed_quotes.update(visited)
+                failed_quotes.update(extra_visited) if extra_visited is not None else failed_quotes.add(first_pos)
                 return -1, next_gt
-            visited.append(pos)
+            if pos != first_pos:
+                extra_visited = [first_pos, pos] if extra_visited is None else (extra_visited.append(pos) or extra_visited)
         close_q = s.find(s[pos], pos + 1)
         if close_q == -1:
             if memo is not None:
-                failed_quotes.update(visited)
+                failed_quotes.update(extra_visited) if extra_visited is not None else failed_quotes.add(first_pos)
                 return -1, next_gt
             return -1, gt
         p = close_q + 1
@@ -177,17 +181,18 @@ def _find_html_tag_end(
             gt = s.find(">", p)
             if gt == -1:
                 if memo is not None:
-                    failed_quotes.update(visited)
+                    failed_quotes.update(extra_visited) if extra_visited is not None else failed_quotes.add(first_pos)
                     return -1, next_gt
                 return -1, -1
             if memo is None:
                 cur_dq = cur_sq = -2
         if memo is not None and len(memo) > 3:
-            if memo[3] != -1 and memo[3] < p:
-                memo[3] = s.find("</", p)
-            if memo[3] != -1 and memo[3] < gt:
-                failed_quotes.update(visited)
-                return -1, next_gt
+            for idx, needle in (((3, "</"), (4, "\n")) if len(memo) > 4 else ((3, "</"),)):
+                if memo[idx] != -1 and memo[idx] < pos:
+                    memo[idx] = s.find(needle, pos)
+                if memo[idx] != -1 and memo[idx] < gt:
+                    failed_quotes.update(extra_visited) if extra_visited is not None else failed_quotes.add(first_pos)
+                    return -1, next_gt
         if memo is None:
             if cur_dq != -1 and cur_dq < p:
                 cur_dq = s.find('"', p, gt)
@@ -285,42 +290,45 @@ def _skip_nested_html_tag(s: str, start: int, tag: str) -> int:
     """Strict O(N) nested ``<pre>``/``<code>`` skipper; returns end offset after outer close or ``-1`` if unclosed."""
     stack: list[str] = [tag.lower()]
     pos = start
+    n = len(s)
     next_gt = -2
     while stack:
         lt = s.find("<", pos)
         if lt == -1:
             return -1
-        if s.startswith("<!--", lt):
+        ch1 = s[lt + 1] if lt + 1 < n else ""
+        if ch1 == "!" and s.startswith("<!--", lt):
             end = _find_html_comment_end(s, lt)
             if end == -1:
                 return -1
             pos = end
             continue
-        cm = _HTML_PRE_CODE_CLOSE_RE.match(s, lt)
-        if cm is not None:
+        if ch1 == "/" and (cm := _HTML_PRE_CODE_CLOSE_RE.match(s, lt)) is not None:
             if cm.group(1).lower() != stack[-1]:
                 return -1
             stack.pop()
             pos = cm.end()
             continue
-        om = _HTML_PRE_CODE_TAG_START_RE.match(s, lt)
-        if om is not None:
-            tag_end, next_gt = _find_html_tag_end(s, om.end(), next_gt)
+        if ch1 in "pPcC" and (om := _HTML_PRE_CODE_TAG_START_RE.match(s, lt)) is not None:
+            om_end = om.end()
+            if om_end < n and s[om_end] == ">":
+                stack.append("code" if ch1 in "cC" else "pre")
+                pos = om_end + 1
+                continue
+            tag_end, next_gt = _find_html_tag_end(s, om_end, next_gt)
             if tag_end == -1:
                 return -1
-            if not _is_html_self_closing(s, om.end(), tag_end):
-                stack.append(om.group(1).lower())
+            if s[tag_end - 1] != "/" or not _is_html_self_closing(s, om_end, tag_end):
+                stack.append("code" if ch1 in "cC" else "pre")
             pos = tag_end + 1
             continue
-        rm = _HTML_RAWTEXT_OPEN_START_RE.match(s, lt)
-        if rm is not None:
+        if ch1 in "sStTxXiInN" and (rm := _HTML_RAWTEXT_OPEN_START_RE.match(s, lt)) is not None:
             raw_end, next_gt = _skip_rawtext_element(s, rm, next_gt)
             if raw_end == -1:
                 return -1
             pos = raw_end
             continue
-        am = _HTML_ANY_TAG_START_RE.match(s, lt)
-        if am is not None:
+        if (am := _HTML_ANY_TAG_START_RE.match(s, lt)) is not None:
             tag_end, next_gt = _find_html_tag_end(s, am.end(), next_gt)
             if tag_end == -1:
                 return -1
@@ -364,8 +372,7 @@ def _find_closing_backticks_cached(
     if bt_runs is None:
         if ticks == 1:
             cand = s.find("`", j, limit)
-            if cand == -1:
-                return -1, None
+            if cand == -1: return -1, None
             if cand + 1 >= limit or s[cand + 1] != "`":
                 return cand, None
         bt_runs = {}
@@ -405,8 +412,7 @@ def _strip_non_authoritative_text_with_meta(
     bt_runs: Optional[Dict[int, list[int]]] = None
     aborted_unclosed = False
     while i < n:
-        at_line_start = i == 0 or s[i - 1] in _LINE_BREAK_CHARS
-        if at_line_start:
+        if (i == 0 or s[i - 1] in _LINE_BREAK_CHARS) and (s[i] in ">`~" or s[i].isspace()):
             line_end, next_start = _next_line_span(s, i)
             line = s[i:line_end]
             if line.lstrip().startswith(">"):
@@ -432,7 +438,7 @@ def _strip_non_authoritative_text_with_meta(
                 i = pos
                 continue
 
-        if s[i] == "<":
+        if s[i] == "<" and s[i + 1 : i + 2] in _AUTH_LT_SECOND_CHARS:
             if s.startswith("<!--", i):
                 end = _find_html_comment_end(s, i)
                 if end == -1:
@@ -522,8 +528,7 @@ def strip_non_authoritative_both_with_meta(text: str) -> Tuple[str, str, bool]:
     bt_runs: Optional[Dict[int, list[int]]] = None
     aborted_unclosed = False
     while i < n:
-        at_line_start = i == 0 or s[i - 1] in _LINE_BREAK_CHARS
-        if at_line_start:
+        if (i == 0 or s[i - 1] in _LINE_BREAK_CHARS) and (s[i] in ">`~" or s[i].isspace()):
             line_end, next_start = _next_line_span(s, i)
             line = s[i:line_end]
             if line.lstrip().startswith(">"):
@@ -548,7 +553,7 @@ def strip_non_authoritative_both_with_meta(text: str) -> Tuple[str, str, bool]:
                 i = pos
                 continue
 
-        if s[i] == "<":
+        if s[i] == "<" and s[i + 1 : i + 2] in _AUTH_LT_SECOND_CHARS:
             if s.startswith("<!--", i):
                 end = _find_html_comment_end(s, i)
                 if end == -1:
@@ -730,6 +735,7 @@ def validate_eleven_questions_reply(
 def strip_code_for_conflict_scan(text: str, *, strip_block_markdown: bool = True) -> str:
     """Strip optional block-level non-authoritative markdown and single-line paired inline backticks without truncating on unclosed backticks."""
     s = strip_non_authoritative_block_markdown(text or "") if strip_block_markdown else (text or "")
+    if "`" not in s: return s
     n = len(s)
     out: list[str] = []
     i = 0
@@ -748,8 +754,7 @@ def strip_code_for_conflict_scan(text: str, *, strip_block_markdown: bool = True
         ticks = j - bt
         if line_end < j:
             line_end = s.find("\n", j)
-            if line_end == -1:
-                line_end = n
+            if line_end == -1: line_end = n
         found, bt_runs = _find_closing_backticks_cached(s, j, ticks, line_end, bt_runs)
         if found != -1:
             out.append(" ")

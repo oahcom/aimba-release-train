@@ -49,6 +49,12 @@ _OWNER_JSON_CONFLICT_PAT = (
     rf"""|["'](?:blocked|rejected)["']{_HWS}*:{_HWS}*(?:true\b|["']true["'])"""
     r")"
 )
+_UNCLOSED_TAG_JSON_CONFLICT_RE = re.compile(
+    rf"""["'](?:final[\s_-]*verdict|verdict|decision|status|conclusion|outcome|result|recommendation)["']{_HWS}*:{_HWS}*["']?{_CONFLICT_TOKENS_PAT}\b"""
+    rf"""|["'](?:approved|lgtm|merge|passed)["']{_HWS}*:{_HWS}*["']?false\b"""
+    rf"""|["'](?:blocked|rejected)["']{_HWS}*:{_HWS}*["']?true\b""",
+    re.IGNORECASE,
+)
 _OWNER_VERDICT_LINE_CONFLICT_RE = re.compile(_OWNER_VERDICT_LINE_PAT, re.IGNORECASE | re.MULTILINE)
 _OWNER_JSON_CONFLICT_RE = re.compile(_OWNER_JSON_CONFLICT_PAT, re.IGNORECASE)
 _OWNER_PHRASE_HINT_RE = re.compile(
@@ -69,10 +75,9 @@ _VERDICT_LINE_KEYWORDS_LOWER = (
 )
 _PHRASE_HINT_KEYWORDS_LOWER = ("approve", "changes", "do_not_merge", "不予", "不能批准", "拒绝合入", "驳回发布")
 _RE_IGNORECASE_FOLD = str.maketrans({"\u0130": "i", "\u0131": "i", "\u017f": "s", "\u212a": "k"})
-_EXTRA_INVISIBLE_CHARS = frozenset("\u115f\u1160\u3164\uffa0")
+_EXTRA_INVISIBLE_CHARS = frozenset("\u115f\u1160\u2800\u3164\uffa0")
 _SAFE_HTML_INLINE_TAG_START_RE = re.compile(
-    r"</?(?:b|strong|em|i|u|s|strike|del|ins|span|font|mark|small|big|sub|sup|kbd|samp|var|cite|q|abbr|a|p|div|li|td|th|h[1-6]|br|wbr)(?=[\s/>])",
-    re.IGNORECASE,
+    r"</?[a-zA-Z][a-zA-Z0-9:-]*(?=[\s/>])",
 )
 _HOMOGLYPH_TRANS = str.maketrans({
     "\u0410": "A", "\u0412": "B", "\u0421": "C", "\u0415": "E", "\u041d": "H", "\u0406": "I", "\u0408": "J",
@@ -80,13 +85,16 @@ _HOMOGLYPH_TRANS = str.maketrans({
     "\u0430": "a", "\u0432": "b", "\u0441": "c", "\u0501": "d", "\u0435": "e", "\u0455": "s", "\u0456": "i", "\u0458": "j",
     "\u043a": "k", "\u043c": "m", "\u043e": "o", "\u0440": "p", "\u051b": "q", "\u0442": "t", "\u0443": "y", "\u0445": "x",
     "\u051d": "w", "\u04bb": "h", "\u04cf": "l",
+    "\u0404": "E", "\u0454": "e", "\u0407": "I", "\u0457": "i",
     "\u0391": "A", "\u0392": "B", "\u0395": "E", "\u0396": "Z", "\u0397": "H", "\u0399": "I", "\u039a": "K", "\u039c": "M",
     "\u039d": "N", "\u039f": "O", "\u03a1": "P", "\u03a4": "T", "\u03a5": "Y", "\u03a7": "X",
-    "\u03b1": "a", "\u03b9": "i", "\u03ba": "k", "\u03bd": "v", "\u03bf": "o", "\u03c1": "p", "\u03c5": "u",
+    "\u03b1": "a", "\u03b5": "e", "\u03b9": "i", "\u03ba": "k", "\u03bd": "v", "\u03bf": "o", "\u03c1": "p", "\u03c4": "t", "\u03c5": "u", "\u03c7": "x",
     "\u017f": "s", "\u0130": "I", "\u0131": "i", "\u212a": "K",
     "\u0589": ":", "\u02d0": ":", "\u2236": ":", "\ufe55": ":",
     "\u2010": "-", "\u2011": "-", "\u2012": "-", "\u2013": "-", "\u2014": "-", "\u2212": "-",
+    "\u201c": '"', "\u201d": '"', "\u2018": "'", "\u2019": "'",
 })
+_EMPHASIS_CHARS_RE = re.compile(r"[_*~]")
 
 
 class _OwnerBodyConflictMatcher:
@@ -119,17 +127,35 @@ def _strip_safe_html_inline_tags(text: str) -> str:
     pos = 0
     last = 0
     next_gt = -2
-    memo: list[Any] = [-2, -2, set(), -2]
+    next_dq = -2
+    next_sq = -2
+    memo: list[Any] = [-2, -2, set(), -2, -2]
+    find = text.find
     while True:
         m = _SAFE_HTML_INLINE_TAG_START_RE.search(text, pos)
         if m is None:
             break
-        tag_end, next_gt = _find_html_tag_end(text, m.end(), next_gt, memo=memo)
+        m_end = m.end()
+        if next_gt < m_end:
+            next_gt = find(">", m_end)
+            if next_gt == -1:
+                break
+        if next_dq != -1 and next_dq < m_end:
+            next_dq = find('"', m_end)
+        if next_sq != -1 and next_sq < m_end:
+            next_sq = find("'", m_end)
+        if (next_dq == -1 or next_dq >= next_gt) and (next_sq == -1 or next_sq >= next_gt):
+            out.append(text[last:m.start()])
+            last = pos = next_gt + 1
+            continue
+        memo[0], memo[1] = next_dq, next_sq
+        tag_end, next_gt = _find_html_tag_end(text, m_end, next_gt, memo=memo)
+        next_dq, next_sq = memo[0], memo[1]
         if tag_end == -1:
             if next_gt == -1:
                 break
-            nl = text.find("\n", m.end(), next_gt)
-            pos = nl + 1 if nl != -1 else m.end()
+            nl = find("\n", m_end, next_gt)
+            pos = nl + 1 if nl != -1 else m_end
             continue
         out.append(text[last:m.start()])
         last = pos = tag_end + 1
@@ -165,7 +191,10 @@ def _has_unclosed_html_tag_conflict(norm: str, *, line_only: bool) -> bool:
             continue
         m = _SAFE_HTML_INLINE_TAG_START_RE.search(line)
         if m is not None and (
-            (check_verdict and _UNANCHORED_VERDICT_CONFLICT_RE.search(line, m.end()) is not None)
+            (check_verdict and (
+                _UNANCHORED_VERDICT_CONFLICT_RE.search(line, m.end()) is not None
+                or _UNCLOSED_TAG_JSON_CONFLICT_RE.search(line, m.end()) is not None
+            ))
             or (check_phrase and _OWNER_PHRASE_HINT_RE.search(line, m.end()) is not None)
         ):
             return True
@@ -582,6 +611,9 @@ def has_outside_body_rejection_conflict(outside_text: str) -> bool:
         norm = norm_pre_html
     if (":" in norm or "：" in norm) and _OWNER_JSON_CONFLICT_RE.search(norm) is not None:
         return True
+    prefilter_src = _strip_markdown_emphasis(norm) if _EMPHASIS_CHARS_RE.search(norm) is not None else norm
+    if _CONFLICT_LINE_PREFILTER_RE.search(prefilter_src) is None:
+        return False
     for line in norm.splitlines():
         if _line_has_outside_rejection_conflict(line):
             return True

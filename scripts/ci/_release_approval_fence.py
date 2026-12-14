@@ -14,10 +14,12 @@ from typing import Any, Sequence
 
 try:
     from scripts.ci.release_train_eleven_questions import (
+        _AUTH_LT_SECOND_CHARS,
         _FENCE_LINE_RE,
         _HTML_PRE_CODE_TAG_START_RE,
         _HTML_RAWTEXT_OPEN_START_RE,
         _LINE_BREAK_CHARS,
+        _STRIP_SPECIAL_RE,
         _find_closing_backticks,
         _find_html_comment_end,
         _find_html_tag_end,
@@ -31,10 +33,12 @@ try:
     )
 except ImportError:
     from release_train_eleven_questions import (  # type: ignore[no-redef]
+        _AUTH_LT_SECOND_CHARS,
         _FENCE_LINE_RE,
         _HTML_PRE_CODE_TAG_START_RE,
         _HTML_RAWTEXT_OPEN_START_RE,
         _LINE_BREAK_CHARS,
+        _STRIP_SPECIAL_RE,
         _find_closing_backticks,
         _find_html_comment_end,
         _find_html_tag_end,
@@ -127,20 +131,14 @@ def find_trailing_fenced_approval(text: str) -> _TrailingFenceMatch | None:
     trimmed = (text or "").rstrip()
     if not trimmed or not _ends_with_closing_fence_line(trimmed):
         return None
+    if "aimba_release_approval" not in trimmed.lower():
+        return None
     n = len(trimmed)
     i = 0
-    line_end = -1
-    next_start = -1
-    line_lt = -1
-    line_bt = -1
     next_gt = -2
     while i < n:
-        at_line_start = i == 0 or trimmed[i - 1] in _LINE_BREAK_CHARS
-        if i >= next_start:
+        if (i == 0 or trimmed[i - 1] in _LINE_BREAK_CHARS) and (trimmed[i] in ">`~" or trimmed[i].isspace()):
             line_end, next_start = _next_line_span(trimmed, i)
-            line_lt = trimmed.find("<", i, line_end)
-            line_bt = trimmed.find("`", i, line_end)
-        if at_line_start:
             line = trimmed[i:line_end]
             if line.lstrip().startswith(">"):
                 i = _skip_blockquote_lines(trimmed, next_start)
@@ -159,7 +157,7 @@ def find_trailing_fenced_approval(text: str) -> _TrailingFenceMatch | None:
                     return _TrailingFenceMatch(start_pos=i, inner=inner) if _INNER_APPROVAL_HEADER_RE.match(inner) else None
                 i = after_close
                 continue
-        if trimmed[i] == "<":
+        if trimmed[i] == "<" and trimmed[i + 1 : i + 2] in _AUTH_LT_SECOND_CHARS:
             if trimmed.startswith("<!--", i):
                 end = _find_html_comment_end(trimmed, i)
                 if end == -1:
@@ -204,7 +202,10 @@ def find_trailing_fenced_approval(text: str) -> _TrailingFenceMatch | None:
                 return None
             i = found + ticks
             continue
-        i, line_lt, line_bt = _next_special_or_line(trimmed, i, line_end, next_start, line_lt, line_bt)
+        sm = _STRIP_SPECIAL_RE.search(trimmed, i + 1)
+        if sm is None:
+            break
+        i = sm.end() if sm.group(0) in _LINE_BREAK_CHARS else sm.start()
     return None
 
 
