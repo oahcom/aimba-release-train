@@ -14,13 +14,18 @@ from typing import Any, Sequence
 
 try:
     from scripts.ci.release_train_eleven_questions import (
+        _ASCII_NON_LF_RE,
         _AUTH_LT_SECOND_CHARS,
         _FENCE_LINE_RE,
         _LINE_BREAK_CHARS,
         _NEXT_INTERESTING_NO_HTML_RE,
         _NEXT_INTERESTING_RE,
         _find_closing_backticks,
+        _find_html_comment_end,
+        _get_close_fence_re,
         _has_auth_html_marker,
+        _has_html_for_scan,
+        _next_interesting_bt_only,
         _next_line_span,
         _skip_auth_html_block,
         _skip_blockquote_lines,
@@ -30,13 +35,18 @@ try:
     )
 except ImportError:
     from release_train_eleven_questions import (  # type: ignore[no-redef]
+        _ASCII_NON_LF_RE,
         _AUTH_LT_SECOND_CHARS,
         _FENCE_LINE_RE,
         _LINE_BREAK_CHARS,
         _NEXT_INTERESTING_NO_HTML_RE,
         _NEXT_INTERESTING_RE,
         _find_closing_backticks,
+        _find_html_comment_end,
+        _get_close_fence_re,
         _has_auth_html_marker,
+        _has_html_for_scan,
+        _next_interesting_bt_only,
         _next_line_span,
         _skip_auth_html_block,
         _skip_blockquote_lines,
@@ -74,17 +84,20 @@ class _TrailingFenceMatch:
         raise IndexError(name)
 
 
-def _scan_closed_fence(s: str, pos: int, fchar: str, flen: int) -> tuple[int, int, int] | None:
+def _scan_closed_fence(s: str, pos: int, fchar: str, flen: int, lf_only: bool = False) -> tuple[int, int, int] | None:
     """Scan forward from ``pos`` for a matching closing fence; return ``(close_start, close_end, next_pos)`` or None."""
+    m = _get_close_fence_re(fchar, flen, lf_only).search(s, pos)
+    if m is None:
+        return None
+    close_start, close_end = m.start(), m.end()
     n = len(s)
-    while pos < n:
-        line_end, next_pos = _next_line_span(s, pos)
-        cur_line = s[pos:line_end]
-        cm = _FENCE_LINE_RE.match(cur_line)
-        if cm and cm.group(1)[0] == fchar and len(cm.group(1)) >= flen and not cm.group(2).strip():
-            return pos, line_end, next_pos
-        pos = next_pos
-    return None
+    next_pos = close_end
+    if close_end < n:
+        if s[close_end] == "\r" and close_end + 1 < n and s[close_end + 1] == "\n":
+            next_pos = close_end + 2
+        elif s[close_end] in _LINE_BREAK_CHARS:
+            next_pos = close_end + 1
+    return close_start, close_end, next_pos
 
 
 def _ends_with_closing_fence_line(trimmed: str) -> bool:
@@ -117,9 +130,12 @@ def find_trailing_fenced_approval(text: str) -> _TrailingFenceMatch | None:
     i = 0
     next_gt = -2
     has_auth_html = _has_auth_html_marker(trimmed)
-    next_re = _NEXT_INTERESTING_RE if has_auth_html else _NEXT_INTERESTING_NO_HTML_RE
+    has_html_for_scan = _has_html_for_scan(trimmed, has_auth_html)
+    bt_only = (not has_html_for_scan) and (">" not in trimmed) and ("~" not in trimmed)
+    lf_only = trimmed.isascii() and _ASCII_NON_LF_RE.search(trimmed) is None
+    next_re = _NEXT_INTERESTING_RE if has_html_for_scan else _NEXT_INTERESTING_NO_HTML_RE
     tag_memo: list[Any] = [-2, -2, set()]
-    cdata_cursor: list[int] = [-2]
+    cdata_cursor: list[Any] = [-2]
     while i < n:
         if (i == 0 or trimmed[i - 1] in _LINE_BREAK_CHARS) and (trimmed[i] in ">`~" or trimmed[i].isspace()):
             line_end, next_start = _next_line_span(trimmed, i)
@@ -130,7 +146,7 @@ def find_trailing_fenced_approval(text: str) -> _TrailingFenceMatch | None:
             fm = _FENCE_LINE_RE.match(line)
             if fm:
                 fence = fm.group(1)
-                closed = _scan_closed_fence(trimmed, next_start, fence[0], len(fence))
+                closed = _scan_closed_fence(trimmed, next_start, fence[0], len(fence), lf_only)
                 if closed is None:
                     return None
                 close_start, close_end, after_close = closed
@@ -141,15 +157,22 @@ def find_trailing_fenced_approval(text: str) -> _TrailingFenceMatch | None:
                     return _TrailingFenceMatch(start_pos=i, inner=inner) if _INNER_APPROVAL_HEADER_RE.match(inner) else None
                 i = after_close
                 continue
-        if has_auth_html and trimmed[i] == "<":
+        if has_html_for_scan and trimmed[i] == "<":
             nxt = trimmed[i + 1 : i + 2]
-            if nxt in _AUTH_LT_SECOND_CHARS:
-                nxt_i, next_gt = _skip_auth_html_block(trimmed, i, next_gt)
-                if nxt_i == -1:
-                    return None
-                if nxt_i != -2:
+            if has_auth_html:
+                if nxt == "!" and trimmed.startswith("--", i + 2):
+                    nxt_i = _find_html_comment_end(trimmed, i)
+                    if nxt_i == -1:
+                        return None
                     i = nxt_i
                     continue
+                if nxt in _AUTH_LT_SECOND_CHARS:
+                    nxt_i, next_gt = _skip_auth_html_block(trimmed, i, next_gt)
+                    if nxt_i == -1:
+                        return None
+                    if nxt_i != -2:
+                        i = nxt_i
+                        continue
             if nxt and (nxt.isalpha() or nxt in "/!?"):
                 tag_end, next_gt = _try_skip_inline_html_tag(trimmed, i, next_gt, tag_memo, cdata_cursor)
                 if tag_end != -1:
@@ -174,6 +197,9 @@ def find_trailing_fenced_approval(text: str) -> _TrailingFenceMatch | None:
             continue
         if trimmed[i] in _LINE_BREAK_CHARS:
             i += 2 if trimmed[i] == "\r" and i + 1 < n and trimmed[i + 1] == "\n" else 1
+            continue
+        if bt_only:
+            i = _next_interesting_bt_only(trimmed, i)
             continue
         sm = next_re.search(trimmed, i + 1)
         if sm is None:

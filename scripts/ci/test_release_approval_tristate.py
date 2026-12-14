@@ -3822,5 +3822,124 @@ class TestRound2ThreePartyAuditRemediation(unittest.TestCase):
         self.assertEqual(parsed_cd.verdict, "APPROVE", reason_cd)
         self.assertFalse(parsed_cd.is_bug)
 
+    def test_r26_four_defects_regression(self) -> None:
+        """R26 root-cause regression coverage for inline HTML without auth markers, DOCTYPE/PI quotes/subsets, O(N) stress, and modal/Chinese negations."""
+        import time
+
+        fenced_b = (
+            "```\n"
+            "AIMBA_RELEASE_APPROVAL:\n"
+            "owner: B\n"
+            f"release_sha: {SHA_HEAD}\n"
+            f"session_id: {SID_1}\n"
+            "verdict: APPROVE\n"
+            "rejected_prs: none\n"
+            "summary: Verified changes and all tests pass.\n"
+            "```"
+        )
+
+        r26_conflict_payloads = [
+            # P0-1: has_auth_html == False inline HTML tag backtick/fence/blockquote swallowing bypass
+            '<span data-x="`">I do not approve `</span>',
+            '<a data-y="`">I cannot approve`" data-z="1">ok</a>',
+            '<a data-y="`">不批准合并`" data-z="1">ok</a>',
+            '<a title="\n```\n">VERDICT: REJECT\n```\n">ok</a>',
+            '<a title="\n> VERDICT: REJECT\n">ok</a>',
+            # P0-2: DOCTYPE / XML PI with '>' inside quotes or internal subset
+            '<!DOCTYPE html ">" "<pre>">VERDICT: REJECT</pre>',
+            '<!DOCTYPE html [<!ENTITY x "1">] "<pre>">VERDICT: REJECT</pre>',
+            '<?xml version="1.0" a=">" "<pre>"?>VERDICT: REJECT</pre>',
+            # P1-1: English modal/auxiliary single-line, multiline, HTML attr negations + Chinese 不\n批准 / 暂不\n批准
+            "I shall not approve",
+            "I shall\nnot approve",
+            '<b title="shall not approve">ok</b>',
+            '<b title="shall\nnot approve">ok</b>',
+            "I would not approve",
+            "I wouldn't approve",
+            "I would\nnot approve",
+            "I wouldn't\napprove",
+            '<b title="would not approve">ok</b>',
+            '<b title="wouldn\'t\napprove">ok</b>',
+            "I should not approve",
+            "I shouldn't approve",
+            "I should\nnot approve",
+            "I shouldn't\napprove",
+            '<b title="should not approve">ok</b>',
+            '<b title="shouldn\'t\napprove">ok</b>',
+            "Owner B does not approve",
+            "Owner B doesn't approve",
+            "Owner B does\nnot approve",
+            "Owner B doesn't\napprove",
+            '<b title="does not approve">ok</b>',
+            '<b title="doesn\'t\napprove">ok</b>',
+            "I could not approve",
+            "I couldn't approve",
+            "I could\nnot approve",
+            "I couldn't\napprove",
+            '<b title="could not approve">ok</b>',
+            '<b title="couldn\'t\napprove">ok</b>',
+            "I must not approve",
+            "I mustn't approve",
+            "I must\nnot approve",
+            "I mustn't\napprove",
+            '<b title="must not approve">ok</b>',
+            '<b title="mustn\'t\napprove">ok</b>',
+            "我暂不\n批准",
+            '<b title="不\n批准">ok</b>',
+        ]
+        for payload in r26_conflict_payloads:
+            with self.subTest(r26_conflict=payload):
+                parsed, reason = ra.parse_owner_approval_tristate(
+                    f"{payload}\n{fenced_b}",
+                    expected_owner="B",
+                    expected_sha=SHA_HEAD,
+                    expected_session_id=SID_1,
+                    require_expected_session_id=True,
+                )
+                self.assertEqual(
+                    parsed.verdict,
+                    "UNKNOWN",
+                    f"Expected UNKNOWN for {payload!r}, got {parsed.verdict} ({reason})",
+                )
+                self.assertTrue(parsed.is_bug)
+
+        # P0-2 perf: 10k repeated unclosed DOCTYPE / XML PI must stay strictly O(N) (< 0.1s)
+        for label, stress_body in (
+            ("10k_unclosed_doctype", ("<!DOCTYPE " * 10000) + "\n" + fenced_b),
+            ("10k_unclosed_doctype_dq", ('<!DOCTYPE html "' * 10000) + "\n" + fenced_b),
+            ("10k_unclosed_xml_dq", ('<?xml "' * 10000) + "\n" + fenced_b),
+        ):
+            with self.subTest(r26_perf=label):
+                t0 = time.perf_counter()
+                parsed_s, reason_s = ra.parse_owner_approval_tristate(
+                    stress_body,
+                    expected_owner="B",
+                    expected_sha=SHA_HEAD,
+                    expected_session_id=SID_1,
+                    require_expected_session_id=True,
+                )
+                elapsed_s = time.perf_counter() - t0
+                self.assertLess(elapsed_s, 0.1, f"{label} took {elapsed_s:.4f}s (>= 0.1s)")
+                self.assertEqual(parsed_s.verdict, "APPROVE", reason_s)
+                self.assertFalse(parsed_s.is_bug)
+
+        # P1-1 benign guard: normal Q1-Q11 prose mentioning modals must NOT false-positive
+        q2_to_q11 = [f"Q{n}: Verified." for n in range(2, 12)]
+        for benign_q1 in (
+            "Q1: Verified that the parser does not approve stale SHAs.",
+            "Q1: Confirmed the gate should not approve unsigned releases.",
+            "Q1: If CI fails, the gate would not approve the release.",
+        ):
+            with self.subTest(r26_benign=benign_q1):
+                parsed_ok, reason_ok = ra.parse_owner_approval_tristate(
+                    "\n".join([benign_q1, *q2_to_q11, fenced_b]),
+                    expected_owner="B",
+                    expected_sha=SHA_HEAD,
+                    expected_session_id=SID_1,
+                    require_expected_session_id=True,
+                )
+                self.assertEqual(parsed_ok.verdict, "APPROVE", reason_ok)
+                self.assertFalse(parsed_ok.is_bug)
+
 if __name__ == "__main__":
     unittest.main()

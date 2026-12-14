@@ -96,6 +96,7 @@ def _strip_html_tags_core(
     strip_unknown: bool = False,
     unknown_replacement: str = "",
     attr_conflict_fn: Callable[[str], bool] | None = None,
+    check_unknown: bool = False,
 ) -> tuple[str, bool, bool]:
     """Strip HTML tags using quote-aware O(N) scanning; return (text, saw_block, saw_unknown)."""
     tag_re = _ANY_HTML_TAG_START_RE if strip_unknown else _SAFE_HTML_INLINE_TAG_START_RE
@@ -144,7 +145,9 @@ def _strip_html_tags_core(
         if tag_end == -1:
             if next_gt == -1:
                 break
-            nl = find("\n", m_end, next_gt)
+            if memo[4] != -1 and memo[4] < m_end:
+                memo[4] = find("\n", m_end)
+            nl = memo[4] if memo[4] != -1 and memo[4] < next_gt else -1
             pos = nl + 1 if nl != -1 else m_end
             continue
         if attr_conflict_fn is not None and tag_end > m_end + 1 and attr_conflict_fn(text[m_end:tag_end]):
@@ -161,7 +164,7 @@ def _strip_html_tags_core(
             out.append(unknown_replacement)
         last = pos = tag_end + 1
     result = text if last == 0 else "".join((*out, text[last:]))
-    return result, saw_block, (False if strip_unknown else _has_unknown_html_tag(result))
+    return result, saw_block, (False if (strip_unknown or not check_unknown) else _has_unknown_html_tag(result))
 
 
 def _strip_safe_html_inline_tags(
@@ -217,7 +220,9 @@ def _iter_html_normalized_variants(
     if "<" not in norm_pre:
         yield norm_pre
         return
-    norm, saw_block, saw_unknown = _strip_html_tags_core(norm_pre, attr_conflict_fn=attr_conflict_fn)
+    norm, saw_block, saw_unknown = _strip_html_tags_core(
+        norm_pre, attr_conflict_fn=attr_conflict_fn, check_unknown=True
+    )
     yield norm
     if saw_block or saw_unknown:
         norm_inline = _strip_safe_html_inline_tags(

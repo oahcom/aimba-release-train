@@ -164,7 +164,7 @@ def _html_attr_span_has_conflict(span: str) -> bool:
             or _UNCLOSED_TAG_JSON_CONFLICT_RE.search(decoded) is not None
         ):
             return True
-    return _OWNER_PHRASE_HINT_RE.search(span) is not None
+    return _OWNER_PHRASE_HINT_RE.search(span) is not None or _HTML_ATTR_DENY_PHRASE_RE.search(span) is not None
 def _has_unclosed_html_tag_conflict(norm: str, *, line_only: bool) -> bool:
     scan_norm = _decode_json_unicode_escapes(norm) if "\\u" in norm else norm
     lowered = scan_norm.lower() if scan_norm.isascii() else scan_norm.translate(_RE_IGNORECASE_FOLD).lower()
@@ -181,7 +181,13 @@ def _has_unclosed_html_tag_conflict(norm: str, *, line_only: bool) -> bool:
                 _UNANCHORED_VERDICT_CONFLICT_RE.search(line, m.end()) is not None
                 or _UNCLOSED_TAG_JSON_CONFLICT_RE.search(line, m.end()) is not None
             ))
-            or (check_phrase and _OWNER_PHRASE_HINT_RE.search(line, m.end()) is not None)
+            or (
+                check_phrase
+                and (
+                    _OWNER_PHRASE_HINT_RE.search(line, m.end()) is not None
+                    or _HTML_ATTR_DENY_PHRASE_RE.search(line, m.end()) is not None
+                )
+            )
         ):
             return True
     return False
@@ -229,8 +235,15 @@ _REJECT_VERDICT_TOKENS_RE = r"REJECT(?:ED)?|ACCEPT_WITH_CHANGES|CHANGES_REQUESTE
 _REJECT_STATUS_EXTENDED_TOKENS_RE = (
     rf"{_REJECT_VERDICT_TOKENS_RE}|NACK|HOLD|BLOCK(?:ED)?|FAIL(?:ED)?|DENY|DENIED|VETO(?:ED)?|DECLINED?|ABORT(?:ED)?"
 )
+_EN_MODAL_AUX_RE = r"(?:do|did|does|will|shall|would|should|could|must)"
+_EN_MODAL_CONTR_RE = r"(?:don|didn|doesn|won|wouldn|shouldn|couldn|mustn)['’]t"
 _EN_DENY_APPROVAL_PHRASES_RE = (
-    r"(?:cannot|can['’]t|do[ \t]+not|don['’]t|did[ \t]+not|didn['’]t|unable[ \t]+to)[ \t]+approve|not[ \t]+approved"
+    rf"(?:cannot|can['’]t|{_EN_MODAL_AUX_RE}[ \t]+not|{_EN_MODAL_CONTR_RE}|unable[ \t]+to)[ \t]+approve|not[ \t]+approved"
+)
+_HTML_ATTR_DENY_PHRASE_RE = re.compile(
+    rf"(?:\b(?:cannot|can['’]t|{_EN_MODAL_AUX_RE}[ \t\n]+not|{_EN_MODAL_CONTR_RE}|unable[ \t\n]+to)[ \t\n]+approve\b"
+    r"|不[ \t\n]*[予能]?[ \t\n]*批[ \t\n]*准)",
+    re.IGNORECASE,
 )
 _ZH_HARD_REJECT_TOKENS_RE = (
     r"不[ \t]*予[ \t]*批[ \t]*准|不[ \t]*能[ \t]*批[ \t]*准|不[ \t]*予[ \t]*通[ \t]*过"
@@ -288,7 +301,7 @@ _EN_FP_ADVERB_RE = r"(?:(?:still|currently|hereby|formally|explicitly|unfortunat
 _EN_FIRST_PERSON_REJECT_BODY_RE = (
     r"\b(?:I|We)"
     rf"(?:[ \t]+{_EN_FP_ADVERB_RE}"
-    r"(?:(?:cannot|can['’]t|will[ \t]+not|won['’]t|do[ \t]+not|don['’]t|did[ \t]+not|didn['’]t|must[ \t]+not"
+    rf"(?:(?:cannot|can['’]t|{_EN_MODAL_AUX_RE}[ \t]+not|{_EN_MODAL_CONTR_RE}"
     r"|refuse[ \t]+to|decline[ \t]+to|(?:am|are)[ \t]+(?:(?:still|currently)[ \t]+)?unable[ \t]+to)[ \t]+(?:explicitly[ \t]+)?approve"
     r"|(?:am|are)[ \t]+(?:(?:still|currently)[ \t]+)?not[ \t]+approving"
     r"|(?:(?:will|must|hereby|formally|explicitly)[ \t]+)?(?:reject|veto|block|request[ \t]+changes)"
@@ -328,8 +341,8 @@ _EN_PRECEDING_CONDITIONAL_RE = re.compile(
     re.IGNORECASE,
 )
 _EN_MULTILINE_DENY_CORE_RE = (
-    r"(?:(?:cannot|can['’]t|(?:do|did|will)[ \t\n]+not|(?:don|didn|won)['’]t|unable[ \t\n]+to)[ \t]*\n[ \t]*approve"
-    r"|(?:do|did|will)[ \t]*\n[ \t]*not[ \t\n]+approve"
+    rf"(?:(?:cannot|can['’]t|{_EN_MODAL_AUX_RE}[ \t\n]+not|{_EN_MODAL_CONTR_RE}|unable[ \t\n]+to)[ \t]*\n[ \t]*approve"
+    rf"|{_EN_MODAL_AUX_RE}[ \t]*\n[ \t]*not[ \t\n]+approve"
     r"|unable[ \t]*\n[ \t]*to[ \t\n]+approve"
     r"|not[ \t]*\n[ \t]*approved"
     r"|changes[ \t]*\n[ \t]*requested"
@@ -342,8 +355,9 @@ _MULTILINE_VERDICT_LABEL_CORE_RE = (
     rf"[ \t]*[:：][ \t]*\n[ \t]*{_CONFLICT_TOKENS_PAT}\b"
 )
 _MULTILINE_DENY_PHRASE_RE = re.compile(
-    rf"(?:^[ \t#>*+\-]*(?:(?:i|we)[ \t]+)?(?:{_EN_MULTILINE_DENY_CORE_RE}|no[ \t]*\n[ \t]*approve)\b{_EN_EXPLICIT_REJECT_TAIL_RE}"
+    rf"(?:^[ \t#>*+\-]*(?:(?:i|we|owner[ \t]+[a-k])[ \t]+)?(?:{_EN_MULTILINE_DENY_CORE_RE}|no[ \t]*\n[ \t]*approve)\b{_EN_EXPLICIT_REJECT_TAIL_RE}"
     rf"|^[ \t#>*+\-]*(?:\d+[.)][ \t]*)?(?:\[[ xX]\][ \t]*)?{_MULTILINE_VERDICT_LABEL_CORE_RE}"
+    rf"|^[ \t#>*+\-]*(?:{_ZH_LINE_LEAD_IN_RE})不(?=[ \t]*\n|[ \t]*批[ \t]*\n)[ \t\n]*批[ \t\n]*准{_ZH_EXPLICIT_REJECT_TAIL_RE}"
     rf"|不(?=[ \t]*\n|[ \t]*[予能][ \t]*\n|[ \t]*[予能][ \t]*[批通][ \t]*\n)(?:[ \t\n]*予[ \t\n]*批[ \t\n]*准|[ \t\n]*能[ \t\n]*批[ \t\n]*准|[ \t\n]*予[ \t\n]*通[ \t\n]*过)"
     rf"|无(?=[ \t]*\n|[ \t]*法[ \t]*\n|[ \t]*法[ \t]*[批通合][ \t]*\n)[ \t\n]*法(?:[ \t\n]*批[ \t\n]*准|[ \t\n]*通[ \t\n]*过|[ \t\n]*合[ \t\n]*入)"
     rf"|拒(?=[ \t]*\n|[ \t]*绝[ \t]*\n|[ \t]*绝[ \t]*[合批][ \t]*\n)[ \t\n]*绝(?:[ \t\n]*合[ \t\n]*入|[ \t\n]*批[ \t\n]*准)"
@@ -351,7 +365,8 @@ _MULTILINE_DENY_PHRASE_RE = re.compile(
     re.IGNORECASE | re.MULTILINE,
 )
 _HTML_ATTR_MULTILINE_CONFLICT_RE = re.compile(
-    rf"(?:{_MULTILINE_VERDICT_LABEL_CORE_RE}|\b{_EN_MULTILINE_DENY_CORE_RE}\b)",
+    rf"(?:{_MULTILINE_VERDICT_LABEL_CORE_RE}|\b{_EN_MULTILINE_DENY_CORE_RE}\b"
+    r"|不(?=[ \t]*\n|[ \t]*[予能批][ \t]*\n|[ \t]*[予能][ \t]*[批通][ \t]*\n)(?:[ \t\n]*[予能]?[ \t\n]*批[ \t\n]*准|[ \t\n]*予[ \t\n]*通[ \t\n]*过))",
     re.IGNORECASE,
 )
 
@@ -398,7 +413,7 @@ _EN_SUBJECT_REJECT_RE = re.compile(
     r"^(?:(?:(?:this|the)[ \t]+)?(?:(?:pr|pull[ \t]+request)(?:[ \t]*#?\d+)?|release|change|patch|commit))"
     r"\b[ \t]+"
     r"(?:is[ \t]+(?:not[ \t]+approved|rejected|blocked)"
-    r"|(?:cannot|can['’]t|must[ \t]+not|should[ \t]+not|shouldn['’]t|will[ \t]+not|won['’]t)[ \t]+be[ \t]+approved)\b",
+    r"|(?:cannot|can['’]t|(?:must|should|will|shall|would|could)[ \t]+not|(?:mustn|shouldn|won|wouldn|couldn)['’]t)[ \t]+be[ \t]+approved)\b",
     re.IGNORECASE,
 )
 _EN_SUBJECT_CONDITIONAL_GUARD_RE = re.compile(r"^[ \t]*(?:when|if|without|whenever|automatically(?:[ \t]+(?:on|when|if))?|verified[ \t]+in)\b", re.IGNORECASE)
@@ -424,7 +439,7 @@ _ZH_SUBJECT_CONDITIONAL_GUARD_RE = re.compile(r"^[ \t]*(?:的条件|的场景|�
 _OWNER_SUBJECT_REJECT_RE = re.compile(
     rf"^owner[ \t]+[a-k]\b"
     rf"(?:[ \t]*{_ZH_ADVERB_NO_LEAD_WS_RE}(?:无法批准|无法通过|无法合入|{_ZH_EXPLICIT_REJECT_TOKENS_RE}|不批准|不通过){_ZH_EXPLICIT_REJECT_TAIL_RE}"
-    r"|[ \t]+(?:(?:cannot|can['’]t|will[ \t]+not|won['’]t|do[ \t]+not|don['’]t|refuses?[ \t]+to|declines?[ \t]+to"
+    rf"|[ \t]+(?:(?:cannot|can['’]t|{_EN_MODAL_AUX_RE}[ \t]+not|{_EN_MODAL_CONTR_RE}|refuses?[ \t]+to|declines?[ \t]+to"
     rf"|is[ \t]+unable[ \t]+to)[ \t]+approve|(?:rejects?|requests?[ \t]+changes))\b{_EN_EXPLICIT_REJECT_TAIL_RE})",
     re.IGNORECASE,
 )
