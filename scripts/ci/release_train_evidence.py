@@ -493,13 +493,11 @@ def verify_review_evidence(
     comments: Sequence[str], head_sha: str, *,
     session_verifier: Optional[Callable[[Dict[str, str], str], Tuple[bool, str]]] = None,
     pr_number: Optional[int] = None, repo: Optional[str] = None,
-    integration_commit_sha: Optional[str] = None,
-    commit_timestamp: Optional[str] = None,
-    min_schema_version: Optional[int] = None,
-    rule_cutoffs: Optional[Mapping[int, str]] = None,
-    repo_root: Optional[Path | str] = None,
-    base_sha: Optional[str] = None,
+    integration_commit_sha: Optional[str] = None, commit_timestamp: Optional[str] = None,
+    min_schema_version: Optional[int] = None, rule_cutoffs: Optional[Mapping[int, str]] = None,
+    repo_root: Optional[Path | str] = None, base_sha: Optional[str] = None,
     timeout: Optional[float] = None,
+    verified_marker_out: Optional[Dict[str, Any]] = None,
 ) -> Tuple[bool, str]:
     """Verify at least one comment carries valid 2/2 independent review evidence for exact head_sha."""
     required_ver, ver_err = resolve_required_schema_version(
@@ -533,12 +531,8 @@ def verify_review_evidence(
                         continue
                     inh_kwargs["timeout"] = rem
                 inh_state, inh_reason = check_pr_evidence_inheritance(
-                    repo_root,
-                    base_sha=norm_base,
-                    head_sha=head_sha,
-                    evidence_head=ev_sha,
-                    pr_number=pr_number,
-                    **inh_kwargs,
+                    repo_root, base_sha=norm_base, head_sha=head_sha,
+                    evidence_head=ev_sha, pr_number=pr_number, **inh_kwargs,
                 )
                 if inh_state == "unknown":
                     unknown_failure = unknown_failure or f"git_fingerprint_unknown: {inh_reason}"
@@ -556,9 +550,7 @@ def verify_review_evidence(
                 first_failure = first_failure or "worker_session, reviewer_1, and reviewer_2 must all be distinct"
                 continue
             norm_provider, prov1, prov2, prov_err = resolve_reviewer_providers(
-                obj.get("review_provider"),
-                obj.get("reviewer_1_provider"),
-                obj.get("reviewer_2_provider"),
+                obj.get("review_provider"), obj.get("reviewer_1_provider"), obj.get("reviewer_2_provider"),
             )
             if norm_provider is None:
                 first_failure = first_failure or prov_err
@@ -566,10 +558,8 @@ def verify_review_evidence(
             effective_required_ver = required_ver
             if is_gemini_review_provider(prov1) or is_gemini_review_provider(prov2):
                 ok_ids, id_reason, _ = validate_session_ids(
-                    worker, rev1, rev2,
-                    review_provider=norm_provider,
-                    reviewer_1_provider=prov1,
-                    reviewer_2_provider=prov2,
+                    worker, rev1, rev2, review_provider=norm_provider,
+                    reviewer_1_provider=prov1, reviewer_2_provider=prov2,
                 )
                 if not ok_ids:
                     first_failure = first_failure or id_reason
@@ -590,6 +580,9 @@ def verify_review_evidence(
                 if not ok_s:
                     first_failure = first_failure or f"provenance failed: {s_reason}"
                     continue
+            if verified_marker_out is not None:
+                verified_marker_out.clear()
+                verified_marker_out.update(obj)
             return True, "ok"
     if unknown_failure is not None:
         return False, unknown_failure
