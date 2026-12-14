@@ -24,6 +24,7 @@ sys.modules.setdefault("release_train_pr_owner_gate", sys.modules[__name__])
 sys.modules.setdefault("scripts.ci.release_train_pr_owner_gate", sys.modules[__name__])
 
 from scripts.ci import pr_preflight_cli
+from scripts.ci._release_train_owner_gate_stale_head import handle_stale_passed_or_bypassed_receipt
 from scripts.ci.release_approval import (
     VERDICT_APPROVE, VERDICT_CLASSIFICATION_APPROVED, VERDICT_CLASSIFICATION_BUG,
     VERDICT_CLASSIFICATION_BUSINESS_REJECT, VERDICT_REJECT, VERDICT_UNKNOWN,
@@ -543,32 +544,35 @@ def evaluate_pr_owner_gate(
         return act
 
     assert latest is not None
-    if latest.status == "auto_bypassed":
-        if latest.created_at:
-            _safe_rerun_pr_gate(rerun_pr_gate_fn, repo, head_sha, pr_number, only_before_created_at=latest.created_at)
-        return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="already_bypassed", run_number=run_count, status=latest.status)
-    if latest.status == "passed":
-        passed_matches, unknown_action = evaluate_passed_receipt_inheritance(
-            repo_root, pr, head_sha=head_sha, latest=latest, run_count=run_count,
-        )
-        if unknown_action is not None:
-            return unknown_action
-        if passed_matches:
+    if latest.status in ("passed", "auto_bypassed"):
+        if (latest.head or "").strip().lower() == head_sha.strip().lower():
             if latest.created_at:
                 _safe_rerun_pr_gate(rerun_pr_gate_fn, repo, head_sha, pr_number, only_before_created_at=latest.created_at)
-            return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="already_passed", run_number=run_count, status=latest.status)
-        if run_count < MAX_OWNER_GATE_RUNS:
-            next_run = run_count + 1
-            if cycle_deadline is not None and (clock_fn or time.monotonic)() >= cycle_deadline:
-                return _make_transient_rollback_action(pr_number, head_sha, PreDispatchBudgetExhaustedError(f"PR #{pr_number}: cycle deadline reached before run {next_run} reservation"), run_number=run_count)
-            if not _try_reserve_attempt(attempt_state_path, repo, pr_number, next_run, head_sha):
-                print(f"[owner-gate] INFO [ATTEMPT_ALREADY_RECORDED]: pr=#{pr_number} run={next_run} head={head_sha[:12]} (no trusted receipt)", file=sys.stderr)
-                return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="attempt_already_recorded", run_number=next_run)
-            _, act = _execute_reserved_run(next_run)
-            return act
-        return PRGateAction(
-            pr_number=pr_number, head_sha=head_sha, action="cap_reached_after_pass", run_number=run_count, status="blocked",
-            detail=f"2-run cap reached after passed head={latest.head[:12]}; refusing auto_bypassed for head={head_sha[:12]}",
+            act = "already_bypassed" if latest.status == "auto_bypassed" else "already_passed"
+            return PRGateAction(pr_number=pr_number, head_sha=head_sha, action=act, run_number=run_count, status=latest.status)
+        if latest.status == "passed":
+            passed_matches, unknown_action = evaluate_passed_receipt_inheritance(
+                repo_root, pr, head_sha=head_sha, latest=latest, run_count=run_count,
+            )
+            if unknown_action is not None:
+                return unknown_action
+            if passed_matches:
+                if latest.created_at:
+                    _safe_rerun_pr_gate(rerun_pr_gate_fn, repo, head_sha, pr_number, only_before_created_at=latest.created_at)
+                return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="already_passed", run_number=run_count, status=latest.status)
+        return handle_stale_passed_or_bypassed_receipt(
+            repo=repo, pr=pr, pr_number=pr_number, head_sha=head_sha, comments=comments, latest=latest,
+            run_count=run_count, trusted_logins=trusted_logins, max_runs=MAX_OWNER_GATE_RUNS,
+            retry_label=RETRY_LABEL, attempt_state_path=attempt_state_path,
+            cycle_deadline=cycle_deadline, clock_fn=clock_fn,
+            has_explicit_retry_trigger_fn=has_explicit_retry_trigger,
+            remove_retry_label_fn=remove_retry_label_fn,
+            safe_remove_retry_label_fn=_safe_remove_retry_label,
+            try_reserve_attempt_fn=_try_reserve_attempt,
+            execute_reserved_run_fn=_execute_reserved_run,
+            make_transient_rollback_action_fn=_make_transient_rollback_action,
+            pre_dispatch_budget_error_cls=PreDispatchBudgetExhaustedError,
+            action_cls=PRGateAction,
         )
 
     if run_count == 1:

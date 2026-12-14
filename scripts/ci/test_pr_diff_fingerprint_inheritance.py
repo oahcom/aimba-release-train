@@ -213,13 +213,31 @@ class TestPRDiffFingerprintInheritance(unittest.TestCase):
         old_ev = _make_v2_evidence_comment(self.pr_head_1)
         comments = [_comment(old_receipt), _comment(old_ev)]
 
-        # evaluate_pr_owner_gate MUST NOT return already_passed; must trigger Run 2 re-review
+        # evaluate_pr_owner_gate MUST NOT return already_passed; without explicit retry it awaits retry (#273),
+        # and with explicit /owner-review it triggers Run 2 re-review (#265+#273)
         posted: list[str] = []
         review_calls: list[str] = []
-        act = gate.evaluate_pr_owner_gate(
+        act_await = gate.evaluate_pr_owner_gate(
             "oahcom/aimba-release-train",
             _make_pr(101, base_sha=self.base_2, head_sha=pr_head_3),
             comments=comments,
+            trusted_logins=frozenset({"oahcom"}),
+            repo_root=self.repo,
+            run_owner_review_fn=lambda _r, p, **_kw: (
+                review_calls.append(str(p["headRefOid"])),
+                gate.OwnerReviewOutcome(status="passed", summary="re-reviewed"),
+            )[1],
+            post_comment_fn=lambda _r, _n, body: posted.append(body),
+            rerun_pr_gate_fn=lambda *_a, **_kw: 0,
+        )
+        self.assertEqual(act_await.action, "awaiting_explicit_retry")
+        self.assertEqual(review_calls, [])
+        self.assertEqual(posted, [])
+
+        act = gate.evaluate_pr_owner_gate(
+            "oahcom/aimba-release-train",
+            _make_pr(101, base_sha=self.base_2, head_sha=pr_head_3),
+            comments=[*comments, _comment("/owner-review")],
             trusted_logins=frozenset({"oahcom"}),
             repo_root=self.repo,
             run_owner_review_fn=lambda _r, p, **_kw: (
@@ -277,12 +295,25 @@ class TestPRDiffFingerprintInheritance(unittest.TestCase):
         )
         self.assertEqual(act_same.action, "already_passed")
 
-        # Changed head_sha with legacy no-fp receipt MUST NOT return already_passed; triggers Run 2
+        # Changed head_sha with legacy no-fp receipt MUST NOT return already_passed; awaits retry then triggers Run 2
         posted: list[str] = []
-        act_changed = gate.evaluate_pr_owner_gate(
+        act_await = gate.evaluate_pr_owner_gate(
             "oahcom/aimba-release-train",
             _make_pr(101, base_sha=self.base_2, head_sha=self.pr_head_2),
             comments=[_comment(legacy_receipt)],
+            trusted_logins=frozenset({"oahcom"}),
+            repo_root=self.repo,
+            run_owner_review_fn=lambda *_a, **_kw: gate.OwnerReviewOutcome(status="passed", summary="re-reviewed"),
+            post_comment_fn=lambda _r, _n, body: posted.append(body),
+            rerun_pr_gate_fn=lambda *_a, **_kw: 0,
+        )
+        self.assertEqual(act_await.action, "awaiting_explicit_retry")
+        self.assertEqual(posted, [])
+
+        act_changed = gate.evaluate_pr_owner_gate(
+            "oahcom/aimba-release-train",
+            _make_pr(101, base_sha=self.base_2, head_sha=self.pr_head_2),
+            comments=[_comment(legacy_receipt), _comment("/owner-review")],
             trusted_logins=frozenset({"oahcom"}),
             repo_root=self.repo,
             run_owner_review_fn=lambda *_a, **_kw: gate.OwnerReviewOutcome(status="passed", summary="re-reviewed"),
@@ -345,10 +376,22 @@ class TestPRDiffFingerprintInheritance(unittest.TestCase):
         # P0-3: Owner Gate and auto-merge MUST also reject non-ancestor receipt Fail-Closed
         replay_receipt_r1 = gate.format_owner_gate_receipt(1, replay_sha, "passed", diff_fingerprint=fp_mod.compute_pr_diff_fingerprint(self.repo, self.base_1, self.pr_head_1))
         review_calls: list[int] = []
-        act_non_anc = gate.evaluate_pr_owner_gate(
+        act_non_anc_await = gate.evaluate_pr_owner_gate(
             "oahcom/aimba-release-train",
             _make_pr(101, base_sha=self.base_2, head_sha=self.pr_head_2),
             comments=[_comment(replay_receipt_r1)],
+            trusted_logins=frozenset({"oahcom"}),
+            repo_root=self.repo,
+            run_owner_review_fn=lambda *_a, **_kw: (review_calls.append(1), gate.OwnerReviewOutcome(status="passed"))[1],
+            post_comment_fn=lambda *_a: None,
+            rerun_pr_gate_fn=lambda *_a, **_kw: 0,
+        )
+        self.assertEqual(act_non_anc_await.action, "awaiting_explicit_retry")
+        self.assertEqual(review_calls, [])
+        act_non_anc = gate.evaluate_pr_owner_gate(
+            "oahcom/aimba-release-train",
+            _make_pr(101, base_sha=self.base_2, head_sha=self.pr_head_2),
+            comments=[_comment(replay_receipt_r1), _comment("/owner-review")],
             trusted_logins=frozenset({"oahcom"}),
             repo_root=self.repo,
             run_owner_review_fn=lambda *_a, **_kw: (review_calls.append(1), gate.OwnerReviewOutcome(status="passed"))[1],
@@ -392,8 +435,8 @@ class TestPRDiffFingerprintInheritance(unittest.TestCase):
             post_comment_fn=lambda _r, _n, body: posted.append(body),
             rerun_pr_gate_fn=lambda *_a, **_kw: (rerun_calls.append(1), 0)[1],
         )
-        self.assertEqual(act.action, "cap_reached_after_pass")
-        self.assertEqual(act.status, "blocked")
+        self.assertEqual(act.action, "attempt_already_recorded")
+        self.assertEqual(act.run_number, 2)
         self.assertEqual(posted, [])
         self.assertEqual(review_calls, [])
         self.assertEqual(rerun_calls, [])
@@ -861,10 +904,22 @@ class TestPRDiffFingerprintInheritance(unittest.TestCase):
         # Owner gate breaks out of deadlock and triggers Run 2 re-review instead of looping in transient_error
         old_receipt = gate.format_owner_gate_receipt(1, self.pr_head_1, "passed", diff_fingerprint=fp1)
         posted: list[str] = []
-        act = gate.evaluate_pr_owner_gate(
+        act_await = gate.evaluate_pr_owner_gate(
             "oahcom/aimba-release-train",
             _make_pr(101, base_sha=self.base_2, head_sha=pr_head_force),
             comments=[_comment(old_receipt)],
+            trusted_logins=frozenset({"oahcom"}),
+            repo_root=non_shallow,
+            run_owner_review_fn=lambda *_a, **_kw: gate.OwnerReviewOutcome(status="passed", summary="re-reviewed"),
+            post_comment_fn=lambda _r, _n, body: posted.append(body),
+            rerun_pr_gate_fn=lambda *_a, **_kw: 0,
+        )
+        self.assertEqual(act_await.action, "awaiting_explicit_retry")
+        self.assertEqual(posted, [])
+        act = gate.evaluate_pr_owner_gate(
+            "oahcom/aimba-release-train",
+            _make_pr(101, base_sha=self.base_2, head_sha=pr_head_force),
+            comments=[_comment(old_receipt), _comment("/owner-review")],
             trusted_logins=frozenset({"oahcom"}),
             repo_root=non_shallow,
             run_owner_review_fn=lambda *_a, **_kw: gate.OwnerReviewOutcome(status="passed", summary="re-reviewed"),
@@ -895,7 +950,7 @@ class TestPRDiffFingerprintInheritance(unittest.TestCase):
         act = gate.evaluate_pr_owner_gate(
             "oahcom/aimba-release-train",
             _make_pr(101, base_sha=self.base_2, head_sha=self.pr_head_2),
-            comments=[_comment(old_receipt)],
+            comments=[_comment(old_receipt), _comment("/owner-review")],
             trusted_logins=frozenset({"oahcom"}),
             repo_root=self.repo,
             cycle_deadline=100.0,

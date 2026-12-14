@@ -1,8 +1,12 @@
 """Production entry adapter for the reviewed, decoupled promotion pipeline."""
 from __future__ import annotations
 
+import concurrent.futures
+import inspect
 import sys
 import tempfile
+import threading
+import time
 import os
 import json
 import hashlib
@@ -15,6 +19,16 @@ from release_train_owner_rejection import notify_rejected_integrated_prs
 from release_train_promotion_split import (
     PromotionCandidate, PromotionSplitResult, _invoke_owner_approval_callback, promote_decoupled_batch,
 )
+try:
+    from scripts.ci.gh_transient_retry import RateLimitExceededError
+    from scripts.ci.release_train_signal_guard import RunCancelledError, get_active_signal_guard
+    from scripts.ci.release_train_split_config import SplitExecutionConfig, load_split_execution_config
+    from scripts.ci.release_train_worktree_pool import CleanupWAL, resolve_pending_cleanup_dir
+except ImportError:  # pragma: no cover
+    from gh_transient_retry import RateLimitExceededError  # type: ignore[no-redef]
+    from release_train_signal_guard import RunCancelledError, get_active_signal_guard  # type: ignore[no-redef]
+    from release_train_split_config import SplitExecutionConfig, load_split_execution_config  # type: ignore[no-redef]
+    from release_train_worktree_pool import CleanupWAL, resolve_pending_cleanup_dir  # type: ignore[no-redef]
 
 
 def promote_approved_candidates(
@@ -44,6 +58,7 @@ def promote_approved_candidates(
     integrated_pr_numbers: Sequence[int] = (),
     integrated_commit_shas: Optional[Dict[int, str]] = None,
     preverified_ci_shas: Optional[Sequence[str]] = None,
+    split_config: Optional[SplitExecutionConfig] = None,
 ) -> PromotionSplitResult:
     """Prepare candidates, obtain exact-target A-I approval, then execute Phase 2."""
     candidates, pr_by_sha = _build_promotion_candidates(
@@ -52,11 +67,20 @@ def promote_approved_candidates(
     if not candidates:
         return _empty_promotion_result(expected_main_sha, today_branch)
 
+    eff_split_config = split_config
+    if eff_split_config is None:
+        try:
+            eff_split_config = load_split_execution_config(explicit_batch_size=max(1, min(128, int(batch_size))))
+        except ValueError:
+            eff_split_config = SplitExecutionConfig(promotion_batch_size=max(1, min(128, int(batch_size))))
+
     staging_prefix = today_branch.replace("release/", "release-staging/split-", 1)
     local_staging_branch = f"{staging_prefix}-{uuid.uuid4().hex[:10]}"
+    wal = CleanupWAL(resolve_pending_cleanup_dir(lock_file=lock_path), repo_dir=repo_dir)
     staging_mgr = _StagingRefManager(
         gh, repo_dir=repo_dir, staging_prefix=staging_prefix, required_checks=required_checks,
         timeout_per_pr=timeout_per_pr, wait_for_checks=wait_for_checks, preverified_ci_shas=preverified_ci_shas,
+        split_config=eff_split_config, wal=wal,
     )
 
     try:
@@ -85,7 +109,7 @@ def promote_approved_candidates(
             lock_path=lock_path,
             required_checks=required_checks,
             review_verifier=review_verifier,
-            verify_candidate_ci=staging_mgr.verify_candidate_ci,
+            verify_candidate_ci=staging_mgr.verify_candidate_ci_isolated,
             session_verifier=session_verifier,
             batch_size=batch_size,
             expected_main_sha=expected_main_sha,
@@ -99,9 +123,14 @@ def promote_approved_candidates(
             staging_branch=local_staging_branch,
             partial_batch=partial_batch,
             sync_staging_ref=staging_mgr.sync_ref,
+            split_config=eff_split_config,
+            wal=wal,
         )
     finally:
-        staging_mgr.cleanup()
+        guard = get_active_signal_guard()
+        cleanup_budget = guard.remaining_cleanup_budget(floor_seconds=2.0) if guard is not None else 12.0
+        staging_mgr.cleanup(budget_seconds=cleanup_budget)
+        wal.finalize_if_empty()
 
 
 def run_decoupled_promotion_with_owner_gate(
@@ -268,12 +297,14 @@ def _is_lease_rejection(exc: Exception) -> bool:
 
 
 class _StagingRefManager:
-    """Tracks fresh per-push split-CI staging branches with lease-protected cleanup."""
+    """Thread-safe tracker for concurrent per-lane split-CI staging branches with lease cleanup."""
 
     def __init__(
         self, gh: Any, *, repo_dir: str, staging_prefix: str, required_checks: Sequence[str],
         timeout_per_pr: int, wait_for_checks: Callable[..., Tuple[bool, List[str]]],
         preverified_ci_shas: Optional[Sequence[str]],
+        split_config: Optional[SplitExecutionConfig] = None,
+        wal: Optional[CleanupWAL] = None,
     ) -> None:
         self.gh = gh
         self.repo_dir = repo_dir
@@ -282,22 +313,39 @@ class _StagingRefManager:
         self.timeout_per_pr = timeout_per_pr
         self.wait_for_checks = wait_for_checks
         self.preverified_set = {str(s).strip().lower() for s in (preverified_ci_shas or ()) if s and str(s).strip()}
+        self.split_config = split_config or SplitExecutionConfig()
+        self.wal = wal
+        self._lock = threading.RLock()
         self.active_remote_branch: Optional[str] = None
         self.last_remote_sha = ""
         self.tracked_remote_branches: Dict[str, Set[str]] = {}
+        self.in_flight_branches: Set[str] = set()
+        self._probe_count = 0
+        self._last_rate_check_mono = 0.0
 
     def _allocate_fresh_remote_branch(self) -> str:
-        branch = f"{self.staging_prefix}-{uuid.uuid4().hex[:10]}"
-        while branch in self.tracked_remote_branches:
+        with self._lock:
             branch = f"{self.staging_prefix}-{uuid.uuid4().hex[:10]}"
-        existing_ref = self.gh._git_remote(
-            ["ls-remote", "--heads", "origin", f"refs/heads/{branch}"], cwd=self.repo_dir,
-        )
+            while branch in self.tracked_remote_branches or branch in self.in_flight_branches:
+                branch = f"{self.staging_prefix}-{uuid.uuid4().hex[:10]}"
+            self.in_flight_branches.add(branch)
+        try:
+            existing_ref = self.gh._git_remote(
+                ["ls-remote", "--heads", "origin", f"refs/heads/{branch}"], cwd=self.repo_dir,
+            )
+        except BaseException:
+            with self._lock:
+                self.in_flight_branches.discard(branch)
+            raise
         if existing_ref.strip():
+            with self._lock:
+                self.in_flight_branches.discard(branch)
             raise RuntimeError(f"Fail-Closed: split CI staging branch already exists: {branch}")
         return branch
 
-    def _delete_remote_staging_branch(self, branch: str, allowed_shas: Set[str]) -> bool:
+    def _delete_remote_staging_branch(
+        self, branch: str, allowed_shas: Set[str], *, push_timeout: int = 30,
+    ) -> bool:
         try:
             current = self.gh._git_remote(
                 ["ls-remote", "--heads", "origin", f"refs/heads/{branch}"], cwd=self.repo_dir,
@@ -308,8 +356,10 @@ class _StagingRefManager:
                     raise RuntimeError("remote staging ref moved; refusing to delete an unowned SHA")
                 self.gh._git_remote(
                     ["push", f"--force-with-lease=refs/heads/{branch}:{remote_sha}", "origin", f":refs/heads/{branch}"],
-                    cwd=self.repo_dir, timeout=30,
+                    cwd=self.repo_dir, timeout=push_timeout,
                 )
+            if self.wal is not None:
+                self.wal.clear_remote_branch(branch)
             return True
         except Exception as cleanup_exc:
             print(
@@ -319,47 +369,183 @@ class _StagingRefManager:
             )
             return False
 
-    def push_to_fresh_remote_staging(self, target_sha: str) -> str:
-        clean_sha = str(target_sha).strip().lower()
+    def _check_probe_budget_and_rate(self) -> None:
+        with self._lock:
+            if self._probe_count >= self.split_config.max_ci_probes_per_cycle:
+                raise RuntimeError(
+                    f"Fail-Closed: split CI probe budget exhausted ({self._probe_count}/{self.split_config.max_ci_probes_per_cycle})"
+                )
+            self._probe_count += 1
+            now_m = time.monotonic()
+            need_rate_check = (now_m - self._last_rate_check_mono) >= 15.0
+            if need_rate_check:
+                self._last_rate_check_mono = now_m
+        if need_rate_check and hasattr(self.gh, "_run"):
+            try:
+                raw = self.gh._run(["gh", "api", "rate_limit"])
+                payload = json.loads(raw)
+                core_obj = (payload.get("resources") or {}).get("core") or {}
+                core_rem = int(core_obj.get("remaining", 5000))
+                reset_epoch = int(core_obj.get("reset", 0)) if core_obj.get("reset") is not None else None
+            except RateLimitExceededError:
+                raise
+            except (RuntimeError, ValueError, KeyError, TypeError, AttributeError):
+                core_rem = None
+                reset_epoch = None
+            if core_rem is not None and core_rem < self.split_config.min_core_rate_remaining:
+                wait_s = max(30.0, float(reset_epoch - time.time())) if reset_epoch else 300.0
+                raise RateLimitExceededError(
+                    f"Fail-Closed: GitHub Core rate limit remaining {core_rem} < {self.split_config.min_core_rate_remaining}",
+                    resource="core",
+                    remaining=core_rem,
+                    reset_epoch=reset_epoch,
+                    wait_seconds=min(wait_s, 3600.0),
+                )
+
+    def _push_lane_branch(self, clean_sha: str, *, set_as_active: bool) -> str:
         new_branch = self._allocate_fresh_remote_branch()
-        self.tracked_remote_branches.setdefault(new_branch, set()).add(clean_sha)
+        with self._lock:
+            self.tracked_remote_branches.setdefault(new_branch, set()).add(clean_sha)
+        if self.wal is not None:
+            try:
+                self.wal.record_remote_branch(new_branch, clean_sha)
+            except ValueError:
+                pass
         try:
             self.gh._git_remote(
                 ["push", f"--force-with-lease=refs/heads/{new_branch}:", "origin", f"{clean_sha}:refs/heads/{new_branch}"],
                 cwd=self.repo_dir,
             )
         except Exception as push_exc:
-            if _is_lease_rejection(push_exc):
-                self.tracked_remote_branches[new_branch].discard(clean_sha)
-                if not self.tracked_remote_branches[new_branch]:
-                    self.tracked_remote_branches.pop(new_branch, None)
+            with self._lock:
+                self.in_flight_branches.discard(new_branch)
+                if _is_lease_rejection(push_exc):
+                    self.tracked_remote_branches[new_branch].discard(clean_sha)
+                    if not self.tracked_remote_branches[new_branch]:
+                        self.tracked_remote_branches.pop(new_branch, None)
             raise
-        prev_branch = self.active_remote_branch
-        self.active_remote_branch = new_branch
-        self.last_remote_sha = clean_sha
-        if prev_branch and prev_branch != new_branch:
-            if self._delete_remote_staging_branch(prev_branch, self.tracked_remote_branches.get(prev_branch, set())):
-                self.tracked_remote_branches.pop(prev_branch, None)
+        if set_as_active:
+            with self._lock:
+                prev_branch = self.active_remote_branch
+                self.active_remote_branch = new_branch
+                self.last_remote_sha = clean_sha
+                prev_allowed = set(self.tracked_remote_branches.get(prev_branch, set())) if prev_branch else set()
+                prev_in_flight = prev_branch in self.in_flight_branches if prev_branch else False
+            if prev_branch and prev_branch != new_branch and not prev_in_flight:
+                if self._delete_remote_staging_branch(prev_branch, prev_allowed):
+                    with self._lock:
+                        self.tracked_remote_branches.pop(prev_branch, None)
         return new_branch
+
+    def push_to_fresh_remote_staging(self, target_sha: str) -> str:
+        clean_sha = str(target_sha).strip().lower()
+        br = self._push_lane_branch(clean_sha, set_as_active=True)
+        with self._lock:
+            self.in_flight_branches.discard(br)
+        return br
 
     def sync_ref(self, target_sha: str) -> None:
         clean_target = str(target_sha).strip().lower()
-        if self.active_remote_branch is not None and self.last_remote_sha.lower() == clean_target:
-            return
+        with self._lock:
+            if self.active_remote_branch is not None and self.last_remote_sha.lower() == clean_target:
+                return
         self.push_to_fresh_remote_staging(clean_target)
+
+    def _invoke_wait_for_checks(
+        self,
+        clean_sha: str,
+        *,
+        cancel_event: Optional[threading.Event] = None,
+        stagger_seconds: float = 0.0,
+        active_lanes: int = 1,
+    ) -> Tuple[bool, List[str]]:
+        kwargs: Dict[str, Any] = {
+            "required": self.required_checks,
+            "timeout_seconds": self.timeout_per_pr,
+        }
+        try:
+            params = inspect.signature(self.wait_for_checks).parameters
+            has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            if cancel_event is not None and ("cancel_event" in params or has_varkw):
+                kwargs["cancel_event"] = cancel_event
+            if stagger_seconds > 0 and ("stagger_seconds" in params or has_varkw):
+                kwargs["stagger_seconds"] = stagger_seconds
+            if active_lanes > 1 and ("active_lanes" in params or has_varkw):
+                kwargs["active_lanes"] = active_lanes
+        except (TypeError, ValueError):
+            pass
+        return self.wait_for_checks(self.gh.get_check_runs, clean_sha, **kwargs)
 
     def verify_candidate_ci(self, candidate_sha: str, _subset: Sequence[PromotionCandidate]) -> Tuple[bool, List[str]]:
         clean_sha = str(candidate_sha).strip().lower()
         self.push_to_fresh_remote_staging(clean_sha)
         if clean_sha in self.preverified_set:
             return True, []
-        return self.wait_for_checks(
-            self.gh.get_check_runs, clean_sha, required=self.required_checks, timeout_seconds=self.timeout_per_pr,
-        )
+        return self._invoke_wait_for_checks(clean_sha)
 
-    def cleanup(self) -> None:
-        for branch, allowed_shas in list(self.tracked_remote_branches.items()):
-            self._delete_remote_staging_branch(branch, allowed_shas)
+    def verify_candidate_ci_isolated(
+        self,
+        candidate_sha: str,
+        _subset: Sequence[PromotionCandidate],
+        *,
+        lane_id: str = "",
+        cancel_event: Optional[threading.Event] = None,
+        stagger_seconds: float = 0.0,
+        is_final_combined: bool = False,
+    ) -> Tuple[bool, List[str]]:
+        if not lane_id and not is_final_combined and cancel_event is None and stagger_seconds <= 0:
+            return self.verify_candidate_ci(candidate_sha, _subset)
+        clean_sha = str(candidate_sha).strip().lower()
+        if cancel_event is not None and cancel_event.is_set():
+            raise RunCancelledError(f"cancelled before pushing {clean_sha[:12]}")
+        self._check_probe_budget_and_rate()
+        if stagger_seconds > 0 and cancel_event is not None:
+            if cancel_event.wait(timeout=stagger_seconds):
+                raise RunCancelledError(f"cancelled during stagger before pushing {clean_sha[:12]}")
+        branch = self._push_lane_branch(clean_sha, set_as_active=is_final_combined)
+        try:
+            if clean_sha in self.preverified_set:
+                return True, []
+            with self._lock:
+                lanes_now = max(1, len(self.in_flight_branches))
+            return self._invoke_wait_for_checks(
+                clean_sha, cancel_event=cancel_event, stagger_seconds=0.0, active_lanes=lanes_now,
+            )
+        finally:
+            with self._lock:
+                self.in_flight_branches.discard(branch)
+                allowed = set(self.tracked_remote_branches.get(branch, set()))
+            if not is_final_combined:
+                if self._delete_remote_staging_branch(branch, allowed, push_timeout=15):
+                    with self._lock:
+                        self.tracked_remote_branches.pop(branch, None)
+
+    def cleanup(self, *, budget_seconds: float = 12.0) -> None:
+        with self._lock:
+            items = [(br, set(shas)) for br, shas in self.tracked_remote_branches.items()]
+        if not items:
+            return
+        if len(items) == 1:
+            br, shas = items[0]
+            if self._delete_remote_staging_branch(br, shas, push_timeout=max(5, int(min(15, budget_seconds)))):
+                with self._lock:
+                    self.tracked_remote_branches.pop(br, None)
+            return
+        per_timeout = max(4, int(min(10, budget_seconds)))
+        deadline = time.monotonic() + max(2.0, float(budget_seconds))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(items))) as ex:
+            fut_map = {
+                ex.submit(self._delete_remote_staging_branch, br, shas, push_timeout=per_timeout): br
+                for br, shas in items
+            }
+            for fut, br in fut_map.items():
+                rem = max(0.1, deadline - time.monotonic())
+                try:
+                    if fut.result(timeout=rem):
+                        with self._lock:
+                            self.tracked_remote_branches.pop(br, None)
+                except Exception:
+                    pass
 
 def _resolve_exact_candidates(
     prepared_prs: Sequence[int], by_number: Dict[int, Any], integrated_nums: Set[int],
