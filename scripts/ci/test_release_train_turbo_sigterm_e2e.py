@@ -371,6 +371,7 @@ def test_real_turbo_subprocess_sigterm_reclaims_pgroup_and_resumes_from_tx_check
     )
     tracked_pids: list[dict[str, Any]] = []
     expected_pgid: int | None = None
+    reclaimed_ok = False
     try:
         reached = _wait_until(
             lambda: (ready_file.is_file() and pids_file.is_file()) or proc1.poll() is not None,
@@ -408,21 +409,24 @@ def test_real_turbo_subprocess_sigterm_reclaims_pgroup_and_resumes_from_tx_check
         assert _wait_until(_all_reclaimed, timeout=5.0), (
             f"Surviving processes after SIGTERM: tracked={tracked_pids}, pgid_residue={_pgid_living_pids(expected_pgid)}"
         )
+        reclaimed_ok = True
     finally:
         if proc1.poll() is None:
             proc1.kill()
             proc1.wait(timeout=5.0)
-        if expected_pgid is not None:
-            try:
-                os.killpg(expected_pgid, signal.SIGKILL)
-            except OSError:
-                pass
-        for entry in tracked_pids:
-            if _pid_still_same_instance(entry["pid"], entry["starttime"]):
-                try:
-                    os.kill(entry["pid"], signal.SIGKILL)
-                except OSError:
-                    pass
+        if not reclaimed_ok:
+            for entry in tracked_pids:
+                if _pid_still_same_instance(entry["pid"], entry["starttime"]):
+                    try:
+                        os.kill(entry["pid"], signal.SIGKILL)
+                    except OSError:
+                        pass
+            if expected_pgid is not None:
+                for pid in _pgid_living_pids(expected_pgid):
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except OSError:
+                        pass
 
     # Verify tx checkpoint persisted cleanly on disk.
     assert tx_path.is_file(), f"tx checkpoint missing after SIGTERM: {tx_path}"
