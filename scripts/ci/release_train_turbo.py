@@ -97,6 +97,8 @@ DIGEST_WAIT_TIMEOUT_SECONDS_ENV = "AIMBA_TURBO_DIGEST_WAIT_TIMEOUT_SECONDS"
 MAX_CONSECUTIVE_RECOVERY_FAILURES_ENV = "AIMBA_TURBO_MAX_CONSECUTIVE_RECOVERY_FAILURES"
 GH_QUERY_TIMEOUT_SECONDS_ENV = "AIMBA_TURBO_GH_QUERY_TIMEOUT_SECONDS"
 GH_PR_LIST_LIMIT_ENV = "AIMBA_TURBO_GH_PR_LIST_LIMIT"
+MAX_CYCLES_ENV = "AIMBA_TURBO_MAX_CYCLES"
+MAX_CYCLES_LIMIT = 100000
 BASELINE_DIGEST_MAX_AGE_SECONDS = _turbo_helpers.BASELINE_DIGEST_MAX_AGE_SECONDS
 DigestCheckResult = _turbo_helpers.DigestCheckResult
 HealthCheckResult = _turbo_helpers.HealthCheckResult
@@ -152,6 +154,30 @@ def compute_work_identity(
 def has_pending_tx_checkpoint(lock_file: str) -> bool:
     """Return True iff the Phase 2 transaction checkpoint exists."""
     return tx_checkpoint_path_for_lock(lock_file).is_file()
+
+
+def resolve_max_cycles(
+    explicit: Optional[int] = None,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+) -> Optional[int]:
+    """Resolve optional bounded max_cycles from explicit arg or env (fail-closed)."""
+    if explicit is not None:
+        if isinstance(explicit, bool) or not isinstance(explicit, int):
+            raise ValueError(f"invalid {MAX_CYCLES_ENV}={explicit!r}: must be an integer")
+        val = explicit
+    else:
+        em = os.environ if env is None else env
+        raw = (em.get(MAX_CYCLES_ENV) or "").strip()
+        if not raw:
+            return None
+        try:
+            val = int(raw, 10)
+        except ValueError as exc:
+            raise ValueError(f"invalid {MAX_CYCLES_ENV}={raw!r}: must be an integer") from exc
+    if val < 0 or val > MAX_CYCLES_LIMIT:
+        raise ValueError(f"invalid {MAX_CYCLES_ENV}={val!r}: must be in [0, {MAX_CYCLES_LIMIT}]")
+    return val
 
 
 VALID_RETRY_CLASSES = _turbo_helpers.VALID_RETRY_CLASSES
@@ -550,6 +576,7 @@ class TurboSupervisor:
         self._owner_gate_thread.start()
 
     def run_forever(self, *, max_cycles: Optional[int] = None) -> int:
+        effective_max_cycles = resolve_max_cycles(max_cycles)
         cycles = 0
         _turbo_helpers.log_turbo_event(
             "supervisor_start",
@@ -558,13 +585,16 @@ class TurboSupervisor:
             scripts_sha=_turbo_helpers.resolve_scripts_sha(),
         )
         try:
+            if effective_max_cycles == 0:
+                _turbo_helpers.log_turbo_event("supervisor_exit", action="max_cycles_zero", cycles=0, exit_code=0)
+                return 0
             while not self._stop_requested:
                 action, sleep_seconds = self.run_once()
                 cycles += 1
                 if action == "fatal_exit":
                     _turbo_helpers.log_turbo_event("supervisor_exit", action=action, cycles=cycles, exit_code=1)
                     return 1
-                if max_cycles is not None and cycles >= max_cycles:
+                if effective_max_cycles is not None and cycles >= effective_max_cycles:
                     _turbo_helpers.log_turbo_event("supervisor_exit", action=action, cycles=cycles, exit_code=0)
                     return 0
                 if sleep_seconds > 0 and not self._stop_requested:
@@ -587,12 +617,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--permanent-poll-seconds", type=float, default=None)
     parser.add_argument("--digest-wait-timeout", type=int, default=None)
     parser.add_argument("--max-cycles", type=int, default=None)
+    parser.add_argument("--release-train-script", default=None)
     parser.add_argument("--require-review-evidence", action="store_true", default=True)
     parser.add_argument("--session-db", default=None)
     parser.add_argument("--chatgpt-eval-cmd", default=None)
     args = parser.parse_args(argv)
 
-    script_path = str(Path(__file__).resolve().parent / "release_train.py")
+    try:
+        max_cycles = resolve_max_cycles(args.max_cycles)
+    except ValueError as exc:
+        print(f"[turbo] ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    script_path = (
+        str(Path(args.release_train_script).resolve())
+        if args.release_train_script
+        else str(Path(__file__).resolve().parent / "release_train.py")
+    )
     cmd = [sys.executable, script_path, "--repo", args.repo, "--lock-file", args.lock_file]
     if args.status_file:
         cmd.extend(["--status-file", args.status_file])
@@ -607,41 +648,45 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     bridge_urls = [u.strip() for u in raw_bridges.split(",") if u.strip()]
     so_mcp_url = (os.environ.get("AIMBA_SO_MCP_HEALTH_URL") or "").strip()
 
-    sup = TurboSupervisor(
-        repo=args.repo,
-        release_train_cmd=cmd,
-        lock_file=args.lock_file,
-        baseline_digest_path=Path(args.baseline_digest),
-        idle_poll_seconds=args.idle_poll_seconds,
-        permanent_poll_seconds=args.permanent_poll_seconds,
-        digest_wait_timeout_seconds=args.digest_wait_timeout,
-        bridge_urls=bridge_urls,
-        so_mcp_url=so_mcp_url,
-        pre_cycle_hooks_fn=lambda d: _turbo_helpers.run_pre_cycle_governance_hooks(
+    try:
+        sup = TurboSupervisor(
             repo=args.repo,
-            cst_date=d,
-            eval_cmd=args.chatgpt_eval_cmd,
-            session_db=args.session_db,
-            run_owner_gate=False,
-            stop_requested_fn=lambda: sup._stop_requested,
-        ),
-        owner_gate_bg_fn=lambda d, active_branch=None: _turbo_helpers.run_pre_cycle_governance_hooks(
-            repo=args.repo,
-            cst_date=d,
-            eval_cmd=args.chatgpt_eval_cmd,
-            session_db=args.session_db,
-            run_main_sync=False,
-            active_release_branch=active_branch,
-            stop_requested_fn=lambda: sup._stop_requested,
-        ),
-    )
+            release_train_cmd=cmd,
+            lock_file=args.lock_file,
+            baseline_digest_path=Path(args.baseline_digest),
+            idle_poll_seconds=args.idle_poll_seconds,
+            permanent_poll_seconds=args.permanent_poll_seconds,
+            digest_wait_timeout_seconds=args.digest_wait_timeout,
+            bridge_urls=bridge_urls,
+            so_mcp_url=so_mcp_url,
+            pre_cycle_hooks_fn=lambda d: _turbo_helpers.run_pre_cycle_governance_hooks(
+                repo=args.repo,
+                cst_date=d,
+                eval_cmd=args.chatgpt_eval_cmd,
+                session_db=args.session_db,
+                run_owner_gate=False,
+                stop_requested_fn=lambda: sup._stop_requested,
+            ),
+            owner_gate_bg_fn=lambda d, active_branch=None: _turbo_helpers.run_pre_cycle_governance_hooks(
+                repo=args.repo,
+                cst_date=d,
+                eval_cmd=args.chatgpt_eval_cmd,
+                session_db=args.session_db,
+                run_main_sync=False,
+                active_release_branch=active_branch,
+                stop_requested_fn=lambda: sup._stop_requested,
+            ),
+        )
+    except ValueError as exc:
+        print(f"[turbo] ERROR: {exc}", file=sys.stderr)
+        return 2
 
     def _handle_signal(signum: int, _frame: Any) -> None:
         sup.request_stop(signum)
 
     signal.signal(signal.SIGTERM, _handle_signal)
     signal.signal(signal.SIGINT, _handle_signal)
-    return sup.run_forever(max_cycles=args.max_cycles)
+    return sup.run_forever(max_cycles=max_cycles)
 
 
 if __name__ == "__main__":
