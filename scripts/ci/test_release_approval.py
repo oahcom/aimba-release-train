@@ -1145,5 +1145,273 @@ class ReleaseApprovalTestCase(unittest.TestCase):
                 assert parsed is not None
                 self.assertEqual(parsed.verdict, "APPROVE")
 
+
+class ConflictScanBacktickMaskingTests(unittest.TestCase):
+    def test_approve_ignores_conflict_keywords_inside_paired_backticks_and_fences(self) -> None:
+        sid = "s-deadlock2-ok"
+        text = (
+            "1. Verified `changes_requested` and `accept_with_changes` state transitions.\n"
+            "```python\nstatus = 'changes_requested'\nverdict: REJECT\n```\n"
+            "```\n"
+            "AIMBA_RELEASE_APPROVAL:\n"
+            "owner: K\n"
+            f"release_sha: {SHA}\n"
+            f"session_id: {sid}\n"
+            "verdict: APPROVE\n"
+            "rejected_prs: none\n"
+            "summary: Verified `changes_requested` and ``cannot approve`` handling in PR #4187\n"
+            "```\n"
+        )
+        parsed, reason = ra.parse_owner_approval(
+            text,
+            expected_owner="K",
+            expected_sha=SHA,
+            expected_session_id=sid,
+            require_expected_session_id=True,
+        )
+        self.assertIsNotNone(parsed, reason)
+        assert parsed is not None
+        self.assertEqual(parsed.verdict, "APPROVE")
+        self.assertIn("`changes_requested`", parsed.summary)
+
+    def test_approve_still_fails_closed_on_unquoted_or_unclosed_backtick_conflict(self) -> None:
+        sid = "s-deadlock2-fail"
+        text_unclosed = (
+            "```\n"
+            "AIMBA_RELEASE_APPROVAL:\n"
+            "owner: K\n"
+            f"release_sha: {SHA}\n"
+            f"session_id: {sid}\n"
+            "verdict: APPROVE\n"
+            "rejected_prs: none\n"
+            "summary: Broken ` note; cannot approve this PR\n"
+            "```\n"
+        )
+        parsed, reason = ra.parse_owner_approval(
+            text_unclosed,
+            expected_owner="K",
+            expected_sha=SHA,
+            expected_session_id=sid,
+            require_expected_session_id=True,
+        )
+        self.assertIsNone(parsed)
+        self.assertIn("conflicting rejection phrase", reason)
+
+        text_outside = (
+            "I cannot approve this change as written.\n"
+            "AIMBA_RELEASE_APPROVAL:\n"
+            "owner: K\n"
+            f"release_sha: {SHA}\n"
+            f"session_id: {sid}\n"
+            "verdict: APPROVE\n"
+            "rejected_prs: none\n"
+            "summary: Verified PR #4187\n"
+        )
+        parsed2, reason2 = ra.parse_owner_approval(
+            text_outside,
+            expected_owner="K",
+            expected_sha=SHA,
+            expected_session_id=sid,
+            require_expected_session_id=True,
+        )
+        self.assertIsNone(parsed2)
+        self.assertIn("conflicting rejection phrase", reason2)
+
+    def test_summary_leading_and_trailing_backticks_preserve_parity(self) -> None:
+        sid = "s-deadlock2-parity"
+        # Valid APPROVE when summary starts/ends with inline backticks
+        ok_text = (
+            "AIMBA_RELEASE_APPROVAL:\n"
+            "owner: K\n"
+            f"release_sha: {SHA}\n"
+            f"session_id: {sid}\n"
+            "verdict: APPROVE\n"
+            "rejected_prs: none\n"
+            "summary: `changes_requested` handling verified in PR #4187\n"
+        )
+        parsed, reason = ra.parse_owner_approval(
+            ok_text, expected_owner="K", expected_sha=SHA, expected_session_id=sid, require_expected_session_id=True,
+        )
+        self.assertIsNotNone(parsed, reason)
+
+        # Must fail closed when summary starts and ends with backticks around unquoted rejection prose
+        bad_text = (
+            "AIMBA_RELEASE_APPROVAL:\n"
+            "owner: K\n"
+            f"release_sha: {SHA}\n"
+            f"session_id: {sid}\n"
+            "verdict: APPROVE\n"
+            "rejected_prs: none\n"
+            "summary: `PR #4187` cannot approve this PR `blocker`\n"
+        )
+        parsed_bad, reason_bad = ra.parse_owner_approval(
+            bad_text, expected_owner="K", expected_sha=SHA, expected_session_id=sid, require_expected_session_id=True,
+        )
+        self.assertIsNone(parsed_bad)
+        self.assertIn("conflicting rejection phrase", reason_bad)
+
+    def test_unclosed_backtick_in_body_and_cross_line_backticks_fail_closed(self) -> None:
+        sid = "s-deadlock2-body"
+        # Trailing-fence path with unclosed backtick before rejection
+        tf_text = (
+            "Broken ` note; I cannot approve this PR.\n"
+            "```\n"
+            "AIMBA_RELEASE_APPROVAL:\n"
+            "owner: K\n"
+            f"release_sha: {SHA}\n"
+            f"session_id: {sid}\n"
+            "verdict: APPROVE\n"
+            "rejected_prs: none\n"
+            "summary: Verified PR #4187\n"
+            "```\n"
+        )
+        p1, r1 = ra.parse_owner_approval(
+            tf_text, expected_owner="K", expected_sha=SHA, expected_session_id=sid, require_expected_session_id=True,
+        )
+        self.assertIsNone(p1)
+        self.assertIn("conflicting rejection phrase", r1)
+
+        # Unfenced path with unclosed backtick before trailing rejection
+        uf_text = (
+            "AIMBA_RELEASE_APPROVAL:\n"
+            "owner: K\n"
+            f"release_sha: {SHA}\n"
+            f"session_id: {sid}\n"
+            "verdict: APPROVE\n"
+            "rejected_prs: none\n"
+            "summary: Verified PR #4187\n\n"
+            "Broken ` note; I cannot approve this PR.\n"
+        )
+        p2, r2 = ra.parse_owner_approval(
+            uf_text, expected_owner="K", expected_sha=SHA, expected_session_id=sid, require_expected_session_id=True,
+        )
+        self.assertIsNone(p2)
+        self.assertIn("conflicting rejection phrase", r2)
+
+        # Cross-line stray backticks must not swallow intervening rejection prose
+        cross_line_text = (
+            "Q1: stray ` tick\n"
+            "I cannot approve this PR.\n"
+            "Q2: another ` tick\n"
+            "AIMBA_RELEASE_APPROVAL:\n"
+            "owner: K\n"
+            f"release_sha: {SHA}\n"
+            f"session_id: {sid}\n"
+            "verdict: APPROVE\n"
+            "rejected_prs: none\n"
+            "summary: Verified PR #4187\n"
+        )
+        p3, r3 = ra.parse_owner_approval(
+            cross_line_text, expected_owner="K", expected_sha=SHA, expected_session_id=sid, require_expected_session_id=True,
+        )
+        self.assertIsNone(p3)
+        self.assertIn("conflicting rejection phrase", r3)
+
+        # Blockquote / unclosed comment in summary must not hide rejection prose
+        sum_bq = (
+            "AIMBA_RELEASE_APPROVAL:\n"
+            "owner: K\n"
+            f"release_sha: {SHA}\n"
+            f"session_id: {sid}\n"
+            "verdict: APPROVE\n"
+            "rejected_prs: none\n"
+            "summary: > cannot approve this PR\n"
+        )
+        p4, r4 = ra.parse_owner_approval(
+            sum_bq, expected_owner="K", expected_sha=SHA, expected_session_id=sid, require_expected_session_id=True,
+        )
+        self.assertIsNone(p4)
+        self.assertIn("conflicting rejection phrase", r4)
+
+    def test_unfenced_summary_unclosed_backtick_and_trailing_fence_boilerplate_fail_closed(self) -> None:
+        sid = "s-deadlock2-p0"
+        # Unfenced summary with >=12 chars before unclosed backtick + conflict phrase
+        unfenced_unclosed = (
+            "AIMBA_RELEASE_APPROVAL:\n"
+            "owner: K\n"
+            f"release_sha: {SHA}\n"
+            f"session_id: {sid}\n"
+            "verdict: APPROVE\n"
+            "rejected_prs: none\n"
+            "summary: Verified PR #4187 ` cannot approve this PR\n"
+        )
+        p1, r1 = ra.parse_owner_approval(
+            unfenced_unclosed, expected_owner="K", expected_sha=SHA, expected_session_id=sid, require_expected_session_id=True,
+        )
+        self.assertIsNone(p1)
+        self.assertIn("conflicting rejection phrase", r1)
+
+        # Unfenced summary with unclosed backtick followed by Verdict: REJECT
+        unfenced_verdict = (
+            "AIMBA_RELEASE_APPROVAL:\n"
+            "owner: K\n"
+            f"release_sha: {SHA}\n"
+            f"session_id: {sid}\n"
+            "verdict: APPROVE\n"
+            "rejected_prs: none\n"
+            "summary: Verified PR #4187 `\n"
+            "Verdict: REJECT\n"
+        )
+        p2, r2 = ra.parse_owner_approval(
+            unfenced_verdict, expected_owner="K", expected_sha=SHA, expected_session_id=sid, require_expected_session_id=True,
+        )
+        self.assertIsNone(p2)
+        self.assertIn("duplicate field 'verdict'", r2)
+
+        # Trailing-fenced boilerplate/short summary wrapped in backticks must fail closed
+        for bad_sum in ("`looks good to me`", "`````ok`````", "`I cannot approve this PR due to P0`"):
+            tf_bad = (
+                "```\n"
+                "AIMBA_RELEASE_APPROVAL:\n"
+                "owner: K\n"
+                f"release_sha: {SHA}\n"
+                f"session_id: {sid}\n"
+                "verdict: APPROVE\n"
+                "rejected_prs: none\n"
+                f"summary: {bad_sum}\n"
+                "```\n"
+            )
+            p3, _ = ra.parse_owner_approval(
+                tf_bad, expected_owner="K", expected_sha=SHA, expected_session_id=sid, require_expected_session_id=True,
+            )
+            self.assertIsNone(p3, f"expected fail-closed for {bad_sum}")
+
+    def test_trailing_fence_backtick_wrapped_with_punctuation_and_unfenced_symbol_symmetry(self) -> None:
+        sid = "s-deadlock2-sym"
+        # Trailing-fenced backtick-wrapped rejection with trailing period must fail closed
+        tf_punct = (
+            "```\n"
+            "AIMBA_RELEASE_APPROVAL:\n"
+            "owner: K\n"
+            f"release_sha: {SHA}\n"
+            f"session_id: {sid}\n"
+            "verdict: APPROVE\n"
+            "rejected_prs: none\n"
+            "summary: `I cannot approve this PR due to P0`.\n"
+            "```\n"
+        )
+        p_punct, r_punct = ra.parse_owner_approval(
+            tf_punct, expected_owner="K", expected_sha=SHA, expected_session_id=sid, require_expected_session_id=True,
+        )
+        self.assertIsNone(p_punct)
+        self.assertIn("conflicting rejection phrase", r_punct)
+
+        # Unfenced summary preserves backticked symbol names identically to trailing-fenced summary
+        uf_sym = (
+            "AIMBA_RELEASE_APPROVAL:\n"
+            "owner: K\n"
+            f"release_sha: {SHA}\n"
+            f"session_id: {sid}\n"
+            "verdict: APPROVE\n"
+            "rejected_prs: none\n"
+            "summary: Verified `release_approval.py` (`_strip_code_for_conflict_scan`)\n"
+        )
+        p_sym, r_sym = ra.parse_owner_approval(
+            uf_sym, expected_owner="K", expected_sha=SHA, expected_session_id=sid, require_expected_session_id=True,
+        )
+        self.assertIsNotNone(p_sym, r_sym)
+        assert p_sym is not None
+        self.assertIn("`release_approval.py`", p_sym.summary)
+
 if __name__ == "__main__":
     unittest.main()

@@ -4,7 +4,12 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from typing import Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
+
+try:
+    from scripts.ci._release_approval_verdict import _OWNER_BODY_CONFLICT_RE
+except ImportError:
+    from _release_approval_verdict import _OWNER_BODY_CONFLICT_RE  # type: ignore[no-redef]
 
 ELEVEN_QUESTIONS_MARKER = "AIMBA_ELEVEN_QUESTIONS_AUDIT"
 
@@ -301,3 +306,120 @@ def validate_eleven_questions_reply(
             f"{prefix}non-substantive/boilerplate 11-question audit answers ({', '.join(weak)}) (Fail-Closed)"
         )
     return True, "OK"
+
+
+def strip_code_for_conflict_scan(text: str, *, strip_block_markdown: bool = True) -> str:
+    """Strip optional block-level non-authoritative markdown and single-line paired inline backticks without truncating on unclosed backticks."""
+    s = strip_non_authoritative_block_markdown(text or "") if strip_block_markdown else (text or "")
+    n = len(s)
+    out: list[str] = []
+    i = 0
+    while i < n:
+        if s[i] == "`":
+            j = i
+            while j < n and s[j] == "`":
+                j += 1
+            ticks = j - i
+            line_end = s.find("\n", j)
+            limit = n if line_end == -1 else line_end
+            k = j
+            found = -1
+            while k < limit:
+                if s[k] == "`":
+                    m = k
+                    while m < limit and s[m] == "`":
+                        m += 1
+                    if m - k == ticks:
+                        found = k
+                        break
+                    k = m
+                else:
+                    k += 1
+            if found != -1:
+                out.append(" ")
+                i = found + ticks
+                continue
+            out.append(s[i:j])
+            i = j
+            continue
+        out.append(s[i])
+        i += 1
+    return "".join(out)
+
+
+def extract_unfenced_outside_text(
+    block_clean: str, spans: list[tuple[int, int]], kv_re: Any
+) -> str:
+    """Remove only the approval header and first occurrence of non-summary metadata keys, preserving summary and extra lines."""
+    if not spans:
+        return block_clean
+    non_summary_keys = frozenset({"owner", "release_sha", "session_id", "verdict", "rejected_prs"})
+    parts: list[str] = []
+    prev = 0
+    for start, end in spans:
+        prefix_chunk = block_clean[prev:start]
+        parts.append(prefix_chunk)
+        if prefix_chunk and not prefix_chunk.endswith("\n"):
+            parts.append("\n")
+        kept_tail: list[str] = []
+        seen_meta: set[str] = set()
+        in_kv = True
+        for idx, ln in enumerate(block_clean[start:end].splitlines(keepends=True)):
+            if idx == 0:
+                continue
+            if in_kv:
+                if not ln.strip():
+                    continue
+                km = kv_re.match(ln)
+                if km:
+                    k_low = km.group(1).strip().lower()
+                    if k_low in non_summary_keys and k_low not in seen_meta:
+                        seen_meta.add(k_low)
+                        continue
+                    if k_low == "summary" and "summary" not in seen_meta:
+                        seen_meta.add("summary")
+                        kept_tail.append(ln)
+                        continue
+                in_kv = False
+            kept_tail.append(ln)
+        parts.append("".join(kept_tail))
+        prev = end
+    parts.append(block_clean[prev:])
+    return "".join(parts)
+
+
+def has_owner_body_conflict(text: str, *, strip_block_markdown: bool = True) -> bool:
+    """Check for conflicting rejection phrases outside fenced code blocks and single-line paired inline backticks."""
+    return bool(_OWNER_BODY_CONFLICT_RE.search(strip_code_for_conflict_scan(text, strip_block_markdown=strip_block_markdown)))
+
+
+def summary_has_body_conflict(summary: str) -> bool:
+    """Check summary for conflicting rejection phrases, including all-backtick-wrapped rejection summaries."""
+    if has_owner_body_conflict(summary, strip_block_markdown=False):
+        return True
+    stripped = strip_code_for_conflict_scan(summary, strip_block_markdown=False)
+    non_code_alnum = "".join(
+        ch for ch in stripped if not ch.isspace() and not unicodedata.category(ch).startswith(("P", "S"))
+    )
+    return not non_code_alnum and has_owner_body_conflict(summary.replace("`", ""), strip_block_markdown=False)
+
+
+def resolve_approval_body_slices(
+    raw_text: str,
+    *,
+    used_trailing_fence: bool,
+    tf_match: Any,
+    approval_block_re: Any,
+    kv_re: Any,
+    mask_fn: Any = None,
+) -> tuple[str, str]:
+    """Return (outside_text, eq_prefix) for conflict scan and 11-question validation."""
+    if used_trailing_fence and tf_match is not None:
+        prefix_raw = raw_text[:tf_match.start()]
+        return prefix_raw, strip_non_authoritative_block_markdown(prefix_raw)
+    block_clean = strip_non_authoritative_block_markdown(raw_text)
+    masked = (mask_fn or mask_inline_backticks_preserving_offsets)(block_clean)
+    spans = [(bm.start(), bm.end()) for bm in approval_block_re.finditer(masked)]
+    outside_text = extract_unfenced_outside_text(block_clean, spans, kv_re)
+    block_start = spans[-1][0] if spans else 0
+    return outside_text, block_clean[:block_start]
