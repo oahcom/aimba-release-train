@@ -108,3 +108,54 @@ def test_legacy_stub_without_add_label_degrades_safely_with_warning(tmp_path: Pa
     assert "WARNING: gh client lacks add_pr_label/add_label" in stderr_out
     assert gh.labels == []
     assert len(gh.comments) == 1
+
+
+def test_default_conflict_state_path_precedence_and_persistent_fallback(monkeypatch, tmp_path: Path):
+    monkeypatch.delenv("AIMBA_RELEASE_TRAIN_STATE_DIR", raising=False)
+    monkeypatch.delenv("AIMBA_STATE_DIR", raising=False)
+
+    # 1. Explicit conflict_state_path always wins
+    explicit = tmp_path / "explicit.json"
+    assert pe._default_conflict_state_path(explicit, lock_file=tmp_path / "t.lock") == explicit
+
+    # 2. AIMBA_RELEASE_TRAIN_STATE_DIR takes precedence over AIMBA_STATE_DIR and lock_file
+    rt_dir = tmp_path / "rt_state"
+    aimba_dir = tmp_path / "aimba_state"
+    monkeypatch.setenv("AIMBA_RELEASE_TRAIN_STATE_DIR", str(rt_dir))
+    monkeypatch.setenv("AIMBA_STATE_DIR", str(aimba_dir))
+    assert pe._default_conflict_state_path(lock_file=tmp_path / "t.lock") == rt_dir / pe._DEFAULT_INTEGRATED_CONFLICT_STATE_FILENAME
+
+    # 3. AIMBA_STATE_DIR is used when AIMBA_RELEASE_TRAIN_STATE_DIR is unset
+    monkeypatch.delenv("AIMBA_RELEASE_TRAIN_STATE_DIR", raising=False)
+    assert pe._default_conflict_state_path(lock_file=tmp_path / "t.lock") == aimba_dir / pe._DEFAULT_INTEGRATED_CONFLICT_STATE_FILENAME
+
+    # 4. lock_file parent directory is used when neither env var is set
+    monkeypatch.delenv("AIMBA_STATE_DIR", raising=False)
+    lock_dir = tmp_path / "lock_dir"
+    assert pe._default_conflict_state_path(lock_file=lock_dir / "release-train.lock") == lock_dir / pe._DEFAULT_INTEGRATED_CONFLICT_STATE_FILENAME
+
+    # 5. Persistent /var/lib/aimba-release-train fallback (never /var/tmp) when no env var or lock_file
+    default_path = pe._default_conflict_state_path()
+    assert default_path == Path("/var/lib/aimba-release-train") / pe._DEFAULT_INTEGRATED_CONFLICT_STATE_FILENAME
+
+
+def test_eject_integrated_pr_derives_state_from_lock_file_without_env(monkeypatch, tmp_path: Path):
+    monkeypatch.delenv("AIMBA_RELEASE_TRAIN_STATE_DIR", raising=False)
+    monkeypatch.delenv("AIMBA_STATE_DIR", raising=False)
+    lock_file = tmp_path / "state" / "release-train.lock"
+    gh = _FakeGH(support_add_label=True, use_add_pr_label=True)
+    raw = "merge_back_conflict_with_release_branch: conflict in crates/a.rs"
+
+    pe._eject_integrated_pr(
+        gh, 3918, "release/2026-12-14", raw, f"prepare: {raw}",
+        stage="prepare", main_sha="d" * 40, lock_file=lock_file,
+    )
+    assert gh.labels == []
+    assert (lock_file.parent / pe._DEFAULT_INTEGRATED_CONFLICT_STATE_FILENAME).is_file()
+
+    pe._eject_integrated_pr(
+        gh, 3918, "release/2026-12-14", raw, f"prepare: {raw}",
+        stage="prepare", main_sha="d" * 40, lock_file=lock_file,
+    )
+    assert gh.labels == [(3918, "needs-owner-triage")]
+    assert len(gh.comments) == 1
