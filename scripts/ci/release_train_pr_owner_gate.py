@@ -24,6 +24,7 @@ sys.modules.setdefault("release_train_pr_owner_gate", sys.modules[__name__])
 sys.modules.setdefault("scripts.ci.release_train_pr_owner_gate", sys.modules[__name__])
 
 from scripts.ci import pr_preflight_cli
+from scripts.ci._release_train_owner_gate_stale_head import handle_stale_passed_or_bypassed_receipt
 from scripts.ci.release_approval import (
     VERDICT_APPROVE, VERDICT_CLASSIFICATION_APPROVED, VERDICT_CLASSIFICATION_BUG,
     VERDICT_CLASSIFICATION_BUSINESS_REJECT, VERDICT_REJECT, VERDICT_UNKNOWN,
@@ -62,6 +63,7 @@ from scripts.ci._release_train_owner_gate_state import (
     SUBMIT_STAGGER_SECONDS_ENV, TIME_BUDGET_SECONDS_ENV, OwnerGateReceipt, OwnerReviewOutcome,
     OwnerReviewProtocolBugError, PRGateAction, TransientOwnerReviewError, _OPEN_PRS_GRAPHQL_QUERY,
     _comment_author_login, _entry_run_int, _is_transient_owner_review_error,
+    _make_transient_rollback_action,
     _make_unexpected_error_action, _needs_live_dispatch, _normalize_graphql_pr, _normalize_rest_pr,
     _parse_iso_utc, _pr_has_conflict, _pr_scan_priority, _save_attempt_state_atomic,
     _validate_outcome_for_receipt, default_attempt_state_path,
@@ -596,7 +598,9 @@ def evaluate_pr_owner_gate(
             released, suffix = False, "non-transient error; attempt kept fail-closed"
             _mark_attempt_outcome(attempt_state_path, repo, pr_number, run_no, head_sha, outcome_status="failed_terminal")
         print(f"[owner-gate] WARNING: PR #{pr_number} run {run_no} failed safely ({suffix}): {exc}", file=sys.stderr)
-        return released, _make_unexpected_error_action(pr_number, head_sha, exc, run_number=(0 if run_no == 1 else 1))
+        prev_run = 0 if run_no == 1 else 1
+        builder = _make_transient_rollback_action if released else _make_unexpected_error_action
+        return released, builder(pr_number, head_sha, exc, run_number=prev_run)
 
     receipts = parse_trusted_receipts(comments, trusted_logins=trusted_logins)
     run_count = max((r.run for r in receipts), default=0)
@@ -644,7 +648,7 @@ def evaluate_pr_owner_gate(
 
     if run_count == 0:
         if cycle_deadline is not None and (clock_fn or time.monotonic)() >= cycle_deadline:
-            return _make_unexpected_error_action(pr_number, head_sha, PreDispatchBudgetExhaustedError(f"PR #{pr_number}: cycle deadline reached before run 1 reservation"))
+            return _make_transient_rollback_action(pr_number, head_sha, PreDispatchBudgetExhaustedError(f"PR #{pr_number}: cycle deadline reached before run 1 reservation"))
         if not _try_reserve_attempt(attempt_state_path, repo, pr_number, 1, head_sha):
             print(f"[owner-gate] INFO [ATTEMPT_ALREADY_RECORDED]: pr=#{pr_number} run=1 head={head_sha[:12]} (no trusted receipt)", file=sys.stderr)
             return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="attempt_already_recorded", run_number=1)
@@ -653,16 +657,31 @@ def evaluate_pr_owner_gate(
 
     assert latest is not None
     if latest.status in ("passed", "auto_bypassed"):
-        if latest.created_at:
-            _safe_rerun_pr_gate(rerun_pr_gate_fn, repo, head_sha, pr_number, only_before_created_at=latest.created_at)
-        act = "already_bypassed" if latest.status == "auto_bypassed" else "already_passed"
-        return PRGateAction(pr_number=pr_number, head_sha=head_sha, action=act, run_number=run_count, status=latest.status)
+        if (latest.head or "").strip().lower() == head_sha.strip().lower():
+            if latest.created_at:
+                _safe_rerun_pr_gate(rerun_pr_gate_fn, repo, head_sha, pr_number, only_before_created_at=latest.created_at)
+            act = "already_bypassed" if latest.status == "auto_bypassed" else "already_passed"
+            return PRGateAction(pr_number=pr_number, head_sha=head_sha, action=act, run_number=run_count, status=latest.status)
+        return handle_stale_passed_or_bypassed_receipt(
+            repo=repo, pr=pr, pr_number=pr_number, head_sha=head_sha, comments=comments, latest=latest,
+            run_count=run_count, trusted_logins=trusted_logins, max_runs=MAX_OWNER_GATE_RUNS,
+            retry_label=RETRY_LABEL, attempt_state_path=attempt_state_path,
+            cycle_deadline=cycle_deadline, clock_fn=clock_fn,
+            has_explicit_retry_trigger_fn=has_explicit_retry_trigger,
+            remove_retry_label_fn=remove_retry_label_fn,
+            safe_remove_retry_label_fn=_safe_remove_retry_label,
+            try_reserve_attempt_fn=_try_reserve_attempt,
+            execute_reserved_run_fn=_execute_reserved_run,
+            make_transient_rollback_action_fn=_make_transient_rollback_action,
+            pre_dispatch_budget_error_cls=PreDispatchBudgetExhaustedError,
+            action_cls=PRGateAction,
+        )
 
     if run_count == 1:
         if not has_explicit_retry_trigger(pr, comments, after_receipt=latest, trusted_logins=trusted_logins):
             return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="awaiting_explicit_retry", run_number=1, status=latest.status)
         if cycle_deadline is not None and (clock_fn or time.monotonic)() >= cycle_deadline:
-            return _make_unexpected_error_action(pr_number, head_sha, PreDispatchBudgetExhaustedError(f"PR #{pr_number}: cycle deadline reached before run 2 reservation"), run_number=1)
+            return _make_transient_rollback_action(pr_number, head_sha, PreDispatchBudgetExhaustedError(f"PR #{pr_number}: cycle deadline reached before run 2 reservation"), run_number=1)
         preserve_retry_label = False
         try:
             if not _try_reserve_attempt(attempt_state_path, repo, pr_number, 2, head_sha):

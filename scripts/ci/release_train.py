@@ -133,6 +133,8 @@ from release_train_stages import (
     ApprovalStageResult, IntegrationAuditContext, RehearsalContext, TrainRunConfig,
     build_dry_run_result, prepare_staging_workspace, stage_preflight_and_branch, stage_promotion_and_rotation,
 )
+from release_train_split_config import load_split_execution_config
+from release_train_worktree_pool import enter_cycle_signal_guard_and_gc
 
 def _get_release_train_status() -> Any:
     """Lazy singleton import of release_train_status to avoid circular imports during module load."""
@@ -210,6 +212,7 @@ def run_release_train(
         release_guard.callback(release_flock_safely, lf.fileno())
         _write_lock_metadata(lf.fileno())
         _train_status.reconcile_stale()
+        if not dry_run: enter_cycle_signal_guard_and_gc(release_guard, lock_path, batch_size)
 
         config = TrainRunConfig(
             repo=repo, dry_run=dry_run, lock_path=lock_path, timeout_per_pr=timeout_per_pr,
@@ -521,10 +524,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.revert_tag:
         print(json.dumps(emergency_revert_tag(args.repo, args.revert_tag, lock_file=args.lock_file, timeout_seconds=effective_timeout), ensure_ascii=False, indent=2))
         return 0
-    effective_batch_size = args.batch_size
-    if effective_batch_size is None:
-        raw_bs = (os.environ.get("AIMBA_PROMOTION_BATCH_SIZE") or "").strip()
-        effective_batch_size = int(raw_bs) if raw_bs.isdigit() and int(raw_bs) >= 1 else 4
+    effective_batch_size = load_split_execution_config(explicit_batch_size=args.batch_size).promotion_batch_size
     try:
         check_github_rate_limit_budget(GitHubCLI(args.repo, dry_run=args.dry_run)._run)
         summary = run_release_train(

@@ -329,6 +329,43 @@ def parse_bounded_int_env(
     return val
 
 
+try:
+    from scripts.ci.release_train_signal_guard import (
+        current_invocation_id,
+        resolve_scripts_sha,
+        signal_process_graceful,
+    )
+except ImportError:  # pragma: no cover
+    from release_train_signal_guard import (  # type: ignore[no-redef]
+        current_invocation_id,
+        resolve_scripts_sha,
+        signal_process_graceful,
+    )
+
+DEFAULT_TURBO_STOP_GRACE_SECONDS = 30.0
+TURBO_STOP_GRACE_SECONDS_ENV = "AIMBA_TURBO_STOP_GRACE_SECONDS"
+
+
+def resolve_stop_grace_seconds(explicit: Optional[float] = None) -> float:
+    """Resolve turbo stop grace seconds: env enforces [5.0, 120.0]; explicit allows >= 0.0 for unit tests."""
+    if explicit is not None:
+        return parse_bounded_float_env(
+            TURBO_STOP_GRACE_SECONDS_ENV,
+            DEFAULT_TURBO_STOP_GRACE_SECONDS,
+            min_value=0.0,
+            max_value=120.0,
+            strict_min=False,
+            explicit=explicit,
+        )
+    return parse_bounded_float_env(
+        TURBO_STOP_GRACE_SECONDS_ENV,
+        DEFAULT_TURBO_STOP_GRACE_SECONDS,
+        min_value=5.0,
+        max_value=120.0,
+        strict_min=False,
+    )
+
+
 def signal_process_group(proc: Optional[subprocess.Popen[Any]], signum: int) -> None:
     """Best-effort propagate a signal to an active child process group (valid until reaped)."""
     if proc is not None and proc.pid > 0:
@@ -364,10 +401,11 @@ def run_cycle_streaming(
     *,
     set_active_proc: Callable[[Optional[subprocess.Popen[Any]]], None],
     is_stop_requested: Callable[[], bool],
-    stop_grace_seconds: float = 5.0,
+    stop_grace_seconds: Optional[float] = None,
     poll_interval_seconds: float = 0.1,
 ) -> tuple[int, str, str]:
     """Run a single cycle in its own session, inheriting stderr and tee-streaming stdout."""
+    eff_grace = resolve_stop_grace_seconds(stop_grace_seconds)
     proc = subprocess.Popen(
         list(full_cmd),
         stdout=subprocess.PIPE,
@@ -379,8 +417,8 @@ def run_cycle_streaming(
     set_active_proc(proc)
     stop_deadline: Optional[float] = None
     if is_stop_requested():
-        stop_deadline = time.monotonic() + max(0.0, stop_grace_seconds)
-        signal_process_group(proc, signal.SIGTERM)
+        stop_deadline = time.monotonic() + max(0.0, eff_grace)
+        signal_process_graceful(proc, signal.SIGTERM)
     reaped = False
     stdout_chunks: list[str] = []
     decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
@@ -391,8 +429,8 @@ def run_cycle_streaming(
             sel.register(fd, selectors.EVENT_READ)
             while True:
                 if stop_deadline is None and is_stop_requested():
-                    stop_deadline = time.monotonic() + max(0.0, stop_grace_seconds)
-                    signal_process_group(proc, signal.SIGTERM)
+                    stop_deadline = time.monotonic() + max(0.0, eff_grace)
+                    signal_process_graceful(proc, signal.SIGTERM)
                 if stop_deadline is not None:
                     remaining = stop_deadline - time.monotonic()
                     if remaining <= 0:
@@ -417,8 +455,8 @@ def run_cycle_streaming(
                     stdout_chunks.append(text)
         while True:
             if stop_deadline is None and is_stop_requested():
-                stop_deadline = time.monotonic() + max(0.0, stop_grace_seconds)
-                signal_process_group(proc, signal.SIGTERM)
+                stop_deadline = time.monotonic() + max(0.0, eff_grace)
+                signal_process_graceful(proc, signal.SIGTERM)
             if stop_deadline is not None:
                 remaining = stop_deadline - time.monotonic()
                 if remaining <= 0:
@@ -440,9 +478,9 @@ def run_cycle_streaming(
         if proc.stdout is not None:
             proc.stdout.close()
         if not reaped:
-            signal_process_group(proc, signal.SIGTERM)
+            signal_process_graceful(proc, signal.SIGTERM)
             try:
-                proc.wait(timeout=max(0.0, stop_grace_seconds))
+                proc.wait(timeout=max(0.0, eff_grace))
             except subprocess.TimeoutExpired:
                 signal_process_group(proc, signal.SIGKILL)
                 proc.wait()
@@ -451,7 +489,7 @@ def run_cycle_streaming(
         remaining_grace = (
             max(0.0, stop_deadline - time.monotonic())
             if stop_deadline is not None
-            else max(0.0, stop_grace_seconds)
+            else max(0.0, eff_grace)
         )
         _terminate_remaining_process_group(pgid, grace_seconds=remaining_grace)
     return returncode, "".join(stdout_chunks), ""
@@ -826,6 +864,7 @@ def run_pre_cycle_governance_hooks(
                 sig = inspect.signature(owner_gate_fn)
                 if "stop_requested_fn" in sig.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
                     gate_kwargs["stop_requested_fn"] = stop_requested_fn
+            from scripts.ci._release_train_owner_gate_state import VERDICT_CLASSIFICATION_TRANSIENT_ROLLBACK
             gate_actions = list(owner_gate_fn(**gate_kwargs))
             summary["owner_gate"] = [
                 {
@@ -839,12 +878,24 @@ def run_pre_cycle_governance_hooks(
                             "bug_code": getattr(a, "bug_code", ""),
                         }
                         if getattr(a, "is_bug", False)
-                        else {}
+                        else (
+                            {
+                                "verdict_classification": getattr(a, "verdict_classification", ""),
+                                "is_bug": False,
+                            }
+                            if getattr(a, "verdict_classification", "") == VERDICT_CLASSIFICATION_TRANSIENT_ROLLBACK
+                            else {}
+                        )
                     ),
                 }
                 for a in gate_actions
             ]
             bug_count = sum(1 for a in gate_actions if getattr(a, "is_bug", False))
+            transient_rollback_count = sum(
+                1 for a in gate_actions
+                if not getattr(a, "is_bug", False)
+                and getattr(a, "verdict_classification", "") == VERDICT_CLASSIFICATION_TRANSIENT_ROLLBACK
+            )
             auto_merged_count = sum(1 for a in gate_actions if getattr(a, "action", "") == "auto_merged")
             auto_merge_refused_count = sum(
                 1 for a in gate_actions
@@ -859,6 +910,7 @@ def run_pre_cycle_governance_hooks(
                 branch=active_release_branch,
                 scanned=len(gate_actions),
                 protocol_bugs=bug_count,
+                transient_rollbacks=transient_rollback_count,
                 auto_merged=auto_merged_count,
                 auto_merge_refused=auto_merge_refused_count,
                 attempt_already_recorded=attempt_recorded_count,
