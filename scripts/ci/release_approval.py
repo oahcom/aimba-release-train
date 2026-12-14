@@ -150,7 +150,7 @@ _GLOBAL_CONTRACT_V2_FALLBACK = (
 PR_NUM_RE = re.compile(r"#?(\d+)")
 _FENCE_LINE_RE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
 _OWNER_BODY_CONFLICT_RE = re.compile(
-    r"(?:^\s*(?:[#>*_\-\s]*)(?:final[\s_-]+verdict|verdict|decision|status|conclusion|最终裁决|裁决|结论)[*_\s]*[:：][*_\s]*(?:REJECT|ACCEPT_WITH_CHANGES|CHANGES_REQUESTED|BLOCK|FAIL)\b"
+    r"(?:^[ \t\u00a0#>*_\-]*(?:final[ \t_-]+verdict|verdict|decision|status|conclusion|最终裁决|裁决|结论)[*_ \t]*[:：][*_ \t]*(?:REJECT|ACCEPT_WITH_CHANGES|CHANGES_REQUESTED|BLOCK|FAIL)\b"
     r"|\b(?:cannot\s+approve|do\s+not\s+approve|don't\s+approve|not\s+approved|unable\s+to\s+approve|accept_with_changes|changes_requested)\b"
     r"|不予批准|不能批准|不予通过|拒绝合入|驳回发布)",
     re.IGNORECASE | re.MULTILINE,
@@ -749,7 +749,8 @@ def _parse_owner_approval_with_code(
     chosen = parsed_blocks[-1]
     if chosen.verdict == "APPROVE":
         outside_text = APPROVAL_BLOCK_RE.sub("", auth_text)
-        if _OWNER_BODY_CONFLICT_RE.search(outside_text):
+        inner_outside = APPROVAL_BLOCK_RE.sub("", tf_match.group("inner")) if used_trailing_fence and tf_match is not None else ""
+        if _OWNER_BODY_CONFLICT_RE.search(outside_text) or (inner_outside and _OWNER_BODY_CONFLICT_RE.search(inner_outside)):
             return None, f"Owner {expected_owner}: conflicting rejection phrase in authoritative body", BUG_CODE_CONFLICTING_VERDICT
     if require_eleven_questions:
         eq_prefix = _extract_eleven_questions_prefix(

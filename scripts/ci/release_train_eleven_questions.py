@@ -79,14 +79,44 @@ _FENCE_LINE_RE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
 _HTML_PRE_CODE_OPEN_RE = re.compile(r"<(pre|code)\b[^>]*>", re.IGNORECASE)
 _HTML_PRE_CLOSE_RE = re.compile(r"</pre\s*>", re.IGNORECASE)
 _HTML_CODE_CLOSE_RE = re.compile(r"</code\s*>", re.IGNORECASE)
+_LINE_BREAK_CHARS = frozenset("\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029")
+_LINE_BREAK_RE = re.compile(r"\r\n|[\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]")
 
 
-def _find_closing_backticks(s: str, start: int, ticks: int) -> int:
+def _next_line_span(s: str, start: int) -> Tuple[int, int]:
+    """Return ``(line_end, next_start)`` aligned with Python ``str.splitlines()`` boundaries."""
+    m = _LINE_BREAK_RE.search(s, start)
+    if m is None:
+        n = len(s)
+        return n, n
+    return m.start(), m.end()
+
+
+def _skip_blockquote_lines(s: str, pos: int) -> int:
+    """Advance past lazy-continued blockquote lines until a blank line or block boundary."""
     n = len(s)
+    while pos < n:
+        next_end, next_pos = _next_line_span(s, pos)
+        cur_line = s[pos:next_end]
+        cur_stripped = cur_line.lstrip()
+        if (
+            not cur_stripped
+            or _FENCE_LINE_RE.match(cur_line)
+            or cur_stripped.startswith("<!--")
+            or _HTML_PRE_CODE_OPEN_RE.match(cur_stripped)
+            or cur_stripped.startswith("#")
+        ):
+            break
+        pos = next_pos
+    return pos
+
+
+def _find_closing_backticks(s: str, start: int, ticks: int, end: Optional[int] = None) -> int:
+    n = len(s) if end is None else min(end, len(s))
     close_pat = "`" * ticks
     k = start
     while True:
-        pos = s.find(close_pat, k)
+        pos = s.find(close_pat, k, n)
         if pos == -1:
             return -1
         before_ok = pos == 0 or s[pos - 1] != "`"
@@ -103,44 +133,24 @@ def _strip_non_authoritative_text(text: str, *, strip_inline_backticks: bool = T
     out: list[str] = []
     i = 0
     while i < n:
-        at_line_start = i == 0 or s[i - 1] == "\n"
+        at_line_start = i == 0 or s[i - 1] in _LINE_BREAK_CHARS
         if at_line_start:
-            line_end = s.find("\n", i)
-            if line_end == -1:
-                line_end = n
+            line_end, next_start = _next_line_span(s, i)
             line = s[i:line_end]
             if line.lstrip().startswith(">"):
-                pos = line_end + 1 if line_end < n else n
-                while pos < n:
-                    next_end = s.find("\n", pos)
-                    if next_end == -1:
-                        next_end = n
-                    cur_line = s[pos:next_end]
-                    cur_stripped = cur_line.lstrip()
-                    if (
-                        not cur_stripped
-                        or _FENCE_LINE_RE.match(cur_line)
-                        or cur_stripped.startswith("<!--")
-                        or _HTML_PRE_CODE_OPEN_RE.match(cur_stripped)
-                        or cur_stripped.startswith("#")
-                    ):
-                        break
-                    pos = next_end + 1 if next_end < n else n
-                i = pos
+                i = _skip_blockquote_lines(s, next_start)
                 continue
             fm = _FENCE_LINE_RE.match(line)
             if fm:
                 fence = fm.group(1)
                 fchar = fence[0]
                 flen = len(fence)
-                pos = line_end + 1 if line_end < n else n
+                pos = next_start
                 while pos < n:
-                    next_end = s.find("\n", pos)
-                    if next_end == -1:
-                        next_end = n
+                    next_end, next_pos = _next_line_span(s, pos)
                     cur_line = s[pos:next_end]
                     cm = _FENCE_LINE_RE.match(cur_line)
-                    pos = next_end + 1 if next_end < n else n
+                    pos = next_pos
                     if cm and cm.group(1)[0] == fchar and len(cm.group(1)) >= flen and not cm.group(2).strip():
                         break
                 else:

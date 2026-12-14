@@ -20,11 +20,27 @@ from typing import Any, Sequence
 
 try:
     from scripts.ci.release_train_eleven_questions import (
+        _FENCE_LINE_RE,
+        _HTML_CODE_CLOSE_RE,
+        _HTML_PRE_CLOSE_RE,
+        _HTML_PRE_CODE_OPEN_RE,
+        _LINE_BREAK_CHARS,
+        _find_closing_backticks,
+        _next_line_span,
+        _skip_blockquote_lines,
         mask_inline_backticks_preserving_offsets,
         strip_non_authoritative_block_markdown,
     )
 except ImportError:
     from release_train_eleven_questions import (  # type: ignore[no-redef]
+        _FENCE_LINE_RE,
+        _HTML_CODE_CLOSE_RE,
+        _HTML_PRE_CLOSE_RE,
+        _HTML_PRE_CODE_OPEN_RE,
+        _LINE_BREAK_CHARS,
+        _find_closing_backticks,
+        _next_line_span,
+        _skip_blockquote_lines,
         mask_inline_backticks_preserving_offsets,
         strip_non_authoritative_block_markdown,
     )
@@ -87,33 +103,108 @@ class _TrailingFenceMatch:
         raise IndexError(name)
 
 
+def _scan_closed_fence(s: str, pos: int, fchar: str, flen: int) -> tuple[int, int, int] | None:
+    """Scan forward from ``pos`` for a matching closing fence; return ``(close_start, close_end, next_pos)`` or None."""
+    n = len(s)
+    while pos < n:
+        line_end, next_pos = _next_line_span(s, pos)
+        cur_line = s[pos:line_end]
+        cm = _FENCE_LINE_RE.match(cur_line)
+        if cm and cm.group(1)[0] == fchar and len(cm.group(1)) >= flen and not cm.group(2).strip():
+            return pos, line_end, next_pos
+        pos = next_pos
+    return None
+
+
+def _ends_with_closing_fence_line(trimmed: str) -> bool:
+    """Fast O(last_line) pre-check before running the authoritative forward scanner."""
+    k = len(trimmed) - 1
+    while k >= 0 and trimmed[k] not in _LINE_BREAK_CHARS:
+        k -= 1
+    if k < 0:
+        return False
+    return _CLOSE_FENCE_LINE_RE.match(trimmed[k + 1:]) is not None
+
+
 def find_trailing_fenced_approval(text: str) -> _TrailingFenceMatch | None:
-    """O(N) trailing fenced approval locator (ReDoS-safe replacement for backtracking regex)."""
+    """Strict O(N) forward scanner locating a properly paired trailing approval fence in authoritative context."""
     trimmed = (text or "").rstrip()
-    if not trimmed:
+    if not trimmed or not _ends_with_closing_fence_line(trimmed):
         return None
-    last_nl = trimmed.rfind("\n")
-    if last_nl < 0:
-        return None
-    close_m = _CLOSE_FENCE_LINE_RE.match(trimmed[last_nl + 1:].rstrip("\r"))
-    if close_m is None:
-        return None
-    fence = close_m.group(1)
-    pos = last_nl
-    while pos > 0:
-        prev_nl = trimmed.rfind("\n", 0, pos)
-        line = trimmed[prev_nl + 1:pos].rstrip("\r")
-        open_m = _OPEN_FENCE_LINE_RE.match(line)
-        if open_m is not None:
-            if open_m.group(1) != fence:
+    n = len(trimmed)
+    i = 0
+    line_end = -1
+    next_start = -1
+    line_lt = -1
+    failed_ticks: set[int] = set()
+    while i < n:
+        at_line_start = i == 0 or trimmed[i - 1] in _LINE_BREAK_CHARS
+        if i >= next_start:
+            line_end, next_start = _next_line_span(trimmed, i)
+            line_lt = trimmed.find("<", i, line_end)
+            if failed_ticks:
+                failed_ticks.clear()
+        if at_line_start:
+            line = trimmed[i:line_end]
+            if line.lstrip().startswith(">"):
+                i = _skip_blockquote_lines(trimmed, next_start)
+                continue
+            fm = _FENCE_LINE_RE.match(line)
+            if fm:
+                fence = fm.group(1)
+                closed = _scan_closed_fence(trimmed, next_start, fence[0], len(fence))
+                if closed is None:
+                    return None
+                close_start, close_end, after_close = closed
+                if after_close >= n:
+                    if not _OPEN_FENCE_LINE_RE.match(line) or not _CLOSE_FENCE_LINE_RE.match(trimmed[close_start:close_end]):
+                        return None
+                    inner_end = close_start
+                    if inner_end >= next_start + 2 and trimmed[inner_end - 2:inner_end] == "\r\n":
+                        inner_end -= 2
+                    elif inner_end > next_start and trimmed[inner_end - 1] in _LINE_BREAK_CHARS:
+                        inner_end -= 1
+                    inner = trimmed[next_start:inner_end]
+                    if _INNER_APPROVAL_HEADER_RE.match(inner):
+                        return _TrailingFenceMatch(start_pos=i, inner=inner)
+                    return None
+                i = after_close
+                continue
+        if trimmed.startswith("<!--", i):
+            end = trimmed.find("-->", i + 4)
+            if end == -1:
                 return None
-            inner = trimmed[pos + 1:last_nl]
-            if _INNER_APPROVAL_HEADER_RE.match(inner):
-                return _TrailingFenceMatch(start_pos=prev_nl if prev_nl >= 0 else 0, inner=inner)
-            return None
-        if prev_nl < 0:
-            break
-        pos = prev_nl
+            i = end + 3
+            continue
+        pm = _HTML_PRE_CODE_OPEN_RE.match(trimmed, i)
+        if pm:
+            close_re = _HTML_PRE_CLOSE_RE if pm.group(1).lower() == "pre" else _HTML_CODE_CLOSE_RE
+            cm = close_re.search(trimmed, pm.end())
+            if cm is None:
+                return None
+            i = cm.end()
+            continue
+        if trimmed[i] == "`":
+            j = i
+            while j < line_end and trimmed[j] == "`":
+                j += 1
+            ticks = j - i
+            found = -1 if ticks in failed_ticks else _find_closing_backticks(trimmed, j, ticks, line_end)
+            if found == -1:
+                failed_ticks.add(ticks)
+                i = j
+            else:
+                i = found + ticks
+            continue
+        if line_lt != -1 and line_lt <= i:
+            line_lt = trimmed.find("<", i + 1, line_end)
+        next_bt = trimmed.find("`", i + 1, line_end) if line_lt != -1 else -1
+        if line_lt != -1 and next_bt != -1:
+            i = min(line_lt, next_bt)
+        elif line_lt != -1:
+            i = line_lt
+        else:
+            i = next_start
     return None
 
 
@@ -547,17 +638,21 @@ def verify_all_owner_approvals(
         if classify_verdict(item.verdict)[0] == VERDICT_REJECT:
             owner_rejected_prs: set[int] = set()
             owner_batch_block = False
+            empty_scope_item: OwnerApproval | None = None
             for it in owner_items:
+                it_batch_block = bool(getattr(it, "batch_block", False))
+                if not it.rejected_prs and not it_batch_block:
+                    empty_scope_item = empty_scope_item or it
                 owner_rejected_prs.update(it.rejected_prs)
-                if getattr(it, "batch_block", False):
+                if it_batch_block:
                     owner_batch_block = True
-            if not owner_rejected_prs and not owner_batch_block:
+            if empty_scope_item is not None or (not owner_rejected_prs and not owner_batch_block):
                 unknown_owners.append(owner)
                 bug_diagnostics.append(
                     build_unknown_bug_diagnostic(
                         owner=owner,
                         reason=f"Release rejected by owner {owner} without rejected_prs or batch_block (Fail-Closed)",
-                        session_id=item.session_id,
+                        session_id=(empty_scope_item or item).session_id,
                         release_sha=expected_sha,
                         phase="gate_verify",
                         bug_code=BUG_CODE_MALFORMED_APPROVAL_BLOCK,

@@ -2220,5 +2220,177 @@ class TestRound2ThreePartyAuditRemediation(unittest.TestCase):
         self.assertTrue(parsed.is_bug)
 
 
+    def test_r9_p1_1_trailing_fence_conflict_after_12_lines_fails_closed(self) -> None:
+        padding = "\n" * 8
+        for label, conflict_tail in (
+            ("final_verdict_reject", "Final Verdict: REJECT"),
+            ("cannot_approve_phrase", "I cannot approve this release."),
+        ):
+            with self.subTest(case=label):
+                payload = (
+                    "Review complete.\n\n```yaml\n"
+                    f"AIMBA_RELEASE_APPROVAL:\n"
+                    f"owner: B\n"
+                    f"release_sha: {SHA_HEAD}\n"
+                    f"session_id: {SID_1}\n"
+                    f"verdict: APPROVE\n"
+                    f"rejected_prs: none\n"
+                    f"summary: Verified diff and CI.\n"
+                    f"{padding}\n"
+                    f"{conflict_tail}\n"
+                    "```\n"
+                )
+                parsed, _ = ra.parse_owner_approval_tristate(
+                    payload,
+                    expected_owner="B",
+                    expected_sha=SHA_HEAD,
+                    expected_session_id=SID_1,
+                    require_expected_session_id=True,
+                )
+                self.assertEqual(parsed.verdict, "UNKNOWN")
+                self.assertTrue(parsed.is_bug)
+                self.assertEqual(parsed.bug_code, "conflicting_verdict_declaration")
+
+    def test_r9_p1_2_trailing_fence_unclosed_html_pre_and_prior_closing_fence(self) -> None:
+        import time
+
+        valid_inner = (
+            "AIMBA_RELEASE_APPROVAL:\n"
+            f"owner: B\n"
+            f"release_sha: {SHA_HEAD}\n"
+            f"session_id: {SID_1}\n"
+            "verdict: APPROVE\n"
+            "rejected_prs: none\n"
+            "summary: Verified diff and CI.\n"
+        )
+        fenced = f"```yaml\n{valid_inner}```\n"
+        for label, payload in (
+            ("unclosed_html_comment", f"<!-- hidden\n{fenced}"),
+            ("unclosed_pre", f"<pre>\n{fenced}"),
+            ("unclosed_code", f"<code>\n{fenced}"),
+            ("blockquoted_fence", "\n".join(f"> {ln}" for ln in fenced.splitlines()) + "\n"),
+        ):
+            with self.subTest(case=label):
+                self.assertIsNone(rav.find_trailing_fenced_approval(payload))
+                parsed, _ = ra.parse_owner_approval_tristate(
+                    payload,
+                    expected_owner="B",
+                    expected_sha=SHA_HEAD,
+                    expected_session_id=SID_1,
+                    require_expected_session_id=True,
+                )
+                self.assertEqual(parsed.verdict, "UNKNOWN")
+                self.assertTrue(parsed.is_bug)
+
+        # Prior code block closing ``` must never be misread as an opening fence
+        prior_close_payload = f"```python\nprint('hello')\n```\n{valid_inner}```\n"
+        self.assertIsNone(rav.find_trailing_fenced_approval(prior_close_payload))
+
+        # Properly closed comment/pre/code before a real trailing fence remains authoritative
+        legit_payload = f"<!-- ok -->\n<pre>log</pre>\n```python\nprint(1)\n```\n{fenced}"
+        self.assertIsNotNone(rav.find_trailing_fenced_approval(legit_payload))
+        parsed_ok, _ = ra.parse_owner_approval_tristate(
+            legit_payload,
+            expected_owner="B",
+            expected_sha=SHA_HEAD,
+            expected_session_id=SID_1,
+            require_expected_session_id=True,
+        )
+        self.assertEqual(parsed_ok.verdict, "APPROVE")
+        self.assertFalse(parsed_ok.is_bug)
+
+        # 160KB+ adversarial payloads stay strictly O(N) (< 50ms)
+        for label, huge in (
+            ("160kb_unclosed_fences", ("```yaml\nAIMBA_RELEASE_APPROVAL:\n" * 5200) + "```\n"),
+            ("160kb_single_line_backticks", ("`x " * 55000) + "\n```\n"),
+        ):
+            with self.subTest(perf=label):
+                t0 = time.perf_counter()
+                rav.find_trailing_fenced_approval(huge)
+                elapsed = time.perf_counter() - t0
+                self.assertLess(elapsed, 0.05, f"{label} took {elapsed:.4f}s")
+
+    def test_r9_p1_3_owner_body_conflict_re_linear_time_no_redos(self) -> None:
+        import time
+
+        for size in (20_000, 80_000, 160_000):
+            payload = (" " * size) + "X\n"
+            t0 = time.perf_counter()
+            m = ra._OWNER_BODY_CONFLICT_RE.search(payload)
+            elapsed = time.perf_counter() - t0
+            self.assertIsNone(m)
+            self.assertLess(elapsed, 0.05, f"_OWNER_BODY_CONFLICT_RE ReDoS on {size}B: {elapsed:.4f}s")
+
+        for positive in (
+            "## Final Verdict: REJECT",
+            "   **Decision**: BLOCK",
+            "I cannot approve this release.",
+            "最终裁决：REJECT",
+            "不予批准",
+        ):
+            with self.subTest(positive=positive):
+                self.assertIsNotNone(ra._OWNER_BODY_CONFLICT_RE.search(positive))
+
+    def test_r9_p2_4_non_lf_line_separators_strip_blockquotes(self) -> None:
+        quoted_approval = (
+            "> AIMBA_RELEASE_APPROVAL:\n"
+            "> owner: B\n"
+            f"> release_sha: {SHA_HEAD}\n"
+            f"> session_id: {SID_1}\n"
+            "> verdict: APPROVE\n"
+            "> rejected_prs: none\n"
+            "> summary: Quoted example should be stripped.\n"
+        )
+        for sep_name, sep in (
+            ("cr", "\r"),
+            ("vt", "\x0b"),
+            ("ff", "\x0c"),
+            ("fs", "\x1c"),
+            ("gs", "\x1d"),
+            ("rs", "\x1e"),
+            ("nel", "\x85"),
+            ("ls", "\u2028"),
+            ("ps", "\u2029"),
+        ):
+            with self.subTest(sep=sep_name):
+                payload = f"Header line{sep}{quoted_approval}"
+                stripped = ra.strip_non_authoritative_markdown(payload)
+                self.assertNotIn("AIMBA_RELEASE_APPROVAL", stripped)
+                parsed, _ = ra.parse_owner_approval_tristate(
+                    payload,
+                    expected_owner="B",
+                    expected_sha=SHA_HEAD,
+                    expected_session_id=SID_1,
+                    require_expected_session_id=True,
+                )
+                self.assertEqual(parsed.verdict, "UNKNOWN")
+                self.assertTrue(parsed.is_bug)
+
+    def test_r9_p2_5_verify_all_owner_approvals_multi_reject_empty_scope_not_masked(self) -> None:
+        valid_reject = rav.OwnerApproval(
+            owner="B", release_sha=SHA_HEAD, session_id=SID_1,
+            verdict="REJECT", rejected_prs=(101,), summary="PR #101 breaks invariant",
+        )
+        empty_reject = rav.OwnerApproval(
+            owner="B", release_sha=SHA_HEAD, session_id=SID_2,
+            verdict="REJECT", rejected_prs=(), batch_block=False, summary="Empty scope reject",
+        )
+        chief_ok = rav.OwnerApproval(
+            owner="A", release_sha=SHA_HEAD, session_id="sid-chief-r9",
+            verdict="APPROVE", rejected_prs=(), summary="Chief review ok",
+        )
+        for order_name, pair in (
+            ("valid_then_empty", [valid_reject, empty_reject, chief_ok]),
+            ("empty_then_valid", [empty_reject, valid_reject, chief_ok]),
+        ):
+            with self.subTest(order=order_name):
+                dec = rav.verify_all_owner_approvals(["B"], "A", pair, expected_sha=SHA_HEAD)
+                self.assertFalse(dec.approved)
+                self.assertEqual(dec.verdict, "UNKNOWN")
+                self.assertEqual(dec.verdict_classification, "bug")
+                self.assertTrue(dec.is_bug)
+                self.assertIn("B", dec.unknown_owners)
+                self.assertTrue(any(d.get("bug_code") == "malformed_approval_block" for d in dec.bug_diagnostics))
+
 if __name__ == "__main__":
     unittest.main()
