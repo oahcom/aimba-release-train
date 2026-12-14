@@ -250,11 +250,12 @@ _ZH_HARD_REJECT_TOKENS_RE = (
     r"|无[ \t]*法[ \t]*批[ \t]*准|无[ \t]*法[ \t]*通[ \t]*过|无[ \t]*法[ \t]*合[ \t]*入"
     r"|拒[ \t]*绝[ \t]*合[ \t]*入|拒[ \t]*绝[ \t]*批[ \t]*准|驳[ \t]*回[ \t]*发[ \t]*布"
 )
-_ZH_EXPLICIT_REJECT_TOKENS_RE = rf"{_ZH_HARD_REJECT_TOKENS_RE}|驳[ \t]*回"
-_ZH_LABEL_REJECT_TOKENS_RE = rf"{_ZH_EXPLICIT_REJECT_TOKENS_RE}|不批准|不通过|拒绝"
+_ZH_SOFT_DENY_TOKENS_RE = r"暂[ \t]*不[ \t]*(?:批[ \t]*准|通[ \t]*过|同[ \t]*意|放[ \t]*行|合[ \t]*入)|不[ \t]*(?:批[ \t]*准|通[ \t]*过)"
+_ZH_EXPLICIT_REJECT_TOKENS_RE = rf"{_ZH_HARD_REJECT_TOKENS_RE}|{_ZH_SOFT_DENY_TOKENS_RE}|驳[ \t]*回"
+_ZH_LABEL_REJECT_TOKENS_RE = rf"{_ZH_EXPLICIT_REJECT_TOKENS_RE}|拒绝"
 _ZH_ADVERB_NO_LEAD_WS_RE = r"(?:(?:目前|当前|暂时|明确|正式|坚决|决定|特此|无法|暂|仍|依然|实在)[ \t]*){0,2}"
 _ZH_LINE_LEAD_IN_RE = (
-    r"(?:(?:(?:本轮|本次|此次)(?:审查|复核|核查|评估|检查)?|(?:经过|经|通过)?(?:全面|仔细|详细)?(?:审查|复核|核查|评估|检查))[ \t]*)?"
+    r"(?:(?:(?:本轮|本次|此次)(?:审查|复核|核查|评估|检查)?|(?:经过|经|通过)?(?:全面|仔细|详细)?(?:审查|复核|核查|评估|检查))后?[ \t]*)?"
     r"(?:(?:本人|我们|我)(?:认为|觉得|决定|表示|确认)?[ \t]*)?"
     r"(?:(?:因此|所以|故|因而|综上)[ \t]*)?"
     rf"{_ZH_ADVERB_NO_LEAD_WS_RE}"
@@ -274,7 +275,7 @@ _BARE_STATUS_REJECT_VALUE_RE = (
     rf"(?:(?:{_REJECT_VERDICT_TOKENS_RE}|{_EN_DENY_APPROVAL_PHRASES_RE})\b"
     rf"|(?:NACK|HOLD|BLOCK(?:ED)?|FAIL(?:ED)?|DENY|DENIED|VETO(?:ED)?|DECLINED?|ABORT(?:ED)?)\b"
     rf"(?=[ \t]*(?:$|[.!?;,。！？；，:：—–-]|[\)\）\]】(\（\[【\"'”’]))"
-    rf"|{_ZH_ADVERB_NO_LEAD_WS_RE}(?:{_ZH_EXPLICIT_REJECT_TOKENS_RE}|不批准|不通过))"
+    rf"|{_ZH_ADVERB_NO_LEAD_WS_RE}(?:{_ZH_EXPLICIT_REJECT_TOKENS_RE}))"
 )
 
 _LINE_LABEL_REJECT_RE = re.compile(
@@ -357,7 +358,7 @@ _MULTILINE_VERDICT_LABEL_CORE_RE = (
 _MULTILINE_DENY_PHRASE_RE = re.compile(
     rf"(?:^[ \t#>*+\-]*(?:(?:i|we|owner[ \t]+[a-k])[ \t]+)?(?:{_EN_MULTILINE_DENY_CORE_RE}|no[ \t]*\n[ \t]*approve)\b{_EN_EXPLICIT_REJECT_TAIL_RE}"
     rf"|^[ \t#>*+\-]*(?:\d+[.)][ \t]*)?(?:\[[ xX]\][ \t]*)?{_MULTILINE_VERDICT_LABEL_CORE_RE}"
-    rf"|^[ \t#>*+\-]*(?:(?:owner[ \t]+[a-k]|本[ \t]*owner)[ \t]*{_ZH_ADVERB_NO_LEAD_WS_RE}|{_ZH_LINE_LEAD_IN_RE})不(?=[ \t]*\n|[ \t]*批[ \t]*\n)[ \t\n]*批[ \t\n]*准{_ZH_EXPLICIT_REJECT_TAIL_RE}"
+    rf"|^[ \t#>*+\-]*(?:(?:owner[ \t]+[a-k]|本[ \t]*owner)[ \t]*{_ZH_ADVERB_NO_LEAD_WS_RE}|{_ZH_LINE_LEAD_IN_RE})不(?=[ \t]*\n|[ \t]*[批通][ \t]*\n)[ \t\n]*(?:批[ \t\n]*准|通[ \t\n]*过){_ZH_EXPLICIT_REJECT_TAIL_RE}"
     rf"|^[ \t#>*+\-]*(?:(?:owner[ \t]+[a-k]|本[ \t]*owner)[ \t]*|{_ZH_LINE_LEAD_IN_RE})暂(?=[ \t]*\n|[ \t]*不[ \t]*\n|[ \t]*不[ \t]*[批通同放合][ \t]*\n)[ \t\n]*不[ \t\n]*(?:批[ \t\n]*准|通[ \t\n]*过|同[ \t\n]*意|放[ \t\n]*行|合[ \t\n]*入){_ZH_EXPLICIT_REJECT_TAIL_RE}"
     rf"|不(?=[ \t]*\n|[ \t]*[予能][ \t]*\n|[ \t]*[予能][ \t]*[批通][ \t]*\n)(?:[ \t\n]*予[ \t\n]*批[ \t\n]*准|[ \t\n]*能[ \t\n]*批[ \t\n]*准|[ \t\n]*予[ \t\n]*通[ \t\n]*过)"
     rf"|无(?=[ \t]*\n|[ \t]*法[ \t]*\n|[ \t]*法[ \t]*[批通合][ \t]*\n)[ \t\n]*法(?:[ \t\n]*批[ \t\n]*准|[ \t\n]*通[ \t\n]*过|[ \t\n]*合[ \t\n]*入)"
@@ -420,7 +421,7 @@ _EN_SUBJECT_REJECT_RE = re.compile(
 _EN_SUBJECT_CONDITIONAL_GUARD_RE = re.compile(r"^[ \t]*(?:when|if|without|whenever|automatically(?:[ \t]+(?:on|when|if))?|verified[ \t]+in)\b", re.IGNORECASE)
 _ZH_FIRST_PERSON_REJECT_BODY_RE = (
     rf"(?:(?<!自)(?:本人|我们|我)|本[ \t]*owner)[ \t]*{_ZH_ADVERB_NO_LEAD_WS_RE}"
-    rf"(?:无法批准|无法通过|无法合入|{_ZH_EXPLICIT_REJECT_TOKENS_RE}|不批准|不通过"
+    rf"(?:无法批准|无法通过|无法合入|{_ZH_EXPLICIT_REJECT_TOKENS_RE}"
     r"|拒绝[ \t]*(?:(?:此|该|本|此次|本次|当前)|pr\b|pull[ \t]+request\b|发布))"
 )
 _ZH_FIRST_PERSON_REJECT_SEARCH_RE = re.compile(_ZH_FIRST_PERSON_REJECT_BODY_RE, re.IGNORECASE)
@@ -431,7 +432,7 @@ _ZH_SUBJECT_REJECT_RE = re.compile(
     r"|(?:此次|本次)"
     r"|pr[ \t]*#?\d+|pull[ \t]+request[ \t]*#?\d+)"
     rf"[ \t]*{_ZH_ADVERB_NO_LEAD_WS_RE}"
-    r"(?:不予批准|不能批准|不予通过|不能通过|无法批准|无法通过|无法合入|不批准|不通过"
+    rf"(?:不予批准|不能批准|不予通过|不能通过|无法批准|无法通过|无法合入|{_ZH_SOFT_DENY_TOKENS_RE}"
     r"|未被批准|未获批准|拒绝合入|拒绝批准|驳回发布|被拒绝|被驳回"
     r"|(?:拒绝|驳回)(?:[ \t]*(?:$|[.!?;,。！？；，:：—–-]|[\)\）\]】])))",
     re.IGNORECASE,
@@ -439,7 +440,7 @@ _ZH_SUBJECT_REJECT_RE = re.compile(
 _ZH_SUBJECT_CONDITIONAL_GUARD_RE = re.compile(r"^[ \t]*(?:的条件|的场景|的情况|的规则|的机制|时|触发|机制|规则)")
 _OWNER_SUBJECT_REJECT_RE = re.compile(
     rf"^owner[ \t]+[a-k]\b"
-    rf"(?:[ \t]*{_ZH_ADVERB_NO_LEAD_WS_RE}(?:无法批准|无法通过|无法合入|{_ZH_EXPLICIT_REJECT_TOKENS_RE}|不批准|不通过){_ZH_EXPLICIT_REJECT_TAIL_RE}"
+    rf"(?:[ \t]*{_ZH_ADVERB_NO_LEAD_WS_RE}(?:无法批准|无法通过|无法合入|{_ZH_EXPLICIT_REJECT_TOKENS_RE}){_ZH_EXPLICIT_REJECT_TAIL_RE}"
     rf"|[ \t]+(?:(?:cannot|can['’]t|{_EN_MODAL_AUX_RE}[ \t]+not|{_EN_MODAL_CONTR_RE}|refuses?[ \t]+to|declines?[ \t]+to"
     rf"|is[ \t]+unable[ \t]+to)[ \t]+approve|(?:rejects?|requests?[ \t]+changes))\b{_EN_EXPLICIT_REJECT_TAIL_RE})",
     re.IGNORECASE,

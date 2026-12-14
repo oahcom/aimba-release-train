@@ -658,5 +658,107 @@ class TestRound21ToRound26AuditRemediation(unittest.TestCase):
         # P2: _get_close_fence_re must use bounded lru_cache(maxsize=64)
         self.assertEqual(_get_close_fence_re.cache_info().maxsize, 64)
 
+    def test_r28_zh_singleline_multiline_symmetry_regression(self) -> None:
+        """R28 root-cause regression coverage for single-line/multiline/subject/label/summary Chinese deny symmetry."""
+        fenced_b = (
+            "```\n"
+            "AIMBA_RELEASE_APPROVAL:\n"
+            "owner: B\n"
+            f"release_sha: {SHA_HEAD}\n"
+            f"session_id: {SID_1}\n"
+            "verdict: APPROVE\n"
+            "rejected_prs: none\n"
+            "summary: Verified changes and all tests pass.\n"
+            "```"
+        )
+        long_prose = "\n".join(f"第{i}行：已完成常规代码与测试核查，当前无阻塞问题。" for i in range(1, 201))
+
+        r28_outside_conflicts = [
+            "暂不批准。",
+            "暂不批准",
+            "暂不批准此PR。",
+            "暂不放行。",
+            "暂不通过。",
+            "暂不同意。",
+            "暂不合入。",
+            "不批准。",
+            "不批准此PR。",
+            "不通过。",
+            "不通过本次发布。",
+            f"{long_prose}\n暂不批准。",
+            "我暂不同意。",
+            "我暂不放行。",
+            "我暂不合入。",
+            "Owner B 暂不放行。",
+            "Owner B 暂不同意。",
+            "此PR暂不放行。",
+            "结论：暂不同意",
+            "结论：暂不放行",
+            "结论：暂不合入",
+            "不\n通过。",
+        ]
+        for payload in r28_outside_conflicts:
+            with self.subTest(r28_conflict=payload[:40]):
+                parsed, reason = ra.parse_owner_approval_tristate(
+                    f"{payload}\n{fenced_b}",
+                    expected_owner="B",
+                    expected_sha=SHA_HEAD,
+                    expected_session_id=SID_1,
+                    require_expected_session_id=True,
+                )
+                self.assertEqual(
+                    parsed.verdict,
+                    "UNKNOWN",
+                    f"Expected UNKNOWN for {payload[:60]!r}, got {parsed.verdict} ({reason})",
+                )
+                self.assertTrue(parsed.is_bug)
+                self.assertEqual(parsed.bug_code, "conflicting_verdict_declaration")
+
+        for bad_summary in (
+            "经过核查后暂不批准本次发布变更。",
+            "经过核查后不批准本次发布变更。",
+        ):
+            with self.subTest(r28_summary_conflict=bad_summary):
+                body = (
+                    "```\n"
+                    "AIMBA_RELEASE_APPROVAL:\n"
+                    "owner: B\n"
+                    f"release_sha: {SHA_HEAD}\n"
+                    f"session_id: {SID_1}\n"
+                    "verdict: APPROVE\n"
+                    "rejected_prs: none\n"
+                    f"summary: {bad_summary}\n"
+                    "```"
+                )
+                parsed, reason = ra.parse_owner_approval_tristate(
+                    body,
+                    expected_owner="B",
+                    expected_sha=SHA_HEAD,
+                    expected_session_id=SID_1,
+                    require_expected_session_id=True,
+                )
+                self.assertEqual(parsed.verdict, "UNKNOWN", reason)
+                self.assertTrue(parsed.is_bug)
+                self.assertEqual(parsed.bug_code, "conflicting_verdict_declaration")
+
+        # Benign guards: conditional/descriptive Chinese Q1-Q11 prose must NOT false-positive
+        q2_to_q11 = [f"Q{n}: 已核查，无异常。" for n in range(2, 12)]
+        for benign_q1 in (
+            "Q1: 若未通过测试则不批准，当前所有测试均已通过。",
+            "Q1: 已验证边界用例不会触发不通过。",
+            "Q1: 确认当检查失败时门禁会暂不放行，目前检查全绿。",
+            "Q1: 此PR不通过的条件已在文档中明确说明。",
+        ):
+            with self.subTest(r28_benign=benign_q1):
+                parsed_ok, reason_ok = ra.parse_owner_approval_tristate(
+                    "\n".join([benign_q1, *q2_to_q11, fenced_b]),
+                    expected_owner="B",
+                    expected_sha=SHA_HEAD,
+                    expected_session_id=SID_1,
+                    require_expected_session_id=True,
+                )
+                self.assertEqual(parsed_ok.verdict, "APPROVE", reason_ok)
+                self.assertFalse(parsed_ok.is_bug)
+
 if __name__ == "__main__":
     unittest.main()
