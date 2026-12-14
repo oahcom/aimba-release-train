@@ -3,9 +3,10 @@ from __future__ import annotations
 
 import datetime as dt
 import inspect
+import os
 import re
 import sys
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Sequence
 
 _FENCE_OPEN_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
 _FENCE_CLOSE_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})[ \t]*$")
@@ -15,6 +16,9 @@ _BQ_BREAK_RE = re.compile(r"^[ ]{0,3}(?:#{1,6}(?:[ \t]|$)|(?:`{3,}|~{3,})|(?:[*]
 _NONPARA_RE = re.compile(r"^[ ]{0,3}(?:#{1,6}(?:[ \t]+|$)|(?:[*][ \t]*){3,}$|(?:-[ \t]*){3,}$|(?:_[ \t]*){3,}$)")
 RETRY_LABEL = "owner-review-retry"
 RELEASE_BRANCH_RE = re.compile(r"^release/(\d{4}-\d{2}-\d{2})$")
+DEFAULT_TRUSTED_LOGINS = frozenset({"oahcom", "aimba-release-train", "github-actions[bot]"})
+SYNC_BRANCH_RE = re.compile(r"^sync/main-to-release-(\d{4}-\d{2}-\d{2})$")
+RETRY_COMMAND_RE = re.compile(r"(?im)^\s*/owner-review(?:\s|$)")
 _TRANSIENT_DISPATCH_ERROR_RE = re.compile(
     r"(?:timeout|timed\s+out|outcome_unknown|rate[_ -]?limit|cooldown|connection|"
     r"econnreset|econnrefused|socket\s+hang\s+up|could\s+not\s+resolve\s+host|"
@@ -208,5 +212,65 @@ def _safe_remove_retry_label(remove_retry_label_fn: Callable[[str, int], None], 
         remove_retry_label_fn(repo, pr_number)
     except Exception as exc:
         print(f"[owner-gate] WARNING: PR #{pr_number} remove retry label failed safely: {exc}", file=sys.stderr)
+
+
+def resolve_trusted_logins(trusted_logins: Sequence[str] | None = None) -> frozenset[str]:
+    if trusted_logins is not None:
+        return frozenset(x.strip().lower() for x in trusted_logins if x and x.strip())
+    raw = (os.environ.get("AIMBA_OWNER_GATE_TRUSTED_LOGINS") or "").strip()
+    extra = {x.strip().lower() for x in raw.split(",") if x.strip()} if raw else set()
+    return frozenset(x.lower() for x in DEFAULT_TRUSTED_LOGINS) | extra
+
+
+def is_eligible_release_pr(
+    pr: Mapping[str, Any],
+    *,
+    active_release_branch: str | None = None,
+    trusted_logins: frozenset[str] | None = None,
+) -> bool:
+    from scripts.ci._release_train_integration_helpers import _is_valid_release_branch_date
+    from scripts.ci._release_train_owner_gate_state import _comment_author_login
+
+    if bool(pr.get("isDraft") or pr.get("draft")):
+        return False
+    base_ref = str(pr.get("baseRefName") or "").strip()
+    if not RELEASE_BRANCH_RE.fullmatch(base_ref) or not _is_valid_release_branch_date(base_ref):
+        return False
+    if active_release_branch and base_ref != active_release_branch:
+        return False
+    head_ref = str(pr.get("headRefName") or "").strip()
+    m_sync = SYNC_BRANCH_RE.fullmatch(head_ref)
+    if not bool(pr.get("isCrossRepository")) and m_sync and _is_valid_release_branch_date(f"release/{m_sync.group(1)}"):
+        trusted = trusted_logins if trusted_logins is not None else resolve_trusted_logins()
+        if _comment_author_login(pr) in trusted:
+            return False
+    return True
+
+
+def has_explicit_retry_trigger(
+    pr: Mapping[str, Any],
+    comments: Sequence[Mapping[str, Any]],
+    *,
+    after_receipt: Any,
+    trusted_logins: frozenset[str],
+) -> bool:
+    from scripts.ci._release_train_owner_gate_state import _comment_author_login
+
+    labels = {
+        str(lbl.get("name") if isinstance(lbl, Mapping) else lbl).strip().lower()
+        for lbl in (pr.get("labels") or ())
+    }
+    if RETRY_LABEL in labels:
+        return True
+    pr_author = _comment_author_login(pr)
+    for idx, comment in enumerate(comments):
+        if idx <= after_receipt.comment_index:
+            continue
+        login = _comment_author_login(comment)
+        if not (login in trusted_logins or (pr_author and login == pr_author)):
+            continue
+        if RETRY_COMMAND_RE.search(strip_markdown_non_prose(str(comment.get("body") or ""))):
+            return True
+    return False
 
 

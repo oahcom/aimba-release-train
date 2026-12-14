@@ -44,11 +44,14 @@ from scripts.ci._release_train_owner_gate_concurrency import (
     is_github_write_rate_limit_error, run_github_write_with_retry as _run_github_write_with_retry,
 )
 from scripts.ci._release_train_pr_owner_gate_gh import (
-    _TRANSIENT_DISPATCH_ERROR_RE, _effective_run_dt, _safe_remove_retry_label, _safe_rerun_pr_gate,
+    DEFAULT_TRUSTED_LOGINS, RETRY_COMMAND_RE, SYNC_BRANCH_RE, _TRANSIENT_DISPATCH_ERROR_RE,
+    _effective_run_dt, _safe_remove_retry_label, _safe_rerun_pr_gate,
+    has_explicit_retry_trigger, is_eligible_release_pr, resolve_trusted_logins,
 )
 from scripts.ci._release_train_diff_fingerprint import (
     MAX_OWNER_GATE_RUNS, RECEIPT_RE, build_owner_gate_receipt_comment as _build_receipt_comment,
-    check_pr_receipt_inheritance, format_owner_gate_receipt, parse_trusted_receipts,
+    check_pr_receipt_inheritance, evaluate_passed_receipt_inheritance,
+    format_owner_gate_receipt, parse_trusted_receipts,
     resolve_pr_diff_fingerprint,
 )
 from scripts.ci._release_train_owner_gate_state import (
@@ -76,71 +79,13 @@ from scripts.ci._release_train_owner_gate_state import (
 from scripts.ci.release_train_github import build_github_git_env
 from scripts.ci._release_train_pr_owner_gate_gh import RELEASE_BRANCH_RE
 
-DEFAULT_TRUSTED_LOGINS = frozenset({"oahcom", "aimba-release-train", "github-actions[bot]"})
-SYNC_BRANCH_RE = re.compile(r"^sync/main-to-release-(\d{4}-\d{2}-\d{2})$")
 RETRY_LABEL = "owner-review-retry"
 READY_FOR_RELEASE_LABEL = "ready-for-release"
-RETRY_COMMAND_RE = re.compile(r"(?im)^\s*/owner-review(?:\s|$)")
 PR_GATE_WORKFLOW_NAME = "pr-gate.yml"
 
 
 class _CapReachedInterrupt(InterruptedError):
     """Internal signal used when concurrent workers hit per-cycle dispatch cap."""
-
-
-def resolve_trusted_logins(trusted_logins: Sequence[str] | None = None) -> frozenset[str]:
-    if trusted_logins is not None:
-        return frozenset(x.strip().lower() for x in trusted_logins if x and x.strip())
-    raw = (os.environ.get("AIMBA_OWNER_GATE_TRUSTED_LOGINS") or "").strip()
-    extra = {x.strip().lower() for x in raw.split(",") if x.strip()} if raw else set()
-    return frozenset(x.lower() for x in DEFAULT_TRUSTED_LOGINS) | extra
-
-
-def is_eligible_release_pr(
-    pr: Mapping[str, Any],
-    *,
-    active_release_branch: str | None = None,
-    trusted_logins: frozenset[str] | None = None,
-) -> bool:
-    if bool(pr.get("isDraft") or pr.get("draft")):
-        return False
-    base_ref = str(pr.get("baseRefName") or "").strip()
-    if not RELEASE_BRANCH_RE.fullmatch(base_ref) or not _is_valid_release_branch_date(base_ref):
-        return False
-    if active_release_branch and base_ref != active_release_branch:
-        return False
-    head_ref = str(pr.get("headRefName") or "").strip()
-    m_sync = SYNC_BRANCH_RE.fullmatch(head_ref)
-    if not bool(pr.get("isCrossRepository")) and m_sync and _is_valid_release_branch_date(f"release/{m_sync.group(1)}"):
-        trusted = trusted_logins if trusted_logins is not None else resolve_trusted_logins()
-        if _comment_author_login(pr) in trusted:
-            return False
-    return True
-
-
-def has_explicit_retry_trigger(
-    pr: Mapping[str, Any],
-    comments: Sequence[Mapping[str, Any]],
-    *,
-    after_receipt: OwnerGateReceipt,
-    trusted_logins: frozenset[str],
-) -> bool:
-    labels = {
-        str(lbl.get("name") if isinstance(lbl, Mapping) else lbl).strip().lower()
-        for lbl in (pr.get("labels") or ())
-    }
-    if RETRY_LABEL in labels:
-        return True
-    pr_author = _comment_author_login(pr)
-    for idx, comment in enumerate(comments):
-        if idx <= after_receipt.comment_index:
-            continue
-        login = _comment_author_login(comment)
-        if not (login in trusted_logins or (pr_author and login == pr_author)):
-            continue
-        if RETRY_COMMAND_RE.search(strip_markdown_non_prose(str(comment.get("body") or ""))):
-            return True
-    return False
 
 
 def _gh_json(args: Sequence[str], *, timeout: int | float = 30) -> Any:
@@ -603,16 +548,11 @@ def evaluate_pr_owner_gate(
             _safe_rerun_pr_gate(rerun_pr_gate_fn, repo, head_sha, pr_number, only_before_created_at=latest.created_at)
         return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="already_bypassed", run_number=run_count, status=latest.status)
     if latest.status == "passed":
-        passed_matches = latest.head == head_sha
-        if not passed_matches and latest.fp:
-            inh_state, inh_reason = check_pr_receipt_inheritance(
-                repo_root, base_sha=str(pr.get("baseRefOid") or ""), head_sha=head_sha,
-                receipt_head=latest.head, receipt_fp=latest.fp, pr_number=pr_number,
-            )
-            if inh_state == "unknown":
-                print(f"[owner-gate] WARNING: PR #{pr_number} diff fingerprint verification unknown: {inh_reason}", file=sys.stderr)
-                return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="git_fingerprint_unknown", run_number=run_count, status="transient_error", detail=inh_reason)
-            passed_matches = inh_state == "matched"
+        passed_matches, unknown_action = evaluate_passed_receipt_inheritance(
+            repo_root, pr, head_sha=head_sha, latest=latest, run_count=run_count,
+        )
+        if unknown_action is not None:
+            return unknown_action
         if passed_matches:
             if latest.created_at:
                 _safe_rerun_pr_gate(rerun_pr_gate_fn, repo, head_sha, pr_number, only_before_created_at=latest.created_at)
@@ -620,7 +560,7 @@ def evaluate_pr_owner_gate(
         if run_count < MAX_OWNER_GATE_RUNS:
             next_run = run_count + 1
             if cycle_deadline is not None and (clock_fn or time.monotonic)() >= cycle_deadline:
-                return _make_unexpected_error_action(pr_number, head_sha, PreDispatchBudgetExhaustedError(f"PR #{pr_number}: cycle deadline reached before run {next_run} reservation"), run_number=run_count)
+                return _make_transient_rollback_action(pr_number, head_sha, PreDispatchBudgetExhaustedError(f"PR #{pr_number}: cycle deadline reached before run {next_run} reservation"), run_number=run_count)
             if not _try_reserve_attempt(attempt_state_path, repo, pr_number, next_run, head_sha):
                 print(f"[owner-gate] INFO [ATTEMPT_ALREADY_RECORDED]: pr=#{pr_number} run={next_run} head={head_sha[:12]} (no trusted receipt)", file=sys.stderr)
                 return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="attempt_already_recorded", run_number=next_run)

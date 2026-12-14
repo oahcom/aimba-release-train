@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import contextlib
+import os
 import re
 import subprocess
 import sys
@@ -17,6 +18,27 @@ if _CI_DIR not in sys.path:
 sys.modules.setdefault("_release_train_diff_fingerprint", sys.modules[__name__])
 sys.modules.setdefault("scripts.ci._release_train_diff_fingerprint", sys.modules[__name__])
 
+try:
+    from scripts.ci.release_train_git_utils import _SAFE_GIT_CONFIG_FLAGS
+except ImportError:  # pragma: no cover
+    from release_train_git_utils import _SAFE_GIT_CONFIG_FLAGS  # type: ignore[no-redef]
+
+try:
+    from scripts.ci.release_train_signal_guard import (
+        RunCancelledError,
+        get_active_signal_guard,
+        run_cancellable_subprocess,
+        terminate_process_group,
+    )
+except ImportError:  # pragma: no cover
+    from release_train_signal_guard import (  # type: ignore[no-redef]
+        RunCancelledError,
+        get_active_signal_guard,
+        run_cancellable_subprocess,
+        terminate_process_group,
+    )
+
+_ORIG_SUBPROCESS_RUN = subprocess.run
 DIFF_FINGERPRINT_HEX_LEN = 32
 DIFF_FP_RE = re.compile(r"^[0-9a-f]{16,64}$")
 _GIT_SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
@@ -51,22 +73,91 @@ def _remaining_budget(deadline: float, *, cap: float | None = None) -> float:
     return min(rem, cap) if cap is not None else rem
 
 
+def _run_binary_cancellable_git(
+    argv: Sequence[str],
+    *,
+    timeout: float,
+    env: Mapping[str, str] | None,
+    guard: Any,
+) -> subprocess.CompletedProcess[bytes]:
+    if guard.is_cancelled():
+        raise RunCancelledError(f"cancelled before launching subprocess: {argv[0]}")
+    popen_kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "env": None if env is None else dict(env),
+    }
+    if os.name == "posix":
+        popen_kwargs["process_group"] = 0
+    proc = subprocess.Popen(list(argv), **popen_kwargs)
+    pgid = proc.pid
+    guard.registry.register(proc, pgid=pgid)
+    deadline = time.monotonic() + float(timeout)
+    try:
+        while True:
+            if guard.is_cancelled():
+                raise RunCancelledError(f"cancelled during subprocess: {argv[0]}")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                raise subprocess.TimeoutExpired(list(argv), float(timeout))
+            try:
+                out, err = proc.communicate(timeout=min(0.1, remaining))
+                return subprocess.CompletedProcess(list(argv), proc.returncode, out or b"", err or b"")
+            except subprocess.TimeoutExpired:
+                pass
+    except BaseException:
+        eff_grace = min(2.0, guard.remaining_cleanup_budget(floor_seconds=0.1))
+        terminate_process_group(proc, pgid=pgid, grace_seconds=eff_grace)
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        raise
+    finally:
+        guard.registry.unregister(proc)
+
+
+def _run_git_cmd(
+    root_path: Path | str,
+    args: Sequence[str],
+    *,
+    timeout: float,
+    text: bool = True,
+    env: Mapping[str, str] | None = None,
+) -> subprocess.CompletedProcess[Any]:
+    argv = ["git", *_SAFE_GIT_CONFIG_FLAGS, "-C", str(root_path), *args]
+    guard = get_active_signal_guard()
+    if guard is not None and subprocess.run is _ORIG_SUBPROCESS_RUN:
+        if text:
+            return run_cancellable_subprocess(argv, env=env, timeout=timeout, guard=guard)
+        return _run_binary_cancellable_git(argv, timeout=timeout, env=env, guard=guard)
+    return subprocess.run(
+        argv,
+        capture_output=True,
+        text=text,
+        timeout=timeout,
+        check=False,
+        env=None if env is None else dict(env),
+    )
+
+
 def _has_local_commit(root_path: Path, sha: str, *, timeout: float = 10.0) -> bool | None:
     """Return True if `sha` exists as a commit in `root_path`, False if missing, None on git/OS error."""
     if timeout <= 0.0:
         return None
     try:
-        proc = subprocess.run(
-            ["git", "-C", str(root_path), "cat-file", "-e", f"{sha}^{{commit}}"],
-            capture_output=True,
-            timeout=timeout,
-            check=False,
-        )
+        proc = _run_git_cmd(root_path, ["cat-file", "-e", f"{sha}^{{commit}}"], timeout=timeout)
+    except RunCancelledError:
+        raise
     except (OSError, subprocess.SubprocessError):
         return None
     if proc.returncode == 0:
         return True
-    stderr_l = (proc.stderr or b"").decode("utf-8", errors="replace").lower()
+    err = proc.stderr or ""
+    stderr_l = (err.decode("utf-8", errors="replace") if isinstance(err, (bytes, bytearray)) else str(err)).lower()
     if "not a git repository" in stderr_l or "dubious ownership" in stderr_l or "unable to read" in stderr_l:
         return None
     return False
@@ -77,13 +168,9 @@ def _is_shallow_repository(root_path: Path, *, timeout: float = 10.0) -> bool | 
     if timeout <= 0.0:
         return None
     try:
-        proc = subprocess.run(
-            ["git", "-C", str(root_path), "rev-parse", "--is-shallow-repository"],
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
+        proc = _run_git_cmd(root_path, ["rev-parse", "--is-shallow-repository"], timeout=timeout)
+    except RunCancelledError:
+        raise
     except (OSError, subprocess.SubprocessError):
         return None
     if proc.returncode != 0:
@@ -217,23 +304,14 @@ def ensure_commits_fetched(
                     last_err = "timeout budget exhausted before git fetch"
                     return False
                 try:
-                    proc = subprocess.run(
-                        [
-                            "git",
-                            "-C",
-                            str(root_path),
-                            "fetch",
-                            "--no-tags",
-                            "--no-write-fetch-head",
-                            remote,
-                            *refspecs,
-                        ],
-                        capture_output=True,
-                        text=True,
+                    proc = _run_git_cmd(
+                        root_path,
+                        ["fetch", "--no-tags", "--no-write-fetch-head", remote, *refspecs],
                         timeout=rem,
-                        check=False,
                         env=git_env,
                     )
+                except RunCancelledError:
+                    raise
                 except (OSError, subprocess.SubprocessError) as exc:
                     last_err = str(exc)[:240]
                     return False
@@ -301,13 +379,9 @@ def compute_pr_diff_fingerprint_result(
         return None, "timeout budget exhausted before git merge-base"
 
     try:
-        mb = subprocess.run(
-            ["git", "-C", str(root_path), "merge-base", "--all", norm_base, norm_head],
-            capture_output=True,
-            text=True,
-            timeout=rem,
-            check=False,
-        )
+        mb = _run_git_cmd(root_path, ["merge-base", "--all", norm_base, norm_head], timeout=rem)
+    except RunCancelledError:
+        raise
     except (OSError, subprocess.SubprocessError) as exc:
         return None, f"git merge-base runtime error: {exc}"
     if mb.returncode == 1:
@@ -327,11 +401,9 @@ def compute_pr_diff_fingerprint_result(
         return None, "timeout budget exhausted before git diff"
 
     try:
-        diff = subprocess.run(
+        diff = _run_git_cmd(
+            root_path,
             [
-                "git",
-                "-C",
-                str(root_path),
                 "diff",
                 "--raw",
                 "--no-renames",
@@ -341,10 +413,11 @@ def compute_pr_diff_fingerprint_result(
                 "-z",
                 f"{merge_base}..{norm_head}",
             ],
-            capture_output=True,
             timeout=rem,
-            check=False,
+            text=False,
         )
+    except RunCancelledError:
+        raise
     except (OSError, subprocess.SubprocessError) as exc:
         return None, f"git diff runtime error: {exc}"
     if diff.returncode != 0:
@@ -426,12 +499,9 @@ def is_git_ancestor_tri(
     if timeout <= 0.0:
         return None
     try:
-        proc = subprocess.run(
-            ["git", "-C", str(root_path), "merge-base", "--is-ancestor", norm_anc, norm_desc],
-            capture_output=True,
-            timeout=timeout,
-            check=False,
-        )
+        proc = _run_git_cmd(root_path, ["merge-base", "--is-ancestor", norm_anc, norm_desc], timeout=timeout)
+    except RunCancelledError:
+        raise
     except (OSError, subprocess.SubprocessError):
         return None
     if proc.returncode == 0:
@@ -450,6 +520,52 @@ def is_git_ancestor(
 ) -> bool:
     """Return True iff `ancestor_sha` is a Git ancestor of `descendant_sha` in `repo_root`."""
     return is_git_ancestor_tri(repo_root, ancestor_sha, descendant_sha, timeout=timeout) is True
+
+
+def _ensure_ancestor_or_classify(
+    repo_root: Path | str | None,
+    *,
+    base_sha: str,
+    head_sha: str,
+    old_head_sha: str,
+    pr_number: int | None,
+    remote: str,
+    timeout: float,
+    kind_label: str,
+) -> tuple[str, str, float | None]:
+    """Shared deadline -> fetch -> unreachable -> ancestry classification for inheritance checks."""
+    deadline = time.monotonic() + float(timeout)
+    if _remaining_budget(deadline) <= 0.0:
+        return "unknown", f"timeout budget exhausted before {kind_label} inheritance check", None
+
+    fetched_ok, fetch_reason = ensure_commits_fetched(
+        repo_root,
+        [base_sha, head_sha, old_head_sha],
+        pr_number=pr_number,
+        remote=remote,
+        timeout=timeout,
+        deadline=deadline,
+    )
+    if not fetched_ok:
+        if _is_old_head_unreachable_non_shallow(
+            Path(repo_root),
+            base_sha=base_sha,
+            head_sha=head_sha,
+            old_head_sha=old_head_sha,
+            deadline=deadline,
+        ):
+            return "mismatch", "old_head_unreachable_non_shallow", None
+        return "unknown", f"ensure_commits_fetched failed: {fetch_reason}", None
+
+    anc_rem = _remaining_budget(deadline, cap=15.0)
+    if anc_rem <= 0.0:
+        return "unknown", "timeout budget exhausted before git ancestry check", None
+    anc = is_git_ancestor_tri(repo_root, old_head_sha, head_sha, timeout=anc_rem)
+    if anc is None:
+        return "unknown", f"git ancestry check failed for {old_head_sha[:12]}..{head_sha[:12]}", None
+    if not anc:
+        return "mismatch", f"{kind_label} head {old_head_sha[:12]} is not a git ancestor of {head_sha[:12]}", None
+    return "ok", "ok", deadline
 
 
 def check_pr_receipt_inheritance(
@@ -476,37 +592,18 @@ def check_pr_receipt_inheritance(
     if repo_root is None or not norm_base or not norm_head or not norm_receipt_head:
         return "mismatch", "missing repo_root or SHA context for receipt inheritance"
 
-    deadline = time.monotonic() + float(timeout)
-    if _remaining_budget(deadline) <= 0.0:
-        return "unknown", "timeout budget exhausted before receipt inheritance check"
-
-    fetched_ok, fetch_reason = ensure_commits_fetched(
+    status, reason, deadline = _ensure_ancestor_or_classify(
         repo_root,
-        [norm_base, norm_head, norm_receipt_head],
+        base_sha=norm_base,
+        head_sha=norm_head,
+        old_head_sha=norm_receipt_head,
         pr_number=pr_number,
         remote=remote,
         timeout=timeout,
-        deadline=deadline,
+        kind_label="receipt",
     )
-    if not fetched_ok:
-        if _is_old_head_unreachable_non_shallow(
-            Path(repo_root),
-            base_sha=norm_base,
-            head_sha=norm_head,
-            old_head_sha=norm_receipt_head,
-            deadline=deadline,
-        ):
-            return "mismatch", "old_head_unreachable_non_shallow"
-        return "unknown", f"ensure_commits_fetched failed: {fetch_reason}"
-
-    anc_rem = _remaining_budget(deadline, cap=15.0)
-    if anc_rem <= 0.0:
-        return "unknown", "timeout budget exhausted before git ancestry check"
-    anc = is_git_ancestor_tri(repo_root, norm_receipt_head, norm_head, timeout=anc_rem)
-    if anc is None:
-        return "unknown", f"git ancestry check failed for {norm_receipt_head[:12]}..{norm_head[:12]}"
-    if not anc:
-        return "mismatch", f"receipt head {norm_receipt_head[:12]} is not a git ancestor of {norm_head[:12]}"
+    if deadline is None:
+        return status, reason
 
     fp_rem = _remaining_budget(deadline, cap=15.0)
     if fp_rem <= 0.0:
@@ -541,37 +638,18 @@ def check_pr_evidence_inheritance(
     if repo_root is None or not norm_base or not norm_head or not norm_ev_head:
         return "mismatch", "missing repo_root or SHA context for evidence inheritance"
 
-    deadline = time.monotonic() + float(timeout)
-    if _remaining_budget(deadline) <= 0.0:
-        return "unknown", "timeout budget exhausted before evidence inheritance check"
-
-    fetched_ok, fetch_reason = ensure_commits_fetched(
+    status, reason, deadline = _ensure_ancestor_or_classify(
         repo_root,
-        [norm_base, norm_head, norm_ev_head],
+        base_sha=norm_base,
+        head_sha=norm_head,
+        old_head_sha=norm_ev_head,
         pr_number=pr_number,
         remote=remote,
         timeout=timeout,
-        deadline=deadline,
+        kind_label="evidence",
     )
-    if not fetched_ok:
-        if _is_old_head_unreachable_non_shallow(
-            Path(repo_root),
-            base_sha=norm_base,
-            head_sha=norm_head,
-            old_head_sha=norm_ev_head,
-            deadline=deadline,
-        ):
-            return "mismatch", "old_head_unreachable_non_shallow"
-        return "unknown", f"ensure_commits_fetched failed: {fetch_reason}"
-
-    anc_rem = _remaining_budget(deadline, cap=15.0)
-    if anc_rem <= 0.0:
-        return "unknown", "timeout budget exhausted before git ancestry check"
-    anc = is_git_ancestor_tri(repo_root, norm_ev_head, norm_head, timeout=anc_rem)
-    if anc is None:
-        return "unknown", f"git ancestry check failed for {norm_ev_head[:12]}..{norm_head[:12]}"
-    if not anc:
-        return "mismatch", f"evidence head {norm_ev_head[:12]} is not a git ancestor of {norm_head[:12]}"
+    if deadline is None:
+        return status, reason
 
     head_rem = _remaining_budget(deadline, cap=15.0)
     if head_rem <= 0.0:
@@ -595,6 +673,37 @@ def check_pr_evidence_inheritance(
     if not pr_diff_fingerprint_matches(ev_fp, head_fp):
         return "mismatch", "evidence diff fingerprint mismatch"
     return "matched", "ok"
+
+
+def evaluate_passed_receipt_inheritance(
+    repo_root: Path | str | None,
+    pr: Mapping[str, Any],
+    *,
+    head_sha: str,
+    latest: Any,
+    run_count: int,
+) -> tuple[bool, Any | None]:
+    """Evaluate whether a prior `passed` receipt can be inherited for `head_sha`."""
+    if latest.head == head_sha:
+        return True, None
+    if not getattr(latest, "fp", ""):
+        return False, None
+    inh_state, inh_reason = check_pr_receipt_inheritance(
+        repo_root,
+        base_sha=str(pr.get("baseRefOid") or ""),
+        head_sha=head_sha,
+        receipt_head=latest.head,
+        receipt_fp=latest.fp,
+        pr_number=int(pr["number"]),
+    )
+    if inh_state == "unknown":
+        from scripts.ci._release_train_owner_gate_state import PRGateAction
+        print(f"[owner-gate] WARNING: PR #{int(pr['number'])} diff fingerprint verification unknown: {inh_reason}", file=sys.stderr)
+        return False, PRGateAction(
+            pr_number=int(pr["number"]), head_sha=head_sha, action="git_fingerprint_unknown",
+            run_number=run_count, status="transient_error", detail=inh_reason,
+        )
+    return inh_state == "matched", None
 
 
 def resolve_pr_diff_fingerprint(

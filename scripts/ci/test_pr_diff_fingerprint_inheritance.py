@@ -888,6 +888,53 @@ class TestPRDiffFingerprintInheritance(unittest.TestCase):
         )
         self.assertEqual(st_sh, "unknown", reason_sh)
 
+    def test_passed_receipt_rereview_deadline_exhausted_returns_transient_rollback(self) -> None:
+        # P1-1: PreDispatchBudgetExhaustedError in latest.status=="passed" re-review branch must return transient_rollback (is_bug=False)
+        old_receipt = gate.format_owner_gate_receipt(1, self.pr_head_1, "passed", diff_fingerprint="0" * 32)
+        review_calls: list[int] = []
+        act = gate.evaluate_pr_owner_gate(
+            "oahcom/aimba-release-train",
+            _make_pr(101, base_sha=self.base_2, head_sha=self.pr_head_2),
+            comments=[_comment(old_receipt)],
+            trusted_logins=frozenset({"oahcom"}),
+            repo_root=self.repo,
+            cycle_deadline=100.0,
+            clock_fn=lambda: 100.0,
+            run_owner_review_fn=lambda *_a, **_kw: (review_calls.append(1), gate.OwnerReviewOutcome(status="passed", summary="ok"))[1],
+            post_comment_fn=lambda *_a, **_kw: None,
+            rerun_pr_gate_fn=lambda *_a, **_kw: 0,
+        )
+        self.assertEqual(review_calls, [])
+        self.assertEqual(act.verdict_classification, "transient_rollback")
+        self.assertFalse(act.is_bug)
+        self.assertEqual(act.status, "transient_rolled_back")
+        self.assertEqual(act.run_number, 1)
+
+    def test_run_git_cmd_injects_safe_flags_and_uses_signal_guard(self) -> None:
+        # P1-3: _run_git_cmd injects _SAFE_GIT_CONFIG_FLAGS and routes through signal guard
+        from scripts.ci.release_train_git_utils import _SAFE_GIT_CONFIG_FLAGS
+        from scripts.ci.release_train_signal_guard import RunCancelledError, ShutdownSignalGuard
+
+        seen_argvs: list[list[str]] = []
+        orig_cancellable = fp_mod.run_cancellable_subprocess
+
+        def _spy_cancellable(argv, **kwargs):
+            seen_argvs.append(list(argv))
+            return orig_cancellable(argv, **kwargs)
+
+        with ShutdownSignalGuard(install_handlers=False) as guard:
+            with mock.patch.object(fp_mod, "run_cancellable_subprocess", side_effect=_spy_cancellable):
+                fp_val, fp_err = fp_mod.compute_pr_diff_fingerprint_result(self.repo, self.base_1, self.pr_head_1)
+                self.assertIsNone(fp_err)
+                self.assertTrue(fp_val)
+                self.assertTrue(fp_mod.is_git_ancestor_tri(self.repo, self.pr_head_1, self.pr_head_2))
+            self.assertTrue(seen_argvs)
+            for argv in seen_argvs:
+                self.assertEqual(argv[: 1 + len(_SAFE_GIT_CONFIG_FLAGS)], ["git", *_SAFE_GIT_CONFIG_FLAGS])
+            guard.request_cancel()
+            with self.assertRaises(RunCancelledError):
+                fp_mod.is_git_ancestor_tri(self.repo, self.pr_head_1, self.pr_head_2)
+
 
 if __name__ == "__main__":
     unittest.main()
