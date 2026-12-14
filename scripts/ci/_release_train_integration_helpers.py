@@ -502,8 +502,9 @@ def apply_retroactive_pr_attestations(
     for rec in unverified:
         commit = rec.get("commit")
         u_sha = str(commit.get("sha") or "").strip().lower() if isinstance(commit, Mapping) else ""
+        is_bare_commit = rec.get("pr_number") is None
         ejected_by: Optional[int] = None
-        if ejected_attestors and _LOWER_HEX40_RE.fullmatch(u_sha):
+        if is_bare_commit and ejected_attestors and _LOWER_HEX40_RE.fullmatch(u_sha):
             for pr_num, attest_sha, attested_set in ejected_attestors:
                 if u_sha in attested_set and _is_strict_git_ancestor(repo_dir, u_sha, attest_sha):
                     ejected_by = pr_num

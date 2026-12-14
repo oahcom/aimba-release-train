@@ -630,5 +630,34 @@ class RetroactiveAttestationUnitAndGitTests(unittest.TestCase):
         self.assertEqual(verified, [])
         self.assertEqual([x["commit"]["sha"] for x in unverified], [unassoc_bare])
 
+    def test_non_bare_pr_with_failed_evidence_not_skipped_by_ejected_attestor(self) -> None:
+        self.repo.git("checkout", "-b", self.repo.today)
+        bad_pr_sha = self.repo.commit("bad_pr.txt", "bad\n", "feat: unverified pr (#804)")
+        attest_sha = self.repo.commit(
+            "attest_ej3.txt",
+            "a\n",
+            f"feat: ejected attestor (#805)\n\n{_attestation_block([bad_pr_sha], reason='should not skip pr')}",
+        )
+        pr_meta = {
+            804: self.repo.make_pr_meta(804, bad_pr_sha, title="feat: unverified pr"),
+            805: self.repo.make_pr_meta(805, attest_sha, title="feat: ejected attestor", labels=["release-ejected"]),
+        }
+        commits = [
+            {"sha": bad_pr_sha, "subject": "feat: unverified pr (#804)"},
+            {"sha": attest_sha, "subject": "feat: ejected attestor (#805)"},
+        ]
+        verified, unverified = audit_integrated_commits(
+            commits,
+            lambda n: pr_meta.get(n),
+            lambda m: (False, "missing_evidence") if m["number"] == 804 else (True, "ok"),
+            repo_dir=str(self.repo.work),
+            main_sha=self.repo.main_sha,
+            integration_branch=self.repo.today,
+        )
+        self.assertEqual(verified, [])
+        self.assertEqual(len(unverified), 1)
+        self.assertEqual(unverified[0]["commit"]["sha"], bad_pr_sha)
+        self.assertEqual(unverified[0].get("pr_number"), 804)
+
 if __name__ == "__main__":
     unittest.main()
