@@ -1724,5 +1724,115 @@ class ConflictScanBacktickMaskingTests(unittest.TestCase):
                 self.assertIsNone(parsed_tf)
                 self.assertIn("conflicting rejection phrase", reason_tf)
 
+    def test_r1_blind_audit_p0_redos_p1_bypasses_and_p2_summary_backtick(self) -> None:
+        import time
+
+        sid = "s-r1-blind-audit-hardening"
+
+        # P0: O(N) linear-time guarantee on repeated meta-reporting verbs (no O(N^2) ReDoS)
+        for label, payload, expected in (
+            ("repeated_verified_candidate", ("verified " * 10000) + "I cannot approve this", True),
+            ("repeated_verified_non_candidate", ("verified " * 10000) + "I cannot approve unverified commits", True),
+            ("repeated_non_verb_that_tail", ("checked_not " * 10000) + "that I cannot approve unverified commits", True),
+            (
+                "repeated_verified_that_benign",
+                ("verified " * 10000) + "that I cannot approve unverified commits",
+                False,
+            ),
+        ):
+            with self.subTest(redos=label):
+                t0 = time.perf_counter()
+                actual = ra.has_outside_body_rejection_conflict(payload)
+                elapsed = time.perf_counter() - t0
+                self.assertEqual(actual, expected, f"Unexpected result for {label}")
+                self.assertLess(elapsed, 0.5, f"ReDoS regression on {label}: {elapsed:.3f}s")
+
+        # P1-1 (<wbr> inline strip), P1-2 (Even if concessive prefix), P1-3 (expanded candidate target)
+        for label, bad_body in (
+            ("wbr_cannot", "I can<wbr>not approve this PR"),
+            ("wbr_self_closing", "I can<wbr/>not approve this PR"),
+            ("wbr_verdict", "Verdict: RE<wbr>JECT"),
+            ("even_if_adjacent", "Even if I cannot approve this PR"),
+            ("even_if_multi_space", "Even   if I cannot approve this PR"),
+            ("even_when_adjacent", "Even when I cannot approve this PR"),
+            ("even_assuming_adjacent", "Even assuming I cannot approve this PR"),
+            ("meta_that_bare_this", "Q3: Verified that we cannot approve this."),
+            ("meta_that_this_fix", "Q3: Verified that we cannot approve this fix."),
+            ("meta_colon_bare_this", "Q3: Verified: we cannot approve this."),
+            ("meta_that_bare_that", "Q3: Verified that we cannot approve that."),
+            ("meta_that_this_diff", "Q3: Verified that we cannot approve this diff."),
+            ("meta_that_this_version", "Q3: Verified that we cannot approve this version."),
+            ("meta_that_this_batch", "Q3: Verified that we cannot approve this batch."),
+            ("meta_that_this_candidate", "Q3: Verified that we cannot approve this candidate."),
+        ):
+            with self.subTest(p1_bypass=label):
+                self.assertTrue(
+                    ra.has_outside_body_rejection_conflict(bad_body),
+                    f"Expected fail-closed conflict for {label}",
+                )
+                parsed_bad, reason_bad = ra.parse_owner_approval(
+                    f"{bad_body}\n\n"
+                    "AIMBA_RELEASE_APPROVAL:\n"
+                    "owner: K\n"
+                    f"release_sha: {SHA}\n"
+                    f"session_id: {sid}\n"
+                    "verdict: APPROVE\n"
+                    "rejected_prs: none\n"
+                    "summary: Verified PR #4187\n",
+                    expected_owner="K",
+                    expected_sha=SHA,
+                    expected_session_id=sid,
+                    require_expected_session_id=True,
+                )
+                self.assertIsNone(parsed_bad)
+                self.assertIn("conflicting rejection phrase", reason_bad)
+
+        # Benign meta descriptions remain non-conflicting
+        for benign_line in (
+            "Q3: Verified that we cannot approve unverified commits.",
+            "Q4: Confirmed that we do not approve unsigned artifacts.",
+            "Q5: Noted that we reject unauthenticated requests in middleware.",
+        ):
+            with self.subTest(benign_meta=benign_line):
+                self.assertFalse(ra.has_outside_body_rejection_conflict(benign_line))
+
+        # P2: _summary_has_body_conflict detects inline backtick verdict lines
+        bad_summary = "Verified PR #4187; `Verdict`: `REJECT`"
+        self.assertTrue(ra._summary_has_body_conflict(bad_summary))
+        parsed_sum_bad, reason_sum_bad = ra.parse_owner_approval(
+            "AIMBA_RELEASE_APPROVAL:\n"
+            "owner: K\n"
+            f"release_sha: {SHA}\n"
+            f"session_id: {sid}\n"
+            "verdict: APPROVE\n"
+            "rejected_prs: none\n"
+            f"summary: {bad_summary}\n",
+            expected_owner="K",
+            expected_sha=SHA,
+            expected_session_id=sid,
+            require_expected_session_id=True,
+        )
+        self.assertIsNone(parsed_sum_bad)
+        self.assertIn("conflicting rejection phrase", reason_sum_bad)
+
+        benign_summary = "Verified PR #4187; `status: ok` and `reject_count` guard"
+        self.assertFalse(ra._summary_has_body_conflict(benign_summary))
+        parsed_sum_ok, reason_sum_ok = ra.parse_owner_approval(
+            "AIMBA_RELEASE_APPROVAL:\n"
+            "owner: K\n"
+            f"release_sha: {SHA}\n"
+            f"session_id: {sid}\n"
+            "verdict: APPROVE\n"
+            "rejected_prs: none\n"
+            f"summary: {benign_summary}\n",
+            expected_owner="K",
+            expected_sha=SHA,
+            expected_session_id=sid,
+            require_expected_session_id=True,
+        )
+        self.assertIsNotNone(parsed_sum_ok, reason_sum_ok)
+        assert parsed_sum_ok is not None
+        self.assertEqual(parsed_sum_ok.verdict, "APPROVE")
+
 if __name__ == "__main__":
     unittest.main()

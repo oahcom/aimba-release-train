@@ -72,7 +72,7 @@ _RE_IGNORECASE_FOLD = str.maketrans({"\u0130": "i", "\u0131": "i", "\u017f": "s"
 _EXTRA_INVISIBLE_CHARS = frozenset("\u115f\u1160\u3164\uffa0")
 _HTML_CELL_TAGS = frozenset({"td", "th"})
 _HTML_BLOCK_TAGS = frozenset({
-    "br", "wbr", "p", "div", "li", "h1", "h2", "h3", "h4", "h5", "h6",
+    "br", "p", "div", "li", "h1", "h2", "h3", "h4", "h5", "h6",
     "tr", "table", "ul", "ol", "blockquote", "pre", "section", "article",
     "hr", "thead", "tbody", "tfoot", "dl", "dt", "dd", "header", "footer",
     "main", "nav", "aside", "figure", "figcaption",
@@ -199,6 +199,8 @@ def _has_owner_body_conflict(text: str, *, line_only: bool = False) -> bool:
 
 
 def _summary_has_body_conflict(summary: str) -> bool:
+    if _has_outside_backtick_verdict_line_conflict(summary):
+        return True
     stripped = strip_code_for_conflict_scan(summary, strip_block_markdown=False)
     if _has_owner_body_conflict(stripped):
         return True
@@ -303,25 +305,34 @@ _EN_FIRST_PERSON_REJECT_SEARCH_RE = re.compile(_EN_FIRST_PERSON_REJECT_BODY_RE, 
 _EN_CANDIDATE_TARGET_RE = re.compile(
     r"^[ \t]*(?:"
     r"$|[.!?;,。！？；，:：—–-]"
-    r"|(?:(?:this|the|that)[ \t]+)?(?:pr\b|pull[ \t]+request\b|release\b|change\b|patch\b|commit\b|merge\b)"
-    r"|(?:these|those)[ \t]+(?:prs\b|pull[ \t]+requests\b|releases\b|changes\b|patches\b|commits\b|merges\b)"
+    r"|(?:(?:this|the|that)[ \t]+)?(?:pr\b|pull[ \t]+request\b|release\b|change\b|patch\b|commit\b|merge\b|fix\b|diff\b|version\b|batch\b|candidate\b)"
+    r"|(?:these|those)[ \t]+(?:prs\b|pull[ \t]+requests\b|releases\b|changes\b|patches\b|commits\b|merges\b|fixes\b|diffs\b|versions\b|batches\b|candidates\b)"
+    r"|(?:this|that)(?=$|[\s.,;:!?。！？；，:：—–\-\)\）\]】])"
     r"|it\b|#\d+\b|as[- \t]+is\b|without\b|until\b|due[ \t]+to\b|because\b|now\b|yet\b"
     r")",
     re.IGNORECASE,
 )
-_EN_META_REPORTING_PREFIX_RE = re.compile(
-    r"(?:^|\b)(?:checked|verified|confirmed|noted|observed|ensured|documented|tested|audited|recorded|reported|described|explained|stated|showed|demonstrated|proves?|shows?|verifies|confirms)\b"
-    r"(?:[^.!?;]*?\bthat\b(?:[ \t]+(?:if|when|whenever)\b[^.!?;,]*,)?|[^.!?;]*?[:：])[ \t]*$",
+_EN_META_REPORTING_VERB_RE = re.compile(
+    r"(?:^|\b)(?:checked|verified|confirmed|noted|observed|ensured|documented|tested|audited|recorded|reported|described|explained|stated|showed|demonstrated|proves?|shows?|verifies|confirms)\b",
     re.IGNORECASE,
 )
+_EN_META_THAT_END_RE = re.compile(r"\bthat$", re.IGNORECASE)
+_EN_META_THAT_COND_RE = re.compile(r"\bthat[ \t]+(?:if|when|whenever)\b", re.IGNORECASE)
 _EN_META_LABEL_LEAD_RE = re.compile(
     r"^(?:checked|verified|confirmed|noted|observed|ensured|documented|tested|audited|recorded|reported|described|explained|stated)\b",
     re.IGNORECASE,
 )
 _EN_COORDINATE_CONJ_RE = re.compile(r"\b(?:and|but|so|yet)\b", re.IGNORECASE)
+_EN_FIRST_PERSON_COND_SUFFIX_RE = re.compile(
+    r"\b(?:if|when|whenever|whether|suppose|assuming)$",
+    re.IGNORECASE,
+)
+_EN_EVEN_CONCESSIVE_SUFFIX_RE = re.compile(
+    r"\beven[ \t]+(?:if|when|whenever|whether|suppose|assuming)$",
+    re.IGNORECASE,
+)
 _EN_FIRST_PERSON_PREFIX_EXCLUDE_RE = re.compile(
-    r"(?<!\beven)[ \t]*\b(?:if|when|whenever|whether|suppose|assuming)[ \t]+$"
-    r"|\b(?:for[ \t]+example|hypothetical|simulated)\b",
+    r"\b(?:for[ \t]+example|hypothetical|simulated)\b",
     re.IGNORECASE,
 )
 _EN_PRECEDING_CONDITIONAL_RE = re.compile(
@@ -496,10 +507,31 @@ def _normalize_clause(seg: str) -> str:
     return _strip_outer_brackets(s)
 
 
+def _has_en_meta_reporting_prefix(prefix: str) -> bool:
+    """Check in O(N) time whether the active sentence prefix ends in a meta-reporting clause."""
+    if not prefix:
+        return False
+    last_sep = max(prefix.rfind("."), prefix.rfind("!"), prefix.rfind("?"), prefix.rfind(";"))
+    cur = prefix[last_sep + 1:].rstrip(" \t")
+    if not cur:
+        return False
+    if cur.endswith((":", "：")):
+        return _EN_META_REPORTING_VERB_RE.search(cur, 0, len(cur) - 1) is not None
+    m_that = _EN_META_THAT_END_RE.search(cur)
+    if m_that is not None:
+        return _EN_META_REPORTING_VERB_RE.search(cur, 0, m_that.start()) is not None
+    if cur.endswith(","):
+        cond_start = cur.rfind(",", 0, len(cur) - 1) + 1
+        m_cond = _EN_META_THAT_COND_RE.search(cur, cond_start, len(cur) - 1)
+        if m_cond is not None:
+            return _EN_META_REPORTING_VERB_RE.search(cur, 0, m_cond.start()) is not None
+    return False
+
+
 def _is_en_fp_meta_exempt(prefix: str, tail: str, *, has_meta_prefix: bool = False) -> bool:
     if _EN_CANDIDATE_TARGET_RE.match(tail) is not None:
         return False
-    return has_meta_prefix or _EN_META_REPORTING_PREFIX_RE.search(prefix) is not None
+    return has_meta_prefix or _has_en_meta_reporting_prefix(prefix)
 
 
 def _clause_has_subject_rejection(
@@ -513,8 +545,12 @@ def _clause_has_subject_rejection(
         if m_en_fp_search is not None:
             prefix = clause[:m_en_fp_search.start()]
             if not _is_en_fp_meta_exempt(prefix, clause[m_en_fp_search.end():], has_meta_prefix=has_meta_prefix):
-                last_part = _EN_COORDINATE_CONJ_RE.split(prefix)[-1]
-                if _EN_FIRST_PERSON_PREFIX_EXCLUDE_RE.search(last_part) is None:
+                last_part = _EN_COORDINATE_CONJ_RE.split(prefix)[-1].rstrip(" \t")
+                is_excluded = _EN_FIRST_PERSON_PREFIX_EXCLUDE_RE.search(last_part) is not None or (
+                    _EN_FIRST_PERSON_COND_SUFFIX_RE.search(last_part) is not None
+                    and _EN_EVEN_CONCESSIVE_SUFFIX_RE.search(last_part) is None
+                )
+                if not is_excluded:
                     return True
     if _ZH_FIRST_PERSON_REJECT_RE.match(clause) or _OWNER_SUBJECT_REJECT_RE.match(clause):
         return True
