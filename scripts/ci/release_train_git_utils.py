@@ -14,6 +14,18 @@ from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Seque
 sys.modules.setdefault("release_train_git_utils", sys.modules[__name__])
 sys.modules.setdefault("scripts.ci.release_train_git_utils", sys.modules[__name__])
 
+try:
+    from scripts.ci.release_train_signal_guard import get_active_signal_guard, run_cancellable_subprocess
+except ImportError:  # pragma: no cover
+    from release_train_signal_guard import get_active_signal_guard, run_cancellable_subprocess  # type: ignore[no-redef]
+
+_ORIG_SUBPROCESS_RUN = subprocess.run
+_SAFE_GIT_CONFIG_FLAGS: Tuple[str, ...] = (
+    "-c", "gc.auto=0",
+    "-c", "maintenance.auto=false",
+    "-c", "fetch.writeCommitGraph=false",
+)
+
 _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 
 
@@ -25,8 +37,17 @@ def _require_hex40(value: str, label: str) -> str:
 
 
 def _run_git(repo_dir: str, args: Sequence[str], *, timeout: int = 120) -> subprocess.CompletedProcess[str]:
+    argv = ["git", *_SAFE_GIT_CONFIG_FLAGS, *args]
+    guard = get_active_signal_guard()
+    if guard is not None and subprocess.run is _ORIG_SUBPROCESS_RUN:
+        return run_cancellable_subprocess(
+            argv,
+            cwd=repo_dir,
+            timeout=timeout,
+            guard=guard,
+        )
     return subprocess.run(
-        ["git", *args],
+        argv,
         cwd=repo_dir,
         text=True,
         capture_output=True,
