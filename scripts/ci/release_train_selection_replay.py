@@ -6,7 +6,7 @@ import subprocess
 import sys
 from datetime import date
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 _CI_DIR = str(Path(__file__).resolve().parent)
 if _CI_DIR not in sys.path:
@@ -30,6 +30,118 @@ from release_train_integration import (
 )
 
 _CHERRY_PICK_FOOTER_RE = re.compile(r"(?m)^\(cherry picked from commit ([0-9a-f]{40})\)$")
+_LOWER_HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+_TAIL_LOG_BATCH_SIZE = 200
+
+
+def _find_tail_attestation_candidates(
+    repo_dir: str,
+    tail_shas: Sequence[str],
+    target_unverified_shas: frozenset[str],
+) -> List[str]:
+    """Zero-network local pre-scan of tail commit messages for retroactive attestations matching unverified SHAs."""
+    if not (repo_dir and tail_shas and target_unverified_shas):
+        return []
+    from release_train_integration import parse_retroactive_attestation_commits
+
+    candidates: List[str] = []
+    seen: set[str] = set()
+    for start in range(0, len(tail_shas), _TAIL_LOG_BATCH_SIZE):
+        chunk = [s for s in tail_shas[start:start + _TAIL_LOG_BATCH_SIZE] if s]
+        if not chunk:
+            continue
+        try:
+            proc = subprocess.run(
+                ["git", "log", "--no-walk=unsorted", "-z", "--format=%H%n%B", *chunk],
+                cwd=repo_dir,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=60,
+            )
+        except (subprocess.TimeoutExpired, OSError):
+            return []
+        if proc.returncode != 0:
+            return []
+        for entry in proc.stdout.split("\x00"):
+            if not entry:
+                continue
+            sha_line, _, message = entry.partition("\n")
+            commit_sha = sha_line.strip().lower()
+            if not _LOWER_HEX40_RE.fullmatch(commit_sha) or commit_sha in seen:
+                continue
+            attested = parse_retroactive_attestation_commits(message)
+            if attested & target_unverified_shas:
+                seen.add(commit_sha)
+                candidates.append(commit_sha)
+    return candidates
+
+
+def _apply_tail_retroactive_attestation_lookahead(
+    repo_dir: str,
+    batch_shas: Sequence[str],
+    raw_commit_shas: Sequence[str],
+    verified: Sequence[Dict[str, Any]],
+    unverified: Sequence[Dict[str, Any]],
+    *,
+    run_audit_fn: Callable[[Sequence[str]], Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]],
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Fail-Closed on-demand tail pre-scan to unblock cross-batch retroactive PR attestations."""
+    if not (unverified and batch_shas and raw_commit_shas and repo_dir):
+        return list(verified), list(unverified)
+
+    batch_set = {s.strip().lower() for s in batch_shas if s}
+    last_batch_sha = batch_shas[-1].strip().lower()
+    tail_start: Optional[int] = None
+    for idx, raw_sha in enumerate(raw_commit_shas):
+        if raw_sha.strip().lower() == last_batch_sha:
+            tail_start = idx + 1
+    if tail_start is None or tail_start >= len(raw_commit_shas):
+        return list(verified), list(unverified)
+
+    tail_shas = [
+        s for s in raw_commit_shas[tail_start:]
+        if s and s.strip().lower() not in batch_set
+    ]
+    if not tail_shas:
+        return list(verified), list(unverified)
+
+    target_shas = frozenset(
+        sha
+        for rec in unverified
+        if isinstance(rec.get("commit"), Mapping)
+        and _LOWER_HEX40_RE.fullmatch(
+            sha := str(rec["commit"].get("sha") or "").strip().lower()
+        )
+    )
+    if not target_shas:
+        return list(verified), list(unverified)
+
+    candidate_tail_shas = _find_tail_attestation_candidates(
+        repo_dir, tail_shas, target_shas,
+    )
+    if not candidate_tail_shas:
+        return list(verified), list(unverified)
+
+    tail_verified, _tail_unverified = run_audit_fn(candidate_tail_shas)
+    if not tail_verified:
+        return list(verified), list(unverified)
+
+    try:
+        from scripts.ci._release_train_integration_helpers import apply_retroactive_pr_attestations
+    except ImportError:  # pragma: no cover
+        from _release_train_integration_helpers import apply_retroactive_pr_attestations  # type: ignore[no-redef]
+    from release_train_integration import _append_verified_via
+
+    commit_order = {sha.strip().lower(): idx for idx, sha in enumerate(batch_shas)}
+    return apply_retroactive_pr_attestations(
+        verified,
+        unverified,
+        repo_dir=repo_dir,
+        commit_order=commit_order,
+        append_verified_via_fn=_append_verified_via,
+        extra_attestors=tail_verified,
+    )
 
 
 class _ReleaseBaseResolver:
@@ -406,6 +518,10 @@ def _audit_with_isolation_slot_budget(
         resolve_pr_num=resolve_pr_num, is_bridge=is_bridge, batch_state=batch_state,
     )
     verified, unverified = run_audit_fn(commit_shas)
+    verified, unverified = _apply_tail_retroactive_attestation_lookahead(
+        tmpdir, commit_shas, raw_commit_shas, verified, unverified,
+        run_audit_fn=run_audit_fn,
+    )
     skipped_in_audit = len(verified) + len(unverified) < len(commit_shas)
     if not (partial_batch and effective_max > 0 and len(verified) < effective_max and ((isolate_unverified and unverified) or skipped_in_audit)):
         return commit_shas, partial_batch, cut_sha, verified, unverified
@@ -421,6 +537,10 @@ def _audit_with_isolation_slot_budget(
             break
         commit_shas = list(expanded)
         verified, unverified = run_audit_fn(commit_shas)
+        verified, unverified = _apply_tail_retroactive_attestation_lookahead(
+            tmpdir, commit_shas, raw_commit_shas, verified, unverified,
+            run_audit_fn=run_audit_fn,
+        )
         if len(verified) + len(unverified) < len(commit_shas):
             max_scan = len(pending)
         cursor = len(commit_shas)
@@ -520,6 +640,10 @@ def _top_up_replayed_slots(
             break
         cursor = next_end
         more_verified, more_unverified = run_audit_fn(chunk)
+        more_verified, more_unverified = _apply_tail_retroactive_attestation_lookahead(
+            tmpdir, chunk, raw_commit_shas, more_verified, more_unverified,
+            run_audit_fn=run_audit_fn,
+        )
         if _record_top_up_unverified(
             more_unverified,
             isolate_unverified=isolate_unverified,
