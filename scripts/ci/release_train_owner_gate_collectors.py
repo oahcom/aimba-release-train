@@ -152,8 +152,6 @@ def scope_stage1_pr_numbers_for_owner(
             repo_root, b_sha, pr_num, ctx.pr_head_shas.get(pr_num), oid, ctx.owners_cfg, pr_raw_diff_cache
         )
     ]
-    if not scoped_prs:
-        return accepted, integrated
     scoped_set = set(scoped_prs)
     scoped_integrated = [n for n in integrated if n in scoped_set]
     return scoped_prs, scoped_integrated

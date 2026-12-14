@@ -439,7 +439,7 @@ class Stage1ScopedPrNumbersTest(RealGitDomainScopeReuseTestBase):
         self.assertEqual(prs_c, [602, 603])
         self.assertEqual(int_c, [602])
 
-    def test_empty_scoped_result_falls_back_to_full_batch(self) -> None:
+    def test_empty_scoped_result_stays_empty_when_all_diffs_resolved(self) -> None:
         sha_701 = self._make_pr_branch("pr-701", {"crates/mod_c/lib.rs": "pub fn c() -> u32 { 701 }\n"}, "feat: pr 701")
         sha_702 = self._make_pr_branch("pr-702", {"crates/mod_c/extra.rs": "pub fn c2() -> u32 { 702 }\n"}, "feat: pr 702")
         head_sha, changed_files = self._build_staging_branch(
@@ -455,11 +455,13 @@ class Stage1ScopedPrNumbersTest(RealGitDomainScopeReuseTestBase):
             pr_head_shas={701: sha_701, 702: sha_702},
         )
         prs_b, int_b = rtogc.scope_stage1_pr_numbers_for_owner(ctx, "B")
-        self.assertEqual(prs_b, [701, 702])
-        self.assertEqual(int_b, [701])
+        self.assertEqual(prs_b, [])
+        self.assertEqual(int_b, [])
         prompt_b = rtogc.build_round_owner_prompt(ctx, "B", ra_mod=ra)
-        self.assertIn("- Included PRs: #701, #702\n", prompt_b)
-        self.assertNotIn("Showing ", prompt_b)
+        self.assertIn("- Included PRs: (none)\n", prompt_b)
+        self.assertNotIn("#701", prompt_b)
+        self.assertNotIn("#702", prompt_b)
+        self.assertIn("crates/mod_b/lib.rs", prompt_b)
 
 
 if __name__ == "__main__":
