@@ -145,9 +145,8 @@ def _record_integrated_conflict_hit(
         and str(prev.get("fingerprint") or "") == fingerprint
     ):
         count = max(0, int(prev.get("count") or 0)) + 1
-        legacy_escalated = bool(prev.get("escalated"))
-        label_applied = bool(prev.get("label_applied", legacy_escalated))
-        comment_posted = bool(prev.get("comment_posted", legacy_escalated))
+        label_applied = bool(prev.get("label_applied"))
+        comment_posted = bool(prev.get("comment_posted"))
     else:
         count = 1
         label_applied = False
@@ -232,12 +231,19 @@ def _escalate_repeated_integrated_conflict(
         comment_fn = getattr(gh, "comment_pr", None)
         if callable(comment_fn):
             try:
+                if label_succeeded or not need_label:
+                    label_clause = f"Added `{NEEDS_OWNER_TRIAGE_LABEL}`"
+                else:
+                    label_clause = (
+                        f"Attempted to add `{NEEDS_OWNER_TRIAGE_LABEL}` "
+                        "(label application failed and will be retried)"
+                    )
                 comment_fn(
                     pr_number,
                     (
                         f"**[Release Train Conflict Escalation]** Integrated PR #{pr_number} hit consecutive "
                         f"`merge_back_conflict_with_release_branch` {count} times against `main@{main_sha or 'unknown'}` "
-                        f"(branch `{today_branch}`, fingerprint `{fingerprint}`). Added `{NEEDS_OWNER_TRIAGE_LABEL}` "
+                        f"(branch `{today_branch}`, fingerprint `{fingerprint}`). {label_clause} "
                         f"to break infinite replay loop until resolved.\n\nReason: {reason}"
                     ),
                 )

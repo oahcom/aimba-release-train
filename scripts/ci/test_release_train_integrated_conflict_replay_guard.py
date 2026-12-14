@@ -477,6 +477,8 @@ def test_fault_injection_add_label_exception_recovers_on_replay_without_duplicat
     assert persisted["label_applied"] is False
     assert persisted["comment_posted"] is True
     assert persisted["escalated"] is False
+    assert "label application failed and will be retried" in gh.comments[0][1]
+    assert "Added `needs-owner-triage`" not in gh.comments[0][1]
 
     # Hit 3: replay recovers add_label without repeating comment_pr
     icg._eject_integrated_pr(
@@ -489,6 +491,64 @@ def test_fault_injection_add_label_exception_recovers_on_replay_without_duplicat
     assert persisted["label_applied"] is True
     assert persisted["comment_posted"] is True
     assert persisted["escalated"] is True
+
+
+def test_legacy_escalated_state_without_per_action_flags_recovers_missing_actions(
+    monkeypatch, tmp_path: Path,
+):
+    monkeypatch.delenv("AIMBA_INTEGRATED_CONFLICT_ESCALATION_THRESHOLD", raising=False)
+    state_file = tmp_path / "state.json"
+    raw = "merge_back_conflict_with_release_branch: conflict in crates/legacy.rs"
+    fp = icg._conflict_detail_fingerprint(raw)
+    state_file.write_text(
+        json.dumps({"5003": {"main_sha": "2" * 40, "fingerprint": fp, "count": 2, "escalated": True}}),
+        encoding="utf-8",
+    )
+    gh = _FakeGH(support_add_label=True, use_add_pr_label=True)
+    icg._eject_integrated_pr(
+        gh, 5003, "release/2026-12-14", raw, f"prepare: {raw}",
+        stage="prepare", main_sha="2" * 40, conflict_state_path=state_file,
+    )
+    assert gh.labels == [(5003, "needs-owner-triage")]
+    assert len(gh.comments) == 1
+    persisted = json.loads(state_file.read_text(encoding="utf-8"))["5003"]
+    assert persisted["label_applied"] is True
+    assert persisted["comment_posted"] is True
+    assert persisted["escalated"] is True
+
+    # Subsequent replay does not duplicate either action
+    icg._eject_integrated_pr(
+        gh, 5003, "release/2026-12-14", raw, f"prepare: {raw}",
+        stage="prepare", main_sha="2" * 40, conflict_state_path=state_file,
+    )
+    assert gh.labels == [(5003, "needs-owner-triage")]
+    assert len(gh.comments) == 1
+
+
+def test_ack_write_failure_logs_warning_without_crashing(monkeypatch, tmp_path: Path):
+    monkeypatch.delenv("AIMBA_INTEGRATED_CONFLICT_ESCALATION_THRESHOLD", raising=False)
+    state_file = tmp_path / "state.json"
+    gh = _FakeGH(support_add_label=True, use_add_pr_label=True)
+    raw = "merge_back_conflict_with_release_branch: conflict in crates/ack.rs"
+
+    icg._eject_integrated_pr(
+        gh, 5004, "release/2026-12-14", raw, f"prepare: {raw}",
+        stage="prepare", main_sha="3" * 40, conflict_state_path=state_file,
+    )
+
+    def _fail_ack(*args, **kwargs):
+        raise OSError("disk full during ack")
+
+    monkeypatch.setattr(icg, "_mark_integrated_conflict_escalation", _fail_ack)
+    buf = io.StringIO()
+    with contextlib.redirect_stderr(buf):
+        icg._eject_integrated_pr(
+            gh, 5004, "release/2026-12-14", raw, f"prepare: {raw}",
+            stage="prepare", main_sha="3" * 40, conflict_state_path=state_file,
+        )
+    assert "WARNING: failed to persist escalation ack for PR #5004" in buf.getvalue()
+    assert gh.labels == [(5004, "needs-owner-triage")]
+    assert len(gh.comments) == 1
 
 
 def test_batch_entries_validate_escalation_threshold_before_any_pr_mutation(monkeypatch, tmp_path: Path):
