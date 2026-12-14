@@ -637,6 +637,107 @@ class ReleaseApprovalConflictCasesTestCase(unittest.TestCase):
         self.assertFalse(res_104k)
         self.assertLess(elapsed_104k, 0.5, f"104KB scan too slow: {elapsed_104k:.4f}s")
 
+    def test_p1_followup_html_block_backtick_and_unknown_tag_midword_bypasses(self) -> None:
+        sid = "55555555-6666-4777-8888-999999999999"
+
+        def _block(outside: str = "", summary: str = "Verified PR #296; all tests pass.", extra: str = "") -> str:
+            extra_part = f"{extra}\n" if extra else ""
+            return (
+                f"{outside}\n"
+                "AIMBA_RELEASE_APPROVAL:\n"
+                "owner: K\n"
+                f"release_sha: {SHA}\n"
+                f"session_id: {sid}\n"
+                "verdict: APPROVE\n"
+                "rejected_prs: none\n"
+                f"summary: {summary}\n"
+                f"{extra_part}"
+            )
+
+        # P1-2: HTML block tags combined with backtick-wrapped verdict/status lines
+        for label, payload in (
+            ("p1_2_br_reject", "`Verdict`: <br>`REJECT`"),
+            ("p1_2_br_hold", "`Verdict`: <br>`HOLD`"),
+            ("p1_2_p_reject", "<p>`Verdict`:</p><p>`REJECT`</p>"),
+            ("p1_2_div_blocked", "<div>`Status`:</div><div>`BLOCKED`</div>"),
+        ):
+            with self.subTest(case=label):
+                parsed, reason = ra.parse_owner_approval(
+                    _block(outside=payload), expected_owner="K", expected_sha=SHA,
+                    expected_session_id=sid, require_expected_session_id=True,
+                )
+                self.assertIsNone(parsed, f"Expected fail-closed for {label}")
+                self.assertIn("conflicting rejection phrase", reason)
+
+        for label, payload in (
+            ("p1_2_extra_br_reject", "`Verdict`: <br>`REJECT`"),
+            ("p1_2_extra_div_blocked", "<div>`Status`:</div><div>`BLOCKED`</div>"),
+        ):
+            with self.subTest(case=label):
+                parsed, reason = ra.parse_owner_approval(
+                    _block(extra=payload), expected_owner="K", expected_sha=SHA,
+                    expected_session_id=sid, require_expected_session_id=True,
+                )
+                self.assertIsNone(parsed, f"Expected fail-closed for {label}")
+                self.assertIn("conflicting rejection phrase", reason)
+
+        parsed_sum_bt, reason_sum_bt = ra.parse_owner_approval(
+            _block(summary="`Verdict`: <br>`HOLD` after review."), expected_owner="K", expected_sha=SHA,
+            expected_session_id=sid, require_expected_session_id=True,
+        )
+        self.assertIsNone(parsed_sum_bt, "Expected fail-closed for P1-2 summary bypass")
+        self.assertIn("conflicting rejection phrase", reason_sum_bt)
+
+        # P1-3: Unknown HTML tags splitting words mid-token
+        for label, payload in (
+            ("p1_3_midword_reject", "Verdict: <x>RE</x><y>JECT</y>"),
+            ("p1_3_midword_verdict_and_reject", "<x>V</x><y>erdict</y>: <x>RE</x><y>JECT</y>"),
+            ("p1_3_midword_cannot", "I <x>can</x><y>not</y> approve this PR."),
+            ("p1_3_custom_verdict", "<custom>Verdict</custom>: REJECT"),
+        ):
+            with self.subTest(case=label):
+                self.assertTrue(ra.has_outside_body_rejection_conflict(payload))
+                parsed, reason = ra.parse_owner_approval(
+                    _block(outside=payload), expected_owner="K", expected_sha=SHA,
+                    expected_session_id=sid, require_expected_session_id=True,
+                )
+                self.assertIsNone(parsed, f"Expected fail-closed for {label}")
+                self.assertIn("conflicting rejection phrase", reason)
+
+        for label, payload in (
+            ("p1_3_extra_midword_reject", "<x>V</x><y>erdict</y>: <x>RE</x><y>JECT</y>"),
+            ("p1_3_extra_midword_cannot", "I <x>can</x><y>not</y> approve this PR."),
+        ):
+            with self.subTest(case=label):
+                parsed, reason = ra.parse_owner_approval(
+                    _block(extra=payload), expected_owner="K", expected_sha=SHA,
+                    expected_session_id=sid, require_expected_session_id=True,
+                )
+                self.assertIsNone(parsed, f"Expected fail-closed for {label}")
+                self.assertIn("conflicting rejection phrase", reason)
+
+        parsed_sum_unk, reason_sum_unk = ra.parse_owner_approval(
+            _block(summary="Verdict: <foo>RE</foo><bar>JECT</bar>"), expected_owner="K", expected_sha=SHA,
+            expected_session_id=sid, require_expected_session_id=True,
+        )
+        self.assertIsNone(parsed_sum_unk, "Expected fail-closed for P1-3 summary bypass")
+        self.assertIn("conflicting rejection phrase", reason_sum_unk)
+
+        # Benign controls stay APPROVE
+        for label, body in (
+            ("benign_p_backtick_literal", _block(outside="<p>Verified `Verdict: REJECT` rule passes cleanly.</p>")),
+            ("benign_custom_tag_note", _block(outside="<custom>Note</custom>: All checks passed cleanly.")),
+            ("benign_unknown_summary", _block(summary="<foo>Verified</foo> PR #296; all checks pass.")),
+        ):
+            with self.subTest(case=label):
+                parsed_ok, reason_ok = ra.parse_owner_approval(
+                    body, expected_owner="K", expected_sha=SHA,
+                    expected_session_id=sid, require_expected_session_id=True,
+                )
+                self.assertIsNotNone(parsed_ok, f"Benign case wrongly blocked ({label}): {reason_ok}")
+                assert parsed_ok is not None
+                self.assertEqual(parsed_ok.verdict, "APPROVE")
+
 
 if __name__ == "__main__":
     unittest.main()

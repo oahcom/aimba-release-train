@@ -704,7 +704,7 @@ def _parse_owner_approval_with_code(
             or has_outside_body_rejection_conflict(inner_outside)
             or _has_outside_backtick_verdict_line_conflict(block_outside)
             or _has_outside_backtick_verdict_line_conflict(inner_outside)
-            or has_outside_body_rejection_conflict(block_conflict_scan)
+            or (block_conflict_scan != outside_text and has_outside_body_rejection_conflict(block_conflict_scan))
         ):
             return None, f"Owner {expected_owner}: conflicting rejection phrase in authoritative body", BUG_CODE_CONFLICTING_VERDICT
     if require_eleven_questions:

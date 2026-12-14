@@ -89,6 +89,7 @@ _HTML_INLINE_TAGS = frozenset({
     "b", "strong", "em", "i", "u", "s", "strike", "del", "ins", "span", "font", "mark",
     "small", "big", "sub", "sup", "kbd", "samp", "var", "cite", "q", "abbr", "a", "wbr",
 })
+_KNOWN_HTML_TAGS = _HTML_INLINE_TAGS | _HTML_BLOCK_TAGS | _HTML_CELL_TAGS
 _HOMOGLYPH_TRANS = str.maketrans({
     "\u0410": "A", "\u0412": "B", "\u0421": "C", "\u0415": "E", "\u041d": "H", "\u0406": "I", "\u0408": "J",
     "\u041a": "K", "\u041c": "M", "\u041e": "O", "\u0420": "P", "\u0405": "S", "\u0422": "T", "\u0425": "X", "\u0423": "Y",
@@ -128,14 +129,20 @@ class _OwnerBodyConflictMatcher:
 _OWNER_BODY_CONFLICT_RE = _OwnerBodyConflictMatcher()
 
 
-def _strip_safe_html_inline_tags(text: str, *, block_replacement: str = "\n", strip_unknown: bool = False) -> str:
-    """Strip HTML tags using quote-aware O(N) scanning."""
+def _has_unknown_html_tag(text: str) -> bool:
+    return "<" in text and any(m.group(1).lower() not in _KNOWN_HTML_TAGS for m in _ANY_HTML_TAG_START_RE.finditer(text))
+
+
+def _strip_html_tags_core(
+    text: str, *, block_replacement: str = "\n", strip_unknown: bool = False, unknown_replacement: str = ""
+) -> tuple[str, bool, bool]:
+    """Strip HTML tags using quote-aware O(N) scanning; return (text, saw_block, saw_unknown)."""
     tag_re = _ANY_HTML_TAG_START_RE if strip_unknown else _SAFE_HTML_INLINE_TAG_START_RE
     out: list[str] = []
-    pos = 0
-    last = 0
+    pos = last = 0
     next_gt = -2
     memo: list[Any] = [-2, -2, set(), -2]
+    saw_block = False
     while True:
         m = tag_re.search(text, pos)
         if m is None:
@@ -150,31 +157,39 @@ def _strip_safe_html_inline_tags(text: str, *, block_replacement: str = "\n", st
         out.append(text[last:m.start()])
         tag = m.group(1).lower()
         if tag in _HTML_BLOCK_TAGS:
+            saw_block = True
             out.append(block_replacement)
         elif tag in _HTML_CELL_TAGS:
             out.append(" ")
-        elif strip_unknown and tag not in _HTML_INLINE_TAGS:
-            out.append(" ")
+        elif strip_unknown and tag not in _HTML_INLINE_TAGS and unknown_replacement:
+            out.append(unknown_replacement)
         last = pos = tag_end + 1
-    if last == 0:
-        return text
-    out.append(text[last:])
-    return "".join(out)
+    result = text if last == 0 else "".join((*out, text[last:]))
+    return result, saw_block, (False if strip_unknown else _has_unknown_html_tag(result))
+
+
+def _strip_safe_html_inline_tags(text: str, *, block_replacement: str = "\n", strip_unknown: bool = False, unknown_replacement: str = "") -> str:
+    """Strip HTML tags using quote-aware O(N) scanning."""
+    return _strip_html_tags_core(text, block_replacement=block_replacement, strip_unknown=strip_unknown, unknown_replacement=unknown_replacement)[0]
+
+
+def _normalize_pre_html(text: str) -> str:
+    """Normalize HTML entities, line breaks, NFKD + Mn/Me/Mc/Cf invisible chars, and homoglyphs."""
+    if "&" in text:
+        text = html.unescape(text)
+    if text.isascii():
+        return _LINE_BREAK_RE.sub("\n", text) if _ASCII_NON_LF_LB_RE.search(text) is not None else text
+    norm = _LINE_BREAK_RE.sub("\n", text)
+    return "".join(
+        ch for ch in unicodedata.normalize("NFKD", norm)
+        if ch not in _EXTRA_INVISIBLE_CHARS and unicodedata.category(ch) not in ("Mn", "Me", "Mc", "Cf")
+    ).translate(_HOMOGLYPH_TRANS)
 
 
 def _normalize_conflict_text(text: str) -> str:
     """Normalize line breaks, NFKD + Mn/Me/Mc/Cf invisible chars, homoglyphs, and safe inline HTML tags."""
-    if "&" in text:
-        text = html.unescape(text)
-    norm = _LINE_BREAK_RE.sub("\n", text)
-    if not norm.isascii():
-        norm = "".join(
-            ch for ch in unicodedata.normalize("NFKD", norm)
-            if ch not in _EXTRA_INVISIBLE_CHARS and unicodedata.category(ch) not in ("Mn", "Me", "Mc", "Cf")
-        ).translate(_HOMOGLYPH_TRANS)
-    if "<" in norm:
-        norm = _strip_safe_html_inline_tags(norm)
-    return norm
+    norm = _normalize_pre_html(text)
+    return _strip_safe_html_inline_tags(norm) if "<" in norm else norm
 
 
 def _has_unclosed_html_tag_conflict(norm: str, *, line_only: bool) -> bool:
@@ -783,43 +798,37 @@ def _line_has_outside_rejection_conflict(line: str) -> bool:
     return False
 
 
+def _iter_html_normalized_variants(text: str, *, include_spaced_unknown: bool = False):
+    norm_pre = _normalize_pre_html(text)
+    if "<" not in norm_pre:
+        yield norm_pre
+        return
+    norm, saw_block, saw_unknown = _strip_html_tags_core(norm_pre)
+    yield norm
+    if saw_block or saw_unknown:
+        norm_inline = _strip_safe_html_inline_tags(norm_pre, block_replacement=" ", strip_unknown=True)
+        if norm_inline != norm:
+            yield norm_inline
+        if include_spaced_unknown and saw_unknown:
+            norm_spaced = _strip_safe_html_inline_tags(norm_pre, block_replacement=" ", strip_unknown=True, unknown_replacement=" ")
+            if norm_spaced != norm_inline and norm_spaced != norm:
+                yield norm_spaced
+
+
 def has_outside_body_rejection_conflict(outside_text: str) -> bool:
     """Linear-time line-by-line detector for rejection declarations outside an APPROVE block."""
     if not outside_text:
         return False
-    if "&" in outside_text:
-        outside_text = html.unescape(outside_text)
-    if outside_text.isascii():
-        norm_pre_html = (
-            _LINE_BREAK_RE.sub("\n", outside_text)
-            if _ASCII_NON_LF_LB_RE.search(outside_text) is not None
-            else outside_text
-        )
-    else:
-        norm_pre_html = _LINE_BREAK_RE.sub("\n", outside_text)
-        norm_pre_html = "".join(
-            ch for ch in unicodedata.normalize("NFKD", norm_pre_html)
-            if ch not in _EXTRA_INVISIBLE_CHARS and unicodedata.category(ch) not in ("Mn", "Me", "Mc", "Cf")
-        ).translate(_HOMOGLYPH_TRANS)
-    if "<" in norm_pre_html:
-        norm = _strip_safe_html_inline_tags(norm_pre_html)
-        if "<" in norm and _has_unclosed_html_tag_conflict(norm, line_only=False):
+    for idx, norm in enumerate(_iter_html_normalized_variants(outside_text, include_spaced_unknown=True)):
+        if idx == 0 and "<" in norm and _has_unclosed_html_tag_conflict(norm, line_only=False):
             return True
-    else:
-        norm = norm_pre_html
-    if (":" in norm or "：" in norm) and _OWNER_JSON_CONFLICT_RE.search(norm) is not None:
-        return True
-    for line in norm.splitlines():
-        if _line_has_outside_rejection_conflict(line):
+        if (":" in norm or "：" in norm) and _OWNER_JSON_CONFLICT_RE.search(norm) is not None:
             return True
-    if "<" in norm_pre_html:
-        norm_inline = _strip_safe_html_inline_tags(norm_pre_html, block_replacement=" ", strip_unknown=True)
-        if norm_inline != norm:
-            if (":" in norm_inline or "：" in norm_inline) and _OWNER_JSON_CONFLICT_RE.search(norm_inline) is not None:
-                return True
-            for line in norm_inline.splitlines():
-                if _line_has_outside_rejection_conflict(line):
-                    return True
+        if (
+            ("*" in norm or "_" in norm or "~" in norm or "`" in norm or _CONFLICT_LINE_PREFILTER_RE.search(norm) is not None)
+            and any(line and _line_has_outside_rejection_conflict(line) for line in norm.splitlines())
+        ):
+            return True
     return False
 
 
@@ -827,11 +836,8 @@ def _has_outside_backtick_verdict_line_conflict(outside_text: str) -> bool:
     """Detect anchored verdict/status lines wrapped in inline backticks (e.g. `` `Verdict`: `REJECT` ``)."""
     if not outside_text or "`" not in outside_text:
         return False
-    norm = _normalize_conflict_text(outside_text)
-    for line in norm.splitlines():
-        if "`" not in line or (":" not in line and "：" not in line):
-            continue
-        plain = _strip_markdown_emphasis(line)
-        if _line_has_backtick_verdict_conflict(plain):
-            return True
-    return False
+    return any(
+        "`" in line and (":" in line or "：" in line) and _line_has_backtick_verdict_conflict(_strip_markdown_emphasis(line))
+        for norm in _iter_html_normalized_variants(outside_text)
+        for line in norm.splitlines()
+    )
