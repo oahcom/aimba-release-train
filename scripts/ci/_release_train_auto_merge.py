@@ -68,6 +68,7 @@ from scripts.ci._release_train_integration_helpers import (
 from scripts.ci._release_train_owner_gate_concurrency import _GITHUB_WRITE_LOCK
 from scripts.ci._release_train_diff_fingerprint import (
     check_pr_receipt_inheritance,
+    parse_trusted_receipts,
 )
 from scripts.ci._release_train_pr_owner_gate_gh import RELEASE_BRANCH_RE, _normalize_graphql_pr
 from scripts.ci.gh_transient_retry import (
@@ -560,8 +561,6 @@ def _fetch_and_verify_live_comments(
     items = list(refreshed)
     if any(not isinstance(item, Mapping) for item in items):
         return None, _refuse(pr_number, head_sha, f"{stage} returned non-mapping comment item")
-
-    from scripts.ci.release_train_pr_owner_gate import parse_trusted_receipts
 
     receipts = parse_trusted_receipts(items, trusted_logins=trusted_logins)
     if not receipts:

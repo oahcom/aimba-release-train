@@ -222,6 +222,14 @@ def resolve_trusted_logins(trusted_logins: Sequence[str] | None = None) -> froze
     return frozenset(x.lower() for x in DEFAULT_TRUSTED_LOGINS) | extra
 
 
+def _comment_author_login(item: Mapping[str, Any]) -> str:
+    for key in ("author", "user"):
+        obj = item.get(key)
+        if isinstance(obj, Mapping):
+            return str(obj.get("login") or "").strip().lower()
+    return str(item.get("author_login") or "").strip().lower()
+
+
 def is_eligible_release_pr(
     pr: Mapping[str, Any],
     *,
@@ -229,7 +237,6 @@ def is_eligible_release_pr(
     trusted_logins: frozenset[str] | None = None,
 ) -> bool:
     from scripts.ci._release_train_integration_helpers import _is_valid_release_branch_date
-    from scripts.ci._release_train_owner_gate_state import _comment_author_login
 
     if bool(pr.get("isDraft") or pr.get("draft")):
         return False
@@ -254,8 +261,6 @@ def has_explicit_retry_trigger(
     after_receipt: Any,
     trusted_logins: frozenset[str],
 ) -> bool:
-    from scripts.ci._release_train_owner_gate_state import _comment_author_login
-
     labels = {
         str(lbl.get("name") if isinstance(lbl, Mapping) else lbl).strip().lower()
         for lbl in (pr.get("labels") or ())
