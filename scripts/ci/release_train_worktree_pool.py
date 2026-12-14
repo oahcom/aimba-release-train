@@ -243,6 +243,20 @@ class CleanupWAL:
                 self._remote_branches.pop(branch, None)
                 self._flush_locked()
 
+    def record_tmp_dir(self, tmp_dir: Path | str) -> None:
+        norm = str(tmp_dir or "").strip()
+        if not norm:
+            raise ValueError("invalid WAL tmp_dir: empty")
+        with self._lock:
+            self.tmp_dir = norm
+            self._flush_locked()
+
+    def clear_tmp_dir(self) -> None:
+        with self._lock:
+            if self.tmp_dir:
+                self.tmp_dir = ""
+                self._flush_locked()
+
     def finalize_if_empty(self) -> bool:
         with self._lock:
             if self._worktree_paths or self._remote_branches:
@@ -569,13 +583,19 @@ def enter_cycle_signal_guard_and_gc(release_guard: Any, lock_path: Path, batch_s
     try:
         sc = load_split_execution_config(explicit_batch_size=max(1, min(128, int(batch_size))))
         budget = sc.shutdown_cleanup_budget_seconds
-    except ValueError:
+    except ValueError as exc:
+        print(
+            f"WARNING: malformed split/shutdown config (falling back to 24.0s cleanup budget): {exc}",
+            file=sys.stderr,
+            flush=True,
+        )
         budget = 24.0
     release_guard.enter_context(ShutdownSignalGuard(cleanup_budget_seconds=budget))
     gc_rep = prune_orphaned_worktrees_and_tmp(resolve_pending_cleanup_dir(lock_file=lock_path))
     print(
         f"[turbo] event=startup_gc_done processed_wals={gc_rep.processed_wals} "
         f"removed_worktrees={len(gc_rep.removed_worktrees)} "
+        f"removed_tmp_dirs={len(gc_rep.removed_tmp_dirs)} "
         f"deleted_remote_branches={len(gc_rep.deleted_remote_branches)} "
         f"failed={len(gc_rep.failed_items)}",
         file=sys.stderr,

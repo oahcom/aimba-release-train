@@ -18,11 +18,29 @@ sys.modules.setdefault("scripts.ci._release_train_turbo_helpers", sys.modules[__
 
 BASELINE_DIGEST_MAX_AGE_SECONDS = 3600
 _HEAD_SHA_RE = re.compile(r"(?im)\bhead_sha\s*[:=]\s*`?([0-9a-f]{40})`?")
+_LOCK_CONTENTION_ERROR_TYPES = frozenset({
+    "LockContentionError",
+    "LockTimeoutError",
+})
 _LOCK_CONTENTION_RE = re.compile(
     r"\b(?:"
     r"lock(?:[_\s]*file)?s?[_\s]+(?:(?:is|are)\s+)?(?:already\s+)?(?:held|contention|busy|contended|timeout|unavailable)"
     r"|(?:held|busy|contended)\s+lock(?:[_\s]*file)?s?"
     r")\b"
+)
+_LOCK_CONTENTION_PATTERNS = (
+    _LOCK_CONTENTION_RE,
+    re.compile(
+        r"(?:^|[\s;,(])(?:contention|busy)\s+(?:on|for)\s+(?:the\s+)?"
+        r"(?:(?:repo|release\s+train|attempt\s+state|file|flock)\s+)?lock(?=$|[\s;,):.\]])"
+    ),
+    re.compile(
+        r"(?:^|[\s;,(])(?:waiting\s+for|failed\s+to\s+acquire|unable\s+to\s+acquire|"
+        r"cannot\s+acquire|could\s+not\s+acquire)\s+(?:the\s+)?"
+        r"(?:(?:repo|release\s+train|attempt\s+state|file|flock)\s+)?lock(?=$|[\s;,):.\]])"
+    ),
+    re.compile(r"(?:^|[\s;,(])release\s+train\s+lock\s+\S+\s+held(?=$|[\s;,):.\]])"),
+    re.compile(r"(?:^|[\s;,(])another\s+release\s+train\s+is\s+already\s+running(?=$|[\s;,):.\(])"),
 )
 
 
@@ -143,6 +161,19 @@ def _is_transient_ejection(item: Any) -> bool:
     return isinstance(item, Mapping) and bool(item.get("transient"))
 
 
+def _is_lock_contention_signal(
+    reason_l: str,
+    *,
+    error_type: str = "",
+    ejected: Sequence[Any] = (),
+) -> bool:
+    if error_type in _LOCK_CONTENTION_ERROR_TYPES:
+        return True
+    if ejected or not reason_l:
+        return False
+    return any(pattern.search(reason_l) for pattern in _LOCK_CONTENTION_PATTERNS)
+
+
 def _classify_blocked_outcome(
     reason_l: str,
     ejected: Sequence[Any],
@@ -188,7 +219,7 @@ def classify_retry_outcome_impl(
     reason_l = str(blocking_reason or "").lower()
     if norm_status == "idle":
         return "idle", 120, "none"
-    if _LOCK_CONTENTION_RE.search(reason_l):
+    if _is_lock_contention_signal(reason_l, error_type=error_type, ejected=ejected):
         return "blocked_transient", 60, "lock_contention"
     if norm_status in ("failed", "aborted", "interrupted"):
         return "fatal", 60, "infra_error"

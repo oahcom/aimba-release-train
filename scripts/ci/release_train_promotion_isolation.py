@@ -25,17 +25,13 @@ from release_train_owner_rejection import (
 )
 from release_train_selection import bisect_batch
 try:
-    from scripts.ci._release_train_parallel_split import (
-        SpeculativeState,
-        run_parallel_disjoint_splits,
-    )
+    from scripts.ci._release_train_parallel_split import SpeculativeState, run_parallel_disjoint_splits
+    from scripts.ci._release_train_promotion_isolation_helpers import invoke_verify_candidate_ci, resolve_active_cancel_event
     from scripts.ci.release_train_split_config import SplitExecutionConfig
     from scripts.ci.release_train_worktree_pool import WorktreePool
 except ImportError:  # pragma: no cover
-    from _release_train_parallel_split import (  # type: ignore[no-redef]
-        SpeculativeState,
-        run_parallel_disjoint_splits,
-    )
+    from _release_train_parallel_split import SpeculativeState, run_parallel_disjoint_splits  # type: ignore[no-redef]
+    from _release_train_promotion_isolation_helpers import invoke_verify_candidate_ci, resolve_active_cancel_event  # type: ignore[no-redef]
     from release_train_split_config import SplitExecutionConfig  # type: ignore[no-redef]
     from release_train_worktree_pool import WorktreePool  # type: ignore[no-redef]
 
@@ -304,6 +300,8 @@ def _probe_promotion_subset(
     conflict_shas: Set[str],
     conflict_prs: Set[int],
     convergence_ref: Optional[str] = None,
+    lane_id: str = "",
+    cancel_event: Optional[Any] = None,
 ) -> Tuple[bool, List[str], Optional[str]]:
     """Replay or fast-forward a candidate subset on staging_branch and run CI verification."""
     replay_ok, replay_reasons, cand_sha = _replay_subset_locally(
@@ -319,7 +317,9 @@ def _probe_promotion_subset(
     if not replay_ok or not cand_sha:
         return False, replay_reasons, None
 
-    ok, ci_reasons = verify_candidate_ci(cand_sha, subset)
+    ok, ci_reasons = invoke_verify_candidate_ci(
+        verify_candidate_ci, cand_sha, subset, lane_id=lane_id, cancel_event=cancel_event,
+    )
     if not ok and _is_ci_queue_timeout(ci_reasons or ()):
         raise CIQueueTimeoutError(
             f"Fail-Closed CI queue/pending timeout for {cand_sha[:12]} (skipping bisection): "
@@ -434,7 +434,12 @@ def _run_chunk_bisect_and_verify(
             key=lambda c: orig_order.get((c.pr_number, c.sha.lower()), total_candidates),
         )
 
-    def _probe_units(unit_subset: Sequence[Tuple[Any, ...]]) -> Tuple[bool, List[str], Optional[str]]:
+    def _probe_units(
+        unit_subset: Sequence[Tuple[Any, ...]],
+        *,
+        lane_id: str = "",
+        cancel_event: Optional[Any] = None,
+    ) -> Tuple[bool, List[str], Optional[str]]:
         return _probe_promotion_subset(
             _flatten_units(unit_subset),
             repo_dir=repo_dir,
@@ -445,6 +450,8 @@ def _run_chunk_bisect_and_verify(
             conflict_shas=conflict_shas,
             conflict_prs=conflict_prs,
             convergence_ref=convergence_ref,
+            lane_id=lane_id,
+            cancel_event=cancel_event,
         )
 
     prescreened_units, pre_ejected = _prescreen_chunk_replay_conflicts(
@@ -473,7 +480,9 @@ def _run_chunk_bisect_and_verify(
     )
     if use_parallel and split_config is not None and worktree_pool is not None:
         if spec_state is not None and spec_state.should_speculate_full_chunk(len(prescreened_units)):
-            spec_ok, _spec_reasons, spec_sha = _probe_units(prescreened_units)
+            spec_ok, _spec_reasons, spec_sha = _probe_units(
+                prescreened_units, lane_id="speculative", cancel_event=resolve_active_cancel_event(),
+            )
             if spec_ok and spec_sha:
                 spec_state.on_speculative_green()
                 _checkout_reset_staging(repo_dir, staging_branch, spec_sha)

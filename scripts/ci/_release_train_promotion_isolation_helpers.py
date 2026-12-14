@@ -1,7 +1,51 @@
 """Private stdlib-only helpers for release_train_promotion_isolation."""
 from __future__ import annotations
 
+import inspect
+import threading
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+
+
+def resolve_active_cancel_event() -> threading.Event:
+    """Return the active signal guard's cancel_event, or a fresh Event if none is active."""
+    try:
+        from scripts.ci.release_train_signal_guard import get_active_signal_guard
+    except ImportError:  # pragma: no cover
+        from release_train_signal_guard import get_active_signal_guard  # type: ignore[no-redef]
+    guard = get_active_signal_guard()
+    if guard is not None:
+        return guard.cancel_event
+    return threading.Event()
+
+
+def invoke_verify_candidate_ci(
+    verify_candidate_ci: Callable[..., Tuple[bool, List[str]]],
+    cand_sha: str,
+    subset: Sequence[Any],
+    *,
+    lane_id: str = "",
+    cancel_event: Optional[threading.Event] = None,
+) -> Tuple[bool, List[str]]:
+    """Invoke verify_candidate_ci forwarding lane_id/cancel_event only when accepted."""
+    kwargs: Dict[str, Any] = {}
+    if lane_id or cancel_event is not None:
+        try:
+            params = inspect.signature(verify_candidate_ci).parameters
+            has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            if lane_id and ("lane_id" in params or has_varkw):
+                kwargs["lane_id"] = lane_id
+            if cancel_event is not None and ("cancel_event" in params or has_varkw):
+                kwargs["cancel_event"] = cancel_event
+        except (TypeError, ValueError):
+            pass
+    if kwargs:
+        try:
+            return verify_candidate_ci(cand_sha, subset, **kwargs)
+        except TypeError as exc:
+            msg = str(exc)
+            if "lane_id" not in msg and "cancel_event" not in msg:
+                raise
+    return verify_candidate_ci(cand_sha, subset)
 
 
 def check_ff_convergence_conflicts(
@@ -64,6 +108,23 @@ def classify_owner_non_approval(
     rejected_owners = getattr(approval_decision, "rejected_owners", ()) or ()
     raw_rejected_prs = getattr(approval_decision, "rejected_prs", ()) or ()
     is_explicit_batch_block = bool(getattr(approval_decision, "batch_block", False))
+    if (
+        getattr(approval_decision, "is_bug", False)
+        or str(getattr(approval_decision, "verdict", "") or "").strip().upper() == "UNKNOWN"
+    ):
+        extra_diags = [*diagnostics]
+        if is_explicit_batch_block:
+            extra_diags.append("owner_batch_block")
+        extra_diags.append("owner_approval_denied")
+        early = unpromoted_result_fn(
+            main_before=main_before,
+            today_branch=today_branch,
+            skipped_idempotent=skipped_idempotent,
+            all_ejected=all_ejected,
+            diagnostics=extra_diags,
+            owner_rejection_metadata=owner_rejection_metadata,
+        )
+        return early, (), rejected_owners
     if not rejected_owners and not raw_rejected_prs and not is_explicit_batch_block:
         early = unpromoted_result_fn(
             main_before=main_before,
