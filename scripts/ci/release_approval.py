@@ -108,7 +108,6 @@ except ImportError:
 try:
     from scripts.ci._release_approval_verdict import (
         _OWNER_BODY_CONFLICT_RE,
-        _OWNER_OUTSIDE_BODY_CONFLICT_RE,
         ApprovalGateDecision,
         OwnerApproval,
         VALID_TRI_STATE_VERDICTS,
@@ -123,12 +122,12 @@ try:
         classify_unknown_bug_code,
         classify_verdict,
         format_approval_blocking_reason,
+        has_outside_body_rejection_conflict,
         verify_all_owner_approvals,
     )
 except ImportError:
     from _release_approval_verdict import (  # type: ignore[no-redef]
         _OWNER_BODY_CONFLICT_RE,
-        _OWNER_OUTSIDE_BODY_CONFLICT_RE,
         ApprovalGateDecision,
         OwnerApproval,
         VALID_TRI_STATE_VERDICTS,
@@ -143,6 +142,7 @@ except ImportError:
         classify_unknown_bug_code,
         classify_verdict,
         format_approval_blocking_reason,
+        has_outside_body_rejection_conflict,
         verify_all_owner_approvals,
     )
 
@@ -778,7 +778,7 @@ def parse_owner_approval(
     chosen = parsed_blocks[-1]
     if chosen.verdict == "APPROVE":
         outside_text = auth_text if used_trailing_fence else APPROVAL_BLOCK_RE.sub("", auth_text)
-        if _OWNER_OUTSIDE_BODY_CONFLICT_RE.search(outside_text):
+        if has_outside_body_rejection_conflict(outside_text):
             return None, f"Owner {expected_owner}: conflicting rejection phrase in authoritative body"
     if require_eleven_questions:
         if used_trailing_fence and tf_match is not None:

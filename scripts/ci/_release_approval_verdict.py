@@ -511,60 +511,139 @@ def approval_decision_result_fields(approval_decision: Any) -> dict[str, Any]:
         "approval_bug_diagnostics": list(getattr(approval_decision, "bug_diagnostics", ()) or ()),
     }
 
-_LINE_PREFIX_RE = r"^[ \t#>*_-]*(?:\d+[.)][ \t]+[*_ \t]*)?"
+_REJECT_VERDICT_TOKENS_RE = r"REJECT(?:ED)?|ACCEPT_WITH_CHANGES|CHANGES_REQUESTED|REQUEST_CHANGES"
+_REJECT_STATUS_EXTENDED_TOKENS_RE = rf"{_REJECT_VERDICT_TOKENS_RE}|BLOCK(?:ED)?|FAIL(?:ED)?"
+_EN_DENY_APPROVAL_PHRASES_RE = (
+    r"(?:cannot|can['’]t|do[ \t]+not|don['’]t|unable[ \t]+to)[ \t]+approve|not[ \t]+approved"
+)
+_ZH_HARD_REJECT_TOKENS_RE = r"不予批准|不能批准|不予通过|拒绝合入|驳回发布"
+_ZH_EXPLICIT_REJECT_TOKENS_RE = rf"{_ZH_HARD_REJECT_TOKENS_RE}|拒绝批准|驳回"
+_ZH_LABEL_REJECT_TOKENS_RE = rf"{_ZH_EXPLICIT_REJECT_TOKENS_RE}|不批准|不通过|拒绝"
+_ZH_ADVERB_NO_LEAD_WS_RE = r"(?:(?:明确|正式|坚决|决定|特此|无法|暂|仍|依然|实在)[ \t]*)?"
+
+_ORDERED_LIST_PREFIX_RE = re.compile(r"^\d+[.)][ \t]+")
+_QUESTION_PREFIX_RE = re.compile(r"^Q\d{1,2}[*_]*[ \t]*[:：][ \t]*", re.IGNORECASE)
+_CLAUSE_SPLIT_RE = re.compile(r"[,，;；]")
+
 _VERDICT_LABEL_RE = (
     r"(?:(?:overall|final|release|review|approval|my|owner|official|preliminary|current|gate)[ \t_-]+)?"
-    r"(?:verdict|decision|conclusion)"
+    r"(?:verdict|decision|conclusion|recommendation)"
     r"|(?:overall|final|release|review|approval|my|owner|official|preliminary|current|gate)[ \t_-]+status"
+    r"|owner[ \t]+[a-k]"
     r"|最终裁决|最终结论|总体裁决|总体结论|整体裁决|整体结论|当前裁决|当前结论"
-    r"|本人裁决|本人结论|审批裁决|审批结论|审批意见|审批决定|裁决|结论"
+    r"|本人裁决|本人结论|审批裁决|审批结论|审批意见|审批决定|评审结论|裁决|结论|状态"
 )
 _LABEL_REJECT_VALUE_RE = (
-    r"(?:(?:REJECT(?:ED)?|ACCEPT_WITH_CHANGES|CHANGES_REQUESTED|REQUEST_CHANGES"
-    r"|BLOCK(?:ED)?|FAIL(?:ED)?|(?:do[ \t]+not|don['’]t|cannot|can['’]t|unable[ \t]+to)[ \t]+approve"
-    r"|not[ \t]+approved)\b"
-    r"|不予批准|不能批准|不予通过|不通过|不批准|拒绝合入|拒绝|驳回发布|驳回)"
+    rf"(?:(?:{_REJECT_STATUS_EXTENDED_TOKENS_RE}|{_EN_DENY_APPROVAL_PHRASES_RE})\b"
+    rf"|{_ZH_ADVERB_NO_LEAD_WS_RE}(?:{_ZH_LABEL_REJECT_TOKENS_RE}))"
 )
-_EN_SELF_REJECT_RE = (
-    rf"(?:{_LINE_PREFIX_RE}|(?<=[.!?。\n,;；:：])[ \t]*[*_]*)(?:I|We)[ \t]+"
-    r"(?:(?:cannot|can['’]t|do[ \t]+not|don['’]t|will[ \t]+not|won['’]t"
-    r"|am[ \t]+unable[ \t]+to|are[ \t]+unable[ \t]+to|must[ \t]+not)[ \t]+(?:explicitly[ \t]+)?approve\b"
-    r"|(?:(?:must|hereby|formally|explicitly)[ \t]+)?reject[ \t]+"
-    r"(?:(?:this|the)[ \t]+)?(?:pr|pull[ \t]+request|release|change|patch|commit|merge)\b)"
+_BARE_STATUS_REJECT_VALUE_RE = (
+    rf"(?:(?:{_REJECT_VERDICT_TOKENS_RE}|{_EN_DENY_APPROVAL_PHRASES_RE})\b"
+    rf"|{_ZH_EXPLICIT_REJECT_TOKENS_RE}|不批准|不通过)"
 )
-_ZH_ADVERB_OPT_RE = r"[ \t]*(?:(?:明确|正式|坚决|决定|特此|无法|暂|仍|依然|实在)[ \t]*)?"
-_ZH_REJECT_VERB_RE = r"(?:不予批准|不能批准|不予通过|拒绝合入|驳回发布|拒绝批准|驳回)"
-_ZH_SELF_REJECT_RE = (
-    rf"(?:{_LINE_PREFIX_RE}|(?<=[。！？\n，,；;:：])[ \t]*[*_]*)(?:本人|我|本[ \t]*owner){_ZH_ADVERB_OPT_RE}{_ZH_REJECT_VERB_RE}"
-    rf"|(?:{_LINE_PREFIX_RE}|(?<=[。！？\n])[ \t]*[*_]*)owner[ \t]+[a-k]\b"
-    rf"(?:[*_ \t]*[:：][*_ \t]*(?:{_LABEL_REJECT_VALUE_RE}|{_ZH_ADVERB_OPT_RE}{_ZH_REJECT_VERB_RE})"
-    rf"|{_ZH_ADVERB_OPT_RE}{_ZH_REJECT_VERB_RE})"
+
+_LINE_LABEL_REJECT_RE = re.compile(
+    rf"^(?:{_VERDICT_LABEL_RE})[*_ \t]*[:：][*_ \t]*{_LABEL_REJECT_VALUE_RE}",
+    re.IGNORECASE,
 )
-_EXPLICIT_REJECT_TAIL_RE = (
-    r"(?:[*_ \t]*(?:$|[.!?;,。！？；，:：—–-])"
-    r"|[*_ \t]+(?:(?:this|the)[ \t]+(?:pr|pull[ \t]+request|release|change|patch|commit|merge)\b"
-    r"|pr\b|pull[ \t]+request\b|due[ \t]+to\b|because\b))"
+_LINE_BARE_STATUS_REJECT_RE = re.compile(
+    rf"^status[*_ \t]*[:：][*_ \t]*{_BARE_STATUS_REJECT_VALUE_RE}",
+    re.IGNORECASE,
 )
-_LINE_EXPLICIT_REJECT_RE = (
-    rf"{_LINE_PREFIX_RE}"
-    rf"(?:(?:REJECT(?:ED)?|NOT[ \t]+APPROVED)\b{_EXPLICIT_REJECT_TAIL_RE}"
-    r"|(?:ACCEPT_WITH_CHANGES|CHANGES_REQUESTED|REQUEST_CHANGES"
-    r"|CANNOT[ \t]+APPROVE|DO[ \t]+NOT[ \t]+APPROVE|DON['’]T[ \t]+APPROVE"
-    r"|UNABLE[ \t]+TO[ \t]+APPROVE)\b"
-    r"|不予批准|不能批准|不予通过|拒绝合入|驳回发布)"
+
+_EN_EXPLICIT_REJECT_TAIL_RE = (
+    r"[*_]*(?:[ \t]*(?:$|[.!?;,。！？；，:：—–-])"
+    r"|[ \t]+(?:(?:on[ \t]+)?(?:(?:this|the)[ \t]+)?(?:pr\b|pull[ \t]+request\b|release\b|change\b|patch\b|commit\b|merge\b)"
+    r"|due[ \t]+to\b|because\b|for[ \t]+(?:this|the)\b))"
+)
+_ZH_EXPLICIT_REJECT_TAIL_RE = (
+    r"[*_]*(?:[ \t]*(?:$|[.!?;,。！？；，:：—–-])"
+    r"|[ \t]*(?:(?:此|该|本|此次|本次|当前)[ \t]*(?:pr\b|pull[ \t]+request\b|发布|变更|合入|版本)?))"
+)
+
+_EN_FIRST_PERSON_REJECT_RE = re.compile(
+    r"^(?:I|We)"
+    r"(?:[ \t]+(?:(?:cannot|can['’]t|will[ \t]+not|won['’]t|do[ \t]+not|don['’]t|must[ \t]+not"
+    r"|refuse[ \t]+to|decline[ \t]+to|(?:am|are)[ \t]+unable[ \t]+to)[ \t]+(?:explicitly[ \t]+)?approve"
+    r"|(?:(?:must|hereby|formally|explicitly)[ \t]+)?(?:reject|request[ \t]+changes)"
+    r"|(?:am|are)[ \t]+rejecting)"
+    r"|['’](?:m|re)[ \t]+(?:unable[ \t]+to[ \t]+(?:explicitly[ \t]+)?approve|rejecting))\b"
+    rf"{_EN_EXPLICIT_REJECT_TAIL_RE}",
+    re.IGNORECASE,
+)
+_EN_SUBJECT_REJECT_RE = re.compile(
+    r"^(?:this|the)[ \t]+(?:pr|pull[ \t]+request|release|change)\b[ \t]+"
+    r"(?:is[ \t]+(?:not[ \t]+approved|rejected)|(?:cannot|can['’]t)[ \t]+be[ \t]+approved)\b",
+    re.IGNORECASE,
+)
+_ZH_FIRST_PERSON_REJECT_RE = re.compile(
+    rf"^(?:本人|我们|我|本[ \t]*owner)[ \t]*{_ZH_ADVERB_NO_LEAD_WS_RE}"
+    rf"(?:无法批准|无法通过|无法合入|{_ZH_EXPLICIT_REJECT_TOKENS_RE}|不批准|不通过"
+    r"|拒绝[ \t]*(?:(?:此|该|本|此次|本次|当前)|pr\b|pull[ \t]+request\b|发布))",
+    re.IGNORECASE,
+)
+_OWNER_SUBJECT_REJECT_RE = re.compile(
+    rf"^owner[ \t]+[a-k]\b"
+    rf"(?:[ \t]*{_ZH_ADVERB_NO_LEAD_WS_RE}(?:无法批准|无法通过|无法合入|{_ZH_EXPLICIT_REJECT_TOKENS_RE}|不批准|不通过){_ZH_EXPLICIT_REJECT_TAIL_RE}"
+    r"|[ \t]+(?:(?:cannot|can['’]t|will[ \t]+not|won['’]t|do[ \t]+not|don['’]t|refuses?[ \t]+to|declines?[ \t]+to"
+    rf"|is[ \t]+unable[ \t]+to)[ \t]+approve|(?:rejects?|requests?[ \t]+changes))\b{_EN_EXPLICIT_REJECT_TAIL_RE})",
+    re.IGNORECASE,
+)
+_LINE_EXPLICIT_REJECT_RE = re.compile(
+    rf"^(?:(?:{_REJECT_VERDICT_TOKENS_RE}|{_EN_DENY_APPROVAL_PHRASES_RE})\b{_EN_EXPLICIT_REJECT_TAIL_RE}"
+    rf"|(?:{_ZH_EXPLICIT_REJECT_TOKENS_RE}){_ZH_EXPLICIT_REJECT_TAIL_RE})",
+    re.IGNORECASE,
 )
 
 _OWNER_BODY_CONFLICT_RE = re.compile(
-    r"(?:^[ \t#>*_-]*(?:final[ \t_-]+verdict|verdict|decision|status|conclusion|最终裁决|裁决|结论)[*_ \t]*[:：][*_ \t]*(?:REJECT(?:ED)?|ACCEPT_WITH_CHANGES|CHANGES_REQUESTED|REQUEST_CHANGES|BLOCK(?:ED)?|FAIL(?:ED)?)\b"
-    r"|\b(?:cannot\s+approve|do\s+not\s+approve|don['’]t\s+approve|not\s+approved|unable\s+to\s+approve|accept_with_changes|changes_requested|request_changes)\b"
-    r"|不予批准|不能批准|不予通过|拒绝合入|驳回发布)",
+    rf"(?:^[ \t#>*_-]*(?:final[ \t_-]+verdict|verdict|decision|status|conclusion|最终裁决|裁决|结论)[*_ \t]*[:：][*_ \t]*(?:{_REJECT_STATUS_EXTENDED_TOKENS_RE})\b"
+    rf"|\b(?:{_EN_DENY_APPROVAL_PHRASES_RE}|accept_with_changes|changes_requested|request_changes)\b"
+    rf"|{_ZH_HARD_REJECT_TOKENS_RE})",
     re.IGNORECASE | re.MULTILINE,
 )
 
-_OWNER_OUTSIDE_BODY_CONFLICT_RE = re.compile(
-    rf"(?:{_LINE_PREFIX_RE}(?:{_VERDICT_LABEL_RE})[*_ \t]*[:：][*_ \t]*{_LABEL_REJECT_VALUE_RE}"
-    rf"|{_EN_SELF_REJECT_RE}"
-    rf"|{_ZH_SELF_REJECT_RE}"
-    rf"|{_LINE_EXPLICIT_REJECT_RE})",
-    re.IGNORECASE | re.MULTILINE,
-)
+
+def _strip_outside_line_prefix(line: str) -> str:
+    """Deterministically strip leading markdown/list/question markers in O(N) time."""
+    s = line.lstrip(" \t#>*_-")
+    m_ord = _ORDERED_LIST_PREFIX_RE.match(s)
+    if m_ord is not None:
+        s = s[m_ord.end():].lstrip(" \t*_")
+    m_q = _QUESTION_PREFIX_RE.match(s)
+    if m_q is not None:
+        s = s[m_q.end():].lstrip(" \t*_")
+    return s
+
+
+def _line_has_outside_rejection_conflict(line: str) -> bool:
+    """Evaluate a single authoritative outside-block line with anchored O(N) rules."""
+    s = _strip_outside_line_prefix(line)
+    if not s:
+        return False
+    if _LINE_LABEL_REJECT_RE.match(s) or _LINE_BARE_STATUS_REJECT_RE.match(s):
+        return True
+    if (
+        _EN_FIRST_PERSON_REJECT_RE.match(s)
+        or _EN_SUBJECT_REJECT_RE.match(s)
+        or _ZH_FIRST_PERSON_REJECT_RE.match(s)
+        or _OWNER_SUBJECT_REJECT_RE.match(s)
+    ):
+        return True
+    if _LINE_EXPLICIT_REJECT_RE.match(s):
+        return True
+    if any(sep in s for sep in (",", "，", ";", "；")):
+        for clause in _CLAUSE_SPLIT_RE.split(s)[1:]:
+            c = clause.lstrip(" \t*_")
+            if c and (_EN_FIRST_PERSON_REJECT_RE.match(c) or _ZH_FIRST_PERSON_REJECT_RE.match(c)):
+                return True
+    return False
+
+
+def has_outside_body_rejection_conflict(outside_text: str) -> bool:
+    """Linear-time line-by-line detector for rejection declarations outside an APPROVE block."""
+    if not outside_text:
+        return False
+    for line in outside_text.splitlines():
+        if _line_has_outside_rejection_conflict(line):
+            return True
+    return False

@@ -972,6 +972,11 @@ class ReleaseApprovalTestCase(unittest.TestCase):
             "Q9: Test coverage:\n- Reject paths in parser were audited and verified.",
             "Q2: Gate behavior:\n- Not approved PRs cannot enter the release branch.",
             "Q7: Retry policy:\n- status: failed checks trigger backoff",
+            "Q3: 边界回归:\n- 不能批准旧 SHA 的回归用例已验证通过。",
+            "Q6: 状态机覆盖:\n- Changes_requested 状态在三态解析中被正确区分。",
+            "Q9: Unit coverage:\n- Cannot approve stale SHA case is covered by unit test.",
+            "Q3: 已核查门禁。Owner B 驳回旧 SHA 的路径已覆盖测试。",
+            "Q4: Checked fallback: we cannot approve stale SHAs in the old gate, verified fixed.",
         ):
             with self.subTest(subbullet_case=subbullet_case):
                 subbullet_body = (
@@ -1051,6 +1056,33 @@ class ReleaseApprovalTestCase(unittest.TestCase):
             "Approval Status: BLOCKED",
             "Gate Status: FAIL",
             "Overall Status: REJECTED",
+            "Status: REJECT",
+            "Status: REQUEST_CHANGES",
+            "Status: CHANGES_REQUESTED",
+            "Q11: Verdict: REJECT",
+            "Q11: 最终裁决：不予批准",
+            "Q11: REQUEST_CHANGES",
+            "Q11: REJECT",
+            "Q11: Cannot approve this PR.",
+            "Q11: Owner B: REJECT",
+            "Q11: **Verdict**: REJECT",
+            "Q11: Status: REJECT",
+            "Q11: I cannot approve this PR.",
+            "Q11: 本人不予批准此 PR。",
+            "Q11: 不予批准：缺少测试",
+            "我无法批准此 PR。",
+            "本人无法批准此发布。",
+            "本人不批准此 PR。",
+            "我不通过此次发布。",
+            "本人拒绝此 PR。",
+            "Owner B 不通过",
+            "I'm unable to approve this PR.",
+            "We're unable to approve this release.",
+            "I request changes on this PR.",
+            "I am rejecting this PR.",
+            "This PR is not approved.",
+            "This PR cannot be approved.",
+            "This release is rejected.",
         ):
             with self.subTest(prefix=prefix):
                 parsed, reason = ra.parse_owner_approval(
@@ -1084,11 +1116,15 @@ class ReleaseApprovalTestCase(unittest.TestCase):
             ("20k_spaces", " " * 20000),
             ("20k_newlines", "\n" * 20000),
             ("10k_space_newlines", " \n" * 10000),
+            ("ordered_list_20k_spaces", "1. " + " " * 20000 + "X"),
+            ("ordered_list_20k_tabs", "1.\t" + "\t" * 20000 + "X"),
+            ("owner_colon_20k_spaces", "Owner B:" + " " * 20000 + "X"),
+            ("owner_colon_star_20k_spaces", "Owner B: *" + " " * 20000 + "X"),
         ):
             with self.subTest(payload=label):
                 t0 = time.monotonic()
                 self.assertIsNone(ra._OWNER_BODY_CONFLICT_RE.search(payload))
-                self.assertIsNone(ra._OWNER_OUTSIDE_BODY_CONFLICT_RE.search(payload))
+                self.assertFalse(ra.has_outside_body_rejection_conflict(payload))
                 parsed, reason = ra.parse_owner_approval(
                     f"{payload}\n\n"
                     "AIMBA_RELEASE_APPROVAL:\n"
@@ -1104,7 +1140,7 @@ class ReleaseApprovalTestCase(unittest.TestCase):
                     require_expected_session_id=True,
                 )
                 elapsed = time.monotonic() - t0
-                self.assertLess(elapsed, 0.5, f"ReDoS regression ({label}): took {elapsed:.3f}s")
+                self.assertLess(elapsed, 0.1, f"ReDoS regression ({label}): took {elapsed:.3f}s")
                 self.assertIsNotNone(parsed, reason)
                 assert parsed is not None
                 self.assertEqual(parsed.verdict, "APPROVE")
