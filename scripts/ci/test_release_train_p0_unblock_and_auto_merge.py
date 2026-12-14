@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import inspect
 import io
 import json
 import os
@@ -347,6 +348,7 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
             env={},
             session_verifier=_ok_session_verifier,
             get_pr_fn=lambda _r, _n: dict(pr),
+            get_comments_fn=lambda _r, _n: list(comments),
             get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
             run_merge_fn=_fake_merge,
         )
@@ -400,6 +402,7 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
                 env={},
                 session_verifier=None,
                 get_pr_fn=lambda _r, _n: dict(pr),
+                get_comments_fn=lambda _r, _n: list(comments),
                 get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
                 run_merge_fn=lambda cmd, **_kw: merge_calls.append(cmd),
             )
@@ -419,6 +422,7 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
                 env={},
                 session_verifier=lambda _ev, _sha: (False, "sqlite receipt missing"),
                 get_pr_fn=lambda _r, _n: dict(pr),
+                get_comments_fn=lambda _r, _n: list(comments),
                 get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
                 run_merge_fn=lambda cmd, **_kw: merge_calls.append(cmd),
             )
@@ -431,17 +435,19 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
 
         # Missing createdAt must Fail-Closed (never silently downgrade to V1)
         pr_no_ts = _make_ready_pr(3120, created_at="")
+        v1_comments = [_forged_v1_review_evidence_comment(), _valid_owner_gate_receipt_comment()]
         with contextlib.redirect_stderr(io.StringIO()):
             res_no_ts = auto_merge.maybe_auto_squash_merge(
                 REPO,
                 pr_no_ts,
-                comments=[_forged_v1_review_evidence_comment(), _valid_owner_gate_receipt_comment()],
+                comments=v1_comments,
                 active_release_branch=BRANCH,
                 trusted_logins=TRUSTED,
                 required_checks=REQUIRED_CHECKS,
                 env={},
                 session_verifier=_ok_session_verifier,
                 get_pr_fn=lambda _r, _n: dict(pr_no_ts),
+                get_comments_fn=lambda _r, _n: list(v1_comments),
                 get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
                 run_merge_fn=lambda cmd, **_kw: merge_calls.append(cmd),
             )
@@ -454,13 +460,14 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
             res_v1 = auto_merge.maybe_auto_squash_merge(
                 REPO,
                 pr_v1_ev,
-                comments=[_forged_v1_review_evidence_comment(), _valid_owner_gate_receipt_comment()],
+                comments=v1_comments,
                 active_release_branch=BRANCH,
                 trusted_logins=TRUSTED,
                 required_checks=REQUIRED_CHECKS,
                 env={},
                 session_verifier=_ok_session_verifier,
                 get_pr_fn=lambda _r, _n: dict(pr_v1_ev),
+                get_comments_fn=lambda _r, _n: list(v1_comments),
                 get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
                 run_merge_fn=lambda cmd, **_kw: merge_calls.append(cmd),
             )
@@ -499,6 +506,7 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
                     env={},
                     session_verifier=_ok_session_verifier,
                     get_pr_fn=lambda _r, _n, lp=live_pr: dict(lp),
+                    get_comments_fn=lambda _r, _n: list(comments),
                     get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
                     run_merge_fn=lambda cmd, **_kw: merge_calls.append((label, cmd)),
                 )
@@ -518,6 +526,7 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
                 env={},
                 session_verifier=_ok_session_verifier,
                 get_pr_fn=lambda _r, _n: (_ for _ in ()).throw(TimeoutError("gh pr view timed out")),
+                get_comments_fn=lambda _r, _n: list(comments),
                 get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
             )
         self.assertEqual(res_refresh_err.status, "transient_error")
@@ -535,6 +544,7 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
             env={},
             session_verifier=_ok_session_verifier,
             get_pr_fn=lambda _r, _n: dict(live_updated),
+            get_comments_fn=lambda _r, _n: list(comments),
             get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
             run_merge_fn=lambda cmd, *, input_text=None: (
                 seen_stdin.append(input_text),
@@ -559,6 +569,7 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
             env={auto_merge.AUTO_SQUASH_MERGE_ENV: "0"},
             session_verifier=_ok_session_verifier,
             get_pr_fn=lambda _r, _n: dict(pr),
+            get_comments_fn=lambda _r, _n: list(comments),
             get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
             run_merge_fn=lambda c, **_kw: merge_calls.append(c),
         )
@@ -576,6 +587,7 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
             env={},
             session_verifier=_ok_session_verifier,
             get_pr_fn=lambda _r, _n: dict(pr),
+            get_comments_fn=lambda _r, _n: list(comments),
             get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
             run_merge_fn=lambda c, **_kw: merge_calls.append(c),
         )
@@ -645,6 +657,7 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
                     env={},
                     session_verifier=_ok_session_verifier,
                     get_pr_fn=lambda _r, _n, p=pr: dict(p),
+                    get_comments_fn=lambda _r, _n, cm=comments: list(cm),
                     get_check_runs_fn=lambda _r, _sha, c=checks: c,
                     run_merge_fn=lambda cmd, **_kw: merge_calls.append((label, cmd)),
                     sleep_fn=lambda _s: None,
@@ -670,6 +683,7 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
                 env={},
                 session_verifier=_ok_session_verifier,
                 get_pr_fn=lambda _r, _n: dict(pr_malformed),
+                get_comments_fn=lambda _r, _n: list(comments),
                 get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
                 run_merge_fn=lambda cmd, **_kw: merge_calls.append(cmd),
             )
@@ -689,6 +703,7 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
                 env={},
                 session_verifier=_ok_session_verifier,
                 get_pr_fn=lambda _r, _n: dict(pr_valid),
+                get_comments_fn=lambda _r, _n: list(comments),
                 get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
                 run_merge_fn=lambda cmd, **_kw: merge_calls.append(cmd),
                 body_builder_fn=lambda _pr, _body: f"Header\n{_attestation_block([ATTESTED_SHA_1])}",
@@ -709,6 +724,7 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
             env={},
             session_verifier=_ok_session_verifier,
             get_pr_fn=lambda _r, _n: dict(pr_docs),
+            get_comments_fn=lambda _r, _n: list(comments),
             get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
         )
         self.assertEqual(res3.status, "dry_run")
@@ -728,6 +744,7 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
                 env={},
                 session_verifier=_ok_session_verifier,
                 get_pr_fn=lambda _r, _n: dict(pr),
+                get_comments_fn=lambda _r, _n: list(comments),
                 get_check_runs_fn=lambda _r, _sha: (_ for _ in ()).throw(TimeoutError("GH API timed out")),
             )
         self.assertEqual(res_chk_timeout.status, "transient_error")
@@ -743,6 +760,7 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
                 env={},
                 session_verifier=_ok_session_verifier,
                 get_pr_fn=lambda _r, _n: dict(pr),
+                get_comments_fn=lambda _r, _n: list(comments),
                 get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
                 run_merge_fn=lambda cmd, **_kw: (_ for _ in ()).throw(subprocess.TimeoutExpired(list(cmd), 60)),
             )
@@ -760,6 +778,7 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
                 env={},
                 session_verifier=_ok_session_verifier,
                 get_pr_fn=lambda _r, _n: dict(pr),
+                get_comments_fn=lambda _r, _n: list(comments),
                 get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
                 run_merge_fn=lambda cmd, **_kw: subprocess.CompletedProcess(list(cmd), 1, stdout="", stderr="HTTP 502 Bad Gateway"),
             )
@@ -776,6 +795,7 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
                 env={},
                 session_verifier=_ok_session_verifier,
                 get_pr_fn=lambda _r, _n: dict(pr),
+                get_comments_fn=lambda _r, _n: list(comments),
                 get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
                 run_merge_fn=lambda cmd, **_kw: subprocess.CompletedProcess(
                     list(cmd), 1, stdout="", stderr="GraphQL: Head branch was modified. Review and try the merge again."
@@ -798,6 +818,7 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
                 env={},
                 session_verifier=_ok_session_verifier,
                 get_pr_fn=lambda _r, _n: dict(pr),
+                get_comments_fn=lambda _r, _n: list(comments),
                 get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
                 run_merge_fn=lambda cmd, **_kw: merge_calls.append(cmd),
             )
@@ -831,6 +852,7 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
                         env={},
                         session_verifier=_ok_session_verifier,
                         get_pr_fn=lambda _r, _n, p=pr: dict(p),
+                        get_comments_fn=lambda _r, _n: list(comments),
                         get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
                         run_merge_fn=lambda cmd, **_kw: merge_calls.append(cmd),
                     )
@@ -885,6 +907,7 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
                 env={},
                 session_verifier=_ok_session_verifier,
                 get_pr_fn=lambda _r, _n: dict(pr),
+                get_comments_fn=lambda _r, _n: list(comments),
                 get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
                 run_merge_fn=_real_git_squash_merge,
             )
@@ -928,6 +951,7 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
             env={},
             session_verifier=_ok_session_verifier,
             get_pr_fn=lambda _r, n: (get_pr_called.append(n), dict(pr))[1],
+            get_comments_fn=lambda _r, _n: list(comments),
             get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
             run_merge_fn=lambda cmd, **_kw: merge_calls.append(cmd),
             stop_requested_fn=lambda: True,
@@ -954,6 +978,7 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
             env={},
             session_verifier=_ok_session_verifier,
             get_pr_fn=_get_pr_then_stop,
+            get_comments_fn=lambda _r, _n: list(comments),
             get_check_runs_fn=lambda _r, sha: (check_runs_called.append(sha), _green_check_runs())[1],
             run_merge_fn=lambda cmd, **_kw: merge_calls.append(cmd),
             stop_requested_fn=lambda: stop_flag["stop"],
@@ -984,6 +1009,7 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
                     env={},
                     session_verifier=_verifier_and_signal,
                     get_pr_fn=lambda _r, _n: dict(pr),
+                    get_comments_fn=lambda _r, _n: list(comments),
                     get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
                     run_merge_fn=lambda cmd, **_kw: merge_calls.append(cmd),
                     abort_event=abort_ev,
@@ -1032,6 +1058,7 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
                         env={},
                         session_verifier=_verifier,
                         get_pr_fn=lambda _r, _n: dict(pr),
+                        get_comments_fn=lambda _r, _n: list(comments),
                         get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
                         run_merge_fn=_run_merge,
                     )
@@ -1160,6 +1187,7 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
                 },
                 session_verifier=_ok_session_verifier,
                 get_pr_fn=_get_pr,
+                get_comments_fn=lambda *_: comments,
                 get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
                 run_merge_fn=_run_merge,
                 write_lock=custom_lock,
@@ -1167,9 +1195,9 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
             )
         self.assertEqual(res.status, "merged")
         self.assertTrue(res.merged)
-        self.assertEqual(get_calls, 3)
+        self.assertEqual(get_calls, 4)
         self.assertEqual(sleeps, [1.5, 3.0])
-        self.assertEqual(lock_was_held_during_retry, [False, False, False])
+        self.assertEqual(lock_was_held_during_retry, [False, False, False, True])
         self.assertEqual(len(merge_calls), 1)
 
     def test_mergeable_unknown_exhausted_returns_refused_without_merging(self) -> None:
@@ -1198,6 +1226,7 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
                 },
                 session_verifier=_ok_session_verifier,
                 get_pr_fn=_get_pr,
+                get_comments_fn=lambda *_: comments,
                 get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
                 run_merge_fn=lambda cmd, **_kw: merge_calls.append(cmd),
                 sleep_fn=lambda s: sleeps.append(s),
@@ -1237,6 +1266,7 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
                 env={auto_merge.AUTO_MERGE_UNKNOWN_RETRIES_ENV: "4"},
                 session_verifier=_ok_session_verifier,
                 get_pr_fn=_get_pr_stop,
+                get_comments_fn=lambda *_: comments,
                 get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
                 run_merge_fn=lambda cmd, **_kw: merge_calls_stop.append(cmd),
                 stop_requested_fn=lambda: stop_flag["stop"],
@@ -1274,6 +1304,7 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
                 },
                 session_verifier=_ok_session_verifier,
                 get_pr_fn=_get_pr_deadline,
+                get_comments_fn=lambda *_: comments,
                 get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
                 run_merge_fn=lambda cmd, **_kw: merge_calls_deadline.append(cmd),
                 cycle_deadline=101.0,
@@ -1311,6 +1342,7 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
                 },
                 session_verifier=_ok_session_verifier,
                 get_pr_fn=lambda _r, _n: dict(pr),
+                get_comments_fn=lambda *_: comments,
                 get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
                 run_merge_fn=lambda cmd, **_kw: merge_calls_abort.append(cmd),
                 abort_event=abort_ev,
@@ -1561,6 +1593,651 @@ class TestWiringOwnerGateAndTurboHooks(unittest.TestCase):
         self.assertIsNone(seen_calls[1][1], "missing session_db must yield None so auto-merge fails closed")
         self.assertEqual(seen_calls[0][2], db_file, "session_db must be forwarded to owner_gate_fn")
         self.assertEqual(seen_calls[1][2], missing_db, "session_db must be forwarded to owner_gate_fn")
+
+    def test_locked_secondary_get_pr_blocks_toctou_drift_and_fetch_failure(self) -> None:
+        base_pr = _make_ready_pr(3701, body="Clean PR description.")
+        comments = [_valid_v2_review_evidence_comment(), _valid_owner_gate_receipt_comment()]
+        malformed_body = 'Clean PR\n<!-- aimba-retroactive-attestation: {"version": 1, "attested_commits": []} -->'
+
+        cases: list[tuple[str, Any, str]] = [
+            ("baseRefName_to_main", _make_ready_pr(3701, base_ref="main", body="Clean PR description."), "refused"),
+            ("do_not_merge_added", _make_ready_pr(3701, labels=[READY_LABEL, "do-not-merge"], body="Clean PR description."), "refused"),
+            ("body_tampered", _make_ready_pr(3701, body="Tampered PR description after preflight."), "refused"),
+            ("body_malformed_attestation", _make_ready_pr(3701, body=malformed_body), "attestation_abort"),
+            ("title_tampered", _make_ready_pr(3701, title="tampered title", body="Clean PR description."), "refused"),
+            ("secondary_timeout", TimeoutError("gh pr view timed out inside write_lock"), "transient_error"),
+            ("secondary_runtime_error", RuntimeError("gh pr view 404 inside write_lock"), "error"),
+        ]
+        for name, second_outcome, expected_status in cases:
+            merge_calls: list[Any] = []
+            call_count = {"n": 0}
+
+            def _get_pr(_repo: str, _num: int, second: Any = second_outcome, counter: dict[str, int] = call_count) -> dict[str, Any]:
+                counter["n"] += 1
+                if counter["n"] == 1:
+                    return dict(base_pr)
+                if isinstance(second, Exception):
+                    raise second
+                return dict(second)
+
+            with self.subTest(case=name), contextlib.redirect_stderr(io.StringIO()):
+                res = auto_merge.maybe_auto_squash_merge(
+                    REPO,
+                    base_pr,
+                    comments=comments,
+                    active_release_branch=BRANCH,
+                    trusted_logins=TRUSTED,
+                    required_checks=REQUIRED_CHECKS,
+                    env={},
+                    session_verifier=_ok_session_verifier,
+                    get_pr_fn=_get_pr,
+                    get_comments_fn=lambda _r, _n: list(comments),
+                    get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+                    run_merge_fn=lambda cmd, **_kw: merge_calls.append(cmd),
+                )
+            self.assertEqual(call_count["n"], 2, f"case={name} must perform secondary locked get_pr_fn")
+            self.assertEqual(res.status, expected_status, f"case={name} got {res}")
+            self.assertFalse(res.merged)
+            self.assertEqual(merge_calls, [], f"case={name} must NEVER call run_merge_fn")
+
+    def test_live_comments_refresh_blocks_stale_cache_changes_requested_deleted_evidence_and_error(self) -> None:
+        pr = _make_ready_pr(3710)
+        stale_passed_comments = [_valid_v2_review_evidence_comment(), _valid_owner_gate_receipt_comment()]
+
+        cases: list[tuple[str, Any, str]] = [
+            (
+                "new_changes_requested_receipt",
+                [
+                    _valid_v2_review_evidence_comment(),
+                    _valid_owner_gate_receipt_comment(run=1, status="passed"),
+                    _valid_owner_gate_receipt_comment(run=2, status="changes_requested", created_at="2026-12-14T01:06:00Z"),
+                ],
+                "refused",
+            ),
+            (
+                "review_evidence_deleted",
+                [_valid_owner_gate_receipt_comment(run=1, status="passed")],
+                "refused",
+            ),
+            ("comments_timeout", TimeoutError("gh api comments timed out"), "transient_error"),
+            ("comments_runtime_error", RuntimeError("gh api comments 500"), "error"),
+        ]
+        for name, live_outcome, expected_status in cases:
+            merge_calls: list[Any] = []
+
+            def _get_comments(_repo: str, _num: int, out: Any = live_outcome) -> list[dict[str, Any]]:
+                if isinstance(out, Exception):
+                    raise out
+                return list(out)
+
+            with self.subTest(case=name), contextlib.redirect_stderr(io.StringIO()):
+                res = auto_merge.maybe_auto_squash_merge(
+                    REPO,
+                    pr,
+                    comments=stale_passed_comments,
+                    active_release_branch=BRANCH,
+                    trusted_logins=TRUSTED,
+                    required_checks=REQUIRED_CHECKS,
+                    env={},
+                    session_verifier=_ok_session_verifier,
+                    get_pr_fn=lambda _r, _n: dict(pr),
+                    get_comments_fn=_get_comments,
+                    get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+                    run_merge_fn=lambda cmd, **_kw: merge_calls.append(cmd),
+                )
+            self.assertEqual(res.status, expected_status, f"case={name} got {res}")
+            self.assertFalse(res.merged)
+            self.assertEqual(merge_calls, [], f"case={name} must NEVER fall back to stale comments or call run_merge_fn")
+
+        # End-to-end wiring via scan_release_prs_for_owner_gate: scan fetches passed+V2, then live auto-merge refresh sees changes_requested.
+        scan_calls = {"n": 0}
+        e2e_merge_calls: list[Any] = []
+
+        def _e2e_get_comments(_repo: str, _num: int) -> list[dict[str, Any]]:
+            scan_calls["n"] += 1
+            if scan_calls["n"] == 1:
+                return list(stale_passed_comments)
+            return [
+                _valid_v2_review_evidence_comment(),
+                _valid_owner_gate_receipt_comment(run=1, status="passed"),
+                _valid_owner_gate_receipt_comment(run=2, status="changes_requested", created_at="2026-12-14T01:07:00Z"),
+            ]
+
+        def _wired_auto_merge(repo: str, p: dict[str, Any], **kw: Any) -> auto_merge.AutoMergeResult:
+            return auto_merge.maybe_auto_squash_merge(
+                repo,
+                p,
+                required_checks=REQUIRED_CHECKS,
+                env={},
+                get_pr_fn=lambda _r, _n: dict(pr),
+                get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+                run_merge_fn=lambda cmd, **_k: e2e_merge_calls.append(cmd),
+                **kw,
+            )
+
+        with contextlib.redirect_stderr(io.StringIO()):
+            actions = gate.scan_release_prs_for_owner_gate(
+                REPO,
+                active_release_branch=BRANCH,
+                trusted_logins=list(TRUSTED),
+                list_prs_fn=lambda _r, _b: [pr],
+                get_comments_fn=_e2e_get_comments,
+                rerun_pr_gate_fn=lambda *_a, **_k: 0,
+                auto_squash_merge=True,
+                session_verifier=_ok_session_verifier,
+                auto_merge_fn=_wired_auto_merge,
+            )
+        self.assertEqual(scan_calls["n"], 2)
+        self.assertEqual([(a.pr_number, a.action, a.status) for a in actions], [(3710, "auto_merge_refused", "refused")])
+        self.assertEqual(e2e_merge_calls, [])
+
+    def test_concurrent_auto_merge_preflight_unlocked_and_secondary_refresh_plus_merge_serialized(self) -> None:
+        pr1 = _make_ready_pr(3721)
+        pr2 = _make_ready_pr(3722)
+        prs_by_num = {3721: pr1, 3722: pr2}
+        valid_comments = [_valid_v2_review_evidence_comment(), _valid_owner_gate_receipt_comment()]
+
+        comments_refresh_barrier = threading.Barrier(2, timeout=3.0)
+        check_runs_barrier = threading.Barrier(2, timeout=3.0)
+        obs_lock = threading.Lock()
+        comments_calls_by_pr: dict[int, int] = {3721: 0, 3722: 0}
+        pr_calls_by_pr: dict[int, int] = {3721: 0, 3722: 0}
+        critical_active = {"cur": 0, "max": 0}
+        lock_held_observations: dict[str, list[bool]] = {
+            "live_comments": [],
+            "locked_comments": [],
+            "check_runs": [],
+            "first_get_pr": [],
+            "second_get_pr": [],
+            "run_merge": [],
+        }
+
+        def _is_write_lock_held() -> bool:
+            # Probe from a separate thread because _GITHUB_WRITE_LOCK is a reentrant RLock.
+            held_box = [False]
+
+            def _probe() -> None:
+                acquired = gate_concurrency._GITHUB_WRITE_LOCK.acquire(blocking=False)
+                if acquired:
+                    gate_concurrency._GITHUB_WRITE_LOCK.release()
+                    held_box[0] = False
+                else:
+                    held_box[0] = True
+
+            probe_thread = threading.Thread(target=_probe, daemon=True)
+            probe_thread.start()
+            probe_thread.join(timeout=2.0)
+            return held_box[0]
+
+        def _get_comments(_repo: str, pr_number: int) -> list[dict[str, Any]]:
+            with obs_lock:
+                comments_calls_by_pr[pr_number] += 1
+                call_no = comments_calls_by_pr[pr_number]
+            if call_no == 2:
+                # Auto-merge live comments refresh: MUST run concurrently without holding _GITHUB_WRITE_LOCK.
+                held = _is_write_lock_held()
+                with obs_lock:
+                    lock_held_observations["live_comments"].append(held)
+                comments_refresh_barrier.wait()
+            elif call_no == 3:
+                # Locked secondary comments refresh: MUST run serialized under _GITHUB_WRITE_LOCK.
+                held = _is_write_lock_held()
+                with obs_lock:
+                    lock_held_observations["locked_comments"].append(held)
+                    critical_active["cur"] += 1
+                    critical_active["max"] = max(critical_active["max"], critical_active["cur"])
+                try:
+                    time.sleep(0.05)
+                    return list(valid_comments)
+                finally:
+                    with obs_lock:
+                        critical_active["cur"] -= 1
+            return list(valid_comments)
+
+        def _get_pr(_repo: str, pr_number: int) -> dict[str, Any]:
+            with obs_lock:
+                pr_calls_by_pr[pr_number] += 1
+                call_no = pr_calls_by_pr[pr_number]
+            held = _is_write_lock_held()
+            if call_no == 1:
+                with obs_lock:
+                    lock_held_observations["first_get_pr"].append(held)
+                return dict(prs_by_num[pr_number])
+            with obs_lock:
+                lock_held_observations["second_get_pr"].append(held)
+                critical_active["cur"] += 1
+                critical_active["max"] = max(critical_active["max"], critical_active["cur"])
+            try:
+                time.sleep(0.05)
+                return dict(prs_by_num[pr_number])
+            finally:
+                with obs_lock:
+                    critical_active["cur"] -= 1
+
+        def _get_check_runs(_repo: str, _sha: str) -> list[dict[str, Any]]:
+            held = _is_write_lock_held()
+            with obs_lock:
+                lock_held_observations["check_runs"].append(held)
+            check_runs_barrier.wait()
+            return _green_check_runs()
+
+        def _run_merge(cmd: Any, *, input_text: str | None = None) -> subprocess.CompletedProcess[str]:
+            held = _is_write_lock_held()
+            with obs_lock:
+                lock_held_observations["run_merge"].append(held)
+                critical_active["cur"] += 1
+                critical_active["max"] = max(critical_active["max"], critical_active["cur"])
+            try:
+                time.sleep(0.05)
+                return subprocess.CompletedProcess(list(cmd), 0, stdout="merged", stderr="")
+            finally:
+                with obs_lock:
+                    critical_active["cur"] -= 1
+
+        def _wired_auto_merge(repo: str, p: dict[str, Any], **kw: Any) -> auto_merge.AutoMergeResult:
+            return auto_merge.maybe_auto_squash_merge(
+                repo,
+                p,
+                required_checks=REQUIRED_CHECKS,
+                env={},
+                get_pr_fn=_get_pr,
+                get_check_runs_fn=_get_check_runs,
+                run_merge_fn=_run_merge,
+                **kw,
+            )
+
+        with contextlib.redirect_stderr(io.StringIO()):
+            actions = gate.scan_release_prs_for_owner_gate(
+                REPO,
+                active_release_branch=BRANCH,
+                trusted_logins=list(TRUSTED),
+                max_concurrent_prs=2,
+                max_auto_merges_per_cycle=2,
+                list_prs_fn=lambda _r, _b: [pr1, pr2],
+                get_comments_fn=_get_comments,
+                rerun_pr_gate_fn=lambda *_a, **_k: 0,
+                auto_squash_merge=True,
+                session_verifier=_ok_session_verifier,
+                auto_merge_fn=_wired_auto_merge,
+            )
+
+        self.assertEqual([(a.pr_number, a.action, a.status) for a in actions], [
+            (3721, "auto_merged", "merged"),
+            (3722, "auto_merged", "merged"),
+        ])
+        self.assertEqual(pr_calls_by_pr, {3721: 2, 3722: 2})
+        self.assertEqual(comments_calls_by_pr, {3721: 3, 3722: 3})
+        self.assertEqual(lock_held_observations["first_get_pr"], [False, False])
+        self.assertEqual(lock_held_observations["live_comments"], [False, False])
+        self.assertEqual(lock_held_observations["check_runs"], [False, False])
+        self.assertEqual(lock_held_observations["second_get_pr"], [True, True])
+        self.assertEqual(lock_held_observations["locked_comments"], [True, True])
+        self.assertEqual(lock_held_observations["run_merge"], [True, True])
+        self.assertEqual(critical_active["max"], 1)
+
+    def test_locked_probes_enforce_single_shot_no_retry_sleep_and_short_timeout_budget(self) -> None:
+        pr = _make_ready_pr(3730)
+        comments = [_valid_v2_review_evidence_comment(), _valid_owner_gate_receipt_comment()]
+        pr_kwargs_seen: list[dict[str, Any]] = []
+        comments_kwargs_seen: list[dict[str, Any]] = []
+
+        def _get_pr(_r: str, _n: int, *, timeout: int | float | None = None, attempts: int | None = None) -> dict[str, Any]:
+            pr_kwargs_seen.append({"timeout": timeout, "attempts": attempts})
+            return dict(pr)
+
+        def _get_comments(
+            _r: str, _n: int, *, timeout: int | float | None = None, attempts: int | None = None
+        ) -> list[dict[str, Any]]:
+            comments_kwargs_seen.append({"timeout": timeout, "attempts": attempts})
+            return list(comments)
+
+        # 1) Remaining budget < 10s -> locked probes get attempts=1 and timeout=remaining (3.5s)
+        res_tight = auto_merge.maybe_auto_squash_merge(
+            REPO,
+            pr,
+            comments=comments,
+            active_release_branch=BRANCH,
+            trusted_logins=TRUSTED,
+            required_checks=REQUIRED_CHECKS,
+            env={},
+            session_verifier=_ok_session_verifier,
+            get_pr_fn=_get_pr,
+            get_comments_fn=_get_comments,
+            get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+            run_merge_fn=lambda cmd, **_kw: subprocess.CompletedProcess(list(cmd), 0, stdout="merged", stderr=""),
+            cycle_deadline=103.5,
+            clock_fn=lambda: 100.0,
+        )
+        self.assertEqual(res_tight.status, "merged")
+        self.assertEqual(pr_kwargs_seen, [{"timeout": None, "attempts": None}, {"timeout": 3.5, "attempts": 1}])
+        self.assertEqual(comments_kwargs_seen, [{"timeout": None, "attempts": None}, {"timeout": 3.5, "attempts": 1}])
+
+        # 2) Remaining budget > 10s -> locked probes clamp timeout to 10.0s with attempts=1
+        pr_kwargs_seen.clear()
+        comments_kwargs_seen.clear()
+        res_wide = auto_merge.maybe_auto_squash_merge(
+            REPO,
+            pr,
+            comments=comments,
+            active_release_branch=BRANCH,
+            trusted_logins=TRUSTED,
+            required_checks=REQUIRED_CHECKS,
+            env={},
+            session_verifier=_ok_session_verifier,
+            get_pr_fn=_get_pr,
+            get_comments_fn=_get_comments,
+            get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+            run_merge_fn=lambda cmd, **_kw: subprocess.CompletedProcess(list(cmd), 0, stdout="merged", stderr=""),
+            cycle_deadline=200.0,
+            clock_fn=lambda: 100.0,
+        )
+        self.assertEqual(res_wide.status, "merged")
+        self.assertEqual(pr_kwargs_seen[1], {"timeout": 10.0, "attempts": 1})
+        self.assertEqual(comments_kwargs_seen[1], {"timeout": 10.0, "attempts": 1})
+
+        # 3) _default_get_pr / _default_get_pr_comments with attempts=1 MUST NOT call run_with_transient_retry or sleep
+        with (
+            mock.patch.object(auto_merge, "run_with_transient_retry") as mock_retry,
+            mock.patch("time.sleep") as mock_sleep,
+            mock.patch("subprocess.run") as mock_run,
+        ):
+            mock_run.return_value = subprocess.CompletedProcess(["gh"], 1, stdout="", stderr="HTTP 429 Too Many Requests")
+            with self.assertRaises(RuntimeError):
+                auto_merge._default_get_pr(REPO, 3730, timeout=4.2, attempts=1)
+            self.assertEqual(mock_run.call_count, 1)
+            self.assertEqual(mock_run.call_args.kwargs["timeout"], 4.2)
+            mock_retry.assert_not_called()
+            mock_sleep.assert_not_called()
+
+            mock_run.reset_mock()
+            with self.assertRaises(RuntimeError):
+                auto_merge._default_get_pr_comments(REPO, 3730, timeout=4.2, attempts=1)
+            self.assertEqual(mock_run.call_count, 1)
+            self.assertEqual(mock_run.call_args.kwargs["timeout"], 4.2)
+            mock_retry.assert_not_called()
+            mock_sleep.assert_not_called()
+
+        # 4) Remaining budget <= 0 when entering locked probe -> skipped immediately with zero locked network calls
+        now_box = {"t": 100.0}
+        locked_net_calls: list[str] = []
+        pr_count = {"n": 0}
+
+        def _get_pr_budget(_r: str, _n: int, **_kw: Any) -> dict[str, Any]:
+            pr_count["n"] += 1
+            if pr_count["n"] == 2:
+                locked_net_calls.append("pr")
+            return dict(pr)
+
+        def _exhaust_after_preflight(_ev: dict[str, str], _sha: str) -> tuple[bool, str]:
+            now_box["t"] = 105.0
+            return True, "ok"
+
+        res_exhausted = auto_merge.maybe_auto_squash_merge(
+            REPO,
+            pr,
+            comments=comments,
+            active_release_branch=BRANCH,
+            trusted_logins=TRUSTED,
+            required_checks=REQUIRED_CHECKS,
+            env={},
+            session_verifier=_exhaust_after_preflight,
+            get_pr_fn=_get_pr_budget,
+            get_comments_fn=lambda _r, _n: list(comments),
+            get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+            run_merge_fn=lambda cmd, **_kw: locked_net_calls.append("merge"),
+            cycle_deadline=105.0,
+            clock_fn=lambda: now_box["t"],
+        )
+        self.assertEqual(res_exhausted.status, "skipped")
+        self.assertFalse(res_exhausted.merged)
+        self.assertEqual(locked_net_calls, [])
+
+    def test_locked_secondary_comments_refresh_blocks_toctou_drift_during_lock_wait(self) -> None:
+        pr = _make_ready_pr(3735)
+        valid_comments = [_valid_v2_review_evidence_comment(), _valid_owner_gate_receipt_comment()]
+        cases: list[tuple[str, Any, str]] = [
+            (
+                "changes_requested_added_during_lock_wait",
+                [
+                    _valid_v2_review_evidence_comment(),
+                    _valid_owner_gate_receipt_comment(run=1, status="passed"),
+                    _valid_owner_gate_receipt_comment(run=2, status="changes_requested", created_at="2026-12-14T01:09:00Z"),
+                ],
+                "refused",
+            ),
+            (
+                "review_evidence_deleted_during_lock_wait",
+                [_valid_owner_gate_receipt_comment(run=1, status="passed")],
+                "refused",
+            ),
+            ("locked_comments_timeout", TimeoutError("locked comments probe timed out"), "transient_error"),
+            ("locked_comments_error", RuntimeError("locked comments probe 500"), "error"),
+        ]
+        for name, second_outcome, expected_status in cases:
+            merge_calls: list[Any] = []
+            c_count = {"n": 0}
+
+            def _get_comments(_r: str, _n: int, out: Any = second_outcome, cnt: dict[str, int] = c_count) -> list[dict[str, Any]]:
+                cnt["n"] += 1
+                if cnt["n"] == 1:
+                    return list(valid_comments)
+                if isinstance(out, Exception):
+                    raise out
+                return list(out)
+
+            with self.subTest(case=name), contextlib.redirect_stderr(io.StringIO()):
+                res = auto_merge.maybe_auto_squash_merge(
+                    REPO,
+                    pr,
+                    comments=valid_comments,
+                    active_release_branch=BRANCH,
+                    trusted_logins=TRUSTED,
+                    required_checks=REQUIRED_CHECKS,
+                    env={},
+                    session_verifier=_ok_session_verifier,
+                    get_pr_fn=lambda _r, _n: dict(pr),
+                    get_comments_fn=_get_comments,
+                    get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+                    run_merge_fn=lambda cmd, **_kw: merge_calls.append(cmd),
+                )
+            self.assertEqual(c_count["n"], 2, f"case={name} must re-fetch comments inside write_lock")
+            self.assertEqual(res.status, expected_status, f"case={name} got {res}")
+            self.assertFalse(res.merged)
+            self.assertEqual(merge_calls, [], f"case={name} must NEVER call run_merge_fn")
+
+    def test_default_get_comments_fn_fail_closed_and_malformed_comment_items_rejected(self) -> None:
+        pr = _make_ready_pr(3740)
+        stale_passed = [_valid_v2_review_evidence_comment(), _valid_owner_gate_receipt_comment()]
+        live_rejected = [
+            _valid_v2_review_evidence_comment(),
+            _valid_owner_gate_receipt_comment(run=1, status="passed"),
+            _valid_owner_gate_receipt_comment(run=2, status="changes_requested", created_at="2026-12-14T01:10:00Z"),
+        ]
+        merge_calls: list[Any] = []
+
+        # 1) Omitting get_comments_fn must use _default_get_pr_comments (NOT fall back to stale comments)
+        self.assertIs(inspect.signature(auto_merge.maybe_auto_squash_merge).parameters["get_comments_fn"].default, auto_merge._default_get_pr_comments)
+        self.assertIs(inspect.signature(auto_merge.apply_auto_squash_merge_for_action).parameters["get_comments_fn"].default, auto_merge._default_get_pr_comments)
+        with (
+            mock.patch(
+                "subprocess.run",
+                return_value=subprocess.CompletedProcess(["gh"], 0, stdout=json.dumps([live_rejected]), stderr=""),
+            ) as mock_subproc,
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            res_default = auto_merge.maybe_auto_squash_merge(
+                REPO,
+                pr,
+                comments=stale_passed,
+                active_release_branch=BRANCH,
+                trusted_logins=TRUSTED,
+                required_checks=REQUIRED_CHECKS,
+                env={},
+                session_verifier=_ok_session_verifier,
+                get_pr_fn=lambda _r, _n: dict(pr),
+                get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+                run_merge_fn=lambda cmd, **_kw: merge_calls.append(cmd),
+            )
+        mock_subproc.assert_called_once()
+        self.assertIn(f"repos/{REPO}/issues/3740/comments?per_page=100", mock_subproc.call_args.args[0])
+        self.assertEqual(res_default.status, "refused")
+        self.assertEqual(merge_calls, [])
+
+        # 2) Explicit get_comments_fn=None fails closed
+        with contextlib.redirect_stderr(io.StringIO()):
+            res_none = auto_merge.maybe_auto_squash_merge(
+                REPO,
+                pr,
+                comments=stale_passed,
+                active_release_branch=BRANCH,
+                trusted_logins=TRUSTED,
+                required_checks=REQUIRED_CHECKS,
+                env={},
+                session_verifier=_ok_session_verifier,
+                get_pr_fn=lambda _r, _n: dict(pr),
+                get_comments_fn=None,  # type: ignore[arg-type]
+                get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+                run_merge_fn=lambda cmd, **_kw: merge_calls.append(cmd),
+            )
+        self.assertEqual(res_none.status, "refused")
+
+        # 3) Malformed comments payloads (str, bytes, non-sequence, non-Mapping elements) fail closed without raising
+        malformed_payloads: list[tuple[str, Any]] = [
+            ("str_payload", "not a list"),
+            ("bytes_payload", b"not a list"),
+            ("int_payload", 12345),
+            ("mixed_non_mapping_str", [_valid_v2_review_evidence_comment(), "corrupt-item"]),
+            ("contains_none", [None]),
+        ]
+        for label, bad_payload in malformed_payloads:
+            with self.subTest(payload=label), contextlib.redirect_stderr(io.StringIO()):
+                res_bad = auto_merge.maybe_auto_squash_merge(
+                    REPO,
+                    pr,
+                    comments=stale_passed,
+                    active_release_branch=BRANCH,
+                    trusted_logins=TRUSTED,
+                    required_checks=REQUIRED_CHECKS,
+                    env={},
+                    session_verifier=_ok_session_verifier,
+                    get_pr_fn=lambda _r, _n: dict(pr),
+                    get_comments_fn=lambda _r, _n, p=bad_payload: p,
+                    get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+                    run_merge_fn=lambda cmd, **_kw: merge_calls.append(cmd),
+                )
+            self.assertEqual(res_bad.status, "refused", f"payload={label} got {res_bad}")
+            self.assertFalse(res_bad.merged)
+        self.assertEqual(merge_calls, [])
+
+    def test_locked_secondary_refresh_abort_and_deadline_release_auto_merge_reserved_slot(self) -> None:
+        pr1 = _make_ready_pr(3751)
+        pr2 = _make_ready_pr(3752)
+        valid_comments = [_valid_v2_review_evidence_comment(), _valid_owner_gate_receipt_comment()]
+        merge_calls: list[int] = []
+
+        # 1) Direct test: abort_event set during locked secondary comments refresh aborts before run_merge_fn
+        abort_ev = threading.Event()
+        c_calls = {"n": 0}
+
+        def _comments_trigger_abort(_r: str, _n: int) -> list[dict[str, Any]]:
+            c_calls["n"] += 1
+            if c_calls["n"] == 2:
+                abort_ev.set()
+            return list(valid_comments)
+
+        res_aborted = auto_merge.maybe_auto_squash_merge(
+            REPO,
+            pr1,
+            comments=valid_comments,
+            active_release_branch=BRANCH,
+            trusted_logins=TRUSTED,
+            required_checks=REQUIRED_CHECKS,
+            env={},
+            session_verifier=_ok_session_verifier,
+            get_pr_fn=lambda _r, _n: dict(pr1),
+            get_comments_fn=_comments_trigger_abort,
+            get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+            run_merge_fn=lambda cmd, **_kw: merge_calls.append(3751),
+            abort_event=abort_ev,
+        )
+        self.assertEqual(res_aborted.status, "aborted")
+        self.assertEqual(c_calls["n"], 2)
+        self.assertEqual(merge_calls, [])
+
+        # 2) Direct test: cycle_deadline exhausted right after locked comments refresh returns skipped before merge
+        clk = {"t": 10.0}
+        c_calls2 = {"n": 0}
+
+        def _comments_exhaust_deadline(_r: str, _n: int) -> list[dict[str, Any]]:
+            c_calls2["n"] += 1
+            if c_calls2["n"] == 2:
+                clk["t"] = 20.0
+            return list(valid_comments)
+
+        res_skipped = auto_merge.maybe_auto_squash_merge(
+            REPO,
+            pr1,
+            comments=valid_comments,
+            active_release_branch=BRANCH,
+            trusted_logins=TRUSTED,
+            required_checks=REQUIRED_CHECKS,
+            env={},
+            session_verifier=_ok_session_verifier,
+            get_pr_fn=lambda _r, _n: dict(pr1),
+            get_comments_fn=_comments_exhaust_deadline,
+            get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+            run_merge_fn=lambda cmd, **_kw: merge_calls.append(3751),
+            cycle_deadline=20.0,
+            clock_fn=lambda: clk["t"],
+        )
+        self.assertEqual(res_skipped.status, "skipped")
+        self.assertEqual(c_calls2["n"], 2)
+        self.assertEqual(merge_calls, [])
+
+        # 3) End-to-end slot reclamation: max_auto_merges_per_cycle=1; PR1 fails locked comments refresh -> slot released -> PR2 merges
+        comments_calls_e2e: dict[int, int] = {3751: 0, 3752: 0}
+        merged_prs: list[int] = []
+
+        def _e2e_comments(_r: str, num: int) -> list[dict[str, Any]]:
+            comments_calls_e2e[num] += 1
+            if num == 3751 and comments_calls_e2e[num] == 3:
+                raise TimeoutError("locked comments probe timed out for PR1")
+            return list(valid_comments)
+
+        def _e2e_merge_wrapper(repo: str, p: dict[str, Any], **kw: Any) -> auto_merge.AutoMergeResult:
+            return auto_merge.maybe_auto_squash_merge(
+                repo,
+                p,
+                required_checks=REQUIRED_CHECKS,
+                env={},
+                get_pr_fn=lambda _r, n: dict(pr1 if n == 3751 else pr2),
+                get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+                run_merge_fn=lambda cmd, **_k: (
+                    merged_prs.append(int(p["number"])),
+                    subprocess.CompletedProcess(list(cmd), 0, stdout="merged", stderr=""),
+                )[1],
+                **kw,
+            )
+
+        with contextlib.redirect_stderr(io.StringIO()):
+            actions = gate.scan_release_prs_for_owner_gate(
+                REPO,
+                active_release_branch=BRANCH,
+                trusted_logins=list(TRUSTED),
+                max_concurrent_prs=1,
+                max_auto_merges_per_cycle=1,
+                list_prs_fn=lambda _r, _b: [pr1, pr2],
+                get_comments_fn=_e2e_comments,
+                rerun_pr_gate_fn=lambda *_a, **_k: 0,
+                auto_squash_merge=True,
+                session_verifier=_ok_session_verifier,
+                auto_merge_fn=_e2e_merge_wrapper,
+            )
+        self.assertEqual(
+            [(a.pr_number, a.action, a.status) for a in actions],
+            [(3751, "already_passed", "passed"), (3752, "auto_merged", "merged")],
+        )
+        self.assertEqual(merged_prs, [3752])
 
 
 if __name__ == "__main__":
