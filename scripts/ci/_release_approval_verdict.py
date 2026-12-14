@@ -14,6 +14,7 @@ Enforces three explicit verdict states:
 
 from __future__ import annotations
 
+import html
 import re
 import unicodedata
 from dataclasses import dataclass, field
@@ -851,6 +852,7 @@ _OWNER_VERDICT_LINE_PAT = (
     rf"(?:final(?>{_HWS}|[_\-*`~])+verdict|verdict|decision|status|conclusion|outcome|recommendation|最终裁决|裁决|结论)"
     rf"(?>{_HWS}|[*_`~])*[:：](?>{_HWS}|[*_`~])*{_CONFLICT_TOKENS_PAT}\b"
 )
+_UNANCHORED_VERDICT_CONFLICT_RE = re.compile(rf"(?:final(?>{_HWS}|[_\-*`~])+verdict|verdict|decision|status|conclusion|outcome|recommendation|最终裁决|裁决|结论)(?>{_HWS}|[*_`~])*[:：](?>{_HWS}|[*_`~])*{_CONFLICT_TOKENS_PAT}\b", re.IGNORECASE)
 _OWNER_JSON_CONFLICT_PAT = (
     r"(?:"
     rf"""["'](?:final[\s_-]*verdict|verdict|decision|status|conclusion|outcome|result|recommendation)["']{_HWS}*:{_HWS}*["']{_CONFLICT_TOKENS_PAT}["']"""
@@ -873,21 +875,8 @@ _OWNER_BODY_CONFLICT_RAW_RE = re.compile(
     re.IGNORECASE | re.MULTILINE,
 )
 _VERDICT_LINE_KEYWORDS_LOWER = (
-    "reject",
-    "accept_with_changes",
-    "changes_requested",
-    "request_changes",
-    "do_not_merge",
-    "nack",
-    "hold",
-    "block",
-    "fail",
-    "deny",
-    "denied",
-    "veto",
-    "decline",
-    "abort",
-    "false",
+    "reject", "accept_with_changes", "changes_requested", "request_changes", "do_not_merge",
+    "nack", "hold", "block", "fail", "deny", "denied", "veto", "decline", "abort", "false",
 )
 _PHRASE_HINT_KEYWORDS_LOWER = ("approve", "changes", "do_not_merge", "不予", "不能批准", "拒绝合入", "驳回发布")
 _RE_IGNORECASE_FOLD = str.maketrans({"\u0130": "i", "\u0131": "i", "\u017f": "s", "\u212a": "k"})
@@ -941,7 +930,7 @@ def _strip_safe_html_inline_tags(text: str) -> str:
     pos = 0
     last = 0
     next_gt = -2
-    memo: list[Any] = [-2, -2, set()]
+    memo: list[Any] = [-2, -2, set(), -2]
     while True:
         m = _SAFE_HTML_INLINE_TAG_START_RE.search(text, pos)
         if m is None:
@@ -963,12 +952,29 @@ def _strip_safe_html_inline_tags(text: str) -> str:
 
 def _normalize_conflict_text(text: str) -> str:
     """Normalize line breaks, NFKD + Mn/Cf invisible chars, homoglyphs, and safe inline HTML tags."""
+    if "&" in text:
+        text = html.unescape(text)
     norm = _LINE_BREAK_RE.sub("\n", text)
     if not norm.isascii():
-        norm = "".join(ch for ch in unicodedata.normalize("NFKD", norm) if ch not in _EXTRA_INVISIBLE_CHARS and unicodedata.category(ch) not in ("Mn", "Cf")).translate(_HOMOGLYPH_TRANS)
+        norm = "".join(ch for ch in unicodedata.normalize("NFKD", norm) if ch not in _EXTRA_INVISIBLE_CHARS and unicodedata.category(ch) not in ("Mn", "Me", "Mc", "Cf")).translate(_HOMOGLYPH_TRANS)
     if "<" in norm:
         norm = _strip_safe_html_inline_tags(norm)
     return norm
+
+
+def _has_unclosed_html_tag_conflict(norm: str, *, line_only: bool) -> bool:
+    lowered = norm.translate(_RE_IGNORECASE_FOLD).lower()
+    check_verdict = (":" in norm or "：" in norm) and any(k in lowered for k in _VERDICT_LINE_KEYWORDS_LOWER)
+    check_phrase = not line_only and any(k in lowered for k in _PHRASE_HINT_KEYWORDS_LOWER)
+    if not check_verdict and not check_phrase:
+        return False
+    for line in norm.splitlines():
+        if "<" not in line:
+            continue
+        m = _SAFE_HTML_INLINE_TAG_START_RE.search(line)
+        if m is not None and ((check_verdict and _UNANCHORED_VERDICT_CONFLICT_RE.search(line, m.end()) is not None) or (check_phrase and _OWNER_PHRASE_HINT_RE.search(line, m.end()) is not None)):
+            return True
+    return False
 
 
 def _has_owner_body_conflict(text: str, *, line_only: bool = False) -> bool:
@@ -977,7 +983,9 @@ def _has_owner_body_conflict(text: str, *, line_only: bool = False) -> bool:
         return False
     norm = _normalize_conflict_text(text)
     pat = _OWNER_VERDICT_LINE_CONFLICT_RE if line_only else _OWNER_BODY_CONFLICT_RE
-    return bool(pat.search(norm))
+    if pat.search(norm):
+        return True
+    return "<" in norm and _has_unclosed_html_tag_conflict(norm, line_only=line_only)
 
 
 def _summary_has_body_conflict(summary: str) -> bool:
