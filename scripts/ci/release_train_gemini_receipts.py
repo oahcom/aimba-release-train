@@ -44,7 +44,7 @@ from _release_train_http_deadline import (
 )
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
-DEFAULT_GEMINI_BRIDGE_URLS = "http://127.0.0.1:3391,http://127.0.0.1:3392,http://127.0.0.1:3393"
+DEFAULT_GEMINI_BRIDGE_URLS = "http://127.0.0.1:3394,http://127.0.0.1:3393"
 DEFAULT_GEMINI_TIMEOUT_MS = 420_000
 MAX_GEMINI_FAILOVER_BUDGET_MS = 840_000
 DEFAULT_GEMINI_BUSY_RETRIES = 2

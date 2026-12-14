@@ -746,7 +746,10 @@ def scan_release_prs_for_owner_gate(
         pr for pr in list_prs_fn(repo, active_release_branch)
         if is_eligible_release_pr(pr, active_release_branch=active_release_branch, trusted_logins=trusted)
     ]
-    eligible_prs.sort(key=_pr_scan_priority)
+    from scripts.ci._release_train_owner_gate_scan_priority import sort_eligible_prs_for_owner_gate
+    eligible_prs = sort_eligible_prs_for_owner_gate(
+        eligible_prs, repo=repo, trusted_logins=trusted, attempt_state_path=attempt_state_path,
+    )
     dispatch_semaphore = threading.BoundedSemaphore(max_in_flight)
     common_eval_kw: dict[str, Any] = {
         "trusted_logins": trusted, "eval_cmd": eval_cmd, "repo_root": repo_root,
