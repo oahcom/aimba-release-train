@@ -18,6 +18,17 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Sequence
 
+try:
+    from scripts.ci.release_train_eleven_questions import (
+        mask_inline_backticks_preserving_offsets,
+        strip_non_authoritative_block_markdown,
+    )
+except ImportError:
+    from release_train_eleven_questions import (  # type: ignore[no-redef]
+        mask_inline_backticks_preserving_offsets,
+        strip_non_authoritative_block_markdown,
+    )
+
 VERDICT_APPROVE = "APPROVE"
 VERDICT_REJECT = "REJECT"
 VERDICT_UNKNOWN = "UNKNOWN"
@@ -49,6 +60,12 @@ KNOWN_UNKNOWN_BUG_CODES = frozenset({
 
 _BLOCK_OWNER_LINE_RE = re.compile(r"(?im)^[^\S\r\n]*owner[^\S\r\n]*:[^\S\r\n]*`?([A-Za-z0-9_-]+)`?")
 _BLOCK_SHA_LINE_RE = re.compile(r"(?im)^[^\S\r\n]*release_sha[^\S\r\n]*:[^\S\r\n]*`?([0-9a-fA-F]{40})`?")
+APPROVAL_BLOCK_RE = re.compile(
+    r"AIMBA_RELEASE_APPROVAL\s*:\s*(?P<body>(?:(?!\s*AIMBA_RELEASE_APPROVAL\s*:)[^\n]*\n?){1,12})",
+    re.IGNORECASE,
+)
+KV_RE = re.compile(r"^\s*([a-zA-Z0-9_-]+)\s*:\s*(.*?)\s*$")
+_ALLOWED_APPROVAL_KEYS = frozenset({"owner", "release_sha", "session_id", "verdict", "rejected_prs", "summary"})
 
 
 def block_targets_owner_sha(block_body: str, *, expected_owner: str, expected_sha: str) -> bool:
@@ -78,6 +95,42 @@ def filter_target_approval_matches(
             m.group("body"), expected_owner=expected_owner, expected_sha=expected_sha
         )
     ]
+
+
+def _approval_match_kv_end(m: re.Match[str]) -> int:
+    pos = end = m.start("body")
+    for line in m.group("body").splitlines(keepends=True):
+        s = line.strip()
+        kv = KV_RE.match(s) if s else None
+        if kv and kv.group(1).strip().lower() in _ALLOWED_APPROVAL_KEYS:
+            end = pos + len(line)
+        elif s and end > m.start("body"):
+            break
+        pos += len(line)
+    return end
+
+
+def _extract_eleven_questions_prefix(
+    raw_text: str, *, tf_match: re.Match[str] | None, used_trailing_fence: bool,
+    ignore_other_target_blocks: bool, expected_owner: str, expected_sha: str,
+) -> str:
+    if used_trailing_fence and tf_match is not None:
+        inner = tf_match.group("inner")
+        all_inner = list(APPROVAL_BLOCK_RE.finditer(inner))
+        target_inner = filter_target_approval_matches(all_inner, expected_owner=expected_owner, expected_sha=expected_sha) if ignore_other_target_blocks else all_inner
+        inner_start = target_inner[-1].start() if target_inner else 0
+        prev_inner_end = max((_approval_match_kv_end(m) for m in all_inner if m.start() < inner_start), default=None)
+        if prev_inner_end is not None:
+            return inner[prev_inner_end:inner_start]
+        pre_clean = strip_non_authoritative_block_markdown(raw_text[:tf_match.start()])
+        pre_blocks = list(APPROVAL_BLOCK_RE.finditer(mask_inline_backticks_preserving_offsets(pre_clean)))
+        return pre_clean[_approval_match_kv_end(pre_blocks[-1]):] if pre_blocks else pre_clean
+    block_clean = strip_non_authoritative_block_markdown(raw_text)
+    all_matches = list(APPROVAL_BLOCK_RE.finditer(mask_inline_backticks_preserving_offsets(block_clean)))
+    block_matches = filter_target_approval_matches(all_matches, expected_owner=expected_owner, expected_sha=expected_sha) if ignore_other_target_blocks else all_matches
+    block_start = block_matches[-1].start() if block_matches else 0
+    prev_block_end = max((_approval_match_kv_end(m) for m in all_matches if m.start() < block_start), default=0)
+    return block_clean[prev_block_end:block_start]
 
 
 def classify_verdict(verdict: str | None) -> tuple[str, str, bool]:

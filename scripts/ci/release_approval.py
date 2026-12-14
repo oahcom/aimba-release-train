@@ -107,24 +107,26 @@ except ImportError:
     )
 try:
     from scripts.ci._release_approval_verdict import (
-        ApprovalGateDecision, BUG_CODE_BINDING_PROTOCOL_ERROR, BUG_CODE_CONFLICTING_VERDICT,
+        APPROVAL_BLOCK_RE, ApprovalGateDecision, BUG_CODE_BINDING_PROTOCOL_ERROR, BUG_CODE_CONFLICTING_VERDICT,
         BUG_CODE_DISPATCH_PROTOCOL, BUG_CODE_ELEVEN_QUESTIONS, BUG_CODE_INVALID_VERDICT_TOKEN,
-        BUG_CODE_MALFORMED_APPROVAL_BLOCK, BUG_CODE_MISSING_APPROVAL_BLOCK, BUG_CODE_UNKNOWN,
-        KNOWN_UNKNOWN_BUG_CODES, OwnerApproval, VALID_TRI_STATE_VERDICTS,
+        BUG_CODE_MALFORMED_APPROVAL_BLOCK, BUG_CODE_MISSING_APPROVAL_BLOCK, BUG_CODE_UNKNOWN, KV_RE,
+        KNOWN_UNKNOWN_BUG_CODES, OwnerApproval, VALID_TRI_STATE_VERDICTS, _ALLOWED_APPROVAL_KEYS,
         VERDICT_APPROVE, VERDICT_CLASSIFICATION_APPROVED, VERDICT_CLASSIFICATION_BUG,
         VERDICT_CLASSIFICATION_BUSINESS_REJECT, VERDICT_REJECT, VERDICT_UNKNOWN,
+        _approval_match_kv_end, _extract_eleven_questions_prefix,
         approval_decision_result_fields, block_targets_owner_sha, build_unknown_bug_diagnostic,
         classify_unknown_bug_code, classify_verdict, filter_target_approval_matches,
         format_approval_blocking_reason, verify_all_owner_approvals,
     )
 except ImportError:
     from _release_approval_verdict import (  # type: ignore[no-redef]
-        ApprovalGateDecision, BUG_CODE_BINDING_PROTOCOL_ERROR, BUG_CODE_CONFLICTING_VERDICT,
+        APPROVAL_BLOCK_RE, ApprovalGateDecision, BUG_CODE_BINDING_PROTOCOL_ERROR, BUG_CODE_CONFLICTING_VERDICT,
         BUG_CODE_DISPATCH_PROTOCOL, BUG_CODE_ELEVEN_QUESTIONS, BUG_CODE_INVALID_VERDICT_TOKEN,
-        BUG_CODE_MALFORMED_APPROVAL_BLOCK, BUG_CODE_MISSING_APPROVAL_BLOCK, BUG_CODE_UNKNOWN,
-        KNOWN_UNKNOWN_BUG_CODES, OwnerApproval, VALID_TRI_STATE_VERDICTS,
+        BUG_CODE_MALFORMED_APPROVAL_BLOCK, BUG_CODE_MISSING_APPROVAL_BLOCK, BUG_CODE_UNKNOWN, KV_RE,
+        KNOWN_UNKNOWN_BUG_CODES, OwnerApproval, VALID_TRI_STATE_VERDICTS, _ALLOWED_APPROVAL_KEYS,
         VERDICT_APPROVE, VERDICT_CLASSIFICATION_APPROVED, VERDICT_CLASSIFICATION_BUG,
         VERDICT_CLASSIFICATION_BUSINESS_REJECT, VERDICT_REJECT, VERDICT_UNKNOWN,
+        _approval_match_kv_end, _extract_eleven_questions_prefix,
         approval_decision_result_fields, block_targets_owner_sha, build_unknown_bug_diagnostic,
         classify_unknown_bug_code, classify_verdict, filter_target_approval_matches,
         format_approval_blocking_reason, verify_all_owner_approvals,
@@ -143,12 +145,6 @@ _GLOBAL_CONTRACT_V2_FALLBACK = (
     "authority and output `AIMBA_RELEASE_APPROVAL`."
 )
 
-APPROVAL_BLOCK_RE = re.compile(
-    r"AIMBA_RELEASE_APPROVAL\s*:\s*(?P<body>(?:(?!\s*AIMBA_RELEASE_APPROVAL\s*:)[^\n]*\n?){1,12})",
-    re.IGNORECASE,
-)
-KV_RE = re.compile(r"^\s*([a-zA-Z0-9_-]+)\s*:\s*(.*?)\s*$")
-_ALLOWED_APPROVAL_KEYS = frozenset({"owner", "release_sha", "session_id", "verdict", "rejected_prs", "summary"})
 PR_NUM_RE = re.compile(r"#?(\d+)")
 _FENCE_LINE_RE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
 _TRAILING_FENCED_APPROVAL_RE = re.compile(
@@ -700,42 +696,6 @@ def _parse_single_approval_block(
         require_expected_session_id=require_expected_session_id,
     )
     return item, reason
-
-
-def _approval_match_kv_end(m: re.Match[str]) -> int:
-    pos = end = m.start("body")
-    for line in m.group("body").splitlines(keepends=True):
-        s = line.strip()
-        kv = KV_RE.match(s) if s else None
-        if kv and kv.group(1).strip().lower() in _ALLOWED_APPROVAL_KEYS:
-            end = pos + len(line)
-        elif s and end > m.start("body"):
-            break
-        pos += len(line)
-    return end
-
-
-def _extract_eleven_questions_prefix(
-    raw_text: str, *, tf_match: re.Match[str] | None, used_trailing_fence: bool,
-    ignore_other_target_blocks: bool, expected_owner: str, expected_sha: str,
-) -> str:
-    if used_trailing_fence and tf_match is not None:
-        inner = tf_match.group("inner")
-        all_inner = list(APPROVAL_BLOCK_RE.finditer(inner))
-        target_inner = filter_target_approval_matches(all_inner, expected_owner=expected_owner, expected_sha=expected_sha) if ignore_other_target_blocks else all_inner
-        inner_start = target_inner[-1].start() if target_inner else 0
-        prev_inner_end = max((_approval_match_kv_end(m) for m in all_inner if m.start() < inner_start), default=None)
-        if prev_inner_end is not None:
-            return inner[prev_inner_end:inner_start]
-        pre_clean = strip_non_authoritative_block_markdown(raw_text[:tf_match.start()])
-        pre_blocks = list(APPROVAL_BLOCK_RE.finditer(mask_inline_backticks_preserving_offsets(pre_clean)))
-        return pre_clean[_approval_match_kv_end(pre_blocks[-1]):] if pre_blocks else pre_clean
-    block_clean = strip_non_authoritative_block_markdown(raw_text)
-    all_matches = list(APPROVAL_BLOCK_RE.finditer(mask_inline_backticks_preserving_offsets(block_clean)))
-    block_matches = filter_target_approval_matches(all_matches, expected_owner=expected_owner, expected_sha=expected_sha) if ignore_other_target_blocks else all_matches
-    block_start = block_matches[-1].start() if block_matches else 0
-    prev_block_end = max((_approval_match_kv_end(m) for m in all_matches if m.start() < block_start), default=0)
-    return block_clean[prev_block_end:block_start]
 
 
 def _parse_owner_approval_with_code(
