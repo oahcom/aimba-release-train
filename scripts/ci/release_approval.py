@@ -759,7 +759,7 @@ def _parse_owner_approval_with_code(
         eq_prefix = _extract_eleven_questions_prefix(
             raw_text, tf_match=tf_match, used_trailing_fence=used_trailing_fence,
             ignore_other_target_blocks=ignore_other_target_blocks,
-            expected_owner=expected_owner, expected_sha=expected_sha,
+            expected_owner=expected_owner, expected_sha=expected_sha, mask_fn=mask_inline_backticks_preserving_offsets,
         )
         ok_q, q_reason = validate_eleven_questions_reply(eq_prefix, expected_owner=expected_owner, pre_sliced=True)
         if not ok_q:

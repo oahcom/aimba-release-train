@@ -113,7 +113,9 @@ def _approval_match_kv_end(m: re.Match[str]) -> int:
 def _extract_eleven_questions_prefix(
     raw_text: str, *, tf_match: re.Match[str] | None, used_trailing_fence: bool,
     ignore_other_target_blocks: bool, expected_owner: str, expected_sha: str,
+    mask_fn: Any = None,
 ) -> str:
+    _mask = mask_fn or mask_inline_backticks_preserving_offsets
     if used_trailing_fence and tf_match is not None:
         inner = tf_match.group("inner")
         all_inner = list(APPROVAL_BLOCK_RE.finditer(inner))
@@ -123,10 +125,10 @@ def _extract_eleven_questions_prefix(
         if prev_inner_end is not None:
             return inner[prev_inner_end:inner_start]
         pre_clean = strip_non_authoritative_block_markdown(raw_text[:tf_match.start()])
-        pre_blocks = list(APPROVAL_BLOCK_RE.finditer(mask_inline_backticks_preserving_offsets(pre_clean)))
+        pre_blocks = list(APPROVAL_BLOCK_RE.finditer(_mask(pre_clean)))
         return pre_clean[_approval_match_kv_end(pre_blocks[-1]):] if pre_blocks else pre_clean
     block_clean = strip_non_authoritative_block_markdown(raw_text)
-    all_matches = list(APPROVAL_BLOCK_RE.finditer(mask_inline_backticks_preserving_offsets(block_clean)))
+    all_matches = list(APPROVAL_BLOCK_RE.finditer(_mask(block_clean)))
     block_matches = filter_target_approval_matches(all_matches, expected_owner=expected_owner, expected_sha=expected_sha) if ignore_other_target_blocks else all_matches
     block_start = block_matches[-1].start() if block_matches else 0
     prev_block_end = max((_approval_match_kv_end(m) for m in all_matches if m.start() < block_start), default=0)
