@@ -19,6 +19,7 @@ except ImportError:  # pragma: no cover
     from _release_train_integrated_conflict_guard import _eject_integrated_pr  # type: ignore[no-redef]
 
 from release_train_git_utils import replay_verified_commits
+from release_train_signal_guard import RunCancelledError
 
 
 def fetch_release_branch(
@@ -198,6 +199,8 @@ def retarget_open_prs(
             try:
                 gh.retarget_pr_base(number, new_base)
                 retargeted.append(number)
+            except RunCancelledError:
+                raise
             except Exception as exc:
                 failures.append({"number": number, "error": f"{type(exc).__name__}: {exc}"})
     return retargeted
@@ -220,6 +223,14 @@ def retarget_rollover_open_prs(
     if today_date is None:
         return {"status": "skipped_invalid_branch", "old_base": None, "new_base": today_branch, "retargeted": [], "failed": []}
     yesterday_branch = f"release/{(today_date - timedelta(days=1)).isoformat()}"
+    if not callable(getattr(gh, "branch_exists", None)) or not callable(getattr(gh, "compare_branches", None)):
+        return {
+            "status": "skipped_unsupported_client",
+            "old_base": yesterday_branch,
+            "new_base": today_branch,
+            "retargeted": [],
+            "failed": [],
+        }
     if not gh.branch_exists(today_branch):
         return {"status": "skipped_today_missing", "old_base": yesterday_branch, "new_base": today_branch, "retargeted": [], "failed": []}
     if not gh.branch_exists(yesterday_branch):

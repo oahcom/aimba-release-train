@@ -8,6 +8,7 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 from release_train_issue_close import make_github_issue_verifier
+from release_train_signal_guard import RunCancelledError
 
 
 @dataclass(frozen=True)
@@ -145,7 +146,15 @@ def stage_preflight_and_branch(
     if sel.today_branch_exists and sel.selection_status == "today_branch" and not cfg.dry_run:
         retarget_rollover_fn = getattr(rt, "retarget_rollover_open_prs", None)
         if callable(retarget_rollover_fn):
-            retarget_rollover_fn(gh, tb, dry_run=cfg.dry_run)
+            try:
+                retarget_rollover_fn(gh, tb, dry_run=cfg.dry_run)
+            except RunCancelledError:
+                raise
+            except Exception as exc:
+                print(
+                    f"[release-train] WARNING: rollover_retarget_error branch={tb} error={type(exc).__name__}: {exc}",
+                    file=sys.stderr,
+                )
     prs = gh.list_ready_prs(today_branch=tb if sel.today_branch_exists else None)
     elig, skip = rt.select_eligible_prs(
         prs,

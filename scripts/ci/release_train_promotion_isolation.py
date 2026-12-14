@@ -23,8 +23,12 @@ from release_train_owner_rejection import (
     isolate_and_replay_remaining_prs,
     validate_rejection_decision,
 )
+from release_train_git_utils import (
+    _restore_checkout_and_delete_staging,
+    _rollback_staging_on_error,
+    _run_git_cleanup,
+)
 from release_train_selection import bisect_batch
-from release_train_signal_guard import RunCancelledError
 try:
     from scripts.ci._release_train_parallel_split import SpeculativeState, run_parallel_disjoint_splits
     from scripts.ci._release_train_promotion_isolation_helpers import invoke_verify_candidate_ci, resolve_active_cancel_event
@@ -92,16 +96,6 @@ def _can_fast_forward_prefix(
         return None
     actual = [line.strip().lower() for line in rev.stdout.splitlines() if line.strip()]
     return tip_sha if actual == normalized else None
-
-
-def _run_git_cleanup(repo_dir: str, args: Sequence[str]) -> subprocess.CompletedProcess[str]:
-    """Run a teardown git command bounded by the active signal guard cleanup budget."""
-    try:
-        return _run_git(repo_dir, args, allow_during_cleanup=True)
-    except TypeError as type_exc:
-        if "allow_during_cleanup" not in str(type_exc):
-            raise
-        return _run_git(repo_dir, args)
 
 
 def _checkout_reset_staging(
@@ -595,61 +589,6 @@ def _run_chunk_bisect_and_verify(
             + ("; ".join(comb_reasons) or "unknown error")
         )
     return comb_sha, ok_items, ejected
-
-
-def _rollback_staging_on_error(
-    repo_dir: str,
-    staging_branch: str,
-    branch_ref: str,
-    clean_base: str,
-) -> None:
-    """Reset temporary staging branch back to clean_base if it exists during exception unwinding."""
-    try:
-        branch_state = _run_git_cleanup(repo_dir, ["show-ref", "--verify", "--quiet", branch_ref])
-        if branch_state.returncode == 0:
-            _checkout_reset_staging(repo_dir, staging_branch, clean_base, allow_during_cleanup=True)
-        elif branch_state.returncode != 1:
-            raise RuntimeError(f"Fail-Closed: cannot inspect temporary staging branch {staging_branch}")
-    except RunCancelledError as exc:
-        print(
-            f"WARNING: staging rollback interrupted by exhausted cleanup budget for {staging_branch}: {exc}",
-            file=sys.stderr,
-        )
-
-
-def _restore_checkout_and_delete_staging(
-    repo_dir: str,
-    staging_branch: str,
-    branch_ref: str,
-    original_ref: str,
-    original_sha: str,
-) -> None:
-    """Restore original git checkout and delete the temporary staging branch."""
-    try:
-        restore = _run_git_cleanup(
-            repo_dir,
-            ["checkout", original_ref] if original_ref else ["checkout", "--detach", original_sha],
-        )
-        if restore.returncode != 0:
-            raise RuntimeError(
-                f"Fail-Closed: cannot restore checkout after staging: {restore.stderr.strip()}"
-            )
-        branch_state = _run_git_cleanup(repo_dir, ["show-ref", "--verify", "--quiet", branch_ref])
-        if branch_state.returncode == 0:
-            deleted = _run_git_cleanup(repo_dir, ["branch", "-D", staging_branch])
-            if deleted.returncode != 0:
-                raise RuntimeError(
-                    f"Fail-Closed: cannot clean temporary staging branch {staging_branch}: {deleted.stderr.strip()}"
-                )
-        elif branch_state.returncode != 1:
-            raise RuntimeError(
-                f"Fail-Closed: cannot inspect temporary staging branch {staging_branch}: {branch_state.stderr.strip()}"
-            )
-    except RunCancelledError as exc:
-        print(
-            f"WARNING: staging teardown interrupted by exhausted cleanup budget for {staging_branch}: {exc}",
-            file=sys.stderr,
-        )
 
 
 def _record_owner_rejections(

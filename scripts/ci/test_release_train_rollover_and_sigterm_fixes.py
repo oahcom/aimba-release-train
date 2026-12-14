@@ -22,7 +22,7 @@ for _p in (_REPO_ROOT, _CI_DIR):
         sys.path.insert(0, _p)
 
 from scripts.ci import _release_train_turbo_helpers as turbo_helpers
-from scripts.ci.release_train_integration import retarget_rollover_open_prs
+from scripts.ci.release_train_integration import retarget_open_prs, retarget_rollover_open_prs
 from scripts.ci.release_train_phase2 import BranchSelection
 from scripts.ci.release_train_promotion_isolation import (
     _restore_checkout_and_delete_staging,
@@ -30,6 +30,7 @@ from scripts.ci.release_train_promotion_isolation import (
 )
 from scripts.ci.release_train_selection import CST
 from scripts.ci.release_train_signal_guard import (
+    RunCancelledError,
     ShutdownSignalGuard,
     format_cancelled_run_payload,
 )
@@ -249,6 +250,148 @@ class MidnightRolloverRetargetTests(unittest.TestCase):
             call_order,
             ["retarget:release/2026-12-15:False", "list_ready_prs:release/2026-12-15"],
         )
+
+
+
+    def test_dry_run_skips_listing_and_retargeting_after_ancestor_check(self) -> None:
+        gh = _StubRolloverGH(
+            existing_branches={"release/2026-12-14", "release/2026-12-15"},
+            compare_result={"status": "identical", "ahead_by": 0, "behind_by": 0},
+            open_prs_by_base={"release/2026-12-14": [{"number": 501}]},
+        )
+        res = retarget_rollover_open_prs(gh, "release/2026-12-15", dry_run=True)
+        self.assertEqual(res["status"], "dry_run")
+        self.assertEqual(res["retargeted"], [])
+        self.assertEqual(res["failed"], [])
+        self.assertEqual(gh.compare_calls, [("release/2026-12-15", "release/2026-12-14")])
+        self.assertEqual(gh.list_calls, [])
+        self.assertEqual(gh.retarget_calls, [])
+
+    def test_skips_cleanly_when_client_lacks_branch_exists_or_compare_branches(self) -> None:
+        res = retarget_rollover_open_prs(SimpleNamespace(), "release/2026-12-15")
+        self.assertEqual(res["status"], "skipped_unsupported_client")
+        self.assertEqual(res["old_base"], "release/2026-12-14")
+        self.assertEqual(res["retargeted"], [])
+        self.assertEqual(res["failed"], [])
+
+    def test_compare_branches_exception_propagates_from_retarget_rollover_without_retargeting(self) -> None:
+        gh = _StubRolloverGH(
+            existing_branches={"release/2026-12-14", "release/2026-12-15"},
+            compare_result={"status": "identical", "ahead_by": 0},
+            open_prs_by_base={"release/2026-12-14": [{"number": 601}]},
+        )
+
+        def _boom(_base: str, _head: str) -> dict:
+            raise RuntimeError("transient compare_branches error")
+
+        gh.compare_branches = _boom  # type: ignore[method-assign]
+        with self.assertRaisesRegex(RuntimeError, "transient compare_branches error"):
+            retarget_rollover_open_prs(gh, "release/2026-12-15")
+        self.assertEqual(gh.list_calls, [])
+        self.assertEqual(gh.retarget_calls, [])
+
+    def test_stage_preflight_and_branch_isolates_compare_branches_exception_but_propagates_cancel(self) -> None:
+        call_order: list[str] = []
+
+        class _FakeGH:
+            def __init__(self, repo: str, dry_run: bool = False) -> None:
+                self.repo = repo
+                self.dry_run = dry_run
+
+            def branch_exists(self, _branch: str) -> bool:
+                return True
+
+            def compare_branches(self, _base: str, _head: str) -> dict:
+                raise RuntimeError("transient compare_branches failure")
+
+            def list_ready_prs(self, *, today_branch: str | None = None):
+                call_order.append(f"list_ready_prs:{today_branch}")
+                return []
+
+        class _FakeStatus:
+            def mark_running(self, **kwargs) -> None:
+                pass
+
+        class _FakeGuard:
+            def callback(self, fn) -> None:
+                pass
+
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "sessions.sqlite3"
+            db_path.write_text("", encoding="utf-8")
+            rt = SimpleNamespace(
+                GitHubCLI=_FakeGH,
+                CST=CST,
+                datetime=datetime,
+                daily_release_branches=lambda _dt: ("release/2026-12-15", "release/2026-12-16"),
+                daily_release_tag=lambda _dt: "v2026.12.15",
+                make_sqlite_session_verifier=lambda *_a, **_kw: (lambda *_x: (True, "ok")),
+                run_startup_preflight=lambda *_a, **_kw: None,
+                _verify_baseline_digest=lambda *_a, **_kw: None,
+                _resolve_baseline_digest_path=lambda *_a, **_kw: Path(td) / "digest.md",
+                resolve_target_release_branch=lambda *_a, **_kw: BranchSelection(
+                    target_date=date(2026, 12, 15),
+                    today_branch="release/2026-12-15",
+                    next_branch="release/2026-12-16",
+                    today_branch_exists=True,
+                    selection_status="today_branch",
+                ),
+                load_required_checks=lambda: ["CI"],
+                retarget_rollover_open_prs=retarget_rollover_open_prs,
+                select_eligible_prs=lambda *_a, **_kw: ([], []),
+            )
+            cfg = TrainRunConfig(
+                repo="oahcom/AiMemoryBrainArchitecture",
+                dry_run=False,
+                lock_path=Path(td) / "rt.lock",
+                timeout_per_pr=60,
+                batch_size=10,
+                require_review_evidence=False,
+                chatgpt_eval_cmd=None,
+                approval_issue=None,
+                session_db=str(db_path),
+                effective_max_commits=20,
+            )
+            stderr_buf = io.StringIO()
+            with redirect_stderr(stderr_buf):
+                stage_preflight_and_branch(
+                    cfg,
+                    release_date=None,
+                    train_status=_FakeStatus(),
+                    release_guard=_FakeGuard(),
+                    rt=rt,
+                )
+            self.assertEqual(call_order, ["list_ready_prs:release/2026-12-15"])
+            self.assertIn("rollover_retarget_error", stderr_buf.getvalue())
+
+            def _cancel_retarget(*_a, **_kw):
+                raise RunCancelledError("cancelled by SIGTERM")
+
+            rt.retarget_rollover_open_prs = _cancel_retarget
+            with self.assertRaises(RunCancelledError):
+                stage_preflight_and_branch(
+                    cfg,
+                    release_date=None,
+                    train_status=_FakeStatus(),
+                    release_guard=_FakeGuard(),
+                    rt=rt,
+                )
+
+    def test_retarget_open_prs_propagates_run_cancelled_error_immediately(self) -> None:
+        gh = _StubRolloverGH(
+            existing_branches={"release/2026-12-14", "release/2026-12-15"},
+            compare_result={"status": "identical", "ahead_by": 0},
+            open_prs_by_base={"release/2026-12-14": [{"number": 701}, {"number": 702}]},
+        )
+
+        def _cancel_on_first(_pr: int, _base: str) -> None:
+            raise RunCancelledError("cancelled during retarget")
+
+        gh.retarget_pr_base = _cancel_on_first  # type: ignore[method-assign]
+        failures: list[dict] = []
+        with self.assertRaises(RunCancelledError):
+            retarget_open_prs(gh, "release/2026-12-14", "release/2026-12-15", failures=failures)
+        self.assertEqual(failures, [])
 
 
 class SigtermPayloadAndTeardownTests(unittest.TestCase):

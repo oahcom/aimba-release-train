@@ -367,17 +367,9 @@ def parse_bounded_int_env(
 
 
 try:
-    from scripts.ci.release_train_signal_guard import (
-        current_invocation_id,
-        resolve_scripts_sha,
-        signal_process_graceful,
-    )
+    from scripts.ci.release_train_signal_guard import RunCancelledError, current_invocation_id, resolve_scripts_sha, signal_process_graceful
 except ImportError:  # pragma: no cover
-    from release_train_signal_guard import (  # type: ignore[no-redef]
-        current_invocation_id,
-        resolve_scripts_sha,
-        signal_process_graceful,
-    )
+    from release_train_signal_guard import RunCancelledError, current_invocation_id, resolve_scripts_sha, signal_process_graceful  # type: ignore[no-redef]
 
 DEFAULT_TURBO_STOP_GRACE_SECONDS = 30.0
 TURBO_STOP_GRACE_SECONDS_ENV = "AIMBA_TURBO_STOP_GRACE_SECONDS"
@@ -719,9 +711,17 @@ def _reconcile_active_release_protection(
         return {"branch": active_release_branch, "status": "error", "error": safe_err}
 
 
-def _retarget_rollover_prs_if_needed(repo: str, active_release_branch: str, *, dry_run: bool = False) -> dict[str, Any]:
+def _retarget_rollover_prs_if_needed(
+    repo: str,
+    active_release_branch: str,
+    *,
+    dry_run: bool = False,
+    retarget_rollover_fn: Optional[Callable[[str, str], Any]] = None,
+) -> Any:
     """Fail-closed rollover retarget from yesterday's release branch to active_release_branch."""
     try:
+        if retarget_rollover_fn is not None:
+            return retarget_rollover_fn(repo, active_release_branch)
         from scripts.ci.release_train_github import GitHubCLI
         from scripts.ci.release_train_integration import retarget_rollover_open_prs
 
@@ -729,6 +729,8 @@ def _retarget_rollover_prs_if_needed(repo: str, active_release_branch: str, *, d
         if res.get("status") in ("retargeted", "partial_failure", "refused_not_ancestor"):
             log_turbo_event("rollover_retarget", branch=active_release_branch, old_base=res.get("old_base"), status=res.get("status"), retargeted=len(res.get("retargeted") or ()), failed=len(res.get("failed") or ()))
         return res
+    except RunCancelledError:
+        raise
     except Exception as exc:
         safe_err = _sanitize_error(exc)
         log_turbo_event("rollover_retarget_error", branch=active_release_branch, error=type(exc).__name__)
@@ -859,16 +861,9 @@ def run_pre_cycle_governance_hooks(
     if not summary["main_sync_blocked"] and active_release_branch == fallback_branch and (
         retarget_rollover_fn is not None or (sync_repo_dir is not None and (main_sync_fn is None or owner_gate_fn is None))
     ):
-        if retarget_rollover_fn is not None:
-            try:
-                summary["rollover_retarget"] = retarget_rollover_fn(repo, active_release_branch)
-            except Exception as exc:
-                safe_err = _sanitize_error(exc)
-                log_turbo_event("rollover_retarget_error", branch=active_release_branch, error=type(exc).__name__)
-                print(f"[turbo] WARNING: rollover PR retarget failed for {active_release_branch}: {safe_err}", file=sys.stderr)
-                summary["rollover_retarget"] = {"new_base": active_release_branch, "status": "error", "error": safe_err, "retargeted": [], "failed": []}
-        else:
-            summary["rollover_retarget"] = _retarget_rollover_prs_if_needed(repo, active_release_branch, dry_run=dry_run)
+        summary["rollover_retarget"] = _retarget_rollover_prs_if_needed(
+            repo, active_release_branch, dry_run=dry_run, retarget_rollover_fn=retarget_rollover_fn,
+        )
     if not run_owner_gate:
         return summary
     if sync_repo_dir is None:
