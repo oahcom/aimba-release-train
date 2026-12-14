@@ -148,7 +148,7 @@ def _find_html_tag_end(
         next_sq = s.find("'", start, gt)
         dq_in, sq_in = next_dq, next_sq
     else:
-        next_dq, next_sq, failed_quotes = memo
+        next_dq, next_sq, failed_quotes = memo[:3]
         if next_dq != -1 and next_dq < start:
             next_dq = memo[0] = s.find('"', start)
         if next_sq != -1 and next_sq < start:
@@ -182,6 +182,12 @@ def _find_html_tag_end(
                 return -1, -1
             if memo is None:
                 cur_dq = cur_sq = -2
+        if memo is not None and len(memo) > 3:
+            if memo[3] != -1 and memo[3] < p:
+                memo[3] = s.find("</", p)
+            if memo[3] != -1 and memo[3] < gt:
+                failed_quotes.update(visited)
+                return -1, next_gt
         if memo is None:
             if cur_dq != -1 and cur_dq < p:
                 cur_dq = s.find('"', p, gt)

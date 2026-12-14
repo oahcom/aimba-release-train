@@ -14,6 +14,7 @@ Enforces three explicit verdict states:
 
 from __future__ import annotations
 
+import html
 import re
 from dataclasses import dataclass, field
 from typing import Any, Sequence
@@ -618,8 +619,10 @@ try:
         _OWNER_BODY_CONFLICT_RAW_RE,
         _OWNER_JSON_CONFLICT_RE,
         _OWNER_VERDICT_LINE_CONFLICT_RE,
+        _UNANCHORED_VERDICT_CONFLICT_RE,
         _has_outside_backtick_verdict_line_conflict,
         _has_owner_body_conflict,
+        _has_unclosed_html_tag_conflict,
         _normalize_conflict_text,
         _strip_outside_line_prefix,
         _strip_safe_html_inline_tags,
@@ -632,8 +635,10 @@ except ImportError:
         _OWNER_BODY_CONFLICT_RAW_RE,
         _OWNER_JSON_CONFLICT_RE,
         _OWNER_VERDICT_LINE_CONFLICT_RE,
+        _UNANCHORED_VERDICT_CONFLICT_RE,
         _has_outside_backtick_verdict_line_conflict,
         _has_owner_body_conflict,
+        _has_unclosed_html_tag_conflict,
         _normalize_conflict_text,
         _strip_outside_line_prefix,
         _strip_safe_html_inline_tags,

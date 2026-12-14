@@ -3257,5 +3257,98 @@ class TestRound2ThreePartyAuditRemediation(unittest.TestCase):
                 self.assertLess(time.perf_counter() - t0, 0.5, f"slow on {label}")
                 self.assertIsInstance(out, str)
 
+    def test_r19_p1_unclosed_html_prefix_unicode_me_mc_and_html_entities(self) -> None:
+        import time
+
+        fenced_b = (
+            "```\n"
+            "AIMBA_RELEASE_APPROVAL:\n"
+            "owner: B\n"
+            f"release_sha: {SHA_HEAD}\n"
+            f"session_id: {SID_1}\n"
+            "verdict: APPROVE\n"
+            "rejected_prs: none\n"
+            "summary: Verified changes and all tests pass.\n"
+            "```"
+        )
+        r19_conflict_payloads = [
+            '<b x="a<b>V</b>ERDICT: REJECT',
+            '<b x="a<b>VERDICT: REJECT</b>',
+            "<b x='a<b>V</b>ERDICT: REJECT",
+            '<b x="a<span>c</span>annot approve',
+            '<b x="a<span>"</span>approved": false}',
+            '<b x="aVERDICT: REJECT',
+            "VERDICT: RE\u20ddJECT",
+            "cannot\u20de approve",
+            '{"approved": fal\u20ddse}',
+            "VERDICT: RE\u0903JECT",
+            "cannot\u0903 approve",
+            '{"approved": fal\u0903se}',
+            "VERDICT&#58; REJECT",
+            "&#86;ERDICT: REJECT",
+            "{&quot;approved&quot;: false}",
+            "&lt;b&gt;V&lt;/b&gt;ERDICT: REJECT",
+        ]
+        for payload in r19_conflict_payloads:
+            with self.subTest(r19_conflict=payload):
+                parsed, reason = ra.parse_owner_approval_tristate(
+                    f"{payload}\n{fenced_b}",
+                    expected_owner="B",
+                    expected_sha=SHA_HEAD,
+                    expected_session_id=SID_1,
+                    require_expected_session_id=True,
+                )
+                self.assertEqual(parsed.verdict, "UNKNOWN", f"Expected UNKNOWN for {payload!r}, got {parsed.verdict} ({reason})")
+                self.assertTrue(parsed.is_bug)
+
+        legit_summary_me = (
+            "```\n"
+            "AIMBA_RELEASE_APPROVAL:\n"
+            "owner: B\n"
+            f"release_sha: {SHA_HEAD}\n"
+            f"session_id: {SID_1}\n"
+            "verdict: APPROVE\n"
+            "rejected_prs: none\n"
+            "summary: Verified invariants but cannot\u20dd approve this change.\n"
+            "```"
+        )
+        parsed_me, reason_me = ra.parse_owner_approval_tristate(
+            legit_summary_me,
+            expected_owner="B",
+            expected_sha=SHA_HEAD,
+            expected_session_id=SID_1,
+            require_expected_session_id=True,
+        )
+        self.assertEqual(parsed_me.verdict, "UNKNOWN", f"Expected UNKNOWN for Me in summary, got {parsed_me.verdict} ({reason_me})")
+        self.assertTrue(parsed_me.is_bug)
+
+        benign_r19 = [
+            "if x < b and b > 0: all checks passed.",
+            "&lt;b&gt;Note&lt;/b&gt;: Verified all checks cleanly.",
+        ]
+        for payload in benign_r19:
+            with self.subTest(r19_benign=payload):
+                parsed, reason = ra.parse_owner_approval_tristate(
+                    f"{payload}\n{fenced_b}",
+                    expected_owner="B",
+                    expected_sha=SHA_HEAD,
+                    expected_session_id=SID_1,
+                    require_expected_session_id=True,
+                )
+                self.assertEqual(parsed.verdict, "APPROVE", f"Expected APPROVE for {payload!r}, got {parsed.verdict} ({reason})")
+                self.assertFalse(parsed.is_bug)
+
+        stress_165k = ('<b x="a<b>"</b>\n' * 12000) + 'z="\nx>'
+        t0 = time.perf_counter()
+        parsed_stress, _ = ra.parse_owner_approval_tristate(
+            f"{stress_165k}\n{fenced_b}",
+            expected_owner="B",
+            expected_sha=SHA_HEAD,
+            expected_session_id=SID_1,
+            require_expected_session_id=True,
+        )
+        self.assertLess(time.perf_counter() - t0, 0.5)
+        self.assertEqual(parsed_stress.verdict, "APPROVE")
+
 if __name__ == "__main__":
     unittest.main()

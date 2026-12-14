@@ -8,6 +8,7 @@ re-export contract from `_release_approval_verdict.py`.
 
 from __future__ import annotations
 
+import html
 import re
 import unicodedata
 from typing import Any
@@ -35,6 +36,11 @@ _OWNER_VERDICT_LINE_PAT = (
     rf"(?:\d+[.)](?>{_HWS}|[*_`~])*)?(?:\[[ xX]\](?>{_HWS}|[*_`~])*)?"
     rf"(?:final(?>{_HWS}|[_\-*`~])+verdict|verdict|decision|status|conclusion|outcome|recommendation|最终裁决|裁决|结论)"
     rf"(?>{_HWS}|[*_`~])*[:：](?>{_HWS}|[*_`~])*{_CONFLICT_TOKENS_PAT}\b"
+)
+_UNANCHORED_VERDICT_CONFLICT_RE = re.compile(
+    rf"(?:final(?>{_HWS}|[_\-*`~])+verdict|verdict|decision|status|conclusion|outcome|recommendation|最终裁决|裁决|结论)"
+    rf"(?>{_HWS}|[*_`~])*[:：](?>{_HWS}|[*_`~])*{_CONFLICT_TOKENS_PAT}\b",
+    re.IGNORECASE,
 )
 _OWNER_JSON_CONFLICT_PAT = (
     r"(?:"
@@ -113,7 +119,7 @@ def _strip_safe_html_inline_tags(text: str) -> str:
     pos = 0
     last = 0
     next_gt = -2
-    memo: list[Any] = [-2, -2, set()]
+    memo: list[Any] = [-2, -2, set(), -2]
     while True:
         m = _SAFE_HTML_INLINE_TAG_START_RE.search(text, pos)
         if m is None:
@@ -134,16 +140,36 @@ def _strip_safe_html_inline_tags(text: str) -> str:
 
 
 def _normalize_conflict_text(text: str) -> str:
-    """Normalize line breaks, NFKD + Mn/Cf invisible chars, homoglyphs, and safe inline HTML tags."""
+    """Normalize line breaks, NFKD + Mn/Me/Mc/Cf invisible chars, homoglyphs, and safe inline HTML tags."""
+    if "&" in text:
+        text = html.unescape(text)
     norm = _LINE_BREAK_RE.sub("\n", text)
     if not norm.isascii():
         norm = "".join(
             ch for ch in unicodedata.normalize("NFKD", norm)
-            if ch not in _EXTRA_INVISIBLE_CHARS and unicodedata.category(ch) not in ("Mn", "Cf")
+            if ch not in _EXTRA_INVISIBLE_CHARS and unicodedata.category(ch) not in ("Mn", "Me", "Mc", "Cf")
         ).translate(_HOMOGLYPH_TRANS)
     if "<" in norm:
         norm = _strip_safe_html_inline_tags(norm)
     return norm
+
+
+def _has_unclosed_html_tag_conflict(norm: str, *, line_only: bool) -> bool:
+    lowered = norm.translate(_RE_IGNORECASE_FOLD).lower()
+    check_verdict = (":" in norm or "：" in norm) and any(k in lowered for k in _VERDICT_LINE_KEYWORDS_LOWER)
+    check_phrase = not line_only and any(k in lowered for k in _PHRASE_HINT_KEYWORDS_LOWER)
+    if not check_verdict and not check_phrase:
+        return False
+    for line in norm.splitlines():
+        if "<" not in line:
+            continue
+        m = _SAFE_HTML_INLINE_TAG_START_RE.search(line)
+        if m is not None and (
+            (check_verdict and _UNANCHORED_VERDICT_CONFLICT_RE.search(line, m.end()) is not None)
+            or (check_phrase and _OWNER_PHRASE_HINT_RE.search(line, m.end()) is not None)
+        ):
+            return True
+    return False
 
 
 def _has_owner_body_conflict(text: str, *, line_only: bool = False) -> bool:
@@ -152,7 +178,9 @@ def _has_owner_body_conflict(text: str, *, line_only: bool = False) -> bool:
         return False
     norm = _normalize_conflict_text(text)
     pat = _OWNER_VERDICT_LINE_CONFLICT_RE if line_only else _OWNER_BODY_CONFLICT_RE
-    return bool(pat.search(norm))
+    if pat.search(norm):
+        return True
+    return "<" in norm and _has_unclosed_html_tag_conflict(norm, line_only=line_only)
 
 
 def _summary_has_body_conflict(summary: str) -> bool:
@@ -532,6 +560,8 @@ def has_outside_body_rejection_conflict(outside_text: str) -> bool:
     """Linear-time line-by-line detector for rejection declarations outside an APPROVE block."""
     if not outside_text:
         return False
+    if "&" in outside_text:
+        outside_text = html.unescape(outside_text)
     if outside_text.isascii():
         norm_pre_html = (
             _LINE_BREAK_RE.sub("\n", outside_text)
@@ -542,11 +572,13 @@ def has_outside_body_rejection_conflict(outside_text: str) -> bool:
         norm_pre_html = _LINE_BREAK_RE.sub("\n", outside_text)
         norm_pre_html = "".join(
             ch for ch in unicodedata.normalize("NFKD", norm_pre_html)
-            if ch not in _EXTRA_INVISIBLE_CHARS and unicodedata.category(ch) not in ("Mn", "Cf")
+            if ch not in _EXTRA_INVISIBLE_CHARS and unicodedata.category(ch) not in ("Mn", "Me", "Mc", "Cf")
         ).translate(_HOMOGLYPH_TRANS)
     if "<" in norm_pre_html:
         norm = _strip_safe_html_inline_tags(norm_pre_html)
         if norm != norm_pre_html and _OWNER_BODY_CONFLICT_RE.search(norm) is not None:
+            return True
+        if "<" in norm and _has_unclosed_html_tag_conflict(norm, line_only=False):
             return True
     else:
         norm = norm_pre_html
