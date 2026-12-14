@@ -560,6 +560,17 @@ def evaluate_pr_owner_gate(
                 if latest.created_at:
                     _safe_rerun_pr_gate(rerun_pr_gate_fn, repo, head_sha, pr_number, only_before_created_at=latest.created_at)
                 return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="already_passed", run_number=run_count, status=latest.status)
+        def _reissue_auto_bypass() -> PRGateAction:
+            post_comment_fn(
+                repo, pr_number,
+                _build_receipt_comment(
+                    MAX_OWNER_GATE_RUNS, head_sha, "auto_bypassed",
+                    "2-run Owner review hard cap reached; re-issuing auto-bypassed receipt for current HEAD on explicit retry.",
+                    diff_fingerprint=resolve_pr_diff_fingerprint(repo_root, pr, head_sha=head_sha),
+                ),
+            )
+            _safe_rerun_pr_gate(rerun_pr_gate_fn, repo, head_sha, pr_number)
+            return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="auto_bypassed", run_number=MAX_OWNER_GATE_RUNS, status="auto_bypassed")
         return handle_stale_passed_or_bypassed_receipt(
             repo=repo, pr=pr, pr_number=pr_number, head_sha=head_sha, comments=comments, latest=latest,
             run_count=run_count, trusted_logins=trusted_logins, max_runs=MAX_OWNER_GATE_RUNS,
@@ -573,6 +584,7 @@ def evaluate_pr_owner_gate(
             make_transient_rollback_action_fn=_make_transient_rollback_action,
             pre_dispatch_budget_error_cls=PreDispatchBudgetExhaustedError,
             action_cls=PRGateAction,
+            reissue_auto_bypass_fn=_reissue_auto_bypass,
         )
 
     if run_count == 1:
