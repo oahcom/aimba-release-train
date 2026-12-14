@@ -402,6 +402,65 @@ class Stage1ScopedPrNumbersTest(RealGitDomainScopeReuseTestBase):
         self.assertEqual(cmd_prompt_shas["B"], issue_prompt_shas["B"])
         self.assertEqual(cmd_prompt_shas["C"], issue_prompt_shas["C"])
 
+    def test_pure_delete_and_cross_dir_rename_hit_old_and_new_domain_owners(self) -> None:
+        (self.repo / "crates/mod_b/obsolete.rs").write_text("pub fn old() -> u32 { 1 }\n", encoding="utf-8")
+        (self.repo / "crates/mod_b/portable.rs").write_text("pub fn move_me() -> u32 { 2 }\n", encoding="utf-8")
+        _git_run(self.repo, "add", "crates/mod_b/obsolete.rs", "crates/mod_b/portable.rs")
+        _git_run(self.repo, "commit", "-m", "chore: seed delete and rename targets")
+        self.base_sha = _git_run(self.repo, "rev-parse", "HEAD").lower()
+
+        _git_run(self.repo, "checkout", "-B", "pr-601", self.base_sha)
+        _git_run(self.repo, "rm", "crates/mod_b/obsolete.rs")
+        _git_run(self.repo, "commit", "-m", "refactor: delete obsolete mod_b file")
+        sha_601 = _git_run(self.repo, "rev-parse", "HEAD").lower()
+
+        _git_run(self.repo, "checkout", "-B", "pr-602", self.base_sha)
+        _git_run(self.repo, "mv", "crates/mod_b/portable.rs", "crates/mod_c/portable.rs")
+        _git_run(self.repo, "commit", "-m", "refactor: move portable across domains")
+        sha_602 = _git_run(self.repo, "rev-parse", "HEAD").lower()
+
+        sha_603 = self._make_pr_branch("pr-603", {"crates/mod_c/lib.rs": "pub fn c() -> u32 { 603 }\n"}, "feat: pr 603")
+        head_sha, changed_files = self._build_staging_branch(
+            "release-staging/split-2026-12-15-ffff6666", [sha_601, sha_602, sha_603]
+        )
+        ctx = self._make_ctx(
+            staging_branch="release-staging/split-2026-12-15-ffff6666",
+            last_good_sha=head_sha,
+            accepted=[601, 602, 603],
+            integrated_pr_nums=[601, 602],
+            changed_files=changed_files,
+            impacted_module_owners=["B", "C"],
+            pr_head_shas={601: sha_601, 602: sha_602, 603: sha_603},
+        )
+        prs_b, int_b = rtogc.scope_stage1_pr_numbers_for_owner(ctx, "B")
+        prs_c, int_c = rtogc.scope_stage1_pr_numbers_for_owner(ctx, "C")
+        self.assertEqual(prs_b, [601, 602])
+        self.assertEqual(int_b, [601, 602])
+        self.assertEqual(prs_c, [602, 603])
+        self.assertEqual(int_c, [602])
+
+    def test_empty_scoped_result_falls_back_to_full_batch(self) -> None:
+        sha_701 = self._make_pr_branch("pr-701", {"crates/mod_c/lib.rs": "pub fn c() -> u32 { 701 }\n"}, "feat: pr 701")
+        sha_702 = self._make_pr_branch("pr-702", {"crates/mod_c/extra.rs": "pub fn c2() -> u32 { 702 }\n"}, "feat: pr 702")
+        head_sha, changed_files = self._build_staging_branch(
+            "release-staging/split-2026-12-15-7777aaaa", [sha_701, sha_702]
+        )
+        ctx = self._make_ctx(
+            staging_branch="release-staging/split-2026-12-15-7777aaaa",
+            last_good_sha=head_sha,
+            accepted=[701, 702],
+            integrated_pr_nums=[701],
+            changed_files=[*changed_files, "crates/mod_b/lib.rs"],
+            impacted_module_owners=["B", "C"],
+            pr_head_shas={701: sha_701, 702: sha_702},
+        )
+        prs_b, int_b = rtogc.scope_stage1_pr_numbers_for_owner(ctx, "B")
+        self.assertEqual(prs_b, [701, 702])
+        self.assertEqual(int_b, [701])
+        prompt_b = rtogc.build_round_owner_prompt(ctx, "B", ra_mod=ra)
+        self.assertIn("- Included PRs: #701, #702\n", prompt_b)
+        self.assertNotIn("Showing ", prompt_b)
+
 
 if __name__ == "__main__":
     unittest.main()
