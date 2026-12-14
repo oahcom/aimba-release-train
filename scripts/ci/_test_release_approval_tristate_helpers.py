@@ -70,4 +70,3 @@ def _make_pr(number: int = 4182, head_sha: str = SHA_HEAD) -> dict[str, Any]:
         "author": {"login": "dev-user"},
         "labels": [],
     }
-
