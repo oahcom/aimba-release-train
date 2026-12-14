@@ -102,17 +102,30 @@ class GitHubCLI:
         cwd: Optional[str] = None,
         env: Optional[Dict[str, str]] = None,
         timeout: Optional[int] = 120,
+        allow_during_cleanup: bool = False,
     ) -> str:
         guard = get_active_signal_guard()
         if guard is not None and subprocess.run is _ORIG_SUBPROCESS_RUN:
-            proc = run_cancellable_subprocess(
-                list(args),
-                cwd=cwd,
-                env=env,
-                input_text=input_text,
-                timeout=timeout,
-                guard=guard,
-            )
+            if allow_during_cleanup and guard.is_cancelled():
+                budget = guard.remaining_cleanup_budget(floor_seconds=1.0)
+                eff_timeout: Optional[float] = min(float(timeout), budget) if timeout is not None else budget
+                cleanup_kwargs: Dict[str, Any] = {"text": True, "capture_output": True, "timeout": eff_timeout}
+                if input_text is not None:
+                    cleanup_kwargs["input"] = input_text
+                if cwd is not None:
+                    cleanup_kwargs["cwd"] = cwd
+                if env is not None:
+                    cleanup_kwargs["env"] = env
+                proc = subprocess.run(list(args), **cleanup_kwargs)
+            else:
+                proc = run_cancellable_subprocess(
+                    list(args),
+                    cwd=cwd,
+                    env=env,
+                    input_text=input_text,
+                    timeout=timeout,
+                    guard=guard,
+                )
         else:
             run_kwargs: Dict[str, Any] = {"text": True, "capture_output": True}
             if input_text is not None:
@@ -139,9 +152,16 @@ class GitHubCLI:
         env: Optional[Dict[str, str]] = None,
         timeout: Optional[int] = None,
         input_text: Optional[str] = None,
+        allow_during_cleanup: bool = False,
     ) -> str:
         """Retry bounded GitHub/git transient failures with exponential backoff + jitter."""
-        run_kwargs = {k: v for k, v in (("cwd", cwd), ("env", env), ("timeout", timeout), ("input_text", input_text)) if v is not None}
+        run_kwargs: Dict[str, Any] = {
+            k: v
+            for k, v in (("cwd", cwd), ("env", env), ("timeout", timeout), ("input_text", input_text))
+            if v is not None
+        }
+        if allow_during_cleanup:
+            run_kwargs["allow_during_cleanup"] = True
         _rt_mod = sys.modules.get("scripts.ci.release_train") or sys.modules.get("release_train")
         _rt_retry = getattr(_rt_mod, "run_with_transient_retry", None) if _rt_mod is not None else None
         if _rt_retry is not None and _rt_retry is not _DEFAULT_RUN_WITH_TRANSIENT_RETRY:
@@ -156,7 +176,11 @@ class GitHubCLI:
             backoff_seconds=backoff_seconds,
             jitter_ratio=jitter_ratio,
             sleep_fn=time.sleep,
-            rate_limit_query_fn=lambda: json.loads(self._run(["gh", "api", "rate_limit"])),
+            rate_limit_query_fn=(
+                (lambda: json.loads(self._run(["gh", "api", "rate_limit"], allow_during_cleanup=True)))
+                if allow_during_cleanup
+                else (lambda: json.loads(self._run(["gh", "api", "rate_limit"])))
+            ),
         )
 
     def _gh_exists(self, args: Sequence[str], *, timeout: int = 60) -> bool:
@@ -169,16 +193,26 @@ class GitHubCLI:
                 return False
             raise
 
-    def _git_remote(self, subargs: Sequence[str], *, cwd: Optional[str] = None, timeout: Optional[int] = 180) -> str:
+    def _git_remote(
+        self,
+        subargs: Sequence[str],
+        *,
+        cwd: Optional[str] = None,
+        timeout: Optional[int] = 180,
+        allow_during_cleanup: bool = False,
+    ) -> str:
         """Run a remote git command with GH_TOKEN injected strictly via env (zero argv /proc/cmdline or disk exposure)."""
         env = build_github_git_env()
+        extra_kw: Dict[str, Any] = {"allow_during_cleanup": True} if allow_during_cleanup else {}
         if subargs and subargs[0] in ("fetch", "ls-remote", "push"):
-            return self._run_with_transient_retry(["git", *subargs], cwd=cwd, env=env, timeout=timeout)
+            return self._run_with_transient_retry(["git", *subargs], cwd=cwd, env=env, timeout=timeout, **extra_kw)
         if subargs and subargs[0] == "clone":
             return run_git_clone_with_retry(
-                subargs, lambda args=subargs: self._run(["git", *args], cwd=cwd, env=env, timeout=timeout), sleep_fn=time.sleep,
+                subargs,
+                lambda args=subargs: self._run(["git", *args], cwd=cwd, env=env, timeout=timeout, **extra_kw),
+                sleep_fn=time.sleep,
             )
-        return self._run(["git", *subargs], cwd=cwd, env=env, timeout=timeout)
+        return self._run(["git", *subargs], cwd=cwd, env=env, timeout=timeout, **extra_kw)
 
     def reconcile_main_protection(self, required_checks: Sequence[str], *, locked: bool = True) -> None:
         """Declaratively reconcile main branch protection against the authoritative required contexts."""
@@ -202,17 +236,24 @@ class GitHubCLI:
         )
 
     def reconcile_integration_release_protection(
-        self, branch: str, required_checks: Sequence[str], *, locked: bool = False
+        self,
+        branch: str,
+        required_checks: Sequence[str],
+        *,
+        locked: bool = False,
+        allow_during_cleanup: bool = False,
     ) -> None:
         """Reconcile a release/* branch to the daytime integration policy (strict=False)."""
         if self.dry_run:
             return
         payload = build_integration_protection_payload(required_checks, locked=locked)
+        extra_kw: Dict[str, Any] = {"allow_during_cleanup": True} if allow_during_cleanup else {}
         self._run_with_transient_retry(
             ["gh", "api", "-X", "PUT",
              f"repos/{self.repo}/branches/{urllib.parse.quote(branch, safe='')}/protection",
              "--input", "-"],
             input_text=json.dumps(payload),
+            **extra_kw,
         )
 
     def branch_exists(self, branch: str) -> bool:
