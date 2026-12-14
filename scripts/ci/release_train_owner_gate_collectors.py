@@ -23,6 +23,24 @@ except ImportError:
     )
 
 try:
+    from scripts.ci.release_approval_roster import map_changed_paths_to_owners
+except ImportError:
+    from release_approval_roster import map_changed_paths_to_owners  # type: ignore[no-redef]
+
+try:
+    from scripts.ci.release_train_owner_scope import (
+        _HEX40_RE,
+        _ensure_pr_commit_available,
+        collect_pr_git_raw_diff_entries,
+    )
+except ImportError:
+    from release_train_owner_scope import (  # type: ignore[no-redef]
+        _HEX40_RE,
+        _ensure_pr_commit_available,
+        collect_pr_git_raw_diff_entries,
+    )
+
+try:
     from scripts.ci.release_train_eleven_questions import prompt_requires_eleven_questions
 except ImportError:
     from release_train_eleven_questions import prompt_requires_eleven_questions  # type: ignore[no-redef]
@@ -64,6 +82,81 @@ class OwnerGateRoundContext:
     pr_head_shas: Mapping[int, str] = field(default_factory=dict)
 
 
+def _resolve_scopeable_stage1_owner(ctx: OwnerGateRoundContext, owner_id: str) -> Optional[str]:
+    """Return normalized Stage 1 owner_id when domain PR scoping applies, else None."""
+    oid = str(owner_id or "").strip().upper()
+    owners_cfg = ctx.owners_cfg
+    if not isinstance(owners_cfg, Mapping):
+        return None
+    owners_map = owners_cfg.get("owners")
+    if not isinstance(owners_map, Mapping) or oid not in owners_map:
+        return None
+    spec = owners_map[oid]
+    if not isinstance(spec, Mapping):
+        return None
+    cfg_chief = str(owners_cfg.get("chief_owner", "A")).strip().upper()
+    ctx_chief = str(ctx.chief_owner or cfg_chief).strip().upper()
+    if oid in (cfg_chief, ctx_chief) or bool(spec.get("is_chief_owner")) or bool(spec.get("cross_cutting")):
+        return None
+    return oid
+
+
+def _pr_impacts_stage1_owner(
+    repo_root: Path,
+    b_sha: str,
+    pr_num: int,
+    raw_head: Any,
+    oid: str,
+    owners_cfg: Mapping[str, Any],
+    pr_raw_diff_cache: Optional[Dict[str, Optional[Dict[str, Any]]]],
+) -> bool:
+    """Return True if PR impacts `oid` or if head_sha/diff cannot be resolved (Fail-Closed)."""
+    h_sha = str(raw_head or "").strip().lower()
+    if not _HEX40_RE.fullmatch(h_sha) or h_sha == b_sha:
+        return True
+    cache_key = f"{b_sha}:{h_sha}"
+    if pr_raw_diff_cache is not None and cache_key in pr_raw_diff_cache:
+        pr_entries = pr_raw_diff_cache[cache_key]
+    else:
+        pr_entries = (
+            collect_pr_git_raw_diff_entries(repo_root, b_sha, h_sha)
+            if _ensure_pr_commit_available(repo_root, pr_num, h_sha)
+            else None
+        )
+        if pr_raw_diff_cache is not None:
+            pr_raw_diff_cache[cache_key] = pr_entries
+    if pr_entries is None:
+        return True
+    matched_by_owner, _ = map_changed_paths_to_owners(sorted(pr_entries), owners_cfg)
+    return bool(matched_by_owner.get(oid))
+
+
+def scope_stage1_pr_numbers_for_owner(
+    ctx: OwnerGateRoundContext,
+    owner_id: str,
+    *,
+    pr_raw_diff_cache: Optional[Dict[str, Optional[Dict[str, Any]]]] = None,
+) -> Tuple[List[int], List[int]]:
+    """Scope Stage 1 PR lists to PRs whose changed files hit `owner_id` (Fail-Closed)."""
+    accepted = list(ctx.accepted)
+    integrated = list(ctx.integrated_pr_nums)
+    oid = _resolve_scopeable_stage1_owner(ctx, owner_id) if accepted else None
+    b_sha = str(ctx.main_sha or "").strip().lower()
+    repo_root = Path(ctx.tmpdir) if ctx.tmpdir is not None else None
+    if oid is None or not _HEX40_RE.fullmatch(b_sha) or repo_root is None or not repo_root.is_dir() or not ctx.pr_head_shas:
+        return accepted, integrated
+    scoped_prs = [
+        pr_num
+        for pr_num in accepted
+        if _pr_impacts_stage1_owner(
+            repo_root, b_sha, pr_num, ctx.pr_head_shas.get(pr_num), oid, ctx.owners_cfg, pr_raw_diff_cache
+        )
+    ]
+    scoped_set = set(scoped_prs)
+    scoped_integrated = [n for n in integrated if n in scoped_set]
+    return scoped_prs, scoped_integrated
+
+
 def build_round_owner_prompt(
     ctx: OwnerGateRoundContext,
     owner_id: str,
@@ -71,23 +164,29 @@ def build_round_owner_prompt(
     ra_mod: Any,
     prior_module_approvals: Optional[List[Any]] = None,
     domain_scope_fingerprint: Optional[str] = None,
+    pr_raw_diff_cache: Optional[Dict[str, Optional[Dict[str, Any]]]] = None,
 ) -> str:
     """Build a domain-scoped Owner review prompt for the current approval round."""
+    scoped_pr_numbers, scoped_integrated_pr_numbers = scope_stage1_pr_numbers_for_owner(
+        ctx, owner_id, pr_raw_diff_cache=pr_raw_diff_cache
+    )
     kwargs: Dict[str, Any] = {
         "release_branch": ctx.staging_branch,
         "release_sha": ctx.last_good_sha,
         "base_sha": ctx.main_sha,
-        "pr_numbers": ctx.accepted,
+        "pr_numbers": scoped_pr_numbers,
         "changed_files": ctx.changed_files,
         "diff_summary": ctx.diff_summary,
         "trusted_ref": ctx.main_sha,
         "baseline_only": ctx.baseline_only,
         "partial_batch": ctx.partial_batch,
         "source_release_branch": ctx.source_release_branch,
-        "integrated_pr_numbers": ctx.integrated_pr_nums,
+        "integrated_pr_numbers": scoped_integrated_pr_numbers,
         "domain_scoped": True,
         "slim_prompt": True,
     }
+    if len(scoped_pr_numbers) < len(ctx.accepted):
+        kwargs["total_batch_pr_count"] = len(ctx.accepted)
     if prior_module_approvals is not None:
         kwargs["prior_module_approvals"] = prior_module_approvals
     if domain_scope_fingerprint is not None:
@@ -188,8 +287,18 @@ def collect_cmd_owner_approvals(
         )
         for oid in ctx.impacted_module_owners
     }
+    pr_raw_diff_cache: Dict[str, Optional[Dict[str, Any]]] = {}
     module_prompts = [
-        (oid, build_round_owner_prompt(ctx, oid, ra_mod=ra_mod, domain_scope_fingerprint=stage1_scope_fps.get(oid)))
+        (
+            oid,
+            build_round_owner_prompt(
+                ctx,
+                oid,
+                ra_mod=ra_mod,
+                domain_scope_fingerprint=stage1_scope_fps.get(oid),
+                pr_raw_diff_cache=pr_raw_diff_cache,
+            ),
+        )
         for oid in ctx.impacted_module_owners
     ]
     stage1_extra_kwargs: Dict[str, Any] = {}
@@ -447,8 +556,11 @@ def collect_issue_owner_approvals(
     collected: List[Any] = []
     stage1_backup_collected: List[Any] = []
     stage1_backup_ok = True
+    pr_raw_diff_cache: Dict[str, Optional[Dict[str, Any]]] = {}
     for oid in ctx.impacted_module_owners:
-        owner_prompt = build_round_owner_prompt(ctx, oid, ra_mod=ra_mod)
+        owner_prompt = build_round_owner_prompt(
+            ctx, oid, ra_mod=ra_mod, pr_raw_diff_cache=pr_raw_diff_cache
+        )
         expected_p_sha = hashlib.sha256(owner_prompt.encode("utf-8")).hexdigest()
         oid_approvals = verify_issue_owner_comments(
             raw_comments,
