@@ -393,6 +393,74 @@ def test_phase0_null_pr_main_hotfix_conflict_unblocks_and_ejects_attesting_pr(tm
     ) == ("blocked_permanent", 120, "ejected_prs")
 
 
+def test_replay_verified_commits_skips_ejected_attested_bare_commit_only(tmp_path: Path):
+    repo = tmp_path / "repo-ejected-skip"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.name", "Test")
+    _git(repo, "config", "user.email", "test@example.com")
+    (repo / "shared.txt").write_text("base\n", encoding="utf-8")
+    _git(repo, "add", "shared.txt")
+    _git(repo, "commit", "-m", "base")
+    main_sha = _git(repo, "rev-parse", "HEAD")
+
+    # Diverge main on shared.txt so bare commits would conflict if replayed
+    (repo / "shared.txt").write_text("main-hotfix\n", encoding="utf-8")
+    _git(repo, "commit", "-am", "hotfix: main")
+    hotfix_main = _git(repo, "rev-parse", "HEAD")
+
+    _git(repo, "checkout", "-b", "release/2026-12-15", main_sha)
+    (repo / "shared.txt").write_text("ejected-bare\n", encoding="utf-8")
+    _git(repo, "commit", "-am", "chore: ejected attested bare")
+    ejected_bare_sha = _git(repo, "rev-parse", "HEAD")
+
+    (repo / "active_bare.txt").write_text("active-bare\n", encoding="utf-8")
+    _git(repo, "add", "active_bare.txt")
+    _git(repo, "commit", "-m", "chore: active attested bare")
+    active_bare_sha = _git(repo, "rev-parse", "HEAD")
+
+    (repo / "good.txt").write_text("good\n", encoding="utf-8")
+    _git(repo, "add", "good.txt")
+    _git(repo, "commit", "-m", "feat: good pr (#4190)")
+    good_sha = _git(repo, "rev-parse", "HEAD")
+
+    def run_git(args):
+        return subprocess.run(["git", *args], cwd=repo, text=True, capture_output=True)
+
+    _git(repo, "checkout", "-B", "release-staging/2026-12-15", hotfix_main)
+    stderr_buf = io.StringIO()
+    with contextlib.redirect_stderr(stderr_buf):
+        replayed, ejected = replay_verified_commits(
+            [
+                {"commit": {"sha": ejected_bare_sha}, "pr_number": None, "attested_by_pr": 4187},
+                {"commit": {"sha": active_bare_sha}, "pr_number": None, "attested_by_pr": 4188},
+                {"commit": {"sha": good_sha}, "pr_number": 4190},
+            ],
+            run_git,
+            ejected_pr_numbers={4187},
+        )
+    assert [item["pr_number"] for item in replayed] == [None, 4190]
+    assert [item["commit"]["sha"] for item in replayed] == [active_bare_sha, good_sha]
+    assert ejected == []
+    assert ejected_bare_sha[:12] in stderr_buf.getvalue()
+
+    # Unassociated bare commit (no attested_by_pr) is still NOT skipped and hits conflict
+    _git(repo, "checkout", "release/2026-12-15")
+    (repo / "shared.txt").write_text("unassoc-conflict\n", encoding="utf-8")
+    _git(repo, "commit", "-am", "chore: unassoc bare")
+    unassoc_sha = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "checkout", "-B", "release-staging/2026-12-15", hotfix_main)
+    replayed2, ejected2 = replay_verified_commits(
+        [{"commit": {"sha": unassoc_sha}, "pr_number": None}],
+        run_git,
+        ejected_pr_numbers={4187},
+    )
+    assert replayed2 == []
+    assert len(ejected2) == 1
+    assert ejected2[0]["commit"] == unassoc_sha
+    assert ejected2[0]["reason"] == "cherry_pick_conflict_after_main_hotfix"
+
+
 class _FaultInjectingGH(_FakeGH):
     def __init__(self, *, fail_label_times: int = 0, fail_comment_times: int = 0):
         super().__init__(support_add_label=True, use_add_pr_label=False)
