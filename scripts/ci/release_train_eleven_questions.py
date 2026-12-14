@@ -94,8 +94,16 @@ _HTML_COMMENT_END_RE = re.compile(r"--!?>")
 _LINE_BREAK_CHARS = frozenset("\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029")
 _LINE_BREAK_RE = re.compile(r"\r\n|[\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]")
 _STRIP_SPECIAL_RE = re.compile(r"\r\n|[<`\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]")
+_NEXT_INTERESTING_RE = re.compile(r"[<`]|(?:\r\n|[\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029])(?=[>`~]|\s)")
 _AUTH_LT_SECOND_CHARS = frozenset("!pcstinxPCSTINX")
 
+
+def _has_auth_html_marker(s: str) -> bool:
+    return "<" in s and (
+        "<!--" in s
+        or _HTML_PRE_CODE_TAG_START_RE.search(s) is not None
+        or _HTML_RAWTEXT_OPEN_START_RE.search(s) is not None
+    )
 
 def _next_line_span(s: str, start: int) -> Tuple[int, int]:
     """Return ``(line_end, next_start)`` aligned with Python ``str.splitlines()`` boundaries."""
@@ -137,6 +145,7 @@ def _find_html_tag_end(
             return -1, -1
     gt = next_gt
     if gt == start: return gt, gt
+    memo_len = len(memo) if memo is not None else 0
     if memo is None:
         next_dq = s.find('"', start, gt)
         next_sq = s.find("'", start, gt)
@@ -149,26 +158,33 @@ def _find_html_tag_end(
             next_sq = memo[1] = s.find("'", start)
         dq_in = next_dq if next_dq != -1 and next_dq < gt else -1
         sq_in = next_sq if next_sq != -1 and next_sq < gt else -1
-        if len(memo) > 3:
-            for idx, needle in (((3, "</"), (4, "\n")) if len(memo) > 4 else ((3, "</"),)):
-                if memo[idx] != -1 and memo[idx] < start:
-                    memo[idx] = s.find(needle, start)
-                if memo[idx] != -1 and memo[idx] < gt:
+        if memo_len > 3:
+            m3 = memo[3]
+            if m3 != -1 and m3 < start:
+                m3 = memo[3] = s.find("</", start)
+            if m3 != -1 and m3 < gt:
+                return -1, next_gt
+            if memo_len > 4:
+                m4 = memo[4]
+                if m4 != -1 and m4 < start:
+                    m4 = memo[4] = s.find("\n", start)
+                if m4 != -1 and m4 < gt:
                     return -1, next_gt
     if dq_in == -1 and sq_in == -1:
-        if memo is not None and len(memo) > 5:
-            if memo[5] != -1 and memo[5] < start:
-                memo[5] = s.find("<", start)
-            if memo[5] != -1 and memo[5] < gt:
+        if memo_len > 5:
+            m5 = memo[5]
+            if m5 != -1 and m5 < start:
+                m5 = memo[5] = s.find("<", start)
+            if m5 != -1 and m5 < gt:
                 return -1, next_gt
         return gt, gt
     pos = dq_in if sq_in == -1 or (dq_in != -1 and dq_in < sq_in) else sq_in
-    if memo is not None and len(memo) > 5:
-        if memo[5] != -1 and memo[5] < start:
-            memo[5] = s.find("<", start)
-        if memo[5] != -1 and memo[5] < pos:
-            return -1, next_gt
+    if memo_len > 5:
         cur_lt = memo[5]
+        if cur_lt != -1 and cur_lt < start:
+            cur_lt = memo[5] = s.find("<", start)
+        if cur_lt != -1 and cur_lt < pos:
+            return -1, next_gt
     else:
         cur_lt = -1
     first_pos = pos
@@ -197,11 +213,18 @@ def _find_html_tag_end(
                 return -1, -1
             if memo is None:
                 cur_dq = cur_sq = -2
-        if memo is not None and len(memo) > 3:
-            for idx, needle in (((3, "</"), (4, "\n")) if len(memo) > 4 else ((3, "</"),)):
-                if memo[idx] != -1 and memo[idx] < pos:
-                    memo[idx] = s.find(needle, pos)
-                if memo[idx] != -1 and memo[idx] < gt:
+        if memo_len > 3:
+            m3 = memo[3]
+            if m3 != -1 and m3 < pos:
+                m3 = memo[3] = s.find("</", pos)
+            if m3 != -1 and m3 < gt:
+                failed_quotes.update(extra_visited) if extra_visited is not None else failed_quotes.add(first_pos)
+                return -1, next_gt
+            if memo_len > 4:
+                m4 = memo[4]
+                if m4 != -1 and m4 < pos:
+                    m4 = memo[4] = s.find("\n", pos)
+                if m4 != -1 and m4 < gt:
                     failed_quotes.update(extra_visited) if extra_visited is not None else failed_quotes.add(first_pos)
                     return -1, next_gt
         if memo is None:
@@ -218,9 +241,9 @@ def _find_html_tag_end(
             dq_in = cur_dq if cur_dq != -1 and cur_dq < gt else -1
             sq_in = cur_sq if cur_sq != -1 and cur_sq < gt else -1
         next_q = -1 if (dq_in == -1 and sq_in == -1) else (dq_in if sq_in == -1 or (dq_in != -1 and dq_in < sq_in) else sq_in)
-        if memo is not None and len(memo) > 5:
+        if memo_len > 5:
             if cur_lt != -1 and cur_lt < p:
-                cur_lt = s.find("<", p)
+                cur_lt = memo[5] = s.find("<", p)
             if cur_lt != -1 and cur_lt < (gt if next_q == -1 else next_q):
                 failed_quotes.update(extra_visited) if extra_visited is not None else failed_quotes.add(first_pos)
                 return -1, next_gt
@@ -238,7 +261,7 @@ def _advance_plain_chunk(s: str, i: int, n: int) -> Tuple[str, int]:
     if s[i] in _LINE_BREAK_CHARS:
         nxt = i + 2 if s[i] == "\r" and i + 1 < n and s[i + 1] == "\n" else i + 1
         return s[i:nxt], nxt
-    sm = _STRIP_SPECIAL_RE.search(s, i + 1)
+    sm = _NEXT_INTERESTING_RE.search(s, i + 1)
     if sm is None:
         return s[i:n], n
     nxt = sm.end() if sm.group(0)[0] in _LINE_BREAK_CHARS else sm.start()
@@ -472,7 +495,7 @@ def _strip_non_authoritative_text_with_meta(
     out: list[str] = []
     i = 0
     next_gt = -2
-    has_html_comment = "<!--" in s
+    has_auth_html = _has_auth_html_marker(s)
     tag_memo: list[Any] = [-2, -2, set()]
     bt_runs: Optional[Dict[int, list[int]]] = None
     aborted_unclosed = False
@@ -502,7 +525,7 @@ def _strip_non_authoritative_text_with_meta(
                 i = nxt_i
                 continue
 
-        if has_html_comment and s[i] == "<" and s[i + 1 : i + 2].isalpha():
+        if has_auth_html and s[i] == "<" and s[i + 1 : i + 2].isalpha():
             tag_end, next_gt = _try_skip_inline_html_tag(s, i, next_gt, tag_memo)
             if tag_end != -1:
                 out.append(s[i : tag_end + 1])
@@ -552,9 +575,10 @@ def strip_non_authoritative_both_with_meta(text: str) -> Tuple[str, str, bool]:
     out_full: list[str] = []
     out_block: list[str] = []
     full_frozen = False
+    diverged = False
     i = 0
     next_gt = -2
-    has_html_comment = "<!--" in s
+    has_auth_html = _has_auth_html_marker(s)
     tag_memo: list[Any] = [-2, -2, set()]
     bt_runs: Optional[Dict[int, list[int]]] = None
     aborted_unclosed = False
@@ -584,7 +608,7 @@ def strip_non_authoritative_both_with_meta(text: str) -> Tuple[str, str, bool]:
                 i = nxt_i
                 continue
 
-        if has_html_comment and s[i] == "<" and s[i + 1 : i + 2].isalpha():
+        if has_auth_html and s[i] == "<" and s[i + 1 : i + 2].isalpha():
             tag_end, next_gt = _try_skip_inline_html_tag(s, i, next_gt, tag_memo)
             if tag_end != -1:
                 chunk = s[i : tag_end + 1]
@@ -602,9 +626,11 @@ def strip_non_authoritative_both_with_meta(text: str) -> Tuple[str, str, bool]:
             found, bt_runs = _find_closing_backticks_cached(s, j, ticks, n, bt_runs)
             if found == -1:
                 full_frozen = True
+                diverged = True
                 out_block.append(s[i:j])
                 i = j
                 continue
+            diverged = True
             out_block.append(s[i : found + ticks])
             i = found + ticks
             continue
@@ -613,7 +639,8 @@ def strip_non_authoritative_both_with_meta(text: str) -> Tuple[str, str, bool]:
         out_block.append(chunk)
         if not full_frozen:
             out_full.append(chunk)
-    return "".join(out_full), "".join(out_block), aborted_unclosed
+    block_res = "".join(out_block)
+    return ("".join(out_full), block_res, aborted_unclosed) if diverged else (block_res, block_res, aborted_unclosed)
 
 
 def mask_inline_backticks_preserving_offsets(text: str) -> str:
@@ -761,85 +788,3 @@ def strip_code_for_conflict_scan(text: str, *, strip_block_markdown: bool = True
         out.append(s[bt:j])
         i = j
     return "".join(out)
-
-
-def extract_unfenced_outside_text(
-    block_clean: str, spans: list[tuple[int, int]], kv_re: Any
-) -> str:
-    """Remove only the approval header and first occurrence of non-summary metadata keys, preserving summary and extra lines."""
-    if not spans:
-        return block_clean
-    non_summary_keys = frozenset({"owner", "release_sha", "session_id", "verdict", "rejected_prs"})
-    parts: list[str] = []
-    prev = 0
-    for start, end in spans:
-        prefix_chunk = block_clean[prev:start]
-        parts.append(prefix_chunk)
-        if prefix_chunk and not prefix_chunk.endswith("\n"):
-            parts.append("\n")
-        kept_tail: list[str] = []
-        seen_meta: set[str] = set()
-        in_kv = True
-        for idx, ln in enumerate(block_clean[start:end].splitlines(keepends=True)):
-            if idx == 0:
-                continue
-            if in_kv:
-                if not ln.strip():
-                    continue
-                km = kv_re.match(ln)
-                if km:
-                    k_low = km.group(1).strip().lower()
-                    if k_low in non_summary_keys and k_low not in seen_meta:
-                        seen_meta.add(k_low)
-                        continue
-                    if k_low == "summary" and "summary" not in seen_meta:
-                        seen_meta.add("summary")
-                        kept_tail.append(ln)
-                        continue
-                in_kv = False
-            kept_tail.append(ln)
-        parts.append("".join(kept_tail))
-        prev = end
-    parts.append(block_clean[prev:])
-    return "".join(parts)
-
-
-def has_owner_body_conflict(text: str, *, strip_block_markdown: bool = True) -> bool:
-    """Check for conflicting rejection phrases outside fenced code blocks and single-line paired inline backticks."""
-    try:
-        from scripts.ci._release_approval_body_conflict import _OWNER_BODY_CONFLICT_RE
-    except ImportError:
-        from _release_approval_body_conflict import _OWNER_BODY_CONFLICT_RE  # type: ignore[no-redef]
-    return bool(_OWNER_BODY_CONFLICT_RE.search(strip_code_for_conflict_scan(text, strip_block_markdown=strip_block_markdown)))
-
-
-def summary_has_body_conflict(summary: str) -> bool:
-    """Check summary for conflicting rejection phrases, including all-backtick-wrapped rejection summaries."""
-    if has_owner_body_conflict(summary, strip_block_markdown=False):
-        return True
-    stripped = strip_code_for_conflict_scan(summary, strip_block_markdown=False)
-    non_code_alnum = "".join(
-        ch for ch in stripped if not ch.isspace() and not unicodedata.category(ch).startswith(("P", "S"))
-    )
-    return not non_code_alnum and has_owner_body_conflict(summary.replace("`", ""), strip_block_markdown=False)
-
-
-def resolve_approval_body_slices(
-    raw_text: str,
-    *,
-    used_trailing_fence: bool,
-    tf_match: Any,
-    approval_block_re: Any,
-    kv_re: Any,
-    mask_fn: Any = None,
-) -> tuple[str, str]:
-    """Return (outside_text, eq_prefix) for conflict scan and 11-question validation."""
-    if used_trailing_fence and tf_match is not None:
-        prefix_raw = raw_text[:tf_match.start()]
-        return prefix_raw, strip_non_authoritative_block_markdown(prefix_raw)
-    block_clean = strip_non_authoritative_block_markdown(raw_text)
-    masked = (mask_fn or mask_inline_backticks_preserving_offsets)(block_clean)
-    spans = [(bm.start(), bm.end()) for bm in approval_block_re.finditer(masked)]
-    outside_text = extract_unfenced_outside_text(block_clean, spans, kv_re)
-    block_start = spans[-1][0] if spans else 0
-    return outside_text, block_clean[:block_start]

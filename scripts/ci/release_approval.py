@@ -29,73 +29,43 @@ from typing import Any, Callable, Mapping, Sequence
 
 try:
     from scripts.ci.release_approval_roster import (
-        ALLOWED_ROSTER_STATUSES as _ALLOWED_ROSTER_STATUSES,
-        assert_no_orphan_paths,
+        ALLOWED_ROSTER_STATUSES as _ALLOWED_ROSTER_STATUSES, assert_no_orphan_paths,
         build_release_train_context_line as _build_release_train_context_line,
         build_stage1_prior_approvals_block as _build_stage1_prior_approvals_block,
-        build_stage1_roster_block as _build_stage1_roster_block,
-        find_orphan_paths,
-        map_changed_paths_to_owners,
-        sanitize_path_for_prompt,
+        build_stage1_roster_block as _build_stage1_roster_block, find_orphan_paths,
+        map_changed_paths_to_owners, sanitize_path_for_prompt,
     )
-except ImportError:
-    from release_approval_roster import (  # type: ignore[no-redef]
-        ALLOWED_ROSTER_STATUSES as _ALLOWED_ROSTER_STATUSES,
-        assert_no_orphan_paths,
-        build_release_train_context_line as _build_release_train_context_line,
-        build_stage1_prior_approvals_block as _build_stage1_prior_approvals_block,
-        build_stage1_roster_block as _build_stage1_roster_block,
-        find_orphan_paths,
-        map_changed_paths_to_owners,
-        sanitize_path_for_prompt,
-    )
-try:
     from scripts.ci.release_train_drift_gate import (
-        compute_owner_domain_scope_fingerprint,
-        log_domain_prompt_scope,
-        normalize_repo_id,
-        scope_owner_review_context,
+        compute_owner_domain_scope_fingerprint, log_domain_prompt_scope,
+        normalize_repo_id, scope_owner_review_context,
     )
-except ImportError:
-    from release_train_drift_gate import (  # type: ignore[no-redef]
-        compute_owner_domain_scope_fingerprint,
-        log_domain_prompt_scope,
-        normalize_repo_id,
-        scope_owner_review_context,
-    )
-try:
     from scripts.ci.release_train_prompt_budget import enforce_owner_prompt_byte_budget
-except ImportError:
-    from release_train_prompt_budget import enforce_owner_prompt_byte_budget  # type: ignore[no-redef]
-try:
     from scripts.ci.release_train_eleven_questions import (
-        _FENCE_LINE_RE,
-        _strip_non_authoritative_text,
-        build_eleven_questions_prompt_block,
-        extract_zh_owner_prompt,
-        mask_inline_backticks_preserving_offsets,
-        strip_code_for_conflict_scan,
-        strip_non_authoritative_block_markdown,
-        strip_non_authoritative_both,
-        strip_non_authoritative_both_with_meta,
-        validate_eleven_questions_reply,
+        _FENCE_LINE_RE, _strip_non_authoritative_text, build_eleven_questions_prompt_block,
+        extract_zh_owner_prompt, mask_inline_backticks_preserving_offsets, strip_code_for_conflict_scan,
+        strip_non_authoritative_block_markdown, strip_non_authoritative_both,
+        strip_non_authoritative_both_with_meta, validate_eleven_questions_reply,
     )
-except ImportError:
-    from release_train_eleven_questions import (  # type: ignore[no-redef]
-        _FENCE_LINE_RE,
-        _strip_non_authoritative_text,
-        build_eleven_questions_prompt_block,
-        extract_zh_owner_prompt,
-        mask_inline_backticks_preserving_offsets,
-        strip_code_for_conflict_scan,
-        strip_non_authoritative_block_markdown,
-        strip_non_authoritative_both,
-        strip_non_authoritative_both_with_meta,
-        validate_eleven_questions_reply,
-    )
-try:
     from scripts.ci.release_train_owner_rejection import parse_rejection_scope
 except ImportError:
+    from release_approval_roster import (  # type: ignore[no-redef]
+        ALLOWED_ROSTER_STATUSES as _ALLOWED_ROSTER_STATUSES, assert_no_orphan_paths,
+        build_release_train_context_line as _build_release_train_context_line,
+        build_stage1_prior_approvals_block as _build_stage1_prior_approvals_block,
+        build_stage1_roster_block as _build_stage1_roster_block, find_orphan_paths,
+        map_changed_paths_to_owners, sanitize_path_for_prompt,
+    )
+    from release_train_drift_gate import (  # type: ignore[no-redef]
+        compute_owner_domain_scope_fingerprint, log_domain_prompt_scope,
+        normalize_repo_id, scope_owner_review_context,
+    )
+    from release_train_prompt_budget import enforce_owner_prompt_byte_budget  # type: ignore[no-redef]
+    from release_train_eleven_questions import (  # type: ignore[no-redef]
+        _FENCE_LINE_RE, _strip_non_authoritative_text, build_eleven_questions_prompt_block,
+        extract_zh_owner_prompt, mask_inline_backticks_preserving_offsets, strip_code_for_conflict_scan,
+        strip_non_authoritative_block_markdown, strip_non_authoritative_both,
+        strip_non_authoritative_both_with_meta, validate_eleven_questions_reply,
+    )
     from release_train_owner_rejection import parse_rejection_scope  # type: ignore[no-redef]
 try:
     from scripts.ci.release_approval_dispatch import (
@@ -105,15 +75,6 @@ try:
         _is_transient_outcome_unknown, _resolve_outcome_unknown_retries, _resolve_owner_eval_timeout,
         dispatch_chatgpt_owner_eval, dispatch_chatgpt_owner_eval_with_session, dispatch_owner_eval_with_retry,
     )
-except ImportError:
-    from release_approval_dispatch import (  # type: ignore[no-redef]
-        DEFAULT_OWNER_RETRY_ATTEMPTS, _DISPATCH_SESSION_RE, _EXPLICIT_NON_RETRYABLE_RE,
-        _EXPLICIT_RETRYABLE_TRUE_RE, _OWNER_NON_TRANSIENT_ERROR_RE, _OWNER_TRANSIENT_ERROR_RE,
-        _STRUCTURED_SO_MCP_CODE_RE, _call_owner_eval_single_attempt, _is_retryable_owner_eval_error,
-        _is_transient_outcome_unknown, _resolve_outcome_unknown_retries, _resolve_owner_eval_timeout,
-        dispatch_chatgpt_owner_eval, dispatch_chatgpt_owner_eval_with_session, dispatch_owner_eval_with_retry,
-    )
-try:
     from scripts.ci._release_approval_verdict import (
         APPROVAL_BLOCK_RE, ApprovalGateDecision, BUG_CODE_BINDING_PROTOCOL_ERROR, BUG_CODE_CONFLICTING_VERDICT,
         BUG_CODE_DISPATCH_PROTOCOL, BUG_CODE_ELEVEN_QUESTIONS, BUG_CODE_INVALID_VERDICT_TOKEN,
@@ -127,7 +88,19 @@ try:
         classify_unknown_bug_code, classify_verdict, filter_target_approval_matches,
         format_approval_blocking_reason, has_outside_body_rejection_conflict, verify_all_owner_approvals,
     )
+    from scripts.ci._release_approval_config import (
+        _GLOBAL_CONTRACT_V2_FALLBACK, _OWNER_AI_REF_RE, _OWNER_AK_REF_RE, _RELEASE_APPROVAL_BAN_RE,
+        _STALE_AI_APPROVAL_RE, _contains_release_approval_ban, _is_stale_ai_only_global_contract,
+        _validate_release_owners_config, _validate_repo_relative_path,
+    )
 except ImportError:
+    from release_approval_dispatch import (  # type: ignore[no-redef]
+        DEFAULT_OWNER_RETRY_ATTEMPTS, _DISPATCH_SESSION_RE, _EXPLICIT_NON_RETRYABLE_RE,
+        _EXPLICIT_RETRYABLE_TRUE_RE, _OWNER_NON_TRANSIENT_ERROR_RE, _OWNER_TRANSIENT_ERROR_RE,
+        _STRUCTURED_SO_MCP_CODE_RE, _call_owner_eval_single_attempt, _is_retryable_owner_eval_error,
+        _is_transient_outcome_unknown, _resolve_outcome_unknown_retries, _resolve_owner_eval_timeout,
+        dispatch_chatgpt_owner_eval, dispatch_chatgpt_owner_eval_with_session, dispatch_owner_eval_with_retry,
+    )
     from _release_approval_verdict import (  # type: ignore[no-redef]
         APPROVAL_BLOCK_RE, ApprovalGateDecision, BUG_CODE_BINDING_PROTOCOL_ERROR, BUG_CODE_CONFLICTING_VERDICT,
         BUG_CODE_DISPATCH_PROTOCOL, BUG_CODE_ELEVEN_QUESTIONS, BUG_CODE_INVALID_VERDICT_TOKEN,
@@ -141,22 +114,15 @@ except ImportError:
         classify_unknown_bug_code, classify_verdict, filter_target_approval_matches,
         format_approval_blocking_reason, has_outside_body_rejection_conflict, verify_all_owner_approvals,
     )
-
-DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent / "config" / "release-owners.json"
-_CONTROL_PLANE_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_GLOBAL_CONTRACT_PATH = "14-ai-development/prompts/global/chatgpt-session-contract-v2.zh-CN.md"
-try:
-    from scripts.ci._release_approval_config import (
-        _GLOBAL_CONTRACT_V2_FALLBACK, _OWNER_AI_REF_RE, _OWNER_AK_REF_RE, _RELEASE_APPROVAL_BAN_RE,
-        _STALE_AI_APPROVAL_RE, _contains_release_approval_ban, _is_stale_ai_only_global_contract,
-        _validate_release_owners_config, _validate_repo_relative_path,
-    )
-except ImportError:
     from _release_approval_config import (  # type: ignore[no-redef]
         _GLOBAL_CONTRACT_V2_FALLBACK, _OWNER_AI_REF_RE, _OWNER_AK_REF_RE, _RELEASE_APPROVAL_BAN_RE,
         _STALE_AI_APPROVAL_RE, _contains_release_approval_ban, _is_stale_ai_only_global_contract,
         _validate_release_owners_config, _validate_repo_relative_path,
     )
+
+DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent / "config" / "release-owners.json"
+_CONTROL_PLANE_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_GLOBAL_CONTRACT_PATH = "14-ai-development/prompts/global/chatgpt-session-contract-v2.zh-CN.md"
 
 PR_NUM_RE = re.compile(r"#?(\d+)")
 def strip_non_authoritative_markdown(text: str) -> str:
@@ -462,22 +428,12 @@ def build_owner_review_prompt(
             f"(Slim prompt: inspect exact git range `{base_sha}..{release_sha}` and Included PRs {pr_list}; "
             "raw diff intentionally omitted.)"
         )
-    files_header = (
-        f"## Changed Files (`{base_sha}..{release_sha}`)\n"
-        if (pr_candidate_mode and base_sha)
-        else f"## Changed Files (`main..{release_branch}`)\n"
-    )
+    files_header = f"## Changed Files (`{base_sha}..{release_sha}`)\n" if (pr_candidate_mode and base_sha) else f"## Changed Files (`main..{release_branch}`)\n"
     budget_result = enforce_owner_prompt_byte_budget(
-        global_contract=global_contract,
-        baseline_prompt=baseline_prompt,
-        header_block=header_block,
-        roster_block=roster_block,
-        prior_block=prior_block,
-        files_header=files_header,
-        files_body=files_preview,
-        diff_header="## Diff Summary\n",
-        diff_body=effective_diff_body,
-        core_footer_block=core_footer_block,
+        global_contract=global_contract, baseline_prompt=baseline_prompt,
+        header_block=header_block, roster_block=roster_block, prior_block=prior_block,
+        files_header=files_header, files_body=files_preview,
+        diff_header="## Diff Summary\n", diff_body=effective_diff_body, core_footer_block=core_footer_block,
     )
     prompt_text = budget_result.prompt_text
     if scope_result is not None:
@@ -612,19 +568,10 @@ def _parse_single_approval_block_with_code(
         )
 
     if verdict == "APPROVE":
-        normalized_summary = " ".join(
-            "".join(char for char in summary.lower() if not unicodedata.category(char).startswith(("P", "S"))).split()
-        )
-        boilerplate_summaries = {
-            "ok", "lgtm", "looks good", "looks good to me", "approved", "approve",
-            "pass", "passed", "good", "fine", "yes", "ship it", "none", "na",
-        }
+        normalized_summary = " ".join("".join(c for c in summary.lower() if not unicodedata.category(c).startswith(("P", "S"))).split())
+        boilerplate_summaries = {"ok", "lgtm", "looks good", "looks good to me", "approved", "approve", "pass", "passed", "good", "fine", "yes", "ship it", "none", "na"}
         if normalized_summary in boilerplate_summaries or len(re.sub(r"\s", "", summary.replace("`", ""))) < 12:
-            return (
-                None,
-                f"Owner {expected_owner}: summary must cite concrete review rationale (boilerplate/too short)",
-                BUG_CODE_MALFORMED_APPROVAL_BLOCK,
-            )
+            return None, f"Owner {expected_owner}: summary must cite concrete review rationale (boilerplate/too short)", BUG_CODE_MALFORMED_APPROVAL_BLOCK
 
     raw_rejected = fields["rejected_prs"].strip()
     parsed_rejected, is_batch_block, scope_reason = parse_rejection_scope(
@@ -634,12 +581,15 @@ def _parse_single_approval_block_with_code(
     )
     if parsed_rejected is None:
         return None, scope_reason, BUG_CODE_MALFORMED_APPROVAL_BLOCK
-    if verdict == "APPROVE" and extra_lines and _has_owner_body_conflict(strip_code_for_conflict_scan("\n".join(extra_lines), strip_block_markdown=False)):
-        return (
-            None,
-            f"Owner {expected_owner}: conflicting rejection phrase in approval block (Fail-Closed)",
-            BUG_CODE_CONFLICTING_VERDICT,
-        )
+    if verdict == "APPROVE" and extra_lines:
+        extra_text = "\n".join(extra_lines)
+        stripped_extra = strip_code_for_conflict_scan(extra_text, strip_block_markdown=False)
+        if (
+            _has_owner_body_conflict(stripped_extra)
+            or has_outside_body_rejection_conflict(stripped_extra)
+            or _has_outside_backtick_verdict_line_conflict(extra_text)
+        ):
+            return None, f"Owner {expected_owner}: conflicting rejection phrase in approval block (Fail-Closed)", BUG_CODE_CONFLICTING_VERDICT
     if verdict == "APPROVE" and _summary_has_body_conflict(summary):
         return (
             None,
@@ -753,6 +703,7 @@ def _parse_owner_approval_with_code(
             has_outside_body_rejection_conflict(outside_text)
             or (inner_outside and has_outside_body_rejection_conflict(inner_outside))
             or _has_outside_backtick_verdict_line_conflict(block_outside)
+            or _has_outside_backtick_verdict_line_conflict(inner_outside)
             or (block_conflict_scan != outside_text and has_outside_body_rejection_conflict(block_conflict_scan))
         ):
             return None, f"Owner {expected_owner}: conflicting rejection phrase in authoritative body", BUG_CODE_CONFLICTING_VERDICT

@@ -3506,5 +3506,89 @@ class TestRound2ThreePartyAuditRemediation(unittest.TestCase):
                 self.assertEqual(parsed_crlf.verdict, "APPROVE", reason_crlf)
                 self.assertFalse(parsed_crlf.is_bug)
 
+    def test_r22_p0_p1_attr_pre_multiline_zh_en_prefilter_homoglyph_json_escape_and_perf(self) -> None:
+        import time
+
+        fenced_b = (
+            "```\n"
+            "AIMBA_RELEASE_APPROVAL:\n"
+            "owner: B\n"
+            f"release_sha: {SHA_HEAD}\n"
+            f"session_id: {SID_1}\n"
+            "verdict: APPROVE\n"
+            "rejected_prs: none\n"
+            "summary: Verified changes and all tests pass.\n"
+            "```"
+        )
+
+        # 1) P0: Attribute-embedded <pre>/<code>/rawtext tags must not swallow authoritative conflict
+        r22_attr_html_payloads = [
+            '<b x="<pre>">VERDICT: REJECT</pre>',
+            '<b x="<code>">VERDICT: REJECT</code>',
+            '<b x="<script>">VERDICT: REJECT</script>',
+            '<p x="<pre>">VERDICT: REJECT</pre>',
+        ]
+        for payload in r22_attr_html_payloads:
+            with self.subTest(r22_attr_html=payload):
+                parsed, reason = ra.parse_owner_approval_tristate(
+                    f"{payload}\n{fenced_b}",
+                    expected_owner="B",
+                    expected_sha=SHA_HEAD,
+                    expected_session_id=SID_1,
+                    require_expected_session_id=True,
+                )
+                self.assertEqual(parsed.verdict, "UNKNOWN", f"Expected UNKNOWN for {payload!r}, got {parsed.verdict} ({reason})")
+                self.assertTrue(parsed.is_bug)
+
+        # 2-5) P0/P1: Chinese newline splits, 3-word EN newline splits, HTML attr cross-line,
+        # prefilter dead-branch fixes, U+A789 homoglyph colon, and JSON \uXXXX escapes
+        r22_conflict_payloads = [
+            "不予\n批准",
+            "不能\n批准",
+            "拒绝\n合入",
+            "驳回\n发布",
+            "do\nnot\napprove",
+            "unable\nto\napprove",
+            '<b title="VERDICT:\nREJECT">ok</b>',
+            '<b title="cannot\napprove">ok</b>',
+            "do not\nmerge",
+            "request\nchanges",
+            "<b x=1 do not merge>",
+            "<b x=1 changes requested>",
+            "Verdict\ua789REJECT",
+            '{"verdict": "\\u0052EJECT"}',
+            '{"approved": "\\u0066alse"}',
+        ]
+        for payload in r22_conflict_payloads:
+            with self.subTest(r22_conflict=payload):
+                self.assertTrue(
+                    rav.has_outside_body_rejection_conflict(payload),
+                    f"has_outside_body_rejection_conflict returned False for {payload!r}",
+                )
+                parsed, reason = ra.parse_owner_approval_tristate(
+                    f"{payload}\n{fenced_b}",
+                    expected_owner="B",
+                    expected_sha=SHA_HEAD,
+                    expected_session_id=SID_1,
+                    require_expected_session_id=True,
+                )
+                self.assertEqual(parsed.verdict, "UNKNOWN", f"Expected UNKNOWN for {payload!r}, got {parsed.verdict} ({reason})")
+                self.assertTrue(parsed.is_bug)
+
+        # 6) P1: 50k_task_box_fail performance regression (< 0.1s)
+        payload_50k = ("- [ ] fail\n" * 50000) + fenced_b
+        t0 = time.perf_counter()
+        parsed_50k, reason_50k = ra.parse_owner_approval_tristate(
+            payload_50k,
+            expected_owner="B",
+            expected_sha=SHA_HEAD,
+            expected_session_id=SID_1,
+            require_expected_session_id=True,
+        )
+        elapsed_50k = time.perf_counter() - t0
+        self.assertLess(elapsed_50k, 0.1, f"50k_task_box_fail took {elapsed_50k:.4f}s (>= 0.1s)")
+        self.assertEqual(parsed_50k.verdict, "APPROVE", reason_50k)
+        self.assertFalse(parsed_50k.is_bug)
+
 if __name__ == "__main__":
     unittest.main()

@@ -16,18 +16,13 @@ try:
     from scripts.ci.release_train_eleven_questions import (
         _AUTH_LT_SECOND_CHARS,
         _FENCE_LINE_RE,
-        _HTML_PRE_CODE_TAG_START_RE,
-        _HTML_RAWTEXT_OPEN_START_RE,
         _LINE_BREAK_CHARS,
-        _STRIP_SPECIAL_RE,
+        _NEXT_INTERESTING_RE,
         _find_closing_backticks,
-        _find_html_comment_end,
-        _find_html_tag_end,
-        _is_html_self_closing,
+        _has_auth_html_marker,
         _next_line_span,
+        _skip_auth_html_block,
         _skip_blockquote_lines,
-        _skip_nested_html_tag,
-        _skip_rawtext_element,
         _try_skip_inline_html_tag,
         mask_inline_backticks_preserving_offsets,
         strip_non_authoritative_block_markdown,
@@ -36,18 +31,13 @@ except ImportError:
     from release_train_eleven_questions import (  # type: ignore[no-redef]
         _AUTH_LT_SECOND_CHARS,
         _FENCE_LINE_RE,
-        _HTML_PRE_CODE_TAG_START_RE,
-        _HTML_RAWTEXT_OPEN_START_RE,
         _LINE_BREAK_CHARS,
-        _STRIP_SPECIAL_RE,
+        _NEXT_INTERESTING_RE,
         _find_closing_backticks,
-        _find_html_comment_end,
-        _find_html_tag_end,
-        _is_html_self_closing,
+        _has_auth_html_marker,
         _next_line_span,
+        _skip_auth_html_block,
         _skip_blockquote_lines,
-        _skip_nested_html_tag,
-        _skip_rawtext_element,
         _try_skip_inline_html_tag,
         mask_inline_backticks_preserving_offsets,
         strip_non_authoritative_block_markdown,
@@ -124,7 +114,7 @@ def find_trailing_fenced_approval(text: str) -> _TrailingFenceMatch | None:
     n = len(trimmed)
     i = 0
     next_gt = -2
-    has_html_comment = "<!--" in trimmed
+    has_auth_html = _has_auth_html_marker(trimmed)
     tag_memo: list[Any] = [-2, -2, set()]
     while i < n:
         if (i == 0 or trimmed[i - 1] in _LINE_BREAK_CHARS) and (trimmed[i] in ">`~" or trimmed[i].isspace()):
@@ -148,34 +138,13 @@ def find_trailing_fenced_approval(text: str) -> _TrailingFenceMatch | None:
                 i = after_close
                 continue
         if trimmed[i] == "<" and trimmed[i + 1 : i + 2] in _AUTH_LT_SECOND_CHARS:
-            if trimmed.startswith("<!--", i):
-                end = _find_html_comment_end(trimmed, i)
-                if end == -1:
-                    return None
-                i = end
+            nxt_i, next_gt = _skip_auth_html_block(trimmed, i, next_gt)
+            if nxt_i == -1:
+                return None
+            if nxt_i != -2:
+                i = nxt_i
                 continue
-            tm = _HTML_PRE_CODE_TAG_START_RE.match(trimmed, i)
-            if tm is not None:
-                tag_end, next_gt = _find_html_tag_end(trimmed, tm.end(), next_gt)
-                if tag_end == -1:
-                    return None
-                after_open = tag_end + 1
-                if _is_html_self_closing(trimmed, tm.end(), tag_end):
-                    i = after_open
-                    continue
-                closed_end = _skip_nested_html_tag(trimmed, after_open, tm.group(1).lower())
-                if closed_end == -1:
-                    return None
-                i = closed_end
-                continue
-            rm = _HTML_RAWTEXT_OPEN_START_RE.match(trimmed, i)
-            if rm is not None:
-                raw_end, next_gt = _skip_rawtext_element(trimmed, rm, next_gt)
-                if raw_end == -1:
-                    return None
-                i = raw_end
-                continue
-        if has_html_comment and trimmed[i] == "<" and trimmed[i + 1 : i + 2].isalpha():
+        if has_auth_html and trimmed[i] == "<" and trimmed[i + 1 : i + 2].isalpha():
             tag_end, next_gt = _try_skip_inline_html_tag(trimmed, i, next_gt, tag_memo)
             if tag_end != -1:
                 i = tag_end + 1
@@ -200,7 +169,7 @@ def find_trailing_fenced_approval(text: str) -> _TrailingFenceMatch | None:
         if trimmed[i] in _LINE_BREAK_CHARS:
             i += 2 if trimmed[i] == "\r" and i + 1 < n and trimmed[i + 1] == "\n" else 1
             continue
-        sm = _STRIP_SPECIAL_RE.search(trimmed, i + 1)
+        sm = _NEXT_INTERESTING_RE.search(trimmed, i + 1)
         if sm is None:
             break
         i = sm.end() if sm.group(0)[0] in _LINE_BREAK_CHARS else sm.start()
