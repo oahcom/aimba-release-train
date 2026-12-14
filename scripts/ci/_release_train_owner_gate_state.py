@@ -35,6 +35,34 @@ from scripts.ci.release_approval_dispatch import (
     _STRUCTURED_SO_MCP_CODE_RE,
 )
 from scripts.ci.release_train_gemini_receipts import _SAFE_FAILOVER_RUNTIME_RE
+from scripts.ci._release_train_owner_gate_concurrency import (
+    DEFAULT_ABORT_SHUTDOWN_GRACE_SECONDS,
+    DEFAULT_GH_WRITE_RATE_LIMIT_RETRIES,
+    DEFAULT_GH_WRITE_RETRY_BASE_DELAY_SECONDS,
+    PreDispatchBudgetExhaustedError,
+    SharedAbortController,
+    _GH_WRITE_429_RE,
+    _GH_WRITE_RATE_LIMIT_MARKER_RE,
+    _GITHUB_WRITE_LOCK,
+    _SubmitStaggerGate,
+    _prepare_github_write_fn,
+    _wrap_serialized_write,
+    is_github_write_rate_limit_error,
+    run_github_write_with_retry,
+)
+from scripts.ci._release_train_pr_owner_gate_gh import (
+    _BQ_BREAK_RE,
+    _BQ_LINE_RE,
+    _BQ_PREFIX_RE,
+    _FENCE_CLOSE_RE,
+    _FENCE_OPEN_RE,
+    _NONPARA_RE,
+    _OPEN_PRS_GRAPHQL_QUERY,
+    _parse_iso_utc,
+    _normalize_graphql_pr,
+    _normalize_rest_pr,
+    strip_markdown_non_prose,
+)
 
 _REPO_ROOT = str(Path(__file__).resolve().parents[2])
 if _REPO_ROOT not in sys.path:
@@ -65,9 +93,6 @@ DEFAULT_SUBMIT_STAGGER_SECONDS = 4.0
 MAX_ALLOWED_SUBMIT_STAGGER_SECONDS = 30.0
 SUBMIT_STAGGER_SECONDS_ENV = "AIMBA_OWNER_GATE_SUBMIT_STAGGER_SECONDS"
 DEFAULT_MIN_DISPATCH_BUDGET_SECONDS = 5.0
-DEFAULT_ABORT_SHUTDOWN_GRACE_SECONDS = 10.0
-DEFAULT_GH_WRITE_RATE_LIMIT_RETRIES = 2
-DEFAULT_GH_WRITE_RETRY_BASE_DELAY_SECONDS = 1.0
 _BENIGN_STALE_DIGEST_RE = re.compile(r"stale\s+baseline\s+digest", re.IGNORECASE)
 _BENIGN_SHA_DRIFT_RE = re.compile(
     r"baseline\s+head_sha\s+invalid/mismatch\s*\(\s*[0-9a-f]{7,40}\s*!=\s*[0-9a-f]{7,40}\s*\)",
@@ -89,106 +114,11 @@ _TRANSIENT_DISPATCH_EXTRA_RE = re.compile(
     r"|\bconnection(?:error|refusederror|reseterror|abortederror)\b)",
     re.IGNORECASE,
 )
-_GH_WRITE_429_RE = re.compile(
-    r"(?:\bhttp\s*(?:error\s*)?429\b|\bstatus(?:_code)?\s*[:=]?\s*429\b|\b429\s+too\s+many\s+requests\b)",
-    re.IGNORECASE,
-)
-_GH_WRITE_RATE_LIMIT_MARKER_RE = re.compile(
-    r"(?:secondary\s+rate\s+limit|api\s+rate\s+limit\s+exceeded|\brate\s+limit\s+exceeded\b"
-    r"|abuse\s+detection|\bretry-after\b|x-ratelimit-remaining\s*:\s*0\b)",
-    re.IGNORECASE,
-)
-_GITHUB_WRITE_LOCK = threading.RLock()
 
 
 class TransientOwnerReviewError(RuntimeError):
     """Transient dispatch failure eligible for bounded attempt reservation rollback."""
     transient = True
-
-
-class PreDispatchBudgetExhaustedError(TimeoutError):
-    """Pre-dispatch cycle budget exhaustion; releases attempt without consuming transient retry quota."""
-    transient = True
-    consume_transient_quota = False
-
-
-class SharedAbortController:
-    """Coordinates abort_event and a single shared absolute SIGTERM->SIGKILL deadline across concurrent workers."""
-
-    def __init__(
-        self,
-        *,
-        grace_seconds: float = DEFAULT_ABORT_SHUTDOWN_GRACE_SECONDS,
-        clock_fn: Callable[[], float] = time.monotonic,
-    ) -> None:
-        self.event = threading.Event()
-        self._grace = max(0.05, float(grace_seconds))
-        self._clock = clock_fn
-        self._lock = threading.Lock()
-        self._shutdown_deadline: float | None = None
-
-    def trigger(self) -> None:
-        with self._lock:
-            if self._shutdown_deadline is None:
-                self._shutdown_deadline = self._clock() + self._grace
-            self.event.set()
-
-    def is_set(self) -> bool:
-        return self.event.is_set()
-
-    def shutdown_deadline(self) -> float | None:
-        with self._lock:
-            return self._shutdown_deadline
-
-
-class _SubmitStaggerGate:
-    """Thread-safe stagger gate: reserves next_submit_at in short lock, waits outside lock on abort_event."""
-
-    def __init__(
-        self,
-        interval_seconds: float,
-        *,
-        clock_fn: Callable[[], float] = time.monotonic,
-        sleep_fn: Callable[[float], None] = time.sleep,
-    ) -> None:
-        self._interval = max(0.0, float(interval_seconds))
-        self._clock = clock_fn
-        self._sleep = sleep_fn
-        self._lock = threading.Lock()
-        self._next_allowed: float | None = None
-
-    def wait_turn(
-        self,
-        *,
-        stop_requested_fn: Callable[[], bool] | None = None,
-        deadline_monotonic: float | None = None,
-        abort_event: threading.Event | None = None,
-    ) -> None:
-        if self._interval <= 0.0:
-            return
-        with self._lock:
-            now = self._clock()
-            target = now if (self._next_allowed is None or now >= self._next_allowed) else self._next_allowed
-            self._next_allowed = target + self._interval
-        while True:
-            if (abort_event is not None and abort_event.is_set()) or (
-                stop_requested_fn is not None and stop_requested_fn()
-            ):
-                raise InterruptedError("stop requested during submit stagger wait")
-            now = self._clock()
-            if deadline_monotonic is not None and now >= deadline_monotonic:
-                raise PreDispatchBudgetExhaustedError("cycle deadline reached during submit stagger wait")
-            remaining = target - now
-            if remaining <= 0.0:
-                return
-            if deadline_monotonic is not None and target >= deadline_monotonic:
-                raise PreDispatchBudgetExhaustedError("cycle deadline would be exceeded by submit stagger wait")
-            wait_slice = min(remaining, 0.1)
-            if abort_event is not None:
-                if abort_event.wait(timeout=wait_slice):
-                    raise InterruptedError("stop requested during submit stagger wait")
-            else:
-                self._sleep(wait_slice)
 
 
 def is_transient_dispatch_result(res: Mapping[str, Any]) -> bool:
@@ -239,49 +169,6 @@ def is_transient_dispatch_result(res: Mapping[str, Any]) -> bool:
         or _SAFE_FAILOVER_RUNTIME_RE.search(combined) is not None
         or _TRANSIENT_DISPATCH_EXTRA_RE.search(combined) is not None
     )
-
-
-def is_github_write_rate_limit_error(stderr: str, stdout: str = "") -> bool:
-    """Return True ONLY for HTTP 429 or rate-limit 403 (never auth/permission 403)."""
-    combined = f"{stderr or ''}\n{stdout or ''}"
-    if _GH_WRITE_429_RE.search(combined):
-        return True
-    return _GH_WRITE_RATE_LIMIT_MARKER_RE.search(combined) is not None
-
-
-def run_github_write_with_retry(
-    cmd: Sequence[str],
-    *,
-    timeout: int = 30,
-    max_retries: int = DEFAULT_GH_WRITE_RATE_LIMIT_RETRIES,
-    base_delay_seconds: float = DEFAULT_GH_WRITE_RETRY_BASE_DELAY_SECONDS,
-    sleep_fn: Callable[[float], None] = time.sleep,
-    run_fn: Callable[..., subprocess.CompletedProcess[str]] | None = None,
-    abort_event: threading.Event | None = None,
-) -> subprocess.CompletedProcess[str]:
-    """Serialize GitHub writes under lock; sleep OUTSIDE lock with bounded retry on rate-limit 403/429 only."""
-    retries = max(0, int(max_retries))
-    runner = subprocess.run if run_fn is None else run_fn
-    attempt = 0
-    while True:
-        if abort_event is not None and abort_event.is_set():
-            raise InterruptedError("stop requested before GitHub write")
-        with _GITHUB_WRITE_LOCK:
-            if abort_event is not None and abort_event.is_set():
-                raise InterruptedError("stop requested while waiting for GitHub write lock")
-            proc = runner(list(cmd), capture_output=True, text=True, timeout=timeout, check=False)
-        if proc.returncode == 0 or attempt >= retries:
-            return proc
-        if not is_github_write_rate_limit_error(proc.stderr or "", proc.stdout or ""):
-            return proc
-        attempt += 1
-        delay = max(0.0, float(base_delay_seconds)) * attempt
-        if delay > 0.0:
-            if abort_event is not None:
-                if abort_event.wait(timeout=delay):
-                    raise InterruptedError("stop requested during GitHub write rate-limit backoff")
-            else:
-                sleep_fn(delay)
 
 
 def default_attempt_state_path() -> Path:
@@ -669,12 +556,6 @@ def release_reserved_attempt_on_transient_error_with_lock(
         return False
 
 
-_FENCE_OPEN_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
-_FENCE_CLOSE_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})[ \t]*$")
-_BQ_LINE_RE = re.compile(r"^[ ]{0,3}>")
-_BQ_PREFIX_RE = re.compile(r"^(?:[ ]{0,3}>[ \t]?)+")
-_BQ_BREAK_RE = re.compile(r"^[ ]{0,3}(?:#{1,6}(?:[ \t]|$)|(?:`{3,}|~{3,})|(?:[*][ \t]*){3,}$|(?:-[ \t]*){3,}$|(?:_[ \t]*){3,}$|(?:[-*+]|1[.)])[ \t]+)")
-_NONPARA_RE = re.compile(r"^[ ]{0,3}(?:#{1,6}(?:[ \t]+|$)|(?:[*][ \t]*){3,}$|(?:-[ \t]*){3,}$|(?:_[ \t]*){3,}$)")
 _READY_FOR_RELEASE_LABEL = "ready-for-release"
 
 
@@ -705,153 +586,12 @@ def _pr_scan_priority(pr: Mapping[str, Any]) -> int:
     return 0 if _READY_FOR_RELEASE_LABEL in labels else 1
 
 
-def strip_markdown_non_prose(text: str) -> str:
-    """Strip fenced/indented code blocks and blockquotes (aligned 1:1 with AIMBA markdown_strip.py)."""
-    kept: list[str] = []
-    fence: tuple[str, int] | None = None
-    bq_fence: tuple[str, int] | None = None
-    para = indented = in_blockquote = False
-    for line in (text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n"):
-        if fence is not None:
-            m = _FENCE_CLOSE_RE.fullmatch(line)
-            if m and m.group(1)[0] == fence[0] and len(m.group(1)) >= fence[1]:
-                para, fence = False, None
-            continue
-        if _BQ_LINE_RE.match(line):
-            rem = _BQ_PREFIX_RE.sub("", line)
-            if bq_fence is not None:
-                m = _FENCE_CLOSE_RE.fullmatch(rem)
-                if m and m.group(1)[0] == bq_fence[0] and len(m.group(1)) >= bq_fence[1]:
-                    bq_fence = None
-                in_blockquote = False
-            else:
-                op = _FENCE_OPEN_RE.match(rem)
-                if op and (op.group(1)[0] == "~" or "`" not in op.group(2)):
-                    bq_fence, in_blockquote = (op.group(1)[0], len(op.group(1))), False
-                else:
-                    in_blockquote = bool(rem.strip(" \t"))
-            para, indented = False, False
-            continue
-        bq_fence = None
-        if in_blockquote:
-            if not line.strip(" \t") or _BQ_BREAK_RE.match(line):
-                in_blockquote = False
-            else:
-                continue
-        opened = _FENCE_OPEN_RE.match(line)
-        if opened and (opened.group(1)[0] == "~" or "`" not in opened.group(2)):
-            fence = (opened.group(1)[0], len(opened.group(1)))
-            continue
-        is_blank = not line.strip(" \t")
-        exp = line.expandtabs(4)
-        cols = len(exp) - len(exp.lstrip(" "))
-        if indented and (is_blank or cols >= 4):
-            if is_blank:
-                kept.append("")
-            continue
-        indented = False
-        if cols >= 4 and not para:
-            indented = True
-            continue
-        para = not (is_blank or bool(_NONPARA_RE.match(line)))
-        kept.append(line)
-    return "\n".join(kept)
-
-
-def _parse_iso_utc(ts: str) -> dt.datetime | None:
-    raw = (ts or "").strip()
-    if not raw:
-        return None
-    try:
-        parsed = dt.datetime.fromisoformat(raw.replace("Z", "+00:00"))
-        return parsed.replace(tzinfo=dt.timezone.utc) if parsed.tzinfo is None else parsed.astimezone(dt.timezone.utc)
-    except ValueError:
-        return None
-
-
 def _comment_author_login(item: Mapping[str, Any]) -> str:
     for key in ("author", "user"):
         obj = item.get(key)
         if isinstance(obj, Mapping):
             return str(obj.get("login") or "").strip().lower()
     return str(item.get("author_login") or "").strip().lower()
-
-
-def _normalize_rest_pr(raw: Mapping[str, Any]) -> dict[str, Any]:
-    base = raw.get("base") if isinstance(raw.get("base"), Mapping) else {}
-    head = raw.get("head") if isinstance(raw.get("head"), Mapping) else {}
-    base_repo = (base.get("repo") or {}).get("full_name") if isinstance(base.get("repo"), Mapping) else ""
-    head_repo = (head.get("repo") or {}).get("full_name") if isinstance(head.get("repo"), Mapping) else ""
-    return {
-        "number": raw.get("number"), "title": raw.get("title") or "",
-        "baseRefName": base.get("ref") or raw.get("baseRefName") or "",
-        "baseRefOid": base.get("sha") or raw.get("baseRefOid") or "",
-        "headRefName": head.get("ref") or raw.get("headRefName") or "",
-        "headRefOid": head.get("sha") or raw.get("headRefOid") or "",
-        "isDraft": bool(raw.get("draft") or raw.get("isDraft")),
-        "isCrossRepository": bool(base_repo and head_repo and str(base_repo).lower() != str(head_repo).lower()),
-        "author": raw.get("user") or raw.get("author") or {},
-        "labels": raw.get("labels") or [],
-        "mergeable": raw.get("mergeable"),
-        "mergeable_state": raw.get("mergeable_state") or raw.get("mergeStateStatus") or "",
-    }
-
-
-_OPEN_PRS_GRAPHQL_QUERY = """
-query($owner: String!, $name: String!, $baseRefName: String, $endCursor: String) {
-  repository(owner: $owner, name: $name) {
-    pullRequests(
-      states: OPEN
-      baseRefName: $baseRefName
-      orderBy: {field: CREATED_AT, direction: DESC}
-      first: 100
-      after: $endCursor
-    ) {
-      pageInfo { hasNextPage endCursor }
-      nodes {
-        number
-        title
-        baseRefName
-        baseRefOid
-        headRefName
-        headRefOid
-        isDraft
-        isCrossRepository
-        mergeable
-        mergeStateStatus
-        author { login }
-        labels(first: 50) { nodes { name } }
-      }
-    }
-  }
-}
-""".strip()
-
-
-def _normalize_graphql_pr(raw: Mapping[str, Any]) -> dict[str, Any]:
-    raw_labels = raw.get("labels")
-    if isinstance(raw_labels, Mapping) and isinstance(raw_labels.get("nodes"), list):
-        labels = [n for n in raw_labels["nodes"] if isinstance(n, Mapping)]
-    elif isinstance(raw_labels, list):
-        labels = raw_labels
-    else:
-        labels = []
-    merge_state = str(raw.get("mergeStateStatus") or raw.get("mergeable_state") or "")
-    return {
-        "number": raw.get("number"),
-        "title": raw.get("title") or "",
-        "baseRefName": raw.get("baseRefName") or "",
-        "baseRefOid": raw.get("baseRefOid") or "",
-        "headRefName": raw.get("headRefName") or "",
-        "headRefOid": raw.get("headRefOid") or "",
-        "isDraft": bool(raw.get("isDraft")),
-        "isCrossRepository": bool(raw.get("isCrossRepository")),
-        "author": raw.get("author") if isinstance(raw.get("author"), Mapping) else {},
-        "labels": labels,
-        "mergeable": raw.get("mergeable"),
-        "mergeable_state": merge_state,
-        "mergeStateStatus": merge_state,
-    }
 
 
 @dataclass(frozen=True)
