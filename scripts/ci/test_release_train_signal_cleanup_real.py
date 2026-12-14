@@ -522,5 +522,35 @@ time.sleep(30)
             wal.record_remote_branch("-bad-flag", base_sha)
 
 
+
+    def test_cancelled_payload_retry_class_parses_cleanly_in_turbo(self) -> None:
+        import json as _json
+        import tempfile as _tempfile
+        from pathlib import Path as _Path
+
+        from scripts.ci.release_train_signal_guard import format_cancelled_run_payload
+        from scripts.ci.release_train_turbo import VALID_RETRY_CLASSES, parse_cycle_outcome
+
+        payload = format_cancelled_run_payload(
+            "oahcom/AiMemoryBrainArchitecture",
+            dry_run=False,
+            reason="cancelled before launching subprocess: git",
+        )
+        self.assertEqual(payload["status"], "cancelled")
+        self.assertEqual(payload["retry_class"], "blocked_transient")
+        self.assertIn(payload["retry_class"], VALID_RETRY_CLASSES)
+        self.assertEqual(payload["blocker_kind"], "cancelled")
+        self.assertEqual(payload["retry_after_seconds"], 0)
+
+        with _tempfile.TemporaryDirectory() as td:
+            lock_file = str(_Path(td) / "release-train.lock")
+            outcome = parse_cycle_outcome(0, _json.dumps(payload, indent=2), lock_file=lock_file)
+        self.assertEqual(outcome.exit_code, 0)
+        self.assertEqual(outcome.retry_class, "blocked_transient")
+        self.assertEqual(outcome.blocker_kind, "cancelled")
+        self.assertNotEqual(outcome.blocker_kind, "invalid_cycle_output")
+        self.assertEqual(outcome.retry_after_seconds, 0)
+
+
 if __name__ == "__main__":
     unittest.main()

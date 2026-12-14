@@ -436,7 +436,7 @@ def format_cancelled_run_payload(repo: str, *, dry_run: bool, reason: str) -> Di
         "promoted": False,
         "error_type": "RunCancelledError",
         "blocking_reason": reason,
-        "retry_class": "transient",
+        "retry_class": "blocked_transient",
         "retry_after_seconds": 0,
         "blocker_kind": "cancelled",
     }
