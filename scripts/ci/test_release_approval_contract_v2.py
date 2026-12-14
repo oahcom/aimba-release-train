@@ -430,6 +430,133 @@ class ReleaseApprovalContractV2TestCase(unittest.TestCase):
                     (base_sha, head_sha, entry["domain_scope_fingerprint"]),
                 )
 
+    def test_stale_target_repo_jk_ban_and_ai_contract_fallback_to_control_plane(self) -> None:
+        import tempfile
+        from unittest import mock
+
+        # Unit checks for detector helpers (backticks, whitespace/newlines, English/Chinese variants)
+        self.assertTrue(ra._contains_release_approval_ban("定位：非审批型横切专家角色"))
+        self.assertTrue(ra._contains_release_approval_ban("Role: Non-Approving Cross-Cutting Specialist Role"))
+        self.assertTrue(ra._contains_release_approval_ban("严禁自赋或输出\n`AIMBA_RELEASE_APPROVAL` 块"))
+        self.assertTrue(ra._contains_release_approval_ban("严禁输出 `AIMBA_RELEASE_APPROVAL`"))
+        self.assertTrue(ra._contains_release_approval_ban("MUST NOT self-issue\n`AIMBA_RELEASE_APPROVAL`"))
+        self.assertTrue(ra._contains_release_approval_ban("Never emit an `AIMBA_RELEASE_APPROVAL` block"))
+        self.assertFalse(ra._contains_release_approval_ban("必须按协议输出 `AIMBA_RELEASE_APPROVAL:` 块"))
+
+        self.assertTrue(ra._is_stale_ai_only_global_contract("每日发布需要 A–I 主理人审批。"))
+        self.assertTrue(ra._is_stale_ai_only_global_contract("每日发布需要 A-I 主理人审批。"))
+        self.assertTrue(ra._is_stale_ai_only_global_contract("Module Owner B–I and Owners A–I only."))
+        self.assertFalse(ra._is_stale_ai_only_global_contract("Module Owner B–I and full roster Owner A–K."))
+
+        with tempfile.TemporaryDirectory() as td:
+            target_repo = Path(td)
+            subprocess.run(["git", "init", "-b", "main", str(target_repo)], check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "t"], cwd=target_repo, check=True)
+            subprocess.run(["git", "config", "user.email", "t@local"], cwd=target_repo, check=True)
+
+            global_rel = self.config["global_contract_path"]
+            j_rel = self.config["owners"]["J"]["prompt_path"]
+            k_rel = self.config["owners"]["K"]["prompt_path"]
+
+            for rel in (global_rel, j_rel, k_rel):
+                (target_repo / rel).parent.mkdir(parents=True, exist_ok=True)
+
+            (target_repo / global_rel).write_text(
+                "# 全局 ChatGPT 会话契约 v2 (旧版)\n"
+                "- 每日发布必须通过 A–I 主理人审批，仅限 Owners A–I。\n",
+                encoding="utf-8",
+            )
+            (target_repo / j_rel).write_text(
+                "# Owner J (Legacy v1)\n"
+                "- 你是非审批型横切专家角色。\n"
+                "- 严禁自赋或输出 `AIMBA_RELEASE_APPROVAL` 区块，严禁输出 `AIMBA_RELEASE_APPROVAL`。\n",
+                encoding="utf-8",
+            )
+            (target_repo / k_rel).write_text(
+                "# Owner K (Legacy v1)\n"
+                "- Non-Approving Cross-Cutting Specialist Role.\n"
+                "- You MUST NOT self-issue `AIMBA_RELEASE_APPROVAL`.\n"
+                "- Never emit `AIMBA_RELEASE_APPROVAL`.\n"
+                "- 严禁输出\n`AIMBA_RELEASE_APPROVAL` 审批块。\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "."], cwd=target_repo, check=True)
+            subprocess.run(["git", "commit", "-m", "legacy target repo prompts"], cwd=target_repo, check=True, capture_output=True)
+
+            for oid in ("J", "K"):
+                prompt = ra.build_owner_review_prompt(
+                    target_repo,
+                    oid,
+                    self.config,
+                    release_branch="release/2026-12-14",
+                    release_sha=SHA,
+                    pr_numbers=[4008],
+                    changed_files=["scripts/ci/release_approval.py"],
+                    diff_summary="",
+                    base_sha=BASE_SHA,
+                    trusted_ref="HEAD",
+                    pr_candidate_mode=True,
+                )
+                self.assertNotIn("非审批型横切专家角色", prompt)
+                self.assertNotIn("Non-Approving Cross-Cutting Specialist Role", prompt)
+                self.assertNotIn("严禁自赋或输出", prompt)
+                self.assertNotIn("A–I 主理人审批", prompt)
+                self.assertFalse(ra._contains_release_approval_ban(prompt), f"Owner {oid} still has ban clause")
+                self.assertIn("Owner A–K", prompt)
+                self.assertIn("正式审批授权", prompt)
+
+            # Fail-Closed: if control-plane root also contains a banned prompt, must raise ValueError
+            with tempfile.TemporaryDirectory() as bad_cp_td:
+                bad_cp = Path(bad_cp_td)
+                (bad_cp / j_rel).parent.mkdir(parents=True, exist_ok=True)
+                (bad_cp / j_rel).write_text(
+                    "# Broken Control Plane Owner J\n"
+                    "- 非审批型横切专家角色，严禁输出 `AIMBA_RELEASE_APPROVAL`。\n",
+                    encoding="utf-8",
+                )
+                with mock.patch.object(ra, "_CONTROL_PLANE_ROOT", bad_cp):
+                    with self.assertRaises(ValueError):
+                        ra.build_owner_review_prompt(
+                            target_repo,
+                            "J",
+                            self.config,
+                            release_branch="release/2026-12-14",
+                            release_sha=SHA,
+                            pr_numbers=[4008],
+                            changed_files=["scripts/ci/release_approval.py"],
+                            diff_summary="",
+                            trusted_ref="HEAD",
+                        )
+
+        # Custom non-banned prompt in tmp_path still reads from repo_root unchanged
+        with tempfile.TemporaryDirectory() as custom_td:
+            custom_repo = Path(custom_td)
+            (custom_repo / "prompts").mkdir(parents=True, exist_ok=True)
+            (custom_repo / "prompts" / "global_custom.md").write_text("CUSTOM_GLOBAL_OK", encoding="utf-8")
+            (custom_repo / "prompts" / "owner_j_custom.md").write_text("CUSTOM_OWNER_J_OK", encoding="utf-8")
+            custom_cfg = {
+                "schema_version": 2,
+                "global_contract_path": "prompts/global_custom.md",
+                "chief_owner": "A",
+                "owners": {
+                    "A": {"role": "Chief", "is_chief_owner": True, "prompt_path": "prompts/owner_j_custom.md"},
+                    "J": {"role": "QA", "prompt_path": "prompts/owner_j_custom.md"},
+                    "K": {"role": "Simplicity", "cross_cutting": True, "prompt_path": "prompts/owner_j_custom.md"},
+                },
+            }
+            custom_prompt = ra.build_owner_review_prompt(
+                custom_repo,
+                "J",
+                custom_cfg,
+                release_branch="release/2026-12-14",
+                release_sha=SHA,
+                pr_numbers=[101],
+                changed_files=["scripts/ci/foo.py"],
+                diff_summary="1 file changed",
+            )
+            self.assertIn("CUSTOM_GLOBAL_OK", custom_prompt)
+            self.assertIn("CUSTOM_OWNER_J_OK", custom_prompt)
+
 
 if __name__ == "__main__":
     unittest.main()

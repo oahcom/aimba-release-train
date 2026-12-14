@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from typing import Any
@@ -646,6 +647,7 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
                     get_pr_fn=lambda _r, _n, p=pr: dict(p),
                     get_check_runs_fn=lambda _r, _sha, c=checks: c,
                     run_merge_fn=lambda cmd, **_kw: merge_calls.append((label, cmd)),
+                    sleep_fn=lambda _s: None,
                 )
                 self.assertEqual(res.status, "refused", msg=f"{label} returned {res}")
                 self.assertFalse(res.merged)
@@ -1082,6 +1084,243 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
                 auto_merge.resolve_gh_merge_timeout_seconds(env={auto_merge.AUTO_MERGE_GH_MERGE_TIMEOUT_ENV: "9999"}),
                 auto_merge.MAX_GH_MERGE_TIMEOUT_SECONDS,
             )
+            self.assertEqual(
+                auto_merge.resolve_unknown_retries(env={}),
+                auto_merge.DEFAULT_UNKNOWN_RETRIES,
+            )
+            self.assertEqual(
+                auto_merge.resolve_unknown_retries(env={auto_merge.AUTO_MERGE_UNKNOWN_RETRIES_ENV: "2"}),
+                2,
+            )
+            self.assertEqual(
+                auto_merge.resolve_unknown_retries(env={auto_merge.AUTO_MERGE_UNKNOWN_RETRIES_ENV: "99"}),
+                auto_merge.MAX_UNKNOWN_RETRIES,
+            )
+            self.assertEqual(
+                auto_merge.resolve_unknown_retries(env={auto_merge.AUTO_MERGE_UNKNOWN_RETRIES_ENV: "0"}),
+                auto_merge.DEFAULT_UNKNOWN_RETRIES,
+            )
+            self.assertEqual(
+                auto_merge.resolve_unknown_backoff_seconds(env={}),
+                auto_merge.DEFAULT_UNKNOWN_BACKOFF_SECONDS,
+            )
+            self.assertEqual(
+                auto_merge.resolve_unknown_backoff_seconds(env={auto_merge.AUTO_MERGE_UNKNOWN_BACKOFF_SECONDS_ENV: "2.5"}),
+                2.5,
+            )
+            self.assertEqual(
+                auto_merge.resolve_unknown_backoff_seconds(env={auto_merge.AUTO_MERGE_UNKNOWN_BACKOFF_SECONDS_ENV: "99.0"}),
+                auto_merge.MAX_UNKNOWN_BACKOFF_SECONDS,
+            )
+            self.assertEqual(
+                auto_merge.resolve_unknown_backoff_seconds(env={auto_merge.AUTO_MERGE_UNKNOWN_BACKOFF_SECONDS_ENV: "0.1"}),
+                auto_merge.DEFAULT_UNKNOWN_BACKOFF_SECONDS,
+            )
+            self.assertEqual(
+                auto_merge.resolve_unknown_backoff_seconds(env={auto_merge.AUTO_MERGE_UNKNOWN_BACKOFF_SECONDS_ENV: "nan"}),
+                auto_merge.DEFAULT_UNKNOWN_BACKOFF_SECONDS,
+            )
+
+    def test_mergeable_unknown_retries_then_merges_outside_write_lock(self) -> None:
+        pr = _make_ready_pr(3480, mergeable="UNKNOWN", merge_state="UNKNOWN")
+        comments = [_valid_v2_review_evidence_comment(), _valid_owner_gate_receipt_comment()]
+        states = [
+            _make_ready_pr(3480, mergeable="UNKNOWN", merge_state="UNKNOWN"),
+            _make_ready_pr(3480, mergeable=None, merge_state="UNKNOWN"),
+            _make_ready_pr(3480, mergeable="MERGEABLE", merge_state="CLEAN"),
+        ]
+        get_calls = 0
+        sleeps: list[float] = []
+        merge_calls: list[Any] = []
+        lock_was_held_during_retry: list[bool] = []
+        custom_lock = threading.Lock()
+
+        def _get_pr(_r: str, _n: int) -> dict[str, Any]:
+            nonlocal get_calls
+            lock_was_held_during_retry.append(custom_lock.locked())
+            idx = min(get_calls, len(states) - 1)
+            get_calls += 1
+            return dict(states[idx])
+
+        def _run_merge(cmd: Any, *, input_text: str | None = None) -> subprocess.CompletedProcess[str]:
+            merge_calls.append(cmd)
+            return subprocess.CompletedProcess(list(cmd), 0, stdout="merged", stderr="")
+
+        with contextlib.redirect_stderr(io.StringIO()):
+            res = auto_merge.maybe_auto_squash_merge(
+                REPO,
+                pr,
+                comments=comments,
+                active_release_branch=BRANCH,
+                trusted_logins=TRUSTED,
+                required_checks=REQUIRED_CHECKS,
+                env={
+                    auto_merge.AUTO_MERGE_UNKNOWN_RETRIES_ENV: "4",
+                    auto_merge.AUTO_MERGE_UNKNOWN_BACKOFF_SECONDS_ENV: "1.5",
+                },
+                session_verifier=_ok_session_verifier,
+                get_pr_fn=_get_pr,
+                get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+                run_merge_fn=_run_merge,
+                write_lock=custom_lock,
+                sleep_fn=lambda s: sleeps.append(s),
+            )
+        self.assertEqual(res.status, "merged")
+        self.assertTrue(res.merged)
+        self.assertEqual(get_calls, 3)
+        self.assertEqual(sleeps, [1.5, 3.0])
+        self.assertEqual(lock_was_held_during_retry, [False, False, False])
+        self.assertEqual(len(merge_calls), 1)
+
+    def test_mergeable_unknown_exhausted_returns_refused_without_merging(self) -> None:
+        pr = _make_ready_pr(3481, mergeable="UNKNOWN", merge_state="UNKNOWN")
+        comments = [_valid_v2_review_evidence_comment(), _valid_owner_gate_receipt_comment()]
+        get_calls = 0
+        sleeps: list[float] = []
+        merge_calls: list[Any] = []
+
+        def _get_pr(_r: str, _n: int) -> dict[str, Any]:
+            nonlocal get_calls
+            get_calls += 1
+            return dict(pr)
+
+        with contextlib.redirect_stderr(io.StringIO()):
+            res = auto_merge.maybe_auto_squash_merge(
+                REPO,
+                pr,
+                comments=comments,
+                active_release_branch=BRANCH,
+                trusted_logins=TRUSTED,
+                required_checks=REQUIRED_CHECKS,
+                env={
+                    auto_merge.AUTO_MERGE_UNKNOWN_RETRIES_ENV: "3",
+                    auto_merge.AUTO_MERGE_UNKNOWN_BACKOFF_SECONDS_ENV: "1.0",
+                },
+                session_verifier=_ok_session_verifier,
+                get_pr_fn=_get_pr,
+                get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+                run_merge_fn=lambda cmd, **_kw: merge_calls.append(cmd),
+                sleep_fn=lambda s: sleeps.append(s),
+            )
+        self.assertEqual(res.status, "refused")
+        self.assertFalse(res.merged)
+        self.assertIn("UNKNOWN", res.reason)
+        self.assertEqual(get_calls, 4)  # 1 initial + 3 retries
+        self.assertEqual(sleeps, [1.0, 2.0, 3.0])
+        self.assertEqual(merge_calls, [])
+
+    def test_mergeable_unknown_backoff_aborts_on_stop_requested_and_cycle_deadline(self) -> None:
+        pr = _make_ready_pr(3482, mergeable="UNKNOWN", merge_state="UNKNOWN")
+        comments = [_valid_v2_review_evidence_comment(), _valid_owner_gate_receipt_comment()]
+
+        # 1) stop_requested_fn triggers during backoff
+        stop_flag = {"stop": False}
+        merge_calls_stop: list[Any] = []
+        get_calls_stop = 0
+
+        def _get_pr_stop(_r: str, _n: int) -> dict[str, Any]:
+            nonlocal get_calls_stop
+            get_calls_stop += 1
+            return dict(pr)
+
+        def _sleep_then_stop(_s: float) -> None:
+            stop_flag["stop"] = True
+
+        with contextlib.redirect_stderr(io.StringIO()):
+            res_stop = auto_merge.maybe_auto_squash_merge(
+                REPO,
+                pr,
+                comments=comments,
+                active_release_branch=BRANCH,
+                trusted_logins=TRUSTED,
+                required_checks=REQUIRED_CHECKS,
+                env={auto_merge.AUTO_MERGE_UNKNOWN_RETRIES_ENV: "4"},
+                session_verifier=_ok_session_verifier,
+                get_pr_fn=_get_pr_stop,
+                get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+                run_merge_fn=lambda cmd, **_kw: merge_calls_stop.append(cmd),
+                stop_requested_fn=lambda: stop_flag["stop"],
+                sleep_fn=_sleep_then_stop,
+            )
+        self.assertEqual(res_stop.status, "aborted")
+        self.assertFalse(res_stop.merged)
+        self.assertEqual(get_calls_stop, 1)
+        self.assertEqual(merge_calls_stop, [])
+
+        # 2) cycle_deadline exhausted during backoff
+        now = {"t": 100.0}
+        merge_calls_deadline: list[Any] = []
+        get_calls_deadline = 0
+
+        def _get_pr_deadline(_r: str, _n: int) -> dict[str, Any]:
+            nonlocal get_calls_deadline
+            get_calls_deadline += 1
+            return dict(pr)
+
+        def _sleep_advances_clock(s: float) -> None:
+            now["t"] += s
+
+        with contextlib.redirect_stderr(io.StringIO()):
+            res_deadline = auto_merge.maybe_auto_squash_merge(
+                REPO,
+                pr,
+                comments=comments,
+                active_release_branch=BRANCH,
+                trusted_logins=TRUSTED,
+                required_checks=REQUIRED_CHECKS,
+                env={
+                    auto_merge.AUTO_MERGE_UNKNOWN_RETRIES_ENV: "4",
+                    auto_merge.AUTO_MERGE_UNKNOWN_BACKOFF_SECONDS_ENV: "2.0",
+                },
+                session_verifier=_ok_session_verifier,
+                get_pr_fn=_get_pr_deadline,
+                get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+                run_merge_fn=lambda cmd, **_kw: merge_calls_deadline.append(cmd),
+                cycle_deadline=101.0,
+                clock_fn=lambda: now["t"],
+                sleep_fn=_sleep_advances_clock,
+            )
+        self.assertEqual(res_deadline.status, "aborted")
+        self.assertFalse(res_deadline.merged)
+        self.assertIn("cycle_deadline", res_deadline.reason)
+        self.assertEqual(get_calls_deadline, 1)
+        self.assertEqual(merge_calls_deadline, [])
+
+        # 3) abort_event interrupts real sleep promptly
+        abort_ev = threading.Event()
+        merge_calls_abort: list[Any] = []
+
+        def _trigger_abort() -> None:
+            time.sleep(0.05)
+            abort_ev.set()
+
+        t = threading.Thread(target=_trigger_abort, daemon=True)
+        t.start()
+        t0 = time.monotonic()
+        with contextlib.redirect_stderr(io.StringIO()):
+            res_abort = auto_merge.maybe_auto_squash_merge(
+                REPO,
+                pr,
+                comments=comments,
+                active_release_branch=BRANCH,
+                trusted_logins=TRUSTED,
+                required_checks=REQUIRED_CHECKS,
+                env={
+                    auto_merge.AUTO_MERGE_UNKNOWN_RETRIES_ENV: "4",
+                    auto_merge.AUTO_MERGE_UNKNOWN_BACKOFF_SECONDS_ENV: "5.0",
+                },
+                session_verifier=_ok_session_verifier,
+                get_pr_fn=lambda _r, _n: dict(pr),
+                get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+                run_merge_fn=lambda cmd, **_kw: merge_calls_abort.append(cmd),
+                abort_event=abort_ev,
+            )
+        elapsed = time.monotonic() - t0
+        t.join(timeout=2.0)
+        self.assertEqual(res_abort.status, "aborted")
+        self.assertFalse(res_abort.merged)
+        self.assertLess(elapsed, 1.5)
+        self.assertEqual(merge_calls_abort, [])
 
         with mock.patch("subprocess.run") as mock_run:
             mock_run.return_value = subprocess.CompletedProcess(["gh"], 0, stdout="", stderr="")
