@@ -497,6 +497,7 @@ def maybe_auto_squash_merge(
     env: Mapping[str, str] | None = None,
     session_verifier: Callable[[dict[str, str], str], tuple[bool, str]] | None = None,
     get_pr_fn: Callable[[str, int], Mapping[str, Any]] = _default_get_pr,
+    get_comments_fn: Callable[[str, int], Sequence[Mapping[str, Any]]] | None = None,
     get_check_runs_fn: Callable[[str, str], Sequence[Mapping[str, Any]]] = _default_get_check_runs,
     run_merge_fn: Callable[..., Any] = _default_run_merge,
     body_builder_fn: Callable[[Mapping[str, Any], str], str] | None = None,
@@ -585,9 +586,29 @@ def maybe_auto_squash_merge(
             reason="stop requested after live PR refresh",
         )
 
+    effective_comments: Sequence[Mapping[str, Any]] = comments
+    if get_comments_fn is not None:
+        try:
+            refreshed_comments = get_comments_fn(repo, pr_number)
+        except Exception as exc:
+            status = "transient_error" if _is_transient_error(exc) else "error"
+            print(
+                f"[owner-gate] WARNING: PR #{pr_number} live comments refresh failed ({status}): {exc}",
+                file=sys.stderr,
+            )
+            return AutoMergeResult(
+                pr_number=pr_number,
+                head_sha=head_sha,
+                status=status,
+                reason=f"live comments refresh failed: {exc}",
+            )
+        if not isinstance(refreshed_comments, Sequence) or isinstance(refreshed_comments, (str, bytes)):
+            return _refuse(pr_number, head_sha, "live comments refresh returned non-sequence payload")
+        effective_comments = list(refreshed_comments)
+
     from scripts.ci.release_train_pr_owner_gate import parse_trusted_receipts
 
-    receipts = parse_trusted_receipts(comments, trusted_logins=trusted_logins)
+    receipts = parse_trusted_receipts(effective_comments, trusted_logins=trusted_logins)
     if not receipts:
         return _refuse(pr_number, head_sha, "missing trusted aimba-owner-gate receipt")
     latest_receipt = receipts[-1]
@@ -645,7 +666,7 @@ def maybe_auto_squash_merge(
             "missing createdAt timestamp (Fail-Closed: cannot evaluate Schema V2 cutoff)",
         )
     ev_ok, ev_reason = verify_review_evidence(
-        _extract_comment_bodies(comments),
+        _extract_comment_bodies(effective_comments),
         head_sha,
         session_verifier=session_verifier,
         pr_number=pr_number,
@@ -740,7 +761,83 @@ def maybe_auto_squash_merge(
                     reason="cycle_deadline exhausted after acquiring GitHub write lock",
                     command=cmd,
                 )
-            proc = run_merge_fn(cmd, input_text=merge_body) if accepts_input else run_merge_fn(cmd)
+            try:
+                locked_pr = get_pr_fn(repo, pr_number)
+            except Exception as exc:
+                status = "transient_error" if _is_transient_error(exc) else "error"
+                print(
+                    f"[owner-gate] WARNING: PR #{pr_number} pre-merge locked PR refresh failed ({status}): {exc}",
+                    file=sys.stderr,
+                )
+                return AutoMergeResult(
+                    pr_number=pr_number,
+                    head_sha=head_sha,
+                    status=status,
+                    reason=f"pre-merge locked PR refresh failed: {exc}",
+                    command=cmd,
+                )
+            if not isinstance(locked_pr, Mapping):
+                return _refuse(pr_number, head_sha, "pre-merge locked PR refresh returned non-mapping payload")
+            locked_err = _validate_live_pr_state(
+                locked_pr,
+                expected_pr_number=pr_number,
+                expected_head_sha=head_sha,
+                active_release_branch=active_release_branch,
+            )
+            if locked_err is not None:
+                return _refuse(pr_number, head_sha, f"pre-merge locked recheck failed: {locked_err}")
+            locked_created_at = str(locked_pr.get("createdAt") or locked_pr.get("created_at") or "").strip()
+            if not resolve_selection_commit_timestamp(locked_created_at):
+                return _refuse(
+                    pr_number,
+                    head_sha,
+                    "pre-merge locked recheck failed: missing createdAt timestamp (Fail-Closed: cannot evaluate Schema V2 cutoff)",
+                )
+            locked_raw_title = " ".join(str(locked_pr.get("title") or "").splitlines()).strip()
+            if not locked_raw_title:
+                return _refuse(pr_number, head_sha, "pre-merge locked recheck failed: PR title is empty")
+            locked_subject = f"{locked_raw_title} (#{pr_number})"
+            locked_merge_body, locked_abort_reason = _prepare_and_validate_merge_body(
+                pr_number, head_sha, locked_pr, subject=locked_subject, body_builder_fn=body_builder_fn
+            )
+            if locked_abort_reason is not None or locked_merge_body is None:
+                return AutoMergeResult(
+                    pr_number=pr_number,
+                    head_sha=head_sha,
+                    status="attestation_abort",
+                    reason=locked_abort_reason or "pre-merge locked attestation pre-validation failed",
+                )
+            if locked_raw_title != raw_title:
+                return _refuse(
+                    pr_number,
+                    head_sha,
+                    "pre-merge locked recheck failed: PR title drifted between preflight and merge",
+                )
+            if str(locked_pr.get("body") or "") != str(live_pr.get("body") or "") or locked_merge_body != merge_body:
+                return _refuse(
+                    pr_number,
+                    head_sha,
+                    "pre-merge locked recheck failed: PR body drifted between preflight and merge",
+                )
+            if _is_aborted(stop_requested_fn, abort_event):
+                return AutoMergeResult(
+                    pr_number=pr_number,
+                    head_sha=head_sha,
+                    status="aborted",
+                    merged=False,
+                    reason="stop requested after pre-merge locked PR refresh",
+                    command=cmd,
+                )
+            if cycle_deadline is not None and clock_fn() >= cycle_deadline:
+                return AutoMergeResult(
+                    pr_number=pr_number,
+                    head_sha=head_sha,
+                    status="skipped",
+                    merged=False,
+                    reason="cycle_deadline exhausted after pre-merge locked PR refresh",
+                    command=cmd,
+                )
+            proc = run_merge_fn(cmd, input_text=locked_merge_body) if accepts_input else run_merge_fn(cmd)
     except Exception as exc:
         status = "transient_error" if _is_transient_error(exc) else "error"
         print(
@@ -794,6 +891,7 @@ def apply_auto_squash_merge_for_action(
     dry_run: bool = False,
     session_verifier: Callable[[dict[str, str], str], tuple[bool, str]] | None = None,
     auto_merge_fn: Callable[..., Any] | None = None,
+    get_comments_fn: Callable[[str, int], Sequence[Mapping[str, Any]]] | None = None,
     action_cls: Callable[..., Any],
     stop_requested_fn: Callable[[], bool] | None = None,
     abort_event: threading.Event | None = None,
@@ -825,6 +923,7 @@ def apply_auto_squash_merge_for_action(
             ("abort_event", abort_event),
             ("cycle_deadline", cycle_deadline),
             ("clock_fn", clock_fn),
+            ("get_comments_fn", get_comments_fn),
         ):
             if opt_val is not None and (has_var_kw or opt_key in sig.parameters):
                 call_kwargs[opt_key] = opt_val

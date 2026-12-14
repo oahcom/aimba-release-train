@@ -1313,6 +1313,269 @@ class TestWiringOwnerGateAndTurboHooks(unittest.TestCase):
         self.assertEqual(seen_calls[0][2], db_file, "session_db must be forwarded to owner_gate_fn")
         self.assertEqual(seen_calls[1][2], missing_db, "session_db must be forwarded to owner_gate_fn")
 
+    def test_locked_secondary_get_pr_blocks_toctou_drift_and_fetch_failure(self) -> None:
+        base_pr = _make_ready_pr(3701, body="Clean PR description.")
+        comments = [_valid_v2_review_evidence_comment(), _valid_owner_gate_receipt_comment()]
+        malformed_body = 'Clean PR\n<!-- aimba-retroactive-attestation: {"version": 1, "attested_commits": []} -->'
+
+        cases: list[tuple[str, Any, str]] = [
+            ("baseRefName_to_main", _make_ready_pr(3701, base_ref="main", body="Clean PR description."), "refused"),
+            ("do_not_merge_added", _make_ready_pr(3701, labels=[READY_LABEL, "do-not-merge"], body="Clean PR description."), "refused"),
+            ("body_tampered", _make_ready_pr(3701, body="Tampered PR description after preflight."), "refused"),
+            ("body_malformed_attestation", _make_ready_pr(3701, body=malformed_body), "attestation_abort"),
+            ("title_tampered", _make_ready_pr(3701, title="tampered title", body="Clean PR description."), "refused"),
+            ("secondary_timeout", TimeoutError("gh pr view timed out inside write_lock"), "transient_error"),
+            ("secondary_runtime_error", RuntimeError("gh pr view 404 inside write_lock"), "error"),
+        ]
+        for name, second_outcome, expected_status in cases:
+            merge_calls: list[Any] = []
+            call_count = {"n": 0}
+
+            def _get_pr(_repo: str, _num: int, second: Any = second_outcome, counter: dict[str, int] = call_count) -> dict[str, Any]:
+                counter["n"] += 1
+                if counter["n"] == 1:
+                    return dict(base_pr)
+                if isinstance(second, Exception):
+                    raise second
+                return dict(second)
+
+            with self.subTest(case=name), contextlib.redirect_stderr(io.StringIO()):
+                res = auto_merge.maybe_auto_squash_merge(
+                    REPO,
+                    base_pr,
+                    comments=comments,
+                    active_release_branch=BRANCH,
+                    trusted_logins=TRUSTED,
+                    required_checks=REQUIRED_CHECKS,
+                    env={},
+                    session_verifier=_ok_session_verifier,
+                    get_pr_fn=_get_pr,
+                    get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+                    run_merge_fn=lambda cmd, **_kw: merge_calls.append(cmd),
+                )
+            self.assertEqual(call_count["n"], 2, f"case={name} must perform secondary locked get_pr_fn")
+            self.assertEqual(res.status, expected_status, f"case={name} got {res}")
+            self.assertFalse(res.merged)
+            self.assertEqual(merge_calls, [], f"case={name} must NEVER call run_merge_fn")
+
+    def test_live_comments_refresh_blocks_stale_cache_changes_requested_deleted_evidence_and_error(self) -> None:
+        pr = _make_ready_pr(3710)
+        stale_passed_comments = [_valid_v2_review_evidence_comment(), _valid_owner_gate_receipt_comment()]
+
+        cases: list[tuple[str, Any, str]] = [
+            (
+                "new_changes_requested_receipt",
+                [
+                    _valid_v2_review_evidence_comment(),
+                    _valid_owner_gate_receipt_comment(run=1, status="passed"),
+                    _valid_owner_gate_receipt_comment(run=2, status="changes_requested", created_at="2026-12-14T01:06:00Z"),
+                ],
+                "refused",
+            ),
+            (
+                "review_evidence_deleted",
+                [_valid_owner_gate_receipt_comment(run=1, status="passed")],
+                "refused",
+            ),
+            ("comments_timeout", TimeoutError("gh api comments timed out"), "transient_error"),
+            ("comments_runtime_error", RuntimeError("gh api comments 500"), "error"),
+        ]
+        for name, live_outcome, expected_status in cases:
+            merge_calls: list[Any] = []
+
+            def _get_comments(_repo: str, _num: int, out: Any = live_outcome) -> list[dict[str, Any]]:
+                if isinstance(out, Exception):
+                    raise out
+                return list(out)
+
+            with self.subTest(case=name), contextlib.redirect_stderr(io.StringIO()):
+                res = auto_merge.maybe_auto_squash_merge(
+                    REPO,
+                    pr,
+                    comments=stale_passed_comments,
+                    active_release_branch=BRANCH,
+                    trusted_logins=TRUSTED,
+                    required_checks=REQUIRED_CHECKS,
+                    env={},
+                    session_verifier=_ok_session_verifier,
+                    get_pr_fn=lambda _r, _n: dict(pr),
+                    get_comments_fn=_get_comments,
+                    get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+                    run_merge_fn=lambda cmd, **_kw: merge_calls.append(cmd),
+                )
+            self.assertEqual(res.status, expected_status, f"case={name} got {res}")
+            self.assertFalse(res.merged)
+            self.assertEqual(merge_calls, [], f"case={name} must NEVER fall back to stale comments or call run_merge_fn")
+
+        # End-to-end wiring via scan_release_prs_for_owner_gate: scan fetches passed+V2, then live auto-merge refresh sees changes_requested.
+        scan_calls = {"n": 0}
+        e2e_merge_calls: list[Any] = []
+
+        def _e2e_get_comments(_repo: str, _num: int) -> list[dict[str, Any]]:
+            scan_calls["n"] += 1
+            if scan_calls["n"] == 1:
+                return list(stale_passed_comments)
+            return [
+                _valid_v2_review_evidence_comment(),
+                _valid_owner_gate_receipt_comment(run=1, status="passed"),
+                _valid_owner_gate_receipt_comment(run=2, status="changes_requested", created_at="2026-12-14T01:07:00Z"),
+            ]
+
+        def _wired_auto_merge(repo: str, p: dict[str, Any], **kw: Any) -> auto_merge.AutoMergeResult:
+            return auto_merge.maybe_auto_squash_merge(
+                repo,
+                p,
+                required_checks=REQUIRED_CHECKS,
+                env={},
+                get_pr_fn=lambda _r, _n: dict(pr),
+                get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+                run_merge_fn=lambda cmd, **_k: e2e_merge_calls.append(cmd),
+                **kw,
+            )
+
+        with contextlib.redirect_stderr(io.StringIO()):
+            actions = gate.scan_release_prs_for_owner_gate(
+                REPO,
+                active_release_branch=BRANCH,
+                trusted_logins=list(TRUSTED),
+                list_prs_fn=lambda _r, _b: [pr],
+                get_comments_fn=_e2e_get_comments,
+                rerun_pr_gate_fn=lambda *_a, **_k: 0,
+                auto_squash_merge=True,
+                session_verifier=_ok_session_verifier,
+                auto_merge_fn=_wired_auto_merge,
+            )
+        self.assertEqual(scan_calls["n"], 2)
+        self.assertEqual([(a.pr_number, a.action, a.status) for a in actions], [(3710, "auto_merge_refused", "refused")])
+        self.assertEqual(e2e_merge_calls, [])
+
+    def test_concurrent_auto_merge_preflight_unlocked_and_secondary_refresh_plus_merge_serialized(self) -> None:
+        pr1 = _make_ready_pr(3721)
+        pr2 = _make_ready_pr(3722)
+        prs_by_num = {3721: pr1, 3722: pr2}
+        valid_comments = [_valid_v2_review_evidence_comment(), _valid_owner_gate_receipt_comment()]
+
+        comments_refresh_barrier = threading.Barrier(2, timeout=3.0)
+        check_runs_barrier = threading.Barrier(2, timeout=3.0)
+        obs_lock = threading.Lock()
+        comments_calls_by_pr: dict[int, int] = {3721: 0, 3722: 0}
+        pr_calls_by_pr: dict[int, int] = {3721: 0, 3722: 0}
+        critical_active = {"cur": 0, "max": 0}
+        lock_held_observations: dict[str, list[bool]] = {
+            "live_comments": [],
+            "check_runs": [],
+            "first_get_pr": [],
+            "second_get_pr": [],
+            "run_merge": [],
+        }
+
+        def _is_write_lock_held() -> bool:
+            # Probe from a separate thread because _GITHUB_WRITE_LOCK is a reentrant RLock.
+            held_box = [False]
+
+            def _probe() -> None:
+                acquired = gate_concurrency._GITHUB_WRITE_LOCK.acquire(blocking=False)
+                if acquired:
+                    gate_concurrency._GITHUB_WRITE_LOCK.release()
+                    held_box[0] = False
+                else:
+                    held_box[0] = True
+
+            probe_thread = threading.Thread(target=_probe, daemon=True)
+            probe_thread.start()
+            probe_thread.join(timeout=2.0)
+            return held_box[0]
+
+        def _get_comments(_repo: str, pr_number: int) -> list[dict[str, Any]]:
+            with obs_lock:
+                comments_calls_by_pr[pr_number] += 1
+                call_no = comments_calls_by_pr[pr_number]
+            if call_no == 2:
+                # Auto-merge live comments refresh: MUST run concurrently without holding _GITHUB_WRITE_LOCK.
+                held = _is_write_lock_held()
+                with obs_lock:
+                    lock_held_observations["live_comments"].append(held)
+                comments_refresh_barrier.wait()
+            return list(valid_comments)
+
+        def _get_pr(_repo: str, pr_number: int) -> dict[str, Any]:
+            with obs_lock:
+                pr_calls_by_pr[pr_number] += 1
+                call_no = pr_calls_by_pr[pr_number]
+            held = _is_write_lock_held()
+            if call_no == 1:
+                with obs_lock:
+                    lock_held_observations["first_get_pr"].append(held)
+                return dict(prs_by_num[pr_number])
+            with obs_lock:
+                lock_held_observations["second_get_pr"].append(held)
+                critical_active["cur"] += 1
+                critical_active["max"] = max(critical_active["max"], critical_active["cur"])
+            try:
+                return dict(prs_by_num[pr_number])
+            finally:
+                with obs_lock:
+                    critical_active["cur"] -= 1
+
+        def _get_check_runs(_repo: str, _sha: str) -> list[dict[str, Any]]:
+            held = _is_write_lock_held()
+            with obs_lock:
+                lock_held_observations["check_runs"].append(held)
+            check_runs_barrier.wait()
+            return _green_check_runs()
+
+        def _run_merge(cmd: Any, *, input_text: str | None = None) -> subprocess.CompletedProcess[str]:
+            held = _is_write_lock_held()
+            with obs_lock:
+                lock_held_observations["run_merge"].append(held)
+                critical_active["cur"] += 1
+                critical_active["max"] = max(critical_active["max"], critical_active["cur"])
+            try:
+                return subprocess.CompletedProcess(list(cmd), 0, stdout="merged", stderr="")
+            finally:
+                with obs_lock:
+                    critical_active["cur"] -= 1
+
+        def _wired_auto_merge(repo: str, p: dict[str, Any], **kw: Any) -> auto_merge.AutoMergeResult:
+            return auto_merge.maybe_auto_squash_merge(
+                repo,
+                p,
+                required_checks=REQUIRED_CHECKS,
+                env={},
+                get_pr_fn=_get_pr,
+                get_check_runs_fn=_get_check_runs,
+                run_merge_fn=_run_merge,
+                **kw,
+            )
+
+        with contextlib.redirect_stderr(io.StringIO()):
+            actions = gate.scan_release_prs_for_owner_gate(
+                REPO,
+                active_release_branch=BRANCH,
+                trusted_logins=list(TRUSTED),
+                max_concurrent_prs=2,
+                max_auto_merges_per_cycle=2,
+                list_prs_fn=lambda _r, _b: [pr1, pr2],
+                get_comments_fn=_get_comments,
+                rerun_pr_gate_fn=lambda *_a, **_k: 0,
+                auto_squash_merge=True,
+                session_verifier=_ok_session_verifier,
+                auto_merge_fn=_wired_auto_merge,
+            )
+
+        self.assertEqual([(a.pr_number, a.action, a.status) for a in actions], [
+            (3721, "auto_merged", "merged"),
+            (3722, "auto_merged", "merged"),
+        ])
+        self.assertEqual(pr_calls_by_pr, {3721: 2, 3722: 2})
+        self.assertEqual(comments_calls_by_pr, {3721: 2, 3722: 2})
+        self.assertEqual(lock_held_observations["first_get_pr"], [False, False])
+        self.assertEqual(lock_held_observations["live_comments"], [False, False])
+        self.assertEqual(lock_held_observations["check_runs"], [False, False])
+        self.assertEqual(lock_held_observations["second_get_pr"], [True, True])
+        self.assertEqual(lock_held_observations["run_merge"], [True, True])
+        self.assertEqual(critical_active["max"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
