@@ -174,12 +174,29 @@ class ReleaseTrainHolAndGeminiTests(unittest.TestCase):
                     return {"messages": [{"role": "assistant", "content": "CHATGPT_FALLBACK_OK"}]}
 
             fb = _FakeFallbackClient()
-            cid2, acct2, reply2 = ced._dispatch_with_retry(
-                fb, "audit prompt", env={"AIMBA_EVAL_PROVIDER": "gemini_with_chatgpt_fallback", "AIMBA_GEMINI_TRANSPORT": "so_mcp"},
-                create_timeout=30, send_timeout=30, sleep_fn=lambda _: None,
-            )
+            # In so_mcp mode, routing_policy="gemini_first" handles fallback centrally;
+            # business layer must NOT double-fallback when so-mcp raises.
+            with self.assertRaises(RuntimeError):
+                ced._dispatch_with_retry(
+                    fb, "audit prompt", env={"AIMBA_EVAL_PROVIDER": "gemini_with_chatgpt_fallback", "AIMBA_GEMINI_TRANSPORT": "so_mcp"},
+                    create_timeout=30, send_timeout=30, sleep_fn=lambda _: None,
+                )
+            self.assertEqual([c[0] for c in fb.calls], ["session.create"])
+            self.assertEqual(fb.calls[0][1]["routing_policy"], "gemini_first")
+
+            # Direct transport rollback escape hatch still performs business-layer ChatGPT fallback
+            fb_direct = _FakeFallbackClient()
+            with mock.patch.object(
+                ced, "dispatch_gemini_bridge_with_receipt",
+                side_effect=RuntimeError("DEPENDENCY_UNAVAILABLE: direct bridge down"),
+            ):
+                cid2, acct2, reply2 = ced._dispatch_with_retry(
+                    fb_direct, "audit prompt",
+                    env={"AIMBA_EVAL_PROVIDER": "gemini_with_chatgpt_fallback", "AIMBA_GEMINI_TRANSPORT": "direct"},
+                    create_timeout=30, send_timeout=30, sleep_fn=lambda _: None,
+                )
             self.assertEqual((cid2, acct2, reply2), ("22222222-2222-4222-8222-222222222222", "acct1", "CHATGPT_FALLBACK_OK"))
-            self.assertEqual([c[0] for c in fb.calls], ["session.create", "session.create", "session.send"])
+            self.assertEqual([c[0] for c in fb_direct.calls], ["session.create", "session.send"])
 
     def test_audit_and_replay_isolates_unverified_and_defers_ci(self) -> None:
         main_sha = "0" * 40
