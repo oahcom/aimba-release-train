@@ -1,7 +1,9 @@
 import io
 import contextlib
+import json
 import subprocess
 import sys
+from types import SimpleNamespace
 from pathlib import Path
 import pytest
 
@@ -9,6 +11,7 @@ _REPO_ROOT = str(Path(__file__).resolve().parents[2])
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
+import scripts.ci._release_train_integrated_conflict_guard as icg
 import scripts.ci.release_train_promotion_entry as pe
 from scripts.ci._release_train_integration_sync import eject_replay_failures
 from scripts.ci.release_train_git_utils import replay_verified_commits
@@ -42,7 +45,7 @@ def test_owner_reject_cascade_never_labels_even_on_repeated_hits(tmp_path: Path)
     gh = _FakeGH(support_add_label=True)
     state_file = tmp_path / "state.json"
     for _ in range(3):
-        pe._eject_integrated_pr(
+        icg._eject_integrated_pr(
             gh, 3918, "release/2026-12-14",
             "merge_back_conflict_with_release_branch: cascade",
             "owner_reject_cascade: merge_back_conflict_with_release_branch: cascade",
@@ -58,7 +61,7 @@ def test_owner_reject_cascade_never_labels_even_on_repeated_hits(tmp_path: Path)
 def test_first_merge_back_conflict_defers_without_label(tmp_path: Path):
     gh = _FakeGH(support_add_label=True)
     state_file = tmp_path / "state.json"
-    pe._eject_integrated_pr(
+    icg._eject_integrated_pr(
         gh, 3918, "release/2026-12-14",
         "merge_back_conflict_with_release_branch: conflict in crates/a.rs",
         "prepare: merge_back_conflict_with_release_branch: conflict in crates/a.rs",
@@ -76,13 +79,13 @@ def test_second_consecutive_conflict_same_main_sha_escalates_and_comments_idempo
     state_file = tmp_path / "state.json"
     raw = "merge_back_conflict_with_release_branch: conflict in crates/a.rs"
     for _ in range(3):
-        pe._eject_integrated_pr(
+        icg._eject_integrated_pr(
             gh, 4081, "release/2026-12-14",
             raw, f"prepare: {raw}", stage="prepare",
             main_sha="b" * 40,
             conflict_state_path=state_file,
         )
-    assert gh.labels == [(4081, "needs-owner-triage"), (4081, "needs-owner-triage")]
+    assert gh.labels == [(4081, "needs-owner-triage")]
     assert len(gh.comments) == 1
     assert "needs-owner-triage" in gh.comments[0][1]
     assert "b" * 40 in gh.comments[0][1]
@@ -93,12 +96,12 @@ def test_new_main_sha_resets_conflict_count(tmp_path: Path):
     gh = _FakeGH(support_add_label=True)
     state_file = tmp_path / "state.json"
     raw = "merge_back_conflict_with_release_branch: conflict in crates/a.rs"
-    pe._eject_integrated_pr(
+    icg._eject_integrated_pr(
         gh, 3918, "release/2026-12-14", raw, f"prepare: {raw}", stage="prepare",
         main_sha="1" * 40, conflict_state_path=state_file,
     )
     assert gh.labels == []
-    pe._eject_integrated_pr(
+    icg._eject_integrated_pr(
         gh, 3918, "release/2026-12-14", raw, f"prepare: {raw}", stage="prepare",
         main_sha="2" * 40, conflict_state_path=state_file,
     )
@@ -113,7 +116,7 @@ def test_legacy_stub_without_add_label_degrades_safely_with_warning(tmp_path: Pa
     buf = io.StringIO()
     with contextlib.redirect_stderr(buf):
         for _ in range(2):
-            pe._eject_integrated_pr(
+            icg._eject_integrated_pr(
                 gh, 4081, "release/2026-12-14", raw, f"prepare: {raw}", stage="prepare",
                 main_sha="c" * 40, conflict_state_path=state_file,
             )
@@ -129,27 +132,27 @@ def test_default_conflict_state_path_precedence_and_persistent_fallback(monkeypa
 
     # 1. Explicit conflict_state_path always wins
     explicit = tmp_path / "explicit.json"
-    assert pe._default_conflict_state_path(explicit, lock_file=tmp_path / "t.lock") == explicit
+    assert icg._default_conflict_state_path(explicit, lock_file=tmp_path / "t.lock") == explicit
 
     # 2. AIMBA_RELEASE_TRAIN_STATE_DIR takes precedence over AIMBA_STATE_DIR and lock_file
     rt_dir = tmp_path / "rt_state"
     aimba_dir = tmp_path / "aimba_state"
     monkeypatch.setenv("AIMBA_RELEASE_TRAIN_STATE_DIR", str(rt_dir))
     monkeypatch.setenv("AIMBA_STATE_DIR", str(aimba_dir))
-    assert pe._default_conflict_state_path(lock_file=tmp_path / "t.lock") == rt_dir / pe._DEFAULT_INTEGRATED_CONFLICT_STATE_FILENAME
+    assert icg._default_conflict_state_path(lock_file=tmp_path / "t.lock") == rt_dir / icg._DEFAULT_INTEGRATED_CONFLICT_STATE_FILENAME
 
     # 3. AIMBA_STATE_DIR is used when AIMBA_RELEASE_TRAIN_STATE_DIR is unset
     monkeypatch.delenv("AIMBA_RELEASE_TRAIN_STATE_DIR", raising=False)
-    assert pe._default_conflict_state_path(lock_file=tmp_path / "t.lock") == aimba_dir / pe._DEFAULT_INTEGRATED_CONFLICT_STATE_FILENAME
+    assert icg._default_conflict_state_path(lock_file=tmp_path / "t.lock") == aimba_dir / icg._DEFAULT_INTEGRATED_CONFLICT_STATE_FILENAME
 
     # 4. lock_file parent directory is used when neither env var is set
     monkeypatch.delenv("AIMBA_STATE_DIR", raising=False)
     lock_dir = tmp_path / "lock_dir"
-    assert pe._default_conflict_state_path(lock_file=lock_dir / "release-train.lock") == lock_dir / pe._DEFAULT_INTEGRATED_CONFLICT_STATE_FILENAME
+    assert icg._default_conflict_state_path(lock_file=lock_dir / "release-train.lock") == lock_dir / icg._DEFAULT_INTEGRATED_CONFLICT_STATE_FILENAME
 
     # 5. Persistent /var/lib/aimba-release-train fallback (never /var/tmp) when no env var or lock_file
-    default_path = pe._default_conflict_state_path()
-    assert default_path == Path("/var/lib/aimba-release-train") / pe._DEFAULT_INTEGRATED_CONFLICT_STATE_FILENAME
+    default_path = icg._default_conflict_state_path()
+    assert default_path == Path("/var/lib/aimba-release-train") / icg._DEFAULT_INTEGRATED_CONFLICT_STATE_FILENAME
 
 
 def test_eject_integrated_pr_derives_state_from_lock_file_without_env(monkeypatch, tmp_path: Path):
@@ -159,14 +162,14 @@ def test_eject_integrated_pr_derives_state_from_lock_file_without_env(monkeypatc
     gh = _FakeGH(support_add_label=True, use_add_pr_label=True)
     raw = "merge_back_conflict_with_release_branch: conflict in crates/a.rs"
 
-    pe._eject_integrated_pr(
+    icg._eject_integrated_pr(
         gh, 3918, "release/2026-12-14", raw, f"prepare: {raw}",
         stage="prepare", main_sha="d" * 40, lock_file=lock_file,
     )
     assert gh.labels == []
-    assert (lock_file.parent / pe._DEFAULT_INTEGRATED_CONFLICT_STATE_FILENAME).is_file()
+    assert (lock_file.parent / icg._DEFAULT_INTEGRATED_CONFLICT_STATE_FILENAME).is_file()
 
-    pe._eject_integrated_pr(
+    icg._eject_integrated_pr(
         gh, 3918, "release/2026-12-14", raw, f"prepare: {raw}",
         stage="prepare", main_sha="d" * 40, lock_file=lock_file,
     )
@@ -176,18 +179,18 @@ def test_eject_integrated_pr_derives_state_from_lock_file_without_env(monkeypatc
 
 def test_conflict_escalation_threshold_env_bounded_and_fail_closed(monkeypatch, tmp_path: Path):
     monkeypatch.setenv("AIMBA_INTEGRATED_CONFLICT_ESCALATION_THRESHOLD", "3")
-    assert pe._resolve_integrated_conflict_escalation_threshold() == 3
+    assert icg._resolve_integrated_conflict_escalation_threshold() == 3
 
     gh = _FakeGH(support_add_label=True, use_add_pr_label=True)
     state_file = tmp_path / "state.json"
     raw = "merge_back_conflict_with_release_branch: conflict in crates/x.rs"
     for _ in range(2):
-        pe._eject_integrated_pr(
+        icg._eject_integrated_pr(
             gh, 4155, "release/2026-12-14", raw, f"prepare: {raw}",
             stage="prepare", main_sha="e" * 40, conflict_state_path=state_file,
         )
     assert gh.labels == []
-    pe._eject_integrated_pr(
+    icg._eject_integrated_pr(
         gh, 4155, "release/2026-12-14", raw, f"prepare: {raw}",
         stage="prepare", main_sha="e" * 40, conflict_state_path=state_file,
     )
@@ -197,7 +200,7 @@ def test_conflict_escalation_threshold_env_bounded_and_fail_closed(monkeypatch, 
     for bad_val in ("0", "-1", "21", "not-an-int"):
         monkeypatch.setenv("AIMBA_INTEGRATED_CONFLICT_ESCALATION_THRESHOLD", bad_val)
         with pytest.raises(ValueError, match="AIMBA_INTEGRATED_CONFLICT_ESCALATION_THRESHOLD"):
-            pe._resolve_integrated_conflict_escalation_threshold()
+            icg._resolve_integrated_conflict_escalation_threshold()
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -248,7 +251,7 @@ def test_phase0_real_git_repo_e2e_eject_replay_failures_escalates_needs_owner_tr
     assert gh.labels == []
     assert gh.comments == []
     assert gh.ejected == []
-    assert (lock_file.parent / pe._DEFAULT_INTEGRATED_CONFLICT_STATE_FILENAME).is_file()
+    assert (lock_file.parent / icg._DEFAULT_INTEGRATED_CONFLICT_STATE_FILENAME).is_file()
 
     # Cycle 2 on same main_sha: must escalate to needs-owner-triage instead of looping infinitely
     _git(repo, "checkout", "-B", "release-staging/2026-12-14", main_sha)
@@ -388,6 +391,218 @@ def test_phase0_null_pr_main_hotfix_conflict_unblocks_and_ejects_attesting_pr(tm
         status="blocked", promoted=False, partial_batch=False, ejected=ej_pr,
         blocking_reason="#4190: cherry_pick_conflict_after_main_hotfix",
     ) == ("blocked_permanent", 120, "ejected_prs")
+
+
+class _FaultInjectingGH(_FakeGH):
+    def __init__(self, *, fail_label_times: int = 0, fail_comment_times: int = 0):
+        super().__init__(support_add_label=True, use_add_pr_label=False)
+        self.fail_label_times = fail_label_times
+        self.fail_comment_times = fail_comment_times
+
+    def _record_label(self, pr_number: int, label: str) -> None:
+        if self.fail_label_times > 0:
+            self.fail_label_times -= 1
+            raise RuntimeError("transient add_label timeout")
+        super()._record_label(pr_number, label)
+
+    def comment_pr(self, pr_number: int, body: str) -> None:
+        if self.fail_comment_times > 0:
+            self.fail_comment_times -= 1
+            raise TimeoutError("transient comment_pr timeout")
+        super().comment_pr(pr_number, body)
+
+
+def test_fault_injection_comment_pr_exception_recovers_on_replay_without_duplicate_label(
+    monkeypatch, tmp_path: Path,
+):
+    monkeypatch.delenv("AIMBA_INTEGRATED_CONFLICT_ESCALATION_THRESHOLD", raising=False)
+    state_file = tmp_path / "state.json"
+    gh = _FaultInjectingGH(fail_comment_times=1)
+    raw = "merge_back_conflict_with_release_branch: conflict in crates/fault.rs"
+
+    # Hit 1: deferred
+    icg._eject_integrated_pr(
+        gh, 5001, "release/2026-12-14", raw, f"prepare: {raw}",
+        stage="prepare", main_sha="f" * 40, conflict_state_path=state_file,
+    )
+    assert gh.labels == []
+    assert gh.comments == []
+
+    # Hit 2: add_label succeeds, comment_pr throws TimeoutError -> comment_posted stays False
+    icg._eject_integrated_pr(
+        gh, 5001, "release/2026-12-14", raw, f"prepare: {raw}",
+        stage="prepare", main_sha="f" * 40, conflict_state_path=state_file,
+    )
+    assert gh.labels == [(5001, "needs-owner-triage")]
+    assert gh.comments == []
+    persisted = json.loads(state_file.read_text(encoding="utf-8"))["5001"]
+    assert persisted["label_applied"] is True
+    assert persisted["comment_posted"] is False
+    assert persisted["escalated"] is False
+
+    # Hit 3: replay recovers comment_pr without repeating add_label
+    icg._eject_integrated_pr(
+        gh, 5001, "release/2026-12-14", raw, f"prepare: {raw}",
+        stage="prepare", main_sha="f" * 40, conflict_state_path=state_file,
+    )
+    assert gh.labels == [(5001, "needs-owner-triage")]
+    assert len(gh.comments) == 1
+    persisted = json.loads(state_file.read_text(encoding="utf-8"))["5001"]
+    assert persisted["label_applied"] is True
+    assert persisted["comment_posted"] is True
+    assert persisted["escalated"] is True
+
+
+def test_fault_injection_add_label_exception_recovers_on_replay_without_duplicate_comment(
+    monkeypatch, tmp_path: Path,
+):
+    monkeypatch.delenv("AIMBA_INTEGRATED_CONFLICT_ESCALATION_THRESHOLD", raising=False)
+    state_file = tmp_path / "state.json"
+    gh = _FaultInjectingGH(fail_label_times=1)
+    raw = "merge_back_conflict_with_release_branch: conflict in crates/fault2.rs"
+
+    # Hit 1: deferred
+    icg._eject_integrated_pr(
+        gh, 5002, "release/2026-12-14", raw, f"prepare: {raw}",
+        stage="prepare", main_sha="1" * 40, conflict_state_path=state_file,
+    )
+    # Hit 2: add_label throws RuntimeError, comment_pr succeeds -> label_applied stays False
+    icg._eject_integrated_pr(
+        gh, 5002, "release/2026-12-14", raw, f"prepare: {raw}",
+        stage="prepare", main_sha="1" * 40, conflict_state_path=state_file,
+    )
+    assert gh.labels == []
+    assert len(gh.comments) == 1
+    persisted = json.loads(state_file.read_text(encoding="utf-8"))["5002"]
+    assert persisted["label_applied"] is False
+    assert persisted["comment_posted"] is True
+    assert persisted["escalated"] is False
+    assert "label application failed and will be retried" in gh.comments[0][1]
+    assert "Added `needs-owner-triage`" not in gh.comments[0][1]
+
+    # Hit 3: replay recovers add_label without repeating comment_pr
+    icg._eject_integrated_pr(
+        gh, 5002, "release/2026-12-14", raw, f"prepare: {raw}",
+        stage="prepare", main_sha="1" * 40, conflict_state_path=state_file,
+    )
+    assert gh.labels == [(5002, "needs-owner-triage")]
+    assert len(gh.comments) == 1
+    persisted = json.loads(state_file.read_text(encoding="utf-8"))["5002"]
+    assert persisted["label_applied"] is True
+    assert persisted["comment_posted"] is True
+    assert persisted["escalated"] is True
+
+
+def test_legacy_escalated_state_without_per_action_flags_recovers_missing_actions(
+    monkeypatch, tmp_path: Path,
+):
+    monkeypatch.delenv("AIMBA_INTEGRATED_CONFLICT_ESCALATION_THRESHOLD", raising=False)
+    state_file = tmp_path / "state.json"
+    raw = "merge_back_conflict_with_release_branch: conflict in crates/legacy.rs"
+    fp = icg._conflict_detail_fingerprint(raw)
+    state_file.write_text(
+        json.dumps({"5003": {"main_sha": "2" * 40, "fingerprint": fp, "count": 2, "escalated": True}}),
+        encoding="utf-8",
+    )
+    gh = _FakeGH(support_add_label=True, use_add_pr_label=True)
+    icg._eject_integrated_pr(
+        gh, 5003, "release/2026-12-14", raw, f"prepare: {raw}",
+        stage="prepare", main_sha="2" * 40, conflict_state_path=state_file,
+    )
+    assert gh.labels == [(5003, "needs-owner-triage")]
+    assert len(gh.comments) == 1
+    persisted = json.loads(state_file.read_text(encoding="utf-8"))["5003"]
+    assert persisted["label_applied"] is True
+    assert persisted["comment_posted"] is True
+    assert persisted["escalated"] is True
+
+    # Subsequent replay does not duplicate either action
+    icg._eject_integrated_pr(
+        gh, 5003, "release/2026-12-14", raw, f"prepare: {raw}",
+        stage="prepare", main_sha="2" * 40, conflict_state_path=state_file,
+    )
+    assert gh.labels == [(5003, "needs-owner-triage")]
+    assert len(gh.comments) == 1
+
+
+def test_ack_write_failure_logs_warning_without_crashing(monkeypatch, tmp_path: Path):
+    monkeypatch.delenv("AIMBA_INTEGRATED_CONFLICT_ESCALATION_THRESHOLD", raising=False)
+    state_file = tmp_path / "state.json"
+    gh = _FakeGH(support_add_label=True, use_add_pr_label=True)
+    raw = "merge_back_conflict_with_release_branch: conflict in crates/ack.rs"
+
+    icg._eject_integrated_pr(
+        gh, 5004, "release/2026-12-14", raw, f"prepare: {raw}",
+        stage="prepare", main_sha="3" * 40, conflict_state_path=state_file,
+    )
+
+    def _fail_ack(*args, **kwargs):
+        raise OSError("disk full during ack")
+
+    monkeypatch.setattr(icg, "_mark_integrated_conflict_escalation", _fail_ack)
+    buf = io.StringIO()
+    with contextlib.redirect_stderr(buf):
+        icg._eject_integrated_pr(
+            gh, 5004, "release/2026-12-14", raw, f"prepare: {raw}",
+            stage="prepare", main_sha="3" * 40, conflict_state_path=state_file,
+        )
+    assert "WARNING: failed to persist escalation ack for PR #5004" in buf.getvalue()
+    assert gh.labels == [(5004, "needs-owner-triage")]
+    assert len(gh.comments) == 1
+
+
+def test_batch_entries_validate_escalation_threshold_before_any_pr_mutation(monkeypatch, tmp_path: Path):
+    monkeypatch.setenv("AIMBA_INTEGRATED_CONFLICT_ESCALATION_THRESHOLD", "invalid")
+    gh = _FakeGH()
+    state_file = tmp_path / "state.json"
+
+    # 1. eject_replay_failures must fail before ejecting earlier non-conflict PR #101
+    with pytest.raises(ValueError, match="AIMBA_INTEGRATED_CONFLICT_ESCALATION_THRESHOLD"):
+        eject_replay_failures(
+            gh,
+            [
+                {"number": 101, "reason": "cherry_pick_conflict_after_main_hotfix"},
+                {"number": 102, "reason": "merge_back_conflict_with_release_branch: conflict"},
+            ],
+            "release/2026-12-14",
+            main_sha="a" * 40,
+            conflict_state_path=state_file,
+        )
+    assert gh.ejected == []
+
+    # 2. _process_ejected_items must fail before ejecting earlier surviving PR #201
+    ejected_out = []
+    with pytest.raises(ValueError, match="AIMBA_INTEGRATED_CONFLICT_ESCALATION_THRESHOLD"):
+        pe._process_ejected_items(
+            gh,
+            [
+                SimpleNamespace(pr_number=201, stage="prepare", reason="ci_failed"),
+                SimpleNamespace(pr_number=202, stage="prepare", reason="merge_back_conflict_with_release_branch: x"),
+            ],
+            today_branch="release/2026-12-14",
+            surviving_nums={201},
+            integrated_nums={202},
+            ejected=ejected_out,
+            main_sha="a" * 40,
+            conflict_state_path=state_file,
+        )
+    assert gh.ejected == []
+    assert ejected_out == []
+
+
+def test_promotion_entry_no_longer_reexports_redundant_conflict_guard_symbols():
+    for sym in (
+        "INTEGRATED_CONFLICT_ESCALATION_THRESHOLD",
+        "NEEDS_OWNER_TRIAGE_LABEL",
+        "_DEFAULT_INTEGRATED_CONFLICT_STATE_FILENAME",
+        "_DEFAULT_PERSISTENT_STATE_DIR",
+        "_conflict_detail_fingerprint",
+        "_default_conflict_state_path",
+        "_escalate_repeated_integrated_conflict",
+        "_invoke_integrated_eject",
+        "_record_integrated_conflict_hit",
+    ):
+        assert not hasattr(pe, sym), f"Unexpected redundant re-export on promotion_entry: {sym}"
 
 
 if __name__ == "__main__":

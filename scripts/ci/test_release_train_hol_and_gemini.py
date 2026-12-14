@@ -132,6 +132,8 @@ class ReleaseTrainHolAndGeminiTests(unittest.TestCase):
             archive.write_text("GEMINI_OK", encoding="utf-8")
 
             class _FakeGeminiClient:
+                supports_gemini_routing = True
+
                 def __init__(self):
                     self.calls = []
 
@@ -162,6 +164,8 @@ class ReleaseTrainHolAndGeminiTests(unittest.TestCase):
 
             # Fallback to ChatGPT when Gemini bridge is unavailable
             class _FakeFallbackClient:
+                supports_gemini_routing = True
+
                 def __init__(self):
                     self.calls = []
 

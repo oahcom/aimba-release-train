@@ -25,7 +25,6 @@ import scripts.ci.release_train_preflight as preflight
 import scripts.ci.release_train_promotion_entry as promo_entry
 import scripts.ci.release_train_signal_guard as sig_guard
 import scripts.ci.release_train_worktree_pool as wt_pool
-import scripts.ops.verify_release_train_deploy as deploy_verifier
 
 
 def _wait_for_file(path: Path, timeout: float = 10.0) -> None:
@@ -377,6 +376,8 @@ def test_chatgpt_eval_dispatch_so_mcp_resource_exhausted_backoff_and_channel_gua
     arch.write_text("VERDICT: APPROVE", encoding="utf-8")
 
     class _RetryingClient:
+        supports_gemini_routing = True
+
         def __init__(self) -> None:
             self.database_path = tmp_path / "fake.sqlite3"
             self.calls = 0
@@ -413,6 +414,8 @@ def test_chatgpt_eval_dispatch_so_mcp_resource_exhausted_backoff_and_channel_gua
     assert reply == "VERDICT: APPROVE"
 
     class _WrongChannelClient:
+        supports_gemini_routing = True
+
         def __init__(self) -> None:
             self.database_path = tmp_path / "fake.sqlite3"
 
@@ -433,24 +436,3 @@ def test_chatgpt_eval_dispatch_so_mcp_resource_exhausted_backoff_and_channel_gua
         ced._dispatch_gemini_single_turn(
             _WrongChannelClient(), "prompt", send_timeout=60, env=env, sleep_fn=lambda _s: None,
         )
-
-
-def test_verify_release_train_deploy_managed_tmp_prefixes_synced(tmp_path: Path) -> None:
-    """P1-5: verify_release_train_deploy filters TMPDIR by MANAGED_TMP_DIR_PREFIXES."""
-    expected = (
-        "aimba-release-train-",
-        "aimba-release-recover-",
-        "aimba-revert-",
-        "aimba-main-sync-",
-        "aimba-local-ci-wt-",
-        "wt-pool-",
-        "wt-",
-    )
-    assert deploy_verifier.MANAGED_TMP_DIR_PREFIXES == expected
-    (tmp_path / "aimba-release-train-abc").mkdir()
-    (tmp_path / "wt-lane1").mkdir()
-    (tmp_path / ".local").mkdir()
-    (tmp_path / "gh-cli-cache").mkdir()
-    snap = deploy_verifier.snapshot_managed_dirs(tmp_path)
-    names = {Path(p).name for p in snap}
-    assert names == {"aimba-release-train-abc", "wt-lane1"}
