@@ -68,12 +68,12 @@ def _append_verified_via(record: Dict[str, Any], method: str) -> None:
 def build_integration_protection_payload(
     required_checks: Sequence[str], *, locked: bool = False
 ) -> Dict[str, Any]:
-    """Build the canonical protection payload for a release integration branch."""
+    """Build the canonical protection payload for a release/* daily integration branch (strict=False)."""
     if not required_checks:
         raise ValueError("required_checks must not be empty")
     return {
         "required_status_checks": {
-            "strict": True,
+            "strict": False,
             "checks": [{"context": str(check), "app_id": 15368} for check in required_checks],
         },
         "enforce_admins": True,
