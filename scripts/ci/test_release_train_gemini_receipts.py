@@ -281,3 +281,9 @@ class StrictStructured502ClassifierTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_default_gemini_bridge_urls_prioritizes_3394_with_3393_fallback():
+    import scripts.ci.release_train_gemini_receipts as gr
+    assert gr.DEFAULT_GEMINI_BRIDGE_URLS == "http://127.0.0.1:3394,http://127.0.0.1:3393"
+    assert gr.parse_gemini_bridge_urls({}) == ["http://127.0.0.1:3394", "http://127.0.0.1:3393"]
