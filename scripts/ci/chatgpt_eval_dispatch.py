@@ -323,6 +323,8 @@ def _dispatch_gemini_single_turn(
     send_timeout: int,
     env: dict[str, str] | None = None,
     sleep_fn=time.sleep,
+    max_retryable_retries: int | None = None,
+    retryable_backoff_seconds: float | None = None,
 ) -> tuple[str, str, str]:
     eff_env = dict(os.environ) if env is None else env
     if (eff_env.get("AIMBA_GEMINI_TRANSPORT") or "direct").strip().lower() != "so_mcp":
@@ -334,30 +336,66 @@ def _dispatch_gemini_single_turn(
         if provider_mode == "gemini_with_chatgpt_fallback"
         else "gemini_only"
     )
-    sub = client.enqueue(
-        principal_id=PRINCIPAL_ID,
-        tenant_id=TENANT_ID,
-        operation="session.create",
-        arguments={
-            "account": DEFAULT_ACCOUNT,
-            "provider": "gemini",
-            "routing_policy": routing_policy,
-            "idempotent_read_only": True,
-            "prompt": prompt,
-            "work_item_id": None,
-        },
-        idempotency_key=str(uuid.uuid4()),
+    retryable_retries = (
+        _resolve_retryable_error_retries(eff_env)
+        if max_retryable_retries is None
+        else max(0, min(int(max_retryable_retries), MAX_RETRYABLE_ERROR_RETRIES))
     )
-    job = _poll_job(client, sub["job_id"], timeout_seconds=send_timeout, sleep_fn=sleep_fn)
+
+    def _enqueue_and_poll() -> dict:
+        sub = client.enqueue(
+            principal_id=PRINCIPAL_ID,
+            tenant_id=TENANT_ID,
+            operation="session.create",
+            arguments={
+                "account": DEFAULT_ACCOUNT,
+                "provider": "gemini",
+                "routing_policy": routing_policy,
+                "idempotent_read_only": True,
+                "prompt": prompt,
+                "work_item_id": None,
+            },
+            idempotency_key=str(uuid.uuid4()),
+        )
+        return _poll_job(client, sub["job_id"], timeout_seconds=send_timeout, sleep_fn=sleep_fn)
+
+    job = _run_with_retryable_backoff_impl(
+        "gemini session.create",
+        _enqueue_and_poll,
+        retryable_retries=retryable_retries,
+        retryable_backoff_seconds=retryable_backoff_seconds,
+        retryable_exc_cls=_RetryableJobError,
+        compute_delay_fn=_compute_retryable_delay,
+        sleep_fn=sleep_fn,
+    )
     res = job.get("result") or {}
     cid = str(res.get("conversation_id") or job.get("conversation_id") or "").strip()
     if not cid:
         raise RuntimeError(f"gemini session.create succeeded without conversation_id: {job}")
+    resolved_provider = str(res.get("resolved_provider") or "").strip().lower()
+    resolved_account = str(res.get("account") or "").strip()
+    resolved = resolved_provider or resolved_account or "gemini"
+    if provider_mode == "gemini":
+        if resolved_provider and not resolved_provider.startswith("gemini"):
+            raise RuntimeError(
+                f"chatgpt_eval_dispatch: Fail-Closed provider='gemini' (routing_policy={routing_policy!r}) rejected non-gemini channel "
+                f"resolved_provider={resolved_provider!r} (conversation_id={cid})"
+            )
+        if not resolved_provider and resolved_account and not resolved_account.lower().startswith("gemini"):
+            raise RuntimeError(
+                f"chatgpt_eval_dispatch: Fail-Closed provider='gemini' rejected non-gemini channel "
+                f"account={resolved_account!r} (conversation_id={cid})"
+            )
     archive_path = str(res.get("archive_path") or "").strip()
     if archive_path and Path(archive_path).is_file():
         reply_text = Path(archive_path).read_text(encoding="utf-8", errors="replace")
     else:
         reply_text = _read_full_last_assistant_message(client, cid)
+    raw_resolved = str(res.get("resolved_provider") or "").strip().lower()
+    if routing_policy == "gemini_only" and raw_resolved != "gemini":
+        raise RuntimeError(
+            f"Fail-Closed: routing_policy=gemini_only rejected resolved_provider={raw_resolved!r} (cid={cid})"
+        )
     resolved = str(res.get("resolved_provider") or res.get("account") or "gemini").strip() or "gemini"
     return cid, resolved, reply_text
 
@@ -370,6 +408,8 @@ def _try_gemini_primary(
     send_timeout: int,
     env: dict[str, str],
     sleep_fn=time.sleep,
+    max_retryable_retries: int | None = None,
+    retryable_backoff_seconds: float | None = None,
 ) -> tuple[str, str, str] | None:
     provider_mode = _resolve_eval_provider(env)
     if fixed_cid or provider_mode not in ("gemini", "gemini_with_chatgpt_fallback"):
@@ -377,7 +417,13 @@ def _try_gemini_primary(
     transport = (env.get("AIMBA_GEMINI_TRANSPORT") or "direct").strip().lower()
     try:
         return _dispatch_gemini_single_turn(
-            client, prompt, send_timeout=send_timeout, env=env, sleep_fn=sleep_fn,
+            client,
+            prompt,
+            send_timeout=send_timeout,
+            env=env,
+            sleep_fn=sleep_fn,
+            max_retryable_retries=max_retryable_retries,
+            retryable_backoff_seconds=retryable_backoff_seconds,
         )
     except Exception as exc:
         # In so_mcp transport mode, routing_policy="gemini_first" already handles
@@ -416,7 +462,14 @@ def _dispatch_with_retry(
         )
     fixed_cid = (reuse_session_id or "").strip()
     gemini_result = _try_gemini_primary(
-        client, prompt, fixed_cid=fixed_cid, send_timeout=send_timeout, env=env, sleep_fn=sleep_fn,
+        client,
+        prompt,
+        fixed_cid=fixed_cid,
+        send_timeout=send_timeout,
+        env=env,
+        sleep_fn=sleep_fn,
+        max_retryable_retries=max_retryable_retries,
+        retryable_backoff_seconds=retryable_backoff_seconds,
     )
     if gemini_result is not None:
         return gemini_result

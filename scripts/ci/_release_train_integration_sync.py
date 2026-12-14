@@ -1,10 +1,9 @@
 """Private release-branch sync, staging, and PR lifecycle helpers for release_train_integration."""
 from __future__ import annotations
 
-import inspect
 from pathlib import Path
 import sys
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 _CI_DIR = str(Path(__file__).resolve().parent)
 if _CI_DIR not in sys.path:
@@ -12,8 +11,10 @@ if _CI_DIR not in sys.path:
 
 try:
     from scripts.ci import _release_train_integration_helpers as _int_helpers
+    from scripts.ci._release_train_integrated_conflict_guard import _eject_integrated_pr
 except ImportError:  # pragma: no cover
     import _release_train_integration_helpers as _int_helpers  # type: ignore[no-redef]
+    from _release_train_integrated_conflict_guard import _eject_integrated_pr  # type: ignore[no-redef]
 
 from release_train_git_utils import replay_verified_commits
 
@@ -187,26 +188,82 @@ def retarget_open_prs(gh: Any, old_base: str, new_base: str) -> List[int]:
     return retargeted
 
 
-def eject_replay_failures(gh: Any, replay_ejections: Sequence[Mapping[str, Any]], today_branch: str) -> None:
+def eject_replay_failures(
+    gh: Any,
+    replay_ejections: Sequence[Mapping[str, Any]],
+    today_branch: str,
+    *,
+    main_sha: str = "",
+    conflict_state_path: Optional[Path] = None,
+    lock_file: Optional[Union[str, Path]] = None,
+) -> None:
     """Apply Phase 0 replay failures to GitHub PR state when a PR number exists."""
-    eject_fn = getattr(gh, "eject_pr", None)
-    accepts_integrated = False
-    if callable(eject_fn):
-        try:
-            accepts_integrated = "is_integrated" in inspect.signature(eject_fn).parameters
-        except (TypeError, ValueError):
-            pass
     for item in replay_ejections:
+        pr_num = item.get("number")
+        raw_reason = str(item.get("reason") or "replay_conflict")
+        if pr_num is None:
+            attested_pr = item.get("attested_by_pr")
+            has_attested_pr = (
+                isinstance(attested_pr, int)
+                and not isinstance(attested_pr, bool)
+                and attested_pr > 0
+            )
+            commit_sha = str(item.get("commit") or "").strip()
+            if has_attested_pr and raw_reason == "cherry_pick_conflict_after_main_hotfix":
+                sha_suffix = f" (attested commit {commit_sha[:12]})" if commit_sha else ""
+                phase0_reason = f"Phase 0 replay on {today_branch}: {raw_reason}{sha_suffix}"
+                _eject_integrated_pr(
+                    gh,
+                    attested_pr,
+                    today_branch,
+                    raw_reason,
+                    phase0_reason,
+                    stage="phase0_replay",
+                    main_sha=main_sha,
+                    conflict_state_path=conflict_state_path,
+                    lock_file=lock_file,
+                    eject_message=f"Failed Phase 0 replay on {today_branch}: {raw_reason}{sha_suffix}",
+                )
+                continue
+            if item.get("transient"):
+                commit_label = commit_sha[:12] if commit_sha else "unknown"
+                print(
+                    f"WARNING: deferring unassociated commit {commit_label} on {today_branch} "
+                    f"without permanent ejection label: {raw_reason}",
+                    file=sys.stderr,
+                )
+            continue
+        pr_int = int(pr_num)
+        phase0_reason = f"Phase 0 replay on {today_branch}: {raw_reason}"
+        if "merge_back_conflict_with_release_branch" in raw_reason:
+            _eject_integrated_pr(
+                gh,
+                pr_int,
+                today_branch,
+                raw_reason,
+                phase0_reason,
+                stage="phase0_replay",
+                main_sha=main_sha,
+                conflict_state_path=conflict_state_path,
+                lock_file=lock_file,
+            )
+            continue
         if item.get("transient"):
             print(
-                f"WARNING: deferring PR #{item.get('number') or 'unknown'} on {today_branch} "
-                f"without permanent ejection label: {item.get('reason')}",
+                f"WARNING: deferring PR #{pr_int} on {today_branch} "
+                f"without permanent ejection label: {raw_reason}",
                 file=sys.stderr,
             )
             continue
-        if item.get("number") is not None:
-            reason = f"Failed Phase 0 replay on {today_branch}: {item.get('reason') or 'replay_conflict'}"
-            if accepts_integrated:
-                gh.eject_pr(int(item["number"]), reason, is_integrated=True)
-            else:
-                gh.eject_pr(int(item["number"]), reason)
+        _eject_integrated_pr(
+            gh,
+            pr_int,
+            today_branch,
+            raw_reason,
+            phase0_reason,
+            stage="phase0_replay",
+            main_sha=main_sha,
+            conflict_state_path=conflict_state_path,
+            lock_file=lock_file,
+            eject_message=f"Failed Phase 0 replay on {today_branch}: {raw_reason}",
+        )

@@ -51,6 +51,8 @@ class _LocalRemoteGH:
         self.fail_comment_prs = set(fail_comment_prs)
 
     def _run(self, args: Sequence[str], *, cwd: str | None = None, timeout: int = 120) -> str:
+        if list(args) == ["gh", "api", "rate_limit"]:
+            return json.dumps({"resources": {"core": {"remaining": 5000, "reset": 0}}})
         proc = subprocess.run(
             list(args),
             cwd=cwd,

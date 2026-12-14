@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import inspect
+import subprocess
 import sys
 import tempfile
 import threading
@@ -24,11 +25,37 @@ try:
     from scripts.ci.release_train_signal_guard import RunCancelledError, get_active_signal_guard
     from scripts.ci.release_train_split_config import SplitExecutionConfig, load_split_execution_config
     from scripts.ci.release_train_worktree_pool import CleanupWAL, resolve_pending_cleanup_dir
+    from scripts.ci._release_train_integrated_conflict_guard import (
+        INTEGRATED_CONFLICT_ESCALATION_THRESHOLD,
+        NEEDS_OWNER_TRIAGE_LABEL,
+        _DEFAULT_INTEGRATED_CONFLICT_STATE_FILENAME,
+        _DEFAULT_PERSISTENT_STATE_DIR,
+        _conflict_detail_fingerprint,
+        _default_conflict_state_path,
+        _eject_integrated_pr,
+        _escalate_repeated_integrated_conflict,
+        _invoke_integrated_eject,
+        _record_integrated_conflict_hit,
+        _resolve_integrated_conflict_escalation_threshold,
+    )
 except ImportError:  # pragma: no cover
     from gh_transient_retry import RateLimitExceededError  # type: ignore[no-redef]
     from release_train_signal_guard import RunCancelledError, get_active_signal_guard  # type: ignore[no-redef]
     from release_train_split_config import SplitExecutionConfig, load_split_execution_config  # type: ignore[no-redef]
     from release_train_worktree_pool import CleanupWAL, resolve_pending_cleanup_dir  # type: ignore[no-redef]
+    from _release_train_integrated_conflict_guard import (  # type: ignore[no-redef]
+        INTEGRATED_CONFLICT_ESCALATION_THRESHOLD,
+        NEEDS_OWNER_TRIAGE_LABEL,
+        _DEFAULT_INTEGRATED_CONFLICT_STATE_FILENAME,
+        _DEFAULT_PERSISTENT_STATE_DIR,
+        _conflict_detail_fingerprint,
+        _default_conflict_state_path,
+        _eject_integrated_pr,
+        _escalate_repeated_integrated_conflict,
+        _invoke_integrated_eject,
+        _record_integrated_conflict_hit,
+        _resolve_integrated_conflict_escalation_threshold,
+    )
 
 
 def promote_approved_candidates(
@@ -69,10 +96,7 @@ def promote_approved_candidates(
 
     eff_split_config = split_config
     if eff_split_config is None:
-        try:
-            eff_split_config = load_split_execution_config(explicit_batch_size=max(1, min(128, int(batch_size))))
-        except ValueError:
-            eff_split_config = SplitExecutionConfig(promotion_batch_size=max(1, min(128, int(batch_size))))
+        eff_split_config = load_split_execution_config(explicit_batch_size=max(1, min(128, int(batch_size))))
 
     staging_prefix = today_branch.replace("release/", "release-staging/split-", 1)
     local_staging_branch = f"{staging_prefix}-{uuid.uuid4().hex[:10]}"
@@ -346,17 +370,31 @@ class _StagingRefManager:
     def _delete_remote_staging_branch(
         self, branch: str, allowed_shas: Set[str], *, push_timeout: int = 30,
     ) -> bool:
+        def _git_remote_cleanup(subargs: Sequence[str], *, timeout: Optional[int] = None) -> str:
+            kw: Dict[str, Any] = {"cwd": self.repo_dir}
+            if timeout is not None:
+                kw["timeout"] = timeout
+            try:
+                params = inspect.signature(self.gh._git_remote).parameters
+                if "allow_during_cleanup" in params or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                ):
+                    kw["allow_during_cleanup"] = True
+            except (TypeError, ValueError):
+                pass
+            return self.gh._git_remote(subargs, **kw)
+
         try:
-            current = self.gh._git_remote(
-                ["ls-remote", "--heads", "origin", f"refs/heads/{branch}"], cwd=self.repo_dir,
+            current = _git_remote_cleanup(
+                ["ls-remote", "--heads", "origin", f"refs/heads/{branch}"],
             ).strip().split()
             if current:
                 remote_sha = current[0].lower()
                 if remote_sha not in allowed_shas:
                     raise RuntimeError("remote staging ref moved; refusing to delete an unowned SHA")
-                self.gh._git_remote(
+                _git_remote_cleanup(
                     ["push", f"--force-with-lease=refs/heads/{branch}:{remote_sha}", "origin", f":refs/heads/{branch}"],
-                    cwd=self.repo_dir, timeout=push_timeout,
+                    timeout=push_timeout,
                 )
             if self.wal is not None:
                 self.wal.clear_remote_branch(branch)
@@ -369,7 +407,7 @@ class _StagingRefManager:
             )
             return False
 
-    def _check_probe_budget_and_rate(self) -> None:
+    def _check_probe_budget_and_rate(self, *, check_rate_limit: bool = True) -> None:
         with self._lock:
             if self._probe_count >= self.split_config.max_ci_probes_per_cycle:
                 raise RuntimeError(
@@ -378,9 +416,9 @@ class _StagingRefManager:
             self._probe_count += 1
             now_m = time.monotonic()
             need_rate_check = (now_m - self._last_rate_check_mono) >= 15.0
-            if need_rate_check:
+            if check_rate_limit and need_rate_check:
                 self._last_rate_check_mono = now_m
-        if need_rate_check and hasattr(self.gh, "_run"):
+        if check_rate_limit and need_rate_check and hasattr(self.gh, "_run"):
             try:
                 raw = self.gh._run(["gh", "api", "rate_limit"])
                 payload = json.loads(raw)
@@ -389,7 +427,7 @@ class _StagingRefManager:
                 reset_epoch = int(core_obj.get("reset", 0)) if core_obj.get("reset") is not None else None
             except RateLimitExceededError:
                 raise
-            except (RuntimeError, ValueError, KeyError, TypeError, AttributeError):
+            except (RuntimeError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError, OSError):
                 core_rem = None
                 reset_epoch = None
             if core_rem is not None and core_rem < self.split_config.min_core_rate_remaining:
@@ -476,12 +514,23 @@ class _StagingRefManager:
             pass
         return self.wait_for_checks(self.gh.get_check_runs, clean_sha, **kwargs)
 
-    def verify_candidate_ci(self, candidate_sha: str, _subset: Sequence[PromotionCandidate]) -> Tuple[bool, List[str]]:
+    def verify_candidate_ci(
+        self,
+        candidate_sha: str,
+        _subset: Sequence[PromotionCandidate],
+        *,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> Tuple[bool, List[str]]:
         clean_sha = str(candidate_sha).strip().lower()
+        guard = get_active_signal_guard()
+        eff_cancel = cancel_event if cancel_event is not None else (guard.cancel_event if guard is not None else None)
+        if (eff_cancel is not None and eff_cancel.is_set()) or (guard is not None and guard.is_cancelled()):
+            raise RunCancelledError(f"cancelled before pushing {clean_sha[:12]}")
+        self._check_probe_budget_and_rate(check_rate_limit=False)
         self.push_to_fresh_remote_staging(clean_sha)
         if clean_sha in self.preverified_set:
             return True, []
-        return self._invoke_wait_for_checks(clean_sha)
+        return self._invoke_wait_for_checks(clean_sha, cancel_event=eff_cancel)
 
     def verify_candidate_ci_isolated(
         self,
@@ -493,14 +542,19 @@ class _StagingRefManager:
         stagger_seconds: float = 0.0,
         is_final_combined: bool = False,
     ) -> Tuple[bool, List[str]]:
-        if not lane_id and not is_final_combined and cancel_event is None and stagger_seconds <= 0:
-            return self.verify_candidate_ci(candidate_sha, _subset)
         clean_sha = str(candidate_sha).strip().lower()
-        if cancel_event is not None and cancel_event.is_set():
+        guard = get_active_signal_guard()
+        eff_cancel = cancel_event if cancel_event is not None else (guard.cancel_event if guard is not None else None)
+        if (eff_cancel is not None and eff_cancel.is_set()) or (guard is not None and guard.is_cancelled()):
             raise RunCancelledError(f"cancelled before pushing {clean_sha[:12]}")
         self._check_probe_budget_and_rate()
-        if stagger_seconds > 0 and cancel_event is not None:
-            if cancel_event.wait(timeout=stagger_seconds):
+        if not lane_id and not is_final_combined and cancel_event is None and stagger_seconds <= 0:
+            self.push_to_fresh_remote_staging(clean_sha)
+            if clean_sha in self.preverified_set:
+                return True, []
+            return self._invoke_wait_for_checks(clean_sha, cancel_event=eff_cancel)
+        if stagger_seconds > 0 and eff_cancel is not None:
+            if eff_cancel.wait(timeout=stagger_seconds):
                 raise RunCancelledError(f"cancelled during stagger before pushing {clean_sha[:12]}")
         branch = self._push_lane_branch(clean_sha, set_as_active=is_final_combined)
         try:
@@ -509,7 +563,7 @@ class _StagingRefManager:
             with self._lock:
                 lanes_now = max(1, len(self.in_flight_branches))
             return self._invoke_wait_for_checks(
-                clean_sha, cancel_event=cancel_event, stagger_seconds=0.0, active_lanes=lanes_now,
+                clean_sha, cancel_event=eff_cancel, stagger_seconds=0.0, active_lanes=lanes_now,
             )
         finally:
             with self._lock:
@@ -564,208 +618,6 @@ def _eject_surviving_pr(gh: Any, pr_number: int, reason: str) -> None:
         gh.eject_pr(pr_number, f"Isolated out of decoupled promotion batch ({reason})")
     except Exception as eject_exc:
         print(f"WARNING: failed to eject isolated PR #{pr_number}: {type(eject_exc).__name__}: {eject_exc}", file=sys.stderr)
-
-
-def _invoke_integrated_eject(eject_fn: Callable[..., Any], pr_number: int, reason_text: str) -> None:
-    try:
-        eject_fn(pr_number, reason_text, is_integrated=True)
-    except TypeError:
-        eject_fn(pr_number, reason_text)
-
-
-NEEDS_OWNER_TRIAGE_LABEL = "needs-owner-triage"
-INTEGRATED_CONFLICT_ESCALATION_THRESHOLD = 2
-_DEFAULT_INTEGRATED_CONFLICT_STATE_FILENAME = "integrated_conflict_replay_state.json"
-_DEFAULT_PERSISTENT_STATE_DIR = "/var/lib/aimba-release-train"
-
-
-def _conflict_detail_fingerprint(raw_reason: Any) -> str:
-    normalized = " ".join(str(raw_reason or "").strip().split())
-    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:16]
-
-
-def _default_conflict_state_path(
-    conflict_state_path: Optional[Path] = None,
-    *,
-    lock_file: Optional[Union[str, Path]] = None,
-) -> Path:
-    if conflict_state_path is not None:
-        return Path(conflict_state_path)
-    state_dir = (
-        (os.environ.get("AIMBA_RELEASE_TRAIN_STATE_DIR") or "").strip()
-        or (os.environ.get("AIMBA_STATE_DIR") or "").strip()
-    )
-    if state_dir:
-        return Path(state_dir) / _DEFAULT_INTEGRATED_CONFLICT_STATE_FILENAME
-    if lock_file is not None and str(lock_file).strip():
-        return Path(str(lock_file).strip()).parent / _DEFAULT_INTEGRATED_CONFLICT_STATE_FILENAME
-    return Path(_DEFAULT_PERSISTENT_STATE_DIR) / _DEFAULT_INTEGRATED_CONFLICT_STATE_FILENAME
-
-
-def _record_integrated_conflict_hit(
-    state_path: Path,
-    *,
-    pr_number: int,
-    main_sha: str,
-    fingerprint: str,
-    threshold: int = INTEGRATED_CONFLICT_ESCALATION_THRESHOLD,
-) -> Tuple[int, bool]:
-    """Atomically increment consecutive conflict count for (pr_number, main_sha, fingerprint).
-
-    Returns (new_count, newly_escalated). Any change in main_sha or fingerprint resets prior counts.
-    """
-    state_path.parent.mkdir(parents=True, exist_ok=True)
-    data: Dict[str, Any] = {}
-    try:
-        if state_path.exists():
-            loaded = json.loads(state_path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                data = loaded
-    except Exception as exc:
-        print(f"WARNING: failed to read integrated conflict state {state_path}: {type(exc).__name__}: {exc}", file=sys.stderr)
-        data = {}
-
-    pr_key = str(pr_number)
-    prev = data.get(pr_key)
-    if (
-        isinstance(prev, dict)
-        and str(prev.get("main_sha") or "") == main_sha
-        and str(prev.get("fingerprint") or "") == fingerprint
-    ):
-        count = int(prev.get("count") or 0) + 1
-        already_escalated = bool(prev.get("escalated"))
-    else:
-        count = 1
-        already_escalated = False
-
-    should_escalate = count >= threshold
-    newly_escalated = should_escalate and not already_escalated
-    data[pr_key] = {
-        "main_sha": main_sha,
-        "fingerprint": fingerprint,
-        "count": count,
-        "escalated": should_escalate or already_escalated,
-    }
-
-    tmp_fd, tmp_name = tempfile.mkstemp(prefix=".conflict_replay_", suffix=".tmp", dir=str(state_path.parent))
-    try:
-        with os.fdopen(tmp_fd, "w", encoding="utf-8") as fh:
-            json.dump(data, fh, sort_keys=True)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_name, state_path)
-    except Exception:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
-    return count, newly_escalated
-
-
-def _escalate_repeated_integrated_conflict(
-    gh: Any,
-    *,
-    pr_number: int,
-    today_branch: str,
-    main_sha: str,
-    fingerprint: str,
-    count: int,
-    newly_escalated: bool,
-    reason: str,
-) -> None:
-    add_label_fn = getattr(gh, "add_pr_label", None) or getattr(gh, "add_label", None)
-    if callable(add_label_fn):
-        try:
-            add_label_fn(pr_number, NEEDS_OWNER_TRIAGE_LABEL)
-        except Exception as label_exc:
-            print(
-                f"WARNING: failed to add {NEEDS_OWNER_TRIAGE_LABEL} to integrated PR #{pr_number}: "
-                f"{type(label_exc).__name__}: {label_exc}",
-                file=sys.stderr,
-            )
-    else:
-        print(
-            f"WARNING: gh client lacks add_pr_label/add_label; cannot add {NEEDS_OWNER_TRIAGE_LABEL} "
-            f"to integrated PR #{pr_number} (count={count}, main_sha={main_sha}, fp={fingerprint})",
-            file=sys.stderr,
-        )
-
-    if newly_escalated:
-        comment_fn = getattr(gh, "comment_pr", None)
-        if callable(comment_fn):
-            try:
-                comment_fn(
-                    pr_number,
-                    (
-                        f"**[Release Train Conflict Escalation]** Integrated PR #{pr_number} hit consecutive "
-                        f"`merge_back_conflict_with_release_branch` {count} times against `main@{main_sha or 'unknown'}` "
-                        f"(branch `{today_branch}`, fingerprint `{fingerprint}`). Added `{NEEDS_OWNER_TRIAGE_LABEL}` "
-                        f"to break infinite replay loop until resolved.\n\nReason: {reason}"
-                    ),
-                )
-            except Exception as comment_exc:
-                print(
-                    f"WARNING: failed to post triage comment for integrated PR #{pr_number}: "
-                    f"{type(comment_exc).__name__}: {comment_exc}",
-                    file=sys.stderr,
-                )
-
-
-def _eject_integrated_pr(
-    gh: Any,
-    pr_number: int,
-    today_branch: str,
-    raw_reason: Any,
-    reason: str,
-    stage: str = "",
-    *,
-    main_sha: str = "",
-    conflict_state_path: Optional[Path] = None,
-    lock_file: Optional[Union[str, Path]] = None,
-) -> None:
-    if stage == "owner_reject_cascade":
-        print(f"WARNING: deferring integrated PR #{pr_number} without release-ejected label ({reason})", file=sys.stderr)
-        return
-    if "merge_back_conflict_with_release_branch" in str(raw_reason or ""):
-        fp = _conflict_detail_fingerprint(raw_reason)
-        state_file = _default_conflict_state_path(conflict_state_path, lock_file=lock_file)
-        try:
-            count, newly_escalated = _record_integrated_conflict_hit(
-                state_file, pr_number=pr_number, main_sha=str(main_sha or ""), fingerprint=fp,
-            )
-        except Exception as state_exc:
-            print(
-                f"WARNING: failed to persist conflict replay count for PR #{pr_number}: "
-                f"{type(state_exc).__name__}: {state_exc}; deferring without label",
-                file=sys.stderr,
-            )
-            return
-        if count < INTEGRATED_CONFLICT_ESCALATION_THRESHOLD:
-            print(
-                f"WARNING: deferring integrated PR #{pr_number} without release-ejected label "
-                f"(conflict_count={count}/{INTEGRATED_CONFLICT_ESCALATION_THRESHOLD}, main_sha={main_sha}, fp={fp}; {reason})",
-                file=sys.stderr,
-            )
-            return
-        _escalate_repeated_integrated_conflict(
-            gh,
-            pr_number=pr_number,
-            today_branch=today_branch,
-            main_sha=str(main_sha or ""),
-            fingerprint=fp,
-            count=count,
-            newly_escalated=newly_escalated,
-            reason=reason,
-        )
-        return
-    eject_fn = getattr(gh, "eject_pr", None)
-    if not callable(eject_fn):
-        return
-    try:
-        _invoke_integrated_eject(eject_fn, pr_number, f"Failed promotion batch on {today_branch} ({reason})")
-    except Exception as eject_exc:
-        print(f"WARNING: failed to eject integrated PR #{pr_number}: {type(eject_exc).__name__}: {eject_exc}", file=sys.stderr)
 
 
 def _dispatch_ejected_item(

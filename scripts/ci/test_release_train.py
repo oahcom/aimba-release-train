@@ -470,6 +470,8 @@ class ReleaseTrainTests(unittest.TestCase):
                         return json.dumps(comments)
                     if argv[:2] == ["gh", "api"] and any(str(a).endswith("/issues/9101") for a in argv):
                         return json.dumps({"number": 9101, "state": "open"})
+                    if argv[:3] == ["gh", "api", "rate_limit"]:
+                        return json.dumps({"resources": {"core": {"remaining": 4999, "reset": 9999999999}}})
                     if argv[:1] == ["gh"]:
                         raise AssertionError(f"unexpected GitHub CLI call in offline test: {argv!r}")
                     return real_run(self_gh, args, input_text=input_text, cwd=cwd, env=env)

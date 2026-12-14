@@ -36,7 +36,6 @@ from release_train_selection import CandidatePR, bisect_batch
 
 _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 
-
 def _parse_ls_remote_branch_sha(output: str, staging_branch: str) -> str:
     """Strictly parse `git ls-remote origin refs/heads/<staging_branch>` (Fail-Closed)."""
     target_ref = f"refs/heads/{staging_branch}"
@@ -87,11 +86,14 @@ def delete_staging_with_lease(
     lease_sha = (expected_remote_sha or "").strip().lower()
     if not _HEX40_RE.fullmatch(lease_sha):
         raise RuntimeError(f"Invalid staging cleanup lease SHA {expected_remote_sha!r} for {staging_branch} (Fail-Closed)")
+    cmd = ["push", f"--force-with-lease=refs/heads/{staging_branch}:{lease_sha}", "origin", f":refs/heads/{staging_branch}"]
     try:
-        gh._git_remote(
-            ["push", f"--force-with-lease=refs/heads/{staging_branch}:{lease_sha}", "origin", f":refs/heads/{staging_branch}"],
-            cwd=tmpdir, timeout=timeout,
-        )
+        try:
+            gh._git_remote(cmd, cwd=tmpdir, timeout=timeout, allow_during_cleanup=True)
+        except TypeError as type_exc:
+            if "allow_during_cleanup" not in str(type_exc):
+                raise
+            gh._git_remote(cmd, cwd=tmpdir, timeout=timeout)
     except Exception as exc:
         detail = (getattr(exc, "stderr", "") or str(exc)).strip()
         raise RuntimeError(f"Staging lease cleanup failed for {staging_branch} (expected_remote_sha={lease_sha}): {detail} (Fail-Closed)") from exc
@@ -383,11 +385,11 @@ def _eject_rejected_and_rebuild_staging(
     ejected: List[Dict[str, Any]],
 ) -> Tuple[str, List[CandidatePR], List[int], bool]:
     """Eject rejected surviving PRs, rebuild staging atomically, and re-verify required CI."""
-    if getattr(approval_decision, "is_bug", False) and (
-        getattr(approval_decision, "batch_block", False)
-        or not getattr(approval_decision, "rejected_owners", ())
+    if (
+        getattr(approval_decision, "is_bug", False)
+        or str(getattr(approval_decision, "verdict", "") or "").strip().upper() == ra.VERDICT_UNKNOWN
     ):
-        # System/protocol BUG (verdict=UNKNOWN or conflicting batch_block): fail-closed without ejecting PR authors.
+        # System/protocol BUG (verdict=UNKNOWN): fail-closed without ejecting PR authors.
         return last_good_sha, surviving_prs, accepted, False
     surviving_nums = {p.number for p in surviving_prs}
     integrated_nums = {p.number for p in integrated_prs}

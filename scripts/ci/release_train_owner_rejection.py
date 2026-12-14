@@ -112,13 +112,17 @@ def validate_rejection_decision(
     active_pr_numbers: Sequence[int],
 ) -> Tuple[Tuple[int, ...], bool]:
     """Validate an Owner `REJECT` decision before PR-level isolation (Fail-Closed)."""
-    if getattr(approval_decision, "approved", None) is True:
-        return (), False
-    if getattr(approval_decision, "unknown_owners", ()) and not getattr(approval_decision, "rejected_owners", ()):
+    if (
+        getattr(approval_decision, "is_bug", False)
+        or str(getattr(approval_decision, "verdict", "") or "").strip().upper() == "UNKNOWN"
+        or bool(getattr(approval_decision, "unknown_owners", ()))
+    ):
         reason = str(getattr(approval_decision, "reason", "") or "unknown_protocol_bug")
         raise RuntimeError(
             f"Fail-Closed: Owner gate encountered system/protocol BUG (verdict=UNKNOWN), not business REJECT (reason={reason})"
         )
+    if getattr(approval_decision, "approved", None) is True:
+        return (), False
     if bool(getattr(approval_decision, "batch_block", False)):
         return (), True
     raw_rejected = getattr(approval_decision, "rejected_prs", ()) or ()
@@ -521,7 +525,12 @@ def notify_rejected_integrated_prs(
             try:
                 label_fn(pr_num, "release-ejected")
             except Exception as exc:
-                print(f"WARNING: failed to apply release-ejected label on PR #{pr_num}: {type(exc).__name__}: {exc}", file=sys.stderr)
+                label_err = f"label_release_ejected_failed: {type(exc).__name__}: {exc}"
+                errors.append({"pr_number": pr_num, "error": label_err})
+                print(
+                    f"OWNER_REJECT WARNING: failed to apply release-ejected label on PR #{pr_num}: {type(exc).__name__}: {exc}",
+                    file=sys.stderr,
+                )
         if not callable(comment_fn):
             errors.append({"pr_number": pr_num, "error": "comment_pr_unavailable"})
             continue
@@ -531,7 +540,7 @@ def notify_rejected_integrated_prs(
         except Exception as exc:
             err_msg = f"{type(exc).__name__}: {exc}"
             errors.append({"pr_number": pr_num, "error": err_msg})
-            print(f"WARNING: failed to post Owner REJECT isolation comment on integrated PR #{pr_num}: {err_msg}", file=sys.stderr)
+            print(f"OWNER_REJECT WARNING: failed to post Owner REJECT isolation comment on integrated PR #{pr_num}: {err_msg}", file=sys.stderr)
         try:
             from release_train_issue_close import bounce_back_linked_issues
 

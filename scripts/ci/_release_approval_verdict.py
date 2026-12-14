@@ -14,8 +14,74 @@ Enforces three explicit verdict states:
 
 from __future__ import annotations
 
+import html
+import re
 from dataclasses import dataclass, field
 from typing import Any, Sequence
+
+try:
+    from scripts.ci.release_train_eleven_questions import (
+        mask_inline_backticks_preserving_offsets,
+        strip_code_for_conflict_scan,
+        strip_non_authoritative_block_markdown,
+    )
+except ImportError:
+    from release_train_eleven_questions import (  # type: ignore[no-redef]
+        mask_inline_backticks_preserving_offsets,
+        strip_code_for_conflict_scan,
+        strip_non_authoritative_block_markdown,
+    )
+
+try:
+    from scripts.ci._release_approval_fence import (
+        APPROVAL_BLOCK_RE,
+        KV_RE,
+        _ALLOWED_APPROVAL_KEYS,
+        _BLOCK_OWNER_KEY_RE,
+        _BLOCK_OWNER_VAL_RE,
+        _BLOCK_SHA_KEY_RE,
+        _BLOCK_SHA_VAL_RE,
+        _CLOSE_FENCE_LINE_RE,
+        _INNER_APPROVAL_HEADER_RE,
+        _OPEN_FENCE_LINE_RE,
+        _TRAILING_FENCED_APPROVAL_RE,
+        _TrailingFenceMatch,
+        _TrailingFencedApprovalMatcher,
+        _approval_match_kv_end,
+        _ends_with_closing_fence_line,
+        _extract_eleven_questions_prefix,
+        _extract_trailing_fence_inner,
+        _next_special_or_line,
+        _scan_closed_fence,
+        block_targets_owner_sha,
+        filter_target_approval_matches,
+        find_trailing_fenced_approval,
+    )
+except ImportError:
+    from _release_approval_fence import (  # type: ignore[no-redef]
+        APPROVAL_BLOCK_RE,
+        KV_RE,
+        _ALLOWED_APPROVAL_KEYS,
+        _BLOCK_OWNER_KEY_RE,
+        _BLOCK_OWNER_VAL_RE,
+        _BLOCK_SHA_KEY_RE,
+        _BLOCK_SHA_VAL_RE,
+        _CLOSE_FENCE_LINE_RE,
+        _INNER_APPROVAL_HEADER_RE,
+        _OPEN_FENCE_LINE_RE,
+        _TRAILING_FENCED_APPROVAL_RE,
+        _TrailingFenceMatch,
+        _TrailingFencedApprovalMatcher,
+        _approval_match_kv_end,
+        _ends_with_closing_fence_line,
+        _extract_eleven_questions_prefix,
+        _extract_trailing_fence_inner,
+        _next_special_or_line,
+        _scan_closed_fence,
+        block_targets_owner_sha,
+        filter_target_approval_matches,
+        find_trailing_fenced_approval,
+    )
 
 VERDICT_APPROVE = "APPROVE"
 VERDICT_REJECT = "REJECT"
@@ -24,6 +90,25 @@ VALID_TRI_STATE_VERDICTS = frozenset({VERDICT_APPROVE, VERDICT_REJECT, VERDICT_U
 VERDICT_CLASSIFICATION_APPROVED = "approved"
 VERDICT_CLASSIFICATION_BUSINESS_REJECT = "business_reject"
 VERDICT_CLASSIFICATION_BUG = "bug"
+
+BUG_CODE_MISSING_APPROVAL_BLOCK = "missing_approval_block"
+BUG_CODE_INVALID_VERDICT_TOKEN = "invalid_verdict_token"
+BUG_CODE_BINDING_PROTOCOL_ERROR = "binding_protocol_error"
+BUG_CODE_MALFORMED_APPROVAL_BLOCK = "malformed_approval_block"
+BUG_CODE_CONFLICTING_VERDICT = "conflicting_verdict_declaration"
+BUG_CODE_ELEVEN_QUESTIONS = "eleven_questions_protocol_error"
+BUG_CODE_DISPATCH_PROTOCOL = "dispatch_protocol_error"
+BUG_CODE_UNKNOWN = "unknown_protocol_bug"
+KNOWN_UNKNOWN_BUG_CODES = frozenset({
+    BUG_CODE_MISSING_APPROVAL_BLOCK,
+    BUG_CODE_INVALID_VERDICT_TOKEN,
+    BUG_CODE_BINDING_PROTOCOL_ERROR,
+    BUG_CODE_MALFORMED_APPROVAL_BLOCK,
+    BUG_CODE_CONFLICTING_VERDICT,
+    BUG_CODE_ELEVEN_QUESTIONS,
+    BUG_CODE_DISPATCH_PROTOCOL,
+    BUG_CODE_UNKNOWN,
+})
 
 
 def classify_verdict(verdict: str | None) -> tuple[str, str, bool]:
@@ -36,15 +121,22 @@ def classify_verdict(verdict: str | None) -> tuple[str, str, bool]:
     return VERDICT_UNKNOWN, VERDICT_CLASSIFICATION_BUG, True
 
 
-def classify_unknown_bug_code(reason: str) -> str:
-    """Map a parser/protocol failure reason to a canonical machine-readable bug code."""
+def classify_unknown_bug_code(reason: str = "", *, structured_code: str | None = None) -> str:
+    """Resolve a canonical machine-readable bug code, preferring structured codes over reason text.
+
+    When a parser/validator supplies ``structured_code``, that value is the primary source of truth.
+    Substring matching on ``reason`` is retained strictly as a backward-compatible fallback.
+    """
+    norm_code = str(structured_code or "").strip().lower()
+    if norm_code in KNOWN_UNKNOWN_BUG_CODES:
+        return norm_code
     low = str(reason or "").strip().lower()
     if not low:
-        return "unknown_protocol_bug"
+        return BUG_CODE_UNKNOWN
     if "missing authoritative aimba_release_approval" in low or "missing aimba_release_approval" in low:
-        return "missing_approval_block"
+        return BUG_CODE_MISSING_APPROVAL_BLOCK
     if "invalid verdict" in low:
-        return "invalid_verdict_token"
+        return BUG_CODE_INVALID_VERDICT_TOKEN
     if any(
         tok in low
         for tok in (
@@ -55,7 +147,7 @@ def classify_unknown_bug_code(reason: str) -> str:
             "collides with pr worker session",
         )
     ):
-        return "binding_protocol_error"
+        return BUG_CODE_BINDING_PROTOCOL_ERROR
     if any(
         tok in low
         for tok in (
@@ -68,7 +160,7 @@ def classify_unknown_bug_code(reason: str) -> str:
             "batch_block",
         )
     ):
-        return "malformed_approval_block"
+        return BUG_CODE_MALFORMED_APPROVAL_BLOCK
     if any(
         tok in low
         for tok in (
@@ -77,9 +169,9 @@ def classify_unknown_bug_code(reason: str) -> str:
             "conflicting approvals",
         )
     ):
-        return "conflicting_verdict_declaration"
+        return BUG_CODE_CONFLICTING_VERDICT
     if any(tok in low for tok in ("eleven", "11", "q1", "question")):
-        return "eleven_questions_protocol_error"
+        return BUG_CODE_ELEVEN_QUESTIONS
     if any(
         tok in low
         for tok in (
@@ -90,12 +182,12 @@ def classify_unknown_bug_code(reason: str) -> str:
             "eval_cmd",
         )
     ):
-        return "dispatch_protocol_error"
+        return BUG_CODE_DISPATCH_PROTOCOL
     if "malformed" in low:
-        return "malformed_approval_block"
+        return BUG_CODE_MALFORMED_APPROVAL_BLOCK
     if "missing required release approval" in low:
-        return "missing_approval_block"
-    return "unknown_protocol_bug"
+        return BUG_CODE_MISSING_APPROVAL_BLOCK
+    return BUG_CODE_UNKNOWN
 
 
 def build_unknown_bug_diagnostic(
@@ -113,7 +205,7 @@ def build_unknown_bug_diagnostic(
         "verdict": VERDICT_UNKNOWN,
         "verdict_classification": VERDICT_CLASSIFICATION_BUG,
         "is_bug": True,
-        "bug_code": (bug_code or "").strip() or classify_unknown_bug_code(reason),
+        "bug_code": classify_unknown_bug_code(reason, structured_code=bug_code),
         "owner": str(owner or "").strip().upper(),
         "pr_number": pr_number,
         "session_id": str(session_id or "").strip() or None,
@@ -214,6 +306,8 @@ class ApprovalGateDecision:
 def _group_approvals_by_owner(
     approvals: Sequence[OwnerApproval],
     expected_sha: str,
+    *,
+    required_owners: set[str] | frozenset[str] | None = None,
 ) -> tuple[dict[str, list[OwnerApproval]], dict[str, OwnerApproval], list[str], set[int]]:
     all_by_owner: dict[str, list[OwnerApproval]] = {}
     for item in approvals:
@@ -226,10 +320,13 @@ def _group_approvals_by_owner(
     for owner, items in all_by_owner.items():
         verdicts = {classify_verdict(it.verdict)[0] for it in items}
         if len(verdicts) > 1:
-            conflict_owners.append(owner)
+            in_scope = required_owners is None or owner in required_owners
+            if in_scope:
+                conflict_owners.append(owner)
             for it in items:
                 if classify_verdict(it.verdict)[0] != VERDICT_APPROVE:
-                    conflict_rejected_prs.update(it.rejected_prs)
+                    if in_scope:
+                        conflict_rejected_prs.update(it.rejected_prs)
                     by_owner[owner] = it
         else:
             by_owner[owner] = items[-1]
@@ -243,10 +340,7 @@ def _build_rejected_decision(
     by_owner: dict[str, OwnerApproval],
     rejected_owners: Sequence[str],
     rejected_prs: set[int],
-    conflict_owners: Sequence[str],
     batch_block: bool,
-    bug_diagnostics: Sequence[dict[str, Any]],
-    expected_sha: str,
 ) -> ApprovalGateDecision:
     rejected_approvals: list[OwnerApproval] = []
     for owner in required_all:
@@ -254,40 +348,11 @@ def _build_rejected_decision(
             rejected_approvals.extend(all_by_owner[owner])
         elif owner in by_owner:
             rejected_approvals.append(by_owner[owner])
-    decision_approvals = tuple(rejected_approvals) if rejected_approvals else tuple(by_owner.values())
-    if conflict_owners:
-        return ApprovalGateDecision(
-            approved=False,
-            reason=f"Conflicting approvals across comments/sessions for owner(s): {', '.join(sorted(set(conflict_owners)))} (Fail-Closed)",
-            rejected_owners=tuple(rejected_owners),
-            rejected_prs=tuple(sorted(rejected_prs)),
-            approvals=decision_approvals,
-            batch_block=True,
-            verdict=VERDICT_UNKNOWN,
-            verdict_classification=VERDICT_CLASSIFICATION_BUG,
-            bug_diagnostics=tuple(bug_diagnostics),
-        )
-    if not rejected_prs and not batch_block:
-        reason = f"Release rejected by owner(s): {', '.join(rejected_owners)} without rejected_prs or batch_block (Fail-Closed)"
-        return ApprovalGateDecision(
-            approved=False,
-            reason=reason,
-            rejected_owners=tuple(rejected_owners),
-            rejected_prs=(),
-            approvals=decision_approvals,
-            batch_block=False,
-            verdict=VERDICT_UNKNOWN,
-            verdict_classification=VERDICT_CLASSIFICATION_BUG,
-            bug_diagnostics=(
-                build_unknown_bug_diagnostic(
-                    owner=",".join(rejected_owners),
-                    reason=reason,
-                    release_sha=expected_sha,
-                    phase="gate_verify",
-                    bug_code="malformed_approval_block",
-                ),
-            ),
-        )
+    decision_approvals = (
+        tuple(rejected_approvals)
+        if rejected_approvals
+        else tuple(by_owner[o] for o in required_all if o in by_owner)
+    )
     return ApprovalGateDecision(
         approved=False,
         reason=f"Release rejected by owner(s): {', '.join(rejected_owners)}",
@@ -297,6 +362,40 @@ def _build_rejected_decision(
         batch_block=batch_block,
         verdict=VERDICT_REJECT,
         verdict_classification=VERDICT_CLASSIFICATION_BUSINESS_REJECT,
+    )
+
+
+def _build_binding_bug_decision(
+    owner: str,
+    reason: str,
+    session_id: str,
+    expected_sha: str,
+    by_owner: dict[str, OwnerApproval],
+    required_all: Sequence[str] | None = None,
+) -> ApprovalGateDecision:
+    scoped_approvals = (
+        tuple(by_owner[o] for o in required_all if o in by_owner)
+        if required_all is not None
+        else tuple(by_owner.values())
+    )
+    return ApprovalGateDecision(
+        approved=False,
+        reason=reason,
+        unknown_owners=(owner,),
+        rejected_owners=(),
+        approvals=scoped_approvals,
+        verdict=VERDICT_UNKNOWN,
+        verdict_classification=VERDICT_CLASSIFICATION_BUG,
+        bug_diagnostics=(
+            build_unknown_bug_diagnostic(
+                owner=owner,
+                reason=reason,
+                session_id=session_id,
+                release_sha=expected_sha,
+                phase="gate_verify",
+                bug_code=BUG_CODE_BINDING_PROTOCOL_ERROR,
+            ),
+        ),
     )
 
 
@@ -310,8 +409,9 @@ def verify_all_owner_approvals(
 ) -> ApprovalGateDecision:
     """Verify every required B-I owner + Chief Owner A approved with distinct sessions (Fail-Closed tri-state)."""
     required_all = [o.upper() for o in required_module_owners] + [chief_owner.upper()]
+    required_set = frozenset(required_all)
     all_by_owner, by_owner, conflict_owners, conflict_rejected_prs = _group_approvals_by_owner(
-        approvals, expected_sha
+        approvals, expected_sha, required_owners=required_set
     )
     missing = [o for o in required_all if o not in by_owner]
     rejected_owners: list[str] = []
@@ -338,19 +438,11 @@ def verify_all_owner_approvals(
                         bug_code=it.bug_code or None,
                     )
                 )
-            for it in owner_items:
-                if classify_verdict(it.verdict)[0] == VERDICT_REJECT:
-                    if owner not in rejected_owners:
-                        rejected_owners.append(owner)
-                    rejected_prs.update(it.rejected_prs)
-                    if getattr(it, "batch_block", False):
-                        batch_block = True
             continue
         if owner in conflict_owners:
-            rejected_owners.append(owner)
+            unknown_owners.append(owner)
             rejected_prs.update(conflict_rejected_prs)
-            if any(getattr(it, "batch_block", False) for it in owner_items):
-                batch_block = True
+            batch_block = True
             bug_diagnostics.append(
                 build_unknown_bug_diagnostic(
                     owner=owner,
@@ -358,7 +450,7 @@ def verify_all_owner_approvals(
                     session_id=by_owner[owner].session_id if owner in by_owner else None,
                     release_sha=expected_sha,
                     phase="gate_verify",
-                    bug_code="conflicting_verdict_declaration",
+                    bug_code=BUG_CODE_CONFLICTING_VERDICT,
                 )
             )
             continue
@@ -366,62 +458,56 @@ def verify_all_owner_approvals(
         if item is None:
             continue
         owner_items = owner_items or [item]
-        if classify_verdict(item.verdict)[0] == VERDICT_REJECT:
-            rejected_owners.append(owner)
-            for it in owner_items:
-                rejected_prs.update(it.rejected_prs)
-                if getattr(it, "batch_block", False):
-                    batch_block = True
-            continue
         for it in owner_items:
-            for sid in _approval_session_ids(it):
-                if sid.lower() in forbidden:
+            sids = _approval_session_ids(it)
+            if not sids:
+                reason = f"Owner {owner} missing non-empty session_id (Fail-Closed)"
+                return _build_binding_bug_decision(owner, reason, "", expected_sha, by_owner, required_all)
+            for sid in sids:
+                sid_l = sid.lower()
+                if sid_l in forbidden:
                     reason = f"Owner {owner} session {sid!r} collides with PR worker session"
-                    return ApprovalGateDecision(
-                        approved=False,
-                        reason=reason,
-                        rejected_owners=(owner,),
-                        approvals=tuple(by_owner.values()),
-                        verdict=VERDICT_UNKNOWN,
-                        verdict_classification=VERDICT_CLASSIFICATION_BUG,
-                        bug_diagnostics=(
-                            build_unknown_bug_diagnostic(
-                                owner=owner,
-                                reason=reason,
-                                session_id=sid,
-                                release_sha=expected_sha,
-                                phase="gate_verify",
-                                bug_code="binding_protocol_error",
-                            ),
-                        ),
+                    return _build_binding_bug_decision(owner, reason, sid, expected_sha, by_owner, required_all)
+                if sid_l in used_sessions:
+                    reason = f"Owner {owner} reused approval session {sid!r}"
+                    return _build_binding_bug_decision(owner, reason, sid, expected_sha, by_owner, required_all)
+        used_sessions.update(sid.lower() for it in owner_items for sid in _approval_session_ids(it))
+        if classify_verdict(item.verdict)[0] == VERDICT_REJECT:
+            owner_rejected_prs: set[int] = set()
+            owner_batch_block = False
+            empty_scope_item: OwnerApproval | None = None
+            for it in owner_items:
+                it_batch_block = bool(getattr(it, "batch_block", False))
+                if not it.rejected_prs and not it_batch_block:
+                    empty_scope_item = empty_scope_item or it
+                owner_rejected_prs.update(it.rejected_prs)
+                if it_batch_block:
+                    owner_batch_block = True
+            if empty_scope_item is not None or (not owner_rejected_prs and not owner_batch_block):
+                unknown_owners.append(owner)
+                bug_diagnostics.append(
+                    build_unknown_bug_diagnostic(
+                        owner=owner,
+                        reason=f"Release rejected by owner {owner} without rejected_prs or batch_block (Fail-Closed)",
+                        session_id=(empty_scope_item or item).session_id,
+                        release_sha=expected_sha,
+                        phase="gate_verify",
+                        bug_code=BUG_CODE_MALFORMED_APPROVAL_BLOCK,
                     )
-        item_sids = _approval_session_ids(item)
-        for sid in item_sids:
-            if sid.lower() in used_sessions:
-                reason = f"Owner {owner} reused approval session {sid!r}"
-                return ApprovalGateDecision(
-                    approved=False,
-                    reason=reason,
-                    rejected_owners=(owner,),
-                    approvals=tuple(by_owner.values()),
-                    verdict=VERDICT_UNKNOWN,
-                    verdict_classification=VERDICT_CLASSIFICATION_BUG,
-                    bug_diagnostics=(
-                        build_unknown_bug_diagnostic(
-                            owner=owner,
-                            reason=reason,
-                            session_id=sid,
-                            release_sha=expected_sha,
-                            phase="gate_verify",
-                            bug_code="binding_protocol_error",
-                        ),
-                    ),
                 )
-        used_sessions.update(sid.lower() for sid in item_sids)
+                continue
+            rejected_owners.append(owner)
+            rejected_prs.update(owner_rejected_prs)
+            if owner_batch_block:
+                batch_block = True
+            continue
 
     if unknown_owners:
         decision_approvals_list = [it for o in required_all if o in all_by_owner for it in all_by_owner[o]]
-        reason = f"System/protocol BUG (verdict=UNKNOWN) from owner(s): {', '.join(unknown_owners)} (Fail-Closed)"
+        if conflict_owners and set(unknown_owners) <= set(conflict_owners):
+            reason = f"Conflicting approvals across comments/sessions for owner(s): {', '.join(sorted(set(conflict_owners)))} (Fail-Closed)"
+        else:
+            reason = f"System/protocol BUG (verdict=UNKNOWN) from owner(s): {', '.join(unknown_owners)} (Fail-Closed)"
         if rejected_owners:
             reason += f"; business REJECT from owner(s): {', '.join(rejected_owners)}"
         return ApprovalGateDecision(
@@ -430,12 +516,52 @@ def verify_all_owner_approvals(
             missing_owners=tuple(missing),
             rejected_owners=tuple(rejected_owners),
             rejected_prs=tuple(sorted(rejected_prs)),
-            approvals=tuple(decision_approvals_list) if decision_approvals_list else tuple(by_owner.values()),
+            approvals=(
+                tuple(decision_approvals_list)
+                if decision_approvals_list
+                else tuple(by_owner[o] for o in required_all if o in by_owner)
+            ),
             batch_block=batch_block,
             unknown_owners=tuple(unknown_owners),
             verdict=VERDICT_UNKNOWN,
             verdict_classification=VERDICT_CLASSIFICATION_BUG,
             bug_diagnostics=tuple(bug_diagnostics),
+        )
+
+    # Stage-1 short-circuit: when all Stage-1 module owners responded and at least one
+    # returned a valid business REJECT, Stage-2 chief_owner is intentionally not dispatched.
+    # Any other missing required owner (e.g. a missing Stage-1 module owner, or missing
+    # chief_owner with no rejection) is a Fail-Closed protocol BUG (verdict=UNKNOWN).
+    is_stage1_reject_short_circuit = bool(rejected_owners) and set(missing) == {chief_owner.upper()}
+    if missing and not is_stage1_reject_short_circuit:
+        decision_approvals_list = [it for o in required_all if o in all_by_owner for it in all_by_owner[o]]
+        reason = f"Missing required release approval(s): {', '.join(missing)}"
+        if rejected_owners:
+            reason += f"; business REJECT from owner(s): {', '.join(rejected_owners)}"
+        return ApprovalGateDecision(
+            approved=False,
+            reason=reason,
+            missing_owners=tuple(missing),
+            rejected_owners=tuple(rejected_owners),
+            rejected_prs=tuple(sorted(rejected_prs)),
+            approvals=(
+                tuple(decision_approvals_list)
+                if decision_approvals_list
+                else tuple(by_owner[o] for o in required_all if o in by_owner)
+            ),
+            batch_block=batch_block,
+            verdict=VERDICT_UNKNOWN,
+            verdict_classification=VERDICT_CLASSIFICATION_BUG,
+            bug_diagnostics=tuple(
+                build_unknown_bug_diagnostic(
+                    owner=o,
+                    reason=f"Owner {o}: missing required release approval",
+                    release_sha=expected_sha,
+                    phase="gate_verify",
+                    bug_code=BUG_CODE_MISSING_APPROVAL_BLOCK,
+                )
+                for o in missing
+            ),
         )
 
     if rejected_owners:
@@ -445,30 +571,7 @@ def verify_all_owner_approvals(
             by_owner=by_owner,
             rejected_owners=rejected_owners,
             rejected_prs=rejected_prs,
-            conflict_owners=conflict_owners,
             batch_block=batch_block,
-            bug_diagnostics=bug_diagnostics,
-            expected_sha=expected_sha,
-        )
-
-    if missing:
-        return ApprovalGateDecision(
-            approved=False,
-            reason=f"Missing required release approval(s): {', '.join(missing)}",
-            missing_owners=tuple(missing),
-            approvals=tuple(by_owner.values()),
-            verdict=VERDICT_UNKNOWN,
-            verdict_classification=VERDICT_CLASSIFICATION_BUG,
-            bug_diagnostics=tuple(
-                build_unknown_bug_diagnostic(
-                    owner=o,
-                    reason=f"Owner {o}: missing required release approval",
-                    release_sha=expected_sha,
-                    phase="gate_verify",
-                    bug_code="missing_approval_block",
-                )
-                for o in missing
-            ),
         )
 
     return ApprovalGateDecision(
@@ -509,3 +612,36 @@ def approval_decision_result_fields(approval_decision: Any) -> dict[str, Any]:
         "approval_is_bug": bool(getattr(approval_decision, "is_bug", False)),
         "approval_bug_diagnostics": list(getattr(approval_decision, "bug_diagnostics", ()) or ()),
     }
+
+try:
+    from scripts.ci._release_approval_body_conflict import (
+        _OWNER_BODY_CONFLICT_RE,
+        _OWNER_BODY_CONFLICT_RAW_RE,
+        _OWNER_JSON_CONFLICT_RE,
+        _OWNER_VERDICT_LINE_CONFLICT_RE,
+        _UNANCHORED_VERDICT_CONFLICT_RE,
+        _has_outside_backtick_verdict_line_conflict,
+        _has_owner_body_conflict,
+        _has_unclosed_html_tag_conflict,
+        _normalize_conflict_text,
+        _strip_outside_line_prefix,
+        _strip_safe_html_inline_tags,
+        _summary_has_body_conflict,
+        has_outside_body_rejection_conflict,
+    )
+except ImportError:
+    from _release_approval_body_conflict import (  # type: ignore[no-redef]
+        _OWNER_BODY_CONFLICT_RE,
+        _OWNER_BODY_CONFLICT_RAW_RE,
+        _OWNER_JSON_CONFLICT_RE,
+        _OWNER_VERDICT_LINE_CONFLICT_RE,
+        _UNANCHORED_VERDICT_CONFLICT_RE,
+        _has_outside_backtick_verdict_line_conflict,
+        _has_owner_body_conflict,
+        _has_unclosed_html_tag_conflict,
+        _normalize_conflict_text,
+        _strip_outside_line_prefix,
+        _strip_safe_html_inline_tags,
+        _summary_has_body_conflict,
+        has_outside_body_rejection_conflict,
+    )
