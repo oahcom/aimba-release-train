@@ -10,8 +10,9 @@ import hashlib
 import json
 import re
 import subprocess
+import time
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 try:
     from scripts.ci.release_approval_roster import (
@@ -80,17 +81,47 @@ def normalize_repo_id(repo: Optional[str]) -> Optional[str]:
     return raw
 
 
-def _resolve_repo_id_from_git_remote(repo_root: Path) -> Optional[str]:
+def _remaining_timeout(
+    default_timeout: float,
+    deadline_monotonic: Optional[float],
+    *,
+    clock_fn: Callable[[], float] = time.monotonic,
+    context: str = "git subprocess",
+) -> float:
+    if deadline_monotonic is None:
+        return float(default_timeout)
+    remaining = deadline_monotonic - clock_fn()
+    if remaining <= 0.0:
+        raise TimeoutError(f"deadline reached before {context}")
+    return min(float(default_timeout), remaining)
+
+
+def _resolve_repo_id_from_git_remote(
+    repo_root: Path,
+    *,
+    timeout: float = 10.0,
+    deadline_monotonic: Optional[float] = None,
+    clock_fn: Callable[[], float] = time.monotonic,
+) -> Optional[str]:
     """Resolve normalized `owner/repo` from git remote `origin` (returns None on failure)."""
+    eff_timeout = _remaining_timeout(
+        timeout, deadline_monotonic, clock_fn=clock_fn, context="git config remote.origin.url"
+    )
     try:
         proc = subprocess.run(
             ["git", "config", "--get", "remote.origin.url"],
             cwd=str(repo_root),
             capture_output=True,
             text=True,
-            timeout=10,
+            timeout=eff_timeout,
             check=False,
         )
+    except subprocess.TimeoutExpired as exc:
+        if deadline_monotonic is not None:
+            raise TimeoutError("deadline reached during git config remote.origin.url") from exc
+        return None
+    except TimeoutError:
+        raise
     except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
         return None
     if proc.returncode != 0:
@@ -106,21 +137,34 @@ def collect_git_raw_diff_entries(
     repo_root: Path,
     base_sha: str,
     release_sha: str,
+    *,
+    timeout: float = 60.0,
+    deadline_monotonic: Optional[float] = None,
+    clock_fn: Callable[[], float] = time.monotonic,
 ) -> Optional[Dict[str, RawDiffEntry]]:
     """Run `git diff --raw --no-abbrev --no-renames -z` once for a validated 40-hex commit range."""
     b_sha = str(base_sha or "").strip().lower()
     r_sha = str(release_sha or "").strip().lower()
     if not (_HEX40_RE.fullmatch(b_sha) and _HEX40_RE.fullmatch(r_sha)) or b_sha == r_sha:
         return None
+    eff_timeout = _remaining_timeout(
+        timeout, deadline_monotonic, clock_fn=clock_fn, context="git diff --raw"
+    )
     try:
         proc = subprocess.run(
             ["git", "-c", "core.quotePath=false", "diff", "--raw", "--no-abbrev", "--no-renames", "-z", b_sha, r_sha],
             cwd=str(repo_root),
             capture_output=True,
             text=True,
-            timeout=60,
+            timeout=eff_timeout,
             check=False,
         )
+    except subprocess.TimeoutExpired as exc:
+        if deadline_monotonic is not None:
+            raise TimeoutError("deadline reached during git diff --raw") from exc
+        return None
+    except TimeoutError:
+        raise
     except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
         return None
     if proc.returncode != 0:
@@ -168,6 +212,8 @@ def compute_owner_domain_scope_fingerprint(
     changed_files: Optional[Sequence[str]] = None,
     repo: Optional[str] = None,
     raw_diff_entries: Optional[Mapping[str, RawDiffEntry]] = None,
+    deadline_monotonic: Optional[float] = None,
+    clock_fn: Callable[[], float] = time.monotonic,
 ) -> Optional[str]:
     """Compute exact git tree/blob fingerprint for a non-chief Stage 1 Owner's full domain scope.
 
@@ -183,13 +229,19 @@ def compute_owner_domain_scope_fingerprint(
     r_sha = str(release_sha or "").strip().lower()
     if not (_HEX40_RE.fullmatch(b_sha) and _HEX40_RE.fullmatch(r_sha)) or b_sha == r_sha:
         return None
-    norm_repo = normalize_repo_id(repo) if repo is not None else _resolve_repo_id_from_git_remote(repo_root)
+    norm_repo = (
+        normalize_repo_id(repo)
+        if repo is not None
+        else _resolve_repo_id_from_git_remote(repo_root, deadline_monotonic=deadline_monotonic, clock_fn=clock_fn)
+    )
     if norm_repo is None:
         return None
     entries_by_path = (
         raw_diff_entries
         if raw_diff_entries is not None
-        else collect_git_raw_diff_entries(repo_root, b_sha, r_sha)
+        else collect_git_raw_diff_entries(
+            repo_root, b_sha, r_sha, deadline_monotonic=deadline_monotonic, clock_fn=clock_fn
+        )
     )
     if entries_by_path is None:
         return None

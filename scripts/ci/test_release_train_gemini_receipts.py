@@ -111,13 +111,16 @@ class TestGeminiBridgeSafeFailoverContract(unittest.TestCase):
         ):
             with self.subTest(unsafe_502_body=body):
                 self.assertFalse(gr._is_safe_failover_exception(_http_err(502, body, "Bad Gateway")))
+        for body in (b'{"ok":false,"error":"busy"}', None, b"Service Temporarily Unavailable"):
+            with self.subTest(unsafe_503_body=body):
+                self.assertFalse(gr._is_safe_failover_exception(_http_err(503, body, "Service Unavailable")))
 
-        # 3) HTTP 429 and non-timeout 503 (including mocked fp=None) ARE safe failover
+        # 3) HTTP 429 and explicit GEMINI_CLIENTS_BUSY 503 ARE safe failover
         for exc in (
             _http_err(429, b'{"ok":false,"error":"rate limited"}', "Too Many Requests"),
             _http_err(429, None, "Too Many Requests"),
-            _http_err(503, b'{"ok":false,"error":"busy"}', "Service Unavailable"),
-            _http_err(503, None, "Service Unavailable"),
+            _http_err(503, b'{"ok":false,"errorCode":"GEMINI_CLIENTS_BUSY","error":"busy"}', "Service Unavailable"),
+            _http_err(503, b'{"ok":false,"code":"GEMINI_CLIENTS_BUSY","error":"busy"}', "Service Unavailable"),
             ConnectionRefusedError("connection refused"),
             urllib.error.URLError(ConnectionRefusedError("connection refused")),
             RuntimeError("HTTP 429 Too Many Requests"),
@@ -147,11 +150,11 @@ class TestGeminiBridgeSafeFailoverContract(unittest.TestCase):
 
         valid_reply = self.valid_reply
 
-        # 1) Safe pre-dispatch 502 (EXTENSION_DISCONNECTED), 429, and non-timeout 503 -> fail over to :3392
+        # 1) Safe pre-dispatch 502 (EXTENSION_DISCONNECTED), 429, and explicit GEMINI_CLIENTS_BUSY 503 -> fail over to :3392
         for code, body, reason in (
             (502, b'{"ok":false,"errorCode":"EXTENSION_DISCONNECTED","error":"extension offline"}', "Bad Gateway"),
             (429, b'{"ok":false,"error":"rate limited"}', "Too Many Requests"),
-            (503, b'{"ok":false,"error":"temporarily busy"}', "Service Unavailable"),
+            (503, b'{"ok":false,"errorCode":"GEMINI_CLIENTS_BUSY","error":"temporarily busy"}', "Service Unavailable"),
         ):
             tried_safe: list[str] = []
 

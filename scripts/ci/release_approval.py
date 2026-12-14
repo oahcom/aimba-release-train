@@ -21,10 +21,11 @@ import json
 import os
 import re
 import subprocess
+import time
 import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 try:
     from scripts.ci.release_approval_roster import (
@@ -182,20 +183,32 @@ def _validate_repo_relative_path(raw_path: str, *, repo_root: Path | None = None
     return rel
 
 
-def _read_repo_file(repo_root: Path, rel_path: str, *, trusted_ref: str | None = None) -> str:
+def _read_repo_file(
+    repo_root: Path, rel_path: str, *, trusted_ref: str | None = None,
+    timeout: float | None = None, deadline_monotonic: float | None = None,
+    clock_fn: Callable[[], float] = time.monotonic,
+) -> str:
     """Read a repository file from a trusted Git ref (preferred) or confined working tree."""
     if trusted_ref is not None:
         ref = trusted_ref.strip()
         if not ref or ref.startswith("-"):
             raise ValueError(f"Invalid trusted Git ref: {trusted_ref!r}")
         clean_rel = _validate_repo_relative_path(rel_path)
-        proc = subprocess.run(
-            ["git", "show", f"{ref}:{clean_rel.as_posix()}"],
-            cwd=str(repo_root),
-            capture_output=True,
-            text=True,
-            check=True,
-        )
+        effective_timeout: float | None = timeout
+        if deadline_monotonic is not None:
+            remaining = deadline_monotonic - clock_fn()
+            if remaining <= 0.0:
+                raise TimeoutError(f"deadline reached before git show {clean_rel.as_posix()}")
+            effective_timeout = remaining if effective_timeout is None else min(float(effective_timeout), remaining)
+        run_kw: dict[str, Any] = {"cwd": str(repo_root), "capture_output": True, "text": True, "check": True}
+        if effective_timeout is not None:
+            run_kw["timeout"] = effective_timeout
+        try:
+            proc = subprocess.run(["git", "show", f"{ref}:{clean_rel.as_posix()}"], **run_kw)
+        except subprocess.TimeoutExpired as exc:
+            if deadline_monotonic is not None:
+                raise TimeoutError(f"deadline reached during git show {clean_rel.as_posix()}") from exc
+            raise
         return proc.stdout
     clean_rel = _validate_repo_relative_path(rel_path, repo_root=repo_root)
     target = repo_root / clean_rel
@@ -240,12 +253,11 @@ def load_release_owners(config_path: Path = DEFAULT_CONFIG_PATH) -> dict[str, An
 
 
 def load_release_owners_from_git(
-    repo_root: Path,
-    ref: str,
-    rel_path: str = "scripts/ci/config/release-owners.json",
+    repo_root: Path, ref: str, rel_path: str = "scripts/ci/config/release-owners.json",
+    *, deadline_monotonic: float | None = None, clock_fn: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
     """Load release-owners.json strictly from a trusted Git ref (e.g. main_sha)."""
-    raw = _read_repo_file(repo_root, rel_path, trusted_ref=ref)
+    raw = _read_repo_file(repo_root, rel_path, trusted_ref=ref, deadline_monotonic=deadline_monotonic, clock_fn=clock_fn)
     data = json.loads(raw)
     return _validate_release_owners_config(data, f"{ref}:{rel_path}")
 
@@ -282,6 +294,8 @@ def build_owner_review_prompt(
     slim_prompt: bool = False,
     domain_scope_fingerprint: str | None = None,
     repo: str | None = None,
+    deadline_monotonic: float | None = None,
+    clock_fn: Callable[[], float] = time.monotonic,
 ) -> str:
     """Build a self-contained cold-start ChatGPT prompt prepending Global Contract v2 and the owner baseline prompt.
 
@@ -299,17 +313,13 @@ def build_owner_review_prompt(
     spec = config["owners"][owner_id]
     explicit_global_path = config.get("global_contract_path")
     if explicit_global_path is not None:
-        global_contract = _read_repo_file(
-            repo_root, str(explicit_global_path), trusted_ref=trusted_ref
-        ).strip()
+        global_contract = _read_repo_file(repo_root, str(explicit_global_path), trusted_ref=trusted_ref, deadline_monotonic=deadline_monotonic, clock_fn=clock_fn).strip()
     else:
         try:
-            global_contract = _read_repo_file(
-                repo_root, DEFAULT_GLOBAL_CONTRACT_PATH, trusted_ref=trusted_ref
-            ).strip()
+            global_contract = _read_repo_file(repo_root, DEFAULT_GLOBAL_CONTRACT_PATH, trusted_ref=trusted_ref, deadline_monotonic=deadline_monotonic, clock_fn=clock_fn).strip()
         except (FileNotFoundError, subprocess.CalledProcessError):
             global_contract = _GLOBAL_CONTRACT_V2_FALLBACK
-    baseline_prompt = extract_zh_owner_prompt(_read_repo_file(repo_root, spec["prompt_path"], trusted_ref=trusted_ref).strip())
+    baseline_prompt = extract_zh_owner_prompt(_read_repo_file(repo_root, spec["prompt_path"], trusted_ref=trusted_ref, deadline_monotonic=deadline_monotonic, clock_fn=clock_fn).strip())
 
     role = spec["role"]
     is_chief = bool(spec.get("is_chief_owner"))
