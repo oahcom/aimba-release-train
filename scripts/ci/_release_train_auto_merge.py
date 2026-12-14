@@ -91,7 +91,7 @@ from scripts.ci.release_train_selection import (
 
 _LIVE_PR_JSON_FIELDS = (
     "number,title,body,state,isDraft,mergeable,mergeStateStatus,"
-    "baseRefName,baseRefOid,headRefOid,createdAt,isCrossRepository,labels"
+    "baseRefName,baseRefOid,headRefOid,createdAt,isCrossRepository,labels,reviewDecision"
 )
 _EXTRA_TRANSIENT_RE = re.compile(r"(?:cooldown|socket\s+hang\s+up|\b408\b)", re.IGNORECASE)
 _FALSE_VALUES = frozenset({"0", "false", "no", "off"})
@@ -369,6 +369,10 @@ def _validate_live_pr_state(
     mergeable_ok = (mergeable is True) or (isinstance(mergeable, str) and mergeable.strip().upper() == "MERGEABLE")
     if not mergeable_ok:
         return f"PR is not MERGEABLE (mergeable={mergeable!r})"
+
+    review_decision = str(pr.get("reviewDecision") or "").strip().upper()
+    if review_decision == "CHANGES_REQUESTED":
+        return "PR reviewDecision is 'CHANGES_REQUESTED'"
 
     merge_state = str(pr.get("mergeStateStatus") or pr.get("mergeable_state") or "").strip().upper()
     if merge_state != "CLEAN":

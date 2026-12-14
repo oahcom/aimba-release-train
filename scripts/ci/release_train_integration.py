@@ -21,6 +21,7 @@ except ImportError:  # pragma: no cover
     import _release_train_integration_sync as _int_sync  # type: ignore[no-redef]
 
 from release_train_git_utils import merge_tree_conflicts as _merge_tree_conflicts, replay_verified_commits
+from release_train_common import extract_pr_comment_bodies
 
 _is_strict_int = _int_helpers._is_strict_int
 _parse_release_branch_date = _int_helpers._parse_release_branch_date
@@ -147,7 +148,10 @@ _BLOCKING_INTEGRATED_LABELS = frozenset({
     "release-train-ejected",
     "do-not-merge",
     "needs-owner-triage",
+    "owner-reject",
+    "owner-rejected",
 })
+_OWNER_REJECT_ISOLATION_MARKER = "<!-- aimba-owner-reject-isolation:"
 
 
 def _has_blocking_label(meta: Any) -> bool:
@@ -162,6 +166,19 @@ def _has_blocking_label(meta: Any) -> bool:
         if isinstance(name, str) and name.strip() in _BLOCKING_INTEGRATED_LABELS:
             return True
     return False
+
+
+def _has_owner_reject_isolation_comment(meta: Any) -> bool:
+    """Return True if PR metadata carries an aimba-owner-reject-isolation comment."""
+    if not isinstance(meta, Mapping):
+        return False
+    raw_comments = meta.get("comments")
+    if isinstance(raw_comments, Mapping):
+        raw_comments = raw_comments.get("nodes") or ()
+        bodies = extract_pr_comment_bodies({"comments": raw_comments})
+    else:
+        bodies = extract_pr_comment_bodies(meta)
+    return any(_OWNER_REJECT_ISOLATION_MARKER in body for body in bodies)
 
 
 def _is_allowed_integration_base(base_ref: Any, integration_branch: str) -> Tuple[bool, bool]:
@@ -452,7 +469,7 @@ def audit_integrated_commits(
             merge_sha = str(merge_obj.get("oid") or "")
             record["pr_meta"] = meta
 
-            if _has_blocking_label(meta):
+            if _has_blocking_label(meta) or _has_owner_reject_isolation_comment(meta):
                 continue
 
             verify_meta = dict(meta) if isinstance(meta, Mapping) else meta

@@ -53,7 +53,14 @@ REQUIRED_CHECKS: Tuple[str, ...] = (
 
 READY_LABEL = "ready-for-release"
 EJECTED_LABEL = "release-ejected"
-BLOCKING_LABELS = (EJECTED_LABEL, "release-train-ejected", "do-not-merge", "needs-owner-triage")
+BLOCKING_LABELS = (
+    EJECTED_LABEL,
+    "release-train-ejected",
+    "do-not-merge",
+    "needs-owner-triage",
+    "owner-reject",
+    "owner-rejected",
+)
 REQUIRED_CHECKS_APP_ID = 15368
 
 CST = timezone(timedelta(hours=8))
