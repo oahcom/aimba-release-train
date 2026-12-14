@@ -24,11 +24,37 @@ try:
     from scripts.ci.release_train_signal_guard import RunCancelledError, get_active_signal_guard
     from scripts.ci.release_train_split_config import SplitExecutionConfig, load_split_execution_config
     from scripts.ci.release_train_worktree_pool import CleanupWAL, resolve_pending_cleanup_dir
+    from scripts.ci._release_train_integrated_conflict_guard import (
+        INTEGRATED_CONFLICT_ESCALATION_THRESHOLD,
+        NEEDS_OWNER_TRIAGE_LABEL,
+        _DEFAULT_INTEGRATED_CONFLICT_STATE_FILENAME,
+        _DEFAULT_PERSISTENT_STATE_DIR,
+        _conflict_detail_fingerprint,
+        _default_conflict_state_path,
+        _eject_integrated_pr,
+        _escalate_repeated_integrated_conflict,
+        _invoke_integrated_eject,
+        _record_integrated_conflict_hit,
+        _resolve_integrated_conflict_escalation_threshold,
+    )
 except ImportError:  # pragma: no cover
     from gh_transient_retry import RateLimitExceededError  # type: ignore[no-redef]
     from release_train_signal_guard import RunCancelledError, get_active_signal_guard  # type: ignore[no-redef]
     from release_train_split_config import SplitExecutionConfig, load_split_execution_config  # type: ignore[no-redef]
     from release_train_worktree_pool import CleanupWAL, resolve_pending_cleanup_dir  # type: ignore[no-redef]
+    from _release_train_integrated_conflict_guard import (  # type: ignore[no-redef]
+        INTEGRATED_CONFLICT_ESCALATION_THRESHOLD,
+        NEEDS_OWNER_TRIAGE_LABEL,
+        _DEFAULT_INTEGRATED_CONFLICT_STATE_FILENAME,
+        _DEFAULT_PERSISTENT_STATE_DIR,
+        _conflict_detail_fingerprint,
+        _default_conflict_state_path,
+        _eject_integrated_pr,
+        _escalate_repeated_integrated_conflict,
+        _invoke_integrated_eject,
+        _record_integrated_conflict_hit,
+        _resolve_integrated_conflict_escalation_threshold,
+    )
 
 
 def promote_approved_candidates(
@@ -564,208 +590,6 @@ def _eject_surviving_pr(gh: Any, pr_number: int, reason: str) -> None:
         gh.eject_pr(pr_number, f"Isolated out of decoupled promotion batch ({reason})")
     except Exception as eject_exc:
         print(f"WARNING: failed to eject isolated PR #{pr_number}: {type(eject_exc).__name__}: {eject_exc}", file=sys.stderr)
-
-
-def _invoke_integrated_eject(eject_fn: Callable[..., Any], pr_number: int, reason_text: str) -> None:
-    try:
-        eject_fn(pr_number, reason_text, is_integrated=True)
-    except TypeError:
-        eject_fn(pr_number, reason_text)
-
-
-NEEDS_OWNER_TRIAGE_LABEL = "needs-owner-triage"
-INTEGRATED_CONFLICT_ESCALATION_THRESHOLD = 2
-_DEFAULT_INTEGRATED_CONFLICT_STATE_FILENAME = "integrated_conflict_replay_state.json"
-_DEFAULT_PERSISTENT_STATE_DIR = "/var/lib/aimba-release-train"
-
-
-def _conflict_detail_fingerprint(raw_reason: Any) -> str:
-    normalized = " ".join(str(raw_reason or "").strip().split())
-    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:16]
-
-
-def _default_conflict_state_path(
-    conflict_state_path: Optional[Path] = None,
-    *,
-    lock_file: Optional[Union[str, Path]] = None,
-) -> Path:
-    if conflict_state_path is not None:
-        return Path(conflict_state_path)
-    state_dir = (
-        (os.environ.get("AIMBA_RELEASE_TRAIN_STATE_DIR") or "").strip()
-        or (os.environ.get("AIMBA_STATE_DIR") or "").strip()
-    )
-    if state_dir:
-        return Path(state_dir) / _DEFAULT_INTEGRATED_CONFLICT_STATE_FILENAME
-    if lock_file is not None and str(lock_file).strip():
-        return Path(str(lock_file).strip()).parent / _DEFAULT_INTEGRATED_CONFLICT_STATE_FILENAME
-    return Path(_DEFAULT_PERSISTENT_STATE_DIR) / _DEFAULT_INTEGRATED_CONFLICT_STATE_FILENAME
-
-
-def _record_integrated_conflict_hit(
-    state_path: Path,
-    *,
-    pr_number: int,
-    main_sha: str,
-    fingerprint: str,
-    threshold: int = INTEGRATED_CONFLICT_ESCALATION_THRESHOLD,
-) -> Tuple[int, bool]:
-    """Atomically increment consecutive conflict count for (pr_number, main_sha, fingerprint).
-
-    Returns (new_count, newly_escalated). Any change in main_sha or fingerprint resets prior counts.
-    """
-    state_path.parent.mkdir(parents=True, exist_ok=True)
-    data: Dict[str, Any] = {}
-    try:
-        if state_path.exists():
-            loaded = json.loads(state_path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                data = loaded
-    except Exception as exc:
-        print(f"WARNING: failed to read integrated conflict state {state_path}: {type(exc).__name__}: {exc}", file=sys.stderr)
-        data = {}
-
-    pr_key = str(pr_number)
-    prev = data.get(pr_key)
-    if (
-        isinstance(prev, dict)
-        and str(prev.get("main_sha") or "") == main_sha
-        and str(prev.get("fingerprint") or "") == fingerprint
-    ):
-        count = int(prev.get("count") or 0) + 1
-        already_escalated = bool(prev.get("escalated"))
-    else:
-        count = 1
-        already_escalated = False
-
-    should_escalate = count >= threshold
-    newly_escalated = should_escalate and not already_escalated
-    data[pr_key] = {
-        "main_sha": main_sha,
-        "fingerprint": fingerprint,
-        "count": count,
-        "escalated": should_escalate or already_escalated,
-    }
-
-    tmp_fd, tmp_name = tempfile.mkstemp(prefix=".conflict_replay_", suffix=".tmp", dir=str(state_path.parent))
-    try:
-        with os.fdopen(tmp_fd, "w", encoding="utf-8") as fh:
-            json.dump(data, fh, sort_keys=True)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_name, state_path)
-    except Exception:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
-    return count, newly_escalated
-
-
-def _escalate_repeated_integrated_conflict(
-    gh: Any,
-    *,
-    pr_number: int,
-    today_branch: str,
-    main_sha: str,
-    fingerprint: str,
-    count: int,
-    newly_escalated: bool,
-    reason: str,
-) -> None:
-    add_label_fn = getattr(gh, "add_pr_label", None) or getattr(gh, "add_label", None)
-    if callable(add_label_fn):
-        try:
-            add_label_fn(pr_number, NEEDS_OWNER_TRIAGE_LABEL)
-        except Exception as label_exc:
-            print(
-                f"WARNING: failed to add {NEEDS_OWNER_TRIAGE_LABEL} to integrated PR #{pr_number}: "
-                f"{type(label_exc).__name__}: {label_exc}",
-                file=sys.stderr,
-            )
-    else:
-        print(
-            f"WARNING: gh client lacks add_pr_label/add_label; cannot add {NEEDS_OWNER_TRIAGE_LABEL} "
-            f"to integrated PR #{pr_number} (count={count}, main_sha={main_sha}, fp={fingerprint})",
-            file=sys.stderr,
-        )
-
-    if newly_escalated:
-        comment_fn = getattr(gh, "comment_pr", None)
-        if callable(comment_fn):
-            try:
-                comment_fn(
-                    pr_number,
-                    (
-                        f"**[Release Train Conflict Escalation]** Integrated PR #{pr_number} hit consecutive "
-                        f"`merge_back_conflict_with_release_branch` {count} times against `main@{main_sha or 'unknown'}` "
-                        f"(branch `{today_branch}`, fingerprint `{fingerprint}`). Added `{NEEDS_OWNER_TRIAGE_LABEL}` "
-                        f"to break infinite replay loop until resolved.\n\nReason: {reason}"
-                    ),
-                )
-            except Exception as comment_exc:
-                print(
-                    f"WARNING: failed to post triage comment for integrated PR #{pr_number}: "
-                    f"{type(comment_exc).__name__}: {comment_exc}",
-                    file=sys.stderr,
-                )
-
-
-def _eject_integrated_pr(
-    gh: Any,
-    pr_number: int,
-    today_branch: str,
-    raw_reason: Any,
-    reason: str,
-    stage: str = "",
-    *,
-    main_sha: str = "",
-    conflict_state_path: Optional[Path] = None,
-    lock_file: Optional[Union[str, Path]] = None,
-) -> None:
-    if stage == "owner_reject_cascade":
-        print(f"WARNING: deferring integrated PR #{pr_number} without release-ejected label ({reason})", file=sys.stderr)
-        return
-    if "merge_back_conflict_with_release_branch" in str(raw_reason or ""):
-        fp = _conflict_detail_fingerprint(raw_reason)
-        state_file = _default_conflict_state_path(conflict_state_path, lock_file=lock_file)
-        try:
-            count, newly_escalated = _record_integrated_conflict_hit(
-                state_file, pr_number=pr_number, main_sha=str(main_sha or ""), fingerprint=fp,
-            )
-        except Exception as state_exc:
-            print(
-                f"WARNING: failed to persist conflict replay count for PR #{pr_number}: "
-                f"{type(state_exc).__name__}: {state_exc}; deferring without label",
-                file=sys.stderr,
-            )
-            return
-        if count < INTEGRATED_CONFLICT_ESCALATION_THRESHOLD:
-            print(
-                f"WARNING: deferring integrated PR #{pr_number} without release-ejected label "
-                f"(conflict_count={count}/{INTEGRATED_CONFLICT_ESCALATION_THRESHOLD}, main_sha={main_sha}, fp={fp}; {reason})",
-                file=sys.stderr,
-            )
-            return
-        _escalate_repeated_integrated_conflict(
-            gh,
-            pr_number=pr_number,
-            today_branch=today_branch,
-            main_sha=str(main_sha or ""),
-            fingerprint=fp,
-            count=count,
-            newly_escalated=newly_escalated,
-            reason=reason,
-        )
-        return
-    eject_fn = getattr(gh, "eject_pr", None)
-    if not callable(eject_fn):
-        return
-    try:
-        _invoke_integrated_eject(eject_fn, pr_number, f"Failed promotion batch on {today_branch} ({reason})")
-    except Exception as eject_exc:
-        print(f"WARNING: failed to eject integrated PR #{pr_number}: {type(eject_exc).__name__}: {eject_exc}", file=sys.stderr)
 
 
 def _dispatch_ejected_item(
