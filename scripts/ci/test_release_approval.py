@@ -1973,11 +1973,69 @@ class ConflictScanBacktickMaskingTests(unittest.TestCase):
                 self.assertIsNone(parsed_bad)
                 self.assertIn("conflicting rejection phrase", reason_bad)
 
+        # P1-1: colon-at-boundary backtick label fragments must be intercepted in both body and summary
+        for label, bad_bt in (
+            ("p1_1_colon_in_label_blocked", "`Verdict:` BLOCKED"),
+            ("p1_1_colon_in_label_both_bt", "`Verdict:` `BLOCKED`"),
+            ("p1_1_colon_in_label_fail", "`Verdict:` FAIL"),
+            ("p1_1_colon_in_label_hold", "`Verdict:` HOLD"),
+            ("p1_1_colon_in_label_nack", "`Verdict:` NACK"),
+            ("p1_1_colon_in_label_veto", "`Verdict:` VETO"),
+            ("p1_1_colon_in_status_blocked", "`Status:` BLOCKED"),
+            ("p1_1_colon_in_zh_label", "`最终裁决：` 不批准"),
+            ("p1_1_colon_trailing_ws_bt", "`Verdict: `BLOCKED"),
+        ):
+            with self.subTest(case=label):
+                self.assertTrue(ra.has_outside_body_rejection_conflict(bad_bt), f"Expected conflict for {label}")
+                self.assertTrue(
+                    ra._summary_has_body_conflict(f"Verified PR #296; {bad_bt}"),
+                    f"Expected summary conflict for {label}",
+                )
+                parsed_bad, reason_bad = ra.parse_owner_approval(
+                    f"{bad_bt}\n\n"
+                    "AIMBA_RELEASE_APPROVAL:\n"
+                    "owner: K\n"
+                    f"release_sha: {SHA}\n"
+                    f"session_id: {sid}\n"
+                    "verdict: APPROVE\n"
+                    "rejected_prs: none\n"
+                    "summary: Verified PR #296\n",
+                    expected_owner="K",
+                    expected_sha=SHA,
+                    expected_session_id=sid,
+                    require_expected_session_id=True,
+                )
+                self.assertIsNone(parsed_bad)
+                self.assertIn("conflicting rejection phrase", reason_bad)
+
+        # P1-1 summary interception + benign inline KV code literal control
+        parsed_sum_bad, reason_sum_bad = ra.parse_owner_approval(
+            f"{q_lines}\n\n"
+            "AIMBA_RELEASE_APPROVAL:\n"
+            "owner: K\n"
+            f"release_sha: {SHA}\n"
+            f"session_id: {sid}\n"
+            "verdict: APPROVE\n"
+            "rejected_prs: none\n"
+            "summary: Verified PR #296; `Verdict:` BLOCKED\n",
+            expected_owner="K",
+            expected_sha=SHA,
+            expected_session_id=sid,
+            require_expected_session_id=True,
+            require_eleven_questions=True,
+        )
+        self.assertIsNone(parsed_sum_bad)
+        self.assertIn("conflicting rejection phrase", reason_sum_bad)
+        benign_inline_kv = "Verified PR #296; `Verdict: REJECT` is blocked"
+        self.assertFalse(ra._summary_has_body_conflict(benign_inline_kv))
+        self.assertFalse(ra.has_outside_body_rejection_conflict(benign_inline_kv))
+
         # 50k ReDoS linear-time guard on multi-match finditer and backtick spans
         for label, payload in (
             ("redos_50k_if_reject", "if I reject bad inputs " * 2500),
             ("redos_50k_zh_if_reject", "如果我不批准旧版 " * 5000),
             ("redos_50k_backticks", "Verdict: " + ("`a`" * 16000) + " ok"),
+            ("redos_p0_1_verified_that_we_reject", "Verified that we reject x " * 2000),
         ):
             with self.subTest(redos=label):
                 t0 = time.perf_counter()

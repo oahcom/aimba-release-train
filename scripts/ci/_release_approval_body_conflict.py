@@ -311,7 +311,7 @@ _EN_CANDIDATE_NOUN_PL_RE = (
     r"(?:prs\b|pull[ \t]+requests\b|releases\b|changes\b|patches\b|commits\b|merges\b|fixes\b|diffs\b|versions\b|batches\b|candidates\b)"
 )
 _EN_CANDIDATE_TARGET_RE = re.compile(
-    r"^[ \t]*(?:(?:merging|shipping|landing|releasing|accepting)[ \t]+)?"
+    r"[ \t]*(?:(?:merging|shipping|landing|releasing|accepting)[ \t]+)?"
     r"(?:"
     r"$|[.!?;,。！？；，:：—–-]"
     rf"|(?:(?:this|the|that)[ \t]+)?{_EN_CANDIDATE_MODIFIER_RE}?{_EN_CANDIDATE_NOUN_SG_RE}"
@@ -517,36 +517,35 @@ def _normalize_clause(seg: str) -> str:
     return _strip_outer_brackets(s)
 
 
-def _has_en_meta_reporting_prefix(prefix: str) -> bool:
-    """Check in O(N) time whether the active sentence prefix ends in a meta-reporting clause."""
-    if not prefix:
+def _has_en_meta_reporting_prefix(clause: str, sent_start: int, start: int, meta_verb_end: int) -> bool:
+    """Check in O(1) amortized time whether clause[sent_start:start] ends in a meta-reporting clause."""
+    trim_end = start
+    while trim_end > sent_start and clause[trim_end - 1] in " \t":
+        trim_end -= 1
+    if trim_end <= sent_start or meta_verb_end < 0:
         return False
-    trimmed = prefix.rstrip(" \t")
-    if not trimmed:
-        return False
-    if not trimmed.endswith((":", "：", ",")) and trimmed[-4:].lower() != "that":
-        return False
-    last_sep = max(trimmed.rfind("."), trimmed.rfind("!"), trimmed.rfind("?"), trimmed.rfind(";"))
-    cur = trimmed[last_sep + 1:]
-    if not cur:
-        return False
-    if cur.endswith((":", "：")):
-        return _EN_META_REPORTING_VERB_RE.search(cur, 0, len(cur) - 1) is not None
-    m_that = _EN_META_THAT_END_RE.search(cur)
-    if m_that is not None:
-        return _EN_META_REPORTING_VERB_RE.search(cur, 0, m_that.start()) is not None
-    if cur.endswith(","):
-        cond_start = cur.rfind(",", 0, len(cur) - 1) + 1
-        m_cond = _EN_META_THAT_COND_RE.search(cur, cond_start, len(cur) - 1)
+    last_ch = clause[trim_end - 1]
+    if last_ch in (":", "："):
+        return meta_verb_end <= trim_end - 1
+    if trim_end - sent_start >= 4 and clause[trim_end - 4:trim_end].lower() == "that":
+        that_start = trim_end - 4
+        if that_start == sent_start or not (clause[that_start - 1].isalnum() or clause[that_start - 1] == "_"):
+            return meta_verb_end <= that_start
+    if last_ch == ",":
+        prev_comma = clause.rfind(",", sent_start, trim_end - 1)
+        cond_start = prev_comma + 1 if prev_comma != -1 else sent_start
+        m_cond = _EN_META_THAT_COND_RE.search(clause, cond_start, trim_end - 1)
         if m_cond is not None:
-            return _EN_META_REPORTING_VERB_RE.search(cur, 0, m_cond.start()) is not None
+            return meta_verb_end <= m_cond.start()
     return False
 
 
-def _is_en_fp_meta_exempt(prefix: str, tail: str, *, has_meta_prefix: bool = False) -> bool:
-    if _EN_CANDIDATE_TARGET_RE.match(tail) is not None:
+def _is_en_fp_meta_exempt(
+    clause: str, sent_start: int, start: int, end: int, meta_verb_end: int, *, has_meta_prefix: bool = False
+) -> bool:
+    if _EN_CANDIDATE_TARGET_RE.match(clause, end) is not None:
         return False
-    return has_meta_prefix or _has_en_meta_reporting_prefix(prefix)
+    return has_meta_prefix or _has_en_meta_reporting_prefix(clause, sent_start, start, meta_verb_end)
 
 
 def _clause_has_subject_rejection(
@@ -554,6 +553,9 @@ def _clause_has_subject_rejection(
 ) -> bool:
     en_prev_end = 0
     en_has_exclude_kw = False
+    en_sent_start = 0
+    en_meta_verb_end = -1
+    en_has_sep = "." in clause or "!" in clause or "?" in clause or ";" in clause or "\n" in clause
     for m_en in _EN_FIRST_PERSON_REJECT_SEARCH_RE.finditer(clause):
         start, end = m_en.start(), m_en.end()
         delta = clause[en_prev_end:start]
@@ -567,10 +569,19 @@ def _clause_has_subject_rejection(
             tail_prefix = delta
             if not en_has_exclude_kw:
                 en_has_exclude_kw = _EN_FIRST_PERSON_PREFIX_EXCLUDE_RE.search(delta) is not None
+        sep = -1
+        if en_has_sep:
+            sep = max(clause.rfind(ch, en_prev_end, start) for ch in ".!?;\n")
+        if sep != -1:
+            en_sent_start = sep + 1
+            m_mv = _EN_META_REPORTING_VERB_RE.search(clause, en_sent_start, start)
+            en_meta_verb_end = m_mv.end() if m_mv is not None else -1
+        elif en_meta_verb_end == -1:
+            m_mv = _EN_META_REPORTING_VERB_RE.search(clause, en_prev_end, start)
+            if m_mv is not None:
+                en_meta_verb_end = m_mv.end()
         en_prev_end = end
-        prefix = clause[:start]
-        tail = clause[end:]
-        if _is_en_fp_meta_exempt(prefix, tail, has_meta_prefix=has_meta_prefix):
+        if _is_en_fp_meta_exempt(clause, en_sent_start, start, end, en_meta_verb_end, has_meta_prefix=has_meta_prefix):
             continue
         if start == 0:
             return True
@@ -708,7 +719,8 @@ def _unwrap_non_colon_backtick_spans(line: str) -> str:
             close_idx = indices[cur]
             close_start, close_len = runs[close_idx]
             inner = line[start + length:close_start]
-            if ":" in inner or "：" in inner:
+            stripped_inner = inner.strip()
+            if len(stripped_inner) >= 3 and (":" in stripped_inner[1:-1] or "：" in stripped_inner[1:-1]):
                 out.append(" ")
             else:
                 out.append(inner.replace("`", ""))
