@@ -14,6 +14,46 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
+from scripts.ci._release_train_auto_merge_helpers import (
+    AUTO_MERGE_GH_MERGE_TIMEOUT_ENV,
+    AUTO_MERGE_GH_READ_RETRIES_ENV,
+    AUTO_MERGE_GH_READ_TIMEOUT_ENV,
+    AUTO_MERGE_UNKNOWN_BACKOFF_SECONDS_ENV,
+    AUTO_MERGE_UNKNOWN_RETRIES_ENV,
+    AUTO_SQUASH_MERGE_ENV,
+    DEFAULT_GH_MERGE_TIMEOUT_SECONDS,
+    DEFAULT_GH_READ_RETRIES,
+    DEFAULT_GH_READ_TIMEOUT_SECONDS,
+    DEFAULT_MAX_AUTO_MERGES_PER_CYCLE,
+    DEFAULT_UNKNOWN_BACKOFF_SECONDS,
+    DEFAULT_UNKNOWN_RETRIES,
+    MAX_ALLOWED_AUTO_MERGES_PER_CYCLE,
+    MAX_AUTO_MERGES_PER_CYCLE_ENV,
+    MAX_GH_MERGE_TIMEOUT_SECONDS,
+    MAX_GH_READ_RETRIES,
+    MAX_GH_READ_TIMEOUT_SECONDS,
+    MAX_UNKNOWN_BACKOFF_SECONDS,
+    MAX_UNKNOWN_RETRIES,
+    MIN_AUTO_MERGES_PER_CYCLE,
+    MIN_GH_MERGE_TIMEOUT_SECONDS,
+    MIN_GH_READ_RETRIES,
+    MIN_GH_READ_TIMEOUT_SECONDS,
+    MIN_UNKNOWN_BACKOFF_SECONDS,
+    MIN_UNKNOWN_RETRIES,
+    _is_aborted,
+    _is_mergeable_unknown,
+    _resolve_bounded_float,
+    _resolve_bounded_int,
+    _should_retry_unknown_mergeable,
+    _sleep_for_unknown_retry,
+    resolve_gh_merge_timeout_seconds,
+    resolve_gh_read_retries,
+    resolve_gh_read_timeout_seconds,
+    resolve_max_auto_merges_per_cycle,
+    resolve_unknown_backoff_seconds,
+    resolve_unknown_retries,
+)
+
 from scripts.ci._release_train_integration_helpers import (
     _FENCED_CODE_RE,
     _INLINE_CODE_RE,
@@ -42,28 +82,7 @@ from scripts.ci.release_train_selection import (
     resolve_selection_commit_timestamp,
 )
 
-AUTO_SQUASH_MERGE_ENV = "AIMBA_OWNER_GATE_AUTO_SQUASH_MERGE"
-MAX_AUTO_MERGES_PER_CYCLE_ENV = "AIMBA_OWNER_GATE_MAX_AUTO_MERGES_PER_CYCLE"
-MIN_AUTO_MERGES_PER_CYCLE = 1
-DEFAULT_MAX_AUTO_MERGES_PER_CYCLE = 5
-MAX_ALLOWED_AUTO_MERGES_PER_CYCLE = 20
-
-AUTO_MERGE_GH_READ_TIMEOUT_ENV = "AIMBA_AUTO_MERGE_GH_READ_TIMEOUT_SECONDS"
-MIN_GH_READ_TIMEOUT_SECONDS = 5
-DEFAULT_GH_READ_TIMEOUT_SECONDS = 30
-MAX_GH_READ_TIMEOUT_SECONDS = 120
-
-AUTO_MERGE_GH_READ_RETRIES_ENV = "AIMBA_AUTO_MERGE_GH_READ_RETRIES"
-MIN_GH_READ_RETRIES = 1
-DEFAULT_GH_READ_RETRIES = 3
-MAX_GH_READ_RETRIES = 5
-
-AUTO_MERGE_GH_MERGE_TIMEOUT_ENV = "AIMBA_AUTO_MERGE_GH_MERGE_TIMEOUT_SECONDS"
-MIN_GH_MERGE_TIMEOUT_SECONDS = 10
-DEFAULT_GH_MERGE_TIMEOUT_SECONDS = 60
-MAX_GH_MERGE_TIMEOUT_SECONDS = 300
 LOCKED_RECHECK_MAX_TIMEOUT_SECONDS = 10.0
-
 _LIVE_PR_JSON_FIELDS = (
     "number,title,body,state,isDraft,mergeable,mergeStateStatus,"
     "baseRefName,headRefOid,createdAt,isCrossRepository,labels"
@@ -88,97 +107,6 @@ class AutoMergeResult:
     merged: bool = False
     reason: str = ""
     command: tuple[str, ...] = ()
-
-
-def _resolve_bounded_int(
-    explicit: int | None,
-    *,
-    env_var: str,
-    default: int,
-    min_value: int,
-    max_value: int,
-    env: Mapping[str, Any] | None = None,
-) -> int:
-    if explicit is not None:
-        if isinstance(explicit, bool) or not isinstance(explicit, int) or explicit < min_value:
-            print(
-                f"[owner-gate] WARNING: invalid {env_var} override={explicit!r}; falling back to {default}",
-                file=sys.stderr,
-            )
-            return default
-        if explicit > max_value:
-            print(
-                f"[owner-gate] WARNING: clamping {env_var} override={explicit} to {max_value}",
-                file=sys.stderr,
-            )
-            return max_value
-        return explicit
-    raw = (os.environ if env is None else env).get(env_var)
-    if raw is None or (isinstance(raw, str) and not raw.strip()):
-        return default
-    if isinstance(raw, bool) or not isinstance(raw, (str, int)):
-        print(f"[owner-gate] WARNING: invalid {env_var}={raw!r}; falling back to {default}", file=sys.stderr)
-        return default
-    try:
-        parsed = int(str(raw).strip())
-    except ValueError:
-        print(f"[owner-gate] WARNING: invalid {env_var}={raw!r}; falling back to {default}", file=sys.stderr)
-        return default
-    if parsed < min_value:
-        print(f"[owner-gate] WARNING: out-of-range {env_var}={raw!r}; falling back to {default}", file=sys.stderr)
-        return default
-    if parsed > max_value:
-        print(f"[owner-gate] WARNING: clamping {env_var}={parsed} to {max_value}", file=sys.stderr)
-        return max_value
-    return parsed
-
-
-def resolve_max_auto_merges_per_cycle(
-    max_auto_merges_per_cycle: int | None = None, *, env: Mapping[str, Any] | None = None,
-) -> int:
-    return _resolve_bounded_int(
-        max_auto_merges_per_cycle, env_var=MAX_AUTO_MERGES_PER_CYCLE_ENV,
-        default=DEFAULT_MAX_AUTO_MERGES_PER_CYCLE, min_value=MIN_AUTO_MERGES_PER_CYCLE,
-        max_value=MAX_ALLOWED_AUTO_MERGES_PER_CYCLE, env=env,
-    )
-
-
-def resolve_gh_read_timeout_seconds(
-    timeout: int | None = None, *, env: Mapping[str, Any] | None = None,
-) -> int:
-    return _resolve_bounded_int(
-        timeout, env_var=AUTO_MERGE_GH_READ_TIMEOUT_ENV, default=DEFAULT_GH_READ_TIMEOUT_SECONDS,
-        min_value=MIN_GH_READ_TIMEOUT_SECONDS, max_value=MAX_GH_READ_TIMEOUT_SECONDS, env=env,
-    )
-
-
-def resolve_gh_read_retries(
-    attempts: int | None = None, *, env: Mapping[str, Any] | None = None,
-) -> int:
-    return _resolve_bounded_int(
-        attempts, env_var=AUTO_MERGE_GH_READ_RETRIES_ENV, default=DEFAULT_GH_READ_RETRIES,
-        min_value=MIN_GH_READ_RETRIES, max_value=MAX_GH_READ_RETRIES, env=env,
-    )
-
-
-def resolve_gh_merge_timeout_seconds(
-    timeout: int | None = None, *, env: Mapping[str, Any] | None = None,
-) -> int:
-    return _resolve_bounded_int(
-        timeout, env_var=AUTO_MERGE_GH_MERGE_TIMEOUT_ENV, default=DEFAULT_GH_MERGE_TIMEOUT_SECONDS,
-        min_value=MIN_GH_MERGE_TIMEOUT_SECONDS, max_value=MAX_GH_MERGE_TIMEOUT_SECONDS, env=env,
-    )
-
-
-def _is_aborted(
-    stop_requested_fn: Callable[[], bool] | None,
-    abort_event: threading.Event | None,
-) -> bool:
-    if abort_event is not None and abort_event.is_set():
-        return True
-    if stop_requested_fn is not None and bool(stop_requested_fn()):
-        return True
-    return False
 
 
 def is_auto_squash_merge_enabled(
@@ -722,6 +650,7 @@ def maybe_auto_squash_merge(
     write_lock: Any = _GITHUB_WRITE_LOCK,
     cycle_deadline: float | None = None,
     clock_fn: Callable[[], float] = time.monotonic,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> AutoMergeResult:
     """Execute Fail-Closed head-SHA-pinned non-admin squash merge when ALL live gates pass."""
     _ = comments  # Fail-Closed: always refresh live comments via get_comments_fn.
@@ -750,11 +679,64 @@ def maybe_auto_squash_merge(
     if session_verifier is None:
         return _refuse(pr_number, head_sha, "missing_session_verifier: SQLite/Gemini provenance verifier is required (Fail-Closed)")
 
-    live_pr, _, _, _, pr_err_res = _fetch_and_validate_pr_snapshot(
-        repo, pr_number, head_sha, active_release_branch=active_release_branch, get_pr_fn=get_pr_fn, prepare_body=False,
+    unknown_retries = resolve_unknown_retries(env=env)
+    unknown_backoff = resolve_unknown_backoff_seconds(env=env)
+    live_pr: Mapping[str, Any] | None = None
+    for attempt in range(unknown_retries + 1):
+        try:
+            fetched_pr = get_pr_fn(repo, pr_number)
+        except Exception as exc:
+            status = "transient_error" if _is_transient_error(exc) else "error"
+            print(
+                f"[owner-gate] WARNING: PR #{pr_number} live PR refresh failed ({status}): {exc}",
+                file=sys.stderr,
+            )
+            return AutoMergeResult(
+                pr_number=pr_number,
+                head_sha=head_sha,
+                status=status,
+                reason=f"live PR refresh failed: {exc}",
+            )
+        if not isinstance(fetched_pr, Mapping):
+            return _refuse(pr_number, head_sha, "live PR refresh returned non-mapping payload")
+        live_pr = fetched_pr
+        if not _should_retry_unknown_mergeable(live_pr, expected_head_sha=head_sha):
+            break
+        if attempt >= unknown_retries:
+            break
+        delay = min(MAX_UNKNOWN_BACKOFF_SECONDS, unknown_backoff * (attempt + 1))
+        print(
+            f"[owner-gate] INFO: PR #{pr_number} mergeable={live_pr.get('mergeable')!r}; "
+            f"retrying ({attempt + 1}/{unknown_retries}) after {delay:.2f}s backoff",
+            file=sys.stderr,
+        )
+        abort_reason = _sleep_for_unknown_retry(
+            delay,
+            stop_requested_fn=stop_requested_fn,
+            abort_event=abort_event,
+            cycle_deadline=cycle_deadline,
+            clock_fn=clock_fn,
+            sleep_fn=sleep_fn,
+        )
+        if abort_reason is not None:
+            return AutoMergeResult(
+                pr_number=pr_number,
+                head_sha=head_sha,
+                status="aborted",
+                merged=False,
+                reason=abort_reason,
+            )
+
+    assert live_pr is not None
+
+    pre_err = _validate_live_pr_state(
+        live_pr,
+        expected_pr_number=pr_number,
+        expected_head_sha=head_sha,
+        active_release_branch=active_release_branch,
     )
-    if pr_err_res is not None or live_pr is None:
-        return pr_err_res or _refuse(pr_number, head_sha, "live PR refresh failed")
+    if pre_err is not None:
+        return _refuse(pr_number, head_sha, pre_err)
 
     stop_res = _check_stop_or_deadline(
         pr_number, head_sha, "after live PR refresh",

@@ -43,7 +43,7 @@ class IntegrationProtectionTests(unittest.TestCase):
         checks = ["check-a", "check-b", "check-c", "check-d", "check-e", "check-f"]
         payload = build_integration_protection_payload(checks)
         self.assertEqual(payload["required_status_checks"], {
-            "strict": True,
+            "strict": False,
             "checks": [{"context": name, "app_id": 15368} for name in checks],
         })
         self.assertTrue(payload["enforce_admins"])
@@ -52,6 +52,32 @@ class IntegrationProtectionTests(unittest.TestCase):
         self.assertFalse(payload["allow_deletions"])
         self.assertFalse(payload["lock_branch"])
         self.assertTrue(build_integration_protection_payload(checks, locked=True)["lock_branch"])
+
+    def test_main_vs_release_branch_protection_strict_policy(self) -> None:
+        gh = rt.GitHubCLI("oahcom/AiMemoryBrainArchitecture")
+        checks = ["pr-gate", "rust-gates", "ci-contract"]
+        with mock.patch.object(rt.GitHubCLI, "_run") as run:
+            gh.reconcile_main_protection(checks, locked=True)
+            main_args = run.call_args.args[0]
+            main_payload = json.loads(run.call_args.kwargs["input_text"])
+
+            gh.reconcile_integration_release_protection("release/2026-12-14", checks, locked=False)
+            rel_args = run.call_args.args[0]
+            rel_payload = json.loads(run.call_args.kwargs["input_text"])
+
+        self.assertTrue(any("branches/main/protection" in arg for arg in main_args))
+        self.assertTrue(any("branches/release%2F2026-12-14/protection" in arg for arg in rel_args))
+        self.assertTrue(main_payload["required_status_checks"]["strict"])
+        self.assertFalse(rel_payload["required_status_checks"]["strict"])
+        expected_checks = [{"context": c, "app_id": 15368} for c in checks]
+        self.assertEqual(main_payload["required_status_checks"]["checks"], expected_checks)
+        self.assertEqual(rel_payload["required_status_checks"]["checks"], expected_checks)
+        for payload in (main_payload, rel_payload):
+            self.assertTrue(payload["enforce_admins"])
+            self.assertFalse(payload["allow_force_pushes"])
+            self.assertFalse(payload["allow_deletions"])
+        self.assertTrue(main_payload["lock_branch"])
+        self.assertFalse(rel_payload["lock_branch"])
 
     def test_empty_required_checks_rejected(self) -> None:
         with self.assertRaises(ValueError):

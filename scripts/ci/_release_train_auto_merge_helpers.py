@@ -1,0 +1,305 @@
+"""Bounded env resolvers and transient mergeable=UNKNOWN retry helpers for auto-squash-merge."""
+from __future__ import annotations
+
+import math
+import os
+import sys
+import threading
+import time
+from typing import Any, Callable, Mapping
+
+AUTO_SQUASH_MERGE_ENV = "AIMBA_OWNER_GATE_AUTO_SQUASH_MERGE"
+MAX_AUTO_MERGES_PER_CYCLE_ENV = "AIMBA_OWNER_GATE_MAX_AUTO_MERGES_PER_CYCLE"
+MIN_AUTO_MERGES_PER_CYCLE = 1
+DEFAULT_MAX_AUTO_MERGES_PER_CYCLE = 5
+MAX_ALLOWED_AUTO_MERGES_PER_CYCLE = 20
+
+AUTO_MERGE_GH_READ_TIMEOUT_ENV = "AIMBA_AUTO_MERGE_GH_READ_TIMEOUT_SECONDS"
+MIN_GH_READ_TIMEOUT_SECONDS = 5
+DEFAULT_GH_READ_TIMEOUT_SECONDS = 30
+MAX_GH_READ_TIMEOUT_SECONDS = 120
+
+AUTO_MERGE_GH_READ_RETRIES_ENV = "AIMBA_AUTO_MERGE_GH_READ_RETRIES"
+MIN_GH_READ_RETRIES = 1
+DEFAULT_GH_READ_RETRIES = 3
+MAX_GH_READ_RETRIES = 5
+
+AUTO_MERGE_GH_MERGE_TIMEOUT_ENV = "AIMBA_AUTO_MERGE_GH_MERGE_TIMEOUT_SECONDS"
+MIN_GH_MERGE_TIMEOUT_SECONDS = 10
+DEFAULT_GH_MERGE_TIMEOUT_SECONDS = 60
+MAX_GH_MERGE_TIMEOUT_SECONDS = 300
+
+AUTO_MERGE_UNKNOWN_RETRIES_ENV = "AIMBA_AUTO_MERGE_UNKNOWN_RETRIES"
+MIN_UNKNOWN_RETRIES = 1
+DEFAULT_UNKNOWN_RETRIES = 4
+MAX_UNKNOWN_RETRIES = 6
+
+AUTO_MERGE_UNKNOWN_BACKOFF_SECONDS_ENV = "AIMBA_AUTO_MERGE_UNKNOWN_BACKOFF_SECONDS"
+MIN_UNKNOWN_BACKOFF_SECONDS = 0.5
+DEFAULT_UNKNOWN_BACKOFF_SECONDS = 1.5
+MAX_UNKNOWN_BACKOFF_SECONDS = 10.0
+
+
+def _resolve_bounded_int(
+    explicit: int | None,
+    *,
+    env_var: str,
+    default: int,
+    min_value: int,
+    max_value: int,
+    env: Mapping[str, Any] | None = None,
+) -> int:
+    if explicit is not None:
+        if isinstance(explicit, bool) or not isinstance(explicit, int) or explicit < min_value:
+            print(
+                f"[owner-gate] WARNING: invalid {env_var} override={explicit!r}; falling back to {default}",
+                file=sys.stderr,
+            )
+            return default
+        if explicit > max_value:
+            print(
+                f"[owner-gate] WARNING: clamping {env_var} override={explicit} to {max_value}",
+                file=sys.stderr,
+            )
+            return max_value
+        return explicit
+    raw = (os.environ if env is None else env).get(env_var)
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return default
+    if isinstance(raw, bool) or not isinstance(raw, (str, int)):
+        print(f"[owner-gate] WARNING: invalid {env_var}={raw!r}; falling back to {default}", file=sys.stderr)
+        return default
+    try:
+        parsed = int(str(raw).strip())
+    except ValueError:
+        print(f"[owner-gate] WARNING: invalid {env_var}={raw!r}; falling back to {default}", file=sys.stderr)
+        return default
+    if parsed < min_value:
+        print(f"[owner-gate] WARNING: out-of-range {env_var}={raw!r}; falling back to {default}", file=sys.stderr)
+        return default
+    if parsed > max_value:
+        print(f"[owner-gate] WARNING: clamping {env_var}={parsed} to {max_value}", file=sys.stderr)
+        return max_value
+    return parsed
+
+
+def _resolve_bounded_float(
+    explicit: float | None,
+    *,
+    env_var: str,
+    default: float,
+    min_value: float,
+    max_value: float,
+    env: Mapping[str, Any] | None = None,
+) -> float:
+    if explicit is not None:
+        if (
+            isinstance(explicit, bool)
+            or not isinstance(explicit, (int, float))
+            or not math.isfinite(float(explicit))
+            or float(explicit) < min_value
+        ):
+            print(
+                f"[owner-gate] WARNING: invalid {env_var} override={explicit!r}; falling back to {default}",
+                file=sys.stderr,
+            )
+            return default
+        if float(explicit) > max_value:
+            print(
+                f"[owner-gate] WARNING: clamping {env_var} override={explicit} to {max_value}",
+                file=sys.stderr,
+            )
+            return max_value
+        return float(explicit)
+    raw = (os.environ if env is None else env).get(env_var)
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return default
+    if isinstance(raw, bool) or not isinstance(raw, (str, int, float)):
+        print(f"[owner-gate] WARNING: invalid {env_var}={raw!r}; falling back to {default}", file=sys.stderr)
+        return default
+    try:
+        parsed = float(str(raw).strip())
+    except ValueError:
+        print(f"[owner-gate] WARNING: invalid {env_var}={raw!r}; falling back to {default}", file=sys.stderr)
+        return default
+    if not math.isfinite(parsed) or parsed < min_value:
+        print(f"[owner-gate] WARNING: out-of-range {env_var}={raw!r}; falling back to {default}", file=sys.stderr)
+        return default
+    if parsed > max_value:
+        print(f"[owner-gate] WARNING: clamping {env_var}={parsed} to {max_value}", file=sys.stderr)
+        return max_value
+    return parsed
+
+
+def resolve_max_auto_merges_per_cycle(
+    max_auto_merges_per_cycle: int | None = None,
+    *,
+    env: Mapping[str, Any] | None = None,
+) -> int:
+    return _resolve_bounded_int(
+        max_auto_merges_per_cycle,
+        env_var=MAX_AUTO_MERGES_PER_CYCLE_ENV,
+        default=DEFAULT_MAX_AUTO_MERGES_PER_CYCLE,
+        min_value=MIN_AUTO_MERGES_PER_CYCLE,
+        max_value=MAX_ALLOWED_AUTO_MERGES_PER_CYCLE,
+        env=env,
+    )
+
+
+def resolve_gh_read_timeout_seconds(
+    timeout: int | None = None,
+    *,
+    env: Mapping[str, Any] | None = None,
+) -> int:
+    return _resolve_bounded_int(
+        timeout,
+        env_var=AUTO_MERGE_GH_READ_TIMEOUT_ENV,
+        default=DEFAULT_GH_READ_TIMEOUT_SECONDS,
+        min_value=MIN_GH_READ_TIMEOUT_SECONDS,
+        max_value=MAX_GH_READ_TIMEOUT_SECONDS,
+        env=env,
+    )
+
+
+def resolve_gh_read_retries(
+    attempts: int | None = None,
+    *,
+    env: Mapping[str, Any] | None = None,
+) -> int:
+    return _resolve_bounded_int(
+        attempts,
+        env_var=AUTO_MERGE_GH_READ_RETRIES_ENV,
+        default=DEFAULT_GH_READ_RETRIES,
+        min_value=MIN_GH_READ_RETRIES,
+        max_value=MAX_GH_READ_RETRIES,
+        env=env,
+    )
+
+
+def resolve_gh_merge_timeout_seconds(
+    timeout: int | None = None,
+    *,
+    env: Mapping[str, Any] | None = None,
+) -> int:
+    return _resolve_bounded_int(
+        timeout,
+        env_var=AUTO_MERGE_GH_MERGE_TIMEOUT_ENV,
+        default=DEFAULT_GH_MERGE_TIMEOUT_SECONDS,
+        min_value=MIN_GH_MERGE_TIMEOUT_SECONDS,
+        max_value=MAX_GH_MERGE_TIMEOUT_SECONDS,
+        env=env,
+    )
+
+
+def resolve_unknown_retries(
+    retries: int | None = None,
+    *,
+    env: Mapping[str, Any] | None = None,
+) -> int:
+    return _resolve_bounded_int(
+        retries,
+        env_var=AUTO_MERGE_UNKNOWN_RETRIES_ENV,
+        default=DEFAULT_UNKNOWN_RETRIES,
+        min_value=MIN_UNKNOWN_RETRIES,
+        max_value=MAX_UNKNOWN_RETRIES,
+        env=env,
+    )
+
+
+def resolve_unknown_backoff_seconds(
+    backoff: float | None = None,
+    *,
+    env: Mapping[str, Any] | None = None,
+) -> float:
+    return _resolve_bounded_float(
+        backoff,
+        env_var=AUTO_MERGE_UNKNOWN_BACKOFF_SECONDS_ENV,
+        default=DEFAULT_UNKNOWN_BACKOFF_SECONDS,
+        min_value=MIN_UNKNOWN_BACKOFF_SECONDS,
+        max_value=MAX_UNKNOWN_BACKOFF_SECONDS,
+        env=env,
+    )
+
+
+def _is_aborted(
+    stop_requested_fn: Callable[[], bool] | None,
+    abort_event: threading.Event | None,
+) -> bool:
+    if abort_event is not None and abort_event.is_set():
+        return True
+    if stop_requested_fn is not None and bool(stop_requested_fn()):
+        return True
+    return False
+
+
+def _is_mergeable_unknown(pr: Mapping[str, Any]) -> bool:
+    mergeable = pr.get("mergeable")
+    if mergeable is None:
+        return True
+    if isinstance(mergeable, str) and mergeable.strip().upper() in ("", "UNKNOWN"):
+        return True
+    return False
+
+
+def _should_retry_unknown_mergeable(
+    pr: Mapping[str, Any],
+    *,
+    expected_head_sha: str,
+) -> bool:
+    """Return True only when PR is open at expected HEAD and mergeability is still being recomputed."""
+    if not _is_mergeable_unknown(pr):
+        return False
+    state = str(pr.get("state") or "").strip().upper()
+    if state != "OPEN":
+        return False
+    live_head = str(pr.get("headRefOid") or "").strip().lower()
+    if live_head != expected_head_sha:
+        return False
+    if bool(pr.get("isCrossRepository")) or bool(pr.get("isDraft") or pr.get("draft")):
+        return False
+    return True
+
+
+def _sleep_for_unknown_retry(
+    delay_seconds: float,
+    *,
+    stop_requested_fn: Callable[[], bool] | None,
+    abort_event: threading.Event | None,
+    cycle_deadline: float | None,
+    clock_fn: Callable[[], float],
+    sleep_fn: Callable[[float], None],
+) -> str | None:
+    """Sleep up to delay_seconds outside write lock; return abort reason if interrupted or deadline hit."""
+    if _is_aborted(stop_requested_fn, abort_event):
+        return "stop requested during mergeable=UNKNOWN retry backoff"
+    wait_sec = max(0.0, float(delay_seconds))
+    if cycle_deadline is not None:
+        remaining = cycle_deadline - clock_fn()
+        if remaining <= 0:
+            return "cycle_deadline exhausted during mergeable=UNKNOWN retry backoff"
+        wait_sec = min(wait_sec, remaining)
+    if sleep_fn is time.sleep:
+        slept = 0.0
+        while slept < wait_sec:
+            if _is_aborted(stop_requested_fn, abort_event):
+                return "stop requested during mergeable=UNKNOWN retry backoff"
+            if cycle_deadline is not None and clock_fn() >= cycle_deadline:
+                return "cycle_deadline exhausted during mergeable=UNKNOWN retry backoff"
+            chunk = min(0.05, wait_sec - slept)
+            if cycle_deadline is not None:
+                chunk = min(chunk, max(0.0, cycle_deadline - clock_fn()))
+            if chunk <= 0:
+                return "cycle_deadline exhausted during mergeable=UNKNOWN retry backoff"
+            if abort_event is not None:
+                if abort_event.wait(timeout=chunk):
+                    return "stop requested during mergeable=UNKNOWN retry backoff"
+            else:
+                time.sleep(chunk)
+            slept += chunk
+    else:
+        sleep_fn(wait_sec)
+    if _is_aborted(stop_requested_fn, abort_event):
+        return "stop requested during mergeable=UNKNOWN retry backoff"
+    if cycle_deadline is not None and clock_fn() >= cycle_deadline:
+        return "cycle_deadline exhausted during mergeable=UNKNOWN retry backoff"
+    return None

@@ -721,5 +721,282 @@ class ReleaseTrainPromotionSplitHardeningTests(unittest.TestCase):
         self.assertEqual(remote_heads, "")
 
 
+
+
+class TestLocalReplayPrescreen(unittest.TestCase):
+    def test_local_replay_conflict_prescreened_with_single_ci_call(self) -> None:
+        """A conflicting PR in a chunk must be isolated locally so remote CI runs only once."""
+        import subprocess, tempfile
+        from release_train_promotion_split import PromotionCandidate, isolate_and_build_promotion_head
+
+        with tempfile.TemporaryDirectory() as tmp:
+            def git(*args: str) -> str:
+                r = subprocess.run(["git", *args], cwd=tmp, check=True, capture_output=True, text=True)
+                return r.stdout.strip()
+
+            git("init", "-b", "main")
+            git("config", "user.email", "ci@test.local")
+            git("config", "user.name", "CI")
+            (Path(tmp) / "shared.txt").write_text("base\n", encoding="utf-8")
+            git("add", "shared.txt")
+            git("commit", "-m", "base")
+            base_sha = git("rev-parse", "HEAD")
+
+            git("checkout", "-b", "pr1", base_sha)
+            (Path(tmp) / "shared.txt").write_text("pr1\n", encoding="utf-8")
+            git("add", "shared.txt")
+            git("commit", "-m", "pr1")
+            sha1 = git("rev-parse", "HEAD")
+
+            git("checkout", "-b", "pr2", base_sha)
+            (Path(tmp) / "shared.txt").write_text("pr2-conflict\n", encoding="utf-8")
+            git("add", "shared.txt")
+            git("commit", "-m", "pr2")
+            sha2 = git("rev-parse", "HEAD")
+
+            git("checkout", "-b", "pr3", base_sha)
+            (Path(tmp) / "other.txt").write_text("pr3\n", encoding="utf-8")
+            git("add", "other.txt")
+            git("commit", "-m", "pr3")
+            sha3 = git("rev-parse", "HEAD")
+
+            git("checkout", "main")
+
+            ci_calls = []
+            def verify_ci(head_sha: str, subset):
+                ci_calls.append([c.pr_number for c in subset])
+                return True, []
+
+            cands = [
+                PromotionCandidate(pr_number=1, sha=sha1, head_sha=sha1),
+                PromotionCandidate(pr_number=2, sha=sha2, head_sha=sha2),
+                PromotionCandidate(pr_number=3, sha=sha3, head_sha=sha3),
+            ]
+            _head, accepted, ejected = isolate_and_build_promotion_head(
+                cands,
+                base_sha=base_sha,
+                staging_branch="release-staging/split-test-prescreen",
+                repo_dir=tmp,
+                verify_candidate_ci=verify_ci,
+                batch_size=10,
+            )
+            self.assertEqual([c.pr_number for c in accepted], [1, 3])
+            self.assertEqual([(f.pr_number, f.stage) for f in ejected], [(2, "replay")])
+            self.assertEqual(ci_calls, [[1, 3]])
+
+    def test_prescreen_does_not_taint_surviving_pr_ci_stage_on_convergence_conflict(self) -> None:
+        """Full-chunk convergence conflict must not taint surviving PRs as stage='replay' when CI fails."""
+        import subprocess, tempfile
+        from release_train_promotion_split import PromotionCandidate, isolate_and_build_promotion_head
+
+        with tempfile.TemporaryDirectory() as tmp:
+            def git(*args: str) -> str:
+                r = subprocess.run(["git", *args], cwd=tmp, check=True, capture_output=True, text=True)
+                return r.stdout.strip()
+
+            git("init", "-b", "main")
+            git("config", "user.email", "ci@test.local")
+            git("config", "user.name", "CI")
+            (Path(tmp) / "conv.txt").write_text("base\n", encoding="utf-8")
+            git("add", "conv.txt")
+            git("commit", "-m", "base")
+            base_sha = git("rev-parse", "HEAD")
+
+            # convergence_ref modifies conv.txt
+            git("checkout", "-b", "release/conv", base_sha)
+            (Path(tmp) / "conv.txt").write_text("release-branch-change\n", encoding="utf-8")
+            git("add", "conv.txt")
+            git("commit", "-m", "conv change")
+            conv_sha = git("rev-parse", "HEAD")
+
+            # PR 1: conflicts with convergence_ref on conv.txt
+            git("checkout", "-b", "pr1", base_sha)
+            (Path(tmp) / "conv.txt").write_text("pr1-conflict\n", encoding="utf-8")
+            git("add", "conv.txt")
+            git("commit", "-m", "pr1")
+            sha1 = git("rev-parse", "HEAD")
+
+            # PR 2: clean against convergence_ref, but fails remote CI
+            git("checkout", "-b", "pr2", base_sha)
+            (Path(tmp) / "clean.txt").write_text("pr2\n", encoding="utf-8")
+            git("add", "clean.txt")
+            git("commit", "-m", "pr2")
+            sha2 = git("rev-parse", "HEAD")
+
+            git("checkout", "main")
+
+            def verify_ci(head_sha: str, subset):
+                if any(c.pr_number == 2 for c in subset):
+                    return False, ["PR Gate failed"]
+                return True, []
+
+            cands = [
+                PromotionCandidate(pr_number=1, sha=sha1, head_sha=sha1),
+                PromotionCandidate(pr_number=2, sha=sha2, head_sha=sha2),
+            ]
+            _head, accepted, ejected = isolate_and_build_promotion_head(
+                cands,
+                base_sha=base_sha,
+                staging_branch="release-staging/split-test-conv-taint",
+                repo_dir=tmp,
+                verify_candidate_ci=verify_ci,
+                batch_size=10,
+                convergence_ref=conv_sha,
+            )
+            self.assertEqual(accepted, [])
+            by_pr = {f.pr_number: f.stage for f in ejected}
+            self.assertEqual(by_pr, {1: "replay", 2: "ci"})
+
+    def test_prescreen_all_conflicting_skips_remote_ci_completely(self) -> None:
+        """When every unit in a chunk conflicts with convergence_ref, remote CI is called 0 times."""
+        import subprocess, tempfile
+        from release_train_promotion_split import PromotionCandidate, isolate_and_build_promotion_head
+
+        with tempfile.TemporaryDirectory() as tmp:
+            def git(*args: str) -> str:
+                r = subprocess.run(["git", *args], cwd=tmp, check=True, capture_output=True, text=True)
+                return r.stdout.strip()
+
+            git("init", "-b", "main")
+            git("config", "user.email", "ci@test.local")
+            git("config", "user.name", "CI")
+            (Path(tmp) / "conv.txt").write_text("base\n", encoding="utf-8")
+            git("add", "conv.txt")
+            git("commit", "-m", "base")
+            base_sha = git("rev-parse", "HEAD")
+
+            git("checkout", "-b", "release/conv", base_sha)
+            (Path(tmp) / "conv.txt").write_text("conv\n", encoding="utf-8")
+            git("add", "conv.txt")
+            git("commit", "-m", "conv")
+            conv_sha = git("rev-parse", "HEAD")
+
+            git("checkout", "-b", "pr1", base_sha)
+            (Path(tmp) / "conv.txt").write_text("pr1\n", encoding="utf-8")
+            git("add", "conv.txt")
+            git("commit", "-m", "pr1")
+            sha1 = git("rev-parse", "HEAD")
+
+            git("checkout", "-b", "pr2", base_sha)
+            (Path(tmp) / "conv.txt").write_text("pr2\n", encoding="utf-8")
+            git("add", "conv.txt")
+            git("commit", "-m", "pr2")
+            sha2 = git("rev-parse", "HEAD")
+
+            git("checkout", "main")
+            ci_calls = []
+            cands = [
+                PromotionCandidate(pr_number=1, sha=sha1, head_sha=sha1),
+                PromotionCandidate(pr_number=2, sha=sha2, head_sha=sha2),
+            ]
+            head, accepted, ejected = isolate_and_build_promotion_head(
+                cands,
+                base_sha=base_sha,
+                staging_branch="release-staging/split-test-all-conflict",
+                repo_dir=tmp,
+                verify_candidate_ci=lambda h, s: (ci_calls.append(h) or True, []),
+                batch_size=10,
+                convergence_ref=conv_sha,
+            )
+            self.assertEqual(head, base_sha)
+            self.assertEqual(accepted, [])
+            self.assertEqual(len(ejected), 2)
+            self.assertEqual(ci_calls, [])
+
+    def test_prescreen_rev_parse_head_failure_is_fail_closed(self) -> None:
+        """Infrastructure rev-parse HEAD failure during local replay must raise RuntimeError, not eject PRs."""
+        import subprocess, tempfile
+        from unittest import mock
+        import release_train_promotion_isolation as iso
+        from release_train_promotion_split import PromotionCandidate, isolate_and_build_promotion_head
+
+        with tempfile.TemporaryDirectory() as tmp:
+            def git(*args: str) -> str:
+                r = subprocess.run(["git", *args], cwd=tmp, check=True, capture_output=True, text=True)
+                return r.stdout.strip()
+
+            git("init", "-b", "main")
+            git("config", "user.email", "ci@test.local")
+            git("config", "user.name", "CI")
+            (Path(tmp) / "a.txt").write_text("base\n", encoding="utf-8")
+            git("add", "a.txt")
+            git("commit", "-m", "base")
+            base_sha = git("rev-parse", "HEAD")
+
+            git("checkout", "-b", "pr1", base_sha)
+            (Path(tmp) / "b.txt").write_text("b\n", encoding="utf-8")
+            git("add", "b.txt")
+            git("commit", "-m", "pr1")
+            sha1 = git("rev-parse", "HEAD")
+
+            git("checkout", "-b", "pr2", base_sha)
+            (Path(tmp) / "c.txt").write_text("c\n", encoding="utf-8")
+            git("add", "c.txt")
+            git("commit", "-m", "pr2")
+            sha2 = git("rev-parse", "HEAD")
+
+            git("checkout", "main")
+            real_run_git = iso._run_git
+            rev_parse_seen = {"n": 0}
+
+            def flaky_run_git(repo_dir, args):
+                if list(args) == ["rev-parse", "HEAD"]:
+                    rev_parse_seen["n"] += 1
+                    if rev_parse_seen["n"] >= 2:
+                        return subprocess.CompletedProcess(args=["git", *args], returncode=128, stdout="", stderr="corrupt HEAD")
+                return real_run_git(repo_dir, args)
+
+            cands = [
+                PromotionCandidate(pr_number=1, sha=sha1, head_sha=sha1),
+                PromotionCandidate(pr_number=2, sha=sha2, head_sha=sha2),
+            ]
+            with mock.patch.object(iso, "_run_git", side_effect=flaky_run_git):
+                with self.assertRaisesRegex(RuntimeError, "Fail-Closed: cannot resolve staging HEAD"):
+                    isolate_and_build_promotion_head(
+                        cands,
+                        base_sha=base_sha,
+                        staging_branch="release-staging/split-test-revparse-fail",
+                        repo_dir=tmp,
+                        verify_candidate_ci=lambda h, s: (True, []),
+                        batch_size=10,
+                    )
+
+    def test_gemini_no_healthy_slots_classified_as_safe_failover(self) -> None:
+        """Real HTTP 503 GEMINI_NO_HEALTHY_SLOTS must trigger safe failover without triggering clients-busy backoff."""
+        import io
+        import urllib.error
+        import _release_train_http_deadline as hd
+
+        err_no_healthy = urllib.error.HTTPError(
+            "http://127.0.0.1:3394/send",
+            503,
+            "Service Unavailable",
+            hdrs=None,
+            fp=io.BytesIO(b'{"ok":false,"errorCode":"GEMINI_NO_HEALTHY_SLOTS","retryable":true,"error":"All 7 VM slot(s) are unhealthy"}'),
+        )
+        self.assertTrue(hd._is_safe_failover_exception(err_no_healthy))
+        self.assertFalse(hd._is_gemini_clients_busy_error(err_no_healthy))
+
+        err_busy = urllib.error.HTTPError(
+            "http://127.0.0.1:3394/send",
+            503,
+            "Service Unavailable",
+            hdrs=None,
+            fp=io.BytesIO(b'{"ok":false,"errorCode":"GEMINI_CLIENTS_BUSY","retryable":true,"error":"busy"}'),
+        )
+        self.assertTrue(hd._is_safe_failover_exception(err_busy))
+        self.assertTrue(hd._is_gemini_clients_busy_error(err_busy))
+
+        err_ambiguous_503 = urllib.error.HTTPError(
+            "http://127.0.0.1:3394/send",
+            503,
+            "Service Unavailable",
+            hdrs=None,
+            fp=io.BytesIO(b'{"ok":false,"errorCode":"UNKNOWN_503","error":"ambiguous"}'),
+        )
+        self.assertFalse(hd._is_safe_failover_exception(err_ambiguous_503))
+
+
+
 if __name__ == "__main__":
     unittest.main()
