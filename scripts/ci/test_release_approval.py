@@ -904,5 +904,74 @@ class ReleaseApprovalTestCase(unittest.TestCase):
                 self.assertEqual(parsed.rejected_prs, expected)
 
 
+    def test_q1_q11_prose_discussing_rejection_conditions_does_not_false_trigger_conflict(self) -> None:
+        sid = "77777777-7777-4777-8777-777777777777"
+        sha = "b" * 40
+        q_lines = "\n".join([
+            "Q1: Verified the gate returns changes_requested when head is stale and cannot approve stale head SHA.",
+            "Q2: Confirmed that if a dependency PR is not approved, merge remains blocked.",
+            "Q3: Checked fail-closed guardrails: 不能批准旧 SHA，且未通过校验时门禁会返回不予通过。",
+            "Q4: Boundary check: no unapproved commits or stale artifacts remain in this release.",
+            "Q5: Concurrency and lock paths verified with zero regressions.",
+            "Q6: Error handling returns explicit diagnostics without silent fallback.",
+            "Q7: Retry and timeout budgets remain bounded.",
+            "Q8: Backward compatibility with v2 owner roster preserved.",
+            "Q9: Unit tests cover both positive and fail-closed rejection paths.",
+            "Q10: No unexpected file modifications outside target module.",
+            "Q11: Ready for release train merge on the verified release_sha.",
+        ])
+        approve_body = (
+            f"{q_lines}\n\n"
+            "AIMBA_RELEASE_APPROVAL:\n"
+            "owner: B\n"
+            f"release_sha: {sha}\n"
+            f"session_id: {sid}\n"
+            "verdict: APPROVE\n"
+            "rejected_prs: none\n"
+            "summary: Verified Q1-Q11 invariants and confirmed stale-head rejection guardrails.\n"
+        )
+        parsed, reason = ra.parse_owner_approval(
+            approve_body,
+            expected_owner="B",
+            expected_sha=sha,
+            expected_session_id=sid,
+            require_expected_session_id=True,
+            require_eleven_questions=True,
+        )
+        self.assertIsNotNone(parsed, reason)
+        assert parsed is not None
+        self.assertEqual(parsed.verdict, "APPROVE")
+
+    def test_explicit_outside_verdict_or_self_rejection_still_fails_closed(self) -> None:
+        sid = "88888888-8888-4888-8888-888888888888"
+        sha = "c" * 40
+        base_block = (
+            "AIMBA_RELEASE_APPROVAL:\n"
+            "owner: B\n"
+            f"release_sha: {sha}\n"
+            f"session_id: {sid}\n"
+            "verdict: APPROVE\n"
+            "rejected_prs: none\n"
+            "summary: Storage transaction and rollback invariants verified.\n"
+        )
+        for prefix in (
+            "Verdict: REJECT",
+            "Decision: do not approve",
+            "结论: 不予批准",
+            "裁决：驳回",
+            "I cannot approve this PR.",
+            "本人不予批准此PR。",
+        ):
+            with self.subTest(prefix=prefix):
+                parsed, reason = ra.parse_owner_approval(
+                    f"{prefix}\n\n{base_block}",
+                    expected_owner="B",
+                    expected_sha=sha,
+                    expected_session_id=sid,
+                    require_expected_session_id=True,
+                )
+                self.assertIsNone(parsed, f"Expected fail-closed conflict for {prefix!r}")
+                self.assertIn("conflicting", reason.lower())
+
 if __name__ == "__main__":
     unittest.main()

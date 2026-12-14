@@ -176,6 +176,12 @@ _OWNER_BODY_CONFLICT_RE = re.compile(
     r"|不予批准|不能批准|不予通过|拒绝合入|驳回发布)",
     re.IGNORECASE | re.MULTILINE,
 )
+_OWNER_OUTSIDE_BODY_CONFLICT_RE = re.compile(
+    r"(?:^\s*(?:[#>*_\-\s]*)(?:final[\s_-]+verdict|verdict|decision|status|conclusion|最终裁决|最终结论|裁决|结论)[*_\s]*[:：][*_\s]*(?:(?:REJECT(?:ED)?|ACCEPT_WITH_CHANGES|CHANGES_REQUESTED|BLOCK(?:ED)?|FAIL(?:ED)?|(?:do\s+not|don['’]t|cannot|can['’]t|unable\s+to)\s+approve|not\s+approved)\b|不予批准|不能批准|不予通过|不通过|不批准|拒绝合入|拒绝|驳回发布|驳回)"
+    r"|(?:^|(?<=[.!?。\n:：])\s*)(?:I|We)\s+(?:(?:cannot|can['’]t|do\s+not|don['’]t|will\s+not|won['’]t|am\s+unable\s+to|are\s+unable\s+to|must\s+not)\s+approve\b|reject\s+(?:this|the)\s+(?:pr|release|change|patch|commit|merge)\b)|(?:^|(?<=[。！？\n:：])\s*)(?:本人|我|本\s*owner|owner\s+[a-k])\s*(?:不予批准|不能批准|不予通过|拒绝合入|驳回发布|拒绝批准)"
+    r"|^\s*(?:[#>*_\-\s]*)(?:(?:REJECT|ACCEPT_WITH_CHANGES|CHANGES_REQUESTED|NOT\s+APPROVED|CANNOT\s+APPROVE|DO\s+NOT\s+APPROVE|UNABLE\s+TO\s+APPROVE)\b|不予批准|不能批准|不予通过|拒绝合入|驳回发布)[*_.\s!！。]*$)",
+    re.IGNORECASE | re.MULTILINE,
+)
 _RELEASE_APPROVAL_BAN_RE = re.compile(
     r"(?:"
     r"非审批型横切专家角色"
@@ -780,7 +786,7 @@ def parse_owner_approval(
     chosen = parsed_blocks[-1]
     if chosen.verdict == "APPROVE":
         outside_text = auth_text if used_trailing_fence else APPROVAL_BLOCK_RE.sub("", auth_text)
-        if _OWNER_BODY_CONFLICT_RE.search(outside_text):
+        if _OWNER_OUTSIDE_BODY_CONFLICT_RE.search(outside_text):
             return None, f"Owner {expected_owner}: conflicting rejection phrase in authoritative body"
     if require_eleven_questions:
         if used_trailing_fence and tf_match is not None:
