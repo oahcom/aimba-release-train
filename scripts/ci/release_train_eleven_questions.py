@@ -89,11 +89,10 @@ _HTML_RAWTEXT_CLOSE_RE_MAP = {
     for tag in ("script", "style", "textarea", "title", "xmp", "iframe", "noembed", "noframes", "noscript")
 }
 _HTML_ANY_TAG_START_RE = re.compile(r"</?[A-Za-z][A-Za-z0-9:-]*\b")
-_HTML_INLINE_OPEN_TAG_RE = re.compile(r"<[A-Za-z][A-Za-z0-9:-]*(?=[ \t\r\n\x0c/])")
+_HTML_INLINE_OPEN_TAG_RE = re.compile(r"</?[A-Za-z][A-Za-z0-9:-]*(?=[ \t\r\n\x0c/])")
 _HTML_COMMENT_END_RE = re.compile(r"--!?>")
 _LINE_BREAK_CHARS = frozenset("\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029")
 _LINE_BREAK_RE = re.compile(r"\r\n|[\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]")
-_STRIP_SPECIAL_RE = re.compile(r"\r\n|[<`\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]")
 _NEXT_INTERESTING_RE = re.compile(r"[<`]|(?:\r\n|[\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029])(?=[>`~]|\s)")
 _AUTH_LT_SECOND_CHARS = frozenset("!pcstinxPCSTINX")
 
@@ -243,11 +242,13 @@ def _find_html_tag_end(
         next_q = -1 if (dq_in == -1 and sq_in == -1) else (dq_in if sq_in == -1 or (dq_in != -1 and dq_in < sq_in) else sq_in)
         if memo_len > 5:
             if cur_lt != -1 and cur_lt < p:
-                cur_lt = memo[5] = s.find("<", p)
+                cur_lt = s.find("<", p)
             if cur_lt != -1 and cur_lt < (gt if next_q == -1 else next_q):
                 failed_quotes.update(extra_visited) if extra_visited is not None else failed_quotes.add(first_pos)
                 return -1, next_gt
         if next_q == -1:
+            if memo_len > 5:
+                memo[5] = cur_lt
             return gt, gt
         pos = next_q
 
@@ -525,7 +526,7 @@ def _strip_non_authoritative_text_with_meta(
                 i = nxt_i
                 continue
 
-        if has_auth_html and s[i] == "<" and s[i + 1 : i + 2].isalpha():
+        if has_auth_html and s[i] == "<" and (s[i + 1 : i + 2].isalpha() or (s[i + 1 : i + 2] == "/" and s[i + 2 : i + 3].isalpha())):
             tag_end, next_gt = _try_skip_inline_html_tag(s, i, next_gt, tag_memo)
             if tag_end != -1:
                 out.append(s[i : tag_end + 1])
@@ -608,7 +609,7 @@ def strip_non_authoritative_both_with_meta(text: str) -> Tuple[str, str, bool]:
                 i = nxt_i
                 continue
 
-        if has_auth_html and s[i] == "<" and s[i + 1 : i + 2].isalpha():
+        if has_auth_html and s[i] == "<" and (s[i + 1 : i + 2].isalpha() or (s[i + 1 : i + 2] == "/" and s[i + 2 : i + 3].isalpha())):
             tag_end, next_gt = _try_skip_inline_html_tag(s, i, next_gt, tag_memo)
             if tag_end != -1:
                 chunk = s[i : tag_end + 1]

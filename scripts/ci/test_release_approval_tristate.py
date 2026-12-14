@@ -3590,5 +3590,83 @@ class TestRound2ThreePartyAuditRemediation(unittest.TestCase):
         self.assertEqual(parsed_50k.verdict, "APPROVE", reason_50k)
         self.assertFalse(parsed_50k.is_bug)
 
+    def test_r23_six_defects_regression(self) -> None:
+        """R23 root-cause regression coverage for all 6 audit findings."""
+        fenced_b = (
+            "```\n"
+            "AIMBA_RELEASE_APPROVAL:\n"
+            "owner: B\n"
+            f"release_sha: {SHA_HEAD}\n"
+            f"session_id: {SID_1}\n"
+            "verdict: APPROVE\n"
+            "rejected_prs: none\n"
+            "summary: Verified changes and all tests pass.\n"
+            "```"
+        )
+
+        # 1) P0-1: Chinese cross-line & spaced deny phrase prefilter dead-branch bypass
+        # 2) P0-2: Closing HTML tag attributes embedding <pre>/<script> swallowing VERDICT: REJECT
+        # 3) P0-3: HTML attribute cross-line leading spaces / prefix words
+        # 4) P1-4: English I/We subject prefix cross-line negation
+        # 6) P1-6: JSON \uXXXX homoglyph normalization
+        r23_conflict_payloads = [
+            "不予批\n准",
+            "不能批\n准",
+            "不予通\n过",
+            "驳\n回发布",
+            "不\n予\n批\n准",
+            "拒\n绝\n合\n入",
+            "不予批 准",
+            "驳 回 发 布",
+            '</b x="<pre>">VERDICT: REJECT</pre>',
+            '</div x="<script>">VERDICT: REJECT</script>',
+            '<b title=" VERDICT:\nREJECT">ok</b>',
+            '<b title="Note: VERDICT:\nREJECT">ok</b>',
+            '<b title=" do\nnot\napprove">ok</b>',
+            "I do\nnot\napprove",
+            "We cannot\napprove",
+            '{"verdict": "R\\u0415JECT"}',
+            '{"\\u0420assed": false}',
+            '{"a\\u0440proved": false}',
+        ]
+        for payload in r23_conflict_payloads:
+            with self.subTest(r23_conflict=payload):
+                parsed, reason = ra.parse_owner_approval_tristate(
+                    f"{payload}\n{fenced_b}",
+                    expected_owner="B",
+                    expected_sha=SHA_HEAD,
+                    expected_session_id=SID_1,
+                    require_expected_session_id=True,
+                )
+                self.assertEqual(
+                    parsed.verdict,
+                    "UNKNOWN",
+                    f"Expected UNKNOWN for {payload!r}, got {parsed.verdict} ({reason})",
+                )
+                self.assertTrue(parsed.is_bug)
+
+        # 3b) P0-3 positive: single-line English quote in Q1-Q11 prose must NOT false-positive
+        q1_to_q11_quote = "\n".join([
+            'Q1: Verified gate emits "cannot approve stale head SHA" when stale.',
+            *(f"Q{n}: Verified." for n in range(2, 12)),
+            fenced_b,
+        ])
+        parsed_pos, reason_pos = ra.parse_owner_approval_tristate(
+            q1_to_q11_quote,
+            expected_owner="B",
+            expected_sha=SHA_HEAD,
+            expected_session_id=SID_1,
+            require_expected_session_id=True,
+        )
+        self.assertEqual(parsed_pos.verdict, "APPROVE", reason_pos)
+        self.assertFalse(parsed_pos.is_bug)
+
+        # 5) P1-5: _find_html_tag_end rollback must not corrupt memo[5] cursor
+        from scripts.ci._release_approval_text_norm import _strip_safe_html_inline_tags
+
+        sample_m5 = '<span a="<b title=1 <c>" d="unclosed>ok'
+        cleaned_m5 = _strip_safe_html_inline_tags(sample_m5)
+        self.assertIn("<b title=1 <c>", cleaned_m5)
+
 if __name__ == "__main__":
     unittest.main()

@@ -16,7 +16,7 @@ try:
     from scripts.ci._release_approval_text_norm import (
         _ANY_HTML_TAG_START_RE,
         _RE_IGNORECASE_FOLD,
-        _SAFE_HTML_INLINE_TAG_START_RE,
+        _HOMOGLYPH_TRANS,
         _VERDICT_LABEL_RE,
         _iter_html_normalized_variants,
         _normalize_clause,
@@ -32,7 +32,7 @@ except ImportError:
     from _release_approval_text_norm import (  # type: ignore[no-redef]
         _ANY_HTML_TAG_START_RE,
         _RE_IGNORECASE_FOLD,
-        _SAFE_HTML_INLINE_TAG_START_RE,
+        _HOMOGLYPH_TRANS,
         _VERDICT_LABEL_RE,
         _iter_html_normalized_variants,
         _normalize_clause,
@@ -93,16 +93,15 @@ _VERDICT_LINE_KEYWORDS_LOWER = (
     "reject", "accept_with_changes", "changes_requested", "request_changes", "do_not_merge",
     "nack", "hold", "block", "fail", "deny", "denied", "veto", "decline", "abort", "false",
 )
-_PHRASE_HINT_KEYWORDS_LOWER = ("approve", "changes", "do_not_merge", "merge", "批准", "通过", "合入", "驳回", "拒绝")
+_PHRASE_HINT_KEYWORDS_LOWER = ("approve", "changes", "do_not_merge", "merge", "批", "通", "合", "驳", "拒")
 _EMPHASIS_CHARS_RE = re.compile(r"[_*~]")
-_JSON_BOOL_HINT_RE = re.compile(r"false|true", re.IGNORECASE)
 _JSON_UNICODE_ESCAPE_RE = re.compile(r"\\u([0-9a-fA-F]{4})")
 _CONFLICT_PREFILTER_KEYWORDS_LOWER = (
     "reject", "changes", "do_not_merge", "merge", "nack", "hold", "block", "fail",
     "deny", "denied", "declin", "abort", "approv", "veto",
-    "批准", "通过", "合入", "驳回", "拒绝",
+    "批", "通", "合", "驳", "拒",
 )
-_MULTILINE_HINT_KEYWORDS_LOWER = (":", "：", "approv", "changes", "merge", "批准", "通过", "合入", "驳回", "拒绝")
+_MULTILINE_HINT_KEYWORDS_LOWER = (":", "：", "approv", "changes", "merge", "批", "通", "合", "驳", "拒")
 
 
 def _decode_json_unicode_escapes(text: str) -> str:
@@ -113,7 +112,8 @@ def _decode_json_unicode_escapes(text: str) -> str:
         cp = int(m.group(1), 16)
         return m.group(0) if 0xD800 <= cp <= 0xDFFF else chr(cp)
 
-    return _JSON_UNICODE_ESCAPE_RE.sub(_repl, text)
+    decoded = _JSON_UNICODE_ESCAPE_RE.sub(_repl, text)
+    return decoded if decoded.isascii() else decoded.translate(_HOMOGLYPH_TRANS)
 
 
 def _has_conflict_prefilter_hit(text: str) -> bool:
@@ -230,7 +230,7 @@ _REJECT_STATUS_EXTENDED_TOKENS_RE = (
 _EN_DENY_APPROVAL_PHRASES_RE = (
     r"(?:cannot|can['’]t|do[ \t]+not|don['’]t|did[ \t]+not|didn['’]t|unable[ \t]+to)[ \t]+approve|not[ \t]+approved"
 )
-_ZH_HARD_REJECT_TOKENS_RE = r"不予批准|不能批准|不予通过|拒绝合入|驳回发布"
+_ZH_HARD_REJECT_TOKENS_RE = r"不[ \t]*予[ \t]*批[ \t]*准|不[ \t]*能[ \t]*批[ \t]*准|不[ \t]*予[ \t]*通[ \t]*过|拒[ \t]*绝[ \t]*合[ \t]*入|驳[ \t]*回[ \t]*发[ \t]*布"
 _ZH_EXPLICIT_REJECT_TOKENS_RE = rf"{_ZH_HARD_REJECT_TOKENS_RE}|无法批准|无法通过|无法合入|拒绝批准|驳回"
 _ZH_LABEL_REJECT_TOKENS_RE = rf"{_ZH_EXPLICIT_REJECT_TOKENS_RE}|不批准|不通过|拒绝"
 _ZH_ADVERB_NO_LEAD_WS_RE = r"(?:(?:目前|当前|暂时|明确|正式|坚决|决定|特此|无法|暂|仍|依然|实在)[ \t]*){0,2}"
@@ -321,14 +321,8 @@ _EN_PRECEDING_CONDITIONAL_RE = re.compile(
     r"(?:if|when|whenever)\b",
     re.IGNORECASE,
 )
-_CONFLICT_LINE_PREFILTER_RE = re.compile(
-    r"reject|accept_with_changes|changes[ \t\n_-]+requested|request(?:ing|ed|s)?[ \t\n_-]+changes"
-    r"|do[ \t\n_-]+not[ \t\n_-]+merge|nack|hold|block|fail|deny|denied|declin|abort|approv|veto"
-    r"|批准|通过|合入|驳回|拒绝",
-    re.IGNORECASE,
-)
 _MULTILINE_DENY_PHRASE_RE = re.compile(
-    rf"(?:^[ \t#>*+\-]*(?:(?:cannot|can['’]t|do[ \t\n]+not|don['’]t|did[ \t\n]+not|didn['’]t|unable[ \t\n]+to|no)[ \t]*\n[ \t]*approve"
+    rf"(?:^[ \t#>*+\-]*(?:(?:i|we)[ \t]+)?(?:(?:cannot|can['’]t|do[ \t\n]+not|don['’]t|did[ \t\n]+not|didn['’]t|unable[ \t\n]+to|no)[ \t]*\n[ \t]*approve"
     rf"|do[ \t]*\n[ \t]*not[ \t\n]+approve"
     rf"|unable[ \t]*\n[ \t]*to[ \t\n]+approve"
     rf"|not[ \t]*\n[ \t]*approved"
@@ -339,9 +333,15 @@ _MULTILINE_DENY_PHRASE_RE = re.compile(
     rf"|不(?=[ \t]*\n|[ \t]*[予能][ \t]*\n|[ \t]*[予能][ \t]*[批通][ \t]*\n)(?:[ \t\n]*予[ \t\n]*批[ \t\n]*准|[ \t\n]*能[ \t\n]*批[ \t\n]*准|[ \t\n]*予[ \t\n]*通[ \t\n]*过)"
     rf"|拒(?=[ \t]*\n|[ \t]*绝[ \t]*\n|[ \t]*绝[ \t]*合[ \t]*\n)[ \t\n]*绝[ \t\n]*合[ \t\n]*入"
     rf"|驳(?=[ \t]*\n|[ \t]*回[ \t]*\n|[ \t]*回[ \t]*发[ \t]*\n)[ \t\n]*回[ \t\n]*发[ \t\n]*布"
-    rf"|(?:^[ \t#>*+\-]*|(?<=[\"'=]))(?:final[ \t_\-*`~]+verdict|verdict|decision|status|conclusion|outcome|recommendation|最终裁决|裁决|结论)[ \t]*[:：][ \t]*\n[ \t]*{_CONFLICT_TOKENS_PAT}\b"
-    rf"|(?<=[\"'=])(?:cannot|can['’]t|do[ \t\n]+not|don['’]t|unable[ \t\n]+to)[ \t\n]+approve\b"
-    rf"|(?<=[\"'=])(?:not[ \t]*\n[ \t]*approved|changes[ \t]*\n[ \t]*requested|request[ \t]*\n[ \t]*changes|do[ \t\n]+not[ \t\n]+merge)\b)",
+    rf"|(?:\b(?:final[ \t_\-*`~]+verdict|verdict|decision|status|conclusion|outcome|recommendation)|最终裁决|裁决|结论)[ \t]*[:：][ \t]*\n[ \t]*{_CONFLICT_TOKENS_PAT}\b"
+    rf"|\b(?:(?:cannot|can['’]t|do[ \t\n]+not|don['’]t|unable[ \t\n]+to)[ \t]*\n[ \t]*approve"
+    rf"|do[ \t]*\n[ \t]*not[ \t\n]+approve"
+    rf"|unable[ \t]*\n[ \t]*to[ \t\n]+approve"
+    rf"|not[ \t]*\n[ \t]*approved"
+    rf"|changes[ \t]*\n[ \t]*requested"
+    rf"|request[ \t]*\n[ \t]*changes"
+    rf"|do[ \t\n]+not[ \t]*\n[ \t]*merge"
+    rf"|do[ \t]*\n[ \t]*not[ \t\n]+merge)\b)",
     re.IGNORECASE | re.MULTILINE,
 )
 _EN_SUBJECT_REJECT_RE = re.compile(
