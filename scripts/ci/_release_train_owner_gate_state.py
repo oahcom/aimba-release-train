@@ -563,10 +563,14 @@ def try_reserve_attempt_with_lock(
                     file=sys.stderr,
                 )
                 return True
-            if len(entries) >= max_runs:
+            same_head_entries = [
+                e for e in entries
+                if isinstance(e, Mapping) and str(e.get("head") or "").lower() == head_lc
+            ]
+            if len(same_head_entries) >= max_runs:
                 print(
                     f"[owner-gate] INFO [ATTEMPT_ALREADY_RECORDED]: {rb_key} "
-                    f"max_runs={max_runs} reached ({len(entries)} entries, fail-closed)",
+                    f"max_runs={max_runs} reached ({len(same_head_entries)}/{len(entries)} entries for head {head_lc}, fail-closed)",
                     file=sys.stderr,
                 )
                 return False

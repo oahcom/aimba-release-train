@@ -904,5 +904,77 @@ class ReleaseApprovalTestCase(unittest.TestCase):
                 self.assertEqual(parsed.rejected_prs, expected)
 
 
+
+class ConflictScanBacktickMaskingTests(unittest.TestCase):
+    def test_approve_ignores_conflict_keywords_inside_paired_backticks_and_fences(self) -> None:
+        sid = "s-deadlock2-ok"
+        text = (
+            "1. Verified `changes_requested` and `accept_with_changes` state transitions.\n"
+            "```python\nstatus = 'changes_requested'\nverdict: REJECT\n```\n"
+            "```\n"
+            "AIMBA_RELEASE_APPROVAL:\n"
+            "owner: K\n"
+            f"release_sha: {SHA}\n"
+            f"session_id: {sid}\n"
+            "verdict: APPROVE\n"
+            "rejected_prs: none\n"
+            "summary: Verified `changes_requested` and ``cannot approve`` handling in PR #4187\n"
+            "```\n"
+        )
+        parsed, reason = ra.parse_owner_approval(
+            text,
+            expected_owner="K",
+            expected_sha=SHA,
+            expected_session_id=sid,
+            require_expected_session_id=True,
+        )
+        self.assertIsNotNone(parsed, reason)
+        assert parsed is not None
+        self.assertEqual(parsed.verdict, "APPROVE")
+        self.assertIn("`changes_requested`", parsed.summary)
+
+    def test_approve_still_fails_closed_on_unquoted_or_unclosed_backtick_conflict(self) -> None:
+        sid = "s-deadlock2-fail"
+        text_unclosed = (
+            "```\n"
+            "AIMBA_RELEASE_APPROVAL:\n"
+            "owner: K\n"
+            f"release_sha: {SHA}\n"
+            f"session_id: {sid}\n"
+            "verdict: APPROVE\n"
+            "rejected_prs: none\n"
+            "summary: Broken ` note; cannot approve this PR\n"
+            "```\n"
+        )
+        parsed, reason = ra.parse_owner_approval(
+            text_unclosed,
+            expected_owner="K",
+            expected_sha=SHA,
+            expected_session_id=sid,
+            require_expected_session_id=True,
+        )
+        self.assertIsNone(parsed)
+        self.assertIn("conflicting rejection phrase", reason)
+
+        text_outside = (
+            "I cannot approve this change as written.\n"
+            "AIMBA_RELEASE_APPROVAL:\n"
+            "owner: K\n"
+            f"release_sha: {SHA}\n"
+            f"session_id: {sid}\n"
+            "verdict: APPROVE\n"
+            "rejected_prs: none\n"
+            "summary: Verified PR #4187\n"
+        )
+        parsed2, reason2 = ra.parse_owner_approval(
+            text_outside,
+            expected_owner="K",
+            expected_sha=SHA,
+            expected_session_id=sid,
+            require_expected_session_id=True,
+        )
+        self.assertIsNone(parsed2)
+        self.assertIn("conflicting rejection phrase", reason2)
+
 if __name__ == "__main__":
     unittest.main()

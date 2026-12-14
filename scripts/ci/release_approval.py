@@ -208,6 +208,48 @@ def strip_non_authoritative_markdown(text: str) -> str:
     return _strip_non_authoritative_text(text)
 
 
+def _strip_code_for_conflict_scan(text: str) -> str:
+    """Strip fenced/block non-authoritative markdown and paired inline backticks without truncating on unclosed backticks."""
+    s = strip_non_authoritative_block_markdown(text or "")
+    n = len(s)
+    out: list[str] = []
+    i = 0
+    while i < n:
+        if s[i] == "`":
+            j = i
+            while j < n and s[j] == "`":
+                j += 1
+            ticks = j - i
+            k = j
+            found = -1
+            while k < n:
+                if s[k] == "`":
+                    m = k
+                    while m < n and s[m] == "`":
+                        m += 1
+                    if m - k == ticks:
+                        found = k
+                        break
+                    k = m
+                else:
+                    k += 1
+            if found != -1:
+                out.append(" ")
+                i = found + ticks
+                continue
+            out.append(s[i:j])
+            i = j
+            continue
+        out.append(s[i])
+        i += 1
+    return "".join(out)
+
+
+def _has_owner_body_conflict(text: str) -> bool:
+    """Check for conflicting rejection phrases outside fenced code blocks and paired inline backticks."""
+    return bool(_OWNER_BODY_CONFLICT_RE.search(_strip_code_for_conflict_scan(text)))
+
+
 def _validate_repo_relative_path(raw_path: str, *, repo_root: Path | None = None) -> Path:
     """Reject empty, absolute, backslash, NUL, '..'-traversal, or symlink-escaping paths."""
     if not raw_path or "\x00" in raw_path or "\\" in raw_path:
@@ -711,9 +753,9 @@ def _parse_single_approval_block(
     )
     if parsed_rejected is None:
         return None, scope_reason
-    if verdict == "APPROVE" and extra_lines and _OWNER_BODY_CONFLICT_RE.search("\n".join(extra_lines)):
+    if verdict == "APPROVE" and extra_lines and _has_owner_body_conflict("\n".join(extra_lines)):
         return None, f"Owner {expected_owner}: conflicting rejection phrase in approval block (Fail-Closed)"
-    if verdict == "APPROVE" and _OWNER_BODY_CONFLICT_RE.search(summary):
+    if verdict == "APPROVE" and _has_owner_body_conflict(summary):
         return None, f"Owner {expected_owner}: conflicting rejection phrase in summary (Fail-Closed)"
 
     return (
@@ -780,7 +822,7 @@ def parse_owner_approval(
     chosen = parsed_blocks[-1]
     if chosen.verdict == "APPROVE":
         outside_text = auth_text if used_trailing_fence else APPROVAL_BLOCK_RE.sub("", auth_text)
-        if _OWNER_BODY_CONFLICT_RE.search(outside_text):
+        if _has_owner_body_conflict(outside_text):
             return None, f"Owner {expected_owner}: conflicting rejection phrase in authoritative body"
     if require_eleven_questions:
         if used_trailing_fence and tf_match is not None:

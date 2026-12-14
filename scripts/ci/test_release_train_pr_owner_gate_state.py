@@ -19,6 +19,7 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 from scripts.ci import _release_train_turbo_helpers as turbo_helpers
+from scripts.ci import _release_train_owner_gate_state as state_mod
 from scripts.ci import release_train_pr_owner_gate as gate
 from scripts.ci.test_release_train_pr_owner_gate import (
     BASE_SHA,
@@ -1224,6 +1225,72 @@ class TestOwnerGateBudgetAndRollbackState(unittest.TestCase):
             self.assertNotIn("reconcile failed", stderr_buf.getvalue())
             self.assertNotIn("gh api", stderr_buf.getvalue())
 
+
+
+class CrossHeadMaxRunsIsolationTests(unittest.TestCase):
+    def test_new_head_sha_gets_fresh_max_runs_quota_while_preserving_old_audit(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            state_path = Path(td) / "attempt_state.json"
+            repo = "oahcom/AiMemoryBrainArchitecture"
+            pr = 4187
+            head_old = "a" * 40
+            head_new = "b" * 40
+
+            self.assertTrue(
+                state_mod.try_reserve_attempt_with_lock(
+                    state_path, repo, pr, 1, head_old,
+                    lock_fn=lambda *_a, **_k: contextlib.nullcontext(), max_runs=2,
+                )
+            )
+            state_mod.mark_attempt_outcome_with_lock(
+                state_path, repo, pr, 1, head_old,
+                outcome_status="failed_terminal", lock_fn=lambda *_a, **_k: contextlib.nullcontext(),
+            )
+            self.assertTrue(
+                state_mod.try_reserve_attempt_with_lock(
+                    state_path, repo, pr, 2, head_old,
+                    lock_fn=lambda *_a, **_k: contextlib.nullcontext(), max_runs=2,
+                )
+            )
+            state_mod.mark_attempt_outcome_with_lock(
+                state_path, repo, pr, 2, head_old,
+                outcome_status="failed_terminal", lock_fn=lambda *_a, **_k: contextlib.nullcontext(),
+            )
+            self.assertFalse(
+                state_mod.try_reserve_attempt_with_lock(
+                    state_path, repo, pr, 3, head_old,
+                    lock_fn=lambda *_a, **_k: contextlib.nullcontext(), max_runs=2,
+                )
+            )
+
+            self.assertTrue(
+                state_mod.try_reserve_attempt_with_lock(
+                    state_path, repo, pr, 1, head_new,
+                    lock_fn=lambda *_a, **_k: contextlib.nullcontext(), max_runs=2,
+                )
+            )
+            state_mod.mark_attempt_outcome_with_lock(
+                state_path, repo, pr, 1, head_new,
+                outcome_status="failed_terminal", lock_fn=lambda *_a, **_k: contextlib.nullcontext(),
+            )
+            self.assertTrue(
+                state_mod.try_reserve_attempt_with_lock(
+                    state_path, repo, pr, 2, head_new,
+                    lock_fn=lambda *_a, **_k: contextlib.nullcontext(), max_runs=2,
+                )
+            )
+            self.assertFalse(
+                state_mod.try_reserve_attempt_with_lock(
+                    state_path, repo, pr, 3, head_new,
+                    lock_fn=lambda *_a, **_k: contextlib.nullcontext(), max_runs=2,
+                )
+            )
+
+            saved = json.loads(state_path.read_text(encoding="utf-8"))
+            entries = saved[f"{repo.lower()}#{pr}"]
+            self.assertEqual(len(entries), 4)
+            self.assertEqual(sum(1 for e in entries if e["head"] == head_old), 2)
+            self.assertEqual(sum(1 for e in entries if e["head"] == head_new), 2)
 
 if __name__ == "__main__":
     unittest.main()
