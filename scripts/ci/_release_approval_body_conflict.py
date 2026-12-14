@@ -305,10 +305,10 @@ _EN_CANDIDATE_MODIFIER_RE = (
     r"(?:(?:current|candidate|proposed|pending|target|above|incoming|latest|upcoming|active|new|final)[ \t]+)"
 )
 _EN_CANDIDATE_NOUN_SG_RE = (
-    r"(?:pr\b|pull[ \t]+request\b|release\b|change\b|patch\b|commit\b|merge\b|fix\b|diff\b|version\b|batch\b|candidate\b)"
+    r"(?:pr\b|pull[ \t]+request\b|release\b|change\b|patch\b|commit\b|merge\b|fix\b|diff\b|version\b|batch\b|candidate\b|submission\b)"
 )
 _EN_CANDIDATE_NOUN_PL_RE = (
-    r"(?:prs\b|pull[ \t]+requests\b|releases\b|changes\b|patches\b|commits\b|merges\b|fixes\b|diffs\b|versions\b|batches\b|candidates\b)"
+    r"(?:prs\b|pull[ \t]+requests\b|releases\b|changes\b|patches\b|commits\b|merges\b|fixes\b|diffs\b|versions\b|batches\b|candidates\b|submissions\b)"
 )
 _EN_CANDIDATE_TARGET_RE = re.compile(
     r"[ \t]*(?:(?:merging|shipping|landing|releasing|accepting)[ \t]+)?"
@@ -317,7 +317,7 @@ _EN_CANDIDATE_TARGET_RE = re.compile(
     rf"|(?:(?:this|the|that)[ \t]+)?{_EN_CANDIDATE_MODIFIER_RE}?{_EN_CANDIDATE_NOUN_SG_RE}"
     rf"|(?:(?:any|all|either|neither)[ \t]+of[ \t]+)?(?:these|those)[ \t]+{_EN_CANDIDATE_MODIFIER_RE}?{_EN_CANDIDATE_NOUN_PL_RE}"
     r"|(?:any|all|either|neither)[ \t]+of[ \t]+(?:these|those)(?=$|[\s.,;:!?。！？；，:：—–\-\)\）\]】])"
-    r"|(?:this|that)(?=$|[\s.,;:!?。！？；，:：—–\-\)\）\]】])"
+    r"|(?:this|that|the[ \t]+(?:above|foregoing|same)|above|foregoing)(?=$|[\s.,;:!?。！？；，:：—–\-\)\）\]】])"
     r"|it\b|#\d+\b|as[- \t]+is\b|without\b|until\b|due[ \t]+to\b|because\b|now\b|yet\b"
     r"|for[ \t]+(?:this|the|these|those|now)\b"
     r")",
