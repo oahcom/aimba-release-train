@@ -202,9 +202,33 @@ def eject_replay_failures(
         pr_num = item.get("number")
         raw_reason = str(item.get("reason") or "replay_conflict")
         if pr_num is None:
+            attested_pr = item.get("attested_by_pr")
+            has_attested_pr = (
+                isinstance(attested_pr, int)
+                and not isinstance(attested_pr, bool)
+                and attested_pr > 0
+            )
+            commit_sha = str(item.get("commit") or "").strip()
+            if has_attested_pr and raw_reason == "cherry_pick_conflict_after_main_hotfix":
+                sha_suffix = f" (attested commit {commit_sha[:12]})" if commit_sha else ""
+                phase0_reason = f"Phase 0 replay on {today_branch}: {raw_reason}{sha_suffix}"
+                _eject_integrated_pr(
+                    gh,
+                    attested_pr,
+                    today_branch,
+                    raw_reason,
+                    phase0_reason,
+                    stage="phase0_replay",
+                    main_sha=main_sha,
+                    conflict_state_path=conflict_state_path,
+                    lock_file=lock_file,
+                    eject_message=f"Failed Phase 0 replay on {today_branch}: {raw_reason}{sha_suffix}",
+                )
+                continue
             if item.get("transient"):
+                commit_label = commit_sha[:12] if commit_sha else "unknown"
                 print(
-                    f"WARNING: deferring PR #unknown on {today_branch} "
+                    f"WARNING: deferring unassociated commit {commit_label} on {today_branch} "
                     f"without permanent ejection label: {raw_reason}",
                     file=sys.stderr,
                 )
