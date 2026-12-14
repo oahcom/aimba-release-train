@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from scripts.ci._release_train_integration_helpers import parse_retroactive_attestation_commits
+from scripts.ci._release_train_diff_fingerprint import RECEIPT_RE as _RECEIPT_RE
 from scripts.ci._release_train_owner_gate_state import (
     _READY_FOR_RELEASE_LABEL,
     _comment_author_login,
@@ -29,11 +30,6 @@ TIER_REGULAR = 1
 TIER_BLOCKED_OR_CONFLICTED = 2
 
 _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
-_RECEIPT_RE = re.compile(
-    r"<!--\s*aimba-owner-gate:\s*run=(?P<run>[12])/2\s+"
-    r"head=(?P<head>[0-9a-fA-F]{40})\s+"
-    r"status=(?P<status>passed|changes_requested|auto_bypassed)\s*-->"
-)
 
 
 def load_attempt_state_readonly(path: Path | None) -> Mapping[str, Any]:

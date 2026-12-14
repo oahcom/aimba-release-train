@@ -7,6 +7,7 @@ import fcntl
 import os
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
@@ -27,6 +28,19 @@ _SAFE_GIT_CONFIG_FLAGS: Tuple[str, ...] = (
 )
 
 _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+_THREAD_HELD_REPO_LOCKS = threading.local()
+
+
+def _lock_key(repo_dir: Path) -> str:
+    return str(Path(f"{repo_dir}.lock").resolve())
+
+
+def is_managed_repo_lock_held(repo_dir: Path) -> bool:
+    """Return True if the current thread currently holds `managed_repo_lock(repo_dir)`."""
+    held = getattr(_THREAD_HELD_REPO_LOCKS, "counts", None)
+    if not held:
+        return False
+    return int(held.get(_lock_key(repo_dir), 0)) > 0
 
 
 def _require_hex40(value: str, label: str) -> str:
@@ -96,6 +110,7 @@ def managed_repo_lock(repo_dir: Path, *, timeout_seconds: float = 60.0) -> Itera
     """Serialize concurrent access to a shared managed git clone via non-blocking fcntl.flock."""
     lock_path = Path(f"{repo_dir}.lock")
     lock_path.parent.mkdir(parents=True, exist_ok=True)
+    key = str(lock_path.resolve())
     deadline = time.monotonic() + max(0.0, float(timeout_seconds))
     with open(lock_path, "a+", encoding="utf-8") as fh:
         while True:
@@ -106,9 +121,19 @@ def managed_repo_lock(repo_dir: Path, *, timeout_seconds: float = 60.0) -> Itera
                 if time.monotonic() >= deadline:
                     raise TimeoutError(f"Timed out after {timeout_seconds}s waiting for repo lock: {lock_path}") from exc
                 time.sleep(0.1)
+        held = getattr(_THREAD_HELD_REPO_LOCKS, "counts", None)
+        if held is None:
+            held = {}
+            _THREAD_HELD_REPO_LOCKS.counts = held
+        held[key] = int(held.get(key, 0)) + 1
         try:
             yield
         finally:
+            remaining = int(held.get(key, 1)) - 1
+            if remaining <= 0:
+                held.pop(key, None)
+            else:
+                held[key] = remaining
             fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 

@@ -439,6 +439,7 @@ class OwnerApproval:
     batch_block: bool = False
     verdict_classification: str = ""  # "approved" | "business_reject" | "bug"
     bug_code: str = ""
+    reused_session_ids: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         norm_verdict, default_cls, _is_bug = classify_verdict(self.verdict)
@@ -453,6 +454,27 @@ class OwnerApproval:
             str(self.verdict or "").strip().upper() not in (VERDICT_APPROVE, VERDICT_REJECT)
             or self.verdict_classification == VERDICT_CLASSIFICATION_BUG
         )
+
+    @property
+    def all_session_ids(self) -> tuple[str, ...]:
+        seen: list[str] = []
+        for raw in (self.session_id, *(self.reused_session_ids or ())):
+            sid = str(raw or "").strip()
+            if sid and sid not in seen:
+                seen.append(sid)
+        return tuple(seen)
+
+
+def _approval_session_ids(item: OwnerApproval) -> tuple[str, ...]:
+    sids = getattr(item, "all_session_ids", None)
+    if sids is not None:
+        return tuple(sids)
+    seen: list[str] = []
+    for raw in (getattr(item, "session_id", ""), *(getattr(item, "reused_session_ids", ()) or ())):
+        sid = str(raw or "").strip()
+        if sid and sid not in seen:
+            seen.append(sid)
+    return tuple(seen)
 
 
 @dataclass(frozen=True)
@@ -611,7 +633,7 @@ def verify_all_owner_approvals(
     rejected_prs: set[int] = set()
     batch_block = False
     used_sessions: set[str] = set()
-    forbidden = {s.strip() for s in forbidden_sessions if s and s.strip()}
+    forbidden = {s.strip().lower() for s in forbidden_sessions if s and s.strip()}
 
     for owner in required_all:
         owner_items = all_by_owner.get(owner, [])
@@ -650,17 +672,19 @@ def verify_all_owner_approvals(
             continue
         owner_items = owner_items or [item]
         for it in owner_items:
-            sid = str(it.session_id or "").strip()
-            if not sid:
+            sids = _approval_session_ids(it)
+            if not sids:
                 reason = f"Owner {owner} missing non-empty session_id (Fail-Closed)"
                 return _build_binding_bug_decision(owner, reason, "", expected_sha, by_owner, required_all)
-            if sid in forbidden:
-                reason = f"Owner {owner} session {sid!r} collides with PR worker session"
-                return _build_binding_bug_decision(owner, reason, sid, expected_sha, by_owner, required_all)
-            if sid in used_sessions:
-                reason = f"Owner {owner} reused approval session {sid!r}"
-                return _build_binding_bug_decision(owner, reason, sid, expected_sha, by_owner, required_all)
-        used_sessions.update(sid for it in owner_items if (sid := str(it.session_id or "").strip()))
+            for sid in sids:
+                sid_l = sid.lower()
+                if sid_l in forbidden:
+                    reason = f"Owner {owner} session {sid!r} collides with PR worker session"
+                    return _build_binding_bug_decision(owner, reason, sid, expected_sha, by_owner, required_all)
+                if sid_l in used_sessions:
+                    reason = f"Owner {owner} reused approval session {sid!r}"
+                    return _build_binding_bug_decision(owner, reason, sid, expected_sha, by_owner, required_all)
+        used_sessions.update(sid.lower() for it in owner_items for sid in _approval_session_ids(it))
         if classify_verdict(item.verdict)[0] == VERDICT_REJECT:
             owner_rejected_prs: set[int] = set()
             owner_batch_block = False

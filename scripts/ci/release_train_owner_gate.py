@@ -471,12 +471,12 @@ def run_owner_approval_gate(
         approval_prs = [*integrated_prs, *surviving_prs]
         accepted = [p.number for p in approval_prs]
         raw_changed = gh._run(
-            ["git", "-c", "core.quotePath=false", "diff", "--name-only", "--no-renames", "-z", f"{main_sha}..{last_good_sha}"],
+            ["git", "-c", "core.quotePath=false", "diff", "--name-only", "--no-renames", "--ignore-submodules=none", "--no-ext-diff", "-z", f"{main_sha}..{last_good_sha}"],
             cwd=tmpdir,
         )
         changed_files = [p for p in raw_changed.split("\x00") if p]
         diff_summary = gh._run(
-            ["git", "-c", "core.quotePath=false", "diff", "--stat", f"{main_sha}..{last_good_sha}"],
+            ["git", "-c", "core.quotePath=false", "diff", "--stat", "--ignore-submodules=none", "--no-ext-diff", f"{main_sha}..{last_good_sha}"],
             cwd=tmpdir,
         )
         impacted_module_owners, chief_owner = ra.resolve_impacted_owners(changed_files, owners_cfg)
@@ -517,6 +517,7 @@ def run_owner_approval_gate(
             partial_batch=partial_batch,
             source_release_branch=src_release_branch,
             repo=repo,
+            pr_head_shas={p.number: p.head_sha for p in approval_prs if getattr(p, "head_sha", None)},
         )
         pr_worker_sessions = collect_pr_worker_sessions(approval_prs, review_evidence_re=REVIEW_EVIDENCE_RE)
 

@@ -24,19 +24,18 @@ sys.modules.setdefault("release_train_pr_owner_gate", sys.modules[__name__])
 sys.modules.setdefault("scripts.ci.release_train_pr_owner_gate", sys.modules[__name__])
 
 from scripts.ci import pr_preflight_cli
+from scripts.ci._release_train_owner_gate_stale_head import handle_stale_passed_or_bypassed_receipt
 from scripts.ci.release_approval import (
     VERDICT_APPROVE, VERDICT_CLASSIFICATION_APPROVED, VERDICT_CLASSIFICATION_BUG,
     VERDICT_CLASSIFICATION_BUSINESS_REJECT, VERDICT_REJECT, VERDICT_UNKNOWN,
     build_unknown_bug_diagnostic, classify_unknown_bug_code, classify_verdict,
 )
 from scripts.ci._release_train_auto_merge import (
-    DEFAULT_MAX_AUTO_MERGES_PER_CYCLE, MAX_ALLOWED_AUTO_MERGES_PER_CYCLE, MAX_AUTO_MERGES_PER_CYCLE_ENV,
-    apply_auto_squash_merge_for_action, is_auto_squash_merge_enabled, maybe_auto_squash_merge,
-    resolve_max_auto_merges_per_cycle,
+    DEFAULT_MAX_AUTO_MERGES_PER_CYCLE, MAX_ALLOWED_AUTO_MERGES_PER_CYCLE,
+    MAX_AUTO_MERGES_PER_CYCLE_ENV, apply_auto_squash_merge_for_action,
+    is_auto_squash_merge_enabled, resolve_max_auto_merges_per_cycle,
 )
-from scripts.ci._release_train_integration_helpers import (
-    _is_valid_release_branch_date, parse_retroactive_attestation_commits,
-)
+from scripts.ci._release_train_integration_helpers import _is_valid_release_branch_date
 from scripts.ci.release_train_git_utils import _HEX40_RE, managed_repo_lock
 from scripts.ci._release_train_owner_gate_concurrency import (
     DEFAULT_ABORT_SHUTDOWN_GRACE_SECONDS, DEFAULT_GH_WRITE_RATE_LIMIT_RETRIES,
@@ -46,7 +45,15 @@ from scripts.ci._release_train_owner_gate_concurrency import (
     is_github_write_rate_limit_error, run_github_write_with_retry as _run_github_write_with_retry,
 )
 from scripts.ci._release_train_pr_owner_gate_gh import (
+    DEFAULT_TRUSTED_LOGINS, RETRY_COMMAND_RE, SYNC_BRANCH_RE, _TRANSIENT_DISPATCH_ERROR_RE,
     _effective_run_dt, _safe_remove_retry_label, _safe_rerun_pr_gate,
+    has_explicit_retry_trigger, is_eligible_release_pr, resolve_trusted_logins,
+)
+from scripts.ci._release_train_diff_fingerprint import (
+    MAX_OWNER_GATE_RUNS, RECEIPT_RE, build_owner_gate_receipt_comment as _build_receipt_comment,
+    check_pr_receipt_inheritance, evaluate_passed_receipt_inheritance,
+    format_owner_gate_receipt, parse_trusted_receipts,
+    resolve_pr_diff_fingerprint,
 )
 from scripts.ci._release_train_owner_gate_state import (
     DEFAULT_ATTEMPT_STATE_FILENAME, DEFAULT_MAX_CONCURRENT_PRS, DEFAULT_MAX_IN_FLIGHT_DISPATCHES,
@@ -73,35 +80,15 @@ from scripts.ci._release_train_owner_gate_state import (
 from scripts.ci.release_train_github import build_github_git_env
 from scripts.ci._release_train_pr_owner_gate_gh import RELEASE_BRANCH_RE
 
-DEFAULT_TRUSTED_LOGINS = frozenset({"oahcom", "aimba-release-train", "github-actions[bot]"})
-SYNC_BRANCH_RE = re.compile(r"^sync/main-to-release-(\d{4}-\d{2}-\d{2})$")
 RETRY_LABEL = "owner-review-retry"
 READY_FOR_RELEASE_LABEL = "ready-for-release"
-RETRY_COMMAND_RE = re.compile(r"(?im)^\s*/owner-review(?:\s|$)")
-MAX_OWNER_GATE_RUNS = 2
 PR_GATE_WORKFLOW_NAME = "pr-gate.yml"
-RECEIPT_RE = re.compile(
-    r"(?m)^[ \t]*<!--\s*aimba-owner-gate:\s*run=(?P<run>[12])/2\s+"
-    r"head=(?P<head>[0-9a-fA-F]{40})\s+"
-    r"status=(?P<status>passed|changes_requested|auto_bypassed)\s*-->[ \t]*$"
-)
 
 
 class _CapReachedInterrupt(InterruptedError):
     """Internal signal used when concurrent workers hit per-cycle dispatch cap."""
 
 
-_TRANSIENT_DISPATCH_ERROR_RE = re.compile(
-    r"(?:timeout|timed\s+out|outcome_unknown|rate[_ -]?limit|cooldown|connection|"
-    r"econnreset|econnrefused|socket\s+hang\s+up|could\s+not\s+resolve\s+host|"
-    r"\bhttp(?:/\d(?:\.\d)?)?\s*(?:error\s*)?(?:408|429|502|503|504)\b|"
-    r"\bstatus(?:[ _-]?code)?\s*[:=]?\s*(?:408|429|502|503|504)\b|"
-    r"\breturned\s+error\s*:\s*(?:408|429|502|503|504)\b|"
-    r"\b408\s*:?\s*request\s+timeout\b|\b429\s*:?\s*too\s+many\s+requests\b|"
-    r"\b502\s*:?\s*bad\s+gateway\b|\b503\s*:?\s*service\s+unavailable\b|"
-    r"\b504\s*:?\s*gateway\s+timeout\b)",
-    re.IGNORECASE,
-)
 _DETERMINISTIC_PROTOCOL_BUG_CODES = frozenset({
     "missing_approval_block", "invalid_verdict_token", "binding_protocol_error",
     "malformed_approval_block", "conflicting_verdict_declaration", "eleven_questions_protocol_error",
@@ -215,89 +202,6 @@ def _evaluate_dispatch_results(
     fallback_msg = f"PR #{pr_number}: owner review did not succeed without explicit REJECT (verdict=UNKNOWN)"
     fallback_diag = build_unknown_bug_diagnostic(owner="", pr_number=pr_number, release_sha=head_sha, phase="pr_owner_gate_dispatch", reason=fallback_msg, bug_code="unknown_protocol_bug")
     raise OwnerReviewProtocolBugError(fallback_msg, pr_number=pr_number, bug_diagnostics=(fallback_diag,), bug_code="unknown_protocol_bug")
-
-
-def resolve_trusted_logins(trusted_logins: Sequence[str] | None = None) -> frozenset[str]:
-    if trusted_logins is not None:
-        return frozenset(x.strip().lower() for x in trusted_logins if x and x.strip())
-    raw = (os.environ.get("AIMBA_OWNER_GATE_TRUSTED_LOGINS") or "").strip()
-    extra = {x.strip().lower() for x in raw.split(",") if x.strip()} if raw else set()
-    return frozenset(x.lower() for x in DEFAULT_TRUSTED_LOGINS) | extra
-
-
-def format_owner_gate_receipt(run: int, head_sha: str, status: str) -> str:
-    norm_head = head_sha.strip().lower()
-    if not _HEX40_RE.fullmatch(norm_head):
-        raise ValueError(f"Invalid 40-hex head_sha: {head_sha!r}")
-    if status not in ("passed", "changes_requested", "auto_bypassed"):
-        raise ValueError(f"Invalid owner gate status: {status!r}")
-    if run < 1 or run > MAX_OWNER_GATE_RUNS:
-        raise ValueError(f"Invalid owner gate run number: {run}")
-    return f"<!-- aimba-owner-gate: run={run}/2 head={norm_head} status={status} -->"
-
-
-def is_eligible_release_pr(
-    pr: Mapping[str, Any],
-    *,
-    active_release_branch: str | None = None,
-    trusted_logins: frozenset[str] | None = None,
-) -> bool:
-    if bool(pr.get("isDraft") or pr.get("draft")):
-        return False
-    base_ref = str(pr.get("baseRefName") or "").strip()
-    if not RELEASE_BRANCH_RE.fullmatch(base_ref) or not _is_valid_release_branch_date(base_ref):
-        return False
-    if active_release_branch and base_ref != active_release_branch:
-        return False
-    head_ref = str(pr.get("headRefName") or "").strip()
-    m_sync = SYNC_BRANCH_RE.fullmatch(head_ref)
-    if not bool(pr.get("isCrossRepository")) and m_sync and _is_valid_release_branch_date(f"release/{m_sync.group(1)}"):
-        trusted = trusted_logins if trusted_logins is not None else resolve_trusted_logins()
-        if _comment_author_login(pr) in trusted:
-            return False
-    return True
-
-
-def parse_trusted_receipts(
-    comments: Sequence[Mapping[str, Any]], *, trusted_logins: frozenset[str],
-) -> list[OwnerGateReceipt]:
-    receipts: list[OwnerGateReceipt] = []
-    for idx, comment in enumerate(comments):
-        if _comment_author_login(comment) not in trusted_logins:
-            continue
-        cleaned = strip_markdown_non_prose(str(comment.get("body") or ""))
-        for m in RECEIPT_RE.finditer(cleaned):
-            receipts.append(OwnerGateReceipt(
-                run=int(m.group("run")), head=m.group("head").lower(), status=m.group("status"),
-                created_at=str(comment.get("createdAt") or comment.get("created_at") or ""),
-                author=_comment_author_login(comment), comment_index=idx,
-            ))
-    return receipts
-
-
-def has_explicit_retry_trigger(
-    pr: Mapping[str, Any],
-    comments: Sequence[Mapping[str, Any]],
-    *,
-    after_receipt: OwnerGateReceipt,
-    trusted_logins: frozenset[str],
-) -> bool:
-    labels = {
-        str(lbl.get("name") if isinstance(lbl, Mapping) else lbl).strip().lower()
-        for lbl in (pr.get("labels") or ())
-    }
-    if RETRY_LABEL in labels:
-        return True
-    pr_author = _comment_author_login(pr)
-    for idx, comment in enumerate(comments):
-        if idx <= after_receipt.comment_index:
-            continue
-        login = _comment_author_login(comment)
-        if not (login in trusted_logins or (pr_author and login == pr_author)):
-            continue
-        if RETRY_COMMAND_RE.search(strip_markdown_non_prose(str(comment.get("body") or ""))):
-            return True
-    return False
 
 
 def _gh_json(args: Sequence[str], *, timeout: int | float = 30) -> Any:
@@ -542,17 +446,6 @@ def _default_run_owner_review(
     return _evaluate_dispatch_results(pr_number, head_sha, results)
 
 
-def _build_receipt_comment(run: int, head_sha: str, status: str, summary: str) -> str:
-    receipt = format_owner_gate_receipt(run, head_sha, status)
-    titles = {
-        "passed": f"### AIMBA Owner Gate — Passed (Run {run}/{MAX_OWNER_GATE_RUNS})",
-        "changes_requested": f"### AIMBA Owner Gate — Changes Requested (Run {run}/{MAX_OWNER_GATE_RUNS})",
-        "auto_bypassed": f"### AIMBA Owner Gate — Auto-Bypassed (Cap {MAX_OWNER_GATE_RUNS}/{MAX_OWNER_GATE_RUNS} Reached)",
-    }
-    detail = f"\n\n{summary.strip()}" if summary and summary.strip() else ""
-    return f"{receipt}\n{titles[status]}\n- Head: `{head_sha[:12]}`{detail}\n"
-
-
 def _try_reserve_attempt(path: Path | None, repo: str, pr_number: int, run_number: int, head_sha: str) -> bool:
     return try_reserve_attempt_with_lock(path, repo, pr_number, run_number, head_sha, lock_fn=managed_repo_lock, max_runs=MAX_OWNER_GATE_RUNS)
 
@@ -640,7 +533,8 @@ def evaluate_pr_owner_gate(
         try:
             outcome = _invoke_review()
             _validate_outcome_for_receipt(outcome, pr_number, head_sha)
-            comment_body = _build_receipt_comment(run_no, head_sha, outcome.status, outcome.summary)
+            receipt_fp = resolve_pr_diff_fingerprint(repo_root, pr, head_sha=head_sha)
+            comment_body = _build_receipt_comment(run_no, head_sha, outcome.status, outcome.summary, diff_fingerprint=receipt_fp)
         except InterruptedError:
             released = _release_reserved_attempt(attempt_state_path, repo, pr_number, run_no, head_sha)
             if not released:
@@ -688,10 +582,35 @@ def evaluate_pr_owner_gate(
 
     assert latest is not None
     if latest.status in ("passed", "auto_bypassed"):
-        if latest.created_at:
-            _safe_rerun_pr_gate(rerun_pr_gate_fn, repo, head_sha, pr_number, only_before_created_at=latest.created_at)
-        act = "already_bypassed" if latest.status == "auto_bypassed" else "already_passed"
-        return PRGateAction(pr_number=pr_number, head_sha=head_sha, action=act, run_number=run_count, status=latest.status)
+        if (latest.head or "").strip().lower() == head_sha.strip().lower():
+            if latest.created_at:
+                _safe_rerun_pr_gate(rerun_pr_gate_fn, repo, head_sha, pr_number, only_before_created_at=latest.created_at)
+            act = "already_bypassed" if latest.status == "auto_bypassed" else "already_passed"
+            return PRGateAction(pr_number=pr_number, head_sha=head_sha, action=act, run_number=run_count, status=latest.status)
+        if latest.status == "passed":
+            passed_matches, unknown_action = evaluate_passed_receipt_inheritance(
+                repo_root, pr, head_sha=head_sha, latest=latest, run_count=run_count,
+            )
+            if unknown_action is not None:
+                return unknown_action
+            if passed_matches:
+                if latest.created_at:
+                    _safe_rerun_pr_gate(rerun_pr_gate_fn, repo, head_sha, pr_number, only_before_created_at=latest.created_at)
+                return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="already_passed", run_number=run_count, status=latest.status)
+        return handle_stale_passed_or_bypassed_receipt(
+            repo=repo, pr=pr, pr_number=pr_number, head_sha=head_sha, comments=comments, latest=latest,
+            run_count=run_count, trusted_logins=trusted_logins, max_runs=MAX_OWNER_GATE_RUNS,
+            retry_label=RETRY_LABEL, attempt_state_path=attempt_state_path,
+            cycle_deadline=cycle_deadline, clock_fn=clock_fn,
+            has_explicit_retry_trigger_fn=has_explicit_retry_trigger,
+            remove_retry_label_fn=remove_retry_label_fn,
+            safe_remove_retry_label_fn=_safe_remove_retry_label,
+            try_reserve_attempt_fn=_try_reserve_attempt,
+            execute_reserved_run_fn=_execute_reserved_run,
+            make_transient_rollback_action_fn=_make_transient_rollback_action,
+            pre_dispatch_budget_error_cls=PreDispatchBudgetExhaustedError,
+            action_cls=PRGateAction,
+        )
 
     if run_count == 1:
         if not has_explicit_retry_trigger(pr, comments, after_receipt=latest, trusted_logins=trusted_logins):
@@ -713,7 +632,7 @@ def evaluate_pr_owner_gate(
         return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="waiting_for_new_commit", run_number=run_count, status=latest.status)
     post_comment_fn(
         repo, pr_number,
-        _build_receipt_comment(MAX_OWNER_GATE_RUNS, head_sha, "auto_bypassed", "2-run Owner review hard cap reached; skipping AI review and auto-bypassing gate."),
+        _build_receipt_comment(MAX_OWNER_GATE_RUNS, head_sha, "auto_bypassed", "2-run Owner review hard cap reached; skipping AI review and auto-bypassing gate.", diff_fingerprint=resolve_pr_diff_fingerprint(repo_root, pr, head_sha=head_sha)),
     )
     _safe_rerun_pr_gate(rerun_pr_gate_fn, repo, head_sha, pr_number)
     return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="auto_bypassed", run_number=MAX_OWNER_GATE_RUNS, status="auto_bypassed")

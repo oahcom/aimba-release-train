@@ -419,6 +419,8 @@ class TestPROwnerGateReusableReceipts(unittest.TestCase):
             show_timeouts: list[float] = []
 
             def _fake_git_run(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+                if "merge-base" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, f"{BASE_SHA}\n", "")
                 if "diff" in cmd:
                     diff_timeouts.append(float(kw["timeout"]))
                     return subprocess.CompletedProcess(cmd, 0, raw_diff_z, "")
