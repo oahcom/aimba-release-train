@@ -358,6 +358,11 @@ def _dispatch_gemini_single_turn(
         reply_text = Path(archive_path).read_text(encoding="utf-8", errors="replace")
     else:
         reply_text = _read_full_last_assistant_message(client, cid)
+    raw_resolved = str(res.get("resolved_provider") or "").strip().lower()
+    if routing_policy == "gemini_only" and raw_resolved != "gemini":
+        raise RuntimeError(
+            f"Fail-Closed: routing_policy=gemini_only rejected resolved_provider={raw_resolved!r} (cid={cid})"
+        )
     resolved = str(res.get("resolved_provider") or res.get("account") or "gemini").strip() or "gemini"
     return cid, resolved, reply_text
 
