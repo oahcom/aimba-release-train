@@ -463,5 +463,91 @@ class TurboHardeningTests(unittest.TestCase):
         self.assertIn("release branch protection reconcile failed", err_buf.getvalue())
 
 
+class TestLockContentionClassification(unittest.TestCase):
+    def test_blocked_and_cas_contention_path_not_misclassified_as_lock_contention(self) -> None:
+        """Regression: 'blocked' ('lock' substring) + file path containing 'contention' must not trigger lock_contention."""
+        prod_reason = (
+            "Release rejected by owner(s): C, E; "
+            "#4167: cherry_pick_blocked_by_missing_ancestor; "
+            "#3918: merge_back_conflict_with_release_branch: "
+            "03-memory-brain/canonical-version-layout-cas-contention-and-asof-pagination-contract.md"
+        )
+        ejected = [
+            {"number": 4167, "reason": "cherry_pick_blocked_by_missing_ancestor", "transient": True},
+            {
+                "number": 3918,
+                "reason": "merge_back_conflict_with_release_branch: 03-memory-brain/canonical-version-layout-cas-contention-and-asof-pagination-contract.md",
+                "transient": False,
+            },
+        ]
+        rc, after, blk = helpers.classify_retry_outcome_impl(
+            status="blocked",
+            promoted=False,
+            partial_batch=True,
+            ejected=ejected,
+            blocking_reason=prod_reason,
+        )
+        self.assertEqual((rc, after, blk), ("blocked_permanent", 300, "owner_rejected"))
+
+        # Even without owner rejection or ejected items, blocked + cas-contention path must not be lock_contention
+        reason_without_owner = (
+            "#4167: cherry_pick_blocked_by_missing_ancestor; "
+            "#3918: merge_back_conflict_with_release_branch: "
+            "03-memory-brain/canonical-version-layout-cas-contention-and-asof-pagination-contract.md"
+        )
+        rc2, after2, blk2 = helpers.classify_retry_outcome_impl(
+            status="blocked",
+            promoted=False,
+            ejected=ejected,
+            blocking_reason=reason_without_owner,
+        )
+        self.assertEqual((rc2, after2, blk2), ("blocked_permanent", 120, "ejected_prs"))
+
+        rc3, after3, blk3 = helpers.classify_retry_outcome_impl(
+            status="blocked",
+            promoted=False,
+            ejected=(),
+            blocking_reason=reason_without_owner,
+        )
+        self.assertNotEqual(blk3, "lock_contention")
+        self.assertEqual((rc3, after3, blk3), ("blocked_permanent", 300, "owner_rejected"))
+
+        # Kebab-case filename containing 'lock-contention' must also not trigger lock_contention
+        rc4, _after4, blk4 = helpers.classify_retry_outcome_impl(
+            status="blocked",
+            promoted=False,
+            ejected=(),
+            blocking_reason="merge_back_conflict_with_release_branch: 03-memory-brain/lock-contention-contract.md",
+        )
+        self.assertNotEqual(blk4, "lock_contention")
+
+    def test_real_lock_contention_signals_classified_as_lock_contention(self) -> None:
+        """Positive cases: explicit structured lock signals and real runtime lock contention errors still map to lock_contention."""
+        positive_cases = [
+            ("blocked", "", "lock_contention"),
+            ("blocked", "", "lock_timeout: repo lock unavailable"),
+            ("blocked", "", "lock_held by pid 4242"),
+            ("blocked", "", "lock_busy"),
+            ("failed", "", "Another release train is already running (/var/tmp/release-train.lock) after 30s wait"),
+            ("failed", "", "Timed out after 60.0s waiting for repo lock: /tmp/repo.lock"),
+            ("blocked", "", "Watchdog alert: release train lock /tmp/release-train.lock held for 15000s (> 14400s)"),
+            ("blocked", "", "release train lock is held by another worker."),
+            ("blocked", "", "lock file is busy."),
+            ("blocked", "", "contention on repo lock"),
+            ("blocked", "", "failed to acquire attempt state lock"),
+            ("blocked", "LockContentionError", "opaque error text"),
+            ("failed", "LockTimeoutError", "opaque error text"),
+        ]
+        for status, error_type, reason in positive_cases:
+            with self.subTest(status=status, error_type=error_type, reason=reason):
+                rc, after, blk = helpers.classify_retry_outcome_impl(
+                    status=status,
+                    promoted=False,
+                    error_type=error_type,
+                    blocking_reason=reason,
+                )
+                self.assertEqual((rc, after, blk), ("blocked_transient", 60, "lock_contention"))
+
+
 if __name__ == "__main__":
     unittest.main()
