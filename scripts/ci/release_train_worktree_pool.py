@@ -162,9 +162,12 @@ def _atomic_write_json(path: Path, payload: Dict[str, Any]) -> None:
 
 def _run_git_uncancellable(repo_dir: str, args: Sequence[str], *, timeout: int = 30) -> Optional[subprocess.CompletedProcess[str]]:
     try:
+        env = dict(os.environ)
+        env.setdefault("GIT_TERMINAL_PROMPT", "0")
         return subprocess.run(
             ["git", *SAFE_GIT_CONFIG_FLAGS, *args],
             cwd=repo_dir,
+            env=env,
             text=True,
             capture_output=True,
             check=False,
@@ -462,12 +465,37 @@ def _parse_wal_record(wal_file: Path) -> Tuple[Optional[Dict[str, Any]], Optiona
         return None, f"bad_wal:{wal_file.name}:{exc}"
 
 
+def _delete_remote_branch_ephemeral(
+    repo_slug: str,
+    branch: str,
+    expected_sha: str,
+    *,
+    git_remote_fn: Optional[Callable[[Sequence[str], str], str]] = None,
+) -> Tuple[bool, str]:
+    remote_url = (
+        repo_slug
+        if ("://" in repo_slug or repo_slug.startswith("git@") or Path(repo_slug).is_dir())
+        else f"https://github.com/{repo_slug}.git"
+    )
+    with tempfile.TemporaryDirectory(prefix="aimba-gc-remote-") as tmp_git_dir:
+        init_proc = _run_git_uncancellable(tmp_git_dir, ["init", "-q"], timeout=15)
+        if init_proc is None or init_proc.returncode != 0:
+            return False, f"ephemeral_git_init:{init_proc.stderr.strip() if init_proc else 'oserror'}"
+        rem_proc = _run_git_uncancellable(tmp_git_dir, ["remote", "add", "origin", remote_url], timeout=15)
+        if rem_proc is None or rem_proc.returncode != 0:
+            return False, f"ephemeral_remote_add:{rem_proc.stderr.strip() if rem_proc else 'oserror'}"
+        return _delete_remote_branch_with_lease(
+            tmp_git_dir, branch, expected_sha, git_remote_fn=git_remote_fn
+        )
+
+
 def prune_orphaned_worktrees_and_tmp(
     pending_dir: Path,
     *,
     repo_dir_fallback: Optional[str | Path] = None,
     git_remote_fn: Optional[Callable[[Sequence[str], str], str]] = None,
     current_invocation_id: Optional[str] = None,
+    repo: str = "",
 ) -> StartupGCReport:
     """Idempotently reap orphaned worktrees, tmp dirs, and remote branches recorded in WAL tombstones."""
     _ = current_invocation_id  # Retained for API compatibility; liveness is authoritative across invocations.
@@ -519,14 +547,24 @@ def prune_orphaned_worktrees_and_tmp(
 
         remaining_remotes: Dict[str, str] = {}
         remote_repo = repo_dir if (repo_dir and Path(repo_dir).is_dir()) else str(repo_dir_fallback or "")
+        repo_slug = str(data.get("repo") or repo or os.environ.get("GITHUB_REPOSITORY") or "").strip()
         for br, expected_sha in (data.get("remote_branches") or {}).items():
-            if not remote_repo or not Path(remote_repo).is_dir():
+            if remote_repo and Path(remote_repo).is_dir():
+                ok, detail = _delete_remote_branch_with_lease(
+                    remote_repo, br, expected_sha, git_remote_fn=git_remote_fn
+                )
+            elif git_remote_fn is not None:
+                ok, detail = _delete_remote_branch_with_lease(
+                    remote_repo, br, expected_sha, git_remote_fn=git_remote_fn
+                )
+            elif repo_slug:
+                ok, detail = _delete_remote_branch_ephemeral(
+                    repo_slug, br, expected_sha, git_remote_fn=git_remote_fn
+                )
+            else:
                 failed.append(f"remote_no_repo:{br}")
                 remaining_remotes[br] = expected_sha
                 continue
-            ok, detail = _delete_remote_branch_with_lease(
-                remote_repo, br, expected_sha, git_remote_fn=git_remote_fn
-            )
             if ok:
                 deleted_remotes.append(br)
             elif detail.startswith(("lease_mismatch:", "invalid_branch:", "invalid_expected_sha:")):
@@ -574,12 +612,16 @@ def prune_orphaned_worktrees_and_tmp(
     )
 
 
-def enter_cycle_signal_guard_and_gc(release_guard: Any, lock_path: Path, batch_size: int) -> StartupGCReport:
+def enter_cycle_signal_guard_and_gc(
+    release_guard: Any, lock_path: Path, batch_size: int, *, repo: str = "",
+) -> StartupGCReport:
     """Install ShutdownSignalGuard on release_guard and run startup WAL GC once lock is held."""
     try:
         from scripts.ci.release_train_split_config import load_split_execution_config
+        from scripts.ci.release_train_preflight import cleanup_stale_temp_dirs
     except ImportError:  # pragma: no cover
         from release_train_split_config import load_split_execution_config  # type: ignore[no-redef]
+        from release_train_preflight import cleanup_stale_temp_dirs  # type: ignore[no-redef]
     try:
         sc = load_split_execution_config(explicit_batch_size=max(1, min(128, int(batch_size))))
         budget = sc.shutdown_cleanup_budget_seconds
@@ -591,13 +633,22 @@ def enter_cycle_signal_guard_and_gc(release_guard: Any, lock_path: Path, batch_s
         )
         budget = 24.0
     release_guard.enter_context(ShutdownSignalGuard(cleanup_budget_seconds=budget))
-    gc_rep = prune_orphaned_worktrees_and_tmp(resolve_pending_cleanup_dir(lock_file=lock_path))
+    gc_rep = prune_orphaned_worktrees_and_tmp(resolve_pending_cleanup_dir(lock_file=lock_path), repo=repo)
+    raw_age = (os.environ.get("AIMBA_STALE_TMP_MIN_AGE_SECONDS") or "").strip()
+    try:
+        stale_age = max(0.0, float(raw_age)) if raw_age else 0.0
+    except ValueError as exc:
+        print(f"WARNING: invalid AIMBA_STALE_TMP_MIN_AGE_SECONDS={raw_age!r}: {exc}", file=sys.stderr, flush=True)
+        stale_age = 0.0
+    stale_rep = cleanup_stale_temp_dirs(Path(tempfile.gettempdir()), max_age_seconds=stale_age)
+    failed_suffix = f" failed_items={','.join(gc_rep.failed_items)}" if gc_rep.failed_items else ""
     print(
         f"[turbo] event=startup_gc_done processed_wals={gc_rep.processed_wals} "
         f"removed_worktrees={len(gc_rep.removed_worktrees)} "
         f"removed_tmp_dirs={len(gc_rep.removed_tmp_dirs)} "
         f"deleted_remote_branches={len(gc_rep.deleted_remote_branches)} "
-        f"failed={len(gc_rep.failed_items)}",
+        f"swept_stale_tmp={len(stale_rep.removed)} "
+        f"failed={len(gc_rep.failed_items)}{failed_suffix}",
         file=sys.stderr,
         flush=True,
     )
