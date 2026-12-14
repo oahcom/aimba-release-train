@@ -37,6 +37,17 @@ _FORBIDDEN_LOG_PATTERNS: Tuple[str, ...] = (
     "PreflightContractError",
 )
 
+# Synchronized with vm43-ops#143 transient workspace/worktree prefixes under TMPDIR.
+MANAGED_TMP_DIR_PREFIXES: Tuple[str, ...] = (
+    "aimba-release-train-",
+    "aimba-release-recover-",
+    "aimba-revert-",
+    "aimba-main-sync-",
+    "aimba-local-ci-wt-",
+    "wt-pool-",
+    "wt-",
+)
+
 
 @dataclass(frozen=True)
 class PreRestartSnapshot:
@@ -111,11 +122,17 @@ def verify_old_procs_zeroed(
     return (len(survivors) == 0), survivors
 
 
-def snapshot_managed_dirs(tmp_dir: Path, repo_dirs: Sequence[Path] = ()) -> List[str]:
-    """Snapshot existing managed tmp entries and `.git/worktrees/*` admin entries."""
+def snapshot_managed_dirs(
+    tmp_dir: Path,
+    repo_dirs: Sequence[Path] = (),
+    *,
+    tmp_prefixes: Sequence[str] = MANAGED_TMP_DIR_PREFIXES,
+) -> List[str]:
+    """Snapshot transient managed tmp entries (by prefix) and `.git/worktrees/*` admin entries."""
     dirs: Set[str] = set()
+    prefixes = tuple(tmp_prefixes)
     if tmp_dir.is_dir():
-        dirs.update(str(e) for e in tmp_dir.iterdir())
+        dirs.update(str(e) for e in tmp_dir.iterdir() if e.name.startswith(prefixes))
     for rdir in repo_dirs:
         wt_admin = rdir / ".git" / "worktrees"
         if wt_admin.is_dir():
