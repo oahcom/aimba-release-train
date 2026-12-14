@@ -101,9 +101,9 @@ _JSON_UNICODE_ESCAPE_RE = re.compile(r"\\u([0-9a-fA-F]{4})")
 _CONFLICT_PREFILTER_KEYWORDS_LOWER = (
     "reject", "changes", "do_not_merge", "merge", "nack", "hold", "block", "fail",
     "deny", "denied", "declin", "abort", "approv", "veto",
-    "批", "通", "合", "驳", "拒", "暂",
+    "批", "通", "合", "驳", "拒", "暂", "放",
 )
-_MULTILINE_HINT_KEYWORDS_LOWER = (":", "：", "approv", "changes", "merge", "批", "通", "合", "驳", "拒", "暂")
+_MULTILINE_HINT_KEYWORDS_LOWER = (":", "：", "approv", "changes", "merge", "批", "通", "合", "驳", "拒", "暂", "放")
 
 
 def _decode_json_unicode_escapes(text: str) -> str:
@@ -250,15 +250,23 @@ _ZH_HARD_REJECT_TOKENS_RE = (
     r"|无[ \t]*法[ \t]*批[ \t]*准|无[ \t]*法[ \t]*通[ \t]*过|无[ \t]*法[ \t]*合[ \t]*入"
     r"|拒[ \t]*绝[ \t]*合[ \t]*入|拒[ \t]*绝[ \t]*批[ \t]*准|驳[ \t]*回[ \t]*发[ \t]*布"
 )
-_ZH_SOFT_DENY_TOKENS_RE = r"暂[ \t]*不[ \t]*(?:批[ \t]*准|通[ \t]*过|同[ \t]*意|放[ \t]*行|合[ \t]*入)|不[ \t]*(?:批[ \t]*准|通[ \t]*过)"
+_ZH_SOFT_DENY_TOKENS_RE = (
+    r"暂[ \t]*不[ \t]*(?:批[ \t]*准|通[ \t]*过|同[ \t]*意(?:[ \t]*(?:合[ \t]*并|合[ \t]*入|批[ \t]*准|通[ \t]*过|放[ \t]*行))?|放[ \t]*行|合[ \t]*入)"
+    r"|不[ \t]*(?:批[ \t]*准|通[ \t]*过|同[ \t]*意[ \t]*(?:合[ \t]*并|合[ \t]*入|批[ \t]*准|通[ \t]*过|放[ \t]*行))"
+)
 _ZH_EXPLICIT_REJECT_TOKENS_RE = rf"{_ZH_HARD_REJECT_TOKENS_RE}|{_ZH_SOFT_DENY_TOKENS_RE}|驳[ \t]*回"
 _ZH_LABEL_REJECT_TOKENS_RE = rf"{_ZH_EXPLICIT_REJECT_TOKENS_RE}|拒绝"
 _ZH_ADVERB_NO_LEAD_WS_RE = r"(?:(?:目前|当前|暂时|明确|正式|坚决|决定|特此|无法|暂|仍|依然|实在)[ \t]*){0,2}"
 _ZH_LINE_LEAD_IN_RE = (
-    r"(?:(?:(?:本轮|本次|此次)(?:审查|复核|核查|评估|检查)?|(?:经过|经|通过)?(?:全面|仔细|详细)?(?:审查|复核|核查|评估|检查))后?[ \t]*)?"
+    r"(?:(?:(?:本轮|本次|此次)(?:审查|复核|核查|评估|检查)?|(?:经过|经|通过)?(?:全面|仔细|详细)?(?:审查|复核|核查|评估|检查))后?(?:[ \t]*[,，])?[ \t]*)?"
     r"(?:(?:本人|我们|我)(?:认为|觉得|决定|表示|确认)?[ \t]*)?"
-    r"(?:(?:因此|所以|故|因而|综上)[ \t]*)?"
+    r"(?:(?:因此|所以|故|因而|综上)(?:[ \t]*[,，])?[ \t]*)?"
     rf"{_ZH_ADVERB_NO_LEAD_WS_RE}"
+)
+_ZH_SUBJECT_PREFIX_RE = (
+    r"(?:(?:此|该|本|此次|本次|当前)[ \t]*(?:pr(?:[ \t]*#?\d+)?|pull[ \t]+request(?:[ \t]*#?\d+)?|变更|提交|发布|拉取请求|版本|合入)"
+    r"|(?:此次|本次)"
+    r"|pr[ \t]*#?\d+|pull[ \t]+request[ \t]*#?\d+)"
 )
 
 _NON_COLON_CLAUSE_SPLIT_RE = re.compile(r"[,，;；.。!！?？—–]|(?<=[ \t])-(?=[ \t])")
@@ -352,14 +360,21 @@ _EN_MULTILINE_DENY_CORE_RE = (
     r"|do[ \t]*\n[ \t]*not[ \t\n]+merge)"
 )
 _MULTILINE_VERDICT_LABEL_CORE_RE = (
-    rf"(?:\b(?:final[ \t_\-*`~]+verdict|verdict|decision|status|conclusion|outcome|recommendation)|最终裁决|裁决|结论)"
-    rf"[ \t]*[:：][ \t]*\n[ \t]*{_CONFLICT_TOKENS_PAT}\b"
+    rf"(?:(?:\b(?:final[ \t_\-*`~]+verdict|verdict|decision|conclusion|outcome|recommendation)|最终裁决|裁决|结论)"
+    rf"[ \t]*[:：][ \t]*\n[ \t]*(?:{_CONFLICT_TOKENS_PAT}\b|{_ZH_ADVERB_NO_LEAD_WS_RE}(?:{_ZH_LABEL_REJECT_TOKENS_RE}))"
+    rf"|(?:\bstatus|状态)[ \t]*[:：][ \t]*\n[ \t]*(?:{_CONFLICT_TOKENS_PAT}\b|{_ZH_ADVERB_NO_LEAD_WS_RE}(?:{_ZH_EXPLICIT_REJECT_TOKENS_RE})))"
+)
+_ZH_MULTILINE_PREFIX_RE = (
+    rf"(?:(?:owner[ \t]+[a-k]|本[ \t]*owner|{_ZH_SUBJECT_PREFIX_RE})[ \t]*{_ZH_ADVERB_NO_LEAD_WS_RE}"
+    rf"|(?:最终裁决|裁决|结论|状态)[ \t]*[:：][ \t]*{_ZH_ADVERB_NO_LEAD_WS_RE}"
+    rf"|{_ZH_LINE_LEAD_IN_RE})"
 )
 _MULTILINE_DENY_PHRASE_RE = re.compile(
     rf"(?:^[ \t#>*+\-]*(?:(?:i|we|owner[ \t]+[a-k])[ \t]+)?(?:{_EN_MULTILINE_DENY_CORE_RE}|no[ \t]*\n[ \t]*approve)\b{_EN_EXPLICIT_REJECT_TAIL_RE}"
     rf"|^[ \t#>*+\-]*(?:\d+[.)][ \t]*)?(?:\[[ xX]\][ \t]*)?{_MULTILINE_VERDICT_LABEL_CORE_RE}"
-    rf"|^[ \t#>*+\-]*(?:(?:owner[ \t]+[a-k]|本[ \t]*owner)[ \t]*{_ZH_ADVERB_NO_LEAD_WS_RE}|{_ZH_LINE_LEAD_IN_RE})不(?=[ \t]*\n|[ \t]*[批通][ \t]*\n)[ \t\n]*(?:批[ \t\n]*准|通[ \t\n]*过){_ZH_EXPLICIT_REJECT_TAIL_RE}"
-    rf"|^[ \t#>*+\-]*(?:(?:owner[ \t]+[a-k]|本[ \t]*owner)[ \t]*|{_ZH_LINE_LEAD_IN_RE})暂(?=[ \t]*\n|[ \t]*不[ \t]*\n|[ \t]*不[ \t]*[批通同放合][ \t]*\n)[ \t\n]*不[ \t\n]*(?:批[ \t\n]*准|通[ \t\n]*过|同[ \t\n]*意|放[ \t\n]*行|合[ \t\n]*入){_ZH_EXPLICIT_REJECT_TAIL_RE}"
+    rf"|^[ \t#>*+\-]*{_ZH_MULTILINE_PREFIX_RE}不(?=[ \t]*\n|[ \t]*[批通][ \t]*\n)[ \t\n]*(?:批[ \t\n]*准|通[ \t\n]*过){_ZH_EXPLICIT_REJECT_TAIL_RE}"
+    rf"|^[ \t#>*+\-]*{_ZH_MULTILINE_PREFIX_RE}不(?=[ \t]*\n|[ \t]*同[ \t]*\n|[ \t]*同[ \t]*意[ \t]*\n|[ \t]*同[ \t]*意[ \t]*[合批通放][ \t]*\n)[ \t\n]*同[ \t\n]*意[ \t\n]*(?:合[ \t\n]*并|合[ \t\n]*入|批[ \t\n]*准|通[ \t\n]*过|放[ \t\n]*行){_ZH_EXPLICIT_REJECT_TAIL_RE}"
+    rf"|^[ \t#>*+\-]*{_ZH_MULTILINE_PREFIX_RE}暂(?=[ \t]*\n|[ \t]*不[ \t]*\n|[ \t]*不[ \t]*[批通同放合][ \t]*\n)[ \t\n]*不[ \t\n]*(?:批[ \t\n]*准|通[ \t\n]*过|同[ \t\n]*意(?:[ \t\n]*(?:合[ \t\n]*并|合[ \t\n]*入|批[ \t\n]*准|通[ \t\n]*过|放[ \t\n]*行))?|放[ \t\n]*行|合[ \t\n]*入){_ZH_EXPLICIT_REJECT_TAIL_RE}"
     rf"|不(?=[ \t]*\n|[ \t]*[予能][ \t]*\n|[ \t]*[予能][ \t]*[批通][ \t]*\n)(?:[ \t\n]*予[ \t\n]*批[ \t\n]*准|[ \t\n]*能[ \t\n]*批[ \t\n]*准|[ \t\n]*予[ \t\n]*通[ \t\n]*过)"
     rf"|无(?=[ \t]*\n|[ \t]*法[ \t]*\n|[ \t]*法[ \t]*[批通合][ \t]*\n)[ \t\n]*法(?:[ \t\n]*批[ \t\n]*准|[ \t\n]*通[ \t\n]*过|[ \t\n]*合[ \t\n]*入)"
     rf"|拒(?=[ \t]*\n|[ \t]*绝[ \t]*\n|[ \t]*绝[ \t]*[合批][ \t]*\n)[ \t\n]*绝(?:[ \t\n]*合[ \t\n]*入|[ \t\n]*批[ \t\n]*准)"
@@ -368,7 +383,9 @@ _MULTILINE_DENY_PHRASE_RE = re.compile(
 )
 _HTML_ATTR_MULTILINE_CONFLICT_RE = re.compile(
     rf"(?:{_MULTILINE_VERDICT_LABEL_CORE_RE}|\b{_EN_MULTILINE_DENY_CORE_RE}\b"
-    r"|不(?=[ \t]*\n|[ \t]*[予能批][ \t]*\n|[ \t]*[予能][ \t]*[批通][ \t]*\n)(?:[ \t\n]*[予能]?[ \t\n]*批[ \t\n]*准|[ \t\n]*予[ \t\n]*通[ \t\n]*过))",
+    r"|不(?=[ \t]*\n|[ \t]*[予能批通同][ \t]*\n|[ \t]*[予能][ \t]*[批通][ \t]*\n|[ \t]*同[ \t]*意[ \t]*\n|[ \t]*同[ \t]*意[ \t]*[合批通放][ \t]*\n)"
+    r"(?:[ \t\n]*[予能]?[ \t\n]*批[ \t\n]*准|[ \t\n]*予?[ \t\n]*通[ \t\n]*过|[ \t\n]*同[ \t\n]*意[ \t\n]*(?:合[ \t\n]*并|合[ \t\n]*入|批[ \t\n]*准|通[ \t\n]*过|放[ \t\n]*行))"
+    r"|暂(?=[ \t]*\n|[ \t]*不[ \t]*\n|[ \t]*不[ \t]*[批通同放合][ \t]*\n)[ \t\n]*不[ \t\n]*(?:批[ \t\n]*准|通[ \t\n]*过|同[ \t\n]*意|放[ \t\n]*行|合[ \t\n]*入))",
     re.IGNORECASE,
 )
 
@@ -428,9 +445,7 @@ _ZH_FIRST_PERSON_REJECT_SEARCH_RE = re.compile(_ZH_FIRST_PERSON_REJECT_BODY_RE, 
 _ZH_COORDINATE_CONJ_RE = re.compile(r"但是|但|不过|然而|因此|所以|故|[()（）/、]|\b(?:however|therefore|nonetheless|nevertheless)\b", re.IGNORECASE)
 _ZH_FIRST_PERSON_PREFIX_EXCLUDE_RE = re.compile(r"如果|倘若|假设|假如|例如|比如|举例|模拟")
 _ZH_SUBJECT_REJECT_RE = re.compile(
-    r"^(?:(?:此|该|本|此次|本次|当前)[ \t]*(?:pr(?:[ \t]*#?\d+)?|pull[ \t]+request(?:[ \t]*#?\d+)?|变更|提交|发布|拉取请求|版本|合入)"
-    r"|(?:此次|本次)"
-    r"|pr[ \t]*#?\d+|pull[ \t]+request[ \t]*#?\d+)"
+    rf"^{_ZH_SUBJECT_PREFIX_RE}"
     rf"[ \t]*{_ZH_ADVERB_NO_LEAD_WS_RE}"
     rf"(?:不予批准|不能批准|不予通过|不能通过|无法批准|无法通过|无法合入|{_ZH_SOFT_DENY_TOKENS_RE}"
     r"|未被批准|未获批准|拒绝合入|拒绝批准|驳回发布|被拒绝|被驳回"
@@ -447,6 +462,11 @@ _OWNER_SUBJECT_REJECT_RE = re.compile(
 )
 _LINE_EXPLICIT_REJECT_RE = re.compile(
     rf"^(?:(?:{_REJECT_VERDICT_TOKENS_RE}|{_EN_DENY_APPROVAL_PHRASES_RE})\b{_EN_EXPLICIT_REJECT_TAIL_RE}"
+    rf"|{_ZH_LINE_LEAD_IN_RE}(?:{_ZH_EXPLICIT_REJECT_TOKENS_RE}){_ZH_EXPLICIT_REJECT_TAIL_RE})",
+    re.IGNORECASE,
+)
+_LINE_HARD_EXPLICIT_REJECT_RE = re.compile(
+    rf"^(?:{_REJECT_VERDICT_TOKENS_RE}\b{_EN_EXPLICIT_REJECT_TAIL_RE}"
     rf"|{_ZH_LINE_LEAD_IN_RE}(?:{_ZH_EXPLICIT_REJECT_TOKENS_RE}){_ZH_EXPLICIT_REJECT_TAIL_RE})",
     re.IGNORECASE,
 )
@@ -565,10 +585,11 @@ def _segment_has_rejection_conflict(
 ) -> bool:
     if len(seg) < 2:
         return False
+    explicit_re = _LINE_EXPLICIT_REJECT_RE if allow_subj_reject else _LINE_HARD_EXPLICIT_REJECT_RE
     return bool(
         _LINE_LABEL_REJECT_RE.match(seg)
         or _LINE_BARE_STATUS_REJECT_RE.match(seg)
-        or _LINE_EXPLICIT_REJECT_RE.match(seg)
+        or explicit_re.match(seg)
         or _clause_has_subject_rejection(
             seg, allow_subj_reject=allow_subj_reject, has_meta_prefix=has_meta_prefix
         )
@@ -652,20 +673,19 @@ def _line_has_outside_rejection_conflict(line: str, *, already_stripped: bool = 
             return True
     if not _has_conflict_prefilter_hit(plain_line):
         return False
-    s, has_q_prefix = _strip_outside_line_prefix_with_meta(plain_line, strip_emphasis=False)
+    s, _ = _strip_outside_line_prefix_with_meta(plain_line, strip_emphasis=False)
     if not s:
         return False
     if _segment_has_rejection_conflict(s):
         return True
-    tokens = _NON_COLON_CLAUSE_CAP_RE.split(s) if has_q_prefix else _NON_COLON_CLAUSE_SPLIT_RE.split(s)
-    step = 2 if has_q_prefix else 1
-    for idx in range(0, len(tokens), step):
+    tokens = _NON_COLON_CLAUSE_CAP_RE.split(s)
+    for idx in range(0, len(tokens), 2):
         clause = _normalize_clause(tokens[idx])
         if not clause:
             continue
-        q_cond = has_q_prefix and _preceding_comma_is_q_conditional(tokens, idx)
-        allow_subj = not q_cond
-        meta_prefix = q_cond and bool(_EN_META_LABEL_LEAD_RE.match(_normalize_clause(tokens[idx - 2])))
+        en_cond = _preceding_comma_is_q_conditional(tokens, idx)
+        allow_subj = not en_cond
+        meta_prefix = en_cond and bool(_EN_META_LABEL_LEAD_RE.match(_normalize_clause(tokens[idx - 2])))
         if (idx > 0 or clause != s) and _segment_has_rejection_conflict(
             clause, allow_subj_reject=allow_subj, has_meta_prefix=meta_prefix
         ):

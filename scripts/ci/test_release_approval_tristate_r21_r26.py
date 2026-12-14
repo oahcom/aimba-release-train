@@ -760,5 +760,83 @@ class TestRound21ToRound26AuditRemediation(unittest.TestCase):
                 self.assertEqual(parsed_ok.verdict, "APPROVE", reason_ok)
                 self.assertFalse(parsed_ok.is_bug)
 
+    def test_r29_zh_multiline_deny_symmetry_and_en_conditional_fp(self):
+        fenced_a = (
+            "```\n"
+            "AIMBA_RELEASE_APPROVAL:\n"
+            "owner: A\n"
+            f"release_sha: {SHA_HEAD}\n"
+            f"session_id: {SID_1}\n"
+            "verdict: APPROVE\n"
+            "rejected_prs: none\n"
+            "summary: R29 regression test\n"
+            "```"
+        )
+        r29_outside_conflicts = [
+            "本 PR 暂不\n批准",
+            "本 PR 不\n批准",
+            "PR #304 暂不\n批准",
+            "本次变更不\n批准",
+            "此 PR 暂\n不同意",
+            "本PR\n不同意合入",
+            "Owner A 目前暂\n不同意",
+            "结论：\n拒绝",
+            "结论：\n拒绝合并",
+            "最终裁决：\n拒绝",
+            "结论：暂不\n批准",
+            "结论：不\n批准",
+            "状态：暂不\n通过",
+            "不同意合并",
+            "本PR不同意合入",
+            "我不同意放行",
+            "Owner A 不同意批准",
+            "结论：不同意通过",
+            "本PR不同意\n合入",
+            "不同意\n放行",
+            "经复核，暂不\n批准",
+            '<span title="不\n通过">ok</span>',
+            '<span title="暂\n不同意">ok</span>',
+            "do not approve.",
+            "All tests passed, do not approve.",
+            "Q5: All tests passed, do not approve.",
+            "If tests fail, REJECT.",
+            "If tests fail, Verdict: REJECT",
+        ]
+        for payload in r29_outside_conflicts:
+            with self.subTest(r29_conflict=payload):
+                parsed, reason = ra.parse_owner_approval_tristate(
+                    f"{payload}\n{fenced_a}",
+                    expected_owner="A",
+                    expected_sha=SHA_HEAD,
+                    expected_session_id=SID_1,
+                    require_expected_session_id=True,
+                )
+                self.assertEqual(
+                    parsed.verdict,
+                    "UNKNOWN",
+                    f"Expected UNKNOWN for {payload!r}, got {parsed.verdict} ({reason})",
+                )
+                self.assertTrue(parsed.is_bug)
+                self.assertEqual(parsed.bug_code, "conflicting_verdict_declaration")
+
+        q_rest = [f"Q{n}: Checked and verified." for n in range(1, 12) if n != 5]
+        for benign_line in (
+            "Q5: If tests fail, do not approve. All tests passed.",
+            "If tests fail, do not approve. All tests passed.",
+            "Q5: 同意合并，所有检查均已通过。",
+            "Q5: 若未通过测试则不同意合并，当前所有测试均已通过。",
+            "Q5: 如果检查失败则我不同意合入，目前检查全绿。",
+        ):
+            with self.subTest(r29_benign=benign_line):
+                parsed_ok, reason_ok = ra.parse_owner_approval_tristate(
+                    "\n".join([benign_line, *q_rest, fenced_a]),
+                    expected_owner="A",
+                    expected_sha=SHA_HEAD,
+                    expected_session_id=SID_1,
+                    require_expected_session_id=True,
+                )
+                self.assertEqual(parsed_ok.verdict, "APPROVE", reason_ok)
+                self.assertFalse(parsed_ok.is_bug)
+
 if __name__ == "__main__":
     unittest.main()
