@@ -608,9 +608,10 @@ def mark_attempt_outcome_with_lock(
     *, outcome_status: str, lock_fn: Callable[..., Any], now_fn: Callable[[], float] = time.time,
 ) -> None:
     """Record terminal attempt outcome ('completed' | 'failed_terminal') in _attempt_meta."""
-    if path is None or not path.exists():
+    head_lc = head_sha.strip().lower()
+    if path is None or not path.exists() or not head_lc:
         return
-    rb_key = f"{repo.lower()}#{pr_number}:{run_number}:{head_sha.strip().lower()}"
+    rb_key = f"{repo.lower()}#{pr_number}:{run_number}:{head_lc}"
     try:
         with lock_fn(path, timeout_seconds=15.0):
             if not path.exists():
@@ -644,6 +645,8 @@ def release_reserved_attempt_with_lock(
     if not path.exists():
         return False
     head_lc, key = head_sha.strip().lower(), f"{repo.lower()}#{pr_number}"
+    if not head_lc:
+        return False
     try:
         with lock_fn(path, timeout_seconds=15.0):
             if not path.exists():
@@ -687,6 +690,8 @@ def release_reserved_attempt_on_transient_error_with_lock(
     if not path.exists():
         return False
     head_lc = head_sha.strip().lower()
+    if not head_lc:
+        return False
     key = f"{repo.lower()}#{pr_number}"
     rb_key = f"{key}:{run_number}:{head_lc}"
     try:

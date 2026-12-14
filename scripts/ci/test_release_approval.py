@@ -1115,7 +1115,7 @@ class ConflictScanBacktickMaskingTests(unittest.TestCase):
             unfenced_verdict, expected_owner="K", expected_sha=SHA, expected_session_id=sid, require_expected_session_id=True,
         )
         self.assertIsNone(p2)
-        self.assertIn("conflicting rejection phrase", r2)
+        self.assertIn("duplicate field 'verdict'", r2)
 
         # Trailing-fenced boilerplate/short summary wrapped in backticks must fail closed
         for bad_sum in ("`looks good to me`", "`````ok`````", "`I cannot approve this PR due to P0`"):
@@ -1134,6 +1134,43 @@ class ConflictScanBacktickMaskingTests(unittest.TestCase):
                 tf_bad, expected_owner="K", expected_sha=SHA, expected_session_id=sid, require_expected_session_id=True,
             )
             self.assertIsNone(p3, f"expected fail-closed for {bad_sum}")
+
+    def test_trailing_fence_backtick_wrapped_with_punctuation_and_unfenced_symbol_symmetry(self) -> None:
+        sid = "s-deadlock2-sym"
+        # Trailing-fenced backtick-wrapped rejection with trailing period must fail closed
+        tf_punct = (
+            "```\n"
+            "AIMBA_RELEASE_APPROVAL:\n"
+            "owner: K\n"
+            f"release_sha: {SHA}\n"
+            f"session_id: {sid}\n"
+            "verdict: APPROVE\n"
+            "rejected_prs: none\n"
+            "summary: `I cannot approve this PR due to P0`.\n"
+            "```\n"
+        )
+        p_punct, r_punct = ra.parse_owner_approval(
+            tf_punct, expected_owner="K", expected_sha=SHA, expected_session_id=sid, require_expected_session_id=True,
+        )
+        self.assertIsNone(p_punct)
+        self.assertIn("conflicting rejection phrase", r_punct)
+
+        # Unfenced summary preserves backticked symbol names identically to trailing-fenced summary
+        uf_sym = (
+            "AIMBA_RELEASE_APPROVAL:\n"
+            "owner: K\n"
+            f"release_sha: {SHA}\n"
+            f"session_id: {sid}\n"
+            "verdict: APPROVE\n"
+            "rejected_prs: none\n"
+            "summary: Verified `release_approval.py` (`_strip_code_for_conflict_scan`)\n"
+        )
+        p_sym, r_sym = ra.parse_owner_approval(
+            uf_sym, expected_owner="K", expected_sha=SHA, expected_session_id=sid, require_expected_session_id=True,
+        )
+        self.assertIsNotNone(p_sym, r_sym)
+        assert p_sym is not None
+        self.assertIn("`release_approval.py`", p_sym.summary)
 
 if __name__ == "__main__":
     unittest.main()

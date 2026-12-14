@@ -758,14 +758,16 @@ def _parse_single_approval_block(
         return None, scope_reason
     if verdict == "APPROVE" and extra_lines and _has_owner_body_conflict("\n".join(extra_lines), strip_block_markdown=False):
         return None, f"Owner {expected_owner}: conflicting rejection phrase in approval block (Fail-Closed)"
-    if verdict == "APPROVE" and (
-        _has_owner_body_conflict(summary, strip_block_markdown=False)
-        or (
-            not _strip_code_for_conflict_scan(summary, strip_block_markdown=False).strip()
-            and _has_owner_body_conflict(summary.strip().strip("`"), strip_block_markdown=False)
+    if verdict == "APPROVE":
+        _stripped_summary = _strip_code_for_conflict_scan(summary, strip_block_markdown=False)
+        _non_code_alnum = "".join(
+            ch for ch in _stripped_summary if not ch.isspace() and not unicodedata.category(ch).startswith(("P", "S"))
         )
-    ):
-        return None, f"Owner {expected_owner}: conflicting rejection phrase in summary (Fail-Closed)"
+        if _has_owner_body_conflict(summary, strip_block_markdown=False) or (
+            not _non_code_alnum
+            and _has_owner_body_conflict(summary.replace("`", ""), strip_block_markdown=False)
+        ):
+            return None, f"Owner {expected_owner}: conflicting rejection phrase in summary (Fail-Closed)"
 
     return (
         OwnerApproval(
@@ -809,10 +811,22 @@ def parse_owner_approval(
     if not matches:
         return None, f"Owner {expected_owner}: missing authoritative AIMBA_RELEASE_APPROVAL block"
 
+    block_clean_all = strip_non_authoritative_block_markdown(raw_text) if not used_trailing_fence else ""
+    block_clean_matches = (
+        list(APPROVAL_BLOCK_RE.finditer(mask_inline_backticks_preserving_offsets(block_clean_all)))
+        if not used_trailing_fence
+        else []
+    )
+    use_block_clean_bodies = not used_trailing_fence and len(block_clean_matches) == len(matches)
     parsed_blocks: list[OwnerApproval] = []
-    for m in matches:
+    for idx_m, m in enumerate(matches):
+        body_slice = (
+            block_clean_all[block_clean_matches[idx_m].start("body"):block_clean_matches[idx_m].end("body")]
+            if use_block_clean_bodies
+            else m.group("body")
+        )
         item, reason = _parse_single_approval_block(
-            m.group("body"),
+            body_slice,
             expected_owner=expected_owner,
             expected_sha=expected_sha,
             expected_session_id=expected_session_id,
