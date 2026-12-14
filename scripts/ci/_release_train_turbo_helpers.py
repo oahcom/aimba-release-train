@@ -726,8 +726,7 @@ def _retarget_rollover_prs_if_needed(
         from scripts.ci.release_train_integration import retarget_rollover_open_prs
 
         res = retarget_rollover_open_prs(GitHubCLI(repo, dry_run=dry_run), active_release_branch, dry_run=dry_run)
-        if res.get("status") in ("retargeted", "partial_failure", "refused_not_ancestor"):
-            log_turbo_event("rollover_retarget", branch=active_release_branch, old_base=res.get("old_base"), status=res.get("status"), retargeted=len(res.get("retargeted") or ()), failed=len(res.get("failed") or ()))
+        log_turbo_event("rollover_retarget", branch=active_release_branch, old_base=res.get("old_base"), status=res.get("status"), checked_bases=len(res.get("checked_bases") or ()), retargeted=len(res.get("retargeted") or ()), failed=len(res.get("failed") or ()), reason=(res.get("audit") or {}).get("reason") or res.get("status"))
         return res
     except RunCancelledError:
         raise

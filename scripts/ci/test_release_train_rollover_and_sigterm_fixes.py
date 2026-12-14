@@ -47,12 +47,16 @@ class _StubRolloverGH:
         open_prs_by_base: dict[str, list[dict]],
         fail_prs: set[int] | None = None,
         dry_run: bool = False,
+        all_open_prs: list[dict] | None = None,
+        release_branches: list[str] | None = None,
     ) -> None:
         self.existing_branches = set(existing_branches)
         self.compare_result = dict(compare_result)
         self.open_prs_by_base = {k: list(v) for k, v in open_prs_by_base.items()}
         self.fail_prs = set(fail_prs or set())
         self.dry_run = dry_run
+        self.all_open_prs = list(all_open_prs) if all_open_prs is not None else None
+        self.release_branches = list(release_branches) if release_branches is not None else None
         self.compare_calls: list[tuple[str, str]] = []
         self.list_calls: list[str] = []
         self.retarget_calls: list[tuple[int, str]] = []
@@ -67,6 +71,20 @@ class _StubRolloverGH:
     def list_open_prs_by_base(self, base: str) -> list[dict]:
         self.list_calls.append(base)
         return list(self.open_prs_by_base.get(base, []))
+
+    def list_open_prs_for_diagnostics(self) -> list[dict]:
+        if self.all_open_prs is not None:
+            return list(self.all_open_prs)
+        return [
+            {"number": pr["number"], "baseRefName": base}
+            for base, prs in self.open_prs_by_base.items()
+            for pr in prs
+        ]
+
+    def list_release_branches(self) -> list[str]:
+        if self.release_branches is not None:
+            return list(self.release_branches)
+        return sorted(self.existing_branches)
 
     def retarget_pr_base(self, pr_number: int, new_base: str) -> None:
         if pr_number in self.fail_prs:
@@ -392,6 +410,110 @@ class MidnightRolloverRetargetTests(unittest.TestCase):
         with self.assertRaises(RunCancelledError):
             retarget_open_prs(gh, "release/2026-12-14", "release/2026-12-15", failures=failures)
         self.assertEqual(failures, [])
+
+    def test_cross_cst_day_carryover_retries_older_base_after_previous_partial_failure(self) -> None:
+        gh_day1 = _StubRolloverGH(
+            existing_branches={"release/2026-12-14", "release/2026-12-15"},
+            compare_result={"status": "behind", "ahead_by": 0, "behind_by": 1},
+            open_prs_by_base={"release/2026-12-14": [{"number": 801}]},
+            fail_prs={801},
+        )
+        res_day1 = retarget_rollover_open_prs(gh_day1, "release/2026-12-15")
+        self.assertEqual(res_day1["status"], "partial_failure")
+        self.assertEqual(res_day1["failed"][0]["old_base"], "release/2026-12-14")
+
+        gh_day2 = _StubRolloverGH(
+            existing_branches={"release/2026-12-14", "release/2026-12-15", "release/2026-12-16"},
+            compare_result={"status": "behind", "ahead_by": 0, "behind_by": 2},
+            open_prs_by_base={
+                "release/2026-12-14": [{"number": 801}],
+                "release/2026-12-15": [{"number": 802}],
+            },
+        )
+        res_day2 = retarget_rollover_open_prs(gh_day2, "release/2026-12-16")
+        self.assertEqual(res_day2["status"], "retargeted")
+        self.assertEqual(res_day2["retargeted"], [801, 802])
+        self.assertEqual(res_day2["checked_bases"], ["release/2026-12-14", "release/2026-12-15"])
+        self.assertEqual(
+            gh_day2.retarget_calls,
+            [(801, "release/2026-12-16"), (802, "release/2026-12-16")],
+        )
+
+    def test_skipped_and_noop_statuses_emit_unified_structured_audit_records(self) -> None:
+        cases = [
+            ("skipped_invalid_branch", lambda: retarget_rollover_open_prs(SimpleNamespace(), "main")),
+            ("skipped_unsupported_client", lambda: retarget_rollover_open_prs(SimpleNamespace(), "release/2026-12-15")),
+            (
+                "skipped_today_missing",
+                lambda: retarget_rollover_open_prs(
+                    _StubRolloverGH(
+                        existing_branches={"release/2026-12-14"},
+                        compare_result={"status": "identical", "ahead_by": 0},
+                        open_prs_by_base={},
+                    ),
+                    "release/2026-12-15",
+                ),
+            ),
+            (
+                "skipped_yesterday_missing",
+                lambda: retarget_rollover_open_prs(
+                    _StubRolloverGH(
+                        existing_branches={"release/2026-12-15"},
+                        compare_result={"status": "identical", "ahead_by": 0},
+                        open_prs_by_base={},
+                    ),
+                    "release/2026-12-15",
+                ),
+            ),
+            (
+                "no_open_prs",
+                lambda: retarget_rollover_open_prs(
+                    _StubRolloverGH(
+                        existing_branches={"release/2026-12-14", "release/2026-12-15"},
+                        compare_result={"status": "identical", "ahead_by": 0},
+                        open_prs_by_base={},
+                    ),
+                    "release/2026-12-15",
+                ),
+            ),
+        ]
+        for expected_status, invoke in cases:
+            stderr_buf = io.StringIO()
+            with redirect_stderr(stderr_buf):
+                res = invoke()
+            self.assertEqual(res["status"], expected_status)
+            audit = res["audit"]
+            self.assertEqual(audit["event"], "rollover_retarget")
+            self.assertEqual(audit["status"], expected_status)
+            self.assertEqual(audit["retargeted_count"], 0)
+            self.assertEqual(audit["failed_count"], 0)
+            self.assertTrue(audit["reason"])
+            self.assertIn(f"[release-train] rollover_retarget status={expected_status}", stderr_buf.getvalue())
+
+        logged: list[tuple[str, dict]] = []
+        orig_log = turbo_helpers.log_turbo_event
+        orig_integration = sys.modules["scripts.ci.release_train_integration"].retarget_rollover_open_prs
+        try:
+            turbo_helpers.log_turbo_event = lambda event, **fields: logged.append((event, fields))
+            sys.modules["scripts.ci.release_train_integration"].retarget_rollover_open_prs = (
+                lambda _gh, br, dry_run=False: {
+                    "status": "skipped_yesterday_missing",
+                    "old_base": "release/2026-12-14",
+                    "new_base": br,
+                    "checked_bases": [],
+                    "retargeted": [],
+                    "failed": [],
+                    "audit": {"reason": "yesterday_branch_missing"},
+                }
+            )
+            turbo_helpers._retarget_rollover_prs_if_needed("oahcom/AiMemoryBrainArchitecture", "release/2026-12-15")
+        finally:
+            turbo_helpers.log_turbo_event = orig_log
+            sys.modules["scripts.ci.release_train_integration"].retarget_rollover_open_prs = orig_integration
+        self.assertEqual(len(logged), 1)
+        self.assertEqual(logged[0][0], "rollover_retarget")
+        self.assertEqual(logged[0][1]["status"], "skipped_yesterday_missing")
+        self.assertEqual(logged[0][1]["reason"], "yesterday_branch_missing")
 
 
 class SigtermPayloadAndTeardownTests(unittest.TestCase):
