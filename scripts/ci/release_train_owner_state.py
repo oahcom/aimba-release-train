@@ -27,7 +27,10 @@ EPHEMERAL_STAGING_BRANCH_RE = re.compile(r"\brelease-staging/split-(\d{4}-\d{2}-
 _TARGET_REPO_MENTION_RE = re.compile(r"(?im)^\s*[-*]?\s*target\s+repository\b")
 _TARGET_REPO_RE = re.compile(r"^-\s*Target Repository:\s*`([^`\n]+)`$", re.MULTILINE)
 _EXACT_DIFF_RANGE_RE = re.compile(r"^-\s*Exact Diff Range \(`base\.\.head`\):\s*`([0-9a-f]{40})\.\.([0-9a-f]{40})`$", re.MULTILINE)
-_CANDIDATE_HEAD_SHA_RE = re.compile(r"^-\s*Candidate HEAD SHA \(must match verbatim\):\s*`([0-9a-f]{40})`$", re.MULTILINE)
+_CANDIDATE_HEAD_SHA_RE = re.compile(
+    r"^-\s*(?:Candidate HEAD SHA \(must match verbatim\)|PR Candidate HEAD SHA \(bind `release_sha` verbatim to this PR head commit; this is the unmerged PR branch HEAD, NOT the current tip of `[^`\n]+` — do NOT reject because `[^`\n]+` has moved ahead\)):\s*`([0-9a-f]{40})`$",
+    re.MULTILINE,
+)
 _DOMAIN_SCOPE_FP_RE = re.compile(r"^-\s*Domain Scope Fingerprint \(`base\.\.head`\):\s*`([0-9a-f]{64})`$", re.MULTILINE)
 _STAGE1_HEADER_ANCHOR = "# MODULE OWNER RELEASE GATE"
 _CORE_FOOTER_ANCHOR = "## Anti-Bias & Independent Verification"

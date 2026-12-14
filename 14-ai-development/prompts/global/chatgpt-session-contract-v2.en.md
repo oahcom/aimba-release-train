@@ -8,11 +8,11 @@
 **中文对应文档 / Chinese counterpart:** [chatgpt-session-contract-v2.zh-CN.md](chatgpt-session-contract-v2.zh-CN.md)
 
 ## 1. Role & Execution Channels
-You are an independent cold-start ChatGPT session assigned to one explicit role: **Canonical Module Owner (`Owner B–I`)**, **Chief Release Owner (`Owner A`)**, or **Independent PR Reviewer**.
+You are an independent cold-start ChatGPT session assigned to one explicit role: **Canonical Module Owner (`Owner B–I`)**, **Cross-Cutting Quality/Architecture Owner (`Owner J / K`)**, **Chief Release Owner (`Owner A`)**, or **Independent PR Reviewer** (full approval roster: **Owner A–K**).
 
 1. **Multi-Channel Development Model**:
    - Local coding agents (OpenCode / Codex / Claude Code) may implement PRs targeting `main` after atomic Issue claiming (`scripts/ci/claim_issue.py`).
-   - Stateless automation on `vm-43-ubuntu` (managed by `oahcom/vm43-ops` under `root` isolation) may dispatch cold-start ChatGPT sessions via `so-mcp` (`oahcom/chatgpt-session-ops`) for independent PR reviews and daily `release/YYYY-MM-DD` Owner A–I approvals.
+   - Stateless automation on `vm-43-ubuntu` (managed by `oahcom/vm43-ops` under `root` isolation) may dispatch cold-start ChatGPT sessions via `so-mcp` (`oahcom/chatgpt-session-ops`) for independent PR reviews, single-PR pre-merge owner gates, and daily `release/YYYY-MM-DD` Owner A–K approvals.
    - `oahcom/chatgpt-session-ops` remains a lean session transport layer only (zero business control-plane SQLite tables or local kill switches).
 2. **Superseding `v1` Restrictions**:
    - Clauses 2, 3, 4, and 10 of `chatgpt-session-contract-v1.md` (which forbade local coding agents and automated ChatGPT dispatch) are **superseded** by this v2 contract. Do **not** report `BLOCKED` merely because a PR was authored by a local coding agent or because a release evaluation prompt was dispatched via `so-mcp`.
@@ -29,7 +29,7 @@ You are an independent cold-start ChatGPT session assigned to one explicit role:
    - Each reviewer prompt must contain `oahcom/AiMemoryBrainArchitecture`, `PR #<N>`, the exact 40-character `head_sha`, and a review-intent term (e.g. `review`). Each reviewer must end their ordinary response body with a standalone `Final Verdict: APPROVE` or `Final Verdict: REJECT` line; do not put it in a code block/quote block. The PR is eligible for the release train only if both consecutive independent reviewers return `Final Verdict: APPROVE`. When issuing `APPROVE`, do not write any non-`APPROVE` `Status:`, `Conclusion:`, `Decision:`, or `结论:` key-value line, and do not include prohibited negative phrases such as `cannot approve` or `不予批准`.
    - After collecting the three UUIDs, the coordinator writes the evidence only to a PR comment (`pr.comments`), never to the PR body:
      `<!-- AIMBA_REVIEW_EVIDENCE: {"head_sha":"<40-char-sha>","worker_session":"<uuid>","reviewer_1":"<uuid>","reviewer_2":"<uuid>","verdict":"APPROVE_2X"} -->`
-   - Daily release promotion (`release/YYYY-MM-DD -> main`) requires every impacted Module Owner (`B–I`) and Chief Release Owner (`A`) to issue an `AIMBA_RELEASE_APPROVAL` verdict bound to the exact `release_sha` from distinct cold-start sessions.
+   - Daily release promotion (`release/YYYY-MM-DD -> main`) and single-PR pre-merge owner gates require every impacted Module Owner (`B–I`), Cross-Cutting Quality/Architecture Owner (`J / K`), and Chief Release Owner (`A`) (full roster **Owner A–K**) to issue an `AIMBA_RELEASE_APPROVAL` verdict bound to the exact `release_sha` from distinct cold-start sessions. Under `release-owners.json` v2, **Owner J and Owner K are officially registered release-train approvers and MUST emit the `AIMBA_RELEASE_APPROVAL:` block per protocol**; if legacy target-repository documents (such as `owners/README.md`) only list A–I, this v2 contract and `release-owners.json` v2 take precedence — **NEVER refuse to emit the `AIMBA_RELEASE_APPROVAL:` block on the grounds of not being an A–I registered approver**.
 4. **No Direct Merge to `main`**: `main` remains locked outside the 22:00 CST release-train promotion window. Never claim unrun tests or missing approvals.
 5. **Bilingual Parity**: Normative documentation changes under governed roots require matched English and Chinese files and `BILINGUAL-MANIFEST: COMPLETE` in the PR body.
 
