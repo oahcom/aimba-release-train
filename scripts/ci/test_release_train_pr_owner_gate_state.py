@@ -135,6 +135,7 @@ class TestOwnerGateBudgetAndRollbackState(unittest.TestCase):
             time_budget_seconds=120,
             main_sync_fn=lambda **_k: type("R", (), {"action": "in_sync", "pr_number": None})(),
             owner_gate_fn=lambda **kw: (captured.update(kw), [])[1],
+            reconcile_protection_fn=lambda *_a, **_k: {"status": "skipped"},
         )
         self.assertEqual(captured.get("max_prs_per_cycle"), 3)
         self.assertEqual(captured.get("time_budget_seconds"), 120)
@@ -971,6 +972,265 @@ class TestOwnerGateBudgetAndRollbackState(unittest.TestCase):
                 )
             self.assertFalse(ok_cap)
             self.assertIn("stale recovery cap reached", err_cap.getvalue())
+
+    def test_transient_rollback_is_not_protocol_bug_and_turbo_reports_zero_bugs(self) -> None:
+        from scripts.ci import _release_train_turbo_helpers as turbo_helpers
+
+        with tempfile.TemporaryDirectory() as td:
+            state_path = Path(td) / "attempts.json"
+            pr = _make_pr(720, head_sha=SHA_A)
+            stderr_gate = io.StringIO()
+            with contextlib.redirect_stderr(stderr_gate):
+                act1 = gate.evaluate_pr_owner_gate(
+                    "oahcom/AiMemoryBrainArchitecture",
+                    pr,
+                    comments=[],
+                    trusted_logins=frozenset({"oahcom"}),
+                    attempt_state_path=state_path,
+                    run_owner_review_fn=lambda *_a, **_k: (_ for _ in ()).throw(
+                        gate.TransientOwnerReviewError("dispatch failed: 503 service unavailable")
+                    ),
+                    post_comment_fn=lambda *_a: None,
+                )
+            self.assertEqual(act1.action, "error")
+            self.assertEqual(act1.status, "transient_rolled_back")
+            self.assertEqual(act1.verdict, "")
+            self.assertEqual(act1.verdict_classification, "transient_rollback")
+            self.assertFalse(act1.is_bug)
+            self.assertEqual(act1.bug_code, "")
+            self.assertEqual(act1.bug_diagnostics, ())
+            self.assertIn("transient attempt rolled back", stderr_gate.getvalue())
+
+            # Turbo summary must not count rolled-back transient errors as protocol_bugs or spam ERROR [PROTOCOL_BUG].
+            stdout_turbo = io.StringIO()
+            stderr_turbo = io.StringIO()
+            with contextlib.redirect_stdout(stdout_turbo), contextlib.redirect_stderr(stderr_turbo):
+                summary = turbo_helpers.run_pre_cycle_governance_hooks(
+                    repo="oahcom/AiMemoryBrainArchitecture",
+                    cst_date="2026-12-14",
+                    run_main_sync=False,
+                    run_owner_gate=True,
+                    ensure_repo_fn=lambda _r: Path(td),
+                    owner_gate_fn=lambda **_k: [act1],
+                    reconcile_protection_fn=lambda *_a, **_k: {"status": "skipped"},
+                )
+            self.assertEqual(summary["owner_gate"][0]["action"], "error")
+            self.assertEqual(summary["owner_gate"][0]["verdict_classification"], "transient_rollback")
+            self.assertFalse(summary["owner_gate"][0]["is_bug"])
+            self.assertIn("protocol_bugs=0", stdout_turbo.getvalue())
+            self.assertIn("transient_rollbacks=1", stdout_turbo.getvalue())
+            self.assertNotIn("ERROR [PROTOCOL_BUG]", stderr_turbo.getvalue())
+
+            # 2nd transient error hits rollback cap (released=False) -> fail-closed is_bug=True.
+            with contextlib.redirect_stderr(io.StringIO()):
+                act2 = gate.evaluate_pr_owner_gate(
+                    "oahcom/AiMemoryBrainArchitecture",
+                    pr,
+                    comments=[],
+                    trusted_logins=frozenset({"oahcom"}),
+                    attempt_state_path=state_path,
+                    run_owner_review_fn=lambda *_a, **_k: (_ for _ in ()).throw(
+                        gate.TransientOwnerReviewError("dispatch failed: 503 service unavailable")
+                    ),
+                    post_comment_fn=lambda *_a: None,
+                )
+            self.assertEqual(act2.action, "error")
+            self.assertEqual(act2.verdict, "UNKNOWN")
+            self.assertEqual(act2.verdict_classification, "bug")
+            self.assertTrue(act2.is_bug)
+
+            # Explicit rollback failure -> fail-closed is_bug=True.
+            pr_fail_rb = _make_pr(721, head_sha=SHA_A)
+            with mock.patch.object(gate, "_release_reserved_attempt_on_transient_error", return_value=False), \
+                 contextlib.redirect_stderr(io.StringIO()):
+                act_fail_rb = gate.evaluate_pr_owner_gate(
+                    "oahcom/AiMemoryBrainArchitecture",
+                    pr_fail_rb,
+                    comments=[],
+                    trusted_logins=frozenset({"oahcom"}),
+                    attempt_state_path=state_path,
+                    run_owner_review_fn=lambda *_a, **_k: (_ for _ in ()).throw(
+                        gate.TransientOwnerReviewError("dispatch failed: timeout")
+                    ),
+                    post_comment_fn=lambda *_a: None,
+                )
+            self.assertEqual(act_fail_rb.action, "error")
+            self.assertEqual(act_fail_rb.verdict, "UNKNOWN")
+            self.assertEqual(act_fail_rb.verdict_classification, "bug")
+            self.assertTrue(act_fail_rb.is_bug)
+
+            # Non-transient exception -> fail-closed is_bug=True and turbo counts protocol_bugs=1.
+            pr_non_tr = _make_pr(722, head_sha=SHA_A)
+            with contextlib.redirect_stderr(io.StringIO()):
+                act_non_tr = gate.evaluate_pr_owner_gate(
+                    "oahcom/AiMemoryBrainArchitecture",
+                    pr_non_tr,
+                    comments=[],
+                    trusted_logins=frozenset({"oahcom"}),
+                    attempt_state_path=state_path,
+                    run_owner_review_fn=lambda *_a, **_k: (_ for _ in ()).throw(
+                        RuntimeError("invalid approval payload parse error")
+                    ),
+                    post_comment_fn=lambda *_a: None,
+                )
+            self.assertEqual(act_non_tr.action, "error")
+            self.assertEqual(act_non_tr.verdict, "UNKNOWN")
+            self.assertEqual(act_non_tr.verdict_classification, "bug")
+            self.assertTrue(act_non_tr.is_bug)
+
+            stdout_bug = io.StringIO()
+            stderr_bug = io.StringIO()
+            with contextlib.redirect_stdout(stdout_bug), contextlib.redirect_stderr(stderr_bug):
+                turbo_helpers.run_pre_cycle_governance_hooks(
+                    repo="oahcom/AiMemoryBrainArchitecture",
+                    cst_date="2026-12-14",
+                    run_main_sync=False,
+                    run_owner_gate=True,
+                    ensure_repo_fn=lambda _r: Path(td),
+                    owner_gate_fn=lambda **_k: [act_non_tr],
+                    reconcile_protection_fn=lambda *_a, **_k: {"status": "skipped"},
+                )
+            self.assertIn("protocol_bugs=1", stdout_bug.getvalue())
+            self.assertIn("ERROR [PROTOCOL_BUG]", stderr_bug.getvalue())
+
+    def test_pre_dispatch_budget_exhausted_before_reservation_is_transient_rollback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            state_path = Path(td) / "attempts.json"
+            # Run 1 pre-reservation cycle_deadline exhaustion -> transient_rollback, run_number=0.
+            pr1 = _make_pr(723, head_sha=SHA_A)
+            act1 = gate.evaluate_pr_owner_gate(
+                "oahcom/AiMemoryBrainArchitecture",
+                pr1,
+                comments=[],
+                trusted_logins=frozenset({"oahcom"}),
+                attempt_state_path=state_path,
+                cycle_deadline=100.0,
+                clock_fn=lambda: 100.0,
+                run_owner_review_fn=lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("should not dispatch")),
+                post_comment_fn=lambda *_a: None,
+            )
+            self.assertEqual(act1.action, "error")
+            self.assertEqual(act1.run_number, 0)
+            self.assertEqual(act1.status, "transient_rolled_back")
+            self.assertEqual(act1.verdict, "")
+            self.assertEqual(act1.verdict_classification, "transient_rollback")
+            self.assertFalse(act1.is_bug)
+            self.assertEqual(act1.bug_code, "")
+            self.assertEqual(act1.bug_diagnostics, ())
+
+            stdout1 = io.StringIO()
+            stderr1 = io.StringIO()
+            with contextlib.redirect_stdout(stdout1), contextlib.redirect_stderr(stderr1):
+                turbo_helpers.run_pre_cycle_governance_hooks(
+                    repo="oahcom/AiMemoryBrainArchitecture",
+                    cst_date="2026-12-14",
+                    run_main_sync=False,
+                    run_owner_gate=True,
+                    ensure_repo_fn=lambda _r: Path(td),
+                    owner_gate_fn=lambda **_k: [act1],
+                    reconcile_protection_fn=lambda *_a, **_k: {"status": "skipped"},
+                )
+            self.assertIn("protocol_bugs=0", stdout1.getvalue())
+            self.assertIn("transient_rollbacks=1", stdout1.getvalue())
+            self.assertNotIn("ERROR [PROTOCOL_BUG]", stderr1.getvalue())
+
+            # Run 2 pre-reservation cycle_deadline exhaustion -> transient_rollback, run_number=1.
+            pr2 = _make_pr(724, head_sha=SHA_B, labels=[gate.RETRY_LABEL])
+            comments_run2 = [_comment(gate.format_owner_gate_receipt(1, SHA_A, "changes_requested"))]
+            removed_labels: list[int] = []
+            act2 = gate.evaluate_pr_owner_gate(
+                "oahcom/AiMemoryBrainArchitecture",
+                pr2,
+                comments=comments_run2,
+                trusted_logins=frozenset({"oahcom"}),
+                attempt_state_path=state_path,
+                cycle_deadline=100.0,
+                clock_fn=lambda: 100.0,
+                run_owner_review_fn=lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("should not dispatch")),
+                post_comment_fn=lambda *_a: None,
+                remove_retry_label_fn=lambda _r, n: removed_labels.append(n),
+            )
+            self.assertEqual(act2.action, "error")
+            self.assertEqual(act2.run_number, 1)
+            self.assertEqual(act2.status, "transient_rolled_back")
+            self.assertEqual(act2.verdict, "")
+            self.assertEqual(act2.verdict_classification, "transient_rollback")
+            self.assertFalse(act2.is_bug)
+            self.assertEqual(removed_labels, [])
+
+            stdout2 = io.StringIO()
+            stderr2 = io.StringIO()
+            with contextlib.redirect_stdout(stdout2), contextlib.redirect_stderr(stderr2):
+                turbo_helpers.run_pre_cycle_governance_hooks(
+                    repo="oahcom/AiMemoryBrainArchitecture",
+                    cst_date="2026-12-14",
+                    run_main_sync=False,
+                    run_owner_gate=True,
+                    ensure_repo_fn=lambda _r: Path(td),
+                    owner_gate_fn=lambda **_k: [act2],
+                    reconcile_protection_fn=lambda *_a, **_k: {"status": "skipped"},
+                )
+            self.assertIn("protocol_bugs=0", stdout2.getvalue())
+            self.assertIn("transient_rollbacks=1", stdout2.getvalue())
+            self.assertNotIn("ERROR [PROTOCOL_BUG]", stderr2.getvalue())
+
+    def test_run2_transient_rollback_preserves_retry_label_and_not_bug(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            state_path = Path(td) / "attempts.json"
+            pr = _make_pr(725, head_sha=SHA_B, labels=[gate.RETRY_LABEL])
+            comments = [_comment(gate.format_owner_gate_receipt(1, SHA_A, "changes_requested"))]
+            removed_labels: list[int] = []
+            with contextlib.redirect_stderr(io.StringIO()):
+                act = gate.evaluate_pr_owner_gate(
+                    "oahcom/AiMemoryBrainArchitecture",
+                    pr,
+                    comments=comments,
+                    trusted_logins=frozenset({"oahcom"}),
+                    attempt_state_path=state_path,
+                    run_owner_review_fn=lambda *_a, **_k: (_ for _ in ()).throw(
+                        gate.TransientOwnerReviewError("dispatch failed: 503 service unavailable")
+                    ),
+                    post_comment_fn=lambda *_a: None,
+                    remove_retry_label_fn=lambda _r, n: removed_labels.append(n),
+                )
+            self.assertEqual(act.action, "error")
+            self.assertEqual(act.run_number, 1)
+            self.assertEqual(act.status, "transient_rolled_back")
+            self.assertEqual(act.verdict, "")
+            self.assertEqual(act.verdict_classification, "transient_rollback")
+            self.assertFalse(act.is_bug)
+            self.assertEqual(removed_labels, [])
+
+    def test_turbo_owner_gate_mixed_batch_counts_protocol_bugs_and_transient_rollbacks(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            act_tr = gate._make_transient_rollback_action(
+                726, SHA_A, gate.TransientOwnerReviewError("dispatch failed: 503"), run_number=0,
+            )
+            act_bug = gate._make_unexpected_error_action(
+                727, SHA_B, RuntimeError("unexpected parser failure"), run_number=0,
+            )
+            stdout_buf = io.StringIO()
+            stderr_buf = io.StringIO()
+            with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+                summary = turbo_helpers.run_pre_cycle_governance_hooks(
+                    repo="oahcom/AiMemoryBrainArchitecture",
+                    cst_date="2026-12-14",
+                    run_main_sync=False,
+                    run_owner_gate=True,
+                    ensure_repo_fn=lambda _r: Path(td),
+                    owner_gate_fn=lambda **_k: [act_tr, act_bug],
+                    reconcile_protection_fn=lambda *_a, **_k: {"status": "skipped"},
+                )
+            self.assertEqual(len(summary["owner_gate"]), 2)
+            self.assertFalse(summary["owner_gate"][0]["is_bug"])
+            self.assertEqual(summary["owner_gate"][0]["verdict_classification"], "transient_rollback")
+            self.assertTrue(summary["owner_gate"][1]["is_bug"])
+            self.assertEqual(summary["owner_gate"][1]["verdict_classification"], "bug")
+            self.assertIn("protocol_bugs=1", stdout_buf.getvalue())
+            self.assertIn("transient_rollbacks=1", stdout_buf.getvalue())
+            self.assertIn("ERROR [PROTOCOL_BUG]", stderr_buf.getvalue())
+            self.assertNotIn("reconcile failed", stderr_buf.getvalue())
+            self.assertNotIn("gh api", stderr_buf.getvalue())
 
 
 if __name__ == "__main__":
