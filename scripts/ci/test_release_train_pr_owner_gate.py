@@ -175,6 +175,16 @@ class TestOwnerGateStateMachineAndContracts(unittest.TestCase):
         self.assertEqual(len(posted), 1)
 
         comments.append(_comment(posted[0]))
+        act_same_bypassed = gate.evaluate_pr_owner_gate(
+            "oahcom/AiMemoryBrainArchitecture", _make_pr(104, head_sha=SHA_C),
+            comments=comments, trusted_logins=frozenset({"oahcom"}),
+            run_owner_review_fn=lambda *_a, **_k: (ai_calls.append(1), gate.OwnerReviewOutcome("passed"))[1],
+            post_comment_fn=lambda _r, _n, b: posted.append(b),
+            rerun_pr_gate_fn=lambda *_a, **_k: 0,
+        )
+        self.assertEqual(act_same_bypassed.action, "already_bypassed")
+        self.assertEqual(len(posted), 1)
+
         act_after = gate.evaluate_pr_owner_gate(
             "oahcom/AiMemoryBrainArchitecture", _make_pr(104, head_sha=SHA_D),
             comments=comments, trusted_logins=frozenset({"oahcom"}),
@@ -182,9 +192,325 @@ class TestOwnerGateStateMachineAndContracts(unittest.TestCase):
             post_comment_fn=lambda _r, _n, b: posted.append(b),
             rerun_pr_gate_fn=lambda *_a, **_k: 0,
         )
-        self.assertEqual(act_after.action, "already_bypassed")
+        self.assertEqual(act_after.action, "awaiting_explicit_retry")
         self.assertEqual(len(posted), 1)
         self.assertEqual(ai_calls, [])
+
+    def test_stale_passed_head_without_retry_skips_and_blocks_auto_merge(self) -> None:
+        ai_calls: list[int] = []
+        posted: list[str] = []
+        rerun_calls: list[tuple[str, int]] = []
+        auto_merge_calls: list[int] = []
+        comments = [_comment(gate.format_owner_gate_receipt(1, SHA_A, "passed"), created_at="2026-12-14T09:00:00Z")]
+        stderr_buf = io.StringIO()
+        with contextlib.redirect_stderr(stderr_buf):
+            act = gate.evaluate_pr_owner_gate(
+                "oahcom/AiMemoryBrainArchitecture", _make_pr(4187, head_sha=SHA_B),
+                comments=comments, trusted_logins=frozenset({"oahcom"}),
+                run_owner_review_fn=lambda *_a, **_k: (ai_calls.append(1), gate.OwnerReviewOutcome("passed"))[1],
+                post_comment_fn=lambda _r, _n, b: posted.append(b),
+                rerun_pr_gate_fn=lambda _r, _h, n, **_k: (rerun_calls.append((_h, n)), 0)[1],
+            )
+        self.assertEqual(act.action, "awaiting_explicit_retry")
+        self.assertEqual(act.run_number, 1)
+        self.assertEqual(act.status, "passed")
+        self.assertEqual(ai_calls, [])
+        self.assertEqual(posted, [])
+        self.assertEqual(rerun_calls, [])
+        self.assertIn("STALE_HEAD_AWAITING_RETRY", stderr_buf.getvalue())
+
+        pre_existing_cmd_comments = [
+            _comment("/owner-review", login="dev-user", assoc="NONE", created_at="2026-12-14T08:00:00Z"),
+            _comment(gate.format_owner_gate_receipt(1, SHA_A, "passed"), created_at="2026-12-14T09:00:00Z"),
+        ]
+        act_pre_cmd = gate.evaluate_pr_owner_gate(
+            "oahcom/AiMemoryBrainArchitecture", _make_pr(4187, head_sha=SHA_B),
+            comments=pre_existing_cmd_comments, trusted_logins=frozenset({"oahcom"}),
+            run_owner_review_fn=lambda *_a, **_k: (ai_calls.append(1), gate.OwnerReviewOutcome("passed"))[1],
+            post_comment_fn=lambda _r, _n, b: posted.append(b),
+            rerun_pr_gate_fn=lambda _r, _h, n, **_k: (rerun_calls.append((_h, n)), 0)[1],
+        )
+        self.assertEqual(act_pre_cmd.action, "awaiting_explicit_retry")
+        self.assertEqual(ai_calls, [])
+
+        actions = gate.scan_release_prs_for_owner_gate(
+            "oahcom/AiMemoryBrainArchitecture",
+            active_release_branch="release/2026-12-13",
+            trusted_logins=["oahcom"],
+            auto_squash_merge=True,
+            list_prs_fn=lambda *_a: [_make_pr(4187, head_sha=SHA_B, labels=["ready-for-release"])],
+            get_comments_fn=lambda *_a: comments,
+            run_owner_review_fn=lambda *_a, **_k: (ai_calls.append(1), gate.OwnerReviewOutcome("passed"))[1],
+            auto_merge_fn=lambda *_a, **_k: (auto_merge_calls.append(1), None)[1],
+        )
+        self.assertEqual([(a.pr_number, a.action) for a in actions], [(4187, "awaiting_explicit_retry")])
+        self.assertEqual(auto_merge_calls, [])
+        self.assertEqual(ai_calls, [])
+
+    def test_stale_passed_head_with_explicit_retry_runs_next_run_and_enforces_cap(self) -> None:
+        ai_calls: list[int] = []
+        posted: list[str] = []
+        removed_labels: list[int] = []
+        comments_with_cmd = [
+            _comment(gate.format_owner_gate_receipt(1, SHA_A, "passed"), created_at="2026-12-14T09:00:00Z"),
+            _comment("/owner-review", login="dev-user", assoc="NONE", created_at="2026-12-14T10:00:00Z"),
+        ]
+        act_cmd = gate.evaluate_pr_owner_gate(
+            "oahcom/AiMemoryBrainArchitecture", _make_pr(4187, head_sha=SHA_B),
+            comments=comments_with_cmd, trusted_logins=frozenset({"oahcom"}),
+            run_owner_review_fn=lambda *_a, **_k: (ai_calls.append(1), gate.OwnerReviewOutcome("passed", "ok"))[1],
+            post_comment_fn=lambda _r, _n, b: posted.append(b),
+            rerun_pr_gate_fn=lambda *_a, **_k: 0,
+            remove_retry_label_fn=lambda _r, n: removed_labels.append(n),
+        )
+        self.assertEqual(act_cmd.action, "reviewed_run2")
+        self.assertEqual(act_cmd.run_number, 2)
+        self.assertEqual(act_cmd.status, "passed")
+        self.assertEqual(ai_calls, [1])
+        self.assertEqual(len(posted), 1)
+        self.assertIn(f"run=2/2 head={SHA_B} status=passed", posted[0])
+        self.assertEqual(removed_labels, [])
+
+        with tempfile.TemporaryDirectory() as td:
+            state_path = Path(td) / "attempts.json"
+            key = "oahcom/aimemorybrainarchitecture#4187"
+            state_path.write_text(json.dumps({
+                key: [{"run": 1, "head": SHA_A}],
+                "_attempt_meta": {f"{key}:1:{SHA_A}": {"status": "completed", "pid": 1, "reserved_at": 1.0}},
+            }), encoding="utf-8")
+            posted_lbl: list[str] = []
+            removed_lbl: list[int] = []
+            comments_only_old = [_comment(gate.format_owner_gate_receipt(1, SHA_A, "passed"))]
+            act_lbl = gate.evaluate_pr_owner_gate(
+                "oahcom/AiMemoryBrainArchitecture",
+                _make_pr(4187, head_sha=SHA_B, labels=[gate.RETRY_LABEL]),
+                comments=comments_only_old, trusted_logins=frozenset({"oahcom"}),
+                attempt_state_path=state_path,
+                run_owner_review_fn=lambda *_a, **_k: gate.OwnerReviewOutcome("passed", "ok"),
+                post_comment_fn=lambda _r, _n, b: posted_lbl.append(b),
+                rerun_pr_gate_fn=lambda *_a, **_k: 0,
+                remove_retry_label_fn=lambda _r, n: removed_lbl.append(n),
+            )
+            self.assertEqual(act_lbl.action, "reviewed_run2")
+            self.assertEqual(act_lbl.run_number, 2)
+            self.assertIn(f"run=2/2 head={SHA_B} status=passed", posted_lbl[0])
+            self.assertEqual(removed_lbl, [4187])
+
+            removed_transient: list[int] = []
+            act_transient = gate.evaluate_pr_owner_gate(
+                "oahcom/AiMemoryBrainArchitecture",
+                _make_pr(4187, head_sha=SHA_C, labels=[gate.RETRY_LABEL]),
+                comments=comments_only_old, trusted_logins=frozenset({"oahcom"}),
+                run_owner_review_fn=lambda *_a, **_k: (_ for _ in ()).throw(gate.TransientOwnerReviewError("429")),
+                post_comment_fn=lambda *_a: None,
+                rerun_pr_gate_fn=lambda *_a, **_k: 0,
+                remove_retry_label_fn=lambda _r, n: removed_transient.append(n),
+            )
+            self.assertEqual(act_transient.action, "error")
+            self.assertEqual(removed_transient, [])
+
+            removed_budget: list[int] = []
+            act_budget = gate.evaluate_pr_owner_gate(
+                "oahcom/AiMemoryBrainArchitecture",
+                _make_pr(4187, head_sha=SHA_C, labels=[gate.RETRY_LABEL]),
+                comments=comments_only_old, trusted_logins=frozenset({"oahcom"}),
+                cycle_deadline=10.0, clock_fn=lambda: 10.0,
+                run_owner_review_fn=lambda *_a, **_k: gate.OwnerReviewOutcome("passed"),
+                post_comment_fn=lambda *_a: None,
+                rerun_pr_gate_fn=lambda *_a, **_k: 0,
+                remove_retry_label_fn=lambda _r, n: removed_budget.append(n),
+            )
+            self.assertEqual(act_budget.action, "error")
+            self.assertEqual(removed_budget, [])
+
+            removed_exc: list[int] = []
+            act_exc = gate.evaluate_pr_owner_gate(
+                "oahcom/AiMemoryBrainArchitecture",
+                _make_pr(4187, head_sha=SHA_C, labels=[gate.RETRY_LABEL]),
+                comments=comments_only_old, trusted_logins=frozenset({"oahcom"}),
+                run_owner_review_fn=lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("unexpected boom")),
+                post_comment_fn=lambda *_a: None,
+                rerun_pr_gate_fn=lambda *_a, **_k: 0,
+                remove_retry_label_fn=lambda _r, n: removed_exc.append(n),
+            )
+            self.assertEqual(act_exc.action, "error")
+            self.assertEqual(removed_exc, [4187])
+
+            # New head_sha SHA_C must NOT be blocked by historical SHA_A/SHA_B attempts in state_path
+            ai_new_head: list[int] = []
+            removed_new_head: list[int] = []
+            act_new_head = gate.evaluate_pr_owner_gate(
+                "oahcom/AiMemoryBrainArchitecture",
+                _make_pr(4187, head_sha=SHA_C, labels=[gate.RETRY_LABEL]),
+                comments=comments_only_old, trusted_logins=frozenset({"oahcom"}),
+                attempt_state_path=state_path,
+                run_owner_review_fn=lambda *_a, **_k: (ai_new_head.append(1), gate.OwnerReviewOutcome("passed", "verified new head"))[1],
+                post_comment_fn=lambda *_a: None,
+                rerun_pr_gate_fn=lambda *_a, **_k: 0,
+                remove_retry_label_fn=lambda _r, n: removed_new_head.append(n),
+            )
+            self.assertEqual(act_new_head.action, "reviewed_run2")
+            self.assertEqual(ai_new_head, [1])
+            self.assertEqual(removed_new_head, [4187])
+
+            # Same head_sha SHA_C reaching max_runs=2 must still fail closed as attempt_already_recorded
+            state_data = json.loads(state_path.read_text(encoding="utf-8"))
+            state_data["oahcom/aimemorybrainarchitecture#4187"].append({"run": 99, "head": SHA_C})
+            state_path.write_text(json.dumps(state_data), encoding="utf-8")
+            ai_capped: list[int] = []
+            removed_capped: list[int] = []
+            act_capped = gate.evaluate_pr_owner_gate(
+                "oahcom/AiMemoryBrainArchitecture",
+                _make_pr(4187, head_sha=SHA_C, labels=[gate.RETRY_LABEL]),
+                comments=comments_only_old, trusted_logins=frozenset({"oahcom"}),
+                attempt_state_path=state_path,
+                run_owner_review_fn=lambda *_a, **_k: (ai_capped.append(1), gate.OwnerReviewOutcome("passed"))[1],
+                post_comment_fn=lambda *_a: None,
+                rerun_pr_gate_fn=lambda *_a, **_k: 0,
+                remove_retry_label_fn=lambda _r, n: removed_capped.append(n),
+            )
+            self.assertEqual(act_capped.action, "attempt_already_recorded")
+            self.assertEqual(ai_capped, [])
+            self.assertEqual(removed_capped, [])
+
+        ai_run2_cap: list[int] = []
+        posted_run2_cap: list[str] = []
+        removed_run2_cap: list[int] = []
+        comments_run2 = [
+            _comment(gate.format_owner_gate_receipt(1, SHA_A, "changes_requested")),
+            _comment(gate.format_owner_gate_receipt(2, SHA_B, "passed")),
+        ]
+        act_run2_cap = gate.evaluate_pr_owner_gate(
+            "oahcom/AiMemoryBrainArchitecture",
+            _make_pr(4187, head_sha=SHA_C, labels=[gate.RETRY_LABEL]),
+            comments=comments_run2, trusted_logins=frozenset({"oahcom"}),
+            run_owner_review_fn=lambda *_a, **_k: (ai_run2_cap.append(1), gate.OwnerReviewOutcome("passed"))[1],
+            post_comment_fn=lambda _r, _n, b: posted_run2_cap.append(b),
+            rerun_pr_gate_fn=lambda *_a, **_k: 0,
+            remove_retry_label_fn=lambda _r, n: removed_run2_cap.append(n),
+        )
+        self.assertEqual(act_run2_cap.action, "attempt_already_recorded")
+        self.assertEqual(ai_run2_cap, [])
+        self.assertEqual(posted_run2_cap, [])
+        self.assertEqual(removed_run2_cap, [4187])
+
+        ai_no_retry_cap: list[int] = []
+        auto_merge_cap: list[int] = []
+        scan_cap = gate.scan_release_prs_for_owner_gate(
+            "oahcom/AiMemoryBrainArchitecture",
+            active_release_branch="release/2026-12-13",
+            trusted_logins=["oahcom"],
+            auto_squash_merge=True,
+            list_prs_fn=lambda *_a: [_make_pr(4187, head_sha=SHA_C, labels=["ready-for-release"])],
+            get_comments_fn=lambda *_a: comments_run2,
+            run_owner_review_fn=lambda *_a, **_k: (ai_no_retry_cap.append(1), gate.OwnerReviewOutcome("passed"))[1],
+            auto_merge_fn=lambda *_a, **_k: (auto_merge_cap.append(1), None)[1],
+        )
+        self.assertEqual([(a.pr_number, a.action) for a in scan_cap], [(4187, "attempt_already_recorded")])
+        self.assertEqual(ai_no_retry_cap, [])
+        self.assertEqual(auto_merge_cap, [])
+
+        posted_cr: list[str] = []
+        rerun_cr: list[int] = []
+        act_cr = gate.evaluate_pr_owner_gate(
+            "oahcom/AiMemoryBrainArchitecture",
+            _make_pr(4187, head_sha=SHA_B, labels=[gate.RETRY_LABEL]),
+            comments=comments_with_cmd[:1], trusted_logins=frozenset({"oahcom"}),
+            run_owner_review_fn=lambda *_a, **_k: gate.OwnerReviewOutcome("changes_requested", "needs fix"),
+            post_comment_fn=lambda _r, _n, b: posted_cr.append(b),
+            rerun_pr_gate_fn=lambda *_a, **_k: (rerun_cr.append(1), 0)[1],
+            remove_retry_label_fn=lambda _r, _n: None,
+        )
+        self.assertEqual(act_cr.action, "reviewed_run2")
+        self.assertEqual(act_cr.status, "changes_requested")
+        self.assertIn(f"run=2/2 head={SHA_B} status=changes_requested", posted_cr[0])
+        self.assertEqual(rerun_cr, [])
+
+    def test_stale_auto_bypassed_head_requires_explicit_retry_and_unblocks_new_head(self) -> None:
+        ai_calls: list[int] = []
+        posted: list[str] = []
+        removed: list[int] = []
+        comments_run2 = [_comment(gate.format_owner_gate_receipt(2, SHA_A, "auto_bypassed"))]
+        stderr_buf = io.StringIO()
+        with contextlib.redirect_stderr(stderr_buf):
+            act_no_retry = gate.evaluate_pr_owner_gate(
+                "oahcom/AiMemoryBrainArchitecture", _make_pr(4188, head_sha=SHA_B),
+                comments=comments_run2, trusted_logins=frozenset({"oahcom"}),
+                run_owner_review_fn=lambda *_a, **_k: (ai_calls.append(1), gate.OwnerReviewOutcome("passed"))[1],
+                post_comment_fn=lambda _r, _n, b: posted.append(b),
+                rerun_pr_gate_fn=lambda *_a, **_k: 0,
+                remove_retry_label_fn=lambda _r, n: removed.append(n),
+            )
+        self.assertEqual(act_no_retry.action, "awaiting_explicit_retry")
+        self.assertIn("STALE_HEAD_AWAITING_RETRY", stderr_buf.getvalue())
+        self.assertEqual(ai_calls, [])
+        self.assertEqual(posted, [])
+        self.assertEqual(removed, [])
+
+        rerun_retry: list[int] = []
+        act_retry_run2 = gate.evaluate_pr_owner_gate(
+            "oahcom/AiMemoryBrainArchitecture", _make_pr(4188, head_sha=SHA_B, labels=[gate.RETRY_LABEL]),
+            comments=comments_run2, trusted_logins=frozenset({"oahcom"}),
+            run_owner_review_fn=lambda *_a, **_k: (ai_calls.append(1), gate.OwnerReviewOutcome("passed"))[1],
+            post_comment_fn=lambda _r, _n, b: posted.append(b),
+            rerun_pr_gate_fn=lambda *_a, **_k: (rerun_retry.append(1), 0)[1],
+            remove_retry_label_fn=lambda _r, n: removed.append(n),
+        )
+        self.assertEqual(act_retry_run2.action, "auto_bypassed")
+        self.assertEqual(ai_calls, [])
+        self.assertEqual(len(posted), 1)
+        self.assertIn(f"run=2/2 head={SHA_B} status=auto_bypassed", posted[0])
+        self.assertEqual(rerun_retry, [1])
+        self.assertEqual(removed, [4188])
+
+        removed_run1: list[int] = []
+        posted_run1: list[str] = []
+        comments_run1 = [_comment(gate.format_owner_gate_receipt(1, SHA_A, "auto_bypassed"))]
+        act_retry_run1 = gate.evaluate_pr_owner_gate(
+            "oahcom/AiMemoryBrainArchitecture", _make_pr(4188, head_sha=SHA_B, labels=[gate.RETRY_LABEL]),
+            comments=comments_run1, trusted_logins=frozenset({"oahcom"}),
+            run_owner_review_fn=lambda *_a, **_k: (ai_calls.append(1), gate.OwnerReviewOutcome("passed"))[1],
+            post_comment_fn=lambda _r, _n, b: posted_run1.append(b),
+            rerun_pr_gate_fn=lambda *_a, **_k: 0,
+            remove_retry_label_fn=lambda _r, n: removed_run1.append(n),
+        )
+        self.assertEqual(act_retry_run1.action, "reviewed_run2")
+        self.assertEqual(ai_calls, [1])
+        self.assertEqual(len(posted_run1), 1)
+        self.assertIn(f"run=2/2 head={SHA_B} status=passed", posted_run1[0])
+        self.assertEqual(removed_run1, [4188])
+
+        removed_comment_only: list[int] = []
+        auto_merge_calls: list[int] = []
+        ai_calls.clear()
+        comments_with_cmd = comments_run2 + [_comment("/owner-review", login="random-bystander", assoc="NONE")]
+        actions_scan = gate.scan_release_prs_for_owner_gate(
+            "oahcom/AiMemoryBrainArchitecture",
+            active_release_branch="release/2026-12-13",
+            trusted_logins=["oahcom"],
+            auto_squash_merge=True,
+            list_prs_fn=lambda *_a: [_make_pr(4188, head_sha=SHA_B, labels=["ready-for-release"])],
+            get_comments_fn=lambda *_a: comments_with_cmd,
+            run_owner_review_fn=lambda *_a, **_k: (ai_calls.append(1), gate.OwnerReviewOutcome("passed"))[1],
+            remove_retry_label_fn=lambda _r, n: removed_comment_only.append(n),
+            auto_merge_fn=lambda *_a, **_k: (auto_merge_calls.append(1), None)[1],
+        )
+        self.assertEqual([(a.pr_number, a.action) for a in actions_scan], [(4188, "awaiting_explicit_retry")])
+        self.assertEqual(removed_comment_only, [])
+        self.assertEqual(auto_merge_calls, [])
+        self.assertEqual(ai_calls, [])
+
+        removed_fail: list[int] = []
+        with self.assertRaisesRegex(RuntimeError, "post failed"):
+            gate.evaluate_pr_owner_gate(
+                "oahcom/AiMemoryBrainArchitecture", _make_pr(4188, head_sha=SHA_B, labels=[gate.RETRY_LABEL]),
+                comments=comments_run2, trusted_logins=frozenset({"oahcom"}),
+                run_owner_review_fn=lambda *_a, **_k: (ai_calls.append(1), gate.OwnerReviewOutcome("passed"))[1],
+                post_comment_fn=lambda *_a: (_ for _ in ()).throw(RuntimeError("post failed")),
+                rerun_pr_gate_fn=lambda *_a, **_k: 0,
+                remove_retry_label_fn=lambda _r, n: removed_fail.append(n),
+            )
+        self.assertEqual(removed_fail, [])
 
     def test_default_run_owner_review_fetches_fork_pr_ref_and_paginated_files(self) -> None:
         captured: dict[str, Any] = {"cmds": []}

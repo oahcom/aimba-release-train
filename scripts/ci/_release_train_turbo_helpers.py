@@ -22,12 +22,14 @@ _LOCK_CONTENTION_ERROR_TYPES = frozenset({
     "LockContentionError",
     "LockTimeoutError",
 })
+_LOCK_CONTENTION_RE = re.compile(
+    r"\b(?:"
+    r"lock(?:[_\s]*file)?s?[_\s]+(?:(?:is|are)\s+)?(?:already\s+)?(?:held|contention|busy|contended|timeout|unavailable)"
+    r"|(?:held|busy|contended)\s+lock(?:[_\s]*file)?s?"
+    r")\b"
+)
 _LOCK_CONTENTION_PATTERNS = (
-    re.compile(r"(?:^|[\s;,(])lock_(?:contention|held|busy|timeout)(?=$|[\s;,):.\]])"),
-    re.compile(
-        r"(?:^|[\s;,(])(?:(?:repo|release\s+train|attempt\s+state|file|flock)\s+)?"
-        r"lock(?:\s+file)?\s+(?:is\s+|already\s+)?(?:held|busy|contention|timeout)(?=$|[\s;,):.\]])"
-    ),
+    _LOCK_CONTENTION_RE,
     re.compile(
         r"(?:^|[\s;,(])(?:contention|busy)\s+(?:on|for)\s+(?:the\s+)?"
         r"(?:(?:repo|release\s+train|attempt\s+state|file|flock)\s+)?lock(?=$|[\s;,):.\]])"

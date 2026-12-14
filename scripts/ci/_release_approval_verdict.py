@@ -134,6 +134,7 @@ class OwnerApproval:
     batch_block: bool = False
     verdict_classification: str = ""  # "approved" | "business_reject" | "bug"
     bug_code: str = ""
+    reused_session_ids: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         norm_verdict, default_cls, _is_bug = classify_verdict(self.verdict)
@@ -148,6 +149,27 @@ class OwnerApproval:
             str(self.verdict or "").strip().upper() not in (VERDICT_APPROVE, VERDICT_REJECT)
             or self.verdict_classification == VERDICT_CLASSIFICATION_BUG
         )
+
+    @property
+    def all_session_ids(self) -> tuple[str, ...]:
+        seen: list[str] = []
+        for raw in (self.session_id, *(self.reused_session_ids or ())):
+            sid = str(raw or "").strip()
+            if sid and sid not in seen:
+                seen.append(sid)
+        return tuple(seen)
+
+
+def _approval_session_ids(item: OwnerApproval) -> tuple[str, ...]:
+    sids = getattr(item, "all_session_ids", None)
+    if sids is not None:
+        return tuple(sids)
+    seen: list[str] = []
+    for raw in (getattr(item, "session_id", ""), *(getattr(item, "reused_session_ids", ()) or ())):
+        sid = str(raw or "").strip()
+        if sid and sid not in seen:
+            seen.append(sid)
+    return tuple(seen)
 
 
 @dataclass(frozen=True)
@@ -298,7 +320,7 @@ def verify_all_owner_approvals(
     rejected_prs: set[int] = set()
     batch_block = False
     used_sessions: set[str] = set()
-    forbidden = {s.strip() for s in forbidden_sessions if s and s.strip()}
+    forbidden = {s.strip().lower() for s in forbidden_sessions if s and s.strip()}
 
     for owner in required_all:
         owner_items = all_by_owner.get(owner, [])
@@ -352,8 +374,31 @@ def verify_all_owner_approvals(
                     batch_block = True
             continue
         for it in owner_items:
-            if it.session_id in forbidden:
-                reason = f"Owner {owner} session {it.session_id!r} collides with PR worker session"
+            for sid in _approval_session_ids(it):
+                if sid.lower() in forbidden:
+                    reason = f"Owner {owner} session {sid!r} collides with PR worker session"
+                    return ApprovalGateDecision(
+                        approved=False,
+                        reason=reason,
+                        rejected_owners=(owner,),
+                        approvals=tuple(by_owner.values()),
+                        verdict=VERDICT_UNKNOWN,
+                        verdict_classification=VERDICT_CLASSIFICATION_BUG,
+                        bug_diagnostics=(
+                            build_unknown_bug_diagnostic(
+                                owner=owner,
+                                reason=reason,
+                                session_id=sid,
+                                release_sha=expected_sha,
+                                phase="gate_verify",
+                                bug_code="binding_protocol_error",
+                            ),
+                        ),
+                    )
+        item_sids = _approval_session_ids(item)
+        for sid in item_sids:
+            if sid.lower() in used_sessions:
+                reason = f"Owner {owner} reused approval session {sid!r}"
                 return ApprovalGateDecision(
                     approved=False,
                     reason=reason,
@@ -365,34 +410,14 @@ def verify_all_owner_approvals(
                         build_unknown_bug_diagnostic(
                             owner=owner,
                             reason=reason,
-                            session_id=it.session_id,
+                            session_id=sid,
                             release_sha=expected_sha,
                             phase="gate_verify",
                             bug_code="binding_protocol_error",
                         ),
                     ),
                 )
-        if item.session_id in used_sessions:
-            reason = f"Owner {owner} reused approval session {item.session_id!r}"
-            return ApprovalGateDecision(
-                approved=False,
-                reason=reason,
-                rejected_owners=(owner,),
-                approvals=tuple(by_owner.values()),
-                verdict=VERDICT_UNKNOWN,
-                verdict_classification=VERDICT_CLASSIFICATION_BUG,
-                bug_diagnostics=(
-                    build_unknown_bug_diagnostic(
-                        owner=owner,
-                        reason=reason,
-                        session_id=item.session_id,
-                        release_sha=expected_sha,
-                        phase="gate_verify",
-                        bug_code="binding_protocol_error",
-                    ),
-                ),
-            )
-        used_sessions.add(item.session_id)
+        used_sessions.update(sid.lower() for sid in item_sids)
 
     if unknown_owners:
         decision_approvals_list = [it for o in required_all if o in all_by_owner for it in all_by_owner[o]]

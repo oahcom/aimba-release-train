@@ -216,6 +216,7 @@ def _drop_privs() -> None:
         )
     os.environ["HOME"] = pw.pw_dir
     os.environ["USER"] = TARGET_USER
+    os.umask(0o077)
 
 
 def _resolve_account(env: dict[str, str]) -> str:
@@ -327,11 +328,24 @@ def _dispatch_gemini_single_turn(
     if (eff_env.get("AIMBA_GEMINI_TRANSPORT") or "direct").strip().lower() != "so_mcp":
         db_path = Path(getattr(client, "database_path", DB_PATH) or DB_PATH)
         return dispatch_gemini_bridge_with_receipt(prompt, session_db=db_path, env=eff_env)
+    provider_mode = _resolve_eval_provider(eff_env)
+    routing_policy = (
+        "gemini_first"
+        if provider_mode == "gemini_with_chatgpt_fallback"
+        else "gemini_only"
+    )
     sub = client.enqueue(
         principal_id=PRINCIPAL_ID,
         tenant_id=TENANT_ID,
         operation="session.create",
-        arguments={"account": DEFAULT_ACCOUNT, "provider": "gemini", "prompt": prompt, "work_item_id": None},
+        arguments={
+            "account": DEFAULT_ACCOUNT,
+            "provider": "gemini",
+            "routing_policy": routing_policy,
+            "idempotent_read_only": True,
+            "prompt": prompt,
+            "work_item_id": None,
+        },
         idempotency_key=str(uuid.uuid4()),
     )
     job = _poll_job(client, sub["job_id"], timeout_seconds=send_timeout, sleep_fn=sleep_fn)
@@ -344,7 +358,8 @@ def _dispatch_gemini_single_turn(
         reply_text = Path(archive_path).read_text(encoding="utf-8", errors="replace")
     else:
         reply_text = _read_full_last_assistant_message(client, cid)
-    return cid, "gemini", reply_text
+    resolved = str(res.get("resolved_provider") or res.get("account") or "gemini").strip() or "gemini"
+    return cid, resolved, reply_text
 
 
 def _try_gemini_primary(
@@ -359,12 +374,16 @@ def _try_gemini_primary(
     provider_mode = _resolve_eval_provider(env)
     if fixed_cid or provider_mode not in ("gemini", "gemini_with_chatgpt_fallback"):
         return None
+    transport = (env.get("AIMBA_GEMINI_TRANSPORT") or "direct").strip().lower()
     try:
         return _dispatch_gemini_single_turn(
             client, prompt, send_timeout=send_timeout, env=env, sleep_fn=sleep_fn,
         )
     except Exception as exc:
-        if provider_mode == "gemini":
+        # In so_mcp transport mode, routing_policy="gemini_first" already handles
+        # pre-submit ChatGPT fallback centrally; never double-fallback or retry
+        # after an OUTCOME_UNKNOWN from so-mcp.
+        if provider_mode == "gemini" or transport == "so_mcp":
             raise
         print(
             f"chatgpt_eval_dispatch: Gemini provider unavailable ({type(exc).__name__}: {exc}); "

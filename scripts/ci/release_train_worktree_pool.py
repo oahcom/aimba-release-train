@@ -558,3 +558,27 @@ def prune_orphaned_worktrees_and_tmp(
         skipped_live_wals=tuple(skipped_live),
         failed_items=tuple(failed),
     )
+
+
+def enter_cycle_signal_guard_and_gc(release_guard: Any, lock_path: Path, batch_size: int) -> StartupGCReport:
+    """Install ShutdownSignalGuard on release_guard and run startup WAL GC once lock is held."""
+    try:
+        from scripts.ci.release_train_split_config import load_split_execution_config
+    except ImportError:  # pragma: no cover
+        from release_train_split_config import load_split_execution_config  # type: ignore[no-redef]
+    try:
+        sc = load_split_execution_config(explicit_batch_size=max(1, min(128, int(batch_size))))
+        budget = sc.shutdown_cleanup_budget_seconds
+    except ValueError:
+        budget = 24.0
+    release_guard.enter_context(ShutdownSignalGuard(cleanup_budget_seconds=budget))
+    gc_rep = prune_orphaned_worktrees_and_tmp(resolve_pending_cleanup_dir(lock_file=lock_path))
+    print(
+        f"[turbo] event=startup_gc_done processed_wals={gc_rep.processed_wals} "
+        f"removed_worktrees={len(gc_rep.removed_worktrees)} "
+        f"deleted_remote_branches={len(gc_rep.deleted_remote_branches)} "
+        f"failed={len(gc_rep.failed_items)}",
+        file=sys.stderr,
+        flush=True,
+    )
+    return gc_rep
