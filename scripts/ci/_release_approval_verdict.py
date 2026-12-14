@@ -62,7 +62,7 @@ def classify_unknown_bug_code(reason: str = "", *, structured_code: str | None =
     Substring matching on ``reason`` is retained strictly as a backward-compatible fallback.
     """
     norm_code = str(structured_code or "").strip().lower()
-    if norm_code:
+    if norm_code in KNOWN_UNKNOWN_BUG_CODES:
         return norm_code
     low = str(reason or "").strip().lower()
     if not low:
@@ -310,6 +310,34 @@ def _build_rejected_decision(
     )
 
 
+def _build_binding_bug_decision(
+    owner: str,
+    reason: str,
+    session_id: str,
+    expected_sha: str,
+    by_owner: dict[str, OwnerApproval],
+) -> ApprovalGateDecision:
+    return ApprovalGateDecision(
+        approved=False,
+        reason=reason,
+        unknown_owners=(owner,),
+        rejected_owners=(),
+        approvals=tuple(by_owner.values()),
+        verdict=VERDICT_UNKNOWN,
+        verdict_classification=VERDICT_CLASSIFICATION_BUG,
+        bug_diagnostics=(
+            build_unknown_bug_diagnostic(
+                owner=owner,
+                reason=reason,
+                session_id=session_id,
+                release_sha=expected_sha,
+                phase="gate_verify",
+                bug_code=BUG_CODE_BINDING_PROTOCOL_ERROR,
+            ),
+        ),
+    )
+
+
 def verify_all_owner_approvals(
     required_module_owners: Sequence[str],
     chief_owner: str,
@@ -368,57 +396,39 @@ def verify_all_owner_approvals(
         if item is None:
             continue
         owner_items = owner_items or [item]
-        if classify_verdict(item.verdict)[0] == VERDICT_REJECT:
-            rejected_owners.append(owner)
-            for it in owner_items:
-                rejected_prs.update(it.rejected_prs)
-                if getattr(it, "batch_block", False):
-                    batch_block = True
-            continue
         for it in owner_items:
             if it.session_id in forbidden:
                 reason = f"Owner {owner} session {it.session_id!r} collides with PR worker session"
-                return ApprovalGateDecision(
-                    approved=False,
-                    reason=reason,
-                    unknown_owners=(owner,),
-                    rejected_owners=(),
-                    approvals=tuple(by_owner.values()),
-                    verdict=VERDICT_UNKNOWN,
-                    verdict_classification=VERDICT_CLASSIFICATION_BUG,
-                    bug_diagnostics=(
-                        build_unknown_bug_diagnostic(
-                            owner=owner,
-                            reason=reason,
-                            session_id=it.session_id,
-                            release_sha=expected_sha,
-                            phase="gate_verify",
-                            bug_code=BUG_CODE_BINDING_PROTOCOL_ERROR,
-                        ),
-                    ),
-                )
-        if item.session_id in used_sessions:
-            reason = f"Owner {owner} reused approval session {item.session_id!r}"
-            return ApprovalGateDecision(
-                approved=False,
-                reason=reason,
-                unknown_owners=(owner,),
-                rejected_owners=(),
-                approvals=tuple(by_owner.values()),
-                verdict=VERDICT_UNKNOWN,
-                verdict_classification=VERDICT_CLASSIFICATION_BUG,
-                bug_diagnostics=(
+                return _build_binding_bug_decision(owner, reason, it.session_id, expected_sha, by_owner)
+            if it.session_id in used_sessions:
+                reason = f"Owner {owner} reused approval session {it.session_id!r}"
+                return _build_binding_bug_decision(owner, reason, it.session_id, expected_sha, by_owner)
+        used_sessions.update(it.session_id for it in owner_items if it.session_id)
+        if classify_verdict(item.verdict)[0] == VERDICT_REJECT:
+            owner_rejected_prs: set[int] = set()
+            owner_batch_block = False
+            for it in owner_items:
+                owner_rejected_prs.update(it.rejected_prs)
+                if getattr(it, "batch_block", False):
+                    owner_batch_block = True
+            if not owner_rejected_prs and not owner_batch_block:
+                unknown_owners.append(owner)
+                bug_diagnostics.append(
                     build_unknown_bug_diagnostic(
                         owner=owner,
-                        reason=reason,
+                        reason=f"Release rejected by owner {owner} without rejected_prs or batch_block (Fail-Closed)",
                         session_id=item.session_id,
                         release_sha=expected_sha,
                         phase="gate_verify",
-                        bug_code=BUG_CODE_BINDING_PROTOCOL_ERROR,
-                    ),
-                ),
-            )
-        used_sessions.add(item.session_id)
+                        bug_code=BUG_CODE_MALFORMED_APPROVAL_BLOCK,
+                    )
+                )
+                continue
+            rejected_owners.append(owner)
+            rejected_prs.update(owner_rejected_prs)
+            if owner_batch_block:
+                batch_block = True
+            continue
 
     if unknown_owners:
         decision_approvals_list = [it for o in required_all if o in all_by_owner for it in all_by_owner[o]]

@@ -26,6 +26,11 @@ try:
 except ImportError:
     from release_train_eleven_questions import prompt_requires_eleven_questions  # type: ignore[no-redef]
 
+try:
+    from scripts.ci.release_approval import strip_non_authoritative_markdown
+except ImportError:
+    from release_approval import strip_non_authoritative_markdown  # type: ignore[no-redef]
+
 
 @dataclass(frozen=True)
 class OwnerGateRoundContext:
@@ -249,6 +254,7 @@ def _is_issue_comment_for_other_target(
     last_good_sha: str,
     parse_reason: str,
     bug_code: str,
+    ra_mod: Any = None,
 ) -> bool:
     """Return True when an issue comment has no approval block or targets another owner/SHA."""
     if bug_code == "missing_approval_block":
@@ -256,11 +262,15 @@ def _is_issue_comment_for_other_target(
     low = (parse_reason or "").lower()
     if "owner mismatch" in low or "release_sha mismatch" in low:
         return True
-    m_owner = _ISSUE_OWNER_LINE_RE.search(body)
-    if m_owner is not None and m_owner.group(1).upper() != owner_id.upper():
+    strip_fn = getattr(ra_mod, "strip_non_authoritative_markdown", None) or strip_non_authoritative_markdown
+    auth_body = strip_fn(body or "")
+    owners_found = {m.group(1).upper() for m in _ISSUE_OWNER_LINE_RE.finditer(auth_body)}
+    shas_found = {m.group(1).lower() for m in _ISSUE_SHA_LINE_RE.finditer(auth_body)}
+    if not owners_found and not shas_found:
         return True
-    m_sha = _ISSUE_SHA_LINE_RE.search(body)
-    if m_sha is not None and m_sha.group(1).lower() != last_good_sha.lower():
+    if owners_found and owner_id.upper() not in owners_found:
+        return True
+    if shas_found and last_good_sha.lower() not in shas_found:
         return True
     return False
 
@@ -331,6 +341,7 @@ def verify_issue_owner_comments(
                 last_good_sha=last_good_sha,
                 parse_reason=parse_reason,
                 bug_code=bug_code,
+                ra_mod=ra_mod,
             ):
                 record_diag_fn(
                     approval_diagnostics,
@@ -382,7 +393,7 @@ def verify_issue_owner_comments(
                         bug_code="binding_protocol_error",
                     )
                 )
-    return verified if verified else unknown_candidates
+    return verified + unknown_candidates
 
 
 def collect_issue_owner_approvals(

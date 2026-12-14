@@ -156,6 +156,14 @@ _TRANSIENT_DISPATCH_ERROR_RE = re.compile(
     r"\b(?:408|429|502|503|504)\b)",
     re.IGNORECASE,
 )
+_DETERMINISTIC_PROTOCOL_BUG_CODES = frozenset({
+    "missing_approval_block",
+    "invalid_verdict_token",
+    "binding_protocol_error",
+    "malformed_approval_block",
+    "conflicting_verdict_declaration",
+    "eleven_questions_protocol_error",
+})
 
 
 def resolve_trusted_logins(trusted_logins: Sequence[str] | None = None) -> frozenset[str]:
@@ -183,11 +191,23 @@ def _is_transient_owner_review_error(exc: BaseException) -> bool:
     )
 
 
+def _has_deterministic_protocol_bug_code(res: Mapping[str, Any]) -> bool:
+    raw_code = str(res.get("bug_code") or "").strip().lower()
+    if raw_code in _DETERMINISTIC_PROTOCOL_BUG_CODES:
+        return True
+    if raw_code not in ("", "unknown_protocol_bug"):
+        return False
+    reason = str(res.get("validation_reason") or "")
+    return bool(reason) and classify_unknown_bug_code(reason) in _DETERMINISTIC_PROTOCOL_BUG_CODES
+
+
 def _is_transient_dispatch_failure(res: Mapping[str, Any]) -> bool:
+    rc = res.get("returncode")
+    if rc == 0 and _has_deterministic_protocol_bug_code(res):
+        return False
     reason = str(res.get("validation_reason") or "")
     if _TRANSIENT_DISPATCH_ERROR_RE.search(reason):
         return True
-    rc = res.get("returncode")
     if rc is not None and rc != 0:
         if rc == 124:
             return True
@@ -369,7 +389,11 @@ def _default_get_pr_comments(repo: str, pr_number: int) -> list[dict[str, Any]]:
 def _default_post_pr_comment(repo: str, pr_number: int, body: str) -> None:
     proc = subprocess.run(["gh", "pr", "comment", str(pr_number), "--repo", repo, "--body", body], capture_output=True, text=True, timeout=30, check=False)
     if proc.returncode != 0:
-        raise RuntimeError(f"gh pr comment #{pr_number} failed (rc={proc.returncode}): {proc.stderr.strip()[:300]}")
+        stderr = proc.stderr.strip()[:300]
+        msg = f"gh pr comment #{pr_number} failed (rc={proc.returncode}): {stderr}"
+        if _TRANSIENT_DISPATCH_ERROR_RE.search(stderr):
+            raise TransientOwnerReviewError(msg)
+        raise RuntimeError(msg)
 
 
 def _default_remove_retry_label(repo: str, pr_number: int) -> None:
@@ -457,6 +481,32 @@ def _classify_single_dispatch_result(
     return None, None, None
 
 
+def _check_dispatch_session_uniqueness(
+    pr_number: int,
+    head_sha: str,
+    key: str,
+    res: Mapping[str, Any],
+    seen_sessions: dict[str, str],
+) -> dict[str, Any] | None:
+    owner_label = str(res.get("owner") or (key[6:] if key.startswith("owner_") else key)).strip().upper()
+    sid = str(res.get("verified_conversation_id") or "").strip()
+    if not sid:
+        return None
+    prev_owner = seen_sessions.get(sid)
+    if prev_owner is not None and prev_owner != owner_label:
+        return build_unknown_bug_diagnostic(
+            owner=owner_label,
+            pr_number=pr_number,
+            session_id=sid,
+            release_sha=head_sha,
+            phase="pr_owner_gate_dispatch",
+            reason=f"Owner {owner_label} reused verified_conversation_id {sid!r} already used by Owner {prev_owner}",
+            bug_code="binding_protocol_error",
+        )
+    seen_sessions[sid] = owner_label
+    return None
+
+
 def _evaluate_dispatch_results(
     pr_number: int,
     head_sha: str,
@@ -477,14 +527,19 @@ def _evaluate_dispatch_results(
     bug_diagnostics: list[dict[str, Any]] = []
     transient_errors: list[str] = []
     reject_summaries: list[str] = []
+    seen_sessions: dict[str, str] = {}
     for key, res in results.items():
         t_err, diag, rej_sum = _classify_single_dispatch_result(pr_number, head_sha, key, res)
         if t_err:
             transient_errors.append(t_err)
         elif diag:
             bug_diagnostics.append(diag)
-        elif rej_sum:
-            reject_summaries.append(rej_sum)
+        else:
+            dup_diag = _check_dispatch_session_uniqueness(pr_number, head_sha, key, res, seen_sessions)
+            if dup_diag:
+                bug_diagnostics.append(dup_diag)
+            elif rej_sum:
+                reject_summaries.append(rej_sum)
     if bug_diagnostics:
         parts = [f"{d['owner'] or 'UNKNOWN'}[{d['bug_code']}]: {d['reason']}" for d in bug_diagnostics]
         msg = f"PR #{pr_number} owner review protocol BUG (verdict=UNKNOWN): {'; '.join(parts)}"
@@ -683,7 +738,22 @@ def _execute_owner_review_attempt(
             suffix = "non-transient error; attempt kept fail-closed"
         print(f"[owner-gate] WARNING: PR #{pr_number} run {run_number} failed safely ({suffix}): {exc}", file=sys.stderr)
         return _build_unexpected_error_action(pr_number=pr_number, head_sha=head_sha, exc=exc, run_number=failure_run_number), preserve_label
-    post_comment_fn(repo, pr_number, comment_body)
+    try:
+        post_comment_fn(repo, pr_number, comment_body)
+    except Exception as exc:
+        if _is_transient_owner_review_error(exc):
+            print(
+                f"[owner-gate] WARNING: PR #{pr_number} run {run_number} post comment failed transiently "
+                f"(retry label preserved; attempt kept fail-closed): {exc}",
+                file=sys.stderr,
+            )
+            return (
+                _build_unexpected_error_action(
+                    pr_number=pr_number, head_sha=head_sha, exc=exc, run_number=failure_run_number
+                ),
+                True,
+            )
+        raise
     if outcome.status == "passed":
         _safe_rerun_pr_gate(rerun_pr_gate_fn, repo, head_sha, pr_number)
     return (
