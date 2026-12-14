@@ -327,7 +327,10 @@ def _so_mcp_supports_gemini_routing(client) -> tuple[bool, str]:
     ``routing_policy`` in ``enqueue()`` and would silently execute ``gemini_only``
     prompts on ChatGPT if not rejected prior to enqueue.
     """
-    marker = getattr(client, "supports_gemini_routing", None)
+    try:
+        marker = getattr(client, "supports_gemini_routing", None)
+    except Exception as exc:
+        return False, f"supports_gemini_routing probe failed: {type(exc).__name__}: {exc}"
     if callable(marker):
         try:
             return (True, "supports_gemini_routing()") if marker() is True else (
@@ -341,14 +344,20 @@ def _so_mcp_supports_gemini_routing(client) -> tuple[bool, str]:
             False,
             "supports_gemini_routing=False",
         )
-    caps_getter = getattr(client, "get_capabilities", None)
+    try:
+        caps_getter = getattr(client, "get_capabilities", None)
+    except Exception as exc:
+        return False, f"get_capabilities probe failed: {type(exc).__name__}: {exc}"
     if callable(caps_getter):
         try:
             caps = caps_getter()
         except Exception as exc:
             return False, f"get_capabilities() probe failed: {type(exc).__name__}: {exc}"
     else:
-        caps = getattr(client, "capabilities", None)
+        try:
+            caps = getattr(client, "capabilities", None)
+        except Exception as exc:
+            return False, f"capabilities probe failed: {type(exc).__name__}: {exc}"
     if isinstance(caps, dict):
         if caps.get("gemini_routing") is True:
             return True, "capabilities.gemini_routing=True"
