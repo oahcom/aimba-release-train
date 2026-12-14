@@ -78,11 +78,16 @@ def build_eleven_questions_prompt_block(
 _FENCE_LINE_RE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
 _HTML_PRE_CODE_OPEN_RE = re.compile(r"<(pre|code)\b[^>]*>", re.IGNORECASE)
 _HTML_PRE_CODE_TAG_START_RE = re.compile(r"<(pre|code)\b", re.IGNORECASE)
-_HTML_PRE_OPEN_START_RE = re.compile(r"<pre\b", re.IGNORECASE)
-_HTML_CODE_OPEN_START_RE = re.compile(r"<code\b", re.IGNORECASE)
+_HTML_PRE_CODE_CLOSE_RE = re.compile(r"</(pre|code)[ \t\r\n\x0c]*>", re.IGNORECASE)
+_HTML_RAWTEXT_OPEN_START_RE = re.compile(r"<(script|style|textarea|title)\b", re.IGNORECASE)
+_HTML_RAWTEXT_CLOSE_RE_MAP = {
+    "script": re.compile(r"</script(?=[ \t\r\n\x0c>/])", re.IGNORECASE),
+    "style": re.compile(r"</style(?=[ \t\r\n\x0c>/])", re.IGNORECASE),
+    "textarea": re.compile(r"</textarea(?=[ \t\r\n\x0c>/])", re.IGNORECASE),
+    "title": re.compile(r"</title(?=[ \t\r\n\x0c>/])", re.IGNORECASE),
+}
 _HTML_ANY_TAG_START_RE = re.compile(r"</?[A-Za-z][A-Za-z0-9:-]*\b")
-_HTML_PRE_CLOSE_RE = re.compile(r"</pre[ \t\r\n]*>", re.IGNORECASE)
-_HTML_CODE_CLOSE_RE = re.compile(r"</code[ \t\r\n]*>", re.IGNORECASE)
+_HTML_COMMENT_END_RE = re.compile(r"--!?>")
 _LINE_BREAK_CHARS = frozenset("\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029")
 _LINE_BREAK_RE = re.compile(r"\r\n|[\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]")
 _STRIP_SPECIAL_RE = re.compile(r"[<`\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]")
@@ -160,36 +165,64 @@ def _find_html_tag_end(s: str, start: int, next_gt: int) -> Tuple[int, int]:
         pos += 1
 
 
+def _find_html_comment_end(s: str, lt: int) -> int:
+    """Return index immediately after ``-->`` or HTML5 ``--!>`` comment close, or ``-1`` if unclosed."""
+    m = _HTML_COMMENT_END_RE.search(s, lt + 4)
+    return -1 if m is None else m.end()
+
+
+def _is_html_self_closing(s: str, tag_name_end: int, tag_end: int) -> bool:
+    """Return True if an HTML start tag ends with ``/`` before optional trailing ASCII whitespace and ``>``."""
+    idx = tag_end - 1
+    while idx >= tag_name_end and s[idx] in " \t\r\n\x0c":
+        idx -= 1
+    return idx >= tag_name_end and s[idx] == "/"
+
+
 def _skip_nested_html_tag(s: str, start: int, tag: str) -> int:
     """Strict O(N) nested ``<pre>``/``<code>`` skipper; returns end offset after outer close or ``-1`` if unclosed."""
-    open_re = _HTML_PRE_OPEN_START_RE if tag == "pre" else _HTML_CODE_OPEN_START_RE
-    close_re = _HTML_PRE_CLOSE_RE if tag == "pre" else _HTML_CODE_CLOSE_RE
-    depth = 1
+    stack: list[str] = [tag.lower()]
     pos = start
     next_gt = -2
-    while depth > 0:
+    while stack:
         lt = s.find("<", pos)
         if lt == -1:
             return -1
         if s.startswith("<!--", lt):
-            end = s.find("-->", lt + 4)
+            end = _find_html_comment_end(s, lt)
             if end == -1:
                 return -1
-            pos = end + 3
+            pos = end
             continue
-        cm = close_re.match(s, lt)
+        cm = _HTML_PRE_CODE_CLOSE_RE.match(s, lt)
         if cm is not None:
-            depth -= 1
+            if cm.group(1).lower() != stack[-1]:
+                return -1
+            stack.pop()
             pos = cm.end()
             continue
-        om = open_re.match(s, lt)
+        om = _HTML_PRE_CODE_TAG_START_RE.match(s, lt)
         if om is not None:
             tag_end, next_gt = _find_html_tag_end(s, om.end(), next_gt)
             if tag_end == -1:
                 return -1
-            if not (tag_end > om.end() and s[tag_end - 1] == "/"):
-                depth += 1
+            if not _is_html_self_closing(s, om.end(), tag_end):
+                stack.append(om.group(1).lower())
             pos = tag_end + 1
+            continue
+        rm = _HTML_RAWTEXT_OPEN_START_RE.match(s, lt)
+        if rm is not None:
+            raw_tag = rm.group(1).lower()
+            tag_end, next_gt = _find_html_tag_end(s, rm.end(), next_gt)
+            if tag_end == -1:
+                return -1
+            rcm = _HTML_RAWTEXT_CLOSE_RE_MAP[raw_tag].search(s, tag_end + 1)
+            if rcm is None:
+                return -1
+            close_gt = s.find(">", rcm.end())
+            if close_gt == -1:
+                return -1
+            pos = close_gt + 1
             continue
         am = _HTML_ANY_TAG_START_RE.match(s, lt)
         if am is not None:
@@ -252,10 +285,10 @@ def _strip_non_authoritative_text(text: str, *, strip_inline_backticks: bool = T
                 continue
 
         if s.startswith("<!--", i):
-            end = s.find("-->", i + 4)
+            end = _find_html_comment_end(s, i)
             if end == -1:
                 break
-            i = end + 3
+            i = end
             continue
 
         if s[i] == "<":
@@ -265,7 +298,7 @@ def _strip_non_authoritative_text(text: str, *, strip_inline_backticks: bool = T
                 if tag_end == -1:
                     break
                 after_open = tag_end + 1
-                if tag_end > tm.end() and s[tag_end - 1] == "/":
+                if _is_html_self_closing(s, tm.end(), tag_end):
                     i = after_open
                     continue
                 closed_end = _skip_nested_html_tag(s, after_open, tm.group(1).lower())
@@ -349,10 +382,10 @@ def strip_non_authoritative_both(text: str) -> Tuple[str, str]:
                 continue
 
         if s.startswith("<!--", i):
-            end = s.find("-->", i + 4)
+            end = _find_html_comment_end(s, i)
             if end == -1:
                 break
-            i = end + 3
+            i = end
             continue
 
         if s[i] == "<":
@@ -362,7 +395,7 @@ def strip_non_authoritative_both(text: str) -> Tuple[str, str]:
                 if tag_end == -1:
                     break
                 after_open = tag_end + 1
-                if tag_end > tm.end() and s[tag_end - 1] == "/":
+                if _is_html_self_closing(s, tm.end(), tag_end):
                     i = after_open
                     continue
                 closed_end = _skip_nested_html_tag(s, after_open, tm.group(1).lower())

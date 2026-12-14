@@ -25,7 +25,9 @@ try:
         _LINE_BREAK_CHARS,
         _LINE_BREAK_RE,
         _find_closing_backticks,
+        _find_html_comment_end,
         _find_html_tag_end,
+        _is_html_self_closing,
         _next_line_span,
         _skip_blockquote_lines,
         _skip_nested_html_tag,
@@ -39,7 +41,9 @@ except ImportError:
         _LINE_BREAK_CHARS,
         _LINE_BREAK_RE,
         _find_closing_backticks,
+        _find_html_comment_end,
         _find_html_tag_end,
+        _is_html_self_closing,
         _next_line_span,
         _skip_blockquote_lines,
         _skip_nested_html_tag,
@@ -190,10 +194,10 @@ def find_trailing_fenced_approval(text: str) -> _TrailingFenceMatch | None:
                 continue
         if trimmed[i] == "<":
             if trimmed.startswith("<!--", i):
-                end = trimmed.find("-->", i + 4)
+                end = _find_html_comment_end(trimmed, i)
                 if end == -1:
                     return None
-                i = end + 3
+                i = end
                 continue
             tm = _HTML_PRE_CODE_TAG_START_RE.match(trimmed, i)
             if tm is not None:
@@ -201,7 +205,7 @@ def find_trailing_fenced_approval(text: str) -> _TrailingFenceMatch | None:
                 if tag_end == -1:
                     return None
                 after_open = tag_end + 1
-                if tag_end > tm.end() and trimmed[tag_end - 1] == "/":
+                if _is_html_self_closing(trimmed, tm.end(), tag_end):
                     i = after_open
                     continue
                 closed_end = _skip_nested_html_tag(trimmed, after_open, tm.group(1).lower())
@@ -800,9 +804,9 @@ def approval_decision_result_fields(approval_decision: Any) -> dict[str, Any]:
 
 _HWS = r"[^\S\r\n\x0b\x0c\x1c-\x1f\x85\u2028\u2029]"
 _OWNER_VERDICT_LINE_PAT = (
-    rf"^(?>{_HWS}|[#>*_+\-`])*(?:\d+[.)](?>{_HWS}|[*_`])*)?"
+    rf"^(?>{_HWS}|[#>*_+\-`\u2022\u25e6\u25aa\u25ab\u25cf\u25cb\u2023\u2043\u25b8\u25b9\u25c6\u25c7])*(?:\d+[.)](?>{_HWS}|[*_`])*)?"
     rf"(?:final(?>{_HWS}|[_\-*`])+verdict|verdict|decision|status|conclusion|最终裁决|裁决|结论)"
-    rf"(?>{_HWS}|[*_`])*[:：](?>{_HWS}|[*_`])*(?:REJECT|ACCEPT_WITH_CHANGES|CHANGES_REQUESTED|BLOCK|FAIL)\b"
+    rf"(?>{_HWS}|[*_`])*[:：](?>{_HWS}|[*_`])*(?:REJECT(?:ED)?|ACCEPT_WITH_CHANGES|CHANGES_REQUESTED|BLOCK(?:ED)?|FAIL(?:ED)?|DENY|DENIED|VETO(?:ED)?)\b"
 )
 _OWNER_VERDICT_LINE_CONFLICT_RE = re.compile(_OWNER_VERDICT_LINE_PAT, re.IGNORECASE | re.MULTILINE)
 _OWNER_PHRASE_HINT_RE = re.compile(

@@ -2668,5 +2668,143 @@ class TestRound2ThreePartyAuditRemediation(unittest.TestCase):
                 self.assertTrue(parsed.is_bug)
                 self.assertEqual(parsed.bug_code, "conflicting_verdict_declaration")
 
+    def test_r13_p0_unicode_bullets_and_conflict_word_variants_fail_closed(self) -> None:
+        valid_b = _block(owner="B", sha=SHA_HEAD, session_id=SID_1, verdict="APPROVE", rejected_prs="none")
+        conflict_lines = (
+            ("bullet_blocked", "• Verdict: BLOCKED"),
+            ("bullet_reject", "• Verdict: REJECT"),
+            ("white_bullet_reject", "◦ Verdict: REJECT"),
+            ("black_square_blocked", "▪ Final Verdict: BLOCKED"),
+            ("white_square_rejected", "▫ Verdict: REJECTED"),
+            ("black_circle_failed", "● Verdict: FAILED"),
+            ("white_circle_denied", "○ Verdict: DENIED"),
+            ("tri_bullet_deny", "‣ Verdict: DENY"),
+            ("hyphen_bullet_veto", "⁃ Verdict: VETO"),
+            ("tri_right_vetoed", "▸ Verdict: VETOED"),
+            ("white_tri_block", "▹ Verdict: BLOCK"),
+            ("black_diamond_fail", "◆ Verdict: FAIL"),
+            ("white_diamond_bold_blocked", "◇ Final Verdict: **BLOCKED**"),
+            ("dash_blocked", "- Verdict: BLOCKED"),
+            ("bare_blocked", "Verdict: BLOCKED"),
+            ("bare_rejected", "Verdict: REJECTED"),
+            ("bare_failed", "Verdict: FAILED"),
+        )
+        for label, line in conflict_lines:
+            with self.subTest(case=label):
+                body = f"{line}\n\n{valid_b}"
+                parsed, _ = ra.parse_owner_approval_tristate(
+                    body,
+                    expected_owner="B",
+                    expected_sha=SHA_HEAD,
+                    expected_session_id=SID_1,
+                    require_expected_session_id=True,
+                )
+                self.assertEqual(parsed.verdict, "UNKNOWN")
+                self.assertTrue(parsed.is_bug)
+                self.assertEqual(parsed.bug_code, "conflicting_verdict_declaration")
+
+        benign_lines = (
+            "Conclusion: All checks passed and no blockers remain.",
+            "Status: Ready to merge, no failed tests.",
+            "Decision: Approved without veto.",
+        )
+        for line in benign_lines:
+            with self.subTest(benign=line):
+                body = f"{line}\n\n{valid_b}"
+                parsed, _ = ra.parse_owner_approval_tristate(
+                    body,
+                    expected_owner="B",
+                    expected_sha=SHA_HEAD,
+                    expected_session_id=SID_1,
+                    require_expected_session_id=True,
+                )
+                self.assertEqual(parsed.verdict, "APPROVE")
+                self.assertFalse(parsed.is_bug)
+
+    def test_r13_p0_html_cross_nesting_and_rawtext_pseudo_close_fail_closed(self) -> None:
+        valid_b = _block(owner="B", sha=SHA_HEAD, session_id=SID_1, verdict="APPROVE", rejected_prs="none")
+        fenced_b = f"```yaml\n{valid_b}```\n"
+        bypass_cases = (
+            ("pre_code_cross_plain", f"<pre><code>\n</pre>\n{valid_b}\n</code>"),
+            ("pre_code_cross_fenced", f"<pre><code>\n</pre>\n{fenced_b}</code>"),
+            ("code_pre_cross_plain", f"<code><pre>\n</code>\n{valid_b}\n</pre>"),
+            ("code_pre_cross_fenced", f"<code><pre>\n</code>\n{fenced_b}</pre>"),
+            ("pre_script_plain", f'<pre><script>var x="</pre>";</script>\n{valid_b}\n</pre>'),
+            ("pre_script_fenced", f'<pre><script>var x="</pre>";</script>\n{fenced_b}</pre>'),
+            ("pre_style_fenced", f'<pre><style>.x::after{{content:"</pre>";}}</style>\n{fenced_b}</pre>'),
+            ("pre_textarea_fenced", f"<pre><textarea></pre></textarea>\n{fenced_b}</pre>"),
+            ("pre_title_fenced", f"<pre><title></pre></title>\n{fenced_b}</pre>"),
+            ("pre_unclosed_script", f'<pre><script>var x="</pre>";\n{fenced_b}'),
+        )
+        for label, payload in bypass_cases:
+            with self.subTest(case=label):
+                self.assertNotIn("AIMBA_RELEASE_APPROVAL", ra.strip_non_authoritative_markdown(payload))
+                self.assertIsNone(rav.find_trailing_fenced_approval(payload))
+                parsed, _ = ra.parse_owner_approval_tristate(
+                    payload,
+                    expected_owner="B",
+                    expected_sha=SHA_HEAD,
+                    expected_session_id=SID_1,
+                    require_expected_session_id=True,
+                )
+                self.assertEqual(parsed.verdict, "UNKNOWN")
+                self.assertTrue(parsed.is_bug)
+
+    def test_r13_html_self_closing_whitespace_and_html5_comment_close_not_false_positive(self) -> None:
+        valid_b = _block(owner="B", sha=SHA_HEAD, session_id=SID_1, verdict="APPROVE", rejected_prs="none")
+        fenced_b = f"```yaml\n{valid_b}```\n"
+        ok_cases = (
+            ("self_close_space_plain", f'<pre title="a>b" / >\n{valid_b}'),
+            ("self_close_space_fenced", f'<pre title="a>b" / >\n{fenced_b}'),
+            ("self_close_ws_fenced", f'<pre title="a>b" /\t\n >\n{fenced_b}'),
+            ("html5_comment_bang_plain", f"<!-- comment --!>\n{valid_b}"),
+            ("html5_comment_bang_fenced", f"<!-- comment --!>\n{fenced_b}"),
+            ("nested_pre_code_balanced", f"<pre><code>hello</code></pre>\n{fenced_b}"),
+            ("pre_with_html5_comment_bang", f"<pre><!-- </pre> --!></pre>\n{fenced_b}"),
+        )
+        for label, payload in ok_cases:
+            with self.subTest(case=label):
+                parsed, _ = ra.parse_owner_approval_tristate(
+                    payload,
+                    expected_owner="B",
+                    expected_sha=SHA_HEAD,
+                    expected_session_id=SID_1,
+                    require_expected_session_id=True,
+                )
+                self.assertEqual(parsed.verdict, "APPROVE")
+                self.assertFalse(parsed.is_bug)
+
+    def test_r13_160kb_adversarial_html_cross_nest_rawtext_linear_performance(self) -> None:
+        import time
+        from scripts.ci.release_train_eleven_questions import strip_non_authoritative_both
+
+        payloads = (
+            ("pre_code_165kb", ("<pre><code>" * 15000) + "\n</pre>\n```\n"),
+            ("pre_script_162kb", ("<pre><script>" * 12500) + "\n```\n"),
+            ("pre_self_close_ws_160kb", ('<pre title="a>b" / >' * 8000) + "\n```\n"),
+            ("pre_comment_bang_160kb", ("<pre><!-- --!>" * 10700) + "\n```\n"),
+        )
+        for label, payload in payloads:
+            with self.subTest(case=label):
+                t0 = time.perf_counter()
+                self.assertIsNone(rav.find_trailing_fenced_approval(payload))
+                self.assertLess(time.perf_counter() - t0, 0.1, f"find_trailing slow on {label}")
+                t1 = time.perf_counter()
+                s_full, s_block = strip_non_authoritative_both(payload)
+                self.assertLess(time.perf_counter() - t1, 0.1, f"strip_both slow on {label}")
+                self.assertEqual(s_full, ra.strip_non_authoritative_markdown(payload))
+                self.assertEqual(s_block, ra.strip_non_authoritative_block_markdown(payload))
+                t2 = time.perf_counter()
+                parsed, _ = ra.parse_owner_approval_tristate(
+                    payload,
+                    expected_owner="B",
+                    expected_sha=SHA_HEAD,
+                    expected_session_id=SID_1,
+                    require_expected_session_id=True,
+                )
+                self.assertLess(time.perf_counter() - t2, 0.1, f"parse_tristate slow on {label}")
+                self.assertEqual(parsed.verdict, "UNKNOWN")
+                self.assertTrue(parsed.is_bug)
+
 if __name__ == "__main__":
     unittest.main()
