@@ -12,7 +12,7 @@ Enforces the hard 2-run Owner review cap on open, non-draft PRs targeting `relea
 """
 from __future__ import annotations
 
-import concurrent.futures, datetime as dt, functools, inspect, json, os, re, subprocess, sys, threading, time
+import concurrent.futures, functools, inspect, json, os, re, subprocess, sys, threading, time
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -35,14 +35,11 @@ from scripts.ci._release_train_auto_merge import (
     MAX_AUTO_MERGES_PER_CYCLE_ENV,
     apply_auto_squash_merge_for_action,
     is_auto_squash_merge_enabled,
-    maybe_auto_squash_merge,
     resolve_max_auto_merges_per_cycle,
 )
 from scripts.ci._release_train_integration_helpers import (
     _is_valid_release_branch_date,
-    parse_retroactive_attestation_commits,
 )
-from scripts.ci.release_train_selection import BLOCKING_LABELS, EJECTED_LABEL
 from scripts.ci.release_train_git_utils import _HEX40_RE, managed_repo_lock
 from scripts.ci._release_train_owner_gate_concurrency import (
     DEFAULT_ABORT_SHUTDOWN_GRACE_SECONDS, DEFAULT_GH_WRITE_RATE_LIMIT_RETRIES,
@@ -242,8 +239,16 @@ def _default_list_open_prs(repo: str, active_release_branch: str | None) -> list
     return out
 
 
-def _default_get_pr_comments(repo: str, pr_number: int) -> list[dict[str, Any]]:
-    return _gh_api_paginate_list(f"repos/{repo}/issues/{pr_number}/comments?per_page=100")
+def _default_get_pr_comments(
+    repo: str,
+    pr_number: int,
+    *,
+    timeout: int | float | None = None,
+    attempts: int | None = None,
+) -> list[dict[str, Any]]:
+    _ = attempts  # Single-shot _gh_api_paginate_list never sleeps or retries.
+    eff_timeout = 45 if timeout is None else timeout
+    return _gh_api_paginate_list(f"repos/{repo}/issues/{pr_number}/comments?per_page=100", timeout=eff_timeout)
 
 
 def _default_post_pr_comment(
@@ -795,6 +800,7 @@ def scan_release_prs_for_owner_gate(
                 act, repo=repo, pr=pr, comments=comments, active_release_branch=active_release_branch,
                 trusted_logins=trusted, repo_root=repo_root, dry_run=dry_run, session_verifier=session_verifier,
                 auto_merge_fn=auto_merge_fn, action_cls=PRGateAction,
+                get_comments_fn=get_comments_fn,
                 stop_requested_fn=_effective_stop_requested,
                 abort_event=abort_ctrl.event,
                 cycle_deadline=cycle_deadline,
