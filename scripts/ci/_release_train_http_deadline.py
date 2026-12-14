@@ -17,13 +17,13 @@ sys.modules.setdefault("scripts.ci._release_train_http_deadline", sys.modules[__
 _MAX_HTTP_ERROR_BODY_BYTES = 4096
 _SAFE_502_ERROR_CODES = frozenset((
     "EXTENSION_DISCONNECTED", "SEND_BUTTON_NOT_READY", "TAB_NOT_FOUND",
-    "GEMINI_CLIENTS_BUSY", "GEMINI_TASK_LIMIT", "GEMINI_ERROR_BANNER",
+    "GEMINI_CLIENTS_BUSY", "GEMINI_TASK_LIMIT", "GEMINI_ERROR_BANNER", "GEMINI_NO_HEALTHY_SLOTS",
 ))
 _SAFE_FAILOVER_RUNTIME_RE = re.compile(
     r"(?:\b(?:http\s*(?:error\s*)?(?:429|503)|503\s*:?\s*service\s+unavailable"
     r"|connection\s+(?:refused|reset|aborted)|too\s+many\s+tasks|resource_exhausted"
     r"|extension_disconnected|send_button_not_ready|tab_not_found"
-    r"|gemini_clients_busy|gemini_task_limit|gemini_error_banner)\b)",
+    r"|gemini_clients_busy|gemini_task_limit|gemini_error_banner|gemini_no_healthy_slots)\b)",
     re.IGNORECASE,
 )
 _TIMEOUT_TEXT_RE = re.compile(

@@ -231,32 +231,31 @@ except ImportError:
     )
 
 
-def _probe_promotion_subset(
+def _replay_subset_locally(
     subset: Sequence[Any],
     *,
     repo_dir: str,
     staging_branch: str,
-    chunk_base: str,
+    base_sha: str,
     candidate_commits: Dict[Tuple[int, str], List[str]],
-    verify_candidate_ci: Callable[[str, Sequence[Any]], Tuple[bool, List[str]]],
     conflict_shas: Set[str],
     conflict_prs: Set[int],
     convergence_ref: Optional[str] = None,
 ) -> Tuple[bool, List[str], Optional[str]]:
-    """Replay or fast-forward a candidate subset on staging_branch and run CI verification."""
-    _checkout_reset_staging(repo_dir, staging_branch, chunk_base)
+    """Replay or fast-forward a candidate subset locally onto base_sha without remote CI."""
+    _checkout_reset_staging(repo_dir, staging_branch, base_sha)
     subset_shas = [
         csha
         for c in subset
         for csha in candidate_commits[(c.pr_number, c.sha.lower())]
     ]
-    ff_tip = _can_fast_forward_prefix(repo_dir, chunk_base, subset_shas)
+    ff_tip = _can_fast_forward_prefix(repo_dir, base_sha, subset_shas)
     run_git_for_replay = lambda args: _run_git(repo_dir, args)
 
     if ff_tip is not None:
         _checkout_reset_staging(repo_dir, staging_branch, ff_tip)
         replay_bad = check_ff_convergence_conflicts(
-            subset, convergence_ref, chunk_base, ff_tip, run_git_for_replay, merge_tree_conflicts
+            subset, convergence_ref, base_sha, ff_tip, run_git_for_replay, merge_tree_conflicts
         )
     else:
         payload = [
@@ -270,13 +269,42 @@ def _probe_promotion_subset(
 
     if replay_bad:
         reasons = record_replay_conflicts(replay_bad, conflict_shas, conflict_prs)
-        _checkout_reset_staging(repo_dir, staging_branch, chunk_base)
+        _checkout_reset_staging(repo_dir, staging_branch, base_sha)
         return False, reasons, None
 
     head_proc = _run_git(repo_dir, ["rev-parse", "HEAD"])
     if head_proc.returncode != 0:
+        _checkout_reset_staging(repo_dir, staging_branch, base_sha)
         raise RuntimeError(f"Fail-Closed: cannot resolve staging HEAD: {head_proc.stderr.strip()}")
-    cand_sha = _require_hex40(head_proc.stdout, "staging HEAD")
+    return True, [], _require_hex40(head_proc.stdout, "staging HEAD")
+
+
+def _probe_promotion_subset(
+    subset: Sequence[Any],
+    *,
+    repo_dir: str,
+    staging_branch: str,
+    chunk_base: str,
+    candidate_commits: Dict[Tuple[int, str], List[str]],
+    verify_candidate_ci: Callable[[str, Sequence[Any]], Tuple[bool, List[str]]],
+    conflict_shas: Set[str],
+    conflict_prs: Set[int],
+    convergence_ref: Optional[str] = None,
+) -> Tuple[bool, List[str], Optional[str]]:
+    """Replay or fast-forward a candidate subset on staging_branch and run CI verification."""
+    replay_ok, replay_reasons, cand_sha = _replay_subset_locally(
+        subset,
+        repo_dir=repo_dir,
+        staging_branch=staging_branch,
+        base_sha=chunk_base,
+        candidate_commits=candidate_commits,
+        conflict_shas=conflict_shas,
+        conflict_prs=conflict_prs,
+        convergence_ref=convergence_ref,
+    )
+    if not replay_ok or not cand_sha:
+        return False, replay_reasons, None
+
     ok, ci_reasons = verify_candidate_ci(cand_sha, subset)
     if not ok and _is_ci_queue_timeout(ci_reasons or ()):
         raise CIQueueTimeoutError(
@@ -302,60 +330,49 @@ def _prescreen_chunk_replay_conflicts(
 ) -> Tuple[List[Tuple[Any, ...]], List[Any]]:
     """Locally isolate replay/convergence conflicts before triggering remote CI bisection.
 
-    Fast path: if the full chunk replays cleanly onto chunk_base, return immediately (0 extra work).
-    Otherwise, replay atomic units sequentially in local git (no remote CI push) so conflicting
-    units are ejected in milliseconds instead of triggering O(k log N) remote CI split runs.
+    Fast path: probe the full chunk into throwaway conflict sets so surviving PRs are never
+    tainted by a chunk-level failure. Only units that fail sequential single-unit replay are
+    recorded into shared conflict_prs/conflict_shas and ejected locally (0 remote CI calls).
     """
     if len(chunk_units) <= 1:
         return list(chunk_units), []
 
-    run_git_for_replay = lambda args: _run_git(repo_dir, args)
-
-    def _try_local_replay(units: Sequence[Tuple[Any, ...]], base: str) -> Tuple[bool, List[str], Optional[str]]:
-        flat = sorted(
+    def _flatten(units: Sequence[Tuple[Any, ...]]) -> List[Any]:
+        return sorted(
             (c for unit in units for c in unit),
             key=lambda c: orig_order.get((c.pr_number, c.sha.lower()), total_candidates),
         )
-        _checkout_reset_staging(repo_dir, staging_branch, base)
-        subset_shas = [
-            csha
-            for c in flat
-            for csha in candidate_commits[(c.pr_number, c.sha.lower())]
-        ]
-        ff_tip = _can_fast_forward_prefix(repo_dir, base, subset_shas)
-        if ff_tip is not None:
-            _checkout_reset_staging(repo_dir, staging_branch, ff_tip)
-            replay_bad = check_ff_convergence_conflicts(
-                flat, convergence_ref, base, ff_tip, run_git_for_replay, merge_tree_conflicts
-            )
-        else:
-            payload = [
-                {"commit": {"sha": csha}, "pr_number": c.pr_number}
-                for c in flat
-                for csha in candidate_commits[(c.pr_number, c.sha.lower())]
-            ]
-            _replayed, replay_bad = replay_verified_commits(
-                payload, run_git_for_replay, convergence_ref=convergence_ref,
-            )
-        if replay_bad:
-            reasons = record_replay_conflicts(replay_bad, conflict_shas, conflict_prs)
-            _checkout_reset_staging(repo_dir, staging_branch, base)
-            return False, reasons, None
-        head_proc = _run_git(repo_dir, ["rev-parse", "HEAD"])
-        if head_proc.returncode != 0:
-            _checkout_reset_staging(repo_dir, staging_branch, base)
-            return False, [f"cannot resolve staging HEAD: {head_proc.stderr.strip()}"], None
-        return True, [], _require_hex40(head_proc.stdout, "staging HEAD")
 
-    full_ok, _full_reasons, _full_sha = _try_local_replay(chunk_units, chunk_base)
+    probe_shas: Set[str] = set()
+    probe_prs: Set[int] = set()
+    full_ok, _full_reasons, _full_sha = _replay_subset_locally(
+        _flatten(chunk_units),
+        repo_dir=repo_dir,
+        staging_branch=staging_branch,
+        base_sha=chunk_base,
+        candidate_commits=candidate_commits,
+        conflict_shas=probe_shas,
+        conflict_prs=probe_prs,
+        convergence_ref=convergence_ref,
+    )
     if full_ok:
+        _checkout_reset_staging(repo_dir, staging_branch, chunk_base)
         return list(chunk_units), []
 
     surviving_units: List[Tuple[Any, ...]] = []
     pre_ejected: List[Any] = []
     running_base = chunk_base
     for unit in chunk_units:
-        ok, reasons, next_sha = _try_local_replay([unit], running_base)
+        ok, reasons, next_sha = _replay_subset_locally(
+            _flatten([unit]),
+            repo_dir=repo_dir,
+            staging_branch=staging_branch,
+            base_sha=running_base,
+            candidate_commits=candidate_commits,
+            conflict_shas=conflict_shas,
+            conflict_prs=conflict_prs,
+            convergence_ref=convergence_ref,
+        )
         if ok and next_sha:
             surviving_units.append(unit)
             running_base = next_sha
