@@ -11,6 +11,7 @@ import html
 import re
 import unicodedata
 from typing import Any
+from collections.abc import Callable
 
 try:
     from scripts.ci.release_train_eleven_questions import _LINE_BREAK_RE, _find_html_tag_end
@@ -21,7 +22,7 @@ except ImportError:
     )
 
 _RE_IGNORECASE_FOLD = str.maketrans({"\u0130": "i", "\u0131": "i", "\u017f": "s", "\u212a": "k"})
-_EXTRA_INVISIBLE_CHARS = frozenset("\u115f\u1160\u3164\uffa0")
+_EXTRA_INVISIBLE_CHARS = frozenset("\u115f\u1160\u2800\u3164\uffa0")
 _ASCII_NON_LF_LB_RE = re.compile(r"[\r\x0b\x0c\x1c-\x1f]")
 _HTML_CELL_TAGS = frozenset({"td", "th"})
 _HTML_BLOCK_TAGS = frozenset({
@@ -37,7 +38,7 @@ _SAFE_HTML_INLINE_TAG_START_RE = re.compile(
     r"|hr|thead|tbody|tfoot|dl|dt|dd|header|footer|main|nav|aside|figure|figcaption)(?=[\s/>])",
     re.IGNORECASE,
 )
-_ANY_HTML_TAG_START_RE = re.compile(r"</?([a-zA-Z][a-zA-Z0-9-]*)(?=[\s/>])")
+_ANY_HTML_TAG_START_RE = re.compile(r"</?([a-zA-Z][a-zA-Z0-9._-]*(?::[a-zA-Z_][a-zA-Z0-9._-]*)?)(?=[\s/>])")
 _HTML_INLINE_TAGS = frozenset({
     "b", "strong", "em", "i", "u", "s", "strike", "del", "ins", "span", "font", "mark",
     "small", "big", "sub", "sup", "kbd", "samp", "var", "cite", "q", "abbr", "a", "wbr",
@@ -49,12 +50,15 @@ _HOMOGLYPH_TRANS = str.maketrans({
     "\u0430": "a", "\u0432": "b", "\u0441": "c", "\u0501": "d", "\u0435": "e", "\u0455": "s", "\u0456": "i", "\u0458": "j",
     "\u043a": "k", "\u043c": "m", "\u043e": "o", "\u0440": "p", "\u051b": "q", "\u0442": "t", "\u0443": "y", "\u0445": "x",
     "\u051d": "w", "\u04bb": "h", "\u04cf": "l",
+    "\u0404": "E", "\u0454": "e", "\u0407": "I", "\u0457": "i",
     "\u0391": "A", "\u0392": "B", "\u0395": "E", "\u0396": "Z", "\u0397": "H", "\u0399": "I", "\u039a": "K", "\u039c": "M",
     "\u039d": "N", "\u039f": "O", "\u03a1": "P", "\u03a4": "T", "\u03a5": "Y", "\u03a7": "X",
-    "\u03b1": "a", "\u03b9": "i", "\u03ba": "k", "\u03bd": "v", "\u03bf": "o", "\u03c1": "p", "\u03c5": "u",
+    "\u03b1": "a", "\u03b5": "e", "\u03b9": "i", "\u03ba": "k", "\u03bd": "v", "\u03bf": "o", "\u03c1": "p", "\u03c4": "t", "\u03c5": "u", "\u03c7": "x",
     "\u017f": "s", "\u0130": "I", "\u0131": "i", "\u212a": "K",
-    "\u0589": ":", "\u02d0": ":", "\u2236": ":", "\ufe55": ":",
+    "\u0589": ":", "\u02d0": ":", "\u2236": ":", "\ufe55": ":", "\ua789": ":",
     "\u2010": "-", "\u2011": "-", "\u2012": "-", "\u2013": "-", "\u2014": "-", "\u2212": "-",
+    "\u201c": '"', "\u201d": '"', "\u2018": "'", "\u2019": "'",
+    "\u00ab": '"', "\u00bb": '"',
 })
 
 _FAST_PREFIX_RUN_RE = re.compile(
@@ -86,25 +90,68 @@ def _has_unknown_html_tag(text: str) -> bool:
 
 
 def _strip_html_tags_core(
-    text: str, *, block_replacement: str = "\n", strip_unknown: bool = False, unknown_replacement: str = ""
+    text: str,
+    *,
+    block_replacement: str = "\n",
+    strip_unknown: bool = False,
+    unknown_replacement: str = "",
+    attr_conflict_fn: Callable[[str], bool] | None = None,
+    check_unknown: bool = False,
 ) -> tuple[str, bool, bool]:
     """Strip HTML tags using quote-aware O(N) scanning; return (text, saw_block, saw_unknown)."""
     tag_re = _ANY_HTML_TAG_START_RE if strip_unknown else _SAFE_HTML_INLINE_TAG_START_RE
     out: list[str] = []
     pos = last = 0
     next_gt = -2
-    memo: list[Any] = [-2, -2, set(), -2]
+    next_dq = -2
+    next_sq = -2
+    memo: list[Any] = [-2, -2, set(), -2, -2, -2]
+    find = text.find
     saw_block = False
     while True:
         m = tag_re.search(text, pos)
         if m is None:
             break
-        tag_end, next_gt = _find_html_tag_end(text, m.end(), next_gt, memo=memo)
+        m_end = m.end()
+        if next_gt < m_end:
+            next_gt = find(">", m_end)
+            if next_gt == -1:
+                break
+        if next_dq != -1 and next_dq < m_end:
+            next_dq = find('"', m_end)
+        if next_sq != -1 and next_sq < m_end:
+            next_sq = find("'", m_end)
+        if (next_dq == -1 or next_dq >= next_gt) and (next_sq == -1 or next_sq >= next_gt):
+            if memo[4] != -1 and memo[4] < m_end:
+                memo[4] = find("\n", m_end)
+            if memo[4] != -1 and memo[4] < next_gt:
+                pos = memo[4] + 1
+                continue
+            if memo[3] != -1 and memo[3] < m_end:
+                memo[3] = find("</", m_end)
+            if memo[3] != -1 and memo[3] < next_gt:
+                pos = m_end
+                continue
+            if memo[5] != -1 and memo[5] < m_end:
+                memo[5] = find("<", m_end)
+            if memo[5] != -1 and memo[5] < next_gt:
+                pos = m_end
+                continue
+            tag_end = next_gt
+        else:
+            memo[0], memo[1] = next_dq, next_sq
+            tag_end, next_gt = _find_html_tag_end(text, m_end, next_gt, memo=memo)
+            next_dq, next_sq = memo[0], memo[1]
         if tag_end == -1:
             if next_gt == -1:
                 break
-            nl = text.find("\n", m.end(), next_gt)
-            pos = nl + 1 if nl != -1 else m.end()
+            if memo[4] != -1 and memo[4] < m_end:
+                memo[4] = find("\n", m_end)
+            nl = memo[4] if memo[4] != -1 and memo[4] < next_gt else -1
+            pos = nl + 1 if nl != -1 else m_end
+            continue
+        if attr_conflict_fn is not None and tag_end > m_end + 1 and attr_conflict_fn(text[m_end:tag_end]):
+            pos = m_end
             continue
         out.append(text[last:m.start()])
         tag = m.group(1).lower()
@@ -117,15 +164,24 @@ def _strip_html_tags_core(
             out.append(unknown_replacement)
         last = pos = tag_end + 1
     result = text if last == 0 else "".join((*out, text[last:]))
-    return result, saw_block, (False if strip_unknown else _has_unknown_html_tag(result))
+    return result, saw_block, (False if (strip_unknown or not check_unknown) else _has_unknown_html_tag(result))
 
 
 def _strip_safe_html_inline_tags(
-    text: str, *, block_replacement: str = "\n", strip_unknown: bool = False, unknown_replacement: str = ""
+    text: str,
+    *,
+    block_replacement: str = "\n",
+    strip_unknown: bool = False,
+    unknown_replacement: str = "",
+    attr_conflict_fn: Callable[[str], bool] | None = None,
 ) -> str:
     """Strip HTML tags using quote-aware O(N) scanning."""
     return _strip_html_tags_core(
-        text, block_replacement=block_replacement, strip_unknown=strip_unknown, unknown_replacement=unknown_replacement
+        text,
+        block_replacement=block_replacement,
+        strip_unknown=strip_unknown,
+        unknown_replacement=unknown_replacement,
+        attr_conflict_fn=attr_conflict_fn,
     )[0]
 
 
@@ -135,9 +191,15 @@ def _normalize_pre_html(text: str) -> str:
         text = html.unescape(text)
     if text.isascii():
         return _LINE_BREAK_RE.sub("\n", text) if _ASCII_NON_LF_LB_RE.search(text) is not None else text
-    norm = _LINE_BREAK_RE.sub("\n", text)
+    return _normalize_unicode_chars(_LINE_BREAK_RE.sub("\n", text))
+
+
+def _normalize_unicode_chars(text: str) -> str:
+    """Normalize NFKD compatibility forms, strip Mn/Me/Mc/Cf invisible chars, and fold homoglyphs."""
+    if text.isascii():
+        return text
     return "".join(
-        ch for ch in unicodedata.normalize("NFKD", norm)
+        ch for ch in unicodedata.normalize("NFKD", text)
         if ch not in _EXTRA_INVISIBLE_CHARS and unicodedata.category(ch) not in ("Mn", "Me", "Mc", "Cf")
     ).translate(_HOMOGLYPH_TRANS)
 
@@ -148,20 +210,33 @@ def _normalize_conflict_text(text: str) -> str:
     return _strip_safe_html_inline_tags(norm) if "<" in norm else norm
 
 
-def _iter_html_normalized_variants(text: str, *, include_spaced_unknown: bool = False):
+def _iter_html_normalized_variants(
+    text: str,
+    *,
+    include_spaced_unknown: bool = False,
+    attr_conflict_fn: Callable[[str], bool] | None = None,
+):
     norm_pre = _normalize_pre_html(text)
     if "<" not in norm_pre:
         yield norm_pre
         return
-    norm, saw_block, saw_unknown = _strip_html_tags_core(norm_pre)
+    norm, saw_block, saw_unknown = _strip_html_tags_core(
+        norm_pre, attr_conflict_fn=attr_conflict_fn, check_unknown=True
+    )
     yield norm
     if saw_block or saw_unknown:
-        norm_inline = _strip_safe_html_inline_tags(norm_pre, block_replacement=" ", strip_unknown=True)
+        norm_inline = _strip_safe_html_inline_tags(
+            norm_pre, block_replacement=" ", strip_unknown=True, attr_conflict_fn=attr_conflict_fn
+        )
         if norm_inline != norm:
             yield norm_inline
         if include_spaced_unknown and saw_unknown:
             norm_spaced = _strip_safe_html_inline_tags(
-                norm_pre, block_replacement=" ", strip_unknown=True, unknown_replacement=" "
+                norm_pre,
+                block_replacement=" ",
+                strip_unknown=True,
+                unknown_replacement=" ",
+                attr_conflict_fn=attr_conflict_fn,
             )
             if norm_spaced != norm_inline and norm_spaced != norm:
                 yield norm_spaced
