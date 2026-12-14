@@ -991,6 +991,9 @@ class ReleaseApprovalTestCase(unittest.TestCase):
             "Q5: 已验证门禁：该变更不予批准的条件为测试失败。",
             "Q9: Confirmed: this commit cannot be approved if signature is missing.",
             "Q10: Verified: release is not approved when CI fails.",
+            "Q2: Status: failed is checked in tests.",
+            "Q2: Checked that when tests fail, this PR is not approved.",
+            "Q3: 在 X 情况下无法通过门禁，已覆盖测试。",
         ):
             with self.subTest(subbullet_case=subbullet_case):
                 subbullet_body = (
@@ -1176,6 +1179,22 @@ class ReleaseApprovalTestCase(unittest.TestCase):
             "(1) I cannot approve this PR.",
             "（1）I cannot approve this PR.",
             "As noted above I cannot approve this PR.",
+            "I verified the tests failed and I cannot approve this PR.",
+            "I checked the diff and I cannot approve this PR.",
+            "I tested the build and I reject this PR.",
+            "Confirmed I cannot approve this PR.",
+            "I verified that we cannot approve this PR.",
+            "Note: Verdict: BLOCKED",
+            "Review summary: Status: FAILED",
+            "My note: Decision: 不批准",
+            "审查说明：结论：不批准",
+            "Note: Owner B: 不批准",
+            "Note: Final Status: BLOCK",
+            "不能批准 PR #269",
+            "不予批准 PR #269",
+            "经过仔细核查，无法批准此 PR。",
+            'Verdict: "REJECT"',
+            "结论：“不予批准”",
         ):
             with self.subTest(prefix=prefix):
                 parsed, reason = ra.parse_owner_approval(
@@ -1222,6 +1241,9 @@ class ReleaseApprovalTestCase(unittest.TestCase):
             ("20k_dashes", "a - " * 5000),
             ("20k_spaces_trailing_dash", " " * 20000 + "-"),
             ("20k_list_markers", "- + # > " * 2500),
+            ("100k_colons", ":" * 100000),
+            ("100k_aa_commas", "aa," * 33333),
+            ("100k_verdict_spaces", "Note: Verdict:" + " " * 100000 + "X"),
         ):
             with self.subTest(payload=label):
                 t0 = time.monotonic()
