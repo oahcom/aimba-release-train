@@ -2392,5 +2392,131 @@ class TestRound2ThreePartyAuditRemediation(unittest.TestCase):
                 self.assertIn("B", dec.unknown_owners)
                 self.assertTrue(any(d.get("bug_code") == "malformed_approval_block" for d in dec.bug_diagnostics))
 
+    def test_r10_p0_2_unclosed_html_pre_code_open_tag_no_redos_linear_time(self) -> None:
+        import time
+
+        for label, payload in (
+            ("160kb_unclosed_pre", ("<pre " * 32000) + "\n```\n"),
+            ("160kb_unclosed_code", ("<code " * 26666) + "\n```\n"),
+            ("160kb_unclosed_pre_trailing_gt", ("<pre " * 32000) + ">\n```\n"),
+        ):
+            with self.subTest(case=label):
+                t0 = time.perf_counter()
+                self.assertIsNone(rav.find_trailing_fenced_approval(payload))
+                self.assertLess(time.perf_counter() - t0, 0.1, f"find_trailing ReDoS on {label}")
+                t1 = time.perf_counter()
+                ra.strip_non_authoritative_markdown(payload)
+                self.assertLess(time.perf_counter() - t1, 0.1, f"strip_non_auth ReDoS on {label}")
+                t2 = time.perf_counter()
+                parsed, _ = ra.parse_owner_approval_tristate(
+                    payload,
+                    expected_owner="B",
+                    expected_sha=SHA_HEAD,
+                    expected_session_id=SID_1,
+                    require_expected_session_id=True,
+                )
+                self.assertLess(time.perf_counter() - t2, 0.1, f"parse_tristate ReDoS on {label}")
+                self.assertEqual(parsed.verdict, "UNKNOWN")
+                self.assertTrue(parsed.is_bug)
+
+    def test_r10_p1_3_non_lf_line_separators_conflict_detection_fails_closed(self) -> None:
+        valid_b = _block(owner="B", sha=SHA_HEAD, session_id=SID_1, verdict="APPROVE", rejected_prs="none")
+        for sep_name, sep in (
+            ("cr", "\r"),
+            ("vt", "\x0b"),
+            ("ff", "\x0c"),
+            ("fs", "\x1c"),
+            ("gs", "\x1d"),
+            ("rs", "\x1e"),
+            ("nel", "\x85"),
+            ("ls", "\u2028"),
+            ("ps", "\u2029"),
+        ):
+            with self.subTest(sep=sep_name):
+                payload = f"Review note{sep}Final Verdict: REJECT\n\n{valid_b}"
+                parsed, _ = ra.parse_owner_approval_tristate(
+                    payload,
+                    expected_owner="B",
+                    expected_sha=SHA_HEAD,
+                    expected_session_id=SID_1,
+                    require_expected_session_id=True,
+                )
+                self.assertEqual(parsed.verdict, "UNKNOWN")
+                self.assertTrue(parsed.is_bug)
+                self.assertEqual(parsed.bug_code, "conflicting_verdict_declaration")
+
+    def test_r10_p1_4_unicode_hws_markdown_modifiers_conflict_and_linear_perf(self) -> None:
+        import time
+
+        valid_b = _block(owner="B", sha=SHA_HEAD, session_id=SID_1, verdict="APPROVE", rejected_prs="none")
+        variants = (
+            ("ideographic_space_lead", "\u3000Final\u3000Verdict\u3000:\u3000REJECT"),
+            ("em_space_between", "\u2003final\u2003verdict\u2003：\u2003BLOCK"),
+            ("nbsp_non_leading", "final\u00a0verdict\u00a0:\u00a0FAIL"),
+            ("plus_list", "+ Verdict: REJECT"),
+            ("ordered_list_dot", "1. Final Verdict: REJECT"),
+            ("ordered_list_paren", "  2) **Decision**: CHANGES_REQUESTED"),
+            ("backtick_wrapped", "`Verdict`: `REJECT`"),
+        )
+        for label, line in variants:
+            with self.subTest(variant=label):
+                payload = f"{line}\n\n{valid_b}"
+                parsed, _ = ra.parse_owner_approval_tristate(
+                    payload,
+                    expected_owner="B",
+                    expected_sha=SHA_HEAD,
+                    expected_session_id=SID_1,
+                    require_expected_session_id=True,
+                )
+                self.assertEqual(parsed.verdict, "UNKNOWN")
+                self.assertTrue(parsed.is_bug)
+                self.assertEqual(parsed.bug_code, "conflicting_verdict_declaration")
+
+        for size in (20_000, 80_000, 160_000):
+            for ch_name, ch in (("space", " "), ("ideographic", "\u3000")):
+                payload = (ch * size) + "X\n"
+                t0 = time.perf_counter()
+                self.assertIsNone(ra._OWNER_BODY_CONFLICT_RE.search(payload))
+                elapsed = time.perf_counter() - t0
+                self.assertLess(elapsed, 0.05, f"_OWNER_BODY_CONFLICT_RE slow on {size}B {ch_name}: {elapsed:.4f}s")
+
+    def test_r10_p1_5_nested_html_pre_code_blocks_do_not_leak_forged_approval(self) -> None:
+        valid_b = _block(owner="B", sha=SHA_HEAD, session_id=SID_1, verdict="APPROVE", rejected_prs="none")
+        fenced_b = f"```yaml\n{valid_b}```\n"
+        cases = (
+            ("nested_pre_plain", f"<pre><pre>inner</pre>\n{valid_b}\n</pre>"),
+            ("nested_pre_fenced", f"<pre><pre>inner</pre>\n{fenced_b}</pre>"),
+            ("nested_code_plain", f"<code><code>inner</code>\n{valid_b}\n</code>"),
+            ("nested_code_fenced", f"<code><code>inner</code>\n{fenced_b}</code>"),
+            ("nested_pre_unclosed_outer", f"<pre><pre>inner</pre>\n{fenced_b}"),
+        )
+        for label, payload in cases:
+            with self.subTest(case=label):
+                self.assertNotIn("AIMBA_RELEASE_APPROVAL", ra.strip_non_authoritative_markdown(payload))
+                self.assertIsNone(rav.find_trailing_fenced_approval(payload))
+                parsed, _ = ra.parse_owner_approval_tristate(
+                    payload,
+                    expected_owner="B",
+                    expected_sha=SHA_HEAD,
+                    expected_session_id=SID_1,
+                    require_expected_session_id=True,
+                )
+                self.assertEqual(parsed.verdict, "UNKNOWN")
+                self.assertTrue(parsed.is_bug)
+
+    def test_r10_p2_6_unclosed_cross_line_backtick_blocks_trailing_fence_consistently(self) -> None:
+        valid_b = _block(owner="B", sha=SHA_HEAD, session_id=SID_1, verdict="APPROVE", rejected_prs="none")
+        payload = f"Example: `\n```yaml\n{valid_b}```\n"
+        self.assertIsNone(rav.find_trailing_fenced_approval(payload))
+        parsed, _ = ra.parse_owner_approval_tristate(
+            payload,
+            expected_owner="B",
+            expected_sha=SHA_HEAD,
+            expected_session_id=SID_1,
+            require_expected_session_id=True,
+        )
+        self.assertEqual(parsed.verdict, "UNKNOWN")
+        self.assertTrue(parsed.is_bug)
+
 if __name__ == "__main__":
     unittest.main()

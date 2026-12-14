@@ -69,6 +69,7 @@ except ImportError:
     from release_train_prompt_budget import enforce_owner_prompt_byte_budget  # type: ignore[no-redef]
 try:
     from scripts.ci.release_train_eleven_questions import (
+        _FENCE_LINE_RE,
         _strip_non_authoritative_text,
         build_eleven_questions_prompt_block,
         extract_zh_owner_prompt,
@@ -78,6 +79,7 @@ try:
     )
 except ImportError:
     from release_train_eleven_questions import (  # type: ignore[no-redef]
+        _FENCE_LINE_RE,
         _strip_non_authoritative_text,
         build_eleven_questions_prompt_block,
         extract_zh_owner_prompt,
@@ -111,7 +113,7 @@ try:
         BUG_CODE_DISPATCH_PROTOCOL, BUG_CODE_ELEVEN_QUESTIONS, BUG_CODE_INVALID_VERDICT_TOKEN,
         BUG_CODE_MALFORMED_APPROVAL_BLOCK, BUG_CODE_MISSING_APPROVAL_BLOCK, BUG_CODE_UNKNOWN, KV_RE,
         KNOWN_UNKNOWN_BUG_CODES, OwnerApproval, VALID_TRI_STATE_VERDICTS, _ALLOWED_APPROVAL_KEYS,
-        _TRAILING_FENCED_APPROVAL_RE,
+        _OWNER_BODY_CONFLICT_RE, _TRAILING_FENCED_APPROVAL_RE, _has_owner_body_conflict,
         VERDICT_APPROVE, VERDICT_CLASSIFICATION_APPROVED, VERDICT_CLASSIFICATION_BUG,
         VERDICT_CLASSIFICATION_BUSINESS_REJECT, VERDICT_REJECT, VERDICT_UNKNOWN,
         _approval_match_kv_end, _extract_eleven_questions_prefix,
@@ -125,7 +127,7 @@ except ImportError:
         BUG_CODE_DISPATCH_PROTOCOL, BUG_CODE_ELEVEN_QUESTIONS, BUG_CODE_INVALID_VERDICT_TOKEN,
         BUG_CODE_MALFORMED_APPROVAL_BLOCK, BUG_CODE_MISSING_APPROVAL_BLOCK, BUG_CODE_UNKNOWN, KV_RE,
         KNOWN_UNKNOWN_BUG_CODES, OwnerApproval, VALID_TRI_STATE_VERDICTS, _ALLOWED_APPROVAL_KEYS,
-        _TRAILING_FENCED_APPROVAL_RE,
+        _OWNER_BODY_CONFLICT_RE, _TRAILING_FENCED_APPROVAL_RE, _has_owner_body_conflict,
         VERDICT_APPROVE, VERDICT_CLASSIFICATION_APPROVED, VERDICT_CLASSIFICATION_BUG,
         VERDICT_CLASSIFICATION_BUSINESS_REJECT, VERDICT_REJECT, VERDICT_UNKNOWN,
         _approval_match_kv_end, _extract_eleven_questions_prefix,
@@ -151,13 +153,6 @@ except ImportError:
     )
 
 PR_NUM_RE = re.compile(r"#?(\d+)")
-_FENCE_LINE_RE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
-_OWNER_BODY_CONFLICT_RE = re.compile(
-    r"(?:^[ \t\u00a0#>*_\-]*(?:final[ \t_-]+verdict|verdict|decision|status|conclusion|最终裁决|裁决|结论)[*_ \t]*[:：][*_ \t]*(?:REJECT|ACCEPT_WITH_CHANGES|CHANGES_REQUESTED|BLOCK|FAIL)\b"
-    r"|\b(?:cannot\s+approve|do\s+not\s+approve|don't\s+approve|not\s+approved|unable\s+to\s+approve|accept_with_changes|changes_requested)\b"
-    r"|不予批准|不能批准|不予通过|拒绝合入|驳回发布)",
-    re.IGNORECASE | re.MULTILINE,
-)
 def strip_non_authoritative_markdown(text: str) -> str:
     """Strip non-authoritative Markdown/HTML constructs so quoted/example text can never forge verdicts."""
     return _strip_non_authoritative_text(text)
@@ -633,13 +628,13 @@ def _parse_single_approval_block_with_code(
     )
     if parsed_rejected is None:
         return None, scope_reason, BUG_CODE_MALFORMED_APPROVAL_BLOCK
-    if verdict == "APPROVE" and extra_lines and _OWNER_BODY_CONFLICT_RE.search("\n".join(extra_lines)):
+    if verdict == "APPROVE" and extra_lines and _has_owner_body_conflict("\n".join(extra_lines)):
         return (
             None,
             f"Owner {expected_owner}: conflicting rejection phrase in approval block (Fail-Closed)",
             BUG_CODE_CONFLICTING_VERDICT,
         )
-    if verdict == "APPROVE" and _OWNER_BODY_CONFLICT_RE.search(summary):
+    if verdict == "APPROVE" and _has_owner_body_conflict(summary):
         return (
             None,
             f"Owner {expected_owner}: conflicting rejection phrase in summary (Fail-Closed)",
@@ -734,8 +729,9 @@ def _parse_owner_approval_with_code(
     chosen = parsed_blocks[-1]
     if chosen.verdict == "APPROVE":
         outside_text = APPROVAL_BLOCK_RE.sub("", auth_text)
+        block_outside = APPROVAL_BLOCK_RE.sub("", strip_non_authoritative_block_markdown(raw_text))
         inner_outside = APPROVAL_BLOCK_RE.sub("", tf_match.group("inner")) if used_trailing_fence and tf_match is not None else ""
-        if _OWNER_BODY_CONFLICT_RE.search(outside_text) or (inner_outside and _OWNER_BODY_CONFLICT_RE.search(inner_outside)):
+        if _has_owner_body_conflict(outside_text) or _has_owner_body_conflict(inner_outside) or _has_owner_body_conflict(block_outside, line_only=True):
             return None, f"Owner {expected_owner}: conflicting rejection phrase in authoritative body", BUG_CODE_CONFLICTING_VERDICT
     if require_eleven_questions:
         eq_prefix = _extract_eleven_questions_prefix(

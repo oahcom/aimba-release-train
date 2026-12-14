@@ -21,26 +21,26 @@ from typing import Any, Sequence
 try:
     from scripts.ci.release_train_eleven_questions import (
         _FENCE_LINE_RE,
-        _HTML_CODE_CLOSE_RE,
-        _HTML_PRE_CLOSE_RE,
-        _HTML_PRE_CODE_OPEN_RE,
+        _HTML_PRE_CODE_TAG_START_RE,
         _LINE_BREAK_CHARS,
+        _LINE_BREAK_RE,
         _find_closing_backticks,
         _next_line_span,
         _skip_blockquote_lines,
+        _skip_nested_html_tag,
         mask_inline_backticks_preserving_offsets,
         strip_non_authoritative_block_markdown,
     )
 except ImportError:
     from release_train_eleven_questions import (  # type: ignore[no-redef]
         _FENCE_LINE_RE,
-        _HTML_CODE_CLOSE_RE,
-        _HTML_PRE_CLOSE_RE,
-        _HTML_PRE_CODE_OPEN_RE,
+        _HTML_PRE_CODE_TAG_START_RE,
         _LINE_BREAK_CHARS,
+        _LINE_BREAK_RE,
         _find_closing_backticks,
         _next_line_span,
         _skip_blockquote_lines,
+        _skip_nested_html_tag,
         mask_inline_backticks_preserving_offsets,
         strip_non_authoritative_block_markdown,
     )
@@ -126,6 +126,29 @@ def _ends_with_closing_fence_line(trimmed: str) -> bool:
     return _CLOSE_FENCE_LINE_RE.match(trimmed[k + 1:]) is not None
 
 
+def _extract_trailing_fence_inner(trimmed: str, next_start: int, close_start: int) -> str:
+    inner_end = close_start
+    if inner_end >= next_start + 2 and trimmed[inner_end - 2:inner_end] == "\r\n":
+        inner_end -= 2
+    elif inner_end > next_start and trimmed[inner_end - 1] in _LINE_BREAK_CHARS:
+        inner_end -= 1
+    return trimmed[next_start:inner_end]
+
+
+def _next_special_or_line(trimmed: str, i: int, line_end: int, next_start: int, line_lt: int, line_bt: int) -> tuple[int, int, int]:
+    if line_lt != -1 and line_lt <= i:
+        line_lt = trimmed.find("<", i + 1, line_end)
+    if line_bt != -1 and line_bt <= i:
+        line_bt = trimmed.find("`", i + 1, line_end)
+    if line_lt != -1 and line_bt != -1:
+        return min(line_lt, line_bt), line_lt, line_bt
+    if line_lt != -1:
+        return line_lt, line_lt, line_bt
+    if line_bt != -1:
+        return line_bt, line_lt, line_bt
+    return next_start, line_lt, line_bt
+
+
 def find_trailing_fenced_approval(text: str) -> _TrailingFenceMatch | None:
     """Strict O(N) forward scanner locating a properly paired trailing approval fence in authoritative context."""
     trimmed = (text or "").rstrip()
@@ -136,14 +159,14 @@ def find_trailing_fenced_approval(text: str) -> _TrailingFenceMatch | None:
     line_end = -1
     next_start = -1
     line_lt = -1
-    failed_ticks: set[int] = set()
+    line_bt = -1
+    next_gt = -2
     while i < n:
         at_line_start = i == 0 or trimmed[i - 1] in _LINE_BREAK_CHARS
         if i >= next_start:
             line_end, next_start = _next_line_span(trimmed, i)
             line_lt = trimmed.find("<", i, line_end)
-            if failed_ticks:
-                failed_ticks.clear()
+            line_bt = trimmed.find("`", i, line_end)
         if at_line_start:
             line = trimmed[i:line_end]
             if line.lstrip().startswith(">"):
@@ -159,52 +182,43 @@ def find_trailing_fenced_approval(text: str) -> _TrailingFenceMatch | None:
                 if after_close >= n:
                     if not _OPEN_FENCE_LINE_RE.match(line) or not _CLOSE_FENCE_LINE_RE.match(trimmed[close_start:close_end]):
                         return None
-                    inner_end = close_start
-                    if inner_end >= next_start + 2 and trimmed[inner_end - 2:inner_end] == "\r\n":
-                        inner_end -= 2
-                    elif inner_end > next_start and trimmed[inner_end - 1] in _LINE_BREAK_CHARS:
-                        inner_end -= 1
-                    inner = trimmed[next_start:inner_end]
-                    if _INNER_APPROVAL_HEADER_RE.match(inner):
-                        return _TrailingFenceMatch(start_pos=i, inner=inner)
-                    return None
+                    inner = _extract_trailing_fence_inner(trimmed, next_start, close_start)
+                    return _TrailingFenceMatch(start_pos=i, inner=inner) if _INNER_APPROVAL_HEADER_RE.match(inner) else None
                 i = after_close
                 continue
-        if trimmed.startswith("<!--", i):
-            end = trimmed.find("-->", i + 4)
-            if end == -1:
-                return None
-            i = end + 3
-            continue
-        pm = _HTML_PRE_CODE_OPEN_RE.match(trimmed, i)
-        if pm:
-            close_re = _HTML_PRE_CLOSE_RE if pm.group(1).lower() == "pre" else _HTML_CODE_CLOSE_RE
-            cm = close_re.search(trimmed, pm.end())
-            if cm is None:
-                return None
-            i = cm.end()
-            continue
+        if trimmed[i] == "<":
+            if trimmed.startswith("<!--", i):
+                end = trimmed.find("-->", i + 4)
+                if end == -1:
+                    return None
+                i = end + 3
+                continue
+            if next_gt != -1:
+                tm = _HTML_PRE_CODE_TAG_START_RE.match(trimmed, i)
+                if tm is not None:
+                    if next_gt < tm.end():
+                        next_gt = trimmed.find(">", tm.end())
+                    if next_gt != -1:
+                        after_open = next_gt + 1
+                        if next_gt > tm.end() and trimmed[next_gt - 1] == "/":
+                            i = after_open
+                            continue
+                        closed_end = _skip_nested_html_tag(trimmed, after_open, tm.group(1).lower())
+                        if closed_end == -1:
+                            return None
+                        i = closed_end
+                        continue
         if trimmed[i] == "`":
             j = i
-            while j < line_end and trimmed[j] == "`":
+            while j < n and trimmed[j] == "`":
                 j += 1
             ticks = j - i
-            found = -1 if ticks in failed_ticks else _find_closing_backticks(trimmed, j, ticks, line_end)
+            found = _find_closing_backticks(trimmed, j, ticks)
             if found == -1:
-                failed_ticks.add(ticks)
-                i = j
-            else:
-                i = found + ticks
+                return None
+            i = found + ticks
             continue
-        if line_lt != -1 and line_lt <= i:
-            line_lt = trimmed.find("<", i + 1, line_end)
-        next_bt = trimmed.find("`", i + 1, line_end) if line_lt != -1 else -1
-        if line_lt != -1 and next_bt != -1:
-            i = min(line_lt, next_bt)
-        elif line_lt != -1:
-            i = line_lt
-        else:
-            i = next_start
+        i, line_lt, line_bt = _next_special_or_line(trimmed, i, line_end, next_start, line_lt, line_bt)
     return None
 
 
@@ -775,3 +789,25 @@ def approval_decision_result_fields(approval_decision: Any) -> dict[str, Any]:
         "approval_is_bug": bool(getattr(approval_decision, "is_bug", False)),
         "approval_bug_diagnostics": list(getattr(approval_decision, "bug_diagnostics", ()) or ()),
     }
+
+_HWS = r"[^\S\r\n\x0b\x0c\x1c-\x1f\x85\u2028\u2029]"
+_OWNER_VERDICT_LINE_PAT = (
+    rf"^(?:{_HWS}|[#>*_+\-`])*(?:\d+[.)](?:{_HWS}|[*_`])*)?"
+    rf"(?:final(?:{_HWS}|[_\-])+verdict|verdict|decision|status|conclusion|最终裁决|裁决|结论)"
+    rf"(?:{_HWS}|[*_`])*[:：](?:{_HWS}|[*_`])*(?:REJECT|ACCEPT_WITH_CHANGES|CHANGES_REQUESTED|BLOCK|FAIL)\b"
+)
+_OWNER_VERDICT_LINE_CONFLICT_RE = re.compile(_OWNER_VERDICT_LINE_PAT, re.IGNORECASE | re.MULTILINE)
+_OWNER_BODY_CONFLICT_RE = re.compile(
+    rf"(?:{_OWNER_VERDICT_LINE_PAT}"
+    r"|\b(?:cannot\s+approve|do\s+not\s+approve|don't\s+approve|not\s+approved|unable\s+to\s+approve|accept_with_changes|changes_requested)\b"
+    r"|不予批准|不能批准|不予通过|拒绝合入|驳回发布)",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def _has_owner_body_conflict(text: str, *, line_only: bool = False) -> bool:
+    """Normalize all 11 Unicode line breaks to LF before checking authoritative conflict phrases."""
+    if not text:
+        return False
+    pat = _OWNER_VERDICT_LINE_CONFLICT_RE if line_only else _OWNER_BODY_CONFLICT_RE
+    return bool(pat.search(_LINE_BREAK_RE.sub("\n", text)))

@@ -77,10 +77,15 @@ def build_eleven_questions_prompt_block(
 
 _FENCE_LINE_RE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
 _HTML_PRE_CODE_OPEN_RE = re.compile(r"<(pre|code)\b[^>]*>", re.IGNORECASE)
+_HTML_PRE_CODE_TAG_START_RE = re.compile(r"<(pre|code)\b", re.IGNORECASE)
+_HTML_PRE_TOKEN_START_RE = re.compile(r"<(/?)pre\b", re.IGNORECASE)
+_HTML_CODE_TOKEN_START_RE = re.compile(r"<(/?)code\b", re.IGNORECASE)
+_HTML_CLOSE_TAIL_RE = re.compile(r"[ \t\r\n]*>")
 _HTML_PRE_CLOSE_RE = re.compile(r"</pre\s*>", re.IGNORECASE)
 _HTML_CODE_CLOSE_RE = re.compile(r"</code\s*>", re.IGNORECASE)
 _LINE_BREAK_CHARS = frozenset("\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029")
 _LINE_BREAK_RE = re.compile(r"\r\n|[\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]")
+_STRIP_SPECIAL_RE = re.compile(r"[<`\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]")
 
 
 def _next_line_span(s: str, start: int) -> Tuple[int, int]:
@@ -111,6 +116,34 @@ def _skip_blockquote_lines(s: str, pos: int) -> int:
     return pos
 
 
+def _skip_nested_html_tag(s: str, start: int, tag: str) -> int:
+    """Strict O(N) nested ``<pre>``/``<code>`` skipper; returns end offset after outer close or ``-1`` if unclosed."""
+    tok_re = _HTML_PRE_TOKEN_START_RE if tag == "pre" else _HTML_CODE_TOKEN_START_RE
+    depth = 1
+    pos = start
+    next_gt = -2
+    while depth > 0:
+        m = tok_re.search(s, pos)
+        if m is None:
+            return -1
+        if m.group(1):
+            cm = _HTML_CLOSE_TAIL_RE.match(s, m.end())
+            if cm is not None:
+                depth -= 1
+                pos = cm.end()
+            else:
+                pos = m.end()
+            continue
+        if next_gt != -1 and next_gt < m.end():
+            next_gt = s.find(">", m.end())
+        if next_gt == -1:
+            return -1
+        if not (next_gt > m.end() and s[next_gt - 1] == "/"):
+            depth += 1
+        pos = next_gt + 1
+    return pos
+
+
 def _find_closing_backticks(s: str, start: int, ticks: int, end: Optional[int] = None) -> int:
     n = len(s) if end is None else min(end, len(s))
     close_pat = "`" * ticks
@@ -132,6 +165,7 @@ def _strip_non_authoritative_text(text: str, *, strip_inline_backticks: bool = T
     n = len(s)
     out: list[str] = []
     i = 0
+    next_gt = -2
     while i < n:
         at_line_start = i == 0 or s[i - 1] in _LINE_BREAK_CHARS
         if at_line_start:
@@ -166,15 +200,21 @@ def _strip_non_authoritative_text(text: str, *, strip_inline_backticks: bool = T
             i = end + 3
             continue
 
-        pm = _HTML_PRE_CODE_OPEN_RE.match(s, i)
-        if pm:
-            tag = pm.group(1).lower()
-            close_re = _HTML_PRE_CLOSE_RE if tag == "pre" else _HTML_CODE_CLOSE_RE
-            cm = close_re.search(s, pm.end())
-            if cm is None:
-                break
-            i = cm.end()
-            continue
+        if s[i] == "<" and next_gt != -1:
+            tm = _HTML_PRE_CODE_TAG_START_RE.match(s, i)
+            if tm is not None:
+                if next_gt < tm.end():
+                    next_gt = s.find(">", tm.end())
+                if next_gt != -1:
+                    after_open = next_gt + 1
+                    if next_gt > tm.end() and s[next_gt - 1] == "/":
+                        i = after_open
+                        continue
+                    closed_end = _skip_nested_html_tag(s, after_open, tm.group(1).lower())
+                    if closed_end == -1:
+                        break
+                    i = closed_end
+                    continue
 
         if s[i] == "`":
             j = i
@@ -193,8 +233,17 @@ def _strip_non_authoritative_text(text: str, *, strip_inline_backticks: bool = T
             i = found + ticks
             continue
 
-        out.append(s[i])
-        i += 1
+        sm = _STRIP_SPECIAL_RE.search(s, i + 1)
+        nxt = n if sm is None else sm.start()
+        if nxt == i + 1 and s[i] in _LINE_BREAK_CHARS:
+            out.append(s[i])
+            i += 1
+        elif sm is not None and sm.group(0) in _LINE_BREAK_CHARS:
+            out.append(s[i : nxt + 1])
+            i = nxt + 1
+        else:
+            out.append(s[i:nxt])
+            i = nxt
     return "".join(out)
 
 
