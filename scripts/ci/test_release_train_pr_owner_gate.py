@@ -334,6 +334,27 @@ class TestOwnerGateStateMachineAndContracts(unittest.TestCase):
             self.assertEqual(act_exc.action, "error")
             self.assertEqual(removed_exc, [4187])
 
+            # New head_sha SHA_C must NOT be blocked by historical SHA_A/SHA_B attempts in state_path
+            ai_new_head: list[int] = []
+            removed_new_head: list[int] = []
+            act_new_head = gate.evaluate_pr_owner_gate(
+                "oahcom/AiMemoryBrainArchitecture",
+                _make_pr(4187, head_sha=SHA_C, labels=[gate.RETRY_LABEL]),
+                comments=comments_only_old, trusted_logins=frozenset({"oahcom"}),
+                attempt_state_path=state_path,
+                run_owner_review_fn=lambda *_a, **_k: (ai_new_head.append(1), gate.OwnerReviewOutcome("passed", "verified new head"))[1],
+                post_comment_fn=lambda *_a: None,
+                rerun_pr_gate_fn=lambda *_a, **_k: 0,
+                remove_retry_label_fn=lambda _r, n: removed_new_head.append(n),
+            )
+            self.assertEqual(act_new_head.action, "reviewed_run2")
+            self.assertEqual(ai_new_head, [1])
+            self.assertEqual(removed_new_head, [4187])
+
+            # Same head_sha SHA_C reaching max_runs=2 must still fail closed as attempt_already_recorded
+            state_data = json.loads(state_path.read_text(encoding="utf-8"))
+            state_data["oahcom/aimemorybrainarchitecture#4187"].append({"run": 99, "head": SHA_C})
+            state_path.write_text(json.dumps(state_data), encoding="utf-8")
             ai_capped: list[int] = []
             removed_capped: list[int] = []
             act_capped = gate.evaluate_pr_owner_gate(

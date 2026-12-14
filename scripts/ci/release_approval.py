@@ -74,6 +74,7 @@ try:
         build_eleven_questions_prompt_block,
         extract_zh_owner_prompt,
         mask_inline_backticks_preserving_offsets,
+        strip_code_for_conflict_scan,
         strip_non_authoritative_block_markdown,
         strip_non_authoritative_both,
         strip_non_authoritative_both_with_meta,
@@ -86,6 +87,7 @@ except ImportError:
         build_eleven_questions_prompt_block,
         extract_zh_owner_prompt,
         mask_inline_backticks_preserving_offsets,
+        strip_code_for_conflict_scan,
         strip_non_authoritative_block_markdown,
         strip_non_authoritative_both,
         strip_non_authoritative_both_with_meta,
@@ -117,7 +119,7 @@ try:
         BUG_CODE_DISPATCH_PROTOCOL, BUG_CODE_ELEVEN_QUESTIONS, BUG_CODE_INVALID_VERDICT_TOKEN,
         BUG_CODE_MALFORMED_APPROVAL_BLOCK, BUG_CODE_MISSING_APPROVAL_BLOCK, BUG_CODE_UNKNOWN, KV_RE,
         KNOWN_UNKNOWN_BUG_CODES, OwnerApproval, VALID_TRI_STATE_VERDICTS, _ALLOWED_APPROVAL_KEYS,
-        _OWNER_BODY_CONFLICT_RE, _TRAILING_FENCED_APPROVAL_RE, _has_owner_body_conflict,
+        _OWNER_BODY_CONFLICT_RE, _TRAILING_FENCED_APPROVAL_RE, _has_owner_body_conflict, _summary_has_body_conflict,
         VERDICT_APPROVE, VERDICT_CLASSIFICATION_APPROVED, VERDICT_CLASSIFICATION_BUG,
         VERDICT_CLASSIFICATION_BUSINESS_REJECT, VERDICT_REJECT, VERDICT_UNKNOWN,
         _approval_match_kv_end, _extract_eleven_questions_prefix,
@@ -131,7 +133,7 @@ except ImportError:
         BUG_CODE_DISPATCH_PROTOCOL, BUG_CODE_ELEVEN_QUESTIONS, BUG_CODE_INVALID_VERDICT_TOKEN,
         BUG_CODE_MALFORMED_APPROVAL_BLOCK, BUG_CODE_MISSING_APPROVAL_BLOCK, BUG_CODE_UNKNOWN, KV_RE,
         KNOWN_UNKNOWN_BUG_CODES, OwnerApproval, VALID_TRI_STATE_VERDICTS, _ALLOWED_APPROVAL_KEYS,
-        _OWNER_BODY_CONFLICT_RE, _TRAILING_FENCED_APPROVAL_RE, _has_owner_body_conflict,
+        _OWNER_BODY_CONFLICT_RE, _TRAILING_FENCED_APPROVAL_RE, _has_owner_body_conflict, _summary_has_body_conflict,
         VERDICT_APPROVE, VERDICT_CLASSIFICATION_APPROVED, VERDICT_CLASSIFICATION_BUG,
         VERDICT_CLASSIFICATION_BUSINESS_REJECT, VERDICT_REJECT, VERDICT_UNKNOWN,
         _approval_match_kv_end, _extract_eleven_questions_prefix,
@@ -556,7 +558,7 @@ def _parse_single_approval_block_with_code(
         if seen_non_kv_after_fields:
             extra_lines.append(line)
             continue
-        fields[key] = m.group(2).strip().strip("`")
+        fields[key] = m.group(2).strip() if key == "summary" else m.group(2).strip().strip("`")
 
     missing_keys = sorted(_ALLOWED_APPROVAL_KEYS - set(fields.keys()))
     if missing_keys:
@@ -611,13 +613,13 @@ def _parse_single_approval_block_with_code(
 
     if verdict == "APPROVE":
         normalized_summary = " ".join(
-            "".join(char for char in summary.lower() if not unicodedata.category(char).startswith("P")).split()
+            "".join(char for char in summary.lower() if not unicodedata.category(char).startswith(("P", "S"))).split()
         )
         boilerplate_summaries = {
             "ok", "lgtm", "looks good", "looks good to me", "approved", "approve",
             "pass", "passed", "good", "fine", "yes", "ship it", "none", "na",
         }
-        if normalized_summary in boilerplate_summaries or len(re.sub(r"\s", "", summary)) < 12:
+        if normalized_summary in boilerplate_summaries or len(re.sub(r"\s", "", summary.replace("`", ""))) < 12:
             return (
                 None,
                 f"Owner {expected_owner}: summary must cite concrete review rationale (boilerplate/too short)",
@@ -632,13 +634,13 @@ def _parse_single_approval_block_with_code(
     )
     if parsed_rejected is None:
         return None, scope_reason, BUG_CODE_MALFORMED_APPROVAL_BLOCK
-    if verdict == "APPROVE" and extra_lines and _has_owner_body_conflict("\n".join(extra_lines)):
+    if verdict == "APPROVE" and extra_lines and _has_owner_body_conflict(strip_code_for_conflict_scan("\n".join(extra_lines), strip_block_markdown=False)):
         return (
             None,
             f"Owner {expected_owner}: conflicting rejection phrase in approval block (Fail-Closed)",
             BUG_CODE_CONFLICTING_VERDICT,
         )
-    if verdict == "APPROVE" and _has_owner_body_conflict(summary):
+    if verdict == "APPROVE" and _summary_has_body_conflict(summary):
         return (
             None,
             f"Owner {expected_owner}: conflicting rejection phrase in summary (Fail-Closed)",
@@ -709,12 +711,23 @@ def _parse_owner_approval_with_code(
                     matches = filter_target_approval_matches(matches, expected_owner=expected_owner, expected_sha=expected_sha)
                 used_trailing_fence = bool(matches)
     if not matches:
+        if _has_owner_body_conflict(strip_code_for_conflict_scan(block_auth_text, strip_block_markdown=False)):
+            return None, f"Owner {expected_owner}: conflicting rejection phrase in authoritative body", BUG_CODE_CONFLICTING_VERDICT
         return None, f"Owner {expected_owner}: missing authoritative AIMBA_RELEASE_APPROVAL block", BUG_CODE_MISSING_APPROVAL_BLOCK
 
+    block_clean_matches = (
+        list(APPROVAL_BLOCK_RE.finditer(mask_inline_backticks_preserving_offsets(block_auth_text)))
+        if not used_trailing_fence else []
+    )
+    use_block_clean_bodies = not used_trailing_fence and len(block_clean_matches) == len(matches)
     parsed_blocks: list[OwnerApproval] = []
-    for m in matches:
+    for idx_m, m in enumerate(matches):
+        body_slice = (
+            block_auth_text[block_clean_matches[idx_m].start("body"):block_clean_matches[idx_m].end("body")]
+            if use_block_clean_bodies else m.group("body")
+        )
         item, reason, code = _parse_single_approval_block_with_code(
-            m.group("body"),
+            body_slice,
             expected_owner=expected_owner,
             expected_sha=expected_sha,
             expected_session_id=expected_session_id,
@@ -735,7 +748,13 @@ def _parse_owner_approval_with_code(
         outside_text = APPROVAL_BLOCK_RE.sub("", auth_text)
         block_outside = outside_text if block_auth_text is auth_text else APPROVAL_BLOCK_RE.sub("", block_auth_text)
         inner_outside = APPROVAL_BLOCK_RE.sub("", tf_match.group("inner")) if used_trailing_fence and tf_match is not None else ""
-        if _has_owner_body_conflict(outside_text) or _has_owner_body_conflict(inner_outside) or _has_owner_body_conflict(block_outside, line_only=True):
+        block_conflict_scan = strip_code_for_conflict_scan(block_outside, strip_block_markdown=False)
+        if (
+            _has_owner_body_conflict(outside_text)
+            or _has_owner_body_conflict(inner_outside)
+            or _has_owner_body_conflict(block_outside, line_only=True)
+            or _has_owner_body_conflict(block_conflict_scan)
+        ):
             return None, f"Owner {expected_owner}: conflicting rejection phrase in authoritative body", BUG_CODE_CONFLICTING_VERDICT
     if require_eleven_questions:
         eq_prefix = _extract_eleven_questions_prefix(

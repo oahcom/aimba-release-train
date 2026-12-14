@@ -35,6 +35,7 @@ try:
         _skip_nested_html_tag,
         _skip_rawtext_element,
         mask_inline_backticks_preserving_offsets,
+        strip_code_for_conflict_scan,
         strip_non_authoritative_block_markdown,
     )
 except ImportError:
@@ -53,6 +54,7 @@ except ImportError:
         _skip_nested_html_tag,
         _skip_rawtext_element,
         mask_inline_backticks_preserving_offsets,
+        strip_code_for_conflict_scan,
         strip_non_authoritative_block_markdown,
     )
 
@@ -948,3 +950,12 @@ def _has_owner_body_conflict(text: str, *, line_only: bool = False) -> bool:
     norm = _normalize_conflict_text(text)
     pat = _OWNER_VERDICT_LINE_CONFLICT_RE if line_only else _OWNER_BODY_CONFLICT_RE
     return bool(pat.search(norm))
+
+
+def _summary_has_body_conflict(summary: str) -> bool:
+    stripped = strip_code_for_conflict_scan(summary, strip_block_markdown=False)
+    if _has_owner_body_conflict(stripped):
+        return True
+    if any(not ch.isspace() and not unicodedata.category(ch).startswith(("P", "S")) for ch in stripped):
+        return False
+    return _has_owner_body_conflict(summary.replace("`", ""))
