@@ -985,5 +985,13 @@ class TestRound21ToRound26AuditRemediation(unittest.TestCase):
                 self.assertTrue(parsed.is_bug)
                 self.assertEqual(parsed.bug_code, "conflicting_verdict_declaration")
 
+    def test_r33_owner_body_conflict_escaped_colon_json(self) -> None:
+        from scripts.ci._release_approval_body_conflict import _has_owner_body_conflict
+        self.assertTrue(_has_owner_body_conflict(r'{\u0022approved\u0022\u003a false}'))
+        self.assertTrue(_has_owner_body_conflict(r'{\u0022verdict\u0022\u003a\u0022\u0052EJECT\u0022}'))
+        body = f"```\nAIMBA_RELEASE_APPROVAL:\nowner: A\nrelease_sha: {SHA_HEAD}\nsession_id: {SID_1}\nverdict: APPROVE\nrejected_prs: none\nsummary: Verified all checks cleanly.\n" + r'{\u0022approved\u0022\u003a false}' + "\n```"
+        parsed, _ = ra.parse_owner_approval_tristate(body, expected_owner="A", expected_sha=SHA_HEAD, expected_session_id=SID_1, require_expected_session_id=True)
+        self.assertEqual((parsed.verdict, parsed.is_bug), ("UNKNOWN", True))
+
 if __name__ == "__main__":
     unittest.main()

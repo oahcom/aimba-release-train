@@ -228,7 +228,7 @@ def _has_owner_body_conflict(text: str, *, line_only: bool = False) -> bool:
     pat = _OWNER_VERDICT_LINE_CONFLICT_RE if line_only else _OWNER_BODY_CONFLICT_RE
     if pat.search(norm):
         return True
-    if not line_only and "\\u" in norm and (":" in norm or "：" in norm):
+    if not line_only and "\\u" in norm:
         if _OWNER_JSON_CONFLICT_RE.search(_decode_json_unicode_escapes(norm)) is not None:
             return True
     return "<" in norm and _has_unclosed_html_tag_conflict(norm, line_only=line_only)
