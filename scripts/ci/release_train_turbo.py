@@ -317,6 +317,7 @@ class TurboSupervisor:
 
     def _sleep_interruptible(self, seconds: float) -> None:
         if seconds <= 0 or self._stop_event.is_set():
+
             return
         if self._sleep_fn is time.sleep:
             self._stop_event.wait(timeout=seconds)

@@ -144,7 +144,11 @@ class GitHubCLI:
         allow_during_cleanup: bool = False,
     ) -> str:
         """Retry bounded GitHub/git transient failures with exponential backoff + jitter."""
-        run_kwargs = {k: v for k, v in (("cwd", cwd), ("env", env), ("timeout", timeout), ("input_text", input_text)) if v is not None}
+        run_kwargs: Dict[str, Any] = {
+            k: v
+            for k, v in (("cwd", cwd), ("env", env), ("timeout", timeout), ("input_text", input_text))
+            if v is not None
+        }
         if allow_during_cleanup:
             run_kwargs["allow_during_cleanup"] = True
         _rt_mod = sys.modules.get("scripts.ci.release_train") or sys.modules.get("release_train")
@@ -161,8 +165,10 @@ class GitHubCLI:
             backoff_seconds=backoff_seconds,
             jitter_ratio=jitter_ratio,
             sleep_fn=time.sleep,
-            rate_limit_query_fn=lambda: json.loads(
-                self._run(["gh", "api", "rate_limit"], **({"allow_during_cleanup": True} if allow_during_cleanup else {}))
+            rate_limit_query_fn=(
+                (lambda: json.loads(self._run(["gh", "api", "rate_limit"], allow_during_cleanup=True)))
+                if allow_during_cleanup
+                else (lambda: json.loads(self._run(["gh", "api", "rate_limit"])))
             ),
         )
 
@@ -186,14 +192,16 @@ class GitHubCLI:
     ) -> str:
         """Run a remote git command with GH_TOKEN injected strictly via env (zero argv /proc/cmdline or disk exposure)."""
         env = build_github_git_env()
-        cleanup_kw = {"allow_during_cleanup": True} if allow_during_cleanup else {}
+        extra_kw: Dict[str, Any] = {"allow_during_cleanup": True} if allow_during_cleanup else {}
         if subargs and subargs[0] in ("fetch", "ls-remote", "push"):
-            return self._run_with_transient_retry(["git", *subargs], cwd=cwd, env=env, timeout=timeout, **cleanup_kw)
+            return self._run_with_transient_retry(["git", *subargs], cwd=cwd, env=env, timeout=timeout, **extra_kw)
         if subargs and subargs[0] == "clone":
             return run_git_clone_with_retry(
-                subargs, lambda args=subargs: self._run(["git", *args], cwd=cwd, env=env, timeout=timeout, **cleanup_kw), sleep_fn=time.sleep,
+                subargs,
+                lambda args=subargs: self._run(["git", *args], cwd=cwd, env=env, timeout=timeout, **extra_kw),
+                sleep_fn=time.sleep,
             )
-        return self._run(["git", *subargs], cwd=cwd, env=env, timeout=timeout, **cleanup_kw)
+        return self._run(["git", *subargs], cwd=cwd, env=env, timeout=timeout, **extra_kw)
 
     def reconcile_main_protection(self, required_checks: Sequence[str], *, locked: bool = True) -> None:
         """Declaratively reconcile main branch protection against the authoritative required contexts."""

@@ -198,15 +198,15 @@ def managed_temp_workspace(
     try:
         yield td
     finally:
-        cleaned = False
+        removed = False
         try:
             shutil.rmtree(td)
-            cleaned = True
+            removed = True
         except FileNotFoundError:
-            cleaned = True
+            removed = True
         except OSError as exc:
             print(f"WARNING: clean {td}: {exc}", file=sys.stderr)
-        if cleaned and wal is not None:
+        if wal is not None and removed:
             if hasattr(wal, "clear_tmp_dir"):
                 wal.clear_tmp_dir()
             if hasattr(wal, "finalize_if_empty"):

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import inspect
+import subprocess
 import sys
 import tempfile
 import threading
@@ -406,7 +407,7 @@ class _StagingRefManager:
             )
             return False
 
-    def _check_probe_budget_and_rate(self) -> None:
+    def _check_probe_budget_and_rate(self, *, check_rate_limit: bool = True) -> None:
         with self._lock:
             if self._probe_count >= self.split_config.max_ci_probes_per_cycle:
                 raise RuntimeError(
@@ -415,9 +416,9 @@ class _StagingRefManager:
             self._probe_count += 1
             now_m = time.monotonic()
             need_rate_check = (now_m - self._last_rate_check_mono) >= 15.0
-            if need_rate_check:
+            if check_rate_limit and need_rate_check:
                 self._last_rate_check_mono = now_m
-        if need_rate_check and hasattr(self.gh, "_run"):
+        if check_rate_limit and need_rate_check and hasattr(self.gh, "_run"):
             try:
                 raw = self.gh._run(["gh", "api", "rate_limit"])
                 payload = json.loads(raw)
@@ -426,7 +427,7 @@ class _StagingRefManager:
                 reset_epoch = int(core_obj.get("reset", 0)) if core_obj.get("reset") is not None else None
             except RateLimitExceededError:
                 raise
-            except (RuntimeError, ValueError, KeyError, TypeError, AttributeError):
+            except (RuntimeError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError, OSError):
                 core_rem = None
                 reset_epoch = None
             if core_rem is not None and core_rem < self.split_config.min_core_rate_remaining:
@@ -525,7 +526,7 @@ class _StagingRefManager:
         eff_cancel = cancel_event if cancel_event is not None else (guard.cancel_event if guard is not None else None)
         if (eff_cancel is not None and eff_cancel.is_set()) or (guard is not None and guard.is_cancelled()):
             raise RunCancelledError(f"cancelled before pushing {clean_sha[:12]}")
-        self._check_probe_budget_and_rate()
+        self._check_probe_budget_and_rate(check_rate_limit=False)
         self.push_to_fresh_remote_staging(clean_sha)
         if clean_sha in self.preverified_set:
             return True, []

@@ -129,7 +129,7 @@ from release_train_stages import (
     build_dry_run_result, prepare_staging_workspace, stage_preflight_and_branch, stage_promotion_and_rotation,
 )
 from release_train_split_config import load_split_execution_config
-from release_train_signal_guard import RunCancelledError
+from release_train_signal_guard import RunCancelledError, format_cancelled_run_payload
 from release_train_worktree_pool import CleanupWAL, enter_cycle_signal_guard_and_gc, resolve_pending_cleanup_dir
 
 def _get_release_train_status() -> Any:
@@ -549,16 +549,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             status="blocked", promoted=False, error_type="CIQueueTimeoutError", blocking_reason=str(exc),
         )
         print(json.dumps({
-            "mode": "dry_run" if args.dry_run else "execute",
-            "repo": args.repo,
-            "status": "blocked",
-            "blocked": True,
-            "promoted": False,
-            "error_type": "CIQueueTimeoutError",
-            "blocking_reason": str(exc),
-            "retry_class": retry_class,
-            "retry_after_seconds": retry_after_seconds,
-            "blocker_kind": blocker_kind,
+            "mode": "dry_run" if args.dry_run else "execute", "repo": args.repo, "status": "blocked",
+            "blocked": True, "promoted": False, "error_type": "CIQueueTimeoutError",
+            "blocking_reason": str(exc), "retry_class": retry_class,
+            "retry_after_seconds": retry_after_seconds, "blocker_kind": blocker_kind,
         }, ensure_ascii=False, indent=2))
         return BLOCKED_EXIT_CODE
     except RateLimitExceededError as exc:
@@ -587,7 +581,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         }, ensure_ascii=False, indent=2))
         return BLOCKED_EXIT_CODE
     except RunCancelledError as exc:
-        print(json.dumps({"mode": "dry_run" if args.dry_run else "execute", "repo": args.repo, "status": "cancelled", "blocked": False, "promoted": False, "error_type": "RunCancelledError", "blocking_reason": str(exc), "retry_class": "blocked_transient", "retry_after_seconds": 0, "blocker_kind": "signal_cancelled"}, ensure_ascii=False, indent=2))
+        print(json.dumps(format_cancelled_run_payload(args.repo, dry_run=args.dry_run, reason=str(exc)), ensure_ascii=False, indent=2))
         return CANCELLED_EXIT_CODE
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     if not args.dry_run and summary.get("blocked"):

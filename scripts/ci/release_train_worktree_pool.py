@@ -247,7 +247,7 @@ class CleanupWAL:
     def record_tmp_dir(self, tmp_dir: Path | str) -> None:
         norm = str(tmp_dir or "").strip()
         if not norm:
-            return
+            raise ValueError("invalid WAL tmp_dir: empty")
         with self._lock:
             self.tmp_dir = norm
             self._tmp_dir_tracked = True
@@ -586,7 +586,12 @@ def enter_cycle_signal_guard_and_gc(release_guard: Any, lock_path: Path, batch_s
     try:
         sc = load_split_execution_config(explicit_batch_size=max(1, min(128, int(batch_size))))
         budget = sc.shutdown_cleanup_budget_seconds
-    except ValueError:
+    except ValueError as exc:
+        print(
+            f"WARNING: malformed split/shutdown config (falling back to 24.0s cleanup budget): {exc}",
+            file=sys.stderr,
+            flush=True,
+        )
         budget = 24.0
     release_guard.enter_context(ShutdownSignalGuard(cleanup_budget_seconds=budget))
     gc_rep = prune_orphaned_worktrees_and_tmp(resolve_pending_cleanup_dir(lock_file=lock_path))

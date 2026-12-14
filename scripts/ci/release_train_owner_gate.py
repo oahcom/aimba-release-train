@@ -36,7 +36,6 @@ from release_train_selection import CandidatePR, bisect_batch
 
 _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 
-
 def _parse_ls_remote_branch_sha(output: str, staging_branch: str) -> str:
     """Strictly parse `git ls-remote origin refs/heads/<staging_branch>` (Fail-Closed)."""
     target_ref = f"refs/heads/{staging_branch}"
@@ -91,8 +90,9 @@ def delete_staging_with_lease(
     try:
         try:
             gh._git_remote(cmd, cwd=tmpdir, timeout=timeout, allow_during_cleanup=True)
-        except TypeError as te:
-            if "allow_during_cleanup" not in str(te): raise
+        except TypeError as type_exc:
+            if "allow_during_cleanup" not in str(type_exc):
+                raise
             gh._git_remote(cmd, cwd=tmpdir, timeout=timeout)
     except Exception as exc:
         detail = (getattr(exc, "stderr", "") or str(exc)).strip()

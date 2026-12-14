@@ -72,8 +72,8 @@ class BranchUnlockGuard:
             req = self.active_required if self.active_required is not None else self._rt.load_required_checks()
             try:
                 self._gh.reconcile_integration_release_protection(self._br, req, locked=False, allow_during_cleanup=True)
-            except TypeError as exc:
-                if "allow_during_cleanup" not in str(exc):
+            except TypeError as type_exc:
+                if "allow_during_cleanup" not in str(type_exc):
                     raise
                 self._gh.reconcile_integration_release_protection(self._br, req, locked=False)
             self.unlocked = True

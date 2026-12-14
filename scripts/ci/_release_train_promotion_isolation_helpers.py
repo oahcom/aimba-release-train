@@ -1,7 +1,51 @@
 """Private stdlib-only helpers for release_train_promotion_isolation."""
 from __future__ import annotations
 
+import inspect
+import threading
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+
+
+def resolve_active_cancel_event() -> threading.Event:
+    """Return the active signal guard's cancel_event, or a fresh Event if none is active."""
+    try:
+        from scripts.ci.release_train_signal_guard import get_active_signal_guard
+    except ImportError:  # pragma: no cover
+        from release_train_signal_guard import get_active_signal_guard  # type: ignore[no-redef]
+    guard = get_active_signal_guard()
+    if guard is not None:
+        return guard.cancel_event
+    return threading.Event()
+
+
+def invoke_verify_candidate_ci(
+    verify_candidate_ci: Callable[..., Tuple[bool, List[str]]],
+    cand_sha: str,
+    subset: Sequence[Any],
+    *,
+    lane_id: str = "",
+    cancel_event: Optional[threading.Event] = None,
+) -> Tuple[bool, List[str]]:
+    """Invoke verify_candidate_ci forwarding lane_id/cancel_event only when accepted."""
+    kwargs: Dict[str, Any] = {}
+    if lane_id or cancel_event is not None:
+        try:
+            params = inspect.signature(verify_candidate_ci).parameters
+            has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            if lane_id and ("lane_id" in params or has_varkw):
+                kwargs["lane_id"] = lane_id
+            if cancel_event is not None and ("cancel_event" in params or has_varkw):
+                kwargs["cancel_event"] = cancel_event
+        except (TypeError, ValueError):
+            pass
+    if kwargs:
+        try:
+            return verify_candidate_ci(cand_sha, subset, **kwargs)
+        except TypeError as exc:
+            msg = str(exc)
+            if "lane_id" not in msg and "cancel_event" not in msg:
+                raise
+    return verify_candidate_ci(cand_sha, subset)
 
 
 def check_ff_convergence_conflicts(

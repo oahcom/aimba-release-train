@@ -378,7 +378,7 @@ def _dispatch_gemini_single_turn(
     if provider_mode == "gemini":
         if resolved_provider and not resolved_provider.startswith("gemini"):
             raise RuntimeError(
-                f"chatgpt_eval_dispatch: Fail-Closed provider='gemini' rejected non-gemini channel "
+                f"chatgpt_eval_dispatch: Fail-Closed provider='gemini' (routing_policy={routing_policy!r}) rejected non-gemini channel "
                 f"resolved_provider={resolved_provider!r} (conversation_id={cid})"
             )
         if not resolved_provider and resolved_account and not resolved_account.lower().startswith("gemini"):
@@ -391,6 +391,12 @@ def _dispatch_gemini_single_turn(
         reply_text = Path(archive_path).read_text(encoding="utf-8", errors="replace")
     else:
         reply_text = _read_full_last_assistant_message(client, cid)
+    raw_resolved = str(res.get("resolved_provider") or "").strip().lower()
+    if routing_policy == "gemini_only" and raw_resolved != "gemini":
+        raise RuntimeError(
+            f"Fail-Closed: routing_policy=gemini_only rejected resolved_provider={raw_resolved!r} (cid={cid})"
+        )
+    resolved = str(res.get("resolved_provider") or res.get("account") or "gemini").strip() or "gemini"
     return cid, resolved, reply_text
 
 
