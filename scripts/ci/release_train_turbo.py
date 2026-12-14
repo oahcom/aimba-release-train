@@ -643,6 +643,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             eval_cmd=args.chatgpt_eval_cmd,
             session_db=args.session_db,
             run_main_sync=False,
+            allow_rollover_retarget=False,
             active_release_branch=active_branch,
             stop_requested_fn=lambda: sup._stop_requested,
         ),

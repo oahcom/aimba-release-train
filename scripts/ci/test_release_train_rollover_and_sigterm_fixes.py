@@ -372,15 +372,27 @@ class MidnightRolloverRetargetTests(unittest.TestCase):
             )
             stderr_buf = io.StringIO()
             with redirect_stderr(stderr_buf):
-                stage_preflight_and_branch(
-                    cfg,
-                    release_date=None,
-                    train_status=_FakeStatus(),
-                    release_guard=_FakeGuard(),
-                    rt=rt,
-                )
-            self.assertEqual(call_order, ["list_ready_prs:release/2026-12-15"])
-            self.assertIn("rollover_retarget_error", stderr_buf.getvalue())
+                with self.assertRaisesRegex(RuntimeError, "rollover_retarget_error"):
+                    stage_preflight_and_branch(
+                        cfg,
+                        release_date=None,
+                        train_status=_FakeStatus(),
+                        release_guard=_FakeGuard(),
+                        rt=rt,
+                    )
+            self.assertEqual(call_order, [])
+
+            for bad_status in ("partial_failure", "refused_not_ancestor"):
+                rt.retarget_rollover_open_prs = lambda *_a, _st=bad_status, **_kw: {"status": _st}
+                with self.assertRaisesRegex(RuntimeError, f"rollover_retarget_failed.*{bad_status}"):
+                    stage_preflight_and_branch(
+                        cfg,
+                        release_date=None,
+                        train_status=_FakeStatus(),
+                        release_guard=_FakeGuard(),
+                        rt=rt,
+                    )
+            self.assertEqual(call_order, [])
 
             def _cancel_retarget(*_a, **_kw):
                 raise RunCancelledError("cancelled by SIGTERM")
@@ -602,6 +614,56 @@ class SigtermPayloadAndTeardownTests(unittest.TestCase):
                         str(repo_dir), staging_branch, branch_ref, "main", base_sha
                     )
             self.assertIn("staging teardown interrupted by exhausted cleanup budget", stderr_buf.getvalue())
+
+    def test_turbo_rollover_failure_blocks_owner_gate_fail_closed(self) -> None:
+        for bad_status in ("partial_failure", "refused_not_ancestor", "error"):
+            owner_gate_calls: list[str] = []
+            with tempfile.TemporaryDirectory() as td:
+                summary = turbo_helpers.run_pre_cycle_governance_hooks(
+                    repo="oahcom/AiMemoryBrainArchitecture",
+                    cst_date="2026-12-15",
+                    repo_dir=td,
+                    run_main_sync=False,
+                    run_owner_gate=True,
+                    active_release_branch="release/2026-12-15",
+                    retarget_rollover_fn=lambda _r, _b: {"status": bad_status},
+                    owner_gate_fn=lambda **kw: owner_gate_calls.append(kw["active_release_branch"]) or [],
+                )
+            self.assertTrue(summary["main_sync_blocked"])
+            self.assertEqual(summary["main_sync_wait_mode"], "blocked")
+            self.assertEqual(summary["owner_gate"], {"action": "owner_gate_skipped_rollover_retarget_failed"})
+            self.assertEqual(owner_gate_calls, [])
+
+    def test_owner_gate_bg_allow_rollover_retarget_false_skips_retarget_across_midnight(self) -> None:
+        call_order: list[str] = []
+        with tempfile.TemporaryDirectory() as td:
+            summary = turbo_helpers.run_pre_cycle_governance_hooks(
+                repo="oahcom/AiMemoryBrainArchitecture",
+                cst_date="2026-12-15",
+                repo_dir=td,
+                run_main_sync=False,
+                run_owner_gate=True,
+                allow_rollover_retarget=False,
+                active_release_branch="release/2026-12-14",
+                retarget_rollover_fn=lambda _r, b: call_order.append(f"retarget:{b}") or {"status": "retargeted"},
+                owner_gate_fn=lambda **kw: call_order.append(f"owner_gate:{kw['active_release_branch']}") or [],
+            )
+        self.assertEqual(call_order, ["owner_gate:release/2026-12-14"])
+        self.assertIsNone(summary.get("rollover_retarget"))
+
+    def test_run_cancellable_subprocess_teardown_handles_timeout_expired(self) -> None:
+        import scripts.ci.release_train_signal_guard as sg
+
+        orig_term = sg.terminate_process_group
+        try:
+            def _boom_term(*_a, **_kw):
+                raise subprocess.TimeoutExpired(cmd=["sleep", "10"], timeout=0.1)
+
+            sg.terminate_process_group = _boom_term
+            with self.assertRaises(subprocess.TimeoutExpired):
+                sg.run_cancellable_subprocess(["python3", "-c", "import time; time.sleep(5)"], timeout=0.1)
+        finally:
+            sg.terminate_process_group = orig_term
 
 
 if __name__ == "__main__":

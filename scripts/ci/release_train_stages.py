@@ -147,13 +147,16 @@ def stage_preflight_and_branch(
         retarget_rollover_fn = getattr(rt, "retarget_rollover_open_prs", None)
         if callable(retarget_rollover_fn):
             try:
-                retarget_rollover_fn(gh, tb, dry_run=cfg.dry_run)
+                rr_res = retarget_rollover_fn(gh, tb, dry_run=cfg.dry_run)
             except RunCancelledError:
                 raise
             except Exception as exc:
-                print(
-                    f"[release-train] WARNING: rollover_retarget_error branch={tb} error={type(exc).__name__}: {exc}",
-                    file=sys.stderr,
+                raise RuntimeError(
+                    f"rollover_retarget_error branch={tb} error={type(exc).__name__}: {exc}"
+                ) from exc
+            if isinstance(rr_res, dict) and rr_res.get("status") in {"partial_failure", "refused_not_ancestor", "error"}:
+                raise RuntimeError(
+                    f"rollover_retarget_failed branch={tb} status={rr_res.get('status')}"
                 )
     prs = gh.list_ready_prs(today_branch=tb if sel.today_branch_exists else None)
     elig, skip = rt.select_eligible_prs(

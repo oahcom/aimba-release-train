@@ -431,7 +431,10 @@ def run_cancellable_subprocess(
         eff_grace = float(grace_seconds)
         if active_guard is not None:
             eff_grace = min(eff_grace, active_guard.remaining_cleanup_budget(floor_seconds=0.1))
-        terminate_process_group(proc, pgid=pgid, grace_seconds=eff_grace)
+        try:
+            terminate_process_group(proc, pgid=pgid, grace_seconds=eff_grace)
+        except subprocess.TimeoutExpired:
+            pass
         for stream in (proc.stdin, proc.stdout, proc.stderr):
             if stream is not None:
                 try:

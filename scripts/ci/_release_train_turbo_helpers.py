@@ -747,6 +747,7 @@ def run_pre_cycle_governance_hooks(
     resolve_branch_fn: Optional[Callable[[str, str], str]] = None,
     reconcile_protection_fn: Optional[Callable[[str, str, Optional[Path]], Any]] = None,
     retarget_rollover_fn: Optional[Callable[[str, str], Any]] = None,
+    allow_rollover_retarget: bool = True,
     auto_squash_merge: Optional[bool] = None,
     session_db: Path | str | None = None,
     session_verifier: Optional[Callable[[dict[str, str], str], tuple[bool, str]]] = None,
@@ -857,12 +858,18 @@ def run_pre_cycle_governance_hooks(
             summary["release_protection"] = _reconcile_active_release_protection(
                 repo, active_release_branch, sync_repo_dir, dry_run=dry_run,
             )
-    if not summary["main_sync_blocked"] and active_release_branch == fallback_branch and (
+    if allow_rollover_retarget and not summary["main_sync_blocked"] and active_release_branch == fallback_branch and (
         retarget_rollover_fn is not None or (sync_repo_dir is not None and (main_sync_fn is None or owner_gate_fn is None))
     ):
-        summary["rollover_retarget"] = _retarget_rollover_prs_if_needed(
+        rr_res = _retarget_rollover_prs_if_needed(
             repo, active_release_branch, dry_run=dry_run, retarget_rollover_fn=retarget_rollover_fn,
         )
+        summary["rollover_retarget"] = rr_res
+        if isinstance(rr_res, dict) and rr_res.get("status") in {"partial_failure", "refused_not_ancestor", "error"}:
+            summary["main_sync_blocked"] = True
+            summary["main_sync_wait_mode"] = "blocked"
+            summary["owner_gate"] = {"action": "owner_gate_skipped_rollover_retarget_failed"}
+            return summary
     if not run_owner_gate:
         return summary
     if sync_repo_dir is None:
