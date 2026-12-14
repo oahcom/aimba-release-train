@@ -467,3 +467,30 @@ def test_enter_cycle_signal_guard_and_gc_sweeps_untracked_stale_tmp_dirs(
     assert not rep.failed_items
     err = capsys.readouterr().err
     assert "swept_stale_tmp=1" in err
+
+
+def test_run_git_uncancellable_injects_github_git_env_and_terminal_prompt_zero(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """_run_git_uncancellable merges build_github_git_env() auth and GIT_TERMINAL_PROMPT=0."""
+    from scripts.ci import release_train_worktree_pool as wp
+
+    captured_env: dict[str, str] = {}
+
+    def _fake_run(cmd, *, cwd=None, env=None, text=None, capture_output=None, check=None, timeout=None):
+        if cmd[:3] == ["gh", "auth", "token"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="gho_test_token_123\n", stderr="")
+        if env:
+            captured_env.update(env)
+        return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
+
+    monkeypatch.delenv("GH_TOKEN", raising=False)
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    monkeypatch.setattr(wp.subprocess, "run", _fake_run)
+
+    proc = wp._run_git_uncancellable(str(tmp_path), ["ls-remote", "--heads", "origin"])
+    assert proc is not None and proc.returncode == 0
+    assert captured_env.get("GIT_TERMINAL_PROMPT") == "0"
+    count = int(captured_env.get("GIT_CONFIG_COUNT", "0"))
+    cfg = {captured_env.get(f"GIT_CONFIG_KEY_{i}"): captured_env.get(f"GIT_CONFIG_VALUE_{i}") for i in range(count)}
+    assert cfg.get("http.https://github.com/.extraheader", "").startswith("AUTHORIZATION: basic ")
