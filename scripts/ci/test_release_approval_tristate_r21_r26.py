@@ -951,5 +951,39 @@ class TestRound21ToRound26AuditRemediation(unittest.TestCase):
                 )
 
 
+
+    def test_r32_closed_html_attr_unicode_escaped_json_conflict(self) -> None:
+        fenced_a = (
+                    "```\n"
+                    "AIMBA_RELEASE_APPROVAL:\n"
+                    "owner: A\n"
+                    f"release_sha: {SHA_HEAD}\n"
+                    f"session_id: {SID_1}\n"
+                    "verdict: APPROVE\n"
+                    "rejected_prs: none\n"
+                    "summary: Verified all unit tests, invariants, and diff checks for release.\n"
+                    "```"
+                )
+        payloads = (
+            r'<span data-v="{\u0022approved\u0022\u003a false}">ok</span>',
+            r'<span data-v="{\u0022verdict\u0022\u003a\u0022\u0052EJECT\u0022}">ok</span>',
+        )
+        for payload in payloads:
+            with self.subTest(r32_html_attr_unicode_json=payload):
+                parsed, reason = ra.parse_owner_approval_tristate(
+                    f"{payload}\n{fenced_a}",
+                    expected_owner="A",
+                    expected_sha=SHA_HEAD,
+                    expected_session_id=SID_1,
+                    require_expected_session_id=True,
+                )
+                self.assertEqual(
+                    parsed.verdict,
+                    "UNKNOWN",
+                    f"Expected UNKNOWN for {payload!r}, got {parsed.verdict} ({reason})",
+                )
+                self.assertTrue(parsed.is_bug)
+                self.assertEqual(parsed.bug_code, "conflicting_verdict_declaration")
+
 if __name__ == "__main__":
     unittest.main()

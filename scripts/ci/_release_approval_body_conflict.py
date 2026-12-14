@@ -171,11 +171,12 @@ _OWNER_BODY_CONFLICT_RE = _OwnerBodyConflictMatcher()
 
 
 def _html_attr_span_has_conflict(span: str) -> bool:
-    if ":" in span or "：" in span:
+    if ":" in span or "：" in span or "\\u" in span:
         decoded = _decode_json_unicode_escapes(span) if "\\u" in span else span
-        if (
+        if (":" in decoded or "：" in decoded) and (
             _UNANCHORED_VERDICT_CONFLICT_RE.search(decoded) is not None
             or _UNCLOSED_TAG_JSON_CONFLICT_RE.search(decoded) is not None
+            or _OWNER_JSON_CONFLICT_RE.search(decoded) is not None
         ):
             return True
     return _OWNER_PHRASE_HINT_RE.search(span) is not None or _HTML_ATTR_DENY_PHRASE_RE.search(span) is not None
@@ -754,7 +755,7 @@ def has_outside_body_rejection_conflict(outside_text: str) -> bool:
             any(k in low_out for k in _CONFLICT_PREFILTER_KEYWORDS_LOWER)
             or "false" in low_out
             or "true" in low_out
-            or "\\u" in outside_text
+            or "\\u" in low_out
             or "&" in outside_text
             or not outside_text.isascii()
         ):
