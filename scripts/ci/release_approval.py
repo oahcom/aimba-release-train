@@ -122,10 +122,10 @@ try:
         _OWNER_BODY_CONFLICT_RE, _TRAILING_FENCED_APPROVAL_RE, _has_owner_body_conflict, _summary_has_body_conflict,
         VERDICT_APPROVE, VERDICT_CLASSIFICATION_APPROVED, VERDICT_CLASSIFICATION_BUG,
         VERDICT_CLASSIFICATION_BUSINESS_REJECT, VERDICT_REJECT, VERDICT_UNKNOWN,
-        _approval_match_kv_end, _extract_eleven_questions_prefix,
+        _approval_match_kv_end, _extract_eleven_questions_prefix, _has_outside_backtick_verdict_line_conflict,
         approval_decision_result_fields, block_targets_owner_sha, build_unknown_bug_diagnostic,
         classify_unknown_bug_code, classify_verdict, filter_target_approval_matches,
-        format_approval_blocking_reason, verify_all_owner_approvals,
+        format_approval_blocking_reason, has_outside_body_rejection_conflict, verify_all_owner_approvals,
     )
 except ImportError:
     from _release_approval_verdict import (  # type: ignore[no-redef]
@@ -136,10 +136,10 @@ except ImportError:
         _OWNER_BODY_CONFLICT_RE, _TRAILING_FENCED_APPROVAL_RE, _has_owner_body_conflict, _summary_has_body_conflict,
         VERDICT_APPROVE, VERDICT_CLASSIFICATION_APPROVED, VERDICT_CLASSIFICATION_BUG,
         VERDICT_CLASSIFICATION_BUSINESS_REJECT, VERDICT_REJECT, VERDICT_UNKNOWN,
-        _approval_match_kv_end, _extract_eleven_questions_prefix,
+        _approval_match_kv_end, _extract_eleven_questions_prefix, _has_outside_backtick_verdict_line_conflict,
         approval_decision_result_fields, block_targets_owner_sha, build_unknown_bug_diagnostic,
         classify_unknown_bug_code, classify_verdict, filter_target_approval_matches,
-        format_approval_blocking_reason, verify_all_owner_approvals,
+        format_approval_blocking_reason, has_outside_body_rejection_conflict, verify_all_owner_approvals,
     )
 
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent / "config" / "release-owners.json"
@@ -750,10 +750,10 @@ def _parse_owner_approval_with_code(
         inner_outside = APPROVAL_BLOCK_RE.sub("", tf_match.group("inner")) if used_trailing_fence and tf_match is not None else ""
         block_conflict_scan = strip_code_for_conflict_scan(block_outside, strip_block_markdown=False)
         if (
-            _has_owner_body_conflict(outside_text)
-            or _has_owner_body_conflict(inner_outside)
-            or _has_owner_body_conflict(block_outside, line_only=True)
-            or _has_owner_body_conflict(block_conflict_scan)
+            has_outside_body_rejection_conflict(outside_text)
+            or has_outside_body_rejection_conflict(inner_outside)
+            or _has_outside_backtick_verdict_line_conflict(block_outside)
+            or has_outside_body_rejection_conflict(block_conflict_scan)
         ):
             return None, f"Owner {expected_owner}: conflicting rejection phrase in authoritative body", BUG_CODE_CONFLICTING_VERDICT
     if require_eleven_questions:
