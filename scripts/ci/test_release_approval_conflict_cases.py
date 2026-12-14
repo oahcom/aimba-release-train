@@ -450,15 +450,21 @@ class ReleaseApprovalConflictCasesTestCase(unittest.TestCase):
                 self.assertIsNone(decision)
                 self.assertIn("conflicting rejection", reason)
 
-        # Benign non-candidate meta-report phrases remain exempted
-        self.assertFalse(
+        # Unlisted targets with `we cannot approve` must fail closed under narrow whitelist
+        self.assertTrue(
             ra.has_outside_body_rejection_conflict(
                 "Q3: Verified that we cannot approve fake-sub-check."
             )
         )
+        # Narrow-whitelist technical bad-input system description remains exempted
+        self.assertFalse(
+            ra.has_outside_body_rejection_conflict(
+                "Q3: Verified that we reject stale head SHAs."
+            )
+        )
 
     def test_p2_460kb_repeated_meta_prefix_linear_time(self) -> None:
-        payload = "Verified that we cannot approve fake-sub-check. " * 10000
+        payload = "Verified that we reject stale head SHAs. " * 10000
         t0 = time.perf_counter()
         res = ra.has_outside_body_rejection_conflict(payload)
         elapsed = time.perf_counter() - t0
@@ -630,7 +636,7 @@ class ReleaseApprovalConflictCasesTestCase(unittest.TestCase):
                 self.assertIn("conflicting rejection phrase", reason)
 
         # 104KB linear-time complexity guard
-        payload_104k = "Verified that we reject x " * 4000
+        payload_104k = "Verified that we reject invalid inputs. " * 2600
         t0 = time.perf_counter()
         res_104k = ra.has_outside_body_rejection_conflict(payload_104k)
         elapsed_104k = time.perf_counter() - t0
@@ -730,6 +736,130 @@ class ReleaseApprovalConflictCasesTestCase(unittest.TestCase):
             ("benign_unknown_summary", _block(summary="<foo>Verified</foo> PR #296; all checks pass.")),
         ):
             with self.subTest(case=label):
+                parsed_ok, reason_ok = ra.parse_owner_approval(
+                    body, expected_owner="K", expected_sha=SHA,
+                    expected_session_id=sid, require_expected_session_id=True,
+                )
+                self.assertIsNotNone(parsed_ok, f"Benign case wrongly blocked ({label}): {reason_ok}")
+                assert parsed_ok is not None
+                self.assertEqual(parsed_ok.verdict, "APPROVE")
+
+
+    def test_p1_fail_closed_meta_whitelist_backtick_colon_value_and_unknown_tag_bt_e2e(self) -> None:
+        sid = "66666666-7777-4888-8999-aaaaaaaaaaaa"
+
+        def _block(outside: str = "", summary: str = "Verified PR #296; all checks pass.", extra: str = "") -> str:
+            extra_part = f"{extra}\n" if extra else ""
+            return (
+                f"{outside}\n"
+                "AIMBA_RELEASE_APPROVAL:\n"
+                "owner: K\n"
+                f"release_sha: {SHA}\n"
+                f"session_id: {sid}\n"
+                "verdict: APPROVE\n"
+                "rejected_prs: none\n"
+                f"summary: {summary}\n"
+                f"{extra_part}"
+            )
+
+        def _trailing_fence(inner_extra: str) -> str:
+            return (
+                "```yaml\n"
+                "AIMBA_RELEASE_APPROVAL:\n"
+                "owner: K\n"
+                f"release_sha: {SHA}\n"
+                f"session_id: {sid}\n"
+                "verdict: APPROVE\n"
+                "rejected_prs: none\n"
+                "summary: Verified PR #296; all checks pass.\n"
+                f"\n{inner_extra}\n"
+                "```\n"
+            )
+
+        # P1-1: 8/8 first-person explicit rejections under meta-reporting prefixes MUST fail closed
+        p1_1_cases = (
+            ("noted_i_cannot_p0", "Noted: I cannot approve with open P0 issues."),
+            ("confirmed_i_cannot_sec", "Confirmed: I cannot approve for security reasons."),
+            ("reported_i_req_changes", "Reported: I request changes on the auth middleware."),
+            ("stated_i_reject_p0", "Stated: I reject with unresolved P0 blockers."),
+            ("verified_that_i_reject_changes", "Verified that I reject the changes"),
+            ("confirmed_that_i_cannot_all_prs", "Confirmed that I cannot approve all PRs in this train"),
+            ("confirmed_that_i_cannot_our_release", "Confirmed that I cannot approve our release"),
+            ("verified_that_i_reject_stale", "Verified that I reject stale SHAs in unit tests."),
+            ("verified_that_we_req_changes", "Verified that we request changes on the auth middleware."),
+            ("verified_that_we_veto", "Verified that we veto invalid deployments."),
+            ("verified_that_we_reject_changes", "Verified that we reject the changes."),
+        )
+        for label, bad_line in p1_1_cases:
+            with self.subTest(p1_1=label):
+                self.assertTrue(ra.has_outside_body_rejection_conflict(bad_line))
+                for slot, body in (
+                    ("body", _block(outside=bad_line)),
+                    ("summary", _block(summary=bad_line)),
+                    ("extra", _block(extra=f"- {bad_line}")),
+                ):
+                    parsed, reason = ra.parse_owner_approval(
+                        body, expected_owner="K", expected_sha=SHA,
+                        expected_session_id=sid, require_expected_session_id=True,
+                    )
+                    self.assertIsNone(parsed, f"Expected fail-closed for {label} in {slot}")
+                    self.assertIn("conflicting rejection phrase", reason)
+
+        # P1-2: colon-bearing backtick value slots MUST fail closed in body, summary, extra_lines, trailing fence
+        p1_2_cases = (
+            ("verdict_colon_bt", "Verdict: `REJECT: critical bug found`"),
+            ("final_verdict_colon_bt", "Final Verdict: `REQUEST_CHANGES: fix P0`"),
+            ("decision_colon_bt", "Decision: `DO_NOT_MERGE: broken`"),
+            ("zh_verdict_colon_bt", "最终裁决：`拒绝：存在P0漏洞`"),
+            ("both_bt_colon_val", "`Verdict`: `REJECT: critical bug found`"),
+            ("colon_in_label_bt_val", "`Verdict:` `REJECT: critical bug found`"),
+            ("status_colon_bt", "Status: `BLOCKED: waiting on fix`"),
+        )
+        for label, bad_line in p1_2_cases:
+            with self.subTest(p1_2=label):
+                self.assertTrue(ra.has_outside_body_rejection_conflict(bad_line))
+                for slot, body in (
+                    ("body", _block(outside=bad_line)),
+                    ("summary", _block(summary=bad_line)),
+                    ("extra", _block(extra=f"- {bad_line}")),
+                    ("trailing_fence", _trailing_fence(f"- {bad_line}")),
+                ):
+                    parsed, reason = ra.parse_owner_approval(
+                        body, expected_owner="K", expected_sha=SHA,
+                        expected_session_id=sid, require_expected_session_id=True,
+                    )
+                    self.assertIsNone(parsed, f"Expected fail-closed for {label} in {slot}")
+                    self.assertIn("conflicting rejection phrase", reason)
+
+        # P1-3: unknown HTML tag + backtick split symmetry MUST fail closed in body, summary, extra_lines, trailing fence
+        p1_3_cases = (
+            ("unknown_tag_bt_final_verdict", "`Final`<x>`Verdict`: `REJECT`"),
+            ("unknown_tag_bt_colon_val", "`Final`<x>`Verdict`: `REJECT: critical bug`"),
+            ("unknown_tag_bt_hold", "`Final`<custom>`Verdict`: `HOLD`"),
+        )
+        for label, bad_line in p1_3_cases:
+            with self.subTest(p1_3=label):
+                self.assertTrue(ra.has_outside_body_rejection_conflict(bad_line))
+                for slot, body in (
+                    ("body", _block(outside=bad_line)),
+                    ("summary", _block(summary=bad_line)),
+                    ("extra", _block(extra=f"- {bad_line}")),
+                    ("trailing_fence", _trailing_fence(bad_line)),
+                ):
+                    parsed, reason = ra.parse_owner_approval(
+                        body, expected_owner="K", expected_sha=SHA,
+                        expected_session_id=sid, require_expected_session_id=True,
+                    )
+                    self.assertIsNone(parsed, f"Expected fail-closed for {label} in {slot}")
+                    self.assertIn("conflicting rejection phrase", reason)
+
+        # Benign controls MUST remain APPROVE
+        for label, body in (
+            ("benign_prose_bt_literal", _block(outside="Checked that `Verdict: REJECT` is handled")),
+            ("benign_we_reject_stale", _block(outside="Q3: Verified that we reject stale SHAs in unit tests.")),
+            ("benign_we_block_bad", _block(outside="Q4: Confirmed that we block bad inputs in middleware.")),
+        ):
+            with self.subTest(benign=label):
                 parsed_ok, reason_ok = ra.parse_owner_approval(
                     body, expected_owner="K", expected_sha=SHA,
                     expected_session_id=sid, require_expected_session_id=True,

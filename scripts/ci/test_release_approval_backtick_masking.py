@@ -346,12 +346,12 @@ class ConflictScanBacktickMaskingTests(unittest.TestCase):
         sid = "s-p1-followup-hardening"
         q_lines = "\n".join(f"Q{i}: Verified PR #4187 diff and tests." for i in range(1, 12))
 
-        # Non-hardcoded benign Q1-Q11 meta descriptions (no stale sha / invalid input) MUST NOT false-positive
+        # Benign Q1-Q11 system-behavior meta descriptions (narrow whitelist on `we reject/block`) MUST NOT false-positive
         for benign_line in (
-            "Q3: Verified that we cannot approve unverified commits.",
-            "Q4: Confirmed that we do not approve unsigned artifacts.",
+            "Q3: Verified that we reject stale SHAs in unit tests.",
+            "Q4: Confirmed that we block invalid inputs in middleware.",
             "Q6: Noted that we reject unauthenticated requests in middleware.",
-            "Q2: Checked that when tests fail, we cannot approve unverified commits.",
+            "Q2: Checked that when tests fail, we reject malformed payloads.",
         ):
             with self.subTest(benign_line=benign_line):
                 self.assertFalse(ra.has_outside_body_rejection_conflict(benign_line))
@@ -441,8 +441,13 @@ class ConflictScanBacktickMaskingTests(unittest.TestCase):
             ("repeated_verified_non_candidate", ("verified " * 10000) + "I cannot approve unverified commits", True),
             ("repeated_non_verb_that_tail", ("checked_not " * 10000) + "that I cannot approve unverified commits", True),
             (
-                "repeated_verified_that_benign",
+                "repeated_verified_that_i_cannot_fail_closed",
                 ("verified " * 10000) + "that I cannot approve unverified commits",
+                True,
+            ),
+            (
+                "repeated_verified_that_we_reject_benign",
+                ("verified " * 10000) + "that we reject invalid inputs",
                 False,
             ),
         ):
@@ -493,10 +498,10 @@ class ConflictScanBacktickMaskingTests(unittest.TestCase):
                 self.assertIsNone(parsed_bad)
                 self.assertIn("conflicting rejection phrase", reason_bad)
 
-        # Benign meta descriptions remain non-conflicting
+        # Benign narrow-whitelist system-behavior meta descriptions remain non-conflicting
         for benign_line in (
-            "Q3: Verified that we cannot approve unverified commits.",
-            "Q4: Confirmed that we do not approve unsigned artifacts.",
+            "Q3: Verified that we reject stale SHAs in unit tests.",
+            "Q4: Confirmed that we block unsigned artifacts in gate tests.",
             "Q5: Noted that we reject unauthenticated requests in middleware.",
         ):
             with self.subTest(benign_meta=benign_line):
@@ -600,8 +605,8 @@ class ConflictScanBacktickMaskingTests(unittest.TestCase):
                 self.assertIsNone(parsed_bad)
                 self.assertIn("conflicting rejection phrase", reason_bad)
 
-        # Benign policy meta description remains non-conflicting
-        benign_policy = "Q3: Verified that we cannot approve unverified commits."
+        # Benign narrow-whitelist system-behavior meta description remains non-conflicting
+        benign_policy = "Q3: Verified that we reject stale head SHAs."
         self.assertFalse(ra.has_outside_body_rejection_conflict(benign_policy))
 
         # P2-1: inline backtick code literals inside natural-language summaries and Q1-Q11 reviews do not false-positive

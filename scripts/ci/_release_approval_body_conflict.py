@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Linear-time outside-body rejection conflict scanner and normalizer for owner approvals.
+"""Linear-time outside-body rejection conflict scanner for owner approvals.
 
 Extracted from `scripts/ci/_release_approval_verdict.py` to keep both modules
 concise and well below maintainability line caps while preserving the full
@@ -8,22 +8,38 @@ re-export contract from `_release_approval_verdict.py`.
 
 from __future__ import annotations
 
-import html
 import re
 import unicodedata
-from typing import Any
 
 try:
-    from scripts.ci.release_train_eleven_questions import (
-        _LINE_BREAK_RE,
-        _find_html_tag_end,
-        strip_code_for_conflict_scan,
+    from scripts.ci.release_train_eleven_questions import strip_code_for_conflict_scan
+    from scripts.ci._release_approval_text_norm import (
+        _RE_IGNORECASE_FOLD,
+        _SAFE_HTML_INLINE_TAG_START_RE,
+        _VERDICT_LABEL_RE,
+        _iter_html_normalized_variants,
+        _normalize_clause,
+        _normalize_conflict_text,
+        _strip_markdown_emphasis,
+        _strip_outside_line_prefix,
+        _strip_outside_line_prefix_with_meta,
+        _strip_safe_html_inline_tags,
+        _unwrap_non_colon_backtick_spans,
     )
 except ImportError:
-    from release_train_eleven_questions import (  # type: ignore[no-redef]
-        _LINE_BREAK_RE,
-        _find_html_tag_end,
-        strip_code_for_conflict_scan,
+    from release_train_eleven_questions import strip_code_for_conflict_scan  # type: ignore[no-redef]
+    from _release_approval_text_norm import (  # type: ignore[no-redef]
+        _RE_IGNORECASE_FOLD,
+        _SAFE_HTML_INLINE_TAG_START_RE,
+        _VERDICT_LABEL_RE,
+        _iter_html_normalized_variants,
+        _normalize_clause,
+        _normalize_conflict_text,
+        _strip_markdown_emphasis,
+        _strip_outside_line_prefix,
+        _strip_outside_line_prefix_with_meta,
+        _strip_safe_html_inline_tags,
+        _unwrap_non_colon_backtick_spans,
     )
 
 _HWS = r"[^\S\r\n\x0b\x0c\x1c-\x1f\x85\u2028\u2029]"
@@ -68,41 +84,18 @@ _VERDICT_LINE_KEYWORDS_LOWER = (
     "nack", "hold", "block", "fail", "deny", "denied", "veto", "decline", "abort", "false",
 )
 _PHRASE_HINT_KEYWORDS_LOWER = ("approve", "changes", "do_not_merge", "不予", "不能批准", "拒绝合入", "驳回发布")
-_RE_IGNORECASE_FOLD = str.maketrans({"\u0130": "i", "\u0131": "i", "\u017f": "s", "\u212a": "k"})
-_EXTRA_INVISIBLE_CHARS = frozenset("\u115f\u1160\u3164\uffa0")
-_HTML_CELL_TAGS = frozenset({"td", "th"})
-_HTML_BLOCK_TAGS = frozenset({
-    "br", "p", "div", "li", "h1", "h2", "h3", "h4", "h5", "h6",
-    "tr", "table", "ul", "ol", "blockquote", "pre", "section", "article",
-    "hr", "thead", "tbody", "tfoot", "dl", "dt", "dd", "header", "footer",
-    "main", "nav", "aside", "figure", "figcaption",
-})
-_SAFE_HTML_INLINE_TAG_START_RE = re.compile(
-    r"</?(b|strong|em|i|u|s|strike|del|ins|span|font|mark|small|big|sub|sup|kbd|samp|var|cite|q|abbr|a"
-    r"|td|th"
-    r"|br|wbr|p|div|li|h[1-6]|tr|table|ul|ol|blockquote|pre|section|article"
-    r"|hr|thead|tbody|tfoot|dl|dt|dd|header|footer|main|nav|aside|figure|figcaption)(?=[\s/>])",
-    re.IGNORECASE,
+_CONFLICT_PREFILTER_KEYWORDS_LOWER = (
+    "reject", "changes", "do_not_merge", "nack", "hold", "block", "fail",
+    "deny", "denied", "declin", "abort", "approv", "veto",
+    "批准", "通过", "合入", "驳回", "拒绝",
 )
-_ANY_HTML_TAG_START_RE = re.compile(r"</?([a-zA-Z][a-zA-Z0-9-]*)(?=[\s/>])")
-_HTML_INLINE_TAGS = frozenset({
-    "b", "strong", "em", "i", "u", "s", "strike", "del", "ins", "span", "font", "mark",
-    "small", "big", "sub", "sup", "kbd", "samp", "var", "cite", "q", "abbr", "a", "wbr",
-})
-_KNOWN_HTML_TAGS = _HTML_INLINE_TAGS | _HTML_BLOCK_TAGS | _HTML_CELL_TAGS
-_HOMOGLYPH_TRANS = str.maketrans({
-    "\u0410": "A", "\u0412": "B", "\u0421": "C", "\u0415": "E", "\u041d": "H", "\u0406": "I", "\u0408": "J",
-    "\u041a": "K", "\u041c": "M", "\u041e": "O", "\u0420": "P", "\u0405": "S", "\u0422": "T", "\u0425": "X", "\u0423": "Y",
-    "\u0430": "a", "\u0432": "b", "\u0441": "c", "\u0501": "d", "\u0435": "e", "\u0455": "s", "\u0456": "i", "\u0458": "j",
-    "\u043a": "k", "\u043c": "m", "\u043e": "o", "\u0440": "p", "\u051b": "q", "\u0442": "t", "\u0443": "y", "\u0445": "x",
-    "\u051d": "w", "\u04bb": "h", "\u04cf": "l",
-    "\u0391": "A", "\u0392": "B", "\u0395": "E", "\u0396": "Z", "\u0397": "H", "\u0399": "I", "\u039a": "K", "\u039c": "M",
-    "\u039d": "N", "\u039f": "O", "\u03a1": "P", "\u03a4": "T", "\u03a5": "Y", "\u03a7": "X",
-    "\u03b1": "a", "\u03b9": "i", "\u03ba": "k", "\u03bd": "v", "\u03bf": "o", "\u03c1": "p", "\u03c5": "u",
-    "\u017f": "s", "\u0130": "I", "\u0131": "i", "\u212a": "K",
-    "\u0589": ":", "\u02d0": ":", "\u2236": ":", "\ufe55": ":",
-    "\u2010": "-", "\u2011": "-", "\u2012": "-", "\u2013": "-", "\u2014": "-", "\u2212": "-",
-})
+
+
+def _has_conflict_prefilter_hit(text: str) -> bool:
+    if not text:
+        return False
+    lowered = text.lower() if text.isascii() else text.translate(_RE_IGNORECASE_FOLD).lower()
+    return any(k in lowered for k in _CONFLICT_PREFILTER_KEYWORDS_LOWER)
 
 
 class _OwnerBodyConflictMatcher:
@@ -110,7 +103,7 @@ class _OwnerBodyConflictMatcher:
         if not text:
             return None
         has_colon = ":" in text or "：" in text
-        lowered = text.translate(_RE_IGNORECASE_FOLD).lower()
+        lowered = text.lower() if text.isascii() else text.translate(_RE_IGNORECASE_FOLD).lower()
         if has_colon:
             if any(k in lowered for k in _VERDICT_LINE_KEYWORDS_LOWER):
                 m = _OWNER_VERDICT_LINE_CONFLICT_RE.search(text)
@@ -129,71 +122,8 @@ class _OwnerBodyConflictMatcher:
 _OWNER_BODY_CONFLICT_RE = _OwnerBodyConflictMatcher()
 
 
-def _has_unknown_html_tag(text: str) -> bool:
-    return "<" in text and any(m.group(1).lower() not in _KNOWN_HTML_TAGS for m in _ANY_HTML_TAG_START_RE.finditer(text))
-
-
-def _strip_html_tags_core(
-    text: str, *, block_replacement: str = "\n", strip_unknown: bool = False, unknown_replacement: str = ""
-) -> tuple[str, bool, bool]:
-    """Strip HTML tags using quote-aware O(N) scanning; return (text, saw_block, saw_unknown)."""
-    tag_re = _ANY_HTML_TAG_START_RE if strip_unknown else _SAFE_HTML_INLINE_TAG_START_RE
-    out: list[str] = []
-    pos = last = 0
-    next_gt = -2
-    memo: list[Any] = [-2, -2, set(), -2]
-    saw_block = False
-    while True:
-        m = tag_re.search(text, pos)
-        if m is None:
-            break
-        tag_end, next_gt = _find_html_tag_end(text, m.end(), next_gt, memo=memo)
-        if tag_end == -1:
-            if next_gt == -1:
-                break
-            nl = text.find("\n", m.end(), next_gt)
-            pos = nl + 1 if nl != -1 else m.end()
-            continue
-        out.append(text[last:m.start()])
-        tag = m.group(1).lower()
-        if tag in _HTML_BLOCK_TAGS:
-            saw_block = True
-            out.append(block_replacement)
-        elif tag in _HTML_CELL_TAGS:
-            out.append(" ")
-        elif strip_unknown and tag not in _HTML_INLINE_TAGS and unknown_replacement:
-            out.append(unknown_replacement)
-        last = pos = tag_end + 1
-    result = text if last == 0 else "".join((*out, text[last:]))
-    return result, saw_block, (False if strip_unknown else _has_unknown_html_tag(result))
-
-
-def _strip_safe_html_inline_tags(text: str, *, block_replacement: str = "\n", strip_unknown: bool = False, unknown_replacement: str = "") -> str:
-    """Strip HTML tags using quote-aware O(N) scanning."""
-    return _strip_html_tags_core(text, block_replacement=block_replacement, strip_unknown=strip_unknown, unknown_replacement=unknown_replacement)[0]
-
-
-def _normalize_pre_html(text: str) -> str:
-    """Normalize HTML entities, line breaks, NFKD + Mn/Me/Mc/Cf invisible chars, and homoglyphs."""
-    if "&" in text:
-        text = html.unescape(text)
-    if text.isascii():
-        return _LINE_BREAK_RE.sub("\n", text) if _ASCII_NON_LF_LB_RE.search(text) is not None else text
-    norm = _LINE_BREAK_RE.sub("\n", text)
-    return "".join(
-        ch for ch in unicodedata.normalize("NFKD", norm)
-        if ch not in _EXTRA_INVISIBLE_CHARS and unicodedata.category(ch) not in ("Mn", "Me", "Mc", "Cf")
-    ).translate(_HOMOGLYPH_TRANS)
-
-
-def _normalize_conflict_text(text: str) -> str:
-    """Normalize line breaks, NFKD + Mn/Me/Mc/Cf invisible chars, homoglyphs, and safe inline HTML tags."""
-    norm = _normalize_pre_html(text)
-    return _strip_safe_html_inline_tags(norm) if "<" in norm else norm
-
-
 def _has_unclosed_html_tag_conflict(norm: str, *, line_only: bool) -> bool:
-    lowered = norm.translate(_RE_IGNORECASE_FOLD).lower()
+    lowered = norm.lower() if norm.isascii() else norm.translate(_RE_IGNORECASE_FOLD).lower()
     check_verdict = (":" in norm or "：" in norm) and any(k in lowered for k in _VERDICT_LINE_KEYWORDS_LOWER)
     check_phrase = not line_only and any(k in lowered for k in _PHRASE_HINT_KEYWORDS_LOWER)
     if not check_verdict and not check_phrase:
@@ -251,35 +181,11 @@ _ZH_LINE_LEAD_IN_RE = (
     rf"{_ZH_ADVERB_NO_LEAD_WS_RE}"
 )
 
-_LEADING_MARKERS_RE = re.compile(r"[ \t#>+~\u2022\u25e6\u25aa\u25ab\u25cf\u25cb\u2023\u2043\u25b8\u25b9\u25c6\u25c7-]+")
-_ORDERED_LIST_PREFIX_RE = re.compile(r"(?:[\(\（]\d+[\)\）][ \t]*|\d+[.)][ \t]+)")
-_TASK_BOX_PREFIX_RE = re.compile(r"\[[ xX]\][ \t]*")
-_QUESTION_PREFIX_RE = re.compile(r"Q\d{1,2}(?:[ \t]*[:：.)][ \t]*|[ \t]+)", re.IGNORECASE)
-_FAST_PREFIX_RUN_RE = re.compile(
-    r"(?:[ \t#>+~\u2022\u25e6\u25aa\u25ab\u25cf\u25cb\u2023\u2043\u25b8\u25b9\u25c6\u25c7-]+"
-    r"|\[[ xX]\]|[\(\（]\d+[\)\）]|\d+[.)][ \t])+"
-)
-_FAST_Q_PREFIX_RUN_RE = re.compile(r"(?:Q\d{1,2}(?:[ \t]*[:：.)][ \t]*|[ \t]+))+", re.IGNORECASE)
-_ASCII_NON_LF_LB_RE = re.compile(r"[\r\x0b\x0c\x1c-\x1f]")
-_WRAPPED_LABEL_PREFIX_RE = re.compile(r"[\(\（\[【]([^\)\）\]】]{1,40})[\)\）\]】]([ \t]*[:：])")
-_EMPHASIS_RUN_RE = re.compile(r"[_*~]+")
 _NON_COLON_CLAUSE_SPLIT_RE = re.compile(r"[,，;；.。!！?？—–]|(?<=[ \t])-(?=[ \t])")
 _NON_COLON_CLAUSE_CAP_RE = re.compile(r"([,，;；.。!！?？—–]|(?<=[ \t])-(?=[ \t]))")
 _COMMA_SEP_RE = re.compile(r"^[,，]$")
 _COLON_SPLIT_RE = re.compile(r"[:：]")
-_BRACKET_PAIRS = (("(", ")"), ("（", "）"), ("[", "]"), ("【", "】"), ('"', '"'), ("'", "'"), ("“", "”"), ("‘", "’"))
-_LEADING_BRACKETS = "(\uFF08[\u3010\"'“‘"
-_TRAILING_BRACKETS = ")\uFF09]\u3011\"'”’"
 
-_VERDICT_LABEL_RE = (
-    r"(?:(?:overall|final|release|review|approval|my|owner|official|preliminary|current|gate)[ \t_-]+)?"
-    r"(?:verdict|decision|conclusion|outcome|recommendation)"
-    r"|(?:overall|final|release|review|approval|my|owner|official|preliminary|current|gate)[ \t_-]+status"
-    r"|owner[ \t]+[a-k]"
-    r"|最终裁决|最终结论|总体裁决|总体结论|整体裁决|整体结论|当前裁决|当前结论"
-    r"|本人裁决|本人结论|审批裁决|审批结论|审批意见|审批决定|评审结论"
-    r"|(?:最终|总体|整体|当前|审批|评审|门禁)状态|裁决|结论"
-)
 _QUOTE_OR_BRACKET_OPEN_RE = r"[\"'“‘(\（\[【]?[ \t]*"
 _LABEL_REJECT_VALUE_RE = (
     rf"(?:(?:{_REJECT_STATUS_EXTENDED_TOKENS_RE}|{_EN_DENY_APPROVAL_PHRASES_RE})\b"
@@ -325,25 +231,18 @@ _EN_FIRST_PERSON_REJECT_BODY_RE = (
     r"(?:unable[ \t]+to[ \t]+(?:explicitly[ \t]+)?approve|not[ \t]+approving|rejecting|vetoing|blocking|requesting[ \t]+changes))\b"
 )
 _EN_FIRST_PERSON_REJECT_SEARCH_RE = re.compile(_EN_FIRST_PERSON_REJECT_BODY_RE, re.IGNORECASE)
-_EN_CANDIDATE_MODIFIER_RE = (
-    r"(?:(?:current|candidate|proposed|pending|target|above|incoming|latest|upcoming|active|new|final)[ \t]+)"
+_EN_META_EXEMPT_WE_SYSTEM_VERB_RE = re.compile(
+    r"^we(?:[ \t]+(?:(?:still|currently|hereby|formally|explicitly|unfortunately|regretfully)[ \t]+)?(?:(?:will|must)[ \t]+)?(?:reject|block)"
+    r"|(?:[ \t]+are|['’]re)[ \t]+(?:(?:still|currently)[ \t]+)?(?:rejecting|blocking))$",
+    re.IGNORECASE,
 )
-_EN_CANDIDATE_NOUN_SG_RE = (
-    r"(?:pr\b|pull[ \t]+request\b|release\b|change\b|patch\b|commit\b|merge\b|fix\b|diff\b|version\b|batch\b|candidate\b|submission\b|branch\b)"
-)
-_EN_CANDIDATE_NOUN_PL_RE = (
-    r"(?:prs\b|pull[ \t]+requests\b|releases\b|changes\b|patches\b|commits\b|merges\b|fixes\b|diffs\b|versions\b|batches\b|candidates\b|submissions\b|branches\b)"
-)
-_EN_CANDIDATE_TARGET_RE = re.compile(
-    r"[ \t]*(?:(?:merging|shipping|landing|releasing|accepting)[ \t]+)?"
-    r"(?:"
-    r"$|[.!?;,。！？；，:：—–-]"
-    rf"|(?:(?:this|the|that)[ \t]+)?{_EN_CANDIDATE_MODIFIER_RE}?{_EN_CANDIDATE_NOUN_SG_RE}"
-    rf"|(?:(?:any|all|either|neither)[ \t]+of[ \t]+)?(?:these|those)[ \t]+{_EN_CANDIDATE_MODIFIER_RE}?{_EN_CANDIDATE_NOUN_PL_RE}"
-    r"|(?:any|all|either|neither)[ \t]+of[ \t]+(?:these|those)(?=$|[\s.,;:!?。！？；，:：—–\-\)\）\]】])"
-    r"|(?:this|that|the[ \t]+(?:above|foregoing|same)|above|foregoing)(?=$|[\s.,;:!?。！？；，:：—–\-\)\）\]】])"
-    r"|it\b|#\d+\b|as[- \t]+is\b|without\b|until\b|due[ \t]+to\b|because\b|now\b|yet\b"
-    r"|for[ \t]+(?:this|the|these|those|now)\b"
+_EN_META_EXEMPT_WE_STALE_APPROVE_RE = re.compile(r"^we[ \t]+cannot[ \t]+approve$", re.IGNORECASE)
+_EN_META_SAFE_STALE_SHA_RE = re.compile(r"[ \t]+stale[ \t]+(?:head[ \t]+)?shas?\b", re.IGNORECASE)
+_EN_META_SAFE_TECH_OBJECT_RE = re.compile(
+    r"[ \t]+(?:"
+    r"stale[ \t]+(?:head[ \t]+)?shas?\b"
+    r"|(?:invalid|malformed|bad|unauthenticated|unsigned|corrupt(?:ed)?)[ \t]+"
+    r"(?:inputs?|payloads?|requests?|tokens?|signatures?|artifacts?|shas?|headers?|fields?|blocks?)\b"
     r")",
     re.IGNORECASE,
 )
@@ -360,10 +259,6 @@ _EN_FIRST_PERSON_PREFIX_EXCLUDE_RE = re.compile(r"\b(?:for[ \t]+example|hypothet
 _EN_PRECEDING_CONDITIONAL_RE = re.compile(
     r"^(?:(?:(?:checked|verified|confirmed|noted|observed|ensured|assuming)[ \t]+)?(?:that[ \t]+)?)"
     r"(?:if|when|whenever)\b",
-    re.IGNORECASE,
-)
-_CONFLICT_LINE_PREFILTER_RE = re.compile(
-    r"reject|accept_with_changes|changes_requested|request(?:ing|ed|s)?[ \t_-]+changes|do_not_merge|nack|hold|block|fail|deny|denied|declin|abort|approv|veto|批准|通过|合入|驳回|拒绝",
     re.IGNORECASE,
 )
 _EN_SUBJECT_REJECT_RE = re.compile(
@@ -407,122 +302,6 @@ _LINE_EXPLICIT_REJECT_RE = re.compile(
 )
 
 
-def _strip_markdown_emphasis(text: str) -> str:
-    """Strip Markdown '*'/'_'/'~' emphasis markers in O(N) time while preserving ASCII snake_case."""
-    if "*" not in text and "_" not in text and "~" not in text:
-        return text
-
-    def _repl(match: re.Match[str]) -> str:
-        tok = match.group(0)
-        if "*" not in tok and "~" not in tok:
-            start, end = match.span()
-            if (
-                start > 0
-                and end < len(text)
-                and text[start - 1].isascii()
-                and text[start - 1].isalnum()
-                and text[end].isascii()
-                and text[end].isalnum()
-            ):
-                return tok
-        return ""
-
-    return _EMPHASIS_RUN_RE.sub(_repl, text)
-
-
-def _strip_outer_brackets(text: str) -> str:
-    """Strip balanced outer brackets and wrapped label prefixes in O(N) time."""
-    s = text.strip(" \t")
-    if not s or (s[0] not in _LEADING_BRACKETS and s[-1] not in _TRAILING_BRACKETS):
-        return s
-    wrapped_unwraps = 0
-    while s:
-        prev = s
-        lo, hi = 0, len(s)
-        while hi - lo >= 2 and (s[lo], s[hi - 1]) in _BRACKET_PAIRS:
-            lo += 1
-            hi -= 1
-            while lo < hi and s[lo] in " \t":
-                lo += 1
-            while lo < hi and s[hi - 1] in " \t":
-                hi -= 1
-        if lo > 0 or hi < len(s):
-            s = s[lo:hi]
-            continue
-        if wrapped_unwraps < 4:
-            m_wrapped = _WRAPPED_LABEL_PREFIX_RE.match(s)
-            if m_wrapped is not None:
-                wrapped_unwraps += 1
-                s = f"{m_wrapped.group(1)}{m_wrapped.group(2)}{s[m_wrapped.end():]}".strip(" \t")
-                continue
-        if s == prev:
-            break
-    return s
-
-
-def _strip_outside_line_prefix(line: str) -> str:
-    """Deterministically strip emphasis, markdown/list/task/question markers, and outer brackets in O(N) time."""
-    s, _ = _strip_outside_line_prefix_with_meta(line)
-    return s
-
-
-def _strip_outside_line_prefix_with_meta(line: str, *, strip_emphasis: bool = True) -> tuple[str, bool]:
-    s = _strip_markdown_emphasis(line) if strip_emphasis else line
-    pos = 0
-    end = len(s)
-    while pos < end and s[pos] in " \t":
-        pos += 1
-    while end > pos and s[end - 1] in " \t":
-        end -= 1
-    has_q_prefix = False
-    wrapped_unwraps = 0
-    while pos < end:
-        prev_pos, prev_end = pos, end
-        m_fast = _FAST_PREFIX_RUN_RE.match(s, pos, end)
-        if m_fast is not None:
-            pos = m_fast.end()
-        if pos >= end:
-            break
-        m_q = _FAST_Q_PREFIX_RUN_RE.match(s, pos, end)
-        if m_q is not None:
-            has_q_prefix = True
-            pos = m_q.end()
-            continue
-        while end - pos >= 2 and (s[pos], s[end - 1]) in _BRACKET_PAIRS:
-            pos += 1
-            end -= 1
-            while pos < end and s[pos] in " \t":
-                pos += 1
-            while end > pos and s[end - 1] in " \t":
-                end -= 1
-        if pos != prev_pos or end != prev_end:
-            continue
-        if wrapped_unwraps < 4 and s[pos] in _LEADING_BRACKETS:
-            m_wrapped = _WRAPPED_LABEL_PREFIX_RE.match(s, pos, end)
-            if m_wrapped is not None:
-                wrapped_unwraps += 1
-                s = f"{m_wrapped.group(1)}{m_wrapped.group(2)}{s[m_wrapped.end():end]}".strip(" \t")
-                pos = 0
-                end = len(s)
-                continue
-        break
-    while pos < end and s[pos] in " \t":
-        pos += 1
-    while end > pos and s[end - 1] in " \t":
-        end -= 1
-    return s[pos:end], has_q_prefix
-
-
-def _normalize_clause(seg: str) -> str:
-    """Normalize a split clause by trimming list/bracket wrappers in O(N) time."""
-    s = _strip_outer_brackets(seg.lstrip(" \t#>-+"))
-    if s and s[0] in _LEADING_BRACKETS:
-        s = s.lstrip(_LEADING_BRACKETS + " \t")
-    if s and s[-1] in _TRAILING_BRACKETS:
-        s = s.rstrip(_TRAILING_BRACKETS + " \t")
-    return _strip_outer_brackets(s)
-
-
 def _has_en_meta_reporting_prefix(clause: str, sent_start: int, start: int, meta_verb_end: int) -> bool:
     """Check in O(1) amortized time whether clause[sent_start:start] ends in a meta-reporting clause."""
     trim_end = start
@@ -549,9 +328,15 @@ def _has_en_meta_reporting_prefix(clause: str, sent_start: int, start: int, meta
 def _is_en_fp_meta_exempt(
     clause: str, sent_start: int, start: int, end: int, meta_verb_end: int, *, has_meta_prefix: bool = False
 ) -> bool:
-    if _EN_CANDIDATE_TARGET_RE.match(clause, end) is not None:
+    """Fail-closed narrow whitelist: never exempt 'I' or approval/veto/request-changes verbs."""
+    if not (has_meta_prefix or _has_en_meta_reporting_prefix(clause, sent_start, start, meta_verb_end)):
         return False
-    return has_meta_prefix or _has_en_meta_reporting_prefix(clause, sent_start, start, meta_verb_end)
+    matched = clause[start:end]
+    if _EN_META_EXEMPT_WE_SYSTEM_VERB_RE.match(matched) is not None:
+        return _EN_META_SAFE_TECH_OBJECT_RE.match(clause, end) is not None
+    if _EN_META_EXEMPT_WE_STALE_APPROVE_RE.match(matched) is not None:
+        return _EN_META_SAFE_STALE_SHA_RE.match(clause, end) is not None
+    return False
 
 
 def _clause_has_subject_rejection(
@@ -686,62 +471,6 @@ def _line_has_verdict_label_conflict(s: str) -> bool:
     return False
 
 
-def _unwrap_non_colon_backtick_spans(line: str) -> str:
-    """Replace colon-bearing inline code spans with space; unwrap other backticks in O(N) time."""
-    n = len(line)
-    runs: list[tuple[int, int]] = []
-    i = 0
-    while i < n:
-        if line[i] == "`":
-            j = i + 1
-            while j < n and line[j] == "`":
-                j += 1
-            runs.append((i, j - i))
-            i = j
-        else:
-            i += 1
-    if not runs:
-        return line
-    by_len: dict[int, list[int]] = {}
-    for idx, (_, length) in enumerate(runs):
-        by_len.setdefault(length, []).append(idx)
-    cursors: dict[int, int] = {length: 0 for length in by_len}
-    out: list[str] = []
-    pos = 0
-    r_idx = 0
-    num_runs = len(runs)
-    while r_idx < num_runs:
-        start, length = runs[r_idx]
-        if start < pos:
-            r_idx += 1
-            continue
-        out.append(line[pos:start])
-        indices = by_len[length]
-        cur = cursors[length]
-        while cur < len(indices) and indices[cur] <= r_idx:
-            cur += 1
-        cursors[length] = cur
-        if cur < len(indices):
-            close_idx = indices[cur]
-            close_start, close_len = runs[close_idx]
-            inner = line[start + length:close_start]
-            stripped_inner = inner.strip()
-            after = close_start + close_len
-            mid_word = (start > 0 and line[start - 1].isalnum()) or (after < n and line[after].isalnum())
-            if not mid_word and len(stripped_inner) >= 3 and (":" in stripped_inner[1:-1] or "：" in stripped_inner[1:-1]):
-                out.append(" ")
-            else:
-                out.append(inner.replace("`", ""))
-            pos = after
-            r_idx = close_idx + 1
-        else:
-            pos = start + length
-            r_idx += 1
-    if pos < n:
-        out.append(line[pos:])
-    return "".join(out)
-
-
 def _line_has_backtick_verdict_conflict(plain_line: str) -> bool:
     """Detect backtick-formatted verdict lines while ignoring inline code literals in prose."""
     s_raw, _ = _strip_outside_line_prefix_with_meta(plain_line, strip_emphasis=False)
@@ -757,7 +486,7 @@ def _line_has_backtick_verdict_conflict(plain_line: str) -> bool:
     if ":" not in unwrapped and "：" not in unwrapped:
         return False
     plain_bt = _strip_markdown_emphasis(unwrapped)
-    if _CONFLICT_LINE_PREFILTER_RE.search(plain_bt) is None:
+    if not _has_conflict_prefilter_hit(plain_bt):
         return False
     s_bt, _ = _strip_outside_line_prefix_with_meta(plain_bt, strip_emphasis=False)
     return bool(s_bt and _line_has_verdict_label_conflict(s_bt))
@@ -771,7 +500,7 @@ def _line_has_outside_rejection_conflict(line: str) -> bool:
     if "`" in plain_line and (":" in plain_line or "：" in plain_line):
         if _line_has_backtick_verdict_conflict(plain_line):
             return True
-    if _CONFLICT_LINE_PREFILTER_RE.search(plain_line) is None:
+    if not _has_conflict_prefilter_hit(plain_line):
         return False
     s, has_q_prefix = _strip_outside_line_prefix_with_meta(plain_line, strip_emphasis=False)
     if not s:
@@ -798,23 +527,6 @@ def _line_has_outside_rejection_conflict(line: str) -> bool:
     return False
 
 
-def _iter_html_normalized_variants(text: str, *, include_spaced_unknown: bool = False):
-    norm_pre = _normalize_pre_html(text)
-    if "<" not in norm_pre:
-        yield norm_pre
-        return
-    norm, saw_block, saw_unknown = _strip_html_tags_core(norm_pre)
-    yield norm
-    if saw_block or saw_unknown:
-        norm_inline = _strip_safe_html_inline_tags(norm_pre, block_replacement=" ", strip_unknown=True)
-        if norm_inline != norm:
-            yield norm_inline
-        if include_spaced_unknown and saw_unknown:
-            norm_spaced = _strip_safe_html_inline_tags(norm_pre, block_replacement=" ", strip_unknown=True, unknown_replacement=" ")
-            if norm_spaced != norm_inline and norm_spaced != norm:
-                yield norm_spaced
-
-
 def has_outside_body_rejection_conflict(outside_text: str) -> bool:
     """Linear-time line-by-line detector for rejection declarations outside an APPROVE block."""
     if not outside_text:
@@ -825,7 +537,7 @@ def has_outside_body_rejection_conflict(outside_text: str) -> bool:
         if (":" in norm or "：" in norm) and _OWNER_JSON_CONFLICT_RE.search(norm) is not None:
             return True
         if (
-            ("*" in norm or "_" in norm or "~" in norm or "`" in norm or _CONFLICT_LINE_PREFILTER_RE.search(norm) is not None)
+            ("*" in norm or "_" in norm or "~" in norm or "`" in norm or _has_conflict_prefilter_hit(norm))
             and any(line and _line_has_outside_rejection_conflict(line) for line in norm.splitlines())
         ):
             return True
@@ -838,6 +550,6 @@ def _has_outside_backtick_verdict_line_conflict(outside_text: str) -> bool:
         return False
     return any(
         "`" in line and (":" in line or "：" in line) and _line_has_backtick_verdict_conflict(_strip_markdown_emphasis(line))
-        for norm in _iter_html_normalized_variants(outside_text)
+        for norm in _iter_html_normalized_variants(outside_text, include_spaced_unknown=True)
         for line in norm.splitlines()
     )
