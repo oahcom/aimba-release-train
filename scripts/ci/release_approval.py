@@ -175,6 +175,34 @@ _OWNER_BODY_CONFLICT_RE = re.compile(
     r"|不予批准|不能批准|不予通过|拒绝合入|驳回发布)",
     re.IGNORECASE | re.MULTILINE,
 )
+_BASELINE_APPROVAL_PROHIBITION_RE = re.compile(
+    r"(?:"
+    r"严禁(?:自赋|自发|擅自)?(?:或)?输出\s*AIMBA_RELEASE_APPROVAL"
+    r"|不具备(?:正式)?\s*AIMBA_RELEASE_APPROVAL\s*(?:发布)?审批权"
+    r"|非审批型(?:横切)?专家角色"
+    r"|not\s+a\s+registered\s+release(?:/module)?\s+(?:approver|owner)"
+    r"|hold\s+no\s+formal\s+AIMBA_RELEASE_APPROVAL\s+release-approval\s+authority"
+    r"|(?:must\s+not|never)\s+(?:self-issue|emit|output)\s+AIMBA_RELEASE_APPROVAL"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _assert_baseline_prompt_allows_release_approval(
+    owner_id: str,
+    prompt_text: str,
+    *,
+    source: str = "",
+) -> None:
+    """Fail-closed guard against baseline prompts that forbid AIMBA_RELEASE_APPROVAL."""
+    normalized = re.sub(r"[`*]", "", prompt_text or "")
+    match = _BASELINE_APPROVAL_PROHIBITION_RE.search(normalized)
+    if match is not None:
+        src_suffix = f" ({source})" if source else ""
+        raise ValueError(
+            f"Baseline prompt contract conflict for registered Owner {owner_id}{src_suffix}: "
+            f"baseline prompt forbids release approval ({match.group(0)!r})"
+        )
 
 
 def strip_non_authoritative_markdown(text: str) -> str:
@@ -323,6 +351,7 @@ def build_owner_review_prompt(
     slim_prompt: bool = False,
     domain_scope_fingerprint: str | None = None,
     repo: str | None = None,
+    pr_head_branch: str | None = None,
     deadline_monotonic: float | None = None,
     clock_fn: Callable[[], float] = time.monotonic,
     pr_candidate_mode: bool = False,
@@ -355,12 +384,14 @@ def build_owner_review_prompt(
             ).strip()
         except (FileNotFoundError, subprocess.CalledProcessError):
             global_contract = _GLOBAL_CONTRACT_V2_FALLBACK
-    baseline_prompt = extract_zh_owner_prompt(
-        _read_repo_file(
-            repo_root, spec["prompt_path"], trusted_ref=trusted_ref,
-            deadline_monotonic=deadline_monotonic, clock_fn=clock_fn,
-        ).strip()
+    raw_baseline_prompt = _read_repo_file(
+        repo_root, spec["prompt_path"], trusted_ref=trusted_ref,
+        deadline_monotonic=deadline_monotonic, clock_fn=clock_fn,
+    ).strip()
+    _assert_baseline_prompt_allows_release_approval(
+        owner_id, raw_baseline_prompt, source=str(spec["prompt_path"])
     )
+    baseline_prompt = extract_zh_owner_prompt(raw_baseline_prompt)
 
     role = spec["role"]
     is_chief = bool(spec.get("is_chief_owner"))
@@ -439,21 +470,28 @@ def build_owner_review_prompt(
             changed_files=changed_files,
             repo=norm_repo,
         )
+    clean_pr_head = (
+        sanitize_path_for_prompt(pr_head_branch.strip())
+        if (pr_head_branch and pr_head_branch.strip())
+        else ""
+    )
+    clean_release_branch = sanitize_path_for_prompt(release_branch.strip()) if clean_pr_head else release_branch
     if pr_candidate_mode:
         diff_ref = f"`{base_sha}..{release_sha}`" if base_sha else f"PR HEAD `{release_sha}`"
         pr_context_line = (
             f"- Release Train Context: Single-PR Pre-Merge Owner Gate — PR {pr_list} is an unmerged `OPEN` "
-            f"PR candidate targeting base branch `{release_branch}`. Inspect strictly the PR diff ({diff_ref}) "
-            f"and bind `release_sha` verbatim to `{release_sha}`; do NOT expect `{release_branch}` to point to "
-            f"`{release_sha}` and do NOT reject because `{release_branch}` has moved ahead.\n\n"
+            f"PR candidate targeting base branch `{clean_release_branch}`. Inspect strictly the PR diff ({diff_ref}) "
+            f"and bind `release_sha` verbatim to `{release_sha}`; do NOT expect `{clean_release_branch}` to point to "
+            f"`{release_sha}` and do NOT reject because `{clean_release_branch}` has moved ahead.\n\n"
         )
         header_block = (
             f"# {stage_label}\n"
             f"- Review Mode: Single-PR Pre-Merge Owner Gate (单 PR 合入前预审)\n"
             f"- Role: Owner {owner_id} — {role}\n"
             + (f"- Target Repository: `{norm_repo}`\n" if norm_repo else "")
-            + f"- Target Base Branch: `{release_branch}`\n"
-            f"- PR Candidate HEAD SHA (bind `release_sha` verbatim to this PR head commit; this is the unmerged PR branch HEAD, NOT the current tip of `{release_branch}` — do NOT reject because `{release_branch}` has moved ahead): `{release_sha}`\n"
+            + f"- Target Base Branch: `{clean_release_branch}`\n"
+            + (f"- PR Head Branch: `{clean_pr_head}`\n" if clean_pr_head else "")
+            + f"- PR Candidate HEAD SHA (bind `release_sha` verbatim to this PR head commit; this is the unmerged PR branch HEAD, NOT the current tip of `{clean_release_branch}` — do NOT reject because `{clean_release_branch}` has moved ahead): `{release_sha}`\n"
             + (f"- Exact Diff Range (`base..head`): `{base_sha}..{release_sha}`\n" if base_sha else "")
             + (
                 f"- Domain Scope Fingerprint (`base..head`): `{effective_scope_fp}`\n"
@@ -464,12 +502,19 @@ def build_owner_review_prompt(
             + pr_context_line
         )
     else:
+        branch_and_sha_block = (
+            f"- Target Base Branch: `{clean_release_branch}`\n"
+            f"- PR Head Branch: `{clean_pr_head}`\n"
+            f"- PR HEAD SHA (must match verbatim): `{release_sha}`\n"
+            if clean_pr_head
+            else f"- Candidate Branch: `{release_branch}`\n"
+            f"- Candidate HEAD SHA (must match verbatim): `{release_sha}`\n"
+        )
         header_block = (
             f"# {stage_label}\n"
             f"- Role: Owner {owner_id} — {role}\n"
             + (f"- Target Repository: `{norm_repo}`\n" if norm_repo else "")
-            + f"- Candidate Branch: `{release_branch}`\n"
-            f"- Candidate HEAD SHA (must match verbatim): `{release_sha}`\n"
+            + branch_and_sha_block
             + (f"- Exact Diff Range (`base..head`): `{base_sha}..{release_sha}`\n" if base_sha else "")
             + (
                 f"- Domain Scope Fingerprint (`base..head`): `{effective_scope_fp}`\n"
@@ -477,7 +522,7 @@ def build_owner_review_prompt(
                 else ""
             )
             + f"- Included PRs: {pr_list}\n\n"
-            + f"{_build_release_train_context_line(release_branch=release_branch, pr_numbers=pr_numbers, integrated_pr_numbers=integrated_pr_numbers, baseline_only=baseline_only, partial_batch=partial_batch, source_release_branch=source_release_branch)}"
+            + f"{_build_release_train_context_line(release_branch=release_branch, pr_numbers=pr_numbers, integrated_pr_numbers=integrated_pr_numbers, baseline_only=baseline_only, partial_batch=partial_batch, source_release_branch=source_release_branch, pr_head_branch=clean_pr_head or None)}"
         )
     core_footer_block = (
         f"## Anti-Bias & Independent Verification\n"
@@ -533,7 +578,15 @@ def build_owner_review_prompt(
         header_block=header_block,
         roster_block=roster_block,
         prior_block=prior_block,
-        files_header=files_header,
+        files_header=(
+            files_header
+            if pr_candidate_mode
+            else (
+                f"## Changed Files (`{clean_release_branch}..{clean_pr_head}`)\n"
+                if clean_pr_head
+                else files_header
+            )
+        ),
         files_body=files_preview,
         diff_header="## Diff Summary\n",
         diff_body=effective_diff_body,

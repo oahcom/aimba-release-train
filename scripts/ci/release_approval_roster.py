@@ -415,8 +415,20 @@ def build_release_train_context_line(
     baseline_only: bool = False,
     partial_batch: bool = False,
     source_release_branch: str | None = None,
+    pr_head_branch: str | None = None,
 ) -> str:
     """Describe staging branch and accurate GitHub MERGED vs OPEN state for included PRs."""
+    clean_pr_head = sanitize_path_for_prompt(pr_head_branch.strip()) if (pr_head_branch and pr_head_branch.strip()) else ""
+    if clean_pr_head:
+        clean_base = sanitize_path_for_prompt(release_branch.strip())
+        pr_list = ", ".join(f"#{n}" for n in pr_numbers) if pr_numbers else "(none)"
+        return (
+            f"- PR Pre-Merge Gate Context: Included PR {pr_list} is an OPEN pre-merge PR from head branch "
+            f"`{clean_pr_head}` targeting base branch `{clean_base}` (NOT yet merged into `{clean_base}`). "
+            f"Verify the PR's exact `PR HEAD SHA` and `base..head` diff directly; do NOT compare against the "
+            f"remote HEAD of `{clean_base}` or report `RELEASE SHA MISMATCH` solely because `{clean_base}` "
+            f"has not yet merged this OPEN PR.\n\n"
+        )
     integrated_set = set(integrated_pr_numbers)
     merged_prs = [n for n in pr_numbers if n in integrated_set]
     open_prs = [n for n in pr_numbers if n not in integrated_set]

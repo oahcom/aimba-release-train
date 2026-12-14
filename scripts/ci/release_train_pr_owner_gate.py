@@ -365,7 +365,9 @@ def _default_run_owner_review(
             plan_kw: dict[str, Any] = {
                 "repo": repo, "repo_root": repo_root, "pr_number": pr_number, "base_sha": base_sha, "head_sha": head_sha,
                 "changed_files": changed_files, "pr_title": str(pr.get("title") or ""),
-                "release_branch": str(pr.get("baseRefName") or "release/preflight"), "layer": "2",
+                "release_branch": str(pr.get("baseRefName") or "release/preflight"),
+                "pr_head_branch": str(pr.get("headRefName") or "").strip() or f"refs/pull/{pr_number}/head",
+                "layer": "2",
                 "deadline_monotonic": cycle_deadline,
             }
             if clock_fn is not time.monotonic:
