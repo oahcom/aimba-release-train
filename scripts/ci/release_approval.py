@@ -610,14 +610,17 @@ def _parse_owner_approval_with_code(
         return None, f"Owner {expected_owner}: missing required dispatcher expected_session_id (Fail-Closed)", BUG_CODE_BINDING_PROTOCOL_ERROR
 
     raw_text = text or ""
-    auth_text, block_auth_text, aborted_unclosed = strip_non_authoritative_both_with_meta(raw_text)
+    pre_tf = _TRAILING_FENCED_APPROVAL_RE.search(raw_text) if require_expected_session_id else None
+    auth_text, block_auth_text, aborted_unclosed = strip_non_authoritative_both_with_meta(
+        raw_text[:pre_tf.start()] if pre_tf is not None else raw_text
+    )
     matches = list(APPROVAL_BLOCK_RE.finditer(auth_text))
     if ignore_other_target_blocks:
         matches = filter_target_approval_matches(matches, expected_owner=expected_owner, expected_sha=expected_sha)
     used_trailing_fence = False
     tf_match: re.Match[str] | None = None
     if not matches and require_expected_session_id and not aborted_unclosed:
-        tf_match = _TRAILING_FENCED_APPROVAL_RE.search(raw_text)
+        tf_match = pre_tf
         if tf_match is not None:
             inner = tf_match.group("inner")
             if not any(_FENCE_LINE_RE.match(ln) for ln in inner.splitlines()):

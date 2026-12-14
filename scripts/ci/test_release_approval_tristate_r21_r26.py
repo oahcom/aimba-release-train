@@ -557,5 +557,106 @@ class TestRound21ToRound26AuditRemediation(unittest.TestCase):
                 self.assertEqual(parsed_ok.verdict, "APPROVE", reason_ok)
                 self.assertFalse(parsed_ok.is_bug)
 
+    def test_r27_six_defects_regression(self) -> None:
+        """R27 root-cause regression coverage for cross-mode PI/DOCTYPE isolation, O(N) DOCTYPE/PI, subset comments, perf, negations, and bounded fence cache."""
+        import time
+        from scripts.ci.release_train_eleven_questions import _get_close_fence_re
+
+        fenced_b = (
+            "```\n"
+            "AIMBA_RELEASE_APPROVAL:\n"
+            "owner: B\n"
+            f"release_sha: {SHA_HEAD}\n"
+            f"session_id: {SID_1}\n"
+            "verdict: APPROVE\n"
+            "rejected_prs: none\n"
+            "summary: Verified changes and all tests pass.\n"
+            "```"
+        )
+
+        # P0-1, P1-1, P1-3: fail-closed conflict payloads
+        r27_conflict_payloads = [
+            '<!DOCTYPE a <?xml "y" [ "<pre>"?>VERDICT: REJECT</pre>',
+            '<!DOCTYPE html [<!-- \' -->] "<pre>">VERDICT: REJECT</pre>',
+            '<!DOCTYPE html [<!-- " -->] "<pre>">VERDICT: REJECT</pre>',
+            "I can not approve",
+            "I can\nnot approve",
+            "Owner B can not approve",
+            "This PR can not be approved",
+            '<b title="can not approve">ok</b>',
+            '<b title="can\nnot approve">ok</b>',
+            "I shan't approve",
+            "I shan't\napprove",
+            "Owner B shan't approve",
+            "This PR shan't be approved",
+            '<b title="shan\'t approve">ok</b>',
+            '<b title="shan\'t\napprove">ok</b>',
+            "我暂不\n通过",
+            "我暂不\n同意",
+            "我暂不\n放行",
+            "我暂不\n合入",
+            "Owner B 暂不\n批准",
+            "Owner B 暂不\n通过",
+        ]
+        for payload in r27_conflict_payloads:
+            with self.subTest(r27_conflict=payload):
+                parsed, reason = ra.parse_owner_approval_tristate(
+                    f"{payload}\n{fenced_b}",
+                    expected_owner="B",
+                    expected_sha=SHA_HEAD,
+                    expected_session_id=SID_1,
+                    require_expected_session_id=True,
+                )
+                self.assertEqual(
+                    parsed.verdict,
+                    "UNKNOWN",
+                    f"Expected UNKNOWN for {payload!r}, got {parsed.verdict} ({reason})",
+                )
+                self.assertTrue(parsed.is_bug)
+
+        # P0-2 & P1-1 & P1-2: strict O(N) performance regressions
+        r27_perf_cases = [
+            ("p0_2a_5k_balanced_subset_unclosed", ("<!DOCTYPE [a] " * 5000) + "[>\n" + fenced_b, 0.1, "APPROVE", False),
+            ("p0_2b_10k_doctype_trailing_dq_gt", ("<!DOCTYPE " * 10000) + '">\n' + fenced_b, 0.1, "APPROVE", False),
+            ("p0_2b_10k_pi_trailing_dq_pi_gt", ("<?xml " * 10000) + '"?>\n' + fenced_b, 0.1, "APPROVE", False),
+            ("p1_1_5k_doctype_unclosed_subset_comment", ("<!DOCTYPE [ <!-- " * 5000) + ">\n" + fenced_b, 0.1, "UNKNOWN", True),
+            ("p1_2_10k_unclosed_doctype_dq", ('<!DOCTYPE html "' * 10000) + "\n" + fenced_b, 0.1, "APPROVE", False),
+            ("p1_2_stress_165k", ('<b x="a<b>"</b>\n' * 12000) + 'z="\nx>\n' + fenced_b, 0.25, "APPROVE", False),
+        ]
+        for label, stress_body, budget, exp_v, exp_bug in r27_perf_cases:
+            with self.subTest(r27_perf=label):
+                t0 = time.perf_counter()
+                parsed_s, reason_s = ra.parse_owner_approval_tristate(
+                    stress_body,
+                    expected_owner="B",
+                    expected_sha=SHA_HEAD,
+                    expected_session_id=SID_1,
+                    require_expected_session_id=True,
+                )
+                elapsed_s = time.perf_counter() - t0
+                self.assertLess(elapsed_s, budget, f"{label} took {elapsed_s:.4f}s (>= {budget}s)")
+                self.assertEqual(parsed_s.verdict, exp_v, reason_s)
+                self.assertEqual(parsed_s.is_bug, exp_bug)
+
+        # P1-3 benign guard: normal APPROVE prose must not false-positive
+        for benign in (
+            "Q1: Verified that can not/shan't regressions are covered by tests.",
+            "Owner B 批准本次发布，所有检查已通过。",
+            "我同意并通过本次发布。",
+        ):
+            with self.subTest(r27_benign=benign):
+                parsed_ok, reason_ok = ra.parse_owner_approval_tristate(
+                    f"{benign}\n{fenced_b}",
+                    expected_owner="B",
+                    expected_sha=SHA_HEAD,
+                    expected_session_id=SID_1,
+                    require_expected_session_id=True,
+                )
+                self.assertEqual(parsed_ok.verdict, "APPROVE", reason_ok)
+                self.assertFalse(parsed_ok.is_bug)
+
+        # P2: _get_close_fence_re must use bounded lru_cache(maxsize=64)
+        self.assertEqual(_get_close_fence_re.cache_info().maxsize, 64)
+
 if __name__ == "__main__":
     unittest.main()

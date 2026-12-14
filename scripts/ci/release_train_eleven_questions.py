@@ -2,6 +2,7 @@
 """Mandatory 11-Question Adversarial Release Audit contract & Fail-Closed validator."""
 from __future__ import annotations
 
+import functools
 import re
 import unicodedata
 from bisect import bisect_left
@@ -91,10 +92,10 @@ _HTML_RAWTEXT_CLOSE_RE_MAP = {
 _HTML_ANY_TAG_START_RE = re.compile(r"</?[A-Za-z][A-Za-z0-9:-]*\b")
 _HTML_INLINE_OPEN_TAG_RE = re.compile(r"</?[A-Za-z][A-Za-z0-9:-]*(?=[ \t\r\n\x0c/])")
 _HTML_INLINE_SCAN_TRIGGER_RE = re.compile(r"<(?:/?[A-Za-z][A-Za-z0-9:-]*[ \t\r\n\x0c/]|[!/?])")
-_DOCTYPE_TOK_RE = re.compile(r"""["'\[\]>]""")
+_DOCTYPE_TOK_RE = re.compile(r"""["'\[\]>]|<!--""")
 _PI_TOK_RE = re.compile(r"""["'>]""")
 _ASCII_NON_LF_RE = re.compile(r"[\r\x0b\x0c\x1c-\x1f]")
-_CLOSE_FENCE_RE_CACHE: Dict[Tuple[str, int, bool], re.Pattern[str]] = {}
+_LINE_START_GT_RE = re.compile(r"(?:^|[\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029])[^\S\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]*>")
 _HTML_COMMENT_END_RE = re.compile(r"--!?>")
 _LINE_BREAK_CHARS = frozenset("\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029")
 _LINE_BREAK_RE = re.compile(r"\r\n|[\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]")
@@ -112,22 +113,20 @@ def _has_auth_html_marker(s: str) -> bool:
 
 
 def _has_html_for_scan(s: str, has_auth_html: bool) -> bool:
-    return has_auth_html or ("<" in s and _HTML_INLINE_SCAN_TRIGGER_RE.search(s) is not None)
+    if has_auth_html:
+        return True
+    return "<" in s and ">" in s and ("`" in s or "~" in s or _LINE_START_GT_RE.search(s) is not None) and _HTML_INLINE_SCAN_TRIGGER_RE.search(s) is not None
 
 
+@functools.lru_cache(maxsize=64)
 def _get_close_fence_re(fchar: str, flen: int, lf_only: bool) -> re.Pattern[str]:
-    key = (fchar, flen, lf_only)
-    pat = _CLOSE_FENCE_RE_CACHE.get(key)
-    if pat is None:
-        esc = re.escape(fchar)
-        lb = r"[\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]"
-        pat = (
-            re.compile(rf"^[ \t]*{esc}{{{flen},}}[ \t]*$", re.MULTILINE)
-            if lf_only
-            else re.compile(rf"(?:^|(?<={lb}))[^\S\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]*{esc}{{{flen},}}[^\S\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]*(?=$|{lb})")
-        )
-        _CLOSE_FENCE_RE_CACHE[key] = pat
-    return pat
+    esc = re.escape(fchar)
+    lb = r"[\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]"
+    return (
+        re.compile(rf"^[ \t]*{esc}{{{flen},}}[ \t]*$", re.MULTILINE)
+        if lf_only
+        else re.compile(rf"(?:^|(?<={lb}))[^\S\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]*{esc}{{{flen},}}[^\S\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]*(?=$|{lb})")
+    )
 
 
 def _next_interesting_bt_only(s: str, i: int) -> int:
@@ -220,6 +219,8 @@ def _find_html_tag_end(
             cur_lt = memo[5] = s.find("<", start)
         if cur_lt != -1 and cur_lt < pos:
             return -1, next_gt
+    if memo is not None and pos in failed_quotes:
+        return -1, next_gt
     first_pos = pos
     extra_visited: list[int] | None = None
     cur_dq, cur_sq = next_dq, next_sq
@@ -281,41 +282,44 @@ def _find_html_tag_end(
 def _find_doctype_or_pi_end(
     s: str, start: int, is_pi: bool, next_gt: int, state: list[Any]
 ) -> Tuple[int, int]:
-    """O(N) quote- and subset-aware scanner for ``<!DOCTYPE ...>`` and ``<?...?>``."""
+    """Strict O(N) mode-isolated quote-, subset-, and comment-aware scanner for DOCTYPE/PI."""
     if next_gt == -1 or (next_gt < start and (next_gt := s.find(">", start)) == -1):
         return -1, -1
-    if len(state) < 4:
-        state.extend([-2, set(), set()])
-    failed_q, failed_lb = state[2], state[3]
+    if len(state) < 7:
+        state.extend([-2, -2, set(), -2, set(), set()])
     if is_pi:
         next_pi = state[1]
         if next_pi != -1 and next_pi < start:
             next_pi = state[1] = s.find("?>", start)
-        tok_re = _PI_TOK_RE
+        tok_idx, tok_re, failed_d0, failed_lb = 2, _PI_TOK_RE, state[3], None
     else:
-        next_pi, tok_re = -1, _DOCTYPE_TOK_RE
-    p, depth, first_gt, lb_stack, visited_q = start, 0, -1, [], []
+        next_pi, tok_idx, tok_re, failed_d0, failed_lb = -1, 4, _DOCTYPE_TOK_RE, state[5], state[6]
+    first_tok = state[tok_idx]
+    if first_tok != -1 and first_tok < start:
+        m0 = tok_re.search(s, start)
+        first_tok = state[tok_idx] = -1 if m0 is None else m0.start()
+    if first_tok == -1 or first_tok in failed_d0:
+        return -1, next_gt
+    pos, depth, first_gt, lb_stack, visited_d0 = first_tok, 0, -1, [], []
     while True:
-        m = tok_re.search(s, p)
-        if m is None:
-            break
-        pos, ch = m.start(), s[m.start()]
+        ch = s[pos]
+        if depth == 0 and ch != ">":
+            if pos in failed_d0: break
+            visited_d0.append(pos)
         if ch in ('"', "'"):
-            if depth == 0 and pos in failed_q:
-                break
-            if depth == 0:
-                visited_q.append(pos)
-            cq = s.find(ch, pos + 1)
-            if cq == -1:
-                break
+            if (cq := s.find(ch, pos + 1)) == -1: break
             p = cq + 1
+        elif ch == "<":
+            if depth > 0:
+                if (ce := s.find("-->", pos + 4)) == -1: break
+                p = ce + 3
+            else:
+                p = pos + 4
         elif ch == "[":
-            if pos in failed_lb:
-                break
+            if failed_lb is not None and pos in failed_lb: break
             depth += 1; lb_stack.append(pos); p = pos + 1
         elif ch == "]":
-            if depth > 0:
-                depth -= 1; lb_stack.pop()
+            if depth > 0: depth -= 1; lb_stack.pop()
             p = pos + 1
         elif is_pi:
             if pos > start and s[pos - 1] == "?":
@@ -328,10 +332,12 @@ def _find_doctype_or_pi_end(
             return pos, (pos if next_gt < pos else next_gt)
         else:
             p = pos + 1
+        if (m := tok_re.search(s, p)) is None: break
+        pos = m.start()
     if is_pi and first_gt != -1:
         return first_gt, (first_gt if next_gt < first_gt else next_gt)
-    failed_q.update(visited_q)
-    failed_lb.update(lb_stack)
+    failed_d0.update(visited_d0)
+    if failed_lb is not None: failed_lb.update(lb_stack)
     return -1, next_gt
 
 

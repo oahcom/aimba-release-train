@@ -101,9 +101,9 @@ _JSON_UNICODE_ESCAPE_RE = re.compile(r"\\u([0-9a-fA-F]{4})")
 _CONFLICT_PREFILTER_KEYWORDS_LOWER = (
     "reject", "changes", "do_not_merge", "merge", "nack", "hold", "block", "fail",
     "deny", "denied", "declin", "abort", "approv", "veto",
-    "批", "通", "合", "驳", "拒",
+    "批", "通", "合", "驳", "拒", "暂",
 )
-_MULTILINE_HINT_KEYWORDS_LOWER = (":", "：", "approv", "changes", "merge", "批", "通", "合", "驳", "拒")
+_MULTILINE_HINT_KEYWORDS_LOWER = (":", "：", "approv", "changes", "merge", "批", "通", "合", "驳", "拒", "暂")
 
 
 def _decode_json_unicode_escapes(text: str) -> str:
@@ -235,8 +235,8 @@ _REJECT_VERDICT_TOKENS_RE = r"REJECT(?:ED)?|ACCEPT_WITH_CHANGES|CHANGES_REQUESTE
 _REJECT_STATUS_EXTENDED_TOKENS_RE = (
     rf"{_REJECT_VERDICT_TOKENS_RE}|NACK|HOLD|BLOCK(?:ED)?|FAIL(?:ED)?|DENY|DENIED|VETO(?:ED)?|DECLINED?|ABORT(?:ED)?"
 )
-_EN_MODAL_AUX_RE = r"(?:do|did|does|will|shall|would|should|could|must)"
-_EN_MODAL_CONTR_RE = r"(?:don|didn|doesn|won|wouldn|shouldn|couldn|mustn)['’]t"
+_EN_MODAL_AUX_RE = r"(?:do|did|does|will|shall|can|would|should|could|must)"
+_EN_MODAL_CONTR_RE = r"(?:don|didn|doesn|won|shan|wouldn|shouldn|couldn|mustn)['’]t"
 _EN_DENY_APPROVAL_PHRASES_RE = (
     rf"(?:cannot|can['’]t|{_EN_MODAL_AUX_RE}[ \t]+not|{_EN_MODAL_CONTR_RE}|unable[ \t]+to)[ \t]+approve|not[ \t]+approved"
 )
@@ -357,7 +357,8 @@ _MULTILINE_VERDICT_LABEL_CORE_RE = (
 _MULTILINE_DENY_PHRASE_RE = re.compile(
     rf"(?:^[ \t#>*+\-]*(?:(?:i|we|owner[ \t]+[a-k])[ \t]+)?(?:{_EN_MULTILINE_DENY_CORE_RE}|no[ \t]*\n[ \t]*approve)\b{_EN_EXPLICIT_REJECT_TAIL_RE}"
     rf"|^[ \t#>*+\-]*(?:\d+[.)][ \t]*)?(?:\[[ xX]\][ \t]*)?{_MULTILINE_VERDICT_LABEL_CORE_RE}"
-    rf"|^[ \t#>*+\-]*(?:{_ZH_LINE_LEAD_IN_RE})不(?=[ \t]*\n|[ \t]*批[ \t]*\n)[ \t\n]*批[ \t\n]*准{_ZH_EXPLICIT_REJECT_TAIL_RE}"
+    rf"|^[ \t#>*+\-]*(?:(?:owner[ \t]+[a-k]|本[ \t]*owner)[ \t]*{_ZH_ADVERB_NO_LEAD_WS_RE}|{_ZH_LINE_LEAD_IN_RE})不(?=[ \t]*\n|[ \t]*批[ \t]*\n)[ \t\n]*批[ \t\n]*准{_ZH_EXPLICIT_REJECT_TAIL_RE}"
+    rf"|^[ \t#>*+\-]*(?:(?:owner[ \t]+[a-k]|本[ \t]*owner)[ \t]*|{_ZH_LINE_LEAD_IN_RE})暂(?=[ \t]*\n|[ \t]*不[ \t]*\n|[ \t]*不[ \t]*[批通同放合][ \t]*\n)[ \t\n]*不[ \t\n]*(?:批[ \t\n]*准|通[ \t\n]*过|同[ \t\n]*意|放[ \t\n]*行|合[ \t\n]*入){_ZH_EXPLICIT_REJECT_TAIL_RE}"
     rf"|不(?=[ \t]*\n|[ \t]*[予能][ \t]*\n|[ \t]*[予能][ \t]*[批通][ \t]*\n)(?:[ \t\n]*予[ \t\n]*批[ \t\n]*准|[ \t\n]*能[ \t\n]*批[ \t\n]*准|[ \t\n]*予[ \t\n]*通[ \t\n]*过)"
     rf"|无(?=[ \t]*\n|[ \t]*法[ \t]*\n|[ \t]*法[ \t]*[批通合][ \t]*\n)[ \t\n]*法(?:[ \t\n]*批[ \t\n]*准|[ \t\n]*通[ \t\n]*过|[ \t\n]*合[ \t\n]*入)"
     rf"|拒(?=[ \t]*\n|[ \t]*绝[ \t]*\n|[ \t]*绝[ \t]*[合批][ \t]*\n)[ \t\n]*绝(?:[ \t\n]*合[ \t\n]*入|[ \t\n]*批[ \t\n]*准)"
@@ -413,7 +414,7 @@ _EN_SUBJECT_REJECT_RE = re.compile(
     r"^(?:(?:(?:this|the)[ \t]+)?(?:(?:pr|pull[ \t]+request)(?:[ \t]*#?\d+)?|release|change|patch|commit))"
     r"\b[ \t]+"
     r"(?:is[ \t]+(?:not[ \t]+approved|rejected|blocked)"
-    r"|(?:cannot|can['’]t|(?:must|should|will|shall|would|could)[ \t]+not|(?:mustn|shouldn|won|wouldn|couldn)['’]t)[ \t]+be[ \t]+approved)\b",
+    r"|(?:cannot|can['’]t|(?:must|should|will|shall|can|would|could)[ \t]+not|(?:mustn|shouldn|won|shan|wouldn|couldn)['’]t)[ \t]+be[ \t]+approved)\b",
     re.IGNORECASE,
 )
 _EN_SUBJECT_CONDITIONAL_GUARD_RE = re.compile(r"^[ \t]*(?:when|if|without|whenever|automatically(?:[ \t]+(?:on|when|if))?|verified[ \t]+in)\b", re.IGNORECASE)
