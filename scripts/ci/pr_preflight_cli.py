@@ -429,6 +429,7 @@ def build_preflight_plan(
                 repo=norm_repo,
                 deadline_monotonic=deadline_monotonic,
                 clock_fn=clock_fn,
+                pr_candidate_mode=True,
             )
             core_sha = None if is_chief else prompt_core_spec_sha256(l2, release_sha=norm_head)
             prompts[f"owner_{oid_upper}"] = {

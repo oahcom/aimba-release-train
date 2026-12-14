@@ -138,7 +138,9 @@ _GLOBAL_CONTRACT_V2_FALLBACK = (
     "- Local coding agents (OpenCode / Codex / Claude Code) after `claim_issue.py` and cold-start "
     "`so-mcp` release-train approval sessions are authorized channels. Do NOT report `BLOCKED` "
     "merely because a PR was authored by a local coding agent or dispatched via `so-mcp`.\n"
-    "- Verify exact `release_sha` within your Owner authority and output `AIMBA_RELEASE_APPROVAL`."
+    "- Full approval roster is Owner A–K (module owners B–I, cross-cutting quality/architecture owners J/K, "
+    "and chief release owner A under `release-owners.json` v2); verify exact `release_sha` within your Owner "
+    "authority and output `AIMBA_RELEASE_APPROVAL`."
 )
 
 APPROVAL_BLOCK_RE = re.compile(
@@ -296,6 +298,7 @@ def build_owner_review_prompt(
     repo: str | None = None,
     deadline_monotonic: float | None = None,
     clock_fn: Callable[[], float] = time.monotonic,
+    pr_candidate_mode: bool = False,
 ) -> str:
     """Build a self-contained cold-start ChatGPT prompt prepending Global Contract v2 and the owner baseline prompt.
 
@@ -323,11 +326,18 @@ def build_owner_review_prompt(
 
     role = spec["role"]
     is_chief = bool(spec.get("is_chief_owner"))
-    stage_label = (
-        "FINAL CHIEF RELEASE OWNER SIGN-OFF (Stage 2)"
-        if is_chief
-        else f"MODULE OWNER RELEASE GATE — Owner {owner_id} (Stage 1)"
-    )
+    if pr_candidate_mode:
+        stage_label = (
+            "FINAL CHIEF RELEASE OWNER SIGN-OFF (Stage 2 — Single-PR Pre-Merge Owner Gate)"
+            if is_chief
+            else f"MODULE OWNER RELEASE GATE — Owner {owner_id} (Stage 1 — Single-PR Pre-Merge Owner Gate)"
+        )
+    else:
+        stage_label = (
+            "FINAL CHIEF RELEASE OWNER SIGN-OFF (Stage 2)"
+            if is_chief
+            else f"MODULE OWNER RELEASE GATE — Owner {owner_id} (Stage 1)"
+        )
 
     prior_block = _build_stage1_prior_approvals_block(prior_module_approvals)
 
@@ -391,21 +401,46 @@ def build_owner_review_prompt(
             changed_files=changed_files,
             repo=norm_repo,
         )
-    header_block = (
-        f"# {stage_label}\n"
-        f"- Role: Owner {owner_id} — {role}\n"
-        + (f"- Target Repository: `{norm_repo}`\n" if norm_repo else "")
-        + f"- Candidate Branch: `{release_branch}`\n"
-        f"- Candidate HEAD SHA (must match verbatim): `{release_sha}`\n"
-        + (f"- Exact Diff Range (`base..head`): `{base_sha}..{release_sha}`\n" if base_sha else "")
-        + (
-            f"- Domain Scope Fingerprint (`base..head`): `{effective_scope_fp}`\n"
-            if (not is_chief and effective_scope_fp)
-            else ""
+    if pr_candidate_mode:
+        diff_ref = f"`{base_sha}..{release_sha}`" if base_sha else f"PR HEAD `{release_sha}`"
+        pr_context_line = (
+            f"- Release Train Context: Single-PR Pre-Merge Owner Gate — PR {pr_list} is an unmerged `OPEN` "
+            f"PR candidate targeting base branch `{release_branch}`. Inspect strictly the PR diff ({diff_ref}) "
+            f"and bind `release_sha` verbatim to `{release_sha}`; do NOT expect `{release_branch}` to point to "
+            f"`{release_sha}` and do NOT reject because `{release_branch}` has moved ahead.\n\n"
         )
-        + f"- Included PRs: {pr_list}\n\n"
-        + f"{_build_release_train_context_line(release_branch=release_branch, pr_numbers=pr_numbers, integrated_pr_numbers=integrated_pr_numbers, baseline_only=baseline_only, partial_batch=partial_batch, source_release_branch=source_release_branch)}"
-    )
+        header_block = (
+            f"# {stage_label}\n"
+            f"- Review Mode: Single-PR Pre-Merge Owner Gate (单 PR 合入前预审)\n"
+            f"- Role: Owner {owner_id} — {role}\n"
+            + (f"- Target Repository: `{norm_repo}`\n" if norm_repo else "")
+            + f"- Target Base Branch: `{release_branch}`\n"
+            f"- PR Candidate HEAD SHA (bind `release_sha` verbatim to this PR head commit; this is the unmerged PR branch HEAD, NOT the current tip of `{release_branch}` — do NOT reject because `{release_branch}` has moved ahead): `{release_sha}`\n"
+            + (f"- Exact Diff Range (`base..head`): `{base_sha}..{release_sha}`\n" if base_sha else "")
+            + (
+                f"- Domain Scope Fingerprint (`base..head`): `{effective_scope_fp}`\n"
+                if (not is_chief and effective_scope_fp)
+                else ""
+            )
+            + f"- Included PRs: {pr_list}\n\n"
+            + pr_context_line
+        )
+    else:
+        header_block = (
+            f"# {stage_label}\n"
+            f"- Role: Owner {owner_id} — {role}\n"
+            + (f"- Target Repository: `{norm_repo}`\n" if norm_repo else "")
+            + f"- Candidate Branch: `{release_branch}`\n"
+            f"- Candidate HEAD SHA (must match verbatim): `{release_sha}`\n"
+            + (f"- Exact Diff Range (`base..head`): `{base_sha}..{release_sha}`\n" if base_sha else "")
+            + (
+                f"- Domain Scope Fingerprint (`base..head`): `{effective_scope_fp}`\n"
+                if (not is_chief and effective_scope_fp)
+                else ""
+            )
+            + f"- Included PRs: {pr_list}\n\n"
+            + f"{_build_release_train_context_line(release_branch=release_branch, pr_numbers=pr_numbers, integrated_pr_numbers=integrated_pr_numbers, baseline_only=baseline_only, partial_batch=partial_batch, source_release_branch=source_release_branch)}"
+        )
     core_footer_block = (
         f"## Anti-Bias & Independent Verification\n"
         f"- Default stance: skeptical and adversarial; independently review the candidate, NOT a rubber-stamp exercise.\n"
@@ -449,13 +484,18 @@ def build_owner_review_prompt(
             f"(Slim prompt: inspect exact git range `{base_sha}..{release_sha}` and Included PRs {pr_list}; "
             "raw diff intentionally omitted.)"
         )
+    files_header = (
+        f"## Changed Files (`{base_sha}..{release_sha}`)\n"
+        if (pr_candidate_mode and base_sha)
+        else f"## Changed Files (`main..{release_branch}`)\n"
+    )
     budget_result = enforce_owner_prompt_byte_budget(
         global_contract=global_contract,
         baseline_prompt=baseline_prompt,
         header_block=header_block,
         roster_block=roster_block,
         prior_block=prior_block,
-        files_header=f"## Changed Files (`main..{release_branch}`)\n",
+        files_header=files_header,
         files_body=files_preview,
         diff_header="## Diff Summary\n",
         diff_body=effective_diff_body,

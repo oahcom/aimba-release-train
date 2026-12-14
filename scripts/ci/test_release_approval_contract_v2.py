@@ -10,9 +10,12 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import release_approval as ra  # noqa: E402
+import pr_preflight_cli  # noqa: E402
+import release_train_owner_state as owner_state  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SHA = "a" * 40
+BASE_SHA = "b" * 40
 
 
 class ReleaseApprovalContractV2TestCase(unittest.TestCase):
@@ -249,6 +252,183 @@ class ReleaseApprovalContractV2TestCase(unittest.TestCase):
         assert p6 is not None
         self.assertEqual(p6.verdict, "APPROVE")
         self.assertEqual(p6.rejected_prs, ())
+
+    def test_global_contract_v2_and_owner_jk_authority(self) -> None:
+        zh_text = (REPO_ROOT / "14-ai-development/prompts/global/chatgpt-session-contract-v2.zh-CN.md").read_text(
+            encoding="utf-8"
+        )
+        en_text = (REPO_ROOT / "14-ai-development/prompts/global/chatgpt-session-contract-v2.en.md").read_text(
+            encoding="utf-8"
+        )
+        for text, label in ((zh_text, "zh-CN"), (en_text, "en")):
+            self.assertIn("Owner A–K", text, label)
+            self.assertIn("release-owners.json", text, label)
+            self.assertIn("Owner J", text, label)
+            self.assertIn("Owner K", text, label)
+            self.assertIn("AIMBA_RELEASE_APPROVAL:", text, label)
+            self.assertIn("owners/README.md", text, label)
+        self.assertNotIn("A–I 主理人审批", zh_text)
+        self.assertNotIn("Owner A–I approvals", en_text)
+
+        owner_a_text = (REPO_ROOT / "14-ai-development/prompts/owners/A/owner-session-v2.md").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("B–K", owner_a_text)
+
+        for oid in ("J", "K"):
+            prompt_path = REPO_ROOT / self.config["owners"][oid]["prompt_path"]
+            content = prompt_path.read_text(encoding="utf-8")
+            self.assertIn("release-owners.json", content)
+            self.assertIn("Owner A–K", content)
+            self.assertIn("AIMBA_RELEASE_APPROVAL:", content)
+            self.assertIn("owners/README.md", content)
+
+            rendered = ra.build_owner_review_prompt(
+                REPO_ROOT,
+                oid,
+                self.config,
+                release_branch="release/2026-12-14",
+                release_sha=SHA,
+                pr_numbers=[4008],
+                changed_files=["scripts/ci/release_approval.py"],
+                diff_summary="",
+                base_sha=BASE_SHA,
+                slim_prompt=True,
+                pr_candidate_mode=True,
+            )
+            self.assertIn("Owner A–K", rendered)
+            self.assertIn("严禁以“非 A–I 注册审批者”为由拒签", rendered)
+            self.assertIn(f"owner: {oid}", rendered)
+            self.assertIn(f"release_sha: {SHA}", rendered)
+
+    def test_pr_candidate_mode_vs_release_branch_mode_rendering(self) -> None:
+        # 1) pr_candidate_mode=True with base_sha
+        pr_prompt = ra.build_owner_review_prompt(
+            REPO_ROOT,
+            "J",
+            self.config,
+            release_branch="release/2026-12-14",
+            release_sha=SHA,
+            pr_numbers=[4008],
+            changed_files=["scripts/ci/release_approval.py"],
+            diff_summary="",
+            base_sha=BASE_SHA,
+            slim_prompt=True,
+            domain_scope_fingerprint="c" * 64,
+            repo="oahcom/AiMemoryBrainArchitecture",
+            pr_candidate_mode=True,
+        )
+        self.assertIn("Single-PR Pre-Merge Owner Gate", pr_prompt)
+        self.assertIn("- Target Base Branch: `release/2026-12-14`", pr_prompt)
+        self.assertNotIn("- Candidate Branch:", pr_prompt)
+        self.assertIn(
+            "- PR Candidate HEAD SHA (bind `release_sha` verbatim to this PR head commit; "
+            "this is the unmerged PR branch HEAD, NOT the current tip of `release/2026-12-14` — "
+            f"do NOT reject because `release/2026-12-14` has moved ahead): `{SHA}`",
+            pr_prompt,
+        )
+        self.assertIn(f"## Changed Files (`{BASE_SHA}..{SHA}`)\n", pr_prompt)
+        self.assertNotIn("## Changed Files (`main..release/2026-12-14`)", pr_prompt)
+        self.assertIn(f"AIMBA_RELEASE_APPROVAL:\nowner: J\nrelease_sha: {SHA}\n", pr_prompt)
+        self.assertEqual(
+            owner_state._extract_domain_scope_binding(pr_prompt),
+            (BASE_SHA, SHA, "c" * 64),
+        )
+        self.assertIsNotNone(owner_state.prompt_core_spec_sha256(pr_prompt, release_sha=SHA))
+
+        # 2) pr_candidate_mode=True without base_sha falls back cleanly on files_header
+        pr_prompt_no_base = ra.build_owner_review_prompt(
+            REPO_ROOT,
+            "K",
+            self.config,
+            release_branch="release/2026-12-14",
+            release_sha=SHA,
+            pr_numbers=[4008],
+            changed_files=["scripts/ci/release_approval.py"],
+            diff_summary="1 file changed",
+            pr_candidate_mode=True,
+        )
+        self.assertIn("- Target Base Branch: `release/2026-12-14`", pr_prompt_no_base)
+        self.assertIn("## Changed Files (`main..release/2026-12-14`)\n", pr_prompt_no_base)
+
+        # 3) Default pr_candidate_mode=False preserves Stage 1 & Stage 2 release-branch rendering verbatim
+        for oid in ("J", "A"):
+            rel_prompt = ra.build_owner_review_prompt(
+                REPO_ROOT,
+                oid,
+                self.config,
+                release_branch="release/2026-12-14",
+                release_sha=SHA,
+                pr_numbers=[4008],
+                changed_files=["scripts/ci/release_approval.py"],
+                diff_summary="",
+                base_sha=BASE_SHA,
+                domain_scope_fingerprint=("c" * 64 if oid != "A" else None),
+            )
+            self.assertNotIn("Single-PR Pre-Merge Owner Gate", rel_prompt)
+            self.assertNotIn("- Target Base Branch:", rel_prompt)
+            self.assertIn("- Candidate Branch: `release/2026-12-14`", rel_prompt)
+            self.assertIn(f"- Candidate HEAD SHA (must match verbatim): `{SHA}`", rel_prompt)
+            self.assertIn("## Changed Files (`main..release/2026-12-14`)\n", rel_prompt)
+            if oid != "A":
+                self.assertEqual(
+                    owner_state._extract_domain_scope_binding(rel_prompt),
+                    (BASE_SHA, SHA, "c" * 64),
+                )
+
+    def test_build_preflight_plan_end_to_end_uses_pr_candidate_mode(self) -> None:
+        import shutil
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            subprocess.run(["git", "init", "-b", "main", str(repo)], check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "t"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.email", "t@local"], cwd=repo, check=True)
+            shutil.copytree(REPO_ROOT / "14-ai-development" / "prompts", repo / "14-ai-development" / "prompts")
+            (repo / "scripts" / "ci" / "config").mkdir(parents=True, exist_ok=True)
+            shutil.copy2(
+                REPO_ROOT / "scripts" / "ci" / "config" / "release-owners.json",
+                repo / "scripts" / "ci" / "config" / "release-owners.json",
+            )
+            (repo / "scripts" / "ci" / "dummy.py").write_text("x = 1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-m", "base"], cwd=repo, check=True, capture_output=True)
+            base_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+
+            (repo / "scripts" / "ci" / "dummy.py").write_text("x = 2\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-m", "pr head"], cwd=repo, check=True, capture_output=True)
+            head_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+
+            plan = pr_preflight_cli.build_preflight_plan(
+                repo="oahcom/AiMemoryBrainArchitecture",
+                repo_root=repo,
+                pr_number=4008,
+                base_sha=base_sha,
+                head_sha=head_sha,
+                changed_files=["scripts/ci/dummy.py"],
+                release_branch="release/2026-12-14",
+                layer="2",
+                trusted_ref=base_sha,
+            )
+            self.assertIn("owner_J", plan["prompts"])
+            self.assertIn("owner_K", plan["prompts"])
+            for key in ("owner_J", "owner_K"):
+                entry = plan["prompts"][key]
+                prompt = entry["prompt"]
+                self.assertIn("Single-PR Pre-Merge Owner Gate", prompt)
+                self.assertIn("- Target Base Branch: `release/2026-12-14`", prompt)
+                self.assertNotIn("- Candidate Branch:", prompt)
+                self.assertIn(f"## Changed Files (`{base_sha}..{head_sha}`)\n", prompt)
+                self.assertNotIn("## Changed Files (`main..release/2026-12-14`)", prompt)
+                self.assertIn("Owner A–K", prompt)
+                self.assertIn("严禁以“非 A–I 注册审批者”为由拒签", prompt)
+                self.assertIsNotNone(entry["prompt_core_spec_sha256"])
+                self.assertEqual(
+                    owner_state._extract_domain_scope_binding(prompt),
+                    (base_sha, head_sha, entry["domain_scope_fingerprint"]),
+                )
 
 
 if __name__ == "__main__":
