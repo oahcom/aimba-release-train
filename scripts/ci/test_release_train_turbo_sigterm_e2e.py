@@ -64,15 +64,32 @@ def _pid_still_same_instance(pid: int, starttime: int | None) -> bool:
         return False
     if starttime is not None and cur_start != starttime:
         return False
-    # Treat zombie ('Z') as not alive if already dead, though we expect full reaping.
-    try:
-        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
-        rparen = raw.rfind(")")
-        if rparen != -1 and raw[rparen + 1 :].split()[0] == "Z":
-            return False
-    except OSError:
-        return False
     return True
+
+
+def _pgid_living_pids(pgid: int) -> list[int]:
+    """Return any PIDs currently in `/proc` belonging to `pgid`."""
+    found: list[int] = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            raw = (entry / "stat").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        rparen = raw.rfind(")")
+        if rparen == -1:
+            continue
+        fields = raw[rparen + 1 :].split()
+        if len(fields) <= 2:
+            continue
+        try:
+            proc_pgid = int(fields[2], 10)
+        except ValueError:
+            continue
+        if proc_pgid == pgid:
+            found.append(int(entry.name, 10))
+    return found
 
 
 def _wait_until(predicate: Any, *, timeout: float, poll: float = 0.05) -> bool:
@@ -353,6 +370,7 @@ def test_real_turbo_subprocess_sigterm_reclaims_pgroup_and_resumes_from_tx_check
         start_new_session=True,
     )
     tracked_pids: list[dict[str, Any]] = []
+    expected_pgid: int | None = None
     try:
         reached = _wait_until(
             lambda: (ready_file.is_file() and pids_file.is_file()) or proc1.poll() is not None,
@@ -367,30 +385,44 @@ def test_real_turbo_subprocess_sigterm_reclaims_pgroup_and_resumes_from_tx_check
 
         tracked_pids = json.loads(pids_file.read_text(encoding="utf-8"))
         assert len(tracked_pids) >= 4, f"expected child + grandchildren + great-grandchild, got {tracked_pids}"
+        expected_pgid = int(tracked_pids[0]["pgid"])
+        assert expected_pgid != os.getpgid(0), "worker must run in its own process group"
         for entry in tracked_pids:
+            assert int(entry["pgid"]) == expected_pgid, f"unexpected pgid for {entry} (expected {expected_pgid})"
             assert _pid_still_same_instance(entry["pid"], entry["starttime"]), f"expected live pid before SIGTERM: {entry}"
 
         # Send real SIGTERM to Process 1 mid-cycle.
         os.kill(proc1.pid, signal.SIGTERM)
         out1, err1 = proc1.communicate(timeout=20.0)
+
+        assert proc1.returncode == 0, f"Process 1 failed on graceful SIGTERM: rc={proc1.returncode}\nout={out1}\nerr={err1}"
+
+        # Verify zero surviving child / grandchild / great-grandchild processes or pgid residue
+        # BEFORE any finally safety cleanup runs.
+        def _all_reclaimed() -> bool:
+            return (
+                all(not _pid_still_same_instance(e["pid"], e["starttime"]) for e in tracked_pids)
+                and _pgid_living_pids(expected_pgid) == []
+            )
+
+        assert _wait_until(_all_reclaimed, timeout=5.0), (
+            f"Surviving processes after SIGTERM: tracked={tracked_pids}, pgid_residue={_pgid_living_pids(expected_pgid)}"
+        )
     finally:
         if proc1.poll() is None:
             proc1.kill()
             proc1.wait(timeout=5.0)
+        if expected_pgid is not None:
+            try:
+                os.killpg(expected_pgid, signal.SIGKILL)
+            except OSError:
+                pass
         for entry in tracked_pids:
             if _pid_still_same_instance(entry["pid"], entry["starttime"]):
                 try:
                     os.kill(entry["pid"], signal.SIGKILL)
                 except OSError:
                     pass
-
-    assert proc1.returncode == 0, f"Process 1 failed on graceful SIGTERM: rc={proc1.returncode}\nout={out1}\nerr={err1}"
-
-    # Verify zero surviving child / grandchild / great-grandchild processes after SIGTERM.
-    def _all_reclaimed() -> bool:
-        return all(not _pid_still_same_instance(e["pid"], e["starttime"]) for e in tracked_pids)
-
-    assert _wait_until(_all_reclaimed, timeout=5.0), f"Surviving processes after SIGTERM: {tracked_pids}"
 
     # Verify tx checkpoint persisted cleanly on disk.
     assert tx_path.is_file(), f"tx checkpoint missing after SIGTERM: {tx_path}"
