@@ -387,7 +387,9 @@ class _StagingRefManager:
                 core_obj = (payload.get("resources") or {}).get("core") or {}
                 core_rem = int(core_obj.get("remaining", 5000))
                 reset_epoch = int(core_obj.get("reset", 0)) if core_obj.get("reset") is not None else None
-            except (ValueError, KeyError, TypeError, AttributeError):
+            except RateLimitExceededError:
+                raise
+            except (RuntimeError, ValueError, KeyError, TypeError, AttributeError):
                 core_rem = None
                 reset_epoch = None
             if core_rem is not None and core_rem < self.split_config.min_core_rate_remaining:
