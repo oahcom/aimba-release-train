@@ -170,6 +170,7 @@ class TestGovernanceAndPreflight(unittest.TestCase):
                 base_sha=base_sha,
                 slim_prompt=True,
                 repo="oahcom/AiMemoryBrainArchitecture",
+                pr_candidate_mode=True,
             )
             self.assertEqual(
                 plan["prompts"]["owner_H"]["sha256"],
