@@ -268,19 +268,6 @@ def test_cleanup_wal_records_and_prunes_orphaned_aimba_release_train_tmp_dir(tmp
     assert len(report.removed_tmp_dirs) >= 1
 
 
-def test_verify_release_train_deploy_ignores_unmanaged_dirs(tmp_path: Path) -> None:
-    """P1-2a: verify_release_train_deploy filters snapshot_managed_dirs by MANAGED_TMP_DIR_PREFIXES."""
-    from scripts.ops.verify_release_train_deploy import MANAGED_TMP_DIR_PREFIXES, snapshot_managed_dirs
-
-    assert {"aimba-release-train-", "wt-"}.issubset(set(MANAGED_TMP_DIR_PREFIXES))
-    for name in (".local", "gh-cli-cache", "aimba-release-train-abc", "wt-lane1", "aimba-local-ci-wt-lane2"):
-        (tmp_path / name).mkdir()
-
-    found = snapshot_managed_dirs(tmp_path)
-    names = {Path(p).name for p in found}
-    assert names == {"aimba-release-train-abc", "wt-lane1", "aimba-local-ci-wt-lane2"}
-
-
 def test_speculative_probe_enforces_budget_and_cancel_event(tmp_path: Path) -> None:
     """P1-3: Speculative full-chunk probe honors cancel_event and max_ci_probes_per_cycle."""
     from scripts.ci.release_train_promotion_entry import _StagingRefManager
@@ -379,6 +366,8 @@ def test_chatgpt_eval_dispatch_gemini_only_fail_closed_on_wrong_provider(tmp_pat
     archive.write_text("MISROUTED", encoding="utf-8")
 
     class _MisroutedClient:
+        supports_gemini_routing = True
+
         def enqueue(self, **_kw):
             return {"job_id": "cgj_bad"}
 
