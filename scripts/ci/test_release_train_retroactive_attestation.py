@@ -545,5 +545,119 @@ class RetroactiveAttestationUnitAndGitTests(unittest.TestCase):
         self.assertEqual([x["commit"]["sha"] for x in verified_2], [sha_b, sha_a])
         self.assertEqual([x["commit"]["sha"] for x in unverified_2], [sha_c])
 
+    def test_ejected_attesting_pr_skips_retroactively_attested_bare_commit(self) -> None:
+        self.repo.git("checkout", "-b", self.repo.today)
+        bare_sha = self.repo.commit("bare.txt", "bare\n", "chore(ci): direct bare commit")
+        attest_sha = self.repo.commit(
+            "attest_ej.txt",
+            "attest\n",
+            f"feat: attest bare commit (#801)\n\n{_attestation_block([bare_sha], reason='retro-audit')}",
+        )
+        good_sha = self.repo.commit("good_after.txt", "good\n", "feat: subsequent good pr (#802)")
+        self.repo.git("push", "origin", self.repo.today)
+        self.repo.git("checkout", "main")
+
+        pr_meta = {
+            801: self.repo.make_pr_meta(801, attest_sha, title="feat: attest bare commit", labels=["release-ejected"]),
+            802: self.repo.make_pr_meta(802, good_sha, title="feat: subsequent good pr"),
+        }
+        commits = [
+            {"sha": bare_sha, "subject": "chore(ci): direct bare commit"},
+            {"sha": attest_sha, "subject": "feat: attest bare commit (#801)"},
+            {"sha": good_sha, "subject": "feat: subsequent good pr (#802)"},
+        ]
+        verified, unverified = audit_integrated_commits(
+            commits,
+            lambda n: pr_meta.get(n),
+            lambda _m: (True, "ok"),
+            repo_dir=str(self.repo.work),
+            main_sha=self.repo.main_sha,
+            integration_branch=self.repo.today,
+        )
+        self.assertEqual([x["commit"]["sha"] for x in verified], [good_sha])
+        self.assertEqual(unverified, [])
+
+        gh = _LocalGH(self.repo.work, pr_meta)
+        staging = self.repo.today.replace("release/", "release-staging/", 1)
+        ejected_list: List[Dict[str, Any]] = []
+        with mock.patch("release_train_integration_evidence.verify_rebased_review_evidence", return_value=(True, "ok", "exact")):
+            base_sha, prs = audit_and_replay_integration_branch(
+                gh, "oahcom/AiMemoryBrainArchitecture", str(self.repo.work), self.repo.main_sha,
+                self.repo.today, staging, ("rt-gates",), timeout_per_pr=60,
+                integration_sess_verifier=None, ejected=ejected_list,
+                push_staging_fn=lambda: None, fetch_release_branch_fn=fetch_release_branch,
+                audit_integrated_commits_fn=audit_integrated_commits,
+                invoke_audit_fn=rt._invoke_audit_integrated_commits,
+                emit_diagnostics_fn=lambda *_a, **_kw: {},
+                initialize_staging_branch_fn=initialize_staging_branch,
+                eject_replay_failures_fn=lambda *_a, **_kw: None,
+                resolve_pr_number_by_commit_sha_fn=lambda *_a, **_kw: None,
+                wait_for_checks_fn=lambda *_a, **_kw: (True, []),
+                defer_ci_to_promotion=True,
+            )
+        self.assertEqual([p.number for p in prs], [802])
+        self.assertEqual(ejected_list, [])
+        self.assertEqual(self.repo.git("show", f"{base_sha}:good_after.txt"), "good")
+        for excluded in ("bare.txt", "attest_ej.txt"):
+            proc = subprocess.run(["git", "cat-file", "-e", f"{base_sha}:{excluded}"], cwd=self.repo.work, capture_output=True)
+            self.assertNotEqual(proc.returncode, 0)
+
+    def test_unassociated_bare_commit_remains_fail_closed_even_with_ejected_attestor(self) -> None:
+        self.repo.git("checkout", "-b", self.repo.today)
+        attested_bare = self.repo.commit("attested_bare.txt", "ab\n", "chore: attested bare")
+        unassoc_bare = self.repo.commit("unassoc_bare.txt", "ub\n", "chore: unassociated bare")
+        attest_sha = self.repo.commit(
+            "attest_ej2.txt",
+            "a\n",
+            f"feat: ejected attestor (#803)\n\n{_attestation_block([attested_bare], reason='only one')}",
+        )
+        pr_meta = {
+            803: self.repo.make_pr_meta(803, attest_sha, title="feat: ejected attestor", labels=["release-ejected"]),
+        }
+        commits = [
+            {"sha": attested_bare, "subject": "chore: attested bare"},
+            {"sha": unassoc_bare, "subject": "chore: unassociated bare"},
+            {"sha": attest_sha, "subject": "feat: ejected attestor (#803)"},
+        ]
+        verified, unverified = audit_integrated_commits(
+            commits,
+            lambda n: pr_meta.get(n),
+            lambda _m: (True, "ok"),
+            repo_dir=str(self.repo.work),
+            main_sha=self.repo.main_sha,
+            integration_branch=self.repo.today,
+        )
+        self.assertEqual(verified, [])
+        self.assertEqual([x["commit"]["sha"] for x in unverified], [unassoc_bare])
+
+    def test_non_bare_pr_with_failed_evidence_not_skipped_by_ejected_attestor(self) -> None:
+        self.repo.git("checkout", "-b", self.repo.today)
+        bad_pr_sha = self.repo.commit("bad_pr.txt", "bad\n", "feat: unverified pr (#804)")
+        attest_sha = self.repo.commit(
+            "attest_ej3.txt",
+            "a\n",
+            f"feat: ejected attestor (#805)\n\n{_attestation_block([bad_pr_sha], reason='should not skip pr')}",
+        )
+        pr_meta = {
+            804: self.repo.make_pr_meta(804, bad_pr_sha, title="feat: unverified pr"),
+            805: self.repo.make_pr_meta(805, attest_sha, title="feat: ejected attestor", labels=["release-ejected"]),
+        }
+        commits = [
+            {"sha": bad_pr_sha, "subject": "feat: unverified pr (#804)"},
+            {"sha": attest_sha, "subject": "feat: ejected attestor (#805)"},
+        ]
+        verified, unverified = audit_integrated_commits(
+            commits,
+            lambda n: pr_meta.get(n),
+            lambda m: (False, "missing_evidence") if m["number"] == 804 else (True, "ok"),
+            repo_dir=str(self.repo.work),
+            main_sha=self.repo.main_sha,
+            integration_branch=self.repo.today,
+        )
+        self.assertEqual(verified, [])
+        self.assertEqual(len(unverified), 1)
+        self.assertEqual(unverified[0]["commit"]["sha"], bad_pr_sha)
+        self.assertEqual(unverified[0].get("pr_number"), 804)
+
 if __name__ == "__main__":
     unittest.main()

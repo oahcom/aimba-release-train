@@ -8,6 +8,7 @@ import os
 import posixpath
 import re
 import subprocess
+import sys
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 _RELEASE_BRANCH_DATE_RE = re.compile(r"release/([0-9]{4}-[0-9]{2}-[0-9]{2})")
@@ -487,18 +488,33 @@ def apply_retroactive_pr_attestations(
     repo_dir: Optional[str],
     commit_order: Mapping[str, int],
     append_verified_via_fn: Callable[[Dict[str, Any], str], None],
+    blocked_attestors: Sequence[Dict[str, Any]] = (),
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Promote unverified historical commits covered by a later verified merged PR attestation."""
-    if not (unverified and verified and repo_dir):
+    if not (unverified and repo_dir and (verified or blocked_attestors)):
         return list(verified), list(unverified)
-    attestors = _collect_verified_attestors(verified, repo_dir=repo_dir)
-    if not attestors:
+    ejected_attestors = _collect_verified_attestors(blocked_attestors, repo_dir=repo_dir) if blocked_attestors else []
+    attestors = _collect_verified_attestors(verified, repo_dir=repo_dir) if verified else []
+    if not attestors and not ejected_attestors:
         return list(verified), list(unverified)
     promoted: List[Dict[str, Any]] = []
     remaining: List[Dict[str, Any]] = []
     for rec in unverified:
         commit = rec.get("commit")
         u_sha = str(commit.get("sha") or "").strip().lower() if isinstance(commit, Mapping) else ""
+        is_bare_commit = rec.get("pr_number") is None
+        ejected_by: Optional[int] = None
+        if is_bare_commit and ejected_attestors and _LOWER_HEX40_RE.fullmatch(u_sha):
+            for pr_num, attest_sha, attested_set in ejected_attestors:
+                if u_sha in attested_set and _is_strict_git_ancestor(repo_dir, u_sha, attest_sha):
+                    ejected_by = pr_num
+                    break
+        if ejected_by is not None:
+            print(
+                f"INFO: skipping bare commit {u_sha[:12]} retroactively attested by blocked/ejected PR #{ejected_by}",
+                file=sys.stderr,
+            )
+            continue
         matched_pr: Optional[int] = None
         if _LOWER_HEX40_RE.fullmatch(u_sha):
             for pr_num, attest_sha, attested_set in attestors:
