@@ -213,6 +213,7 @@ def _invoke_review_verifier(
     repo: str,
     integration_commit_sha: str,
     commit_timestamp: str | None = None,
+    verified_marker_out: dict[str, Any] | None = None,
 ) -> tuple[bool, str]:
     kwargs: dict[str, Any] = {
         "session_verifier": session_verifier,
@@ -230,6 +231,16 @@ def _invoke_review_verifier(
             accepts_ts = False
         if accepts_ts:
             kwargs["commit_timestamp"] = commit_timestamp
+    if verified_marker_out is not None:
+        try:
+            params = inspect.signature(review_verifier).parameters
+            accepts_out = "verified_marker_out" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+        except (TypeError, ValueError):
+            accepts_out = False
+        if accepts_out:
+            kwargs["verified_marker_out"] = verified_marker_out
     return review_verifier(comments, sha, **kwargs)
 
 
@@ -244,15 +255,18 @@ def _verify_rebased_candidate(
     rdir: str,
     fc: Any,
     commit_timestamp: str | None = None,
+    verified_marker_out: dict[str, Any] | None = None,
 ) -> tuple[bool, str]:
     ev_sha = _resolve_evidence_sha(raw_sha, rdir)
     if not ev_sha:
         return False, f"review evidence commit {raw_sha[:12]} is unavailable or ambiguous"
+    local_marker: dict[str, Any] = {}
     try:
         valid, rr = _invoke_review_verifier(
             rv, [marker], ev_sha, session_verifier=sv,
             pr_number=pr_num, repo=repo, integration_commit_sha=c_sha,
             commit_timestamp=commit_timestamp,
+            verified_marker_out=local_marker,
         )
     except Exception as exc:
         return False, f"review verification error: {exc}"
@@ -287,6 +301,13 @@ def _verify_rebased_candidate(
             return False, "integrated commit tree object is unavailable"
         tree = tl[0].strip().lower()
         if _HEX40.fullmatch(tree) and tree == target.stdout.strip().lower():
+            if verified_marker_out is not None:
+                if not local_marker:
+                    for _, parsed in iter_review_evidence_markers(marker, pattern=_MARKER):
+                        local_marker.update(parsed)
+                        break
+                verified_marker_out.clear()
+                verified_marker_out.update(local_marker)
             return True, "verified_via=rebase_tree_equivalence"
         return False, "rebase tree mismatch: reviewed changes do not reproduce the integrated commit tree"
     except (OSError, subprocess.SubprocessError, ValueError):
@@ -300,14 +321,17 @@ def verify_rebased_review_evidence(
     pr_number: int, repo: str, repo_dir: str,
     fetch_commit: Callable[[str], Any] | None = None,
     commit_timestamp: str | None = None,
+    verified_marker_out: dict[str, Any] | None = None,
 ) -> tuple[bool, str, str]:
     """Verify review provenance first, then prove the reviewed tree rebases exactly."""
     bodies = [_comment_body(item) for item in (comments or [])]
+    local_marker: dict[str, Any] = {}
     try:
         ok, reason = _invoke_review_verifier(
             review_verifier, bodies, head_sha, session_verifier=session_verifier,
             pr_number=pr_number, repo=repo, integration_commit_sha=commit_sha,
             commit_timestamp=commit_timestamp,
+            verified_marker_out=local_marker,
         )
         if ok:
             reviewed = _ensure_commit(head_sha, repo_dir, fetch_commit)
@@ -323,6 +347,9 @@ def verify_rebased_review_evidence(
             if not _HEX40.fullmatch(reviewed_tree_sha) or not _HEX40.fullmatch(integrated_tree_sha):
                 return False, "reviewed head or integrated commit tree SHA is invalid", ""
             if reviewed_tree_sha == integrated_tree_sha:
+                if verified_marker_out is not None:
+                    verified_marker_out.clear()
+                    verified_marker_out.update(local_marker)
                 return True, str(reason), "head_sha"
             reason = "integrated commit tree does not match reviewed head tree"
     except Exception as exc:
@@ -332,11 +359,16 @@ def verify_rebased_review_evidence(
     head_failure_reason = str(reason or "") if head_matched else ""
 
     for marker, raw_sha in candidates:
+        rebased_marker: dict[str, Any] = {}
         ok_rebase, rebase_reason = _verify_rebased_candidate(
             marker, raw_sha, commit_sha, review_verifier, session_verifier,
             pr_number, repo, repo_dir, fetch_commit, commit_timestamp=commit_timestamp,
+            verified_marker_out=rebased_marker,
         )
         if ok_rebase:
+            if verified_marker_out is not None:
+                verified_marker_out.clear()
+                verified_marker_out.update(rebased_marker)
             return True, rebase_reason, "rebase_tree_equivalence"
         reason = rebase_reason
     final_reason = str(reason or "no valid review evidence")
