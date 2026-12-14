@@ -2,10 +2,14 @@
 from __future__ import annotations
 
 import io
+import subprocess
+import tempfile
 import unittest
 from contextlib import redirect_stderr
+from pathlib import Path
 from unittest import mock
 
+import scripts.ci.pr_preflight_cli as preflight
 import scripts.ci.release_approval as ra
 import scripts.ci.release_train_evidence as rte
 import scripts.ci.release_train_owner_dispatch as rtod
@@ -489,6 +493,349 @@ class PerPrOwnerScopeReuseTest(RealGitDomainScopeReuseTestBase):
         )
         self.assertEqual(results, {})
         self.assertEqual([oid for oid, _p, _sha in pending], ["A"])
+
+    def test_lagging_pr_behind_main_hits_via_merge_base_and_aligns_with_preflight(self) -> None:
+        # PR 501 and PR 502 branch off old_main (self.base_sha)
+        old_main = self.base_sha
+        pr501_sha = self._create_pr_branch_commit(
+            "pr-501", {"crates/mod_c/lag_a.rs": "pub fn lag_a() -> u32 { 501 }\n"}, "feat(mod_c): lag_a"
+        )
+        pr502_sha = self._create_pr_branch_commit(
+            "pr-502", {"crates/mod_c/lag_b.rs": "pub fn lag_b() -> u32 { 502 }\n"}, "feat(mod_c): lag_b"
+        )
+        # Advance main with unrelated commits (including another file in Owner C's domain!)
+        _git_run(self.repo, "checkout", "main")
+        new_main = self._commit_files(
+            {
+                "crates/mod_c/unrelated_main.rs": "pub fn main_only() -> u32 { 999 }\n",
+                "crates/mod_b/main_b.rs": "pub fn main_b() -> u32 { 999 }\n",
+            },
+            "chore: advance main ahead of PR branches",
+        )
+        self.assertNotEqual(old_main, new_main)
+        self.base_sha = new_main
+
+        # Verify pr_preflight_cli aligns 100% with compute_pr_owner_scope_fingerprint on lagging PR
+        changed_501 = preflight._git_changed_files(self.repo, new_main, pr501_sha, resolved=True)
+        self.assertEqual(changed_501, ["crates/mod_c/lag_a.rs"])
+        plan_501 = preflight.build_preflight_plan(
+            repo=REPO_SLUG,
+            repo_root=self.repo,
+            pr_number=501,
+            base_sha=new_main,
+            head_sha=pr501_sha,
+            changed_files=changed_501,
+            config=self.owners_cfg,
+            layer="2",
+        )
+        sliced_501 = rtos_scope.compute_pr_owner_scope_fingerprint(
+            self.repo, "C", new_main, pr501_sha, config=self.owners_cfg, repo=REPO_SLUG
+        )
+        self.assertIsNotNone(sliced_501)
+        assert sliced_501 is not None
+        self.assertEqual(sliced_501[1], frozenset({"crates/mod_c/lag_a.rs"}))
+        self.assertEqual(plan_501["prompts"]["owner_C"]["domain_scope_fingerprint"], sliced_501[0])
+
+        # Merge lagging PRs onto new_main and verify per-PR reuse hits cleanly
+        batch_sha = self._merge_prs_into_staging("release-staging/split-2026-12-14-66666666", ["pr-501", "pr-502"])
+        fp_batch = rtos_scope.compute_owner_domain_scope_fingerprint(
+            self.repo, "C", self.owners_cfg, base_sha=new_main, release_sha=batch_sha, repo=REPO_SLUG
+        )
+        self.assertIsNotNone(fp_batch)
+        self._record_pr_approval_receipt(
+            owner_id="C", pr_num=501, pr_head_sha=pr501_sha, sid="66666666-6666-4666-8666-666666666501", backend="gemini"
+        )
+        self._record_pr_approval_receipt(
+            owner_id="C", pr_num=502, pr_head_sha=pr502_sha, sid="66666666-6666-4666-8666-666666666502", backend="chatgpt"
+        )
+        batch_prompt_c = self._build_stage1_prompt(
+            "C",
+            release_sha=batch_sha,
+            staging_branch="release-staging/split-2026-12-14-66666666",
+            pr_numbers=[501, 502],
+            fp=fp_batch,
+        )
+        with redirect_stderr(io.StringIO()):
+            results, pending = rtod._partition_stage1_owners(
+                owner_prompts=[("C", batch_prompt_c)],
+                last_good_sha=batch_sha,
+                session_db=str(self.session_db),
+                base_forbidden_sessions=[],
+                verify_owner_session_fn=rte.verify_owner_session_in_sqlite,
+                find_verified_owner_session_fn=rte.find_verified_owner_session_in_sqlite,
+                use_canonical_receipt_reuse=True,
+                base_sha=new_main,
+                domain_scope_fingerprints={"C": fp_batch},
+                chief_owner="A",
+                repo=REPO_SLUG,
+                repo_root=self.repo,
+                owners_cfg=self.owners_cfg,
+                pr_head_shas={501: pr501_sha, 502: pr502_sha},
+                expected_pr_numbers=[501, 502],
+            )
+        self.assertEqual(pending, [])
+        self.assertIn("C", results)
+        self.assertEqual(results["C"][0].verdict, "APPROVE")
+
+    def test_crisscross_merge_base_and_main_same_file_modification_fail_closed(self) -> None:
+        # Case A: Criss-cross merge produces 2 merge-bases -> Fail-Closed
+        _git_run(self.repo, "checkout", "-B", "cc-left", self.base_sha)
+        left_1 = self._commit_files({"crates/mod_c/cc_left.rs": "pub fn l1() -> u32 { 1 }\n"}, "cc left 1")
+        _git_run(self.repo, "checkout", "-B", "cc-right", self.base_sha)
+        right_1 = self._commit_files({"crates/mod_c/cc_right.rs": "pub fn r1() -> u32 { 1 }\n"}, "cc right 1")
+        _git_run(self.repo, "checkout", "cc-left")
+        _git_run(self.repo, "merge", "--no-ff", "-m", "merge right into left", right_1)
+        cc_base = _git_run(self.repo, "rev-parse", "HEAD").lower()
+        _git_run(self.repo, "checkout", "cc-right")
+        _git_run(self.repo, "merge", "--no-ff", "-m", "merge left into right", left_1)
+        cc_head = self._commit_files({"crates/mod_c/cc_head.rs": "pub fn h() -> u32 { 2 }\n"}, "cc head")
+        self.assertIsNone(rtos_scope._resolve_unique_merge_base(self.repo, cc_base, cc_head))
+        self.assertIsNone(
+            rtos_scope.compute_pr_owner_scope_fingerprint(
+                self.repo, "C", cc_base, cc_head, config=self.owners_cfg, repo=REPO_SLUG
+            )
+        )
+
+        # Case B: main modifies the same file as lagging PR (non-conflicting lines so merge succeeds,
+        # but src_blob/dst_blob diverge between mb..pr_head and new_main..batch_sha) -> Fail-Closed
+        _git_run(self.repo, "checkout", "main")
+        old_main = self._commit_files(
+            {"crates/mod_c/shared.rs": "pub fn top() -> u32 { 1 }\n\n\n\n\n\npub fn bottom() -> u32 { 1 }\n"},
+            "chore: add shared.rs",
+        )
+        self.base_sha = old_main
+        pr601_sha = self._create_pr_branch_commit(
+            "pr-601",
+            {"crates/mod_c/shared.rs": "pub fn top() -> u32 { 601 }\n\n\n\n\n\npub fn bottom() -> u32 { 1 }\n"},
+            "feat(mod_c): update top in pr-601",
+        )
+        _git_run(self.repo, "checkout", "main")
+        new_main = self._commit_files(
+            {"crates/mod_c/shared.rs": "pub fn top() -> u32 { 1 }\n\n\n\n\n\npub fn bottom() -> u32 { 999 }\n"},
+            "chore: update bottom on main",
+        )
+        self.base_sha = new_main
+        batch_sha = self._merge_prs_into_staging("release-staging/split-2026-12-14-77777777", ["pr-601"])
+        self.assertIsNone(
+            rtos_scope.collect_disjoint_pr_owner_scopes(
+                self.repo,
+                owner_id="C",
+                owners_cfg=self.owners_cfg,
+                base_sha=new_main,
+                release_sha=batch_sha,
+                pr_head_shas={601: pr601_sha},
+                expected_pr_numbers=[601],
+                repo=REPO_SLUG,
+            )
+        )
+
+    def test_missing_local_integrated_pr_head_fetches_on_demand_from_origin(self) -> None:
+        pr701_sha = self._create_pr_branch_commit(
+            "pr-701", {"crates/mod_c/int_a.rs": "pub fn int_a() -> u32 { 701 }\n"}, "feat(mod_c): int_a"
+        )
+        pr702_sha = self._create_pr_branch_commit(
+            "pr-702", {"crates/mod_c/int_b.rs": "pub fn int_b() -> u32 { 702 }\n"}, "feat(mod_c): int_b"
+        )
+        # Build staging by cherry-picking pr-701 (simulating integrated PR whose head_sha is not in staging ancestry)
+        # and merging pr-702.
+        _git_run(self.repo, "checkout", "-B", "release-staging/split-2026-12-14-88888888", self.base_sha)
+        _git_run(self.repo, "cherry-pick", "--no-commit", pr701_sha)
+        _git_run(self.repo, "commit", "-m", "integrated squash pr-701")
+        _git_run(self.repo, "merge", "--no-ff", "-m", "merge pr-702", "pr-702")
+        batch_sha = _git_run(self.repo, "rev-parse", "HEAD").lower()
+
+        with tempfile.TemporaryDirectory(prefix="art-bare-origin-") as tmp_root:
+            bare_origin = Path(tmp_root) / "origin.git"
+            fresh_clone = Path(tmp_root) / "fresh_wt"
+            subprocess.run(["git", "init", "--bare", str(bare_origin)], check=True, capture_output=True)
+            _git_run(self.repo, "remote", "add", "bare_test", str(bare_origin))
+            _git_run(self.repo, "push", "bare_test", "main:refs/heads/main")
+            _git_run(self.repo, "push", "bare_test", f"{batch_sha}:refs/heads/staging")
+            _git_run(self.repo, "push", "bare_test", f"{pr701_sha}:refs/pull/701/head")
+            _git_run(self.repo, "push", "bare_test", f"{pr702_sha}:refs/pull/702/head")
+
+            subprocess.run(
+                ["git", "clone", "--no-local", "--single-branch", "--branch", "staging", str(bare_origin), str(fresh_clone)],
+                check=True,
+                capture_output=True,
+            )
+            _git_run(fresh_clone, "fetch", "origin", "main")
+            # Confirm pr701_sha is genuinely absent locally before on-demand fetch
+            self.assertFalse(rtos_scope._git_commit_exists(fresh_clone, pr701_sha))
+
+            impacted = rtos_scope.collect_disjoint_pr_owner_scopes(
+                fresh_clone,
+                owner_id="C",
+                owners_cfg=self.owners_cfg,
+                base_sha=self.base_sha,
+                release_sha=batch_sha,
+                pr_head_shas={701: pr701_sha, 702: pr702_sha},
+                expected_pr_numbers=[701, 702],
+                repo=REPO_SLUG,
+            )
+            self.assertIsNotNone(impacted)
+            assert impacted is not None
+            self.assertEqual([n for n, _h, _fp in impacted], [701, 702])
+            self.assertTrue(rtos_scope._git_commit_exists(fresh_clone, pr701_sha))
+
+            # Unfetchable PR SHA still fails closed
+            self.assertIsNone(
+                rtos_scope.collect_disjoint_pr_owner_scopes(
+                    fresh_clone,
+                    owner_id="C",
+                    owners_cfg=self.owners_cfg,
+                    base_sha=self.base_sha,
+                    release_sha=batch_sha,
+                    pr_head_shas={701: pr701_sha, 709: "deadbeef" * 5},
+                    expected_pr_numbers=[701, 709],
+                    repo=REPO_SLUG,
+                )
+            )
+
+    def test_multi_pr_reused_sessions_propagate_to_forbidden_stage1_stage2_and_verify(self) -> None:
+        pr801_sha = self._create_pr_branch_commit(
+            "pr-801",
+            {
+                "crates/mod_c/iso_a.rs": "pub fn iso_a() -> u32 { 801 }\n",
+                "crates/mod_b/iso_b.rs": "pub fn iso_b() -> u32 { 801 }\n",
+            },
+            "feat: touch mod_c and mod_b",
+        )
+        pr802_sha = self._create_pr_branch_commit(
+            "pr-802",
+            {"crates/mod_c/iso_c.rs": "pub fn iso_c() -> u32 { 802 }\n"},
+            "feat: touch mod_c iso_c",
+        )
+        batch_sha = self._merge_prs_into_staging("release-staging/split-2026-12-14-99999999", ["pr-801", "pr-802"])
+        fp_c = rtos_scope.compute_owner_domain_scope_fingerprint(
+            self.repo, "C", self.owners_cfg, base_sha=self.base_sha, release_sha=batch_sha, repo=REPO_SLUG
+        )
+        fp_b = rtos_scope.compute_owner_domain_scope_fingerprint(
+            self.repo, "B", self.owners_cfg, base_sha=self.base_sha, release_sha=batch_sha, repo=REPO_SLUG
+        )
+        s1 = "81111111-1111-4111-8111-111111111801"
+        s2 = "82222222-2222-4222-8222-222222222802"
+        self._record_pr_approval_receipt(owner_id="C", pr_num=801, pr_head_sha=pr801_sha, sid=s1, backend="gemini")
+        self._record_pr_approval_receipt(owner_id="C", pr_num=802, pr_head_sha=pr802_sha, sid=s2, backend="chatgpt")
+        # Adversarial: Owner B receipt attempts to reuse S2 (the second PR's session from Owner C!)
+        self._record_pr_approval_receipt(owner_id="B", pr_num=801, pr_head_sha=pr801_sha, sid=s2, backend="gemini")
+
+        prompt_c = self._build_stage1_prompt(
+            "C", release_sha=batch_sha, staging_branch="release-staging/split-2026-12-14-99999999", pr_numbers=[801, 802], fp=fp_c
+        )
+        prompt_b = self._build_stage1_prompt(
+            "B", release_sha=batch_sha, staging_branch="release-staging/split-2026-12-14-99999999", pr_numbers=[801, 802], fp=fp_b
+        )
+
+        with redirect_stderr(io.StringIO()):
+            results, pending = rtod._partition_stage1_owners(
+                owner_prompts=[("C", prompt_c), ("B", prompt_b)],
+                last_good_sha=batch_sha,
+                session_db=str(self.session_db),
+                base_forbidden_sessions=[],
+                verify_owner_session_fn=rte.verify_owner_session_in_sqlite,
+                find_verified_owner_session_fn=rte.find_verified_owner_session_in_sqlite,
+                use_canonical_receipt_reuse=True,
+                base_sha=self.base_sha,
+                domain_scope_fingerprints={"C": fp_c, "B": fp_b},
+                chief_owner="A",
+                repo=REPO_SLUG,
+                repo_root=self.repo,
+                owners_cfg=self.owners_cfg,
+                pr_head_shas={801: pr801_sha, 802: pr802_sha},
+                expected_pr_numbers=[801, 802],
+            )
+        self.assertIn("C", results)
+        reused_c = results["C"][0]
+        self.assertEqual(reused_c.reused_session_ids, (s1, s2))
+        self.assertEqual(reused_c.all_session_ids, (s1, s2))
+        # Owner B MUST be blocked from reusing S2 and remain pending!
+        self.assertNotIn("B", results)
+        self.assertEqual([oid for oid, _p, _sha in pending], ["B"])
+
+        # Verify collect_cmd_owner_approvals forwards BOTH S1 and S2 to Stage 2 Chief Owner A forbidden_sessions
+        captured_chief_forbidden: list[str] = []
+        s3_b = "83333333-3333-4333-8333-333333333803"
+        s4_a = "84444444-4444-4444-8444-444444444804"
+
+        def spy_eval_owner(**kw):
+            captured_chief_forbidden.extend(kw["forbidden_sessions"])
+            return (
+                ra.OwnerApproval(
+                    owner="A", release_sha=batch_sha, session_id=s4_a, verdict="APPROVE", summary="Chief Owner A ok"
+                ),
+                None,
+            )
+
+        def fake_stage1_dispatch(_argv, prompt: str, **_kw):
+            reply = _make_eq_reply("B", batch_sha, verdict="APPROVE", session_id=s3_b)
+            self._persist_gemini_receipt(sid=s3_b, prompt=prompt, reply=reply)
+            return reply, s3_b
+
+        ctx = rtogc.OwnerGateRoundContext(
+            tmpdir=self.repo,
+            main_sha=self.base_sha,
+            staging_branch="release-staging/split-2026-12-14-99999999",
+            last_good_sha=batch_sha,
+            round_num=1,
+            owners_cfg=self.owners_cfg,
+            accepted=[801, 802],
+            integrated_pr_nums=[],
+            changed_files=["crates/mod_b/iso_b.rs", "crates/mod_c/iso_a.rs", "crates/mod_c/iso_c.rs"],
+            diff_summary="",
+            impacted_module_owners=["C", "B"],
+            chief_owner="A",
+            baseline_only=False,
+            partial_batch=False,
+            source_release_branch=None,
+            repo=REPO_SLUG,
+            pr_head_shas={801: pr801_sha, 802: pr802_sha},
+        )
+        with mock.patch.object(ra, "dispatch_owner_eval_with_retry", side_effect=fake_stage1_dispatch), redirect_stderr(io.StringIO()):
+            collected = rtogc.collect_cmd_owner_approvals(
+                ctx,
+                chatgpt_eval_cmd="fake-eval",
+                session_db=str(self.session_db),
+                pr_worker_sessions=["worker-sess-1"],
+                approval_diagnostics=[],
+                verify_owner_session_fn=rte.verify_owner_session_in_sqlite,
+                find_verified_owner_session_fn=rte.find_verified_owner_session_in_sqlite,
+                owner_max_workers=1,
+                owner_retry_attempts=1,
+                owner_retry_delay_seconds=0.0,
+                fallback_eval_cmd=None,
+                sleep_fn=lambda _: None,
+                ra_mod=ra,
+                dispatch_stage1_fn=rtod.dispatch_stage1_module_owners,
+                eval_owner_fn=spy_eval_owner,
+                append_diag_fn=lambda diags, d: diags.append(d) if d is not None else None,
+                use_canonical_receipt_reuse=True,
+            )
+        self.assertIn(s1, captured_chief_forbidden)
+        self.assertIn(s2, captured_chief_forbidden)
+        self.assertIn(s3_b, captured_chief_forbidden)
+        ok_dec = ra.verify_all_owner_approvals(["C", "B"], "A", collected, expected_sha=batch_sha, forbidden_sessions=["worker-sess-1"])
+        self.assertTrue(ok_dec.approved, ok_dec.reason)
+
+        # Verify verify_all_owner_approvals rejects Chief Owner A reusing S2
+        bad_chief = ra.OwnerApproval(
+            owner="A", release_sha=batch_sha, session_id=s2, verdict="APPROVE", summary="Chief Owner A reused S2"
+        )
+        bad_b = ra.OwnerApproval(
+            owner="B", release_sha=batch_sha, session_id=s3_b, verdict="APPROVE", summary="Owner B distinct session"
+        )
+        dec_reused_s2 = ra.verify_all_owner_approvals(["C", "B"], "A", [reused_c, bad_b, bad_chief], expected_sha=batch_sha)
+        self.assertFalse(dec_reused_s2.approved)
+        self.assertEqual(dec_reused_s2.verdict, "UNKNOWN")
+        self.assertIn(s2, dec_reused_s2.reason)
+
+        # Verify verify_all_owner_approvals rejects S2 colliding with PR worker session
+        dec_worker_s2 = ra.verify_all_owner_approvals(
+            ["C", "B"], "A", [reused_c, bad_b, collected[-1]], expected_sha=batch_sha, forbidden_sessions=[s2]
+        )
+        self.assertFalse(dec_worker_s2.approved)
+        self.assertEqual(dec_worker_s2.verdict, "UNKNOWN")
+        self.assertIn(s2, dec_worker_s2.reason)
 
 
 if __name__ == "__main__":

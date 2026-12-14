@@ -42,9 +42,12 @@ from scripts.ci.release_approval import (
     resolve_impacted_owners,
 )
 from scripts.ci.release_train_drift_gate import (
-    collect_git_raw_diff_entries,
     compute_owner_domain_scope_fingerprint,
     normalize_repo_id,
+)
+from scripts.ci.release_train_owner_scope import (
+    _resolve_unique_merge_base,
+    collect_pr_git_raw_diff_entries,
 )
 from scripts.ci.release_train_common import VALID_EVAL_PROVIDERS
 from scripts.ci.release_train_eleven_questions import prompt_requires_eleven_questions
@@ -224,8 +227,18 @@ def _git_changed_files(
         repo_root, base_sha, head_sha, resolved=resolved,
         deadline_monotonic=deadline_monotonic, clock_fn=clock_fn,
     )
+    if resolved_base == resolved_head:
+        return []
+    mb = _resolve_unique_merge_base(
+        repo_root, resolved_base, resolved_head,
+        deadline_monotonic=deadline_monotonic, clock_fn=clock_fn,
+    )
+    if mb is None:
+        raise ValueError(
+            f"Unable to resolve unique merge-base for {resolved_base}..{resolved_head} (Fail-Closed)"
+        )
     proc = _run_git_with_deadline(
-        ["git", "-c", "core.quotePath=false", "diff", "--name-only", "--no-renames", "-z", f"{resolved_base}..{resolved_head}", "--"],
+        ["git", "-c", "core.quotePath=false", "diff", "--name-only", "--no-renames", "-z", f"{mb}..{resolved_head}", "--"],
         cwd=repo_root, check=True,
         default_timeout=60.0 if deadline_monotonic is not None else None,
         deadline_monotonic=deadline_monotonic, clock_fn=clock_fn, context="git diff --name-only",
@@ -246,8 +259,18 @@ def _git_diff_stat(
         repo_root, base_sha, head_sha, resolved=resolved,
         deadline_monotonic=deadline_monotonic, clock_fn=clock_fn,
     )
+    if resolved_base == resolved_head:
+        return ""
+    mb = _resolve_unique_merge_base(
+        repo_root, resolved_base, resolved_head,
+        deadline_monotonic=deadline_monotonic, clock_fn=clock_fn,
+    )
+    if mb is None:
+        raise ValueError(
+            f"Unable to resolve unique merge-base for {resolved_base}..{resolved_head} (Fail-Closed)"
+        )
     proc = _run_git_with_deadline(
-        ["git", "-c", "core.quotePath=false", "diff", "--stat", f"{resolved_base}..{resolved_head}", "--"],
+        ["git", "-c", "core.quotePath=false", "diff", "--stat", f"{mb}..{resolved_head}", "--"],
         cwd=repo_root, check=True,
         default_timeout=60.0 if deadline_monotonic is not None else None,
         deadline_monotonic=deadline_monotonic, clock_fn=clock_fn, context="git diff --stat",
@@ -383,7 +406,7 @@ def build_preflight_plan(
             for oid in owner_ids_for_plan
         )
         raw_diff_entries = (
-            collect_git_raw_diff_entries(
+            collect_pr_git_raw_diff_entries(
                 repo_root, norm_base, norm_head,
                 deadline_monotonic=deadline_monotonic, clock_fn=clock_fn,
             )

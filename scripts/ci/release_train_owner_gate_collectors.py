@@ -114,6 +114,17 @@ def _extract_worker_sessions_from_comment(
     return sessions
 
 
+def _expand_approval_session_ids(approvals: Sequence[Any]) -> List[str]:
+    """Collect all unique non-empty session IDs (primary + per-PR reused) across OwnerApprovals."""
+    seen: List[str] = []
+    for ap in approvals:
+        for raw_sid in (getattr(ap, "session_id", ""), *(getattr(ap, "reused_session_ids", ()) or ())):
+            sid = str(raw_sid or "").strip()
+            if sid and sid not in seen:
+                seen.append(sid)
+    return seen
+
+
 def collect_cmd_owner_approvals(
     ctx: OwnerGateRoundContext,
     *,
@@ -218,7 +229,7 @@ def collect_cmd_owner_approvals(
             round_num=ctx.round_num,
             last_good_sha=ctx.last_good_sha,
             session_db=session_db,
-            forbidden_sessions=[*pr_worker_sessions, *(ap.session_id for ap in collected)],
+            forbidden_sessions=[*pr_worker_sessions, *_expand_approval_session_ids(collected)],
             verify_owner_session_fn=verify_owner_session_fn,
             find_verified_owner_session_fn=find_verified_owner_session_fn,
             owner_retry_attempts=owner_retry_attempts,

@@ -172,6 +172,95 @@ def collect_git_raw_diff_entries(
     return _parse_git_raw_diff_z(proc.stdout)
 
 
+def _resolve_unique_merge_base(
+    repo_root: Path,
+    base_sha: str,
+    head_sha: str,
+    *,
+    timeout: float = 30.0,
+    deadline_monotonic: Optional[float] = None,
+    clock_fn: Callable[[], float] = time.monotonic,
+) -> Optional[str]:
+    """Return the single unique merge-base commit between `base_sha` and `head_sha` (Fail-Closed)."""
+    b_sha = str(base_sha or "").strip().lower()
+    h_sha = str(head_sha or "").strip().lower()
+    if not (_HEX40_RE.fullmatch(b_sha) and _HEX40_RE.fullmatch(h_sha)) or b_sha == h_sha:
+        return None
+    eff_timeout = _remaining_timeout(
+        timeout, deadline_monotonic, clock_fn=clock_fn, context="git merge-base --all"
+    )
+    try:
+        proc = subprocess.run(
+            ["git", "merge-base", "--all", b_sha, h_sha],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            timeout=eff_timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        if deadline_monotonic is not None:
+            raise TimeoutError("deadline reached during git merge-base --all") from exc
+        return None
+    except TimeoutError:
+        raise
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
+        return None
+    if proc.returncode != 0:
+        return None
+    bases = [ln.strip().lower() for ln in (proc.stdout or "").splitlines() if ln.strip()]
+    if len(bases) != 1 or not _HEX40_RE.fullmatch(bases[0]):
+        return None
+    return bases[0]
+
+
+def collect_pr_git_raw_diff_entries(
+    repo_root: Path,
+    base_sha: str,
+    pr_head_sha: str,
+    *,
+    timeout: float = 60.0,
+    deadline_monotonic: Optional[float] = None,
+    clock_fn: Callable[[], float] = time.monotonic,
+) -> Optional[Dict[str, RawDiffEntry]]:
+    """Collect a PR's own incremental raw diff (`merge-base..pr_head_sha`), Fail-Closed on multi/missing merge-base."""
+    mb = _resolve_unique_merge_base(
+        repo_root, base_sha, pr_head_sha, timeout=min(timeout, 30.0),
+        deadline_monotonic=deadline_monotonic, clock_fn=clock_fn,
+    )
+    if mb is None:
+        return None
+    return collect_git_raw_diff_entries(
+        repo_root, mb, pr_head_sha, timeout=timeout,
+        deadline_monotonic=deadline_monotonic, clock_fn=clock_fn,
+    )
+
+
+def _git_commit_exists(repo_root: Path, commit_sha: str, *, timeout: float = 10.0) -> bool:
+    try:
+        proc = subprocess.run(
+            ["git", "cat-file", "-e", f"{commit_sha}^{{commit}}"],
+            cwd=str(repo_root), capture_output=True, text=True, timeout=timeout, check=False,
+        )
+        return proc.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _ensure_pr_commit_available(repo_root: Path, pr_num: int, head_sha: str, *, timeout: float = 30.0) -> bool:
+    """Verify `head_sha` exists locally as a commit, fetching read-only `origin refs/pull/<pr>/head` on demand."""
+    if _git_commit_exists(repo_root, head_sha):
+        return True
+    try:
+        proc = subprocess.run(
+            ["git", "fetch", "--no-tags", "origin", f"refs/pull/{pr_num}/head"],
+            cwd=str(repo_root), capture_output=True, text=True, timeout=timeout, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return proc.returncode == 0 and _git_commit_exists(repo_root, head_sha)
+
+
 def _resolve_non_chief_owner_spec(
     owner_id: str,
     config: Mapping[str, Any],
@@ -307,7 +396,7 @@ def compute_pr_owner_scope_fingerprint(
     entries_by_path = (
         raw_diff_entries
         if raw_diff_entries is not None
-        else collect_git_raw_diff_entries(
+        else collect_pr_git_raw_diff_entries(
             root, b_sha, h_sha, deadline_monotonic=deadline_monotonic, clock_fn=clock_fn
         )
     )
@@ -445,7 +534,11 @@ def collect_disjoint_pr_owner_scopes(
         if pr_raw_diff_cache is not None and h_sha in pr_raw_diff_cache:
             pr_entries = pr_raw_diff_cache[h_sha]
         else:
-            pr_entries = collect_git_raw_diff_entries(root, b_sha, h_sha)
+            pr_entries = (
+                collect_pr_git_raw_diff_entries(root, b_sha, h_sha)
+                if _ensure_pr_commit_available(root, pr_num, h_sha)
+                else None
+            )
             if pr_raw_diff_cache is not None:
                 pr_raw_diff_cache[h_sha] = pr_entries
         if pr_entries is None:

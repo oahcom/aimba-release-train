@@ -31,6 +31,11 @@ from release_train_owner_state import (
 DEFAULT_OWNER_MAX_WORKERS = 4
 
 
+def _collect_approval_session_ids(approval: Any) -> List[str]:
+    raw_sids = (getattr(approval, "session_id", ""), *(getattr(approval, "reused_session_ids", ()) or ()))
+    return list(dict.fromkeys(str(s).strip() for s in raw_sids if s and str(s).strip()))
+
+
 def find_per_pr_owner_scope_approval_in_receipts(
     session_db: Path,
     *,
@@ -109,6 +114,7 @@ def find_per_pr_owner_scope_approval_in_receipts(
         owner=primary.owner, release_sha=r_sha, session_id=primary.session_id,
         verdict=primary.verdict, rejected_prs=primary.rejected_prs, batch_block=primary.batch_block,
         summary=f"[reused per_pr_owner_scope_fingerprint:{pr_tags}] {primary.summary}",
+        reused_session_ids=tuple(ap.session_id for _, _, ap in matched),
     )
     return rebound, f"per_pr_owner_scope_fingerprint:{pr_tags}"
 
@@ -138,37 +144,20 @@ def _lookup_reusable_owner_approval(
     """Lookup reusable verified APPROVE via unified dual-DB canonical guard or injected test finder."""
     if use_canonical_receipt_reuse:
         hit = find_reusable_owner_approval_in_receipts(
-            Path(session_db),
-            release_sha=last_good_sha,
-            expected_owner=owner_id,
-            expected_prompt=prompt,
-            owner_prompt_matcher=_owner_prompt_matches,
-            forbidden_sessions=list(forbidden_sessions),
-            verify_owner_session_fn=verify_owner_session_fn,
-            base_sha=base_sha,
-            domain_scope_fingerprint=domain_scope_fingerprint,
-            chief_owner=chief_owner,
-            repo=repo,
+            Path(session_db), release_sha=last_good_sha, expected_owner=owner_id, expected_prompt=prompt,
+            owner_prompt_matcher=_owner_prompt_matches, forbidden_sessions=list(forbidden_sessions),
+            verify_owner_session_fn=verify_owner_session_fn, base_sha=base_sha,
+            domain_scope_fingerprint=domain_scope_fingerprint, chief_owner=chief_owner, repo=repo,
         )
         if hit is not None:
             return hit[0], hit[1]
         per_pr_hit = find_per_pr_owner_scope_approval_in_receipts(
-            Path(session_db),
-            release_sha=last_good_sha,
-            expected_owner=owner_id,
-            expected_prompt=prompt,
-            owner_prompt_matcher=_owner_prompt_matches,
-            forbidden_sessions=list(forbidden_sessions),
-            verify_owner_session_fn=verify_owner_session_fn,
-            base_sha=base_sha,
-            domain_scope_fingerprint=domain_scope_fingerprint,
-            chief_owner=chief_owner,
-            repo=repo,
-            repo_root=repo_root,
-            owners_cfg=owners_cfg,
-            pr_head_shas=pr_head_shas,
-            expected_pr_numbers=expected_pr_numbers,
-            batch_raw_diff_entries=batch_raw_diff_entries,
+            Path(session_db), release_sha=last_good_sha, expected_owner=owner_id, expected_prompt=prompt,
+            owner_prompt_matcher=_owner_prompt_matches, forbidden_sessions=list(forbidden_sessions),
+            verify_owner_session_fn=verify_owner_session_fn, base_sha=base_sha,
+            domain_scope_fingerprint=domain_scope_fingerprint, chief_owner=chief_owner, repo=repo,
+            repo_root=repo_root, owners_cfg=owners_cfg, pr_head_shas=pr_head_shas,
+            expected_pr_numbers=expected_pr_numbers, batch_raw_diff_entries=batch_raw_diff_entries,
             pr_raw_diff_cache=pr_raw_diff_cache,
         )
         if per_pr_hit is not None:
@@ -297,7 +286,7 @@ def _partition_stage1_owners(
         )
         if reused is not None:
             results[oid] = (reused, None)
-            active_forbidden.append(reused.session_id)
+            active_forbidden.extend(_collect_approval_session_ids(reused))
         else:
             pending.append((oid, prompt, prompt_sha))
     return results, pending
