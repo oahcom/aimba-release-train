@@ -610,14 +610,17 @@ def _parse_owner_approval_with_code(
         return None, f"Owner {expected_owner}: missing required dispatcher expected_session_id (Fail-Closed)", BUG_CODE_BINDING_PROTOCOL_ERROR
 
     raw_text = text or ""
-    auth_text, block_auth_text, aborted_unclosed = strip_non_authoritative_both_with_meta(raw_text)
+    pre_tf = _TRAILING_FENCED_APPROVAL_RE.search(raw_text) if require_expected_session_id else None
+    auth_text, block_auth_text, aborted_unclosed = strip_non_authoritative_both_with_meta(
+        raw_text[:pre_tf.start()] if pre_tf is not None else raw_text
+    )
     matches = list(APPROVAL_BLOCK_RE.finditer(auth_text))
     if ignore_other_target_blocks:
         matches = filter_target_approval_matches(matches, expected_owner=expected_owner, expected_sha=expected_sha)
     used_trailing_fence = False
     tf_match: re.Match[str] | None = None
     if not matches and require_expected_session_id and not aborted_unclosed:
-        tf_match = _TRAILING_FENCED_APPROVAL_RE.search(raw_text)
+        tf_match = pre_tf
         if tf_match is not None:
             inner = tf_match.group("inner")
             if not any(_FENCE_LINE_RE.match(ln) for ln in inner.splitlines()):
@@ -660,13 +663,13 @@ def _parse_owner_approval_with_code(
 
     chosen = parsed_blocks[-1]
     if chosen.verdict == "APPROVE":
-        outside_text = APPROVAL_BLOCK_RE.sub("", auth_text)
-        block_outside = outside_text if block_auth_text is auth_text else APPROVAL_BLOCK_RE.sub("", block_auth_text)
+        outside_text = auth_text if used_trailing_fence else APPROVAL_BLOCK_RE.sub("", auth_text)
+        block_outside = outside_text if block_auth_text is auth_text else (block_auth_text if used_trailing_fence else APPROVAL_BLOCK_RE.sub("", block_auth_text))
         inner_outside = APPROVAL_BLOCK_RE.sub("", tf_match.group("inner")) if used_trailing_fence and tf_match is not None else ""
         block_conflict_scan = strip_code_for_conflict_scan(block_outside, strip_block_markdown=False)
         if (
             has_outside_body_rejection_conflict(outside_text)
-            or has_outside_body_rejection_conflict(inner_outside)
+            or (inner_outside and has_outside_body_rejection_conflict(inner_outside))
             or _has_outside_backtick_verdict_line_conflict(block_outside)
             or _has_outside_backtick_verdict_line_conflict(inner_outside)
             or (block_conflict_scan != outside_text and has_outside_body_rejection_conflict(block_conflict_scan))

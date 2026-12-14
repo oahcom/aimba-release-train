@@ -14,12 +14,13 @@ import unicodedata
 try:
     from scripts.ci.release_train_eleven_questions import strip_code_for_conflict_scan
     from scripts.ci._release_approval_text_norm import (
+        _ANY_HTML_TAG_START_RE,
         _RE_IGNORECASE_FOLD,
-        _SAFE_HTML_INLINE_TAG_START_RE,
         _VERDICT_LABEL_RE,
         _iter_html_normalized_variants,
         _normalize_clause,
         _normalize_conflict_text,
+        _normalize_unicode_chars,
         _strip_markdown_emphasis,
         _strip_outside_line_prefix,
         _strip_outside_line_prefix_with_meta,
@@ -29,12 +30,13 @@ try:
 except ImportError:
     from release_train_eleven_questions import strip_code_for_conflict_scan  # type: ignore[no-redef]
     from _release_approval_text_norm import (  # type: ignore[no-redef]
+        _ANY_HTML_TAG_START_RE,
         _RE_IGNORECASE_FOLD,
-        _SAFE_HTML_INLINE_TAG_START_RE,
         _VERDICT_LABEL_RE,
         _iter_html_normalized_variants,
         _normalize_clause,
         _normalize_conflict_text,
+        _normalize_unicode_chars,
         _strip_markdown_emphasis,
         _strip_outside_line_prefix,
         _strip_outside_line_prefix_with_meta,
@@ -60,35 +62,60 @@ _UNANCHORED_VERDICT_CONFLICT_RE = re.compile(
 )
 _OWNER_JSON_CONFLICT_PAT = (
     r"(?:"
-    rf"""["'](?:final[\s_-]*verdict|verdict|decision|status|conclusion|outcome|result|recommendation)["']{_HWS}*:{_HWS}*["']{_CONFLICT_TOKENS_PAT}["']"""
-    rf"""|["'](?:approved|lgtm|merge|passed)["']{_HWS}*:{_HWS}*(?:false\b|["']false["'])"""
-    rf"""|["'](?:blocked|rejected)["']{_HWS}*:{_HWS}*(?:true\b|["']true["'])"""
+    rf"""["'](?:final[\s_-]*verdict|verdict|decision|status|conclusion|outcome|result|recommendation)["']\s*:\s*["']{_CONFLICT_TOKENS_PAT}["']"""
+    rf"""|["'](?:approved|lgtm|merge|passed)["']\s*:\s*(?:false\b|["']false["'])"""
+    rf"""|["'](?:blocked|rejected)["']\s*:\s*(?:true\b|["']true["'])"""
     r")"
+)
+_UNCLOSED_TAG_JSON_CONFLICT_RE = re.compile(
+    rf"""["'](?:final[\s_-]*verdict|verdict|decision|status|conclusion|outcome|result|recommendation)["']\s*:\s*["']?{_CONFLICT_TOKENS_PAT}\b"""
+    rf"""|["'](?:approved|lgtm|merge|passed)["']\s*:\s*["']?false\b"""
+    rf"""|["'](?:blocked|rejected)["']\s*:\s*["']?true\b""",
+    re.IGNORECASE,
 )
 _OWNER_VERDICT_LINE_CONFLICT_RE = re.compile(_OWNER_VERDICT_LINE_PAT, re.IGNORECASE | re.MULTILINE)
 _OWNER_JSON_CONFLICT_RE = re.compile(_OWNER_JSON_CONFLICT_PAT, re.IGNORECASE)
 _OWNER_PHRASE_HINT_RE = re.compile(
     r"(?:cannot\s+approve|do\s+not\s+approve|don't\s+approve|not\s+approved|unable\s+to\s+approve"
-    r"|accept_with_changes|changes_requested|request_changes|do_not_merge|不予批准|不能批准|不予通过|拒绝合入|驳回发布)",
+    r"|accept_with_changes|changes[ \t\n_-]+requested|request(?:ing|ed|s)?[ \t\n_-]+changes"
+    r"|do[ \t\n_-]+not[ \t\n_-]+merge"
+    r"|不\s*予\s*批\s*准|不\s*能\s*批\s*准|不\s*予\s*通\s*过|无\s*法\s*批\s*准|无\s*法\s*通\s*过|无\s*法\s*合\s*入"
+    r"|拒\s*绝\s*合\s*入|拒\s*绝\s*批\s*准|驳\s*回\s*发\s*布|驳[ \t]+回)",
     re.IGNORECASE,
 )
 _OWNER_BODY_CONFLICT_RAW_RE = re.compile(
     rf"(?:{_OWNER_VERDICT_LINE_PAT}"
     rf"|{_OWNER_JSON_CONFLICT_PAT}"
     r"|\b(?:cannot\s+approve|do\s+not\s+approve|don't\s+approve|not\s+approved|unable\s+to\s+approve|accept_with_changes|changes_requested|request_changes|do_not_merge)\b"
-    r"|不予批准|不能批准|不予通过|拒绝合入|驳回发布)",
+    r"|不\s*予\s*批\s*准|不\s*能\s*批\s*准|不\s*予\s*通\s*过|无\s*法\s*批\s*准|无\s*法\s*通\s*过|无\s*法\s*合\s*入"
+    r"|拒\s*绝\s*合\s*入|拒\s*绝\s*批\s*准|驳\s*回\s*发\s*布|驳[ \t]+回)",
     re.IGNORECASE | re.MULTILINE,
 )
 _VERDICT_LINE_KEYWORDS_LOWER = (
     "reject", "accept_with_changes", "changes_requested", "request_changes", "do_not_merge",
     "nack", "hold", "block", "fail", "deny", "denied", "veto", "decline", "abort", "false",
 )
-_PHRASE_HINT_KEYWORDS_LOWER = ("approve", "changes", "do_not_merge", "不予", "不能批准", "拒绝合入", "驳回发布")
+_PHRASE_HINT_KEYWORDS_LOWER = ("approve", "changes", "do_not_merge", "merge", "批", "通", "合", "驳", "拒")
+_EMPHASIS_CHARS_RE = re.compile(r"[_*~]")
+_JSON_UNICODE_ESCAPE_RE = re.compile(r"\\u([0-9a-fA-F]{4})")
 _CONFLICT_PREFILTER_KEYWORDS_LOWER = (
-    "reject", "changes", "do_not_merge", "nack", "hold", "block", "fail",
+    "reject", "changes", "do_not_merge", "merge", "nack", "hold", "block", "fail",
     "deny", "denied", "declin", "abort", "approv", "veto",
-    "批准", "通过", "合入", "驳回", "拒绝",
+    "批", "通", "合", "驳", "拒", "暂",
 )
+_MULTILINE_HINT_KEYWORDS_LOWER = (":", "：", "approv", "changes", "merge", "批", "通", "合", "驳", "拒", "暂")
+
+
+def _decode_json_unicode_escapes(text: str) -> str:
+    if "\\u" not in text:
+        return text
+
+    def _repl(m: re.Match[str]) -> str:
+        cp = int(m.group(1), 16)
+        return m.group(0) if 0xD800 <= cp <= 0xDFFF else chr(cp)
+
+    decoded = _JSON_UNICODE_ESCAPE_RE.sub(_repl, text)
+    return _normalize_unicode_chars(decoded)
 
 
 def _has_conflict_prefilter_hit(text: str) -> bool:
@@ -96,6 +123,13 @@ def _has_conflict_prefilter_hit(text: str) -> bool:
         return False
     lowered = text.lower() if text.isascii() else text.translate(_RE_IGNORECASE_FOLD).lower()
     return any(k in lowered for k in _CONFLICT_PREFILTER_KEYWORDS_LOWER)
+
+
+def _has_multiline_conflict_hint(text: str) -> bool:
+    if not text:
+        return False
+    lowered = text.lower() if text.isascii() else text.translate(_RE_IGNORECASE_FOLD).lower()
+    return any(k in lowered for k in _MULTILINE_HINT_KEYWORDS_LOWER)
 
 
 class _OwnerBodyConflictMatcher:
@@ -122,19 +156,38 @@ class _OwnerBodyConflictMatcher:
 _OWNER_BODY_CONFLICT_RE = _OwnerBodyConflictMatcher()
 
 
+def _html_attr_span_has_conflict(span: str) -> bool:
+    if ":" in span or "：" in span:
+        decoded = _decode_json_unicode_escapes(span) if "\\u" in span else span
+        if (
+            _UNANCHORED_VERDICT_CONFLICT_RE.search(decoded) is not None
+            or _UNCLOSED_TAG_JSON_CONFLICT_RE.search(decoded) is not None
+        ):
+            return True
+    return _OWNER_PHRASE_HINT_RE.search(span) is not None or _HTML_ATTR_DENY_PHRASE_RE.search(span) is not None
 def _has_unclosed_html_tag_conflict(norm: str, *, line_only: bool) -> bool:
-    lowered = norm.lower() if norm.isascii() else norm.translate(_RE_IGNORECASE_FOLD).lower()
-    check_verdict = (":" in norm or "：" in norm) and any(k in lowered for k in _VERDICT_LINE_KEYWORDS_LOWER)
+    scan_norm = _decode_json_unicode_escapes(norm) if "\\u" in norm else norm
+    lowered = scan_norm.lower() if scan_norm.isascii() else scan_norm.translate(_RE_IGNORECASE_FOLD).lower()
+    check_verdict = (":" in scan_norm or "：" in scan_norm) and any(k in lowered for k in _VERDICT_LINE_KEYWORDS_LOWER)
     check_phrase = not line_only and any(k in lowered for k in _PHRASE_HINT_KEYWORDS_LOWER)
     if not check_verdict and not check_phrase:
         return False
-    for line in norm.splitlines():
+    for line in scan_norm.splitlines():
         if "<" not in line:
             continue
-        m = _SAFE_HTML_INLINE_TAG_START_RE.search(line)
+        m = _ANY_HTML_TAG_START_RE.search(line)
         if m is not None and (
-            (check_verdict and _UNANCHORED_VERDICT_CONFLICT_RE.search(line, m.end()) is not None)
-            or (check_phrase and _OWNER_PHRASE_HINT_RE.search(line, m.end()) is not None)
+            (check_verdict and (
+                _UNANCHORED_VERDICT_CONFLICT_RE.search(line, m.end()) is not None
+                or _UNCLOSED_TAG_JSON_CONFLICT_RE.search(line, m.end()) is not None
+            ))
+            or (
+                check_phrase
+                and (
+                    _OWNER_PHRASE_HINT_RE.search(line, m.end()) is not None
+                    or _HTML_ATTR_DENY_PHRASE_RE.search(line, m.end()) is not None
+                )
+            )
         ):
             return True
     return False
@@ -144,10 +197,25 @@ def _has_owner_body_conflict(text: str, *, line_only: bool = False) -> bool:
     """Normalize all 11 Unicode line breaks to LF before checking authoritative conflict phrases."""
     if not text:
         return False
-    norm = _normalize_conflict_text(text)
+    attr_fn = (
+        _html_attr_span_has_conflict
+        if "<" in text and (
+            _has_conflict_prefilter_hit(text)
+            or "false" in text.lower()
+            or "true" in text.lower()
+            or "\\u" in text
+            or "&" in text
+            or not text.isascii()
+        )
+        else None
+    )
+    norm = next(_iter_html_normalized_variants(text, attr_conflict_fn=attr_fn))
     pat = _OWNER_VERDICT_LINE_CONFLICT_RE if line_only else _OWNER_BODY_CONFLICT_RE
     if pat.search(norm):
         return True
+    if not line_only and "\\u" in norm and (":" in norm or "：" in norm):
+        if _OWNER_JSON_CONFLICT_RE.search(_decode_json_unicode_escapes(norm)) is not None:
+            return True
     return "<" in norm and _has_unclosed_html_tag_conflict(norm, line_only=line_only)
 
 
@@ -167,15 +235,27 @@ _REJECT_VERDICT_TOKENS_RE = r"REJECT(?:ED)?|ACCEPT_WITH_CHANGES|CHANGES_REQUESTE
 _REJECT_STATUS_EXTENDED_TOKENS_RE = (
     rf"{_REJECT_VERDICT_TOKENS_RE}|NACK|HOLD|BLOCK(?:ED)?|FAIL(?:ED)?|DENY|DENIED|VETO(?:ED)?|DECLINED?|ABORT(?:ED)?"
 )
+_EN_MODAL_AUX_RE = r"(?:do|did|does|will|shall|can|would|should|could|must)"
+_EN_MODAL_CONTR_RE = r"(?:don|didn|doesn|won|shan|wouldn|shouldn|couldn|mustn)['’]t"
 _EN_DENY_APPROVAL_PHRASES_RE = (
-    r"(?:cannot|can['’]t|do[ \t]+not|don['’]t|did[ \t]+not|didn['’]t|unable[ \t]+to)[ \t]+approve|not[ \t]+approved"
+    rf"(?:cannot|can['’]t|{_EN_MODAL_AUX_RE}[ \t]+not|{_EN_MODAL_CONTR_RE}|unable[ \t]+to)[ \t]+approve|not[ \t]+approved"
 )
-_ZH_HARD_REJECT_TOKENS_RE = r"不予批准|不能批准|不予通过|拒绝合入|驳回发布"
-_ZH_EXPLICIT_REJECT_TOKENS_RE = rf"{_ZH_HARD_REJECT_TOKENS_RE}|无法批准|无法通过|无法合入|拒绝批准|驳回"
-_ZH_LABEL_REJECT_TOKENS_RE = rf"{_ZH_EXPLICIT_REJECT_TOKENS_RE}|不批准|不通过|拒绝"
+_HTML_ATTR_DENY_PHRASE_RE = re.compile(
+    rf"(?:\b(?:cannot|can['’]t|{_EN_MODAL_AUX_RE}[ \t\n]+not|{_EN_MODAL_CONTR_RE}|unable[ \t\n]+to)[ \t\n]+approve\b"
+    r"|不[ \t\n]*[予能]?[ \t\n]*批[ \t\n]*准)",
+    re.IGNORECASE,
+)
+_ZH_HARD_REJECT_TOKENS_RE = (
+    r"不[ \t]*予[ \t]*批[ \t]*准|不[ \t]*能[ \t]*批[ \t]*准|不[ \t]*予[ \t]*通[ \t]*过"
+    r"|无[ \t]*法[ \t]*批[ \t]*准|无[ \t]*法[ \t]*通[ \t]*过|无[ \t]*法[ \t]*合[ \t]*入"
+    r"|拒[ \t]*绝[ \t]*合[ \t]*入|拒[ \t]*绝[ \t]*批[ \t]*准|驳[ \t]*回[ \t]*发[ \t]*布"
+)
+_ZH_SOFT_DENY_TOKENS_RE = r"暂[ \t]*不[ \t]*(?:批[ \t]*准|通[ \t]*过|同[ \t]*意|放[ \t]*行|合[ \t]*入)|不[ \t]*(?:批[ \t]*准|通[ \t]*过)"
+_ZH_EXPLICIT_REJECT_TOKENS_RE = rf"{_ZH_HARD_REJECT_TOKENS_RE}|{_ZH_SOFT_DENY_TOKENS_RE}|驳[ \t]*回"
+_ZH_LABEL_REJECT_TOKENS_RE = rf"{_ZH_EXPLICIT_REJECT_TOKENS_RE}|拒绝"
 _ZH_ADVERB_NO_LEAD_WS_RE = r"(?:(?:目前|当前|暂时|明确|正式|坚决|决定|特此|无法|暂|仍|依然|实在)[ \t]*){0,2}"
 _ZH_LINE_LEAD_IN_RE = (
-    r"(?:(?:(?:本轮|本次|此次)(?:审查|复核|核查|评估|检查)?|(?:经过|经|通过)?(?:全面|仔细|详细)?(?:审查|复核|核查|评估|检查))[ \t]*)?"
+    r"(?:(?:(?:本轮|本次|此次)(?:审查|复核|核查|评估|检查)?|(?:经过|经|通过)?(?:全面|仔细|详细)?(?:审查|复核|核查|评估|检查))后?[ \t]*)?"
     r"(?:(?:本人|我们|我)(?:认为|觉得|决定|表示|确认)?[ \t]*)?"
     r"(?:(?:因此|所以|故|因而|综上)[ \t]*)?"
     rf"{_ZH_ADVERB_NO_LEAD_WS_RE}"
@@ -195,7 +275,7 @@ _BARE_STATUS_REJECT_VALUE_RE = (
     rf"(?:(?:{_REJECT_VERDICT_TOKENS_RE}|{_EN_DENY_APPROVAL_PHRASES_RE})\b"
     rf"|(?:NACK|HOLD|BLOCK(?:ED)?|FAIL(?:ED)?|DENY|DENIED|VETO(?:ED)?|DECLINED?|ABORT(?:ED)?)\b"
     rf"(?=[ \t]*(?:$|[.!?;,。！？；，:：—–-]|[\)\）\]】(\（\[【\"'”’]))"
-    rf"|{_ZH_ADVERB_NO_LEAD_WS_RE}(?:{_ZH_EXPLICIT_REJECT_TOKENS_RE}|不批准|不通过))"
+    rf"|{_ZH_ADVERB_NO_LEAD_WS_RE}(?:{_ZH_EXPLICIT_REJECT_TOKENS_RE}))"
 )
 
 _LINE_LABEL_REJECT_RE = re.compile(
@@ -222,7 +302,7 @@ _EN_FP_ADVERB_RE = r"(?:(?:still|currently|hereby|formally|explicitly|unfortunat
 _EN_FIRST_PERSON_REJECT_BODY_RE = (
     r"\b(?:I|We)"
     rf"(?:[ \t]+{_EN_FP_ADVERB_RE}"
-    r"(?:(?:cannot|can['’]t|will[ \t]+not|won['’]t|do[ \t]+not|don['’]t|did[ \t]+not|didn['’]t|must[ \t]+not"
+    rf"(?:(?:cannot|can['’]t|{_EN_MODAL_AUX_RE}[ \t]+not|{_EN_MODAL_CONTR_RE}"
     r"|refuse[ \t]+to|decline[ \t]+to|(?:am|are)[ \t]+(?:(?:still|currently)[ \t]+)?unable[ \t]+to)[ \t]+(?:explicitly[ \t]+)?approve"
     r"|(?:am|are)[ \t]+(?:(?:still|currently)[ \t]+)?not[ \t]+approving"
     r"|(?:(?:will|must|hereby|formally|explicitly)[ \t]+)?(?:reject|veto|block|request[ \t]+changes)"
@@ -261,17 +341,87 @@ _EN_PRECEDING_CONDITIONAL_RE = re.compile(
     r"(?:if|when|whenever)\b",
     re.IGNORECASE,
 )
+_EN_MULTILINE_DENY_CORE_RE = (
+    rf"(?:(?:cannot|can['’]t|{_EN_MODAL_AUX_RE}[ \t\n]+not|{_EN_MODAL_CONTR_RE}|unable[ \t\n]+to)[ \t]*\n[ \t]*approve"
+    rf"|{_EN_MODAL_AUX_RE}[ \t]*\n[ \t]*not[ \t\n]+approve"
+    r"|unable[ \t]*\n[ \t]*to[ \t\n]+approve"
+    r"|not[ \t]*\n[ \t]*approved"
+    r"|changes[ \t]*\n[ \t]*requested"
+    r"|request[ \t]*\n[ \t]*changes"
+    r"|do[ \t\n]+not[ \t]*\n[ \t]*merge"
+    r"|do[ \t]*\n[ \t]*not[ \t\n]+merge)"
+)
+_MULTILINE_VERDICT_LABEL_CORE_RE = (
+    rf"(?:\b(?:final[ \t_\-*`~]+verdict|verdict|decision|status|conclusion|outcome|recommendation)|最终裁决|裁决|结论)"
+    rf"[ \t]*[:：][ \t]*\n[ \t]*{_CONFLICT_TOKENS_PAT}\b"
+)
+_MULTILINE_DENY_PHRASE_RE = re.compile(
+    rf"(?:^[ \t#>*+\-]*(?:(?:i|we|owner[ \t]+[a-k])[ \t]+)?(?:{_EN_MULTILINE_DENY_CORE_RE}|no[ \t]*\n[ \t]*approve)\b{_EN_EXPLICIT_REJECT_TAIL_RE}"
+    rf"|^[ \t#>*+\-]*(?:\d+[.)][ \t]*)?(?:\[[ xX]\][ \t]*)?{_MULTILINE_VERDICT_LABEL_CORE_RE}"
+    rf"|^[ \t#>*+\-]*(?:(?:owner[ \t]+[a-k]|本[ \t]*owner)[ \t]*{_ZH_ADVERB_NO_LEAD_WS_RE}|{_ZH_LINE_LEAD_IN_RE})不(?=[ \t]*\n|[ \t]*[批通][ \t]*\n)[ \t\n]*(?:批[ \t\n]*准|通[ \t\n]*过){_ZH_EXPLICIT_REJECT_TAIL_RE}"
+    rf"|^[ \t#>*+\-]*(?:(?:owner[ \t]+[a-k]|本[ \t]*owner)[ \t]*|{_ZH_LINE_LEAD_IN_RE})暂(?=[ \t]*\n|[ \t]*不[ \t]*\n|[ \t]*不[ \t]*[批通同放合][ \t]*\n)[ \t\n]*不[ \t\n]*(?:批[ \t\n]*准|通[ \t\n]*过|同[ \t\n]*意|放[ \t\n]*行|合[ \t\n]*入){_ZH_EXPLICIT_REJECT_TAIL_RE}"
+    rf"|不(?=[ \t]*\n|[ \t]*[予能][ \t]*\n|[ \t]*[予能][ \t]*[批通][ \t]*\n)(?:[ \t\n]*予[ \t\n]*批[ \t\n]*准|[ \t\n]*能[ \t\n]*批[ \t\n]*准|[ \t\n]*予[ \t\n]*通[ \t\n]*过)"
+    rf"|无(?=[ \t]*\n|[ \t]*法[ \t]*\n|[ \t]*法[ \t]*[批通合][ \t]*\n)[ \t\n]*法(?:[ \t\n]*批[ \t\n]*准|[ \t\n]*通[ \t\n]*过|[ \t\n]*合[ \t\n]*入)"
+    rf"|拒(?=[ \t]*\n|[ \t]*绝[ \t]*\n|[ \t]*绝[ \t]*[合批][ \t]*\n)[ \t\n]*绝(?:[ \t\n]*合[ \t\n]*入|[ \t\n]*批[ \t\n]*准)"
+    rf"|驳(?=[ \t]*\n|[ \t]*回[ \t]*\n|[ \t]*回[ \t]*发[ \t]*\n)[ \t\n]*回(?:[ \t\n]*发[ \t\n]*布)?)",
+    re.IGNORECASE | re.MULTILINE,
+)
+_HTML_ATTR_MULTILINE_CONFLICT_RE = re.compile(
+    rf"(?:{_MULTILINE_VERDICT_LABEL_CORE_RE}|\b{_EN_MULTILINE_DENY_CORE_RE}\b"
+    r"|不(?=[ \t]*\n|[ \t]*[予能批][ \t]*\n|[ \t]*[予能][ \t]*[批通][ \t]*\n)(?:[ \t\n]*[予能]?[ \t\n]*批[ \t\n]*准|[ \t\n]*予[ \t\n]*通[ \t\n]*过))",
+    re.IGNORECASE,
+)
+
+
+def _has_html_attr_multiline_conflict(text: str) -> bool:
+    """Scan quoted HTML attribute values in O(N) time for cross-line denial or verdict conflicts."""
+    if "<" not in text or "=" not in text or "\n" not in text:
+        return False
+    n = len(text)
+    pos = 0
+    while pos < n:
+        m = _ANY_HTML_TAG_START_RE.search(text, pos)
+        if m is None:
+            break
+        i = m.end()
+        while i < n:
+            ch = text[i]
+            if ch == ">":
+                i += 1
+                break
+            if ch == "<":
+                break
+            if ch == "=":
+                i += 1
+                while i < n and text[i] in " \t\n":
+                    i += 1
+                if i < n and text[i] in ('"', "'"):
+                    q = text[i]
+                    val_start = i + 1
+                    close_q = text.find(q, val_start)
+                    val_end = n if close_q == -1 else close_q
+                    val = text[val_start:val_end]
+                    if "\n" in val and _HTML_ATTR_MULTILINE_CONFLICT_RE.search(val) is not None:
+                        return True
+                    i = n if close_q == -1 else close_q + 1
+                    continue
+                while i < n and text[i] not in " \t\r\n\x0c>":
+                    i += 1
+                continue
+            i += 1
+        pos = i
+    return False
 _EN_SUBJECT_REJECT_RE = re.compile(
     r"^(?:(?:(?:this|the)[ \t]+)?(?:(?:pr|pull[ \t]+request)(?:[ \t]*#?\d+)?|release|change|patch|commit))"
     r"\b[ \t]+"
     r"(?:is[ \t]+(?:not[ \t]+approved|rejected|blocked)"
-    r"|(?:cannot|can['’]t|must[ \t]+not|should[ \t]+not|shouldn['’]t|will[ \t]+not|won['’]t)[ \t]+be[ \t]+approved)\b",
+    r"|(?:cannot|can['’]t|(?:must|should|will|shall|can|would|could)[ \t]+not|(?:mustn|shouldn|won|shan|wouldn|couldn)['’]t)[ \t]+be[ \t]+approved)\b",
     re.IGNORECASE,
 )
 _EN_SUBJECT_CONDITIONAL_GUARD_RE = re.compile(r"^[ \t]*(?:when|if|without|whenever|automatically(?:[ \t]+(?:on|when|if))?|verified[ \t]+in)\b", re.IGNORECASE)
 _ZH_FIRST_PERSON_REJECT_BODY_RE = (
     rf"(?:(?<!自)(?:本人|我们|我)|本[ \t]*owner)[ \t]*{_ZH_ADVERB_NO_LEAD_WS_RE}"
-    rf"(?:无法批准|无法通过|无法合入|{_ZH_EXPLICIT_REJECT_TOKENS_RE}|不批准|不通过"
+    rf"(?:无法批准|无法通过|无法合入|{_ZH_EXPLICIT_REJECT_TOKENS_RE}"
     r"|拒绝[ \t]*(?:(?:此|该|本|此次|本次|当前)|pr\b|pull[ \t]+request\b|发布))"
 )
 _ZH_FIRST_PERSON_REJECT_SEARCH_RE = re.compile(_ZH_FIRST_PERSON_REJECT_BODY_RE, re.IGNORECASE)
@@ -282,7 +432,7 @@ _ZH_SUBJECT_REJECT_RE = re.compile(
     r"|(?:此次|本次)"
     r"|pr[ \t]*#?\d+|pull[ \t]+request[ \t]*#?\d+)"
     rf"[ \t]*{_ZH_ADVERB_NO_LEAD_WS_RE}"
-    r"(?:不予批准|不能批准|不予通过|不能通过|无法批准|无法通过|无法合入|不批准|不通过"
+    rf"(?:不予批准|不能批准|不予通过|不能通过|无法批准|无法通过|无法合入|{_ZH_SOFT_DENY_TOKENS_RE}"
     r"|未被批准|未获批准|拒绝合入|拒绝批准|驳回发布|被拒绝|被驳回"
     r"|(?:拒绝|驳回)(?:[ \t]*(?:$|[.!?;,。！？；，:：—–-]|[\)\）\]】])))",
     re.IGNORECASE,
@@ -290,8 +440,8 @@ _ZH_SUBJECT_REJECT_RE = re.compile(
 _ZH_SUBJECT_CONDITIONAL_GUARD_RE = re.compile(r"^[ \t]*(?:的条件|的场景|的情况|的规则|的机制|时|触发|机制|规则)")
 _OWNER_SUBJECT_REJECT_RE = re.compile(
     rf"^owner[ \t]+[a-k]\b"
-    rf"(?:[ \t]*{_ZH_ADVERB_NO_LEAD_WS_RE}(?:无法批准|无法通过|无法合入|{_ZH_EXPLICIT_REJECT_TOKENS_RE}|不批准|不通过){_ZH_EXPLICIT_REJECT_TAIL_RE}"
-    r"|[ \t]+(?:(?:cannot|can['’]t|will[ \t]+not|won['’]t|do[ \t]+not|don['’]t|refuses?[ \t]+to|declines?[ \t]+to"
+    rf"(?:[ \t]*{_ZH_ADVERB_NO_LEAD_WS_RE}(?:无法批准|无法通过|无法合入|{_ZH_EXPLICIT_REJECT_TOKENS_RE}){_ZH_EXPLICIT_REJECT_TAIL_RE}"
+    rf"|[ \t]+(?:(?:cannot|can['’]t|{_EN_MODAL_AUX_RE}[ \t]+not|{_EN_MODAL_CONTR_RE}|refuses?[ \t]+to|declines?[ \t]+to"
     rf"|is[ \t]+unable[ \t]+to)[ \t]+approve|(?:rejects?|requests?[ \t]+changes))\b{_EN_EXPLICIT_REJECT_TAIL_RE})",
     re.IGNORECASE,
 )
@@ -492,11 +642,11 @@ def _line_has_backtick_verdict_conflict(plain_line: str) -> bool:
     return bool(s_bt and _line_has_verdict_label_conflict(s_bt))
 
 
-def _line_has_outside_rejection_conflict(line: str) -> bool:
+def _line_has_outside_rejection_conflict(line: str, *, already_stripped: bool = False) -> bool:
     """Evaluate a single authoritative outside-block line with anchored O(N) rules."""
     if not line:
         return False
-    plain_line = _strip_markdown_emphasis(line)
+    plain_line = line if already_stripped else _strip_markdown_emphasis(line)
     if "`" in plain_line and (":" in plain_line or "：" in plain_line):
         if _line_has_backtick_verdict_conflict(plain_line):
             return True
@@ -531,16 +681,48 @@ def has_outside_body_rejection_conflict(outside_text: str) -> bool:
     """Linear-time line-by-line detector for rejection declarations outside an APPROVE block."""
     if not outside_text:
         return False
-    for idx, norm in enumerate(_iter_html_normalized_variants(outside_text, include_spaced_unknown=True)):
+    attr_fn = None
+    if "<" in outside_text:
+        low_out = outside_text.lower() if outside_text.isascii() else outside_text.translate(_RE_IGNORECASE_FOLD).lower()
+        if (
+            any(k in low_out for k in _CONFLICT_PREFILTER_KEYWORDS_LOWER)
+            or "false" in low_out
+            or "true" in low_out
+            or "\\u" in outside_text
+            or "&" in outside_text
+            or not outside_text.isascii()
+        ):
+            attr_fn = _html_attr_span_has_conflict
+    for idx, norm in enumerate(
+        _iter_html_normalized_variants(outside_text, include_spaced_unknown=True, attr_conflict_fn=attr_fn)
+    ):
         if idx == 0 and "<" in norm and _has_unclosed_html_tag_conflict(norm, line_only=False):
             return True
-        if (":" in norm or "：" in norm) and _OWNER_JSON_CONFLICT_RE.search(norm) is not None:
-            return True
-        if (
-            ("*" in norm or "_" in norm or "~" in norm or "`" in norm or _has_conflict_prefilter_hit(norm))
-            and any(line and _line_has_outside_rejection_conflict(line) for line in norm.splitlines())
+        if ":" in norm or "：" in norm:
+            json_src = _decode_json_unicode_escapes(norm) if "\\u" in norm else norm
+            if _OWNER_JSON_CONFLICT_RE.search(json_src) is not None:
+                return True
+        if "\n" not in norm:
+            if _line_has_outside_rejection_conflict(norm):
+                return True
+            continue
+        prefilter_src = _strip_markdown_emphasis(norm) if _EMPHASIS_CHARS_RE.search(norm) is not None else norm
+        has_bt_colon = "`" in prefilter_src and (":" in prefilter_src or "：" in prefilter_src)
+        has_kw = _has_conflict_prefilter_hit(prefilter_src)
+        if not has_kw and not has_bt_colon:
+            continue
+        if has_kw and _has_multiline_conflict_hint(prefilter_src) and (
+            _MULTILINE_DENY_PHRASE_RE.search(prefilter_src) is not None
+            or ("<" in prefilter_src and _has_html_attr_multiline_conflict(prefilter_src))
         ):
             return True
+        seen_lines: set[str] = set()
+        for line in prefilter_src.splitlines():
+            if not line or line in seen_lines:
+                continue
+            seen_lines.add(line)
+            if _line_has_outside_rejection_conflict(line, already_stripped=True):
+                return True
     return False
 
 
@@ -548,8 +730,12 @@ def _has_outside_backtick_verdict_line_conflict(outside_text: str) -> bool:
     """Detect anchored verdict/status lines wrapped in inline backticks (e.g. `` `Verdict`: `REJECT` ``)."""
     if not outside_text or "`" not in outside_text:
         return False
-    return any(
-        "`" in line and (":" in line or "：" in line) and _line_has_backtick_verdict_conflict(_strip_markdown_emphasis(line))
-        for norm in _iter_html_normalized_variants(outside_text, include_spaced_unknown=True)
-        for line in norm.splitlines()
-    )
+    seen: set[str] = set()
+    for norm in _iter_html_normalized_variants(outside_text, include_spaced_unknown=True):
+        for line in norm.splitlines():
+            if not line or line in seen:
+                continue
+            seen.add(line)
+            if "`" in line and (":" in line or "：" in line) and _line_has_backtick_verdict_conflict(_strip_markdown_emphasis(line)):
+                return True
+    return False
