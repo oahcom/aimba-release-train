@@ -54,6 +54,7 @@ from scripts.ci.release_train_owner_state import (
     find_reusable_owner_approval_in_receipts,
     prompt_core_spec_sha256,
 )
+from scripts.ci._release_train_owner_gate_state import PreDispatchBudgetExhaustedError
 
 _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 _UNSAFE_REF_CHARS_RE = re.compile(r"[\x00-\x1f\x7f\s]")
@@ -548,7 +549,7 @@ def _acquire_semaphore_interruptible(
         if stop_requested_fn is not None and stop_requested_fn():
             raise InterruptedError("stop requested while waiting for dispatch slot")
         if deadline_monotonic is not None and clock_fn() >= deadline_monotonic:
-            raise TimeoutError("cycle deadline reached while waiting for dispatch slot")
+            raise PreDispatchBudgetExhaustedError("cycle deadline reached while waiting for dispatch slot")
         if semaphore.acquire(timeout=0.05):
             return True
 
@@ -641,7 +642,7 @@ def dispatch_preflight_prompts(
             if deadline_monotonic is not None:
                 remaining = deadline_monotonic - clock_fn()
                 if remaining <= max(0.0, float(min_dispatch_budget_seconds)):
-                    raise TimeoutError(
+                    raise PreDispatchBudgetExhaustedError(
                         f"cycle deadline budget exhausted before preflight dispatch ({remaining:.1f}s remaining)"
                     )
                 attempt_timeout = min(float(eff_timeout), remaining)

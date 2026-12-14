@@ -791,6 +791,144 @@ class TestPROwnerGateReusableReceipts(unittest.TestCase):
             self.assertFalse(attempt_state.exists(), "Attempt state must NOT be reserved when admission budget expires after comment fetch")
             self.assertIn("time_budget_reached=True", stderr_buf.getvalue())
 
+    def test_r5_p1_new_01_consecutive_low_budget_cycles_never_lock_pr_and_later_cycle_succeeds(self) -> None:
+        """R5 P1-NEW-01: Pre-dispatch low cycle budget MUST release attempt without consuming _transient_rollbacks,
+        while true in-flight TransientOwnerReviewError remains capped at MAX_TRANSIENT_RETRIES=1 (fail-closed)."""
+        repo = "oahcom/AiMemoryBrainArchitecture"
+        trusted = frozenset({"oahcom"})
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            attempt_state = td_path / "pr_owner_gate_attempts.json"
+            dispatch_calls: list[int] = []
+            posted_comments: list[tuple[int, str]] = []
+            removed_labels: list[int] = []
+
+            def _fake_subprocess_run(cmd: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
+                if cmd[:2] == ["git", "rev-parse"]:
+                    return subprocess.CompletedProcess(cmd, 0, stdout=f"{MAIN_SHA}\n", stderr="")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            def _fake_plan(**kw: object) -> dict[str, object]:
+                pr_num = int(kw["pr_number"])
+                return {
+                    "repo": kw["repo"], "repo_normalized": str(kw["repo"]).lower(),
+                    "base_sha": kw["base_sha"], "head_sha": kw["head_sha"], "chief_owner": "A",
+                    "prompts": {"owner_A": {"owner": "A", "is_chief_owner": True, "prompt": _make_owner_prompt("A", HEAD_SHA_1)}},
+                    "pr_number": pr_num,
+                }
+
+            def _fake_dispatch(plan: dict[str, object], **_kw: object) -> dict[str, dict[str, object]]:
+                dispatch_calls.append(int(plan.get("pr_number") or 0))
+                return {
+                    "owner_A": {
+                        "returncode": 0, "stdout": _build_valid_11q_approval("A", HEAD_SHA_1), "stderr": "",
+                        "validation_ok": True, "verdict": "APPROVE", "summary": "approved",
+                    }
+                }
+
+            pr1 = _make_pr(9501, head_sha=HEAD_SHA_1)
+            pr1_key = f"{repo.lower()}#9501"
+            with mock.patch.object(gate, "managed_repo_lock", side_effect=lambda *_a, **_k: contextlib.nullcontext()), \
+                 mock.patch.object(gate.subprocess, "run", side_effect=_fake_subprocess_run), \
+                 mock.patch.object(gate, "_gh_api_paginate_list", return_value=[{"filename": "src/a.py"}]), \
+                 mock.patch.object(pr_preflight_cli, "build_preflight_plan", side_effect=_fake_plan), \
+                 mock.patch.object(pr_preflight_cli, "check_reusable_owner_receipts", return_value={}), \
+                 mock.patch.object(pr_preflight_cli, "dispatch_preflight_prompts", side_effect=_fake_dispatch):
+                # Cycle 1 & Cycle 2 (Run 1): remaining budget 2.0s <= floor 5.0s -> PreDispatchBudgetExhaustedError
+                for base_t in (100.0, 200.0):
+                    act = gate.evaluate_pr_owner_gate(
+                        repo, pr1, comments=[], trusted_logins=trusted, eval_cmd="echo ok", repo_root=td_path,
+                        attempt_state_path=attempt_state,
+                        post_comment_fn=lambda _r, n, body: posted_comments.append((n, body)),
+                        rerun_pr_gate_fn=lambda *_a, **_k: 0,
+                        cycle_deadline=base_t + 2.0, min_dispatch_budget_seconds=5.0, clock_fn=lambda t=base_t: t,
+                    )
+                    self.assertEqual(act.action, "error")
+                    self.assertIn("below safe floor", act.detail)
+                    self.assertEqual(dispatch_calls, [])
+                    raw_state = json.loads(attempt_state.read_text(encoding="utf-8"))
+                    self.assertNotIn(pr1_key, raw_state, "No residual reservation allowed after pre-dispatch budget skip")
+                    self.assertEqual(raw_state.get("_transient_rollbacks", {}), {}, "_transient_rollbacks must remain 0")
+
+                # Cycle 3 (Run 1): sufficient budget -> succeeds without being locked
+                act3 = gate.evaluate_pr_owner_gate(
+                    repo, pr1, comments=[], trusted_logins=trusted, eval_cmd="echo ok", repo_root=td_path,
+                    attempt_state_path=attempt_state,
+                    post_comment_fn=lambda _r, n, body: posted_comments.append((n, body)),
+                    rerun_pr_gate_fn=lambda *_a, **_k: 0,
+                    cycle_deadline=360.0, min_dispatch_budget_seconds=5.0, clock_fn=lambda: 300.0,
+                )
+                self.assertEqual(act3.action, "reviewed_run1")
+                self.assertEqual(act3.status, "passed")
+                self.assertEqual(dispatch_calls, [9501])
+                self.assertEqual(len(posted_comments), 1)
+
+                # Run 2 path: 2 consecutive low-budget cycles preserve retry label & _transient_rollbacks=0, Cycle 3 passes
+                pr2 = _make_pr(9502, head_sha=HEAD_SHA_1)
+                pr2["labels"] = [{"name": gate.RETRY_LABEL}]
+                pr2_key = f"{repo.lower()}#9502"
+                run1_receipt = [{
+                    "user": {"login": "oahcom"}, "created_at": "2026-12-14T00:00:00Z",
+                    "body": f"<!-- aimba-owner-gate: run=1/2 head={HEAD_SHA_1} status=changes_requested -->\nneeds fix",
+                }]
+                for base_t in (400.0, 500.0):
+                    act_r2 = gate.evaluate_pr_owner_gate(
+                        repo, pr2, comments=run1_receipt, trusted_logins=trusted, eval_cmd="echo ok", repo_root=td_path,
+                        attempt_state_path=attempt_state,
+                        post_comment_fn=lambda _r, n, body: posted_comments.append((n, body)),
+                        rerun_pr_gate_fn=lambda *_a, **_k: 0,
+                        remove_retry_label_fn=lambda _r, n: removed_labels.append(n),
+                        cycle_deadline=base_t + 2.0, min_dispatch_budget_seconds=5.0, clock_fn=lambda t=base_t: t,
+                    )
+                    self.assertEqual(act_r2.action, "error")
+                    self.assertEqual(removed_labels, [], "Retry label must be preserved on pre-dispatch budget skip")
+                    raw_state = json.loads(attempt_state.read_text(encoding="utf-8"))
+                    self.assertNotIn(pr2_key, raw_state)
+                    self.assertEqual(raw_state.get("_transient_rollbacks", {}), {})
+
+                act_r2_3 = gate.evaluate_pr_owner_gate(
+                    repo, pr2, comments=run1_receipt, trusted_logins=trusted, eval_cmd="echo ok", repo_root=td_path,
+                    attempt_state_path=attempt_state,
+                    post_comment_fn=lambda _r, n, body: posted_comments.append((n, body)),
+                    rerun_pr_gate_fn=lambda *_a, **_k: 0,
+                    remove_retry_label_fn=lambda _r, n: removed_labels.append(n),
+                    cycle_deadline=660.0, min_dispatch_budget_seconds=5.0, clock_fn=lambda: 600.0,
+                )
+                self.assertEqual(act_r2_3.action, "reviewed_run2")
+                self.assertEqual(act_r2_3.status, "passed")
+                self.assertEqual(removed_labels, [9502])
+
+            # True in-flight TransientOwnerReviewError still obeys MAX_TRANSIENT_RETRIES=1 and fail-closes on 2nd error
+            pr3 = _make_pr(9503, head_sha=HEAD_SHA_2)
+            pr3_key = f"{repo.lower()}#9503"
+            rb_key = f"{pr3_key}:1:{HEAD_SHA_2.lower()}"
+            def _always_transient(*_a: object, **_k: object) -> gate.OwnerReviewOutcome:
+                raise gate.TransientOwnerReviewError("503 service unavailable")
+
+            act_t1 = gate.evaluate_pr_owner_gate(
+                repo, pr3, comments=[], trusted_logins=trusted, attempt_state_path=attempt_state,
+                run_owner_review_fn=_always_transient, post_comment_fn=lambda *_a: None, rerun_pr_gate_fn=lambda *_a, **_k: 0,
+            )
+            self.assertEqual(act_t1.action, "error")
+            raw_t1 = json.loads(attempt_state.read_text(encoding="utf-8"))
+            self.assertNotIn(pr3_key, raw_t1)
+            self.assertEqual(raw_t1.get("_transient_rollbacks", {}).get(rb_key), 1)
+
+            act_t2 = gate.evaluate_pr_owner_gate(
+                repo, pr3, comments=[], trusted_logins=trusted, attempt_state_path=attempt_state,
+                run_owner_review_fn=_always_transient, post_comment_fn=lambda *_a: None, rerun_pr_gate_fn=lambda *_a, **_k: 0,
+            )
+            self.assertEqual(act_t2.action, "error")
+            raw_t2 = json.loads(attempt_state.read_text(encoding="utf-8"))
+            self.assertIn(pr3_key, raw_t2, "2nd real transient failure must remain fail-closed")
+
+            act_t3 = gate.evaluate_pr_owner_gate(
+                repo, pr3, comments=[], trusted_logins=trusted, attempt_state_path=attempt_state,
+                run_owner_review_fn=lambda *_a, **_k: gate.OwnerReviewOutcome("passed", "ok"),
+                post_comment_fn=lambda *_a: None, rerun_pr_gate_fn=lambda *_a, **_k: 0,
+            )
+            self.assertEqual(act_t3.action, "attempt_already_recorded")
+
 
 if __name__ == "__main__":
     unittest.main()

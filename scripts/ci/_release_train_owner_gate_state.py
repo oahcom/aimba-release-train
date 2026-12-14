@@ -106,6 +106,12 @@ class TransientOwnerReviewError(RuntimeError):
     transient = True
 
 
+class PreDispatchBudgetExhaustedError(TimeoutError):
+    """Pre-dispatch cycle budget exhaustion; releases attempt without consuming transient retry quota."""
+    transient = True
+    consume_transient_quota = False
+
+
 class SharedAbortController:
     """Coordinates abort_event and a single shared absolute SIGTERM->SIGKILL deadline across concurrent workers."""
 
@@ -171,12 +177,12 @@ class _SubmitStaggerGate:
                 raise InterruptedError("stop requested during submit stagger wait")
             now = self._clock()
             if deadline_monotonic is not None and now >= deadline_monotonic:
-                raise TimeoutError("cycle deadline reached during submit stagger wait")
+                raise PreDispatchBudgetExhaustedError("cycle deadline reached during submit stagger wait")
             remaining = target - now
             if remaining <= 0.0:
                 return
             if deadline_monotonic is not None and target >= deadline_monotonic:
-                raise TimeoutError("cycle deadline would be exceeded by submit stagger wait")
+                raise PreDispatchBudgetExhaustedError("cycle deadline would be exceeded by submit stagger wait")
             wait_slice = min(remaining, 0.1)
             if abort_event is not None:
                 if abort_event.wait(timeout=wait_slice):

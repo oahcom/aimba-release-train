@@ -66,6 +66,7 @@ from scripts.ci._release_train_owner_gate_state import (
     OwnerReviewOutcome,
     OwnerReviewProtocolBugError,
     PRGateAction,
+    PreDispatchBudgetExhaustedError,
     SharedAbortController,
     TransientOwnerReviewError,
     _GITHUB_WRITE_LOCK,
@@ -367,7 +368,7 @@ def _default_run_owner_review(
             return float(default_timeout)
         rem = cycle_deadline - clock_fn()
         if rem <= 0.0:
-            raise TimeoutError(f"PR #{pr_number}: cycle deadline reached during owner review preparation")
+            raise PreDispatchBudgetExhaustedError(f"PR #{pr_number}: cycle deadline reached during owner review preparation")
         return min(float(default_timeout), rem)
 
     git_env = build_github_git_env()
@@ -424,7 +425,7 @@ def _default_run_owner_review(
     if cycle_deadline is not None and needs_live:
         remaining_budget = cycle_deadline - clock_fn()
         if remaining_budget <= max(0.0, float(min_dispatch_budget_seconds)):
-            raise TimeoutError(
+            raise PreDispatchBudgetExhaustedError(
                 f"PR #{pr_number}: remaining cycle budget ({remaining_budget:.1f}s) below safe floor "
                 f"({max(0.0, float(min_dispatch_budget_seconds)):.1f}s)"
             )
@@ -622,11 +623,25 @@ def evaluate_pr_owner_gate(
         extra = {k: v for k, v in candidates.items() if v is not None and (k in params or has_var_kw)}
         return run_owner_review_fn(repo, pr, eval_cmd=eval_cmd, repo_root=repo_root, **extra)
 
+    def _handle_review_exc(run_no: int, exc: Exception) -> tuple[bool, PRGateAction]:
+        if isinstance(exc, PreDispatchBudgetExhaustedError) or getattr(exc, "consume_transient_quota", True) is False:
+            released = _release_reserved_attempt(attempt_state_path, repo, pr_number, run_no, head_sha)
+            suffix = "pre-dispatch budget exhausted; attempt released without consuming transient quota" if released else "pre-dispatch budget release failed; attempt kept fail-closed"
+        elif _is_transient_owner_review_error(exc):
+            released = _release_reserved_attempt_on_transient_error(attempt_state_path, repo, pr_number, run_no, head_sha)
+            suffix = "transient attempt rolled back" if released else "transient rollback cap reached or release failed; attempt kept fail-closed"
+        else:
+            released, suffix = False, "non-transient error; attempt kept fail-closed"
+        print(f"[owner-gate] WARNING: PR #{pr_number} run {run_no} failed safely ({suffix}): {exc}", file=sys.stderr)
+        return released, _make_unexpected_error_action(pr_number, head_sha, exc, run_number=(0 if run_no == 1 else 1))
+
     receipts = parse_trusted_receipts(comments, trusted_logins=trusted_logins)
     run_count = max((r.run for r in receipts), default=0)
     latest = receipts[-1] if receipts else None
 
     if run_count == 0:
+        if cycle_deadline is not None and (clock_fn or time.monotonic)() >= cycle_deadline:
+            return _make_unexpected_error_action(pr_number, head_sha, PreDispatchBudgetExhaustedError(f"PR #{pr_number}: cycle deadline reached before run 1 reservation"))
         if not _try_reserve_attempt(attempt_state_path, repo, pr_number, 1, head_sha):
             return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="attempt_already_recorded", run_number=1)
         try:
@@ -650,13 +665,8 @@ def evaluate_pr_owner_gate(
                 is_bug=True, bug_code=exc.bug_code, bug_diagnostics=exc.bug_diagnostics,
             )
         except Exception as exc:
-            if _is_transient_owner_review_error(exc):
-                rolled_back = _release_reserved_attempt_on_transient_error(attempt_state_path, repo, pr_number, 1, head_sha)
-                suffix = "transient attempt rolled back" if rolled_back else "transient rollback cap reached or release failed; attempt kept fail-closed"
-            else:
-                suffix = "non-transient error; attempt kept fail-closed"
-            print(f"[owner-gate] WARNING: PR #{pr_number} run 1 failed safely ({suffix}): {exc}", file=sys.stderr)
-            return _make_unexpected_error_action(pr_number, head_sha, exc)
+            _, act = _handle_review_exc(1, exc)
+            return act
         post_comment_fn(repo, pr_number, comment_body)
         if outcome.status == "passed":
             _safe_rerun_pr_gate(rerun_pr_gate_fn, repo, head_sha, pr_number)
@@ -676,6 +686,8 @@ def evaluate_pr_owner_gate(
     if run_count == 1:
         if not has_explicit_retry_trigger(pr, comments, after_receipt=latest, trusted_logins=trusted_logins):
             return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="awaiting_explicit_retry", run_number=1, status=latest.status)
+        if cycle_deadline is not None and (clock_fn or time.monotonic)() >= cycle_deadline:
+            return _make_unexpected_error_action(pr_number, head_sha, PreDispatchBudgetExhaustedError(f"PR #{pr_number}: cycle deadline reached before run 2 reservation"), run_number=1)
         preserve_retry_label = False
         try:
             if not _try_reserve_attempt(attempt_state_path, repo, pr_number, 2, head_sha):
@@ -702,14 +714,8 @@ def evaluate_pr_owner_gate(
                     is_bug=True, bug_code=exc.bug_code, bug_diagnostics=exc.bug_diagnostics,
                 )
             except Exception as exc:
-                if _is_transient_owner_review_error(exc):
-                    rolled_back = _release_reserved_attempt_on_transient_error(attempt_state_path, repo, pr_number, 2, head_sha)
-                    preserve_retry_label = rolled_back
-                    suffix = "transient attempt rolled back" if rolled_back else "transient rollback cap reached or release failed; attempt kept fail-closed"
-                else:
-                    suffix = "non-transient error; attempt kept fail-closed"
-                print(f"[owner-gate] WARNING: PR #{pr_number} run 2 failed safely ({suffix}): {exc}", file=sys.stderr)
-                return _make_unexpected_error_action(pr_number, head_sha, exc, run_number=1)
+                preserve_retry_label, act = _handle_review_exc(2, exc)
+                return act
             post_comment_fn(repo, pr_number, comment_body)
             if outcome.status == "passed":
                 _safe_rerun_pr_gate(rerun_pr_gate_fn, repo, head_sha, pr_number)
