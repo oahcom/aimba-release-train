@@ -1774,6 +1774,11 @@ class TestRound2ThreePartyAuditRemediation(unittest.TestCase):
 
     def test_r4_p2_transient_rollback_none_state_path_fail_closed(self) -> None:
         self.assertFalse(
+            gate._try_reserve_attempt(
+                None, "oahcom/AiMemoryBrainArchitecture", 901, 1, SHA_HEAD
+            )
+        )
+        self.assertFalse(
             gate._release_reserved_attempt_on_transient_error(
                 None, "oahcom/AiMemoryBrainArchitecture", 901, 2, SHA_HEAD
             )
@@ -1789,20 +1794,36 @@ class TestRound2ThreePartyAuditRemediation(unittest.TestCase):
             "createdAt": "2026-01-01T00:00:00Z",
             "body": gate._build_receipt_comment(1, SHA_HEAD, "changes_requested", "need fix"),
         }
+        retry_comment = {
+            "author": {"login": "oahcom"},
+            "createdAt": "2026-01-01T00:05:00Z",
+            "body": "/owner-review",
+        }
+        ai_calls: list[int] = []
         removed: list[int] = []
         with redirect_stderr(io.StringIO()):
-            action = gate.evaluate_pr_owner_gate(
+            # Run 1 with attempt_state_path=None -> Fail-Closed (0 AI calls)
+            action_r1 = gate.evaluate_pr_owner_gate(
                 "oahcom/AiMemoryBrainArchitecture",
                 pr,
-                comments=[run1_receipt],
+                comments=[],
                 trusted_logins=frozenset({"oahcom"}),
                 attempt_state_path=None,
-                run_owner_review_fn=lambda *_a, **_k: (_ for _ in ()).throw(
-                    gate.TransientOwnerReviewError("HTTP 503 temporary")
-                ),
+                run_owner_review_fn=lambda *_a, **_k: (ai_calls.append(1), gate.OwnerReviewOutcome("passed", "ok"))[1],
+            )
+            # Run 2 (/owner-review) with attempt_state_path=None -> Fail-Closed (0 AI calls, retry label cleaned)
+            action_r2 = gate.evaluate_pr_owner_gate(
+                "oahcom/AiMemoryBrainArchitecture",
+                pr,
+                comments=[run1_receipt, retry_comment],
+                trusted_logins=frozenset({"oahcom"}),
+                attempt_state_path=None,
+                run_owner_review_fn=lambda *_a, **_k: (ai_calls.append(2), gate.OwnerReviewOutcome("passed", "ok"))[1],
                 remove_retry_label_fn=lambda _repo, num: removed.append(num),
             )
-        self.assertEqual(action.action, "error")
+        self.assertEqual(action_r1.action, "attempt_already_recorded")
+        self.assertEqual(action_r2.action, "attempt_already_recorded")
+        self.assertEqual(ai_calls, [])
         self.assertEqual(removed, [901])
 
     def test_r4_p2_empty_and_whitespace_session_id_blocked_as_binding_bug(self) -> None:
@@ -1854,6 +1875,75 @@ class TestRound2ThreePartyAuditRemediation(unittest.TestCase):
         self.assertEqual(dec_binding.bug_diagnostics[0]["bug_code"], "binding_protocol_error")
         self.assertNotIn("Z", [a.owner for a in dec_binding.approvals])
         self.assertEqual({a.owner for a in dec_binding.approvals}, {"B", "A"})
+
+    def test_r5_p2_1_other_owner_ordinary_block_does_not_mask_trailing_fence_target_block(self) -> None:
+        from scripts.ci import release_train_eleven_questions as eq
+        q1_to_q11 = "\n".join(
+            f"- **{qid}**: 已核对原始 diff 与测试，确认该项风险闭环无回归。"
+            for qid, _ in eq.ELEVEN_QUESTIONS
+        )
+        owner_b_block = _block(owner="B", sha=SHA_HEAD, session_id=SID_1, verdict="APPROVE", rejected_prs="none")
+        owner_j_fenced = (
+            "```yaml\n"
+            + _block(owner="J", sha=SHA_HEAD, session_id=SID_2, verdict="APPROVE", rejected_prs="none")
+            + "\n```\n"
+        )
+        # 1) Owner B ordinary block (with Q1-Q11) + trailing fenced Owner J block (without Q1-Q11)
+        mixed_no_j_q = f"{q1_to_q11}\n\n{owner_b_block}\n\n{owner_j_fenced}"
+        # Without require_eleven_questions -> Owner J parses APPROVE (not masked by Owner B's block)
+        parsed_j_ok, _ = ra.parse_owner_approval_tristate(
+            mixed_no_j_q,
+            expected_owner="J",
+            expected_sha=SHA_HEAD,
+            expected_session_id=SID_2,
+            require_expected_session_id=True,
+            require_eleven_questions=False,
+            ignore_other_target_blocks=True,
+        )
+        self.assertEqual(parsed_j_ok.verdict, "APPROVE")
+        self.assertFalse(parsed_j_ok.is_bug)
+
+        # With require_eleven_questions=True -> Owner J MUST NOT borrow Owner B's Q1-Q11
+        parsed_j_missing_q, _ = ra.parse_owner_approval_tristate(
+            mixed_no_j_q,
+            expected_owner="J",
+            expected_sha=SHA_HEAD,
+            expected_session_id=SID_2,
+            require_expected_session_id=True,
+            require_eleven_questions=True,
+            ignore_other_target_blocks=True,
+        )
+        self.assertEqual(parsed_j_missing_q.verdict, "UNKNOWN")
+        self.assertTrue(parsed_j_missing_q.is_bug)
+        self.assertEqual(parsed_j_missing_q.bug_code, "eleven_questions_protocol_error")
+
+        # 2) Owner J provides own Q1-Q11 AFTER Owner B's block and BEFORE trailing fence -> succeeds
+        mixed_with_j_q = f"{owner_b_block}\n\n{q1_to_q11}\n\n{owner_j_fenced}"
+        parsed_j_with_q, _ = ra.parse_owner_approval_tristate(
+            mixed_with_j_q,
+            expected_owner="J",
+            expected_sha=SHA_HEAD,
+            expected_session_id=SID_2,
+            require_expected_session_id=True,
+            require_eleven_questions=True,
+            ignore_other_target_blocks=True,
+        )
+        self.assertEqual(parsed_j_with_q.verdict, "APPROVE")
+        self.assertFalse(parsed_j_with_q.is_bug)
+
+    def test_r5_p2_2_validate_rejection_decision_bug_guard_precedes_approved_true(self) -> None:
+        from types import SimpleNamespace
+        from scripts.ci import release_train_owner_rejection as rejection
+        contradictory_cases = (
+            SimpleNamespace(approved=True, verdict="UNKNOWN", is_bug=False, unknown_owners=(), reason="verdict_unknown"),
+            SimpleNamespace(approved=True, verdict="APPROVE", is_bug=True, unknown_owners=(), reason="flag_is_bug"),
+            SimpleNamespace(approved=True, verdict="APPROVE", is_bug=False, unknown_owners=("B",), reason="unknown_owner_b"),
+        )
+        for decision in contradictory_cases:
+            with self.subTest(reason=decision.reason):
+                with self.assertRaises(RuntimeError) as exc_ctx:
+                    rejection.validate_rejection_decision(decision, active_pr_numbers=(101,))
+                self.assertIn("Fail-Closed", str(exc_ctx.exception))
 
 
 if __name__ == "__main__":

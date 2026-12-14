@@ -662,6 +662,19 @@ def _parse_single_approval_block(
     return item, reason
 
 
+def _approval_match_kv_end(m: re.Match[str]) -> int:
+    pos = end = m.start("body")
+    for line in m.group("body").splitlines(keepends=True):
+        s = line.strip()
+        kv = KV_RE.match(s) if s else None
+        if kv and kv.group(1).strip().lower() in _ALLOWED_APPROVAL_KEYS:
+            end = pos + len(line)
+        elif s and end > m.start("body"):
+            break
+        pos += len(line)
+    return end
+
+
 def _extract_eleven_questions_prefix(
     raw_text: str, *, tf_match: re.Match[str] | None, used_trailing_fence: bool,
     ignore_other_target_blocks: bool, expected_owner: str, expected_sha: str,
@@ -671,17 +684,17 @@ def _extract_eleven_questions_prefix(
         all_inner = list(APPROVAL_BLOCK_RE.finditer(inner))
         target_inner = filter_target_approval_matches(all_inner, expected_owner=expected_owner, expected_sha=expected_sha) if ignore_other_target_blocks else all_inner
         inner_start = target_inner[-1].start() if target_inner else 0
-        prev_inner_end = max((m.end() for m in all_inner if m.end() <= inner_start), default=None)
+        prev_inner_end = max((_approval_match_kv_end(m) for m in all_inner if m.start() < inner_start), default=None)
         if prev_inner_end is not None:
             return inner[prev_inner_end:inner_start]
         pre_clean = strip_non_authoritative_block_markdown(raw_text[:tf_match.start()])
         pre_blocks = list(APPROVAL_BLOCK_RE.finditer(mask_inline_backticks_preserving_offsets(pre_clean)))
-        return pre_clean[pre_blocks[-1].end():] if pre_blocks else pre_clean
+        return pre_clean[_approval_match_kv_end(pre_blocks[-1]):] if pre_blocks else pre_clean
     block_clean = strip_non_authoritative_block_markdown(raw_text)
     all_matches = list(APPROVAL_BLOCK_RE.finditer(mask_inline_backticks_preserving_offsets(block_clean)))
     block_matches = filter_target_approval_matches(all_matches, expected_owner=expected_owner, expected_sha=expected_sha) if ignore_other_target_blocks else all_matches
     block_start = block_matches[-1].start() if block_matches else 0
-    prev_block_end = max((m.end() for m in all_matches if m.end() <= block_start), default=0)
+    prev_block_end = max((_approval_match_kv_end(m) for m in all_matches if m.start() < block_start), default=0)
     return block_clean[prev_block_end:block_start]
 
 
@@ -697,15 +710,13 @@ def _parse_owner_approval_with_code(
 ) -> tuple[OwnerApproval | None, str, str]:
     """Strictly parse authoritative `AIMBA_RELEASE_APPROVAL` block(s); Fail-Closed on code/quote spoofing, malformed blocks, or conflict."""
     if require_expected_session_id and not (expected_session_id and expected_session_id.strip()):
-        return (
-            None,
-            f"Owner {expected_owner}: missing required dispatcher expected_session_id (Fail-Closed)",
-            BUG_CODE_BINDING_PROTOCOL_ERROR,
-        )
+        return None, f"Owner {expected_owner}: missing required dispatcher expected_session_id (Fail-Closed)", BUG_CODE_BINDING_PROTOCOL_ERROR
 
     raw_text = text or ""
     auth_text = strip_non_authoritative_markdown(raw_text)
     matches = list(APPROVAL_BLOCK_RE.finditer(auth_text))
+    if ignore_other_target_blocks:
+        matches = filter_target_approval_matches(matches, expected_owner=expected_owner, expected_sha=expected_sha)
     used_trailing_fence = False
     tf_match: re.Match[str] | None = None
     if not matches and require_expected_session_id:
@@ -714,13 +725,11 @@ def _parse_owner_approval_with_code(
             inner = tf_match.group("inner")
             if not any(_FENCE_LINE_RE.match(ln) for ln in inner.splitlines()):
                 matches = list(APPROVAL_BLOCK_RE.finditer(inner))
+                if ignore_other_target_blocks:
+                    matches = filter_target_approval_matches(matches, expected_owner=expected_owner, expected_sha=expected_sha)
                 used_trailing_fence = bool(matches)
     if not matches:
         return None, f"Owner {expected_owner}: missing authoritative AIMBA_RELEASE_APPROVAL block", BUG_CODE_MISSING_APPROVAL_BLOCK
-    if ignore_other_target_blocks:
-        matches = filter_target_approval_matches(matches, expected_owner=expected_owner, expected_sha=expected_sha)
-        if not matches:
-            return None, f"Owner {expected_owner}: missing authoritative AIMBA_RELEASE_APPROVAL block", BUG_CODE_MISSING_APPROVAL_BLOCK
 
     parsed_blocks: list[OwnerApproval] = []
     for m in matches:
@@ -739,21 +748,13 @@ def _parse_owner_approval_with_code(
 
     verdicts = {b.verdict for b in parsed_blocks}
     if len(verdicts) > 1:
-        return (
-            None,
-            f"Owner {expected_owner}: conflicting AIMBA_RELEASE_APPROVAL blocks ({sorted(verdicts)})",
-            BUG_CODE_CONFLICTING_VERDICT,
-        )
+        return None, f"Owner {expected_owner}: conflicting AIMBA_RELEASE_APPROVAL blocks ({sorted(verdicts)})", BUG_CODE_CONFLICTING_VERDICT
 
     chosen = parsed_blocks[-1]
     if chosen.verdict == "APPROVE":
-        outside_text = auth_text if used_trailing_fence else APPROVAL_BLOCK_RE.sub("", auth_text)
+        outside_text = APPROVAL_BLOCK_RE.sub("", auth_text)
         if _OWNER_BODY_CONFLICT_RE.search(outside_text):
-            return (
-                None,
-                f"Owner {expected_owner}: conflicting rejection phrase in authoritative body",
-                BUG_CODE_CONFLICTING_VERDICT,
-            )
+            return None, f"Owner {expected_owner}: conflicting rejection phrase in authoritative body", BUG_CODE_CONFLICTING_VERDICT
     if require_eleven_questions:
         eq_prefix = _extract_eleven_questions_prefix(
             raw_text, tf_match=tf_match, used_trailing_fence=used_trailing_fence,

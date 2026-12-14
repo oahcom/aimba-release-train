@@ -166,22 +166,24 @@ class TestPROwnerGateReusableReceipts(unittest.TestCase):
                 raise InterruptedError("sibling aborted")
             return gate.OwnerReviewOutcome(status="passed", summary=f"ok #{pr['number']}")
 
-        actions = gate.scan_release_prs_for_owner_gate(
-            "oahcom/AiMemoryBrainArchitecture",
-            active_release_branch="release/2026-12-14",
-            eval_cmd="echo ok",
-            trusted_logins=["oahcom"],
-            max_prs_per_cycle=2,
-            time_budget_seconds=30,
-            max_concurrent_prs=2,
-            max_in_flight_dispatches=2,
-            submit_stagger_seconds=0.0,
-            list_prs_fn=lambda _r, _b: prs,
-            get_comments_fn=_get_comments,
-            run_owner_review_fn=_review,
-            post_comment_fn=lambda _r, n, _b: posted.append(n),
-            rerun_pr_gate_fn=lambda *_a, **_k: 0,
-        )
+        with tempfile.TemporaryDirectory() as td:
+            actions = gate.scan_release_prs_for_owner_gate(
+                "oahcom/AiMemoryBrainArchitecture",
+                active_release_branch="release/2026-12-14",
+                eval_cmd="echo ok",
+                trusted_logins=["oahcom"],
+                attempt_state_path=Path(td) / "attempts.json",
+                max_prs_per_cycle=2,
+                time_budget_seconds=30,
+                max_concurrent_prs=2,
+                max_in_flight_dispatches=2,
+                submit_stagger_seconds=0.0,
+                list_prs_fn=lambda _r, _b: prs,
+                get_comments_fn=_get_comments,
+                run_owner_review_fn=_review,
+                post_comment_fn=lambda _r, n, _b: posted.append(n),
+                rerun_pr_gate_fn=lambda *_a, **_k: 0,
+            )
         self.assertFalse(pr2_saw_stop)
         by_pr = {a.pr_number: a for a in actions}
         self.assertEqual(by_pr[701].action, "error")

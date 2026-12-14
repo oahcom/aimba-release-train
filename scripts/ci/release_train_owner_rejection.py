@@ -112,8 +112,6 @@ def validate_rejection_decision(
     active_pr_numbers: Sequence[int],
 ) -> Tuple[Tuple[int, ...], bool]:
     """Validate an Owner `REJECT` decision before PR-level isolation (Fail-Closed)."""
-    if getattr(approval_decision, "approved", None) is True:
-        return (), False
     if (
         getattr(approval_decision, "is_bug", False)
         or str(getattr(approval_decision, "verdict", "") or "").strip().upper() == "UNKNOWN"
@@ -123,6 +121,8 @@ def validate_rejection_decision(
         raise RuntimeError(
             f"Fail-Closed: Owner gate encountered system/protocol BUG (verdict=UNKNOWN), not business REJECT (reason={reason})"
         )
+    if getattr(approval_decision, "approved", None) is True:
+        return (), False
     if bool(getattr(approval_decision, "batch_block", False)):
         return (), True
     raw_rejected = getattr(approval_decision, "rejected_prs", ()) or ()

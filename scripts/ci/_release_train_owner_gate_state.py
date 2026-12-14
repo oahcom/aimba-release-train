@@ -424,7 +424,7 @@ def try_reserve_attempt_with_lock(
 ) -> bool:
     """Atomically check-and-reserve an attempt under bounded lock; fail-closed (False) on timeout/corrupt state."""
     if path is None:
-        return True
+        return False
     try:
         with lock_fn(path, timeout_seconds=15.0):
             state: dict[str, Any] = {}
