@@ -76,6 +76,7 @@ try:
         mask_inline_backticks_preserving_offsets,
         strip_non_authoritative_block_markdown,
         strip_non_authoritative_both,
+        strip_non_authoritative_both_with_meta,
         validate_eleven_questions_reply,
     )
 except ImportError:
@@ -87,6 +88,7 @@ except ImportError:
         mask_inline_backticks_preserving_offsets,
         strip_non_authoritative_block_markdown,
         strip_non_authoritative_both,
+        strip_non_authoritative_both_with_meta,
         validate_eleven_questions_reply,
     )
 try:
@@ -691,13 +693,13 @@ def _parse_owner_approval_with_code(
         return None, f"Owner {expected_owner}: missing required dispatcher expected_session_id (Fail-Closed)", BUG_CODE_BINDING_PROTOCOL_ERROR
 
     raw_text = text or ""
-    auth_text, block_auth_text = strip_non_authoritative_both(raw_text)
+    auth_text, block_auth_text, aborted_unclosed = strip_non_authoritative_both_with_meta(raw_text)
     matches = list(APPROVAL_BLOCK_RE.finditer(auth_text))
     if ignore_other_target_blocks:
         matches = filter_target_approval_matches(matches, expected_owner=expected_owner, expected_sha=expected_sha)
     used_trailing_fence = False
     tf_match: re.Match[str] | None = None
-    if not matches and require_expected_session_id:
+    if not matches and require_expected_session_id and not aborted_unclosed:
         tf_match = _TRAILING_FENCED_APPROVAL_RE.search(raw_text)
         if tf_match is not None:
             inner = tf_match.group("inner")

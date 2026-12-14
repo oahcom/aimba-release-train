@@ -828,22 +828,37 @@ def approval_decision_result_fields(approval_decision: Any) -> dict[str, Any]:
 
 _HWS = r"[^\S\r\n\x0b\x0c\x1c-\x1f\x85\u2028\u2029]"
 _OWNER_VERDICT_LINE_PAT = (
-    rf"^(?>{_HWS}|[#>*_+\-`\u2022\u25e6\u25aa\u25ab\u25cf\u25cb\u2023\u2043\u25b8\u25b9\u25c6\u25c7])*(?:\d+[.)](?>{_HWS}|[*_`])*)?"
-    rf"(?:final(?>{_HWS}|[_\-*`])+verdict|verdict|decision|status|conclusion|最终裁决|裁决|结论)"
-    rf"(?>{_HWS}|[*_`])*[:：](?>{_HWS}|[*_`])*(?:REJECT(?:ED)?|ACCEPT_WITH_CHANGES|CHANGES_REQUESTED|BLOCK(?:ED)?|FAIL(?:ED)?|DENY|DENIED|VETO(?:ED)?)\b"
+    rf"^(?>{_HWS}|[#>*_+\-`~\u2022\u25e6\u25aa\u25ab\u25cf\u25cb\u2023\u2043\u25b8\u25b9\u25c6\u25c7])*(?:\d+[.)](?>{_HWS}|[*_`~])*)?"
+    rf"(?:final(?>{_HWS}|[_\-*`~])+verdict|verdict|decision|status|conclusion|最终裁决|裁决|结论)"
+    rf"(?>{_HWS}|[*_`~])*[:：](?>{_HWS}|[*_`~])*(?:REJECT(?:ED)?|ACCEPT_WITH_CHANGES|CHANGES_REQUESTED|REQUEST_CHANGES|DO_NOT_MERGE|NACK|HOLD|BLOCK(?:ED)?|FAIL(?:ED)?|DENY|DENIED|VETO(?:ED)?)\b"
 )
 _OWNER_VERDICT_LINE_CONFLICT_RE = re.compile(_OWNER_VERDICT_LINE_PAT, re.IGNORECASE | re.MULTILINE)
 _OWNER_PHRASE_HINT_RE = re.compile(
     r"(?:cannot\s+approve|do\s+not\s+approve|don't\s+approve|not\s+approved|unable\s+to\s+approve"
-    r"|accept_with_changes|changes_requested|不予批准|不能批准|不予通过|拒绝合入|驳回发布)",
+    r"|accept_with_changes|changes_requested|request_changes|do_not_merge|不予批准|不能批准|不予通过|拒绝合入|驳回发布)",
     re.IGNORECASE,
 )
 _OWNER_BODY_CONFLICT_RAW_RE = re.compile(
     rf"(?:{_OWNER_VERDICT_LINE_PAT}"
-    r"|\b(?:cannot\s+approve|do\s+not\s+approve|don't\s+approve|not\s+approved|unable\s+to\s+approve|accept_with_changes|changes_requested)\b"
+    r"|\b(?:cannot\s+approve|do\s+not\s+approve|don't\s+approve|not\s+approved|unable\s+to\s+approve|accept_with_changes|changes_requested|request_changes|do_not_merge)\b"
     r"|不予批准|不能批准|不予通过|拒绝合入|驳回发布)",
     re.IGNORECASE | re.MULTILINE,
 )
+_VERDICT_LINE_KEYWORDS_LOWER = (
+    "reject",
+    "accept_with_changes",
+    "changes_requested",
+    "request_changes",
+    "do_not_merge",
+    "nack",
+    "hold",
+    "block",
+    "fail",
+    "deny",
+    "denied",
+    "veto",
+)
+_PHRASE_HINT_KEYWORDS_LOWER = ("approve", "changes", "do_not_merge", "不予", "不能批准", "拒绝合入", "驳回发布")
 
 
 class _OwnerBodyConflictMatcher:
@@ -851,12 +866,14 @@ class _OwnerBodyConflictMatcher:
         if not text:
             return None
         has_colon = ":" in text or "：" in text
-        if not has_colon and _OWNER_PHRASE_HINT_RE.search(text) is None:
-            return None
+        lowered = text.lower()
         if has_colon:
-            m = _OWNER_VERDICT_LINE_CONFLICT_RE.search(text)
-            if m is not None:
-                return m
+            if any(k in lowered for k in _VERDICT_LINE_KEYWORDS_LOWER):
+                m = _OWNER_VERDICT_LINE_CONFLICT_RE.search(text)
+                if m is not None:
+                    return m
+        if not any(k in lowered for k in _PHRASE_HINT_KEYWORDS_LOWER):
+            return None
         if _OWNER_PHRASE_HINT_RE.search(text) is None:
             return None
         return _OWNER_BODY_CONFLICT_RAW_RE.search(text)

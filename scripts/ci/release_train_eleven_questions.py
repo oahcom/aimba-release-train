@@ -79,12 +79,13 @@ _FENCE_LINE_RE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
 _HTML_PRE_CODE_OPEN_RE = re.compile(r"<(pre|code)\b[^>]*>", re.IGNORECASE)
 _HTML_PRE_CODE_TAG_START_RE = re.compile(r"<(pre|code)\b", re.IGNORECASE)
 _HTML_PRE_CODE_CLOSE_RE = re.compile(r"</(pre|code)[ \t\r\n\x0c]*>", re.IGNORECASE)
-_HTML_RAWTEXT_OPEN_START_RE = re.compile(r"<(script|style|textarea|title)\b", re.IGNORECASE)
+_HTML_RAWTEXT_OPEN_START_RE = re.compile(
+    r"<(script|style|textarea|title|xmp|iframe|noembed|noframes|noscript)\b",
+    re.IGNORECASE,
+)
 _HTML_RAWTEXT_CLOSE_RE_MAP = {
-    "script": re.compile(r"</script(?=[ \t\r\n\x0c>/])", re.IGNORECASE),
-    "style": re.compile(r"</style(?=[ \t\r\n\x0c>/])", re.IGNORECASE),
-    "textarea": re.compile(r"</textarea(?=[ \t\r\n\x0c>/])", re.IGNORECASE),
-    "title": re.compile(r"</title(?=[ \t\r\n\x0c>/])", re.IGNORECASE),
+    tag: re.compile(rf"</{tag}(?=[ \t\r\n\x0c>/])", re.IGNORECASE)
+    for tag in ("script", "style", "textarea", "title", "xmp", "iframe", "noembed", "noframes", "noscript")
 }
 _HTML_ANY_TAG_START_RE = re.compile(r"</?[A-Za-z][A-Za-z0-9:-]*\b")
 _HTML_COMMENT_END_RE = re.compile(r"--!?>")
@@ -172,11 +173,8 @@ def _find_html_comment_end(s: str, lt: int) -> int:
 
 
 def _is_html_self_closing(s: str, tag_name_end: int, tag_end: int) -> bool:
-    """Return True if an HTML start tag ends with ``/`` before optional trailing ASCII whitespace and ``>``."""
-    idx = tag_end - 1
-    while idx >= tag_name_end and s[idx] in " \t\r\n\x0c":
-        idx -= 1
-    return idx >= tag_name_end and s[idx] == "/"
+    """Return True only if an HTML start tag ends directly with ``/>`` (no whitespace between ``/`` and ``>``)."""
+    return tag_end - 1 >= tag_name_end and s[tag_end - 1] == "/"
 
 
 def _skip_nested_html_tag(s: str, start: int, tag: str) -> int:
@@ -251,12 +249,20 @@ def _find_closing_backticks(s: str, start: int, ticks: int, end: Optional[int] =
 
 
 def _strip_non_authoritative_text(text: str, *, strip_inline_backticks: bool = True) -> str:
+    stripped, _aborted = _strip_non_authoritative_text_with_meta(text, strip_inline_backticks=strip_inline_backticks)
+    return stripped
+
+
+def _strip_non_authoritative_text_with_meta(
+    text: str, *, strip_inline_backticks: bool = True
+) -> Tuple[str, bool]:
     """Single-pass left-to-right scanner stripping blockquotes, fences, HTML comments, <pre>/<code>, and optionally inline backticks."""
     s = text or ""
     n = len(s)
     out: list[str] = []
     i = 0
     next_gt = -2
+    aborted_unclosed = False
     while i < n:
         at_line_start = i == 0 or s[i - 1] in _LINE_BREAK_CHARS
         if at_line_start:
@@ -280,6 +286,7 @@ def _strip_non_authoritative_text(text: str, *, strip_inline_backticks: bool = T
                         break
                 else:
                     i = n
+                    aborted_unclosed = True
                     break
                 i = pos
                 continue
@@ -287,6 +294,7 @@ def _strip_non_authoritative_text(text: str, *, strip_inline_backticks: bool = T
         if s.startswith("<!--", i):
             end = _find_html_comment_end(s, i)
             if end == -1:
+                aborted_unclosed = True
                 break
             i = end
             continue
@@ -296,6 +304,7 @@ def _strip_non_authoritative_text(text: str, *, strip_inline_backticks: bool = T
             if tm is not None:
                 tag_end, next_gt = _find_html_tag_end(s, tm.end(), next_gt)
                 if tag_end == -1:
+                    aborted_unclosed = True
                     break
                 after_open = tag_end + 1
                 if _is_html_self_closing(s, tm.end(), tag_end):
@@ -303,6 +312,7 @@ def _strip_non_authoritative_text(text: str, *, strip_inline_backticks: bool = T
                     continue
                 closed_end = _skip_nested_html_tag(s, after_open, tm.group(1).lower())
                 if closed_end == -1:
+                    aborted_unclosed = True
                     break
                 i = closed_end
                 continue
@@ -335,7 +345,7 @@ def _strip_non_authoritative_text(text: str, *, strip_inline_backticks: bool = T
         else:
             out.append(s[i:nxt])
             i = nxt
-    return "".join(out)
+    return "".join(out), aborted_unclosed
 
 
 def strip_non_authoritative_block_markdown(text: str) -> str:
@@ -345,16 +355,23 @@ def strip_non_authoritative_block_markdown(text: str) -> str:
 
 def strip_non_authoritative_both(text: str) -> Tuple[str, str]:
     """Single-pass scanner returning ``(strip_all, strip_block_only)`` without scanning ``text`` twice."""
+    full, block, _aborted = strip_non_authoritative_both_with_meta(text)
+    return full, block
+
+
+def strip_non_authoritative_both_with_meta(text: str) -> Tuple[str, str, bool]:
+    """Single-pass scanner returning ``(strip_all, strip_block_only, aborted_unclosed)``."""
     s = text or ""
     if "`" not in s:
-        stripped = _strip_non_authoritative_text(s, strip_inline_backticks=False)
-        return stripped, stripped
+        stripped, aborted_unclosed = _strip_non_authoritative_text_with_meta(s, strip_inline_backticks=False)
+        return stripped, stripped, aborted_unclosed
     n = len(s)
     out_full: list[str] = []
     out_block: list[str] = []
     full_frozen = False
     i = 0
     next_gt = -2
+    aborted_unclosed = False
     while i < n:
         at_line_start = i == 0 or s[i - 1] in _LINE_BREAK_CHARS
         if at_line_start:
@@ -377,6 +394,7 @@ def strip_non_authoritative_both(text: str) -> Tuple[str, str]:
                     if cm and cm.group(1)[0] == fchar and len(cm.group(1)) >= flen and not cm.group(2).strip():
                         break
                 else:
+                    aborted_unclosed = True
                     break
                 i = pos
                 continue
@@ -384,6 +402,7 @@ def strip_non_authoritative_both(text: str) -> Tuple[str, str]:
         if s.startswith("<!--", i):
             end = _find_html_comment_end(s, i)
             if end == -1:
+                aborted_unclosed = True
                 break
             i = end
             continue
@@ -393,6 +412,7 @@ def strip_non_authoritative_both(text: str) -> Tuple[str, str]:
             if tm is not None:
                 tag_end, next_gt = _find_html_tag_end(s, tm.end(), next_gt)
                 if tag_end == -1:
+                    aborted_unclosed = True
                     break
                 after_open = tag_end + 1
                 if _is_html_self_closing(s, tm.end(), tag_end):
@@ -400,6 +420,7 @@ def strip_non_authoritative_both(text: str) -> Tuple[str, str]:
                     continue
                 closed_end = _skip_nested_html_tag(s, after_open, tm.group(1).lower())
                 if closed_end == -1:
+                    aborted_unclosed = True
                     break
                 i = closed_end
                 continue
@@ -433,7 +454,7 @@ def strip_non_authoritative_both(text: str) -> Tuple[str, str]:
         out_block.append(chunk)
         if not full_frozen:
             out_full.append(chunk)
-    return "".join(out_full), "".join(out_block)
+    return "".join(out_full), "".join(out_block), aborted_unclosed
 
 
 def mask_inline_backticks_preserving_offsets(text: str) -> str:

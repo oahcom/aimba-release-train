@@ -2754,9 +2754,8 @@ class TestRound2ThreePartyAuditRemediation(unittest.TestCase):
         valid_b = _block(owner="B", sha=SHA_HEAD, session_id=SID_1, verdict="APPROVE", rejected_prs="none")
         fenced_b = f"```yaml\n{valid_b}```\n"
         ok_cases = (
-            ("self_close_space_plain", f'<pre title="a>b" / >\n{valid_b}'),
-            ("self_close_space_fenced", f'<pre title="a>b" / >\n{fenced_b}'),
-            ("self_close_ws_fenced", f'<pre title="a>b" /\t\n >\n{fenced_b}'),
+            ("self_close_no_space_plain", f'<pre/>\n{valid_b}'),
+            ("self_close_attr_no_space_fenced", f'<pre title="a>b" />\n{fenced_b}'),
             ("html5_comment_bang_plain", f"<!-- comment --!>\n{valid_b}"),
             ("html5_comment_bang_fenced", f"<!-- comment --!>\n{fenced_b}"),
             ("nested_pre_code_balanced", f"<pre><code>hello</code></pre>\n{fenced_b}"),
@@ -2773,6 +2772,22 @@ class TestRound2ThreePartyAuditRemediation(unittest.TestCase):
                 )
                 self.assertEqual(parsed.verdict, "APPROVE")
                 self.assertFalse(parsed.is_bug)
+        fail_closed_cases = (
+            ("self_close_space_plain", f'<pre title="a>b" / >\n{valid_b}'),
+            ("self_close_space_fenced", f'<pre title="a>b" / >\n{fenced_b}'),
+            ("self_close_ws_fenced", f'<pre title="a>b" /\t\n >\n{fenced_b}'),
+        )
+        for label, payload in fail_closed_cases:
+            with self.subTest(case=label):
+                parsed, _ = ra.parse_owner_approval_tristate(
+                    payload,
+                    expected_owner="B",
+                    expected_sha=SHA_HEAD,
+                    expected_session_id=SID_1,
+                    require_expected_session_id=True,
+                )
+                self.assertEqual(parsed.verdict, "UNKNOWN")
+                self.assertTrue(parsed.is_bug)
 
     def test_r13_160kb_adversarial_html_cross_nest_rawtext_linear_performance(self) -> None:
         import time
@@ -2805,6 +2820,63 @@ class TestRound2ThreePartyAuditRemediation(unittest.TestCase):
                 self.assertLess(time.perf_counter() - t2, 0.1, f"parse_tristate slow on {label}")
                 self.assertEqual(parsed.verdict, "UNKNOWN")
                 self.assertTrue(parsed.is_bug)
+
+    def test_r14_html5_rawtext_elements_and_verdict_conflict_words_fail_closed(self) -> None:
+        import time
+
+        valid_b = _block(owner="B", sha=SHA_HEAD, session_id=SID_1, verdict="APPROVE", rejected_prs="none")
+        fenced_b = f"```yaml\n{valid_b}```\n"
+        for tag in ("xmp", "iframe", "noembed", "noframes", "noscript"):
+            for mode, suffix in (("plain", valid_b), ("fenced", fenced_b)):
+                payload = f"<pre><{tag}></pre>\n{suffix}"
+                with self.subTest(rawtext_tag=tag, mode=mode):
+                    parsed, _ = ra.parse_owner_approval_tristate(
+                        payload,
+                        expected_owner="B",
+                        expected_sha=SHA_HEAD,
+                        expected_session_id=SID_1,
+                        require_expected_session_id=True,
+                    )
+                    self.assertEqual(parsed.verdict, "UNKNOWN")
+                    self.assertTrue(parsed.is_bug)
+
+        conflict_lines = (
+            ("strikethrough_blocked", "~~Verdict~~: BLOCKED"),
+            ("request_changes", "- Verdict: REQUEST_CHANGES"),
+            ("do_not_merge", "• Verdict: DO_NOT_MERGE"),
+            ("nack", "• Verdict: NACK"),
+            ("hold", "• Verdict: HOLD"),
+        )
+        for label, line in conflict_lines:
+            payload = f"{line}\n\n{fenced_b}"
+            with self.subTest(conflict=label):
+                parsed, _ = ra.parse_owner_approval_tristate(
+                    payload,
+                    expected_owner="B",
+                    expected_sha=SHA_HEAD,
+                    expected_session_id=SID_1,
+                    require_expected_session_id=True,
+                )
+                self.assertEqual(parsed.verdict, "UNKNOWN")
+                self.assertTrue(parsed.is_bug)
+
+        ideographic_160kb = ("中文测试：" * 32000) + "\n"
+        t_ideo = time.perf_counter()
+        self.assertIsNone(rav._OWNER_BODY_CONFLICT_RE.search(ideographic_160kb))
+        self.assertLess(time.perf_counter() - t_ideo, 0.05)
+
+        pre_code_165kb_trailing = ("<pre><code>" * 15000) + f"\n</pre>\n{fenced_b}"
+        t_pre = time.perf_counter()
+        parsed_pre, _ = ra.parse_owner_approval_tristate(
+            pre_code_165kb_trailing,
+            expected_owner="B",
+            expected_sha=SHA_HEAD,
+            expected_session_id=SID_1,
+            require_expected_session_id=True,
+        )
+        self.assertLess(time.perf_counter() - t_pre, 0.1)
+        self.assertEqual(parsed_pre.verdict, "UNKNOWN")
+        self.assertTrue(parsed_pre.is_bug)
 
 if __name__ == "__main__":
     unittest.main()
