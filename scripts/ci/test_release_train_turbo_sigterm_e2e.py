@@ -16,89 +16,30 @@ import json
 import os
 import shutil
 import signal
-import stat
 import subprocess
 import sys
-import time
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+_CI_DIR = Path(__file__).resolve().parent
+if str(_CI_DIR) not in sys.path:
+    sys.path.insert(0, str(_CI_DIR))
 REAL_TURBO_SCRIPT = Path(__file__).resolve().parent / "release_train_turbo.py"
+
+from _sigterm_subprocess_test_helpers import (  # noqa: E402
+    build_turbo_test_env as _build_turbo_test_env,
+    pgid_living_pids as _pgid_living_pids,
+    pid_still_same_instance as _pid_still_same_instance,
+    wait_until as _wait_until,
+    write_script as _write_script,
+)
 
 
 def _write_executable(path: Path, content: str) -> Path:
-    path.write_text(content, encoding="utf-8")
-    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-    return path
-
-
-def _read_proc_starttime(pid: int) -> int | None:
-    try:
-        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return None
-    rparen = raw.rfind(")")
-    if rparen == -1:
-        return None
-    fields = raw[rparen + 1 :].split()
-    if len(fields) <= 19:
-        return None
-    try:
-        return int(fields[19], 10)
-    except ValueError:
-        return None
-
-
-def _pid_still_same_instance(pid: int, starttime: int | None) -> bool:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    cur_start = _read_proc_starttime(pid)
-    if cur_start is None:
-        return False
-    if starttime is not None and cur_start != starttime:
-        return False
-    return True
-
-
-def _pgid_living_pids(pgid: int) -> list[int]:
-    """Return any PIDs currently in `/proc` belonging to `pgid`."""
-    found: list[int] = []
-    for entry in Path("/proc").iterdir():
-        if not entry.name.isdigit():
-            continue
-        try:
-            raw = (entry / "stat").read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        rparen = raw.rfind(")")
-        if rparen == -1:
-            continue
-        fields = raw[rparen + 1 :].split()
-        if len(fields) <= 2:
-            continue
-        try:
-            proc_pgid = int(fields[2], 10)
-        except ValueError:
-            continue
-        if proc_pgid == pgid:
-            found.append(int(entry.name, 10))
-    return found
-
-
-def _wait_until(predicate: Any, *, timeout: float, poll: float = 0.05) -> bool:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if predicate():
-            return True
-        time.sleep(poll)
-    return bool(predicate())
+    return _write_script(path, content, executable=True)
 
 
 def _init_local_git_repo(tmp_path: Path) -> tuple[Path, Path, str]:
@@ -337,21 +278,20 @@ def test_real_turbo_subprocess_sigterm_reclaims_pgroup_and_resumes_from_tx_check
         tx_id=tx_id,
     )
 
-    env = os.environ.copy()
-    env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
-    env["PYTHONPATH"] = f"{REPO_ROOT}:{env.get('PYTHONPATH', '')}".rstrip(":")
-    env["AIMBA_SYNC_REPO_DIR"] = str(sync_repo)
-    env["AIMBA_STATE_DIR"] = str(state_dir)
-    env["AIMBA_GEMINI_BRIDGE_URLS"] = ""
-    env["AIMBA_SO_MCP_HEALTH_URL"] = ""
-    env["AIMBA_TURBO_IDLE_POLL_SECONDS"] = "0.1"
-    env["AIMBA_TURBO_PERMANENT_POLL_SECONDS"] = "0.1"
-    env["AIMBA_TURBO_TRANSIENT_BASE_SECONDS"] = "0.1"
-    env["AIMBA_TURBO_TRANSIENT_MAX_SECONDS"] = "1.0"
-    env["AIMBA_TURBO_GH_QUERY_TIMEOUT_SECONDS"] = "10.0"
-    env["GIT_CONFIG_COUNT"] = "1"
-    env["GIT_CONFIG_KEY_0"] = f"url.{bare_repo}.insteadOf"
-    env["GIT_CONFIG_VALUE_0"] = "https://github.com/oahcom/e2e-repo.git"
+    env = _build_turbo_test_env(
+        REPO_ROOT,
+        extra={
+            "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+            "AIMBA_SYNC_REPO_DIR": str(sync_repo),
+            "AIMBA_STATE_DIR": str(state_dir),
+            "AIMBA_GEMINI_BRIDGE_URLS": "",
+            "AIMBA_SO_MCP_HEALTH_URL": "",
+            "AIMBA_TURBO_GH_QUERY_TIMEOUT_SECONDS": "10.0",
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": f"url.{bare_repo}.insteadOf",
+            "GIT_CONFIG_VALUE_0": "https://github.com/oahcom/e2e-repo.git",
+        },
+    )
 
     base_cmd = [
         sys.executable,

@@ -77,6 +77,10 @@ class _RetryableJobError(RuntimeError):
         self.retry_after = retry_after
 
 
+class _SoMCPCapabilityError(RuntimeError):
+    """Raised when AIMBA_GEMINI_TRANSPORT=so_mcp targets a client without gemini_routing support."""
+
+
 def _extract_retry_after_seconds(err: dict) -> float | None:
     containers = [err]
     details = err.get("details")
@@ -316,6 +320,43 @@ def _resolve_eval_provider(env: dict[str, str]) -> str:
     return raw
 
 
+def _so_mcp_supports_gemini_routing(client) -> tuple[bool, str]:
+    """Explicitly verify that the target so-mcp client advertises Gemini routing support.
+
+    Fail-Closed: Wave 1 ChatGPTDirectClient instances do not consume ``provider`` or
+    ``routing_policy`` in ``enqueue()`` and would silently execute ``gemini_only``
+    prompts on ChatGPT if not rejected prior to enqueue.
+    """
+    marker = getattr(client, "supports_gemini_routing", None)
+    if callable(marker):
+        try:
+            return (True, "supports_gemini_routing()") if marker() is True else (
+                False,
+                "supports_gemini_routing() returned False",
+            )
+        except Exception as exc:
+            return False, f"supports_gemini_routing() probe failed: {type(exc).__name__}: {exc}"
+    if isinstance(marker, bool):
+        return (True, "supports_gemini_routing=True") if marker else (
+            False,
+            "supports_gemini_routing=False",
+        )
+    caps_getter = getattr(client, "get_capabilities", None)
+    caps = caps_getter() if callable(caps_getter) else getattr(client, "capabilities", None)
+    if isinstance(caps, dict):
+        if caps.get("gemini_routing") is True:
+            return True, "capabilities.gemini_routing=True"
+        features = caps.get("features")
+        if isinstance(features, (list, tuple, set, frozenset)) and "gemini_routing" in features:
+            return True, "capabilities.features includes gemini_routing"
+        providers = caps.get("providers")
+        if isinstance(providers, (list, tuple, set, frozenset)) and "gemini" in providers:
+            return True, "capabilities.providers includes gemini"
+    elif isinstance(caps, (list, tuple, set, frozenset)) and "gemini_routing" in caps:
+        return True, "capabilities includes gemini_routing"
+    return False, "so-mcp client does not declare gemini_routing capability"
+
+
 def _dispatch_gemini_single_turn(
     client,
     prompt: str,
@@ -336,6 +377,12 @@ def _dispatch_gemini_single_turn(
         if provider_mode == "gemini_with_chatgpt_fallback"
         else "gemini_only"
     )
+    cap_ok, cap_reason = _so_mcp_supports_gemini_routing(client)
+    if not cap_ok:
+        raise _SoMCPCapabilityError(
+            f"chatgpt_eval_dispatch: Fail-Closed AIMBA_GEMINI_TRANSPORT=so_mcp requires "
+            f"gemini_routing capability for routing_policy={routing_policy!r} ({cap_reason})"
+        )
     retryable_retries = (
         _resolve_retryable_error_retries(eff_env)
         if max_retryable_retries is None
@@ -374,28 +421,23 @@ def _dispatch_gemini_single_turn(
         raise RuntimeError(f"gemini session.create succeeded without conversation_id: {job}")
     resolved_provider = str(res.get("resolved_provider") or "").strip().lower()
     resolved_account = str(res.get("account") or "").strip()
-    resolved = resolved_provider or resolved_account or "gemini"
-    if provider_mode == "gemini":
-        if resolved_provider and not resolved_provider.startswith("gemini"):
-            raise RuntimeError(
-                f"chatgpt_eval_dispatch: Fail-Closed provider='gemini' (routing_policy={routing_policy!r}) rejected non-gemini channel "
-                f"resolved_provider={resolved_provider!r} (conversation_id={cid})"
-            )
-        if not resolved_provider and resolved_account and not resolved_account.lower().startswith("gemini"):
-            raise RuntimeError(
-                f"chatgpt_eval_dispatch: Fail-Closed provider='gemini' rejected non-gemini channel "
-                f"account={resolved_account!r} (conversation_id={cid})"
-            )
+    if routing_policy == "gemini_only" and resolved_provider != "gemini":
+        raise RuntimeError(
+            f"chatgpt_eval_dispatch: Fail-Closed provider='gemini' (routing_policy={routing_policy!r}) "
+            f"rejected non-gemini channel resolved_provider={resolved_provider!r} "
+            f"account={resolved_account!r} (conversation_id={cid})"
+        )
+    if routing_policy == "gemini_first" and resolved_provider and resolved_provider != "gemini":
+        print(
+            f"chatgpt_eval_dispatch: so_mcp routing_policy='gemini_first' fell back to "
+            f"resolved_provider={resolved_provider!r} (conversation_id={cid})",
+            file=sys.stderr,
+        )
     archive_path = str(res.get("archive_path") or "").strip()
     if archive_path and Path(archive_path).is_file():
         reply_text = Path(archive_path).read_text(encoding="utf-8", errors="replace")
     else:
         reply_text = _read_full_last_assistant_message(client, cid)
-    raw_resolved = str(res.get("resolved_provider") or "").strip().lower()
-    if routing_policy == "gemini_only" and raw_resolved != "gemini":
-        raise RuntimeError(
-            f"Fail-Closed: routing_policy=gemini_only rejected resolved_provider={raw_resolved!r} (cid={cid})"
-        )
     resolved = str(res.get("resolved_provider") or res.get("account") or "gemini").strip() or "gemini"
     return cid, resolved, reply_text
 
@@ -425,6 +467,16 @@ def _try_gemini_primary(
             max_retryable_retries=max_retryable_retries,
             retryable_backoff_seconds=retryable_backoff_seconds,
         )
+    except _SoMCPCapabilityError as exc:
+        # Pre-flight capability failure happens before enqueue(), so no remote job was submitted.
+        # gemini_only must Fail-Closed; gemini_first takes an explicit observable fallback to ChatGPT.
+        if provider_mode == "gemini":
+            raise
+        print(
+            f"chatgpt_eval_dispatch: {exc}; explicitly falling back to ChatGPT",
+            file=sys.stderr,
+        )
+        return None
     except Exception as exc:
         # In so_mcp transport mode, routing_policy="gemini_first" already handles
         # pre-submit ChatGPT fallback centrally; never double-fallback or retry
