@@ -64,17 +64,21 @@ def _glob_matches_path(path: str, pattern: str) -> bool:
     norm_pat = normalize_repo_path(pattern)
     if not norm_path or not norm_pat:
         return False
-    if fnmatch.fnmatchcase(norm_path, norm_pat):
-        return True
-    if norm_pat.endswith("/**"):
-        prefix = norm_pat[:-3].rstrip("/")
-        if norm_path == prefix or norm_path.startswith(prefix + "/"):
-            return True
-    if norm_pat.startswith("**/"):
-        tail = norm_pat[3:]
-        if fnmatch.fnmatchcase(norm_path, tail) or fnmatch.fnmatchcase(norm_path.rsplit("/", 1)[-1], tail):
-            return True
-    return False
+    path_parts = norm_path.split("/")
+    pat_parts = norm_pat.split("/")
+    p_len, g_len = len(path_parts), len(pat_parts)
+    dp = [[False] * (g_len + 1) for _ in range(p_len + 1)]
+    dp[0][0] = True
+    for j in range(1, g_len + 1):
+        if pat_parts[j - 1] == "**":
+            dp[0][j] = dp[0][j - 1]
+    for i in range(1, p_len + 1):
+        for j in range(1, g_len + 1):
+            if pat_parts[j - 1] == "**":
+                dp[i][j] = dp[i][j - 1] or dp[i - 1][j]
+            elif fnmatch.fnmatchcase(path_parts[i - 1], pat_parts[j - 1]):
+                dp[i][j] = dp[i - 1][j - 1]
+    return dp[p_len][g_len]
 
 
 def is_shared_surface_path(

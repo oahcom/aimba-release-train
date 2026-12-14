@@ -95,10 +95,7 @@ def promote_approved_candidates(
 
     eff_split_config = split_config
     if eff_split_config is None:
-        try:
-            eff_split_config = load_split_execution_config(explicit_batch_size=max(1, min(128, int(batch_size))))
-        except ValueError:
-            eff_split_config = SplitExecutionConfig(promotion_batch_size=max(1, min(128, int(batch_size))))
+        eff_split_config = load_split_execution_config(explicit_batch_size=max(1, min(128, int(batch_size))))
 
     staging_prefix = today_branch.replace("release/", "release-staging/split-", 1)
     local_staging_branch = f"{staging_prefix}-{uuid.uuid4().hex[:10]}"
@@ -372,17 +369,31 @@ class _StagingRefManager:
     def _delete_remote_staging_branch(
         self, branch: str, allowed_shas: Set[str], *, push_timeout: int = 30,
     ) -> bool:
+        def _git_remote_cleanup(subargs: Sequence[str], *, timeout: Optional[int] = None) -> str:
+            kw: Dict[str, Any] = {"cwd": self.repo_dir}
+            if timeout is not None:
+                kw["timeout"] = timeout
+            try:
+                params = inspect.signature(self.gh._git_remote).parameters
+                if "allow_during_cleanup" in params or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                ):
+                    kw["allow_during_cleanup"] = True
+            except (TypeError, ValueError):
+                pass
+            return self.gh._git_remote(subargs, **kw)
+
         try:
-            current = self.gh._git_remote(
-                ["ls-remote", "--heads", "origin", f"refs/heads/{branch}"], cwd=self.repo_dir,
+            current = _git_remote_cleanup(
+                ["ls-remote", "--heads", "origin", f"refs/heads/{branch}"],
             ).strip().split()
             if current:
                 remote_sha = current[0].lower()
                 if remote_sha not in allowed_shas:
                     raise RuntimeError("remote staging ref moved; refusing to delete an unowned SHA")
-                self.gh._git_remote(
+                _git_remote_cleanup(
                     ["push", f"--force-with-lease=refs/heads/{branch}:{remote_sha}", "origin", f":refs/heads/{branch}"],
-                    cwd=self.repo_dir, timeout=push_timeout,
+                    timeout=push_timeout,
                 )
             if self.wal is not None:
                 self.wal.clear_remote_branch(branch)
@@ -502,12 +513,23 @@ class _StagingRefManager:
             pass
         return self.wait_for_checks(self.gh.get_check_runs, clean_sha, **kwargs)
 
-    def verify_candidate_ci(self, candidate_sha: str, _subset: Sequence[PromotionCandidate]) -> Tuple[bool, List[str]]:
+    def verify_candidate_ci(
+        self,
+        candidate_sha: str,
+        _subset: Sequence[PromotionCandidate],
+        *,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> Tuple[bool, List[str]]:
         clean_sha = str(candidate_sha).strip().lower()
+        guard = get_active_signal_guard()
+        eff_cancel = cancel_event if cancel_event is not None else (guard.cancel_event if guard is not None else None)
+        if (eff_cancel is not None and eff_cancel.is_set()) or (guard is not None and guard.is_cancelled()):
+            raise RunCancelledError(f"cancelled before pushing {clean_sha[:12]}")
+        self._check_probe_budget_and_rate()
         self.push_to_fresh_remote_staging(clean_sha)
         if clean_sha in self.preverified_set:
             return True, []
-        return self._invoke_wait_for_checks(clean_sha)
+        return self._invoke_wait_for_checks(clean_sha, cancel_event=eff_cancel)
 
     def verify_candidate_ci_isolated(
         self,
@@ -519,14 +541,19 @@ class _StagingRefManager:
         stagger_seconds: float = 0.0,
         is_final_combined: bool = False,
     ) -> Tuple[bool, List[str]]:
-        if not lane_id and not is_final_combined and cancel_event is None and stagger_seconds <= 0:
-            return self.verify_candidate_ci(candidate_sha, _subset)
         clean_sha = str(candidate_sha).strip().lower()
-        if cancel_event is not None and cancel_event.is_set():
+        guard = get_active_signal_guard()
+        eff_cancel = cancel_event if cancel_event is not None else (guard.cancel_event if guard is not None else None)
+        if (eff_cancel is not None and eff_cancel.is_set()) or (guard is not None and guard.is_cancelled()):
             raise RunCancelledError(f"cancelled before pushing {clean_sha[:12]}")
         self._check_probe_budget_and_rate()
-        if stagger_seconds > 0 and cancel_event is not None:
-            if cancel_event.wait(timeout=stagger_seconds):
+        if not lane_id and not is_final_combined and cancel_event is None and stagger_seconds <= 0:
+            self.push_to_fresh_remote_staging(clean_sha)
+            if clean_sha in self.preverified_set:
+                return True, []
+            return self._invoke_wait_for_checks(clean_sha, cancel_event=eff_cancel)
+        if stagger_seconds > 0 and eff_cancel is not None:
+            if eff_cancel.wait(timeout=stagger_seconds):
                 raise RunCancelledError(f"cancelled during stagger before pushing {clean_sha[:12]}")
         branch = self._push_lane_branch(clean_sha, set_as_active=is_final_combined)
         try:
@@ -535,7 +562,7 @@ class _StagingRefManager:
             with self._lock:
                 lanes_now = max(1, len(self.in_flight_branches))
             return self._invoke_wait_for_checks(
-                clean_sha, cancel_event=cancel_event, stagger_seconds=0.0, active_lanes=lanes_now,
+                clean_sha, cancel_event=eff_cancel, stagger_seconds=0.0, active_lanes=lanes_now,
             )
         finally:
             with self._lock:

@@ -87,11 +87,13 @@ def delete_staging_with_lease(
     lease_sha = (expected_remote_sha or "").strip().lower()
     if not _HEX40_RE.fullmatch(lease_sha):
         raise RuntimeError(f"Invalid staging cleanup lease SHA {expected_remote_sha!r} for {staging_branch} (Fail-Closed)")
+    cmd = ["push", f"--force-with-lease=refs/heads/{staging_branch}:{lease_sha}", "origin", f":refs/heads/{staging_branch}"]
     try:
-        gh._git_remote(
-            ["push", f"--force-with-lease=refs/heads/{staging_branch}:{lease_sha}", "origin", f":refs/heads/{staging_branch}"],
-            cwd=tmpdir, timeout=timeout,
-        )
+        try:
+            gh._git_remote(cmd, cwd=tmpdir, timeout=timeout, allow_during_cleanup=True)
+        except TypeError as te:
+            if "allow_during_cleanup" not in str(te): raise
+            gh._git_remote(cmd, cwd=tmpdir, timeout=timeout)
     except Exception as exc:
         detail = (getattr(exc, "stderr", "") or str(exc)).strip()
         raise RuntimeError(f"Staging lease cleanup failed for {staging_branch} (expected_remote_sha={lease_sha}): {detail} (Fail-Closed)") from exc

@@ -200,6 +200,7 @@ class CleanupWAL:
         self._lock = threading.Lock()
         self._worktree_paths: List[str] = []
         self._remote_branches: Dict[str, str] = {}
+        self._tmp_dir_tracked = False
 
     def _flush_locked(self) -> None:
         payload = {
@@ -243,9 +244,25 @@ class CleanupWAL:
                 self._remote_branches.pop(branch, None)
                 self._flush_locked()
 
+    def record_tmp_dir(self, tmp_dir: Path | str) -> None:
+        norm = str(tmp_dir or "").strip()
+        if not norm:
+            return
+        with self._lock:
+            self.tmp_dir = norm
+            self._tmp_dir_tracked = True
+            self._flush_locked()
+
+    def clear_tmp_dir(self) -> None:
+        with self._lock:
+            if self._tmp_dir_tracked or self.tmp_dir:
+                self.tmp_dir = ""
+                self._tmp_dir_tracked = False
+                self._flush_locked()
+
     def finalize_if_empty(self) -> bool:
         with self._lock:
-            if self._worktree_paths or self._remote_branches:
+            if self._worktree_paths or self._remote_branches or (self._tmp_dir_tracked and self.tmp_dir):
                 self._flush_locked()
                 return False
             try:
@@ -576,6 +593,7 @@ def enter_cycle_signal_guard_and_gc(release_guard: Any, lock_path: Path, batch_s
     print(
         f"[turbo] event=startup_gc_done processed_wals={gc_rep.processed_wals} "
         f"removed_worktrees={len(gc_rep.removed_worktrees)} "
+        f"removed_tmp_dirs={len(gc_rep.removed_tmp_dirs)} "
         f"deleted_remote_branches={len(gc_rep.deleted_remote_branches)} "
         f"failed={len(gc_rep.failed_items)}",
         file=sys.stderr,

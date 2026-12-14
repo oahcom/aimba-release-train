@@ -40,7 +40,7 @@ if __name__ in ("scripts.ci.release_train", "__main__"):
 if __name__ in ("release_train", "__main__"):
     sys.modules.setdefault("scripts.ci.release_train", _THIS_MODULE)
 
-BLOCKED_EXIT_CODE = 2
+BLOCKED_EXIT_CODE, CANCELLED_EXIT_CODE = 2, 143
 
 
 def _load_classify_retry_outcome() -> Callable[..., Tuple[str, int, str]]:
@@ -111,12 +111,7 @@ from release_train_owner_gate import (
     delete_staging_with_lease, push_staging_with_lease,
     run_owner_approval_gate, run_staging_integration_batches,
 )
-from release_train_phase2 import (
-    BranchSelection,
-    converge_diverged_today_branch,
-    resolve_target_release_branch,
-    run_phase2_promotion,
-)
+from release_train_phase2 import BranchSelection, converge_diverged_today_branch, resolve_target_release_branch, run_phase2_promotion
 from release_train_promotion_isolation import CIQueueTimeoutError
 from release_train_promotion_entry import promote_approved_candidates, run_decoupled_promotion_with_owner_gate
 from release_train_preflight import (
@@ -134,7 +129,8 @@ from release_train_stages import (
     build_dry_run_result, prepare_staging_workspace, stage_preflight_and_branch, stage_promotion_and_rotation,
 )
 from release_train_split_config import load_split_execution_config
-from release_train_worktree_pool import enter_cycle_signal_guard_and_gc
+from release_train_signal_guard import RunCancelledError
+from release_train_worktree_pool import CleanupWAL, enter_cycle_signal_guard_and_gc, resolve_pending_cleanup_dir
 
 def _get_release_train_status() -> Any:
     """Lazy singleton import of release_train_status to avoid circular imports during module load."""
@@ -250,7 +246,7 @@ def run_release_train(
         gh.set_branch_lock("main", True)
 
         ejected: List[Dict[str, Any]] = []
-        with managed_temp_workspace(prefix="aimba-release-train-") as tmpdir, contextlib.ExitStack() as staging_guard:
+        with managed_temp_workspace(prefix="aimba-release-train-", wal=CleanupWAL(resolve_pending_cleanup_dir(lock_file=lock_path))) as tmpdir, contextlib.ExitStack() as staging_guard:
             main_sha, active_required, staging_branch, staging_lease = prepare_staging_workspace(
                 preflight, tmpdir=tmpdir, unlock_guard=unlock_guard, staging_guard=staging_guard, rt=_THIS_MODULE,
             )
@@ -590,6 +586,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "blocker_kind": blocker_kind,
         }, ensure_ascii=False, indent=2))
         return BLOCKED_EXIT_CODE
+    except RunCancelledError as exc:
+        print(json.dumps({"mode": "dry_run" if args.dry_run else "execute", "repo": args.repo, "status": "cancelled", "blocked": False, "promoted": False, "error_type": "RunCancelledError", "blocking_reason": str(exc), "retry_class": "blocked_transient", "retry_after_seconds": 0, "blocker_kind": "signal_cancelled"}, ensure_ascii=False, indent=2))
+        return CANCELLED_EXIT_CODE
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     if not args.dry_run and summary.get("blocked"):
         return BLOCKED_EXIT_CODE
