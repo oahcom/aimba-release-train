@@ -17,13 +17,14 @@ sys.modules.setdefault("scripts.ci._release_train_http_deadline", sys.modules[__
 _MAX_HTTP_ERROR_BODY_BYTES = 4096
 _SAFE_502_ERROR_CODES = frozenset((
     "EXTENSION_DISCONNECTED", "SEND_BUTTON_NOT_READY", "TAB_NOT_FOUND",
-    "GEMINI_CLIENTS_BUSY", "GEMINI_TASK_LIMIT", "GEMINI_ERROR_BANNER",
+    "GEMINI_CLIENTS_BUSY", "GEMINI_TASK_LIMIT", "GEMINI_ERROR_BANNER", "GEMINI_NO_HEALTHY_SLOTS",
 ))
+_SAFE_503_ERROR_CODES = frozenset(("GEMINI_CLIENTS_BUSY", "GEMINI_NO_HEALTHY_SLOTS"))
 _SAFE_FAILOVER_RUNTIME_RE = re.compile(
     r"(?:\b(?:http\s*(?:error\s*)?(?:429|503)|503\s*:?\s*service\s+unavailable"
     r"|connection\s+(?:refused|reset|aborted)|too\s+many\s+tasks|resource_exhausted"
     r"|extension_disconnected|send_button_not_ready|tab_not_found"
-    r"|gemini_clients_busy|gemini_task_limit|gemini_error_banner)\b)",
+    r"|gemini_clients_busy|gemini_task_limit|gemini_error_banner|gemini_no_healthy_slots)\b)",
     re.IGNORECASE,
 )
 _TIMEOUT_TEXT_RE = re.compile(
@@ -174,25 +175,32 @@ def _has_safe_502_error_code(body: str) -> bool:
     return False
 
 
-def _is_gemini_clients_busy_error(exc: BaseException) -> bool:
-    """Return True ONLY on HTTP 503 whose JSON body explicitly sets errorCode/code == GEMINI_CLIENTS_BUSY."""
-    if not isinstance(exc, urllib.error.HTTPError) or exc.code != 503:
-        return False
-    body = _read_http_error_body(exc)
+def _extract_strict_top_level_error_code(body: str) -> str:
+    """Extract top-level JSON errorCode/code strictly (no truncated regex fallback, no nested lookup)."""
     text = (body or "").strip()
-    if not text or _TIMEOUT_TEXT_RE.search(f"{exc}\n{text}"):
-        return False
+    if not text:
+        return ""
     try:
         parsed = json.loads(text)
     except (ValueError, TypeError):
-        return False
+        return ""
     if not isinstance(parsed, dict):
-        return False
+        return ""
     for key in ("errorCode", "code"):
         val = parsed.get(key)
         if isinstance(val, str) and val.strip():
-            return val.strip().upper() == "GEMINI_CLIENTS_BUSY"
-    return False
+            return val.strip().upper()
+    return ""
+
+
+def _is_gemini_clients_busy_error(exc: BaseException) -> bool:
+    """Return True ONLY on HTTP 503 whose strict top-level JSON sets errorCode/code == GEMINI_CLIENTS_BUSY."""
+    if not isinstance(exc, urllib.error.HTTPError) or exc.code != 503:
+        return False
+    body = _read_http_error_body(exc)
+    if not (body or "").strip() or _TIMEOUT_TEXT_RE.search(f"{exc}\n{body}"):
+        return False
+    return _extract_strict_top_level_error_code(body) == "GEMINI_CLIENTS_BUSY"
 
 
 def _is_safe_failover_exception(exc: BaseException) -> bool:
@@ -207,7 +215,7 @@ def _is_safe_failover_exception(exc: BaseException) -> bool:
         if exc.code == 429:
             return True
         if exc.code == 503:
-            return _is_gemini_clients_busy_error(exc)
+            return _extract_strict_top_level_error_code(body) in _SAFE_503_ERROR_CODES
         if exc.code == 502:
             return _has_safe_502_error_code(body)
         return False
