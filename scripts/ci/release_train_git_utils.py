@@ -1,6 +1,7 @@
 """Shared low-level git helpers for aimba-release-train scripts."""
 from __future__ import annotations
 
+import hashlib
 import re
 import contextlib
 import fcntl
@@ -392,10 +393,47 @@ _SUPERSEDES_COMMIT_MARKER_RE = re.compile(
     r"<!--\s*aimba-supersedes-commit:\s*([0-9a-fA-F,\s]+?)\s*-->",
     re.IGNORECASE,
 )
+_SUPERSEDES_COMMIT_TRAILER_RE = re.compile(
+    r"(?im)^Aimba-Supersedes-Commit:\s*([0-9a-fA-F,\s]+?)\s*$"
+)
 _HEX_PREFIX_RE = re.compile(r"[0-9a-f]{7,40}")
 
 
-def _extract_superseded_commit_refs(item: Mapping[str, Any]) -> Tuple[str, ...]:
+def _extract_verified_pr_body(
+    item: Mapping[str, Any],
+    item_sha: str,
+) -> str:
+    """Return PR body only when bound to a verified SHA-256 digest (and head_sha if present)."""
+    pr_meta = item.get("pr_meta")
+    if not isinstance(pr_meta, Mapping):
+        return ""
+    body = str(pr_meta.get("body") or "")
+    if not body:
+        return ""
+    verified_digest = str(
+        pr_meta.get("verified_pr_body_sha256")
+        or item.get("verified_pr_body_sha256")
+        or ""
+    ).strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", verified_digest):
+        return ""
+    actual_digest = hashlib.sha256(body.encode("utf-8")).hexdigest().lower()
+    if actual_digest != verified_digest:
+        return ""
+    verified_head = str(
+        pr_meta.get("verified_head_sha")
+        or item.get("verified_head_sha")
+        or ""
+    ).strip().lower()
+    if verified_head and item_sha and verified_head != item_sha.lower():
+        return ""
+    return body
+
+
+def _extract_superseded_commit_refs(
+    item: Mapping[str, Any],
+    run_git: Optional[Callable[[Sequence[str]], Any]] = None,
+) -> Tuple[str, ...]:
     refs: List[str] = []
     raw_list = item.get("supersedes_commits")
     if isinstance(raw_list, Sequence) and not isinstance(raw_list, (str, bytes, bytearray)):
@@ -403,21 +441,56 @@ def _extract_superseded_commit_refs(item: Mapping[str, Any]) -> Tuple[str, ...]:
             token = str(entry or "").strip().lower()
             if _HEX_PREFIX_RE.fullmatch(token):
                 refs.append(token)
-    pr_meta = item.get("pr_meta")
-    body = ""
-    if isinstance(pr_meta, Mapping):
-        body = str(pr_meta.get("body") or "")
-    elif isinstance(item.get("body"), str):
-        body = str(item.get("body") or "")
-    for match in _SUPERSEDES_COMMIT_MARKER_RE.findall(body):
-        for token in _HEX_PREFIX_RE.findall(match.lower()):
-            refs.append(token)
+    item_sha = _item_commit_sha(item) or ""
+    commit = item.get("commit")
+    commit_msg = ""
+    if isinstance(commit, Mapping) and isinstance(commit.get("message"), str):
+        commit_msg = str(commit.get("message") or "")
+    elif item_sha and run_git is not None:
+        log_proc = run_git(["log", "-n", "1", "--format=%B", item_sha])
+        if getattr(log_proc, "returncode", 1) == 0:
+            commit_msg = str(getattr(log_proc, "stdout", "") or "")
+    for pattern in (_SUPERSEDES_COMMIT_TRAILER_RE, _SUPERSEDES_COMMIT_MARKER_RE):
+        for match in pattern.findall(commit_msg):
+            for token in _HEX_PREFIX_RE.findall(match.lower()):
+                refs.append(token)
+    verified_body = _extract_verified_pr_body(item, item_sha)
+    if verified_body:
+        for match in _SUPERSEDES_COMMIT_MARKER_RE.findall(verified_body):
+            for token in _HEX_PREFIX_RE.findall(match.lower()):
+                refs.append(token)
     return tuple(dict.fromkeys(refs))
 
 
-def _matches_commit_sha(target_sha: str, refs: Sequence[str]) -> bool:
+def _matches_commit_sha(
+    target_sha: str,
+    refs: Sequence[str],
+    *,
+    run_git: Optional[Callable[[Sequence[str]], Any]] = None,
+    known_shas: Sequence[str] = (),
+) -> bool:
     norm = target_sha.strip().lower()
-    return bool(norm) and any(norm.startswith(ref) for ref in refs)
+    if not re.fullmatch(r"[0-9a-f]{40}", norm):
+        return False
+    norm_known = [s.strip().lower() for s in known_shas if re.fullmatch(r"[0-9a-f]{40}", s.strip().lower())]
+    for ref in refs:
+        if not _HEX_PREFIX_RE.fullmatch(ref):
+            continue
+        if len(ref) == 40:
+            if norm == ref:
+                return True
+            continue
+        if not norm.startswith(ref):
+            continue
+        if norm_known and sum(1 for ks in norm_known if ks.startswith(ref)) > 1:
+            continue
+        if run_git is not None:
+            rv = run_git(["rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"])
+            resolved = str(getattr(rv, "stdout", "") or "").strip().lower()
+            if getattr(rv, "returncode", 1) != 0 or resolved != norm:
+                continue
+        return True
+    return False
 
 
 def _path_exists_in_ref(ref: str, rel_path: str, run_git: Callable[[Sequence[str]], Any]) -> bool:
@@ -441,7 +514,16 @@ def _select_conflict_reconciliation_strategy(
             return None
         if unmerged_files & set(mt_files):
             return None
-    if any(_matches_commit_sha(sha, _extract_superseded_commit_refs(later)) for later in later_items):
+    known_shas = [s for s in (sha, convergence_ref or "", *(_item_commit_sha(later) or "" for later in later_items)) if s]
+    if any(
+        _matches_commit_sha(
+            sha,
+            _extract_superseded_commit_refs(later, run_git=run_git),
+            run_git=run_git,
+            known_shas=known_shas,
+        )
+        for later in later_items
+    ):
         return "ours"
     if not convergence_ref:
         return None

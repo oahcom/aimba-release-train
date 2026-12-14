@@ -336,7 +336,12 @@ class Phase0ReplayHotfixReconciliationTests(unittest.TestCase):
             c_old = _ok(repo, "rev-parse", "HEAD")
 
             (repo / "hotfix.txt").write_text("main hotfix\n", encoding="utf-8")
-            _ok(repo, "commit", "-am", "supersede old conflict (#5011)")
+            _ok(
+                repo,
+                "commit",
+                "-am",
+                f"supersede old conflict (#5011)\n\nAimba-Supersedes-Commit: {c_old[:12]}",
+            )
             c_new = _ok(repo, "rev-parse", "HEAD")
             release_sha = _ok(repo, "rev-parse", "HEAD")
 
@@ -346,7 +351,6 @@ class Phase0ReplayHotfixReconciliationTests(unittest.TestCase):
                 {
                     "commit": {"sha": c_new},
                     "pr_number": 5011,
-                    "pr_meta": {"body": f"<!-- aimba-supersedes-commit: {c_old[:12]} -->"},
                 },
             ]
             replayed, ejected = replay_verified_commits(
@@ -463,3 +467,75 @@ class Phase0ReplayHotfixReconciliationTests(unittest.TestCase):
             self.assertEqual(ejected, [])
             self.assertEqual(replayed, [])
             self.assertEqual(_ok(repo, "rev-parse", "HEAD"), main_sha)
+
+    def test_tampered_pr_body_supersedes_marker_rejected_without_verified_binding(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="art-tamper-supersede-") as tmp:
+            repo, _ = _init_repo(Path(tmp))
+            (repo / "hotfix.txt").write_text("v0\n", encoding="utf-8")
+            (repo / "helper.txt").write_text("h0\n", encoding="utf-8")
+            _ok(repo, "add", ".")
+            _ok(repo, "commit", "-m", "init files")
+            common_sha = _ok(repo, "rev-parse", "HEAD")
+
+            (repo / "hotfix.txt").write_text("main hotfix\n", encoding="utf-8")
+            _ok(repo, "commit", "-am", "main hotfix")
+            main_sha = _ok(repo, "rev-parse", "HEAD")
+
+            _ok(repo, "checkout", "-b", "release/2026-12-15", common_sha)
+            (repo / "hotfix.txt").write_text("old release\n", encoding="utf-8")
+            (repo / "helper.txt").write_text("h1\n", encoding="utf-8")
+            _ok(repo, "commit", "-am", "old feature (#5050)")
+            c_old = _ok(repo, "rev-parse", "HEAD")
+
+            (repo / "unrelated.txt").write_text("u1\n", encoding="utf-8")
+            _ok(repo, "add", "unrelated.txt")
+            _ok(repo, "commit", "-m", "later without immutable trailer (#5051)")
+            c_new = _ok(repo, "rev-parse", "HEAD")
+
+            (repo / "hotfix.txt").write_text("main hotfix\n", encoding="utf-8")
+            _ok(repo, "commit", "-am", "converge hotfix separately (#5052)")
+            release_sha = _ok(repo, "rev-parse", "HEAD")
+
+            # Case A: unbound pr_meta.body injection (no verified_pr_body_sha256)
+            _ok(repo, "checkout", "-b", "release-staging/2026-12-15", main_sha)
+            verified_unbound = [
+                {"commit": {"sha": c_old}, "pr_number": 5050},
+                {
+                    "commit": {"sha": c_new},
+                    "pr_number": 5051,
+                    "pr_meta": {"body": f"<!-- aimba-supersedes-commit: {c_old[:12]} -->"},
+                },
+            ]
+            replayed, ejected = replay_verified_commits(
+                verified_unbound, lambda args: _run_git(repo, args), convergence_ref=release_sha,
+            )
+            self.assertEqual([item["pr_number"] for item in replayed], [5051])
+            self.assertEqual([item["number"] for item in ejected], [5050])
+
+            # Case B: post-review tampered pr_meta.body (digest mismatch)
+            _ok(repo, "checkout", "-B", "release-staging/2026-12-15", main_sha)
+            verified_tampered = [
+                {"commit": {"sha": c_old}, "pr_number": 5050},
+                {
+                    "commit": {"sha": c_new},
+                    "pr_number": 5051,
+                    "pr_meta": {
+                        "body": f"<!-- aimba-supersedes-commit: {c_old[:12]} -->",
+                        "verified_pr_body_sha256": "0" * 64,
+                        "verified_head_sha": c_new,
+                    },
+                },
+            ]
+            replayed2, ejected2 = replay_verified_commits(
+                verified_tampered, lambda args: _run_git(repo, args), convergence_ref=release_sha,
+            )
+            self.assertEqual([item["pr_number"] for item in replayed2], [5051])
+            self.assertEqual([item["number"] for item in ejected2], [5050])
+
+    def test_ambiguous_short_supersedes_prefix_rejected_fail_closed(self) -> None:
+        from scripts.ci.release_train_git_utils import _matches_commit_sha
+
+        sha_a = "abcdef1" + "0" * 33
+        sha_b = "abcdef1" + "1" * 33
+        self.assertFalse(_matches_commit_sha(sha_a, ["abcdef1"], known_shas=[sha_a, sha_b]))
+        self.assertTrue(_matches_commit_sha(sha_a, ["abcdef10"], known_shas=[sha_a, sha_b]))
