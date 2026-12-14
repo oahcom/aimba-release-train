@@ -908,3 +908,17 @@ def _make_unexpected_error_action(
         verdict=VERDICT_UNKNOWN, verdict_classification=VERDICT_CLASSIFICATION_BUG,
         is_bug=True, bug_code=bug_code, bug_diagnostics=(diag,),
     )
+
+
+VERDICT_CLASSIFICATION_TRANSIENT_ROLLBACK = "transient_rollback"
+
+
+def _make_transient_rollback_action(
+    pr_number: int, head_sha: str, exc: Exception, *, run_number: int = 0,
+) -> PRGateAction:
+    return PRGateAction(
+        pr_number=pr_number, head_sha=head_sha, action="error", run_number=run_number,
+        status="transient_rolled_back", detail=str(exc),
+        verdict="", verdict_classification=VERDICT_CLASSIFICATION_TRANSIENT_ROLLBACK,
+        is_bug=False,
+    )
