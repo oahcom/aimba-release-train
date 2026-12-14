@@ -1,8 +1,11 @@
 """GitHub normalization and markdown helpers for release_train_pr_owner_gate."""
 from __future__ import annotations
 
+import datetime as dt
+import inspect
 import re
-from typing import Any, Mapping
+import sys
+from typing import Any, Callable, Mapping
 
 _FENCE_OPEN_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
 _FENCE_CLOSE_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})[ \t]*$")
@@ -141,5 +144,43 @@ def _normalize_graphql_pr(raw: Mapping[str, Any]) -> dict[str, Any]:
         "mergeable_state": merge_state,
         "mergeStateStatus": merge_state,
     }
+
+
+def _parse_iso_utc(ts: str) -> dt.datetime | None:
+    raw = (ts or "").strip()
+    if not raw:
+        return None
+    try:
+        parsed = dt.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        return parsed.replace(tzinfo=dt.timezone.utc) if parsed.tzinfo is None else parsed.astimezone(dt.timezone.utc)
+    except ValueError:
+        return None
+
+
+def _effective_run_dt(run: Mapping[str, Any]) -> dt.datetime | None:
+    return _parse_iso_utc(str(run.get("startedAt") or "")) or _parse_iso_utc(str(run.get("createdAt") or ""))
+
+
+def _safe_rerun_pr_gate(
+    rerun_fn: Callable[..., int], repo: str, head_sha: str, pr_number: int,
+    *, only_before_created_at: str | None = None,
+) -> int:
+    try:
+        sig = inspect.signature(rerun_fn)
+        if "only_before_created_at" in sig.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+            return int(rerun_fn(repo, head_sha, only_before_created_at=only_before_created_at))
+        if only_before_created_at is not None:
+            return 0
+        return int(rerun_fn(repo, head_sha))
+    except Exception as exc:
+        print(f"[owner-gate] WARNING: PR #{pr_number} pr-gate rerun failed safely: {exc}", file=sys.stderr)
+        return 0
+
+
+def _safe_remove_retry_label(remove_retry_label_fn: Callable[[str, int], None], repo: str, pr_number: int) -> None:
+    try:
+        remove_retry_label_fn(repo, pr_number)
+    except Exception as exc:
+        print(f"[owner-gate] WARNING: PR #{pr_number} remove retry label failed safely: {exc}", file=sys.stderr)
 
 

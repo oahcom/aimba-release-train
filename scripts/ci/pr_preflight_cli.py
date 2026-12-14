@@ -17,8 +17,9 @@ import re
 import shlex
 import subprocess
 import sys
+import time
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 _REPO_ROOT = str(Path(__file__).resolve().parents[2])
 if _REPO_ROOT not in sys.path:
@@ -53,6 +54,7 @@ from scripts.ci.release_train_owner_state import (
     find_reusable_owner_approval_in_receipts,
     prompt_core_spec_sha256,
 )
+from scripts.ci._release_train_owner_gate_state import PreDispatchBudgetExhaustedError
 
 _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 _UNSAFE_REF_CHARS_RE = re.compile(r"[\x00-\x1f\x7f\s]")
@@ -90,15 +92,61 @@ def _validate_ref_syntax(ref: str, *, label: str) -> str:
     return raw
 
 
-def _validate_and_resolve_commit_ref(repo_root: Path, ref: str, *, label: str) -> str:
+def _remaining_git_timeout(
+    default_timeout: float | None,
+    deadline_monotonic: float | None,
+    *,
+    clock_fn: Callable[[], float] = time.monotonic,
+    context: str = "git subprocess",
+) -> float | None:
+    if deadline_monotonic is None:
+        return default_timeout
+    remaining = deadline_monotonic - clock_fn()
+    if remaining <= 0.0:
+        raise PreDispatchBudgetExhaustedError(f"deadline reached before {context}")
+    return remaining if default_timeout is None else min(float(default_timeout), remaining)
+
+
+def _run_git_with_deadline(
+    cmd: Sequence[str],
+    *,
+    cwd: Path,
+    check: bool,
+    default_timeout: float | None = None,
+    deadline_monotonic: float | None = None,
+    clock_fn: Callable[[], float] = time.monotonic,
+    context: str = "git subprocess",
+) -> subprocess.CompletedProcess[str]:
+    timeout = _remaining_git_timeout(default_timeout, deadline_monotonic, clock_fn=clock_fn, context=context)
+    run_kw: dict[str, Any] = {"cwd": str(cwd), "capture_output": True, "text": True, "check": check}
+    if timeout is not None:
+        run_kw["timeout"] = timeout
+    try:
+        return subprocess.run(list(cmd), **run_kw)
+    except subprocess.TimeoutExpired as exc:
+        if deadline_monotonic is not None:
+            raise PreDispatchBudgetExhaustedError(f"deadline reached during {context}") from exc
+        raise
+
+
+def _validate_and_resolve_commit_ref(
+    repo_root: Path,
+    ref: str,
+    *,
+    label: str,
+    deadline_monotonic: float | None = None,
+    clock_fn: Callable[[], float] = time.monotonic,
+) -> str:
     """Strictly validate a git ref (reject '-' option injection) and resolve to a 40-hex commit SHA."""
     raw = _validate_ref_syntax(ref, label=label)
-    proc = subprocess.run(
+    proc = _run_git_with_deadline(
         ["git", "rev-parse", "--verify", "--end-of-options", f"{raw}^{{commit}}"],
-        cwd=str(repo_root),
-        capture_output=True,
-        text=True,
+        cwd=repo_root,
         check=False,
+        default_timeout=30.0 if deadline_monotonic is not None else None,
+        deadline_monotonic=deadline_monotonic,
+        clock_fn=clock_fn,
+        context=f"git rev-parse ({label})",
     )
     resolved = (proc.stdout or "").strip().lower()
     if proc.returncode != 0 or not _HEX40_RE.fullmatch(resolved):
@@ -106,18 +154,27 @@ def _validate_and_resolve_commit_ref(repo_root: Path, ref: str, *, label: str) -
     return resolved
 
 
-def _resolve_explicit_file_ref(repo_root: Path, ref: str, *, label: str) -> str:
+def _resolve_explicit_file_ref(
+    repo_root: Path,
+    ref: str,
+    *,
+    label: str,
+    deadline_monotonic: float | None = None,
+    clock_fn: Callable[[], float] = time.monotonic,
+) -> str:
     """Resolve a ref for --changed-file mode to a 40-hex commit SHA; never propagate symbolic refs."""
     raw = _validate_ref_syntax(ref, label=label)
     lower = raw.lower()
     if _HEX40_RE.fullmatch(lower):
         return lower
-    proc = subprocess.run(
+    proc = _run_git_with_deadline(
         ["git", "rev-parse", "--verify", "--end-of-options", f"{raw}^{{commit}}"],
-        cwd=str(repo_root),
-        capture_output=True,
-        text=True,
+        cwd=repo_root,
         check=False,
+        default_timeout=30.0 if deadline_monotonic is not None else None,
+        deadline_monotonic=deadline_monotonic,
+        clock_fn=clock_fn,
+        context=f"git rev-parse ({label})",
     )
     resolved = (proc.stdout or "").strip().lower()
     if proc.returncode == 0 and _HEX40_RE.fullmatch(resolved):
@@ -128,16 +185,28 @@ def _resolve_explicit_file_ref(repo_root: Path, ref: str, *, label: str) -> str:
     )
 
 
-def _resolve_diff_refs(repo_root: Path, base_sha: str, head_sha: str, *, resolved: bool) -> tuple[str, str]:
+def _resolve_diff_refs(
+    repo_root: Path,
+    base_sha: str,
+    head_sha: str,
+    *,
+    resolved: bool,
+    deadline_monotonic: float | None = None,
+    clock_fn: Callable[[], float] = time.monotonic,
+) -> tuple[str, str]:
     rb = (
         base_sha.strip().lower()
         if (resolved and _HEX40_RE.fullmatch(base_sha.strip().lower()))
-        else _validate_and_resolve_commit_ref(repo_root, base_sha, label="--base")
+        else _validate_and_resolve_commit_ref(
+            repo_root, base_sha, label="--base", deadline_monotonic=deadline_monotonic, clock_fn=clock_fn
+        )
     )
     rh = (
         head_sha.strip().lower()
         if (resolved and _HEX40_RE.fullmatch(head_sha.strip().lower()))
-        else _validate_and_resolve_commit_ref(repo_root, head_sha, label="--head")
+        else _validate_and_resolve_commit_ref(
+            repo_root, head_sha, label="--head", deadline_monotonic=deadline_monotonic, clock_fn=clock_fn
+        )
     )
     return rb, rh
 
@@ -148,11 +217,18 @@ def _git_changed_files(
     head_sha: str,
     *,
     resolved: bool = False,
+    deadline_monotonic: float | None = None,
+    clock_fn: Callable[[], float] = time.monotonic,
 ) -> list[str]:
-    resolved_base, resolved_head = _resolve_diff_refs(repo_root, base_sha, head_sha, resolved=resolved)
-    proc = subprocess.run(
+    resolved_base, resolved_head = _resolve_diff_refs(
+        repo_root, base_sha, head_sha, resolved=resolved,
+        deadline_monotonic=deadline_monotonic, clock_fn=clock_fn,
+    )
+    proc = _run_git_with_deadline(
         ["git", "-c", "core.quotePath=false", "diff", "--name-only", "--no-renames", "-z", f"{resolved_base}..{resolved_head}", "--"],
-        cwd=str(repo_root), capture_output=True, text=True, check=True,
+        cwd=repo_root, check=True,
+        default_timeout=60.0 if deadline_monotonic is not None else None,
+        deadline_monotonic=deadline_monotonic, clock_fn=clock_fn, context="git diff --name-only",
     )
     return [p for p in proc.stdout.split("\x00") if p]
 
@@ -163,11 +239,18 @@ def _git_diff_stat(
     head_sha: str,
     *,
     resolved: bool = False,
+    deadline_monotonic: float | None = None,
+    clock_fn: Callable[[], float] = time.monotonic,
 ) -> str:
-    resolved_base, resolved_head = _resolve_diff_refs(repo_root, base_sha, head_sha, resolved=resolved)
-    proc = subprocess.run(
+    resolved_base, resolved_head = _resolve_diff_refs(
+        repo_root, base_sha, head_sha, resolved=resolved,
+        deadline_monotonic=deadline_monotonic, clock_fn=clock_fn,
+    )
+    proc = _run_git_with_deadline(
         ["git", "-c", "core.quotePath=false", "diff", "--stat", f"{resolved_base}..{resolved_head}", "--"],
-        cwd=str(repo_root), capture_output=True, text=True, check=True,
+        cwd=repo_root, check=True,
+        default_timeout=60.0 if deadline_monotonic is not None else None,
+        deadline_monotonic=deadline_monotonic, clock_fn=clock_fn, context="git diff --stat",
     )
     return proc.stdout.strip()
 
@@ -246,8 +329,11 @@ def build_preflight_plan(
     config: Mapping[str, Any] | None = None,
     strict_orphans: bool = False,
     trusted_ref: str | None = None,
+    deadline_monotonic: float | None = None,
+    clock_fn: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
     """Build exact Layer 1 and/or Layer 2 slim prompts aligned 100% with release-train reuse."""
+    _remaining_git_timeout(None, deadline_monotonic, clock_fn=clock_fn, context="build_preflight_plan")
     cfg = dict(config) if config is not None else load_release_owners(DEFAULT_CONFIG_PATH)
     norm_repo = normalize_repo_id(repo)
     if norm_repo is None:
@@ -297,11 +383,15 @@ def build_preflight_plan(
             for oid in owner_ids_for_plan
         )
         raw_diff_entries = (
-            collect_git_raw_diff_entries(repo_root, norm_base, norm_head)
+            collect_git_raw_diff_entries(
+                repo_root, norm_base, norm_head,
+                deadline_monotonic=deadline_monotonic, clock_fn=clock_fn,
+            )
             if has_non_chief
             else None
         )
         for oid in owner_ids_for_plan:
+            _remaining_git_timeout(None, deadline_monotonic, clock_fn=clock_fn, context=f"build_preflight_plan owner_{oid}")
             oid_upper = str(oid).strip().upper()
             spec = owners_map.get(oid, {})
             is_chief = (oid_upper == chief_upper) or bool(spec.get("is_chief_owner"))
@@ -318,6 +408,8 @@ def build_preflight_plan(
                     changed_files=files,
                     repo=norm_repo,
                     raw_diff_entries=raw_diff_entries,
+                    deadline_monotonic=deadline_monotonic,
+                    clock_fn=clock_fn,
                 )
             )
             l2 = build_owner_review_prompt(
@@ -336,6 +428,8 @@ def build_preflight_plan(
                 slim_prompt=True,
                 domain_scope_fingerprint=scope_fp,
                 repo=norm_repo,
+                deadline_monotonic=deadline_monotonic,
+                clock_fn=clock_fn,
             )
             core_sha = None if is_chief else prompt_core_spec_sha256(l2, release_sha=norm_head)
             prompts[f"owner_{oid_upper}"] = {
@@ -444,20 +538,52 @@ def _validate_owner_dispatch(
     return out
 
 
+def _acquire_semaphore_interruptible(
+    semaphore: Any,
+    *,
+    stop_requested_fn: Any = None,
+    deadline_monotonic: float | None = None,
+    clock_fn: Callable[[], float] = time.monotonic,
+) -> bool:
+    while True:
+        if stop_requested_fn is not None and stop_requested_fn():
+            raise InterruptedError("stop requested while waiting for dispatch slot")
+        if deadline_monotonic is not None and clock_fn() >= deadline_monotonic:
+            raise PreDispatchBudgetExhaustedError("cycle deadline reached while waiting for dispatch slot")
+        if semaphore.acquire(timeout=0.05):
+            return True
+
+
 def dispatch_preflight_prompts(
     plan: Mapping[str, Any],
     *,
     eval_cmd: str,
-    timeout_seconds: int = 7200,
+    timeout_seconds: int | float = 7200,
     provider: str | None = None,
     expected_main_sha: str | None = None,
     stop_requested_fn: Any = None,
+    reusable_receipts: Mapping[str, Mapping[str, Any]] | None = None,
+    dispatch_semaphore: Any = None,
+    submit_stagger_fn: Callable[[], None] | None = None,
+    deadline_monotonic: float | None = None,
+    min_dispatch_budget_seconds: float = 0.0,
+    clock_fn: Callable[[], float] = time.monotonic,
+    shutdown_deadline_fn: Callable[[], float | None] | None = None,
+    grace_seconds: float | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Optional live dispatch of preflight prompts via an external eval command (strictly read-only; never writes receipts)."""
     argv = shlex.split(eval_cmd)
     if not argv:
         raise ValueError("eval_cmd must be non-empty")
-    eff_timeout = int(timeout_seconds) if (timeout_seconds is not None and not isinstance(timeout_seconds, bool) and int(timeout_seconds) > 0) else 7200
+    if (
+        timeout_seconds is not None
+        and not isinstance(timeout_seconds, bool)
+        and isinstance(timeout_seconds, (int, float))
+        and float(timeout_seconds) > 0
+    ):
+        eff_timeout: int | float = int(timeout_seconds) if isinstance(timeout_seconds, int) else float(timeout_seconds)
+    else:
+        eff_timeout = 7200
     base_sha = str(plan.get("base_sha") or "").strip().lower()
     head_sha = str(plan.get("head_sha") or "").strip().lower()
     chief_owner = str(plan.get("chief_owner") or "A").strip().upper()
@@ -469,18 +595,84 @@ def dispatch_preflight_prompts(
     proc_env["AIMBA_EVAL_PROVIDER"] = _resolve_eval_provider(provider, env=proc_env)
 
     outputs: dict[str, dict[str, Any]] = {}
+    any_live_dispatched = False
     for key, entry in (plan.get("prompts") or {}).items():
         if stop_requested_fn is not None and stop_requested_fn():
             raise InterruptedError("stop requested before preflight dispatch")
+        if "owner" in entry and isinstance(reusable_receipts, Mapping):
+            oid = str(entry["owner"]).strip().upper()
+            is_chief = bool(entry.get("is_chief_owner")) or oid == chief_owner
+            reused = reusable_receipts.get(key)
+            if (
+                not is_chief
+                and isinstance(reused, Mapping)
+                and reused.get("reusable") is True
+                and str(reused.get("verdict") or "").strip().upper() == "APPROVE"
+                and str(reused.get("session_id") or "").strip()
+            ):
+                outputs[key] = {
+                    "returncode": 0,
+                    "stdout": "",
+                    "stderr": "",
+                    "verified_conversation_id": str(reused["session_id"]).strip(),
+                    "receipt_persisted": True,
+                    "receipt_status": "reused",
+                    "reused": True,
+                    "reused_via": str(reused.get("via") or "receipts"),
+                    "validation_ok": True,
+                    "validation_reason": "reused verified APPROVE receipt",
+                    "verdict": "APPROVE",
+                    "summary": "",
+                }
+                continue
         prompt_text = str(entry["prompt"])
-        if stop_requested_fn is not None:
-            try:
-                from scripts.ci._release_train_turbo_helpers import run_interruptible_subprocess
-            except ImportError:
-                from _release_train_turbo_helpers import run_interruptible_subprocess  # type: ignore[no-redef]
-            proc = run_interruptible_subprocess(argv, input_text=prompt_text, timeout_seconds=eff_timeout, env=proc_env, stop_requested_fn=stop_requested_fn)
-        else:
-            proc = subprocess.run(argv, input=prompt_text, capture_output=True, text=True, timeout=eff_timeout, check=False, env=proc_env)
+        acquired = False
+        try:
+            if dispatch_semaphore is not None:
+                acquired = _acquire_semaphore_interruptible(
+                    dispatch_semaphore,
+                    stop_requested_fn=stop_requested_fn,
+                    deadline_monotonic=deadline_monotonic,
+                    clock_fn=clock_fn,
+                )
+            if submit_stagger_fn is not None:
+                submit_stagger_fn()
+            if stop_requested_fn is not None and stop_requested_fn():
+                raise InterruptedError("stop requested before preflight dispatch")
+            attempt_timeout: int | float = eff_timeout
+            if deadline_monotonic is not None:
+                remaining = deadline_monotonic - clock_fn()
+                if remaining <= max(0.0, float(min_dispatch_budget_seconds)):
+                    raise PreDispatchBudgetExhaustedError(
+                        f"cycle deadline budget exhausted before preflight dispatch ({remaining:.1f}s remaining)"
+                    )
+                attempt_timeout = min(float(eff_timeout), remaining)
+            any_live_dispatched = True
+            if stop_requested_fn is not None:
+                try:
+                    from scripts.ci._release_train_turbo_helpers import run_interruptible_subprocess
+                except ImportError:
+                    from _release_train_turbo_helpers import run_interruptible_subprocess  # type: ignore[no-redef]
+                run_kw: dict[str, Any] = {
+                    "input_text": prompt_text,
+                    "timeout_seconds": attempt_timeout,
+                    "env": proc_env,
+                    "stop_requested_fn": stop_requested_fn,
+                }
+                if shutdown_deadline_fn is not None:
+                    run_kw["shutdown_deadline_fn"] = shutdown_deadline_fn
+                if grace_seconds is not None:
+                    run_kw["grace_seconds"] = grace_seconds
+                proc = run_interruptible_subprocess(argv, **run_kw)
+            else:
+                proc = subprocess.run(argv, input=prompt_text, capture_output=True, text=True, timeout=attempt_timeout, check=False, env=proc_env)
+        except PreDispatchBudgetExhaustedError as exc:
+            if any_live_dispatched:
+                raise TimeoutError(str(exc)) from exc
+            raise
+        finally:
+            if acquired:
+                dispatch_semaphore.release()
         m_sid = _DISPATCH_SESSION_RE.search(proc.stderr or "")
         sid = m_sid.group(1) if m_sid else None
         result: dict[str, Any] = {

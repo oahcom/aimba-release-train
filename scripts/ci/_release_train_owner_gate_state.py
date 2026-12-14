@@ -2,13 +2,67 @@
 """Config & atomic attempt-state helpers for release_train_pr_owner_gate."""
 from __future__ import annotations
 
+import datetime as dt
 import json
 import math
 import os
+import re
+import subprocess
 import sys
 import tempfile
+import threading
+import time
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Sequence
+
+from scripts.ci.release_approval import (
+    VERDICT_APPROVE,
+    VERDICT_CLASSIFICATION_APPROVED,
+    VERDICT_CLASSIFICATION_BUG,
+    VERDICT_CLASSIFICATION_BUSINESS_REJECT,
+    VERDICT_REJECT,
+    VERDICT_UNKNOWN,
+    build_unknown_bug_diagnostic,
+    classify_unknown_bug_code,
+    classify_verdict,
+)
+from scripts.ci.release_approval_dispatch import (
+    _EXPLICIT_NON_RETRYABLE_RE,
+    _EXPLICIT_RETRYABLE_TRUE_RE,
+    _OWNER_NON_TRANSIENT_ERROR_RE,
+    _OWNER_TRANSIENT_ERROR_RE,
+    _STRUCTURED_SO_MCP_CODE_RE,
+)
+from scripts.ci.release_train_gemini_receipts import _SAFE_FAILOVER_RUNTIME_RE
+from scripts.ci._release_train_owner_gate_concurrency import (
+    DEFAULT_ABORT_SHUTDOWN_GRACE_SECONDS,
+    DEFAULT_GH_WRITE_RATE_LIMIT_RETRIES,
+    DEFAULT_GH_WRITE_RETRY_BASE_DELAY_SECONDS,
+    PreDispatchBudgetExhaustedError,
+    SharedAbortController,
+    _GH_WRITE_429_RE,
+    _GH_WRITE_RATE_LIMIT_MARKER_RE,
+    _GITHUB_WRITE_LOCK,
+    _SubmitStaggerGate,
+    _prepare_github_write_fn,
+    _wrap_serialized_write,
+    is_github_write_rate_limit_error,
+    run_github_write_with_retry,
+)
+from scripts.ci._release_train_pr_owner_gate_gh import (
+    _BQ_BREAK_RE,
+    _BQ_LINE_RE,
+    _BQ_PREFIX_RE,
+    _FENCE_CLOSE_RE,
+    _FENCE_OPEN_RE,
+    _NONPARA_RE,
+    _OPEN_PRS_GRAPHQL_QUERY,
+    _parse_iso_utc,
+    _normalize_graphql_pr,
+    _normalize_rest_pr,
+    strip_markdown_non_prose,
+)
 
 _REPO_ROOT = str(Path(__file__).resolve().parents[2])
 if _REPO_ROOT not in sys.path:
@@ -29,6 +83,92 @@ MAX_OWNER_GATE_DISPATCH_TIMEOUT_SECONDS = 86400
 MAX_TRANSIENT_RETRIES = 1
 MAX_TRANSIENT_ROLLBACKS_PER_ATTEMPT = MAX_TRANSIENT_RETRIES
 TRANSIENT_ROLLBACKS_STATE_KEY = "_transient_rollbacks"
+DEFAULT_MAX_CONCURRENT_PRS = 1
+MAX_ALLOWED_CONCURRENT_PRS = 6
+MAX_CONCURRENT_PRS_ENV = "AIMBA_OWNER_GATE_MAX_CONCURRENT_PRS"
+DEFAULT_MAX_IN_FLIGHT_DISPATCHES = 2
+MAX_ALLOWED_IN_FLIGHT_DISPATCHES = 6
+MAX_IN_FLIGHT_DISPATCHES_ENV = "AIMBA_OWNER_GATE_MAX_IN_FLIGHT_DISPATCHES"
+DEFAULT_SUBMIT_STAGGER_SECONDS = 4.0
+MAX_ALLOWED_SUBMIT_STAGGER_SECONDS = 30.0
+SUBMIT_STAGGER_SECONDS_ENV = "AIMBA_OWNER_GATE_SUBMIT_STAGGER_SECONDS"
+DEFAULT_MIN_DISPATCH_BUDGET_SECONDS = 5.0
+_BENIGN_STALE_DIGEST_RE = re.compile(r"stale\s+baseline\s+digest", re.IGNORECASE)
+_BENIGN_SHA_DRIFT_RE = re.compile(
+    r"baseline\s+head_sha\s+invalid/mismatch\s*\(\s*[0-9a-f]{7,40}\s*!=\s*[0-9a-f]{7,40}\s*\)",
+    re.IGNORECASE,
+)
+_NON_TRANSIENT_DISPATCH_EXTRA_RE = re.compile(
+    r"(?:\boutcome_unknown\s+after\s+\d+\s+attempts?\b|\bafter\s+\d+\s+attempt(?:\(s\)|s)?\s+due\s+to\s+outcome_unknown\b"
+    r"|\brequest_changes\b|\bmissing/empty\s+baseline\s+digest\b"
+    r"|\binvalid\s+baseline\s+digest\s+json\b|\binvalid\s+aimba_baseline_max_age_seconds\b"
+    r"|\bcorrupt\b|\bbad\s+credentials\b|\bresource\s+not\s+accessible\b)",
+    re.IGNORECASE,
+)
+_TRANSIENT_DISPATCH_EXTRA_RE = re.compile(
+    r"(?:\bhttp\s*(?:error\s*)?(?:429|503)\b"
+    r"|\bstatus(?:_code)?\s*[:=]?\s*(?:429|503)\b"
+    r"|\b503\s*:?\s*service\s+unavailable\b"
+    r"|\b429\s*:?\s*too\s+many\s+requests\b"
+    r"|\bgemini_clients_busy\b"
+    r"|\bconnection(?:error|refusederror|reseterror|abortederror)\b)",
+    re.IGNORECASE,
+)
+
+
+class TransientOwnerReviewError(RuntimeError):
+    """Transient dispatch failure eligible for bounded attempt reservation rollback."""
+    transient = True
+
+
+def is_transient_dispatch_result(res: Mapping[str, Any]) -> bool:
+    rc = res.get("returncode")
+    stderr = str(res.get("stderr") or "")
+    stdout = str(res.get("stdout") or "")
+    reason = str(res.get("validation_reason") or "")
+    detail = str(res.get("detail") or "")
+    combined = "\n".join(part for part in (stderr, reason, detail) if part).strip()
+    drift_combined = "\n".join(part for part in (stderr, stdout, reason, detail) if part).strip()
+    verdict = str(res.get("verdict") or "").strip().upper()
+    if verdict in ("REJECT", "REQUEST_CHANGES"):
+        return False
+    is_fatal = bool(
+        combined and (
+            _OWNER_NON_TRANSIENT_ERROR_RE.search(combined)
+            or _EXPLICIT_NON_RETRYABLE_RE.search(combined)
+            or _NON_TRANSIENT_DISPATCH_EXTRA_RE.search(combined)
+        )
+    )
+    if isinstance(rc, int) and not isinstance(rc, bool):
+        if rc == 0:
+            if res.get("validation_ok") or is_fatal:
+                return False
+            return re.search(r"\boutcome_unknown\b", reason, re.IGNORECASE) is not None
+        if rc in (4, 6):
+            return False
+        if rc == 5:
+            return (
+                _BENIGN_STALE_DIGEST_RE.search(drift_combined) is not None
+                and _OWNER_NON_TRANSIENT_ERROR_RE.search(drift_combined) is None
+                and _NON_TRANSIENT_DISPATCH_EXTRA_RE.search(drift_combined) is None
+            )
+        if rc == 7:
+            return (
+                _BENIGN_SHA_DRIFT_RE.search(drift_combined) is not None
+                and _OWNER_NON_TRANSIENT_ERROR_RE.search(drift_combined) is None
+                and _NON_TRANSIENT_DISPATCH_EXTRA_RE.search(drift_combined) is None
+            )
+        if rc == 124:
+            return not is_fatal
+    if not combined or is_fatal:
+        return False
+    if _STRUCTURED_SO_MCP_CODE_RE.search(combined):
+        return _EXPLICIT_RETRYABLE_TRUE_RE.search(combined) is not None
+    return (
+        _OWNER_TRANSIENT_ERROR_RE.search(combined) is not None
+        or _SAFE_FAILOVER_RUNTIME_RE.search(combined) is not None
+        or _TRANSIENT_DISPATCH_EXTRA_RE.search(combined) is not None
+    )
 
 
 def default_attempt_state_path() -> Path:
@@ -126,6 +266,132 @@ def resolve_owner_gate_dispatch_timeout(env: Mapping[str, Any] | None = None) ->
     except ValueError:
         return DEFAULT_OWNER_GATE_DISPATCH_TIMEOUT_SECONDS
     return val if 0 < val <= MAX_OWNER_GATE_DISPATCH_TIMEOUT_SECONDS else DEFAULT_OWNER_GATE_DISPATCH_TIMEOUT_SECONDS
+
+
+def _resolve_clamped_positive_int(
+    explicit: int | None,
+    *,
+    env_var: str,
+    default: int,
+    max_allowed: int,
+    env: Mapping[str, Any] | None = None,
+) -> int:
+    if explicit is not None:
+        if isinstance(explicit, bool) or not isinstance(explicit, int) or explicit <= 0:
+            print(
+                f"[owner-gate] WARNING: invalid {env_var} override={explicit!r}; falling back to {default}",
+                file=sys.stderr,
+            )
+            return default
+        if explicit > max_allowed:
+            print(
+                f"[owner-gate] WARNING: clamping {env_var} override={explicit} to {max_allowed}",
+                file=sys.stderr,
+            )
+            return max_allowed
+        return explicit
+    raw = (os.environ if env is None else env).get(env_var)
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return default
+    if isinstance(raw, bool) or not isinstance(raw, (str, int)):
+        print(f"[owner-gate] WARNING: invalid {env_var}={raw!r}; falling back to {default}", file=sys.stderr)
+        return default
+    try:
+        parsed = int(str(raw).strip())
+    except ValueError:
+        print(f"[owner-gate] WARNING: invalid {env_var}={raw!r}; falling back to {default}", file=sys.stderr)
+        return default
+    if parsed <= 0:
+        print(f"[owner-gate] WARNING: out-of-range {env_var}={raw!r}; falling back to {default}", file=sys.stderr)
+        return default
+    if parsed > max_allowed:
+        print(f"[owner-gate] WARNING: clamping {env_var}={parsed} to {max_allowed}", file=sys.stderr)
+        return max_allowed
+    return parsed
+
+
+def resolve_max_concurrent_prs(
+    max_concurrent_prs: int | None = None,
+    *,
+    env: Mapping[str, Any] | None = None,
+) -> int:
+    return _resolve_clamped_positive_int(
+        max_concurrent_prs,
+        env_var=MAX_CONCURRENT_PRS_ENV,
+        default=DEFAULT_MAX_CONCURRENT_PRS,
+        max_allowed=MAX_ALLOWED_CONCURRENT_PRS,
+        env=env,
+    )
+
+
+def resolve_max_in_flight_dispatches(
+    max_in_flight_dispatches: int | None = None,
+    *,
+    env: Mapping[str, Any] | None = None,
+) -> int:
+    return _resolve_clamped_positive_int(
+        max_in_flight_dispatches,
+        env_var=MAX_IN_FLIGHT_DISPATCHES_ENV,
+        default=DEFAULT_MAX_IN_FLIGHT_DISPATCHES,
+        max_allowed=MAX_ALLOWED_IN_FLIGHT_DISPATCHES,
+        env=env,
+    )
+
+
+def resolve_submit_stagger_seconds(
+    submit_stagger_seconds: float | int | None = None,
+    *,
+    env: Mapping[str, Any] | None = None,
+) -> float:
+    if submit_stagger_seconds is not None:
+        if (
+            isinstance(submit_stagger_seconds, bool)
+            or not isinstance(submit_stagger_seconds, (int, float))
+            or not math.isfinite(float(submit_stagger_seconds))
+            or float(submit_stagger_seconds) < 0.0
+        ):
+            print(
+                f"[owner-gate] WARNING: invalid submit_stagger_seconds={submit_stagger_seconds!r}; "
+                f"falling back to {DEFAULT_SUBMIT_STAGGER_SECONDS}",
+                file=sys.stderr,
+            )
+            return float(DEFAULT_SUBMIT_STAGGER_SECONDS)
+        val = float(submit_stagger_seconds)
+        if val > MAX_ALLOWED_SUBMIT_STAGGER_SECONDS:
+            print(
+                f"[owner-gate] WARNING: clamping submit_stagger_seconds={val} to {MAX_ALLOWED_SUBMIT_STAGGER_SECONDS}",
+                file=sys.stderr,
+            )
+            return float(MAX_ALLOWED_SUBMIT_STAGGER_SECONDS)
+        return val
+    raw = (os.environ if env is None else env).get(SUBMIT_STAGGER_SECONDS_ENV)
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return float(DEFAULT_SUBMIT_STAGGER_SECONDS)
+    if isinstance(raw, bool):
+        return float(DEFAULT_SUBMIT_STAGGER_SECONDS)
+    try:
+        parsed = float(str(raw).strip())
+    except ValueError:
+        print(
+            f"[owner-gate] WARNING: invalid {SUBMIT_STAGGER_SECONDS_ENV}={raw!r}; "
+            f"falling back to {DEFAULT_SUBMIT_STAGGER_SECONDS}",
+            file=sys.stderr,
+        )
+        return float(DEFAULT_SUBMIT_STAGGER_SECONDS)
+    if not math.isfinite(parsed) or parsed < 0.0:
+        print(
+            f"[owner-gate] WARNING: out-of-range {SUBMIT_STAGGER_SECONDS_ENV}={raw!r}; "
+            f"falling back to {DEFAULT_SUBMIT_STAGGER_SECONDS}",
+            file=sys.stderr,
+        )
+        return float(DEFAULT_SUBMIT_STAGGER_SECONDS)
+    if parsed > MAX_ALLOWED_SUBMIT_STAGGER_SECONDS:
+        print(
+            f"[owner-gate] WARNING: clamping {SUBMIT_STAGGER_SECONDS_ENV}={parsed} to {MAX_ALLOWED_SUBMIT_STAGGER_SECONDS}",
+            file=sys.stderr,
+        )
+        return float(MAX_ALLOWED_SUBMIT_STAGGER_SECONDS)
+    return parsed
 
 
 def _entry_run_int(val: Any) -> int:
@@ -288,3 +554,183 @@ def release_reserved_attempt_on_transient_error_with_lock(
     except (OSError, json.JSONDecodeError, TimeoutError) as exc:
         print(f"[owner-gate] WARNING: transient rollback for {rb_key} failed (fail-closed): {exc}", file=sys.stderr)
         return False
+
+
+_READY_FOR_RELEASE_LABEL = "ready-for-release"
+
+
+def _pr_has_conflict(pr: Mapping[str, Any]) -> bool:
+    mergeable = pr.get("mergeable")
+    if mergeable is False:
+        return True
+    if isinstance(mergeable, str) and mergeable.strip().upper() == "CONFLICTING":
+        return True
+    state = str(pr.get("mergeable_state") or pr.get("mergeStateStatus") or "").strip().lower()
+    return state in ("dirty", "conflicting")
+
+
+def _is_transient_owner_review_error(exc: BaseException) -> bool:
+    return (
+        isinstance(exc, (TimeoutError, subprocess.TimeoutExpired, ConnectionError))
+        or getattr(exc, "transient", False) is True
+    )
+
+
+def _pr_scan_priority(pr: Mapping[str, Any]) -> int:
+    if _pr_has_conflict(pr):
+        return 2
+    labels = {
+        str(lbl.get("name") if isinstance(lbl, Mapping) else lbl).strip().lower()
+        for lbl in (pr.get("labels") or ())
+    }
+    return 0 if _READY_FOR_RELEASE_LABEL in labels else 1
+
+
+def _comment_author_login(item: Mapping[str, Any]) -> str:
+    for key in ("author", "user"):
+        obj = item.get(key)
+        if isinstance(obj, Mapping):
+            return str(obj.get("login") or "").strip().lower()
+    return str(item.get("author_login") or "").strip().lower()
+
+
+@dataclass(frozen=True)
+class OwnerGateReceipt:
+    run: int; head: str; status: str
+    created_at: str = ""; author: str = ""; comment_index: int = -1
+
+
+class OwnerReviewProtocolBugError(RuntimeError):
+    """Raised fail-closed when an Owner review produces verdict=UNKNOWN (system/protocol/parser bug)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        pr_number: int,
+        bug_diagnostics: Sequence[Mapping[str, Any]] = (),
+        bug_code: str = "unknown_protocol_bug",
+    ) -> None:
+        super().__init__(message)
+        self.pr_number = pr_number
+        self.verdict = VERDICT_UNKNOWN
+        self.verdict_classification = VERDICT_CLASSIFICATION_BUG
+        self.is_bug = True
+        self.bug_code = (bug_code or "").strip() or "unknown_protocol_bug"
+        self.bug_diagnostics: tuple[dict[str, Any], ...] = tuple(dict(d) for d in bug_diagnostics)
+
+
+@dataclass(frozen=True)
+class OwnerReviewOutcome:
+    status: str; summary: str = ""
+    verdict: str = ""  # "APPROVE" | "REJECT" | "UNKNOWN"
+    verdict_classification: str = ""  # "approved" | "business_reject" | "bug"
+    bug_code: str = ""
+    bug_diagnostics: tuple[dict[str, Any], ...] = ()
+
+    def __post_init__(self) -> None:
+        raw_verdict = self.verdict
+        if not raw_verdict:
+            if self.status == "passed":
+                raw_verdict = VERDICT_APPROVE
+            elif self.status == "changes_requested":
+                raw_verdict = VERDICT_REJECT
+            else:
+                raw_verdict = VERDICT_UNKNOWN
+        norm_verdict, norm_cls, _ = classify_verdict(raw_verdict)
+        object.__setattr__(self, "verdict", norm_verdict)
+        if not self.verdict_classification or norm_verdict == VERDICT_UNKNOWN:
+            object.__setattr__(self, "verdict_classification", norm_cls)
+
+    @property
+    def is_bug(self) -> bool:
+        return (
+            self.verdict == VERDICT_UNKNOWN
+            or self.verdict_classification == VERDICT_CLASSIFICATION_BUG
+            or bool(self.bug_diagnostics)
+        )
+
+
+@dataclass(frozen=True)
+class PRGateAction:
+    pr_number: int; head_sha: str; action: str
+    run_number: int = 0; status: str = ""; detail: str = ""
+    verdict: str = ""
+    verdict_classification: str = ""
+    is_bug: bool = False
+    bug_code: str = ""
+    bug_diagnostics: tuple[dict[str, Any], ...] = ()
+
+
+def _needs_live_dispatch(
+    plan: Mapping[str, Any],
+    reusable_receipts: Mapping[str, Mapping[str, Any]] | None,
+) -> bool:
+    chief_owner = str(plan.get("chief_owner") or "A").strip().upper()
+    for key, entry in (plan.get("prompts") or {}).items():
+        if "owner" not in entry or not isinstance(reusable_receipts, Mapping):
+            return True
+        oid = str(entry["owner"]).strip().upper()
+        is_chief = bool(entry.get("is_chief_owner")) or oid == chief_owner
+        reused = reusable_receipts.get(key)
+        if not (
+            not is_chief
+            and isinstance(reused, Mapping)
+            and reused.get("reusable") is True
+            and str(reused.get("verdict") or "").strip().upper() == "APPROVE"
+            and str(reused.get("session_id") or "").strip()
+        ):
+            return True
+    return False
+
+
+def _validate_outcome_for_receipt(outcome: OwnerReviewOutcome, pr_number: int, head_sha: str) -> None:
+    if outcome.status == "unknown_bug" or outcome.is_bug:
+        if outcome.status not in ("unknown_bug", "passed", "changes_requested"):
+            raise ValueError(f"Invalid owner review outcome status: {outcome.status!r}")
+        diags = outcome.bug_diagnostics or (
+            build_unknown_bug_diagnostic(
+                owner="", pr_number=pr_number, release_sha=head_sha, phase="pr_owner_gate",
+                reason=outcome.summary or "Owner review returned verdict=UNKNOWN",
+                bug_code=outcome.bug_code or None,
+            ),
+        )
+        raise OwnerReviewProtocolBugError(
+            outcome.summary or f"PR #{pr_number} owner review returned verdict=UNKNOWN (bug)",
+            pr_number=pr_number, bug_diagnostics=diags, bug_code=outcome.bug_code or diags[0]["bug_code"],
+        )
+    if outcome.status not in ("passed", "changes_requested"):
+        raise ValueError(f"Invalid owner review outcome status: {outcome.status!r}")
+    expected_pair = (
+        (VERDICT_APPROVE, VERDICT_CLASSIFICATION_APPROVED)
+        if outcome.status == "passed"
+        else (VERDICT_REJECT, VERDICT_CLASSIFICATION_BUSINESS_REJECT)
+    )
+    if (outcome.verdict, outcome.verdict_classification) != expected_pair:
+        reason = (
+            f"PR #{pr_number} owner review outcome mismatch: status={outcome.status!r} "
+            f"requires verdict={expected_pair[0]!r}/classification={expected_pair[1]!r}, "
+            f"got verdict={outcome.verdict!r}/classification={outcome.verdict_classification!r}"
+        )
+        diags = (
+            build_unknown_bug_diagnostic(
+                owner="", pr_number=pr_number, release_sha=head_sha, phase="pr_owner_gate",
+                reason=reason, bug_code="outcome_verdict_mismatch",
+            ),
+        )
+        raise OwnerReviewProtocolBugError(reason, pr_number=pr_number, bug_diagnostics=diags, bug_code="outcome_verdict_mismatch")
+
+
+def _make_unexpected_error_action(
+    pr_number: int, head_sha: str, exc: Exception, *, run_number: int = 0,
+) -> PRGateAction:
+    bug_code = classify_unknown_bug_code(str(exc))
+    diag = build_unknown_bug_diagnostic(
+        owner="", pr_number=pr_number, release_sha=head_sha,
+        phase="pr_owner_gate", reason=str(exc), bug_code=bug_code,
+    )
+    return PRGateAction(
+        pr_number=pr_number, head_sha=head_sha, action="error", run_number=run_number, detail=str(exc),
+        verdict=VERDICT_UNKNOWN, verdict_classification=VERDICT_CLASSIFICATION_BUG,
+        is_bug=True, bug_code=bug_code, bug_diagnostics=(diag,),
+    )
