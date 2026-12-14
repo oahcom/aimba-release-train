@@ -476,14 +476,16 @@ class TestOwnerGateStateMachineAndContracts(unittest.TestCase):
         removed_run1: list[int] = []
         posted_run1: list[str] = []
         comments_run1 = [_comment(gate.format_owner_gate_receipt(1, SHA_A, "auto_bypassed"))]
-        act_retry_run1 = gate.evaluate_pr_owner_gate(
-            "oahcom/AiMemoryBrainArchitecture", _make_pr(4188, head_sha=SHA_B, labels=[gate.RETRY_LABEL]),
-            comments=comments_run1, trusted_logins=frozenset({"oahcom"}),
-            run_owner_review_fn=lambda *_a, **_k: (ai_calls.append(1), gate.OwnerReviewOutcome("passed"))[1],
-            post_comment_fn=lambda _r, _n, b: posted_run1.append(b),
-            rerun_pr_gate_fn=lambda *_a, **_k: 0,
-            remove_retry_label_fn=lambda _r, n: removed_run1.append(n),
-        )
+        with tempfile.TemporaryDirectory() as _td:
+            act_retry_run1 = gate.evaluate_pr_owner_gate(
+                "oahcom/AiMemoryBrainArchitecture", _make_pr(4188, head_sha=SHA_B, labels=[gate.RETRY_LABEL]),
+                comments=comments_run1, trusted_logins=frozenset({"oahcom"}),
+                attempt_state_path=Path(_td) / "attempts.json",
+                run_owner_review_fn=lambda *_a, **_k: (ai_calls.append(1), gate.OwnerReviewOutcome("passed"))[1],
+                post_comment_fn=lambda _r, _n, b: posted_run1.append(b),
+                rerun_pr_gate_fn=lambda *_a, **_k: 0,
+                remove_retry_label_fn=lambda _r, n: removed_run1.append(n),
+            )
         self.assertEqual(act_retry_run1.action, "reviewed_run2")
         self.assertEqual(ai_calls, [1])
         self.assertEqual(len(posted_run1), 1)
