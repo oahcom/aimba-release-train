@@ -248,3 +248,218 @@ class Phase0ReplayMissingAncestorTests(unittest.TestCase):
         self.assertIn("cherry-pick --abort failed", str(ctx.exception))
         self.assertEqual(called_shas, ["a" * 40])
         self.assertEqual(diff_u_calls, 1)
+
+
+class Phase0ReplayHotfixReconciliationTests(unittest.TestCase):
+    def test_reconciled_hotfix_conflict_with_modify_delete_and_content_unblocks_downstream(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="art-reconcile-27cfd-") as tmp:
+            repo, _ = _init_repo(Path(tmp))
+            (repo / ".github" / "workflows").mkdir(parents=True)
+            (repo / "scripts" / "ci").mkdir(parents=True)
+            (repo / ".github" / "workflows" / "fast-track-train-verify.yml").write_text("name: ft\n", encoding="utf-8")
+            (repo / ".github" / "workflows" / "pr-issue-lifecycle.yml").write_text("v0\nline2\n", encoding="utf-8")
+            (repo / "scripts" / "ci" / "test_pr_issue_lifecycle.py").write_text("assert 1 == 1\n", encoding="utf-8")
+            _ok(repo, "add", ".")
+            _ok(repo, "commit", "-m", "add workflow and test")
+            common_sha = _ok(repo, "rev-parse", "HEAD")
+
+            # Main deletes fast-track-train-verify.yml and hotfixes pr-issue-lifecycle.yml
+            _ok(repo, "rm", ".github/workflows/fast-track-train-verify.yml")
+            (repo / ".github" / "workflows" / "pr-issue-lifecycle.yml").write_text("main hotfix\nline2\n", encoding="utf-8")
+            _ok(repo, "commit", "-am", "hotfix workflows on main")
+            main_sha = _ok(repo, "rev-parse", "HEAD")
+
+            # Release has C_old (like 27cfd2cf2da0) touching all 3 files
+            _ok(repo, "checkout", "-b", "release/2026-12-15", common_sha)
+            (repo / ".github" / "workflows" / "fast-track-train-verify.yml").write_text("name: ft\nconcurrency: true\n", encoding="utf-8")
+            (repo / ".github" / "workflows" / "pr-issue-lifecycle.yml").write_text("release concurrency\nline2\n", encoding="utf-8")
+            (repo / "scripts" / "ci" / "test_pr_issue_lifecycle.py").write_text("assert 1 == 1\nassert 2 == 2\n", encoding="utf-8")
+            _ok(repo, "commit", "-am", "chore(ci): enable concurrency (#4001)")
+            c_old = _ok(repo, "rev-parse", "HEAD")
+
+            # Later PR #4157 reconciles the two conflicted workflow files with main
+            _ok(repo, "rm", ".github/workflows/fast-track-train-verify.yml")
+            (repo / ".github" / "workflows" / "pr-issue-lifecycle.yml").write_text("main hotfix\nline2\n", encoding="utf-8")
+            _ok(repo, "commit", "-am", "ci: reconcile workflow files with main (#4157)")
+            c_reconcile = _ok(repo, "rev-parse", "HEAD")
+
+            # Downstream PR #4187 updates test_pr_issue_lifecycle.py building on C_old
+            (repo / "scripts" / "ci" / "test_pr_issue_lifecycle.py").write_text(
+                "assert 1 == 1\nassert 2 == 2\nassert 3 == 3\n", encoding="utf-8"
+            )
+            _ok(repo, "commit", "-am", "test(ci): extend lifecycle test (#4187)")
+            c_downstream = _ok(repo, "rev-parse", "HEAD")
+            release_sha = _ok(repo, "rev-parse", "HEAD")
+
+            # Verify release/2026-12-15 has 0 conflict against main
+            self.assertEqual(_run_git(repo, ["merge-tree", "--write-tree", main_sha, release_sha]).returncode, 0)
+
+            _ok(repo, "checkout", "-b", "release-staging/2026-12-15", main_sha)
+            verified = [
+                {"commit": {"sha": c_old}, "pr_number": 4001},
+                {"commit": {"sha": c_reconcile}, "pr_number": 4157},
+                {"commit": {"sha": c_downstream}, "pr_number": 4187},
+            ]
+            replayed, ejected = replay_verified_commits(
+                verified, lambda args: _run_git(repo, args), convergence_ref=release_sha,
+            )
+            self.assertEqual(ejected, [])
+            self.assertEqual([item["pr_number"] for item in replayed], [4001, 4187])
+            self.assertFalse((repo / ".github" / "workflows" / "fast-track-train-verify.yml").exists())
+            self.assertEqual(
+                (repo / ".github" / "workflows" / "pr-issue-lifecycle.yml").read_text(encoding="utf-8"),
+                "main hotfix\nline2\n",
+            )
+            self.assertEqual(
+                (repo / "scripts" / "ci" / "test_pr_issue_lifecycle.py").read_text(encoding="utf-8"),
+                "assert 1 == 1\nassert 2 == 2\nassert 3 == 3\n",
+            )
+            self.assertEqual(_ok(repo, "status", "--porcelain"), "")
+
+    def test_explicit_supersedes_commit_marker_reconciles_when_convergence_clean(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="art-supersede-marker-") as tmp:
+            repo, _ = _init_repo(Path(tmp))
+            (repo / "hotfix.txt").write_text("v0\n", encoding="utf-8")
+            (repo / "helper.txt").write_text("h0\n", encoding="utf-8")
+            _ok(repo, "add", ".")
+            _ok(repo, "commit", "-m", "init files")
+            common_sha = _ok(repo, "rev-parse", "HEAD")
+
+            (repo / "hotfix.txt").write_text("main hotfix\n", encoding="utf-8")
+            _ok(repo, "commit", "-am", "main hotfix")
+            main_sha = _ok(repo, "rev-parse", "HEAD")
+
+            _ok(repo, "checkout", "-b", "release/2026-12-15", common_sha)
+            (repo / "hotfix.txt").write_text("old release\n", encoding="utf-8")
+            (repo / "helper.txt").write_text("h1\n", encoding="utf-8")
+            _ok(repo, "commit", "-am", "old feature (#5010)")
+            c_old = _ok(repo, "rev-parse", "HEAD")
+
+            (repo / "hotfix.txt").write_text("main hotfix\n", encoding="utf-8")
+            _ok(repo, "commit", "-am", "supersede old conflict (#5011)")
+            c_new = _ok(repo, "rev-parse", "HEAD")
+            release_sha = _ok(repo, "rev-parse", "HEAD")
+
+            _ok(repo, "checkout", "-b", "release-staging/2026-12-15", main_sha)
+            verified = [
+                {"commit": {"sha": c_old}, "pr_number": 5010},
+                {
+                    "commit": {"sha": c_new},
+                    "pr_number": 5011,
+                    "pr_meta": {"body": f"<!-- aimba-supersedes-commit: {c_old[:12]} -->"},
+                },
+            ]
+            replayed, ejected = replay_verified_commits(
+                verified, lambda args: _run_git(repo, args), convergence_ref=release_sha,
+            )
+            self.assertEqual(ejected, [])
+            self.assertEqual([item["pr_number"] for item in replayed], [5010])
+            self.assertEqual((repo / "helper.txt").read_text(encoding="utf-8"), "h1\n")
+            self.assertEqual((repo / "hotfix.txt").read_text(encoding="utf-8"), "main hotfix\n")
+
+    def test_explicit_supersedes_marker_still_fails_closed_when_convergence_conflicts(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="art-supersede-fail-") as tmp:
+            repo, _ = _init_repo(Path(tmp))
+            (repo / "hotfix.txt").write_text("v0\n", encoding="utf-8")
+            _ok(repo, "add", ".")
+            _ok(repo, "commit", "-m", "init hotfix.txt")
+            common_sha = _ok(repo, "rev-parse", "HEAD")
+
+            (repo / "hotfix.txt").write_text("main hotfix\n", encoding="utf-8")
+            _ok(repo, "commit", "-am", "main hotfix")
+            main_sha = _ok(repo, "rev-parse", "HEAD")
+
+            _ok(repo, "checkout", "-b", "release/2026-12-15", common_sha)
+            (repo / "hotfix.txt").write_text("unresolved release\n", encoding="utf-8")
+            _ok(repo, "commit", "-am", "old conflict (#5020)")
+            c_old = _ok(repo, "rev-parse", "HEAD")
+
+            (repo / "unrelated.txt").write_text("u1\n", encoding="utf-8")
+            _ok(repo, "add", "unrelated.txt")
+            _ok(repo, "commit", "-m", "bogus supersede without fixing hotfix.txt (#5021)")
+            c_new = _ok(repo, "rev-parse", "HEAD")
+            release_sha = _ok(repo, "rev-parse", "HEAD")
+
+            _ok(repo, "checkout", "-b", "release-staging/2026-12-15", main_sha)
+            verified = [
+                {"commit": {"sha": c_old}, "pr_number": 5020},
+                {
+                    "commit": {"sha": c_new},
+                    "pr_number": 5021,
+                    "pr_meta": {"body": f"<!-- aimba-supersedes-commit: {c_old} -->"},
+                },
+            ]
+            replayed, ejected = replay_verified_commits(
+                verified, lambda args: _run_git(repo, args), convergence_ref=release_sha,
+            )
+            self.assertEqual([item["pr_number"] for item in replayed], [5021])
+            self.assertEqual(len(ejected), 1)
+            self.assertEqual(ejected[0]["number"], 5020)
+            self.assertEqual(ejected[0]["reason"], "cherry_pick_conflict_after_main_hotfix")
+
+    def test_self_supersedes_marker_rejected_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="art-self-supersede-") as tmp:
+            repo, _ = _init_repo(Path(tmp))
+            (repo / "hotfix.txt").write_text("v0\n", encoding="utf-8")
+            _ok(repo, "add", ".")
+            _ok(repo, "commit", "-m", "init hotfix.txt")
+            common_sha = _ok(repo, "rev-parse", "HEAD")
+
+            (repo / "hotfix.txt").write_text("main hotfix\n", encoding="utf-8")
+            _ok(repo, "commit", "-am", "main hotfix")
+            main_sha = _ok(repo, "rev-parse", "HEAD")
+
+            _ok(repo, "checkout", "-b", "release/2026-12-15", common_sha)
+            (repo / "hotfix.txt").write_text("self conflicting\n", encoding="utf-8")
+            _ok(repo, "commit", "-am", "self (#5030)")
+            c_old = _ok(repo, "rev-parse", "HEAD")
+
+            _ok(repo, "checkout", "-b", "release-staging/2026-12-15", main_sha)
+            verified = [
+                {
+                    "commit": {"sha": c_old},
+                    "pr_number": 5030,
+                    "pr_meta": {"body": f"<!-- aimba-supersedes-commit: {c_old} -->"},
+                },
+            ]
+            replayed, ejected = replay_verified_commits(
+                verified, lambda args: _run_git(repo, args), convergence_ref=None,
+            )
+            self.assertEqual(replayed, [])
+            self.assertEqual(len(ejected), 1)
+            self.assertEqual(ejected[0]["number"], 5030)
+            self.assertEqual(ejected[0]["reason"], "cherry_pick_conflict_after_main_hotfix")
+
+    def test_reconciled_commit_with_only_conflicting_files_becomes_skipped_empty(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="art-skip-empty-") as tmp:
+            repo, _ = _init_repo(Path(tmp))
+            (repo / "hotfix.txt").write_text("v0\n", encoding="utf-8")
+            _ok(repo, "add", ".")
+            _ok(repo, "commit", "-m", "init hotfix.txt")
+            common_sha = _ok(repo, "rev-parse", "HEAD")
+
+            (repo / "hotfix.txt").write_text("main hotfix\n", encoding="utf-8")
+            _ok(repo, "commit", "-am", "main hotfix")
+            main_sha = _ok(repo, "rev-parse", "HEAD")
+
+            _ok(repo, "checkout", "-b", "release/2026-12-15", common_sha)
+            (repo / "hotfix.txt").write_text("old release\n", encoding="utf-8")
+            _ok(repo, "commit", "-am", "old conflict only (#5040)")
+            c_old = _ok(repo, "rev-parse", "HEAD")
+
+            (repo / "hotfix.txt").write_text("main hotfix\n", encoding="utf-8")
+            _ok(repo, "commit", "-am", "align with main (#5041)")
+            c_new = _ok(repo, "rev-parse", "HEAD")
+            release_sha = _ok(repo, "rev-parse", "HEAD")
+
+            _ok(repo, "checkout", "-b", "release-staging/2026-12-15", main_sha)
+            verified = [
+                {"commit": {"sha": c_old}, "pr_number": 5040},
+                {"commit": {"sha": c_new}, "pr_number": 5041},
+            ]
+            replayed, ejected = replay_verified_commits(
+                verified, lambda args: _run_git(repo, args), convergence_ref=release_sha,
+            )
+            self.assertEqual(ejected, [])
+            self.assertEqual(replayed, [])
+            self.assertEqual(_ok(repo, "rev-parse", "HEAD"), main_sha)
