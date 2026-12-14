@@ -1,0 +1,343 @@
+#!/usr/bin/env python3
+"""Unit tests for midnight rollover PR retargeting and SIGTERM cancellation/teardown fixes."""
+from __future__ import annotations
+
+import io
+import json
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from contextlib import redirect_stderr
+from datetime import date, datetime
+from pathlib import Path
+from types import SimpleNamespace
+
+_CI_DIR = str(Path(__file__).resolve().parent)
+_REPO_ROOT = str(Path(__file__).resolve().parents[2])
+for _p in (_REPO_ROOT, _CI_DIR):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from scripts.ci import _release_train_turbo_helpers as turbo_helpers
+from scripts.ci.release_train_integration import retarget_rollover_open_prs
+from scripts.ci.release_train_phase2 import BranchSelection
+from scripts.ci.release_train_promotion_isolation import (
+    _restore_checkout_and_delete_staging,
+    _rollback_staging_on_error,
+)
+from scripts.ci.release_train_selection import CST
+from scripts.ci.release_train_signal_guard import (
+    ShutdownSignalGuard,
+    format_cancelled_run_payload,
+)
+from scripts.ci.release_train_stages import TrainRunConfig, stage_preflight_and_branch
+from scripts.ci.release_train_turbo import classify_retry_outcome
+
+
+class _StubRolloverGH:
+    def __init__(
+        self,
+        *,
+        existing_branches: set[str],
+        compare_result: dict,
+        open_prs_by_base: dict[str, list[dict]],
+        fail_prs: set[int] | None = None,
+        dry_run: bool = False,
+    ) -> None:
+        self.existing_branches = set(existing_branches)
+        self.compare_result = dict(compare_result)
+        self.open_prs_by_base = {k: list(v) for k, v in open_prs_by_base.items()}
+        self.fail_prs = set(fail_prs or set())
+        self.dry_run = dry_run
+        self.compare_calls: list[tuple[str, str]] = []
+        self.list_calls: list[str] = []
+        self.retarget_calls: list[tuple[int, str]] = []
+
+    def branch_exists(self, branch: str) -> bool:
+        return branch in self.existing_branches
+
+    def compare_branches(self, base: str, head: str) -> dict:
+        self.compare_calls.append((base, head))
+        return dict(self.compare_result)
+
+    def list_open_prs_by_base(self, base: str) -> list[dict]:
+        self.list_calls.append(base)
+        return list(self.open_prs_by_base.get(base, []))
+
+    def retarget_pr_base(self, pr_number: int, new_base: str) -> None:
+        if pr_number in self.fail_prs:
+            raise RuntimeError(f"simulated API error on PR #{pr_number}")
+        self.retarget_calls.append((pr_number, new_base))
+
+
+class MidnightRolloverRetargetTests(unittest.TestCase):
+    def test_retargets_when_yesterday_is_ancestor_or_identical_to_today(self) -> None:
+        for cmp_payload in (
+            {"status": "identical", "ahead_by": 0, "behind_by": 0},
+            {"status": "behind", "ahead_by": 0, "behind_by": 3},
+        ):
+            gh = _StubRolloverGH(
+                existing_branches={"release/2026-12-14", "release/2026-12-15"},
+                compare_result=cmp_payload,
+                open_prs_by_base={"release/2026-12-14": [{"number": 101}, {"number": 102}]},
+            )
+            stderr_buf = io.StringIO()
+            with redirect_stderr(stderr_buf):
+                res = retarget_rollover_open_prs(gh, "release/2026-12-15")
+            self.assertEqual(res["status"], "retargeted")
+            self.assertEqual(res["old_base"], "release/2026-12-14")
+            self.assertEqual(res["new_base"], "release/2026-12-15")
+            self.assertEqual(res["retargeted"], [101, 102])
+            self.assertEqual(res["failed"], [])
+            self.assertEqual(gh.compare_calls, [("release/2026-12-15", "release/2026-12-14")])
+            self.assertEqual(
+                gh.retarget_calls,
+                [(101, "release/2026-12-15"), (102, "release/2026-12-15")],
+            )
+            self.assertIn("retargeted_count=2", stderr_buf.getvalue())
+            self.assertIn("failed_count=0", stderr_buf.getvalue())
+
+    def test_partial_per_pr_failure_continues_and_logs_structured_failures(self) -> None:
+        gh = _StubRolloverGH(
+            existing_branches={"release/2026-12-14", "release/2026-12-15"},
+            compare_result={"status": "behind", "ahead_by": 0, "behind_by": 1},
+            open_prs_by_base={"release/2026-12-14": [{"number": 201}, {"number": 202}, {"number": 203}]},
+            fail_prs={202},
+        )
+        stderr_buf = io.StringIO()
+        with redirect_stderr(stderr_buf):
+            res = retarget_rollover_open_prs(gh, "release/2026-12-15")
+        self.assertEqual(res["status"], "partial_failure")
+        self.assertEqual(res["retargeted"], [201, 203])
+        self.assertEqual(len(res["failed"]), 1)
+        self.assertEqual(res["failed"][0]["number"], 202)
+        self.assertIn("simulated API error on PR #202", res["failed"][0]["error"])
+        self.assertIn("retargeted_count=2", stderr_buf.getvalue())
+        self.assertIn("failed_count=1", stderr_buf.getvalue())
+
+    def test_refuses_fail_closed_when_yesterday_is_not_ancestor_of_today(self) -> None:
+        for cmp_payload in (
+            {"status": "ahead", "ahead_by": 2, "behind_by": 0},
+            {"status": "diverged", "ahead_by": 1, "behind_by": 4},
+        ):
+            gh = _StubRolloverGH(
+                existing_branches={"release/2026-12-14", "release/2026-12-15"},
+                compare_result=cmp_payload,
+                open_prs_by_base={"release/2026-12-14": [{"number": 301}]},
+            )
+            stderr_buf = io.StringIO()
+            with redirect_stderr(stderr_buf):
+                res = retarget_rollover_open_prs(gh, "release/2026-12-15")
+            self.assertEqual(res["status"], "refused_not_ancestor")
+            self.assertEqual(res["retargeted"], [])
+            self.assertEqual(res["failed"], [])
+            self.assertEqual(gh.list_calls, [])
+            self.assertEqual(gh.retarget_calls, [])
+            self.assertIn("rollover_retarget_refused", stderr_buf.getvalue())
+
+    def test_raises_fail_closed_on_invalid_compare_ahead_by(self) -> None:
+        for bad_ahead in (None, -1, True, "0"):
+            gh = _StubRolloverGH(
+                existing_branches={"release/2026-12-14", "release/2026-12-15"},
+                compare_result={"status": "identical", "ahead_by": bad_ahead},
+                open_prs_by_base={"release/2026-12-14": [{"number": 401}]},
+            )
+            with self.assertRaisesRegex(RuntimeError, "Fail-Closed"):
+                retarget_rollover_open_prs(gh, "release/2026-12-15")
+            self.assertEqual(gh.retarget_calls, [])
+
+    def test_turbo_pre_cycle_hooks_retargets_before_owner_gate_on_today_branch(self) -> None:
+        call_order: list[str] = []
+
+        def _fake_retarget(repo: str, active_branch: str) -> dict:
+            call_order.append(f"retarget:{active_branch}")
+            return {
+                "status": "retargeted",
+                "old_base": "release/2026-12-14",
+                "new_base": active_branch,
+                "retargeted": [11],
+                "failed": [],
+            }
+
+        def _fake_owner_gate(**kwargs):
+            call_order.append(f"owner_gate:{kwargs['active_release_branch']}")
+            return []
+
+        with tempfile.TemporaryDirectory() as td:
+            summary = turbo_helpers.run_pre_cycle_governance_hooks(
+                repo="oahcom/AiMemoryBrainArchitecture",
+                cst_date="2026-12-15",
+                repo_dir=td,
+                run_main_sync=False,
+                run_owner_gate=True,
+                active_release_branch="release/2026-12-15",
+                retarget_rollover_fn=_fake_retarget,
+                owner_gate_fn=_fake_owner_gate,
+            )
+        self.assertEqual(call_order, ["retarget:release/2026-12-15", "owner_gate:release/2026-12-15"])
+        self.assertEqual(summary["rollover_retarget"]["status"], "retargeted")
+
+    def test_stage_preflight_and_branch_retargets_before_listing_ready_prs(self) -> None:
+        call_order: list[str] = []
+
+        class _FakeGH:
+            def __init__(self, repo: str, dry_run: bool = False) -> None:
+                self.repo = repo
+                self.dry_run = dry_run
+
+            def list_ready_prs(self, *, today_branch: str | None = None):
+                call_order.append(f"list_ready_prs:{today_branch}")
+                return []
+
+        class _FakeStatus:
+            def mark_running(self, **kwargs) -> None:
+                pass
+
+        class _FakeGuard:
+            def callback(self, fn) -> None:
+                pass
+
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "sessions.sqlite3"
+            db_path.write_text("", encoding="utf-8")
+            rt = SimpleNamespace(
+                GitHubCLI=_FakeGH,
+                CST=CST,
+                datetime=datetime,
+                daily_release_branches=lambda _dt: ("release/2026-12-15", "release/2026-12-16"),
+                daily_release_tag=lambda _dt: "v2026.12.15",
+                make_sqlite_session_verifier=lambda *_a, **_kw: (lambda *_x: (True, "ok")),
+                run_startup_preflight=lambda *_a, **_kw: None,
+                _verify_baseline_digest=lambda *_a, **_kw: None,
+                _resolve_baseline_digest_path=lambda *_a, **_kw: Path(td) / "digest.md",
+                resolve_target_release_branch=lambda *_a, **_kw: BranchSelection(
+                    target_date=date(2026, 12, 15),
+                    today_branch="release/2026-12-15",
+                    next_branch="release/2026-12-16",
+                    today_branch_exists=True,
+                    selection_status="today_branch",
+                ),
+                load_required_checks=lambda: ["CI"],
+                retarget_rollover_open_prs=lambda _gh, tb, *, dry_run=False: call_order.append(
+                    f"retarget:{tb}:{dry_run}"
+                ),
+                select_eligible_prs=lambda *_a, **_kw: ([], []),
+            )
+            cfg = TrainRunConfig(
+                repo="oahcom/AiMemoryBrainArchitecture",
+                dry_run=False,
+                lock_path=Path(td) / "rt.lock",
+                timeout_per_pr=60,
+                batch_size=10,
+                require_review_evidence=False,
+                chatgpt_eval_cmd=None,
+                approval_issue=None,
+                session_db=str(db_path),
+                effective_max_commits=20,
+            )
+            stage_preflight_and_branch(
+                cfg,
+                release_date=None,
+                train_status=_FakeStatus(),
+                release_guard=_FakeGuard(),
+                rt=rt,
+            )
+        self.assertEqual(
+            call_order,
+            ["retarget:release/2026-12-15:False", "list_ready_prs:release/2026-12-15"],
+        )
+
+
+class SigtermPayloadAndTeardownTests(unittest.TestCase):
+    def test_format_cancelled_run_payload_round_trips_parse_and_resolve_retry_fields(self) -> None:
+        payload = format_cancelled_run_payload(
+            "oahcom/AiMemoryBrainArchitecture",
+            dry_run=False,
+            reason="received SIGTERM during staging",
+        )
+        summary, parse_ok = turbo_helpers.parse_cycle_summary_json(json.dumps(payload))
+        self.assertTrue(parse_ok)
+        self.assertEqual(summary["retry_class"], "blocked_transient")
+        retry_class, retry_after, blocker_kind = turbo_helpers.resolve_parsed_retry_fields(
+            143,
+            summary,
+            has_tx=False,
+            valid_retry_classes=turbo_helpers.VALID_RETRY_CLASSES,
+            classify_fn=classify_retry_outcome,
+        )
+        self.assertEqual(retry_class, "blocked_transient")
+        self.assertEqual(retry_after, 0)
+        self.assertEqual(blocker_kind, "cancelled")
+
+    def _init_temp_git_repo(self, repo_dir: Path) -> tuple[str, str]:
+        def _git(*args: str) -> str:
+            proc = subprocess.run(
+                ["git", *args],
+                cwd=str(repo_dir),
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            return proc.stdout.strip()
+
+        _git("init", "-b", "main")
+        _git("config", "user.name", "test")
+        _git("config", "user.email", "test@example.com")
+        (repo_dir / "README.md").write_text("hello\n", encoding="utf-8")
+        _git("add", "README.md")
+        _git("commit", "-m", "initial")
+        base_sha = _git("rev-parse", "HEAD")
+        _git("checkout", "-B", "release-staging/test-teardown", base_sha)
+        (repo_dir / "staging.txt").write_text("temp\n", encoding="utf-8")
+        _git("add", "staging.txt")
+        _git("commit", "-m", "staging commit")
+        return base_sha, "release-staging/test-teardown"
+
+    def test_teardown_and_rollback_succeed_after_sigterm_within_cleanup_budget(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo_dir = Path(td)
+            base_sha, staging_branch = self._init_temp_git_repo(repo_dir)
+            branch_ref = f"refs/heads/{staging_branch}"
+            with ShutdownSignalGuard(cleanup_budget_seconds=10.0, install_handlers=False) as guard:
+                guard.request_cancel(signal.SIGTERM)
+                self.assertTrue(guard.is_cancelled())
+                _rollback_staging_on_error(str(repo_dir), staging_branch, branch_ref, base_sha)
+                _restore_checkout_and_delete_staging(
+                    str(repo_dir), staging_branch, branch_ref, "main", base_sha
+                )
+            head_branch = subprocess.run(
+                ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+                cwd=str(repo_dir),
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+            self.assertEqual(head_branch, "main")
+            branch_exists = subprocess.run(
+                ["git", "show-ref", "--verify", "--quiet", branch_ref],
+                cwd=str(repo_dir),
+                check=False,
+            ).returncode
+            self.assertEqual(branch_exists, 1)
+
+    def test_teardown_logs_warning_instead_of_raising_when_cleanup_budget_exhausted(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo_dir = Path(td)
+            base_sha, staging_branch = self._init_temp_git_repo(repo_dir)
+            branch_ref = f"refs/heads/{staging_branch}"
+            with ShutdownSignalGuard(cleanup_budget_seconds=1.0, install_handlers=False) as guard:
+                guard.request_cancel(signal.SIGTERM)
+                guard._shutdown_deadline = time.monotonic() - 1.0
+                stderr_buf = io.StringIO()
+                with redirect_stderr(stderr_buf):
+                    _restore_checkout_and_delete_staging(
+                        str(repo_dir), staging_branch, branch_ref, "main", base_sha
+                    )
+            self.assertIn("staging teardown interrupted by exhausted cleanup budget", stderr_buf.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()

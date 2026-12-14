@@ -1,6 +1,8 @@
 """Private release-branch sync, staging, and PR lifecycle helpers for release_train_integration."""
 from __future__ import annotations
 
+from datetime import timedelta
+import inspect
 from pathlib import Path
 import sys
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
@@ -175,7 +177,13 @@ def sync_release_branch_to_main(
     )
 
 
-def retarget_open_prs(gh: Any, old_base: str, new_base: str) -> List[int]:
+def retarget_open_prs(
+    gh: Any,
+    old_base: str,
+    new_base: str,
+    *,
+    failures: Optional[List[Dict[str, Any]]] = None,
+) -> List[int]:
     """Retarget every remaining open PR from one base branch to another."""
     if old_base == new_base:
         return []
@@ -183,9 +191,95 @@ def retarget_open_prs(gh: Any, old_base: str, new_base: str) -> List[int]:
     retargeted: List[int] = []
     for pr in prs:
         number = int(pr["number"] if isinstance(pr, Mapping) else pr)
-        gh.retarget_pr_base(number, new_base)
-        retargeted.append(number)
+        if failures is None:
+            gh.retarget_pr_base(number, new_base)
+            retargeted.append(number)
+        else:
+            try:
+                gh.retarget_pr_base(number, new_base)
+                retargeted.append(number)
+            except Exception as exc:
+                failures.append({"number": number, "error": f"{type(exc).__name__}: {exc}"})
     return retargeted
+
+
+def retarget_rollover_open_prs(
+    gh: Any,
+    today_branch: str,
+    *,
+    dry_run: bool = False,
+    retarget_fn: Optional[Callable[..., List[int]]] = None,
+) -> Dict[str, Any]:
+    """Fail-closed midnight rollover retargeting from yesterday's release branch to today_branch.
+
+    Only retargets open PRs when yesterday's branch exists AND is an ancestor of (or identical
+    to) ``today_branch`` (``ahead_by == 0`` and status in ``{"identical", "behind", ""}``).
+    Never retargets if yesterday's branch has unmerged commits not in ``today_branch``.
+    """
+    today_date = _int_helpers._parse_release_branch_date(today_branch)
+    if today_date is None:
+        return {"status": "skipped_invalid_branch", "old_base": None, "new_base": today_branch, "retargeted": [], "failed": []}
+    yesterday_branch = f"release/{(today_date - timedelta(days=1)).isoformat()}"
+    if not gh.branch_exists(today_branch):
+        return {"status": "skipped_today_missing", "old_base": yesterday_branch, "new_base": today_branch, "retargeted": [], "failed": []}
+    if not gh.branch_exists(yesterday_branch):
+        return {"status": "skipped_yesterday_missing", "old_base": yesterday_branch, "new_base": today_branch, "retargeted": [], "failed": []}
+    cmp = gh.compare_branches(today_branch, yesterday_branch)
+    ahead_by = cmp.get("ahead_by") if isinstance(cmp, Mapping) else None
+    cmp_status = str(cmp.get("status") or "").strip().lower() if isinstance(cmp, Mapping) else ""
+    if isinstance(ahead_by, bool) or not isinstance(ahead_by, int) or ahead_by < 0:
+        raise RuntimeError(
+            f"Fail-Closed: compare_branches({today_branch!r}, {yesterday_branch!r}) returned invalid ahead_by={ahead_by!r}"
+        )
+    if ahead_by > 0 or (cmp_status and cmp_status not in ("identical", "behind")):
+        print(
+            f"[release-train] rollover_retarget_refused old_base={yesterday_branch} new_base={today_branch} "
+            f"compare_status={cmp_status or 'unknown'} ahead_by={ahead_by}",
+            file=sys.stderr,
+        )
+        return {
+            "status": "refused_not_ancestor",
+            "old_base": yesterday_branch,
+            "new_base": today_branch,
+            "ahead_by": ahead_by,
+            "compare_status": cmp_status or "unknown",
+            "retargeted": [],
+            "failed": [],
+        }
+    if dry_run or bool(getattr(gh, "dry_run", False)):
+        return {
+            "status": "dry_run",
+            "old_base": yesterday_branch,
+            "new_base": today_branch,
+            "ahead_by": 0,
+            "compare_status": cmp_status or "ancestor",
+            "retargeted": [],
+            "failed": [],
+        }
+    failures: List[Dict[str, Any]] = []
+    fn = retarget_open_prs if retarget_fn is None else retarget_fn
+    params = inspect.signature(fn).parameters
+    if "failures" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        retargeted = list(fn(gh, yesterday_branch, today_branch, failures=failures))
+    else:
+        retargeted = list(fn(gh, yesterday_branch, today_branch))
+    status = "partial_failure" if failures else ("retargeted" if retargeted else "no_open_prs")
+    if retargeted or failures:
+        print(
+            f"[release-train] rollover_retarget status={status} old_base={yesterday_branch} "
+            f"new_base={today_branch} retargeted_count={len(retargeted)} failed_count={len(failures)}"
+            + (f" failures={failures!r}" if failures else ""),
+            file=sys.stderr,
+        )
+    return {
+        "status": status,
+        "old_base": yesterday_branch,
+        "new_base": today_branch,
+        "ahead_by": 0,
+        "compare_status": cmp_status or "ancestor",
+        "retargeted": retargeted,
+        "failed": failures,
+    }
 
 
 def eject_replay_failures(

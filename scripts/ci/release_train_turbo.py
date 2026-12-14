@@ -46,9 +46,6 @@ try:
         tx_checkpoint_path_for_lock,
     )
 except ImportError:
-    _ci_dir = str(Path(__file__).resolve().parent)
-    if _ci_dir not in sys.path:
-        sys.path.insert(0, _ci_dir)
     from release_train_status import (  # type: ignore[no-redef]
         DEFAULT_STATUS_FILE,
         _safe_error,

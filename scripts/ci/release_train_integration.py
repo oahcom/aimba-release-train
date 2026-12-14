@@ -34,6 +34,7 @@ initialize_staging_branch = _int_sync.initialize_staging_branch
 should_keep_release_branch_locked = _int_sync.should_keep_release_branch_locked
 sync_release_branch_to_main = _int_sync.sync_release_branch_to_main
 retarget_open_prs = _int_sync.retarget_open_prs
+retarget_rollover_open_prs = _int_sync.retarget_rollover_open_prs
 eject_replay_failures = _int_sync.eject_replay_failures
 
 _PR_SUBJECT_RE = re.compile(

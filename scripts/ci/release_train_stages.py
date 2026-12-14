@@ -142,6 +142,10 @@ def stage_preflight_and_branch(
         if not cfg.dry_run:
             ug.active_required = rt.load_required_checks()
             release_guard.callback(ug.unlock_if_unpromoted)
+    if sel.today_branch_exists and sel.selection_status == "today_branch" and not cfg.dry_run:
+        retarget_rollover_fn = getattr(rt, "retarget_rollover_open_prs", None)
+        if callable(retarget_rollover_fn):
+            retarget_rollover_fn(gh, tb, dry_run=cfg.dry_run)
     prs = gh.list_ready_prs(today_branch=tb if sel.today_branch_exists else None)
     elig, skip = rt.select_eligible_prs(
         prs,

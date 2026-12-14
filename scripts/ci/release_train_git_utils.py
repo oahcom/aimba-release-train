@@ -50,7 +50,13 @@ def _require_hex40(value: str, label: str) -> str:
     return clean
 
 
-def _run_git(repo_dir: str, args: Sequence[str], *, timeout: int = 120) -> subprocess.CompletedProcess[str]:
+def _run_git(
+    repo_dir: str,
+    args: Sequence[str],
+    *,
+    timeout: int = 120,
+    allow_during_cleanup: bool = False,
+) -> subprocess.CompletedProcess[str]:
     argv = ["git", *_SAFE_GIT_CONFIG_FLAGS, *args]
     guard = get_active_signal_guard()
     if guard is not None and subprocess.run is _ORIG_SUBPROCESS_RUN:
@@ -59,6 +65,7 @@ def _run_git(repo_dir: str, args: Sequence[str], *, timeout: int = 120) -> subpr
             cwd=repo_dir,
             timeout=timeout,
             guard=guard,
+            allow_during_cleanup=allow_during_cleanup,
         )
     return subprocess.run(
         argv,
