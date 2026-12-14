@@ -114,7 +114,11 @@ def validate_rejection_decision(
     """Validate an Owner `REJECT` decision before PR-level isolation (Fail-Closed)."""
     if getattr(approval_decision, "approved", None) is True:
         return (), False
-    if getattr(approval_decision, "unknown_owners", ()) and not getattr(approval_decision, "rejected_owners", ()):
+    if (
+        getattr(approval_decision, "is_bug", False)
+        or str(getattr(approval_decision, "verdict", "") or "").strip().upper() == "UNKNOWN"
+        or bool(getattr(approval_decision, "unknown_owners", ()))
+    ):
         reason = str(getattr(approval_decision, "reason", "") or "unknown_protocol_bug")
         raise RuntimeError(
             f"Fail-Closed: Owner gate encountered system/protocol BUG (verdict=UNKNOWN), not business REJECT (reason={reason})"

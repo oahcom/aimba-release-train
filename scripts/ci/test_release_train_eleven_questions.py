@@ -579,6 +579,12 @@ class TestElevenQuestionsReleaseGate(unittest.TestCase):
 
             # 5) --approval-issue path (verify_issue_owner_comments): bad comment rejected before verify_owner_session_fn
             diags = []
+            verify_calls: list[str] = []
+
+            def _track_verify(*a, **kw):
+                verify_calls.append(str(a[1]))
+                return True, "ok"
+
             verified_bad = ogc.verify_issue_owner_comments(
                 [{"body": bad_reply}],
                 owner_id="B",
@@ -587,13 +593,17 @@ class TestElevenQuestionsReleaseGate(unittest.TestCase):
                 last_good_sha=sha,
                 session_db=str(db),
                 expected_prompt_sha=prompt_sha,
-                verify_owner_session_fn=lambda *a, **kw: (True, "ok"),
+                verify_owner_session_fn=_track_verify,
                 approval_diagnostics=diags,
                 ra_mod=ra,
                 record_diag_fn=lambda *a, **kw: None,
                 expected_prompt=prompt,
             )
-            self.assertEqual(verified_bad, [])
+            self.assertEqual(verify_calls, [])
+            self.assertEqual(len(verified_bad), 1)
+            self.assertEqual(verified_bad[0].verdict, "UNKNOWN")
+            self.assertTrue(verified_bad[0].is_bug)
+            self.assertEqual(verified_bad[0].bug_code, "eleven_questions_protocol_error")
 
             verified_good = ogc.verify_issue_owner_comments(
                 [{"body": good_reply}],

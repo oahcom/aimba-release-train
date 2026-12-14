@@ -238,6 +238,60 @@ def fetch_issue_comments(gh: Any, repo: str, approval_issue: int) -> List[Dict[s
     return comments
 
 
+_ISSUE_OWNER_LINE_RE = re.compile(r"(?im)^\s*owner\s*:\s*`?([A-Za-z0-9_-]+)`?")
+_ISSUE_SHA_LINE_RE = re.compile(r"(?im)^\s*release_sha\s*:\s*`?([0-9a-fA-F]{40})`?")
+
+
+def _is_issue_comment_for_other_target(
+    body: str,
+    *,
+    owner_id: str,
+    last_good_sha: str,
+    parse_reason: str,
+    bug_code: str,
+) -> bool:
+    """Return True when an issue comment has no approval block or targets another owner/SHA."""
+    if bug_code == "missing_approval_block":
+        return True
+    low = (parse_reason or "").lower()
+    if "owner mismatch" in low or "release_sha mismatch" in low:
+        return True
+    m_owner = _ISSUE_OWNER_LINE_RE.search(body)
+    if m_owner is not None and m_owner.group(1).upper() != owner_id.upper():
+        return True
+    m_sha = _ISSUE_SHA_LINE_RE.search(body)
+    if m_sha is not None and m_sha.group(1).lower() != last_good_sha.lower():
+        return True
+    return False
+
+
+def _parse_issue_comment_tristate(
+    body: str,
+    *,
+    owner_id: str,
+    last_good_sha: str,
+    require_eq: bool,
+    ra_mod: Any,
+) -> Tuple[Optional[Any], str, bool]:
+    """Parse one issue comment via parse_owner_approval_tristate (with legacy mock fallback)."""
+    tristate_parser = getattr(ra_mod, "parse_owner_approval_tristate", None)
+    if callable(tristate_parser):
+        parsed, parse_reason = tristate_parser(
+            body,
+            expected_owner=owner_id,
+            expected_sha=last_good_sha,
+            require_eleven_questions=require_eq,
+        )
+        return parsed, parse_reason, True
+    parsed, parse_reason = ra_mod.parse_owner_approval(
+        body,
+        expected_owner=owner_id,
+        expected_sha=last_good_sha,
+        require_eleven_questions=require_eq,
+    )
+    return parsed, parse_reason, False
+
+
 def verify_issue_owner_comments(
     raw_comments: Sequence[Dict[str, Any]],
     *,
@@ -255,16 +309,41 @@ def verify_issue_owner_comments(
 ) -> List[Any]:
     """Parse and SQLite-verify Owner approvals for one owner from approval_issue comments."""
     verified: List[Any] = []
+    unknown_candidates: List[Any] = []
     require_eq = prompt_requires_eleven_questions(expected_prompt)
+    unknown_verdict = getattr(ra_mod, "VERDICT_UNKNOWN", "UNKNOWN")
     for comment in raw_comments:
         body = str(comment.get("body") or "")
-        parsed, _parse_reason = ra_mod.parse_owner_approval(
+        parsed, parse_reason, is_tristate = _parse_issue_comment_tristate(
             body,
-            expected_owner=owner_id,
-            expected_sha=last_good_sha,
-            require_eleven_questions=require_eq,
+            owner_id=owner_id,
+            last_good_sha=last_good_sha,
+            require_eq=require_eq,
+            ra_mod=ra_mod,
         )
         if parsed is None:
+            continue
+        if getattr(parsed, "is_bug", False) or getattr(parsed, "verdict", "") == unknown_verdict:
+            bug_code = str(getattr(parsed, "bug_code", "") or "").strip()
+            if not _is_issue_comment_for_other_target(
+                body,
+                owner_id=owner_id,
+                last_good_sha=last_good_sha,
+                parse_reason=parse_reason,
+                bug_code=bug_code,
+            ):
+                record_diag_fn(
+                    approval_diagnostics,
+                    round_num=round_num,
+                    source="approval_issue",
+                    stage=stage,
+                    owner=owner_id,
+                    session_id=getattr(parsed, "session_id", None) or None,
+                    phase="parse",
+                    reason=parse_reason,
+                    bug_code=bug_code or None,
+                )
+                unknown_candidates.append(parsed)
             continue
         ok_os, verify_reason = verify_owner_session_fn(
             Path(session_db),
@@ -287,8 +366,23 @@ def verify_issue_owner_comments(
                 session_id=parsed.session_id,
                 phase="sqlite_verify",
                 reason=verify_reason,
+                bug_code="binding_protocol_error",
             )
-    return verified
+            if is_tristate and hasattr(ra_mod, "OwnerApproval"):
+                unknown_candidates.append(
+                    ra_mod.OwnerApproval(
+                        owner=owner_id.upper(),
+                        release_sha=last_good_sha,
+                        session_id=parsed.session_id,
+                        verdict=unknown_verdict,
+                        rejected_prs=(),
+                        summary=verify_reason,
+                        batch_block=False,
+                        verdict_classification=getattr(ra_mod, "VERDICT_CLASSIFICATION_BUG", "bug"),
+                        bug_code="binding_protocol_error",
+                    )
+                )
+    return verified if verified else unknown_candidates
 
 
 def collect_issue_owner_approvals(

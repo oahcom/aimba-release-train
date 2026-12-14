@@ -243,6 +243,59 @@ def _execute_pending_stage1_parallel(
     return batch_results
 
 
+def _build_unknown_owner_approval(
+    ra_mod: Any,
+    *,
+    owner_id: str,
+    last_good_sha: str,
+    session_id: str,
+    reason: str,
+    bug_code: str,
+) -> Any:
+    approval_cls = getattr(ra_mod, "OwnerApproval", _default_ra.OwnerApproval)
+    return approval_cls(
+        owner=str(owner_id or "").strip().upper(),
+        release_sha=str(last_good_sha or "").strip(),
+        session_id=str(session_id or "").strip(),
+        verdict=getattr(ra_mod, "VERDICT_UNKNOWN", _default_ra.VERDICT_UNKNOWN),
+        rejected_prs=(),
+        summary=reason,
+        batch_block=False,
+        verdict_classification=getattr(
+            ra_mod, "VERDICT_CLASSIFICATION_BUG", _default_ra.VERDICT_CLASSIFICATION_BUG
+        ),
+        bug_code=bug_code,
+    )
+
+
+def _build_dispatch_bug_diag(
+    ra_mod: Any,
+    *,
+    round_num: int,
+    stage: str,
+    owner_id: str,
+    session_id: str,
+    phase: str,
+    reason: str,
+    bug_code: str,
+) -> Dict[str, Any]:
+    return {
+        "round": round_num,
+        "source": "chatgpt_eval_cmd",
+        "stage": stage,
+        "owner": owner_id,
+        "session_id": session_id,
+        "phase": phase,
+        "reason": reason,
+        "verdict": getattr(ra_mod, "VERDICT_UNKNOWN", _default_ra.VERDICT_UNKNOWN),
+        "verdict_classification": getattr(
+            ra_mod, "VERDICT_CLASSIFICATION_BUG", _default_ra.VERDICT_CLASSIFICATION_BUG
+        ),
+        "is_bug": True,
+        "bug_code": bug_code,
+    }
+
+
 def _dispatch_and_verify_owner(
     *,
     eval_argv: Sequence[str],
@@ -277,50 +330,68 @@ def _dispatch_and_verify_owner(
     }
     if prompt_requires_eleven_questions(prompt):
         parse_kw["require_eleven_questions"] = True
-    parsed, parse_reason = ra_mod.parse_owner_approval(raw_reply, **parse_kw)
-    if parsed is not None:
-        ok_os, verify_reason = verify_owner_session_fn(
-            Path(session_db),
-            dispatched_sid,
-            last_good_sha,
-            expected_owner=owner_id,
-            expected_approval=parsed,
-            comment_body=raw_reply,
-            expected_prompt_sha256=prompt_sha,
-        )
-        if ok_os:
-            return parsed, None
-        return None, {
-            "round": round_num,
-            "source": "chatgpt_eval_cmd",
-            "stage": stage,
-            "owner": owner_id,
-            "session_id": dispatched_sid,
-            "phase": "sqlite_verify",
-            "reason": verify_reason,
-            "verdict": getattr(ra_mod, "VERDICT_UNKNOWN", _default_ra.VERDICT_UNKNOWN),
-            "verdict_classification": getattr(
-                ra_mod, "VERDICT_CLASSIFICATION_BUG", _default_ra.VERDICT_CLASSIFICATION_BUG
-            ),
-            "is_bug": True,
-            "bug_code": "binding_protocol_error",
-        }
     classify_bug_code = getattr(ra_mod, "classify_unknown_bug_code", _default_ra.classify_unknown_bug_code)
-    return None, {
-        "round": round_num,
-        "source": "chatgpt_eval_cmd",
-        "stage": stage,
-        "owner": owner_id,
-        "session_id": dispatched_sid,
-        "phase": "parse",
-        "reason": parse_reason,
-        "verdict": getattr(ra_mod, "VERDICT_UNKNOWN", _default_ra.VERDICT_UNKNOWN),
-        "verdict_classification": getattr(
-            ra_mod, "VERDICT_CLASSIFICATION_BUG", _default_ra.VERDICT_CLASSIFICATION_BUG
-        ),
-        "is_bug": True,
-        "bug_code": classify_bug_code(parse_reason),
-    }
+    unknown_verdict = getattr(ra_mod, "VERDICT_UNKNOWN", _default_ra.VERDICT_UNKNOWN)
+    tristate_parser = getattr(ra_mod, "parse_owner_approval_tristate", None)
+    if callable(tristate_parser):
+        parsed, parse_reason = tristate_parser(raw_reply, **parse_kw)
+        if getattr(parsed, "is_bug", False) or getattr(parsed, "verdict", "") == unknown_verdict:
+            bug_code = str(getattr(parsed, "bug_code", "") or "").strip() or classify_bug_code(parse_reason)
+            return parsed, _build_dispatch_bug_diag(
+                ra_mod,
+                round_num=round_num,
+                stage=stage,
+                owner_id=owner_id,
+                session_id=dispatched_sid,
+                phase="parse",
+                reason=parse_reason,
+                bug_code=bug_code,
+            )
+    else:
+        parsed, parse_reason = ra_mod.parse_owner_approval(raw_reply, **parse_kw)
+        if parsed is None:
+            return None, _build_dispatch_bug_diag(
+                ra_mod,
+                round_num=round_num,
+                stage=stage,
+                owner_id=owner_id,
+                session_id=dispatched_sid,
+                phase="parse",
+                reason=parse_reason,
+                bug_code=classify_bug_code(parse_reason),
+            )
+    ok_os, verify_reason = verify_owner_session_fn(
+        Path(session_db),
+        dispatched_sid,
+        last_good_sha,
+        expected_owner=owner_id,
+        expected_approval=parsed,
+        comment_body=raw_reply,
+        expected_prompt_sha256=prompt_sha,
+    )
+    if ok_os:
+        return parsed, None
+    verify_diag = _build_dispatch_bug_diag(
+        ra_mod,
+        round_num=round_num,
+        stage=stage,
+        owner_id=owner_id,
+        session_id=dispatched_sid,
+        phase="sqlite_verify",
+        reason=verify_reason,
+        bug_code="binding_protocol_error",
+    )
+    if not callable(tristate_parser):
+        return None, verify_diag
+    unknown_verify = _build_unknown_owner_approval(
+        ra_mod,
+        owner_id=owner_id,
+        last_good_sha=last_good_sha,
+        session_id=dispatched_sid,
+        reason=verify_reason,
+        bug_code="binding_protocol_error",
+    )
+    return unknown_verify, verify_diag
 
 
 def eval_owner_via_cmd(

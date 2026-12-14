@@ -70,12 +70,6 @@ READY_FOR_RELEASE_LABEL = "ready-for-release"
 RETRY_COMMAND_RE = re.compile(r"(?im)^\s*/owner-review(?:\s|$)")
 MAX_OWNER_GATE_RUNS = 2
 PR_GATE_WORKFLOW_NAME = "pr-gate.yml"
-_FENCE_OPEN_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
-_FENCE_CLOSE_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})[ \t]*$")
-_BQ_LINE_RE = re.compile(r"^[ ]{0,3}>")
-_BQ_PREFIX_RE = re.compile(r"^(?:[ ]{0,3}>[ \t]?)+")
-_BQ_BREAK_RE = re.compile(r"^[ ]{0,3}(?:#{1,6}(?:[ \t]|$)|(?:`{3,}|~{3,})|(?:[*][ \t]*){3,}$|(?:-[ \t]*){3,}$|(?:_[ \t]*){3,}$|(?:[-*+]|1[.)])[ \t]+)")
-_NONPARA_RE = re.compile(r"^[ ]{0,3}(?:#{1,6}(?:[ \t]+|$)|(?:[*][ \t]*){3,}$|(?:-[ \t]*){3,}$|(?:_[ \t]*){3,}$)")
 RECEIPT_RE = re.compile(
     r"(?m)^[ \t]*<!--\s*aimba-owner-gate:\s*run=(?P<run>[12])/2\s+"
     r"head=(?P<head>[0-9a-fA-F]{40})\s+"
@@ -426,47 +420,49 @@ def _safe_rerun_pr_gate(
         return 0
 
 
-def _default_run_owner_review(
-    repo: str, pr: Mapping[str, Any], *, eval_cmd: str, repo_root: Path,
-    stop_requested_fn: Callable[[], bool] | None = None,
-) -> OwnerReviewOutcome:
-    if stop_requested_fn is not None and stop_requested_fn():
-        raise InterruptedError("stop requested before owner review")
-    if not (eval_cmd or "").strip():
-        raise RuntimeError("eval_cmd is not configured for owner gate dispatch")
-    pr_number = int(pr["number"])
-    base_sha = str(pr.get("baseRefOid") or "").strip().lower()
-    head_sha = str(pr.get("headRefOid") or "").strip().lower()
-    if not (_HEX40_RE.fullmatch(base_sha) and _HEX40_RE.fullmatch(head_sha)):
-        raise RuntimeError(f"PR #{pr_number} missing 40-hex base/head SHA")
-    git_env = build_github_git_env()
-    with managed_repo_lock(repo_root):
-        fetch = subprocess.run(["git", "fetch", "origin", "main", base_sha, f"refs/pull/{pr_number}/head"], cwd=str(repo_root), capture_output=True, text=True, timeout=60, check=False, env=git_env)
-        if fetch.returncode != 0:
-            fetch = subprocess.run(["git", "fetch", "origin", "main", base_sha, head_sha], cwd=str(repo_root), capture_output=True, text=True, timeout=60, check=False, env=git_env)
-        if fetch.returncode != 0:
-            fetch_err = fetch.stderr.strip()[:250]
-            msg = f"PR #{pr_number} git fetch failed: {fetch_err}"
-            if _TRANSIENT_DISPATCH_ERROR_RE.search(fetch_err):
-                raise TransientOwnerReviewError(msg)
-            raise RuntimeError(msg)
-        main_res = subprocess.run(["git", "rev-parse", "--verify", "origin/main^{commit}"], cwd=str(repo_root), capture_output=True, text=True, timeout=15, check=False, env=git_env)
-        main_sha = (main_res.stdout or "").strip().lower()
-        if main_res.returncode != 0 or not _HEX40_RE.fullmatch(main_sha):
-            raise RuntimeError(f"PR #{pr_number} unable to resolve origin/main SHA in {repo_root}")
-        files = _gh_api_paginate_list(f"repos/{repo}/pulls/{pr_number}/files?per_page=100")
-        changed_files = [str(f["filename"]) for f in files if f.get("filename")]
-        plan = pr_preflight_cli.build_preflight_plan(repo=repo, repo_root=repo_root, pr_number=pr_number, base_sha=base_sha, head_sha=head_sha, changed_files=changed_files, pr_title=str(pr.get("title") or ""), release_branch=str(pr.get("baseRefName") or "release/preflight"), layer="2")
-    if not plan.get("prompts"):
-        return OwnerReviewOutcome(
-            status="passed",
-            summary="No impacted owners require Layer-2 review.",
-            verdict=VERDICT_APPROVE,
-            verdict_classification=VERDICT_CLASSIFICATION_APPROVED,
+def _classify_single_dispatch_result(
+    pr_number: int,
+    head_sha: str,
+    key: str,
+    res: Mapping[str, Any],
+) -> tuple[str | None, dict[str, Any] | None, str | None]:
+    """Classify one owner dispatch entry as (transient_error, bug_diagnostic, reject_summary)."""
+    if (res.get("returncode") != 0 or not res.get("validation_ok")) and _is_transient_dispatch_failure(res):
+        return (
+            f"PR #{pr_number} {key} dispatch failed: {res.get('validation_reason') or res.get('returncode')}",
+            None,
+            None,
         )
-    kw: dict[str, Any] = {"eval_cmd": eval_cmd, "expected_main_sha": main_sha, "timeout_seconds": resolve_owner_gate_dispatch_timeout()}
-    if stop_requested_fn is not None: kw["stop_requested_fn"] = stop_requested_fn
-    results = pr_preflight_cli.dispatch_preflight_prompts(plan, **kw)
+    owner_label = str(res.get("owner") or (key[6:] if key.startswith("owner_") else key)).strip().upper()
+    session_id = res.get("verified_conversation_id")
+    raw_verdict = res.get("verdict")
+    canon_verdict, _cls, verdict_is_bug = classify_verdict(raw_verdict)
+    if res.get("returncode") != 0 or not res.get("validation_ok") or res.get("is_bug") is True or verdict_is_bug:
+        reason = str(
+            res.get("validation_reason")
+            or (f"eval_cmd exited with status {res.get('returncode')}" if res.get("returncode") != 0 else f"invalid/unknown verdict {raw_verdict!r}")
+        )
+        diag = build_unknown_bug_diagnostic(
+            owner=owner_label,
+            pr_number=pr_number,
+            session_id=str(session_id) if session_id else None,
+            release_sha=head_sha,
+            phase="pr_owner_gate_dispatch",
+            reason=reason,
+            bug_code=str(res.get("bug_code") or "").strip() or None,
+        )
+        return None, diag, None
+    if canon_verdict == VERDICT_REJECT:
+        return None, None, f"{key}: REJECT ({res.get('summary') or res.get('validation_reason') or ''})"
+    return None, None, None
+
+
+def _evaluate_dispatch_results(
+    pr_number: int,
+    head_sha: str,
+    results: Mapping[str, Mapping[str, Any]],
+) -> OwnerReviewOutcome:
+    """Classify per-owner preflight dispatch results into a tri-state OwnerReviewOutcome."""
     if not results:
         msg = f"PR #{pr_number}: empty dispatch results"
         diag = build_unknown_bug_diagnostic(
@@ -482,33 +478,13 @@ def _default_run_owner_review(
     transient_errors: list[str] = []
     reject_summaries: list[str] = []
     for key, res in results.items():
-        if (res.get("returncode") != 0 or not res.get("validation_ok")) and _is_transient_dispatch_failure(res):
-            transient_errors.append(
-                f"PR #{pr_number} {key} dispatch failed: {res.get('validation_reason') or res.get('returncode')}"
-            )
-            continue
-        owner_label = str(res.get("owner") or (key[6:] if key.startswith("owner_") else key)).strip().upper()
-        session_id = res.get("verified_conversation_id")
-        raw_verdict = res.get("verdict")
-        canon_verdict, _cls, verdict_is_bug = classify_verdict(raw_verdict)
-        if res.get("returncode") != 0 or not res.get("validation_ok") or res.get("is_bug") is True or verdict_is_bug:
-            reason = str(
-                res.get("validation_reason")
-                or (f"eval_cmd exited with status {res.get('returncode')}" if res.get("returncode") != 0 else f"invalid/unknown verdict {raw_verdict!r}")
-            )
-            bug_diagnostics.append(
-                build_unknown_bug_diagnostic(
-                    owner=owner_label,
-                    pr_number=pr_number,
-                    session_id=str(session_id) if session_id else None,
-                    release_sha=head_sha,
-                    phase="pr_owner_gate_dispatch",
-                    reason=reason,
-                    bug_code=str(res.get("bug_code") or "").strip() or None,
-                )
-            )
-        elif canon_verdict == VERDICT_REJECT:
-            reject_summaries.append(f"{key}: REJECT ({res.get('summary') or res.get('validation_reason') or ''})")
+        t_err, diag, rej_sum = _classify_single_dispatch_result(pr_number, head_sha, key, res)
+        if t_err:
+            transient_errors.append(t_err)
+        elif diag:
+            bug_diagnostics.append(diag)
+        elif rej_sum:
+            reject_summaries.append(rej_sum)
     if bug_diagnostics:
         parts = [f"{d['owner'] or 'UNKNOWN'}[{d['bug_code']}]: {d['reason']}" for d in bug_diagnostics]
         msg = f"PR #{pr_number} owner review protocol BUG (verdict=UNKNOWN): {'; '.join(parts)}"
@@ -551,6 +527,50 @@ def _default_run_owner_review(
     )
 
 
+def _default_run_owner_review(
+    repo: str, pr: Mapping[str, Any], *, eval_cmd: str, repo_root: Path,
+    stop_requested_fn: Callable[[], bool] | None = None,
+) -> OwnerReviewOutcome:
+    if stop_requested_fn is not None and stop_requested_fn():
+        raise InterruptedError("stop requested before owner review")
+    if not (eval_cmd or "").strip():
+        raise RuntimeError("eval_cmd is not configured for owner gate dispatch")
+    pr_number = int(pr["number"])
+    base_sha = str(pr.get("baseRefOid") or "").strip().lower()
+    head_sha = str(pr.get("headRefOid") or "").strip().lower()
+    if not (_HEX40_RE.fullmatch(base_sha) and _HEX40_RE.fullmatch(head_sha)):
+        raise RuntimeError(f"PR #{pr_number} missing 40-hex base/head SHA")
+    git_env = build_github_git_env()
+    with managed_repo_lock(repo_root):
+        fetch = subprocess.run(["git", "fetch", "origin", "main", base_sha, f"refs/pull/{pr_number}/head"], cwd=str(repo_root), capture_output=True, text=True, timeout=60, check=False, env=git_env)
+        if fetch.returncode != 0:
+            fetch = subprocess.run(["git", "fetch", "origin", "main", base_sha, head_sha], cwd=str(repo_root), capture_output=True, text=True, timeout=60, check=False, env=git_env)
+        if fetch.returncode != 0:
+            fetch_err = fetch.stderr.strip()[:250]
+            msg = f"PR #{pr_number} git fetch failed: {fetch_err}"
+            if _TRANSIENT_DISPATCH_ERROR_RE.search(fetch_err):
+                raise TransientOwnerReviewError(msg)
+            raise RuntimeError(msg)
+        main_res = subprocess.run(["git", "rev-parse", "--verify", "origin/main^{commit}"], cwd=str(repo_root), capture_output=True, text=True, timeout=15, check=False, env=git_env)
+        main_sha = (main_res.stdout or "").strip().lower()
+        if main_res.returncode != 0 or not _HEX40_RE.fullmatch(main_sha):
+            raise RuntimeError(f"PR #{pr_number} unable to resolve origin/main SHA in {repo_root}")
+        files = _gh_api_paginate_list(f"repos/{repo}/pulls/{pr_number}/files?per_page=100")
+        changed_files = [str(f["filename"]) for f in files if f.get("filename")]
+        plan = pr_preflight_cli.build_preflight_plan(repo=repo, repo_root=repo_root, pr_number=pr_number, base_sha=base_sha, head_sha=head_sha, changed_files=changed_files, pr_title=str(pr.get("title") or ""), release_branch=str(pr.get("baseRefName") or "release/preflight"), layer="2")
+    if not plan.get("prompts"):
+        return OwnerReviewOutcome(
+            status="passed",
+            summary="No impacted owners require Layer-2 review.",
+            verdict=VERDICT_APPROVE,
+            verdict_classification=VERDICT_CLASSIFICATION_APPROVED,
+        )
+    kw: dict[str, Any] = {"eval_cmd": eval_cmd, "expected_main_sha": main_sha, "timeout_seconds": resolve_owner_gate_dispatch_timeout()}
+    if stop_requested_fn is not None: kw["stop_requested_fn"] = stop_requested_fn
+    results = pr_preflight_cli.dispatch_preflight_prompts(plan, **kw)
+    return _evaluate_dispatch_results(pr_number, head_sha, results)
+
+
 def _build_receipt_comment(run: int, head_sha: str, status: str, summary: str) -> str:
     receipt = format_owner_gate_receipt(run, head_sha, status)
     titles = {
@@ -587,6 +607,94 @@ def _safe_remove_retry_label(remove_retry_label_fn: Callable[[str, int], None], 
         print(f"[owner-gate] WARNING: PR #{pr_number} remove retry label failed safely: {exc}", file=sys.stderr)
 
 
+def _validate_owner_review_outcome(outcome: OwnerReviewOutcome, *, pr_number: int, head_sha: str) -> None:
+    """Enforce fail-closed tri-state invariants on a review outcome before posting any receipt."""
+    if outcome.status == "unknown_bug" or outcome.is_bug:
+        if outcome.status not in ("unknown_bug", "passed", "changes_requested"):
+            raise ValueError(f"Invalid owner review outcome status: {outcome.status!r}")
+        diags = outcome.bug_diagnostics or (
+            build_unknown_bug_diagnostic(
+                owner="", pr_number=pr_number, release_sha=head_sha, phase="pr_owner_gate",
+                reason=outcome.summary or "Owner review returned verdict=UNKNOWN", bug_code=outcome.bug_code or None,
+            ),
+        )
+        raise OwnerReviewProtocolBugError(
+            outcome.summary or f"PR #{pr_number} owner review returned verdict=UNKNOWN (bug)",
+            pr_number=pr_number, bug_diagnostics=diags, bug_code=outcome.bug_code or diags[0]["bug_code"],
+        )
+    if outcome.status not in ("passed", "changes_requested"):
+        raise ValueError(f"Invalid owner review outcome status: {outcome.status!r}")
+
+
+def _build_unexpected_error_action(*, pr_number: int, head_sha: str, exc: BaseException, run_number: int = 0) -> PRGateAction:
+    """Build a fail-closed ``action='error'`` PRGateAction carrying structured bug diagnostics."""
+    bug_code = classify_unknown_bug_code(str(exc), structured_code=getattr(exc, "bug_code", None))
+    diag = build_unknown_bug_diagnostic(
+        owner="", pr_number=pr_number, release_sha=head_sha, phase="pr_owner_gate", reason=str(exc), bug_code=bug_code,
+    )
+    return PRGateAction(
+        pr_number=pr_number, head_sha=head_sha, action="error", run_number=run_number, detail=str(exc),
+        verdict=VERDICT_UNKNOWN, verdict_classification=VERDICT_CLASSIFICATION_BUG, is_bug=True,
+        bug_code=bug_code, bug_diagnostics=(diag,),
+    )
+
+
+def _execute_owner_review_attempt(
+    *, repo: str, pr_number: int, head_sha: str, run_number: int, failure_run_number: int, success_action: str,
+    attempt_state_path: Path | None, invoke_review_fn: Callable[[], OwnerReviewOutcome],
+    post_comment_fn: Callable[[str, int, str], None],
+    rerun_pr_gate_fn: Callable[..., int],
+) -> tuple[PRGateAction, bool]:
+    """Reserve, execute, validate, and publish one Owner review attempt (shared by Run 1 and Run 2)."""
+    if not _try_reserve_attempt(attempt_state_path, repo, pr_number, run_number, head_sha):
+        return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="attempt_already_recorded", run_number=run_number), False
+    try:
+        outcome = invoke_review_fn()
+        _validate_owner_review_outcome(outcome, pr_number=pr_number, head_sha=head_sha)
+        comment_body = _build_receipt_comment(run_number, head_sha, outcome.status, outcome.summary)
+    except InterruptedError:
+        rolled_back = _release_reserved_attempt(attempt_state_path, repo, pr_number, run_number, head_sha)
+        if not rolled_back:
+            print(f"[owner-gate] WARNING: PR #{pr_number} run {run_number} interrupt rollback failed; attempt kept fail-closed", file=sys.stderr)
+        return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="stopped", run_number=failure_run_number), rolled_back
+    except OwnerReviewProtocolBugError as exc:
+        print(
+            f"[owner-gate] ERROR [PROTOCOL_BUG]: PR #{pr_number} run {run_number} verdict=UNKNOWN "
+            f"classification=bug bug_code={exc.bug_code} (attempt kept fail-closed): {exc} "
+            f"diagnostics={json.dumps(list(exc.bug_diagnostics), ensure_ascii=False)}",
+            file=sys.stderr,
+        )
+        return (
+            PRGateAction(
+                pr_number=pr_number, head_sha=head_sha, action="protocol_bug", run_number=failure_run_number,
+                status="unknown_bug", detail=str(exc), verdict=VERDICT_UNKNOWN,
+                verdict_classification=VERDICT_CLASSIFICATION_BUG, is_bug=True,
+                bug_code=exc.bug_code, bug_diagnostics=exc.bug_diagnostics,
+            ),
+            False,
+        )
+    except Exception as exc:
+        if _is_transient_owner_review_error(exc):
+            rolled_back = _release_reserved_attempt_on_transient_error(attempt_state_path, repo, pr_number, run_number, head_sha)
+            preserve_label = rolled_back
+            suffix = "transient attempt rolled back" if rolled_back else "transient rollback cap reached or release failed; attempt kept fail-closed"
+        else:
+            preserve_label = False
+            suffix = "non-transient error; attempt kept fail-closed"
+        print(f"[owner-gate] WARNING: PR #{pr_number} run {run_number} failed safely ({suffix}): {exc}", file=sys.stderr)
+        return _build_unexpected_error_action(pr_number=pr_number, head_sha=head_sha, exc=exc, run_number=failure_run_number), preserve_label
+    post_comment_fn(repo, pr_number, comment_body)
+    if outcome.status == "passed":
+        _safe_rerun_pr_gate(rerun_pr_gate_fn, repo, head_sha, pr_number)
+    return (
+        PRGateAction(
+            pr_number=pr_number, head_sha=head_sha, action=success_action, run_number=run_number,
+            status=outcome.status, verdict=outcome.verdict, verdict_classification=outcome.verdict_classification, is_bug=False,
+        ),
+        False,
+    )
+
+
 def evaluate_pr_owner_gate(
     repo: str, pr: Mapping[str, Any], *, comments: Sequence[Mapping[str, Any]], trusted_logins: frozenset[str],
     eval_cmd: str = "", repo_root: Path = Path(_REPO_ROOT), attempt_state_path: Path | None = None,
@@ -614,95 +722,12 @@ def evaluate_pr_owner_gate(
     latest = receipts[-1] if receipts else None
 
     if run_count == 0:
-        if not _try_reserve_attempt(attempt_state_path, repo, pr_number, 1, head_sha):
-            return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="attempt_already_recorded", run_number=1)
-        try:
-            outcome = _invoke_review()
-            if outcome.status == "unknown_bug" or outcome.is_bug:
-                if outcome.status not in ("unknown_bug", "passed", "changes_requested"):
-                    raise ValueError(f"Invalid owner review outcome status: {outcome.status!r}")
-                diags = outcome.bug_diagnostics or (
-                    build_unknown_bug_diagnostic(
-                        owner="",
-                        pr_number=pr_number,
-                        release_sha=head_sha,
-                        phase="pr_owner_gate",
-                        reason=outcome.summary or "Owner review returned verdict=UNKNOWN",
-                        bug_code=outcome.bug_code or None,
-                    ),
-                )
-                raise OwnerReviewProtocolBugError(
-                    outcome.summary or f"PR #{pr_number} owner review returned verdict=UNKNOWN (bug)",
-                    pr_number=pr_number,
-                    bug_diagnostics=diags,
-                    bug_code=outcome.bug_code or diags[0]["bug_code"],
-                )
-            if outcome.status not in ("passed", "changes_requested"):
-                raise ValueError(f"Invalid owner review outcome status: {outcome.status!r}")
-            comment_body = _build_receipt_comment(1, head_sha, outcome.status, outcome.summary)
-        except InterruptedError:
-            if not _release_reserved_attempt(attempt_state_path, repo, pr_number, 1, head_sha):
-                print(f"[owner-gate] WARNING: PR #{pr_number} run 1 interrupt rollback failed; attempt kept fail-closed", file=sys.stderr)
-            return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="stopped")
-        except OwnerReviewProtocolBugError as exc:
-            print(
-                f"[owner-gate] ERROR [PROTOCOL_BUG]: PR #{pr_number} run 1 verdict=UNKNOWN "
-                f"classification=bug bug_code={exc.bug_code} (attempt kept fail-closed): {exc} "
-                f"diagnostics={json.dumps(list(exc.bug_diagnostics), ensure_ascii=False)}",
-                file=sys.stderr,
-            )
-            return PRGateAction(
-                pr_number=pr_number,
-                head_sha=head_sha,
-                action="protocol_bug",
-                status="unknown_bug",
-                detail=str(exc),
-                verdict=VERDICT_UNKNOWN,
-                verdict_classification=VERDICT_CLASSIFICATION_BUG,
-                is_bug=True,
-                bug_code=exc.bug_code,
-                bug_diagnostics=exc.bug_diagnostics,
-            )
-        except Exception as exc:
-            if _is_transient_owner_review_error(exc):
-                rolled_back = _release_reserved_attempt_on_transient_error(attempt_state_path, repo, pr_number, 1, head_sha)
-                suffix = "transient attempt rolled back" if rolled_back else "transient rollback cap reached or release failed; attempt kept fail-closed"
-            else:
-                suffix = "non-transient error; attempt kept fail-closed"
-            print(f"[owner-gate] WARNING: PR #{pr_number} run 1 failed safely ({suffix}): {exc}", file=sys.stderr)
-            bug_code = classify_unknown_bug_code(str(exc))
-            diag = build_unknown_bug_diagnostic(
-                owner="",
-                pr_number=pr_number,
-                release_sha=head_sha,
-                phase="pr_owner_gate",
-                reason=str(exc),
-                bug_code=bug_code,
-            )
-            return PRGateAction(
-                pr_number=pr_number,
-                head_sha=head_sha,
-                action="error",
-                detail=str(exc),
-                verdict=VERDICT_UNKNOWN,
-                verdict_classification=VERDICT_CLASSIFICATION_BUG,
-                is_bug=True,
-                bug_code=bug_code,
-                bug_diagnostics=(diag,),
-            )
-        post_comment_fn(repo, pr_number, comment_body)
-        if outcome.status == "passed":
-            _safe_rerun_pr_gate(rerun_pr_gate_fn, repo, head_sha, pr_number)
-        return PRGateAction(
-            pr_number=pr_number,
-            head_sha=head_sha,
-            action="reviewed_run1",
-            run_number=1,
-            status=outcome.status,
-            verdict=outcome.verdict,
-            verdict_classification=outcome.verdict_classification,
-            is_bug=False,
+        action, _ = _execute_owner_review_attempt(
+            repo=repo, pr_number=pr_number, head_sha=head_sha, run_number=1, failure_run_number=0,
+            success_action="reviewed_run1", attempt_state_path=attempt_state_path,
+            invoke_review_fn=_invoke_review, post_comment_fn=post_comment_fn, rerun_pr_gate_fn=rerun_pr_gate_fn,
         )
+        return action
 
     assert latest is not None
     if latest.status in ("passed", "auto_bypassed"):
@@ -716,99 +741,12 @@ def evaluate_pr_owner_gate(
             return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="awaiting_explicit_retry", run_number=1, status=latest.status)
         preserve_retry_label = False
         try:
-            if not _try_reserve_attempt(attempt_state_path, repo, pr_number, 2, head_sha):
-                return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="attempt_already_recorded", run_number=2)
-            try:
-                outcome = _invoke_review()
-                if outcome.status == "unknown_bug" or outcome.is_bug:
-                    if outcome.status not in ("unknown_bug", "passed", "changes_requested"):
-                        raise ValueError(f"Invalid owner review outcome status: {outcome.status!r}")
-                    diags = outcome.bug_diagnostics or (
-                        build_unknown_bug_diagnostic(
-                            owner="",
-                            pr_number=pr_number,
-                            release_sha=head_sha,
-                            phase="pr_owner_gate",
-                            reason=outcome.summary or "Owner review returned verdict=UNKNOWN",
-                            bug_code=outcome.bug_code or None,
-                        ),
-                    )
-                    raise OwnerReviewProtocolBugError(
-                        outcome.summary or f"PR #{pr_number} owner review returned verdict=UNKNOWN (bug)",
-                        pr_number=pr_number,
-                        bug_diagnostics=diags,
-                        bug_code=outcome.bug_code or diags[0]["bug_code"],
-                    )
-                if outcome.status not in ("passed", "changes_requested"):
-                    raise ValueError(f"Invalid owner review outcome status: {outcome.status!r}")
-                comment_body = _build_receipt_comment(2, head_sha, outcome.status, outcome.summary)
-            except InterruptedError:
-                preserve_retry_label = _release_reserved_attempt(attempt_state_path, repo, pr_number, 2, head_sha)
-                if not preserve_retry_label:
-                    print(f"[owner-gate] WARNING: PR #{pr_number} run 2 interrupt rollback failed; attempt kept fail-closed", file=sys.stderr)
-                return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="stopped", run_number=1)
-            except OwnerReviewProtocolBugError as exc:
-                print(
-                    f"[owner-gate] ERROR [PROTOCOL_BUG]: PR #{pr_number} run 2 verdict=UNKNOWN "
-                    f"classification=bug bug_code={exc.bug_code} (attempt kept fail-closed): {exc} "
-                    f"diagnostics={json.dumps(list(exc.bug_diagnostics), ensure_ascii=False)}",
-                    file=sys.stderr,
-                )
-                return PRGateAction(
-                    pr_number=pr_number,
-                    head_sha=head_sha,
-                    action="protocol_bug",
-                    run_number=1,
-                    status="unknown_bug",
-                    detail=str(exc),
-                    verdict=VERDICT_UNKNOWN,
-                    verdict_classification=VERDICT_CLASSIFICATION_BUG,
-                    is_bug=True,
-                    bug_code=exc.bug_code,
-                    bug_diagnostics=exc.bug_diagnostics,
-                )
-            except Exception as exc:
-                if _is_transient_owner_review_error(exc):
-                    rolled_back = _release_reserved_attempt_on_transient_error(attempt_state_path, repo, pr_number, 2, head_sha)
-                    preserve_retry_label = rolled_back
-                    suffix = "transient attempt rolled back" if rolled_back else "transient rollback cap reached or release failed; attempt kept fail-closed"
-                else:
-                    suffix = "non-transient error; attempt kept fail-closed"
-                print(f"[owner-gate] WARNING: PR #{pr_number} run 2 failed safely ({suffix}): {exc}", file=sys.stderr)
-                bug_code = classify_unknown_bug_code(str(exc))
-                diag = build_unknown_bug_diagnostic(
-                    owner="",
-                    pr_number=pr_number,
-                    release_sha=head_sha,
-                    phase="pr_owner_gate",
-                    reason=str(exc),
-                    bug_code=bug_code,
-                )
-                return PRGateAction(
-                    pr_number=pr_number,
-                    head_sha=head_sha,
-                    action="error",
-                    run_number=1,
-                    detail=str(exc),
-                    verdict=VERDICT_UNKNOWN,
-                    verdict_classification=VERDICT_CLASSIFICATION_BUG,
-                    is_bug=True,
-                    bug_code=bug_code,
-                    bug_diagnostics=(diag,),
-                )
-            post_comment_fn(repo, pr_number, comment_body)
-            if outcome.status == "passed":
-                _safe_rerun_pr_gate(rerun_pr_gate_fn, repo, head_sha, pr_number)
-            return PRGateAction(
-                pr_number=pr_number,
-                head_sha=head_sha,
-                action="reviewed_run2",
-                run_number=2,
-                status=outcome.status,
-                verdict=outcome.verdict,
-                verdict_classification=outcome.verdict_classification,
-                is_bug=False,
+            action, preserve_retry_label = _execute_owner_review_attempt(
+                repo=repo, pr_number=pr_number, head_sha=head_sha, run_number=2, failure_run_number=1,
+                success_action="reviewed_run2", attempt_state_path=attempt_state_path,
+                invoke_review_fn=_invoke_review, post_comment_fn=post_comment_fn, rerun_pr_gate_fn=rerun_pr_gate_fn,
             )
+            return action
         finally:
             if not preserve_retry_label:
                 _safe_remove_retry_label(remove_retry_label_fn, repo, pr_number)
@@ -881,26 +819,10 @@ def scan_release_prs_for_owner_gate(
             comments = get_comments_fn(repo, pr_number)
         except Exception as exc:
             print(f"[owner-gate] WARNING: PR #{pr_number} unexpected error: {exc}", file=sys.stderr)
-            head_sha = str(pr.get("headRefOid") or "").lower()
-            bug_code = classify_unknown_bug_code(str(exc))
-            diag = build_unknown_bug_diagnostic(
-                owner="",
+            act = _build_unexpected_error_action(
                 pr_number=pr_number,
-                release_sha=head_sha,
-                phase="pr_owner_gate",
-                reason=str(exc),
-                bug_code=bug_code,
-            )
-            act = PRGateAction(
-                pr_number=pr_number,
-                head_sha=head_sha,
-                action="error",
-                detail=str(exc),
-                verdict=VERDICT_UNKNOWN,
-                verdict_classification=VERDICT_CLASSIFICATION_BUG,
-                is_bug=True,
-                bug_code=bug_code,
-                bug_diagnostics=(diag,),
+                head_sha=str(pr.get("headRefOid") or "").lower(),
+                exc=exc,
             )
             actions.append(act)
             if stop_requested_fn is not None and stop_requested_fn(): break
@@ -925,26 +847,10 @@ def scan_release_prs_for_owner_gate(
             )
         except Exception as exc:
             print(f"[owner-gate] WARNING: PR #{pr_number} unexpected error: {exc}", file=sys.stderr)
-            head_sha = str(pr.get("headRefOid") or "").lower()
-            bug_code = classify_unknown_bug_code(str(exc))
-            diag = build_unknown_bug_diagnostic(
-                owner="",
+            act = _build_unexpected_error_action(
                 pr_number=pr_number,
-                release_sha=head_sha,
-                phase="pr_owner_gate",
-                reason=str(exc),
-                bug_code=bug_code,
-            )
-            act = PRGateAction(
-                pr_number=pr_number,
-                head_sha=head_sha,
-                action="error",
-                detail=str(exc),
-                verdict=VERDICT_UNKNOWN,
-                verdict_classification=VERDICT_CLASSIFICATION_BUG,
-                is_bug=True,
-                bug_code=bug_code,
-                bug_diagnostics=(diag,),
+                head_sha=str(pr.get("headRefOid") or "").lower(),
+                exc=exc,
             )
         if pr_dispatched:
             dispatched += 1
