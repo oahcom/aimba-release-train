@@ -388,6 +388,7 @@ class TestOwnerGateStateMachineAndContracts(unittest.TestCase):
             _comment(gate.format_owner_gate_receipt(1, SHA_A, "changes_requested")),
             _comment(gate.format_owner_gate_receipt(2, SHA_B, "passed")),
         ]
+        rerun_run2_cap: list[int] = []
         act_run2_cap = gate.evaluate_pr_owner_gate(
             "oahcom/AiMemoryBrainArchitecture",
             _make_pr(4187, head_sha=SHA_C, labels=[gate.RETRY_LABEL]),
@@ -395,12 +396,16 @@ class TestOwnerGateStateMachineAndContracts(unittest.TestCase):
             attempt_state_path=Path(_td.name) / "attempts_5.json",
             run_owner_review_fn=lambda *_a, **_k: (ai_run2_cap.append(1), gate.OwnerReviewOutcome("passed"))[1],
             post_comment_fn=lambda _r, _n, b: posted_run2_cap.append(b),
-            rerun_pr_gate_fn=lambda *_a, **_k: 0,
+            rerun_pr_gate_fn=lambda *_a, **_k: (rerun_run2_cap.append(1), 0)[1],
             remove_retry_label_fn=lambda _r, n: removed_run2_cap.append(n),
         )
-        self.assertEqual(act_run2_cap.action, "attempt_already_recorded")
+        self.assertEqual(act_run2_cap.action, "auto_bypassed")
+        self.assertEqual(act_run2_cap.run_number, 2)
+        self.assertEqual(act_run2_cap.status, "auto_bypassed")
         self.assertEqual(ai_run2_cap, [])
-        self.assertEqual(posted_run2_cap, [])
+        self.assertEqual(len(posted_run2_cap), 1)
+        self.assertIn(f"run=2/2 head={SHA_C} status=auto_bypassed", posted_run2_cap[0])
+        self.assertEqual(rerun_run2_cap, [1])
         self.assertEqual(removed_run2_cap, [4187])
 
         ai_no_retry_cap: list[int] = []
