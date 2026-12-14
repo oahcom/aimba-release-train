@@ -163,7 +163,7 @@ raise SystemExit(0)
 def _create_real_cycle_worker(
     runner_dir: Path,
     *,
-    tx_path: Path,
+    lock_file: Path,
     ready_file: Path,
     pids_file: Path,
     resume_file: Path,
@@ -180,7 +180,13 @@ import sys
 import time
 from pathlib import Path
 
-TX_PATH = Path({str(tx_path)!r})
+CI_DIR = Path({str(REPO_ROOT / "scripts" / "ci")!r})
+if str(CI_DIR) not in sys.path:
+    sys.path.insert(0, str(CI_DIR))
+
+import release_train_locking
+
+LOCK_FILE = Path({str(lock_file)!r})
 READY_FILE = Path({str(ready_file)!r})
 PIDS_FILE = Path({str(pids_file)!r})
 RESUME_FILE = Path({str(resume_file)!r})
@@ -203,19 +209,22 @@ def _read_starttime(pid: int):
 
 def main() -> int:
     # Cycle 2: resume from persisted tx checkpoint.
-    if TX_PATH.is_file():
-        tx_data = json.loads(TX_PATH.read_text(encoding="utf-8"))
+    tx_data = release_train_locking._load_tx_checkpoint(LOCK_FILE)
+    if tx_data is not None:
+        if tx_data.get("target_sha") != MAIN_SHA:
+            raise RuntimeError(f"unexpected target_sha: {{tx_data.get('target_sha')!r}}")
         RESUME_FILE.write_text(
             json.dumps(
                 {{
                     "resumed_tx_id": tx_data.get("tx_id"),
                     "resumed_phase": tx_data.get("phase"),
+                    "resumed_target_sha": tx_data.get("target_sha"),
                     "resumed_by_pid": os.getpid(),
                 }}
             ),
             encoding="utf-8",
         )
-        TX_PATH.unlink()
+        release_train_locking._clear_tx_checkpoint(LOCK_FILE)
         summary = {{
             "status": "idle",
             "promoted": False,
@@ -249,20 +258,17 @@ def main() -> int:
     gg_line = gc1.stdout.readline().strip() if gc1.stdout else ""
     gg_pid = int(gg_line) if gg_line.isdigit() else None
 
-    # Persist atomic tx checkpoint representing an in-flight Phase 2 transaction.
-    tmp_tx = TX_PATH.with_suffix(".tmp")
-    tmp_tx.write_text(
-        json.dumps(
-            {{
-                "tx_id": TX_ID,
-                "phase": "phase2_in_progress",
-                "worker_pid": os.getpid(),
-                "worker_pgid": os.getpgid(0),
-            }}
-        ),
-        encoding="utf-8",
+    # Persist atomic tx checkpoint using production release_train_locking schema & fsync writer.
+    release_train_locking._write_tx_checkpoint(
+        LOCK_FILE,
+        {{
+            "tx_id": TX_ID,
+            "phase": "phase2_in_progress",
+            "target_sha": MAIN_SHA,
+            "worker_pid": os.getpid(),
+            "worker_pgid": os.getpgid(0),
+        }},
     )
-    os.replace(tmp_tx, TX_PATH)
 
     tracked = [
         {{"role": "child", "pid": os.getpid(), "pgid": os.getpgid(0), "starttime": _read_starttime(os.getpid())}},
@@ -323,7 +329,7 @@ def test_real_turbo_subprocess_sigterm_reclaims_pgroup_and_resumes_from_tx_check
 
     _create_real_cycle_worker(
         runner_dir,
-        tx_path=tx_path,
+        lock_file=lock_file,
         ready_file=ready_file,
         pids_file=pids_file,
         resume_file=resume_file,
@@ -415,6 +421,15 @@ def test_real_turbo_subprocess_sigterm_reclaims_pgroup_and_resumes_from_tx_check
             proc1.kill()
             proc1.wait(timeout=5.0)
         if not reclaimed_ok:
+            if not tracked_pids and pids_file.is_file():
+                try:
+                    loaded = json.loads(pids_file.read_text(encoding="utf-8"))
+                    if isinstance(loaded, list):
+                        tracked_pids = loaded
+                        if expected_pgid is None and tracked_pids:
+                            expected_pgid = int(tracked_pids[0]["pgid"])
+                except Exception:
+                    pass
             for entry in tracked_pids:
                 if _pid_still_same_instance(entry["pid"], entry["starttime"]):
                     try:
@@ -433,6 +448,7 @@ def test_real_turbo_subprocess_sigterm_reclaims_pgroup_and_resumes_from_tx_check
     persisted_tx = json.loads(tx_path.read_text(encoding="utf-8"))
     assert persisted_tx["tx_id"] == tx_id
     assert persisted_tx["phase"] == "phase2_in_progress"
+    assert persisted_tx["target_sha"] == main_sha
 
     # --- Process 2: fresh real release_train_turbo.py resumes from tx checkpoint and emits cycle_end ---
     proc2 = subprocess.run(
