@@ -26,16 +26,7 @@ try:
     from scripts.ci.release_train_split_config import SplitExecutionConfig, load_split_execution_config
     from scripts.ci.release_train_worktree_pool import CleanupWAL, resolve_pending_cleanup_dir
     from scripts.ci._release_train_integrated_conflict_guard import (
-        INTEGRATED_CONFLICT_ESCALATION_THRESHOLD,
-        NEEDS_OWNER_TRIAGE_LABEL,
-        _DEFAULT_INTEGRATED_CONFLICT_STATE_FILENAME,
-        _DEFAULT_PERSISTENT_STATE_DIR,
-        _conflict_detail_fingerprint,
-        _default_conflict_state_path,
         _eject_integrated_pr,
-        _escalate_repeated_integrated_conflict,
-        _invoke_integrated_eject,
-        _record_integrated_conflict_hit,
         _resolve_integrated_conflict_escalation_threshold,
     )
 except ImportError:  # pragma: no cover
@@ -44,16 +35,7 @@ except ImportError:  # pragma: no cover
     from release_train_split_config import SplitExecutionConfig, load_split_execution_config  # type: ignore[no-redef]
     from release_train_worktree_pool import CleanupWAL, resolve_pending_cleanup_dir  # type: ignore[no-redef]
     from _release_train_integrated_conflict_guard import (  # type: ignore[no-redef]
-        INTEGRATED_CONFLICT_ESCALATION_THRESHOLD,
-        NEEDS_OWNER_TRIAGE_LABEL,
-        _DEFAULT_INTEGRATED_CONFLICT_STATE_FILENAME,
-        _DEFAULT_PERSISTENT_STATE_DIR,
-        _conflict_detail_fingerprint,
-        _default_conflict_state_path,
         _eject_integrated_pr,
-        _escalate_repeated_integrated_conflict,
-        _invoke_integrated_eject,
-        _record_integrated_conflict_hit,
         _resolve_integrated_conflict_escalation_threshold,
     )
 
@@ -624,6 +606,7 @@ def _dispatch_ejected_item(
     gh: Any, item: Any, *, today_branch: str, surviving_nums: Set[int], integrated_nums: Set[int],
     main_sha: str = "", conflict_state_path: Optional[Path] = None,
     lock_file: Optional[Union[str, Path]] = None,
+    escalation_threshold: Optional[int] = None,
 ) -> Optional[int]:
     reason = f"{item.stage}: {item.reason}"
     if item.pr_number in surviving_nums:
@@ -635,6 +618,7 @@ def _dispatch_ejected_item(
         _eject_integrated_pr(
             gh, item.pr_number, today_branch, item.reason, reason, str(item.stage or ""),
             main_sha=main_sha, conflict_state_path=conflict_state_path, lock_file=lock_file,
+            escalation_threshold=escalation_threshold,
         )
     return None
 
@@ -645,12 +629,14 @@ def _process_ejected_items(
     main_sha: str = "", conflict_state_path: Optional[Path] = None,
     lock_file: Optional[Union[str, Path]] = None,
 ) -> List[int]:
+    escalation_threshold = _resolve_integrated_conflict_escalation_threshold()
     rejected_integrated_prs: List[int] = []
     for item in split_ejected:
         rejected_pr = _dispatch_ejected_item(
             gh, item, today_branch=today_branch,
             surviving_nums=surviving_nums, integrated_nums=integrated_nums,
             main_sha=main_sha, conflict_state_path=conflict_state_path, lock_file=lock_file,
+            escalation_threshold=escalation_threshold,
         )
         if rejected_pr is not None:
             rejected_integrated_prs.append(rejected_pr)

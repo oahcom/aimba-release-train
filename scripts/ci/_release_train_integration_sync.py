@@ -11,10 +11,16 @@ if _CI_DIR not in sys.path:
 
 try:
     from scripts.ci import _release_train_integration_helpers as _int_helpers
-    from scripts.ci._release_train_integrated_conflict_guard import _eject_integrated_pr
+    from scripts.ci._release_train_integrated_conflict_guard import (
+        _eject_integrated_pr,
+        _resolve_integrated_conflict_escalation_threshold,
+    )
 except ImportError:  # pragma: no cover
     import _release_train_integration_helpers as _int_helpers  # type: ignore[no-redef]
-    from _release_train_integrated_conflict_guard import _eject_integrated_pr  # type: ignore[no-redef]
+    from _release_train_integrated_conflict_guard import (  # type: ignore[no-redef]
+        _eject_integrated_pr,
+        _resolve_integrated_conflict_escalation_threshold,
+    )
 
 from release_train_git_utils import replay_verified_commits
 
@@ -198,6 +204,7 @@ def eject_replay_failures(
     lock_file: Optional[Union[str, Path]] = None,
 ) -> None:
     """Apply Phase 0 replay failures to GitHub PR state when a PR number exists."""
+    escalation_threshold = _resolve_integrated_conflict_escalation_threshold()
     for item in replay_ejections:
         pr_num = item.get("number")
         raw_reason = str(item.get("reason") or "replay_conflict")
@@ -223,6 +230,7 @@ def eject_replay_failures(
                     conflict_state_path=conflict_state_path,
                     lock_file=lock_file,
                     eject_message=f"Failed Phase 0 replay on {today_branch}: {raw_reason}{sha_suffix}",
+                    escalation_threshold=escalation_threshold,
                 )
                 continue
             if item.get("transient"):
@@ -246,6 +254,7 @@ def eject_replay_failures(
                 main_sha=main_sha,
                 conflict_state_path=conflict_state_path,
                 lock_file=lock_file,
+                escalation_threshold=escalation_threshold,
             )
             continue
         if item.get("transient"):
@@ -266,4 +275,5 @@ def eject_replay_failures(
             conflict_state_path=conflict_state_path,
             lock_file=lock_file,
             eject_message=f"Failed Phase 0 replay on {today_branch}: {raw_reason}",
+            escalation_threshold=escalation_threshold,
         )
