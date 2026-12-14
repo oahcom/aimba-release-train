@@ -300,15 +300,26 @@ _EN_FIRST_PERSON_REJECT_BODY_RE = (
     r"|['’](?:m|re)[ \t]+(?:(?:still|currently|hereby|formally|explicitly)[ \t]+)?"
     r"(?:unable[ \t]+to[ \t]+(?:explicitly[ \t]+)?approve|not[ \t]+approving|rejecting|vetoing|blocking|requesting[ \t]+changes))\b"
 )
-_EN_FIRST_PERSON_REJECT_RE = re.compile(rf"^{_EN_FIRST_PERSON_REJECT_BODY_RE}", re.IGNORECASE)
 _EN_FIRST_PERSON_REJECT_SEARCH_RE = re.compile(_EN_FIRST_PERSON_REJECT_BODY_RE, re.IGNORECASE)
+_EN_CANDIDATE_MODIFIER_RE = (
+    r"(?:(?:current|candidate|proposed|pending|target|above|incoming|latest|upcoming|active|new|final)[ \t]+)"
+)
+_EN_CANDIDATE_NOUN_SG_RE = (
+    r"(?:pr\b|pull[ \t]+request\b|release\b|change\b|patch\b|commit\b|merge\b|fix\b|diff\b|version\b|batch\b|candidate\b)"
+)
+_EN_CANDIDATE_NOUN_PL_RE = (
+    r"(?:prs\b|pull[ \t]+requests\b|releases\b|changes\b|patches\b|commits\b|merges\b|fixes\b|diffs\b|versions\b|batches\b|candidates\b)"
+)
 _EN_CANDIDATE_TARGET_RE = re.compile(
-    r"^[ \t]*(?:"
+    r"^[ \t]*(?:(?:merging|shipping|landing|releasing|accepting)[ \t]+)?"
+    r"(?:"
     r"$|[.!?;,。！？；，:：—–-]"
-    r"|(?:(?:this|the|that)[ \t]+)?(?:pr\b|pull[ \t]+request\b|release\b|change\b|patch\b|commit\b|merge\b|fix\b|diff\b|version\b|batch\b|candidate\b)"
-    r"|(?:these|those)[ \t]+(?:prs\b|pull[ \t]+requests\b|releases\b|changes\b|patches\b|commits\b|merges\b|fixes\b|diffs\b|versions\b|batches\b|candidates\b)"
+    rf"|(?:(?:this|the|that)[ \t]+)?{_EN_CANDIDATE_MODIFIER_RE}?{_EN_CANDIDATE_NOUN_SG_RE}"
+    rf"|(?:(?:any|all|either|neither)[ \t]+of[ \t]+)?(?:these|those)[ \t]+{_EN_CANDIDATE_MODIFIER_RE}?{_EN_CANDIDATE_NOUN_PL_RE}"
+    r"|(?:any|all|either|neither)[ \t]+of[ \t]+(?:these|those)(?=$|[\s.,;:!?。！？；，:：—–\-\)\）\]】])"
     r"|(?:this|that)(?=$|[\s.,;:!?。！？；，:：—–\-\)\）\]】])"
     r"|it\b|#\d+\b|as[- \t]+is\b|without\b|until\b|due[ \t]+to\b|because\b|now\b|yet\b"
+    r"|for[ \t]+(?:this|the|these|those|now)\b"
     r")",
     re.IGNORECASE,
 )
@@ -360,7 +371,6 @@ _ZH_FIRST_PERSON_REJECT_BODY_RE = (
     rf"(?:无法批准|无法通过|无法合入|{_ZH_EXPLICIT_REJECT_TOKENS_RE}|不批准|不通过"
     r"|拒绝[ \t]*(?:(?:此|该|本|此次|本次|当前)|pr\b|pull[ \t]+request\b|发布))"
 )
-_ZH_FIRST_PERSON_REJECT_RE = re.compile(rf"^{_ZH_FIRST_PERSON_REJECT_BODY_RE}", re.IGNORECASE)
 _ZH_FIRST_PERSON_REJECT_SEARCH_RE = re.compile(_ZH_FIRST_PERSON_REJECT_BODY_RE, re.IGNORECASE)
 _ZH_COORDINATE_CONJ_RE = re.compile(r"但是|但|不过|然而|因此|所以|故")
 _ZH_FIRST_PERSON_PREFIX_EXCLUDE_RE = re.compile(r"如果|倘若|假设|假如|例如|比如|举例|模拟")
@@ -511,8 +521,13 @@ def _has_en_meta_reporting_prefix(prefix: str) -> bool:
     """Check in O(N) time whether the active sentence prefix ends in a meta-reporting clause."""
     if not prefix:
         return False
-    last_sep = max(prefix.rfind("."), prefix.rfind("!"), prefix.rfind("?"), prefix.rfind(";"))
-    cur = prefix[last_sep + 1:].rstrip(" \t")
+    trimmed = prefix.rstrip(" \t")
+    if not trimmed:
+        return False
+    if not trimmed.endswith((":", "：", ",")) and trimmed[-4:].lower() != "that":
+        return False
+    last_sep = max(trimmed.rfind("."), trimmed.rfind("!"), trimmed.rfind("?"), trimmed.rfind(";"))
+    cur = trimmed[last_sep + 1:]
     if not cur:
         return False
     if cur.endswith((":", "：")):
@@ -537,28 +552,51 @@ def _is_en_fp_meta_exempt(prefix: str, tail: str, *, has_meta_prefix: bool = Fal
 def _clause_has_subject_rejection(
     clause: str, *, allow_subj_reject: bool = True, has_meta_prefix: bool = False
 ) -> bool:
-    m_en_fp = _EN_FIRST_PERSON_REJECT_RE.match(clause)
-    if m_en_fp is not None and not _is_en_fp_meta_exempt("", clause[m_en_fp.end():], has_meta_prefix=has_meta_prefix):
+    en_prev_end = 0
+    en_has_exclude_kw = False
+    for m_en in _EN_FIRST_PERSON_REJECT_SEARCH_RE.finditer(clause):
+        start, end = m_en.start(), m_en.end()
+        delta = clause[en_prev_end:start]
+        last_conj = None
+        for mc in _EN_COORDINATE_CONJ_RE.finditer(delta):
+            last_conj = mc
+        if last_conj is not None:
+            tail_prefix = delta[last_conj.end():]
+            en_has_exclude_kw = _EN_FIRST_PERSON_PREFIX_EXCLUDE_RE.search(tail_prefix) is not None
+        else:
+            tail_prefix = delta
+            if not en_has_exclude_kw:
+                en_has_exclude_kw = _EN_FIRST_PERSON_PREFIX_EXCLUDE_RE.search(delta) is not None
+        en_prev_end = end
+        prefix = clause[:start]
+        tail = clause[end:]
+        if _is_en_fp_meta_exempt(prefix, tail, has_meta_prefix=has_meta_prefix):
+            continue
+        if start == 0:
+            return True
+        trimmed_tail = tail_prefix.rstrip(" \t")
+        is_excluded = en_has_exclude_kw or (
+            _EN_FIRST_PERSON_COND_SUFFIX_RE.search(trimmed_tail) is not None
+            and _EN_EVEN_CONCESSIVE_SUFFIX_RE.search(trimmed_tail) is None
+        )
+        if not is_excluded:
+            return True
+    if _OWNER_SUBJECT_REJECT_RE.match(clause):
         return True
-    if m_en_fp is None:
-        m_en_fp_search = _EN_FIRST_PERSON_REJECT_SEARCH_RE.search(clause)
-        if m_en_fp_search is not None:
-            prefix = clause[:m_en_fp_search.start()]
-            if not _is_en_fp_meta_exempt(prefix, clause[m_en_fp_search.end():], has_meta_prefix=has_meta_prefix):
-                last_part = _EN_COORDINATE_CONJ_RE.split(prefix)[-1].rstrip(" \t")
-                is_excluded = _EN_FIRST_PERSON_PREFIX_EXCLUDE_RE.search(last_part) is not None or (
-                    _EN_FIRST_PERSON_COND_SUFFIX_RE.search(last_part) is not None
-                    and _EN_EVEN_CONCESSIVE_SUFFIX_RE.search(last_part) is None
-                )
-                if not is_excluded:
-                    return True
-    if _ZH_FIRST_PERSON_REJECT_RE.match(clause) or _OWNER_SUBJECT_REJECT_RE.match(clause):
-        return True
-    m_zh_fp_search = _ZH_FIRST_PERSON_REJECT_SEARCH_RE.search(clause)
-    if m_zh_fp_search is not None:
-        zh_prefix = clause[:m_zh_fp_search.start()]
-        zh_last_part = _ZH_COORDINATE_CONJ_RE.split(zh_prefix)[-1]
-        if _ZH_FIRST_PERSON_PREFIX_EXCLUDE_RE.search(zh_last_part) is None:
+    zh_prev_end = 0
+    zh_has_exclude = False
+    for m_zh in _ZH_FIRST_PERSON_REJECT_SEARCH_RE.finditer(clause):
+        start, end = m_zh.start(), m_zh.end()
+        delta = clause[zh_prev_end:start]
+        last_zh_conj = None
+        for mc in _ZH_COORDINATE_CONJ_RE.finditer(delta):
+            last_zh_conj = mc
+        if last_zh_conj is not None:
+            zh_has_exclude = _ZH_FIRST_PERSON_PREFIX_EXCLUDE_RE.search(delta[last_zh_conj.end():]) is not None
+        elif not zh_has_exclude:
+            zh_has_exclude = _ZH_FIRST_PERSON_PREFIX_EXCLUDE_RE.search(delta) is not None
+        zh_prev_end = end
+        if start == 0 or not zh_has_exclude:
             return True
     if allow_subj_reject:
         m_en_subj = _EN_SUBJECT_REJECT_RE.match(clause)
@@ -631,18 +669,92 @@ def _line_has_verdict_label_conflict(s: str) -> bool:
     return False
 
 
+def _unwrap_non_colon_backtick_spans(line: str) -> str:
+    """Replace colon-bearing inline code spans with space; unwrap other backticks in O(N) time."""
+    n = len(line)
+    runs: list[tuple[int, int]] = []
+    i = 0
+    while i < n:
+        if line[i] == "`":
+            j = i + 1
+            while j < n and line[j] == "`":
+                j += 1
+            runs.append((i, j - i))
+            i = j
+        else:
+            i += 1
+    if not runs:
+        return line
+    by_len: dict[int, list[int]] = {}
+    for idx, (_, length) in enumerate(runs):
+        by_len.setdefault(length, []).append(idx)
+    cursors: dict[int, int] = {length: 0 for length in by_len}
+    out: list[str] = []
+    pos = 0
+    r_idx = 0
+    num_runs = len(runs)
+    while r_idx < num_runs:
+        start, length = runs[r_idx]
+        if start < pos:
+            r_idx += 1
+            continue
+        out.append(line[pos:start])
+        indices = by_len[length]
+        cur = cursors[length]
+        while cur < len(indices) and indices[cur] <= r_idx:
+            cur += 1
+        cursors[length] = cur
+        if cur < len(indices):
+            close_idx = indices[cur]
+            close_start, close_len = runs[close_idx]
+            inner = line[start + length:close_start]
+            if ":" in inner or "：" in inner:
+                out.append(" ")
+            else:
+                out.append(inner.replace("`", ""))
+            pos = close_start + close_len
+            r_idx = close_idx + 1
+        else:
+            pos = start + length
+            r_idx += 1
+    if pos < n:
+        out.append(line[pos:])
+    return "".join(out)
+
+
+def _line_has_backtick_verdict_conflict(plain_line: str) -> bool:
+    """Detect backtick-formatted verdict lines while ignoring inline code literals in prose."""
+    s_raw, _ = _strip_outside_line_prefix_with_meta(plain_line, strip_emphasis=False)
+    if s_raw:
+        bare = s_raw.rstrip(" \t.!?;。！？；")
+        if len(bare) >= 2 and bare[0] == "`" and bare[-1] == "`":
+            if not _unwrap_non_colon_backtick_spans(bare).strip():
+                inner = _strip_markdown_emphasis(bare.replace("`", "")).strip(" \t")
+                inner_s, _ = _strip_outside_line_prefix_with_meta(inner, strip_emphasis=False)
+                if inner_s and (
+                    _LINE_LABEL_REJECT_RE.match(inner_s) or _LINE_BARE_STATUS_REJECT_RE.match(inner_s)
+                ):
+                    return True
+    unwrapped = _unwrap_non_colon_backtick_spans(plain_line)
+    if ":" not in unwrapped and "：" not in unwrapped:
+        return False
+    plain_bt = _strip_markdown_emphasis(unwrapped)
+    if _CONFLICT_LINE_PREFILTER_RE.search(plain_bt) is None:
+        return False
+    s_bt, _ = _strip_outside_line_prefix_with_meta(plain_bt, strip_emphasis=False)
+    return bool(s_bt and _line_has_verdict_label_conflict(s_bt))
+
+
 def _line_has_outside_rejection_conflict(line: str) -> bool:
     """Evaluate a single authoritative outside-block line with anchored O(N) rules."""
     if not line:
         return False
     plain_line = _strip_markdown_emphasis(line)
+    if "`" in plain_line and (":" in plain_line or "：" in plain_line):
+        if _line_has_backtick_verdict_conflict(plain_line):
+            return True
     if _CONFLICT_LINE_PREFILTER_RE.search(plain_line) is None:
         return False
-    if "`" in plain_line and (":" in plain_line or "：" in plain_line):
-        plain_bt = _strip_markdown_emphasis(plain_line.replace("`", ""))
-        s_bt, _ = _strip_outside_line_prefix_with_meta(plain_bt, strip_emphasis=False)
-        if s_bt and _line_has_verdict_label_conflict(s_bt):
-            return True
     s, has_q_prefix = _strip_outside_line_prefix_with_meta(plain_line, strip_emphasis=False)
     if not s:
         return False
@@ -708,10 +820,7 @@ def _has_outside_backtick_verdict_line_conflict(outside_text: str) -> bool:
     for line in norm.splitlines():
         if "`" not in line or (":" not in line and "：" not in line):
             continue
-        plain = _strip_markdown_emphasis(line.replace("`", ""))
-        if _CONFLICT_LINE_PREFILTER_RE.search(plain) is None:
-            continue
-        s, _ = _strip_outside_line_prefix_with_meta(plain, strip_emphasis=False)
-        if s and _line_has_verdict_label_conflict(s):
+        plain = _strip_markdown_emphasis(line)
+        if _line_has_backtick_verdict_conflict(plain):
             return True
     return False

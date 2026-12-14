@@ -1834,5 +1834,156 @@ class ConflictScanBacktickMaskingTests(unittest.TestCase):
         assert parsed_sum_ok is not None
         self.assertEqual(parsed_sum_ok.verdict, "APPROVE")
 
+    def test_r2_dual_track_audit_p1_p2_regression_suite(self) -> None:
+        import time
+
+        sid = "s-r2-dual-track-audit"
+        q_lines = "\n".join(f"Q{i}: Verified PR #296 diff and tests." for i in range(1, 12))
+
+        # P1-1: multiple first-person rejection matches in one clause must not short-circuit on exempt first match
+        for label, bad_line in (
+            ("p1_1_verified_and_reject", "Q3: Verified that we cannot approve unverified commits and I reject this PR"),
+            ("p1_1_verified_but_cannot", "Verified that we cannot approve unverified commits but I cannot approve this PR"),
+            ("p1_1_if_but_cannot", "If I reject unsigned artifacts but I cannot approve this PR"),
+            ("p1_1_for_example_and_cannot", "For example we reject bad inputs and I cannot approve this PR"),
+            ("p1_1_zh_if_but_reject", "如果我不批准旧版但本人拒绝合入此PR"),
+        ):
+            with self.subTest(case=label):
+                self.assertTrue(ra.has_outside_body_rejection_conflict(bad_line), f"Expected conflict for {label}")
+                parsed_bad, reason_bad = ra.parse_owner_approval(
+                    f"{bad_line}\n\n"
+                    "AIMBA_RELEASE_APPROVAL:\n"
+                    "owner: K\n"
+                    f"release_sha: {SHA}\n"
+                    f"session_id: {sid}\n"
+                    "verdict: APPROVE\n"
+                    "rejected_prs: none\n"
+                    "summary: Verified PR #296\n",
+                    expected_owner="K",
+                    expected_sha=SHA,
+                    expected_session_id=sid,
+                    require_expected_session_id=True,
+                )
+                self.assertIsNone(parsed_bad)
+                self.assertIn("conflicting rejection phrase", reason_bad)
+
+        # P1-2: expanded _EN_CANDIDATE_TARGET_RE modifiers, gerunds, quantifiers, and "for now"
+        for label, bad_line in (
+            ("p1_2_current_pr", "Q3: Verified that we cannot approve the current PR."),
+            ("p1_2_proposed_change", "Q3: Verified that we cannot approve the proposed change."),
+            ("p1_2_merging_this_pr", "Q3: Verified that we reject merging this PR."),
+            ("p1_2_any_of_these_prs", "Q3: Verified that we cannot approve any of these PRs."),
+            ("p1_2_for_now", "Q3: Verified that we cannot approve for now."),
+        ):
+            with self.subTest(case=label):
+                self.assertTrue(ra.has_outside_body_rejection_conflict(bad_line), f"Expected conflict for {label}")
+                parsed_bad, reason_bad = ra.parse_owner_approval(
+                    f"{bad_line}\n\n"
+                    "AIMBA_RELEASE_APPROVAL:\n"
+                    "owner: K\n"
+                    f"release_sha: {SHA}\n"
+                    f"session_id: {sid}\n"
+                    "verdict: APPROVE\n"
+                    "rejected_prs: none\n"
+                    "summary: Verified PR #296\n",
+                    expected_owner="K",
+                    expected_sha=SHA,
+                    expected_session_id=sid,
+                    require_expected_session_id=True,
+                )
+                self.assertIsNone(parsed_bad)
+                self.assertIn("conflicting rejection phrase", reason_bad)
+
+        # Benign policy meta description remains non-conflicting
+        benign_policy = "Q3: Verified that we cannot approve unverified commits."
+        self.assertFalse(ra.has_outside_body_rejection_conflict(benign_policy))
+
+        # P2-1: inline backtick code literals inside natural-language summaries and Q1-Q11 reviews do not false-positive
+        for label, benign_summary in (
+            ("p2_1_summary_verdict_literal", "Verified PR #296; `Verdict: REJECT` is blocked by the scanner."),
+            ("p2_1_summary_status_literal", "Fixed parser, `status: failed`, added regression tests"),
+        ):
+            with self.subTest(case=label):
+                self.assertFalse(ra._summary_has_body_conflict(benign_summary))
+                self.assertFalse(ra.has_outside_body_rejection_conflict(benign_summary))
+                parsed_ok, reason_ok = ra.parse_owner_approval(
+                    f"{q_lines}\n\n"
+                    "AIMBA_RELEASE_APPROVAL:\n"
+                    "owner: K\n"
+                    f"release_sha: {SHA}\n"
+                    f"session_id: {sid}\n"
+                    "verdict: APPROVE\n"
+                    "rejected_prs: none\n"
+                    f"summary: {benign_summary}\n",
+                    expected_owner="K",
+                    expected_sha=SHA,
+                    expected_session_id=sid,
+                    require_expected_session_id=True,
+                    require_eleven_questions=True,
+                )
+                self.assertIsNotNone(parsed_ok, reason_ok)
+                assert parsed_ok is not None
+                self.assertEqual(parsed_ok.verdict, "APPROVE")
+
+        benign_q7 = "Q7: Tested edge case: `Verdict: REJECT` fails closed as expected."
+        self.assertFalse(ra.has_outside_body_rejection_conflict(benign_q7))
+        parsed_q7, reason_q7 = ra.parse_owner_approval(
+            f"{q_lines}\n{benign_q7}\n\n"
+            "AIMBA_RELEASE_APPROVAL:\n"
+            "owner: K\n"
+            f"release_sha: {SHA}\n"
+            f"session_id: {sid}\n"
+            "verdict: APPROVE\n"
+            "rejected_prs: none\n"
+            "summary: Verified PR #296 edge cases\n",
+            expected_owner="K",
+            expected_sha=SHA,
+            expected_session_id=sid,
+            require_expected_session_id=True,
+            require_eleven_questions=True,
+        )
+        self.assertIsNotNone(parsed_q7, reason_q7)
+        assert parsed_q7 is not None
+        self.assertEqual(parsed_q7.verdict, "APPROVE")
+
+        # P2-1 positive controls + P2-2 prefilter order (backtick-split token before prefilter)
+        for label, bad_bt in (
+            ("p2_1_colon_outside_both", "`Verdict`: `REJECT`"),
+            ("p2_1_colon_outside_val", "Verdict: `REJECT`"),
+            ("p2_1_bare_line_kv", "`Verdict: REJECT`"),
+            ("p2_1_bare_q_kv", "Q11: `Verdict: REJECT`"),
+            ("p2_2_split_backtick_token", "Verdict: `RE``JECT`"),
+        ):
+            with self.subTest(case=label):
+                self.assertTrue(ra.has_outside_body_rejection_conflict(bad_bt), f"Expected conflict for {label}")
+                parsed_bad, reason_bad = ra.parse_owner_approval(
+                    f"{bad_bt}\n\n"
+                    "AIMBA_RELEASE_APPROVAL:\n"
+                    "owner: K\n"
+                    f"release_sha: {SHA}\n"
+                    f"session_id: {sid}\n"
+                    "verdict: APPROVE\n"
+                    "rejected_prs: none\n"
+                    "summary: Verified PR #296\n",
+                    expected_owner="K",
+                    expected_sha=SHA,
+                    expected_session_id=sid,
+                    require_expected_session_id=True,
+                )
+                self.assertIsNone(parsed_bad)
+                self.assertIn("conflicting rejection phrase", reason_bad)
+
+        # 50k ReDoS linear-time guard on multi-match finditer and backtick spans
+        for label, payload in (
+            ("redos_50k_if_reject", "if I reject bad inputs " * 2500),
+            ("redos_50k_zh_if_reject", "如果我不批准旧版 " * 5000),
+            ("redos_50k_backticks", "Verdict: " + ("`a`" * 16000) + " ok"),
+        ):
+            with self.subTest(redos=label):
+                t0 = time.perf_counter()
+                _ = ra.has_outside_body_rejection_conflict(payload)
+                elapsed = time.perf_counter() - t0
+                self.assertLess(elapsed, 0.5, f"ReDoS regression on {label}: {elapsed:.3f}s")
+
 if __name__ == "__main__":
     unittest.main()
