@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import inspect
 import re
+import shutil
 import sys
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -51,6 +53,26 @@ from release_train_promotion_isolation import (
     run_bisect_probe,
 )
 from release_train_selection import bisect_batch, format_release_notes
+try:
+    from scripts.ci._release_train_parallel_split import (
+        SpeculativeState,
+        load_batch_telemetry,
+        save_batch_telemetry,
+    )
+    from scripts.ci.gh_transient_retry import RateLimitExceededError
+    from scripts.ci.release_train_signal_guard import get_active_signal_guard
+    from scripts.ci.release_train_split_config import SplitExecutionConfig
+    from scripts.ci.release_train_worktree_pool import CleanupWAL, WorktreePool
+except ImportError:  # pragma: no cover
+    from _release_train_parallel_split import (  # type: ignore[no-redef]
+        SpeculativeState,
+        load_batch_telemetry,
+        save_batch_telemetry,
+    )
+    from gh_transient_retry import RateLimitExceededError  # type: ignore[no-redef]
+    from release_train_signal_guard import get_active_signal_guard  # type: ignore[no-redef]
+    from release_train_split_config import SplitExecutionConfig  # type: ignore[no-redef]
+    from release_train_worktree_pool import CleanupWAL, WorktreePool  # type: ignore[no-redef]
 
 
 class BaselineDriftError(RuntimeError):
@@ -263,11 +285,14 @@ def isolate_and_build_promotion_head(
     base_sha: str,
     staging_branch: str,
     repo_dir: str,
-    verify_candidate_ci: Callable[[str, Sequence[PromotionCandidate]], Tuple[bool, List[str]]],
+    verify_candidate_ci: Callable[..., Tuple[bool, List[str]]],
     batch_size: int = 4,
     exclude_refs: Sequence[str] = (),
     promoted_patch_ids: Optional[Set[str]] = None,
     convergence_ref: Optional[str] = None,
+    split_config: Optional[SplitExecutionConfig] = None,
+    wal: Optional[CleanupWAL] = None,
+    telemetry_path: Optional[Path] = None,
 ) -> Tuple[str, List[PromotionCandidate], List[IsolatedFailure]]:
     """Build a verified promotion head via chunked bisect_batch + replay_verified_commits.
 
@@ -295,10 +320,36 @@ def isolate_and_build_promotion_head(
     current_base = clean_base
     accepted: List[PromotionCandidate] = []
 
+    use_parallel_cfg = split_config is not None and split_config.speculative_mode != "serial_legacy"
+    telemetry = load_batch_telemetry(telemetry_path, split_config) if use_parallel_cfg and split_config is not None else None
+    spec_state: Optional[SpeculativeState] = None
+    max_lanes = 1
+    if use_parallel_cfg and split_config is not None and telemetry is not None:
+        rec_window, max_lanes = telemetry.recommended_window_and_lanes(split_config)
+        eff_window = min(batch_size, rec_window) if batch_size < rec_window else rec_window
+        spec_state = SpeculativeState(
+            current_window=max(1, eff_window),
+            min_window=min(split_config.speculative_min_batch_size, max(1, eff_window)),
+            max_window=max(split_config.promotion_batch_size, batch_size),
+            shrink_factor=split_config.speculative_shrink_factor,
+            mode=split_config.speculative_mode,
+        )
+
+    wt_pool: Optional[WorktreePool] = None
+    wt_root: Optional[Path] = None
+    if use_parallel_cfg and max_lanes > 1:
+        wt_root = Path(repo_dir).parent / f"wt-pool-{uuid.uuid4().hex[:8]}"
+        wt_pool = WorktreePool(repo_dir, wt_root, wal=wal, guard=get_active_signal_guard())
+
+    hit_throttle_or_timeout = False
+    completed_cleanly = False
     try:
         _checkout_reset_staging(repo_dir, staging_branch, clean_base)
-        for start in range(0, len(atomic_units), batch_size):
-            chunk_units = atomic_units[start : start + batch_size]
+        idx = 0
+        while idx < len(atomic_units):
+            step = spec_state.current_window if spec_state is not None else batch_size
+            chunk_units = atomic_units[idx : idx + max(1, step)]
+            idx += len(chunk_units)
             current_base, chunk_accepted, chunk_ejected = _run_chunk_bisect_and_verify(
                 chunk_units=chunk_units,
                 chunk_base=current_base,
@@ -310,13 +361,32 @@ def isolate_and_build_promotion_head(
                 verify_candidate_ci=verify_candidate_ci,
                 isolated_failure_cls=IsolatedFailure,
                 convergence_ref=convergence_ref,
+                split_config=split_config if use_parallel_cfg else None,
+                spec_state=spec_state,
+                worktree_pool=wt_pool,
+                max_lanes=max_lanes,
             )
             ejected.extend(chunk_ejected)
             accepted.extend(chunk_accepted)
-    except Exception:
+        completed_cleanly = True
+    except Exception as exc:
+        if isinstance(exc, (CIQueueTimeoutError, RateLimitExceededError)):
+            hit_throttle_or_timeout = True
         _rollback_staging_on_error(repo_dir, staging_branch, branch_ref, clean_base)
         raise
     finally:
+        if wt_pool is not None:
+            wt_pool.cleanup_all()
+        if wt_root is not None and wt_root.exists() and not wt_root.is_symlink():
+            shutil.rmtree(wt_root, ignore_errors=True)
+        if telemetry is not None and split_config is not None and (completed_cleanly or hit_throttle_or_timeout):
+            telemetry.record_outcome(
+                total_units=len(atomic_units),
+                failed_units=len(ejected),
+                hit_throttle_or_timeout=hit_throttle_or_timeout,
+                cfg=split_config,
+            )
+            save_batch_telemetry(telemetry_path, telemetry)
         _restore_checkout_and_delete_staging(
             repo_dir, staging_branch, branch_ref, original_ref, original_sha
         )
@@ -425,6 +495,8 @@ def promote_decoupled_batch(
     partial_batch: bool = False,
     sync_staging_ref: Optional[Callable[[str], Any]] = None,
     max_owner_reject_rounds: int = DEFAULT_MAX_OWNER_REJECT_ROUNDS,
+    split_config: Optional[SplitExecutionConfig] = None,
+    wal: Optional[CleanupWAL] = None,
 ) -> PromotionSplitResult:
     """Orchestrate decoupled promotion with HOL isolation, patch-id idempotency, and Phase 2 sync.
 
@@ -489,6 +561,7 @@ def promote_decoupled_batch(
             diagnostics=diagnostics,
         )
 
+    telemetry_path = lock_path.parent / "batch_telemetry.json" if split_config is not None else None
     target_sha, accepted_candidates, bisect_failures = isolate_and_build_promotion_head(
         verified,
         base_sha=main_before,
@@ -499,6 +572,9 @@ def promote_decoupled_batch(
         exclude_refs=exclude_refs,
         promoted_patch_ids=promoted_patch_ids,
         convergence_ref=today_snapshot_sha,
+        split_config=split_config,
+        wal=wal,
+        telemetry_path=telemetry_path,
     )
     all_ejected.extend(bisect_failures)
     if not accepted_candidates or target_sha == main_before:
