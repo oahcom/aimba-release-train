@@ -10,7 +10,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Collection, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 sys.modules.setdefault("release_train_git_utils", sys.modules[__name__])
 sys.modules.setdefault("scripts.ci.release_train_git_utils", sys.modules[__name__])
@@ -589,6 +589,7 @@ def replay_verified_commits(
     *,
     convergence_ref: Optional[str] = None,
     max_replayed: int = 0,
+    ejected_pr_numbers: Optional[Collection[int]] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Cherry-pick audited commits in order; isolate conflicts and keep later commits eligible."""
     replayed: List[Dict[str, Any]] = []
@@ -599,6 +600,21 @@ def replay_verified_commits(
     for item in verified:
         if max_replayed > 0 and len(replayed) >= max_replayed:
             break
+        attested_by = item.get("attested_by_pr")
+        if (
+            ejected_pr_numbers
+            and item.get("pr_number") is None
+            and isinstance(attested_by, int)
+            and not isinstance(attested_by, bool)
+            and attested_by in ejected_pr_numbers
+        ):
+            sha = _item_commit_sha(item)
+            print(
+                f"INFO: skipping bare commit {sha[:12] or '(unknown)'} "
+                f"attested by ejected PR #{attested_by}",
+                file=sys.stderr,
+            )
+            continue
         _replay_commit_into(item, run_git, replayed, ejected)
     if check_convergence and convergence_ref and replayed:
         replayed = _isolate_convergence_conflicts(

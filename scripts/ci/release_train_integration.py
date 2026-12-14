@@ -394,6 +394,7 @@ def audit_integrated_commits(
     """
     verified: List[Dict[str, Any]] = []
     unverified: List[Dict[str, Any]] = []
+    blocked_attestors: List[Dict[str, Any]] = []
     commit_order: Dict[str, int] = {}
 
     for idx, commit in enumerate(commits):
@@ -471,6 +472,7 @@ def audit_integrated_commits(
             record["pr_meta"] = meta
 
             if _has_blocking_label(meta) or _has_owner_reject_isolation_comment(meta):
+                blocked_attestors.append(record)
                 continue
 
             verify_meta = dict(meta) if isinstance(meta, Mapping) else meta
@@ -488,6 +490,7 @@ def audit_integrated_commits(
         repo_dir=repo_dir,
         commit_order=commit_order,
         append_verified_via_fn=_append_verified_via,
+        blocked_attestors=blocked_attestors,
     )
 
 
