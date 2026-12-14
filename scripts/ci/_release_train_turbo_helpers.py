@@ -466,6 +466,7 @@ def run_interruptible_subprocess(
     stop_requested_fn: Optional[Callable[[], bool]] = None,
     poll_interval: float = 0.25,
     grace_seconds: float = 2.0,
+    shutdown_deadline_fn: Optional[Callable[[], Optional[float]]] = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run argv in its own process group, aborting promptly via SIGTERM->SIGKILL on stop_requested_fn."""
     if stop_requested_fn is not None and stop_requested_fn():
@@ -491,8 +492,13 @@ def run_interruptible_subprocess(
                 first = False
     except BaseException:
         signal_process_group(proc, signal.SIGTERM)
+        wait_grace = max(0.05, float(grace_seconds))
+        if shutdown_deadline_fn is not None:
+            shared_deadline = shutdown_deadline_fn()
+            if shared_deadline is not None:
+                wait_grace = max(0.01, min(wait_grace, shared_deadline - time.monotonic()))
         try:
-            proc.wait(timeout=max(0.05, float(grace_seconds)))
+            proc.wait(timeout=wait_grace)
         except subprocess.TimeoutExpired:
             signal_process_group(proc, signal.SIGKILL)
             try:

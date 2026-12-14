@@ -2,9 +2,13 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
+import io
 import ipaddress
 import json
+import math
 import os
+import random
 import re
 import socket
 import sqlite3
@@ -26,11 +30,27 @@ if _CI_DIR not in sys.path:
 
 import release_approval as ra
 from release_train_eleven_questions import prompt_requires_eleven_questions
+from _release_train_http_deadline import (
+    _MAX_HTTP_ERROR_BODY_BYTES,
+    _SAFE_502_ERROR_CODES,
+    _SAFE_FAILOVER_RUNTIME_RE,
+    _TIMEOUT_TEXT_RE,
+    _has_safe_502_error_code,
+    _is_gemini_clients_busy_error,
+    _is_safe_failover_exception,
+    _read_http_error_body,
+    _read_response_with_deadline,
+    _set_response_socket_timeout,
+)
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 DEFAULT_GEMINI_BRIDGE_URLS = "http://127.0.0.1:3391,http://127.0.0.1:3392,http://127.0.0.1:3393"
 DEFAULT_GEMINI_TIMEOUT_MS = 420_000
 MAX_GEMINI_FAILOVER_BUDGET_MS = 840_000
+DEFAULT_GEMINI_BUSY_RETRIES = 2
+MAX_GEMINI_BUSY_RETRIES = 5
+DEFAULT_GEMINI_BUSY_BACKOFF_SECONDS = 15.0
+MAX_GEMINI_BUSY_BACKOFF_SECONDS = 120.0
 RECEIPTS_SUBDIR = "aimba-gemini-receipts"
 RECEIPTS_DB_NAME = "receipts.sqlite3"
 ARCHIVES_DIR_NAME = "archives"
@@ -55,26 +75,6 @@ _PROMPT_APPROVAL_OWNER_RE = re.compile(
 _PROMPT_APPROVAL_SHA_RE = re.compile(
     r"(?:^\s*release_sha\s*:\s*`?([0-9a-fA-F]{40})`?\b|Candidate\s+HEAD\s+SHA[^`\n]*`([0-9a-fA-F]{40})`)",
     re.IGNORECASE | re.MULTILINE,
-)
-_MAX_HTTP_ERROR_BODY_BYTES = 4096
-_SAFE_502_ERROR_CODES = frozenset({
-    "EXTENSION_DISCONNECTED",
-    "SEND_BUTTON_NOT_READY",
-    "TAB_NOT_FOUND",
-    "GEMINI_CLIENTS_BUSY",
-    "GEMINI_TASK_LIMIT",
-    "GEMINI_ERROR_BANNER",
-})
-_SAFE_FAILOVER_RUNTIME_RE = re.compile(
-    r"(?:\b(?:http\s*(?:error\s*)?(?:429|503)|503\s*:?\s*service\s+unavailable"
-    r"|connection\s+(?:refused|reset|aborted)|too\s+many\s+tasks|resource_exhausted"
-    r"|extension_disconnected|send_button_not_ready|tab_not_found"
-    r"|gemini_clients_busy|gemini_task_limit|gemini_error_banner)\b)",
-    re.IGNORECASE,
-)
-_TIMEOUT_TEXT_RE = re.compile(
-    r"\b(?:timed?\s*out|timeout|deadline\s+exceeded|gemini_reply_timeout|bridge_action_timeout)\b",
-    re.IGNORECASE,
 )
 _CHAT_URL_ID_RE = re.compile(r"/app/([0-9a-f]+)", re.IGNORECASE)
 
@@ -101,12 +101,7 @@ def _is_loopback_host(host: Optional[str]) -> bool:
 
 def parse_gemini_bridge_urls(env: Mapping[str, str]) -> List[str]:
     """Parse and strictly validate loopback-only HTTP Gemini bridge URLs (Fail-Closed)."""
-    raw = (
-        env.get("AIMBA_GEMINI_BRIDGE_URLS")
-        or env.get("GEMINI_BRIDGE_URLS")
-        or env.get("GEMINI_BRIDGE_URL")
-        or DEFAULT_GEMINI_BRIDGE_URLS
-    )
+    raw = env.get("AIMBA_GEMINI_BRIDGE_URLS") or env.get("GEMINI_BRIDGE_URLS") or env.get("GEMINI_BRIDGE_URL") or DEFAULT_GEMINI_BRIDGE_URLS
     entries = [p.strip().rstrip("/") for p in str(raw).split(",") if p.strip()]
     if not entries:
         raise RuntimeError("No Gemini bridge URLs configured")
@@ -140,6 +135,30 @@ def resolve_gemini_timeout_ms(env: Mapping[str, str]) -> int:
     ).strip()
     ms = int(raw) if raw.isdigit() else DEFAULT_GEMINI_TIMEOUT_MS
     return max(30_000, min(ms, MAX_GEMINI_FAILOVER_BUDGET_MS))
+
+
+def resolve_gemini_busy_retries(env: Mapping[str, str]) -> int:
+    raw = env.get("AIMBA_GEMINI_BUSY_RETRIES")
+    if raw is None or not str(raw).strip():
+        return DEFAULT_GEMINI_BUSY_RETRIES
+    try:
+        val = int(str(raw).strip())
+    except ValueError:
+        return DEFAULT_GEMINI_BUSY_RETRIES
+    return max(0, min(val, MAX_GEMINI_BUSY_RETRIES))
+
+
+def resolve_gemini_busy_backoff_seconds(env: Mapping[str, str]) -> float:
+    raw = env.get("AIMBA_GEMINI_BUSY_BACKOFF_SECONDS")
+    if raw is None or not str(raw).strip():
+        return DEFAULT_GEMINI_BUSY_BACKOFF_SECONDS
+    try:
+        val = float(str(raw).strip())
+    except ValueError:
+        return DEFAULT_GEMINI_BUSY_BACKOFF_SECONDS
+    if not math.isfinite(val) or val < 0.0:
+        return DEFAULT_GEMINI_BUSY_BACKOFF_SECONDS
+    return min(val, MAX_GEMINI_BUSY_BACKOFF_SECONDS)
 
 
 def probe_gemini_bridge_health(url: str, *, timeout: float = 2.5) -> Optional[Dict[str, Any]]:
@@ -297,88 +316,6 @@ def detect_transient_gemini_bridge_reply(
     return None
 
 
-def _read_http_error_body(exc: urllib.error.HTTPError) -> str:
-    """Read and cache a bounded (<=4KB) HTTP error body safely (compatible with mocked fp=None)."""
-    cached = getattr(exc, "_aimba_error_body", None)
-    if isinstance(cached, str):
-        return cached
-    body = ""
-    if getattr(exc, "fp", None) is not None:
-        try:
-            raw = exc.read(_MAX_HTTP_ERROR_BODY_BYTES)
-            if isinstance(raw, bytes):
-                body = raw.decode("utf-8", errors="replace")
-            elif isinstance(raw, str):
-                body = raw[:_MAX_HTTP_ERROR_BODY_BYTES]
-        except Exception:
-            body = ""
-        finally:
-            try:
-                exc.close()
-            except Exception:
-                pass
-    try:
-        setattr(exc, "_aimba_error_body", body)
-    except Exception:
-        pass
-    return body
-
-
-def _has_safe_502_error_code(body: str) -> bool:
-    """Return True ONLY when a 502 JSON body carries an exact allowlisted structured errorCode/code."""
-    text = (body or "").strip()
-    if not text:
-        return False
-    try:
-        parsed = json.loads(text)
-    except (ValueError, TypeError):
-        # Allow exact structured errorCode/code extraction ONLY when a JSON object was truncated at our 4KB read cap.
-        if len(body or "") >= _MAX_HTTP_ERROR_BODY_BYTES and text.startswith("{"):
-            code_m = re.search(r'(?:^|[{,])\s*"(?:errorCode|code)"\s*:\s*"([A-Za-z0-9_]+)"', text)
-            if code_m:
-                return code_m.group(1).strip().upper() in _SAFE_502_ERROR_CODES
-        return False
-    if not isinstance(parsed, Mapping):
-        return False
-    for key in ("errorCode", "code"):
-        val = parsed.get(key)
-        if isinstance(val, str):
-            raw_code = val.strip().upper()
-            if raw_code:
-                return raw_code in _SAFE_502_ERROR_CODES
-    return False
-
-
-def _is_safe_failover_exception(exc: BaseException) -> bool:
-    """Return True ONLY on definite pre-dispatch / explicit refusal (never timeout or ambiguous 502)."""
-    if isinstance(exc, (TimeoutError, socket.timeout)):
-        return False
-    if isinstance(exc, urllib.error.HTTPError):
-        body = _read_http_error_body(exc)
-        combined = f"{exc}\n{body}" if body else str(exc)
-        if exc.code == 504 or _TIMEOUT_TEXT_RE.search(combined):
-            return False
-        if exc.code in (429, 503):
-            return True
-        if exc.code == 502:
-            return _has_safe_502_error_code(body)
-        return False
-    if isinstance(exc, urllib.error.URLError):
-        if isinstance(exc.reason, (TimeoutError, socket.timeout)):
-            return False
-        if _TIMEOUT_TEXT_RE.search(f"{exc}\n{exc.reason}"):
-            return False
-        return isinstance(exc.reason, OSError)
-    if isinstance(exc, (ConnectionRefusedError, ConnectionResetError, ConnectionAbortedError, BrokenPipeError)):
-        return True
-    if isinstance(exc, RuntimeError):
-        msg = str(exc)
-        if _TIMEOUT_TEXT_RE.search(msg):
-            return False
-        return _SAFE_FAILOVER_RUNTIME_RE.search(msg) is not None
-    return False
-
-
 def _sanitize_gemini_model(raw_model: Any, default: str) -> str:
     first_line = next((ln.strip() for ln in str(raw_model or "").splitlines() if ln.strip()), "")
     cleaned = re.sub(r"\s*keyboard_arrow_down\s*$", "", first_line, flags=re.IGNORECASE).strip()
@@ -394,19 +331,41 @@ def _extract_bridge_chat_id(payload: Mapping[str, Any]) -> str:
 
 
 def post_gemini_bridge_send(
-    url: str, *, prompt: str, model: str = "Neon", mode: str = "task", timeout_ms: int = DEFAULT_GEMINI_TIMEOUT_MS,
+    url: str,
+    *,
+    prompt: str,
+    model: str = "Neon",
+    mode: str = "task",
+    timeout_ms: int = DEFAULT_GEMINI_TIMEOUT_MS,
+    socket_timeout_seconds: Optional[float] = None,
+    deadline_monotonic: Optional[float] = None,
+    clock_fn: Callable[[], float] = time.monotonic,
 ) -> Dict[str, Any]:
+    default_socket_timeout = (timeout_ms / 1000.0) + 30.0
+    effective_socket_timeout = default_socket_timeout
+    if socket_timeout_seconds is not None:
+        if float(socket_timeout_seconds) <= 0.0:
+            raise TimeoutError("Gemini bridge socket timeout budget exhausted")
+        effective_socket_timeout = min(effective_socket_timeout, float(socket_timeout_seconds))
+    abs_deadline = float(deadline_monotonic) if deadline_monotonic is not None else None
+    if abs_deadline is not None:
+        remaining = abs_deadline - clock_fn()
+        if remaining <= 0.0:
+            raise TimeoutError("Gemini bridge wall-clock deadline exhausted before send")
+        effective_socket_timeout = min(effective_socket_timeout, remaining)
     body = json.dumps(
         {"prompt": prompt, "mode": mode, "model": model, "newChat": True, "timeoutMs": timeout_ms},
         ensure_ascii=False,
     ).encode("utf-8")
     req = urllib.request.Request(f"{url}/send", data=body, headers={"Content-Type": "application/json"}, method="POST")
     try:
-        with _no_proxy_opener().open(req, timeout=(timeout_ms / 1000.0) + 30.0) as resp:
+        with _no_proxy_opener().open(req, timeout=effective_socket_timeout) as resp:
             status = getattr(resp, "status", 200)
-            raw = resp.read().decode("utf-8", errors="replace")
+            raw = _read_response_with_deadline(
+                resp, deadline_monotonic=abs_deadline, clock_fn=clock_fn,
+            ).decode("utf-8", errors="replace")
     except urllib.error.HTTPError as exc:
-        _read_http_error_body(exc)
+        _read_http_error_body(exc, deadline_monotonic=abs_deadline, clock_fn=clock_fn)
         raise
     if status != 200:
         raise RuntimeError(f"Gemini bridge /send returned HTTP {status}")
@@ -484,56 +443,76 @@ def _init_receipts_db(db_file: Path) -> sqlite3.Connection:
             if not already_ready:
                 con.execute("PRAGMA journal_mode=WAL")
                 con.execute(
-                    """CREATE TABLE IF NOT EXISTS gemini_owner_receipts (
-                    session_id TEXT PRIMARY KEY NOT NULL,
-                    prompt_text TEXT NOT NULL,
-                    prompt_sha256 TEXT NOT NULL,
-                    reply_sha256 TEXT NOT NULL,
-                    archive_path TEXT NOT NULL,
-                    archive_sha256 TEXT NOT NULL,
-                    archive_size INTEGER NOT NULL CHECK(archive_size > 0),
-                    provider TEXT NOT NULL DEFAULT 'gemini',
-                    model TEXT NOT NULL,
-                    mode TEXT NOT NULL,
-                    bridge_url TEXT NOT NULL,
-                    bridge_chat_id TEXT NOT NULL DEFAULT '',
-                    created_at TEXT NOT NULL
-                )"""
+                    """
+                    CREATE TABLE IF NOT EXISTS gemini_owner_receipts (
+                        session_id TEXT PRIMARY KEY NOT NULL,
+                        prompt_text TEXT NOT NULL,
+                        prompt_sha256 TEXT NOT NULL,
+                        reply_sha256 TEXT NOT NULL,
+                        archive_path TEXT NOT NULL,
+                        archive_sha256 TEXT NOT NULL,
+                        archive_size INTEGER NOT NULL CHECK(archive_size > 0),
+                        provider TEXT NOT NULL DEFAULT 'gemini',
+                        model TEXT NOT NULL,
+                        mode TEXT NOT NULL,
+                        bridge_url TEXT NOT NULL,
+                        bridge_chat_id TEXT NOT NULL DEFAULT '',
+                        created_at TEXT NOT NULL
+                    )
+                    """
                 )
                 con.execute(
-                    "CREATE TRIGGER IF NOT EXISTS trg_gemini_receipts_immutable "
-                    "BEFORE UPDATE ON gemini_owner_receipts "
-                    "BEGIN SELECT RAISE(ABORT, 'gemini receipt is immutable'); END"
+                    """
+                    CREATE TRIGGER IF NOT EXISTS trg_gemini_receipts_immutable
+                    BEFORE UPDATE ON gemini_owner_receipts
+                    BEGIN
+                        SELECT RAISE(ABORT, 'gemini receipt is immutable');
+                    END
+                    """
                 )
                 con.execute(
-                    "CREATE TRIGGER IF NOT EXISTS trg_gemini_receipts_no_delete "
-                    "BEFORE DELETE ON gemini_owner_receipts "
-                    "BEGIN SELECT RAISE(ABORT, 'gemini receipt cannot be deleted'); END"
+                    """
+                    CREATE TRIGGER IF NOT EXISTS trg_gemini_receipts_no_delete
+                    BEFORE DELETE ON gemini_owner_receipts
+                    BEGIN
+                        SELECT RAISE(ABORT, 'gemini receipt cannot be deleted');
+                    END
+                    """
                 )
                 con.execute(
-                    """CREATE TABLE IF NOT EXISTS gemini_pr_review_receipts (
-                    review_id TEXT PRIMARY KEY NOT NULL,
-                    repo TEXT NOT NULL,
-                    pr_number INTEGER NOT NULL CHECK(pr_number > 0),
-                    head_sha TEXT NOT NULL,
-                    reviewer_slot TEXT NOT NULL CHECK(reviewer_slot IN ('reviewer_1', 'reviewer_2')),
-                    prompt TEXT NOT NULL,
-                    prompt_sha256 TEXT NOT NULL,
-                    reply TEXT NOT NULL,
-                    reply_sha256 TEXT NOT NULL,
-                    created_at TEXT NOT NULL,
-                    receipt_hmac TEXT NOT NULL
-                )"""
+                    """
+                    CREATE TABLE IF NOT EXISTS gemini_pr_review_receipts (
+                        review_id TEXT PRIMARY KEY NOT NULL,
+                        repo TEXT NOT NULL,
+                        pr_number INTEGER NOT NULL CHECK(pr_number > 0),
+                        head_sha TEXT NOT NULL,
+                        reviewer_slot TEXT NOT NULL CHECK(reviewer_slot IN ('reviewer_1', 'reviewer_2')),
+                        prompt TEXT NOT NULL,
+                        prompt_sha256 TEXT NOT NULL,
+                        reply TEXT NOT NULL,
+                        reply_sha256 TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        receipt_hmac TEXT NOT NULL
+                    )
+                    """
                 )
                 con.execute(
-                    "CREATE TRIGGER IF NOT EXISTS trg_gemini_pr_review_receipts_immutable "
-                    "BEFORE UPDATE ON gemini_pr_review_receipts "
-                    "BEGIN SELECT RAISE(ABORT, 'gemini pr review receipt is immutable'); END"
+                    """
+                    CREATE TRIGGER IF NOT EXISTS trg_gemini_pr_review_receipts_immutable
+                    BEFORE UPDATE ON gemini_pr_review_receipts
+                    BEGIN
+                        SELECT RAISE(ABORT, 'gemini pr review receipt is immutable');
+                    END
+                    """
                 )
                 con.execute(
-                    "CREATE TRIGGER IF NOT EXISTS trg_gemini_pr_review_receipts_no_delete "
-                    "BEFORE DELETE ON gemini_pr_review_receipts "
-                    "BEGIN SELECT RAISE(ABORT, 'gemini pr review receipt cannot be deleted'); END"
+                    """
+                    CREATE TRIGGER IF NOT EXISTS trg_gemini_pr_review_receipts_no_delete
+                    BEFORE DELETE ON gemini_pr_review_receipts
+                    BEGIN
+                        SELECT RAISE(ABORT, 'gemini pr review receipt cannot be deleted');
+                    END
+                    """
                 )
                 con.commit()
                 _ensure_private_mode(db_file, 0o600)
@@ -552,11 +531,16 @@ def dispatch_gemini_bridge_with_receipt(
     probe_fn: Callable[[str], Optional[Dict[str, Any]]] = probe_gemini_bridge_health,
     send_fn: Callable[..., Dict[str, Any]] = post_gemini_bridge_send,
     clock_fn: Callable[[], float] = time.monotonic,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    jitter_fn: Callable[[float, float], float] = random.uniform,
+    abort_event: Optional[threading.Event] = None,
 ) -> Tuple[str, str, str]:
     """Dispatch single-turn Gemini Neon prompt via HA bridge with bounded failover & immutable receipt."""
     urls = parse_gemini_bridge_urls(env)
     healthy_nodes = _collect_unique_healthy_bridges(urls, probe_fn=probe_fn)
     timeout_ms = resolve_gemini_timeout_ms(env)
+    busy_retries = resolve_gemini_busy_retries(env)
+    busy_backoff_base = resolve_gemini_busy_backoff_seconds(env)
     model = (env.get("AIMBA_GEMINI_MODEL") or "Neon").strip() or "Neon"
     mode = (env.get("AIMBA_GEMINI_MODE") or "task").strip() or "task"
     session_id = str(uuid.uuid4())
@@ -567,22 +551,66 @@ def dispatch_gemini_bridge_with_receipt(
     reply = ""
     errors: List[str] = []
     tried_keys: Set[str] = set()
+    busy_round = 0
+    round_attempt_count = 0
+    round_all_busy = True
 
     while True:
+        if abort_event is not None and abort_event.is_set():
+            raise InterruptedError("stop requested during Gemini bridge dispatch")
         remaining_ms = int((deadline - clock_fn()) * 1000.0)
-        if errors and remaining_ms < 5_000:
+        if remaining_ms < 5_000:
             errors.append(f"failover wall-clock budget ({MAX_GEMINI_FAILOVER_BUDGET_MS}ms) exhausted")
             break
         reserved = _reserve_next_healthy_node(healthy_nodes, tried_keys)
         if reserved is None:
+            if round_attempt_count > 0 and round_all_busy and busy_round < busy_retries:
+                remaining_sec = deadline - clock_fn()
+                if remaining_sec <= 5.0:
+                    errors.append(f"failover wall-clock budget ({MAX_GEMINI_FAILOVER_BUDGET_MS}ms) exhausted")
+                    break
+                if busy_backoff_base > 0.0:
+                    jitter_factor = max(0.5, min(1.5, float(jitter_fn(0.75, 1.25))))
+                    raw_delay = busy_backoff_base * (busy_round + 1) * jitter_factor
+                    sleep_sec = min(raw_delay, max(0.0, remaining_sec - 5.0))
+                else:
+                    sleep_sec = 0.0
+                busy_round += 1
+                if abort_event is not None and abort_event.is_set():
+                    raise InterruptedError("stop requested before Gemini bridge 503 backoff")
+                if sleep_sec > 0.0:
+                    if abort_event is not None:
+                        if abort_event.wait(timeout=sleep_sec):
+                            raise InterruptedError("stop requested during Gemini bridge 503 backoff")
+                    else:
+                        sleep_fn(sleep_sec)
+                if (deadline - clock_fn()) <= 5.0:
+                    errors.append(f"failover wall-clock budget ({MAX_GEMINI_FAILOVER_BUDGET_MS}ms) exhausted")
+                    break
+                tried_keys.clear()
+                round_attempt_count = 0
+                round_all_busy = True
+                continue
             break
         candidate_url, node_key = reserved
-        attempt_timeout_ms = min(timeout_ms, max(5_000, remaining_ms))
+        attempt_timeout_ms = min(timeout_ms, remaining_ms)
         try:
             try:
-                cand_payload = send_fn(
-                    candidate_url, prompt=prompt, model=model, mode=mode, timeout_ms=attempt_timeout_ms
-                )
+                send_kw: Dict[str, Any] = {
+                    "prompt": prompt, "model": model, "mode": mode, "timeout_ms": attempt_timeout_ms,
+                }
+                try:
+                    send_params = inspect.signature(send_fn).parameters
+                    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in send_params.values())
+                    if "socket_timeout_seconds" in send_params or has_var_kw:
+                        send_kw["socket_timeout_seconds"] = remaining_ms / 1000.0
+                    if "deadline_monotonic" in send_params or has_var_kw:
+                        send_kw["deadline_monotonic"] = deadline
+                    if clock_fn is not time.monotonic and ("clock_fn" in send_params or has_var_kw):
+                        send_kw["clock_fn"] = clock_fn
+                except (TypeError, ValueError):
+                    pass
+                cand_payload = send_fn(candidate_url, **send_kw)
             except Exception as exc:
                 err_body = _read_http_error_body(exc) if isinstance(exc, urllib.error.HTTPError) else ""
                 body_preview = " ".join(err_body.split())[:240]
@@ -602,6 +630,9 @@ def dispatch_gemini_bridge_with_receipt(
                     raise RuntimeError(
                         f"Gemini bridge non-failover error on {candidate_url}: {type(exc).__name__}: {err_detail}"
                     ) from exc
+                round_attempt_count += 1
+                if not _is_gemini_clients_busy_error(exc):
+                    round_all_busy = False
                 errors.append(f"{candidate_url}: {type(exc).__name__}: {err_detail}")
                 continue
             cand_reply = str(cand_payload["reply"])
@@ -609,6 +640,8 @@ def dispatch_gemini_bridge_with_receipt(
                 cand_reply, prompt=prompt, expected_session_id=session_id
             )
             if bad_reason is not None:
+                round_attempt_count += 1
+                round_all_busy = False
                 errors.append(f"{candidate_url}: {bad_reason}")
                 continue
             chosen = candidate_url
