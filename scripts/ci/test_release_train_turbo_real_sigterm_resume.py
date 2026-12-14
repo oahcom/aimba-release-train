@@ -10,95 +10,40 @@ Zero pure mocks:
 """
 from __future__ import annotations
 
-import fcntl
-import json
 import os
 import signal
 import subprocess
 import sys
 import tempfile
-import textwrap
-import time
 import unittest
 from pathlib import Path
-from typing import Any
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _CI_DIR = Path(__file__).resolve().parent
 if str(_CI_DIR) not in sys.path:
     sys.path.insert(0, str(_CI_DIR))
 
+from _sigterm_subprocess_test_helpers import (  # noqa: E402
+    assert_pgid_dead as _assert_pgid_dead,
+    assert_pid_dead as _assert_pid_dead,
+    build_turbo_test_env as _build_turbo_test_env,
+    is_flock_held as _is_flock_held,
+    kill_process_group_quietly as _kill_process_group_quietly,
+    wait_for_json as _wait_for_json,
+    write_script as _write_script,
+)
 from release_train_status import tx_checkpoint_path_for_lock  # noqa: E402
 
 
-def _wait_for_json(path: Path, *, timeout: float = 10.0) -> dict[str, Any]:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if path.is_file():
-            try:
-                data = json.loads(path.read_text(encoding="utf-8"))
-                if isinstance(data, dict):
-                    return data
-            except (OSError, json.JSONDecodeError):
-                pass
-        time.sleep(0.03)
-    raise AssertionError(f"timed out waiting for valid JSON at {path}")
-
-
-def _assert_pid_dead(pid: int, *, timeout: float = 5.0) -> None:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return
-        except PermissionError:
-            return
-        time.sleep(0.03)
-    raise AssertionError(f"leaked live process detected: pid={pid}")
-
-
-def _assert_pgid_dead(pgid: int, *, timeout: float = 5.0) -> None:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        try:
-            os.killpg(pgid, 0)
-        except ProcessLookupError:
-            return
-        except PermissionError:
-            return
-        time.sleep(0.03)
-    raise AssertionError(f"leaked live process group detected: pgid={pgid}")
-
-
-def _is_flock_held(lock_path: Path) -> bool:
-    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
-    try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return True
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        return False
-    finally:
-        os.close(fd)
-
-
 def _turbo_env() -> dict[str, str]:
-    env = dict(os.environ)
-    env["PYTHONPATH"] = f"{_REPO_ROOT}{os.pathsep}{_CI_DIR}"
-    env["AIMBA_TURBO_IDLE_POLL_SECONDS"] = "0.1"
-    env["AIMBA_TURBO_PERMANENT_POLL_SECONDS"] = "0.1"
-    env["AIMBA_TURBO_TRANSIENT_BASE_SECONDS"] = "0.1"
-    env["AIMBA_TURBO_TRANSIENT_MAX_SECONDS"] = "1.0"
-    env["AIMBA_TURBO_DIGEST_WAIT_TIMEOUT_SECONDS"] = "1"
-    env["AIMBA_TURBO_STOP_GRACE_SECONDS"] = "5.0"
-    return env
-
-
-def _write_script(path: Path, body: str) -> Path:
-    path.write_text(textwrap.dedent(body).lstrip("\n"), encoding="utf-8")
-    return path
+    return _build_turbo_test_env(
+        _REPO_ROOT,
+        ci_dir=_CI_DIR,
+        extra={
+            "AIMBA_TURBO_DIGEST_WAIT_TIMEOUT_SECONDS": "1",
+            "AIMBA_TURBO_STOP_GRACE_SECONDS": "5.0",
+        },
+    )
 
 
 class TestTurboRealSigtermAndResume(unittest.TestCase):
@@ -109,18 +54,7 @@ class TestTurboRealSigtermAndResume(unittest.TestCase):
 
     def tearDown(self) -> None:
         for proc in self._spawned_procs:
-            if proc.poll() is None:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except OSError:
-                    try:
-                        proc.kill()
-                    except OSError:
-                        pass
-                try:
-                    proc.wait(timeout=3.0)
-                except subprocess.TimeoutExpired:
-                    pass
+            _kill_process_group_quietly(proc)
         self._td.cleanup()
 
     def _spawn_turbo_proc(self, script: Path, *args: str) -> subprocess.Popen[str]:

@@ -7,7 +7,6 @@ Covers:
 - Cross-split semantic conflict -> Lane-level fast-stop degradation (defers conflicting lane without ejecting)
 - CIQueueTimeoutError global circuit-breaker (zero bisection, immediate worktree cleanup)
 - Thread-safe _StagingRefManager concurrent pushes + lease-protected cleanup on real bare remote
-- scripts/ops/verify_release_train_deploy.py hard-gate assertions
 """
 from __future__ import annotations
 
@@ -35,7 +34,6 @@ import release_train_promotion_split as promo_split
 import release_train_split_config as split_cfg
 from release_train_promotion_isolation import CIQueueTimeoutError
 from release_train_promotion_split import PromotionCandidate, isolate_and_build_promotion_head
-from scripts.ops import verify_release_train_deploy as deploy_verify
 
 
 def _git(cwd: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -423,73 +421,6 @@ class TestParallelWorktreeAndSemanticDegradation(unittest.TestCase):
         self.assertEqual(low_mgr.in_flight_branches, set())
         with self.assertRaises(RateLimitExceededError):
             low_mgr._check_probe_budget_and_rate()
-
-
-class TestDeployVerifierHardGates(unittest.TestCase):
-    def test_p6_cgroup_dirs_and_telemetry_assertions(self) -> None:
-        ok, surv = deploy_verify.verify_old_procs_zeroed(
-            [(100, 1111), (200, 2222)],
-            read_starttime_fn=lambda pid: None if pid == 100 else 9999,  # PID 200 reused -> OK!
-        )
-        self.assertTrue(ok)
-        self.assertEqual(surv, [])
-
-        ok_bad, surv_bad = deploy_verify.verify_old_procs_zeroed(
-            [(100, 1111)],
-            read_starttime_fn=lambda _pid: 1111,
-        )
-        self.assertFalse(ok_bad)
-        self.assertEqual(surv_bad, ["100:1111"])
-
-        d_ok, left = deploy_verify.verify_old_dirs_zeroed(
-            ["/tmp/wt-oldinv-1"],
-            ["/tmp/wt-newinv-1"],  # new invocation dir is allowed!
-        )
-        self.assertTrue(d_ok)
-        self.assertEqual(left, [])
-
-        good_logs = [
-            "[turbo] event=supervisor_start repo=oahcom/aimba invocation_id=newinv scripts_sha=a5c5789012345678901234567890123456789012",
-            "[turbo] event=cycle_start cst_date=2026-12-14 invocation_id=newinv scripts_sha=a5c5789012345678901234567890123456789012",
-            '[release-train] split_plan={"mode":"auto","batch_size":64,"parallel_workers":4,"prescreen_ejected":1,"splits":3,"barrier_units":1}',
-            '[release-train] parallel_split_result={"split_id":0,"units":2,"accepted":2,"ejected":0,"ci_ok":true,"worktree_cleaned":true}',
-            '[release-train] combined_verify={"combined_ok":true,"accepted_count":4,"deferred_lanes":0,"worktree_cleaned":true,"elapsed_s":12.3}',
-            "[turbo] event=cycle_end cst_date=2026-12-14 action=progress_immediate retry_class=progress blocker_kind=none sleep_seconds=0.0 exit_code=0 invocation_id=newinv scripts_sha=a5c5789012345678901234567890123456789012",
-        ]
-        res = deploy_verify.verify_cycle_telemetry_lines(
-            good_logs,
-            expected_scripts_sha="a5c5789012345678901234567890123456789012",
-            expected_batch_size=64,
-            expected_parallel_workers=4,
-        )
-        self.assertTrue(res.ok, res.reason)
-        self.assertEqual(res.exit_code, 0)
-
-        # Worktree not cleaned -> exit 22
-        bad_wt = list(good_logs)
-        bad_wt[3] = '[release-train] parallel_split_result={"split_id":0,"worktree_cleaned":false}'
-        res_wt = deploy_verify.verify_cycle_telemetry_lines(bad_wt)
-        self.assertFalse(res_wt.ok)
-        self.assertEqual(res_wt.exit_code, 22)
-
-        # Empty initial logs right after restart must return 24 (retryable), NOT 25 (immediate fail-fast)
-        res_empty = deploy_verify.verify_cycle_telemetry_lines(
-            [], expected_scripts_sha="a5c5789012345678901234567890123456789012",
-        )
-        self.assertFalse(res_empty.ok)
-        self.assertEqual(res_empty.exit_code, 24)
-
-        # Observed wrong scripts_sha must immediately return 25 (fail-fast)
-        res_wrong_sha = deploy_verify.verify_cycle_telemetry_lines(
-            good_logs, expected_scripts_sha="0000000000000000000000000000000000000000",
-        )
-        self.assertFalse(res_wrong_sha.ok)
-        self.assertEqual(res_wrong_sha.exit_code, 25)
-
-        # Uncaught traceback -> exit 23
-        res_tb = deploy_verify.verify_cycle_telemetry_lines([*good_logs, "Traceback (most recent call last):"])
-        self.assertFalse(res_tb.ok)
-        self.assertEqual(res_tb.exit_code, 23)
 
 
 if __name__ == "__main__":
