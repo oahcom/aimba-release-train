@@ -403,17 +403,18 @@ def _extract_verified_pr_body(
     item: Mapping[str, Any],
     item_sha: str,
 ) -> str:
-    """Return PR body only when bound to a verified SHA-256 digest (and head_sha if present)."""
+    """Return PR body only when bound to an independent review_evidence digest and head SHA."""
     pr_meta = item.get("pr_meta")
     if not isinstance(pr_meta, Mapping):
         return ""
     body = str(pr_meta.get("body") or "")
     if not body:
         return ""
+    review_evidence = item.get("review_evidence")
+    if not isinstance(review_evidence, Mapping):
+        return ""
     verified_digest = str(
-        pr_meta.get("verified_pr_body_sha256")
-        or item.get("verified_pr_body_sha256")
-        or ""
+        review_evidence.get("verified_pr_body_sha256") or ""
     ).strip().lower()
     if not re.fullmatch(r"[0-9a-f]{64}", verified_digest):
         return ""
@@ -421,11 +422,17 @@ def _extract_verified_pr_body(
     if actual_digest != verified_digest:
         return ""
     verified_head = str(
-        pr_meta.get("verified_head_sha")
-        or item.get("verified_head_sha")
-        or ""
+        review_evidence.get("verified_head_sha") or ""
     ).strip().lower()
-    if verified_head and item_sha and verified_head != item_sha.lower():
+    if not re.fullmatch(r"[0-9a-f]{40}", verified_head):
+        return ""
+    head_ref_oid = str(pr_meta.get("headRefOid") or "").strip().lower()
+    if head_ref_oid and verified_head != head_ref_oid:
+        return ""
+    norm_item_sha = item_sha.strip().lower()
+    if norm_item_sha and verified_head != norm_item_sha:
+        return ""
+    if not head_ref_oid and not norm_item_sha:
         return ""
     return body
 
@@ -435,7 +442,12 @@ def _extract_superseded_commit_refs(
     run_git: Optional[Callable[[Sequence[str]], Any]] = None,
 ) -> Tuple[str, ...]:
     refs: List[str] = []
-    raw_list = item.get("supersedes_commits")
+    review_evidence = item.get("review_evidence")
+    raw_list = (
+        review_evidence.get("supersedes_commits")
+        if isinstance(review_evidence, Mapping)
+        else None
+    )
     if isinstance(raw_list, Sequence) and not isinstance(raw_list, (str, bytes, bytearray)):
         for entry in raw_list:
             token = str(entry or "").strip().lower()
