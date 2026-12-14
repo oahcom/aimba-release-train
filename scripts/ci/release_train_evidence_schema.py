@@ -576,7 +576,7 @@ _VERDICT_KEY_PREFIX_RE = _RC(
     _I,
 )
 _DOMAIN_REJECTED_SUFFIX_RE = _RC(
-    r"^(?:[ \t]*(?:与|和|/|or|and)[ \t]*consolidated|[ \t]+(?:state|status|lifecycle|variant|enum|状态|状态机)(?=$|[^A-Za-z]))",
+    r"^(?:[ \t]*(?:与|和|/|or|and)[ \t]*consolidated|[ \t]+(?:state|status|lifecycle|variant|enum|fail[- \t]+closed|状态|状态机)(?=$|[^A-Za-z]))",
     _I,
 )
 
