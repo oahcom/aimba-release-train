@@ -1,17 +1,173 @@
 #!/usr/bin/env python3
-"""Linear-time outside-body rejection conflict scanner for owner approvals.
+"""Linear-time outside-body rejection conflict scanner and normalizer for owner approvals.
 
 Extracted from `scripts/ci/_release_approval_verdict.py` to keep both modules
-well below maintainability line caps while preserving the full re-export
-contract from `_release_approval_verdict.py`.
+concise and well below maintainability line caps while preserving the full
+re-export contract from `_release_approval_verdict.py`.
 """
 
 from __future__ import annotations
 
 import re
+import unicodedata
+from typing import Any
 
-_REJECT_VERDICT_TOKENS_RE = r"REJECT(?:ED)?|ACCEPT_WITH_CHANGES|CHANGES_REQUESTED|REQUEST_CHANGES"
-_REJECT_STATUS_EXTENDED_TOKENS_RE = rf"{_REJECT_VERDICT_TOKENS_RE}|BLOCK(?:ED)?|FAIL(?:ED)?"
+try:
+    from scripts.ci.release_train_eleven_questions import (
+        _LINE_BREAK_RE,
+        _find_html_tag_end,
+        strip_code_for_conflict_scan,
+    )
+except ImportError:
+    from release_train_eleven_questions import (  # type: ignore[no-redef]
+        _LINE_BREAK_RE,
+        _find_html_tag_end,
+        strip_code_for_conflict_scan,
+    )
+
+_HWS = r"[^\S\r\n\x0b\x0c\x1c-\x1f\x85\u2028\u2029]"
+_CONFLICT_TOKENS_PAT = (
+    r"(?:REJECT(?:ED)?|ACCEPT_WITH_CHANGES|CHANGES_REQUESTED|REQUEST_CHANGES|DO_NOT_MERGE"
+    r"|NACK|HOLD|BLOCK(?:ED)?|FAIL(?:ED)?|DENY|DENIED|VETO(?:ED)?|DECLINED?|ABORT(?:ED)?)"
+)
+_OWNER_VERDICT_LINE_PAT = (
+    rf"^(?>{_HWS}|[#>*_+\-`~\u2022\u25e6\u25aa\u25ab\u25cf\u25cb\u2023\u2043\u25b8\u25b9\u25c6\u25c7])*"
+    rf"(?:\d+[.)](?>{_HWS}|[*_`~])*)?(?:\[[ xX]\](?>{_HWS}|[*_`~])*)?"
+    rf"(?:final(?>{_HWS}|[_\-*`~])+verdict|verdict|decision|status|conclusion|outcome|recommendation|最终裁决|裁决|结论)"
+    rf"(?>{_HWS}|[*_`~])*[:：](?>{_HWS}|[*_`~])*{_CONFLICT_TOKENS_PAT}\b"
+)
+_OWNER_JSON_CONFLICT_PAT = (
+    r"(?:"
+    rf"""["'](?:final[\s_-]*verdict|verdict|decision|status|conclusion|outcome|result|recommendation)["']{_HWS}*:{_HWS}*["']{_CONFLICT_TOKENS_PAT}["']"""
+    rf"""|["'](?:approved|lgtm|merge|passed)["']{_HWS}*:{_HWS}*(?:false\b|["']false["'])"""
+    rf"""|["'](?:blocked|rejected)["']{_HWS}*:{_HWS}*(?:true\b|["']true["'])"""
+    r")"
+)
+_OWNER_VERDICT_LINE_CONFLICT_RE = re.compile(_OWNER_VERDICT_LINE_PAT, re.IGNORECASE | re.MULTILINE)
+_OWNER_JSON_CONFLICT_RE = re.compile(_OWNER_JSON_CONFLICT_PAT, re.IGNORECASE)
+_OWNER_PHRASE_HINT_RE = re.compile(
+    r"(?:cannot\s+approve|do\s+not\s+approve|don't\s+approve|not\s+approved|unable\s+to\s+approve"
+    r"|accept_with_changes|changes_requested|request_changes|do_not_merge|不予批准|不能批准|不予通过|拒绝合入|驳回发布)",
+    re.IGNORECASE,
+)
+_OWNER_BODY_CONFLICT_RAW_RE = re.compile(
+    rf"(?:{_OWNER_VERDICT_LINE_PAT}"
+    rf"|{_OWNER_JSON_CONFLICT_PAT}"
+    r"|\b(?:cannot\s+approve|do\s+not\s+approve|don't\s+approve|not\s+approved|unable\s+to\s+approve|accept_with_changes|changes_requested|request_changes|do_not_merge)\b"
+    r"|不予批准|不能批准|不予通过|拒绝合入|驳回发布)",
+    re.IGNORECASE | re.MULTILINE,
+)
+_VERDICT_LINE_KEYWORDS_LOWER = (
+    "reject", "accept_with_changes", "changes_requested", "request_changes", "do_not_merge",
+    "nack", "hold", "block", "fail", "deny", "denied", "veto", "decline", "abort", "false",
+)
+_PHRASE_HINT_KEYWORDS_LOWER = ("approve", "changes", "do_not_merge", "不予", "不能批准", "拒绝合入", "驳回发布")
+_RE_IGNORECASE_FOLD = str.maketrans({"\u0130": "i", "\u0131": "i", "\u017f": "s", "\u212a": "k"})
+_EXTRA_INVISIBLE_CHARS = frozenset("\u115f\u1160\u3164\uffa0")
+_SAFE_HTML_INLINE_TAG_START_RE = re.compile(
+    r"</?(?:b|strong|em|i|u|s|strike|del|ins|span|font|mark|small|big|sub|sup|kbd|samp|var|cite|q|abbr|a|p|div|li|td|th|h[1-6]|br|wbr)(?=[\s/>])",
+    re.IGNORECASE,
+)
+_HOMOGLYPH_TRANS = str.maketrans({
+    "\u0410": "A", "\u0412": "B", "\u0421": "C", "\u0415": "E", "\u041d": "H", "\u0406": "I", "\u0408": "J",
+    "\u041a": "K", "\u041c": "M", "\u041e": "O", "\u0420": "P", "\u0405": "S", "\u0422": "T", "\u0425": "X", "\u0423": "Y",
+    "\u0430": "a", "\u0432": "b", "\u0441": "c", "\u0501": "d", "\u0435": "e", "\u0455": "s", "\u0456": "i", "\u0458": "j",
+    "\u043a": "k", "\u043c": "m", "\u043e": "o", "\u0440": "p", "\u051b": "q", "\u0442": "t", "\u0443": "y", "\u0445": "x",
+    "\u051d": "w", "\u04bb": "h", "\u04cf": "l",
+    "\u0391": "A", "\u0392": "B", "\u0395": "E", "\u0396": "Z", "\u0397": "H", "\u0399": "I", "\u039a": "K", "\u039c": "M",
+    "\u039d": "N", "\u039f": "O", "\u03a1": "P", "\u03a4": "T", "\u03a5": "Y", "\u03a7": "X",
+    "\u03b1": "a", "\u03b9": "i", "\u03ba": "k", "\u03bd": "v", "\u03bf": "o", "\u03c1": "p", "\u03c5": "u",
+    "\u017f": "s", "\u0130": "I", "\u0131": "i", "\u212a": "K",
+    "\u0589": ":", "\u02d0": ":", "\u2236": ":", "\ufe55": ":",
+    "\u2010": "-", "\u2011": "-", "\u2012": "-", "\u2013": "-", "\u2014": "-", "\u2212": "-",
+})
+
+
+class _OwnerBodyConflictMatcher:
+    def search(self, text: str) -> re.Match[str] | None:
+        if not text:
+            return None
+        has_colon = ":" in text or "：" in text
+        lowered = text.translate(_RE_IGNORECASE_FOLD).lower()
+        if has_colon:
+            if any(k in lowered for k in _VERDICT_LINE_KEYWORDS_LOWER):
+                m = _OWNER_VERDICT_LINE_CONFLICT_RE.search(text)
+                if m is not None:
+                    return m
+                m = _OWNER_JSON_CONFLICT_RE.search(text)
+                if m is not None:
+                    return m
+        if not any(k in lowered for k in _PHRASE_HINT_KEYWORDS_LOWER):
+            return None
+        if _OWNER_PHRASE_HINT_RE.search(text) is None:
+            return None
+        return _OWNER_BODY_CONFLICT_RAW_RE.search(text)
+
+
+_OWNER_BODY_CONFLICT_RE = _OwnerBodyConflictMatcher()
+
+
+def _strip_safe_html_inline_tags(text: str) -> str:
+    """Strip safe inline HTML tags using quote-aware O(N) scanning."""
+    out: list[str] = []
+    pos = 0
+    last = 0
+    next_gt = -2
+    memo: list[Any] = [-2, -2, set()]
+    while True:
+        m = _SAFE_HTML_INLINE_TAG_START_RE.search(text, pos)
+        if m is None:
+            break
+        tag_end, next_gt = _find_html_tag_end(text, m.end(), next_gt, memo=memo)
+        if tag_end == -1:
+            if next_gt == -1:
+                break
+            nl = text.find("\n", m.end(), next_gt)
+            pos = nl + 1 if nl != -1 else m.end()
+            continue
+        out.append(text[last:m.start()])
+        last = pos = tag_end + 1
+    if last == 0:
+        return text
+    out.append(text[last:])
+    return "".join(out)
+
+
+def _normalize_conflict_text(text: str) -> str:
+    """Normalize line breaks, NFKD + Mn/Cf invisible chars, homoglyphs, and safe inline HTML tags."""
+    norm = _LINE_BREAK_RE.sub("\n", text)
+    if not norm.isascii():
+        norm = "".join(
+            ch for ch in unicodedata.normalize("NFKD", norm)
+            if ch not in _EXTRA_INVISIBLE_CHARS and unicodedata.category(ch) not in ("Mn", "Cf")
+        ).translate(_HOMOGLYPH_TRANS)
+    if "<" in norm:
+        norm = _strip_safe_html_inline_tags(norm)
+    return norm
+
+
+def _has_owner_body_conflict(text: str, *, line_only: bool = False) -> bool:
+    """Normalize all 11 Unicode line breaks to LF before checking authoritative conflict phrases."""
+    if not text:
+        return False
+    norm = _normalize_conflict_text(text)
+    pat = _OWNER_VERDICT_LINE_CONFLICT_RE if line_only else _OWNER_BODY_CONFLICT_RE
+    return bool(pat.search(norm))
+
+
+def _summary_has_body_conflict(summary: str) -> bool:
+    stripped = strip_code_for_conflict_scan(summary, strip_block_markdown=False)
+    if _has_owner_body_conflict(stripped):
+        return True
+    if any(not ch.isspace() and not unicodedata.category(ch).startswith(("P", "S")) for ch in stripped):
+        return False
+    return _has_owner_body_conflict(summary.replace("`", ""))
+
+
+_REJECT_VERDICT_TOKENS_RE = r"REJECT(?:ED)?|ACCEPT_WITH_CHANGES|CHANGES_REQUESTED|REQUEST_CHANGES|DO_NOT_MERGE"
+_REJECT_STATUS_EXTENDED_TOKENS_RE = (
+    rf"{_REJECT_VERDICT_TOKENS_RE}|NACK|HOLD|BLOCK(?:ED)?|FAIL(?:ED)?|DENY|DENIED|VETO(?:ED)?|DECLINED?|ABORT(?:ED)?"
+)
 _EN_DENY_APPROVAL_PHRASES_RE = (
     r"(?:cannot|can['’]t|do[ \t]+not|don['’]t|did[ \t]+not|didn['’]t|unable[ \t]+to)[ \t]+approve|not[ \t]+approved"
 )
@@ -26,12 +182,18 @@ _ZH_LINE_LEAD_IN_RE = (
     rf"{_ZH_ADVERB_NO_LEAD_WS_RE}"
 )
 
-_LEADING_MARKERS_RE = re.compile(r"[ \t#>+-]+")
+_LEADING_MARKERS_RE = re.compile(r"[ \t#>+~\u2022\u25e6\u25aa\u25ab\u25cf\u25cb\u2023\u2043\u25b8\u25b9\u25c6\u25c7-]+")
 _ORDERED_LIST_PREFIX_RE = re.compile(r"(?:[\(\（]\d+[\)\）][ \t]*|\d+[.)][ \t]+)")
 _TASK_BOX_PREFIX_RE = re.compile(r"\[[ xX]\][ \t]*")
 _QUESTION_PREFIX_RE = re.compile(r"Q\d{1,2}(?:[ \t]*[:：.)][ \t]*|[ \t]+)", re.IGNORECASE)
+_FAST_PREFIX_RUN_RE = re.compile(
+    r"(?:[ \t#>+~\u2022\u25e6\u25aa\u25ab\u25cf\u25cb\u2023\u2043\u25b8\u25b9\u25c6\u25c7-]+"
+    r"|\[[ xX]\]|[\(\（]\d+[\)\）]|\d+[.)][ \t])+"
+)
+_FAST_Q_PREFIX_RUN_RE = re.compile(r"(?:Q\d{1,2}(?:[ \t]*[:：.)][ \t]*|[ \t]+))+", re.IGNORECASE)
+_ASCII_NON_LF_LB_RE = re.compile(r"[\r\x0b\x0c\x1c-\x1f]")
 _WRAPPED_LABEL_PREFIX_RE = re.compile(r"[\(\（\[【]([^\)\）\]】]{1,40})[\)\）\]】]([ \t]*[:：])")
-_EMPHASIS_RUN_RE = re.compile(r"[_*]+")
+_EMPHASIS_RUN_RE = re.compile(r"[_*~]+")
 _NON_COLON_CLAUSE_SPLIT_RE = re.compile(r"[,，;；.。!！?？—–]|(?<=[ \t])-(?=[ \t])")
 _NON_COLON_CLAUSE_CAP_RE = re.compile(r"([,，;；.。!！?？—–]|(?<=[ \t])-(?=[ \t]))")
 _COMMA_SEP_RE = re.compile(r"^[,，]$")
@@ -42,7 +204,7 @@ _TRAILING_BRACKETS = ")\uFF09]\u3011\"'”’"
 
 _VERDICT_LABEL_RE = (
     r"(?:(?:overall|final|release|review|approval|my|owner|official|preliminary|current|gate)[ \t_-]+)?"
-    r"(?:verdict|decision|conclusion|recommendation)"
+    r"(?:verdict|decision|conclusion|outcome|recommendation)"
     r"|(?:overall|final|release|review|approval|my|owner|official|preliminary|current|gate)[ \t_-]+status"
     r"|owner[ \t]+[a-k]"
     r"|最终裁决|最终结论|总体裁决|总体结论|整体裁决|整体结论|当前裁决|当前结论"
@@ -56,7 +218,8 @@ _LABEL_REJECT_VALUE_RE = (
 )
 _BARE_STATUS_REJECT_VALUE_RE = (
     rf"(?:(?:{_REJECT_VERDICT_TOKENS_RE}|{_EN_DENY_APPROVAL_PHRASES_RE})\b"
-    rf"|(?:BLOCK(?:ED)?|FAIL(?:ED)?)\b(?=[ \t]*(?:$|[.!?;,。！？；，:：—–-]|[\)\）\]】(\（\[【\"'”’]))"
+    rf"|(?:NACK|HOLD|BLOCK(?:ED)?|FAIL(?:ED)?|DENY|DENIED|VETO(?:ED)?|DECLINED?|ABORT(?:ED)?)\b"
+    rf"(?=[ \t]*(?:$|[.!?;,。！？；，:：—–-]|[\)\）\]】(\（\[【\"'”’]))"
     rf"|{_ZH_ADVERB_NO_LEAD_WS_RE}(?:{_ZH_EXPLICIT_REJECT_TOKENS_RE}|不批准|不通过))"
 )
 
@@ -109,7 +272,7 @@ _EN_PRECEDING_CONDITIONAL_RE = re.compile(
     re.IGNORECASE,
 )
 _CONFLICT_LINE_PREFILTER_RE = re.compile(
-    r"reject|accept_with_changes|changes_requested|request(?:ing|ed|s)?[ \t_-]+changes|block|fail|approv|veto|批准|通过|合入|驳回|拒绝",
+    r"reject|accept_with_changes|changes_requested|request(?:ing|ed|s)?[ \t_-]+changes|do_not_merge|nack|hold|block|fail|deny|denied|declin|abort|approv|veto|批准|通过|合入|驳回|拒绝",
     re.IGNORECASE,
 )
 _EN_SUBJECT_REJECT_RE = re.compile(
@@ -158,22 +321,15 @@ _LINE_EXPLICIT_REJECT_RE = re.compile(
     re.IGNORECASE,
 )
 
-_OWNER_BODY_CONFLICT_RE = re.compile(
-    rf"(?:^[ \t#>*_-]*(?:final[ \t_-]+verdict|verdict|decision|status|conclusion|最终裁决|裁决|结论)[*_ \t]*[:：][*_ \t]*(?:{_REJECT_STATUS_EXTENDED_TOKENS_RE})\b"
-    rf"|\b(?:{_EN_DENY_APPROVAL_PHRASES_RE}|accept_with_changes|changes_requested|request_changes)\b"
-    rf"|{_ZH_HARD_REJECT_TOKENS_RE})",
-    re.IGNORECASE | re.MULTILINE,
-)
-
 
 def _strip_markdown_emphasis(text: str) -> str:
-    """Strip Markdown '*'/'_' emphasis markers in O(N) time while preserving ASCII snake_case."""
-    if "*" not in text and "_" not in text:
+    """Strip Markdown '*'/'_'/'~' emphasis markers in O(N) time while preserving ASCII snake_case."""
+    if "*" not in text and "_" not in text and "~" not in text:
         return text
 
     def _repl(match: re.Match[str]) -> str:
         tok = match.group(0)
-        if "*" not in tok:
+        if "*" not in tok and "~" not in tok:
             start, end = match.span()
             if (
                 start > 0
@@ -237,20 +393,12 @@ def _strip_outside_line_prefix_with_meta(line: str, *, strip_emphasis: bool = Tr
     wrapped_unwraps = 0
     while pos < end:
         prev_pos, prev_end = pos, end
-        m_lead = _LEADING_MARKERS_RE.match(s, pos, end)
-        if m_lead is not None:
-            pos = m_lead.end()
+        m_fast = _FAST_PREFIX_RUN_RE.match(s, pos, end)
+        if m_fast is not None:
+            pos = m_fast.end()
         if pos >= end:
             break
-        m_task = _TASK_BOX_PREFIX_RE.match(s, pos, end)
-        if m_task is not None:
-            pos = m_task.end()
-            continue
-        m_ord = _ORDERED_LIST_PREFIX_RE.match(s, pos, end)
-        if m_ord is not None:
-            pos = m_ord.end()
-            continue
-        m_q = _QUESTION_PREFIX_RE.match(s, pos, end)
+        m_q = _FAST_Q_PREFIX_RUN_RE.match(s, pos, end)
         if m_q is not None:
             has_q_prefix = True
             pos = m_q.end()
@@ -384,7 +532,45 @@ def has_outside_body_rejection_conflict(outside_text: str) -> bool:
     """Linear-time line-by-line detector for rejection declarations outside an APPROVE block."""
     if not outside_text:
         return False
-    for line in outside_text.splitlines():
+    if outside_text.isascii():
+        norm_pre_html = (
+            _LINE_BREAK_RE.sub("\n", outside_text)
+            if _ASCII_NON_LF_LB_RE.search(outside_text) is not None
+            else outside_text
+        )
+    else:
+        norm_pre_html = _LINE_BREAK_RE.sub("\n", outside_text)
+        norm_pre_html = "".join(
+            ch for ch in unicodedata.normalize("NFKD", norm_pre_html)
+            if ch not in _EXTRA_INVISIBLE_CHARS and unicodedata.category(ch) not in ("Mn", "Cf")
+        ).translate(_HOMOGLYPH_TRANS)
+    if "<" in norm_pre_html:
+        norm = _strip_safe_html_inline_tags(norm_pre_html)
+        if norm != norm_pre_html and _OWNER_BODY_CONFLICT_RE.search(norm) is not None:
+            return True
+    else:
+        norm = norm_pre_html
+    if (":" in norm or "：" in norm) and _OWNER_JSON_CONFLICT_RE.search(norm) is not None:
+        return True
+    for line in norm.splitlines():
         if _line_has_outside_rejection_conflict(line):
+            return True
+    return False
+
+
+def _has_outside_backtick_verdict_line_conflict(outside_text: str) -> bool:
+    """Detect anchored verdict/status lines wrapped in inline backticks (e.g. `` `Verdict`: `REJECT` ``)."""
+    if not outside_text or "`" not in outside_text:
+        return False
+    norm = _normalize_conflict_text(outside_text)
+    for line in norm.splitlines():
+        if "`" not in line or (":" not in line and "：" not in line):
+            continue
+        cleaned = line.replace("`", "")
+        plain = _strip_markdown_emphasis(cleaned)
+        if _CONFLICT_LINE_PREFILTER_RE.search(plain) is None:
+            continue
+        s, _ = _strip_outside_line_prefix_with_meta(plain, strip_emphasis=False)
+        if s and (_LINE_LABEL_REJECT_RE.match(s) or _LINE_BARE_STATUS_REJECT_RE.match(s)):
             return True
     return False

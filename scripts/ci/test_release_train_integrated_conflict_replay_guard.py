@@ -1,7 +1,17 @@
 import io
 import contextlib
+import subprocess
+import sys
 from pathlib import Path
+import pytest
+
+_REPO_ROOT = str(Path(__file__).resolve().parents[2])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
 import scripts.ci.release_train_promotion_entry as pe
+from scripts.ci._release_train_integration_sync import eject_replay_failures
+from scripts.ci.release_train_git_utils import replay_verified_commits
 
 
 class _FakeGH:
@@ -159,3 +169,112 @@ def test_eject_integrated_pr_derives_state_from_lock_file_without_env(monkeypatc
     )
     assert gh.labels == [(3918, "needs-owner-triage")]
     assert len(gh.comments) == 1
+
+
+def test_conflict_escalation_threshold_env_bounded_and_fail_closed(monkeypatch, tmp_path: Path):
+    monkeypatch.setenv("AIMBA_INTEGRATED_CONFLICT_ESCALATION_THRESHOLD", "3")
+    assert pe._resolve_integrated_conflict_escalation_threshold() == 3
+
+    gh = _FakeGH(support_add_label=True, use_add_pr_label=True)
+    state_file = tmp_path / "state.json"
+    raw = "merge_back_conflict_with_release_branch: conflict in crates/x.rs"
+    for _ in range(2):
+        pe._eject_integrated_pr(
+            gh, 4155, "release/2026-12-14", raw, f"prepare: {raw}",
+            stage="prepare", main_sha="e" * 40, conflict_state_path=state_file,
+        )
+    assert gh.labels == []
+    pe._eject_integrated_pr(
+        gh, 4155, "release/2026-12-14", raw, f"prepare: {raw}",
+        stage="prepare", main_sha="e" * 40, conflict_state_path=state_file,
+    )
+    assert gh.labels == [(4155, "needs-owner-triage")]
+    assert len(gh.comments) == 1
+
+    for bad_val in ("0", "-1", "21", "not-an-int"):
+        monkeypatch.setenv("AIMBA_INTEGRATED_CONFLICT_ESCALATION_THRESHOLD", bad_val)
+        with pytest.raises(ValueError, match="AIMBA_INTEGRATED_CONFLICT_ESCALATION_THRESHOLD"):
+            pe._resolve_integrated_conflict_escalation_threshold()
+
+
+def _git(repo: Path, *args: str) -> str:
+    proc = subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True, check=True)
+    return proc.stdout.strip()
+
+
+def test_phase0_real_git_repo_e2e_eject_replay_failures_escalates_needs_owner_triage(monkeypatch, tmp_path: Path):
+    monkeypatch.delenv("AIMBA_RELEASE_TRAIN_STATE_DIR", raising=False)
+    monkeypatch.delenv("AIMBA_STATE_DIR", raising=False)
+    monkeypatch.delenv("AIMBA_INTEGRATED_CONFLICT_ESCALATION_THRESHOLD", raising=False)
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "user.name", "Test User")
+    _git(repo, "checkout", "-b", "main")
+    (repo / "shared.txt").write_text("v0\n", encoding="utf-8")
+    _git(repo, "add", "shared.txt")
+    _git(repo, "commit", "-m", "base")
+    main_sha = _git(repo, "rev-parse", "HEAD")
+
+    # Create release/2026-12-14 with PR #3918 followed by a later commit modifying shared.txt
+    _git(repo, "checkout", "-b", "release/2026-12-14", main_sha)
+    (repo / "shared.txt").write_text("pr-3918\n", encoding="utf-8")
+    _git(repo, "commit", "-am", "feat: pr 3918 (#3918)")
+    c_3918 = _git(repo, "rev-parse", "HEAD")
+    (repo / "shared.txt").write_text("later-integrated\n", encoding="utf-8")
+    _git(repo, "commit", "-am", "feat: later commit (#4199)")
+    release_sha = _git(repo, "rev-parse", "HEAD")
+
+    lock_file = tmp_path / "state" / "release-train.lock"
+    gh = _FakeGH(support_add_label=True, use_add_pr_label=True)
+    run_git = lambda args: subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True)
+
+    # Cycle 1 on main_sha: replay_verified_commits marks merge_back_conflict_with_release_branch (transient=True)
+    _git(repo, "checkout", "-B", "release-staging/2026-12-14", main_sha)
+    replayed_1, ejected_1 = replay_verified_commits(
+        [{"commit": {"sha": c_3918}, "pr_number": 3918}], run_git, convergence_ref=release_sha,
+    )
+    assert replayed_1 == []
+    assert len(ejected_1) == 1
+    assert ejected_1[0]["transient"] is True
+    assert "merge_back_conflict_with_release_branch" in ejected_1[0]["reason"]
+
+    eject_replay_failures(gh, ejected_1, "release/2026-12-14", main_sha=main_sha, lock_file=lock_file)
+    assert gh.labels == []
+    assert gh.comments == []
+    assert gh.ejected == []
+    assert (lock_file.parent / pe._DEFAULT_INTEGRATED_CONFLICT_STATE_FILENAME).is_file()
+
+    # Cycle 2 on same main_sha: must escalate to needs-owner-triage instead of looping infinitely
+    _git(repo, "checkout", "-B", "release-staging/2026-12-14", main_sha)
+    replayed_2, ejected_2 = replay_verified_commits(
+        [{"commit": {"sha": c_3918}, "pr_number": 3918}], run_git, convergence_ref=release_sha,
+    )
+    assert replayed_2 == []
+    eject_replay_failures(gh, ejected_2, "release/2026-12-14", main_sha=main_sha, lock_file=lock_file)
+    assert gh.labels == [(3918, "needs-owner-triage")]
+    assert len(gh.comments) == 1
+    assert main_sha in gh.comments[0][1]
+    assert gh.ejected == []
+
+    # New main_sha resets conflict counter; missing-ancestor transient still defers without label
+    _git(repo, "checkout", "main")
+    (repo / "unrelated.txt").write_text("hotfix\n", encoding="utf-8")
+    _git(repo, "add", "unrelated.txt")
+    _git(repo, "commit", "-m", "main hotfix")
+    new_main_sha = _git(repo, "rev-parse", "HEAD")
+    eject_replay_failures(
+        gh,
+        ejected_2 + [{"number": 4167, "reason": "cherry_pick_blocked_by_missing_ancestor", "transient": True}],
+        "release/2026-12-14",
+        main_sha=new_main_sha,
+        lock_file=lock_file,
+    )
+    assert gh.labels == [(3918, "needs-owner-triage")]
+    assert gh.ejected == []
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-q"]))

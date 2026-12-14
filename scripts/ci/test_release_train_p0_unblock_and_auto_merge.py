@@ -292,25 +292,29 @@ class TestBodyPreservationAndTierPriority(unittest.TestCase):
         self.assertNotEqual(gate._pr_scan_priority(draft_att)[0], -1)
 
     def test_scan_dispatches_tier_minus_1_before_ready_for_release(self) -> None:
+        import tempfile
+        from pathlib import Path
         pr_att = _make_pr(810, body=_attestation_block([ATTESTED_SHA_1]))
         pr_rfr = _make_pr(805, labels=["ready-for-release"])
         pr_reg = _make_pr(801)
         pr_dnm = _make_pr(800, body=_attestation_block([ATTESTED_SHA_1]), labels=["do-not-merge"])
         dispatched: list[int] = []
-        gate.scan_release_prs_for_owner_gate(
-            REPO,
-            active_release_branch=BRANCH,
-            trusted_logins=list(TRUSTED),
-            max_prs_per_cycle=2,
-            list_prs_fn=lambda _r, _b: [pr_dnm, pr_reg, pr_rfr, pr_att],
-            get_comments_fn=lambda _r, _n: [],
-            run_owner_review_fn=lambda _r, pr, **_k: (
-                dispatched.append(int(pr["number"])),
-                gate.OwnerReviewOutcome("passed", "ok"),
-            )[1],
-            post_comment_fn=lambda *_a: None,
-            rerun_pr_gate_fn=lambda *_a, **_k: 0,
-        )
+        with tempfile.TemporaryDirectory() as td:
+            gate.scan_release_prs_for_owner_gate(
+                REPO,
+                active_release_branch=BRANCH,
+                trusted_logins=list(TRUSTED),
+                max_prs_per_cycle=2,
+                attempt_state_path=Path(td) / "attempts.json",
+                list_prs_fn=lambda _r, _b: [pr_dnm, pr_reg, pr_rfr, pr_att],
+                get_comments_fn=lambda _r, _n: [],
+                run_owner_review_fn=lambda _r, pr, **_k: (
+                    dispatched.append(int(pr["number"])),
+                    gate.OwnerReviewOutcome("passed", "ok"),
+                )[1],
+                post_comment_fn=lambda *_a: None,
+                rerun_pr_gate_fn=lambda *_a, **_k: 0,
+            )
         self.assertEqual(dispatched, [810, 805])
 
 
@@ -1391,39 +1395,45 @@ class TestWiringOwnerGateAndTurboHooks(unittest.TestCase):
             )
 
         # Round 1: Owner review runs, posts passed receipt, reruns pr-gate, does NOT merge yet.
-        r1 = gate.scan_release_prs_for_owner_gate(
-            REPO,
-            active_release_branch=BRANCH,
-            trusted_logins=list(TRUSTED),
-            list_prs_fn=lambda _r, _b: [pr],
-            get_comments_fn=lambda _r, _n: list(comments_store),
-            run_owner_review_fn=lambda _r, _p, **_k: gate.OwnerReviewOutcome("passed", "All owners approved."),
-            post_comment_fn=_post_comment,
-            rerun_pr_gate_fn=_rerun,
-            auto_squash_merge=True,
-            session_verifier=_ok_session_verifier,
-            auto_merge_fn=_auto_merge_real,
-        )
-        self.assertEqual([(a.pr_number, a.action, a.status) for a in r1], [(3510, "reviewed_run1", "passed")])
-        self.assertEqual(len(rerun_calls), 1)
-        self.assertEqual(merged_stdin, [])
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as td:
+            state_path = Path(td) / "attempts.json"
+            r1 = gate.scan_release_prs_for_owner_gate(
+                REPO,
+                active_release_branch=BRANCH,
+                trusted_logins=list(TRUSTED),
+                attempt_state_path=state_path,
+                list_prs_fn=lambda _r, _b: [pr],
+                get_comments_fn=lambda _r, _n: list(comments_store),
+                run_owner_review_fn=lambda _r, _p, **_k: gate.OwnerReviewOutcome("passed", "All owners approved."),
+                post_comment_fn=_post_comment,
+                rerun_pr_gate_fn=_rerun,
+                auto_squash_merge=True,
+                session_verifier=_ok_session_verifier,
+                auto_merge_fn=_auto_merge_real,
+            )
+            self.assertEqual([(a.pr_number, a.action, a.status) for a in r1], [(3510, "reviewed_run1", "passed")])
+            self.assertEqual(len(rerun_calls), 1)
+            self.assertEqual(merged_stdin, [])
 
-        # Round 2: Receipt exists -> already_passed -> auto_merged via --body-file - stdin.
-        r2 = gate.scan_release_prs_for_owner_gate(
-            REPO,
-            active_release_branch=BRANCH,
-            trusted_logins=list(TRUSTED),
-            list_prs_fn=lambda _r, _b: [pr],
-            get_comments_fn=lambda _r, _n: list(comments_store),
-            run_owner_review_fn=lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("should not re-run review")),
-            post_comment_fn=_post_comment,
-            rerun_pr_gate_fn=_rerun,
-            auto_squash_merge=True,
-            session_verifier=_ok_session_verifier,
-            auto_merge_fn=_auto_merge_real,
-        )
-        self.assertEqual([(a.pr_number, a.action, a.status) for a in r2], [(3510, "auto_merged", "merged")])
-        self.assertEqual(merged_stdin, [att_body])
+            # Round 2: Receipt exists -> already_passed -> auto_merged via --body-file - stdin.
+            r2 = gate.scan_release_prs_for_owner_gate(
+                REPO,
+                active_release_branch=BRANCH,
+                trusted_logins=list(TRUSTED),
+                attempt_state_path=state_path,
+                list_prs_fn=lambda _r, _b: [pr],
+                get_comments_fn=lambda _r, _n: list(comments_store),
+                run_owner_review_fn=lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("should not re-run review")),
+                post_comment_fn=_post_comment,
+                rerun_pr_gate_fn=_rerun,
+                auto_squash_merge=True,
+                session_verifier=_ok_session_verifier,
+                auto_merge_fn=_auto_merge_real,
+            )
+            self.assertEqual([(a.pr_number, a.action, a.status) for a in r2], [(3510, "auto_merged", "merged")])
+            self.assertEqual(merged_stdin, [att_body])
 
     def test_scan_wires_auto_merge_for_already_passed_and_isolates_errors(self) -> None:
         pr_merge = _make_ready_pr(3501, body=_attestation_block([ATTESTED_SHA_1]))

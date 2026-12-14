@@ -289,6 +289,7 @@ def run_release_train(
                     max_commits=effective_max_commits, batch_state=batch_state,
                     integrated_commit_shas_out=integrated_commit_shas, isolate_unverified=isolate_unverified,
                     defer_ci_to_promotion=defer_ci_to_promotion, has_candidate_prs=bool(eligible),
+                    lock_file=lock_path,
                 )
             partial_batch = bool(batch_state.get("partial_batch"))
             prefix_truncated = bool(

@@ -3,7 +3,7 @@
 
 Strictly opt-in for developer/agent self-checks before opening or merging a PR.
 NOT a mandatory CI gate. Reuses `build_pr_review_prompt`, `build_owner_review_prompt`,
-`compute_owner_domain_scope_fingerprint`, `prompt_core_spec_sha256`, `parse_owner_approval`,
+`compute_owner_domain_scope_fingerprint`, `prompt_core_spec_sha256`, `parse_owner_approval_tristate`,
 `prompt_requires_eleven_questions`, and the immutable SQLite receipts ledger directly so
 preflight prompts and Stage 1 Owner B-K receipts never drift from the production release train.
 """
@@ -37,7 +37,6 @@ from scripts.ci.release_approval import (
     build_pr_review_prompt,
     find_orphan_paths,
     load_release_owners,
-    parse_owner_approval,
     parse_owner_approval_tristate,
     resolve_impacted_owners,
 )

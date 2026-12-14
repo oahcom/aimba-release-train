@@ -855,6 +855,55 @@ class TestReleaseTrainTurboSupervisor(unittest.TestCase):
         self.assertEqual(post_act, "work_identity_error")
         self.assertIn("phase=post_cycle", buf_post.getvalue())
         self.assertNotIn("ghp_secret1234567890abcdef", buf_post.getvalue())
+
+    def test_35_lock_contention_not_misclassified_from_blocked_and_contention_path(self) -> None:
+        regression_reason = (
+            "#None: cherry_pick_conflict_after_main_hotfix; "
+            "#4167: cherry_pick_blocked_by_missing_ancestor; "
+            "#3918: merge_back_conflict_with_release_branch: "
+            "03-memory-brain/canonical-version-layout-cas-contention-and-asof-pagination-contract.md"
+        )
+        ejected = [
+            {"number": 4167, "reason": "cherry_pick_blocked_by_missing_ancestor", "transient": True},
+            {"number": 3918, "reason": "merge_back_conflict_with_release_branch"},
+        ]
+        rc, after, blk = turbo.classify_retry_outcome(
+            status="blocked",
+            promoted=False,
+            ejected=ejected,
+            blocking_reason=regression_reason,
+        )
+        self.assertNotEqual(blk, "lock_contention")
+        self.assertEqual((rc, after, blk), ("blocked_permanent", 120, "ejected_prs"))
+
+        transient_only = [
+            {"number": 4167, "reason": "cherry_pick_blocked_by_missing_ancestor", "transient": True},
+        ]
+        rc_t, after_t, blk_t = turbo.classify_retry_outcome(
+            status="blocked",
+            promoted=False,
+            ejected=transient_only,
+            blocking_reason=(
+                "#4167: cherry_pick_blocked_by_missing_ancestor; "
+                "03-memory-brain/canonical-version-layout-cas-contention-and-asof-pagination-contract.md"
+            ),
+        )
+        self.assertNotEqual(blk_t, "lock_contention")
+        self.assertEqual((rc_t, after_t, blk_t), ("blocked_transient", 120, "transient_replay_blocked"))
+
+        for real_lock_reason in (
+            "lock_contention",
+            "release-train.lock already held by pid 1234",
+            "lock file is busy",
+            "lock held",
+        ):
+            rc_l, after_l, blk_l = turbo.classify_retry_outcome(
+                status="blocked",
+                promoted=False,
+                blocking_reason=real_lock_reason,
+            )
+            self.assertEqual((rc_l, after_l, blk_l), ("blocked_transient", 60, "lock_contention"), msg=real_lock_reason)
+
     def test_standalone_script_import_outside_repo_root_resolves_scripts_package(self) -> None:
         """Regression (#221): standalone execution from outside repo root must resolve scripts.ci.*."""
         ci_dir = Path(__file__).resolve().parent

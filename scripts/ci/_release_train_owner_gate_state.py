@@ -479,7 +479,7 @@ def try_reserve_attempt_with_lock(
 ) -> bool:
     """Atomically check-and-reserve an attempt under bounded lock; fail-closed (False) on timeout/corrupt state."""
     if path is None:
-        return True
+        return False
     head_lc = head_sha.strip().lower()
     if not head_lc:
         print(f"[owner-gate] WARNING: empty head_sha for {repo}#{pr_number} (fail-closed)", file=sys.stderr)
@@ -637,11 +637,11 @@ def release_reserved_attempt_with_lock(
 ) -> bool:
     """Atomically roll back a freshly reserved attempt under bounded lock on interruption.
 
-    Returns True only when the reservation was actually removed and persisted (or when
-    attempt-state persistence is disabled via path=None); returns False on failure.
+    Returns True only when the reservation was actually removed and persisted;
+    returns False (Fail-Closed) when path is None or on failure.
     """
     if path is None:
-        return True
+        return False
     if not path.exists():
         return False
     head_lc, key = head_sha.strip().lower(), f"{repo.lower()}#{pr_number}"
@@ -686,7 +686,7 @@ def release_reserved_attempt_on_transient_error_with_lock(
     if max_rollbacks <= 0:
         return False
     if path is None:
-        return True
+        return False
     if not path.exists():
         return False
     head_lc = head_sha.strip().lower()
