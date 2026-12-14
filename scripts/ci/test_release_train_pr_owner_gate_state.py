@@ -881,6 +881,97 @@ class TestOwnerGateBudgetAndRollbackState(unittest.TestCase):
             self.assertEqual(ctx.exception.bug_code, "missing_approval_block")
             self.assertFalse(gate._is_transient_owner_review_error(ctx.exception))
 
+    def test_stale_and_legacy_attempt_recovery_is_bounded_and_logs_explicitly(self) -> None:
+        from scripts.ci import _release_train_owner_gate_state as state_mod
+
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(state_mod.resolve_stale_attempt_ttl_seconds(env={}), state_mod.DEFAULT_STALE_ATTEMPT_TTL_SECONDS)
+            self.assertEqual(state_mod.resolve_stale_attempt_ttl_seconds(env={state_mod.STALE_ATTEMPT_TTL_SECONDS_ENV: "999999"}), state_mod.MAX_STALE_ATTEMPT_TTL_SECONDS)
+            self.assertEqual(state_mod.resolve_stale_attempt_ttl_seconds(env={state_mod.STALE_ATTEMPT_TTL_SECONDS_ENV: "5"}), state_mod.DEFAULT_STALE_ATTEMPT_TTL_SECONDS)
+            self.assertEqual(state_mod.resolve_max_stale_recoveries(env={}), state_mod.DEFAULT_STALE_RECOVERIES)
+            self.assertEqual(state_mod.resolve_max_stale_recoveries(env={state_mod.MAX_STALE_RECOVERIES_ENV: "99"}), state_mod.MAX_ALLOWED_STALE_RECOVERIES)
+
+        with tempfile.TemporaryDirectory() as td:
+            # 1) Legacy un-metadated entry (e.g. #4187 with untrusted comment & no trusted receipt) recovers once and completes.
+            state_path = Path(td) / "pr_owner_gate_attempts.json"
+            state_path.write_text(
+                json.dumps({"oahcom/aimemorybrainarchitecture#4187": [{"run": 1, "head": SHA_A}]}),
+                encoding="utf-8",
+            )
+            untrusted_comments = [{"author": {"login": "oahcom0831-design"}, "body": gate.format_owner_gate_receipt(1, SHA_A, "passed")}]
+            ai_calls: list[int] = []
+            posted: list[str] = []
+            err_buf = io.StringIO()
+            with contextlib.redirect_stderr(err_buf):
+                act = gate.evaluate_pr_owner_gate(
+                    "oahcom/AiMemoryBrainArchitecture",
+                    _make_pr(4187, head_sha=SHA_A),
+                    comments=untrusted_comments,
+                    trusted_logins=gate.DEFAULT_TRUSTED_LOGINS,
+                    attempt_state_path=state_path,
+                    run_owner_review_fn=lambda *_a, **_k: (ai_calls.append(1), gate.OwnerReviewOutcome("passed", "ok"))[1],
+                    post_comment_fn=lambda _r, _n, body: posted.append(body),
+                    rerun_pr_gate_fn=lambda *_a, **_k: 0,
+                )
+            self.assertEqual(act.action, "reviewed_run1")
+            self.assertEqual(ai_calls, [1])
+            self.assertEqual(len(posted), 1)
+            self.assertIn("legacy_missing_metadata", err_buf.getvalue())
+
+            # Completed attempt without trusted receipt in comments stays fail-closed and logs explicitly.
+            err_buf2 = io.StringIO()
+            with contextlib.redirect_stderr(err_buf2):
+                act_dup = gate.evaluate_pr_owner_gate(
+                    "oahcom/AiMemoryBrainArchitecture",
+                    _make_pr(4187, head_sha=SHA_A),
+                    comments=untrusted_comments,
+                    trusted_logins=gate.DEFAULT_TRUSTED_LOGINS,
+                    attempt_state_path=state_path,
+                    run_owner_review_fn=lambda *_a, **_k: (ai_calls.append(2), gate.OwnerReviewOutcome("passed", "ok"))[1],
+                )
+            self.assertEqual(act_dup.action, "attempt_already_recorded")
+            self.assertEqual(ai_calls, [1])
+            self.assertIn("ATTEMPT_ALREADY_RECORDED", err_buf2.getvalue())
+
+            # 2) Dead-PID in-flight attempt recovers up to MAX_STALE_RECOVERIES (2) then fails closed; active in-flight never stolen.
+            state_dead = Path(td) / "dead_pid.json"
+            now = [1000.0]
+            ok_first = state_mod.try_reserve_attempt_with_lock(
+                state_dead, "oahcom/AiMemoryBrainArchitecture", 4188, 1, SHA_B,
+                lock_fn=gate.managed_repo_lock, max_runs=2,
+                now_fn=lambda: now[0], pid_fn=lambda: 11111, is_pid_alive_fn=lambda p: p == 11111,
+            )
+            self.assertTrue(ok_first)
+            # Active in-flight (same pid/alive pid within TTL) -> fail-closed
+            err_active = io.StringIO()
+            with contextlib.redirect_stderr(err_active):
+                ok_active = state_mod.try_reserve_attempt_with_lock(
+                    state_dead, "oahcom/AiMemoryBrainArchitecture", 4188, 1, SHA_B,
+                    lock_fn=gate.managed_repo_lock, max_runs=2,
+                    now_fn=lambda: now[0] + 10.0, pid_fn=lambda: 22222, is_pid_alive_fn=lambda p: p == 11111,
+                )
+            self.assertFalse(ok_active)
+            self.assertIn("active_in_flight", err_active.getvalue())
+            # Dead pid -> recovers twice (cap=2), 3rd attempt fails closed
+            for idx in range(state_mod.DEFAULT_STALE_RECOVERIES):
+                with contextlib.redirect_stderr(io.StringIO()):
+                    self.assertTrue(
+                        state_mod.try_reserve_attempt_with_lock(
+                            state_dead, "oahcom/AiMemoryBrainArchitecture", 4188, 1, SHA_B,
+                            lock_fn=gate.managed_repo_lock, max_runs=2,
+                            now_fn=lambda: now[0] + 20.0, pid_fn=lambda i=idx: 33333 + i, is_pid_alive_fn=lambda _p: False,
+                        )
+                    )
+            err_cap = io.StringIO()
+            with contextlib.redirect_stderr(err_cap):
+                ok_cap = state_mod.try_reserve_attempt_with_lock(
+                    state_dead, "oahcom/AiMemoryBrainArchitecture", 4188, 1, SHA_B,
+                    lock_fn=gate.managed_repo_lock, max_runs=2,
+                    now_fn=lambda: now[0] + 30.0, pid_fn=lambda: 44444, is_pid_alive_fn=lambda _p: False,
+                )
+            self.assertFalse(ok_cap)
+            self.assertIn("stale recovery cap reached", err_cap.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

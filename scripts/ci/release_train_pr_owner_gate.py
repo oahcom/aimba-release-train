@@ -68,7 +68,11 @@ from scripts.ci._release_train_owner_gate_state import (
     _make_unexpected_error_action, _needs_live_dispatch, _normalize_graphql_pr, _normalize_rest_pr,
     _parse_iso_utc, _pr_has_conflict, _pr_scan_priority, _save_attempt_state_atomic,
     _validate_outcome_for_receipt, default_attempt_state_path,
+    _check_dispatch_session_uniqueness,
+    _has_deterministic_protocol_bug_code,
+    _is_transient_dispatch_failure,
     is_transient_dispatch_result as _is_transient_dispatch_result,
+    mark_attempt_outcome_with_lock,
     release_reserved_attempt_on_transient_error_with_lock, release_reserved_attempt_with_lock,
     resolve_max_concurrent_prs, resolve_max_in_flight_dispatches, resolve_max_prs_per_cycle,
     resolve_owner_gate_dispatch_timeout, resolve_submit_stagger_seconds,
@@ -106,52 +110,6 @@ _TRANSIENT_DISPATCH_ERROR_RE = re.compile(
     r"\b504\s*:?\s*gateway\s+timeout\b)",
     re.IGNORECASE,
 )
-_DETERMINISTIC_PROTOCOL_BUG_CODES = frozenset({
-    "missing_approval_block", "invalid_verdict_token", "binding_protocol_error",
-    "malformed_approval_block", "conflicting_verdict_declaration", "eleven_questions_protocol_error",
-})
-_NON_DETERMINISTIC_TRANSPORT_BUG_CODES = frozenset({"dispatch_protocol_error"})
-
-
-def _has_deterministic_protocol_bug_code(res: Mapping[str, Any]) -> bool:
-    raw_code = str(res.get("bug_code") or "").strip().lower()
-    if raw_code in _NON_DETERMINISTIC_TRANSPORT_BUG_CODES:
-        return False
-    reason = str(res.get("validation_reason") or "")
-    structured = None if raw_code in ("", "unknown_protocol_bug") else raw_code
-    return classify_unknown_bug_code(reason, structured_code=structured) in _DETERMINISTIC_PROTOCOL_BUG_CODES
-
-
-def _is_transient_dispatch_failure(res: Mapping[str, Any]) -> bool:
-    rc = res.get("returncode")
-    if rc == 0:
-        if _has_deterministic_protocol_bug_code(res):
-            return False
-        if _is_transient_dispatch_result(res):
-            return True
-        raw_code = str(res.get("bug_code") or "").strip().lower()
-        return raw_code in _NON_DETERMINISTIC_TRANSPORT_BUG_CODES and bool(_TRANSIENT_DISPATCH_ERROR_RE.search(str(res.get("validation_reason") or "")))
-    return _is_transient_dispatch_result(res)
-
-
-def _check_dispatch_session_uniqueness(
-    pr_number: int, head_sha: str, key: str, res: Mapping[str, Any], seen_sessions: dict[str, str],
-) -> dict[str, Any] | None:
-    owner_label = str(res.get("owner") or (key[6:] if key.startswith("owner_") else key)).strip().upper()
-    sid = str(res.get("verified_conversation_id") or "").strip()
-    if not sid:
-        return None
-    prev_owner = seen_sessions.get(sid)
-    if prev_owner is not None and prev_owner != owner_label:
-        return build_unknown_bug_diagnostic(
-            owner=owner_label, pr_number=pr_number, session_id=sid, release_sha=head_sha,
-            phase="pr_owner_gate_dispatch", bug_code="binding_protocol_error",
-            reason=f"Owner {owner_label} reused verified_conversation_id {sid!r} already used by Owner {prev_owner}",
-        )
-    seen_sessions[sid] = owner_label
-    return None
-
-
 def _evaluate_dispatch_results(
     pr_number: int, head_sha: str, results: Mapping[str, Mapping[str, Any]],
 ) -> OwnerReviewOutcome:
@@ -567,6 +525,14 @@ def _release_reserved_attempt_on_transient_error(
     )
 
 
+def _mark_attempt_outcome(
+    path: Path | None, repo: str, pr_number: int, run_number: int, head_sha: str, *, outcome_status: str,
+) -> None:
+    mark_attempt_outcome_with_lock(
+        path, repo, pr_number, run_number, head_sha, outcome_status=outcome_status, lock_fn=managed_repo_lock,
+    )
+
+
 def evaluate_pr_owner_gate(
     repo: str, pr: Mapping[str, Any], *, comments: Sequence[Mapping[str, Any]], trusted_logins: frozenset[str],
     eval_cmd: str = "", repo_root: Path = Path(_REPO_ROOT), attempt_state_path: Path | None = None,
@@ -613,6 +579,7 @@ def evaluate_pr_owner_gate(
             suffix = "transient attempt rolled back" if released else "transient rollback cap reached or release failed; attempt kept fail-closed"
         else:
             released, suffix = False, "non-transient error; attempt kept fail-closed"
+            _mark_attempt_outcome(attempt_state_path, repo, pr_number, run_no, head_sha, outcome_status="failed_terminal")
         print(f"[owner-gate] WARNING: PR #{pr_number} run {run_no} failed safely ({suffix}): {exc}", file=sys.stderr)
         return released, _make_unexpected_error_action(pr_number, head_sha, exc, run_number=(0 if run_no == 1 else 1))
 
@@ -632,6 +599,7 @@ def evaluate_pr_owner_gate(
                 print(f"[owner-gate] WARNING: PR #{pr_number} run {run_no} interrupt rollback failed; attempt kept fail-closed", file=sys.stderr)
             return released, PRGateAction(pr_number=pr_number, head_sha=head_sha, action="stopped", run_number=prev_run)
         except OwnerReviewProtocolBugError as exc:
+            _mark_attempt_outcome(attempt_state_path, repo, pr_number, run_no, head_sha, outcome_status="failed_terminal")
             print(
                 f"[owner-gate] ERROR [PROTOCOL_BUG]: PR #{pr_number} run {run_no} verdict=UNKNOWN "
                 f"classification=bug bug_code={exc.bug_code} (attempt kept fail-closed): {exc} "
@@ -650,7 +618,9 @@ def evaluate_pr_owner_gate(
         except Exception as exc:
             if _is_transient_owner_review_error(exc):
                 return _handle_review_exc(run_no, exc)
+            _mark_attempt_outcome(attempt_state_path, repo, pr_number, run_no, head_sha, outcome_status="failed_terminal")
             raise
+        _mark_attempt_outcome(attempt_state_path, repo, pr_number, run_no, head_sha, outcome_status="completed")
         if outcome.status == "passed":
             _safe_rerun_pr_gate(rerun_pr_gate_fn, repo, head_sha, pr_number)
         return False, PRGateAction(
@@ -663,6 +633,7 @@ def evaluate_pr_owner_gate(
         if cycle_deadline is not None and (clock_fn or time.monotonic)() >= cycle_deadline:
             return _make_unexpected_error_action(pr_number, head_sha, PreDispatchBudgetExhaustedError(f"PR #{pr_number}: cycle deadline reached before run 1 reservation"))
         if not _try_reserve_attempt(attempt_state_path, repo, pr_number, 1, head_sha):
+            print(f"[owner-gate] INFO [ATTEMPT_ALREADY_RECORDED]: pr=#{pr_number} run=1 head={head_sha[:12]} (no trusted receipt)", file=sys.stderr)
             return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="attempt_already_recorded", run_number=1)
         _, act = _execute_reserved_run(1)
         return act
@@ -682,6 +653,7 @@ def evaluate_pr_owner_gate(
         preserve_retry_label = False
         try:
             if not _try_reserve_attempt(attempt_state_path, repo, pr_number, 2, head_sha):
+                print(f"[owner-gate] INFO [ATTEMPT_ALREADY_RECORDED]: pr=#{pr_number} run=2 head={head_sha[:12]} (no trusted receipt)", file=sys.stderr)
                 return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="attempt_already_recorded", run_number=2)
             preserve_retry_label, act = _execute_reserved_run(2)
             return act

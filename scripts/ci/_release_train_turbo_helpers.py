@@ -607,6 +607,43 @@ def resolve_active_release_branch_for_cst_date(repo: str, cst_date: str) -> str:
     return sel.today_branch
 
 
+def _reconcile_active_release_protection(
+    repo: str,
+    active_release_branch: str,
+    repo_dir: Path | None,
+    *,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Reconcile release/* branch protection (strict=False, unlocked) before owner_gate/auto_merge."""
+    if dry_run:
+        return {"branch": active_release_branch, "status": "dry_run"}
+    try:
+        from scripts.ci.release_train_github import GitHubCLI
+        from scripts.ci.release_train_selection import load_required_checks
+
+        gh = GitHubCLI(repo, dry_run=False)
+        if not gh.branch_exists(active_release_branch):
+            log_turbo_event("release_protection_skipped", branch=active_release_branch, reason="branch_missing")
+            return {"branch": active_release_branch, "status": "skipped_missing"}
+        req_checks = load_required_checks(repo_dir)
+        gh.reconcile_integration_release_protection(active_release_branch, req_checks, locked=False)
+        log_turbo_event(
+            "release_protection_reconciled",
+            branch=active_release_branch,
+            strict=False,
+            locked=False,
+        )
+        return {"branch": active_release_branch, "status": "reconciled", "strict": False, "locked": False}
+    except Exception as exc:
+        safe_err = _sanitize_error(exc)
+        log_turbo_event("release_protection_reconcile_error", branch=active_release_branch, error=type(exc).__name__)
+        print(
+            f"[turbo] WARNING: release branch protection reconcile failed for {active_release_branch}: {safe_err}",
+            file=sys.stderr,
+        )
+        return {"branch": active_release_branch, "status": "error", "error": safe_err}
+
+
 def run_pre_cycle_governance_hooks(
     *, repo: str, cst_date: str, eval_cmd: str | None = None, repo_dir: Path | str | None = None,
     max_prs_per_cycle: int | None = None, time_budget_seconds: float | int | None = None,
@@ -615,6 +652,7 @@ def run_pre_cycle_governance_hooks(
     stop_requested_fn: Optional[Callable[[], bool]] = None, run_main_sync: bool = True, run_owner_gate: bool = True,
     active_release_branch: Optional[str] = None,
     resolve_branch_fn: Optional[Callable[[str, str], str]] = None,
+    reconcile_protection_fn: Optional[Callable[[str, str, Optional[Path]], Any]] = None,
     auto_squash_merge: Optional[bool] = None,
     session_db: Path | str | None = None,
     session_verifier: Optional[Callable[[dict[str, str], str], tuple[bool, str]]] = None,
@@ -654,6 +692,7 @@ def run_pre_cycle_governance_hooks(
     sync_repo_dir: Optional[Path] = Path(repo_dir) if (repo_dir is not None and str(repo_dir).strip()) else None
     summary: dict[str, Any] = {
         "active_release_branch": active_release_branch, "main_sync": None, "owner_gate": None,
+        "release_protection": None,
         "main_sync_blocked": False, "main_sync_wait_mode": "none",
     }
 
@@ -705,6 +744,25 @@ def run_pre_cycle_governance_hooks(
     if _stopped():
         log_turbo_event("pre_cycle_stopped", branch=active_release_branch, stage="before_owner_gate")
         return summary
+    if not summary["main_sync_blocked"] and (
+        reconcile_protection_fn is not None
+        or (sync_repo_dir is not None and (main_sync_fn is None or owner_gate_fn is None))
+    ):
+        if reconcile_protection_fn is not None:
+            try:
+                summary["release_protection"] = reconcile_protection_fn(repo, active_release_branch, sync_repo_dir)
+            except Exception as exc:
+                safe_err = _sanitize_error(exc)
+                log_turbo_event("release_protection_reconcile_error", branch=active_release_branch, error=type(exc).__name__)
+                print(
+                    f"[turbo] WARNING: release branch protection reconcile failed for {active_release_branch}: {safe_err}",
+                    file=sys.stderr,
+                )
+                summary["release_protection"] = {"branch": active_release_branch, "status": "error", "error": safe_err}
+        else:
+            summary["release_protection"] = _reconcile_active_release_protection(
+                repo, active_release_branch, sync_repo_dir, dry_run=dry_run,
+            )
     if not run_owner_gate:
         return summary
     if sync_repo_dir is None:
@@ -792,6 +850,10 @@ def run_pre_cycle_governance_hooks(
                 1 for a in gate_actions
                 if getattr(a, "action", "") in ("auto_merge_refused", "auto_merge_attestation_abort")
             )
+            attempt_recorded_count = sum(
+                1 for a in gate_actions
+                if getattr(a, "action", "") == "attempt_already_recorded"
+            )
             log_turbo_event(
                 "owner_gate",
                 branch=active_release_branch,
@@ -799,6 +861,7 @@ def run_pre_cycle_governance_hooks(
                 protocol_bugs=bug_count,
                 auto_merged=auto_merged_count,
                 auto_merge_refused=auto_merge_refused_count,
+                attempt_already_recorded=attempt_recorded_count,
             )
             if bug_count:
                 print(

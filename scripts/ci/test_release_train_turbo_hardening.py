@@ -426,6 +426,42 @@ class TurboHardeningTests(unittest.TestCase):
             self.assertEqual(action, "wait_idle")
             self.assertEqual(received, [("2026-12-14", "release/2026-12-13")], msg=f"mode={mode}")
 
+    def test_11_pre_cycle_hooks_reconcile_release_protection_strict_false_before_owner_gate(self) -> None:
+        order: list[str] = []
+        summary = helpers.run_pre_cycle_governance_hooks(
+            repo="oahcom/AiMemoryBrainArchitecture",
+            cst_date="2026-12-14",
+            repo_dir=self.tmp,
+            resolve_branch_fn=lambda _r, _d: "release/2026-12-14",
+            main_sync_fn=lambda **_kw: (order.append("main_sync"), type("R", (), {"action": "in_sync", "pr_number": None})())[1],
+            reconcile_protection_fn=lambda _r, br, _d: (order.append(f"reconcile:{br}"), {"branch": br, "status": "reconciled", "strict": False})[1],
+            owner_gate_fn=lambda **_kw: (order.append("owner_gate"), [])[1],
+        )
+        self.assertEqual(order, ["main_sync", "reconcile:release/2026-12-14", "owner_gate"])
+        self.assertEqual(summary["release_protection"]["status"], "reconciled")
+        self.assertFalse(summary["release_protection"]["strict"])
+
+        # Production helper reconciles existing branch with strict=False, locked=False
+        from scripts.ci.release_train_github import GitHubCLI
+        with mock.patch.object(GitHubCLI, "branch_exists", return_value=True), \
+             mock.patch("scripts.ci.release_train_selection.load_required_checks", return_value=["pr-gate", "rust-gates", "ci-contract"]), \
+             mock.patch.object(GitHubCLI, "reconcile_integration_release_protection") as mock_rec, \
+             contextlib.redirect_stdout(io.StringIO()):
+            res_ok = helpers._reconcile_active_release_protection("oahcom/AiMemoryBrainArchitecture", "release/2026-12-14", self.tmp)
+        self.assertEqual(res_ok["status"], "reconciled")
+        mock_rec.assert_called_once_with("release/2026-12-14", ["pr-gate", "rust-gates", "ci-contract"], locked=False)
+
+        # Failure (e.g. HTTP 403) logs explicitly instead of silently swallowing
+        err_buf = io.StringIO()
+        with mock.patch.object(GitHubCLI, "branch_exists", return_value=True), \
+             mock.patch("scripts.ci.release_train_selection.load_required_checks", return_value=["pr-gate"]), \
+             mock.patch.object(GitHubCLI, "reconcile_integration_release_protection", side_effect=RuntimeError("HTTP 403 Forbidden")), \
+             contextlib.redirect_stderr(err_buf), \
+             contextlib.redirect_stdout(io.StringIO()):
+            res_err = helpers._reconcile_active_release_protection("oahcom/AiMemoryBrainArchitecture", "release/2026-12-14", self.tmp)
+        self.assertEqual(res_err["status"], "error")
+        self.assertIn("release branch protection reconcile failed", err_buf.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()
