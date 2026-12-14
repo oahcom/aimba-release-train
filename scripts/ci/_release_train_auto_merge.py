@@ -43,6 +43,7 @@ from scripts.ci._release_train_auto_merge_helpers import (
     LOCKED_RECHECK_MAX_TIMEOUT_SECONDS,
     _compute_locked_probe_timeout,
     _invoke_locked_probe,
+    _locked_remaining_timeout,
     _is_aborted,
     _is_mergeable_unknown,
     _resolve_bounded_float,
@@ -529,6 +530,7 @@ def _fetch_and_verify_live_comments(
 ) -> tuple[list[Mapping[str, Any]] | None, AutoMergeResult | None]:
     """Fetch live comments Fail-Closed, validate Mapping items, receipts, and optionally V2 evidence."""
     is_locked = locked_timeout is not None
+    locked_deadline = (time.monotonic() + float(locked_timeout)) if is_locked else None
     stage = "pre-merge locked comments refresh" if is_locked else "live comments refresh"
     prefix = "pre-merge locked recheck failed: " if is_locked else ""
     if get_comments_fn is None:
@@ -563,10 +565,11 @@ def _fetch_and_verify_live_comments(
     latest_receipt = receipts[-1]
     receipt_matches = latest_receipt.head == head_sha
     if not receipt_matches and latest_receipt.status == "passed" and latest_receipt.fp and repo_root is not None and base_sha:
-        inh_state, inh_reason = check_pr_receipt_inheritance(
-            repo_root, base_sha=base_sha, head_sha=head_sha,
-            receipt_head=latest_receipt.head, receipt_fp=latest_receipt.fp, pr_number=pr_number,
-        )
+        rem = _locked_remaining_timeout(locked_deadline)
+        if rem == 0.0:
+            return None, AutoMergeResult(pr_number, head_sha, "transient_error", False, f"{prefix}locked timeout budget exhausted before diff fingerprint verification", command)
+        inh_kw: dict[str, Any] = {"timeout": rem} if rem is not None else {}
+        inh_state, inh_reason = check_pr_receipt_inheritance(repo_root, base_sha=base_sha, head_sha=head_sha, receipt_head=latest_receipt.head, receipt_fp=latest_receipt.fp, pr_number=pr_number, **inh_kw)
         if inh_state == "unknown":
             return None, AutoMergeResult(pr_number=pr_number, head_sha=head_sha, status="transient_error", reason=f"{prefix}diff fingerprint verification unknown: {inh_reason}", command=command)
         receipt_matches = inh_state == "matched"
@@ -578,16 +581,11 @@ def _fetch_and_verify_live_comments(
             f"head={latest_receipt.head[:12]} (expected passed for {head_sha[:12]})",
         )
     if verify_evidence:
-        ev_ok, ev_reason = verify_review_evidence(
-            _extract_comment_bodies(items),
-            head_sha,
-            session_verifier=session_verifier,
-            pr_number=pr_number,
-            repo=repo,
-            commit_timestamp=commit_ts,
-            repo_root=repo_root,
-            base_sha=base_sha,
-        )
+        rem = _locked_remaining_timeout(locked_deadline)
+        if rem == 0.0:
+            return None, AutoMergeResult(pr_number, head_sha, "transient_error", False, f"{prefix}locked timeout budget exhausted before AIMBA_REVIEW_EVIDENCE verification", command)
+        ev_kw: dict[str, Any] = {"timeout": rem} if rem is not None else {}
+        ev_ok, ev_reason = verify_review_evidence(_extract_comment_bodies(items), head_sha, session_verifier=session_verifier, pr_number=pr_number, repo=repo, commit_timestamp=commit_ts, repo_root=repo_root, base_sha=base_sha, **ev_kw)
         if not ev_ok:
             if ev_reason.startswith("git_fingerprint_unknown:"):
                 return None, AutoMergeResult(pr_number=pr_number, head_sha=head_sha, status="transient_error", reason=f"{prefix}AIMBA_REVIEW_EVIDENCE unknown: {ev_reason}", command=command)

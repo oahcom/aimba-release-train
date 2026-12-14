@@ -6,6 +6,7 @@ import contextlib
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -43,8 +44,17 @@ def pr_diff_fingerprint_matches(expected_fp: str | None, actual_fp: str | None) 
     return bool(norm_exp and norm_act and norm_exp == norm_act)
 
 
+def _remaining_budget(deadline: float, *, cap: float | None = None) -> float:
+    rem = deadline - time.monotonic()
+    if rem <= 0.0:
+        return 0.0
+    return min(rem, cap) if cap is not None else rem
+
+
 def _has_local_commit(root_path: Path, sha: str, *, timeout: float = 10.0) -> bool | None:
     """Return True if `sha` exists as a commit in `root_path`, False if missing, None on git/OS error."""
+    if timeout <= 0.0:
+        return None
     try:
         proc = subprocess.run(
             ["git", "-C", str(root_path), "cat-file", "-e", f"{sha}^{{commit}}"],
@@ -62,15 +72,71 @@ def _has_local_commit(root_path: Path, sha: str, *, timeout: float = 10.0) -> bo
     return False
 
 
+def _is_shallow_repository(root_path: Path, *, timeout: float = 10.0) -> bool | None:
+    """Return True if shallow, False if non-shallow, or None on git/OS runtime error."""
+    if timeout <= 0.0:
+        return None
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(root_path), "rev-parse", "--is-shallow-repository"],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    out = (proc.stdout or "").strip().lower()
+    if out == "false":
+        return False
+    if out == "true":
+        return True
+    return None
+
+
+def _is_old_head_unreachable_non_shallow(
+    root_path: Path,
+    *,
+    base_sha: str,
+    head_sha: str,
+    old_head_sha: str,
+    deadline: float,
+) -> bool:
+    """Return True iff base & head are local, old_head is missing, and repo is non-shallow."""
+    if not (
+        _GIT_SHA_RE.fullmatch(base_sha)
+        and _GIT_SHA_RE.fullmatch(head_sha)
+        and _GIT_SHA_RE.fullmatch(old_head_sha)
+    ):
+        return False
+    for sha, expected in ((base_sha, True), (head_sha, True), (old_head_sha, False)):
+        rem = _remaining_budget(deadline, cap=10.0)
+        if rem <= 0.0:
+            return False
+        if _has_local_commit(root_path, sha, timeout=rem) is not expected:
+            return False
+    rem = _remaining_budget(deadline, cap=10.0)
+    if rem <= 0.0:
+        return False
+    return _is_shallow_repository(root_path, timeout=rem) is False
+
+
 def _collect_missing_commits(
     root_path: Path,
     shas: Sequence[str],
     *,
     timeout: float = 10.0,
+    deadline: float | None = None,
 ) -> tuple[list[str] | None, str]:
+    eff_deadline = deadline if deadline is not None else (time.monotonic() + float(timeout))
     missing: list[str] = []
     for sha in shas:
-        present = _has_local_commit(root_path, sha, timeout=timeout)
+        rem = _remaining_budget(eff_deadline, cap=min(float(timeout), 10.0))
+        if rem <= 0.0:
+            return None, f"timeout budget exhausted checking {sha[:12]} in {root_path}"
+        present = _has_local_commit(root_path, sha, timeout=rem)
         if present is None:
             return None, f"git cat-file runtime error checking {sha[:12]} in {root_path}"
         if not present:
@@ -85,6 +151,7 @@ def ensure_commits_fetched(
     pr_number: int | None = None,
     remote: str = "origin",
     timeout: float = 30.0,
+    deadline: float | None = None,
 ) -> tuple[bool, str]:
     """Ensure all commit SHAs exist locally in `repo_root`, fetching read-only on demand.
 
@@ -98,6 +165,10 @@ def ensure_commits_fetched(
     if not root_path.is_dir():
         return False, f"repo_root does not exist: {root_path}"
 
+    eff_deadline = deadline if deadline is not None else (time.monotonic() + float(timeout))
+    if _remaining_budget(eff_deadline) <= 0.0:
+        return False, "timeout budget exhausted before commit check"
+
     unique_shas: list[str] = []
     for raw in shas:
         norm = str(raw or "").strip().lower()
@@ -110,7 +181,7 @@ def ensure_commits_fetched(
     if not unique_shas:
         return True, "ok"
 
-    missing, check_err = _collect_missing_commits(root_path, unique_shas, timeout=min(timeout, 10.0))
+    missing, check_err = _collect_missing_commits(root_path, unique_shas, deadline=eff_deadline)
     if missing is None:
         return False, check_err
     if not missing:
@@ -119,14 +190,18 @@ def ensure_commits_fetched(
     from scripts.ci.release_train_git_utils import is_managed_repo_lock_held, managed_repo_lock
     from scripts.ci.release_train_github import build_github_git_env
 
+    lock_rem = _remaining_budget(eff_deadline, cap=30.0)
+    if lock_rem <= 0.0:
+        return False, "timeout budget exhausted before managed_repo_lock"
+
     lock_ctx = (
         contextlib.nullcontext()
         if is_managed_repo_lock_held(root_path)
-        else managed_repo_lock(root_path, timeout_seconds=min(timeout, 30.0))
+        else managed_repo_lock(root_path, timeout_seconds=lock_rem)
     )
     try:
         with lock_ctx:
-            missing, check_err = _collect_missing_commits(root_path, unique_shas, timeout=min(timeout, 10.0))
+            missing, check_err = _collect_missing_commits(root_path, unique_shas, deadline=eff_deadline)
             if missing is None:
                 return False, check_err
             if not missing:
@@ -137,6 +212,10 @@ def ensure_commits_fetched(
 
             def _run_readonly_fetch(refspecs: Sequence[str]) -> bool:
                 nonlocal last_err
+                rem = _remaining_budget(eff_deadline)
+                if rem <= 0.0:
+                    last_err = "timeout budget exhausted before git fetch"
+                    return False
                 try:
                     proc = subprocess.run(
                         [
@@ -151,7 +230,7 @@ def ensure_commits_fetched(
                         ],
                         capture_output=True,
                         text=True,
-                        timeout=timeout,
+                        timeout=rem,
                         check=False,
                         env=git_env,
                     )
@@ -165,7 +244,7 @@ def ensure_commits_fetched(
 
             if isinstance(pr_number, int) and pr_number > 0:
                 _run_readonly_fetch([f"refs/pull/{pr_number}/head"])
-                missing, check_err = _collect_missing_commits(root_path, missing, timeout=min(timeout, 10.0))
+                missing, check_err = _collect_missing_commits(root_path, missing, deadline=eff_deadline)
                 if missing is None:
                     return False, check_err
                 if not missing:
@@ -173,9 +252,12 @@ def ensure_commits_fetched(
 
             if not _run_readonly_fetch(missing) and len(missing) > 1:
                 for sha in list(missing):
+                    if _remaining_budget(eff_deadline) <= 0.0:
+                        last_err = "timeout budget exhausted during per-sha git fetch"
+                        break
                     _run_readonly_fetch([sha])
 
-            missing, check_err = _collect_missing_commits(root_path, missing, timeout=min(timeout, 10.0))
+            missing, check_err = _collect_missing_commits(root_path, missing, deadline=eff_deadline)
             if missing is None:
                 return False, check_err
             if not missing:
@@ -193,6 +275,7 @@ def compute_pr_diff_fingerprint_result(
     head_sha: str,
     *,
     timeout: float = 15.0,
+    deadline: float | None = None,
 ) -> tuple[str | None, str | None]:
     """Compute PR diff fingerprint and separate deterministic None from Git runtime errors.
 
@@ -212,12 +295,17 @@ def compute_pr_diff_fingerprint_result(
     if not (_GIT_SHA_RE.fullmatch(norm_base) and _GIT_SHA_RE.fullmatch(norm_head)):
         return None, None
 
+    eff_deadline = deadline if deadline is not None else (time.monotonic() + float(timeout))
+    rem = _remaining_budget(eff_deadline)
+    if rem <= 0.0:
+        return None, "timeout budget exhausted before git merge-base"
+
     try:
         mb = subprocess.run(
             ["git", "-C", str(root_path), "merge-base", "--all", norm_base, norm_head],
             capture_output=True,
             text=True,
-            timeout=timeout,
+            timeout=rem,
             check=False,
         )
     except (OSError, subprocess.SubprocessError) as exc:
@@ -234,6 +322,10 @@ def compute_pr_diff_fingerprint_result(
     if not _GIT_SHA_RE.fullmatch(merge_base):
         return None, f"invalid merge-base output: {merge_base!r}"
 
+    rem = _remaining_budget(eff_deadline)
+    if rem <= 0.0:
+        return None, "timeout budget exhausted before git diff"
+
     try:
         diff = subprocess.run(
             [
@@ -244,11 +336,13 @@ def compute_pr_diff_fingerprint_result(
                 "--raw",
                 "--no-renames",
                 "--no-abbrev",
+                "--ignore-submodules=none",
+                "--no-ext-diff",
                 "-z",
                 f"{merge_base}..{norm_head}",
             ],
             capture_output=True,
-            timeout=timeout,
+            timeout=rem,
             check=False,
         )
     except (OSError, subprocess.SubprocessError) as exc:
@@ -329,6 +423,8 @@ def is_git_ancestor_tri(
     norm_desc = str(descendant_sha or "").strip().lower()
     if not (_GIT_SHA_RE.fullmatch(norm_anc) and _GIT_SHA_RE.fullmatch(norm_desc)):
         return False
+    if timeout <= 0.0:
+        return None
     try:
         proc = subprocess.run(
             ["git", "-C", str(root_path), "merge-base", "--is-ancestor", norm_anc, norm_desc],
@@ -380,24 +476,43 @@ def check_pr_receipt_inheritance(
     if repo_root is None or not norm_base or not norm_head or not norm_receipt_head:
         return "mismatch", "missing repo_root or SHA context for receipt inheritance"
 
+    deadline = time.monotonic() + float(timeout)
+    if _remaining_budget(deadline) <= 0.0:
+        return "unknown", "timeout budget exhausted before receipt inheritance check"
+
     fetched_ok, fetch_reason = ensure_commits_fetched(
         repo_root,
         [norm_base, norm_head, norm_receipt_head],
         pr_number=pr_number,
         remote=remote,
         timeout=timeout,
+        deadline=deadline,
     )
     if not fetched_ok:
+        if _is_old_head_unreachable_non_shallow(
+            Path(repo_root),
+            base_sha=norm_base,
+            head_sha=norm_head,
+            old_head_sha=norm_receipt_head,
+            deadline=deadline,
+        ):
+            return "mismatch", "old_head_unreachable_non_shallow"
         return "unknown", f"ensure_commits_fetched failed: {fetch_reason}"
 
-    anc = is_git_ancestor_tri(repo_root, norm_receipt_head, norm_head, timeout=min(timeout, 15.0))
+    anc_rem = _remaining_budget(deadline, cap=15.0)
+    if anc_rem <= 0.0:
+        return "unknown", "timeout budget exhausted before git ancestry check"
+    anc = is_git_ancestor_tri(repo_root, norm_receipt_head, norm_head, timeout=anc_rem)
     if anc is None:
         return "unknown", f"git ancestry check failed for {norm_receipt_head[:12]}..{norm_head[:12]}"
     if not anc:
         return "mismatch", f"receipt head {norm_receipt_head[:12]} is not a git ancestor of {norm_head[:12]}"
 
+    fp_rem = _remaining_budget(deadline, cap=15.0)
+    if fp_rem <= 0.0:
+        return "unknown", "timeout budget exhausted before diff fingerprint check"
     current_fp, fp_err = compute_pr_diff_fingerprint_result(
-        repo_root, norm_base, norm_head, timeout=min(timeout, 15.0)
+        repo_root, norm_base, norm_head, timeout=fp_rem, deadline=deadline
     )
     if fp_err is not None:
         return "unknown", fp_err
@@ -426,32 +541,54 @@ def check_pr_evidence_inheritance(
     if repo_root is None or not norm_base or not norm_head or not norm_ev_head:
         return "mismatch", "missing repo_root or SHA context for evidence inheritance"
 
+    deadline = time.monotonic() + float(timeout)
+    if _remaining_budget(deadline) <= 0.0:
+        return "unknown", "timeout budget exhausted before evidence inheritance check"
+
     fetched_ok, fetch_reason = ensure_commits_fetched(
         repo_root,
         [norm_base, norm_head, norm_ev_head],
         pr_number=pr_number,
         remote=remote,
         timeout=timeout,
+        deadline=deadline,
     )
     if not fetched_ok:
+        if _is_old_head_unreachable_non_shallow(
+            Path(repo_root),
+            base_sha=norm_base,
+            head_sha=norm_head,
+            old_head_sha=norm_ev_head,
+            deadline=deadline,
+        ):
+            return "mismatch", "old_head_unreachable_non_shallow"
         return "unknown", f"ensure_commits_fetched failed: {fetch_reason}"
 
-    anc = is_git_ancestor_tri(repo_root, norm_ev_head, norm_head, timeout=min(timeout, 15.0))
+    anc_rem = _remaining_budget(deadline, cap=15.0)
+    if anc_rem <= 0.0:
+        return "unknown", "timeout budget exhausted before git ancestry check"
+    anc = is_git_ancestor_tri(repo_root, norm_ev_head, norm_head, timeout=anc_rem)
     if anc is None:
         return "unknown", f"git ancestry check failed for {norm_ev_head[:12]}..{norm_head[:12]}"
     if not anc:
         return "mismatch", f"evidence head {norm_ev_head[:12]} is not a git ancestor of {norm_head[:12]}"
 
+    head_rem = _remaining_budget(deadline, cap=15.0)
+    if head_rem <= 0.0:
+        return "unknown", "timeout budget exhausted before head diff fingerprint check"
     head_fp, head_err = compute_pr_diff_fingerprint_result(
-        repo_root, norm_base, norm_head, timeout=min(timeout, 15.0)
+        repo_root, norm_base, norm_head, timeout=head_rem, deadline=deadline
     )
     if head_err is not None:
         return "unknown", head_err
     if not head_fp:
         return "mismatch", "current head diff fingerprint unavailable (fail-closed)"
 
+    ev_rem = _remaining_budget(deadline, cap=15.0)
+    if ev_rem <= 0.0:
+        return "unknown", "timeout budget exhausted before evidence diff fingerprint check"
     ev_fp, ev_err = compute_pr_diff_fingerprint_result(
-        repo_root, norm_base, norm_ev_head, timeout=min(timeout, 15.0)
+        repo_root, norm_base, norm_ev_head, timeout=ev_rem, deadline=deadline
     )
     if ev_err is not None:
         return "unknown", ev_err

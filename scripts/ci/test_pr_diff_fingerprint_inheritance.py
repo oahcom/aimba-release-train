@@ -6,9 +6,11 @@ import hashlib
 import os
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 from scripts.ci import _release_train_auto_merge as auto_merge
 from scripts.ci import _release_train_diff_fingerprint as fp_mod
@@ -604,6 +606,287 @@ class TestPRDiffFingerprintInheritance(unittest.TestCase):
         self.assertEqual(res.status, "refused", res.reason)
         self.assertFalse(res.merged)
         self.assertEqual(merge_calls, [])
+
+    def test_gitlink_submodule_ignore_all_and_no_ext_diff_affect_fingerprint(self) -> None:
+        # P1-1: .gitmodules with ignore=all + diff.external=/bin/false must NOT mask 160000 gitlink changes
+        sub_repo = Path(self._td.name) / "submod"
+        sub_repo.mkdir()
+        _git(sub_repo, "init", "-b", "main")
+        _git(sub_repo, "config", "user.name", "Test Bot")
+        _git(sub_repo, "config", "user.email", "test@example.com")
+        (sub_repo / "lib.txt").write_text("v1\n", encoding="utf-8")
+        _git(sub_repo, "add", "lib.txt")
+        _git(sub_repo, "commit", "-m", "sub v1")
+        sub_c1 = _git(sub_repo, "rev-parse", "HEAD")
+        (sub_repo / "lib.txt").write_text("v2\n", encoding="utf-8")
+        _git(sub_repo, "commit", "-am", "sub v2")
+        sub_c2 = _git(sub_repo, "rev-parse", "HEAD")
+
+        _git(self.repo, "checkout", "-b", "feat/gitlink", self.base_1)
+        (self.repo / ".gitmodules").write_text(
+            '[submodule "deps/sub"]\n\tpath = deps/sub\n\turl = ./submod\n\tignore = all\n',
+            encoding="utf-8",
+        )
+        _git(self.repo, "add", ".gitmodules")
+        _git(self.repo, "update-index", "--add", "--cacheinfo", f"160000,{sub_c1},deps/sub")
+        _git(self.repo, "commit", "-m", "feat: add submodule gitlink v1 with ignore=all")
+        head_sub1 = _git(self.repo, "rev-parse", "HEAD")
+
+        _git(self.repo, "config", "submodule.deps/sub.ignore", "all")
+        _git(self.repo, "config", "diff.external", "/bin/false")
+
+        _git(self.repo, "update-index", "--cacheinfo", f"160000,{sub_c2},deps/sub")
+        _git(self.repo, "commit", "-m", "feat: tamper submodule gitlink to v2")
+        head_sub2 = _git(self.repo, "rev-parse", "HEAD")
+
+        fp_sub1 = fp_mod.compute_pr_diff_fingerprint(self.repo, self.base_1, head_sub1)
+        fp_sub2 = fp_mod.compute_pr_diff_fingerprint(self.repo, self.base_1, head_sub2)
+        self.assertIsNotNone(fp_sub1)
+        self.assertIsNotNone(fp_sub2)
+        self.assertNotEqual(fp_sub1, fp_sub2)
+
+    def test_symlink_and_special_filename_changes_affect_fingerprint(self) -> None:
+        # Symlink (120000) retargeting and filenames containing spaces/newlines must enter fingerprint
+        _git(self.repo, "checkout", "-b", "feat/symlink-special", self.base_1)
+        os.symlink("target_a", self.repo / "my_link")
+        special_dir = self.repo / "dir with space"
+        special_dir.mkdir()
+        special_file = special_dir / "file\nwith newline.txt"
+        special_file.write_text("content-1\n", encoding="utf-8")
+        _git(self.repo, "add", "my_link", "dir with space")
+        _git(self.repo, "commit", "-m", "feat: add symlink and special filename")
+        head_1 = _git(self.repo, "rev-parse", "HEAD")
+        fp_1 = fp_mod.compute_pr_diff_fingerprint(self.repo, self.base_1, head_1)
+        self.assertIsNotNone(fp_1)
+
+        os.unlink(self.repo / "my_link")
+        os.symlink("target_b", self.repo / "my_link")
+        _git(self.repo, "add", "my_link")
+        _git(self.repo, "commit", "-m", "feat: retarget symlink")
+        head_2 = _git(self.repo, "rev-parse", "HEAD")
+        fp_2 = fp_mod.compute_pr_diff_fingerprint(self.repo, self.base_1, head_2)
+        self.assertIsNotNone(fp_2)
+        self.assertNotEqual(fp_1, fp_2)
+
+        special_file.write_text("content-2\n", encoding="utf-8")
+        _git(self.repo, "add", "dir with space")
+        _git(self.repo, "commit", "-m", "feat: update special filename content")
+        head_3 = _git(self.repo, "rev-parse", "HEAD")
+        fp_3 = fp_mod.compute_pr_diff_fingerprint(self.repo, self.base_1, head_3)
+        self.assertIsNotNone(fp_3)
+        self.assertNotEqual(fp_2, fp_3)
+
+    def test_locked_timeout_budget_propagation_and_exhaustion(self) -> None:
+        # P1-2: _fetch_and_verify_live_comments deducts get_comments_fn elapsed time and propagates remaining timeout
+        fp1 = fp_mod.compute_pr_diff_fingerprint(self.repo, self.base_1, self.pr_head_1)
+        receipt = gate.format_owner_gate_receipt(1, self.pr_head_1, "passed", diff_fingerprint=fp1)
+        ev_comment = _make_v2_evidence_comment(self.pr_head_1)
+        comments = [_comment(receipt), _comment(ev_comment)]
+
+        seen_timeouts: dict[str, float | None] = {}
+        orig_receipt_check = auto_merge.check_pr_receipt_inheritance
+        orig_ev_verify = auto_merge.verify_review_evidence
+
+        def _spy_receipt(*args: Any, **kwargs: Any) -> tuple[str, str]:
+            seen_timeouts["receipt"] = kwargs.get("timeout")
+            return orig_receipt_check(*args, **kwargs)
+
+        def _spy_evidence(*args: Any, **kwargs: Any) -> tuple[bool, str]:
+            seen_timeouts["evidence"] = kwargs.get("timeout")
+            return orig_ev_verify(*args, **kwargs)
+
+        def _slow_comments(_r: str, _n: int, **_kw: Any) -> list[dict[str, Any]]:
+            time.sleep(0.05)
+            return comments
+
+        with (
+            mock.patch.object(auto_merge, "check_pr_receipt_inheritance", side_effect=_spy_receipt),
+            mock.patch.object(auto_merge, "verify_review_evidence", side_effect=_spy_evidence),
+        ):
+            items, err = auto_merge._fetch_and_verify_live_comments(
+                "oahcom/aimba-release-train",
+                101,
+                self.pr_head_2,
+                trusted_logins=frozenset({"oahcom"}),
+                get_comments_fn=_slow_comments,
+                session_verifier=lambda _m, s: (s == self.pr_head_1, "ok"),
+                commit_ts="2026-12-14T00:00:00Z",
+                verify_evidence=True,
+                locked_timeout=2.5,
+                repo_root=self.repo,
+                base_sha=self.base_2,
+            )
+        self.assertIsNone(err)
+        self.assertIsNotNone(items)
+        self.assertIsNotNone(seen_timeouts.get("receipt"))
+        self.assertIsNotNone(seen_timeouts.get("evidence"))
+        assert seen_timeouts["receipt"] is not None and seen_timeouts["evidence"] is not None
+        self.assertGreater(seen_timeouts["receipt"], 0.0)
+        self.assertLess(seen_timeouts["receipt"], 2.5)
+        self.assertGreater(seen_timeouts["evidence"], 0.0)
+        self.assertLessEqual(seen_timeouts["evidence"], seen_timeouts["receipt"])
+
+        # When get_comments_fn consumes the entire locked_timeout budget, return transient_error without running git
+        def _exhausting_comments(_r: str, _n: int, **_kw: Any) -> list[dict[str, Any]]:
+            time.sleep(0.08)
+            return comments
+
+        with (
+            mock.patch.object(auto_merge, "check_pr_receipt_inheritance") as mock_rcpt,
+            mock.patch.object(auto_merge, "verify_review_evidence") as mock_ev,
+        ):
+            items_exp, err_exp = auto_merge._fetch_and_verify_live_comments(
+                "oahcom/aimba-release-train",
+                101,
+                self.pr_head_2,
+                trusted_logins=frozenset({"oahcom"}),
+                get_comments_fn=_exhausting_comments,
+                session_verifier=lambda _m, s: (s == self.pr_head_1, "ok"),
+                commit_ts="2026-12-14T00:00:00Z",
+                verify_evidence=True,
+                locked_timeout=0.04,
+                repo_root=self.repo,
+                base_sha=self.base_2,
+            )
+        self.assertIsNone(items_exp)
+        self.assertIsNotNone(err_exp)
+        self.assertEqual(err_exp.status, "transient_error")
+        self.assertIn("locked timeout budget exhausted", err_exp.reason)
+        mock_rcpt.assert_not_called()
+        mock_ev.assert_not_called()
+
+        # Direct zero-timeout inheritance checks immediately return unknown
+        st_r, _ = fp_mod.check_pr_receipt_inheritance(
+            self.repo, base_sha=self.base_2, head_sha=self.pr_head_2,
+            receipt_head=self.pr_head_1, receipt_fp=fp1, timeout=0.0,
+        )
+        st_e, _ = fp_mod.check_pr_evidence_inheritance(
+            self.repo, base_sha=self.base_2, head_sha=self.pr_head_2,
+            evidence_head=self.pr_head_1, timeout=0.0,
+        )
+        self.assertEqual(st_r, "unknown")
+        self.assertEqual(st_e, "unknown")
+
+    def test_multi_comment_unknown_evidence_not_masked_by_prior_invalid_comment(self) -> None:
+        # P2-1: Invalid newer comment must NOT mask git_fingerprint_unknown from an older valid V2 evidence comment
+        bare = Path(self._td.name) / "origin_p21.git"
+        _git(Path(self._td.name), "init", "--bare", str(bare))
+        _git(self.repo, "remote", "add", "origin_p21", str(bare))
+        _git(self.repo, "push", "origin_p21", f"{self.base_1}:refs/heads/main", f"{self.pr_head_1}:refs/heads/feat/pr-101")
+        stale_broken = Path(self._td.name) / "stale_broken_p21"
+        _git(Path(self._td.name), "clone", "--no-local", "--single-branch", "--branch", "feat/pr-101", str(bare), str(stale_broken))
+        _git(stale_broken, "remote", "set-url", "origin", str(Path(self._td.name) / "missing-p21.git"))
+
+        valid_old_ev = _make_v2_evidence_comment(self.pr_head_1)
+        invalid_newer_ev = ev.render_review_evidence_marker({
+            "schema_version": 2,
+            "head_sha": self.pr_head_2,
+            "verdict": "REJECT",
+            "worker_session": "11111111-1111-4111-8111-111111111111",
+            "reviewer_1": "22222222-2222-4222-8222-222222222222",
+            "reviewer_2": "33333333-3333-4333-8333-333333333333",
+        })
+
+        ok, reason = ev.verify_review_evidence(
+            [valid_old_ev, invalid_newer_ev],
+            self.pr_head_2,
+            session_verifier=lambda _m, _s: (True, "ok"),
+            min_schema_version=ev.EVIDENCE_SCHEMA_V2,
+            repo_root=stale_broken,
+            base_sha=self.base_2,
+            pr_number=101,
+        )
+        self.assertFalse(ok)
+        self.assertTrue(reason.startswith("git_fingerprint_unknown:"), reason)
+
+        # End-to-end via _fetch_and_verify_live_comments: must yield transient_error, NOT refused
+        exact_receipt = gate.format_owner_gate_receipt(1, self.pr_head_2, "passed")
+        _, err = auto_merge._fetch_and_verify_live_comments(
+            "oahcom/aimba-release-train",
+            101,
+            self.pr_head_2,
+            trusted_logins=frozenset({"oahcom"}),
+            get_comments_fn=lambda _r, _n: [_comment(exact_receipt), _comment(valid_old_ev), _comment(invalid_newer_ev)],
+            session_verifier=lambda _m, _s: (True, "ok"),
+            commit_ts="2026-12-14T00:00:00Z",
+            verify_evidence=True,
+            repo_root=stale_broken,
+            base_sha=self.base_2,
+        )
+        self.assertIsNotNone(err)
+        self.assertEqual(err.status, "transient_error", err.reason)
+
+    def test_force_push_unreachable_old_head_non_shallow_returns_mismatch(self) -> None:
+        # P2-2: In a non-shallow repo where base & head are local, an unreachable force-pushed old head is deterministic mismatch
+        bare = Path(self._td.name) / "origin_fp.git"
+        _git(Path(self._td.name), "init", "--bare", str(bare))
+        _git(bare, "config", "uploadpack.allowReachableSHA1InWant", "true")
+        _git(self.repo, "remote", "add", "origin_fp", str(bare))
+
+        # Create force-pushed replacement commit on feat/pr-101-force (does NOT descend from pr_head_1)
+        _git(self.repo, "checkout", "-b", "feat/pr-101-force", self.base_2)
+        (self.repo / "feature.py").write_text("VALUE = 42\n", encoding="utf-8")
+        _git(self.repo, "commit", "-am", "feat: force-pushed rewrite")
+        pr_head_force = _git(self.repo, "rev-parse", "HEAD")
+
+        # Push ONLY main (base_2) and force-pushed PR head (pr_head_force) — pr_head_1 is never pushed (simulates GC/force-push)
+        _git(self.repo, "push", "origin_fp", f"{self.base_2}:refs/heads/main", f"{pr_head_force}:refs/pull/101/head")
+
+        non_shallow = Path(self._td.name) / "non_shallow_clone"
+        _git(Path(self._td.name), "clone", "--no-local", str(bare), str(non_shallow))
+        self.assertEqual(_git(non_shallow, "rev-parse", "--is-shallow-repository"), "false")
+
+        fp1 = fp_mod.compute_pr_diff_fingerprint(self.repo, self.base_1, self.pr_head_1)
+        st_r, reason_r = fp_mod.check_pr_receipt_inheritance(
+            non_shallow,
+            base_sha=self.base_2,
+            head_sha=pr_head_force,
+            receipt_head=self.pr_head_1,
+            receipt_fp=fp1,
+            pr_number=101,
+        )
+        self.assertEqual(st_r, "mismatch", reason_r)
+        self.assertEqual(reason_r, "old_head_unreachable_non_shallow")
+
+        st_e, reason_e = fp_mod.check_pr_evidence_inheritance(
+            non_shallow,
+            base_sha=self.base_2,
+            head_sha=pr_head_force,
+            evidence_head=self.pr_head_1,
+            pr_number=101,
+        )
+        self.assertEqual(st_e, "mismatch", reason_e)
+        self.assertEqual(reason_e, "old_head_unreachable_non_shallow")
+
+        # Owner gate breaks out of deadlock and triggers Run 2 re-review instead of looping in transient_error
+        old_receipt = gate.format_owner_gate_receipt(1, self.pr_head_1, "passed", diff_fingerprint=fp1)
+        posted: list[str] = []
+        act = gate.evaluate_pr_owner_gate(
+            "oahcom/aimba-release-train",
+            _make_pr(101, base_sha=self.base_2, head_sha=pr_head_force),
+            comments=[_comment(old_receipt)],
+            trusted_logins=frozenset({"oahcom"}),
+            repo_root=non_shallow,
+            run_owner_review_fn=lambda *_a, **_kw: gate.OwnerReviewOutcome(status="passed", summary="re-reviewed"),
+            post_comment_fn=lambda _r, _n, body: posted.append(body),
+            rerun_pr_gate_fn=lambda *_a, **_kw: 0,
+        )
+        self.assertEqual(act.action, "reviewed_run2")
+        self.assertEqual(len(posted), 1)
+
+        # Safety boundary: in a shallow clone, unreachable old head MUST remain unknown (Fail-Closed)
+        shallow_clone = Path(self._td.name) / "shallow_clone"
+        _git(Path(self._td.name), "clone", "--depth", "1", "--branch", "main", f"file://{bare}", str(shallow_clone))
+        self.assertEqual(_git(shallow_clone, "rev-parse", "--is-shallow-repository"), "true")
+        st_sh, reason_sh = fp_mod.check_pr_receipt_inheritance(
+            shallow_clone,
+            base_sha=self.base_2,
+            head_sha=pr_head_force,
+            receipt_head=self.pr_head_1,
+            receipt_fp=fp1,
+            pr_number=101,
+        )
+        self.assertEqual(st_sh, "unknown", reason_sh)
 
 
 if __name__ == "__main__":

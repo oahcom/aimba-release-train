@@ -6,6 +6,7 @@ import json
 import re
 import sqlite3
 import sys
+import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -498,6 +499,7 @@ def verify_review_evidence(
     rule_cutoffs: Optional[Mapping[int, str]] = None,
     repo_root: Optional[Path | str] = None,
     base_sha: Optional[str] = None,
+    timeout: Optional[float] = None,
 ) -> Tuple[bool, str]:
     """Verify at least one comment carries valid 2/2 independent review evidence for exact head_sha."""
     required_ver, ver_err = resolve_required_schema_version(
@@ -506,6 +508,8 @@ def verify_review_evidence(
     if ver_err is not None or required_ver is None:
         return False, ver_err or "failed to resolve required evidence schema version"
     first_failure: Optional[str] = None
+    unknown_failure: Optional[str] = None
+    deadline = (time.monotonic() + float(timeout)) if timeout is not None else None
     norm_base = str(base_sha or "").strip().lower()
     can_inherit = repo_root is not None and bool(norm_base)
     for body in reversed(comments or []):
@@ -521,15 +525,23 @@ def verify_review_evidence(
             else:
                 if not can_inherit:
                     continue
+                inh_kwargs: Dict[str, Any] = {}
+                if deadline is not None:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0.0:
+                        unknown_failure = unknown_failure or "git_fingerprint_unknown: timeout budget exhausted before evidence inheritance check"
+                        continue
+                    inh_kwargs["timeout"] = rem
                 inh_state, inh_reason = check_pr_evidence_inheritance(
                     repo_root,
                     base_sha=norm_base,
                     head_sha=head_sha,
                     evidence_head=ev_sha,
                     pr_number=pr_number,
+                    **inh_kwargs,
                 )
                 if inh_state == "unknown":
-                    first_failure = first_failure or f"git_fingerprint_unknown: {inh_reason}"
+                    unknown_failure = unknown_failure or f"git_fingerprint_unknown: {inh_reason}"
                     continue
                 if inh_state != "matched":
                     continue
@@ -579,6 +591,8 @@ def verify_review_evidence(
                     first_failure = first_failure or f"provenance failed: {s_reason}"
                     continue
             return True, "ok"
+    if unknown_failure is not None:
+        return False, unknown_failure
     if first_failure is not None:
         return False, first_failure
     return False, f"missing valid AIMBA_REVIEW_EVIDENCE for head {head_sha[:12]}"

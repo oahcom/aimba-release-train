@@ -277,6 +277,14 @@ def _compute_locked_probe_timeout(
     return min(LOCKED_RECHECK_MAX_TIMEOUT_SECONDS, remaining)
 
 
+def _locked_remaining_timeout(locked_deadline: float | None) -> float | None:
+    """Return remaining seconds (>0.0) before locked_deadline, 0.0 if exhausted, or None if unlocked."""
+    if locked_deadline is None:
+        return None
+    rem = locked_deadline - time.monotonic()
+    return rem if rem > 0.0 else 0.0
+
+
 def _invoke_locked_probe(
     fn: Callable[..., Any],
     repo: str,
