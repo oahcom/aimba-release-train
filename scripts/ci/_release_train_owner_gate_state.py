@@ -480,7 +480,10 @@ def try_reserve_attempt_with_lock(
     """Atomically check-and-reserve an attempt under bounded lock; fail-closed (False) on timeout/corrupt state."""
     if path is None:
         return True
-    head_lc = head_sha.lower()
+    head_lc = head_sha.strip().lower()
+    if not head_lc:
+        print(f"[owner-gate] WARNING: empty head_sha for {repo}#{pr_number} (fail-closed)", file=sys.stderr)
+        return False
     stale_ttl = resolve_stale_attempt_ttl_seconds(env=env)
     max_stale_recoveries = resolve_max_stale_recoveries(env=env)
     try:
@@ -563,14 +566,29 @@ def try_reserve_attempt_with_lock(
                     file=sys.stderr,
                 )
                 return True
+            for e in entries:
+                if not isinstance(e, Mapping) or not isinstance(e.get("head"), str) or not e.get("head").strip():
+                    print(
+                        f"[owner-gate] WARNING: invalid attempt entry for {key} in {path} (fail-closed)",
+                        file=sys.stderr,
+                    )
+                    return False
             same_head_entries = [
                 e for e in entries
-                if isinstance(e, Mapping) and str(e.get("head") or "").lower() == head_lc
+                if str(e["head"]).strip().lower() == head_lc
             ]
             if len(same_head_entries) >= max_runs:
                 print(
                     f"[owner-gate] INFO [ATTEMPT_ALREADY_RECORDED]: {rb_key} "
                     f"max_runs={max_runs} reached ({len(same_head_entries)}/{len(entries)} entries for head {head_lc}, fail-closed)",
+                    file=sys.stderr,
+                )
+                return False
+            max_total_per_pr = max(max_runs * 10, 20)
+            if len(entries) >= max_total_per_pr:
+                print(
+                    f"[owner-gate] WARNING [ATTEMPT_ALREADY_RECORDED]: {rb_key} "
+                    f"per-PR total cap reached ({len(entries)}/{max_total_per_pr}, fail-closed)",
                     file=sys.stderr,
                 )
                 return False

@@ -1292,5 +1292,68 @@ class CrossHeadMaxRunsIsolationTests(unittest.TestCase):
             self.assertEqual(sum(1 for e in entries if e["head"] == head_old), 2)
             self.assertEqual(sum(1 for e in entries if e["head"] == head_new), 2)
 
+    def test_corrupt_entries_and_empty_head_fail_closed_and_case_insensitive_head(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            state_path = Path(td) / "attempt_state.json"
+            repo = "oahcom/AiMemoryBrainArchitecture"
+            pr = 4187
+            head_lower = "c" * 40
+            head_upper = "C" * 40
+
+            # Empty head_sha fails closed
+            self.assertFalse(
+                state_mod.try_reserve_attempt_with_lock(
+                    state_path, repo, pr, 1, "   ",
+                    lock_fn=lambda *_a, **_k: contextlib.nullcontext(), max_runs=2,
+                )
+            )
+
+            # Mixed-case head_sha shares the same per-head quota
+            self.assertTrue(
+                state_mod.try_reserve_attempt_with_lock(
+                    state_path, repo, pr, 1, head_lower,
+                    lock_fn=lambda *_a, **_k: contextlib.nullcontext(), max_runs=2,
+                )
+            )
+            self.assertTrue(
+                state_mod.try_reserve_attempt_with_lock(
+                    state_path, repo, pr, 2, head_upper,
+                    lock_fn=lambda *_a, **_k: contextlib.nullcontext(), max_runs=2,
+                )
+            )
+            self.assertFalse(
+                state_mod.try_reserve_attempt_with_lock(
+                    state_path, repo, pr, 3, head_lower,
+                    lock_fn=lambda *_a, **_k: contextlib.nullcontext(), max_runs=2,
+                )
+            )
+
+            # Corrupt entry (missing head) fails closed
+            corrupt_path = Path(td) / "corrupt.json"
+            corrupt_path.write_text(json.dumps({f"{repo.lower()}#{pr}": [{"run": 1}]}), encoding="utf-8")
+            self.assertFalse(
+                state_mod.try_reserve_attempt_with_lock(
+                    corrupt_path, repo, pr, 2, head_lower,
+                    lock_fn=lambda *_a, **_k: contextlib.nullcontext(), max_runs=2,
+                )
+            )
+
+            # Per-PR total cap prevents unbounded cross-head state growth
+            cap_path = Path(td) / "cap.json"
+            for idx in range(20):
+                h = f"{idx:040x}"
+                self.assertTrue(
+                    state_mod.try_reserve_attempt_with_lock(
+                        cap_path, repo, pr, 1, h,
+                        lock_fn=lambda *_a, **_k: contextlib.nullcontext(), max_runs=2,
+                    )
+                )
+            self.assertFalse(
+                state_mod.try_reserve_attempt_with_lock(
+                    cap_path, repo, pr, 1, "f" * 40,
+                    lock_fn=lambda *_a, **_k: contextlib.nullcontext(), max_runs=2,
+                )
+            )
+
 if __name__ == "__main__":
     unittest.main()

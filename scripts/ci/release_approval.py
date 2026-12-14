@@ -208,9 +208,9 @@ def strip_non_authoritative_markdown(text: str) -> str:
     return _strip_non_authoritative_text(text)
 
 
-def _strip_code_for_conflict_scan(text: str) -> str:
-    """Strip fenced/block non-authoritative markdown and paired inline backticks without truncating on unclosed backticks."""
-    s = strip_non_authoritative_block_markdown(text or "")
+def _strip_code_for_conflict_scan(text: str, *, strip_block_markdown: bool = True) -> str:
+    """Strip optional block-level non-authoritative markdown and single-line paired inline backticks without truncating on unclosed backticks."""
+    s = strip_non_authoritative_block_markdown(text or "") if strip_block_markdown else (text or "")
     n = len(s)
     out: list[str] = []
     i = 0
@@ -220,12 +220,14 @@ def _strip_code_for_conflict_scan(text: str) -> str:
             while j < n and s[j] == "`":
                 j += 1
             ticks = j - i
+            line_end = s.find("\n", j)
+            limit = n if line_end == -1 else line_end
             k = j
             found = -1
-            while k < n:
+            while k < limit:
                 if s[k] == "`":
                     m = k
-                    while m < n and s[m] == "`":
+                    while m < limit and s[m] == "`":
                         m += 1
                     if m - k == ticks:
                         found = k
@@ -245,9 +247,9 @@ def _strip_code_for_conflict_scan(text: str) -> str:
     return "".join(out)
 
 
-def _has_owner_body_conflict(text: str) -> bool:
-    """Check for conflicting rejection phrases outside fenced code blocks and paired inline backticks."""
-    return bool(_OWNER_BODY_CONFLICT_RE.search(_strip_code_for_conflict_scan(text)))
+def _has_owner_body_conflict(text: str, *, strip_block_markdown: bool = True) -> bool:
+    """Check for conflicting rejection phrases outside fenced code blocks and single-line paired inline backticks."""
+    return bool(_OWNER_BODY_CONFLICT_RE.search(_strip_code_for_conflict_scan(text, strip_block_markdown=strip_block_markdown)))
 
 
 def _validate_repo_relative_path(raw_path: str, *, repo_root: Path | None = None) -> Path:
@@ -699,7 +701,8 @@ def _parse_single_approval_block(
         if seen_non_kv_after_fields:
             extra_lines.append(line)
             continue
-        fields[key] = m.group(2).strip().strip("`")
+        raw_val = m.group(2).strip()
+        fields[key] = raw_val if key == "summary" else raw_val.strip("`")
 
     missing_keys = sorted(_ALLOWED_APPROVAL_KEYS - set(fields.keys()))
     if missing_keys:
@@ -753,9 +756,9 @@ def _parse_single_approval_block(
     )
     if parsed_rejected is None:
         return None, scope_reason
-    if verdict == "APPROVE" and extra_lines and _has_owner_body_conflict("\n".join(extra_lines)):
+    if verdict == "APPROVE" and extra_lines and _has_owner_body_conflict("\n".join(extra_lines), strip_block_markdown=False):
         return None, f"Owner {expected_owner}: conflicting rejection phrase in approval block (Fail-Closed)"
-    if verdict == "APPROVE" and _has_owner_body_conflict(summary):
+    if verdict == "APPROVE" and _has_owner_body_conflict(summary, strip_block_markdown=False):
         return None, f"Owner {expected_owner}: conflicting rejection phrase in summary (Fail-Closed)"
 
     return (
@@ -821,8 +824,34 @@ def parse_owner_approval(
 
     chosen = parsed_blocks[-1]
     if chosen.verdict == "APPROVE":
-        outside_text = auth_text if used_trailing_fence else APPROVAL_BLOCK_RE.sub("", auth_text)
-        if _has_owner_body_conflict(outside_text):
+        if used_trailing_fence and tf_match is not None:
+            outside_text = raw_text[:tf_match.start()]
+        else:
+            block_clean = strip_non_authoritative_block_markdown(raw_text)
+            masked = mask_inline_backticks_preserving_offsets(block_clean)
+            spans = [(bm.start(), bm.end()) for bm in APPROVAL_BLOCK_RE.finditer(masked)]
+            if spans:
+                parts: list[str] = []
+                prev = 0
+                for start, end in spans:
+                    parts.append(block_clean[prev:start])
+                    # Only omit the header + contiguous KV lines so trailing unclosed-backtick lines remain scanned.
+                    kept_tail: list[str] = []
+                    in_kv = True
+                    for idx, ln in enumerate(block_clean[start:end].splitlines(keepends=True)):
+                        if idx == 0:
+                            continue
+                        if in_kv and (not ln.strip() or KV_RE.match(ln)):
+                            continue
+                        in_kv = False
+                        kept_tail.append(ln)
+                    parts.append("".join(kept_tail))
+                    prev = end
+                parts.append(block_clean[prev:])
+                outside_text = "".join(parts)
+            else:
+                outside_text = block_clean
+        if _has_owner_body_conflict(outside_text, strip_block_markdown=True):
             return None, f"Owner {expected_owner}: conflicting rejection phrase in authoritative body"
     if require_eleven_questions:
         if used_trailing_fence and tf_match is not None:

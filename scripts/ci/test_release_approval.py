@@ -976,5 +976,111 @@ class ConflictScanBacktickMaskingTests(unittest.TestCase):
         self.assertIsNone(parsed2)
         self.assertIn("conflicting rejection phrase", reason2)
 
+    def test_summary_leading_and_trailing_backticks_preserve_parity(self) -> None:
+        sid = "s-deadlock2-parity"
+        # Valid APPROVE when summary starts/ends with inline backticks
+        ok_text = (
+            "AIMBA_RELEASE_APPROVAL:\n"
+            "owner: K\n"
+            f"release_sha: {SHA}\n"
+            f"session_id: {sid}\n"
+            "verdict: APPROVE\n"
+            "rejected_prs: none\n"
+            "summary: `changes_requested` handling verified in PR #4187\n"
+        )
+        parsed, reason = ra.parse_owner_approval(
+            ok_text, expected_owner="K", expected_sha=SHA, expected_session_id=sid, require_expected_session_id=True,
+        )
+        self.assertIsNotNone(parsed, reason)
+
+        # Must fail closed when summary starts and ends with backticks around unquoted rejection prose
+        bad_text = (
+            "AIMBA_RELEASE_APPROVAL:\n"
+            "owner: K\n"
+            f"release_sha: {SHA}\n"
+            f"session_id: {sid}\n"
+            "verdict: APPROVE\n"
+            "rejected_prs: none\n"
+            "summary: `PR #4187` cannot approve this PR `blocker`\n"
+        )
+        parsed_bad, reason_bad = ra.parse_owner_approval(
+            bad_text, expected_owner="K", expected_sha=SHA, expected_session_id=sid, require_expected_session_id=True,
+        )
+        self.assertIsNone(parsed_bad)
+        self.assertIn("conflicting rejection phrase", reason_bad)
+
+    def test_unclosed_backtick_in_body_and_cross_line_backticks_fail_closed(self) -> None:
+        sid = "s-deadlock2-body"
+        # Trailing-fence path with unclosed backtick before rejection
+        tf_text = (
+            "Broken ` note; I cannot approve this PR.\n"
+            "```\n"
+            "AIMBA_RELEASE_APPROVAL:\n"
+            "owner: K\n"
+            f"release_sha: {SHA}\n"
+            f"session_id: {sid}\n"
+            "verdict: APPROVE\n"
+            "rejected_prs: none\n"
+            "summary: Verified PR #4187\n"
+            "```\n"
+        )
+        p1, r1 = ra.parse_owner_approval(
+            tf_text, expected_owner="K", expected_sha=SHA, expected_session_id=sid, require_expected_session_id=True,
+        )
+        self.assertIsNone(p1)
+        self.assertIn("conflicting rejection phrase", r1)
+
+        # Unfenced path with unclosed backtick before trailing rejection
+        uf_text = (
+            "AIMBA_RELEASE_APPROVAL:\n"
+            "owner: K\n"
+            f"release_sha: {SHA}\n"
+            f"session_id: {sid}\n"
+            "verdict: APPROVE\n"
+            "rejected_prs: none\n"
+            "summary: Verified PR #4187\n\n"
+            "Broken ` note; I cannot approve this PR.\n"
+        )
+        p2, r2 = ra.parse_owner_approval(
+            uf_text, expected_owner="K", expected_sha=SHA, expected_session_id=sid, require_expected_session_id=True,
+        )
+        self.assertIsNone(p2)
+        self.assertIn("conflicting rejection phrase", r2)
+
+        # Cross-line stray backticks must not swallow intervening rejection prose
+        cross_line_text = (
+            "Q1: stray ` tick\n"
+            "I cannot approve this PR.\n"
+            "Q2: another ` tick\n"
+            "AIMBA_RELEASE_APPROVAL:\n"
+            "owner: K\n"
+            f"release_sha: {SHA}\n"
+            f"session_id: {sid}\n"
+            "verdict: APPROVE\n"
+            "rejected_prs: none\n"
+            "summary: Verified PR #4187\n"
+        )
+        p3, r3 = ra.parse_owner_approval(
+            cross_line_text, expected_owner="K", expected_sha=SHA, expected_session_id=sid, require_expected_session_id=True,
+        )
+        self.assertIsNone(p3)
+        self.assertIn("conflicting rejection phrase", r3)
+
+        # Blockquote / unclosed comment in summary must not hide rejection prose
+        sum_bq = (
+            "AIMBA_RELEASE_APPROVAL:\n"
+            "owner: K\n"
+            f"release_sha: {SHA}\n"
+            f"session_id: {sid}\n"
+            "verdict: APPROVE\n"
+            "rejected_prs: none\n"
+            "summary: > cannot approve this PR\n"
+        )
+        p4, r4 = ra.parse_owner_approval(
+            sum_bq, expected_owner="K", expected_sha=SHA, expected_session_id=sid, require_expected_session_id=True,
+        )
+        self.assertIsNone(p4)
+        self.assertIn("conflicting rejection phrase", r4)
+
 if __name__ == "__main__":
     unittest.main()
