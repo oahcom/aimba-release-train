@@ -712,10 +712,7 @@ def _reconcile_active_release_protection(
 
 
 def _retarget_rollover_prs_if_needed(
-    repo: str,
-    active_release_branch: str,
-    *,
-    dry_run: bool = False,
+    repo: str, active_release_branch: str, *, dry_run: bool = False,
     retarget_rollover_fn: Optional[Callable[[str, str], Any]] = None,
 ) -> Any:
     """Fail-closed rollover retarget from yesterday's release branch to active_release_branch."""
@@ -860,7 +857,8 @@ def run_pre_cycle_governance_hooks(
                 repo, active_release_branch, sync_repo_dir, dry_run=dry_run,
             )
     if allow_rollover_retarget and not summary["main_sync_blocked"] and active_release_branch == fallback_branch and (
-        retarget_rollover_fn is not None or (sync_repo_dir is not None and (main_sync_fn is None or owner_gate_fn is None))
+        retarget_rollover_fn is not None
+        or (sync_repo_dir is not None and ((run_main_sync and main_sync_fn is None) or (run_owner_gate and owner_gate_fn is None)))
     ):
         rr_res = _retarget_rollover_prs_if_needed(
             repo, active_release_branch, dry_run=dry_run, retarget_rollover_fn=retarget_rollover_fn,
