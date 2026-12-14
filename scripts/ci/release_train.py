@@ -208,7 +208,7 @@ def run_release_train(
         release_guard.callback(release_flock_safely, lf.fileno())
         _write_lock_metadata(lf.fileno())
         _train_status.reconcile_stale()
-        if not dry_run: enter_cycle_signal_guard_and_gc(release_guard, lock_path, batch_size)
+        if not dry_run: enter_cycle_signal_guard_and_gc(release_guard, lock_path, batch_size, repo=repo)
 
         config = TrainRunConfig(
             repo=repo, dry_run=dry_run, lock_path=lock_path, timeout_per_pr=timeout_per_pr,
