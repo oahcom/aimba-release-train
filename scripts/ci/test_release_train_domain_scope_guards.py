@@ -396,6 +396,14 @@ class RealGitDomainScopeGuardsTest(RealGitDomainScopeReuseTestBase):
             "Invalid inputs are rejected fail-closed at boundary",
             "Malformed timeout values rejected fail closed without panic.",
             "State machine rejected status transitions remain audited.",
+            "input rejected fail-closed",
+            "payload rejected fail-closed",
+            "token rejected fail-closed",
+            "header rejected fail-closed",
+            "request_body rejected fail-closed",
+            "argument rejected fail-closed",
+            "config rejected fail-closed",
+            "schema rejected fail-closed",
         ]
         for phrase in safe_phrases:
             with self.subTest(safe_phrase=phrase):
@@ -414,6 +422,15 @@ class RealGitDomainScopeGuardsTest(RealGitDomainScopeReuseTestBase):
             "conclusion: rejected fail-closed",
             "changes requested",
             "rejected fail-closedly",
+            "PR rejected fail-closed",
+            "change rejected fail-closed",
+            "patch rejected fail-closed",
+            "merge rejected fail-closed",
+            "review rejected fail-closed",
+            "submission rejected fail-closed",
+            "verdict rejected fail-closed",
+            "request rejected fail-closed",
+            "Final verdict: APPROVE\nPR rejected fail-closed",
         ]
         for phrase in real_rejections:
             with self.subTest(real_rejection=phrase):

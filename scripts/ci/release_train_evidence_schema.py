@@ -576,7 +576,19 @@ _VERDICT_KEY_PREFIX_RE = _RC(
     _I,
 )
 _DOMAIN_REJECTED_SUFFIX_RE = _RC(
-    r"^(?:[ \t]*(?:与|和|/|or|and)[ \t]*consolidated|[ \t]+(?:state|status|lifecycle|variant|enum|fail[- \t]+closed|状态|状态机)(?=$|[^A-Za-z]))",
+    r"^(?:[ \t]*(?:与|和|/|or|and)[ \t]*consolidated|[ \t]+(?:state|status|lifecycle|variant|enum|状态|状态机)(?=$|[^A-Za-z]))",
+    _I,
+)
+_DOMAIN_REJECTED_FAIL_CLOSED_SUFFIX_RE = _RC(
+    r"^[ \t]+fail[- \t]+closed(?=$|[^A-Za-z])",
+    _I,
+)
+_TECH_INPUT_REJECTED_PREFIX_RE = _RC(
+    r"\b(?:inputs?|payloads?|tokens?|headers?|request_body|arguments?|args?|configs?|schemas?|retry-after|timeouts?|values?|fields?|params?|parameters?|entries|entry|records?|queries|query|options?|flags?)\b(?:[^.\n]{0,32}?\b(?:is|are|was|were|be|been))?[ \t]+$",
+    _I,
+)
+_DECISION_SUBJECT_REJECTED_PREFIX_RE = _RC(
+    r"\b(?:pr|pull[ \t]+request|changes?|patch(?:es)?|merge[sd]?|reviews?|reviewers?|submissions?|verdicts?|decisions?|requests?|releases?|owners?)\b",
     _I,
 )
 
@@ -598,12 +610,15 @@ def _has_global_conflict(vcb: str) -> bool:
             prefix = vcb[max(0, m.start() - 64) : m.start()]
             if _NEGATED_REJ_PREFIX_RE.search(prefix):
                 continue
-            if (
-                tok == "rejected"
-                and not _VERDICT_KEY_PREFIX_RE.search(prefix)
-                and _DOMAIN_REJECTED_SUFFIX_RE.search(vcb[m.end() : m.end() + 48])
-            ):
-                continue
+            if tok == "rejected" and not _VERDICT_KEY_PREFIX_RE.search(prefix):
+                suffix = vcb[m.end() : m.end() + 48]
+                line_prefix = prefix.rsplit("\n", 1)[-1]
+                if _DOMAIN_REJECTED_SUFFIX_RE.search(suffix) or (
+                    _DOMAIN_REJECTED_FAIL_CLOSED_SUFFIX_RE.search(suffix)
+                    and _TECH_INPUT_REJECTED_PREFIX_RE.search(line_prefix)
+                    and not _DECISION_SUBJECT_REJECTED_PREFIX_RE.search(line_prefix)
+                ):
+                    continue
         return True
     return False
 _PEO_RE = _RC(r"(?:^\s*[-*#]*\s*Role\s*:\s*Owner\s+([A-K])\b|^\s*owner\s*:\s*([A-K])\b)", _I | re.M)
