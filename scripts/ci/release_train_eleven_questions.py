@@ -94,6 +94,7 @@ _HTML_COMMENT_END_RE = re.compile(r"--!?>")
 _LINE_BREAK_CHARS = frozenset("\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029")
 _LINE_BREAK_RE = re.compile(r"\r\n|[\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]")
 _NEXT_INTERESTING_RE = re.compile(r"[<`]|(?:\r\n|[\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029])(?=[>`~]|\s)")
+_NEXT_INTERESTING_NO_HTML_RE = re.compile(r"`|(?:\r\n|[\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029])(?=[>`~]|\s)")
 _AUTH_LT_SECOND_CHARS = frozenset("!pcstinxPCSTINX")
 
 
@@ -253,19 +254,31 @@ def _find_html_tag_end(
         pos = next_q
 
 
-def _try_skip_inline_html_tag(s: str, i: int, next_gt: int, memo: list[Any]) -> Tuple[int, int]:
+def _try_skip_inline_html_tag(
+    s: str, i: int, next_gt: int, memo: list[Any], cdata_cursor: Optional[list[int]] = None
+) -> Tuple[int, int]:
     ch1 = s[i + 1 : i + 2]
     if not ch1:
         return -1, next_gt
     if ch1.isalpha() or (ch1 == "/" and s[i + 2 : i + 3].isalpha()):
         m = _HTML_INLINE_OPEN_TAG_RE.match(s, i)
         return (-1, next_gt) if m is None else _find_html_tag_end(s, m.end(), next_gt, memo=memo)
-    if ch1 in "/?" or (
-        ch1 == "!"
-        and not s.startswith("--", i + 2)
-        and s[i + 2 : i + 9].upper() != "DOCTYPE"
-        and not s.startswith("[CDATA[", i + 2)
-    ):
+    if ch1 == "!" and s.startswith("[CDATA[", i + 2):
+        if cdata_cursor is None:
+            cd_end = s.find("]]>", i + 9)
+        else:
+            cd_end = cdata_cursor[0]
+            if cd_end != -1 and cd_end < i + 9:
+                cd_end = cdata_cursor[0] = s.find("]]>", i + 9)
+        if cd_end != -1:
+            end_gt = cd_end + 2
+            return end_gt, (end_gt if next_gt != -1 and next_gt < end_gt else next_gt)
+        if next_gt == -1:
+            return -1, -1
+        if next_gt < i + 2:
+            next_gt = s.find(">", i + 2)
+        return (next_gt, next_gt) if next_gt != -1 else (-1, -1)
+    if ch1 in "/?" or (ch1 == "!" and not s.startswith("--", i + 2)):
         if next_gt == -1:
             return -1, -1
         if next_gt < i + 2:
@@ -274,11 +287,13 @@ def _try_skip_inline_html_tag(s: str, i: int, next_gt: int, memo: list[Any]) -> 
     return -1, next_gt
 
 
-def _advance_plain_chunk(s: str, i: int, n: int) -> Tuple[str, int]:
+def _advance_plain_chunk(
+    s: str, i: int, n: int, next_re: re.Pattern[str] = _NEXT_INTERESTING_RE
+) -> Tuple[str, int]:
     if s[i] in _LINE_BREAK_CHARS:
         nxt = i + 2 if s[i] == "\r" and i + 1 < n and s[i + 1] == "\n" else i + 1
         return s[i:nxt], nxt
-    sm = _NEXT_INTERESTING_RE.search(s, i + 1)
+    sm = next_re.search(s, i + 1)
     if sm is None:
         return s[i:n], n
     nxt = sm.end() if sm.group(0)[0] in _LINE_BREAK_CHARS else sm.start()
@@ -513,7 +528,9 @@ def _strip_non_authoritative_text_with_meta(
     i = 0
     next_gt = -2
     has_auth_html = _has_auth_html_marker(s)
+    next_re = _NEXT_INTERESTING_RE if has_auth_html else _NEXT_INTERESTING_NO_HTML_RE
     tag_memo: list[Any] = [-2, -2, set()]
+    cdata_cursor: list[int] = [-2]
     bt_runs: Optional[Dict[int, list[int]]] = None
     aborted_unclosed = False
     while i < n:
@@ -533,21 +550,22 @@ def _strip_non_authoritative_text_with_meta(
                 i = pos
                 continue
 
-        if s[i] == "<" and s[i + 1 : i + 2] in _AUTH_LT_SECOND_CHARS:
-            nxt_i, next_gt = _skip_auth_html_block(s, i, next_gt)
-            if nxt_i == -1:
-                aborted_unclosed = True
-                break
-            if nxt_i != -2:
-                i = nxt_i
-                continue
-
         if has_auth_html and s[i] == "<":
-            tag_end, next_gt = _try_skip_inline_html_tag(s, i, next_gt, tag_memo)
-            if tag_end != -1:
-                out.append(s[i : tag_end + 1])
-                i = tag_end + 1
-                continue
+            nxt = s[i + 1 : i + 2]
+            if nxt in _AUTH_LT_SECOND_CHARS:
+                nxt_i, next_gt = _skip_auth_html_block(s, i, next_gt)
+                if nxt_i == -1:
+                    aborted_unclosed = True
+                    break
+                if nxt_i != -2:
+                    i = nxt_i
+                    continue
+            if nxt and (nxt.isalpha() or nxt in "/!?"):
+                tag_end, next_gt = _try_skip_inline_html_tag(s, i, next_gt, tag_memo, cdata_cursor)
+                if tag_end != -1:
+                    out.append(s[i : tag_end + 1])
+                    i = tag_end + 1
+                    continue
 
         if s[i] == "`":
             j = i
@@ -566,7 +584,7 @@ def _strip_non_authoritative_text_with_meta(
             i = found + ticks
             continue
 
-        chunk, i = _advance_plain_chunk(s, i, n)
+        chunk, i = _advance_plain_chunk(s, i, n, next_re)
         out.append(chunk)
     return "".join(out), aborted_unclosed
 
@@ -596,7 +614,9 @@ def strip_non_authoritative_both_with_meta(text: str) -> Tuple[str, str, bool]:
     i = 0
     next_gt = -2
     has_auth_html = _has_auth_html_marker(s)
+    next_re = _NEXT_INTERESTING_RE if has_auth_html else _NEXT_INTERESTING_NO_HTML_RE
     tag_memo: list[Any] = [-2, -2, set()]
+    cdata_cursor: list[int] = [-2]
     bt_runs: Optional[Dict[int, list[int]]] = None
     aborted_unclosed = False
     while i < n:
@@ -616,24 +636,25 @@ def strip_non_authoritative_both_with_meta(text: str) -> Tuple[str, str, bool]:
                 i = pos
                 continue
 
-        if s[i] == "<" and s[i + 1 : i + 2] in _AUTH_LT_SECOND_CHARS:
-            nxt_i, next_gt = _skip_auth_html_block(s, i, next_gt)
-            if nxt_i == -1:
-                aborted_unclosed = True
-                break
-            if nxt_i != -2:
-                i = nxt_i
-                continue
-
         if has_auth_html and s[i] == "<":
-            tag_end, next_gt = _try_skip_inline_html_tag(s, i, next_gt, tag_memo)
-            if tag_end != -1:
-                chunk = s[i : tag_end + 1]
-                out_block.append(chunk)
-                if not full_frozen:
-                    out_full.append(chunk)
-                i = tag_end + 1
-                continue
+            nxt = s[i + 1 : i + 2]
+            if nxt in _AUTH_LT_SECOND_CHARS:
+                nxt_i, next_gt = _skip_auth_html_block(s, i, next_gt)
+                if nxt_i == -1:
+                    aborted_unclosed = True
+                    break
+                if nxt_i != -2:
+                    i = nxt_i
+                    continue
+            if nxt and (nxt.isalpha() or nxt in "/!?"):
+                tag_end, next_gt = _try_skip_inline_html_tag(s, i, next_gt, tag_memo, cdata_cursor)
+                if tag_end != -1:
+                    chunk = s[i : tag_end + 1]
+                    out_block.append(chunk)
+                    if not full_frozen:
+                        out_full.append(chunk)
+                    i = tag_end + 1
+                    continue
 
         if s[i] == "`":
             j = i
@@ -652,7 +673,7 @@ def strip_non_authoritative_both_with_meta(text: str) -> Tuple[str, str, bool]:
             i = found + ticks
             continue
 
-        chunk, i = _advance_plain_chunk(s, i, n)
+        chunk, i = _advance_plain_chunk(s, i, n, next_re)
         out_block.append(chunk)
         if not full_frozen:
             out_full.append(chunk)

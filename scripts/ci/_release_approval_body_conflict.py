@@ -328,8 +328,8 @@ _EN_PRECEDING_CONDITIONAL_RE = re.compile(
     re.IGNORECASE,
 )
 _EN_MULTILINE_DENY_CORE_RE = (
-    r"(?:(?:cannot|can['’]t|(?:do|did)[ \t\n]+not|(?:don|didn)['’]t|unable[ \t\n]+to)[ \t]*\n[ \t]*approve"
-    r"|(?:do|did)[ \t]*\n[ \t]*not[ \t\n]+approve"
+    r"(?:(?:cannot|can['’]t|(?:do|did|will)[ \t\n]+not|(?:don|didn|won)['’]t|unable[ \t\n]+to)[ \t]*\n[ \t]*approve"
+    r"|(?:do|did|will)[ \t]*\n[ \t]*not[ \t\n]+approve"
     r"|unable[ \t]*\n[ \t]*to[ \t\n]+approve"
     r"|not[ \t]*\n[ \t]*approved"
     r"|changes[ \t]*\n[ \t]*requested"
@@ -388,6 +388,9 @@ def _has_html_attr_multiline_conflict(text: str) -> bool:
                         return True
                     i = n if close_q == -1 else close_q + 1
                     continue
+                while i < n and text[i] not in " \t\r\n\x0c>":
+                    i += 1
+                continue
             i += 1
         pos = i
     return False

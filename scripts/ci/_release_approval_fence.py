@@ -17,6 +17,7 @@ try:
         _AUTH_LT_SECOND_CHARS,
         _FENCE_LINE_RE,
         _LINE_BREAK_CHARS,
+        _NEXT_INTERESTING_NO_HTML_RE,
         _NEXT_INTERESTING_RE,
         _find_closing_backticks,
         _has_auth_html_marker,
@@ -32,6 +33,7 @@ except ImportError:
         _AUTH_LT_SECOND_CHARS,
         _FENCE_LINE_RE,
         _LINE_BREAK_CHARS,
+        _NEXT_INTERESTING_NO_HTML_RE,
         _NEXT_INTERESTING_RE,
         _find_closing_backticks,
         _has_auth_html_marker,
@@ -115,7 +117,9 @@ def find_trailing_fenced_approval(text: str) -> _TrailingFenceMatch | None:
     i = 0
     next_gt = -2
     has_auth_html = _has_auth_html_marker(trimmed)
+    next_re = _NEXT_INTERESTING_RE if has_auth_html else _NEXT_INTERESTING_NO_HTML_RE
     tag_memo: list[Any] = [-2, -2, set()]
+    cdata_cursor: list[int] = [-2]
     while i < n:
         if (i == 0 or trimmed[i - 1] in _LINE_BREAK_CHARS) and (trimmed[i] in ">`~" or trimmed[i].isspace()):
             line_end, next_start = _next_line_span(trimmed, i)
@@ -137,18 +141,20 @@ def find_trailing_fenced_approval(text: str) -> _TrailingFenceMatch | None:
                     return _TrailingFenceMatch(start_pos=i, inner=inner) if _INNER_APPROVAL_HEADER_RE.match(inner) else None
                 i = after_close
                 continue
-        if trimmed[i] == "<" and trimmed[i + 1 : i + 2] in _AUTH_LT_SECOND_CHARS:
-            nxt_i, next_gt = _skip_auth_html_block(trimmed, i, next_gt)
-            if nxt_i == -1:
-                return None
-            if nxt_i != -2:
-                i = nxt_i
-                continue
         if has_auth_html and trimmed[i] == "<":
-            tag_end, next_gt = _try_skip_inline_html_tag(trimmed, i, next_gt, tag_memo)
-            if tag_end != -1:
-                i = tag_end + 1
-                continue
+            nxt = trimmed[i + 1 : i + 2]
+            if nxt in _AUTH_LT_SECOND_CHARS:
+                nxt_i, next_gt = _skip_auth_html_block(trimmed, i, next_gt)
+                if nxt_i == -1:
+                    return None
+                if nxt_i != -2:
+                    i = nxt_i
+                    continue
+            if nxt and (nxt.isalpha() or nxt in "/!?"):
+                tag_end, next_gt = _try_skip_inline_html_tag(trimmed, i, next_gt, tag_memo, cdata_cursor)
+                if tag_end != -1:
+                    i = tag_end + 1
+                    continue
         if trimmed[i] == "`":
             j = i
             while j < n and trimmed[j] == "`":
@@ -169,7 +175,7 @@ def find_trailing_fenced_approval(text: str) -> _TrailingFenceMatch | None:
         if trimmed[i] in _LINE_BREAK_CHARS:
             i += 2 if trimmed[i] == "\r" and i + 1 < n and trimmed[i + 1] == "\n" else 1
             continue
-        sm = _NEXT_INTERESTING_RE.search(trimmed, i + 1)
+        sm = next_re.search(trimmed, i + 1)
         if sm is None:
             break
         i = sm.end() if sm.group(0)[0] in _LINE_BREAK_CHARS else sm.start()

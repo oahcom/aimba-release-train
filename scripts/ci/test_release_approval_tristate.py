@@ -3749,5 +3749,78 @@ class TestRound2ThreePartyAuditRemediation(unittest.TestCase):
                 self.assertEqual(parsed_ok.verdict, "APPROVE", reason_ok)
                 self.assertFalse(parsed_ok.is_bug)
 
+    def test_r25_four_defects_regression(self) -> None:
+        """R25 root-cause regression coverage for DOCTYPE/CDATA, will/won't multiline, namespaced/unquoted-lt HTML attrs, and O(N) CDATA."""
+        fenced_b = (
+            "```\n"
+            "AIMBA_RELEASE_APPROVAL:\n"
+            "owner: B\n"
+            f"release_sha: {SHA_HEAD}\n"
+            f"session_id: {SID_1}\n"
+            "verdict: APPROVE\n"
+            "rejected_prs: none\n"
+            "summary: Verified changes and all tests pass.\n"
+            "```"
+        )
+
+        r25_conflict_payloads = [
+            # P0-1: DOCTYPE / CDATA carrying <pre> must not swallow VERDICT: REJECT</pre>
+            '<!DOCTYPE html "<pre>">VERDICT: REJECT</pre>',
+            '<!doctype html "<pre>">VERDICT: REJECT</pre>',
+            "<![CDATA[<pre>]]>VERDICT: REJECT</pre>",
+            "<![CDATA[<pre>unclosed_cdata>VERDICT: REJECT</pre>",
+            # P0-2: will not / won't multiline negation in body and HTML attributes
+            "I will\nnot approve",
+            "I will not\napprove",
+            '<b title="won\'t\napprove">ok</b>',
+            '<b title="won\u2019t\napprove">ok</b>',
+            # P0-3: Namespaced HTML tags & unquoted attribute value containing '<'
+            '<x:widget title="VERDICT: REJECT">ok</x:widget>',
+            '<x:widget title="I did\nnot approve">ok</x:widget>',
+            '<b data-x=a<1 title="I did\nnot approve">ok</b>',
+        ]
+        for payload in r25_conflict_payloads:
+            with self.subTest(r25_conflict=payload):
+                parsed, reason = ra.parse_owner_approval_tristate(
+                    f"{payload}\n{fenced_b}",
+                    expected_owner="B",
+                    expected_sha=SHA_HEAD,
+                    expected_session_id=SID_1,
+                    require_expected_session_id=True,
+                )
+                self.assertEqual(
+                    parsed.verdict,
+                    "UNKNOWN",
+                    f"Expected UNKNOWN for {payload!r}, got {parsed.verdict} ({reason})",
+                )
+                self.assertTrue(parsed.is_bug)
+
+        # P0-1 positive: legitimate HTML comment stripping must remain intact
+        parsed_comment, reason_comment = ra.parse_owner_approval_tristate(
+            f"<!-- VERDICT: REJECT -->\n{fenced_b}",
+            expected_owner="B",
+            expected_sha=SHA_HEAD,
+            expected_session_id=SID_1,
+            require_expected_session_id=True,
+        )
+        self.assertEqual(parsed_comment.verdict, "APPROVE", reason_comment)
+        self.assertFalse(parsed_comment.is_bug)
+
+        # P0-1 perf: unclosed CDATA with '>' repeated 15k times must stay O(N) (< 0.25s)
+        import time
+        cdata_stress = ("<![CDATA[>" * 15000) + "<pre></pre>\n" + fenced_b
+        t0 = time.perf_counter()
+        parsed_cd, reason_cd = ra.parse_owner_approval_tristate(
+            cdata_stress,
+            expected_owner="B",
+            expected_sha=SHA_HEAD,
+            expected_session_id=SID_1,
+            require_expected_session_id=True,
+        )
+        elapsed_cd = time.perf_counter() - t0
+        self.assertLess(elapsed_cd, 0.25, f"cdata_stress took {elapsed_cd:.4f}s (>= 0.25s)")
+        self.assertEqual(parsed_cd.verdict, "APPROVE", reason_cd)
+        self.assertFalse(parsed_cd.is_bug)
+
 if __name__ == "__main__":
     unittest.main()
