@@ -202,6 +202,122 @@ def _changed_files_match_diff(
     return normalized_changed == set(entries_by_path)
 
 
+def _load_owners_config_from_git(repo_root: Path, base_sha: str) -> Optional[Mapping[str, Any]]:
+    """Lazily load `release-owners.json` from `base_sha` when caller omits explicit `config`."""
+    try:
+        try:
+            from scripts.ci.release_approval import load_release_owners_from_git
+        except ImportError:
+            from release_approval import load_release_owners_from_git  # type: ignore[no-redef]
+        cfg = load_release_owners_from_git(Path(repo_root), base_sha)
+    except Exception:
+        return None
+    return cfg if isinstance(cfg, Mapping) else None
+
+
+def extract_owner_scoped_diff_entries(
+    owner_id: str,
+    config: Mapping[str, Any],
+    entries_by_path: Mapping[str, RawDiffEntry],
+) -> Optional[Dict[str, RawDiffEntry]]:
+    """Pure helper: filter `entries_by_path` to files inside non-chief `owner_id`'s domain."""
+    resolved_owner = _resolve_non_chief_owner_spec(owner_id, config)
+    if resolved_owner is None:
+        return None
+    oid, _spec = resolved_owner
+    matched_by_owner, _ = map_changed_paths_to_owners(sorted(entries_by_path), config)
+    return {rel_path: entries_by_path[rel_path] for rel_path in sorted(matched_by_owner.get(oid, ()))}
+
+
+def slice_owner_scope_diff_entries(
+    owner_id: str,
+    config: Mapping[str, Any],
+    *,
+    repo: str,
+    base_sha: str,
+    entries_by_path: Mapping[str, RawDiffEntry],
+) -> Optional[Tuple[Optional[str], frozenset[str]]]:
+    """Pure helper: slice diff entries to `owner_id` domain and compute canonical v3 SHA-256 + touched paths.
+
+    Returns:
+      - ``None`` on Fail-Closed anomaly (Chief Owner, unknown owner, invalid repo/base_sha, serialization error).
+      - ``(None, frozenset())`` when no changed file in ``entries_by_path`` falls into ``owner_id``'s domain.
+      - ``(sha256_hex, frozenset(scoped_paths))`` when one or more changed files fall into ``owner_id``'s domain.
+    """
+    resolved_owner = _resolve_non_chief_owner_spec(owner_id, config)
+    if resolved_owner is None:
+        return None
+    oid, spec = resolved_owner
+    b_sha = str(base_sha or "").strip().lower()
+    norm_repo = normalize_repo_id(repo)
+    if not _HEX40_RE.fullmatch(b_sha) or norm_repo is None:
+        return None
+    matched_by_owner, _ = map_changed_paths_to_owners(sorted(entries_by_path), config)
+    scoped_paths = sorted(matched_by_owner.get(oid, ()))
+    if not scoped_paths:
+        return None, frozenset()
+    scoped_records: List[List[str]] = [[rel_path, *entries_by_path[rel_path]] for rel_path in scoped_paths]
+    try:
+        payload = json.dumps(
+            {
+                "v": 3,
+                "repo": norm_repo,
+                "owner": oid,
+                "owner_spec": dict(spec),
+                "base_sha": b_sha,
+                "files": scoped_records,
+            },
+            separators=(",", ":"),
+            sort_keys=True,
+            ensure_ascii=True,
+        )
+    except (TypeError, ValueError):
+        return None
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest(), frozenset(scoped_paths)
+
+
+def compute_pr_owner_scope_fingerprint(
+    repo_root: Path,
+    owner_id: str,
+    base_sha: str,
+    pr_head_sha: str,
+    *,
+    config: Optional[Mapping[str, Any]] = None,
+    repo: Optional[str] = None,
+    raw_diff_entries: Optional[Mapping[str, RawDiffEntry]] = None,
+    deadline_monotonic: Optional[float] = None,
+    clock_fn: Callable[[], float] = time.monotonic,
+) -> Optional[Tuple[Optional[str], frozenset[str]]]:
+    """Compute per-PR Stage 1 Owner domain fingerprint and touched domain file set (Fail-Closed)."""
+    b_sha = str(base_sha or "").strip().lower()
+    h_sha = str(pr_head_sha or "").strip().lower()
+    if not (_HEX40_RE.fullmatch(b_sha) and _HEX40_RE.fullmatch(h_sha)) or b_sha == h_sha:
+        return None
+    root = Path(repo_root)
+    eff_cfg = config if config is not None else _load_owners_config_from_git(root, b_sha)
+    if eff_cfg is None or _resolve_non_chief_owner_spec(owner_id, eff_cfg) is None:
+        return None
+    norm_repo = (
+        normalize_repo_id(repo)
+        if repo is not None
+        else _resolve_repo_id_from_git_remote(root, deadline_monotonic=deadline_monotonic, clock_fn=clock_fn)
+    )
+    if norm_repo is None:
+        return None
+    entries_by_path = (
+        raw_diff_entries
+        if raw_diff_entries is not None
+        else collect_git_raw_diff_entries(
+            root, b_sha, h_sha, deadline_monotonic=deadline_monotonic, clock_fn=clock_fn
+        )
+    )
+    if entries_by_path is None:
+        return None
+    return slice_owner_scope_diff_entries(
+        owner_id, eff_cfg, repo=norm_repo, base_sha=b_sha, entries_by_path=entries_by_path
+    )
+
+
 def compute_owner_domain_scope_fingerprint(
     repo_root: Path,
     owner_id: str,
@@ -221,10 +337,8 @@ def compute_owner_domain_scope_fingerprint(
     `bilateral_path_keywords`, and `cross_cutting` `trigger_extensions` in `base_sha..release_sha`.
     Returns None for Chief Owner A, unresolvable repository slug, or any git/input anomaly (Fail-Closed).
     """
-    resolved_owner = _resolve_non_chief_owner_spec(owner_id, config)
-    if resolved_owner is None:
+    if _resolve_non_chief_owner_spec(owner_id, config) is None:
         return None
-    oid, spec = resolved_owner
     b_sha = str(base_sha or "").strip().lower()
     r_sha = str(release_sha or "").strip().lower()
     if not (_HEX40_RE.fullmatch(b_sha) and _HEX40_RE.fullmatch(r_sha)) or b_sha == r_sha:
@@ -247,25 +361,107 @@ def compute_owner_domain_scope_fingerprint(
         return None
     if changed_files is not None and not _changed_files_match_diff(changed_files, entries_by_path):
         return None
-    matched_by_owner, _ = map_changed_paths_to_owners(sorted(entries_by_path), config)
-    scoped_paths = sorted(matched_by_owner.get(oid, ()))
-    if not scoped_paths:
+    sliced = slice_owner_scope_diff_entries(
+        owner_id, config, repo=norm_repo, base_sha=b_sha, entries_by_path=entries_by_path
+    )
+    return sliced[0] if sliced is not None else None
+
+
+def normalize_pr_head_shas(
+    pr_head_shas: Mapping[int, str],
+    *,
+    base_sha: str,
+    expected_pr_numbers: Optional[Sequence[int]] = None,
+) -> Optional[List[Tuple[int, str]]]:
+    """Strictly validate `{pr_number: 40-hex head_sha}` attribution map (Fail-Closed)."""
+    b_sha = str(base_sha or "").strip().lower()
+    if not _HEX40_RE.fullmatch(b_sha) or not isinstance(pr_head_shas, Mapping) or not pr_head_shas:
         return None
-    scoped_records: List[List[str]] = [[rel_path, *entries_by_path[rel_path]] for rel_path in scoped_paths]
-    try:
-        payload = json.dumps(
-            {
-                "v": 3,
-                "repo": norm_repo,
-                "owner": oid,
-                "owner_spec": dict(spec),
-                "base_sha": b_sha,
-                "files": scoped_records,
-            },
-            separators=(",", ":"),
-            sort_keys=True,
-            ensure_ascii=True,
-        )
-    except (TypeError, ValueError):
+    normalized: Dict[int, str] = {}
+    for raw_num, raw_sha in pr_head_shas.items():
+        if isinstance(raw_num, bool) or not isinstance(raw_num, int) or raw_num <= 0:
+            return None
+        h_sha = str(raw_sha or "").strip().lower()
+        if not _HEX40_RE.fullmatch(h_sha) or h_sha == b_sha:
+            return None
+        normalized[raw_num] = h_sha
+    if expected_pr_numbers is not None:
+        target_nums: List[int] = []
+        for raw_exp in expected_pr_numbers:
+            if isinstance(raw_exp, bool) or not isinstance(raw_exp, int) or raw_exp <= 0:
+                return None
+            if raw_exp not in normalized:
+                return None
+            target_nums.append(raw_exp)
+        if not target_nums:
+            return None
+        return [(num, normalized[num]) for num in sorted(set(target_nums))]
+    return sorted(normalized.items())
+
+
+def collect_disjoint_pr_owner_scopes(
+    repo_root: Path,
+    *,
+    owner_id: str,
+    owners_cfg: Mapping[str, Any],
+    base_sha: str,
+    release_sha: str,
+    pr_head_shas: Mapping[int, str],
+    expected_pr_numbers: Optional[Sequence[int]] = None,
+    repo: Optional[str] = None,
+    batch_raw_diff_entries: Optional[Mapping[str, RawDiffEntry]] = None,
+    pr_raw_diff_cache: Optional[Dict[str, Optional[Dict[str, RawDiffEntry]]]] = None,
+) -> Optional[List[Tuple[int, str, str]]]:
+    """Return `[(pr_num, pr_head_sha, pr_owner_scope_fp), ...]` iff impacted PRs are disjoint and cover batch diff."""
+    if _resolve_non_chief_owner_spec(owner_id, owners_cfg) is None:
         return None
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    b_sha = str(base_sha or "").strip().lower()
+    r_sha = str(release_sha or "").strip().lower()
+    if not (_HEX40_RE.fullmatch(b_sha) and _HEX40_RE.fullmatch(r_sha)) or b_sha == r_sha:
+        return None
+    root = Path(repo_root)
+    if not root.is_dir():
+        return None
+    pr_items = normalize_pr_head_shas(pr_head_shas, base_sha=b_sha, expected_pr_numbers=expected_pr_numbers)
+    if pr_items is None:
+        return None
+    batch_entries = (
+        batch_raw_diff_entries
+        if batch_raw_diff_entries is not None
+        else collect_git_raw_diff_entries(root, b_sha, r_sha)
+    )
+    if batch_entries is None:
+        return None
+    batch_owner_entries = extract_owner_scoped_diff_entries(owner_id, owners_cfg, batch_entries)
+    if not batch_owner_entries:
+        return None
+    fp_repo = normalize_repo_id(repo) if repo is not None else _resolve_repo_id_from_git_remote(root)
+    if fp_repo is None:
+        return None
+    seen_paths: set[str] = set()
+    union_owner_entries: Dict[str, RawDiffEntry] = {}
+    impacted: List[Tuple[int, str, str]] = []
+    for pr_num, h_sha in pr_items:
+        if pr_raw_diff_cache is not None and h_sha in pr_raw_diff_cache:
+            pr_entries = pr_raw_diff_cache[h_sha]
+        else:
+            pr_entries = collect_git_raw_diff_entries(root, b_sha, h_sha)
+            if pr_raw_diff_cache is not None:
+                pr_raw_diff_cache[h_sha] = pr_entries
+        if pr_entries is None:
+            return None
+        sliced = slice_owner_scope_diff_entries(owner_id, owners_cfg, repo=fp_repo, base_sha=b_sha, entries_by_path=pr_entries)
+        if sliced is None:
+            return None
+        pr_fp, pr_paths = sliced
+        if not pr_paths:
+            continue
+        if pr_fp is None or (seen_paths & pr_paths):
+            return None
+        seen_paths.update(pr_paths)
+        for rel_path in pr_paths:
+            union_owner_entries[rel_path] = pr_entries[rel_path]
+        impacted.append((pr_num, h_sha, pr_fp))
+    if not impacted or union_owner_entries != batch_owner_entries:
+        return None
+    return impacted

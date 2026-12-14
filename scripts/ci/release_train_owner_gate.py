@@ -517,6 +517,7 @@ def run_owner_approval_gate(
             partial_batch=partial_batch,
             source_release_branch=src_release_branch,
             repo=repo,
+            pr_head_shas={p.number: p.head_sha for p in approval_prs if getattr(p, "head_sha", None)},
         )
         pr_worker_sessions = collect_pr_worker_sessions(approval_prs, review_evidence_re=REVIEW_EVIDENCE_RE)
 

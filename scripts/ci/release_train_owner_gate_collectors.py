@@ -6,9 +6,9 @@ import json
 import os
 import re
 import shlex
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 try:
     from scripts.ci.release_train_drift_gate import (
@@ -47,6 +47,7 @@ class OwnerGateRoundContext:
     partial_batch: bool
     source_release_branch: Optional[str]
     repo: Optional[str] = None
+    pr_head_shas: Mapping[int, str] = field(default_factory=dict)
 
 
 def build_round_owner_prompt(
@@ -166,6 +167,17 @@ def collect_cmd_owner_approvals(
         (oid, build_round_owner_prompt(ctx, oid, ra_mod=ra_mod, domain_scope_fingerprint=stage1_scope_fps.get(oid)))
         for oid in ctx.impacted_module_owners
     ]
+    stage1_extra_kwargs: Dict[str, Any] = {}
+    if ctx.pr_head_shas:
+        stage1_extra_kwargs.update(
+            {
+                "repo_root": ctx.tmpdir,
+                "owners_cfg": ctx.owners_cfg,
+                "pr_head_shas": ctx.pr_head_shas,
+                "expected_pr_numbers": ctx.accepted,
+                "batch_raw_diff_entries": raw_diff_entries,
+            }
+        )
     stage1_results = dispatch_stage1_fn(
         owner_prompts=module_prompts,
         eval_argv=eval_argv,
@@ -186,6 +198,7 @@ def collect_cmd_owner_approvals(
         domain_scope_fingerprints=stage1_scope_fps,
         chief_owner=ctx.chief_owner,
         repo=ctx.repo,
+        **stage1_extra_kwargs,
     )
     for _oid, parsed, diag in stage1_results:
         append_diag_fn(approval_diagnostics, diag)
