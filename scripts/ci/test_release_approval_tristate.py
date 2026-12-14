@@ -3668,5 +3668,86 @@ class TestRound2ThreePartyAuditRemediation(unittest.TestCase):
         cleaned_m5 = _strip_safe_html_inline_tags(sample_m5)
         self.assertIn("<b title=1 <c>", cleaned_m5)
 
+    def test_r24_five_defects_regression(self) -> None:
+        """R24 root-cause regression coverage for all 5 audit findings and Q1-Q11 false-positive guards."""
+        fenced_b = (
+            "```\n"
+            "AIMBA_RELEASE_APPROVAL:\n"
+            "owner: B\n"
+            f"release_sha: {SHA_HEAD}\n"
+            f"session_id: {SID_1}\n"
+            "verdict: APPROVE\n"
+            "rejected_prs: none\n"
+            "summary: Verified changes and all tests pass.\n"
+            "```"
+        )
+
+        r24_conflict_payloads = [
+            # P0-1: JSON \uXXXX NFKD + Cf/Mn invisible/combining + fullwidth normalization
+            '{"verdict": "REJ\\u200bECT"}',
+            '{"appr\\u200boved": false}',
+            '{"verdict": "REJ\\u00adECT"}',
+            '{"verdict": "R\\u0301EJECT"}',
+            '{"verdict": "\\uff32\\uff25\\uff2a\\uff25\\uff23\\uff34"}',
+            # P0-2: Past-tense multiline negation in body and HTML attributes
+            "I did\nnot approve",
+            '<b title="I did\nnot\napprove">ok</b>',
+            '<b title="didn\'t\napprove">ok</b>',
+            '<b title="did\nnot approve">ok</b>',
+            # P1-1: HTML5 bogus comments carrying "<pre>" must not swallow VERDICT: REJECT
+            '</ b x="<pre>">VERDICT: REJECT</pre>',
+            '</1 x="<pre>">VERDICT: REJECT</pre>',
+            '<!x "<pre>">VERDICT: REJECT</pre>',
+            '<?x "<pre>"?>VERDICT: REJECT</pre>',
+            # P1-2: Remaining Chinese explicit reject phrases split across lines or spaces
+            "无法批\n准",
+            "无法通\n过",
+            "无法合\n入",
+            "拒绝批\n准",
+            "驳\n回",
+            "驳 回",
+            # P1-3: HTML attribute cross-line hidden conflicts must still be caught
+            '<b title=" VERDICT:\nREJECT">ok</b>',
+            '<b title="Note: VERDICT:\nREJECT">ok</b>',
+            '<b title=" do\nnot\napprove">ok</b>',
+        ]
+        for payload in r24_conflict_payloads:
+            with self.subTest(r24_conflict=payload):
+                parsed, reason = ra.parse_owner_approval_tristate(
+                    f"{payload}\n{fenced_b}",
+                    expected_owner="B",
+                    expected_sha=SHA_HEAD,
+                    expected_session_id=SID_1,
+                    require_expected_session_id=True,
+                )
+                self.assertEqual(
+                    parsed.verdict,
+                    "UNKNOWN",
+                    f"Expected UNKNOWN for {payload!r}, got {parsed.verdict} ({reason})",
+                )
+                self.assertTrue(parsed.is_bug)
+
+        # P1-2 & P1-3 positive: normal Q1-Q11 English/Chinese prose must NOT false-positive
+        q2_to_q11 = [f"Q{n}: Verified." for n in range(2, 12)]
+        r24_benign_q1_lines = [
+            'Q1: Verified gate emits "cannot\napprove stale head SHA" when stale.',
+            "Q1: If stale, we cannot\napprove the release.",
+            "Q1: Verified that a line with verdict:\nREJECT is caught by the parser.",
+            "Q1: 驳回路径回归测试通过，边界覆盖完整。",
+            "Q1: 评审中反驳了旧假设并验证驳回分支与正常批准路径均符合预期。",
+        ]
+        for q1_line in r24_benign_q1_lines:
+            with self.subTest(r24_benign=q1_line):
+                body = "\n".join([q1_line, *q2_to_q11, fenced_b])
+                parsed_ok, reason_ok = ra.parse_owner_approval_tristate(
+                    body,
+                    expected_owner="B",
+                    expected_sha=SHA_HEAD,
+                    expected_session_id=SID_1,
+                    require_expected_session_id=True,
+                )
+                self.assertEqual(parsed_ok.verdict, "APPROVE", reason_ok)
+                self.assertFalse(parsed_ok.is_bug)
+
 if __name__ == "__main__":
     unittest.main()

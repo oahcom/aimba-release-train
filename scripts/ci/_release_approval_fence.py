@@ -144,7 +144,7 @@ def find_trailing_fenced_approval(text: str) -> _TrailingFenceMatch | None:
             if nxt_i != -2:
                 i = nxt_i
                 continue
-        if has_auth_html and trimmed[i] == "<" and (trimmed[i + 1 : i + 2].isalpha() or (trimmed[i + 1 : i + 2] == "/" and trimmed[i + 2 : i + 3].isalpha())):
+        if has_auth_html and trimmed[i] == "<":
             tag_end, next_gt = _try_skip_inline_html_tag(trimmed, i, next_gt, tag_memo)
             if tag_end != -1:
                 i = tag_end + 1

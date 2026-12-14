@@ -188,9 +188,15 @@ def _normalize_pre_html(text: str) -> str:
         text = html.unescape(text)
     if text.isascii():
         return _LINE_BREAK_RE.sub("\n", text) if _ASCII_NON_LF_LB_RE.search(text) is not None else text
-    norm = _LINE_BREAK_RE.sub("\n", text)
+    return _normalize_unicode_chars(_LINE_BREAK_RE.sub("\n", text))
+
+
+def _normalize_unicode_chars(text: str) -> str:
+    """Normalize NFKD compatibility forms, strip Mn/Me/Mc/Cf invisible chars, and fold homoglyphs."""
+    if text.isascii():
+        return text
     return "".join(
-        ch for ch in unicodedata.normalize("NFKD", norm)
+        ch for ch in unicodedata.normalize("NFKD", text)
         if ch not in _EXTRA_INVISIBLE_CHARS and unicodedata.category(ch) not in ("Mn", "Me", "Mc", "Cf")
     ).translate(_HOMOGLYPH_TRANS)
 

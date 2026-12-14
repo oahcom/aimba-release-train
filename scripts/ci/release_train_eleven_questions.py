@@ -254,8 +254,24 @@ def _find_html_tag_end(
 
 
 def _try_skip_inline_html_tag(s: str, i: int, next_gt: int, memo: list[Any]) -> Tuple[int, int]:
-    m = _HTML_INLINE_OPEN_TAG_RE.match(s, i)
-    return (-1, next_gt) if m is None else _find_html_tag_end(s, m.end(), next_gt, memo=memo)
+    ch1 = s[i + 1 : i + 2]
+    if not ch1:
+        return -1, next_gt
+    if ch1.isalpha() or (ch1 == "/" and s[i + 2 : i + 3].isalpha()):
+        m = _HTML_INLINE_OPEN_TAG_RE.match(s, i)
+        return (-1, next_gt) if m is None else _find_html_tag_end(s, m.end(), next_gt, memo=memo)
+    if ch1 in "/?" or (
+        ch1 == "!"
+        and not s.startswith("--", i + 2)
+        and s[i + 2 : i + 9].upper() != "DOCTYPE"
+        and not s.startswith("[CDATA[", i + 2)
+    ):
+        if next_gt == -1:
+            return -1, -1
+        if next_gt < i + 2:
+            next_gt = s.find(">", i + 2)
+        return (next_gt, next_gt) if next_gt != -1 else (-1, -1)
+    return -1, next_gt
 
 
 def _advance_plain_chunk(s: str, i: int, n: int) -> Tuple[str, int]:
@@ -526,7 +542,7 @@ def _strip_non_authoritative_text_with_meta(
                 i = nxt_i
                 continue
 
-        if has_auth_html and s[i] == "<" and (s[i + 1 : i + 2].isalpha() or (s[i + 1 : i + 2] == "/" and s[i + 2 : i + 3].isalpha())):
+        if has_auth_html and s[i] == "<":
             tag_end, next_gt = _try_skip_inline_html_tag(s, i, next_gt, tag_memo)
             if tag_end != -1:
                 out.append(s[i : tag_end + 1])
@@ -609,7 +625,7 @@ def strip_non_authoritative_both_with_meta(text: str) -> Tuple[str, str, bool]:
                 i = nxt_i
                 continue
 
-        if has_auth_html and s[i] == "<" and (s[i + 1 : i + 2].isalpha() or (s[i + 1 : i + 2] == "/" and s[i + 2 : i + 3].isalpha())):
+        if has_auth_html and s[i] == "<":
             tag_end, next_gt = _try_skip_inline_html_tag(s, i, next_gt, tag_memo)
             if tag_end != -1:
                 chunk = s[i : tag_end + 1]
