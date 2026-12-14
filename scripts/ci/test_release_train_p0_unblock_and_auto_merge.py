@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for Tier -1 retroactive-attestation priority and Fail-Closed auto-squash-merge."""
+"""Unit and adversarial tests for Tier -1 priority and Fail-Closed auto-squash-merge."""
 from __future__ import annotations
 
 import contextlib
@@ -22,7 +22,8 @@ from scripts.ci import _release_train_auto_merge as auto_merge
 from scripts.ci import _release_train_pr_owner_gate_gh as gate_gh
 from scripts.ci import _release_train_turbo_helpers as turbo_helpers
 from scripts.ci import release_train_pr_owner_gate as gate
-from scripts.ci.release_train_selection import REQUIRED_CHECKS, REQUIRED_CHECKS_APP_ID
+from scripts.ci.release_train_evidence_schema import sha256_text
+from scripts.ci.release_train_selection import BLOCKING_LABELS, REQUIRED_CHECKS, REQUIRED_CHECKS_APP_ID
 
 REPO = "oahcom/AiMemoryBrainArchitecture"
 BRANCH = "release/2026-12-14"
@@ -31,7 +32,15 @@ HEAD_SHA = "a" * 40
 OTHER_SHA = "b" * 40
 ATTESTED_SHA_1 = "c" * 40
 ATTESTED_SHA_2 = "d" * 40
+POST_CUTOFF_CREATED_AT = "2026-12-14T00:30:00Z"
+WORKER_UUID = "11111111-1111-4111-8111-111111111111"
+REV1_UUID = "22222222-2222-4222-8222-222222222222"
+REV2_UUID = "33333333-3333-4333-8333-333333333333"
 TRUSTED = frozenset({"oahcom", "aimba-release-train", "github-actions[bot]"})
+
+
+def _ok_session_verifier(_ev: dict[str, str], _sha: str) -> tuple[bool, str]:
+    return True, "ok"
 
 
 def _attestation_block(commits: list[str], *, version: Any = 1, reason: str | None = "retroactive audit") -> str:
@@ -41,13 +50,36 @@ def _attestation_block(commits: list[str], *, version: Any = 1, reason: str | No
     return f"<!-- aimba-retroactive-attestation: {json.dumps(payload)} -->"
 
 
-def _valid_review_evidence_comment(head_sha: str = HEAD_SHA) -> dict[str, Any]:
+def _valid_v2_review_evidence_comment(head_sha: str = HEAD_SHA) -> dict[str, Any]:
+    """Real Schema V2 (11 canonical fields + valid UUIDs + strict APPROVE replies)."""
+    payload = {
+        "schema_version": 2,
+        "head_sha": head_sha,
+        "verdict": "APPROVE_2X",
+        "worker_session": WORKER_UUID,
+        "reviewer_1": REV1_UUID,
+        "reviewer_2": REV2_UUID,
+        "review_provider": "chatgpt",
+        "reviewer_1_prompt_sha256": sha256_text(f"Adversarial review #1 for {head_sha}"),
+        "reviewer_2_prompt_sha256": sha256_text(f"Adversarial review #2 for {head_sha}"),
+        "reviewer_1_reply": "Independent audit 1 passed with zero findings.\nFINAL_VERDICT: APPROVE",
+        "reviewer_2_reply": "Independent audit 2 passed with zero findings.\nFINAL_VERDICT: APPROVE",
+    }
+    return {
+        "author": {"login": "oahcom"},
+        "createdAt": "2026-12-14T01:00:00Z",
+        "body": f"Review complete\n<!-- AIMBA_REVIEW_EVIDENCE: {json.dumps(payload)} -->",
+    }
+
+
+def _forged_v1_review_evidence_comment(head_sha: str = HEAD_SHA) -> dict[str, Any]:
+    """V1-only minimal evidence that MUST be rejected past Schema V2 cutoff."""
     payload = {
         "head_sha": head_sha,
         "verdict": "APPROVE_2X",
-        "worker_session": "ses_worker_001",
-        "reviewer_1": "ses_rev1_002",
-        "reviewer_2": "ses_rev2_003",
+        "worker_session": WORKER_UUID,
+        "reviewer_1": REV1_UUID,
+        "reviewer_2": REV2_UUID,
         "review_provider": "chatgpt",
     }
     return {
@@ -63,10 +95,11 @@ def _valid_owner_gate_receipt_comment(
     run: int = 1,
     status: str = "passed",
     author: str = "oahcom",
+    created_at: str = "2026-12-14T01:05:00Z",
 ) -> dict[str, Any]:
     return {
         "author": {"login": author},
-        "createdAt": "2026-12-14T01:05:00Z",
+        "createdAt": created_at,
         "body": f"{gate.format_owner_gate_receipt(run, head_sha, status)}\n### AIMBA Owner Gate",
     }
 
@@ -94,9 +127,12 @@ def _make_pr(
     *,
     title: str = "fix(core): unblock release train",
     body: str = "Standard PR description.",
+    state: str = "OPEN",
+    created_at: str = POST_CUTOFF_CREATED_AT,
     base_ref: str = BRANCH,
     head_sha: str = HEAD_SHA,
     is_draft: bool = False,
+    is_cross_repo: bool = False,
     labels: list[str] | None = None,
     mergeable: Any = "MERGEABLE",
     merge_state: str = "CLEAN",
@@ -105,12 +141,14 @@ def _make_pr(
         "number": number,
         "title": title,
         "body": body,
+        "state": state,
+        "createdAt": created_at,
         "baseRefName": base_ref,
         "baseRefOid": BASE_SHA,
         "headRefName": f"feat/pr-{number}",
         "headRefOid": head_sha,
         "isDraft": is_draft,
-        "isCrossRepository": False,
+        "isCrossRepository": is_cross_repo,
         "author": {"login": "oahcom"},
         "labels": [{"name": lb} for lb in (labels or [])],
         "mergeable": mergeable,
@@ -120,20 +158,24 @@ def _make_pr(
 
 
 class TestBodyPreservationAndTierPriority(unittest.TestCase):
-    def test_graphql_query_and_normalizers_preserve_body(self) -> None:
+    def test_graphql_query_and_normalizers_preserve_body_created_at_state_and_cross_repo(self) -> None:
         self.assertIn("\n        body\n", gate_gh._OPEN_PRS_GRAPHQL_QUERY)
+        self.assertIn("\n        createdAt\n", gate_gh._OPEN_PRS_GRAPHQL_QUERY)
+        self.assertIn("\n        isCrossRepository\n", gate_gh._OPEN_PRS_GRAPHQL_QUERY)
         att = _attestation_block([ATTESTED_SHA_1])
         gql_pr = gate_gh._normalize_graphql_pr(
             {
                 "number": 101,
                 "title": "t",
                 "body": f"Intro\n{att}",
+                "state": "OPEN",
+                "createdAt": POST_CUTOFF_CREATED_AT,
                 "baseRefName": BRANCH,
                 "baseRefOid": BASE_SHA,
                 "headRefName": "feat/x",
                 "headRefOid": HEAD_SHA,
                 "isDraft": False,
-                "isCrossRepository": False,
+                "isCrossRepository": True,
                 "mergeable": "MERGEABLE",
                 "mergeStateStatus": "CLEAN",
                 "author": {"login": "oahcom"},
@@ -141,6 +183,9 @@ class TestBodyPreservationAndTierPriority(unittest.TestCase):
             }
         )
         self.assertEqual(gql_pr["body"], f"Intro\n{att}")
+        self.assertEqual(gql_pr["createdAt"], POST_CUTOFF_CREATED_AT)
+        self.assertEqual(gql_pr["state"], "OPEN")
+        self.assertTrue(gql_pr["isCrossRepository"])
         self.assertEqual(gate_gh._normalize_graphql_pr({"number": 102, "body": None})["body"], "")
 
         rest_pr = gate_gh._normalize_rest_pr(
@@ -148,8 +193,10 @@ class TestBodyPreservationAndTierPriority(unittest.TestCase):
                 "number": 103,
                 "title": "t2",
                 "body": att,
-                "base": {"ref": BRANCH, "sha": BASE_SHA},
-                "head": {"ref": "feat/y", "sha": HEAD_SHA},
+                "state": "open",
+                "created_at": POST_CUTOFF_CREATED_AT,
+                "base": {"ref": BRANCH, "sha": BASE_SHA, "repo": {"full_name": REPO}},
+                "head": {"ref": "feat/y", "sha": HEAD_SHA, "repo": {"full_name": "fork/AiMemoryBrainArchitecture"}},
                 "draft": False,
                 "mergeable": True,
                 "mergeable_state": "clean",
@@ -158,9 +205,23 @@ class TestBodyPreservationAndTierPriority(unittest.TestCase):
             }
         )
         self.assertEqual(rest_pr["body"], att)
-        self.assertEqual(gate_gh._normalize_rest_pr({"number": 104, "body": None})["body"], "")
+        self.assertEqual(rest_pr["createdAt"], POST_CUTOFF_CREATED_AT)
+        self.assertEqual(rest_pr["state"], "OPEN")
+        self.assertTrue(rest_pr["isCrossRepository"])
 
-    def test_pr_scan_priority_all_tiers_and_deterministic_tie_break(self) -> None:
+        # Deleted fork (head.repo is None) must also be detected as cross-repository
+        rest_deleted_fork = gate_gh._normalize_rest_pr(
+            {
+                "number": 104,
+                "body": None,
+                "base": {"ref": BRANCH, "sha": BASE_SHA, "repo": {"full_name": REPO}},
+                "head": {"ref": "feat/z", "sha": HEAD_SHA, "repo": None},
+            }
+        )
+        self.assertEqual(rest_deleted_fork["body"], "")
+        self.assertTrue(rest_deleted_fork["isCrossRepository"])
+
+    def test_pr_scan_priority_demotes_all_blocking_labels_and_keeps_tie_break(self) -> None:
         att_body = f"Unblock audit\n\n{_attestation_block([ATTESTED_SHA_1])}"
         pr_t_minus1_high = _make_pr(505, body=att_body)
         pr_t_minus1_low = _make_pr(501, body=att_body)
@@ -170,29 +231,29 @@ class TestBodyPreservationAndTierPriority(unittest.TestCase):
         pr_t1_low = _make_pr(301)
         pr_t2_conflict = _make_pr(201, body=att_body, mergeable="CONFLICTING", merge_state="DIRTY")
         pr_t2_ejected = _make_pr(202, body=att_body, labels=["release-ejected"])
-        pr_t2_ejected_rfr = _make_pr(203, labels=["ready-for-release", "release-ejected"])
+        pr_t2_dnm = _make_pr(203, body=att_body, labels=["do-not-merge"])
+        pr_t2_triage = _make_pr(204, body=att_body, labels=["needs-owner-triage"])
+        pr_t2_train_ej = _make_pr(205, labels=["ready-for-release", "release-train-ejected"])
 
-        self.assertEqual(gate._pr_scan_priority(pr_t_minus1_low), (-1, 501))
-        self.assertEqual(gate._pr_scan_priority(pr_t_minus1_high), (-1, 505))
-        self.assertEqual(gate._pr_scan_priority(pr_t0_low), (0, 401))
-        self.assertEqual(gate._pr_scan_priority(pr_t1_low), (1, 301))
-        self.assertEqual(gate._pr_scan_priority(pr_t2_conflict), (2, 201))
-        self.assertEqual(gate._pr_scan_priority(pr_t2_ejected), (2, 202))
-        self.assertEqual(gate._pr_scan_priority(pr_t2_ejected_rfr), (2, 203))
+        for lb in BLOCKING_LABELS:
+            pr_b = _make_pr(250, body=att_body, labels=[lb])
+            self.assertEqual(gate._pr_scan_priority(pr_b), (2, 250), msg=f"blocking label {lb!r} not demoted")
 
         shuffled = [
+            pr_t2_train_ej,
             pr_t2_ejected,
             pr_t1_high,
             pr_t0_high,
             pr_t_minus1_high,
             pr_t2_conflict,
+            pr_t2_triage,
             pr_t1_low,
             pr_t_minus1_low,
             pr_t0_low,
-            pr_t2_ejected_rfr,
+            pr_t2_dnm,
         ]
         ordered = [p["number"] for p in sorted(shuffled, key=gate._pr_scan_priority)]
-        self.assertEqual(ordered, [501, 505, 401, 405, 301, 305, 201, 202, 203])
+        self.assertEqual(ordered, [501, 505, 401, 405, 301, 305, 201, 202, 203, 204, 205])
 
     def test_pr_scan_priority_fail_closed_rejects_invalid_attestations_and_drafts(self) -> None:
         bad_bodies = [
@@ -209,8 +270,7 @@ class TestBodyPreservationAndTierPriority(unittest.TestCase):
         ]
         for idx, body in enumerate(bad_bodies):
             pr = _make_pr(600 + idx, body=body)
-            tier, num = gate._pr_scan_priority(pr)
-            self.assertEqual((tier, num), (1, 600 + idx), msg=f"unexpected tier for body={body!r}")
+            self.assertEqual(gate._pr_scan_priority(pr), (1, 600 + idx), msg=f"unexpected tier for body={body!r}")
 
         draft_att = _make_pr(699, body=_attestation_block([ATTESTED_SHA_1]), is_draft=True)
         self.assertNotEqual(gate._pr_scan_priority(draft_att)[0], -1)
@@ -219,14 +279,14 @@ class TestBodyPreservationAndTierPriority(unittest.TestCase):
         pr_att = _make_pr(810, body=_attestation_block([ATTESTED_SHA_1]))
         pr_rfr = _make_pr(805, labels=["ready-for-release"])
         pr_reg = _make_pr(801)
-        pr_ej = _make_pr(800, body=_attestation_block([ATTESTED_SHA_1]), labels=["release-ejected"])
+        pr_dnm = _make_pr(800, body=_attestation_block([ATTESTED_SHA_1]), labels=["do-not-merge"])
         dispatched: list[int] = []
         gate.scan_release_prs_for_owner_gate(
             REPO,
             active_release_branch=BRANCH,
             trusted_logins=list(TRUSTED),
             max_prs_per_cycle=2,
-            list_prs_fn=lambda _r, _b: [pr_ej, pr_reg, pr_rfr, pr_att],
+            list_prs_fn=lambda _r, _b: [pr_dnm, pr_reg, pr_rfr, pr_att],
             get_comments_fn=lambda _r, _n: [],
             run_owner_review_fn=lambda _r, pr, **_k: (
                 dispatched.append(int(pr["number"])),
@@ -247,14 +307,15 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
         for val in ("1", "true", "TRUE", "yes", "on"):
             self.assertTrue(auto_merge.is_auto_squash_merge_enabled({auto_merge.AUTO_SQUASH_MERGE_ENV: val}, default=False))
 
-    def test_happy_path_non_admin_squash_merge_and_exact_body_preservation(self) -> None:
-        att_body = f"Retroactive unblock PR.\n\n{_attestation_block([ATTESTED_SHA_1, ATTESTED_SHA_2])}\n"
+    def test_happy_path_uses_body_file_stdin_and_exact_body_preservation(self) -> None:
+        # Leading '-' and long body prove --body-file - eliminates ARG_MAX / flag-parsing issues.
+        att_body = f"--leading-dash-body\n\n{'x' * 4096}\n{_attestation_block([ATTESTED_SHA_1, ATTESTED_SHA_2])}\n"
         pr = _make_pr(3100, title="fix(train): retroactive attest", body=att_body)
-        comments = [_valid_review_evidence_comment(), _valid_owner_gate_receipt_comment()]
-        captured_cmds: list[list[str]] = []
+        comments = [_valid_v2_review_evidence_comment(), _valid_owner_gate_receipt_comment()]
+        captured: list[tuple[list[str], str | None]] = []
 
-        def _fake_merge(cmd: Any) -> subprocess.CompletedProcess[str]:
-            captured_cmds.append(list(cmd))
+        def _fake_merge(cmd: Any, *, input_text: str | None = None) -> subprocess.CompletedProcess[str]:
+            captured.append((list(cmd), input_text))
             return subprocess.CompletedProcess(list(cmd), 0, stdout="merged", stderr="")
 
         res = auto_merge.maybe_auto_squash_merge(
@@ -265,14 +326,17 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
             trusted_logins=TRUSTED,
             required_checks=REQUIRED_CHECKS,
             env={},
+            session_verifier=_ok_session_verifier,
+            get_pr_fn=lambda _r, _n: dict(pr),
             get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
             run_merge_fn=_fake_merge,
         )
         self.assertEqual(res.status, "merged")
         self.assertTrue(res.merged)
-        self.assertEqual(len(captured_cmds), 1)
-        cmd = captured_cmds[0]
+        self.assertEqual(len(captured), 1)
+        cmd, stdin_body = captured[0]
         self.assertNotIn("--admin", cmd)
+        self.assertNotIn("--body", cmd)
         self.assertEqual(
             cmd,
             [
@@ -287,14 +351,182 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
                 HEAD_SHA,
                 "--subject",
                 "fix(train): retroactive attest (#3100)",
-                "--body",
-                att_body,
+                "--body-file",
+                "-",
             ],
         )
+        self.assertEqual(stdin_body, att_body)
+
+    def test_default_run_merge_forwards_stdin_input_text(self) -> None:
+        with mock.patch("subprocess.run") as mock_run:
+            mock_run.return_value = subprocess.CompletedProcess(["gh"], 0, stdout="", stderr="")
+            auto_merge._default_run_merge(["gh", "pr", "merge", "--body-file", "-"], input_text="hello body")
+            mock_run.assert_called_once()
+            self.assertEqual(mock_run.call_args.kwargs["input"], "hello body")
+
+    def test_missing_or_failing_session_verifier_fails_closed(self) -> None:
+        pr = _make_pr(3110)
+        comments = [_valid_v2_review_evidence_comment(), _valid_owner_gate_receipt_comment()]
+        merge_calls: list[Any] = []
+
+        err_missing = io.StringIO()
+        with contextlib.redirect_stderr(err_missing):
+            res_missing = auto_merge.maybe_auto_squash_merge(
+                REPO,
+                pr,
+                comments=comments,
+                active_release_branch=BRANCH,
+                trusted_logins=TRUSTED,
+                required_checks=REQUIRED_CHECKS,
+                env={},
+                session_verifier=None,
+                get_pr_fn=lambda _r, _n: dict(pr),
+                get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+                run_merge_fn=lambda cmd, **_kw: merge_calls.append(cmd),
+            )
+        self.assertEqual(res_missing.status, "refused")
+        self.assertIn("missing_session_verifier", res_missing.reason)
+        self.assertIn("[AUTO_MERGE_REFUSED]", err_missing.getvalue())
+        self.assertIn("pr=#3110", err_missing.getvalue())
+
+        with contextlib.redirect_stderr(io.StringIO()):
+            res_fail = auto_merge.maybe_auto_squash_merge(
+                REPO,
+                pr,
+                comments=comments,
+                active_release_branch=BRANCH,
+                trusted_logins=TRUSTED,
+                required_checks=REQUIRED_CHECKS,
+                env={},
+                session_verifier=lambda _ev, _sha: (False, "sqlite receipt missing"),
+                get_pr_fn=lambda _r, _n: dict(pr),
+                get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+                run_merge_fn=lambda cmd, **_kw: merge_calls.append(cmd),
+            )
+        self.assertEqual(res_fail.status, "refused")
+        self.assertIn("sqlite receipt missing", res_fail.reason)
+        self.assertEqual(merge_calls, [])
+
+    def test_v2_cutoff_rejects_missing_created_at_and_v1_forged_evidence(self) -> None:
+        merge_calls: list[Any] = []
+
+        # Missing createdAt must Fail-Closed (never silently downgrade to V1)
+        pr_no_ts = _make_pr(3120, created_at="")
+        with contextlib.redirect_stderr(io.StringIO()):
+            res_no_ts = auto_merge.maybe_auto_squash_merge(
+                REPO,
+                pr_no_ts,
+                comments=[_forged_v1_review_evidence_comment(), _valid_owner_gate_receipt_comment()],
+                active_release_branch=BRANCH,
+                trusted_logins=TRUSTED,
+                required_checks=REQUIRED_CHECKS,
+                env={},
+                session_verifier=_ok_session_verifier,
+                get_pr_fn=lambda _r, _n: dict(pr_no_ts),
+                get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+                run_merge_fn=lambda cmd, **_kw: merge_calls.append(cmd),
+            )
+        self.assertEqual(res_no_ts.status, "refused")
+        self.assertIn("createdAt", res_no_ts.reason)
+
+        # Valid createdAt + V1 forged evidence must be rejected by Schema V2 cutoff
+        pr_v1_ev = _make_pr(3121, created_at=POST_CUTOFF_CREATED_AT)
+        with contextlib.redirect_stderr(io.StringIO()):
+            res_v1 = auto_merge.maybe_auto_squash_merge(
+                REPO,
+                pr_v1_ev,
+                comments=[_forged_v1_review_evidence_comment(), _valid_owner_gate_receipt_comment()],
+                active_release_branch=BRANCH,
+                trusted_logins=TRUSTED,
+                required_checks=REQUIRED_CHECKS,
+                env={},
+                session_verifier=_ok_session_verifier,
+                get_pr_fn=lambda _r, _n: dict(pr_v1_ev),
+                get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+                run_merge_fn=lambda cmd, **_kw: merge_calls.append(cmd),
+            )
+        self.assertEqual(res_v1.status, "refused")
+        self.assertIn("schema v2", res_v1.reason.lower())
+        self.assertEqual(merge_calls, [])
+
+    def test_toctou_live_refresh_blocks_mid_cycle_mutations_and_uses_live_body(self) -> None:
+        stale_clean_pr = _make_pr(3130, body="Original clean body")
+        comments = [_valid_v2_review_evidence_comment(), _valid_owner_gate_receipt_comment()]
+        merge_calls: list[Any] = []
+
+        toctou_mutations: list[tuple[str, dict[str, Any], str]] = [
+            ("do_not_merge_added", _make_pr(3130, labels=["do-not-merge"]), "refused"),
+            ("converted_to_draft", _make_pr(3130, is_draft=True), "refused"),
+            ("head_sha_drifted", _make_pr(3130, head_sha=OTHER_SHA), "refused"),
+            ("pr_closed", _make_pr(3130, state="CLOSED"), "refused"),
+            ("pr_already_merged", _make_pr(3130, state="MERGED"), "refused"),
+            ("cross_repo_fork", _make_pr(3130, is_cross_repo=True), "refused"),
+            (
+                "body_tampered_malformed_attestation",
+                _make_pr(3130, body="Tampered\n<!-- aimba-retroactive-attestation: {bad} -->"),
+                "attestation_abort",
+            ),
+        ]
+        for label, live_pr, expected_status in toctou_mutations:
+            with self.subTest(toctou=label), contextlib.redirect_stderr(io.StringIO()):
+                res = auto_merge.maybe_auto_squash_merge(
+                    REPO,
+                    stale_clean_pr,
+                    comments=comments,
+                    active_release_branch=BRANCH,
+                    trusted_logins=TRUSTED,
+                    required_checks=REQUIRED_CHECKS,
+                    env={},
+                    session_verifier=_ok_session_verifier,
+                    get_pr_fn=lambda _r, _n, lp=live_pr: dict(lp),
+                    get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+                    run_merge_fn=lambda cmd, **_kw: merge_calls.append((label, cmd)),
+                )
+                self.assertEqual(res.status, expected_status, msg=f"{label} returned {res}")
+                self.assertFalse(res.merged)
+        self.assertEqual(merge_calls, [])
+
+        # Live refresh failure is Fail-Closed transient_error
+        with contextlib.redirect_stderr(io.StringIO()):
+            res_refresh_err = auto_merge.maybe_auto_squash_merge(
+                REPO,
+                stale_clean_pr,
+                comments=comments,
+                active_release_branch=BRANCH,
+                trusted_logins=TRUSTED,
+                required_checks=REQUIRED_CHECKS,
+                env={},
+                session_verifier=_ok_session_verifier,
+                get_pr_fn=lambda _r, _n: (_ for _ in ()).throw(TimeoutError("gh pr view timed out")),
+                get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+            )
+        self.assertEqual(res_refresh_err.status, "transient_error")
+
+        # Live updated valid body (with attestation) is what gets passed via stdin
+        live_updated = _make_pr(3130, body=f"Live updated body\n{_attestation_block([ATTESTED_SHA_1])}")
+        seen_stdin: list[str | None] = []
+        res_live = auto_merge.maybe_auto_squash_merge(
+            REPO,
+            stale_clean_pr,
+            comments=comments,
+            active_release_branch=BRANCH,
+            trusted_logins=TRUSTED,
+            required_checks=REQUIRED_CHECKS,
+            env={},
+            session_verifier=_ok_session_verifier,
+            get_pr_fn=lambda _r, _n: dict(live_updated),
+            get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+            run_merge_fn=lambda cmd, *, input_text=None: (
+                seen_stdin.append(input_text),
+                subprocess.CompletedProcess(list(cmd), 0, stdout="", stderr=""),
+            )[1],
+        )
+        self.assertEqual(res_live.status, "merged")
+        self.assertEqual(seen_stdin, [live_updated["body"]])
 
     def test_disabled_by_env_and_dry_run_never_invoke_merge(self) -> None:
         pr = _make_pr(3101)
-        comments = [_valid_review_evidence_comment(), _valid_owner_gate_receipt_comment()]
+        comments = [_valid_v2_review_evidence_comment(), _valid_owner_gate_receipt_comment()]
         merge_calls: list[Any] = []
 
         res_disabled = auto_merge.maybe_auto_squash_merge(
@@ -305,8 +537,10 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
             trusted_logins=TRUSTED,
             required_checks=REQUIRED_CHECKS,
             env={auto_merge.AUTO_SQUASH_MERGE_ENV: "0"},
+            session_verifier=_ok_session_verifier,
+            get_pr_fn=lambda _r, _n: dict(pr),
             get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
-            run_merge_fn=lambda c: merge_calls.append(c),
+            run_merge_fn=lambda c, **_kw: merge_calls.append(c),
         )
         self.assertEqual(res_disabled.status, "disabled")
         self.assertFalse(res_disabled.merged)
@@ -320,17 +554,20 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
             required_checks=REQUIRED_CHECKS,
             dry_run=True,
             env={},
+            session_verifier=_ok_session_verifier,
+            get_pr_fn=lambda _r, _n: dict(pr),
             get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
-            run_merge_fn=lambda c: merge_calls.append(c),
+            run_merge_fn=lambda c, **_kw: merge_calls.append(c),
         )
         self.assertEqual(res_dry.status, "dry_run")
         self.assertFalse(res_dry.merged)
         self.assertIn("--match-head-commit", res_dry.command)
+        self.assertIn("--body-file", res_dry.command)
         self.assertNotIn("--admin", res_dry.command)
         self.assertEqual(merge_calls, [])
 
     def test_refuses_every_fail_closed_gate_violation(self) -> None:
-        base_comments = [_valid_review_evidence_comment(), _valid_owner_gate_receipt_comment()]
+        base_comments = [_valid_v2_review_evidence_comment(), _valid_owner_gate_receipt_comment()]
         merge_calls: list[Any] = []
 
         cases: list[tuple[str, dict[str, Any], list[dict[str, Any]], str | None, list[dict[str, Any]]]] = [
@@ -346,11 +583,11 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
             ("merge_state_blocked", _make_pr(3210, merge_state="BLOCKED"), base_comments, BRANCH, _green_check_runs()),
             ("invalid_head_sha", _make_pr(3211, head_sha="not-a-sha"), base_comments, BRANCH, _green_check_runs()),
             ("empty_title", _make_pr(3212, title="   "), base_comments, BRANCH, _green_check_runs()),
-            ("missing_owner_receipt", _make_pr(3213), [_valid_review_evidence_comment()], BRANCH, _green_check_runs()),
-            ("untrusted_owner_receipt", _make_pr(3214), [_valid_review_evidence_comment(), _valid_owner_gate_receipt_comment(author="random-user")], BRANCH, _green_check_runs()),
-            ("changes_requested_receipt", _make_pr(3215), [_valid_review_evidence_comment(), _valid_owner_gate_receipt_comment(status="changes_requested")], BRANCH, _green_check_runs()),
-            ("auto_bypassed_receipt", _make_pr(3216), [_valid_review_evidence_comment(), _valid_owner_gate_receipt_comment(status="auto_bypassed")], BRANCH, _green_check_runs()),
-            ("stale_head_receipt", _make_pr(3217), [_valid_review_evidence_comment(), _valid_owner_gate_receipt_comment(head_sha=OTHER_SHA)], BRANCH, _green_check_runs()),
+            ("missing_owner_receipt", _make_pr(3213), [_valid_v2_review_evidence_comment()], BRANCH, _green_check_runs()),
+            ("untrusted_owner_receipt", _make_pr(3214), [_valid_v2_review_evidence_comment(), _valid_owner_gate_receipt_comment(author="random-user")], BRANCH, _green_check_runs()),
+            ("changes_requested_receipt", _make_pr(3215), [_valid_v2_review_evidence_comment(), _valid_owner_gate_receipt_comment(status="changes_requested")], BRANCH, _green_check_runs()),
+            ("auto_bypassed_receipt", _make_pr(3216), [_valid_v2_review_evidence_comment(), _valid_owner_gate_receipt_comment(status="auto_bypassed")], BRANCH, _green_check_runs()),
+            ("stale_head_receipt", _make_pr(3217), [_valid_v2_review_evidence_comment(), _valid_owner_gate_receipt_comment(head_sha=OTHER_SHA)], BRANCH, _green_check_runs()),
             ("spoofed_check_app_id", _make_pr(3218), base_comments, BRANCH, _green_check_runs(app_id=99999)),
             ("missing_required_check", _make_pr(3219), base_comments, BRANCH, _green_check_runs(REQUIRED_CHECKS[:2])),
             (
@@ -371,11 +608,12 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
                 ],
             ),
             ("missing_review_evidence", _make_pr(3221), [_valid_owner_gate_receipt_comment()], BRANCH, _green_check_runs()),
-            ("wrong_head_review_evidence", _make_pr(3222), [_valid_review_evidence_comment(head_sha=OTHER_SHA), _valid_owner_gate_receipt_comment()], BRANCH, _green_check_runs()),
+            ("wrong_head_review_evidence", _make_pr(3222), [_valid_v2_review_evidence_comment(head_sha=OTHER_SHA), _valid_owner_gate_receipt_comment()], BRANCH, _green_check_runs()),
+            ("cross_repo_pr", _make_pr(3223, is_cross_repo=True), base_comments, BRANCH, _green_check_runs()),
         ]
 
         for label, pr, comments, active_br, checks in cases:
-            with self.subTest(case=label):
+            with self.subTest(case=label), contextlib.redirect_stderr(io.StringIO()):
                 res = auto_merge.maybe_auto_squash_merge(
                     REPO,
                     pr,
@@ -384,18 +622,19 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
                     trusted_logins=TRUSTED,
                     required_checks=REQUIRED_CHECKS,
                     env={},
+                    session_verifier=_ok_session_verifier,
+                    get_pr_fn=lambda _r, _n, p=pr: dict(p),
                     get_check_runs_fn=lambda _r, _sha, c=checks: c,
-                    run_merge_fn=lambda cmd: merge_calls.append((label, cmd)),
+                    run_merge_fn=lambda cmd, **_kw: merge_calls.append((label, cmd)),
                 )
                 self.assertEqual(res.status, "refused", msg=f"{label} returned {res}")
                 self.assertFalse(res.merged)
         self.assertEqual(merge_calls, [])
 
     def test_attestation_abort_on_malformed_body_or_sha_loss(self) -> None:
-        comments = [_valid_review_evidence_comment(), _valid_owner_gate_receipt_comment()]
+        comments = [_valid_v2_review_evidence_comment(), _valid_owner_gate_receipt_comment()]
         merge_calls: list[Any] = []
 
-        # Case 1: Malformed attestation block in PR body
         pr_malformed = _make_pr(3301, body="Header\n<!-- aimba-retroactive-attestation: {bad json} -->")
         err_buf1 = io.StringIO()
         with contextlib.redirect_stderr(err_buf1):
@@ -407,14 +646,14 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
                 trusted_logins=TRUSTED,
                 required_checks=REQUIRED_CHECKS,
                 env={},
+                session_verifier=_ok_session_verifier,
+                get_pr_fn=lambda _r, _n: dict(pr_malformed),
                 get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
-                run_merge_fn=lambda cmd: merge_calls.append(cmd),
+                run_merge_fn=lambda cmd, **_kw: merge_calls.append(cmd),
             )
         self.assertEqual(res1.status, "attestation_abort")
-        self.assertFalse(res1.merged)
         self.assertIn("[ATTESTATION_ABORT]", err_buf1.getvalue())
 
-        # Case 2: Valid PR body, but body_builder_fn drops one attested SHA before gh pr merge
         pr_valid = _make_pr(3302, body=f"Header\n{_attestation_block([ATTESTED_SHA_1, ATTESTED_SHA_2])}")
         err_buf2 = io.StringIO()
         with contextlib.redirect_stderr(err_buf2):
@@ -426,17 +665,17 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
                 trusted_logins=TRUSTED,
                 required_checks=REQUIRED_CHECKS,
                 env={},
+                session_verifier=_ok_session_verifier,
+                get_pr_fn=lambda _r, _n: dict(pr_valid),
                 get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
-                run_merge_fn=lambda cmd: merge_calls.append(cmd),
+                run_merge_fn=lambda cmd, **_kw: merge_calls.append(cmd),
                 body_builder_fn=lambda _pr, _body: f"Header\n{_attestation_block([ATTESTED_SHA_1])}",
             )
         self.assertEqual(res2.status, "attestation_abort")
-        self.assertFalse(res2.merged)
         self.assertIn("[ATTESTATION_ABORT]", err_buf2.getvalue())
         self.assertEqual(merge_calls, [])
 
-        # Case 3: Attestation example inside fenced code block does NOT falsely abort
-        pr_docs = _make_pr(3303, body=f"Docs:\n```html\n<!-- aimba-retroactive-attestation: {{bad}} -->\n```")
+        pr_docs = _make_pr(3303, body="Docs:\n```html\n<!-- aimba-retroactive-attestation: {bad} -->\n```")
         res3 = auto_merge.maybe_auto_squash_merge(
             REPO,
             pr_docs,
@@ -446,13 +685,15 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
             required_checks=REQUIRED_CHECKS,
             dry_run=True,
             env={},
+            session_verifier=_ok_session_verifier,
+            get_pr_fn=lambda _r, _n: dict(pr_docs),
             get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
         )
         self.assertEqual(res3.status, "dry_run")
 
-    def test_transient_gh_api_and_head_mismatch_errors_handled_cleanly(self) -> None:
+    def test_timeout_expired_and_transient_errors_handled_cleanly(self) -> None:
         pr = _make_pr(3401)
-        comments = [_valid_review_evidence_comment(), _valid_owner_gate_receipt_comment()]
+        comments = [_valid_v2_review_evidence_comment(), _valid_owner_gate_receipt_comment()]
 
         with contextlib.redirect_stderr(io.StringIO()):
             res_chk_timeout = auto_merge.maybe_auto_squash_merge(
@@ -463,10 +704,28 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
                 trusted_logins=TRUSTED,
                 required_checks=REQUIRED_CHECKS,
                 env={},
+                session_verifier=_ok_session_verifier,
+                get_pr_fn=lambda _r, _n: dict(pr),
                 get_check_runs_fn=lambda _r, _sha: (_ for _ in ()).throw(TimeoutError("GH API timed out")),
             )
         self.assertEqual(res_chk_timeout.status, "transient_error")
-        self.assertFalse(res_chk_timeout.merged)
+
+        with contextlib.redirect_stderr(io.StringIO()):
+            res_merge_timeout = auto_merge.maybe_auto_squash_merge(
+                REPO,
+                pr,
+                comments=comments,
+                active_release_branch=BRANCH,
+                trusted_logins=TRUSTED,
+                required_checks=REQUIRED_CHECKS,
+                env={},
+                session_verifier=_ok_session_verifier,
+                get_pr_fn=lambda _r, _n: dict(pr),
+                get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+                run_merge_fn=lambda cmd, **_kw: (_ for _ in ()).throw(subprocess.TimeoutExpired(list(cmd), 60)),
+            )
+        self.assertEqual(res_merge_timeout.status, "transient_error")
+        self.assertFalse(res_merge_timeout.merged)
 
         with contextlib.redirect_stderr(io.StringIO()):
             res_merge_502 = auto_merge.maybe_auto_squash_merge(
@@ -477,11 +736,12 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
                 trusted_logins=TRUSTED,
                 required_checks=REQUIRED_CHECKS,
                 env={},
+                session_verifier=_ok_session_verifier,
+                get_pr_fn=lambda _r, _n: dict(pr),
                 get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
-                run_merge_fn=lambda cmd: subprocess.CompletedProcess(list(cmd), 1, stdout="", stderr="HTTP 502 Bad Gateway"),
+                run_merge_fn=lambda cmd, **_kw: subprocess.CompletedProcess(list(cmd), 1, stdout="", stderr="HTTP 502 Bad Gateway"),
             )
         self.assertEqual(res_merge_502.status, "transient_error")
-        self.assertFalse(res_merge_502.merged)
 
         with contextlib.redirect_stderr(io.StringIO()):
             res_sha_mismatch = auto_merge.maybe_auto_squash_merge(
@@ -492,49 +752,120 @@ class TestFailClosedAutoSquashMerge(unittest.TestCase):
                 trusted_logins=TRUSTED,
                 required_checks=REQUIRED_CHECKS,
                 env={},
+                session_verifier=_ok_session_verifier,
+                get_pr_fn=lambda _r, _n: dict(pr),
                 get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
-                run_merge_fn=lambda cmd: subprocess.CompletedProcess(
+                run_merge_fn=lambda cmd, **_kw: subprocess.CompletedProcess(
                     list(cmd), 1, stdout="", stderr="GraphQL: Head branch was modified. Review and try the merge again."
                 ),
             )
         self.assertEqual(res_sha_mismatch.status, "merge_failed")
-        self.assertFalse(res_sha_mismatch.merged)
 
 
 class TestWiringOwnerGateAndTurboHooks(unittest.TestCase):
+    def test_two_round_state_machine_run1_passed_then_round2_auto_merged(self) -> None:
+        att_body = f"Unblock PR\n\n{_attestation_block([ATTESTED_SHA_1])}"
+        pr = _make_pr(3510, body=att_body)
+        comments_store: list[dict[str, Any]] = [_valid_v2_review_evidence_comment()]
+        rerun_calls: list[tuple[str, str]] = []
+        merged_stdin: list[str | None] = []
+
+        def _post_comment(_repo: str, _num: int, body: str) -> None:
+            comments_store.append({"author": {"login": "oahcom"}, "createdAt": "2026-12-14T01:05:00Z", "body": body})
+
+        def _rerun(repo: str, sha: str, **_kw: Any) -> int:
+            rerun_calls.append((repo, sha))
+            return 1
+
+        def _auto_merge_real(repo: str, p: dict[str, Any], **kw: Any) -> auto_merge.AutoMergeResult:
+            return auto_merge.maybe_auto_squash_merge(
+                repo,
+                p,
+                required_checks=REQUIRED_CHECKS,
+                env={},
+                get_pr_fn=lambda _r, _n: dict(pr),
+                get_check_runs_fn=lambda _r, _sha: _green_check_runs(),
+                run_merge_fn=lambda cmd, *, input_text=None: (
+                    merged_stdin.append(input_text),
+                    subprocess.CompletedProcess(list(cmd), 0, stdout="merged", stderr=""),
+                )[1],
+                **kw,
+            )
+
+        # Round 1: Owner review runs, posts passed receipt, reruns pr-gate, does NOT merge yet.
+        r1 = gate.scan_release_prs_for_owner_gate(
+            REPO,
+            active_release_branch=BRANCH,
+            trusted_logins=list(TRUSTED),
+            list_prs_fn=lambda _r, _b: [pr],
+            get_comments_fn=lambda _r, _n: list(comments_store),
+            run_owner_review_fn=lambda _r, _p, **_k: gate.OwnerReviewOutcome("passed", "All owners approved."),
+            post_comment_fn=_post_comment,
+            rerun_pr_gate_fn=_rerun,
+            auto_squash_merge=True,
+            session_verifier=_ok_session_verifier,
+            auto_merge_fn=_auto_merge_real,
+        )
+        self.assertEqual([(a.pr_number, a.action, a.status) for a in r1], [(3510, "reviewed_run1", "passed")])
+        self.assertEqual(len(rerun_calls), 1)
+        self.assertEqual(merged_stdin, [])
+
+        # Round 2: Receipt exists -> already_passed -> auto_merged via --body-file - stdin.
+        r2 = gate.scan_release_prs_for_owner_gate(
+            REPO,
+            active_release_branch=BRANCH,
+            trusted_logins=list(TRUSTED),
+            list_prs_fn=lambda _r, _b: [pr],
+            get_comments_fn=lambda _r, _n: list(comments_store),
+            run_owner_review_fn=lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("should not re-run review")),
+            post_comment_fn=_post_comment,
+            rerun_pr_gate_fn=_rerun,
+            auto_squash_merge=True,
+            session_verifier=_ok_session_verifier,
+            auto_merge_fn=_auto_merge_real,
+        )
+        self.assertEqual([(a.pr_number, a.action, a.status) for a in r2], [(3510, "auto_merged", "merged")])
+        self.assertEqual(merged_stdin, [att_body])
+
     def test_scan_wires_auto_merge_for_already_passed_and_isolates_errors(self) -> None:
         pr_merge = _make_pr(3501, body=_attestation_block([ATTESTED_SHA_1]))
         pr_err = _make_pr(3502, labels=["ready-for-release"])
         pr_abort = _make_pr(3503)
-        comments = [_valid_review_evidence_comment(), _valid_owner_gate_receipt_comment()]
+        pr_refused = _make_pr(3504)
+        comments = [_valid_v2_review_evidence_comment(), _valid_owner_gate_receipt_comment()]
 
-        def _fake_auto_merge(_repo: str, pr: dict[str, Any], **_kw: Any) -> auto_merge.AutoMergeResult:
+        def _fake_auto_merge(_repo: str, pr: dict[str, Any], **kw: Any) -> auto_merge.AutoMergeResult:
+            self.assertIs(kw.get("session_verifier"), _ok_session_verifier)
             num = int(pr["number"])
             if num == 3501:
                 return auto_merge.AutoMergeResult(num, HEAD_SHA, status="merged", merged=True, reason="merged")
             if num == 3502:
                 raise ConnectionError("transient network drop")
-            return auto_merge.AutoMergeResult(num, HEAD_SHA, status="attestation_abort", merged=False, reason="lost sha")
+            if num == 3503:
+                return auto_merge.AutoMergeResult(num, HEAD_SHA, status="attestation_abort", merged=False, reason="lost sha")
+            return auto_merge.AutoMergeResult(num, HEAD_SHA, status="refused", merged=False, reason="missing check")
 
         with contextlib.redirect_stderr(io.StringIO()):
             actions = gate.scan_release_prs_for_owner_gate(
                 REPO,
                 active_release_branch=BRANCH,
                 trusted_logins=list(TRUSTED),
-                list_prs_fn=lambda _r, _b: [pr_abort, pr_err, pr_merge],
+                list_prs_fn=lambda _r, _b: [pr_refused, pr_abort, pr_err, pr_merge],
                 get_comments_fn=lambda _r, _n: comments,
                 rerun_pr_gate_fn=lambda *_a, **_k: 0,
                 auto_squash_merge=True,
+                session_verifier=_ok_session_verifier,
                 auto_merge_fn=_fake_auto_merge,
             )
         self.assertEqual([(a.pr_number, a.action) for a in actions], [
             (3501, "auto_merged"),
             (3502, "already_passed"),
             (3503, "auto_merge_attestation_abort"),
+            (3504, "auto_merge_refused"),
         ])
 
-    def test_turbo_pre_cycle_hooks_enables_auto_merge_by_default_and_supports_opt_out(self) -> None:
-        seen_enabled: list[bool] = []
+    def test_turbo_pre_cycle_hooks_wires_session_verifier_and_logs_auto_merge_counts(self) -> None:
+        seen_calls: list[tuple[bool, Any]] = []
 
         def _fake_gate(
             *,
@@ -543,29 +874,49 @@ class TestWiringOwnerGateAndTurboHooks(unittest.TestCase):
             eval_cmd: str,
             repo_root: Path,
             auto_squash_merge: bool | None = None,
+            session_verifier: Any = None,
         ) -> list[Any]:
-            seen_enabled.append(bool(auto_squash_merge))
-            return []
+            seen_calls.append((bool(auto_squash_merge), session_verifier))
+            return [
+                gate.PRGateAction(pr_number=4001, head_sha=HEAD_SHA, action="auto_merged", status="merged"),
+                gate.PRGateAction(pr_number=4002, head_sha=HEAD_SHA, action="auto_merge_refused", status="refused"),
+                gate.PRGateAction(pr_number=4003, head_sha=HEAD_SHA, action="auto_merge_attestation_abort", status="attestation_abort"),
+            ]
 
         with tempfile.TemporaryDirectory() as td:
-            with mock.patch.dict(os.environ, {}, clear=False):
+            db_file = Path(td) / "work-items.sqlite3"
+            db_file.write_bytes(b"")
+            missing_db = Path(td) / "missing.sqlite3"
+
+            stdout_buf = io.StringIO()
+            with mock.patch.dict(os.environ, {}, clear=False), contextlib.redirect_stdout(stdout_buf):
                 os.environ.pop(auto_merge.AUTO_SQUASH_MERGE_ENV, None)
                 turbo_helpers.run_pre_cycle_governance_hooks(
                     repo=REPO,
                     cst_date="2026-12-14",
                     repo_dir=td,
                     run_main_sync=False,
+                    session_db=db_file,
                     owner_gate_fn=_fake_gate,
                 )
+            self.assertIn("event=owner_gate", stdout_buf.getvalue())
+            self.assertIn("auto_merged=1", stdout_buf.getvalue())
+            self.assertIn("auto_merge_refused=2", stdout_buf.getvalue())
+
             with mock.patch.dict(os.environ, {auto_merge.AUTO_SQUASH_MERGE_ENV: "false"}, clear=False):
-                turbo_helpers.run_pre_cycle_governance_hooks(
-                    repo=REPO,
-                    cst_date="2026-12-14",
-                    repo_dir=td,
-                    run_main_sync=False,
-                    owner_gate_fn=_fake_gate,
-                )
-        self.assertEqual(seen_enabled, [True, False])
+                with contextlib.redirect_stdout(io.StringIO()):
+                    turbo_helpers.run_pre_cycle_governance_hooks(
+                        repo=REPO,
+                        cst_date="2026-12-14",
+                        repo_dir=td,
+                        run_main_sync=False,
+                        session_db=missing_db,
+                        owner_gate_fn=_fake_gate,
+                    )
+
+        self.assertEqual([c[0] for c in seen_calls], [True, False])
+        self.assertTrue(callable(seen_calls[0][1]), "existing session_db must auto-assemble callable verifier")
+        self.assertIsNone(seen_calls[1][1], "missing session_db must yield None so auto-merge fails closed")
 
 
 if __name__ == "__main__":

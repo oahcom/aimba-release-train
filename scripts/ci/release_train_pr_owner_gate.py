@@ -45,7 +45,7 @@ from scripts.ci._release_train_integration_helpers import (
     _is_valid_release_branch_date,
     parse_retroactive_attestation_commits,
 )
-from scripts.ci.release_train_selection import EJECTED_LABEL
+from scripts.ci.release_train_selection import BLOCKING_LABELS, EJECTED_LABEL
 from scripts.ci.release_train_git_utils import _HEX40_RE, managed_repo_lock
 from scripts.ci._release_train_owner_gate_state import (
     DEFAULT_ATTEMPT_STATE_FILENAME,
@@ -70,9 +70,9 @@ from scripts.ci._release_train_owner_gate_state import (
     try_reserve_attempt_with_lock,
 )
 from scripts.ci.release_train_github import build_github_git_env
+from scripts.ci._release_train_pr_owner_gate_gh import RELEASE_BRANCH_RE
 
 DEFAULT_TRUSTED_LOGINS = frozenset({"oahcom", "aimba-release-train", "github-actions[bot]"})
-RELEASE_BRANCH_RE = re.compile(r"^release/(\d{4}-\d{2}-\d{2})$")
 SYNC_BRANCH_RE = re.compile(r"^sync/main-to-release-(\d{4}-\d{2}-\d{2})$")
 RETRY_LABEL = "owner-review-retry"
 READY_FOR_RELEASE_LABEL = "ready-for-release"
@@ -221,7 +221,7 @@ def _pr_scan_priority(pr: Mapping[str, Any]) -> tuple[int, int]:
         str(lbl.get("name") if isinstance(lbl, Mapping) else lbl).strip().lower()
         for lbl in (pr.get("labels") or ())
     }
-    if _pr_has_conflict(pr) or EJECTED_LABEL in labels:
+    if _pr_has_conflict(pr) or any(lb.lower() in labels for lb in BLOCKING_LABELS):
         return (2, pr_number)
     is_draft = bool(pr.get("isDraft") or pr.get("draft"))
     if not is_draft and parse_retroactive_attestation_commits(pr.get("body")):
@@ -855,6 +855,7 @@ def scan_release_prs_for_owner_gate(
     stop_requested_fn: Callable[[], bool] | None = None,
     auto_squash_merge: bool | None = None,
     dry_run: bool = False,
+    session_verifier: Callable[[dict[str, str], str], tuple[bool, str]] | None = None,
     auto_merge_fn: Callable[..., Any] | None = None,
 ) -> list[PRGateAction]:
     trusted, cap, actions, dispatched = resolve_trusted_logins(trusted_logins), resolve_max_prs_per_cycle(max_prs_per_cycle), [], 0
@@ -975,7 +976,7 @@ def scan_release_prs_for_owner_gate(
         if act.action == "already_passed" and auto_merge_enabled:
             act = apply_auto_squash_merge_for_action(
                 act, repo=repo, pr=pr, comments=comments, active_release_branch=active_release_branch,
-                trusted_logins=trusted, repo_root=repo_root, dry_run=dry_run,
+                trusted_logins=trusted, repo_root=repo_root, dry_run=dry_run, session_verifier=session_verifier,
                 auto_merge_fn=auto_merge_fn, action_cls=PRGateAction,
             )
         actions.append(act)

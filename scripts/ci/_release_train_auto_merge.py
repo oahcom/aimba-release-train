@@ -1,6 +1,7 @@
 """Fail-Closed head-SHA-pinned auto-squash-merge with strict %B preservation."""
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import re
@@ -17,22 +18,31 @@ from scripts.ci._release_train_integration_helpers import (
     _is_valid_release_branch_date,
     parse_retroactive_attestation_commits,
 )
-from scripts.ci.release_train_evidence import verify_review_evidence
+from scripts.ci._release_train_pr_owner_gate_gh import RELEASE_BRANCH_RE, _normalize_graphql_pr
+from scripts.ci.gh_transient_retry import (
+    is_rate_limit_error,
+    is_transient_error,
+    run_with_transient_retry,
+)
+from scripts.ci.release_train_evidence import (
+    DEFAULT_SESSION_DB,
+    make_sqlite_session_verifier,
+    verify_review_evidence,
+)
 from scripts.ci.release_train_git_utils import _HEX40_RE
 from scripts.ci.release_train_selection import (
     BLOCKING_LABELS,
     evaluate_checks,
     load_required_checks,
+    resolve_selection_commit_timestamp,
 )
 
 AUTO_SQUASH_MERGE_ENV = "AIMBA_OWNER_GATE_AUTO_SQUASH_MERGE"
-_RELEASE_BRANCH_RE = re.compile(r"^release/(\d{4}-\d{2}-\d{2})$")
-_TRANSIENT_MERGE_ERROR_RE = re.compile(
-    r"(?:timeout|timed\s+out|rate[_ -]?limit|cooldown|connection|"
-    r"econnreset|econnrefused|socket\s+hang\s+up|could\s+not\s+resolve\s+host|"
-    r"\b(?:408|429|502|503|504)\b)",
-    re.IGNORECASE,
+_LIVE_PR_JSON_FIELDS = (
+    "number,title,body,state,isDraft,mergeable,mergeStateStatus,"
+    "baseRefName,headRefOid,createdAt,isCrossRepository,labels"
 )
+_EXTRA_TRANSIENT_RE = re.compile(r"(?:cooldown|socket\s+hang\s+up|\b408\b)", re.IGNORECASE)
 _FALSE_VALUES = frozenset({"0", "false", "no", "off"})
 _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
 
@@ -64,12 +74,34 @@ def is_auto_squash_merge_enabled(
     return False
 
 
+def resolve_default_session_verifier(
+    repo: str,
+    *,
+    session_db: Path | str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> Callable[[dict[str, str], str], tuple[bool, str]] | None:
+    """Resolve read-only SQLite provenance verifier for production auto-merge (None if DB absent -> Fail-Closed)."""
+    src = os.environ if env is None else env
+    raw_db = (
+        str(session_db).strip()
+        if (session_db is not None and str(session_db).strip())
+        else str(src.get("AIMBA_SESSION_DB") or DEFAULT_SESSION_DB).strip()
+    )
+    if not raw_db:
+        return None
+    db_path = Path(raw_db)
+    if not db_path.is_file():
+        return None
+    return make_sqlite_session_verifier(db_path, repo=repo)
+
+
 def _is_transient_error(exc: BaseException | str) -> bool:
     if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired, ConnectionError)):
         return True
     if getattr(exc, "transient", False) is True:
         return True
-    return bool(_TRANSIENT_MERGE_ERROR_RE.search(str(exc)))
+    err = exc if isinstance(exc, BaseException) else RuntimeError(str(exc))
+    return is_transient_error(err) or is_rate_limit_error(err) or bool(_EXTRA_TRANSIENT_RE.search(str(exc)))
 
 
 def _has_retroactive_attestation_marker(text: str) -> bool:
@@ -79,31 +111,69 @@ def _has_retroactive_attestation_marker(text: str) -> bool:
     return _RETROACTIVE_ATTESTATION_MARKER_RE.search(cleaned) is not None
 
 
+def _default_get_pr(repo: str, pr_number: int, *, timeout: int = 30) -> dict[str, Any]:
+    """Fetch fresh single-PR state from GitHub before merge to close TOCTOU windows."""
+    def _fetch() -> dict[str, Any]:
+        proc = subprocess.run(
+            ["gh", "pr", "view", str(pr_number), "--repo", repo, "--json", _LIVE_PR_JSON_FIELDS],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        if proc.returncode != 0:
+            stderr = (proc.stderr or "").strip()[:300]
+            raise RuntimeError(f"gh pr view #{pr_number} failed (rc={proc.returncode}): {stderr}")
+        try:
+            raw = json.loads(proc.stdout or "{}")
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"gh pr view #{pr_number} returned invalid JSON: {exc}") from exc
+        if not isinstance(raw, Mapping):
+            raise RuntimeError(f"gh pr view #{pr_number} returned non-object JSON")
+        return _normalize_graphql_pr(raw)
+
+    return run_with_transient_retry(_fetch, attempts=3)
+
+
 def _default_get_check_runs(repo: str, head_sha: str, *, timeout: int = 30) -> list[dict[str, Any]]:
-    proc = subprocess.run(
-        ["gh", "api", "--paginate", "--slurp", f"repos/{repo}/commits/{head_sha}/check-runs?per_page=100"],
+    def _fetch() -> list[dict[str, Any]]:
+        proc = subprocess.run(
+            ["gh", "api", "--paginate", "--slurp", f"repos/{repo}/commits/{head_sha}/check-runs?per_page=100"],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        if proc.returncode != 0:
+            stderr = (proc.stderr or "").strip()[:300]
+            raise RuntimeError(f"gh api check-runs for {head_sha[:12]} failed (rc={proc.returncode}): {stderr}")
+        try:
+            pages = json.loads(proc.stdout or "[]")
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"gh api check-runs returned invalid JSON: {exc}") from exc
+        out: list[dict[str, Any]] = []
+        for page in (pages if isinstance(pages, list) else ()):
+            if isinstance(page, Mapping) and isinstance(page.get("check_runs"), list):
+                out.extend(item for item in page["check_runs"] if isinstance(item, dict))
+        return out
+
+    return run_with_transient_retry(_fetch, attempts=3)
+
+
+def _default_run_merge(
+    cmd: Sequence[str],
+    *,
+    input_text: str | None = None,
+    timeout: int = 60,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        list(cmd),
+        input=input_text,
         capture_output=True,
         text=True,
         timeout=timeout,
         check=False,
     )
-    if proc.returncode != 0:
-        stderr = (proc.stderr or "").strip()[:300]
-        msg = f"gh api check-runs for {head_sha[:12]} failed (rc={proc.returncode}): {stderr}"
-        raise RuntimeError(msg)
-    try:
-        pages = json.loads(proc.stdout or "[]")
-    except json.JSONDecodeError as exc:
-        raise RuntimeError(f"gh api check-runs returned invalid JSON: {exc}") from exc
-    out: list[dict[str, Any]] = []
-    for page in (pages if isinstance(pages, list) else ()):
-        if isinstance(page, Mapping) and isinstance(page.get("check_runs"), list):
-            out.extend(item for item in page["check_runs"] if isinstance(item, dict))
-    return out
-
-
-def _default_run_merge(cmd: Sequence[str], *, timeout: int = 60) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(list(cmd), capture_output=True, text=True, timeout=timeout, check=False)
 
 
 def _extract_comment_bodies(comments: Sequence[Any]) -> list[str]:
@@ -116,15 +186,50 @@ def _extract_comment_bodies(comments: Sequence[Any]) -> list[str]:
     return bodies
 
 
-def _validate_pr_mergeability_and_labels(pr: Mapping[str, Any], active_release_branch: str | None) -> str | None:
+def _refuse(pr_number: int, head_sha: str, reason: str) -> AutoMergeResult:
+    print(
+        f"[owner-gate] INFO [AUTO_MERGE_REFUSED]: pr=#{pr_number} head={head_sha[:12]} reason={reason}",
+        file=sys.stderr,
+    )
+    return AutoMergeResult(pr_number=pr_number, head_sha=head_sha, status="refused", reason=reason)
+
+
+def _validate_live_pr_state(
+    pr: Mapping[str, Any],
+    *,
+    expected_pr_number: int,
+    expected_head_sha: str,
+    active_release_branch: str | None,
+) -> str | None:
+    if pr.get("number") is not None:
+        try:
+            live_num = int(pr["number"])
+        except (TypeError, ValueError):
+            return f"live PR number invalid: {pr.get('number')!r}"
+        if live_num != expected_pr_number:
+            return f"live PR number mismatch: got #{live_num}, expected #{expected_pr_number}"
+
+    state = str(pr.get("state") or "").strip().upper()
+    if state != "OPEN":
+        return f"PR state is {state!r}, expected 'OPEN'"
+
+    live_head = str(pr.get("headRefOid") or "").strip().lower()
+    if live_head != expected_head_sha:
+        return f"headRefOid drifted: live={live_head[:12]!r}, expected={expected_head_sha[:12]!r}"
+
+    if bool(pr.get("isCrossRepository")):
+        return "cross-repository PR is not eligible for auto-squash-merge"
+
     if bool(pr.get("isDraft") or pr.get("draft")):
         return "PR is draft"
+
     base_ref = str(pr.get("baseRefName") or "").strip()
     active_ref = str(active_release_branch or "").strip()
-    if not active_ref or not _RELEASE_BRANCH_RE.fullmatch(active_ref) or not _is_valid_release_branch_date(active_ref):
+    if not active_ref or not RELEASE_BRANCH_RE.fullmatch(active_ref) or not _is_valid_release_branch_date(active_ref):
         return f"invalid or missing active_release_branch: {active_ref!r}"
     if base_ref != active_ref:
         return f"baseRefName {base_ref!r} does not match active release branch {active_ref!r}"
+
     labels = {
         str(lbl.get("name") if isinstance(lbl, Mapping) else lbl).strip().lower()
         for lbl in (pr.get("labels") or ())
@@ -132,13 +237,20 @@ def _validate_pr_mergeability_and_labels(pr: Mapping[str, Any], active_release_b
     blocking = sorted(lb for lb in BLOCKING_LABELS if lb.lower() in labels)
     if blocking:
         return f"blocked by label(s): {', '.join(blocking)}"
+
     mergeable = pr.get("mergeable")
     mergeable_ok = (mergeable is True) or (isinstance(mergeable, str) and mergeable.strip().upper() == "MERGEABLE")
     if not mergeable_ok:
         return f"PR is not MERGEABLE (mergeable={mergeable!r})"
+
     merge_state = str(pr.get("mergeStateStatus") or pr.get("mergeable_state") or "").strip().upper()
     if merge_state != "CLEAN":
         return f"PR mergeStateStatus is {merge_state!r}, expected 'CLEAN'"
+
+    raw_created_at = str(pr.get("createdAt") or pr.get("created_at") or "").strip()
+    if not raw_created_at:
+        return "missing createdAt timestamp (Fail-Closed: cannot evaluate Schema V2 cutoff)"
+
     return None
 
 
@@ -200,21 +312,22 @@ def maybe_auto_squash_merge(
     dry_run: bool = False,
     env: Mapping[str, str] | None = None,
     session_verifier: Callable[[dict[str, str], str], tuple[bool, str]] | None = None,
+    get_pr_fn: Callable[[str, int], Mapping[str, Any]] = _default_get_pr,
     get_check_runs_fn: Callable[[str, str], Sequence[Mapping[str, Any]]] = _default_get_check_runs,
-    run_merge_fn: Callable[[Sequence[str]], Any] = _default_run_merge,
+    run_merge_fn: Callable[..., Any] = _default_run_merge,
     body_builder_fn: Callable[[Mapping[str, Any], str], str] | None = None,
 ) -> AutoMergeResult:
-    """Execute Fail-Closed head-SHA-pinned non-admin squash merge when ALL gates pass."""
+    """Execute Fail-Closed head-SHA-pinned non-admin squash merge when ALL live gates pass."""
     try:
         pr_number = int(pr["number"])
     except (KeyError, TypeError, ValueError):
-        return AutoMergeResult(pr_number=0, head_sha="", status="refused", reason="invalid PR number")
+        return _refuse(0, "", "invalid PR number")
     if pr_number <= 0:
-        return AutoMergeResult(pr_number=pr_number, head_sha="", status="refused", reason="invalid PR number")
+        return _refuse(pr_number, "", "invalid PR number")
 
     head_sha = str(pr.get("headRefOid") or "").strip().lower()
     if not _HEX40_RE.fullmatch(head_sha):
-        return AutoMergeResult(pr_number=pr_number, head_sha=head_sha, status="refused", reason="invalid 40-hex head_sha")
+        return _refuse(pr_number, head_sha, "invalid 40-hex head_sha")
 
     if not is_auto_squash_merge_enabled(env, default=True):
         return AutoMergeResult(
@@ -224,48 +337,59 @@ def maybe_auto_squash_merge(
             reason=f"disabled by {AUTO_SQUASH_MERGE_ENV}",
         )
 
-    pre_err = _validate_pr_mergeability_and_labels(pr, active_release_branch)
+    if session_verifier is None:
+        return _refuse(
+            pr_number,
+            head_sha,
+            "missing_session_verifier: SQLite/Gemini provenance verifier is required (Fail-Closed)",
+        )
+
+    try:
+        live_pr = get_pr_fn(repo, pr_number)
+    except Exception as exc:
+        status = "transient_error" if _is_transient_error(exc) else "error"
+        print(
+            f"[owner-gate] WARNING: PR #{pr_number} live PR refresh failed ({status}): {exc}",
+            file=sys.stderr,
+        )
+        return AutoMergeResult(
+            pr_number=pr_number,
+            head_sha=head_sha,
+            status=status,
+            reason=f"live PR refresh failed: {exc}",
+        )
+    if not isinstance(live_pr, Mapping):
+        return _refuse(pr_number, head_sha, "live PR refresh returned non-mapping payload")
+
+    pre_err = _validate_live_pr_state(
+        live_pr,
+        expected_pr_number=pr_number,
+        expected_head_sha=head_sha,
+        active_release_branch=active_release_branch,
+    )
     if pre_err is not None:
-        return AutoMergeResult(pr_number=pr_number, head_sha=head_sha, status="refused", reason=pre_err)
+        return _refuse(pr_number, head_sha, pre_err)
 
     from scripts.ci.release_train_pr_owner_gate import parse_trusted_receipts
 
     receipts = parse_trusted_receipts(comments, trusted_logins=trusted_logins)
     if not receipts:
-        return AutoMergeResult(
-            pr_number=pr_number,
-            head_sha=head_sha,
-            status="refused",
-            reason="missing trusted aimba-owner-gate receipt",
-        )
+        return _refuse(pr_number, head_sha, "missing trusted aimba-owner-gate receipt")
     latest_receipt = receipts[-1]
     if latest_receipt.status != "passed" or latest_receipt.head != head_sha:
-        return AutoMergeResult(
-            pr_number=pr_number,
-            head_sha=head_sha,
-            status="refused",
-            reason=(
-                f"latest trusted owner-gate receipt is status={latest_receipt.status!r} "
-                f"head={latest_receipt.head[:12]} (expected passed for {head_sha[:12]})"
-            ),
+        return _refuse(
+            pr_number,
+            head_sha,
+            f"latest trusted owner-gate receipt is status={latest_receipt.status!r} "
+            f"head={latest_receipt.head[:12]} (expected passed for {head_sha[:12]})",
         )
 
     try:
         req_checks = tuple(required_checks) if required_checks is not None else tuple(load_required_checks(repo_root))
     except Exception as exc:
-        return AutoMergeResult(
-            pr_number=pr_number,
-            head_sha=head_sha,
-            status="refused",
-            reason=f"failed to load required checks: {exc}",
-        )
+        return _refuse(pr_number, head_sha, f"failed to load required checks: {exc}")
     if not req_checks:
-        return AutoMergeResult(
-            pr_number=pr_number,
-            head_sha=head_sha,
-            status="refused",
-            reason="empty required checks configuration",
-        )
+        return _refuse(pr_number, head_sha, "empty required checks configuration")
 
     try:
         check_runs = list(get_check_runs_fn(repo, head_sha))
@@ -280,21 +404,22 @@ def maybe_auto_squash_merge(
     try:
         check_status, check_details = evaluate_checks(check_runs, required=req_checks)
     except Exception as exc:
-        return AutoMergeResult(
-            pr_number=pr_number,
-            head_sha=head_sha,
-            status="refused",
-            reason=f"check-run evaluation error: {exc}",
-        )
+        return _refuse(pr_number, head_sha, f"check-run evaluation error: {exc}")
     if check_status != "SUCCESS":
-        return AutoMergeResult(
-            pr_number=pr_number,
-            head_sha=head_sha,
-            status="refused",
-            reason=f"required checks not SUCCESS ({check_status}): {', '.join(check_details)}",
+        return _refuse(
+            pr_number,
+            head_sha,
+            f"required checks not SUCCESS ({check_status}): {', '.join(check_details)}",
         )
 
-    commit_ts = str(pr.get("createdAt") or pr.get("created_at") or "").strip() or None
+    raw_created_at = str(live_pr.get("createdAt") or live_pr.get("created_at") or "").strip()
+    commit_ts = resolve_selection_commit_timestamp(raw_created_at)
+    if not commit_ts:
+        return _refuse(
+            pr_number,
+            head_sha,
+            "missing createdAt timestamp (Fail-Closed: cannot evaluate Schema V2 cutoff)",
+        )
     ev_ok, ev_reason = verify_review_evidence(
         _extract_comment_bodies(comments),
         head_sha,
@@ -304,25 +429,15 @@ def maybe_auto_squash_merge(
         commit_timestamp=commit_ts,
     )
     if not ev_ok:
-        return AutoMergeResult(
-            pr_number=pr_number,
-            head_sha=head_sha,
-            status="refused",
-            reason=f"AIMBA_REVIEW_EVIDENCE invalid: {ev_reason}",
-        )
+        return _refuse(pr_number, head_sha, f"AIMBA_REVIEW_EVIDENCE invalid: {ev_reason}")
 
-    raw_title = " ".join(str(pr.get("title") or "").splitlines()).strip()
+    raw_title = " ".join(str(live_pr.get("title") or "").splitlines()).strip()
     if not raw_title:
-        return AutoMergeResult(
-            pr_number=pr_number,
-            head_sha=head_sha,
-            status="refused",
-            reason="PR title is empty",
-        )
+        return _refuse(pr_number, head_sha, "PR title is empty")
     subject = f"{raw_title} (#{pr_number})"
 
     merge_body, abort_reason = _prepare_and_validate_merge_body(
-        pr_number, head_sha, pr, body_builder_fn=body_builder_fn
+        pr_number, head_sha, live_pr, body_builder_fn=body_builder_fn
     )
     if abort_reason is not None or merge_body is None:
         return AutoMergeResult(
@@ -344,8 +459,8 @@ def maybe_auto_squash_merge(
         head_sha,
         "--subject",
         subject,
-        "--body",
-        merge_body,
+        "--body-file",
+        "-",
     )
     if dry_run:
         return AutoMergeResult(
@@ -358,7 +473,11 @@ def maybe_auto_squash_merge(
         )
 
     try:
-        proc = run_merge_fn(cmd)
+        sig = inspect.signature(run_merge_fn)
+        accepts_input = "input_text" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+        proc = run_merge_fn(cmd, input_text=merge_body) if accepts_input else run_merge_fn(cmd)
     except Exception as exc:
         status = "transient_error" if _is_transient_error(exc) else "error"
         print(
@@ -410,6 +529,7 @@ def apply_auto_squash_merge_for_action(
     trusted_logins: frozenset[str],
     repo_root: Path,
     dry_run: bool = False,
+    session_verifier: Callable[[dict[str, str], str], tuple[bool, str]] | None = None,
     auto_merge_fn: Callable[..., Any] | None = None,
     action_cls: Callable[..., Any],
 ) -> Any:
@@ -424,6 +544,7 @@ def apply_auto_squash_merge_for_action(
             trusted_logins=trusted_logins,
             repo_root=repo_root,
             dry_run=dry_run,
+            session_verifier=session_verifier,
         )
     except Exception as exc:
         print(
@@ -447,5 +568,10 @@ def apply_auto_squash_merge_for_action(
         return action_cls(
             pr_number=act.pr_number, head_sha=act.head_sha, action="auto_merge_attestation_abort",
             run_number=act.run_number, status="attestation_abort", detail=m_reason,
+        )
+    if m_status == "refused":
+        return action_cls(
+            pr_number=act.pr_number, head_sha=act.head_sha, action="auto_merge_refused",
+            run_number=act.run_number, status="refused", detail=m_reason,
         )
     return act
