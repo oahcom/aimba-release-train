@@ -1590,7 +1590,6 @@ class TestRound2ThreePartyAuditRemediation(unittest.TestCase):
                 cross_block,
                 owner_id="J",
                 last_good_sha=SHA_HEAD,
-                parse_reason="Owner mismatch",
                 bug_code="binding_protocol_error",
                 ra_mod=ra,
             )
@@ -1706,6 +1705,155 @@ class TestRound2ThreePartyAuditRemediation(unittest.TestCase):
         self.assertEqual(dec.rejected_owners, ("B",))
         self.assertEqual(dec.rejected_prs, (101,))
         self.assertEqual(dec.unknown_owners, ())
+
+    def test_r4_p1_multiblock_comment_isolates_eleven_questions_across_owners(self) -> None:
+        from scripts.ci import release_train_eleven_questions as eq
+        q1_to_q11 = "\n".join(
+            f"- **{qid}**: 已核对原始 diff 与测试，确认该项风险闭环无回归。"
+            for qid, _ in eq.ELEVEN_QUESTIONS
+        )
+        multi_comment = (
+            q1_to_q11
+            + "\n\n"
+            + _block(owner="B", sha=SHA_HEAD, session_id=SID_1, verdict="APPROVE", rejected_prs="none")
+            + "\n\n"
+            + _block(owner="J", sha=SHA_HEAD, session_id=SID_2, verdict="APPROVE", rejected_prs="none")
+        )
+        parsed_b, _ = ra.parse_owner_approval_tristate(
+            multi_comment,
+            expected_owner="B",
+            expected_sha=SHA_HEAD,
+            require_eleven_questions=True,
+            ignore_other_target_blocks=True,
+        )
+        self.assertEqual(parsed_b.verdict, "APPROVE")
+        self.assertFalse(parsed_b.is_bug)
+
+        parsed_j, _ = ra.parse_owner_approval_tristate(
+            multi_comment,
+            expected_owner="J",
+            expected_sha=SHA_HEAD,
+            require_eleven_questions=True,
+            ignore_other_target_blocks=True,
+        )
+        self.assertEqual(parsed_j.verdict, "UNKNOWN")
+        self.assertTrue(parsed_j.is_bug)
+        self.assertEqual(parsed_j.bug_code, "eleven_questions_protocol_error")
+
+        # Trailing-fence variant: Owner B's Q1-Q11 before fence must NOT satisfy Owner J's second block inside fence
+        fenced_multi = (
+            q1_to_q11
+            + "\n\n```yaml\n"
+            + _block(owner="B", sha=SHA_HEAD, session_id=SID_1, verdict="APPROVE", rejected_prs="none")
+            + "\n\n"
+            + _block(owner="J", sha=SHA_HEAD, session_id=SID_2, verdict="APPROVE", rejected_prs="none")
+            + "\n```\n"
+        )
+        fenced_b, _ = ra.parse_owner_approval_tristate(
+            fenced_multi,
+            expected_owner="B",
+            expected_sha=SHA_HEAD,
+            expected_session_id=SID_1,
+            require_expected_session_id=True,
+            require_eleven_questions=True,
+            ignore_other_target_blocks=True,
+        )
+        self.assertEqual(fenced_b.verdict, "APPROVE")
+        fenced_j, _ = ra.parse_owner_approval_tristate(
+            fenced_multi,
+            expected_owner="J",
+            expected_sha=SHA_HEAD,
+            expected_session_id=SID_2,
+            require_expected_session_id=True,
+            require_eleven_questions=True,
+            ignore_other_target_blocks=True,
+        )
+        self.assertEqual(fenced_j.verdict, "UNKNOWN")
+        self.assertTrue(fenced_j.is_bug)
+        self.assertEqual(fenced_j.bug_code, "eleven_questions_protocol_error")
+
+    def test_r4_p2_transient_rollback_none_state_path_fail_closed(self) -> None:
+        self.assertFalse(
+            gate._release_reserved_attempt_on_transient_error(
+                None, "oahcom/AiMemoryBrainArchitecture", 901, 2, SHA_HEAD
+            )
+        )
+        pr = {
+            "number": 901,
+            "headRefOid": SHA_HEAD,
+            "labels": [{"name": gate.RETRY_LABEL}],
+            "author": {"login": "oahcom"},
+        }
+        run1_receipt = {
+            "author": {"login": "oahcom"},
+            "createdAt": "2026-01-01T00:00:00Z",
+            "body": gate._build_receipt_comment(1, SHA_HEAD, "changes_requested", "need fix"),
+        }
+        removed: list[int] = []
+        with redirect_stderr(io.StringIO()):
+            action = gate.evaluate_pr_owner_gate(
+                "oahcom/AiMemoryBrainArchitecture",
+                pr,
+                comments=[run1_receipt],
+                trusted_logins=frozenset({"oahcom"}),
+                attempt_state_path=None,
+                run_owner_review_fn=lambda *_a, **_k: (_ for _ in ()).throw(
+                    gate.TransientOwnerReviewError("HTTP 503 temporary")
+                ),
+                remove_retry_label_fn=lambda _repo, num: removed.append(num),
+            )
+        self.assertEqual(action.action, "error")
+        self.assertEqual(removed, [901])
+
+    def test_r4_p2_empty_and_whitespace_session_id_blocked_as_binding_bug(self) -> None:
+        for sid_b, sid_a in (("", ""), ("   \t ", "\n  "), ("", SID_2)):
+            with self.subTest(sid_b=sid_b, sid_a=sid_a):
+                dec = rav.verify_all_owner_approvals(
+                    ["B"],
+                    "A",
+                    [
+                        rav.OwnerApproval(owner="B", release_sha=SHA_HEAD, session_id=sid_b, verdict="APPROVE", summary="verified ok"),
+                        rav.OwnerApproval(owner="A", release_sha=SHA_HEAD, session_id=sid_a, verdict="APPROVE", summary="verified ok"),
+                    ],
+                    expected_sha=SHA_HEAD,
+                )
+                self.assertFalse(dec.approved)
+                self.assertEqual(dec.verdict, "UNKNOWN")
+                self.assertTrue(dec.is_bug)
+                self.assertEqual(dec.bug_diagnostics[0]["bug_code"], "binding_protocol_error")
+
+    def test_r4_p2_out_of_scope_owner_excluded_from_missing_and_binding_bug_approvals(self) -> None:
+        # 1) Missing branch must exclude out-of-scope owner Z from decision.approvals
+        dec_missing = rav.verify_all_owner_approvals(
+            ["B"],
+            "A",
+            [
+                rav.OwnerApproval(owner="B", release_sha=SHA_HEAD, session_id=SID_1, verdict="APPROVE", summary="b ok"),
+                rav.OwnerApproval(owner="Z", release_sha=SHA_HEAD, session_id="sid-z-1", verdict="APPROVE", summary="z ok"),
+            ],
+            expected_sha=SHA_HEAD,
+        )
+        self.assertFalse(dec_missing.approved)
+        self.assertEqual(dec_missing.missing_owners, ("A",))
+        self.assertEqual([a.owner for a in dec_missing.approvals], ["B"])
+
+        # 2) Binding-bug branch (forbidden session / reused session / empty session) must exclude owner Z
+        dec_binding = rav.verify_all_owner_approvals(
+            ["B"],
+            "A",
+            [
+                rav.OwnerApproval(owner="B", release_sha=SHA_HEAD, session_id="sid-worker-1", verdict="APPROVE", summary="b ok"),
+                rav.OwnerApproval(owner="A", release_sha=SHA_HEAD, session_id=SID_2, verdict="APPROVE", summary="a ok"),
+                rav.OwnerApproval(owner="Z", release_sha=SHA_HEAD, session_id="sid-z-1", verdict="APPROVE", summary="z ok"),
+            ],
+            expected_sha=SHA_HEAD,
+            forbidden_sessions=["sid-worker-1"],
+        )
+        self.assertFalse(dec_binding.approved)
+        self.assertEqual(dec_binding.verdict, "UNKNOWN")
+        self.assertEqual(dec_binding.bug_diagnostics[0]["bug_code"], "binding_protocol_error")
+        self.assertNotIn("Z", [a.owner for a in dec_binding.approvals])
+        self.assertEqual({a.owner for a in dec_binding.approvals}, {"B", "A"})
 
 
 if __name__ == "__main__":

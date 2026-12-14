@@ -239,7 +239,7 @@ def release_reserved_attempt_on_transient_error_with_lock(
     if max_rollbacks <= 0:
         return False
     if path is None:
-        return True
+        return False
     if not path.exists():
         return False
     head_lc = head_sha.lower()

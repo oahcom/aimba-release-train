@@ -294,7 +294,11 @@ def _build_rejected_decision(
             rejected_approvals.extend(all_by_owner[owner])
         elif owner in by_owner:
             rejected_approvals.append(by_owner[owner])
-    decision_approvals = tuple(rejected_approvals) if rejected_approvals else tuple(by_owner.values())
+    decision_approvals = (
+        tuple(rejected_approvals)
+        if rejected_approvals
+        else tuple(by_owner[o] for o in required_all if o in by_owner)
+    )
     return ApprovalGateDecision(
         approved=False,
         reason=f"Release rejected by owner(s): {', '.join(rejected_owners)}",
@@ -313,13 +317,19 @@ def _build_binding_bug_decision(
     session_id: str,
     expected_sha: str,
     by_owner: dict[str, OwnerApproval],
+    required_all: Sequence[str] | None = None,
 ) -> ApprovalGateDecision:
+    scoped_approvals = (
+        tuple(by_owner[o] for o in required_all if o in by_owner)
+        if required_all is not None
+        else tuple(by_owner.values())
+    )
     return ApprovalGateDecision(
         approved=False,
         reason=reason,
         unknown_owners=(owner,),
         rejected_owners=(),
-        approvals=tuple(by_owner.values()),
+        approvals=scoped_approvals,
         verdict=VERDICT_UNKNOWN,
         verdict_classification=VERDICT_CLASSIFICATION_BUG,
         bug_diagnostics=(
@@ -396,12 +406,15 @@ def verify_all_owner_approvals(
         owner_items = owner_items or [item]
         for it in owner_items:
             sid = str(it.session_id or "").strip()
+            if not sid:
+                reason = f"Owner {owner} missing non-empty session_id (Fail-Closed)"
+                return _build_binding_bug_decision(owner, reason, "", expected_sha, by_owner, required_all)
             if sid in forbidden:
                 reason = f"Owner {owner} session {sid!r} collides with PR worker session"
-                return _build_binding_bug_decision(owner, reason, sid, expected_sha, by_owner)
+                return _build_binding_bug_decision(owner, reason, sid, expected_sha, by_owner, required_all)
             if sid in used_sessions:
                 reason = f"Owner {owner} reused approval session {sid!r}"
-                return _build_binding_bug_decision(owner, reason, sid, expected_sha, by_owner)
+                return _build_binding_bug_decision(owner, reason, sid, expected_sha, by_owner, required_all)
         used_sessions.update(sid for it in owner_items if (sid := str(it.session_id or "").strip()))
         if classify_verdict(item.verdict)[0] == VERDICT_REJECT:
             owner_rejected_prs: set[int] = set()
@@ -443,7 +456,11 @@ def verify_all_owner_approvals(
             missing_owners=tuple(missing),
             rejected_owners=tuple(rejected_owners),
             rejected_prs=tuple(sorted(rejected_prs)),
-            approvals=tuple(decision_approvals_list) if decision_approvals_list else tuple(by_owner.values()),
+            approvals=(
+                tuple(decision_approvals_list)
+                if decision_approvals_list
+                else tuple(by_owner[o] for o in required_all if o in by_owner)
+            ),
             batch_block=batch_block,
             unknown_owners=tuple(unknown_owners),
             verdict=VERDICT_UNKNOWN,
@@ -466,7 +483,7 @@ def verify_all_owner_approvals(
             approved=False,
             reason=f"Missing required release approval(s): {', '.join(missing)}",
             missing_owners=tuple(missing),
-            approvals=tuple(by_owner.values()),
+            approvals=tuple(by_owner[o] for o in required_all if o in by_owner),
             verdict=VERDICT_UNKNOWN,
             verdict_classification=VERDICT_CLASSIFICATION_BUG,
             bug_diagnostics=tuple(

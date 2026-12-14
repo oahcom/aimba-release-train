@@ -652,6 +652,29 @@ def _parse_single_approval_block(
     return item, reason
 
 
+def _extract_eleven_questions_prefix(
+    raw_text: str, *, tf_match: re.Match[str] | None, used_trailing_fence: bool,
+    ignore_other_target_blocks: bool, expected_owner: str, expected_sha: str,
+) -> str:
+    if used_trailing_fence and tf_match is not None:
+        inner = tf_match.group("inner")
+        all_inner = list(APPROVAL_BLOCK_RE.finditer(inner))
+        target_inner = filter_target_approval_matches(all_inner, expected_owner=expected_owner, expected_sha=expected_sha) if ignore_other_target_blocks else all_inner
+        inner_start = target_inner[-1].start() if target_inner else 0
+        prev_inner_end = max((m.end() for m in all_inner if m.end() <= inner_start), default=None)
+        if prev_inner_end is not None:
+            return inner[prev_inner_end:inner_start]
+        pre_clean = strip_non_authoritative_block_markdown(raw_text[:tf_match.start()])
+        pre_blocks = list(APPROVAL_BLOCK_RE.finditer(mask_inline_backticks_preserving_offsets(pre_clean)))
+        return pre_clean[pre_blocks[-1].end():] if pre_blocks else pre_clean
+    block_clean = strip_non_authoritative_block_markdown(raw_text)
+    all_matches = list(APPROVAL_BLOCK_RE.finditer(mask_inline_backticks_preserving_offsets(block_clean)))
+    block_matches = filter_target_approval_matches(all_matches, expected_owner=expected_owner, expected_sha=expected_sha) if ignore_other_target_blocks else all_matches
+    block_start = block_matches[-1].start() if block_matches else 0
+    prev_block_end = max((m.end() for m in all_matches if m.end() <= block_start), default=0)
+    return block_clean[prev_block_end:block_start]
+
+
 def _parse_owner_approval_with_code(
     text: str,
     *,
@@ -683,21 +706,11 @@ def _parse_owner_approval_with_code(
                 matches = list(APPROVAL_BLOCK_RE.finditer(inner))
                 used_trailing_fence = bool(matches)
     if not matches:
-        return (
-            None,
-            f"Owner {expected_owner}: missing authoritative AIMBA_RELEASE_APPROVAL block",
-            BUG_CODE_MISSING_APPROVAL_BLOCK,
-        )
+        return None, f"Owner {expected_owner}: missing authoritative AIMBA_RELEASE_APPROVAL block", BUG_CODE_MISSING_APPROVAL_BLOCK
     if ignore_other_target_blocks:
-        matches = filter_target_approval_matches(
-            matches, expected_owner=expected_owner, expected_sha=expected_sha
-        )
+        matches = filter_target_approval_matches(matches, expected_owner=expected_owner, expected_sha=expected_sha)
         if not matches:
-            return (
-                None,
-                f"Owner {expected_owner}: missing authoritative AIMBA_RELEASE_APPROVAL block",
-                BUG_CODE_MISSING_APPROVAL_BLOCK,
-            )
+            return None, f"Owner {expected_owner}: missing authoritative AIMBA_RELEASE_APPROVAL block", BUG_CODE_MISSING_APPROVAL_BLOCK
 
     parsed_blocks: list[OwnerApproval] = []
     for m in matches:
@@ -732,22 +745,12 @@ def _parse_owner_approval_with_code(
                 BUG_CODE_CONFLICTING_VERDICT,
             )
     if require_eleven_questions:
-        if used_trailing_fence and tf_match is not None:
-            eq_prefix = strip_non_authoritative_block_markdown(raw_text[:tf_match.start()])
-        else:
-            block_clean = strip_non_authoritative_block_markdown(raw_text)
-            block_matches = list(
-                APPROVAL_BLOCK_RE.finditer(mask_inline_backticks_preserving_offsets(block_clean))
-            )
-            if ignore_other_target_blocks:
-                block_matches = filter_target_approval_matches(
-                    block_matches, expected_owner=expected_owner, expected_sha=expected_sha
-                )
-            block_start = block_matches[-1].start() if block_matches else 0
-            eq_prefix = block_clean[:block_start]
-        ok_q, q_reason = validate_eleven_questions_reply(
-            eq_prefix, expected_owner=expected_owner, pre_sliced=True
+        eq_prefix = _extract_eleven_questions_prefix(
+            raw_text, tf_match=tf_match, used_trailing_fence=used_trailing_fence,
+            ignore_other_target_blocks=ignore_other_target_blocks,
+            expected_owner=expected_owner, expected_sha=expected_sha,
         )
+        ok_q, q_reason = validate_eleven_questions_reply(eq_prefix, expected_owner=expected_owner, pre_sliced=True)
         if not ok_q:
             return None, q_reason, BUG_CODE_ELEVEN_QUESTIONS
 

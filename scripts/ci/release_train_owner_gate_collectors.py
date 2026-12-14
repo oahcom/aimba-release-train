@@ -257,7 +257,6 @@ def _is_issue_comment_for_other_target(
     *,
     owner_id: str,
     last_good_sha: str,
-    parse_reason: str,
     bug_code: str,
     ra_mod: Any = None,
 ) -> bool:
@@ -349,7 +348,6 @@ def verify_issue_owner_comments(
                 body,
                 owner_id=owner_id,
                 last_good_sha=last_good_sha,
-                parse_reason=parse_reason,
                 bug_code=bug_code,
                 ra_mod=ra_mod,
             ):
