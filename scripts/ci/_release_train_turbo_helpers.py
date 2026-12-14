@@ -839,12 +839,24 @@ def run_pre_cycle_governance_hooks(
                             "bug_code": getattr(a, "bug_code", ""),
                         }
                         if getattr(a, "is_bug", False)
-                        else {}
+                        else (
+                            {
+                                "verdict_classification": getattr(a, "verdict_classification", ""),
+                                "is_bug": False,
+                            }
+                            if getattr(a, "verdict_classification", "") == "transient_rollback"
+                            else {}
+                        )
                     ),
                 }
                 for a in gate_actions
             ]
             bug_count = sum(1 for a in gate_actions if getattr(a, "is_bug", False))
+            transient_rollback_count = sum(
+                1 for a in gate_actions
+                if not getattr(a, "is_bug", False)
+                and getattr(a, "verdict_classification", "") == "transient_rollback"
+            )
             auto_merged_count = sum(1 for a in gate_actions if getattr(a, "action", "") == "auto_merged")
             auto_merge_refused_count = sum(
                 1 for a in gate_actions
@@ -859,6 +871,7 @@ def run_pre_cycle_governance_hooks(
                 branch=active_release_branch,
                 scanned=len(gate_actions),
                 protocol_bugs=bug_count,
+                transient_rollbacks=transient_rollback_count,
                 auto_merged=auto_merged_count,
                 auto_merge_refused=auto_merge_refused_count,
                 attempt_already_recorded=attempt_recorded_count,
