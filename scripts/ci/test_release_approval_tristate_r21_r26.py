@@ -880,6 +880,9 @@ class TestRound21ToRound26AuditRemediation(unittest.TestCase):
             "本PR不同意合入",
             "If tests fail, REJECT.",
             "如果测试失败，Verdict: REJECT",
+            r'{\u0022approved\u0022: false}',
+            "Some line\n{\\u0022approved\\u0022: false}",
+            r'{\u0022approved\u0022\u003a false}',
         ]
         for payload in r30_conflicts:
             with self.subTest(r30_conflict=payload):

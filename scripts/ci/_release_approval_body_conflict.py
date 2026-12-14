@@ -764,7 +764,7 @@ def has_outside_body_rejection_conflict(outside_text: str) -> bool:
     ):
         if idx == 0 and "<" in norm and _has_unclosed_html_tag_conflict(norm, line_only=False):
             return True
-        if (":" in norm or "：" in norm) and ('"' in norm or "'" in norm):
+        if (":" in norm or "：" in norm or "\\u" in norm) and ('"' in norm or "'" in norm or "\\u" in norm):
             json_src = _decode_json_unicode_escapes(norm) if "\\u" in norm else norm
             if _OWNER_JSON_CONFLICT_RE.search(json_src) is not None:
                 return True
