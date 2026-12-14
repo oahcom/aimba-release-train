@@ -2,15 +2,51 @@
 from __future__ import annotations
 
 import json
+import random
+import re
 import subprocess
 import sys
+import threading
 import time
-from typing import Any, Callable, Dict, List, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 try:
     from gh_transient_retry import is_transient_error
+    from release_train_signal_guard import RunCancelledError
 except ImportError:
     from scripts.ci.gh_transient_retry import is_transient_error  # type: ignore[no-redef]
+    from scripts.ci.release_train_signal_guard import RunCancelledError  # type: ignore[no-redef]
+
+_RETRY_AFTER_RE = re.compile(r"retry[- ]after[^0-9]{0,8}(\d+(?:\.\d+)?)", re.IGNORECASE)
+
+
+def _extract_retry_after_seconds(exc: BaseException) -> Optional[float]:
+    m = _RETRY_AFTER_RE.search(str(exc or ""))
+    if not m:
+        return None
+    try:
+        val = float(m.group(1))
+        return max(1.0, min(val, 300.0))
+    except ValueError:
+        return None
+
+
+def _interruptible_sleep(
+    seconds: float,
+    *,
+    cancel_event: Optional[threading.Event],
+    sleep_fn: Callable[[float], None],
+) -> None:
+    delay = max(0.0, float(seconds))
+    if delay <= 0.0:
+        if cancel_event is not None and cancel_event.is_set():
+            raise RunCancelledError("check-runs polling cancelled")
+        return
+    if cancel_event is not None:
+        if cancel_event.wait(timeout=delay):
+            raise RunCancelledError("check-runs polling cancelled")
+        return
+    sleep_fn(delay)
 
 
 def parse_check_runs(sha: str, out: str) -> List[Dict[str, Any]]:
@@ -103,11 +139,28 @@ def wait_for_required_checks_loop(
     max_transient_timeouts: int = 5,
     sleep_fn: Callable[[float], None] = time.sleep,
     clock_fn: Callable[[], float] = time.monotonic,
+    cancel_event: Optional[threading.Event] = None,
+    stagger_seconds: float = 0.0,
+    active_lanes: int = 1,
+    jitter_fn: Optional[Callable[[float, float], float]] = None,
 ) -> Tuple[bool, List[str]]:
     deadline = clock_fn() + timeout_seconds
     last_details: List[str] = []
     consecutive_transient = 0
+    if stagger_seconds > 0:
+        _interruptible_sleep(stagger_seconds, cancel_event=cancel_event, sleep_fn=sleep_fn)
+
+    def _next_poll_delay() -> float:
+        base = float(poll_interval_seconds)
+        if active_lanes > 1:
+            base = max(base, 10.0 * float(active_lanes))
+            jfn = jitter_fn or random.uniform
+            return max(1.0, base * float(jfn(0.85, 1.15)))
+        return base
+
     while True:
+        if cancel_event is not None and cancel_event.is_set():
+            raise RunCancelledError(f"check-runs polling cancelled for {sha[:12]}")
         try:
             runs = fetch_runs(sha)
             consecutive_transient = 0
@@ -126,7 +179,7 @@ def wait_for_required_checks_loop(
                 raise RuntimeError(
                     f"timeout after {timeout_seconds}s during check polling for {sha[:12]}"
                 ) from exc
-            sleep_fn(poll_interval_seconds)
+            _interruptible_sleep(_next_poll_delay(), cancel_event=cancel_event, sleep_fn=sleep_fn)
             continue
         except RuntimeError as exc:
             if not is_transient_error(exc):
@@ -136,7 +189,10 @@ def wait_for_required_checks_loop(
                 raise RuntimeError(
                     f"transient timeout limit exceeded ({max_transient_timeouts}) for {sha[:12]}: {exc}"
                 ) from exc
-            backoff = min(float(poll_interval_seconds) * (2 ** (consecutive_transient - 1)), 120.0)
+            retry_after = _extract_retry_after_seconds(exc)
+            backoff = retry_after if retry_after is not None else min(
+                float(poll_interval_seconds) * (2 ** (consecutive_transient - 1)), 120.0
+            )
             print(
                 f"WARNING: transient timeout ({consecutive_transient}/{max_transient_timeouts}) "
                 f"polling required checks for {sha[:12]}: {exc}; backing off {backoff:.1f}s",
@@ -146,7 +202,7 @@ def wait_for_required_checks_loop(
                 raise RuntimeError(
                     f"timeout after {timeout_seconds}s during check polling for {sha[:12]}: {exc}"
                 ) from exc
-            sleep_fn(backoff)
+            _interruptible_sleep(backoff, cancel_event=cancel_event, sleep_fn=sleep_fn)
             continue
         except ValueError as exc:
             # Abort: a payload we cannot read says nothing about the PRs, and False feeds eject.
@@ -159,4 +215,4 @@ def wait_for_required_checks_loop(
             return False, details
         if clock_fn() >= deadline:
             return False, [f"timeout after {timeout_seconds}s: " + ", ".join(last_details)]
-        sleep_fn(poll_interval_seconds)
+        _interruptible_sleep(_next_poll_delay(), cancel_event=cancel_event, sleep_fn=sleep_fn)
