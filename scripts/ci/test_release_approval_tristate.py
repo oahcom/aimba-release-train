@@ -2878,5 +2878,230 @@ class TestRound2ThreePartyAuditRemediation(unittest.TestCase):
         self.assertEqual(parsed_pre.verdict, "UNKNOWN")
         self.assertTrue(parsed_pre.is_bug)
 
+    def test_r15_top_level_html5_rawtext_and_unclosed_abort_fail_closed(self) -> None:
+        from scripts.ci.release_train_eleven_questions import (
+            _strip_non_authoritative_text_with_meta,
+            strip_non_authoritative_both_with_meta,
+        )
+
+        valid_b = _block(owner="B", sha=SHA_HEAD, session_id=SID_1, verdict="APPROVE", rejected_prs="none")
+        fenced_b = f"```yaml\n{valid_b}```\n"
+        rawtext_tags = ("script", "style", "textarea", "title", "xmp", "iframe", "noembed", "noframes", "noscript")
+        for tag in rawtext_tags:
+            for mode, inner in (("plain", valid_b), ("fenced", fenced_b)):
+                wrapped = f"<{tag}>\n{inner}\n</{tag}>\n"
+                with self.subTest(closed_rawtext=tag, mode=mode):
+                    s_full, aborted = _strip_non_authoritative_text_with_meta(wrapped)
+                    self.assertFalse(aborted)
+                    self.assertNotIn("AIMBA_RELEASE_APPROVAL", s_full)
+                    b_full, b_block, b_aborted = strip_non_authoritative_both_with_meta(wrapped)
+                    self.assertFalse(b_aborted)
+                    self.assertNotIn("AIMBA_RELEASE_APPROVAL", b_full)
+                    self.assertNotIn("AIMBA_RELEASE_APPROVAL", b_block)
+                    self.assertIsNone(rav.find_trailing_fenced_approval(wrapped))
+                    parsed, _ = ra.parse_owner_approval_tristate(
+                        wrapped,
+                        expected_owner="B",
+                        expected_sha=SHA_HEAD,
+                        expected_session_id=SID_1,
+                        require_expected_session_id=True,
+                    )
+                    self.assertEqual(parsed.verdict, "UNKNOWN")
+                    self.assertTrue(parsed.is_bug)
+
+            unclosed = f"<{tag}>\n{fenced_b}"
+            with self.subTest(unclosed_rawtext=tag):
+                _s, aborted = _strip_non_authoritative_text_with_meta(unclosed)
+                self.assertTrue(aborted)
+                _bf, _bb, b_aborted = strip_non_authoritative_both_with_meta(unclosed)
+                self.assertTrue(b_aborted)
+                self.assertIsNone(rav.find_trailing_fenced_approval(unclosed))
+                parsed, _ = ra.parse_owner_approval_tristate(
+                    unclosed,
+                    expected_owner="B",
+                    expected_sha=SHA_HEAD,
+                    expected_session_id=SID_1,
+                    require_expected_session_id=True,
+                )
+                self.assertEqual(parsed.verdict, "UNKNOWN")
+                self.assertTrue(parsed.is_bug)
+
+        legit = f"<script>console.log('ok');</script>\n{fenced_b}"
+        parsed_ok, _ = ra.parse_owner_approval_tristate(
+            legit,
+            expected_owner="B",
+            expected_sha=SHA_HEAD,
+            expected_session_id=SID_1,
+            require_expected_session_id=True,
+        )
+        self.assertEqual(parsed_ok.verdict, "APPROVE")
+        self.assertFalse(parsed_ok.is_bug)
+
+    def test_r15_nested_rawtext_close_quote_aware_and_unquoted_attr_self_closing(self) -> None:
+        from scripts.ci.release_train_eleven_questions import strip_non_authoritative_both_with_meta
+
+        valid_b = _block(owner="B", sha=SHA_HEAD, session_id=SID_1, verdict="APPROVE", rejected_prs="none")
+        fenced_b = f"```yaml\n{valid_b}```\n"
+
+        for payload_name, payload in (
+            ("rawtext_close_quoted_gt", f'<pre><script>x</script title="></pre>">\n{fenced_b}'),
+            ("unquoted_attr_slash", f"<pre title=a/>\n{fenced_b}"),
+            ("empty_unquoted_attr_slash", f"<pre title=/>\n{fenced_b}"),
+        ):
+            with self.subTest(case=payload_name):
+                _bf, _bb, aborted = strip_non_authoritative_both_with_meta(payload)
+                self.assertTrue(aborted)
+                self.assertIsNone(rav.find_trailing_fenced_approval(payload))
+                parsed, _ = ra.parse_owner_approval_tristate(
+                    payload,
+                    expected_owner="B",
+                    expected_sha=SHA_HEAD,
+                    expected_session_id=SID_1,
+                    require_expected_session_id=True,
+                )
+                self.assertEqual(parsed.verdict, "UNKNOWN")
+                self.assertTrue(parsed.is_bug)
+
+        for ok_name, prefix in (
+            ("bare_self_close", "<pre/>"),
+            ("spaced_self_close", "<pre />"),
+            ("quoted_attr_self_close", '<pre title="a"/>'),
+            ("unquoted_attr_spaced_self_close", "<pre title=a />"),
+        ):
+            with self.subTest(valid=ok_name):
+                payload = f"{prefix}\n{fenced_b}"
+                self.assertIsNotNone(rav.find_trailing_fenced_approval(payload))
+                parsed_ok, _ = ra.parse_owner_approval_tristate(
+                    payload,
+                    expected_owner="B",
+                    expected_sha=SHA_HEAD,
+                    expected_session_id=SID_1,
+                    require_expected_session_id=True,
+                )
+                self.assertEqual(parsed_ok.verdict, "APPROVE")
+                self.assertFalse(parsed_ok.is_bug)
+
+    def test_r15_declined_abort_tasklist_html_json_homoglyph_and_zero_width_conflicts(self) -> None:
+        valid_b = _block(owner="B", sha=SHA_HEAD, session_id=SID_1, verdict="APPROVE", rejected_prs="none")
+        fenced_b = f"```yaml\n{valid_b}```\n"
+
+        conflict_payloads = (
+            ("declined", "Verdict: DECLINED"),
+            ("abort", "Decision: ABORT"),
+            ("aborted", "Status: ABORTED"),
+            ("tasklist_x", "- [x] Verdict: REJECT"),
+            ("tasklist_upper_x", "* [X] **Decision**: DECLINED"),
+            ("tasklist_numbered", "1. [ ] Verdict: ABORT"),
+            ("html_bold", "<b>Verdict</b>: REJECT"),
+            ("html_span", '<span class="v">Decision</span>: <strong>BLOCKED</strong>'),
+            ("json_verdict", '{"verdict": "REJECT"}'),
+            ("json_decision", '{"decision": "DECLINED"}'),
+            ("json_outcome", '{"outcome": "ABORT"}'),
+            ("json_result", '{"result": "FAIL"}'),
+            ("json_recommendation", '{"recommendation": "DO_NOT_MERGE"}'),
+            ("zero_width", "V\u200berdict: R\u200cEJECT"),
+            ("bom_word_joiner", "Ver\ufeffdict\u2060: ABORT"),
+            ("fullwidth_nfkc", "Ｖｅｒｄｉｃｔ：　ＲＥＪＥＣＴ"),
+            ("cyrillic_homoglyph", "V\u0435rdict: R\u0415J\u0415CT"),
+        )
+        for label, line in conflict_payloads:
+            payload = f"{line}\n\n{fenced_b}"
+            with self.subTest(conflict=label):
+                parsed, _ = ra.parse_owner_approval_tristate(
+                    payload,
+                    expected_owner="B",
+                    expected_sha=SHA_HEAD,
+                    expected_session_id=SID_1,
+                    require_expected_session_id=True,
+                )
+                self.assertEqual(parsed.verdict, "UNKNOWN")
+                self.assertTrue(parsed.is_bug)
+                self.assertEqual(parsed.bug_code, "conflicting_verdict_declaration")
+
+        benign = f"<b>Note</b>: Verified all checks and edge cases cleanly.\n\n{fenced_b}"
+        parsed_ok, _ = ra.parse_owner_approval_tristate(
+            benign,
+            expected_owner="B",
+            expected_sha=SHA_HEAD,
+            expected_session_id=SID_1,
+            require_expected_session_id=True,
+        )
+        self.assertEqual(parsed_ok.verdict, "APPROVE")
+        self.assertFalse(parsed_ok.is_bug)
+
+    def test_r15_fast_matcher_unicode_casefold_equivalence_and_perf(self) -> None:
+        import random
+        import time
+
+        fenced_b = f"```yaml\n{_block(owner='B', sha=SHA_HEAD, session_id=SID_1, verdict='APPROVE', rejected_prs='none')}```\n"
+        for label, s in (
+            ("long_s_status", "statu\u017f: REJECT"),
+            ("long_s_changes", "change\u017f_requested"),
+            ("turkish_cap_i_decision", "dec\u0130sion: REJECT"),
+            ("dotless_i_decision", "dec\u0131sion: REJECT"),
+        ):
+            with self.subTest(case=label):
+                self.assertEqual(
+                    bool(rav._OWNER_BODY_CONFLICT_RE.search(s)),
+                    bool(rav._OWNER_BODY_CONFLICT_RAW_RE.search(s)),
+                )
+                self.assertIsNotNone(rav._OWNER_BODY_CONFLICT_RE.search(s))
+                parsed, _ = ra.parse_owner_approval_tristate(
+                    f"{s}\n\n{fenced_b}",
+                    expected_owner="B",
+                    expected_sha=SHA_HEAD,
+                    expected_session_id=SID_1,
+                    require_expected_session_id=True,
+                )
+                self.assertEqual(parsed.verdict, "UNKNOWN")
+                self.assertTrue(parsed.is_bug)
+
+        rng = random.Random(20261214)
+        tokens = [
+            "Verdict", "verdict", "DECISION", "status", "Conclusion", "outcome", "recommendation",
+            "result", "最终裁决", "REJECT", "REJECTED", "DECLINED", "ABORT", "ABORTED",
+            "BLOCKED", "DENY", "VETO", "HOLD", "NACK", "DO_NOT_MERGE", "CHANGES_REQUESTED",
+            "cannot approve", "not approved", "不予批准", ":", "：", "{", "}", '"', "'", "\n", " ",
+            "\u017f", "\u0130", "\u0131", "\u212a", "a", "s", "i", "k", "-", "[x]", "<b>", "</b>",
+        ]
+        for _ in range(5000):
+            parts = [rng.choice(tokens) for _ in range(rng.randint(1, 14))]
+            if rng.random() < 0.25:
+                parts.append(chr(rng.randint(0x80, 0x2FFF)))
+            sample = "".join(parts)
+            self.assertEqual(
+                bool(rav._OWNER_BODY_CONFLICT_RE.search(sample)),
+                bool(rav._OWNER_BODY_CONFLICT_RAW_RE.search(sample)),
+            )
+
+        ideographic_160kb = ("中文测试：" * 32000) + "\n"
+        t0 = time.perf_counter()
+        self.assertIsNone(rav._OWNER_BODY_CONFLICT_RE.search(ideographic_160kb))
+        self.assertLess(time.perf_counter() - t0, 0.05)
+
+        pre_code_165kb = ("<pre><code>" * 15000) + f"\n</pre>\n{fenced_b}"
+        t1 = time.perf_counter()
+        parsed_pre, _ = ra.parse_owner_approval_tristate(
+            pre_code_165kb,
+            expected_owner="B",
+            expected_sha=SHA_HEAD,
+            expected_session_id=SID_1,
+            require_expected_session_id=True,
+        )
+        self.assertLess(time.perf_counter() - t1, 0.1)
+        self.assertEqual(parsed_pre.verdict, "UNKNOWN")
+
+        backtick_165kb = ("`x " * 55000) + f"\n{fenced_b}"
+        t2 = time.perf_counter()
+        parsed_bt, _ = ra.parse_owner_approval_tristate(
+            backtick_165kb,
+            expected_owner="B",
+            expected_sha=SHA_HEAD,
+            expected_session_id=SID_1,
+            require_expected_session_id=True,
+        )
+        self.assertLess(time.perf_counter() - t2, 0.1)
+        self.assertEqual(parsed_bt.verdict, "APPROVE")
+
 if __name__ == "__main__":
     unittest.main()

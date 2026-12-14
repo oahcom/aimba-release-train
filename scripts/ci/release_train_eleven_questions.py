@@ -172,9 +172,73 @@ def _find_html_comment_end(s: str, lt: int) -> int:
     return -1 if m is None else m.end()
 
 
+_HTML_WS = frozenset(" \t\r\n\x0c")
+
+
 def _is_html_self_closing(s: str, tag_name_end: int, tag_end: int) -> bool:
-    """Return True only if an HTML start tag ends directly with ``/>`` (no whitespace between ``/`` and ``>``)."""
-    return tag_end - 1 >= tag_name_end and s[tag_end - 1] == "/"
+    """Return True only if ``/`` immediately before ``>`` is a valid HTML5 self-closing solidus."""
+    if tag_end - 1 < tag_name_end or s[tag_end - 1] != "/":
+        return False
+    # HTML5 attribute tokenization: unquoted attr values consume '/' as value chars (e.g. <pre title=a/>).
+    state = 0  # 0=before_attr, 1=attr_name, 2=after_attr_name, 3=before_val, 4=dq, 5=sq, 6=unquoted, 7=after_quoted, 8=self_closing
+    for ch in s[tag_name_end:tag_end]:
+        if state in (0, 8):
+            if ch in _HTML_WS:
+                state = 0
+            elif ch == "/":
+                state = 8
+            else:
+                state = 1
+        elif state in (1, 2):
+            if ch in _HTML_WS:
+                state = 2
+            elif ch == "=":
+                state = 3
+            elif ch == "/":
+                state = 8
+            elif state == 2:
+                state = 1
+        elif state == 3:
+            if ch in _HTML_WS:
+                continue
+            if ch == '"':
+                state = 4
+            elif ch == "'":
+                state = 5
+            else:
+                state = 6
+        elif state == 4:
+            if ch == '"':
+                state = 7
+        elif state == 5:
+            if ch == "'":
+                state = 7
+        elif state == 6:
+            if ch in _HTML_WS:
+                state = 0
+        elif state == 7:
+            if ch in _HTML_WS:
+                state = 0
+            elif ch == "/":
+                state = 8
+            else:
+                state = 1
+    return state == 8
+
+
+def _skip_rawtext_element(s: str, rm: re.Match[str], next_gt: int) -> Tuple[int, int]:
+    """Skip an HTML5 RAWTEXT/RCDATA element using quote-aware tag-end scanning."""
+    raw_tag = rm.group(1).lower()
+    tag_end, next_gt = _find_html_tag_end(s, rm.end(), next_gt)
+    if tag_end == -1:
+        return -1, next_gt
+    rcm = _HTML_RAWTEXT_CLOSE_RE_MAP[raw_tag].search(s, tag_end + 1)
+    if rcm is None:
+        return -1, next_gt
+    close_gt, next_gt = _find_html_tag_end(s, rcm.end(), next_gt)
+    if close_gt == -1:
+        return -1, next_gt
+    return close_gt + 1, next_gt
 
 
 def _skip_nested_html_tag(s: str, start: int, tag: str) -> int:
@@ -210,17 +274,10 @@ def _skip_nested_html_tag(s: str, start: int, tag: str) -> int:
             continue
         rm = _HTML_RAWTEXT_OPEN_START_RE.match(s, lt)
         if rm is not None:
-            raw_tag = rm.group(1).lower()
-            tag_end, next_gt = _find_html_tag_end(s, rm.end(), next_gt)
-            if tag_end == -1:
+            raw_end, next_gt = _skip_rawtext_element(s, rm, next_gt)
+            if raw_end == -1:
                 return -1
-            rcm = _HTML_RAWTEXT_CLOSE_RE_MAP[raw_tag].search(s, tag_end + 1)
-            if rcm is None:
-                return -1
-            close_gt = s.find(">", rcm.end())
-            if close_gt == -1:
-                return -1
-            pos = close_gt + 1
+            pos = raw_end
             continue
         am = _HTML_ANY_TAG_START_RE.match(s, lt)
         if am is not None:
@@ -235,6 +292,17 @@ def _skip_nested_html_tag(s: str, start: int, tag: str) -> int:
 
 def _find_closing_backticks(s: str, start: int, ticks: int, end: Optional[int] = None) -> int:
     n = len(s) if end is None else min(end, len(s))
+    if ticks == 1:
+        k = start
+        while True:
+            pos = s.find("`", k, n)
+            if pos == -1:
+                return -1
+            if pos + 1 >= n or s[pos + 1] != "`":
+                return pos
+            k = pos + 2
+            while k < n and s[k] == "`":
+                k += 1
     close_pat = "`" * ticks
     k = start
     while True:
@@ -291,15 +359,14 @@ def _strip_non_authoritative_text_with_meta(
                 i = pos
                 continue
 
-        if s.startswith("<!--", i):
-            end = _find_html_comment_end(s, i)
-            if end == -1:
-                aborted_unclosed = True
-                break
-            i = end
-            continue
-
         if s[i] == "<":
+            if s.startswith("<!--", i):
+                end = _find_html_comment_end(s, i)
+                if end == -1:
+                    aborted_unclosed = True
+                    break
+                i = end
+                continue
             tm = _HTML_PRE_CODE_TAG_START_RE.match(s, i)
             if tm is not None:
                 tag_end, next_gt = _find_html_tag_end(s, tm.end(), next_gt)
@@ -315,6 +382,14 @@ def _strip_non_authoritative_text_with_meta(
                     aborted_unclosed = True
                     break
                 i = closed_end
+                continue
+            rm = _HTML_RAWTEXT_OPEN_START_RE.match(s, i)
+            if rm is not None:
+                raw_end, next_gt = _skip_rawtext_element(s, rm, next_gt)
+                if raw_end == -1:
+                    aborted_unclosed = True
+                    break
+                i = raw_end
                 continue
 
         if s[i] == "`":
@@ -399,15 +474,14 @@ def strip_non_authoritative_both_with_meta(text: str) -> Tuple[str, str, bool]:
                 i = pos
                 continue
 
-        if s.startswith("<!--", i):
-            end = _find_html_comment_end(s, i)
-            if end == -1:
-                aborted_unclosed = True
-                break
-            i = end
-            continue
-
         if s[i] == "<":
+            if s.startswith("<!--", i):
+                end = _find_html_comment_end(s, i)
+                if end == -1:
+                    aborted_unclosed = True
+                    break
+                i = end
+                continue
             tm = _HTML_PRE_CODE_TAG_START_RE.match(s, i)
             if tm is not None:
                 tag_end, next_gt = _find_html_tag_end(s, tm.end(), next_gt)
@@ -423,6 +497,14 @@ def strip_non_authoritative_both_with_meta(text: str) -> Tuple[str, str, bool]:
                     aborted_unclosed = True
                     break
                 i = closed_end
+                continue
+            rm = _HTML_RAWTEXT_OPEN_START_RE.match(s, i)
+            if rm is not None:
+                raw_end, next_gt = _skip_rawtext_element(s, rm, next_gt)
+                if raw_end == -1:
+                    aborted_unclosed = True
+                    break
+                i = raw_end
                 continue
 
         if s[i] == "`":
