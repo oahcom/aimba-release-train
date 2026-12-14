@@ -771,6 +771,7 @@ def _comment_author_login(item: Mapping[str, Any]) -> str:
 class OwnerGateReceipt:
     run: int; head: str; status: str
     created_at: str = ""; author: str = ""; comment_index: int = -1
+    fp: str = ""
 
 
 class OwnerReviewProtocolBugError(RuntimeError):

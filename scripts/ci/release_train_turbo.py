@@ -299,7 +299,10 @@ class TurboSupervisor:
     def request_stop(self, signum: int = signal.SIGTERM) -> None:
         self._stop_requested = True
         proc = self._active_proc
-        _turbo_helpers.signal_process_group(proc, signum)
+        if signum in (signal.SIGTERM, signal.SIGINT):
+            _turbo_helpers.signal_process_graceful(proc, signum)
+        else:
+            _turbo_helpers.signal_process_group(proc, signum)
 
     def _sleep_interruptible(self, seconds: float) -> None:
         if seconds <= 0 or self._stop_requested:
@@ -501,6 +504,8 @@ class TurboSupervisor:
         _turbo_helpers.log_turbo_event(
             "cycle_start", cst_date=cst_date, has_tx=has_tx,
             eligible_prs=len(identity.eligible_prs),
+            invocation_id=_turbo_helpers.current_invocation_id(),
+            scripts_sha=_turbo_helpers.resolve_scripts_sha(),
         )
         exit_code, stdout, _stderr = self._run_cycle_fn(self.release_train_cmd, cst_date)
         outcome = parse_cycle_outcome(exit_code, stdout, lock_file=self.lock_file)
@@ -519,6 +524,8 @@ class TurboSupervisor:
         _turbo_helpers.log_turbo_event(
             "cycle_end", cst_date=cst_date, action=action, retry_class=outcome.retry_class,
             blocker_kind=outcome.blocker_kind, sleep_seconds=sleep_seconds, exit_code=outcome.exit_code,
+            invocation_id=_turbo_helpers.current_invocation_id(),
+            scripts_sha=_turbo_helpers.resolve_scripts_sha(),
         )
         return action, sleep_seconds
 
@@ -544,7 +551,12 @@ class TurboSupervisor:
 
     def run_forever(self, *, max_cycles: Optional[int] = None) -> int:
         cycles = 0
-        _turbo_helpers.log_turbo_event("supervisor_start", repo=self.repo)
+        _turbo_helpers.log_turbo_event(
+            "supervisor_start",
+            repo=self.repo,
+            invocation_id=_turbo_helpers.current_invocation_id(),
+            scripts_sha=_turbo_helpers.resolve_scripts_sha(),
+        )
         try:
             while not self._stop_requested:
                 action, sleep_seconds = self.run_once()

@@ -1,0 +1,792 @@
+"""Normalized Git diff fingerprint and ancestry helpers for PR gate & evidence inheritance."""
+from __future__ import annotations
+
+import hashlib
+import contextlib
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+_CI_DIR = str(Path(__file__).resolve().parent)
+if _CI_DIR not in sys.path:
+    sys.path.insert(0, _CI_DIR)
+
+sys.modules.setdefault("_release_train_diff_fingerprint", sys.modules[__name__])
+sys.modules.setdefault("scripts.ci._release_train_diff_fingerprint", sys.modules[__name__])
+
+try:
+    from scripts.ci.release_train_git_utils import _SAFE_GIT_CONFIG_FLAGS
+except ImportError:  # pragma: no cover
+    from release_train_git_utils import _SAFE_GIT_CONFIG_FLAGS  # type: ignore[no-redef]
+
+try:
+    from scripts.ci.release_train_signal_guard import (
+        RunCancelledError,
+        get_active_signal_guard,
+        run_cancellable_subprocess,
+        terminate_process_group,
+    )
+except ImportError:  # pragma: no cover
+    from release_train_signal_guard import (  # type: ignore[no-redef]
+        RunCancelledError,
+        get_active_signal_guard,
+        run_cancellable_subprocess,
+        terminate_process_group,
+    )
+
+_ORIG_SUBPROCESS_RUN = subprocess.run
+DIFF_FINGERPRINT_HEX_LEN = 32
+DIFF_FP_RE = re.compile(r"^[0-9a-f]{16,64}$")
+_GIT_SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
+_HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+_FP_DOMAIN_PREFIX = b"aimba-pr-diff-fingerprint-v1\n"
+MAX_OWNER_GATE_RUNS = 2
+RECEIPT_RE = re.compile(
+    r"(?m)^[ \t]*<!--\s*aimba-owner-gate:\s*run=(?P<run>[12])/2\s+"
+    r"head=(?P<head>[0-9a-fA-F]{40})\s+"
+    r"status=(?P<status>passed|changes_requested|auto_bypassed)"
+    r"(?:\s+fp=(?P<fp>[0-9a-fA-F]{16,64}))?\s*-->[ \t]*$"
+)
+
+
+def normalize_diff_fingerprint(fp: str | None) -> str:
+    """Normalize a diff fingerprint hex string, or return '' if invalid/empty."""
+    raw = str(fp or "").strip().lower()
+    return raw if DIFF_FP_RE.fullmatch(raw) else ""
+
+
+def pr_diff_fingerprint_matches(expected_fp: str | None, actual_fp: str | None) -> bool:
+    """Return True iff both fingerprints are valid non-empty hex strings and match exactly."""
+    norm_exp = normalize_diff_fingerprint(expected_fp)
+    norm_act = normalize_diff_fingerprint(actual_fp)
+    return bool(norm_exp and norm_act and norm_exp == norm_act)
+
+
+def _remaining_budget(deadline: float, *, cap: float | None = None) -> float:
+    rem = deadline - time.monotonic()
+    if rem <= 0.0:
+        return 0.0
+    return min(rem, cap) if cap is not None else rem
+
+
+def _run_binary_cancellable_git(
+    argv: Sequence[str],
+    *,
+    timeout: float,
+    env: Mapping[str, str] | None,
+    guard: Any,
+) -> subprocess.CompletedProcess[bytes]:
+    if guard.is_cancelled():
+        raise RunCancelledError(f"cancelled before launching subprocess: {argv[0]}")
+    popen_kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "env": None if env is None else dict(env),
+    }
+    if os.name == "posix":
+        popen_kwargs["process_group"] = 0
+    proc = subprocess.Popen(list(argv), **popen_kwargs)
+    pgid = proc.pid
+    guard.registry.register(proc, pgid=pgid)
+    deadline = time.monotonic() + float(timeout)
+    try:
+        while True:
+            if guard.is_cancelled():
+                raise RunCancelledError(f"cancelled during subprocess: {argv[0]}")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                raise subprocess.TimeoutExpired(list(argv), float(timeout))
+            try:
+                out, err = proc.communicate(timeout=min(0.1, remaining))
+                return subprocess.CompletedProcess(list(argv), proc.returncode, out or b"", err or b"")
+            except subprocess.TimeoutExpired:
+                pass
+    except BaseException:
+        eff_grace = min(2.0, guard.remaining_cleanup_budget(floor_seconds=0.1))
+        terminate_process_group(proc, pgid=pgid, grace_seconds=eff_grace)
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        raise
+    finally:
+        guard.registry.unregister(proc)
+
+
+def _run_git_cmd(
+    root_path: Path | str,
+    args: Sequence[str],
+    *,
+    timeout: float,
+    text: bool = True,
+    env: Mapping[str, str] | None = None,
+) -> subprocess.CompletedProcess[Any]:
+    argv = ["git", *_SAFE_GIT_CONFIG_FLAGS, "-C", str(root_path), *args]
+    guard = get_active_signal_guard()
+    if guard is not None and subprocess.run is _ORIG_SUBPROCESS_RUN:
+        if text:
+            return run_cancellable_subprocess(argv, env=env, timeout=timeout, guard=guard)
+        return _run_binary_cancellable_git(argv, timeout=timeout, env=env, guard=guard)
+    return subprocess.run(
+        argv,
+        capture_output=True,
+        text=text,
+        timeout=timeout,
+        check=False,
+        env=None if env is None else dict(env),
+    )
+
+
+def _has_local_commit(root_path: Path, sha: str, *, timeout: float = 10.0) -> bool | None:
+    """Return True if `sha` exists as a commit in `root_path`, False if missing, None on git/OS error."""
+    if timeout <= 0.0:
+        return None
+    try:
+        proc = _run_git_cmd(root_path, ["cat-file", "-e", f"{sha}^{{commit}}"], timeout=timeout)
+    except RunCancelledError:
+        raise
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode == 0:
+        return True
+    err = proc.stderr or ""
+    stderr_l = (err.decode("utf-8", errors="replace") if isinstance(err, (bytes, bytearray)) else str(err)).lower()
+    if "not a git repository" in stderr_l or "dubious ownership" in stderr_l or "unable to read" in stderr_l:
+        return None
+    return False
+
+
+def _is_shallow_repository(root_path: Path, *, timeout: float = 10.0) -> bool | None:
+    """Return True if shallow, False if non-shallow, or None on git/OS runtime error."""
+    if timeout <= 0.0:
+        return None
+    try:
+        proc = _run_git_cmd(root_path, ["rev-parse", "--is-shallow-repository"], timeout=timeout)
+    except RunCancelledError:
+        raise
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    out = (proc.stdout or "").strip().lower()
+    if out == "false":
+        return False
+    if out == "true":
+        return True
+    return None
+
+
+def _is_old_head_unreachable_non_shallow(
+    root_path: Path,
+    *,
+    base_sha: str,
+    head_sha: str,
+    old_head_sha: str,
+    deadline: float,
+) -> bool:
+    """Return True iff base & head are local, old_head is missing, and repo is non-shallow."""
+    if not (
+        _GIT_SHA_RE.fullmatch(base_sha)
+        and _GIT_SHA_RE.fullmatch(head_sha)
+        and _GIT_SHA_RE.fullmatch(old_head_sha)
+    ):
+        return False
+    for sha, expected in ((base_sha, True), (head_sha, True), (old_head_sha, False)):
+        rem = _remaining_budget(deadline, cap=10.0)
+        if rem <= 0.0:
+            return False
+        if _has_local_commit(root_path, sha, timeout=rem) is not expected:
+            return False
+    rem = _remaining_budget(deadline, cap=10.0)
+    if rem <= 0.0:
+        return False
+    return _is_shallow_repository(root_path, timeout=rem) is False
+
+
+def _collect_missing_commits(
+    root_path: Path,
+    shas: Sequence[str],
+    *,
+    timeout: float = 10.0,
+    deadline: float | None = None,
+) -> tuple[list[str] | None, str]:
+    eff_deadline = deadline if deadline is not None else (time.monotonic() + float(timeout))
+    missing: list[str] = []
+    for sha in shas:
+        rem = _remaining_budget(eff_deadline, cap=min(float(timeout), 10.0))
+        if rem <= 0.0:
+            return None, f"timeout budget exhausted checking {sha[:12]} in {root_path}"
+        present = _has_local_commit(root_path, sha, timeout=rem)
+        if present is None:
+            return None, f"git cat-file runtime error checking {sha[:12]} in {root_path}"
+        if not present:
+            missing.append(sha)
+    return missing, ""
+
+
+def ensure_commits_fetched(
+    repo_root: Path | str | None,
+    shas: Sequence[str],
+    *,
+    pr_number: int | None = None,
+    remote: str = "origin",
+    timeout: float = 30.0,
+    deadline: float | None = None,
+) -> tuple[bool, str]:
+    """Ensure all commit SHAs exist locally in `repo_root`, fetching read-only on demand.
+
+    Returns `(True, "ok")` when every SHA is locally reachable, or `(False, reason)` on
+    lock/fetch/git runtime failures or unreachable commits (UNKNOWN state, never mismatch).
+    Safe to call while the current thread already holds `managed_repo_lock(repo_root)`.
+    """
+    if repo_root is None:
+        return False, "repo_root is None"
+    root_path = Path(repo_root)
+    if not root_path.is_dir():
+        return False, f"repo_root does not exist: {root_path}"
+
+    eff_deadline = deadline if deadline is not None else (time.monotonic() + float(timeout))
+    if _remaining_budget(eff_deadline) <= 0.0:
+        return False, "timeout budget exhausted before commit check"
+
+    unique_shas: list[str] = []
+    for raw in shas:
+        norm = str(raw or "").strip().lower()
+        if not norm:
+            continue
+        if not _GIT_SHA_RE.fullmatch(norm):
+            return False, f"invalid git SHA: {raw!r}"
+        if norm not in unique_shas:
+            unique_shas.append(norm)
+    if not unique_shas:
+        return True, "ok"
+
+    missing, check_err = _collect_missing_commits(root_path, unique_shas, deadline=eff_deadline)
+    if missing is None:
+        return False, check_err
+    if not missing:
+        return True, "ok"
+
+    from scripts.ci.release_train_git_utils import is_managed_repo_lock_held, managed_repo_lock
+    from scripts.ci.release_train_github import build_github_git_env
+
+    lock_rem = _remaining_budget(eff_deadline, cap=30.0)
+    if lock_rem <= 0.0:
+        return False, "timeout budget exhausted before managed_repo_lock"
+
+    lock_ctx = (
+        contextlib.nullcontext()
+        if is_managed_repo_lock_held(root_path)
+        else managed_repo_lock(root_path, timeout_seconds=lock_rem)
+    )
+    try:
+        with lock_ctx:
+            missing, check_err = _collect_missing_commits(root_path, unique_shas, deadline=eff_deadline)
+            if missing is None:
+                return False, check_err
+            if not missing:
+                return True, "ok"
+
+            git_env = build_github_git_env()
+            last_err = ""
+
+            def _run_readonly_fetch(refspecs: Sequence[str]) -> bool:
+                nonlocal last_err
+                rem = _remaining_budget(eff_deadline)
+                if rem <= 0.0:
+                    last_err = "timeout budget exhausted before git fetch"
+                    return False
+                try:
+                    proc = _run_git_cmd(
+                        root_path,
+                        ["fetch", "--no-tags", "--no-write-fetch-head", remote, *refspecs],
+                        timeout=rem,
+                        env=git_env,
+                    )
+                except RunCancelledError:
+                    raise
+                except (OSError, subprocess.SubprocessError) as exc:
+                    last_err = str(exc)[:240]
+                    return False
+                if proc.returncode != 0:
+                    last_err = (proc.stderr or proc.stdout or f"rc={proc.returncode}").strip()[:240]
+                    return False
+                return True
+
+            if isinstance(pr_number, int) and pr_number > 0:
+                _run_readonly_fetch([f"refs/pull/{pr_number}/head"])
+                missing, check_err = _collect_missing_commits(root_path, missing, deadline=eff_deadline)
+                if missing is None:
+                    return False, check_err
+                if not missing:
+                    return True, "ok"
+
+            if not _run_readonly_fetch(missing) and len(missing) > 1:
+                for sha in list(missing):
+                    if _remaining_budget(eff_deadline) <= 0.0:
+                        last_err = "timeout budget exhausted during per-sha git fetch"
+                        break
+                    _run_readonly_fetch([sha])
+
+            missing, check_err = _collect_missing_commits(root_path, missing, deadline=eff_deadline)
+            if missing is None:
+                return False, check_err
+            if not missing:
+                return True, "ok"
+            short_missing = ", ".join(s[:12] for s in missing)
+            detail = f": {last_err}" if last_err else ""
+            return False, f"commits unavailable after git fetch ({short_missing}){detail}"
+    except (OSError, TimeoutError, subprocess.SubprocessError) as exc:
+        return False, f"managed_repo_lock/fetch failed: {exc}"
+
+
+def compute_pr_diff_fingerprint_result(
+    repo_root: Path | str | None,
+    base_sha: str,
+    head_sha: str,
+    *,
+    timeout: float = 15.0,
+    deadline: float | None = None,
+) -> tuple[str | None, str | None]:
+    """Compute PR diff fingerprint and separate deterministic None from Git runtime errors.
+
+    Returns `(fingerprint, runtime_error)`:
+    - `(hex32, None)` on a valid, non-empty diff with a unique merge-base.
+    - `(None, None)` on deterministic Fail-Closed boundaries (empty diff, !=1 merge-bases,
+      disjoint histories, invalid SHA, or missing repo_root).
+    - `(None, error_message)` on Git/OS runtime failures (timeout, corrupt/missing commit).
+    """
+    if repo_root is None:
+        return None, None
+    root_path = Path(repo_root)
+    if not root_path.is_dir():
+        return None, None
+    norm_base = str(base_sha or "").strip().lower()
+    norm_head = str(head_sha or "").strip().lower()
+    if not (_GIT_SHA_RE.fullmatch(norm_base) and _GIT_SHA_RE.fullmatch(norm_head)):
+        return None, None
+
+    eff_deadline = deadline if deadline is not None else (time.monotonic() + float(timeout))
+    rem = _remaining_budget(eff_deadline)
+    if rem <= 0.0:
+        return None, "timeout budget exhausted before git merge-base"
+
+    try:
+        mb = _run_git_cmd(root_path, ["merge-base", "--all", norm_base, norm_head], timeout=rem)
+    except RunCancelledError:
+        raise
+    except (OSError, subprocess.SubprocessError) as exc:
+        return None, f"git merge-base runtime error: {exc}"
+    if mb.returncode == 1:
+        return None, None
+    if mb.returncode != 0:
+        err = (mb.stderr or mb.stdout or f"rc={mb.returncode}").strip()[:200]
+        return None, f"git merge-base failed (rc={mb.returncode}): {err}"
+    bases = [ln.strip().lower() for ln in (mb.stdout or "").splitlines() if ln.strip()]
+    if len(bases) != 1:
+        return None, None
+    merge_base = bases[0]
+    if not _GIT_SHA_RE.fullmatch(merge_base):
+        return None, f"invalid merge-base output: {merge_base!r}"
+
+    rem = _remaining_budget(eff_deadline)
+    if rem <= 0.0:
+        return None, "timeout budget exhausted before git diff"
+
+    try:
+        diff = _run_git_cmd(
+            root_path,
+            [
+                "diff",
+                "--raw",
+                "--no-renames",
+                "--no-abbrev",
+                "--ignore-submodules=none",
+                "--no-ext-diff",
+                "-z",
+                f"{merge_base}..{norm_head}",
+            ],
+            timeout=rem,
+            text=False,
+        )
+    except RunCancelledError:
+        raise
+    except (OSError, subprocess.SubprocessError) as exc:
+        return None, f"git diff runtime error: {exc}"
+    if diff.returncode != 0:
+        err_b = diff.stderr or b""
+        err = (err_b.decode("utf-8", errors="replace") if isinstance(err_b, (bytes, bytearray)) else str(err_b)).strip()[:200]
+        return None, f"git diff failed (rc={diff.returncode}): {err}"
+
+    raw_out = diff.stdout
+    if isinstance(raw_out, str):
+        raw_bytes = raw_out.encode("utf-8", errors="surrogateescape")
+    elif isinstance(raw_out, (bytes, bytearray)):
+        raw_bytes = bytes(raw_out)
+    else:
+        raw_bytes = b""
+    records: list[tuple[bytes, str, str, str, str, str]] = []
+    if raw_bytes:
+        tokens = raw_bytes.split(b"\x00")
+        if tokens and tokens[-1] == b"":
+            tokens.pop()
+        if len(tokens) % 2 != 0:
+            return None, "malformed git diff --raw -z output"
+        for idx in range(0, len(tokens), 2):
+            meta_b = tokens[idx]
+            path_b = tokens[idx + 1]
+            try:
+                meta = meta_b.decode("ascii").strip()
+            except UnicodeDecodeError:
+                return None, "non-ascii metadata in git diff --raw -z output"
+            if not meta.startswith(":"):
+                return None, "unexpected git diff --raw metadata prefix"
+            parts = meta[1:].split()
+            if len(parts) != 5:
+                return None, "unexpected git diff --raw field count"
+            src_mode, dst_mode, src_sha, dst_sha, status = parts
+            records.append(
+                (path_b, status.upper(), src_mode, dst_mode, src_sha.lower(), dst_sha.lower())
+            )
+    if not records:
+        return None, None
+
+    digest = hashlib.sha256()
+    digest.update(_FP_DOMAIN_PREFIX)
+    for path_b, status, src_mode, dst_mode, src_sha, dst_sha in sorted(records):
+        digest.update(f"{status}\t{src_mode}\t{dst_mode}\t{src_sha}\t{dst_sha}\t".encode("ascii"))
+        digest.update(path_b)
+        digest.update(b"\x00")
+    return digest.hexdigest()[:DIFF_FINGERPRINT_HEX_LEN], None
+
+
+def compute_pr_diff_fingerprint(
+    repo_root: Path | str | None,
+    base_sha: str,
+    head_sha: str,
+    *,
+    timeout: float = 15.0,
+) -> str | None:
+    """Compute stable SHA-256 fingerprint of `git diff --raw --no-renames <merge_base>..<head_sha>`."""
+    fp, _ = compute_pr_diff_fingerprint_result(repo_root, base_sha, head_sha, timeout=timeout)
+    return fp
+
+
+def is_git_ancestor_tri(
+    repo_root: Path | str | None,
+    ancestor_sha: str,
+    descendant_sha: str,
+    *,
+    timeout: float = 15.0,
+) -> bool | None:
+    """Return True if ancestor, False if not ancestor, or None on Git/OS runtime error."""
+    if repo_root is None:
+        return None
+    root_path = Path(repo_root)
+    if not root_path.is_dir():
+        return None
+    norm_anc = str(ancestor_sha or "").strip().lower()
+    norm_desc = str(descendant_sha or "").strip().lower()
+    if not (_GIT_SHA_RE.fullmatch(norm_anc) and _GIT_SHA_RE.fullmatch(norm_desc)):
+        return False
+    if timeout <= 0.0:
+        return None
+    try:
+        proc = _run_git_cmd(root_path, ["merge-base", "--is-ancestor", norm_anc, norm_desc], timeout=timeout)
+    except RunCancelledError:
+        raise
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode == 0:
+        return True
+    if proc.returncode == 1:
+        return False
+    return None
+
+
+def is_git_ancestor(
+    repo_root: Path | str | None,
+    ancestor_sha: str,
+    descendant_sha: str,
+    *,
+    timeout: float = 15.0,
+) -> bool:
+    """Return True iff `ancestor_sha` is a Git ancestor of `descendant_sha` in `repo_root`."""
+    return is_git_ancestor_tri(repo_root, ancestor_sha, descendant_sha, timeout=timeout) is True
+
+
+def _ensure_ancestor_or_classify(
+    repo_root: Path | str | None,
+    *,
+    base_sha: str,
+    head_sha: str,
+    old_head_sha: str,
+    pr_number: int | None,
+    remote: str,
+    timeout: float,
+    kind_label: str,
+) -> tuple[str, str, float | None]:
+    """Shared deadline -> fetch -> unreachable -> ancestry classification for inheritance checks."""
+    deadline = time.monotonic() + float(timeout)
+    if _remaining_budget(deadline) <= 0.0:
+        return "unknown", f"timeout budget exhausted before {kind_label} inheritance check", None
+
+    fetched_ok, fetch_reason = ensure_commits_fetched(
+        repo_root,
+        [base_sha, head_sha, old_head_sha],
+        pr_number=pr_number,
+        remote=remote,
+        timeout=timeout,
+        deadline=deadline,
+    )
+    if not fetched_ok:
+        if _is_old_head_unreachable_non_shallow(
+            Path(repo_root),
+            base_sha=base_sha,
+            head_sha=head_sha,
+            old_head_sha=old_head_sha,
+            deadline=deadline,
+        ):
+            return "mismatch", "old_head_unreachable_non_shallow", None
+        return "unknown", f"ensure_commits_fetched failed: {fetch_reason}", None
+
+    anc_rem = _remaining_budget(deadline, cap=15.0)
+    if anc_rem <= 0.0:
+        return "unknown", "timeout budget exhausted before git ancestry check", None
+    anc = is_git_ancestor_tri(repo_root, old_head_sha, head_sha, timeout=anc_rem)
+    if anc is None:
+        return "unknown", f"git ancestry check failed for {old_head_sha[:12]}..{head_sha[:12]}", None
+    if not anc:
+        return "mismatch", f"{kind_label} head {old_head_sha[:12]} is not a git ancestor of {head_sha[:12]}", None
+    return "ok", "ok", deadline
+
+
+def check_pr_receipt_inheritance(
+    repo_root: Path | str | None,
+    *,
+    base_sha: str,
+    head_sha: str,
+    receipt_head: str,
+    receipt_fp: str | None,
+    pr_number: int | None = None,
+    remote: str = "origin",
+    timeout: float = 30.0,
+) -> tuple[str, str]:
+    """Verify owner-gate receipt inheritance with on-demand fetch + ancestry + diff fingerprint.
+
+    Returns `("matched", "ok")`, `("mismatch", reason)`, or `("unknown", reason)`.
+    """
+    norm_fp = normalize_diff_fingerprint(receipt_fp)
+    if not norm_fp:
+        return "mismatch", "missing or invalid receipt fingerprint"
+    norm_base = str(base_sha or "").strip().lower()
+    norm_head = str(head_sha or "").strip().lower()
+    norm_receipt_head = str(receipt_head or "").strip().lower()
+    if repo_root is None or not norm_base or not norm_head or not norm_receipt_head:
+        return "mismatch", "missing repo_root or SHA context for receipt inheritance"
+
+    status, reason, deadline = _ensure_ancestor_or_classify(
+        repo_root,
+        base_sha=norm_base,
+        head_sha=norm_head,
+        old_head_sha=norm_receipt_head,
+        pr_number=pr_number,
+        remote=remote,
+        timeout=timeout,
+        kind_label="receipt",
+    )
+    if deadline is None:
+        return status, reason
+
+    fp_rem = _remaining_budget(deadline, cap=15.0)
+    if fp_rem <= 0.0:
+        return "unknown", "timeout budget exhausted before diff fingerprint check"
+    current_fp, fp_err = compute_pr_diff_fingerprint_result(
+        repo_root, norm_base, norm_head, timeout=fp_rem, deadline=deadline
+    )
+    if fp_err is not None:
+        return "unknown", fp_err
+    if not pr_diff_fingerprint_matches(norm_fp, current_fp):
+        return "mismatch", f"diff fingerprint mismatch (receipt={norm_fp[:12]} vs current={(current_fp or 'none')[:12]})"
+    return "matched", "ok"
+
+
+def check_pr_evidence_inheritance(
+    repo_root: Path | str | None,
+    *,
+    base_sha: str,
+    head_sha: str,
+    evidence_head: str,
+    pr_number: int | None = None,
+    remote: str = "origin",
+    timeout: float = 30.0,
+) -> tuple[str, str]:
+    """Verify V2 review evidence inheritance with on-demand fetch + ancestry + diff fingerprint.
+
+    Returns `("matched", "ok")`, `("mismatch", reason)`, or `("unknown", reason)`.
+    """
+    norm_base = str(base_sha or "").strip().lower()
+    norm_head = str(head_sha or "").strip().lower()
+    norm_ev_head = str(evidence_head or "").strip().lower()
+    if repo_root is None or not norm_base or not norm_head or not norm_ev_head:
+        return "mismatch", "missing repo_root or SHA context for evidence inheritance"
+
+    status, reason, deadline = _ensure_ancestor_or_classify(
+        repo_root,
+        base_sha=norm_base,
+        head_sha=norm_head,
+        old_head_sha=norm_ev_head,
+        pr_number=pr_number,
+        remote=remote,
+        timeout=timeout,
+        kind_label="evidence",
+    )
+    if deadline is None:
+        return status, reason
+
+    head_rem = _remaining_budget(deadline, cap=15.0)
+    if head_rem <= 0.0:
+        return "unknown", "timeout budget exhausted before head diff fingerprint check"
+    head_fp, head_err = compute_pr_diff_fingerprint_result(
+        repo_root, norm_base, norm_head, timeout=head_rem, deadline=deadline
+    )
+    if head_err is not None:
+        return "unknown", head_err
+    if not head_fp:
+        return "mismatch", "current head diff fingerprint unavailable (fail-closed)"
+
+    ev_rem = _remaining_budget(deadline, cap=15.0)
+    if ev_rem <= 0.0:
+        return "unknown", "timeout budget exhausted before evidence diff fingerprint check"
+    ev_fp, ev_err = compute_pr_diff_fingerprint_result(
+        repo_root, norm_base, norm_ev_head, timeout=ev_rem, deadline=deadline
+    )
+    if ev_err is not None:
+        return "unknown", ev_err
+    if not pr_diff_fingerprint_matches(ev_fp, head_fp):
+        return "mismatch", "evidence diff fingerprint mismatch"
+    return "matched", "ok"
+
+
+def evaluate_passed_receipt_inheritance(
+    repo_root: Path | str | None,
+    pr: Mapping[str, Any],
+    *,
+    head_sha: str,
+    latest: Any,
+    run_count: int,
+) -> tuple[bool, Any | None]:
+    """Evaluate whether a prior `passed` receipt can be inherited for `head_sha`."""
+    if latest.head == head_sha:
+        return True, None
+    if not getattr(latest, "fp", ""):
+        return False, None
+    inh_state, inh_reason = check_pr_receipt_inheritance(
+        repo_root,
+        base_sha=str(pr.get("baseRefOid") or ""),
+        head_sha=head_sha,
+        receipt_head=latest.head,
+        receipt_fp=latest.fp,
+        pr_number=int(pr["number"]),
+    )
+    if inh_state == "unknown":
+        from scripts.ci._release_train_owner_gate_state import PRGateAction
+        print(f"[owner-gate] WARNING: PR #{int(pr['number'])} diff fingerprint verification unknown: {inh_reason}", file=sys.stderr)
+        return False, PRGateAction(
+            pr_number=int(pr["number"]), head_sha=head_sha, action="git_fingerprint_unknown",
+            run_number=run_count, status="transient_error", detail=inh_reason,
+        )
+    return inh_state == "matched", None
+
+
+def resolve_pr_diff_fingerprint(
+    repo_root: Path | str | None,
+    pr: Mapping[str, Any],
+    *,
+    head_sha: str | None = None,
+) -> str | None:
+    """Extract `baseRefOid`/`headRefOid` from a PR mapping and compute its diff fingerprint."""
+    base_sha = str(pr.get("baseRefOid") or "").strip().lower()
+    eff_head = (head_sha if head_sha is not None else str(pr.get("headRefOid") or "")).strip().lower()
+    if not (base_sha and eff_head):
+        return None
+    return compute_pr_diff_fingerprint(repo_root, base_sha, eff_head)
+
+
+def format_owner_gate_receipt(
+    run: int,
+    head_sha: str,
+    status: str,
+    *,
+    diff_fingerprint: str | None = None,
+) -> str:
+    """Format an HTML comment owner-gate receipt, optionally embedding `fp=<hex>`."""
+    norm_head = head_sha.strip().lower()
+    if not _HEX40_RE.fullmatch(norm_head):
+        raise ValueError(f"Invalid 40-hex head_sha: {head_sha!r}")
+    if status not in ("passed", "changes_requested", "auto_bypassed"):
+        raise ValueError(f"Invalid owner gate status: {status!r}")
+    if run < 1 or run > MAX_OWNER_GATE_RUNS:
+        raise ValueError(f"Invalid owner gate run number: {run}")
+    fp_part = ""
+    if diff_fingerprint is not None and str(diff_fingerprint).strip():
+        norm_fp = normalize_diff_fingerprint(diff_fingerprint)
+        if not norm_fp:
+            raise ValueError(f"Invalid diff_fingerprint: {diff_fingerprint!r}")
+        fp_part = f" fp={norm_fp}"
+    return f"<!-- aimba-owner-gate: run={run}/2 head={norm_head} status={status}{fp_part} -->"
+
+
+def build_owner_gate_receipt_comment(
+    run: int,
+    head_sha: str,
+    status: str,
+    summary: str,
+    *,
+    diff_fingerprint: str | None = None,
+) -> str:
+    """Render full owner-gate PR comment body with structured receipt header."""
+    receipt = format_owner_gate_receipt(run, head_sha, status, diff_fingerprint=diff_fingerprint)
+    titles = {
+        "passed": f"### AIMBA Owner Gate — Passed (Run {run}/{MAX_OWNER_GATE_RUNS})",
+        "changes_requested": f"### AIMBA Owner Gate — Changes Requested (Run {run}/{MAX_OWNER_GATE_RUNS})",
+        "auto_bypassed": f"### AIMBA Owner Gate — Auto-Bypassed (Cap {MAX_OWNER_GATE_RUNS}/{MAX_OWNER_GATE_RUNS} Reached)",
+    }
+    detail = f"\n\n{summary.strip()}" if summary and summary.strip() else ""
+    return f"{receipt}\n{titles[status]}\n- Head: `{head_sha[:12]}`{detail}\n"
+
+
+def parse_trusted_receipts(
+    comments: Sequence[Mapping[str, Any]],
+    *,
+    trusted_logins: frozenset[str],
+) -> list[Any]:
+    """Parse trusted aimba-owner-gate HTML receipts (supporting optional `fp=<hex>`)."""
+    from scripts.ci._release_train_owner_gate_state import OwnerGateReceipt, _comment_author_login
+    from scripts.ci._release_train_pr_owner_gate_gh import strip_markdown_non_prose
+
+    receipts: list[OwnerGateReceipt] = []
+    for idx, comment in enumerate(comments):
+        if _comment_author_login(comment) not in trusted_logins:
+            continue
+        cleaned = strip_markdown_non_prose(str(comment.get("body") or ""))
+        for m in RECEIPT_RE.finditer(cleaned):
+            receipts.append(
+                OwnerGateReceipt(
+                    run=int(m.group("run")),
+                    head=m.group("head").lower(),
+                    status=m.group("status"),
+                    created_at=str(comment.get("createdAt") or comment.get("created_at") or ""),
+                    author=_comment_author_login(comment),
+                    comment_index=idx,
+                    fp=(m.group("fp") or "").lower(),
+                )
+            )
+    return receipts

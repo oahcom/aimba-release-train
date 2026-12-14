@@ -41,6 +41,12 @@ from release_train_selection import (
     BLOCKING_LABELS, CandidatePR, EJECTED_LABEL, READY_LABEL,
     REQUIRED_CHECKS, REQUIRED_CHECKS_APP_ID, evaluate_checks,
 )
+try:
+    from scripts.ci.release_train_signal_guard import get_active_signal_guard, run_cancellable_subprocess
+except ImportError:  # pragma: no cover
+    from release_train_signal_guard import get_active_signal_guard, run_cancellable_subprocess  # type: ignore[no-redef]
+
+_ORIG_SUBPROCESS_RUN = subprocess.run
 
 _AUTH_DEDUP_KEYS = frozenset({"http.https://github.com/.extraheader", "credential.helper"})
 
@@ -97,16 +103,27 @@ class GitHubCLI:
         env: Optional[Dict[str, str]] = None,
         timeout: Optional[int] = 120,
     ) -> str:
-        run_kwargs: Dict[str, Any] = {"text": True, "capture_output": True}
-        if input_text is not None:
-            run_kwargs["input"] = input_text
-        if cwd is not None:
-            run_kwargs["cwd"] = cwd
-        if env is not None:
-            run_kwargs["env"] = env
-        if timeout is not None:
-            run_kwargs["timeout"] = timeout
-        proc = subprocess.run(list(args), **run_kwargs)
+        guard = get_active_signal_guard()
+        if guard is not None and subprocess.run is _ORIG_SUBPROCESS_RUN:
+            proc = run_cancellable_subprocess(
+                list(args),
+                cwd=cwd,
+                env=env,
+                input_text=input_text,
+                timeout=timeout,
+                guard=guard,
+            )
+        else:
+            run_kwargs: Dict[str, Any] = {"text": True, "capture_output": True}
+            if input_text is not None:
+                run_kwargs["input"] = input_text
+            if cwd is not None:
+                run_kwargs["cwd"] = cwd
+            if env is not None:
+                run_kwargs["env"] = env
+            if timeout is not None:
+                run_kwargs["timeout"] = timeout
+            proc = subprocess.run(list(args), **run_kwargs)
         if proc.returncode != 0:
             raise RuntimeError(f"Command failed ({proc.returncode}): {' '.join(args)}\n{proc.stderr.strip()}")
         return proc.stdout
