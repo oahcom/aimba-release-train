@@ -18,6 +18,12 @@ sys.modules.setdefault("scripts.ci._release_train_turbo_helpers", sys.modules[__
 
 BASELINE_DIGEST_MAX_AGE_SECONDS = 3600
 _HEAD_SHA_RE = re.compile(r"(?im)\bhead_sha\s*[:=]\s*`?([0-9a-f]{40})`?")
+_LOCK_CONTENTION_RE = re.compile(
+    r"\b(?:"
+    r"lock(?:[_\s]*file)?s?[_\s]+(?:(?:is|are)\s+)?(?:already\s+)?(?:held|contention|busy|contended|timeout|unavailable)"
+    r"|(?:held|busy|contended)\s+lock(?:[_\s]*file)?s?"
+    r")\b"
+)
 
 
 @dataclass(frozen=True)
@@ -182,7 +188,7 @@ def classify_retry_outcome_impl(
     reason_l = str(blocking_reason or "").lower()
     if norm_status == "idle":
         return "idle", 120, "none"
-    if "lock" in reason_l and ("held" in reason_l or "contention" in reason_l or "busy" in reason_l):
+    if _LOCK_CONTENTION_RE.search(reason_l):
         return "blocked_transient", 60, "lock_contention"
     if norm_status in ("failed", "aborted", "interrupted"):
         return "fatal", 60, "infra_error"
