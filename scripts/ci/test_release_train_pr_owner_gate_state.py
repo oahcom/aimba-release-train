@@ -1397,7 +1397,7 @@ class CrossHeadMaxRunsIsolationTests(unittest.TestCase):
                 )
             )
 
-    def test_transient_rollback_whitespace_roundtrip_and_invalid_run_fails_closed(self) -> None:
+    def test_transient_rollback_whitespace_roundtrip(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = "oahcom/AiMemoryBrainArchitecture"
             pr = 4187
@@ -1416,6 +1416,7 @@ class CrossHeadMaxRunsIsolationTests(unittest.TestCase):
                     lock_fn=lambda *_a, **_k: contextlib.nullcontext(),
                 )
             )
+
 
 
 if __name__ == "__main__":
