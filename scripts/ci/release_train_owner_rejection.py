@@ -525,7 +525,12 @@ def notify_rejected_integrated_prs(
             try:
                 label_fn(pr_num, "release-ejected")
             except Exception as exc:
-                print(f"WARNING: failed to apply release-ejected label on PR #{pr_num}: {type(exc).__name__}: {exc}", file=sys.stderr)
+                label_err = f"label_release_ejected_failed: {type(exc).__name__}: {exc}"
+                errors.append({"pr_number": pr_num, "error": label_err})
+                print(
+                    f"OWNER_REJECT WARNING: failed to apply release-ejected label on PR #{pr_num}: {type(exc).__name__}: {exc}",
+                    file=sys.stderr,
+                )
         if not callable(comment_fn):
             errors.append({"pr_number": pr_num, "error": "comment_pr_unavailable"})
             continue
@@ -535,7 +540,7 @@ def notify_rejected_integrated_prs(
         except Exception as exc:
             err_msg = f"{type(exc).__name__}: {exc}"
             errors.append({"pr_number": pr_num, "error": err_msg})
-            print(f"WARNING: failed to post Owner REJECT isolation comment on integrated PR #{pr_num}: {err_msg}", file=sys.stderr)
+            print(f"OWNER_REJECT WARNING: failed to post Owner REJECT isolation comment on integrated PR #{pr_num}: {err_msg}", file=sys.stderr)
         try:
             from release_train_issue_close import bounce_back_linked_issues
 
