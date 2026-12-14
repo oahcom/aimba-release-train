@@ -3199,5 +3199,63 @@ class TestRound2ThreePartyAuditRemediation(unittest.TestCase):
                 self.assertEqual(parsed.verdict, exp_verdict)
                 self.assertEqual(parsed.is_bug, exp_bug)
 
+    def test_r18_unclosed_quote_recovery_does_not_skip_same_line_html_tags(self) -> None:
+        import time
+
+        strip_cases = [
+            ('<b x="a<b>V</b>ERDICT: REJECT', '<b x="aVERDICT: REJECT'),
+            ('<b x="a<b>VERDICT: REJECT</b>', '<b x="aVERDICT: REJECT'),
+            ("<b x='a<b>V</b>ERDICT: REJECT", "<b x='aVERDICT: REJECT"),
+            ('<b x="a<span>A</span>PPROVE: false', '<b x="aAPPROVE: false'),
+        ]
+        for raw, expected_stripped in strip_cases:
+            with self.subTest(strip_raw=raw):
+                self.assertEqual(rav._strip_safe_html_inline_tags(raw), expected_stripped)
+
+        fenced_b = (
+            "```\n"
+            "AIMBA_RELEASE_APPROVAL:\n"
+            "owner: B\n"
+            f"release_sha: {SHA_HEAD}\n"
+            f"session_id: {SID_1}\n"
+            "verdict: APPROVE\n"
+            "rejected_prs: none\n"
+            "summary: Verified changes and all tests pass.\n"
+            "```"
+        )
+        conflict_payloads = [
+            '<b x="a <b>cannot approve</b>',
+            '<b x="a <b>do_not_merge</b>',
+            "<b x='a <b>changes_requested</b>",
+            '<b x="a <span>"approved"</span>: false',
+            '<b x="a\n<b>V</b>ERDICT: REJECT',
+            '<b x="a\n<b>VERDICT: REJECT</b>',
+        ]
+        for payload in conflict_payloads:
+            with self.subTest(r18_conflict=payload):
+                parsed, reason = ra.parse_owner_approval_tristate(
+                    f"{payload}\n{fenced_b}",
+                    expected_owner="B",
+                    expected_sha=SHA_HEAD,
+                    expected_session_id=SID_1,
+                    require_expected_session_id=True,
+                )
+                self.assertEqual(parsed.verdict, "UNKNOWN", f"Expected UNKNOWN for {payload!r}, got {parsed.verdict} ({reason})")
+                self.assertTrue(parsed.is_bug)
+
+        stress_165k = [
+            ("r18_alt_quotes_gt_165k", ('<b x="a\'b' * 20625) + ">"),
+            ("r18_unclosed_dq_only_165k", ('<b x="a' * 23571) + ">"),
+            ("r18_unclosed_sq_only_165k", ("<b x='a" * 23571) + ">"),
+            ("r18_unclosed_dq_inline_tag_165k", '<b x="a<b>' * 16500),
+            ("r18_multiline_mixed_165k", ('<b x="a<b>\n<span y=\'c<b>' * 7500) + ">"),
+        ]
+        for label, stress in stress_165k:
+            with self.subTest(r18_stress=label):
+                t0 = time.perf_counter()
+                out = rav._strip_safe_html_inline_tags(stress)
+                self.assertLess(time.perf_counter() - t0, 0.5, f"slow on {label}")
+                self.assertIsInstance(out, str)
+
 if __name__ == "__main__":
     unittest.main()

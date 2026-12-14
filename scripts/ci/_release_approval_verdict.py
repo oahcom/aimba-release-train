@@ -951,7 +951,7 @@ def _strip_safe_html_inline_tags(text: str) -> str:
             if next_gt == -1:
                 break
             nl = text.find("\n", m.end(), next_gt)
-            pos = nl + 1 if nl != -1 else next_gt + 1
+            pos = nl + 1 if nl != -1 else m.end()
             continue
         out.append(text[last:m.start()])
         last = pos = tag_end + 1
