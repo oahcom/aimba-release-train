@@ -977,6 +977,11 @@ class ReleaseApprovalTestCase(unittest.TestCase):
             "Q9: Unit coverage:\n- Cannot approve stale SHA case is covered by unit test.",
             "Q3: 已核查门禁。Owner B 驳回旧 SHA 的路径已覆盖测试。",
             "Q4: Checked fallback: we cannot approve stale SHAs in the old gate, verified fixed.",
+            "Q1: 本检查在 head 过期时不能批准，已验证回归。",
+            "Q2: 本变更在测试失败时不能批准，门禁保持 Fail-Closed。",
+            "Q3: 此PR拒绝无效签名输入并在单元测试中覆盖。",
+            "Q4: PR #269: Verified v1.2.3 and scripts/ci/release_approval.py without regressions.",
+            "Q7: Retry policy:\n- status: failed 仅用于记录历史失败态，不影响当前审批。",
         ):
             with self.subTest(subbullet_case=subbullet_case):
                 subbullet_body = (
@@ -1083,6 +1088,36 @@ class ReleaseApprovalTestCase(unittest.TestCase):
             "This PR is not approved.",
             "This PR cannot be approved.",
             "This release is rejected.",
+            "After reviewing the diff. I cannot approve this PR.",
+            "经过全面审查。本人不予批准此PR。",
+            "Review complete: I cannot approve this PR.",
+            "Owner B: I cannot approve this PR.",
+            "审查结果：本人不予批准此PR。",
+            "Review complete! I cannot approve this PR.",
+            "Is this ready? I cannot approve this PR.",
+            "After reviewing the diff. Verdict: REJECT",
+            "审查完成。不予批准此PR。",
+            "此PR不予批准。",
+            "该PR不能批准。",
+            "本次发布不予通过。",
+            "本PR拒绝合入。",
+            "PR #269 不予批准。",
+            "Release is not approved.",
+            "PR #269 is rejected.",
+            "PR #269 cannot be approved.",
+            "Change is not approved.",
+            "The patch is rejected.",
+            "This commit cannot be approved.",
+            "__Verdict: REJECT__",
+            "_Verdict: REJECT_",
+            "**Verdict: REJECT**",
+            "__Status: REJECTED__",
+            "__I cannot approve this PR.__",
+            "__I cannot approve this PR__",
+            "1. __Cannot approve__ this PR.",
+            "Verdict: __REJECT__ (see Q3)",
+            "__Verdict: REJECT__.",
+            "__此PR不予批准。__",
         ):
             with self.subTest(prefix=prefix):
                 parsed, reason = ra.parse_owner_approval(
@@ -1120,6 +1155,11 @@ class ReleaseApprovalTestCase(unittest.TestCase):
             ("ordered_list_20k_tabs", "1.\t" + "\t" * 20000 + "X"),
             ("owner_colon_20k_spaces", "Owner B:" + " " * 20000 + "X"),
             ("owner_colon_star_20k_spaces", "Owner B: *" + " " * 20000 + "X"),
+            ("20k_underscores", "_" * 20000),
+            ("20k_verdict_underscores", "__Verdict: " + "_" * 20000 + "X"),
+            ("20k_dots", "." * 20000),
+            ("20k_colons", ":" * 20000),
+            ("10k_dot_clauses", "a." * 10000),
         ):
             with self.subTest(payload=label):
                 t0 = time.monotonic()

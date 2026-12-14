@@ -523,7 +523,9 @@ _ZH_ADVERB_NO_LEAD_WS_RE = r"(?:(?:明确|正式|坚决|决定|特此|无法|暂
 
 _ORDERED_LIST_PREFIX_RE = re.compile(r"^\d+[.)][ \t]+")
 _QUESTION_PREFIX_RE = re.compile(r"^Q\d{1,2}[*_]*[ \t]*[:：][ \t]*", re.IGNORECASE)
-_CLAUSE_SPLIT_RE = re.compile(r"[,，;；]")
+_EMPHASIS_RUN_RE = re.compile(r"[_*]+")
+_SENTENCE_SPLIT_RE = re.compile(r"[.。!！?？;；]")
+_CLAUSE_SPLIT_RE = re.compile(r"[,，;；.。:：!！?？]")
 
 _VERDICT_LABEL_RE = (
     r"(?:(?:overall|final|release|review|approval|my|owner|official|preliminary|current|gate)[ \t_-]+)?"
@@ -572,14 +574,25 @@ _EN_FIRST_PERSON_REJECT_RE = re.compile(
     re.IGNORECASE,
 )
 _EN_SUBJECT_REJECT_RE = re.compile(
-    r"^(?:this|the)[ \t]+(?:pr|pull[ \t]+request|release|change)\b[ \t]+"
-    r"(?:is[ \t]+(?:not[ \t]+approved|rejected)|(?:cannot|can['’]t)[ \t]+be[ \t]+approved)\b",
+    r"^(?:(?:(?:this|the)[ \t]+)?(?:(?:pr|pull[ \t]+request)(?:[ \t]*#?\d+)?|release|change|patch|commit))"
+    r"\b[ \t]+"
+    r"(?:is[ \t]+(?:not[ \t]+approved|rejected)|(?:cannot|can['’]t|must[ \t]+not|will[ \t]+not|won['’]t)[ \t]+be[ \t]+approved)\b",
     re.IGNORECASE,
 )
 _ZH_FIRST_PERSON_REJECT_RE = re.compile(
     rf"^(?:本人|我们|我|本[ \t]*owner)[ \t]*{_ZH_ADVERB_NO_LEAD_WS_RE}"
     rf"(?:无法批准|无法通过|无法合入|{_ZH_EXPLICIT_REJECT_TOKENS_RE}|不批准|不通过"
     r"|拒绝[ \t]*(?:(?:此|该|本|此次|本次|当前)|pr\b|pull[ \t]+request\b|发布))",
+    re.IGNORECASE,
+)
+_ZH_SUBJECT_REJECT_RE = re.compile(
+    r"^(?:(?:此|该|本|此次|本次|当前)[ \t]*(?:pr(?:[ \t]*#?\d+)?|pull[ \t]+request(?:[ \t]*#?\d+)?|变更|提交|发布|拉取请求|版本|合入)"
+    r"|(?:此次|本次)"
+    r"|pr[ \t]*#?\d+|pull[ \t]+request[ \t]*#?\d+)"
+    rf"[ \t]*{_ZH_ADVERB_NO_LEAD_WS_RE}"
+    r"(?:不予批准|不能批准|不予通过|不能通过|无法批准|无法通过|无法合入|不批准|不通过"
+    r"|未被批准|未获批准|拒绝合入|拒绝批准|驳回发布|被拒绝|被驳回"
+    r"|(?:拒绝|驳回)[*_]*(?:[ \t]*(?:$|[.!?;,。！？；，:：—–-])))",
     re.IGNORECASE,
 )
 _OWNER_SUBJECT_REJECT_RE = re.compile(
@@ -603,8 +616,31 @@ _OWNER_BODY_CONFLICT_RE = re.compile(
 )
 
 
+def _strip_markdown_emphasis(text: str) -> str:
+    """Strip Markdown '*'/'_' emphasis markers in O(N) time while preserving ASCII snake_case."""
+    if "*" not in text and "_" not in text:
+        return text
+
+    def _repl(match: re.Match[str]) -> str:
+        tok = match.group(0)
+        if "*" not in tok:
+            start, end = match.span()
+            if (
+                start > 0
+                and end < len(text)
+                and text[start - 1].isascii()
+                and text[start - 1].isalnum()
+                and text[end].isascii()
+                and text[end].isalnum()
+            ):
+                return tok
+        return ""
+
+    return _EMPHASIS_RUN_RE.sub(_repl, text)
+
+
 def _strip_outside_line_prefix(line: str) -> str:
-    """Deterministically strip leading markdown/list/question markers in O(N) time."""
+    """Deterministically strip leading markdown/list/question markers and emphasis in O(N) time."""
     s = line.lstrip(" \t#>*_-")
     m_ord = _ORDERED_LIST_PREFIX_RE.match(s)
     if m_ord is not None:
@@ -612,7 +648,17 @@ def _strip_outside_line_prefix(line: str) -> str:
     m_q = _QUESTION_PREFIX_RE.match(s)
     if m_q is not None:
         s = s[m_q.end():].lstrip(" \t*_")
-    return s
+    return _strip_markdown_emphasis(s).strip(" \t")
+
+
+def _clause_has_subject_rejection(clause: str) -> bool:
+    return bool(
+        _EN_FIRST_PERSON_REJECT_RE.match(clause)
+        or _EN_SUBJECT_REJECT_RE.match(clause)
+        or _ZH_FIRST_PERSON_REJECT_RE.match(clause)
+        or _ZH_SUBJECT_REJECT_RE.match(clause)
+        or _OWNER_SUBJECT_REJECT_RE.match(clause)
+    )
 
 
 def _line_has_outside_rejection_conflict(line: str) -> bool:
@@ -622,19 +668,21 @@ def _line_has_outside_rejection_conflict(line: str) -> bool:
         return False
     if _LINE_LABEL_REJECT_RE.match(s) or _LINE_BARE_STATUS_REJECT_RE.match(s):
         return True
-    if (
-        _EN_FIRST_PERSON_REJECT_RE.match(s)
-        or _EN_SUBJECT_REJECT_RE.match(s)
-        or _ZH_FIRST_PERSON_REJECT_RE.match(s)
-        or _OWNER_SUBJECT_REJECT_RE.match(s)
-    ):
+    if _clause_has_subject_rejection(s) or _LINE_EXPLICIT_REJECT_RE.match(s):
         return True
-    if _LINE_EXPLICIT_REJECT_RE.match(s):
-        return True
-    if any(sep in s for sep in (",", "，", ";", "；")):
+    if any(sep in s for sep in (".", "。", "!", "！", "?", "？", ";", "；")):
+        for sentence in _SENTENCE_SPLIT_RE.split(s)[1:]:
+            seg = sentence.strip(" \t")
+            if seg and (
+                _LINE_LABEL_REJECT_RE.match(seg)
+                or _LINE_BARE_STATUS_REJECT_RE.match(seg)
+                or _LINE_EXPLICIT_REJECT_RE.match(seg)
+            ):
+                return True
+    if any(sep in s for sep in (",", "，", ";", "；", ".", "。", ":", "：", "!", "！", "?", "？")):
         for clause in _CLAUSE_SPLIT_RE.split(s)[1:]:
-            c = clause.lstrip(" \t*_")
-            if c and (_EN_FIRST_PERSON_REJECT_RE.match(c) or _ZH_FIRST_PERSON_REJECT_RE.match(c)):
+            c = clause.strip(" \t")
+            if c and _clause_has_subject_rejection(c):
                 return True
     return False
 
