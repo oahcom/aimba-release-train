@@ -500,6 +500,7 @@ def verify_review_evidence(
     repo_root: Optional[Path | str] = None,
     base_sha: Optional[str] = None,
     timeout: Optional[float] = None,
+    verified_marker_out: Optional[Dict[str, Any]] = None,
 ) -> Tuple[bool, str]:
     """Verify at least one comment carries valid 2/2 independent review evidence for exact head_sha."""
     required_ver, ver_err = resolve_required_schema_version(
@@ -590,6 +591,9 @@ def verify_review_evidence(
                 if not ok_s:
                     first_failure = first_failure or f"provenance failed: {s_reason}"
                     continue
+            if verified_marker_out is not None:
+                verified_marker_out.clear()
+                verified_marker_out.update(obj)
             return True, "ok"
     if unknown_failure is not None:
         return False, unknown_failure

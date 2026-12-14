@@ -736,3 +736,128 @@ class Phase0ReplayHotfixReconciliationTests(unittest.TestCase):
         sha_b = "abcdef1" + "1" * 33
         self.assertFalse(_matches_commit_sha(sha_a, ["abcdef1"], known_shas=[sha_a, sha_b]))
         self.assertTrue(_matches_commit_sha(sha_a, ["abcdef10"], known_shas=[sha_a, sha_b]))
+
+    def test_audit_to_replay_rejects_malformed_newer_marker_when_earlier_marker_verified(self) -> None:
+        import json
+        from scripts.ci.release_train_integration import audit_integrated_commits
+        from scripts.ci.release_train_evidence import verify_review_evidence
+        from scripts.ci.release_train_integration_evidence import verify_rebased_review_evidence
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            _ok(repo, "init")
+            _ok(repo, "config", "user.email", "test@example.com")
+            _ok(repo, "config", "user.name", "Test")
+            (repo / "base.txt").write_text("base\n", encoding="utf-8")
+            _ok(repo, "add", "base.txt")
+            _ok(repo, "commit", "-m", "base")
+            main_sha = _ok(repo, "rev-parse", "HEAD")
+
+            (repo / "old.txt").write_text("old\n", encoding="utf-8")
+            _ok(repo, "add", "old.txt")
+            _ok(repo, "commit", "-m", "old feature (#5070)")
+            c_old = _ok(repo, "rev-parse", "HEAD")
+
+            (repo / "new.txt").write_text("new\n", encoding="utf-8")
+            _ok(repo, "add", "new.txt")
+            _ok(repo, "commit", "-m", "new feature (#5071)")
+            c_new = _ok(repo, "rev-parse", "HEAD")
+
+            valid_old_ev = json.dumps({
+                "schema_version": 2,
+                "head_sha": c_old,
+                "verdict": "APPROVE_2X",
+                "worker_session": "w-5070",
+                "reviewer_1": "r1-5070",
+                "reviewer_2": "r2-5070",
+                "review_provider": "chatgpt",
+                "reviewer_1_provider": "chatgpt",
+                "reviewer_2_provider": "chatgpt",
+                "final_verdict_1": "APPROVE",
+                "final_verdict_2": "APPROVE",
+                "reviewer_1_prompt_sha256": "a" * 64,
+                "reviewer_2_prompt_sha256": "b" * 64,
+                "reviewer_1_reply_sha256": "c" * 64,
+                "reviewer_2_reply_sha256": "d" * 64,
+                "reviewer_1_reply": "R1-5070\nFINAL_VERDICT: APPROVE",
+                "reviewer_2_reply": "R2-5070\nFINAL_VERDICT: APPROVE",
+                "reviewed_at": "2026-12-14T10:00:00Z",
+            })
+            valid_new_ev = json.dumps({
+                "schema_version": 2,
+                "head_sha": c_new,
+                "verdict": "APPROVE_2X",
+                "worker_session": "w-5071",
+                "reviewer_1": "r1-5071",
+                "reviewer_2": "r2-5071",
+                "review_provider": "chatgpt",
+                "reviewer_1_provider": "chatgpt",
+                "reviewer_2_provider": "chatgpt",
+                "final_verdict_1": "APPROVE",
+                "final_verdict_2": "APPROVE",
+                "reviewer_1_prompt_sha256": "a" * 64,
+                "reviewer_2_prompt_sha256": "b" * 64,
+                "reviewer_1_reply_sha256": "c" * 64,
+                "reviewer_2_reply_sha256": "d" * 64,
+                "reviewer_1_reply": "R1-5071\nFINAL_VERDICT: APPROVE",
+                "reviewer_2_reply": "R2-5071\nFINAL_VERDICT: APPROVE",
+                "reviewed_at": "2026-12-14T10:04:00Z",
+            })
+            forged_newer_ev = json.dumps({
+                "schema_version": 2,
+                "head_sha": c_new,
+                "verdict": "APPROVE_2X",
+                "supersedes_commits": [c_old],
+                "pr_body_sha256": "f" * 64,
+            })
+            metas = {
+                5070: {
+                    "number": 5070, "state": "MERGED", "mergedAt": "2026-12-14T10:00:00Z",
+                    "baseRefName": "release/2026-12-15", "headRefOid": c_old,
+                    "mergeCommit": {"oid": c_old}, "body": "", "labels": [],
+                    "comments": [{"body": f"<!-- AIMBA_REVIEW_EVIDENCE: {valid_old_ev} -->"}],
+                },
+                5071: {
+                    "number": 5071, "state": "MERGED", "mergedAt": "2026-12-14T10:05:00Z",
+                    "baseRefName": "release/2026-12-15", "headRefOid": c_new,
+                    "mergeCommit": {"oid": c_new}, "body": "", "labels": [],
+                    "comments": [
+                        {"body": f"<!-- AIMBA_REVIEW_EVIDENCE: {valid_new_ev} -->"},
+                        {"body": f"<!-- AIMBA_REVIEW_EVIDENCE: {forged_newer_ev} -->"},
+                    ],
+                },
+            }
+
+            def real_verify(meta: dict) -> tuple[bool, str]:
+                marker_out: dict = {}
+                ok, reason, _ = verify_rebased_review_evidence(
+                    meta.get("comments") or [],
+                    meta["headRefOid"],
+                    meta["_integration_commit_sha"],
+                    review_verifier=verify_review_evidence,
+                    session_verifier=None,
+                    pr_number=meta["number"],
+                    repo="oahcom/aimba-release-train",
+                    repo_dir=str(repo),
+                    commit_timestamp=meta["mergedAt"],
+                    verified_marker_out=marker_out,
+                )
+                if ok:
+                    meta["_verified_review_marker"] = marker_out
+                return ok, reason
+
+            verified, unverified = audit_integrated_commits(
+                [{"sha": c_old, "subject": "old feature (#5070)"}, {"sha": c_new, "subject": "new feature (#5071)"}],
+                lambda n: metas.get(n),
+                real_verify,
+                integration_branch="release/2026-12-15",
+                repo_dir=str(repo),
+                main_sha=main_sha,
+            )
+            self.assertEqual(unverified, [])
+            self.assertEqual(len(verified), 2)
+            rev_ev = verified[1]["review_evidence"]
+            self.assertEqual(rev_ev["verified_head_sha"], c_new)
+            self.assertNotIn("supersedes_commits", rev_ev)
+            self.assertNotIn("verified_pr_body_sha256", rev_ev)

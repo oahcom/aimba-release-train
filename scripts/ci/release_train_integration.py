@@ -373,6 +373,8 @@ def _record_audit_outcome(
 def _build_verified_review_evidence(
     meta: Mapping[str, Any],
     commit_sha: str,
+    *,
+    verified_marker: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Extract trusted supersession/body-digest bindings from verified AIMBA_REVIEW_EVIDENCE."""
     head_ref_oid = str(meta.get("headRefOid") or "").strip().lower()
@@ -381,6 +383,19 @@ def _build_verified_review_evidence(
     out: Dict[str, Any] = {}
     if re.fullmatch(r"[0-9a-f]{40}", target_sha):
         out["verified_head_sha"] = target_sha
+    if verified_marker is not None:
+        ev_sha = str(verified_marker.get("head_sha") or "").strip().lower()
+        if re.fullmatch(r"[0-9a-f]{40}", ev_sha):
+            out["verified_head_sha"] = ev_sha
+        digest = str(
+            verified_marker.get("verified_pr_body_sha256") or verified_marker.get("pr_body_sha256") or ""
+        ).strip().lower()
+        if re.fullmatch(r"[0-9a-f]{64}", digest):
+            out["verified_pr_body_sha256"] = digest
+        sup_list = verified_marker.get("supersedes_commits")
+        if isinstance(sup_list, Sequence) and not isinstance(sup_list, (str, bytes, bytearray)):
+            out["supersedes_commits"] = [str(x).strip().lower() for x in sup_list if str(x or "").strip()]
+        return out
     for body in reversed(extract_pr_comment_bodies(meta)):
         for _, obj in iter_review_evidence_markers(body or "", pattern=REVIEW_EVIDENCE_RE):
             if str(obj.get("verdict") or "").strip().upper() != "APPROVE_2X":
@@ -510,9 +525,17 @@ def audit_integrated_commits(
             verify_meta = dict(meta) if isinstance(meta, Mapping) else meta
             if isinstance(verify_meta, dict):
                 verify_meta["_integration_commit_sha"] = commit_sha
-            ok, reason = _int_helpers.evaluate_evidence_outcome(verify_evidence(verify_meta))
+            outcome = verify_evidence(verify_meta)
+            ok, reason = _int_helpers.evaluate_evidence_outcome(outcome)
             if ok and isinstance(meta, Mapping):
-                record["review_evidence"] = _build_verified_review_evidence(meta, commit_sha)
+                verified_obj = None
+                if isinstance(outcome, tuple) and len(outcome) >= 3 and isinstance(outcome[2], Mapping):
+                    verified_obj = outcome[2]
+                elif isinstance(verify_meta, Mapping) and isinstance(verify_meta.get("_verified_review_marker"), Mapping):
+                    verified_obj = verify_meta["_verified_review_marker"]
+                record["review_evidence"] = _build_verified_review_evidence(
+                    meta, commit_sha, verified_marker=verified_obj,
+                )
             _record_audit_outcome(ok, reason, record, verified, unverified)
 
         except Exception as exc:
