@@ -962,10 +962,39 @@ class TestLocalReplayPrescreen(unittest.TestCase):
                     )
 
     def test_gemini_no_healthy_slots_classified_as_safe_failover(self) -> None:
-        """GEMINI_NO_HEALTHY_SLOTS must be classified as safe failover in _release_train_http_deadline."""
+        """Real HTTP 503 GEMINI_NO_HEALTHY_SLOTS must trigger safe failover without triggering clients-busy backoff."""
+        import io
+        import urllib.error
         import _release_train_http_deadline as hd
-        self.assertIn("GEMINI_NO_HEALTHY_SLOTS", hd._SAFE_502_ERROR_CODES)
-        self.assertIsNotNone(hd._SAFE_FAILOVER_RUNTIME_RE.search("HTTP 503 GEMINI_NO_HEALTHY_SLOTS"))
+
+        err_no_healthy = urllib.error.HTTPError(
+            "http://127.0.0.1:3394/send",
+            503,
+            "Service Unavailable",
+            hdrs=None,
+            fp=io.BytesIO(b'{"ok":false,"errorCode":"GEMINI_NO_HEALTHY_SLOTS","retryable":true,"error":"All 7 VM slot(s) are unhealthy"}'),
+        )
+        self.assertTrue(hd._is_safe_failover_exception(err_no_healthy))
+        self.assertFalse(hd._is_gemini_clients_busy_error(err_no_healthy))
+
+        err_busy = urllib.error.HTTPError(
+            "http://127.0.0.1:3394/send",
+            503,
+            "Service Unavailable",
+            hdrs=None,
+            fp=io.BytesIO(b'{"ok":false,"errorCode":"GEMINI_CLIENTS_BUSY","retryable":true,"error":"busy"}'),
+        )
+        self.assertTrue(hd._is_safe_failover_exception(err_busy))
+        self.assertTrue(hd._is_gemini_clients_busy_error(err_busy))
+
+        err_ambiguous_503 = urllib.error.HTTPError(
+            "http://127.0.0.1:3394/send",
+            503,
+            "Service Unavailable",
+            hdrs=None,
+            fp=io.BytesIO(b'{"ok":false,"errorCode":"UNKNOWN_503","error":"ambiguous"}'),
+        )
+        self.assertFalse(hd._is_safe_failover_exception(err_ambiguous_503))
 
 
 

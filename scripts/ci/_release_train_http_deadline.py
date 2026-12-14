@@ -207,7 +207,7 @@ def _is_safe_failover_exception(exc: BaseException) -> bool:
         if exc.code == 429:
             return True
         if exc.code == 503:
-            return _is_gemini_clients_busy_error(exc)
+            return _is_gemini_clients_busy_error(exc) or _has_safe_502_error_code(body)
         if exc.code == 502:
             return _has_safe_502_error_code(body)
         return False
