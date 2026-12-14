@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import inspect
+import io
 import ipaddress
 import json
 import math
@@ -64,14 +65,10 @@ _PROMPT_APPROVAL_SHA_RE = re.compile(
     re.IGNORECASE | re.MULTILINE,
 )
 _MAX_HTTP_ERROR_BODY_BYTES = 4096
-_SAFE_502_ERROR_CODES = frozenset({
-    "EXTENSION_DISCONNECTED",
-    "SEND_BUTTON_NOT_READY",
-    "TAB_NOT_FOUND",
-    "GEMINI_CLIENTS_BUSY",
-    "GEMINI_TASK_LIMIT",
-    "GEMINI_ERROR_BANNER",
-})
+_SAFE_502_ERROR_CODES = frozenset((
+    "EXTENSION_DISCONNECTED", "SEND_BUTTON_NOT_READY", "TAB_NOT_FOUND",
+    "GEMINI_CLIENTS_BUSY", "GEMINI_TASK_LIMIT", "GEMINI_ERROR_BANNER",
+))
 _SAFE_FAILOVER_RUNTIME_RE = re.compile(
     r"(?:\b(?:http\s*(?:error\s*)?(?:429|503)|503\s*:?\s*service\s+unavailable"
     r"|connection\s+(?:refused|reset|aborted)|too\s+many\s+tasks|resource_exhausted"
@@ -108,12 +105,7 @@ def _is_loopback_host(host: Optional[str]) -> bool:
 
 def parse_gemini_bridge_urls(env: Mapping[str, str]) -> List[str]:
     """Parse and strictly validate loopback-only HTTP Gemini bridge URLs (Fail-Closed)."""
-    raw = (
-        env.get("AIMBA_GEMINI_BRIDGE_URLS")
-        or env.get("GEMINI_BRIDGE_URLS")
-        or env.get("GEMINI_BRIDGE_URL")
-        or DEFAULT_GEMINI_BRIDGE_URLS
-    )
+    raw = env.get("AIMBA_GEMINI_BRIDGE_URLS") or env.get("GEMINI_BRIDGE_URLS") or env.get("GEMINI_BRIDGE_URL") or DEFAULT_GEMINI_BRIDGE_URLS
     entries = [p.strip().rstrip("/") for p in str(raw).split(",") if p.strip()]
     if not entries:
         raise RuntimeError("No Gemini bridge URLs configured")
@@ -328,7 +320,12 @@ def detect_transient_gemini_bridge_reply(
     return None
 
 
-def _read_http_error_body(exc: urllib.error.HTTPError) -> str:
+def _read_http_error_body(
+    exc: urllib.error.HTTPError,
+    max_bytes: int = _MAX_HTTP_ERROR_BODY_BYTES,
+    deadline_monotonic: Optional[float] = None,
+    clock_fn: Callable[[], float] = time.monotonic,
+) -> str:
     """Read and cache a bounded (<=4KB) HTTP error body safely (compatible with mocked fp=None)."""
     cached = getattr(exc, "_aimba_error_body", None)
     if isinstance(cached, str):
@@ -336,11 +333,16 @@ def _read_http_error_body(exc: urllib.error.HTTPError) -> str:
     body = ""
     if getattr(exc, "fp", None) is not None:
         try:
-            raw = exc.read(_MAX_HTTP_ERROR_BODY_BYTES)
+            raw = (
+                _read_response_with_deadline(exc, deadline_monotonic=deadline_monotonic, clock_fn=clock_fn, max_bytes=max_bytes)
+                if deadline_monotonic is not None else exc.read(max_bytes)
+            )
             if isinstance(raw, bytes):
                 body = raw.decode("utf-8", errors="replace")
             elif isinstance(raw, str):
-                body = raw[:_MAX_HTTP_ERROR_BODY_BYTES]
+                body = raw[:max_bytes]
+        except (TimeoutError, socket.timeout):
+            raise
         except Exception:
             body = ""
         finally:
@@ -482,7 +484,7 @@ def post_gemini_bridge_send(
                 resp, deadline_monotonic=abs_deadline, clock_fn=clock_fn,
             ).decode("utf-8", errors="replace")
     except urllib.error.HTTPError as exc:
-        _read_http_error_body(exc)
+        _read_http_error_body(exc, deadline_monotonic=abs_deadline, clock_fn=clock_fn)
         raise
     if status != 200:
         raise RuntimeError(f"Gemini bridge /send returned HTTP {status}")
@@ -497,51 +499,69 @@ def post_gemini_bridge_send(
     return payload
 
 
-def _set_response_socket_timeout(resp: Any, timeout: float) -> None:
+def _set_response_socket_timeout(resp: Any, timeout: float) -> bool:
+    fp = getattr(resp, "fp", None)
     for candidate in (
-        getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None),
-        getattr(getattr(getattr(getattr(resp, "fp", None), "fp", None), "raw", None), "_sock", None),
-        getattr(getattr(resp, "fp", None), "_sock", None),
+        getattr(getattr(fp, "raw", None), "_sock", None),
+        getattr(getattr(getattr(fp, "fp", None), "raw", None), "_sock", None),
+        getattr(fp, "_sock", None),
         getattr(resp, "_sock", None),
     ):
         if candidate is not None and hasattr(candidate, "settimeout"):
             try:
                 candidate.settimeout(timeout)
-                return
-            except OSError:
-                pass
+                return True
+            except OSError as exc:
+                raise TimeoutError(f"Failed to enforce Gemini bridge socket timeout: {exc}") from exc
+    if fp is not None and not isinstance(fp, (io.BytesIO, io.StringIO)):
+        raise TimeoutError("Gemini bridge response has fp but no underlying socket for deadline enforcement")
+    return False
 
 
 def _read_response_with_deadline(
-    resp: Any, *, deadline_monotonic: Optional[float], clock_fn: Callable[[], float],
+    resp: Any, *, deadline_monotonic: Optional[float], clock_fn: Callable[[], float], max_bytes: Optional[int] = None,
 ) -> bytes:
     if deadline_monotonic is None:
-        return resp.read()
-    read_fn = getattr(resp, "read1", None) or resp.read
+        return resp.read() if max_bytes is None else resp.read(max_bytes)
+    read_fn = getattr(resp, "read1", None) or getattr(getattr(resp, "fp", None), "read1", None) or resp.read
     accepts_size = True
     try:
         accepts_size = bool(inspect.signature(read_fn).parameters)
     except (TypeError, ValueError):
         accepts_size = True
-    chunks: List[bytes] = []
+    chunks, total = [], 0
     def _abort_timeout() -> None:
-        try:
-            resp.close()
-        except Exception:
-            pass
+        try: resp.close()
+        except Exception: pass
         raise TimeoutError("Gemini bridge response read exceeded wall-clock deadline")
+    def _resp_is_closed() -> bool:
+        return any(callable(getattr(t, "isclosed", None)) and t.isclosed() for t in (resp, getattr(resp, "fp", None)))
     while True:
+        if _resp_is_closed():
+            break
         remaining = deadline_monotonic - clock_fn()
         if remaining <= 0.0:
             _abort_timeout()
-        _set_response_socket_timeout(resp, remaining)
-        chunk = read_fn(65536) if accepts_size else read_fn()
+        try:
+            _set_response_socket_timeout(resp, remaining)
+        except TimeoutError:
+            _abort_timeout()
+        to_read = 65536 if max_bytes is None else max(1, min(65536, max_bytes - total))
+        try:
+            chunk = read_fn(to_read) if accepts_size else read_fn()
+        except (TimeoutError, socket.timeout):
+            _abort_timeout()
         if clock_fn() > deadline_monotonic:
             _abort_timeout()
         if not chunk:
             break
+        if isinstance(chunk, str):
+            chunk = chunk.encode("utf-8", errors="replace")
+        if max_bytes is not None and total + len(chunk) > max_bytes:
+            chunk = chunk[: max_bytes - total]
         chunks.append(chunk)
-        if not accepts_size:
+        total += len(chunk)
+        if not accepts_size or (max_bytes is not None and total >= max_bytes):
             break
     return b"".join(chunks)
 
@@ -610,56 +630,25 @@ def _init_receipts_db(db_file: Path) -> sqlite3.Connection:
                 con.execute("PRAGMA journal_mode=WAL")
                 con.execute(
                     """CREATE TABLE IF NOT EXISTS gemini_owner_receipts (
-                    session_id TEXT PRIMARY KEY NOT NULL,
-                    prompt_text TEXT NOT NULL,
-                    prompt_sha256 TEXT NOT NULL,
-                    reply_sha256 TEXT NOT NULL,
-                    archive_path TEXT NOT NULL,
-                    archive_sha256 TEXT NOT NULL,
-                    archive_size INTEGER NOT NULL CHECK(archive_size > 0),
-                    provider TEXT NOT NULL DEFAULT 'gemini',
-                    model TEXT NOT NULL,
-                    mode TEXT NOT NULL,
-                    bridge_url TEXT NOT NULL,
-                    bridge_chat_id TEXT NOT NULL DEFAULT '',
-                    created_at TEXT NOT NULL
+                    session_id TEXT PRIMARY KEY NOT NULL, prompt_text TEXT NOT NULL, prompt_sha256 TEXT NOT NULL,
+                    reply_sha256 TEXT NOT NULL, archive_path TEXT NOT NULL, archive_sha256 TEXT NOT NULL,
+                    archive_size INTEGER NOT NULL CHECK(archive_size > 0), provider TEXT NOT NULL DEFAULT 'gemini',
+                    model TEXT NOT NULL, mode TEXT NOT NULL, bridge_url TEXT NOT NULL,
+                    bridge_chat_id TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL
                 )"""
                 )
-                con.execute(
-                    "CREATE TRIGGER IF NOT EXISTS trg_gemini_receipts_immutable "
-                    "BEFORE UPDATE ON gemini_owner_receipts "
-                    "BEGIN SELECT RAISE(ABORT, 'gemini receipt is immutable'); END"
-                )
-                con.execute(
-                    "CREATE TRIGGER IF NOT EXISTS trg_gemini_receipts_no_delete "
-                    "BEFORE DELETE ON gemini_owner_receipts "
-                    "BEGIN SELECT RAISE(ABORT, 'gemini receipt cannot be deleted'); END"
-                )
+                con.execute("CREATE TRIGGER IF NOT EXISTS trg_gemini_receipts_immutable BEFORE UPDATE ON gemini_owner_receipts BEGIN SELECT RAISE(ABORT, 'gemini receipt is immutable'); END")
+                con.execute("CREATE TRIGGER IF NOT EXISTS trg_gemini_receipts_no_delete BEFORE DELETE ON gemini_owner_receipts BEGIN SELECT RAISE(ABORT, 'gemini receipt cannot be deleted'); END")
                 con.execute(
                     """CREATE TABLE IF NOT EXISTS gemini_pr_review_receipts (
-                    review_id TEXT PRIMARY KEY NOT NULL,
-                    repo TEXT NOT NULL,
-                    pr_number INTEGER NOT NULL CHECK(pr_number > 0),
-                    head_sha TEXT NOT NULL,
-                    reviewer_slot TEXT NOT NULL CHECK(reviewer_slot IN ('reviewer_1', 'reviewer_2')),
-                    prompt TEXT NOT NULL,
-                    prompt_sha256 TEXT NOT NULL,
-                    reply TEXT NOT NULL,
-                    reply_sha256 TEXT NOT NULL,
-                    created_at TEXT NOT NULL,
-                    receipt_hmac TEXT NOT NULL
+                    review_id TEXT PRIMARY KEY NOT NULL, repo TEXT NOT NULL, pr_number INTEGER NOT NULL CHECK(pr_number > 0),
+                    head_sha TEXT NOT NULL, reviewer_slot TEXT NOT NULL CHECK(reviewer_slot IN ('reviewer_1', 'reviewer_2')),
+                    prompt TEXT NOT NULL, prompt_sha256 TEXT NOT NULL, reply TEXT NOT NULL,
+                    reply_sha256 TEXT NOT NULL, created_at TEXT NOT NULL, receipt_hmac TEXT NOT NULL
                 )"""
                 )
-                con.execute(
-                    "CREATE TRIGGER IF NOT EXISTS trg_gemini_pr_review_receipts_immutable "
-                    "BEFORE UPDATE ON gemini_pr_review_receipts "
-                    "BEGIN SELECT RAISE(ABORT, 'gemini pr review receipt is immutable'); END"
-                )
-                con.execute(
-                    "CREATE TRIGGER IF NOT EXISTS trg_gemini_pr_review_receipts_no_delete "
-                    "BEFORE DELETE ON gemini_pr_review_receipts "
-                    "BEGIN SELECT RAISE(ABORT, 'gemini pr review receipt cannot be deleted'); END"
-                )
+                con.execute("CREATE TRIGGER IF NOT EXISTS trg_gemini_pr_review_receipts_immutable BEFORE UPDATE ON gemini_pr_review_receipts BEGIN SELECT RAISE(ABORT, 'gemini pr review receipt is immutable'); END")
+                con.execute("CREATE TRIGGER IF NOT EXISTS trg_gemini_pr_review_receipts_no_delete BEFORE DELETE ON gemini_pr_review_receipts BEGIN SELECT RAISE(ABORT, 'gemini pr review receipt cannot be deleted'); END")
                 con.commit()
                 _ensure_private_mode(db_file, 0o600)
                 _INITIALIZED_RECEIPTS_DBS.add((resolved, db_file.lstat().st_ino))

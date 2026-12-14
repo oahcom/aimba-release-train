@@ -818,21 +818,12 @@ def scan_release_prs_for_owner_gate(
                 break
             if dispatched >= cap:
                 remaining_unchecked = len(eligible_prs) - idx
-                print(
-                    f"[owner-gate] INFO: per-cycle cap reached "
-                    f"cap_reached=True dispatched={dispatched} cap={cap} remaining_unchecked={remaining_unchecked}",
-                    file=sys.stderr,
-                )
+                print(f"[owner-gate] INFO: per-cycle cap reached cap_reached=True dispatched={dispatched} cap={cap} remaining_unchecked={remaining_unchecked}", file=sys.stderr)
                 break
             elapsed = max(0.0, clock_fn() - started)
             if elapsed >= budget:
                 remaining_unchecked = len(eligible_prs) - idx
-                print(
-                    f"[owner-gate] INFO: per-cycle admission time budget reached "
-                    f"time_budget_reached=True elapsed_seconds={elapsed:.1f} budget_seconds={budget:.1f} "
-                    f"dispatched={dispatched} remaining_unchecked={remaining_unchecked}",
-                    file=sys.stderr,
-                )
+                print(f"[owner-gate] INFO: per-cycle admission time budget reached time_budget_reached=True elapsed_seconds={elapsed:.1f} budget_seconds={budget:.1f} dispatched={dispatched} remaining_unchecked={remaining_unchecked}", file=sys.stderr)
                 break
             pr_number, pr_dispatched = int(pr["number"]), False
 
@@ -855,12 +846,7 @@ def scan_release_prs_for_owner_gate(
             elapsed = max(0.0, clock_fn() - started)
             if elapsed >= budget:
                 remaining_unchecked = len(eligible_prs) - idx
-                print(
-                    f"[owner-gate] INFO: per-cycle admission time budget reached after comment fetch "
-                    f"time_budget_reached=True elapsed_seconds={elapsed:.1f} budget_seconds={budget:.1f} "
-                    f"dispatched={dispatched} remaining_unchecked={remaining_unchecked}",
-                    file=sys.stderr,
-                )
+                print(f"[owner-gate] INFO: per-cycle admission time budget reached after comment fetch time_budget_reached=True elapsed_seconds={elapsed:.1f} budget_seconds={budget:.1f} dispatched={dispatched} remaining_unchecked={remaining_unchecked}", file=sys.stderr)
                 break
             try:
                 act = evaluate_pr_owner_gate(
@@ -911,8 +897,18 @@ def scan_release_prs_for_owner_gate(
             return run_owner_review_fn(*args, **kwargs)
 
         try:
+            comments = get_comments_fn(repo, pr_number)
+            if _effective_stop_requested():
+                return None
+            now = clock_fn()
+            if cycle_deadline is not None and now >= cycle_deadline:
+                elapsed = max(0.0, now - started)
+                with state_lock:
+                    cur_dispatched = dispatched
+                print(f"[owner-gate] INFO: per-cycle admission time budget reached after comment fetch pr=#{pr_number} time_budget_reached=True elapsed_seconds={elapsed:.1f} budget_seconds={budget:.1f} dispatched={cur_dispatched}", file=sys.stderr)
+                return None
             act = evaluate_pr_owner_gate(
-                repo, pr, comments=get_comments_fn(repo, pr_number), trusted_logins=trusted,
+                repo, pr, comments=comments, trusted_logins=trusted,
                 eval_cmd=eval_cmd, repo_root=repo_root, attempt_state_path=attempt_state_path,
                 run_owner_review_fn=_counted_run_owner_review,
                 post_comment_fn=safe_post_comment, rerun_pr_gate_fn=safe_rerun_gate,

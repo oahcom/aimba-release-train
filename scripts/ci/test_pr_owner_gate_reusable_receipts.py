@@ -2,14 +2,17 @@
 """Split tests for PR Owner Gate failure isolation, cycle truncation, and receipt reuse."""
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import os
+import http.server
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 import urllib.error
 from pathlib import Path
@@ -600,6 +603,193 @@ class TestPROwnerGateReusableReceipts(unittest.TestCase):
                     socket_timeout_seconds=500.0,
                 )
             self.assertEqual(observed_timeouts, [90.0])
+
+    def test_r4_p1_01_outcome_unknown_and_rc124_classification_matrix(self) -> None:
+        """R4 P1-01: Consistent OUTCOME_UNKNOWN & rc==124 classification without self-contradiction."""
+        # Unexhausted OUTCOME_UNKNOWN (main PR #244 contract) and rc==124 timeout are transient.
+        for transient_res in (
+            {"returncode": 0, "validation_ok": False, "validation_reason": "OUTCOME_UNKNOWN"},
+            {"returncode": 124, "stderr": "OUTCOME_UNKNOWN: bridge poll timed out"},
+            {"returncode": 124, "stderr": "timed out after 300s"},
+            {"returncode": 1, "stderr": "OUTCOME_UNKNOWN: poll interrupted"},
+        ):
+            self.assertTrue(gate._is_transient_dispatch_result(transient_res), f"Expected transient: {transient_res}")
+
+        # Exhausted inner OUTCOME_UNKNOWN retries, fatal auth/protocol bugs, and rc==0 non-OUTCOME_UNKNOWN are Fail-Closed.
+        for non_transient_res in (
+            {"returncode": 0, "validation_ok": False, "validation_reason": "OUTCOME_UNKNOWN", "stderr": "HTTP 401 Unauthorized"},
+            {"returncode": 0, "validation_ok": False, "validation_reason": "Dispatcher OUTCOME_UNKNOWN after 2 attempts"},
+            {"returncode": 0, "validation_ok": False, "validation_reason": "invalid_verdict"},
+            {"returncode": 124, "stderr": "HTTP 401 Unauthorized"},
+            {"returncode": 124, "stderr": "Dispatcher OUTCOME_UNKNOWN after 2 attempts"},
+            {"returncode": 1, "stderr": "Dispatcher OUTCOME_UNKNOWN after 2 attempts"},
+            {"returncode": 1, "stderr": "so-mcp dispatch failed after 3 attempt(s) due to OUTCOME_UNKNOWN"},
+        ):
+            self.assertFalse(gate._is_transient_dispatch_result(non_transient_res), f"Expected non-transient: {non_transient_res}")
+
+        # End-to-end _default_run_owner_review honors the same contract: unexhausted -> TransientOwnerReviewError, fatal/protocol -> ProtocolBugError.
+        pr = _make_pr(9401, head_sha=HEAD_SHA_1)
+        ok_proc = types.SimpleNamespace(returncode=0, stdout=f"{MAIN_SHA}\n", stderr="")
+        fake_plan = {"prompts": {"owner_A": {"owner": "A", "prompt": "review"}}}
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            with mock.patch.object(gate, "managed_repo_lock", return_value=contextlib.nullcontext()), \
+                 mock.patch.object(gate, "build_github_git_env", return_value={}), \
+                 mock.patch.object(gate.subprocess, "run", return_value=ok_proc), \
+                 mock.patch.object(gate, "_gh_api_paginate_list", return_value=[{"filename": "src/a.py"}]), \
+                 mock.patch.object(gate.pr_preflight_cli, "build_preflight_plan", return_value=fake_plan):
+                with mock.patch.object(gate.pr_preflight_cli, "dispatch_preflight_prompts", return_value={"owner_A": {"returncode": 0, "validation_ok": False, "validation_reason": "OUTCOME_UNKNOWN"}}):
+                    with self.assertRaises(gate.TransientOwnerReviewError):
+                        gate._default_run_owner_review("oahcom/AiMemoryBrainArchitecture", pr, eval_cmd="echo ok", repo_root=td_path)
+                with mock.patch.object(gate.pr_preflight_cli, "dispatch_preflight_prompts", return_value={"owner_A": {"returncode": 0, "validation_ok": False, "validation_reason": "OUTCOME_UNKNOWN", "stderr": "HTTP 401 Unauthorized"}}):
+                    with self.assertRaises(gate.OwnerReviewProtocolBugError):
+                        gate._default_run_owner_review("oahcom/AiMemoryBrainArchitecture", pr, eval_cmd="echo ok", repo_root=td_path)
+
+    def test_r4_p2_01_slow_drip_http_503_error_body_aborts_at_wall_clock_deadline(self) -> None:
+        """R4 P2-01: Slow-drip HTTP 503 error body MUST abort at deadline_monotonic over real loopback."""
+        stop_drip = threading.Event()
+
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: object) -> None:
+                return
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length") or "0")
+                if length:
+                    self.rfile.read(length)
+                if self.path == "/fast503/send":
+                    body = b'{"ok":false,"errorCode":"GEMINI_CLIENTS_BUSY"}'
+                    self.send_response(503)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(503)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", "500")
+                self.end_headers()
+                for _ in range(60):
+                    if stop_drip.is_set():
+                        break
+                    try:
+                        self.wfile.write(b"x")
+                        self.wfile.flush()
+                    except OSError:
+                        break
+                    time.sleep(0.05)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            t0 = time.monotonic()
+            with self.assertRaises(TimeoutError):
+                gemini_receipts.post_gemini_bridge_send(
+                    f"http://127.0.0.1:{port}",
+                    prompt="slow 503 test",
+                    timeout_ms=5000,
+                    deadline_monotonic=t0 + 0.35,
+                )
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 1.2, f"Slow-drip HTTP 503 error body overshot deadline: {elapsed:.2f}s")
+
+            # Fast HTTP 503 still raises HTTPError with cached body intact for failover classification.
+            with self.assertRaises(urllib.error.HTTPError) as ctx_503:
+                gemini_receipts.post_gemini_bridge_send(
+                    f"http://127.0.0.1:{port}/fast503",
+                    prompt="fast 503 test",
+                    timeout_ms=5000,
+                    deadline_monotonic=time.monotonic() + 2.0,
+                )
+            self.assertTrue(gemini_receipts._is_gemini_clients_busy_error(ctx_503.exception))
+        finally:
+            stop_drip.set()
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=2.0)
+
+    def test_r4_p2_02_set_response_socket_timeout_fail_closed_when_fp_present(self) -> None:
+        """R4 P2-02: _set_response_socket_timeout MUST Fail-Closed with TimeoutError if fp exists but socket timeout fails."""
+        # 1) Valid socket -> True
+        seen: list[float] = []
+        ok_sock = types.SimpleNamespace(settimeout=lambda v: seen.append(v))
+        ok_resp = types.SimpleNamespace(fp=types.SimpleNamespace(raw=types.SimpleNamespace(_sock=ok_sock)))
+        self.assertTrue(gemini_receipts._set_response_socket_timeout(ok_resp, 1.5))
+        self.assertEqual(seen, [1.5])
+
+        # 2) fp present, _sock.settimeout raises OSError -> Fail-Closed TimeoutError & never calls read()
+        read_called: list[int] = []
+        def _bad_settimeout(_v: float) -> None:
+            raise OSError("bad file descriptor")
+        bad_sock_resp = types.SimpleNamespace(
+            fp=types.SimpleNamespace(raw=types.SimpleNamespace(_sock=types.SimpleNamespace(settimeout=_bad_settimeout))),
+            read=lambda *_a: (read_called.append(1), b"never")[1],
+            close=lambda: None,
+        )
+        with self.assertRaises(TimeoutError):
+            gemini_receipts._set_response_socket_timeout(bad_sock_resp, 1.0)
+        with self.assertRaises(TimeoutError):
+            gemini_receipts._read_response_with_deadline(bad_sock_resp, deadline_monotonic=time.monotonic() + 5.0, clock_fn=time.monotonic)
+        self.assertEqual(read_called, [])
+
+        # 3) fp present, missing _sock -> Fail-Closed TimeoutError & never calls read()
+        no_sock_resp = types.SimpleNamespace(
+            fp=object(),
+            read=lambda *_a: (read_called.append(2), b"never")[1],
+            close=lambda: None,
+        )
+        with self.assertRaises(TimeoutError):
+            gemini_receipts._set_response_socket_timeout(no_sock_resp, 1.0)
+        with self.assertRaises(TimeoutError):
+            gemini_receipts._read_response_with_deadline(no_sock_resp, deadline_monotonic=time.monotonic() + 5.0, clock_fn=time.monotonic)
+        self.assertEqual(read_called, [])
+
+        # 4) Pure in-memory test fake without fp -> returns False and allows read
+        mem_resp = types.SimpleNamespace(read=lambda: b"ok", close=lambda: None)
+        self.assertFalse(gemini_receipts._set_response_socket_timeout(mem_resp, 1.0))
+        self.assertEqual(
+            gemini_receipts._read_response_with_deadline(mem_resp, deadline_monotonic=time.monotonic() + 5.0, clock_fn=time.monotonic),
+            b"ok",
+        )
+
+    def test_r4_p2_03_concurrent_path_rechecks_admission_budget_after_get_comments(self) -> None:
+        """R4 P2-03: Concurrent scan re-checks cycle_deadline after get_comments_fn and never reserves an attempt."""
+        with tempfile.TemporaryDirectory() as td:
+            attempt_state = Path(td) / "pr_owner_gate_attempts.json"
+            now = [1000.0]
+            comment_fetches: list[int] = []
+            review_calls: list[int] = []
+            stderr_buf = io.StringIO()
+
+            def _slow_comments(_repo: str, _pr_num: int) -> list[dict[str, object]]:
+                comment_fetches.append(_pr_num)
+                now[0] = 1015.0  # crosses cycle_deadline (1000.0 + 10.0)
+                return []
+
+            with mock.patch("sys.stderr", stderr_buf):
+                actions = gate.scan_release_prs_for_owner_gate(
+                    "oahcom/AiMemoryBrainArchitecture",
+                    active_release_branch="release/2026-12-14",
+                    trusted_logins=["oahcom"],
+                    max_prs_per_cycle=4,
+                    max_concurrent_prs=2,
+                    time_budget_seconds=10.0,
+                    submit_stagger_seconds=0.0,
+                    clock_fn=lambda: now[0],
+                    attempt_state_path=attempt_state,
+                    list_prs_fn=lambda _r, _b: [_make_pr(9403, head_sha=HEAD_SHA_1)],
+                    get_comments_fn=_slow_comments,
+                    run_owner_review_fn=lambda _r, pr, **_k: (review_calls.append(int(pr["number"])), gate.OwnerReviewOutcome("passed", "ok"))[1],
+                    post_comment_fn=lambda *_a: None,
+                    rerun_pr_gate_fn=lambda *_a, **_k: 0,
+                )
+            self.assertEqual(comment_fetches, [9403])
+            self.assertEqual(review_calls, [])
+            self.assertEqual(actions, [])
+            self.assertFalse(attempt_state.exists(), "Attempt state must NOT be reserved when admission budget expires after comment fetch")
+            self.assertIn("time_budget_reached=True", stderr_buf.getvalue())
 
 
 if __name__ == "__main__":

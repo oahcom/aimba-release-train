@@ -74,7 +74,8 @@ _BENIGN_SHA_DRIFT_RE = re.compile(
     re.IGNORECASE,
 )
 _NON_TRANSIENT_DISPATCH_EXTRA_RE = re.compile(
-    r"(?:\boutcome_unknown\b|\brequest_changes\b|\bmissing/empty\s+baseline\s+digest\b"
+    r"(?:\boutcome_unknown\s+after\s+\d+\s+attempts?\b|\bafter\s+\d+\s+attempt(?:\(s\)|s)?\s+due\s+to\s+outcome_unknown\b"
+    r"|\brequest_changes\b|\bmissing/empty\s+baseline\s+digest\b"
     r"|\binvalid\s+baseline\s+digest\s+json\b|\binvalid\s+aimba_baseline_max_age_seconds\b"
     r"|\bcorrupt\b|\bbad\s+credentials\b|\bresource\s+not\s+accessible\b)",
     re.IGNORECASE,
@@ -186,10 +187,6 @@ class _SubmitStaggerGate:
 
 def is_transient_dispatch_result(res: Mapping[str, Any]) -> bool:
     rc = res.get("returncode")
-    if isinstance(rc, int) and not isinstance(rc, bool) and rc == 0:
-        if res.get("validation_ok"):
-            return False
-        return re.search(r"outcome_unknown", str(res.get("validation_reason") or ""), re.IGNORECASE) is not None
     stderr = str(res.get("stderr") or "")
     stdout = str(res.get("stdout") or "")
     reason = str(res.get("validation_reason") or "")
@@ -199,7 +196,18 @@ def is_transient_dispatch_result(res: Mapping[str, Any]) -> bool:
     verdict = str(res.get("verdict") or "").strip().upper()
     if verdict in ("REJECT", "REQUEST_CHANGES"):
         return False
+    is_fatal = bool(
+        combined and (
+            _OWNER_NON_TRANSIENT_ERROR_RE.search(combined)
+            or _EXPLICIT_NON_RETRYABLE_RE.search(combined)
+            or _NON_TRANSIENT_DISPATCH_EXTRA_RE.search(combined)
+        )
+    )
     if isinstance(rc, int) and not isinstance(rc, bool):
+        if rc == 0:
+            if res.get("validation_ok") or is_fatal:
+                return False
+            return re.search(r"\boutcome_unknown\b", reason, re.IGNORECASE) is not None
         if rc in (4, 6):
             return False
         if rc == 5:
@@ -215,14 +223,8 @@ def is_transient_dispatch_result(res: Mapping[str, Any]) -> bool:
                 and _NON_TRANSIENT_DISPATCH_EXTRA_RE.search(drift_combined) is None
             )
         if rc == 124:
-            return _OWNER_NON_TRANSIENT_ERROR_RE.search(combined) is None and _NON_TRANSIENT_DISPATCH_EXTRA_RE.search(combined) is None
-    if not combined:
-        return False
-    if (
-        _OWNER_NON_TRANSIENT_ERROR_RE.search(combined)
-        or _EXPLICIT_NON_RETRYABLE_RE.search(combined)
-        or _NON_TRANSIENT_DISPATCH_EXTRA_RE.search(combined)
-    ):
+            return not is_fatal
+    if not combined or is_fatal:
         return False
     if _STRUCTURED_SO_MCP_CODE_RE.search(combined):
         return _EXPLICIT_RETRYABLE_TRUE_RE.search(combined) is not None
