@@ -10,7 +10,7 @@ import sys
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 _CI_DIR = str(Path(__file__).resolve().parent)
 if _CI_DIR not in sys.path:
@@ -43,6 +43,7 @@ from release_train_selection_replay import (
     _verify_integrated_pr_evidence,
     _verify_partial_batch_boundary,
 )
+from _release_train_integrated_conflict_guard import invoke_eject_replay_failures
 
 REQUIRED_CHECKS: Tuple[str, ...] = (
     "BMCP conformance suite (hard gate)",
@@ -406,8 +407,7 @@ def _initialize_and_top_up_staging_branch(
     commit_shas_count: int, verified_integrated: List[Dict[str, Any]], unverified_integrated: Sequence[Dict[str, Any]],
     isolated_unverified: Sequence[Dict[str, Any]], effective_max: int, isolate_unverified: bool,
     ejected: List[Dict[str, Any]], batch_state: Optional[Dict[str, Any]], run_audit_fn: Callable[[Sequence[str]], Any],
-    initialize_staging_branch_fn: Callable[..., Any], eject_replay_failures_fn: Callable[..., Any],
-    lock_file: Optional[Union[str, Path]] = None,
+    initialize_staging_branch_fn: Callable[..., Any], eject_replay_failures_fn: Callable[..., Any], lock_file: Any = None,
 ) -> Tuple[str, List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Initialize staging branch from verified integrated commits, top up slots on replay ejections, and eject failures."""
     skipped_bridge = len(verified_integrated) < commit_shas_count or bool(already_replayed_shas)
@@ -440,17 +440,7 @@ def _initialize_and_top_up_staging_branch(
     elif replay_ejections and batch_state is not None:
         batch_state["partial_batch"] = True
         batch_state["has_isolated_commits"] = True
-    eject_kwargs: Dict[str, Any] = {}
-    try:
-        eject_sig = inspect.signature(eject_replay_failures_fn)
-        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in eject_sig.parameters.values())
-        if has_var_kw or "main_sha" in eject_sig.parameters:
-            eject_kwargs["main_sha"] = main_sha
-        if lock_file is not None and (has_var_kw or "lock_file" in eject_sig.parameters):
-            eject_kwargs["lock_file"] = lock_file
-    except (TypeError, ValueError):
-        pass
-    eject_replay_failures_fn(gh, replay_ejections, today_branch, **eject_kwargs)
+    invoke_eject_replay_failures(eject_replay_failures_fn, gh, replay_ejections, today_branch, main_sha=main_sha, lock_file=lock_file)
     ejected.extend(replay_ejections)
     return integration_base_sha, replayed_integrated, replay_ejections
 
@@ -509,10 +499,8 @@ def audit_and_replay_integration_branch(
     max_commits: int = 0,
     batch_state: Optional[Dict[str, Any]] = None,
     integrated_commit_shas_out: Optional[Dict[int, str]] = None,
-    isolate_unverified: bool = False,
-    defer_ci_to_promotion: bool = False,
-    has_candidate_prs: bool = False,
-    lock_file: Optional[Union[str, Path]] = None,
+    isolate_unverified: bool = False, defer_ci_to_promotion: bool = False,
+    has_candidate_prs: bool = False, lock_file: Any = None,
 ) -> Tuple[str, List[CandidatePR]]:
     """Audit pre-integrated commits on today_branch and replay verified ones onto staging_branch."""
     integration_ref = f"refs/remotes/origin/{today_branch}"
@@ -598,8 +586,7 @@ def audit_and_replay_integration_branch(
         verified_integrated=verified_integrated, unverified_integrated=unverified_integrated,
         isolated_unverified=isolated_unverified, effective_max=effective_max, isolate_unverified=isolate_unverified,
         ejected=ejected, batch_state=batch_state, run_audit_fn=run_audit,
-        initialize_staging_branch_fn=initialize_staging_branch_fn, eject_replay_failures_fn=eject_replay_failures_fn,
-        lock_file=lock_file,
+        initialize_staging_branch_fn=initialize_staging_branch_fn, eject_replay_failures_fn=eject_replay_failures_fn, lock_file=lock_file,
     )
     integrated_prs = _finalize_replayed_batch(
         gh, repo, today_branch, integration_base_sha, replayed_integrated, isolated_unverified, replay_ejections,

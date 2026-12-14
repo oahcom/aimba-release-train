@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import os
 import sys
@@ -41,6 +42,28 @@ def _invoke_integrated_eject(eject_fn: Callable[..., Any], pr_number: int, reaso
         eject_fn(pr_number, reason_text, is_integrated=True)
     except TypeError:
         eject_fn(pr_number, reason_text)
+
+
+def invoke_eject_replay_failures(
+    eject_replay_failures_fn: Callable[..., Any],
+    gh: Any,
+    replay_ejections: Any,
+    today_branch: str,
+    *,
+    main_sha: str = "",
+    lock_file: Optional[Union[str, Path]] = None,
+) -> None:
+    kwargs: Dict[str, Any] = {}
+    try:
+        sig = inspect.signature(eject_replay_failures_fn)
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        if has_var_kw or "main_sha" in sig.parameters:
+            kwargs["main_sha"] = main_sha
+        if lock_file is not None and (has_var_kw or "lock_file" in sig.parameters):
+            kwargs["lock_file"] = lock_file
+    except (TypeError, ValueError):
+        pass
+    eject_replay_failures_fn(gh, replay_ejections, today_branch, **kwargs)
 
 
 def _conflict_detail_fingerprint(raw_reason: Any) -> str:
