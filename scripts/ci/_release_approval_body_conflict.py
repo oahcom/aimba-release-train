@@ -336,7 +336,9 @@ _MULTILINE_DENY_PHRASE_RE = re.compile(
     rf"|request[ \t]*\n[ \t]*changes"
     rf"|do[ \t\n]+not[ \t]*\n[ \t]*merge"
     rf"|do[ \t]*\n[ \t]*not[ \t\n]+merge)\b{_EN_EXPLICIT_REJECT_TAIL_RE}"
-    rf"|不[ \t\n]*予[ \t\n]*批[ \t\n]*准|不[ \t\n]*能[ \t\n]*批[ \t\n]*准|不[ \t\n]*予[ \t\n]*通[ \t\n]*过|拒[ \t\n]*绝[ \t\n]*合[ \t\n]*入|驳[ \t\n]*回[ \t\n]*发[ \t\n]*布"
+    rf"|不(?=[ \t]*\n|[ \t]*[予能][ \t]*\n|[ \t]*[予能][ \t]*[批通][ \t]*\n)(?:[ \t\n]*予[ \t\n]*批[ \t\n]*准|[ \t\n]*能[ \t\n]*批[ \t\n]*准|[ \t\n]*予[ \t\n]*通[ \t\n]*过)"
+    rf"|拒(?=[ \t]*\n|[ \t]*绝[ \t]*\n|[ \t]*绝[ \t]*合[ \t]*\n)[ \t\n]*绝[ \t\n]*合[ \t\n]*入"
+    rf"|驳(?=[ \t]*\n|[ \t]*回[ \t]*\n|[ \t]*回[ \t]*发[ \t]*\n)[ \t\n]*回[ \t\n]*发[ \t\n]*布"
     rf"|(?:^[ \t#>*+\-]*|(?<=[\"'=]))(?:final[ \t_\-*`~]+verdict|verdict|decision|status|conclusion|outcome|recommendation|最终裁决|裁决|结论)[ \t]*[:：][ \t]*\n[ \t]*{_CONFLICT_TOKENS_PAT}\b"
     rf"|(?<=[\"'=])(?:cannot|can['’]t|do[ \t\n]+not|don['’]t|unable[ \t\n]+to)[ \t\n]+approve\b"
     rf"|(?<=[\"'=])(?:not[ \t]*\n[ \t]*approved|changes[ \t]*\n[ \t]*requested|request[ \t]*\n[ \t]*changes|do[ \t\n]+not[ \t\n]+merge)\b)",
