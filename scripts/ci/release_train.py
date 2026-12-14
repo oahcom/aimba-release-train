@@ -97,6 +97,7 @@ from release_train_integration import (
     fetch_release_branch,
     initialize_staging_branch,
     retarget_open_prs,
+    retarget_rollover_open_prs,
     should_keep_release_branch_locked,
     sync_release_branch_to_main,
 )

@@ -1,6 +1,8 @@
 """Private release-branch sync, staging, and PR lifecycle helpers for release_train_integration."""
 from __future__ import annotations
 
+from datetime import timedelta
+import inspect
 from pathlib import Path
 import sys
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
@@ -23,6 +25,7 @@ except ImportError:  # pragma: no cover
     )
 
 from release_train_git_utils import replay_verified_commits
+from release_train_signal_guard import RunCancelledError
 
 
 def fetch_release_branch(
@@ -181,7 +184,13 @@ def sync_release_branch_to_main(
     )
 
 
-def retarget_open_prs(gh: Any, old_base: str, new_base: str) -> List[int]:
+def retarget_open_prs(
+    gh: Any,
+    old_base: str,
+    new_base: str,
+    *,
+    failures: Optional[List[Dict[str, Any]]] = None,
+) -> List[int]:
     """Retarget every remaining open PR from one base branch to another."""
     if old_base == new_base:
         return []
@@ -189,9 +198,208 @@ def retarget_open_prs(gh: Any, old_base: str, new_base: str) -> List[int]:
     retargeted: List[int] = []
     for pr in prs:
         number = int(pr["number"] if isinstance(pr, Mapping) else pr)
-        gh.retarget_pr_base(number, new_base)
-        retargeted.append(number)
+        if failures is None:
+            gh.retarget_pr_base(number, new_base)
+            retargeted.append(number)
+        else:
+            try:
+                gh.retarget_pr_base(number, new_base)
+                retargeted.append(number)
+            except RunCancelledError:
+                raise
+            except Exception as exc:
+                failures.append({"number": number, "error": f"{type(exc).__name__}: {exc}"})
     return retargeted
+
+
+def _rollover_audit_log(
+    status: str,
+    *,
+    old_base: Optional[str],
+    new_base: str,
+    retargeted: Sequence[int] = (),
+    failed: Sequence[Mapping[str, Any]] = (),
+    checked_bases: Sequence[str] = (),
+    refused_bases: Sequence[Mapping[str, Any]] = (),
+    reason: Optional[str] = None,
+) -> Dict[str, Any]:
+    record: Dict[str, Any] = {
+        "event": "rollover_retarget",
+        "status": status,
+        "old_base": old_base,
+        "new_base": new_base,
+        "checked_bases": list(checked_bases),
+        "retargeted_count": len(retargeted),
+        "failed_count": len(failed),
+        "refused_count": len(refused_bases),
+        "reason": reason or status,
+    }
+    print(
+        f"[release-train] rollover_retarget status={status} old_base={old_base} "
+        f"new_base={new_base} checked_bases={len(checked_bases)} "
+        f"retargeted_count={len(retargeted)} failed_count={len(failed)} "
+        f"refused_count={len(refused_bases)} reason={record['reason']}"
+        + (f" failures={list(failed)!r}" if failed else ""),
+        file=sys.stderr,
+    )
+    return record
+
+
+def _discover_older_release_bases(gh: Any, today_date: Any, yesterday_branch: str) -> List[str]:
+    candidates: Dict[Any, str] = {today_date - timedelta(days=1): yesterday_branch}
+    list_diag = getattr(gh, "list_open_prs_for_diagnostics", None)
+    if callable(list_diag):
+        for pr in list_diag() or ():
+            if not isinstance(pr, Mapping):
+                continue
+            base = str(pr.get("baseRefName") or "").strip()
+            parsed = _int_helpers._parse_release_branch_date(base)
+            if parsed is not None and parsed < today_date:
+                candidates[parsed] = base
+    list_branches = getattr(gh, "list_release_branches", None)
+    if callable(list_branches):
+        for branch in list_branches() or ():
+            base = str(branch or "").strip()
+            parsed = _int_helpers._parse_release_branch_date(base)
+            if parsed is not None and parsed < today_date:
+                candidates[parsed] = base
+    return [candidates[d] for d in sorted(candidates)]
+
+
+def retarget_rollover_open_prs(
+    gh: Any,
+    today_branch: str,
+    *,
+    dry_run: bool = False,
+    retarget_fn: Optional[Callable[..., List[int]]] = None,
+) -> Dict[str, Any]:
+    """Fail-closed midnight rollover retargeting from older release branches to today_branch.
+
+    Scans yesterday's branch plus any older ``release/YYYY-MM-DD`` branches with open PRs
+    (cross-CST-day carryover retry loop) when each candidate exists AND is an ancestor of (or identical
+    to) ``today_branch`` (``ahead_by == 0`` and status in ``{"identical", "behind", ""}``).
+    Never retargets from a branch that has unmerged commits not in ``today_branch``.
+    """
+    today_date = _int_helpers._parse_release_branch_date(today_branch)
+    if today_date is None:
+        audit = _rollover_audit_log("skipped_invalid_branch", old_base=None, new_base=today_branch, reason="invalid_today_branch")
+        return {"status": "skipped_invalid_branch", "old_base": None, "new_base": today_branch, "checked_bases": [], "retargeted": [], "failed": [], "audit": audit}
+    yesterday_branch = f"release/{(today_date - timedelta(days=1)).isoformat()}"
+    if not callable(getattr(gh, "branch_exists", None)) or not callable(getattr(gh, "compare_branches", None)):
+        audit = _rollover_audit_log("skipped_unsupported_client", old_base=yesterday_branch, new_base=today_branch, reason="unsupported_client")
+        return {
+            "status": "skipped_unsupported_client",
+            "old_base": yesterday_branch,
+            "new_base": today_branch,
+            "checked_bases": [],
+            "retargeted": [],
+            "failed": [],
+            "audit": audit,
+        }
+    if not gh.branch_exists(today_branch):
+        audit = _rollover_audit_log("skipped_today_missing", old_base=yesterday_branch, new_base=today_branch, reason="today_branch_missing")
+        return {"status": "skipped_today_missing", "old_base": yesterday_branch, "new_base": today_branch, "checked_bases": [], "retargeted": [], "failed": [], "audit": audit}
+    candidate_bases = _discover_older_release_bases(gh, today_date, yesterday_branch)
+    existing_bases = [base for base in candidate_bases if gh.branch_exists(base)]
+    if not existing_bases:
+        audit = _rollover_audit_log("skipped_yesterday_missing", old_base=yesterday_branch, new_base=today_branch, reason="yesterday_branch_missing")
+        return {"status": "skipped_yesterday_missing", "old_base": yesterday_branch, "new_base": today_branch, "checked_bases": [], "retargeted": [], "failed": [], "audit": audit}
+    eligible_bases: List[Tuple[str, str]] = []
+    refused_bases: List[Dict[str, Any]] = []
+    for old_base in existing_bases:
+        cmp = gh.compare_branches(today_branch, old_base)
+        ahead_by = cmp.get("ahead_by") if isinstance(cmp, Mapping) else None
+        cmp_status = str(cmp.get("status") or "").strip().lower() if isinstance(cmp, Mapping) else ""
+        if isinstance(ahead_by, bool) or not isinstance(ahead_by, int) or ahead_by < 0:
+            raise RuntimeError(
+                f"Fail-Closed: compare_branches({today_branch!r}, {old_base!r}) returned invalid ahead_by={ahead_by!r}"
+            )
+        if ahead_by > 0 or (cmp_status and cmp_status not in ("identical", "behind")):
+            print(
+                f"[release-train] rollover_retarget_refused old_base={old_base} new_base={today_branch} "
+                f"compare_status={cmp_status or 'unknown'} ahead_by={ahead_by}",
+                file=sys.stderr,
+            )
+            refused_bases.append({"old_base": old_base, "ahead_by": ahead_by, "compare_status": cmp_status or "unknown"})
+            continue
+        eligible_bases.append((old_base, cmp_status or "ancestor"))
+    primary_old_base = yesterday_branch if yesterday_branch in existing_bases else existing_bases[0]
+    if not eligible_bases:
+        first_refused = refused_bases[0]
+        audit = _rollover_audit_log(
+            "refused_not_ancestor",
+            old_base=first_refused["old_base"],
+            new_base=today_branch,
+            checked_bases=existing_bases,
+            refused_bases=refused_bases,
+            reason=f"not_ancestor:{first_refused['compare_status']}",
+        )
+        return {
+            "status": "refused_not_ancestor",
+            "old_base": first_refused["old_base"],
+            "new_base": today_branch,
+            "ahead_by": first_refused["ahead_by"],
+            "compare_status": first_refused["compare_status"],
+            "checked_bases": existing_bases,
+            "refused_bases": refused_bases,
+            "retargeted": [],
+            "failed": [],
+            "audit": audit,
+        }
+    if dry_run or bool(getattr(gh, "dry_run", False)):
+        audit = _rollover_audit_log("dry_run", old_base=primary_old_base, new_base=today_branch, checked_bases=existing_bases, refused_bases=refused_bases, reason="dry_run")
+        return {
+            "status": "dry_run",
+            "old_base": primary_old_base,
+            "new_base": today_branch,
+            "ahead_by": 0,
+            "compare_status": eligible_bases[0][1],
+            "checked_bases": existing_bases,
+            "refused_bases": refused_bases,
+            "retargeted": [],
+            "failed": [],
+            "audit": audit,
+        }
+    retargeted: List[int] = []
+    seen_retargeted: set[int] = set()
+    failures: List[Dict[str, Any]] = []
+    fn = retarget_open_prs if retarget_fn is None else retarget_fn
+    params = inspect.signature(fn).parameters
+    accepts_failures = "failures" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    for old_base, _cmp_status in eligible_bases:
+        base_failures: List[Dict[str, Any]] = []
+        base_retargeted = list(fn(gh, old_base, today_branch, failures=base_failures)) if accepts_failures else list(fn(gh, old_base, today_branch))
+        for num in base_retargeted:
+            if num not in seen_retargeted:
+                seen_retargeted.add(num)
+                retargeted.append(num)
+        for item in base_failures:
+            entry = dict(item)
+            entry.setdefault("old_base", old_base)
+            failures.append(entry)
+    status = "partial_failure" if failures else ("retargeted" if retargeted else ("refused_not_ancestor" if refused_bases else "no_open_prs"))
+    audit = _rollover_audit_log(
+        status,
+        old_base=primary_old_base,
+        new_base=today_branch,
+        retargeted=retargeted,
+        failed=failures,
+        checked_bases=existing_bases,
+        refused_bases=refused_bases,
+        reason=status,
+    )
+    return {
+        "status": status,
+        "old_base": primary_old_base,
+        "new_base": today_branch,
+        "ahead_by": 0,
+        "compare_status": eligible_bases[0][1],
+        "checked_bases": existing_bases,
+        "refused_bases": refused_bases,
+        "retargeted": retargeted,
+        "failed": failures,
+        "audit": audit,
+    }
 
 
 def eject_replay_failures(

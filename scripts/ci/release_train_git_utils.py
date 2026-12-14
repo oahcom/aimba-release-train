@@ -17,9 +17,17 @@ sys.modules.setdefault("release_train_git_utils", sys.modules[__name__])
 sys.modules.setdefault("scripts.ci.release_train_git_utils", sys.modules[__name__])
 
 try:
-    from scripts.ci.release_train_signal_guard import get_active_signal_guard, run_cancellable_subprocess
+    from scripts.ci.release_train_signal_guard import (
+        RunCancelledError,
+        get_active_signal_guard,
+        run_cancellable_subprocess,
+    )
 except ImportError:  # pragma: no cover
-    from release_train_signal_guard import get_active_signal_guard, run_cancellable_subprocess  # type: ignore[no-redef]
+    from release_train_signal_guard import (  # type: ignore[no-redef]
+        RunCancelledError,
+        get_active_signal_guard,
+        run_cancellable_subprocess,
+    )
 
 _ORIG_SUBPROCESS_RUN = subprocess.run
 _SAFE_GIT_CONFIG_FLAGS: Tuple[str, ...] = (
@@ -51,7 +59,13 @@ def _require_hex40(value: str, label: str) -> str:
     return clean
 
 
-def _run_git(repo_dir: str, args: Sequence[str], *, timeout: int = 120) -> subprocess.CompletedProcess[str]:
+def _run_git(
+    repo_dir: str,
+    args: Sequence[str],
+    *,
+    timeout: int = 120,
+    allow_during_cleanup: bool = False,
+) -> subprocess.CompletedProcess[str]:
     argv = ["git", *_SAFE_GIT_CONFIG_FLAGS, *args]
     guard = get_active_signal_guard()
     if guard is not None and subprocess.run is _ORIG_SUBPROCESS_RUN:
@@ -60,6 +74,7 @@ def _run_git(repo_dir: str, args: Sequence[str], *, timeout: int = 120) -> subpr
             cwd=repo_dir,
             timeout=timeout,
             guard=guard,
+            allow_during_cleanup=allow_during_cleanup,
         )
     return subprocess.run(
         argv,
@@ -836,3 +851,77 @@ def replay_verified_commits(
             convergence_ref, base_head, base_had_conflict, base_conflict_set, replayed, ejected, run_git
         )
     return replayed, ejected
+
+
+def _run_git_cleanup(repo_dir: str, args: Sequence[str]) -> subprocess.CompletedProcess[str]:
+    """Run a teardown git command bounded by the active signal guard cleanup budget."""
+    try:
+        return _run_git(repo_dir, args, allow_during_cleanup=True)
+    except TypeError as type_exc:
+        if "allow_during_cleanup" not in str(type_exc):
+            raise
+        return _run_git(repo_dir, args)
+
+
+def _rollback_staging_on_error(
+    repo_dir: str,
+    staging_branch: str,
+    branch_ref: str,
+    clean_base: str,
+) -> None:
+    """Reset temporary staging branch back to clean_base if it exists during exception unwinding."""
+    try:
+        branch_state = _run_git_cleanup(repo_dir, ["show-ref", "--verify", "--quiet", branch_ref])
+        if branch_state.returncode == 0:
+            co = _run_git_cleanup(repo_dir, ["checkout", "-B", staging_branch, clean_base])
+            if co.returncode != 0:
+                raise RuntimeError(
+                    f"Fail-Closed: cannot checkout {staging_branch} at {clean_base[:12]}: {co.stderr.strip()}"
+                )
+            rst = _run_git_cleanup(repo_dir, ["reset", "--hard", clean_base])
+            if rst.returncode != 0:
+                raise RuntimeError(
+                    f"Fail-Closed: cannot reset {staging_branch} to {clean_base[:12]}: {rst.stderr.strip()}"
+                )
+        elif branch_state.returncode != 1:
+            raise RuntimeError(f"Fail-Closed: cannot inspect temporary staging branch {staging_branch}")
+    except RunCancelledError as exc:
+        print(
+            f"WARNING: staging rollback interrupted by exhausted cleanup budget for {staging_branch}: {exc}",
+            file=sys.stderr,
+        )
+
+
+def _restore_checkout_and_delete_staging(
+    repo_dir: str,
+    staging_branch: str,
+    branch_ref: str,
+    original_ref: str,
+    original_sha: str,
+) -> None:
+    """Restore original git checkout and delete the temporary staging branch."""
+    try:
+        restore = _run_git_cleanup(
+            repo_dir,
+            ["checkout", "-f", original_ref] if original_ref else ["checkout", "-f", "--detach", original_sha],
+        )
+        if restore.returncode != 0:
+            raise RuntimeError(
+                f"Fail-Closed: cannot restore checkout after staging: {restore.stderr.strip()}"
+            )
+        branch_state = _run_git_cleanup(repo_dir, ["show-ref", "--verify", "--quiet", branch_ref])
+        if branch_state.returncode == 0:
+            deleted = _run_git_cleanup(repo_dir, ["branch", "-D", staging_branch])
+            if deleted.returncode != 0:
+                raise RuntimeError(
+                    f"Fail-Closed: cannot clean temporary staging branch {staging_branch}: {deleted.stderr.strip()}"
+                )
+        elif branch_state.returncode != 1:
+            raise RuntimeError(
+                f"Fail-Closed: cannot inspect temporary staging branch {staging_branch}: {branch_state.stderr.strip()}"
+            )
+    except RunCancelledError as exc:
+        print(
+            f"WARNING: staging teardown interrupted by exhausted cleanup budget for {staging_branch}: {exc}",
+            file=sys.stderr,
+        )

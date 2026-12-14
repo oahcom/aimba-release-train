@@ -23,6 +23,11 @@ from release_train_owner_rejection import (
     isolate_and_replay_remaining_prs,
     validate_rejection_decision,
 )
+from release_train_git_utils import (
+    _restore_checkout_and_delete_staging,
+    _rollback_staging_on_error,
+    _run_git_cleanup,
+)
 from release_train_selection import bisect_batch
 try:
     from scripts.ci._release_train_parallel_split import SpeculativeState, run_parallel_disjoint_splits
@@ -93,8 +98,18 @@ def _can_fast_forward_prefix(
     return tip_sha if actual == normalized else None
 
 
-def _checkout_reset_staging(repo_dir: str, staging_branch: str, target_sha: str) -> None:
-    co = _run_git(repo_dir, ["checkout", "-B", staging_branch, target_sha])
+def _checkout_reset_staging(
+    repo_dir: str,
+    staging_branch: str,
+    target_sha: str,
+    *,
+    allow_during_cleanup: bool = False,
+) -> None:
+    co = (
+        _run_git_cleanup(repo_dir, ["checkout", "-B", staging_branch, target_sha])
+        if allow_during_cleanup
+        else _run_git(repo_dir, ["checkout", "-B", staging_branch, target_sha])
+    )
     if co.returncode != 0:
         raise RuntimeError(
             f"Fail-Closed: cannot checkout {staging_branch} at {target_sha[:12]}: {co.stderr.strip()}"
@@ -574,49 +589,6 @@ def _run_chunk_bisect_and_verify(
             + ("; ".join(comb_reasons) or "unknown error")
         )
     return comb_sha, ok_items, ejected
-
-
-def _rollback_staging_on_error(
-    repo_dir: str,
-    staging_branch: str,
-    branch_ref: str,
-    clean_base: str,
-) -> None:
-    """Reset temporary staging branch back to clean_base if it exists during exception unwinding."""
-    branch_state = _run_git(repo_dir, ["show-ref", "--verify", "--quiet", branch_ref])
-    if branch_state.returncode == 0:
-        _checkout_reset_staging(repo_dir, staging_branch, clean_base)
-    elif branch_state.returncode != 1:
-        raise RuntimeError(f"Fail-Closed: cannot inspect temporary staging branch {staging_branch}")
-
-
-def _restore_checkout_and_delete_staging(
-    repo_dir: str,
-    staging_branch: str,
-    branch_ref: str,
-    original_ref: str,
-    original_sha: str,
-) -> None:
-    """Restore original git checkout and delete the temporary staging branch."""
-    restore = _run_git(
-        repo_dir,
-        ["checkout", original_ref] if original_ref else ["checkout", "--detach", original_sha],
-    )
-    if restore.returncode != 0:
-        raise RuntimeError(
-            f"Fail-Closed: cannot restore checkout after staging: {restore.stderr.strip()}"
-        )
-    branch_state = _run_git(repo_dir, ["show-ref", "--verify", "--quiet", branch_ref])
-    if branch_state.returncode == 0:
-        deleted = _run_git(repo_dir, ["branch", "-D", staging_branch])
-        if deleted.returncode != 0:
-            raise RuntimeError(
-                f"Fail-Closed: cannot clean temporary staging branch {staging_branch}: {deleted.stderr.strip()}"
-            )
-    elif branch_state.returncode != 1:
-        raise RuntimeError(
-            f"Fail-Closed: cannot inspect temporary staging branch {staging_branch}: {branch_state.stderr.strip()}"
-        )
 
 
 def _record_owner_rejections(

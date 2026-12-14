@@ -367,17 +367,9 @@ def parse_bounded_int_env(
 
 
 try:
-    from scripts.ci.release_train_signal_guard import (
-        current_invocation_id,
-        resolve_scripts_sha,
-        signal_process_graceful,
-    )
+    from scripts.ci.release_train_signal_guard import RunCancelledError, current_invocation_id, resolve_scripts_sha, signal_process_graceful
 except ImportError:  # pragma: no cover
-    from release_train_signal_guard import (  # type: ignore[no-redef]
-        current_invocation_id,
-        resolve_scripts_sha,
-        signal_process_graceful,
-    )
+    from release_train_signal_guard import RunCancelledError, current_invocation_id, resolve_scripts_sha, signal_process_graceful  # type: ignore[no-redef]
 
 DEFAULT_TURBO_STOP_GRACE_SECONDS = 30.0
 TURBO_STOP_GRACE_SECONDS_ENV = "AIMBA_TURBO_STOP_GRACE_SECONDS"
@@ -719,6 +711,30 @@ def _reconcile_active_release_protection(
         return {"branch": active_release_branch, "status": "error", "error": safe_err}
 
 
+def _retarget_rollover_prs_if_needed(
+    repo: str, active_release_branch: str, *, dry_run: bool = False,
+    retarget_rollover_fn: Optional[Callable[[str, str], Any]] = None,
+) -> Any:
+    """Fail-closed rollover retarget from yesterday's release branch to active_release_branch."""
+    try:
+        if retarget_rollover_fn is not None:
+            return retarget_rollover_fn(repo, active_release_branch)
+        from scripts.ci.release_train_github import GitHubCLI
+        from scripts.ci.release_train_integration import retarget_rollover_open_prs
+
+        res = retarget_rollover_open_prs(GitHubCLI(repo, dry_run=dry_run), active_release_branch, dry_run=dry_run)
+        log_turbo_event("rollover_retarget", branch=active_release_branch, old_base=res.get("old_base"), status=res.get("status"), checked_bases=len(res.get("checked_bases") or ()), retargeted=len(res.get("retargeted") or ()), failed=len(res.get("failed") or ()), reason=(res.get("audit") or {}).get("reason") or res.get("status"))
+        return res
+    except RunCancelledError:
+        raise
+    except Exception as exc:
+        safe_err = _sanitize_error(exc)
+        log_turbo_event("rollover_retarget_error", branch=active_release_branch, error=type(exc).__name__)
+        msg = "gh_unauthenticated" if any(m in safe_err for m in ("GH_TOKEN", "gh auth login", "not logged into")) else safe_err
+        print(f"[turbo] WARNING: rollover PR retarget failed for {active_release_branch}: {msg}", file=sys.stderr)
+        return {"new_base": active_release_branch, "status": "error", "error": safe_err, "retargeted": [], "failed": []}
+
+
 def run_pre_cycle_governance_hooks(
     *, repo: str, cst_date: str, eval_cmd: str | None = None, repo_dir: Path | str | None = None,
     max_prs_per_cycle: int | None = None, time_budget_seconds: float | int | None = None,
@@ -728,6 +744,8 @@ def run_pre_cycle_governance_hooks(
     active_release_branch: Optional[str] = None,
     resolve_branch_fn: Optional[Callable[[str, str], str]] = None,
     reconcile_protection_fn: Optional[Callable[[str, str, Optional[Path]], Any]] = None,
+    retarget_rollover_fn: Optional[Callable[[str, str], Any]] = None,
+    allow_rollover_retarget: bool = True,
     auto_squash_merge: Optional[bool] = None,
     session_db: Path | str | None = None,
     session_verifier: Optional[Callable[[dict[str, str], str], tuple[bool, str]]] = None,
@@ -767,7 +785,7 @@ def run_pre_cycle_governance_hooks(
     sync_repo_dir: Optional[Path] = Path(repo_dir) if (repo_dir is not None and str(repo_dir).strip()) else None
     summary: dict[str, Any] = {
         "active_release_branch": active_release_branch, "main_sync": None, "owner_gate": None,
-        "release_protection": None,
+        "release_protection": None, "rollover_retarget": None,
         "main_sync_blocked": False, "main_sync_wait_mode": "none",
     }
 
@@ -838,6 +856,19 @@ def run_pre_cycle_governance_hooks(
             summary["release_protection"] = _reconcile_active_release_protection(
                 repo, active_release_branch, sync_repo_dir, dry_run=dry_run,
             )
+    if allow_rollover_retarget and not summary["main_sync_blocked"] and active_release_branch == fallback_branch and (
+        retarget_rollover_fn is not None
+        or (sync_repo_dir is not None and ((run_main_sync and main_sync_fn is None) or (run_owner_gate and owner_gate_fn is None)))
+    ):
+        rr_res = _retarget_rollover_prs_if_needed(
+            repo, active_release_branch, dry_run=dry_run, retarget_rollover_fn=retarget_rollover_fn,
+        )
+        summary["rollover_retarget"] = rr_res
+        if isinstance(rr_res, dict) and (rr_res.get("status") in {"partial_failure", "refused_not_ancestor"} or (rr_res.get("status") == "error" and (retarget_rollover_fn is not None or not any(m in str(rr_res.get("error") or "") for m in ("GH_TOKEN", "gh auth login", "not logged into"))))):
+            summary["main_sync_blocked"] = True
+            summary["main_sync_wait_mode"] = "blocked"
+            summary["owner_gate"] = {"action": "owner_gate_skipped_rollover_retarget_failed"}
+            return summary
     if not run_owner_gate:
         return summary
     if sync_repo_dir is None:
