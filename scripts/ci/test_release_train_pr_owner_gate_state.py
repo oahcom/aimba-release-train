@@ -39,13 +39,14 @@ class TestOwnerGateBudgetAndRollbackState(unittest.TestCase):
         dispatched_prs: list[int] = []
         comment_fetches: list[int] = []
         stderr_buf = io.StringIO()
-        with mock.patch.dict(os.environ, {}, clear=False):
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop(gate.MAX_PRS_PER_CYCLE_ENV, None)
             with mock.patch("sys.stderr", stderr_buf):
                 actions = gate.scan_release_prs_for_owner_gate(
                     "oahcom/AiMemoryBrainArchitecture",
                     active_release_branch="release/2026-12-13",
                     trusted_logins=["oahcom"],
+                    attempt_state_path=Path(td) / "attempts.json",
                     list_prs_fn=lambda _r, _b: prs,
                     get_comments_fn=lambda _r, n: (comment_fetches.append(n), [])[1],
                     run_owner_review_fn=lambda _r, pr, **_k: (dispatched_prs.append(int(pr["number"])), gate.OwnerReviewOutcome("passed", "ok"))[1],
@@ -77,17 +78,19 @@ class TestOwnerGateBudgetAndRollbackState(unittest.TestCase):
             ],
         }
         dispatched_prs: list[int] = []
-        actions = gate.scan_release_prs_for_owner_gate(
-            "oahcom/AiMemoryBrainArchitecture",
-            active_release_branch="release/2026-12-13",
-            trusted_logins=["oahcom"],
-            max_prs_per_cycle=2,
-            list_prs_fn=lambda _r, _b: prs,
-            get_comments_fn=lambda _r, n: comments_map.get(n, []),
-            run_owner_review_fn=lambda _r, pr, **_k: (dispatched_prs.append(int(pr["number"])), gate.OwnerReviewOutcome("passed", "ok"))[1],
-            post_comment_fn=lambda *_a: None,
-            rerun_pr_gate_fn=lambda *_a, **_k: 0,
-        )
+        with tempfile.TemporaryDirectory() as td:
+            actions = gate.scan_release_prs_for_owner_gate(
+                "oahcom/AiMemoryBrainArchitecture",
+                active_release_branch="release/2026-12-13",
+                trusted_logins=["oahcom"],
+                attempt_state_path=Path(td) / "attempts.json",
+                max_prs_per_cycle=2,
+                list_prs_fn=lambda _r, _b: prs,
+                get_comments_fn=lambda _r, n: comments_map.get(n, []),
+                run_owner_review_fn=lambda _r, pr, **_k: (dispatched_prs.append(int(pr["number"])), gate.OwnerReviewOutcome("passed", "ok"))[1],
+                post_comment_fn=lambda *_a: None,
+                rerun_pr_gate_fn=lambda *_a, **_k: 0,
+            )
         self.assertEqual(dispatched_prs, [605, 606])
         self.assertEqual([(a.pr_number, a.action) for a in actions], [
             (603, "already_passed"),
@@ -461,20 +464,22 @@ class TestOwnerGateBudgetAndRollbackState(unittest.TestCase):
         self.assertFalse(gate._pr_has_conflict(prs[1]))
         self.assertFalse(gate._pr_has_conflict(prs[2]))
         dispatched: list[int] = []
-        gate.scan_release_prs_for_owner_gate(
-            "oahcom/AiMemoryBrainArchitecture",
-            active_release_branch="release/2026-12-14",
-            trusted_logins=["oahcom"],
-            max_prs_per_cycle=2,
-            list_prs_fn=lambda _r, _b: prs,
-            get_comments_fn=lambda _r, _n: [],
-            run_owner_review_fn=lambda _r, pr, **_k: (
-                dispatched.append(int(pr["number"])),
-                gate.OwnerReviewOutcome("passed", "ok"),
-            )[1],
-            post_comment_fn=lambda *_a: None,
-            rerun_pr_gate_fn=lambda *_a, **_k: 0,
-        )
+        with tempfile.TemporaryDirectory() as td:
+            gate.scan_release_prs_for_owner_gate(
+                "oahcom/AiMemoryBrainArchitecture",
+                active_release_branch="release/2026-12-14",
+                trusted_logins=["oahcom"],
+                attempt_state_path=Path(td) / "attempts.json",
+                max_prs_per_cycle=2,
+                list_prs_fn=lambda _r, _b: prs,
+                get_comments_fn=lambda _r, _n: [],
+                run_owner_review_fn=lambda _r, pr, **_k: (
+                    dispatched.append(int(pr["number"])),
+                    gate.OwnerReviewOutcome("passed", "ok"),
+                )[1],
+                post_comment_fn=lambda *_a: None,
+                rerun_pr_gate_fn=lambda *_a, **_k: 0,
+            )
         self.assertEqual(dispatched, [953, 952])
 
     def test_scan_time_budget_truncates_and_logs_summary(self) -> None:
@@ -488,11 +493,12 @@ class TestOwnerGateBudgetAndRollbackState(unittest.TestCase):
             now[0] += 185.0
             return gate.OwnerReviewOutcome("passed", "ok")
 
-        with mock.patch("sys.stderr", stderr_buf):
+        with tempfile.TemporaryDirectory() as td, mock.patch("sys.stderr", stderr_buf):
             actions = gate.scan_release_prs_for_owner_gate(
                 "oahcom/AiMemoryBrainArchitecture",
                 active_release_branch="release/2026-12-13",
                 trusted_logins=["oahcom"],
+                attempt_state_path=Path(td) / "attempts.json",
                 max_prs_per_cycle=5,
                 time_budget_seconds=180,
                 clock_fn=lambda: now[0],
@@ -518,20 +524,22 @@ class TestOwnerGateBudgetAndRollbackState(unittest.TestCase):
         pr_conflicted_ready = _make_pr(904, head_sha=SHA_A, labels=["ready-for-release"])
         pr_conflicted_ready["mergeable"] = False
         dispatched_prs: list[int] = []
-        actions = gate.scan_release_prs_for_owner_gate(
-            "oahcom/AiMemoryBrainArchitecture",
-            active_release_branch="release/2026-12-13",
-            trusted_logins=["oahcom"],
-            max_prs_per_cycle=2,
-            list_prs_fn=lambda _r, _b: [pr_regular, pr_conflicted, pr_ready, pr_conflicted_ready],
-            get_comments_fn=lambda _r, _n: [],
-            run_owner_review_fn=lambda _r, pr, **_k: (
-                dispatched_prs.append(int(pr["number"])),
-                gate.OwnerReviewOutcome("passed", "ok"),
-            )[1],
-            post_comment_fn=lambda *_a: None,
-            rerun_pr_gate_fn=lambda *_a, **_k: 0,
-        )
+        with tempfile.TemporaryDirectory() as td:
+            actions = gate.scan_release_prs_for_owner_gate(
+                "oahcom/AiMemoryBrainArchitecture",
+                active_release_branch="release/2026-12-13",
+                trusted_logins=["oahcom"],
+                attempt_state_path=Path(td) / "attempts.json",
+                max_prs_per_cycle=2,
+                list_prs_fn=lambda _r, _b: [pr_regular, pr_conflicted, pr_ready, pr_conflicted_ready],
+                get_comments_fn=lambda _r, _n: [],
+                run_owner_review_fn=lambda _r, pr, **_k: (
+                    dispatched_prs.append(int(pr["number"])),
+                    gate.OwnerReviewOutcome("passed", "ok"),
+                )[1],
+                post_comment_fn=lambda *_a: None,
+                rerun_pr_gate_fn=lambda *_a, **_k: 0,
+            )
         self.assertEqual(dispatched_prs, [903, 901])
         self.assertEqual([a.pr_number for a in actions], [903, 901])
 
