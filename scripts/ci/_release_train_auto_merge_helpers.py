@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import inspect
 import os
 import sys
 import threading
@@ -258,6 +259,43 @@ def _should_retry_unknown_mergeable(
     if bool(pr.get("isCrossRepository")) or bool(pr.get("isDraft") or pr.get("draft")):
         return False
     return True
+
+
+LOCKED_RECHECK_MAX_TIMEOUT_SECONDS = 10.0
+
+
+def _compute_locked_probe_timeout(
+    cycle_deadline: float | None,
+    clock_fn: Callable[[], float],
+) -> float | None:
+    """Return single-shot probe timeout <= LOCKED_RECHECK_MAX_TIMEOUT_SECONDS, or None when budget exhausted."""
+    if cycle_deadline is None:
+        return LOCKED_RECHECK_MAX_TIMEOUT_SECONDS
+    remaining = cycle_deadline - clock_fn()
+    if remaining <= 0.0:
+        return None
+    return min(LOCKED_RECHECK_MAX_TIMEOUT_SECONDS, remaining)
+
+
+def _invoke_locked_probe(
+    fn: Callable[..., Any],
+    repo: str,
+    pr_number: int,
+    *,
+    timeout: float,
+) -> Any:
+    """Call a probe with single-shot attempts=1 and bounded timeout when supported by its signature."""
+    kwargs: dict[str, Any] = {}
+    try:
+        sig = inspect.signature(fn)
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        if has_var_kw or "timeout" in sig.parameters:
+            kwargs["timeout"] = timeout
+        if has_var_kw or "attempts" in sig.parameters:
+            kwargs["attempts"] = 1
+    except (TypeError, ValueError):
+        pass
+    return fn(repo, pr_number, **kwargs)
 
 
 def _sleep_for_unknown_retry(

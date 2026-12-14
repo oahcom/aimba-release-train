@@ -32,7 +32,8 @@ _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 _RECEIPT_RE = re.compile(
     r"<!--\s*aimba-owner-gate:\s*run=(?P<run>[12])/2\s+"
     r"head=(?P<head>[0-9a-fA-F]{40})\s+"
-    r"status=(?P<status>passed|changes_requested|auto_bypassed)\s*-->"
+    r"status=(?P<status>passed|changes_requested|auto_bypassed)"
+    r"(?:\s+fp=(?P<fp>[0-9a-fA-F]{16,64}))?\s*-->"
 )
 
 

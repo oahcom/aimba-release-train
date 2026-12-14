@@ -16,6 +16,11 @@ if _CI_DIR not in sys.path:
 sys.modules.setdefault("release_train_evidence", sys.modules[__name__])
 sys.modules.setdefault("scripts.ci.release_train_evidence", sys.modules[__name__])
 from release_train_eleven_questions import prompt_requires_eleven_questions
+from _release_train_diff_fingerprint import (
+    compute_pr_diff_fingerprint,
+    is_git_ancestor,
+    pr_diff_fingerprint_matches,
+)
 from release_train_evidence_schema import (
     ALLOWED_REVIEW_PROVIDERS, CANONICAL_EVIDENCE_FIELDS, CHATGPT_REVIEW_PROVIDERS,
     DEFAULT_SCHEMA_V2_CUTOFF_UTC, EVIDENCE_SCHEMA_V1, EVIDENCE_SCHEMA_V2, GEMINI_REVIEWER_RE,
@@ -495,6 +500,8 @@ def verify_review_evidence(
     commit_timestamp: Optional[str] = None,
     min_schema_version: Optional[int] = None,
     rule_cutoffs: Optional[Mapping[int, str]] = None,
+    repo_root: Optional[Path | str] = None,
+    base_sha: Optional[str] = None,
 ) -> Tuple[bool, str]:
     """Verify at least one comment carries valid 2/2 independent review evidence for exact head_sha."""
     required_ver, ver_err = resolve_required_schema_version(
@@ -503,6 +510,10 @@ def verify_review_evidence(
     if ver_err is not None or required_ver is None:
         return False, ver_err or "failed to resolve required evidence schema version"
     first_failure: Optional[str] = None
+    norm_base = str(base_sha or "").strip().lower()
+    can_inherit = repo_root is not None and bool(norm_base)
+    head_fp_computed = False
+    head_fp: Optional[str] = None
     for body in reversed(comments or []):
         for _, obj in iter_review_evidence_markers(body or "", pattern=REVIEW_EVIDENCE_RE):
             ev_sha = _ev_str(obj, "head_sha", strip=False)
@@ -511,8 +522,20 @@ def verify_review_evidence(
             if not is_valid_evidence_sha(ev_sha):
                 first_failure = first_failure or f"invalid or too-short evidence head_sha {ev_sha!r} (minimum 12 hex chars required)"
                 continue
-            if not evidence_sha_matches(head_sha, ev_sha):
-                continue
+            if evidence_sha_matches(head_sha, ev_sha):
+                verify_sha = head_sha
+            else:
+                if not can_inherit:
+                    continue
+                if not head_fp_computed:
+                    head_fp = compute_pr_diff_fingerprint(repo_root, norm_base, head_sha)
+                    head_fp_computed = True
+                if not head_fp or not is_git_ancestor(repo_root, ev_sha, head_sha):
+                    continue
+                ev_fp = compute_pr_diff_fingerprint(repo_root, norm_base, ev_sha)
+                if not pr_diff_fingerprint_matches(ev_fp, head_fp):
+                    continue
+                verify_sha = ev_sha
             if verdict != "APPROVE_2X":
                 first_failure = first_failure or f"review verdict is {verdict!r}, expected APPROVE_2X"
                 continue
@@ -543,7 +566,7 @@ def verify_review_evidence(
                     continue
                 effective_required_ver = max(required_ver, EVIDENCE_SCHEMA_V2)
             ok_schema, schema_err = validate_schema_version_and_v2_fields(
-                obj, head_sha, effective_required_ver, strict_verdict_fn=parse_strict_final_verdict,
+                obj, verify_sha, effective_required_ver, strict_verdict_fn=parse_strict_final_verdict,
             )
             if not ok_schema:
                 first_failure = first_failure or schema_err
@@ -553,7 +576,7 @@ def verify_review_evidence(
                     obj, worker=worker, rev1=rev1, rev2=rev2, pr_number=pr_number,
                     repo=repo, sup_shas=(), integration_commit_sha=integration_commit_sha,
                 )
-                ok_s, s_reason = session_verifier(ev_map, head_sha)
+                ok_s, s_reason = session_verifier(ev_map, verify_sha)
                 if not ok_s:
                     first_failure = first_failure or f"provenance failed: {s_reason}"
                     continue

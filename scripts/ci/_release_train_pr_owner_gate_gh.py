@@ -15,6 +15,17 @@ _BQ_BREAK_RE = re.compile(r"^[ ]{0,3}(?:#{1,6}(?:[ \t]|$)|(?:`{3,}|~{3,})|(?:[*]
 _NONPARA_RE = re.compile(r"^[ ]{0,3}(?:#{1,6}(?:[ \t]+|$)|(?:[*][ \t]*){3,}$|(?:-[ \t]*){3,}$|(?:_[ \t]*){3,}$)")
 RETRY_LABEL = "owner-review-retry"
 RELEASE_BRANCH_RE = re.compile(r"^release/(\d{4}-\d{2}-\d{2})$")
+_TRANSIENT_DISPATCH_ERROR_RE = re.compile(
+    r"(?:timeout|timed\s+out|outcome_unknown|rate[_ -]?limit|cooldown|connection|"
+    r"econnreset|econnrefused|socket\s+hang\s+up|could\s+not\s+resolve\s+host|"
+    r"\bhttp(?:/\d(?:\.\d)?)?\s*(?:error\s*)?(?:408|429|502|503|504)\b|"
+    r"\bstatus(?:[ _-]?code)?\s*[:=]?\s*(?:408|429|502|503|504)\b|"
+    r"\breturned\s+error\s*:\s*(?:408|429|502|503|504)\b|"
+    r"\b408\s*:?\s*request\s+timeout\b|\b429\s*:?\s*too\s+many\s+requests\b|"
+    r"\b502\s*:?\s*bad\s+gateway\b|\b503\s*:?\s*service\s+unavailable\b|"
+    r"\b504\s*:?\s*gateway\s+timeout\b)",
+    re.IGNORECASE,
+)
 
 
 def strip_markdown_non_prose(text: str) -> str:
