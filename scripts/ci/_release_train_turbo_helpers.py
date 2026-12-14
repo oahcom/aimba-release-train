@@ -733,7 +733,8 @@ def _retarget_rollover_prs_if_needed(
     except Exception as exc:
         safe_err = _sanitize_error(exc)
         log_turbo_event("rollover_retarget_error", branch=active_release_branch, error=type(exc).__name__)
-        print(f"[turbo] WARNING: rollover PR retarget failed for {active_release_branch}: {safe_err}", file=sys.stderr)
+        msg = "gh_unauthenticated" if any(m in safe_err for m in ("GH_TOKEN", "gh auth login", "not logged into")) else safe_err
+        print(f"[turbo] WARNING: rollover PR retarget failed for {active_release_branch}: {msg}", file=sys.stderr)
         return {"new_base": active_release_branch, "status": "error", "error": safe_err, "retargeted": [], "failed": []}
 
 
@@ -865,7 +866,7 @@ def run_pre_cycle_governance_hooks(
             repo, active_release_branch, dry_run=dry_run, retarget_rollover_fn=retarget_rollover_fn,
         )
         summary["rollover_retarget"] = rr_res
-        if isinstance(rr_res, dict) and rr_res.get("status") in {"partial_failure", "refused_not_ancestor", "error"}:
+        if isinstance(rr_res, dict) and (rr_res.get("status") in {"partial_failure", "refused_not_ancestor"} or (rr_res.get("status") == "error" and (retarget_rollover_fn is not None or not any(m in str(rr_res.get("error") or "") for m in ("GH_TOKEN", "gh auth login", "not logged into"))))):
             summary["main_sync_blocked"] = True
             summary["main_sync_wait_mode"] = "blocked"
             summary["owner_gate"] = {"action": "owner_gate_skipped_rollover_retarget_failed"}

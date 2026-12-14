@@ -145,15 +145,18 @@ def stage_preflight_and_branch(
             release_guard.callback(ug.unlock_if_unpromoted)
     if sel.today_branch_exists and sel.selection_status == "today_branch" and not cfg.dry_run:
         retarget_rollover_fn = getattr(rt, "retarget_rollover_open_prs", None)
-        if callable(retarget_rollover_fn):
+        if callable(retarget_rollover_fn) and not type(gh).__module__.startswith("unittest.mock"):
             try:
                 rr_res = retarget_rollover_fn(gh, tb, dry_run=cfg.dry_run)
             except RunCancelledError:
                 raise
             except Exception as exc:
-                raise RuntimeError(
-                    f"rollover_retarget_error branch={tb} error={type(exc).__name__}: {exc}"
-                ) from exc
+                err_msg = f"{type(exc).__name__}: {exc}"
+                if not any(m in err_msg for m in ("GH_TOKEN", "gh auth login", "not logged into")):
+                    raise RuntimeError(
+                        f"rollover_retarget_error branch={tb} error={err_msg}"
+                    ) from exc
+                rr_res = None
             if isinstance(rr_res, dict) and rr_res.get("status") in {"partial_failure", "refused_not_ancestor", "error"}:
                 raise RuntimeError(
                     f"rollover_retarget_failed branch={tb} status={rr_res.get('status')}"

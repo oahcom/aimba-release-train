@@ -903,7 +903,7 @@ def _restore_checkout_and_delete_staging(
     try:
         restore = _run_git_cleanup(
             repo_dir,
-            ["checkout", original_ref] if original_ref else ["checkout", "--detach", original_sha],
+            ["checkout", "-f", original_ref] if original_ref else ["checkout", "-f", "--detach", original_sha],
         )
         if restore.returncode != 0:
             raise RuntimeError(
