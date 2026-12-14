@@ -657,7 +657,7 @@ def evaluate_pr_owner_gate(
 
     assert latest is not None
     if latest.status in ("passed", "auto_bypassed"):
-        if latest.head == head_sha:
+        if (latest.head or "").strip().lower() == head_sha.strip().lower():
             if latest.created_at:
                 _safe_rerun_pr_gate(rerun_pr_gate_fn, repo, head_sha, pr_number, only_before_created_at=latest.created_at)
             act = "already_bypassed" if latest.status == "auto_bypassed" else "already_passed"

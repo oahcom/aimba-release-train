@@ -209,6 +209,20 @@ class TestOwnerGateStateMachineAndContracts(unittest.TestCase):
         self.assertEqual(rerun_calls, [])
         self.assertIn("STALE_HEAD_AWAITING_RETRY", stderr_buf.getvalue())
 
+        pre_existing_cmd_comments = [
+            _comment("/owner-review", login="dev-user", assoc="NONE", created_at="2026-12-14T08:00:00Z"),
+            _comment(gate.format_owner_gate_receipt(1, SHA_A, "passed"), created_at="2026-12-14T09:00:00Z"),
+        ]
+        act_pre_cmd = gate.evaluate_pr_owner_gate(
+            "oahcom/AiMemoryBrainArchitecture", _make_pr(4187, head_sha=SHA_B),
+            comments=pre_existing_cmd_comments, trusted_logins=frozenset({"oahcom"}),
+            run_owner_review_fn=lambda *_a, **_k: (ai_calls.append(1), gate.OwnerReviewOutcome("passed"))[1],
+            post_comment_fn=lambda _r, _n, b: posted.append(b),
+            rerun_pr_gate_fn=lambda _r, _h, n, **_k: (rerun_calls.append((_h, n)), 0)[1],
+        )
+        self.assertEqual(act_pre_cmd.action, "awaiting_explicit_retry")
+        self.assertEqual(ai_calls, [])
+
         actions = gate.scan_release_prs_for_owner_gate(
             "oahcom/AiMemoryBrainArchitecture",
             active_release_branch="release/2026-12-13",
@@ -298,6 +312,19 @@ class TestOwnerGateStateMachineAndContracts(unittest.TestCase):
             )
             self.assertEqual(act_budget.action, "error")
             self.assertEqual(removed_budget, [])
+
+            removed_exc: list[int] = []
+            act_exc = gate.evaluate_pr_owner_gate(
+                "oahcom/AiMemoryBrainArchitecture",
+                _make_pr(4187, head_sha=SHA_C, labels=[gate.RETRY_LABEL]),
+                comments=comments_only_old, trusted_logins=frozenset({"oahcom"}),
+                run_owner_review_fn=lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("unexpected boom")),
+                post_comment_fn=lambda *_a: None,
+                rerun_pr_gate_fn=lambda *_a, **_k: 0,
+                remove_retry_label_fn=lambda _r, n: removed_exc.append(n),
+            )
+            self.assertEqual(act_exc.action, "error")
+            self.assertEqual(removed_exc, [4187])
 
             ai_capped: list[int] = []
             removed_capped: list[int] = []
