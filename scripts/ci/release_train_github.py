@@ -106,26 +106,15 @@ class GitHubCLI:
     ) -> str:
         guard = get_active_signal_guard()
         if guard is not None and subprocess.run is _ORIG_SUBPROCESS_RUN:
-            if allow_during_cleanup and guard.is_cancelled():
-                budget = guard.remaining_cleanup_budget(floor_seconds=1.0)
-                eff_timeout: Optional[float] = min(float(timeout), budget) if timeout is not None else budget
-                cleanup_kwargs: Dict[str, Any] = {"text": True, "capture_output": True, "timeout": eff_timeout}
-                if input_text is not None:
-                    cleanup_kwargs["input"] = input_text
-                if cwd is not None:
-                    cleanup_kwargs["cwd"] = cwd
-                if env is not None:
-                    cleanup_kwargs["env"] = env
-                proc = subprocess.run(list(args), **cleanup_kwargs)
-            else:
-                proc = run_cancellable_subprocess(
-                    list(args),
-                    cwd=cwd,
-                    env=env,
-                    input_text=input_text,
-                    timeout=timeout,
-                    guard=guard,
-                )
+            proc = run_cancellable_subprocess(
+                list(args),
+                cwd=cwd,
+                env=env,
+                input_text=input_text,
+                timeout=timeout,
+                guard=guard,
+                allow_during_cleanup=allow_during_cleanup,
+            )
         else:
             run_kwargs: Dict[str, Any] = {"text": True, "capture_output": True}
             if input_text is not None:

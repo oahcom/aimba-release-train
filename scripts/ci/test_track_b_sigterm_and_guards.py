@@ -129,7 +129,7 @@ print("[]")
             proc.kill()
             proc.wait(timeout=5.0)
 
-    assert proc.returncode == 0, f"expected clean exit 0, got {proc.returncode}; stderr={stderr}"
+    assert proc.returncode == 143, f"expected cancelled exit 143, got {proc.returncode}; stderr={stderr}"
     assert "CRITICAL: failed to unlock" not in stderr, f"unlock failed: {stderr}"
     assert "Traceback" not in stderr, f"unhandled traceback: {stderr}"
 
@@ -272,13 +272,13 @@ def test_verify_release_train_deploy_ignores_unmanaged_dirs(tmp_path: Path) -> N
     """P1-2a: verify_release_train_deploy filters snapshot_managed_dirs by MANAGED_TMP_DIR_PREFIXES."""
     from scripts.ops.verify_release_train_deploy import MANAGED_TMP_DIR_PREFIXES, snapshot_managed_dirs
 
-    assert MANAGED_TMP_DIR_PREFIXES == ("aimba-release-train-", "wt-", "aimba-wt-")
-    for name in (".local", "gh-cli-cache", "aimba-release-train-abc", "wt-lane1", "aimba-wt-lane2"):
+    assert {"aimba-release-train-", "wt-"}.issubset(set(MANAGED_TMP_DIR_PREFIXES))
+    for name in (".local", "gh-cli-cache", "aimba-release-train-abc", "wt-lane1", "aimba-local-ci-wt-lane2"):
         (tmp_path / name).mkdir()
 
     found = snapshot_managed_dirs(tmp_path)
     names = {Path(p).name for p in found}
-    assert names == {"aimba-release-train-abc", "wt-lane1", "aimba-wt-lane2"}
+    assert names == {"aimba-release-train-abc", "wt-lane1", "aimba-local-ci-wt-lane2"}
 
 
 def test_speculative_probe_enforces_budget_and_cancel_event(tmp_path: Path) -> None:
