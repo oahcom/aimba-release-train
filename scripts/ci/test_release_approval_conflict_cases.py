@@ -465,5 +465,81 @@ class ReleaseApprovalConflictCasesTestCase(unittest.TestCase):
         self.assertFalse(res)
         self.assertLess(elapsed, 2.0, f"Expected linear time on 460KB payload, got {elapsed:.3f}s")
 
+    def test_r2_01_html_tags_and_br_cannot_split_or_mask_rejection_phrases(self) -> None:
+        sha = "a" * 40
+        sid = "99999999-9999-4999-8999-999999999999"
+        approve_tail = (
+            "AIMBA_RELEASE_APPROVAL:\n"
+            "owner: owner-i\n"
+            f"release_sha: {sha}\n"
+            f"session_id: {sid}\n"
+            "verdict: APPROVE\n"
+            "rejected_prs: none\n"
+            "summary: Verified all storage and CI invariants cleanly."
+        )
+        for clause in (
+            "we cannot <br> approve",
+            "we cannot <br/> approve",
+            "we <span>cannot</span> approve",
+            "we <div>cannot</div> approve",
+            "we <em>cannot</em> approve",
+            "we <b>cannot</b> approve",
+            "we <customtag>cannot</customtag> approve",
+            "we<x-tag>cannot</x-tag>approve",
+        ):
+            with self.subTest(clause=clause):
+                self.assertTrue(ra.has_outside_body_rejection_conflict(clause))
+                body = f"EV@HEAD: {sha}\n" + "\n".join(
+                    [f"- Q{i}: verified ok" for i in range(1, 12) if i != 3] + [f"- Q3: {clause}", approve_tail]
+                )
+                decision, reason = ra.parse_owner_approval(
+                    body,
+                    expected_owner="owner-i",
+                    expected_sha=sha,
+                    expected_session_id=sid,
+                    require_expected_session_id=True,
+                    require_eleven_questions=True,
+                )
+                self.assertIsNone(decision)
+                self.assertIn("conflicting rejection", reason)
+
+        # Backtick-wrapped HTML rejection stays masked by parse_owner_approval code stripping
+        masked_body = f"EV@HEAD: {sha}\n" + "\n".join(
+            [f"- Q{i}: verified ok" for i in range(1, 12)]
+            + ["`we <span>cannot</span> approve`", "AIMBA_RELEASE_APPROVAL:\nowner: owner-i\nrelease_sha: " + sha + "\nsession_id: 99999999-9999-4999-8999-999999999999\nverdict: APPROVE\nrejected_prs: none\nsummary: Verified all storage and CI invariants cleanly."]
+        )
+        decision, reason = ra.parse_owner_approval(
+            masked_body,
+            expected_owner="owner-i",
+            expected_sha=sha,
+            expected_session_id="99999999-9999-4999-8999-999999999999",
+            require_expected_session_id=True,
+            require_eleven_questions=True,
+        )
+        self.assertIsNotNone(decision, reason)
+
+    def test_r2_02_branch_targets_not_exempted_by_meta_prefix(self) -> None:
+        sha = "a" * 40
+        for clause in (
+            "Q3: Verified that we cannot approve current branch.",
+            "Q3: Verified that we cannot approve the current branch.",
+            "Q3: Verified that we cannot approve this branch.",
+            "Q3: Verified that we cannot approve target branch.",
+            "Q3: Verified that we cannot approve release branch.",
+        ):
+            with self.subTest(clause=clause):
+                self.assertTrue(ra.has_outside_body_rejection_conflict(clause))
+                body = f"EV@HEAD: {sha}\n" + "\n".join(
+                    [f"- Q{i}: verified ok" for i in range(1, 12) if i != 3] + [f"- {clause}"]
+                )
+                decision, reason = ra.parse_owner_approval(
+                    body,
+                    expected_owner="owner-i",
+                    expected_sha=sha,
+                    require_eleven_questions=True,
+                )
+                self.assertIsNone(decision)
+                self.assertIn("conflicting rejection", reason)
+
 if __name__ == "__main__":
     unittest.main()

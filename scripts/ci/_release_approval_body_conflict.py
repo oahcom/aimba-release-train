@@ -84,6 +84,11 @@ _SAFE_HTML_INLINE_TAG_START_RE = re.compile(
     r"|hr|thead|tbody|tfoot|dl|dt|dd|header|footer|main|nav|aside|figure|figcaption)(?=[\s/>])",
     re.IGNORECASE,
 )
+_ANY_HTML_TAG_START_RE = re.compile(r"</?([a-zA-Z][a-zA-Z0-9-]*)(?=[\s/>])")
+_HTML_INLINE_TAGS = frozenset({
+    "b", "strong", "em", "i", "u", "s", "strike", "del", "ins", "span", "font", "mark",
+    "small", "big", "sub", "sup", "kbd", "samp", "var", "cite", "q", "abbr", "a", "wbr",
+})
 _HOMOGLYPH_TRANS = str.maketrans({
     "\u0410": "A", "\u0412": "B", "\u0421": "C", "\u0415": "E", "\u041d": "H", "\u0406": "I", "\u0408": "J",
     "\u041a": "K", "\u041c": "M", "\u041e": "O", "\u0420": "P", "\u0405": "S", "\u0422": "T", "\u0425": "X", "\u0423": "Y",
@@ -123,15 +128,18 @@ class _OwnerBodyConflictMatcher:
 _OWNER_BODY_CONFLICT_RE = _OwnerBodyConflictMatcher()
 
 
-def _strip_safe_html_inline_tags(text: str) -> str:
-    """Strip safe inline HTML tags using quote-aware O(N) scanning."""
+def _strip_safe_html_inline_tags(
+    text: str, *, block_replacement: str = "\n", strip_unknown: bool = False
+) -> str:
+    """Strip HTML tags using quote-aware O(N) scanning."""
+    tag_re = _ANY_HTML_TAG_START_RE if strip_unknown else _SAFE_HTML_INLINE_TAG_START_RE
     out: list[str] = []
     pos = 0
     last = 0
     next_gt = -2
     memo: list[Any] = [-2, -2, set(), -2]
     while True:
-        m = _SAFE_HTML_INLINE_TAG_START_RE.search(text, pos)
+        m = tag_re.search(text, pos)
         if m is None:
             break
         tag_end, next_gt = _find_html_tag_end(text, m.end(), next_gt, memo=memo)
@@ -144,8 +152,10 @@ def _strip_safe_html_inline_tags(text: str) -> str:
         out.append(text[last:m.start()])
         tag = m.group(1).lower()
         if tag in _HTML_BLOCK_TAGS:
-            out.append("\n")
+            out.append(block_replacement)
         elif tag in _HTML_CELL_TAGS:
+            out.append(" ")
+        elif strip_unknown and tag not in _HTML_INLINE_TAGS:
             out.append(" ")
         last = pos = tag_end + 1
     if last == 0:
@@ -305,10 +315,10 @@ _EN_CANDIDATE_MODIFIER_RE = (
     r"(?:(?:current|candidate|proposed|pending|target|above|incoming|latest|upcoming|active|new|final)[ \t]+)"
 )
 _EN_CANDIDATE_NOUN_SG_RE = (
-    r"(?:pr\b|pull[ \t]+request\b|release\b|change\b|patch\b|commit\b|merge\b|fix\b|diff\b|version\b|batch\b|candidate\b|submission\b)"
+    r"(?:pr\b|pull[ \t]+request\b|release\b|change\b|patch\b|commit\b|merge\b|fix\b|diff\b|version\b|batch\b|candidate\b|submission\b|branch\b)"
 )
 _EN_CANDIDATE_NOUN_PL_RE = (
-    r"(?:prs\b|pull[ \t]+requests\b|releases\b|changes\b|patches\b|commits\b|merges\b|fixes\b|diffs\b|versions\b|batches\b|candidates\b|submissions\b)"
+    r"(?:prs\b|pull[ \t]+requests\b|releases\b|changes\b|patches\b|commits\b|merges\b|fixes\b|diffs\b|versions\b|batches\b|candidates\b|submissions\b|branches\b)"
 )
 _EN_CANDIDATE_TARGET_RE = re.compile(
     r"[ \t]*(?:(?:merging|shipping|landing|releasing|accepting)[ \t]+)?"
@@ -821,6 +831,16 @@ def has_outside_body_rejection_conflict(outside_text: str) -> bool:
     for line in norm.splitlines():
         if _line_has_outside_rejection_conflict(line):
             return True
+    if "<" in norm_pre_html:
+        norm_inline = _strip_safe_html_inline_tags(
+            norm_pre_html, block_replacement=" ", strip_unknown=True
+        )
+        if norm_inline != norm:
+            if (":" in norm_inline or "：" in norm_inline) and _OWNER_JSON_CONFLICT_RE.search(norm_inline) is not None:
+                return True
+            for line in norm_inline.splitlines():
+                if _line_has_outside_rejection_conflict(line):
+                    return True
     return False
 
 
