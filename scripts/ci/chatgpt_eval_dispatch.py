@@ -342,7 +342,13 @@ def _so_mcp_supports_gemini_routing(client) -> tuple[bool, str]:
             "supports_gemini_routing=False",
         )
     caps_getter = getattr(client, "get_capabilities", None)
-    caps = caps_getter() if callable(caps_getter) else getattr(client, "capabilities", None)
+    if callable(caps_getter):
+        try:
+            caps = caps_getter()
+        except Exception as exc:
+            return False, f"get_capabilities() probe failed: {type(exc).__name__}: {exc}"
+    else:
+        caps = getattr(client, "capabilities", None)
     if isinstance(caps, dict):
         if caps.get("gemini_routing") is True:
             return True, "capabilities.gemini_routing=True"

@@ -207,6 +207,57 @@ class ChatGPTEvalDispatchSoMCPTests(unittest.TestCase):
         self.assertNotIn("provider", client.enqueued[0]["arguments"])
         self.assertNotIn("routing_policy", client.enqueued[0]["arguments"])
 
+    def test_so_mcp_get_capabilities_exception_gemini_first_falls_back_and_gemini_only_fail_closed(self) -> None:
+        """When get_capabilities() raises RuntimeError, gemini_first falls back to ChatGPT
+        explicitly while gemini_only fails closed with _SoMCPCapabilityError."""
+
+        class _RaisingCapsClient(_LegacySoMCPClient):
+            def get_capabilities(self):
+                raise RuntimeError("caps probe boom")
+
+        fallback_client = _RaisingCapsClient()
+        fallback_env = {
+            "AIMBA_EVAL_PROVIDER": "gemini_with_chatgpt_fallback",
+            "AIMBA_GEMINI_TRANSPORT": "so_mcp",
+        }
+        stderr_buf = io.StringIO()
+        with redirect_stderr(stderr_buf):
+            cid, acct, reply = ced._dispatch_with_retry(
+                fallback_client,
+                "review prompt",
+                env=fallback_env,
+                create_timeout=30,
+                send_timeout=60,
+                sleep_fn=lambda _s: None,
+            )
+        self.assertEqual(cid, "22222222-2222-4222-8222-222222222222")
+        self.assertEqual(acct, "acct-chatgpt-1")
+        self.assertEqual(reply, "CHATGPT_EXPLICIT_FALLBACK")
+        self.assertIn("explicitly falling back to ChatGPT", stderr_buf.getvalue())
+        self.assertIn("get_capabilities() probe failed", stderr_buf.getvalue())
+        self.assertEqual([call["operation"] for call in fallback_client.enqueued], ["session.create", "session.send"])
+        self.assertNotIn("provider", fallback_client.enqueued[0]["arguments"])
+        self.assertNotIn("routing_policy", fallback_client.enqueued[0]["arguments"])
+
+        strict_client = _RaisingCapsClient()
+        strict_env = {
+            "AIMBA_EVAL_PROVIDER": "gemini",
+            "AIMBA_GEMINI_TRANSPORT": "so_mcp",
+        }
+        with self.assertRaises(ced._SoMCPCapabilityError) as ctx:
+            ced._dispatch_with_retry(
+                strict_client,
+                "review prompt",
+                env=strict_env,
+                create_timeout=30,
+                send_timeout=60,
+                sleep_fn=lambda _s: None,
+            )
+        self.assertIn("Fail-Closed", str(ctx.exception))
+        self.assertIn("gemini_only", str(ctx.exception))
+        self.assertIn("get_capabilities() probe failed", str(ctx.exception))
+        self.assertEqual(strict_client.enqueued, [], "enqueue() must never be called when caps probe fails")
+
     def test_so_mcp_never_double_falls_back_on_outcome_unknown(self) -> None:
         client = _FakeClient(fail_job=True)
         env = {
