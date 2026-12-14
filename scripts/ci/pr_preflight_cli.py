@@ -103,7 +103,7 @@ def _remaining_git_timeout(
         return default_timeout
     remaining = deadline_monotonic - clock_fn()
     if remaining <= 0.0:
-        raise TimeoutError(f"deadline reached before {context}")
+        raise PreDispatchBudgetExhaustedError(f"deadline reached before {context}")
     return remaining if default_timeout is None else min(float(default_timeout), remaining)
 
 
@@ -125,7 +125,7 @@ def _run_git_with_deadline(
         return subprocess.run(list(cmd), **run_kw)
     except subprocess.TimeoutExpired as exc:
         if deadline_monotonic is not None:
-            raise TimeoutError(f"deadline reached during {context}") from exc
+            raise PreDispatchBudgetExhaustedError(f"deadline reached during {context}") from exc
         raise
 
 
@@ -595,6 +595,7 @@ def dispatch_preflight_prompts(
     proc_env["AIMBA_EVAL_PROVIDER"] = _resolve_eval_provider(provider, env=proc_env)
 
     outputs: dict[str, dict[str, Any]] = {}
+    any_live_dispatched = False
     for key, entry in (plan.get("prompts") or {}).items():
         if stop_requested_fn is not None and stop_requested_fn():
             raise InterruptedError("stop requested before preflight dispatch")
@@ -626,14 +627,14 @@ def dispatch_preflight_prompts(
                 continue
         prompt_text = str(entry["prompt"])
         acquired = False
-        if dispatch_semaphore is not None:
-            acquired = _acquire_semaphore_interruptible(
-                dispatch_semaphore,
-                stop_requested_fn=stop_requested_fn,
-                deadline_monotonic=deadline_monotonic,
-                clock_fn=clock_fn,
-            )
         try:
+            if dispatch_semaphore is not None:
+                acquired = _acquire_semaphore_interruptible(
+                    dispatch_semaphore,
+                    stop_requested_fn=stop_requested_fn,
+                    deadline_monotonic=deadline_monotonic,
+                    clock_fn=clock_fn,
+                )
             if submit_stagger_fn is not None:
                 submit_stagger_fn()
             if stop_requested_fn is not None and stop_requested_fn():
@@ -646,6 +647,7 @@ def dispatch_preflight_prompts(
                         f"cycle deadline budget exhausted before preflight dispatch ({remaining:.1f}s remaining)"
                     )
                 attempt_timeout = min(float(eff_timeout), remaining)
+            any_live_dispatched = True
             if stop_requested_fn is not None:
                 try:
                     from scripts.ci._release_train_turbo_helpers import run_interruptible_subprocess
@@ -664,6 +666,10 @@ def dispatch_preflight_prompts(
                 proc = run_interruptible_subprocess(argv, **run_kw)
             else:
                 proc = subprocess.run(argv, input=prompt_text, capture_output=True, text=True, timeout=attempt_timeout, check=False, env=proc_env)
+        except PreDispatchBudgetExhaustedError as exc:
+            if any_live_dispatched:
+                raise TimeoutError(str(exc)) from exc
+            raise
         finally:
             if acquired:
                 dispatch_semaphore.release()

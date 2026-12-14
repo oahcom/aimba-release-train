@@ -929,6 +929,70 @@ class TestPROwnerGateReusableReceipts(unittest.TestCase):
             )
             self.assertEqual(act_t3.action, "attempt_already_recorded")
 
+    def test_r6_p1_partial_multi_owner_dispatch_budget_exhaustion_consumes_transient_quota(self) -> None:
+        """R6 P1-R6-01 & P2-R6-01: partial live dispatch converts budget exhaustion to plain TimeoutError; prep deadline stays PreDispatchBudgetExhaustedError."""
+        repo, trusted = "oahcom/AiMemoryBrainArchitecture", frozenset({"oahcom"})
+        with tempfile.TemporaryDirectory() as td:
+            td_path, attempt_state = Path(td), Path(td) / "pr_owner_gate_attempts.json"
+            now, dispatched, removed_labels = [100.0], [], []
+            _mk_plan = lambda **kw: {
+                "repo": kw["repo"], "repo_normalized": str(kw["repo"]).lower(),
+                "base_sha": kw["base_sha"], "head_sha": kw["head_sha"], "chief_owner": "A",
+                "prompts": {f"owner_{o}": {"owner": o, "is_chief_owner": o == "A", "prompt": _make_owner_prompt(o, HEAD_SHA_1)} for o in ("A", "B", "C")},
+            }
+            def _subproc(cmd: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
+                if cmd and cmd[0] == "git":
+                    return subprocess.CompletedProcess(cmd, 0, stdout=f"{MAIN_SHA}\n", stderr="")
+                p = str(kw.get("input") or "")
+                oid = "A" if "Owner A" in p else ("B" if "Owner B" in p else "C")
+                dispatched.append(oid)
+                now[0] += 58.0  # owner_A consumes budget -> owner_B hits floor (2s <= 5s); owner_C never runs
+                return subprocess.CompletedProcess(cmd, 0, stdout=_build_valid_11q_approval(oid, HEAD_SHA_1), stderr="")
+            with mock.patch.object(pr_preflight_cli.subprocess, "run", side_effect=_subproc):
+                with self.assertRaises(TimeoutError) as ctx_p:
+                    pr_preflight_cli.dispatch_preflight_prompts(
+                        _mk_plan(repo=repo, base_sha=MAIN_SHA, head_sha=HEAD_SHA_1),
+                        eval_cmd="echo ok", deadline_monotonic=160.0, min_dispatch_budget_seconds=5.0, clock_fn=lambda: now[0],
+                    )
+            self.assertNotIsInstance(ctx_p.exception, pr_preflight_cli.PreDispatchBudgetExhaustedError)
+            self.assertEqual(dispatched, ["A"])
+            with self.assertRaises(pr_preflight_cli.PreDispatchBudgetExhaustedError) as ctx_prep:
+                pr_preflight_cli.build_preflight_plan(
+                    repo=repo, repo_root=td_path, pr_number=9600, base_sha="main", head_sha="HEAD",
+                    changed_files=["src/a.py"], deadline_monotonic=10.0, clock_fn=lambda: 20.0,
+                )
+            self.assertIsInstance(ctx_prep.exception, TimeoutError)
+            pr1, pr2 = _make_pr(9601, head_sha=HEAD_SHA_1), _make_pr(9602, head_sha=HEAD_SHA_1)
+            pr2["labels"] = [{"name": gate.RETRY_LABEL}]
+            r1_rcpt = [{"user": {"login": "oahcom"}, "created_at": "2026-12-14T00:00:00Z", "body": f"<!-- aimba-owner-gate: run=1/2 head={HEAD_SHA_1} status=changes_requested -->\nfix"}]
+            with mock.patch.object(gate, "managed_repo_lock", side_effect=lambda *_a, **_k: contextlib.nullcontext()), \
+                 mock.patch.object(gate, "_gh_api_paginate_list", return_value=[{"filename": "src/a.py"}]), \
+                 mock.patch.object(pr_preflight_cli, "build_preflight_plan", side_effect=_mk_plan), \
+                 mock.patch.object(pr_preflight_cli, "check_reusable_owner_receipts", return_value={}), \
+                 mock.patch.object(subprocess, "run", side_effect=_subproc):
+                for pr_obj, run_no, comments in ((pr1, 1, []), (pr2, 2, r1_rcpt)):
+                    dispatched.clear()
+                    pr_key = f"{repo.lower()}#{pr_obj['number']}"
+                    rb_key = f"{pr_key}:{run_no}:{HEAD_SHA_1.lower()}"
+                    for cycle in (1, 2):
+                        now[0] = 200.0 * cycle
+                        act = gate.evaluate_pr_owner_gate(
+                            repo, pr_obj, comments=comments, trusted_logins=trusted, eval_cmd="echo ok", repo_root=td_path,
+                            attempt_state_path=attempt_state, post_comment_fn=lambda *_a: None, rerun_pr_gate_fn=lambda *_a, **_k: 0,
+                            remove_retry_label_fn=lambda _r, n: removed_labels.append(n),
+                            cycle_deadline=now[0] + 60.0, min_dispatch_budget_seconds=5.0, clock_fn=lambda: now[0],
+                        )
+                        self.assertEqual(act.action, "error")
+                        raw = json.loads(attempt_state.read_text(encoding="utf-8"))
+                        self.assertEqual(raw.get("_transient_rollbacks", {}).get(rb_key), 1)
+                        self.assertEqual(pr_key in raw, cycle == 2)
+                    self.assertEqual(dispatched, ["A", "A"])
+                    self.assertEqual(removed_labels, [9602] if run_no == 2 else [])
+                    act3 = gate.evaluate_pr_owner_gate(
+                        repo, pr_obj, comments=comments, trusted_logins=trusted, eval_cmd="echo ok", repo_root=td_path,
+                        attempt_state_path=attempt_state, post_comment_fn=lambda *_a: None, rerun_pr_gate_fn=lambda *_a, **_k: 0,
+                    )
+                    self.assertEqual(act3.action, "attempt_already_recorded")
 
 if __name__ == "__main__":
     unittest.main()
