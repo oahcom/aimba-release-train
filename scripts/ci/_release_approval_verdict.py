@@ -514,14 +514,20 @@ def approval_decision_result_fields(approval_decision: Any) -> dict[str, Any]:
 _REJECT_VERDICT_TOKENS_RE = r"REJECT(?:ED)?|ACCEPT_WITH_CHANGES|CHANGES_REQUESTED|REQUEST_CHANGES"
 _REJECT_STATUS_EXTENDED_TOKENS_RE = rf"{_REJECT_VERDICT_TOKENS_RE}|BLOCK(?:ED)?|FAIL(?:ED)?"
 _EN_DENY_APPROVAL_PHRASES_RE = (
-    r"(?:cannot|can['’]t|do[ \t]+not|don['’]t|unable[ \t]+to)[ \t]+approve|not[ \t]+approved"
+    r"(?:cannot|can['’]t|do[ \t]+not|don['’]t|did[ \t]+not|didn['’]t|unable[ \t]+to)[ \t]+approve|not[ \t]+approved"
 )
 _ZH_HARD_REJECT_TOKENS_RE = r"不予批准|不能批准|不予通过|拒绝合入|驳回发布"
 _ZH_EXPLICIT_REJECT_TOKENS_RE = rf"{_ZH_HARD_REJECT_TOKENS_RE}|拒绝批准|驳回"
 _ZH_LABEL_REJECT_TOKENS_RE = rf"{_ZH_EXPLICIT_REJECT_TOKENS_RE}|不批准|不通过|拒绝"
 _ZH_ADVERB_NO_LEAD_WS_RE = r"(?:(?:明确|正式|坚决|决定|特此|无法|暂|仍|依然|实在)[ \t]*)?"
+_ZH_LINE_LEAD_IN_RE = (
+    r"(?:(?:(?:本轮|本次|此次)(?:审查|复核|核查|评估|检查)?|(?:经过|经|通过)?(?:全面|仔细|详细)?(?:审查|复核|核查|评估|检查))[ \t]*)?"
+    r"(?:(?:本人|我们|我)(?:认为|觉得|决定|表示|确认)?[ \t]*)?"
+    r"(?:(?:因此|所以|故|因而|综上)[ \t]*)?"
+    rf"{_ZH_ADVERB_NO_LEAD_WS_RE}"
+)
 
-_ORDERED_LIST_PREFIX_RE = re.compile(r"^\d+[.)][ \t]+")
+_ORDERED_LIST_PREFIX_RE = re.compile(r"^(?:[\(\（]\d+[\)\）][ \t]*|\d+[.)][ \t]+)")
 _TASK_BOX_PREFIX_RE = re.compile(r"^\[[ xX]\][ \t]*")
 _QUESTION_PREFIX_RE = re.compile(r"^Q\d{1,2}(?:[ \t]*[:：.)][ \t]*|[ \t]+)", re.IGNORECASE)
 _WRAPPED_LABEL_PREFIX_RE = re.compile(r"^[\(\（\[【]([^\)\）\]】]{1,40})[\)\）\]】]([ \t]*[:：])")
@@ -561,23 +567,33 @@ _LINE_BARE_STATUS_REJECT_RE = re.compile(
 
 _EN_EXPLICIT_REJECT_TAIL_RE = (
     r"(?:[ \t]*(?:$|[.!?;,。！？；，:：—–-]|[\)\）\]】])"
-    r"|[ \t]+(?:(?:(?:on|of)[ \t]+)?(?:(?:(?:this|the)[ \t]+)?(?:pr\b|pull[ \t]+request\b|release\b|change\b|patch\b|commit\b|merge\b)|it\b|#\d+\b)"
-    r"|due[ \t]+to\b|because\b|for[ \t]+(?:this|the)\b))"
+    r"|[ \t]+(?:(?:(?:on|of)[ \t]+)?(?:(?:(?:this|the)[ \t]+)?(?:pr\b|pull[ \t]+request\b|release\b|change\b|patch\b|commit\b|merge\b)|(?:these|those)[ \t]+(?:prs\b|pull[ \t]+requests\b|releases\b|changes\b|patches\b|commits\b|merges\b)|it\b|#\d+\b)"
+    r"|without\b|as[- \t]+is\b|now\b|yet\b|due[ \t]+to\b|because\b|for[ \t]+(?:this|the|these|those|now)\b))"
 )
 _ZH_EXPLICIT_REJECT_TAIL_RE = (
     r"(?:[ \t]*(?:$|[.!?;,。！？；，:：—–-]|[\)\）\]】])"
     r"|[ \t]*(?:(?:此|该|本|此次|本次|当前)[ \t]*(?:pr\b|pull[ \t]+request\b|发布|变更|合入|版本)?))"
 )
 
-_EN_FIRST_PERSON_REJECT_RE = re.compile(
-    r"^(?:I|We)"
-    r"(?:[ \t]+(?:(?:cannot|can['’]t|will[ \t]+not|won['’]t|do[ \t]+not|don['’]t|must[ \t]+not"
+_EN_FIRST_PERSON_REJECT_BODY_RE = (
+    r"\b(?:I|We)"
+    r"(?:[ \t]+(?:(?:cannot|can['’]t|will[ \t]+not|won['’]t|do[ \t]+not|don['’]t|did[ \t]+not|didn['’]t|must[ \t]+not"
     r"|refuse[ \t]+to|decline[ \t]+to|(?:am|are)[ \t]+unable[ \t]+to)[ \t]+(?:explicitly[ \t]+)?approve"
     r"|(?:am|are)[ \t]+not[ \t]+approving"
-    r"|(?:(?:will|must|hereby|formally|explicitly)[ \t]+)?(?:reject|request[ \t]+changes)"
-    r"|(?:am|are)[ \t]+rejecting)"
-    r"|['’](?:m|re)[ \t]+(?:unable[ \t]+to[ \t]+(?:explicitly[ \t]+)?approve|not[ \t]+approving|rejecting))\b"
-    rf"{_EN_EXPLICIT_REJECT_TAIL_RE}",
+    r"|(?:(?:will|must|hereby|formally|explicitly)[ \t]+)?(?:reject|veto|block|request[ \t]+changes)"
+    r"|(?:am|are)[ \t]+(?:rejecting|vetoing|blocking))"
+    r"|['’](?:m|re)[ \t]+(?:unable[ \t]+to[ \t]+(?:explicitly[ \t]+)?approve|not[ \t]+approving|rejecting|vetoing|blocking))\b"
+)
+_EN_FIRST_PERSON_REJECT_RE = re.compile(rf"^{_EN_FIRST_PERSON_REJECT_BODY_RE}", re.IGNORECASE)
+_EN_FIRST_PERSON_REJECT_SEARCH_RE = re.compile(_EN_FIRST_PERSON_REJECT_BODY_RE, re.IGNORECASE)
+_EN_FIRST_PERSON_META_GUARD_RE = re.compile(
+    r"^[ \t]+(?:stale[ \t]+(?:head[ \t]+)?shas?\b|invalid[ \t]+inputs?\b)",
+    re.IGNORECASE,
+)
+_EN_FIRST_PERSON_PREFIX_EXCLUDE_RE = re.compile(
+    r"\b(?:verified|confirmed|checked|tested|ensures?|ensured|asserts?|asserted|proves?|proved"
+    r"|shows?|showed|that|if|when|whenever|unless|until|whether|gate|rule|invariant|condition"
+    r"|example|suppose|assuming)\b",
     re.IGNORECASE,
 )
 _EN_SUBJECT_REJECT_RE = re.compile(
@@ -587,7 +603,7 @@ _EN_SUBJECT_REJECT_RE = re.compile(
     re.IGNORECASE,
 )
 _EN_SUBJECT_CONDITIONAL_GUARD_RE = re.compile(
-    r"^[ \t]*(?:when|if|unless|without|whenever|until|automatically(?:[ \t]+(?:on|when|if))?|verified[ \t]+in)\b",
+    r"^[ \t]*(?:when|if|without|whenever|automatically(?:[ \t]+(?:on|when|if))?|verified[ \t]+in)\b",
     re.IGNORECASE,
 )
 _ZH_FIRST_PERSON_REJECT_RE = re.compile(
@@ -618,7 +634,7 @@ _OWNER_SUBJECT_REJECT_RE = re.compile(
 )
 _LINE_EXPLICIT_REJECT_RE = re.compile(
     rf"^(?:(?:{_REJECT_VERDICT_TOKENS_RE}|{_EN_DENY_APPROVAL_PHRASES_RE})\b{_EN_EXPLICIT_REJECT_TAIL_RE}"
-    rf"|(?:{_ZH_EXPLICIT_REJECT_TOKENS_RE}){_ZH_EXPLICIT_REJECT_TAIL_RE})",
+    rf"|{_ZH_LINE_LEAD_IN_RE}(?:{_ZH_EXPLICIT_REJECT_TOKENS_RE}){_ZH_EXPLICIT_REJECT_TAIL_RE})",
     re.IGNORECASE,
 )
 
@@ -716,11 +732,18 @@ def _normalize_clause(seg: str) -> str:
 
 
 def _clause_has_subject_rejection(clause: str) -> bool:
-    if (
-        _EN_FIRST_PERSON_REJECT_RE.match(clause)
-        or _ZH_FIRST_PERSON_REJECT_RE.match(clause)
-        or _OWNER_SUBJECT_REJECT_RE.match(clause)
-    ):
+    m_en_fp = _EN_FIRST_PERSON_REJECT_RE.match(clause)
+    if m_en_fp is not None and _EN_FIRST_PERSON_META_GUARD_RE.match(clause[m_en_fp.end():]) is None:
+        return True
+    if m_en_fp is None:
+        m_en_fp_search = _EN_FIRST_PERSON_REJECT_SEARCH_RE.search(clause)
+        if (
+            m_en_fp_search is not None
+            and _EN_FIRST_PERSON_META_GUARD_RE.match(clause[m_en_fp_search.end():]) is None
+            and _EN_FIRST_PERSON_PREFIX_EXCLUDE_RE.search(clause[:m_en_fp_search.start()]) is None
+        ):
+            return True
+    if _ZH_FIRST_PERSON_REJECT_RE.match(clause) or _OWNER_SUBJECT_REJECT_RE.match(clause):
         return True
     m_en_subj = _EN_SUBJECT_REJECT_RE.match(clause)
     if m_en_subj is not None and _EN_SUBJECT_CONDITIONAL_GUARD_RE.match(clause[m_en_subj.end():]) is None:

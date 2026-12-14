@@ -1161,6 +1161,21 @@ class ReleaseApprovalTestCase(unittest.TestCase):
             "I will reject this PR.",
             "I reject it.",
             "I am not approving this PR.",
+            "I cannot approve without more tests.",
+            "I cannot approve these changes.",
+            "I cannot approve as-is.",
+            "I do not approve these changes.",
+            "暂不予批准。",
+            "明确不予批准。",
+            "因此不予批准。",
+            "由于存在风险，所以不予批准。",
+            "经过审查我认为不予批准。",
+            "本轮审查不予批准。",
+            "This PR cannot be approved until fixed.",
+            "This PR is rejected unless you add tests.",
+            "(1) I cannot approve this PR.",
+            "（1）I cannot approve this PR.",
+            "As noted above I cannot approve this PR.",
         ):
             with self.subTest(prefix=prefix):
                 parsed, reason = ra.parse_owner_approval(
