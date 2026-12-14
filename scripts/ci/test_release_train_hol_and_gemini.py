@@ -549,7 +549,7 @@ class TestGeminiBridgeHAFailoverAndReplyGuard(unittest.TestCase):
 
         self.assertEqual(
             gr.parse_gemini_bridge_urls({}),
-            ["http://127.0.0.1:3391", "http://127.0.0.1:3392", "http://127.0.0.1:3393"],
+            ["http://127.0.0.1:3394", "http://127.0.0.1:3393"],
         )
         self.assertEqual(gr.DEFAULT_GEMINI_TIMEOUT_MS, 420_000)
         self.assertEqual(gr.MAX_GEMINI_FAILOVER_BUDGET_MS, 840_000)

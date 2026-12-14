@@ -143,6 +143,7 @@ except ImportError:
     )
 
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent / "config" / "release-owners.json"
+_CONTROL_PLANE_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_GLOBAL_CONTRACT_PATH = "14-ai-development/prompts/global/chatgpt-session-contract-v2.zh-CN.md"
 _GLOBAL_CONTRACT_V2_FALLBACK = (
     "# Global ChatGPT Session Contract v2 (Authoritative Reference)\n"
@@ -175,6 +176,31 @@ _OWNER_BODY_CONFLICT_RE = re.compile(
     r"|不予批准|不能批准|不予通过|拒绝合入|驳回发布)",
     re.IGNORECASE | re.MULTILINE,
 )
+_RELEASE_APPROVAL_BAN_RE = re.compile(
+    r"(?:"
+    r"非审批型横切专家角色"
+    r"|non-approving\s+cross-cutting\s+specialist\s+role"
+    r"|(?:严禁自赋或输出|严禁输出|must\s+not\s+self-issue|never\s+emit)[\s\S]{0,60}?AIMBA_RELEASE_APPROVAL"
+    r")",
+    re.IGNORECASE,
+)
+_STALE_AI_APPROVAL_RE = re.compile(r"A[–-]I\s*主理人审批")
+_OWNER_AI_REF_RE = re.compile(r"\bOwners?\s+(?:A|B)[–-]I\b", re.IGNORECASE)
+_OWNER_AK_REF_RE = re.compile(r"\bOwners?\s+A[–-]K\b", re.IGNORECASE)
+
+
+def _contains_release_approval_ban(text: str) -> bool:
+    """Return True if a prompt contains legacy non-approving or AIMBA_RELEASE_APPROVAL ban clauses."""
+    return bool(_RELEASE_APPROVAL_BAN_RE.search(text))
+
+
+def _is_stale_ai_only_global_contract(text: str) -> bool:
+    """Return True if a global contract still restricts release approval to legacy Owners A-I."""
+    if _STALE_AI_APPROVAL_RE.search(text):
+        return True
+    if _OWNER_AI_REF_RE.search(text) and not _OWNER_AK_REF_RE.search(text):
+        return True
+    return False
 
 
 def strip_non_authoritative_markdown(text: str) -> str:
@@ -342,9 +368,10 @@ def build_owner_review_prompt(
             raise ValueError(f"Invalid repository identifier: {repo!r}")
     spec = config["owners"][owner_id]
     explicit_global_path = config.get("global_contract_path")
+    effective_global_path = str(explicit_global_path) if explicit_global_path is not None else DEFAULT_GLOBAL_CONTRACT_PATH
     if explicit_global_path is not None:
         global_contract = _read_repo_file(
-            repo_root, str(explicit_global_path), trusted_ref=trusted_ref,
+            repo_root, effective_global_path, trusted_ref=trusted_ref,
             deadline_monotonic=deadline_monotonic, clock_fn=clock_fn,
         ).strip()
     else:
@@ -355,12 +382,32 @@ def build_owner_review_prompt(
             ).strip()
         except (FileNotFoundError, subprocess.CalledProcessError):
             global_contract = _GLOBAL_CONTRACT_V2_FALLBACK
-    baseline_prompt = extract_zh_owner_prompt(
-        _read_repo_file(
-            repo_root, spec["prompt_path"], trusted_ref=trusted_ref,
-            deadline_monotonic=deadline_monotonic, clock_fn=clock_fn,
-        ).strip()
-    )
+    if config.get("schema_version", 1) >= 2 and _is_stale_ai_only_global_contract(global_contract):
+        try:
+            fallback_global = _read_repo_file(_CONTROL_PLANE_ROOT, effective_global_path).strip()
+        except (FileNotFoundError, OSError, ValueError):
+            fallback_global = _GLOBAL_CONTRACT_V2_FALLBACK
+        global_contract = (
+            _GLOBAL_CONTRACT_V2_FALLBACK
+            if _is_stale_ai_only_global_contract(fallback_global)
+            else fallback_global
+        )
+    prompt_path = spec["prompt_path"]
+    raw_owner_prompt = _read_repo_file(
+        repo_root, prompt_path, trusted_ref=trusted_ref,
+        deadline_monotonic=deadline_monotonic, clock_fn=clock_fn,
+    ).strip()
+    if _contains_release_approval_ban(raw_owner_prompt):
+        try:
+            raw_owner_prompt = _read_repo_file(_CONTROL_PLANE_ROOT, prompt_path).strip()
+        except (FileNotFoundError, OSError):
+            pass
+    baseline_prompt = extract_zh_owner_prompt(raw_owner_prompt)
+    if _contains_release_approval_ban(baseline_prompt):
+        raise ValueError(
+            f"Owner {owner_id} baseline prompt contains legacy non-approving / AIMBA_RELEASE_APPROVAL ban "
+            f"clause even after control-plane fallback ({prompt_path})"
+        )
 
     role = spec["role"]
     is_chief = bool(spec.get("is_chief_owner"))

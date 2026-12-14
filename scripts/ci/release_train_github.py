@@ -187,7 +187,7 @@ class GitHubCLI:
     def reconcile_integration_release_protection(
         self, branch: str, required_checks: Sequence[str], *, locked: bool = False
     ) -> None:
-        """Reconcile a release/* branch to the strict daytime integration policy."""
+        """Reconcile a release/* branch to the daytime integration policy (strict=False)."""
         if self.dry_run:
             return
         payload = build_integration_protection_payload(required_checks, locked=locked)
