@@ -801,16 +801,12 @@ def extract_unfenced_outside_text(
     return "".join(parts)
 
 
-_OWNER_BODY_CONFLICT_RE = re.compile(
-    r"(?:^\s*(?:[#>*_\-\s]*)(?:final[\s_-]+verdict|verdict|decision|status|conclusion|最终裁决|裁决|结论)[*_\s]*[:：][*_\s]*(?:REJECT|ACCEPT_WITH_CHANGES|CHANGES_REQUESTED|BLOCK|FAIL)\b"
-    r"|\b(?:cannot\s+approve|do\s+not\s+approve|don't\s+approve|not\s+approved|unable\s+to\s+approve|accept_with_changes|changes_requested)\b"
-    r"|不予批准|不能批准|不予通过|拒绝合入|驳回发布)",
-    re.IGNORECASE | re.MULTILINE,
-)
-
-
 def has_owner_body_conflict(text: str, *, strip_block_markdown: bool = True) -> bool:
     """Check for conflicting rejection phrases outside fenced code blocks and single-line paired inline backticks."""
+    try:
+        from scripts.ci._release_approval_body_conflict import _OWNER_BODY_CONFLICT_RE
+    except ImportError:
+        from _release_approval_body_conflict import _OWNER_BODY_CONFLICT_RE  # type: ignore[no-redef]
     return bool(_OWNER_BODY_CONFLICT_RE.search(strip_code_for_conflict_scan(text, strip_block_markdown=strip_block_markdown)))
 
 

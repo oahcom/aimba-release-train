@@ -45,15 +45,11 @@ from release_train_selection_replay import (
 )
 from _release_train_integrated_conflict_guard import invoke_eject_replay_failures
 
-REQUIRED_CHECKS: Tuple[str, ...] = (
-    "BMCP conformance suite (hard gate)",
-    "GOV-DOC-001 structural checks",
-    "Test reachability",
-)
+REQUIRED_CHECKS: Tuple[str, ...] = ("BMCP conformance suite (hard gate)", "GOV-DOC-001 structural checks", "Test reachability")
 
 READY_LABEL = "ready-for-release"
 EJECTED_LABEL = "release-ejected"
-BLOCKING_LABELS = (EJECTED_LABEL, "release-train-ejected", "do-not-merge", "needs-owner-triage")
+BLOCKING_LABELS = (EJECTED_LABEL, "release-train-ejected", "do-not-merge", "needs-owner-triage", "owner-reject", "owner-rejected")
 REQUIRED_CHECKS_APP_ID = 15368
 
 CST = timezone(timedelta(hours=8))
