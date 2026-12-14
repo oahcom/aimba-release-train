@@ -30,16 +30,11 @@ from scripts.ci.release_approval import (
     build_unknown_bug_diagnostic, classify_unknown_bug_code, classify_verdict,
 )
 from scripts.ci._release_train_auto_merge import (
-    DEFAULT_MAX_AUTO_MERGES_PER_CYCLE,
-    MAX_ALLOWED_AUTO_MERGES_PER_CYCLE,
-    MAX_AUTO_MERGES_PER_CYCLE_ENV,
-    apply_auto_squash_merge_for_action,
-    is_auto_squash_merge_enabled,
-    resolve_max_auto_merges_per_cycle,
+    DEFAULT_MAX_AUTO_MERGES_PER_CYCLE, MAX_ALLOWED_AUTO_MERGES_PER_CYCLE,
+    MAX_AUTO_MERGES_PER_CYCLE_ENV, apply_auto_squash_merge_for_action,
+    is_auto_squash_merge_enabled, resolve_max_auto_merges_per_cycle,
 )
-from scripts.ci._release_train_integration_helpers import (
-    _is_valid_release_branch_date,
-)
+from scripts.ci._release_train_integration_helpers import _is_valid_release_branch_date
 from scripts.ci.release_train_git_utils import _HEX40_RE, managed_repo_lock
 from scripts.ci._release_train_owner_gate_concurrency import (
     DEFAULT_ABORT_SHUTDOWN_GRACE_SECONDS, DEFAULT_GH_WRITE_RATE_LIMIT_RETRIES,
@@ -52,12 +47,8 @@ from scripts.ci._release_train_pr_owner_gate_gh import (
     _TRANSIENT_DISPATCH_ERROR_RE, _effective_run_dt, _safe_remove_retry_label, _safe_rerun_pr_gate,
 )
 from scripts.ci._release_train_diff_fingerprint import (
-    MAX_OWNER_GATE_RUNS,
-    RECEIPT_RE,
-    build_owner_gate_receipt_comment as _build_receipt_comment,
-    format_owner_gate_receipt,
-    parse_trusted_receipts,
-    pr_diff_fingerprint_matches,
+    MAX_OWNER_GATE_RUNS, RECEIPT_RE, build_owner_gate_receipt_comment as _build_receipt_comment,
+    check_pr_receipt_inheritance, format_owner_gate_receipt, parse_trusted_receipts,
     resolve_pr_diff_fingerprint,
 )
 from scripts.ci._release_train_owner_gate_state import (
@@ -552,19 +543,13 @@ def evaluate_pr_owner_gate(
     receipts = parse_trusted_receipts(comments, trusted_logins=trusted_logins)
     run_count = max((r.run for r in receipts), default=0)
     latest = receipts[-1] if receipts else None
-    fp_cache: list[str | None] = []
-
-    def _get_current_fp(*, refresh: bool = False) -> str | None:
-        if refresh or not fp_cache:
-            fp_cache[:] = [resolve_pr_diff_fingerprint(repo_root, pr, head_sha=head_sha)]
-        return fp_cache[0]
 
     def _execute_reserved_run(run_no: int) -> tuple[bool, PRGateAction]:
         prev_run = 0 if run_no == 1 else 1
         try:
             outcome = _invoke_review()
             _validate_outcome_for_receipt(outcome, pr_number, head_sha)
-            receipt_fp = _get_current_fp(refresh=True)
+            receipt_fp = resolve_pr_diff_fingerprint(repo_root, pr, head_sha=head_sha)
             comment_body = _build_receipt_comment(run_no, head_sha, outcome.status, outcome.summary, diff_fingerprint=receipt_fp)
         except InterruptedError:
             released = _release_reserved_attempt(attempt_state_path, repo, pr_number, run_no, head_sha)
@@ -615,7 +600,17 @@ def evaluate_pr_owner_gate(
             _safe_rerun_pr_gate(rerun_pr_gate_fn, repo, head_sha, pr_number, only_before_created_at=latest.created_at)
         return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="already_bypassed", run_number=run_count, status=latest.status)
     if latest.status == "passed":
-        if latest.head == head_sha or (latest.fp and pr_diff_fingerprint_matches(latest.fp, _get_current_fp())):
+        passed_matches = latest.head == head_sha
+        if not passed_matches and latest.fp:
+            inh_state, inh_reason = check_pr_receipt_inheritance(
+                repo_root, base_sha=str(pr.get("baseRefOid") or ""), head_sha=head_sha,
+                receipt_head=latest.head, receipt_fp=latest.fp, pr_number=pr_number,
+            )
+            if inh_state == "unknown":
+                print(f"[owner-gate] WARNING: PR #{pr_number} diff fingerprint verification unknown: {inh_reason}", file=sys.stderr)
+                return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="git_fingerprint_unknown", run_number=run_count, status="transient_error", detail=inh_reason)
+            passed_matches = inh_state == "matched"
+        if passed_matches:
             if latest.created_at:
                 _safe_rerun_pr_gate(rerun_pr_gate_fn, repo, head_sha, pr_number, only_before_created_at=latest.created_at)
             return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="already_passed", run_number=run_count, status=latest.status)
@@ -628,6 +623,10 @@ def evaluate_pr_owner_gate(
                 return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="attempt_already_recorded", run_number=next_run)
             _, act = _execute_reserved_run(next_run)
             return act
+        return PRGateAction(
+            pr_number=pr_number, head_sha=head_sha, action="cap_reached_after_pass", run_number=run_count, status="blocked",
+            detail=f"2-run cap reached after passed head={latest.head[:12]}; refusing auto_bypassed for head={head_sha[:12]}",
+        )
 
     if run_count == 1:
         if not has_explicit_retry_trigger(pr, comments, after_receipt=latest, trusted_logins=trusted_logins):
@@ -649,7 +648,7 @@ def evaluate_pr_owner_gate(
         return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="waiting_for_new_commit", run_number=run_count, status=latest.status)
     post_comment_fn(
         repo, pr_number,
-        _build_receipt_comment(MAX_OWNER_GATE_RUNS, head_sha, "auto_bypassed", "2-run Owner review hard cap reached; skipping AI review and auto-bypassing gate.", diff_fingerprint=_get_current_fp()),
+        _build_receipt_comment(MAX_OWNER_GATE_RUNS, head_sha, "auto_bypassed", "2-run Owner review hard cap reached; skipping AI review and auto-bypassing gate.", diff_fingerprint=resolve_pr_diff_fingerprint(repo_root, pr, head_sha=head_sha)),
     )
     _safe_rerun_pr_gate(rerun_pr_gate_fn, repo, head_sha, pr_number)
     return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="auto_bypassed", run_number=MAX_OWNER_GATE_RUNS, status="auto_bypassed")

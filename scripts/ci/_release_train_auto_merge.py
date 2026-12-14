@@ -66,8 +66,7 @@ from scripts.ci._release_train_integration_helpers import (
 )
 from scripts.ci._release_train_owner_gate_concurrency import _GITHUB_WRITE_LOCK
 from scripts.ci._release_train_diff_fingerprint import (
-    compute_pr_diff_fingerprint,
-    pr_diff_fingerprint_matches,
+    check_pr_receipt_inheritance,
 )
 from scripts.ci._release_train_pr_owner_gate_gh import RELEASE_BRANCH_RE, _normalize_graphql_pr
 from scripts.ci.gh_transient_retry import (
@@ -564,8 +563,13 @@ def _fetch_and_verify_live_comments(
     latest_receipt = receipts[-1]
     receipt_matches = latest_receipt.head == head_sha
     if not receipt_matches and latest_receipt.status == "passed" and latest_receipt.fp and repo_root is not None and base_sha:
-        current_fp = compute_pr_diff_fingerprint(repo_root, base_sha, head_sha)
-        receipt_matches = pr_diff_fingerprint_matches(latest_receipt.fp, current_fp)
+        inh_state, inh_reason = check_pr_receipt_inheritance(
+            repo_root, base_sha=base_sha, head_sha=head_sha,
+            receipt_head=latest_receipt.head, receipt_fp=latest_receipt.fp, pr_number=pr_number,
+        )
+        if inh_state == "unknown":
+            return None, AutoMergeResult(pr_number=pr_number, head_sha=head_sha, status="transient_error", reason=f"{prefix}diff fingerprint verification unknown: {inh_reason}", command=command)
+        receipt_matches = inh_state == "matched"
     if latest_receipt.status != "passed" or not receipt_matches:
         return None, _refuse(
             pr_number,
@@ -585,6 +589,8 @@ def _fetch_and_verify_live_comments(
             base_sha=base_sha,
         )
         if not ev_ok:
+            if ev_reason.startswith("git_fingerprint_unknown:"):
+                return None, AutoMergeResult(pr_number=pr_number, head_sha=head_sha, status="transient_error", reason=f"{prefix}AIMBA_REVIEW_EVIDENCE unknown: {ev_reason}", command=command)
             return None, _refuse(pr_number, head_sha, f"{prefix}AIMBA_REVIEW_EVIDENCE invalid: {ev_reason}")
     return items, None
 
@@ -771,6 +777,8 @@ def maybe_auto_squash_merge(
         repo_root=repo_root, base_sha=base_sha,
     )
     if not ev_ok:
+        if ev_reason.startswith("git_fingerprint_unknown:"):
+            return AutoMergeResult(pr_number, head_sha, "transient_error", False, f"AIMBA_REVIEW_EVIDENCE unknown: {ev_reason}")
         return _refuse(pr_number, head_sha, f"AIMBA_REVIEW_EVIDENCE invalid: {ev_reason}")
 
     raw_title = " ".join(str(live_pr.get("title") or "").splitlines()).strip()
@@ -816,14 +824,15 @@ def maybe_auto_squash_merge(
             pr_probe_timeout = _compute_locked_probe_timeout(cycle_deadline, clock_fn)
             if pr_probe_timeout is None:
                 return AutoMergeResult(pr_number, head_sha, "skipped", False, "cycle_deadline exhausted after acquiring GitHub write lock", cmd)
-            _, _, _, locked_merge_body, locked_pr_err = _fetch_and_validate_pr_snapshot(
+            locked_pr, _, _, locked_merge_body, locked_pr_err = _fetch_and_validate_pr_snapshot(
                 repo, pr_number, head_sha, active_release_branch=active_release_branch,
                 get_pr_fn=get_pr_fn, body_builder_fn=body_builder_fn, locked_timeout=pr_probe_timeout,
                 expected_title=raw_title, expected_body=live_body, expected_merge_body=merge_body,
                 prepare_body=True, command=cmd,
             )
-            if locked_pr_err is not None or locked_merge_body is None:
+            if locked_pr_err is not None or locked_pr is None or locked_merge_body is None:
                 return locked_pr_err or _refuse(pr_number, head_sha, "pre-merge locked PR refresh failed")
+            locked_base_sha = str(locked_pr.get("baseRefOid") or "").strip().lower()
             stop_res = _check_stop_or_deadline(
                 pr_number, head_sha, "after pre-merge locked PR refresh",
                 stop_requested_fn=stop_requested_fn, abort_event=abort_event, check_deadline=False, command=cmd,
@@ -837,7 +846,7 @@ def maybe_auto_squash_merge(
                 repo, pr_number, head_sha, trusted_logins=trusted_logins,
                 get_comments_fn=get_comments_fn, session_verifier=session_verifier,
                 commit_ts=commit_ts, verify_evidence=True, locked_timeout=comments_probe_timeout, command=cmd,
-                repo_root=repo_root, base_sha=base_sha,
+                repo_root=repo_root, base_sha=locked_base_sha,
             )
             if locked_comments_err is not None:
                 return locked_comments_err

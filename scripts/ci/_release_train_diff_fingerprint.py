@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import contextlib
 import re
 import subprocess
 import sys
@@ -42,44 +43,196 @@ def pr_diff_fingerprint_matches(expected_fp: str | None, actual_fp: str | None) 
     return bool(norm_exp and norm_act and norm_exp == norm_act)
 
 
-def compute_pr_diff_fingerprint(
-    repo_root: Path | str | None,
-    base_sha: str,
-    head_sha: str,
-    *,
-    timeout: float = 15.0,
-) -> str | None:
-    """Compute stable SHA-256 fingerprint of `git diff --raw --no-renames <merge_base>..<head_sha>`.
-
-    Returns a 32-char lowercase hex digest when both commits exist in `repo_root` and the
-    diff parses cleanly, or None (Fail-Closed) on missing commits, invalid SHAs, or git errors.
-    Pure `update-branch` merges (no business code or conflict edits) produce an identical digest.
-    """
-    if repo_root is None:
-        return None
-    root_path = Path(repo_root)
-    if not root_path.is_dir():
-        return None
-    norm_base = str(base_sha or "").strip().lower()
-    norm_head = str(head_sha or "").strip().lower()
-    if not (_GIT_SHA_RE.fullmatch(norm_base) and _GIT_SHA_RE.fullmatch(norm_head)):
-        return None
-
+def _has_local_commit(root_path: Path, sha: str, *, timeout: float = 10.0) -> bool | None:
+    """Return True if `sha` exists as a commit in `root_path`, False if missing, None on git/OS error."""
     try:
-        mb = subprocess.run(
-            ["git", "-C", str(root_path), "merge-base", norm_base, norm_head],
+        proc = subprocess.run(
+            ["git", "-C", str(root_path), "cat-file", "-e", f"{sha}^{{commit}}"],
             capture_output=True,
-            text=True,
             timeout=timeout,
             check=False,
         )
     except (OSError, subprocess.SubprocessError):
         return None
+    if proc.returncode == 0:
+        return True
+    stderr_l = (proc.stderr or b"").decode("utf-8", errors="replace").lower()
+    if "not a git repository" in stderr_l or "dubious ownership" in stderr_l or "unable to read" in stderr_l:
+        return None
+    return False
+
+
+def _collect_missing_commits(
+    root_path: Path,
+    shas: Sequence[str],
+    *,
+    timeout: float = 10.0,
+) -> tuple[list[str] | None, str]:
+    missing: list[str] = []
+    for sha in shas:
+        present = _has_local_commit(root_path, sha, timeout=timeout)
+        if present is None:
+            return None, f"git cat-file runtime error checking {sha[:12]} in {root_path}"
+        if not present:
+            missing.append(sha)
+    return missing, ""
+
+
+def ensure_commits_fetched(
+    repo_root: Path | str | None,
+    shas: Sequence[str],
+    *,
+    pr_number: int | None = None,
+    remote: str = "origin",
+    timeout: float = 30.0,
+) -> tuple[bool, str]:
+    """Ensure all commit SHAs exist locally in `repo_root`, fetching read-only on demand.
+
+    Returns `(True, "ok")` when every SHA is locally reachable, or `(False, reason)` on
+    lock/fetch/git runtime failures or unreachable commits (UNKNOWN state, never mismatch).
+    Safe to call while the current thread already holds `managed_repo_lock(repo_root)`.
+    """
+    if repo_root is None:
+        return False, "repo_root is None"
+    root_path = Path(repo_root)
+    if not root_path.is_dir():
+        return False, f"repo_root does not exist: {root_path}"
+
+    unique_shas: list[str] = []
+    for raw in shas:
+        norm = str(raw or "").strip().lower()
+        if not norm:
+            continue
+        if not _GIT_SHA_RE.fullmatch(norm):
+            return False, f"invalid git SHA: {raw!r}"
+        if norm not in unique_shas:
+            unique_shas.append(norm)
+    if not unique_shas:
+        return True, "ok"
+
+    missing, check_err = _collect_missing_commits(root_path, unique_shas, timeout=min(timeout, 10.0))
+    if missing is None:
+        return False, check_err
+    if not missing:
+        return True, "ok"
+
+    from scripts.ci.release_train_git_utils import is_managed_repo_lock_held, managed_repo_lock
+    from scripts.ci.release_train_github import build_github_git_env
+
+    lock_ctx = (
+        contextlib.nullcontext()
+        if is_managed_repo_lock_held(root_path)
+        else managed_repo_lock(root_path, timeout_seconds=min(timeout, 30.0))
+    )
+    try:
+        with lock_ctx:
+            missing, check_err = _collect_missing_commits(root_path, unique_shas, timeout=min(timeout, 10.0))
+            if missing is None:
+                return False, check_err
+            if not missing:
+                return True, "ok"
+
+            git_env = build_github_git_env()
+            last_err = ""
+
+            def _run_readonly_fetch(refspecs: Sequence[str]) -> bool:
+                nonlocal last_err
+                try:
+                    proc = subprocess.run(
+                        [
+                            "git",
+                            "-C",
+                            str(root_path),
+                            "fetch",
+                            "--no-tags",
+                            "--no-write-fetch-head",
+                            remote,
+                            *refspecs,
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=timeout,
+                        check=False,
+                        env=git_env,
+                    )
+                except (OSError, subprocess.SubprocessError) as exc:
+                    last_err = str(exc)[:240]
+                    return False
+                if proc.returncode != 0:
+                    last_err = (proc.stderr or proc.stdout or f"rc={proc.returncode}").strip()[:240]
+                    return False
+                return True
+
+            if isinstance(pr_number, int) and pr_number > 0:
+                _run_readonly_fetch([f"refs/pull/{pr_number}/head"])
+                missing, check_err = _collect_missing_commits(root_path, missing, timeout=min(timeout, 10.0))
+                if missing is None:
+                    return False, check_err
+                if not missing:
+                    return True, "ok"
+
+            if not _run_readonly_fetch(missing) and len(missing) > 1:
+                for sha in list(missing):
+                    _run_readonly_fetch([sha])
+
+            missing, check_err = _collect_missing_commits(root_path, missing, timeout=min(timeout, 10.0))
+            if missing is None:
+                return False, check_err
+            if not missing:
+                return True, "ok"
+            short_missing = ", ".join(s[:12] for s in missing)
+            detail = f": {last_err}" if last_err else ""
+            return False, f"commits unavailable after git fetch ({short_missing}){detail}"
+    except (OSError, TimeoutError, subprocess.SubprocessError) as exc:
+        return False, f"managed_repo_lock/fetch failed: {exc}"
+
+
+def compute_pr_diff_fingerprint_result(
+    repo_root: Path | str | None,
+    base_sha: str,
+    head_sha: str,
+    *,
+    timeout: float = 15.0,
+) -> tuple[str | None, str | None]:
+    """Compute PR diff fingerprint and separate deterministic None from Git runtime errors.
+
+    Returns `(fingerprint, runtime_error)`:
+    - `(hex32, None)` on a valid, non-empty diff with a unique merge-base.
+    - `(None, None)` on deterministic Fail-Closed boundaries (empty diff, !=1 merge-bases,
+      disjoint histories, invalid SHA, or missing repo_root).
+    - `(None, error_message)` on Git/OS runtime failures (timeout, corrupt/missing commit).
+    """
+    if repo_root is None:
+        return None, None
+    root_path = Path(repo_root)
+    if not root_path.is_dir():
+        return None, None
+    norm_base = str(base_sha or "").strip().lower()
+    norm_head = str(head_sha or "").strip().lower()
+    if not (_GIT_SHA_RE.fullmatch(norm_base) and _GIT_SHA_RE.fullmatch(norm_head)):
+        return None, None
+
+    try:
+        mb = subprocess.run(
+            ["git", "-C", str(root_path), "merge-base", "--all", norm_base, norm_head],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return None, f"git merge-base runtime error: {exc}"
+    if mb.returncode == 1:
+        return None, None
     if mb.returncode != 0:
-        return None
-    merge_base = (mb.stdout or "").strip().lower()
+        err = (mb.stderr or mb.stdout or f"rc={mb.returncode}").strip()[:200]
+        return None, f"git merge-base failed (rc={mb.returncode}): {err}"
+    bases = [ln.strip().lower() for ln in (mb.stdout or "").splitlines() if ln.strip()]
+    if len(bases) != 1:
+        return None, None
+    merge_base = bases[0]
     if not _GIT_SHA_RE.fullmatch(merge_base):
-        return None
+        return None, f"invalid merge-base output: {merge_base!r}"
 
     try:
         diff = subprocess.run(
@@ -98,10 +251,12 @@ def compute_pr_diff_fingerprint(
             timeout=timeout,
             check=False,
         )
-    except (OSError, subprocess.SubprocessError):
-        return None
+    except (OSError, subprocess.SubprocessError) as exc:
+        return None, f"git diff runtime error: {exc}"
     if diff.returncode != 0:
-        return None
+        err_b = diff.stderr or b""
+        err = (err_b.decode("utf-8", errors="replace") if isinstance(err_b, (bytes, bytearray)) else str(err_b)).strip()[:200]
+        return None, f"git diff failed (rc={diff.returncode}): {err}"
 
     raw_out = diff.stdout
     if isinstance(raw_out, str):
@@ -116,23 +271,25 @@ def compute_pr_diff_fingerprint(
         if tokens and tokens[-1] == b"":
             tokens.pop()
         if len(tokens) % 2 != 0:
-            return None
+            return None, "malformed git diff --raw -z output"
         for idx in range(0, len(tokens), 2):
             meta_b = tokens[idx]
             path_b = tokens[idx + 1]
             try:
                 meta = meta_b.decode("ascii").strip()
             except UnicodeDecodeError:
-                return None
+                return None, "non-ascii metadata in git diff --raw -z output"
             if not meta.startswith(":"):
-                return None
+                return None, "unexpected git diff --raw metadata prefix"
             parts = meta[1:].split()
             if len(parts) != 5:
-                return None
+                return None, "unexpected git diff --raw field count"
             src_mode, dst_mode, src_sha, dst_sha, status = parts
             records.append(
                 (path_b, status.upper(), src_mode, dst_mode, src_sha.lower(), dst_sha.lower())
             )
+    if not records:
+        return None, None
 
     digest = hashlib.sha256()
     digest.update(_FP_DOMAIN_PREFIX)
@@ -140,22 +297,34 @@ def compute_pr_diff_fingerprint(
         digest.update(f"{status}\t{src_mode}\t{dst_mode}\t{src_sha}\t{dst_sha}\t".encode("ascii"))
         digest.update(path_b)
         digest.update(b"\x00")
-    return digest.hexdigest()[:DIFF_FINGERPRINT_HEX_LEN]
+    return digest.hexdigest()[:DIFF_FINGERPRINT_HEX_LEN], None
 
 
-def is_git_ancestor(
+def compute_pr_diff_fingerprint(
+    repo_root: Path | str | None,
+    base_sha: str,
+    head_sha: str,
+    *,
+    timeout: float = 15.0,
+) -> str | None:
+    """Compute stable SHA-256 fingerprint of `git diff --raw --no-renames <merge_base>..<head_sha>`."""
+    fp, _ = compute_pr_diff_fingerprint_result(repo_root, base_sha, head_sha, timeout=timeout)
+    return fp
+
+
+def is_git_ancestor_tri(
     repo_root: Path | str | None,
     ancestor_sha: str,
     descendant_sha: str,
     *,
     timeout: float = 15.0,
-) -> bool:
-    """Return True iff `ancestor_sha` is a Git ancestor of `descendant_sha` in `repo_root`."""
+) -> bool | None:
+    """Return True if ancestor, False if not ancestor, or None on Git/OS runtime error."""
     if repo_root is None:
-        return False
+        return None
     root_path = Path(repo_root)
     if not root_path.is_dir():
-        return False
+        return None
     norm_anc = str(ancestor_sha or "").strip().lower()
     norm_desc = str(descendant_sha or "").strip().lower()
     if not (_GIT_SHA_RE.fullmatch(norm_anc) and _GIT_SHA_RE.fullmatch(norm_desc)):
@@ -168,8 +337,127 @@ def is_git_ancestor(
             check=False,
         )
     except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode == 0:
+        return True
+    if proc.returncode == 1:
         return False
-    return proc.returncode == 0
+    return None
+
+
+def is_git_ancestor(
+    repo_root: Path | str | None,
+    ancestor_sha: str,
+    descendant_sha: str,
+    *,
+    timeout: float = 15.0,
+) -> bool:
+    """Return True iff `ancestor_sha` is a Git ancestor of `descendant_sha` in `repo_root`."""
+    return is_git_ancestor_tri(repo_root, ancestor_sha, descendant_sha, timeout=timeout) is True
+
+
+def check_pr_receipt_inheritance(
+    repo_root: Path | str | None,
+    *,
+    base_sha: str,
+    head_sha: str,
+    receipt_head: str,
+    receipt_fp: str | None,
+    pr_number: int | None = None,
+    remote: str = "origin",
+    timeout: float = 30.0,
+) -> tuple[str, str]:
+    """Verify owner-gate receipt inheritance with on-demand fetch + ancestry + diff fingerprint.
+
+    Returns `("matched", "ok")`, `("mismatch", reason)`, or `("unknown", reason)`.
+    """
+    norm_fp = normalize_diff_fingerprint(receipt_fp)
+    if not norm_fp:
+        return "mismatch", "missing or invalid receipt fingerprint"
+    norm_base = str(base_sha or "").strip().lower()
+    norm_head = str(head_sha or "").strip().lower()
+    norm_receipt_head = str(receipt_head or "").strip().lower()
+    if repo_root is None or not norm_base or not norm_head or not norm_receipt_head:
+        return "mismatch", "missing repo_root or SHA context for receipt inheritance"
+
+    fetched_ok, fetch_reason = ensure_commits_fetched(
+        repo_root,
+        [norm_base, norm_head, norm_receipt_head],
+        pr_number=pr_number,
+        remote=remote,
+        timeout=timeout,
+    )
+    if not fetched_ok:
+        return "unknown", f"ensure_commits_fetched failed: {fetch_reason}"
+
+    anc = is_git_ancestor_tri(repo_root, norm_receipt_head, norm_head, timeout=min(timeout, 15.0))
+    if anc is None:
+        return "unknown", f"git ancestry check failed for {norm_receipt_head[:12]}..{norm_head[:12]}"
+    if not anc:
+        return "mismatch", f"receipt head {norm_receipt_head[:12]} is not a git ancestor of {norm_head[:12]}"
+
+    current_fp, fp_err = compute_pr_diff_fingerprint_result(
+        repo_root, norm_base, norm_head, timeout=min(timeout, 15.0)
+    )
+    if fp_err is not None:
+        return "unknown", fp_err
+    if not pr_diff_fingerprint_matches(norm_fp, current_fp):
+        return "mismatch", f"diff fingerprint mismatch (receipt={norm_fp[:12]} vs current={(current_fp or 'none')[:12]})"
+    return "matched", "ok"
+
+
+def check_pr_evidence_inheritance(
+    repo_root: Path | str | None,
+    *,
+    base_sha: str,
+    head_sha: str,
+    evidence_head: str,
+    pr_number: int | None = None,
+    remote: str = "origin",
+    timeout: float = 30.0,
+) -> tuple[str, str]:
+    """Verify V2 review evidence inheritance with on-demand fetch + ancestry + diff fingerprint.
+
+    Returns `("matched", "ok")`, `("mismatch", reason)`, or `("unknown", reason)`.
+    """
+    norm_base = str(base_sha or "").strip().lower()
+    norm_head = str(head_sha or "").strip().lower()
+    norm_ev_head = str(evidence_head or "").strip().lower()
+    if repo_root is None or not norm_base or not norm_head or not norm_ev_head:
+        return "mismatch", "missing repo_root or SHA context for evidence inheritance"
+
+    fetched_ok, fetch_reason = ensure_commits_fetched(
+        repo_root,
+        [norm_base, norm_head, norm_ev_head],
+        pr_number=pr_number,
+        remote=remote,
+        timeout=timeout,
+    )
+    if not fetched_ok:
+        return "unknown", f"ensure_commits_fetched failed: {fetch_reason}"
+
+    anc = is_git_ancestor_tri(repo_root, norm_ev_head, norm_head, timeout=min(timeout, 15.0))
+    if anc is None:
+        return "unknown", f"git ancestry check failed for {norm_ev_head[:12]}..{norm_head[:12]}"
+    if not anc:
+        return "mismatch", f"evidence head {norm_ev_head[:12]} is not a git ancestor of {norm_head[:12]}"
+
+    head_fp, head_err = compute_pr_diff_fingerprint_result(
+        repo_root, norm_base, norm_head, timeout=min(timeout, 15.0)
+    )
+    if head_err is not None:
+        return "unknown", head_err
+    if not head_fp:
+        return "mismatch", "current head diff fingerprint unavailable (fail-closed)"
+
+    ev_fp, ev_err = compute_pr_diff_fingerprint_result(
+        repo_root, norm_base, norm_ev_head, timeout=min(timeout, 15.0)
+    )
+    if ev_err is not None:
+        return "unknown", ev_err
+    if not pr_diff_fingerprint_matches(ev_fp, head_fp):
+        return "mismatch", "evidence diff fingerprint mismatch"
+    return "matched", "ok"
 
 
 def resolve_pr_diff_fingerprint(

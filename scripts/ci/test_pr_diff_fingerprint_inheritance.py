@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import subprocess
 import tempfile
 import unittest
@@ -11,7 +12,9 @@ from typing import Any
 
 from scripts.ci import _release_train_auto_merge as auto_merge
 from scripts.ci import _release_train_diff_fingerprint as fp_mod
+from scripts.ci import _release_train_owner_gate_scan_priority as scan_prio
 from scripts.ci import release_train_evidence as ev
+from scripts.ci import release_train_git_utils as git_utils
 from scripts.ci import release_train_pr_owner_gate as gate
 
 
@@ -336,6 +339,271 @@ class TestPRDiffFingerprintInheritance(unittest.TestCase):
         )
         self.assertFalse(ok_tampered)
         self.assertIn("HMAC signature mismatch", reason_tampered)
+
+        # P0-3: Owner Gate and auto-merge MUST also reject non-ancestor receipt Fail-Closed
+        replay_receipt_r1 = gate.format_owner_gate_receipt(1, replay_sha, "passed", diff_fingerprint=fp_mod.compute_pr_diff_fingerprint(self.repo, self.base_1, self.pr_head_1))
+        review_calls: list[int] = []
+        act_non_anc = gate.evaluate_pr_owner_gate(
+            "oahcom/aimba-release-train",
+            _make_pr(101, base_sha=self.base_2, head_sha=self.pr_head_2),
+            comments=[_comment(replay_receipt_r1)],
+            trusted_logins=frozenset({"oahcom"}),
+            repo_root=self.repo,
+            run_owner_review_fn=lambda *_a, **_kw: (review_calls.append(1), gate.OwnerReviewOutcome(status="passed"))[1],
+            post_comment_fn=lambda *_a: None,
+            rerun_pr_gate_fn=lambda *_a, **_kw: 0,
+        )
+        self.assertEqual(act_non_anc.action, "reviewed_run2")
+        self.assertEqual(review_calls, [1])
+
+        _, err_non_anc = auto_merge._fetch_and_verify_live_comments(
+            "oahcom/aimba-release-train",
+            101,
+            self.pr_head_2,
+            trusted_logins=frozenset({"oahcom"}),
+            get_comments_fn=lambda _r, _n: [_comment(replay_receipt_r1)],
+            repo_root=self.repo,
+            base_sha=self.base_2,
+        )
+        self.assertIsNotNone(err_non_anc)
+        self.assertEqual(err_non_anc.status, "refused")
+
+    def test_cap_reached_after_pass_never_auto_bypasses_on_new_business_code(self) -> None:
+        # P0-2: run_count == 2 and latest.status == "passed" followed by new business commit MUST NOT auto_bypass
+        fp1 = fp_mod.compute_pr_diff_fingerprint(self.repo, self.base_1, self.pr_head_1)
+        self.assertIsNotNone(fp1)
+        (self.repo / "feature.py").write_text("VALUE = 99\\n", encoding="utf-8")
+        _git(self.repo, "commit", "-am", "feat: post-cap business change")
+        pr_head_3 = _git(self.repo, "rev-parse", "HEAD")
+
+        receipt_r2 = gate.format_owner_gate_receipt(2, self.pr_head_1, "passed", diff_fingerprint=fp1)
+        posted: list[str] = []
+        review_calls: list[int] = []
+        rerun_calls: list[int] = []
+        act = gate.evaluate_pr_owner_gate(
+            "oahcom/aimba-release-train",
+            _make_pr(101, base_sha=self.base_2, head_sha=pr_head_3),
+            comments=[_comment(receipt_r2)],
+            trusted_logins=frozenset({"oahcom"}),
+            repo_root=self.repo,
+            run_owner_review_fn=lambda *_a, **_kw: (review_calls.append(1), gate.OwnerReviewOutcome(status="passed"))[1],
+            post_comment_fn=lambda _r, _n, body: posted.append(body),
+            rerun_pr_gate_fn=lambda *_a, **_kw: (rerun_calls.append(1), 0)[1],
+        )
+        self.assertEqual(act.action, "cap_reached_after_pass")
+        self.assertEqual(act.status, "blocked")
+        self.assertEqual(posted, [])
+        self.assertEqual(review_calls, [])
+        self.assertEqual(rerun_calls, [])
+
+    def test_on_demand_git_fetch_from_bare_remote_and_unknown_vs_mismatch(self) -> None:
+        # P0-1: Set up a real bare remote `origin` and a stale clone missing base_2 & pr_head_2
+        bare = Path(self._td.name) / "origin.git"
+        _git(Path(self._td.name), "init", "--bare", str(bare))
+        _git(bare, "config", "uploadpack.allowReachableSHA1InWant", "true")
+        _git(self.repo, "remote", "add", "origin", str(bare))
+        # Push initial state (base_1 + pr_head_1) first, then clone stale_clone
+        _git(self.repo, "push", "origin", f"{self.base_1}:refs/heads/main", f"{self.pr_head_1}:refs/heads/feat/pr-101")
+        stale_clone = Path(self._td.name) / "stale_clone"
+        _git(Path(self._td.name), "clone", str(bare), str(stale_clone))
+
+        # Now push updated main (base_2) and PR ref (refs/pull/101/head -> pr_head_2) to bare remote
+        _git(self.repo, "push", "origin", f"{self.base_2}:refs/heads/main", f"{self.pr_head_2}:refs/pull/101/head")
+
+        # Confirm stale_clone is missing base_2 and pr_head_2 before on-demand fetch
+        self.assertEqual(
+            subprocess.run(["git", "-C", str(stale_clone), "cat-file", "-e", f"{self.pr_head_2}^{{commit}}"], capture_output=True).returncode,
+            128,
+        )
+
+        fp1 = fp_mod.compute_pr_diff_fingerprint(self.repo, self.base_1, self.pr_head_1)
+        receipt = gate.format_owner_gate_receipt(1, self.pr_head_1, "passed", diff_fingerprint=fp1)
+        ev_comment = _make_v2_evidence_comment(self.pr_head_1)
+        comments = [_comment(receipt), _comment(ev_comment)]
+
+        # 1) evaluate_pr_owner_gate fetches on demand and inherits already_passed (0 AI calls)
+        review_calls: list[int] = []
+        act = gate.evaluate_pr_owner_gate(
+            "oahcom/aimba-release-train",
+            _make_pr(101, base_sha=self.base_2, head_sha=self.pr_head_2),
+            comments=comments,
+            trusted_logins=frozenset({"oahcom"}),
+            repo_root=stale_clone,
+            run_owner_review_fn=lambda *_a, **_kw: (review_calls.append(1), gate.OwnerReviewOutcome(status="passed"))[1],
+            post_comment_fn=lambda *_a: None,
+            rerun_pr_gate_fn=lambda *_a, **_kw: 0,
+        )
+        self.assertEqual(act.action, "already_passed")
+        self.assertEqual(review_calls, [])
+
+        # 2) ensure_commits_fetched inside managed_repo_lock does NOT deadlock on another stale clone
+        stale_clone_locked = Path(self._td.name) / "stale_clone_locked"
+        _git(Path(self._td.name), "clone", "--no-local", "--single-branch", "--branch", "feat/pr-101", str(bare), str(stale_clone_locked))
+        self.assertEqual(
+            subprocess.run(["git", "-C", str(stale_clone_locked), "cat-file", "-e", f"{self.pr_head_2}^{{commit}}"], capture_output=True).returncode,
+            128,
+        )
+        with git_utils.managed_repo_lock(stale_clone_locked, timeout_seconds=5.0):
+            ok_f, reason_f = fp_mod.ensure_commits_fetched(
+                stale_clone_locked, [self.base_2, self.pr_head_2, self.pr_head_1], pr_number=101,
+            )
+        self.assertTrue(ok_f, reason_f)
+
+        # 3) _fetch_and_verify_live_comments & verify_review_evidence succeed on stale clone via on-demand fetch
+        stale_clone_am = Path(self._td.name) / "stale_clone_am"
+        _git(Path(self._td.name), "clone", "--no-local", "--single-branch", "--branch", "feat/pr-101", str(bare), str(stale_clone_am))
+        self.assertEqual(
+            subprocess.run(["git", "-C", str(stale_clone_am), "cat-file", "-e", f"{self.pr_head_2}^{{commit}}"], capture_output=True).returncode,
+            128,
+        )
+        items, err = auto_merge._fetch_and_verify_live_comments(
+            "oahcom/aimba-release-train",
+            101,
+            self.pr_head_2,
+            trusted_logins=frozenset({"oahcom"}),
+            get_comments_fn=lambda _r, _n: comments,
+            session_verifier=lambda _m, s: (s == self.pr_head_1, "ok"),
+            commit_ts="2026-12-14T00:00:00Z",
+            verify_evidence=True,
+            repo_root=stale_clone_am,
+            base_sha=self.base_2,
+        )
+        self.assertIsNone(err)
+        self.assertIsNotNone(items)
+
+        # 4) Broken remote -> UNKNOWN (transient_error), NEVER folded into mismatch or auto_bypassed
+        stale_broken = Path(self._td.name) / "stale_broken"
+        _git(Path(self._td.name), "clone", "--no-local", "--single-branch", "--branch", "feat/pr-101", str(bare), str(stale_broken))
+        _git(stale_broken, "remote", "set-url", "origin", str(Path(self._td.name) / "missing-remote.git"))
+
+        posted_broken: list[str] = []
+        receipt_r2 = gate.format_owner_gate_receipt(2, self.pr_head_1, "passed", diff_fingerprint=fp1)
+        act_unknown = gate.evaluate_pr_owner_gate(
+            "oahcom/aimba-release-train",
+            _make_pr(101, base_sha=self.base_2, head_sha=self.pr_head_2),
+            comments=[_comment(receipt_r2)],
+            trusted_logins=frozenset({"oahcom"}),
+            repo_root=stale_broken,
+            post_comment_fn=lambda _r, _n, body: posted_broken.append(body),
+            rerun_pr_gate_fn=lambda *_a, **_kw: 0,
+        )
+        self.assertEqual(act_unknown.action, "git_fingerprint_unknown")
+        self.assertEqual(act_unknown.status, "transient_error")
+        self.assertEqual(posted_broken, [])
+
+        _, err_unknown = auto_merge._fetch_and_verify_live_comments(
+            "oahcom/aimba-release-train",
+            101,
+            self.pr_head_2,
+            trusted_logins=frozenset({"oahcom"}),
+            get_comments_fn=lambda _r, _n: [_comment(receipt_r2)],
+            repo_root=stale_broken,
+            base_sha=self.base_2,
+        )
+        self.assertIsNotNone(err_unknown)
+        self.assertEqual(err_unknown.status, "transient_error")
+
+        ok_ev_unk, reason_ev_unk = ev.verify_review_evidence(
+            [ev_comment],
+            self.pr_head_2,
+            session_verifier=lambda _m, _s: (True, "ok"),
+            min_schema_version=ev.EVIDENCE_SCHEMA_V2,
+            repo_root=stale_broken,
+            base_sha=self.base_2,
+            pr_number=101,
+        )
+        self.assertFalse(ok_ev_unk)
+        self.assertTrue(reason_ev_unk.startswith("git_fingerprint_unknown:"), reason_ev_unk)
+
+    def test_empty_diff_chmod_and_criss_cross_merge_base_boundaries(self) -> None:
+        # P1-2: Deduplicated RECEIPT_RE
+        self.assertIs(scan_prio._RECEIPT_RE, fp_mod.RECEIPT_RE)
+
+        # Empty diff -> None (Fail-Closed)
+        _git(self.repo, "checkout", "-b", "feat/empty", self.base_1)
+        _git(self.repo, "commit", "--allow-empty", "-m", "chore: empty commit")
+        empty_head = _git(self.repo, "rev-parse", "HEAD")
+        self.assertIsNone(fp_mod.compute_pr_diff_fingerprint(self.repo, self.base_1, self.base_1))
+        self.assertIsNone(fp_mod.compute_pr_diff_fingerprint(self.repo, self.base_1, empty_head))
+
+        # chmod +x permission bit change -> distinct fingerprint
+        fp1 = fp_mod.compute_pr_diff_fingerprint(self.repo, self.base_1, self.pr_head_1)
+        _git(self.repo, "checkout", "-b", "feat/chmod", self.pr_head_1)
+        os.chmod(self.repo / "feature.py", 0o755)
+        _git(self.repo, "add", "feature.py")
+        _git(self.repo, "commit", "-m", "chore: chmod +x feature.py")
+        chmod_head = _git(self.repo, "rev-parse", "HEAD")
+        fp_chmod = fp_mod.compute_pr_diff_fingerprint(self.repo, self.base_1, chmod_head)
+        self.assertIsNotNone(fp_chmod)
+        self.assertNotEqual(fp1, fp_chmod)
+
+        # Criss-cross multi merge-base -> None (Fail-Closed)
+        _git(self.repo, "checkout", "-b", "cc-a", self.base_1)
+        (self.repo / "cc_a.txt").write_text("a1\\n", encoding="utf-8")
+        _git(self.repo, "add", "cc_a.txt")
+        _git(self.repo, "commit", "-m", "cc a1")
+        a1 = _git(self.repo, "rev-parse", "HEAD")
+
+        _git(self.repo, "checkout", "-b", "cc-b", self.base_1)
+        (self.repo / "cc_b.txt").write_text("b1\\n", encoding="utf-8")
+        _git(self.repo, "add", "cc_b.txt")
+        _git(self.repo, "commit", "-m", "cc b1")
+        b1 = _git(self.repo, "rev-parse", "HEAD")
+
+        _git(self.repo, "checkout", "cc-a")
+        _git(self.repo, "merge", "--no-edit", b1)
+        a2 = _git(self.repo, "rev-parse", "HEAD")
+
+        _git(self.repo, "checkout", "cc-b")
+        _git(self.repo, "merge", "--no-edit", a1)
+        b2 = _git(self.repo, "rev-parse", "HEAD")
+
+        all_mb = [ln.strip() for ln in _git(self.repo, "merge-base", "--all", a2, b2).splitlines() if ln.strip()]
+        self.assertEqual(len(all_mb), 2)
+        self.assertIsNone(fp_mod.compute_pr_diff_fingerprint(self.repo, a2, b2))
+
+    def test_maybe_auto_squash_merge_locked_recheck_uses_fresh_base_sha(self) -> None:
+        # P1-1: If baseRefOid drifts while waiting for lock so diff fingerprint changes, locked recheck MUST refuse
+        fp1 = fp_mod.compute_pr_diff_fingerprint(self.repo, self.base_1, self.pr_head_1)
+        receipt = gate.format_owner_gate_receipt(1, self.pr_head_1, "passed", diff_fingerprint=fp1)
+        ev_comment = _make_v2_evidence_comment(self.pr_head_1)
+        comments = [_comment(receipt), _comment(ev_comment)]
+
+        # Create a drifted base commit that already contains feature.py=2 (so diff against pr_head_2 becomes empty -> None)
+        _git(self.repo, "checkout", "-b", "release/drifted", self.pr_head_2)
+        (self.repo / "other_drifted.txt").write_text("drifted\\n", encoding="utf-8")
+        _git(self.repo, "add", "other_drifted.txt")
+        _git(self.repo, "commit", "-m", "chore: drifted base subsuming pr_head_2")
+        drifted_base = _git(self.repo, "rev-parse", "HEAD")
+        self.assertIsNone(fp_mod.compute_pr_diff_fingerprint(self.repo, drifted_base, self.pr_head_2))
+
+        pr_initial = {
+            **_make_pr(101, base_sha=self.base_2, head_sha=self.pr_head_2),
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN",
+        }
+        pr_locked_drifted = {**pr_initial, "baseRefOid": drifted_base}
+        pr_fetches = iter([pr_initial, pr_locked_drifted])
+        merge_calls: list[Any] = []
+
+        res = auto_merge.maybe_auto_squash_merge(
+            "oahcom/aimba-release-train",
+            pr_initial,
+            comments=comments,
+            active_release_branch="release/2026-12-14",
+            trusted_logins=frozenset({"oahcom"}),
+            repo_root=self.repo,
+            required_checks=("ci-check",),
+            env={"AIMBA_OWNER_GATE_AUTO_SQUASH_MERGE": "1"},
+            session_verifier=lambda _m, s: (s == self.pr_head_1, "ok"),
+            get_pr_fn=lambda *_a, **_kw: next(pr_fetches),
+            get_comments_fn=lambda *_a, **_kw: comments,
+            get_check_runs_fn=lambda *_a, **_kw: [{"name": "ci-check", "status": "completed", "conclusion": "success"}],
+            run_merge_fn=lambda *a, **kw: (merge_calls.append((a, kw)), subprocess.CompletedProcess(a[0], 0, "", ""))[1],
+        )
+        self.assertEqual(res.status, "refused", res.reason)
+        self.assertFalse(res.merged)
+        self.assertEqual(merge_calls, [])
 
 
 if __name__ == "__main__":

@@ -16,11 +16,7 @@ if _CI_DIR not in sys.path:
 sys.modules.setdefault("release_train_evidence", sys.modules[__name__])
 sys.modules.setdefault("scripts.ci.release_train_evidence", sys.modules[__name__])
 from release_train_eleven_questions import prompt_requires_eleven_questions
-from _release_train_diff_fingerprint import (
-    compute_pr_diff_fingerprint,
-    is_git_ancestor,
-    pr_diff_fingerprint_matches,
-)
+from _release_train_diff_fingerprint import check_pr_evidence_inheritance
 from release_train_evidence_schema import (
     ALLOWED_REVIEW_PROVIDERS, CANONICAL_EVIDENCE_FIELDS, CHATGPT_REVIEW_PROVIDERS,
     DEFAULT_SCHEMA_V2_CUTOFF_UTC, EVIDENCE_SCHEMA_V1, EVIDENCE_SCHEMA_V2, GEMINI_REVIEWER_RE,
@@ -512,8 +508,6 @@ def verify_review_evidence(
     first_failure: Optional[str] = None
     norm_base = str(base_sha or "").strip().lower()
     can_inherit = repo_root is not None and bool(norm_base)
-    head_fp_computed = False
-    head_fp: Optional[str] = None
     for body in reversed(comments or []):
         for _, obj in iter_review_evidence_markers(body or "", pattern=REVIEW_EVIDENCE_RE):
             ev_sha = _ev_str(obj, "head_sha", strip=False)
@@ -527,13 +521,17 @@ def verify_review_evidence(
             else:
                 if not can_inherit:
                     continue
-                if not head_fp_computed:
-                    head_fp = compute_pr_diff_fingerprint(repo_root, norm_base, head_sha)
-                    head_fp_computed = True
-                if not head_fp or not is_git_ancestor(repo_root, ev_sha, head_sha):
+                inh_state, inh_reason = check_pr_evidence_inheritance(
+                    repo_root,
+                    base_sha=norm_base,
+                    head_sha=head_sha,
+                    evidence_head=ev_sha,
+                    pr_number=pr_number,
+                )
+                if inh_state == "unknown":
+                    first_failure = first_failure or f"git_fingerprint_unknown: {inh_reason}"
                     continue
-                ev_fp = compute_pr_diff_fingerprint(repo_root, norm_base, ev_sha)
-                if not pr_diff_fingerprint_matches(ev_fp, head_fp):
+                if inh_state != "matched":
                     continue
                 verify_sha = ev_sha
             if verdict != "APPROVE_2X":
