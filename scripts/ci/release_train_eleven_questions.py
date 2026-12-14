@@ -116,6 +116,44 @@ def _skip_blockquote_lines(s: str, pos: int) -> int:
     return pos
 
 
+def _find_html_tag_end(s: str, start: int, next_gt: int) -> Tuple[int, int]:
+    """Find the unquoted ``>`` closing an HTML start tag from ``start``.
+
+    Returns ``(tag_end, updated_next_gt)`` in strict O(N) amortized time:
+    when ``[start, next_gt)`` contains no ``"`` or ``'``, ``next_gt`` is
+    returned in O(1); otherwise single/double-quoted attribute spans are
+    skipped so ``>`` inside quotes never terminates the tag prematurely.
+    """
+    if next_gt == -1:
+        return -1, -1
+    if next_gt < start:
+        next_gt = s.find(">", start)
+        if next_gt == -1:
+            return -1, -1
+    q1 = s.find('"', start, next_gt)
+    q2 = s.find("'", start, next_gt)
+    if q1 == -1 and q2 == -1:
+        return next_gt, next_gt
+    pos = q1 if q2 == -1 or (q1 != -1 and q1 < q2) else q2
+    quote = s[pos]
+    pos += 1
+    while True:
+        close_q = s.find(quote, pos)
+        if close_q == -1:
+            return -1, next_gt
+        pos = close_q + 1
+        gt = s.find(">", pos)
+        if gt == -1:
+            return -1, -1
+        q1 = s.find('"', pos, gt)
+        q2 = s.find("'", pos, gt)
+        if q1 == -1 and q2 == -1:
+            return gt, gt
+        pos = q1 if q2 == -1 or (q1 != -1 and q1 < q2) else q2
+        quote = s[pos]
+        pos += 1
+
+
 def _skip_nested_html_tag(s: str, start: int, tag: str) -> int:
     """Strict O(N) nested ``<pre>``/``<code>`` skipper; returns end offset after outer close or ``-1`` if unclosed."""
     tok_re = _HTML_PRE_TOKEN_START_RE if tag == "pre" else _HTML_CODE_TOKEN_START_RE
@@ -134,13 +172,12 @@ def _skip_nested_html_tag(s: str, start: int, tag: str) -> int:
             else:
                 pos = m.end()
             continue
-        if next_gt != -1 and next_gt < m.end():
-            next_gt = s.find(">", m.end())
-        if next_gt == -1:
+        tag_end, next_gt = _find_html_tag_end(s, m.end(), next_gt)
+        if tag_end == -1:
             return -1
-        if not (next_gt > m.end() and s[next_gt - 1] == "/"):
+        if not (tag_end > m.end() and s[tag_end - 1] == "/"):
             depth += 1
-        pos = next_gt + 1
+        pos = tag_end + 1
     return pos
 
 
@@ -203,11 +240,10 @@ def _strip_non_authoritative_text(text: str, *, strip_inline_backticks: bool = T
         if s[i] == "<" and next_gt != -1:
             tm = _HTML_PRE_CODE_TAG_START_RE.match(s, i)
             if tm is not None:
-                if next_gt < tm.end():
-                    next_gt = s.find(">", tm.end())
-                if next_gt != -1:
-                    after_open = next_gt + 1
-                    if next_gt > tm.end() and s[next_gt - 1] == "/":
+                tag_end, next_gt = _find_html_tag_end(s, tm.end(), next_gt)
+                if tag_end != -1:
+                    after_open = tag_end + 1
+                    if tag_end > tm.end() and s[tag_end - 1] == "/":
                         i = after_open
                         continue
                     closed_end = _skip_nested_html_tag(s, after_open, tm.group(1).lower())

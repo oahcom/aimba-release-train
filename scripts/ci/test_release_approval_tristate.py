@@ -2518,5 +2518,75 @@ class TestRound2ThreePartyAuditRemediation(unittest.TestCase):
         self.assertEqual(parsed.verdict, "UNKNOWN")
         self.assertTrue(parsed.is_bug)
 
+    def test_r11_p1_html_attribute_quotes_cannot_bypass_pre_code_isolation(self) -> None:
+        valid_b = _block(owner="B", sha=SHA_HEAD, session_id=SID_1, verdict="APPROVE", rejected_prs="none")
+        fenced_b = f"```yaml\n{valid_b}```\n"
+        bypass_cases = (
+            ("pre_double_quote_plain", f'<pre title="> </pre>">\n{valid_b}\n</pre>'),
+            ("pre_single_quote_plain", f"<pre title='> </pre>'>\n{valid_b}\n</pre>"),
+            ("code_double_quote_plain", f'<code title="> </code>">\n{valid_b}\n</code>'),
+            ("code_single_quote_plain", f"<code title='> </code>'>\n{valid_b}\n</code>"),
+            ("PRE_upper_double_quote", f'<PRE title="> </PRE>">\n{valid_b}\n</PRE>'),
+            ("CODE_upper_single_quote", f"<CODE title='> </CODE>'>\n{valid_b}\n</CODE>"),
+            ("pre_double_quote_fenced", f'<pre title="> </pre>">\n{fenced_b}</pre>'),
+            ("pre_single_quote_fenced", f"<pre title='> </pre>'>\n{fenced_b}</pre>"),
+            ("code_double_quote_fenced", f'<code title="> </code>">\n{fenced_b}</code>'),
+            ("nested_pre_double_quote", f'<pre><pre title="> </pre>">inner</pre>\n{valid_b}\n</pre>'),
+            ("nested_pre_single_quote_fenced", f"<pre><pre title='> </pre>'>inner</pre>\n{fenced_b}</pre>"),
+        )
+        for label, payload in bypass_cases:
+            with self.subTest(case=label):
+                self.assertNotIn("AIMBA_RELEASE_APPROVAL", ra.strip_non_authoritative_markdown(payload))
+                self.assertIsNone(rav.find_trailing_fenced_approval(payload))
+                parsed, _ = ra.parse_owner_approval_tristate(
+                    payload,
+                    expected_owner="B",
+                    expected_sha=SHA_HEAD,
+                    expected_session_id=SID_1,
+                    require_expected_session_id=True,
+                )
+                self.assertEqual(parsed.verdict, "UNKNOWN")
+                self.assertTrue(parsed.is_bug)
+
+        self_closing_payload = f'<pre title="a>b"/>\n{fenced_b}'
+        self.assertIsNotNone(rav.find_trailing_fenced_approval(self_closing_payload))
+        parsed_sc, _ = ra.parse_owner_approval_tristate(
+            self_closing_payload,
+            expected_owner="B",
+            expected_sha=SHA_HEAD,
+            expected_session_id=SID_1,
+            require_expected_session_id=True,
+        )
+        self.assertEqual(parsed_sc.verdict, "APPROVE")
+        self.assertFalse(parsed_sc.is_bug)
+
+    def test_r11_p1_html_quote_scanner_linear_performance_on_pathological_inputs(self) -> None:
+        import time
+
+        for label, payload in (
+            ("pre_dquote_32k", ('<pre "' * 32000) + "\n```\n"),
+            ("pre_attr_dquote_16k", ('<pre a=" ' * 16000) + "\n```\n"),
+            ("pre_dquote_32k_trailing_gt", ('<pre "' * 32000) + ">\n```\n"),
+            ("pre_attr_gt_16k", ('<pre a=">' * 16000) + "\n```\n"),
+        ):
+            with self.subTest(case=label):
+                t0 = time.perf_counter()
+                self.assertIsNone(rav.find_trailing_fenced_approval(payload))
+                self.assertLess(time.perf_counter() - t0, 0.1, f"find_trailing slow on {label}")
+                t1 = time.perf_counter()
+                ra.strip_non_authoritative_markdown(payload)
+                self.assertLess(time.perf_counter() - t1, 0.1, f"strip_non_auth slow on {label}")
+                t2 = time.perf_counter()
+                parsed, _ = ra.parse_owner_approval_tristate(
+                    payload,
+                    expected_owner="B",
+                    expected_sha=SHA_HEAD,
+                    expected_session_id=SID_1,
+                    require_expected_session_id=True,
+                )
+                self.assertLess(time.perf_counter() - t2, 0.1, f"parse_tristate slow on {label}")
+                self.assertEqual(parsed.verdict, "UNKNOWN")
+                self.assertTrue(parsed.is_bug)
+
 if __name__ == "__main__":
     unittest.main()

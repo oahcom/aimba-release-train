@@ -25,6 +25,7 @@ try:
         _LINE_BREAK_CHARS,
         _LINE_BREAK_RE,
         _find_closing_backticks,
+        _find_html_tag_end,
         _next_line_span,
         _skip_blockquote_lines,
         _skip_nested_html_tag,
@@ -38,6 +39,7 @@ except ImportError:
         _LINE_BREAK_CHARS,
         _LINE_BREAK_RE,
         _find_closing_backticks,
+        _find_html_tag_end,
         _next_line_span,
         _skip_blockquote_lines,
         _skip_nested_html_tag,
@@ -196,11 +198,10 @@ def find_trailing_fenced_approval(text: str) -> _TrailingFenceMatch | None:
             if next_gt != -1:
                 tm = _HTML_PRE_CODE_TAG_START_RE.match(trimmed, i)
                 if tm is not None:
-                    if next_gt < tm.end():
-                        next_gt = trimmed.find(">", tm.end())
-                    if next_gt != -1:
-                        after_open = next_gt + 1
-                        if next_gt > tm.end() and trimmed[next_gt - 1] == "/":
+                    tag_end, next_gt = _find_html_tag_end(trimmed, tm.end(), next_gt)
+                    if tag_end != -1:
+                        after_open = tag_end + 1
+                        if tag_end > tm.end() and trimmed[tag_end - 1] == "/":
                             i = after_open
                             continue
                         closed_end = _skip_nested_html_tag(trimmed, after_open, tm.group(1).lower())
