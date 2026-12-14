@@ -238,12 +238,13 @@ class TestPROwnerGateBoundedConcurrency(unittest.TestCase):
     def test_config_resolvers_defaults_and_clamping(self) -> None:
         self.assertEqual(gate.resolve_max_concurrent_prs(env={}), 1)
         self.assertEqual(gate.resolve_max_concurrent_prs(env={gate.MAX_CONCURRENT_PRS_ENV: "4"}), 4)
-        self.assertEqual(gate.resolve_max_concurrent_prs(env={gate.MAX_CONCURRENT_PRS_ENV: "99"}), 6)
+        self.assertEqual(gate.resolve_max_concurrent_prs(env={gate.MAX_CONCURRENT_PRS_ENV: "99"}), 16)
         self.assertEqual(gate.resolve_max_concurrent_prs(env={gate.MAX_CONCURRENT_PRS_ENV: "0"}), 1)
         self.assertEqual(gate.resolve_max_concurrent_prs(env={gate.MAX_CONCURRENT_PRS_ENV: "bad"}), 1)
 
         self.assertEqual(gate.resolve_max_in_flight_dispatches(env={}), 2)
-        self.assertEqual(gate.resolve_max_in_flight_dispatches(env={gate.MAX_IN_FLIGHT_DISPATCHES_ENV: "10"}), 6)
+        self.assertEqual(gate.resolve_max_in_flight_dispatches(env={gate.MAX_IN_FLIGHT_DISPATCHES_ENV: "10"}), 10)
+        self.assertEqual(gate.resolve_max_in_flight_dispatches(env={gate.MAX_IN_FLIGHT_DISPATCHES_ENV: "99"}), 16)
         self.assertEqual(gate.resolve_max_in_flight_dispatches(env={gate.MAX_IN_FLIGHT_DISPATCHES_ENV: "-1"}), 2)
 
         self.assertEqual(gate.resolve_submit_stagger_seconds(env={}), 4.0)

@@ -721,5 +721,69 @@ class ReleaseTrainPromotionSplitHardeningTests(unittest.TestCase):
         self.assertEqual(remote_heads, "")
 
 
+
+
+class TestLocalReplayPrescreen(unittest.TestCase):
+    def test_local_replay_conflict_prescreened_with_single_ci_call(self) -> None:
+        """A conflicting PR in a chunk must be isolated locally so remote CI runs only once."""
+        import subprocess, tempfile
+        from release_train_promotion_split import PromotionCandidate, isolate_and_build_promotion_head
+
+        with tempfile.TemporaryDirectory() as tmp:
+            def git(*args: str) -> str:
+                r = subprocess.run(["git", *args], cwd=tmp, check=True, capture_output=True, text=True)
+                return r.stdout.strip()
+
+            git("init", "-b", "main")
+            git("config", "user.email", "ci@test.local")
+            git("config", "user.name", "CI")
+            (Path(tmp) / "shared.txt").write_text("base\n", encoding="utf-8")
+            git("add", "shared.txt")
+            git("commit", "-m", "base")
+            base_sha = git("rev-parse", "HEAD")
+
+            git("checkout", "-b", "pr1", base_sha)
+            (Path(tmp) / "shared.txt").write_text("pr1\n", encoding="utf-8")
+            git("add", "shared.txt")
+            git("commit", "-m", "pr1")
+            sha1 = git("rev-parse", "HEAD")
+
+            git("checkout", "-b", "pr2", base_sha)
+            (Path(tmp) / "shared.txt").write_text("pr2-conflict\n", encoding="utf-8")
+            git("add", "shared.txt")
+            git("commit", "-m", "pr2")
+            sha2 = git("rev-parse", "HEAD")
+
+            git("checkout", "-b", "pr3", base_sha)
+            (Path(tmp) / "other.txt").write_text("pr3\n", encoding="utf-8")
+            git("add", "other.txt")
+            git("commit", "-m", "pr3")
+            sha3 = git("rev-parse", "HEAD")
+
+            git("checkout", "main")
+
+            ci_calls = []
+            def verify_ci(head_sha: str, subset):
+                ci_calls.append([c.pr_number for c in subset])
+                return True, []
+
+            cands = [
+                PromotionCandidate(pr_number=1, sha=sha1, head_sha=sha1),
+                PromotionCandidate(pr_number=2, sha=sha2, head_sha=sha2),
+                PromotionCandidate(pr_number=3, sha=sha3, head_sha=sha3),
+            ]
+            _head, accepted, ejected = isolate_and_build_promotion_head(
+                cands,
+                base_sha=base_sha,
+                staging_branch="release-staging/split-test-prescreen",
+                repo_dir=tmp,
+                verify_candidate_ci=verify_ci,
+                batch_size=10,
+            )
+            self.assertEqual([c.pr_number for c in accepted], [1, 3])
+            self.assertEqual([(f.pr_number, f.stage) for f in ejected], [(2, "replay")])
+            self.assertEqual(ci_calls, [[1, 3]])
+
+
 if __name__ == "__main__":
     unittest.main()
