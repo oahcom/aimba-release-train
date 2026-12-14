@@ -186,17 +186,31 @@ def release_flock_safely(fd: int) -> None:
         pass
 
 @contextlib.contextmanager
-def managed_temp_workspace(*, prefix: str = "aimba-release-train-", base_dir: str | None = None) -> Iterator[str]:
+def managed_temp_workspace(
+    *,
+    prefix: str = "aimba-release-train-",
+    base_dir: str | None = None,
+    wal: Any = None,
+) -> Iterator[str]:
     td = tempfile.mkdtemp(prefix=prefix, dir=base_dir)
+    if wal is not None and hasattr(wal, "record_tmp_dir"):
+        wal.record_tmp_dir(td)
     try:
         yield td
     finally:
+        removed = False
         try:
             shutil.rmtree(td)
+            removed = True
         except FileNotFoundError:
-            pass
+            removed = True
         except OSError as exc:
             print(f"WARNING: clean {td}: {exc}", file=sys.stderr)
+        if wal is not None and removed:
+            if hasattr(wal, "clear_tmp_dir"):
+                wal.clear_tmp_dir()
+            if hasattr(wal, "finalize_if_empty"):
+                wal.finalize_if_empty()
 
 def cleanup_stale_temp_dirs(
     base_dir: Path, *, prefixes: Sequence[str] = ("aimba-release-train-", "aimba-release-recover-"),

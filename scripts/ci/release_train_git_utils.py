@@ -442,11 +442,17 @@ def _replay_one_commit(
             "reason": "cherry_pick_blocked_by_missing_ancestor",
             "transient": True,
         }
-    return "failed", {
+    err: Dict[str, Any] = {
         "number": number,
         "commit": sha,
         "reason": "cherry_pick_conflict_after_main_hotfix",
     }
+    if number is None:
+        err["transient"] = True
+        attested_by_pr = item.get("attested_by_pr")
+        if isinstance(attested_by_pr, int) and not isinstance(attested_by_pr, bool) and attested_by_pr > 0:
+            err["attested_by_pr"] = attested_by_pr
+    return "failed", err
 
 
 def _replay_commit_into(

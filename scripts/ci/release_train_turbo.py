@@ -288,7 +288,7 @@ class TurboSupervisor:
         self._now_utc_fn = now_utc_fn
         self._pre_cycle_hooks_fn = pre_cycle_hooks_fn
         self._owner_gate_bg_fn = owner_gate_bg_fn
-        self._stop_requested = False
+        self._stop_event = threading.Event()
         self._active_proc: Optional[subprocess.Popen[str]] = None
         self._owner_gate_thread: Optional[threading.Thread] = None
         self._transient_streak = 0
@@ -296,8 +296,19 @@ class TurboSupervisor:
         self._last_blocked_identity: Optional[WorkIdentity] = None
         self._last_idle_identity: Optional[WorkIdentity] = None
 
+    @property
+    def _stop_requested(self) -> bool:
+        return self._stop_event.is_set()
+
+    @_stop_requested.setter
+    def _stop_requested(self, value: bool) -> None:
+        if value:
+            self._stop_event.set()
+        else:
+            self._stop_event.clear()
+
     def request_stop(self, signum: int = signal.SIGTERM) -> None:
-        self._stop_requested = True
+        self._stop_event.set()
         proc = self._active_proc
         if signum in (signal.SIGTERM, signal.SIGINT):
             _turbo_helpers.signal_process_graceful(proc, signum)
@@ -305,7 +316,10 @@ class TurboSupervisor:
             _turbo_helpers.signal_process_group(proc, signum)
 
     def _sleep_interruptible(self, seconds: float) -> None:
-        if seconds <= 0 or self._stop_requested:
+        if seconds <= 0 or self._stop_event.is_set():
+            return
+        if self._sleep_fn is time.sleep:
+            self._stop_event.wait(timeout=seconds)
             return
         self._sleep_fn(seconds)
 

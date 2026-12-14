@@ -424,3 +424,19 @@ def run_cancellable_subprocess(
     finally:
         if active_guard is not None:
             active_guard.registry.unregister(proc)
+
+
+def format_cancelled_run_payload(repo: str, *, dry_run: bool, reason: str) -> Dict[str, Any]:
+    """Build structured JSON payload when a release-train run exits cleanly on SIGTERM/SIGINT."""
+    return {
+        "mode": "dry_run" if dry_run else "execute",
+        "repo": repo,
+        "status": "cancelled",
+        "blocked": False,
+        "promoted": False,
+        "error_type": "RunCancelledError",
+        "blocking_reason": reason,
+        "retry_class": "transient",
+        "retry_after_seconds": 0,
+        "blocker_kind": "cancelled",
+    }

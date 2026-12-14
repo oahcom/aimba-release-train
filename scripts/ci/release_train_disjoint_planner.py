@@ -58,23 +58,30 @@ def normalize_repo_path(raw_path: str) -> str:
     return cleaned.strip("/")
 
 
+def _match_glob_segments(path_parts: Sequence[str], pat_parts: Sequence[str]) -> bool:
+    """Match POSIX path segments against glob segments with full multi-segment `**` support."""
+    n, m = len(path_parts), len(pat_parts)
+    dp = [[False] * (m + 1) for _ in range(n + 1)]
+    dp[0][0] = True
+    for j in range(1, m + 1):
+        if pat_parts[j - 1] == "**":
+            dp[0][j] = dp[0][j - 1]
+    for i in range(1, n + 1):
+        for j in range(1, m + 1):
+            if pat_parts[j - 1] == "**":
+                dp[i][j] = dp[i][j - 1] or dp[i - 1][j]
+            elif fnmatch.fnmatchcase(path_parts[i - 1], pat_parts[j - 1]):
+                dp[i][j] = dp[i - 1][j - 1]
+    return dp[n][m]
+
+
 def _glob_matches_path(path: str, pattern: str) -> bool:
     """Match a POSIX repo-relative path against a glob supporting `**` segments."""
     norm_path = normalize_repo_path(path)
     norm_pat = normalize_repo_path(pattern)
     if not norm_path or not norm_pat:
         return False
-    if fnmatch.fnmatchcase(norm_path, norm_pat):
-        return True
-    if norm_pat.endswith("/**"):
-        prefix = norm_pat[:-3].rstrip("/")
-        if norm_path == prefix or norm_path.startswith(prefix + "/"):
-            return True
-    if norm_pat.startswith("**/"):
-        tail = norm_pat[3:]
-        if fnmatch.fnmatchcase(norm_path, tail) or fnmatch.fnmatchcase(norm_path.rsplit("/", 1)[-1], tail):
-            return True
-    return False
+    return _match_glob_segments(norm_path.split("/"), norm_pat.split("/"))
 
 
 def is_shared_surface_path(

@@ -12,6 +12,7 @@ if _REPO_ROOT not in sys.path:
 import scripts.ci.release_train_promotion_entry as pe
 from scripts.ci._release_train_integration_sync import eject_replay_failures
 from scripts.ci.release_train_git_utils import replay_verified_commits
+from scripts.ci._release_train_turbo_helpers import classify_retry_outcome_impl
 
 
 class _FakeGH:
@@ -19,6 +20,7 @@ class _FakeGH:
         self.labels: list[tuple[int, str]] = []
         self.comments: list[tuple[int, str]] = []
         self.ejected: list[tuple[int, str]] = []
+        self.ejected_flags: list[bool] = []
         if support_add_label:
             if use_add_pr_label:
                 self.add_pr_label = self._record_label
@@ -33,6 +35,7 @@ class _FakeGH:
 
     def eject_pr(self, pr_number: int, reason: str, *, is_integrated: bool = False) -> None:
         self.ejected.append((pr_number, reason))
+        self.ejected_flags.append(is_integrated)
 
 
 def test_owner_reject_cascade_never_labels_even_on_repeated_hits(tmp_path: Path):
@@ -274,6 +277,117 @@ def test_phase0_real_git_repo_e2e_eject_replay_failures_escalates_needs_owner_tr
     )
     assert gh.labels == [(3918, "needs-owner-triage")]
     assert gh.ejected == []
+
+
+def test_phase0_null_pr_main_hotfix_conflict_unblocks_and_ejects_attesting_pr(tmp_path: Path):
+    repo = tmp_path / "repo_null_attested"
+    repo.mkdir()
+    _git(repo, "init")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "user.name", "Test User")
+    _git(repo, "checkout", "-b", "main")
+    (repo / "workflow.yml").write_text("base\n", encoding="utf-8")
+    _git(repo, "add", "workflow.yml")
+    _git(repo, "commit", "-m", "base")
+    base_sha = _git(repo, "rev-parse", "HEAD")
+
+    # Branch release/2026-12-14 before main hotfix: direct commit + attested PR #4187 + unrelated PR #4188
+    _git(repo, "checkout", "-b", "release/2026-12-14", base_sha)
+    (repo / "workflow.yml").write_text("direct-change\n", encoding="utf-8")
+    _git(repo, "commit", "-am", "chore: direct workflow push")
+    direct_sha = _git(repo, "rev-parse", "HEAD")
+
+    (repo / "unrelated.txt").write_text("ok\n", encoding="utf-8")
+    _git(repo, "add", "unrelated.txt")
+    _git(repo, "commit", "-m", "feat: unrelated (#4188)")
+    c_4188 = _git(repo, "rev-parse", "HEAD")
+
+    # Main hotfix modifies workflow.yml differently -> cherry-pick of direct_sha conflicts
+    _git(repo, "checkout", "main")
+    (repo / "workflow.yml").write_text("main-hotfix\n", encoding="utf-8")
+    _git(repo, "commit", "-am", "fix: hotfix workflow (#4193)")
+    hotfix_main_sha = _git(repo, "rev-parse", "HEAD")
+
+    _git(repo, "checkout", "-B", "release-staging/2026-12-14", hotfix_main_sha)
+    run_git = lambda args: subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True)
+
+    # 1) Retroactively attested commit (pr_number=None, attested_by_pr=4187)
+    replayed, ejected = replay_verified_commits(
+        [
+            {"commit": {"sha": direct_sha}, "pr_number": None, "attested_by_pr": 4187},
+            {"commit": {"sha": c_4188}, "pr_number": 4188},
+        ],
+        run_git,
+    )
+    assert [item["pr_number"] for item in replayed] == [4188]
+    assert len(ejected) == 1
+    assert ejected[0]["number"] is None
+    assert ejected[0]["commit"] == direct_sha
+    assert ejected[0]["reason"] == "cherry_pick_conflict_after_main_hotfix"
+    assert ejected[0]["transient"] is True
+    assert ejected[0]["attested_by_pr"] == 4187
+
+    gh = _FakeGH()
+    eject_replay_failures(gh, ejected, "release/2026-12-14", main_sha=hotfix_main_sha)
+    assert len(gh.ejected) == 1
+    assert gh.ejected[0][0] == 4187
+    assert gh.ejected_flags == [True]
+    assert "cherry_pick_conflict_after_main_hotfix" in gh.ejected[0][1]
+    assert direct_sha[:12] in gh.ejected[0][1]
+
+    rc_no_partial = classify_retry_outcome_impl(
+        status="blocked", promoted=False, partial_batch=False, ejected=ejected,
+        blocking_reason="#None: cherry_pick_conflict_after_main_hotfix",
+    )
+    assert rc_no_partial == ("blocked_transient", 120, "transient_replay_blocked")
+    rc_partial = classify_retry_outcome_impl(
+        status="blocked", promoted=False, partial_batch=True, ejected=ejected,
+        blocking_reason="#None: cherry_pick_conflict_after_main_hotfix",
+    )
+    assert rc_partial == ("progress", 0, "none")
+
+    # 2) Unassociated direct commit (pr_number=None, no attested_by_pr) must warn + defer transiently
+    _git(repo, "checkout", "-B", "release-staging/2026-12-14", hotfix_main_sha)
+    replayed_u, ejected_u = replay_verified_commits(
+        [{"commit": {"sha": direct_sha}, "pr_number": None}],
+        run_git,
+    )
+    assert replayed_u == []
+    assert len(ejected_u) == 1
+    assert ejected_u[0] == {
+        "number": None,
+        "commit": direct_sha,
+        "reason": "cherry_pick_conflict_after_main_hotfix",
+        "transient": True,
+    }
+    gh_u = _FakeGH()
+    stderr_buf = io.StringIO()
+    with contextlib.redirect_stderr(stderr_buf):
+        eject_replay_failures(gh_u, ejected_u, "release/2026-12-14", main_sha=hotfix_main_sha)
+    assert gh_u.ejected == []
+    assert direct_sha[:12] in stderr_buf.getvalue()
+    assert classify_retry_outcome_impl(
+        status="blocked", promoted=False, partial_batch=False, ejected=ejected_u,
+        blocking_reason="#None: cherry_pick_conflict_after_main_hotfix",
+    ) == ("blocked_transient", 120, "transient_replay_blocked")
+
+    # 3) PR-backed commit (pr_number=4190) hitting main hotfix conflict remains non-transient & permanent
+    _git(repo, "checkout", "release/2026-12-14")
+    (repo / "workflow.yml").write_text("pr-4190-change\n", encoding="utf-8")
+    _git(repo, "commit", "-am", "feat: pr 4190 (#4190)")
+    c_4190 = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "checkout", "-B", "release-staging/2026-12-14", hotfix_main_sha)
+    _rep_pr, ej_pr = replay_verified_commits([{"commit": {"sha": c_4190}, "pr_number": 4190}], run_git)
+    assert len(ej_pr) == 1
+    assert "transient" not in ej_pr[0]
+    gh_pr = _FakeGH()
+    eject_replay_failures(gh_pr, ej_pr, "release/2026-12-14", main_sha=hotfix_main_sha)
+    assert len(gh_pr.ejected) == 1
+    assert gh_pr.ejected[0][0] == 4190
+    assert classify_retry_outcome_impl(
+        status="blocked", promoted=False, partial_batch=False, ejected=ej_pr,
+        blocking_reason="#4190: cherry_pick_conflict_after_main_hotfix",
+    ) == ("blocked_permanent", 120, "ejected_prs")
 
 
 if __name__ == "__main__":

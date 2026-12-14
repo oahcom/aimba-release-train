@@ -36,6 +36,7 @@ _FORBIDDEN_LOG_PATTERNS: Tuple[str, ...] = (
     "Fail-Closed: cannot clean temporary",
     "PreflightContractError",
 )
+MANAGED_TMP_DIR_PREFIXES: Tuple[str, ...] = ("aimba-release-train-", "wt-", "aimba-wt-")
 
 
 @dataclass(frozen=True)
@@ -115,7 +116,11 @@ def snapshot_managed_dirs(tmp_dir: Path, repo_dirs: Sequence[Path] = ()) -> List
     """Snapshot existing managed tmp entries and `.git/worktrees/*` admin entries."""
     dirs: Set[str] = set()
     if tmp_dir.is_dir():
-        dirs.update(str(e) for e in tmp_dir.iterdir())
+        dirs.update(
+            str(e)
+            for e in tmp_dir.iterdir()
+            if e.name.startswith(MANAGED_TMP_DIR_PREFIXES)
+        )
     for rdir in repo_dirs:
         wt_admin = rdir / ".git" / "worktrees"
         if wt_admin.is_dir():

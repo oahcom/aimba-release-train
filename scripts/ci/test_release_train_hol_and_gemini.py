@@ -143,7 +143,11 @@ class ReleaseTrainHolAndGeminiTests(unittest.TestCase):
                     return {
                         "status": "succeeded",
                         "conversation_id": "11111111-1111-5111-8111-111111111111",
-                        "result": {"conversation_id": "11111111-1111-5111-8111-111111111111", "archive_path": str(archive)},
+                        "result": {
+                            "conversation_id": "11111111-1111-5111-8111-111111111111",
+                            "archive_path": str(archive),
+                            "resolved_provider": "gemini",
+                        },
                     }
 
             fc = _FakeGeminiClient()
