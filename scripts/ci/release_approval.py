@@ -71,6 +71,9 @@ try:
     from scripts.ci.release_train_eleven_questions import (
         _strip_non_authoritative_text,
         build_eleven_questions_prompt_block,
+        has_owner_body_conflict,
+        resolve_approval_body_slices,
+        summary_has_body_conflict,
         extract_zh_owner_prompt,
         mask_inline_backticks_preserving_offsets,
         strip_non_authoritative_block_markdown,
@@ -80,6 +83,9 @@ except ImportError:
     from release_train_eleven_questions import (  # type: ignore[no-redef]
         _strip_non_authoritative_text,
         build_eleven_questions_prompt_block,
+        has_owner_body_conflict,
+        resolve_approval_body_slices,
+        summary_has_body_conflict,
         extract_zh_owner_prompt,
         mask_inline_backticks_preserving_offsets,
         strip_non_authoritative_block_markdown,
@@ -169,12 +175,6 @@ _TRAILING_FENCED_APPROVAL_RE = re.compile(
     r"(?P<inner>[ \t]*AIMBA_RELEASE_APPROVAL[ \t]*:.*?)\n"
     r"[ \t]*\1[ \t]*\s*\Z",
     re.IGNORECASE | re.DOTALL,
-)
-_OWNER_BODY_CONFLICT_RE = re.compile(
-    r"(?:^\s*(?:[#>*_\-\s]*)(?:final[\s_-]+verdict|verdict|decision|status|conclusion|最终裁决|裁决|结论)[*_\s]*[:：][*_\s]*(?:REJECT|ACCEPT_WITH_CHANGES|CHANGES_REQUESTED|BLOCK|FAIL)\b"
-    r"|\b(?:cannot\s+approve|do\s+not\s+approve|don't\s+approve|not\s+approved|unable\s+to\s+approve|accept_with_changes|changes_requested)\b"
-    r"|不予批准|不能批准|不予通过|拒绝合入|驳回发布)",
-    re.IGNORECASE | re.MULTILINE,
 )
 _RELEASE_APPROVAL_BAN_RE = re.compile(
     r"(?:"
@@ -657,7 +657,8 @@ def _parse_single_approval_block(
         if seen_non_kv_after_fields:
             extra_lines.append(line)
             continue
-        fields[key] = m.group(2).strip().strip("`")
+        raw_val = m.group(2).strip()
+        fields[key] = raw_val if key == "summary" else raw_val.strip("`")
 
     missing_keys = sorted(_ALLOWED_APPROVAL_KEYS - set(fields.keys()))
     if missing_keys:
@@ -694,13 +695,13 @@ def _parse_single_approval_block(
 
     if verdict == "APPROVE":
         normalized_summary = " ".join(
-            "".join(char for char in summary.lower() if not unicodedata.category(char).startswith("P")).split()
+            "".join(char for char in summary.lower() if not unicodedata.category(char).startswith(("P", "S"))).split()
         )
         boilerplate_summaries = {
             "ok", "lgtm", "looks good", "looks good to me", "approved", "approve",
             "pass", "passed", "good", "fine", "yes", "ship it", "none", "na",
         }
-        if normalized_summary in boilerplate_summaries or len(re.sub(r"\s", "", summary)) < 12:
+        if normalized_summary in boilerplate_summaries or len(re.sub(r"\s", "", summary.replace("`", ""))) < 12:
             return None, f"Owner {expected_owner}: summary must cite concrete review rationale (boilerplate/too short)"
 
     raw_rejected = fields["rejected_prs"].strip()
@@ -711,9 +712,9 @@ def _parse_single_approval_block(
     )
     if parsed_rejected is None:
         return None, scope_reason
-    if verdict == "APPROVE" and extra_lines and _OWNER_BODY_CONFLICT_RE.search("\n".join(extra_lines)):
+    if verdict == "APPROVE" and extra_lines and has_owner_body_conflict("\n".join(extra_lines), strip_block_markdown=False):
         return None, f"Owner {expected_owner}: conflicting rejection phrase in approval block (Fail-Closed)"
-    if verdict == "APPROVE" and _OWNER_BODY_CONFLICT_RE.search(summary):
+    if verdict == "APPROVE" and summary_has_body_conflict(summary):
         return None, f"Owner {expected_owner}: conflicting rejection phrase in summary (Fail-Closed)"
 
     return (
@@ -758,10 +759,22 @@ def parse_owner_approval(
     if not matches:
         return None, f"Owner {expected_owner}: missing authoritative AIMBA_RELEASE_APPROVAL block"
 
+    block_clean_all = strip_non_authoritative_block_markdown(raw_text) if not used_trailing_fence else ""
+    block_clean_matches = (
+        list(APPROVAL_BLOCK_RE.finditer(mask_inline_backticks_preserving_offsets(block_clean_all)))
+        if not used_trailing_fence
+        else []
+    )
+    use_block_clean_bodies = not used_trailing_fence and len(block_clean_matches) == len(matches)
     parsed_blocks: list[OwnerApproval] = []
-    for m in matches:
+    for idx_m, m in enumerate(matches):
+        body_slice = (
+            block_clean_all[block_clean_matches[idx_m].start("body"):block_clean_matches[idx_m].end("body")]
+            if use_block_clean_bodies
+            else m.group("body")
+        )
         item, reason = _parse_single_approval_block(
-            m.group("body"),
+            body_slice,
             expected_owner=expected_owner,
             expected_sha=expected_sha,
             expected_session_id=expected_session_id,
@@ -778,23 +791,14 @@ def parse_owner_approval(
         return None, f"Owner {expected_owner}: conflicting AIMBA_RELEASE_APPROVAL blocks ({sorted(verdicts)})"
 
     chosen = parsed_blocks[-1]
-    if chosen.verdict == "APPROVE":
-        outside_text = auth_text if used_trailing_fence else APPROVAL_BLOCK_RE.sub("", auth_text)
-        if _OWNER_BODY_CONFLICT_RE.search(outside_text):
-            return None, f"Owner {expected_owner}: conflicting rejection phrase in authoritative body"
+    outside_text, eq_prefix = resolve_approval_body_slices(
+        raw_text, used_trailing_fence=used_trailing_fence, tf_match=tf_match,
+        approval_block_re=APPROVAL_BLOCK_RE, kv_re=KV_RE, mask_fn=mask_inline_backticks_preserving_offsets,
+    )
+    if chosen.verdict == "APPROVE" and has_owner_body_conflict(outside_text, strip_block_markdown=used_trailing_fence):
+        return None, f"Owner {expected_owner}: conflicting rejection phrase in authoritative body"
     if require_eleven_questions:
-        if used_trailing_fence and tf_match is not None:
-            eq_prefix = strip_non_authoritative_block_markdown(raw_text[:tf_match.start()])
-        else:
-            block_clean = strip_non_authoritative_block_markdown(raw_text)
-            block_matches = list(
-                APPROVAL_BLOCK_RE.finditer(mask_inline_backticks_preserving_offsets(block_clean))
-            )
-            block_start = block_matches[-1].start() if block_matches else 0
-            eq_prefix = block_clean[:block_start]
-        ok_q, q_reason = validate_eleven_questions_reply(
-            eq_prefix, expected_owner=expected_owner, pre_sliced=True
-        )
+        ok_q, q_reason = validate_eleven_questions_reply(eq_prefix, expected_owner=expected_owner, pre_sliced=True)
         if not ok_q:
             return None, q_reason
 
