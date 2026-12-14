@@ -195,26 +195,33 @@ def find_trailing_fenced_approval(text: str) -> _TrailingFenceMatch | None:
                     return None
                 i = end + 3
                 continue
-            if next_gt != -1:
-                tm = _HTML_PRE_CODE_TAG_START_RE.match(trimmed, i)
-                if tm is not None:
-                    tag_end, next_gt = _find_html_tag_end(trimmed, tm.end(), next_gt)
-                    if tag_end != -1:
-                        after_open = tag_end + 1
-                        if tag_end > tm.end() and trimmed[tag_end - 1] == "/":
-                            i = after_open
-                            continue
-                        closed_end = _skip_nested_html_tag(trimmed, after_open, tm.group(1).lower())
-                        if closed_end == -1:
-                            return None
-                        i = closed_end
-                        continue
+            tm = _HTML_PRE_CODE_TAG_START_RE.match(trimmed, i)
+            if tm is not None:
+                tag_end, next_gt = _find_html_tag_end(trimmed, tm.end(), next_gt)
+                if tag_end == -1:
+                    return None
+                after_open = tag_end + 1
+                if tag_end > tm.end() and trimmed[tag_end - 1] == "/":
+                    i = after_open
+                    continue
+                closed_end = _skip_nested_html_tag(trimmed, after_open, tm.group(1).lower())
+                if closed_end == -1:
+                    return None
+                i = closed_end
+                continue
         if trimmed[i] == "`":
             j = i
             while j < n and trimmed[j] == "`":
                 j += 1
             ticks = j - i
-            found = _find_closing_backticks(trimmed, j, ticks)
+            if ticks == 1:
+                cand = trimmed.find("`", j)
+                if cand != -1 and (cand + 1 >= n or trimmed[cand + 1] != "`"):
+                    i = cand + 1
+                    continue
+                found = -1 if cand == -1 else _find_closing_backticks(trimmed, cand, 1)
+            else:
+                found = _find_closing_backticks(trimmed, j, ticks)
             if found == -1:
                 return None
             i = found + ticks
@@ -793,17 +800,41 @@ def approval_decision_result_fields(approval_decision: Any) -> dict[str, Any]:
 
 _HWS = r"[^\S\r\n\x0b\x0c\x1c-\x1f\x85\u2028\u2029]"
 _OWNER_VERDICT_LINE_PAT = (
-    rf"^(?:{_HWS}|[#>*_+\-`])*(?:\d+[.)](?:{_HWS}|[*_`])*)?"
-    rf"(?:final(?:{_HWS}|[_\-])+verdict|verdict|decision|status|conclusion|最终裁决|裁决|结论)"
-    rf"(?:{_HWS}|[*_`])*[:：](?:{_HWS}|[*_`])*(?:REJECT|ACCEPT_WITH_CHANGES|CHANGES_REQUESTED|BLOCK|FAIL)\b"
+    rf"^(?>{_HWS}|[#>*_+\-`])*(?:\d+[.)](?>{_HWS}|[*_`])*)?"
+    rf"(?:final(?>{_HWS}|[_\-*`])+verdict|verdict|decision|status|conclusion|最终裁决|裁决|结论)"
+    rf"(?>{_HWS}|[*_`])*[:：](?>{_HWS}|[*_`])*(?:REJECT|ACCEPT_WITH_CHANGES|CHANGES_REQUESTED|BLOCK|FAIL)\b"
 )
 _OWNER_VERDICT_LINE_CONFLICT_RE = re.compile(_OWNER_VERDICT_LINE_PAT, re.IGNORECASE | re.MULTILINE)
-_OWNER_BODY_CONFLICT_RE = re.compile(
+_OWNER_PHRASE_HINT_RE = re.compile(
+    r"(?:cannot\s+approve|do\s+not\s+approve|don't\s+approve|not\s+approved|unable\s+to\s+approve"
+    r"|accept_with_changes|changes_requested|不予批准|不能批准|不予通过|拒绝合入|驳回发布)",
+    re.IGNORECASE,
+)
+_OWNER_BODY_CONFLICT_RAW_RE = re.compile(
     rf"(?:{_OWNER_VERDICT_LINE_PAT}"
     r"|\b(?:cannot\s+approve|do\s+not\s+approve|don't\s+approve|not\s+approved|unable\s+to\s+approve|accept_with_changes|changes_requested)\b"
     r"|不予批准|不能批准|不予通过|拒绝合入|驳回发布)",
     re.IGNORECASE | re.MULTILINE,
 )
+
+
+class _OwnerBodyConflictMatcher:
+    def search(self, text: str) -> re.Match[str] | None:
+        if not text:
+            return None
+        has_colon = ":" in text or "：" in text
+        if not has_colon and _OWNER_PHRASE_HINT_RE.search(text) is None:
+            return None
+        if has_colon:
+            m = _OWNER_VERDICT_LINE_CONFLICT_RE.search(text)
+            if m is not None:
+                return m
+        if _OWNER_PHRASE_HINT_RE.search(text) is None:
+            return None
+        return _OWNER_BODY_CONFLICT_RAW_RE.search(text)
+
+
+_OWNER_BODY_CONFLICT_RE = _OwnerBodyConflictMatcher()
 
 
 def _has_owner_body_conflict(text: str, *, line_only: bool = False) -> bool:

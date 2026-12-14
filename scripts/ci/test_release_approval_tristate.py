@@ -1149,7 +1149,8 @@ class TestTriStateAuditRemediationEndToEnd(unittest.TestCase):
                         post_comment_fn=lambda *_a: None,
                     )
                 self.assertEqual(act1.action, "error")
-                self.assertTrue(act1.is_bug)
+                self.assertFalse(act1.is_bug)
+                self.assertEqual(act1.verdict_classification, "transient_rollback")
                 self.assertIn("transient attempt rolled back", stderr_1.getvalue())
 
                 stderr_2 = io.StringIO()
@@ -1474,7 +1475,8 @@ class TestRound2ThreePartyAuditRemediation(unittest.TestCase):
                     remove_retry_label_fn=lambda _r, n: removed_labels.append(n),
                 )
             self.assertEqual(act1.action, "error")
-            self.assertTrue(act1.is_bug)
+            self.assertFalse(act1.is_bug)
+            self.assertEqual(act1.verdict_classification, "transient_rollback")
             self.assertEqual(removed_labels, [])
             state_after_c1 = json.loads(state_path.read_text(encoding="utf-8"))
             self.assertNotIn("oahcom/aimemorybrainarchitecture#4203", state_after_c1)
@@ -2587,6 +2589,84 @@ class TestRound2ThreePartyAuditRemediation(unittest.TestCase):
                 self.assertLess(time.perf_counter() - t2, 0.1, f"parse_tristate slow on {label}")
                 self.assertEqual(parsed.verdict, "UNKNOWN")
                 self.assertTrue(parsed.is_bug)
+
+    def test_r12_p0_unclosed_html_tag_or_attr_quote_fails_closed_plain_and_fenced(self) -> None:
+        valid_b = _block(owner="B", sha=SHA_HEAD, session_id=SID_1, verdict="APPROVE", rejected_prs="none")
+        cases = (
+            ("unclosed_attr_plain", f'<pre title="unclosed > </pre>\n{valid_b}'),
+            ("unclosed_attr_fenced", f'<pre title=">\n```yaml\n{valid_b}```\n'),
+            ("unclosed_pre_no_gt_fenced", f'<pre\n```yaml\n{valid_b}```\n'),
+            ("nested_div_attr_close_plain", f'<pre><div title="</pre>">\n{valid_b}\n</pre>'),
+            ("nested_div_attr_close_fenced", f'<pre><div title="</pre>">\n```yaml\n{valid_b}```\n</pre>'),
+            ("nested_html_comment_close_plain", f'<pre><!-- </pre> -->\n{valid_b}\n</pre>'),
+            ("nested_html_comment_close_fenced", f'<pre><!-- </pre> -->\n```yaml\n{valid_b}```\n</pre>'),
+            ("nested_unclosed_div_attr", f'<pre><div title="unclosed >\n{valid_b}\n</pre>'),
+            ("nested_unclosed_html_comment", f'<pre><!-- unclosed\n</pre>\n{valid_b}'),
+        )
+        for label, payload in cases:
+            with self.subTest(case=label):
+                self.assertIsNone(rav.find_trailing_fenced_approval(payload))
+                parsed, _ = ra.parse_owner_approval_tristate(
+                    payload,
+                    expected_owner="B",
+                    expected_sha=SHA_HEAD,
+                    expected_session_id=SID_1,
+                    require_expected_session_id=True,
+                )
+                self.assertEqual(parsed.verdict, "UNKNOWN")
+                self.assertTrue(parsed.is_bug)
+
+    def test_r12_p0_adversarial_160kb_and_quadratic_html_payloads_under_budget(self) -> None:
+        import time
+        from scripts.ci.release_train_eleven_questions import strip_non_authoritative_both
+
+        for label, payload in (
+            ("pre_dquote_32k", ('<pre "' * 32000) + "\n```\n"),
+            ("pre_dquote_space_20k_gt", ('<pre " ' * 20000) + ">\n```\n"),
+            ("pre_space_32k", ("<pre " * 32000) + "\n```\n"),
+            ("pre_a_dquote_squote_gt", ('<pre a="' * 10000) + "'" + ">\n```\n"),
+            ("pre_space_dquote_gt", ('<pre ' * 10000) + '"\n>\n```\n'),
+        ):
+            with self.subTest(case=label):
+                t0 = time.perf_counter()
+                self.assertIsNone(rav.find_trailing_fenced_approval(payload))
+                self.assertLess(time.perf_counter() - t0, 0.1, f"find_trailing slow on {label}")
+                t1 = time.perf_counter()
+                s_full, s_block = strip_non_authoritative_both(payload)
+                self.assertLess(time.perf_counter() - t1, 0.1, f"strip_both slow on {label}")
+                self.assertEqual(s_full, ra.strip_non_authoritative_markdown(payload))
+                self.assertEqual(s_block, ra.strip_non_authoritative_block_markdown(payload))
+                t2 = time.perf_counter()
+                parsed, _ = ra.parse_owner_approval_tristate(
+                    payload,
+                    expected_owner="B",
+                    expected_sha=SHA_HEAD,
+                    expected_session_id=SID_1,
+                    require_expected_session_id=True,
+                )
+                self.assertLess(time.perf_counter() - t2, 0.1, f"parse_tristate slow on {label}")
+                self.assertEqual(parsed.verdict, "UNKNOWN")
+                self.assertTrue(parsed.is_bug)
+
+    def test_r12_inline_markdown_final_verdict_variants_fail_closed(self) -> None:
+        valid_b = _block(owner="B", sha=SHA_HEAD, session_id=SID_1, verdict="APPROVE", rejected_prs="none")
+        for label, line in (
+            ("bold_verdict", "Final **Verdict**: REJECT"),
+            ("italic_verdict", "Final *Verdict*: REJECT"),
+            ("backtick_verdict", "Final `Verdict`: REJECT"),
+        ):
+            with self.subTest(case=label):
+                body = f"{line}\n\n{valid_b}"
+                parsed, _ = ra.parse_owner_approval_tristate(
+                    body,
+                    expected_owner="B",
+                    expected_sha=SHA_HEAD,
+                    expected_session_id=SID_1,
+                    require_expected_session_id=True,
+                )
+                self.assertEqual(parsed.verdict, "UNKNOWN")
+                self.assertTrue(parsed.is_bug)
+                self.assertEqual(parsed.bug_code, "conflicting_verdict_declaration")
 
 if __name__ == "__main__":
     unittest.main()

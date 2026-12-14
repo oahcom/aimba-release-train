@@ -75,6 +75,7 @@ try:
         extract_zh_owner_prompt,
         mask_inline_backticks_preserving_offsets,
         strip_non_authoritative_block_markdown,
+        strip_non_authoritative_both,
         validate_eleven_questions_reply,
     )
 except ImportError:
@@ -85,6 +86,7 @@ except ImportError:
         extract_zh_owner_prompt,
         mask_inline_backticks_preserving_offsets,
         strip_non_authoritative_block_markdown,
+        strip_non_authoritative_both,
         validate_eleven_questions_reply,
     )
 try:
@@ -689,7 +691,7 @@ def _parse_owner_approval_with_code(
         return None, f"Owner {expected_owner}: missing required dispatcher expected_session_id (Fail-Closed)", BUG_CODE_BINDING_PROTOCOL_ERROR
 
     raw_text = text or ""
-    auth_text = strip_non_authoritative_markdown(raw_text)
+    auth_text, block_auth_text = strip_non_authoritative_both(raw_text)
     matches = list(APPROVAL_BLOCK_RE.finditer(auth_text))
     if ignore_other_target_blocks:
         matches = filter_target_approval_matches(matches, expected_owner=expected_owner, expected_sha=expected_sha)
@@ -729,7 +731,7 @@ def _parse_owner_approval_with_code(
     chosen = parsed_blocks[-1]
     if chosen.verdict == "APPROVE":
         outside_text = APPROVAL_BLOCK_RE.sub("", auth_text)
-        block_outside = APPROVAL_BLOCK_RE.sub("", strip_non_authoritative_block_markdown(raw_text))
+        block_outside = outside_text if block_auth_text is auth_text else APPROVAL_BLOCK_RE.sub("", block_auth_text)
         inner_outside = APPROVAL_BLOCK_RE.sub("", tf_match.group("inner")) if used_trailing_fence and tf_match is not None else ""
         if _has_owner_body_conflict(outside_text) or _has_owner_body_conflict(inner_outside) or _has_owner_body_conflict(block_outside, line_only=True):
             return None, f"Owner {expected_owner}: conflicting rejection phrase in authoritative body", BUG_CODE_CONFLICTING_VERDICT
