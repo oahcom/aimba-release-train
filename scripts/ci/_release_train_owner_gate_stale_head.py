@@ -37,9 +37,10 @@ def handle_stale_passed_or_bypassed_receipt(
         str(lbl.get("name") if isinstance(lbl, Mapping) else lbl).strip().lower() == retry_label.strip().lower()
         for lbl in (pr.get("labels") or ())
     )
-    if latest.status != "auto_bypassed" and run_count >= max_runs:
-        if has_retry_label:
-            safe_remove_retry_label_fn(remove_retry_label_fn, repo, pr_number)
+    has_explicit_retry = has_explicit_retry_trigger_fn(
+        pr, comments, after_receipt=latest, trusted_logins=trusted_logins
+    )
+    if latest.status != "auto_bypassed" and run_count >= max_runs and not has_explicit_retry:
         print(
             f"[owner-gate] INFO [ATTEMPT_ALREADY_RECORDED]: pr=#{pr_number} run_count={run_count} "
             f"head={head_sha[:12]} (cap reached on stale passed head; fail-closed)",
@@ -50,7 +51,7 @@ def handle_stale_passed_or_bypassed_receipt(
             run_number=run_count,
             detail=f"{max_runs}-run Owner review hard cap reached; fail-closed on stale head {head_sha[:12]}",
         )
-    if not has_explicit_retry_trigger_fn(pr, comments, after_receipt=latest, trusted_logins=trusted_logins):
+    if not has_explicit_retry:
         print(
             f"[owner-gate] INFO [STALE_HEAD_AWAITING_RETRY]: pr=#{pr_number} "
             f"head={head_sha[:12]} receipt_head={latest.head[:12]} receipt_status={latest.status} "
@@ -62,11 +63,13 @@ def handle_stale_passed_or_bypassed_receipt(
             run_number=run_count, status=latest.status,
             detail=f"latest {latest.status} receipt is for stale head {latest.head[:12]}; awaiting explicit retry",
         )
-    if latest.status == "auto_bypassed" and run_count >= max_runs:
+    if run_count >= max_runs:
         if reissue_auto_bypass_fn is None:
+            if latest.status != "auto_bypassed" and has_retry_label:
+                safe_remove_retry_label_fn(remove_retry_label_fn, repo, pr_number)
             print(
                 f"[owner-gate] INFO [ATTEMPT_ALREADY_RECORDED]: pr=#{pr_number} run_count={run_count} "
-                f"head={head_sha[:12]} (cap reached on stale auto_bypassed head; fail-closed)",
+                f"head={head_sha[:12]} (cap reached on stale {latest.status} head; fail-closed)",
                 file=sys.stderr,
             )
             return action_cls(

@@ -285,6 +285,7 @@ def _verify_integrated_pr_evidence(
         return False, issue_reason
     from release_train_integration_evidence import verify_rebased_review_evidence
 
+    verified_marker_out: Dict[str, Any] = {}
     evidence_ok, evidence_reason, _verified_via = verify_rebased_review_evidence(
         meta.get("comments") or [],
         head,
@@ -296,7 +297,10 @@ def _verify_integrated_pr_evidence(
         repo_dir=tmpdir,
         fetch_commit=lambda sha: gh._git_remote(["fetch", "--no-tags", "origin", "--", sha], cwd=tmpdir),
         commit_timestamp=merged_at,
+        verified_marker_out=verified_marker_out,
     )
+    if evidence_ok and isinstance(meta, dict):
+        meta["_verified_review_marker"] = dict(verified_marker_out)
     return evidence_ok, evidence_reason
 
 
