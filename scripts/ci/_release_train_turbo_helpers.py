@@ -864,6 +864,7 @@ def run_pre_cycle_governance_hooks(
                 sig = inspect.signature(owner_gate_fn)
                 if "stop_requested_fn" in sig.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
                     gate_kwargs["stop_requested_fn"] = stop_requested_fn
+            from scripts.ci._release_train_owner_gate_state import VERDICT_CLASSIFICATION_TRANSIENT_ROLLBACK
             gate_actions = list(owner_gate_fn(**gate_kwargs))
             summary["owner_gate"] = [
                 {
@@ -877,12 +878,24 @@ def run_pre_cycle_governance_hooks(
                             "bug_code": getattr(a, "bug_code", ""),
                         }
                         if getattr(a, "is_bug", False)
-                        else {}
+                        else (
+                            {
+                                "verdict_classification": getattr(a, "verdict_classification", ""),
+                                "is_bug": False,
+                            }
+                            if getattr(a, "verdict_classification", "") == VERDICT_CLASSIFICATION_TRANSIENT_ROLLBACK
+                            else {}
+                        )
                     ),
                 }
                 for a in gate_actions
             ]
             bug_count = sum(1 for a in gate_actions if getattr(a, "is_bug", False))
+            transient_rollback_count = sum(
+                1 for a in gate_actions
+                if not getattr(a, "is_bug", False)
+                and getattr(a, "verdict_classification", "") == VERDICT_CLASSIFICATION_TRANSIENT_ROLLBACK
+            )
             auto_merged_count = sum(1 for a in gate_actions if getattr(a, "action", "") == "auto_merged")
             auto_merge_refused_count = sum(
                 1 for a in gate_actions
@@ -897,6 +910,7 @@ def run_pre_cycle_governance_hooks(
                 branch=active_release_branch,
                 scanned=len(gate_actions),
                 protocol_bugs=bug_count,
+                transient_rollbacks=transient_rollback_count,
                 auto_merged=auto_merged_count,
                 auto_merge_refused=auto_merge_refused_count,
                 attempt_already_recorded=attempt_recorded_count,
