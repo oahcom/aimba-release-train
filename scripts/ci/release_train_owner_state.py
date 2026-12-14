@@ -325,30 +325,28 @@ def _find_domain_scope_approval(
     session_db: Path, *, oid: str, r_sha: str, b_sha: str, fp: str, canon_sha: str,
     expected_prompt: str, owner_prompt_matcher: Callable[[str, str], bool],
     forbidden: set[str], verify_owner_session_fn: Optional[Callable[..., Tuple[bool, str]]],
-    max_age_seconds: Optional[float], now_ts: Optional[float], expected_repo: Optional[str] = None,
-) -> Optional[Tuple[ra.OwnerApproval, str]]:
+    max_age_seconds: Optional[float], now_ts: Optional[float], expected_repo: Optional[str] = None, require_prompt_fp_match: bool = True,
+) -> Tuple[Optional[Tuple[ra.OwnerApproval, str]], bool]:
     if not (_HEX40_RE.fullmatch(b_sha) and _HEX64_RE.fullmatch(fp)):
-        return None
+        return None, False
     core_sha = prompt_core_spec_sha256(expected_prompt, release_sha=r_sha)
-    if core_sha is None or _extract_domain_scope_binding(expected_prompt) != (b_sha, r_sha, fp):
-        return None
+    binding = _extract_domain_scope_binding(expected_prompt)
+    if core_sha is None or binding is None or binding[0] != b_sha or binding[1] != r_sha or (require_prompt_fp_match and binding[2] != fp):
+        return None, False
     scope_match: _ScopeMatchSpec = (b_sha, fp, core_sha, prompt_requires_eleven_questions(expected_prompt))
-    all_recs = _scan_dual_db(
-        session_db, r_sha=r_sha, oid=oid, canon_sha=canon_sha, owner_prompt_matcher=owner_prompt_matcher,
-        verify_owner_session_fn=verify_owner_session_fn, scope_match=scope_match, expected_repo=expected_repo,
-    )
+    all_recs = _scan_dual_db(session_db, r_sha=r_sha, oid=oid, canon_sha=canon_sha, owner_prompt_matcher=owner_prompt_matcher, verify_owner_session_fn=verify_owner_session_fn, scope_match=scope_match, expected_repo=expected_repo)
     if all_recs is None:
-        return None
-    best_scope, _ = _select_unblocked_approve(all_recs, forbidden, max_age_seconds=max_age_seconds, now_ts=now_ts)
+        return None, True
+    best_scope, had_reject = _select_unblocked_approve(all_recs, forbidden, max_age_seconds=max_age_seconds, now_ts=now_ts)
     if best_scope is None:
-        return None
+        return None, had_reject
     orig = best_scope[1]
     rebound = ra.OwnerApproval(
         owner=orig.owner, release_sha=r_sha, session_id=orig.session_id,
         verdict=orig.verdict, rejected_prs=orig.rejected_prs, batch_block=orig.batch_block,
         summary=f"[reused domain_scope_fingerprint={fp[:12]} from {orig.release_sha[:12]}] {orig.summary}",
     )
-    return rebound, f"domain_scope_fingerprint:{fp[:12]}:from:{orig.release_sha[:12]}"
+    return (rebound, f"domain_scope_fingerprint:{fp[:12]}:from:{orig.release_sha[:12]}"), had_reject
 
 
 def _validate_reuse_lookup_inputs(
@@ -397,4 +395,4 @@ def find_reusable_owner_approval_in_receipts(
         canon_sha=canon_sha, expected_prompt=expected_prompt, owner_prompt_matcher=owner_prompt_matcher,
         forbidden=forbidden, verify_owner_session_fn=verify_owner_session_fn,
         max_age_seconds=domain_scope_max_age_seconds, now_ts=now_ts, expected_repo=effective_repo,
-    )
+    )[0]
