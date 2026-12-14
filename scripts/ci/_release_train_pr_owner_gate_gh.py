@@ -14,6 +14,7 @@ _BQ_PREFIX_RE = re.compile(r"^(?:[ ]{0,3}>[ \t]?)+")
 _BQ_BREAK_RE = re.compile(r"^[ ]{0,3}(?:#{1,6}(?:[ \t]|$)|(?:`{3,}|~{3,})|(?:[*][ \t]*){3,}$|(?:-[ \t]*){3,}$|(?:_[ \t]*){3,}$|(?:[-*+]|1[.)])[ \t]+)")
 _NONPARA_RE = re.compile(r"^[ ]{0,3}(?:#{1,6}(?:[ \t]+|$)|(?:[*][ \t]*){3,}$|(?:-[ \t]*){3,}$|(?:_[ \t]*){3,}$)")
 RETRY_LABEL = "owner-review-retry"
+RELEASE_BRANCH_RE = re.compile(r"^release/(\d{4}-\d{2}-\d{2})$")
 
 
 def strip_markdown_non_prose(text: str) -> str:
@@ -74,14 +75,22 @@ def _normalize_rest_pr(raw: Mapping[str, Any]) -> dict[str, Any]:
     head = raw.get("head") if isinstance(raw.get("head"), Mapping) else {}
     base_repo = (base.get("repo") or {}).get("full_name") if isinstance(base.get("repo"), Mapping) else ""
     head_repo = (head.get("repo") or {}).get("full_name") if isinstance(head.get("repo"), Mapping) else ""
+    head_repo_missing_fork = "repo" in head and head.get("repo") is None and bool(base_repo)
     return {
         "number": raw.get("number"), "title": raw.get("title") or "",
+        "body": raw.get("body") or "",
+        "state": str(raw.get("state") or "OPEN").strip().upper(),
+        "createdAt": str(raw.get("created_at") or raw.get("createdAt") or "").strip(),
         "baseRefName": base.get("ref") or raw.get("baseRefName") or "",
         "baseRefOid": base.get("sha") or raw.get("baseRefOid") or "",
         "headRefName": head.get("ref") or raw.get("headRefName") or "",
         "headRefOid": head.get("sha") or raw.get("headRefOid") or "",
         "isDraft": bool(raw.get("draft") or raw.get("isDraft")),
-        "isCrossRepository": bool(base_repo and head_repo and str(base_repo).lower() != str(head_repo).lower()),
+        "isCrossRepository": (
+            bool(raw.get("isCrossRepository"))
+            or head_repo_missing_fork
+            or bool(base_repo and head_repo and str(base_repo).lower() != str(head_repo).lower())
+        ),
         "author": raw.get("user") or raw.get("author") or {},
         "labels": raw.get("labels") or [],
         "mergeable": raw.get("mergeable"),
@@ -103,6 +112,9 @@ query($owner: String!, $name: String!, $baseRefName: String, $endCursor: String)
       nodes {
         number
         title
+        body
+        state
+        createdAt
         baseRefName
         baseRefOid
         headRefName
@@ -132,6 +144,9 @@ def _normalize_graphql_pr(raw: Mapping[str, Any]) -> dict[str, Any]:
     return {
         "number": raw.get("number"),
         "title": raw.get("title") or "",
+        "body": raw.get("body") or "",
+        "state": str(raw.get("state") or "OPEN").strip().upper(),
+        "createdAt": str(raw.get("createdAt") or raw.get("created_at") or "").strip(),
         "baseRefName": raw.get("baseRefName") or "",
         "baseRefOid": raw.get("baseRefOid") or "",
         "headRefName": raw.get("headRefName") or "",

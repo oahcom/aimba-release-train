@@ -576,14 +576,26 @@ def _is_transient_owner_review_error(exc: BaseException) -> bool:
     )
 
 
-def _pr_scan_priority(pr: Mapping[str, Any]) -> int:
-    if _pr_has_conflict(pr):
-        return 2
+def _pr_scan_priority(pr: Mapping[str, Any]) -> tuple[int, int]:
+    from scripts.ci._release_train_integration_helpers import parse_retroactive_attestation_commits
+    from scripts.ci.release_train_selection import BLOCKING_LABELS
+
+    try:
+        pr_number = int(pr.get("number") or 0)
+    except (TypeError, ValueError):
+        pr_number = 0
     labels = {
         str(lbl.get("name") if isinstance(lbl, Mapping) else lbl).strip().lower()
         for lbl in (pr.get("labels") or ())
     }
-    return 0 if _READY_FOR_RELEASE_LABEL in labels else 1
+    if _pr_has_conflict(pr) or any(lb.lower() in labels for lb in BLOCKING_LABELS):
+        return (2, pr_number)
+    is_draft = bool(pr.get("isDraft") or pr.get("draft"))
+    if not is_draft and parse_retroactive_attestation_commits(pr.get("body")):
+        return (-1, pr_number)
+    if _READY_FOR_RELEASE_LABEL in labels:
+        return (0, pr_number)
+    return (1, pr_number)
 
 
 def _comment_author_login(item: Mapping[str, Any]) -> str:

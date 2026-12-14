@@ -29,7 +29,20 @@ from scripts.ci.release_approval import (
     VERDICT_CLASSIFICATION_BUSINESS_REJECT, VERDICT_REJECT, VERDICT_UNKNOWN,
     build_unknown_bug_diagnostic, classify_unknown_bug_code, classify_verdict,
 )
-from scripts.ci._release_train_integration_helpers import _is_valid_release_branch_date
+from scripts.ci._release_train_auto_merge import (
+    DEFAULT_MAX_AUTO_MERGES_PER_CYCLE,
+    MAX_ALLOWED_AUTO_MERGES_PER_CYCLE,
+    MAX_AUTO_MERGES_PER_CYCLE_ENV,
+    apply_auto_squash_merge_for_action,
+    is_auto_squash_merge_enabled,
+    maybe_auto_squash_merge,
+    resolve_max_auto_merges_per_cycle,
+)
+from scripts.ci._release_train_integration_helpers import (
+    _is_valid_release_branch_date,
+    parse_retroactive_attestation_commits,
+)
+from scripts.ci.release_train_selection import BLOCKING_LABELS, EJECTED_LABEL
 from scripts.ci.release_train_git_utils import _HEX40_RE, managed_repo_lock
 from scripts.ci._release_train_owner_gate_concurrency import (
     DEFAULT_ABORT_SHUTDOWN_GRACE_SECONDS, DEFAULT_GH_WRITE_RATE_LIMIT_RETRIES,
@@ -62,9 +75,9 @@ from scripts.ci._release_train_owner_gate_state import (
     resolve_time_budget_seconds, strip_markdown_non_prose, try_reserve_attempt_with_lock,
 )
 from scripts.ci.release_train_github import build_github_git_env
+from scripts.ci._release_train_pr_owner_gate_gh import RELEASE_BRANCH_RE
 
 DEFAULT_TRUSTED_LOGINS = frozenset({"oahcom", "aimba-release-train", "github-actions[bot]"})
-RELEASE_BRANCH_RE = re.compile(r"^release/(\d{4}-\d{2}-\d{2})$")
 SYNC_BRANCH_RE = re.compile(r"^sync/main-to-release-(\d{4}-\d{2}-\d{2})$")
 RETRY_LABEL = "owner-review-retry"
 READY_FOR_RELEASE_LABEL = "ready-for-release"
@@ -708,6 +721,11 @@ def scan_release_prs_for_owner_gate(
     rerun_pr_gate_fn: Callable[..., int] = _default_rerun_failed_pr_gate,
     remove_retry_label_fn: Callable[[str, int], None] = _default_remove_retry_label,
     stop_requested_fn: Callable[[], bool] | None = None,
+    auto_squash_merge: bool | None = None,
+    dry_run: bool = False,
+    session_verifier: Callable[[dict[str, str], str], tuple[bool, str]] | None = None,
+    auto_merge_fn: Callable[..., Any] | None = None,
+    max_auto_merges_per_cycle: int | None = None,
     max_concurrent_prs: int | None = None,
     max_in_flight_dispatches: int | None = None,
     submit_stagger_seconds: float | int | None = None,
@@ -715,6 +733,14 @@ def scan_release_prs_for_owner_gate(
     abort_grace_seconds: float = DEFAULT_ABORT_SHUTDOWN_GRACE_SECONDS,
 ) -> list[PRGateAction]:
     trusted, cap, actions, dispatched = resolve_trusted_logins(trusted_logins), resolve_max_prs_per_cycle(max_prs_per_cycle), [], 0
+    auto_merge_enabled = (
+        bool(auto_squash_merge)
+        if auto_squash_merge is not None
+        else is_auto_squash_merge_enabled(default=False)
+    )
+    auto_merge_cap = resolve_max_auto_merges_per_cycle(max_auto_merges_per_cycle)
+    auto_merge_lock = threading.Lock()
+    auto_merge_reserved = 0
     # `time_budget_seconds` is a per-cycle admission time budget for starting new reviews
     # (checked before fetching comments and re-checked before dispatching `evaluate_pr_owner_gate`);
     # it does not hard-kill an in-flight review.
@@ -750,6 +776,54 @@ def scan_release_prs_for_owner_gate(
         "clock_fn": clock_fn, "shutdown_deadline_fn": abort_ctrl.shutdown_deadline,
         "abort_grace_seconds": abort_grace_seconds,
     }
+    def _maybe_auto_merge(act: PRGateAction, pr: Mapping[str, Any], comments: Sequence[Mapping[str, Any]]) -> PRGateAction:
+        nonlocal auto_merge_reserved
+        if act.action != "already_passed" or not auto_merge_enabled:
+            return act
+        if _effective_stop_requested():
+            return PRGateAction(
+                pr_number=act.pr_number,
+                head_sha=act.head_sha,
+                action="auto_merge_aborted",
+                run_number=act.run_number,
+                status="aborted",
+                detail="stop requested before auto-squash-merge",
+            )
+        if cycle_deadline is not None and clock_fn() >= cycle_deadline:
+            elapsed = max(0.0, clock_fn() - started)
+            print(
+                f"[owner-gate] INFO: auto-merge skipped due to cycle_deadline exhausted "
+                f"pr=#{act.pr_number} elapsed_seconds={elapsed:.1f} budget_seconds={budget:.1f}",
+                file=sys.stderr,
+            )
+            return act
+        with auto_merge_lock:
+            if auto_merge_reserved >= auto_merge_cap:
+                print(
+                    f"[owner-gate] INFO: per-cycle auto-merge cap reached "
+                    f"pr=#{act.pr_number} auto_merges={auto_merge_reserved} cap={auto_merge_cap}",
+                    file=sys.stderr,
+                )
+                return act
+            auto_merge_reserved += 1
+        consumed = False
+        try:
+            res = apply_auto_squash_merge_for_action(
+                act, repo=repo, pr=pr, comments=comments, active_release_branch=active_release_branch,
+                trusted_logins=trusted, repo_root=repo_root, dry_run=dry_run, session_verifier=session_verifier,
+                auto_merge_fn=auto_merge_fn, action_cls=PRGateAction,
+                stop_requested_fn=_effective_stop_requested,
+                abort_event=abort_ctrl.event,
+                cycle_deadline=cycle_deadline,
+                clock_fn=clock_fn,
+            )
+            consumed = getattr(res, "action", "") in ("auto_merged", "auto_merge_dry_run")
+            return res
+        finally:
+            if not consumed:
+                with auto_merge_lock:
+                    auto_merge_reserved = max(0, auto_merge_reserved - 1)
+
     if concurrent_prs <= 1:
         serial_post = _prepare_github_write_fn(post_comment_fn, abort_event=abort_ctrl.event, serialize_custom=False)
         serial_remove = _prepare_github_write_fn(remove_retry_label_fn, abort_event=abort_ctrl.event, serialize_custom=False)
@@ -800,8 +874,9 @@ def scan_release_prs_for_owner_gate(
                 act = _make_unexpected_error_action(pr_number, str(pr.get("headRefOid") or "").lower(), exc)
             if pr_dispatched:
                 dispatched += 1
+            act = _maybe_auto_merge(act, pr, comments)
             actions.append(act)
-            if act.action == "stopped" or _effective_stop_requested():
+            if act.action in ("stopped", "auto_merge_aborted") or _effective_stop_requested():
                 break
         return actions
 
@@ -855,6 +930,8 @@ def scan_release_prs_for_owner_gate(
         except BaseException:
             abort_ctrl.trigger()
             raise
+        if not cap_hit and act.action == "already_passed" and auto_merge_enabled:
+            act = _maybe_auto_merge(act, pr, comments)
         return None if cap_hit else act
 
     actions_by_idx: dict[int, PRGateAction] = {}
@@ -900,7 +977,7 @@ def scan_release_prs_for_owner_gate(
                     act = fut.result()
                     if act is not None:
                         actions_by_idx[idx] = act
-                        if act.action == "stopped":
+                        if act.action in ("stopped", "auto_merge_aborted"):
                             stop_admitting = True
         except BaseException:
             abort_ctrl.trigger()
