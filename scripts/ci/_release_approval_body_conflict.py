@@ -10,7 +10,10 @@ from __future__ import annotations
 
 import re
 
-_REJECT_VERDICT_TOKENS_RE = r"REJECT(?:ED)?|ACCEPT_WITH_CHANGES|CHANGES_REQUESTED|REQUEST_CHANGES"
+_REJECT_VERDICT_TOKENS_RE = (
+    r"REJECT(?:ED)?|ACCEPT_WITH_CHANGES|CHANGES_REQUESTED|REQUEST_CHANGES|DO_NOT_MERGE"
+    r"|NACK|HOLD|DENY|DENIED|VETO(?:ED)?|DECLINED?|ABORT(?:ED)?"
+)
 _REJECT_STATUS_EXTENDED_TOKENS_RE = rf"{_REJECT_VERDICT_TOKENS_RE}|BLOCK(?:ED)?|FAIL(?:ED)?"
 _EN_DENY_APPROVAL_PHRASES_RE = (
     r"(?:cannot|can['’]t|do[ \t]+not|don['’]t|did[ \t]+not|didn['’]t|unable[ \t]+to)[ \t]+approve|not[ \t]+approved"
@@ -26,12 +29,12 @@ _ZH_LINE_LEAD_IN_RE = (
     rf"{_ZH_ADVERB_NO_LEAD_WS_RE}"
 )
 
-_LEADING_MARKERS_RE = re.compile(r"[ \t#>+-]+")
+_LEADING_MARKERS_RE = re.compile(r"[ \t#>\u2022\u25e6\u25aa\u25ab\u25cf\u25cb\u2023\u2043\u25b8\u25b9\u25c6\u25c7+-]+")
 _ORDERED_LIST_PREFIX_RE = re.compile(r"(?:[\(\（]\d+[\)\）][ \t]*|\d+[.)][ \t]+)")
 _TASK_BOX_PREFIX_RE = re.compile(r"\[[ xX]\][ \t]*")
 _QUESTION_PREFIX_RE = re.compile(r"Q\d{1,2}(?:[ \t]*[:：.)][ \t]*|[ \t]+)", re.IGNORECASE)
 _WRAPPED_LABEL_PREFIX_RE = re.compile(r"[\(\（\[【]([^\)\）\]】]{1,40})[\)\）\]】]([ \t]*[:：])")
-_EMPHASIS_RUN_RE = re.compile(r"[_*]+")
+_EMPHASIS_RUN_RE = re.compile(r"[_*~`]+")
 _NON_COLON_CLAUSE_SPLIT_RE = re.compile(r"[,，;；.。!！?？—–]|(?<=[ \t])-(?=[ \t])")
 _NON_COLON_CLAUSE_CAP_RE = re.compile(r"([,，;；.。!！?？—–]|(?<=[ \t])-(?=[ \t]))")
 _COMMA_SEP_RE = re.compile(r"^[,，]$")
@@ -42,7 +45,7 @@ _TRAILING_BRACKETS = ")\uFF09]\u3011\"'”’"
 
 _VERDICT_LABEL_RE = (
     r"(?:(?:overall|final|release|review|approval|my|owner|official|preliminary|current|gate)[ \t_-]+)?"
-    r"(?:verdict|decision|conclusion|recommendation)"
+    r"(?:verdict|decision|conclusion|outcome|recommendation)"
     r"|(?:overall|final|release|review|approval|my|owner|official|preliminary|current|gate)[ \t_-]+status"
     r"|owner[ \t]+[a-k]"
     r"|最终裁决|最终结论|总体裁决|总体结论|整体裁决|整体结论|当前裁决|当前结论"
@@ -109,7 +112,12 @@ _EN_PRECEDING_CONDITIONAL_RE = re.compile(
     re.IGNORECASE,
 )
 _CONFLICT_LINE_PREFILTER_RE = re.compile(
-    r"reject|accept_with_changes|changes_requested|request(?:ing|ed|s)?[ \t_-]+changes|block|fail|approv|veto|批准|通过|合入|驳回|拒绝",
+    r"reject|accept_with_changes|changes_requested|do_not_merge|request(?:ing|ed|s)?[ \t_-]+changes|nack|hold|block|fail|den(?:y|ied)|declined?|abort(?:ed)?|approv|veto|批准|通过|合入|驳回|拒绝",
+    re.IGNORECASE,
+)
+_UNCLOSED_HTML_TAG_LINE_RE = re.compile(r"^[ \t]*<[a-zA-Z][a-zA-Z0-9-]*\b[^>]*$")
+_UNCLOSED_HTML_REJECT_SEARCH_RE = re.compile(
+    rf"(?:\b(?:{_REJECT_VERDICT_TOKENS_RE}|{_EN_DENY_APPROVAL_PHRASES_RE})\b|{_ZH_EXPLICIT_REJECT_TOKENS_RE})",
     re.IGNORECASE,
 )
 _EN_SUBJECT_REJECT_RE = re.compile(
@@ -168,12 +176,12 @@ _OWNER_BODY_CONFLICT_RE = re.compile(
 
 def _strip_markdown_emphasis(text: str) -> str:
     """Strip Markdown '*'/'_' emphasis markers in O(N) time while preserving ASCII snake_case."""
-    if "*" not in text and "_" not in text:
+    if "*" not in text and "_" not in text and "~" not in text and "`" not in text:
         return text
 
     def _repl(match: re.Match[str]) -> str:
         tok = match.group(0)
-        if "*" not in tok:
+        if "*" not in tok and "~" not in tok and "`" not in tok:
             start, end = match.span()
             if (
                 start > 0
@@ -361,6 +369,11 @@ def _line_has_outside_rejection_conflict(line: str) -> bool:
     plain_line = _strip_markdown_emphasis(line)
     if _CONFLICT_LINE_PREFILTER_RE.search(plain_line) is None:
         return False
+    if (
+        _UNCLOSED_HTML_TAG_LINE_RE.match(plain_line) is not None
+        and _UNCLOSED_HTML_REJECT_SEARCH_RE.search(plain_line) is not None
+    ):
+        return True
     s, has_q_prefix = _strip_outside_line_prefix_with_meta(plain_line, strip_emphasis=False)
     if not s:
         return False

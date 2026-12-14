@@ -64,6 +64,23 @@ def classify_owner_non_approval(
     rejected_owners = getattr(approval_decision, "rejected_owners", ()) or ()
     raw_rejected_prs = getattr(approval_decision, "rejected_prs", ()) or ()
     is_explicit_batch_block = bool(getattr(approval_decision, "batch_block", False))
+    if (
+        getattr(approval_decision, "is_bug", False)
+        or str(getattr(approval_decision, "verdict", "") or "").strip().upper() == "UNKNOWN"
+    ):
+        extra_diags = [*diagnostics]
+        if is_explicit_batch_block:
+            extra_diags.append("owner_batch_block")
+        extra_diags.append("owner_approval_denied")
+        early = unpromoted_result_fn(
+            main_before=main_before,
+            today_branch=today_branch,
+            skipped_idempotent=skipped_idempotent,
+            all_ejected=all_ejected,
+            diagnostics=extra_diags,
+            owner_rejection_metadata=owner_rejection_metadata,
+        )
+        return early, (), rejected_owners
     if not rejected_owners and not raw_rejected_prs and not is_explicit_batch_block:
         early = unpromoted_result_fn(
             main_before=main_before,

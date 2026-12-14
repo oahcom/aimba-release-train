@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -25,6 +26,19 @@ try:
     from scripts.ci.release_train_eleven_questions import prompt_requires_eleven_questions
 except ImportError:
     from release_train_eleven_questions import prompt_requires_eleven_questions  # type: ignore[no-redef]
+
+try:
+    from scripts.ci.release_approval import (
+        APPROVAL_BLOCK_RE,
+        block_targets_owner_sha,
+        strip_non_authoritative_markdown,
+    )
+except ImportError:
+    from release_approval import (  # type: ignore[no-redef]
+        APPROVAL_BLOCK_RE,
+        block_targets_owner_sha,
+        strip_non_authoritative_markdown,
+    )
 
 
 @dataclass(frozen=True)
@@ -262,6 +276,65 @@ def fetch_issue_comments(gh: Any, repo: str, approval_issue: int) -> List[Dict[s
     return comments
 
 
+def _is_issue_comment_for_other_target(
+    body: str,
+    *,
+    owner_id: str,
+    last_good_sha: str,
+    bug_code: str,
+    ra_mod: Any = None,
+) -> bool:
+    """Return True when an issue comment has no authoritative approval block targeting (owner_id, last_good_sha)."""
+    if bug_code == "missing_approval_block":
+        return True
+    strip_fn = getattr(ra_mod, "strip_non_authoritative_markdown", None) or strip_non_authoritative_markdown
+    block_re = getattr(ra_mod, "APPROVAL_BLOCK_RE", None) or APPROVAL_BLOCK_RE
+    target_fn = getattr(ra_mod, "block_targets_owner_sha", None) or block_targets_owner_sha
+    auth_body = strip_fn(body or "")
+    blocks = list(block_re.finditer(auth_body))
+    if not blocks:
+        return True
+    return not any(
+        target_fn(m.group("body"), expected_owner=owner_id, expected_sha=last_good_sha)
+        for m in blocks
+    )
+
+
+def _parse_issue_comment_tristate(
+    body: str,
+    *,
+    owner_id: str,
+    last_good_sha: str,
+    require_eq: bool,
+    ra_mod: Any,
+) -> Tuple[Optional[Any], str, bool]:
+    """Parse one issue comment via parse_owner_approval_tristate (with legacy mock fallback)."""
+    tristate_parser = getattr(ra_mod, "parse_owner_approval_tristate", None)
+    if callable(tristate_parser):
+        kw: Dict[str, Any] = {
+            "expected_owner": owner_id,
+            "expected_sha": last_good_sha,
+            "require_eleven_questions": require_eq,
+        }
+        try:
+            params = inspect.signature(tristate_parser).parameters
+            if "ignore_other_target_blocks" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            ):
+                kw["ignore_other_target_blocks"] = True
+        except (TypeError, ValueError):
+            pass
+        parsed, parse_reason = tristate_parser(body, **kw)
+        return parsed, parse_reason, True
+    parsed, parse_reason = ra_mod.parse_owner_approval(
+        body,
+        expected_owner=owner_id,
+        expected_sha=last_good_sha,
+        require_eleven_questions=require_eq,
+    )
+    return parsed, parse_reason, False
+
+
 def verify_issue_owner_comments(
     raw_comments: Sequence[Dict[str, Any]],
     *,
@@ -279,16 +352,41 @@ def verify_issue_owner_comments(
 ) -> List[Any]:
     """Parse and SQLite-verify Owner approvals for one owner from approval_issue comments."""
     verified: List[Any] = []
+    unknown_candidates: List[Any] = []
     require_eq = prompt_requires_eleven_questions(expected_prompt)
+    unknown_verdict = getattr(ra_mod, "VERDICT_UNKNOWN", "UNKNOWN")
     for comment in raw_comments:
         body = str(comment.get("body") or "")
-        parsed, _parse_reason = ra_mod.parse_owner_approval(
+        parsed, parse_reason, is_tristate = _parse_issue_comment_tristate(
             body,
-            expected_owner=owner_id,
-            expected_sha=last_good_sha,
-            require_eleven_questions=require_eq,
+            owner_id=owner_id,
+            last_good_sha=last_good_sha,
+            require_eq=require_eq,
+            ra_mod=ra_mod,
         )
         if parsed is None:
+            continue
+        if getattr(parsed, "is_bug", False) or getattr(parsed, "verdict", "") == unknown_verdict:
+            bug_code = str(getattr(parsed, "bug_code", "") or "").strip()
+            if not _is_issue_comment_for_other_target(
+                body,
+                owner_id=owner_id,
+                last_good_sha=last_good_sha,
+                bug_code=bug_code,
+                ra_mod=ra_mod,
+            ):
+                record_diag_fn(
+                    approval_diagnostics,
+                    round_num=round_num,
+                    source="approval_issue",
+                    stage=stage,
+                    owner=owner_id,
+                    session_id=getattr(parsed, "session_id", None) or None,
+                    phase="parse",
+                    reason=parse_reason,
+                    bug_code=bug_code or None,
+                )
+                unknown_candidates.append(parsed)
             continue
         ok_os, verify_reason = verify_owner_session_fn(
             Path(session_db),
@@ -311,8 +409,23 @@ def verify_issue_owner_comments(
                 session_id=parsed.session_id,
                 phase="sqlite_verify",
                 reason=verify_reason,
+                bug_code="binding_protocol_error",
             )
-    return verified
+            if is_tristate and hasattr(ra_mod, "OwnerApproval"):
+                unknown_candidates.append(
+                    ra_mod.OwnerApproval(
+                        owner=owner_id.upper(),
+                        release_sha=last_good_sha,
+                        session_id=parsed.session_id,
+                        verdict=unknown_verdict,
+                        rejected_prs=(),
+                        summary=verify_reason,
+                        batch_block=False,
+                        verdict_classification=getattr(ra_mod, "VERDICT_CLASSIFICATION_BUG", "bug"),
+                        bug_code="binding_protocol_error",
+                    )
+                )
+    return verified + unknown_candidates
 
 
 def collect_issue_owner_approvals(
