@@ -2004,6 +2004,99 @@ class TestRound2ThreePartyAuditRemediation(unittest.TestCase):
         self.assertEqual(parsed_ok.verdict, "APPROVE")
         self.assertFalse(parsed_ok.is_bug)
 
+    def test_r7_p1_1_empty_owner_or_sha_line_does_not_cross_newline_fail_open(self) -> None:
+        valid_b = _block(owner="B", sha=SHA_HEAD, session_id=SID_1, verdict="APPROVE", rejected_prs="none")
+        empty_owner_reject = (
+            "AIMBA_RELEASE_APPROVAL:\n"
+            "owner:\n"
+            f"release_sha: {SHA_HEAD}\n"
+            f"session_id: {SID_2}\n"
+            "verdict: REJECT\n"
+            "rejected_prs: #101\n"
+            "summary: Malformed empty owner reject block must fail closed.\n"
+        )
+        empty_sha_reject = (
+            "AIMBA_RELEASE_APPROVAL:\n"
+            "owner: B\n"
+            "release_sha:\n"
+            f"session_id: {SID_2}\n"
+            "verdict: REJECT\n"
+            "rejected_prs: #101\n"
+            "summary: Malformed empty release_sha reject block must fail closed.\n"
+        )
+        self.assertTrue(rav.block_targets_owner_sha(empty_owner_reject, expected_owner="B", expected_sha=SHA_HEAD))
+        self.assertTrue(rav.block_targets_owner_sha(empty_sha_reject, expected_owner="B", expected_sha=SHA_HEAD))
+
+        for label, payload in (
+            ("empty_owner_first", f"{empty_owner_reject}\n\n{valid_b}"),
+            ("empty_owner_second", f"{valid_b}\n\n{empty_owner_reject}"),
+            ("empty_sha_first", f"{empty_sha_reject}\n\n{valid_b}"),
+            ("empty_sha_second", f"{valid_b}\n\n{empty_sha_reject}"),
+        ):
+            with self.subTest(case=label):
+                parsed, _ = ra.parse_owner_approval_tristate(
+                    payload,
+                    expected_owner="B",
+                    expected_sha=SHA_HEAD,
+                    ignore_other_target_blocks=True,
+                )
+                self.assertEqual(parsed.verdict, "UNKNOWN")
+                self.assertTrue(parsed.is_bug)
+                self.assertEqual(parsed.bug_code, "binding_protocol_error")
+
+    def test_r7_p2_2_approval_match_kv_end_and_eleven_questions_prefix_boundaries(self) -> None:
+        from scripts.ci import release_train_eleven_questions as eq
+        q1_to_q11 = "\n".join(
+            f"- **{qid}**: 已核对原始 diff 与测试，确认该项风险闭环无回归。"
+            for qid, _ in eq.ELEVEN_QUESTIONS
+        )
+        noisy_b_block = (
+            "AIMBA_RELEASE_APPROVAL:\n"
+            "owner: B\n"
+            f"release_sha: {SHA_HEAD}\n"
+            f"session_id: {SID_1}\n"
+            "verdict: APPROVE\n"
+            "rejected_prs: none\n"
+            "summary: Verified domain invariants and regression test coverage across touched files.\n"
+            "unknown_extra_key: trailing-noise\n"
+            "# comment line after block\n"
+            "\n"
+        )
+        owner_j_block = _block(owner="J", sha=SHA_HEAD, session_id=SID_2, verdict="APPROVE", rejected_prs="none")
+        owner_j_fenced = f"```yaml\n{owner_j_block}\n```\n"
+
+        # Preceding block with unknown key + comment + blank lines must NOT swallow Owner J's Q1-Q11
+        for label, payload in (
+            ("ordinary_j", f"{noisy_b_block}\n{q1_to_q11}\n\n{owner_j_block}"),
+            ("trailing_fence_j", f"{noisy_b_block}\n{q1_to_q11}\n\n{owner_j_fenced}"),
+        ):
+            with self.subTest(case=label):
+                parsed, _ = ra.parse_owner_approval_tristate(
+                    payload,
+                    expected_owner="J",
+                    expected_sha=SHA_HEAD,
+                    expected_session_id=SID_2,
+                    require_expected_session_id=True,
+                    require_eleven_questions=True,
+                    ignore_other_target_blocks=True,
+                )
+                self.assertEqual(parsed.verdict, "APPROVE")
+                self.assertFalse(parsed.is_bug)
+
+        # Owner B's Q1-Q11 before noisy_b_block must still NOT satisfy Owner J without own Q1-Q11
+        isolated_missing, _ = ra.parse_owner_approval_tristate(
+            f"{q1_to_q11}\n\n{noisy_b_block}\n{owner_j_fenced}",
+            expected_owner="J",
+            expected_sha=SHA_HEAD,
+            expected_session_id=SID_2,
+            require_expected_session_id=True,
+            require_eleven_questions=True,
+            ignore_other_target_blocks=True,
+        )
+        self.assertEqual(isolated_missing.verdict, "UNKNOWN")
+        self.assertTrue(isolated_missing.is_bug)
+        self.assertEqual(isolated_missing.bug_code, "eleven_questions_protocol_error")
+
 
 if __name__ == "__main__":
     unittest.main()

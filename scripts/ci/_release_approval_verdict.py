@@ -47,12 +47,14 @@ KNOWN_UNKNOWN_BUG_CODES = frozenset({
 
 
 
-_BLOCK_OWNER_LINE_RE = re.compile(r"(?im)^\s*owner\s*:\s*`?([A-Za-z0-9_-]+)`?")
-_BLOCK_SHA_LINE_RE = re.compile(r"(?im)^\s*release_sha\s*:\s*`?([0-9a-fA-F]{40})`?")
+_BLOCK_OWNER_LINE_RE = re.compile(r"(?im)^[^\S\r\n]*owner[^\S\r\n]*:[^\S\r\n]*`?([A-Za-z0-9_-]+)`?")
+_BLOCK_SHA_LINE_RE = re.compile(r"(?im)^[^\S\r\n]*release_sha[^\S\r\n]*:[^\S\r\n]*`?([0-9a-fA-F]{40})`?")
 
 
 def block_targets_owner_sha(block_body: str, *, expected_owner: str, expected_sha: str) -> bool:
-    """Return True when a single authoritative approval block targets ``(expected_owner, expected_sha)``."""
+    """Return True when a block targets ``(expected_owner, expected_sha)`` or has incomplete
+    identity fields that may still match the target (retained for downstream Fail-Closed parsing).
+    """
     body = block_body or ""
     owners = [m.group(1).upper() for m in _BLOCK_OWNER_LINE_RE.finditer(body)]
     shas = [m.group(1).lower() for m in _BLOCK_SHA_LINE_RE.finditer(body)]
