@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -27,9 +28,17 @@ except ImportError:
     from release_train_eleven_questions import prompt_requires_eleven_questions  # type: ignore[no-redef]
 
 try:
-    from scripts.ci.release_approval import strip_non_authoritative_markdown
+    from scripts.ci.release_approval import (
+        APPROVAL_BLOCK_RE,
+        block_targets_owner_sha,
+        strip_non_authoritative_markdown,
+    )
 except ImportError:
-    from release_approval import strip_non_authoritative_markdown  # type: ignore[no-redef]
+    from release_approval import (  # type: ignore[no-redef]
+        APPROVAL_BLOCK_RE,
+        block_targets_owner_sha,
+        strip_non_authoritative_markdown,
+    )
 
 
 @dataclass(frozen=True)
@@ -243,10 +252,6 @@ def fetch_issue_comments(gh: Any, repo: str, approval_issue: int) -> List[Dict[s
     return comments
 
 
-_ISSUE_OWNER_LINE_RE = re.compile(r"(?im)^\s*owner\s*:\s*`?([A-Za-z0-9_-]+)`?")
-_ISSUE_SHA_LINE_RE = re.compile(r"(?im)^\s*release_sha\s*:\s*`?([0-9a-fA-F]{40})`?")
-
-
 def _is_issue_comment_for_other_target(
     body: str,
     *,
@@ -256,23 +261,20 @@ def _is_issue_comment_for_other_target(
     bug_code: str,
     ra_mod: Any = None,
 ) -> bool:
-    """Return True when an issue comment has no approval block or targets another owner/SHA."""
+    """Return True when an issue comment has no authoritative approval block targeting (owner_id, last_good_sha)."""
     if bug_code == "missing_approval_block":
         return True
-    low = (parse_reason or "").lower()
-    if "owner mismatch" in low or "release_sha mismatch" in low:
-        return True
     strip_fn = getattr(ra_mod, "strip_non_authoritative_markdown", None) or strip_non_authoritative_markdown
+    block_re = getattr(ra_mod, "APPROVAL_BLOCK_RE", None) or APPROVAL_BLOCK_RE
+    target_fn = getattr(ra_mod, "block_targets_owner_sha", None) or block_targets_owner_sha
     auth_body = strip_fn(body or "")
-    owners_found = {m.group(1).upper() for m in _ISSUE_OWNER_LINE_RE.finditer(auth_body)}
-    shas_found = {m.group(1).lower() for m in _ISSUE_SHA_LINE_RE.finditer(auth_body)}
-    if not owners_found and not shas_found:
+    blocks = list(block_re.finditer(auth_body))
+    if not blocks:
         return True
-    if owners_found and owner_id.upper() not in owners_found:
-        return True
-    if shas_found and last_good_sha.lower() not in shas_found:
-        return True
-    return False
+    return not any(
+        target_fn(m.group("body"), expected_owner=owner_id, expected_sha=last_good_sha)
+        for m in blocks
+    )
 
 
 def _parse_issue_comment_tristate(
@@ -286,12 +288,20 @@ def _parse_issue_comment_tristate(
     """Parse one issue comment via parse_owner_approval_tristate (with legacy mock fallback)."""
     tristate_parser = getattr(ra_mod, "parse_owner_approval_tristate", None)
     if callable(tristate_parser):
-        parsed, parse_reason = tristate_parser(
-            body,
-            expected_owner=owner_id,
-            expected_sha=last_good_sha,
-            require_eleven_questions=require_eq,
-        )
+        kw: Dict[str, Any] = {
+            "expected_owner": owner_id,
+            "expected_sha": last_good_sha,
+            "require_eleven_questions": require_eq,
+        }
+        try:
+            params = inspect.signature(tristate_parser).parameters
+            if "ignore_other_target_blocks" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            ):
+                kw["ignore_other_target_blocks"] = True
+        except (TypeError, ValueError):
+            pass
+        parsed, parse_reason = tristate_parser(body, **kw)
         return parsed, parse_reason, True
     parsed, parse_reason = ra_mod.parse_owner_approval(
         body,

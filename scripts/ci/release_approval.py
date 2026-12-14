@@ -106,57 +106,27 @@ except ImportError:
     )
 try:
     from scripts.ci._release_approval_verdict import (
-        ApprovalGateDecision,
-        BUG_CODE_BINDING_PROTOCOL_ERROR,
-        BUG_CODE_CONFLICTING_VERDICT,
-        BUG_CODE_DISPATCH_PROTOCOL,
-        BUG_CODE_ELEVEN_QUESTIONS,
-        BUG_CODE_INVALID_VERDICT_TOKEN,
-        BUG_CODE_MALFORMED_APPROVAL_BLOCK,
-        BUG_CODE_MISSING_APPROVAL_BLOCK,
-        BUG_CODE_UNKNOWN,
-        KNOWN_UNKNOWN_BUG_CODES,
-        OwnerApproval,
-        VALID_TRI_STATE_VERDICTS,
-        VERDICT_APPROVE,
-        VERDICT_CLASSIFICATION_APPROVED,
-        VERDICT_CLASSIFICATION_BUG,
-        VERDICT_CLASSIFICATION_BUSINESS_REJECT,
-        VERDICT_REJECT,
-        VERDICT_UNKNOWN,
-        approval_decision_result_fields,
-        build_unknown_bug_diagnostic,
-        classify_unknown_bug_code,
-        classify_verdict,
-        format_approval_blocking_reason,
-        verify_all_owner_approvals,
+        ApprovalGateDecision, BUG_CODE_BINDING_PROTOCOL_ERROR, BUG_CODE_CONFLICTING_VERDICT,
+        BUG_CODE_DISPATCH_PROTOCOL, BUG_CODE_ELEVEN_QUESTIONS, BUG_CODE_INVALID_VERDICT_TOKEN,
+        BUG_CODE_MALFORMED_APPROVAL_BLOCK, BUG_CODE_MISSING_APPROVAL_BLOCK, BUG_CODE_UNKNOWN,
+        KNOWN_UNKNOWN_BUG_CODES, OwnerApproval, VALID_TRI_STATE_VERDICTS,
+        VERDICT_APPROVE, VERDICT_CLASSIFICATION_APPROVED, VERDICT_CLASSIFICATION_BUG,
+        VERDICT_CLASSIFICATION_BUSINESS_REJECT, VERDICT_REJECT, VERDICT_UNKNOWN,
+        approval_decision_result_fields, block_targets_owner_sha, build_unknown_bug_diagnostic,
+        classify_unknown_bug_code, classify_verdict, filter_target_approval_matches,
+        format_approval_blocking_reason, verify_all_owner_approvals,
     )
 except ImportError:
     from _release_approval_verdict import (  # type: ignore[no-redef]
-        ApprovalGateDecision,
-        BUG_CODE_BINDING_PROTOCOL_ERROR,
-        BUG_CODE_CONFLICTING_VERDICT,
-        BUG_CODE_DISPATCH_PROTOCOL,
-        BUG_CODE_ELEVEN_QUESTIONS,
-        BUG_CODE_INVALID_VERDICT_TOKEN,
-        BUG_CODE_MALFORMED_APPROVAL_BLOCK,
-        BUG_CODE_MISSING_APPROVAL_BLOCK,
-        BUG_CODE_UNKNOWN,
-        KNOWN_UNKNOWN_BUG_CODES,
-        OwnerApproval,
-        VALID_TRI_STATE_VERDICTS,
-        VERDICT_APPROVE,
-        VERDICT_CLASSIFICATION_APPROVED,
-        VERDICT_CLASSIFICATION_BUG,
-        VERDICT_CLASSIFICATION_BUSINESS_REJECT,
-        VERDICT_REJECT,
-        VERDICT_UNKNOWN,
-        approval_decision_result_fields,
-        build_unknown_bug_diagnostic,
-        classify_unknown_bug_code,
-        classify_verdict,
-        format_approval_blocking_reason,
-        verify_all_owner_approvals,
+        ApprovalGateDecision, BUG_CODE_BINDING_PROTOCOL_ERROR, BUG_CODE_CONFLICTING_VERDICT,
+        BUG_CODE_DISPATCH_PROTOCOL, BUG_CODE_ELEVEN_QUESTIONS, BUG_CODE_INVALID_VERDICT_TOKEN,
+        BUG_CODE_MALFORMED_APPROVAL_BLOCK, BUG_CODE_MISSING_APPROVAL_BLOCK, BUG_CODE_UNKNOWN,
+        KNOWN_UNKNOWN_BUG_CODES, OwnerApproval, VALID_TRI_STATE_VERDICTS,
+        VERDICT_APPROVE, VERDICT_CLASSIFICATION_APPROVED, VERDICT_CLASSIFICATION_BUG,
+        VERDICT_CLASSIFICATION_BUSINESS_REJECT, VERDICT_REJECT, VERDICT_UNKNOWN,
+        approval_decision_result_fields, block_targets_owner_sha, build_unknown_bug_diagnostic,
+        classify_unknown_bug_code, classify_verdict, filter_target_approval_matches,
+        format_approval_blocking_reason, verify_all_owner_approvals,
     )
 
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent / "config" / "release-owners.json"
@@ -690,6 +660,7 @@ def _parse_owner_approval_with_code(
     expected_session_id: str | None = None,
     require_expected_session_id: bool = False,
     require_eleven_questions: bool = False,
+    ignore_other_target_blocks: bool = False,
 ) -> tuple[OwnerApproval | None, str, str]:
     """Strictly parse authoritative `AIMBA_RELEASE_APPROVAL` block(s); Fail-Closed on code/quote spoofing, malformed blocks, or conflict."""
     if require_expected_session_id and not (expected_session_id and expected_session_id.strip()):
@@ -717,6 +688,16 @@ def _parse_owner_approval_with_code(
             f"Owner {expected_owner}: missing authoritative AIMBA_RELEASE_APPROVAL block",
             BUG_CODE_MISSING_APPROVAL_BLOCK,
         )
+    if ignore_other_target_blocks:
+        matches = filter_target_approval_matches(
+            matches, expected_owner=expected_owner, expected_sha=expected_sha
+        )
+        if not matches:
+            return (
+                None,
+                f"Owner {expected_owner}: missing authoritative AIMBA_RELEASE_APPROVAL block",
+                BUG_CODE_MISSING_APPROVAL_BLOCK,
+            )
 
     parsed_blocks: list[OwnerApproval] = []
     for m in matches:
@@ -758,6 +739,10 @@ def _parse_owner_approval_with_code(
             block_matches = list(
                 APPROVAL_BLOCK_RE.finditer(mask_inline_backticks_preserving_offsets(block_clean))
             )
+            if ignore_other_target_blocks:
+                block_matches = filter_target_approval_matches(
+                    block_matches, expected_owner=expected_owner, expected_sha=expected_sha
+                )
             block_start = block_matches[-1].start() if block_matches else 0
             eq_prefix = block_clean[:block_start]
         ok_q, q_reason = validate_eleven_questions_reply(
@@ -801,6 +786,7 @@ def parse_owner_approval_tristate(
     expected_session_id: str | None = None,
     require_expected_session_id: bool = False,
     require_eleven_questions: bool = False,
+    ignore_other_target_blocks: bool = False,
 ) -> tuple[OwnerApproval, str]:
     """Tri-state approval parser: always returns APPROVE, REJECT (business), or UNKNOWN (classified as bug).
 
@@ -817,6 +803,7 @@ def parse_owner_approval_tristate(
             expected_session_id=expected_session_id,
             require_expected_session_id=require_expected_session_id,
             require_eleven_questions=require_eleven_questions,
+            ignore_other_target_blocks=ignore_other_target_blocks,
         )
     else:
         parsed, reason = parse_owner_approval(

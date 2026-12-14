@@ -164,6 +164,9 @@ _DETERMINISTIC_PROTOCOL_BUG_CODES = frozenset({
     "conflicting_verdict_declaration",
     "eleven_questions_protocol_error",
 })
+_NON_DETERMINISTIC_TRANSPORT_BUG_CODES = frozenset({
+    "dispatch_protocol_error",
+})
 
 
 def resolve_trusted_logins(trusted_logins: Sequence[str] | None = None) -> frozenset[str]:
@@ -193,12 +196,14 @@ def _is_transient_owner_review_error(exc: BaseException) -> bool:
 
 def _has_deterministic_protocol_bug_code(res: Mapping[str, Any]) -> bool:
     raw_code = str(res.get("bug_code") or "").strip().lower()
-    if raw_code in _DETERMINISTIC_PROTOCOL_BUG_CODES:
-        return True
-    if raw_code not in ("", "unknown_protocol_bug"):
+    if raw_code in _NON_DETERMINISTIC_TRANSPORT_BUG_CODES:
         return False
     reason = str(res.get("validation_reason") or "")
-    return bool(reason) and classify_unknown_bug_code(reason) in _DETERMINISTIC_PROTOCOL_BUG_CODES
+    structured = None if raw_code in ("", "unknown_protocol_bug") else raw_code
+    return (
+        classify_unknown_bug_code(reason, structured_code=structured)
+        in _DETERMINISTIC_PROTOCOL_BUG_CODES
+    )
 
 
 def _is_transient_dispatch_failure(res: Mapping[str, Any]) -> bool:
@@ -742,16 +747,25 @@ def _execute_owner_review_attempt(
         post_comment_fn(repo, pr_number, comment_body)
     except Exception as exc:
         if _is_transient_owner_review_error(exc):
+            rolled_back = _release_reserved_attempt_on_transient_error(
+                attempt_state_path, repo, pr_number, run_number, head_sha
+            )
+            preserve_label = rolled_back
+            suffix = (
+                "transient attempt rolled back; retry label preserved"
+                if rolled_back
+                else "transient rollback cap reached or release failed; attempt kept fail-closed"
+            )
             print(
                 f"[owner-gate] WARNING: PR #{pr_number} run {run_number} post comment failed transiently "
-                f"(retry label preserved; attempt kept fail-closed): {exc}",
+                f"({suffix}): {exc}",
                 file=sys.stderr,
             )
             return (
                 _build_unexpected_error_action(
                     pr_number=pr_number, head_sha=head_sha, exc=exc, run_number=failure_run_number
                 ),
-                True,
+                preserve_label,
             )
         raise
     if outcome.status == "passed":

@@ -1451,6 +1451,7 @@ class TestRound2ThreePartyAuditRemediation(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             state_path = Path(td) / "attempts.json"
             removed_labels: list[int] = []
+            posted_comments: list[str] = []
             run1_receipt = {
                 "author": {"login": "oahcom"},
                 "createdAt": "2026-12-14T00:00:00Z",
@@ -1458,8 +1459,9 @@ class TestRound2ThreePartyAuditRemediation(unittest.TestCase):
             }
             pr_r2 = _make_pr(4203)
             pr_r2["labels"] = [{"name": gate.RETRY_LABEL}]
+            # Cycle 1: transient 503 on post_comment rolls back attempt reservation and preserves retry label
             with redirect_stderr(io.StringIO()):
-                act = gate.evaluate_pr_owner_gate(
+                act1 = gate.evaluate_pr_owner_gate(
                     "oahcom/AiMemoryBrainArchitecture",
                     pr_r2,
                     comments=[run1_receipt],
@@ -1471,9 +1473,51 @@ class TestRound2ThreePartyAuditRemediation(unittest.TestCase):
                     ),
                     remove_retry_label_fn=lambda _r, n: removed_labels.append(n),
                 )
-            self.assertEqual(act.action, "error")
-            self.assertTrue(act.is_bug)
+            self.assertEqual(act1.action, "error")
+            self.assertTrue(act1.is_bug)
             self.assertEqual(removed_labels, [])
+            state_after_c1 = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertNotIn("oahcom/aimemorybrainarchitecture#4203", state_after_c1)
+
+            # Cycle 2 (same state_path): auto-recovers, posts Run 2 receipt, and removes retry label
+            with redirect_stderr(io.StringIO()):
+                act2 = gate.evaluate_pr_owner_gate(
+                    "oahcom/AiMemoryBrainArchitecture",
+                    pr_r2,
+                    comments=[run1_receipt],
+                    trusted_logins=frozenset({"oahcom"}),
+                    attempt_state_path=state_path,
+                    run_owner_review_fn=lambda *_a, **_k: gate.OwnerReviewOutcome("passed", "ok"),
+                    post_comment_fn=lambda _r, _n, body: posted_comments.append(body),
+                    rerun_pr_gate_fn=lambda *_a, **_k: 0,
+                    remove_retry_label_fn=lambda _r, n: removed_labels.append(n),
+                )
+            self.assertEqual(act2.action, "reviewed_run2")
+            self.assertEqual(act2.status, "passed")
+            self.assertFalse(act2.is_bug)
+            self.assertEqual(len(posted_comments), 1)
+            self.assertIn("run=2/2", posted_comments[0])
+            self.assertEqual(removed_labels, [4203])
+
+            # Rollback cap reached -> Fail-Closed removes retry label instead of deadlocking
+            cap_state_path = Path(td) / "attempts_cap.json"
+            cap_removed: list[int] = []
+            for expected_removed in ([], [4203]):
+                with redirect_stderr(io.StringIO()):
+                    act_cap = gate.evaluate_pr_owner_gate(
+                        "oahcom/AiMemoryBrainArchitecture",
+                        pr_r2,
+                        comments=[run1_receipt],
+                        trusted_logins=frozenset({"oahcom"}),
+                        attempt_state_path=cap_state_path,
+                        run_owner_review_fn=lambda *_a, **_k: gate.OwnerReviewOutcome("passed", "ok"),
+                        post_comment_fn=lambda *_a: (_ for _ in ()).throw(
+                            gate.TransientOwnerReviewError("gh pr comment #4203 failed (rc=1): 503 Service Unavailable")
+                        ),
+                        remove_retry_label_fn=lambda _r, n: cap_removed.append(n),
+                    )
+                self.assertEqual(act_cap.action, "error")
+                self.assertEqual(cap_removed, expected_removed)
 
         # _default_post_pr_comment maps 503 stderr to TransientOwnerReviewError
         with mock.patch(
@@ -1482,6 +1526,186 @@ class TestRound2ThreePartyAuditRemediation(unittest.TestCase):
         ):
             with self.assertRaises(gate.TransientOwnerReviewError):
                 gate._default_post_pr_comment("oahcom/AiMemoryBrainArchitecture", 4203, "body")
+
+    def test_r3_p1_2_issue_collector_multi_block_per_block_target_matching(self) -> None:
+        from scripts.ci import release_train_owner_gate_collectors as ogc
+
+        old_sha = "1" * 40
+        # 1) Block 1 (owner: B, APPROVE) + Block 2 (owner: J, MAYBE) in the same comment
+        #    Scanning for J must NOT be swallowed by Block 1's Owner mismatch.
+        b_ok_plus_j_bug = (
+            _block(owner="B", sha=SHA_HEAD, session_id=SID_1, verdict="APPROVE", rejected_prs="none")
+            + "\n\n"
+            + _block(owner="J", sha=SHA_HEAD, session_id=SID_2, verdict="MAYBE", rejected_prs="none")
+        )
+        diags_j: list[dict[str, Any]] = []
+        record_diag = lambda acc, **kw: acc.append(dict(kw))
+        res_j = ogc.verify_issue_owner_comments(
+            [{"body": b_ok_plus_j_bug}],
+            owner_id="J",
+            stage="module",
+            round_num=1,
+            last_good_sha=SHA_HEAD,
+            session_db="/nonexistent",
+            expected_prompt_sha="0" * 64,
+            verify_owner_session_fn=lambda *_a, **_k: (True, "ok"),
+            approval_diagnostics=diags_j,
+            ra_mod=ra,
+            record_diag_fn=record_diag,
+        )
+        self.assertEqual(len(res_j), 1)
+        self.assertEqual(res_j[0].verdict, "UNKNOWN")
+        self.assertTrue(res_j[0].is_bug)
+        self.assertEqual(res_j[0].bug_code, "invalid_verdict_token")
+        self.assertEqual(len(diags_j), 1)
+        self.assertEqual(diags_j[0]["bug_code"], "invalid_verdict_token")
+
+        # Scanning the same comment for Owner B still succeeds cleanly
+        diags_b: list[dict[str, Any]] = []
+        res_b = ogc.verify_issue_owner_comments(
+            [{"body": b_ok_plus_j_bug}],
+            owner_id="B",
+            stage="module",
+            round_num=1,
+            last_good_sha=SHA_HEAD,
+            session_db="/nonexistent",
+            expected_prompt_sha="0" * 64,
+            verify_owner_session_fn=lambda *_a, **_k: (True, "ok"),
+            approval_diagnostics=diags_b,
+            ra_mod=ra,
+            record_diag_fn=record_diag,
+        )
+        self.assertEqual(len(res_b), 1)
+        self.assertEqual(res_b[0].verdict, "APPROVE")
+        self.assertEqual(diags_b, [])
+
+        # 2) Block 1 (owner: J, OLD_SHA) + Block 2 (owner: B, NEW_SHA) must NOT cross-match as (J, NEW_SHA)
+        cross_block = (
+            _block(owner="J", sha=old_sha, session_id=SID_1, verdict="APPROVE", rejected_prs="none")
+            + "\n\n"
+            + _block(owner="B", sha=SHA_HEAD, session_id=SID_2, verdict="APPROVE", rejected_prs="none")
+        )
+        self.assertTrue(
+            ogc._is_issue_comment_for_other_target(
+                cross_block,
+                owner_id="J",
+                last_good_sha=SHA_HEAD,
+                parse_reason="Owner mismatch",
+                bug_code="binding_protocol_error",
+                ra_mod=ra,
+            )
+        )
+        diags_cross: list[dict[str, Any]] = []
+        res_cross = ogc.verify_issue_owner_comments(
+            [{"body": cross_block}],
+            owner_id="J",
+            stage="module",
+            round_num=1,
+            last_good_sha=SHA_HEAD,
+            session_db="/nonexistent",
+            expected_prompt_sha="0" * 64,
+            verify_owner_session_fn=lambda *_a, **_k: (True, "ok"),
+            approval_diagnostics=diags_cross,
+            ra_mod=ra,
+            record_diag_fn=record_diag,
+        )
+        self.assertEqual(res_cross, [])
+        self.assertEqual(diags_cross, [])
+
+    def test_r3_p2_1_unregistered_bug_code_with_deterministic_reason_not_transient(self) -> None:
+        bogus_res = {
+            "owner": "J",
+            "returncode": 0,
+            "validation_ok": False,
+            "is_bug": True,
+            "bug_code": "bogus_code",
+            "verdict": "TIMEOUT",
+            "validation_reason": "Owner J: invalid verdict 'TIMEOUT'",
+            "verified_conversation_id": SID_1,
+        }
+        self.assertTrue(gate._has_deterministic_protocol_bug_code(bogus_res))
+        self.assertFalse(gate._is_transient_dispatch_failure(bogus_res))
+        with self.assertRaises(gate.OwnerReviewProtocolBugError) as exc_ctx:
+            gate._evaluate_dispatch_results(4301, SHA_HEAD, {"owner_J": bogus_res})
+        self.assertEqual(exc_ctx.exception.bug_code, "invalid_verdict_token")
+
+        # Known non-deterministic transport code still short-circuits to False
+        transport_res = {
+            "owner": "J",
+            "returncode": 0,
+            "validation_ok": False,
+            "bug_code": "dispatch_protocol_error",
+            "validation_reason": "Owner J: invalid verdict 'TIMEOUT'",
+        }
+        self.assertFalse(gate._has_deterministic_protocol_bug_code(transport_res))
+        self.assertTrue(gate._is_transient_dispatch_failure(transport_res))
+
+        # unknown_protocol_bug still delegates to reason classification
+        unknown_code_res = {
+            "owner": "J",
+            "returncode": 0,
+            "validation_ok": False,
+            "bug_code": "unknown_protocol_bug",
+            "validation_reason": "Owner J: invalid verdict 'TIMEOUT'",
+        }
+        self.assertTrue(gate._has_deterministic_protocol_bug_code(unknown_code_res))
+        self.assertFalse(gate._is_transient_dispatch_failure(unknown_code_res))
+
+    def test_r3_p2_2_whitespace_session_id_blocked_for_forbidden_and_reuse(self) -> None:
+        # 1) Leading/trailing whitespace must NOT bypass forbidden_sessions check
+        dec_forbidden = rav.verify_all_owner_approvals(
+            ["B"],
+            "A",
+            [
+                rav.OwnerApproval(owner="B", release_sha=SHA_HEAD, session_id="  sid-worker-1\t ", verdict="APPROVE", summary="verified ok"),
+                rav.OwnerApproval(owner="A", release_sha=SHA_HEAD, session_id="sid-chief-1", verdict="APPROVE", summary="verified ok"),
+            ],
+            expected_sha=SHA_HEAD,
+            forbidden_sessions=["sid-worker-1"],
+        )
+        self.assertFalse(dec_forbidden.approved)
+        self.assertEqual(dec_forbidden.verdict, "UNKNOWN")
+        self.assertTrue(dec_forbidden.is_bug)
+        self.assertEqual(dec_forbidden.unknown_owners, ("B",))
+        self.assertEqual(dec_forbidden.bug_diagnostics[0]["bug_code"], "binding_protocol_error")
+        self.assertEqual(dec_forbidden.bug_diagnostics[0]["session_id"], "sid-worker-1")
+
+        # 2) Leading/trailing whitespace must NOT bypass cross-owner session reuse check
+        dec_reuse = rav.verify_all_owner_approvals(
+            ["B"],
+            "A",
+            [
+                rav.OwnerApproval(owner="B", release_sha=SHA_HEAD, session_id="sid-shared-9", verdict="APPROVE", summary="verified ok"),
+                rav.OwnerApproval(owner="A", release_sha=SHA_HEAD, session_id=" sid-shared-9 ", verdict="APPROVE", summary="verified ok"),
+            ],
+            expected_sha=SHA_HEAD,
+        )
+        self.assertFalse(dec_reuse.approved)
+        self.assertEqual(dec_reuse.verdict, "UNKNOWN")
+        self.assertTrue(dec_reuse.is_bug)
+        self.assertEqual(dec_reuse.unknown_owners, ("A",))
+        self.assertEqual(dec_reuse.bug_diagnostics[0]["bug_code"], "binding_protocol_error")
+        self.assertEqual(dec_reuse.bug_diagnostics[0]["session_id"], "sid-shared-9")
+
+    def test_r3_p2_3_out_of_scope_owner_conflict_does_not_taint_required_decision(self) -> None:
+        dec = rav.verify_all_owner_approvals(
+            ["B"],
+            "A",
+            [
+                rav.OwnerApproval(owner="B", release_sha=SHA_HEAD, session_id="sid-b-1", verdict="REJECT", rejected_prs=(101,), summary="PR #101 breaks contract"),
+                rav.OwnerApproval(owner="A", release_sha=SHA_HEAD, session_id="sid-a-1", verdict="APPROVE", summary="chief ok"),
+                # Out-of-scope owner Z has conflicting approvals; must not taint required_all decision
+                rav.OwnerApproval(owner="Z", release_sha=SHA_HEAD, session_id="sid-z-1", verdict="APPROVE", summary="z ok"),
+                rav.OwnerApproval(owner="Z", release_sha=SHA_HEAD, session_id="sid-z-2", verdict="REJECT", rejected_prs=(999,), summary="z reject"),
+            ],
+            expected_sha=SHA_HEAD,
+        )
+        self.assertFalse(dec.approved)
+        self.assertEqual(dec.verdict, "REJECT")
+        self.assertFalse(dec.is_bug)
+        self.assertEqual(dec.rejected_owners, ("B",))
+        self.assertEqual(dec.rejected_prs, (101,))
+        self.assertEqual(dec.unknown_owners, ())
 
 
 if __name__ == "__main__":

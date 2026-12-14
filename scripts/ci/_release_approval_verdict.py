@@ -14,6 +14,7 @@ Enforces three explicit verdict states:
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Any, Sequence
 
@@ -43,6 +44,39 @@ KNOWN_UNKNOWN_BUG_CODES = frozenset({
     BUG_CODE_DISPATCH_PROTOCOL,
     BUG_CODE_UNKNOWN,
 })
+
+
+
+_BLOCK_OWNER_LINE_RE = re.compile(r"(?im)^\s*owner\s*:\s*`?([A-Za-z0-9_-]+)`?")
+_BLOCK_SHA_LINE_RE = re.compile(r"(?im)^\s*release_sha\s*:\s*`?([0-9a-fA-F]{40})`?")
+
+
+def block_targets_owner_sha(block_body: str, *, expected_owner: str, expected_sha: str) -> bool:
+    """Return True when a single authoritative approval block targets ``(expected_owner, expected_sha)``."""
+    owner_m = _BLOCK_OWNER_LINE_RE.search(block_body or "")
+    sha_m = _BLOCK_SHA_LINE_RE.search(block_body or "")
+    block_owner = owner_m.group(1).upper() if owner_m else None
+    block_sha = sha_m.group(1).lower() if sha_m else None
+    if block_owner is None and block_sha is None:
+        return False
+    if block_owner is not None and block_owner != expected_owner.upper():
+        return False
+    if block_sha is not None and block_sha != expected_sha.lower():
+        return False
+    return True
+
+
+def filter_target_approval_matches(
+    matches: Sequence[re.Match[str]], *, expected_owner: str, expected_sha: str
+) -> list[re.Match[str]]:
+    """Keep only authoritative approval block matches belonging to ``(expected_owner, expected_sha)``."""
+    return [
+        m
+        for m in matches
+        if block_targets_owner_sha(
+            m.group("body"), expected_owner=expected_owner, expected_sha=expected_sha
+        )
+    ]
 
 
 def classify_verdict(verdict: str | None) -> tuple[str, str, bool]:
@@ -218,6 +252,8 @@ class ApprovalGateDecision:
 def _group_approvals_by_owner(
     approvals: Sequence[OwnerApproval],
     expected_sha: str,
+    *,
+    required_owners: set[str] | frozenset[str] | None = None,
 ) -> tuple[dict[str, list[OwnerApproval]], dict[str, OwnerApproval], list[str], set[int]]:
     all_by_owner: dict[str, list[OwnerApproval]] = {}
     for item in approvals:
@@ -230,10 +266,13 @@ def _group_approvals_by_owner(
     for owner, items in all_by_owner.items():
         verdicts = {classify_verdict(it.verdict)[0] for it in items}
         if len(verdicts) > 1:
-            conflict_owners.append(owner)
+            in_scope = required_owners is None or owner in required_owners
+            if in_scope:
+                conflict_owners.append(owner)
             for it in items:
                 if classify_verdict(it.verdict)[0] != VERDICT_APPROVE:
-                    conflict_rejected_prs.update(it.rejected_prs)
+                    if in_scope:
+                        conflict_rejected_prs.update(it.rejected_prs)
                     by_owner[owner] = it
         else:
             by_owner[owner] = items[-1]
@@ -247,10 +286,7 @@ def _build_rejected_decision(
     by_owner: dict[str, OwnerApproval],
     rejected_owners: Sequence[str],
     rejected_prs: set[int],
-    conflict_owners: Sequence[str],
     batch_block: bool,
-    bug_diagnostics: Sequence[dict[str, Any]],
-    expected_sha: str,
 ) -> ApprovalGateDecision:
     rejected_approvals: list[OwnerApproval] = []
     for owner in required_all:
@@ -259,45 +295,6 @@ def _build_rejected_decision(
         elif owner in by_owner:
             rejected_approvals.append(by_owner[owner])
     decision_approvals = tuple(rejected_approvals) if rejected_approvals else tuple(by_owner.values())
-    if conflict_owners:
-        conflict_set = set(conflict_owners)
-        pure_rejected = tuple(o for o in rejected_owners if o not in conflict_set)
-        sorted_conflicts = tuple(sorted(conflict_set))
-        return ApprovalGateDecision(
-            approved=False,
-            reason=f"Conflicting approvals across comments/sessions for owner(s): {', '.join(sorted_conflicts)} (Fail-Closed)",
-            unknown_owners=sorted_conflicts,
-            rejected_owners=pure_rejected,
-            rejected_prs=tuple(sorted(rejected_prs)),
-            approvals=decision_approvals,
-            batch_block=True,
-            verdict=VERDICT_UNKNOWN,
-            verdict_classification=VERDICT_CLASSIFICATION_BUG,
-            bug_diagnostics=tuple(bug_diagnostics),
-        )
-    if not rejected_prs and not batch_block:
-        reason = f"Release rejected by owner(s): {', '.join(rejected_owners)} without rejected_prs or batch_block (Fail-Closed)"
-        bad_owners = tuple(rejected_owners)
-        return ApprovalGateDecision(
-            approved=False,
-            reason=reason,
-            unknown_owners=bad_owners,
-            rejected_owners=(),
-            rejected_prs=(),
-            approvals=decision_approvals,
-            batch_block=False,
-            verdict=VERDICT_UNKNOWN,
-            verdict_classification=VERDICT_CLASSIFICATION_BUG,
-            bug_diagnostics=(
-                build_unknown_bug_diagnostic(
-                    owner=",".join(bad_owners),
-                    reason=reason,
-                    release_sha=expected_sha,
-                    phase="gate_verify",
-                    bug_code=BUG_CODE_MALFORMED_APPROVAL_BLOCK,
-                ),
-            ),
-        )
     return ApprovalGateDecision(
         approved=False,
         reason=f"Release rejected by owner(s): {', '.join(rejected_owners)}",
@@ -348,8 +345,9 @@ def verify_all_owner_approvals(
 ) -> ApprovalGateDecision:
     """Verify every required B-I owner + Chief Owner A approved with distinct sessions (Fail-Closed tri-state)."""
     required_all = [o.upper() for o in required_module_owners] + [chief_owner.upper()]
+    required_set = frozenset(required_all)
     all_by_owner, by_owner, conflict_owners, conflict_rejected_prs = _group_approvals_by_owner(
-        approvals, expected_sha
+        approvals, expected_sha, required_owners=required_set
     )
     missing = [o for o in required_all if o not in by_owner]
     rejected_owners: list[str] = []
@@ -397,13 +395,14 @@ def verify_all_owner_approvals(
             continue
         owner_items = owner_items or [item]
         for it in owner_items:
-            if it.session_id in forbidden:
-                reason = f"Owner {owner} session {it.session_id!r} collides with PR worker session"
-                return _build_binding_bug_decision(owner, reason, it.session_id, expected_sha, by_owner)
-            if it.session_id in used_sessions:
-                reason = f"Owner {owner} reused approval session {it.session_id!r}"
-                return _build_binding_bug_decision(owner, reason, it.session_id, expected_sha, by_owner)
-        used_sessions.update(it.session_id for it in owner_items if it.session_id)
+            sid = str(it.session_id or "").strip()
+            if sid in forbidden:
+                reason = f"Owner {owner} session {sid!r} collides with PR worker session"
+                return _build_binding_bug_decision(owner, reason, sid, expected_sha, by_owner)
+            if sid in used_sessions:
+                reason = f"Owner {owner} reused approval session {sid!r}"
+                return _build_binding_bug_decision(owner, reason, sid, expected_sha, by_owner)
+        used_sessions.update(sid for it in owner_items if (sid := str(it.session_id or "").strip()))
         if classify_verdict(item.verdict)[0] == VERDICT_REJECT:
             owner_rejected_prs: set[int] = set()
             owner_batch_block = False
@@ -459,10 +458,7 @@ def verify_all_owner_approvals(
             by_owner=by_owner,
             rejected_owners=rejected_owners,
             rejected_prs=rejected_prs,
-            conflict_owners=conflict_owners,
             batch_block=batch_block,
-            bug_diagnostics=bug_diagnostics,
-            expected_sha=expected_sha,
         )
 
     if missing:
