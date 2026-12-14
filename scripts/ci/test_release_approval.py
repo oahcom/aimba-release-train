@@ -6,6 +6,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -942,6 +943,30 @@ class ReleaseApprovalTestCase(unittest.TestCase):
         assert parsed is not None
         self.assertEqual(parsed.verdict, "APPROVE")
 
+        q1_owner_b_body = (
+            "Q1: Owner B 不能批准旧 SHA，已验证。\n"
+            + "\n".join(q_lines.splitlines()[1:])
+            + "\n\n"
+            "AIMBA_RELEASE_APPROVAL:\n"
+            "owner: B\n"
+            f"release_sha: {sha}\n"
+            f"session_id: {sid}\n"
+            "verdict: APPROVE\n"
+            "rejected_prs: none\n"
+            "summary: Verified Q1-Q11 invariants including Owner B stale SHA check.\n"
+        )
+        parsed2, reason2 = ra.parse_owner_approval(
+            q1_owner_b_body,
+            expected_owner="B",
+            expected_sha=sha,
+            expected_session_id=sid,
+            require_expected_session_id=True,
+            require_eleven_questions=True,
+        )
+        self.assertIsNotNone(parsed2, reason2)
+        assert parsed2 is not None
+        self.assertEqual(parsed2.verdict, "APPROVE")
+
     def test_explicit_outside_verdict_or_self_rejection_still_fails_closed(self) -> None:
         sid = "88888888-8888-4888-8888-888888888888"
         sha = "c" * 40
@@ -961,6 +986,22 @@ class ReleaseApprovalTestCase(unittest.TestCase):
             "裁决：驳回",
             "I cannot approve this PR.",
             "本人不予批准此PR。",
+            "Cannot approve this PR.",
+            "Do not approve this release.",
+            "Not approved due to missing tests.",
+            "不予批准：缺少测试",
+            "不能批准：存在回归风险",
+            "不予通过 - 缺少边界测试",
+            "拒绝合入此 PR",
+            "驳回发布：存在 P0 缺陷",
+            "However, I cannot approve this PR.",
+            "Therefore, I cannot approve this PR.",
+            "经过审查，本人不予批准。",
+            "本人明确不予批准此PR。",
+            "I reject PR #269.",
+            "1. Verdict: REJECT",
+            "Overall Verdict: REJECT",
+            "Verdict: REQUEST_CHANGES",
         ):
             with self.subTest(prefix=prefix):
                 parsed, reason = ra.parse_owner_approval(
@@ -972,6 +1013,47 @@ class ReleaseApprovalTestCase(unittest.TestCase):
                 )
                 self.assertIsNone(parsed, f"Expected fail-closed conflict for {prefix!r}")
                 self.assertIn("conflicting", reason.lower())
+
+        # Trailing fenced APPROVE with outside-body conflict (used_trailing_fence=True)
+        for prefix in ("Cannot approve this PR.", "Verdict: REQUEST_CHANGES", "1. Verdict: REJECT"):
+            with self.subTest(trailing_fence_prefix=prefix):
+                fenced_reply = f"{prefix}\n\n```yaml\n{base_block}```\n"
+                parsed_tf, reason_tf = ra.parse_owner_approval(
+                    fenced_reply,
+                    expected_owner="B",
+                    expected_sha=sha,
+                    expected_session_id=sid,
+                    require_expected_session_id=True,
+                )
+                self.assertIsNone(parsed_tf, f"Expected fail-closed conflict for trailing fence {prefix!r}")
+                self.assertIn("conflicting", reason_tf.lower())
+
+    def test_conflict_regex_no_redos_on_20k_spaces(self) -> None:
+        sid = "99999999-9999-4999-8999-999999999999"
+        sha = "d" * 40
+        spaces_20k = " " * 20000
+        t0 = time.monotonic()
+        self.assertIsNone(ra._OWNER_BODY_CONFLICT_RE.search(spaces_20k))
+        self.assertIsNone(ra._OWNER_OUTSIDE_BODY_CONFLICT_RE.search(spaces_20k))
+        parsed, reason = ra.parse_owner_approval(
+            f"{spaces_20k}\n\n"
+            "AIMBA_RELEASE_APPROVAL:\n"
+            "owner: B\n"
+            f"release_sha: {sha}\n"
+            f"session_id: {sid}\n"
+            "verdict: APPROVE\n"
+            "rejected_prs: none\n"
+            "summary: Verified storage and transaction invariants with 20k leading spaces.\n",
+            expected_owner="B",
+            expected_sha=sha,
+            expected_session_id=sid,
+            require_expected_session_id=True,
+        )
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 0.5, f"ReDoS regression: took {elapsed:.3f}s")
+        self.assertIsNotNone(parsed, reason)
+        assert parsed is not None
+        self.assertEqual(parsed.verdict, "APPROVE")
 
 if __name__ == "__main__":
     unittest.main()

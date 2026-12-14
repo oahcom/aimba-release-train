@@ -14,6 +14,7 @@ Enforces three explicit verdict states:
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Any, Sequence
 
@@ -484,3 +485,52 @@ def approval_decision_result_fields(approval_decision: Any) -> dict[str, Any]:
         "approval_is_bug": bool(getattr(approval_decision, "is_bug", False)),
         "approval_bug_diagnostics": list(getattr(approval_decision, "bug_diagnostics", ()) or ()),
     }
+
+_LINE_PREFIX_RE = r"^[ \t#>*_-]*(?:\d+[.)][ \t]+)?"
+_VERDICT_LABEL_RE = (
+    r"(?:(?:overall|final|release|my|owner|official|preliminary|current|gate)[\s_-]+)?"
+    r"(?:verdict|decision|status|conclusion)"
+    r"|最终裁决|最终结论|总体裁决|总体结论|整体裁决|整体结论|当前裁决|当前结论"
+    r"|本人裁决|本人结论|审批裁决|审批结论|审批意见|审批决定|裁决|结论"
+)
+_LABEL_REJECT_VALUE_RE = (
+    r"(?:(?:REJECT(?:ED)?|ACCEPT_WITH_CHANGES|CHANGES_REQUESTED|REQUEST_CHANGES"
+    r"|BLOCK(?:ED)?|FAIL(?:ED)?|(?:do\s+not|don['’]t|cannot|can['’]t|unable\s+to)\s+approve"
+    r"|not\s+approved)\b"
+    r"|不予批准|不能批准|不予通过|不通过|不批准|拒绝合入|拒绝|驳回发布|驳回)"
+)
+_EN_SELF_REJECT_RE = (
+    r"(?:^[ \t]*|(?<=[.!?。\n,;；:：])[ \t]*)(?:I|We)\s+"
+    r"(?:(?:cannot|can['’]t|do\s+not|don['’]t|will\s+not|won['’]t"
+    r"|am\s+unable\s+to|are\s+unable\s+to|must\s+not)\s+(?:explicitly\s+)?approve\b"
+    r"|(?:(?:must|hereby|formally|explicitly)\s+)?reject\s+"
+    r"(?:(?:this|the)\s+)?(?:pr|pull\s+request|release|change|patch|commit|merge)\b)"
+)
+_ZH_ADVERB_OPT_RE = r"[ \t]*(?:(?:明确|正式|坚决|决定|特此|无法|暂|仍|依然|实在)[ \t]*)?"
+_ZH_REJECT_VERB_RE = r"(?:不予批准|不能批准|不予通过|拒绝合入|驳回发布|拒绝批准)"
+_ZH_SELF_REJECT_RE = (
+    rf"(?:^[ \t]*|(?<=[。！？\n，,；;:：])[ \t]*)(?:本人|我|本[ \t]*owner){_ZH_ADVERB_OPT_RE}{_ZH_REJECT_VERB_RE}"
+    rf"|(?:^[ \t#>*_-]*|(?<=[。！？\n])[ \t]*)owner[ \t]+[a-k]\b[ \t]*[:：]?{_ZH_ADVERB_OPT_RE}{_ZH_REJECT_VERB_RE}"
+)
+_LINE_EXPLICIT_REJECT_RE = (
+    rf"{_LINE_PREFIX_RE}"
+    r"(?:(?:REJECT(?:ED)?|ACCEPT_WITH_CHANGES|CHANGES_REQUESTED|REQUEST_CHANGES"
+    r"|NOT\s+APPROVED|CANNOT\s+APPROVE|DO\s+NOT\s+APPROVE|DON['’]T\s+APPROVE"
+    r"|UNABLE\s+TO\s+APPROVE)\b"
+    r"|不予批准|不能批准|不予通过|拒绝合入|驳回发布)"
+)
+
+_OWNER_BODY_CONFLICT_RE = re.compile(
+    r"(?:^[#>*_\-\s]*(?:final[\s_-]+verdict|verdict|decision|status|conclusion|最终裁决|裁决|结论)[*_\s]*[:：][*_\s]*(?:REJECT(?:ED)?|ACCEPT_WITH_CHANGES|CHANGES_REQUESTED|REQUEST_CHANGES|BLOCK(?:ED)?|FAIL(?:ED)?)\b"
+    r"|\b(?:cannot\s+approve|do\s+not\s+approve|don['’]t\s+approve|not\s+approved|unable\s+to\s+approve|accept_with_changes|changes_requested|request_changes)\b"
+    r"|不予批准|不能批准|不予通过|拒绝合入|驳回发布)",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+_OWNER_OUTSIDE_BODY_CONFLICT_RE = re.compile(
+    rf"(?:{_LINE_PREFIX_RE}(?:{_VERDICT_LABEL_RE})[*_\s]*[:：][*_\s]*{_LABEL_REJECT_VALUE_RE}"
+    rf"|{_EN_SELF_REJECT_RE}"
+    rf"|{_ZH_SELF_REJECT_RE}"
+    rf"|{_LINE_EXPLICIT_REJECT_RE})",
+    re.IGNORECASE | re.MULTILINE,
+)

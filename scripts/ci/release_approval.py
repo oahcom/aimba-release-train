@@ -107,6 +107,8 @@ except ImportError:
     )
 try:
     from scripts.ci._release_approval_verdict import (
+        _OWNER_BODY_CONFLICT_RE,
+        _OWNER_OUTSIDE_BODY_CONFLICT_RE,
         ApprovalGateDecision,
         OwnerApproval,
         VALID_TRI_STATE_VERDICTS,
@@ -125,6 +127,8 @@ try:
     )
 except ImportError:
     from _release_approval_verdict import (  # type: ignore[no-redef]
+        _OWNER_BODY_CONFLICT_RE,
+        _OWNER_OUTSIDE_BODY_CONFLICT_RE,
         ApprovalGateDecision,
         OwnerApproval,
         VALID_TRI_STATE_VERDICTS,
@@ -169,18 +173,6 @@ _TRAILING_FENCED_APPROVAL_RE = re.compile(
     r"(?P<inner>[ \t]*AIMBA_RELEASE_APPROVAL[ \t]*:.*?)\n"
     r"[ \t]*\1[ \t]*\s*\Z",
     re.IGNORECASE | re.DOTALL,
-)
-_OWNER_BODY_CONFLICT_RE = re.compile(
-    r"(?:^\s*(?:[#>*_\-\s]*)(?:final[\s_-]+verdict|verdict|decision|status|conclusion|最终裁决|裁决|结论)[*_\s]*[:：][*_\s]*(?:REJECT|ACCEPT_WITH_CHANGES|CHANGES_REQUESTED|BLOCK|FAIL)\b"
-    r"|\b(?:cannot\s+approve|do\s+not\s+approve|don't\s+approve|not\s+approved|unable\s+to\s+approve|accept_with_changes|changes_requested)\b"
-    r"|不予批准|不能批准|不予通过|拒绝合入|驳回发布)",
-    re.IGNORECASE | re.MULTILINE,
-)
-_OWNER_OUTSIDE_BODY_CONFLICT_RE = re.compile(
-    r"(?:^\s*(?:[#>*_\-\s]*)(?:final[\s_-]+verdict|verdict|decision|status|conclusion|最终裁决|最终结论|裁决|结论)[*_\s]*[:：][*_\s]*(?:(?:REJECT(?:ED)?|ACCEPT_WITH_CHANGES|CHANGES_REQUESTED|BLOCK(?:ED)?|FAIL(?:ED)?|(?:do\s+not|don['’]t|cannot|can['’]t|unable\s+to)\s+approve|not\s+approved)\b|不予批准|不能批准|不予通过|不通过|不批准|拒绝合入|拒绝|驳回发布|驳回)"
-    r"|(?:^|(?<=[.!?。\n:：])\s*)(?:I|We)\s+(?:(?:cannot|can['’]t|do\s+not|don['’]t|will\s+not|won['’]t|am\s+unable\s+to|are\s+unable\s+to|must\s+not)\s+approve\b|reject\s+(?:this|the)\s+(?:pr|release|change|patch|commit|merge)\b)|(?:^|(?<=[。！？\n:：])\s*)(?:本人|我|本\s*owner|owner\s+[a-k])\s*(?:不予批准|不能批准|不予通过|拒绝合入|驳回发布|拒绝批准)"
-    r"|^\s*(?:[#>*_\-\s]*)(?:(?:REJECT|ACCEPT_WITH_CHANGES|CHANGES_REQUESTED|NOT\s+APPROVED|CANNOT\s+APPROVE|DO\s+NOT\s+APPROVE|UNABLE\s+TO\s+APPROVE)\b|不予批准|不能批准|不予通过|拒绝合入|驳回发布)[*_.\s!！。]*$)",
-    re.IGNORECASE | re.MULTILINE,
 )
 _RELEASE_APPROVAL_BAN_RE = re.compile(
     r"(?:"
