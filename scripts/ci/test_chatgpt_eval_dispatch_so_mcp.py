@@ -258,6 +258,83 @@ class ChatGPTEvalDispatchSoMCPTests(unittest.TestCase):
         self.assertIn("get_capabilities() probe failed", str(ctx.exception))
         self.assertEqual(strict_client.enqueued, [], "enqueue() must never be called when caps probe fails")
 
+    def test_so_mcp_property_getattr_exceptions_fail_closed_and_fallback(self) -> None:
+        """Property access raising RuntimeError on supports_gemini_routing, get_capabilities,
+        or capabilities must fail closed: gemini_first falls back to ChatGPT explicitly while
+        gemini_only raises _SoMCPCapabilityError before enqueue()."""
+
+        class _RaisingSupportsPropClient(_LegacySoMCPClient):
+            @property
+            def supports_gemini_routing(self):
+                raise RuntimeError("supports_gemini_routing attr boom")
+
+        class _RaisingGetCapsPropClient(_LegacySoMCPClient):
+            @property
+            def get_capabilities(self):
+                raise RuntimeError("get_capabilities attr boom")
+
+        class _RaisingCapsPropClient(_LegacySoMCPClient):
+            @property
+            def capabilities(self):
+                raise RuntimeError("capabilities attr boom")
+
+        cases = (
+            (_RaisingSupportsPropClient, "supports_gemini_routing probe failed"),
+            (_RaisingGetCapsPropClient, "get_capabilities probe failed"),
+            (_RaisingCapsPropClient, "capabilities probe failed"),
+        )
+        for cls, expected_fragment in cases:
+            with self.subTest(client_cls=cls.__name__):
+                fallback_client = cls()
+                fallback_env = {
+                    "AIMBA_EVAL_PROVIDER": "gemini_with_chatgpt_fallback",
+                    "AIMBA_GEMINI_TRANSPORT": "so_mcp",
+                }
+                stderr_buf = io.StringIO()
+                with redirect_stderr(stderr_buf):
+                    cid, acct, reply = ced._dispatch_with_retry(
+                        fallback_client,
+                        "review prompt",
+                        env=fallback_env,
+                        create_timeout=30,
+                        send_timeout=60,
+                        sleep_fn=lambda _s: None,
+                    )
+                self.assertEqual(cid, "22222222-2222-4222-8222-222222222222")
+                self.assertEqual(acct, "acct-chatgpt-1")
+                self.assertEqual(reply, "CHATGPT_EXPLICIT_FALLBACK")
+                self.assertIn("explicitly falling back to ChatGPT", stderr_buf.getvalue())
+                self.assertIn(expected_fragment, stderr_buf.getvalue())
+                self.assertEqual(
+                    [call["operation"] for call in fallback_client.enqueued],
+                    ["session.create", "session.send"],
+                )
+                self.assertNotIn("provider", fallback_client.enqueued[0]["arguments"])
+                self.assertNotIn("routing_policy", fallback_client.enqueued[0]["arguments"])
+
+                strict_client = cls()
+                strict_env = {
+                    "AIMBA_EVAL_PROVIDER": "gemini",
+                    "AIMBA_GEMINI_TRANSPORT": "so_mcp",
+                }
+                with self.assertRaises(ced._SoMCPCapabilityError) as ctx:
+                    ced._dispatch_with_retry(
+                        strict_client,
+                        "review prompt",
+                        env=strict_env,
+                        create_timeout=30,
+                        send_timeout=60,
+                        sleep_fn=lambda _s: None,
+                    )
+                self.assertIn("Fail-Closed", str(ctx.exception))
+                self.assertIn("gemini_only", str(ctx.exception))
+                self.assertIn(expected_fragment, str(ctx.exception))
+                self.assertEqual(
+                    strict_client.enqueued,
+                    [],
+                    "enqueue() must never be called when attribute probe fails",
+                )
+
     def test_so_mcp_never_double_falls_back_on_outcome_unknown(self) -> None:
         client = _FakeClient(fail_job=True)
         env = {
