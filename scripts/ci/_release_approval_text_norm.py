@@ -67,7 +67,11 @@ _FAST_PREFIX_RUN_RE = re.compile(
 )
 _FAST_Q_PREFIX_RUN_RE = re.compile(r"(?:Q\d{1,2}(?:[ \t]*[:：.)][ \t]*|[ \t]+))+", re.IGNORECASE)
 _WRAPPED_LABEL_PREFIX_RE = re.compile(r"[\(\（\[【]([^\)\）\]】]{1,40})[\)\）\]】]([ \t]*[:：])")
-_EMPHASIS_RUN_RE = re.compile(r"[_*~]+")
+_HOMOGLYPH_CHARS = frozenset(chr(k) for k in _HOMOGLYPH_TRANS)
+_NON_LF_LB_CHARS = frozenset("\r\x0b\x0c\x1c\x1d\x1e\x1f\x85\u2028\u2029")
+_FAST_EMPHASIS_STRIP_RE = re.compile(
+    r"(?<![A-Za-z0-9_])[_*~]+|[*~][_*~]*|(?<=[A-Za-z0-9])(?>_+)(?:[*~][_*~]*|(?![A-Za-z0-9]))"
+)
 _BRACKET_PAIRS = (("(", ")"), ("（", "）"), ("[", "]"), ("【", "】"), ('"', '"'), ("'", "'"), ("“", "”"), ("‘", "’"))
 _LEADING_BRACKETS = "(\uFF08[\u3010\"'“‘"
 _TRAILING_BRACKETS = ")\uFF09]\u3011\"'”’"
@@ -191,17 +195,25 @@ def _normalize_pre_html(text: str) -> str:
         text = html.unescape(text)
     if text.isascii():
         return _LINE_BREAK_RE.sub("\n", text) if _ASCII_NON_LF_LB_RE.search(text) is not None else text
-    return _normalize_unicode_chars(_LINE_BREAK_RE.sub("\n", text))
+    return _normalize_unicode_chars(text, normalize_line_breaks=True)
 
 
-def _normalize_unicode_chars(text: str) -> str:
+def _normalize_unicode_chars(text: str, *, normalize_line_breaks: bool = False) -> str:
     """Normalize NFKD compatibility forms, strip Mn/Me/Mc/Cf invisible chars, and fold homoglyphs."""
     if text.isascii():
         return text
-    return "".join(
-        ch for ch in unicodedata.normalize("NFKD", text)
-        if ch not in _EXTRA_INVISIBLE_CHARS and unicodedata.category(ch) not in ("Mn", "Me", "Mc", "Cf")
-    ).translate(_HOMOGLYPH_TRANS)
+    nfkd = unicodedata.normalize("NFKD", text)
+    uniq = set(nfkd)
+    if normalize_line_breaks and not _NON_LF_LB_CHARS.isdisjoint(uniq):
+        nfkd = _LINE_BREAK_RE.sub("\n", nfkd)
+    drop = {
+        ord(ch): None
+        for ch in uniq
+        if ch in _EXTRA_INVISIBLE_CHARS or unicodedata.category(ch) in ("Mn", "Me", "Mc", "Cf")
+    }
+    if not drop and _HOMOGLYPH_CHARS.isdisjoint(uniq):
+        return nfkd
+    return nfkd.translate(_HOMOGLYPH_TRANS | drop if drop else _HOMOGLYPH_TRANS)
 
 
 def _normalize_conflict_text(text: str) -> str:
@@ -246,23 +258,7 @@ def _strip_markdown_emphasis(text: str) -> str:
     """Strip Markdown '*'/'_'/'~' emphasis markers in O(N) time while preserving ASCII snake_case."""
     if "*" not in text and "_" not in text and "~" not in text:
         return text
-
-    def _repl(match: re.Match[str]) -> str:
-        tok = match.group(0)
-        if "*" not in tok and "~" not in tok:
-            start, end = match.span()
-            if (
-                start > 0
-                and end < len(text)
-                and text[start - 1].isascii()
-                and text[start - 1].isalnum()
-                and text[end].isascii()
-                and text[end].isalnum()
-            ):
-                return tok
-        return ""
-
-    return _EMPHASIS_RUN_RE.sub(_repl, text)
+    return _FAST_EMPHASIS_STRIP_RE.sub("", text)
 
 
 def _strip_outer_brackets(text: str) -> str:

@@ -838,5 +838,115 @@ class TestRound21ToRound26AuditRemediation(unittest.TestCase):
                 self.assertEqual(parsed_ok.verdict, "APPROVE", reason_ok)
                 self.assertFalse(parsed_ok.is_bug)
 
+    def test_r30_fail_open_false_positive_and_performance_regressions(self) -> None:
+        import time
+
+        fenced_a = (
+            "```\n"
+            "AIMBA_RELEASE_APPROVAL:\n"
+            "owner: A\n"
+            f"release_sha: {SHA_HEAD}\n"
+            f"session_id: {SID_1}\n"
+            "verdict: APPROVE\n"
+            "rejected_prs: none\n"
+            "summary: Verified all unit tests, invariants, and diff checks for release.\n"
+            "```"
+        )
+        r30_conflicts = [
+            "do not merge",
+            "Please do not merge this PR yet.",
+            "Verdict: do not merge",
+            "[do not merge](https://example.com/issue/1)",
+            '<span title="不通过">ok</span>',
+            '<span title="不能\n通过">ok</span>',
+            "本PR不\n能通过",
+            "不能\n通过",
+            "拒绝\n合并",
+            "建议\n打回",
+            "无法\n同意",
+            "无法\n同意合入",
+            "不予\n合入",
+            "LGTM! 但是不同意合并。",
+            "整体看起来不错 APPROVE，不过本PR拒绝合并。",
+            "APPROVE, but blocked on migration.",
+            "LGTM overall, however this PR is blocked.",
+            "After review, I cannot\napprove this PR.",
+            "Sorry, we do not\napprove this PR.",
+            "Blocked\nuntil CI is fixed.",
+            "blocked until security audit passes",
+            "conditional approve pending fix",
+            "Conditionally approved pending tests",
+            "All tests passed, do not approve.",
+            "本PR不同意合入",
+            "If tests fail, REJECT.",
+            "如果测试失败，Verdict: REJECT",
+        ]
+        for payload in r30_conflicts:
+            with self.subTest(r30_conflict=payload):
+                parsed, reason = ra.parse_owner_approval_tristate(
+                    f"{payload}\n{fenced_a}",
+                    expected_owner="A",
+                    expected_sha=SHA_HEAD,
+                    expected_session_id=SID_1,
+                    require_expected_session_id=True,
+                )
+                self.assertEqual(
+                    parsed.verdict,
+                    "UNKNOWN",
+                    f"Expected UNKNOWN for {payload!r}, got {parsed.verdict} ({reason})",
+                )
+                self.assertTrue(parsed.is_bug)
+                self.assertEqual(parsed.bug_code, "conflicting_verdict_declaration")
+
+        q_rest = [f"Q{n}: Checked and verified." for n in range(1, 12) if n != 5]
+        for benign_line in (
+            "If tests fail, do not merge. All tests passed.",
+            "If tests fail, do not approve. All tests passed.",
+            "We should not approve if CI is red, and CI is green now so APPROVE.",
+            "如果测试失败，我们不批准此PR。目前全部绿灯。",
+        ):
+            with self.subTest(r30_benign=benign_line):
+                parsed_ok, reason_ok = ra.parse_owner_approval_tristate(
+                    "\n".join([benign_line, *q_rest, fenced_a]),
+                    expected_owner="A",
+                    expected_sha=SHA_HEAD,
+                    expected_session_id=SID_1,
+                    require_expected_session_id=True,
+                )
+                self.assertEqual(parsed_ok.verdict, "APPROVE", reason_ok)
+                self.assertFalse(parsed_ok.is_bug)
+
+        perf_cases = [
+            ("long_sep_emphasis_170kb", ("***___~~~---   " * 12000) + "\n" + fenced_a, 60.0),
+            ("unclosed_html_170kb", ("<span title='ok' " * 10000) + "\n" + fenced_a, 60.0),
+            (
+                "unique_20k_lines_zh_en",
+                "\n".join(f"Item {i}: approved merge check 已通过核查，无异常。" for i in range(20000))
+                + "\n"
+                + fenced_a,
+                80.0,
+            ),
+            ("dos_165kb_en", ("Checked all invariants and approved cleanly. " * 3700) + "\n" + fenced_a, 50.0),
+            ("dos_165kb_zh", ("本轮核查全部通过且同意合入，未发现风险。" * 4100) + "\n" + fenced_a, 50.0),
+        ]
+        for name, body, budget_ms in perf_cases:
+            with self.subTest(r30_perf=name):
+                t0 = time.perf_counter()
+                parsed_p, reason_p = ra.parse_owner_approval_tristate(
+                    body,
+                    expected_owner="A",
+                    expected_sha=SHA_HEAD,
+                    expected_session_id=SID_1,
+                    require_expected_session_id=True,
+                )
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                self.assertEqual(parsed_p.verdict, "APPROVE", reason_p)
+                self.assertLess(
+                    elapsed_ms,
+                    budget_ms,
+                    f"{name} took {elapsed_ms:.2f}ms (budget < {budget_ms:.0f}ms)",
+                )
+
+
 if __name__ == "__main__":
     unittest.main()
