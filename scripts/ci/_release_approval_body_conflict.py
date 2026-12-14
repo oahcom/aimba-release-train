@@ -44,15 +44,15 @@ _UNANCHORED_VERDICT_CONFLICT_RE = re.compile(
 )
 _OWNER_JSON_CONFLICT_PAT = (
     r"(?:"
-    rf"""["'](?:final[\s_-]*verdict|verdict|decision|status|conclusion|outcome|result|recommendation)["']{_HWS}*:{_HWS}*["']{_CONFLICT_TOKENS_PAT}["']"""
-    rf"""|["'](?:approved|lgtm|merge|passed)["']{_HWS}*:{_HWS}*(?:false\b|["']false["'])"""
-    rf"""|["'](?:blocked|rejected)["']{_HWS}*:{_HWS}*(?:true\b|["']true["'])"""
+    rf"""["'](?:final[\s_-]*verdict|verdict|decision|status|conclusion|outcome|result|recommendation)["']\s*:\s*["']{_CONFLICT_TOKENS_PAT}["']"""
+    rf"""|["'](?:approved|lgtm|merge|passed)["']\s*:\s*(?:false\b|["']false["'])"""
+    rf"""|["'](?:blocked|rejected)["']\s*:\s*(?:true\b|["']true["'])"""
     r")"
 )
 _UNCLOSED_TAG_JSON_CONFLICT_RE = re.compile(
-    rf"""["'](?:final[\s_-]*verdict|verdict|decision|status|conclusion|outcome|result|recommendation)["']{_HWS}*:{_HWS}*["']?{_CONFLICT_TOKENS_PAT}\b"""
-    rf"""|["'](?:approved|lgtm|merge|passed)["']{_HWS}*:{_HWS}*["']?false\b"""
-    rf"""|["'](?:blocked|rejected)["']{_HWS}*:{_HWS}*["']?true\b""",
+    rf"""["'](?:final[\s_-]*verdict|verdict|decision|status|conclusion|outcome|result|recommendation)["']\s*:\s*["']?{_CONFLICT_TOKENS_PAT}\b"""
+    rf"""|["'](?:approved|lgtm|merge|passed)["']\s*:\s*["']?false\b"""
+    rf"""|["'](?:blocked|rejected)["']\s*:\s*["']?true\b""",
     re.IGNORECASE,
 )
 _OWNER_VERDICT_LINE_CONFLICT_RE = re.compile(_OWNER_VERDICT_LINE_PAT, re.IGNORECASE | re.MULTILINE)
@@ -93,8 +93,10 @@ _HOMOGLYPH_TRANS = str.maketrans({
     "\u0589": ":", "\u02d0": ":", "\u2236": ":", "\ufe55": ":",
     "\u2010": "-", "\u2011": "-", "\u2012": "-", "\u2013": "-", "\u2014": "-", "\u2212": "-",
     "\u201c": '"', "\u201d": '"', "\u2018": "'", "\u2019": "'",
+    "\u00ab": '"', "\u00bb": '"',
 })
 _EMPHASIS_CHARS_RE = re.compile(r"[_*~]")
+_JSON_BOOL_HINT_RE = re.compile(r"false|true", re.IGNORECASE)
 
 
 class _OwnerBodyConflictMatcher:
@@ -121,6 +123,15 @@ class _OwnerBodyConflictMatcher:
 _OWNER_BODY_CONFLICT_RE = _OwnerBodyConflictMatcher()
 
 
+def _html_attr_span_has_conflict(span: str) -> bool:
+    if (":" in span or "：" in span) and (
+        _UNANCHORED_VERDICT_CONFLICT_RE.search(span) is not None
+        or _UNCLOSED_TAG_JSON_CONFLICT_RE.search(span) is not None
+    ):
+        return True
+    return _OWNER_PHRASE_HINT_RE.search(span) is not None
+
+
 def _strip_safe_html_inline_tags(text: str) -> str:
     """Strip safe inline HTML tags using quote-aware O(N) scanning."""
     out: list[str] = []
@@ -129,8 +140,12 @@ def _strip_safe_html_inline_tags(text: str) -> str:
     next_gt = -2
     next_dq = -2
     next_sq = -2
-    memo: list[Any] = [-2, -2, set(), -2, -2]
+    memo: list[Any] = [-2, -2, set(), -2, -2, -2]
     find = text.find
+    check_attr_conflict = (
+        _CONFLICT_LINE_PREFILTER_RE.search(text) is not None
+        or _JSON_BOOL_HINT_RE.search(text) is not None
+    )
     while True:
         m = _SAFE_HTML_INLINE_TAG_START_RE.search(text, pos)
         if m is None:
@@ -145,6 +160,24 @@ def _strip_safe_html_inline_tags(text: str) -> str:
         if next_sq != -1 and next_sq < m_end:
             next_sq = find("'", m_end)
         if (next_dq == -1 or next_dq >= next_gt) and (next_sq == -1 or next_sq >= next_gt):
+            if memo[4] != -1 and memo[4] < m_end:
+                memo[4] = find("\n", m_end)
+            if memo[4] != -1 and memo[4] < next_gt:
+                pos = memo[4] + 1
+                continue
+            if memo[3] != -1 and memo[3] < m_end:
+                memo[3] = find("</", m_end)
+            if memo[3] != -1 and memo[3] < next_gt:
+                pos = m_end
+                continue
+            if memo[5] != -1 and memo[5] < m_end:
+                memo[5] = find("<", m_end)
+            if memo[5] != -1 and memo[5] < next_gt:
+                pos = m_end
+                continue
+            if check_attr_conflict and next_gt > m_end + 1 and _html_attr_span_has_conflict(text[m_end:next_gt]):
+                pos = m_end
+                continue
             out.append(text[last:m.start()])
             last = pos = next_gt + 1
             continue
@@ -156,6 +189,9 @@ def _strip_safe_html_inline_tags(text: str) -> str:
                 break
             nl = find("\n", m_end, next_gt)
             pos = nl + 1 if nl != -1 else m_end
+            continue
+        if check_attr_conflict and tag_end > m_end + 1 and _html_attr_span_has_conflict(text[m_end:tag_end]):
+            pos = m_end
             continue
         out.append(text[last:m.start()])
         last = pos = tag_end + 1
@@ -329,8 +365,17 @@ _EN_PRECEDING_CONDITIONAL_RE = re.compile(
     re.IGNORECASE,
 )
 _CONFLICT_LINE_PREFILTER_RE = re.compile(
-    r"reject|accept_with_changes|changes_requested|request(?:ing|ed|s)?[ \t_-]+changes|do_not_merge|nack|hold|block|fail|deny|denied|declin|abort|approv|veto|批准|通过|合入|驳回|拒绝",
+    r"reject|accept_with_changes|changes[ \t\n_-]+requested|request(?:ing|ed|s)?[ \t_-]+changes|do_not_merge|nack|hold|block|fail|deny|denied|declin|abort|approv|veto|批准|通过|合入|驳回|拒绝",
     re.IGNORECASE,
+)
+_MULTILINE_DENY_PHRASE_RE = re.compile(
+    rf"^[ \t#>*+\-]*(?:(?:cannot|can['’]t|do[ \t]+not|don['’]t|did[ \t]+not|didn['’]t|unable[ \t]+to|no)[ \t]*\n[ \t]*approve"
+    rf"|not[ \t]*\n[ \t]*approved"
+    rf"|changes[ \t]*\n[ \t]*requested"
+    rf"|request[ \t]*\n[ \t]*changes"
+    rf"|do[ \t]*\n[ \t]*not[ \t]+approve"
+    rf"|do[ \t]+not[ \t]*\n[ \t]*merge)\b{_EN_EXPLICIT_REJECT_TAIL_RE}",
+    re.IGNORECASE | re.MULTILINE,
 )
 _EN_SUBJECT_REJECT_RE = re.compile(
     r"^(?:(?:(?:this|the)[ \t]+)?(?:(?:pr|pull[ \t]+request)(?:[ \t]*#?\d+)?|release|change|patch|commit))"
@@ -559,11 +604,11 @@ def _preceding_comma_is_q_conditional(tokens: list[str], clause_idx: int) -> boo
     return bool(prev_clause and _EN_PRECEDING_CONDITIONAL_RE.match(prev_clause))
 
 
-def _line_has_outside_rejection_conflict(line: str) -> bool:
+def _line_has_outside_rejection_conflict(line: str, *, already_stripped: bool = False) -> bool:
     """Evaluate a single authoritative outside-block line with anchored O(N) rules."""
     if not line:
         return False
-    plain_line = _strip_markdown_emphasis(line)
+    plain_line = line if already_stripped else _strip_markdown_emphasis(line)
     if _CONFLICT_LINE_PREFILTER_RE.search(plain_line) is None:
         return False
     s, has_q_prefix = _strip_outside_line_prefix_with_meta(plain_line, strip_emphasis=False)
@@ -611,11 +656,15 @@ def has_outside_body_rejection_conflict(outside_text: str) -> bool:
         norm = norm_pre_html
     if (":" in norm or "：" in norm) and _OWNER_JSON_CONFLICT_RE.search(norm) is not None:
         return True
+    if "\n" not in norm:
+        return _line_has_outside_rejection_conflict(norm)
     prefilter_src = _strip_markdown_emphasis(norm) if _EMPHASIS_CHARS_RE.search(norm) is not None else norm
     if _CONFLICT_LINE_PREFILTER_RE.search(prefilter_src) is None:
         return False
-    for line in norm.splitlines():
-        if _line_has_outside_rejection_conflict(line):
+    if _MULTILINE_DENY_PHRASE_RE.search(prefilter_src) is not None:
+        return True
+    for line in prefilter_src.splitlines():
+        if _line_has_outside_rejection_conflict(line, already_stripped=True):
             return True
     return False
 

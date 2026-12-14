@@ -28,6 +28,7 @@ try:
         _skip_blockquote_lines,
         _skip_nested_html_tag,
         _skip_rawtext_element,
+        _try_skip_inline_html_tag,
         mask_inline_backticks_preserving_offsets,
         strip_non_authoritative_block_markdown,
     )
@@ -47,6 +48,7 @@ except ImportError:
         _skip_blockquote_lines,
         _skip_nested_html_tag,
         _skip_rawtext_element,
+        _try_skip_inline_html_tag,
         mask_inline_backticks_preserving_offsets,
         strip_non_authoritative_block_markdown,
     )
@@ -112,20 +114,6 @@ def _extract_trailing_fence_inner(trimmed: str, next_start: int, close_start: in
     return trimmed[next_start:inner_end]
 
 
-def _next_special_or_line(trimmed: str, i: int, line_end: int, next_start: int, line_lt: int, line_bt: int) -> tuple[int, int, int]:
-    if line_lt != -1 and line_lt <= i:
-        line_lt = trimmed.find("<", i + 1, line_end)
-    if line_bt != -1 and line_bt <= i:
-        line_bt = trimmed.find("`", i + 1, line_end)
-    if line_lt != -1 and line_bt != -1:
-        return min(line_lt, line_bt), line_lt, line_bt
-    if line_lt != -1:
-        return line_lt, line_lt, line_bt
-    if line_bt != -1:
-        return line_bt, line_lt, line_bt
-    return next_start, line_lt, line_bt
-
-
 def find_trailing_fenced_approval(text: str) -> _TrailingFenceMatch | None:
     """Strict O(N) forward scanner locating a properly paired trailing approval fence in authoritative context."""
     trimmed = (text or "").rstrip()
@@ -136,6 +124,8 @@ def find_trailing_fenced_approval(text: str) -> _TrailingFenceMatch | None:
     n = len(trimmed)
     i = 0
     next_gt = -2
+    has_html_comment = "<!--" in trimmed
+    tag_memo: list[Any] = [-2, -2, set()]
     while i < n:
         if (i == 0 or trimmed[i - 1] in _LINE_BREAK_CHARS) and (trimmed[i] in ">`~" or trimmed[i].isspace()):
             line_end, next_start = _next_line_span(trimmed, i)
@@ -185,6 +175,11 @@ def find_trailing_fenced_approval(text: str) -> _TrailingFenceMatch | None:
                     return None
                 i = raw_end
                 continue
+        if has_html_comment and trimmed[i] == "<" and trimmed[i + 1 : i + 2].isalpha():
+            tag_end, next_gt = _try_skip_inline_html_tag(trimmed, i, next_gt, tag_memo)
+            if tag_end != -1:
+                i = tag_end + 1
+                continue
         if trimmed[i] == "`":
             j = i
             while j < n and trimmed[j] == "`":
@@ -202,10 +197,13 @@ def find_trailing_fenced_approval(text: str) -> _TrailingFenceMatch | None:
                 return None
             i = found + ticks
             continue
+        if trimmed[i] in _LINE_BREAK_CHARS:
+            i += 2 if trimmed[i] == "\r" and i + 1 < n and trimmed[i + 1] == "\n" else 1
+            continue
         sm = _STRIP_SPECIAL_RE.search(trimmed, i + 1)
         if sm is None:
             break
-        i = sm.end() if sm.group(0) in _LINE_BREAK_CHARS else sm.start()
+        i = sm.end() if sm.group(0)[0] in _LINE_BREAK_CHARS else sm.start()
     return None
 
 

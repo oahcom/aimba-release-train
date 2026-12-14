@@ -3423,5 +3423,88 @@ class TestRound2ThreePartyAuditRemediation(unittest.TestCase):
         self.assertLess(time.perf_counter() - t0, 0.25)
         self.assertEqual(parsed_stress.verdict, "APPROVE")
 
+    def test_r21_p0_p1_html_crlf_multiline_json_and_latency(self) -> None:
+        from scripts.ci._release_approval_fence import find_trailing_fenced_approval
+
+        fenced_inner = (
+            "AIMBA_RELEASE_APPROVAL:\n"
+            "owner: B\n"
+            f"release_sha: {SHA_HEAD}\n"
+            f"session_id: {SID_1}\n"
+            "verdict: APPROVE\n"
+            "rejected_prs: none\n"
+            "summary: Verified changes and all tests pass."
+        )
+        fenced_b = f"```\n{fenced_inner}\n```"
+        fenced_inner_crlf = fenced_inner.replace("\n", "\r\n")
+        fenced_b_crlf = f"```\r\n{fenced_inner_crlf}\r\n```"
+
+        r21_conflict_payloads = [
+            "<b x=a\nVERDICT: REJECT\nfoo>",
+            "if a<b\nVERDICT: REJECT\nc>0",
+            "if x <b\nVERDICT: REJECT\nand y > 0",
+            "<b x=1 VERDICT: REJECT>",
+            '<b x=1 {"approved": false}>',
+            "<b x=1 cannot approve>",
+            '<b\nVERDICT: REJECT\nx="a">',
+            '<b x="a{"app<span>roved</span>": false}',
+            '<b x="<!--">VERDICT: REJECT-->',
+            '{"approved":\nfalse}',
+            '{"verdict":\n"REJECT"}',
+            '<b x="a{"approved":\nfalse}',
+            "cannot\napprove",
+            "do not\napprove",
+            "not\napproved",
+            "changes\nrequested",
+            "no\t\napprove",
+            "{«approved»: false}",
+        ]
+        for payload in r21_conflict_payloads:
+            with self.subTest(r21_conflict=payload):
+                parsed, reason = ra.parse_owner_approval_tristate(
+                    f"{payload}\n{fenced_b}",
+                    expected_owner="B",
+                    expected_sha=SHA_HEAD,
+                    expected_session_id=SID_1,
+                    require_expected_session_id=True,
+                )
+                self.assertEqual(parsed.verdict, "UNKNOWN", f"Expected UNKNOWN for {payload!r}, got {parsed.verdict} ({reason})")
+                self.assertTrue(parsed.is_bug)
+
+        benign_payloads = [
+            '<b>Looks good</b> <span class="x">ready</span>',
+            "if x < b and b > 0: all checks passed cleanly.",
+        ]
+        for benign in benign_payloads:
+            with self.subTest(r21_benign=benign):
+                parsed_ok, reason_ok = ra.parse_owner_approval_tristate(
+                    f"{benign}\n{fenced_b}",
+                    expected_owner="B",
+                    expected_sha=SHA_HEAD,
+                    expected_session_id=SID_1,
+                    require_expected_session_id=True,
+                )
+                self.assertEqual(parsed_ok.verdict, "APPROVE", reason_ok)
+                self.assertFalse(parsed_ok.is_bug)
+
+        crlf_fence_payloads = [
+            f"hello\r\n  ```\r\n{fenced_inner_crlf}\r\n  ```",
+            f"hello\r\n> ```\r\n> ignored\r\n\r\n{fenced_b_crlf}",
+            f"hello\r\n~~~\r\n{fenced_inner_crlf}\r\n~~~",
+            f"hello\r\n  ~~~\r\n{fenced_inner_crlf}\r\n  ~~~",
+        ]
+        for crlf_body in crlf_fence_payloads:
+            with self.subTest(r21_crlf_fence=crlf_body[:32]):
+                self.assertIsNotNone(find_trailing_fenced_approval(crlf_body))
+                parsed_crlf, reason_crlf = ra.parse_owner_approval_tristate(
+                    crlf_body,
+                    expected_owner="B",
+                    expected_sha=SHA_HEAD,
+                    expected_session_id=SID_1,
+                    require_expected_session_id=True,
+                )
+                self.assertEqual(parsed_crlf.verdict, "APPROVE", reason_crlf)
+                self.assertFalse(parsed_crlf.is_bug)
+
 if __name__ == "__main__":
     unittest.main()
