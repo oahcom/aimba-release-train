@@ -238,7 +238,7 @@ def _git_changed_files(
             f"Unable to resolve unique merge-base for {resolved_base}..{resolved_head} (Fail-Closed)"
         )
     proc = _run_git_with_deadline(
-        ["git", "-c", "core.quotePath=false", "diff", "--name-only", "--no-renames", "-z", f"{mb}..{resolved_head}", "--"],
+        ["git", "-c", "core.quotePath=false", "diff", "--name-only", "--no-renames", "--ignore-submodules=none", "--no-ext-diff", "-z", f"{mb}..{resolved_head}", "--"],
         cwd=repo_root, check=True,
         default_timeout=60.0 if deadline_monotonic is not None else None,
         deadline_monotonic=deadline_monotonic, clock_fn=clock_fn, context="git diff --name-only",
@@ -270,7 +270,7 @@ def _git_diff_stat(
             f"Unable to resolve unique merge-base for {resolved_base}..{resolved_head} (Fail-Closed)"
         )
     proc = _run_git_with_deadline(
-        ["git", "-c", "core.quotePath=false", "diff", "--stat", f"{mb}..{resolved_head}", "--"],
+        ["git", "-c", "core.quotePath=false", "diff", "--stat", "--ignore-submodules=none", "--no-ext-diff", f"{mb}..{resolved_head}", "--"],
         cwd=repo_root, check=True,
         default_timeout=60.0 if deadline_monotonic is not None else None,
         deadline_monotonic=deadline_monotonic, clock_fn=clock_fn, context="git diff --stat",

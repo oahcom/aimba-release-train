@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import subprocess
 import time
@@ -152,7 +153,11 @@ def collect_git_raw_diff_entries(
     )
     try:
         proc = subprocess.run(
-            ["git", "-c", "core.quotePath=false", "diff", "--raw", "--no-abbrev", "--no-renames", "-z", b_sha, r_sha],
+            [
+                "git", "-c", "core.quotePath=false", "diff",
+                "--raw", "--no-abbrev", "--no-renames", "--ignore-submodules=none", "--no-ext-diff", "-z",
+                b_sha, r_sha,
+            ],
             cwd=str(repo_root),
             capture_output=True,
             text=True,
@@ -247,6 +252,20 @@ def _git_commit_exists(repo_root: Path, commit_sha: str, *, timeout: float = 10.
         return False
 
 
+def _build_git_fetch_env() -> Dict[str, str]:
+    """Build non-interactive git fetch env with GitHub HTTPS auth headers when available."""
+    try:
+        try:
+            from scripts.ci.release_train_github import build_github_git_env
+        except ImportError:
+            from release_train_github import build_github_git_env  # type: ignore[no-redef]
+        env = dict(build_github_git_env())
+    except Exception:
+        env = dict(os.environ)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return env
+
+
 def _ensure_pr_commit_available(repo_root: Path, pr_num: int, head_sha: str, *, timeout: float = 30.0) -> bool:
     """Verify `head_sha` exists locally as a commit, fetching read-only `origin refs/pull/<pr>/head` on demand."""
     if _git_commit_exists(repo_root, head_sha):
@@ -254,7 +273,7 @@ def _ensure_pr_commit_available(repo_root: Path, pr_num: int, head_sha: str, *, 
     try:
         proc = subprocess.run(
             ["git", "fetch", "--no-tags", "origin", f"refs/pull/{pr_num}/head"],
-            cwd=str(repo_root), capture_output=True, text=True, timeout=timeout, check=False,
+            cwd=str(repo_root), env=_build_git_fetch_env(), capture_output=True, text=True, timeout=timeout, check=False,
         )
     except (OSError, subprocess.SubprocessError):
         return False
@@ -531,8 +550,9 @@ def collect_disjoint_pr_owner_scopes(
     union_owner_entries: Dict[str, RawDiffEntry] = {}
     impacted: List[Tuple[int, str, str]] = []
     for pr_num, h_sha in pr_items:
-        if pr_raw_diff_cache is not None and h_sha in pr_raw_diff_cache:
-            pr_entries = pr_raw_diff_cache[h_sha]
+        cache_key = f"{b_sha}:{h_sha}"
+        if pr_raw_diff_cache is not None and cache_key in pr_raw_diff_cache:
+            pr_entries = pr_raw_diff_cache[cache_key]
         else:
             pr_entries = (
                 collect_pr_git_raw_diff_entries(root, b_sha, h_sha)
@@ -540,7 +560,7 @@ def collect_disjoint_pr_owner_scopes(
                 else None
             )
             if pr_raw_diff_cache is not None:
-                pr_raw_diff_cache[h_sha] = pr_entries
+                pr_raw_diff_cache[cache_key] = pr_entries
         if pr_entries is None:
             return None
         sliced = slice_owner_scope_diff_entries(owner_id, owners_cfg, repo=fp_repo, base_sha=b_sha, entries_by_path=pr_entries)

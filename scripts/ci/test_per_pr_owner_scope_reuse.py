@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import io
+import base64
+import os
 import subprocess
 import tempfile
 import unittest
@@ -836,6 +838,95 @@ class PerPrOwnerScopeReuseTest(RealGitDomainScopeReuseTestBase):
         self.assertFalse(dec_worker_s2.approved)
         self.assertEqual(dec_worker_s2.verdict, "UNKNOWN")
         self.assertIn(s2, dec_worker_s2.reason)
+
+    def test_submodule_gitlink_tampering_defeats_ignore_all_and_changes_fingerprint(self) -> None:
+        sub_v1, sub_v2, sub_v3 = "1" * 40, "2" * 40, "3" * 40
+        _git_run(self.repo, "checkout", "-B", "sub-base", self.base_sha)
+        (self.repo / ".gitmodules").write_text(
+            '[submodule "crates/mod_c/submod"]\n\tpath = crates/mod_c/submod\n\turl = ./submod\n\tignore = all\n',
+            encoding="utf-8",
+        )
+        _git_run(self.repo, "add", ".gitmodules")
+        _git_run(self.repo, "update-index", "--add", "--cacheinfo", f"160000,{sub_v1},crates/mod_c/submod")
+        _git_run(self.repo, "commit", "-m", "chore: add submodule with ignore=all")
+        sub_base_sha = _git_run(self.repo, "rev-parse", "HEAD").lower()
+        _git_run(self.repo, "config", "diff.ignoreSubmodules", "all")
+
+        def _commit_gitlink(branch: str, target_sha: str) -> str:
+            _git_run(self.repo, "checkout", "-B", branch, sub_base_sha)
+            _git_run(self.repo, "update-index", "--cacheinfo", f"160000,{target_sha},crates/mod_c/submod")
+            _git_run(self.repo, "commit", "-m", f"chore: bump submod to {target_sha[:8]}")
+            return _git_run(self.repo, "rev-parse", "HEAD").lower()
+
+        pr_v2_sha = _commit_gitlink("pr-sub-v2", sub_v2)
+        pr_v3_sha = _commit_gitlink("pr-sub-v3", sub_v3)
+        raw_entries = rtos_scope.collect_git_raw_diff_entries(self.repo, sub_base_sha, pr_v2_sha)
+        pr_entries = rtos_scope.collect_pr_git_raw_diff_entries(self.repo, sub_base_sha, pr_v2_sha)
+        assert raw_entries is not None and pr_entries is not None
+        self.assertIn("crates/mod_c/submod", raw_entries)
+        self.assertEqual(raw_entries["crates/mod_c/submod"][:4], ("160000", "160000", sub_v1, sub_v2))
+        self.assertEqual(pr_entries, raw_entries)
+        self.assertIn("crates/mod_c/submod", preflight._git_changed_files(self.repo, sub_base_sha, pr_v2_sha))
+        fp_v2 = rtos_scope.compute_pr_owner_scope_fingerprint(self.repo, "C", sub_base_sha, pr_v2_sha, config=self.owners_cfg, repo=REPO_SLUG)
+        fp_v3 = rtos_scope.compute_pr_owner_scope_fingerprint(self.repo, "C", sub_base_sha, pr_v3_sha, config=self.owners_cfg, repo=REPO_SLUG)
+        assert fp_v2 is not None and fp_v3 is not None
+        self.assertNotEqual(fp_v2[0], fp_v3[0])
+
+    def test_ensure_pr_commit_available_passes_github_git_env_and_non_interactive_prompt(self) -> None:
+        captured: dict[str, object] = {}
+
+        def fake_run(cmd, **kwargs):
+            if cmd[:2] == ["git", "fetch"]:
+                captured["env"] = dict(kwargs.get("env") or {})
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            return subprocess.CompletedProcess(cmd, 1, "", "")
+
+        with mock.patch.dict(os.environ, {"GH_TOKEN": "ghp_unit_test_secret"}, clear=False):
+            with mock.patch.object(rtos_scope.subprocess, "run", side_effect=fake_run):
+                self.assertFalse(rtos_scope._ensure_pr_commit_available(self.repo, 901, "deadbeef" * 5))
+        env = captured.get("env")
+        assert isinstance(env, dict)
+        self.assertEqual(env.get("GIT_TERMINAL_PROMPT"), "0")
+        cfg_count = int(env.get("GIT_CONFIG_COUNT", "0"))
+        cfg_pairs = {env.get(f"GIT_CONFIG_KEY_{i}"): env.get(f"GIT_CONFIG_VALUE_{i}") for i in range(cfg_count)}
+        expected_b64 = base64.b64encode(b"x-access-token:ghp_unit_test_secret").decode("ascii")
+        self.assertEqual(cfg_pairs.get("http.https://github.com/.extraheader"), f"AUTHORIZATION: basic {expected_b64}")
+
+    def test_historical_reject_on_single_pr_or_whole_batch_fails_closed(self) -> None:
+        pr901_sha = self._create_pr_branch_commit("pr-901", {"crates/mod_c/r1.rs": "pub fn r1() {}\n"}, "feat: r1")
+        pr902_sha = self._create_pr_branch_commit("pr-902", {"crates/mod_c/r2.rs": "pub fn r2() {}\n"}, "feat: r2")
+        batch_a = self._merge_prs_into_staging("release-staging/split-2026-12-14-a1", ["pr-901", "pr-902"])
+        fp_a = rtos_scope.compute_owner_domain_scope_fingerprint(self.repo, "C", self.owners_cfg, base_sha=self.base_sha, release_sha=batch_a, repo=REPO_SLUG)
+        self._record_pr_approval_receipt(owner_id="C", pr_num=901, pr_head_sha=pr901_sha, sid="91111111-1111-4111-8111-111111111901")
+        self._record_pr_approval_receipt(owner_id="C", pr_num=902, pr_head_sha=pr902_sha, sid="92222222-2222-4222-8222-222222222902")
+        self._record_pr_approval_receipt(owner_id="C", pr_num=901, pr_head_sha=pr901_sha, sid="91111111-1111-4111-8111-111111111999", verdict="REJECT")
+        prompt_a = self._build_stage1_prompt("C", release_sha=batch_a, staging_branch="release-staging/split-2026-12-14-a1", pr_numbers=[901, 902], fp=fp_a)
+        self.assertIsNone(
+            rtod.find_per_pr_owner_scope_approval_in_receipts(
+                self.session_db, release_sha=batch_a, expected_owner="C", expected_prompt=prompt_a,
+                owner_prompt_matcher=rtod._owner_prompt_matches, verify_owner_session_fn=rte.verify_owner_session_in_sqlite,
+                base_sha=self.base_sha, domain_scope_fingerprint=fp_a, repo=REPO_SLUG, repo_root=self.repo,
+                owners_cfg=self.owners_cfg, pr_head_shas={901: pr901_sha, 902: pr902_sha}, expected_pr_numbers=[901, 902],
+            )
+        )
+
+        pr903_sha = self._create_pr_branch_commit("pr-903", {"crates/mod_c/r3.rs": "pub fn r3() {}\n"}, "feat: r3")
+        pr904_sha = self._create_pr_branch_commit("pr-904", {"crates/mod_c/r4.rs": "pub fn r4() {}\n"}, "feat: r4")
+        batch_b = self._merge_prs_into_staging("release-staging/split-2026-12-14-b1", ["pr-903", "pr-904"])
+        fp_b = rtos_scope.compute_owner_domain_scope_fingerprint(self.repo, "C", self.owners_cfg, base_sha=self.base_sha, release_sha=batch_b, repo=REPO_SLUG)
+        self._record_pr_approval_receipt(owner_id="C", pr_num=903, pr_head_sha=pr903_sha, sid="93333333-3333-4333-8333-333333333903")
+        self._record_pr_approval_receipt(owner_id="C", pr_num=904, pr_head_sha=pr904_sha, sid="94444444-4444-4444-8444-444444444904")
+        prompt_b = self._build_stage1_prompt("C", release_sha=batch_b, staging_branch="release-staging/split-2026-12-14-b1", pr_numbers=[903, 904], fp=fp_b)
+        rej_batch_sid = "95555555-5555-4555-8555-555555555905"
+        self._persist_gemini_receipt(sid=rej_batch_sid, prompt=prompt_b, reply=_make_eq_reply("C", batch_b, verdict="REJECT", session_id=rej_batch_sid))
+        self.assertIsNone(
+            rtod.find_per_pr_owner_scope_approval_in_receipts(
+                self.session_db, release_sha=batch_b, expected_owner="C", expected_prompt=prompt_b,
+                owner_prompt_matcher=rtod._owner_prompt_matches, verify_owner_session_fn=rte.verify_owner_session_in_sqlite,
+                base_sha=self.base_sha, domain_scope_fingerprint=fp_b, repo=REPO_SLUG, repo_root=self.repo,
+                owners_cfg=self.owners_cfg, pr_head_shas={903: pr903_sha, 904: pr904_sha}, expected_pr_numbers=[903, 904],
+            )
+        )
 
 
 if __name__ == "__main__":
