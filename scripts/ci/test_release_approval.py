@@ -903,6 +903,99 @@ class ReleaseApprovalTestCase(unittest.TestCase):
                 self.assertEqual(parsed.verdict, "REJECT")
                 self.assertEqual(parsed.rejected_prs, expected)
 
+    def test_p1_followup_summary_extra_backtick_and_sticky_exclude_e2e(self) -> None:
+        import time
+
+        sid = "sid-p1-followup-296"
+
+        def _block(summary: str = "Verified PR #296; all checks passed.", extra: str = "", outside: str = "") -> str:
+            prefix = f"{outside}\n\n" if outside else ""
+            extra_part = f"{extra}\n" if extra else ""
+            return (
+                f"{prefix}AIMBA_RELEASE_APPROVAL:\nowner: K\nrelease_sha: {SHA}\n"
+                f"session_id: {sid}\nverdict: APPROVE\nrejected_prs: none\nsummary: {summary}\n{extra_part}"
+            )
+
+        # P1-1: summary and extra_lines unified into has_outside_body_rejection_conflict
+        for label, bad_summary in (
+            ("p1_1_summary_verdict_reject", "Verified PR #296; Verdict: REJECT"),
+            ("p1_1_summary_i_reject_pr", "Verified PR #296; I reject this PR"),
+            ("p1_1_summary_zh_cannot_approve", "本次复核发现问题，本人无法批准此PR"),
+            ("p1_1_summary_all_backtick_reject", "`I reject this PR`"),
+        ):
+            with self.subTest(case=label):
+                self.assertTrue(ra._summary_has_body_conflict(bad_summary))
+                parsed, reason = ra.parse_owner_approval(
+                    _block(summary=bad_summary), expected_owner="K", expected_sha=SHA,
+                    expected_session_id=sid, require_expected_session_id=True,
+                )
+                self.assertIsNone(parsed, f"Expected fail-closed for {label}")
+                self.assertIn("conflicting rejection phrase", reason)
+
+        for label, bad_extra in (
+            ("p1_1_extra_i_reject", "I reject this PR."),
+            ("p1_1_extra_zh_cannot_approve", "本人无法批准此 PR"),
+        ):
+            with self.subTest(case=label):
+                parsed, reason = ra.parse_owner_approval(
+                    _block(extra=bad_extra), expected_owner="K", expected_sha=SHA,
+                    expected_session_id=sid, require_expected_session_id=True,
+                )
+                self.assertIsNone(parsed, f"Expected fail-closed for {label}")
+                self.assertIn("conflicting rejection phrase", reason)
+
+        benign_summary = "Verified PR #296; `Verdict: REJECT` is blocked"
+        parsed_ok, reason_ok = ra.parse_owner_approval(
+            _block(summary=benign_summary), expected_owner="K", expected_sha=SHA,
+            expected_session_id=sid, require_expected_session_id=True,
+        )
+        self.assertIsNotNone(parsed_ok, f"Benign summary wrongly blocked: {reason_ok}")
+        assert parsed_ok is not None
+        self.assertEqual(parsed_ok.verdict, "APPROVE")
+
+        # P1-2: full-backtick nested colon line and mid-word split backtick spans
+        for label, bad_bt in (
+            ("p1_2a_nested_colon_backtick", "`Note: Verdict: REJECT`"),
+            ("p1_2b_split_verdict_reject", "`Verdict: RE`JECT"),
+            ("p1_2b_split_status_blocked", "`Status: B`LOCKED"),
+            ("p1_2b_split_left_verdict", "V`erdict: REJECT`"),
+            ("p1_2b_split_zh_verdict", "最终`裁决：不`批准"),
+        ):
+            with self.subTest(case=label):
+                self.assertTrue(ra.has_outside_body_rejection_conflict(bad_bt))
+                parsed, reason = ra.parse_owner_approval(
+                    _block(outside=bad_bt), expected_owner="K", expected_sha=SHA,
+                    expected_session_id=sid, require_expected_session_id=True,
+                )
+                self.assertIsNone(parsed, f"Expected fail-closed for {label}")
+                self.assertIn("conflicting rejection phrase", reason)
+
+        # P1-3: sticky exclusion reset across parens, slash, ideographic comma, transition adverbs
+        for label, bad_sticky in (
+            ("p1_3_en_paren", "For example we reject bad inputs (I cannot approve this PR)"),
+            ("p1_3_en_close_paren", "(For example we reject bad inputs) I cannot approve this PR"),
+            ("p1_3_en_slash", "For example we reject bad inputs / I cannot approve this PR"),
+            ("p1_3_en_however", "For example we reject bad inputs however I cannot approve this PR"),
+            ("p1_3_en_therefore", "For example we reject bad inputs therefore I cannot approve this PR"),
+            ("p1_3_zh_paren", "例如我们不批准旧版（我无法批准此PR）"),
+            ("p1_3_zh_dunhao", "例如我们不批准旧版、我无法批准此PR"),
+        ):
+            with self.subTest(case=label):
+                self.assertTrue(ra.has_outside_body_rejection_conflict(bad_sticky))
+                parsed, reason = ra.parse_owner_approval(
+                    _block(outside=bad_sticky), expected_owner="K", expected_sha=SHA,
+                    expected_session_id=sid, require_expected_session_id=True,
+                )
+                self.assertIsNone(parsed, f"Expected fail-closed for {label}")
+                self.assertIn("conflicting rejection phrase", reason)
+
+        # 104KB linear-time complexity guard
+        payload_104k = "Verified that we reject x " * 4000
+        t0 = time.perf_counter()
+        res_104k = ra.has_outside_body_rejection_conflict(payload_104k)
+        elapsed_104k = time.perf_counter() - t0
+        self.assertFalse(res_104k)
+        self.assertLess(elapsed_104k, 0.5, f"104KB scan too slow: {elapsed_104k:.4f}s")
 
 
 if __name__ == "__main__":

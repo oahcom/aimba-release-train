@@ -583,8 +583,10 @@ def _parse_single_approval_block_with_code(
         return None, scope_reason, BUG_CODE_MALFORMED_APPROVAL_BLOCK
     if verdict == "APPROVE" and extra_lines:
         extra_text = "\n".join(extra_lines)
+        stripped_extra = strip_code_for_conflict_scan(extra_text, strip_block_markdown=False)
         if (
-            _has_owner_body_conflict(strip_code_for_conflict_scan(extra_text, strip_block_markdown=False))
+            _has_owner_body_conflict(stripped_extra)
+            or has_outside_body_rejection_conflict(stripped_extra)
             or _has_outside_backtick_verdict_line_conflict(extra_text)
         ):
             return None, f"Owner {expected_owner}: conflicting rejection phrase in approval block (Fail-Closed)", BUG_CODE_CONFLICTING_VERDICT

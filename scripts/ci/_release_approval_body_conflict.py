@@ -128,9 +128,7 @@ class _OwnerBodyConflictMatcher:
 _OWNER_BODY_CONFLICT_RE = _OwnerBodyConflictMatcher()
 
 
-def _strip_safe_html_inline_tags(
-    text: str, *, block_replacement: str = "\n", strip_unknown: bool = False
-) -> str:
+def _strip_safe_html_inline_tags(text: str, *, block_replacement: str = "\n", strip_unknown: bool = False) -> str:
     """Strip HTML tags using quote-aware O(N) scanning."""
     tag_re = _ANY_HTML_TAG_START_RE if strip_unknown else _SAFE_HTML_INLINE_TAG_START_RE
     out: list[str] = []
@@ -212,11 +210,12 @@ def _summary_has_body_conflict(summary: str) -> bool:
     if _has_outside_backtick_verdict_line_conflict(summary):
         return True
     stripped = strip_code_for_conflict_scan(summary, strip_block_markdown=False)
-    if _has_owner_body_conflict(stripped):
+    if _has_owner_body_conflict(stripped) or has_outside_body_rejection_conflict(stripped):
         return True
     if any(not ch.isspace() and not unicodedata.category(ch).startswith(("P", "S")) for ch in stripped):
         return False
-    return _has_owner_body_conflict(summary.replace("`", ""))
+    unwrapped = summary.replace("`", "")
+    return _has_owner_body_conflict(unwrapped) or has_outside_body_rejection_conflict(unwrapped)
 
 
 _REJECT_VERDICT_TOKENS_RE = r"REJECT(?:ED)?|ACCEPT_WITH_CHANGES|CHANGES_REQUESTED|REQUEST_CHANGES|DO_NOT_MERGE"
@@ -337,25 +336,12 @@ _EN_META_REPORTING_VERB_RE = re.compile(
     r"(?:^|\b)(?:checked|verified|confirmed|noted|observed|ensured|documented|tested|audited|recorded|reported|described|explained|stated|showed|demonstrated|proves?|shows?|verifies|confirms)\b",
     re.IGNORECASE,
 )
-_EN_META_THAT_END_RE = re.compile(r"\bthat$", re.IGNORECASE)
 _EN_META_THAT_COND_RE = re.compile(r"\bthat[ \t]+(?:if|when|whenever)\b", re.IGNORECASE)
-_EN_META_LABEL_LEAD_RE = re.compile(
-    r"^(?:checked|verified|confirmed|noted|observed|ensured|documented|tested|audited|recorded|reported|described|explained|stated)\b",
-    re.IGNORECASE,
-)
-_EN_COORDINATE_CONJ_RE = re.compile(r"\b(?:and|but|so|yet)\b", re.IGNORECASE)
-_EN_FIRST_PERSON_COND_SUFFIX_RE = re.compile(
-    r"\b(?:if|when|whenever|whether|suppose|assuming)$",
-    re.IGNORECASE,
-)
-_EN_EVEN_CONCESSIVE_SUFFIX_RE = re.compile(
-    r"\beven[ \t]+(?:if|when|whenever|whether|suppose|assuming)$",
-    re.IGNORECASE,
-)
-_EN_FIRST_PERSON_PREFIX_EXCLUDE_RE = re.compile(
-    r"\b(?:for[ \t]+example|hypothetical|simulated)\b",
-    re.IGNORECASE,
-)
+_EN_META_LABEL_LEAD_RE = re.compile(r"^(?:checked|verified|confirmed|noted|observed|ensured|documented|tested|audited|recorded|reported|described|explained|stated)\b", re.IGNORECASE)
+_EN_COORDINATE_CONJ_RE = re.compile(r"\b(?:and|but|so|yet|however|therefore|nonetheless|nevertheless)\b|[()（）/、]", re.IGNORECASE)
+_EN_FIRST_PERSON_COND_SUFFIX_RE = re.compile(r"\b(?:if|when|whenever|whether|suppose|assuming)$", re.IGNORECASE)
+_EN_EVEN_CONCESSIVE_SUFFIX_RE = re.compile(r"\beven[ \t]+(?:if|when|whenever|whether|suppose|assuming)$", re.IGNORECASE)
+_EN_FIRST_PERSON_PREFIX_EXCLUDE_RE = re.compile(r"\b(?:for[ \t]+example|hypothetical|simulated)\b", re.IGNORECASE)
 _EN_PRECEDING_CONDITIONAL_RE = re.compile(
     r"^(?:(?:(?:checked|verified|confirmed|noted|observed|ensured|assuming)[ \t]+)?(?:that[ \t]+)?)"
     r"(?:if|when|whenever)\b",
@@ -372,17 +358,14 @@ _EN_SUBJECT_REJECT_RE = re.compile(
     r"|(?:cannot|can['’]t|must[ \t]+not|should[ \t]+not|shouldn['’]t|will[ \t]+not|won['’]t)[ \t]+be[ \t]+approved)\b",
     re.IGNORECASE,
 )
-_EN_SUBJECT_CONDITIONAL_GUARD_RE = re.compile(
-    r"^[ \t]*(?:when|if|without|whenever|automatically(?:[ \t]+(?:on|when|if))?|verified[ \t]+in)\b",
-    re.IGNORECASE,
-)
+_EN_SUBJECT_CONDITIONAL_GUARD_RE = re.compile(r"^[ \t]*(?:when|if|without|whenever|automatically(?:[ \t]+(?:on|when|if))?|verified[ \t]+in)\b", re.IGNORECASE)
 _ZH_FIRST_PERSON_REJECT_BODY_RE = (
     rf"(?:(?<!自)(?:本人|我们|我)|本[ \t]*owner)[ \t]*{_ZH_ADVERB_NO_LEAD_WS_RE}"
     rf"(?:无法批准|无法通过|无法合入|{_ZH_EXPLICIT_REJECT_TOKENS_RE}|不批准|不通过"
     r"|拒绝[ \t]*(?:(?:此|该|本|此次|本次|当前)|pr\b|pull[ \t]+request\b|发布))"
 )
 _ZH_FIRST_PERSON_REJECT_SEARCH_RE = re.compile(_ZH_FIRST_PERSON_REJECT_BODY_RE, re.IGNORECASE)
-_ZH_COORDINATE_CONJ_RE = re.compile(r"但是|但|不过|然而|因此|所以|故")
+_ZH_COORDINATE_CONJ_RE = re.compile(r"但是|但|不过|然而|因此|所以|故|[()（）/、]|\b(?:however|therefore|nonetheless|nevertheless)\b", re.IGNORECASE)
 _ZH_FIRST_PERSON_PREFIX_EXCLUDE_RE = re.compile(r"如果|倘若|假设|假如|例如|比如|举例|模拟")
 _ZH_SUBJECT_REJECT_RE = re.compile(
     r"^(?:(?:此|该|本|此次|本次|当前)[ \t]*(?:pr(?:[ \t]*#?\d+)?|pull[ \t]+request(?:[ \t]*#?\d+)?|变更|提交|发布|拉取请求|版本|合入)"
@@ -394,9 +377,7 @@ _ZH_SUBJECT_REJECT_RE = re.compile(
     r"|(?:拒绝|驳回)(?:[ \t]*(?:$|[.!?;,。！？；，:：—–-]|[\)\）\]】])))",
     re.IGNORECASE,
 )
-_ZH_SUBJECT_CONDITIONAL_GUARD_RE = re.compile(
-    r"^[ \t]*(?:的条件|的场景|的情况|的规则|的机制|时|触发|机制|规则)"
-)
+_ZH_SUBJECT_CONDITIONAL_GUARD_RE = re.compile(r"^[ \t]*(?:的条件|的场景|的情况|的规则|的机制|时|触发|机制|规则)")
 _OWNER_SUBJECT_REJECT_RE = re.compile(
     rf"^owner[ \t]+[a-k]\b"
     rf"(?:[ \t]*{_ZH_ADVERB_NO_LEAD_WS_RE}(?:无法批准|无法通过|无法合入|{_ZH_EXPLICIT_REJECT_TOKENS_RE}|不批准|不通过){_ZH_EXPLICIT_REJECT_TAIL_RE}"
@@ -730,11 +711,13 @@ def _unwrap_non_colon_backtick_spans(line: str) -> str:
             close_start, close_len = runs[close_idx]
             inner = line[start + length:close_start]
             stripped_inner = inner.strip()
-            if len(stripped_inner) >= 3 and (":" in stripped_inner[1:-1] or "：" in stripped_inner[1:-1]):
+            after = close_start + close_len
+            mid_word = (start > 0 and line[start - 1].isalnum()) or (after < n and line[after].isalnum())
+            if not mid_word and len(stripped_inner) >= 3 and (":" in stripped_inner[1:-1] or "：" in stripped_inner[1:-1]):
                 out.append(" ")
             else:
                 out.append(inner.replace("`", ""))
-            pos = close_start + close_len
+            pos = after
             r_idx = close_idx + 1
         else:
             pos = start + length
@@ -753,9 +736,7 @@ def _line_has_backtick_verdict_conflict(plain_line: str) -> bool:
             if not _unwrap_non_colon_backtick_spans(bare).strip():
                 inner = _strip_markdown_emphasis(bare.replace("`", "")).strip(" \t")
                 inner_s, _ = _strip_outside_line_prefix_with_meta(inner, strip_emphasis=False)
-                if inner_s and (
-                    _LINE_LABEL_REJECT_RE.match(inner_s) or _LINE_BARE_STATUS_REJECT_RE.match(inner_s)
-                ):
+                if inner_s and _line_has_verdict_label_conflict(inner_s):
                     return True
     unwrapped = _unwrap_non_colon_backtick_spans(plain_line)
     if ":" not in unwrapped and "：" not in unwrapped:
@@ -832,9 +813,7 @@ def has_outside_body_rejection_conflict(outside_text: str) -> bool:
         if _line_has_outside_rejection_conflict(line):
             return True
     if "<" in norm_pre_html:
-        norm_inline = _strip_safe_html_inline_tags(
-            norm_pre_html, block_replacement=" ", strip_unknown=True
-        )
+        norm_inline = _strip_safe_html_inline_tags(norm_pre_html, block_replacement=" ", strip_unknown=True)
         if norm_inline != norm:
             if (":" in norm_inline or "：" in norm_inline) and _OWNER_JSON_CONFLICT_RE.search(norm_inline) is not None:
                 return True
