@@ -40,6 +40,10 @@ from scripts.ci._release_train_auto_merge_helpers import (
     MIN_GH_READ_TIMEOUT_SECONDS,
     MIN_UNKNOWN_BACKOFF_SECONDS,
     MIN_UNKNOWN_RETRIES,
+    LOCKED_RECHECK_MAX_TIMEOUT_SECONDS,
+    _compute_locked_probe_timeout,
+    _invoke_locked_probe,
+    _locked_remaining_timeout,
     _is_aborted,
     _is_mergeable_unknown,
     _resolve_bounded_float,
@@ -62,6 +66,9 @@ from scripts.ci._release_train_integration_helpers import (
     parse_retroactive_attestation_commits,
 )
 from scripts.ci._release_train_owner_gate_concurrency import _GITHUB_WRITE_LOCK
+from scripts.ci._release_train_diff_fingerprint import (
+    check_pr_receipt_inheritance,
+)
 from scripts.ci._release_train_pr_owner_gate_gh import RELEASE_BRANCH_RE, _normalize_graphql_pr
 from scripts.ci.gh_transient_retry import (
     is_rate_limit_error,
@@ -82,10 +89,9 @@ from scripts.ci.release_train_selection import (
     resolve_selection_commit_timestamp,
 )
 
-LOCKED_RECHECK_MAX_TIMEOUT_SECONDS = 10.0
 _LIVE_PR_JSON_FIELDS = (
     "number,title,body,state,isDraft,mergeable,mergeStateStatus,"
-    "baseRefName,headRefOid,createdAt,isCrossRepository,labels"
+    "baseRefName,baseRefOid,headRefOid,createdAt,isCrossRepository,labels"
 )
 _EXTRA_TRANSIENT_RE = re.compile(r"(?:cooldown|socket\s+hang\s+up|\b408\b)", re.IGNORECASE)
 _FALSE_VALUES = frozenset({"0", "false", "no", "off"})
@@ -245,40 +251,6 @@ def _default_get_pr_comments(
         return out
 
     return _run_gh_read(_fetch, timeout=timeout, attempts=attempts, env=env)
-
-
-def _compute_locked_probe_timeout(
-    cycle_deadline: float | None,
-    clock_fn: Callable[[], float],
-) -> float | None:
-    """Return single-shot probe timeout <= LOCKED_RECHECK_MAX_TIMEOUT_SECONDS, or None when budget exhausted."""
-    if cycle_deadline is None:
-        return LOCKED_RECHECK_MAX_TIMEOUT_SECONDS
-    remaining = cycle_deadline - clock_fn()
-    if remaining <= 0.0:
-        return None
-    return min(LOCKED_RECHECK_MAX_TIMEOUT_SECONDS, remaining)
-
-
-def _invoke_locked_probe(
-    fn: Callable[..., Any],
-    repo: str,
-    pr_number: int,
-    *,
-    timeout: float,
-) -> Any:
-    """Call a probe with single-shot attempts=1 and bounded timeout when supported by its signature."""
-    kwargs: dict[str, Any] = {}
-    try:
-        sig = inspect.signature(fn)
-        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
-        if has_var_kw or "timeout" in sig.parameters:
-            kwargs["timeout"] = timeout
-        if has_var_kw or "attempts" in sig.parameters:
-            kwargs["attempts"] = 1
-    except (TypeError, ValueError):
-        pass
-    return fn(repo, pr_number, **kwargs)
 
 
 def _default_get_check_runs(
@@ -553,9 +525,12 @@ def _fetch_and_verify_live_comments(
     verify_evidence: bool = False,
     locked_timeout: float | None = None,
     command: tuple[str, ...] = (),
+    repo_root: Path | None = None,
+    base_sha: str | None = None,
 ) -> tuple[list[Mapping[str, Any]] | None, AutoMergeResult | None]:
     """Fetch live comments Fail-Closed, validate Mapping items, receipts, and optionally V2 evidence."""
     is_locked = locked_timeout is not None
+    locked_deadline = (time.monotonic() + float(locked_timeout)) if is_locked else None
     stage = "pre-merge locked comments refresh" if is_locked else "live comments refresh"
     prefix = "pre-merge locked recheck failed: " if is_locked else ""
     if get_comments_fn is None:
@@ -588,7 +563,17 @@ def _fetch_and_verify_live_comments(
     if not receipts:
         return None, _refuse(pr_number, head_sha, f"{prefix}missing trusted aimba-owner-gate receipt")
     latest_receipt = receipts[-1]
-    if latest_receipt.status != "passed" or latest_receipt.head != head_sha:
+    receipt_matches = latest_receipt.head == head_sha
+    if not receipt_matches and latest_receipt.status == "passed" and latest_receipt.fp and repo_root is not None and base_sha:
+        rem = _locked_remaining_timeout(locked_deadline)
+        if rem == 0.0:
+            return None, AutoMergeResult(pr_number, head_sha, "transient_error", False, f"{prefix}locked timeout budget exhausted before diff fingerprint verification", command)
+        inh_kw: dict[str, Any] = {"timeout": rem} if rem is not None else {}
+        inh_state, inh_reason = check_pr_receipt_inheritance(repo_root, base_sha=base_sha, head_sha=head_sha, receipt_head=latest_receipt.head, receipt_fp=latest_receipt.fp, pr_number=pr_number, **inh_kw)
+        if inh_state == "unknown":
+            return None, AutoMergeResult(pr_number=pr_number, head_sha=head_sha, status="transient_error", reason=f"{prefix}diff fingerprint verification unknown: {inh_reason}", command=command)
+        receipt_matches = inh_state == "matched"
+    if latest_receipt.status != "passed" or not receipt_matches:
         return None, _refuse(
             pr_number,
             head_sha,
@@ -596,15 +581,14 @@ def _fetch_and_verify_live_comments(
             f"head={latest_receipt.head[:12]} (expected passed for {head_sha[:12]})",
         )
     if verify_evidence:
-        ev_ok, ev_reason = verify_review_evidence(
-            _extract_comment_bodies(items),
-            head_sha,
-            session_verifier=session_verifier,
-            pr_number=pr_number,
-            repo=repo,
-            commit_timestamp=commit_ts,
-        )
+        rem = _locked_remaining_timeout(locked_deadline)
+        if rem == 0.0:
+            return None, AutoMergeResult(pr_number, head_sha, "transient_error", False, f"{prefix}locked timeout budget exhausted before AIMBA_REVIEW_EVIDENCE verification", command)
+        ev_kw: dict[str, Any] = {"timeout": rem} if rem is not None else {}
+        ev_ok, ev_reason = verify_review_evidence(_extract_comment_bodies(items), head_sha, session_verifier=session_verifier, pr_number=pr_number, repo=repo, commit_timestamp=commit_ts, repo_root=repo_root, base_sha=base_sha, **ev_kw)
         if not ev_ok:
+            if ev_reason.startswith("git_fingerprint_unknown:"):
+                return None, AutoMergeResult(pr_number=pr_number, head_sha=head_sha, status="transient_error", reason=f"{prefix}AIMBA_REVIEW_EVIDENCE unknown: {ev_reason}", command=command)
             return None, _refuse(pr_number, head_sha, f"{prefix}AIMBA_REVIEW_EVIDENCE invalid: {ev_reason}")
     return items, None
 
@@ -745,8 +729,10 @@ def maybe_auto_squash_merge(
     if stop_res is not None:
         return stop_res
 
+    base_sha = str(live_pr.get("baseRefOid") or pr.get("baseRefOid") or "").strip().lower()
     effective_comments, comments_err = _fetch_and_verify_live_comments(
         repo, pr_number, head_sha, trusted_logins=trusted_logins, get_comments_fn=get_comments_fn, verify_evidence=False,
+        repo_root=repo_root, base_sha=base_sha,
     )
     if comments_err is not None or effective_comments is None:
         return comments_err or _refuse(pr_number, head_sha, "live comments refresh failed")
@@ -786,8 +772,11 @@ def maybe_auto_squash_merge(
     ev_ok, ev_reason = verify_review_evidence(
         _extract_comment_bodies(effective_comments), head_sha,
         session_verifier=session_verifier, pr_number=pr_number, repo=repo, commit_timestamp=commit_ts,
+        repo_root=repo_root, base_sha=base_sha,
     )
     if not ev_ok:
+        if ev_reason.startswith("git_fingerprint_unknown:"):
+            return AutoMergeResult(pr_number, head_sha, "transient_error", False, f"AIMBA_REVIEW_EVIDENCE unknown: {ev_reason}")
         return _refuse(pr_number, head_sha, f"AIMBA_REVIEW_EVIDENCE invalid: {ev_reason}")
 
     raw_title = " ".join(str(live_pr.get("title") or "").splitlines()).strip()
@@ -833,14 +822,15 @@ def maybe_auto_squash_merge(
             pr_probe_timeout = _compute_locked_probe_timeout(cycle_deadline, clock_fn)
             if pr_probe_timeout is None:
                 return AutoMergeResult(pr_number, head_sha, "skipped", False, "cycle_deadline exhausted after acquiring GitHub write lock", cmd)
-            _, _, _, locked_merge_body, locked_pr_err = _fetch_and_validate_pr_snapshot(
+            locked_pr, _, _, locked_merge_body, locked_pr_err = _fetch_and_validate_pr_snapshot(
                 repo, pr_number, head_sha, active_release_branch=active_release_branch,
                 get_pr_fn=get_pr_fn, body_builder_fn=body_builder_fn, locked_timeout=pr_probe_timeout,
                 expected_title=raw_title, expected_body=live_body, expected_merge_body=merge_body,
                 prepare_body=True, command=cmd,
             )
-            if locked_pr_err is not None or locked_merge_body is None:
+            if locked_pr_err is not None or locked_pr is None or locked_merge_body is None:
                 return locked_pr_err or _refuse(pr_number, head_sha, "pre-merge locked PR refresh failed")
+            locked_base_sha = str(locked_pr.get("baseRefOid") or "").strip().lower()
             stop_res = _check_stop_or_deadline(
                 pr_number, head_sha, "after pre-merge locked PR refresh",
                 stop_requested_fn=stop_requested_fn, abort_event=abort_event, check_deadline=False, command=cmd,
@@ -854,6 +844,7 @@ def maybe_auto_squash_merge(
                 repo, pr_number, head_sha, trusted_logins=trusted_logins,
                 get_comments_fn=get_comments_fn, session_verifier=session_verifier,
                 commit_ts=commit_ts, verify_evidence=True, locked_timeout=comments_probe_timeout, command=cmd,
+                repo_root=repo_root, base_sha=locked_base_sha,
             )
             if locked_comments_err is not None:
                 return locked_comments_err
