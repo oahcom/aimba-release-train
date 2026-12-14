@@ -361,6 +361,7 @@ def run_cancellable_subprocess(
     cancel_event: Optional[threading.Event] = None,
     poll_interval: float = 0.1,
     grace_seconds: float = 2.0,
+    allow_during_cleanup: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     """Run argv in its own process group (process_group=0 on POSIX) with cooperative cancellation."""
     if timeout is not None:
@@ -374,7 +375,15 @@ def run_cancellable_subprocess(
 
     active_guard = guard if guard is not None else get_active_signal_guard()
     if _is_cancelled(active_guard, cancel_event):
-        raise RunCancelledError(f"cancelled before launching subprocess: {argv[0] if argv else ''}")
+        if not allow_during_cleanup:
+            raise RunCancelledError(f"cancelled before launching subprocess: {argv[0] if argv else ''}")
+        if active_guard is not None and active_guard.is_cancelled():
+            rem_budget = active_guard.remaining_cleanup_budget(floor_seconds=0.0)
+            if rem_budget <= 0.0:
+                raise RunCancelledError(
+                    f"cleanup budget exhausted before launching subprocess: {argv[0] if argv else ''}"
+                )
+            timeout_val = min(timeout_val, rem_budget) if timeout_val is not None else rem_budget
 
     popen_kwargs: Dict[str, Any] = {
         "stdin": subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
@@ -397,7 +406,16 @@ def run_cancellable_subprocess(
     try:
         while True:
             if _is_cancelled(active_guard, cancel_event):
-                raise RunCancelledError(f"cancelled during subprocess: {argv[0] if argv else ''}")
+                if not allow_during_cleanup:
+                    raise RunCancelledError(f"cancelled during subprocess: {argv[0] if argv else ''}")
+                if active_guard is not None and active_guard.is_cancelled():
+                    rem_budget = active_guard.remaining_cleanup_budget(floor_seconds=0.0)
+                    if rem_budget <= 0.0:
+                        raise RunCancelledError(
+                            f"cleanup budget exhausted during subprocess: {argv[0] if argv else ''}"
+                        )
+                    budget_deadline = time.monotonic() + rem_budget
+                    deadline = min(deadline, budget_deadline) if deadline is not None else budget_deadline
             wait_step = max(0.02, float(poll_interval))
             if deadline is not None:
                 remaining = deadline - time.monotonic()

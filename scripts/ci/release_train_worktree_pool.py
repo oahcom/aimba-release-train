@@ -219,6 +219,7 @@ class CleanupWAL:
         self._lock = threading.Lock()
         self._worktree_paths: List[str] = []
         self._remote_branches: Dict[str, str] = {}
+        self._tmp_dir_tracked = False
 
     def _flush_locked(self) -> None:
         payload = {
@@ -268,17 +269,19 @@ class CleanupWAL:
             raise ValueError("invalid WAL tmp_dir: empty")
         with self._lock:
             self.tmp_dir = norm
+            self._tmp_dir_tracked = True
             self._flush_locked()
 
     def clear_tmp_dir(self) -> None:
         with self._lock:
-            if self.tmp_dir:
+            if self._tmp_dir_tracked or self.tmp_dir:
                 self.tmp_dir = ""
+                self._tmp_dir_tracked = False
                 self._flush_locked()
 
     def finalize_if_empty(self) -> bool:
         with self._lock:
-            if self._worktree_paths or self._remote_branches:
+            if self._worktree_paths or self._remote_branches or (self._tmp_dir_tracked and self.tmp_dir):
                 self._flush_locked()
                 return False
             try:

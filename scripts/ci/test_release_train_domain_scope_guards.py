@@ -389,5 +389,56 @@ class RealGitDomainScopeGuardsTest(RealGitDomainScopeReuseTestBase):
 
 
 
+    def test_rejected_fail_closed_technical_phrase_exemption_and_true_rejection_bounds(self) -> None:
+        # Positive (safe technical phrases must NOT trigger _has_global_conflict)
+        safe_phrases = [
+            "NaN/Inf/negative Retry-After rejected fail-closed.",
+            "Invalid inputs are rejected fail-closed at boundary",
+            "Malformed timeout values rejected fail closed without panic.",
+            "State machine rejected status transitions remain audited.",
+            "input rejected fail-closed",
+            "payload rejected fail-closed",
+            "token rejected fail-closed",
+            "header rejected fail-closed",
+            "request_body rejected fail-closed",
+            "argument rejected fail-closed",
+            "config rejected fail-closed",
+            "schema rejected fail-closed",
+        ]
+        for phrase in safe_phrases:
+            with self.subTest(safe_phrase=phrase):
+                self.assertFalse(
+                    rtes._has_global_conflict(phrase),
+                    f"Technical phrase falsely flagged as conflict: {phrase!r}",
+                )
+
+        # Negative (genuine rejection verdicts / punctuation-separated phrases MUST be intercepted)
+        real_rejections = [
+            "PR rejected",
+            "rejected by reviewer",
+            "rejected as unsafe",
+            "rejected, fail-closed needed",
+            "verdict: rejected fail-closed",
+            "conclusion: rejected fail-closed",
+            "changes requested",
+            "rejected fail-closedly",
+            "PR rejected fail-closed",
+            "change rejected fail-closed",
+            "patch rejected fail-closed",
+            "merge rejected fail-closed",
+            "review rejected fail-closed",
+            "submission rejected fail-closed",
+            "verdict rejected fail-closed",
+            "request rejected fail-closed",
+            "Final verdict: APPROVE\nPR rejected fail-closed",
+        ]
+        for phrase in real_rejections:
+            with self.subTest(real_rejection=phrase):
+                self.assertTrue(
+                    rtes._has_global_conflict(phrase),
+                    f"Real rejection failed to be intercepted: {phrase!r}",
+                )
+
+
 if __name__ == "__main__":
     unittest.main()

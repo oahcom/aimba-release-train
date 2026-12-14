@@ -317,11 +317,12 @@ class TurboSupervisor:
 
     def _sleep_interruptible(self, seconds: float) -> None:
         if seconds <= 0 or self._stop_event.is_set():
+
             return
         if self._sleep_fn is time.sleep:
             self._stop_event.wait(timeout=seconds)
-            return
-        self._sleep_fn(seconds)
+        else:
+            self._sleep_fn(seconds)
 
     def _default_run_cycle(self, cmd: Sequence[str], cst_date: str) -> tuple[int, str, str]:
         def _set_proc(p: Optional[subprocess.Popen[str]]) -> None:

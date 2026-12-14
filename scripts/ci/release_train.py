@@ -40,7 +40,7 @@ if __name__ in ("scripts.ci.release_train", "__main__"):
 if __name__ in ("release_train", "__main__"):
     sys.modules.setdefault("scripts.ci.release_train", _THIS_MODULE)
 
-BLOCKED_EXIT_CODE = 2
+BLOCKED_EXIT_CODE, CANCELLED_EXIT_CODE = 2, 143
 
 
 def _load_classify_retry_outcome() -> Callable[..., Tuple[str, int, str]]:
@@ -111,12 +111,7 @@ from release_train_owner_gate import (
     delete_staging_with_lease, push_staging_with_lease,
     run_owner_approval_gate, run_staging_integration_batches,
 )
-from release_train_phase2 import (
-    BranchSelection,
-    converge_diverged_today_branch,
-    resolve_target_release_branch,
-    run_phase2_promotion,
-)
+from release_train_phase2 import BranchSelection, converge_diverged_today_branch, resolve_target_release_branch, run_phase2_promotion
 from release_train_promotion_isolation import CIQueueTimeoutError
 from release_train_promotion_entry import promote_approved_candidates, run_decoupled_promotion_with_owner_gate
 from release_train_preflight import (
@@ -587,7 +582,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return BLOCKED_EXIT_CODE
     except RunCancelledError as exc:
         print(json.dumps(format_cancelled_run_payload(args.repo, dry_run=args.dry_run, reason=str(exc)), ensure_ascii=False, indent=2))
-        return 0
+        return CANCELLED_EXIT_CODE
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     if not args.dry_run and summary.get("blocked"):
         return BLOCKED_EXIT_CODE
