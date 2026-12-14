@@ -70,8 +70,18 @@ _VERDICT_LINE_KEYWORDS_LOWER = (
 _PHRASE_HINT_KEYWORDS_LOWER = ("approve", "changes", "do_not_merge", "不予", "不能批准", "拒绝合入", "驳回发布")
 _RE_IGNORECASE_FOLD = str.maketrans({"\u0130": "i", "\u0131": "i", "\u017f": "s", "\u212a": "k"})
 _EXTRA_INVISIBLE_CHARS = frozenset("\u115f\u1160\u3164\uffa0")
+_HTML_CELL_TAGS = frozenset({"td", "th"})
+_HTML_BLOCK_TAGS = frozenset({
+    "br", "wbr", "p", "div", "li", "h1", "h2", "h3", "h4", "h5", "h6",
+    "tr", "table", "ul", "ol", "blockquote", "pre", "section", "article",
+    "hr", "thead", "tbody", "tfoot", "dl", "dt", "dd", "header", "footer",
+    "main", "nav", "aside", "figure", "figcaption",
+})
 _SAFE_HTML_INLINE_TAG_START_RE = re.compile(
-    r"</?(?:b|strong|em|i|u|s|strike|del|ins|span|font|mark|small|big|sub|sup|kbd|samp|var|cite|q|abbr|a|p|div|li|td|th|h[1-6]|br|wbr)(?=[\s/>])",
+    r"</?(b|strong|em|i|u|s|strike|del|ins|span|font|mark|small|big|sub|sup|kbd|samp|var|cite|q|abbr|a"
+    r"|td|th"
+    r"|br|wbr|p|div|li|h[1-6]|tr|table|ul|ol|blockquote|pre|section|article"
+    r"|hr|thead|tbody|tfoot|dl|dt|dd|header|footer|main|nav|aside|figure|figcaption)(?=[\s/>])",
     re.IGNORECASE,
 )
 _HOMOGLYPH_TRANS = str.maketrans({
@@ -132,6 +142,11 @@ def _strip_safe_html_inline_tags(text: str) -> str:
             pos = nl + 1 if nl != -1 else m.end()
             continue
         out.append(text[last:m.start()])
+        tag = m.group(1).lower()
+        if tag in _HTML_BLOCK_TAGS:
+            out.append("\n")
+        elif tag in _HTML_CELL_TAGS:
+            out.append(" ")
         last = pos = tag_end + 1
     if last == 0:
         return text
@@ -285,13 +300,28 @@ _EN_FIRST_PERSON_REJECT_BODY_RE = (
 )
 _EN_FIRST_PERSON_REJECT_RE = re.compile(rf"^{_EN_FIRST_PERSON_REJECT_BODY_RE}", re.IGNORECASE)
 _EN_FIRST_PERSON_REJECT_SEARCH_RE = re.compile(_EN_FIRST_PERSON_REJECT_BODY_RE, re.IGNORECASE)
-_EN_FIRST_PERSON_META_GUARD_RE = re.compile(
-    r"^[ \t]+(?:stale[ \t]+(?:head[ \t]+)?shas?\b|invalid[ \t]+inputs?\b)",
+_EN_CANDIDATE_TARGET_RE = re.compile(
+    r"^[ \t]*(?:"
+    r"$|[.!?;,。！？；，:：—–-]"
+    r"|(?:(?:this|the|that)[ \t]+)?(?:pr\b|pull[ \t]+request\b|release\b|change\b|patch\b|commit\b|merge\b)"
+    r"|(?:these|those)[ \t]+(?:prs\b|pull[ \t]+requests\b|releases\b|changes\b|patches\b|commits\b|merges\b)"
+    r"|it\b|#\d+\b|as[- \t]+is\b|without\b|until\b|due[ \t]+to\b|because\b|now\b|yet\b"
+    r")",
+    re.IGNORECASE,
+)
+_EN_META_REPORTING_PREFIX_RE = re.compile(
+    r"(?:^|\b)(?:checked|verified|confirmed|noted|observed|ensured|documented|tested|audited|recorded|reported|described|explained|stated|showed|demonstrated|proves?|shows?|verifies|confirms)\b"
+    r"(?:[^.!?;]*?\bthat\b(?:[ \t]+(?:if|when|whenever)\b[^.!?;,]*,)?|[^.!?;]*?[:：])[ \t]*$",
+    re.IGNORECASE,
+)
+_EN_META_LABEL_LEAD_RE = re.compile(
+    r"^(?:checked|verified|confirmed|noted|observed|ensured|documented|tested|audited|recorded|reported|described|explained|stated)\b",
     re.IGNORECASE,
 )
 _EN_COORDINATE_CONJ_RE = re.compile(r"\b(?:and|but|so|yet)\b", re.IGNORECASE)
 _EN_FIRST_PERSON_PREFIX_EXCLUDE_RE = re.compile(
-    r"\b(?:if|when|whenever|whether|suppose|assuming|for[ \t]+example|hypothetical|simulated)\b",
+    r"(?<!\beven)[ \t]*\b(?:if|when|whenever|whether|suppose|assuming)[ \t]+$"
+    r"|\b(?:for[ \t]+example|hypothetical|simulated)\b",
     re.IGNORECASE,
 )
 _EN_PRECEDING_CONDITIONAL_RE = re.compile(
@@ -466,20 +496,26 @@ def _normalize_clause(seg: str) -> str:
     return _strip_outer_brackets(s)
 
 
-def _clause_has_subject_rejection(clause: str, *, allow_subj_reject: bool = True) -> bool:
+def _is_en_fp_meta_exempt(prefix: str, tail: str, *, has_meta_prefix: bool = False) -> bool:
+    if _EN_CANDIDATE_TARGET_RE.match(tail) is not None:
+        return False
+    return has_meta_prefix or _EN_META_REPORTING_PREFIX_RE.search(prefix) is not None
+
+
+def _clause_has_subject_rejection(
+    clause: str, *, allow_subj_reject: bool = True, has_meta_prefix: bool = False
+) -> bool:
     m_en_fp = _EN_FIRST_PERSON_REJECT_RE.match(clause)
-    if m_en_fp is not None and _EN_FIRST_PERSON_META_GUARD_RE.match(clause[m_en_fp.end():]) is None:
+    if m_en_fp is not None and not _is_en_fp_meta_exempt("", clause[m_en_fp.end():], has_meta_prefix=has_meta_prefix):
         return True
     if m_en_fp is None:
         m_en_fp_search = _EN_FIRST_PERSON_REJECT_SEARCH_RE.search(clause)
-        if (
-            m_en_fp_search is not None
-            and _EN_FIRST_PERSON_META_GUARD_RE.match(clause[m_en_fp_search.end():]) is None
-        ):
+        if m_en_fp_search is not None:
             prefix = clause[:m_en_fp_search.start()]
-            last_part = _EN_COORDINATE_CONJ_RE.split(prefix)[-1]
-            if _EN_FIRST_PERSON_PREFIX_EXCLUDE_RE.search(last_part) is None:
-                return True
+            if not _is_en_fp_meta_exempt(prefix, clause[m_en_fp_search.end():], has_meta_prefix=has_meta_prefix):
+                last_part = _EN_COORDINATE_CONJ_RE.split(prefix)[-1]
+                if _EN_FIRST_PERSON_PREFIX_EXCLUDE_RE.search(last_part) is None:
+                    return True
     if _ZH_FIRST_PERSON_REJECT_RE.match(clause) or _OWNER_SUBJECT_REJECT_RE.match(clause):
         return True
     m_zh_fp_search = _ZH_FIRST_PERSON_REJECT_SEARCH_RE.search(clause)
@@ -498,26 +534,35 @@ def _clause_has_subject_rejection(clause: str, *, allow_subj_reject: bool = True
     return False
 
 
-def _segment_has_rejection_conflict(seg: str, *, allow_subj_reject: bool = True) -> bool:
+def _segment_has_rejection_conflict(
+    seg: str, *, allow_subj_reject: bool = True, has_meta_prefix: bool = False
+) -> bool:
     if len(seg) < 2:
         return False
     return bool(
         _LINE_LABEL_REJECT_RE.match(seg)
         or _LINE_BARE_STATUS_REJECT_RE.match(seg)
         or _LINE_EXPLICIT_REJECT_RE.match(seg)
-        or _clause_has_subject_rejection(seg, allow_subj_reject=allow_subj_reject)
+        or _clause_has_subject_rejection(
+            seg, allow_subj_reject=allow_subj_reject, has_meta_prefix=has_meta_prefix
+        )
     )
 
 
-def _has_colon_pair_or_sub_conflict(clause: str, *, allow_subj_reject: bool = True) -> bool:
+def _has_colon_pair_or_sub_conflict(
+    clause: str, *, allow_subj_reject: bool = True, has_meta_prefix: bool = False
+) -> bool:
     parts = _COLON_SPLIT_RE.split(clause)
     for i in range(1, len(parts)):
         if not parts[i].strip(" \t"):
             continue
         val = _normalize_clause(parts[i])
-        if val and _segment_has_rejection_conflict(val, allow_subj_reject=allow_subj_reject):
-            return True
         label = _normalize_clause(parts[i - 1])
+        colon_meta = has_meta_prefix or bool(label and _EN_META_LABEL_LEAD_RE.match(label))
+        if val and _segment_has_rejection_conflict(
+            val, allow_subj_reject=allow_subj_reject, has_meta_prefix=colon_meta
+        ):
+            return True
         if label and (_LINE_LABEL_REJECT_RE.match(f"{label}: {val}") or _LINE_BARE_STATUS_REJECT_RE.match(f"{label}: {val}")):
             return True
     return False
@@ -530,6 +575,26 @@ def _preceding_comma_is_q_conditional(tokens: list[str], clause_idx: int) -> boo
     return bool(prev_clause and _EN_PRECEDING_CONDITIONAL_RE.match(prev_clause))
 
 
+def _line_has_verdict_label_conflict(s: str) -> bool:
+    if _LINE_LABEL_REJECT_RE.match(s) or _LINE_BARE_STATUS_REJECT_RE.match(s):
+        return True
+    for seg in _NON_COLON_CLAUSE_SPLIT_RE.split(s):
+        clause = _normalize_clause(seg)
+        if not clause or (":" not in clause and "：" not in clause):
+            continue
+        parts = _COLON_SPLIT_RE.split(clause)
+        for i in range(1, len(parts)):
+            val = _normalize_clause(parts[i])
+            if not val:
+                continue
+            if _LINE_LABEL_REJECT_RE.match(val) or _LINE_BARE_STATUS_REJECT_RE.match(val):
+                return True
+            label = _normalize_clause(parts[i - 1])
+            if label and (_LINE_LABEL_REJECT_RE.match(f"{label}: {val}") or _LINE_BARE_STATUS_REJECT_RE.match(f"{label}: {val}")):
+                return True
+    return False
+
+
 def _line_has_outside_rejection_conflict(line: str) -> bool:
     """Evaluate a single authoritative outside-block line with anchored O(N) rules."""
     if not line:
@@ -537,6 +602,11 @@ def _line_has_outside_rejection_conflict(line: str) -> bool:
     plain_line = _strip_markdown_emphasis(line)
     if _CONFLICT_LINE_PREFILTER_RE.search(plain_line) is None:
         return False
+    if "`" in plain_line and (":" in plain_line or "：" in plain_line):
+        plain_bt = _strip_markdown_emphasis(plain_line.replace("`", ""))
+        s_bt, _ = _strip_outside_line_prefix_with_meta(plain_bt, strip_emphasis=False)
+        if s_bt and _line_has_verdict_label_conflict(s_bt):
+            return True
     s, has_q_prefix = _strip_outside_line_prefix_with_meta(plain_line, strip_emphasis=False)
     if not s:
         return False
@@ -548,10 +618,16 @@ def _line_has_outside_rejection_conflict(line: str) -> bool:
         clause = _normalize_clause(tokens[idx])
         if not clause:
             continue
-        allow_subj = not (has_q_prefix and _preceding_comma_is_q_conditional(tokens, idx))
-        if (idx > 0 or clause != s) and _segment_has_rejection_conflict(clause, allow_subj_reject=allow_subj):
+        q_cond = has_q_prefix and _preceding_comma_is_q_conditional(tokens, idx)
+        allow_subj = not q_cond
+        meta_prefix = q_cond and bool(_EN_META_LABEL_LEAD_RE.match(_normalize_clause(tokens[idx - 2])))
+        if (idx > 0 or clause != s) and _segment_has_rejection_conflict(
+            clause, allow_subj_reject=allow_subj, has_meta_prefix=meta_prefix
+        ):
             return True
-        if (":" in clause or "：" in clause) and _has_colon_pair_or_sub_conflict(clause, allow_subj_reject=allow_subj):
+        if (":" in clause or "：" in clause) and _has_colon_pair_or_sub_conflict(
+            clause, allow_subj_reject=allow_subj, has_meta_prefix=meta_prefix
+        ):
             return True
     return False
 
@@ -596,11 +672,10 @@ def _has_outside_backtick_verdict_line_conflict(outside_text: str) -> bool:
     for line in norm.splitlines():
         if "`" not in line or (":" not in line and "：" not in line):
             continue
-        cleaned = line.replace("`", "")
-        plain = _strip_markdown_emphasis(cleaned)
+        plain = _strip_markdown_emphasis(line.replace("`", ""))
         if _CONFLICT_LINE_PREFILTER_RE.search(plain) is None:
             continue
         s, _ = _strip_outside_line_prefix_with_meta(plain, strip_emphasis=False)
-        if s and (_LINE_LABEL_REJECT_RE.match(s) or _LINE_BARE_STATUS_REJECT_RE.match(s)):
+        if s and _line_has_verdict_label_conflict(s):
             return True
     return False

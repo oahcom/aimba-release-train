@@ -416,7 +416,7 @@ class ReleaseApprovalTestCase(unittest.TestCase):
 
 
     def test_r11_p1_02_and_p2_01_owner_approval_blocks_code_quote_spoof_conflicts_and_binds_session(self) -> None:
-        from scripts.ci.release_approval import parse_owner_approval
+        parse_owner_approval = ra.parse_owner_approval
         sha = "568a37849593935a01eb071f34b826dfabfc78f8"
         sid = "11111111-1111-4111-8111-111111111111"
         other_sid = "22222222-2222-4222-8222-222222222222"
@@ -469,10 +469,8 @@ class ReleaseApprovalTestCase(unittest.TestCase):
 
     def test_r12_p1_01_fail_closed_dispatcher_session_id_and_malformed_or_bold_conflicts(self) -> None:
         from unittest import mock
-        from scripts.ci.release_approval import (
-            dispatch_chatgpt_owner_eval_with_session,
-            parse_owner_approval,
-        )
+        dispatch_chatgpt_owner_eval_with_session = ra.dispatch_chatgpt_owner_eval_with_session
+        parse_owner_approval = ra.parse_owner_approval
 
         sha = "0019079f8a2066873917ba0f2d59ad53e986c514"
         sid = "11111111-1111-4111-8111-111111111111"
@@ -483,13 +481,13 @@ class ReleaseApprovalTestCase(unittest.TestCase):
 
         # 1. Missing verified_conversation_id on dispatcher stderr MUST raise RuntimeError (Fail-Closed)
         fake_proc = mock.Mock(stdout=block_ok, stderr="no session logged here\n")
-        with mock.patch("scripts.ci.release_approval.subprocess.run", return_value=fake_proc):
+        with mock.patch.object(ra.subprocess, "run", return_value=fake_proc):
             with self.assertRaises(RuntimeError):
                 dispatch_chatgpt_owner_eval_with_session(["fake"], "prompt", require_session_id=True)
 
         # 2. Valid verified_conversation_id on stderr succeeds and returns exact UUID
         good_proc = mock.Mock(stdout=block_ok, stderr=f"verified_conversation_id={sid} account=acct1\n")
-        with mock.patch("scripts.ci.release_approval.subprocess.run", return_value=good_proc):
+        with mock.patch.object(ra.subprocess, "run", return_value=good_proc):
             out, got_sid = dispatch_chatgpt_owner_eval_with_session(["fake"], "prompt", require_session_id=True)
             self.assertEqual(got_sid, sid)
 
@@ -564,7 +562,8 @@ class ReleaseApprovalTestCase(unittest.TestCase):
     def test_r15_p1_01_path_traversal_and_trusted_git_ref_loading(self) -> None:
         import json, subprocess, tempfile
         from pathlib import Path
-        from scripts.ci.release_approval import build_owner_review_prompt, load_release_owners_from_git
+        build_owner_review_prompt = ra.build_owner_review_prompt
+        load_release_owners_from_git = ra.load_release_owners_from_git
 
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td)
@@ -644,7 +643,7 @@ class ReleaseApprovalTestCase(unittest.TestCase):
         self.assertIn("duplicate field", r2)
 
     def test_r16_p1_02_dot_prefixed_paths_preserve_leading_dot(self) -> None:
-        from scripts.ci.release_approval import resolve_impacted_owners
+        resolve_impacted_owners = ra.resolve_impacted_owners
         cfg = {
             "chief_owner": "A",
             "owners": {
@@ -1610,6 +1609,10 @@ class ConflictScanBacktickMaskingTests(unittest.TestCase):
             ("split_phrase_tag", "I <b>cannot</b> approve this PR."),
             ("intra_word_cannot_tag", "I can<b>not</b> approve this PR."),
             ("br_then_split_verdict", "Q1: Checked.<br>Verdict: <b>RE</b>JECT"),
+            ("div_block_boundary", "<div>Checked</div><div>I cannot approve this PR.</div>"),
+            ("br_phrase_boundary", "Checked<br>I cannot approve"),
+            ("table_cell_verdict", "<tr><td>Verdict:</td><td>REJECT</td></tr>"),
+            ("list_item_verdict", "<ul><li>Verdict: REJECT</li></ul>"),
         ):
             with self.subTest(case=label):
                 self.assertTrue(
@@ -1632,6 +1635,94 @@ class ConflictScanBacktickMaskingTests(unittest.TestCase):
                 )
                 self.assertIsNone(parsed_bad)
                 self.assertIn("conflicting rejection phrase", reason_bad)
+
+    def test_p1_followup_meta_guard_conditional_and_backtick_inner_outside_hardening(self) -> None:
+        sid = "s-p1-followup-hardening"
+        q_lines = "\n".join(f"Q{i}: Verified PR #4187 diff and tests." for i in range(1, 12))
+
+        # Non-hardcoded benign Q1-Q11 meta descriptions (no stale sha / invalid input) MUST NOT false-positive
+        for benign_line in (
+            "Q3: Verified that we cannot approve unverified commits.",
+            "Q4: Confirmed that we do not approve unsigned artifacts.",
+            "Q6: Noted that we reject unauthenticated requests in middleware.",
+            "Q2: Checked that when tests fail, we cannot approve unverified commits.",
+        ):
+            with self.subTest(benign_line=benign_line):
+                self.assertFalse(ra.has_outside_body_rejection_conflict(benign_line))
+                parsed, reason = ra.parse_owner_approval(
+                    f"{q_lines}\n{benign_line}\n\n"
+                    "AIMBA_RELEASE_APPROVAL:\n"
+                    "owner: K\n"
+                    f"release_sha: {SHA}\n"
+                    f"session_id: {sid}\n"
+                    "verdict: APPROVE\n"
+                    "rejected_prs: none\n"
+                    "summary: Verified Q1-Q11 meta descriptions without false positive\n",
+                    expected_owner="K",
+                    expected_sha=SHA,
+                    expected_session_id=sid,
+                    require_expected_session_id=True,
+                    require_eleven_questions=True,
+                )
+                self.assertIsNotNone(parsed, reason)
+                assert parsed is not None
+                self.assertEqual(parsed.verdict, "APPROVE")
+
+        # Adversarial bypasses MUST fail closed
+        for label, bad_body in (
+            ("no_comma_even_if", "Even if CI is green I cannot approve this PR"),
+            ("no_comma_if", "If CI is green I still cannot approve this PR"),
+            ("no_comma_when", "When tests pass I reject this PR"),
+            ("meta_verb_targeting_this_pr", "Q3: Verified that we cannot approve this PR."),
+            ("backtick_nested_verdict", "Q11: Note: Verdict: `REJECT`"),
+            ("backtick_nested_status", "Q11: Note: `Status`: `BLOCKED`"),
+        ):
+            with self.subTest(adversarial=label):
+                self.assertTrue(ra.has_outside_body_rejection_conflict(bad_body), f"Expected conflict for {label}")
+                parsed_bad, reason_bad = ra.parse_owner_approval(
+                    f"{bad_body}\n\n"
+                    "AIMBA_RELEASE_APPROVAL:\n"
+                    "owner: K\n"
+                    f"release_sha: {SHA}\n"
+                    f"session_id: {sid}\n"
+                    "verdict: APPROVE\n"
+                    "rejected_prs: none\n"
+                    "summary: Verified PR #4187\n",
+                    expected_owner="K",
+                    expected_sha=SHA,
+                    expected_session_id=sid,
+                    require_expected_session_id=True,
+                )
+                self.assertIsNone(parsed_bad)
+                self.assertIn("conflicting rejection phrase", reason_bad)
+
+        # inner_outside inside trailing fence with backtick verdict line MUST fail closed
+        for label, inner_bad in (
+            ("inner_outside_backtick_verdict", "1. Q11: Note: Verdict: `REJECT`"),
+            ("inner_outside_backtick_label_and_val", "`Verdict`: `REJECT`"),
+        ):
+            with self.subTest(inner_outside=label):
+                tf_body = (
+                    "```yaml\n"
+                    "AIMBA_RELEASE_APPROVAL:\n"
+                    "owner: K\n"
+                    f"release_sha: {SHA}\n"
+                    f"session_id: {sid}\n"
+                    "verdict: APPROVE\n"
+                    "rejected_prs: none\n"
+                    "summary: Verified PR #4187\n"
+                    f"\n{inner_bad}\n"
+                    "```\n"
+                )
+                parsed_tf, reason_tf = ra.parse_owner_approval(
+                    tf_body,
+                    expected_owner="K",
+                    expected_sha=SHA,
+                    expected_session_id=sid,
+                    require_expected_session_id=True,
+                )
+                self.assertIsNone(parsed_tf)
+                self.assertIn("conflicting rejection phrase", reason_tf)
 
 if __name__ == "__main__":
     unittest.main()
