@@ -401,3 +401,69 @@ def test_chatgpt_eval_dispatch_gemini_only_fail_closed_on_wrong_provider(tmp_pat
             env={"AIMBA_EVAL_PROVIDER": "gemini", "AIMBA_GEMINI_TRANSPORT": "so_mcp"},
             sleep_fn=lambda _: None,
         )
+
+
+def test_prune_orphaned_wal_deletes_remote_branch_when_local_repo_deleted(tmp_path: Path) -> None:
+    """Startup GC deletes orphaned remote staging branch via ephemeral git repo when local repo_dir is gone."""
+    from scripts.ci.release_train_worktree_pool import CleanupWAL, prune_orphaned_worktrees_and_tmp
+
+    origin_bare = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "--bare", str(origin_bare)], check=True, capture_output=True, text=True)
+
+    seed_repo = tmp_path / "seed"
+    subprocess.run(["git", "clone", str(origin_bare), str(seed_repo)], check=True, capture_output=True, text=True)
+    subprocess.run(["git", "-C", str(seed_repo), "config", "user.email", "ci@example.com"], check=True)
+    subprocess.run(["git", "-C", str(seed_repo), "config", "user.name", "CI"], check=True)
+    (seed_repo / "README.md").write_text("hi\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(seed_repo), "add", "README.md"], check=True)
+    subprocess.run(["git", "-C", str(seed_repo), "commit", "-m", "init"], check=True, capture_output=True)
+    sha = subprocess.check_output(["git", "-C", str(seed_repo), "rev-parse", "HEAD"], text=True).strip()
+    staging_br = "release-staging/split-2026-12-14-orphan1"
+    subprocess.run(["git", "-C", str(seed_repo), "push", "origin", f"HEAD:refs/heads/{staging_br}"], check=True, capture_output=True)
+
+    wal_dir = tmp_path / "wal"
+    deleted_local_repo = tmp_path / "gone-repo"
+    wal = CleanupWAL(wal_dir, repo_dir=str(deleted_local_repo))
+    wal.record_remote_branch(staging_br, sha)
+    wal_data = json.loads(wal.path.read_text(encoding="utf-8"))
+    wal_data["pid"] = 99999999
+    wal_data["proc_starttime_ticks"] = None
+    wal.path.write_text(json.dumps(wal_data), encoding="utf-8")
+
+    rep = prune_orphaned_worktrees_and_tmp(wal_dir, repo=str(origin_bare))
+    assert staging_br in rep.deleted_remote_branches
+    assert not rep.failed_items
+    assert not wal.path.exists()
+    ls_out = subprocess.check_output(
+        ["git", "ls-remote", "--heads", str(origin_bare), f"refs/heads/{staging_br}"], text=True
+    ).strip()
+    assert ls_out == ""
+
+
+def test_enter_cycle_signal_guard_and_gc_sweeps_untracked_stale_tmp_dirs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """enter_cycle_signal_guard_and_gc sweeps legacy untracked aimba-release-train-* dirs under lock."""
+    from contextlib import ExitStack
+    from scripts.ci.release_train_worktree_pool import enter_cycle_signal_guard_and_gc
+
+    fake_tmp = tmp_path / "tmp"
+    fake_tmp.mkdir()
+    legacy_dir = fake_tmp / "aimba-release-train-legacy123"
+    legacy_dir.mkdir()
+    (legacy_dir / "stale.txt").write_text("old", encoding="utf-8")
+    unrelated_dir = fake_tmp / "keep-me"
+    unrelated_dir.mkdir()
+
+    monkeypatch.setenv("TMPDIR", str(fake_tmp))
+    monkeypatch.setattr(tempfile, "tempdir", str(fake_tmp))
+
+    lock_file = tmp_path / "rt.lock"
+    with ExitStack() as stack:
+        rep = enter_cycle_signal_guard_and_gc(stack, lock_file, 4, repo="oahcom/AiMemoryBrainArchitecture")
+
+    assert not legacy_dir.exists()
+    assert unrelated_dir.exists()
+    assert not rep.failed_items
+    err = capsys.readouterr().err
+    assert "swept_stale_tmp=1" in err
