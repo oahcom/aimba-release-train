@@ -967,5 +967,138 @@ class TestReleaseTrainTurboSupervisor(unittest.TestCase):
         self.assertEqual(proc2.returncode, 0, f"stdout={proc2.stdout!r} stderr={proc2.stderr!r}")
         self.assertIn("OK_TURBO", proc2.stdout)
 
+    def test_36_lockfree_signal_wakeup_self_pipe_and_fallback(self) -> None:
+        """R7 P2 #1: request_stop and _sleep_interruptible use lock-free scalar flag + self-pipe."""
+        sup = turbo.TurboSupervisor(
+            repo="oahcom/AiMemoryBrainArchitecture",
+            release_train_cmd=("python3", "release_train.py"),
+            lock_file=self.lock_file,
+            baseline_digest_path=self.digest_path,
+        )
+        try:
+            self.assertFalse(hasattr(sup, "_stop_event"))
+            self.assertIs(sup._stop_requested, False)
+            if os.name == "posix":
+                self.assertIsInstance(sup._wakeup_rfd, int)
+                self.assertIsInstance(sup._wakeup_wfd, int)
+                self.assertFalse(os.get_blocking(sup._wakeup_rfd))
+                self.assertFalse(os.get_blocking(sup._wakeup_wfd))
+
+                # Spurious byte on pipe without _stop_requested is drained and sleep finishes normally.
+                os.write(sup._wakeup_wfd, b"\x01")
+                t0 = time.monotonic()
+                sup._sleep_interruptible(0.05)
+                self.assertGreaterEqual(time.monotonic() - t0, 0.03)
+                self.assertFalse(sup._stop_requested)
+
+            # Wakes immediately from a long sleep when request_stop() is called concurrently.
+            def _delayed_stop() -> None:
+                time.sleep(0.05)
+                sup.request_stop(signal.SIGTERM)
+                # Repeated calls must be safe (non-blocking write, idempotent).
+                sup.request_stop(signal.SIGTERM)
+
+            t_stop = threading.Thread(target=_delayed_stop, daemon=True)
+            t0 = time.monotonic()
+            t_stop.start()
+            sup._sleep_interruptible(30.0)
+            elapsed = time.monotonic() - t0
+            t_stop.join(timeout=2.0)
+            self.assertLess(elapsed, 2.0, f"expected immediate lock-free wakeup, took {elapsed:.2f}s")
+            self.assertTrue(sup._stop_requested)
+
+            old_rfd, old_wfd = sup._wakeup_rfd, sup._wakeup_wfd
+            sup.close()
+            sup.close()  # idempotent
+            self.assertIsNone(sup._wakeup_rfd)
+            self.assertIsNone(sup._wakeup_wfd)
+            if os.name == "posix":
+                for fd in (old_rfd, old_wfd):
+                    with self.assertRaises(OSError):
+                        os.fstat(fd)
+
+            # Fallback monotonic polling path when pipe is unavailable (e.g. Windows / closed pipe).
+            sup._stop_requested = False
+            t_fb = threading.Thread(target=lambda: (time.sleep(0.05), sup.request_stop(signal.SIGTERM)), daemon=True)
+            t0 = time.monotonic()
+            t_fb.start()
+            sup._sleep_interruptible(10.0)
+            fb_elapsed = time.monotonic() - t0
+            t_fb.join(timeout=2.0)
+            self.assertLess(fb_elapsed, 2.0, f"expected prompt fallback polling wakeup, took {fb_elapsed:.2f}s")
+            self.assertTrue(sup._stop_requested)
+        finally:
+            sup.close()
+
+    @unittest.skipUnless(os.name == "posix", "POSIX SIGTERM self-pipe wakeup test requires POSIX")
+    def test_37_real_subprocess_sigterm_during_sleep_interruptible_lockfree_wakeup(self) -> None:
+        """R7 P2 #1 real-subprocess regression: SIGTERM during _sleep_interruptible wakes immediately with zero deadlock."""
+        ci_dir = Path(__file__).resolve().parent
+        ready_file = self.tmp / "sleep_ready.flag"
+        closed_file = self.tmp / "pipe_closed.flag"
+        driver = self.tmp / "turbo_sleep_sigterm_driver.py"
+        driver.write_text(
+            "import json, os, signal, sys, time\n"
+            "from pathlib import Path\n"
+            f"sys.path.insert(0, {str(ci_dir)!r})\n"
+            "import release_train_turbo as turbo\n"
+            "sup = turbo.TurboSupervisor(\n"
+            "    repo='oahcom/AiMemoryBrainArchitecture',\n"
+            "    release_train_cmd=('python3', '-c', 'pass'),\n"
+            f"    lock_file={str(self.lock_file)!r},\n"
+            f"    baseline_digest_path=Path({str(self.digest_path)!r}),\n"
+            "    idle_poll_seconds=120.0,\n"
+            "    run_cycle_fn=lambda _c, _d: (0, json.dumps({'status': 'idle', 'retry_class': 'idle'}), ''),\n"
+            "    fetch_work_identity_fn=lambda d: turbo.compute_work_identity(\n"
+            "        cst_date=d, main_sha='a' * 40, today_branch=f'release/{d}', today_branch_sha='b' * 40, eligible_prs=(),\n"
+            "    ),\n"
+            "    health_check_fn=lambda: turbo.HealthCheckResult(True, 'ok'),\n"
+            ")\n"
+            "orig_sleep = sup._sleep_interruptible\n"
+            "def _marked_sleep(seconds: float) -> None:\n"
+            f"    Path({str(ready_file)!r}).write_text(str(os.getpid()), encoding='utf-8')\n"
+            "    orig_sleep(seconds)\n"
+            "sup._sleep_interruptible = _marked_sleep\n"
+            "signal.signal(signal.SIGTERM, lambda s, _f: sup.request_stop(s))\n"
+            "signal.signal(signal.SIGINT, lambda s, _f: sup.request_stop(s))\n"
+            "rc = sup.run_forever()\n"
+            "assert sup._wakeup_rfd is None and sup._wakeup_wfd is None, 'self-pipe fds not closed'\n"
+            f"Path({str(closed_file)!r}).write_text('closed', encoding='utf-8')\n"
+            "raise SystemExit(rc)\n",
+            encoding="utf-8",
+        )
+        proc = subprocess.Popen(
+            [sys.executable, str(driver)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            deadline = time.monotonic() + 10.0
+            while not ready_file.exists() and time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    break
+                time.sleep(0.02)
+            self.assertTrue(ready_file.exists(), "subprocess did not enter _sleep_interruptible in time")
+            # Give main thread a moment to block inside select.select()
+            time.sleep(0.1)
+            t0 = time.monotonic()
+            os.kill(proc.pid, signal.SIGTERM)
+            # Send a second SIGTERM immediately to stress re-entrant signal safety
+            try:
+                os.kill(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            out, err = proc.communicate(timeout=5.0)
+            elapsed = time.monotonic() - t0
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5.0)
+        self.assertEqual(proc.returncode, 0, f"expected rc=0, got {proc.returncode}; out={out!r} err={err!r}")
+        self.assertNotIn("Traceback", err)
+        self.assertLess(elapsed, 3.0, f"expected <3s lock-free wakeup, took {elapsed:.2f}s")
+        self.assertTrue(closed_file.exists(), "expected run_forever() finally to close self-pipe fds")
+
 if __name__ == "__main__":
     unittest.main()

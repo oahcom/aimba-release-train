@@ -23,6 +23,7 @@ import inspect
 import json
 import os
 import re
+import select
 import signal
 import subprocess
 import sys
@@ -285,7 +286,26 @@ class TurboSupervisor:
         self._now_utc_fn = now_utc_fn
         self._pre_cycle_hooks_fn = pre_cycle_hooks_fn
         self._owner_gate_bg_fn = owner_gate_bg_fn
-        self._stop_event = threading.Event()
+        self._stop_requested: bool = False
+        self._wakeup_rfd: Optional[int] = None
+        self._wakeup_wfd: Optional[int] = None
+        if os.name == "posix":
+            try:
+                rfd, wfd = os.pipe()
+                try:
+                    os.set_blocking(rfd, False)
+                    os.set_blocking(wfd, False)
+                except OSError:
+                    for fd in (rfd, wfd):
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+                else:
+                    self._wakeup_rfd = rfd
+                    self._wakeup_wfd = wfd
+            except OSError:
+                pass
         self._active_proc: Optional[subprocess.Popen[str]] = None
         self._owner_gate_thread: Optional[threading.Thread] = None
         self._transient_streak = 0
@@ -293,33 +313,75 @@ class TurboSupervisor:
         self._last_blocked_identity: Optional[WorkIdentity] = None
         self._last_idle_identity: Optional[WorkIdentity] = None
 
-    @property
-    def _stop_requested(self) -> bool:
-        return self._stop_event.is_set()
+    def close(self) -> None:
+        """Close the non-blocking self-pipe file descriptors (idempotent)."""
+        rfd, wfd = self._wakeup_rfd, self._wakeup_wfd
+        self._wakeup_rfd = None
+        self._wakeup_wfd = None
+        for fd in (rfd, wfd):
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
 
-    @_stop_requested.setter
-    def _stop_requested(self, value: bool) -> None:
-        if value:
-            self._stop_event.set()
-        else:
-            self._stop_event.clear()
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def request_stop(self, signum: int = signal.SIGTERM) -> None:
-        self._stop_event.set()
+        # Lock-free signal-safe stop: scalar flag + non-blocking self-pipe write (zero Python locks).
+        self._stop_requested = True
+        wfd = self._wakeup_wfd
+        if wfd is not None:
+            try:
+                os.write(wfd, b"\x01")
+            except (BlockingIOError, OSError):
+                pass
         proc = self._active_proc
         if signum in (signal.SIGTERM, signal.SIGINT):
             _turbo_helpers.signal_process_graceful(proc, signum)
         else:
             _turbo_helpers.signal_process_group(proc, signum)
 
-    def _sleep_interruptible(self, seconds: float) -> None:
-        if seconds <= 0 or self._stop_event.is_set():
+    @staticmethod
+    def _drain_wakeup_pipe(rfd: int) -> None:
+        while True:
+            try:
+                chunk = os.read(rfd, 1024)
+            except (BlockingIOError, InterruptedError, OSError):
+                break
+            if not chunk:
+                break
 
+    def _sleep_interruptible(self, seconds: float) -> None:
+        if seconds <= 0 or self._stop_requested:
             return
-        if self._sleep_fn is time.sleep:
-            self._stop_event.wait(timeout=seconds)
-        else:
+        if self._sleep_fn is not time.sleep:
             self._sleep_fn(seconds)
+            return
+        deadline = time.monotonic() + seconds
+        while not self._stop_requested:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            rfd = self._wakeup_rfd
+            if rfd is None:
+                time.sleep(min(0.1, remaining))
+                continue
+            try:
+                ready, _, _ = select.select([rfd], [], [], remaining)
+            except InterruptedError:
+                continue
+            except (OSError, ValueError):
+                time.sleep(min(0.1, remaining))
+                continue
+            if ready:
+                self._drain_wakeup_pipe(rfd)
+            if self._stop_requested:
+                return
 
     def _default_run_cycle(self, cmd: Sequence[str], cst_date: str) -> tuple[int, str, str]:
         def _set_proc(p: Optional[subprocess.Popen[str]]) -> None:
@@ -587,6 +649,7 @@ class TurboSupervisor:
             self._stop_requested = True
             if self._owner_gate_thread is not None and self._owner_gate_thread.is_alive():
                 self._owner_gate_thread.join(timeout=10.0)
+            self.close()
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -654,7 +717,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     signal.signal(signal.SIGTERM, _handle_signal)
     signal.signal(signal.SIGINT, _handle_signal)
-    return sup.run_forever(max_cycles=args.max_cycles)
+    try:
+        return sup.run_forever(max_cycles=args.max_cycles)
+    finally:
+        sup.close()
 
 
 if __name__ == "__main__":
