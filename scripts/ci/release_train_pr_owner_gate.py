@@ -36,7 +36,16 @@ from scripts.ci.release_approval import (
     classify_unknown_bug_code,
     classify_verdict,
 )
-from scripts.ci._release_train_integration_helpers import _is_valid_release_branch_date
+from scripts.ci._release_train_auto_merge import (
+    apply_auto_squash_merge_for_action,
+    is_auto_squash_merge_enabled,
+    maybe_auto_squash_merge,
+)
+from scripts.ci._release_train_integration_helpers import (
+    _is_valid_release_branch_date,
+    parse_retroactive_attestation_commits,
+)
+from scripts.ci.release_train_selection import EJECTED_LABEL
 from scripts.ci.release_train_git_utils import _HEX40_RE, managed_repo_lock
 from scripts.ci._release_train_owner_gate_state import (
     DEFAULT_ATTEMPT_STATE_FILENAME,
@@ -203,16 +212,23 @@ def _is_transient_dispatch_failure(res: Mapping[str, Any]) -> bool:
     return False
 
 
-def _pr_scan_priority(pr: Mapping[str, Any]) -> int:
-    if _pr_has_conflict(pr):
-        return 2
+def _pr_scan_priority(pr: Mapping[str, Any]) -> tuple[int, int]:
+    try:
+        pr_number = int(pr.get("number") or 0)
+    except (TypeError, ValueError):
+        pr_number = 0
     labels = {
         str(lbl.get("name") if isinstance(lbl, Mapping) else lbl).strip().lower()
         for lbl in (pr.get("labels") or ())
     }
+    if _pr_has_conflict(pr) or EJECTED_LABEL in labels:
+        return (2, pr_number)
+    is_draft = bool(pr.get("isDraft") or pr.get("draft"))
+    if not is_draft and parse_retroactive_attestation_commits(pr.get("body")):
+        return (-1, pr_number)
     if READY_FOR_RELEASE_LABEL in labels:
-        return 0
-    return 1
+        return (0, pr_number)
+    return (1, pr_number)
 
 
 from scripts.ci._release_train_pr_owner_gate_gh import strip_markdown_non_prose
@@ -837,8 +853,16 @@ def scan_release_prs_for_owner_gate(
     rerun_pr_gate_fn: Callable[..., int] = _default_rerun_failed_pr_gate,
     remove_retry_label_fn: Callable[[str, int], None] = _default_remove_retry_label,
     stop_requested_fn: Callable[[], bool] | None = None,
+    auto_squash_merge: bool | None = None,
+    dry_run: bool = False,
+    auto_merge_fn: Callable[..., Any] | None = None,
 ) -> list[PRGateAction]:
     trusted, cap, actions, dispatched = resolve_trusted_logins(trusted_logins), resolve_max_prs_per_cycle(max_prs_per_cycle), [], 0
+    auto_merge_enabled = (
+        bool(auto_squash_merge)
+        if auto_squash_merge is not None
+        else is_auto_squash_merge_enabled(default=False)
+    )
     # `time_budget_seconds` is a per-cycle admission time budget for starting new reviews
     # (checked before fetching comments and re-checked before dispatching `evaluate_pr_owner_gate`);
     # it does not hard-kill an in-flight review.
@@ -948,6 +972,12 @@ def scan_release_prs_for_owner_gate(
             )
         if pr_dispatched:
             dispatched += 1
+        if act.action == "already_passed" and auto_merge_enabled:
+            act = apply_auto_squash_merge_for_action(
+                act, repo=repo, pr=pr, comments=comments, active_release_branch=active_release_branch,
+                trusted_logins=trusted, repo_root=repo_root, dry_run=dry_run,
+                auto_merge_fn=auto_merge_fn, action_cls=PRGateAction,
+            )
         actions.append(act)
         if act.action == "stopped" or (stop_requested_fn is not None and stop_requested_fn()): break
     return actions

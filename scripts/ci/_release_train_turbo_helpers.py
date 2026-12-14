@@ -609,6 +609,8 @@ def run_pre_cycle_governance_hooks(
     stop_requested_fn: Optional[Callable[[], bool]] = None, run_main_sync: bool = True, run_owner_gate: bool = True,
     active_release_branch: Optional[str] = None,
     resolve_branch_fn: Optional[Callable[[str, str], str]] = None,
+    auto_squash_merge: Optional[bool] = None,
+    dry_run: bool = False,
 ) -> dict[str, Any]:
     """Run Module B (main->release sync) then Module A (initial-PR Owner gate) with fault isolation."""
     _stopped = lambda: stop_requested_fn is not None and bool(stop_requested_fn())
@@ -711,11 +713,30 @@ def run_pre_cycle_governance_hooks(
             if time_budget_seconds is not None:
                 gate_kwargs["time_budget_seconds"] = time_budget_seconds
             if owner_gate_fn is None:
+                from scripts.ci._release_train_auto_merge import is_auto_squash_merge_enabled
                 from scripts.ci.release_train_pr_owner_gate import default_attempt_state_path, scan_release_prs_for_owner_gate
                 owner_gate_fn = scan_release_prs_for_owner_gate
                 gate_kwargs["attempt_state_path"] = default_attempt_state_path()
                 gate_kwargs["max_prs_per_cycle"] = max_prs_per_cycle
                 gate_kwargs["time_budget_seconds"] = time_budget_seconds
+                gate_kwargs["auto_squash_merge"] = (
+                    bool(auto_squash_merge)
+                    if auto_squash_merge is not None
+                    else is_auto_squash_merge_enabled(default=True)
+                )
+                if dry_run:
+                    gate_kwargs["dry_run"] = True
+            else:
+                sig_custom = inspect.signature(owner_gate_fn)
+                if "auto_squash_merge" in sig_custom.parameters:
+                    from scripts.ci._release_train_auto_merge import is_auto_squash_merge_enabled
+                    gate_kwargs["auto_squash_merge"] = (
+                        bool(auto_squash_merge)
+                        if auto_squash_merge is not None
+                        else is_auto_squash_merge_enabled(default=True)
+                    )
+                if dry_run and "dry_run" in sig_custom.parameters:
+                    gate_kwargs["dry_run"] = True
             if stop_requested_fn is not None:
                 sig = inspect.signature(owner_gate_fn)
                 if "stop_requested_fn" in sig.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):

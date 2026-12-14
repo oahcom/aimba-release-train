@@ -73,6 +73,7 @@ def _normalize_rest_pr(raw: Mapping[str, Any]) -> dict[str, Any]:
     head_repo = (head.get("repo") or {}).get("full_name") if isinstance(head.get("repo"), Mapping) else ""
     return {
         "number": raw.get("number"), "title": raw.get("title") or "",
+        "body": raw.get("body") or "",
         "baseRefName": base.get("ref") or raw.get("baseRefName") or "",
         "baseRefOid": base.get("sha") or raw.get("baseRefOid") or "",
         "headRefName": head.get("ref") or raw.get("headRefName") or "",
@@ -100,6 +101,7 @@ query($owner: String!, $name: String!, $baseRefName: String, $endCursor: String)
       nodes {
         number
         title
+        body
         baseRefName
         baseRefOid
         headRefName
@@ -129,6 +131,7 @@ def _normalize_graphql_pr(raw: Mapping[str, Any]) -> dict[str, Any]:
     return {
         "number": raw.get("number"),
         "title": raw.get("title") or "",
+        "body": raw.get("body") or "",
         "baseRefName": raw.get("baseRefName") or "",
         "baseRefOid": raw.get("baseRefOid") or "",
         "headRefName": raw.get("headRefName") or "",
