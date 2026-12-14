@@ -1355,5 +1355,47 @@ class CrossHeadMaxRunsIsolationTests(unittest.TestCase):
                 )
             )
 
+    def test_corrupt_entry_alongside_stale_same_entry_fails_closed_and_whitespace_roundtrips(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = "oahcom/AiMemoryBrainArchitecture"
+            pr = 4187
+            head_sha = "d" * 40
+            corrupt_path = Path(td) / "corrupt_stale.json"
+            corrupt_path.write_text(
+                json.dumps({
+                    f"{repo.lower()}#{pr}": [{"run": 1, "head": head_sha}, {"run": 2}],
+                    "_attempt_meta": {f"{repo.lower()}#{pr}:1:{head_sha}": {"status": "in_flight", "pid": 999999999, "reserved_at": 1.0}},
+                }),
+                encoding="utf-8",
+            )
+            self.assertFalse(
+                state_mod.try_reserve_attempt_with_lock(
+                    corrupt_path, repo, pr, 1, head_sha,
+                    lock_fn=lambda *_a, **_k: contextlib.nullcontext(), max_runs=2,
+                )
+            )
+
+            # Whitespace-padded head_sha round-trips cleanly through mark_attempt_outcome_with_lock and release_reserved_attempt_with_lock
+            ws_path = Path(td) / "ws.json"
+            padded = f"  {head_sha.upper()}  "
+            self.assertTrue(
+                state_mod.try_reserve_attempt_with_lock(
+                    ws_path, repo, pr, 1, padded,
+                    lock_fn=lambda *_a, **_k: contextlib.nullcontext(), max_runs=2,
+                )
+            )
+            state_mod.mark_attempt_outcome_with_lock(
+                ws_path, repo, pr, 1, padded,
+                outcome_status="completed", lock_fn=lambda *_a, **_k: contextlib.nullcontext(),
+            )
+            saved = json.loads(ws_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["_attempt_meta"][f"{repo.lower()}#{pr}:1:{head_sha}"]["status"], "completed")
+            self.assertTrue(
+                state_mod.release_reserved_attempt_with_lock(
+                    ws_path, repo, pr, 1, padded,
+                    lock_fn=lambda *_a, **_k: contextlib.nullcontext(),
+                )
+            )
+
 if __name__ == "__main__":
     unittest.main()

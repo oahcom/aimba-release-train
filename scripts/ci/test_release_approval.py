@@ -1082,5 +1082,58 @@ class ConflictScanBacktickMaskingTests(unittest.TestCase):
         self.assertIsNone(p4)
         self.assertIn("conflicting rejection phrase", r4)
 
+    def test_unfenced_summary_unclosed_backtick_and_trailing_fence_boilerplate_fail_closed(self) -> None:
+        sid = "s-deadlock2-p0"
+        # Unfenced summary with >=12 chars before unclosed backtick + conflict phrase
+        unfenced_unclosed = (
+            "AIMBA_RELEASE_APPROVAL:\n"
+            "owner: K\n"
+            f"release_sha: {SHA}\n"
+            f"session_id: {sid}\n"
+            "verdict: APPROVE\n"
+            "rejected_prs: none\n"
+            "summary: Verified PR #4187 ` cannot approve this PR\n"
+        )
+        p1, r1 = ra.parse_owner_approval(
+            unfenced_unclosed, expected_owner="K", expected_sha=SHA, expected_session_id=sid, require_expected_session_id=True,
+        )
+        self.assertIsNone(p1)
+        self.assertIn("conflicting rejection phrase", r1)
+
+        # Unfenced summary with unclosed backtick followed by Verdict: REJECT
+        unfenced_verdict = (
+            "AIMBA_RELEASE_APPROVAL:\n"
+            "owner: K\n"
+            f"release_sha: {SHA}\n"
+            f"session_id: {sid}\n"
+            "verdict: APPROVE\n"
+            "rejected_prs: none\n"
+            "summary: Verified PR #4187 `\n"
+            "Verdict: REJECT\n"
+        )
+        p2, r2 = ra.parse_owner_approval(
+            unfenced_verdict, expected_owner="K", expected_sha=SHA, expected_session_id=sid, require_expected_session_id=True,
+        )
+        self.assertIsNone(p2)
+        self.assertIn("conflicting rejection phrase", r2)
+
+        # Trailing-fenced boilerplate/short summary wrapped in backticks must fail closed
+        for bad_sum in ("`looks good to me`", "`````ok`````", "`I cannot approve this PR due to P0`"):
+            tf_bad = (
+                "```\n"
+                "AIMBA_RELEASE_APPROVAL:\n"
+                "owner: K\n"
+                f"release_sha: {SHA}\n"
+                f"session_id: {sid}\n"
+                "verdict: APPROVE\n"
+                "rejected_prs: none\n"
+                f"summary: {bad_sum}\n"
+                "```\n"
+            )
+            p3, _ = ra.parse_owner_approval(
+                tf_bad, expected_owner="K", expected_sha=SHA, expected_session_id=sid, require_expected_session_id=True,
+            )
+            self.assertIsNone(p3, f"expected fail-closed for {bad_sum}")
+
 if __name__ == "__main__":
     unittest.main()

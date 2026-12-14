@@ -739,13 +739,13 @@ def _parse_single_approval_block(
 
     if verdict == "APPROVE":
         normalized_summary = " ".join(
-            "".join(char for char in summary.lower() if not unicodedata.category(char).startswith("P")).split()
+            "".join(char for char in summary.lower() if not unicodedata.category(char).startswith(("P", "S"))).split()
         )
         boilerplate_summaries = {
             "ok", "lgtm", "looks good", "looks good to me", "approved", "approve",
             "pass", "passed", "good", "fine", "yes", "ship it", "none", "na",
         }
-        if normalized_summary in boilerplate_summaries or len(re.sub(r"\s", "", summary)) < 12:
+        if normalized_summary in boilerplate_summaries or len(re.sub(r"\s", "", summary.replace("`", ""))) < 12:
             return None, f"Owner {expected_owner}: summary must cite concrete review rationale (boilerplate/too short)"
 
     raw_rejected = fields["rejected_prs"].strip()
@@ -758,7 +758,13 @@ def _parse_single_approval_block(
         return None, scope_reason
     if verdict == "APPROVE" and extra_lines and _has_owner_body_conflict("\n".join(extra_lines), strip_block_markdown=False):
         return None, f"Owner {expected_owner}: conflicting rejection phrase in approval block (Fail-Closed)"
-    if verdict == "APPROVE" and _has_owner_body_conflict(summary, strip_block_markdown=False):
+    if verdict == "APPROVE" and (
+        _has_owner_body_conflict(summary, strip_block_markdown=False)
+        or (
+            not _strip_code_for_conflict_scan(summary, strip_block_markdown=False).strip()
+            and _has_owner_body_conflict(summary.strip().strip("`"), strip_block_markdown=False)
+        )
+    ):
         return None, f"Owner {expected_owner}: conflicting rejection phrase in summary (Fail-Closed)"
 
     return (
@@ -833,17 +839,33 @@ def parse_owner_approval(
             if spans:
                 parts: list[str] = []
                 prev = 0
+                _non_summary_keys = frozenset({"owner", "release_sha", "session_id", "verdict", "rejected_prs"})
                 for start, end in spans:
-                    parts.append(block_clean[prev:start])
-                    # Only omit the header + contiguous KV lines so trailing unclosed-backtick lines remain scanned.
+                    prefix_chunk = block_clean[prev:start]
+                    parts.append(prefix_chunk)
+                    if prefix_chunk and not prefix_chunk.endswith("\n"):
+                        parts.append("\n")
+                    # Omit only the header + first occurrence of non-summary metadata keys; keep summary and any duplicate/extra lines.
                     kept_tail: list[str] = []
+                    seen_meta: set[str] = set()
                     in_kv = True
                     for idx, ln in enumerate(block_clean[start:end].splitlines(keepends=True)):
                         if idx == 0:
                             continue
-                        if in_kv and (not ln.strip() or KV_RE.match(ln)):
-                            continue
-                        in_kv = False
+                        if in_kv:
+                            if not ln.strip():
+                                continue
+                            km = KV_RE.match(ln)
+                            if km:
+                                k_low = km.group(1).strip().lower()
+                                if k_low in _non_summary_keys and k_low not in seen_meta:
+                                    seen_meta.add(k_low)
+                                    continue
+                                if k_low == "summary" and "summary" not in seen_meta:
+                                    seen_meta.add("summary")
+                                    kept_tail.append(ln)
+                                    continue
+                            in_kv = False
                         kept_tail.append(ln)
                     parts.append("".join(kept_tail))
                     prev = end
@@ -851,7 +873,7 @@ def parse_owner_approval(
                 outside_text = "".join(parts)
             else:
                 outside_text = block_clean
-        if _has_owner_body_conflict(outside_text, strip_block_markdown=True):
+        if _has_owner_body_conflict(outside_text, strip_block_markdown=used_trailing_fence):
             return None, f"Owner {expected_owner}: conflicting rejection phrase in authoritative body"
     if require_eleven_questions:
         if used_trailing_fence and tf_match is not None:

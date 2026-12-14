@@ -510,10 +510,17 @@ def try_reserve_attempt_with_lock(
             meta_map: dict[str, Any] = dict(raw_meta) if isinstance(raw_meta, dict) else {}
             raw_sr = state.get(STALE_RECOVERIES_STATE_KEY)
             sr_map: dict[str, int] = dict(raw_sr) if isinstance(raw_sr, dict) else {}
+            for e in entries:
+                if not isinstance(e, Mapping) or not isinstance(e.get("head"), str) or not e.get("head").strip():
+                    print(
+                        f"[owner-gate] WARNING: invalid attempt entry for {key} in {path} (fail-closed)",
+                        file=sys.stderr,
+                    )
+                    return False
             now_ts = float(now_fn())
             cur_pid = int(pid_fn())
             already_same = any(
-                isinstance(e, Mapping) and _entry_run_int(e.get("run")) == run_number and str(e.get("head") or "").lower() == head_lc
+                _entry_run_int(e.get("run")) == run_number and str(e["head"]).strip().lower() == head_lc
                 for e in entries
             )
             if already_same:
@@ -566,13 +573,6 @@ def try_reserve_attempt_with_lock(
                     file=sys.stderr,
                 )
                 return True
-            for e in entries:
-                if not isinstance(e, Mapping) or not isinstance(e.get("head"), str) or not e.get("head").strip():
-                    print(
-                        f"[owner-gate] WARNING: invalid attempt entry for {key} in {path} (fail-closed)",
-                        file=sys.stderr,
-                    )
-                    return False
             same_head_entries = [
                 e for e in entries
                 if str(e["head"]).strip().lower() == head_lc
@@ -610,7 +610,7 @@ def mark_attempt_outcome_with_lock(
     """Record terminal attempt outcome ('completed' | 'failed_terminal') in _attempt_meta."""
     if path is None or not path.exists():
         return
-    rb_key = f"{repo.lower()}#{pr_number}:{run_number}:{head_sha.lower()}"
+    rb_key = f"{repo.lower()}#{pr_number}:{run_number}:{head_sha.strip().lower()}"
     try:
         with lock_fn(path, timeout_seconds=15.0):
             if not path.exists():
@@ -643,7 +643,7 @@ def release_reserved_attempt_with_lock(
         return True
     if not path.exists():
         return False
-    head_lc, key = head_sha.lower(), f"{repo.lower()}#{pr_number}"
+    head_lc, key = head_sha.strip().lower(), f"{repo.lower()}#{pr_number}"
     try:
         with lock_fn(path, timeout_seconds=15.0):
             if not path.exists():
@@ -654,7 +654,7 @@ def release_reserved_attempt_with_lock(
                 return False
             kept = [
                 e for e in entries
-                if not (isinstance(e, Mapping) and _entry_run_int(e.get("run")) == run_number and str(e.get("head") or "").lower() == head_lc)
+                if not (isinstance(e, Mapping) and _entry_run_int(e.get("run")) == run_number and str(e.get("head") or "").strip().lower() == head_lc)
             ]
             if len(kept) == len(entries):
                 return False
@@ -686,7 +686,7 @@ def release_reserved_attempt_on_transient_error_with_lock(
         return True
     if not path.exists():
         return False
-    head_lc = head_sha.lower()
+    head_lc = head_sha.strip().lower()
     key = f"{repo.lower()}#{pr_number}"
     rb_key = f"{key}:{run_number}:{head_lc}"
     try:
@@ -701,7 +701,7 @@ def release_reserved_attempt_on_transient_error_with_lock(
                 return False
             kept = [
                 e for e in entries
-                if not (isinstance(e, Mapping) and _entry_run_int(e.get("run")) == run_number and str(e.get("head") or "").lower() == head_lc)
+                if not (isinstance(e, Mapping) and _entry_run_int(e.get("run")) == run_number and str(e.get("head") or "").strip().lower() == head_lc)
             ]
             if len(kept) == len(entries):
                 return False
