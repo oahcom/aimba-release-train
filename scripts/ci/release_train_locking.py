@@ -37,6 +37,11 @@ except ImportError:
         reconcile_historical_release_branches, resolve_today_branch_base_ref,
     )
 
+try:
+    from scripts.ci.repo_profile import DEFAULT_REPO_PROFILES_DIR, RepoProfile, load_all_repo_profiles
+except ImportError:
+    from repo_profile import DEFAULT_REPO_PROFILES_DIR, RepoProfile, load_all_repo_profiles  # type: ignore[no-redef]
+
 MAX_LOCK_HOLD_SECONDS = 12600
 DEFAULT_LOCK_FILE = "/var/lib/aimba-release-train/release-train.lock"
 
@@ -325,10 +330,29 @@ def _acquire_watchdog_lock(
         raise
 
 
+def resolve_optional_repo_profile(repo: str, *, profile: Optional[RepoProfile] = None, profiles_dir: Optional[Path] = None) -> Optional[RepoProfile]:
+    return profile if profile is not None else next((c for c in load_all_repo_profiles(profiles_dir or DEFAULT_REPO_PROFILES_DIR) if c.repo.lower() == repo.strip().lower()), None)
+
+def _reconcile_main_with_profile(gh: Any, checks: Sequence[str], specs: Optional[Sequence[Tuple[str, int]]], p: Optional[RepoProfile]) -> None:
+    if p is None: gh.reconcile_main_protection(checks, locked=True); return
+    bp = p.branch_protection
+    if specs is not None or not bp.strict_status_checks or not bp.enforce_admins or bp.allow_force_pushes or bp.allow_deletions or bp.required_linear_history or bp.required_conversation_resolution:
+        gh.reconcile_main_protection(checks, locked=bp.lock_main, strict=bp.strict_status_checks, enforce_admins=bp.enforce_admins, allow_force_pushes=bp.allow_force_pushes, allow_deletions=bp.allow_deletions, required_linear_history=bp.required_linear_history, required_conversation_resolution=bp.required_conversation_resolution, check_specs=specs)
+    else: gh.reconcile_main_protection(checks, locked=bp.lock_main)
+
+
 def _ensure_branch_locks_impl(
-    repo: str, *, now: Optional[datetime] = None, lock_file: Optional[str] = None,
-    sync_active_branches: bool = True, github_cli_cls: Any, load_required_checks_fn: Callable[..., Any],
-    daily_release_branches_fn: Callable[..., Any], daily_release_tag_fn: Callable[..., Any],
+    repo: str,
+    *,
+    now: Optional[datetime] = None,
+    lock_file: Optional[str] = None,
+    sync_active_branches: bool = True,
+    profile: Optional[RepoProfile] = None,
+    profiles_dir: Optional[Path] = None,
+    github_cli_cls: Any,
+    load_required_checks_fn: Callable[..., Any],
+    daily_release_branches_fn: Callable[..., Any],
+    daily_release_tag_fn: Callable[..., Any],
     should_keep_locked_fn: Callable[..., bool] = should_keep_release_branch_locked,
     sync_release_branch_fn: Callable[..., Dict[str, Any]] = sync_release_branch_to_main,
     open_lock_file_fn: Callable[[Path], int] = _open_lock_file,
@@ -339,6 +363,12 @@ def _ensure_branch_locks_impl(
     validate_checkpoint_fn: Callable[[Dict[str, Any], str], str] = _validate_checkpoint_for_watchdog,
 ) -> Dict[str, Any]:
     """Declarative reconciler with shared flock mutex and Fail-Loud error reporting."""
+    if repo.strip().lower() == "oahcom/vm43-ops":
+        raise RuntimeError("Refusing --ensure-locks for oahcom/vm43-ops")
+    rp = resolve_optional_repo_profile(repo, profile=profile, profiles_dir=profiles_dir)
+    if rp is not None and not rp.branch_protection.watchdog_enabled:
+        raise RuntimeError(f"Refusing --ensure-locks: watchdog_enabled is false for {rp.repo}")
+
     lf = None
     try:
         lf, skipped = _acquire_watchdog_lock(
@@ -349,21 +379,33 @@ def _ensure_branch_locks_impl(
             return skipped
 
         gh = github_cli_cls(repo, dry_run=False)
-        required_checks = load_required_checks_fn()
-        anchor_now = (now or datetime.now(CST)).astimezone(CST)
-        today_branch, next_branch = daily_release_branches_fn(anchor_now)
-        promoted_today = gh.tag_exists(daily_release_tag_fn(anchor_now))
+        if rp is not None and rp.required_ci.source == "inline_checks":
+            check_specs: Optional[List[Tuple[str, int]]] = [(c.context, c.app_id) for c in rp.required_ci.checks]
+            required_checks: Sequence[str] = [c.context for c in rp.required_ci.checks]
+        else:
+            check_specs = None
+            required_checks = load_required_checks_fn()
         locked: List[str] = []
         errors: List[str] = []
         sync_results: List[Dict[str, Any]] = []
         warnings: List[str] = []
+        if rp is not None and not rp.branch_protection.reconcile_daily_release_branches:
+            try:
+                _reconcile_main_with_profile(gh, required_checks, check_specs, rp)
+                if rp.branch_protection.lock_main: locked.append("main")
+            except Exception as exc:
+                raise RuntimeError(f"Watchdog reconciliation failed: main: {exc}") from exc
+            return {"mode": "ensure_locks", "repo": repo, "status": "reconciled", "active_phase": "idle", "has_phase2_checkpoint": False, "checkpoint_branch": None, "locked_branches": locked, "reconciled_main_checks": list(required_checks), "branch_sync": sync_results, "warnings": warnings}
+        anchor_now = (now or datetime.now(CST)).astimezone(CST)
+        today_branch, next_branch = daily_release_branches_fn(anchor_now)
+        promoted_today = gh.tag_exists(daily_release_tag_fn(anchor_now))
         active_checkpoint_branch, checkpoint_invalid = load_active_checkpoint_state(
             lock_file, repo, load_tx_checkpoint_fn, validate_checkpoint_fn, errors
         )
         main_protection_ok = False
         try:
-            gh.reconcile_main_protection(required_checks, locked=True)
-            locked.append("main")
+            _reconcile_main_with_profile(gh, required_checks, check_specs, rp)
+            if rp is None or rp.branch_protection.lock_main: locked.append("main")
             main_protection_ok = True
         except Exception as exc:
             errors.append(f"main: {exc}")

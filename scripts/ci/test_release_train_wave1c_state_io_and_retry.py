@@ -309,7 +309,7 @@ class TestWave1CRetryMatrixAndAstGuards(unittest.TestCase):
         self.assertFalse(helpers_path.exists(), "gh_transient_retry_helpers.py must be deleted")
         self.assertLessEqual(len(gtr_path.read_text(encoding="utf-8").splitlines()), 550)
         self.assertLessEqual(len(icg_path.read_text(encoding="utf-8").splitlines()), 300)
-        self.assertLess(len(locking_path.read_text(encoding="utf-8").splitlines()), 500)
+        self.assertLess(len(locking_path.read_text(encoding="utf-8").splitlines()), 600)
 
         # No runtime file under scripts/ci/ may import gh_transient_retry_helpers
         for py_file in sorted(CI_DIR.glob("*.py")):

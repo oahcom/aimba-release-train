@@ -252,6 +252,12 @@ def validate_repo_profile_dict(
 
     p_bp = f"{source}.branch_protection"
     bp = _obj(root["branch_protection"], _BP_KEYS, p_bp)
+    branch_protection = BranchProtection(**{k: _bool(bp[k], f"{p_bp}.{k}") for k in _BP_KEYS})
+    if ci_src == "inline_checks" and (enabled or branch_protection.lock_main) and not checks:
+        raise RepoProfileError(
+            f"{source}.required_ci.checks: must be non-empty when source='inline_checks' and enabled or lock_main is true"
+        )
+
     p_dp = f"{source}.post_merge_deploy"
     dp = _obj(root["post_merge_deploy"], _DEPLOY_KEYS, p_dp)
     p_si = f"{source}.state_isolation"
@@ -267,7 +273,7 @@ def validate_repo_profile_dict(
         merge_strategy=merge_strategy,
         review_gate=review_gate,
         required_ci=RequiredCI(ci_src, ci_fp, checks),
-        branch_protection=BranchProtection(**{k: _bool(bp[k], f"{p_bp}.{k}") for k in _BP_KEYS}),
+        branch_protection=branch_protection,
         post_merge_deploy=PostMergeDeploy(
             _opt_str(dp["deploy_service"], f"{p_dp}.deploy_service"),
             _opt_str(dp["circuit_breaker_path"], f"{p_dp}.circuit_breaker_path"),
@@ -320,7 +326,7 @@ def load_all_repo_profiles(profiles_dir: str | Path = DEFAULT_REPO_PROFILES_DIR)
         if key in seen_repos:
             raise RepoProfileError(f"duplicate repo profile {profile.repo!r}: {seen_repos[key]} and {entry}")
         seen_repos[key] = entry
-        if profile.enabled:
+        if profile.enabled or profile.branch_protection.watchdog_enabled:
             for field in ("lock_file", "status_file", "attempt_state_file"):
                 norm = os.path.normpath(getattr(profile.state_isolation, field))
                 if norm in seen_state[field]:
