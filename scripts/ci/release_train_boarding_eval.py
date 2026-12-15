@@ -9,15 +9,36 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 try:
     from .release_train_common import extract_pr_comment_bodies
+    from .release_train_evidence import (
+        REVIEW_EVIDENCE_RE,
+        parse_strict_final_verdict,
+        verify_review_evidence,
+    )
+    from .release_train_selection import (
+        BLOCKING_LABELS,
+        READY_LABEL,
+        evaluate_checks,
+    )
 except ImportError:
     _ci_dir = str(Path(__file__).resolve().parent)
     if _ci_dir not in sys.path:
         sys.path.insert(0, _ci_dir)
     from release_train_common import extract_pr_comment_bodies
+    from release_train_evidence import (
+        REVIEW_EVIDENCE_RE,
+        parse_strict_final_verdict,
+        verify_review_evidence,
+    )
+    from release_train_selection import (
+        BLOCKING_LABELS,
+        READY_LABEL,
+        evaluate_checks,
+    )
 
 _TRAIN_STATE_ACTIONS: Dict[str, str] = {
     "TRAIN_RUNNING": "Wait for the release train to finish, then rerun preflight.",
@@ -221,9 +242,17 @@ def evaluate_pr_boarding(
     required_checks: Sequence[str],
     repo: str = "oahcom/AiMemoryBrainArchitecture",
     require_ready_label: bool = False,
+    rt_mod: Any = None,
 ) -> Dict[str, Any]:
     """Evaluate whether a PR can board the release train and return a deterministic action."""
-    import release_train as rt
+    rt = rt_mod if rt_mod is not None else SimpleNamespace(
+        BLOCKING_LABELS=BLOCKING_LABELS,
+        READY_LABEL=READY_LABEL,
+        evaluate_checks=evaluate_checks,
+        REVIEW_EVIDENCE_RE=REVIEW_EVIDENCE_RE,
+        parse_strict_final_verdict=parse_strict_final_verdict,
+        verify_review_evidence=verify_review_evidence,
+    )
 
     static = _evaluate_pr_static_and_ci_gates(
         pr_data,

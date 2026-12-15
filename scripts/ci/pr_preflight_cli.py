@@ -673,9 +673,9 @@ def dispatch_preflight_prompts(
             any_live_dispatched = True
             if stop_requested_fn is not None:
                 try:
-                    from scripts.ci._release_train_turbo_helpers import run_interruptible_subprocess
+                    from scripts.ci.release_train_common import run_interruptible_subprocess
                 except ImportError:
-                    from _release_train_turbo_helpers import run_interruptible_subprocess  # type: ignore[no-redef]
+                    from release_train_common import run_interruptible_subprocess  # type: ignore[no-redef]
                 run_kw: dict[str, Any] = {
                     "input_text": prompt_text,
                     "timeout_seconds": attempt_timeout,

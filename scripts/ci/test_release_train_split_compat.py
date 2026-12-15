@@ -445,7 +445,7 @@ class ReleaseTrainSplitCompatTest(unittest.TestCase):
             f"repo_root = {repo_root!r}\n"
             "sys.path[:] = [ci_dir] + [p for p in sys.path if p not in (repo_root, '', '.')]\n"
             "import release_train as rt\n"
-            "fn = rt._load_classify_retry_outcome()\n"
+            "fn = rt.classify_retry_outcome\n"
             "rc_pkg = fn(status='blocked', promoted=False, error_type='CIQueueTimeoutError', blocking_reason='timeout')\n"
             "assert rc_pkg[0] == 'blocked_transient' and rc_pkg[2] == 'ci_timeout', rc_pkg\n"
             "for exc_cls, err_name in [\n"
@@ -477,7 +477,7 @@ class ReleaseTrainSplitCompatTest(unittest.TestCase):
         # 2. Package import mode: scripts.ci.release_train
         import scripts.ci.release_train as pkg_rt
 
-        pkg_fn = pkg_rt._load_classify_retry_outcome()
+        pkg_fn = pkg_rt.classify_retry_outcome
         retry_class, retry_after, blocker_kind = pkg_fn(
             status="blocked",
             promoted=False,

@@ -9,6 +9,21 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Sequence
 from zoneinfo import ZoneInfo
 
+try:
+    from scripts.ci.release_train_common import (
+        _safe_error,
+        _terminate_remaining_process_group,
+        run_interruptible_subprocess,
+        signal_process_group,
+    )
+except ImportError:
+    from release_train_common import (  # type: ignore[no-redef]
+        _safe_error,
+        _terminate_remaining_process_group,
+        run_interruptible_subprocess,
+        signal_process_group,
+    )
+
 _REPO_ROOT = str(Path(__file__).resolve().parents[2])
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
@@ -394,36 +409,6 @@ def resolve_stop_grace_seconds(explicit: Optional[float] = None) -> float:
     )
 
 
-def signal_process_group(proc: Optional[subprocess.Popen[Any]], signum: int) -> None:
-    """Best-effort propagate a signal to an active child process group (valid until reaped)."""
-    if proc is not None and proc.pid > 0:
-        try:
-            os.killpg(proc.pid, signum)
-        except (ProcessLookupError, PermissionError, OSError):
-            pass
-
-
-def _terminate_remaining_process_group(pgid: int, *, grace_seconds: float) -> None:
-    """Ensure no descendant remains alive in pgid (SIGTERM -> bounded wait -> SIGKILL)."""
-    if pgid <= 0:
-        return
-    try:
-        os.killpg(pgid, signal.SIGTERM)
-    except (ProcessLookupError, PermissionError, OSError):
-        return
-    deadline = time.monotonic() + max(0.0, grace_seconds)
-    while time.monotonic() < deadline:
-        try:
-            os.killpg(pgid, 0)
-        except (ProcessLookupError, PermissionError, OSError):
-            return
-        time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
-    try:
-        os.killpg(pgid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError, OSError):
-        pass
-
-
 def run_cycle_streaming(
     full_cmd: Sequence[str],
     *,
@@ -523,64 +508,6 @@ def run_cycle_streaming(
     return returncode, "".join(stdout_chunks), ""
 
 
-def run_interruptible_subprocess(
-    argv: Sequence[str],
-    *,
-    input_text: str = "",
-    timeout_seconds: float = 7200.0,
-    env: Optional[Mapping[str, str]] = None,
-    stop_requested_fn: Optional[Callable[[], bool]] = None,
-    poll_interval: float = 0.25,
-    grace_seconds: float = 2.0,
-    shutdown_deadline_fn: Optional[Callable[[], Optional[float]]] = None,
-) -> subprocess.CompletedProcess[str]:
-    """Run argv in its own process group, aborting promptly via SIGTERM->SIGKILL on stop_requested_fn."""
-    if stop_requested_fn is not None and stop_requested_fn():
-        raise InterruptedError("stop requested before subprocess launch")
-    proc = subprocess.Popen(
-        list(argv), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        text=True, env=None if env is None else dict(env), start_new_session=True,
-    )
-    eff_limit = float(timeout_seconds) if (timeout_seconds is not None and float(timeout_seconds) > 0) else 7200.0
-    deadline = time.monotonic() + eff_limit
-    first = True
-    try:
-        while True:
-            if stop_requested_fn is not None and stop_requested_fn():
-                raise InterruptedError("stop requested during subprocess execution")
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise subprocess.TimeoutExpired(list(argv), eff_limit)
-            try:
-                out, err = proc.communicate(input=input_text if first else None, timeout=min(poll_interval, remaining))
-                return subprocess.CompletedProcess(list(argv), proc.returncode, out, err)
-            except subprocess.TimeoutExpired:
-                first = False
-    except BaseException:
-        signal_process_group(proc, signal.SIGTERM)
-        wait_grace = max(0.05, float(grace_seconds))
-        if shutdown_deadline_fn is not None:
-            shared_deadline = shutdown_deadline_fn()
-            if shared_deadline is not None:
-                wait_grace = max(0.01, min(wait_grace, shared_deadline - time.monotonic()))
-        try:
-            proc.wait(timeout=wait_grace)
-        except subprocess.TimeoutExpired:
-            signal_process_group(proc, signal.SIGKILL)
-            try:
-                proc.wait(timeout=5.0)
-            except subprocess.TimeoutExpired:
-                pass
-        _terminate_remaining_process_group(proc.pid, grace_seconds=0.2)
-        for stream in (proc.stdin, proc.stdout, proc.stderr):
-            if stream is not None:
-                try:
-                    stream.close()
-                except OSError:
-                    pass
-        raise
-
-
 def ensure_managed_target_repo(
     repo_slug: str,
     *,
@@ -652,9 +579,21 @@ MAIN_SYNC_WAIT_ACTIONS = frozenset({"pr_created", "pr_pending", "pr_updated", "l
 
 
 def _sanitize_error(exc: BaseException) -> str:
-    from scripts.ci.release_train_status import _safe_error
-
     return _safe_error(str(exc))
+
+
+def _record_governance_hook_error(
+    exc: BaseException,
+    *,
+    event_name: str,
+    branch: str,
+    warning_prefix: str,
+) -> str:
+    """Sanitize, log, and print a fault-isolated pre-cycle governance hook error."""
+    safe_err = _sanitize_error(exc)
+    log_turbo_event(event_name, branch=branch, error=type(exc).__name__)
+    print(f"[turbo] WARNING: {warning_prefix}: {safe_err}", file=sys.stderr)
+    return safe_err
 
 
 def resolve_active_release_branch_for_cst_date(repo: str, cst_date: str) -> str:
@@ -701,11 +640,11 @@ def _reconcile_active_release_protection(
         )
         return {"branch": active_release_branch, "status": "reconciled", "strict": False, "locked": False}
     except Exception as exc:
-        safe_err = _sanitize_error(exc)
-        log_turbo_event("release_protection_reconcile_error", branch=active_release_branch, error=type(exc).__name__)
-        print(
-            f"[turbo] WARNING: release branch protection reconcile failed for {active_release_branch}: {safe_err}",
-            file=sys.stderr,
+        safe_err = _record_governance_hook_error(
+            exc,
+            event_name="release_protection_reconcile_error",
+            branch=active_release_branch,
+            warning_prefix=f"release branch protection reconcile failed for {active_release_branch}",
         )
         return {"branch": active_release_branch, "status": "error", "error": safe_err}
 
@@ -770,9 +709,12 @@ def run_pre_cycle_governance_hooks(
         else:
             resolved_branch = fallback_branch
     except Exception as exc:
-        safe_err = _sanitize_error(exc)
-        log_turbo_event("branch_resolve_error", branch=fallback_branch, error=type(exc).__name__)
-        print(f"[turbo] WARNING: carryover branch resolution failed: {safe_err}", file=sys.stderr)
+        safe_err = _record_governance_hook_error(
+            exc,
+            event_name="branch_resolve_error",
+            branch=fallback_branch,
+            warning_prefix="carryover branch resolution failed",
+        )
         return {
             "active_release_branch": fallback_branch,
             "main_sync": {"action": "branch_resolve_failed", "error": safe_err},
@@ -798,12 +740,15 @@ def run_pre_cycle_governance_hooks(
                 ensure_repo_fn = ensure_managed_target_repo
             sync_repo_dir = ensure_repo_fn(repo)
         except Exception as exc:
-            safe_err = _sanitize_error(exc)
+            safe_err = _record_governance_hook_error(
+                exc,
+                event_name="main_sync_error",
+                branch=active_release_branch,
+                warning_prefix="managed target repo setup failed",
+            )
             summary["main_sync"] = {"action": "repo_init_failed", "error": safe_err}
             summary["main_sync_blocked"] = True
             summary["main_sync_wait_mode"] = "permanent"
-            log_turbo_event("main_sync_error", branch=active_release_branch, error=type(exc).__name__)
-            print(f"[turbo] WARNING: managed target repo setup failed: {safe_err}", file=sys.stderr)
 
     if _stopped():
         log_turbo_event("pre_cycle_stopped", branch=active_release_branch, stage="before_main_sync")
@@ -826,12 +771,15 @@ def run_pre_cycle_governance_hooks(
             summary["main_sync_wait_mode"] = "waiting" if action in MAIN_SYNC_WAIT_ACTIONS else ("permanent" if blocked else "none")
             log_turbo_event("main_sync", branch=active_release_branch, action=action, pr_number=pr_num, blocked=blocked, wait_mode=summary["main_sync_wait_mode"])
         except Exception as exc:
-            safe_err = _sanitize_error(exc)
+            safe_err = _record_governance_hook_error(
+                exc,
+                event_name="main_sync_error",
+                branch=active_release_branch,
+                warning_prefix="main_sync hook failed",
+            )
             summary["main_sync"] = {"action": "error", "error": safe_err}
             summary["main_sync_blocked"] = True
             summary["main_sync_wait_mode"] = "permanent"
-            log_turbo_event("main_sync_error", branch=active_release_branch, error=type(exc).__name__)
-            print(f"[turbo] WARNING: main_sync hook failed: {safe_err}", file=sys.stderr)
 
     if _stopped():
         log_turbo_event("pre_cycle_stopped", branch=active_release_branch, stage="before_owner_gate")
@@ -844,11 +792,11 @@ def run_pre_cycle_governance_hooks(
             try:
                 summary["release_protection"] = reconcile_protection_fn(repo, active_release_branch, sync_repo_dir)
             except Exception as exc:
-                safe_err = _sanitize_error(exc)
-                log_turbo_event("release_protection_reconcile_error", branch=active_release_branch, error=type(exc).__name__)
-                print(
-                    f"[turbo] WARNING: release branch protection reconcile failed for {active_release_branch}: {safe_err}",
-                    file=sys.stderr,
+                safe_err = _record_governance_hook_error(
+                    exc,
+                    event_name="release_protection_reconcile_error",
+                    branch=active_release_branch,
+                    warning_prefix=f"release branch protection reconcile failed for {active_release_branch}",
                 )
                 summary["release_protection"] = {"branch": active_release_branch, "status": "error", "error": safe_err}
         else:
@@ -988,9 +936,15 @@ def run_pre_cycle_governance_hooks(
                     file=sys.stderr,
                 )
         except Exception as exc:
-            safe_err = _sanitize_error(exc)
+            safe_err = _record_governance_hook_error(
+                exc,
+                event_name="owner_gate_error",
+                branch=active_release_branch,
+                warning_prefix="owner_gate hook failed",
+            )
             summary["owner_gate"] = {"action": "error", "error": safe_err}
-            log_turbo_event("owner_gate_error", branch=active_release_branch, error=type(exc).__name__)
-            print(f"[turbo] WARNING: owner_gate hook failed: {safe_err}", file=sys.stderr)
 
     return summary
+
+
+classify_retry_outcome = classify_retry_outcome_impl

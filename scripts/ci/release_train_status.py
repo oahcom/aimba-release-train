@@ -24,8 +24,13 @@ try:
     from ._release_approval_verdict import format_approval_blocking_reason
     from .gh_transient_retry import RateLimitExceededError, is_not_found_error, run_with_transient_retry
     from .release_train_boarding_eval import _labels, evaluate_pr_boarding
-    from .release_train_common import extract_pr_comment_bodies
+    from .release_train_common import _safe_error, extract_pr_comment_bodies
     from .release_train_promotion_isolation import CIQueueTimeoutError
+    from .release_train_selection import (
+        daily_release_branches,
+        daily_release_tag,
+        load_required_checks,
+    )
 except ImportError:
     _ci_dir = str(Path(__file__).resolve().parent)
     if _ci_dir not in sys.path:
@@ -33,8 +38,13 @@ except ImportError:
     from _release_approval_verdict import format_approval_blocking_reason
     from gh_transient_retry import RateLimitExceededError, is_not_found_error, run_with_transient_retry
     from release_train_boarding_eval import _labels, evaluate_pr_boarding
-    from release_train_common import extract_pr_comment_bodies
+    from release_train_common import _safe_error, extract_pr_comment_bodies
     from release_train_promotion_isolation import CIQueueTimeoutError
+    from release_train_selection import (
+        daily_release_branches,
+        daily_release_tag,
+        load_required_checks,
+    )
 
 DEFAULT_STATUS_FILE = "/var/lib/aimba-release-train/status.json"
 MAX_LOCK_HOLD_SECONDS = 12600
@@ -133,42 +143,6 @@ def status_path_for_lock(lock_file: str) -> Path:
 def tx_checkpoint_path_for_lock(lock_file: str) -> Path:
     lock_path = Path(lock_file)
     return lock_path.with_suffix(lock_path.suffix + ".tx.json")
-
-
-def _safe_error(value: str) -> str:
-    text = str(value or "")
-
-    if re.search(
-        r"(?i)\b(?:prompt|system_prompt|developer_prompt|environment|env|"
-        r"environment_variables|env_vars)\s*[:=]",
-        text,
-    ):
-        return "[REDACTED]"
-
-    text = re.sub(
-        r"gh[pousr]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]+|Bearer\s+\S+",
-        "[REDACTED]",
-        text,
-        flags=re.IGNORECASE,
-    )
-    text = re.sub(
-        r"([a-zA-Z][a-zA-Z0-9+.-]*://)[^\s/]+@",
-        r"\1[REDACTED]@",
-        text,
-    )
-    text = re.sub(
-        r"(?i)\b(Authorization[ \t]*:[ \t]*)(?:Basic|token|Bearer)[ \t]+\S+",
-        r"\1[REDACTED]",
-        text,
-    )
-    text = re.sub(
-        r"(?i)\b(?:GH_TOKEN|GITHUB_TOKEN|AIMBA_[A-Z0-9_]+)\s*[=:]\s*\S+",
-        "[REDACTED]",
-        text,
-    )
-    text = re.sub(r"(?i)\btoken\s*[=:]\s*\S+", "[REDACTED]", text)
-
-    return text[:500]
 
 
 def _int_list(values: Sequence[Any]) -> List[int]:
@@ -625,10 +599,8 @@ def run_preflight(
     status_file: Optional[str] = None,
     now: Optional[dt.datetime] = None,
 ) -> Dict[str, Any]:
-    import release_train as rt
-
-    today, nxt = rt.daily_release_branches(now)
-    tag = rt.daily_release_tag(now)
+    today, nxt = daily_release_branches(now)
+    tag = daily_release_tag(now)
 
     local_path = (
         Path(status_file)
@@ -763,7 +735,7 @@ def run_preflight(
         result["boarding"] = evaluate_pr_boarding(
             pr_data,
             train_state=train,
-            required_checks=rt.load_required_checks(),
+            required_checks=load_required_checks(),
             repo=repo,
         )
         result["eligible"] = result["boarding"]["eligible"]

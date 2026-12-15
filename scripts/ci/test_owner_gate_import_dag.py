@@ -152,6 +152,24 @@ class TestOwnerGateImportDag(unittest.TestCase):
         self.assertIs(auto_merge.parse_trusted_receipts, diff_fp.parse_trusted_receipts)
         self.assertIs(owner_gate.parse_trusted_receipts, diff_fp.parse_trusted_receipts)
 
+    def test_turbo_five_modules_have_no_scc(self) -> None:
+        graph = _build_ci_import_graph(_CI_DIR)
+        self.assertNotIn("release_train_status", graph["_release_train_turbo_helpers"])
+        self.assertNotIn("release_train_turbo", graph["release_train"])
+        self.assertNotIn("release_train", graph["release_train_boarding_eval"])
+        self.assertNotIn("release_train", graph["release_train_status"])
+        self.assertNotIn("_release_train_turbo_helpers", graph["pr_preflight_cli"])
+        turbo_modules = (
+            "_release_train_turbo_helpers",
+            "release_train",
+            "release_train_boarding_eval",
+            "release_train_status",
+            "release_train_turbo",
+        )
+        for comp in _tarjan_sccs(graph):
+            for mod in turbo_modules:
+                self.assertNotIn(mod, comp, f"{mod} must not appear in any Tarjan SCC (found in {comp})")
+
 
 if __name__ == "__main__":
     unittest.main()

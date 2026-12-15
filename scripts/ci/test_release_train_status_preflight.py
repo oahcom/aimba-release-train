@@ -41,12 +41,12 @@ class RunPreflightLockTests(unittest.TestCase):
 
         with (
             mock.patch.object(
-                release_train,
+                release_train_status,
                 "daily_release_branches",
                 return_value=("release/2026-12-05", "release/2026-12-06"),
             ),
             mock.patch.object(
-                release_train,
+                release_train_status,
                 "daily_release_tag",
                 return_value="v2026.12.05",
             ),
@@ -103,12 +103,12 @@ class RunPreflightLockTests(unittest.TestCase):
     ):
         with (
             mock.patch.object(
-                release_train,
+                release_train_status,
                 "daily_release_branches",
                 return_value=("release/2026-12-05", "release/2026-12-06"),
             ),
             mock.patch.object(
-                release_train,
+                release_train_status,
                 "daily_release_tag",
                 return_value="v2026.12.05",
             ),
@@ -181,12 +181,12 @@ class RunPreflightLockTests(unittest.TestCase):
     def test_historical_staging_ref_does_not_trigger_running(self):
         with (
             mock.patch.object(
-                release_train,
+                status,
                 "daily_release_branches",
                 return_value=("release/2026-12-05", "release/2026-12-06"),
             ),
             mock.patch.object(
-                release_train,
+                status,
                 "daily_release_tag",
                 return_value="v2026.12.05",
             ),
@@ -215,12 +215,12 @@ class RunPreflightLockTests(unittest.TestCase):
             with self.subTest(branch=branch):
                 with (
                     mock.patch.object(
-                        release_train,
+                        status,
                         "daily_release_branches",
                         return_value=("release/2026-12-05", "release/2026-12-06"),
                     ),
                     mock.patch.object(
-                        release_train,
+                        status,
                         "daily_release_tag",
                         return_value="v2026.12.05",
                     ),
@@ -278,12 +278,12 @@ class MainPreflightTests(unittest.TestCase):
 
         with (
             mock.patch.object(
-                release_train,
+                status,
                 "daily_release_branches",
                 return_value=("release/2026-12-05", "release/2026-12-06"),
             ),
             mock.patch.object(
-                release_train,
+                status,
                 "daily_release_tag",
                 return_value="v2026.12.05",
             ),

@@ -41,15 +41,15 @@ for _p in (_CI_DIR, _REPO_ROOT):
         sys.path.insert(0, _p)
 
 try:
+    from scripts.ci.release_train_common import _safe_error
     from scripts.ci.release_train_status import (
         DEFAULT_STATUS_FILE,
-        _safe_error,
         tx_checkpoint_path_for_lock,
     )
 except ImportError:
+    from release_train_common import _safe_error  # type: ignore[no-redef]
     from release_train_status import (  # type: ignore[no-redef]
         DEFAULT_STATUS_FILE,
-        _safe_error,
         tx_checkpoint_path_for_lock,
     )
 try:
@@ -64,25 +64,7 @@ except ImportError:  # pragma: no cover
     from release_train_phase2 import resolve_target_release_branch  # type: ignore[no-redef]
 
 
-def classify_retry_outcome(
-    *,
-    status: str,
-    promoted: bool,
-    main_before: str = "",
-    main_after: str = "",
-    partial_batch: bool = False,
-    ejected: Sequence[Any] = (),
-    blocking_reason: str = "",
-    error_type: str = "",
-    wait_seconds: Optional[int] = None,
-    has_tx_checkpoint: bool = False,
-) -> tuple[str, int, str]:
-    """Classify a single release-train cycle into (retry_class, retry_after_seconds, blocker_kind)."""
-    return _turbo_helpers.classify_retry_outcome_impl(
-        status=status, promoted=promoted, main_before=main_before, main_after=main_after,
-        partial_batch=partial_batch, ejected=ejected, blocking_reason=blocking_reason,
-        error_type=error_type, wait_seconds=wait_seconds, has_tx_checkpoint=has_tx_checkpoint,
-    )
+classify_retry_outcome = _turbo_helpers.classify_retry_outcome_impl
 
 CST_TZ = ZoneInfo("Asia/Shanghai")
 DEFAULT_LOCK_FILE = "/var/lib/aimba-release-train/release-train.lock"
