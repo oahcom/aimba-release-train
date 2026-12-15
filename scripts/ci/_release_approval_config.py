@@ -110,6 +110,28 @@ def build_v4_mission_block(*, owner_id: str, role: str, is_chief: bool) -> str:
     )
 
 
+CORE_TWELVE_QUESTIONS: tuple[str, ...] = (
+    "新增逻辑是否全直击根因且具明确具体价值？",
+    "解决了什么问题？",
+    "真实解决率是多少？",
+    "是否明确了旧逻辑的设计原因？",
+    "是否复用既有抽象而非重复造轮子，旧逻辑与死代码是否清干净？",
+    "引入了多少复杂度？",
+    "复杂度如何降解，有无隐藏 Bug？",
+    "实战与测试是否已真实进行？",
+    "测试有无作弊（改弱断言、过度 Mock、跳边界或同源盲区）？",
+    "有无破坏上下游契约、数据兼容性、并发安全或核心不变量？",
+    "最坏情况能否显式安全失败且无损回滚，无静默吞错与脏状态扩散？",
+    "评审是否直击问题根因解决落地、真实日志与独立复现，而非轻信上游代理总结？",
+)
+
+_CORE_TWELVE_QUESTIONS_BLOCK = (
+    "\n\n### 核心 12 问审阅清单\n"
+    "审阅时必须逐项穿透以下 12 问，命中任一实质缺陷即在 `summary` 中附精确 `file:line` 与故障触发机制并裁定 `REJECT`，无需在输出中逐条机械填空：\n"
+    + "\n".join(f"{idx}. {question}" for idx, question in enumerate(CORE_TWELVE_QUESTIONS, 1))
+)
+
+
 def build_v4_review_protocol_block(*, is_chief: bool) -> str:
     """Build the unified Chinese `## 审查与裁决协议` block for Stage 1 (B-K) or Stage 2 (Owner A)."""
     if is_chief:
@@ -127,10 +149,10 @@ def build_v4_review_protocol_block(*, is_chief: bool) -> str:
             "   - 状态机耦合与忙态重启脏状态：跨模块状态转换出现非法组合、半提交态，或忙态重启后残留无法自愈的脏状态。\n"
             "   - 架构熵增与双轨补丁：绕过既有约束引入平行逻辑、双轨补丁或职责越界，侵蚀全局不变量。\n"
             "   - 灾难与无损回滚失效：引入不可逆持久化/Schema/协议变更，或缺少单步无损回退路径。\n"
-            "   - P1 结构复杂度门禁：仅拦截 P1 结构复杂度（无必要脚手架、死抽象、补丁叠补丁、应在 `so-mcp` 实现的重复重试/切号逻辑），不因代码风格或排版 NIT 拦截。\n"
+            "   - P1 结构复杂度门禁：结合下方核心 12 问，仅拦截 P1 结构复杂度（补丁叠补丁、应在 `so-mcp` 实现的重复重试/切号逻辑等），不因代码风格或排版 NIT 拦截。\n"
             "4. 三态裁决标准（Tri-State Rubric）：\n"
-            "   - `REJECT`：存在上述阻断级跨模块缺陷或 P1 结构复杂度；须在 `summary` 写明精确 `file:line`、符号/不变量名与完整故障链，并在 `rejected_prs` 列出精确 PR 编号（不可归因时填 `batch_block`，严禁 `REJECT` 配 `none`）。\n"
-            "   - `APPROVE`：无上述阻断缺陷且关键路径证据完整。\n"
+            "   - `REJECT`：存在上述阻断级跨模块缺陷、P1 结构复杂度或命中下方核心 12 问任一实质缺陷；须在 `summary` 写明精确 `file:line`、符号/不变量名与完整故障链，并在 `rejected_prs` 列出精确 PR 编号（不可归因时填 `batch_block`，严禁 `REJECT` 配 `none`）。\n"
+            "   - `APPROVE`：逐项穿透核心 12 问且无上述阻断缺陷，关键路径证据完整。\n"
             "   - `UNKNOWN`（Fail-Closed）：关键 diff、不变量证据缺失或只读工具受限致无法闭环验证时，显式输出 `verdict: UNKNOWN`、`rejected_prs: none` 并在 `summary` 指明缺失证据，绝不硬猜。\n"
             "5. 非阻断基线噪音与硬底线：\n"
             "   - Fail-Closed Hard Floor：凡本批次 diff（`base..release_sha`）新引入或触及的安全、契约、门禁/CI、不变量或 P1 结构复杂度缺陷，绝不允许以“历史遗留”或“pre-existing”豁免，必须严格 `REJECT`。\n"
@@ -143,17 +165,16 @@ def build_v4_review_protocol_block(*, is_chief: bool) -> str:
             "2. 按需合并取证与早停退出（On-Demand Read-Only & Early-Stop）：优先直接消费内联文件清单与 diff 摘要；"
             "仅在需核实深层契约、关联 Issue 或被截断的 diff 时，将 Rmc 只读查询合并为单条复合命令或一次并行调用。"
             "一旦一手证据足以确认 `APPROVE`、锁定确凿 `REJECT` 缺陷（含 `file:line` 与故障触发机制）、或单次补充取证后仍缺关键上下文，立即停止探索并输出裁决，防止无效深挖超时。\n"
-            "3. 独立对抗性反锚定与 P1 结构复杂度门禁：保持独立对抗性审视立场，不锚定 CI 全绿、其他主理人进度或上游总结；"
-            "仅拦截 P1 结构复杂度（无必要脚手架、死抽象、补丁叠补丁、应在 `so-mcp` 实现的重复重试/切号逻辑），不因代码风格或排版 NIT 拦截。\n"
+            "3. 独立对抗性反锚定与 P1 结构复杂度门禁：保持独立对抗性审视立场，不锚定 CI 全绿或其他主理人进度；"
+            "结合下方核心 12 问执行 P1 结构复杂度门禁，仅拦截 P1 结构复杂度（补丁叠补丁、应在 `so-mcp` 实现的重复重试/切号逻辑等），不因代码风格或排版 NIT 拦截。\n"
             "4. 三态裁决标准（Tri-State Rubric）：\n"
-            "   - `REJECT`（阻断缺陷）：破坏架构边界或上下游契约；引入并发竞态、死锁或状态损坏；存在静默降级、数据丢失或不可回滚风险；"
-            "涉及进程、信号或真实状态迁移的核心改动仅以纯 mock 自证而缺乏真实行为验证；或引入 P1 结构复杂度。"
+            "   - `REJECT`（阻断缺陷）：命中下方核心 12 问任一实质缺陷（如破坏架构边界或上下游契约、测试失真、安全失败与回滚缺失或引入 P1 结构复杂度）。"
             "须在 `summary` 中给出精确 `file:line`、符号/不变量名与具体故障触发机制，并在 `rejected_prs` 列出精确 PR 编号（严禁 `REJECT` 配 `none`）。\n"
-            "   - `APPROVE`（非阻断放行）：本域内无上述阻断缺陷，且关键路径证据完整；非本域变更及仓库 CI 已覆盖的常规检查保持放行。\n"
+            "   - `APPROVE`（非阻断放行）：逐项穿透核心 12 问后本域内无阻断缺陷，且关键路径证据完整；非本域变更及仓库 CI 已覆盖的常规检查保持放行。\n"
             "   - `UNKNOWN`（证据缺口 Fail-Closed）：关键 diff、架构契约或 Issue 证据不可达、被截断或只读工具受限导致无法闭环验证时，"
             "显式输出 `verdict: UNKNOWN`、`rejected_prs: none`，并在 `summary` 中指明缺失证据，绝不硬猜 `APPROVE` 或误杀 `REJECT`。\n"
             "5. 非阻断基线噪音与硬底线：\n"
             "   - Fail-Closed Hard Floor：凡本批次 diff（`base..release_sha`）新引入或触及的安全、契约、门禁/CI、不变量或 P1 结构复杂度缺陷，绝不允许以“历史遗留”或“pre-existing”豁免，必须严格 `REJECT`。\n"
             "   - 仅当完全无关本批次 diff 时，以下历史基线噪音非阻断：非必需工作流的既有 `main` 基线失败（如 `Repository hygiene` 遗留 `AID-2027-018` `prompt_file_bytes` 或 `Work Item manifest schema` 且 `regressions: 0`，且所有必需仓库 CI 检查均已按分支保护要求通过）、历史已合入 PR 评审格式差异（`VERDICT: APPROVE` vs `Final Verdict: APPROVE`）、Stage 1 独立并审时缺少单独的跨主理人预签备忘录、合法的非 ChatGPT `worker_session` 标识（`gemini-*` / `opencode-*`，匹配 `^(?:gemini|opencode)-[a-z0-9][a-z0-9._-]{2,63}$`）、以及 `release_sha` 快照之后远端 `release/*` 分支 HEAD 推进/漂移或历史踢出/重试评论。`verify_review_evidence` 已在进入本门禁前完成机械取证校验。"
         )
-    return f"## 审查与裁决协议\n{body}"
+    return f"## 审查与裁决协议\n{body}{_CORE_TWELVE_QUESTIONS_BLOCK}"

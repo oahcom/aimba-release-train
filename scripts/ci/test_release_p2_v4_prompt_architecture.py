@@ -16,6 +16,7 @@ Covers:
 from __future__ import annotations
 
 import sys
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -29,7 +30,9 @@ for _candidate in (str(_REPO_ROOT), str(_SCRIPT_DIR)):
 
 from scripts.ci import release_approval as ra
 from scripts.ci import release_approval_roster as ra_roster
+from scripts.ci import _release_approval_config as ra_cfg
 from scripts.ci import release_train_evidence as rte
+from scripts.ci import release_train_eleven_questions as rteq
 from scripts.ci import release_train_owner_dispatch as owner_dispatch
 from scripts.ci import release_train_owner_state as owner_state
 from scripts.ci import release_train_pr_owner_gate as pr_gate
@@ -76,6 +79,13 @@ class TestStage1V4PromptArchitecture(unittest.TestCase):
         self.assertIn("Early-Stop", prompt)
         self.assertIn("Tri-State Rubric", prompt)
         self.assertIn("verdict: APPROVE | REJECT | UNKNOWN", prompt)
+        self.assertIn("### 核心 12 问审阅清单", prompt)
+        self.assertIn("无需在输出中逐条机械填空", prompt)
+        self.assertEqual(len(ra_cfg.CORE_TWELVE_QUESTIONS), 12)
+        for idx, q in enumerate(ra_cfg.CORE_TWELVE_QUESTIONS, 1):
+            self.assertIn(f"{idx}. {q}", prompt)
+        self.assertNotIn("AIMBA_ELEVEN_QUESTIONS_AUDIT", prompt)
+        self.assertFalse(rteq.prompt_requires_eleven_questions(prompt))
         self.assertNotIn("跨模块语义冲突", prompt)
         self.assertLess(len(prompt.encode("utf-8")), 28_000)
         # Ensure _owner_prompt_matches stays strictly bound to Owner D (no stray owner: lines)
@@ -131,6 +141,50 @@ class TestStage1V4PromptArchitecture(unittest.TestCase):
         self.assertEqual(owner_state._extract_domain_scope_binding(p_preflight), (_BASE_SHA, pr_head, fp))
         self.assertEqual(owner_state._extract_domain_scope_binding(p_train), (_BASE_SHA, train_head, fp))
 
+    def test_stage1_and_stage2_embed_all_12_core_questions_without_xml_or_11q_block(self) -> None:
+        expected_12 = (
+            "1. 新增逻辑是否全直击根因且具明确具体价值？",
+            "2. 解决了什么问题？",
+            "3. 真实解决率是多少？",
+            "4. 是否明确了旧逻辑的设计原因？",
+            "5. 是否复用既有抽象而非重复造轮子，旧逻辑与死代码是否清干净？",
+            "6. 引入了多少复杂度？",
+            "7. 复杂度如何降解，有无隐藏 Bug？",
+            "8. 实战与测试是否已真实进行？",
+            "9. 测试有无作弊（改弱断言、过度 Mock、跳边界或同源盲区）？",
+            "10. 有无破坏上下游契约、数据兼容性、并发安全或核心不变量？",
+            "11. 最坏情况能否显式安全失败且无损回滚，无静默吞错与脏状态扩散？",
+            "12. 评审是否直击问题根因解决落地、真实日志与独立复现，而非轻信上游代理总结？",
+        )
+        for owner_id, files in (
+            ("D", ["crates/memory-storage-sqlite/src/lib.rs"]),
+            ("A", ["crates/memory-domain/src/lib.rs", "crates/memory-storage-sqlite/src/lib.rs"]),
+        ):
+            with self.subTest(owner=owner_id):
+                prompt = ra.build_owner_review_prompt(
+                    _REPO_ROOT,
+                    owner_id,
+                    self.config,
+                    release_branch="release/2026-12-15",
+                    release_sha=_SHA,
+                    base_sha=_BASE_SHA,
+                    pr_numbers=[4201],
+                    changed_files=files,
+                    diff_summary="1 file changed, 3 insertions(+)",
+                    domain_scoped=True,
+                    slim_prompt=True,
+                )
+                self.assertIn("### 核心 12 问审阅清单", prompt)
+                for line in expected_12:
+                    self.assertIn(line, prompt)
+                self.assertEqual(re.findall(r"<([a-z][a-z0-9_-]*)>[\s\S]*?</\1>", prompt), [])
+                protocol_section = prompt[prompt.index("## 审查与裁决协议"):prompt.index("## 输出格式")]
+                self.assertEqual(re.findall(r"</?[a-z][a-z0-9_-]*>", protocol_section), [])
+                self.assertNotIn("- 审阅角色：", prompt)
+                self.assertNotIn("AIMBA_ELEVEN_QUESTIONS_AUDIT", prompt)
+                self.assertFalse(rteq.prompt_requires_eleven_questions(prompt))
+                self.assertLess(len(prompt.encode("utf-8")), 28_000)
+
 
 class TestStage2PhysicalBlindReviewV4(unittest.TestCase):
     def setUp(self) -> None:
@@ -175,6 +229,12 @@ class TestStage2PhysicalBlindReviewV4(unittest.TestCase):
         self.assertIn("架构熵增与双轨补丁", prompt)
         self.assertIn("灾难与无损回滚失效", prompt)
         self.assertIn("Early-Stop", prompt)
+        self.assertIn("### 核心 12 问审阅清单", prompt)
+        self.assertIn("无需在输出中逐条机械填空", prompt)
+        for idx, q in enumerate(ra_cfg.CORE_TWELVE_QUESTIONS, 1):
+            self.assertIn(f"{idx}. {q}", prompt)
+        self.assertNotIn("AIMBA_ELEVEN_QUESTIONS_AUDIT", prompt)
+        self.assertFalse(rteq.prompt_requires_eleven_questions(prompt))
         self.assertNotIn("不锚定 CI 全绿、其他主理人进度", prompt)
         # Physical blind-review invariants: Stage 1 rationales must NEVER appear in Stage 2 prompt
         self.assertNotIn(secret_b, prompt)
