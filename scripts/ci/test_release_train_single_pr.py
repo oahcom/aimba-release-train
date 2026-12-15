@@ -312,13 +312,16 @@ def test_r3_p1_4_pull_detail_reconciliation_without_list_mergeable(tmp_path):
         assert any(c[-1] == f"repos/{CSO}/pulls/{n}" for c in st["calls"])
 
 
-def test_r3_p1_1_owner_gate_reads_trusted_logins_from_repo_profile():
+def test_r3_p1_1_owner_gate_reads_trusted_logins_from_repo_profile(monkeypatch):
     from scripts.ci import release_train_pr_owner_gate as gate
 
+    monkeypatch.setenv("AIMBA_OWNER_GATE_TRUSTED_LOGINS", "env-trusted-bot, Second-Env-User")
     seen_logins: list[frozenset[str]] = []
     prs = [
-        {"number": 201, "title": "regular", "headRefOid": "a" * 40, "baseRefName": "release/2026-12-15", "isDraft": False, "labels": [{"name": "ready-for-release"}]},
-        {"number": 202, "title": "hotfix", "headRefOid": "b" * 40, "baseRefName": "release/2026-12-15", "isDraft": False, "labels": [{"name": "priority:p0-hotfix"}]},
+        {"number": 201, "title": "regular", "headRefOid": "a" * 40, "headRefName": "feat/regular", "baseRefName": "release/2026-12-15", "isDraft": False, "author": {"login": "contributor"}, "labels": [{"name": "ready-for-release"}]},
+        {"number": 202, "title": "hotfix", "headRefOid": "b" * 40, "headRefName": "hotfix/p0", "baseRefName": "release/2026-12-15", "isDraft": False, "author": {"login": "contributor"}, "labels": [{"name": "priority:p0-hotfix"}]},
+        {"number": 203, "title": "sync-bot-1", "headRefOid": "c" * 40, "headRefName": "sync/main-to-release-2026-12-15", "baseRefName": "release/2026-12-15", "isCrossRepository": False, "isDraft": False, "author": {"login": "aimba-release-train"}, "labels": []},
+        {"number": 204, "title": "sync-bot-2", "headRefOid": "d" * 40, "headRefName": "sync/main-to-release-2026-12-15", "baseRefName": "release/2026-12-15", "isCrossRepository": False, "isDraft": False, "author": {"login": "github-actions[bot]"}, "labels": []},
     ]
     dispatched: list[int] = []
 
@@ -339,9 +342,31 @@ def test_r3_p1_1_owner_gate_reads_trusted_logins_from_repo_profile():
         rerun_pr_gate_fn=lambda *_a, **_k: 0,
         hotfix_verifier_fn=_hv,
     )
-    assert seen_logins and "oahcom0831-design" in seen_logins[0]
+    assert seen_logins
+    trusted = seen_logins[0]
+    assert "oahcom0831-design" in trusted
+    assert {"aimba-release-train", "github-actions[bot]"} <= trusted
+    assert {"env-trusted-bot", "second-env-user"} <= trusted
+    assert not gate.is_eligible_release_pr(prs[2], active_release_branch="release/2026-12-15", trusted_logins=trusted)
+    assert not gate.is_eligible_release_pr(prs[3], active_release_branch="release/2026-12-15", trusted_logins=trusted)
     assert [a.pr_number for a in actions] == [202]
     assert dispatched == [202]
+
+    seen_override: list[frozenset[str]] = []
+    gate.scan_release_prs_for_owner_gate(
+        "oahcom/AiMemoryBrainArchitecture",
+        active_release_branch="release/2026-12-15",
+        trusted_logins=["custom-user"],
+        max_prs_per_cycle=1,
+        max_concurrent_prs=1,
+        list_prs_fn=lambda _r, _b: [prs[1]],
+        get_comments_fn=lambda _r, _n: [],
+        run_owner_review_fn=lambda _r, _pr, **_k: gate.OwnerReviewOutcome("passed", "ok"),
+        post_comment_fn=lambda *_a: None,
+        rerun_pr_gate_fn=lambda *_a, **_k: 0,
+        hotfix_verifier_fn=lambda _r, _n, _l, logins: (seen_override.append(logins), (True, "ok"))[1],
+    )
+    assert seen_override == [frozenset({"custom-user"})]
 
 
 def test_r3_p1_2_single_pr_squash_structured_exit_codes_and_train_guard(monkeypatch, capsys):
