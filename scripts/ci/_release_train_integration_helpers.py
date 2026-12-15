@@ -489,14 +489,12 @@ def apply_retroactive_pr_attestations(
     commit_order: Mapping[str, int],
     append_verified_via_fn: Callable[[Dict[str, Any], str], None],
     blocked_attestors: Sequence[Dict[str, Any]] = (),
-    extra_attestors: Sequence[Dict[str, Any]] = (),
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Promote unverified historical commits covered by a later verified merged PR attestation."""
-    if not (unverified and repo_dir and (verified or extra_attestors or blocked_attestors)):
+    if not (unverified and repo_dir and (verified or blocked_attestors)):
         return list(verified), list(unverified)
     ejected_attestors = _collect_verified_attestors(blocked_attestors, repo_dir=repo_dir) if blocked_attestors else []
-    attestor_sources = list(verified) + list(extra_attestors)
-    attestors = _collect_verified_attestors(attestor_sources, repo_dir=repo_dir) if attestor_sources else []
+    attestors = _collect_verified_attestors(verified, repo_dir=repo_dir) if verified else []
     if not attestors and not ejected_attestors:
         return list(verified), list(unverified)
     promoted: List[Dict[str, Any]] = []
