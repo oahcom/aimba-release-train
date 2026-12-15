@@ -106,7 +106,7 @@ from release_train_locking import (
     _emergency_revert_tag_impl, _ensure_branch_locks_impl, _may_unlock_unpromoted_release,
     _validate_checkpoint_for_watchdog, _load_tx_checkpoint, _open_lock_file, _read_lock_hold_age,
     _tx_checkpoint_path, _write_lock_metadata, _write_tx_checkpoint,
-    execute_phase2_promotion_with_toctou, recover_phase2_checkpoint,
+    execute_phase2_promotion_with_toctou, recover_phase2_checkpoint, resolve_optional_repo_profile,
 )
 from release_train_owner_gate import (
     delete_staging_with_lease, push_staging_with_lease,
@@ -513,7 +513,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             ))
             return 1
     if args.ensure_locks:
-        print(json.dumps(ensure_branch_locks(args.repo, lock_file=args.lock_file), ensure_ascii=False, indent=2))
+        raw_argv = sys.argv[1:] if argv is None else list(argv)
+        prof = None if any(a == "--lock-file" or a.startswith("--lock-file=") for a in raw_argv) else resolve_optional_repo_profile(args.repo)
+        lf = prof.state_isolation.lock_file if prof else args.lock_file
+        print(json.dumps(ensure_branch_locks(args.repo, lock_file=lf), ensure_ascii=False, indent=2))
         return 0
     effective_timeout = args.timeout_per_pr
     if effective_timeout is None:
