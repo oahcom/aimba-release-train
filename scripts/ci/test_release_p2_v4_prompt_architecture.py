@@ -185,6 +185,126 @@ class TestStage1V4PromptArchitecture(unittest.TestCase):
                 self.assertFalse(rteq.prompt_requires_eleven_questions(prompt))
                 self.assertLess(len(prompt.encode("utf-8")), 28_000)
 
+    def test_full_roster_a_through_k_e2e_v4_prompt_and_approve_parsing(self) -> None:
+        owner_sample_files = {
+            "A": ["01-system-architecture/overview.md", "crates/memory-domain/src/lib.rs"],
+            "B": ["crates/memory-domain/src/lib.rs"],
+            "C": ["crates/agent-integration/src/lib.rs"],
+            "D": ["crates/memory-store/src/lib.rs"],
+            "E": ["crates/memory-compiler/src/lib.rs"],
+            "F": ["crates/memory-runtime/src/lib.rs"],
+            "G": ["crates/memory-context/src/lib.rs"],
+            "H": ["crates/bmcp-protocol/src/lib.rs"],
+            "I": ["crates/memory-authorization/src/lib.rs"],
+            "J": ["scripts/ci/release_approval.py"],
+            "K": ["crates/memory-domain/src/lib.rs", "scripts/ci/release_approval.py"],
+        }
+        roster_ids = tuple(self.config.get("owners", {}).keys())
+        self.assertEqual(roster_ids, ("A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K"))
+        for owner_id in roster_ids:
+            with self.subTest(owner=owner_id):
+                prompt = ra.build_owner_review_prompt(
+                    _REPO_ROOT,
+                    owner_id,
+                    self.config,
+                    release_branch="release/2026-12-15",
+                    release_sha=_SHA,
+                    base_sha=_BASE_SHA,
+                    pr_numbers=[4201],
+                    changed_files=owner_sample_files[owner_id],
+                    diff_summary="1 file changed, 10 insertions(+)",
+                    domain_scoped=True,
+                    slim_prompt=True,
+                )
+                self.assertFalse(rteq.prompt_requires_eleven_questions(prompt))
+                self.assertEqual(re.findall(r"<([a-z][a-z0-9_-]*)>[\s\S]*?</\1>", prompt), [])
+                protocol_section = prompt[prompt.index("## 审查与裁决协议"):prompt.index("## 输出格式")]
+                self.assertEqual(re.findall(r"</?[a-z][a-z0-9_-]*>", protocol_section), [])
+                self.assertIn("### 核心 12 问审阅清单", prompt)
+                for idx, q in enumerate(ra_cfg.CORE_TWELVE_QUESTIONS, 1):
+                    self.assertIn(f"{idx}. {q}", prompt)
+
+                reply = (
+                    "AIMBA_RELEASE_APPROVAL:\n"
+                    f"owner: {owner_id}\n"
+                    f"release_sha: {_SHA}\n"
+                    f"session_id: {_SID_1}\n"
+                    "verdict: APPROVE\n"
+                    "rejected_prs: none\n"
+                    f"summary: Owner {owner_id} verified raw diff and tests with zero P0/P1 defects.\n"
+                )
+                req_11q = rteq.prompt_requires_eleven_questions(prompt)
+                parsed, reason = ra.parse_owner_approval(
+                    reply,
+                    expected_owner=owner_id,
+                    expected_sha=_SHA,
+                    expected_session_id=_SID_1,
+                    require_expected_session_id=True,
+                    require_eleven_questions=req_11q,
+                )
+                self.assertIsNotNone(parsed, reason)
+                assert parsed is not None
+                self.assertEqual(parsed.verdict, "APPROVE")
+                self.assertNotIn("eleven_questions_protocol_error", reason)
+                tri, tri_reason = ra.parse_owner_approval_tristate(
+                    reply,
+                    expected_owner=owner_id,
+                    expected_sha=_SHA,
+                    expected_session_id=_SID_1,
+                    require_expected_session_id=True,
+                    require_eleven_questions=req_11q,
+                )
+                self.assertEqual(tri.verdict, "APPROVE", tri_reason)
+                self.assertFalse(tri.is_bug)
+
+    def test_adversarial_diff_summary_containing_11q_marker_does_not_trigger_11q_lock(self) -> None:
+        adv_diff = (
+            "1 file changed, 2 insertions(+)\n"
+            "diff --git a/docs/notes.md b/docs/notes.md\n"
+            "+Mentioned literal AIMBA_ELEVEN_QUESTIONS_AUDIT in release notes\n"
+        )
+        adv_files = {
+            "D": ["crates/memory-store/src/lib.rs"],
+            "J": ["scripts/ci/release_approval.py"],
+            "K": ["docs/notes.md"],
+        }
+        for owner_id, files in adv_files.items():
+            with self.subTest(owner=owner_id):
+                prompt = ra.build_owner_review_prompt(
+                    _REPO_ROOT,
+                    owner_id,
+                    self.config,
+                    release_branch="release/2026-12-15",
+                    release_sha=_SHA,
+                    base_sha=_BASE_SHA,
+                    pr_numbers=[4201],
+                    changed_files=files,
+                    diff_summary=adv_diff,
+                    domain_scoped=True,
+                    slim_prompt=True,
+                )
+                self.assertFalse(rteq.prompt_requires_eleven_questions(prompt))
+                reply = (
+                    "AIMBA_RELEASE_APPROVAL:\n"
+                    f"owner: {owner_id}\n"
+                    f"release_sha: {_SHA}\n"
+                    f"session_id: {_SID_2}\n"
+                    "verdict: APPROVE\n"
+                    "rejected_prs: none\n"
+                    "summary: Verified diff_summary containing 11Q marker parses cleanly as v4 APPROVE.\n"
+                )
+                parsed, reason = ra.parse_owner_approval(
+                    reply,
+                    expected_owner=owner_id,
+                    expected_sha=_SHA,
+                    expected_session_id=_SID_2,
+                    require_expected_session_id=True,
+                    require_eleven_questions=rteq.prompt_requires_eleven_questions(prompt),
+                )
+                self.assertIsNotNone(parsed, reason)
+                assert parsed is not None
+                self.assertEqual(parsed.verdict, "APPROVE")
+
 
 class TestStage2PhysicalBlindReviewV4(unittest.TestCase):
     def setUp(self) -> None:

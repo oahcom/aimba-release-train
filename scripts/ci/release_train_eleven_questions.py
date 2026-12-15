@@ -755,9 +755,15 @@ _BOILERPLATE_ANSWERS = frozenset({
 _MIN_ANSWER_CHARS = 6
 
 
+_ELEVEN_QUESTIONS_HEADER_RE = re.compile(
+    rf"^##[ \t]+强制十一问发布审计（{re.escape(ELEVEN_QUESTIONS_MARKER)}）[ \t]*\r?$",
+    re.MULTILINE,
+)
+
+
 def prompt_requires_eleven_questions(prompt: str) -> bool:
     """Return True when the owner evaluation prompt mandates the 11-question audit."""
-    return ELEVEN_QUESTIONS_MARKER in (prompt or "")
+    return bool(_ELEVEN_QUESTIONS_HEADER_RE.search(prompt or ""))
 
 
 def _normalize_alnum_text(text: str) -> str:
