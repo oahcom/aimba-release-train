@@ -34,6 +34,7 @@ from release_train_integration import (
 from release_train_selection_replay import (
     _ReleaseBaseResolver,
     _build_replayed_candidate_prs,
+    _can_bridge_already_replayed_commits,
     _collect_raw_integration_commits,
     _find_already_replayed_shas,
     _resolve_unverified_isolation,
@@ -406,20 +407,22 @@ def _initialize_and_top_up_staging_branch(
     initialize_staging_branch_fn: Callable[..., Any], eject_replay_failures_fn: Callable[..., Any], lock_file: Any = None,
 ) -> Tuple[str, List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Initialize staging branch from verified integrated commits, top up slots on replay ejections, and eject failures."""
-    skipped_bridge = len(verified_integrated) < commit_shas_count or bool(already_replayed_shas)
-    staging_integration_ref = (
-        None if (skipped_bridge or bool(isolated_unverified)) else (cut_sha if partial_batch else integration_ref)
+    run_git = lambda args: subprocess.run(["git", *args], cwd=tmpdir, capture_output=True, text=True, timeout=120)
+    target_ref = cut_sha if partial_batch else integration_ref
+    can_bridge_replayed = _can_bridge_already_replayed_commits(
+        run_git, main_sha, target_ref,
+        already_replayed_shas=already_replayed_shas, verified_count=len(verified_integrated),
+        commit_shas_count=commit_shas_count, isolated_unverified=isolated_unverified,
+        unverified_integrated=unverified_integrated,
     )
-    init_kwargs: Dict[str, Any] = {
-        "integration_ref": staging_integration_ref,
-        "has_unverified": bool(unverified_integrated or isolated_unverified),
-    }
+    skipped_bridge = len(verified_integrated) < commit_shas_count or (bool(already_replayed_shas) and not can_bridge_replayed)
+    staging_integration_ref = None if (skipped_bridge or bool(isolated_unverified)) else target_ref
+    init_kwargs: Dict[str, Any] = {"integration_ref": staging_integration_ref, "has_unverified": bool(unverified_integrated or isolated_unverified)}
     try:
         if "convergence_ref" in inspect.signature(initialize_staging_branch_fn).parameters:
             init_kwargs["convergence_ref"] = integration_ref
     except (TypeError, ValueError):
         pass
-    run_git = lambda args: subprocess.run(["git", *args], cwd=tmpdir, capture_output=True, text=True, timeout=120)
     integration_base_sha, replayed_integrated, replay_ejections = initialize_staging_branch_fn(
         staging_branch, main_sha, verified_integrated, run_git, **init_kwargs,
     )

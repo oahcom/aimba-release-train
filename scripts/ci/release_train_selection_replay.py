@@ -553,3 +553,30 @@ def _top_up_replayed_slots(
     if getattr(head, "returncode", 1) != 0:
         raise RuntimeError("Could not resolve staging HEAD after replay top-up")
     return str(head.stdout).strip()
+
+
+def _can_bridge_already_replayed_commits(
+    run_git: Callable[[Sequence[str]], Any],
+    main_sha: str,
+    target_ref: Optional[str],
+    *,
+    already_replayed_shas: set[str],
+    verified_count: int,
+    commit_shas_count: int,
+    isolated_unverified: Sequence[Any],
+    unverified_integrated: Sequence[Any],
+) -> bool:
+    """Allow fast-forward staging bridge when main_sha is an ancestor of target_ref and all pending commits verified."""
+    if (
+        not already_replayed_shas
+        or not target_ref
+        or verified_count != commit_shas_count
+        or isolated_unverified
+        or unverified_integrated
+    ):
+        return False
+    try:
+        ancestor = run_git(["merge-base", "--is-ancestor", main_sha, str(target_ref)])
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return getattr(ancestor, "returncode", 1) == 0

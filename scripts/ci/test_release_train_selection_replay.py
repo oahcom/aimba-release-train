@@ -397,5 +397,89 @@ class AuditAndReplayIntegrationBranchBareGitTest(unittest.TestCase):
             )
 
 
+    def test_already_replayed_bridge_enabled_only_when_main_is_ancestor_and_all_verified(self) -> None:
+        from release_train_selection import _initialize_and_top_up_staging_branch
+
+        self.harness.git("checkout", "-b", self.harness.today)
+        c1 = self.harness.commit("a.txt", "alpha\n", "feat: alpha (#701)")
+        c2 = self.harness.commit("b.txt", "beta\n", "feat: beta (#702)")
+        self.harness.git("push", "origin", self.harness.today)
+        self.harness.git("checkout", "main")
+
+        gh = _LocalGitGH(self.harness.work, {})
+        captured: List[Optional[str]] = []
+
+        def _capture_init(staging_branch, main_sha, verified, _run_git, *, integration_ref=None, has_unverified=False, convergence_ref=None):
+            captured.append(integration_ref)
+            return str(integration_ref or main_sha), [dict(item) for item in verified], []
+
+        verified_items = [{"commit": {"sha": c2, "subject": "feat: beta (#702)"}, "pr_number": 702, "pr_meta": {"number": 702}}]
+
+        # Positive: already_replayed_shas non-empty, main_sha is ancestor of today, all verified, no unverified/isolated
+        _initialize_and_top_up_staging_branch(
+            gh, str(self.harness.work), self.harness.main_sha, self.harness.today,
+            "release-staging/test", f"refs/heads/{self.harness.today}",
+            cut_sha=None, partial_batch=False, raw_commit_shas=[c1, c2],
+            already_replayed_shas={c1}, commit_shas_count=1,
+            verified_integrated=verified_items, unverified_integrated=[], isolated_unverified=[],
+            effective_max=0, isolate_unverified=False, ejected=[], batch_state={},
+            run_audit_fn=lambda _s: ([], []), initialize_staging_branch_fn=_capture_init,
+            eject_replay_failures_fn=lambda *_a, **_kw: None,
+        )
+        self.assertEqual(captured[-1], f"refs/heads/{self.harness.today}")
+
+        # Positive (partial_batch): uses cut_sha when main_sha is ancestor of cut_sha
+        _initialize_and_top_up_staging_branch(
+            gh, str(self.harness.work), self.harness.main_sha, self.harness.today,
+            "release-staging/test", f"refs/heads/{self.harness.today}",
+            cut_sha=c2, partial_batch=True, raw_commit_shas=[c1, c2],
+            already_replayed_shas={c1}, commit_shas_count=1,
+            verified_integrated=verified_items, unverified_integrated=[], isolated_unverified=[],
+            effective_max=1, isolate_unverified=False, ejected=[], batch_state={},
+            run_audit_fn=lambda _s: ([], []), initialize_staging_branch_fn=_capture_init,
+            eject_replay_failures_fn=lambda *_a, **_kw: None,
+        )
+        self.assertEqual(captured[-1], c2)
+
+        # Negative 1: unverified_integrated or isolated_unverified present -> staging_integration_ref is None
+        _initialize_and_top_up_staging_branch(
+            gh, str(self.harness.work), self.harness.main_sha, self.harness.today,
+            "release-staging/test", f"refs/heads/{self.harness.today}",
+            cut_sha=None, partial_batch=False, raw_commit_shas=[c1, c2],
+            already_replayed_shas={c1}, commit_shas_count=1,
+            verified_integrated=verified_items, unverified_integrated=[{"commit": c2}], isolated_unverified=[],
+            effective_max=0, isolate_unverified=False, ejected=[], batch_state={},
+            run_audit_fn=lambda _s: ([], []), initialize_staging_branch_fn=_capture_init,
+            eject_replay_failures_fn=lambda *_a, **_kw: None,
+        )
+        self.assertIsNone(captured[-1])
+
+        _initialize_and_top_up_staging_branch(
+            gh, str(self.harness.work), self.harness.main_sha, self.harness.today,
+            "release-staging/test", f"refs/heads/{self.harness.today}",
+            cut_sha=None, partial_batch=False, raw_commit_shas=[c1, c2],
+            already_replayed_shas={c1}, commit_shas_count=1,
+            verified_integrated=verified_items, unverified_integrated=[], isolated_unverified=[{"commit": c2}],
+            effective_max=0, isolate_unverified=True, ejected=[], batch_state={},
+            run_audit_fn=lambda _s: ([], []), initialize_staging_branch_fn=_capture_init,
+            eject_replay_failures_fn=lambda *_a, **_kw: None,
+        )
+        self.assertIsNone(captured[-1])
+
+        # Negative 2: main_sha diverged (not an ancestor of integration_ref) -> staging_integration_ref is None
+        self.harness.git("cherry-pick", "-x", c1)
+        diverged_main = self.harness.git("rev-parse", "HEAD")
+        _initialize_and_top_up_staging_branch(
+            gh, str(self.harness.work), diverged_main, self.harness.today,
+            "release-staging/test", f"refs/heads/{self.harness.today}",
+            cut_sha=None, partial_batch=False, raw_commit_shas=[c1, c2],
+            already_replayed_shas={c1}, commit_shas_count=1,
+            verified_integrated=verified_items, unverified_integrated=[], isolated_unverified=[],
+            effective_max=0, isolate_unverified=False, ejected=[], batch_state={},
+            run_audit_fn=lambda _s: ([], []), initialize_staging_branch_fn=_capture_init,
+            eject_replay_failures_fn=lambda *_a, **_kw: None,
+        )
+        self.assertIsNone(captured[-1])
+
 if __name__ == "__main__":
     unittest.main()
