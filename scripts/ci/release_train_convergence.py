@@ -172,3 +172,45 @@ def check_convergence_guardrails(
     if decision.action == "revert" and _REVERT_SUBJECT_RE.search(str(target_subject or "").strip()):
         return False, "refusing_recursive_auto_revert_of_revert_commit"
     return True, "ok"
+
+
+def bundle_attested_convergence_pairs(
+    batch_verified: Sequence[Mapping[str, Any]],
+    extra_verified: Sequence[Mapping[str, Any]] = (),
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Ensure every retroactively attested commit A is bundled atomically with its attestor B.
+
+    Returns (bundled_batch, deferred_orphans):
+    - If A has `attested_by_pr == B` and B is already in `batch_verified`, keep both.
+    - If B is in `extra_verified`, pull B into the same batch so (A, B) promote atomically.
+    - If B is missing from both, defer A out of the batch (Fail-Closed).
+    """
+    batch_by_pr = {
+        int(item["pr_number"]): dict(item)
+        for item in batch_verified
+        if isinstance(item.get("pr_number"), int) and item["pr_number"] > 0
+    }
+    extra_by_pr = {
+        int(item["pr_number"]): dict(item)
+        for item in extra_verified
+        if isinstance(item.get("pr_number"), int) and item["pr_number"] > 0
+    }
+    kept: List[Dict[str, Any]] = []
+    deferred: List[Dict[str, Any]] = []
+    pulled_prs: List[int] = []
+    for item in batch_verified:
+        attestor_pr = item.get("attested_by_pr")
+        if not isinstance(attestor_pr, int) or isinstance(attestor_pr, bool) or attestor_pr <= 0:
+            kept.append(dict(item))
+            continue
+        if attestor_pr in batch_by_pr:
+            kept.append(dict(item))
+        elif attestor_pr in extra_by_pr:
+            kept.append(dict(item))
+            if attestor_pr not in pulled_prs:
+                pulled_prs.append(attestor_pr)
+        else:
+            deferred.append(dict(item))
+    for pr_num in pulled_prs:
+        kept.append(extra_by_pr[pr_num])
+    return kept, deferred
