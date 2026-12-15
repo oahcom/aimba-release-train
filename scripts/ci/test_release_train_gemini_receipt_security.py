@@ -16,7 +16,7 @@ if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
 import release_train_evidence as rte
-import release_train_receipt_ledger as gpr
+import release_train_gemini_pr_receipts as gpr
 import release_train_receipt_ledger as gr
 import publish_review_evidence as pub
 import release_train_pr_gate as pr_gate
@@ -352,20 +352,20 @@ class TestGeminiReceiptSecurityRegressions(unittest.TestCase):
             symlink_key.symlink_to(key_600)
 
             # 1. Symlink rejected via O_NOFOLLOW (Fail-Closed)
-            key, reason = gpr.load_gemini_receipt_hmac_key(symlink_key)
+            key, reason = gr.load_gemini_receipt_hmac_key(symlink_key)
             self.assertIsNone(key)
             self.assertIn("HMAC key unavailable", reason)
 
             # 2. Real current-euid 0400/0600 keys succeed and preserve 0x20/0x09/0x0a verbatim
             for key_path in (key_400, key_600):
                 with self.subTest(path=key_path.name):
-                    loaded, status = gpr.load_gemini_receipt_hmac_key(key_path)
+                    loaded, status = gr.load_gemini_receipt_hmac_key(key_path)
                     self.assertEqual(loaded, secret)
                     self.assertEqual(status, "ok")
 
             # 3. Real current-euid 0440 key is rejected when running as non-root
             if os.geteuid() != 0:
-                loaded_440, reason_440 = gpr.load_gemini_receipt_hmac_key(key_440)
+                loaded_440, reason_440 = gr.load_gemini_receipt_hmac_key(key_440)
                 self.assertIsNone(loaded_440)
                 self.assertIn("0400 or 0600", reason_440)
 
@@ -393,7 +393,7 @@ class TestGeminiReceiptSecurityRegressions(unittest.TestCase):
             ]
             for label, st, euid, egid, expected_ok in matrix:
                 with self.subTest(case=label):
-                    ok, _msg = gpr._validate_hmac_key_stat(st, key_600, euid=euid, egid=egid)
+                    ok, _msg = gr._validate_hmac_key_stat(st, key_600, euid=euid, egid=egid)
                     self.assertIs(ok, expected_ok)
 
             # 5. Supplementary groups contract for root-owned shared 0440 key
@@ -405,7 +405,7 @@ class TestGeminiReceiptSecurityRegressions(unittest.TestCase):
             ]
             for label, st, supp_gids, expected_ok in supp_matrix:
                 with self.subTest(case=label):
-                    ok, _msg = gpr._validate_hmac_key_stat(
+                    ok, _msg = gr._validate_hmac_key_stat(
                         st, key_600, euid=1000, egid=1000, supplementary_gids=supp_gids,
                     )
                     self.assertIs(ok, expected_ok)
@@ -413,9 +413,9 @@ class TestGeminiReceiptSecurityRegressions(unittest.TestCase):
             # 6. load_gemini_receipt_hmac_key forwards os.getgroups() into _validate_hmac_key_stat
             with mock.patch("release_train_receipt_ledger.os.getgroups", return_value=[2000, 3000]), \
                  mock.patch.object(
-                     gpr, "_validate_hmac_key_stat", wraps=gpr._validate_hmac_key_stat,
+                     gr, "_validate_hmac_key_stat", wraps=gr._validate_hmac_key_stat,
                  ) as spy_validate:
-                loaded_supp, status_supp = gpr.load_gemini_receipt_hmac_key(key_600)
+                loaded_supp, status_supp = gr.load_gemini_receipt_hmac_key(key_600)
                 self.assertEqual(loaded_supp, secret)
                 self.assertEqual(status_supp, "ok")
                 self.assertEqual(
@@ -425,10 +425,10 @@ class TestGeminiReceiptSecurityRegressions(unittest.TestCase):
     def test_repo_slug_rejects_leading_dot_dash_and_double_dot(self) -> None:
         for bad_repo in (".evil/-repo", "-evil/repo", "evil/.repo", "evil/repo.", "a..b/c..d", "owner/a..b"):
             with self.subTest(bad_repo=bad_repo):
-                self.assertIsNone(gpr._validate_repo_slug(bad_repo))
+                self.assertIsNone(gr._validate_repo_slug(bad_repo))
                 with self.assertRaises(pub.PublishEvidenceError):
                     pub.validate_repo_name(bad_repo)
-        self.assertEqual(gpr._validate_repo_slug("oahcom/aimba-release-train"), "oahcom/aimba-release-train")
+        self.assertEqual(gr._validate_repo_slug("oahcom/aimba-release-train"), "oahcom/aimba-release-train")
 
     def test_publish_review_evidence_rejects_supersedes_commits_on_gemini_slots(self) -> None:
         sup = ("b" * 40,)
@@ -475,7 +475,7 @@ class TestGeminiReceiptSecurityRegressions(unittest.TestCase):
             fifo_path = Path(td) / "hmac.fifo"
             os.mkfifo(fifo_path, 0o600)
             os.chmod(fifo_path, 0o600)
-            key, reason = gpr.load_gemini_receipt_hmac_key(fifo_path)
+            key, reason = gr.load_gemini_receipt_hmac_key(fifo_path)
             self.assertIsNone(key)
             self.assertIn("regular file", reason)
 
@@ -483,7 +483,7 @@ class TestGeminiReceiptSecurityRegressions(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             dir_path = Path(td) / "hmac-dir"
             dir_path.mkdir(mode=0o700)
-            key, reason = gpr.load_gemini_receipt_hmac_key(dir_path)
+            key, reason = gr.load_gemini_receipt_hmac_key(dir_path)
             self.assertIsNone(key)
             self.assertIn("regular file", reason)
 
@@ -491,11 +491,11 @@ class TestGeminiReceiptSecurityRegressions(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             oversized = root / "oversized.key"
-            oversized.write_bytes(b"k" * (gpr._MAX_HMAC_KEY_FILE_BYTES + 1))
+            oversized.write_bytes(b"k" * (gr._MAX_HMAC_KEY_FILE_BYTES + 1))
             os.chmod(oversized, 0o600)
 
             # 1. Rejected before read via st_size check
-            key, reason = gpr.load_gemini_receipt_hmac_key(oversized)
+            key, reason = gr.load_gemini_receipt_hmac_key(oversized)
             self.assertIsNone(key)
             self.assertIn("exceeds maximum size", reason)
 
@@ -520,7 +520,7 @@ class TestGeminiReceiptSecurityRegressions(unittest.TestCase):
                 )
 
             with mock.patch("release_train_receipt_ledger.os.fstat", side_effect=_fstat_small_size):
-                key_stream, reason_stream = gpr.load_gemini_receipt_hmac_key(oversized)
+                key_stream, reason_stream = gr.load_gemini_receipt_hmac_key(oversized)
             self.assertIsNone(key_stream)
             self.assertIn("exceeds maximum size", reason_stream)
 

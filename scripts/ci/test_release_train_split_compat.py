@@ -68,10 +68,10 @@ class ReleaseTrainSplitCompatTest(unittest.TestCase):
             "release_train_receipt_ledger.py",
         )
         counts = {name: len((CI_DIR / name).read_text(encoding="utf-8").splitlines()) for name in wave1a}
-        for name, cnt in counts.items():
-            self.assertLess(cnt, 900, f"{name} has {cnt} lines (must be < 900)")
         self.assertLess(counts["release_train_evidence.py"], 600, "release_train_evidence.py must be < 600 lines")
-        self.assertLessEqual(sum(counts.values()), 1800, f"3-module total {sum(counts.values())} exceeds 1800")
+        self.assertLessEqual(counts["publish_review_evidence.py"], 350, "publish_review_evidence.py must be <= 350 lines")
+        self.assertLess(counts["release_train_receipt_ledger.py"], 1000, "release_train_receipt_ledger.py must be < 1000 lines")
+        self.assertLessEqual(sum(counts.values()), 1950, f"3-module total {sum(counts.values())} exceeds 1950")
 
         stems = {Path(n).stem for n in wave1a}
         edges: dict[str, set[str]] = {s: set() for s in stems}

@@ -72,7 +72,10 @@ def render_evidence_comment(payload: Dict[str, Any], *, repo: str, pr_number: in
     _assert_no_backticked_session_ids(rendered, payload)
     return rendered
 
-def _validate_gemini_slot_inputs(*, role: str, sid: str, prompt_text: Optional[str], reply_text: Optional[str], clean_sha: str, pr_number: int, repo: str, integration_commit_sha: Optional[str] = None) -> Tuple[Optional[Dict[str, str]], str]:
+def _validate_gemini_slot_inputs(
+    *, role: str, sid: str, prompt_text: Optional[str], reply_text: Optional[str],
+    clean_sha: str, pr_number: int, repo: str, integration_commit_sha: Optional[str] = None,
+) -> Tuple[Optional[Dict[str, str]], str]:
     if not isinstance(prompt_text, str) or not prompt_text.strip():
         return None, f"{role}_prompt must be a non-empty string"
     if not isinstance(reply_text, str) or not reply_text.strip():
@@ -133,10 +136,16 @@ def _collect_review_evidence_slots(
         for role, sid, prov in (("reviewer_1", rev1, reviewer_1_provider), ("reviewer_2", rev2, reviewer_2_provider)):
             if is_gemini_review_provider(prov):
                 assert pr_number is not None and repo is not None
-                rec, reason = _validate_gemini_slot_inputs(role=role, sid=sid, prompt_text=prompts_in[role], reply_text=replies_in[role], clean_sha=clean_sha, pr_number=pr_number, repo=repo, integration_commit_sha=integration_commit_sha)
+                rec, reason = _validate_gemini_slot_inputs(
+                    role=role, sid=sid, prompt_text=prompts_in[role], reply_text=replies_in[role],
+                    clean_sha=clean_sha, pr_number=pr_number, repo=repo, integration_commit_sha=integration_commit_sha,
+                )
             else:
                 assert con is not None and db_path is not None
-                rec, reason = extract_reviewer_receipt_from_sqlite(con, db_path, role=role, sid=sid, head_sha=clean_sha, pr_number=pr_number, repo=repo, supersedes_commits=sup_list, integration_commit_sha=integration_commit_sha)
+                rec, reason = extract_reviewer_receipt_from_sqlite(
+                    con, db_path, role=role, sid=sid, head_sha=clean_sha, pr_number=pr_number,
+                    repo=repo, supersedes_commits=sup_list, integration_commit_sha=integration_commit_sha,
+                )
             if rec is None:
                 return None, reason
             receipts[role] = rec
@@ -162,14 +171,33 @@ def _collect_review_evidence_slots(
         payload["supersedes_commits"] = list(sup_list)
     return payload, "ok"
 
-def collect_canonical_review_evidence(db_path: Path, *, head_sha: str, worker_session: str, reviewer_1: str, reviewer_2: str, pr_number: Optional[int] = None, repo: Optional[str] = None, supersedes_commits: Sequence[str] = (), integration_commit_sha: Optional[str] = None) -> Tuple[Optional[Dict[str, Any]], str]:
-    return _collect_review_evidence_slots(db_path, head_sha=head_sha, worker_session=worker_session, reviewer_1=reviewer_1, reviewer_2=reviewer_2, pr_number=pr_number, repo=repo, reviewer_1_provider="chatgpt", reviewer_2_provider="chatgpt", supersedes_commits=supersedes_commits, integration_commit_sha=integration_commit_sha)
+def collect_canonical_review_evidence(
+    db_path: Path, *, head_sha: str, worker_session: str, reviewer_1: str, reviewer_2: str,
+    pr_number: Optional[int] = None, repo: Optional[str] = None,
+    supersedes_commits: Sequence[str] = (), integration_commit_sha: Optional[str] = None,
+) -> Tuple[Optional[Dict[str, Any]], str]:
+    return _collect_review_evidence_slots(
+        db_path, head_sha=head_sha, worker_session=worker_session, reviewer_1=reviewer_1, reviewer_2=reviewer_2,
+        pr_number=pr_number, repo=repo, reviewer_1_provider="chatgpt", reviewer_2_provider="chatgpt",
+        supersedes_commits=supersedes_commits, integration_commit_sha=integration_commit_sha,
+    )
 
-def collect_gemini_review_evidence(*, head_sha: str, worker_session: str, reviewer_1: str, reviewer_2: str, reviewer_1_prompt: str, reviewer_1_reply: str, reviewer_2_prompt: str, reviewer_2_reply: str, repo: str, pr_number: int, review_provider: str = "gemini", supersedes_commits: Sequence[str] = (), integration_commit_sha: Optional[str] = None) -> Tuple[Optional[Dict[str, Any]], str]:
+def collect_gemini_review_evidence(
+    *, head_sha: str, worker_session: str, reviewer_1: str, reviewer_2: str,
+    reviewer_1_prompt: str, reviewer_1_reply: str, reviewer_2_prompt: str, reviewer_2_reply: str,
+    repo: str, pr_number: int, review_provider: str = "gemini",
+    supersedes_commits: Sequence[str] = (), integration_commit_sha: Optional[str] = None,
+) -> Tuple[Optional[Dict[str, Any]], str]:
     norm_p, prov_err = normalize_review_provider(review_provider)
     if norm_p is None or not is_gemini_review_provider(norm_p):
         return None, prov_err if norm_p is None else f"review_provider must be gemini or gemini-subagent, got {review_provider!r}"
-    return _collect_review_evidence_slots(None, head_sha=head_sha, worker_session=worker_session, reviewer_1=reviewer_1, reviewer_2=reviewer_2, pr_number=pr_number, repo=repo, reviewer_1_provider=norm_p, reviewer_2_provider=norm_p, review_provider=norm_p, reviewer_1_prompt=reviewer_1_prompt, reviewer_1_reply=reviewer_1_reply, reviewer_2_prompt=reviewer_2_prompt, reviewer_2_reply=reviewer_2_reply, supersedes_commits=supersedes_commits, integration_commit_sha=integration_commit_sha)
+    return _collect_review_evidence_slots(
+        None, head_sha=head_sha, worker_session=worker_session, reviewer_1=reviewer_1, reviewer_2=reviewer_2,
+        pr_number=pr_number, repo=repo, reviewer_1_provider=norm_p, reviewer_2_provider=norm_p,
+        review_provider=norm_p, reviewer_1_prompt=reviewer_1_prompt, reviewer_1_reply=reviewer_1_reply,
+        reviewer_2_prompt=reviewer_2_prompt, reviewer_2_reply=reviewer_2_reply,
+        supersedes_commits=supersedes_commits, integration_commit_sha=integration_commit_sha,
+    )
 
 def build_and_verify_evidence_comment(
     *, db_path: Path, repo: str, pr_number: int, head_sha: str, worker_session: str, reviewer_1: str, reviewer_2: str,
@@ -202,7 +230,12 @@ def build_and_verify_evidence_comment(
         if reviewer_2_provider is not None:
             payload["reviewer_2_provider"] = prov2
     comment_body = render_evidence_comment(payload, repo=clean_repo, pr_number=pr_number)
-    ok, verify_reason = verify_review_evidence([comment_body], clean_sha, session_verifier=make_sqlite_session_verifier(db_path, repo=clean_repo), pr_number=pr_number, repo=clean_repo, integration_commit_sha=clean_int, min_schema_version=LATEST_EVIDENCE_SCHEMA_VERSION)
+    ok, verify_reason = verify_review_evidence(
+        [comment_body], clean_sha,
+        session_verifier=make_sqlite_session_verifier(db_path, repo=clean_repo),
+        pr_number=pr_number, repo=clean_repo, integration_commit_sha=clean_int,
+        min_schema_version=LATEST_EVIDENCE_SCHEMA_VERSION,
+    )
     if not ok:
         raise PublishEvidenceError(f"local self-check verify_review_evidence failed: {verify_reason}")
     return payload, comment_body
@@ -213,10 +246,20 @@ def post_pr_comment(repo: str, pr_number: int, comment_body: str) -> str:
         raise PublishEvidenceError(f"gh pr comment failed (rc={proc.returncode}): {(proc.stderr or proc.stdout or '').strip()}")
     return proc.stdout.strip()
 
-def publish_review_evidence(*, db_path: Path, repo: str, pr_number: int, head_sha: Optional[str], repo_dir: str = ".", dry_run: bool = False, post_comment_fn: Callable[[str, int, str], str] = post_pr_comment, **kwargs: Any) -> Dict[str, Any]:
+def publish_review_evidence(
+    *, db_path: Path, repo: str, pr_number: int, head_sha: Optional[str],
+    repo_dir: str = ".", dry_run: bool = False,
+    post_comment_fn: Callable[[str, int, str], str] = post_pr_comment, **kwargs: Any,
+) -> Dict[str, Any]:
     resolved_sha, clean_repo = resolve_head_sha(head_sha, repo_dir=repo_dir), validate_repo_name(repo)
     payload, comment_body = build_and_verify_evidence_comment(db_path=db_path, repo=clean_repo, pr_number=pr_number, head_sha=resolved_sha, **kwargs)
-    return {"ok": True, "dry_run": dry_run, "repo": clean_repo, "pr_number": pr_number, "head_sha": resolved_sha, "schema_version": LATEST_EVIDENCE_SCHEMA_VERSION, "published": not dry_run, "comment_url": "" if dry_run else post_comment_fn(clean_repo, pr_number, comment_body), "payload": payload, "comment_body": comment_body}
+    return {
+        "ok": True, "dry_run": dry_run, "repo": clean_repo, "pr_number": pr_number,
+        "head_sha": resolved_sha, "schema_version": LATEST_EVIDENCE_SCHEMA_VERSION,
+        "published": not dry_run,
+        "comment_url": "" if dry_run else post_comment_fn(clean_repo, pr_number, comment_body),
+        "payload": payload, "comment_body": comment_body,
+    }
 
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Generate, locally self-verify, and publish canonical 11-field AIMBA_REVIEW_EVIDENCE.")
@@ -224,7 +267,8 @@ def _build_parser() -> argparse.ArgumentParser:
         ("--repo", {"required": True}), ("--pr", {"type": int, "required": True, "dest": "pr_number"}), ("--head-sha", {"default": None}),
         ("--repo-dir", {"default": "."}), ("--worker-session", {"required": True}), ("--reviewer-1", {"required": True}), ("--reviewer-2", {"required": True}),
         ("--review-provider", {"default": None}), ("--reviewer-1-provider", {"default": None}), ("--reviewer-2-provider", {"default": None}),
-        ("--reviewer-1-prompt-file", {"default": None}), ("--reviewer-1-reply-file", {"default": None}), ("--reviewer-2-prompt-file", {"default": None}), ("--reviewer-2-reply-file", {"default": None}),
+        ("--reviewer-1-prompt-file", {"default": None}), ("--reviewer-1-reply-file", {"default": None}),
+        ("--reviewer-2-prompt-file", {"default": None}), ("--reviewer-2-reply-file", {"default": None}),
         ("--session-db", {"default": DEFAULT_SESSION_DB}), ("--supersedes-commit", {"action": "append", "default": [], "dest": "supersedes_commits"}),
         ("--integration-commit-sha", {"default": None}), ("--dry-run", {"action": "store_true"}), ("--json", {"action": "store_true", "dest": "as_json"}),
     ):

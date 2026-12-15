@@ -37,7 +37,10 @@ DEFAULT_SESSION_DB = "/var/lib/so-mcp/work-items.sqlite3"
 EVIDENCE_SCHEMA_V1, EVIDENCE_SCHEMA_V2, LATEST_EVIDENCE_SCHEMA_VERSION = 1, 2, 2
 DEFAULT_SCHEMA_V2_CUTOFF_UTC, SCHEMA_CUTOFF_ENV_VAR = "2026-12-10T06:00:00Z", "AIMBA_EVIDENCE_SCHEMA_V2_CUTOFF"
 MIN_GIT_VERSION_FOR_MERGE_TREE = (2, 40)
-CANONICAL_EVIDENCE_FIELDS: Tuple[str, ...] = ("head_sha", "worker_session", "reviewer_1", "reviewer_2", "verdict", "reviewer_1_prompt_sha256", "reviewer_2_prompt_sha256", "reviewer_1_reply", "reviewer_2_reply")
+CANONICAL_EVIDENCE_FIELDS: Tuple[str, ...] = (
+    "head_sha", "worker_session", "reviewer_1", "reviewer_2", "verdict",
+    "reviewer_1_prompt_sha256", "reviewer_2_prompt_sha256", "reviewer_1_reply", "reviewer_2_reply",
+)
 REVIEW_EVIDENCE_RE = re.compile(r"<!--\s*AIMBA_REVIEW_EVIDENCE:\s*(\{.*?\})\s*-->")
 _MULTILINE_MARKER_RE = re.compile(r"<!--\s*AIMBA_REVIEW_EVIDENCE:\s*(\{.*?\})\s*-->", re.S)
 _HTML_TAG_RE, _ATX_HEADING_RE = re.compile(r"<[^>]+>"), re.compile(r"^\s*(#{1,6})\s+(.*?)\s*#*\s*$")
@@ -74,7 +77,10 @@ def get_schema_version_cutoffs(rule_cutoffs: Optional[Mapping[int, str]] = None)
         parsed[ver] = _parse_utc_timestamp(raw_ts)
     return parsed
 
-def resolve_required_schema_version(*, commit_timestamp: Optional[str] = None, min_schema_version: Optional[int] = None, rule_cutoffs: Optional[Mapping[int, str]] = None) -> Tuple[Optional[int], Optional[str]]:
+def resolve_required_schema_version(
+    *, commit_timestamp: Optional[str] = None, min_schema_version: Optional[int] = None,
+    rule_cutoffs: Optional[Mapping[int, str]] = None,
+) -> Tuple[Optional[int], Optional[str]]:
     floor_ver, cutoff_ver = EVIDENCE_SCHEMA_V1, EVIDENCE_SCHEMA_V1
     if min_schema_version is not None:
         if isinstance(min_schema_version, bool) or not isinstance(min_schema_version, int) or not (EVIDENCE_SCHEMA_V1 <= min_schema_version <= LATEST_EVIDENCE_SCHEMA_VERSION):
@@ -205,7 +211,12 @@ def _has_global_conflict(verdict_block: str) -> bool:
                 continue
             if tok == "rejected" and not _VERDICT_KEY_PREFIX_RE.search(prefix):
                 suffix, line_prefix = verdict_block[m.end():m.end() + 48], prefix.rsplit("\n", 1)[-1]
-                if _DOMAIN_REJECTED_SUFFIX_RE.search(suffix) or (_DOMAIN_REJECTED_FAIL_CLOSED_SUFFIX_RE.search(suffix) and _TECH_INPUT_REJECTED_PREFIX_RE.search(line_prefix) and not _DECISION_SUBJECT_REJECTED_PREFIX_RE.search(line_prefix)):
+                is_tech_fc = (
+                    _DOMAIN_REJECTED_FAIL_CLOSED_SUFFIX_RE.search(suffix)
+                    and _TECH_INPUT_REJECTED_PREFIX_RE.search(line_prefix)
+                    and not _DECISION_SUBJECT_REJECTED_PREFIX_RE.search(line_prefix)
+                )
+                if _DOMAIN_REJECTED_SUFFIX_RE.search(suffix) or is_tech_fc:
                     continue
         return True
     return False
@@ -217,7 +228,12 @@ def _section_has_verdict_line(lines: Sequence[str]) -> bool:
         if not (plain := _HTML_TAG_RE.sub("", raw).strip()):
             continue
         kv, sm = _VERDICT_KV_LINE_RE.match(plain), _NARRATIVE_SUMMARY_KV_LINE_RE.match(plain)
-        if (kv and kv.group(1).strip("*_ \t")) or _normalize_verdict_value(plain).upper() in _STANDALONE_VERDICT_TOKENS or (sm and (_LEADING_VERDICT_TOKEN_RE.match(_normalize_verdict_value(sm.group(1))) or _GLOBAL_CONFLICT_RE.search(sm.group(1)))):
+        has_kv = bool(kv and kv.group(1).strip("*_ \t"))
+        has_standalone = _normalize_verdict_value(plain).upper() in _STANDALONE_VERDICT_TOKENS
+        has_summary = bool(
+            sm and (_LEADING_VERDICT_TOKEN_RE.match(_normalize_verdict_value(sm.group(1))) or _GLOBAL_CONFLICT_RE.search(sm.group(1)))
+        )
+        if has_kv or has_standalone or has_summary:
             return True
     return False
 
@@ -276,91 +292,47 @@ def parse_strict_final_verdict(reply_text: str) -> Tuple[bool, str]:
     return True, "ok"
 
 def extract_reviewer_receipt_from_sqlite(
-    con: sqlite3.Connection, db_path: Path, *, role: str, sid: str, head_sha: str,
-    pr_number: Optional[int] = None, repo: Optional[str] = None, supersedes_commits: Sequence[str] = (),
-    integration_commit_sha: Optional[str] = None, expected_prompt_sha256: str = "", expected_reply_sha256: str = "", inline_reply: str = "",
+    con: sqlite3.Connection, db_path: Path, **kwargs: Any
 ) -> Tuple[Optional[Dict[str, str]], str]:
-    _ = supersedes_commits, integration_commit_sha
-    if not con.execute("SELECT 1 FROM chatgpt_jobs WHERE conversation_id = ? AND operation = 'session.create' AND status = 'succeeded' LIMIT 1", (sid,)).fetchone():
-        return None, f"{role} {sid} lacks cold-start session.create record in so-mcp"
-    send_rows = con.execute("SELECT arguments_json, result_json FROM chatgpt_jobs WHERE conversation_id = ? AND operation = 'session.send' AND status = 'succeeded' ORDER BY rowid DESC", (sid,)).fetchall()
-    if not send_rows:
-        return None, f"{role} {sid} has no succeeded session.send record in so-mcp"
-    prompt_text, res_obj = find_sha_bound_send_turn(send_rows, head_sha)
-    if res_obj is None or prompt_text is None:
-        return None, f"{role} {sid} has no succeeded session.send prompt bound to head {head_sha[:12]}"
-    if not (ok_p := validate_reviewer_prompt_bindings(prompt_text, role=role, sid=sid, pr_number=pr_number, repo=repo))[0]:
-        return None, ok_p[1]
-    actual_p_sha, r_sha, d_err = validate_reviewer_receipt_digests(prompt_text, res_obj, role=role, sid=sid, expected_prompt_sha256=expected_prompt_sha256, expected_reply_sha256=expected_reply_sha256)
-    if actual_p_sha is None or r_sha is None:
-        return None, d_err
-    reply_text, src_or_err = _resolve_verified_raw_reply(db_path=db_path, role=role, sid=sid, expected_sha256=r_sha, res_obj=res_obj, evidence={f"{role}_reply": inline_reply} if inline_reply else {}, con=con)
-    if reply_text is None:
-        return None, src_or_err
-    ok_v, v_err = parse_strict_final_verdict(reply_text)
-    return ({"session_id": sid, "prompt_sha256": actual_p_sha, "reply_sha256": r_sha, "reply": reply_text}, "ok") if ok_v else (None, f"{role} {sid} strict verdict check failed: {v_err}")
+    kwargs.setdefault("strict_verdict_fn", parse_strict_final_verdict)
+    return _ledger.extract_reviewer_receipt_from_sqlite(con, db_path, **kwargs)
 
-def build_session_verifier_evidence(obj: Mapping[str, Any], *, worker: str, rev1: str, rev2: str, pr_number: Optional[int], repo: Optional[str], sup_shas: Sequence[str], integration_commit_sha: Optional[str]) -> Dict[str, Any]:
+def build_session_verifier_evidence(
+    obj: Mapping[str, Any], *, worker: str, rev1: str, rev2: str,
+    pr_number: Optional[int], repo: Optional[str], sup_shas: Sequence[str],
+    integration_commit_sha: Optional[str],
+) -> Dict[str, Any]:
     ev: Dict[str, Any] = {
         "worker_session": worker, "reviewer_1": rev1, "reviewer_2": rev2,
-        "reviewer_1_reply_sha256": _ev_str(obj, "reviewer_1_reply_sha256"), "reviewer_2_reply_sha256": _ev_str(obj, "reviewer_2_reply_sha256"),
-        "reviewer_1_prompt_sha256": _ev_str(obj, "reviewer_1_prompt_sha256"), "reviewer_2_prompt_sha256": _ev_str(obj, "reviewer_2_prompt_sha256"),
-        "reviewer_1_reply": _ev_str(obj, "reviewer_1_reply", strip=False), "reviewer_2_reply": _ev_str(obj, "reviewer_2_reply", strip=False),
-        "pr_number": str(pr_number) if pr_number is not None else "", "repo": repo or "",
-        "supersedes_commits": list(sup_shas or ()), "integration_commit_sha": (integration_commit_sha or "").strip(),
+        "reviewer_1_reply_sha256": _ev_str(obj, "reviewer_1_reply_sha256"),
+        "reviewer_2_reply_sha256": _ev_str(obj, "reviewer_2_reply_sha256"),
+        "reviewer_1_prompt_sha256": _ev_str(obj, "reviewer_1_prompt_sha256"),
+        "reviewer_2_prompt_sha256": _ev_str(obj, "reviewer_2_prompt_sha256"),
+        "reviewer_1_reply": _ev_str(obj, "reviewer_1_reply", strip=False),
+        "reviewer_2_reply": _ev_str(obj, "reviewer_2_reply", strip=False),
+        "pr_number": str(pr_number) if pr_number is not None else "",
+        "repo": repo or "", "supersedes_commits": list(sup_shas or ()),
+        "integration_commit_sha": (integration_commit_sha or "").strip(),
     }
     for key in ("head_sha", "verdict", "review_provider", "reviewer_1_provider", "reviewer_2_provider"):
         if key in obj and obj.get(key) is not None:
             ev[key] = _ev_str(obj, key)
     return ev
 
-def verify_review_sessions_with_providers(evidence: Mapping[str, Any], head_sha: str, *, db_path: Path, repo: Optional[str], extract_sqlite_fn: Any = extract_reviewer_receipt_from_sqlite, strict_verdict_fn: Any = parse_strict_final_verdict) -> Tuple[bool, str]:
-    worker, rev1, rev2 = (str(evidence.get(k) or "") for k in ("worker_session", "reviewer_1", "reviewer_2"))
-    norm_p, prov1, prov2, prov_err = resolve_reviewer_providers(evidence.get("review_provider"), evidence.get("reviewer_1_provider"), evidence.get("reviewer_2_provider"))
-    if norm_p is None:
-        return False, prov_err
-    ok_ids, id_err, worker_is_uuid = validate_session_ids(worker, rev1, rev2, review_provider=norm_p, reviewer_1_provider=prov1, reviewer_2_provider=prov2)
-    if not ok_ids:
-        return False, id_err
-    g1, g2 = is_gemini_review_provider(prov1), is_gemini_review_provider(prov2)
-    if g1 or g2:
-        clean_head, decl_sha, decl_v = str(head_sha or "").strip().lower(), str(evidence.get("head_sha") or "").strip().lower(), str(evidence.get("verdict") or "").strip().upper()
-        if not HEX40_RE.fullmatch(clean_head):
-            return False, f"gemini review evidence requires full 40-char hex head_sha, got {head_sha!r}"
-        if not decl_sha or decl_sha != clean_head:
-            return False, "gemini review evidence missing required head_sha" if not decl_sha else f"gemini review evidence head_sha {decl_sha[:12]} does not match {clean_head[:12]}"
-        if not decl_v or decl_v != "APPROVE_2X":
-            return False, "gemini review evidence missing required verdict" if not decl_v else f"gemini review verdict is {decl_v!r}, expected APPROVE_2X"
-        r1_d, r2_d = str(evidence.get("reviewer_1_reply_sha256") or "").strip().lower(), str(evidence.get("reviewer_2_reply_sha256") or "").strip().lower()
-        if r1_d and r2_d and r1_d == r2_d:
-            return False, "reviewer_1 and reviewer_2 share identical reply_sha256 (duplicated review output)"
-    if not db_path or not db_path.is_file():
-        return False, f"session provenance DB missing at {db_path}"
-    ev_pr_raw, target_repo, int_sha = str(evidence.get("pr_number") or "").strip(), str(evidence.get("repo") or "").strip() or (repo or "").strip() or None, str(evidence.get("integration_commit_sha") or "").strip() or None
-    pr_num = int(ev_pr_raw) if ev_pr_raw.isdigit() else None
-    con: Optional[sqlite3.Connection] = None
-    try:
-        if worker_is_uuid or not g1 or not g2:
-            con = open_readonly_sqlite(db_path)
-        if worker_is_uuid and con is not None and not con.execute("SELECT 1 FROM chatgpt_jobs WHERE conversation_id = ? AND operation = 'session.send' AND status = 'succeeded' LIMIT 1", (worker,)).fetchone():
-            return False, f"worker_session {worker} has no succeeded execution record in so-mcp"
-        digests: Dict[str, str] = {}
-        for role, sid, is_gem in (("reviewer_1", rev1, g1), ("reviewer_2", rev2, g2)):
-            kw = dict(role=role, sid=sid, head_sha=head_sha, pr_number=pr_num, repo=target_repo, integration_commit_sha=int_sha, expected_prompt_sha256=str(evidence.get(f"{role}_prompt_sha256") or "").strip(), expected_reply_sha256=str(evidence.get(f"{role}_reply_sha256") or "").strip(), inline_reply=str(evidence.get(f"{role}_reply") or ""))
-            receipt, reason = verify_gemini_pr_review_receipt(db_path=db_path, strict_verdict_fn=strict_verdict_fn, prompt_binding_fn=validate_reviewer_prompt_bindings, **kw) if is_gem else extract_sqlite_fn(con, db_path, supersedes_commits=evidence.get("supersedes_commits") or (), **kw)
-            if receipt is None:
-                return False, reason
-            digests[role] = receipt["reply_sha256"]
-        if digests["reviewer_1"] == digests["reviewer_2"]:
-            return False, "reviewer_1 and reviewer_2 share identical reply_sha256 (duplicated review output)"
-    except sqlite3.Error as exc:
-        return False, f"session provenance DB read error: {exc}"
-    finally:
-        if con is not None:
-            con.close()
-    return True, "ok"
+def verify_review_sessions_with_providers(
+    evidence: Mapping[str, Any], head_sha: str, *, db_path: Path, repo: Optional[str],
+    extract_sqlite_fn: Any = extract_reviewer_receipt_from_sqlite,
+    strict_verdict_fn: Any = parse_strict_final_verdict,
+) -> Tuple[bool, str]:
+    return _ledger.verify_review_sessions_with_providers(
+        evidence, head_sha, db_path=db_path, repo=repo,
+        extract_sqlite_fn=extract_sqlite_fn, strict_verdict_fn=strict_verdict_fn,
+    )
 def make_sqlite_session_verifier(db_path: Path, *, repo: Optional[str] = None) -> Callable[[Dict[str, str], str], Tuple[bool, str]]:
-    return lambda evidence, head_sha: verify_review_sessions_with_providers(evidence, head_sha, db_path=db_path, repo=repo, extract_sqlite_fn=extract_reviewer_receipt_from_sqlite, strict_verdict_fn=parse_strict_final_verdict)
+    return lambda evidence, head_sha: verify_review_sessions_with_providers(
+        evidence, head_sha, db_path=db_path, repo=repo,
+        extract_sqlite_fn=extract_reviewer_receipt_from_sqlite, strict_verdict_fn=parse_strict_final_verdict,
+    )
 def _set_marker(out: Optional[Dict[str, Any]], data: Mapping[str, Any]) -> None:
     if out is not None:
         out.clear()
@@ -419,7 +391,11 @@ def verify_review_evidence(
             if not ok_schema:
                 first_failure = first_failure or schema_err; continue
             if session_verifier is not None:
-                ok_s, s_reason = session_verifier(build_session_verifier_evidence(obj, worker=worker, rev1=rev1, rev2=rev2, pr_number=pr_number, repo=repo, sup_shas=(), integration_commit_sha=integration_commit_sha), verify_sha)
+                ev_payload = build_session_verifier_evidence(
+                    obj, worker=worker, rev1=rev1, rev2=rev2, pr_number=pr_number,
+                    repo=repo, sup_shas=(), integration_commit_sha=integration_commit_sha,
+                )
+                ok_s, s_reason = session_verifier(ev_payload, verify_sha)
                 if not ok_s:
                     first_failure = first_failure or f"provenance failed: {s_reason}"; continue
             _set_marker(verified_marker_out, obj)
@@ -487,7 +463,11 @@ def verify_replay_patch_id(commit_sha: str, merge_sha: str, pr_state: str, *, re
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
         return False, f"replay patch verification error: {exc}"
 
-def _invoke_review_verifier(review_verifier: Callable[..., tuple[bool, str]], comments: Sequence[str], sha: str, *, session_verifier: Any, pr_number: int, repo: str, integration_commit_sha: str, commit_timestamp: str | None = None, verified_marker_out: dict[str, Any] | None = None) -> tuple[bool, str]:
+def _invoke_review_verifier(
+    review_verifier: Callable[..., tuple[bool, str]], comments: Sequence[str], sha: str, *,
+    session_verifier: Any, pr_number: int, repo: str, integration_commit_sha: str,
+    commit_timestamp: str | None = None, verified_marker_out: dict[str, Any] | None = None,
+) -> tuple[bool, str]:
     kw: dict[str, Any] = {"session_verifier": session_verifier, "pr_number": pr_number, "repo": repo, "integration_commit_sha": integration_commit_sha}
     try:
         params = inspect.signature(review_verifier).parameters
@@ -502,13 +482,20 @@ def _invoke_review_verifier(review_verifier: Callable[..., tuple[bool, str]], co
 
 def _resolve_evidence_sha(raw_sha: str, repo_dir: str) -> str | None:
     return raw_sha.lower() if HEX40_RE.fullmatch(raw_sha) else (_git_hex40(repo_dir, "rev-parse", "--verify", f"{raw_sha}^{{commit}}") if _HEX_PREFIX_RE.fullmatch(raw_sha) else None)
-def _verify_rebased_candidate(marker: str, raw_sha: str, c_sha: str, rv: Callable[..., tuple[bool, str]], sv: Any, pr_num: int, repo: str, rdir: str, fc: Any, commit_timestamp: str | None, verified_marker_out: dict[str, Any] | None) -> tuple[bool, str]:
+def _verify_rebased_candidate(
+    marker: str, raw_sha: str, c_sha: str, rv: Callable[..., tuple[bool, str]], sv: Any,
+    pr_num: int, repo: str, rdir: str, fc: Any, commit_timestamp: str | None,
+    verified_marker_out: dict[str, Any] | None,
+) -> tuple[bool, str]:
     ev_sha = _resolve_evidence_sha(raw_sha, rdir)
     if not ev_sha:
         return False, f"review evidence commit {raw_sha[:12]} is unavailable or ambiguous"
     local_marker: dict[str, Any] = {}
     try:
-        valid, rr = _invoke_review_verifier(rv, [marker], ev_sha, session_verifier=sv, pr_number=pr_num, repo=repo, integration_commit_sha=c_sha, commit_timestamp=commit_timestamp, verified_marker_out=local_marker)
+        valid, rr = _invoke_review_verifier(
+            rv, [marker], ev_sha, session_verifier=sv, pr_number=pr_num, repo=repo,
+            integration_commit_sha=c_sha, commit_timestamp=commit_timestamp, verified_marker_out=local_marker,
+        )
     except Exception as exc:
         return False, f"review verification error: {exc}"
     if not valid:
@@ -556,7 +543,11 @@ def verify_rebased_review_evidence(
 ) -> tuple[bool, str, str]:
     local_marker: dict[str, Any] = {}
     try:
-        ok, reason = _invoke_review_verifier(review_verifier, [_comment_body(item) for item in (comments or [])], head_sha, session_verifier=session_verifier, pr_number=pr_number, repo=repo, integration_commit_sha=commit_sha, commit_timestamp=commit_timestamp, verified_marker_out=local_marker)
+        ok, reason = _invoke_review_verifier(
+            review_verifier, [_comment_body(item) for item in (comments or [])], head_sha,
+            session_verifier=session_verifier, pr_number=pr_number, repo=repo,
+            integration_commit_sha=commit_sha, commit_timestamp=commit_timestamp, verified_marker_out=local_marker,
+        )
         if ok:
             rev, itg = _ensure_commit(head_sha, repo_dir, fetch_commit), _ensure_commit(commit_sha, repo_dir, fetch_commit)
             if not rev or not itg:
@@ -571,7 +562,10 @@ def verify_rebased_review_evidence(
     except Exception as exc:
         reason = f"head evidence verification error: {exc}"
     cands: list[tuple[str, str]] = []
-    ordered = sorted(enumerate(comments or []), key=lambda p: (next((str(p[1].get(k)) for k in ("createdAt", "created_at", "submittedAt", "updatedAt") if isinstance(p[1], Mapping) and p[1].get(k)), ""), p[0]), reverse=True)
+    def _ts_key(p: tuple[int, Any]) -> tuple[str, int]:
+        ts = next((str(p[1].get(k)) for k in ("createdAt", "created_at", "submittedAt", "updatedAt") if isinstance(p[1], Mapping) and p[1].get(k)), "")
+        return (ts, p[0])
+    ordered = sorted(enumerate(comments or []), key=_ts_key, reverse=True)
     for _, comment in ordered:
         for raw, marker in iter_review_evidence_markers(_comment_body(comment), pattern=_MULTILINE_MARKER_RE):
             raw_sha, seen = str(marker.get("head_sha") or ""), set()
