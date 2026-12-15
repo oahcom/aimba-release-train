@@ -13,7 +13,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import release_train_owner_state as ros
-import release_train_gemini_receipts as rgr
+import release_train_receipt_ledger as rgr
 
 
 def _make_reply(owner: str, sha: str, session_id: str) -> str:

@@ -14,7 +14,7 @@ from unittest import mock
 from scripts.ci import release_approval as ra
 from scripts.ci import release_train_eleven_questions as eq
 from scripts.ci import release_train_evidence as rte
-from scripts.ci import release_train_gemini_receipts as gr
+from scripts.ci import release_train_receipt_ledger as gr
 from scripts.ci import release_train_owner_dispatch as od
 from scripts.ci import release_train_owner_gate_collectors as ogc
 from scripts.ci import release_train_owner_state as ros

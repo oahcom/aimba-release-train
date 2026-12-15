@@ -24,7 +24,7 @@ from _test_owner_rejection_helpers import (
     _init_real_git_fixture,
     _make_integrated_pr,
 )
-from release_train_integration_evidence import _patch_id
+from release_train_evidence import _patch_id
 from release_train_owner_rejection import (
     ReplayConflictError,
     format_integrated_pr_rejection_comment,
@@ -320,7 +320,7 @@ class OwnerRejectionEdgeCaseTests(unittest.TestCase):
             "sys.path.insert(0, 'scripts/ci'); "
             "import release_train_owner_rejection as r; "
             "import release_approval as ra; "
-            "import release_train_gemini_receipts as gr; "
+            "import release_train_receipt_ledger as gr; "
             "import chatgpt_eval_dispatch as ced; "
             "assert callable(r.parse_rejection_scope) and callable(ced.main)"
         )

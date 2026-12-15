@@ -61,6 +61,41 @@ class ReleaseTrainSplitCompatTest(unittest.TestCase):
             if mod not in visited:
                 dfs(mod)
 
+    def test_wave1a_three_module_strict_acyclic_dag_and_line_budgets(self) -> None:
+        wave1a = (
+            "publish_review_evidence.py",
+            "release_train_evidence.py",
+            "release_train_receipt_ledger.py",
+        )
+        counts = {name: len((CI_DIR / name).read_text(encoding="utf-8").splitlines()) for name in wave1a}
+        for name, cnt in counts.items():
+            self.assertLess(cnt, 900, f"{name} has {cnt} lines (must be < 900)")
+        self.assertLess(counts["release_train_evidence.py"], 600, "release_train_evidence.py must be < 600 lines")
+        self.assertLessEqual(sum(counts.values()), 1800, f"3-module total {sum(counts.values())} exceeds 1800")
+
+        stems = {Path(n).stem for n in wave1a}
+        edges: dict[str, set[str]] = {s: set() for s in stems}
+        for name in wave1a:
+            src = Path(name).stem
+            tree = ast.parse((CI_DIR / name).read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        dst = alias.name.split(".")[-1]
+                        if dst in stems and dst != src:
+                            edges[src].add(dst)
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    dst = node.module.split(".")[-1]
+                    if dst in stems and dst != src:
+                        edges[src].add(dst)
+
+        # Strict unidirectional DAG: publish_review_evidence -> release_train_evidence -> release_train_receipt_ledger
+        self.assertEqual(edges["release_train_receipt_ledger"], set(), f"Reverse edge from ledger: {edges}")
+        self.assertFalse(
+            "publish_review_evidence" in edges["release_train_evidence"],
+            f"Reverse edge from evidence to publish: {edges}",
+        )
+
     def test_singleton_guard_both_import_orders(self) -> None:
         repo_root = str(CI_DIR.parent.parent)
         out_pkg_first = subprocess.check_output(

@@ -332,7 +332,7 @@ class ZeroVerifiedContinueQueueBareGitE2ETests(unittest.TestCase):
             ),
             mock.patch.object(rt, "select_eligible_prs", return_value=(list(open_prs), [])),
             mock.patch(
-                "release_train_integration_evidence.verify_rebased_review_evidence",
+                "release_train_evidence.verify_rebased_review_evidence",
                 return_value=(False, "missing reviewer 2 evidence", ""),
             ),
             mock.patch.object(
@@ -421,7 +421,7 @@ class ZeroVerifiedContinueQueueBareGitE2ETests(unittest.TestCase):
                 return (True, "ok", "direct")
             return (False, "missing reviewer 2 evidence", "")
 
-        with mock.patch("release_train_integration_evidence.verify_rebased_review_evidence", side_effect=_selective_evidence):
+        with mock.patch("release_train_evidence.verify_rebased_review_evidence", side_effect=_selective_evidence):
             gh = _RealBareGitTrainGH(self.REPO, self.bare, pr_meta=self.pr_meta, open_prs=[pr706])
             root = Path(self.tmp.name)
             dummy_db = root / "dummy_replay.sqlite3"

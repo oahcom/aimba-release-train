@@ -13,7 +13,7 @@ from pathlib import Path
 
 from scripts.ci import release_train as rt
 from scripts.ci.release_train_integration import audit_integrated_commits
-from scripts.ci.release_train_integration_evidence import (
+from scripts.ci.release_train_evidence import (
     _ensure_commit,
     _resolve_evidence_sha,
     verify_rebased_review_evidence,
@@ -284,7 +284,7 @@ class IntegrationEvidenceContractTests(unittest.TestCase):
         replay = self.git.commit_tree(tree, parent, "replayed commit")
         evidence = mock.Mock(return_value=(True, "valid evidence"))
         with mock.patch(
-            "release_train_integration_evidence.verify_replay_patch_id",
+            "release_train_evidence.verify_replay_patch_id",
             return_value=(True, "verified_via=replay_patch_id"),
         ) as replay_mock:
             verified, rejected = audit_integrated_commits(
@@ -572,7 +572,7 @@ class IntegrationEvidenceContractTests(unittest.TestCase):
 
     def test_ensure_git_supports_merge_tree_base_enforces_minimum_2_40(self) -> None:
         from unittest import mock
-        from scripts.ci import release_train_integration_evidence as ev_mod
+        from scripts.ci import release_train_evidence as ev_mod
 
         for ok_out, expected in (
             ("git version 2.40.0\n", (2, 40)),
@@ -599,7 +599,7 @@ class IntegrationEvidenceContractTests(unittest.TestCase):
 
     def test_verify_rebased_review_evidence_raises_env_error_on_old_git_instead_of_conflict(self) -> None:
         from unittest import mock
-        from scripts.ci import release_train_integration_evidence as ev_mod
+        from scripts.ci import release_train_evidence as ev_mod
 
         reviewed, integrated, _ = self._rebased_pair()
         marker, real_verifier = self.real_session_fixture(reviewed)
@@ -635,7 +635,7 @@ class IntegrationEvidenceContractTests(unittest.TestCase):
         raw = ev.format_review_evidence_marker(p)
         self.assertEqual(list(ev.iter_review_evidence_markers(f"<!-- AIMBA_REVIEW_EVIDENCE: {{bad}} -->\n{raw}")), [(raw, p)])
         self.assertIs(rt._resolve_verified_raw_reply, ev._resolve_verified_raw_reply)
-        for c in ("import scripts.ci.release_train_evidence as a, release_train_evidence as b; assert a is b", *(f"import {x}release_{m}" for m in ("approval", "train_evidence", "train_integration_evidence", "train_owner_rejection") for x in ("scripts.ci.", ""))):
+        for c in ("import scripts.ci.release_train_evidence as a, release_train_evidence as b; assert a is b", *(f"import {x}release_{m}" for m in ("approval", "train_evidence", "train_receipt_ledger", "train_owner_rejection") for x in ("scripts.ci.", ""))):
             subprocess.run([sys.executable, "-c", c], cwd=Path(__file__).resolve().parents[2], env={**os.environ, "PYTHONPATH": ".:scripts/ci"}, check=True)
 
 

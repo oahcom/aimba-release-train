@@ -18,7 +18,7 @@ if str(_CI_DIR) not in sys.path:
     sys.path.insert(0, str(_CI_DIR))
 
 import release_approval as ra
-from release_train_integration_evidence import _patch_id
+from release_train_evidence import _patch_id
 from release_train_owner_rejection import (
     ReplayConflictError,
     isolate_and_replay_remaining_prs,

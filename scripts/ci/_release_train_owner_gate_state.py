@@ -35,7 +35,7 @@ from scripts.ci.release_approval_dispatch import (
     _OWNER_TRANSIENT_ERROR_RE,
     _STRUCTURED_SO_MCP_CODE_RE,
 )
-from scripts.ci.release_train_gemini_receipts import _SAFE_FAILOVER_RUNTIME_RE
+from scripts.ci._release_train_http_deadline import _SAFE_FAILOVER_RUNTIME_RE
 from scripts.ci._release_train_owner_gate_concurrency import (
     DEFAULT_ABORT_SHUTDOWN_GRACE_SECONDS,
     DEFAULT_GH_WRITE_RATE_LIMIT_RETRIES,

@@ -51,7 +51,7 @@ from scripts.ci.release_train_owner_scope import (
 from scripts.ci.release_train_common import VALID_EVAL_PROVIDERS
 from scripts.ci.release_train_eleven_questions import prompt_requires_eleven_questions
 from scripts.ci.release_train_evidence import DEFAULT_SESSION_DB, _owner_prompt_matches
-from scripts.ci.release_train_gemini_receipts import receipts_db_path_for
+from scripts.ci.release_train_receipt_ledger import receipts_db_path_for
 from scripts.ci.release_train_owner_state import (
     find_reusable_owner_approval_in_receipts,
     prompt_core_spec_sha256,

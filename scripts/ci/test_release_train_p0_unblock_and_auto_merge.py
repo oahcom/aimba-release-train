@@ -27,7 +27,7 @@ from scripts.ci import _release_train_owner_gate_concurrency as gate_concurrency
 from scripts.ci import _release_train_pr_owner_gate_gh as gate_gh
 from scripts.ci import _release_train_turbo_helpers as turbo_helpers
 from scripts.ci import release_train_pr_owner_gate as gate
-from scripts.ci.release_train_evidence_schema import sha256_text
+from scripts.ci.release_train_evidence import sha256_text
 from scripts.ci.release_train_selection import BLOCKING_LABELS, READY_LABEL, REQUIRED_CHECKS, REQUIRED_CHECKS_APP_ID
 
 REPO = "oahcom/AiMemoryBrainArchitecture"

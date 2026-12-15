@@ -23,8 +23,9 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(_REPO_ROOT)
 
 from scripts.ci import pr_preflight_cli
+from scripts.ci import _release_train_http_deadline as http_deadline
 from scripts.ci import release_approval as ra
-from scripts.ci import release_train_gemini_receipts as gemini_receipts
+from scripts.ci import release_train_receipt_ledger as gemini_receipts
 from scripts.ci import release_train_owner_scope as owner_scope
 from scripts.ci import release_train_pr_owner_gate as gate
 from scripts.ci.test_pr_owner_gate_bounded_concurrency import (
@@ -720,7 +721,7 @@ class TestPROwnerGateReusableReceipts(unittest.TestCase):
         seen: list[float] = []
         ok_sock = types.SimpleNamespace(settimeout=lambda v: seen.append(v))
         ok_resp = types.SimpleNamespace(fp=types.SimpleNamespace(raw=types.SimpleNamespace(_sock=ok_sock)))
-        self.assertTrue(gemini_receipts._set_response_socket_timeout(ok_resp, 1.5))
+        self.assertTrue(http_deadline._set_response_socket_timeout(ok_resp, 1.5))
         self.assertEqual(seen, [1.5])
 
         # 2) fp present, _sock.settimeout raises OSError -> Fail-Closed TimeoutError & never calls read()
@@ -733,9 +734,9 @@ class TestPROwnerGateReusableReceipts(unittest.TestCase):
             close=lambda: None,
         )
         with self.assertRaises(TimeoutError):
-            gemini_receipts._set_response_socket_timeout(bad_sock_resp, 1.0)
+            http_deadline._set_response_socket_timeout(bad_sock_resp, 1.0)
         with self.assertRaises(TimeoutError):
-            gemini_receipts._read_response_with_deadline(bad_sock_resp, deadline_monotonic=time.monotonic() + 5.0, clock_fn=time.monotonic)
+            http_deadline._read_response_with_deadline(bad_sock_resp, deadline_monotonic=time.monotonic() + 5.0, clock_fn=time.monotonic)
         self.assertEqual(read_called, [])
 
         # 3) fp present, missing _sock -> Fail-Closed TimeoutError & never calls read()
@@ -745,16 +746,16 @@ class TestPROwnerGateReusableReceipts(unittest.TestCase):
             close=lambda: None,
         )
         with self.assertRaises(TimeoutError):
-            gemini_receipts._set_response_socket_timeout(no_sock_resp, 1.0)
+            http_deadline._set_response_socket_timeout(no_sock_resp, 1.0)
         with self.assertRaises(TimeoutError):
-            gemini_receipts._read_response_with_deadline(no_sock_resp, deadline_monotonic=time.monotonic() + 5.0, clock_fn=time.monotonic)
+            http_deadline._read_response_with_deadline(no_sock_resp, deadline_monotonic=time.monotonic() + 5.0, clock_fn=time.monotonic)
         self.assertEqual(read_called, [])
 
         # 4) Pure in-memory test fake without fp -> returns False and allows read
         mem_resp = types.SimpleNamespace(read=lambda: b"ok", close=lambda: None)
-        self.assertFalse(gemini_receipts._set_response_socket_timeout(mem_resp, 1.0))
+        self.assertFalse(http_deadline._set_response_socket_timeout(mem_resp, 1.0))
         self.assertEqual(
-            gemini_receipts._read_response_with_deadline(mem_resp, deadline_monotonic=time.monotonic() + 5.0, clock_fn=time.monotonic),
+            http_deadline._read_response_with_deadline(mem_resp, deadline_monotonic=time.monotonic() + 5.0, clock_fn=time.monotonic),
             b"ok",
         )
 

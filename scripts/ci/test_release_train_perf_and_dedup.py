@@ -20,7 +20,7 @@ import chatgpt_eval_dispatch as disp
 import release_approval as ra
 import release_train_common as rtc
 import release_train_integration as rti
-import release_train_integration_evidence as rtie
+import release_train_evidence as rtie
 import release_train_selection as rts
 import release_train_status as status_mod
 

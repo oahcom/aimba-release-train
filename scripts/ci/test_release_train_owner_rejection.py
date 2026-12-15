@@ -24,7 +24,7 @@ from _test_owner_rejection_helpers import (
     _init_real_git_fixture,
     _make_integrated_pr,
 )
-from release_train_integration_evidence import _patch_id
+from release_train_evidence import _patch_id
 from release_train_owner_rejection import (
     ReplayConflictError,
     format_integrated_pr_rejection_comment,

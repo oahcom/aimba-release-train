@@ -31,7 +31,7 @@ if _REPO_ROOT not in sys.path:
 
 from scripts.ci import pr_preflight_cli
 from scripts.ci import release_approval as ra
-from scripts.ci import release_train_gemini_receipts as gemini_receipts
+from scripts.ci import release_train_receipt_ledger as gemini_receipts
 from scripts.ci import release_train_owner_scope as owner_scope
 from scripts.ci import release_train_pr_owner_gate as gate
 from scripts.ci.release_train_eleven_questions import (
@@ -416,7 +416,7 @@ class TestPROwnerGateBoundedConcurrency(unittest.TestCase):
                     "import os, sys\n"
                     "from pathlib import Path\n"
                     f"sys.path.insert(0, {_REPO_ROOT!r})\n"
-                    "from scripts.ci.release_train_gemini_receipts import dispatch_gemini_bridge_with_receipt\n"
+                    "from scripts.ci.release_train_receipt_ledger import dispatch_gemini_bridge_with_receipt\n"
                     "prompt = sys.stdin.read()\n"
                     "sid, _, reply = dispatch_gemini_bridge_with_receipt(\n"
                     "    prompt, session_db=Path(os.environ['TEST_SESSION_DB']), env=os.environ\n"

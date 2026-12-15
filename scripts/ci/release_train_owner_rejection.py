@@ -16,7 +16,7 @@ if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
 from release_train_integration import replay_verified_commits
-from release_train_integration_evidence import _patch_id
+from release_train_evidence import _patch_id
 from release_train_git_utils import _require_hex40, _run_git, merge_tree_conflicts
 
 _PR_TOKEN_RE = re.compile(r"^(?:PR#?|#)?([1-9]\d*)$")

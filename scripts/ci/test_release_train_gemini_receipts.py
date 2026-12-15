@@ -2,17 +2,20 @@
 from __future__ import annotations
 
 import io
+import http.server
 import json
 import os
 import socket
 import tempfile
+import threading
 import unittest
 import urllib.error
 from email.message import Message
 from pathlib import Path
 from unittest import mock
 
-import scripts.ci.release_train_gemini_receipts as gr
+import scripts.ci._release_train_http_deadline as hd
+import scripts.ci.release_train_receipt_ledger as gr
 
 
 def _http_err(code: int, body: bytes | None, msg: str = "Error", url: str = "http://127.0.0.1:3391/send") -> urllib.error.HTTPError:
@@ -75,7 +78,7 @@ class TestGeminiBridgeSafeFailoverContract(unittest.TestCase):
             RuntimeError("Gemini bridge /send returned HTTP 502"),
         ):
             with self.subTest(unsafe_exc=repr(exc)):
-                self.assertFalse(gr._is_safe_failover_exception(exc))
+                self.assertFalse(hd._is_safe_failover_exception(exc))
 
         # 2) HTTP 502 ONLY fails over on explicit proven pre-dispatch / refusal codes
         for code in (
@@ -88,13 +91,13 @@ class TestGeminiBridgeSafeFailoverContract(unittest.TestCase):
         ):
             with self.subTest(safe_502_errorCode=code):
                 self.assertTrue(
-                    gr._is_safe_failover_exception(
+                    hd._is_safe_failover_exception(
                         _http_err(502, json.dumps({"ok": False, "errorCode": code, "error": "pre-dispatch"}).encode(), "Bad Gateway")
                     )
                 )
             with self.subTest(safe_502_code=code):
                 self.assertTrue(
-                    gr._is_safe_failover_exception(
+                    hd._is_safe_failover_exception(
                         _http_err(502, json.dumps({"ok": False, "code": code, "error": "pre-dispatch"}).encode(), "Bad Gateway")
                     )
                 )
@@ -110,10 +113,10 @@ class TestGeminiBridgeSafeFailoverContract(unittest.TestCase):
             b"<html>502 Bad Gateway</html>",
         ):
             with self.subTest(unsafe_502_body=body):
-                self.assertFalse(gr._is_safe_failover_exception(_http_err(502, body, "Bad Gateway")))
+                self.assertFalse(hd._is_safe_failover_exception(_http_err(502, body, "Bad Gateway")))
         for body in (b'{"ok":false,"error":"busy"}', None, b"Service Temporarily Unavailable"):
             with self.subTest(unsafe_503_body=body):
-                self.assertFalse(gr._is_safe_failover_exception(_http_err(503, body, "Service Unavailable")))
+                self.assertFalse(hd._is_safe_failover_exception(_http_err(503, body, "Service Unavailable")))
 
         # 3) HTTP 429 and explicit GEMINI_CLIENTS_BUSY 503 ARE safe failover
         for exc in (
@@ -129,52 +132,83 @@ class TestGeminiBridgeSafeFailoverContract(unittest.TestCase):
             RuntimeError("GEMINI_TASK_LIMIT reached"),
         ):
             with self.subTest(safe_exc=repr(exc)):
-                self.assertTrue(gr._is_safe_failover_exception(exc))
+                self.assertTrue(hd._is_safe_failover_exception(exc))
 
     def test_http_error_body_read_is_bounded_cached_and_safe_when_fp_none(self) -> None:
         huge = (b'{"ok":false,"errorCode":"EXTENSION_DISCONNECTED","pad":"' + (b"x" * 10000) + b'"}')
         err = _http_err(502, huge, "Bad Gateway")
-        body1 = gr._read_http_error_body(err)
-        body2 = gr._read_http_error_body(err)
-        self.assertEqual(len(body1), gr._MAX_HTTP_ERROR_BODY_BYTES)
+        body1 = hd._read_http_error_body(err)
+        body2 = hd._read_http_error_body(err)
+        self.assertEqual(len(body1), hd._MAX_HTTP_ERROR_BODY_BYTES)
         self.assertEqual(body1, body2)
-        self.assertTrue(gr._is_safe_failover_exception(err))
+        self.assertTrue(hd._is_safe_failover_exception(err))
 
         err_none = _http_err(502, None, "Bad Gateway")
-        self.assertEqual(gr._read_http_error_body(err_none), "")
-        self.assertFalse(gr._is_safe_failover_exception(err_none))
+        self.assertEqual(hd._read_http_error_body(err_none), "")
+        self.assertFalse(hd._is_safe_failover_exception(err_none))
 
     def test_dispatch_failover_on_safe_502_and_abort_on_unsafe_502_or_empty_reply(self) -> None:
-        env = {"AIMBA_GEMINI_BRIDGE_URLS": "http://127.0.0.1:3391,http://127.0.0.1:3392"}
         probe = lambda u: {"url": u, "instanceId": u, "liveClients": 2, "idleClients": 2, "inFlight": 0}
 
         valid_reply = self.valid_reply
 
-        # 1) Safe pre-dispatch 502 (EXTENSION_DISCONNECTED), 429, and explicit GEMINI_CLIENTS_BUSY 503 -> fail over to :3392
-        for code, body, reason in (
-            (502, b'{"ok":false,"errorCode":"EXTENSION_DISCONNECTED","error":"extension offline"}', "Bad Gateway"),
-            (429, b'{"ok":false,"error":"rate limited"}', "Too Many Requests"),
-            (503, b'{"ok":false,"errorCode":"GEMINI_CLIENTS_BUSY","error":"temporarily busy"}', "Service Unavailable"),
+        def _run_pair(node1_resp: tuple[int, bytes], node2_resp: tuple[int, bytes] | None = None):
+            hits: list[str] = []
+
+            def _make_srv(label: str, status_code: int, raw_body: bytes):
+                class _Handler(http.server.BaseHTTPRequestHandler):
+                    def do_POST(self_h) -> None:
+                        length = int(self_h.headers.get("Content-Length") or 0)
+                        if length:
+                            self_h.rfile.read(length)
+                        hits.append(f"{label}{self_h.path}")
+                        self_h.send_response(status_code)
+                        self_h.send_header("Content-Type", "application/json")
+                        self_h.send_header("Content-Length", str(len(raw_body)))
+                        self_h.end_headers()
+                        if raw_body:
+                            self_h.wfile.write(raw_body)
+
+                    def log_message(self_h, fmt: str, *args: object) -> None:
+                        return
+
+                srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+                th = threading.Thread(target=srv.serve_forever, daemon=True)
+                th.start()
+                return srv, th, f"http://127.0.0.1:{srv.server_address[1]}"
+
+            ok_body = json.dumps({"ok": True, "reply": valid_reply, "model": "Neon", "mode": "task", "chatId": "c2"}).encode("utf-8")
+            s1, t1, u1 = _make_srv("n1", node1_resp[0], node1_resp[1])
+            n2_code, n2_body = node2_resp if node2_resp is not None else (200, ok_body)
+            s2, t2, u2 = _make_srv("n2", n2_code, n2_body)
+            return hits, {"AIMBA_GEMINI_BRIDGE_URLS": f"{u1},{u2}"}, (s1, t1, s2, t2)
+
+        def _stop_pair(handles) -> None:
+            s1, t1, s2, t2 = handles
+            for srv, th in ((s1, t1), (s2, t2)):
+                srv.shutdown()
+                srv.server_close()
+                th.join(timeout=2.0)
+
+        # 1) Safe pre-dispatch 502 (EXTENSION_DISCONNECTED), 429, and explicit GEMINI_CLIENTS_BUSY 503 -> fail over to node 2
+        for code, body in (
+            (502, b'{"ok":false,"errorCode":"EXTENSION_DISCONNECTED","error":"extension offline"}'),
+            (429, b'{"ok":false,"error":"rate limited"}'),
+            (503, b'{"ok":false,"errorCode":"GEMINI_CLIENTS_BUSY","error":"temporarily busy"}'),
         ):
-            tried_safe: list[str] = []
-
-            class _SafeFailoverOpener:
-                def open(self, req, timeout=None, c=code, b=body, r=reason):
-                    tried_safe.append(req.full_url)
-                    if ":3391" in req.full_url:
-                        raise _http_err(c, b, r, url=req.full_url)
-                    return _FakeOkResp({"ok": True, "reply": valid_reply, "model": "Neon", "mode": "task", "chatId": "c2"})
-
             with self.subTest(safe_http_code=code):
-                with mock.patch.object(gr, "_no_proxy_opener", return_value=_SafeFailoverOpener()):
+                hits, env, handles = _run_pair((code, body))
+                try:
                     _sid, prov, rep = gr.dispatch_gemini_bridge_with_receipt(
                         self.prompt, session_db=self.session_db, env=env, probe_fn=probe,
                     )
+                finally:
+                    _stop_pair(handles)
                 self.assertEqual(prov, "gemini")
                 self.assertIn("verdict: APPROVE", rep)
-                self.assertEqual(tried_safe, ["http://127.0.0.1:3391/send", "http://127.0.0.1:3392/send"])
+                self.assertEqual(hits, ["n1/send", "n2/send"])
 
-        # 2) Unsafe 502s/503-timeout/504 MUST abort immediately on :3391 without touching :3392
+        # 2) Unsafe 502s/503-timeout/504 MUST abort immediately on node 1 without touching node 2
         unsafe_cases = [
             (
                 502,
@@ -197,11 +231,6 @@ class TestGeminiBridgeSafeFailoverContract(unittest.TestCase):
                 "non-failover error",
             ),
             (
-                502,
-                None,
-                "non-failover error",
-            ),
-            (
                 503,
                 b'{"ok":false,"errorCode":"GEMINI_REPLY_TIMEOUT","error":"timed out"}',
                 "aborted failover to prevent duplicate submission",
@@ -213,35 +242,28 @@ class TestGeminiBridgeSafeFailoverContract(unittest.TestCase):
             ),
         ]
         for code, body, expected_msg in unsafe_cases:
-            tried_unsafe: list[str] = []
-
-            class _UnsafeOpener:
-                def open(self, req, timeout=None, c=code, raw_body=body):
-                    tried_unsafe.append(req.full_url)
-                    raise _http_err(c, raw_body, "Gateway Error", url=req.full_url)
-
             with self.subTest(code=code, body=body):
-                with mock.patch.object(gr, "_no_proxy_opener", return_value=_UnsafeOpener()):
+                hits, env, handles = _run_pair((code, body))
+                try:
                     with self.assertRaisesRegex(RuntimeError, expected_msg):
                         gr.dispatch_gemini_bridge_with_receipt(
                             self.prompt, session_db=self.session_db, env=env, probe_fn=probe,
                         )
-                self.assertEqual(tried_unsafe, ["http://127.0.0.1:3391/send"])
+                finally:
+                    _stop_pair(handles)
+                self.assertEqual(hits, ["n1/send"])
 
-        # 3) HTTP 200 with empty reply MUST NOT failover to :3392 (ambiguous outcome)
-        tried_empty: list[str] = []
-
-        class _Empty200Opener:
-            def open(self, req, timeout=None):
-                tried_empty.append(req.full_url)
-                return _FakeOkResp({"ok": True, "reply": "   ", "model": "Neon", "mode": "task"})
-
-        with mock.patch.object(gr, "_no_proxy_opener", return_value=_Empty200Opener()):
+        # 3) HTTP 200 with empty reply MUST NOT failover to node 2 (ambiguous outcome)
+        empty_body = json.dumps({"ok": True, "reply": "   ", "model": "Neon", "mode": "task"}).encode("utf-8")
+        hits, env, handles = _run_pair((200, empty_body))
+        try:
             with self.assertRaisesRegex(RuntimeError, "non-failover error"):
                 gr.dispatch_gemini_bridge_with_receipt(
                     self.prompt, session_db=self.session_db, env=env, probe_fn=probe,
                 )
-        self.assertEqual(tried_empty, ["http://127.0.0.1:3391/send"])
+        finally:
+            _stop_pair(handles)
+        self.assertEqual(hits, ["n1/send"])
 
 
 
@@ -253,29 +275,29 @@ class StrictStructured502ClassifierTests(unittest.TestCase):
             b'{"error": "The request failed after dispatch; GEMINI_TASK_LIMIT was also reported."}',
             "Bad Gateway",
         )
-        self.assertFalse(gr._is_safe_failover_exception(exc))
+        self.assertFalse(hd._is_safe_failover_exception(exc))
 
     def test_rejects_unrelated_json_field_mentioning_allowlisted_code(self) -> None:
         exc = _http_err(502, b'{"detail": "EXTENSION_DISCONNECTED", "note": "TAB_NOT_FOUND"}', "Bad Gateway")
-        self.assertFalse(gr._is_safe_failover_exception(exc))
+        self.assertFalse(hd._is_safe_failover_exception(exc))
 
     def test_rejects_non_json_plain_text_mentioning_allowlisted_code(self) -> None:
         exc = _http_err(502, b"502 Bad Gateway: EXTENSION_DISCONNECTED after possible dispatch", "Bad Gateway")
-        self.assertFalse(gr._is_safe_failover_exception(exc))
+        self.assertFalse(hd._is_safe_failover_exception(exc))
 
     def test_rejects_empty_and_malformed_json_bodies(self) -> None:
-        self.assertFalse(gr._is_safe_failover_exception(_http_err(502, b"", "Bad Gateway")))
+        self.assertFalse(hd._is_safe_failover_exception(_http_err(502, b"", "Bad Gateway")))
         self.assertFalse(
-            gr._is_safe_failover_exception(_http_err(502, b'{"errorCode": "EXTENSION_DISCONNECTED"', "Bad Gateway"))
+            hd._is_safe_failover_exception(_http_err(502, b'{"errorCode": "EXTENSION_DISCONNECTED"', "Bad Gateway"))
         )
-        self.assertFalse(gr._is_safe_failover_exception(_http_err(502, b'["EXTENSION_DISCONNECTED"]', "Bad Gateway")))
+        self.assertFalse(hd._is_safe_failover_exception(_http_err(502, b'["EXTENSION_DISCONNECTED"]', "Bad Gateway")))
 
     def test_accepts_only_exact_structured_errorCode_or_code(self) -> None:
-        self.assertTrue(gr._is_safe_failover_exception(_http_err(502, b'{"errorCode": "EXTENSION_DISCONNECTED"}', "Bad Gateway")))
-        self.assertTrue(gr._is_safe_failover_exception(_http_err(502, b'{"code": "send_button_not_ready"}', "Bad Gateway")))
-        self.assertFalse(gr._is_safe_failover_exception(_http_err(502, b'{"errorCode": "BRIDGE_ERROR"}', "Bad Gateway")))
+        self.assertTrue(hd._is_safe_failover_exception(_http_err(502, b'{"errorCode": "EXTENSION_DISCONNECTED"}', "Bad Gateway")))
+        self.assertTrue(hd._is_safe_failover_exception(_http_err(502, b'{"code": "send_button_not_ready"}', "Bad Gateway")))
+        self.assertFalse(hd._is_safe_failover_exception(_http_err(502, b'{"errorCode": "BRIDGE_ERROR"}', "Bad Gateway")))
         self.assertFalse(
-            gr._is_safe_failover_exception(_http_err(502, b'{"errorCode": "EXTENSION_DISCONNECTED_EXTRA"}', "Bad Gateway"))
+            hd._is_safe_failover_exception(_http_err(502, b'{"errorCode": "EXTENSION_DISCONNECTED_EXTRA"}', "Bad Gateway"))
         )
 
 
@@ -284,6 +306,6 @@ if __name__ == "__main__":
 
 
 def test_default_gemini_bridge_urls_prioritizes_3394_with_3393_fallback():
-    import scripts.ci.release_train_gemini_receipts as gr
+    import scripts.ci.release_train_receipt_ledger as gr
     assert gr.DEFAULT_GEMINI_BRIDGE_URLS == "http://127.0.0.1:3394,http://127.0.0.1:3393"
     assert gr.parse_gemini_bridge_urls({}) == ["http://127.0.0.1:3394", "http://127.0.0.1:3393"]

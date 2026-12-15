@@ -205,7 +205,7 @@ class PrefixBatchPromotionIntegrationTest(unittest.TestCase):
         ejected: List[Dict[str, Any]] = []
         staging = self.today.replace("release/", "release-staging/", 1)
         with mock.patch(
-            "release_train_integration_evidence.verify_rebased_review_evidence",
+            "release_train_evidence.verify_rebased_review_evidence",
             return_value=(True, "ok", "exact"),
         ):
             base_sha, prs = audit_and_replay_integration_branch(

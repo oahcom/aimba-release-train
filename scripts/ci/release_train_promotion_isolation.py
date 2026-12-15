@@ -17,7 +17,7 @@ if _CI_DIR not in sys.path:
 
 from release_train_git_utils import _HEX40_RE, _require_hex40, _run_git, merge_tree_conflicts
 from release_train_integration import replay_verified_commits
-from release_train_integration_evidence import _patch_id
+from release_train_evidence import _patch_id
 from release_train_owner_rejection import (
     extract_owner_rejection_metadata,
     isolate_and_replay_remaining_prs,

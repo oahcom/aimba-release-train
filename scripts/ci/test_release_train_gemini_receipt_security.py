@@ -16,8 +16,8 @@ if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
 import release_train_evidence as rte
-import release_train_gemini_pr_receipts as gpr
-import release_train_gemini_receipts as gr
+import release_train_receipt_ledger as gpr
+import release_train_receipt_ledger as gr
 import publish_review_evidence as pub
 import release_train_pr_gate as pr_gate
 from test_release_train_gemini_evidence import (
@@ -218,7 +218,7 @@ class TestGeminiReceiptSecurityRegressions(unittest.TestCase):
                     raise PermissionError("simulated chmod failure on receipts DB")
                 return real_chmod(path, mode)
 
-            with mock.patch("release_train_gemini_receipts.os.chmod", side_effect=_fail_db_chmod):
+            with mock.patch("release_train_receipt_ledger.os.chmod", side_effect=_fail_db_chmod):
                 with self.assertRaises(PermissionError):
                     gr._init_receipts_db(r_db)
             self.assertNotIn((str(r_db.resolve()), r_db.lstat().st_ino), gr._INITIALIZED_RECEIPTS_DBS)
@@ -261,7 +261,7 @@ class TestGeminiReceiptSecurityRegressions(unittest.TestCase):
             #    without raw os.open/os.close (POSIX fcntl lock safety) or redundant chmod on re-entry
             chmod_calls = []
             real_chmod = os.chmod
-            with mock.patch("release_train_gemini_receipts.os.chmod", side_effect=lambda p, m: (chmod_calls.append((Path(p), m)), real_chmod(p, m))[1]):
+            with mock.patch("release_train_receipt_ledger.os.chmod", side_effect=lambda p, m: (chmod_calls.append((Path(p), m)), real_chmod(p, m))[1]):
                 gpr.record_gemini_pr_review_receipt(
                     session_db=db, review_id=REV1_ID, repo=REPO, pr_number=PR_NUM,
                     head_sha=HEAD_SHA, reviewer_slot="reviewer_1", prompt=PROMPT_1, reply=REPLY_1,
@@ -270,7 +270,7 @@ class TestGeminiReceiptSecurityRegressions(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(r_db.parent.lstat().st_mode), 0o700)
             self.assertLessEqual(chmod_calls.count((r_db, 0o600)), 1)
             chmod_calls.clear()
-            with mock.patch("release_train_gemini_receipts.os.chmod", side_effect=lambda p, m: (chmod_calls.append((Path(p), m)), real_chmod(p, m))[1]):
+            with mock.patch("release_train_receipt_ledger.os.chmod", side_effect=lambda p, m: (chmod_calls.append((Path(p), m)), real_chmod(p, m))[1]):
                 con = gr._init_receipts_db(r_db)
                 con.close()
             self.assertEqual(chmod_calls, [])
@@ -411,7 +411,7 @@ class TestGeminiReceiptSecurityRegressions(unittest.TestCase):
                     self.assertIs(ok, expected_ok)
 
             # 6. load_gemini_receipt_hmac_key forwards os.getgroups() into _validate_hmac_key_stat
-            with mock.patch("release_train_gemini_pr_receipts.os.getgroups", return_value=[2000, 3000]), \
+            with mock.patch("release_train_receipt_ledger.os.getgroups", return_value=[2000, 3000]), \
                  mock.patch.object(
                      gpr, "_validate_hmac_key_stat", wraps=gpr._validate_hmac_key_stat,
                  ) as spy_validate:
@@ -519,7 +519,7 @@ class TestGeminiReceiptSecurityRegressions(unittest.TestCase):
                     )
                 )
 
-            with mock.patch("release_train_gemini_pr_receipts.os.fstat", side_effect=_fstat_small_size):
+            with mock.patch("release_train_receipt_ledger.os.fstat", side_effect=_fstat_small_size):
                 key_stream, reason_stream = gpr.load_gemini_receipt_hmac_key(oversized)
             self.assertIsNone(key_stream)
             self.assertIn("exceeds maximum size", reason_stream)

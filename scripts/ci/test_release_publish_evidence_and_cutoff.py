@@ -18,7 +18,7 @@ if _CI_DIR not in sys.path:
 
 import publish_review_evidence as pub
 import release_train_evidence as ev
-import release_train_integration_evidence as ie
+import release_train_evidence as ie
 import release_train_pr_gate as pr_gate
 import release_train_selection as sel
 

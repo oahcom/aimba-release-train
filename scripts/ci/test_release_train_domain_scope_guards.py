@@ -17,8 +17,8 @@ from unittest import mock
 import scripts.ci.release_approval as ra
 import scripts.ci.release_train_drift_gate as rtdg
 import scripts.ci.release_train_evidence as rte
-import scripts.ci.release_train_evidence_schema as rtes
-import scripts.ci.release_train_gemini_receipts as rtgr
+import scripts.ci.release_train_evidence as rtes
+import scripts.ci.release_train_receipt_ledger as rtgr
 import scripts.ci.release_train_owner_dispatch as rtod
 import scripts.ci.release_train_owner_gate as rtog
 import scripts.ci.release_train_owner_gate_collectors as rtogc

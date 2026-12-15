@@ -17,8 +17,8 @@ if _CI_DIR not in sys.path:
 
 import publish_review_evidence as pub
 import release_train_evidence as rte
-import release_train_gemini_pr_receipts as gpr
-import release_train_gemini_receipts as gr
+import release_train_receipt_ledger as gpr
+import release_train_receipt_ledger as gr
 import release_train_pr_gate as pr_gate
 
 HEAD_SHA = "a" * 40
