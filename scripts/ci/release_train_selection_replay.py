@@ -570,6 +570,8 @@ def _can_bridge_already_replayed_commits(
     if (
         not already_replayed_shas
         or not target_ref
+        or verified_count <= 0
+        or commit_shas_count <= 0
         or verified_count != commit_shas_count
         or isolated_unverified
         or unverified_integrated

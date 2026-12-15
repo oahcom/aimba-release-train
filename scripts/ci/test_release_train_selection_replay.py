@@ -481,5 +481,65 @@ class AuditAndReplayIntegrationBranchBareGitTest(unittest.TestCase):
         )
         self.assertIsNone(captured[-1])
 
+        # Negative 3: empty pending batch (commit_shas_count == 0, verified_integrated == []) -> staging_integration_ref is None
+        _initialize_and_top_up_staging_branch(
+            gh, str(self.harness.work), self.harness.main_sha, self.harness.today,
+            "release-staging/test", f"refs/heads/{self.harness.today}",
+            cut_sha=None, partial_batch=False, raw_commit_shas=[c1],
+            already_replayed_shas={c1}, commit_shas_count=0,
+            verified_integrated=[], unverified_integrated=[], isolated_unverified=[],
+            effective_max=0, isolate_unverified=False, ejected=[], batch_state={},
+            run_audit_fn=lambda _s: ([], []), initialize_staging_branch_fn=_capture_init,
+            eject_replay_failures_fn=lambda *_a, **_kw: None,
+        )
+        self.assertIsNone(captured[-1])
+
+    def test_convergence_merge_e2e_idle_falls_back_to_main_and_new_commit_bridges(self) -> None:
+        from release_train_status import classify_execute_outcome
+
+        # 1. C1 on today, verbatim cherry-picked to main, then clean convergence merge M_conv back to today
+        self.harness.git("checkout", "-b", self.harness.today)
+        c1 = self.harness.commit("a.txt", "alpha\n", "feat: alpha (#801)")
+        self.harness.git("push", "origin", self.harness.today)
+
+        self.harness.git("checkout", "main")
+        self.harness.git("cherry-pick", "-x", c1)
+        new_main = self.harness.git("rev-parse", "HEAD")
+        self.harness.git("push", "origin", "main")
+
+        self.harness.git("checkout", self.harness.today)
+        self.harness.git("merge", "--no-ff", "main", "-m", "chore: converge main into release")
+        m_conv = self.harness.git("rev-parse", "HEAD")
+        self.harness.git("push", "origin", self.harness.today)
+
+        pr_meta = {801: self.harness.make_pr_meta(801, c1, title="feat: alpha")}
+        gh = _LocalGitGH(self.harness.work, pr_meta)
+
+        # Empty pending commits after convergence merge -> must fall back to new_main (idle, not blocked)
+        base_idle, prs_idle = self._run_replay(gh, new_main)
+        self.assertEqual(base_idle, new_main)
+        self.assertEqual(prs_idle, [])
+        self.assertEqual(
+            classify_execute_outcome(
+                promoted=False,
+                main_sha=new_main,
+                last_good_sha=base_idle,
+                approval_decision=None,
+                ejected=[],
+            ),
+            ("idle", False, ""),
+        )
+
+        # 2. Add new verified commit C2 on top of M_conv -> must fast-forward bridge to C2
+        c2 = self.harness.commit("b.txt", "beta\n", "feat: beta (#802)")
+        self.harness.git("push", "origin", self.harness.today)
+        pr_meta[802] = self.harness.make_pr_meta(802, c2, title="feat: beta")
+        gh2 = _LocalGitGH(self.harness.work, pr_meta)
+
+        base_bridge, prs_bridge = self._run_replay(gh2, new_main)
+        self.assertEqual(base_bridge, c2)
+        self.assertEqual([p.number for p in prs_bridge], [802])
+        self.assertNotEqual(base_bridge, m_conv)
+
 if __name__ == "__main__":
     unittest.main()
