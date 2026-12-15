@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+import re
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -357,3 +358,89 @@ def read_origin_main_required_checks_raw(repo_root: Path) -> Optional[str]:
             f"(rc={show.returncode}): {detail}"
         )
     return show.stdout
+
+
+HEX40_RE = re.compile(r"^[0-9a-f]{40}$", re.I)
+HEX_SHA_RE = re.compile(r"^[0-9a-f]{12,40}$", re.I)
+SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$", re.I)
+UUID_SESSION_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
+NON_CHATGPT_WORKER_RE = re.compile(r"^(?:gemini|opencode)-[a-z0-9][a-z0-9._-]{2,63}$", re.I)
+GEMINI_REVIEWER_RE = re.compile(r"^gemini-[a-z0-9][a-z0-9._-]{2,63}$", re.I)
+_REPO_NAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9])?/[A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9])?$")
+CHATGPT_REVIEW_PROVIDERS = frozenset({"chatgpt", "so-mcp"})
+GEMINI_REVIEW_PROVIDERS = frozenset({"gemini", "gemini-subagent"})
+ALLOWED_REVIEW_PROVIDERS = CHATGPT_REVIEW_PROVIDERS | GEMINI_REVIEW_PROVIDERS
+
+
+def validate_repo_slug(repo: Optional[str]) -> Optional[str]:
+    cleaned = str(repo or "").strip()
+    if not _REPO_NAME_RE.fullmatch(cleaned):
+        return None
+    owner, name = cleaned.split("/", 1)
+    return None if (".." in owner or ".." in name) else cleaned
+
+
+def normalize_review_provider(raw: Any) -> Tuple[Optional[str], str]:
+    if raw is None:
+        return "chatgpt", "ok"
+    if not isinstance(raw, str):
+        return None, f"invalid review_provider {raw!r}: must be a string"
+    cleaned = raw.strip().lower()
+    if not cleaned:
+        return None, "review_provider must not be empty"
+    if cleaned in ALLOWED_REVIEW_PROVIDERS:
+        return cleaned, "ok"
+    return None, f"unsupported review_provider {raw!r}; expected one of chatgpt, so-mcp, gemini, gemini-subagent"
+
+
+def is_gemini_review_provider(provider: Optional[str]) -> bool:
+    return str(provider or "").strip().lower() in GEMINI_REVIEW_PROVIDERS
+
+
+def resolve_reviewer_providers(
+    review_provider: Any = None,
+    reviewer_1_provider: Any = None,
+    reviewer_2_provider: Any = None,
+) -> Tuple[Optional[str], Optional[str], Optional[str], str]:
+    norm_g, g_err = normalize_review_provider(review_provider)
+    if norm_g is None:
+        return None, None, None, g_err
+    out: List[str] = []
+    for field, raw_val in (("reviewer_1_provider", reviewer_1_provider), ("reviewer_2_provider", reviewer_2_provider)):
+        if raw_val is None:
+            out.append(norm_g)
+            continue
+        norm_s, s_err = normalize_review_provider(raw_val)
+        if norm_s is None:
+            return None, None, None, s_err.replace("review_provider", field)
+        out.append(norm_s)
+    return norm_g, out[0], out[1], "ok"
+
+
+def validate_session_ids(
+    worker: str,
+    rev1: str,
+    rev2: str,
+    *,
+    review_provider: Optional[str] = None,
+    reviewer_1_provider: Optional[str] = None,
+    reviewer_2_provider: Optional[str] = None,
+) -> Tuple[bool, str, bool]:
+    norm_p, prov1, prov2, prov_err = resolve_reviewer_providers(review_provider, reviewer_1_provider, reviewer_2_provider)
+    if norm_p is None:
+        return False, prov_err, False
+    for role, sid in (("worker_session", worker), ("reviewer_1", rev1), ("reviewer_2", rev2)):
+        if "`" in sid:
+            return False, f"{role} {sid!r} must not contain backticks", False
+    worker_is_uuid = bool(UUID_SESSION_RE.fullmatch(worker))
+    if not worker_is_uuid and not NON_CHATGPT_WORKER_RE.fullmatch(worker):
+        return False, f"worker_session {worker!r} is neither a valid UUID nor a valid gemini/opencode session ID", False
+    for role, sid, slot_prov in (("reviewer_1", rev1, prov1), ("reviewer_2", rev2, prov2)):
+        if is_gemini_review_provider(slot_prov):
+            if not (UUID_SESSION_RE.fullmatch(sid) or GEMINI_REVIEWER_RE.fullmatch(sid)):
+                return False, f"{role} {sid!r} is neither a valid UUID nor a valid gemini reviewer ID", False
+        elif not UUID_SESSION_RE.fullmatch(sid):
+            return False, f"{role} {sid!r} is not a valid UUID", False
+    if len({worker.lower(), rev1.lower(), rev2.lower()}) != 3:
+        return False, "worker_session, reviewer_1, and reviewer_2 must all be distinct", False
+    return True, "ok", worker_is_uuid

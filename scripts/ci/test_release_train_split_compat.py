@@ -40,10 +40,15 @@ class ReleaseTrainSplitCompatTest(unittest.TestCase):
                         base = alias.name.split(".")[-1]
                         if base in mod_names and base != m:
                             edges[m].add(base)
-                elif isinstance(node, ast.ImportFrom) and node.module:
-                    base = node.module.split(".")[-1]
-                    if base in mod_names and base != m:
-                        edges[m].add(base)
+                elif isinstance(node, ast.ImportFrom):
+                    if node.module:
+                        base = node.module.split(".")[-1]
+                        if base in mod_names and base != m:
+                            edges[m].add(base)
+                    for alias in node.names:
+                        base = alias.name.split(".")[-1]
+                        if base in mod_names and base != m:
+                            edges[m].add(base)
 
         visiting: set[str] = set()
         visited: set[str] = set()
@@ -87,10 +92,15 @@ class ReleaseTrainSplitCompatTest(unittest.TestCase):
                         dst = alias.name.split(".")[-1]
                         if dst in stems and dst != src:
                             edges[src].add(dst)
-                elif isinstance(node, ast.ImportFrom) and node.module:
-                    dst = node.module.split(".")[-1]
-                    if dst in stems and dst != src:
-                        edges[src].add(dst)
+                elif isinstance(node, ast.ImportFrom):
+                    if node.module:
+                        dst = node.module.split(".")[-1]
+                        if dst in stems and dst != src:
+                            edges[src].add(dst)
+                    for alias in node.names:
+                        dst = alias.name.split(".")[-1]
+                        if dst in stems and dst != src:
+                            edges[src].add(dst)
                 elif isinstance(node, ast.Call):
                     fn = node.func
                     is_dyn = (
