@@ -505,6 +505,7 @@ def audit_integrated_commits(
             blocking_label = _has_blocking_label(meta)
             if blocking_label is None:
                 record["reason"] = "PR labels metadata is missing or malformed"
+                record["metadata_validation_error"] = record["reason"]
                 unverified.append(record)
                 continue
             if blocking_label:
@@ -514,6 +515,7 @@ def audit_integrated_commits(
             owner_reject_isolation = _has_owner_reject_isolation_comment(meta)
             if owner_reject_isolation is None:
                 record["reason"] = "PR comments metadata is malformed"
+                record["metadata_validation_error"] = record["reason"]
                 unverified.append(record)
                 continue
             if owner_reject_isolation:

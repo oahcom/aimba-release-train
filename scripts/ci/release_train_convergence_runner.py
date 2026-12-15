@@ -30,7 +30,9 @@ try:
         build_convergence_attestation_block,
         check_convergence_guardrails,
     )
-    from scripts.ci.release_train_convergence_evidence import default_downstream_context, default_ancestor_context
+    from scripts.ci.release_train_convergence_evidence import (
+        default_downstream_context, default_ancestor_context, collect_convergence_context,
+    )
 except ImportError:  # pragma: no cover
     from release_train_convergence import (  # type: ignore[no-redef]
         BlockingAncestor,
@@ -40,7 +42,9 @@ except ImportError:  # pragma: no cover
         build_convergence_attestation_block,
         check_convergence_guardrails,
     )
-    from release_train_convergence_evidence import default_downstream_context, default_ancestor_context  # type: ignore[no-redef]
+    from release_train_convergence_evidence import (  # type: ignore[no-redef]
+        default_downstream_context, default_ancestor_context, collect_convergence_context,
+    )
 
 _JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
 _DEFAULT_STATE_FILENAME = "convergence_attempts_state.json"
@@ -290,6 +294,7 @@ def _isolated_worktree(
     repo_dir: str,
     base_ref: str,
     git_fn: Callable[[str, Sequence[str]], subprocess.CompletedProcess[str]],
+    branch_name: str = "",
 ) -> Iterator[Tuple[Optional[str], str]]:
     """Create a detached temporary git worktree so caller's `repo_dir` is never mutated."""
     wt_dir = tempfile.mkdtemp(prefix="art_conv_wt_")
@@ -302,6 +307,8 @@ def _isolated_worktree(
         yield wt_dir, ""
     finally:
         git_fn(repo_dir, ["worktree", "remove", "--force", wt_dir])
+        if branch_name:
+            git_fn(repo_dir, ["branch", "-D", branch_name])
         shutil.rmtree(wt_dir, ignore_errors=True)
 
 
@@ -349,6 +356,7 @@ def execute_convergence_action(
     max_attempts: int = DEFAULT_MAX_CONVERGENCE_ATTEMPTS,
     diff_truncated: bool = False,
     revert_evidence_complete: Optional[bool] = None,
+    cleanup_branch: bool = False,
 ) -> ConvergenceExecutionResult:
     """Execute one Fail-Closed convergence action (`attest` | `revert` | `escalate`)."""
     if decision.action == "revert" and (diff_truncated or revert_evidence_complete is not True):
@@ -419,7 +427,7 @@ def execute_convergence_action(
 
         branch_name = f"chore/converge-{decision.action}-{decision.target_sha[:10]}"
         eff_base = base_ref or f"origin/{release_branch}"
-        with _isolated_worktree(repo_dir, eff_base, git_fn) as (wt_dir, wt_err):
+        with _isolated_worktree(repo_dir, eff_base, git_fn, branch_name=branch_name if cleanup_branch else "") as (wt_dir, wt_err):
             if wt_dir is None:
                 _record_attempt(state_path, decision.target_sha, status="failed")
                 return ConvergenceExecutionResult(
@@ -593,13 +601,6 @@ def _invoke_open_pr(
     if len(params) >= 6:
         return fn(repo, release_branch, branch_name, title, pr_body, wt_dir)
     return fn(repo, release_branch, branch_name, title, pr_body)
-
-
-def _read_commit_diff(repo_dir: str, target_sha: str, git_fn: Callable[[str, Sequence[str]], subprocess.CompletedProcess[str]] = _default_run_git) -> Tuple[bool, str]:
-    proc = git_fn(repo_dir, ["show", "--stat", "--patch", target_sha])
-    if proc.returncode != 0:
-        return False, (proc.stderr or "git show failed").strip()
-    return True, proc.stdout[:6000]
 
 
 def default_has_inflight_pr(repo: str, target_sha: str) -> bool:
@@ -780,6 +781,11 @@ def run_transient_convergence_hook(
     )
     eff_inflight = inflight_pr_fn or default_has_inflight_pr
     reasons_map = ejection_reasons_by_sha or {}
+    if any(str(k).startswith(("scan_incomplete:", "__")) for k in reasons_map):
+        first = blocking_ancestors[0]
+        return [ConvergenceExecutionResult(
+            status="skipped_guardrail", action="escalate", target_sha=first.sha, target_pr=first.pr_number, reason="ancestor_scan_incomplete",
+        )]
     budget = max(1, int(max_per_cycle))
     executed = 0
     for ancestor in blocking_ancestors:
@@ -829,20 +835,19 @@ def run_transient_convergence_hook(
         full_diff = diff_proc.stdout if diff_ok else ""
         diff_truncated = len(full_diff) > 6000
         commit_diff_or_err = full_diff[:6000] if diff_ok else (diff_proc.stderr or "git show failed").strip()
-        downstream_fn = downstream_context_fn or (lambda r, prs: default_downstream_context(r, prs))
-        try:
-            downstream_text, downstream_complete = downstream_fn(repo, ancestor.downstream_prs)
-        except Exception as exc:
-            downstream_text, downstream_complete = f"context collection failed: {type(exc).__name__}: {exc}", False
         ejection_reason = str(reasons_map.get(ancestor.sha) or "")
+        downstream_fn = downstream_context_fn or (lambda r, prs: default_downstream_context(r, prs))
         ancestor_fn = ancestor_context_fn or default_ancestor_context
-        try:
-            ancestor_text, ancestor_complete = ancestor_fn(
-                repo, ancestor, ejection_reason=ejection_reason, repo_dir=repo_dir,
+        (downstream_text, downstream_complete, ancestor_text, ancestor_complete,
+         callback_contract_error) = collect_convergence_context(
+            repo, ancestor, ejection_reason, repo_dir, downstream_fn, ancestor_fn,
+        )
+        if callback_contract_error:
+            decision = ConvergenceDecision(
+                action="escalate", target_sha=ancestor.sha, target_pr=ancestor.pr_number,
+                reason=callback_contract_error,
             )
-        except Exception as exc:
-            ancestor_text, ancestor_complete = f"ancestor evidence collection failed: {type(exc).__name__}: {exc}", False
-        if not diff_ok:
+        elif not diff_ok:
             decision = ConvergenceDecision(
                 action="escalate", target_sha=ancestor.sha, target_pr=ancestor.pr_number,
                 reason=f"failed_to_read_commit_diff: {commit_diff_or_err}",
@@ -914,6 +919,7 @@ def run_transient_convergence_hook(
             revert_evidence_complete=(downstream_complete and ancestor_complete),
             inflight_pr_fn=eff_inflight,
             state_path=eff_state_path,
+            cleanup_branch=True,
         )
         if ancestor.pr_number is None and res.status == "escalated":
             res = ConvergenceExecutionResult(

@@ -494,7 +494,7 @@ def prepare_staging_attested_batch(
         tail_shas = [sha for sha in raw_commit_shas if sha not in seen_shas]
         if tail_shas:
             extra_verified, _ = run_audit_fn(tail_shas)
-    if isolated_unverified and extra_verified and repo_dir:
+    if isolated_unverified and (verified_integrated or extra_verified) and repo_dir:
         attestors = _collect_verified_attestors([*verified_integrated, *extra_verified], repo_dir=repo_dir)
         promoted_a = _promote_attested_blocked_records(
             [dict(item) for item in isolated_unverified],
@@ -514,7 +514,11 @@ def prepare_staging_attested_batch(
                 e for e in ejected
                 if str(e.get("commit") or "") not in promoted_shas
             ]
+            sha_order = {s: idx for idx, s in enumerate(raw_commit_shas)}
             verified_integrated = [*verified_integrated, *promoted_a]
+            verified_integrated.sort(
+                key=lambda item: sha_order.get(str((item.get("commit") or {}).get("sha") or ""), len(sha_order))
+            )
     bundled, deferred = bundle_attested_convergence_pairs(verified_integrated, extra_verified=extra_verified)
     if deferred:
         for item in deferred:

@@ -330,6 +330,29 @@ class ReleaseTrainConvergenceTests(unittest.TestCase):
             )
         self.assertTrue(any(key.startswith("scan_incomplete:pr_metadata:") for key in reasons))
 
+    def test_collect_blocking_ancestors_marks_owner_reject_isolation_comment(self) -> None:
+        from types import SimpleNamespace
+        from unittest import mock
+        from release_train_convergence import collect_blocking_ancestors_for_summary
+        sha_a, sha_b = "a" * 40, "b" * 40
+        log_ok = SimpleNamespace(returncode=0, stderr="", stdout=f"{sha_a}\tfeat: A (#8401)\n{sha_b}\tfeat: B (#8402)\n")
+        files_ok = SimpleNamespace(returncode=0, stderr="", stdout="file.py\n")
+        ejected = [{"number": 8402, "commit": sha_b, "reason": "replay conflict", "transient": True}]
+
+        class CommentRejectGH:
+            def get_pr_metadata_for_integration_audit(self, pr_num):
+                if pr_num == 8401:
+                    return {"labels": {"nodes": [{"name": "release-ejected"}]}, "comments": {"nodes": [{"body": "<!-- aimba-owner-reject-isolation -->"}]}}
+                return {"labels": {"nodes": []}, "comments": {"nodes": []}}
+
+        with mock.patch("release_train_convergence.subprocess.run", side_effect=[log_ok, files_ok, files_ok]):
+            payload, _reasons = collect_blocking_ancestors_for_summary(
+                CommentRejectGH(), "oahcom/aimba-release-train", ".", "0" * 40, "release/2026-12-15", ejected,
+                resolve_pr_number_fn=lambda s: 8401 if s == sha_a else 8402,
+            )
+        self.assertEqual(len(payload), 1)
+        self.assertIn("owner-reject", payload[0]["labels"])
+
 
 if __name__ == "__main__":
     unittest.main()

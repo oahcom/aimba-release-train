@@ -591,6 +591,9 @@ def apply_retroactive_pr_attestations(
     )
     remaining: List[Dict[str, Any]] = []
     for rec in unverified:
+        if rec.get("metadata_validation_error"):
+            remaining.append(rec)
+            continue
         commit = rec.get("commit")
         u_sha = str(commit.get("sha") or "").strip().lower() if isinstance(commit, Mapping) else ""
         is_bare_commit = rec.get("pr_number") is None

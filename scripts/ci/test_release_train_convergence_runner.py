@@ -1040,6 +1040,53 @@ class ConvergenceRunnerTests(unittest.TestCase):
             self.assertEqual(results[0].status, "escalated")
             self.assertEqual(results[0].reason, "revert_blocked_incomplete_evidence")
 
+    def test_25_malformed_context_callback_results_force_escalation(self) -> None:
+        import json
+
+        malformed_results = (
+            ("string_bool", ("evidence", "false")),
+            ("list_result", ["evidence", True]),
+            ("none_result", None),
+            ("three_tuple", ("evidence", True, "extra")),
+        )
+        for callback_name in ("downstream", "ancestor"):
+            for case_name, malformed in malformed_results:
+                with self.subTest(callback=callback_name, result=case_name), tempfile.TemporaryDirectory() as td:
+                    root = Path(td)
+                    repo = _TestRepo(root)
+                    target = repo.commit("target.txt", "ancestor\n", "feat: callback contract (#8135)")
+                    ancestor = BlockingAncestor(
+                        sha=target, pr_number=8135, subject="feat: callback contract (#8135)",
+                        downstream_prs=(8136,), overlapping_files=("target.txt",), labels=(),
+                    )
+                    escalations = []
+                    callback = lambda *_args, **_kwargs: malformed
+                    callback_args = (
+                        {"downstream_context_fn": callback, "ancestor_context_fn": lambda *_a, **_k: ("complete", True)}
+                        if callback_name == "downstream" else
+                        {"downstream_context_fn": lambda *_a: ("complete", True), "ancestor_context_fn": callback}
+                    )
+                    before_sha = _git(root, "rev-parse", "HEAD")
+                    ai_calls = []
+                    results = run_transient_convergence_hook(
+                        repo="oahcom/aimba-release-train", release_branch="release/2026-12-15",
+                        repo_dir=td, blocking_ancestors=[ancestor],
+                        ai_eval_fn=lambda prompt: ai_calls.append(prompt) or '{"action":"revert","reason":"obsolete"}',
+                        inflight_pr_fn=lambda *_args: False,
+                        escalate_fn=lambda *args: escalations.append(args),
+                        state_path=root / "malformed_callback_state.json",
+                        **callback_args,
+                    )
+                    self.assertEqual(len(results), 1)
+                    self.assertEqual(results[0].action, "escalate")
+                    self.assertEqual(results[0].status, "escalated")
+                    self.assertIn("malformed", results[0].reason)
+                    self.assertEqual(ai_calls, [])
+                    self.assertEqual(len(escalations), 1)
+                    self.assertEqual(_git(root, "rev-parse", "HEAD"), before_sha)
+                    state = json.loads((root / "malformed_callback_state.json").read_text(encoding="utf-8"))
+                    self.assertEqual(state[target]["last_status"], "escalated")
+
     def test_23_isolated_conflict_ejection_preserves_attested_by_pr(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -1246,6 +1293,121 @@ class ConvergenceRunnerTests(unittest.TestCase):
             self.assertTrue(complete)
             self.assertIn("fix: replacement implementation without references", text)
             self.assertIn("changed-path:", text)
+
+    def test_24_scan_incomplete_fails_closed_before_ai(self) -> None:
+        ai_called: list[str] = []
+        anc = BlockingAncestor(
+            sha="a" * 40, pr_number=101, subject="feat: A", downstream_prs=(102,),
+            overlapping_files=("a.py",), labels=("release-ejected",),
+        )
+        res = run_transient_convergence_hook(
+            repo="oahcom/aimba-release-train",
+            release_branch="release/2026-12-15",
+            repo_dir=".",
+            blocking_ancestors=[anc],
+            ai_eval_fn=lambda p: ai_called.append(p) or '{"action":"attest","reason":"ok"}',
+            ejection_reasons_by_sha={"scan_incomplete:pr_metadata:" + ("a" * 40): "api error"},
+        )
+        self.assertEqual(ai_called, [])
+        self.assertEqual(len(res), 1)
+        self.assertEqual(res[0].status, "skipped_guardrail")
+        self.assertEqual(res[0].reason, "ancestor_scan_incomplete")
+
+    def test_25_historical_release_ejected_label_satisfies_ejection_reason(self) -> None:
+        from unittest import mock
+        import json
+        from scripts.ci import release_train_convergence_evidence as evidence_module
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = _TestRepo(root)
+            sha_a = repo.commit("a.txt", "A\n", "feat: A (#501)")
+            _git(root, "update-ref", "refs/remotes/origin/main", sha_a)
+            ancestor = BlockingAncestor(
+                sha=sha_a, pr_number=501, subject="feat: A (#501)",
+                downstream_prs=(502,), overlapping_files=("a.txt",), labels=("release-ejected",),
+            )
+            metadata = {
+                "number": 501, "title": "feat: A", "state": "MERGED", "body": "body",
+                "labels": [{"name": "release-ejected"}], "closingIssuesReferences": [],
+            }
+            real_run = subprocess.run
+
+            def _run(args, *positional, **kwargs):
+                if args and args[0] == "gh":
+                    return subprocess.CompletedProcess(args, 0, json.dumps(metadata), "")
+                return real_run(args, *positional, **kwargs)
+
+            with mock.patch.object(evidence_module.subprocess, "run", side_effect=_run):
+                text, complete = evidence_module.default_ancestor_context(
+                    "oahcom/aimba-release-train", ancestor, ejection_reason="", repo_dir=str(root),
+                )
+            self.assertTrue(complete)
+            self.assertIn("historical release-ejected label", text)
+
+    def test_26_replay_promotion_preserves_topological_order(self) -> None:
+        from release_train_convergence import build_convergence_attestation_block
+        from release_train_selection_replay import prepare_staging_attested_batch
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = _TestRepo(root)
+            sha_a = repo.commit("a.txt", "A\n", "feat: A (#601)")
+            sha_d = repo.commit("d.txt", "D\n", "feat: D (#602)")
+            att = build_convergence_attestation_block([sha_a], reason="preserve A")
+            sha_b = repo.commit("b.txt", "B\n", f"chore(convergence): attest A (#603)\n\n{att}")
+            verified = [
+                {"pr_number": 602, "commit": {"sha": sha_d}},
+                {
+                    "pr_number": 603,
+                    "commit": {"sha": sha_b},
+                    "pr_meta": {
+                        "state": "MERGED",
+                        "mergedAt": "2026-12-15T00:00:00Z",
+                        "mergeCommit": {"oid": sha_b},
+                        "body": att,
+                        "labels": [],
+                        "comments": [],
+                    },
+                },
+            ]
+            isolated = [{"pr_number": 601, "commit": {"sha": sha_a}, "pr_meta": {"labels": [{"name": "release-ejected"}], "comments": []}}]
+            ejected = [{"number": 601, "commit": sha_a, "reason": "release_ejected"}]
+            bundled = prepare_staging_attested_batch(
+                verified,
+                [sha_a, sha_d, sha_b],
+                set(),
+                lambda _shas: ([], []),
+                ejected,
+                None,
+                isolated_unverified=isolated,
+                repo_dir=str(root),
+            )
+            self.assertEqual([item["pr_number"] for item in bundled], [601, 602, 603])
+            self.assertEqual(ejected, [])
+
+    def test_27_isolated_worktree_cleans_up_local_convergence_branch(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = _TestRepo(root)
+            sha_a = repo.commit("a.txt", "A\n", "feat: A (#701)")
+            decision = ConvergenceDecision(
+                action="attest", target_sha=sha_a, target_pr=701,
+                reason="valid commit", attested_commits=(sha_a,),
+            )
+            res = execute_convergence_action(
+                decision,
+                repo="oahcom/aimba-release-train",
+                release_branch="main",
+                repo_dir=str(root),
+                base_ref="HEAD",
+                open_pr_fn=lambda *_args: "https://example.invalid/pr/1",
+                state_path=root / "state.json",
+                cleanup_branch=True,
+            )
+            self.assertEqual(res.status, "pr_created")
+            branches = _git(root, "branch", "--list", res.branch_name)
+            self.assertEqual(branches.strip(), "")
 
 
 if __name__ == "__main__":

@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import re
 import subprocess
-from typing import List, Mapping, Sequence, Tuple
+from typing import Any, Callable, List, Mapping, Sequence, Tuple
 
 
 def default_downstream_context(
@@ -70,7 +70,8 @@ def default_ancestor_context(
     pr_number = getattr(ancestor, "pr_number", None)
     sha = str(getattr(ancestor, "sha", "") or "").strip()
     chunks: List[str] = [f"Original ejection reason: {ejection_reason or 'MISSING'}"]
-    complete = bool(ejection_reason.strip())
+    has_ejection_reason = bool(ejection_reason.strip())
+    complete = True
     main_ref_available = False
     try:
         main_ref = subprocess.run(
@@ -116,6 +117,11 @@ def default_ancestor_context(
     body = str(data.get("body") or "")
     title = str(data.get("title") or "")
     label_names = [str(x.get("name") if isinstance(x, Mapping) else x) for x in labels]
+    if not has_ejection_reason:
+        if {"release-ejected", "release-train-ejected"} & {lb.strip().lower() for lb in label_names}:
+            chunks[0] = "Original ejection reason: historical release-ejected label"
+        else:
+            complete = False
     if len(body) > 3000 or len(title) > 300:
         complete = False
     chunks.append(f"Ancestor PR #{pr_number}: title={title[:300]} state={data.get('state')} labels={label_names}\nbody_excerpt={body[:3000]}")
@@ -239,3 +245,42 @@ def default_ancestor_context(
         text = text[:max_chars]
         complete = False
     return text, complete
+
+
+
+def _validate_context_callback_result(callback_name: str, result: Any) -> Tuple[str, bool]:
+    """Normalize the production evidence callback contract without truthiness coercion."""
+    if (
+        type(result) is not tuple or len(result) != 2
+        or not isinstance(result[0], str) or type(result[1]) is not bool
+    ):
+        return (f"malformed {callback_name} callback result: expected exact tuple[str, bool]", False)
+    return result
+
+
+def collect_convergence_context(
+    repo: str, ancestor: Any, ejection_reason: str, repo_dir: str,
+    downstream_fn: Callable[..., Any], ancestor_fn: Callable[..., Any],
+) -> Tuple[str, bool, str, bool, str]:
+    """Collect both evidence contexts and report malformed callback contracts separately."""
+    try:
+        downstream_text, downstream_complete = _validate_context_callback_result(
+            "downstream_fn", downstream_fn(repo, ancestor.downstream_prs),
+        )
+    except Exception as exc:
+        downstream_text, downstream_complete = f"context collection failed: {type(exc).__name__}: {exc}", False
+    try:
+        ancestor_text, ancestor_complete = _validate_context_callback_result(
+            "ancestor_fn", ancestor_fn(
+                repo, ancestor, ejection_reason=ejection_reason, repo_dir=repo_dir,
+            ),
+        )
+    except Exception as exc:
+        ancestor_text, ancestor_complete = f"ancestor evidence collection failed: {type(exc).__name__}: {exc}", False
+    malformed = next((
+        text for text, complete, name in (
+            (downstream_text, downstream_complete, "downstream_fn"),
+            (ancestor_text, ancestor_complete, "ancestor_fn"),
+        ) if not complete and text.startswith(f"malformed {name} callback result:")
+    ), "")
+    return downstream_text, downstream_complete, ancestor_text, ancestor_complete, malformed

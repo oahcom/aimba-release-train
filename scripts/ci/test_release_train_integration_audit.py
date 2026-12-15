@@ -670,6 +670,7 @@ class IntegrationProvenanceContractTests(unittest.TestCase):
                 self.assertEqual(verified, [])
                 self.assertEqual(len(rejected), 1)
                 self.assertIn("PR labels metadata is missing or malformed", rejected[0]["reason"])
+                self.assertEqual(rejected[0]["metadata_validation_error"], rejected[0]["reason"])
                 evidence.assert_not_called()
 
     def test_malformed_owner_reject_comment_container_is_auditable(self) -> None:
@@ -682,6 +683,7 @@ class IntegrationProvenanceContractTests(unittest.TestCase):
         self.assertEqual(verified, [])
         self.assertEqual(len(rejected), 1)
         self.assertIn("PR comments metadata is malformed", rejected[0]["reason"])
+        self.assertEqual(rejected[0]["metadata_validation_error"], rejected[0]["reason"])
         evidence.assert_not_called()
 
     def test_suffix_path_rejects_open_and_closed_unmerged_prs(self) -> None:

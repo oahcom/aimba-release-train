@@ -13,6 +13,11 @@ import sys
 from dataclasses import dataclass
 from typing import Any, Callable, Collection, Dict, List, Mapping, Optional, Sequence, Tuple
 
+try:
+    from scripts.ci.release_train_common import extract_pr_metadata_entries
+except ImportError:  # pragma: no cover
+    from release_train_common import extract_pr_metadata_entries  # type: ignore[no-redef]
+
 _LOWER_HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 _CONVERGENCE_ACTIONS = frozenset({"attest", "revert", "escalate"})
 _REVERT_SUBJECT_RE = re.compile(r'^(?:revert\b|chore\(revert\)|chore\(convergence\))', re.IGNORECASE)
@@ -375,12 +380,17 @@ def collect_blocking_ancestors_for_summary(
             if callable(get_meta):
                 try:
                     meta = get_meta(pr_num)
-                    raw_labels = meta.get("labels") if isinstance(meta, Mapping) else ()
-                    labels_by_pr[pr_num] = tuple(
+                    raw_labels = extract_pr_metadata_entries(meta, "labels", missing_ok=True) if isinstance(meta, Mapping) else ()
+                    lbls = [
                         str(lb.get("name") if isinstance(lb, Mapping) else lb).strip().lower()
                         for lb in (raw_labels or ())
                         if str(lb.get("name") if isinstance(lb, Mapping) else lb).strip()
-                    )
+                    ]
+                    raw_comments = extract_pr_metadata_entries(meta, "comments", missing_ok=True) if isinstance(meta, Mapping) else ()
+                    if any("aimba-owner-reject-isolation" in str(c.get("body") if isinstance(c, Mapping) else c).lower() for c in (raw_comments or ())):
+                        if "owner-reject" not in lbls:
+                            lbls.append("owner-reject")
+                    labels_by_pr[pr_num] = tuple(lbls)
                 except Exception as exc:
                     detail = f"{type(exc).__name__}: {exc}"[:400]
                     print(f"WARNING: failed to fetch PR #{pr_num} metadata: {detail}", file=sys.stderr)

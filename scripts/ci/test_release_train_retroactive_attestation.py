@@ -302,6 +302,37 @@ class RetroactiveAttestationUnitAndGitTests(unittest.TestCase):
                 else:
                     self.assertEqual(len(result), 1)
 
+    def test_malformed_pr_metadata_cannot_be_laundered_by_later_attestation(self) -> None:
+        self.repo.git("checkout", "-b", self.repo.today)
+        ancestor_sha = self.repo.commit("malformed-ancestor.txt", "ancestor\n", "feat: malformed PR metadata")
+        attestor_pr = 8299
+        message = (
+            f"chore(audit): attestor #{attestor_pr}\n\n"
+            f"{_attestation_block([ancestor_sha], reason='audited')}"
+        )
+        attestor_sha = self.repo.commit("malformed-attestor.txt", "attestor\n", message)
+        verified = [{
+            "pr_number": attestor_pr,
+            "commit": {"sha": attestor_sha, "message": message},
+            "pr_meta": {
+                "state": "MERGED", "mergedAt": "2026-12-14T02:00:00Z",
+                "mergeCommit": {"oid": attestor_sha},
+            },
+        }]
+        malformed = {
+            "pr_number": 8298,
+            "commit": {"sha": ancestor_sha},
+            "reason": "PR labels metadata is missing or malformed",
+            "metadata_validation_error": "PR labels metadata is missing or malformed",
+        }
+        result, remaining = int_helpers.apply_retroactive_pr_attestations(
+            verified, [malformed], repo_dir=str(self.repo.work),
+            commit_order={ancestor_sha: 0, attestor_sha: 1},
+            append_verified_via_fn=lambda record, method: record.update({"verified_via": method}),
+        )
+        self.assertEqual([item["commit"]["sha"] for item in result], [attestor_sha])
+        self.assertEqual(remaining, [malformed])
+
 
     def test_negative_attestation_rejections_fail_closed(self) -> None:
         self.repo.git("checkout", "-b", self.repo.today)
