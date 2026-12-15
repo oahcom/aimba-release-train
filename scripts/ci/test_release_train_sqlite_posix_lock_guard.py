@@ -182,31 +182,57 @@ def _expr_has_o_directory(node: ast.AST, dir_flag_vars: Set[str]) -> bool:
     return False
 
 
-def _collect_scope_taints(scope_node: ast.AST) -> Tuple[Set[str], Set[str]]:
-    tainted: Set[str] = set()
-    dir_flag_vars: Set[str] = set()
+def _collect_scope_taints(
+    scope_node: ast.AST,
+    inherited_tainted: Set[str],
+    inherited_dir_flags: Set[str],
+) -> Tuple[Set[str], Set[str]]:
+    param_names: Set[str] = set()
     if isinstance(scope_node, (ast.FunctionDef, ast.AsyncFunctionDef)):
         for arg in (
             list(scope_node.args.posonlyargs)
             + list(scope_node.args.args)
             + list(scope_node.args.kwonlyargs)
         ):
-            if _name_suggests_sqlite_path(arg.arg):
-                tainted.add(arg.arg)
+            param_names.add(arg.arg)
+        if scope_node.args.vararg is not None:
+            param_names.add(scope_node.args.vararg.arg)
+        if scope_node.args.kwarg is not None:
+            param_names.add(scope_node.args.kwarg.arg)
 
     assigns: List[Tuple[List[str], ast.AST]] = []
-    for node in ast.walk(scope_node):
-        if node is not scope_node and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            continue
-        if isinstance(node, ast.Assign):
-            names: List[str] = []
-            for t in node.targets:
-                names.extend(_target_names(t))
-            assigns.append((names, node.value))
-        elif isinstance(node, ast.AnnAssign) and node.value is not None:
-            assigns.append((_target_names(node.target), node.value))
-        elif isinstance(node, ast.NamedExpr):
-            assigns.append((_target_names(node.target), node.value))
+    assigned_names: Set[str] = set()
+
+    def _collect_assigns(node: ast.AST) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            if isinstance(child, ast.Assign):
+                names: List[str] = []
+                for t in child.targets:
+                    names.extend(_target_names(t))
+                assigns.append((names, child.value))
+                assigned_names.update(names)
+            elif isinstance(child, ast.AnnAssign):
+                names = _target_names(child.target)
+                assigned_names.update(names)
+                if child.value is not None:
+                    assigns.append((names, child.value))
+            elif isinstance(child, ast.NamedExpr):
+                names = _target_names(child.target)
+                assigns.append((names, child.value))
+                assigned_names.update(names)
+            _collect_assigns(child)
+
+    _collect_assigns(scope_node)
+
+    shadowed = param_names | assigned_names
+    tainted: Set[str] = set(inherited_tainted) - shadowed
+    dir_flag_vars: Set[str] = set(inherited_dir_flags) - shadowed
+
+    for pname in param_names:
+        if _name_suggests_sqlite_path(pname):
+            tainted.add(pname)
 
     changed = True
     while changed:
@@ -249,9 +275,7 @@ def scan_source_for_sqlite_raw_opens(source: str, filename: str = "<memory>") ->
     violations: List[str] = []
 
     def _visit_scope(scope_node: ast.AST, inherited_tainted: Set[str], inherited_dir_flags: Set[str]) -> None:
-        local_tainted, local_dir_flags = _collect_scope_taints(scope_node)
-        tainted = inherited_tainted | local_tainted
-        dir_flags = inherited_dir_flags | local_dir_flags
+        tainted, dir_flags = _collect_scope_taints(scope_node, inherited_tainted, inherited_dir_flags)
 
         def _walk_body(node: ast.AST) -> None:
             for child in ast.iter_child_nodes(node):
@@ -403,6 +427,32 @@ class TestSqlitePosixLockAstGuard(unittest.TestCase):
                 "    with Path.open(r_db, 'rb') as fh:\n"
                 "        return fh.read(16)\n"
             ),
+            "cross_function_same_flags_name": (
+                "import os\n"
+                "def fn_a(db_file):\n"
+                "    flags = os.O_RDONLY | os.O_DIRECTORY\n"
+                "    fd = os.open(str(db_file.parent), flags)\n"
+                "    os.close(fd)\n"
+                "def fn_b(db_file):\n"
+                "    flags = os.O_CREAT | os.O_WRONLY | getattr(os, 'O_NOFOLLOW', 0)\n"
+                "    fd = os.open(str(db_file), flags, 0o600)\n"
+                "    os.close(fd)\n"
+            ),
+            "outer_dir_flags_shadowed_by_local_assign": (
+                "import os\n"
+                "flags = os.O_RDONLY | os.O_DIRECTORY\n"
+                "def init_db(db_file):\n"
+                "    flags = os.O_CREAT | os.O_WRONLY\n"
+                "    fd = os.open(str(db_file), flags, 0o600)\n"
+                "    os.close(fd)\n"
+            ),
+            "outer_dir_flags_shadowed_by_param": (
+                "import os\n"
+                "flags = os.O_RDONLY | os.O_DIRECTORY\n"
+                "def init_db(db_file, flags):\n"
+                "    fd = os.open(str(db_file), flags, 0o600)\n"
+                "    os.close(fd)\n"
+            ),
         }
         for label, snippet in bad_cases.items():
             with self.subTest(bad_case=label):
@@ -432,6 +482,15 @@ class TestSqlitePosixLockAstGuard(unittest.TestCase):
                 "    dflags = os.O_RDONLY | os.O_DIRECTORY\n"
                 "    dir_fd = os.open(str(db_path.parent), dflags)\n"
                 "    os.close(dir_fd)\n"
+            ),
+            "cross_function_same_p_name": (
+                "def fn_a(db_file):\n"
+                "    p = str(db_file)\n"
+                "    return p\n"
+                "def fn_b():\n"
+                "    p = '/tmp/readme.txt'\n"
+                "    with open(p, 'r') as fh:\n"
+                "        return fh.read()\n"
             ),
         }
         for label, snippet in good_cases.items():
