@@ -361,6 +361,7 @@ class ConvergenceRunnerTests(unittest.TestCase):
                 base_ref=target,
                 ai_eval_fn=lambda _p: '{"action":"attest","reason":"valid ancestor needed downstream"}',
                 open_pr_fn=lambda *_a: "https://github.com/oahcom/AiMemoryBrainArchitecture/pull/9999",
+                inflight_pr_fn=lambda _r, _s: False,
                 state_path=root / "hook_state.json",
             )
             self.assertEqual(len(results), 1)
