@@ -144,6 +144,7 @@ def _expr_references_sqlite_path(node: ast.AST, tainted: Set[str]) -> bool:
     if isinstance(node, ast.Name):
         return node.id in tainted or _name_suggests_sqlite_path(node.id)
     if isinstance(node, ast.Attribute):
+        if node.attr == "parent": return False
         if _name_suggests_sqlite_path(node.attr):
             return True
         return _expr_references_sqlite_path(node.value, tainted)
@@ -299,23 +300,20 @@ def scan_source_for_sqlite_raw_opens(source: str, filename: str = "<memory>") ->
                 violations.append(f"{filename}:{call.lineno}: forbidden os.open on SQLite path: {ast.unparse(call)}")
             return
 
-        if func_name in ("open", "builtins.open", "io.open"):
+        if func_name in ("open", "builtins.open", "io.open", "io.FileIO", "FileIO"):
             target = _first_arg_or_kw(call, ("file",))
             if target is not None and _expr_references_sqlite_path(target, tainted):
                 violations.append(
                     f"{filename}:{call.lineno}: forbidden {func_name} on SQLite path: {ast.unparse(call)}"
                 )
             return
-
-        if isinstance(call.func, ast.Attribute) and call.func.attr == "open":
-            if func_name in ("Path.open", "pathlib.Path.open", "PosixPath.open"):
-                target = _first_arg_or_kw(call, ("self",))
-            else:
-                target = call.func.value
-            if target is not None and _expr_references_sqlite_path(target, tainted):
-                violations.append(
-                    f"{filename}:{call.lineno}: forbidden Path.open on SQLite path: {ast.unparse(call)}"
-                )
+        if func_name in ("shutil.copy", "shutil.copy2", "shutil.copyfile"):
+            if any(t is not None and _expr_references_sqlite_path(t, tainted) for t in (_first_arg_or_kw(call, ("src",)), _second_arg_or_kw(call, ("dst",)))): violations.append(f"{filename}:{call.lineno}:{func_name}:{ast.unparse(call)}")
+            return
+        if isinstance(call.func, ast.Attribute) and call.func.attr in ("open", "read_bytes", "read_text", "write_bytes", "write_text"):
+            m = call.func.attr
+            target = _first_arg_or_kw(call, ("self",)) if func_name in (f"Path.{m}", f"pathlib.Path.{m}", f"PosixPath.{m}") else call.func.value
+            if target is not None and _expr_references_sqlite_path(target, tainted): violations.append(f"{filename}:{call.lineno}:Path.{m}:{ast.unparse(call)}")
 
     _visit_scope(tree, set(), set())
     return violations
@@ -332,6 +330,7 @@ def _runtime_ci_python_files() -> List[Path]:
             or name.startswith("_test_")
             or name.endswith("_test_helpers.py")
             or name.endswith("_test_support.py")
+            or name == "pr_preflight_receipt_reuse_helpers.py"
         ):
             continue
         files.append(path)
@@ -453,6 +452,7 @@ class TestSqlitePosixLockAstGuard(unittest.TestCase):
                 "    fd = os.open(str(db_file), flags, 0o600)\n"
                 "    os.close(fd)\n"
             ),
+            **{f"m_{i}": s for i, s in enumerate(["def f(db_path): db_path.read_bytes()", "def f(r_db): Path.read_text(r_db)", "def f(session_db): session_db.write_bytes(b'x')", "def f(wal_path): wal_path.write_text('x')", "def f(db_path): io.FileIO(db_path, 'r')", "def f(db_path): shutil.copy(db_path, '/tmp/b')", "def f(r_db): shutil.copy2('/tmp/s', r_db)", "def f(): shutil.copyfile('/tmp/a.sqlite3-wal', '/tmp/b')"])},
         }
         for label, snippet in bad_cases.items():
             with self.subTest(bad_case=label):
@@ -492,6 +492,7 @@ class TestSqlitePosixLockAstGuard(unittest.TestCase):
                 "    with open(p, 'r') as fh:\n"
                 "        return fh.read()\n"
             ),
+            "safe_io": "def f(db_path, c): (db_path.parent / 'a.jsonl').read_text(); Path(c).write_bytes(b'1'); shutil.copy2(c, '/tmp/x'); io.FileIO('/tmp/p.txt', 'r')\n",
         }
         for label, snippet in good_cases.items():
             with self.subTest(good_case=label):

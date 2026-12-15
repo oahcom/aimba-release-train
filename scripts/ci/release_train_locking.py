@@ -364,7 +364,10 @@ def resolve_optional_repo_profile(repo: str, *, profile: Optional[RepoProfile] =
 def _reconcile_main_with_profile(gh: Any, checks: Sequence[str], specs: Optional[Sequence[Tuple[str, int]]], p: Optional[RepoProfile]) -> None:
     if p is None: gh.reconcile_main_protection(checks, locked=True); return
     bp = p.branch_protection
-    if specs is not None or not bp.strict_status_checks or not bp.enforce_admins or bp.allow_force_pushes or bp.allow_deletions or bp.required_linear_history or bp.required_conversation_resolution:
+    import inspect
+    try: supports_full = "required_linear_history" in inspect.signature(gh.reconcile_main_protection).parameters
+    except (TypeError, ValueError): supports_full = False
+    if supports_full or specs is not None or not bp.strict_status_checks or not bp.enforce_admins or bp.allow_force_pushes or bp.allow_deletions or bp.required_linear_history or bp.required_conversation_resolution:
         gh.reconcile_main_protection(checks, locked=bp.lock_main, strict=bp.strict_status_checks, enforce_admins=bp.enforce_admins, allow_force_pushes=bp.allow_force_pushes, allow_deletions=bp.allow_deletions, required_linear_history=bp.required_linear_history, required_conversation_resolution=bp.required_conversation_resolution, check_specs=specs)
     else: gh.reconcile_main_protection(checks, locked=bp.lock_main)
 
@@ -503,6 +506,8 @@ def _emergency_revert_tag_impl(
     wait_for_required_checks_fn: Callable[..., Any],
 ) -> Dict[str, Any]:
     """Forward-revert a released tag without rewriting main history."""
+    from repo_profile import FORBIDDEN_AUTO_MERGE_REPOS
+    if repo.strip().lower() in FORBIDDEN_AUTO_MERGE_REPOS: raise RuntimeError(f"forbidden repo: {repo}")
     lock_path = Path(lock_file)
     lock_fd = _open_lock_file(lock_path)
     with os.fdopen(lock_fd, "r+", encoding="utf-8") as lf:

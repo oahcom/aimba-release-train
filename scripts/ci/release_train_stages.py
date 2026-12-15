@@ -162,6 +162,14 @@ def stage_preflight_and_branch(
                     f"rollover_retarget_failed branch={tb} status={rr_res.get('status')}"
                 )
     prs = gh.list_ready_prs(today_branch=tb if sel.today_branch_exists else None)
+    from _release_train_pr_owner_gate_gh import P0_HOTFIX_LABEL, resolve_trusted_logins, verify_trusted_p0_hotfix_actor
+    from release_train_locking import resolve_optional_repo_profile
+    prof, thf = resolve_optional_repo_profile(cfg.repo), set()
+    en, lbl, to = (prof.hotfix_priority.enabled, prof.hotfix_priority.label, prof.hotfix_priority.trusted_only) if prof else (True, P0_HOTFIX_LABEL, True)
+    tl = frozenset(u.strip().lower() for u in prof.review_gate.trusted_logins if u.strip()) if prof else resolve_trusted_logins()
+    evf = (lambda r, n, p: gh._run_with_transient_retry(["gh", "api", f"repos/{r}/issues/{n}/events?per_page=100&page={p}"])) if hasattr(gh, "_run_with_transient_retry") else None
+    for pr in (prs if en else ()):
+        if lbl.strip().lower() in {str(x).strip().lower() for x in (getattr(pr, "labels", None) or ())} and (not to or verify_trusted_p0_hotfix_actor(cfg.repo, pr.number, label=lbl, trusted_logins=tl, fetch_events_fn=evf)[0]): thf.add(pr.number)
     elig, skip = rt.select_eligible_prs(
         prs,
         require_review_evidence=cfg.require_review_evidence,
@@ -169,6 +177,7 @@ def stage_preflight_and_branch(
         require_linked_issue=True,
         issue_verifier=make_github_issue_verifier(gh),
         repo_name=cfg.repo,
+        trusted_hotfix_prs=frozenset(thf),
     )
     return PreflightContext(cfg, gh, sel, td, tnow, tb, nb, rt.daily_release_tag(tnow), sel.today_branch_exists, sv, isv, tuple(elig), tuple(skip)), ug
 

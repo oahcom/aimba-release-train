@@ -507,7 +507,7 @@ class PromotionSplitIntegrationTests(unittest.TestCase):
             mock.patch.object(release_train, "promote_approved_candidates", side_effect=split_wrapper),
         ):
             result = release_train.run_release_train(
-                "oahcom/aimba-release-train",
+                "oahcom/AiMemoryBrainArchitecture",
                 dry_run=False,
                 lock_file=str(root / "train.lock"),
                 require_review_evidence=True,
