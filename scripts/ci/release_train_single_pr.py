@@ -425,6 +425,10 @@ def run_single_pr_squash(
         raise RuntimeError(f"profile.enabled is false for {prof.repo}")
     if prof.merge_strategy.mode != "single_pr_squash":
         raise RuntimeError(f"mode is {prof.merge_strategy.mode!r} for {prof.repo}")
+    if prof.required_ci.source != "inline_checks" or not prof.required_ci.checks:
+        raise RuntimeError(
+            f"single_pr_squash requires required_ci.source='inline_checks' with non-empty checks for {prof.repo}"
+        )
 
     cb = circuit_breaker_path or prof.post_merge_deploy.circuit_breaker_path
     if cb and os.path.lexists(cb):

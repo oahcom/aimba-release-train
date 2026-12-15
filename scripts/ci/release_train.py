@@ -180,6 +180,8 @@ def run_release_train(
     prof = resolve_optional_repo_profile(repo)
     if prof is not None and prof.enabled is not True:
         raise RuntimeError(f"repo profile disabled: {repo}")
+    if prof is not None and prof.merge_strategy.mode == "single_pr_squash":
+        raise RuntimeError(f"single_pr_squash repo must use run_single_pr_squash: {repo}")
     effective_max_commits = resolve_max_commits(max_commits)
     rts = _get_release_train_status()
     lock_path = Path(lock_file)
@@ -519,14 +521,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     prof = resolve_optional_repo_profile(args.repo)
     if prof is not None and prof.enabled is not True:
         raise RuntimeError(f"repo profile disabled: {args.repo}")
-    if prof is not None and prof.merge_strategy.mode == "single_pr_squash":
-        from release_train_single_pr import run_single_pr_squash
-        raw_argv = sys.argv[1:] if argv is None else list(argv)
-        lf = args.lock_file if any(a == "--lock-file" or a.startswith("--lock-file=") for a in raw_argv) else prof.state_isolation.lock_file
-        print(json.dumps(run_single_pr_squash(args.repo, dry_run=args.dry_run, lock_file=lf, circuit_breaker_path=args.circuit_breaker_path, session_db=args.session_db), ensure_ascii=False, indent=2))
-        return 0
-    effective_batch_size = load_split_execution_config(explicit_batch_size=args.batch_size).promotion_batch_size
     try:
+        if prof is not None and prof.merge_strategy.mode == "single_pr_squash":
+            from release_train_single_pr import run_single_pr_squash
+            raw_argv = sys.argv[1:] if argv is None else list(argv)
+            lf = args.lock_file if any(a == "--lock-file" or a.startswith("--lock-file=") for a in raw_argv) else prof.state_isolation.lock_file
+            print(json.dumps(run_single_pr_squash(args.repo, dry_run=args.dry_run, lock_file=lf, circuit_breaker_path=args.circuit_breaker_path, session_db=args.session_db), ensure_ascii=False, indent=2))
+            return 0
+        effective_batch_size = load_split_execution_config(explicit_batch_size=args.batch_size).promotion_batch_size
         check_github_rate_limit_budget(GitHubCLI(args.repo, dry_run=args.dry_run)._run)
         summary = run_release_train(
             args.repo, dry_run=args.dry_run, lock_file=args.lock_file,
