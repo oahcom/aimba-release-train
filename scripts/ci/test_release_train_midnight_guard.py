@@ -35,7 +35,7 @@ class MidnightReleaseGuardTests(unittest.TestCase):
             mock.patch.object(rt, "GitHubCLI", return_value=fake),
             mock.patch.object(rt, "load_required_checks", return_value=("required",)),
         ):
-            rt.ensure_branch_locks("oahcom/aimba-release-train", now=today, lock_file=None)
+            rt.ensure_branch_locks("oahcom/AiMemoryBrainArchitecture", now=today, lock_file=None)
         self.assertEqual(calls, [("release/2026-12-07", True), ("release/2026-12-06", True)])
         fake.list_release_branches.assert_called_once_with()
 
@@ -57,7 +57,7 @@ class MidnightReleaseGuardTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             lock_path = Path(td) / "train.lock"
             rt._write_tx_checkpoint(lock_path, {
-                "repo": "oahcom/aimba-release-train",
+                "repo": "oahcom/AiMemoryBrainArchitecture",
                 "target_sha": "c" * 40,
                 "main_before": "d" * 40,
                 "today_branch": "release/2026-12-07",
@@ -80,7 +80,7 @@ class MidnightReleaseGuardTests(unittest.TestCase):
                 mock.patch.object(rt, "load_required_checks", return_value=("required",)),
             ):
                 rt.ensure_branch_locks(
-                    "oahcom/aimba-release-train",
+                    "oahcom/AiMemoryBrainArchitecture",
                     now=datetime(2026, 12, 8, tzinfo=rt.CST),
                     lock_file=str(lock_path),
                 )
@@ -91,7 +91,7 @@ class MidnightReleaseGuardTests(unittest.TestCase):
 
     def test_corrupt_phase2_checkpoint_fails_closed_without_exempting_history(self) -> None:
         base_cp = {
-            "repo": "oahcom/aimba-release-train",
+            "repo": "oahcom/AiMemoryBrainArchitecture",
             "target_sha": "c" * 40,
             "main_before": "d" * 40,
             "today_branch": "release/2026-12-07",
@@ -122,7 +122,7 @@ class MidnightReleaseGuardTests(unittest.TestCase):
                 ):
                     with self.assertRaisesRegex(RuntimeError, "Invalid Phase 2 checkpoint"):
                         rt.ensure_branch_locks(
-                            "oahcom/aimba-release-train",
+                            "oahcom/AiMemoryBrainArchitecture",
                             now=datetime(2026, 12, 8, tzinfo=rt.CST),
                             lock_file=str(lock_path),
                         )
@@ -187,7 +187,7 @@ class MidnightReleaseGuardTests(unittest.TestCase):
         ):
             with self.assertRaisesRegex(RuntimeError, "Malformed remote release branch name"):
                 rt.ensure_branch_locks(
-                    "oahcom/aimba-release-train",
+                    "oahcom/AiMemoryBrainArchitecture",
                     now=datetime(2026, 12, 8, tzinfo=rt.CST),
                     lock_file=None,
                 )
@@ -216,7 +216,7 @@ class MidnightReleaseGuardTests(unittest.TestCase):
         ):
             with self.assertRaises(RuntimeError) as ctx:
                 rt.ensure_branch_locks(
-                    "oahcom/aimba-release-train",
+                    "oahcom/AiMemoryBrainArchitecture",
                     now=datetime(2026, 12, 8, tzinfo=rt.CST),
                     lock_file=None,
                 )
@@ -231,7 +231,7 @@ class MidnightReleaseGuardTests(unittest.TestCase):
     def test_corrupt_checkpoint_still_locks_main_and_all_historical_branches_before_failing_loud(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             lock_path = Path(td) / "train.lock"
-            rt._write_tx_checkpoint(lock_path, {"repo": "oahcom/aimba-release-train", "target_sha": "bad"})
+            rt._write_tx_checkpoint(lock_path, {"repo": "oahcom/AiMemoryBrainArchitecture", "target_sha": "bad"})
             calls = []
             fake = mock.Mock()
             fake.tag_exists.return_value = False
@@ -249,7 +249,7 @@ class MidnightReleaseGuardTests(unittest.TestCase):
             ):
                 with self.assertRaisesRegex(RuntimeError, "Invalid Phase 2 checkpoint"):
                     rt.ensure_branch_locks(
-                        "oahcom/aimba-release-train",
+                        "oahcom/AiMemoryBrainArchitecture",
                         now=datetime(2026, 12, 8, tzinfo=rt.CST),
                         lock_file=str(lock_path),
                     )
