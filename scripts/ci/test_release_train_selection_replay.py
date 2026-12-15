@@ -531,6 +531,7 @@ class AuditAndReplayIntegrationBranchBareGitTest(unittest.TestCase):
         )
 
         # 2. Add new verified commit C2 on top of M_conv -> must fast-forward bridge to C2
+        self.harness.git("checkout", self.harness.today)
         c2 = self.harness.commit("b.txt", "beta\n", "feat: beta (#802)")
         self.harness.git("push", "origin", self.harness.today)
         pr_meta[802] = self.harness.make_pr_meta(802, c2, title="feat: beta")
