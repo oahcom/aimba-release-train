@@ -1,13 +1,7 @@
 """Mutex locking, Phase 2 transaction checkpoints, branch lock reconciliation, and emergency revert."""
 from __future__ import annotations
 
-import fcntl
-import json
-import os
-import re
-import sys
-import tempfile
-import time
+import errno, fcntl, json, os, re, stat, sys, tempfile, time
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -16,31 +10,31 @@ _CI_DIR = str(Path(__file__).resolve().parent)
 if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
-from release_train_integration import (
-    retarget_open_prs,
-    should_keep_release_branch_locked,
-    sync_release_branch_to_main,
-)
-from release_train_phase2 import run_phase2_promotion
+from release_train_integration import retarget_open_prs, should_keep_release_branch_locked, sync_release_branch_to_main
 from release_train_selection import CST, format_release_notes, may_unlock_release_date
 
 try:
+    from scripts.ci._release_train_state_io import (
+        StateIOError, locked_state_file, open_nofollow_lock_file,
+        read_json_object_nofollow, read_text_nofollow, write_json_atomic,
+    )
+except ImportError:
+    from _release_train_state_io import (  # type: ignore[no-redef]
+        StateIOError, locked_state_file, open_nofollow_lock_file,
+        read_json_object_nofollow, read_text_nofollow, write_json_atomic,
+    )
+
+try:
     from scripts.ci._release_train_locking_helpers import (
-        build_skipped_train_active_result,
-        compensate_today_branch_protection_failure,
-        load_active_checkpoint_state,
-        reconcile_daily_branches,
-        reconcile_historical_release_branches,
-        resolve_today_branch_base_ref,
+        build_skipped_train_active_result, compensate_today_branch_protection_failure,
+        load_active_checkpoint_state, reconcile_daily_branches,
+        reconcile_historical_release_branches, resolve_today_branch_base_ref,
     )
 except ImportError:
     from _release_train_locking_helpers import (  # type: ignore[no-redef]
-        build_skipped_train_active_result,
-        compensate_today_branch_protection_failure,
-        load_active_checkpoint_state,
-        reconcile_daily_branches,
-        reconcile_historical_release_branches,
-        resolve_today_branch_base_ref,
+        build_skipped_train_active_result, compensate_today_branch_protection_failure,
+        load_active_checkpoint_state, reconcile_daily_branches,
+        reconcile_historical_release_branches, resolve_today_branch_base_ref,
     )
 
 MAX_LOCK_HOLD_SECONDS = 12600
@@ -95,43 +89,38 @@ def _tx_checkpoint_path(lock_path: Path) -> Path:
 
 def _write_tx_checkpoint(lock_path: Path, payload: Dict[str, Any]) -> Path:
     cp = _tx_checkpoint_path(lock_path)
-    cp.parent.mkdir(parents=True, exist_ok=True)
-    tmp = cp.with_suffix(".tmp")
-    data = json.dumps(payload, ensure_ascii=False, indent=2)
-    with open(tmp, "w", encoding="utf-8") as fh:
-        fh.write(data)
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp, cp)
-    dir_fd = os.open(str(cp.parent), os.O_RDONLY)
-    try:
-        os.fsync(dir_fd)
-    finally:
-        os.close(dir_fd)
-    return cp
+    with locked_state_file(cp, shared=False):
+        return write_json_atomic(cp, payload, indent=2, sort_keys=False, ensure_ascii=False)
 
 
 def _load_tx_checkpoint(lock_path: Path) -> Optional[Dict[str, Any]]:
     cp = _tx_checkpoint_path(lock_path)
-    if not cp.is_file():
+    if not cp.parent.exists():
         return None
-    data = json.loads(cp.read_text(encoding="utf-8"))
-    if not isinstance(data, dict) or not data.get("target_sha"):
-        raise RuntimeError(f"Corrupt Phase 2 checkpoint at {cp}")
+    with locked_state_file(cp, shared=True):
+        data = read_json_object_nofollow(cp)
+    if data is None:
+        return None
+    if not data.get("target_sha"):
+        raise StateIOError(f"Corrupt Phase 2 checkpoint at {cp}")
     return data
 
 
 def _clear_tx_checkpoint(lock_path: Path) -> None:
+    cp = _tx_checkpoint_path(lock_path)
+    if not cp.parent.exists():
+        return
     try:
-        _tx_checkpoint_path(lock_path).unlink(missing_ok=True)
-    except OSError:
-        pass
+        with locked_state_file(cp, shared=False):
+            cp.unlink(missing_ok=True)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise
 
 
 def _open_lock_file(lock_path: Path) -> int:
-    """Open lock file with O_CREAT|O_RDWR so contention never truncates or resets mtime."""
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    return os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    """Open lock file with O_CREAT|O_RDWR|O_NOFOLLOW (0o600, regular file) without truncating."""
+    return open_nofollow_lock_file(lock_path)
 
 
 def _write_lock_metadata(fd: int, acquired_at: Optional[float] = None) -> None:
@@ -145,27 +134,30 @@ def _write_lock_metadata(fd: int, acquired_at: Optional[float] = None) -> None:
 def _read_lock_hold_age(lock_path: Path, now: Optional[float] = None) -> float:
     cur = now if now is not None else time.time()
     try:
-        raw = lock_path.read_text(encoding="utf-8").strip()
+        raw = (read_text_nofollow(lock_path) or "").strip()
         if raw:
             obj = json.loads(raw)
             if isinstance(obj, dict) and isinstance(obj.get("acquired_at"), (int, float)):
                 return max(0.0, cur - float(obj["acquired_at"]))
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise
     except Exception:
         pass
     try:
-        return max(0.0, cur - lock_path.stat().st_mtime)
-    except OSError:
+        st = os.lstat(str(lock_path))
+        if stat.S_ISLNK(st.st_mode):
+            raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), str(lock_path))
+        return max(0.0, cur - st.st_mtime)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise
         return 0.0
 
 
 def _acquire_flock_with_retry(
-    fd: int,
-    *,
-    lock_file: str,
-    timeout_seconds: float = 30.0,
-    poll_interval_seconds: float = 0.5,
-    sleep_fn: Callable[[float], None] = time.sleep,
-    clock_fn: Callable[[], float] = time.monotonic,
+    fd: int, *, lock_file: str, timeout_seconds: float = 30.0, poll_interval_seconds: float = 0.5,
+    sleep_fn: Callable[[float], None] = time.sleep, clock_fn: Callable[[], float] = time.monotonic,
 ) -> None:
     """Acquire exclusive flock with bounded retry to absorb brief watchdog overlap."""
     deadline = clock_fn() + max(0.0, timeout_seconds)
@@ -189,19 +181,15 @@ def _acquire_flock_with_retry(
 
 
 def recover_phase2_checkpoint(
-    gh: Any,
-    repo: str,
-    pending_tx: Dict[str, Any],
-    lock_path: Path,
-    train_status: Any,
-    *,
-    load_required_checks_fn: Callable[..., Any],
-    run_phase2_promotion_fn: Callable[..., Any] = run_phase2_promotion,
+    gh: Any, repo: str, pending_tx: Dict[str, Any], lock_path: Path, train_status: Any,
+    *, load_required_checks_fn: Callable[..., Any], run_phase2_promotion_fn: Optional[Callable[..., Any]] = None,
     retarget_open_prs_fn: Callable[..., Any] = retarget_open_prs,
     write_tx_checkpoint_fn: Callable[..., Any] = _write_tx_checkpoint,
     clear_tx_checkpoint_fn: Callable[..., Any] = _clear_tx_checkpoint,
 ) -> Dict[str, Any]:
     """Resume an unfinished Phase 2 promotion checkpoint after cross-process crash recovery."""
+    if run_phase2_promotion_fn is None:
+        from release_train_phase2 import run_phase2_promotion as run_phase2_promotion_fn
     with tempfile.TemporaryDirectory(prefix="aimba-release-recover-") as rdir:
         repo_url = f"https://github.com/{repo}.git"
         ref_repo = os.environ.get("AIMBA_GIT_REFERENCE_REPO", "").strip()
@@ -228,31 +216,20 @@ def recover_phase2_checkpoint(
 
 
 def execute_phase2_promotion_with_toctou(
-    gh: Any,
-    repo: str,
-    tmpdir: str,
-    lock_path: Path,
-    *,
-    tag_base: str,
-    today_branch: str,
-    next_branch: str,
-    main_sha: str,
-    last_good_sha: str,
-    accepted: Sequence[int],
-    ejected: Sequence[Dict[str, Any]],
-    skipped: Sequence[Tuple[int, str]],
-    approval_decision: Any,
-    active_required: Sequence[str],
-    on_promotion_started: Callable[[], None],
-    partial_batch: bool = False,
+    gh: Any, repo: str, tmpdir: str, lock_path: Path, *, tag_base: str, today_branch: str, next_branch: str,
+    main_sha: str, last_good_sha: str, accepted: Sequence[int], ejected: Sequence[Dict[str, Any]],
+    skipped: Sequence[Tuple[int, str]], approval_decision: Any, active_required: Sequence[str],
+    on_promotion_started: Callable[[], None], partial_batch: bool = False,
     format_release_notes_fn: Callable[..., str] = format_release_notes,
-    run_phase2_promotion_fn: Callable[..., str] = run_phase2_promotion,
+    run_phase2_promotion_fn: Optional[Callable[..., str]] = None,
     retarget_open_prs_fn: Callable[..., Any] = retarget_open_prs,
     write_tx_checkpoint_fn: Callable[..., Any] = _write_tx_checkpoint,
     clear_tx_checkpoint_fn: Callable[..., Any] = _clear_tx_checkpoint,
     phase2_meta_out: Optional[Dict[str, Any]] = None,
 ) -> str:
     """Verify origin/main TOCTOU guard, persist Phase 2 tx checkpoint, and promote official branches."""
+    if run_phase2_promotion_fn is None:
+        from release_train_phase2 import run_phase2_promotion as run_phase2_promotion_fn
     notes = format_release_notes_fn(
         tag=tag_base, today_branch=today_branch, next_branch=next_branch,
         main_before=main_sha, main_after=last_good_sha,
@@ -287,12 +264,8 @@ def execute_phase2_promotion_with_toctou(
 
 
 def _maybe_create_today_branch(
-    gh: Any,
-    today_branch: str,
-    historical_branches: Sequence[str],
-    required_checks: Sequence[str],
-    errors: List[str],
-    warnings: List[str],
+    gh: Any, today_branch: str, historical_branches: Sequence[str],
+    required_checks: Sequence[str], errors: List[str], warnings: List[str],
 ) -> bool:
     """Auto-create today's release branch from the latest prior release/* (or main when behind/empty)."""
     base_ref = resolve_today_branch_base_ref(gh, today_branch, historical_branches, warnings)
@@ -323,13 +296,9 @@ def _maybe_create_today_branch(
 
 
 def _acquire_watchdog_lock(
-    lock_file: Optional[str],
-    repo: str,
-    open_lock_file_fn: Callable[[Path], int],
-    write_lock_metadata_fn: Callable[[int], None],
-    read_lock_hold_age_fn: Callable[..., float],
-    max_lock_hold_seconds: int,
-    load_tx_checkpoint_fn: Callable[[Path], Optional[Dict[str, Any]]],
+    lock_file: Optional[str], repo: str, open_lock_file_fn: Callable[[Path], int],
+    write_lock_metadata_fn: Callable[[int], None], read_lock_hold_age_fn: Callable[..., float],
+    max_lock_hold_seconds: int, load_tx_checkpoint_fn: Callable[[Path], Optional[Dict[str, Any]]],
     validate_checkpoint_fn: Callable[[Dict[str, Any], str], str],
 ) -> Tuple[Optional[Any], Optional[Dict[str, Any]]]:
     if not lock_file:
@@ -354,15 +323,9 @@ def _acquire_watchdog_lock(
 
 
 def _ensure_branch_locks_impl(
-    repo: str,
-    *,
-    now: Optional[datetime] = None,
-    lock_file: Optional[str] = None,
-    sync_active_branches: bool = True,
-    github_cli_cls: Any,
-    load_required_checks_fn: Callable[..., Any],
-    daily_release_branches_fn: Callable[..., Any],
-    daily_release_tag_fn: Callable[..., Any],
+    repo: str, *, now: Optional[datetime] = None, lock_file: Optional[str] = None,
+    sync_active_branches: bool = True, github_cli_cls: Any, load_required_checks_fn: Callable[..., Any],
+    daily_release_branches_fn: Callable[..., Any], daily_release_tag_fn: Callable[..., Any],
     should_keep_locked_fn: Callable[..., bool] = should_keep_release_branch_locked,
     sync_release_branch_fn: Callable[..., Dict[str, Any]] = sync_release_branch_to_main,
     open_lock_file_fn: Callable[[Path], int] = _open_lock_file,

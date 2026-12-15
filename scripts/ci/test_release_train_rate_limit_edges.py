@@ -11,7 +11,6 @@ from pathlib import Path
 from unittest import mock
 
 import scripts.ci.gh_transient_retry as gtr
-import scripts.ci.gh_transient_retry_helpers as gtr_helpers
 from scripts.ci.gh_transient_retry import (
     _format_reset_utc,
     check_github_rate_limit_budget,
@@ -107,11 +106,8 @@ class RateLimitEdgeTests(unittest.TestCase):
         for leaked in ("inspect", "os", "tempfile", "parsedate_to_datetime", "Path", "dataclass"):
             self.assertFalse(hasattr(gtr, leaked), f"Unexpected leaked helper import {leaked!r}")
         self.assertIs(sys.modules["gh_transient_retry"], sys.modules["scripts.ci.gh_transient_retry"])
-        self.assertIs(
-            sys.modules["gh_transient_retry_helpers"],
-            sys.modules["scripts.ci.gh_transient_retry_helpers"],
-        )
-        self.assertIs(gtr.run_git_clone_with_retry, gtr_helpers.run_git_clone_with_retry)
+        self.assertNotIn("gh_transient_retry_helpers", sys.modules)
+        self.assertNotIn("scripts.ci.gh_transient_retry_helpers", sys.modules)
 
     def test_secondary_rate_limit_backoff_honors_monkeypatched_max_transient_backoff(self) -> None:
         def _op() -> str:
@@ -149,23 +145,6 @@ class RateLimitEdgeTests(unittest.TestCase):
             self.assertEqual(len(seen_retry_calls), 1)
             self.assertEqual(seen_retry_calls[0]["attempts"], 2)
 
-            # Standalone helper fallback when gh_transient_retry is absent from sys.modules
-            dest2 = Path(td) / "repo2"
-            saved = {
-                k: sys.modules.pop(k)
-                for k in ("gh_transient_retry", "scripts.ci.gh_transient_retry")
-                if k in sys.modules
-            }
-            try:
-                out2 = gtr_helpers.run_git_clone_with_retry(
-                    ["clone", "https://example.invalid/repo.git", str(dest2)],
-                    lambda args: (Path(args[-1]).mkdir(exist_ok=True), "cloned2")[1],
-                    attempts=2,
-                )
-            finally:
-                sys.modules.update(saved)
-            self.assertEqual(out2, "cloned2")
-
             # Explicit retry_fn injection
             dest3 = Path(td) / "repo3"
             injected_called = False
@@ -175,7 +154,7 @@ class RateLimitEdgeTests(unittest.TestCase):
                 injected_called = True
                 return fn()
 
-            out3 = gtr_helpers.run_git_clone_with_retry(
+            out3 = run_git_clone_with_retry(
                 ["clone", "https://example.invalid/repo.git", str(dest3)],
                 lambda args: (Path(args[-1]).mkdir(exist_ok=True), "cloned3")[1],
                 retry_fn=_injected,

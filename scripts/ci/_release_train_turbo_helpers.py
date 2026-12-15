@@ -592,7 +592,7 @@ def ensure_managed_target_repo(
     run_fn: Callable[..., Any] = subprocess.run,
 ) -> Path:
     """Ensure a writable non-bare clone of `repo_slug` exists with authenticated HTTPS origin."""
-    from scripts.ci.gh_transient_retry_helpers import run_git_clone_with_retry
+    from scripts.ci.gh_transient_retry import run_git_clone_with_retry
     from scripts.ci.release_train_git_utils import managed_repo_lock
     from scripts.ci.release_train_github import build_github_git_env
 
