@@ -17,9 +17,17 @@ sys.modules.setdefault("_release_train_turbo_helpers", sys.modules[__name__])
 sys.modules.setdefault("scripts.ci._release_train_turbo_helpers", sys.modules[__name__])
 
 try:
-    from scripts.ci.release_train_common import _terminate_remaining_process_group, run_interruptible_subprocess, signal_process_group
+    from scripts.ci.release_train_common import (
+        _terminate_remaining_process_group,
+        run_interruptible_subprocess,
+        signal_process_group,
+    )
 except ImportError:  # pragma: no cover
-    from release_train_common import _terminate_remaining_process_group, run_interruptible_subprocess, signal_process_group  # type: ignore[no-redef]
+    from release_train_common import (  # type: ignore[no-redef]
+        _terminate_remaining_process_group,
+        run_interruptible_subprocess,
+        signal_process_group,
+    )
 
 BASELINE_DIGEST_MAX_AGE_SECONDS = 3600
 _HEAD_SHA_RE = re.compile(r"(?im)\bhead_sha\s*[:=]\s*`?([0-9a-f]{40})`?")
@@ -876,13 +884,35 @@ def run_pre_cycle_governance_hooks(
                 for a in gate_actions
             ]
             bug_count = sum(1 for a in gate_actions if getattr(a, "is_bug", False))
-            transient_rollback_count = sum(1 for a in gate_actions if not getattr(a, "is_bug", False) and getattr(a, "verdict_classification", "") == VERDICT_CLASSIFICATION_TRANSIENT_ROLLBACK)
+            transient_rollback_count = sum(
+                1 for a in gate_actions
+                if not getattr(a, "is_bug", False)
+                and getattr(a, "verdict_classification", "") == VERDICT_CLASSIFICATION_TRANSIENT_ROLLBACK
+            )
             auto_merged_count = sum(1 for a in gate_actions if getattr(a, "action", "") == "auto_merged")
-            auto_merge_refused_count = sum(1 for a in gate_actions if getattr(a, "action", "") in ("auto_merge_refused", "auto_merge_attestation_abort"))
-            attempt_recorded_count = sum(1 for a in gate_actions if getattr(a, "action", "") == "attempt_already_recorded")
-            log_turbo_event("owner_gate", branch=active_release_branch, scanned=len(gate_actions), protocol_bugs=bug_count, transient_rollbacks=transient_rollback_count, auto_merged=auto_merged_count, auto_merge_refused=auto_merge_refused_count, attempt_already_recorded=attempt_recorded_count)
+            auto_merge_refused_count = sum(
+                1 for a in gate_actions
+                if getattr(a, "action", "") in ("auto_merge_refused", "auto_merge_attestation_abort")
+            )
+            attempt_recorded_count = sum(
+                1 for a in gate_actions
+                if getattr(a, "action", "") == "attempt_already_recorded"
+            )
+            log_turbo_event(
+                "owner_gate",
+                branch=active_release_branch,
+                scanned=len(gate_actions),
+                protocol_bugs=bug_count,
+                transient_rollbacks=transient_rollback_count,
+                auto_merged=auto_merged_count,
+                auto_merge_refused=auto_merge_refused_count,
+                attempt_already_recorded=attempt_recorded_count,
+            )
             if bug_count:
-                print(f"[turbo] ERROR [PROTOCOL_BUG]: owner_gate detected {bug_count} PR(s) with verdict=UNKNOWN (classification=bug)", file=sys.stderr)
+                print(
+                    f"[turbo] ERROR [PROTOCOL_BUG]: owner_gate detected {bug_count} PR(s) with verdict=UNKNOWN (classification=bug)",
+                    file=sys.stderr,
+                )
         except Exception as exc:
             safe_err = _sanitize_error(exc)
             summary["owner_gate"] = {"action": "error", "error": safe_err}

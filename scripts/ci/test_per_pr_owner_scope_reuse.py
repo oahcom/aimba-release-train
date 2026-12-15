@@ -932,6 +932,46 @@ class PerPrOwnerScopeReuseTest(RealGitDomainScopeReuseTestBase):
             )
         )
 
+    def test_collect_disjoint_pr_owner_scopes_early_exits_without_spawning_git(self) -> None:
+        from unittest import mock
+
+        fake_release_sha = "1" * 40
+        fake_pr_sha = "2" * 40
+        non_c_entries = {
+            "crates/mod_b/only_b.rs": ("100644", "100644", "a" * 40, "b" * 40, "M"),
+        }
+        with mock.patch.object(
+            rtos_scope.subprocess,
+            "run",
+            side_effect=AssertionError("subprocess.run must not be called on early exit"),
+        ) as mock_run:
+            # Case 1: invalid pr_head_shas -> pr_items is None -> early exit before git diff
+            self.assertIsNone(
+                rtos_scope.collect_disjoint_pr_owner_scopes(
+                    self.repo,
+                    owner_id="C",
+                    owners_cfg=self.owners_cfg,
+                    base_sha=self.base_sha,
+                    release_sha=fake_release_sha,
+                    pr_head_shas={-1: "not-a-sha"},
+                )
+            )
+            # Case 2: batch_raw_diff_entries has no files in Owner C's domain -> early exit before git remote lookup
+            self.assertIsNone(
+                rtos_scope.collect_disjoint_pr_owner_scopes(
+                    self.repo,
+                    owner_id="C",
+                    owners_cfg=self.owners_cfg,
+                    base_sha=self.base_sha,
+                    release_sha=fake_release_sha,
+                    pr_head_shas={101: fake_pr_sha},
+                    expected_pr_numbers=[101],
+                    repo=None,
+                    batch_raw_diff_entries=non_c_entries,
+                )
+            )
+            mock_run.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
