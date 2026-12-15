@@ -713,7 +713,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         digest_wait_timeout_seconds=args.digest_wait_timeout,
         bridge_urls=bridge_urls,
         so_mcp_url=so_mcp_url,
-        convergence_hook_fn=build_default_turbo_convergence_hook(repo=args.repo),
+        convergence_hook_fn=build_default_turbo_convergence_hook(
+            repo=args.repo,
+            repo_dir=os.environ.get("AIMBA_GIT_REFERENCE_REPO", ""),
+            ai_cmd=args.chatgpt_eval_cmd,
+        ),
         pre_cycle_hooks_fn=lambda d: _turbo_helpers.run_pre_cycle_governance_hooks(
             repo=args.repo,
             cst_date=d,
