@@ -261,6 +261,10 @@ def validate_repo_profile_dict(
         raise RepoProfileError(
             f"{source}.required_ci.checks: must be non-empty when source='inline_checks' and enabled or lock_main is true"
         )
+    if merge_strategy.mode == "single_pr_squash" and (enabled or branch_protection.lock_main) and (ci_src != "inline_checks" or not checks):
+        raise RepoProfileError(
+            f"{source}.required_ci: single_pr_squash requires source='inline_checks' with non-empty checks"
+        )
 
     p_dp = f"{source}.post_merge_deploy"
     dp = _obj(root["post_merge_deploy"], _DEPLOY_KEYS, p_dp)
