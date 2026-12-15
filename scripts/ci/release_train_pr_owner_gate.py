@@ -45,9 +45,10 @@ from scripts.ci._release_train_owner_gate_concurrency import (
     is_github_write_rate_limit_error, run_github_write_with_retry as _run_github_write_with_retry,
 )
 from scripts.ci._release_train_pr_owner_gate_gh import (
-    DEFAULT_TRUSTED_LOGINS, RETRY_COMMAND_RE, SYNC_BRANCH_RE, _TRANSIENT_DISPATCH_ERROR_RE,
+    DEFAULT_TRUSTED_LOGINS, P0_HOTFIX_LABEL, RETRY_COMMAND_RE, SYNC_BRANCH_RE, _TRANSIENT_DISPATCH_ERROR_RE,
     _effective_run_dt, _safe_remove_retry_label, _safe_rerun_pr_gate,
     has_explicit_retry_trigger, is_eligible_release_pr, resolve_trusted_logins,
+    verify_trusted_p0_hotfix_actor,
 )
 from scripts.ci._release_train_diff_fingerprint import (
     MAX_OWNER_GATE_RUNS, RECEIPT_RE, build_owner_gate_receipt_comment as _build_receipt_comment,
@@ -683,6 +684,7 @@ def scan_release_prs_for_owner_gate(
     submit_stagger_seconds: float | int | None = None,
     session_db: Path | str | None = None,
     abort_grace_seconds: float = DEFAULT_ABORT_SHUTDOWN_GRACE_SECONDS,
+    hotfix_verifier_fn: Callable[[str, int, str, frozenset[str]], tuple[bool, str]] | None = None,
 ) -> list[PRGateAction]:
     trusted, cap, actions, dispatched = resolve_trusted_logins(trusted_logins), resolve_max_prs_per_cycle(max_prs_per_cycle), [], 0
     auto_merge_enabled = (
@@ -719,8 +721,30 @@ def scan_release_prs_for_owner_gate(
         if is_eligible_release_pr(pr, active_release_branch=active_release_branch, trusted_logins=trusted)
     ]
     from scripts.ci._release_train_owner_gate_scan_priority import sort_eligible_prs_for_owner_gate
+    _hotfix_memo: dict[tuple[str, int, str], tuple[bool, str]] = {}
+
+    def _memoized_hotfix_verifier(
+        target_repo: str, pr_num: int, label: str, logins: frozenset[str],
+    ) -> tuple[bool, str]:
+        key = (target_repo, pr_num, (label or P0_HOTFIX_LABEL).strip().lower())
+        cached = _hotfix_memo.get(key)
+        if cached is not None:
+            return cached
+        if hotfix_verifier_fn is not None:
+            res = hotfix_verifier_fn(target_repo, pr_num, label, logins)
+        else:
+            res = verify_trusted_p0_hotfix_actor(
+                target_repo, pr_num, label=label, trusted_logins=logins,
+            )
+        _hotfix_memo[key] = res
+        return res
+
     eligible_prs = sort_eligible_prs_for_owner_gate(
-        eligible_prs, repo=repo, trusted_logins=trusted, attempt_state_path=attempt_state_path,
+        eligible_prs,
+        repo=repo,
+        trusted_logins=trusted,
+        attempt_state_path=attempt_state_path,
+        hotfix_verifier_fn=_memoized_hotfix_verifier,
     )
     dispatch_semaphore = threading.BoundedSemaphore(max_in_flight)
     _ephemeral_dir = tempfile.TemporaryDirectory(prefix="owner_gate_ephemeral_") if attempt_state_path is None else None

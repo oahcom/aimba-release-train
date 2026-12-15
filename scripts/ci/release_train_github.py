@@ -203,22 +203,24 @@ class GitHubCLI:
             )
         return self._run(["git", *subargs], cwd=cwd, env=env, timeout=timeout, **extra_kw)
 
-    def reconcile_main_protection(self, required_checks: Sequence[str], *, locked: bool = True) -> None:
+    def reconcile_main_protection(self, required_checks: Sequence[str], *, locked: bool = True, strict: bool = True, enforce_admins: bool = True, allow_force_pushes: bool = False, allow_deletions: bool = False, required_linear_history: Optional[bool] = None, required_conversation_resolution: Optional[bool] = None, check_specs: Optional[Sequence[Tuple[str, int]]] = None) -> None:
         """Declaratively reconcile main branch protection against the authoritative required contexts."""
         if self.dry_run:
             return
-        payload = {
+        payload: Dict[str, Any] = {
             "required_status_checks": {
-                "strict": True,
-                "checks": [{"context": c, "app_id": REQUIRED_CHECKS_APP_ID} for c in required_checks],
+                "strict": strict,
+                "checks": [{"context": ctx, "app_id": aid} for ctx, aid in check_specs] if check_specs is not None else [{"context": c, "app_id": REQUIRED_CHECKS_APP_ID} for c in required_checks],
             },
-            "enforce_admins": True,
+            "enforce_admins": enforce_admins,
             "required_pull_request_reviews": None,
             "restrictions": None,
-            "allow_force_pushes": False,
-            "allow_deletions": False,
+            "allow_force_pushes": allow_force_pushes,
+            "allow_deletions": allow_deletions,
             "lock_branch": locked,
         }
+        if required_linear_history is not None: payload["required_linear_history"] = required_linear_history
+        if required_conversation_resolution is not None: payload["required_conversation_resolution"] = required_conversation_resolution
         self._run_with_transient_retry(
             ["gh", "api", "-X", "PUT", f"repos/{self.repo}/branches/main/protection", "--input", "-"],
             input_text=json.dumps(payload),

@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import datetime as dt
 import inspect
+import json
 import os
 import re
+import subprocess
 import sys
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Mapping, Optional, Sequence
 
 _FENCE_OPEN_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
 _FENCE_CLOSE_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})[ \t]*$")
@@ -15,6 +17,7 @@ _BQ_PREFIX_RE = re.compile(r"^(?:[ ]{0,3}>[ \t]?)+")
 _BQ_BREAK_RE = re.compile(r"^[ ]{0,3}(?:#{1,6}(?:[ \t]|$)|(?:`{3,}|~{3,})|(?:[*][ \t]*){3,}$|(?:-[ \t]*){3,}$|(?:_[ \t]*){3,}$|(?:[-*+]|1[.)])[ \t]+)")
 _NONPARA_RE = re.compile(r"^[ ]{0,3}(?:#{1,6}(?:[ \t]+|$)|(?:[*][ \t]*){3,}$|(?:-[ \t]*){3,}$|(?:_[ \t]*){3,}$)")
 RETRY_LABEL = "owner-review-retry"
+P0_HOTFIX_LABEL = "priority:p0-hotfix"
 RELEASE_BRANCH_RE = re.compile(r"^release/(\d{4}-\d{2}-\d{2})$")
 DEFAULT_TRUSTED_LOGINS = frozenset({"oahcom", "aimba-release-train", "github-actions[bot]"})
 SYNC_BRANCH_RE = re.compile(r"^sync/main-to-release-(\d{4}-\d{2}-\d{2})$")
@@ -277,5 +280,75 @@ def has_explicit_retry_trigger(
         if RETRY_COMMAND_RE.search(strip_markdown_non_prose(str(comment.get("body") or ""))):
             return True
     return False
+
+
+def _default_fetch_issue_events_page(repo: str, pr_number: int, page: int) -> list[dict[str, Any]]:
+    proc = subprocess.run(
+        ["gh", "api", f"repos/{repo}/issues/{pr_number}/events?per_page=100&page={page}"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"gh api events failed rc={proc.returncode}")
+    data = json.loads(proc.stdout or "[]")
+    if not isinstance(data, list):
+        raise ValueError("gh api events returned non-list JSON")
+    return data
+
+
+def verify_trusted_p0_hotfix_actor(
+    repo: str,
+    pr_number: int,
+    *,
+    label: str = P0_HOTFIX_LABEL,
+    trusted_logins: frozenset[str],
+    fetch_events_fn: Optional[Callable[..., Any]] = None,
+    max_pages: int = 10,
+) -> tuple[bool, str]:
+    """Fail-closed check that the latest `labeled` event for `label` came from a trusted actor."""
+    if max_pages < 1:
+        return False, "p0_hotfix_denied_pagination_limit"
+    fetcher = fetch_events_fn if fetch_events_fn is not None else _default_fetch_issue_events_page
+    all_events: list[Any] = []
+    reached_end = False
+    try:
+        for page in range(1, max_pages + 1):
+            raw_page = fetcher(repo, pr_number, page)
+            page_events = json.loads(raw_page) if isinstance(raw_page, str) else raw_page
+            if not isinstance(page_events, list):
+                return False, "p0_hotfix_denied_api_error"
+            all_events.extend(page_events)
+            if len(page_events) < 100:
+                reached_end = True
+                break
+    except Exception:
+        return False, "p0_hotfix_denied_api_error"
+
+    if not reached_end:
+        return False, "p0_hotfix_denied_pagination_limit"
+
+    target_label = (label or P0_HOTFIX_LABEL).strip().lower()
+    last_labeled: Mapping[str, Any] | None = None
+    for ev in all_events:
+        if not isinstance(ev, Mapping):
+            continue
+        if str(ev.get("event") or "").strip().lower() != "labeled":
+            continue
+        lbl = ev.get("label")
+        lbl_name = str(lbl.get("name") or "").strip().lower() if isinstance(lbl, Mapping) else ""
+        if lbl_name == target_label:
+            last_labeled = ev
+
+    if last_labeled is None:
+        return False, "p0_hotfix_denied_missing_event"
+
+    actor = last_labeled.get("actor")
+    actor_login = str(actor.get("login") or "").strip().lower() if isinstance(actor, Mapping) else ""
+    trusted_norm = {str(u).strip().lower() for u in (trusted_logins or ()) if str(u).strip()}
+    if actor_login and actor_login in trusted_norm:
+        return True, "p0_hotfix_verified"
+    return False, "p0_hotfix_denied_untrusted_actor"
 
 
