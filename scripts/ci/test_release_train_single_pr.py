@@ -37,6 +37,11 @@ def _pr(n: int, sha: str, ts: str, lbs=None) -> dict:
     return {"number": n, "draft": False, "created_at": ts, "mergeable": True, "mergeable_state": "clean", "base": {"ref": "main"}, "head": {"sha": sha}, "labels": [{"name": x} for x in (lbs or [])]}
 
 
+def _list_pr(n: int, sha: str, ts: str, lbs=None) -> dict:
+    """Realistic GitHub GET /pulls?state=open list item (no mergeable/mergeable_state)."""
+    return {"number": n, "draft": False, "created_at": ts, "base": {"ref": "main"}, "head": {"sha": sha}, "labels": [{"name": x} for x in (lbs or [])]}
+
+
 def _gh(prs, *, files=None, diffs=None, checks=None, msha="f" * 40, fail_m=False, fail_ul=False, fail_rl=False, get_pr=None, derr=None, merge_resp=None):
     files, diffs, checks, derr, st = files or {}, diffs or {}, checks or {}, derr or {}, {"locks": [], "merges": [], "calls": [], "checks": [], "diffs": []}
     class GH:
@@ -63,7 +68,13 @@ def _gh(prs, *, files=None, diffs=None, checks=None, msha="f" * 40, fail_m=False
                 n = int(j.split("/pulls/")[1].split()[0]); st["diffs"].append(n)
                 if n in derr: raise derr[n]
                 return diffs.get(n, "+1\n")
-            if "/pulls/" in j: return json.dumps(get_pr or {"merged": False})
+            if "/pulls/" in j:
+                n = int(j.split("/pulls/")[1].split()[0])
+                if callable(get_pr):
+                    return json.dumps(get_pr(n))
+                if isinstance(get_pr, dict) and n in get_pr and isinstance(get_pr[n], dict):
+                    return json.dumps(get_pr[n])
+                return json.dumps(get_pr or {"merged": False})
             raise AssertionError(j)
     return GH, st
 
@@ -270,3 +281,128 @@ def test_r2_daily_batch_ff_disabled_profile_fail_closed(monkeypatch):
         rt.main(["--repo", "oahcom/AiMemoryBrainArchitecture", "--dry-run"])
     with pytest.raises(RuntimeError, match="repo profile disabled"):
         rt.run_release_train("oahcom/AiMemoryBrainArchitecture", dry_run=True)
+
+
+def test_r3_p1_4_pull_detail_reconciliation_without_list_mergeable(tmp_path):
+    s1, s2, s3, s4 = "1" * 40, "2" * 40, "3" * 40, "4" * 40
+    db, k = _rec(tmp_path, 101, s1, 4)
+    for n, s in ((102, s2), (103, s3), (104, s4)):
+        _rec(tmp_path, n, s, 4)
+    pd = _pd(tmp_path, k, tmp_path / "cb_p14.json", tmp_path / "lk_p14")
+    prs = [
+        _list_pr(101, s1, "2026-12-01T00:01:00Z"),
+        _list_pr(102, s2, "2026-12-01T00:02:00Z"),
+        _list_pr(103, s3, "2026-12-01T00:03:00Z"),
+        _list_pr(104, s4, "2026-12-01T00:04:00Z"),
+    ]
+    details = {
+        101: {"head": {"sha": "9" * 40}, "mergeable": True, "mergeable_state": "clean"},
+        102: {"head": {"sha": s2}, "mergeable": False, "mergeable_state": "dirty"},
+        103: {"head": {"sha": s3}, "mergeable": None, "mergeable_state": "unknown"},
+        104: {"head": {"sha": s4}, "mergeable": True, "mergeable_state": "clean"},
+    }
+    gh, st = _gh(prs, get_pr=details)
+    res = sp.run_single_pr_squash(CSO, dry_run=True, profiles_dir=pd, session_db=str(db), github_cli_cls=gh)
+    rs = {x["number"]: x["reason"] for x in res["skipped_prs"]}
+    assert res["status"] == "dry_run_selected" and res["pr_number"] == 104
+    assert rs[101] == "stale_head_sha"
+    assert rs[102] == "merge_conflict"
+    assert rs[103] == "mergeable_unknown"
+    for n in (101, 102, 103, 104):
+        assert any(c[-1] == f"repos/{CSO}/pulls/{n}" for c in st["calls"])
+
+
+def test_r3_p1_1_owner_gate_reads_trusted_logins_from_repo_profile():
+    from scripts.ci import release_train_pr_owner_gate as gate
+
+    seen_logins: list[frozenset[str]] = []
+    prs = [
+        {"number": 201, "title": "regular", "headRefOid": "a" * 40, "baseRefName": "release/2026-12-15", "isDraft": False, "labels": [{"name": "ready-for-release"}]},
+        {"number": 202, "title": "hotfix", "headRefOid": "b" * 40, "baseRefName": "release/2026-12-15", "isDraft": False, "labels": [{"name": "priority:p0-hotfix"}]},
+    ]
+    dispatched: list[int] = []
+
+    def _hv(repo: str, pr_num: int, label: str, logins: frozenset[str]) -> tuple[bool, str]:
+        seen_logins.append(logins)
+        return ("oahcom0831-design" in logins), "ok"
+
+    actions = gate.scan_release_prs_for_owner_gate(
+        "oahcom/AiMemoryBrainArchitecture",
+        active_release_branch="release/2026-12-15",
+        trusted_logins=None,
+        max_prs_per_cycle=1,
+        max_concurrent_prs=1,
+        list_prs_fn=lambda _r, _b: list(prs),
+        get_comments_fn=lambda _r, _n: [],
+        run_owner_review_fn=lambda _r, pr, **_k: (dispatched.append(int(pr["number"])), gate.OwnerReviewOutcome("passed", "ok"))[1],
+        post_comment_fn=lambda *_a: None,
+        rerun_pr_gate_fn=lambda *_a, **_k: 0,
+        hotfix_verifier_fn=_hv,
+    )
+    assert seen_logins and "oahcom0831-design" in seen_logins[0]
+    assert [a.pr_number for a in actions] == [202]
+    assert dispatched == [202]
+
+
+def test_r3_p1_2_single_pr_squash_structured_exit_codes_and_train_guard(monkeypatch, capsys):
+    from gh_transient_retry import RateLimitExceededError
+
+    with pytest.raises(RuntimeError, match="single_pr_squash"):
+        rt.run_release_train(CSO, dry_run=True)
+
+    def _raise_rl(*a, **kw):
+        raise RateLimitExceededError(
+            "rate limit exceeded",
+            resource="core",
+            remaining=0,
+            reset_epoch=1700000000,
+            wait_seconds=60.0,
+            max_wait_seconds=30.0,
+        )
+
+    monkeypatch.setattr(sp, "run_single_pr_squash", _raise_rl)
+    assert rt.main(["--repo", CSO, "--dry-run"]) == rt.BLOCKED_EXIT_CODE == 2
+    rl_out = json.loads(capsys.readouterr().out)
+    assert rl_out["status"] == "blocked" and rl_out["blocked"] is True and rl_out["error_type"] == "RateLimitExceededError"
+
+    def _raise_cancel(*a, **kw):
+        raise rt.RunCancelledError("SIGTERM received")
+
+    monkeypatch.setattr(sp, "run_single_pr_squash", _raise_cancel)
+    assert rt.main(["--repo", CSO, "--dry-run"]) == rt.CANCELLED_EXIT_CODE == 143
+    cancel_out = json.loads(capsys.readouterr().out)
+    assert cancel_out["status"] == "cancelled"
+
+
+def test_r3_p1_3_single_pr_requires_nonempty_inline_checks_and_locking_uses_forbidden_set(tmp_path, monkeypatch):
+    import dataclasses
+    from scripts.ci import release_train_locking as lk, repo_profile as rp_mod
+
+    raw_base = json.loads((PDIR / "oahcom__chatgpt-session-ops.json").read_text("utf-8"))
+    raw_empty = json.loads(json.dumps(raw_base))
+    raw_empty["required_ci"]["checks"] = []
+    with pytest.raises(rp_mod.RepoProfileError, match="must be non-empty|single_pr_squash requires"):
+        rp_mod.validate_repo_profile_dict(raw_empty, source="test-empty")
+
+    raw_file = json.loads(json.dumps(raw_base))
+    raw_file["required_ci"] = {"source": "repo_origin_main_file", "file_path": "ci.json", "checks": []}
+    with pytest.raises(rp_mod.RepoProfileError, match="single_pr_squash requires"):
+        rp_mod.validate_repo_profile_dict(raw_file, source="test-file")
+
+    bad_prof = dataclasses.replace(
+        get_repo_profile(CSO),
+        required_ci=rp_mod.RequiredCI(source="inline_checks", file_path=None, checks=()),
+    )
+    monkeypatch.setattr(sp, "get_repo_profile", lambda repo, *a, **kw: bad_prof)
+    with pytest.raises(RuntimeError, match="single_pr_squash requires required_ci.source='inline_checks'"):
+        sp.run_single_pr_squash(CSO, dry_run=True)
+
+    monkeypatch.setattr(lk, "FORBIDDEN_AUTO_MERGE_REPOS", frozenset({"oahcom/vm43-ops", "oahcom/custom-forbidden"}))
+    with pytest.raises(RuntimeError, match="Refusing --ensure-locks for oahcom/custom-forbidden"):
+        lk._ensure_branch_locks_impl(
+            "oahcom/custom-forbidden",
+            github_cli_cls=object,
+            load_required_checks_fn=lambda: [],
+            daily_release_branches_fn=lambda *a: ("release/2026-12-15", "release/2026-12-16"),
+            daily_release_tag_fn=lambda *a: "v2026.12.15",
+        )
