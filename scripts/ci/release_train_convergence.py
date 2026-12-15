@@ -13,7 +13,7 @@ from typing import Any, Collection, Dict, List, Mapping, Optional, Sequence, Tup
 
 _LOWER_HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 _CONVERGENCE_ACTIONS = frozenset({"attest", "revert", "escalate"})
-_REVERT_SUBJECT_RE = re.compile(r'^(?:revert\b|chore\(revert\))', re.IGNORECASE)
+_REVERT_SUBJECT_RE = re.compile(r'^(?:revert\b|chore\(revert\)|chore\(convergence\))', re.IGNORECASE)
 DEFAULT_MAX_CONVERGENCE_ATTEMPTS = 2
 _BLOCKED_CONVERGENCE_LABELS = frozenset({
     "release-ejected",
@@ -214,3 +214,36 @@ def bundle_attested_convergence_pairs(
     for pr_num in pulled_prs:
         kept.append(extra_by_pr[pr_num])
     return kept, deferred
+
+
+def enforce_replayed_pair_atomicity(
+    replayed_integrated: Sequence[Mapping[str, Any]],
+    replay_ejections: Sequence[Mapping[str, Any]],
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], bool]:
+    """Ensure if attestor B was ejected during replay, attested A is rolled back too.
+
+    Returns (safe_replayed, extra_ejections, rollback_needed).
+    """
+    ejected_prs = {
+        int(item["number"])
+        for item in replay_ejections
+        if isinstance(item.get("number"), int) and not isinstance(item.get("number"), bool) and item["number"] > 0
+    }
+    if not ejected_prs:
+        return [dict(item) for item in replayed_integrated], [], False
+    safe: List[Dict[str, Any]] = []
+    extra_ejections: List[Dict[str, Any]] = []
+    for item in replayed_integrated:
+        attestor_pr = item.get("attested_by_pr")
+        if isinstance(attestor_pr, int) and not isinstance(attestor_pr, bool) and attestor_pr in ejected_prs:
+            commit_obj = item.get("commit")
+            csha = str(commit_obj.get("sha") if isinstance(commit_obj, Mapping) else commit_obj or "")
+            extra_ejections.append({
+                "number": item.get("pr_number"),
+                "commit": csha,
+                "reason": f"attested_pair_ejected_atomic_rollback:#{attestor_pr}",
+                "transient": True,
+            })
+            continue
+        safe.append(dict(item))
+    return safe, extra_ejections, bool(extra_ejections)

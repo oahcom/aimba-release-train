@@ -24,7 +24,13 @@ _RETROACTIVE_ATTESTATION_RE = re.compile(
     re.DOTALL,
 )
 _ALLOWED_ATTESTATION_KEYS = frozenset({"version", "attested_commits", "reason"})
-_HARD_NON_CONVERGEABLE_LABELS = frozenset({"do-not-merge"})
+_HARD_NON_CONVERGEABLE_LABELS = frozenset({
+    "do-not-merge",
+    "owner-reject",
+    "owner-rejected",
+    "needs-owner-triage",
+})
+_OWNER_REJECT_ISOLATION_MARKER = "aimba-owner-reject-isolation"
 
 
 def _is_strict_int(value: Any) -> bool:
@@ -487,12 +493,17 @@ def _has_hard_non_convergeable_label(rec: Mapping[str, Any]) -> bool:
     if not isinstance(meta, Mapping):
         return False
     labels = meta.get("labels")
-    if not isinstance(labels, Sequence) or isinstance(labels, (str, bytes, bytearray)):
-        return False
-    for entry in labels:
-        name = entry.get("name") if isinstance(entry, Mapping) else entry
-        if isinstance(name, str) and name.strip() in _HARD_NON_CONVERGEABLE_LABELS:
-            return True
+    if isinstance(labels, Sequence) and not isinstance(labels, (str, bytes, bytearray)):
+        for entry in labels:
+            name = entry.get("name") if isinstance(entry, Mapping) else entry
+            if isinstance(name, str) and name.strip().lower() in _HARD_NON_CONVERGEABLE_LABELS:
+                return True
+    comments = meta.get("comments")
+    if isinstance(comments, Sequence) and not isinstance(comments, (str, bytes, bytearray)):
+        for c in comments:
+            body = c.get("body") if isinstance(c, Mapping) else c
+            if isinstance(body, str) and _OWNER_REJECT_ISOLATION_MARKER in body.lower():
+                return True
     return False
 
 

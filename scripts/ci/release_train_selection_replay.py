@@ -456,6 +456,83 @@ def _build_top_up_ejection_entry(uitem: Dict[str, Any]) -> Tuple[Dict[str, Any],
     return entry, valid_pr_num
 
 
+def prepare_staging_attested_batch(
+    verified_integrated: Sequence[Dict[str, Any]],
+    raw_commit_shas: Sequence[str],
+    already_replayed_shas: set[str],
+    run_audit_fn: Callable[[Sequence[str]], Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]],
+    ejected: List[Dict[str, Any]],
+    batch_state: Optional[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Bundle (A, B) attested pairs (scanning tail commits if needed) and prevent 0s spin-loops."""
+    from release_train_convergence import bundle_attested_convergence_pairs
+
+    in_batch_prs = {
+        int(item["pr_number"])
+        for item in verified_integrated
+        if isinstance(item.get("pr_number"), int) and item["pr_number"] > 0
+    }
+    needed_tail = any(
+        isinstance(item.get("attested_by_pr"), int) and item["attested_by_pr"] not in in_batch_prs
+        for item in verified_integrated
+    )
+    extra_verified: List[Dict[str, Any]] = []
+    if needed_tail:
+        seen_shas = {
+            str((item.get("commit") or {}).get("sha") or "")
+            for item in verified_integrated
+        } | set(already_replayed_shas)
+        tail_shas = [sha for sha in raw_commit_shas if sha not in seen_shas]
+        if tail_shas:
+            extra_verified, _ = run_audit_fn(tail_shas)
+    bundled, deferred = bundle_attested_convergence_pairs(verified_integrated, extra_verified=extra_verified)
+    if deferred:
+        for item in deferred:
+            csha = str((item.get("commit") or {}).get("sha") or "")
+            ejected.append({
+                "number": item.get("pr_number"),
+                "commit": csha,
+                "reason": "deferred_orphan_attested_commit",
+                "transient": True,
+            })
+        if batch_state is not None:
+            batch_state["partial_batch"] = bool(bundled)
+            batch_state["deferred_attested_commits"] = [
+                str((item.get("commit") or {}).get("sha") or "")
+                for item in deferred
+                if isinstance(item, dict)
+            ]
+    return bundled
+
+
+def rollback_unpaired_replayed_commits(
+    staging_branch: str,
+    main_sha: str,
+    integration_base_sha: str,
+    replayed_integrated: List[Dict[str, Any]],
+    replay_ejections: List[Dict[str, Any]],
+    initialize_staging_branch_fn: Callable[..., Any],
+    run_git: Callable[[Sequence[str]], Any],
+    init_kwargs: Mapping[str, Any],
+) -> Tuple[str, List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """If attestor B was ejected during replay, re-initialize staging without A (atomic (A, B))."""
+    from release_train_convergence import enforce_replayed_pair_atomicity
+
+    safe_replayed, extra_ejections, rollback_needed = enforce_replayed_pair_atomicity(
+        replayed_integrated, replay_ejections,
+    )
+    if not rollback_needed:
+        return integration_base_sha, replayed_integrated, replay_ejections
+    replay_ejections.extend(extra_ejections)
+    if not safe_replayed:
+        return main_sha, [], replay_ejections
+    new_base, new_replayed, new_ejections = initialize_staging_branch_fn(
+        staging_branch, main_sha, safe_replayed, run_git, **init_kwargs,
+    )
+    replay_ejections.extend(new_ejections)
+    return new_base, new_replayed, replay_ejections
+
+
 def _record_top_up_unverified(
     more_unverified: Sequence[Dict[str, Any]],
     *,

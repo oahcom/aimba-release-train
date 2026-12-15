@@ -7,15 +7,19 @@ standard `pr-gate` CI + independent V2 review + Owner gate before merging.
 """
 from __future__ import annotations
 
+import contextlib
+import fcntl
+import inspect
 import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 try:
     from scripts.ci.release_train_convergence import (
@@ -36,6 +40,10 @@ except ImportError:  # pragma: no cover
 
 _JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
 _DEFAULT_STATE_FILENAME = "convergence_attempts_state.json"
+
+
+class ConvergenceStateError(RuntimeError):
+    """Raised Fail-Closed when convergence attempt state cannot be safely read."""
 
 
 @dataclass(frozen=True)
@@ -101,9 +109,26 @@ def _load_attempt_state(state_path: Optional[Path]) -> Dict[str, Any]:
         return {}
     try:
         data = json.loads(state_path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
-        return {}
+    except (OSError, ValueError) as exc:
+        raise ConvergenceStateError(f"corrupt_attempt_state_fail_closed: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ConvergenceStateError("corrupt_attempt_state_fail_closed: expected JSON object")
+    return data
+
+
+@contextlib.contextmanager
+def _locked_attempt_state(state_path: Optional[Path]) -> Iterator[None]:
+    if state_path is None:
+        yield
+        return
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = state_path.with_suffix(".lock")
+    with open(lock_path, "a+", encoding="utf-8") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
 
 
 def _save_attempt_state_atomic(state_path: Optional[Path], data: Mapping[str, Any]) -> None:
@@ -191,6 +216,26 @@ def _prepare_revert_commit(
     return True, True, detail or "resolved_by_ai"
 
 
+@contextlib.contextmanager
+def _isolated_worktree(
+    repo_dir: str,
+    base_ref: str,
+    git_fn: Callable[[str, Sequence[str]], subprocess.CompletedProcess[str]],
+) -> Iterator[Tuple[Optional[str], str]]:
+    """Create a detached temporary git worktree so caller's `repo_dir` is never mutated."""
+    wt_dir = tempfile.mkdtemp(prefix="art_conv_wt_")
+    add = git_fn(repo_dir, ["worktree", "add", "--detach", wt_dir, base_ref])
+    if add.returncode != 0:
+        shutil.rmtree(wt_dir, ignore_errors=True)
+        yield None, f"worktree_add_failed: {add.stderr.strip()}"
+        return
+    try:
+        yield wt_dir, ""
+    finally:
+        git_fn(repo_dir, ["worktree", "remove", "--force", wt_dir])
+        shutil.rmtree(wt_dir, ignore_errors=True)
+
+
 def _build_convergence_pr_texts(
     decision: ConvergenceDecision,
     *,
@@ -234,96 +279,156 @@ def execute_convergence_action(
     max_attempts: int = DEFAULT_MAX_CONVERGENCE_ATTEMPTS,
 ) -> ConvergenceExecutionResult:
     """Execute one Fail-Closed convergence action (`attest` | `revert` | `escalate`)."""
-    prior_attempts = int((_load_attempt_state(state_path).get(decision.target_sha) or {}).get("attempts") or 0)
-    ok_guard, guard_reason = check_convergence_guardrails(
-        decision,
-        target_subject=target_subject,
-        prior_attempts=prior_attempts,
-        max_attempts=max_attempts,
-        has_inflight_pr=has_inflight_pr,
-    )
-    if not ok_guard:
-        return ConvergenceExecutionResult(
-            status="skipped_guardrail",
-            action=decision.action,
-            target_sha=decision.target_sha,
-            target_pr=decision.target_pr,
-            reason=guard_reason,
-        )
-    if decision.action == "escalate":
-        if escalate_fn is not None:
-            escalate_fn(decision.target_pr, decision.target_sha, decision.reason)
-        _record_attempt(state_path, decision.target_sha, status="escalated")
-        return ConvergenceExecutionResult(
-            status="escalated",
-            action="escalate",
-            target_sha=decision.target_sha,
-            target_pr=decision.target_pr,
-            reason=decision.reason,
-        )
-
-    branch_name = f"chore/converge-{decision.action}-{decision.target_sha[:10]}"
-    eff_base = base_ref or f"origin/{release_branch}"
-    co = git_fn(repo_dir, ["checkout", "-B", branch_name, eff_base])
-    if co.returncode != 0:
-        _record_attempt(state_path, decision.target_sha, status="failed")
-        return ConvergenceExecutionResult(
-            status="failed",
-            action=decision.action,
-            target_sha=decision.target_sha,
-            target_pr=decision.target_pr,
-            branch_name=branch_name,
-            reason=f"checkout_failed: {co.stderr.strip()}",
-        )
-
-    conflict_resolved = False
-    if decision.action == "revert":
-        rev_ok, conflict_resolved, rev_detail = _prepare_revert_commit(
+    with _locked_attempt_state(state_path):
+        try:
+            state_data = _load_attempt_state(state_path)
+        except ConvergenceStateError as exc:
+            return ConvergenceExecutionResult(
+                status="skipped_guardrail",
+                action=decision.action,
+                target_sha=decision.target_sha,
+                target_pr=decision.target_pr,
+                reason=str(exc),
+            )
+        prior_attempts = int((state_data.get(decision.target_sha) or {}).get("attempts") or 0)
+        ok_guard, guard_reason = check_convergence_guardrails(
             decision,
-            repo_dir=repo_dir,
             target_subject=target_subject,
-            git_fn=git_fn,
-            conflict_resolver_fn=conflict_resolver_fn,
+            prior_attempts=prior_attempts,
+            max_attempts=max_attempts,
+            has_inflight_pr=has_inflight_pr,
         )
-        if not rev_ok:
-            if escalate_fn is not None:
-                escalate_fn(decision.target_pr, decision.target_sha, rev_detail)
+        if not ok_guard:
+            return ConvergenceExecutionResult(
+                status="skipped_guardrail",
+                action=decision.action,
+                target_sha=decision.target_sha,
+                target_pr=decision.target_pr,
+                reason=guard_reason,
+            )
+        if decision.action == "escalate":
+            try:
+                if escalate_fn is not None:
+                    escalate_fn(decision.target_pr, decision.target_sha, decision.reason)
+            except Exception as exc:
+                _record_attempt(state_path, decision.target_sha, status="failed")
+                return ConvergenceExecutionResult(
+                    status="failed",
+                    action="escalate",
+                    target_sha=decision.target_sha,
+                    target_pr=decision.target_pr,
+                    reason=f"escalation_failed: {exc}",
+                )
             _record_attempt(state_path, decision.target_sha, status="escalated")
             return ConvergenceExecutionResult(
                 status="escalated",
-                action="revert",
+                action="escalate",
                 target_sha=decision.target_sha,
                 target_pr=decision.target_pr,
-                branch_name=branch_name,
-                reason=rev_detail,
+                reason=decision.reason,
             )
 
-    title, commit_msg, pr_body = _build_convergence_pr_texts(decision, target_subject=target_subject)
-    commit_args = ["commit", "--allow-empty", "-m", commit_msg] if decision.action == "attest" else ["commit", "-m", commit_msg]
-    cm = git_fn(repo_dir, commit_args)
-    if cm.returncode != 0:
-        _record_attempt(state_path, decision.target_sha, status="failed")
+        branch_name = f"chore/converge-{decision.action}-{decision.target_sha[:10]}"
+        eff_base = base_ref or f"origin/{release_branch}"
+        with _isolated_worktree(repo_dir, eff_base, git_fn) as (wt_dir, wt_err):
+            if wt_dir is None:
+                _record_attempt(state_path, decision.target_sha, status="failed")
+                return ConvergenceExecutionResult(
+                    status="failed",
+                    action=decision.action,
+                    target_sha=decision.target_sha,
+                    target_pr=decision.target_pr,
+                    branch_name=branch_name,
+                    reason=wt_err,
+                )
+            co = git_fn(wt_dir, ["checkout", "-B", branch_name])
+            if co.returncode != 0:
+                _record_attempt(state_path, decision.target_sha, status="failed")
+                return ConvergenceExecutionResult(
+                    status="failed",
+                    action=decision.action,
+                    target_sha=decision.target_sha,
+                    target_pr=decision.target_pr,
+                    branch_name=branch_name,
+                    reason=f"checkout_failed: {co.stderr.strip()}",
+                )
+
+            conflict_resolved = False
+            if decision.action == "revert":
+                rev_ok, conflict_resolved, rev_detail = _prepare_revert_commit(
+                    decision,
+                    repo_dir=wt_dir,
+                    target_subject=target_subject,
+                    git_fn=git_fn,
+                    conflict_resolver_fn=conflict_resolver_fn,
+                )
+                if not rev_ok:
+                    try:
+                        if escalate_fn is not None:
+                            escalate_fn(decision.target_pr, decision.target_sha, rev_detail)
+                    except Exception as exc:
+                        _record_attempt(state_path, decision.target_sha, status="failed")
+                        return ConvergenceExecutionResult(
+                            status="failed",
+                            action="revert",
+                            target_sha=decision.target_sha,
+                            target_pr=decision.target_pr,
+                            branch_name=branch_name,
+                            reason=f"{rev_detail}; escalation_failed: {exc}",
+                        )
+                    _record_attempt(state_path, decision.target_sha, status="escalated")
+                    return ConvergenceExecutionResult(
+                        status="escalated",
+                        action="revert",
+                        target_sha=decision.target_sha,
+                        target_pr=decision.target_pr,
+                        branch_name=branch_name,
+                        reason=rev_detail,
+                    )
+
+            title, commit_msg, pr_body = _build_convergence_pr_texts(decision, target_subject=target_subject)
+            commit_args = (
+                ["commit", "--allow-empty", "-m", commit_msg]
+                if decision.action == "attest"
+                else ["commit", "-m", commit_msg]
+            )
+            cm = git_fn(wt_dir, commit_args)
+            if cm.returncode != 0:
+                _record_attempt(state_path, decision.target_sha, status="failed")
+                return ConvergenceExecutionResult(
+                    status="failed",
+                    action=decision.action,
+                    target_sha=decision.target_sha,
+                    target_pr=decision.target_pr,
+                    branch_name=branch_name,
+                    reason=f"commit_failed: {cm.stderr.strip()}",
+                )
+
+            try:
+                pr_url = open_pr_fn(repo, release_branch, branch_name, title, pr_body, wt_dir) if open_pr_fn is not None and _expects_wt(open_pr_fn) else (
+                    open_pr_fn(repo, release_branch, branch_name, title, pr_body) if open_pr_fn is not None else ""
+                )
+            except Exception as exc:
+                _record_attempt(state_path, decision.target_sha, status="failed")
+                return ConvergenceExecutionResult(
+                    status="failed",
+                    action=decision.action,
+                    target_sha=decision.target_sha,
+                    target_pr=decision.target_pr,
+                    branch_name=branch_name,
+                    reason=f"open_pr_failed: {exc}",
+                )
+        _record_attempt(state_path, decision.target_sha, status="pr_created", pr_url=pr_url)
         return ConvergenceExecutionResult(
-            status="failed",
+            status="pr_created",
             action=decision.action,
             target_sha=decision.target_sha,
             target_pr=decision.target_pr,
+            pr_url=pr_url,
             branch_name=branch_name,
-            reason=f"commit_failed: {cm.stderr.strip()}",
+            reason=decision.reason,
+            conflict_resolved_by_ai=conflict_resolved,
         )
-
-    pr_url = open_pr_fn(repo, release_branch, branch_name, title, pr_body) if open_pr_fn is not None else ""
-    _record_attempt(state_path, decision.target_sha, status="pr_created", pr_url=pr_url)
-    return ConvergenceExecutionResult(
-        status="pr_created",
-        action=decision.action,
-        target_sha=decision.target_sha,
-        target_pr=decision.target_pr,
-        pr_url=pr_url,
-        branch_name=branch_name,
-        reason=decision.reason,
-        conflict_resolved_by_ai=conflict_resolved,
-    )
 
 
 def build_convergence_prompt(
@@ -378,6 +483,53 @@ def call_convergence_ai_cmd(
     return proc.stdout if proc.returncode == 0 else ""
 
 
+def _expects_wt(fn: Callable[..., Any]) -> bool:
+    try:
+        return len(inspect.signature(fn).parameters) >= 6
+    except (TypeError, ValueError):
+        return False
+
+
+def _read_commit_diff(repo_dir: str, target_sha: str, git_fn: Callable[[str, Sequence[str]], subprocess.CompletedProcess[str]] = _default_run_git) -> str:
+    proc = git_fn(repo_dir, ["show", "--stat", "--patch", target_sha])
+    return proc.stdout[:6000] if proc.returncode == 0 else ""
+
+
+def default_has_inflight_pr(repo: str, target_sha: str) -> bool:
+    """Check GitHub for an open convergence PR for `target_sha`; Fail-Closed (True) on query error."""
+    short_sha = str(target_sha or "").strip()[:10]
+    if not short_sha:
+        return True
+    try:
+        proc = subprocess.run(
+            [
+                "gh", "pr", "list",
+                "--repo", repo,
+                "--state", "open",
+                "--search", short_sha,
+                "--json", "number,headRefName",
+                "--limit", "20",
+            ],
+            capture_output=True, text=True, check=False, timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return True
+    if proc.returncode != 0:
+        return True
+    try:
+        items = json.loads(proc.stdout or "[]")
+    except ValueError:
+        return True
+    if not isinstance(items, list):
+        return True
+    for item in items:
+        if isinstance(item, Mapping):
+            head = str(item.get("headRefName") or "")
+            if head.startswith("chore/converge-") and short_sha in head:
+                return True
+    return False
+
+
 def default_open_convergence_pr(
     repo: str,
     release_branch: str,
@@ -407,6 +559,7 @@ def default_open_convergence_pr(
         timeout=60,
     )
     if proc.returncode != 0:
+        _default_run_git(repo_dir, ["push", "origin", "--delete", branch_name])
         raise RuntimeError(f"gh pr create failed: {proc.stderr.strip()}")
     return proc.stdout.strip().splitlines()[-1].strip() if proc.stdout.strip() else ""
 
@@ -417,18 +570,22 @@ def default_escalate_convergence(
     target_sha: str,
     reason: str,
 ) -> None:
-    """Best-effort Fail-Closed escalation: label `needs-owner-triage` and comment on `target_pr`."""
+    """Fail-Closed escalation: label `needs-owner-triage` and comment on `target_pr`, raising on failure."""
     if not target_pr:
-        return
-    subprocess.run(
+        raise RuntimeError(f"cannot escalate bare commit {target_sha[:12]} without PR number")
+    edit = subprocess.run(
         ["gh", "pr", "edit", str(target_pr), "--repo", repo, "--add-label", "needs-owner-triage"],
         capture_output=True, text=True, check=False, timeout=30,
     )
+    if edit.returncode != 0:
+        raise RuntimeError(f"gh pr edit failed: {edit.stderr.strip()}")
     body = f"[release-train-convergence] Escalated `{target_sha[:12]}` for Owner triage: {reason}"
-    subprocess.run(
+    comment = subprocess.run(
         ["gh", "pr", "comment", str(target_pr), "--repo", repo, "--body", body],
         capture_output=True, text=True, check=False, timeout=30,
     )
+    if comment.returncode != 0:
+        raise RuntimeError(f"gh pr comment failed: {comment.stderr.strip()}")
 
 
 def run_transient_convergence_hook(
@@ -442,9 +599,11 @@ def run_transient_convergence_hook(
     state_path: Optional[Path] = None,
     max_per_cycle: int = 1,
     ai_eval_fn: Optional[Callable[[str], str]] = None,
-    open_pr_fn: Optional[Callable[[str, str, str, str, str], str]] = None,
+    open_pr_fn: Optional[Callable[..., str]] = None,
     escalate_fn: Optional[Callable[[Optional[int], str, str], None]] = None,
     conflict_resolver_fn: Optional[Callable[[str, str, Sequence[str]], Tuple[str, str]]] = None,
+    inflight_pr_fn: Optional[Callable[[str, str], bool]] = None,
+    ejection_reasons_by_sha: Optional[Mapping[str, str]] = None,
 ) -> List[ConvergenceExecutionResult]:
     """Evaluate and execute up to `max_per_cycle` blocking ancestors on `transient_replay_blocked`."""
     results: List[ConvergenceExecutionResult] = []
@@ -453,14 +612,24 @@ def run_transient_convergence_hook(
     )
     if eval_fn is None or not blocking_ancestors:
         return results
+    eff_state_path = state_path if state_path is not None else Path(repo_dir) / ".git" / _DEFAULT_STATE_FILENAME
     eff_open_pr = open_pr_fn or (
-        lambda r, rb, br, t, b: default_open_convergence_pr(r, rb, br, t, b, repo_dir=repo_dir)
+        lambda r, rb, br, t, b, wt: default_open_convergence_pr(r, rb, br, t, b, repo_dir=wt)
     )
     eff_escalate = escalate_fn or (
         lambda pr_num, sha, rsn: default_escalate_convergence(repo, pr_num, sha, rsn)
     )
+    eff_inflight = inflight_pr_fn or default_has_inflight_pr
+    reasons_map = ejection_reasons_by_sha or {}
     for ancestor in list(blocking_ancestors)[: max(1, int(max_per_cycle))]:
-        prompt = build_convergence_prompt(ancestor, release_branch=release_branch)
+        commit_diff = _read_commit_diff(repo_dir, ancestor.sha)
+        ejection_reason = str(reasons_map.get(ancestor.sha) or (", ".join(ancestor.labels) or "transient_replay_blocked"))
+        prompt = build_convergence_prompt(
+            ancestor,
+            commit_diff=commit_diff,
+            ejection_reason=ejection_reason,
+            release_branch=release_branch,
+        )
         raw_resp = eval_fn(prompt)
         decision = parse_ai_convergence_decision(
             raw_resp,
@@ -477,7 +646,44 @@ def run_transient_convergence_hook(
             open_pr_fn=eff_open_pr,
             escalate_fn=eff_escalate,
             conflict_resolver_fn=conflict_resolver_fn,
-            state_path=state_path,
+            has_inflight_pr=eff_inflight(repo, ancestor.sha),
+            state_path=eff_state_path,
         )
         results.append(res)
     return results
+
+
+def build_default_turbo_convergence_hook(
+    *,
+    repo: str,
+    repo_dir: str = "",
+    ai_cmd: Sequence[str] | str = "",
+    state_path: Optional[Path] = None,
+) -> Optional[Callable[[Any, Any], List[ConvergenceExecutionResult]]]:
+    """Build the production TurboSupervisor convergence_hook_fn when configured."""
+    eff_repo_dir = (repo_dir or os.environ.get("AIMBA_CONVERGENCE_REPO_DIR") or "").strip()
+    eff_ai_cmd = ai_cmd or (os.environ.get("AIMBA_CONVERGENCE_AI_CMD") or "").strip()
+    if not (eff_repo_dir and eff_ai_cmd):
+        return None
+
+    def _hook(outcome: Any, identity: Any) -> List[ConvergenceExecutionResult]:
+        summary = getattr(outcome, "summary", None) or {}
+        raw_ancestors = summary.get("blocking_ancestors") or ()
+        ancestors = [
+            a if isinstance(a, BlockingAncestor) else BlockingAncestor(**a)
+            for a in raw_ancestors
+            if isinstance(a, (BlockingAncestor, Mapping))
+        ]
+        if not ancestors:
+            return []
+        release_branch = str(getattr(identity, "today_branch", "") or "")
+        return run_transient_convergence_hook(
+            repo=repo,
+            release_branch=release_branch,
+            repo_dir=eff_repo_dir,
+            blocking_ancestors=ancestors,
+            ai_cmd=eff_ai_cmd,
+            state_path=state_path,
+        )
+
+    return _hook

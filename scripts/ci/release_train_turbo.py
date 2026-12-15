@@ -62,6 +62,10 @@ try:
 except ImportError:  # pragma: no cover
     from release_train_github import GitHubCLI  # type: ignore[no-redef]
     from release_train_phase2 import resolve_target_release_branch  # type: ignore[no-redef]
+try:
+    from scripts.ci.release_train_convergence_runner import build_default_turbo_convergence_hook
+except ImportError:  # pragma: no cover
+    from release_train_convergence_runner import build_default_turbo_convergence_hook  # type: ignore[no-redef]
 
 
 def classify_retry_outcome(
@@ -707,6 +711,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         digest_wait_timeout_seconds=args.digest_wait_timeout,
         bridge_urls=bridge_urls,
         so_mcp_url=so_mcp_url,
+        convergence_hook_fn=build_default_turbo_convergence_hook(repo=args.repo),
         pre_cycle_hooks_fn=lambda d: _turbo_helpers.run_pre_cycle_governance_hooks(
             repo=args.repo,
             cst_date=d,
