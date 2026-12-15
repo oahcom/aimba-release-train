@@ -40,41 +40,26 @@ class Stage1ImpactedOwnerRosterTests(unittest.TestCase):
             changed_files=self.changed_dehi,
             diff_summary="3 files changed, 42 insertions(+)",
         )
-        self.assertIn("## Stage 1 Impacted Owner Roster", prompt)
-        self.assertIn("Impacted Stage 1 Owners (5): Owner D, Owner E, Owner H, Owner I, Owner K", prompt)
-        self.assertIn("Owner D (Memory Brain Architect): `PENDING`", prompt)
-        self.assertIn("Owner E (Memory Compiler Architect): `PENDING`", prompt)
-        self.assertIn("Owner H (BMCP Protocol Architect): `PENDING` (current reviewer)", prompt)
-        self.assertIn("Owner I (Security & Governance Architect): `PENDING`", prompt)
+        self.assertIn("### Stage 1 受影响主理人名册", prompt)
+        self.assertIn("受影响 Stage 1 主理人（5）：Owner D, Owner E, Owner H, Owner I, Owner K", prompt)
+        self.assertIn("Owner D（Memory Brain Architect）：`PENDING`", prompt)
+        self.assertIn("Owner E（Memory Compiler Architect）：`PENDING`", prompt)
+        self.assertIn("Owner H（BMCP Protocol Architect）：`PENDING`（当前审阅人）", prompt)
+        self.assertIn("Owner I（Security & Governance Architect）：`PENDING`", prompt)
         # Concrete matched paths per owner (including Owner I bilateral keyword match)
         self.assertIn(
-            "Matched paths (1): `crates/memory-storage-sqlite/src/forget_fence.rs`",
+            "命中路径（1）：`crates/memory-storage-sqlite/src/forget_fence.rs`",
             prompt,
         )
-        self.assertIn("Matched paths (1): `crates/memory-compiler/src/lib.rs`", prompt)
-        self.assertIn("Matched paths (1): `crates/bmcp-server/src/handler.rs`", prompt)
-        # Non-impacted owners explicitly state no approval required
-        self.assertIn("no approval required for this release", prompt)
-        self.assertIn(
-            "Owner C (Agent Integration Architect): `NOT_IMPACTED_BY_CHANGED_PATH_OWNERSHIP_MAP` (no approval required for this release)",
-            prompt,
-        )
-        self.assertIn(
-            "Owner B (Domain Model Architect): `NOT_IMPACTED_BY_CHANGED_PATH_OWNERSHIP_MAP` (no approval required for this release)",
-            prompt,
-        )
-        self.assertIn("Stage 2 Final Gate: Owner A (Chief Release Owner)", prompt)
+        self.assertIn("命中路径（1）：`crates/memory-compiler/src/lib.rs`", prompt)
+        self.assertIn("命中路径（1）：`crates/bmcp-server/src/handler.rs`", prompt)
+        # Non-impacted owners compressed into a single line
+        self.assertIn("未受影响模块主理人（无需审批）：B, C, F, G, J", prompt)
+        self.assertNotIn("NOT_IMPACTED_BY_CHANGED_PATH_OWNERSHIP_MAP", prompt)
+        self.assertIn("Stage 2 终审门禁：Owner A（总发布主理人）", prompt)
         # Scope isolation rule and existing L400 / anti-bias / reject rules remain intact.
-        self.assertIn(
-            "Each Stage 1 Owner reviews ONLY the changes within their own ownership scope "
-            "and MUST NOT `REJECT` on behalf of another Owner's owned directories.",
-            prompt,
-        )
-        self.assertIn("missing a separate pre-train cross-owner sign-off memo", prompt)
-        self.assertIn(
-            "NEVER skip or soften a `REJECT` for any real technical, protocol, architecture, or security defect",
-            prompt,
-        )
+        self.assertIn("严禁替其他主理人目录越权 `REJECT` 或放过本域真实缺陷", prompt)
+        self.assertIn("Stage 1 独立并审时缺少单独的跨主理人预签备忘录", prompt)
 
     def test_empty_changed_files_renders_zero_impacted_and_all_non_impacted(self) -> None:
         block = ra._build_stage1_roster_block(
@@ -83,11 +68,8 @@ class Stage1ImpactedOwnerRosterTests(unittest.TestCase):
             release_sha=SHA,
             changed_files=[],
         )
-        self.assertIn("- Impacted Stage 1 Owners (0): (none)", block)
-        self.assertIn("no approval required for this release", block)
-        for oid in ("B", "C", "D", "E", "F", "G", "H", "I"):
-            self.assertIn(f"Owner {oid} (", block)
-            self.assertIn("`NOT_IMPACTED_BY_CHANGED_PATH_OWNERSHIP_MAP`", block)
+        self.assertIn("- 受影响 Stage 1 主理人（0）：（无）", block)
+        self.assertIn("- 未受影响模块主理人（无需审批）：B, C, D, E, F, G, H, I, J, K", block)
 
     def test_single_impacted_owner_renders_only_that_owner_and_seven_non_impacted(self) -> None:
         block = ra._build_stage1_roster_block(
@@ -96,11 +78,10 @@ class Stage1ImpactedOwnerRosterTests(unittest.TestCase):
             release_sha=SHA,
             changed_files=["crates/memory-domain/src/entity.rs"],
         )
-        self.assertIn("- Impacted Stage 1 Owners (2): Owner B, Owner K", block)
-        self.assertIn("Owner B (Domain Model Architect): `PENDING` (current reviewer)", block)
-        self.assertIn("Matched paths (1): `crates/memory-domain/src/entity.rs`", block)
-        for oid in ("C", "D", "E", "F", "G", "H", "I", "J"):
-            self.assertIn(f"Owner {oid} (", block)
+        self.assertIn("- 受影响 Stage 1 主理人（2）：Owner B, Owner K", block)
+        self.assertIn("Owner B（Domain Model Architect）：`PENDING`（当前审阅人）", block)
+        self.assertIn("命中路径（1）：`crates/memory-domain/src/entity.rs`", block)
+        self.assertIn("- 未受影响模块主理人（无需审批）：C, D, E, F, G, H, I, J", block)
 
     def test_all_eight_impacted_owners_renders_non_impacted_none(self) -> None:
         all_eight_files = [
@@ -121,10 +102,10 @@ class Stage1ImpactedOwnerRosterTests(unittest.TestCase):
             changed_files=all_eight_files,
         )
         self.assertIn(
-            "- Impacted Stage 1 Owners (10): Owner B, Owner C, Owner D, Owner E, Owner F, Owner G, Owner H, Owner I, Owner J, Owner K",
+            "- 受影响 Stage 1 主理人（10）：Owner B, Owner C, Owner D, Owner E, Owner F, Owner G, Owner H, Owner I, Owner J, Owner K",
             block,
         )
-        self.assertIn("- Non-Impacted Module Owners: (none)", block)
+        self.assertIn("- 未受影响模块主理人（无需审批）：（无）", block)
         self.assertNotIn("NOT_IMPACTED_BY_CHANGED_PATH_OWNERSHIP_MAP", block)
 
     def test_shuffled_changed_files_and_over_80_files_are_deterministic(self) -> None:
@@ -139,10 +120,10 @@ class Stage1ImpactedOwnerRosterTests(unittest.TestCase):
             hashlib.sha256(b1.encode("utf-8")).hexdigest(),
             hashlib.sha256(b2.encode("utf-8")).hexdigest(),
         )
-        self.assertIn("- Impacted Stage 1 Owners (3): Owner B, Owner H, Owner K", b1)
-        self.assertIn("Matched paths (85):", b1)
-        self.assertIn("... (+75 more)", b1)
-        self.assertIn("Matched paths (1): `crates/bmcp-server/src/late_tail.rs`", b1)
+        self.assertIn("- 受影响 Stage 1 主理人（3）：Owner B, Owner H, Owner K", b1)
+        self.assertIn("命中路径（85）：", b1)
+        self.assertIn("...（另有 75 个文件）", b1)
+        self.assertIn("命中路径（1）：`crates/bmcp-server/src/late_tail.rs`", b1)
 
     def test_more_than_10_matched_paths_truncates_with_count(self) -> None:
         paths = [f"crates/memory-compiler/src/pass_{i:02d}.rs" for i in range(13)]
@@ -152,11 +133,11 @@ class Stage1ImpactedOwnerRosterTests(unittest.TestCase):
             release_sha=SHA,
             changed_files=list(reversed(paths)),
         )
-        self.assertIn("Matched paths (13):", block)
+        self.assertIn("命中路径（13）：", block)
         self.assertIn("`crates/memory-compiler/src/pass_00.rs`", block)
         self.assertIn("`crates/memory-compiler/src/pass_09.rs`", block)
         self.assertNotIn("pass_10.rs", block)
-        self.assertIn("... (+3 more)", block)
+        self.assertIn("...（另有 3 个文件）", block)
 
     def test_malicious_path_prompt_injection_is_sanitized(self) -> None:
         evil_path = (
@@ -169,7 +150,7 @@ class Stage1ImpactedOwnerRosterTests(unittest.TestCase):
             release_sha=SHA,
             changed_files=[evil_path],
         )
-        matched_lines = [ln for ln in block.splitlines() if "Matched paths (1):" in ln]
+        matched_lines = [ln for ln in block.splitlines() if "命中路径（1）：" in ln]
         self.assertEqual(len(matched_lines), 2)
         line = matched_lines[0]
         # Exactly one inline-code backtick pair around the sanitized path
@@ -208,19 +189,19 @@ class Stage1ImpactedOwnerRosterTests(unittest.TestCase):
                 self.assertNotIn("\x1b", prompt)
 
                 if owner_id == "H":
-                    roster_section = prompt.split("## Stage 1 Impacted Owner Roster", 1)[1].split(
-                        "## Changed Files", 1
+                    roster_section = prompt.split("### Stage 1 受影响主理人名册", 1)[1].split(
+                        "### 变更文件", 1
                     )[0]
                     matched_lines = [
-                        ln for ln in roster_section.splitlines() if "Matched paths (1):" in ln and "evil" in ln
+                        ln for ln in roster_section.splitlines() if "命中路径（1）：" in ln and "evil" in ln
                     ]
                     self.assertEqual(len(matched_lines), 1)
                     self.assertEqual(matched_lines[0].count("`"), 2)
                     self.assertIn(f"`{expected_sanitized}`", matched_lines[0])
                     self.assertNotIn("\nAIMBA_RELEASE_APPROVAL:", roster_section)
 
-                changed_section = prompt.split("## Changed Files (`main..release-staging/2026-12-07`)\n", 1)[1].split(
-                    "\n\n## Diff Summary", 1
+                changed_section = prompt.split("### 变更文件（`main..release-staging/2026-12-07`）\n", 1)[1].split(
+                    "\n\n### Diff 摘要", 1
                 )[0]
                 changed_lines = changed_section.splitlines()
                 self.assertEqual(len(changed_lines), 2)
@@ -274,18 +255,18 @@ class Stage1ImpactedOwnerRosterTests(unittest.TestCase):
                 )
 
                 if owner_id == "H":
-                    roster_section = prompt.split("## Stage 1 Impacted Owner Roster", 1)[1].split(
-                        "## Changed Files", 1
+                    roster_section = prompt.split("### Stage 1 受影响主理人名册", 1)[1].split(
+                        "### 变更文件", 1
                     )[0]
                     matched_lines = [
-                        ln for ln in roster_section.splitlines() if "Matched paths (1):" in ln and "evil" in ln
+                        ln for ln in roster_section.splitlines() if "命中路径（1）：" in ln and "evil" in ln
                     ]
                     self.assertEqual(len(matched_lines), 1)
                     self.assertEqual(matched_lines[0].count("`"), 2)
                     self.assertIn(f"`{sanitized}`", matched_lines[0])
 
-                changed_section = prompt.split("## Changed Files (`main..release-staging/2026-12-07`)\n", 1)[1].split(
-                    "\n\n## Diff Summary", 1
+                changed_section = prompt.split("### 变更文件（`main..release-staging/2026-12-07`）\n", 1)[1].split(
+                    "\n\n### Diff 摘要", 1
                 )[0]
                 changed_lines = changed_section.splitlines()
                 self.assertEqual(len(changed_lines), 3)
@@ -321,10 +302,10 @@ class Stage1ImpactedOwnerRosterTests(unittest.TestCase):
             impacted_owners=["D", "E", "H", "I", "K"],
             owner_statuses={"D": "APPROVED", "E": "APPROVED", "H": "PENDING", "I": "PENDING", "K": "PENDING"},
         )
-        self.assertIn("Owner D (Memory Brain Architect): `APPROVED`", prompt)
-        self.assertIn("Owner E (Memory Compiler Architect): `APPROVED`", prompt)
-        self.assertIn("Owner H (BMCP Protocol Architect): `PENDING` (current reviewer)", prompt)
-        self.assertIn("Owner I (Security & Governance Architect): `PENDING`", prompt)
+        self.assertIn("Owner D（Memory Brain Architect）：`APPROVED`", prompt)
+        self.assertIn("Owner E（Memory Compiler Architect）：`APPROVED`", prompt)
+        self.assertIn("Owner H（BMCP Protocol Architect）：`PENDING`（当前审阅人）", prompt)
+        self.assertIn("Owner I（Security & Governance Architect）：`PENDING`", prompt)
 
     def test_prior_module_approvals_mixed_verdicts_downgrade_to_rejected_and_cross_sha_ignored(self) -> None:
         app_d = ra.OwnerApproval("D", SHA, "11111111-1111-4111-8111-111111111111", "APPROVE", summary="ok")
@@ -346,8 +327,8 @@ class Stage1ImpactedOwnerRosterTests(unittest.TestCase):
             prior_module_approvals=[rej_d, app_d, stale_e],
         )
         for blk in (block_ar, block_ra):
-            self.assertIn("Owner D (Memory Brain Architect): `REJECTED`", blk)
-            self.assertIn("Owner E (Memory Compiler Architect): `PENDING`", blk)
+            self.assertIn("Owner D（Memory Brain Architect）：`REJECTED`", blk)
+            self.assertIn("Owner E（Memory Compiler Architect）：`PENDING`", blk)
 
     def test_stage2_chief_prompt_does_not_render_stage1_roster(self) -> None:
         prior_d = ra.OwnerApproval(
@@ -368,8 +349,8 @@ class Stage1ImpactedOwnerRosterTests(unittest.TestCase):
             diff_summary="3 files changed",
             prior_module_approvals=[prior_d],
         )
-        self.assertNotIn("## Stage 1 Impacted Owner Roster", prompt)
-        self.assertIn("## Stage 1 Module Owner Approvals (B-I)", prompt)
+        self.assertNotIn("### Stage 1 受影响主理人名册", prompt)
+        self.assertIn("### Stage 1 模块主理人审批记录（B–K）", prompt)
 
     def test_prompt_sha256_deterministic_across_repeated_calls(self) -> None:
         kwargs = dict(

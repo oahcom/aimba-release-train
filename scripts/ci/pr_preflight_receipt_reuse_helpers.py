@@ -75,7 +75,7 @@ def _write_fake_eval_script(
         "from pathlib import Path\n"
         f"table = json.loads(Path({str(payload_path)!r}).read_text(encoding='utf-8'))\n"
         "prompt = sys.stdin.read()\n"
-        "m = re.search(r'^\\s*-\\s*Role:\\s*Owner\\s+([A-Z])\\b', prompt, re.MULTILINE)\n"
+        "m = re.search(r'^(?:\\s*-\\s*(?:Role|审阅角色)[：:]\\s*Owner|你是\\s*Owner|owner:)\\s*([A-Z])\\b', prompt, re.MULTILINE)\n"
         "key = m.group(1) if m else 'layer1'\n"
         "stdout_txt, stderr_txt, rc = table.get(key, ('ok', '', 0))\n"
         "sys.stdout.write(stdout_txt)\n"

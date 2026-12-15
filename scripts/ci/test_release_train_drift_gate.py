@@ -74,8 +74,8 @@ class TestDomainScopedOwnerPrompts(unittest.TestCase):
                 diff_summary=diff_stat,
                 domain_scoped=True,
             )
-        changed_d = prompt_d.split("## Changed Files", 1)[1].split("## Diff Summary", 1)[0]
-        diff_d = prompt_d.split("## Diff Summary", 1)[1].split("## Anti-Bias", 1)[0]
+        changed_d = prompt_d.split("### 变更文件", 1)[1].split("### Diff 摘要", 1)[0]
+        diff_d = prompt_d.split("### Diff 摘要", 1)[1].split("### Rmc 仓库只读核查入口", 1)[0]
         self.assertIn("crates/memory-store/src/lib.rs", changed_d)
         self.assertNotIn("crates/memory-compiler/src/pass.rs", changed_d)
         self.assertNotIn("crates/bmcp-server/src/handler.rs", changed_d)
@@ -107,8 +107,8 @@ class TestDomainScopedOwnerPrompts(unittest.TestCase):
             diff_summary=diff_stat,
             domain_scoped=True,
         )
-        changed_a = prompt_a.split("## Changed Files", 1)[1].split("## Diff Summary", 1)[0]
-        diff_a = prompt_a.split("## Diff Summary", 1)[1].split("## Anti-Bias", 1)[0]
+        changed_a = prompt_a.split("### 变更文件", 1)[1].split("### Diff 摘要", 1)[0]
+        diff_a = prompt_a.split("### Diff 摘要", 1)[1].split("### Rmc 仓库只读核查入口", 1)[0]
         for path in changed:
             self.assertIn(path, changed_a)
             self.assertIn(path, diff_a)
