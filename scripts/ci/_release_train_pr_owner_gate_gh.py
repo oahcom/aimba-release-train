@@ -10,6 +10,11 @@ import subprocess
 import sys
 from typing import Any, Callable, Mapping, Optional, Sequence
 
+try:
+    from scripts.ci._release_train_owner_gate_models import TransientOwnerReviewError
+except ImportError:  # pragma: no cover
+    from _release_train_owner_gate_models import TransientOwnerReviewError  # type: ignore[no-redef]
+
 _FENCE_OPEN_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
 _FENCE_CLOSE_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})[ \t]*$")
 _BQ_LINE_RE = re.compile(r"^[ ]{0,3}>")
@@ -350,5 +355,48 @@ def verify_trusted_p0_hotfix_actor(
     if actor_login and actor_login in trusted_norm:
         return True, "p0_hotfix_verified"
     return False, "p0_hotfix_denied_untrusted_actor"
+
+
+def _default_get_pr_comments(
+    repo: str,
+    pr_number: int,
+    *,
+    timeout: int | float | None = None,
+    attempts: int | None = None,
+    env: Mapping[str, Any] | None = None,
+    read_runner: Callable[..., Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Fetch live PR issue comments from GitHub."""
+    def _fetch(eff_timeout: int | float) -> list[dict[str, Any]]:
+        proc = subprocess.run(
+            ["gh", "api", "--paginate", "--slurp", f"repos/{repo}/issues/{pr_number}/comments?per_page=100"],
+            capture_output=True,
+            text=True,
+            timeout=eff_timeout,
+            check=False,
+        )
+        if proc.returncode != 0:
+            stderr = (proc.stderr or "").strip()[:300]
+            msg = f"gh api comments #{pr_number} failed (rc={proc.returncode}): {stderr}"
+            if _TRANSIENT_DISPATCH_ERROR_RE.search(stderr):
+                raise TransientOwnerReviewError(msg)
+            raise RuntimeError(msg)
+        try:
+            pages = json.loads(proc.stdout or "[]")
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"gh api comments #{pr_number} returned invalid JSON: {exc}") from exc
+        out: list[dict[str, Any]] = []
+        for page in (pages if isinstance(pages, list) else ()):
+            if isinstance(page, list):
+                out.extend(item for item in page if isinstance(item, dict))
+            elif isinstance(page, dict):
+                out.append(page)
+        return out
+
+    if read_runner is not None:
+        return read_runner(_fetch, timeout=timeout, attempts=attempts, env=env)
+    _ = (attempts, env)
+    eff_timeout = 45 if timeout is None else timeout
+    return _fetch(eff_timeout)
 
 

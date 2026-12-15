@@ -16,7 +16,19 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
-from scripts.ci._release_train_auto_merge_helpers import _resolve_bounded_int
+from scripts.ci._release_train_auto_merge_helpers import (
+    BoundedEnvSpec,
+    _resolve_bounded_float,
+    _resolve_bounded_int,
+    _resolve_bounded_number,
+)
+from scripts.ci._release_train_owner_gate_models import (
+    OwnerGateReceipt,
+    OwnerReviewOutcome,
+    OwnerReviewProtocolBugError,
+    PRGateAction,
+    TransientOwnerReviewError,
+)
 from scripts.ci.release_approval import (
     VERDICT_APPROVE,
     VERDICT_CLASSIFICATION_APPROVED,
@@ -126,11 +138,6 @@ _TRANSIENT_DISPATCH_EXTRA_RE = re.compile(
     r"|\bconnection(?:error|refusederror|reseterror|abortederror)\b)",
     re.IGNORECASE,
 )
-
-
-class TransientOwnerReviewError(RuntimeError):
-    """Transient dispatch failure eligible for bounded attempt reservation rollback."""
-    transient = True
 
 
 def is_transient_dispatch_result(res: Mapping[str, Any]) -> bool:
@@ -288,38 +295,53 @@ def _resolve_clamped_positive_int(
     max_allowed: int,
     env: Mapping[str, Any] | None = None,
 ) -> int:
-    if explicit is not None:
-        if isinstance(explicit, bool) or not isinstance(explicit, int) or explicit <= 0:
-            print(
-                f"[owner-gate] WARNING: invalid {env_var} override={explicit!r}; falling back to {default}",
-                file=sys.stderr,
-            )
-            return default
-        if explicit > max_allowed:
-            print(
-                f"[owner-gate] WARNING: clamping {env_var} override={explicit} to {max_allowed}",
-                file=sys.stderr,
-            )
-            return max_allowed
-        return explicit
-    raw = (os.environ if env is None else env).get(env_var)
-    if raw is None or (isinstance(raw, str) and not raw.strip()):
-        return default
-    if isinstance(raw, bool) or not isinstance(raw, (str, int)):
-        print(f"[owner-gate] WARNING: invalid {env_var}={raw!r}; falling back to {default}", file=sys.stderr)
-        return default
-    try:
-        parsed = int(str(raw).strip())
-    except ValueError:
-        print(f"[owner-gate] WARNING: invalid {env_var}={raw!r}; falling back to {default}", file=sys.stderr)
-        return default
-    if parsed <= 0:
-        print(f"[owner-gate] WARNING: out-of-range {env_var}={raw!r}; falling back to {default}", file=sys.stderr)
-        return default
-    if parsed > max_allowed:
-        print(f"[owner-gate] WARNING: clamping {env_var}={parsed} to {max_allowed}", file=sys.stderr)
-        return max_allowed
-    return parsed
+    return _resolve_bounded_int(
+        explicit,
+        env_var=env_var,
+        default=default,
+        min_value=1,
+        max_value=max_allowed,
+        env=env,
+    )
+
+
+_OWNER_GATE_ENV_SPECS: dict[str, BoundedEnvSpec] = {
+    "max_concurrent_prs": BoundedEnvSpec(
+        env_var=MAX_CONCURRENT_PRS_ENV,
+        kind=int,
+        default=DEFAULT_MAX_CONCURRENT_PRS,
+        min_value=1,
+        max_value=MAX_ALLOWED_CONCURRENT_PRS,
+    ),
+    "max_in_flight_dispatches": BoundedEnvSpec(
+        env_var=MAX_IN_FLIGHT_DISPATCHES_ENV,
+        kind=int,
+        default=DEFAULT_MAX_IN_FLIGHT_DISPATCHES,
+        min_value=1,
+        max_value=MAX_ALLOWED_IN_FLIGHT_DISPATCHES,
+    ),
+    "submit_stagger_seconds": BoundedEnvSpec(
+        env_var=SUBMIT_STAGGER_SECONDS_ENV,
+        kind=float,
+        default=DEFAULT_SUBMIT_STAGGER_SECONDS,
+        min_value=0.0,
+        max_value=MAX_ALLOWED_SUBMIT_STAGGER_SECONDS,
+    ),
+    "stale_attempt_ttl_seconds": BoundedEnvSpec(
+        env_var=STALE_ATTEMPT_TTL_SECONDS_ENV,
+        kind=int,
+        default=DEFAULT_STALE_ATTEMPT_TTL_SECONDS,
+        min_value=MIN_STALE_ATTEMPT_TTL_SECONDS,
+        max_value=MAX_STALE_ATTEMPT_TTL_SECONDS,
+    ),
+    "max_stale_recoveries": BoundedEnvSpec(
+        env_var=MAX_STALE_RECOVERIES_ENV,
+        kind=int,
+        default=DEFAULT_STALE_RECOVERIES,
+        min_value=MIN_STALE_RECOVERIES,
+        max_value=MAX_ALLOWED_STALE_RECOVERIES,
+    ),
+}
 
 
 def resolve_max_concurrent_prs(
@@ -327,13 +349,7 @@ def resolve_max_concurrent_prs(
     *,
     env: Mapping[str, Any] | None = None,
 ) -> int:
-    return _resolve_clamped_positive_int(
-        max_concurrent_prs,
-        env_var=MAX_CONCURRENT_PRS_ENV,
-        default=DEFAULT_MAX_CONCURRENT_PRS,
-        max_allowed=MAX_ALLOWED_CONCURRENT_PRS,
-        env=env,
-    )
+    return int(_resolve_bounded_number(max_concurrent_prs, spec=_OWNER_GATE_ENV_SPECS["max_concurrent_prs"], env=env))
 
 
 def resolve_max_in_flight_dispatches(
@@ -341,13 +357,7 @@ def resolve_max_in_flight_dispatches(
     *,
     env: Mapping[str, Any] | None = None,
 ) -> int:
-    return _resolve_clamped_positive_int(
-        max_in_flight_dispatches,
-        env_var=MAX_IN_FLIGHT_DISPATCHES_ENV,
-        default=DEFAULT_MAX_IN_FLIGHT_DISPATCHES,
-        max_allowed=MAX_ALLOWED_IN_FLIGHT_DISPATCHES,
-        env=env,
-    )
+    return int(_resolve_bounded_number(max_in_flight_dispatches, spec=_OWNER_GATE_ENV_SPECS["max_in_flight_dispatches"], env=env))
 
 
 def resolve_submit_stagger_seconds(
@@ -355,55 +365,7 @@ def resolve_submit_stagger_seconds(
     *,
     env: Mapping[str, Any] | None = None,
 ) -> float:
-    if submit_stagger_seconds is not None:
-        if (
-            isinstance(submit_stagger_seconds, bool)
-            or not isinstance(submit_stagger_seconds, (int, float))
-            or not math.isfinite(float(submit_stagger_seconds))
-            or float(submit_stagger_seconds) < 0.0
-        ):
-            print(
-                f"[owner-gate] WARNING: invalid submit_stagger_seconds={submit_stagger_seconds!r}; "
-                f"falling back to {DEFAULT_SUBMIT_STAGGER_SECONDS}",
-                file=sys.stderr,
-            )
-            return float(DEFAULT_SUBMIT_STAGGER_SECONDS)
-        val = float(submit_stagger_seconds)
-        if val > MAX_ALLOWED_SUBMIT_STAGGER_SECONDS:
-            print(
-                f"[owner-gate] WARNING: clamping submit_stagger_seconds={val} to {MAX_ALLOWED_SUBMIT_STAGGER_SECONDS}",
-                file=sys.stderr,
-            )
-            return float(MAX_ALLOWED_SUBMIT_STAGGER_SECONDS)
-        return val
-    raw = (os.environ if env is None else env).get(SUBMIT_STAGGER_SECONDS_ENV)
-    if raw is None or (isinstance(raw, str) and not raw.strip()):
-        return float(DEFAULT_SUBMIT_STAGGER_SECONDS)
-    if isinstance(raw, bool):
-        return float(DEFAULT_SUBMIT_STAGGER_SECONDS)
-    try:
-        parsed = float(str(raw).strip())
-    except ValueError:
-        print(
-            f"[owner-gate] WARNING: invalid {SUBMIT_STAGGER_SECONDS_ENV}={raw!r}; "
-            f"falling back to {DEFAULT_SUBMIT_STAGGER_SECONDS}",
-            file=sys.stderr,
-        )
-        return float(DEFAULT_SUBMIT_STAGGER_SECONDS)
-    if not math.isfinite(parsed) or parsed < 0.0:
-        print(
-            f"[owner-gate] WARNING: out-of-range {SUBMIT_STAGGER_SECONDS_ENV}={raw!r}; "
-            f"falling back to {DEFAULT_SUBMIT_STAGGER_SECONDS}",
-            file=sys.stderr,
-        )
-        return float(DEFAULT_SUBMIT_STAGGER_SECONDS)
-    if parsed > MAX_ALLOWED_SUBMIT_STAGGER_SECONDS:
-        print(
-            f"[owner-gate] WARNING: clamping {SUBMIT_STAGGER_SECONDS_ENV}={parsed} to {MAX_ALLOWED_SUBMIT_STAGGER_SECONDS}",
-            file=sys.stderr,
-        )
-        return float(MAX_ALLOWED_SUBMIT_STAGGER_SECONDS)
-    return parsed
+    return float(_resolve_bounded_number(submit_stagger_seconds, spec=_OWNER_GATE_ENV_SPECS["submit_stagger_seconds"], env=env))
 
 
 def _entry_run_int(val: Any) -> int:
@@ -416,27 +378,13 @@ def _entry_run_int(val: Any) -> int:
 def resolve_stale_attempt_ttl_seconds(
     ttl: int | None = None, *, env: Mapping[str, Any] | None = None,
 ) -> int:
-    return _resolve_bounded_int(
-        ttl,
-        env_var=STALE_ATTEMPT_TTL_SECONDS_ENV,
-        default=DEFAULT_STALE_ATTEMPT_TTL_SECONDS,
-        min_value=MIN_STALE_ATTEMPT_TTL_SECONDS,
-        max_value=MAX_STALE_ATTEMPT_TTL_SECONDS,
-        env=env,
-    )
+    return int(_resolve_bounded_number(ttl, spec=_OWNER_GATE_ENV_SPECS["stale_attempt_ttl_seconds"], env=env))
 
 
 def resolve_max_stale_recoveries(
     cap: int | None = None, *, env: Mapping[str, Any] | None = None,
 ) -> int:
-    return _resolve_bounded_int(
-        cap,
-        env_var=MAX_STALE_RECOVERIES_ENV,
-        default=DEFAULT_STALE_RECOVERIES,
-        min_value=MIN_STALE_RECOVERIES,
-        max_value=MAX_ALLOWED_STALE_RECOVERIES,
-        env=env,
-    )
+    return int(_resolve_bounded_number(cap, spec=_OWNER_GATE_ENV_SPECS["max_stale_recoveries"], env=env))
 
 
 def _is_pid_alive(pid: int) -> bool:
@@ -763,75 +711,6 @@ def _is_transient_owner_review_error(exc: BaseException) -> bool:
         isinstance(exc, (TimeoutError, subprocess.TimeoutExpired, ConnectionError))
         or getattr(exc, "transient", False) is True
     )
-
-
-@dataclass(frozen=True)
-class OwnerGateReceipt:
-    run: int; head: str; status: str
-    created_at: str = ""; author: str = ""; comment_index: int = -1
-    fp: str = ""
-
-
-class OwnerReviewProtocolBugError(RuntimeError):
-    """Raised fail-closed when an Owner review produces verdict=UNKNOWN (system/protocol/parser bug)."""
-
-    def __init__(
-        self,
-        message: str,
-        *,
-        pr_number: int,
-        bug_diagnostics: Sequence[Mapping[str, Any]] = (),
-        bug_code: str = "unknown_protocol_bug",
-    ) -> None:
-        super().__init__(message)
-        self.pr_number = pr_number
-        self.verdict = VERDICT_UNKNOWN
-        self.verdict_classification = VERDICT_CLASSIFICATION_BUG
-        self.is_bug = True
-        self.bug_code = (bug_code or "").strip() or "unknown_protocol_bug"
-        self.bug_diagnostics: tuple[dict[str, Any], ...] = tuple(dict(d) for d in bug_diagnostics)
-
-
-@dataclass(frozen=True)
-class OwnerReviewOutcome:
-    status: str; summary: str = ""
-    verdict: str = ""  # "APPROVE" | "REJECT" | "UNKNOWN"
-    verdict_classification: str = ""  # "approved" | "business_reject" | "bug"
-    bug_code: str = ""
-    bug_diagnostics: tuple[dict[str, Any], ...] = ()
-
-    def __post_init__(self) -> None:
-        raw_verdict = self.verdict
-        if not raw_verdict:
-            if self.status == "passed":
-                raw_verdict = VERDICT_APPROVE
-            elif self.status == "changes_requested":
-                raw_verdict = VERDICT_REJECT
-            else:
-                raw_verdict = VERDICT_UNKNOWN
-        norm_verdict, norm_cls, _ = classify_verdict(raw_verdict)
-        object.__setattr__(self, "verdict", norm_verdict)
-        if not self.verdict_classification or norm_verdict == VERDICT_UNKNOWN:
-            object.__setattr__(self, "verdict_classification", norm_cls)
-
-    @property
-    def is_bug(self) -> bool:
-        return (
-            self.verdict == VERDICT_UNKNOWN
-            or self.verdict_classification == VERDICT_CLASSIFICATION_BUG
-            or bool(self.bug_diagnostics)
-        )
-
-
-@dataclass(frozen=True)
-class PRGateAction:
-    pr_number: int; head_sha: str; action: str
-    run_number: int = 0; status: str = ""; detail: str = ""
-    verdict: str = ""
-    verdict_classification: str = ""
-    is_bug: bool = False
-    bug_code: str = ""
-    bug_diagnostics: tuple[dict[str, Any], ...] = ()
 
 
 def _needs_live_dispatch(

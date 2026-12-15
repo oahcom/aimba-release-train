@@ -41,12 +41,12 @@ from scripts.ci._release_train_owner_gate_concurrency import (
     DEFAULT_ABORT_SHUTDOWN_GRACE_SECONDS, DEFAULT_GH_WRITE_RATE_LIMIT_RETRIES,
     DEFAULT_GH_WRITE_RETRY_BASE_DELAY_SECONDS, PreDispatchBudgetExhaustedError,
     SharedAbortController, _GITHUB_WRITE_LOCK, _SubmitStaggerGate,
-    _prepare_github_write_fn as _prepare_github_write_fn_impl, _wrap_serialized_write,
+    _prepare_github_write_fn, _wrap_serialized_write,
     is_github_write_rate_limit_error, run_github_write_with_retry as _run_github_write_with_retry,
 )
 from scripts.ci._release_train_pr_owner_gate_gh import (
     DEFAULT_TRUSTED_LOGINS, P0_HOTFIX_LABEL, RETRY_COMMAND_RE, SYNC_BRANCH_RE, _TRANSIENT_DISPATCH_ERROR_RE,
-    _effective_run_dt, _safe_remove_retry_label, _safe_rerun_pr_gate,
+    _default_get_pr_comments, _effective_run_dt, _safe_remove_retry_label, _safe_rerun_pr_gate,
     has_explicit_retry_trigger, is_eligible_release_pr, resolve_trusted_logins,
     verify_trusted_p0_hotfix_actor,
 )
@@ -255,18 +255,6 @@ def _default_list_open_prs(repo: str, active_release_branch: str | None) -> list
     return out
 
 
-def _default_get_pr_comments(
-    repo: str,
-    pr_number: int,
-    *,
-    timeout: int | float | None = None,
-    attempts: int | None = None,
-) -> list[dict[str, Any]]:
-    _ = attempts  # Single-shot _gh_api_paginate_list never sleeps or retries.
-    eff_timeout = 45 if timeout is None else timeout
-    return _gh_api_paginate_list(f"repos/{repo}/issues/{pr_number}/comments?per_page=100", timeout=eff_timeout)
-
-
 def _default_post_pr_comment(
     repo: str, pr_number: int, body: str, *, abort_event: threading.Event | None = None,
 ) -> None:
@@ -282,6 +270,9 @@ def _default_post_pr_comment(
         raise RuntimeError(msg)
 
 
+_default_post_pr_comment._uses_internal_github_write_lock = True  # type: ignore[attr-defined]
+
+
 def _default_remove_retry_label(
     repo: str, pr_number: int, *, abort_event: threading.Event | None = None,
 ) -> None:
@@ -291,6 +282,9 @@ def _default_remove_retry_label(
     )
     if proc.returncode != 0:
         print(f"[owner-gate] INFO: remove label {RETRY_LABEL} on PR #{pr_number} rc={proc.returncode}", file=sys.stderr)
+
+
+_default_remove_retry_label._uses_internal_github_write_lock = True  # type: ignore[attr-defined]
 
 
 def _default_rerun_failed_pr_gate(
@@ -317,6 +311,9 @@ def _default_rerun_failed_pr_gate(
         timeout=30, run_fn=subprocess.run, abort_event=abort_event,
     )
     return 1 if proc.returncode == 0 else 0
+
+
+_default_rerun_failed_pr_gate._uses_internal_github_write_lock = True  # type: ignore[attr-defined]
 
 
 def _default_run_owner_review(
@@ -649,15 +646,6 @@ def evaluate_pr_owner_gate(
     )
     _safe_rerun_pr_gate(rerun_pr_gate_fn, repo, head_sha, pr_number)
     return PRGateAction(pr_number=pr_number, head_sha=head_sha, action="auto_bypassed", run_number=MAX_OWNER_GATE_RUNS, status="auto_bypassed")
-
-
-def _prepare_github_write_fn(
-    fn: Callable[..., Any], *, abort_event: threading.Event | None, serialize_custom: bool,
-) -> Callable[..., Any]:
-    return _prepare_github_write_fn_impl(
-        fn, abort_event=abort_event, serialize_custom=serialize_custom,
-        built_in_fns=(_default_post_pr_comment, _default_remove_retry_label, _default_rerun_failed_pr_gate),
-    )
 
 
 def scan_release_prs_for_owner_gate(

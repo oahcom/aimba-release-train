@@ -70,7 +70,11 @@ from scripts.ci._release_train_diff_fingerprint import (
     check_pr_receipt_inheritance,
     parse_trusted_receipts,
 )
-from scripts.ci._release_train_pr_owner_gate_gh import RELEASE_BRANCH_RE, _normalize_graphql_pr
+from scripts.ci._release_train_pr_owner_gate_gh import (
+    RELEASE_BRANCH_RE,
+    _default_get_pr_comments as _default_get_pr_comments_impl,
+    _normalize_graphql_pr,
+)
 from scripts.ci.gh_transient_retry import (
     is_rate_limit_error,
     is_transient_error,
@@ -231,27 +235,14 @@ def _default_get_pr_comments(
     env: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Fetch live PR issue comments from GitHub (single-shot without retry sleep when attempts == 1)."""
-    def _fetch(eff_timeout: int | float) -> list[dict[str, Any]]:
-        proc = subprocess.run(
-            ["gh", "api", "--paginate", "--slurp", f"repos/{repo}/issues/{pr_number}/comments?per_page=100"],
-            capture_output=True, text=True, timeout=eff_timeout, check=False,
-        )
-        if proc.returncode != 0:
-            stderr = (proc.stderr or "").strip()[:300]
-            raise RuntimeError(f"gh api comments #{pr_number} failed (rc={proc.returncode}): {stderr}")
-        try:
-            pages = json.loads(proc.stdout or "[]")
-        except json.JSONDecodeError as exc:
-            raise RuntimeError(f"gh api comments #{pr_number} returned invalid JSON: {exc}") from exc
-        out: list[dict[str, Any]] = []
-        for page in (pages if isinstance(pages, list) else ()):
-            if isinstance(page, list):
-                out.extend(item for item in page if isinstance(item, dict))
-            elif isinstance(page, dict):
-                out.append(page)
-        return out
-
-    return _run_gh_read(_fetch, timeout=timeout, attempts=attempts, env=env)
+    return _default_get_pr_comments_impl(
+        repo,
+        pr_number,
+        timeout=timeout,
+        attempts=attempts,
+        env=env,
+        read_runner=_run_gh_read,
+    )
 
 
 def _default_get_check_runs(

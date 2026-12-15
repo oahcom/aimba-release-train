@@ -143,6 +143,7 @@ class TestOwnerGateImportDag(unittest.TestCase):
     def test_reexport_symbol_identity_preserved(self) -> None:
         from scripts.ci import _release_train_auto_merge as auto_merge
         from scripts.ci import _release_train_diff_fingerprint as diff_fp
+        from scripts.ci import _release_train_owner_gate_models as gate_models
         from scripts.ci import _release_train_owner_gate_state as gate_state
         from scripts.ci import _release_train_pr_owner_gate_gh as gate_gh
         from scripts.ci import _release_train_turbo_helpers as turbo_helpers
@@ -155,6 +156,17 @@ class TestOwnerGateImportDag(unittest.TestCase):
 
         self.assertIs(gate_state._comment_author_login, gate_gh._comment_author_login)
         self.assertIs(owner_gate._comment_author_login, gate_gh._comment_author_login)
+        self.assertIs(owner_gate._default_get_pr_comments, gate_gh._default_get_pr_comments)
+        self.assertIs(gate_state.OwnerGateReceipt, gate_models.OwnerGateReceipt)
+        self.assertIs(gate_state.PRGateAction, gate_models.PRGateAction)
+        self.assertIs(gate_state.OwnerReviewOutcome, gate_models.OwnerReviewOutcome)
+        self.assertIs(gate_state.OwnerReviewProtocolBugError, gate_models.OwnerReviewProtocolBugError)
+        self.assertIs(gate_state.TransientOwnerReviewError, gate_models.TransientOwnerReviewError)
+        self.assertIs(owner_gate.OwnerGateReceipt, gate_models.OwnerGateReceipt)
+        self.assertIs(owner_gate.PRGateAction, gate_models.PRGateAction)
+        self.assertIs(owner_gate.OwnerReviewOutcome, gate_models.OwnerReviewOutcome)
+        self.assertIs(owner_gate.OwnerReviewProtocolBugError, gate_models.OwnerReviewProtocolBugError)
+        self.assertIs(owner_gate.TransientOwnerReviewError, gate_models.TransientOwnerReviewError)
         self.assertIs(auto_merge.parse_trusted_receipts, diff_fp.parse_trusted_receipts)
         self.assertIs(owner_gate.parse_trusted_receipts, diff_fp.parse_trusted_receipts)
         self.assertIs(selection.BLOCKING_LABELS, common.BLOCKING_LABELS)
@@ -186,11 +198,15 @@ class TestOwnerGateImportDag(unittest.TestCase):
 
     def test_owner_gate_state_and_preflight_cli_reverse_edges_broken(self) -> None:
         graph = _build_ci_import_graph(_CI_DIR)
+        self.assertEqual(graph["_release_train_owner_gate_models"], set())
         self.assertNotIn("release_train_selection", graph["_release_train_owner_gate_state"])
         self.assertNotIn("_release_train_turbo_helpers", graph["pr_preflight_cli"])
         self.assertIsNone(_can_reach(graph, "pr_preflight_cli", "_release_train_turbo_helpers"))
         for comp in _tarjan_sccs(graph):
             self.assertNotIn("pr_preflight_cli", comp)
+            self.assertNotIn("_release_train_diff_fingerprint", comp)
+            self.assertNotIn("_release_train_owner_gate_state", comp)
+            self.assertNotIn("_release_train_owner_gate_models", comp)
 
     def test_owner_scope_mixed_import_path_preserves_single_module_identity(self) -> None:
         import os

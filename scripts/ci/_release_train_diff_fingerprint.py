@@ -275,7 +275,10 @@ def ensure_commits_fetched(
         return True, "ok"
 
     from scripts.ci.release_train_git_utils import is_managed_repo_lock_held, managed_repo_lock
-    from scripts.ci.release_train_github import build_github_git_env
+    try:
+        from scripts.ci.release_train_common import build_github_git_env
+    except ImportError:  # pragma: no cover
+        from release_train_common import build_github_git_env  # type: ignore[no-redef]
 
     lock_rem = _remaining_budget(eff_deadline, cap=30.0)
     if lock_rem <= 0.0:
@@ -697,7 +700,10 @@ def evaluate_passed_receipt_inheritance(
         pr_number=int(pr["number"]),
     )
     if inh_state == "unknown":
-        from scripts.ci._release_train_owner_gate_state import PRGateAction
+        try:
+            from scripts.ci._release_train_owner_gate_models import PRGateAction
+        except ImportError:  # pragma: no cover
+            from _release_train_owner_gate_models import PRGateAction  # type: ignore[no-redef]
         print(f"[owner-gate] WARNING: PR #{int(pr['number'])} diff fingerprint verification unknown: {inh_reason}", file=sys.stderr)
         return False, PRGateAction(
             pr_number=int(pr["number"]), head_sha=head_sha, action="git_fingerprint_unknown",
@@ -769,8 +775,12 @@ def parse_trusted_receipts(
     trusted_logins: frozenset[str],
 ) -> list[Any]:
     """Parse trusted aimba-owner-gate HTML receipts (supporting optional `fp=<hex>`)."""
-    from scripts.ci._release_train_owner_gate_state import OwnerGateReceipt, _comment_author_login
-    from scripts.ci._release_train_pr_owner_gate_gh import strip_markdown_non_prose
+    try:
+        from scripts.ci._release_train_owner_gate_models import OwnerGateReceipt
+        from scripts.ci._release_train_pr_owner_gate_gh import _comment_author_login, strip_markdown_non_prose
+    except ImportError:  # pragma: no cover
+        from _release_train_owner_gate_models import OwnerGateReceipt  # type: ignore[no-redef]
+        from _release_train_pr_owner_gate_gh import _comment_author_login, strip_markdown_non_prose  # type: ignore[no-redef]
 
     receipts: list[OwnerGateReceipt] = []
     for idx, comment in enumerate(comments):

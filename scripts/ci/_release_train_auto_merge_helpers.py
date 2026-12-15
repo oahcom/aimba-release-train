@@ -7,6 +7,7 @@ import os
 import sys
 import threading
 import time
+from dataclasses import dataclass
 from typing import Any, Callable, Mapping
 
 AUTO_SQUASH_MERGE_ENV = "AIMBA_OWNER_GATE_AUTO_SQUASH_MERGE"
@@ -41,6 +42,72 @@ DEFAULT_UNKNOWN_BACKOFF_SECONDS = 1.5
 MAX_UNKNOWN_BACKOFF_SECONDS = 10.0
 
 
+@dataclass(frozen=True)
+class BoundedEnvSpec:
+    env_var: str
+    kind: type[int] | type[float]
+    default: int | float
+    min_value: int | float
+    max_value: int | float
+
+
+def _resolve_bounded_number(
+    explicit: int | float | None,
+    *,
+    spec: BoundedEnvSpec,
+    env: Mapping[str, Any] | None = None,
+) -> int | float:
+    is_float = spec.kind is float
+    allowed_explicit: tuple[type, ...] = (int, float) if is_float else (int,)
+    allowed_raw: tuple[type, ...] = (str, int, float) if is_float else (str, int)
+
+    def _valid(val: float | int) -> bool:
+        if is_float and not math.isfinite(float(val)):
+            return False
+        return val >= spec.min_value
+
+    def _cast(val: float | int) -> int | float:
+        return float(val) if is_float else int(val)
+
+    default_val = _cast(spec.default)
+    if explicit is not None:
+        if isinstance(explicit, bool) or not isinstance(explicit, allowed_explicit) or not _valid(explicit):
+            print(
+                f"[owner-gate] WARNING: invalid {spec.env_var} override={explicit!r}; falling back to {spec.default}",
+                file=sys.stderr,
+            )
+            return default_val
+        if explicit > spec.max_value:
+            print(
+                f"[owner-gate] WARNING: clamping {spec.env_var} override={explicit} to {spec.max_value}",
+                file=sys.stderr,
+            )
+            return _cast(spec.max_value)
+        return _cast(explicit)
+
+    raw = (os.environ if env is None else env).get(spec.env_var)
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return default_val
+    if isinstance(raw, bool) or not isinstance(raw, allowed_raw):
+        print(f"[owner-gate] WARNING: invalid {spec.env_var}={raw!r}; falling back to {spec.default}", file=sys.stderr)
+        return default_val
+    try:
+        parsed: int | float = float(str(raw).strip()) if is_float else int(str(raw).strip())
+    except ValueError:
+        print(f"[owner-gate] WARNING: invalid {spec.env_var}={raw!r}; falling back to {spec.default}", file=sys.stderr)
+        return default_val
+    if not _valid(parsed):
+        print(
+            f"[owner-gate] WARNING: out-of-range {spec.env_var}={raw!r}; falling back to {spec.default}",
+            file=sys.stderr,
+        )
+        return default_val
+    if parsed > spec.max_value:
+        print(f"[owner-gate] WARNING: clamping {spec.env_var}={parsed} to {spec.max_value}", file=sys.stderr)
+        return _cast(spec.max_value)
+    return _cast(parsed)
+
+
 def _resolve_bounded_int(
     explicit: int | None,
     *,
@@ -50,38 +117,8 @@ def _resolve_bounded_int(
     max_value: int,
     env: Mapping[str, Any] | None = None,
 ) -> int:
-    if explicit is not None:
-        if isinstance(explicit, bool) or not isinstance(explicit, int) or explicit < min_value:
-            print(
-                f"[owner-gate] WARNING: invalid {env_var} override={explicit!r}; falling back to {default}",
-                file=sys.stderr,
-            )
-            return default
-        if explicit > max_value:
-            print(
-                f"[owner-gate] WARNING: clamping {env_var} override={explicit} to {max_value}",
-                file=sys.stderr,
-            )
-            return max_value
-        return explicit
-    raw = (os.environ if env is None else env).get(env_var)
-    if raw is None or (isinstance(raw, str) and not raw.strip()):
-        return default
-    if isinstance(raw, bool) or not isinstance(raw, (str, int)):
-        print(f"[owner-gate] WARNING: invalid {env_var}={raw!r}; falling back to {default}", file=sys.stderr)
-        return default
-    try:
-        parsed = int(str(raw).strip())
-    except ValueError:
-        print(f"[owner-gate] WARNING: invalid {env_var}={raw!r}; falling back to {default}", file=sys.stderr)
-        return default
-    if parsed < min_value:
-        print(f"[owner-gate] WARNING: out-of-range {env_var}={raw!r}; falling back to {default}", file=sys.stderr)
-        return default
-    if parsed > max_value:
-        print(f"[owner-gate] WARNING: clamping {env_var}={parsed} to {max_value}", file=sys.stderr)
-        return max_value
-    return parsed
+    spec = BoundedEnvSpec(env_var=env_var, kind=int, default=default, min_value=min_value, max_value=max_value)
+    return int(_resolve_bounded_number(explicit, spec=spec, env=env))
 
 
 def _resolve_bounded_float(
@@ -93,43 +130,54 @@ def _resolve_bounded_float(
     max_value: float,
     env: Mapping[str, Any] | None = None,
 ) -> float:
-    if explicit is not None:
-        if (
-            isinstance(explicit, bool)
-            or not isinstance(explicit, (int, float))
-            or not math.isfinite(float(explicit))
-            or float(explicit) < min_value
-        ):
-            print(
-                f"[owner-gate] WARNING: invalid {env_var} override={explicit!r}; falling back to {default}",
-                file=sys.stderr,
-            )
-            return default
-        if float(explicit) > max_value:
-            print(
-                f"[owner-gate] WARNING: clamping {env_var} override={explicit} to {max_value}",
-                file=sys.stderr,
-            )
-            return max_value
-        return float(explicit)
-    raw = (os.environ if env is None else env).get(env_var)
-    if raw is None or (isinstance(raw, str) and not raw.strip()):
-        return default
-    if isinstance(raw, bool) or not isinstance(raw, (str, int, float)):
-        print(f"[owner-gate] WARNING: invalid {env_var}={raw!r}; falling back to {default}", file=sys.stderr)
-        return default
-    try:
-        parsed = float(str(raw).strip())
-    except ValueError:
-        print(f"[owner-gate] WARNING: invalid {env_var}={raw!r}; falling back to {default}", file=sys.stderr)
-        return default
-    if not math.isfinite(parsed) or parsed < min_value:
-        print(f"[owner-gate] WARNING: out-of-range {env_var}={raw!r}; falling back to {default}", file=sys.stderr)
-        return default
-    if parsed > max_value:
-        print(f"[owner-gate] WARNING: clamping {env_var}={parsed} to {max_value}", file=sys.stderr)
-        return max_value
-    return parsed
+    spec = BoundedEnvSpec(env_var=env_var, kind=float, default=default, min_value=min_value, max_value=max_value)
+    return float(_resolve_bounded_number(explicit, spec=spec, env=env))
+
+
+_AUTO_MERGE_ENV_SPECS: dict[str, BoundedEnvSpec] = {
+    "max_auto_merges_per_cycle": BoundedEnvSpec(
+        env_var=MAX_AUTO_MERGES_PER_CYCLE_ENV,
+        kind=int,
+        default=DEFAULT_MAX_AUTO_MERGES_PER_CYCLE,
+        min_value=MIN_AUTO_MERGES_PER_CYCLE,
+        max_value=MAX_ALLOWED_AUTO_MERGES_PER_CYCLE,
+    ),
+    "gh_read_timeout_seconds": BoundedEnvSpec(
+        env_var=AUTO_MERGE_GH_READ_TIMEOUT_ENV,
+        kind=int,
+        default=DEFAULT_GH_READ_TIMEOUT_SECONDS,
+        min_value=MIN_GH_READ_TIMEOUT_SECONDS,
+        max_value=MAX_GH_READ_TIMEOUT_SECONDS,
+    ),
+    "gh_read_retries": BoundedEnvSpec(
+        env_var=AUTO_MERGE_GH_READ_RETRIES_ENV,
+        kind=int,
+        default=DEFAULT_GH_READ_RETRIES,
+        min_value=MIN_GH_READ_RETRIES,
+        max_value=MAX_GH_READ_RETRIES,
+    ),
+    "gh_merge_timeout_seconds": BoundedEnvSpec(
+        env_var=AUTO_MERGE_GH_MERGE_TIMEOUT_ENV,
+        kind=int,
+        default=DEFAULT_GH_MERGE_TIMEOUT_SECONDS,
+        min_value=MIN_GH_MERGE_TIMEOUT_SECONDS,
+        max_value=MAX_GH_MERGE_TIMEOUT_SECONDS,
+    ),
+    "unknown_retries": BoundedEnvSpec(
+        env_var=AUTO_MERGE_UNKNOWN_RETRIES_ENV,
+        kind=int,
+        default=DEFAULT_UNKNOWN_RETRIES,
+        min_value=MIN_UNKNOWN_RETRIES,
+        max_value=MAX_UNKNOWN_RETRIES,
+    ),
+    "unknown_backoff_seconds": BoundedEnvSpec(
+        env_var=AUTO_MERGE_UNKNOWN_BACKOFF_SECONDS_ENV,
+        kind=float,
+        default=DEFAULT_UNKNOWN_BACKOFF_SECONDS,
+        min_value=MIN_UNKNOWN_BACKOFF_SECONDS,
+        max_value=MAX_UNKNOWN_BACKOFF_SECONDS,
+    ),
+}
 
 
 def resolve_max_auto_merges_per_cycle(
@@ -137,14 +185,7 @@ def resolve_max_auto_merges_per_cycle(
     *,
     env: Mapping[str, Any] | None = None,
 ) -> int:
-    return _resolve_bounded_int(
-        max_auto_merges_per_cycle,
-        env_var=MAX_AUTO_MERGES_PER_CYCLE_ENV,
-        default=DEFAULT_MAX_AUTO_MERGES_PER_CYCLE,
-        min_value=MIN_AUTO_MERGES_PER_CYCLE,
-        max_value=MAX_ALLOWED_AUTO_MERGES_PER_CYCLE,
-        env=env,
-    )
+    return int(_resolve_bounded_number(max_auto_merges_per_cycle, spec=_AUTO_MERGE_ENV_SPECS["max_auto_merges_per_cycle"], env=env))
 
 
 def resolve_gh_read_timeout_seconds(
@@ -152,14 +193,7 @@ def resolve_gh_read_timeout_seconds(
     *,
     env: Mapping[str, Any] | None = None,
 ) -> int:
-    return _resolve_bounded_int(
-        timeout,
-        env_var=AUTO_MERGE_GH_READ_TIMEOUT_ENV,
-        default=DEFAULT_GH_READ_TIMEOUT_SECONDS,
-        min_value=MIN_GH_READ_TIMEOUT_SECONDS,
-        max_value=MAX_GH_READ_TIMEOUT_SECONDS,
-        env=env,
-    )
+    return int(_resolve_bounded_number(timeout, spec=_AUTO_MERGE_ENV_SPECS["gh_read_timeout_seconds"], env=env))
 
 
 def resolve_gh_read_retries(
@@ -167,14 +201,7 @@ def resolve_gh_read_retries(
     *,
     env: Mapping[str, Any] | None = None,
 ) -> int:
-    return _resolve_bounded_int(
-        attempts,
-        env_var=AUTO_MERGE_GH_READ_RETRIES_ENV,
-        default=DEFAULT_GH_READ_RETRIES,
-        min_value=MIN_GH_READ_RETRIES,
-        max_value=MAX_GH_READ_RETRIES,
-        env=env,
-    )
+    return int(_resolve_bounded_number(attempts, spec=_AUTO_MERGE_ENV_SPECS["gh_read_retries"], env=env))
 
 
 def resolve_gh_merge_timeout_seconds(
@@ -182,14 +209,7 @@ def resolve_gh_merge_timeout_seconds(
     *,
     env: Mapping[str, Any] | None = None,
 ) -> int:
-    return _resolve_bounded_int(
-        timeout,
-        env_var=AUTO_MERGE_GH_MERGE_TIMEOUT_ENV,
-        default=DEFAULT_GH_MERGE_TIMEOUT_SECONDS,
-        min_value=MIN_GH_MERGE_TIMEOUT_SECONDS,
-        max_value=MAX_GH_MERGE_TIMEOUT_SECONDS,
-        env=env,
-    )
+    return int(_resolve_bounded_number(timeout, spec=_AUTO_MERGE_ENV_SPECS["gh_merge_timeout_seconds"], env=env))
 
 
 def resolve_unknown_retries(
@@ -197,14 +217,7 @@ def resolve_unknown_retries(
     *,
     env: Mapping[str, Any] | None = None,
 ) -> int:
-    return _resolve_bounded_int(
-        retries,
-        env_var=AUTO_MERGE_UNKNOWN_RETRIES_ENV,
-        default=DEFAULT_UNKNOWN_RETRIES,
-        min_value=MIN_UNKNOWN_RETRIES,
-        max_value=MAX_UNKNOWN_RETRIES,
-        env=env,
-    )
+    return int(_resolve_bounded_number(retries, spec=_AUTO_MERGE_ENV_SPECS["unknown_retries"], env=env))
 
 
 def resolve_unknown_backoff_seconds(
@@ -212,14 +225,7 @@ def resolve_unknown_backoff_seconds(
     *,
     env: Mapping[str, Any] | None = None,
 ) -> float:
-    return _resolve_bounded_float(
-        backoff,
-        env_var=AUTO_MERGE_UNKNOWN_BACKOFF_SECONDS_ENV,
-        default=DEFAULT_UNKNOWN_BACKOFF_SECONDS,
-        min_value=MIN_UNKNOWN_BACKOFF_SECONDS,
-        max_value=MAX_UNKNOWN_BACKOFF_SECONDS,
-        env=env,
-    )
+    return float(_resolve_bounded_number(backoff, spec=_AUTO_MERGE_ENV_SPECS["unknown_backoff_seconds"], env=env))
 
 
 def _is_aborted(

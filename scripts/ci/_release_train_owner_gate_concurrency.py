@@ -178,7 +178,7 @@ def _prepare_github_write_fn(
     built_in_fns: Sequence[Callable[..., Any]] = (),
 ) -> Callable[..., Any]:
     """Pass abort_event to built-in write helpers WITHOUT outer lock re-entry; serialize custom callbacks only."""
-    if fn in built_in_fns:
+    if fn in built_in_fns or getattr(fn, "_uses_internal_github_write_lock", False) is True:
         @functools.wraps(fn)
         def _with_abort(*args: Any, **kwargs: Any) -> Any:
             kwargs.setdefault("abort_event", abort_event)
