@@ -10,19 +10,29 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import subprocess
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
-from scripts.ci.release_train_convergence import (
-    BlockingAncestor,
-    ConvergenceDecision,
-    DEFAULT_MAX_CONVERGENCE_ATTEMPTS,
-    build_convergence_attestation_block,
-    check_convergence_guardrails,
-)
+try:
+    from scripts.ci.release_train_convergence import (
+        BlockingAncestor,
+        ConvergenceDecision,
+        DEFAULT_MAX_CONVERGENCE_ATTEMPTS,
+        build_convergence_attestation_block,
+        check_convergence_guardrails,
+    )
+except ImportError:  # pragma: no cover
+    from release_train_convergence import (  # type: ignore[no-redef]
+        BlockingAncestor,
+        ConvergenceDecision,
+        DEFAULT_MAX_CONVERGENCE_ATTEMPTS,
+        build_convergence_attestation_block,
+        check_convergence_guardrails,
+    )
 
 _JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
 _DEFAULT_STATE_FILENAME = "convergence_attempts_state.json"
@@ -314,3 +324,160 @@ def execute_convergence_action(
         reason=decision.reason,
         conflict_resolved_by_ai=conflict_resolved,
     )
+
+
+def build_convergence_prompt(
+    ancestor: BlockingAncestor,
+    *,
+    commit_diff: str = "",
+    ejection_reason: str = "",
+    release_branch: str = "",
+) -> str:
+    """Build the structured Gemini convergence decision prompt (`attest` | `revert` | `escalate`)."""
+    pr_tag = f"#{ancestor.pr_number}" if ancestor.pr_number else "(bare commit)"
+    return (
+        "You are the AIMBA Release Train convergence evaluator (Issue #324).\n"
+        "Decide exactly ONE action for the blocking ancestor commit below: `attest`, `revert`, or `escalate`.\n"
+        "Rules:\n"
+        "- NEVER revert merely because of a single flaky CI failure, evidence-only ejection, or when downstream PRs still depend on this commit.\n"
+        "- Choose `attest` when the commit is valid business/infra work that should be preserved via retroactive attestation.\n"
+        "- Choose `revert` ONLY when the commit has zero remaining business value (superseded, obsolete, or broken) and should cancel out (`A + revert(A) == 0`).\n"
+        "- Choose `escalate` if uncertain or risky.\n"
+        'Respond ONLY with JSON: {"action": "attest"|"revert"|"escalate", "reason": "<concise reason>"}\n\n'
+        f"Release branch: {release_branch}\n"
+        f"Target commit: {ancestor.sha} ({pr_tag}) {ancestor.subject}\n"
+        f"Labels: {', '.join(ancestor.labels) or 'none'}\n"
+        f"Ejection reason: {ejection_reason or 'unknown'}\n"
+        f"Blocked downstream PRs: {list(ancestor.downstream_prs)}\n"
+        f"Overlapping files: {list(ancestor.overlapping_files)}\n"
+        f"Diff excerpt:\n{commit_diff[:6000]}\n"
+    )
+
+
+def call_convergence_ai_cmd(
+    prompt: str,
+    *,
+    ai_cmd: Sequence[str] | str,
+    timeout_seconds: float = 90.0,
+) -> str:
+    """Invoke an external AI CLI command (stdin prompt -> stdout JSON), Fail-Closed on error."""
+    argv = shlex.split(ai_cmd) if isinstance(ai_cmd, str) else list(ai_cmd)
+    if not argv:
+        return ""
+    try:
+        proc = subprocess.run(
+            argv,
+            input=prompt,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=max(5.0, float(timeout_seconds)),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return proc.stdout if proc.returncode == 0 else ""
+
+
+def default_open_convergence_pr(
+    repo: str,
+    release_branch: str,
+    branch_name: str,
+    title: str,
+    pr_body: str,
+    *,
+    repo_dir: str,
+) -> str:
+    """Push the convergence branch and open a PR targeting `release_branch` via `gh`."""
+    push = _default_run_git(repo_dir, ["push", "-u", "origin", branch_name])
+    if push.returncode != 0:
+        raise RuntimeError(f"git push failed: {push.stderr.strip()}")
+    proc = subprocess.run(
+        [
+            "gh", "pr", "create",
+            "--repo", repo,
+            "--base", release_branch,
+            "--head", branch_name,
+            "--title", title,
+            "--body", pr_body,
+        ],
+        cwd=repo_dir,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"gh pr create failed: {proc.stderr.strip()}")
+    return proc.stdout.strip().splitlines()[-1].strip() if proc.stdout.strip() else ""
+
+
+def default_escalate_convergence(
+    repo: str,
+    target_pr: Optional[int],
+    target_sha: str,
+    reason: str,
+) -> None:
+    """Best-effort Fail-Closed escalation: label `needs-owner-triage` and comment on `target_pr`."""
+    if not target_pr:
+        return
+    subprocess.run(
+        ["gh", "pr", "edit", str(target_pr), "--repo", repo, "--add-label", "needs-owner-triage"],
+        capture_output=True, text=True, check=False, timeout=30,
+    )
+    body = f"[release-train-convergence] Escalated `{target_sha[:12]}` for Owner triage: {reason}"
+    subprocess.run(
+        ["gh", "pr", "comment", str(target_pr), "--repo", repo, "--body", body],
+        capture_output=True, text=True, check=False, timeout=30,
+    )
+
+
+def run_transient_convergence_hook(
+    *,
+    repo: str,
+    release_branch: str,
+    repo_dir: str,
+    blocking_ancestors: Sequence[BlockingAncestor],
+    ai_cmd: Sequence[str] | str = "",
+    base_ref: str = "",
+    state_path: Optional[Path] = None,
+    max_per_cycle: int = 1,
+    ai_eval_fn: Optional[Callable[[str], str]] = None,
+    open_pr_fn: Optional[Callable[[str, str, str, str, str], str]] = None,
+    escalate_fn: Optional[Callable[[Optional[int], str, str], None]] = None,
+    conflict_resolver_fn: Optional[Callable[[str, str, Sequence[str]], Tuple[str, str]]] = None,
+) -> List[ConvergenceExecutionResult]:
+    """Evaluate and execute up to `max_per_cycle` blocking ancestors on `transient_replay_blocked`."""
+    results: List[ConvergenceExecutionResult] = []
+    eval_fn = ai_eval_fn or (
+        (lambda p: call_convergence_ai_cmd(p, ai_cmd=ai_cmd)) if ai_cmd else None
+    )
+    if eval_fn is None or not blocking_ancestors:
+        return results
+    eff_open_pr = open_pr_fn or (
+        lambda r, rb, br, t, b: default_open_convergence_pr(r, rb, br, t, b, repo_dir=repo_dir)
+    )
+    eff_escalate = escalate_fn or (
+        lambda pr_num, sha, rsn: default_escalate_convergence(repo, pr_num, sha, rsn)
+    )
+    for ancestor in list(blocking_ancestors)[: max(1, int(max_per_cycle))]:
+        prompt = build_convergence_prompt(ancestor, release_branch=release_branch)
+        raw_resp = eval_fn(prompt)
+        decision = parse_ai_convergence_decision(
+            raw_resp,
+            target_sha=ancestor.sha,
+            target_pr=ancestor.pr_number,
+        )
+        res = execute_convergence_action(
+            decision,
+            repo=repo,
+            release_branch=release_branch,
+            repo_dir=repo_dir,
+            target_subject=ancestor.subject,
+            base_ref=base_ref,
+            open_pr_fn=eff_open_pr,
+            escalate_fn=eff_escalate,
+            conflict_resolver_fn=conflict_resolver_fn,
+            state_path=state_path,
+        )
+        results.append(res)
+    return results

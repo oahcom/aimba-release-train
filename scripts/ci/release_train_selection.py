@@ -44,6 +44,7 @@ from release_train_selection_replay import (
     _verify_partial_batch_boundary,
 )
 from _release_train_integrated_conflict_guard import invoke_eject_replay_failures
+from release_train_convergence import bundle_attested_convergence_pairs
 
 REQUIRED_CHECKS: Tuple[str, ...] = ("BMCP conformance suite (hard gate)", "GOV-DOC-001 structural checks", "Test reachability")
 
@@ -404,6 +405,14 @@ def _initialize_and_top_up_staging_branch(
     initialize_staging_branch_fn: Callable[..., Any], eject_replay_failures_fn: Callable[..., Any], lock_file: Any = None,
 ) -> Tuple[str, List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Initialize staging branch from verified integrated commits, top up slots on replay ejections, and eject failures."""
+    verified_integrated, deferred_attested = bundle_attested_convergence_pairs(verified_integrated)
+    if deferred_attested and batch_state is not None:
+        batch_state["partial_batch"] = True
+        batch_state["deferred_attested_commits"] = [
+            str((item.get("commit") or {}).get("sha") or "")
+            for item in deferred_attested
+            if isinstance(item, dict)
+        ]
     skipped_bridge = len(verified_integrated) < commit_shas_count or bool(already_replayed_shas)
     staging_integration_ref = (
         None if (skipped_bridge or bool(isolated_unverified)) else (cut_sha if partial_batch else integration_ref)

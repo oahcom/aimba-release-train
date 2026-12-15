@@ -231,6 +231,7 @@ class TurboSupervisor:
         now_utc_fn: Callable[[], dt.datetime] = lambda: dt.datetime.now(dt.timezone.utc),
         pre_cycle_hooks_fn: Optional[Callable[[str], Any]] = None,
         owner_gate_bg_fn: Optional[Callable[[str], Any]] = None,
+        convergence_hook_fn: Optional[Callable[[CycleOutcome, WorkIdentity], Any]] = None,
     ) -> None:
         self.repo = repo
         self.release_train_cmd = tuple(release_train_cmd)
@@ -286,6 +287,7 @@ class TurboSupervisor:
         self._now_utc_fn = now_utc_fn
         self._pre_cycle_hooks_fn = pre_cycle_hooks_fn
         self._owner_gate_bg_fn = owner_gate_bg_fn
+        self._convergence_hook_fn = convergence_hook_fn
         self._stop_requested: bool = False
         self._wakeup_rfd: Optional[int] = None
         self._wakeup_wfd: Optional[int] = None
@@ -536,6 +538,19 @@ class TurboSupervisor:
             self._transient_streak = 0
             return "ejected_rescan_immediate", 0.0
         if outcome.retry_class == "blocked_transient":
+            if (
+                outcome.blocker_kind == "transient_replay_blocked"
+                and self._convergence_hook_fn is not None
+                and not self._stop_requested
+            ):
+                try:
+                    self._convergence_hook_fn(outcome, post_identity)
+                except Exception as exc:
+                    _turbo_helpers.log_turbo_event(
+                        "convergence_hook_error",
+                        cst_date=identity.cst_date,
+                        error=repr(_safe_error(str(exc))),
+                    )
             delay = self._next_transient_delay()
             if outcome.blocker_kind == "rate_limit":
                 delay = float(max(30, min(outcome.retry_after_seconds, 3600)))
