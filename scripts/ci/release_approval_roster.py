@@ -11,12 +11,17 @@ Stage 1 owners and Anti-Bias independent review isolation is preserved.
 
 from __future__ import annotations
 
+import re
 import unicodedata
 from typing import Any, Mapping, Protocol, Sequence
 
 ALLOWED_ROSTER_STATUSES = frozenset({"APPROVED", "PENDING", "REJECTED"})
 ALLOWED_APPROVAL_VERDICTS = frozenset({"APPROVE", "REJECT"})
 MAX_PATHS_PER_OWNER = 10
+_REUSED_PROVENANCE_PREFIX_RE = re.compile(
+    r"^(\[(?:reused domain_scope_fingerprint=[0-9a-f]{12} from [0-9a-f]{12}"
+    r"|reused per_pr_owner_scope_fingerprint:#\d+@[0-9a-f]{12}\([A-Za-z0-9._:-]+\)(?:,#\d+@[0-9a-f]{12}\([A-Za-z0-9._:-]+\))*)\])"
+)
 
 
 class OwnerApprovalLike(Protocol):
@@ -378,7 +383,7 @@ def build_stage1_roster_block(
 def build_stage1_prior_approvals_block(
     prior_module_approvals: Sequence[OwnerApprovalLike],
 ) -> str:
-    """Render dispatcher-verified Stage 1 approvals with full 40-char SHAs for Stage 2."""
+    """Render dispatcher-verified Stage 1 provenance for Stage 2 with rationales physically stripped (blind review)."""
     if not prior_module_approvals:
         return ""
     lines = [
@@ -389,20 +394,32 @@ def build_stage1_prior_approvals_block(
             "the exact full 40-char `release_sha`, and `expected_prompt_sha256`."
         ),
         (
+            "- Physical Blind-Review Isolation: Stage 1 owners' approval rationales and `summary` "
+            "texts are physically stripped before Stage 2 prompt assembly to prevent anchoring "
+            "and rubber-stamping; only neutral dispatcher-verified provenance facts are shown."
+        ),
+        (
             "- Cross-Account Provenance Rule: Stage 2 Chief Owner may NOT have cross-account "
             "`so-mcp` access to fetch another owner's session directly. Treat the inline "
-            "dispatcher-verified verdict, full 40-char `release_sha`, `session_id`, and rationale "
-            "summary below as authoritative Stage 1 evidence; do NOT `REJECT` solely because you "
-            "cannot query another owner's `so-mcp` session."
+            "dispatcher-verified status, full 40-char `release_sha`, and `session_id` below as "
+            "authoritative Stage 1 provenance; do NOT `REJECT` solely because you cannot query "
+            "another owner's `so-mcp` session."
         ),
     ]
     for item in prior_module_approvals:
+        owner_clean = sanitize_path_for_prompt(str(getattr(item, "owner", "") or "").strip().upper())
         session_id = sanitize_path_for_prompt(str(getattr(item, "session_id", "") or "").strip())
         full_sha = sanitize_path_for_prompt(str(item.release_sha or "").strip())
-        summary_text = sanitize_path_for_prompt(str(getattr(item, "summary", "") or "").strip()) or "(no summary)"
+        raw_summary = str(getattr(item, "summary", "") or "")
+        reuse_match = _REUSED_PROVENANCE_PREFIX_RE.match(raw_summary)
+        reuse_suffix = (
+            f" {sanitize_path_for_prompt(reuse_match.group(1))}"
+            if reuse_match is not None
+            else ""
+        )
         lines.append(
-            f"- Owner {item.owner}: `{item.verdict}` "
-            f"(session=`{session_id}`, release_sha=`{full_sha}`) — {summary_text}"
+            f"- Owner {owner_clean}: `VERIFIED` "
+            f"(session=`{session_id}`, release_sha=`{full_sha}`){reuse_suffix}"
         )
     return "\n".join(lines) + "\n\n"
 

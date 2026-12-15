@@ -80,7 +80,7 @@ try:
     from scripts.ci._release_approval_fence import strip_approval_wrapper_tags
     from scripts.ci._release_approval_verdict import (
         APPROVAL_BLOCK_RE, ApprovalGateDecision, BUG_CODE_BINDING_PROTOCOL_ERROR, BUG_CODE_CONFLICTING_VERDICT,
-        BUG_CODE_DISPATCH_PROTOCOL, BUG_CODE_ELEVEN_QUESTIONS, BUG_CODE_INVALID_VERDICT_TOKEN,
+        BUG_CODE_DISPATCH_PROTOCOL, BUG_CODE_ELEVEN_QUESTIONS, BUG_CODE_EXPLICIT_UNKNOWN_VERDICT, BUG_CODE_INVALID_VERDICT_TOKEN,
         BUG_CODE_MALFORMED_APPROVAL_BLOCK, BUG_CODE_MISSING_APPROVAL_BLOCK, BUG_CODE_UNKNOWN, KV_RE,
         KNOWN_UNKNOWN_BUG_CODES, OwnerApproval, VALID_TRI_STATE_VERDICTS, _ALLOWED_APPROVAL_KEYS,
         _OWNER_BODY_CONFLICT_RE, _TRAILING_FENCED_APPROVAL_RE, _has_owner_body_conflict, _summary_has_body_conflict,
@@ -94,7 +94,8 @@ try:
     from scripts.ci._release_approval_config import (
         _GLOBAL_CONTRACT_V2_FALLBACK, _OWNER_AI_REF_RE, _OWNER_AK_REF_RE, _RELEASE_APPROVAL_BAN_RE,
         _STALE_AI_APPROVAL_RE, _contains_release_approval_ban, _is_stale_ai_only_global_contract,
-        _validate_release_owners_config, _validate_repo_relative_path,
+        _validate_release_owners_config, _validate_repo_relative_path, build_v4_mission_block,
+        build_v4_review_protocol_block,
     )
 except ImportError:
     from release_approval_dispatch import (  # type: ignore[no-redef]
@@ -107,7 +108,7 @@ except ImportError:
     from _release_approval_fence import strip_approval_wrapper_tags  # type: ignore[no-redef]
     from _release_approval_verdict import (  # type: ignore[no-redef]
         APPROVAL_BLOCK_RE, ApprovalGateDecision, BUG_CODE_BINDING_PROTOCOL_ERROR, BUG_CODE_CONFLICTING_VERDICT,
-        BUG_CODE_DISPATCH_PROTOCOL, BUG_CODE_ELEVEN_QUESTIONS, BUG_CODE_INVALID_VERDICT_TOKEN,
+        BUG_CODE_DISPATCH_PROTOCOL, BUG_CODE_ELEVEN_QUESTIONS, BUG_CODE_EXPLICIT_UNKNOWN_VERDICT, BUG_CODE_INVALID_VERDICT_TOKEN,
         BUG_CODE_MALFORMED_APPROVAL_BLOCK, BUG_CODE_MISSING_APPROVAL_BLOCK, BUG_CODE_UNKNOWN, KV_RE,
         KNOWN_UNKNOWN_BUG_CODES, OwnerApproval, VALID_TRI_STATE_VERDICTS, _ALLOWED_APPROVAL_KEYS,
         _OWNER_BODY_CONFLICT_RE, _TRAILING_FENCED_APPROVAL_RE, _has_owner_body_conflict, _summary_has_body_conflict,
@@ -121,7 +122,8 @@ except ImportError:
     from _release_approval_config import (  # type: ignore[no-redef]
         _GLOBAL_CONTRACT_V2_FALLBACK, _OWNER_AI_REF_RE, _OWNER_AK_REF_RE, _RELEASE_APPROVAL_BAN_RE,
         _STALE_AI_APPROVAL_RE, _contains_release_approval_ban, _is_stale_ai_only_global_contract,
-        _validate_release_owners_config, _validate_repo_relative_path,
+        _validate_release_owners_config, _validate_repo_relative_path, build_v4_mission_block,
+        build_v4_review_protocol_block,
     )
 
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent / "config" / "release-owners.json"
@@ -392,6 +394,8 @@ def build_owner_review_prompt(
             + f"- Included PRs: {pr_list}\n\n"
             + f"{_build_release_train_context_line(release_branch=release_branch, pr_numbers=pr_numbers, integrated_pr_numbers=integrated_pr_numbers, baseline_only=baseline_only, partial_batch=partial_batch, source_release_branch=source_release_branch)}"
         )
+    mission_block = build_v4_mission_block(owner_id=owner_id, role=role, is_chief=is_chief)
+    v4_protocol_block = build_v4_review_protocol_block(is_chief=is_chief)
     core_footer_block = (
         f"## Anti-Bias & Independent Verification\n"
         f"- Default stance: skeptical and adversarial; independently review the candidate, NOT a rubber-stamp exercise.\n"
@@ -402,6 +406,7 @@ def build_owner_review_prompt(
         f"- Anti-Over-Engineering & Anti-Scaffolding Gate: block ONLY P1 structural complexity (unnecessary scaffolding, dead abstractions, patch-on-patch workarounds, duplicated retry/account-switching logic that belongs in `so-mcp`); NEVER reject for style or formatting NITs.\n"
         f"- Cite exact repository file paths, symbols, or named invariants in `summary` so the rationale is concrete and auditable.\n"
         f"- Reject and populate exact offending PR numbers in `rejected_prs` if ANY real defect or material unverified risk exists; do not approve on absence of a reproduced failure.\n\n"
+        f"{v4_protocol_block}"
         f"## Baseline Noise & Legacy Process Scope (Non-Blocking)\n"
         f"- Strict Scope Limit: The baseline-noise exemptions below apply ONLY to pre-existing historical noise completely unrelated to this batch's diff (`base..release_sha`).\n"
         f"- Fail-Closed Hard Floor: ANY security, contract, gate/CI, invariant, or P1 structural complexity defect introduced or touched by this batch (including any P0/P1 defect excused under a \"legacy\" or \"pre-existing\" label) MUST still trigger a strict Fail-Closed `REJECT`.\n"
@@ -424,9 +429,9 @@ def build_owner_review_prompt(
         f"AIMBA_RELEASE_APPROVAL:\n"
         f"owner: {owner_id}\n"
         f"release_sha: {release_sha}\n"
-        f"verdict: APPROVE or REJECT\n"
+        f"verdict: APPROVE | REJECT | UNKNOWN\n"
         f"rejected_prs: <comma-separated PR numbers if REJECT, or batch_block for unattributable whole-batch block, else none>\n"
-        f"summary: <concise one-line rationale>\n"
+        f"summary: <2-4 concise sentences: business intent first, then concrete evidence/file:line rationale (or missing evidence if UNKNOWN)>\n"
     )
     diff_cap = 2000 if (slim_prompt or base_sha) else 6000
     effective_diff_body = effective_diff[:diff_cap]
@@ -437,7 +442,7 @@ def build_owner_review_prompt(
         )
     files_header = f"## Changed Files (`{base_sha}..{release_sha}`)\n" if (pr_candidate_mode and base_sha) else f"## Changed Files (`main..{release_branch}`)\n"
     budget_result = enforce_owner_prompt_byte_budget(
-        global_contract=global_contract, baseline_prompt=baseline_prompt,
+        mission_block=mission_block, global_contract=global_contract, baseline_prompt=baseline_prompt,
         header_block=header_block, roster_block=roster_block, prior_block=prior_block,
         files_header=files_header, files_body=files_preview,
         diff_header="## Diff Summary\n", diff_body=effective_diff_body, core_footer_block=core_footer_block,
@@ -571,6 +576,18 @@ def _parse_single_approval_block_with_code(
             )
     elif not session_id or session_id.startswith("<") or session_id_placeholder:
         return None, f"Owner {expected_owner}: missing valid session_id", BUG_CODE_BINDING_PROTOCOL_ERROR
+    if verdict == VERDICT_UNKNOWN:
+        if not summary:
+            return (
+                None,
+                f"Owner {expected_owner}: explicit UNKNOWN verdict missing evidence-gap summary (Fail-Closed)",
+                BUG_CODE_EXPLICIT_UNKNOWN_VERDICT,
+            )
+        return (
+            None,
+            f"Owner {expected_owner}: explicit UNKNOWN verdict (Fail-Closed): {summary}",
+            BUG_CODE_EXPLICIT_UNKNOWN_VERDICT,
+        )
     if verdict not in ("APPROVE", "REJECT"):
         return None, f"Owner {expected_owner}: invalid verdict {verdict!r}", BUG_CODE_INVALID_VERDICT_TOKEN
     if not summary:
@@ -706,7 +723,10 @@ def _parse_owner_approval_with_code(
             require_expected_session_id=require_expected_session_id,
         )
         if item is None:
-            if "summary must cite concrete review rationale" in reason:
+            if (
+                "summary must cite concrete review rationale" in reason
+                or code == BUG_CODE_EXPLICIT_UNKNOWN_VERDICT
+            ):
                 return None, reason, code
             return None, f"Owner {expected_owner}: malformed/conflicting AIMBA_RELEASE_APPROVAL block ({reason})", code
         parsed_blocks.append(item)

@@ -66,9 +66,14 @@ class ReleaseApprovalContractV2TestCase(unittest.TestCase):
             diff_summary="1 file changed",
         )
         self.assertIn("CHATGPT-GLOBAL-002", prompt_real)
+        self.assertTrue(prompt_real.startswith("<mission>\n"))
+        self.assertLess(
+            prompt_real.index("</mission>"),
+            prompt_real.index("CHATGPT-GLOBAL-002"),
+        )
         self.assertLess(
             prompt_real.index("CHATGPT-GLOBAL-002"),
-            prompt_real.index("Owner D"),
+            prompt_real.index("# MODULE OWNER RELEASE GATE — Owner D"),
         )
 
         # Trusted Git ref prevents working-tree tampering of global_contract_path

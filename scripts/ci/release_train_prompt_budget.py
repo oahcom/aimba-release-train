@@ -110,6 +110,7 @@ def _shrink_text_with_marker(
 
 def _assemble_prompt(
     *,
+    mission_block: str = "",
     global_contract: str,
     baseline_prompt: str,
     header_block: str,
@@ -122,7 +123,9 @@ def _assemble_prompt(
     core_footer_block: str,
     truncation_notice: str = "",
 ) -> str:
+    mission_prefix = f"{mission_block}\n\n" if mission_block else ""
     return (
+        f"{mission_prefix}"
         f"{global_contract}\n\n"
         f"---\n"
         f"{baseline_prompt}\n\n"
@@ -221,6 +224,7 @@ def _enforce_last_resort_cap(
 
 def enforce_owner_prompt_byte_budget(
     *,
+    mission_block: str = "",
     global_contract: str,
     baseline_prompt: str,
     header_block: str,
@@ -242,6 +246,7 @@ def enforce_owner_prompt_byte_budget(
         raise ValueError(f"max_bytes must be positive, got {max_bytes}")
 
     raw_prompt = _assemble_prompt(
+        mission_block=mission_block,
         global_contract=global_contract,
         baseline_prompt=baseline_prompt,
         header_block=header_block,
@@ -290,6 +295,7 @@ def enforce_owner_prompt_byte_budget(
             raw_sha256=raw_sha256,
         )
         return _assemble_prompt(
+            mission_block=mission_block,
             global_contract=sections["global_contract"],
             baseline_prompt=sections["baseline_prompt"],
             header_block=header_block,
