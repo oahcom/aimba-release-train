@@ -90,20 +90,51 @@ _ZH_SOFT_PHRASES: tuple[str, ...] = (
 
 
 def _compile_flex_zh(phrases: tuple[str, ...], sep: str = r"[ \t]*", *, require_newline: bool = False) -> str:
-    if not require_newline:
-        return "|".join(sep.join(p) for p in phrases)
-    alts: list[str] = []
+    trie: dict[str, dict] = {}
     for p in phrases:
-        for i in range(1, len(p)):
-            alts.append(rf"{r'[ \t]*'.join(p[:i])}[ \t]*\n[ \t]*{sep.join(p[i:])}")
-    return "|".join(alts)
+        node = trie
+        for ch in p:
+            node = node.setdefault(ch, {})
+        node[""] = {}
+    psep = f"(?>{sep})"
+    hws = r"(?>[ \t]*)"
+
+    def _emit(node: dict[str, dict], need_nl: bool) -> str:
+        branches: list[str] = []
+        for ch, sub in node.items():
+            if not ch:
+                continue
+            has_kids = len(sub) > (1 if "" in sub else 0)
+            if not need_nl:
+                if not has_kids:
+                    branches.append(ch)
+                else:
+                    tail = _emit(sub, False)
+                    branches.append(rf"{ch}(?:{psep}{tail})?" if "" in sub else rf"{ch}{psep}{tail}")
+            elif has_kids:
+                nl_tail = _emit(sub, False)
+                same_tail = _emit(sub, True)
+                body = rf"\n{psep}{nl_tail}" if not same_tail else rf"(?:\n{psep}{nl_tail}|{same_tail})"
+                branches.append(rf"{ch}{hws}{body}")
+        if not branches:
+            return ""
+        return branches[0] if len(branches) == 1 else f"(?:{'|'.join(branches)})"
+
+    return _emit(trie, require_newline)
 
 
+_EN_OWNER_PHRASE_CORE_PAT = (
+    r"(?:cannot\s+approve|do\s+not\s+approve|don['’]t\s+approve|not\s+approved|unable\s+to\s+approve"
+    r"|accept_with_changes|changes[ \t\n_-]+requested|request(?:ing|ed|s)?[ \t\n_-]+changes"
+    r"|do[ \t\n_-]+not[ \t\n_-]+merge|don['’]t\s+merge)"
+)
+_ZH_OWNER_PHRASE_CORE_PAT = rf"{_compile_flex_zh(_ZH_HARD_PHRASES, sep=r'\s*')}|驳[ \t]+回"
 _OWNER_PHRASE_HINT_RE = re.compile(
-    rf"(?:cannot\s+approve|do\s+not\s+approve|don['’]t\s+approve|not\s+approved|unable\s+to\s+approve"
-    rf"|accept_with_changes|changes[ \t\n_-]+requested|request(?:ing|ed|s)?[ \t\n_-]+changes"
-    rf"|do[ \t\n_-]+not[ \t\n_-]+merge|don['’]t\s+merge"
-    rf"|{_compile_flex_zh(_ZH_HARD_PHRASES, sep=r'\s*')}|驳[ \t]+回)",
+    rf"(?:\b{_EN_OWNER_PHRASE_CORE_PAT}\b|{_ZH_OWNER_PHRASE_CORE_PAT})",
+    re.IGNORECASE,
+)
+_HTML_TAG_PHRASE_HINT_RE = re.compile(
+    rf"(?:{_EN_OWNER_PHRASE_CORE_PAT}\b|{_ZH_OWNER_PHRASE_CORE_PAT})",
     re.IGNORECASE,
 )
 _EMPHASIS_CHARS_RE = re.compile(r"[_*~]")
@@ -185,7 +216,7 @@ def _html_attr_span_has_conflict(span: str) -> bool:
 
 
 def _build_html_attr_conflict_fn(text: str):
-    if "<" not in text:
+    if "<" not in text and "&" not in text:
         return None
     low = _fast_lower_fold(text)
     if (
@@ -219,7 +250,7 @@ def _has_unclosed_html_tag_conflict(norm: str, *, line_only: bool) -> bool:
             or (
                 check_phrase
                 and (
-                    _OWNER_PHRASE_HINT_RE.search(line, m.end()) is not None
+                    _HTML_TAG_PHRASE_HINT_RE.search(line, m.end()) is not None
                     or _HTML_ATTR_DENY_PHRASE_RE.search(line, m.end()) is not None
                 )
             )
@@ -240,7 +271,10 @@ def _has_owner_body_conflict(text: str, *, line_only: bool = False) -> bool:
     if not line_only and "\\u" in norm:
         if _OWNER_JSON_CONFLICT_RE.search(_decode_json_unicode_escapes(norm)) is not None:
             return True
-    return "<" in norm and _has_unclosed_html_tag_conflict(norm, line_only=line_only)
+    return "<" in norm and (
+        _has_unclosed_html_tag_conflict(norm, line_only=line_only)
+        or (not line_only and _has_html_attr_multiline_conflict(norm))
+    )
 
 
 def _summary_has_body_conflict(summary: str) -> bool:
@@ -400,34 +434,60 @@ _EN_MULTILINE_LEAD_IN_RE = (
 )
 _ZH_HARD_MULTILINE_PAT = _compile_flex_zh(_ZH_HARD_PHRASES + ("驳回",), sep=r"[ \t\n]*", require_newline=True)
 _ZH_SOFT_MULTILINE_PAT = _compile_flex_zh(_ZH_SOFT_PHRASES, sep=r"[ \t\n]*", require_newline=True)
-_MULTILINE_DENY_PHRASE_RE = re.compile(
-    rf"(?:^[ \t#>*+\-]*{_EN_MULTILINE_LEAD_IN_RE}(?:(?:i|we|owner[ \t]+[a-k])[ \t]+)?(?:{_EN_MULTILINE_DENY_CORE_RE}|no[ \t]*\n[ \t]*approve)\b{_EN_EXPLICIT_REJECT_TAIL_RE}"
-    rf"|^[ \t#>*+\-]*blocked[ \t]*\n[ \t]*(?:until|on|by|pending|due[ \t]+to)\b"
-    rf"|^[ \t#>*+\-]*(?:\d+[.)][ \t]*)?(?:\[[ xX]\][ \t]*)?{_MULTILINE_VERDICT_LABEL_CORE_RE}"
-    rf"|^[ \t#>*+\-]*{_ZH_MULTILINE_PREFIX_RE}(?:{_ZH_SOFT_MULTILINE_PAT}){_ZH_EXPLICIT_REJECT_TAIL_RE}"
-    rf"|{_ZH_HARD_MULTILINE_PAT})",
+_ZH_HARD_MULTILINE_RE = re.compile(_ZH_HARD_MULTILINE_PAT)
+_ZH_SOFT_MULTILINE_RE = re.compile(_ZH_SOFT_MULTILINE_PAT)
+_MULTILINE_LINE_DENY_RE = re.compile(
+    rf"^(?>[ \t#>*+\-]*)(?=\S)(?:"
+    rf"{_EN_MULTILINE_LEAD_IN_RE}(?:(?:i|we|owner[ \t]+[a-k])[ \t]+)?(?:{_EN_MULTILINE_DENY_CORE_RE}|no[ \t]*\n[ \t]*approve)\b{_EN_EXPLICIT_REJECT_TAIL_RE}"
+    rf"|blocked[ \t]*\n[ \t]*(?:until|on|by|pending|due[ \t]+to)\b"
+    rf"|(?:\d+[.)][ \t]*)?(?:\[[ xX]\][ \t]*)?{_MULTILINE_VERDICT_LABEL_CORE_RE}"
+    rf"|{_ZH_MULTILINE_PREFIX_RE}(?:{_ZH_SOFT_MULTILINE_PAT}){_ZH_EXPLICIT_REJECT_TAIL_RE})",
     re.IGNORECASE | re.MULTILINE,
 )
-_HTML_ATTR_MULTILINE_CONFLICT_RE = re.compile(
-    rf"(?:{_MULTILINE_VERDICT_LABEL_CORE_RE}|\b{_EN_MULTILINE_DENY_CORE_RE}\b"
-    rf"|{_ZH_HARD_MULTILINE_PAT}|{_ZH_SOFT_MULTILINE_PAT})",
+_HTML_ATTR_EN_MULTILINE_RE = re.compile(
+    rf"(?:{_MULTILINE_VERDICT_LABEL_CORE_RE}|\b{_EN_MULTILINE_DENY_CORE_RE}\b)",
     re.IGNORECASE,
 )
 
 
+def _has_multiline_deny_phrase(src: str, lowered_src: str) -> bool:
+    if not src.isascii() and _ZH_HARD_MULTILINE_RE.search(src) is not None:
+        return True
+    return (
+        any(k in lowered_src for k in (":", "：", "approv", "changes", "merge", "block", "不"))
+        and _MULTILINE_LINE_DENY_RE.search(src) is not None
+    )
+
+
+def _val_has_html_attr_multiline_conflict(val: str) -> bool:
+    if not val.isascii() and (
+        _ZH_HARD_MULTILINE_RE.search(val) is not None or _ZH_SOFT_MULTILINE_RE.search(val) is not None
+    ):
+        return True
+    low_val = _fast_lower_fold(val)
+    return (
+        any(k in low_val for k in (":", "：", "approv", "changes", "merge"))
+        and _HTML_ATTR_EN_MULTILINE_RE.search(val) is not None
+    )
+
+
 def _has_html_attr_multiline_conflict(text: str) -> bool:
     """Scan quoted HTML attribute values in O(N) time for cross-line denial or verdict conflicts."""
-    if "<" not in text or "=" not in text or "\n" not in text:
+    if "<" not in text and "\\u" not in text:
         return False
-    n = len(text)
+    scan = _decode_json_unicode_escapes(text) if "\\u" in text else text
+    if "<" not in scan or "=" not in scan or "\n" not in scan:
+        return False
+    n = len(scan)
     pos = 0
     while pos < n:
-        m = _ANY_HTML_TAG_START_RE.search(text, pos)
+        m = _ANY_HTML_TAG_START_RE.search(scan, pos)
         if m is None:
             break
         i = m.end()
+        tag_start = i
         while i < n:
-            ch = text[i]
+            ch = scan[i]
             if ch == ">":
                 i += 1
                 break
@@ -435,19 +495,21 @@ def _has_html_attr_multiline_conflict(text: str) -> bool:
                 break
             if ch == "=":
                 i += 1
-                while i < n and text[i] in " \t\n":
+                while i < n and scan[i] in " \t\n":
                     i += 1
-                if i < n and text[i] in ('"', "'"):
-                    q = text[i]
+                if i < n and scan[i] in ('"', "'"):
+                    q = scan[i]
                     val_start = i + 1
-                    close_q = text.find(q, val_start)
-                    val_end = n if close_q == -1 else close_q
-                    val = text[val_start:val_end]
-                    if "\n" in val and _HTML_ATTR_MULTILINE_CONFLICT_RE.search(val) is not None:
+                    close_q = scan.find(q, val_start)
+                    val = scan[val_start : n if close_q == -1 else close_q]
+                    if (
+                        ("\n" in val and _val_has_html_attr_multiline_conflict(val))
+                        or ("\n" in scan[tag_start:val_start] and _html_attr_span_has_conflict(val))
+                    ):
                         return True
                     i = n if close_q == -1 else close_q + 1
                     continue
-                while i < n and text[i] not in " \t\r\n\x0c>":
+                while i < n and scan[i] not in " \t\r\n\x0c>":
                     i += 1
                 continue
             i += 1
@@ -747,7 +809,10 @@ def has_outside_body_rejection_conflict(outside_text: str) -> bool:
     for idx, norm in enumerate(
         _iter_html_normalized_variants(outside_text, include_spaced_unknown=True, attr_conflict_fn=attr_fn)
     ):
-        if idx == 0 and "<" in norm and _has_unclosed_html_tag_conflict(norm, line_only=False):
+        if idx == 0 and "<" in norm and (
+            _has_unclosed_html_tag_conflict(norm, line_only=False)
+            or ("\\u" in norm and _has_html_attr_multiline_conflict(norm))
+        ):
             return True
         if (":" in norm or "：" in norm or "\\u" in norm) and ('"' in norm or "'" in norm or "\\u" in norm):
             json_src = _decode_json_unicode_escapes(norm) if "\\u" in norm else norm
@@ -774,7 +839,7 @@ def has_outside_body_rejection_conflict(outside_text: str) -> bool:
                 or any(k in lowered_src for k in (":", "：", "approv", "changes", "merge", "block"))
             )
             and (
-                _MULTILINE_DENY_PHRASE_RE.search(prefilter_src) is not None
+                _has_multiline_deny_phrase(prefilter_src, lowered_src)
                 or ("<" in prefilter_src and _has_html_attr_multiline_conflict(prefilter_src))
             )
         ):
