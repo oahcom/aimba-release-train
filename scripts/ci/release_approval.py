@@ -577,24 +577,6 @@ def _parse_single_approval_block_with_code(
     )
 
 
-def _parse_single_approval_block(
-    body: str,
-    *,
-    expected_owner: str,
-    expected_sha: str,
-    expected_session_id: str | None = None,
-    require_expected_session_id: bool = False,
-) -> tuple[OwnerApproval | None, str]:
-    item, reason, _code = _parse_single_approval_block_with_code(
-        body,
-        expected_owner=expected_owner,
-        expected_sha=expected_sha,
-        expected_session_id=expected_session_id,
-        require_expected_session_id=require_expected_session_id,
-    )
-    return item, reason
-
-
 def _parse_owner_approval_with_code(
     text: str,
     *,

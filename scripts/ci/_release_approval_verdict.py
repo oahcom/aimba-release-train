@@ -614,7 +614,6 @@ def approval_decision_result_fields(approval_decision: Any) -> dict[str, Any]:
 try:
     from scripts.ci._release_approval_body_conflict import (
         _OWNER_BODY_CONFLICT_RE,
-        _OWNER_BODY_CONFLICT_RAW_RE,
         _OWNER_JSON_CONFLICT_RE,
         _OWNER_VERDICT_LINE_CONFLICT_RE,
         _UNANCHORED_VERDICT_CONFLICT_RE,
@@ -630,7 +629,6 @@ try:
 except ImportError:
     from _release_approval_body_conflict import (  # type: ignore[no-redef]
         _OWNER_BODY_CONFLICT_RE,
-        _OWNER_BODY_CONFLICT_RAW_RE,
         _OWNER_JSON_CONFLICT_RE,
         _OWNER_VERDICT_LINE_CONFLICT_RE,
         _UNANCHORED_VERDICT_CONFLICT_RE,

@@ -250,6 +250,14 @@ class TestRound14ToRound20AuditRemediation(unittest.TestCase):
     def test_r15_fast_matcher_unicode_casefold_equivalence_and_perf(self) -> None:
         import random
         import time
+        import scripts.ci._release_approval_body_conflict as rabc
+
+        def _direct_regex_hit(text: str) -> bool:
+            return bool(
+                rabc._OWNER_VERDICT_LINE_CONFLICT_RE.search(text)
+                or rabc._OWNER_JSON_CONFLICT_RE.search(text)
+                or rabc._OWNER_PHRASE_HINT_RE.search(text)
+            )
 
         fenced_b = f"```yaml\n{_block(owner='B', sha=SHA_HEAD, session_id=SID_1, verdict='APPROVE', rejected_prs='none')}```\n"
         for label, s in (
@@ -261,7 +269,7 @@ class TestRound14ToRound20AuditRemediation(unittest.TestCase):
             with self.subTest(case=label):
                 self.assertEqual(
                     bool(rav._OWNER_BODY_CONFLICT_RE.search(s)),
-                    bool(rav._OWNER_BODY_CONFLICT_RAW_RE.search(s)),
+                    _direct_regex_hit(s),
                 )
                 self.assertIsNotNone(rav._OWNER_BODY_CONFLICT_RE.search(s))
                 parsed, _ = ra.parse_owner_approval_tristate(
@@ -289,7 +297,7 @@ class TestRound14ToRound20AuditRemediation(unittest.TestCase):
             sample = "".join(parts)
             self.assertEqual(
                 bool(rav._OWNER_BODY_CONFLICT_RE.search(sample)),
-                bool(rav._OWNER_BODY_CONFLICT_RAW_RE.search(sample)),
+                _direct_regex_hit(sample),
             )
 
         ideographic_160kb = ("中文测试：" * 32000) + "\n"

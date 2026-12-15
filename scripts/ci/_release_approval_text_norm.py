@@ -291,9 +291,9 @@ def _strip_outer_brackets(text: str) -> str:
     return s
 
 
-def _strip_outside_line_prefix(line: str) -> str:
+def _strip_outside_line_prefix(line: str, *, strip_emphasis: bool = True) -> str:
     """Deterministically strip emphasis, markdown/list/task/question markers, and outer brackets in O(N) time."""
-    s, _ = _strip_outside_line_prefix_with_meta(line)
+    s, _ = _strip_outside_line_prefix_with_meta(line, strip_emphasis=strip_emphasis)
     return s
 
 

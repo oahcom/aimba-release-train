@@ -891,6 +891,97 @@ class ReleaseApprovalConflictCasesTestCase(unittest.TestCase):
                 assert parsed_ok is not None
                 self.assertEqual(parsed_ok.verdict, "APPROVE")
 
+    def test_p1_closed_html_attr_unicode_escape_without_colon_and_changes_requested(self) -> None:
+        import scripts.ci._release_approval_body_conflict as rabc
+
+        sid = "sid-p1-html-unicode-1"
+        fenced = (
+            "```yaml\n"
+            "AIMBA_RELEASE_APPROVAL:\n"
+            "  owner: K\n"
+            f"  release_sha: {SHA}\n"
+            f"  session_id: {sid}\n"
+            "  verdict: APPROVE\n"
+            "  rejected_prs: none\n"
+            "  summary: \"All checks passed\"\n"
+            "```\n"
+        )
+        for label, payload in (
+            ("attr_en_cannot_approve_u0020", '<a title="cannot\\u0020approve">ok</a>'),
+            ("attr_zh_buyu_pizhun_u", '<a title="\\u4e0d\\u4e88\\u6279\\u51c6">ok</a>'),
+            ("attr_en_not_approved_u0020", '<span data-note="not\\u0020approved">ok</span>'),
+            ("attr_zh_wufa_pizhun_u", '<a title="\\u65e0\\u6cd5\\u6279\\u51c6">ok</a>'),
+        ):
+            with self.subTest(case=label):
+                self.assertTrue(rabc._html_attr_span_has_conflict(payload))
+                self.assertTrue(rabc._has_owner_body_conflict(payload))
+                self.assertTrue(rabc.has_outside_body_rejection_conflict(payload))
+                parsed, reason = ra.parse_owner_approval_tristate(
+                    f"{payload}\n\n{fenced}",
+                    expected_owner="K",
+                    expected_sha=SHA,
+                    expected_session_id=sid,
+                    require_expected_session_id=True,
+                )
+                self.assertEqual(parsed.verdict, "UNKNOWN", f"Expected fail-closed for {label}: {reason}")
+                self.assertTrue(parsed.is_bug)
+
+        for label, phrase in (
+            ("space_changes_requested", "changes requested"),
+            ("hyphen_changes_requested", "changes-requested"),
+            ("space_request_changes", "request changes"),
+            ("space_requesting_changes", "requesting changes"),
+        ):
+            with self.subTest(phrase_drift=label):
+                self.assertIsNotNone(rabc._OWNER_BODY_CONFLICT_RE.search(phrase))
+                self.assertTrue(rabc._has_owner_body_conflict(phrase))
+                summary_conflict_block = (
+                    "```yaml\n"
+                    "AIMBA_RELEASE_APPROVAL:\n"
+                    "  owner: K\n"
+                    f"  release_sha: {SHA}\n"
+                    f"  session_id: {sid}\n"
+                    "  verdict: APPROVE\n"
+                    "  rejected_prs: none\n"
+                    f"  summary: \"{phrase}\"\n"
+                    "```\n"
+                )
+                parsed, reason = ra.parse_owner_approval_tristate(
+                    summary_conflict_block,
+                    expected_owner="K",
+                    expected_sha=SHA,
+                    expected_session_id=sid,
+                    require_expected_session_id=True,
+                )
+                self.assertEqual(parsed.verdict, "UNKNOWN", f"Expected fail-closed for {label}: {reason}")
+                self.assertTrue(parsed.is_bug)
+
+    def test_prefilter_keyword_tables_cover_all_key_phrase_anchors(self) -> None:
+        import scripts.ci._release_approval_body_conflict as rabc
+
+        anchors = (
+            *rabc._ZH_HARD_PHRASES,
+            *rabc._ZH_SOFT_PHRASES,
+            "驳回",
+            "REJECT", "REJECTED", "ACCEPT_WITH_CHANGES", "CHANGES_REQUESTED", "REQUEST_CHANGES",
+            "DO_NOT_MERGE", "NACK", "HOLD", "BLOCK", "BLOCKED", "FAIL", "FAILED",
+            "DENY", "DENIED", "VETO", "VETOED", "DECLINE", "DECLINED", "ABORT", "ABORTED",
+            "cannot approve", "do not approve", "don't approve", "not approved", "unable to approve",
+            "changes requested", "request changes", "do not merge", "don't merge",
+            "blocked on ci", "conditionally approved pending review",
+        )
+        for anchor in anchors:
+            low = rabc._fast_lower_fold(anchor)
+            with self.subTest(anchor=anchor):
+                self.assertTrue(
+                    any(k in low for k in rabc._CONFLICT_ANY_KW),
+                    f"Anchor {anchor!r} missed by _CONFLICT_ANY_KW",
+                )
+                self.assertTrue(
+                    any(k in low for k in rabc._NEG_GATE_KW),
+                    f"Anchor {anchor!r} missed by _NEG_GATE_KW",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
