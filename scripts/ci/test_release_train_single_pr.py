@@ -37,21 +37,31 @@ def _pr(n: int, sha: str, ts: str, lbs=None) -> dict:
     return {"number": n, "draft": False, "created_at": ts, "mergeable": True, "mergeable_state": "clean", "base": {"ref": "main"}, "head": {"sha": sha}, "labels": [{"name": x} for x in (lbs or [])]}
 
 
-def _gh(prs, *, files=None, diffs=None, checks=None, msha="m" * 40, fail_m=False):
-    files, diffs, checks, st = files or {}, diffs or {}, checks or {}, {"locks": [], "merges": [], "calls": [], "checks": [], "diffs": []}
+def _gh(prs, *, files=None, diffs=None, checks=None, msha="m" * 40, fail_m=False, fail_rl=False, get_pr=None, derr=None):
+    files, diffs, checks, derr, st = files or {}, diffs or {}, checks or {}, derr or {}, {"locks": [], "merges": [], "calls": [], "checks": [], "diffs": []}
     class GH:
         def __init__(self, r, dry_run=False): self.repo, self.dry_run = r, dry_run
-        def reconcile_main_protection(self, c, **kw): st["locks"].append(kw.get("locked"))
+        def reconcile_main_protection(self, c, **kw):
+            st["locks"].append(kw.get("locked"))
+            if fail_rl and kw.get("locked"): raise RuntimeError("relock 500")
         def get_check_runs(self, sha): st["checks"].append(sha); return checks.get(sha, _runs())
-        def _run_with_transient_retry(self, args, *, input_text=None, **kw):
-            st["calls"].append(list(args)); j = " ".join(args)
-            if "pulls?state=open" in j: return json.dumps([prs])
+        def _run(self, args, *, input_text=None, **kw):
+            j = " ".join(args)
+            if "rate_limit" in j: return '{"resources":{"core":{"remaining":5000,"reset":0},"graphql":{"remaining":5000,"reset":0}}}'
             if "-X PUT" in j and "/merge" in j:
                 st["merges"].append((args[-3], json.loads(input_text or "{}")))
                 if fail_m: raise RuntimeError("409 merge failed")
                 return json.dumps({"merged": True, "sha": msha})
+            raise AssertionError(j)
+        def _run_with_transient_retry(self, args, *, input_text=None, **kw):
+            st["calls"].append(list(args)); j = " ".join(args)
+            if "pulls?state=open" in j: return json.dumps([prs])
             if "/files?" in j: return json.dumps([files.get(int(j.split("/pulls/")[1].split("/")[0]), [{"filename": "src/a.py"}])])
-            if "v3.diff" in j: n = int(j.split("/pulls/")[1].split()[0]); st["diffs"].append(n); return diffs.get(n, "+1\n")
+            if "v3.diff" in j:
+                n = int(j.split("/pulls/")[1].split()[0]); st["diffs"].append(n)
+                if n in derr: raise derr[n]
+                return diffs.get(n, "+1\n")
+            if "/pulls/" in j: return json.dumps(get_pr or {"merged": False})
             raise AssertionError(j)
     return GH, st
 
@@ -113,3 +123,32 @@ def test_live_merge_relock_deploy_failure_and_cli_wiring(tmp_path, monkeypatch, 
     monkeypatch.setattr(sp, "run_single_pr_squash", lambda repo, **kw: (seen.append((repo, kw)), {"mode": "single_pr_squash", "status": "circuit_open"})[1])
     assert rt.main(["--repo", CSO, "--dry-run", "--circuit-breaker-path", "/tmp/cb.json"]) == 0 and json.loads(capsys.readouterr().out)["status"] == "circuit_open"
     assert seen[0][0] == CSO and seen[0][1]["dry_run"] is True and seen[0][1]["circuit_breaker_path"] == "/tmp/cb.json" and seen[0][1]["lock_file"] == get_repo_profile(CSO).state_isolation.lock_file
+
+
+def test_r1_hardening(tmp_path, monkeypatch):
+    from types import SimpleNamespace as NS
+    from scripts.ci import release_train_locking as lk, release_train_stages as stg
+    from scripts.ci.release_train_selection import CandidatePR as CP
+    s1, s2, s3, ms, cmds = "1" * 40, "2" * 40, "3" * 40, "e" * 40, []
+    ok_run = lambda c: (cmds.append(c), subprocess.CompletedProcess(c, 0, "", ""))[1]
+    db, k = _rec(tmp_path, 11, s2, 4); _rec(tmp_path, 12, s3, 4)
+    for i in range(4): gpr.record_gemini_pr_review_receipt(session_db=db, review_id=f"gemini-r{i}-pr10", repo=CSO, pr_number=10, head_sha=s1, reviewer_slot="reviewer_1", hmac_key_file=k, prompt=f"PR review {i} {CSO} #{10} {s1}", reply="FINAL VERDICT: APPROVE\n")
+    gh, st = _gh([_pr(n, s, f"2026-12-01T00:0{i}:00Z") for i, (n, s) in enumerate([(9, "9" * 40), (10, s1), (11, s2), (12, s3)])], derr={11: RuntimeError("406")})
+    r1 = sp.run_single_pr_squash(CSO, dry_run=True, profiles_dir=_pd(tmp_path, k, tmp_path / "c1.json", tmp_path / "l1"), session_db=str(db), github_cli_cls=gh)
+    rs = {x["number"]: x["reason"] for x in r1["skipped_prs"]}
+    assert r1["pr_number"] == 12 and st["checks"] == [s2, s3] and st["diffs"] == [11, 12] and rs[9] == "insufficient_gemini_receipts:0/4" and rs[10] == "insufficient_reviewer_slot_diversity:1/2" and "406" in rs[11]
+    cb2, (gh2, st2) = tmp_path / "c2.json", _gh([_pr(12, s3, "2026-12-10T00:00:00Z")], fail_m=True, fail_rl=True, get_pr={"merged": True, "merge_commit_sha": ms})
+    with pytest.raises(RuntimeError, match="relock failed"): sp.run_single_pr_squash(CSO, profiles_dir=_pd(tmp_path, k, cb2, tmp_path / "l2"), session_db=str(db), github_cli_cls=gh2, deploy_runner_fn=ok_run)
+    assert st2["locks"] == [False, True] and len(st2["merges"]) == 1 and cmds == [["sudo", "-n", "/usr/local/sbin/svc-deploy", "so-mcp"]] and stat.S_IMODE(os.lstat(cb2).st_mode) == 0o600 and json.loads(cb2.read_text("utf-8"))["reason"] == "relock_failed"
+    cmds.clear(); monkeypatch.setattr(os, "geteuid", lambda: 0); sp._run_deploy(CSO, sp._Cand(12, s3, "", "main", False, frozenset(), True, "clean"), ms, "so-mcp", None, ok_run); assert cmds == [["/usr/local/sbin/svc-deploy", "so-mcp"]]
+    v, ar = "oahcom/vm43-ops", "oahcom/AiMemoryBrainArchitecture"
+    assert rt.main(["--repo", v, "--dry-run"]) == 1 and rt.main(["--repo", v.upper(), "--revert-tag", "v2026.12.15"]) == 1
+    with pytest.raises(RuntimeError, match="forbidden"): rt.run_release_train(v, dry_run=True)
+    with pytest.raises(RuntimeError, match="forbidden"): rt.emergency_revert_tag(v, "v2026.12.15")
+    amba, fc, lc, ev, skw, nop = get_repo_profile(ar), [], [], [], {}, lambda *a, **kw: None
+    lk._reconcile_main_with_profile(NS(reconcile_main_protection=lambda c, *, required_linear_history=None, **kw: fc.append((kw["locked"], required_linear_history, kw["required_conversation_resolution"]))), ["c1"], None, amba)
+    lk._reconcile_main_with_profile(NS(reconcile_main_protection=lambda c, *, locked=True: lc.append(locked)), ["c1"], None, amba); assert fc == [(True, False, False)] and lc == [True]
+    gh3 = lambda r, dry_run=False: NS(list_ready_prs=lambda today_branch=None: [CP(1, "n", s1, "2026-12-01", False, []), CP(2, "h", s2, "2026-12-02", False, ["priority:p0-hotfix"])], _run_with_transient_retry=lambda a, **kw: (ev.append(a), '[{"event":"labeled","label":{"name":"priority:p0-hotfix"},"actor":{"login":"oahcom0831-design"}}]')[1])
+    sel = NS(target_date=rt.date(2026, 12, 15), today_branch="release/2026-12-15", next_branch="release/2026-12-16", today_branch_exists=False, selection_status="branch_missing")
+    stg.stage_preflight_and_branch(stg.TrainRunConfig(ar, True, tmp_path / "l", 60, 4, False, None, None, None, 10), release_date=None, train_status=NS(mark_running=nop), release_guard=None, rt=NS(GitHubCLI=gh3, run_startup_preflight=nop, _verify_baseline_digest=None, _resolve_baseline_digest_path=None, resolve_target_release_branch=lambda *a, **kw: sel, datetime=rt.datetime, CST=rt.CST, daily_release_branches=rt.daily_release_branches, daily_release_tag=rt.daily_release_tag, select_eligible_prs=lambda prs, **kw: (skw.update(kw), ([], []))[1]))
+    assert len(ev) == 1 and "/issues/2/events" in ev[0][-1] and skw["trusted_hotfix_prs"] == frozenset({2})
