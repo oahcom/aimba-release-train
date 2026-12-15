@@ -26,7 +26,6 @@ from release_train_integration import (
     IntegrationAuditBlockedError,
     _parse_release_branch_date,
     _zero_diff_bridge_release_parent,
-    extract_pr_numbers_from_commits,
 )
 
 _CHERRY_PICK_FOOTER_RE = re.compile(r"(?m)^\(cherry picked from commit ([0-9a-f]{40})\)$")
@@ -230,10 +229,10 @@ def _slice_and_verify_batch_prefix(
     *,
     effective_max: int,
     bridge_expanded: bool,
-    get_subject: Callable[[str], str],
-    get_pr_meta: Callable[[int], Any],
-    resolve_pr_num: Callable[[str], Optional[int]],
-    is_bridge: Callable[[str], bool],
+    get_subject: Optional[Callable[[str], str]] = None,
+    get_pr_meta: Optional[Callable[[int], Any]] = None,
+    resolve_pr_num: Optional[Callable[[str], Optional[int]]] = None,
+    is_bridge: Optional[Callable[[str], bool]] = None,
     batch_state: Optional[Dict[str, Any]],
 ) -> Tuple[List[str], bool, Optional[str]]:
     """Filter out already-replayed commits, enforce max_commits prefix, and record batch_state."""
@@ -395,19 +394,17 @@ def _audit_with_isolation_slot_budget(
     effective_max: int,
     bridge_expanded: bool,
     isolate_unverified: bool,
-    get_subject: Callable[[str], str],
-    get_pr_meta: Callable[[int], Any],
-    resolve_pr_num: Callable[[str], Optional[int]],
-    is_bridge: Callable[[str], bool],
+    get_subject: Optional[Callable[[str], str]] = None,
+    get_pr_meta: Optional[Callable[[int], Any]] = None,
+    resolve_pr_num: Optional[Callable[[str], Optional[int]]] = None,
+    is_bridge: Optional[Callable[[str], bool]] = None,
     batch_state: Optional[Dict[str, Any]],
     run_audit_fn: Callable[[Sequence[str]], Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]],
 ) -> Tuple[List[str], bool, Optional[str], List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Extend prefix scan past isolated unverified commits so head-of-line bad commits never starve max_commits."""
     commit_shas, partial_batch, cut_sha = _slice_and_verify_batch_prefix(
         gh, tmpdir, main_sha, raw_commit_shas, already_replayed_shas,
-        effective_max=effective_max, bridge_expanded=bridge_expanded,
-        get_subject=get_subject, get_pr_meta=get_pr_meta,
-        resolve_pr_num=resolve_pr_num, is_bridge=is_bridge, batch_state=batch_state,
+        effective_max=effective_max, bridge_expanded=bridge_expanded, batch_state=batch_state,
     )
     verified, unverified = run_audit_fn(commit_shas)
     skipped_in_audit = len(verified) + len(unverified) < len(commit_shas)

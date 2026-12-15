@@ -20,7 +20,7 @@ except ImportError:  # pragma: no cover
     import _release_train_integration_helpers as _int_helpers  # type: ignore[no-redef]
     import _release_train_integration_sync as _int_sync  # type: ignore[no-redef]
 
-from release_train_git_utils import merge_tree_conflicts as _merge_tree_conflicts, replay_verified_commits
+from release_train_git_utils import replay_verified_commits
 from release_train_common import extract_pr_comment_bodies
 from release_train_evidence_schema import REVIEW_EVIDENCE_RE, iter_review_evidence_markers
 
@@ -384,37 +384,30 @@ def _build_verified_review_evidence(
     out: Dict[str, Any] = {}
     if re.fullmatch(r"[0-9a-f]{40}", target_sha):
         out["verified_head_sha"] = target_sha
-    if verified_marker is not None:
-        ev_sha = str(verified_marker.get("head_sha") or "").strip().lower()
+    marker: Optional[Mapping[str, Any]] = verified_marker
+    if marker is None:
+        for body in reversed(extract_pr_comment_bodies(meta)):
+            for _, obj in iter_review_evidence_markers(body or "", pattern=REVIEW_EVIDENCE_RE):
+                if str(obj.get("verdict") or "").strip().upper() != "APPROVE_2X":
+                    continue
+                ev_sha = str(obj.get("head_sha") or "").strip().lower()
+                if ev_sha and (not target_sha or target_sha == ev_sha or target_sha.startswith(ev_sha)):
+                    marker = obj
+                    break
+            if marker is not None:
+                break
+    if marker is not None:
+        ev_sha = str(marker.get("head_sha") or "").strip().lower()
         if re.fullmatch(r"[0-9a-f]{40}", ev_sha):
             out["verified_head_sha"] = ev_sha
         digest = str(
-            verified_marker.get("verified_pr_body_sha256") or verified_marker.get("pr_body_sha256") or ""
+            marker.get("verified_pr_body_sha256") or marker.get("pr_body_sha256") or ""
         ).strip().lower()
         if re.fullmatch(r"[0-9a-f]{64}", digest):
             out["verified_pr_body_sha256"] = digest
-        sup_list = verified_marker.get("supersedes_commits")
-        if isinstance(sup_list, Sequence) and not isinstance(sup_list, (str, bytes, bytearray)):
+        sup_list = marker.get("supersedes_commits")
+        if _int_helpers.is_valid_sequence(sup_list):
             out["supersedes_commits"] = [str(x).strip().lower() for x in sup_list if str(x or "").strip()]
-        return out
-    for body in reversed(extract_pr_comment_bodies(meta)):
-        for _, obj in iter_review_evidence_markers(body or "", pattern=REVIEW_EVIDENCE_RE):
-            if str(obj.get("verdict") or "").strip().upper() != "APPROVE_2X":
-                continue
-            ev_sha = str(obj.get("head_sha") or "").strip().lower()
-            if not ev_sha or (target_sha and not (target_sha == ev_sha or target_sha.startswith(ev_sha))):
-                continue
-            if re.fullmatch(r"[0-9a-f]{40}", ev_sha):
-                out["verified_head_sha"] = ev_sha
-            digest = str(
-                obj.get("verified_pr_body_sha256") or obj.get("pr_body_sha256") or ""
-            ).strip().lower()
-            if re.fullmatch(r"[0-9a-f]{64}", digest):
-                out["verified_pr_body_sha256"] = digest
-            sup_list = obj.get("supersedes_commits")
-            if isinstance(sup_list, Sequence) and not isinstance(sup_list, (str, bytes, bytearray)):
-                out["supersedes_commits"] = [str(x).strip().lower() for x in sup_list if str(x or "").strip()]
-            return out
     return out
 
 
@@ -515,8 +508,6 @@ def audit_integrated_commits(
                 unverified.append(record)
                 continue
 
-            merge_obj = meta.get("mergeCommit")
-            merge_sha = str(merge_obj.get("oid") or "")
             record["pr_meta"] = meta
 
             if _has_blocking_label(meta) or _has_owner_reject_isolation_comment(meta):

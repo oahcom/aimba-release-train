@@ -19,7 +19,6 @@ if _CI_DIR not in sys.path:
 from release_train_common import (
     IntegrationLookupCache,
     REQUIRED_CHECKS_REL_PATH,
-    extract_pr_comment_bodies,
     parse_required_checks_json,
     read_origin_main_required_checks_raw,
 )
@@ -29,7 +28,6 @@ from release_train_issue_close import make_github_issue_verifier, verify_pr_issu
 from release_train_integration import (
     IntegrationAuditBlockedError,
     _is_clean_main_convergence_merge,
-    _zero_diff_bridge_release_parent,
 )
 from release_train_selection_replay import (
     _ReleaseBaseResolver,
@@ -38,7 +36,6 @@ from release_train_selection_replay import (
     _find_already_replayed_shas,
     _resolve_unverified_isolation,
     _audit_with_isolation_slot_budget,
-    _slice_and_verify_batch_prefix,
     _top_up_replayed_slots,
     _verify_integrated_pr_evidence,
     _verify_partial_batch_boundary,
@@ -306,6 +303,18 @@ def _emit_integration_diagnostics_impl(
     diagnose_nonstandard_fn: Callable[..., Dict[str, Any]],
 ) -> Dict[str, Dict[str, Any]]:
     """Emit best-effort, read-only diagnostics without changing release eligibility."""
+    def _extract_diag_refs(meta: Dict[str, Any]) -> Tuple[List[int], List[str]]:
+        issue_numbers = [
+            issue.get("number") for issue in (meta.get("closingIssuesReferences") or [])
+            if isinstance(issue, dict) and isinstance(issue.get("number"), int)
+            and not isinstance(issue.get("number"), bool)
+        ]
+        changed_files = [
+            entry.get("path") for entry in (meta.get("files") or [])
+            if isinstance(entry, dict) and isinstance(entry.get("path"), str)
+        ]
+        return issue_numbers, changed_files
+
     open_prs: Optional[List[Dict[str, Any]]] = None
     open_prs_error: Optional[str] = None
     try:
@@ -313,21 +322,8 @@ def _emit_integration_diagnostics_impl(
         open_prs = []
         for item in raw_open_prs:
             if isinstance(item, dict):
-                issue_refs = item.get("closingIssuesReferences") or []
-                issue_numbers = [
-                    issue.get("number") for issue in issue_refs
-                    if isinstance(issue, dict) and isinstance(issue.get("number"), int)
-                    and not isinstance(issue.get("number"), bool)
-                ]
-                changed_files = [
-                    entry.get("path") for entry in (item.get("files") or [])
-                    if isinstance(entry, dict) and isinstance(entry.get("path"), str)
-                ]
-                open_prs.append({
-                    **item,
-                    "issue_numbers": issue_numbers,
-                    "changed_files": changed_files,
-                })
+                issue_numbers, changed_files = _extract_diag_refs(item)
+                open_prs.append({**item, "issue_numbers": issue_numbers, "changed_files": changed_files})
             else:
                 open_prs.append(item)
     except Exception as exc:
@@ -336,21 +332,13 @@ def _emit_integration_diagnostics_impl(
     integrated_records: List[Dict[str, Any]] = []
     for item in verified_integrated:
         if item.get("pr_number") is None: continue
-        meta = item.get("pr_meta") or {}
-        issue_refs = meta.get("closingIssuesReferences") or []
-        issue_numbers = [
-            issue.get("number") for issue in issue_refs
-            if isinstance(issue, dict) and isinstance(issue.get("number"), int) and not isinstance(issue.get("number"), bool)
-        ]
+        issue_numbers, changed_files = _extract_diag_refs(item.get("pr_meta") or {})
         commit = item.get("commit") or {}
         integrated_records.append({
             "sha": str(commit.get("sha") or "") if isinstance(commit, dict) else "",
             "pr_number": item.get("pr_number"),
             "issue_numbers": issue_numbers,
-            "changed_files": [
-                entry.get("path") for entry in (meta.get("files") or [])
-                if isinstance(entry, dict) and isinstance(entry.get("path"), str)
-            ],
+            "changed_files": changed_files,
         })
 
     superseded = diagnose_superseded_fn(open_prs, integrated_records)
@@ -523,17 +511,6 @@ def audit_and_replay_integration_branch(
         s, lambda sha: resolve_pr_number_by_commit_sha_fn(repo, sha, gh._run, rate_limit_query_fn=rate_limit_fn),
     )
     get_subject = lambda s: lookup_cache.get_subject(s, lambda sha: gh._run(["git", "show", "-s", "--format=%s", sha], cwd=tmpdir).strip())
-    is_bridge = lambda s: lookup_cache.is_zero_diff_bridge(
-        s,
-        lambda sha: _zero_diff_bridge_release_parent(
-            sha,
-            repo_dir=tmpdir,
-            main_sha=main_sha,
-            integration_branch=today_branch,
-            list_earlier_release_bases=base_resolver.list_earlier_release_bases,
-            verify_ancestor_release_base=base_resolver.verify_ancestor_release_base,
-        ) is not None,
-    )
     issue_verifier = make_github_issue_verifier(gh)
     verify_integrated_pr = lambda meta: _verify_integrated_pr_evidence(
         meta, gh=gh, repo=repo, tmpdir=tmpdir,
@@ -559,12 +536,8 @@ def audit_and_replay_integration_branch(
     commit_shas, partial_batch, cut_sha, verified_integrated, unverified_integrated = _audit_with_isolation_slot_budget(
         gh, tmpdir, main_sha, raw_commit_shas, already_replayed_shas,
         effective_max=effective_max, bridge_expanded=bridge_expanded,
-        isolate_unverified=isolate_unverified,
-        get_subject=get_subject, get_pr_meta=get_pr_meta,
-        resolve_pr_num=resolve_pr_num, is_bridge=is_bridge, batch_state=batch_state,
-        run_audit_fn=run_audit,
+        isolate_unverified=isolate_unverified, batch_state=batch_state, run_audit_fn=run_audit,
     )
-    integrated_commits = [{"sha": sha, "subject": get_subject(sha)} for sha in commit_shas]
     emit_diagnostics_fn(gh, verified_integrated, today_branch)
     verified_integrated, isolated_unverified, partial_batch = _resolve_unverified_isolation(
         verified_integrated, unverified_integrated,
@@ -576,7 +549,7 @@ def audit_and_replay_integration_branch(
     integration_base_sha, replayed_integrated, replay_ejections = _initialize_and_top_up_staging_branch(
         gh, tmpdir, main_sha, today_branch, staging_branch, integration_ref,
         cut_sha=cut_sha, partial_batch=partial_batch, raw_commit_shas=raw_commit_shas,
-        already_replayed_shas=already_replayed_shas, commit_shas_count=len(integrated_commits),
+        already_replayed_shas=already_replayed_shas, commit_shas_count=len(commit_shas),
         verified_integrated=verified_integrated, unverified_integrated=unverified_integrated,
         isolated_unverified=isolated_unverified, effective_max=effective_max, isolate_unverified=isolate_unverified,
         ejected=ejected, batch_state=batch_state, run_audit_fn=run_audit,

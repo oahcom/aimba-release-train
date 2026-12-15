@@ -294,14 +294,7 @@ def diagnose_nonstandard_pr_bases(
         "invalid_open_prs": [],
     }
 
-    if (
-        not isinstance(today_branch, str)
-        or re.fullmatch(
-            r"release/[0-9]{4}-[0-9]{2}-[0-9]{2}",
-            today_branch,
-        ) is None
-        or _is_valid_release_branch_date(today_branch) is False
-    ):
+    if _parse_release_branch_date(today_branch) is None:
         report["status"] = "incomplete"
         report["invalid_open_prs"].append({
             "index": None,
@@ -309,10 +302,7 @@ def diagnose_nonstandard_pr_bases(
         })
         return report
 
-    if (
-        not isinstance(open_prs, Sequence)
-        or isinstance(open_prs, (str, bytes, bytearray))
-    ):
+    if not is_valid_sequence(open_prs):
         report["status"] = "incomplete"
         report["invalid_open_prs"].append({
             "index": None,
@@ -407,27 +397,10 @@ def parse_retroactive_attestation_commits(carrier: Any) -> frozenset[str]:
     return frozenset(attested)
 
 
-def _is_strict_git_ancestor(repo_dir: str, ancestor_sha: str, descendant_sha: str) -> bool:
-    if ancestor_sha == descendant_sha:
-        return False
+def _run_git_text(repo_dir: str, args: Sequence[str]) -> Optional[subprocess.CompletedProcess[str]]:
     try:
-        proc = subprocess.run(
-            ["git", "merge-base", "--is-ancestor", ancestor_sha, descendant_sha],
-            cwd=repo_dir,
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=60,
-        )
-    except (subprocess.TimeoutExpired, OSError):
-        return False
-    return proc.returncode == 0
-
-
-def _read_git_commit_message(repo_dir: str, commit_sha: str) -> Optional[str]:
-    try:
-        proc = subprocess.run(
-            ["git", "show", "-s", "--format=%B", commit_sha],
+        return subprocess.run(
+            ["git", *args],
             cwd=repo_dir,
             capture_output=True,
             text=True,
@@ -436,7 +409,18 @@ def _read_git_commit_message(repo_dir: str, commit_sha: str) -> Optional[str]:
         )
     except (subprocess.TimeoutExpired, OSError):
         return None
-    if proc.returncode != 0:
+
+
+def _is_strict_git_ancestor(repo_dir: str, ancestor_sha: str, descendant_sha: str) -> bool:
+    if ancestor_sha == descendant_sha:
+        return False
+    proc = _run_git_text(repo_dir, ["merge-base", "--is-ancestor", ancestor_sha, descendant_sha])
+    return proc is not None and proc.returncode == 0
+
+
+def _read_git_commit_message(repo_dir: str, commit_sha: str) -> Optional[str]:
+    proc = _run_git_text(repo_dir, ["show", "-s", "--format=%B", commit_sha])
+    if proc is None or proc.returncode != 0:
         return None
     return proc.stdout
 
