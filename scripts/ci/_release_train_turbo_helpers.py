@@ -151,35 +151,34 @@ def check_eval_backends_health(
         return HealthCheckResult(healthy=True, reason="ok")
     return HealthCheckResult(healthy=False, reason="eval_backends_unreachable")
 
-VALID_RETRY_CLASSES = frozenset({
-    "progress",
-    "idle",
-    "immediate",
-    "blocked_transient",
-    "blocked_permanent",
-    "recovery_required",
-    "fatal",
-})
+VALID_RETRY_CLASSES = frozenset({"progress", "idle", "immediate", "blocked_transient", "blocked_permanent", "recovery_required", "fatal"})
+AIMBA_HEALTH_V1_PREFIX, AIMBA_HEALTH_V1_STATES = "[aimba-health-v1]", frozenset({"ready", "cycle_ok", "fatal"})
+_HEX40_RE, _SCRIPTS_SHA_ENV_KEYS = re.compile(r"^[0-9a-f]{40}$"), ("AIMBA_SCRIPTS_SHA", "AIMBA_RELEASE_TRAIN_SCRIPTS_SHA")
 
+def resolve_scripts_sha(*, script_path: Path | str | None = None, env: Mapping[str, str] | None = None) -> str:
+    em = os.environ if env is None else env
+    for k in _SCRIPTS_SHA_ENV_KEYS:
+        v = (em.get(k) or "").strip().lower()
+        if _HEX40_RE.fullmatch(v): return v
+    h = Path(script_path if script_path is not None else __file__).resolve()
+    for p in ([h.parents[2]] if len(h.parents) > 2 else []) + list(h.parents):
+        if _HEX40_RE.fullmatch(p.name.lower()): return p.name.lower()
+    return _signal_resolve_scripts_sha() if script_path is None else "unknown"
+
+def emit_aimba_health_v1(state: str, *, scripts_sha: str | None = None, invocation_id: str | None = None, stream: Any = None) -> dict[str, Any]:
+    if state not in AIMBA_HEALTH_V1_STATES: raise ValueError(f"invalid aimba-health-v1 state {state!r}")
+    pl = {"schema_version": 1, "scripts_sha": (scripts_sha or "").strip() or resolve_scripts_sha(), "state": state, "invocation_id": (invocation_id or "").strip() or current_invocation_id()}
+    print(f"{AIMBA_HEALTH_V1_PREFIX} {json.dumps(pl, sort_keys=True)}", file=(sys.stdout if stream is None else stream), flush=True)
+    return pl
 
 def log_turbo_event(event: str, **fields: Any) -> None:
-    """Emit a single-line structured supervisor transition log to stdout (flushed for journald)."""
-    parts = [f"event={event}"]
-    for key, val in fields.items():
-        parts.append(f"{key}={val}")
-    print(f"[turbo] {' '.join(parts)}", file=sys.stdout, flush=True)
+    print(f"[turbo] {' '.join([f'event={event}', *(f'{k}={v}' for k, v in fields.items())])}", file=sys.stdout, flush=True)
+    if event in ("supervisor_start", "cycle_end"):
+        state = "ready" if event == "supervisor_start" else ("fatal" if (fields.get("action") == "fatal_exit" or fields.get("retry_class") == "fatal") else "cycle_ok")
+        emit_aimba_health_v1(state, scripts_sha=str(fields["scripts_sha"]) if fields.get("scripts_sha") else None, invocation_id=str(fields["invocation_id"]) if fields.get("invocation_id") else None)
 
-
-def _is_transient_ejection(item: Any) -> bool:
-    return isinstance(item, Mapping) and bool(item.get("transient"))
-
-
-def _is_lock_contention_signal(
-    reason_l: str,
-    *,
-    error_type: str = "",
-    ejected: Sequence[Any] = (),
-) -> bool:
+def _is_transient_ejection(item: Any) -> bool: return isinstance(item, Mapping) and bool(item.get("transient"))
+def _is_lock_contention_signal(reason_l: str, *, error_type: str = "", ejected: Sequence[Any] = ()) -> bool:
     if error_type in _LOCK_CONTENTION_ERROR_TYPES:
         return True
     if ejected or not reason_l:
@@ -380,9 +379,9 @@ def parse_bounded_int_env(
 
 
 try:
-    from scripts.ci.release_train_signal_guard import RunCancelledError, current_invocation_id, resolve_scripts_sha, signal_process_graceful
+    from scripts.ci.release_train_signal_guard import RunCancelledError, current_invocation_id, resolve_scripts_sha as _signal_resolve_scripts_sha, signal_process_graceful
 except ImportError:  # pragma: no cover
-    from release_train_signal_guard import RunCancelledError, current_invocation_id, resolve_scripts_sha, signal_process_graceful  # type: ignore[no-redef]
+    from release_train_signal_guard import RunCancelledError, current_invocation_id, resolve_scripts_sha as _signal_resolve_scripts_sha, signal_process_graceful  # type: ignore[no-redef]
 
 DEFAULT_TURBO_STOP_GRACE_SECONDS = 30.0
 TURBO_STOP_GRACE_SECONDS_ENV = "AIMBA_TURBO_STOP_GRACE_SECONDS"
