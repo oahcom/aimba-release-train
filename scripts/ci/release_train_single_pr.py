@@ -75,7 +75,8 @@ def _eval_checks(runs, req):
 
 
 def _verify_receipts(repo, pr_num, sha, needed, session_db, key_path, verify_fn):
-    if needed <= 0: return True, "ok"
+    rounds, per_round = needed if isinstance(needed, tuple) else (needed, 1)
+    if rounds <= 0 or per_round <= 0: return True, "ok"
     if not session_db or not Path(session_db).is_file(): return False, "session_db_missing"
     db_path = Path(session_db); r_db = receipts_db_path_for(db_path)
     ok_tb, tb_err = _check_receipts_trust_boundary(db_path, r_db)
@@ -87,11 +88,15 @@ def _verify_receipts(repo, pr_num, sha, needed, session_db, key_path, verify_fn)
             rows = con.execute("SELECT review_id, reviewer_slot, prompt_sha256, reply_sha256, reply FROM gemini_pr_review_receipts WHERE LOWER(repo)=LOWER(?) AND pr_number=? AND LOWER(head_sha)=LOWER(?)", (repo, pr_num, sha)).fetchall()
         finally: con.close()
     except sqlite3.Error as exc: return False, f"gemini_receipts_db_error:{exc}"
-    kf, verified = (Path(key_path) if key_path else None), set()
+    req_total, kf, seen_sids, by_slot = rounds * per_round, (Path(key_path) if key_path else None), set(), {}
     for rid, slot, psha, rsha, rtxt in rows:
-        rec, _ = verify_fn(db_path=db_path, role=str(slot or ""), sid=str(rid or ""), head_sha=sha, pr_number=pr_num, repo=repo, expected_prompt_sha256=str(psha or ""), expected_reply_sha256=str(rsha or ""), inline_reply=str(rtxt or ""), strict_verdict_fn=parse_strict_final_verdict, hmac_key_file=kf)
-        if rec is not None and (sid := str(rec.get("session_id") or rid or "").strip().lower()): verified.add(sid)
-    return (True, "ok") if len(verified) >= needed else (False, f"insufficient_gemini_receipts:{len(verified)}/{needed}")
+        slot_norm = str(slot or "").strip().lower()
+        if not slot_norm: continue
+        rec, _ = verify_fn(db_path=db_path, role=slot_norm, sid=str(rid or ""), head_sha=sha, pr_number=pr_num, repo=repo, expected_prompt_sha256=str(psha or ""), expected_reply_sha256=str(rsha or ""), inline_reply=str(rtxt or ""), strict_verdict_fn=parse_strict_final_verdict, hmac_key_file=kf)
+        if rec is not None and (sid := str(rec.get("session_id") or rid or "").strip().lower()) and sid not in seen_sids: seen_sids.add(sid); by_slot.setdefault(slot_norm, set()).add(sid)
+    if len(seen_sids) < req_total: return False, f"insufficient_gemini_receipts:{len(seen_sids)}/{req_total}"
+    qual = sum(1 for sids in by_slot.values() if len(sids) >= rounds)
+    return (True, "ok") if qual >= per_round else (False, f"insufficient_reviewer_slot_diversity:{qual}/{per_round}")
 
 
 def _write_cb(cb_path, payload):
@@ -107,9 +112,18 @@ def _write_cb(cb_path, payload):
     os.close(fd)
     if os.path.islink(t): tmp.unlink(missing_ok=True); raise RuntimeError(f"symlink circuit breaker: {t}")
     os.replace(tmp, t)
+    dir_fd = os.open(str(t.parent), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try: os.fsync(dir_fd)
+    finally: os.close(dir_fd)
 
 
 def _check_gates(gh, repo, pr, prof, session_db, verify_fn):
+    rg = prof.review_gate
+    if rg.provider == "gemini_receipts" and rg.require_review_evidence:
+        ok_rec, rec_reason = _verify_receipts(repo, pr.number, pr.head_sha, (rg.clean_review_rounds, rg.reviews_per_round), session_db, rg.gemini_hmac_key_path, verify_fn)
+        if not ok_rec: return False, rec_reason
+    ok_ci, ci_bad = _eval_checks(gh.get_check_runs(pr.head_sha), prof.required_ci.checks)
+    if not ok_ci: return False, "ci_not_green:" + ",".join(ci_bad)
     if not _is_mergeable(pr.mergeable, pr.mergeable_state):
         det = json.loads(gh._run_with_transient_retry(["gh", "api", f"repos/{repo}/pulls/{pr.number}"]) or "{}")
         live_sha = str(((det.get("head") or {}).get("sha") if isinstance(det.get("head"), Mapping) else "") or det.get("headRefOid") or "").strip().lower()
@@ -126,16 +140,11 @@ def _check_gates(gh, repo, pr, prof, session_db, verify_fn):
     if prof.merge_strategy.max_diff_bytes is not None:
         diff_txt = gh._run_with_transient_retry(["gh", "api", "-H", "Accept: application/vnd.github.v3.diff", f"repos/{repo}/pulls/{pr.number}"])
         if (nb := len((diff_txt or "").encode("utf-8"))) > prof.merge_strategy.max_diff_bytes: return False, f"diff_too_large:{nb}>{prof.merge_strategy.max_diff_bytes}"
-    ok_ci, ci_bad = _eval_checks(gh.get_check_runs(pr.head_sha), prof.required_ci.checks)
-    if not ok_ci: return False, "ci_not_green:" + ",".join(ci_bad)
-    rg = prof.review_gate
-    if rg.provider == "gemini_receipts" and rg.require_review_evidence:
-        return _verify_receipts(repo, pr.number, pr.head_sha, rg.clean_review_rounds * rg.reviews_per_round, session_db, rg.gemini_hmac_key_path, verify_fn)
     return True, "ok"
 
 
 def _run_deploy(repo, pr, msha, svc, cb, runner):
-    cmd, rc, err = ["sudo", "-n", "/usr/local/sbin/svc-deploy", svc], 0, ""
+    cmd, rc, err = (["/usr/local/sbin/svc-deploy", svc] if os.geteuid() == 0 else ["sudo", "-n", "/usr/local/sbin/svc-deploy", svc]), 0, ""
     try:
         proc = runner(cmd) if runner is not None else subprocess.run(cmd, capture_output=True, text=True, timeout=300, check=False)
         rc = getattr(proc, "returncode", None)
@@ -166,6 +175,8 @@ def run_single_pr_squash(
         except BlockingIOError: return {"mode": "single_pr_squash", "repo": repo, "status": "skipped_train_active"}
         _write_lock_metadata(lf.fileno())
         gh = github_cli_cls(repo, dry_run=dry_run)
+        from gh_transient_retry import RateLimitExceededError, check_github_rate_limit_budget
+        check_github_rate_limit_budget(gh._run)
         raw_prs = _flatten(gh._run_with_transient_retry(["gh", "api", "--paginate", "--slurp", f"repos/{repo}/pulls?state=open&per_page=100"]))
         br_re, cands, skipped = re.compile(prof.merge_strategy.target_branch_pattern), [], []
         for raw in raw_prs:
@@ -187,7 +198,10 @@ def run_single_pr_squash(
 
         sel: Optional[_Cand] = None
         for c in sort_prs_with_p0_hotfix(cands, trusted_hotfix_prs=frozenset(trusted_hf)):
-            ok_pr, reason = _check_gates(gh, repo, c, prof, session_db, verify_receipt_fn)
+            try: ok_pr, reason = _check_gates(gh, repo, c, prof, session_db, verify_receipt_fn)
+            except Exception as exc:
+                if isinstance(exc, RateLimitExceededError): raise
+                skipped.append((c.number, f"gate_error:{type(exc).__name__}:{exc}")); continue
             if ok_pr: sel = c; break
             skipped.append((c.number, reason))
 
@@ -198,14 +212,28 @@ def run_single_pr_squash(
 
         checks = [c.context for c in prof.required_ci.checks]
         specs = [(c.context, c.app_id) for c in prof.required_ci.checks] if prof.required_ci.source == "inline_checks" else None
-        bp, msha = prof.branch_protection, ""
+        bp, merged_sha, merge_exc, relock_exc = prof.branch_protection, "", None, None
         try:
             _reconcile_main_with_profile(gh, checks, specs, dataclasses.replace(prof, branch_protection=dataclasses.replace(bp, lock_main=False)))
-            m_obj = json.loads(gh._run_with_transient_retry(["gh", "api", "-X", "PUT", f"repos/{repo}/pulls/{sel.number}/merge", "--input", "-"], input_text=json.dumps({"sha": sel.head_sha, "merge_method": "squash"})) or "{}")
-            if isinstance(m_obj, Mapping): msha = str(m_obj.get("sha") or "").strip()
+            try:
+                m_obj = json.loads(gh._run(["gh", "api", "-X", "PUT", f"repos/{repo}/pulls/{sel.number}/merge", "--input", "-"], input_text=json.dumps({"sha": sel.head_sha, "merge_method": "squash"})) or "{}")
+                if isinstance(m_obj, Mapping): merged_sha = str(m_obj.get("sha") or "").strip()
+            except Exception as exc:
+                try:
+                    det = json.loads(gh._run_with_transient_retry(["gh", "api", f"repos/{repo}/pulls/{sel.number}"]) or "{}")
+                    ms = str(det.get("merge_commit_sha") or "").strip() if isinstance(det, Mapping) and det.get("merged") is True else ""
+                    if ms: merged_sha = ms
+                    else: merge_exc = exc
+                except Exception: merge_exc = exc
+        except Exception as exc: merge_exc = exc
         finally:
-            _reconcile_main_with_profile(gh, checks, specs, dataclasses.replace(prof, branch_protection=dataclasses.replace(bp, lock_main=True)))
+            try: _reconcile_main_with_profile(gh, checks, specs, dataclasses.replace(prof, branch_protection=dataclasses.replace(bp, lock_main=True)))
+            except Exception as exc: relock_exc = exc
 
         svc = prof.post_merge_deploy.deploy_service
-        if svc: _run_deploy(repo, sel, msha, svc, cb, deploy_runner_fn)
-        return {"mode": "single_pr_squash", "repo": repo, "status": "merged", "pr_number": sel.number, "head_sha": sel.head_sha, "merge_sha": msha, "trusted_p0_hotfix": is_hf, "deploy_service": svc, "deployed": bool(svc), "skipped_prs": sk_out}
+        if merged_sha and svc: _run_deploy(repo, sel, merged_sha, svc, cb, deploy_runner_fn)
+        if relock_exc is not None:
+            if cb: _write_cb(cb, {"reason": "relock_failed", "repo": repo, "pr_number": sel.number, "head_sha": sel.head_sha, "merge_sha": merged_sha, "service": svc, "error": f"{type(relock_exc).__name__}: {relock_exc}", "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")})
+            raise RuntimeError(f"Post-merge relock failed: {relock_exc}") from relock_exc
+        if merge_exc is not None: raise merge_exc
+        return {"mode": "single_pr_squash", "repo": repo, "status": "merged", "pr_number": sel.number, "head_sha": sel.head_sha, "merge_sha": merged_sha, "trusted_p0_hotfix": is_hf, "deploy_service": svc, "deployed": bool(svc), "skipped_prs": sk_out}

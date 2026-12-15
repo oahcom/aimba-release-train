@@ -131,7 +131,7 @@ from release_train_stages import (
 )
 from release_train_split_config import load_split_execution_config
 from release_train_signal_guard import RunCancelledError, format_cancelled_run_payload
-from release_train_worktree_pool import CleanupWAL, enter_cycle_signal_guard_and_gc, resolve_pending_cleanup_dir
+from release_train_worktree_pool import CleanupWAL, enter_cycle_signal_guard_and_gc, resolve_pending_cleanup_dir; from repo_profile import FORBIDDEN_AUTO_MERGE_REPOS
 
 def _get_release_train_status() -> Any:
     """Lazy singleton import of release_train_status to avoid circular imports during module load."""
@@ -190,6 +190,7 @@ def run_release_train(
     release_date: Optional[date] = None,
     max_commits: Optional[int] = None,
 ) -> Dict[str, Any]:
+    if repo.strip().lower() in FORBIDDEN_AUTO_MERGE_REPOS: raise RuntimeError(f"forbidden repo: {repo}")
     if release_date is not None and release_date > datetime.now(CST).date():
         raise ValueError("release_date cannot be in the future (CST)")
     effective_max_commits = resolve_max_commits(max_commits)
@@ -494,6 +495,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--approval-issue", type=int, default=None, help="GitHub Issue number containing AIMBA_RELEASE_APPROVAL comments")
     parser.add_argument("--session-db", default=DEFAULT_SESSION_DB, help="Read-only path to so-mcp work-items.sqlite3 (mandatory in strict mode)")
     args = parser.parse_args(argv)
+    if args.repo.strip().lower() in FORBIDDEN_AUTO_MERGE_REPOS: print(json.dumps({"error": f"forbidden repo: {args.repo}"}), file=sys.stderr); return 1
     if args.preflight:
         rts = _get_release_train_status()
         try:
