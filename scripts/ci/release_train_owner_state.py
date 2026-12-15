@@ -24,14 +24,11 @@ _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _OWNER_ID_RE = re.compile(r"^[A-Z]$")
 EPHEMERAL_STAGING_BRANCH_RE = re.compile(r"\brelease-staging/split-(\d{4}-\d{2}-\d{2})-[0-9a-f]{6,16}\b")
-_TARGET_REPO_MENTION_RE = re.compile(r"(?im)^\s*[-*]?\s*target\s+repository\b")
-_TARGET_REPO_RE = re.compile(r"^-\s*Target Repository:\s*`([^`\n]+)`$", re.MULTILINE)
-_EXACT_DIFF_RANGE_RE = re.compile(r"^-\s*Exact Diff Range \(`base\.\.head`\):\s*`([0-9a-f]{40})\.\.([0-9a-f]{40})`$", re.MULTILINE)
-_CANDIDATE_HEAD_SHA_RE = re.compile(
-    r"^-\s*(?:Candidate HEAD SHA \(must match verbatim\)|PR Candidate HEAD SHA \(bind `release_sha` verbatim to this PR head commit; this is the unmerged PR branch HEAD, NOT the current tip of `[^`\n]+` — do NOT reject because `[^`\n]+` has moved ahead\)):\s*`([0-9a-f]{40})`$",
-    re.MULTILINE,
-)
-_DOMAIN_SCOPE_FP_RE = re.compile(r"^-\s*Domain Scope Fingerprint \(`base\.\.head`\):\s*`([0-9a-f]{64})`$", re.MULTILINE)
+_TARGET_REPO_MENTION_RE = re.compile(r"(?im)^\s*[-*]?\s*(?:target\s+repository|目标仓库)\b")
+_TARGET_REPO_RE = re.compile(r"^-\s*(?:Target Repository:|目标仓库：)\s*`([^`\n]+)`$", re.MULTILINE)
+_EXACT_DIFF_RANGE_RE = re.compile(r"^-\s*(?:Exact Diff Range \(`base\.\.head`\):|精确 Diff 范围（`base\.\.head`）：)\s*`([0-9a-f]{40})\.\.([0-9a-f]{40})`$", re.MULTILINE)
+_CANDIDATE_HEAD_SHA_RE = re.compile(r"^-\s*(?:Candidate HEAD SHA \(must match verbatim\)|PR Candidate HEAD SHA \(bind `release_sha` verbatim to this PR head commit; this is the unmerged PR branch HEAD, NOT the current tip of `[^`\n]+` — do NOT reject because `[^`\n]+` has moved ahead\)|候选 HEAD SHA（必须原样匹配）|PR 候选 HEAD SHA（将 `release_sha` 原样绑定至此未合入 PR 提交，切勿因 `[^`\n]+` 已向前推进而拒收）)[:：]\s*`([0-9a-f]{40})`$", re.MULTILINE)
+_DOMAIN_SCOPE_FP_RE = re.compile(r"^-\s*(?:Domain Scope Fingerprint \(`base\.\.head`\):|领域范围指纹（`base\.\.head`）：)\s*`([0-9a-f]{64})`$", re.MULTILINE)
 _STAGE1_HEADER_ANCHOR = "# MODULE OWNER RELEASE GATE"
 _CORE_FOOTER_ANCHOR = "## Anti-Bias & Independent Verification"
 _TRUNCATION_NOTICE_ANCHOR = "## Prompt Budget Truncation Notice"
@@ -51,17 +48,21 @@ def canonical_prompt_sha256(prompt: str) -> str:
 
 
 def prompt_core_spec_sha256(prompt: str, *, release_sha: str) -> Optional[str]:
-    """Hash immutable Stage 1 prompt core spec (global contract + owner baseline + normalized footer)."""
+    """Hash immutable Stage 1 prompt core spec (mission + global contract + owner baseline + normalized protocol/contract)."""
     text = prompt or ""
     r_sha = (release_sha or "").strip().lower()
-    if not _HEX40_RE.fullmatch(r_sha) or _TRUNCATION_NOTICE_ANCHOR in text:
+    if not _HEX40_RE.fullmatch(r_sha) or _TRUNCATION_NOTICE_ANCHOR in text or "[PROMPT_BUDGET_TRUNCATED:" in text:
         return None
-    h_idx = text.rfind(_STAGE1_HEADER_ANCHOR)
-    f_idx = text.rfind(_CORE_FOOTER_ANCHOR)
-    if h_idx < 0 or f_idx <= h_idx:
-        return None
-    prefix = text[:h_idx]
-    norm_footer = canonicalize_owner_prompt_for_reuse(text[f_idx:]).replace(r_sha, "<release_sha>")
+    c_idx = text.find("\n## 候选范围与变更\n")
+    r_idx = text.rfind("\n## 架构红线与领域职责\n")
+    if c_idx >= 0 and r_idx > c_idx:
+        prefix, tail = text[:c_idx].rstrip("\n"), text[r_idx + 1 :]
+    else:
+        h_idx, f_idx = text.rfind(_STAGE1_HEADER_ANCHOR), text.rfind(_CORE_FOOTER_ANCHOR)
+        if h_idx < 0 or f_idx <= h_idx:
+            return None
+        prefix, tail = text[:h_idx], text[f_idx:]
+    norm_footer = canonicalize_owner_prompt_for_reuse(tail).replace(r_sha, "<release_sha>")
     return hashlib.sha256(f"{prefix}\n---\n{norm_footer}".encode("utf-8")).hexdigest()
 
 
