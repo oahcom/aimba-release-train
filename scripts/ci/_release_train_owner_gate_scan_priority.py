@@ -9,8 +9,9 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Optional, Sequence
 
 from scripts.ci._release_train_integration_helpers import parse_retroactive_attestation_commits
 from scripts.ci._release_train_diff_fingerprint import RECEIPT_RE as _RECEIPT_RE
@@ -20,9 +21,10 @@ from scripts.ci._release_train_owner_gate_state import (
     _entry_run_int,
     _pr_has_conflict,
 )
-from scripts.ci._release_train_pr_owner_gate_gh import strip_markdown_non_prose
+from scripts.ci._release_train_pr_owner_gate_gh import P0_HOTFIX_LABEL, strip_markdown_non_prose
 from scripts.ci.release_train_selection import BLOCKING_LABELS
 
+TIER_P0_HOTFIX = -3
 TIER_IN_FLIGHT_RUN1_READY = -2
 TIER_RETROACTIVE_ATTESTATION = -1
 TIER_READY_FOR_RELEASE = 0
@@ -145,6 +147,9 @@ def pr_scan_priority_key(
     repo: str = "",
     trusted_logins: frozenset[str] = frozenset(),
     attempt_state: Mapping[str, Any] | None = None,
+    hotfix_verifier_fn: Optional[Callable[[str, int, str, frozenset[str]], tuple[bool, str]]] = None,
+    hotfix_label: str = P0_HOTFIX_LABEL,
+    hotfix_enabled: bool = True,
 ) -> tuple[int, int]:
     """Deterministic (tier, pr_number) priority key for owner-gate PR scanning."""
     try:
@@ -159,6 +164,20 @@ def pr_scan_priority_key(
         return (TIER_BLOCKED_OR_CONFLICTED, pr_number)
 
     is_draft = bool(pr.get("isDraft") or pr.get("draft"))
+    target_hotfix_label = (hotfix_label or P0_HOTFIX_LABEL).strip().lower()
+    if hotfix_enabled and not is_draft and target_hotfix_label and target_hotfix_label in labels:
+        if hotfix_verifier_fn is not None:
+            try:
+                verified, reason = hotfix_verifier_fn(repo, pr_number, hotfix_label, trusted_logins)
+            except Exception:
+                verified, reason = False, "p0_hotfix_denied_api_error"
+            if verified:
+                return (TIER_P0_HOTFIX, pr_number)
+            print(
+                f"[priority] {reason or 'p0_hotfix_denied'} repo={repo} pr=#{pr_number}",
+                file=sys.stderr,
+            )
+
     has_ready_label = _READY_FOR_RELEASE_LABEL in labels
     if not is_draft and has_ready_label and is_in_flight_run1_pr(
         pr, repo=repo, trusted_logins=trusted_logins, attempt_state=attempt_state,
@@ -180,12 +199,21 @@ def sort_eligible_prs_for_owner_gate(
     repo: str = "",
     trusted_logins: frozenset[str] = frozenset(),
     attempt_state_path: Path | None = None,
+    hotfix_verifier_fn: Optional[Callable[[str, int, str, frozenset[str]], tuple[bool, str]]] = None,
+    hotfix_label: str = P0_HOTFIX_LABEL,
+    hotfix_enabled: bool = True,
 ) -> list[Mapping[str, Any]]:
     """Sort eligible release PRs to prevent tail starvation of in-flight run=1/2 PRs."""
     attempt_state = load_attempt_state_readonly(attempt_state_path)
     return sorted(
         prs,
         key=lambda pr: pr_scan_priority_key(
-            pr, repo=repo, trusted_logins=trusted_logins, attempt_state=attempt_state,
+            pr,
+            repo=repo,
+            trusted_logins=trusted_logins,
+            attempt_state=attempt_state,
+            hotfix_verifier_fn=hotfix_verifier_fn,
+            hotfix_label=hotfix_label,
+            hotfix_enabled=hotfix_enabled,
         ),
     )
