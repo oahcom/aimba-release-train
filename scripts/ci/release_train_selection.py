@@ -553,11 +553,16 @@ def audit_and_replay_integration_branch(
         "list_earlier_release_bases": base_resolver.list_earlier_release_bases,
     }
     effective_max = resolve_max_commits(max_commits)
-    run_audit = lambda shas: invoke_audit_fn(
-        audit_integrated_commits_fn,
-        [{"sha": s, "subject": get_subject(s)} for s in shas],
-        get_pr_meta, verify_integrated_pr, audit_kwargs,
-    )
+
+    def run_audit(shas: Sequence[str], *, tail_shas: Sequence[str] = ()) -> Any:
+        call_kwargs = dict(audit_kwargs)
+        if tail_shas:
+            call_kwargs["tail_commit_shas"] = tuple(tail_shas)
+        return invoke_audit_fn(
+            audit_integrated_commits_fn,
+            [{"sha": s, "subject": get_subject(s)} for s in shas],
+            get_pr_meta, verify_integrated_pr, call_kwargs,
+        )
     commit_shas, partial_batch, cut_sha, verified_integrated, unverified_integrated = _audit_with_isolation_slot_budget(
         gh, tmpdir, main_sha, raw_commit_shas, already_replayed_shas,
         effective_max=effective_max, bridge_expanded=bridge_expanded,

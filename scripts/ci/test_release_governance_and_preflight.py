@@ -163,7 +163,7 @@ class TestGovernanceAndPreflight(unittest.TestCase):
                 release_sha=head_sha,
                 pr_numbers=(4046,),
                 changed_files=files,
-                diff_summary="",
+                diff_summary=preflight._git_diff_stat(tmp_repo, base_sha, head_sha, resolved=True),
                 trusted_ref=base_sha,
                 impacted_owners=["H", "J", "K"],
                 domain_scoped=True,

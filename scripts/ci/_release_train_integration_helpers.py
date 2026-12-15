@@ -434,9 +434,18 @@ def _read_git_commit_message(repo_dir: str, commit_sha: str) -> Optional[str]:
             check=False,
             timeout=60,
         )
-    except (subprocess.TimeoutExpired, OSError):
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        print(
+            f"WARNING: git show failed while reading commit message for {commit_sha[:12]}: {type(exc).__name__}: {exc}",
+            file=sys.stderr,
+        )
         return None
     if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()[:200]
+        print(
+            f"WARNING: git show exited with rc={proc.returncode} for {commit_sha[:12]}: {detail}",
+            file=sys.stderr,
+        )
         return None
     return proc.stdout
 
@@ -489,12 +498,17 @@ def apply_retroactive_pr_attestations(
     commit_order: Mapping[str, int],
     append_verified_via_fn: Callable[[Dict[str, Any], str], None],
     blocked_attestors: Sequence[Dict[str, Any]] = (),
+    extra_attestor_verified: Sequence[Mapping[str, Any]] = (),
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Promote unverified historical commits covered by a later verified merged PR attestation."""
-    if not (unverified and repo_dir and (verified or blocked_attestors)):
+    if not (unverified and repo_dir and (verified or extra_attestor_verified or blocked_attestors)):
         return list(verified), list(unverified)
     ejected_attestors = _collect_verified_attestors(blocked_attestors, repo_dir=repo_dir) if blocked_attestors else []
-    attestors = _collect_verified_attestors(verified, repo_dir=repo_dir) if verified else []
+    attestors = (
+        _collect_verified_attestors((*verified, *extra_attestor_verified), repo_dir=repo_dir)
+        if (verified or extra_attestor_verified)
+        else []
+    )
     if not attestors and not ejected_attestors:
         return list(verified), list(unverified)
     promoted: List[Dict[str, Any]] = []
