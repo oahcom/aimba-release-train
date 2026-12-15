@@ -363,7 +363,7 @@ class TestReleaseTrainTurboSupervisor(unittest.TestCase):
             status="blocked", promoted=False, partial_batch=True, ejected=transient_only,
             blocking_reason="#4029: cherry_pick_blocked_by_missing_ancestor",
         )
-        self.assertEqual((rc_pb, after_pb, blk_pb), ("progress", 0, "none"))
+        self.assertEqual((rc_pb, after_pb, blk_pb), ("blocked_transient", 120, "transient_replay_blocked"))
 
         mixed = transient_only + [{"number": 5002, "reason": "cherry_pick_conflict_after_main_hotfix"}]
         rc_mix, _after_mix, blk_mix = turbo.classify_retry_outcome(

@@ -1,0 +1,174 @@
+"""Unified post-commit convergence planner and guardrails (Issue #324).
+
+Treats both preservation attestation and revert cancellation as the same
+`(prior commit A, subsequent compliant PR B)` convergence model via
+`aimba-retroactive-attestation`.
+"""
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass
+from typing import Any, Collection, Dict, List, Mapping, Optional, Sequence, Tuple
+
+_LOWER_HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+_CONVERGENCE_ACTIONS = frozenset({"attest", "revert", "escalate"})
+_REVERT_SUBJECT_RE = re.compile(r'^(?:revert\b|chore\(revert\))', re.IGNORECASE)
+DEFAULT_MAX_CONVERGENCE_ATTEMPTS = 2
+_BLOCKED_CONVERGENCE_LABELS = frozenset({
+    "release-ejected",
+    "release-train-ejected",
+    "needs-owner-triage",
+    "owner-reject",
+    "owner-rejected",
+})
+
+
+@dataclass(frozen=True)
+class BlockingAncestor:
+    sha: str
+    pr_number: Optional[int]
+    subject: str
+    downstream_prs: Tuple[int, ...]
+    overlapping_files: Tuple[str, ...]
+    labels: Tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ConvergenceDecision:
+    action: str  # "attest" | "revert" | "escalate"
+    target_sha: str
+    target_pr: Optional[int]
+    reason: str
+    attested_commits: Tuple[str, ...] = ()
+
+
+def build_convergence_attestation_block(
+    attested_commits: Sequence[str],
+    *,
+    reason: str,
+) -> str:
+    """Build a strict Fail-Closed `aimba-retroactive-attestation` HTML comment block."""
+    clean_reason = " ".join(str(reason or "").split()).strip()
+    if not clean_reason:
+        raise ValueError("convergence attestation reason must be non-empty")
+    normalized: List[str] = []
+    for raw in attested_commits:
+        sha = str(raw or "").strip().lower()
+        if not _LOWER_HEX40_RE.fullmatch(sha):
+            raise ValueError(f"invalid 40-char lowercase hex commit SHA: {raw!r}")
+        if sha not in normalized:
+            normalized.append(sha)
+    if not normalized:
+        raise ValueError("attested_commits must not be empty")
+    payload = {"version": 1, "attested_commits": normalized, "reason": clean_reason}
+    return f"<!-- aimba-retroactive-attestation: {json.dumps(payload, ensure_ascii=False, separators=(',', ':'))} -->"
+
+
+def _is_blocked_candidate(
+    pr_number: Optional[int],
+    labels: Collection[str],
+    skip_shas: Collection[str],
+    sha: str,
+) -> bool:
+    if sha in skip_shas:
+        return False
+    if pr_number is None:
+        return True
+    return any(lb in _BLOCKED_CONVERGENCE_LABELS for lb in labels)
+
+
+def find_blocking_ancestors(
+    commits: Sequence[Mapping[str, Any]],
+    downstream_blocked_prs: Collection[int],
+    *,
+    labels_by_pr: Mapping[int, Sequence[str]] = (),
+    ignore_shas: Collection[str] = (),
+) -> List[BlockingAncestor]:
+    """Identify earlier blocked/bare commits overlapping files with `missing_ancestor` downstream PRs."""
+    downstream_set = {int(n) for n in downstream_blocked_prs}
+    if not (commits and downstream_set):
+        return []
+    skip_shas = {str(s).strip().lower() for s in ignore_shas if s}
+    acc: Dict[str, Dict[str, Any]] = {}
+    for idx, commit in enumerate(commits):
+        pr_num = commit.get("pr_number")
+        if pr_num not in downstream_set:
+            continue
+        cur_files = set(commit.get("files") or ())
+        if not cur_files:
+            continue
+        for prev in commits[:idx]:
+            prev_pr = prev.get("pr_number")
+            if prev_pr in downstream_set:
+                continue
+            prev_sha = str(prev.get("sha") or "").strip().lower()
+            prev_labels = tuple(labels_by_pr.get(prev_pr, ())) if prev_pr is not None else ()
+            if not _is_blocked_candidate(prev_pr, prev_labels, skip_shas, prev_sha):
+                continue
+            overlap = cur_files & set(prev.get("files") or ())
+            if not overlap:
+                continue
+            entry = acc.setdefault(prev_sha, {
+                "pr_number": prev_pr,
+                "subject": str(prev.get("subject") or ""),
+                "downstream": set(),
+                "files": set(),
+                "labels": prev_labels,
+            })
+            entry["downstream"].add(int(pr_num))
+            entry["files"].update(overlap)
+    results = [
+        BlockingAncestor(
+            sha=sha,
+            pr_number=info["pr_number"],
+            subject=info["subject"],
+            downstream_prs=tuple(sorted(info["downstream"])),
+            overlapping_files=tuple(sorted(info["files"])),
+            labels=info["labels"],
+        )
+        for sha, info in acc.items()
+    ]
+    results.sort(key=lambda item: (-len(item.downstream_prs), item.pr_number or 0, item.sha))
+    return results
+
+
+def validate_convergence_decision(decision: ConvergenceDecision) -> Tuple[bool, str]:
+    """Fail-Closed validation of an AI convergence decision (`attest` | `revert` | `escalate`)."""
+    if decision.action not in _CONVERGENCE_ACTIONS:
+        return False, f"unsupported convergence action: {decision.action!r}"
+    sha = str(decision.target_sha or "").strip().lower()
+    if not _LOWER_HEX40_RE.fullmatch(sha):
+        return False, f"invalid target_sha: {decision.target_sha!r}"
+    if not str(decision.reason or "").strip():
+        return False, "convergence decision reason must be non-empty"
+    if decision.action in ("attest", "revert"):
+        attested = tuple(str(s).strip().lower() for s in decision.attested_commits)
+        if sha not in attested:
+            return False, f"{decision.action} decision must include target_sha {sha[:12]} in attested_commits"
+        if any(not _LOWER_HEX40_RE.fullmatch(s) for s in attested):
+            return False, "attested_commits contains invalid 40-char lowercase hex SHA"
+    return True, "ok"
+
+
+def check_convergence_guardrails(
+    decision: ConvergenceDecision,
+    *,
+    target_subject: str = "",
+    prior_attempts: int = 0,
+    max_attempts: int = DEFAULT_MAX_CONVERGENCE_ATTEMPTS,
+    has_inflight_pr: bool = False,
+) -> Tuple[bool, str]:
+    """Enforce idempotency, retry cap, and anti-ping-pong revert guardrails (Fail-Closed)."""
+    ok, reason = validate_convergence_decision(decision)
+    if not ok:
+        return False, reason
+    if decision.action == "escalate":
+        return True, "escalate_allowed"
+    if has_inflight_pr:
+        return False, "inflight_convergence_pr_exists"
+    if prior_attempts >= max(1, int(max_attempts)):
+        return False, f"max_convergence_attempts_reached ({prior_attempts}/{max_attempts})"
+    if decision.action == "revert" and _REVERT_SUBJECT_RE.search(str(target_subject or "").strip()):
+        return False, "refusing_recursive_auto_revert_of_revert_commit"
+    return True, "ok"

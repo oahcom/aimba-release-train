@@ -24,6 +24,7 @@ _RETROACTIVE_ATTESTATION_RE = re.compile(
     re.DOTALL,
 )
 _ALLOWED_ATTESTATION_KEYS = frozenset({"version", "attested_commits", "reason"})
+_HARD_NON_CONVERGEABLE_LABELS = frozenset({"do-not-merge"})
 
 
 def _is_strict_int(value: Any) -> bool:
@@ -481,6 +482,60 @@ def _collect_verified_attestors(
     return attestors
 
 
+def _has_hard_non_convergeable_label(rec: Mapping[str, Any]) -> bool:
+    meta = rec.get("pr_meta")
+    if not isinstance(meta, Mapping):
+        return False
+    labels = meta.get("labels")
+    if not isinstance(labels, Sequence) or isinstance(labels, (str, bytes, bytearray)):
+        return False
+    for entry in labels:
+        name = entry.get("name") if isinstance(entry, Mapping) else entry
+        if isinstance(name, str) and name.strip() in _HARD_NON_CONVERGEABLE_LABELS:
+            return True
+    return False
+
+
+def _match_verified_attestor(
+    target_sha: str,
+    attestors: Sequence[Tuple[int, str, frozenset[str]]],
+    repo_dir: str,
+) -> Optional[int]:
+    if not _LOWER_HEX40_RE.fullmatch(target_sha):
+        return None
+    for pr_num, attest_sha, attested_set in attestors:
+        if target_sha in attested_set and _is_strict_git_ancestor(repo_dir, target_sha, attest_sha):
+            return pr_num
+    return None
+
+
+def _promote_attested_blocked_records(
+    blocked_attestors: Sequence[Dict[str, Any]],
+    attestors: Sequence[Tuple[int, str, frozenset[str]]],
+    *,
+    repo_dir: str,
+    append_verified_via_fn: Callable[[Dict[str, Any], str], None],
+) -> List[Dict[str, Any]]:
+    """Promote blocked/ejected commits explicitly converged by a later verified PR attestation."""
+    if not (blocked_attestors and attestors):
+        return []
+    promoted: List[Dict[str, Any]] = []
+    for rec in blocked_attestors:
+        if _has_hard_non_convergeable_label(rec):
+            continue
+        commit = rec.get("commit")
+        b_sha = str(commit.get("sha") or "").strip().lower() if isinstance(commit, Mapping) else ""
+        matched_pr = _match_verified_attestor(b_sha, attestors, repo_dir)
+        if matched_pr is None:
+            continue
+        upgraded = dict(rec)
+        upgraded.pop("reason", None)
+        append_verified_via_fn(upgraded, "retroactive_pr_attestation")
+        upgraded["attested_by_pr"] = matched_pr
+        promoted.append(upgraded)
+    return promoted
+
+
 def apply_retroactive_pr_attestations(
     verified: Sequence[Dict[str, Any]],
     unverified: Sequence[Dict[str, Any]],
@@ -491,13 +546,18 @@ def apply_retroactive_pr_attestations(
     blocked_attestors: Sequence[Dict[str, Any]] = (),
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Promote unverified historical commits covered by a later verified merged PR attestation."""
-    if not (unverified and repo_dir and (verified or blocked_attestors)):
+    if not (repo_dir and ((unverified and (verified or blocked_attestors)) or (blocked_attestors and verified))):
         return list(verified), list(unverified)
     ejected_attestors = _collect_verified_attestors(blocked_attestors, repo_dir=repo_dir) if blocked_attestors else []
     attestors = _collect_verified_attestors(verified, repo_dir=repo_dir) if verified else []
     if not attestors and not ejected_attestors:
         return list(verified), list(unverified)
-    promoted: List[Dict[str, Any]] = []
+    promoted: List[Dict[str, Any]] = _promote_attested_blocked_records(
+        blocked_attestors,
+        attestors,
+        repo_dir=repo_dir,
+        append_verified_via_fn=append_verified_via_fn,
+    )
     remaining: List[Dict[str, Any]] = []
     for rec in unverified:
         commit = rec.get("commit")
@@ -505,22 +565,14 @@ def apply_retroactive_pr_attestations(
         is_bare_commit = rec.get("pr_number") is None
         ejected_by: Optional[int] = None
         if is_bare_commit and ejected_attestors and _LOWER_HEX40_RE.fullmatch(u_sha):
-            for pr_num, attest_sha, attested_set in ejected_attestors:
-                if u_sha in attested_set and _is_strict_git_ancestor(repo_dir, u_sha, attest_sha):
-                    ejected_by = pr_num
-                    break
+            ejected_by = _match_verified_attestor(u_sha, ejected_attestors, repo_dir)
         if ejected_by is not None:
             print(
                 f"INFO: skipping bare commit {u_sha[:12]} retroactively attested by blocked/ejected PR #{ejected_by}",
                 file=sys.stderr,
             )
             continue
-        matched_pr: Optional[int] = None
-        if _LOWER_HEX40_RE.fullmatch(u_sha):
-            for pr_num, attest_sha, attested_set in attestors:
-                if u_sha in attested_set and _is_strict_git_ancestor(repo_dir, u_sha, attest_sha):
-                    matched_pr = pr_num
-                    break
+        matched_pr = _match_verified_attestor(u_sha, attestors, repo_dir)
         if matched_pr is None:
             remaining.append(rec)
             continue
