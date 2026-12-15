@@ -153,18 +153,17 @@ _BLOCKING_INTEGRATED_LABELS = frozenset({
     "owner-reject",
     "owner-rejected",
 })
-def _has_blocking_label(meta: Any) -> bool:
-    """Return True if PR metadata carries an ejected or blocking label."""
+def _has_blocking_label(meta: Any) -> Optional[bool]:
+    """Return label-block state; None means the required label metadata is malformed."""
     label_names = _int_helpers._extract_pr_label_names(meta)
     if label_names is None:
-        return True
+        return None
     return any(name in _BLOCKING_INTEGRATED_LABELS for name in label_names)
 
 
-def _has_owner_reject_isolation_comment(meta: Any) -> bool:
-    """Return True if PR metadata carries an aimba-owner-reject-isolation comment."""
-    state = _int_helpers._owner_reject_isolation_comment_state(meta)
-    return state is None or state
+def _has_owner_reject_isolation_comment(meta: Any) -> Optional[bool]:
+    """Return marker state; None means the supplied comment container is malformed."""
+    return _int_helpers._owner_reject_isolation_comment_state(meta)
 
 
 def _is_allowed_integration_base(base_ref: Any, integration_branch: str) -> Tuple[bool, bool]:
@@ -503,7 +502,21 @@ def audit_integrated_commits(
             merge_sha = str(merge_obj.get("oid") or "")
             record["pr_meta"] = meta
 
-            if _has_blocking_label(meta) or _has_owner_reject_isolation_comment(meta):
+            blocking_label = _has_blocking_label(meta)
+            if blocking_label is None:
+                record["reason"] = "PR labels metadata is missing or malformed"
+                unverified.append(record)
+                continue
+            if blocking_label:
+                blocked_attestors.append(record)
+                continue
+
+            owner_reject_isolation = _has_owner_reject_isolation_comment(meta)
+            if owner_reject_isolation is None:
+                record["reason"] = "PR comments metadata is malformed"
+                unverified.append(record)
+                continue
+            if owner_reject_isolation:
                 blocked_attestors.append(record)
                 continue
 

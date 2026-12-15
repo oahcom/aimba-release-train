@@ -617,7 +617,7 @@ class IntegrationProvenanceContractTests(unittest.TestCase):
             "state": state,
             "mergedAt": merged_at,
             "baseRefName": base,
-            "mergeCommit": {"oid": sha}, "labels": [],
+            "mergeCommit": {"oid": sha},
             "labels": [],
         }
 
@@ -652,6 +652,36 @@ class IntegrationProvenanceContractTests(unittest.TestCase):
         self.assertEqual(len(rejected), 1)
         self.assertIn("not the audited integration branch", rejected[0]["reason"])
         self.assertIn("'main'", rejected[0]["reason"])
+        evidence.assert_not_called()
+
+    def test_missing_or_malformed_labels_fail_closed_with_auditable_reason(self) -> None:
+        sha = "9" * 40
+        commit = {"sha": sha, "subject": "fix: metadata boundary (#2909)"}
+        cases = ("missing", None, {"edges": []}, [None])
+
+        for labels in cases:
+            with self.subTest(labels=labels):
+                meta = self._meta(2909, sha)
+                if labels == "missing":
+                    meta.pop("labels")
+                else:
+                    meta["labels"] = labels
+                (verified, rejected), evidence = self._audit(commit, meta)
+                self.assertEqual(verified, [])
+                self.assertEqual(len(rejected), 1)
+                self.assertIn("PR labels metadata is missing or malformed", rejected[0]["reason"])
+                evidence.assert_not_called()
+
+    def test_malformed_owner_reject_comment_container_is_auditable(self) -> None:
+        sha = "a" * 40
+        commit = {"sha": sha, "subject": "fix: malformed comments (#2910)"}
+        meta = self._meta(2910, sha)
+        meta["comments"] = {"edges": []}
+
+        (verified, rejected), evidence = self._audit(commit, meta)
+        self.assertEqual(verified, [])
+        self.assertEqual(len(rejected), 1)
+        self.assertIn("PR comments metadata is malformed", rejected[0]["reason"])
         evidence.assert_not_called()
 
     def test_suffix_path_rejects_open_and_closed_unmerged_prs(self) -> None:

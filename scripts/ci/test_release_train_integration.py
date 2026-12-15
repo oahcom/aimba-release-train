@@ -31,8 +31,8 @@ class IntegrationProtectionTests(unittest.TestCase):
         self.assertTrue(_has_owner_reject_isolation_comment({
             "comments": {"nodes": [{"body": "<!-- aimba-owner-reject-isolation: pr=#1 -->"}]},
         }))
-        self.assertTrue(_has_blocking_label({"labels": {"edges": []}}))
-        self.assertTrue(_has_owner_reject_isolation_comment({"comments": {"edges": []}}))
+        self.assertIsNone(_has_blocking_label({"labels": {"edges": []}}))
+        self.assertIsNone(_has_owner_reject_isolation_comment({"comments": {"edges": []}}))
         self.assertFalse(_has_owner_reject_isolation_comment({}))
 
     def test_nonstandard_pr_bases_reject_invalid_calendar_release_dates(self) -> None:
