@@ -255,6 +255,7 @@ class IntegrationEvidenceContractTests(unittest.TestCase):
             "number": 2847, "state": "MERGED", "mergedAt": "2026-12-01T00:00:00Z",
             "baseRefName": "release/2026-12-06",
             "headRefOid": "f" * 40, "mergeCommit": {"oid": integrated},
+            "labels": [],
             "comments": [{"body": marker}],
         }
 
@@ -295,6 +296,7 @@ class IntegrationEvidenceContractTests(unittest.TestCase):
                     "mergedAt": "2026-12-06T00:00:00Z",
                     "baseRefName": "release/2026-12-06",
                     "mergeCommit": {"oid": merge_commit},
+                    "labels": [],
                 },
                 evidence,
                 repo_dir=self.temp.name,

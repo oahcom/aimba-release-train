@@ -133,6 +133,7 @@ class ReleaseTrainP0Issue2858Tests(unittest.TestCase):
                 "state": "MERGED",
                 "mergedAt": "2026-12-06T00:00:00Z",
                 "baseRefName": "release/2026-12-06",
+                "labels": [],
                 "mergeCommit": {
                     "oid": commit_sha,
                 },
@@ -200,7 +201,7 @@ class ReleaseTrainP0Issue2858Tests(unittest.TestCase):
             "number": 2949, "state": "MERGED",
             "mergedAt": "2026-12-07T08:00:00Z",
             "baseRefName": "release/2026-12-07",
-            "headRefOid": "8" * 40, "mergeCommit": {"oid": sha},
+            "headRefOid": "8" * 40, "mergeCommit": {"oid": sha}, "labels": [],
         }
         evidence_calls = []
         verified, rejected = audit_integrated_commits(
@@ -271,7 +272,7 @@ class ReleaseTrainP0Issue2858Tests(unittest.TestCase):
             "number": 2949, "state": "MERGED",
             "mergedAt": "2026-12-07T08:00:00Z",
             "baseRefName": "release/2026-12-07",
-            "headRefOid": "f" * 40, "mergeCommit": {"oid": sha},
+            "headRefOid": "f" * 40, "mergeCommit": {"oid": sha}, "labels": [],
         }
         for evidence_result in (False, (False, "11-field evidence invalid")):
             with self.subTest(evidence_result=evidence_result):
@@ -298,6 +299,7 @@ class ReleaseTrainP0Issue2858Tests(unittest.TestCase):
                 "state": "MERGED",
                 "mergedAt": "2026-12-06T00:00:00Z",
                 "baseRefName": "release/2026-12-06",
+                "labels": [],
                 "mergeCommit": {
                     "oid": "d" * 40,
                 },
@@ -615,7 +617,8 @@ class IntegrationProvenanceContractTests(unittest.TestCase):
             "state": state,
             "mergedAt": merged_at,
             "baseRefName": base,
-            "mergeCommit": {"oid": sha},
+            "mergeCommit": {"oid": sha}, "labels": [],
+            "labels": [],
         }
 
     @staticmethod
