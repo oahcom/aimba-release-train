@@ -566,10 +566,16 @@ def rollback_unpaired_replayed_commits(
                     f"Fail-Closed: could not reset {staging_branch} to {main_sha[:12]} after atomic rollback"
                 )
             return main_sha, [], replay_ejections
+        replay_kwargs = dict(init_kwargs)
+        replay_kwargs["integration_ref"] = None
+        replay_kwargs["has_unverified"] = True
         cur_base, cur_replayed, cur_new_ejections = initialize_staging_branch_fn(
-            staging_branch, main_sha, safe_replayed, run_git, **init_kwargs,
+            staging_branch, main_sha, safe_replayed, run_git, **replay_kwargs,
         )
         replay_ejections.extend(cur_new_ejections)
+        # Carry both original and synthetic ejections into the next pass so
+        # multi-A and transitive A -> B -> C dependencies reach a fixed point.
+        cur_new_ejections = list(replay_ejections)
     reset = run_git(["checkout", "-B", staging_branch, main_sha])
     if getattr(reset, "returncode", 0) != 0:
         raise RuntimeError(

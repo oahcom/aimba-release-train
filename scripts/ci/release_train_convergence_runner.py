@@ -26,6 +26,7 @@ try:
         BlockingAncestor,
         ConvergenceDecision,
         DEFAULT_MAX_CONVERGENCE_ATTEMPTS,
+        HARD_NON_CONVERGEABLE_LABELS,
         build_convergence_attestation_block,
         check_convergence_guardrails,
     )
@@ -34,6 +35,7 @@ except ImportError:  # pragma: no cover
         BlockingAncestor,
         ConvergenceDecision,
         DEFAULT_MAX_CONVERGENCE_ATTEMPTS,
+        HARD_NON_CONVERGEABLE_LABELS,
         build_convergence_attestation_block,
         check_convergence_guardrails,
     )
@@ -585,7 +587,33 @@ def default_open_convergence_pr(
         timeout=60,
     )
     if proc.returncode != 0:
-        _default_run_git(repo_dir, ["push", "origin", "--delete", branch_name])
+        # A deterministic convergence branch may already back an open PR if
+        # another runner won the create race. Never delete a branch we did not
+        # prove is orphaned; first reconcile an existing PR by exact head name.
+        existing = subprocess.run(
+            [
+                "gh", "pr", "list",
+                "--repo", repo,
+                "--state", "open",
+                "--head", branch_name,
+                "--json", "url",
+                "--limit", "1",
+            ],
+            cwd=repo_dir,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+        if existing.returncode == 0:
+            try:
+                items = json.loads(existing.stdout or "[]")
+            except ValueError:
+                items = []
+            if isinstance(items, list):
+                for item in items:
+                    if isinstance(item, Mapping) and str(item.get("url") or "").strip():
+                        return str(item["url"]).strip()
         raise RuntimeError(f"gh pr create failed: {proc.stderr.strip()}")
     return proc.stdout.strip().splitlines()[-1].strip() if proc.stdout.strip() else ""
 
@@ -650,7 +678,18 @@ def run_transient_convergence_hook(
     )
     if eval_fn is None or not blocking_ancestors:
         return results
-    eff_state_path = state_path if state_path is not None else Path(repo_dir) / ".git" / _DEFAULT_STATE_FILENAME
+    if state_path is not None:
+        eff_state_path = state_path
+    else:
+        git_dir_proc = _default_run_git(
+            repo_dir, ["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        )
+        if git_dir_proc.returncode != 0 or not git_dir_proc.stdout.strip():
+            raise RuntimeError(
+                f"Fail-Closed: cannot resolve convergence state directory for {repo_dir}: "
+                f"{git_dir_proc.stderr.strip()}"
+            )
+        eff_state_path = Path(git_dir_proc.stdout.strip()) / _DEFAULT_STATE_FILENAME
     eff_open_pr = open_pr_fn or (
         lambda r, rb, br, t, b, wt: default_open_convergence_pr(r, rb, br, t, b, repo_dir=wt)
     )
@@ -664,6 +703,16 @@ def run_transient_convergence_hook(
     for ancestor in blocking_ancestors:
         if executed >= budget:
             break
+        ancestor_labels = {str(lb).strip().lower() for lb in ancestor.labels if str(lb).strip()}
+        if ancestor_labels & HARD_NON_CONVERGEABLE_LABELS:
+            results.append(ConvergenceExecutionResult(
+                status="skipped_guardrail",
+                action="escalate",
+                target_sha=ancestor.sha,
+                target_pr=ancestor.pr_number,
+                reason="hard_non_convergeable_label",
+            ))
+            continue
         diff_ok, commit_diff_or_err = _read_commit_diff(repo_dir, ancestor.sha)
         if not diff_ok:
             decision = ConvergenceDecision(
@@ -734,7 +783,12 @@ def build_default_turbo_convergence_hook(
     state_path: Optional[Path] = None,
 ) -> Optional[Callable[[Any, Any], List[ConvergenceExecutionResult]]]:
     """Build the production TurboSupervisor convergence_hook_fn when configured."""
-    eff_repo_dir = (repo_dir or os.environ.get("AIMBA_CONVERGENCE_REPO_DIR") or "").strip()
+    eff_repo_dir = (
+        repo_dir
+        or os.environ.get("AIMBA_CONVERGENCE_REPO_DIR")
+        or os.environ.get("AIMBA_GIT_REFERENCE_REPO")
+        or ""
+    ).strip()
     eff_ai_cmd = ai_cmd or (os.environ.get("AIMBA_CONVERGENCE_AI_CMD") or "").strip()
     if not (eff_repo_dir and eff_ai_cmd):
         return None

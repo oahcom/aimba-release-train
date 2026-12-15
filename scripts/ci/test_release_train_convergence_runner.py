@@ -590,5 +590,144 @@ class ConvergenceRunnerTests(unittest.TestCase):
             self.assertEqual([(r.target_pr, r.status) for r in res_hol], [(3944, "skipped_guardrail"), (3945, "pr_created")])
 
 
+    def test_12_atomic_rollback_propagates_synthetic_ejections_to_fixed_point(self) -> None:
+        from release_train_selection_replay import rollback_unpaired_replayed_commits
+
+        def run_case(replayed: List[dict], initial_ejections: List[dict]) -> Tuple[List[int], List[int]]:
+            initialized_batches: List[List[int]] = []
+
+            def initialize(_branch: str, main_sha: str, items: List[dict], _run_git: object, **_kw: object):
+                initialized_batches.append([int(item["pr_number"]) for item in items])
+                return main_sha, list(items), []
+
+            def run_git(args: Sequence[str]):
+                return subprocess.CompletedProcess(["git", *args], 0, "", "")
+
+            _base, final_replayed, final_ejections = rollback_unpaired_replayed_commits(
+                "release-staging/test", "m" * 40, "i" * 40,
+                replayed, initial_ejections, initialize, run_git, {},
+            )
+            return [int(item["pr_number"]) for item in final_replayed], [
+                int(item["number"]) for item in final_ejections if isinstance(item.get("number"), int)
+            ]
+
+        # A1 and A2 both depend on B. Ejecting A1 must also remove B and A2.
+        a2 = {"pr_number": 102, "attested_by_pr": 105, "commit": {"sha": "b" * 40}}
+        b = {"pr_number": 105, "commit": {"sha": "c" * 40}}
+        safe, ejected = run_case(
+            [a2, b], [{"number": 101, "attested_by_pr": 105, "commit": "a" * 40}],
+        )
+        self.assertEqual(safe, [])
+        self.assertEqual(set(ejected), {101, 102, 105})
+
+        # A -> B -> C: if A fails, synthetic B ejection must propagate to C.
+        b2 = {"pr_number": 205, "attested_by_pr": 210, "commit": {"sha": "d" * 40}}
+        c = {"pr_number": 210, "commit": {"sha": "e" * 40}}
+        safe_chain, ejected_chain = run_case(
+            [b2, c], [{"number": 201, "attested_by_pr": 205, "commit": "f" * 40}],
+        )
+        self.assertEqual(safe_chain, [])
+        self.assertEqual(set(ejected_chain), {201, 205, 210})
+
+    def test_13_pr_create_race_never_deletes_shared_remote_branch(self) -> None:
+        from unittest import mock
+        from scripts.ci import release_train_convergence_runner as runner
+
+        with tempfile.TemporaryDirectory() as td:
+            push = subprocess.CompletedProcess(["git", "push"], 0, "", "")
+            create_failed = subprocess.CompletedProcess(["gh", "pr", "create"], 1, "", "already exists")
+            existing = subprocess.CompletedProcess(
+                ["gh", "pr", "list"], 0, '[{"url":"https://github.com/oahcom/AiMemoryBrainArchitecture/pull/999"}]', "",
+            )
+            with mock.patch.object(runner, "_default_run_git", return_value=push) as git_run, mock.patch.object(
+                runner.subprocess, "run", side_effect=[create_failed, existing],
+            ) as gh_run:
+                url = runner.default_open_convergence_pr(
+                    "oahcom/AiMemoryBrainArchitecture", "release/2026-12-15",
+                    "convergence/abc123", "test", "body", repo_dir=td,
+                )
+            self.assertEqual(url, "https://github.com/oahcom/AiMemoryBrainArchitecture/pull/999")
+            git_run.assert_called_once()
+            self.assertNotIn("--delete", git_run.call_args.args[1])
+            self.assertEqual(gh_run.call_count, 2)
+
+    def test_15_default_state_path_uses_bare_mirror_git_common_dir(self) -> None:
+        from scripts.ci.release_train_convergence_runner import _DEFAULT_STATE_FILENAME
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            work = root / "work"
+            work.mkdir()
+            repo = _TestRepo(work)
+            sha = _git(work, "rev-parse", "HEAD")
+            bare = root / "mirror.git"
+            subprocess.run(["git", "clone", "--bare", str(work), str(bare)], check=True, capture_output=True, text=True)
+            escalations: List[int] = []
+            ancestor = BlockingAncestor(
+                sha=sha, pr_number=3944, subject="feat: blocked ancestor",
+                downstream_prs=(4120,), overlapping_files=("base.txt",), labels=(),
+            )
+            results = run_transient_convergence_hook(
+                repo="oahcom/AiMemoryBrainArchitecture",
+                release_branch="release/2026-12-15",
+                repo_dir=str(bare),
+                blocking_ancestors=[ancestor],
+                base_ref=sha,
+                ai_eval_fn=lambda _p: '{"action":"escalate","reason":"needs owner review"}',
+                escalate_fn=lambda pr, _sha, _reason: escalations.append(int(pr or 0)),
+                inflight_pr_fn=lambda _r, _s: False,
+            )
+            self.assertEqual([r.status for r in results], ["escalated"])
+            self.assertEqual(escalations, [3944])
+            self.assertTrue((bare / _DEFAULT_STATE_FILENAME).is_file())
+            self.assertFalse((bare / ".git").exists())
+
+    def test_14_default_hook_reuses_existing_service_repo_and_eval_command(self) -> None:
+        import os
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(
+            os.environ, {"AIMBA_GIT_REFERENCE_REPO": td}, clear=True,
+        ):
+            hook = build_default_turbo_convergence_hook(
+                repo="oahcom/AiMemoryBrainArchitecture",
+                ai_cmd=["python3", "chatgpt_eval_dispatch.py"],
+            )
+        self.assertTrue(callable(hook))
+
+    def test_14_hard_non_convergeable_label_skipped_before_ai(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = _TestRepo(root)
+            sha_a = repo.commit("a.txt", "a\n", "feat: A (#3944)")
+            sha_b = repo.commit("b.txt", "b\n", "feat: B (#3945)")
+            anc_b = BlockingAncestor(
+                sha=sha_b, pr_number=3945, subject="feat: B (#3945)",
+                downstream_prs=(4121,), overlapping_files=("b.txt",), labels=("release-ejected",),
+            )
+            ai_called: List[str] = []
+            hard_anc = BlockingAncestor(
+                sha=sha_a, pr_number=3944, subject="feat: A (#3944)",
+                downstream_prs=(4120,), overlapping_files=("a.txt",), labels=("owner-reject",),
+            )
+            res_hard = run_transient_convergence_hook(
+                repo="oahcom/AiMemoryBrainArchitecture",
+                release_branch="release/2026-12-15",
+                repo_dir=td,
+                blocking_ancestors=[hard_anc, anc_b],
+                base_ref=sha_b,
+                max_per_cycle=1,
+                ai_eval_fn=lambda p: ai_called.append(p) or '{"action":"attest","reason":"valid"}',
+                open_pr_fn=lambda *_a: "https://github.com/oahcom/AiMemoryBrainArchitecture/pull/9997",
+                inflight_pr_fn=lambda _r, _s: False,
+                state_path=root / "hard_state.json",
+            )
+            self.assertEqual(len(ai_called), 1)
+            self.assertEqual([(r.target_pr, r.status, r.reason) for r in res_hard], [
+                (3944, "skipped_guardrail", "hard_non_convergeable_label"),
+                (3945, "pr_created", "valid"),
+            ])
+
+
 if __name__ == "__main__":
     unittest.main()

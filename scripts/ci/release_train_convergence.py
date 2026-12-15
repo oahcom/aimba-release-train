@@ -16,6 +16,12 @@ _LOWER_HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 _CONVERGENCE_ACTIONS = frozenset({"attest", "revert", "escalate"})
 _REVERT_SUBJECT_RE = re.compile(r'^(?:revert\b|chore\(revert\)|chore\(convergence\))', re.IGNORECASE)
 DEFAULT_MAX_CONVERGENCE_ATTEMPTS = 2
+HARD_NON_CONVERGEABLE_LABELS = frozenset({
+    "do-not-merge",
+    "owner-reject",
+    "owner-rejected",
+    "needs-owner-triage",
+})
 _BLOCKED_CONVERGENCE_LABELS = frozenset({
     "release-ejected",
     "release-train-ejected",

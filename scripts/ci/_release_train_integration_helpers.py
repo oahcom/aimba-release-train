@@ -24,12 +24,7 @@ _RETROACTIVE_ATTESTATION_RE = re.compile(
     re.DOTALL,
 )
 _ALLOWED_ATTESTATION_KEYS = frozenset({"version", "attested_commits", "reason"})
-_HARD_NON_CONVERGEABLE_LABELS = frozenset({
-    "do-not-merge",
-    "owner-reject",
-    "owner-rejected",
-    "needs-owner-triage",
-})
+from release_train_convergence import HARD_NON_CONVERGEABLE_LABELS as _HARD_NON_CONVERGEABLE_LABELS
 _OWNER_REJECT_ISOLATION_MARKER = "aimba-owner-reject-isolation"
 
 
