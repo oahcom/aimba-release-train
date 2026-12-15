@@ -1025,5 +1025,30 @@ class TestBuildVerifiedReviewEvidence(unittest.TestCase):
                 self.assertNotIn("supersedes_commits", out)
 
 
+def test_legacy_unused_callback_kwargs_remain_accepted(tmp_path):
+    from scripts.ci import release_train_selection_replay as replay
+
+    callbacks = {
+        "get_subject": lambda _sha: "legacy subject",
+        "get_pr_meta": lambda _number: {"number": 1},
+        "resolve_pr_num": lambda _sha: 1,
+        "is_bridge": lambda _sha: False,
+    }
+    main_sha, first, second = "a" * 40, "b" * 40, "c" * 40
+    sliced = replay._slice_and_verify_batch_prefix(
+        object(), str(tmp_path), main_sha, [first, second], set(),
+        effective_max=2, bridge_expanded=False, batch_state=None, **callbacks,
+    )
+    assert sliced == ([first, second], False, None)
+
+    audited = replay._audit_with_isolation_slot_budget(
+        object(), str(tmp_path), main_sha, [first], set(),
+        effective_max=1, bridge_expanded=False, isolate_unverified=False,
+        batch_state=None, run_audit_fn=lambda shas: ([{"sha": shas[0]}], []),
+        **callbacks,
+    )
+    assert audited == ([first], False, None, [{"sha": first}], [])
+
+
 if __name__ == "__main__":
     unittest.main()

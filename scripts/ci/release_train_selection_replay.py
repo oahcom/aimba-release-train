@@ -227,7 +227,11 @@ def _slice_and_verify_batch_prefix(
     *,
     effective_max: int,
     bridge_expanded: bool,
-    batch_state: Optional[Dict[str, Any]],
+    get_subject: Optional[Callable[[str], str]] = None,
+    get_pr_meta: Optional[Callable[[int], Any]] = None,
+    resolve_pr_num: Optional[Callable[[str], Optional[int]]] = None,
+    is_bridge: Optional[Callable[[str], bool]] = None,
+    batch_state: Optional[Dict[str, Any]] = None,
 ) -> Tuple[List[str], bool, Optional[str]]:
     """Filter out already-replayed commits, enforce max_commits prefix, and record batch_state."""
     commit_shas = [sha for sha in raw_commit_shas if sha not in already_replayed_shas]
@@ -388,7 +392,11 @@ def _audit_with_isolation_slot_budget(
     effective_max: int,
     bridge_expanded: bool,
     isolate_unverified: bool,
-    batch_state: Optional[Dict[str, Any]],
+    get_subject: Optional[Callable[[str], str]] = None,
+    get_pr_meta: Optional[Callable[[int], Any]] = None,
+    resolve_pr_num: Optional[Callable[[str], Optional[int]]] = None,
+    is_bridge: Optional[Callable[[str], bool]] = None,
+    batch_state: Optional[Dict[str, Any]] = None,
     run_audit_fn: Callable[[Sequence[str]], Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]],
 ) -> Tuple[List[str], bool, Optional[str], List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Extend prefix scan past isolated unverified commits so head-of-line bad commits never starve max_commits."""
