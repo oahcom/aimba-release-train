@@ -15,16 +15,8 @@ try:
     from scripts.ci.release_approval_roster import normalize_changed_path
     from scripts.ci.release_train_owner_scope import (
         DomainScopeResult,
-        _BRACED_RENAME_RE,
-        _DIFF_STAT_TOTAL_RE,
-        _GIT_REMOTE_REPO_RE,
         _HEX40_RE,
-        _RAW_DIFF_HEADER_RE,
-        _REPO_ID_RE,
-        _expand_git_stat_paths,
-        _matches_domain_stat_path,
         _parse_git_raw_diff_z,
-        _resolve_repo_id_from_git_remote,
         collect_git_raw_diff_entries,
         compute_owner_domain_scope_fingerprint,
         filter_diff_summary_for_domain,
@@ -36,16 +28,8 @@ except ImportError:
     from release_approval_roster import normalize_changed_path  # type: ignore[no-redef]
     from release_train_owner_scope import (  # type: ignore[no-redef]
         DomainScopeResult,
-        _BRACED_RENAME_RE,
-        _DIFF_STAT_TOTAL_RE,
-        _GIT_REMOTE_REPO_RE,
         _HEX40_RE,
-        _RAW_DIFF_HEADER_RE,
-        _REPO_ID_RE,
-        _expand_git_stat_paths,
-        _matches_domain_stat_path,
         _parse_git_raw_diff_z,
-        _resolve_repo_id_from_git_remote,
         collect_git_raw_diff_entries,
         compute_owner_domain_scope_fingerprint,
         filter_diff_summary_for_domain,
@@ -79,6 +63,21 @@ class DriftCheckResult:
 
 class HostDeploymentDriftError(RuntimeError):
     """Raised when host deployment scripts drift from trusted origin/main."""
+
+
+def _fail_or_bypass_drift(
+    allow_drift: bool,
+    trusted_ref: str,
+    host_dir: str,
+    checked_count: int,
+    findings: Sequence[DriftFinding],
+    warning_msg: str,
+    error_msg: str,
+) -> DriftCheckResult:
+    if allow_drift:
+        print(f"[release-train] WARNING: {warning_msg}", file=sys.stderr)
+        return DriftCheckResult(False, True, trusted_ref, host_dir, checked_count, tuple(findings))
+    raise HostDeploymentDriftError(error_msg)
 
 
 def _validate_git_ref(ref: str) -> str:
@@ -235,16 +234,13 @@ def _check_host_dir_drift(
     host_link = _symlink_finding(host_dir, ".")
     if host_link is not None:
         detail = f"{host_link.rel_path} [{host_link.status}]"
-        if allow_drift:
-            print(f"[release-train] WARNING: drift bypassed: {detail}", file=sys.stderr)
-            return DriftCheckResult(False, True, clean_ref, str(host_dir), 0, (host_link,)), [], 0
-        raise HostDeploymentDriftError(f"Host deployment drift detected against {clean_ref} (Fail-Closed): {detail}")
+        err = f"Host deployment drift detected against {clean_ref} (Fail-Closed): {detail}"
+        res = _fail_or_bypass_drift(allow_drift, clean_ref, str(host_dir), 0, (host_link,), f"drift bypassed: {detail}", err)
+        return res, [], 0
     if not host_dir.is_dir():
         msg = f"Host deployment directory missing: {host_dir} (Fail-Closed)"
-        if allow_drift:
-            print(f"[release-train] WARNING: drift bypassed: {msg}", file=sys.stderr)
-            return DriftCheckResult(False, True, clean_ref, str(host_dir), 0, (DriftFinding(".", "missing", "", ""),)), [], 0
-        raise HostDeploymentDriftError(msg)
+        res = _fail_or_bypass_drift(allow_drift, clean_ref, str(host_dir), 0, (DriftFinding(".", "missing", "", ""),), f"drift bypassed: {msg}", msg)
+        return res, [], 0
     try:
         rel_paths = (
             [normalize_changed_path(p) for p in tracked_rel_paths]
@@ -253,8 +249,8 @@ def _check_host_dir_drift(
         )
     except HostDeploymentDriftError as exc:
         if allow_drift:
-            print(f"[release-train] WARNING: drift bypassed: {exc}", file=sys.stderr)
-            return DriftCheckResult(False, True, clean_ref, str(host_dir), 0, (DriftFinding("scripts/ci", "trusted_ref_error", "", ""),)), [], 0
+            res = _fail_or_bypass_drift(True, clean_ref, str(host_dir), 0, (DriftFinding("scripts/ci", "trusted_ref_error", "", ""),), f"drift bypassed: {exc}", str(exc))
+            return res, [], 0
         raise
     findings: List[DriftFinding] = []
     if not rel_paths:
@@ -311,10 +307,11 @@ def verify_host_deployment_drift(
             f"actual={f.actual_sha256[:12] or 'missing'}]"
             for f in findings
         )
-        if allow_drift:
-            print(f"[release-train] WARNING: host-vs-{clean_ref} deployment drift bypassed: {detail}", file=sys.stderr)
-            return DriftCheckResult(False, True, clean_ref, str(host_dir or ""), checked_count, tuple(findings))
-        raise HostDeploymentDriftError(f"Host deployment drift detected against {clean_ref} (Fail-Closed): {detail}")
+        return _fail_or_bypass_drift(
+            allow_drift, clean_ref, str(host_dir or ""), checked_count, findings,
+            f"host-vs-{clean_ref} deployment drift bypassed: {detail}",
+            f"Host deployment drift detected against {clean_ref} (Fail-Closed): {detail}",
+        )
 
     return DriftCheckResult(True, False, clean_ref, str(host_dir or ""), checked_count, ())
 
@@ -357,10 +354,9 @@ def run_startup_drift_gate(
     if verify_disp and disp_path is None:
         finding = DriftFinding("scripts/ci/chatgpt_eval_dispatch.py", "dispatcher_path_missing", "", "")
         message = "dispatcher_path_missing: dispatcher drift verification enabled but chatgpt_eval_cmd does not resolve chatgpt_eval_dispatch.py (Fail-Closed)"
-        if allow_drift:
-            print(f"[release-train] WARNING: drift bypassed: {message}", file=sys.stderr)
-            return DriftCheckResult(False, True, effective_ref, str(host_dir or ""), 0, (finding,))
-        raise HostDeploymentDriftError(message)
+        return _fail_or_bypass_drift(
+            allow_drift, effective_ref, str(host_dir or ""), 0, (finding,), f"drift bypassed: {message}", message
+        )
     if disp_path is not None and (verify_disp or host_dir is not None):
         extra["scripts/ci/chatgpt_eval_dispatch.py"] = disp_path
     return verify_host_deployment_drift(

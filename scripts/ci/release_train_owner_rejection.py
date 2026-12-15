@@ -1,7 +1,6 @@
 """PR-level Owner REJECT scope validation, safe integrated replay, and traceable notification."""
 from __future__ import annotations
 
-import re
 import sys
 import uuid
 from pathlib import Path
@@ -18,7 +17,7 @@ if _CI_DIR not in sys.path:
 from release_train_integration import replay_verified_commits
 from release_train_integration_evidence import _patch_id
 from release_train_git_utils import _require_hex40, _run_git, merge_tree_conflicts
-from _release_approval_verdict import _BATCH_BLOCK_TOKENS, _PR_TOKEN_RE, parse_rejection_scope
+from _release_approval_verdict import parse_rejection_scope
 
 DEFAULT_MAX_OWNER_REJECT_ROUNDS = 3
 
@@ -189,6 +188,15 @@ def _resolve_surviving_commits(
     )
 
 
+def _make_cascade_skip_entry(cand: Any, reason: str) -> Dict[str, Any]:
+    return {
+        "pr_number": int(cand.pr_number),
+        "sha": str(cand.sha),
+        "stage": "owner_reject_cascade",
+        "reason": reason,
+    }
+
+
 def _handle_replay_failure(
     repo_dir: str,
     cand: Any,
@@ -204,12 +212,7 @@ def _handle_replay_failure(
             f"{str(it.get('commit') or cand.sha)[:12]}: {str(it.get('reason') or 'replay_failed')}"
             for it in replay_bad
         )
-        cascade_skipped_out.append({
-            "pr_number": int(cand.pr_number),
-            "sha": str(cand.sha),
-            "stage": "owner_reject_cascade",
-            "reason": f"cascade_replay_conflict({rejected_label}): {bad_desc}",
-        })
+        cascade_skipped_out.append(_make_cascade_skip_entry(cand, f"cascade_replay_conflict({rejected_label}): {bad_desc}"))
         return
     chain = [
         {
@@ -266,12 +269,9 @@ def _replay_single_candidate(
         )
         if detail is not None:
             _reset_isolation_head(repo_dir, current_sha, int(cand.pr_number))
-            cascade_skipped_out.append({
-                "pr_number": int(cand.pr_number),
-                "sha": str(cand.sha),
-                "stage": "owner_reject_cascade",
-                "reason": f"merge_back_conflict_with_release_branch{detail}",
-            })
+            cascade_skipped_out.append(
+                _make_cascade_skip_entry(cand, f"merge_back_conflict_with_release_branch{detail}")
+            )
             return None
     return new_sha
 

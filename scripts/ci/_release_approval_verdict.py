@@ -16,9 +16,13 @@ from __future__ import annotations
 
 import html
 import re
+import sys
 import unicodedata
 from dataclasses import dataclass, field
 from typing import Any, Sequence
+
+sys.modules.setdefault("_release_approval_verdict", sys.modules[__name__])
+sys.modules.setdefault("scripts.ci._release_approval_verdict", sys.modules[__name__])
 
 try:
     from scripts.ci.release_train_eleven_questions import (

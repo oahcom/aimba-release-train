@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import re
 import subprocess
 import sys
 import time
@@ -21,6 +20,7 @@ from release_train_evidence import (
 )
 from release_train_owner_dispatch import (
     DEFAULT_OWNER_MAX_WORKERS,
+    build_approval_bug_diag,
     dispatch_stage1_module_owners,
     eval_owner_via_cmd,
 )
@@ -30,11 +30,14 @@ from release_train_owner_gate_collectors import (
     collect_issue_owner_approvals,
     collect_pr_worker_sessions,
 )
-from release_train_promotion_isolation import SubsetProbeCache, run_bisect_probe
-from release_train_git_utils import _is_git_ancestor, cherry_pick_replay_commits, resolve_open_pr_replay_commits
+from release_train_promotion_isolation import run_bisect_probe
+from release_train_git_utils import (
+    _HEX40_RE,
+    _is_git_ancestor,
+    cherry_pick_replay_commits,
+    resolve_open_pr_replay_commits,
+)
 from release_train_selection import CandidatePR, bisect_batch
-
-_HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 
 def _parse_ls_remote_branch_sha(output: str, staging_branch: str) -> str:
     """Strictly parse `git ls-remote origin refs/heads/<staging_branch>` (Fail-Closed)."""
@@ -343,21 +346,12 @@ def _record_approval_diag(
     is_bug: bool = True,
     bug_code: Optional[str] = None,
 ) -> None:
-    diag = {
-        "round": round_num,
-        "source": source,
-        "stage": stage,
-        "owner": owner,
-        "session_id": session_id,
-        "phase": phase,
-        "reason": reason,
-        "verdict": verdict,
-        "verdict_classification": verdict_classification,
-        "is_bug": bool(is_bug),
-        "bug_code": (bug_code or "").strip() or ra.classify_unknown_bug_code(reason),
-    }
-    diagnostics.append(diag)
-    print(f"[release-train] approval diagnostic: {json.dumps(diag, ensure_ascii=False)}", file=sys.stderr)
+    diag = build_approval_bug_diag(
+        ra, round_num=round_num, source=source, stage=stage, owner_id=owner,
+        session_id=session_id, phase=phase, reason=reason, verdict=verdict,
+        verdict_classification=verdict_classification, is_bug=is_bug, bug_code=bug_code,
+    )
+    _append_diag_dict(diagnostics, diag)
 
 
 def _append_diag_dict(diagnostics: List[Dict[str, Any]], diag: Optional[Dict[str, Any]]) -> None:

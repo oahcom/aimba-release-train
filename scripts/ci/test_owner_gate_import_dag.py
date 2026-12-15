@@ -248,6 +248,56 @@ class TestOwnerGateImportDag(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, msg=f"stdout={proc.stdout!r} stderr={proc.stderr!r}")
 
+    def test_models_and_verdict_mixed_import_path_preserves_single_module_identity(self) -> None:
+        import os
+        import subprocess
+
+        env = dict(os.environ)
+        env["PYTHONPATH"] = f"{_REPO_ROOT}{os.pathsep}{_CI_DIR}"
+        cases = (
+            (
+                "_release_train_owner_gate_models",
+                [
+                    "assert pkg is bare, (pkg, bare)",
+                    "assert pkg.OwnerGateReceipt is bare.OwnerGateReceipt",
+                    "assert pkg.PRGateAction is bare.PRGateAction",
+                    "assert pkg.OwnerReviewProtocolBugError is bare.OwnerReviewProtocolBugError",
+                    "rec = bare.OwnerGateReceipt(run=1, head='a' * 40, status='passed')",
+                    "assert isinstance(rec, pkg.OwnerGateReceipt)",
+                ],
+            ),
+            (
+                "_release_approval_verdict",
+                [
+                    "assert pkg is bare, (pkg, bare)",
+                    "assert pkg.OwnerApproval is bare.OwnerApproval",
+                    "assert pkg.ApprovalGateDecision is bare.ApprovalGateDecision",
+                    "ap = bare.OwnerApproval(owner='A', release_sha='a' * 40, session_id='s1', verdict='APPROVE')",
+                    "assert isinstance(ap, pkg.OwnerApproval)",
+                ],
+            ),
+        )
+        for mod_name, checks in cases:
+            for first_import, second_import in (
+                (f"import {mod_name} as bare", f"from scripts.ci import {mod_name} as pkg"),
+                (f"import scripts.ci.{mod_name} as pkg", f"import {mod_name} as bare"),
+            ):
+                code = "\n".join([first_import, second_import, *checks])
+                proc = subprocess.run(
+                    [sys.executable, "-c", code],
+                    cwd=_REPO_ROOT,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    check=False,
+                )
+                self.assertEqual(
+                    proc.returncode,
+                    0,
+                    msg=f"mod={mod_name} order=({first_import}, {second_import}) stdout={proc.stdout!r} stderr={proc.stderr!r}",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -17,16 +17,7 @@ if _CI_DIR not in sys.path:
 import release_approval as _default_ra
 from release_train_eleven_questions import prompt_requires_eleven_questions
 from release_train_evidence import _owner_prompt_matches
-from release_train_owner_scope import collect_disjoint_pr_owner_scopes
-from release_train_owner_state import (
-    DEFAULT_DOMAIN_SCOPE_MAX_AGE_SECONDS,
-    _find_domain_scope_approval,
-    _scan_dual_db,
-    _select_unblocked_approve,
-    _validate_reuse_lookup_inputs,
-    canonical_prompt_sha256,
-    find_reusable_owner_approval_in_receipts,
-)
+from release_train_owner_state import find_reusable_owner_approval_in_receipts
 
 DEFAULT_OWNER_MAX_WORKERS = 4
 
@@ -95,50 +86,15 @@ def _lookup_reusable_owner_approval(
 
 
 def _try_reuse_owner_approval(
-    *,
-    session_db: str,
-    last_good_sha: str,
-    owner_id: str,
-    prompt: str,
-    prompt_sha: str,
-    forbidden_sessions: Sequence[str],
-    verify_owner_session_fn: Callable[..., Tuple[bool, str]],
-    find_verified_owner_session_fn: Callable[..., Optional[Any]],
-    use_canonical_receipt_reuse: bool,
-    base_sha: Optional[str] = None,
-    domain_scope_fingerprint: Optional[str] = None,
-    chief_owner: str = "A",
-    repo: Optional[str] = None,
-    repo_root: Optional[Path] = None,
-    owners_cfg: Optional[Mapping[str, Any]] = None,
-    pr_head_shas: Optional[Mapping[int, str]] = None,
-    expected_pr_numbers: Optional[Sequence[int]] = None,
-    batch_raw_diff_entries: Optional[Mapping[str, Any]] = None,
-    pr_raw_diff_cache: Optional[Dict[str, Optional[Dict[str, Any]]]] = None,
+    **lookup_kwargs: Any,
 ) -> Optional[Any]:
     """Return verified APPROVE from SQLite/receipts and log reuse to stderr, or None."""
-    reused, reuse_via = _lookup_reusable_owner_approval(
-        session_db=session_db,
-        last_good_sha=last_good_sha,
-        owner_id=owner_id,
-        prompt=prompt,
-        prompt_sha=prompt_sha,
-        forbidden_sessions=forbidden_sessions,
-        verify_owner_session_fn=verify_owner_session_fn,
-        find_verified_owner_session_fn=find_verified_owner_session_fn,
-        use_canonical_receipt_reuse=use_canonical_receipt_reuse,
-        base_sha=base_sha,
-        domain_scope_fingerprint=domain_scope_fingerprint,
-        chief_owner=chief_owner,
-        repo=repo,
-        repo_root=repo_root,
-        owners_cfg=owners_cfg,
-        pr_head_shas=pr_head_shas,
-        expected_pr_numbers=expected_pr_numbers,
-        batch_raw_diff_entries=batch_raw_diff_entries,
-        pr_raw_diff_cache=pr_raw_diff_cache,
-    )
+    reused, reuse_via = _lookup_reusable_owner_approval(**lookup_kwargs)
     if reused is not None and reused.verdict == "APPROVE":
+        base_sha = lookup_kwargs.get("base_sha")
+        domain_scope_fingerprint = lookup_kwargs.get("domain_scope_fingerprint")
+        owner_id = lookup_kwargs["owner_id"]
+        last_good_sha = lookup_kwargs["last_good_sha"]
         fp_tag = (
             f", base={base_sha[:12]}, fp={domain_scope_fingerprint[:12]}"
             if (base_sha and domain_scope_fingerprint)
@@ -317,31 +273,38 @@ def _build_unknown_owner_approval(
     )
 
 
-def _build_dispatch_bug_diag(
+def build_approval_bug_diag(
     ra_mod: Any,
     *,
     round_num: int,
     stage: str,
     owner_id: str,
-    session_id: str,
+    session_id: Optional[str],
     phase: str,
     reason: str,
-    bug_code: str,
+    source: str = "chatgpt_eval_cmd",
+    verdict: Optional[str] = None,
+    verdict_classification: Optional[str] = None,
+    is_bug: bool = True,
+    bug_code: Optional[str] = None,
 ) -> Dict[str, Any]:
+    classify_bug_code = getattr(ra_mod, "classify_unknown_bug_code", _default_ra.classify_unknown_bug_code)
     return {
         "round": round_num,
-        "source": "chatgpt_eval_cmd",
+        "source": source,
         "stage": stage,
         "owner": owner_id,
         "session_id": session_id,
         "phase": phase,
         "reason": reason,
-        "verdict": getattr(ra_mod, "VERDICT_UNKNOWN", _default_ra.VERDICT_UNKNOWN),
-        "verdict_classification": getattr(
-            ra_mod, "VERDICT_CLASSIFICATION_BUG", _default_ra.VERDICT_CLASSIFICATION_BUG
+        "verdict": verdict if verdict is not None else getattr(ra_mod, "VERDICT_UNKNOWN", _default_ra.VERDICT_UNKNOWN),
+        "verdict_classification": (
+            verdict_classification
+            if verdict_classification is not None
+            else getattr(ra_mod, "VERDICT_CLASSIFICATION_BUG", _default_ra.VERDICT_CLASSIFICATION_BUG)
         ),
-        "is_bug": True,
-        "bug_code": bug_code,
+        "is_bug": bool(is_bug),
+        "bug_code": (bug_code or "").strip() or classify_bug_code(reason),
     }
 
 
@@ -386,7 +349,7 @@ def _dispatch_and_verify_owner(
         parsed, parse_reason = tristate_parser(raw_reply, **parse_kw)
         if getattr(parsed, "is_bug", False) or getattr(parsed, "verdict", "") == unknown_verdict:
             bug_code = str(getattr(parsed, "bug_code", "") or "").strip() or classify_bug_code(parse_reason)
-            return parsed, _build_dispatch_bug_diag(
+            return parsed, build_approval_bug_diag(
                 ra_mod,
                 round_num=round_num,
                 stage=stage,
@@ -399,7 +362,7 @@ def _dispatch_and_verify_owner(
     else:
         parsed, parse_reason = ra_mod.parse_owner_approval(raw_reply, **parse_kw)
         if parsed is None:
-            return None, _build_dispatch_bug_diag(
+            return None, build_approval_bug_diag(
                 ra_mod,
                 round_num=round_num,
                 stage=stage,
@@ -420,7 +383,7 @@ def _dispatch_and_verify_owner(
     )
     if ok_os:
         return parsed, None
-    verify_diag = _build_dispatch_bug_diag(
+    verify_diag = build_approval_bug_diag(
         ra_mod,
         round_num=round_num,
         stage=stage,

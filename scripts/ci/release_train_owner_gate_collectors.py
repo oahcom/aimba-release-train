@@ -33,12 +33,14 @@ try:
         block_targets_owner_sha,
         strip_non_authoritative_markdown,
     )
+    from scripts.ci.release_train_owner_dispatch import _build_unknown_owner_approval
 except ImportError:
     from release_approval import (  # type: ignore[no-redef]
         APPROVAL_BLOCK_RE,
         block_targets_owner_sha,
         strip_non_authoritative_markdown,
     )
+    from release_train_owner_dispatch import _build_unknown_owner_approval  # type: ignore[no-redef]
 
 
 @dataclass(frozen=True)
@@ -413,15 +415,12 @@ def verify_issue_owner_comments(
             )
             if is_tristate and hasattr(ra_mod, "OwnerApproval"):
                 unknown_candidates.append(
-                    ra_mod.OwnerApproval(
-                        owner=owner_id.upper(),
-                        release_sha=last_good_sha,
+                    _build_unknown_owner_approval(
+                        ra_mod,
+                        owner_id=owner_id,
+                        last_good_sha=last_good_sha,
                         session_id=parsed.session_id,
-                        verdict=unknown_verdict,
-                        rejected_prs=(),
-                        summary=verify_reason,
-                        batch_block=False,
-                        verdict_classification=getattr(ra_mod, "VERDICT_CLASSIFICATION_BUG", "bug"),
+                        reason=verify_reason,
                         bug_code="binding_protocol_error",
                     )
                 )
@@ -447,13 +446,21 @@ def collect_issue_owner_approvals(
     collected: List[Any] = []
     stage1_backup_collected: List[Any] = []
     stage1_backup_ok = True
-    for oid in ctx.impacted_module_owners:
-        owner_prompt = build_round_owner_prompt(ctx, oid, ra_mod=ra_mod)
+
+    def _collect_for_owner(
+        owner_id: str,
+        stage: str,
+        *,
+        prior_module_approvals: Optional[List[Any]] = None,
+    ) -> List[Any]:
+        owner_prompt = build_round_owner_prompt(
+            ctx, owner_id, ra_mod=ra_mod, prior_module_approvals=prior_module_approvals
+        )
         expected_p_sha = hashlib.sha256(owner_prompt.encode("utf-8")).hexdigest()
-        oid_approvals = verify_issue_owner_comments(
+        return verify_issue_owner_comments(
             raw_comments,
-            owner_id=oid,
-            stage="module",
+            owner_id=owner_id,
+            stage=stage,
             round_num=ctx.round_num,
             last_good_sha=ctx.last_good_sha,
             session_db=session_db,
@@ -464,6 +471,9 @@ def collect_issue_owner_approvals(
             record_diag_fn=record_diag_fn,
             expected_prompt=owner_prompt,
         )
+
+    for oid in ctx.impacted_module_owners:
+        oid_approvals = _collect_for_owner(oid, "module")
         collected.extend(oid_approvals)
         if not oid_approvals or any(ap.verdict != "APPROVE" for ap in oid_approvals):
             stage1_backup_ok = False
@@ -474,24 +484,5 @@ def collect_issue_owner_approvals(
                 seen_sids.add(ap.session_id)
                 stage1_backup_collected.append(ap)
     if stage1_backup_ok:
-        chief_prompt = build_round_owner_prompt(
-            ctx, ctx.chief_owner, ra_mod=ra_mod, prior_module_approvals=stage1_backup_collected
-        )
-        expected_chief_sha = hashlib.sha256(chief_prompt.encode("utf-8")).hexdigest()
-        collected.extend(
-            verify_issue_owner_comments(
-                raw_comments,
-                owner_id=ctx.chief_owner,
-                stage="chief",
-                round_num=ctx.round_num,
-                last_good_sha=ctx.last_good_sha,
-                session_db=session_db,
-                expected_prompt_sha=expected_chief_sha,
-                verify_owner_session_fn=verify_owner_session_fn,
-                approval_diagnostics=approval_diagnostics,
-                ra_mod=ra_mod,
-                record_diag_fn=record_diag_fn,
-                expected_prompt=chief_prompt,
-            )
-        )
+        collected.extend(_collect_for_owner(ctx.chief_owner, "chief", prior_module_approvals=stage1_backup_collected))
     return collected
