@@ -92,6 +92,7 @@ class ConvergenceRunnerTests(unittest.TestCase):
                 base_ref=base_sha,
                 open_pr_fn=lambda r, rb, br, t, b: (created.append((r, rb, br, t, b)), "https://gh/pr/600")[1],
                 state_path=root / "state.json",
+                revert_evidence_complete=True,
             )
             self.assertEqual(res.status, "pr_created")
             self.assertFalse(res.conflict_resolved_by_ai)
@@ -126,6 +127,7 @@ class ConvergenceRunnerTests(unittest.TestCase):
                 open_pr_fn=lambda *_a: "https://gh/pr/603",
                 conflict_resolver_fn=_gemini_resolve,
                 state_path=root / "state.json",
+                revert_evidence_complete=True,
             )
             self.assertEqual(res.status, "pr_created")
             self.assertTrue(res.conflict_resolved_by_ai)
@@ -149,6 +151,7 @@ class ConvergenceRunnerTests(unittest.TestCase):
                 escalate_fn=lambda pr, s, r: escalated.append((pr, s, r)),
                 conflict_resolver_fn=lambda *_a: ("cannot_revert_cleanly", "hard downstream semantic dep"),
                 state_path=root / "state.json",
+                revert_evidence_complete=True,
             )
             self.assertEqual(res.status, "escalated")
             self.assertEqual(len(escalated), 1)
@@ -345,8 +348,7 @@ class ConvergenceRunnerTests(unittest.TestCase):
             self.assertIn("Failed Phase 0 replay", seen_prompts[0])
             self.assertEqual(_git(root, "rev-parse", "--abbrev-ref", "HEAD"), orig_branch)
             self.assertTrue(default_has_inflight_pr("invalid/repo", ""))
-            with self.assertRaises(RuntimeError):
-                default_escalate_convergence("oahcom/AiMemoryBrainArchitecture", None, target, "bare")
+            default_escalate_convergence("oahcom/AiMemoryBrainArchitecture", None, target, "bare")
             hook = build_default_turbo_convergence_hook(repo="oahcom/AiMemoryBrainArchitecture", repo_dir=td, ai_cmd="echo")
             self.assertIsNotNone(hook)
 
@@ -784,24 +786,212 @@ class ConvergenceRunnerTests(unittest.TestCase):
         item_b = {"pr_number": 102, "commit": {"sha": "b" * 40}, "attested_by_pr": 103}
         item_c = {"pr_number": 103, "commit": {"sha": "c" * 40}}
 
-        def fake_init(staging_branch, main_sha, safe_replayed, run_git, **kwargs):
-            self.assertIsNone(kwargs.get("integration_ref"))
-            self.assertTrue(kwargs.get("has_unverified"))
-            return main_sha, list(safe_replayed), []
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = _TestRepo(root)
+            main_sha = _git(root, "rev-parse", "HEAD")
+            sha_a = repo.commit("a.txt", "A\\n", "feat: A (#101)")
+            sha_b = repo.commit("b.txt", "B\\n", "feat: B (#102)")
+            sha_c = repo.commit("c.txt", "C\\n", "feat: C (#103)")
+            item_a = {"pr_number": 101, "commit": {"sha": sha_a}, "attested_by_pr": 102}
+            item_b = {"pr_number": 102, "commit": {"sha": sha_b}, "attested_by_pr": 103}
+            item_c = {"pr_number": 103, "commit": {"sha": sha_c}}
 
-        base, replayed, ejections = rollback_unpaired_replayed_commits(
-            "staging",
-            "0" * 40,
-            "1" * 40,
-            [item_a, item_b],
-            [{"number": 103, "commit": item_c["commit"]["sha"], "reason": "cherry_pick_conflict", "transient": True}],
-            fake_init,
-            lambda _args: SimpleNamespace(returncode=0, stdout="", stderr=""),
-            {"integration_ref": "origin/release/2026-12-15", "has_unverified": False},
+            def run_git(args):
+                return subprocess.run(["git", *args], cwd=root, capture_output=True, text=True, check=False)
+
+            init_passes = []
+            def real_init(staging_branch, base_sha, safe_replayed, run_git_fn, **kwargs):
+                self.assertIsNone(kwargs.get("integration_ref"))
+                self.assertTrue(kwargs.get("has_unverified"))
+                init_passes.append([x["pr_number"] for x in safe_replayed])
+                reset = run_git_fn(["checkout", "-B", staging_branch, base_sha])
+                self.assertEqual(reset.returncode, 0, reset.stderr)
+                for item in safe_replayed:
+                    pick = run_git_fn(["cherry-pick", item["commit"]["sha"]])
+                    self.assertEqual(pick.returncode, 0, pick.stderr)
+                return _git(root, "rev-parse", "HEAD"), list(safe_replayed), []
+
+            base, replayed, ejections = rollback_unpaired_replayed_commits(
+                "staging", main_sha, sha_c, [item_a, item_b],
+                [{"number": 103, "commit": sha_c, "reason": "cherry_pick_conflict", "transient": True}],
+                real_init, run_git,
+                {"integration_ref": "origin/release/2026-12-15", "has_unverified": False},
+            )
+            self.assertEqual(base, main_sha)
+            self.assertEqual(replayed, [])
+            self.assertEqual([e["number"] for e in ejections], [103, 102, 101])
+            self.assertEqual(init_passes, [[101]])
+            self.assertEqual(_git(root, "rev-parse", "staging"), main_sha)
+
+
+    def test_18_default_hook_wires_gemini_resolver_and_evidence_gate(self) -> None:
+        from types import SimpleNamespace
+        from unittest import mock
+        import json
+        from scripts.ci import release_train_convergence_runner as runner
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = _TestRepo(root)
+            repo.commit("shared.txt", "base\n", "chore: shared base")
+            sha_a = repo.commit("shared.txt", "base\nA\n", "feat: A (#7101)")
+            base_sha = repo.commit("shared.txt", "base\nB\n", "feat: downstream (#7102)")
+            _git(root, "branch", "release/2026-12-15", base_sha)
+            _git(root, "remote", "add", "origin", td)
+            ancestor = BlockingAncestor(
+                sha=sha_a, pr_number=7101, subject="feat: A (#7101)",
+                downstream_prs=(7102,), overlapping_files=("shared.txt",), labels=("release-ejected",),
+            )
+            calls: List[Tuple[str, str, Sequence[str]]] = []
+
+            def _resolver(rdir: str, sha: str, paths: Sequence[str], **_kwargs: Any) -> Tuple[str, str]:
+                calls.append((rdir, sha, tuple(paths)))
+                (Path(rdir) / "shared.txt").write_text("base\nB\npreserved downstream\n", encoding="utf-8")
+                subprocess.run(["git", "add", "shared.txt"], cwd=rdir, check=True)
+                return "resolved", "test Gemini adapter"
+
+            outcome = SimpleNamespace(summary={"blocking_ancestors": [ancestor]})
+            identity = SimpleNamespace(today_branch="release/2026-12-15")
+            with mock.patch.object(runner, "call_convergence_ai_cmd", return_value='{"action":"revert","reason":"obsolete"}'), mock.patch.object(runner, "default_gemini_conflict_resolver", side_effect=_resolver), mock.patch.object(runner, "default_has_inflight_pr", return_value=False), mock.patch.object(runner, "default_open_convergence_pr", return_value="https://gh/pr/7103"):
+                hook = build_default_turbo_convergence_hook(
+                    repo="oahcom/aimba-release-train", repo_dir=td, ai_cmd="gemini",
+                    state_path=root / "hook_state.json",
+                    downstream_context_fn=lambda _repo, prs: (f"downstream PRs {list(prs)}", True),
+                )
+                assert hook is not None
+                results = hook(outcome, identity)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][1], sha_a)
+            self.assertEqual(calls[0][2], ("shared.txt",))
+            self.assertEqual(results[0].status, "pr_created")
+            self.assertTrue(results[0].conflict_resolved_by_ai)
+
+            # Incomplete downstream evidence blocks revert before any git worktree mutation.
+            blocked_state = root / "blocked_state.json"
+            with mock.patch.object(runner, "default_has_inflight_pr", return_value=False):
+                blocked = run_transient_convergence_hook(
+                    repo="oahcom/aimba-release-train", release_branch="",
+                    repo_dir=td, blocking_ancestors=[ancestor], base_ref=base_sha,
+                    ai_eval_fn=lambda _p: '{"action":"revert","reason":"obsolete"}',
+                    escalate_fn=lambda *_args: None, inflight_pr_fn=lambda *_args: False,
+                    downstream_context_fn=lambda *_args: ("missing downstream evidence", False),
+                    state_path=blocked_state,
+                )
+            self.assertEqual(blocked[0].status, "escalated")
+            self.assertEqual(blocked[0].reason, "revert_blocked_incomplete_evidence")
+
+    def test_19_bare_commit_escalation_is_recorded(self) -> None:
+        import json
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = _TestRepo(root)
+            target = repo.commit("bare.txt", "bare\n", "chore: bare commit")
+            ancestor = BlockingAncestor(
+                sha=target, pr_number=None, subject="chore: bare commit",
+                downstream_prs=(), overlapping_files=("bare.txt",), labels=("release-ejected",),
+            )
+            results = run_transient_convergence_hook(
+                repo="oahcom/aimba-release-train", release_branch="", repo_dir=td,
+                blocking_ancestors=[ancestor], base_ref=target,
+                ai_eval_fn=lambda _p: '{"action":"escalate","reason":"bare commit requires owner"}',
+                inflight_pr_fn=lambda *_args: False, state_path=root / "bare_state.json",
+            )
+            self.assertEqual(results[0].status, "escalated")
+            self.assertIn("bare_commit_escalated", results[0].reason)
+            state = json.loads((root / "bare_state.json").read_text(encoding="utf-8"))
+            self.assertEqual(state[target]["last_status"], "escalated")
+
+
+    def test_20_default_downstream_context_is_bounded_and_truncation_blocks_revert(self) -> None:
+        import json
+        from types import SimpleNamespace
+        from unittest import mock
+        from scripts.ci import release_train_convergence_runner as runner
+
+        view = SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps({"number": 8123, "title": "Downstream feature", "state": "OPEN", "body": "Fixes #8124"}),
+            stderr="",
         )
-        self.assertEqual(base, "0" * 40)
-        self.assertEqual(replayed, [])
-        self.assertEqual([e["number"] for e in ejections], [103, 102, 101])
+        diff = SimpleNamespace(returncode=0, stdout="diff --git a/file b/file\n+change\n", stderr="")
+        with mock.patch.object(runner.subprocess, "run", side_effect=[view, diff]):
+            evidence, complete = runner.default_downstream_context("oahcom/aimba-release-train", (8123,))
+        self.assertTrue(complete)
+        self.assertIn("Downstream feature", evidence)
+        self.assertIn("8124", evidence)
+        self.assertIn("diff --git", evidence)
+        self.assertTrue(runner.default_downstream_context("oahcom/aimba-release-train", ())[1])
+        long_view = SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps({"number": 8123, "title": "Downstream feature", "state": "OPEN", "body": "x" * 4000}),
+            stderr="",
+        )
+        long_diff = SimpleNamespace(returncode=0, stdout="d" * 3000, stderr="")
+        with mock.patch.object(runner.subprocess, "run", side_effect=[long_view, long_diff]):
+            _bounded_evidence, bounded_complete = runner.default_downstream_context("oahcom/aimba-release-train", (8123,))
+        self.assertFalse(bounded_complete)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = _TestRepo(root)
+            target = repo.commit("large.txt", "large\n", "feat: large (#8125)")
+            escalations = []
+            result = execute_convergence_action(
+                ConvergenceDecision("revert", target, 8125, "revert requires complete diff"),
+                repo="oahcom/aimba-release-train", release_branch="", repo_dir=td,
+                diff_truncated=True, revert_evidence_complete=True,
+                escalate_fn=lambda *args: escalations.append(args),
+                inflight_pr_fn=lambda *_args: False, state_path=root / "truncated_state.json",
+            )
+            self.assertEqual(result.status, "escalated")
+            self.assertEqual(result.reason, "revert_blocked_incomplete_evidence")
+            self.assertEqual(len(escalations), 1)
+
+
+    def test_21_default_gemini_adapter_reuses_main_sync_contract(self) -> None:
+        from unittest import mock
+        import scripts.ci.release_train_main_sync as main_sync
+        from scripts.ci import release_train_convergence_runner as runner
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = _TestRepo(root)
+            repo.commit("shared.txt", "base\n", "chore: shared base")
+            target = repo.commit("shared.txt", "base\nA\n", "feat: A (#8126)")
+            repo.commit("shared.txt", "base\nB\n", "feat: downstream (#8127)")
+            conflict = subprocess.run(
+                ["git", "revert", "--no-commit", target], cwd=td, capture_output=True, text=True,
+            )
+            self.assertNotEqual(conflict.returncode, 0)
+            unmerged = subprocess.run(
+                ["git", "diff", "--name-only", "--diff-filter=U"],
+                cwd=td, capture_output=True, text=True, check=True,
+            ).stdout.splitlines()
+            captured = []
+
+            def fake_resolver(ctx, *, eval_cmd):
+                captured.append((ctx, eval_cmd))
+                return {"shared.txt": "base\nB\nresolved downstream\n"}
+
+            with mock.patch.object(main_sync, "default_ai_conflict_resolver", side_effect=fake_resolver):
+                status, detail = runner.default_gemini_conflict_resolver(
+                    td, target, unmerged, repo="oahcom/aimba-release-train",
+                    release_branch="release/2026-12-15", ai_cmd=["gemini", "--json"],
+                )
+            self.assertEqual(status, "resolved", detail)
+            self.assertEqual(captured[0][1], "gemini --json")
+            ctx = captured[0][0]
+            self.assertEqual(ctx.repo, "oahcom/aimba-release-train")
+            self.assertEqual(ctx.active_release_branch, "release/2026-12-15")
+            self.assertEqual(ctx.main_sha, target)
+            self.assertIn("shared.txt", ctx.conflict_files)
+            self.assertTrue(ctx.release_sha)
+            self.assertTrue(ctx.main_hotfix_diff)
+            self.assertEqual(subprocess.run(
+                ["git", "diff", "--name-only", "--diff-filter=U"], cwd=td,
+                capture_output=True, text=True, check=True,
+            ).stdout, "")
 
 
 if __name__ == "__main__":

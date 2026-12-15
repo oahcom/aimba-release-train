@@ -244,5 +244,65 @@ class ReleaseTrainConvergenceTests(unittest.TestCase):
         self.assertTrue(_has_hard_non_convergeable_label({"pr_number": 3944, "pr_meta": {"labels": [{"name": "do-not-merge"}]}}))
 
 
+    def test_09_collect_blocking_ancestors_normalizes_labels_and_reports_git_errors(self) -> None:
+        import io
+        import contextlib
+        from unittest import mock
+        from types import SimpleNamespace
+        from release_train_convergence import collect_blocking_ancestors_for_summary
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = _MiniGitRepo(root)
+            main_sha = _git(root, "rev-parse", "HEAD")
+            sha_a = repo.commit("shared.txt", "A\n", "feat: blocked A (#8101)")
+            sha_b = repo.commit("shared.txt", "A\nB\n", "feat: downstream B (#8102)")
+            _git(root, "update-ref", "refs/remotes/origin/release/2026-12-15", sha_b)
+
+            class _GH:
+                def get_pr_metadata_for_integration_audit(self, number):
+                    return {"labels": [{"name": " RELEASE-EJECTED "}] if number == 8101 else []}
+
+            payload, _reasons = collect_blocking_ancestors_for_summary(
+                _GH(), "oahcom/aimba-release-train", td, main_sha,
+                "release/2026-12-15",
+                [{"number": 8102, "commit": sha_b, "reason": "replay conflict", "transient": True}],
+                resolve_pr_number_fn=lambda sha: 8101 if sha == sha_a else 8102,
+            )
+            self.assertEqual(payload[0]["labels"], ["release-ejected"])
+
+        stderr_buf = io.StringIO()
+        failed = SimpleNamespace(returncode=128, stderr="missing remote ref", stdout="")
+        with mock.patch("release_train_convergence.subprocess.run", return_value=failed):
+            with contextlib.redirect_stderr(stderr_buf):
+                payload, reasons = collect_blocking_ancestors_for_summary(
+                    None, "oahcom/aimba-release-train", ".", "0" * 40, "release/2026-12-15",
+                    [{"number": 8102, "commit": "a" * 40, "reason": "failed", "transient": True}],
+                )
+        self.assertEqual(payload, [])
+        self.assertIn("__git_log_error__", reasons)
+        self.assertIn("WARNING: git log failed", stderr_buf.getvalue())
+
+    def test_10_diff_tree_failure_is_reported_not_silently_skipped(self) -> None:
+        import io
+        import contextlib
+        from unittest import mock
+        from types import SimpleNamespace
+        from release_train_convergence import collect_blocking_ancestors_for_summary
+
+        log_ok = SimpleNamespace(returncode=0, stderr="", stdout=f'{"a" * 40}\tfeat: ancestor (#8201)\n')
+        diff_fail = SimpleNamespace(returncode=128, stderr="bad object", stdout="")
+        stderr_buf = io.StringIO()
+        with mock.patch("release_train_convergence.subprocess.run", side_effect=[log_ok, diff_fail]):
+            with contextlib.redirect_stderr(stderr_buf):
+                payload, reasons = collect_blocking_ancestors_for_summary(
+                    None, "oahcom/aimba-release-train", ".", "0" * 40, "release/2026-12-15",
+                    [{"number": 8202, "commit": "b" * 40, "reason": "failed", "transient": True}],
+                )
+        self.assertEqual(payload, [])
+        self.assertIn("__git_diff_tree_error__:" + "a" * 40, reasons)
+        self.assertIn("WARNING: git diff-tree failed", stderr_buf.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

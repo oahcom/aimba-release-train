@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
 import sys
 from dataclasses import dataclass
 from typing import Any, Callable, Collection, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -312,8 +313,6 @@ def collect_blocking_ancestors_for_summary(
     resolve_pr_number_fn: Optional[Callable[[str], Optional[int]]] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, str]]:
     """Collect blocking ancestors from intact release history before diverged branch cleanup."""
-    import subprocess
-
     downstream_prs = [
         int(item["number"])
         for item in ejected
@@ -334,6 +333,9 @@ def collect_blocking_ancestors_for_summary(
         cwd=tmpdir, capture_output=True, text=True, check=False, timeout=60,
     )
     if log_proc.returncode != 0:
+        detail = (log_proc.stderr or "git log failed").strip()[:500]
+        print(f"WARNING: git log failed while collecting blocking ancestors (rc={log_proc.returncode}): {detail}", file=sys.stderr)
+        reasons_by_sha["__git_log_error__"] = f"rc={log_proc.returncode}: {detail}"
         return [], reasons_by_sha
     commits: List[Dict[str, Any]] = []
     labels_by_pr: Dict[int, Tuple[str, ...]] = {}
@@ -350,6 +352,9 @@ def collect_blocking_ancestors_for_summary(
             cwd=tmpdir, capture_output=True, text=True, check=False, timeout=30,
         )
         if files_proc.returncode != 0:
+            detail = (files_proc.stderr or "git diff-tree failed").strip()[:500]
+            print(f"WARNING: git diff-tree failed for {sha} (rc={files_proc.returncode}): {detail}", file=sys.stderr)
+            reasons_by_sha[f"__git_diff_tree_error__:{sha}"] = f"rc={files_proc.returncode}: {detail}"
             continue
         files = [ln.strip() for ln in files_proc.stdout.splitlines() if ln.strip()]
         pr_num: Optional[int] = None
@@ -370,8 +375,9 @@ def collect_blocking_ancestors_for_summary(
                     meta = get_meta(pr_num)
                     raw_labels = meta.get("labels") if isinstance(meta, Mapping) else ()
                     labels_by_pr[pr_num] = tuple(
-                        str(lb.get("name") if isinstance(lb, Mapping) else lb)
+                        str(lb.get("name") if isinstance(lb, Mapping) else lb).strip().lower()
                         for lb in (raw_labels or ())
+                        if str(lb.get("name") if isinstance(lb, Mapping) else lb).strip()
                     )
                 except Exception as exc:
                     print(f"WARNING: failed to fetch PR #{pr_num} metadata: {type(exc).__name__}: {exc}", file=sys.stderr)

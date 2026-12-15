@@ -30,6 +30,7 @@ try:
         build_convergence_attestation_block,
         check_convergence_guardrails,
     )
+    from scripts.ci.release_train_convergence_evidence import default_downstream_context
 except ImportError:  # pragma: no cover
     from release_train_convergence import (  # type: ignore[no-redef]
         BlockingAncestor,
@@ -39,6 +40,7 @@ except ImportError:  # pragma: no cover
         build_convergence_attestation_block,
         check_convergence_guardrails,
     )
+    from release_train_convergence_evidence import default_downstream_context  # type: ignore[no-redef]
 
 _JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
 _DEFAULT_STATE_FILENAME = "convergence_attempts_state.json"
@@ -188,6 +190,54 @@ def _read_unmerged_files(
     return [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
 
 
+def default_gemini_conflict_resolver(
+    repo_dir: str, target_sha: str, conflicts: Sequence[str], *,
+    repo: str, release_branch: str, ai_cmd: Sequence[str] | str,
+) -> Tuple[str, str]:
+    """Adapt the shared main-sync Gemini resolver to isolated convergence revert worktrees."""
+    try:
+        from scripts.ci.release_train_main_sync import (
+            ConflictContext, _apply_and_verify_conflict_resolution,
+            _collect_safe_conflict_files, default_ai_conflict_resolver,
+        )
+    except ImportError:  # pragma: no cover
+        from release_train_main_sync import (  # type: ignore[no-redef]
+            ConflictContext, _apply_and_verify_conflict_resolution,
+            _collect_safe_conflict_files, default_ai_conflict_resolver,
+        )
+    root = Path(repo_dir).resolve()
+    for rel in conflicts:
+        rel_path = Path(rel)
+        if rel_path.is_absolute() or ".." in rel_path.parts:
+            return "unsafe_conflict_path", f"conflict path escapes worktree: {rel!r}"
+        unresolved = root / rel_path
+        if unresolved.is_symlink():
+            return "unsupported_conflict_file", f"symlink conflict file: {rel}"
+        try:
+            unresolved.resolve().relative_to(root)
+        except ValueError:
+            return "unsafe_conflict_path", f"conflict path escapes worktree: {rel!r}"
+    conflict_files, error_action, detail = _collect_safe_conflict_files(root, conflicts)
+    if conflict_files is None:
+        return error_action or "unsupported_conflict_type", detail
+    head = _default_run_git(repo_dir, ["rev-parse", "HEAD"])
+    diff = _default_run_git(repo_dir, ["show", "--stat", "--patch", target_sha])
+    if head.returncode != 0 or diff.returncode != 0:
+        return "context_unavailable", "could not collect commit/release context for Gemini"
+    ctx = ConflictContext(
+        repo=repo, active_release_branch=release_branch, main_sha=target_sha,
+        release_sha=head.stdout.strip(), conflict_files=conflict_files,
+        main_hotfix_diff=diff.stdout[:20000],
+    )
+    command = shlex.join(list(ai_cmd)) if not isinstance(ai_cmd, str) else ai_cmd
+    try:
+        resolved = default_ai_conflict_resolver(ctx, eval_cmd=command)
+        _apply_and_verify_conflict_resolution(root, conflicts, resolved)
+    except Exception as exc:
+        return "resolver_failed", f"{type(exc).__name__}: {exc}"
+    return "resolved", f"Gemini resolved {len(conflicts)} conflicted file(s)"
+
+
 def _prepare_revert_commit(
     decision: ConvergenceDecision,
     *,
@@ -280,8 +330,15 @@ def execute_convergence_action(
     inflight_pr_fn: Optional[Callable[[str, str], bool]] = None,
     state_path: Optional[Path] = None,
     max_attempts: int = DEFAULT_MAX_CONVERGENCE_ATTEMPTS,
+    diff_truncated: bool = False,
+    revert_evidence_complete: Optional[bool] = None,
 ) -> ConvergenceExecutionResult:
     """Execute one Fail-Closed convergence action (`attest` | `revert` | `escalate`)."""
+    if decision.action == "revert" and (diff_truncated or revert_evidence_complete is not True):
+        decision = ConvergenceDecision(
+            action="escalate", target_sha=decision.target_sha,
+            target_pr=decision.target_pr, reason="revert_blocked_incomplete_evidence",
+        )
     with _locked_attempt_state(state_path):
         try:
             state_data = _load_attempt_state(state_path)
@@ -445,22 +502,21 @@ def execute_convergence_action(
 
 
 def build_convergence_prompt(
-    ancestor: BlockingAncestor,
-    *,
-    commit_diff: str = "",
-    ejection_reason: str = "",
-    release_branch: str = "",
+    ancestor: BlockingAncestor, *, commit_diff: str = "", ejection_reason: str = "",
+    release_branch: str = "", diff_truncated: bool = False,
+    downstream_context: str = "", downstream_context_complete: bool = False,
 ) -> str:
-    """Build the structured Gemini convergence decision prompt (`attest` | `revert` | `escalate`)."""
+    """Build an evidence-aware Gemini convergence decision prompt."""
     pr_tag = f"#{ancestor.pr_number}" if ancestor.pr_number else "(bare commit)"
     return (
         "You are the AIMBA Release Train convergence evaluator (Issue #324).\n"
-        "Decide exactly ONE action for the blocking ancestor commit below: `attest`, `revert`, or `escalate`.\n"
+        "Decide exactly ONE action for the blocking ancestor commit below: attest, revert, or escalate.\n"
         "Rules:\n"
         "- NEVER revert merely because of a single flaky CI failure, evidence-only ejection, or when downstream PRs still depend on this commit.\n"
-        "- Choose `attest` when the commit is valid business/infra work that should be preserved via retroactive attestation.\n"
-        "- Choose `revert` ONLY when the commit has zero remaining business value (superseded, obsolete, or broken) and should cancel out (`A + revert(A) == 0`).\n"
-        "- Choose `escalate` if uncertain or risky.\n"
+        "- Choose attest when the commit is valid business/infra work that should be preserved via retroactive attestation.\n"
+        "- Choose revert ONLY when the commit has zero remaining business value and should cancel out.\n"
+        "- Choose escalate if uncertain or risky.\n"
+        "- A revert requires complete, untruncated ancestor diff AND complete downstream PR evidence.\n"
         'Respond ONLY with JSON: {"action": "attest"|"revert"|"escalate", "reason": "<concise reason>"}\n\n'
         f"Release branch: {release_branch}\n"
         f"Target commit: {ancestor.sha} ({pr_tag}) {ancestor.subject}\n"
@@ -468,7 +524,10 @@ def build_convergence_prompt(
         f"Ejection reason: {ejection_reason or 'unknown'}\n"
         f"Blocked downstream PRs: {list(ancestor.downstream_prs)}\n"
         f"Overlapping files: {list(ancestor.overlapping_files)}\n"
-        f"Diff excerpt:\n{commit_diff[:6000]}\n"
+        f"diff_truncated: {bool(diff_truncated)}\n"
+        f"downstream_context_complete: {bool(downstream_context_complete)}\n"
+        f"Downstream PR evidence (bounded):\n{downstream_context[:12000]}\n"
+        f"Ancestor diff excerpt:\n{commit_diff[:6000]}\n"
     )
 
 
@@ -624,9 +683,10 @@ def default_escalate_convergence(
     target_sha: str,
     reason: str,
 ) -> None:
-    """Fail-Closed escalation: label `needs-owner-triage` and comment on `target_pr`, raising on failure."""
+    """Annotate a downstream PR when present; bare-commit escalation is persisted by the caller."""
     if not target_pr:
-        raise RuntimeError(f"cannot escalate bare commit {target_sha[:12]} without PR number")
+        # The caller records the durable escalated state; a bare commit has no PR to annotate.
+        return
     marker = f"[release-train-convergence] Escalated `{target_sha[:12]}`"
     view = subprocess.run(
         ["gh", "pr", "view", str(target_pr), "--repo", repo, "--json", "comments"],
@@ -670,6 +730,7 @@ def run_transient_convergence_hook(
     conflict_resolver_fn: Optional[Callable[[str, str, Sequence[str]], Tuple[str, str]]] = None,
     inflight_pr_fn: Optional[Callable[[str, str], bool]] = None,
     ejection_reasons_by_sha: Optional[Mapping[str, str]] = None,
+    downstream_context_fn: Optional[Callable[[str, Sequence[int]], Tuple[str, bool]]] = None,
 ) -> List[ConvergenceExecutionResult]:
     """Evaluate and execute up to `max_per_cycle` blocking ancestors on `transient_replay_blocked`."""
     results: List[ConvergenceExecutionResult] = []
@@ -742,21 +803,27 @@ def run_transient_convergence_hook(
                 reason=pre_reason,
             ))
             continue
-        diff_ok, commit_diff_or_err = _read_commit_diff(repo_dir, ancestor.sha)
+        diff_proc = _default_run_git(repo_dir, ["show", "--stat", "--patch", ancestor.sha])
+        diff_ok = diff_proc.returncode == 0
+        full_diff = diff_proc.stdout if diff_ok else ""
+        diff_truncated = len(full_diff) > 6000
+        commit_diff_or_err = full_diff[:6000] if diff_ok else (diff_proc.stderr or "git show failed").strip()
+        downstream_fn = downstream_context_fn or (lambda r, prs: default_downstream_context(r, prs))
+        try:
+            downstream_text, downstream_complete = downstream_fn(repo, ancestor.downstream_prs)
+        except Exception as exc:
+            downstream_text, downstream_complete = f"context collection failed: {type(exc).__name__}: {exc}", False
         if not diff_ok:
             decision = ConvergenceDecision(
-                action="escalate",
-                target_sha=ancestor.sha,
-                target_pr=ancestor.pr_number,
+                action="escalate", target_sha=ancestor.sha, target_pr=ancestor.pr_number,
                 reason=f"failed_to_read_commit_diff: {commit_diff_or_err}",
             )
         else:
             ejection_reason = str(reasons_map.get(ancestor.sha) or (", ".join(ancestor.labels) or "transient_replay_blocked"))
             prompt = build_convergence_prompt(
-                ancestor,
-                commit_diff=commit_diff_or_err,
-                ejection_reason=ejection_reason,
-                release_branch=release_branch,
+                ancestor, commit_diff=commit_diff_or_err, ejection_reason=ejection_reason,
+                release_branch=release_branch, diff_truncated=diff_truncated,
+                downstream_context=downstream_text, downstream_context_complete=downstream_complete,
             )
             try:
                 raw_resp = eval_fn(prompt)
@@ -785,6 +852,25 @@ def run_transient_convergence_hook(
                 target_sha=ancestor.sha,
                 target_pr=ancestor.pr_number,
             )
+        if decision.action == "revert" and (diff_truncated or not downstream_complete):
+            decision = ConvergenceDecision(
+                action="escalate", target_sha=decision.target_sha, target_pr=decision.target_pr,
+                reason="revert_blocked_incomplete_evidence",
+            )
+        effective_conflict_resolver = conflict_resolver_fn
+        if effective_conflict_resolver is None and ai_cmd:
+            effective_conflict_resolver = lambda rdir, sha, paths: default_gemini_conflict_resolver(
+                rdir, sha, paths, repo=repo, release_branch=release_branch, ai_cmd=ai_cmd,
+            )
+        effective_escalate = eff_escalate
+        if ancestor.pr_number is None:
+            if ancestor.downstream_prs:
+                downstream_target_pr = ancestor.downstream_prs[0]
+                effective_escalate = lambda _pr, sha, rsn: eff_escalate(
+                    downstream_target_pr, sha, f"bare_commit_escalated: {rsn}",
+                )
+            else:
+                effective_escalate = lambda _pr, _sha, _rsn: None
         res = execute_convergence_action(
             decision,
             repo=repo,
@@ -793,11 +879,20 @@ def run_transient_convergence_hook(
             target_subject=ancestor.subject,
             base_ref=base_ref,
             open_pr_fn=eff_open_pr,
-            escalate_fn=eff_escalate,
-            conflict_resolver_fn=conflict_resolver_fn,
+            escalate_fn=effective_escalate,
+            conflict_resolver_fn=effective_conflict_resolver,
+            diff_truncated=diff_truncated,
+            revert_evidence_complete=downstream_complete,
             inflight_pr_fn=eff_inflight,
             state_path=eff_state_path,
         )
+        if ancestor.pr_number is None and res.status == "escalated":
+            res = ConvergenceExecutionResult(
+                status="escalated", action=res.action, target_sha=res.target_sha,
+                target_pr=None, pr_url=res.pr_url, branch_name=res.branch_name,
+                reason=f"bare_commit_escalated: {res.reason}",
+                conflict_resolved_by_ai=res.conflict_resolved_by_ai,
+            )
         results.append(res)
         if res.status != "skipped_guardrail":
             executed += 1
@@ -810,6 +905,7 @@ def build_default_turbo_convergence_hook(
     repo_dir: str = "",
     ai_cmd: Sequence[str] | str = "",
     state_path: Optional[Path] = None,
+    downstream_context_fn: Optional[Callable[[str, Sequence[int]], Tuple[str, bool]]] = None,
 ) -> Optional[Callable[[Any, Any], List[ConvergenceExecutionResult]]]:
     """Build the production TurboSupervisor convergence_hook_fn when configured."""
     eff_repo_dir = (
@@ -847,6 +943,7 @@ def build_default_turbo_convergence_hook(
             ai_cmd=eff_ai_cmd,
             state_path=state_path,
             ejection_reasons_by_sha=summary.get("ejection_reasons_by_sha") if isinstance(summary.get("ejection_reasons_by_sha"), Mapping) else None,
+            downstream_context_fn=downstream_context_fn,
         )
 
     return _hook
