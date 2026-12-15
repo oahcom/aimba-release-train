@@ -695,7 +695,7 @@ class ConvergenceRunnerTests(unittest.TestCase):
             )
         self.assertTrue(callable(hook))
 
-    def test_14_hard_non_convergeable_label_skipped_before_ai(self) -> None:
+    def test_15_hard_non_convergeable_label_skipped_before_ai(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             repo = _TestRepo(root)
@@ -727,6 +727,81 @@ class ConvergenceRunnerTests(unittest.TestCase):
                 (3944, "skipped_guardrail", "hard_non_convergeable_label"),
                 (3945, "pr_created", "valid"),
             ])
+
+    def test_16_pre_ai_skip_escalated_and_default_hook_git_fetch(self) -> None:
+        import json
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = _TestRepo(root)
+            sha_a = repo.commit("a.txt", "a\n", "feat: A (#3944)")
+            state_path = root / "pre_skip.json"
+            state_path.write_text(json.dumps({
+                sha_a: {"attempts": 1, "last_status": "escalated", "updated_at": "2026-12-15T00:00:00Z"},
+            }))
+            ai_called: List[str] = []
+            anc_a = BlockingAncestor(
+                sha=sha_a, pr_number=3944, subject="feat: A (#3944)",
+                downstream_prs=(4120,), overlapping_files=("a.txt",), labels=("release-ejected",),
+            )
+            res = run_transient_convergence_hook(
+                repo="oahcom/AiMemoryBrainArchitecture",
+                release_branch="release/2026-12-15",
+                repo_dir=td,
+                blocking_ancestors=[anc_a],
+                ai_eval_fn=lambda p: ai_called.append(p) or '{"action":"attest","reason":"valid"}',
+                inflight_pr_fn=lambda _r, _s: False,
+                state_path=state_path,
+            )
+            self.assertEqual(ai_called, [])
+            self.assertEqual(len(res), 1)
+            self.assertEqual(res[0].status, "skipped_guardrail")
+            self.assertEqual(res[0].reason, "already_escalated")
+
+            from types import SimpleNamespace
+            bare = Path(td) / "origin.git"
+            _git(root, "init", "--bare", str(bare))
+            _git(root, "remote", "add", "origin", str(bare))
+            _git(root, "branch", "-M", "main")
+            _git(root, "push", "-u", "origin", "main")
+            hook = build_default_turbo_convergence_hook(
+                repo="oahcom/AiMemoryBrainArchitecture",
+                repo_dir=td,
+                ai_cmd="echo",
+                state_path=state_path,
+            )
+            assert hook is not None
+            out = hook(SimpleNamespace(summary={"blocking_ancestors": [anc_a]}), SimpleNamespace(today_branch="main"))
+            self.assertEqual(out[0].reason, "already_escalated")
+            with self.assertRaises(RuntimeError):
+                hook(SimpleNamespace(summary={"blocking_ancestors": [anc_a]}), SimpleNamespace(today_branch="release/missing"))
+
+    def test_17_transitive_abc_atomic_rollback(self) -> None:
+        from types import SimpleNamespace
+        from release_train_selection_replay import rollback_unpaired_replayed_commits
+
+        item_a = {"pr_number": 101, "commit": {"sha": "a" * 40}, "attested_by_pr": 102}
+        item_b = {"pr_number": 102, "commit": {"sha": "b" * 40}, "attested_by_pr": 103}
+        item_c = {"pr_number": 103, "commit": {"sha": "c" * 40}}
+
+        def fake_init(staging_branch, main_sha, safe_replayed, run_git, **kwargs):
+            self.assertIsNone(kwargs.get("integration_ref"))
+            self.assertTrue(kwargs.get("has_unverified"))
+            return main_sha, list(safe_replayed), []
+
+        base, replayed, ejections = rollback_unpaired_replayed_commits(
+            "staging",
+            "0" * 40,
+            "1" * 40,
+            [item_a, item_b],
+            [{"number": 103, "commit": item_c["commit"]["sha"], "reason": "cherry_pick_conflict", "transient": True}],
+            fake_init,
+            lambda _args: SimpleNamespace(returncode=0, stdout="", stderr=""),
+            {"integration_ref": "origin/release/2026-12-15", "has_unverified": False},
+        )
+        self.assertEqual(base, "0" * 40)
+        self.assertEqual(replayed, [])
+        self.assertEqual([e["number"] for e in ejections], [103, 102, 101])
 
 
 if __name__ == "__main__":

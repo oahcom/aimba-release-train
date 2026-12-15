@@ -713,6 +713,35 @@ def run_transient_convergence_hook(
                 reason="hard_non_convergeable_label",
             ))
             continue
+        try:
+            with _locked_attempt_state(eff_state_path):
+                pre_state = _load_attempt_state(eff_state_path)
+        except ConvergenceStateError as exc:
+            results.append(ConvergenceExecutionResult(
+                status="skipped_guardrail",
+                action="escalate",
+                target_sha=ancestor.sha,
+                target_pr=ancestor.pr_number,
+                reason=str(exc),
+            ))
+            continue
+        prev_entry = pre_state.get(ancestor.sha) or {}
+        pre_reason = ""
+        if prev_entry.get("last_status") == "escalated":
+            pre_reason = "already_escalated"
+        elif int(prev_entry.get("attempts") or 0) >= DEFAULT_MAX_CONVERGENCE_ATTEMPTS:
+            pre_reason = f"max_attempts_reached:{int(prev_entry.get('attempts') or 0)}/{DEFAULT_MAX_CONVERGENCE_ATTEMPTS}"
+        elif eff_inflight(repo, ancestor.sha):
+            pre_reason = "inflight_convergence_pr_exists"
+        if pre_reason:
+            results.append(ConvergenceExecutionResult(
+                status="skipped_guardrail",
+                action="escalate",
+                target_sha=ancestor.sha,
+                target_pr=ancestor.pr_number,
+                reason=pre_reason,
+            ))
+            continue
         diff_ok, commit_diff_or_err = _read_commit_diff(repo_dir, ancestor.sha)
         if not diff_ok:
             decision = ConvergenceDecision(
@@ -804,6 +833,12 @@ def build_default_turbo_convergence_hook(
         if not ancestors:
             return []
         release_branch = str(getattr(identity, "today_branch", "") or "")
+        if release_branch:
+            fetch = _default_run_git(eff_repo_dir, ["fetch", "origin", release_branch])
+            if fetch.returncode != 0:
+                raise RuntimeError(
+                    f"Fail-Closed: git fetch origin {release_branch} failed: {fetch.stderr.strip()}"
+                )
         return run_transient_convergence_hook(
             repo=repo,
             release_branch=release_branch,
