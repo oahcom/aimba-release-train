@@ -97,6 +97,8 @@ def _load_tx_checkpoint(lock_path: Path) -> Optional[Dict[str, Any]]:
     cp = _tx_checkpoint_path(lock_path)
     if not cp.parent.exists():
         return None
+    if not cp.exists() and not cp.is_symlink():
+        return None
     with locked_state_file(cp, shared=True):
         data = read_json_object_nofollow(cp)
     if data is None:

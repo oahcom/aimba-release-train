@@ -428,5 +428,47 @@ class TestWave1CRetryMatrixAndAstGuards(unittest.TestCase):
                 os.close(fd)
             self.assertEqual(stat.S_IMODE(lock_path.stat().st_mode), 0o600)
 
+    def test_read_text_nofollow_fifo_fails_closed_without_blocking(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="w1c-fifo-") as td:
+            fifo_path = Path(td) / "state.fifo"
+            os.mkfifo(fifo_path)
+            probe = (
+                "import sys\n"
+                "from scripts.ci._release_train_state_io import StateIOError, read_text_nofollow\n"
+                "try:\n"
+                "    read_text_nofollow(sys.argv[1])\n"
+                "except StateIOError:\n"
+                "    sys.exit(0)\n"
+                "sys.exit(2)\n"
+            )
+            proc = subprocess.run(
+                [sys.executable, "-c", probe, str(fifo_path)],
+                cwd=str(REPO_ROOT),
+                env={**os.environ, "PYTHONPATH": str(REPO_ROOT)},
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, f"FIFO probe failed: stdout={proc.stdout!r} stderr={proc.stderr!r}")
+
+    def test_load_tx_checkpoint_absent_skips_stray_lock_while_symlink_raises_eloop(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="w1c-load-cp-") as td:
+            root = Path(td)
+            lp = root / "release-train.lock"
+            cp = rtl._tx_checkpoint_path(lp)
+            cp_lock = sio.companion_lock_path(cp)
+
+            self.assertIsNone(rtl._load_tx_checkpoint(lp))
+            self.assertFalse(cp_lock.exists(), "absent checkpoint probe must not create stray .tx.json.lock")
+
+            # Dangling or live symlink must still raise ELOOP
+            sentinel = root / "sentinel.json"
+            sentinel.write_text('{"target_sha": "abc"}', encoding="utf-8")
+            os.symlink(sentinel, cp)
+            with self.assertRaises(OSError) as cm:
+                rtl._load_tx_checkpoint(lp)
+            self.assertEqual(cm.exception.errno, errno.ELOOP)
+
 if __name__ == "__main__":
     unittest.main()

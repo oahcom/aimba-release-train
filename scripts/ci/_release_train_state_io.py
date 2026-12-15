@@ -69,7 +69,7 @@ def read_text_nofollow(file_path: PathLike, *, max_bytes: int = _DEFAULT_MAX_STA
     """Read a bounded UTF-8 regular file with O_NOFOLLOW; return None if absent."""
     target = Path(file_path)
     try:
-        fd = os.open(str(target), os.O_RDONLY | _O_NOFOLLOW)
+        fd = os.open(str(target), os.O_RDONLY | _O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0))
     except FileNotFoundError:
         return None
     try:
