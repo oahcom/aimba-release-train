@@ -877,6 +877,16 @@ class TestGeminiDualReviewEvidence(unittest.TestCase):
             )
             self.assertIsNone(rec_none)
             self.assertIn("strict_verdict_fn is required", reason_none)
+            p_tmp = root / "p.txt"
+            r_tmp = root / "r.txt"
+            p_tmp.write_text(PROMPT_1, encoding="utf-8")
+            r_tmp.write_text(REPLY_1, encoding="utf-8")
+            rc_ledger_none = gr.main([
+                "record-pr-review", "--session-db", str(db), "--review-id", REV1_ID,
+                "--repo", REPO, "--pr", str(PR_NUM), "--head-sha", HEAD_SHA,
+                "--reviewer-slot", "reviewer_1", "--prompt-file", str(p_tmp), "--reply-file", str(r_tmp),
+            ])
+            self.assertEqual(rc_ledger_none, 1)
 
             # 2) Thin compatibility facade (used by vm43-ops svc-gemini-receipts without strict_verdict_fn)
             #    MUST reject fenced code block forged APPROVE, and accept a legitimate receipt.

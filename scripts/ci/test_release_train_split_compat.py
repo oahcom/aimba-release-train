@@ -75,6 +75,9 @@ class ReleaseTrainSplitCompatTest(unittest.TestCase):
 
         stems = {Path(n).stem for n in wave1a}
         edges: dict[str, set[str]] = {s: set() for s in stems}
+        dynamic_edges: dict[str, set[str]] = {s: set() for s in stems}
+        def _const_strings(node: ast.AST) -> list[str]:
+            return [sub.value for sub in ast.walk(node) if isinstance(sub, ast.Constant) and isinstance(sub.value, str)]
         for name in wave1a:
             src = Path(name).stem
             tree = ast.parse((CI_DIR / name).read_text(encoding="utf-8"))
@@ -88,9 +91,22 @@ class ReleaseTrainSplitCompatTest(unittest.TestCase):
                     dst = node.module.split(".")[-1]
                     if dst in stems and dst != src:
                         edges[src].add(dst)
+                elif isinstance(node, ast.Call):
+                    fn = node.func
+                    is_dyn = (
+                        (isinstance(fn, ast.Name) and fn.id == "__import__")
+                        or (isinstance(fn, ast.Attribute) and fn.attr == "import_module")
+                    )
+                    if is_dyn:
+                        for text in _const_strings(node):
+                            for cand in stems:
+                                if cand != src and cand in text:
+                                    dynamic_edges[src].add(cand)
+                                    edges[src].add(cand)
 
         # Strict unidirectional DAG: publish_review_evidence -> release_train_evidence -> release_train_receipt_ledger
         self.assertEqual(edges["release_train_receipt_ledger"], set(), f"Reverse edge from ledger: {edges}")
+        self.assertEqual(dynamic_edges["release_train_receipt_ledger"], set(), f"Dynamic reverse import from ledger: {dynamic_edges}")
         self.assertFalse(
             "publish_review_evidence" in edges["release_train_evidence"],
             f"Reverse edge from evidence to publish: {edges}",

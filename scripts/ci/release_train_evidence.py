@@ -350,56 +350,64 @@ def verify_review_evidence(
     first_failure = unknown_failure = None
     deadline = (time.monotonic() + float(timeout)) if timeout is not None else None
     norm_base, can_inherit = str(base_sha or "").strip().lower(), repo_root is not None and bool(str(base_sha or "").strip())
+    def _eval_marker(obj: Mapping[str, Any]) -> Tuple[str, Optional[str]]:
+        ev_sha, verdict = _ev_str(obj, "head_sha", strip=False), _ev_str(obj, "verdict").upper()
+        worker, rev1, rev2 = (_ev_str(obj, k) for k in ("worker_session", "reviewer_1", "reviewer_2"))
+        if not is_valid_evidence_sha(ev_sha):
+            return "fail", f"invalid or too-short evidence head_sha {ev_sha!r} (minimum 12 hex chars required)"
+        if evidence_sha_matches(head_sha, ev_sha):
+            verify_sha = head_sha
+        else:
+            if not can_inherit:
+                return "skip", None
+            inh_kw: Dict[str, Any] = {}
+            if deadline is not None:
+                if (rem := deadline - time.monotonic()) <= 0.0:
+                    return "unknown", "git_fingerprint_unknown: timeout budget exhausted before evidence inheritance check"
+                inh_kw["timeout"] = rem
+            inh_state, inh_reason = check_pr_evidence_inheritance(repo_root, base_sha=norm_base, head_sha=head_sha, evidence_head=ev_sha, pr_number=pr_number, **inh_kw)
+            if inh_state == "unknown":
+                return "unknown", f"git_fingerprint_unknown: {inh_reason}"
+            if inh_state != "matched":
+                return "skip", None
+            verify_sha = ev_sha
+        if verdict != "APPROVE_2X":
+            return "fail", f"review verdict is {verdict!r}, expected APPROVE_2X"
+        if not all((worker, rev1, rev2)):
+            return "fail", "missing worker_session, reviewer_1, or reviewer_2"
+        if len({worker.lower(), rev1.lower(), rev2.lower()}) != 3:
+            return "fail", "worker_session, reviewer_1, and reviewer_2 must all be distinct"
+        norm_p, prov1, prov2, prov_err = resolve_reviewer_providers(obj.get("review_provider"), obj.get("reviewer_1_provider"), obj.get("reviewer_2_provider"))
+        if norm_p is None:
+            return "fail", prov_err
+        eff_ver = required_ver
+        if is_gemini_review_provider(prov1) or is_gemini_review_provider(prov2):
+            ok_ids, id_err, _ = validate_session_ids(worker, rev1, rev2, review_provider=norm_p, reviewer_1_provider=prov1, reviewer_2_provider=prov2)
+            if not ok_ids:
+                return "fail", id_err
+            eff_ver = max(required_ver, EVIDENCE_SCHEMA_V2)
+        ok_schema, schema_err = validate_schema_version_and_v2_fields(obj, verify_sha, eff_ver, strict_verdict_fn=parse_strict_final_verdict)
+        if not ok_schema:
+            return "fail", schema_err
+        if session_verifier is not None:
+            ev_payload = build_session_verifier_evidence(
+                obj, worker=worker, rev1=rev1, rev2=rev2, pr_number=pr_number,
+                repo=repo, sup_shas=(), integration_commit_sha=integration_commit_sha,
+            )
+            ok_s, s_reason = session_verifier(ev_payload, verify_sha)
+            if not ok_s:
+                return "fail", f"provenance failed: {s_reason}"
+        return "ok", None
     for body in reversed(comments or []):
         for _, obj in iter_review_evidence_markers(body or "", pattern=REVIEW_EVIDENCE_RE):
-            ev_sha, verdict = _ev_str(obj, "head_sha", strip=False), _ev_str(obj, "verdict").upper()
-            worker, rev1, rev2 = (_ev_str(obj, k) for k in ("worker_session", "reviewer_1", "reviewer_2"))
-            if not is_valid_evidence_sha(ev_sha):
-                first_failure = first_failure or f"invalid or too-short evidence head_sha {ev_sha!r} (minimum 12 hex chars required)"; continue
-            if evidence_sha_matches(head_sha, ev_sha):
-                verify_sha = head_sha
-            else:
-                if not can_inherit:
-                    continue
-                inh_kw: Dict[str, Any] = {}
-                if deadline is not None:
-                    if (rem := deadline - time.monotonic()) <= 0.0:
-                        unknown_failure = unknown_failure or "git_fingerprint_unknown: timeout budget exhausted before evidence inheritance check"; continue
-                    inh_kw["timeout"] = rem
-                inh_state, inh_reason = check_pr_evidence_inheritance(repo_root, base_sha=norm_base, head_sha=head_sha, evidence_head=ev_sha, pr_number=pr_number, **inh_kw)
-                if inh_state == "unknown":
-                    unknown_failure = unknown_failure or f"git_fingerprint_unknown: {inh_reason}"; continue
-                if inh_state != "matched":
-                    continue
-                verify_sha = ev_sha
-            if verdict != "APPROVE_2X":
-                first_failure = first_failure or f"review verdict is {verdict!r}, expected APPROVE_2X"; continue
-            if not all((worker, rev1, rev2)):
-                first_failure = first_failure or "missing worker_session, reviewer_1, or reviewer_2"; continue
-            if len({worker.lower(), rev1.lower(), rev2.lower()}) != 3:
-                first_failure = first_failure or "worker_session, reviewer_1, and reviewer_2 must all be distinct"; continue
-            norm_p, prov1, prov2, prov_err = resolve_reviewer_providers(obj.get("review_provider"), obj.get("reviewer_1_provider"), obj.get("reviewer_2_provider"))
-            if norm_p is None:
-                first_failure = first_failure or prov_err; continue
-            eff_ver = required_ver
-            if is_gemini_review_provider(prov1) or is_gemini_review_provider(prov2):
-                ok_ids, id_err, _ = validate_session_ids(worker, rev1, rev2, review_provider=norm_p, reviewer_1_provider=prov1, reviewer_2_provider=prov2)
-                if not ok_ids:
-                    first_failure = first_failure or id_err; continue
-                eff_ver = max(required_ver, EVIDENCE_SCHEMA_V2)
-            ok_schema, schema_err = validate_schema_version_and_v2_fields(obj, verify_sha, eff_ver, strict_verdict_fn=parse_strict_final_verdict)
-            if not ok_schema:
-                first_failure = first_failure or schema_err; continue
-            if session_verifier is not None:
-                ev_payload = build_session_verifier_evidence(
-                    obj, worker=worker, rev1=rev1, rev2=rev2, pr_number=pr_number,
-                    repo=repo, sup_shas=(), integration_commit_sha=integration_commit_sha,
-                )
-                ok_s, s_reason = session_verifier(ev_payload, verify_sha)
-                if not ok_s:
-                    first_failure = first_failure or f"provenance failed: {s_reason}"; continue
-            _set_marker(verified_marker_out, obj)
-            return True, "ok"
+            kind, msg = _eval_marker(obj)
+            if kind == "ok":
+                _set_marker(verified_marker_out, obj)
+                return True, "ok"
+            if kind == "unknown" and unknown_failure is None:
+                unknown_failure = msg
+            elif kind == "fail" and first_failure is None:
+                first_failure = msg
     return (False, unknown_failure) if unknown_failure is not None else (False, first_failure or f"missing valid AIMBA_REVIEW_EVIDENCE for head {head_sha[:12]}")
 
 def _git(repo_dir: str, *args: str) -> subprocess.CompletedProcess[str]:
@@ -529,7 +537,8 @@ def _verify_rebased_candidate(
         if HEX40_RE.fullmatch(tl[0].strip().lower()) and tl[0].strip().lower() == target_tree:
             if verified_marker_out is not None and not local_marker:
                 for _, parsed in iter_review_evidence_markers(marker, pattern=_MULTILINE_MARKER_RE):
-                    local_marker.update(parsed); break
+                    local_marker.update(parsed)
+                    break
             _set_marker(verified_marker_out, local_marker)
             return True, "verified_via=rebase_tree_equivalence"
         return False, "rebase tree mismatch: reviewed changes do not reproduce the integrated commit tree"
@@ -570,10 +579,12 @@ def verify_rebased_review_evidence(
         for raw, marker in iter_review_evidence_markers(_comment_body(comment), pattern=_MULTILINE_MARKER_RE):
             raw_sha, seen = str(marker.get("head_sha") or ""), set()
             if is_valid_evidence_sha(raw_sha):
-                cands.append((raw, raw_sha)); seen.add(raw_sha.lower())
+                cands.append((raw, raw_sha))
+                seen.add(raw_sha.lower())
             for k in ("tree_identical_rebase_from", "tree_identical_merge_from"):
                 if isinstance(p := marker.get(k), str) and HEX40_RE.fullmatch(p) and p.lower() not in seen:
-                    cands.append((format_review_evidence_marker({**marker, "head_sha": p.lower()}), p.lower())); seen.add(p.lower())
+                    cands.append((format_review_evidence_marker({**marker, "head_sha": p.lower()}), p.lower()))
+                    seen.add(p.lower())
     head_failure = str(reason or "") if any(evidence_sha_matches(str(head_sha or ""), s, case_insensitive=True) for _, s in cands) else ""
     for marker, raw_sha in cands:
         rebased_marker: dict[str, Any] = {}

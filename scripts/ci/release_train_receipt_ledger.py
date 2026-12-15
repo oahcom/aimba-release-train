@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Fail-Closed HA Gemini bridge dispatch, immutable receipt ledger, and SQLite provenance primitives."""
 from __future__ import annotations
-import argparse, hashlib, hmac, importlib, inspect, ipaddress, json, math, os, random, re, socket, sqlite3, stat, sys, threading, time, urllib.error, urllib.parse, urllib.request, uuid
+import argparse, hashlib, hmac, inspect, ipaddress, json, math, os, random, re, socket, sqlite3, stat, sys, threading, time, urllib.error, urllib.parse, urllib.request, uuid
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
@@ -78,7 +78,9 @@ def resolve_reviewer_providers(
     if norm_g is None: return None, None, None, g_err
     out: List[str] = []
     for field, raw_val in (("reviewer_1_provider", reviewer_1_provider), ("reviewer_2_provider", reviewer_2_provider)):
-        if raw_val is None: out.append(norm_g); continue
+        if raw_val is None:
+            out.append(norm_g)
+            continue
         norm_s, s_err = normalize_review_provider(raw_val)
         if norm_s is None: return None, None, None, s_err.replace("review_provider", field)
         out.append(norm_s)
@@ -106,8 +108,11 @@ def validate_session_ids(
 def _readonly_sqlite_authorizer(action: int, *_args: Any) -> int: return sqlite3.SQLITE_OK if action in _RO_SQLITE_ACTIONS else sqlite3.SQLITE_DENY
 def open_readonly_sqlite(db_path: Path, *, timeout: float = 5.0) -> sqlite3.Connection:
     con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=timeout)
-    try: con.set_authorizer(_readonly_sqlite_authorizer)
-    except Exception: con.close(); raise
+    try:
+        con.set_authorizer(_readonly_sqlite_authorizer)
+    except Exception:
+        con.close()
+        raise
     return con
 def owner_prompt_matches(prompt_text: str, expected_owner: str) -> bool:
     if not (oid := (expected_owner or "").strip().upper()): return False
@@ -187,11 +192,7 @@ def _resolve_verified_raw_reply(
         return inline_reply, "inline_evidence"
     return None, f"{role} {sid} missing verifiable raw reply text for reply_sha256 {expected_sha256[:12]}"
 def _text_hints_sha(lowered: str, sha_lower: str) -> bool:
-    return (
-        sha_lower in lowered
-        or (len(sha_lower) >= 12 and sha_lower[:12] in lowered)
-        or any(sha_lower.startswith(h) for h in re.findall(r"\b[0-9a-f]{7,39}\b", lowered))
-    )
+    return sha_lower in lowered or (len(sha_lower) >= 12 and sha_lower[:12] in lowered) or any(sha_lower.startswith(h) for h in re.findall(r"\b[0-9a-f]{7,39}\b", lowered))
 def _valid_row_bound_to_owner(obj: Mapping[str, Any], oid: str, sha: str) -> bool:
     pt, ro = str(obj.get("prompt") or ""), obj.get("owner")
     owners = {(m.group(1) or m.group(2)).upper() for m in _PROMPT_EXPLICIT_OWNER_RE.finditer(pt)}
@@ -229,9 +230,8 @@ def _parse_durable_owner_reply(
     if reply_text is None:
         return None, None, src_or_err
     real, parse_reason = ra.parse_owner_approval(
-        reply_text, expected_owner=expected_owner, expected_sha=release_sha,
-        expected_session_id=sid, require_expected_session_id=True,
-        require_eleven_questions=prompt_requires_eleven_questions(prompt_text),
+        reply_text, expected_owner=expected_owner, expected_sha=release_sha, expected_session_id=sid,
+        require_expected_session_id=True, require_eleven_questions=prompt_requires_eleven_questions(prompt_text),
     )
     return (real, reply_text, "ok") if real is not None else (None, None, f"owner session {sid} real reply approval parse failed: {parse_reason}")
 
@@ -297,11 +297,9 @@ def find_verified_owner_session_in_sqlite(
     try:
         with closing(open_readonly_sqlite(db_path)) as con:
             q_owner = (
-                "SELECT rowid, operation, conversation_id, status, arguments_json, result_json "
-                "FROM chatgpt_jobs WHERE operation IN ('session.send', 'session.create') "
-                "AND arguments_json IS NOT NULL AND arguments_json != '' "
-                "AND (instr(lower(CAST(arguments_json AS TEXT)), ?) > 0 "
-                "OR instr(lower(CAST(arguments_json AS TEXT)), 'owner') > 0 "
+                "SELECT rowid, operation, conversation_id, status, arguments_json, result_json FROM chatgpt_jobs "
+                "WHERE operation IN ('session.send', 'session.create') AND arguments_json IS NOT NULL AND arguments_json != '' "
+                "AND (instr(lower(CAST(arguments_json AS TEXT)), ?) > 0 OR instr(lower(CAST(arguments_json AS TEXT)), 'owner') > 0 "
                 "OR instr(CAST(arguments_json AS TEXT), char(92) || 'u') > 0) ORDER BY rowid DESC"
             )
             cur = con.execute(q_owner, (release_sha[:7].lower(),))
@@ -354,7 +352,8 @@ def parse_gemini_bridge_urls(env: Mapping[str, str]) -> List[str]:
         if u.scheme != "http" or not _is_loopback_host(u.hostname) or not u.port or u.path not in ("", "/") or u.query or u.fragment or u.username or u.password:
             raise RuntimeError(f"Fail-Closed: Gemini bridge URL must be loopback http://<host>:<port>: {entry!r}")
         if (norm := f"http://{u.hostname}:{u.port}") not in seen:
-            seen.add(norm); urls.append(norm)
+            seen.add(norm)
+            urls.append(norm)
     return urls
 def resolve_gemini_timeout_ms(env: Mapping[str, str]) -> int:
     raw = (env.get("AIMBA_GEMINI_SEND_TIMEOUT_MS") or env.get("GEMINI_BRIDGE_SEND_TIMEOUT_MS") or str(DEFAULT_GEMINI_TIMEOUT_MS)).strip()
@@ -409,7 +408,8 @@ def _reserve_next_healthy_node(healthy_nodes: Sequence[Mapping[str, Any]], tried
             return None
         best = max(rem, key=lambda x: _score_bridge_node(x, _LOCAL_IN_FLIGHT.get(_node_key_for_info(x), 0)))
         key = _node_key_for_info(best)
-        tried_keys.add(key); _LOCAL_IN_FLIGHT[key] = _LOCAL_IN_FLIGHT.get(key, 0) + 1
+        tried_keys.add(key)
+        _LOCAL_IN_FLIGHT[key] = _LOCAL_IN_FLIGHT.get(key, 0) + 1
         return str(best["url"]), key
 def _release_node_slot(node_key: str) -> None:
     with _BRIDGE_LOCK:
@@ -464,7 +464,8 @@ def post_gemini_bridge_send(
         with _no_proxy_opener().open(req, timeout=eff_to) as resp:
             status, raw = getattr(resp, "status", 200), _read_response_with_deadline(resp, deadline_monotonic=abs_dl, clock_fn=clock_fn).decode("utf-8", errors="replace")
     except urllib.error.HTTPError as exc:
-        _read_http_error_body(exc, deadline_monotonic=abs_dl, clock_fn=clock_fn); raise
+        _read_http_error_body(exc, deadline_monotonic=abs_dl, clock_fn=clock_fn)
+        raise
     if status != 200: raise RuntimeError(f"Gemini bridge /send returned HTTP {status}")
     payload = json.loads(raw)
     if not isinstance(payload, dict) or not payload.get("ok") or not str(payload.get("reply") or "").strip():
@@ -474,7 +475,8 @@ def post_gemini_bridge_send(
     return payload
 def receipts_db_path_for(session_db: Path) -> Path: return session_db.parent / RECEIPTS_SUBDIR / RECEIPTS_DB_NAME
 def _write_immutable_archive(archives_dir: Path, session_id: str, reply: str) -> Tuple[str, str, int]:
-    archives_dir.mkdir(parents=True, exist_ok=True); os.chmod(archives_dir, 0o700)
+    archives_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(archives_dir, 0o700)
     raw, final_name, tmp_name = reply.encode("utf-8"), f"reply-{session_id}.md", f".reply-{session_id}.{uuid.uuid4().hex}.tmp"
     dir_fd = os.open(str(archives_dir), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
     try:
@@ -506,7 +508,8 @@ def _init_receipts_db(db_file: Path) -> sqlite3.Connection:
         try:
             con.execute("PRAGMA busy_timeout=15000")
             if not already_ready:
-                _ensure_private_mode(db_file, 0o600); con.execute("PRAGMA journal_mode=WAL")
+                _ensure_private_mode(db_file, 0o600)
+                con.execute("PRAGMA journal_mode=WAL")
                 for ddl in (
                     "CREATE TABLE IF NOT EXISTS gemini_owner_receipts (session_id TEXT PRIMARY KEY NOT NULL, prompt_text TEXT NOT NULL, "
                     "prompt_sha256 TEXT NOT NULL, reply_sha256 TEXT NOT NULL, archive_path TEXT NOT NULL, archive_sha256 TEXT NOT NULL, "
@@ -524,9 +527,12 @@ def _init_receipts_db(db_file: Path) -> sqlite3.Connection:
                     "BEGIN SELECT RAISE(ABORT, 'gemini pr review receipt cannot be deleted'); END",
                 ):
                     con.execute(ddl)
-                con.commit(); _ensure_private_mode(db_file, 0o600); _INITIALIZED_RECEIPTS_DBS.add((resolved, db_file.lstat().st_ino))
+                con.commit()
+                _ensure_private_mode(db_file, 0o600)
+                _INITIALIZED_RECEIPTS_DBS.add((resolved, db_file.lstat().st_ino))
         except Exception:
-            con.close(); raise
+            con.close()
+            raise
         return con
 def _build_send_kwargs(send_fn: Callable[..., Any], prompt: str, model: str, mode: str, timeout_ms: int, rem_ms: int, deadline: float, clock_fn: Callable[[], float]) -> Dict[str, Any]:
     kw: Dict[str, Any] = {"prompt": prompt, "model": model, "mode": mode, "timeout_ms": min(timeout_ms, rem_ms)}
@@ -554,18 +560,26 @@ def dispatch_gemini_bridge_with_receipt(
     chosen, payload, reply, errors, tried_keys, busy_round, round_attempts, round_all_busy = "", None, "", [], set(), 0, 0, True
     while True:
         if abort_event is not None and abort_event.is_set(): raise InterruptedError("stop requested during Gemini bridge dispatch")
-        if (rem_ms := int((deadline - clock_fn()) * 1000.0)) < 5_000: errors.append(budget_msg); break
+        if (rem_ms := int((deadline - clock_fn()) * 1000.0)) < 5_000:
+            errors.append(budget_msg)
+            break
         if (reserved := _reserve_next_healthy_node(healthy_nodes, tried_keys)) is None:
             if not (round_attempts > 0 and round_all_busy and busy_round < busy_retries): break
-            if (rem_sec := deadline - clock_fn()) <= 5.0: errors.append(budget_msg); break
+            if (rem_sec := deadline - clock_fn()) <= 5.0:
+                errors.append(budget_msg)
+                break
             sleep_sec = min(backoff_base * (busy_round + 1) * max(0.5, min(1.5, float(jitter_fn(0.75, 1.25)))), max(0.0, rem_sec - 5.0)) if backoff_base > 0.0 else 0.0
             busy_round += 1
             if abort_event is not None and abort_event.is_set(): raise InterruptedError("stop requested before Gemini bridge 503 backoff")
             if sleep_sec > 0.0:
                 if abort_event is not None and abort_event.wait(timeout=sleep_sec): raise InterruptedError("stop requested during Gemini bridge 503 backoff")
                 if abort_event is None: sleep_fn(sleep_sec)
-            if (deadline - clock_fn()) <= 5.0: errors.append(budget_msg); break
-            tried_keys.clear(); round_attempts, round_all_busy = 0, True; continue
+            if (deadline - clock_fn()) <= 5.0:
+                errors.append(budget_msg)
+                break
+            tried_keys.clear()
+            round_attempts, round_all_busy = 0, True
+            continue
         candidate_url, node_key = reserved
         try:
             try:
@@ -581,19 +595,18 @@ def dispatch_gemini_bridge_with_receipt(
                         or (isinstance(exc, urllib.error.HTTPError) and exc.code == 504)
                         or _TIMEOUT_TEXT_RE.search(f"{exc}\n{err_body}") is not None
                     )
-                    prefix = (
-                        f"Gemini bridge request timeout on {candidate_url} (aborted failover to prevent duplicate submission): "
-                        if is_to
-                        else f"Gemini bridge non-failover error on {candidate_url}: "
-                    )
-                    raise RuntimeError(f"{prefix}{type(exc).__name__}: {detail}") from exc
-                round_attempts += 1; round_all_busy = round_all_busy and _is_gemini_clients_busy_error(exc)
-                errors.append(f"{candidate_url}: {type(exc).__name__}: {detail}"); continue
+                    msg = f"request timeout on {candidate_url} (aborted failover to prevent duplicate submission)" if is_to else f"non-failover error on {candidate_url}"
+                    raise RuntimeError(f"Gemini bridge {msg}: {type(exc).__name__}: {detail}") from exc
+                round_attempts, round_all_busy = round_attempts + 1, round_all_busy and _is_gemini_clients_busy_error(exc)
+                errors.append(f"{candidate_url}: {type(exc).__name__}: {detail}")
+                continue
             cand_reply = str(cand_payload["reply"])
             if (bad := detect_transient_gemini_bridge_reply(cand_reply, prompt=prompt, expected_session_id=session_id)) is not None:
                 round_attempts, round_all_busy = round_attempts + 1, False
-                errors.append(f"{candidate_url}: {bad}"); continue
-            chosen, payload, reply = candidate_url, cand_payload, cand_reply; break
+                errors.append(f"{candidate_url}: {bad}")
+                continue
+            chosen, payload, reply = candidate_url, cand_payload, cand_reply
+            break
         finally:
             _release_node_slot(node_key)
     if payload is None:
@@ -641,25 +654,20 @@ def _read_verified_archive(r_db: Path, archive_path: str, expected_sha: str, exp
         ap = Path(archive_path).resolve(strict=True)
         ap.relative_to((r_db.parent / ARCHIVES_DIR_NAME).resolve(strict=True))
         st = ap.stat()
-        if st.st_uid != expected_uid or (stat.S_IMODE(st.st_mode) & 0o077) != 0:
-            return None, "gemini archive ownership/mode violates private boundary"
+        if st.st_uid != expected_uid or (stat.S_IMODE(st.st_mode) & 0o077) != 0: return None, "gemini archive ownership/mode violates private boundary"
         raw = ap.read_bytes()
-    except Exception as exc:
-        return None, f"gemini archive unavailable: {exc}"
+    except Exception as exc: return None, f"gemini archive unavailable: {exc}"
     return (raw.decode("utf-8", errors="replace"), "gemini_archive") if hashlib.sha256(raw).hexdigest() == expected_sha else (None, "gemini archive SHA256 tampered")
 def _parse_verified_owner_archive(
     r_db: Path, sid: str, release_sha: str, expected_owner: str, prompt_text: str,
     reply_sha: str, archive_path: str, archive_sha: str, base_uid: int,
 ) -> Tuple[Optional[ra.OwnerApproval], str]:
-    if not reply_sha or reply_sha != archive_sha:
-        return None, f"gemini owner session {sid} reply/archive SHA256 mismatch"
+    if not reply_sha or reply_sha != archive_sha: return None, f"gemini owner session {sid} reply/archive SHA256 mismatch"
     reply_text, src_or_err = _read_verified_archive(r_db, archive_path, reply_sha, base_uid)
-    if reply_text is None:
-        return None, src_or_err
+    if reply_text is None: return None, src_or_err
     real, parse_reason = ra.parse_owner_approval(
-        reply_text, expected_owner=expected_owner, expected_sha=release_sha,
-        expected_session_id=sid, require_expected_session_id=True,
-        require_eleven_questions=prompt_requires_eleven_questions(prompt_text),
+        reply_text, expected_owner=expected_owner, expected_sha=release_sha, expected_session_id=sid,
+        require_expected_session_id=True, require_eleven_questions=prompt_requires_eleven_questions(prompt_text),
     )
     return (real, "ok") if real is not None else (None, f"gemini owner session {sid} approval parse failed: {parse_reason}")
 def verify_gemini_owner_session_in_receipts(
@@ -673,10 +681,8 @@ def verify_gemini_owner_session_in_receipts(
     try:
         with closing(open_readonly_sqlite(r_db)) as con:
             row = con.execute("SELECT prompt_text,prompt_sha256,reply_sha256,archive_path,archive_sha256 FROM gemini_owner_receipts WHERE session_id=?", (session_id,)).fetchone()
-    except sqlite3.Error as exc:
-        return False, f"gemini receipts DB read error: {exc}"
-    if row is None:
-        return False, f"owner session {session_id} not found in gemini receipts"
+    except sqlite3.Error as exc: return False, f"gemini receipts DB read error: {exc}"
+    if row is None: return False, f"owner session {session_id} not found in gemini receipts"
     prompt_text, prompt_sha, reply_sha, archive_path, archive_sha = row
     if release_sha not in prompt_text or not owner_prompt_matcher(prompt_text, expected_owner):
         return False, f"gemini owner session {session_id} prompt not bound to Owner {expected_owner} / {release_sha[:12]}"
@@ -738,7 +744,8 @@ def load_gemini_receipt_hmac_key(hmac_key_file: Optional[Path] = None) -> Tuple[
             return None, f"gemini receipt HMAC key file {key_path} exceeds maximum size ({_MAX_HMAC_KEY_FILE_BYTES} bytes)"
         chunks, total, limit = [], 0, _MAX_HMAC_KEY_FILE_BYTES + 1
         while total < limit and (chunk := os.read(fd, limit - total)):
-            chunks.append(chunk); total += len(chunk)
+            chunks.append(chunk)
+            total += len(chunk)
         if total > _MAX_HMAC_KEY_FILE_BYTES:
             return None, f"gemini receipt HMAC key file {key_path} exceeds maximum size ({_MAX_HMAC_KEY_FILE_BYTES} bytes)"
     except OSError as exc: return None, f"gemini receipt HMAC key read error at {key_path}: {exc}"
@@ -851,15 +858,11 @@ def verify_review_sessions_with_providers(
         if con is not None: con.close()
     return True, "ok"
 def _validate_pr_target(repo: Optional[str], pr_number: Optional[int], head_sha: str, integration_commit_sha: Optional[str]) -> Tuple[Optional[Tuple[str, int, str, Optional[str]]], str]:
-    if not (clean_repo := validate_repo_slug(repo)):
-        return None, f"invalid repository {repo!r} (expected owner/name)"
-    if isinstance(pr_number, bool) or not isinstance(pr_number, int) or pr_number <= 0:
-        return None, f"pr_number must be a positive integer, got {pr_number!r}"
-    if not HEX40_RE.fullmatch(clean_head := str(head_sha or "").strip().lower()):
-        return None, f"head_sha must be a 40-char hex SHA, got {head_sha!r}"
+    if not (clean_repo := validate_repo_slug(repo)): return None, f"invalid repository {repo!r} (expected owner/name)"
+    if isinstance(pr_number, bool) or not isinstance(pr_number, int) or pr_number <= 0: return None, f"pr_number must be a positive integer, got {pr_number!r}"
+    if not HEX40_RE.fullmatch(clean_head := str(head_sha or "").strip().lower()): return None, f"head_sha must be a 40-char hex SHA, got {head_sha!r}"
     clean_int = (str(integration_commit_sha).strip().lower() if isinstance(integration_commit_sha, str) else "") if integration_commit_sha is not None else None
-    if clean_int is not None and not HEX40_RE.fullmatch(clean_int):
-        return None, f"integration_commit_sha must be a 40-char hex SHA, got {integration_commit_sha!r}"
+    if clean_int is not None and not HEX40_RE.fullmatch(clean_int): return None, f"integration_commit_sha must be a 40-char hex SHA, got {integration_commit_sha!r}"
     return (clean_repo, pr_number, clean_head, clean_int), "ok"
 def _prompt_binds_sha(prompt: str, clean_head: str, clean_int: Optional[str]) -> bool: return clean_head in prompt.lower() or (clean_int is not None and clean_int in prompt.lower())
 
@@ -970,9 +973,9 @@ def main(
     ):
         rec.add_argument(flag, **kw)
     args = parser.parse_args(argv)
-    if strict_verdict_fn is None:
-        ev_mod = importlib.import_module(f"{__package__}.release_train_evidence" if __package__ else "release_train_evidence")
-        strict_verdict_fn = ev_mod.parse_strict_final_verdict
+    if strict_verdict_fn is None or not callable(strict_verdict_fn):
+        print("ERROR: strict_verdict_fn is required (Fail-Closed; use release_train_gemini_pr_receipts CLI)", file=sys.stderr)
+        return 1
     try:
         res = record_gemini_pr_review_receipt(
             session_db=Path(args.session_db), review_id=args.review_id, repo=args.repo, pr_number=args.pr_number,
@@ -983,8 +986,10 @@ def main(
             hmac_key_file=Path(args.hmac_key_file) if args.hmac_key_file else None,
         )
     except (OSError, ValueError, sqlite3.Error) as exc:
-        print(f"ERROR: {exc}", file=sys.stderr); return 1
-    print(json.dumps(res, ensure_ascii=False)); return 0
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps(res, ensure_ascii=False))
+    return 0
 
 if __name__ == "__main__":
     raise SystemExit(main())
