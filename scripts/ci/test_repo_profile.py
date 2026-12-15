@@ -153,3 +153,15 @@ def test_rejects_duplicate_repo_and_state_collisions(tmp_path: Path) -> None:
     _write(d_repo / "b.json", _sample("OAHCOM/Repo-A", enabled=False))
     with pytest.raises(RepoProfileError, match="duplicate repo profile"):
         load_all_repo_profiles(d_repo)
+
+
+def test_rejects_watchdog_state_collision_and_empty_inline_checks(tmp_path: Path) -> None:
+    p1, p2 = _sample("oahcom/repo-a", enabled=True), _sample("oahcom/repo-b", enabled=False)
+    p2["branch_protection"]["watchdog_enabled"], p2["state_isolation"]["lock_file"] = True, p1["state_isolation"]["lock_file"]
+    d = tmp_path / "w"; d.mkdir(); _write(d / "a.json", p1); _write(d / "b.json", p2)
+    with pytest.raises(RepoProfileError, match="state_isolation.lock_file collision"): load_all_repo_profiles(d)
+    for en, lm in ((True, False), (False, True)):
+        b = _sample("oahcom/repo-e", enabled=en); b["branch_protection"]["lock_main"], b["required_ci"]["checks"] = lm, []
+        with pytest.raises(RepoProfileError, match="required_ci.checks"): validate_repo_profile_dict(b)
+    ok = _sample("oahcom/repo-off", enabled=False); ok["branch_protection"]["lock_main"], ok["required_ci"]["checks"] = False, []
+    assert validate_repo_profile_dict(ok).required_ci.checks == ()
