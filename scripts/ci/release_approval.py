@@ -90,8 +90,7 @@ try:
     )
     from scripts.ci._release_approval_config import (
         _GLOBAL_CONTRACT_V2_FALLBACK, _OWNER_AI_REF_RE, _OWNER_AK_REF_RE, _RELEASE_APPROVAL_BAN_RE,
-        _STALE_AI_APPROVAL_RE, _build_owner_prompt_header_block, _build_owner_prompt_mode_blocks,
-        _build_owner_prompt_stage_label, _contains_release_approval_ban, _is_stale_ai_only_global_contract,
+        _STALE_AI_APPROVAL_RE, _contains_release_approval_ban, _is_stale_ai_only_global_contract,
         _validate_release_owners_config, _validate_repo_relative_path,
     )
 except ImportError:
@@ -117,8 +116,7 @@ except ImportError:
     )
     from _release_approval_config import (  # type: ignore[no-redef]
         _GLOBAL_CONTRACT_V2_FALLBACK, _OWNER_AI_REF_RE, _OWNER_AK_REF_RE, _RELEASE_APPROVAL_BAN_RE,
-        _STALE_AI_APPROVAL_RE, _build_owner_prompt_header_block, _build_owner_prompt_mode_blocks,
-        _build_owner_prompt_stage_label, _contains_release_approval_ban, _is_stale_ai_only_global_contract,
+        _STALE_AI_APPROVAL_RE, _contains_release_approval_ban, _is_stale_ai_only_global_contract,
         _validate_release_owners_config, _validate_repo_relative_path,
     )
 
@@ -216,7 +214,6 @@ def build_owner_review_prompt(
     deadline_monotonic: float | None = None,
     clock_fn: Callable[[], float] = time.monotonic,
     pr_candidate_mode: bool = False,
-    total_batch_pr_count: int | None = None,
 ) -> str:
     """Build a self-contained cold-start ChatGPT prompt prepending Global Contract v2 and the owner baseline prompt.
 
@@ -273,7 +270,18 @@ def build_owner_review_prompt(
 
     role = spec["role"]
     is_chief = bool(spec.get("is_chief_owner"))
-    stage_label = _build_owner_prompt_stage_label(owner_id, is_chief=is_chief, pr_candidate_mode=pr_candidate_mode)
+    if pr_candidate_mode:
+        stage_label = (
+            "FINAL CHIEF RELEASE OWNER SIGN-OFF (Stage 2 — Single-PR Pre-Merge Owner Gate)"
+            if is_chief
+            else f"MODULE OWNER RELEASE GATE — Owner {owner_id} (Stage 1 — Single-PR Pre-Merge Owner Gate)"
+        )
+    else:
+        stage_label = (
+            "FINAL CHIEF RELEASE OWNER SIGN-OFF (Stage 2)"
+            if is_chief
+            else f"MODULE OWNER RELEASE GATE — Owner {owner_id} (Stage 1)"
+        )
 
     prior_block = _build_stage1_prior_approvals_block(prior_module_approvals)
 
@@ -303,14 +311,28 @@ def build_owner_review_prompt(
     if scope_result is not None and scope_result.cross_module_overview:
         files_preview = f"{scope_result.cross_module_overview}\n{files_preview}"
 
-    baseline_only_block, partial_batch_block = _build_owner_prompt_mode_blocks(
-        baseline_only=baseline_only,
-        partial_batch=partial_batch,
-        release_branch=release_branch,
-        release_sha=release_sha,
-        source_release_branch=source_release_branch,
-        sanitize_path_fn=sanitize_path_for_prompt,
-    )
+    baseline_only_block = ""
+    if baseline_only and not partial_batch:
+        baseline_only_block = (
+            "## Baseline-Only Review Mode (0 New Candidate PRs)\n"
+            "- All newly queued candidate PRs have been ejected; `release_sha` equals the already-integrated baseline only.\n"
+            "- Apply the same Owner review standards without lowering defect or risk thresholds.\n"
+            "- If the already-integrated baseline has no real defect or material unverified risk, output `verdict: APPROVE` with `rejected_prs: none`.\n"
+            "- If an already-integrated baseline PR has a real defect, output `verdict: REJECT` and cite the exact offending positive PR number(s) from `Included PRs` in `rejected_prs` (which isolates only the offending PR(s) and git-conflicting dependents from this promotion replay without rewriting the integration branch, allowing unrelated passing PRs to promote cleanly).\n"
+            "- NEVER output `verdict: REJECT` with `rejected_prs: none` or `[]`; that is an invalid Fail-Closed contract violation.\n\n"
+        )
+
+    partial_batch_block = ""
+    if partial_batch:
+        src_branch = sanitize_path_for_prompt(str(source_release_branch).strip())
+        partial_batch_block = (
+            "## Prefix Small-Batch Incremental Promotion Mode\n"
+            f"- This run is an authorized prefix small-batch incremental promotion (`--max-commits` / `AIMBA_MAX_COMMITS_PER_BATCH`): `{release_branch}` (`{release_sha}`) is intentionally a strict prefix slice of `{src_branch}`.\n"
+            f"- Review scope is strictly `main..{release_sha}` and the `Included PRs` listed above (`release_sha` is the frozen batch HEAD; `{release_branch}` is the staging branch; `{src_branch}` is the full source integration branch).\n"
+            f"- Do NOT `REJECT` solely because `{src_branch}` contains additional subsequent commits not yet included in this batch or because `{release_branch}` lags the tip of `{src_branch}`.\n"
+            f"- All technical, architectural, security, CI, invariant, and evidence gates on `main..{release_sha}` remain strictly enforced without relaxation.\n"
+            "- If any included PR in this batch has a real defect or material unverified risk, output `verdict: REJECT` and cite the exact offending positive PR number(s) from `Included PRs` in `rejected_prs` (which isolates only the offending PR(s) and git-conflicting dependents so unrelated passing PRs can still promote); NEVER output `verdict: REJECT` with `rejected_prs: none` or `[]`.\n\n"
+        )
 
     effective_scope_fp = domain_scope_fingerprint
     if not is_chief and effective_scope_fp is None and base_sha:
@@ -323,33 +345,46 @@ def build_owner_review_prompt(
             changed_files=changed_files,
             repo=norm_repo,
         )
-    header_block = _build_owner_prompt_header_block(
-        stage_label=stage_label,
-        owner_id=owner_id,
-        role=role,
-        is_chief=is_chief,
-        norm_repo=norm_repo,
-        release_branch=release_branch,
-        release_sha=release_sha,
-        base_sha=base_sha,
-        effective_scope_fp=effective_scope_fp,
-        pr_numbers=pr_numbers,
-        pr_list=pr_list,
-        pr_candidate_mode=pr_candidate_mode,
-        total_batch_pr_count=total_batch_pr_count,
-        release_train_context_line=(
-            ""
-            if pr_candidate_mode
-            else _build_release_train_context_line(
-                release_branch=release_branch,
-                pr_numbers=pr_numbers,
-                integrated_pr_numbers=integrated_pr_numbers,
-                baseline_only=baseline_only,
-                partial_batch=partial_batch,
-                source_release_branch=source_release_branch,
+    if pr_candidate_mode:
+        diff_ref = f"`{base_sha}..{release_sha}`" if base_sha else f"PR HEAD `{release_sha}`"
+        pr_context_line = (
+            f"- Release Train Context: Single-PR Pre-Merge Owner Gate — PR {pr_list} is an unmerged `OPEN` "
+            f"PR candidate targeting base branch `{release_branch}`. Inspect strictly the PR diff ({diff_ref}) "
+            f"and bind `release_sha` verbatim to `{release_sha}`; do NOT expect `{release_branch}` to point to "
+            f"`{release_sha}` and do NOT reject because `{release_branch}` has moved ahead.\n\n"
+        )
+        header_block = (
+            f"# {stage_label}\n"
+            f"- Review Mode: Single-PR Pre-Merge Owner Gate (单 PR 合入前预审)\n"
+            f"- Role: Owner {owner_id} — {role}\n"
+            + (f"- Target Repository: `{norm_repo}`\n" if norm_repo else "")
+            + f"- Target Base Branch: `{release_branch}`\n"
+            f"- PR Candidate HEAD SHA (bind `release_sha` verbatim to this PR head commit; this is the unmerged PR branch HEAD, NOT the current tip of `{release_branch}` — do NOT reject because `{release_branch}` has moved ahead): `{release_sha}`\n"
+            + (f"- Exact Diff Range (`base..head`): `{base_sha}..{release_sha}`\n" if base_sha else "")
+            + (
+                f"- Domain Scope Fingerprint (`base..head`): `{effective_scope_fp}`\n"
+                if (not is_chief and effective_scope_fp)
+                else ""
             )
-        ),
-    )
+            + f"- Included PRs: {pr_list}\n\n"
+            + pr_context_line
+        )
+    else:
+        header_block = (
+            f"# {stage_label}\n"
+            f"- Role: Owner {owner_id} — {role}\n"
+            + (f"- Target Repository: `{norm_repo}`\n" if norm_repo else "")
+            + f"- Candidate Branch: `{release_branch}`\n"
+            f"- Candidate HEAD SHA (must match verbatim): `{release_sha}`\n"
+            + (f"- Exact Diff Range (`base..head`): `{base_sha}..{release_sha}`\n" if base_sha else "")
+            + (
+                f"- Domain Scope Fingerprint (`base..head`): `{effective_scope_fp}`\n"
+                if (not is_chief and effective_scope_fp)
+                else ""
+            )
+            + f"- Included PRs: {pr_list}\n\n"
+            + f"{_build_release_train_context_line(release_branch=release_branch, pr_numbers=pr_numbers, integrated_pr_numbers=integrated_pr_numbers, baseline_only=baseline_only, partial_batch=partial_batch, source_release_branch=source_release_branch)}"
+        )
     core_footer_block = (
         f"## Anti-Bias & Independent Verification\n"
         f"- Default stance: skeptical and adversarial; independently review the candidate, NOT a rubber-stamp exercise.\n"
