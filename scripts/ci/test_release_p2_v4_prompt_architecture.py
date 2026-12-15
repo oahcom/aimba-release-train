@@ -2,7 +2,7 @@
 """Regression suite for P2 ART v4 Prompt Architecture & Tri-State Alignment.
 
 Covers:
-  1. Stage 1 (Owner B-K) U-shaped first-screen `<mission>`, Context-Before-Diff,
+  1. Stage 1 (Owner B-K) U-shaped first-screen mission paragraph, Context-Before-Diff,
      On-Demand Read-Only Evidence & Early-Stop protocol, compact tri-state output
      contract, P0 invariant preservation, and preflight/release-train core-spec parity.
   2. Stage 2 (Owner A) physical blind-review stripping of Stage 1 rationales/summaries
@@ -58,11 +58,20 @@ class TestStage1V4PromptArchitecture(unittest.TestCase):
             domain_scoped=True,
             slim_prompt=True,
         )
-        self.assertTrue(prompt.startswith("<mission>\n"))
+        self.assertTrue(prompt.startswith("你是 Owner D"))
         self.assertIn("Owner D", prompt[:220])
-        self.assertIn("</mission>", prompt[:700])
-        self.assertLess(prompt.index("</mission>"), prompt.index("# Stage 1 模块主理人发布门禁 — Owner D"))
-        self.assertIn("<review_protocol>", prompt)
+        self.assertIn("## 候选范围与变更", prompt[:700])
+        self.assertLess(prompt.index("## 候选范围与变更"), prompt.index("## 架构红线与领域职责"))
+        self.assertLess(prompt.index("## 架构红线与领域职责"), prompt.index("## 审查与裁决协议"))
+        self.assertLess(prompt.index("## 审查与裁决协议"), prompt.index("## 输出格式"))
+        self.assertNotIn("# Stage 1 模块主理人发布门禁", prompt)
+        self.assertNotIn("- 审阅角色：", prompt)
+        for forbidden_tag in (
+            "<mission>", "</mission>", "<candidate_and_scope>", "</candidate_and_scope>",
+            "<domain_and_architecture_rules>", "</domain_and_architecture_rules>",
+            "<review_protocol>", "</review_protocol>", "<output_contract>", "</output_contract>",
+        ):
+            self.assertNotIn(forbidden_tag, prompt)
         self.assertIn("Context-Before-Diff", prompt)
         self.assertIn("Early-Stop", prompt)
         self.assertIn("Tri-State Rubric", prompt)
@@ -148,10 +157,19 @@ class TestStage2PhysicalBlindReviewV4(unittest.TestCase):
             domain_scoped=True,
             slim_prompt=True,
         )
-        self.assertTrue(prompt.startswith("<mission>\n"))
+        self.assertTrue(prompt.startswith("你是 Owner A"))
         self.assertIn("物理盲态", prompt[:240])
-        self.assertIn("<review_protocol>", prompt)
-        self.assertIn("物理盲审反锚定与代码意图守卫", prompt)
+        self.assertIn("## 审查与裁决协议", prompt)
+        self.assertIn("物理盲审反锚定与系统风险排查", prompt)
+        self.assertIn("## 输出格式", prompt)
+        self.assertNotIn("# Stage 2 总发布主理人终审", prompt)
+        self.assertNotIn("- 审阅角色：", prompt)
+        for forbidden_tag in (
+            "<mission>", "</mission>", "<candidate_and_scope>", "</candidate_and_scope>",
+            "<domain_and_architecture_rules>", "</domain_and_architecture_rules>",
+            "<review_protocol>", "</review_protocol>", "<output_contract>", "</output_contract>",
+        ):
+            self.assertNotIn(forbidden_tag, prompt)
         self.assertIn("跨模块语义冲突", prompt)
         self.assertIn("状态机耦合与忙态重启脏状态", prompt)
         self.assertIn("架构熵增与双轨补丁", prompt)

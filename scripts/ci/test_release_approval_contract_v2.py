@@ -66,13 +66,13 @@ class ReleaseApprovalContractV2TestCase(unittest.TestCase):
             diff_summary="1 file changed",
         )
         self.assertIn("CHATGPT-GLOBAL-002", prompt_real)
-        self.assertTrue(prompt_real.startswith("<mission>\n"))
+        self.assertTrue(prompt_real.startswith("你是 Owner D"))
         self.assertLess(
-            prompt_real.index("</mission>"),
+            prompt_real.index("## 候选范围与变更"),
             prompt_real.index("CHATGPT-GLOBAL-002"),
         )
         self.assertLess(
-            prompt_real.index("# Stage 1 模块主理人发布门禁 — Owner D"),
+            prompt_real.index("## 架构红线与领域职责"),
             prompt_real.index("CHATGPT-GLOBAL-002"),
         )
 

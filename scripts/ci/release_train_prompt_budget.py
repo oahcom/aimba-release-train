@@ -19,7 +19,7 @@ from dataclasses import dataclass
 
 PROMPT_HARD_BYTE_LIMIT = 28_000
 MAX_PROMPT_UTF8_BYTES = PROMPT_HARD_BYTE_LIMIT - 1  # Strictly < 28,000 bytes
-_OUTPUT_CONTRACT_ANCHOR = "<output_contract>"
+_OUTPUT_CONTRACT_ANCHOR = "## 输出格式"
 _LEGACY_OUTPUT_CONTRACT_ANCHOR = "## Mandatory Output Contract"
 _ELEVEN_QUESTIONS_MARKER = "AIMBA_ELEVEN_QUESTIONS_AUDIT"
 _HARD_FLOOR_MARKER = "Fail-Closed Hard Floor"
@@ -129,7 +129,7 @@ def _assemble_prompt(
     mission_prefix = f"{mission_block}\n\n" if mission_block else ""
     rules_body = f"{global_contract}\n\n{baseline_prompt}"
     rules_block = (
-        f"<domain_and_architecture_rules>\n{rules_body}\n</domain_and_architecture_rules>\n\n"
+        f"## 架构红线与领域职责\n{rules_body}\n\n"
         if (wrap_rules_tag or mission_block)
         else f"{rules_body}\n\n"
     )
@@ -206,7 +206,7 @@ def _enforce_last_resort_cap(
             f"({base_tail_bytes} bytes)"
         )
 
-    # Preserve identity lines at the top of header_block (stage_label, Role, Branch, SHA).
+    # Preserve identity lines at the top of header_block (scope heading, Branch, SHA).
     if utf8_byte_len(header_block) + utf8_byte_len(footer_prefix) <= max_bytes - base_tail_bytes:
         return f"{header_block}{footer_prefix}{base_tail}"
 

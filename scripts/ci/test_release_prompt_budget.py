@@ -162,7 +162,7 @@ class PromptByteBudgetTests(unittest.TestCase):
                     self.assertLess(final_bytes, 28_000)
                     self.assertIn(f"owner: {owner_id}", prompt)
                     self.assertIn("a" * 40, prompt)
-                    self.assertIn("<output_contract>", prompt)
+                    self.assertIn("## 输出格式", prompt)
                     self.assertIn("AIMBA_RELEASE_APPROVAL:", prompt)
                     self.assertIn(f"raw_bytes={target_bytes}", prompt)
                     json_line = [

@@ -53,10 +53,10 @@ def prompt_core_spec_sha256(prompt: str, *, release_sha: str) -> Optional[str]:
     r_sha = (release_sha or "").strip().lower()
     if not _HEX40_RE.fullmatch(r_sha) or _TRUNCATION_NOTICE_ANCHOR in text or "[PROMPT_BUDGET_TRUNCATED:" in text:
         return None
-    m_idx = text.find("</mission>")
-    r_idx = text.rfind("<domain_and_architecture_rules>")
-    if m_idx >= 0 and r_idx > m_idx:
-        prefix, tail = text[: m_idx + len("</mission>")], text[r_idx:]
+    c_idx = text.find("\n## 候选范围与变更\n")
+    r_idx = text.rfind("\n## 架构红线与领域职责\n")
+    if c_idx >= 0 and r_idx > c_idx:
+        prefix, tail = text[:c_idx].rstrip("\n"), text[r_idx + 1 :]
     else:
         h_idx, f_idx = text.rfind(_STAGE1_HEADER_ANCHOR), text.rfind(_CORE_FOOTER_ANCHOR)
         if h_idx < 0 or f_idx <= h_idx:

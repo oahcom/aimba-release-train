@@ -149,7 +149,7 @@ class RealGitDomainScopeReuseE2ETest(RealGitDomainScopeReuseTestBase):
             ),
             (
                 "footer_tampered",
-                p_c_2.replace("<review_protocol>", "<review_protocol>\n- Tampered footer directive."),
+                p_c_2.replace("## 审查与裁决协议", "## 审查与裁决协议\n- Tampered footer directive."),
             ),
             (
                 "truncation_notice_injected",

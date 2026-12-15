@@ -277,18 +277,6 @@ def build_owner_review_prompt(
 
     role = spec["role"]
     is_chief = bool(spec.get("is_chief_owner"))
-    if pr_candidate_mode:
-        stage_label = (
-            "Stage 2 总发布主理人终审（单 PR 合入前预审）"
-            if is_chief
-            else f"Stage 1 模块主理人发布门禁 — Owner {owner_id}（单 PR 合入前预审）"
-        )
-    else:
-        stage_label = (
-            "Stage 2 总发布主理人终审"
-            if is_chief
-            else f"Stage 1 模块主理人发布门禁 — Owner {owner_id}"
-        )
 
     prior_block = _build_stage1_prior_approvals_block(prior_module_approvals)
 
@@ -356,10 +344,8 @@ def build_owner_review_prompt(
             f"切勿期待 `{release_branch}` 指向 `{release_sha}`，也切勿因 `{release_branch}` 已向前推进而 `REJECT`。\n\n"
         )
         header_block = (
-            "<candidate_and_scope>\n"
-            f"# {stage_label}\n"
+            "## 候选范围与变更\n"
             f"- 审阅模式：单 PR 合入前预审\n"
-            f"- 审阅角色：Owner {owner_id} — {role}\n"
             + (f"- 目标仓库：`{norm_repo}`\n" if norm_repo else "")
             + f"- 目标基准分支：`{release_branch}`\n"
             f"- PR 候选 HEAD SHA（将 `release_sha` 原样绑定至此未合入 PR 提交，切勿因 `{release_branch}` 已向前推进而拒收）：`{release_sha}`\n"
@@ -374,9 +360,7 @@ def build_owner_review_prompt(
         )
     else:
         header_block = (
-            "<candidate_and_scope>\n"
-            f"# {stage_label}\n"
-            f"- 审阅角色：Owner {owner_id} — {role}\n"
+            "## 候选范围与变更\n"
             + (f"- 目标仓库：`{norm_repo}`\n" if norm_repo else "")
             + f"- 候选分支：`{release_branch}`\n"
             f"- 候选 HEAD SHA（必须原样匹配）：`{release_sha}`\n"
@@ -400,9 +384,9 @@ def build_owner_review_prompt(
         f"`gh api repos/{rmc_repo}/compare/{rmc_base}...{release_sha}`、`gh pr view`、`gh issue view` "
         f"或工作区 `git diff {rmc_base}..{release_sha}` 核查原始代码与 CI 日志；若内联证据已充分，无需额外探索。\n\n"
     )
-    scope_tail_block = f"{rmc_scope_block}{baseline_only_block}{partial_batch_block}</candidate_and_scope>\n\n"
+    scope_tail_block = f"{rmc_scope_block}{baseline_only_block}{partial_batch_block}"
     output_contract_block = (
-        "<output_contract>\n"
+        "## 输出格式\n"
         "在回复末尾直接以纯文本顶格输出以下唯一裁决块（每行 `key: value` 必须位于第 0 列，严禁包裹在 Markdown 代码块或 `>` 引用块中；"
         "完全省略 `session_id` 字段，切勿编造 UUID，可信调度器会自动绑定你的已校验 `session_id`）：\n\n"
         "AIMBA_RELEASE_APPROVAL:\n"
@@ -411,7 +395,6 @@ def build_owner_review_prompt(
         "verdict: APPROVE | REJECT | UNKNOWN\n"
         "rejected_prs: <REJECT 时填逗号分隔的精确 PR 编号，不可归因整批阻断填 batch_block，其余情况填 none>\n"
         "summary: <2–4 句紧凑中文说明：先写业务意图，再给出具体 file:line 与证据依据（UNKNOWN 时指明缺失证据）>\n"
-        "</output_contract>\n"
     )
     core_footer_block = f"{v4_protocol_block}\n\n{output_contract_block}"
     diff_cap = 2000 if (slim_prompt or base_sha) else 6000

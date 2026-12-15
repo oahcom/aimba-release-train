@@ -314,7 +314,7 @@ class Stage2PromptContractTests(unittest.TestCase):
             live_hashes: Dict[str, str] = {}
 
             def fake_dispatch(_argv: Any, prompt: str, **_kw: Any) -> Tuple[str, str]:
-                if "Stage 2 总发布主理人终审" in prompt:
+                if "Stage 2 总架构师兼总发布主理人" in prompt:
                     dispatched_prompts["A"] = prompt
                     return _approval_text("A", sha, OWNER_A_SID, "APPROVE", "none", summary_a), OWNER_A_SID
                 dispatched_prompts["B"] = prompt
@@ -360,7 +360,7 @@ class Stage2PromptContractTests(unittest.TestCase):
             self.assertNotIn(f"sha=`{sha[:12]}`", stage2_prompt)
             self.assertNotIn(summary_b, stage2_prompt)
             self.assertIn("- Owner B: `VERIFIED`", stage2_prompt)
-            self.assertIn("物理盲审反锚定与代码意图守卫", stage2_prompt)
+            self.assertIn("物理盲审反锚定与系统风险排查", stage2_prompt)
             self.assertIn("#3076, #3085", stage2_prompt)
             self.assertIn("^(?:gemini|opencode)-[a-z0-9][a-z0-9._-]{2,63}$", stage2_prompt)
             for oid in ("B", "A"):

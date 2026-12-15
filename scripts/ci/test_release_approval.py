@@ -191,10 +191,11 @@ class ReleaseApprovalTestCase(unittest.TestCase):
             changed_files=["crates/memory-storage-sqlite/src/lib.rs"],
             diff_summary="storage change",
         )
-        self.assertIn("<review_protocol>", prompt)
+        self.assertIn("## 审查与裁决协议", prompt)
         self.assertIn("独立对抗性审视立场", prompt)
         self.assertIn("不锚定 CI 全绿", prompt)
-        self.assertIn("原始代码设计意图、边界契约与防御守卫", prompt)
+        self.assertIn("P1 结构复杂度门禁", prompt)
+        self.assertNotIn("原始代码设计意图、边界契约与防御守卫", prompt)
         self.assertIn("精确 `file:line`、符号/不变量名", prompt)
         self.assertIn("破坏架构边界或上下游契约", prompt)
         self.assertNotIn("session_id: NOT_AVAILABLE", prompt)
