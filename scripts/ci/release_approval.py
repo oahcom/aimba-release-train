@@ -43,8 +43,9 @@ try:
     from scripts.ci.release_train_eleven_questions import (
         _FENCE_LINE_RE, _strip_non_authoritative_text, build_eleven_questions_prompt_block,
         extract_zh_owner_prompt, mask_inline_backticks_preserving_offsets, strip_code_for_conflict_scan,
-        strip_non_authoritative_block_markdown, strip_non_authoritative_both,
-        strip_non_authoritative_both_with_meta, validate_eleven_questions_reply,
+        strip_leading_yaml_frontmatter, strip_non_authoritative_block_markdown,
+        strip_non_authoritative_both, strip_non_authoritative_both_with_meta,
+        validate_eleven_questions_reply,
     )
     from scripts.ci.release_train_owner_rejection import parse_rejection_scope
 except ImportError:
@@ -63,8 +64,9 @@ except ImportError:
     from release_train_eleven_questions import (  # type: ignore[no-redef]
         _FENCE_LINE_RE, _strip_non_authoritative_text, build_eleven_questions_prompt_block,
         extract_zh_owner_prompt, mask_inline_backticks_preserving_offsets, strip_code_for_conflict_scan,
-        strip_non_authoritative_block_markdown, strip_non_authoritative_both,
-        strip_non_authoritative_both_with_meta, validate_eleven_questions_reply,
+        strip_leading_yaml_frontmatter, strip_non_authoritative_block_markdown,
+        strip_non_authoritative_both, strip_non_authoritative_both_with_meta,
+        validate_eleven_questions_reply,
     )
     from release_train_owner_rejection import parse_rejection_scope  # type: ignore[no-redef]
 try:
@@ -75,6 +77,7 @@ try:
         _is_transient_outcome_unknown, _resolve_outcome_unknown_retries, _resolve_owner_eval_timeout,
         dispatch_chatgpt_owner_eval, dispatch_chatgpt_owner_eval_with_session, dispatch_owner_eval_with_retry,
     )
+    from scripts.ci._release_approval_fence import strip_approval_wrapper_tags
     from scripts.ci._release_approval_verdict import (
         APPROVAL_BLOCK_RE, ApprovalGateDecision, BUG_CODE_BINDING_PROTOCOL_ERROR, BUG_CODE_CONFLICTING_VERDICT,
         BUG_CODE_DISPATCH_PROTOCOL, BUG_CODE_ELEVEN_QUESTIONS, BUG_CODE_INVALID_VERDICT_TOKEN,
@@ -101,6 +104,7 @@ except ImportError:
         _is_transient_outcome_unknown, _resolve_outcome_unknown_retries, _resolve_owner_eval_timeout,
         dispatch_chatgpt_owner_eval, dispatch_chatgpt_owner_eval_with_session, dispatch_owner_eval_with_retry,
     )
+    from _release_approval_fence import strip_approval_wrapper_tags  # type: ignore[no-redef]
     from _release_approval_verdict import (  # type: ignore[no-redef]
         APPROVAL_BLOCK_RE, ApprovalGateDecision, BUG_CODE_BINDING_PROTOCOL_ERROR, BUG_CODE_CONFLICTING_VERDICT,
         BUG_CODE_DISPATCH_PROTOCOL, BUG_CODE_ELEVEN_QUESTIONS, BUG_CODE_INVALID_VERDICT_TOKEN,
@@ -241,9 +245,12 @@ def build_owner_review_prompt(
             global_contract = _read_repo_file(repo_root, DEFAULT_GLOBAL_CONTRACT_PATH, trusted_ref=trusted_ref, deadline_monotonic=deadline_monotonic, clock_fn=clock_fn).strip()
         except (FileNotFoundError, subprocess.CalledProcessError):
             global_contract = _GLOBAL_CONTRACT_V2_FALLBACK
+    global_contract = strip_leading_yaml_frontmatter(global_contract).strip()
     if config.get("schema_version", 1) >= 2 and _is_stale_ai_only_global_contract(global_contract):
         try:
-            fallback_global = _read_repo_file(_CONTROL_PLANE_ROOT, effective_global_path).strip()
+            fallback_global = strip_leading_yaml_frontmatter(
+                _read_repo_file(_CONTROL_PLANE_ROOT, effective_global_path)
+            ).strip()
         except (FileNotFoundError, OSError, ValueError):
             fallback_global = _GLOBAL_CONTRACT_V2_FALLBACK
         global_contract = (
@@ -398,13 +405,14 @@ def build_owner_review_prompt(
         f"## Baseline Noise & Legacy Process Scope (Non-Blocking)\n"
         f"- Strict Scope Limit: The baseline-noise exemptions below apply ONLY to pre-existing historical noise completely unrelated to this batch's diff (`base..release_sha`).\n"
         f"- Fail-Closed Hard Floor: ANY security, contract, gate/CI, invariant, or P1 structural complexity defect introduced or touched by this batch (including any P0/P1 defect excused under a \"legacy\" or \"pre-existing\" label) MUST still trigger a strict Fail-Closed `REJECT`.\n"
-        f"- Pre-existing `main`-baseline failures on non-required workflows completely unrelated to this batch's diff (such as `Repository hygiene` legacy `AID-2027-018` `prompt_file_bytes` or `Work Item manifest schema` with `regressions: 0`) are NOT regressions introduced by the candidate and MUST NOT be used as grounds for `REJECT` when the 6 required CI checks pass.\n"
+        f"- Pre-existing `main`-baseline failures on non-required workflows completely unrelated to this batch's diff (such as `Repository hygiene` legacy `AID-2027-018` `prompt_file_bytes` or `Work Item manifest schema` with `regressions: 0`) are NOT regressions introduced by the candidate and MUST NOT be used as grounds for `REJECT` when all required repository CI checks pass (as enforced by branch protection / GitHub Actions).\n"
         f"- Do NOT `REJECT` already-integrated PRs solely for minor historical reviewer formatting variations (e.g. `VERDICT: APPROVE` vs `Final Verdict: APPROVE`) when `so-mcp` records show genuine independent approval.\n"
         f"- Separate Conditional Process Exemption (Stage 1): Do NOT `REJECT` in Stage 1 solely for missing a separate pre-train cross-owner sign-off memo when both impacted Owners are independently reviewing this exact candidate in Stage 1/Stage 2 and no technical conflict exists.\n"
         f"- Pre-Gate Machine Evidence Verification: `verify_review_evidence` has ALREADY machine-verified all included PRs' review evidence, exact HEAD SHA bindings, and worker/reviewer independence before entering this Owner Gate.\n"
-        f"- Non-ChatGPT Worker Sessions: `worker_session` identifiers matching `NON_CHATGPT_WORKER_RE` (`gemini-*` / `opencode-*`, pattern `^(?:gemini|opencode)-[a-z0-9][a-z0-9._-]{{2,63}}$`) are authorized, policy-compliant worker identifiers (not ChatGPT `so-mcp` UUIDs); do NOT `REJECT` because a PR's `worker_session` uses a compliant `gemini-*` or `opencode-*` identifier.\n\n"
+        f"- Non-ChatGPT Worker Sessions: `worker_session` identifiers matching `NON_CHATGPT_WORKER_RE` (`gemini-*` / `opencode-*`, pattern `^(?:gemini|opencode)-[a-z0-9][a-z0-9._-]{{2,63}}$`) are authorized, policy-compliant worker identifiers (not ChatGPT `so-mcp` UUIDs); do NOT `REJECT` because a PR's `worker_session` uses a compliant `gemini-*` or `opencode-*` identifier.\n"
+        f"- Release-Branch HEAD Drift & Historical Ejection Comments (Non-Blocking): Remote `release/*` branch HEAD advancement/drift after `release_sha` was snapshotted, as well as historical release-train ejection or retry comments on the PR/issue, are normal release-train scheduling dynamics and MUST NOT be used as grounds for `REJECT`; evaluate strictly the exact frozen git diff range (`base..release_sha`) and current candidate code/contracts.\n\n"
         f"## Trusted Session ID Handling\n"
-        f"If your own `so-mcp` session UUID is not directly visible in-context, write `session_id: NOT_AVAILABLE`. Never fabricate a session UUID; the trusted dispatcher binds your verified `session_id` automatically.\n\n"
+        f"Omit `session_id` completely from the `AIMBA_RELEASE_APPROVAL:` block. Never fabricate a session UUID; the trusted dispatcher binds your verified `session_id` automatically.\n\n"
         f"{baseline_only_block}"
         f"{partial_batch_block}"
         f"{build_eleven_questions_prompt_block(release_sha=release_sha, trusted_ref=trusted_ref)}"
@@ -412,11 +420,10 @@ def build_owner_review_prompt(
         f"Evaluate cross-PR semantic conflicts, domain/architecture invariants, "
         f"test blind spots, reversibility, and scope fidelity within your authority. "
         f"End your response with the exact machine-verifiable block as raw plain text "
-        f"(do NOT wrap it in a Markdown code fence such as ```yaml or ```, and do NOT prefix lines with '>'):\n\n"
+        f"(emit each `key: value` line directly at column 0 in plain text, without Markdown code fences or '>' quote prefixes):\n\n"
         f"AIMBA_RELEASE_APPROVAL:\n"
         f"owner: {owner_id}\n"
         f"release_sha: {release_sha}\n"
-        f"session_id: NOT_AVAILABLE (if your own so-mcp UUID is not directly visible in-context; otherwise use the visible UUID)\n"
         f"verdict: APPROVE or REJECT\n"
         f"rejected_prs: <comma-separated PR numbers if REJECT, or batch_block for unattributable whole-batch block, else none>\n"
         f"summary: <concise one-line rationale>\n"
@@ -516,7 +523,19 @@ def _parse_single_approval_block_with_code(
             continue
         fields[key] = m.group(2).strip() if key == "summary" else m.group(2).strip().strip("`")
 
-    missing_keys = sorted(_ALLOWED_APPROVAL_KEYS - set(fields.keys()))
+    trusted_session_id = (expected_session_id or "").strip()
+    if require_expected_session_id and not trusted_session_id:
+        return (
+            None,
+            f"Owner {expected_owner}: missing required dispatcher expected_session_id (Fail-Closed)",
+            BUG_CODE_BINDING_PROTOCOL_ERROR,
+        )
+    required_keys = (
+        _ALLOWED_APPROVAL_KEYS - {"session_id"}
+        if trusted_session_id
+        else _ALLOWED_APPROVAL_KEYS
+    )
+    missing_keys = sorted(required_keys - set(fields.keys()))
     if missing_keys:
         return (
             None,
@@ -527,7 +546,8 @@ def _parse_single_approval_block_with_code(
 
     owner = fields["owner"].upper()
     sha = fields["release_sha"]
-    session_id = fields["session_id"]
+    session_id_omitted = "session_id" not in fields
+    session_id = fields.get("session_id", "")
     verdict = fields["verdict"].upper()
     summary = fields["summary"].strip()
 
@@ -539,16 +559,9 @@ def _parse_single_approval_block_with_code(
             f"Owner {expected_owner}: release_sha mismatch ({sha!r} != {expected_sha!r})",
             BUG_CODE_BINDING_PROTOCOL_ERROR,
         )
-    trusted_session_id = (expected_session_id or "").strip()
-    if require_expected_session_id and not trusted_session_id:
-        return (
-            None,
-            f"Owner {expected_owner}: missing required dispatcher expected_session_id (Fail-Closed)",
-            BUG_CODE_BINDING_PROTOCOL_ERROR,
-        )
     session_id_placeholder = session_id.strip().lower() in {"not_available", "n/a", "auto"}
     if trusted_session_id:
-        if session_id_placeholder:
+        if session_id_omitted or session_id_placeholder:
             session_id = trusted_session_id
         elif session_id != trusted_session_id:
             return (
@@ -648,6 +661,12 @@ def _parse_owner_approval_with_code(
     pre_tf = _TRAILING_FENCED_APPROVAL_RE.search(raw_text) if require_expected_session_id else None
     auth_text, block_auth_text, aborted_unclosed = strip_non_authoritative_both_with_meta(
         raw_text[:pre_tf.start()] if pre_tf is not None else raw_text
+    )
+    auth_text = strip_approval_wrapper_tags(auth_text)
+    block_auth_text = strip_approval_wrapper_tags(
+        block_auth_text,
+        preserve_inline_backticks=True,
+        mask_fn=mask_inline_backticks_preserving_offsets,
     )
     matches = list(APPROVAL_BLOCK_RE.finditer(auth_text))
     if ignore_other_target_blocks:

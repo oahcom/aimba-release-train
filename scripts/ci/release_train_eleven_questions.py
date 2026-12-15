@@ -37,17 +37,37 @@ ELEVEN_QUESTIONS_PROMPT_BLOCK = (
     + "\n"
 )
 
+_LEADING_YAML_FRONTMATTER_RE = re.compile(
+    r"^\ufeff?---[ \t]*\r?\n(?:.*?\r?\n)??---[ \t]*(?:\r?\n|$)",
+    re.DOTALL,
+)
+
 _EN_BEFORE_ZH_SECTION_RE = re.compile(
     r"(?m)^##\s+English\s*$.*?(?=^##\s+中文\s*$)",
     re.DOTALL,
 )
 
 
-def extract_zh_owner_prompt(text: str) -> str:
-    """Strip the duplicate `## English` section when an owner prompt contains both `## English` and `## 中文`."""
+def strip_leading_yaml_frontmatter(text: str) -> str:
+    """Strip a leading YAML frontmatter block (`--- ... ---` or empty `---\n---`) at the very start of a prompt document.
+
+    Never touches horizontal rules (`---`) later in the document, and leaves the text
+    unchanged when no closing `---` delimiter exists.
+    """
     if not text:
         return text
-    return _EN_BEFORE_ZH_SECTION_RE.sub("", text, count=1).strip()
+    match = _LEADING_YAML_FRONTMATTER_RE.match(text)
+    if not match:
+        return text
+    return text[match.end():].lstrip("\r\n")
+
+
+def extract_zh_owner_prompt(text: str) -> str:
+    """Strip leading YAML frontmatter and the duplicate `## English` section when an owner prompt contains both `## English` and `## 中文`."""
+    if not text:
+        return text
+    stripped = strip_leading_yaml_frontmatter(text)
+    return _EN_BEFORE_ZH_SECTION_RE.sub("", stripped, count=1).strip()
 
 
 def build_eleven_questions_prompt_block(

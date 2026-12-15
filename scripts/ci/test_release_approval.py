@@ -197,7 +197,7 @@ class ReleaseApprovalTestCase(unittest.TestCase):
         self.assertIn("original code design intent, boundary contracts, and defensive guards", prompt)
         self.assertIn("exact repository file paths, symbols", prompt)
         self.assertIn("ANY real defect or material unverified risk", prompt)
-        self.assertIn("session_id: NOT_AVAILABLE", prompt)
+        self.assertNotIn("session_id: NOT_AVAILABLE", prompt)
         self.assertIn("Never fabricate a session UUID", prompt)
         self.assertIn("trusted dispatcher binds your verified `session_id` automatically", prompt)
 

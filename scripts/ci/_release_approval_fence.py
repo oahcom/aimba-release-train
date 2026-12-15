@@ -68,6 +68,40 @@ APPROVAL_BLOCK_RE = re.compile(
 )
 KV_RE = re.compile(r"^\s*([a-zA-Z0-9_-]+)\s*:\s*(.*?)\s*$")
 _ALLOWED_APPROVAL_KEYS = frozenset({"owner", "release_sha", "session_id", "verdict", "rejected_prs", "summary"})
+_DECORATIVE_APPROVAL_WRAPPER_TAG_RE = re.compile(
+    r"</?(?:escape|box|badge)(?:(?=[ \t/>])(?:[^\"'<>\r\n]|\"[^\"\r\n]*\"|\'[^\'\r\n]*\')*)?>",
+    re.IGNORECASE,
+)
+
+
+def strip_approval_wrapper_tags(
+    text: str,
+    *,
+    preserve_inline_backticks: bool = False,
+    mask_fn: Any = None,
+) -> str:
+    """Deterministically strip decorative `<escape>`, `<box>`, and `<badge>` wrapper tags.
+
+    Called only on already-authoritative text (after code-fence/blockquote stripping) so
+    non-authoritative spoofed blocks and dual-block conflict checks remain strictly Fail-Closed.
+    """
+    if not text or "<" not in text:
+        return text
+    if not preserve_inline_backticks or "`" not in text:
+        return _DECORATIVE_APPROVAL_WRAPPER_TAG_RE.sub("", text)
+    _mask = mask_fn or mask_inline_backticks_preserving_offsets
+    masked = _mask(text)
+    if "<" not in masked:
+        return text
+    out: list[str] = []
+    last = 0
+    for m in _DECORATIVE_APPROVAL_WRAPPER_TAG_RE.finditer(masked):
+        out.append(text[last:m.start()])
+        last = m.end()
+    if last == 0:
+        return text
+    out.append(text[last:])
+    return "".join(out)
 
 
 @dataclass(frozen=True)
@@ -153,7 +187,10 @@ def find_trailing_fenced_approval(text: str) -> _TrailingFenceMatch | None:
                 if after_close >= n:
                     if not _OPEN_FENCE_LINE_RE.match(line) or not _CLOSE_FENCE_LINE_RE.match(trimmed[close_start:close_end]):
                         return None
-                    inner = _extract_trailing_fence_inner(trimmed, next_start, close_start)
+                    raw_inner = _extract_trailing_fence_inner(trimmed, next_start, close_start)
+                    inner = strip_approval_wrapper_tags(raw_inner, preserve_inline_backticks=True)
+                    if inner != raw_inner:
+                        inner = inner.lstrip("\r\n")
                     return _TrailingFenceMatch(start_pos=i, inner=inner) if _INNER_APPROVAL_HEADER_RE.match(inner) else None
                 i = after_close
                 continue
@@ -290,7 +327,11 @@ def _extract_eleven_questions_prefix(
         pre_clean = strip_non_authoritative_block_markdown(raw_text[:tf_match.start()])
         pre_blocks = list(APPROVAL_BLOCK_RE.finditer(_mask(pre_clean)))
         return pre_clean[_approval_match_kv_end(pre_blocks[-1]):] if pre_blocks else pre_clean
-    block_clean = strip_non_authoritative_block_markdown(raw_text)
+    block_clean = strip_approval_wrapper_tags(
+        strip_non_authoritative_block_markdown(raw_text),
+        preserve_inline_backticks=True,
+        mask_fn=_mask,
+    )
     all_matches = list(APPROVAL_BLOCK_RE.finditer(_mask(block_clean)))
     block_matches = filter_target_approval_matches(all_matches, expected_owner=expected_owner, expected_sha=expected_sha) if ignore_other_target_blocks else all_matches
     block_start = block_matches[-1].start() if block_matches else 0
