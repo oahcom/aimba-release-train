@@ -366,7 +366,9 @@ def collect_blocking_ancestors_for_summary(
                     pr_num = resolve_pr_number_fn(sha)
                     pr_cache[sha] = pr_num
                 except Exception as exc:
-                    print(f"WARNING: failed to resolve PR for {sha}: {type(exc).__name__}: {exc}", file=sys.stderr)
+                    detail = f"{type(exc).__name__}: {exc}"[:400]
+                    print(f"WARNING: failed to resolve PR for {sha}: {detail}", file=sys.stderr)
+                    reasons_by_sha[f"scan_incomplete:resolve_pr:{sha}"] = detail
                     continue
         if isinstance(pr_num, int) and not isinstance(pr_num, bool) and pr_num > 0 and pr_num not in labels_by_pr:
             get_meta = getattr(gh, "get_pr_metadata_for_integration_audit", None)
@@ -380,7 +382,9 @@ def collect_blocking_ancestors_for_summary(
                         if str(lb.get("name") if isinstance(lb, Mapping) else lb).strip()
                     )
                 except Exception as exc:
-                    print(f"WARNING: failed to fetch PR #{pr_num} metadata: {type(exc).__name__}: {exc}", file=sys.stderr)
+                    detail = f"{type(exc).__name__}: {exc}"[:400]
+                    print(f"WARNING: failed to fetch PR #{pr_num} metadata: {detail}", file=sys.stderr)
+                    reasons_by_sha[f"scan_incomplete:pr_metadata:{sha}"] = detail
         commits.append({"sha": sha, "subject": subject.strip(), "pr_number": pr_num, "files": files})
     ancestors = find_blocking_ancestors(commits, downstream_prs, labels_by_pr=labels_by_pr)
     payload = [

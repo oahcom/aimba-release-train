@@ -303,6 +303,32 @@ class ReleaseTrainConvergenceTests(unittest.TestCase):
         self.assertIn("__git_diff_tree_error__:" + "a" * 40, reasons)
         self.assertIn("WARNING: git diff-tree failed", stderr_buf.getvalue())
 
+    def test_11_pr_resolution_and_metadata_failures_are_scan_incomplete(self) -> None:
+        from unittest import mock
+        from types import SimpleNamespace
+        from release_train_convergence import collect_blocking_ancestors_for_summary
+        sha = "a" * 40
+        log_ok = SimpleNamespace(returncode=0, stderr="", stdout=f"{sha}\tfeat: ancestor (#8301)\n")
+        files_ok = SimpleNamespace(returncode=0, stderr="", stdout="file.py\n")
+        ejected = [{"number": 8302, "commit": "b" * 40, "reason": "replay conflict", "transient": True}]
+        with mock.patch("release_train_convergence.subprocess.run", side_effect=[log_ok, files_ok]):
+            _payload, reasons = collect_blocking_ancestors_for_summary(
+                None, "oahcom/aimba-release-train", ".", "0" * 40, "release/2026-12-15", ejected,
+                resolve_pr_number_fn=lambda _sha: (_ for _ in ()).throw(RuntimeError("resolver offline")),
+            )
+        self.assertTrue(any(key.startswith("scan_incomplete:resolve_pr:") for key in reasons))
+
+        class BrokenGH:
+            def get_pr_metadata_for_integration_audit(self, _number):
+                raise RuntimeError("metadata API unavailable")
+
+        with mock.patch("release_train_convergence.subprocess.run", side_effect=[log_ok, files_ok]):
+            _payload, reasons = collect_blocking_ancestors_for_summary(
+                BrokenGH(), "oahcom/aimba-release-train", ".", "0" * 40, "release/2026-12-15", ejected,
+                resolve_pr_number_fn=lambda _sha: 8301,
+            )
+        self.assertTrue(any(key.startswith("scan_incomplete:pr_metadata:") for key in reasons))
+
 
 if __name__ == "__main__":
     unittest.main()

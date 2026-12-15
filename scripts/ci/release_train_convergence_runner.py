@@ -30,7 +30,7 @@ try:
         build_convergence_attestation_block,
         check_convergence_guardrails,
     )
-    from scripts.ci.release_train_convergence_evidence import default_downstream_context
+    from scripts.ci.release_train_convergence_evidence import default_downstream_context, default_ancestor_context
 except ImportError:  # pragma: no cover
     from release_train_convergence import (  # type: ignore[no-redef]
         BlockingAncestor,
@@ -40,7 +40,7 @@ except ImportError:  # pragma: no cover
         build_convergence_attestation_block,
         check_convergence_guardrails,
     )
-    from release_train_convergence_evidence import default_downstream_context  # type: ignore[no-redef]
+    from release_train_convergence_evidence import default_downstream_context, default_ancestor_context  # type: ignore[no-redef]
 
 _JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
 _DEFAULT_STATE_FILENAME = "convergence_attempts_state.json"
@@ -198,12 +198,12 @@ def default_gemini_conflict_resolver(
     try:
         from scripts.ci.release_train_main_sync import (
             ConflictContext, _apply_and_verify_conflict_resolution,
-            _collect_safe_conflict_files, default_ai_conflict_resolver,
+            _collect_safe_conflict_files, default_ai_conflict_resolver, build_revert_conflict_resolution_prompt,
         )
     except ImportError:  # pragma: no cover
         from release_train_main_sync import (  # type: ignore[no-redef]
             ConflictContext, _apply_and_verify_conflict_resolution,
-            _collect_safe_conflict_files, default_ai_conflict_resolver,
+            _collect_safe_conflict_files, default_ai_conflict_resolver, build_revert_conflict_resolution_prompt,
         )
     root = Path(repo_dir).resolve()
     for rel in conflicts:
@@ -231,7 +231,9 @@ def default_gemini_conflict_resolver(
     )
     command = shlex.join(list(ai_cmd)) if not isinstance(ai_cmd, str) else ai_cmd
     try:
-        resolved = default_ai_conflict_resolver(ctx, eval_cmd=command)
+        resolved = default_ai_conflict_resolver(
+            ctx, eval_cmd=command, prompt_builder_fn=build_revert_conflict_resolution_prompt,
+        )
         _apply_and_verify_conflict_resolution(root, conflicts, resolved)
     except Exception as exc:
         return "resolver_failed", f"{type(exc).__name__}: {exc}"
@@ -505,6 +507,7 @@ def build_convergence_prompt(
     ancestor: BlockingAncestor, *, commit_diff: str = "", ejection_reason: str = "",
     release_branch: str = "", diff_truncated: bool = False,
     downstream_context: str = "", downstream_context_complete: bool = False,
+    ancestor_context: str = "", ancestor_context_complete: bool = False,
 ) -> str:
     """Build an evidence-aware Gemini convergence decision prompt."""
     pr_tag = f"#{ancestor.pr_number}" if ancestor.pr_number else "(bare commit)"
@@ -516,7 +519,7 @@ def build_convergence_prompt(
         "- Choose attest when the commit is valid business/infra work that should be preserved via retroactive attestation.\n"
         "- Choose revert ONLY when the commit has zero remaining business value and should cancel out.\n"
         "- Choose escalate if uncertain or risky.\n"
-        "- A revert requires complete, untruncated ancestor diff AND complete downstream PR evidence.\n"
+        "- A revert requires complete, untruncated ancestor diff, complete ancestor A PR/Issue/ejection/main-replacement evidence, AND complete downstream PR evidence.\n"
         'Respond ONLY with JSON: {"action": "attest"|"revert"|"escalate", "reason": "<concise reason>"}\n\n'
         f"Release branch: {release_branch}\n"
         f"Target commit: {ancestor.sha} ({pr_tag}) {ancestor.subject}\n"
@@ -526,6 +529,8 @@ def build_convergence_prompt(
         f"Overlapping files: {list(ancestor.overlapping_files)}\n"
         f"diff_truncated: {bool(diff_truncated)}\n"
         f"downstream_context_complete: {bool(downstream_context_complete)}\n"
+        f"ancestor_context_complete: {bool(ancestor_context_complete)}\n"
+        f"Ancestor A evidence (bounded):\n{ancestor_context[:10000]}\n"
         f"Downstream PR evidence (bounded):\n{downstream_context[:12000]}\n"
         f"Ancestor diff excerpt:\n{commit_diff[:6000]}\n"
     )
@@ -731,6 +736,7 @@ def run_transient_convergence_hook(
     inflight_pr_fn: Optional[Callable[[str, str], bool]] = None,
     ejection_reasons_by_sha: Optional[Mapping[str, str]] = None,
     downstream_context_fn: Optional[Callable[[str, Sequence[int]], Tuple[str, bool]]] = None,
+    ancestor_context_fn: Optional[Callable[..., Tuple[str, bool]]] = None,
 ) -> List[ConvergenceExecutionResult]:
     """Evaluate and execute up to `max_per_cycle` blocking ancestors on `transient_replay_blocked`."""
     results: List[ConvergenceExecutionResult] = []
@@ -813,17 +819,25 @@ def run_transient_convergence_hook(
             downstream_text, downstream_complete = downstream_fn(repo, ancestor.downstream_prs)
         except Exception as exc:
             downstream_text, downstream_complete = f"context collection failed: {type(exc).__name__}: {exc}", False
+        ejection_reason = str(reasons_map.get(ancestor.sha) or "")
+        ancestor_fn = ancestor_context_fn or default_ancestor_context
+        try:
+            ancestor_text, ancestor_complete = ancestor_fn(
+                repo, ancestor, ejection_reason=ejection_reason, repo_dir=repo_dir,
+            )
+        except Exception as exc:
+            ancestor_text, ancestor_complete = f"ancestor evidence collection failed: {type(exc).__name__}: {exc}", False
         if not diff_ok:
             decision = ConvergenceDecision(
                 action="escalate", target_sha=ancestor.sha, target_pr=ancestor.pr_number,
                 reason=f"failed_to_read_commit_diff: {commit_diff_or_err}",
             )
         else:
-            ejection_reason = str(reasons_map.get(ancestor.sha) or (", ".join(ancestor.labels) or "transient_replay_blocked"))
             prompt = build_convergence_prompt(
                 ancestor, commit_diff=commit_diff_or_err, ejection_reason=ejection_reason,
                 release_branch=release_branch, diff_truncated=diff_truncated,
                 downstream_context=downstream_text, downstream_context_complete=downstream_complete,
+                ancestor_context=ancestor_text, ancestor_context_complete=ancestor_complete,
             )
             try:
                 raw_resp = eval_fn(prompt)
@@ -852,7 +866,7 @@ def run_transient_convergence_hook(
                 target_sha=ancestor.sha,
                 target_pr=ancestor.pr_number,
             )
-        if decision.action == "revert" and (diff_truncated or not downstream_complete):
+        if decision.action == "revert" and (diff_truncated or not downstream_complete or not ancestor_complete):
             decision = ConvergenceDecision(
                 action="escalate", target_sha=decision.target_sha, target_pr=decision.target_pr,
                 reason="revert_blocked_incomplete_evidence",
@@ -882,7 +896,7 @@ def run_transient_convergence_hook(
             escalate_fn=effective_escalate,
             conflict_resolver_fn=effective_conflict_resolver,
             diff_truncated=diff_truncated,
-            revert_evidence_complete=downstream_complete,
+            revert_evidence_complete=(downstream_complete and ancestor_complete),
             inflight_pr_fn=eff_inflight,
             state_path=eff_state_path,
         )
@@ -906,6 +920,7 @@ def build_default_turbo_convergence_hook(
     ai_cmd: Sequence[str] | str = "",
     state_path: Optional[Path] = None,
     downstream_context_fn: Optional[Callable[[str, Sequence[int]], Tuple[str, bool]]] = None,
+    ancestor_context_fn: Optional[Callable[..., Tuple[str, bool]]] = None,
 ) -> Optional[Callable[[Any, Any], List[ConvergenceExecutionResult]]]:
     """Build the production TurboSupervisor convergence_hook_fn when configured."""
     eff_repo_dir = (
@@ -944,6 +959,7 @@ def build_default_turbo_convergence_hook(
             state_path=state_path,
             ejection_reasons_by_sha=summary.get("ejection_reasons_by_sha") if isinstance(summary.get("ejection_reasons_by_sha"), Mapping) else None,
             downstream_context_fn=downstream_context_fn,
+            ancestor_context_fn=ancestor_context_fn,
         )
 
     return _hook

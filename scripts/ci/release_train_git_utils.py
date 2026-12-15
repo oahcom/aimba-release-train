@@ -711,8 +711,12 @@ def _replay_commit_into(
     elif status == "skipped_empty":
         return
     elif err is not None:
-        if item.get("attested_by_pr") is not None and isinstance(err, dict) and "attested_by_pr" not in err:
-            err = {**err, "attested_by_pr": item.get("attested_by_pr")}
+        attested_by_pr = item.get("attested_by_pr")
+        if (
+            isinstance(attested_by_pr, int) and not isinstance(attested_by_pr, bool)
+            and attested_by_pr > 0 and isinstance(err, dict) and "attested_by_pr" not in err
+        ):
+            err = {**err, "attested_by_pr": attested_by_pr}
         ejected.append(err)
 
 
@@ -797,12 +801,16 @@ def _isolate_convergence_conflicts(
             conflicting_items.extend(surviving)
             surviving = []
     for item in conflicting_items:
-        ejected.append({
+        ejection = {
             "number": item.get("pr_number"),
             "commit": _item_commit_sha(item),
             "reason": f"merge_back_conflict_with_release_branch{detail}",
             "transient": True,
-        })
+        }
+        attested_by_pr = item.get("attested_by_pr")
+        if isinstance(attested_by_pr, int) and not isinstance(attested_by_pr, bool) and attested_by_pr > 0:
+            ejection["attested_by_pr"] = attested_by_pr
+        ejected.append(ejection)
     return surviving
 
 

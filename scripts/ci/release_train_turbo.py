@@ -550,7 +550,20 @@ class TurboSupervisor:
                 and not self._stop_requested
             ):
                 try:
-                    self._convergence_hook_fn(outcome, post_identity)
+                    hook_results = self._convergence_hook_fn(outcome, post_identity)
+                    results = list(hook_results or ())
+                    status_counts: dict[str, int] = {}
+                    failed_reasons: list[str] = []
+                    for result in results:
+                        status = str(getattr(result, "status", "unknown") or "unknown")
+                        status_counts[status] = status_counts.get(status, 0) + 1
+                        if status == "failed":
+                            failed_reasons.append(str(getattr(result, "reason", "") or "unknown")[:300])
+                    _turbo_helpers.log_turbo_event(
+                        "convergence_hook_result", cst_date=identity.cst_date,
+                        result_count=len(results), status_counts=json.dumps(status_counts, sort_keys=True),
+                        failed_reasons=json.dumps(failed_reasons[:10]),
+                    )
                 except Exception as exc:
                     _turbo_helpers.log_turbo_event(
                         "convergence_hook_error",

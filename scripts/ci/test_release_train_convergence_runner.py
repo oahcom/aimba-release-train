@@ -25,6 +25,8 @@ from scripts.ci.release_train_convergence_runner import (
     run_transient_convergence_hook,
 )
 from scripts.ci.release_train_selection import _initialize_and_top_up_staging_branch
+from scripts.ci.release_train_git_utils import _isolate_convergence_conflicts
+from scripts.ci.release_train_convergence import enforce_replayed_pair_atomicity
 from scripts.ci.release_train_turbo import CycleOutcome, TurboSupervisor, WorkIdentity
 from scripts.ci._release_train_turbo_helpers import classify_retry_outcome_impl
 from scripts.ci._release_train_integration_helpers import _has_hard_non_convergeable_label
@@ -858,6 +860,7 @@ class ConvergenceRunnerTests(unittest.TestCase):
                     repo="oahcom/aimba-release-train", repo_dir=td, ai_cmd="gemini",
                     state_path=root / "hook_state.json",
                     downstream_context_fn=lambda _repo, prs: (f"downstream PRs {list(prs)}", True),
+                    ancestor_context_fn=lambda *_a, **_k: ("ancestor A evidence complete", True),
                 )
                 assert hook is not None
                 results = hook(outcome, identity)
@@ -970,8 +973,8 @@ class ConvergenceRunnerTests(unittest.TestCase):
             ).stdout.splitlines()
             captured = []
 
-            def fake_resolver(ctx, *, eval_cmd):
-                captured.append((ctx, eval_cmd))
+            def fake_resolver(ctx, *, eval_cmd, prompt_builder_fn):
+                captured.append((ctx, eval_cmd, prompt_builder_fn(ctx)))
                 return {"shared.txt": "base\nB\nresolved downstream\n"}
 
             with mock.patch.object(main_sync, "default_ai_conflict_resolver", side_effect=fake_resolver):
@@ -981,6 +984,12 @@ class ConvergenceRunnerTests(unittest.TestCase):
                 )
             self.assertEqual(status, "resolved", detail)
             self.assertEqual(captured[0][1], "gemini --json")
+            revert_prompt = captured[0][2]
+            self.assertIn("revert target_sha", revert_prompt.lower())
+            self.assertIn("introduced by ancestor a", revert_prompt.lower())
+            self.assertIn(f"target_sha {target}", revert_prompt)
+            self.assertIn("preserve all valid downstream pr changes", revert_prompt.lower())
+            self.assertNotIn("never drop or revert", revert_prompt.lower())
             ctx = captured[0][0]
             self.assertEqual(ctx.repo, "oahcom/aimba-release-train")
             self.assertEqual(ctx.active_release_branch, "release/2026-12-15")
@@ -992,6 +1001,127 @@ class ConvergenceRunnerTests(unittest.TestCase):
                 ["git", "diff", "--name-only", "--diff-filter=U"], cwd=td,
                 capture_output=True, text=True, check=True,
             ).stdout, "")
+
+    def test_22_ancestor_evidence_missing_forces_revert_to_escalate(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = _TestRepo(root)
+            target = repo.commit("target.txt", "A\n", "feat: ancestor A (#8130)")
+            ancestor = BlockingAncestor(
+                sha=target, pr_number=8130, subject="feat: ancestor A (#8130)",
+                downstream_prs=(8131,), overlapping_files=("target.txt",), labels=(),
+            )
+            results = run_transient_convergence_hook(
+                repo="oahcom/aimba-release-train", release_branch="release/2026-12-15",
+                repo_dir=td, blocking_ancestors=[ancestor],
+                ai_eval_fn=lambda _p: '{"action":"revert","reason":"obsolete"}',
+                downstream_context_fn=lambda *_a: ("downstream complete", True),
+                ancestor_context_fn=lambda *_a, **_k: ("ancestor evidence missing", False),
+                inflight_pr_fn=lambda *_a: False,
+                ejection_reasons_by_sha={target: "original ejection reason"},
+                escalate_fn=lambda *_a: None, state_path=root / "ancestor_missing.json",
+            )
+            self.assertEqual(results[0].action, "escalate")
+            self.assertEqual(results[0].status, "escalated")
+            self.assertEqual(results[0].reason, "revert_blocked_incomplete_evidence")
+
+    def test_23_isolated_conflict_ejection_preserves_attested_by_pr(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = _TestRepo(root)
+            base = _git(root, "rev-parse", "HEAD")
+            _git(root, "checkout", "-b", "main-side")
+            _git(root, "config", "user.name", "test")
+            _git(root, "config", "user.email", "test@example.com")
+            _git(root, "checkout", "-b", "release-side", base)
+            sha_b = repo.commit("base.txt", "downstream B\n", "feat: B (#8132)")
+            _git(root, "checkout", "main-side")
+            _git(root, "config", "user.name", "test")
+            _git(root, "config", "user.email", "test@example.com")
+            repo.commit("base.txt", "ancestor A\n", "feat: A (#8131)")
+            main_sha = _git(root, "rev-parse", "HEAD")
+            _git(root, "checkout", "release-side")
+
+            def run_git(args):
+                return subprocess.run(["git", *args], cwd=root, capture_output=True, text=True)
+
+            item = {"pr_number": 8132, "attested_by_pr": 8131, "commit": {"sha": sha_b}}
+            ejected = []
+            _isolate_convergence_conflicts(main_sha, base, False, set(), [item], ejected, run_git)
+            self.assertEqual(len(ejected), 1)
+            self.assertEqual(ejected[0]["attested_by_pr"], 8131)
+            self.assertIsInstance(ejected[0]["attested_by_pr"], int)
+            safe, atomic_ejections, rollback_needed = enforce_replayed_pair_atomicity(
+                [{"pr_number": 8131, "commit": {"sha": main_sha}}], ejected,
+            )
+            self.assertTrue(rollback_needed)
+            self.assertEqual(safe, [])
+            self.assertEqual(atomic_ejections[0]["number"], 8131)
+            self.assertIn("attested_pair_a_ejected_atomic_rollback", atomic_ejections[0]["reason"])
+            self.assertEqual(_git(root, "rev-parse", "HEAD"), base)
+
+    def test_24_revert_prompt_builder_has_revert_semantics_without_mocking(self) -> None:
+        from scripts.ci.release_train_main_sync import ConflictContext, build_revert_conflict_resolution_prompt
+        ctx = ConflictContext(
+            repo="oahcom/aimba-release-train", active_release_branch="release/2026-12-15",
+            main_sha="a" * 40, release_sha="b" * 40,
+            conflict_files={"app.py": "downstream_change = True\n"},
+            main_hotfix_diff="+ancestor_change = True\n",
+        )
+        prompt = build_revert_conflict_resolution_prompt(ctx)
+        self.assertIn("target_sha " + "a" * 40, prompt)
+        self.assertIn("completely remove/undo every change", prompt)
+        self.assertIn("preserve all valid downstream pr changes", prompt.lower())
+        self.assertNotIn("never drop or revert", prompt.lower())
+
+    def test_25_turbo_logs_structured_convergence_hook_results(self) -> None:
+        import contextlib, io
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ident = WorkIdentity("2026-12-15", "1" * 40, "release/2026-12-15", "2" * 40, (8135,))
+            sup = TurboSupervisor(
+                repo="oahcom/aimba-release-train", release_train_cmd=["true"],
+                lock_file=str(root / "lock"), baseline_digest_path=root / "digest",
+                fetch_work_identity_fn=lambda _d: ident,
+                convergence_hook_fn=lambda *_a: [
+                    SimpleNamespace(status="failed", reason="evidence unavailable"),
+                    SimpleNamespace(status="escalated", reason="owner triage"),
+                    SimpleNamespace(status="pr_created", reason="ok"),
+                ],
+            )
+            outcome = CycleOutcome(1, {"status": "blocked"}, "blocked_transient", 120, "transient_replay_blocked")
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                sup._decide_post_cycle(outcome, ident, post_tx=False)
+            log = buf.getvalue()
+            self.assertIn("event=convergence_hook_result", log)
+            self.assertIn('"failed": 1', log)
+            self.assertIn("evidence unavailable", log)
+
+    def test_26_default_ancestor_evidence_collects_pr_issue_ejection_and_main_replacement(self) -> None:
+        import json
+        from types import SimpleNamespace
+        from unittest import mock
+        from scripts.ci.release_train_convergence_evidence import default_ancestor_context
+        ancestor = BlockingAncestor(
+            sha="a" * 40, pr_number=8140, subject="feat: ancestor (#8140)",
+            downstream_prs=(8141,), overlapping_files=("x.py",), labels=("release-ejected",),
+        )
+        responses = [
+            SimpleNamespace(returncode=0, stdout=json.dumps({"number": 8140, "title": "Ancestor A", "state": "CLOSED", "body": "Fixes #8142", "labels": [{"name": "release-ejected"}]}), stderr=""),
+            SimpleNamespace(returncode=0, stdout=json.dumps({"number": 8142, "title": "Issue A", "state": "CLOSED"}), stderr=""),
+            SimpleNamespace(returncode=0, stdout="b" * 40 + "\tfix: replacement for #8140\n", stderr=""),
+        ]
+        with mock.patch("scripts.ci.release_train_convergence_evidence.subprocess.run", side_effect=responses):
+            evidence, complete = default_ancestor_context(
+                "oahcom/aimba-release-train", ancestor, ejection_reason="merge conflict", repo_dir="/tmp",
+            )
+        self.assertTrue(complete)
+        self.assertIn("Ancestor PR #8140", evidence)
+        self.assertIn("#8142: state=CLOSED", evidence)
+        self.assertIn("merge conflict", evidence)
+        self.assertIn("replacement for #8140", evidence)
 
 
 if __name__ == "__main__":
