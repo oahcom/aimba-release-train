@@ -72,8 +72,8 @@ class ReleaseApprovalContractV2TestCase(unittest.TestCase):
             prompt_real.index("CHATGPT-GLOBAL-002"),
         )
         self.assertLess(
+            prompt_real.index("# Stage 1 模块主理人发布门禁 — Owner D"),
             prompt_real.index("CHATGPT-GLOBAL-002"),
-            prompt_real.index("# MODULE OWNER RELEASE GATE — Owner D"),
         )
 
         # Trusted Git ref prevents working-tree tampering of global_contract_path
@@ -162,9 +162,9 @@ class ReleaseApprovalContractV2TestCase(unittest.TestCase):
                 changed_files=["crates/lib.rs"],
                 diff_summary="1 file changed",
             )
-            self.assertIn("Global ChatGPT Session Contract v2 (Authoritative Reference)", prompt_fb)
+            self.assertIn("全局 ChatGPT 会话契约 v2（权威基线）", prompt_fb)
             self.assertLess(
-                prompt_fb.index("Global ChatGPT Session Contract v2"),
+                prompt_fb.index("全局 ChatGPT 会话契约 v2（权威基线）"),
                 prompt_fb.index("OWNER_B_BODY"),
             )
 
@@ -323,17 +323,16 @@ class ReleaseApprovalContractV2TestCase(unittest.TestCase):
             repo="oahcom/AiMemoryBrainArchitecture",
             pr_candidate_mode=True,
         )
-        self.assertIn("Single-PR Pre-Merge Owner Gate", pr_prompt)
-        self.assertIn("- Target Base Branch: `release/2026-12-14`", pr_prompt)
-        self.assertNotIn("- Candidate Branch:", pr_prompt)
+        self.assertIn("单 PR 合入前预审", pr_prompt)
+        self.assertIn("- 目标基准分支：`release/2026-12-14`", pr_prompt)
+        self.assertNotIn("- 候选分支：", pr_prompt)
         self.assertIn(
-            "- PR Candidate HEAD SHA (bind `release_sha` verbatim to this PR head commit; "
-            "this is the unmerged PR branch HEAD, NOT the current tip of `release/2026-12-14` — "
-            f"do NOT reject because `release/2026-12-14` has moved ahead): `{SHA}`",
+            "- PR 候选 HEAD SHA（将 `release_sha` 原样绑定至此未合入 PR 提交，"
+            f"切勿因 `release/2026-12-14` 已向前推进而拒收）：`{SHA}`",
             pr_prompt,
         )
-        self.assertIn(f"## Changed Files (`{BASE_SHA}..{SHA}`)\n", pr_prompt)
-        self.assertNotIn("## Changed Files (`main..release/2026-12-14`)", pr_prompt)
+        self.assertIn(f"### 变更文件（`{BASE_SHA}..{SHA}`）\n", pr_prompt)
+        self.assertNotIn("### 变更文件（`main..release/2026-12-14`）", pr_prompt)
         self.assertIn(f"AIMBA_RELEASE_APPROVAL:\nowner: J\nrelease_sha: {SHA}\n", pr_prompt)
         self.assertEqual(
             owner_state._extract_domain_scope_binding(pr_prompt),
@@ -353,8 +352,8 @@ class ReleaseApprovalContractV2TestCase(unittest.TestCase):
             diff_summary="1 file changed",
             pr_candidate_mode=True,
         )
-        self.assertIn("- Target Base Branch: `release/2026-12-14`", pr_prompt_no_base)
-        self.assertIn("## Changed Files (`main..release/2026-12-14`)\n", pr_prompt_no_base)
+        self.assertIn("- 目标基准分支：`release/2026-12-14`", pr_prompt_no_base)
+        self.assertIn("### 变更文件（`main..release/2026-12-14`）\n", pr_prompt_no_base)
 
         # 3) Default pr_candidate_mode=False preserves Stage 1 & Stage 2 release-branch rendering verbatim
         for oid in ("J", "A"):
@@ -370,11 +369,11 @@ class ReleaseApprovalContractV2TestCase(unittest.TestCase):
                 base_sha=BASE_SHA,
                 domain_scope_fingerprint=("c" * 64 if oid != "A" else None),
             )
-            self.assertNotIn("Single-PR Pre-Merge Owner Gate", rel_prompt)
-            self.assertNotIn("- Target Base Branch:", rel_prompt)
-            self.assertIn("- Candidate Branch: `release/2026-12-14`", rel_prompt)
-            self.assertIn(f"- Candidate HEAD SHA (must match verbatim): `{SHA}`", rel_prompt)
-            self.assertIn("## Changed Files (`main..release/2026-12-14`)\n", rel_prompt)
+            self.assertNotIn("单 PR 合入前预审", rel_prompt)
+            self.assertNotIn("- 目标基准分支：", rel_prompt)
+            self.assertIn("- 候选分支：`release/2026-12-14`", rel_prompt)
+            self.assertIn(f"- 候选 HEAD SHA（必须原样匹配）：`{SHA}`", rel_prompt)
+            self.assertIn("### 变更文件（`main..release/2026-12-14`）\n", rel_prompt)
             if oid != "A":
                 self.assertEqual(
                     owner_state._extract_domain_scope_binding(rel_prompt),
@@ -422,11 +421,11 @@ class ReleaseApprovalContractV2TestCase(unittest.TestCase):
             for key in ("owner_J", "owner_K"):
                 entry = plan["prompts"][key]
                 prompt = entry["prompt"]
-                self.assertIn("Single-PR Pre-Merge Owner Gate", prompt)
-                self.assertIn("- Target Base Branch: `release/2026-12-14`", prompt)
-                self.assertNotIn("- Candidate Branch:", prompt)
-                self.assertIn(f"## Changed Files (`{base_sha}..{head_sha}`)\n", prompt)
-                self.assertNotIn("## Changed Files (`main..release/2026-12-14`)", prompt)
+                self.assertIn("单 PR 合入前预审", prompt)
+                self.assertIn("- 目标基准分支：`release/2026-12-14`", prompt)
+                self.assertNotIn("- 候选分支：", prompt)
+                self.assertIn(f"### 变更文件（`{base_sha}..{head_sha}`）\n", prompt)
+                self.assertNotIn("### 变更文件（`main..release/2026-12-14`）", prompt)
                 self.assertIn("Owner A–K", prompt)
                 self.assertIn("严禁以“非 A–I 注册审批者”为由拒签", prompt)
                 self.assertIsNotNone(entry["prompt_core_spec_sha256"])

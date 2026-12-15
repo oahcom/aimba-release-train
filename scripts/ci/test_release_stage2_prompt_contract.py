@@ -171,16 +171,16 @@ class Stage2PromptContractTests(unittest.TestCase):
                 partial_batch=True,
                 source_release_branch=fx["today_branch"],
             )
-            self.assertIn("## Stage 1 Module Owner Approvals (B-I)", prompt)
+            self.assertIn("### Stage 1 模块主理人审批记录（B–K）", prompt)
             self.assertIn(f"release_sha=`{CANDIDATE_SHA}`", prompt)
             self.assertNotIn(f"sha=`{CANDIDATE_SHA[:12]}`", prompt)
             self.assertIn(f"session=`{OWNER_B_SID}`", prompt)
             self.assertIn("- Owner B: `VERIFIED`", prompt)
             self.assertNotIn(stage1_b.summary, prompt)
-            self.assertIn("Physical Blind-Review Isolation", prompt)
-            self.assertIn("Dispatcher-Verified Provenance", prompt)
-            self.assertIn("Cross-Account Provenance Rule", prompt)
-            self.assertIn("do NOT `REJECT` solely because you cannot query another owner's `so-mcp` session", prompt)
+            self.assertIn("物理盲审隔离", prompt)
+            self.assertIn("调度器机械校验溯源", prompt)
+            self.assertIn("跨账号溯源规则", prompt)
+            self.assertIn("切勿仅因无法跨账号查询 `so-mcp` 会话而 `REJECT`", prompt)
 
     def test_stage1_summary_injection_is_physically_stripped_and_provenance_sanitized(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -235,7 +235,7 @@ class Stage2PromptContractTests(unittest.TestCase):
                 source_release_branch=fx["today_branch"],
                 **common,
             )
-            self.assertIn("Included PRs (#3076, #3085) are ALREADY `MERGED` on GitHub", p_merged)
+            self.assertIn("包含 PR（#3076, #3085）已在 GitHub 合入", p_merged)
             self.assertIn(f"`{fx['today_branch']}`", p_merged)
             self.assertNotIn("Individual PRs intentionally remain OPEN on GitHub", p_merged)
 
@@ -248,8 +248,8 @@ class Stage2PromptContractTests(unittest.TestCase):
                 integrated_pr_numbers=[3076, 3085],
                 **common,
             )
-            self.assertIn("Already-integrated PRs (#3076, #3085) are ALREADY `MERGED` on GitHub", p_mixed)
-            self.assertIn("Newly queued staging PRs (#3090) intentionally remain `OPEN` on GitHub", p_mixed)
+            self.assertIn("已集成 PR（#3076, #3085）已在 GitHub 合入", p_mixed)
+            self.assertIn("新入列暂存 PR（#3090）在 Owner 审批通过执行 Phase 2 原子快进晋升前仍保持 `OPEN`", p_mixed)
 
             # 3. Newly queued only
             p_open = ra.build_owner_review_prompt(
@@ -260,8 +260,8 @@ class Stage2PromptContractTests(unittest.TestCase):
                 integrated_pr_numbers=[],
                 **common,
             )
-            self.assertIn("Newly queued staging PRs intentionally remain `OPEN` on GitHub", p_open)
-            self.assertIn("naturally shows GitHub state `MERGED`", p_open)
+            self.assertIn("新入列暂存 PR 在 Owner 审批通过执行 Phase 2 原子快进晋升前有意保持 `OPEN`", p_open)
+            self.assertIn("自然显示 `MERGED`", p_open)
 
     def test_prompt_documents_verify_review_evidence_and_non_chatgpt_worker_policy(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -279,8 +279,8 @@ class Stage2PromptContractTests(unittest.TestCase):
                     diff_summary="1 file changed",
                     trusted_ref=fx["main_sha"],
                 )
-                self.assertIn("`verify_review_evidence` has ALREADY machine-verified", prompt)
-                self.assertIn("`NON_CHATGPT_WORKER_RE`", prompt)
+                self.assertIn("`verify_review_evidence` 已在进入本门禁前完成机械取证校验", prompt)
+                self.assertIn("合法的非 ChatGPT `worker_session` 标识", prompt)
                 self.assertIn("`gemini-*` / `opencode-*`", prompt)
 
     def test_owner_gate_dual_path_prompt_hash_parity_and_stage2_full_sha(self) -> None:
@@ -314,7 +314,7 @@ class Stage2PromptContractTests(unittest.TestCase):
             live_hashes: Dict[str, str] = {}
 
             def fake_dispatch(_argv: Any, prompt: str, **_kw: Any) -> Tuple[str, str]:
-                if "FINAL CHIEF RELEASE OWNER" in prompt:
+                if "Stage 2 总发布主理人终审" in prompt:
                     dispatched_prompts["A"] = prompt
                     return _approval_text("A", sha, OWNER_A_SID, "APPROVE", "none", summary_a), OWNER_A_SID
                 dispatched_prompts["B"] = prompt
@@ -360,9 +360,9 @@ class Stage2PromptContractTests(unittest.TestCase):
             self.assertNotIn(f"sha=`{sha[:12]}`", stage2_prompt)
             self.assertNotIn(summary_b, stage2_prompt)
             self.assertIn("- Owner B: `VERIFIED`", stage2_prompt)
-            self.assertIn("Physical Blind-Review Isolation", stage2_prompt)
-            self.assertIn("Included PRs (#3076, #3085) are ALREADY `MERGED` on GitHub", stage2_prompt)
-            self.assertIn("`NON_CHATGPT_WORKER_RE`", stage2_prompt)
+            self.assertIn("物理盲审反锚定与代码意图守卫", stage2_prompt)
+            self.assertIn("#3076, #3085", stage2_prompt)
+            self.assertIn("^(?:gemini|opencode)-[a-z0-9][a-z0-9._-]{2,63}$", stage2_prompt)
             for oid in ("B", "A"):
                 self.assertEqual(
                     live_hashes[oid],

@@ -128,9 +128,9 @@ class ReleaseTrainStagingAndOwnerRoutingTests(unittest.TestCase):
             def fake_dispatch(eval_argv, prompt, *, require_session_id=True):
                 seen_prompts.append(prompt)
                 # Owner B rejects citing out-of-set PR #99999 -> must NOT eject #99999 or loop
-                sid = ob_sid if "Role: Owner B" in prompt else oa_sid
-                oid = "B" if "Role: Owner B" in prompt else "A"
-                sha_m = next(line.split("`")[1] for line in prompt.splitlines() if "Candidate HEAD SHA" in line)
+                sid = ob_sid if "审阅角色：Owner B" in prompt else oa_sid
+                oid = "B" if "审阅角色：Owner B" in prompt else "A"
+                sha_m = next(line.split("`")[1] for line in prompt.splitlines() if "候选 HEAD SHA" in line)
                 return (
                     f"AIMBA_RELEASE_APPROVAL:\nowner: {oid}\nrelease_sha: {sha_m}\n"
                     f"session_id: {sid}\nverdict: REJECT\nrejected_prs: 99999\nsummary: out-of-set\n",

@@ -41,8 +41,7 @@ try:
     )
     from scripts.ci.release_train_prompt_budget import enforce_owner_prompt_byte_budget
     from scripts.ci.release_train_eleven_questions import (
-        _FENCE_LINE_RE, _strip_non_authoritative_text, build_eleven_questions_prompt_block,
-        extract_zh_owner_prompt, mask_inline_backticks_preserving_offsets, strip_code_for_conflict_scan,
+        _FENCE_LINE_RE, _strip_non_authoritative_text, extract_zh_owner_prompt, mask_inline_backticks_preserving_offsets, strip_code_for_conflict_scan,
         strip_leading_yaml_frontmatter, strip_non_authoritative_block_markdown,
         strip_non_authoritative_both, strip_non_authoritative_both_with_meta,
         validate_eleven_questions_reply,
@@ -62,8 +61,7 @@ except ImportError:
     )
     from release_train_prompt_budget import enforce_owner_prompt_byte_budget  # type: ignore[no-redef]
     from release_train_eleven_questions import (  # type: ignore[no-redef]
-        _FENCE_LINE_RE, _strip_non_authoritative_text, build_eleven_questions_prompt_block,
-        extract_zh_owner_prompt, mask_inline_backticks_preserving_offsets, strip_code_for_conflict_scan,
+        _FENCE_LINE_RE, _strip_non_authoritative_text, extract_zh_owner_prompt, mask_inline_backticks_preserving_offsets, strip_code_for_conflict_scan,
         strip_leading_yaml_frontmatter, strip_non_authoritative_block_markdown,
         strip_non_authoritative_both, strip_non_authoritative_both_with_meta,
         validate_eleven_questions_reply,
@@ -281,15 +279,15 @@ def build_owner_review_prompt(
     is_chief = bool(spec.get("is_chief_owner"))
     if pr_candidate_mode:
         stage_label = (
-            "FINAL CHIEF RELEASE OWNER SIGN-OFF (Stage 2 — Single-PR Pre-Merge Owner Gate)"
+            "Stage 2 总发布主理人终审（单 PR 合入前预审）"
             if is_chief
-            else f"MODULE OWNER RELEASE GATE — Owner {owner_id} (Stage 1 — Single-PR Pre-Merge Owner Gate)"
+            else f"Stage 1 模块主理人发布门禁 — Owner {owner_id}（单 PR 合入前预审）"
         )
     else:
         stage_label = (
-            "FINAL CHIEF RELEASE OWNER SIGN-OFF (Stage 2)"
+            "Stage 2 总发布主理人终审"
             if is_chief
-            else f"MODULE OWNER RELEASE GATE — Owner {owner_id} (Stage 1)"
+            else f"Stage 1 模块主理人发布门禁 — Owner {owner_id}"
         )
 
     prior_block = _build_stage1_prior_approvals_block(prior_module_approvals)
@@ -306,7 +304,7 @@ def build_owner_review_prompt(
             prior_module_approvals=prior_module_approvals,
         )
 
-    pr_list = ", ".join(f"#{n}" for n in pr_numbers) if pr_numbers else "(none)"
+    pr_list = ", ".join(f"#{n}" for n in pr_numbers) if pr_numbers else "（无）"
     scope_result = (
         scope_owner_review_context(owner_id, config, changed_files=changed_files, diff_summary=diff_summary)
         if domain_scoped
@@ -316,31 +314,27 @@ def build_owner_review_prompt(
     effective_diff = scope_result.scoped_diff_summary if scope_result is not None else diff_summary
     files_preview = "\n".join(f"- `{sanitize_path_for_prompt(f)}`" for f in effective_files[:80])
     if len(effective_files) > 80:
-        files_preview += f"\n- ... ({len(effective_files) - 80} more files)"
+        files_preview += f"\n- ...（另有 {len(effective_files) - 80} 个文件）"
     if scope_result is not None and scope_result.cross_module_overview:
         files_preview = f"{scope_result.cross_module_overview}\n{files_preview}"
 
     baseline_only_block = ""
     if baseline_only and not partial_batch:
         baseline_only_block = (
-            "## Baseline-Only Review Mode (0 New Candidate PRs)\n"
-            "- All newly queued candidate PRs have been ejected; `release_sha` equals the already-integrated baseline only.\n"
-            "- Apply the same Owner review standards without lowering defect or risk thresholds.\n"
-            "- If the already-integrated baseline has no real defect or material unverified risk, output `verdict: APPROVE` with `rejected_prs: none`.\n"
-            "- If an already-integrated baseline PR has a real defect, output `verdict: REJECT` and cite the exact offending positive PR number(s) from `Included PRs` in `rejected_prs` (which isolates only the offending PR(s) and git-conflicting dependents from this promotion replay without rewriting the integration branch, allowing unrelated passing PRs to promote cleanly).\n"
-            "- NEVER output `verdict: REJECT` with `rejected_prs: none` or `[]`; that is an invalid Fail-Closed contract violation.\n\n"
+            "### 仅基线复审模式（0 个新增候选 PR）\n"
+            "- 所有新入列候选 PR 已剔除，当前 `release_sha` 仅等于已集成基线；仍按同等 Owner 审查标准执行。\n"
+            "- 若已集成基线无真实缺陷或未核实高风险，输出 `verdict: APPROVE`、`rejected_prs: none`；"
+            "若存在真实缺陷，输出 `verdict: REJECT` 并在 `rejected_prs` 列出精确正向 PR 编号（严禁 `REJECT` 配 `none` 或 `[]`）。\n\n"
         )
 
     partial_batch_block = ""
     if partial_batch:
         src_branch = sanitize_path_for_prompt(str(source_release_branch).strip())
         partial_batch_block = (
-            "## Prefix Small-Batch Incremental Promotion Mode\n"
-            f"- This run is an authorized prefix small-batch incremental promotion (`--max-commits` / `AIMBA_MAX_COMMITS_PER_BATCH`): `{release_branch}` (`{release_sha}`) is intentionally a strict prefix slice of `{src_branch}`.\n"
-            f"- Review scope is strictly `main..{release_sha}` and the `Included PRs` listed above (`release_sha` is the frozen batch HEAD; `{release_branch}` is the staging branch; `{src_branch}` is the full source integration branch).\n"
-            f"- Do NOT `REJECT` solely because `{src_branch}` contains additional subsequent commits not yet included in this batch or because `{release_branch}` lags the tip of `{src_branch}`.\n"
-            f"- All technical, architectural, security, CI, invariant, and evidence gates on `main..{release_sha}` remain strictly enforced without relaxation.\n"
-            "- If any included PR in this batch has a real defect or material unverified risk, output `verdict: REJECT` and cite the exact offending positive PR number(s) from `Included PRs` in `rejected_prs` (which isolates only the offending PR(s) and git-conflicting dependents so unrelated passing PRs can still promote); NEVER output `verdict: REJECT` with `rejected_prs: none` or `[]`.\n\n"
+            "### 前缀小批增量晋升模式\n"
+            f"- 本次为授权前缀小批增量晋升（`--max-commits` / `AIMBA_MAX_COMMITS_PER_BATCH`）：`{release_branch}`（`{release_sha}`）为 `{src_branch}` 的严格前缀切片。\n"
+            f"- 审阅范围严格限定于 `main..{release_sha}` 及上方包含 PR；切勿仅因 `{src_branch}` 包含后续提交或 `{release_branch}` 滞后于 `{src_branch}` 顶端而 `REJECT`。\n"
+            "- 技术、架构、安全、CI 与契约门禁仍严格执行；若批次内 PR 存在真实缺陷，输出 `verdict: REJECT` 并在 `rejected_prs` 列出精确正向 PR 编号（严禁 `REJECT` 配 `none` 或 `[]`）。\n\n"
         )
 
     effective_scope_fp = domain_scope_fingerprint
@@ -357,95 +351,86 @@ def build_owner_review_prompt(
     if pr_candidate_mode:
         diff_ref = f"`{base_sha}..{release_sha}`" if base_sha else f"PR HEAD `{release_sha}`"
         pr_context_line = (
-            f"- Release Train Context: Single-PR Pre-Merge Owner Gate — PR {pr_list} is an unmerged `OPEN` "
-            f"PR candidate targeting base branch `{release_branch}`. Inspect strictly the PR diff ({diff_ref}) "
-            f"and bind `release_sha` verbatim to `{release_sha}`; do NOT expect `{release_branch}` to point to "
-            f"`{release_sha}` and do NOT reject because `{release_branch}` has moved ahead.\n\n"
+            f"- 列车背景：单 PR 合入前预审 — PR {pr_list} 为面向基准分支 `{release_branch}` 的未合入 `OPEN` 候选 PR。"
+            f"请严格审阅该 PR diff（{diff_ref}）并将 `release_sha` 原样绑定至 `{release_sha}`；"
+            f"切勿期待 `{release_branch}` 指向 `{release_sha}`，也切勿因 `{release_branch}` 已向前推进而 `REJECT`。\n\n"
         )
         header_block = (
+            "<candidate_and_scope>\n"
             f"# {stage_label}\n"
-            f"- Review Mode: Single-PR Pre-Merge Owner Gate (单 PR 合入前预审)\n"
-            f"- Role: Owner {owner_id} — {role}\n"
-            + (f"- Target Repository: `{norm_repo}`\n" if norm_repo else "")
-            + f"- Target Base Branch: `{release_branch}`\n"
-            f"- PR Candidate HEAD SHA (bind `release_sha` verbatim to this PR head commit; this is the unmerged PR branch HEAD, NOT the current tip of `{release_branch}` — do NOT reject because `{release_branch}` has moved ahead): `{release_sha}`\n"
-            + (f"- Exact Diff Range (`base..head`): `{base_sha}..{release_sha}`\n" if base_sha else "")
+            f"- 审阅模式：单 PR 合入前预审\n"
+            f"- 审阅角色：Owner {owner_id} — {role}\n"
+            + (f"- 目标仓库：`{norm_repo}`\n" if norm_repo else "")
+            + f"- 目标基准分支：`{release_branch}`\n"
+            f"- PR 候选 HEAD SHA（将 `release_sha` 原样绑定至此未合入 PR 提交，切勿因 `{release_branch}` 已向前推进而拒收）：`{release_sha}`\n"
+            + (f"- 精确 Diff 范围（`base..head`）：`{base_sha}..{release_sha}`\n" if base_sha else "")
             + (
-                f"- Domain Scope Fingerprint (`base..head`): `{effective_scope_fp}`\n"
+                f"- 领域范围指纹（`base..head`）：`{effective_scope_fp}`\n"
                 if (not is_chief and effective_scope_fp)
                 else ""
             )
-            + f"- Included PRs: {pr_list}\n\n"
+            + f"- 包含 PR：{pr_list}\n\n"
             + pr_context_line
         )
     else:
         header_block = (
+            "<candidate_and_scope>\n"
             f"# {stage_label}\n"
-            f"- Role: Owner {owner_id} — {role}\n"
-            + (f"- Target Repository: `{norm_repo}`\n" if norm_repo else "")
-            + f"- Candidate Branch: `{release_branch}`\n"
-            f"- Candidate HEAD SHA (must match verbatim): `{release_sha}`\n"
-            + (f"- Exact Diff Range (`base..head`): `{base_sha}..{release_sha}`\n" if base_sha else "")
+            f"- 审阅角色：Owner {owner_id} — {role}\n"
+            + (f"- 目标仓库：`{norm_repo}`\n" if norm_repo else "")
+            + f"- 候选分支：`{release_branch}`\n"
+            f"- 候选 HEAD SHA（必须原样匹配）：`{release_sha}`\n"
+            + (f"- 精确 Diff 范围（`base..head`）：`{base_sha}..{release_sha}`\n" if base_sha else "")
             + (
-                f"- Domain Scope Fingerprint (`base..head`): `{effective_scope_fp}`\n"
+                f"- 领域范围指纹（`base..head`）：`{effective_scope_fp}`\n"
                 if (not is_chief and effective_scope_fp)
                 else ""
             )
-            + f"- Included PRs: {pr_list}\n\n"
+            + f"- 包含 PR：{pr_list}\n\n"
             + f"{_build_release_train_context_line(release_branch=release_branch, pr_numbers=pr_numbers, integrated_pr_numbers=integrated_pr_numbers, baseline_only=baseline_only, partial_batch=partial_batch, source_release_branch=source_release_branch)}"
         )
     mission_block = build_v4_mission_block(owner_id=owner_id, role=role, is_chief=is_chief)
     v4_protocol_block = build_v4_review_protocol_block(is_chief=is_chief)
-    core_footer_block = (
-        f"## Anti-Bias & Independent Verification\n"
-        f"- Default stance: skeptical and adversarial; independently review the candidate, NOT a rubber-stamp exercise.\n"
-        f"- Do NOT anchor on green CI checks, prior Stage 1 approvals, or another owner's conclusions; independently validate every material claim.\n"
-        f"- Independently verify cross-PR semantic conflicts, architecture and security invariants, edge cases, reversibility/rollback safety, and test blind spots.\n"
-        f"- Verify that each PR understands and preserves original code design intent, boundary contracts, and defensive guards (or explicitly justifies intentional contract evolution); reject symptom-only patches that silently weaken invariants.\n"
-        f"- Cross-Repo Business-Domain Responsibility: path prefixes are baseline trigger signals only, NEVER visibility boundaries; inspect your business domain across the full repository.\n"
-        f"- Anti-Over-Engineering & Anti-Scaffolding Gate: block ONLY P1 structural complexity (unnecessary scaffolding, dead abstractions, patch-on-patch workarounds, duplicated retry/account-switching logic that belongs in `so-mcp`); NEVER reject for style or formatting NITs.\n"
-        f"- Cite exact repository file paths, symbols, or named invariants in `summary` so the rationale is concrete and auditable.\n"
-        f"- Reject and populate exact offending PR numbers in `rejected_prs` if ANY real defect or material unverified risk exists; do not approve on absence of a reproduced failure.\n\n"
-        f"{v4_protocol_block}"
-        f"## Baseline Noise & Legacy Process Scope (Non-Blocking)\n"
-        f"- Strict Scope Limit: The baseline-noise exemptions below apply ONLY to pre-existing historical noise completely unrelated to this batch's diff (`base..release_sha`).\n"
-        f"- Fail-Closed Hard Floor: ANY security, contract, gate/CI, invariant, or P1 structural complexity defect introduced or touched by this batch (including any P0/P1 defect excused under a \"legacy\" or \"pre-existing\" label) MUST still trigger a strict Fail-Closed `REJECT`.\n"
-        f"- Pre-existing `main`-baseline failures on non-required workflows completely unrelated to this batch's diff (such as `Repository hygiene` legacy `AID-2027-018` `prompt_file_bytes` or `Work Item manifest schema` with `regressions: 0`) are NOT regressions introduced by the candidate and MUST NOT be used as grounds for `REJECT` when all required repository CI checks pass (as enforced by branch protection / GitHub Actions).\n"
-        f"- Do NOT `REJECT` already-integrated PRs solely for minor historical reviewer formatting variations (e.g. `VERDICT: APPROVE` vs `Final Verdict: APPROVE`) when `so-mcp` records show genuine independent approval.\n"
-        f"- Separate Conditional Process Exemption (Stage 1): Do NOT `REJECT` in Stage 1 solely for missing a separate pre-train cross-owner sign-off memo when both impacted Owners are independently reviewing this exact candidate in Stage 1/Stage 2 and no technical conflict exists.\n"
-        f"- Pre-Gate Machine Evidence Verification: `verify_review_evidence` has ALREADY machine-verified all included PRs' review evidence, exact HEAD SHA bindings, and worker/reviewer independence before entering this Owner Gate.\n"
-        f"- Non-ChatGPT Worker Sessions: `worker_session` identifiers matching `NON_CHATGPT_WORKER_RE` (`gemini-*` / `opencode-*`, pattern `^(?:gemini|opencode)-[a-z0-9][a-z0-9._-]{{2,63}}$`) are authorized, policy-compliant worker identifiers (not ChatGPT `so-mcp` UUIDs); do NOT `REJECT` because a PR's `worker_session` uses a compliant `gemini-*` or `opencode-*` identifier.\n"
-        f"- Release-Branch HEAD Drift & Historical Ejection Comments (Non-Blocking): Remote `release/*` branch HEAD advancement/drift after `release_sha` was snapshotted, as well as historical release-train ejection or retry comments on the PR/issue, are normal release-train scheduling dynamics and MUST NOT be used as grounds for `REJECT`; evaluate strictly the exact frozen git diff range (`base..release_sha`) and current candidate code/contracts.\n\n"
-        f"## Trusted Session ID Handling\n"
-        f"Omit `session_id` completely from the `AIMBA_RELEASE_APPROVAL:` block. Never fabricate a session UUID; the trusted dispatcher binds your verified `session_id` automatically.\n\n"
-        f"{baseline_only_block}"
-        f"{partial_batch_block}"
-        f"{build_eleven_questions_prompt_block(release_sha=release_sha, trusted_ref=trusted_ref)}"
-        f"## Mandatory Output Contract\n"
-        f"Evaluate cross-PR semantic conflicts, domain/architecture invariants, "
-        f"test blind spots, reversibility, and scope fidelity within your authority. "
-        f"End your response with the exact machine-verifiable block as raw plain text "
-        f"(emit each `key: value` line directly at column 0 in plain text, without Markdown code fences or '>' quote prefixes):\n\n"
-        f"AIMBA_RELEASE_APPROVAL:\n"
+    rmc_repo = norm_repo or "oahcom/AiMemoryBrainArchitecture"
+    rmc_base = base_sha or trusted_ref or "main"
+    rmc_scope_block = (
+        "### Rmc 仓库只读核查入口（按需取证）\n"
+        f"- 设备与仓库：`vm-43-ubuntu` / `{rmc_repo}`\n"
+        f"- 只读入口：内联信息不足时，按需通过 Rmc 只读工具（`exec_command`、`read`、`search`）执行 "
+        f"`gh api repos/{rmc_repo}/compare/{rmc_base}...{release_sha}`、`gh pr view`、`gh issue view` "
+        f"或工作区 `git diff {rmc_base}..{release_sha}` 核查原始代码与 CI 日志；若内联证据已充分，无需额外探索。\n\n"
+    )
+    scope_tail_block = f"{rmc_scope_block}{baseline_only_block}{partial_batch_block}</candidate_and_scope>\n\n"
+    output_contract_block = (
+        "<output_contract>\n"
+        "在回复末尾直接以纯文本顶格输出以下唯一裁决块（每行 `key: value` 必须位于第 0 列，严禁包裹在 Markdown 代码块或 `>` 引用块中；"
+        "完全省略 `session_id` 字段，切勿编造 UUID，可信调度器会自动绑定你的已校验 `session_id`）：\n\n"
+        "AIMBA_RELEASE_APPROVAL:\n"
         f"owner: {owner_id}\n"
         f"release_sha: {release_sha}\n"
-        f"verdict: APPROVE | REJECT | UNKNOWN\n"
-        f"rejected_prs: <comma-separated PR numbers if REJECT, or batch_block for unattributable whole-batch block, else none>\n"
-        f"summary: <2-4 concise sentences: business intent first, then concrete evidence/file:line rationale (or missing evidence if UNKNOWN)>\n"
+        "verdict: APPROVE | REJECT | UNKNOWN\n"
+        "rejected_prs: <REJECT 时填逗号分隔的精确 PR 编号，不可归因整批阻断填 batch_block，其余情况填 none>\n"
+        "summary: <2–4 句紧凑中文说明：先写业务意图，再给出具体 file:line 与证据依据（UNKNOWN 时指明缺失证据）>\n"
+        "</output_contract>\n"
     )
+    core_footer_block = f"{v4_protocol_block}\n\n{output_contract_block}"
     diff_cap = 2000 if (slim_prompt or base_sha) else 6000
     effective_diff_body = effective_diff[:diff_cap]
     if base_sha and not effective_diff_body.strip():
         effective_diff_body = (
-            f"(Slim prompt: inspect exact git range `{base_sha}..{release_sha}` and Included PRs {pr_list}; "
-            "raw diff intentionally omitted.)"
+            f"（精简提示词：按需直接核查精确 git 范围 `{base_sha}..{release_sha}` 及包含 PR {pr_list}，原始 diff 已省略。）"
         )
-    files_header = f"## Changed Files (`{base_sha}..{release_sha}`)\n" if (pr_candidate_mode and base_sha) else f"## Changed Files (`main..{release_branch}`)\n"
+    files_header = (
+        f"### 变更文件（`{base_sha}..{release_sha}`）\n"
+        if (pr_candidate_mode and base_sha)
+        else f"### 变更文件（`main..{release_branch}`）\n"
+    )
     budget_result = enforce_owner_prompt_byte_budget(
         mission_block=mission_block, global_contract=global_contract, baseline_prompt=baseline_prompt,
         header_block=header_block, roster_block=roster_block, prior_block=prior_block,
         files_header=files_header, files_body=files_preview,
-        diff_header="## Diff Summary\n", diff_body=effective_diff_body, core_footer_block=core_footer_block,
+        diff_header="### Diff 摘要\n", diff_body=effective_diff_body,
+        core_footer_block=core_footer_block, scope_tail_block=scope_tail_block, wrap_rules_tag=True,
     )
     prompt_text = budget_result.prompt_text
     if scope_result is not None:

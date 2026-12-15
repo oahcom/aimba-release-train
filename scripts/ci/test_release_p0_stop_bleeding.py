@@ -286,7 +286,7 @@ class TestFix2Fix3Fix4PromptContracts(unittest.TestCase):
         prompt = self._build_prompt()
         self.assertNotIn("6 required CI checks", prompt)
         self.assertIn(
-            "when all required repository CI checks pass (as enforced by branch protection / GitHub Actions).",
+            "且所有必需仓库 CI 检查均已按分支保护要求通过",
             prompt,
         )
 
@@ -302,9 +302,8 @@ class TestFix2Fix3Fix4PromptContracts(unittest.TestCase):
         for label, kwargs in modes:
             with self.subTest(mode=label):
                 prompt = self._build_prompt(**kwargs)
-                self.assertEqual(prompt.count("Release-Branch HEAD Drift"), 1)
-                self.assertEqual(prompt.lower().count("release-train ejection"), 1)
-                self.assertEqual(prompt.lower().count("remote `release/*`"), 1)
+                self.assertEqual(prompt.count("远端 `release/*` 分支 HEAD 推进/漂移"), 1)
+                self.assertEqual(prompt.count("历史踢出/重试评论"), 1)
                 self.assertIn("`base..release_sha`", prompt)
 
     def test_fix4_prompt_eliminates_pink_elephant_tag_names(self) -> None:
@@ -312,14 +311,14 @@ class TestFix2Fix3Fix4PromptContracts(unittest.TestCase):
         self.assertNotIn("<escape>", prompt.lower())
         self.assertNotIn("<box>", prompt.lower())
         self.assertNotIn("<badge>", prompt.lower())
-        self.assertIn("raw plain text", prompt)
+        self.assertIn("纯文本顶格输出", prompt)
         self.assertIn("AIMBA_RELEASE_APPROVAL:", prompt)
 
     def test_fix5_prompt_omits_session_id_line_and_keeps_dispatcher_binding_notice(self) -> None:
         prompt = self._build_prompt()
         self.assertNotIn("session_id: NOT_AVAILABLE", prompt)
-        self.assertIn("Never fabricate a session UUID", prompt)
-        self.assertIn("trusted dispatcher binds your verified `session_id` automatically", prompt)
+        self.assertIn("切勿编造 UUID", prompt)
+        self.assertIn("可信调度器会自动绑定你的已校验 `session_id`", prompt)
         tail = prompt.split("AIMBA_RELEASE_APPROVAL:\n", 1)[1]
         self.assertNotIn("session_id:", tail)
 

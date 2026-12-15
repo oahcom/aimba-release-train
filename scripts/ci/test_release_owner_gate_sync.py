@@ -180,10 +180,10 @@ class ReleaseOwnerGateSyncTests(unittest.TestCase):
                 diff_summary="1 file changed", trusted_ref=fx["main_sha"], baseline_only=True,
             )
             self.assertEqual(p_default, p_false)
-            self.assertNotIn("Baseline-Only Review Mode", p_default)
-            self.assertIn("Baseline-Only Review Mode (0 New Candidate PRs)", p_true)
+            self.assertNotIn("仅基线复审模式", p_default)
+            self.assertIn("仅基线复审模式（0 个新增候选 PR）", p_true)
             self.assertIn("verdict: APPROVE", p_true)
-            self.assertIn("NEVER output `verdict: REJECT` with `rejected_prs: none` or `[]`", p_true)
+            self.assertIn("严禁 `REJECT` 配 `none` 或 `[]`", p_true)
 
             # Standard APPROVE on surviving PR #101
             _git(work, "merge", "--no-ff", "-m", "merge 101", "pr-101")
@@ -195,7 +195,7 @@ class ReleaseOwnerGateSyncTests(unittest.TestCase):
 
             def fake_dispatch(_argv: Any, prompt: str, **_kw: Any) -> Tuple[str, str]:
                 seen_prompts.append(prompt)
-                owner = "A" if "FINAL CHIEF RELEASE OWNER" in prompt else "B"
+                owner = "A" if "owner: A\n" in prompt else "B"
                 sid = next(sids)
                 return _approval_text(owner, cand_sha, sid, "APPROVE", "none"), sid
 
@@ -214,7 +214,7 @@ class ReleaseOwnerGateSyncTests(unittest.TestCase):
             self.assertEqual(accepted, [100, 101])
             self.assertEqual(diags, [])
             self.assertEqual((owners, chief), (["B"], "A"))
-            self.assertTrue(all("Baseline-Only Review Mode" not in p for p in seen_prompts))
+            self.assertTrue(all("仅基线复审模式" not in p for p in seen_prompts))
 
     def test_category2_reject_with_pr_rebuilds_pushes_verifies_and_converges(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -247,8 +247,8 @@ class ReleaseOwnerGateSyncTests(unittest.TestCase):
                 )
                 self.assertEqual(remote_sha, cur_head)
                 self.assertNotEqual(cur_head, r1_sha)
-                self.assertNotIn("Baseline-Only Review Mode", prompt)
-                owner = "A" if "FINAL CHIEF RELEASE OWNER" in prompt else "B"
+                self.assertNotIn("仅基线复审模式", prompt)
+                owner = "A" if "owner: A\n" in prompt else "B"
                 return _approval_text(owner, cur_head, sid, "APPROVE", "none"), sid
 
             with mock.patch.object(gate.ra, "dispatch_chatgpt_owner_eval_with_session", side_effect=fake_dispatch):
@@ -364,7 +364,7 @@ class ReleaseOwnerGateSyncTests(unittest.TestCase):
                 sid = next(sids)
                 call_n["i"] += 1
                 if call_n["i"] == 1:
-                    self.assertNotIn("Baseline-Only Review Mode", prompt)
+                    self.assertNotIn("仅基线复审模式", prompt)
                     return _approval_text("B", r1_sha, sid, "REJECT", "101"), sid
                 # Round 2: remote staging and local HEAD MUST already be reset to integration_base_sha
                 self.assertEqual(_git(work, "rev-parse", "HEAD"), fx["integration_base_sha"])
@@ -373,9 +373,9 @@ class ReleaseOwnerGateSyncTests(unittest.TestCase):
                     fx["staging_branch"],
                 )
                 self.assertEqual(remote_sha, fx["integration_base_sha"])
-                self.assertIn("Baseline-Only Review Mode (0 New Candidate PRs)", prompt)
+                self.assertIn("仅基线复审模式（0 个新增候选 PR）", prompt)
                 round2_prompts.append(prompt)
-                owner = "A" if "FINAL CHIEF RELEASE OWNER" in prompt else "B"
+                owner = "A" if "owner: A\n" in prompt else "B"
                 verified_prompt_hashes[(owner, sid)] = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
                 return _approval_text(owner, fx["integration_base_sha"], sid, "APPROVE", "none"), sid
 
@@ -664,7 +664,7 @@ class ReleaseOwnerGateSyncTests(unittest.TestCase):
                 if round_idx["n"] == 0:
                     round_idx["n"] = 1
                     return _approval_text("B", last_good_sha, sid, "REJECT", "101"), sid
-                owner = "A" if "FINAL CHIEF RELEASE OWNER" in prompt else "B"
+                owner = "A" if "owner: A\n" in prompt else "B"
                 return _approval_text(owner, fx["integration_base_sha"], sid, "APPROVE", "none"), sid
 
             with mock.patch.object(gate.ra, "dispatch_chatgpt_owner_eval_with_session", side_effect=fake_dispatch):
@@ -707,7 +707,7 @@ class ReleaseOwnerGateSyncTests(unittest.TestCase):
                 work, "A", OWNERS_CFG_MINIMAL, partial_batch=False, **common
             )
             self.assertEqual(p_default, p_false)
-            self.assertNotIn("Prefix Small-Batch Incremental Promotion Mode", p_default)
+            self.assertNotIn("前缀小批增量晋升模式", p_default)
 
             # Fail-Closed: partial_batch=True without source_release_branch raises ValueError
             with self.assertRaises(ValueError):
@@ -724,13 +724,13 @@ class ReleaseOwnerGateSyncTests(unittest.TestCase):
                     baseline_only=True, partial_batch=True,
                     source_release_branch=fx["today_branch"], **common,
                 )
-                self.assertIn("## Prefix Small-Batch Incremental Promotion Mode", p_partial)
+                self.assertIn("### 前缀小批增量晋升模式", p_partial)
                 self.assertIn(f"main..{sha}", p_partial)
                 self.assertIn(fx["staging_branch"], p_partial)
                 self.assertIn(fx["today_branch"], p_partial)
-                self.assertIn("Do NOT `REJECT` solely because", p_partial)
-                self.assertIn("NEVER output `verdict: REJECT` with `rejected_prs: none` or `[]`", p_partial)
-                self.assertNotIn("Baseline-Only Review Mode", p_partial)
+                self.assertIn("切勿仅因", p_partial)
+                self.assertIn("严禁 `REJECT` 配 `none` 或 `[]`", p_partial)
+                self.assertNotIn("仅基线复审模式", p_partial)
                 self.assertNotIn("All newly queued candidate PRs have been ejected", p_partial)
 
     def test_partial_batch_owner_gate_dual_path_prompt_hash_and_hard_stop(self) -> None:
@@ -746,7 +746,7 @@ class ReleaseOwnerGateSyncTests(unittest.TestCase):
             sid_a = "99999999-2222-4222-8222-222222222222"
 
             def fake_dispatch(_argv: Any, prompt: str, **_kw: Any) -> Tuple[str, str]:
-                owner = "A" if "FINAL CHIEF RELEASE OWNER" in prompt else "B"
+                owner = "A" if "owner: A\n" in prompt else "B"
                 dispatched_prompts[owner] = prompt
                 sid = sid_a if owner == "A" else sid_b
                 return _approval_text(owner, sha, sid, "APPROVE", "none"), sid
@@ -768,7 +768,7 @@ class ReleaseOwnerGateSyncTests(unittest.TestCase):
             self.assertEqual(final_sha, sha)
             self.assertEqual(accepted, [100])
             for owner in ("B", "A"):
-                self.assertIn("## Prefix Small-Batch Incremental Promotion Mode", dispatched_prompts[owner])
+                self.assertIn("### 前缀小批增量晋升模式", dispatched_prompts[owner])
                 self.assertIn(fx["today_branch"], dispatched_prompts[owner])
                 self.assertNotIn("All newly queued candidate PRs have been ejected", dispatched_prompts[owner])
                 expected_h = hashlib.sha256(dispatched_prompts[owner].encode("utf-8")).hexdigest()
