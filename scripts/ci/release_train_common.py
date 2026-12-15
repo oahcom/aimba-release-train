@@ -25,11 +25,36 @@ def extract_comment_body(comment: Any) -> str:
     return ""
 
 
+def extract_pr_metadata_entries(
+    pr: Mapping[str, Any], key: str, *, missing_ok: bool = False,
+) -> Optional[List[Any]]:
+    """Normalize REST sequences and GraphQL ``{nodes: [...]}`` containers.
+
+    ``None`` signals a malformed/missing required container. Callers handling
+    authorization or promotion decisions must fail closed on that result.
+    """
+    if not isinstance(pr, Mapping) or not isinstance(key, str) or not key:
+        return None
+    if key not in pr:
+        return [] if missing_ok else None
+    raw = pr[key]
+    if isinstance(raw, Mapping):
+        if "nodes" not in raw:
+            return None
+        raw = raw.get("nodes")
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes, bytearray)):
+        return None
+    return list(raw)
+
+
 def extract_pr_comment_bodies(pr: Mapping[str, Any]) -> List[str]:
     """Extract comment body strings from a PR metadata mapping."""
+    comments = extract_pr_metadata_entries(pr, "comments", missing_ok=True)
+    if comments is None:
+        return []
     return [
         str(item.get("body") or "") if isinstance(item, Mapping) else str(item)
-        for item in (pr.get("comments") or ())
+        for item in comments
     ]
 
 

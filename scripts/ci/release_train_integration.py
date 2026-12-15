@@ -153,34 +153,18 @@ _BLOCKING_INTEGRATED_LABELS = frozenset({
     "owner-reject",
     "owner-rejected",
 })
-_OWNER_REJECT_ISOLATION_MARKER = "<!-- aimba-owner-reject-isolation:"
-
-
 def _has_blocking_label(meta: Any) -> bool:
     """Return True if PR metadata carries an ejected or blocking label."""
-    if not isinstance(meta, Mapping):
-        return False
-    labels = meta.get("labels")
-    if not isinstance(labels, Sequence) or isinstance(labels, (str, bytes, bytearray)):
-        return False
-    for entry in labels:
-        name = entry.get("name") if isinstance(entry, Mapping) else entry
-        if isinstance(name, str) and name.strip() in _BLOCKING_INTEGRATED_LABELS:
-            return True
-    return False
+    label_names = _int_helpers._extract_pr_label_names(meta)
+    if label_names is None:
+        return True
+    return any(name in _BLOCKING_INTEGRATED_LABELS for name in label_names)
 
 
 def _has_owner_reject_isolation_comment(meta: Any) -> bool:
     """Return True if PR metadata carries an aimba-owner-reject-isolation comment."""
-    if not isinstance(meta, Mapping):
-        return False
-    raw_comments = meta.get("comments")
-    if isinstance(raw_comments, Mapping):
-        raw_comments = raw_comments.get("nodes") or ()
-        bodies = extract_pr_comment_bodies({"comments": raw_comments})
-    else:
-        bodies = extract_pr_comment_bodies(meta)
-    return any(_OWNER_REJECT_ISOLATION_MARKER in body for body in bodies)
+    state = _int_helpers._owner_reject_isolation_comment_state(meta)
+    return state is None or state
 
 
 def _is_allowed_integration_base(base_ref: Any, integration_branch: str) -> Tuple[bool, bool]:

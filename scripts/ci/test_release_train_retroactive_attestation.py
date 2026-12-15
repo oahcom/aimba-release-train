@@ -238,6 +238,71 @@ class RetroactiveAttestationUnitAndGitTests(unittest.TestCase):
             self.assertNotIn("reason", rec)
         self.assertNotIn("attested_by_pr", verified[3])
 
+    def test_graphql_owner_reject_and_malformed_metadata_never_promote_ejected_ancestor(self) -> None:
+        self.repo.git("checkout", "-b", self.repo.today)
+        cases = (
+            (
+                "graphql_owner_reject_comment",
+                {"labels": {"nodes": [{"name": "release-ejected"}]},
+                 "comments": {"nodes": [{"body": "<!-- aimba-owner-reject-isolation: pr=#8201 owner=chatgpt -->"}]}},
+                False,
+            ),
+            (
+                "graphql_hard_label",
+                {"labels": {"nodes": [{"name": "do-not-merge"}]},
+                 "comments": {"nodes": []}},
+                False,
+            ),
+            (
+                "malformed_comments_container",
+                {"labels": {"nodes": [{"name": "release-ejected"}]},
+                 "comments": {"edges": []}},
+                False,
+            ),
+            (
+                "missing_optional_comments_is_compatible",
+                {"labels": {"nodes": []}},
+                True,
+            ),
+        )
+        for offset, (name, pr_meta, should_promote) in enumerate(cases):
+            with self.subTest(case=name):
+                ancestor_sha = self.repo.commit(f"{name}-ancestor.txt", "ancestor\n", f"feat: ancestor {name}")
+                attestor_pr = 8201 + offset
+                message = (
+                    f"chore(audit): attestor #{attestor_pr}\n\n"
+                    f"{_attestation_block([ancestor_sha], reason='audited') }"
+                )
+                attestor_sha = self.repo.commit(f"{name}-attestor.txt", "attestor\n", message)
+                verified = [{
+                    "pr_number": attestor_pr,
+                    "commit": {"sha": attestor_sha, "message": message},
+                    "pr_meta": {
+                        "state": "MERGED", "mergedAt": "2026-12-14T02:00:00Z",
+                        "mergeCommit": {"oid": attestor_sha},
+                    },
+                }]
+                blocked = [{
+                    "pr_number": 8200 + offset,
+                    "commit": {"sha": ancestor_sha},
+                    "reason": "release-ejected",
+                    "pr_meta": pr_meta,
+                }]
+                result, remaining = int_helpers.apply_retroactive_pr_attestations(
+                    verified, [], repo_dir=str(self.repo.work),
+                    commit_order={ancestor_sha: 0, attestor_sha: 1},
+                    append_verified_via_fn=lambda record, method: record.update({"verified_via": method}),
+                    blocked_attestors=blocked,
+                )
+                promoted = [item for item in result if item.get("commit", {}).get("sha") == ancestor_sha]
+                self.assertEqual(bool(promoted), should_promote)
+                self.assertEqual(remaining, [])
+                if should_promote:
+                    self.assertEqual(promoted[0].get("attested_by_pr"), attestor_pr)
+                else:
+                    self.assertEqual(len(result), 1)
+
+
     def test_negative_attestation_rejections_fail_closed(self) -> None:
         self.repo.git("checkout", "-b", self.repo.today)
         direct_sha = self.repo.commit("direct.txt", "d\n", "chore: direct push")

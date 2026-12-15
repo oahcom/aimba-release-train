@@ -25,6 +25,7 @@ _RETROACTIVE_ATTESTATION_RE = re.compile(
 )
 _ALLOWED_ATTESTATION_KEYS = frozenset({"version", "attested_commits", "reason"})
 from release_train_convergence import HARD_NON_CONVERGEABLE_LABELS as _HARD_NON_CONVERGEABLE_LABELS
+from release_train_common import extract_pr_metadata_entries
 _OWNER_REJECT_ISOLATION_MARKER = "aimba-owner-reject-isolation"
 
 
@@ -451,6 +452,38 @@ def _is_retroactively_promoted(item: Mapping[str, Any]) -> bool:
     return "retroactive_pr_attestation" in methods
 
 
+def _extract_pr_label_names(meta: Any) -> Optional[List[str]]:
+    """Return validated REST/GraphQL label names, or None for malformed metadata."""
+    if not isinstance(meta, Mapping):
+        return None
+    labels = extract_pr_metadata_entries(meta, "labels")
+    if labels is None:
+        return None
+    names: List[str] = []
+    for entry in labels:
+        name = entry.get("name") if isinstance(entry, Mapping) else entry
+        if not isinstance(name, str):
+            return None
+        names.append(name.strip().lower())
+    return names
+
+
+def _owner_reject_isolation_comment_state(meta: Any) -> Optional[bool]:
+    """Return marker presence; None means the comment container is malformed."""
+    if not isinstance(meta, Mapping):
+        return None
+    comments = extract_pr_metadata_entries(meta, "comments", missing_ok=True)
+    if comments is None:
+        return None
+    found = False
+    for comment in comments:
+        body = comment.get("body") if isinstance(comment, Mapping) else comment
+        if not isinstance(body, str):
+            return None
+        found = found or _OWNER_REJECT_ISOLATION_MARKER in body.lower()
+    return found
+
+
 def _collect_verified_attestors(
     verified: Sequence[Mapping[str, Any]],
     *,
@@ -485,23 +518,13 @@ def _collect_verified_attestors(
 
 def _has_hard_non_convergeable_label(rec: Mapping[str, Any]) -> bool:
     meta = rec.get("pr_meta")
-    if not isinstance(meta, Mapping):
+    label_names = _extract_pr_label_names(meta)
+    if label_names is None:
         return True
-    labels = meta.get("labels")
-    if not isinstance(labels, Sequence) or isinstance(labels, (str, bytes, bytearray)):
+    if any(name in _HARD_NON_CONVERGEABLE_LABELS for name in label_names):
         return True
-    if isinstance(labels, Sequence) and not isinstance(labels, (str, bytes, bytearray)):
-        for entry in labels:
-            name = entry.get("name") if isinstance(entry, Mapping) else entry
-            if isinstance(name, str) and name.strip().lower() in _HARD_NON_CONVERGEABLE_LABELS:
-                return True
-    comments = meta.get("comments")
-    if isinstance(comments, Sequence) and not isinstance(comments, (str, bytes, bytearray)):
-        for c in comments:
-            body = c.get("body") if isinstance(c, Mapping) else c
-            if isinstance(body, str) and _OWNER_REJECT_ISOLATION_MARKER in body.lower():
-                return True
-    return False
+    comment_state = _owner_reject_isolation_comment_state(meta)
+    return comment_state is None or comment_state
 
 
 def _match_verified_attestor(

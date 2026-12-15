@@ -10,6 +10,8 @@ from pathlib import Path
 
 from scripts.ci import release_train as rt
 from scripts.ci.release_train_integration import (
+    _has_blocking_label,
+    _has_owner_reject_isolation_comment,
     audit_integrated_commits,
     build_integration_protection_payload,
     diagnose_nonstandard_pr_bases,
@@ -24,6 +26,15 @@ from scripts.ci.release_train_integration import (
 
 
 class IntegrationProtectionTests(unittest.TestCase):
+    def test_graphql_metadata_nodes_are_shared_and_malformed_containers_fail_closed(self) -> None:
+        self.assertTrue(_has_blocking_label({"labels": {"nodes": [{"name": "do-not-merge"}]}}))
+        self.assertTrue(_has_owner_reject_isolation_comment({
+            "comments": {"nodes": [{"body": "<!-- aimba-owner-reject-isolation: pr=#1 -->"}]},
+        }))
+        self.assertTrue(_has_blocking_label({"labels": {"edges": []}}))
+        self.assertTrue(_has_owner_reject_isolation_comment({"comments": {"edges": []}}))
+        self.assertFalse(_has_owner_reject_isolation_comment({}))
+
     def test_nonstandard_pr_bases_reject_invalid_calendar_release_dates(self) -> None:
         for branch in ("release/2026-02-30", "release/2026-99-99"):
             with self.subTest(branch=branch):
@@ -110,6 +121,7 @@ class IntegrationProtectionTests(unittest.TestCase):
                 "state": "MERGED", "mergedAt": "2026-12-06T00:00:00Z",
                 "baseRefName": "release/2026-12-06",
                 "mergeCommit": {"oid": "a" * 40},
+                "labels": [],
             }
 
         verified, unverified = audit_integrated_commits(

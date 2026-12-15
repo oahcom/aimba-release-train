@@ -959,11 +959,22 @@ def build_default_turbo_convergence_hook(
         if not ancestors:
             return []
         release_branch = str(getattr(identity, "today_branch", "") or "")
-        if release_branch:
-            fetch = _default_run_git(eff_repo_dir, ["fetch", "origin", release_branch])
-            if fetch.returncode != 0:
+        fetch_main = _default_run_git(
+            eff_repo_dir,
+            ["fetch", "origin", "+refs/heads/main:refs/remotes/origin/main"],
+        )
+        if fetch_main.returncode != 0:
+            raise RuntimeError(
+                f"Fail-Closed: git fetch origin main failed: {fetch_main.stderr.strip()}"
+            )
+        if release_branch and release_branch != "main":
+            fetch_release = _default_run_git(
+                eff_repo_dir,
+                ["fetch", "origin", f"+refs/heads/{release_branch}:refs/remotes/origin/{release_branch}"],
+            )
+            if fetch_release.returncode != 0:
                 raise RuntimeError(
-                    f"Fail-Closed: git fetch origin {release_branch} failed: {fetch.stderr.strip()}"
+                    f"Fail-Closed: git fetch origin {release_branch} failed: {fetch_release.stderr.strip()}"
                 )
         return run_transient_convergence_hook(
             repo=repo,

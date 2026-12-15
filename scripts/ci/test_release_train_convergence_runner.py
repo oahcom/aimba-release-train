@@ -298,6 +298,18 @@ class ConvergenceRunnerTests(unittest.TestCase):
         self.assertTrue(_has_hard_non_convergeable_label({"pr_meta": {"labels": [{"name": "Owner-Reject"}]}}))
         self.assertTrue(_has_hard_non_convergeable_label({"pr_meta": {"labels": ["needs-owner-triage"]}}))
         self.assertTrue(_has_hard_non_convergeable_label({"pr_meta": {"comments": [{"body": "<!-- aimba-owner-reject-isolation -->"}]}}))
+        self.assertTrue(_has_hard_non_convergeable_label({"pr_meta": {
+            "labels": {"nodes": []},
+            "comments": {"nodes": [{"body": "<!-- aimba-owner-reject-isolation: pr=#1 -->"}]},
+        }}))
+        self.assertTrue(_has_hard_non_convergeable_label({"pr_meta": {
+            "labels": {"nodes": [{"name": "do-not-merge"}]}, "comments": {"nodes": []},
+        }}))
+        self.assertTrue(_has_hard_non_convergeable_label({"pr_meta": {
+            "labels": [], "comments": {"edges": []},
+        }}))
+        self.assertTrue(_has_hard_non_convergeable_label({"pr_meta": {"labels": None}}))
+        self.assertFalse(_has_hard_non_convergeable_label({"pr_meta": {"labels": []}}))
         ok_c, rsn_c = check_convergence_guardrails(
             ConvergenceDecision("revert", "a" * 40, 10, "dup", ("a" * 40,)),
             target_subject="chore(convergence): retroactively attest #10",
@@ -840,7 +852,10 @@ class ConvergenceRunnerTests(unittest.TestCase):
             sha_a = repo.commit("shared.txt", "base\nA\n", "feat: A (#7101)")
             base_sha = repo.commit("shared.txt", "base\nB\n", "feat: downstream (#7102)")
             _git(root, "branch", "release/2026-12-15", base_sha)
-            _git(root, "remote", "add", "origin", td)
+            bare = root / "origin.git"
+            _git(root, "init", "--bare", str(bare))
+            _git(root, "remote", "add", "origin", str(bare))
+            _git(root, "push", "origin", "HEAD:refs/heads/main", "release/2026-12-15:refs/heads/release/2026-12-15")
             ancestor = BlockingAncestor(
                 sha=sha_a, pr_number=7101, subject="feat: A (#7101)",
                 downstream_prs=(7102,), overlapping_files=("shared.txt",), labels=("release-ejected",),
@@ -1109,9 +1124,13 @@ class ConvergenceRunnerTests(unittest.TestCase):
             downstream_prs=(8141,), overlapping_files=("x.py",), labels=("release-ejected",),
         )
         responses = [
+            SimpleNamespace(returncode=0, stdout="a" * 40 + "\n", stderr=""),
             SimpleNamespace(returncode=0, stdout=json.dumps({"number": 8140, "title": "Ancestor A", "state": "CLOSED", "body": "Fixes #8142", "labels": [{"name": "release-ejected"}], "closingIssuesReferences": []}), stderr=""),
             SimpleNamespace(returncode=0, stdout=json.dumps({"number": 8142, "title": "Issue A", "state": "CLOSED"}), stderr=""),
             SimpleNamespace(returncode=0, stdout="b" * 40 + "\tfix: replacement for #8140\n", stderr=""),
+            SimpleNamespace(returncode=0, stdout="", stderr=""),
+            SimpleNamespace(returncode=0, stdout="x.py\n", stderr=""),
+            SimpleNamespace(returncode=0, stdout="c" * 40 + "\tfix: replacement path\n", stderr=""),
         ]
         with mock.patch("scripts.ci.release_train_convergence_evidence.subprocess.run", side_effect=responses):
             evidence, complete = default_ancestor_context(
@@ -1122,6 +1141,7 @@ class ConvergenceRunnerTests(unittest.TestCase):
         self.assertIn("#8142: state=CLOSED", evidence)
         self.assertIn("merge conflict", evidence)
         self.assertIn("replacement for #8140", evidence)
+        self.assertIn("replacement path", evidence)
 
     def test_27_strict_ancestor_schema_nested_state_validation_and_safe_scan_error(self) -> None:
         import json
@@ -1141,7 +1161,9 @@ class ConvergenceRunnerTests(unittest.TestCase):
             stdout=json.dumps({"number": 8140, "title": "A", "state": "CLOSED", "body": "", "labels": []}),
             stderr="",
         )
-        with mock.patch("scripts.ci.release_train_convergence_evidence.subprocess.run", return_value=missing_closing):
+        with mock.patch("scripts.ci.release_train_convergence_evidence.subprocess.run", side_effect=[
+            SimpleNamespace(returncode=0, stdout="a" * 40 + "\n", stderr=""), missing_closing,
+        ]):
             _, complete = default_ancestor_context("oahcom/aimba-release-train", ancestor, ejection_reason="conflict", repo_dir="/tmp")
         self.assertFalse(complete)
 
@@ -1151,9 +1173,20 @@ class ConvergenceRunnerTests(unittest.TestCase):
             stdout=json.dumps({"number": 8140, "title": "A", "state": "CLOSED", "body": "", "labels": None, "closingIssuesReferences": []}),
             stderr="",
         )
-        with mock.patch("scripts.ci.release_train_convergence_evidence.subprocess.run", return_value=null_labels):
+        with mock.patch("scripts.ci.release_train_convergence_evidence.subprocess.run", side_effect=[
+            SimpleNamespace(returncode=0, stdout="a" * 40 + "\n", stderr=""), null_labels,
+        ]):
             _, complete_null = default_ancestor_context("oahcom/aimba-release-train", ancestor, ejection_reason="conflict", repo_dir="/tmp")
         self.assertFalse(complete_null)
+
+        with mock.patch("scripts.ci.release_train_convergence_evidence.subprocess.run", return_value=SimpleNamespace(
+            returncode=128, stdout="", stderr="fatal: Needed a single revision",
+        )):
+            evidence, missing_main_complete = default_ancestor_context(
+                "oahcom/aimba-release-train", ancestor, ejection_reason="conflict", repo_dir="/tmp",
+            )
+        self.assertFalse(missing_main_complete)
+        self.assertIn("origin/main ref unavailable", evidence)
 
         # Nested attempt state corruption must raise ConvergenceStateError
         with tempfile.TemporaryDirectory() as td:
@@ -1174,6 +1207,45 @@ class ConvergenceRunnerTests(unittest.TestCase):
         self.assertEqual(ancs, [])
         self.assertIn("__scan_error__", reasons)
         self.assertIn("scan_incomplete:exception:RuntimeError", reasons["__scan_error__"])
+
+    def test_28_real_git_main_path_history_finds_replacement_without_pr_number(self) -> None:
+        import json
+        from unittest import mock
+        from scripts.ci import release_train_convergence_evidence as evidence_module
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = _TestRepo(root)
+            ancestor_sha = repo.commit("src/feature.py", "original\n", "feat: ancestor without PR number")
+            repo.commit("src/feature.py", "replacement\n", "fix: replacement implementation without references")
+            bare = root / "origin.git"
+            _git(root, "init", "--bare", str(bare))
+            _git(root, "remote", "add", "origin", str(bare))
+            _git(root, "push", "origin", "HEAD:refs/heads/main")
+            _git(root, "fetch", "origin", "+refs/heads/main:refs/remotes/origin/main")
+            ancestor = BlockingAncestor(
+                sha=ancestor_sha, pr_number=8140, subject="feat: ancestor without PR number",
+                downstream_prs=(), overlapping_files=("src/feature.py",), labels=("release-ejected",),
+            )
+            metadata = {
+                "number": 8140, "title": "Ancestor A", "state": "CLOSED", "body": "",
+                "labels": [], "closingIssuesReferences": [],
+            }
+            real_run = subprocess.run
+
+            def _run(args, *positional, **kwargs):
+                if args and args[0] == "gh":
+                    return subprocess.CompletedProcess(args, 0, json.dumps(metadata), "")
+                return real_run(args, *positional, **kwargs)
+
+            with mock.patch.object(evidence_module.subprocess, "run", side_effect=_run):
+                text, complete = evidence_module.default_ancestor_context(
+                    "oahcom/aimba-release-train", ancestor,
+                    ejection_reason="release replay conflict", repo_dir=str(root),
+                )
+            self.assertTrue(complete)
+            self.assertIn("fix: replacement implementation without references", text)
+            self.assertIn("changed-path:", text)
 
 
 if __name__ == "__main__":

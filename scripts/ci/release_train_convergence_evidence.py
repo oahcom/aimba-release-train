@@ -71,6 +71,26 @@ def default_ancestor_context(
     sha = str(getattr(ancestor, "sha", "") or "").strip()
     chunks: List[str] = [f"Original ejection reason: {ejection_reason or 'MISSING'}"]
     complete = bool(ejection_reason.strip())
+    main_ref_available = False
+    try:
+        main_ref = subprocess.run(
+            ["git", "rev-parse", "--verify", "refs/remotes/origin/main^{commit}"],
+            cwd=repo_dir, capture_output=True, text=True, check=False, timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        complete = False
+        chunks.append(f"origin/main ref verification error: {type(exc).__name__}: {exc}")
+    else:
+        main_sha = (main_ref.stdout or "").strip().lower()
+        if main_ref.returncode == 0 and re.fullmatch(r"[0-9a-f]{40}", main_sha):
+            main_ref_available = True
+            chunks.append(f"Verified origin/main commit: {main_sha}")
+        else:
+            complete = False
+            chunks.append(
+                f"origin/main ref unavailable or invalid (rc={main_ref.returncode}): "
+                f"{(main_ref.stderr or '').strip()[:300]}"
+            )
     if not isinstance(pr_number, int) or isinstance(pr_number, bool) or pr_number <= 0:
         return "\n".join(chunks + ["Ancestor PR metadata: unavailable (bare commit / invalid PR number)"]), False
     try:
@@ -128,18 +148,92 @@ def default_ancestor_context(
         else:
             issue_states.append(f"#{issue}: state={issue_data.get('state')} title={str(issue_data.get('title') or '')[:200]}")
     chunks.append(f"Linked Issue evidence: {issue_states if issue_states else 'no issue references found'}")
-    try:
-        replacement = subprocess.run(["git", "log", "origin/main", "--format=%H%x09%s", "--grep", f"#{pr_number}"], cwd=repo_dir, capture_output=True, text=True, check=False, timeout=30)
-    except (OSError, subprocess.SubprocessError) as exc:
-        complete = False
-        chunks.append(f"main replacement scan error: {type(exc).__name__}: {exc}")
-    else:
-        if replacement.returncode != 0:
+    if main_ref_available:
+        replacement_candidates: List[str] = []
+        scan_specs = [(f"PR #{pr_number}", f"#{pr_number}")]
+        scan_specs.extend((f"Issue #{issue}", f"#{issue}") for issue in issue_refs[:20])
+        for description, marker in scan_specs:
+            try:
+                replacement = subprocess.run(
+                    ["git", "log", "origin/main", "--max-count=100", "--format=%H%x09%s", "--grep", marker],
+                    cwd=repo_dir, capture_output=True, text=True, check=False, timeout=30,
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                complete = False
+                chunks.append(f"main {description} replacement scan error: {type(exc).__name__}: {exc}")
+                continue
+            if replacement.returncode != 0:
+                complete = False
+                chunks.append(
+                    f"main {description} replacement scan incomplete rc={replacement.returncode}: "
+                    f"{(replacement.stderr or '').strip()[:300]}"
+                )
+                continue
+            replacement_lines = replacement.stdout.splitlines()
+            if len(replacement_lines) >= 100:
+                complete = False
+                chunks.append(f"main {description} replacement scan reached its 100-commit bound")
+            replacement_candidates.extend(
+                f"{description}: {line}" for line in replacement_lines
+                if line.split("\t", 1)[0].strip() != sha
+            )
+        try:
+            changed = subprocess.run(
+                ["git", "diff-tree", "--root", "--no-commit-id", "--name-only", "--no-renames", "-r", "-m", sha],
+                cwd=repo_dir, capture_output=True, text=True, check=False, timeout=20,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
             complete = False
-            chunks.append(f"main replacement scan incomplete rc={replacement.returncode}: {replacement.stderr[:300]}")
+            chunks.append(f"ancestor changed-path scan error: {type(exc).__name__}: {exc}")
         else:
-            candidates = [line for line in replacement.stdout.splitlines() if line.split("\t", 1)[0].strip() != sha]
-            chunks.append(f"Potential replacement commits on origin/main for PR #{pr_number}: {candidates[:10] or 'none found'}")
+            if changed.returncode != 0:
+                complete = False
+                chunks.append(
+                    f"ancestor changed-path scan incomplete rc={changed.returncode}: "
+                    f"{(changed.stderr or '').strip()[:300]}"
+                )
+            else:
+                paths = sorted(set(line for line in changed.stdout.splitlines() if line))
+                if len(paths) > 50:
+                    complete = False
+                    paths = paths[:50]
+                if not paths:
+                    complete = False
+                    chunks.append("ancestor changed-path scan returned no paths; path-history coverage unavailable")
+                else:
+                    try:
+                        path_history = subprocess.run(
+                            ["git", "log", "origin/main", "--max-count=100", "--format=%H%x09%s", "--", *paths],
+                            cwd=repo_dir, capture_output=True, text=True, check=False, timeout=30,
+                        )
+                    except (OSError, subprocess.SubprocessError) as exc:
+                        complete = False
+                        chunks.append(f"main path-history scan error: {type(exc).__name__}: {exc}")
+                    else:
+                        if path_history.returncode != 0:
+                            complete = False
+                            chunks.append(
+                                f"main path-history scan incomplete rc={path_history.returncode}: "
+                                f"{(path_history.stderr or '').strip()[:300]}"
+                            )
+                        else:
+                            path_lines = path_history.stdout.splitlines()
+                            if len(path_lines) >= 100:
+                                complete = False
+                                chunks.append("main path-history scan reached its 100-commit bound")
+                            replacement_candidates.extend(
+                                f"changed-path: {line}" for line in path_lines
+                                if line.split("\t", 1)[0].strip() != sha
+                            )
+                chunks.append(f"Ancestor changed paths scanned on main: {paths[:50] if changed.returncode == 0 else 'unavailable'}")
+        deduped = list(dict.fromkeys(replacement_candidates))
+        chunks.append(
+            f"Potential replacement commits on origin/main for PR #{pr_number} "
+            f"(PR/Issue/path-history scans, max 100 commits per query): {deduped[:30] or 'none found'}"
+        )
+    else:
+        complete = False
+        chunks.append("main replacement scan skipped because origin/main ref is not verified")
     text = "\n\n".join(chunks)
     if len(text) > max_chars:
         text = text[:max_chars]
