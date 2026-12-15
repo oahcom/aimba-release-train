@@ -711,6 +711,8 @@ def _replay_commit_into(
     elif status == "skipped_empty":
         return
     elif err is not None:
+        if item.get("attested_by_pr") is not None and isinstance(err, dict) and "attested_by_pr" not in err:
+            err = {**err, "attested_by_pr": item.get("attested_by_pr")}
         ejected.append(err)
 
 

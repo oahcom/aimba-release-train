@@ -463,28 +463,58 @@ def prepare_staging_attested_batch(
     run_audit_fn: Callable[[Sequence[str]], Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]],
     ejected: List[Dict[str, Any]],
     batch_state: Optional[Dict[str, Any]],
+    isolated_unverified: Sequence[Dict[str, Any]] = (),
+    repo_dir: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """Bundle (A, B) attested pairs (scanning tail commits if needed) and prevent 0s spin-loops."""
     from release_train_convergence import bundle_attested_convergence_pairs
+    from _release_train_integration_helpers import _collect_verified_attestors, _promote_attested_blocked_records
 
     in_batch_prs = {
         int(item["pr_number"])
         for item in verified_integrated
-        if isinstance(item.get("pr_number"), int) and item["pr_number"] > 0
+        if isinstance(item.get("pr_number"), int) and not isinstance(item.get("pr_number"), bool) and item["pr_number"] > 0
     }
     needed_tail = any(
-        isinstance(item.get("attested_by_pr"), int) and item["attested_by_pr"] not in in_batch_prs
+        isinstance(item.get("attested_by_pr"), int)
+        and not isinstance(item.get("attested_by_pr"), bool)
+        and item["attested_by_pr"] not in in_batch_prs
         for item in verified_integrated
     )
     extra_verified: List[Dict[str, Any]] = []
-    if needed_tail:
+    if needed_tail or isolated_unverified:
         seen_shas = {
             str((item.get("commit") or {}).get("sha") or "")
             for item in verified_integrated
+        } | {
+            str((item.get("commit") or {}).get("sha") or "")
+            for item in isolated_unverified
+            if isinstance(item, dict)
         } | set(already_replayed_shas)
         tail_shas = [sha for sha in raw_commit_shas if sha not in seen_shas]
         if tail_shas:
             extra_verified, _ = run_audit_fn(tail_shas)
+    if isolated_unverified and extra_verified and repo_dir:
+        attestors = _collect_verified_attestors([*verified_integrated, *extra_verified], repo_dir=repo_dir)
+        promoted_a = _promote_attested_blocked_records(
+            [dict(item) for item in isolated_unverified],
+            attestors,
+            repo_dir=repo_dir,
+            append_verified_via_fn=lambda item, via: item.__setitem__(
+                "verified_via",
+                [*list(item.get("verified_via") or ()), via] if not isinstance(item.get("verified_via"), list) else [*item["verified_via"], via],
+            ),
+        )
+        if promoted_a:
+            promoted_shas = {
+                str((item.get("commit") or {}).get("sha") or "")
+                for item in promoted_a
+            }
+            ejected[:] = [
+                e for e in ejected
+                if str(e.get("commit") or "") not in promoted_shas
+            ]
+            verified_integrated = [*verified_integrated, *promoted_a]
     bundled, deferred = bundle_attested_convergence_pairs(verified_integrated, extra_verified=extra_verified)
     if deferred:
         for item in deferred:
@@ -518,19 +548,34 @@ def rollback_unpaired_replayed_commits(
     """If attestor B was ejected during replay, re-initialize staging without A (atomic (A, B))."""
     from release_train_convergence import enforce_replayed_pair_atomicity
 
-    safe_replayed, extra_ejections, rollback_needed = enforce_replayed_pair_atomicity(
-        replayed_integrated, replay_ejections,
-    )
-    if not rollback_needed:
-        return integration_base_sha, replayed_integrated, replay_ejections
-    replay_ejections.extend(extra_ejections)
-    if not safe_replayed:
-        return main_sha, [], replay_ejections
-    new_base, new_replayed, new_ejections = initialize_staging_branch_fn(
-        staging_branch, main_sha, safe_replayed, run_git, **init_kwargs,
-    )
-    replay_ejections.extend(new_ejections)
-    return new_base, new_replayed, replay_ejections
+    cur_base = integration_base_sha
+    cur_replayed = list(replayed_integrated)
+    cur_new_ejections = list(replay_ejections)
+    max_passes = len(cur_replayed) + 2
+    for _ in range(max_passes):
+        safe_replayed, extra_ejections, rollback_needed = enforce_replayed_pair_atomicity(
+            cur_replayed, cur_new_ejections,
+        )
+        if not rollback_needed:
+            return cur_base, cur_replayed, replay_ejections
+        replay_ejections.extend(extra_ejections)
+        if not safe_replayed:
+            reset = run_git(["checkout", "-B", staging_branch, main_sha])
+            if getattr(reset, "returncode", 0) != 0:
+                raise RuntimeError(
+                    f"Fail-Closed: could not reset {staging_branch} to {main_sha[:12]} after atomic rollback"
+                )
+            return main_sha, [], replay_ejections
+        cur_base, cur_replayed, cur_new_ejections = initialize_staging_branch_fn(
+            staging_branch, main_sha, safe_replayed, run_git, **init_kwargs,
+        )
+        replay_ejections.extend(cur_new_ejections)
+    reset = run_git(["checkout", "-B", staging_branch, main_sha])
+    if getattr(reset, "returncode", 0) != 0:
+        raise RuntimeError(
+            f"Fail-Closed: could not reset {staging_branch} to {main_sha[:12]} after bounded rollback"
+        )
+    return main_sha, [], replay_ejections
 
 
 def _record_top_up_unverified(
@@ -590,16 +635,29 @@ def _top_up_replayed_slots(
     from release_train_integration import replay_verified_commits
 
     pending = [sha for sha in raw_commit_shas if sha not in already_replayed_shas]
+    handled_shas = {
+        str((it.get("commit") or {}).get("sha") or "")
+        for it in replayed
+        if isinstance(it, dict)
+    } | {
+        str(ej.get("commit") or "")
+        for ej in replay_ejections
+        if isinstance(ej, dict)
+    }
+    handled_shas.discard("")
     cursor = initial_cursor
     added_any = False
     isolated_any = False
     while cursor < len(pending) and len(replayed) < effective_max:
         need = effective_max - len(replayed)
         next_end = min(len(pending), cursor + need)
-        chunk = pending[cursor:next_end]
-        if not chunk:
+        raw_chunk = pending[cursor:next_end]
+        if not raw_chunk:
             break
         cursor = next_end
+        chunk = [sha for sha in raw_chunk if sha not in handled_shas]
+        if not chunk:
+            continue
         more_verified, more_unverified = run_audit_fn(chunk)
         if _record_top_up_unverified(
             more_unverified,

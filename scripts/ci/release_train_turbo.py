@@ -197,6 +197,8 @@ def should_retry_immediately(
     """Immediate retry ONLY on tx checkpoint, main advancement, or partial_batch with remaining eligible work."""
     if has_tx_checkpoint or outcome.retry_class == "recovery_required":
         return True
+    if outcome.retry_class in ("blocked_transient", "blocked_permanent"):
+        return False
     s = outcome.summary
     main_before = str(s.get("main_before") or "")
     main_after = str(s.get("main_after") or "")

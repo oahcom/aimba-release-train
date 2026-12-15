@@ -491,8 +491,10 @@ def _collect_verified_attestors(
 def _has_hard_non_convergeable_label(rec: Mapping[str, Any]) -> bool:
     meta = rec.get("pr_meta")
     if not isinstance(meta, Mapping):
-        return False
+        return True
     labels = meta.get("labels")
+    if not isinstance(labels, Sequence) or isinstance(labels, (str, bytes, bytearray)):
+        return True
     if isinstance(labels, Sequence) and not isinstance(labels, (str, bytes, bytearray)):
         for entry in labels:
             name = entry.get("name") if isinstance(entry, Mapping) else entry

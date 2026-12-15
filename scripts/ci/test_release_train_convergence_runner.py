@@ -257,21 +257,36 @@ class ConvergenceRunnerTests(unittest.TestCase):
             rc = classify_retry_outcome_impl(status="blocked", promoted=False, partial_batch=bs_a["partial_batch"], ejected=ejected_a)
             self.assertEqual(rc, ("blocked_transient", 120, "transient_replay_blocked"))
 
-            # Case B: Tail B pulled in, then B fails replay -> A is rolled back atomically
+            # Case B: Real git repo where A is replayed onto staging, B fails replay -> staging resets to main_sha before top-up
+            repo = _TestRepo(Path(td))
+            main_sha = _git(Path(td), "rev-parse", "HEAD")
+            _git(Path(td), "checkout", "-b", "release-staging/2026-12-15")
+            a_sha = repo.commit("a.txt", "a\n", "A")
+            _git(Path(td), "checkout", main_sha)
+
+            def real_dirty_init(staging_branch, msha, verified_integrated, run_git, **kwargs):
+                seen_verified.append(list(verified_integrated))
+                run_git(["checkout", "-B", staging_branch, a_sha])
+                kept = [it for it in verified_integrated if it.get("pr_number") != 4201]
+                return a_sha, kept, [{"number": 4201, "commit": "b" * 40, "reason": "conflict", "transient": True}]
+
             seen_verified.clear()
             ejected_b: List[dict] = []
-            _base, replayed_b, _ej = _initialize_and_top_up_staging_branch(
-                gh=None, tmpdir=td, main_sha="0" * 40,
+            base_b, replayed_b, _ej = _initialize_and_top_up_staging_branch(
+                gh=None, tmpdir=td, main_sha=main_sha,
                 today_branch="release/2026-12-15", staging_branch="release-staging/2026-12-15",
                 integration_ref="origin/release/2026-12-15", cut_sha=None, partial_batch=False,
-                raw_commit_shas=["a" * 40, "b" * 40], already_replayed_shas=set(), commit_shas_count=2,
-                verified_integrated=[{"pr_number": 3944, "attested_by_pr": 4201, "commit": {"sha": "a" * 40}}],
+                raw_commit_shas=[a_sha, "b" * 40], already_replayed_shas=set(), commit_shas_count=2,
+                verified_integrated=[{"pr_number": 3944, "attested_by_pr": 4201, "commit": {"sha": a_sha}}],
                 unverified_integrated=[], isolated_unverified=[], effective_max=0, isolate_unverified=True,
                 ejected=ejected_b, batch_state={},
                 run_audit_fn=lambda shas: ([{"pr_number": 4201, "commit": {"sha": "b" * 40}}] if "b" * 40 in shas else [], []),
-                initialize_staging_branch_fn=fake_init, eject_replay_failures_fn=lambda *a, **kw: None,
+                initialize_staging_branch_fn=real_dirty_init, eject_replay_failures_fn=lambda *a, **kw: None,
             )
+            self.assertEqual(base_b, main_sha)
             self.assertEqual(replayed_b, [])
+            cur_head = _git(Path(td), "rev-parse", "release-staging/2026-12-15")
+            self.assertEqual(cur_head, main_sha)
             self.assertTrue(any(e.get("number") == 3944 and "atomic_rollback" in str(e.get("reason")) for e in ejected_b))
 
     def test_10_fail_closed_hard_labels_corrupt_state_worktree_and_diff_context(self) -> None:
@@ -401,8 +416,178 @@ class ConvergenceRunnerTests(unittest.TestCase):
                 self.assertEqual(action, "backoff_transient:transient_replay_blocked")
                 self.assertGreater(delay, 0.0)
                 self.assertEqual(hook_calls, ["transient_replay_blocked"])
+                outcome_pb = CycleOutcome(
+                    exit_code=1,
+                    summary={"status": "blocked", "promoted": False, "partial_batch": True},
+                    retry_class="blocked_transient",
+                    blocker_kind="transient_replay_blocked",
+                    retry_after_seconds=120,
+                )
+                act_pb, delay_pb = sup._decide_post_cycle(outcome_pb, ident, post_tx=False)
+                self.assertEqual(act_pb, "backoff_transient:transient_replay_blocked")
+                self.assertGreater(delay_pb, 0.0)
+                self.assertEqual(hook_calls, ["transient_replay_blocked", "transient_replay_blocked"])
             finally:
                 sup.close()
+
+    def test_11_p0_p1_hardening_diff_fail_closed_escalate_idempotent_cross_window_and_ancestors(self) -> None:
+        from release_train_convergence import BlockingAncestor, collect_blocking_ancestors_for_summary
+        from release_train_selection_replay import prepare_staging_attested_batch
+        from release_train_turbo import should_retry_immediately
+
+        for rc in ("blocked_transient", "blocked_permanent"):
+            self.assertFalse(
+                should_retry_immediately(
+                    CycleOutcome(
+                        exit_code=1,
+                        summary={"partial_batch": True},
+                        retry_class=rc,
+                        retry_after_seconds=120,
+                        blocker_kind="transient_replay_blocked",
+                    ),
+                    has_tx_checkpoint=False,
+                    remaining_eligible_prs=(101,),
+                )
+            )
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = _TestRepo(Path(td))
+            a_sha = repo.commit("a.txt", "a\n", "feat: A (#3944)")
+            from release_train_convergence import build_convergence_attestation_block
+            att_block = build_convergence_attestation_block((a_sha,), reason="valid")
+            b_sha = repo.commit("b.txt", "b\n", f"chore: attest (#4201)\n\n{att_block}")
+            ejected_list = [{"number": 3944, "commit": a_sha, "reason": "missing_review_evidence", "transient": True}]
+            bundled = prepare_staging_attested_batch(
+                verified_integrated=[],
+                raw_commit_shas=[a_sha, b_sha],
+                already_replayed_shas=set(),
+                run_audit_fn=lambda shas: (
+                    [{
+                        "pr_number": 4201,
+                        "commit": {"sha": b_sha},
+                        "pr_meta": {
+                            "state": "MERGED",
+                            "mergedAt": "2026-12-15T00:00:00Z",
+                            "mergeCommit": {"oid": b_sha},
+                            "body": f"aimba-retroactive-attestation: {a_sha}",
+                        },
+                    }] if b_sha in shas else [],
+                    [],
+                ),
+                ejected=ejected_list,
+                batch_state={},
+                isolated_unverified=[{"pr_number": 3944, "commit": {"sha": a_sha}, "pr_meta": {"labels": []}}],
+                repo_dir=td,
+            )
+            self.assertEqual([x["pr_number"] for x in bundled], [3944, 4201])
+            self.assertEqual(ejected_list, [])
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _TestRepo(root)
+            ai_calls = []
+            esc_calls = []
+            anc = BlockingAncestor(
+                sha="d" * 40, pr_number=3944, subject="bad sha",
+                downstream_prs=(4120,), overlapping_files=("f.py",), labels=("release-ejected",),
+            )
+            res = run_transient_convergence_hook(
+                repo="oahcom/AiMemoryBrainArchitecture",
+                release_branch="release/2026-12-15",
+                repo_dir=str(root),
+                blocking_ancestors=[anc],
+                ai_eval_fn=lambda p: ai_calls.append(p) or '{"action":"revert","reason":"x"}',
+                escalate_fn=lambda pr, sha, rsn: esc_calls.append((pr, sha, rsn)),
+                inflight_pr_fn=lambda _r, _s: False,
+                state_path=root / "state.json",
+            )
+            self.assertEqual(ai_calls, [])
+            self.assertEqual(len(esc_calls), 1)
+            self.assertEqual(res[0].status, "escalated")
+            res2 = run_transient_convergence_hook(
+                repo="oahcom/AiMemoryBrainArchitecture",
+                release_branch="release/2026-12-15",
+                repo_dir=str(root),
+                blocking_ancestors=[anc],
+                ai_eval_fn=lambda p: ai_calls.append(p) or '{"action":"revert","reason":"x"}',
+                escalate_fn=lambda pr, sha, rsn: esc_calls.append((pr, sha, rsn)),
+                inflight_pr_fn=lambda _r, _s: False,
+                state_path=root / "state.json",
+            )
+            self.assertEqual(len(esc_calls), 1)
+            self.assertEqual(res2[0].status, "skipped_guardrail")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = _TestRepo(root)
+            main_sha = _git(root, "rev-parse", "HEAD")
+            _git(root, "update-ref", "refs/remotes/origin/release/2026-12-15", main_sha)
+            anc_sha = repo.commit("shared.py", "v1\n", "feat: ancestor (#3944)")
+            dn_sha = repo.commit("shared.py", "v2\n", "feat: downstream (#4120)")
+            _git(root, "update-ref", "refs/remotes/origin/release/2026-12-15", dn_sha)
+
+            class _FakeGH:
+                def get_pr_metadata_for_integration_audit(self, pr):
+                    return {"labels": [{"name": "release-ejected"}]} if pr == 3944 else {"labels": []}
+
+            payload, reasons = collect_blocking_ancestors_for_summary(
+                _FakeGH(), "oahcom/AiMemoryBrainArchitecture", str(root), main_sha, "release/2026-12-15",
+                [{"number": 4120, "commit": dn_sha, "reason": "cherry_pick_blocked_by_missing_ancestor", "transient": True}],
+                resolve_pr_number_fn=lambda s: 3944 if s == anc_sha else (4120 if s == dn_sha else None),
+            )
+            self.assertEqual(len(payload), 1)
+            self.assertEqual(payload[0]["sha"], anc_sha)
+            self.assertEqual(payload[0]["downstream_prs"], [4120])
+            self.assertEqual(reasons[dn_sha], "cherry_pick_blocked_by_missing_ancestor")
+
+    def test_12_head_of_line_skip_and_ai_transient_failure_no_lockout(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = _TestRepo(root)
+            sha_a = repo.commit("a.txt", "a\n", "feat: A (#3944)")
+            sha_b = repo.commit("b.txt", "b\n", "feat: B (#3945)")
+            anc_a = BlockingAncestor(
+                sha=sha_a, pr_number=3944, subject="feat: A (#3944)",
+                downstream_prs=(4120,), overlapping_files=("a.txt",), labels=("release-ejected",),
+            )
+            anc_b = BlockingAncestor(
+                sha=sha_b, pr_number=3945, subject="feat: B (#3945)",
+                downstream_prs=(4121,), overlapping_files=("b.txt",), labels=("release-ejected",),
+            )
+            state_path = root / "hol_state.json"
+            esc_calls: List[int] = []
+
+            # 1) AI CLI transient empty response -> status=="failed", no escalation lockout
+            res_empty = run_transient_convergence_hook(
+                repo="oahcom/AiMemoryBrainArchitecture",
+                release_branch="release/2026-12-15",
+                repo_dir=td,
+                blocking_ancestors=[anc_a],
+                base_ref=sha_a,
+                ai_eval_fn=lambda _p: "",
+                escalate_fn=lambda pr, _s, _r: esc_calls.append(int(pr or 0)),
+                inflight_pr_fn=lambda _r, _s: False,
+                state_path=state_path,
+            )
+            self.assertEqual(len(res_empty), 1)
+            self.assertEqual(res_empty[0].status, "failed")
+            self.assertEqual(res_empty[0].reason, "ai_eval_empty_response")
+            self.assertEqual(esc_calls, [])
+
+            # 2) Next cycle: A has inflight PR -> skipped_guardrail, must NOT block B when max_per_cycle=1
+            res_hol = run_transient_convergence_hook(
+                repo="oahcom/AiMemoryBrainArchitecture",
+                release_branch="release/2026-12-15",
+                repo_dir=td,
+                blocking_ancestors=[anc_a, anc_b],
+                base_ref=sha_b,
+                max_per_cycle=1,
+                ai_eval_fn=lambda _p: '{"action":"attest","reason":"valid"}',
+                open_pr_fn=lambda *_a: "https://github.com/oahcom/AiMemoryBrainArchitecture/pull/9998",
+                inflight_pr_fn=lambda _r, s: s == sha_a,
+                state_path=state_path,
+            )
+            self.assertEqual([(r.target_pr, r.status) for r in res_hol], [(3944, "skipped_guardrail"), (3945, "pr_created")])
 
 
 if __name__ == "__main__":

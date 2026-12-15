@@ -275,6 +275,7 @@ def execute_convergence_action(
     escalate_fn: Optional[Callable[[Optional[int], str, str], None]] = None,
     conflict_resolver_fn: Optional[Callable[[str, str, Sequence[str]], Tuple[str, str]]] = None,
     has_inflight_pr: bool = False,
+    inflight_pr_fn: Optional[Callable[[str, str], bool]] = None,
     state_path: Optional[Path] = None,
     max_attempts: int = DEFAULT_MAX_CONVERGENCE_ATTEMPTS,
 ) -> ConvergenceExecutionResult:
@@ -290,13 +291,25 @@ def execute_convergence_action(
                 target_pr=decision.target_pr,
                 reason=str(exc),
             )
-        prior_attempts = int((state_data.get(decision.target_sha) or {}).get("attempts") or 0)
+        prev_entry = state_data.get(decision.target_sha) or {}
+        prior_attempts = int(prev_entry.get("attempts") or 0)
+        if decision.action == "escalate" and prev_entry.get("last_status") == "escalated":
+            return ConvergenceExecutionResult(
+                status="skipped_guardrail",
+                action="escalate",
+                target_sha=decision.target_sha,
+                target_pr=decision.target_pr,
+                reason="already_escalated",
+            )
+        eff_has_inflight = bool(has_inflight_pr) or (
+            bool(inflight_pr_fn(repo, decision.target_sha)) if inflight_pr_fn is not None else False
+        )
         ok_guard, guard_reason = check_convergence_guardrails(
             decision,
             target_subject=target_subject,
             prior_attempts=prior_attempts,
             max_attempts=max_attempts,
-            has_inflight_pr=has_inflight_pr,
+            has_inflight_pr=eff_has_inflight,
         )
         if not ok_guard:
             return ConvergenceExecutionResult(
@@ -405,9 +418,7 @@ def execute_convergence_action(
                 )
 
             try:
-                pr_url = open_pr_fn(repo, release_branch, branch_name, title, pr_body, wt_dir) if open_pr_fn is not None and _expects_wt(open_pr_fn) else (
-                    open_pr_fn(repo, release_branch, branch_name, title, pr_body) if open_pr_fn is not None else ""
-                )
+                pr_url = _invoke_open_pr(open_pr_fn, repo, release_branch, branch_name, title, pr_body, wt_dir) if open_pr_fn is not None else ""
             except Exception as exc:
                 _record_attempt(state_path, decision.target_sha, status="failed")
                 return ConvergenceExecutionResult(
@@ -483,16 +494,31 @@ def call_convergence_ai_cmd(
     return proc.stdout if proc.returncode == 0 else ""
 
 
-def _expects_wt(fn: Callable[..., Any]) -> bool:
+def _invoke_open_pr(
+    fn: Callable[..., str],
+    repo: str,
+    release_branch: str,
+    branch_name: str,
+    title: str,
+    pr_body: str,
+    wt_dir: str,
+) -> str:
     try:
-        return len(inspect.signature(fn).parameters) >= 6
+        params = inspect.signature(fn).parameters
     except (TypeError, ValueError):
-        return False
+        return fn(repo, release_branch, branch_name, title, pr_body)
+    if "repo_dir" in params and params["repo_dir"].kind == inspect.Parameter.KEYWORD_ONLY:
+        return fn(repo, release_branch, branch_name, title, pr_body, repo_dir=wt_dir)
+    if len(params) >= 6:
+        return fn(repo, release_branch, branch_name, title, pr_body, wt_dir)
+    return fn(repo, release_branch, branch_name, title, pr_body)
 
 
-def _read_commit_diff(repo_dir: str, target_sha: str, git_fn: Callable[[str, Sequence[str]], subprocess.CompletedProcess[str]] = _default_run_git) -> str:
+def _read_commit_diff(repo_dir: str, target_sha: str, git_fn: Callable[[str, Sequence[str]], subprocess.CompletedProcess[str]] = _default_run_git) -> Tuple[bool, str]:
     proc = git_fn(repo_dir, ["show", "--stat", "--patch", target_sha])
-    return proc.stdout[:6000] if proc.returncode == 0 else ""
+    if proc.returncode != 0:
+        return False, (proc.stderr or "git show failed").strip()
+    return True, proc.stdout[:6000]
 
 
 def default_has_inflight_pr(repo: str, target_sha: str) -> bool:
@@ -573,6 +599,18 @@ def default_escalate_convergence(
     """Fail-Closed escalation: label `needs-owner-triage` and comment on `target_pr`, raising on failure."""
     if not target_pr:
         raise RuntimeError(f"cannot escalate bare commit {target_sha[:12]} without PR number")
+    marker = f"[release-train-convergence] Escalated `{target_sha[:12]}`"
+    view = subprocess.run(
+        ["gh", "pr", "view", str(target_pr), "--repo", repo, "--json", "comments"],
+        capture_output=True, text=True, check=False, timeout=30,
+    )
+    if view.returncode == 0:
+        try:
+            comments = (json.loads(view.stdout or "{}") or {}).get("comments") or []
+            if any(isinstance(c, Mapping) and marker in str(c.get("body") or "") for c in comments):
+                return
+        except ValueError:
+            pass
     edit = subprocess.run(
         ["gh", "pr", "edit", str(target_pr), "--repo", repo, "--add-label", "needs-owner-triage"],
         capture_output=True, text=True, check=False, timeout=30,
@@ -621,21 +659,54 @@ def run_transient_convergence_hook(
     )
     eff_inflight = inflight_pr_fn or default_has_inflight_pr
     reasons_map = ejection_reasons_by_sha or {}
-    for ancestor in list(blocking_ancestors)[: max(1, int(max_per_cycle))]:
-        commit_diff = _read_commit_diff(repo_dir, ancestor.sha)
-        ejection_reason = str(reasons_map.get(ancestor.sha) or (", ".join(ancestor.labels) or "transient_replay_blocked"))
-        prompt = build_convergence_prompt(
-            ancestor,
-            commit_diff=commit_diff,
-            ejection_reason=ejection_reason,
-            release_branch=release_branch,
-        )
-        raw_resp = eval_fn(prompt)
-        decision = parse_ai_convergence_decision(
-            raw_resp,
-            target_sha=ancestor.sha,
-            target_pr=ancestor.pr_number,
-        )
+    budget = max(1, int(max_per_cycle))
+    executed = 0
+    for ancestor in blocking_ancestors:
+        if executed >= budget:
+            break
+        diff_ok, commit_diff_or_err = _read_commit_diff(repo_dir, ancestor.sha)
+        if not diff_ok:
+            decision = ConvergenceDecision(
+                action="escalate",
+                target_sha=ancestor.sha,
+                target_pr=ancestor.pr_number,
+                reason=f"failed_to_read_commit_diff: {commit_diff_or_err}",
+            )
+        else:
+            ejection_reason = str(reasons_map.get(ancestor.sha) or (", ".join(ancestor.labels) or "transient_replay_blocked"))
+            prompt = build_convergence_prompt(
+                ancestor,
+                commit_diff=commit_diff_or_err,
+                ejection_reason=ejection_reason,
+                release_branch=release_branch,
+            )
+            try:
+                raw_resp = eval_fn(prompt)
+            except Exception as exc:
+                results.append(ConvergenceExecutionResult(
+                    status="failed",
+                    action="escalate",
+                    target_sha=ancestor.sha,
+                    target_pr=ancestor.pr_number,
+                    reason=f"ai_eval_failed: {type(exc).__name__}: {exc}",
+                ))
+                executed += 1
+                continue
+            if not str(raw_resp or "").strip():
+                results.append(ConvergenceExecutionResult(
+                    status="failed",
+                    action="escalate",
+                    target_sha=ancestor.sha,
+                    target_pr=ancestor.pr_number,
+                    reason="ai_eval_empty_response",
+                ))
+                executed += 1
+                continue
+            decision = parse_ai_convergence_decision(
+                raw_resp,
+                target_sha=ancestor.sha,
+                target_pr=ancestor.pr_number,
+            )
         res = execute_convergence_action(
             decision,
             repo=repo,
@@ -646,10 +717,12 @@ def run_transient_convergence_hook(
             open_pr_fn=eff_open_pr,
             escalate_fn=eff_escalate,
             conflict_resolver_fn=conflict_resolver_fn,
-            has_inflight_pr=eff_inflight(repo, ancestor.sha),
+            inflight_pr_fn=eff_inflight,
             state_path=eff_state_path,
         )
         results.append(res)
+        if res.status != "skipped_guardrail":
+            executed += 1
     return results
 
 
@@ -684,6 +757,7 @@ def build_default_turbo_convergence_hook(
             blocking_ancestors=ancestors,
             ai_cmd=eff_ai_cmd,
             state_path=state_path,
+            ejection_reasons_by_sha=summary.get("ejection_reasons_by_sha") if isinstance(summary.get("ejection_reasons_by_sha"), Mapping) else None,
         )
 
     return _hook

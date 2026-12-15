@@ -124,6 +124,13 @@ class ReleaseTrainConvergenceTests(unittest.TestCase):
             build_convergence_attestation_block(["short"], reason="bad")
 
     def test_04_find_blocking_ancestors_ranks_and_skips_ignored_merges(self) -> None:
+        from release_train_convergence import find_blocking_ancestors
+        commits = [
+            {"sha": "1" * 40, "subject": "older", "pr_number": 1, "files": ["app.py"]},
+            {"sha": "2" * 40, "subject": "downstream", "pr_number": 2, "files": ["app.py"]},
+        ]
+        # Omitting labels_by_pr is a valid public call; unlabeled PRs are not blocked candidates.
+        self.assertEqual(find_blocking_ancestors(commits, [2]), [])
         commits = [
             {"sha": "0" * 40, "pr_number": None, "subject": "merge main", "files": ["f1.py", "f2.py"]},
             {"sha": "1" * 40, "pr_number": 10, "subject": "ejected base", "files": ["f1.py", "f2.py"]},
@@ -158,6 +165,83 @@ class ReleaseTrainConvergenceTests(unittest.TestCase):
         ok, msg = check_convergence_guardrails(ok_dec, prior_attempts=2, max_attempts=2)
         self.assertFalse(ok)
         self.assertIn("max_convergence_attempts_reached", msg)
+
+    def test_06_symmetric_pair_atomicity_and_bool_filtering(self) -> None:
+        from release_train_convergence import (
+            bundle_attested_convergence_pairs,
+            enforce_replayed_pair_atomicity,
+        )
+        kept, deferred = bundle_attested_convergence_pairs(
+            [
+                {"pr_number": True, "commit": {"sha": "a" * 40}},
+                {"pr_number": 7, "attested_by_pr": 1, "commit": {"sha": "b" * 40}},
+            ],
+            extra_verified=[{"pr_number": True, "commit": {"sha": "c" * 40}}],
+        )
+        self.assertEqual([x["pr_number"] for x in kept], [True])
+        self.assertEqual([x["pr_number"] for x in deferred], [7])
+
+        safe, extra, needed = enforce_replayed_pair_atomicity(
+            [{"pr_number": 4201, "commit": {"sha": "b" * 40}}, {"pr_number": 4300, "commit": {"sha": "c" * 40}}],
+            [{"number": 3944, "attested_by_pr": 4201, "commit": "a" * 40, "reason": "conflict", "transient": True}],
+        )
+        self.assertTrue(needed)
+        self.assertEqual([x["pr_number"] for x in safe], [4300])
+        self.assertEqual(extra[0]["number"], 4201)
+        self.assertIn("attested_pair_a_ejected_atomic_rollback", extra[0]["reason"])
+
+        # Transitive chain A -> B -> missing C must defer both B and A
+        kept_t, deferred_t = bundle_attested_convergence_pairs([
+            {"pr_number": 10, "attested_by_pr": 20, "commit": {"sha": "a" * 40}},
+            {"pr_number": 20, "attested_by_pr": 999, "commit": {"sha": "b" * 40}},
+            {"pr_number": 30, "commit": {"sha": "c" * 40}},
+        ])
+        self.assertEqual([x["pr_number"] for x in kept_t], [30])
+        self.assertEqual({x["pr_number"] for x in deferred_t}, {10, 20})
+
+    def test_07_cross_container_transitive_and_safe_collect_exception(self) -> None:
+        from unittest import mock
+        from release_train_convergence import bundle_attested_convergence_pairs, safe_collect_blocking_ancestors_for_summary
+        import io
+        import contextlib
+
+        # Cross-container transitive A (batch) -> B (extra) -> missing C must defer A and not pull B
+        kept_m, deferred_m = bundle_attested_convergence_pairs(
+            [{"pr_number": 10, "attested_by_pr": 20, "commit": {"sha": "a" * 40}}],
+            extra_verified=[{"pr_number": 20, "attested_by_pr": 999, "commit": {"sha": "b" * 40}}],
+        )
+        self.assertEqual(kept_m, [])
+        self.assertEqual([x["pr_number"] for x in deferred_m], [10])
+
+        # Cross-container transitive A (batch) -> B (extra) -> C (extra) must pull both B and C
+        kept_ok, deferred_ok = bundle_attested_convergence_pairs(
+            [{"pr_number": 10, "attested_by_pr": 20, "commit": {"sha": "a" * 40}}],
+            extra_verified=[
+                {"pr_number": 20, "attested_by_pr": 30, "commit": {"sha": "b" * 40}},
+                {"pr_number": 30, "commit": {"sha": "c" * 40}},
+            ],
+        )
+        self.assertEqual([x["pr_number"] for x in kept_ok], [10, 20, 30])
+        self.assertEqual(deferred_ok, [])
+
+        # safe_collect_blocking_ancestors_for_summary must log to stderr without NameError
+        stderr_buf = io.StringIO()
+        with mock.patch("release_train_convergence.collect_blocking_ancestors_for_summary", side_effect=RuntimeError("boom")):
+            with contextlib.redirect_stderr(stderr_buf):
+                ancestors, reasons = safe_collect_blocking_ancestors_for_summary(
+                    None, "oahcom/aimba-release-train", ".", "0" * 40, "release/2026-12-15", [],
+                )
+        self.assertEqual((ancestors, reasons), ([], {}))
+        self.assertIn("WARNING: failed to collect blocking_ancestors: RuntimeError: boom", stderr_buf.getvalue())
+
+    def test_08_missing_pr_meta_fail_closed_in_hard_non_convergeable(self) -> None:
+        from _release_train_integration_helpers import _has_hard_non_convergeable_label
+
+        self.assertTrue(_has_hard_non_convergeable_label({"pr_number": 3944}))
+        self.assertTrue(_has_hard_non_convergeable_label({"pr_number": 3944, "pr_meta": None}))
+        self.assertTrue(_has_hard_non_convergeable_label({"pr_number": 3944, "pr_meta": {}}))
+        self.assertFalse(_has_hard_non_convergeable_label({"pr_number": 3944, "pr_meta": {"labels": []}}))
+        self.assertTrue(_has_hard_non_convergeable_label({"pr_number": 3944, "pr_meta": {"labels": [{"name": "do-not-merge"}]}}))
 
 
 if __name__ == "__main__":
