@@ -230,6 +230,12 @@ def _eject_integrated_pr(
                         state_file, pr_number=pr_number, main_sha=str(main_sha or ""), fingerprint=fp,
                         label_applied=(True if label_ok else None), comment_posted=(True if comment_ok else None),
                     )
+                except StateIOError:
+                    raise
+                except OSError as ack_os_exc:
+                    if ack_os_exc.errno == errno.ELOOP:
+                        raise
+                    print(f"WARNING: failed to persist escalation ack for PR #{pr_number}: {type(ack_os_exc).__name__}: {ack_os_exc}", file=sys.stderr)
                 except Exception as ack_exc:
                     print(f"WARNING: failed to persist escalation ack for PR #{pr_number}: {type(ack_exc).__name__}: {ack_exc}", file=sys.stderr)
         return

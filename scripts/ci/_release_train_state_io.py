@@ -32,14 +32,15 @@ def _fsync_parent_dir(parent_dir: Path) -> None:
     finally:
         os.close(dir_fd)
 
-def open_nofollow_lock_file(lock_path: PathLike) -> int:
+def open_nofollow_lock_file(lock_path: PathLike, mode: int = 0o600) -> int:
     """Open or create a 0o600 regular lock file with O_NOFOLLOW (never truncates)."""
     target_lock = Path(lock_path)
     target_lock.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(str(target_lock), os.O_CREAT | os.O_RDWR | _O_NOFOLLOW, 0o600)
+    fd = os.open(str(target_lock), os.O_CREAT | os.O_RDWR | _O_NOFOLLOW, mode)
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise StateIOError(f"Refusing non-regular lock file: {target_lock}")
+        os.fchmod(fd, mode)
     except BaseException:
         os.close(fd)
         raise

@@ -110,12 +110,13 @@ def _clear_tx_checkpoint(lock_path: Path) -> None:
     cp = _tx_checkpoint_path(lock_path)
     if not cp.parent.exists():
         return
-    try:
-        with locked_state_file(cp, shared=False):
-            cp.unlink(missing_ok=True)
-    except OSError as exc:
-        if exc.errno == errno.ELOOP:
-            raise
+    with locked_state_file(cp, shared=False):
+        if cp.is_symlink():
+            raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), str(cp))
+        try:
+            cp.unlink()
+        except FileNotFoundError:
+            pass
 
 
 def _open_lock_file(lock_path: Path) -> int:

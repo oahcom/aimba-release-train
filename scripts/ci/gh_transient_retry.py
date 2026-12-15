@@ -122,9 +122,11 @@ def _safe_now(fn: Callable[[], float]) -> float:
     return time.time() if v is None else v
 
 def _compute_backoff_delay(base_s: float, attempt: int, jit: float, rand_fn: Callable[[], float], *, cap_seconds: float) -> float:
-    if base_s <= 0.0: return 0.0
+    if base_s <= 0.0:
+        return 0.0
     attempt = 0 if isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 0 else attempt
-    if attempt >= 64: return cap_seconds
+    if attempt >= 64:
+        return cap_seconds
     try:
         b, rv = base_s * (2 ** attempt), _safe_float(rand_fn)
         d = b + (b * jit * (0.0 if rv is None else max(0.0, min(1.0, rv))) if jit > 0 else 0.0)
@@ -140,7 +142,8 @@ def _format_reset_utc(ep: int | None) -> str:
     except (OverflowError, OSError, ValueError):
         return "epoch:overflow" if isinstance(ep, int) and ep.bit_length() > 64 else f"epoch:{ep}"
 
-def _default_log(msg: str) -> None: print(msg, file=sys.stderr)
+def _default_log(msg: str) -> None:
+    print(msg, file=sys.stderr)
 
 def clear_commit_pr_cache() -> None:
     _COMMIT_PR_CACHE.clear()
@@ -150,22 +153,28 @@ def get_commit_pr_cache_stats() -> Dict[str, int]:
     return {"hits": _COMMIT_PR_CACHE_STATS["hits"], "misses": _COMMIT_PR_CACHE_STATS["misses"], "size": len(_COMMIT_PR_CACHE)}
 
 def is_rate_limit_error(exc: BaseException) -> bool:
-    if isinstance(exc, RateLimitExceededError): return True
+    if isinstance(exc, RateLimitExceededError):
+        return True
     msg = str(exc)
     return not (_NON_TRANSIENT_CERT_ERROR.search(msg) or _NON_TRANSIENT_AUTH_OR_VALIDATION.search(msg)) and any(p.search(msg) for p in _RATE_LIMIT_PATTERNS)
 
 def is_transient_error(exc: BaseException) -> bool:
-    if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)): return True
-    if is_rate_limit_error(exc): return False
+    if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)):
+        return True
+    if is_rate_limit_error(exc):
+        return False
     msg = str(exc)
-    if _NON_TRANSIENT_CERT_ERROR.search(msg) or _NON_TRANSIENT_AUTH_OR_VALIDATION.search(msg) or _HTTP_403_RE.search(msg): return False
+    if _NON_TRANSIENT_CERT_ERROR.search(msg) or _NON_TRANSIENT_AUTH_OR_VALIDATION.search(msg) or _HTTP_403_RE.search(msg):
+        return False
     return any(p.search(msg) for p in _TRANSIENT_PATTERNS)
 
 def is_not_found_error(message: str) -> bool:
     text = (message or "").strip()
-    if not text: return False
+    if not text:
+        return False
     err = RuntimeError(text)
-    if _NON_404_HTTP_STATUS.search(text) or is_transient_error(err) or is_rate_limit_error(err): return False
+    if _NON_404_HTTP_STATUS.search(text) or is_transient_error(err) or is_rate_limit_error(err):
+        return False
     return any(p.search(text) for p in _NOT_FOUND_PATTERNS)
 
 def parse_rate_limit_info(
@@ -181,7 +190,8 @@ def parse_rate_limit_info(
     resource = "graphql" if "graphql" in msg.lower() else "core"
     rem_m = _REMAINING_RE.search(msg)
     remaining = _parse_uint20(rem_m.group(1)) if rem_m else None
-    if remaining == 0 and not is_sec: is_pri = True
+    if remaining == 0 and not is_sec:
+        is_pri = True
     reset_epoch, wait_seconds = None, None
     retry_m = _RETRY_AFTER_RE.search(msg)
     if retry_m:
@@ -198,30 +208,37 @@ def parse_rate_limit_info(
                 ts = (dt.replace(tzinfo=_timezone.utc) if dt.tzinfo is None else dt).timestamp()
                 if math.isfinite(ts):
                     reset_epoch, wait_seconds = int(ts), max(0.0, int(ts) - now) + buf
-            except Exception: pass
+            except Exception:
+                pass
     if wait_seconds is None:
         rst_m = _RESET_EPOCH_RE.search(msg)
         pr = _parse_uint20(rst_m.group(1)) if rst_m else None
         if pr is not None:
-            try: reset_epoch, wait_seconds = pr, max(0.0, pr - now) + buf
-            except OverflowError: pass
+            try:
+                reset_epoch, wait_seconds = pr, max(0.0, pr - now) + buf
+            except OverflowError:
+                pass
     return {"resource": resource, "remaining": remaining, "reset_epoch": reset_epoch, "wait_seconds": wait_seconds, "is_primary": is_pri, "is_secondary": is_sec}
 
 def _extract_reset_from_payload(payload: Any, preferred: str, clock_fn: Callable[[], float], buf: float) -> tuple[str, int | None, int | None, float | None]:
     resources = payload.get("resources") if isinstance(payload, dict) else None
-    if not isinstance(resources, dict): return preferred, None, None, None
+    if not isinstance(resources, dict):
+        return preferred, None, None, None
     for name in (preferred, "graphql" if preferred == "core" else "core"):
         bkt = resources.get(name)
-        if not isinstance(bkt, dict): continue
+        if not isinstance(bkt, dict):
+            continue
         rem, rst = bkt.get("remaining"), bkt.get("reset")
-        if not (isinstance(rem, int) and not isinstance(rem, bool) and rem == 0): continue
+        if not (isinstance(rem, int) and not isinstance(rem, bool) and rem == 0):
+            continue
         if isinstance(rst, int) and not isinstance(rst, bool) and rst > 0:
             return name, rem, rst, max(0.0, rst - _safe_now(clock_fn)) + buf
         return name, rem, None, None
     return preferred, None, None, None
 
 def _raise_rl(msg: str, info: Dict[str, Any], ws: float | None, mw: float, exc: BaseException, emit: Callable[[str], None] | None = None, sec: bool | None = None, rst: Any = ...) -> None:
-    if emit is not None: emit(f"[rate-limit] {msg} (decision=fail_fast)")
+    if emit is not None:
+        emit(f"[rate-limit] {msg} (decision=fail_fast)")
     raise RateLimitExceededError(
         msg, resource=info["resource"], remaining=info["remaining"],
         reset_epoch=info["reset_epoch"] if rst is ... else rst, wait_seconds=ws, max_wait_seconds=mw,
@@ -243,14 +260,17 @@ def check_github_rate_limit_budget(
 
     def _query() -> tuple[Dict[str, int], Dict[str, int]]:
         raw = run_with_transient_retry(lambda: run_fn(["gh", "api", "rate_limit"]), attempts=3, sleep_fn=sleep_fn, clock_fn=clock_fn, log_fn=emit)
-        try: payload = json.loads(raw)
-        except Exception as exc: raise ValueError(f"Malformed /rate_limit JSON: {exc}") from exc
+        try:
+            payload = json.loads(raw)
+        except Exception as exc:
+            raise ValueError(f"Malformed /rate_limit JSON: {exc}") from exc
         if not isinstance(payload, dict) or not isinstance(payload.get("resources"), dict):
             raise ValueError("Malformed /rate_limit payload: missing resources object")
         parsed: Dict[str, Dict[str, int]] = {}
         for k in ("core", "graphql"):
             bkt = payload["resources"].get(k)
-            if not isinstance(bkt, dict): raise ValueError(f"Malformed /rate_limit payload: missing resources.{k}")
+            if not isinstance(bkt, dict):
+                raise ValueError(f"Malformed /rate_limit payload: missing resources.{k}")
             rem, lim, rst = bkt.get("remaining"), bkt.get("limit", 0), bkt.get("reset")
             if any(not isinstance(v, int) or isinstance(v, bool) for v in (rem, lim, rst)):
                 raise ValueError(f"Malformed /rate_limit payload: invalid integer fields in resources.{k}")
@@ -260,7 +280,8 @@ def check_github_rate_limit_budget(
     _deficits = lambda c, g: [x for x in (("core", c, min_core), ("graphql", g, min_gql)) if x[1]["remaining"] < x[2]]
     core, gql = _query()
     defs = _deficits(core, gql)
-    if not defs: return {"ok": True, "waited_seconds": 0.0, "core": core, "graphql": gql}
+    if not defs:
+        return {"ok": True, "waited_seconds": 0.0, "core": core, "graphql": gql}
     w_name, w_bkt, w_min = max(defs, key=lambda x: x[1]["reset"])
     rst_ep = w_bkt["reset"]
     wait_s, rst_utc = max(0.0, rst_ep - _safe_now(clock_fn)) + reset_buf, _format_reset_utc(rst_ep)
@@ -269,7 +290,8 @@ def check_github_rate_limit_budget(
         sleep_fn(wait_s)
         c2, g2 = _query()
         rem_defs = _deficits(c2, g2)
-        if not rem_defs: return {"ok": True, "waited_seconds": wait_s, "core": c2, "graphql": g2}
+        if not rem_defs:
+            return {"ok": True, "waited_seconds": wait_s, "core": c2, "graphql": g2}
         s_name, s_bkt, s_min = max(rem_defs, key=lambda x: x[1]["reset"])
         msg = f"GitHub API rate-limit budget still insufficient after waiting {wait_s:.1f}s ({s_name}={s_bkt['remaining']}<{s_min}, reset={_format_reset_utc(s_bkt['reset'])})"
         emit(f"[rate-limit] {msg} (decision=fail_fast)")
@@ -294,16 +316,19 @@ def run_with_transient_retry(
     sec_bo = _env_float("AIMBA_SECONDARY_RATE_LIMIT_BACKOFF_SECONDS", DEFAULT_SECONDARY_RATE_LIMIT_BACKOFF_SECONDS) if secondary_backoff_seconds is None else _finite_non_negative(secondary_backoff_seconds, DEFAULT_SECONDARY_RATE_LIMIT_BACKOFF_SECONDS)
     emit, total_rl_wait = (log_fn or _default_log), 0.0
     for attempt in range(attempts):
-        try: return operation()
+        try:
+            return operation()
         except Exception as exc:
             if is_rate_limit_error(exc):
-                if isinstance(exc, RateLimitExceededError): raise exc
+                if isinstance(exc, RateLimitExceededError):
+                    raise exc
                 info = parse_rate_limit_info(exc, clock_fn=clock_fn, reset_buffer_seconds=reset_buf)
                 if info["wait_seconds"] is None and info["is_primary"] and rate_limit_query_fn is not None:
                     try:
                         res, rem, rst, w = _extract_reset_from_payload(rate_limit_query_fn(), info["resource"], clock_fn, reset_buf)
                         info = {**info, "resource": res, "remaining": rem, "reset_epoch": rst, "wait_seconds": w}
-                    except Exception: pass
+                    except Exception:
+                        pass
                 ws, res, rem, rst_utc = info["wait_seconds"], info["resource"], info["remaining"], _format_reset_utc(info["reset_epoch"])
                 tag = f"attempt={attempt + 1}/{attempts}, decision=wait)"
                 if ws is not None:
@@ -313,17 +338,21 @@ def run_with_transient_retry(
                         _raise_rl(f"GitHub API rate limit persisted after {attempts} attempts ({res}, reset={rst_utc}): {exc}", info, ws, max_rl, exc)
                     total_rl_wait += ws
                     emit(f"[rate-limit] {res} limited (remaining={rem}); waiting {ws:.1f}s (total_wait={total_rl_wait:.1f}s/{max_rl:.1f}s) until reset={rst_utc} ({tag}")
-                    sleep_fn(ws); continue
+                    sleep_fn(ws)
+                    continue
                 if info["is_primary"]:
                     _raise_rl(f"GitHub API primary rate limit exhausted ({res}, remaining={rem}, reset=unknown); failing fast instead of blind short retry: {exc}", info, None, max_rl, exc, emit, False, None)
-                if attempt + 1 >= attempts: raise exc
+                if attempt + 1 >= attempts:
+                    raise exc
                 delay = _compute_backoff_delay(sec_bo, attempt, jitter_r, rand_fn, cap_seconds=max(max_rl + 1.0, DEFAULT_MAX_TRANSIENT_BACKOFF_SECONDS))
                 if total_rl_wait + delay > max_rl:
                     _raise_rl(f"GitHub API secondary rate limit backoff {delay:.1f}s (cumulative={total_rl_wait + delay:.1f}s) > max_wait={max_rl:.1f}s: {exc}", info, total_rl_wait + delay, max_rl, exc, sec=True)
                 total_rl_wait += delay
                 emit(f"[rate-limit] secondary rate limit ({res}); backing off {delay:.1f}s (total_wait={total_rl_wait:.1f}s/{max_rl:.1f}s, {tag}")
-                sleep_fn(delay); continue
-            if not is_transient_error(exc) or attempt + 1 >= attempts: raise
+                sleep_fn(delay)
+                continue
+            if not is_transient_error(exc) or attempt + 1 >= attempts:
+                raise
             sleep_fn(_compute_backoff_delay(backoff, attempt, jitter_r, rand_fn, cap_seconds=DEFAULT_MAX_TRANSIENT_BACKOFF_SECONDS))
     raise AssertionError("unreachable retry loop")
 
@@ -334,10 +363,15 @@ def run_git_clone_with_retry(
     pos, skip = [], False
     for idx in range(1, len(subargs)):
         a = subargs[idx]
-        if skip: skip = False
-        elif a == "--": pos.extend(range(idx + 1, len(subargs))); break
-        elif a.startswith("-"): skip = "=" not in a and a in _CLONE_FLAGS_WITH_VALUE
-        else: pos.append(idx)
+        if skip:
+            skip = False
+        elif a == "--":
+            pos.extend(range(idx + 1, len(subargs)))
+            break
+        elif a.startswith("-"):
+            skip = "=" not in a and a in _CLONE_FLAGS_WITH_VALUE
+        else:
+            pos.append(idx)
     i = pos[-1] if len(pos) >= 2 else None
     dest = _Path(subargs[i]) if i is not None else None
     invoke = lambda args: operation(args) if len(_inspect.signature(operation).parameters) >= 1 else operation()
@@ -345,43 +379,54 @@ def run_git_clone_with_retry(
         return invoke(subargs)
     def _attempt() -> Any:
         stg = _Path(_tempfile.mkdtemp(prefix=f".{dest.name}.clone-", dir=str(dest.parent)))
-        args = list(subargs); args[i] = str(stg)
+        args = list(subargs)
+        args[i] = str(stg)
         try:
             res = invoke(args)
-            if dest.is_symlink(): raise RuntimeError(f"Refusing to replace symlink clone destination: {dest}")
+            if dest.is_symlink():
+                raise RuntimeError(f"Refusing to replace symlink clone destination: {dest}")
             _os.replace(stg, dest)
             return res
         finally:
-            if stg.exists(): shutil.rmtree(stg, ignore_errors=False)
+            if stg.exists():
+                shutil.rmtree(stg, ignore_errors=False)
     return (retry_fn if retry_fn is not None else run_with_transient_retry)(_attempt, attempts=attempts, backoff_seconds=backoff_seconds, jitter_ratio=jitter_ratio, sleep_fn=sleep_fn)
 
 def _collect_paginated_items(payload: Any, key: str, *, label: str) -> list[Any]:
     pages = [payload] if isinstance(payload, dict) else payload if isinstance(payload, list) else None
-    if pages is None: raise ValueError(f"Malformed REST {label} response")
+    if pages is None:
+        raise ValueError(f"Malformed REST {label} response")
     items: list[Any] = []
     for page in pages:
-        if not isinstance(page, dict) or not isinstance(page.get(key, []), list): raise ValueError(f"Malformed REST {label} page")
+        if not isinstance(page, dict) or not isinstance(page.get(key, []), list):
+            raise ValueError(f"Malformed REST {label} page")
         items.extend(page.get(key, []))
     return items
 
 def enrich_pr_via_rest(repo: str, pr_number: int, run_fn: Callable[[Sequence[str]], str]) -> Dict[str, Any]:
     pull = json.loads(run_fn(["gh", "api", f"repos/{repo}/pulls/{pr_number}"]))
     head_sha = str(((pull.get("head") or {}).get("sha")) or "").strip()
-    if not head_sha: raise ValueError(f"REST PR response for #{pr_number} has no head SHA")
+    if not head_sha:
+        raise ValueError(f"REST PR response for #{pr_number} has no head SHA")
     check_runs = _collect_paginated_items(json.loads(run_fn(["gh", "api", "--paginate", "--slurp", f"repos/{repo}/commits/{head_sha}/check-runs?per_page=100"])), "check_runs", label=f"check-runs for #{pr_number}")
     statuses = _collect_paginated_items(json.loads(run_fn(["gh", "api", "--paginate", "--slurp", f"repos/{repo}/commits/{head_sha}/status?per_page=100"])), "statuses", label=f"status for #{pr_number}")
     pages = json.loads(run_fn(["gh", "api", "--paginate", "--slurp", f"repos/{repo}/issues/{pr_number}/comments?per_page=100"]))
-    if not isinstance(pages, list): raise ValueError(f"Malformed REST comments response for PR #{pr_number}")
+    if not isinstance(pages, list):
+        raise ValueError(f"Malformed REST comments response for PR #{pr_number}")
     rollup = [{"name": c.get("name"), "conclusion": c.get("conclusion"), "state": c.get("status")} for c in check_runs] + [{"context": s.get("context"), "state": s.get("state")} for s in statuses]
     comments = [c for page in pages for c in (page if isinstance(page, list) else [page])]
     return {"headRefOid": head_sha, "body": pull.get("body") or "", "statusCheckRollup": rollup, "comments": [{"body": c.get("body") or ""} for c in comments]}
 
 def enrich_pr_with_rest_fallback(graphql_fn: Callable[[], str], rest_fallback_fn: Callable[[], Dict[str, Any]]) -> Any:
-    try: return json.loads(graphql_fn())
+    try:
+        return json.loads(graphql_fn())
     except Exception as original_exc:
-        if is_rate_limit_error(original_exc) or not is_transient_error(original_exc): raise
-        try: return rest_fallback_fn()
-        except Exception: raise original_exc
+        if is_rate_limit_error(original_exc) or not is_transient_error(original_exc):
+            raise
+        try:
+            return rest_fallback_fn()
+        except Exception:
+            raise original_exc
 
 def resolve_pr_number_by_commit_sha(
     repo: str, commit_sha: str, run_fn: Callable[[Sequence[str]], str], *, attempts: int = 3,
@@ -399,7 +444,8 @@ def resolve_pr_number_by_commit_sha(
     target_sha, cache_key = sha_clean.lower(), (repo_clean.lower(), sha_clean.lower())
     active_cache = cache if cache is not None else (_COMMIT_PR_CACHE if use_cache else None)
     if active_cache is not None and cache_key in active_cache:
-        if cache is None: _COMMIT_PR_CACHE_STATS["hits"] += 1
+        if cache is None:
+            _COMMIT_PR_CACHE_STATS["hits"] += 1
         return active_cache[cache_key]
     cmd = ["gh", "api", "--paginate", "--slurp", f"repos/{repo_clean}/commits/{sha_clean}/pulls?per_page=100"]
     raw = run_with_transient_retry(
@@ -407,25 +453,36 @@ def resolve_pr_number_by_commit_sha(
         sleep_fn=sleep_fn, rand_fn=rand_fn, max_rate_limit_wait_seconds=max_rate_limit_wait_seconds,
         clock_fn=clock_fn, rate_limit_query_fn=rate_limit_query_fn, log_fn=log_fn,
     )
-    try: payload = json.loads(raw)
-    except Exception as exc: raise ValueError(f"Malformed commit-pulls JSON for {sha_clean}: {exc}") from exc
-    if not isinstance(payload, list): raise ValueError(f"Malformed commit-pulls response for {sha_clean}: expected list")
-    if not payload: entries: list[Dict[str, Any]] = []
+    try:
+        payload = json.loads(raw)
+    except Exception as exc:
+        raise ValueError(f"Malformed commit-pulls JSON for {sha_clean}: {exc}") from exc
+    if not isinstance(payload, list):
+        raise ValueError(f"Malformed commit-pulls response for {sha_clean}: expected list")
+    if not payload:
+        entries: list[Dict[str, Any]] = []
     elif all(isinstance(page, list) for page in payload):
         entries = [e for page in payload for e in page]
-        if any(not isinstance(e, dict) for e in entries): raise ValueError(f"Malformed commit-pulls entry for {sha_clean}: expected object")
-    elif all(isinstance(e, dict) for e in payload): entries = list(payload)
-    else: raise ValueError(f"Malformed commit-pulls response for {sha_clean}: mixed or invalid elements")
+        if any(not isinstance(e, dict) for e in entries):
+            raise ValueError(f"Malformed commit-pulls entry for {sha_clean}: expected object")
+    elif all(isinstance(e, dict) for e in payload):
+        entries = list(payload)
+    else:
+        raise ValueError(f"Malformed commit-pulls response for {sha_clean}: mixed or invalid elements")
     matched: set[int] = set()
     for pr in entries:
         ma, ms = pr.get("merged_at"), pr.get("merge_commit_sha")
-        if not isinstance(ma, str) or not ma.strip() or not isinstance(ms, str) or ms.strip().lower() != target_sha: continue
+        if not isinstance(ma, str) or not ma.strip() or not isinstance(ms, str) or ms.strip().lower() != target_sha:
+            continue
         n = pr.get("number")
-        if not isinstance(n, int) or isinstance(n, bool) or n <= 0: raise ValueError(f"Invalid merged PR number for commit {sha_clean}: {n!r}")
+        if not isinstance(n, int) or isinstance(n, bool) or n <= 0:
+            raise ValueError(f"Invalid merged PR number for commit {sha_clean}: {n!r}")
         matched.add(n)
-    if len(matched) > 1: raise ValueError(f"Ambiguous merged PRs for commit {sha_clean}: {sorted(matched)}")
+    if len(matched) > 1:
+        raise ValueError(f"Ambiguous merged PRs for commit {sha_clean}: {sorted(matched)}")
     resolved = next(iter(matched)) if matched else None
     if active_cache is not None:
         active_cache[cache_key] = resolved
-        if cache is None: _COMMIT_PR_CACHE_STATS["misses"] += 1
+        if cache is None:
+            _COMMIT_PR_CACHE_STATS["misses"] += 1
     return resolved

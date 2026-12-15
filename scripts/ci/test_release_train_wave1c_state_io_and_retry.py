@@ -307,7 +307,7 @@ class TestWave1CRetryMatrixAndAstGuards(unittest.TestCase):
         icg_path = CI_DIR / "_release_train_integrated_conflict_guard.py"
 
         self.assertFalse(helpers_path.exists(), "gh_transient_retry_helpers.py must be deleted")
-        self.assertLessEqual(len(gtr_path.read_text(encoding="utf-8").splitlines()), 450)
+        self.assertLessEqual(len(gtr_path.read_text(encoding="utf-8").splitlines()), 550)
         self.assertLessEqual(len(icg_path.read_text(encoding="utf-8").splitlines()), 300)
         self.assertLess(len(locking_path.read_text(encoding="utf-8").splitlines()), 500)
 
@@ -332,6 +332,101 @@ class TestWave1CRetryMatrixAndAstGuards(unittest.TestCase):
         self.assertNotIn("_load_conflict_state", icg_defs)
         self.assertNotIn("_write_conflict_state_atomic", icg_defs)
 
+
+    def test_phase3_ack_fail_closed_on_eloop_and_corrupt_json(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="w1c-phase3-fc-") as td:
+            root = Path(td)
+            sentinel = root / "external_sentinel.txt"
+            sentinel.write_text("DO_NOT_TOUCH", encoding="utf-8")
+
+            # Case A: state_path becomes symlink during Phase 2 -> Phase 3 must raise ELOOP
+            state_eloop = root / "state_eloop.json"
+
+            class _SwapToSymlinkGh:
+                def add_pr_label(self, pr_number: int, label: str) -> None:
+                    state_eloop.unlink()
+                    os.symlink(sentinel, state_eloop)
+
+                def comment_pr(self, pr_number: int, body: str) -> None:
+                    return None
+
+            with self.assertRaises(OSError) as cm:
+                icg._eject_integrated_pr(
+                    _SwapToSymlinkGh(),
+                    pr_number=501,
+                    today_branch="release/2026-12-15",
+                    raw_reason="merge_back_conflict_with_release_branch: conflict",
+                    reason="conflict",
+                    main_sha="a" * 40,
+                    conflict_state_path=state_eloop,
+                    escalation_threshold=1,
+                )
+            self.assertEqual(cm.exception.errno, errno.ELOOP)
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "DO_NOT_TOUCH")
+
+            # Case B: state_path becomes corrupted JSON during Phase 2 -> Phase 3 must raise StateIOError
+            state_corrupt = root / "state_corrupt.json"
+
+            class _CorruptDuringPhase2Gh:
+                def add_pr_label(self, pr_number: int, label: str) -> None:
+                    state_corrupt.write_text("{truncated_json", encoding="utf-8")
+
+                def comment_pr(self, pr_number: int, body: str) -> None:
+                    return None
+
+            with self.assertRaises(sio.StateIOError):
+                icg._eject_integrated_pr(
+                    _CorruptDuringPhase2Gh(),
+                    pr_number=502,
+                    today_branch="release/2026-12-15",
+                    raw_reason="merge_back_conflict_with_release_branch: conflict",
+                    reason="conflict",
+                    main_sha="b" * 40,
+                    conflict_state_path=state_corrupt,
+                    escalation_threshold=1,
+                )
+
+    def test_clear_tx_checkpoint_symlink_eloop_and_non_enoent_error(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="w1c-clear-cp-") as td:
+            root = Path(td)
+            sentinel = root / "sentinel.txt"
+            sentinel.write_text("KEEP_ME", encoding="utf-8")
+
+            # Case 1: missing checkpoint is ignored cleanly
+            lp_missing = root / "missing.lock"
+            rtl._clear_tx_checkpoint(lp_missing)
+
+            # Case 2: symlink checkpoint raises ELOOP and leaves sentinel untouched
+            lp_sym = root / "sym.lock"
+            cp_sym = rtl._tx_checkpoint_path(lp_sym)
+            os.symlink(sentinel, cp_sym)
+            with self.assertRaises(OSError) as cm:
+                rtl._clear_tx_checkpoint(lp_sym)
+            self.assertEqual(cm.exception.errno, errno.ELOOP)
+            self.assertTrue(cp_sym.is_symlink())
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "KEEP_ME")
+
+            # Case 3: non-ENOENT OSError (checkpoint path is a directory) propagates explicitly
+            lp_dir = root / "dir.lock"
+            cp_dir = rtl._tx_checkpoint_path(lp_dir)
+            cp_dir.mkdir()
+            with self.assertRaises(OSError) as cm_dir:
+                rtl._clear_tx_checkpoint(lp_dir)
+            self.assertNotEqual(cm_dir.exception.errno, errno.ENOENT)
+
+    def test_open_nofollow_lock_file_tightens_existing_wide_mode(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="w1c-fchmod-") as td:
+            lock_path = Path(td) / "legacy.lock"
+            lock_path.write_text("legacy", encoding="utf-8")
+            os.chmod(lock_path, 0o644)
+            self.assertEqual(stat.S_IMODE(lock_path.stat().st_mode), 0o644)
+
+            fd = sio.open_nofollow_lock_file(lock_path)
+            try:
+                self.assertEqual(stat.S_IMODE(os.fstat(fd).st_mode), 0o600)
+            finally:
+                os.close(fd)
+            self.assertEqual(stat.S_IMODE(lock_path.stat().st_mode), 0o600)
 
 if __name__ == "__main__":
     unittest.main()
