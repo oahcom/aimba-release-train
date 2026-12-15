@@ -44,9 +44,9 @@ except ImportError:
     )
 
 try:
-    from scripts.ci.repo_profile import DEFAULT_REPO_PROFILES_DIR, RepoProfile, load_all_repo_profiles
+    from scripts.ci.repo_profile import DEFAULT_REPO_PROFILES_DIR, FORBIDDEN_AUTO_MERGE_REPOS, RepoProfile, load_all_repo_profiles
 except ImportError:
-    from repo_profile import DEFAULT_REPO_PROFILES_DIR, RepoProfile, load_all_repo_profiles  # type: ignore[no-redef]
+    from repo_profile import DEFAULT_REPO_PROFILES_DIR, FORBIDDEN_AUTO_MERGE_REPOS, RepoProfile, load_all_repo_profiles  # type: ignore[no-redef]
 
 MAX_LOCK_HOLD_SECONDS = 12600
 DEFAULT_LOCK_FILE = "/var/lib/aimba-release-train/release-train.lock"
@@ -394,8 +394,8 @@ def _ensure_branch_locks_impl(
     validate_checkpoint_fn: Callable[[Dict[str, Any], str], str] = _validate_checkpoint_for_watchdog,
 ) -> Dict[str, Any]:
     """Declarative reconciler with shared flock mutex and Fail-Loud error reporting."""
-    if repo.strip().lower() == "oahcom/vm43-ops":
-        raise RuntimeError("Refusing --ensure-locks for oahcom/vm43-ops")
+    if repo.strip().lower() in FORBIDDEN_AUTO_MERGE_REPOS:
+        raise RuntimeError(f"Refusing --ensure-locks for {repo.strip().lower()}")
     rp = resolve_optional_repo_profile(repo, profile=profile, profiles_dir=profiles_dir)
     if rp is not None and not rp.branch_protection.watchdog_enabled:
         raise RuntimeError(f"Refusing --ensure-locks: watchdog_enabled is false for {rp.repo}")
