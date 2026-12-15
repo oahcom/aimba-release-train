@@ -192,6 +192,38 @@ class TestOwnerGateImportDag(unittest.TestCase):
         for comp in _tarjan_sccs(graph):
             self.assertNotIn("pr_preflight_cli", comp)
 
+    def test_owner_scope_mixed_import_path_preserves_single_module_identity(self) -> None:
+        import os
+        import subprocess
+
+        env = dict(os.environ)
+        env["PYTHONPATH"] = f"{_REPO_ROOT}{os.pathsep}{_CI_DIR}"
+        for first_import, second_import in (
+            ("import release_train_owner_scope as bare", "import scripts.ci.release_train_owner_scope as pkg"),
+            ("import scripts.ci.release_train_owner_scope as pkg", "import release_train_owner_scope as bare"),
+        ):
+            code = "\n".join([
+                first_import,
+                second_import,
+                "import scripts.ci.release_train_drift_gate as drift_gate",
+                "assert pkg is bare, (pkg, bare)",
+                "assert pkg.DomainScopeResult is bare.DomainScopeResult",
+                "res = bare.DomainScopeResult('C', False, 1, 1, 10, 10, ('a.rs',), 's', '')",
+                "assert isinstance(res, pkg.DomainScopeResult)",
+                "assert drift_gate.scope_owner_review_context is bare.scope_owner_review_context",
+                "assert drift_gate.scope_owner_review_context is pkg.scope_owner_review_context",
+            ])
+            proc = subprocess.run(
+                [sys.executable, "-c", code],
+                cwd=_REPO_ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"stdout={proc.stdout!r} stderr={proc.stderr!r}")
+
 
 if __name__ == "__main__":
     unittest.main()

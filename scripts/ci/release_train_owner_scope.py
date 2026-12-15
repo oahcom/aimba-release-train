@@ -13,6 +13,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
+sys.modules.setdefault("release_train_owner_scope", sys.modules[__name__])
+sys.modules.setdefault("scripts.ci.release_train_owner_scope", sys.modules[__name__])
+
 try:
     from scripts.ci.release_approval_roster import (
         map_changed_paths_to_owners,
