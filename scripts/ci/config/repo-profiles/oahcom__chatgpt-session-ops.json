@@ -1,0 +1,78 @@
+{
+  "schema_version": 1,
+  "repo": "oahcom/chatgpt-session-ops",
+  "enabled": true,
+  "default_branch": "main",
+  "merge_strategy": {
+    "mode": "single_pr_squash",
+    "target_branch_pattern": "^main$",
+    "max_diff_bytes": 28672,
+    "max_commits_per_batch": 1,
+    "require_linked_issue": false
+  },
+  "review_gate": {
+    "provider": "gemini_receipts",
+    "owners_config_path": null,
+    "eval_provider": "gemini_receipts",
+    "require_review_evidence": true,
+    "clean_review_rounds": 2,
+    "reviews_per_round": 2,
+    "gemini_hmac_key_path": "/etc/aimba/gemini-receipt-hmac.key",
+    "baseline_mode": "repo_baseline",
+    "trusted_logins": ["oahcom", "oahcom0831-design"]
+  },
+  "required_ci": {
+    "source": "inline_checks",
+    "file_path": null,
+    "checks": [
+      {"context": "cross-repository contract (pinned MA)", "app_id": 15368},
+      {"context": "e2e against real memory-stdio (legacy v0.1; no capability coverage)", "app_id": 15368},
+      {"context": "IPv6 transition SSRF security (Python 3.11)", "app_id": 15368},
+      {"context": "IPv6 transition SSRF security (Python 3.12)", "app_id": 15368},
+      {"context": "IPv6 transition SSRF security (Python 3.14)", "app_id": 15368},
+      {"context": "real MCP SDK integration", "app_id": 15368},
+      {"context": "tools/tests guards", "app_id": 15368},
+      {"context": "unit tests", "app_id": 15368},
+      {"context": "Windows Memory Adapter client", "app_id": 15368}
+    ]
+  },
+  "branch_protection": {
+    "lock_main": true,
+    "watchdog_enabled": true,
+    "strict_status_checks": false,
+    "enforce_admins": true,
+    "allow_force_pushes": false,
+    "allow_deletions": false,
+    "required_linear_history": false,
+    "required_conversation_resolution": false,
+    "reconcile_daily_release_branches": false
+  },
+  "post_merge_deploy": {
+    "deploy_service": "so-mcp",
+    "circuit_breaker_path": "/var/lib/aimba-release-train/circuit-open-oahcom_2fchatgpt-session-ops.json",
+    "deploy_unit_globs": [
+      "deploy/**/*.service",
+      "deploy/**/*.timer",
+      "deploy/**/*.socket",
+      "deploy/**/*.conf"
+    ],
+    "lockfile_globs": [
+      "**/Cargo.lock",
+      "**/package-lock.json",
+      "**/poetry.lock",
+      "**/uv.lock",
+      "**/yarn.lock",
+      "**/pnpm-lock.yaml"
+    ]
+  },
+  "state_isolation": {
+    "lock_file": "/var/lib/aimba-release-train/release-train-oahcom__chatgpt-session-ops.lock",
+    "status_file": "/var/lib/aimba-release-train/status-oahcom__chatgpt-session-ops.json",
+    "attempt_state_file": "/var/lib/aimba-release-train/attempts-oahcom__chatgpt-session-ops.json"
+  },
+  "hotfix_priority": {
+    "enabled": true,
+    "label": "priority:p0-hotfix",
+    "trusted_only": true
+  }
+}
