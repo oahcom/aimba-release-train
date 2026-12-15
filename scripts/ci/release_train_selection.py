@@ -494,7 +494,7 @@ def audit_and_replay_integration_branch(
     base_resolver = _ReleaseBaseResolver(gh, tmpdir, today_branch, fetch_release_branch_fn)
     lookup_cache = IntegrationLookupCache()
     raw_commit_shas, bridge_expanded = _collect_raw_integration_commits(
-        gh, tmpdir, main_sha, today_branch, integration_ref, lookup_cache, base_resolver,
+        gh, tmpdir, main_sha, today_branch, integration_ref, base_resolver,
     )
     mb_target = raw_commit_shas[0] if raw_commit_shas else integration_ref
     already_replayed_shas = _find_already_replayed_shas(

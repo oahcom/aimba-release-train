@@ -120,7 +120,6 @@ class IntegrationLookupCache:
         self._pr_meta: Dict[int, Any] = {}
         self._resolved_pr: Dict[str, Optional[int]] = {}
         self._subjects: Dict[str, str] = {}
-        self._zero_diff_bridge: Dict[str, bool] = {}
 
     def get_pr_metadata(self, pr_number: int, fetcher: Callable[[int], Any]) -> Any:
         if isinstance(pr_number, bool) or not isinstance(pr_number, int) or pr_number <= 0:
@@ -151,18 +150,6 @@ class IntegrationLookupCache:
             self._subjects[key] = fetcher(commit_sha)
         return self._subjects[key]
 
-    def record_zero_diff_bridge(self, commit_sha: str, is_bridge: bool) -> None:
-        key = str(commit_sha or "").strip().lower()
-        if key:
-            self._zero_diff_bridge[key] = bool(is_bridge)
-
-    def is_zero_diff_bridge(self, commit_sha: str, checker: Callable[[str], bool]) -> bool:
-        key = str(commit_sha or "").strip().lower()
-        if not key:
-            return bool(checker(commit_sha))
-        if key not in self._zero_diff_bridge:
-            self._zero_diff_bridge[key] = bool(checker(commit_sha))
-        return self._zero_diff_bridge[key]
 
 
 def enrich_prs_parallel(

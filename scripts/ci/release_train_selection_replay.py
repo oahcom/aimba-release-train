@@ -15,7 +15,7 @@ if _CI_DIR not in sys.path:
 sys.modules.setdefault("release_train_selection_replay", sys.modules[__name__])
 sys.modules.setdefault("scripts.ci.release_train_selection_replay", sys.modules[__name__])
 
-from release_train_common import IntegrationLookupCache, extract_pr_comment_bodies
+from release_train_common import extract_pr_comment_bodies
 from release_train_evidence_schema import normalize_timestamp_field
 from release_train_issue_close import (
     _parse_closing_issue_refs,
@@ -106,7 +106,6 @@ def _collect_raw_integration_commits(
     main_sha: str,
     today_branch: str,
     integration_ref: str,
-    lookup_cache: IntegrationLookupCache,
     base_resolver: _ReleaseBaseResolver,
 ) -> Tuple[List[str], bool]:
     """Collect first-parent commits on integration_ref since main_sha, expanding zero-diff bridges."""
@@ -128,7 +127,6 @@ def _collect_raw_integration_commits(
             list_earlier_release_bases=base_resolver.list_earlier_release_bases,
             verify_ancestor_release_base=base_resolver.verify_ancestor_release_base,
         )
-        lookup_cache.record_zero_diff_bridge(sha, rel_p is not None)
         if rel_p and rel_p not in raw_commit_shas:
             carry_out = gh._run(
                 ["git", "rev-list", "--first-parent", "--reverse", f"{main_sha}..{rel_p}"],
@@ -229,10 +227,6 @@ def _slice_and_verify_batch_prefix(
     *,
     effective_max: int,
     bridge_expanded: bool,
-    get_subject: Optional[Callable[[str], str]] = None,
-    get_pr_meta: Optional[Callable[[int], Any]] = None,
-    resolve_pr_num: Optional[Callable[[str], Optional[int]]] = None,
-    is_bridge: Optional[Callable[[str], bool]] = None,
     batch_state: Optional[Dict[str, Any]],
 ) -> Tuple[List[str], bool, Optional[str]]:
     """Filter out already-replayed commits, enforce max_commits prefix, and record batch_state."""
@@ -394,10 +388,6 @@ def _audit_with_isolation_slot_budget(
     effective_max: int,
     bridge_expanded: bool,
     isolate_unverified: bool,
-    get_subject: Optional[Callable[[str], str]] = None,
-    get_pr_meta: Optional[Callable[[int], Any]] = None,
-    resolve_pr_num: Optional[Callable[[str], Optional[int]]] = None,
-    is_bridge: Optional[Callable[[str], bool]] = None,
     batch_state: Optional[Dict[str, Any]],
     run_audit_fn: Callable[[Sequence[str]], Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]],
 ) -> Tuple[List[str], bool, Optional[str], List[Dict[str, Any]], List[Dict[str, Any]]]:

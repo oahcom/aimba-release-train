@@ -27,8 +27,6 @@ class PrefixTruncatedVsIsolatedTests(unittest.TestCase):
         commits, pb, cut = rtsr._slice_and_verify_batch_prefix(
             gh, "/tmp", "0" * 40, ["a" * 40, "b" * 40], set(),
             effective_max=10, bridge_expanded=False,
-            get_subject=lambda s: "fix (#1)", get_pr_meta=lambda n: {},
-            resolve_pr_num=lambda s: 1, is_bridge=lambda s: False,
             batch_state=state_full,
         )
         self.assertEqual(len(commits), 2)

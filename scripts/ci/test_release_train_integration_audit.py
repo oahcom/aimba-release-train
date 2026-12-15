@@ -9,6 +9,7 @@ from unittest import mock
 
 from scripts.ci import release_train as rt
 from scripts.ci.release_train_integration import (
+    _build_verified_review_evidence,
     audit_failure_label,
     audit_integrated_commits,
     diagnose_nonstandard_pr_bases,
@@ -819,6 +820,209 @@ class IntegrationProvenanceContractTests(unittest.TestCase):
                 lambda _number: self._meta(2908, "8" * 40),
                 lambda _meta: (True, "valid evidence"),
             )
+
+
+class TestBuildVerifiedReviewEvidence(unittest.TestCase):
+    """Boundary-equivalence tests for _build_verified_review_evidence."""
+
+    HEAD_A = "a" * 40
+    HEAD_B = "b" * 40
+    HEAD_C = "c" * 40
+    DIGEST_1 = "1" * 64
+    DIGEST_2 = "2" * 64
+    DIGEST_3 = "3" * 64
+
+    @staticmethod
+    def _comment(payload: dict) -> dict:
+        return {"body": f"<!-- AIMBA_REVIEW_EVIDENCE: {json.dumps(payload)} -->"}
+
+    def test_verified_marker_takes_precedence_over_comments(self) -> None:
+        meta = {
+            "headRefOid": self.HEAD_A,
+            "comments": [
+                self._comment({
+                    "verdict": "APPROVE_2X",
+                    "head_sha": self.HEAD_A,
+                    "verified_pr_body_sha256": self.DIGEST_1,
+                    "supersedes_commits": [self.HEAD_C],
+                }),
+            ],
+        }
+        verified_marker = {
+            "head_sha": self.HEAD_B.upper(),
+            "verified_pr_body_sha256": self.DIGEST_2.upper(),
+            "pr_body_sha256": self.DIGEST_3,
+            "supersedes_commits": [f"  {self.HEAD_A.upper()}  "],
+        }
+        out = _build_verified_review_evidence(
+            meta, self.HEAD_C, verified_marker=verified_marker,
+        )
+        self.assertEqual(out, {
+            "verified_head_sha": self.HEAD_B,
+            "verified_pr_body_sha256": self.DIGEST_2,
+            "supersedes_commits": [self.HEAD_A],
+        })
+
+    def test_verified_marker_digest_fallback_and_short_head_preserves_target(self) -> None:
+        meta = {"headRefOid": self.HEAD_A, "comments": []}
+        out_fallback = _build_verified_review_evidence(
+            meta,
+            self.HEAD_C,
+            verified_marker={
+                "head_sha": self.HEAD_A[:12],
+                "pr_body_sha256": self.DIGEST_3,
+            },
+        )
+        self.assertEqual(out_fallback, {
+            "verified_head_sha": self.HEAD_A,
+            "verified_pr_body_sha256": self.DIGEST_3,
+        })
+
+        out_bad_digest = _build_verified_review_evidence(
+            meta,
+            self.HEAD_C,
+            verified_marker={
+                "head_sha": "not-a-sha",
+                "verified_pr_body_sha256": "short-digest",
+            },
+        )
+        self.assertEqual(out_bad_digest, {"verified_head_sha": self.HEAD_A})
+
+    def test_comment_reverse_order_fallback_prefers_newest_approve_2x(self) -> None:
+        meta = {
+            "headRefOid": self.HEAD_A,
+            "comments": [
+                self._comment({
+                    "verdict": "APPROVE_2X",
+                    "head_sha": self.HEAD_A,
+                    "verified_pr_body_sha256": self.DIGEST_1,
+                    "supersedes_commits": ["111111111111"],
+                }),
+                self._comment({
+                    "verdict": "APPROVE_2X",
+                    "head_sha": self.HEAD_A,
+                    "verified_pr_body_sha256": self.DIGEST_2,
+                    "supersedes_commits": ["222222222222"],
+                }),
+                self._comment({
+                    "verdict": "REJECT",
+                    "head_sha": self.HEAD_A,
+                    "verified_pr_body_sha256": self.DIGEST_3,
+                    "supersedes_commits": ["333333333333"],
+                }),
+            ],
+        }
+        out = _build_verified_review_evidence(meta, self.HEAD_C)
+        self.assertEqual(out, {
+            "verified_head_sha": self.HEAD_A,
+            "verified_pr_body_sha256": self.DIGEST_2,
+            "supersedes_commits": ["222222222222"],
+        })
+
+    def test_head_prefix_match_and_mismatch_in_comment_fallback(self) -> None:
+        # Prefix match: 12-char ev_sha matches 40-char commit_sha fallback when headRefOid is invalid
+        meta_prefix = {
+            "headRefOid": "invalid-head",
+            "comments": [
+                self._comment({
+                    "verdict": "APPROVE_2X",
+                    "head_sha": self.HEAD_A[:12].upper(),
+                    "pr_body_sha256": self.DIGEST_1,
+                    "supersedes_commits": [self.HEAD_B],
+                }),
+            ],
+        }
+        out_prefix = _build_verified_review_evidence(meta_prefix, self.HEAD_A)
+        self.assertEqual(out_prefix, {
+            "verified_head_sha": self.HEAD_A,
+            "verified_pr_body_sha256": self.DIGEST_1,
+            "supersedes_commits": [self.HEAD_B],
+        })
+
+        # Prefix mismatch & empty head_sha are both skipped
+        meta_mismatch = {
+            "headRefOid": self.HEAD_A,
+            "comments": [
+                self._comment({
+                    "verdict": "APPROVE_2X",
+                    "head_sha": self.HEAD_B[:12],
+                    "verified_pr_body_sha256": self.DIGEST_2,
+                    "supersedes_commits": [self.HEAD_C],
+                }),
+                self._comment({
+                    "verdict": "APPROVE_2X",
+                    "head_sha": "",
+                    "verified_pr_body_sha256": self.DIGEST_3,
+                }),
+            ],
+        }
+        out_mismatch = _build_verified_review_evidence(meta_mismatch, self.HEAD_A)
+        self.assertEqual(out_mismatch, {"verified_head_sha": self.HEAD_A})
+
+        # Empty target_sha still requires non-empty ev_sha
+        meta_empty_target = {
+            "comments": [
+                self._comment({
+                    "verdict": "APPROVE_2X",
+                    "head_sha": self.HEAD_B,
+                    "verified_pr_body_sha256": self.DIGEST_2,
+                }),
+                self._comment({
+                    "verdict": "APPROVE_2X",
+                    "head_sha": "   ",
+                    "verified_pr_body_sha256": self.DIGEST_3,
+                }),
+            ],
+        }
+        out_empty_target = _build_verified_review_evidence(meta_empty_target, "")
+        self.assertEqual(out_empty_target, {
+            "verified_head_sha": self.HEAD_B,
+            "verified_pr_body_sha256": self.DIGEST_2,
+        })
+
+    def test_supersedes_commits_valid_and_invalid_filtering(self) -> None:
+        meta = {"headRefOid": self.HEAD_A, "comments": []}
+        # Valid sequence: trims, lowercases, and drops blank/None entries
+        out_valid = _build_verified_review_evidence(
+            meta,
+            self.HEAD_A,
+            verified_marker={
+                "head_sha": self.HEAD_A,
+                "supersedes_commits": ("  AABB11  ", "", "   ", None, "ccdd22"),
+            },
+        )
+        self.assertEqual(out_valid["supersedes_commits"], ["aabb11", "ccdd22"])
+
+        # Empty valid sequence is preserved as empty list
+        out_empty = _build_verified_review_evidence(
+            meta, self.HEAD_A, verified_marker={"head_sha": self.HEAD_A, "supersedes_commits": []},
+        )
+        self.assertEqual(out_empty["supersedes_commits"], [])
+
+        # Invalid non-sequence or string/bytes/bytearray values are ignored (both marker and comment paths)
+        for bad_sup in ("aabb11", b"aabb11", bytearray(b"aabb11"), {"sha": "aabb11"}, 123, None):
+            with self.subTest(path="verified_marker", bad_sup=type(bad_sup).__name__):
+                out = _build_verified_review_evidence(
+                    meta,
+                    self.HEAD_A,
+                    verified_marker={"head_sha": self.HEAD_A, "supersedes_commits": bad_sup},
+                )
+                self.assertNotIn("supersedes_commits", out)
+
+        for bad_sup in ("aabb11", {"sha": "aabb11"}, 123, None):
+            with self.subTest(path="comment_fallback", bad_sup=type(bad_sup).__name__):
+                meta_bad = {
+                    "headRefOid": self.HEAD_A,
+                    "comments": [
+                        self._comment({
+                            "verdict": "APPROVE_2X",
+                            "head_sha": self.HEAD_A,
+                            "supersedes_commits": bad_sup,
+                        }),
+                    ],
+                }
+                out = _build_verified_review_evidence(meta_bad, self.HEAD_A)
+                self.assertNotIn("supersedes_commits", out)
 
 
 if __name__ == "__main__":

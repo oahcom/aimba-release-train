@@ -299,10 +299,6 @@ class TestIsolationSlotBudgetAntiStarvation(unittest.TestCase):
             selected, partial, cut_sha, verified, unverified = rtsr._audit_with_isolation_slot_budget(
                 gh, str(work), main_sha, shas, set(),
                 effective_max=2, bridge_expanded=False, isolate_unverified=True,
-                get_subject=lambda s: f"feat: commit #{100 + shas.index(s) + 1}",
-                get_pr_meta=lambda n: {"comments": [], "mergeCommit": {"oid": shas[n - 101]}},
-                resolve_pr_num=lambda s: 100 + shas.index(s) + 1,
-                is_bridge=lambda _s: False,
                 batch_state=batch_state,
                 run_audit_fn=run_audit,
             )
@@ -319,10 +315,6 @@ class TestIsolationSlotBudgetAntiStarvation(unittest.TestCase):
             sel2, partial2, _, ver2, unver2 = rtsr._audit_with_isolation_slot_budget(
                 gh, str(work), main_sha, shas, set(),
                 effective_max=2, bridge_expanded=False, isolate_unverified=False,
-                get_subject=lambda s: f"feat: commit #{100 + shas.index(s) + 1}",
-                get_pr_meta=lambda n: {"comments": [], "mergeCommit": {"oid": shas[n - 101]}},
-                resolve_pr_num=lambda s: 100 + shas.index(s) + 1,
-                is_bridge=lambda _s: False,
                 batch_state=batch_state2,
                 run_audit_fn=run_audit,
             )
@@ -474,10 +466,6 @@ class TestGeminiNeonAuditHardeningCases(unittest.TestCase):
             selected, partial, cut_sha, verified, unverified = rtsr._audit_with_isolation_slot_budget(
                 gh, str(work), main_sha, shas, already,
                 effective_max=2, bridge_expanded=False, isolate_unverified=True,
-                get_subject=lambda s: f"feat: k (#{200 + shas.index(s) + 1})",
-                get_pr_meta=lambda n: {"comments": [], "mergeCommit": {"oid": shas[n - 201]}},
-                resolve_pr_num=lambda s: 200 + shas.index(s) + 1,
-                is_bridge=lambda _s: False,
                 batch_state=batch_state,
                 run_audit_fn=cross_commit_audit,
             )
