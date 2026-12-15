@@ -231,7 +231,8 @@ class ReleaseTrainConvergenceTests(unittest.TestCase):
                 ancestors, reasons = safe_collect_blocking_ancestors_for_summary(
                     None, "oahcom/aimba-release-train", ".", "0" * 40, "release/2026-12-15", [],
                 )
-        self.assertEqual((ancestors, reasons), ([], {}))
+        self.assertEqual(ancestors, [])
+        self.assertEqual(reasons, {"__scan_error__": "scan_incomplete:exception:RuntimeError: boom"})
         self.assertIn("WARNING: failed to collect blocking_ancestors: RuntimeError: boom", stderr_buf.getvalue())
 
     def test_08_missing_pr_meta_fail_closed_in_hard_non_convergeable(self) -> None:

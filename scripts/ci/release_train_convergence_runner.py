@@ -117,6 +117,21 @@ def _load_attempt_state(state_path: Optional[Path]) -> Dict[str, Any]:
         raise ConvergenceStateError(f"corrupt_attempt_state_fail_closed: {exc}") from exc
     if not isinstance(data, dict):
         raise ConvergenceStateError("corrupt_attempt_state_fail_closed: expected JSON object")
+    for sha_key, entry in data.items():
+        if not isinstance(sha_key, str) or not isinstance(entry, dict):
+            raise ConvergenceStateError(
+                f"corrupt_attempt_state_fail_closed: invalid entry for key {sha_key!r}"
+            )
+        if "attempts" in entry:
+            attempts_val = entry["attempts"]
+            if isinstance(attempts_val, bool) or not isinstance(attempts_val, int) or attempts_val < 0:
+                raise ConvergenceStateError(
+                    f"corrupt_attempt_state_fail_closed: invalid attempts {attempts_val!r} for {sha_key}"
+                )
+        if "last_status" in entry and not isinstance(entry["last_status"], str):
+            raise ConvergenceStateError(
+                f"corrupt_attempt_state_fail_closed: invalid last_status for {sha_key}"
+            )
     return data
 
 

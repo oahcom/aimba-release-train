@@ -1109,7 +1109,7 @@ class ConvergenceRunnerTests(unittest.TestCase):
             downstream_prs=(8141,), overlapping_files=("x.py",), labels=("release-ejected",),
         )
         responses = [
-            SimpleNamespace(returncode=0, stdout=json.dumps({"number": 8140, "title": "Ancestor A", "state": "CLOSED", "body": "Fixes #8142", "labels": [{"name": "release-ejected"}]}), stderr=""),
+            SimpleNamespace(returncode=0, stdout=json.dumps({"number": 8140, "title": "Ancestor A", "state": "CLOSED", "body": "Fixes #8142", "labels": [{"name": "release-ejected"}], "closingIssuesReferences": []}), stderr=""),
             SimpleNamespace(returncode=0, stdout=json.dumps({"number": 8142, "title": "Issue A", "state": "CLOSED"}), stderr=""),
             SimpleNamespace(returncode=0, stdout="b" * 40 + "\tfix: replacement for #8140\n", stderr=""),
         ]
@@ -1122,6 +1122,58 @@ class ConvergenceRunnerTests(unittest.TestCase):
         self.assertIn("#8142: state=CLOSED", evidence)
         self.assertIn("merge conflict", evidence)
         self.assertIn("replacement for #8140", evidence)
+
+    def test_27_strict_ancestor_schema_nested_state_validation_and_safe_scan_error(self) -> None:
+        import json
+        from types import SimpleNamespace
+        from unittest import mock
+        from scripts.ci.release_train_convergence import safe_collect_blocking_ancestors_for_summary
+        from scripts.ci.release_train_convergence_evidence import default_ancestor_context
+        from scripts.ci.release_train_convergence_runner import ConvergenceStateError, _load_attempt_state
+
+        ancestor = BlockingAncestor(
+            sha="a" * 40, pr_number=8140, subject="feat: ancestor (#8140)",
+            downstream_prs=(8141,), overlapping_files=("x.py",), labels=("release-ejected",),
+        )
+        # Missing closingIssuesReferences must fail closed (complete=False)
+        missing_closing = SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps({"number": 8140, "title": "A", "state": "CLOSED", "body": "", "labels": []}),
+            stderr="",
+        )
+        with mock.patch("scripts.ci.release_train_convergence_evidence.subprocess.run", return_value=missing_closing):
+            _, complete = default_ancestor_context("oahcom/aimba-release-train", ancestor, ejection_reason="conflict", repo_dir="/tmp")
+        self.assertFalse(complete)
+
+        # labels=None must fail closed (complete=False)
+        null_labels = SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps({"number": 8140, "title": "A", "state": "CLOSED", "body": "", "labels": None, "closingIssuesReferences": []}),
+            stderr="",
+        )
+        with mock.patch("scripts.ci.release_train_convergence_evidence.subprocess.run", return_value=null_labels):
+            _, complete_null = default_ancestor_context("oahcom/aimba-release-train", ancestor, ejection_reason="conflict", repo_dir="/tmp")
+        self.assertFalse(complete_null)
+
+        # Nested attempt state corruption must raise ConvergenceStateError
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "state.json"
+            for bad_payload in (
+                {"a" * 40: ["not", "a", "dict"]},
+                {"a" * 40: {"attempts": True, "last_status": "failed"}},
+                {"a" * 40: {"attempts": -1, "last_status": "failed"}},
+                {"a" * 40: {"attempts": 1, "last_status": 123}},
+            ):
+                p.write_text(json.dumps(bad_payload), encoding="utf-8")
+                with self.assertRaises(ConvergenceStateError):
+                    _load_attempt_state(p)
+
+        # safe_collect_blocking_ancestors_for_summary must preserve explicit scan error marker
+        with mock.patch("scripts.ci.release_train_convergence.collect_blocking_ancestors_for_summary", side_effect=RuntimeError("boom")):
+            ancs, reasons = safe_collect_blocking_ancestors_for_summary(None, "oahcom/repo", "/tmp", "0" * 40, "release/x", [])
+        self.assertEqual(ancs, [])
+        self.assertIn("__scan_error__", reasons)
+        self.assertIn("scan_incomplete:exception:RuntimeError", reasons["__scan_error__"])
 
 
 if __name__ == "__main__":

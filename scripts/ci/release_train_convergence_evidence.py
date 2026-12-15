@@ -86,18 +86,20 @@ def default_ancestor_context(
         data = json.loads(view.stdout or "{}")
     except ValueError:
         data = None
-    required = ("number", "title", "state", "body", "labels")
+    required = ("number", "title", "state", "body", "labels", "closingIssuesReferences")
     if not isinstance(data, Mapping) or data.get("number") != pr_number or not all(k in data for k in required):
         return "\n".join(chunks + [f"Ancestor PR #{pr_number} metadata malformed/incomplete"]), False
+    labels = data.get("labels")
+    closing_refs = data.get("closingIssuesReferences")
+    if not isinstance(labels, list) or not isinstance(closing_refs, list):
+        return "\n".join(chunks + [f"Ancestor PR #{pr_number} labels/closingIssuesReferences malformed"]), False
     body = str(data.get("body") or "")
     title = str(data.get("title") or "")
-    labels = data.get("labels") or []
     label_names = [str(x.get("name") if isinstance(x, Mapping) else x) for x in labels]
     if len(body) > 3000 or len(title) > 300:
         complete = False
     chunks.append(f"Ancestor PR #{pr_number}: title={title[:300]} state={data.get('state')} labels={label_names}\nbody_excerpt={body[:3000]}")
     issue_refs_set = set(re.findall(r"(?i)(?:issues?/|#)(\d+)", title + "\n" + body))
-    closing_refs = data.get("closingIssuesReferences") or []
     for issue_ref in closing_refs:
         if isinstance(issue_ref, Mapping) and issue_ref.get("number") is not None:
             issue_refs_set.add(str(issue_ref["number"]))

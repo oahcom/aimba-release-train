@@ -411,4 +411,4 @@ def safe_collect_blocking_ancestors_for_summary(
         )
     except Exception as exc:
         print(f"WARNING: failed to collect blocking_ancestors: {type(exc).__name__}: {exc}", file=sys.stderr)
-        return [], {}
+        return [], {"__scan_error__": f"scan_incomplete:exception:{type(exc).__name__}: {str(exc)[:400]}"}
