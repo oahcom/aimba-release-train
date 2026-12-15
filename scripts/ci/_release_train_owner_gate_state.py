@@ -18,52 +18,26 @@ from typing import Any, Callable, Mapping, Sequence
 
 from scripts.ci._release_train_auto_merge_helpers import _resolve_bounded_int
 from scripts.ci.release_approval import (
-    VERDICT_APPROVE,
-    VERDICT_CLASSIFICATION_APPROVED,
-    VERDICT_CLASSIFICATION_BUG,
-    VERDICT_CLASSIFICATION_BUSINESS_REJECT,
-    VERDICT_REJECT,
-    VERDICT_UNKNOWN,
-    build_unknown_bug_diagnostic,
-    classify_unknown_bug_code,
-    classify_verdict,
+    VERDICT_APPROVE, VERDICT_CLASSIFICATION_APPROVED, VERDICT_CLASSIFICATION_BUG,
+    VERDICT_CLASSIFICATION_BUSINESS_REJECT, VERDICT_REJECT, VERDICT_UNKNOWN,
+    build_unknown_bug_diagnostic, classify_unknown_bug_code, classify_verdict,
 )
 from scripts.ci.release_approval_dispatch import (
-    _EXPLICIT_NON_RETRYABLE_RE,
-    _EXPLICIT_RETRYABLE_TRUE_RE,
-    _OWNER_NON_TRANSIENT_ERROR_RE,
-    _OWNER_TRANSIENT_ERROR_RE,
-    _STRUCTURED_SO_MCP_CODE_RE,
+    _EXPLICIT_NON_RETRYABLE_RE, _EXPLICIT_RETRYABLE_TRUE_RE, _OWNER_NON_TRANSIENT_ERROR_RE,
+    _OWNER_TRANSIENT_ERROR_RE, _STRUCTURED_SO_MCP_CODE_RE,
 )
 from scripts.ci.release_train_gemini_receipts import _SAFE_FAILOVER_RUNTIME_RE
 from scripts.ci._release_train_owner_gate_concurrency import (
-    DEFAULT_ABORT_SHUTDOWN_GRACE_SECONDS,
-    DEFAULT_GH_WRITE_RATE_LIMIT_RETRIES,
-    DEFAULT_GH_WRITE_RETRY_BASE_DELAY_SECONDS,
-    PreDispatchBudgetExhaustedError,
-    SharedAbortController,
-    _GH_WRITE_429_RE,
-    _GH_WRITE_RATE_LIMIT_MARKER_RE,
-    _GITHUB_WRITE_LOCK,
-    _SubmitStaggerGate,
-    _prepare_github_write_fn,
-    _wrap_serialized_write,
-    is_github_write_rate_limit_error,
-    run_github_write_with_retry,
+    DEFAULT_ABORT_SHUTDOWN_GRACE_SECONDS, DEFAULT_GH_WRITE_RATE_LIMIT_RETRIES,
+    DEFAULT_GH_WRITE_RETRY_BASE_DELAY_SECONDS, PreDispatchBudgetExhaustedError,
+    SharedAbortController, _GH_WRITE_429_RE, _GH_WRITE_RATE_LIMIT_MARKER_RE,
+    _GITHUB_WRITE_LOCK, _SubmitStaggerGate, _prepare_github_write_fn,
+    _wrap_serialized_write, is_github_write_rate_limit_error, run_github_write_with_retry,
 )
 from scripts.ci._release_train_pr_owner_gate_gh import (
-    _BQ_BREAK_RE,
-    _BQ_LINE_RE,
-    _BQ_PREFIX_RE,
-    _FENCE_CLOSE_RE,
-    _FENCE_OPEN_RE,
-    _NONPARA_RE,
-    _OPEN_PRS_GRAPHQL_QUERY,
-    _comment_author_login,
-    _parse_iso_utc,
-    _normalize_graphql_pr,
-    _normalize_rest_pr,
-    strip_markdown_non_prose,
+    _BQ_BREAK_RE, _BQ_LINE_RE, _BQ_PREFIX_RE, _FENCE_CLOSE_RE, _FENCE_OPEN_RE,
+    _NONPARA_RE, _OPEN_PRS_GRAPHQL_QUERY, _comment_author_login, _parse_iso_utc,
+    _normalize_graphql_pr, _normalize_rest_pr, strip_markdown_non_prose,
 )
 
 _REPO_ROOT = str(Path(__file__).resolve().parents[2])
@@ -763,28 +737,6 @@ def _is_transient_owner_review_error(exc: BaseException) -> bool:
         isinstance(exc, (TimeoutError, subprocess.TimeoutExpired, ConnectionError))
         or getattr(exc, "transient", False) is True
     )
-
-
-def _pr_scan_priority(pr: Mapping[str, Any]) -> tuple[int, int]:
-    from scripts.ci._release_train_integration_helpers import parse_retroactive_attestation_commits
-    from scripts.ci.release_train_selection import BLOCKING_LABELS
-
-    try:
-        pr_number = int(pr.get("number") or 0)
-    except (TypeError, ValueError):
-        pr_number = 0
-    labels = {
-        str(lbl.get("name") if isinstance(lbl, Mapping) else lbl).strip().lower()
-        for lbl in (pr.get("labels") or ())
-    }
-    if _pr_has_conflict(pr) or any(lb.lower() in labels for lb in BLOCKING_LABELS):
-        return (2, pr_number)
-    is_draft = bool(pr.get("isDraft") or pr.get("draft"))
-    if not is_draft and parse_retroactive_attestation_commits(pr.get("body")):
-        return (-1, pr_number)
-    if _READY_FOR_RELEASE_LABEL in labels:
-        return (0, pr_number)
-    return (1, pr_number)
 
 
 @dataclass(frozen=True)

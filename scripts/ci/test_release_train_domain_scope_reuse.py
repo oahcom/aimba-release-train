@@ -24,7 +24,7 @@ import scripts.ci.release_train_owner_dispatch as rtod
 import scripts.ci.release_train_owner_gate as rtog
 import scripts.ci.release_train_owner_gate_collectors as rtogc
 import scripts.ci.release_train_owner_state as rtos
-from scripts.ci.release_train_owner_state_helpers import (
+from scripts.ci._test_owner_scope_reuse_helpers import (
     RealGitDomainScopeReuseTestBase,
     _git_run,
     _make_eq_reply,

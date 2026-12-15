@@ -18,7 +18,7 @@ import scripts.ci.release_train_owner_dispatch as rtod
 import scripts.ci.release_train_owner_gate_collectors as rtogc
 import scripts.ci.release_train_owner_scope as rtos_scope
 import scripts.ci.release_train_owner_state as rtos
-from scripts.ci.release_train_owner_state_helpers import (
+from scripts.ci._test_owner_scope_reuse_helpers import (
     RealGitDomainScopeReuseTestBase,
     _git_run,
     _make_eq_reply,
@@ -137,8 +137,12 @@ class PerPrOwnerScopeReuseTest(RealGitDomainScopeReuseTestBase):
             "feat: touch only mod_b",
         )
 
-        # 4-positional-arg call auto-loads config from base_sha and repo from git remote
-        res_c = rtos_scope.compute_pr_owner_scope_fingerprint(self.repo, "C", self.base_sha, pr_c_sha)
+        # Omitting both config and load_config_fn fails closed (no reverse import of release_approval)
+        self.assertIsNone(rtos_scope.compute_pr_owner_scope_fingerprint(self.repo, "C", self.base_sha, pr_c_sha))
+        # Passing load_config_fn auto-loads config from base_sha and repo from git remote
+        res_c = rtos_scope.compute_pr_owner_scope_fingerprint(
+            self.repo, "C", self.base_sha, pr_c_sha, load_config_fn=ra.load_release_owners_from_git
+        )
         self.assertIsNotNone(res_c)
         assert res_c is not None
         fp_c, paths_c = res_c

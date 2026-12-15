@@ -22,7 +22,7 @@ from scripts.ci._release_train_owner_gate_state import (
     _pr_has_conflict,
 )
 from scripts.ci._release_train_pr_owner_gate_gh import P0_HOTFIX_LABEL, strip_markdown_non_prose
-from scripts.ci.release_train_selection import BLOCKING_LABELS
+from scripts.ci.release_train_common import BLOCKING_LABELS
 
 TIER_P0_HOTFIX = -3
 TIER_IN_FLIGHT_RUN1_READY = -2

@@ -29,6 +29,7 @@ from scripts.ci import _release_train_turbo_helpers as turbo_helpers
 from scripts.ci import release_train_pr_owner_gate as gate
 from scripts.ci.release_train_evidence_schema import sha256_text
 from scripts.ci.release_train_selection import BLOCKING_LABELS, READY_LABEL, REQUIRED_CHECKS, REQUIRED_CHECKS_APP_ID
+from scripts.ci._release_train_owner_gate_scan_priority import pr_scan_priority_key
 
 REPO = "oahcom/AiMemoryBrainArchitecture"
 BRANCH = "release/2026-12-14"
@@ -253,7 +254,7 @@ class TestBodyPreservationAndTierPriority(unittest.TestCase):
 
         for lb in BLOCKING_LABELS:
             pr_b = _make_pr(250, body=att_body, labels=[lb])
-            self.assertEqual(gate._pr_scan_priority(pr_b), (2, 250), msg=f"blocking label {lb!r} not demoted")
+            self.assertEqual(pr_scan_priority_key(pr_b), (2, 250), msg=f"blocking label {lb!r} not demoted")
 
         shuffled = [
             pr_t2_train_ej,
@@ -268,7 +269,7 @@ class TestBodyPreservationAndTierPriority(unittest.TestCase):
             pr_t0_low,
             pr_t2_dnm,
         ]
-        ordered = [p["number"] for p in sorted(shuffled, key=gate._pr_scan_priority)]
+        ordered = [p["number"] for p in sorted(shuffled, key=pr_scan_priority_key)]
         self.assertEqual(ordered, [501, 505, 401, 405, 301, 305, 201, 202, 203, 204, 205])
 
     def test_pr_scan_priority_fail_closed_rejects_invalid_attestations_and_drafts(self) -> None:
@@ -286,10 +287,10 @@ class TestBodyPreservationAndTierPriority(unittest.TestCase):
         ]
         for idx, body in enumerate(bad_bodies):
             pr = _make_pr(600 + idx, body=body)
-            self.assertEqual(gate._pr_scan_priority(pr), (1, 600 + idx), msg=f"unexpected tier for body={body!r}")
+            self.assertEqual(pr_scan_priority_key(pr), (1, 600 + idx), msg=f"unexpected tier for body={body!r}")
 
         draft_att = _make_pr(699, body=_attestation_block([ATTESTED_SHA_1]), is_draft=True)
-        self.assertNotEqual(gate._pr_scan_priority(draft_att)[0], -1)
+        self.assertNotEqual(pr_scan_priority_key(draft_att)[0], -1)
 
     def test_scan_dispatches_tier_minus_1_before_ready_for_release(self) -> None:
         import tempfile

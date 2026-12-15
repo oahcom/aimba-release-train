@@ -35,7 +35,7 @@ try:
         build_stage1_roster_block as _build_stage1_roster_block, find_orphan_paths,
         map_changed_paths_to_owners, sanitize_path_for_prompt,
     )
-    from scripts.ci.release_train_drift_gate import (
+    from scripts.ci.release_train_owner_scope import (
         compute_owner_domain_scope_fingerprint, log_domain_prompt_scope,
         normalize_repo_id, scope_owner_review_context,
     )
@@ -55,7 +55,7 @@ except ImportError:
         build_stage1_roster_block as _build_stage1_roster_block, find_orphan_paths,
         map_changed_paths_to_owners, sanitize_path_for_prompt,
     )
-    from release_train_drift_gate import (  # type: ignore[no-redef]
+    from release_train_owner_scope import (  # type: ignore[no-redef]
         compute_owner_domain_scope_fingerprint, log_domain_prompt_scope,
         normalize_repo_id, scope_owner_review_context,
     )

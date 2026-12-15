@@ -16,6 +16,11 @@ if _REPO_ROOT not in sys.path:
 sys.modules.setdefault("_release_train_turbo_helpers", sys.modules[__name__])
 sys.modules.setdefault("scripts.ci._release_train_turbo_helpers", sys.modules[__name__])
 
+try:
+    from scripts.ci.release_train_common import _terminate_remaining_process_group, run_interruptible_subprocess, signal_process_group
+except ImportError:  # pragma: no cover
+    from release_train_common import _terminate_remaining_process_group, run_interruptible_subprocess, signal_process_group  # type: ignore[no-redef]
+
 BASELINE_DIGEST_MAX_AGE_SECONDS = 3600
 _HEAD_SHA_RE = re.compile(r"(?im)\bhead_sha\s*[:=]\s*`?([0-9a-f]{40})`?")
 _LOCK_CONTENTION_ERROR_TYPES = frozenset({
@@ -395,36 +400,6 @@ def resolve_stop_grace_seconds(explicit: Optional[float] = None) -> float:
     )
 
 
-def signal_process_group(proc: Optional[subprocess.Popen[Any]], signum: int) -> None:
-    """Best-effort propagate a signal to an active child process group (valid until reaped)."""
-    if proc is not None and proc.pid > 0:
-        try:
-            os.killpg(proc.pid, signum)
-        except (ProcessLookupError, PermissionError, OSError):
-            pass
-
-
-def _terminate_remaining_process_group(pgid: int, *, grace_seconds: float) -> None:
-    """Ensure no descendant remains alive in pgid (SIGTERM -> bounded wait -> SIGKILL)."""
-    if pgid <= 0:
-        return
-    try:
-        os.killpg(pgid, signal.SIGTERM)
-    except (ProcessLookupError, PermissionError, OSError):
-        return
-    deadline = time.monotonic() + max(0.0, grace_seconds)
-    while time.monotonic() < deadline:
-        try:
-            os.killpg(pgid, 0)
-        except (ProcessLookupError, PermissionError, OSError):
-            return
-        time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
-    try:
-        os.killpg(pgid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError, OSError):
-        pass
-
-
 def run_cycle_streaming(
     full_cmd: Sequence[str],
     *,
@@ -522,64 +497,6 @@ def run_cycle_streaming(
         )
         _terminate_remaining_process_group(pgid, grace_seconds=remaining_grace)
     return returncode, "".join(stdout_chunks), ""
-
-
-def run_interruptible_subprocess(
-    argv: Sequence[str],
-    *,
-    input_text: str = "",
-    timeout_seconds: float = 7200.0,
-    env: Optional[Mapping[str, str]] = None,
-    stop_requested_fn: Optional[Callable[[], bool]] = None,
-    poll_interval: float = 0.25,
-    grace_seconds: float = 2.0,
-    shutdown_deadline_fn: Optional[Callable[[], Optional[float]]] = None,
-) -> subprocess.CompletedProcess[str]:
-    """Run argv in its own process group, aborting promptly via SIGTERM->SIGKILL on stop_requested_fn."""
-    if stop_requested_fn is not None and stop_requested_fn():
-        raise InterruptedError("stop requested before subprocess launch")
-    proc = subprocess.Popen(
-        list(argv), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        text=True, env=None if env is None else dict(env), start_new_session=True,
-    )
-    eff_limit = float(timeout_seconds) if (timeout_seconds is not None and float(timeout_seconds) > 0) else 7200.0
-    deadline = time.monotonic() + eff_limit
-    first = True
-    try:
-        while True:
-            if stop_requested_fn is not None and stop_requested_fn():
-                raise InterruptedError("stop requested during subprocess execution")
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise subprocess.TimeoutExpired(list(argv), eff_limit)
-            try:
-                out, err = proc.communicate(input=input_text if first else None, timeout=min(poll_interval, remaining))
-                return subprocess.CompletedProcess(list(argv), proc.returncode, out, err)
-            except subprocess.TimeoutExpired:
-                first = False
-    except BaseException:
-        signal_process_group(proc, signal.SIGTERM)
-        wait_grace = max(0.05, float(grace_seconds))
-        if shutdown_deadline_fn is not None:
-            shared_deadline = shutdown_deadline_fn()
-            if shared_deadline is not None:
-                wait_grace = max(0.01, min(wait_grace, shared_deadline - time.monotonic()))
-        try:
-            proc.wait(timeout=wait_grace)
-        except subprocess.TimeoutExpired:
-            signal_process_group(proc, signal.SIGKILL)
-            try:
-                proc.wait(timeout=5.0)
-            except subprocess.TimeoutExpired:
-                pass
-        _terminate_remaining_process_group(proc.pid, grace_seconds=0.2)
-        for stream in (proc.stdin, proc.stdout, proc.stderr):
-            if stream is not None:
-                try:
-                    stream.close()
-                except OSError:
-                    pass
-        raise
 
 
 def ensure_managed_target_repo(
@@ -959,35 +876,13 @@ def run_pre_cycle_governance_hooks(
                 for a in gate_actions
             ]
             bug_count = sum(1 for a in gate_actions if getattr(a, "is_bug", False))
-            transient_rollback_count = sum(
-                1 for a in gate_actions
-                if not getattr(a, "is_bug", False)
-                and getattr(a, "verdict_classification", "") == VERDICT_CLASSIFICATION_TRANSIENT_ROLLBACK
-            )
+            transient_rollback_count = sum(1 for a in gate_actions if not getattr(a, "is_bug", False) and getattr(a, "verdict_classification", "") == VERDICT_CLASSIFICATION_TRANSIENT_ROLLBACK)
             auto_merged_count = sum(1 for a in gate_actions if getattr(a, "action", "") == "auto_merged")
-            auto_merge_refused_count = sum(
-                1 for a in gate_actions
-                if getattr(a, "action", "") in ("auto_merge_refused", "auto_merge_attestation_abort")
-            )
-            attempt_recorded_count = sum(
-                1 for a in gate_actions
-                if getattr(a, "action", "") == "attempt_already_recorded"
-            )
-            log_turbo_event(
-                "owner_gate",
-                branch=active_release_branch,
-                scanned=len(gate_actions),
-                protocol_bugs=bug_count,
-                transient_rollbacks=transient_rollback_count,
-                auto_merged=auto_merged_count,
-                auto_merge_refused=auto_merge_refused_count,
-                attempt_already_recorded=attempt_recorded_count,
-            )
+            auto_merge_refused_count = sum(1 for a in gate_actions if getattr(a, "action", "") in ("auto_merge_refused", "auto_merge_attestation_abort"))
+            attempt_recorded_count = sum(1 for a in gate_actions if getattr(a, "action", "") == "attempt_already_recorded")
+            log_turbo_event("owner_gate", branch=active_release_branch, scanned=len(gate_actions), protocol_bugs=bug_count, transient_rollbacks=transient_rollback_count, auto_merged=auto_merged_count, auto_merge_refused=auto_merge_refused_count, attempt_already_recorded=attempt_recorded_count)
             if bug_count:
-                print(
-                    f"[turbo] ERROR [PROTOCOL_BUG]: owner_gate detected {bug_count} PR(s) with verdict=UNKNOWN (classification=bug)",
-                    file=sys.stderr,
-                )
+                print(f"[turbo] ERROR [PROTOCOL_BUG]: owner_gate detected {bug_count} PR(s) with verdict=UNKNOWN (classification=bug)", file=sys.stderr)
         except Exception as exc:
             safe_err = _sanitize_error(exc)
             summary["owner_gate"] = {"action": "error", "error": safe_err}

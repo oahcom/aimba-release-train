@@ -38,7 +38,7 @@ def _build_ci_import_graph(ci_dir: Path) -> dict[str, set[str]]:
     module_files = {
         p.stem: p
         for p in sorted(ci_dir.glob("*.py"))
-        if not p.name.startswith("test_") and p.name != "__init__.py"
+        if not p.name.startswith(("test_", "_test_")) and p.name != "__init__.py"
     }
     ci_modules = set(module_files)
     graph: dict[str, set[str]] = {name: set() for name in ci_modules}
@@ -145,12 +145,52 @@ class TestOwnerGateImportDag(unittest.TestCase):
         from scripts.ci import _release_train_diff_fingerprint as diff_fp
         from scripts.ci import _release_train_owner_gate_state as gate_state
         from scripts.ci import _release_train_pr_owner_gate_gh as gate_gh
+        from scripts.ci import _release_train_turbo_helpers as turbo_helpers
+        from scripts.ci import release_train_common as common
+        from scripts.ci import release_train_drift_gate as drift_gate
+        from scripts.ci import release_train_github as github_mod
+        from scripts.ci import release_train_owner_scope as owner_scope
         from scripts.ci import release_train_pr_owner_gate as owner_gate
+        from scripts.ci import release_train_selection as selection
 
         self.assertIs(gate_state._comment_author_login, gate_gh._comment_author_login)
         self.assertIs(owner_gate._comment_author_login, gate_gh._comment_author_login)
         self.assertIs(auto_merge.parse_trusted_receipts, diff_fp.parse_trusted_receipts)
         self.assertIs(owner_gate.parse_trusted_receipts, diff_fp.parse_trusted_receipts)
+        self.assertIs(selection.BLOCKING_LABELS, common.BLOCKING_LABELS)
+        self.assertIs(turbo_helpers.run_interruptible_subprocess, common.run_interruptible_subprocess)
+        self.assertIs(github_mod.build_github_git_env, common.build_github_git_env)
+        self.assertIs(drift_gate.scope_owner_review_context, owner_scope.scope_owner_review_context)
+        self.assertIs(drift_gate.filter_diff_summary_for_domain, owner_scope.filter_diff_summary_for_domain)
+        self.assertIs(drift_gate.log_domain_prompt_scope, owner_scope.log_domain_prompt_scope)
+
+    def test_layer0_owner_scope_and_common_have_zero_reverse_imports(self) -> None:
+        graph = _build_ci_import_graph(_CI_DIR)
+        forbidden = {
+            "release_approval",
+            "release_train_drift_gate",
+            "release_train_selection",
+            "_release_train_turbo_helpers",
+            "release_train_github",
+        }
+        self.assertEqual(graph["release_train_common"] & forbidden, set())
+        self.assertEqual(graph["release_train_common"], set())
+        self.assertEqual(graph["release_train_owner_scope"] & forbidden, set())
+        self.assertIsNone(_can_reach(graph, "release_train_owner_scope", "release_approval"))
+        self.assertIsNone(_can_reach(graph, "release_train_drift_gate", "release_approval"))
+        self.assertNotIn("release_train_drift_gate", graph["release_approval"])
+        for comp in _tarjan_sccs(graph):
+            self.assertNotIn("release_train_owner_scope", comp)
+            self.assertNotIn("release_train_common", comp)
+            self.assertNotIn("release_train_drift_gate", comp)
+
+    def test_owner_gate_state_and_preflight_cli_reverse_edges_broken(self) -> None:
+        graph = _build_ci_import_graph(_CI_DIR)
+        self.assertNotIn("release_train_selection", graph["_release_train_owner_gate_state"])
+        self.assertNotIn("_release_train_turbo_helpers", graph["pr_preflight_cli"])
+        self.assertIsNone(_can_reach(graph, "pr_preflight_cli", "_release_train_turbo_helpers"))
+        for comp in _tarjan_sccs(graph):
+            self.assertNotIn("pr_preflight_cli", comp)
 
 
 if __name__ == "__main__":

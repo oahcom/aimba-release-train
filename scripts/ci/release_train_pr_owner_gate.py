@@ -69,7 +69,7 @@ from scripts.ci._release_train_owner_gate_state import (
     _comment_author_login, _entry_run_int, _is_transient_owner_review_error,
     _make_transient_rollback_action,
     _make_unexpected_error_action, _needs_live_dispatch, _normalize_graphql_pr, _normalize_rest_pr,
-    _parse_iso_utc, _pr_has_conflict, _pr_scan_priority, _save_attempt_state_atomic,
+    _parse_iso_utc, _pr_has_conflict, _save_attempt_state_atomic,
     _validate_outcome_for_receipt, default_attempt_state_path,
     is_transient_dispatch_result as _is_transient_dispatch_result,
     mark_attempt_outcome_with_lock,

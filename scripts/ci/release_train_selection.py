@@ -17,6 +17,8 @@ if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
 from release_train_common import (
+    BLOCKING_LABELS,
+    EJECTED_LABEL,
     IntegrationLookupCache,
     REQUIRED_CHECKS_REL_PATH,
     extract_pr_comment_bodies,
@@ -48,8 +50,6 @@ from _release_train_integrated_conflict_guard import invoke_eject_replay_failure
 REQUIRED_CHECKS: Tuple[str, ...] = ("BMCP conformance suite (hard gate)", "GOV-DOC-001 structural checks", "Test reachability")
 
 READY_LABEL = "ready-for-release"
-EJECTED_LABEL = "release-ejected"
-BLOCKING_LABELS = (EJECTED_LABEL, "release-train-ejected", "do-not-merge", "needs-owner-triage", "owner-reject", "owner-rejected")
 REQUIRED_CHECKS_APP_ID = 15368
 
 CST = timezone(timedelta(hours=8))

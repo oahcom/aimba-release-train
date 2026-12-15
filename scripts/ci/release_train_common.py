@@ -1,11 +1,14 @@
 """Shared comment extraction, retry-bound parsing, and run-scoped lookup cache helpers."""
 from __future__ import annotations
 
+import base64
 import copy
 import json
 import os
+import signal
 import subprocess
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -14,6 +17,16 @@ sys.modules.setdefault("release_train_common", sys.modules[__name__])
 sys.modules.setdefault("scripts.ci.release_train_common", sys.modules[__name__])
 
 VALID_EVAL_PROVIDERS = ("gemini_with_chatgpt_fallback", "gemini", "chatgpt")
+EJECTED_LABEL = "release-ejected"
+BLOCKING_LABELS = (
+    EJECTED_LABEL,
+    "release-train-ejected",
+    "do-not-merge",
+    "needs-owner-triage",
+    "owner-reject",
+    "owner-rejected",
+)
+_AUTH_DEDUP_KEYS = frozenset({"http.https://github.com/.extraheader", "credential.helper"})
 
 
 def extract_comment_body(comment: Any) -> str:
@@ -357,3 +370,129 @@ def read_origin_main_required_checks_raw(repo_root: Path) -> Optional[str]:
             f"(rc={show.returncode}): {detail}"
         )
     return show.stdout
+
+
+def build_github_git_env(
+    base_env: Optional[Dict[str, str]] = None,
+    *,
+    token: Optional[str] = None,
+) -> Dict[str, str]:
+    """Build git env with deduplicated in-memory GitHub HTTPS extraheader auth."""
+    env = dict(os.environ if base_env is None else base_env)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    existing: List[Tuple[str, str]] = []
+    try:
+        raw_count = int((env.get("GIT_CONFIG_COUNT") or "0").strip() or "0")
+    except ValueError:
+        raw_count = 0
+    for idx in range(max(0, raw_count)):
+        k = env.pop(f"GIT_CONFIG_KEY_{idx}", None)
+        v = env.pop(f"GIT_CONFIG_VALUE_{idx}", None)
+        if k is not None and v is not None and k.strip().lower() not in _AUTH_DEDUP_KEYS:
+            existing.append((k, v))
+    tok = (token if token is not None else (env.get("GH_TOKEN") or env.get("GITHUB_TOKEN") or "")).strip()
+    cfg_items: List[Tuple[str, str]] = [
+        *existing,
+        ("http.version", "HTTP/1.1"),
+        ("http.lowSpeedLimit", "1000"),
+        ("http.lowSpeedTime", "30"),
+    ]
+    if tok:
+        b64 = base64.b64encode(f"x-access-token:{tok}".encode("utf-8")).decode("ascii")
+        cfg_items.extend([
+            ("credential.helper", ""),
+            ("http.https://github.com/.extraheader", f"AUTHORIZATION: basic {b64}"),
+        ])
+    env["GIT_CONFIG_COUNT"] = str(len(cfg_items))
+    for idx, (k, v) in enumerate(cfg_items):
+        env[f"GIT_CONFIG_KEY_{idx}"] = k
+        env[f"GIT_CONFIG_VALUE_{idx}"] = v
+    return env
+
+
+def signal_process_group(proc: Optional[subprocess.Popen[Any]], signum: int) -> None:
+    """Best-effort propagate a signal to an active child process group (valid until reaped)."""
+    if proc is not None and proc.pid > 0:
+        try:
+            os.killpg(proc.pid, signum)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+
+
+def _terminate_remaining_process_group(pgid: int, *, grace_seconds: float) -> None:
+    """Ensure no descendant remains alive in pgid (SIGTERM -> bounded wait -> SIGKILL)."""
+    if pgid <= 0:
+        return
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError):
+        return
+    deadline = time.monotonic() + max(0.0, grace_seconds)
+    while time.monotonic() < deadline:
+        try:
+            os.killpg(pgid, 0)
+        except (ProcessLookupError, PermissionError, OSError):
+            return
+        time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
+
+def run_interruptible_subprocess(
+    argv: Sequence[str],
+    *,
+    input_text: str = "",
+    timeout_seconds: float = 7200.0,
+    env: Optional[Mapping[str, str]] = None,
+    stop_requested_fn: Optional[Callable[[], bool]] = None,
+    poll_interval: float = 0.25,
+    grace_seconds: float = 2.0,
+    shutdown_deadline_fn: Optional[Callable[[], Optional[float]]] = None,
+) -> subprocess.CompletedProcess[str]:
+    """Run argv in its own process group, aborting promptly via SIGTERM->SIGKILL on stop_requested_fn."""
+    if stop_requested_fn is not None and stop_requested_fn():
+        raise InterruptedError("stop requested before subprocess launch")
+    proc = subprocess.Popen(
+        list(argv), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, env=None if env is None else dict(env), start_new_session=True,
+    )
+    eff_limit = float(timeout_seconds) if (timeout_seconds is not None and float(timeout_seconds) > 0) else 7200.0
+    deadline = time.monotonic() + eff_limit
+    first = True
+    try:
+        while True:
+            if stop_requested_fn is not None and stop_requested_fn():
+                raise InterruptedError("stop requested during subprocess execution")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(list(argv), eff_limit)
+            try:
+                out, err = proc.communicate(input=input_text if first else None, timeout=min(poll_interval, remaining))
+                return subprocess.CompletedProcess(list(argv), proc.returncode, out, err)
+            except subprocess.TimeoutExpired:
+                first = False
+    except BaseException:
+        signal_process_group(proc, signal.SIGTERM)
+        wait_grace = max(0.05, float(grace_seconds))
+        if shutdown_deadline_fn is not None:
+            shared_deadline = shutdown_deadline_fn()
+            if shared_deadline is not None:
+                wait_grace = max(0.01, min(wait_grace, shared_deadline - time.monotonic()))
+        try:
+            proc.wait(timeout=wait_grace)
+        except subprocess.TimeoutExpired:
+            signal_process_group(proc, signal.SIGKILL)
+            try:
+                proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                pass
+        _terminate_remaining_process_group(proc.pid, grace_seconds=0.2)
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        raise
