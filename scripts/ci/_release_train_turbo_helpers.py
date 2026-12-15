@@ -9,6 +9,9 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Sequence
 from zoneinfo import ZoneInfo
 
+sys.modules.setdefault("_release_train_turbo_helpers", sys.modules[__name__])
+sys.modules.setdefault("scripts.ci._release_train_turbo_helpers", sys.modules[__name__])
+
 try:
     from scripts.ci.release_train_common import (
         _safe_error,
@@ -27,9 +30,6 @@ except ImportError:
 _REPO_ROOT = str(Path(__file__).resolve().parents[2])
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
-
-sys.modules.setdefault("_release_train_turbo_helpers", sys.modules[__name__])
-sys.modules.setdefault("scripts.ci._release_train_turbo_helpers", sys.modules[__name__])
 
 BASELINE_DIGEST_MAX_AGE_SECONDS = 3600
 _HEAD_SHA_RE = re.compile(r"(?im)\bhead_sha\s*[:=]\s*`?([0-9a-f]{40})`?")

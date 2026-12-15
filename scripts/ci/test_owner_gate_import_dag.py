@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import ast
+import os
+import subprocess
 import sys
 import unittest
 from collections import deque
@@ -159,16 +161,108 @@ class TestOwnerGateImportDag(unittest.TestCase):
         self.assertNotIn("release_train", graph["release_train_boarding_eval"])
         self.assertNotIn("release_train", graph["release_train_status"])
         self.assertNotIn("_release_train_turbo_helpers", graph["pr_preflight_cli"])
-        turbo_modules = (
+        eliminated_turbo_train_modules = (
             "_release_train_turbo_helpers",
+            "pr_preflight_cli",
             "release_train",
             "release_train_boarding_eval",
+            "release_train_locking",
+            "release_train_main_sync",
+            "release_train_phase2",
+            "release_train_pr_owner_gate",
+            "release_train_promotion_entry",
+            "release_train_promotion_split",
+            "release_train_single_pr",
+            "release_train_stages",
             "release_train_status",
             "release_train_turbo",
         )
-        for comp in _tarjan_sccs(graph):
-            for mod in turbo_modules:
+        known_non_turbo_scc_modules = frozenset({
+            # Pre-existing 2-module retry SCC (non-Turbo)
+            "gh_transient_retry",
+            "gh_transient_retry_helpers",
+            # Pre-existing 16-module approval/evidence/selection/github SCC (non-Turbo)
+            "_release_train_diff_fingerprint",
+            "_release_train_github_helpers",
+            "_release_train_owner_gate_state",
+            "release_approval",
+            "release_train_drift_gate",
+            "release_train_evidence",
+            "release_train_evidence_schema",
+            "release_train_gemini_pr_receipts",
+            "release_train_gemini_receipts",
+            "release_train_github",
+            "release_train_integration",
+            "release_train_integration_evidence",
+            "release_train_owner_rejection",
+            "release_train_owner_scope",
+            "release_train_selection",
+            "release_train_selection_replay",
+        })
+        sccs = _tarjan_sccs(graph)
+        for comp in sccs:
+            for mod in eliminated_turbo_train_modules:
                 self.assertNotIn(mod, comp, f"{mod} must not appear in any Tarjan SCC (found in {comp})")
+            unexpected = sorted(set(comp) - known_non_turbo_scc_modules)
+            self.assertEqual(
+                unexpected,
+                [],
+                f"Unexpected acyclic scripts/ci module(s) regressed into Tarjan SCC {comp}: {unexpected}",
+            )
+
+    def test_turbo_helpers_mixed_import_path_preserves_single_module_identity(self) -> None:
+        env = dict(os.environ)
+        env["PYTHONPATH"] = f"{_REPO_ROOT}{os.pathsep}{_CI_DIR}"
+        base_checks = [
+            "assert pkg is bare, (pkg, bare)",
+            "assert pkg.classify_retry_outcome_impl is bare.classify_retry_outcome_impl",
+            "assert pkg.classify_retry_outcome is bare.classify_retry_outcome",
+            "assert pkg.DigestCheckResult is bare.DigestCheckResult",
+            "res = bare.DigestCheckResult(ready=True, reason='ok')",
+            "assert isinstance(res, pkg.DigestCheckResult)",
+        ]
+        orders = (
+            (
+                "import _release_train_turbo_helpers as bare",
+                "from scripts.ci import _release_train_turbo_helpers as pkg",
+            ),
+            (
+                "import scripts.ci._release_train_turbo_helpers as pkg",
+                "import _release_train_turbo_helpers as bare",
+            ),
+            (
+                "import scripts.ci.release_train as rt",
+                "from scripts.ci import _release_train_turbo_helpers as pkg",
+                "import _release_train_turbo_helpers as bare",
+                "import scripts.ci.release_train_turbo as turbo",
+                "assert rt.classify_retry_outcome is pkg.classify_retry_outcome_impl",
+                "assert turbo.classify_retry_outcome is pkg.classify_retry_outcome_impl",
+            ),
+            (
+                "import release_train as rt",
+                "from scripts.ci import _release_train_turbo_helpers as pkg",
+                "import _release_train_turbo_helpers as bare",
+                "import release_train_turbo as turbo",
+                "assert rt.classify_retry_outcome is pkg.classify_retry_outcome_impl",
+                "assert turbo.classify_retry_outcome is pkg.classify_retry_outcome_impl",
+            ),
+        )
+        for steps in orders:
+            code = "\n".join([*steps, *base_checks])
+            proc = subprocess.run(
+                [sys.executable, "-c", code],
+                cwd=_REPO_ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                msg=f"steps={steps!r} stdout={proc.stdout!r} stderr={proc.stderr!r}",
+            )
 
 
 if __name__ == "__main__":
