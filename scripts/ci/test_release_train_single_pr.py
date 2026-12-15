@@ -37,12 +37,13 @@ def _pr(n: int, sha: str, ts: str, lbs=None) -> dict:
     return {"number": n, "draft": False, "created_at": ts, "mergeable": True, "mergeable_state": "clean", "base": {"ref": "main"}, "head": {"sha": sha}, "labels": [{"name": x} for x in (lbs or [])]}
 
 
-def _gh(prs, *, files=None, diffs=None, checks=None, msha="m" * 40, fail_m=False, fail_rl=False, get_pr=None, derr=None):
+def _gh(prs, *, files=None, diffs=None, checks=None, msha="f" * 40, fail_m=False, fail_ul=False, fail_rl=False, get_pr=None, derr=None, merge_resp=None):
     files, diffs, checks, derr, st = files or {}, diffs or {}, checks or {}, derr or {}, {"locks": [], "merges": [], "calls": [], "checks": [], "diffs": []}
     class GH:
         def __init__(self, r, dry_run=False): self.repo, self.dry_run = r, dry_run
         def reconcile_main_protection(self, c, **kw):
             st["locks"].append(kw.get("locked"))
+            if fail_ul and not kw.get("locked"): raise RuntimeError("unlock 500")
             if fail_rl and kw.get("locked"): raise RuntimeError("relock 500")
         def get_check_runs(self, sha): st["checks"].append(sha); return checks.get(sha, _runs())
         def _run(self, args, *, input_text=None, **kw):
@@ -51,6 +52,7 @@ def _gh(prs, *, files=None, diffs=None, checks=None, msha="m" * 40, fail_m=False
             if "-X PUT" in j and "/merge" in j:
                 st["merges"].append((args[-3], json.loads(input_text or "{}")))
                 if fail_m: raise RuntimeError("409 merge failed")
+                if merge_resp is not None: return json.dumps(merge_resp)
                 return json.dumps({"merged": True, "sha": msha})
             raise AssertionError(j)
         def _run_with_transient_retry(self, args, *, input_text=None, **kw):
@@ -152,3 +154,119 @@ def test_r1_hardening(tmp_path, monkeypatch):
     sel = NS(target_date=rt.date(2026, 12, 15), today_branch="release/2026-12-15", next_branch="release/2026-12-16", today_branch_exists=False, selection_status="branch_missing")
     stg.stage_preflight_and_branch(stg.TrainRunConfig(ar, True, tmp_path / "l", 60, 4, False, None, None, None, 10), release_date=None, train_status=NS(mark_running=nop), release_guard=None, rt=NS(GitHubCLI=gh3, run_startup_preflight=nop, _verify_baseline_digest=None, _resolve_baseline_digest_path=None, resolve_target_release_branch=lambda *a, **kw: sel, datetime=rt.datetime, CST=rt.CST, daily_release_branches=rt.daily_release_branches, daily_release_tag=rt.daily_release_tag, select_eligible_prs=lambda prs, **kw: (skw.update(kw), ([], []))[1]))
     assert len(ev) == 1 and "/issues/2/events" in ev[0][-1] and skw["trusted_hotfix_prs"] == frozenset({2})
+
+
+@pytest.mark.parametrize(
+    "bad_resp",
+    [
+        {},
+        {"merged": False, "sha": ""},
+        {"merged": True, "sha": "not-a-valid-hex-sha"},
+        {"merged": True, "sha": "z" * 40},
+    ],
+)
+def test_r2_malformed_merge_response_reconciles_via_get_pr(tmp_path, bad_resp):
+    sha, msha = "a" * 40, "b" * 40
+    db, k = _rec(tmp_path, 50, sha, 4)
+
+    # Case 1: GET /pulls/{n} confirms merged with valid 40-hex SHA -> deploys and returns merged.
+    cmds = []
+    ok_run = lambda c: (cmds.append(c), subprocess.CompletedProcess(c, 0, "", ""))[1]
+    cb1 = tmp_path / "cb_ok.json"
+    gh1, st1 = _gh(
+        [_pr(50, sha, "2026-12-10T00:00:00Z")],
+        merge_resp=bad_resp,
+        get_pr={"merged": True, "merge_commit_sha": msha},
+    )
+    res = sp.run_single_pr_squash(
+        CSO,
+        profiles_dir=_pd(tmp_path, k, cb1, tmp_path / "lk_ok"),
+        session_db=str(db),
+        github_cli_cls=gh1,
+        deploy_runner_fn=ok_run,
+    )
+    assert res["status"] == "merged" and res["merge_sha"] == msha and res["deployed"] is True
+    assert st1["locks"] == [False, True]
+    assert any(f"repos/{CSO}/pulls/50" in " ".join(c) for c in st1["calls"])
+    assert cmds == [["sudo", "-n", "/usr/local/sbin/svc-deploy", "so-mcp"]]
+    assert not cb1.exists()
+
+    # Case 2: GET /pulls/{n} shows not merged (or invalid merge_commit_sha) -> raises, never deploys or returns merged.
+    for fallback_pr in ({"merged": False}, {"merged": True, "merge_commit_sha": "bad-sha"}):
+        cmds.clear()
+        cb2 = tmp_path / f"cb_fail_{fallback_pr['merged']}.json"
+        gh2, st2 = _gh(
+            [_pr(50, sha, "2026-12-10T00:00:00Z")],
+            merge_resp=bad_resp,
+            get_pr=fallback_pr,
+        )
+        with pytest.raises(RuntimeError, match="Malformed merge response"):
+            sp.run_single_pr_squash(
+                CSO,
+                profiles_dir=_pd(tmp_path, k, cb2, tmp_path / f"lk_fail_{fallback_pr['merged']}"),
+                session_db=str(db),
+                github_cli_cls=gh2,
+                deploy_runner_fn=ok_run,
+            )
+        assert st2["locks"] == [False, True]
+        assert not cmds
+        assert not cb2.exists()
+
+
+def test_r2_relock_and_deploy_dual_failure_records_both_and_raises_aggregated(tmp_path):
+    sha, msha = "c" * 40, "d" * 40
+    db, k = _rec(tmp_path, 51, sha, 4)
+    cb = tmp_path / "cb_dual.json"
+    gh, st = _gh([_pr(51, sha, "2026-12-10T00:00:00Z")], msha=msha, fail_rl=True)
+    fdep = lambda c: subprocess.CompletedProcess(c, 23, "", "systemd timeout")
+
+    with pytest.raises(RuntimeError, match=r"Post-merge deploy and relock failed.*systemd timeout.*relock 500"):
+        sp.run_single_pr_squash(
+            CSO,
+            profiles_dir=_pd(tmp_path, k, cb, tmp_path / "lk_dual"),
+            session_db=str(db),
+            github_cli_cls=gh,
+            deploy_runner_fn=fdep,
+        )
+    assert st["locks"] == [False, True]
+    assert cb.is_file() and stat.S_IMODE(os.lstat(cb).st_mode) == 0o600
+    pl = json.loads(cb.read_text("utf-8"))
+    assert pl["reason"] == "relock_and_deploy_failed"
+    assert "relock 500" in pl["relock_error"]
+    assert "systemd timeout" in pl["deploy_error"]
+
+
+def test_r2_unlock_failure_does_not_write_relock_cb_or_merge(tmp_path):
+    sha = "e" * 40
+    db, k = _rec(tmp_path, 52, sha, 4)
+    cb = tmp_path / "cb_unlock.json"
+    gh, st = _gh([_pr(52, sha, "2026-12-10T00:00:00Z")], fail_ul=True, fail_rl=True)
+    cmds = []
+    ok_run = lambda c: (cmds.append(c), subprocess.CompletedProcess(c, 0, "", ""))[1]
+
+    with pytest.raises(RuntimeError, match="unlock 500"):
+        sp.run_single_pr_squash(
+            CSO,
+            profiles_dir=_pd(tmp_path, k, cb, tmp_path / "lk_unlock"),
+            session_db=str(db),
+            github_cli_cls=gh,
+            deploy_runner_fn=ok_run,
+        )
+    assert st["locks"] == [False]
+    assert not st["merges"]
+    assert not cmds
+    assert not cb.exists()
+
+
+def test_r2_daily_batch_ff_disabled_profile_fail_closed(monkeypatch):
+    import dataclasses
+
+    disabled_amba = dataclasses.replace(
+        get_repo_profile("oahcom/AiMemoryBrainArchitecture"),
+        enabled=False,
+    )
+    monkeypatch.setattr(rt, "resolve_optional_repo_profile", lambda repo: disabled_amba)
+    with pytest.raises(RuntimeError, match="repo profile disabled"):
+        rt.main(["--repo", "oahcom/AiMemoryBrainArchitecture", "--dry-run"])
+    with pytest.raises(RuntimeError, match="repo profile disabled"):
+        rt.run_release_train("oahcom/AiMemoryBrainArchitecture", dry_run=True)
