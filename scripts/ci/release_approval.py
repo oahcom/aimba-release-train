@@ -22,7 +22,6 @@ import os
 import re
 import subprocess
 import time
-import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -46,7 +45,6 @@ try:
         strip_non_authoritative_block_markdown, strip_non_authoritative_both,
         strip_non_authoritative_both_with_meta, validate_eleven_questions_reply,
     )
-    from scripts.ci.release_train_owner_rejection import parse_rejection_scope
 except ImportError:
     from release_approval_roster import (  # type: ignore[no-redef]
         ALLOWED_ROSTER_STATUSES as _ALLOWED_ROSTER_STATUSES, assert_no_orphan_paths,
@@ -66,7 +64,6 @@ except ImportError:
         strip_non_authoritative_block_markdown, strip_non_authoritative_both,
         strip_non_authoritative_both_with_meta, validate_eleven_questions_reply,
     )
-    from release_train_owner_rejection import parse_rejection_scope  # type: ignore[no-redef]
 try:
     from scripts.ci.release_approval_dispatch import (
         DEFAULT_OWNER_RETRY_ATTEMPTS, _DISPATCH_SESSION_RE, _EXPLICIT_NON_RETRYABLE_RE,
@@ -84,9 +81,11 @@ try:
         VERDICT_APPROVE, VERDICT_CLASSIFICATION_APPROVED, VERDICT_CLASSIFICATION_BUG,
         VERDICT_CLASSIFICATION_BUSINESS_REJECT, VERDICT_REJECT, VERDICT_UNKNOWN,
         _approval_match_kv_end, _extract_eleven_questions_prefix, _has_outside_backtick_verdict_line_conflict,
+        _parse_owner_approval_with_code, _parse_single_approval_block_with_code,
         approval_decision_result_fields, block_targets_owner_sha, build_unknown_bug_diagnostic,
         classify_unknown_bug_code, classify_verdict, filter_target_approval_matches,
-        format_approval_blocking_reason, has_outside_body_rejection_conflict, verify_all_owner_approvals,
+        format_approval_blocking_reason, has_outside_body_rejection_conflict,
+        parse_rejection_scope, verify_all_owner_approvals,
     )
     from scripts.ci._release_approval_config import (
         _GLOBAL_CONTRACT_V2_FALLBACK, _OWNER_AI_REF_RE, _OWNER_AK_REF_RE, _RELEASE_APPROVAL_BAN_RE,
@@ -110,9 +109,11 @@ except ImportError:
         VERDICT_APPROVE, VERDICT_CLASSIFICATION_APPROVED, VERDICT_CLASSIFICATION_BUG,
         VERDICT_CLASSIFICATION_BUSINESS_REJECT, VERDICT_REJECT, VERDICT_UNKNOWN,
         _approval_match_kv_end, _extract_eleven_questions_prefix, _has_outside_backtick_verdict_line_conflict,
+        _parse_owner_approval_with_code, _parse_single_approval_block_with_code,
         approval_decision_result_fields, block_targets_owner_sha, build_unknown_bug_diagnostic,
         classify_unknown_bug_code, classify_verdict, filter_target_approval_matches,
-        format_approval_blocking_reason, has_outside_body_rejection_conflict, verify_all_owner_approvals,
+        format_approval_blocking_reason, has_outside_body_rejection_conflict,
+        parse_rejection_scope, verify_all_owner_approvals,
     )
     from _release_approval_config import (  # type: ignore[no-redef]
         _GLOBAL_CONTRACT_V2_FALLBACK, _OWNER_AI_REF_RE, _OWNER_AK_REF_RE, _RELEASE_APPROVAL_BAN_RE,
@@ -478,251 +479,6 @@ def build_pr_review_prompt(
     )
 
 
-def _parse_single_approval_block_with_code(
-    body: str,
-    *,
-    expected_owner: str,
-    expected_sha: str,
-    expected_session_id: str | None = None,
-    require_expected_session_id: bool = False,
-) -> tuple[OwnerApproval | None, str, str]:
-    fields: dict[str, str] = {}
-    extra_lines: list[str] = []
-    seen_non_kv_after_fields = False
-    for line in body.splitlines():
-        if not line.strip():
-            continue
-        m = KV_RE.match(line)
-        if not m:
-            extra_lines.append(line)
-            if fields:
-                seen_non_kv_after_fields = True
-            continue
-        key = m.group(1).strip().lower()
-        if key not in _ALLOWED_APPROVAL_KEYS:
-            return (
-                None,
-                f"Owner {expected_owner}: unknown field {key!r} in AIMBA_RELEASE_APPROVAL block (Fail-Closed)",
-                BUG_CODE_MALFORMED_APPROVAL_BLOCK,
-            )
-        if key in fields:
-            return (
-                None,
-                f"Owner {expected_owner}: duplicate field {key!r} in AIMBA_RELEASE_APPROVAL block (Fail-Closed)",
-                BUG_CODE_MALFORMED_APPROVAL_BLOCK,
-            )
-        if seen_non_kv_after_fields:
-            extra_lines.append(line)
-            continue
-        fields[key] = m.group(2).strip() if key == "summary" else m.group(2).strip().strip("`")
-
-    missing_keys = sorted(_ALLOWED_APPROVAL_KEYS - set(fields.keys()))
-    if missing_keys:
-        return (
-            None,
-            f"Owner {expected_owner}: missing required field(s) {', '.join(missing_keys)} "
-            f"in AIMBA_RELEASE_APPROVAL block (Fail-Closed)",
-            BUG_CODE_MALFORMED_APPROVAL_BLOCK,
-        )
-
-    owner = fields["owner"].upper()
-    sha = fields["release_sha"]
-    session_id = fields["session_id"]
-    verdict = fields["verdict"].upper()
-    summary = fields["summary"].strip()
-
-    if owner != expected_owner.upper():
-        return None, f"Owner mismatch: expected {expected_owner}, got {owner!r}", BUG_CODE_BINDING_PROTOCOL_ERROR
-    if sha != expected_sha:
-        return (
-            None,
-            f"Owner {expected_owner}: release_sha mismatch ({sha!r} != {expected_sha!r})",
-            BUG_CODE_BINDING_PROTOCOL_ERROR,
-        )
-    trusted_session_id = (expected_session_id or "").strip()
-    if require_expected_session_id and not trusted_session_id:
-        return (
-            None,
-            f"Owner {expected_owner}: missing required dispatcher expected_session_id (Fail-Closed)",
-            BUG_CODE_BINDING_PROTOCOL_ERROR,
-        )
-    session_id_placeholder = session_id.strip().lower() in {"not_available", "n/a", "auto"}
-    if trusted_session_id:
-        if session_id_placeholder:
-            session_id = trusted_session_id
-        elif session_id != trusted_session_id:
-            return (
-                None,
-                f"Owner {expected_owner}: session_id mismatch ({session_id!r} != dispatcher {trusted_session_id!r})",
-                BUG_CODE_BINDING_PROTOCOL_ERROR,
-            )
-    elif not session_id or session_id.startswith("<") or session_id_placeholder:
-        return None, f"Owner {expected_owner}: missing valid session_id", BUG_CODE_BINDING_PROTOCOL_ERROR
-    if verdict not in ("APPROVE", "REJECT"):
-        return None, f"Owner {expected_owner}: invalid verdict {verdict!r}", BUG_CODE_INVALID_VERDICT_TOKEN
-    if not summary:
-        return (
-            None,
-            f"Owner {expected_owner}: empty summary in AIMBA_RELEASE_APPROVAL block (Fail-Closed)",
-            BUG_CODE_MALFORMED_APPROVAL_BLOCK,
-        )
-
-    if verdict == "APPROVE":
-        normalized_summary = " ".join("".join(c for c in summary.lower() if not unicodedata.category(c).startswith(("P", "S"))).split())
-        boilerplate_summaries = {"ok", "lgtm", "looks good", "looks good to me", "approved", "approve", "pass", "passed", "good", "fine", "yes", "ship it", "none", "na"}
-        if normalized_summary in boilerplate_summaries or len(re.sub(r"\s", "", summary.replace("`", ""))) < 12:
-            return None, f"Owner {expected_owner}: summary must cite concrete review rationale (boilerplate/too short)", BUG_CODE_MALFORMED_APPROVAL_BLOCK
-
-    raw_rejected = fields["rejected_prs"].strip()
-    parsed_rejected, is_batch_block, scope_reason = parse_rejection_scope(
-        raw_rejected,
-        verdict=verdict,
-        expected_owner=expected_owner,
-    )
-    if parsed_rejected is None:
-        return None, scope_reason, BUG_CODE_MALFORMED_APPROVAL_BLOCK
-    if verdict == "APPROVE" and extra_lines:
-        extra_text = "\n".join(extra_lines)
-        stripped_extra = strip_code_for_conflict_scan(extra_text, strip_block_markdown=False)
-        if (
-            _has_owner_body_conflict(stripped_extra)
-            or has_outside_body_rejection_conflict(stripped_extra)
-            or _has_outside_backtick_verdict_line_conflict(extra_text)
-        ):
-            return None, f"Owner {expected_owner}: conflicting rejection phrase in approval block (Fail-Closed)", BUG_CODE_CONFLICTING_VERDICT
-    if verdict == "APPROVE" and _summary_has_body_conflict(summary):
-        return (
-            None,
-            f"Owner {expected_owner}: conflicting rejection phrase in summary (Fail-Closed)",
-            BUG_CODE_CONFLICTING_VERDICT,
-        )
-
-    return (
-        OwnerApproval(
-            owner=owner,
-            release_sha=sha,
-            session_id=session_id,
-            verdict=verdict,
-            rejected_prs=parsed_rejected,
-            summary=summary,
-            batch_block=is_batch_block,
-        ),
-        "OK",
-        "",
-    )
-
-
-def _parse_single_approval_block(
-    body: str,
-    *,
-    expected_owner: str,
-    expected_sha: str,
-    expected_session_id: str | None = None,
-    require_expected_session_id: bool = False,
-) -> tuple[OwnerApproval | None, str]:
-    item, reason, _code = _parse_single_approval_block_with_code(
-        body,
-        expected_owner=expected_owner,
-        expected_sha=expected_sha,
-        expected_session_id=expected_session_id,
-        require_expected_session_id=require_expected_session_id,
-    )
-    return item, reason
-
-
-def _parse_owner_approval_with_code(
-    text: str,
-    *,
-    expected_owner: str,
-    expected_sha: str,
-    expected_session_id: str | None = None,
-    require_expected_session_id: bool = False,
-    require_eleven_questions: bool = False,
-    ignore_other_target_blocks: bool = False,
-) -> tuple[OwnerApproval | None, str, str]:
-    """Strictly parse authoritative `AIMBA_RELEASE_APPROVAL` block(s); Fail-Closed on code/quote spoofing, malformed blocks, or conflict."""
-    if require_expected_session_id and not (expected_session_id and expected_session_id.strip()):
-        return None, f"Owner {expected_owner}: missing required dispatcher expected_session_id (Fail-Closed)", BUG_CODE_BINDING_PROTOCOL_ERROR
-
-    raw_text = text or ""
-    pre_tf = _TRAILING_FENCED_APPROVAL_RE.search(raw_text) if require_expected_session_id else None
-    auth_text, block_auth_text, aborted_unclosed = strip_non_authoritative_both_with_meta(
-        raw_text[:pre_tf.start()] if pre_tf is not None else raw_text
-    )
-    matches = list(APPROVAL_BLOCK_RE.finditer(auth_text))
-    if ignore_other_target_blocks:
-        matches = filter_target_approval_matches(matches, expected_owner=expected_owner, expected_sha=expected_sha)
-    used_trailing_fence = False
-    tf_match: re.Match[str] | None = None
-    if not matches and require_expected_session_id and not aborted_unclosed:
-        tf_match = pre_tf
-        if tf_match is not None:
-            inner = tf_match.group("inner")
-            if not any(_FENCE_LINE_RE.match(ln) for ln in inner.splitlines()):
-                matches = list(APPROVAL_BLOCK_RE.finditer(inner))
-                if ignore_other_target_blocks:
-                    matches = filter_target_approval_matches(matches, expected_owner=expected_owner, expected_sha=expected_sha)
-                used_trailing_fence = bool(matches)
-    if not matches:
-        if _has_owner_body_conflict(strip_code_for_conflict_scan(block_auth_text, strip_block_markdown=False)):
-            return None, f"Owner {expected_owner}: conflicting rejection phrase in authoritative body", BUG_CODE_CONFLICTING_VERDICT
-        return None, f"Owner {expected_owner}: missing authoritative AIMBA_RELEASE_APPROVAL block", BUG_CODE_MISSING_APPROVAL_BLOCK
-
-    block_clean_matches = (
-        list(APPROVAL_BLOCK_RE.finditer(mask_inline_backticks_preserving_offsets(block_auth_text)))
-        if not used_trailing_fence else []
-    )
-    use_block_clean_bodies = not used_trailing_fence and len(block_clean_matches) == len(matches)
-    parsed_blocks: list[OwnerApproval] = []
-    for idx_m, m in enumerate(matches):
-        body_slice = (
-            block_auth_text[block_clean_matches[idx_m].start("body"):block_clean_matches[idx_m].end("body")]
-            if use_block_clean_bodies else m.group("body")
-        )
-        item, reason, code = _parse_single_approval_block_with_code(
-            body_slice,
-            expected_owner=expected_owner,
-            expected_sha=expected_sha,
-            expected_session_id=expected_session_id,
-            require_expected_session_id=require_expected_session_id,
-        )
-        if item is None:
-            if "summary must cite concrete review rationale" in reason:
-                return None, reason, code
-            return None, f"Owner {expected_owner}: malformed/conflicting AIMBA_RELEASE_APPROVAL block ({reason})", code
-        parsed_blocks.append(item)
-
-    verdicts = {b.verdict for b in parsed_blocks}
-    if len(verdicts) > 1:
-        return None, f"Owner {expected_owner}: conflicting AIMBA_RELEASE_APPROVAL blocks ({sorted(verdicts)})", BUG_CODE_CONFLICTING_VERDICT
-
-    chosen = parsed_blocks[-1]
-    if chosen.verdict == "APPROVE":
-        outside_text = auth_text if used_trailing_fence else APPROVAL_BLOCK_RE.sub("", auth_text)
-        block_outside = outside_text if block_auth_text is auth_text else (block_auth_text if used_trailing_fence else APPROVAL_BLOCK_RE.sub("", block_auth_text))
-        inner_outside = APPROVAL_BLOCK_RE.sub("", tf_match.group("inner")) if used_trailing_fence and tf_match is not None else ""
-        block_conflict_scan = strip_code_for_conflict_scan(block_outside, strip_block_markdown=False)
-        if (
-            has_outside_body_rejection_conflict(outside_text)
-            or (inner_outside and has_outside_body_rejection_conflict(inner_outside))
-            or _has_outside_backtick_verdict_line_conflict(block_outside)
-            or _has_outside_backtick_verdict_line_conflict(inner_outside)
-            or (block_conflict_scan != outside_text and has_outside_body_rejection_conflict(block_conflict_scan))
-        ):
-            return None, f"Owner {expected_owner}: conflicting rejection phrase in authoritative body", BUG_CODE_CONFLICTING_VERDICT
-    if require_eleven_questions:
-        eq_prefix = _extract_eleven_questions_prefix(
-            raw_text, tf_match=tf_match, used_trailing_fence=used_trailing_fence,
-            ignore_other_target_blocks=ignore_other_target_blocks,
-            expected_owner=expected_owner, expected_sha=expected_sha, mask_fn=mask_inline_backticks_preserving_offsets,
-        )
-        ok_q, q_reason = validate_eleven_questions_reply(eq_prefix, expected_owner=expected_owner, pre_sliced=True)
-        if not ok_q:
-            return None, q_reason, BUG_CODE_ELEVEN_QUESTIONS
-
-    return chosen, "OK", ""
-
-
 def parse_owner_approval(
     text: str,
     *,
@@ -740,6 +496,8 @@ def parse_owner_approval(
         expected_session_id=expected_session_id,
         require_expected_session_id=require_expected_session_id,
         require_eleven_questions=require_eleven_questions,
+        mask_fn=mask_inline_backticks_preserving_offsets,
+        validate_eq_fn=validate_eleven_questions_reply,
     )
     return parsed, reason
 
@@ -773,6 +531,8 @@ def parse_owner_approval_tristate(
             require_expected_session_id=require_expected_session_id,
             require_eleven_questions=require_eleven_questions,
             ignore_other_target_blocks=ignore_other_target_blocks,
+            mask_fn=mask_inline_backticks_preserving_offsets,
+            validate_eq_fn=validate_eleven_questions_reply,
         )
     else:
         parsed, reason = parse_owner_approval(

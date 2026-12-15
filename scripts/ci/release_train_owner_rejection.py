@@ -18,9 +18,8 @@ if _CI_DIR not in sys.path:
 from release_train_integration import replay_verified_commits
 from release_train_integration_evidence import _patch_id
 from release_train_git_utils import _require_hex40, _run_git, merge_tree_conflicts
+from _release_approval_verdict import _BATCH_BLOCK_TOKENS, _PR_TOKEN_RE, parse_rejection_scope
 
-_PR_TOKEN_RE = re.compile(r"^(?:PR#?|#)?([1-9]\d*)$")
-_BATCH_BLOCK_TOKENS = frozenset({"batch_block", "[batch_block]"})
 DEFAULT_MAX_OWNER_REJECT_ROUNDS = 3
 
 
@@ -37,74 +36,6 @@ class ReplayConflictError(RuntimeError):
         super().__init__(message)
         self.rejected_prs: Tuple[int, ...] = tuple(sorted(set(int(n) for n in rejected_prs)))
         self.conflict_chain: Tuple[Dict[str, Any], ...] = tuple(dict(item) for item in conflict_chain)
-
-
-def parse_rejection_scope(
-    raw_rejected: str,
-    *,
-    verdict: str,
-    expected_owner: str,
-) -> Tuple[Optional[Tuple[int, ...]], bool, str]:
-    """Parse and validate `rejected_prs` / explicit `batch_block` scope (Fail-Closed)."""
-    clean_raw = (raw_rejected or "").strip()
-    if not clean_raw:
-        return None, False, f"Owner {expected_owner}: empty rejected_prs in AIMBA_RELEASE_APPROVAL block (Fail-Closed)"
-
-    lowered = clean_raw.lower()
-    if verdict == "REJECT":
-        if lowered in _BATCH_BLOCK_TOKENS:
-            return (), True, "OK"
-        if lowered in ("none", "[]"):
-            return None, False, (
-                f"Owner {expected_owner}: REJECT verdict requires a non-empty list of positive PR numbers "
-                f"or explicit 'batch_block', got {clean_raw!r}; even in baseline-only review, a clean baseline "
-                "must use APPROVE with rejected_prs: none and defects must cite exact PR number(s) (Fail-Closed)"
-            )
-        inner = clean_raw[1:-1].strip() if clean_raw.startswith("[") and clean_raw.endswith("]") else clean_raw
-        if "," in inner:
-            tokens = [part.strip() for part in inner.split(",")]
-            if any(not part for part in tokens):
-                return None, False, f"Owner {expected_owner}: empty element in REJECT rejected_prs {clean_raw!r} (Fail-Closed)"
-        else:
-            tokens = inner.split()
-        if not tokens:
-            return None, False, (
-                f"Owner {expected_owner}: REJECT verdict requires a non-empty list of positive PR numbers "
-                f"or explicit 'batch_block', got {clean_raw!r} (Fail-Closed)"
-            )
-        parsed_nums: List[int] = []
-        for tok in tokens:
-            if tok.lower() in _BATCH_BLOCK_TOKENS:
-                return None, False, (
-                    f"Owner {expected_owner}: batch_block cannot be mixed with PR tokens in rejected_prs "
-                    f"{clean_raw!r} (Fail-Closed)"
-                )
-            match = _PR_TOKEN_RE.fullmatch(tok)
-            if not match:
-                return None, False, (
-                    f"Owner {expected_owner}: invalid PR token {tok!r} in REJECT rejected_prs {clean_raw!r} (Fail-Closed)"
-                )
-            parsed_nums.append(int(match.group(1)))
-        return tuple(sorted(set(parsed_nums))), False, "OK"
-
-    if verdict != "APPROVE":
-        return None, False, (
-            f"Owner {expected_owner}: unsupported verdict {verdict!r} for rejected_prs validation (Fail-Closed)"
-        )
-
-    if lowered in _BATCH_BLOCK_TOKENS:
-        return None, False, f"Owner {expected_owner}: contradictory APPROVE verdict with batch_block in rejected_prs (Fail-Closed)"
-    if lowered not in ("none", "[]"):
-        found_nums = [int(n) for n in re.findall(r"\b(\d+)\b", clean_raw)]
-        if found_nums:
-            return None, False, (
-                f"Owner {expected_owner}: contradictory APPROVE verdict with non-empty rejected_prs {found_nums!r} (Fail-Closed)"
-            )
-        return None, False, (
-            f"Owner {expected_owner}: APPROVE verdict requires rejected_prs to be 'none' or '[]', got {clean_raw!r} (Fail-Closed)"
-        )
-    return (), False, "OK"
-
 
 def validate_rejection_decision(
     approval_decision: Any,

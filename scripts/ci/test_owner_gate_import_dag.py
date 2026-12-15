@@ -208,6 +208,14 @@ class TestOwnerGateImportDag(unittest.TestCase):
             self.assertNotIn("_release_train_owner_gate_state", comp)
             self.assertNotIn("_release_train_owner_gate_models", comp)
 
+    def test_release_approval_and_owner_rejection_have_no_scc(self) -> None:
+        graph = _build_ci_import_graph(_CI_DIR)
+        self.assertNotIn("release_train_owner_rejection", graph["release_approval"])
+        self.assertIsNone(_can_reach(graph, "release_approval", "release_train_owner_rejection"))
+        for comp in _tarjan_sccs(graph):
+            self.assertNotIn("release_approval", comp, f"release_approval found in SCC {comp}")
+            self.assertNotIn("release_train_owner_rejection", comp, f"release_train_owner_rejection found in SCC {comp}")
+
     def test_owner_scope_mixed_import_path_preserves_single_module_identity(self) -> None:
         import os
         import subprocess
