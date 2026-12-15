@@ -163,6 +163,7 @@ class TestOwnerGateImportDag(unittest.TestCase):
         self.assertNotIn("_release_train_turbo_helpers", graph["pr_preflight_cli"])
         eliminated_turbo_train_modules = (
             "_release_train_turbo_helpers",
+            "_release_train_turbo_helpers_impl",
             "pr_preflight_cli",
             "release_train",
             "release_train_boarding_eval",
@@ -263,6 +264,97 @@ class TestOwnerGateImportDag(unittest.TestCase):
                 0,
                 msg=f"steps={steps!r} stdout={proc.stdout!r} stderr={proc.stderr!r}",
             )
+
+
+    def test_turbo_helpers_concurrent_bare_package_import_waits_for_canonical_impl(self) -> None:
+        env = dict(os.environ)
+        env["PYTHONPATH"] = f"{_REPO_ROOT}{os.pathsep}{_CI_DIR}"
+        code = r"""
+import importlib.abc
+import importlib.machinery
+import sys
+import threading
+
+import scripts.ci
+
+entered = threading.Event()
+bare_entered = threading.Event()
+release = threading.Event()
+seen = {}
+
+class DelayedLoader(importlib.abc.Loader):
+    def __init__(self, original):
+        self.original = original
+    def create_module(self, spec):
+        create = getattr(self.original, "create_module", None)
+        return create(spec) if create else None
+    def exec_module(self, module):
+        entered.set()
+        if not release.wait(5):
+            raise RuntimeError("dependency import gate timed out")
+        self.original.exec_module(module)
+
+class DelayedFinder(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == "_release_train_turbo_helpers":
+            bare_entered.set()
+            return importlib.machinery.PathFinder.find_spec(fullname, path)
+        if fullname == "scripts.ci.release_train_common":
+            spec = importlib.machinery.PathFinder.find_spec(fullname, path)
+            if spec is None or spec.loader is None:
+                raise ImportError("could not locate real release_train_common")
+            return importlib.machinery.ModuleSpec(
+                fullname, DelayedLoader(spec.loader), origin=spec.origin
+            )
+        return None
+
+sys.meta_path.insert(0, DelayedFinder())
+sys.path.insert(0, __import__("os").path.join(__import__("os").getcwd(), "scripts", "ci"))
+
+def load_package():
+    try:
+        import scripts.ci._release_train_turbo_helpers as module
+        seen["package"] = module
+    except BaseException as exc:
+        seen["package_error"] = repr(exc)
+
+def load_bare():
+    try:
+        import _release_train_turbo_helpers as module
+        seen["bare"] = module
+    except BaseException as exc:
+        seen["bare_error"] = repr(exc)
+
+a = threading.Thread(target=load_package)
+a.start()
+assert entered.wait(5), "package import never reached delayed dependency"
+b = threading.Thread(target=load_bare)
+b.start()
+assert bare_entered.wait(5), "bare import never entered import resolution"
+release.set()
+a.join(10)
+b.join(10)
+assert not a.is_alive() and not b.is_alive(), (a.is_alive(), b.is_alive())
+assert "package_error" not in seen, seen
+assert "bare_error" not in seen, seen
+assert seen["package"] is seen["bare"], (seen["package"], seen["bare"])
+assert hasattr(seen["package"], "classify_retry_outcome_impl")
+print("CONCURRENT_CANONICAL_IMPORT=PASS")
+"""
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            cwd=_REPO_ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            msg=f"stdout={proc.stdout!r} stderr={proc.stderr!r}",
+        )
 
 
 if __name__ == "__main__":
