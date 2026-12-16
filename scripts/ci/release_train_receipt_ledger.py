@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import hmac
+import inspect
 import json
 import os
 import random
@@ -732,7 +733,14 @@ def verify_review_sessions_with_providers(
                     db_path=db_path, strict_verdict_fn=strict_verdict_fn, prompt_binding_fn=validate_reviewer_prompt_bindings, **kw,
                 )
             else:
-                receipt, reason = extract_sqlite_fn(con, db_path, supersedes_commits=evidence.get("supersedes_commits") or (), **kw)
+                ext_kw = dict(kw)
+                try:
+                    params = inspect.signature(extract_sqlite_fn).parameters
+                    if "strict_verdict_fn" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                        ext_kw["strict_verdict_fn"] = strict_verdict_fn
+                except (TypeError, ValueError):
+                    pass
+                receipt, reason = extract_sqlite_fn(con, db_path, supersedes_commits=evidence.get("supersedes_commits") or (), **ext_kw)
             if receipt is None:
                 return False, reason
             digests[role] = receipt["reply_sha256"]

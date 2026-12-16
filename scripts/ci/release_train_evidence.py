@@ -164,7 +164,8 @@ def iter_review_evidence_markers(body: str, *, pattern: re.Pattern[str] = REVIEW
 def format_review_evidence_marker(payload: Mapping[str, Any]) -> str:
     return f"<!-- AIMBA_REVIEW_EVIDENCE: {json.dumps(dict(payload), ensure_ascii=False)} -->"
 def render_review_evidence_marker(payload: Mapping[str, Any]) -> str:
-    return f"<!-- AIMBA_REVIEW_EVIDENCE: {json.dumps(dict(payload), ensure_ascii=False, separators=(',', ':')).replace('-->', '--\\u003e')} -->"
+    encoded = json.dumps(dict(payload), ensure_ascii=False, separators=(",", ":")).replace("-->", "--\\u003e")
+    return f"<!-- AIMBA_REVIEW_EVIDENCE: {encoded} -->"
 def _ev_str(obj: Mapping[str, Any], key: str, *, strip: bool = True) -> str:
     val = str(obj.get(key) or "")
     return val.strip() if strip else val

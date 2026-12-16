@@ -113,9 +113,10 @@ def _collect_review_evidence_slots(
     if has_gemini:
         if sup_list:
             return None, "supersedes_commits is not supported for gemini reviewer slots (fail-closed)"
+        raw_repo = repo
         repo = validate_repo_slug(repo)
         if not repo:
-            return None, f"invalid repository {repo!r} (expected owner/name)"
+            return None, f"invalid repository {raw_repo!r} (expected owner/name)"
         if isinstance(pr_number, bool) or not isinstance(pr_number, int) or pr_number <= 0:
             return None, f"pr_number must be positive, got {pr_number!r}"
     worker, rev1, rev2 = ("" if v is None else str(v) for v in (worker_session, reviewer_1, reviewer_2))

@@ -196,6 +196,110 @@ class ReceiptLedgerAndIntegrationEvidenceTests(unittest.TestCase):
                     s.server_close()
                     t.join(timeout=2.0)
 
+    def test_security_regression_contracts(self) -> None:
+        # 1) compute_commit_patch_id uses git patch-id --verbatim to catch Python indentation-only tampering.
+        self.git.git("checkout", "--force", self.base)
+        orig = self.git.commit_file("guard.py", "def allow(ok):\n    if ok:\n        return True\n    return False\n", "orig")
+        self.git.git("checkout", "--force", self.base)
+        reindented = self.git.commit_file("guard.py", "def allow(ok):\n    if ok:\n        return True\n        return False\n", "reindented")
+        pid_orig = ev.compute_commit_patch_id(orig, self._tmp.name)
+        pid_reindented = ev.compute_commit_patch_id(reindented, self._tmp.name)
+        self.assertTrue(pid_orig and pid_reindented and pid_orig != pid_reindented)
+        self.assertFalse(ev.verify_replay_patch_id(orig, reindented, "MERGED", repo_dir=self._tmp.name)[0])
+
+        # 2) commit_sha == merge_sha with pr_state != "MERGED" fails closed.
+        for state in ("OPEN", "CLOSED", ""):
+            ok_state, reason_state = ev.verify_replay_patch_id(orig, orig, state, repo_dir=self._tmp.name)
+            self.assertFalse(ok_state, f"expected fail-closed for pr_state={state!r}")
+            self.assertIn("merged", reason_state.lower())
+
+        # 3) Equal git tree MUST still block when session_verifier rejects.
+        marker_orig, real_verifier = self._real_session_fixture(orig)
+        comments_orig = [{"body": marker_orig, "createdAt": "2026-12-01T00:00:00Z"}]
+        reject_verifier = lambda *_a, **_kw: (False, "session_verifier rejected receipt")
+        ok_sv, reason_sv, via_sv = ev.verify_rebased_review_evidence(
+            comments_orig, orig, orig,
+            review_verifier=rt.verify_review_evidence, session_verifier=reject_verifier,
+            pr_number=2847, repo="example/repo", repo_dir=self._tmp.name,
+        )
+        self.assertFalse(ok_sv)
+        self.assertEqual(via_sv, "")
+        self.assertIn("session_verifier rejected receipt", reason_sv)
+
+        # 4) Valid head_sha evidence MUST be rejected when head^{tree} != commit_sha^{tree}.
+        ok_tree, reason_tree, via_tree = ev.verify_rebased_review_evidence(
+            comments_orig, orig, reindented,
+            review_verifier=rt.verify_review_evidence, session_verifier=real_verifier,
+            pr_number=2847, repo="example/repo", repo_dir=self._tmp.name,
+        )
+        self.assertFalse(ok_tree)
+        self.assertEqual(via_tree, "")
+        self.assertIn("does not match reviewed head tree", reason_tree)
+
+        # 5) verify_rebased_review_evidence propagates UnsupportedGitVersionError end-to-end instead of swallowing it.
+        self.git.git("checkout", "--force", self.base)
+        self.git.commit_file("other.txt", "other\n", "other")
+        self.git.git("cherry-pick", orig)
+        rebased_orig = self.git.git("rev-parse", "HEAD")
+        real_git = ev._git
+
+        def _old_git(repo_dir: str, *args: str):
+            if args == ("--version",):
+                return subprocess.CompletedProcess(["git", "--version"], 0, "git version 2.39.5\n", "")
+            return real_git(repo_dir, *args)
+
+        with mock.patch.object(ev, "_git", side_effect=_old_git):
+            with self.assertRaises(ev.UnsupportedGitVersionError):
+                ev.verify_rebased_review_evidence(
+                    comments_orig, "f" * 40, rebased_orig,
+                    review_verifier=rt.verify_review_evidence, session_verifier=real_verifier,
+                    pr_number=2847, repo="example/repo", repo_dir=self._tmp.name,
+                )
+
+        # 6) Reject malformed / truncated JSON HTTP error bodies fail-closed.
+        for bad_err in (
+            _http_err(502, b'{"errorCode":"EXTENSION_DISCONNECTED"'),
+            _http_err(503, b'{"errorCode":"GEMINI_CLIENTS_BUSY"'),
+            _http_err(502, b'not-json {"errorCode":"EXTENSION_DISCONNECTED"}'),
+        ):
+            self.assertFalse(hd._is_safe_failover_exception(bad_err), repr(bad_err))
+        self.assertFalse(hd._has_safe_502_error_code('{"errorCode":"EXTENSION_DISCONNECTED"'))
+        self.assertEqual(hd._extract_strict_top_level_error_code('{"errorCode":"GEMINI_CLIENTS_BUSY"'), "")
+
+    def test_verify_review_sessions_forwards_strict_verdict_fn_to_sqlite_extractor(self) -> None:
+        head = "a" * 40
+        _, _ = self._real_session_fixture(head)
+        db = self.root / "session-provenance.sqlite3"
+        evidence = {
+            "worker_session": "11111111-1111-4111-8111-111111111111",
+            "reviewer_1": "22222222-2222-4222-8222-222222222222",
+            "reviewer_2": "33333333-3333-4333-8333-333333333333",
+            "pr_number": "2847",
+            "repo": "example/repo",
+        }
+        seen: list[object] = []
+        custom_verdict = lambda text: (seen.append(text) or True, "ok")
+        ok, reason = gr.verify_review_sessions_with_providers(
+            evidence, head, db_path=db, repo="example/repo", strict_verdict_fn=custom_verdict,
+        )
+        self.assertTrue(ok, reason)
+        self.assertEqual(len(seen), 2)
+
+        # Legacy/custom callable without strict_verdict_fn parameter remains compatible.
+        legacy_calls: list[str] = []
+        def _legacy_extract(con, db_path, *, role, sid, head_sha, pr_number=None, repo=None,
+                            supersedes_commits=(), integration_commit_sha=None,
+                            expected_prompt_sha256="", expected_reply_sha256="", inline_reply=""):
+            legacy_calls.append(role)
+            return {"reply_sha256": f"{role}-digest"}, "ok"
+
+        ok_leg, reason_leg = gr.verify_review_sessions_with_providers(
+            evidence, head, db_path=db, repo="example/repo",
+            extract_sqlite_fn=_legacy_extract, strict_verdict_fn=custom_verdict,
+        )
+        self.assertTrue(ok_leg, reason_leg)
+        self.assertEqual(legacy_calls, ["reviewer_1", "reviewer_2"])
+
 
 if __name__ == "__main__":
     unittest.main()
