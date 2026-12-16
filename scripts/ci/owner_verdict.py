@@ -200,7 +200,6 @@ def strip_approval_wrapper_tags(text: str, *, preserve_inline_backticks: bool = 
 class _TrailingFenceMatch:
     start_pos: int
     inner: str
-    prior_fenced_inners: tuple[str, ...] = ()
 
     def start(self) -> int:
         return self.start_pos
@@ -292,9 +291,7 @@ def _skip_inline_backticks_at(trimmed: str, i: int, n: int) -> int:
 
 def scan_authoritative_fenced_approvals(text: str) -> _FencedApprovalScan:
     trimmed = (text or "").rstrip()
-    if not trimmed or ("`" not in trimmed and "~" not in trimmed):
-        return _FencedApprovalScan()
-    if "aimba_release_approval" not in trimmed.lower():
+    if not trimmed or ("`" not in trimmed and "~" not in trimmed) or "aimba_release_approval" not in trimmed.lower():
         return _FencedApprovalScan()
     n, i, next_gt = len(trimmed), 0, -2
     has_auth_html = _has_auth_html_marker(trimmed)
@@ -320,14 +317,11 @@ def scan_authoritative_fenced_approvals(text: str) -> _FencedApprovalScan:
                     return _FencedApprovalScan(closed_inners=tuple(closed_inners))
                 cs, ce, after_close = closed
                 inner = _extract_fenced_approval_inner(trimmed, line, next_start, cs, ce)
-                if after_close >= n:
-                    if inner is None:
-                        return _FencedApprovalScan(closed_inners=tuple(closed_inners))
-                    trailing = _TrailingFenceMatch(i, inner, tuple(closed_inners))
-                    closed_inners.append(inner)
-                    return _FencedApprovalScan(trailing=trailing, closed_inners=tuple(closed_inners))
                 if inner is not None:
                     closed_inners.append(inner)
+                if after_close >= n:
+                    trailing = _TrailingFenceMatch(i, inner) if inner is not None else None
+                    return _FencedApprovalScan(trailing=trailing, closed_inners=tuple(closed_inners))
                 i = after_close
                 continue
         if has_html and trimmed[i] == "<":
@@ -1749,7 +1743,7 @@ def _parse_owner_approval_with_code(
     auth, block_auth, aborted = strip_non_authoritative_both_with_meta(raw[:pre_tf.start()] if pre_tf is not None else raw)
     auth = strip_approval_wrapper_tags(auth)
     block_auth = strip_approval_wrapper_tags(block_auth, preserve_inline_backticks=True, mask_fn=mask_inline_backticks_preserving_offsets)
-    tf_match = pre_tf if (require_expected_session_id and not aborted) else None
+    tf_match = None if aborted else pre_tf
     closed_fenced_inners = fenced_scan.closed_inners if fenced_scan is not None else ()
     candidate_bodies, fenced_inners, used_tf = _collect_approval_candidates(
         auth, block_auth, tf_match, closed_fenced_inners,
@@ -1776,6 +1770,8 @@ def _parse_owner_approval_with_code(
     chosen = parsed_blocks[-1]
     if chosen.verdict == VERDICT_APPROVE and _has_outside_approval_conflict(auth, block_auth, fenced_inners):
         return None, f"Owner {expected_owner}: conflicting rejection phrase in authoritative body", BUG_CODE_CONFLICTING_VERDICT
+    if aborted:
+        return None, f"Owner {expected_owner}: truncated response with unclosed non-authoritative fence or HTML block (Fail-Closed)", BUG_CODE_MALFORMED_APPROVAL_BLOCK
     if require_eleven_questions:
         eq_p = _extract_eleven_questions_prefix(raw, tf_match=tf_match, used_trailing_fence=used_tf, ignore_other_target_blocks=ignore_other_target_blocks, expected_owner=expected_owner, expected_sha=expected_sha, mask_fn=mask_inline_backticks_preserving_offsets)
         ok_q, q_r = validate_eleven_questions_reply(eq_p, expected_owner=expected_owner, pre_sliced=True)

@@ -445,6 +445,49 @@ class TestOwnerVerdictContract(unittest.TestCase):
         self.assertTrue(tri_non_trailing.is_bug)
         self.assertEqual(tri_non_trailing.bug_code, ov.BUG_CODE_MISSING_APPROVAL_BLOCK)
 
+        # Variant 2: unfenced/fenced valid APPROVE followed by unclosed fence/HTML truncation must Fail-Closed
+        for label, payload in (
+            ("variant2_unfenced_approve_plus_unclosed_backtick_reject", f"{approve_block}\n\n```text\n{reject_block}"),
+            ("variant2_unfenced_approve_plus_unclosed_tilde_reject", f"{approve_block}\n\n~~~yaml\n{reject_block}"),
+            ("variant2_unfenced_approve_plus_unclosed_fence_note", f"{approve_block}\n\n```bash\necho truncated\n"),
+            ("variant2_unfenced_approve_plus_unclosed_html_comment", f"{approve_block}\n\n<!-- {reject_block}"),
+            ("variant2_fenced_approve_plus_unclosed_fence_reject", f"```text\n{approve_block}```\n\n```text\n{reject_block}"),
+        ):
+            with self.subTest(variant2=label):
+                parsed_v2, reason_v2 = ov.parse_owner_approval(
+                    payload,
+                    expected_owner="K",
+                    expected_sha=SHA,
+                    expected_session_id=SID,
+                    require_expected_session_id=True,
+                )
+                self.assertIsNone(parsed_v2, f"Expected fail-closed for {label}, got {parsed_v2!r} ({reason_v2})")
+                tri_v2, tri_v2_reason = ov.parse_owner_approval_tristate(
+                    payload,
+                    expected_owner="K",
+                    expected_sha=SHA,
+                    expected_session_id=SID,
+                    require_expected_session_id=True,
+                )
+                self.assertEqual(tri_v2.verdict, ov.VERDICT_UNKNOWN, tri_v2_reason)
+                self.assertTrue(tri_v2.is_bug)
+
+        # Variant 2 positive control: unfenced APPROVE + properly closed non-approval code block still APPROVEs
+        for label, payload in (
+            ("unfenced_approve_plus_closed_bash_block", f"{approve_block}\n\n```bash\npytest -q\n```\n"),
+            ("unfenced_approve_plus_closed_html_comment", f"{approve_block}\n\n<!-- verified -->\n"),
+        ):
+            with self.subTest(variant2_positive=label):
+                tri_ok, ok_reason = ov.parse_owner_approval_tristate(
+                    payload,
+                    expected_owner="K",
+                    expected_sha=SHA,
+                    expected_session_id=SID,
+                    require_expected_session_id=True,
+                )
+                self.assertEqual(tri_ok.verdict, ov.VERDICT_APPROVE, ok_reason)
+                self.assertFalse(tri_ok.is_bug)
+
 
 if __name__ == "__main__":
     unittest.main()
