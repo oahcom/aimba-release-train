@@ -20,7 +20,7 @@ if str(CI_DIR) not in sys.path:
 import release_train as rt
 import release_train_status as rts
 from release_train_integration import IntegrationAuditBlockedError
-from release_train_integration_evidence import UnsupportedGitVersionError
+from release_train_evidence import UnsupportedGitVersionError
 
 
 def _git(cwd: Path, *args: str) -> str:

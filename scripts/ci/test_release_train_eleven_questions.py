@@ -11,13 +11,13 @@ import sqlite3
 import tempfile
 from unittest import mock
 
-from scripts.ci import release_approval as ra
+from scripts.ci import owner_verdict as ra
 from scripts.ci import release_train_eleven_questions as eq
 from scripts.ci import release_train_evidence as rte
-from scripts.ci import release_train_gemini_receipts as gr
-from scripts.ci import release_train_owner_dispatch as od
-from scripts.ci import release_train_owner_gate_collectors as ogc
-from scripts.ci import release_train_owner_state as ros
+from scripts.ci import release_train_receipt_ledger as gr
+from scripts.ci import owner_gate_state as od
+from scripts.ci import pr_owner_gate as ogc
+from scripts.ci import owner_gate_state as ros
 from scripts.ci import release_train_prompt_budget as rpb
 
 
@@ -178,14 +178,8 @@ class TestElevenQuestionsReleaseGate(unittest.TestCase):
             gr.detect_transient_gemini_bridge_reply(good_reply, prompt=prompt, expected_session_id=sid)
         )
 
-        class _FakeRa:
-            def dispatch_owner_eval_with_retry(self, argv, p, **kw):
-                return incomplete_reply, sid
-
-            def parse_owner_approval(self, reply, **kw):
-                return ra.parse_owner_approval(reply, **kw)
-
-        parsed, diag = od._dispatch_and_verify_owner(
+        with mock.patch.object(od, "dispatch_owner_eval_with_retry", return_value=(incomplete_reply, sid)):
+          parsed, diag = od._dispatch_and_verify_owner(
             eval_argv=["python3", "fake.py"],
             prompt=prompt,
             prompt_sha="p" * 64,
@@ -199,9 +193,9 @@ class TestElevenQuestionsReleaseGate(unittest.TestCase):
             owner_retry_delay_seconds=0.0,
             fallback_eval_cmd=None,
             sleep_fn=lambda _s: None,
-            ra_mod=_FakeRa(),
         )
-        self.assertIsNone(parsed)
+        self.assertEqual(parsed.verdict, "UNKNOWN")
+        self.assertEqual(parsed.bug_code, "eleven_questions_protocol_error")
         self.assertIsNotNone(diag)
         self.assertEqual(diag["phase"], "parse")
         self.assertIn("11-question", diag["reason"])
@@ -596,8 +590,6 @@ class TestElevenQuestionsReleaseGate(unittest.TestCase):
                 expected_prompt_sha=prompt_sha,
                 verify_owner_session_fn=_track_verify,
                 approval_diagnostics=diags,
-                ra_mod=ra,
-                record_diag_fn=lambda *a, **kw: None,
                 expected_prompt=prompt,
             )
             self.assertEqual(verify_calls, [])
@@ -616,8 +608,6 @@ class TestElevenQuestionsReleaseGate(unittest.TestCase):
                 expected_prompt_sha=prompt_sha,
                 verify_owner_session_fn=lambda *a, **kw: (True, "ok"),
                 approval_diagnostics=diags,
-                ra_mod=ra,
-                record_diag_fn=lambda *a, **kw: None,
                 expected_prompt=prompt,
             )
             self.assertEqual(len(verified_good), 1)

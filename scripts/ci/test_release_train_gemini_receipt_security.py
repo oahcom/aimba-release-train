@@ -16,8 +16,7 @@ if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
 import release_train_evidence as rte
-import release_train_gemini_pr_receipts as gpr
-import release_train_gemini_receipts as gr
+import release_train_receipt_ledger as gr
 import publish_review_evidence as pub
 import release_train_pr_gate as pr_gate
 from test_release_train_gemini_evidence import (
@@ -46,7 +45,7 @@ class TestGeminiReceiptSecurityRegressions(unittest.TestCase):
         self._hmac_key_file = Path(self._key_dir.name) / "gemini-receipt-hmac.key"
         self._hmac_key_file.write_bytes(b"unit-test-gemini-receipt-hmac-secret-key-0123456789\n")
         os.chmod(self._hmac_key_file, 0o600)
-        self._env_patch = mock.patch.dict(os.environ, {gpr.HMAC_KEY_FILE_ENV: str(self._hmac_key_file)})
+        self._env_patch = mock.patch.dict(os.environ, {gr.HMAC_KEY_FILE_ENV: str(self._hmac_key_file)})
         self._env_patch.start()
 
     def tearDown(self) -> None:
@@ -69,9 +68,9 @@ class TestGeminiReceiptSecurityRegressions(unittest.TestCase):
             os.chmod(bad_perm_key, 0o644)
 
             # 1. Missing HMAC key fails closed on record (without creating orphan dir)
-            with mock.patch.dict(os.environ, {gpr.HMAC_KEY_FILE_ENV: str(root / "missing.key")}):
+            with mock.patch.dict(os.environ, {gr.HMAC_KEY_FILE_ENV: str(root / "missing.key")}):
                 with self.assertRaises(ValueError) as rec_ctx:
-                    gpr.record_gemini_pr_review_receipt(
+                    gr.record_gemini_pr_review_receipt(
                         session_db=db, review_id=REV1_ID, repo=REPO, pr_number=PR_NUM,
                         head_sha=HEAD_SHA, reviewer_slot="reviewer_1", prompt=PROMPT_1, reply=REPLY_1,
                     )
@@ -79,7 +78,7 @@ class TestGeminiReceiptSecurityRegressions(unittest.TestCase):
                 self.assertFalse((root / "aimba-gemini-receipts").exists())
 
             # 2. Insecure permissions (0644) rejected fail closed (both root and non-root branches)
-            with mock.patch.dict(os.environ, {gpr.HMAC_KEY_FILE_ENV: str(bad_perm_key)}):
+            with mock.patch.dict(os.environ, {gr.HMAC_KEY_FILE_ENV: str(bad_perm_key)}):
                 real_fstat = os.fstat
                 for fake_euid, expected_modes in ((0, "0400, 0600, or 0440"), (1000, "0400 or 0600")):
                     def _fake_fstat(fd: int, _uid: int = fake_euid) -> os.stat_result:
@@ -95,14 +94,14 @@ class TestGeminiReceiptSecurityRegressions(unittest.TestCase):
                         mock.patch("os.fstat", side_effect=_fake_fstat),
                     ):
                         with self.assertRaises(ValueError) as perm_ctx:
-                            gpr.record_gemini_pr_review_receipt(
+                            gr.record_gemini_pr_review_receipt(
                                 session_db=db, review_id=REV1_ID, repo=REPO, pr_number=PR_NUM,
                                 head_sha=HEAD_SHA, reviewer_slot="reviewer_1", prompt=PROMPT_1, reply=REPLY_1,
                             )
                         self.assertIn(f"permissions must be {expected_modes} (got 0o644)", str(perm_ctx.exception))
 
             # 3. Valid 0400 key signs & verifies cleanly
-            with mock.patch.dict(os.environ, {gpr.HMAC_KEY_FILE_ENV: str(key_ro)}):
+            with mock.patch.dict(os.environ, {gr.HMAC_KEY_FILE_ENV: str(key_ro)}):
                 _seed_gemini_receipts(db)
                 marker = _make_marker()
                 verifier = rte.make_sqlite_session_verifier(db, repo=REPO)
@@ -112,7 +111,7 @@ class TestGeminiReceiptSecurityRegressions(unittest.TestCase):
                 self.assertTrue(ok, reason)
 
             # 4. Missing HMAC key on verify fails closed even when signed DB exists
-            with mock.patch.dict(os.environ, {gpr.HMAC_KEY_FILE_ENV: str(root / "missing.key")}):
+            with mock.patch.dict(os.environ, {gr.HMAC_KEY_FILE_ENV: str(root / "missing.key")}):
                 ok_mk, reason_mk = rte.verify_review_evidence(
                     [marker], HEAD_SHA, session_verifier=verifier, pr_number=PR_NUM, repo=REPO
                 )
@@ -120,7 +119,7 @@ class TestGeminiReceiptSecurityRegressions(unittest.TestCase):
                 self.assertIn("HMAC key", reason_mk)
 
             # 5. Wrong HMAC key fails closed
-            with mock.patch.dict(os.environ, {gpr.HMAC_KEY_FILE_ENV: str(wrong_key)}):
+            with mock.patch.dict(os.environ, {gr.HMAC_KEY_FILE_ENV: str(wrong_key)}):
                 ok_wk, reason_wk = rte.verify_review_evidence(
                     [marker], HEAD_SHA, session_verifier=verifier, pr_number=PR_NUM, repo=REPO
                 )
@@ -134,7 +133,7 @@ class TestGeminiReceiptSecurityRegressions(unittest.TestCase):
             con.execute("UPDATE gemini_pr_review_receipts SET receipt_hmac='' WHERE review_id=?", (REV1_ID,))
             con.commit()
             con.close()
-            with mock.patch.dict(os.environ, {gpr.HMAC_KEY_FILE_ENV: str(key_ro)}):
+            with mock.patch.dict(os.environ, {gr.HMAC_KEY_FILE_ENV: str(key_ro)}):
                 ok_em, reason_em = rte.verify_review_evidence(
                     [marker], HEAD_SHA, session_verifier=verifier, pr_number=PR_NUM, repo=REPO
                 )
@@ -145,7 +144,7 @@ class TestGeminiReceiptSecurityRegressions(unittest.TestCase):
             con.execute("UPDATE gemini_pr_review_receipts SET receipt_hmac=? WHERE review_id=?", ("0" * 64, REV1_ID))
             con.commit()
             con.close()
-            with mock.patch.dict(os.environ, {gpr.HMAC_KEY_FILE_ENV: str(key_ro)}):
+            with mock.patch.dict(os.environ, {gr.HMAC_KEY_FILE_ENV: str(key_ro)}):
                 ok_tm, reason_tm = rte.verify_review_evidence(
                     [marker], HEAD_SHA, session_verifier=verifier, pr_number=PR_NUM, repo=REPO
                 )
@@ -167,7 +166,7 @@ class TestGeminiReceiptSecurityRegressions(unittest.TestCase):
             ucon.commit()
             ucon.close()
             os.chmod(r_db, 0o600)
-            with mock.patch.dict(os.environ, {gpr.HMAC_KEY_FILE_ENV: str(key_ro)}):
+            with mock.patch.dict(os.environ, {gr.HMAC_KEY_FILE_ENV: str(key_ro)}):
                 ok_un, reason_un = rte.verify_review_evidence(
                     [marker], HEAD_SHA, session_verifier=verifier, pr_number=PR_NUM, repo=REPO
                 )
@@ -218,7 +217,7 @@ class TestGeminiReceiptSecurityRegressions(unittest.TestCase):
                     raise PermissionError("simulated chmod failure on receipts DB")
                 return real_chmod(path, mode)
 
-            with mock.patch("release_train_gemini_receipts.os.chmod", side_effect=_fail_db_chmod):
+            with mock.patch("release_train_receipt_ledger.os.chmod", side_effect=_fail_db_chmod):
                 with self.assertRaises(PermissionError):
                     gr._init_receipts_db(r_db)
             self.assertNotIn((str(r_db.resolve()), r_db.lstat().st_ino), gr._INITIALIZED_RECEIPTS_DBS)
@@ -235,7 +234,7 @@ class TestGeminiReceiptSecurityRegressions(unittest.TestCase):
             outside.mkdir(mode=0o700)
             r_db.parent.symlink_to(outside)
             with self.assertRaises(ValueError) as sym_dir_ctx:
-                gpr.record_gemini_pr_review_receipt(
+                gr.record_gemini_pr_review_receipt(
                     session_db=db, review_id=REV1_ID, repo=REPO, pr_number=PR_NUM,
                     head_sha=HEAD_SHA, reviewer_slot="reviewer_1", prompt=PROMPT_1, reply=REPLY_1,
                 )
@@ -250,7 +249,7 @@ class TestGeminiReceiptSecurityRegressions(unittest.TestCase):
             os.chmod(target_file, 0o600)
             r_db.symlink_to(target_file)
             with self.assertRaises(ValueError) as sym_db_ctx:
-                gpr.record_gemini_pr_review_receipt(
+                gr.record_gemini_pr_review_receipt(
                     session_db=db, review_id=REV1_ID, repo=REPO, pr_number=PR_NUM,
                     head_sha=HEAD_SHA, reviewer_slot="reviewer_1", prompt=PROMPT_1, reply=REPLY_1,
                 )
@@ -261,8 +260,8 @@ class TestGeminiReceiptSecurityRegressions(unittest.TestCase):
             #    without raw os.open/os.close (POSIX fcntl lock safety) or redundant chmod on re-entry
             chmod_calls = []
             real_chmod = os.chmod
-            with mock.patch("release_train_gemini_receipts.os.chmod", side_effect=lambda p, m: (chmod_calls.append((Path(p), m)), real_chmod(p, m))[1]):
-                gpr.record_gemini_pr_review_receipt(
+            with mock.patch("release_train_receipt_ledger.os.chmod", side_effect=lambda p, m: (chmod_calls.append((Path(p), m)), real_chmod(p, m))[1]):
+                gr.record_gemini_pr_review_receipt(
                     session_db=db, review_id=REV1_ID, repo=REPO, pr_number=PR_NUM,
                     head_sha=HEAD_SHA, reviewer_slot="reviewer_1", prompt=PROMPT_1, reply=REPLY_1,
                 )
@@ -270,7 +269,7 @@ class TestGeminiReceiptSecurityRegressions(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(r_db.parent.lstat().st_mode), 0o700)
             self.assertLessEqual(chmod_calls.count((r_db, 0o600)), 1)
             chmod_calls.clear()
-            with mock.patch("release_train_gemini_receipts.os.chmod", side_effect=lambda p, m: (chmod_calls.append((Path(p), m)), real_chmod(p, m))[1]):
+            with mock.patch("release_train_receipt_ledger.os.chmod", side_effect=lambda p, m: (chmod_calls.append((Path(p), m)), real_chmod(p, m))[1]):
                 con = gr._init_receipts_db(r_db)
                 con.close()
             self.assertEqual(chmod_calls, [])
@@ -352,20 +351,20 @@ class TestGeminiReceiptSecurityRegressions(unittest.TestCase):
             symlink_key.symlink_to(key_600)
 
             # 1. Symlink rejected via O_NOFOLLOW (Fail-Closed)
-            key, reason = gpr.load_gemini_receipt_hmac_key(symlink_key)
+            key, reason = gr.load_gemini_receipt_hmac_key(symlink_key)
             self.assertIsNone(key)
             self.assertIn("HMAC key unavailable", reason)
 
             # 2. Real current-euid 0400/0600 keys succeed and preserve 0x20/0x09/0x0a verbatim
             for key_path in (key_400, key_600):
                 with self.subTest(path=key_path.name):
-                    loaded, status = gpr.load_gemini_receipt_hmac_key(key_path)
+                    loaded, status = gr.load_gemini_receipt_hmac_key(key_path)
                     self.assertEqual(loaded, secret)
                     self.assertEqual(status, "ok")
 
             # 3. Real current-euid 0440 key is rejected when running as non-root
             if os.geteuid() != 0:
-                loaded_440, reason_440 = gpr.load_gemini_receipt_hmac_key(key_440)
+                loaded_440, reason_440 = gr.load_gemini_receipt_hmac_key(key_440)
                 self.assertIsNone(loaded_440)
                 self.assertIn("0400 or 0600", reason_440)
 
@@ -393,7 +392,7 @@ class TestGeminiReceiptSecurityRegressions(unittest.TestCase):
             ]
             for label, st, euid, egid, expected_ok in matrix:
                 with self.subTest(case=label):
-                    ok, _msg = gpr._validate_hmac_key_stat(st, key_600, euid=euid, egid=egid)
+                    ok, _msg = gr._validate_hmac_key_stat(st, key_600, euid=euid, egid=egid)
                     self.assertIs(ok, expected_ok)
 
             # 5. Supplementary groups contract for root-owned shared 0440 key
@@ -405,17 +404,17 @@ class TestGeminiReceiptSecurityRegressions(unittest.TestCase):
             ]
             for label, st, supp_gids, expected_ok in supp_matrix:
                 with self.subTest(case=label):
-                    ok, _msg = gpr._validate_hmac_key_stat(
+                    ok, _msg = gr._validate_hmac_key_stat(
                         st, key_600, euid=1000, egid=1000, supplementary_gids=supp_gids,
                     )
                     self.assertIs(ok, expected_ok)
 
             # 6. load_gemini_receipt_hmac_key forwards os.getgroups() into _validate_hmac_key_stat
-            with mock.patch("release_train_gemini_pr_receipts.os.getgroups", return_value=[2000, 3000]), \
+            with mock.patch("release_train_receipt_ledger.os.getgroups", return_value=[2000, 3000]), \
                  mock.patch.object(
-                     gpr, "_validate_hmac_key_stat", wraps=gpr._validate_hmac_key_stat,
+                     gr, "_validate_hmac_key_stat", wraps=gr._validate_hmac_key_stat,
                  ) as spy_validate:
-                loaded_supp, status_supp = gpr.load_gemini_receipt_hmac_key(key_600)
+                loaded_supp, status_supp = gr.load_gemini_receipt_hmac_key(key_600)
                 self.assertEqual(loaded_supp, secret)
                 self.assertEqual(status_supp, "ok")
                 self.assertEqual(
@@ -425,10 +424,10 @@ class TestGeminiReceiptSecurityRegressions(unittest.TestCase):
     def test_repo_slug_rejects_leading_dot_dash_and_double_dot(self) -> None:
         for bad_repo in (".evil/-repo", "-evil/repo", "evil/.repo", "evil/repo.", "a..b/c..d", "owner/a..b"):
             with self.subTest(bad_repo=bad_repo):
-                self.assertIsNone(gpr._validate_repo_slug(bad_repo))
+                self.assertIsNone(gr._validate_repo_slug(bad_repo))
                 with self.assertRaises(pub.PublishEvidenceError):
                     pub.validate_repo_name(bad_repo)
-        self.assertEqual(gpr._validate_repo_slug("oahcom/aimba-release-train"), "oahcom/aimba-release-train")
+        self.assertEqual(gr._validate_repo_slug("oahcom/aimba-release-train"), "oahcom/aimba-release-train")
 
     def test_publish_review_evidence_rejects_supersedes_commits_on_gemini_slots(self) -> None:
         sup = ("b" * 40,)
@@ -475,7 +474,7 @@ class TestGeminiReceiptSecurityRegressions(unittest.TestCase):
             fifo_path = Path(td) / "hmac.fifo"
             os.mkfifo(fifo_path, 0o600)
             os.chmod(fifo_path, 0o600)
-            key, reason = gpr.load_gemini_receipt_hmac_key(fifo_path)
+            key, reason = gr.load_gemini_receipt_hmac_key(fifo_path)
             self.assertIsNone(key)
             self.assertIn("regular file", reason)
 
@@ -483,7 +482,7 @@ class TestGeminiReceiptSecurityRegressions(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             dir_path = Path(td) / "hmac-dir"
             dir_path.mkdir(mode=0o700)
-            key, reason = gpr.load_gemini_receipt_hmac_key(dir_path)
+            key, reason = gr.load_gemini_receipt_hmac_key(dir_path)
             self.assertIsNone(key)
             self.assertIn("regular file", reason)
 
@@ -491,11 +490,11 @@ class TestGeminiReceiptSecurityRegressions(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             oversized = root / "oversized.key"
-            oversized.write_bytes(b"k" * (gpr._MAX_HMAC_KEY_FILE_BYTES + 1))
+            oversized.write_bytes(b"k" * (gr._MAX_HMAC_KEY_FILE_BYTES + 1))
             os.chmod(oversized, 0o600)
 
             # 1. Rejected before read via st_size check
-            key, reason = gpr.load_gemini_receipt_hmac_key(oversized)
+            key, reason = gr.load_gemini_receipt_hmac_key(oversized)
             self.assertIsNone(key)
             self.assertIn("exceeds maximum size", reason)
 
@@ -519,8 +518,8 @@ class TestGeminiReceiptSecurityRegressions(unittest.TestCase):
                     )
                 )
 
-            with mock.patch("release_train_gemini_pr_receipts.os.fstat", side_effect=_fstat_small_size):
-                key_stream, reason_stream = gpr.load_gemini_receipt_hmac_key(oversized)
+            with mock.patch("release_train_receipt_ledger.os.fstat", side_effect=_fstat_small_size):
+                key_stream, reason_stream = gr.load_gemini_receipt_hmac_key(oversized)
             self.assertIsNone(key_stream)
             self.assertIn("exceeds maximum size", reason_stream)
 

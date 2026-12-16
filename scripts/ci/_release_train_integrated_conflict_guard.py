@@ -1,14 +1,18 @@
 """Shared Fail-Closed integrated PR ejection and conflict replay escalation guard."""
 from __future__ import annotations
 
+import errno
 import hashlib
 import inspect
-import json
 import os
 import sys
-import tempfile
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Tuple, Union
+
+try:
+    from scripts.ci._release_train_state_io import StateIOError, rmw_json_object
+except ImportError:
+    from _release_train_state_io import StateIOError, rmw_json_object  # type: ignore[no-redef]
 
 NEEDS_OWNER_TRIAGE_LABEL = "needs-owner-triage"
 INTEGRATED_CONFLICT_ESCALATION_THRESHOLD = 2
@@ -45,13 +49,8 @@ def _invoke_integrated_eject(eject_fn: Callable[..., Any], pr_number: int, reaso
 
 
 def invoke_eject_replay_failures(
-    eject_replay_failures_fn: Callable[..., Any],
-    gh: Any,
-    replay_ejections: Any,
-    today_branch: str,
-    *,
-    main_sha: str = "",
-    lock_file: Optional[Union[str, Path]] = None,
+    eject_replay_failures_fn: Callable[..., Any], gh: Any, replay_ejections: Any, today_branch: str,
+    *, main_sha: str = "", lock_file: Optional[Union[str, Path]] = None,
 ) -> None:
     kwargs: Dict[str, Any] = {}
     try:
@@ -67,14 +66,11 @@ def invoke_eject_replay_failures(
 
 
 def _conflict_detail_fingerprint(raw_reason: Any) -> str:
-    normalized = " ".join(str(raw_reason or "").strip().split())
-    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:16]
+    return hashlib.sha256(" ".join(str(raw_reason or "").strip().split()).encode("utf-8")).hexdigest()[:16]
 
 
 def _default_conflict_state_path(
-    conflict_state_path: Optional[Path] = None,
-    *,
-    lock_file: Optional[Union[str, Path]] = None,
+    conflict_state_path: Optional[Path] = None, *, lock_file: Optional[Union[str, Path]] = None,
 ) -> Path:
     if conflict_state_path is not None:
         return Path(conflict_state_path)
@@ -89,246 +85,159 @@ def _default_conflict_state_path(
     return Path(_DEFAULT_PERSISTENT_STATE_DIR) / _DEFAULT_INTEGRATED_CONFLICT_STATE_FILENAME
 
 
-def _load_conflict_state(state_path: Path) -> Dict[str, Any]:
-    try:
-        if state_path.exists():
-            loaded = json.loads(state_path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                return loaded
-    except Exception as exc:
-        print(f"WARNING: failed to read integrated conflict state {state_path}: {type(exc).__name__}: {exc}", file=sys.stderr)
-    return {}
-
-
-def _write_conflict_state_atomic(state_path: Path, data: Dict[str, Any]) -> None:
-    state_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_fd, tmp_name = tempfile.mkstemp(prefix=".conflict_replay_", suffix=".tmp", dir=str(state_path.parent))
-    try:
-        with os.fdopen(tmp_fd, "w", encoding="utf-8") as fh:
-            json.dump(data, fh, sort_keys=True)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_name, state_path)
-    except Exception:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
-
-
 def _record_integrated_conflict_hit(
-    state_path: Path,
-    *,
-    pr_number: int,
-    main_sha: str,
-    fingerprint: str,
-    threshold: Optional[int] = None,
+    state_path: Path, *, pr_number: int, main_sha: str, fingerprint: str, threshold: Optional[int] = None,
 ) -> Tuple[int, bool, bool]:
-    """Atomically increment consecutive conflict count for (pr_number, main_sha, fingerprint).
-
-    Returns (new_count, need_label, need_comment). Any change in main_sha or fingerprint resets prior state.
-    """
+    """Atomically increment consecutive conflict count for (pr_number, main_sha, fingerprint)."""
     eff_threshold = _resolve_integrated_conflict_escalation_threshold() if threshold is None else int(threshold)
     if eff_threshold < _MIN_CONFLICT_ESCALATION_THRESHOLD or eff_threshold > _MAX_CONFLICT_ESCALATION_THRESHOLD:
         raise ValueError(
             f"Out-of-bounds conflict escalation threshold={eff_threshold}: must be in "
             f"[{_MIN_CONFLICT_ESCALATION_THRESHOLD}, {_MAX_CONFLICT_ESCALATION_THRESHOLD}]"
         )
-    data = _load_conflict_state(state_path)
-
     pr_key = str(pr_number)
-    prev = data.get(pr_key)
-    if (
-        isinstance(prev, dict)
-        and str(prev.get("main_sha") or "") == main_sha
-        and str(prev.get("fingerprint") or "") == fingerprint
-    ):
-        count = max(0, int(prev.get("count") or 0)) + 1
-        label_applied = bool(prev.get("label_applied"))
-        comment_posted = bool(prev.get("comment_posted"))
-    else:
-        count = 1
-        label_applied = False
-        comment_posted = False
 
-    should_escalate = count >= eff_threshold
-    need_label = should_escalate and not label_applied
-    need_comment = should_escalate and not comment_posted
-    data[pr_key] = {
-        "main_sha": main_sha,
-        "fingerprint": fingerprint,
-        "count": count,
-        "label_applied": label_applied,
-        "comment_posted": comment_posted,
-        "escalated": label_applied and comment_posted,
-    }
-    _write_conflict_state_atomic(state_path, data)
-    return count, need_label, need_comment
+    def _mutate(data: Dict[str, Any]) -> Tuple[int, bool, bool]:
+        prev = data.get(pr_key)
+        if prev is not None and not isinstance(prev, dict):
+            raise StateIOError(f"Corrupt conflict state entry for PR #{pr_number} in {state_path}")
+        if isinstance(prev, dict):
+            raw_count = prev.get("count", 0)
+            if isinstance(raw_count, bool) or not isinstance(raw_count, int):
+                raise StateIOError(f"Invalid conflict count for PR #{pr_number} in {state_path}: {raw_count!r}")
+        if (
+            isinstance(prev, dict)
+            and str(prev.get("main_sha") or "") == main_sha
+            and str(prev.get("fingerprint") or "") == fingerprint
+        ):
+            count = max(0, prev.get("count", 0)) + 1
+            label_applied = bool(prev.get("label_applied"))
+            comment_posted = bool(prev.get("comment_posted"))
+        else:
+            count, label_applied, comment_posted = 1, False, False
+        should_escalate = count >= eff_threshold
+        data[pr_key] = {
+            "main_sha": main_sha, "fingerprint": fingerprint, "count": count,
+            "label_applied": label_applied, "comment_posted": comment_posted,
+            "escalated": label_applied and comment_posted,
+        }
+        return count, (should_escalate and not label_applied), (should_escalate and not comment_posted)
+
+    return rmw_json_object(state_path, _mutate)
 
 
 def _mark_integrated_conflict_escalation(
-    state_path: Path,
-    *,
-    pr_number: int,
-    main_sha: str,
-    fingerprint: str,
-    label_applied: Optional[bool] = None,
-    comment_posted: Optional[bool] = None,
+    state_path: Path, *, pr_number: int, main_sha: str, fingerprint: str,
+    label_applied: Optional[bool] = None, comment_posted: Optional[bool] = None,
 ) -> None:
     """Persist per-action escalation completion flags only after GitHub API calls succeed."""
-    data = _load_conflict_state(state_path)
     pr_key = str(pr_number)
-    entry = data.get(pr_key)
-    if (
-        not isinstance(entry, dict)
-        or str(entry.get("main_sha") or "") != main_sha
-        or str(entry.get("fingerprint") or "") != fingerprint
-    ):
-        return
-    if label_applied is True:
-        entry["label_applied"] = True
-    if comment_posted is True:
-        entry["comment_posted"] = True
-    entry["escalated"] = bool(entry.get("label_applied")) and bool(entry.get("comment_posted"))
-    _write_conflict_state_atomic(state_path, data)
+
+    def _mutate(data: Dict[str, Any]) -> bool:
+        entry = data.get(pr_key)
+        if (
+            not isinstance(entry, dict)
+            or str(entry.get("main_sha") or "") != main_sha
+            or str(entry.get("fingerprint") or "") != fingerprint
+        ):
+            return False
+        if label_applied is True:
+            entry["label_applied"] = True
+        if comment_posted is True:
+            entry["comment_posted"] = True
+        entry["escalated"] = bool(entry.get("label_applied")) and bool(entry.get("comment_posted"))
+        return True
+
+    rmw_json_object(state_path, _mutate, write_when=bool)
 
 
 def _escalate_repeated_integrated_conflict(
-    gh: Any,
-    *,
-    pr_number: int,
-    today_branch: str,
-    main_sha: str,
-    fingerprint: str,
-    count: int,
-    need_label: bool,
-    need_comment: bool,
-    reason: str,
+    gh: Any, *, pr_number: int, today_branch: str, main_sha: str, fingerprint: str,
+    count: int, need_label: bool, need_comment: bool, reason: str,
 ) -> Tuple[bool, bool]:
-    label_succeeded = False
-    comment_succeeded = False
+    label_ok, comment_ok = False, False
     if need_label:
         add_label_fn = getattr(gh, "add_pr_label", None) or getattr(gh, "add_label", None)
         if callable(add_label_fn):
             try:
                 add_label_fn(pr_number, NEEDS_OWNER_TRIAGE_LABEL)
-                label_succeeded = True
-            except Exception as label_exc:
-                print(
-                    f"WARNING: failed to add {NEEDS_OWNER_TRIAGE_LABEL} to integrated PR #{pr_number}: "
-                    f"{type(label_exc).__name__}: {label_exc}",
-                    file=sys.stderr,
-                )
+                label_ok = True
+            except Exception as exc:
+                print(f"WARNING: failed to add {NEEDS_OWNER_TRIAGE_LABEL} to integrated PR #{pr_number}: {type(exc).__name__}: {exc}", file=sys.stderr)
         else:
             print(
                 f"WARNING: gh client lacks add_pr_label/add_label; cannot add {NEEDS_OWNER_TRIAGE_LABEL} "
                 f"to integrated PR #{pr_number} (count={count}, main_sha={main_sha}, fp={fingerprint})",
                 file=sys.stderr,
             )
-
     if need_comment:
         comment_fn = getattr(gh, "comment_pr", None)
         if callable(comment_fn):
             try:
-                if label_succeeded or not need_label:
-                    label_clause = f"Added `{NEEDS_OWNER_TRIAGE_LABEL}`"
-                else:
-                    label_clause = (
-                        f"Attempted to add `{NEEDS_OWNER_TRIAGE_LABEL}` "
-                        "(label application failed and will be retried)"
-                    )
+                clause = (
+                    f"Added `{NEEDS_OWNER_TRIAGE_LABEL}`"
+                    if (label_ok or not need_label)
+                    else f"Attempted to add `{NEEDS_OWNER_TRIAGE_LABEL}` (label application failed and will be retried)"
+                )
                 comment_fn(
                     pr_number,
-                    (
-                        f"**[Release Train Conflict Escalation]** Integrated PR #{pr_number} hit consecutive "
-                        f"`merge_back_conflict_with_release_branch` {count} times against `main@{main_sha or 'unknown'}` "
-                        f"(branch `{today_branch}`, fingerprint `{fingerprint}`). {label_clause} "
-                        f"to break infinite replay loop until resolved.\n\nReason: {reason}"
-                    ),
+                    f"**[Release Train Conflict Escalation]** Integrated PR #{pr_number} hit consecutive "
+                    f"`merge_back_conflict_with_release_branch` {count} times against `main@{main_sha or 'unknown'}` "
+                    f"(branch `{today_branch}`, fingerprint `{fingerprint}`). {clause} "
+                    f"to break infinite replay loop until resolved.\n\nReason: {reason}",
                 )
-                comment_succeeded = True
-            except Exception as comment_exc:
-                print(
-                    f"WARNING: failed to post triage comment for integrated PR #{pr_number}: "
-                    f"{type(comment_exc).__name__}: {comment_exc}",
-                    file=sys.stderr,
-                )
-    return label_succeeded, comment_succeeded
+                comment_ok = True
+            except Exception as exc:
+                print(f"WARNING: failed to post triage comment for integrated PR #{pr_number}: {type(exc).__name__}: {exc}", file=sys.stderr)
+    return label_ok, comment_ok
 
 
 def _eject_integrated_pr(
-    gh: Any,
-    pr_number: int,
-    today_branch: str,
-    raw_reason: Any,
-    reason: str,
-    stage: str = "",
-    *,
-    main_sha: str = "",
-    conflict_state_path: Optional[Path] = None,
-    lock_file: Optional[Union[str, Path]] = None,
-    eject_message: Optional[str] = None,
+    gh: Any, pr_number: int, today_branch: str, raw_reason: Any, reason: str, stage: str = "",
+    *, main_sha: str = "", conflict_state_path: Optional[Path] = None,
+    lock_file: Optional[Union[str, Path]] = None, eject_message: Optional[str] = None,
     escalation_threshold: Optional[int] = None,
 ) -> None:
     if stage == "owner_reject_cascade":
         print(f"WARNING: deferring integrated PR #{pr_number} without release-ejected label ({reason})", file=sys.stderr)
         return
     if "merge_back_conflict_with_release_branch" in str(raw_reason or ""):
-        threshold = (
-            _resolve_integrated_conflict_escalation_threshold()
-            if escalation_threshold is None
-            else int(escalation_threshold)
-        )
+        threshold = _resolve_integrated_conflict_escalation_threshold() if escalation_threshold is None else int(escalation_threshold)
         fp = _conflict_detail_fingerprint(raw_reason)
         state_file = _default_conflict_state_path(conflict_state_path, lock_file=lock_file)
         try:
             count, need_label, need_comment = _record_integrated_conflict_hit(
-                state_file, pr_number=pr_number, main_sha=str(main_sha or ""), fingerprint=fp,
-                threshold=threshold,
+                state_file, pr_number=pr_number, main_sha=str(main_sha or ""), fingerprint=fp, threshold=threshold,
             )
+        except StateIOError:
+            raise
         except Exception as state_exc:
-            print(
-                f"WARNING: failed to persist conflict replay count for PR #{pr_number}: "
-                f"{type(state_exc).__name__}: {state_exc}; deferring without label",
-                file=sys.stderr,
-            )
+            if isinstance(state_exc, OSError) and state_exc.errno == errno.ELOOP:
+                raise
+            print(f"WARNING: failed to persist conflict replay count for PR #{pr_number}: {type(state_exc).__name__}: {state_exc}; deferring without label", file=sys.stderr)
             return
         if count < threshold:
-            print(
-                f"WARNING: deferring integrated PR #{pr_number} without release-ejected label "
-                f"(conflict_count={count}/{threshold}, main_sha={main_sha}, fp={fp}; {reason})",
-                file=sys.stderr,
-            )
+            print(f"WARNING: deferring integrated PR #{pr_number} without release-ejected label (conflict_count={count}/{threshold}, main_sha={main_sha}, fp={fp}; {reason})", file=sys.stderr)
             return
         if need_label or need_comment:
             label_ok, comment_ok = _escalate_repeated_integrated_conflict(
-                gh,
-                pr_number=pr_number,
-                today_branch=today_branch,
-                main_sha=str(main_sha or ""),
-                fingerprint=fp,
-                count=count,
-                need_label=need_label,
-                need_comment=need_comment,
-                reason=reason,
+                gh, pr_number=pr_number, today_branch=today_branch, main_sha=str(main_sha or ""),
+                fingerprint=fp, count=count, need_label=need_label, need_comment=need_comment, reason=reason,
             )
             if label_ok or comment_ok:
                 try:
                     _mark_integrated_conflict_escalation(
-                        state_file,
-                        pr_number=pr_number,
-                        main_sha=str(main_sha or ""),
-                        fingerprint=fp,
-                        label_applied=(True if label_ok else None),
-                        comment_posted=(True if comment_ok else None),
+                        state_file, pr_number=pr_number, main_sha=str(main_sha or ""), fingerprint=fp,
+                        label_applied=(True if label_ok else None), comment_posted=(True if comment_ok else None),
                     )
+                except StateIOError:
+                    raise
+                except OSError as ack_os_exc:
+                    if ack_os_exc.errno == errno.ELOOP:
+                        raise
+                    print(f"WARNING: failed to persist escalation ack for PR #{pr_number}: {type(ack_os_exc).__name__}: {ack_os_exc}", file=sys.stderr)
                 except Exception as ack_exc:
-                    print(
-                        f"WARNING: failed to persist escalation ack for PR #{pr_number}: "
-                        f"{type(ack_exc).__name__}: {ack_exc}",
-                        file=sys.stderr,
-                    )
+                    print(f"WARNING: failed to persist escalation ack for PR #{pr_number}: {type(ack_exc).__name__}: {ack_exc}", file=sys.stderr)
         return
     eject_fn = getattr(gh, "eject_pr", None)
     if not callable(eject_fn):
