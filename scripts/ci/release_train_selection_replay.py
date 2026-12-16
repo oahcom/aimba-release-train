@@ -24,10 +24,14 @@ from release_train_issue_close import (
 )
 from release_train_integration import (
     IntegrationAuditBlockedError,
+    _append_verified_via,
     _parse_release_branch_date,
     _zero_diff_bridge_release_parent,
     extract_pr_numbers_from_commits,
+    parse_retroactive_attestation_commits,
 )
+from _release_train_integration_helpers import apply_retroactive_pr_attestations
+from _release_train_issue_consolidation import find_cross_batch_attestation_candidates
 
 _CHERRY_PICK_FOOTER_RE = re.compile(r"(?m)^\(cherry picked from commit ([0-9a-f]{40})\)$")
 
@@ -385,6 +389,72 @@ def _build_replayed_candidate_prs(
     return integrated_prs
 
 
+def _apply_cross_batch_retroactive_attestations(
+    verified: List[Dict[str, Any]],
+    unverified: List[Dict[str, Any]],
+    *,
+    commit_shas: Sequence[str],
+    pending: Sequence[str],
+    tmpdir: str,
+    run_audit_fn: Callable[[Sequence[str]], Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]],
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Resolve retroactive PR attestations located beyond the current batch window without expanding the batch."""
+    if not unverified or not tmpdir:
+        return verified, unverified
+    in_batch = {str(s).strip().lower() for s in commit_shas}
+    lookahead = [s for s in pending if str(s).strip().lower() not in in_batch]
+    if not lookahead:
+        return verified, unverified
+    unv_shas = [
+        str((rec.get("commit") or {}).get("sha") or "").strip().lower()
+        for rec in unverified
+        if isinstance(rec.get("commit"), dict)
+    ]
+    candidates = find_cross_batch_attestation_candidates(
+        unv_shas,
+        lookahead,
+        repo_dir=tmpdir,
+        parse_attestation_fn=parse_retroactive_attestation_commits,
+    )
+    if not candidates:
+        return verified, unverified
+    cand_verified, _cand_unverified = run_audit_fn(candidates)
+    if not cand_verified:
+        return verified, unverified
+    cand_sha_set = {
+        str((it.get("commit") or {}).get("sha") or "").strip().lower()
+        for it in cand_verified
+        if isinstance(it.get("commit"), dict)
+    }
+    commit_order = {str(s).strip().lower(): idx for idx, s in enumerate(commit_shas)}
+    combined, remaining = apply_retroactive_pr_attestations(
+        cand_verified,
+        unverified,
+        repo_dir=tmpdir,
+        commit_order=commit_order,
+        append_verified_via_fn=_append_verified_via,
+    )
+    promoted = [
+        it for it in combined
+        if (
+            isinstance(it.get("commit"), dict)
+            and str(it["commit"].get("sha") or "").strip().lower() not in cand_sha_set
+        )
+    ]
+    if not promoted:
+        return verified, remaining
+    merged_verified = list(verified) + promoted
+    merged_verified.sort(
+        key=lambda item: commit_order.get(
+            str((item.get("commit") or {}).get("sha") or "").strip().lower()
+            if isinstance(item.get("commit"), dict)
+            else "",
+            len(commit_order),
+        )
+    )
+    return merged_verified, remaining
+
+
 def _audit_with_isolation_slot_budget(
     gh: Any,
     tmpdir: str,
@@ -410,11 +480,16 @@ def _audit_with_isolation_slot_budget(
         resolve_pr_num=resolve_pr_num, is_bridge=is_bridge, batch_state=batch_state,
     )
     verified, unverified = run_audit_fn(commit_shas)
+    pending = [sha for sha in raw_commit_shas if sha not in already_replayed_shas]
+    if unverified and partial_batch:
+        verified, unverified = _apply_cross_batch_retroactive_attestations(
+            verified, unverified, commit_shas=commit_shas, pending=pending,
+            tmpdir=tmpdir, run_audit_fn=run_audit_fn,
+        )
     skipped_in_audit = len(verified) + len(unverified) < len(commit_shas)
     if not (partial_batch and effective_max > 0 and len(verified) < effective_max and ((isolate_unverified and unverified) or skipped_in_audit)):
         return commit_shas, partial_batch, cut_sha, verified, unverified
 
-    pending = [sha for sha in raw_commit_shas if sha not in already_replayed_shas]
     cursor = len(commit_shas)
     max_scan = len(pending) if skipped_in_audit else min(len(pending), effective_max * 3)
     while cursor < max_scan and len(verified) < effective_max:
@@ -425,6 +500,11 @@ def _audit_with_isolation_slot_budget(
             break
         commit_shas = list(expanded)
         verified, unverified = run_audit_fn(commit_shas)
+        if unverified and len(commit_shas) < len(pending):
+            verified, unverified = _apply_cross_batch_retroactive_attestations(
+                verified, unverified, commit_shas=commit_shas, pending=pending,
+                tmpdir=tmpdir, run_audit_fn=run_audit_fn,
+            )
         if len(verified) + len(unverified) < len(commit_shas):
             max_scan = len(pending)
         cursor = len(commit_shas)

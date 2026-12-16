@@ -26,6 +26,7 @@ from release_train_common import (
 from release_train_evidence import verify_review_evidence
 from release_train_evidence_schema import resolve_selection_commit_timestamp
 from release_train_issue_close import make_github_issue_verifier, verify_pr_issue_binding
+from _release_train_issue_consolidation import consolidate_candidate_prs_by_issue
 from release_train_integration import (
     IntegrationAuditBlockedError,
     _is_clean_main_convergence_merge,
@@ -212,6 +213,10 @@ def select_eligible_prs(
                 skipped.append((pr.number, rev_reason))
                 continue
         eligible.append(pr)
+    if require_linked_issue and eligible:
+        eligible, skipped = consolidate_candidate_prs_by_issue(
+            eligible, skipped, prs, repo_name=repo_name, issue_verifier=issue_verifier,
+        )
     return eligible, skipped
 
 
@@ -549,6 +554,8 @@ def audit_and_replay_integration_branch(
         "verify_ancestor_release_base": base_resolver.verify_ancestor_release_base,
         "main_sha": main_sha,
         "list_earlier_release_bases": base_resolver.list_earlier_release_bases,
+        "repo_name": repo,
+        "issue_verifier": issue_verifier,
     }
     effective_max = resolve_max_commits(max_commits)
     run_audit = lambda shas: invoke_audit_fn(

@@ -16,9 +16,11 @@ if _CI_DIR not in sys.path:
 try:
     from scripts.ci import _release_train_integration_helpers as _int_helpers
     from scripts.ci import _release_train_integration_sync as _int_sync
+    from scripts.ci._release_train_issue_consolidation import consolidate_integrated_items_by_issue
 except ImportError:  # pragma: no cover
     import _release_train_integration_helpers as _int_helpers  # type: ignore[no-redef]
     import _release_train_integration_sync as _int_sync  # type: ignore[no-redef]
+    from _release_train_issue_consolidation import consolidate_integrated_items_by_issue  # type: ignore[no-redef]
 
 from release_train_git_utils import merge_tree_conflicts as _merge_tree_conflicts, replay_verified_commits
 from release_train_common import extract_pr_comment_bodies
@@ -431,6 +433,8 @@ def audit_integrated_commits(
     verify_ancestor_release_base: Optional[Callable[[str, str], Tuple[bool, str]]] = None,
     main_sha: str | None = None,
     list_earlier_release_bases: Optional[Callable[[], Sequence[str]]] = None,
+    repo_name: str = "",
+    issue_verifier: Optional[Callable[[int], Tuple[bool, str]]] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Fail-closed audit of one squash PR per integrated commit.
 
@@ -542,7 +546,7 @@ def audit_integrated_commits(
         except Exception as exc:
             _record_audit_exception(exc, record, unverified)
 
-    return _int_helpers.apply_retroactive_pr_attestations(
+    verified_out, unverified_out = _int_helpers.apply_retroactive_pr_attestations(
         verified,
         unverified,
         repo_dir=repo_dir,
@@ -550,6 +554,14 @@ def audit_integrated_commits(
         append_verified_via_fn=_append_verified_via,
         blocked_attestors=blocked_attestors,
     )
+    consolidated = consolidate_integrated_items_by_issue(
+        verified_out,
+        unverified_out,
+        repo_name=repo_name,
+        issue_verifier=issue_verifier,
+        commit_order=commit_order,
+    )
+    return consolidated.verified_items, consolidated.unverified_items
 
 
 

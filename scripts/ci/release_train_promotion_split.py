@@ -204,6 +204,7 @@ def _resolve_candidate_commit_shas(
     return resolve_open_pr_replay_commits(
         repo_dir, sha, base_sha,
         pr_number=cand.pr_number, subject=cand.subject, exclude_refs=exclude_refs,
+        allow_clean_base_ff=not bool(exclude_refs),
     )
 
 

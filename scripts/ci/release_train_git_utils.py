@@ -17,12 +17,20 @@ sys.modules.setdefault("release_train_git_utils", sys.modules[__name__])
 sys.modules.setdefault("scripts.ci.release_train_git_utils", sys.modules[__name__])
 
 try:
+    from scripts.ci._release_train_issue_consolidation import (
+        extract_preserved_squash_governance_lines,
+        resolve_allow_legacy_supersedes_trailer,
+    )
     from scripts.ci.release_train_signal_guard import (
         RunCancelledError,
         get_active_signal_guard,
         run_cancellable_subprocess,
     )
 except ImportError:  # pragma: no cover
+    from _release_train_issue_consolidation import (  # type: ignore[no-redef]
+        extract_preserved_squash_governance_lines,
+        resolve_allow_legacy_supersedes_trailer,
+    )
     from release_train_signal_guard import (  # type: ignore[no-redef]
         RunCancelledError,
         get_active_signal_guard,
@@ -245,6 +253,11 @@ def _build_pr_squash_commit(
     if f"(#{pr_number})" not in clean_subj:
         clean_subj = f"{clean_subj} (#{pr_number})"
     msg = f"{clean_subj}\n\n(squashed from PR #{pr_number} head {pr_head})\n"
+    log_proc = _run_git(repo_dir, ["log", "--reverse", "--format=%B%x00", f"{chosen_mb}..{pr_head}"])
+    if log_proc.returncode == 0 and log_proc.stdout:
+        preserved = extract_preserved_squash_governance_lines(log_proc.stdout.split("\x00"))
+        if preserved:
+            msg += "\n" + "\n".join(preserved) + "\n"
     ct = _run_git(
         repo_dir,
         [
@@ -269,6 +282,7 @@ def resolve_open_pr_replay_commits(
     subject: str = "",
     exclude_refs: Sequence[str] = (),
     today_branch: str = "",
+    allow_clean_base_ff: bool = False,
 ) -> Tuple[List[str], Optional[str]]:
     """Resolve an open PR's own changes into linear replayable commit SHA(s).
 
@@ -311,7 +325,7 @@ def resolve_open_pr_replay_commits(
         commits = [ln.strip().lower() for ln in rev.stdout.splitlines() if _HEX40_RE.fullmatch(ln.strip())]
         if not commits:
             return [], None
-        if len(commits) == 1 or chosen_mb == clean_base:
+        if len(commits) == 1 or (allow_clean_base_ff and chosen_mb == clean_base):
             return commits, None
 
     return _build_pr_squash_commit(repo_dir, chosen_mb, pr_head, pr_number, subject)
@@ -411,6 +425,9 @@ _SUPERSEDES_COMMIT_MARKER_RE = re.compile(
 _SUPERSEDES_COMMIT_TRAILER_RE = re.compile(
     r"(?im)^Aimba-Supersedes-Commit:\s*([0-9a-fA-F,\s]+?)\s*$"
 )
+_LEGACY_SUPERSEDES_COMMIT_TRAILER_RE = re.compile(
+    r"(?im)^Supersedes-Commit:\s*([0-9a-fA-F]{40}(?:\s*,\s*[0-9a-fA-F]{40})*)\s*$"
+)
 _HEX_PREFIX_RE = re.compile(r"[0-9a-f]{7,40}")
 
 
@@ -480,6 +497,11 @@ def _extract_superseded_commit_refs(
         for match in pattern.findall(commit_msg):
             for token in _HEX_PREFIX_RE.findall(match.lower()):
                 refs.append(token)
+    if resolve_allow_legacy_supersedes_trailer():
+        for match in _LEGACY_SUPERSEDES_COMMIT_TRAILER_RE.findall(commit_msg):
+            for token in _HEX_PREFIX_RE.findall(match.lower()):
+                if len(token) == 40:
+                    refs.append(token)
     verified_body = _extract_verified_pr_body(item, item_sha)
     if verified_body:
         for match in _SUPERSEDES_COMMIT_MARKER_RE.findall(verified_body):
@@ -524,6 +546,19 @@ def _path_exists_in_ref(ref: str, rel_path: str, run_git: Callable[[Sequence[str
     return getattr(proc, "returncode", 1) == 0
 
 
+def _is_strict_ancestor_commit(
+    ancestor_sha: str,
+    descendant_sha: str,
+    run_git: Callable[[Sequence[str]], Any],
+) -> bool:
+    a = ancestor_sha.strip().lower()
+    d = descendant_sha.strip().lower()
+    if not (_HEX40_RE.fullmatch(a) and _HEX40_RE.fullmatch(d)) or a == d:
+        return False
+    proc = run_git(["merge-base", "--is-ancestor", a, d])
+    return getattr(proc, "returncode", 1) == 0
+
+
 def _select_conflict_reconciliation_strategy(
     sha: str,
     unmerged_files: set[str],
@@ -541,16 +576,17 @@ def _select_conflict_reconciliation_strategy(
         if unmerged_files & set(mt_files):
             return None
     known_shas = [s for s in (sha, convergence_ref or "", *(_item_commit_sha(later) or "" for later in later_items)) if s]
-    if any(
-        _matches_commit_sha(
+    for later in later_items:
+        later_sha = _item_commit_sha(later)
+        if later_sha and not _is_strict_ancestor_commit(sha, later_sha, run_git):
+            continue
+        if _matches_commit_sha(
             sha,
             _extract_superseded_commit_refs(later, run_git=run_git),
             run_git=run_git,
             known_shas=known_shas,
-        )
-        for later in later_items
-    ):
-        return "ours"
+        ):
+            return "ours"
     if not convergence_ref:
         return None
     if reconciled_files and unmerged_files <= reconciled_files:
@@ -818,7 +854,9 @@ def replay_verified_commits(
     check_convergence, base_had_conflict, base_conflict_set, base_head = _init_convergence_baseline(
         convergence_ref, run_git
     )
+    replay_start_head = base_head or _read_head_hex40(run_git)
     reconciled_files: set[str] = set()
+    ejected_bundle_keys: set[str] = set()
     for idx, item in enumerate(verified):
         if max_replayed > 0 and len(replayed) >= max_replayed:
             break
@@ -837,6 +875,7 @@ def replay_verified_commits(
                 file=sys.stderr,
             )
             continue
+        before_ej = len(ejected)
         _replay_commit_into(
             item,
             run_git,
@@ -846,6 +885,24 @@ def replay_verified_commits(
             convergence_ref=convergence_ref,
             reconciled_files=reconciled_files,
         )
+        if len(ejected) > before_ej and item.get("issue_bundle_key"):
+            ejected_bundle_keys.add(str(item["issue_bundle_key"]))
+    if ejected_bundle_keys and replay_start_head and any(
+        str(it.get("issue_bundle_key") or "") in ejected_bundle_keys for it in replayed
+    ):
+        keep_items = [it for it in replayed if str(it.get("issue_bundle_key") or "") not in ejected_bundle_keys]
+        rolled_back = [it for it in replayed if str(it.get("issue_bundle_key") or "") in ejected_bundle_keys]
+        run_git(["reset", "--hard", replay_start_head])
+        replayed = []
+        for item in keep_items:
+            _replay_commit_into(item, run_git, replayed, ejected, convergence_ref=convergence_ref)
+        for item in rolled_back:
+            ejected.append({
+                "number": item.get("pr_number"),
+                "commit": _item_commit_sha(item),
+                "reason": f"issue_bundle_replay_rollback({item.get('issue_bundle_key')})",
+                "transient": True,
+            })
     if check_convergence and convergence_ref and replayed:
         replayed = _isolate_convergence_conflicts(
             convergence_ref, base_head, base_had_conflict, base_conflict_set, replayed, ejected, run_git
