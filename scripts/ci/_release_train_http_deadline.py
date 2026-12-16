@@ -1,6 +1,7 @@
 """Wall-clock deadline HTTP response reading and safe failover classification helpers."""
 from __future__ import annotations
 
+import errno
 import inspect
 import io
 import ipaddress
@@ -26,11 +27,19 @@ _SAFE_502_ERROR_CODES = frozenset((
 ))
 _SAFE_503_ERROR_CODES = frozenset(("GEMINI_CLIENTS_BUSY", "GEMINI_NO_HEALTHY_SLOTS"))
 _SAFE_FAILOVER_RUNTIME_RE = re.compile(
-    r"(?:\b(?:http\s*(?:error\s*)?(?:429|503)|503\s*:?\s*service\s+unavailable"
-    r"|connection\s+(?:refused|reset|aborted)|too\s+many\s+tasks|resource_exhausted"
+    r"(?:\b(?:http\s*(?:error\s*)?429"
+    r"|connection\s+refused|too\s+many\s+tasks|resource_exhausted"
     r"|extension_disconnected|send_button_not_ready|tab_not_found"
     r"|gemini_clients_busy|gemini_task_limit|gemini_error_banner|gemini_no_healthy_slots)\b)",
     re.IGNORECASE,
+)
+_PRE_CONNECT_ERRNOS = frozenset(
+    code
+    for name in (
+        "ECONNREFUSED",
+        "EADDRNOTAVAIL",
+    )
+    if (code := getattr(errno, name, None)) is not None
 )
 _TIMEOUT_TEXT_RE = re.compile(
     r"\b(?:timed?\s*out|timeout|deadline\s+exceeded|gemini_reply_timeout|bridge_action_timeout)\b",
@@ -219,8 +228,21 @@ def _is_gemini_clients_busy_error(exc: BaseException) -> bool:
     return _extract_strict_top_level_error_code(body) == "GEMINI_CLIENTS_BUSY"
 
 
+def _is_provably_pre_connect_oserror(exc: Any) -> bool:
+    """Return True ONLY for OS/socket errors that prove TCP connect never completed."""
+    if isinstance(exc, (TimeoutError, socket.timeout)):
+        return False
+    if isinstance(exc, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError)):
+        return False
+    if isinstance(exc, (ConnectionRefusedError, socket.gaierror, socket.herror)):
+        return True
+    if isinstance(exc, OSError):
+        return getattr(exc, "errno", None) in _PRE_CONNECT_ERRNOS
+    return False
+
+
 def _is_safe_failover_exception(exc: BaseException) -> bool:
-    """Return True ONLY on definite pre-dispatch / explicit refusal (never timeout or ambiguous 502/503)."""
+    """Return True ONLY on definite pre-dispatch / explicit refusal (never timeout, mid-stream reset, or ambiguous 502/503)."""
     if isinstance(exc, (TimeoutError, socket.timeout)):
         return False
     if isinstance(exc, urllib.error.HTTPError):
@@ -240,13 +262,18 @@ def _is_safe_failover_exception(exc: BaseException) -> bool:
             return False
         if _TIMEOUT_TEXT_RE.search(f"{exc}\n{exc.reason}"):
             return False
-        return isinstance(exc.reason, OSError)
-    if isinstance(exc, (ConnectionRefusedError, ConnectionResetError, ConnectionAbortedError, BrokenPipeError)):
+        return _is_provably_pre_connect_oserror(exc.reason)
+    if _is_provably_pre_connect_oserror(exc):
         return True
     if isinstance(exc, RuntimeError):
         msg = str(exc)
         if _TIMEOUT_TEXT_RE.search(msg):
             return False
+        # A bare 503 status does not prove the non-idempotent /send was rejected
+        # before dispatch. Require an explicit pre-dispatch 503 error code.
+        if re.search(r"\b(?:http\s*(?:error\s*)?503|503\s*:?\s*service\s+unavailable)\b", msg, re.IGNORECASE):
+            if not any(re.search(rf"\b{re.escape(code)}\b", msg, re.IGNORECASE) for code in _SAFE_503_ERROR_CODES):
+                return False
         return _SAFE_FAILOVER_RUNTIME_RE.search(msg) is not None
     return False
 

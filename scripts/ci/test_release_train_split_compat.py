@@ -72,18 +72,24 @@ class ReleaseTrainSplitCompatTest(unittest.TestCase):
             "release_train_evidence.py",
             "release_train_receipt_ledger.py",
         )
+        foundation = (
+            "_release_train_http_deadline.py",
+            "release_train_common.py",
+        )
+        tracked = wave1a + foundation
         counts = {name: len((CI_DIR / name).read_text(encoding="utf-8").splitlines()) for name in wave1a}
         self.assertLess(counts["release_train_evidence.py"], 600, "release_train_evidence.py must be < 600 lines")
         self.assertLessEqual(counts["publish_review_evidence.py"], 350, "publish_review_evidence.py must be <= 350 lines")
         self.assertLess(counts["release_train_receipt_ledger.py"], 1000, "release_train_receipt_ledger.py must be < 1000 lines")
         self.assertLessEqual(sum(counts.values()), 1950, f"3-module total {sum(counts.values())} exceeds 1950")
 
-        stems = {Path(n).stem for n in wave1a}
+        wave1a_stems = {Path(n).stem for n in wave1a}
+        stems = {Path(n).stem for n in tracked}
         edges: dict[str, set[str]] = {s: set() for s in stems}
         dynamic_edges: dict[str, set[str]] = {s: set() for s in stems}
         def _const_strings(node: ast.AST) -> list[str]:
             return [sub.value for sub in ast.walk(node) if isinstance(sub, ast.Constant) and isinstance(sub.value, str)]
-        for name in wave1a:
+        for name in tracked:
             src = Path(name).stem
             tree = ast.parse((CI_DIR / name).read_text(encoding="utf-8"))
             for node in ast.walk(tree):
@@ -115,12 +121,49 @@ class ReleaseTrainSplitCompatTest(unittest.TestCase):
                                     edges[src].add(cand)
 
         # Strict unidirectional DAG: publish_review_evidence -> release_train_evidence -> release_train_receipt_ledger
-        self.assertEqual(edges["release_train_receipt_ledger"], set(), f"Reverse edge from ledger: {edges}")
-        self.assertEqual(dynamic_edges["release_train_receipt_ledger"], set(), f"Dynamic reverse import from ledger: {dynamic_edges}")
-        self.assertFalse(
-            "publish_review_evidence" in edges["release_train_evidence"],
-            f"Reverse edge from evidence to publish: {edges}",
+        # -> {_release_train_http_deadline, release_train_common}
+        upper_from_ledger = {"publish_review_evidence", "release_train_evidence"}
+        self.assertEqual(
+            edges["release_train_receipt_ledger"] & upper_from_ledger,
+            set(),
+            f"Reverse edge from ledger: {edges}",
         )
+        self.assertEqual(
+            dynamic_edges["release_train_receipt_ledger"] & upper_from_ledger,
+            set(),
+            f"Dynamic reverse import from ledger: {dynamic_edges}",
+        )
+        self.assertFalse(
+            "publish_review_evidence" in (edges["release_train_evidence"] | dynamic_edges["release_train_evidence"]),
+            f"Reverse edge from evidence to publish: edges={edges}, dynamic_edges={dynamic_edges}",
+        )
+        for base_mod in ("_release_train_http_deadline", "release_train_common"):
+            self.assertEqual(
+                edges[base_mod] & wave1a_stems,
+                set(),
+                f"Reverse edge from {base_mod} to Wave 1A upper modules: {edges}",
+            )
+            self.assertEqual(
+                dynamic_edges[base_mod] & wave1a_stems,
+                set(),
+                f"Dynamic reverse import from {base_mod} to Wave 1A upper modules: {dynamic_edges}",
+            )
+
+        visiting: set[str] = set()
+        visited: set[str] = set()
+
+        def dfs(u: str) -> None:
+            visiting.add(u)
+            for v in sorted(edges[u] | dynamic_edges[u]):
+                self.assertNotIn(v, visiting, f"Cycle detected in Wave 1A + foundation DAG: {u} -> {v}")
+                if v not in visited:
+                    dfs(v)
+            visiting.remove(u)
+            visited.add(u)
+
+        for mod in stems:
+            if mod not in visited:
+                dfs(mod)
 
     def test_singleton_guard_both_import_orders(self) -> None:
         repo_root = str(CI_DIR.parent.parent)
