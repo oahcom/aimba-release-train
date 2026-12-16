@@ -405,17 +405,17 @@ def _initialize_and_top_up_staging_branch(
     initialize_staging_branch_fn: Callable[..., Any], eject_replay_failures_fn: Callable[..., Any], lock_file: Any = None,
 ) -> Tuple[str, List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Initialize staging branch from verified integrated commits, top up slots on replay ejections, and eject failures."""
-    initial_verified = list(verified_integrated)
     verified_integrated = prepare_staging_attested_batch(verified_integrated, raw_commit_shas, already_replayed_shas, run_audit_fn, ejected, batch_state, isolated_unverified=isolated_unverified, repo_dir=tmpdir)
     run_git = lambda args: subprocess.run(["git", *args], cwd=tmpdir, capture_output=True, text=True, timeout=120)
-    target_ref = cut_sha if partial_batch else integration_ref
+    target_ref = cut_sha if (partial_batch and cut_sha) else integration_ref
     effective_commit_shas = resolve_effective_commit_shas(commit_shas, raw_commit_shas, already_replayed_shas, commit_shas_count)
-    staging_integration_ref = resolve_staging_integration_ref(
-        run_git, main_sha, target_ref, initial_verified=initial_verified, prepared_verified=verified_integrated,
-        commit_shas=effective_commit_shas, commit_shas_count=commit_shas_count, already_replayed_shas=already_replayed_shas,
-        isolated_unverified=isolated_unverified, unverified_integrated=unverified_integrated)
     remaining_isolated = filter_remaining_isolated(isolated_unverified, verified_integrated)
-    init_kwargs: Dict[str, Any] = {"integration_ref": staging_integration_ref, "has_unverified": bool(unverified_integrated or remaining_isolated)}
+    remaining_unverified = filter_remaining_isolated(unverified_integrated, verified_integrated)
+    staging_integration_ref = resolve_staging_integration_ref(
+        run_git, main_sha, target_ref, prepared_verified=verified_integrated,
+        commit_shas=effective_commit_shas, commit_shas_count=commit_shas_count, already_replayed_shas=already_replayed_shas,
+        isolated_unverified=remaining_isolated, unverified_integrated=remaining_unverified)
+    init_kwargs: Dict[str, Any] = {"integration_ref": staging_integration_ref, "has_unverified": bool(remaining_unverified or remaining_isolated)}
     try:
         if "convergence_ref" in inspect.signature(initialize_staging_branch_fn).parameters:
             init_kwargs["convergence_ref"] = integration_ref

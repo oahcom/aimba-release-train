@@ -295,7 +295,6 @@ def resolve_staging_integration_ref(
     main_sha: str,
     target_ref: Optional[str],
     *,
-    initial_verified: Sequence[Dict[str, Any]] = (),
     prepared_verified: Sequence[Dict[str, Any]],
     commit_shas: Optional[Sequence[str]] = None,
     commit_shas_count: Optional[int] = None,
@@ -304,12 +303,15 @@ def resolve_staging_integration_ref(
     unverified_integrated: Sequence[Any],
     bridge_state: Optional[Dict[str, Any]] = None,
 ) -> Optional[str]:
-    """Return target_ref for fast-forward staging init only when prepared SHA sequence matches audited commit_shas."""
-    expected_shas = (
-        [str(sha or "").strip() for sha in commit_shas]
-        if commit_shas is not None
-        else [_commit_sha_of(item) for item in initial_verified]
-    )
+    """Return target_ref for fast-forward staging init only when prepared SHA sequence matches audited commit_shas.
+
+    Fail-Closed: without the audited ``commit_shas`` there is no bridge (no fallback to pre-promotion evidence).
+    """
+    if commit_shas is None:
+        if bridge_state is not None:
+            bridge_state["skipped_bridge"] = True
+        return None
+    expected_shas = [str(sha or "").strip() for sha in commit_shas]
     prepared_shas = [_commit_sha_of(item) for item in prepared_verified]
     effective_count = len(expected_shas) if commit_shas_count is None else commit_shas_count
     remaining_isolated = filter_remaining_isolated(isolated_unverified, prepared_verified)

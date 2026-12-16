@@ -19,7 +19,11 @@ from scripts.ci.release_train_integration import (
     _is_clean_main_convergence_merge,
     initialize_staging_branch,
 )
-from scripts.ci.release_train_selection_replay import _find_already_replayed_shas
+from scripts.ci.release_train_selection import _initialize_and_top_up_staging_branch
+from scripts.ci.release_train_selection_replay import (
+    _find_already_replayed_shas,
+    _resolve_unverified_isolation,
+)
 
 REL_BRANCH = "release/2026-12-17"
 REL_REF = f"refs/heads/{REL_BRANCH}"
@@ -140,7 +144,6 @@ class DagBridgeAfterPromotionRealGitTests(unittest.TestCase):
 
     def _resolve(self, **overrides: Any) -> Optional[str]:
         kwargs: Dict[str, Any] = {
-            "initial_verified": self.verified,
             "prepared_verified": self.prepared,
             "commit_shas": self.commit_shas,
             "commit_shas_count": len(self.commit_shas),
@@ -220,7 +223,7 @@ class DagBridgeAfterPromotionRealGitTests(unittest.TestCase):
         self.assertNotEqual(ancestry.returncode, 0)
         self.assertIsNone(resolve_staging_integration_ref(
             self.repo.run_git, new_main, REL_REF,
-            initial_verified=self.verified, prepared_verified=self.prepared,
+            prepared_verified=self.prepared,
             commit_shas=self.commit_shas, commit_shas_count=len(self.commit_shas),
             already_replayed_shas=self.already, isolated_unverified=self.isolated,
             unverified_integrated=[],
@@ -255,6 +258,75 @@ class DagBridgeAfterPromotionRealGitTests(unittest.TestCase):
         self.assertEqual(batch_state.get("deferred_attested_commits"), [self.repo.attestor])
         self.assertTrue(any(e.get("reason") == "deferred_orphan_attested_commit" for e in ejected))
         self.assertIsNone(self._resolve(prepared_verified=bundled))
+
+    def test_bridge_fail_closed_without_commit_shas(self) -> None:
+        bridge_state: Dict[str, Any] = {}
+        self.assertIsNone(self._resolve(commit_shas=None, bridge_state=bridge_state))
+        self.assertTrue(bridge_state["skipped_bridge"])
+
+    def test_real_unverified_integrated_shape_bridges_after_promotion(self) -> None:
+        """The production shape: unverified_integrated still holds bare #0 after isolation."""
+        ejected: List[Dict[str, Any]] = []
+        batch_state: Dict[str, Any] = {}
+        kept, isolated, partial_batch = _resolve_unverified_isolation(
+            self.verified, [dict(self.isolated[0])],
+            isolate_unverified=True, get_pr_meta=lambda _n: None,
+            ejected=ejected, partial_batch=False, batch_state=batch_state,
+            has_candidate_prs=True,
+        )
+        unverified_integrated = [dict(self.isolated[0])]
+        self.assertTrue(partial_batch)
+        self.assertEqual([_sha_of(i) for i in kept], [self.repo.attestor])
+        self.assertEqual([_sha_of(i) for i in isolated], [self.repo.zero])
+        self.assertEqual([_sha_of(i) for i in unverified_integrated], [self.repo.zero])
+        self.assertEqual(filter_remaining_isolated(isolated, self.prepared), [])
+        self.assertEqual(filter_remaining_isolated(unverified_integrated, self.prepared), [])
+
+        all_commits_before = int(self.repo.git("rev-list", "--all", "--count"))
+        head, replayed, replay_ejections = _initialize_and_top_up_staging_branch(
+            object(), self.work, self.main, REL_BRANCH, "verify-real-shape", REL_REF,
+            cut_sha=None, partial_batch=partial_batch, raw_commit_shas=self.raw,
+            already_replayed_shas=self.already, commit_shas=self.commit_shas,
+            commit_shas_count=len(self.commit_shas), verified_integrated=kept,
+            unverified_integrated=unverified_integrated, isolated_unverified=isolated,
+            effective_max=300, isolate_unverified=True, ejected=ejected, batch_state=batch_state,
+            run_audit_fn=lambda shas: ([], []),
+            initialize_staging_branch_fn=initialize_staging_branch,
+            eject_replay_failures_fn=lambda *_a, **_kw: None, lock_file=None,
+        )
+
+        self.assertEqual(replay_ejections, [])
+        self.assertEqual(head, self.repo.release_tip)
+        self.assertEqual([_sha_of(i) for i in replayed], self.commit_shas)
+        self.assertEqual(self.repo.git("rev-parse", "refs/heads/verify-real-shape"), self.repo.release_tip)
+        self.assertEqual(int(self.repo.git("rev-list", "--all", "--count")), all_commits_before)
+
+    def test_bridge_fail_closed_when_other_unverified_remains(self) -> None:
+        other = {"commit": {"sha": "d" * 40}, "pr_number": 5002, "reason": "missing review evidence"}
+        self.assertEqual(
+            filter_remaining_isolated([self.isolated[0], other], self.prepared),
+            [other],
+        )
+        self.assertIsNone(self._resolve(unverified_integrated=[other]))
+
+        captured: Dict[str, Any] = {}
+
+        def init_fn(staging_branch: str, main_sha_arg: str, verified: Any, run_git: Any, **kwargs: Any) -> Any:
+            captured.update(kwargs)
+            return main_sha_arg, [], []
+
+        _initialize_and_top_up_staging_branch(
+            object(), self.work, self.main, REL_BRANCH, "verify-other-unverified", REL_REF,
+            cut_sha=None, partial_batch=True, raw_commit_shas=self.raw,
+            already_replayed_shas=self.already, commit_shas=self.commit_shas,
+            commit_shas_count=len(self.commit_shas), verified_integrated=self.verified,
+            unverified_integrated=[dict(self.isolated[0]), other], isolated_unverified=[dict(self.isolated[0])],
+            effective_max=300, isolate_unverified=True, ejected=[], batch_state={},
+            run_audit_fn=lambda shas: ([], []), initialize_staging_branch_fn=init_fn,
+            eject_replay_failures_fn=lambda *_a, **_kw: None, lock_file=None,
+        )
+        self.assertIsNone(captured["integration_ref"])
+        self.assertTrue(captured["has_unverified"])
 
 
 if __name__ == "__main__":
