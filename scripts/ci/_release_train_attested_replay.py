@@ -10,9 +10,10 @@ sys.modules.setdefault("scripts.ci._release_train_attested_replay", sys.modules[
 try:
     from scripts.ci._release_train_attestation_helpers import (
         _collect_verified_attestors,
+        _match_verified_attestor,
         _promote_attested_blocked_records,
     )
-    from scripts.ci.release_train_common import is_positive_int
+    from scripts.ci.release_train_common import is_hex40, is_positive_int
     from scripts.ci.release_train_convergence import (
         bundle_attested_convergence_pairs,
         enforce_replayed_pair_atomicity,
@@ -20,9 +21,10 @@ try:
 except ImportError:  # pragma: no cover
     from _release_train_attestation_helpers import (  # type: ignore[no-redef]
         _collect_verified_attestors,
+        _match_verified_attestor,
         _promote_attested_blocked_records,
     )
-    from release_train_common import is_positive_int  # type: ignore[no-redef]
+    from release_train_common import is_hex40, is_positive_int  # type: ignore[no-redef]
     from release_train_convergence import (  # type: ignore[no-redef]
         bundle_attested_convergence_pairs,
         enforce_replayed_pair_atomicity,
@@ -78,6 +80,48 @@ def _scan_tail_verified(
     return extra_verified
 
 
+def _is_bare_isolated_record(item: Any) -> bool:
+    """PR-less isolated record with no PR metadata and no failed metadata validation."""
+    if not isinstance(item, Mapping):
+        return False
+    return (
+        item.get("pr_number") is None
+        and item.get("pr_meta") is None
+        and not item.get("metadata_validation_error")
+    )
+
+
+def _promote_bare_attested_ancestors(
+    bare_records: Sequence[Dict[str, Any]],
+    attestors: Sequence[Tuple[int, str, frozenset[str]]],
+    *,
+    repo_dir: str,
+    append_verified_via_fn: Callable[[Dict[str, Any], str], None],
+) -> List[Dict[str, Any]]:
+    """Promote bare isolated commits only when a verified merged attestor strictly descends from them.
+
+    Bare records carry no PR metadata, so the PR hard-label gate never applies to them (and is not
+    called here). Non-bare records keep going through ``_promote_attested_blocked_records`` unchanged.
+    """
+    if not (bare_records and attestors):
+        return []
+    promoted: List[Dict[str, Any]] = []
+    for rec in bare_records:
+        commit = rec.get("commit")
+        b_sha = str(commit.get("sha") or "").strip() if isinstance(commit, Mapping) else ""
+        if not is_hex40(b_sha):
+            continue
+        matched_pr = _match_verified_attestor(b_sha, attestors, repo_dir)
+        if matched_pr is None:
+            continue
+        upgraded = dict(rec)
+        upgraded.pop("reason", None)
+        append_verified_via_fn(upgraded, "retroactive_pr_attestation")
+        upgraded["attested_by_pr"] = matched_pr
+        promoted.append(upgraded)
+    return promoted
+
+
 def _promote_isolated_attested_ancestors(
     verified_integrated: Sequence[Dict[str, Any]],
     extra_verified: Sequence[Dict[str, Any]],
@@ -89,19 +133,24 @@ def _promote_isolated_attested_ancestors(
     if not (isolated_unverified and (verified_integrated or extra_verified) and repo_dir):
         return list(verified_integrated)
     attestors = _collect_verified_attestors([*verified_integrated, *extra_verified], repo_dir=repo_dir)
-    promoted_a = _promote_attested_blocked_records(
-        [dict(item) for item in isolated_unverified],
-        attestors,
-        repo_dir=repo_dir,
-        append_verified_via_fn=_append_verified_via,
-    )
+    isolated = [dict(item) for item in isolated_unverified]
+    bare = [item for item in isolated if _is_bare_isolated_record(item)]
+    pr_backed = [item for item in isolated if not _is_bare_isolated_record(item)]
+    promoted_a = [
+        *_promote_bare_attested_ancestors(
+            bare, attestors, repo_dir=repo_dir, append_verified_via_fn=_append_verified_via,
+        ),
+        *_promote_attested_blocked_records(
+            pr_backed, attestors, repo_dir=repo_dir, append_verified_via_fn=_append_verified_via,
+        ),
+    ]
     if not promoted_a:
         return list(verified_integrated)
-    promoted_shas = {_commit_sha_of(item) for item in promoted_a}
-    ejected[:] = [e for e in ejected if str(e.get("commit") or "") not in promoted_shas]
-    sha_order = {s: idx for idx, s in enumerate(raw_commit_shas)}
+    promoted_shas = {_commit_sha_of(item).strip().lower() for item in promoted_a}
+    ejected[:] = [e for e in ejected if str(e.get("commit") or "").strip().lower() not in promoted_shas]
+    sha_order = {str(s).strip().lower(): idx for idx, s in enumerate(raw_commit_shas)}
     merged = [*verified_integrated, *promoted_a]
-    merged.sort(key=lambda item: sha_order.get(_commit_sha_of(item), len(sha_order)))
+    merged.sort(key=lambda item: sha_order.get(_commit_sha_of(item).strip().lower(), len(sha_order)))
     return merged
 
 
