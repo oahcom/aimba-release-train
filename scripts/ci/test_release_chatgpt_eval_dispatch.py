@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import os
 import sys
+import shutil
+import subprocess
 import tempfile
 import unittest
 from contextlib import ExitStack
@@ -700,6 +702,90 @@ class TestIssue46FailClosedHardening(unittest.TestCase):
                 os.utime(md_path, None)
                 json_path.write_text("{bad-json", encoding="utf-8")
                 self.assertEqual(disp._verify_baseline_digest({"AIMBA_EXPECTED_MAIN_SHA": sha}), 0)
+
+
+class TestSnapshotOwnerVerdictImportRegression(unittest.TestCase):
+    def test_snapshot_launch_resolves_owner_verdict_after_snapshot_unreadable(self) -> None:
+        """Real subprocess regression matching run_from_main turbo snapshot launch.
+
+        Copies scripts/ci into <tmp>/main-scripts-snapshots/<sha>/scripts/ci,
+        imports chatgpt_eval_dispatch.py with cwd=/tmp and clean env (no PYTHONPATH),
+        then chmods main-scripts-snapshots to 0000 to mirror _drop_privs() to so-mcp
+        losing traversal on 0700 root:root snapshot directories.
+        """
+        repo_ci = Path(__file__).resolve().parent
+        with tempfile.TemporaryDirectory() as td:
+            snap_parent = Path(td) / "main-scripts-snapshots"
+            snap_ci = snap_parent / ("a" * 40) / "scripts" / "ci"
+            shutil.copytree(repo_ci, snap_ci)
+            probe_code = f"""
+import importlib.util
+import os
+import sys
+
+snap_parent = {str(snap_parent)!r}
+snap_ci = {str(snap_ci)!r}
+dispatch_path = os.path.join(snap_ci, "chatgpt_eval_dispatch.py")
+sys.path.insert(0, snap_ci)
+spec = importlib.util.spec_from_file_location("chatgpt_eval_dispatch", dispatch_path)
+mod = importlib.util.module_from_spec(spec)
+sys.modules["chatgpt_eval_dispatch"] = mod
+spec.loader.exec_module(mod)
+mod._preload_ci_modules_before_drop_privs()
+
+os.chmod(snap_parent, 0o000)
+try:
+    assert "owner_verdict" in sys.modules, "owner_verdict not preloaded"
+    assert "scripts.ci.owner_verdict" in sys.modules, "scripts.ci.owner_verdict alias missing"
+    assert sys.modules["owner_verdict"] is sys.modules["scripts.ci.owner_verdict"]
+    import release_train_receipt_ledger as ledger
+    import release_train_common as common
+    assert common._ra.VERDICT_APPROVE == "APPROVE"
+    sha = "a" * 40
+    sid = "11111111-2222-3333-4444-555555555555"
+    prompt = f"Role: Owner K\\nrelease_sha: {{sha}}\\nAIMBA_RELEASE_APPROVAL:"
+    reply = (
+        "AIMBA_RELEASE_APPROVAL:\\n"
+        "owner: K\\n"
+        f"release_sha: {{sha}}\\n"
+        f"session_id: {{sid}}\\n"
+        "verdict: APPROVE\\n"
+        "rejected_prs: none\\n"
+        "summary: Verified snapshot import after privilege drop.\\n"
+    )
+    reason = ledger.detect_transient_gemini_bridge_reply(reply, prompt=prompt, expected_session_id=sid)
+    assert reason is None, f"unexpected transient reason: {{reason!r}}"
+finally:
+    os.chmod(snap_parent, 0o700)
+print("SNAPSHOT_IMPORT_OK")
+"""
+            clean_env = {"PATH": os.environ.get("PATH", ""), "HOME": td}
+            proc = subprocess.run(
+                [sys.executable, "-I", "-c", probe_code],
+                cwd="/tmp",
+                env=clean_env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"snapshot import regression failed (rc={proc.returncode})\nstdout={proc.stdout}\nstderr={proc.stderr}",
+            )
+            self.assertIn("SNAPSHOT_IMPORT_OK", proc.stdout)
+
+    def test_main_preloads_ci_modules_before_drop_privs(self) -> None:
+        order: list[str] = []
+        with (
+            mock.patch.object(disp, "_verify_baseline_digest", return_value=0),
+            mock.patch.object(disp, "_preload_ci_modules_before_drop_privs", side_effect=lambda: order.append("preload")),
+            mock.patch.object(disp, "_drop_privs", side_effect=lambda: (order.append("drop"), (_ for _ in ()).throw(SystemExit(0)))),
+            mock.patch.object(sys, "stdin", SimpleNamespace(read=lambda: "prompt")),
+        ):
+            with self.assertRaises(SystemExit):
+                disp.main()
+        self.assertEqual(order, ["preload", "drop"])
 
 
 if __name__ == "__main__":
