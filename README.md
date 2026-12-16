@@ -6,7 +6,8 @@ Standalone release train orchestration, integration evidence audit, and Owner ap
 - `scripts/ci/gh_transient_retry.py` — bounded transient retry, symlink-safe atomic staging clone, and paginated REST fallback helpers
 - `scripts/ci/release_train.py` — main release train orchestrator
 - `scripts/ci/release_train_integration.py` — integration diagnostics & evidence checks
-- `scripts/ci/release_train_integration_evidence.py` — integration evidence contract verifier
+- `scripts/ci/release_train_evidence.py` — review & integration evidence schema, strict verdict parser & verifier
+- `scripts/ci/release_train_receipt_ledger.py` — HA Gemini bridge dispatch & immutable receipt ledger
 - `scripts/ci/release_train_phase2.py` — phase-2 promotion logic
 - `scripts/ci/release_approval.py` — ChatGPT Owner A-I approval dispatch & parsing
 - `scripts/ci/release_train_status.py` — status file schema & atomic updates

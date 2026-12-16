@@ -7,17 +7,18 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 from scripts.ci import pr_preflight_cli as preflight
-from scripts.ci import release_approval as ra
-from scripts.ci import release_approval_roster as roster
+from scripts.ci import owner_verdict as ra
+from scripts.ci import owner_scope_roster as roster
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 class TestGovernanceAndPreflight(unittest.TestCase):
     def setUp(self) -> None:
-        self.config = ra.load_release_owners()
+        self.config = roster.load_release_owners()
 
     def test_req1_missing_coverage_filled_and_owner_j_added(self) -> None:
         paths = [
@@ -35,7 +36,7 @@ class TestGovernanceAndPreflight(unittest.TestCase):
         ]
         self.assertEqual(roster.find_orphan_paths(paths, self.config), [])
         roster.assert_no_orphan_paths(paths, self.config)
-        impacted, chief = ra.resolve_impacted_owners(paths, self.config)
+        impacted, chief = roster.resolve_impacted_owners(paths, self.config)
         self.assertEqual(chief, "A")
         self.assertIn("I", impacted)
         self.assertIn("J", impacted)
@@ -53,7 +54,7 @@ class TestGovernanceAndPreflight(unittest.TestCase):
             roster.assert_no_orphan_paths(["unmapped-dir/mystery.py"], self.config, strict=False),
             ["unmapped-dir/mystery.py"],
         )
-        impacted, chief = ra.resolve_impacted_owners(["unmapped-dir/mystery.txt"], self.config)
+        impacted, chief = roster.resolve_impacted_owners(["unmapped-dir/mystery.txt"], self.config)
         self.assertEqual(impacted, [])
         self.assertEqual(chief, "A")
 
@@ -181,30 +182,29 @@ class TestGovernanceAndPreflight(unittest.TestCase):
 
     def test_07_prefix_boundary_and_v2_schema_validation_fail_closed(self) -> None:
         # Exact README paths in root_files must NOT match colliding filenames
-        orphans = ra.find_orphan_paths(["docs/en/README.md.backup", "docs/README.md-unowned.py"], self.config)
+        orphans = roster.find_orphan_paths(["docs/en/README.md.backup", "docs/README.md-unowned.py"], self.config)
         self.assertEqual(orphans, ["docs/README.md-unowned.py", "docs/en/README.md.backup"])
         # v2 schema validation must reject missing Owner J/K or bad schema_version
         bad_v2 = {"schema_version": 2, "chief_owner": "A", "owners": {"A": {"path_prefixes": ["docs/"]}}}
         with self.assertRaises(ValueError):
-            ra._validate_release_owners_config(bad_v2, "test")
+            roster._validate_release_owners_config(bad_v2, "test")
         bad_ver = {"schema_version": 99, "chief_owner": "A", "owners": {"A": {}}}
         with self.assertRaises(ValueError):
-            ra._validate_release_owners_config(bad_ver, "test")
+            roster._validate_release_owners_config(bad_ver, "test")
         # Production build_round_owner_prompt must plumb base_sha + slim_prompt=True
-        from scripts.ci.release_train_owner_gate_collectors import OwnerGateRoundContext, build_round_owner_prompt
+        from scripts.ci.pr_owner_gate import OwnerGateRoundContext, build_round_owner_prompt
         captured: dict = {}
-        class _DummyRA:
-            @staticmethod
-            def build_owner_review_prompt(*args, **kwargs):
-                captured.update(kwargs)
-                return "ok"
+        def _fake_build(*args, **kwargs):
+            captured.update(kwargs)
+            return "ok"
         ctx = OwnerGateRoundContext(
             tmpdir=REPO_ROOT, main_sha="1" * 40, staging_branch="release/staging", last_good_sha="2" * 40,
             round_num=1, owners_cfg=self.config, accepted=[1], integrated_pr_nums=[],
             changed_files=["README.md"], diff_summary="", impacted_module_owners=["K"],
             chief_owner="A", baseline_only=False, partial_batch=False, source_release_branch=None,
         )
-        build_round_owner_prompt(ctx, "K", ra_mod=_DummyRA)
+        with mock.patch("scripts.ci.pr_owner_gate.build_owner_review_prompt", side_effect=_fake_build):
+            build_round_owner_prompt(ctx, "K")
         self.assertEqual(captured.get("base_sha"), "1" * 40)
         self.assertTrue(captured.get("slim_prompt"))
 

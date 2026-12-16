@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import unittest
+from scripts.ci import owner_gate_state as ogs
 
 
 class ReleaseTrainApprovalDiagnosticsTests(unittest.TestCase):
@@ -12,7 +13,7 @@ class ReleaseTrainApprovalDiagnosticsTests(unittest.TestCase):
         import sqlite3
         import tempfile
         from pathlib import Path
-        import release_approval as ra_mod
+        import owner_verdict as ra_mod
         from release_train import verify_owner_session_in_sqlite
 
         sha = "b" * 40
@@ -122,7 +123,7 @@ class ReleaseTrainApprovalDiagnosticsTests(unittest.TestCase):
             self.assertIn("exactly 1", msg2)
 
     def test_strip_markdown_code_delegates_to_release_approval(self) -> None:
-        from scripts.ci import release_approval as ra
+        from scripts.ci import owner_verdict as ra
         from scripts.ci import release_train as rt
 
         sample = "> quoted\nlazy line\n\n<!-- hidden -->\n```text\nverdict: REJECT\n```\nVerdict: APPROVE\n"
@@ -135,7 +136,7 @@ class ReleaseTrainApprovalDiagnosticsTests(unittest.TestCase):
         import subprocess
         import tempfile
         from unittest import mock
-        from scripts.ci import release_approval as ra
+        from scripts.ci import owner_verdict as ra
         from scripts.ci import release_train as rt
 
         with tempfile.TemporaryDirectory() as td:
@@ -218,7 +219,7 @@ class ReleaseTrainApprovalDiagnosticsTests(unittest.TestCase):
                 mock.patch.object(rt, "load_required_checks", return_value=("rust-workspace-test",)),
                 mock.patch.object(rt, "_verify_baseline_digest", return_value=0),
                 mock.patch.object(
-                    rt.ra,
+                    ogs,
                     "dispatch_chatgpt_owner_eval_with_session",
                     return_value=("No approval block here", "11111111-1111-4111-8111-111111111111"),
                 ),

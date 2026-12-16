@@ -156,7 +156,7 @@ class AuditAndReplayIntegrationBranchBareGitTest(unittest.TestCase):
             if verify_side_effect is not None
             else {"return_value": (True, "ok", "exact")}
         )
-        with mock.patch("release_train_integration_evidence.verify_rebased_review_evidence", **patch_kwargs):
+        with mock.patch("release_train_evidence.verify_rebased_review_evidence", **patch_kwargs):
             return audit_and_replay_integration_branch(
                 gh,
                 "oahcom/AiMemoryBrainArchitecture",

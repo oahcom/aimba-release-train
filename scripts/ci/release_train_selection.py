@@ -23,8 +23,7 @@ from release_train_common import (
     parse_required_checks_json,
     read_origin_main_required_checks_raw,
 )
-from release_train_evidence import verify_review_evidence
-from release_train_evidence_schema import resolve_selection_commit_timestamp
+from release_train_evidence import resolve_selection_commit_timestamp, verify_review_evidence
 from release_train_issue_close import make_github_issue_verifier, verify_pr_issue_binding
 from release_train_integration import (
     IntegrationAuditBlockedError,
@@ -43,6 +42,7 @@ from release_train_selection_replay import (
     _top_up_replayed_slots,
     _verify_integrated_pr_evidence,
     _verify_partial_batch_boundary,
+    prepare_staging_attested_batch, rollback_unpaired_replayed_commits,
 )
 from _release_train_integrated_conflict_guard import invoke_eject_replay_failures
 
@@ -405,13 +405,13 @@ def _initialize_and_top_up_staging_branch(
     initialize_staging_branch_fn: Callable[..., Any], eject_replay_failures_fn: Callable[..., Any], lock_file: Any = None,
 ) -> Tuple[str, List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Initialize staging branch from verified integrated commits, top up slots on replay ejections, and eject failures."""
+    verified_integrated = prepare_staging_attested_batch(verified_integrated, raw_commit_shas, already_replayed_shas, run_audit_fn, ejected, batch_state, isolated_unverified=isolated_unverified, repo_dir=tmpdir)
     run_git = lambda args: subprocess.run(["git", *args], cwd=tmpdir, capture_output=True, text=True, timeout=120)
     target_ref = cut_sha if partial_batch else integration_ref
     can_bridge_replayed = _can_bridge_already_replayed_commits(
         run_git, main_sha, target_ref,
         already_replayed_shas=already_replayed_shas, verified_count=len(verified_integrated),
-        commit_shas_count=commit_shas_count, isolated_unverified=isolated_unverified,
-        unverified_integrated=unverified_integrated,
+        commit_shas_count=commit_shas_count, isolated_unverified=isolated_unverified, unverified_integrated=unverified_integrated,
     )
     skipped_bridge = len(verified_integrated) < commit_shas_count or (bool(already_replayed_shas) and not can_bridge_replayed)
     staging_integration_ref = None if (skipped_bridge or bool(isolated_unverified)) else target_ref
@@ -424,6 +424,7 @@ def _initialize_and_top_up_staging_branch(
     integration_base_sha, replayed_integrated, replay_ejections = initialize_staging_branch_fn(
         staging_branch, main_sha, verified_integrated, run_git, **init_kwargs,
     )
+    integration_base_sha, replayed_integrated, replay_ejections = rollback_unpaired_replayed_commits(staging_branch, main_sha, integration_base_sha, replayed_integrated, replay_ejections, initialize_staging_branch_fn, run_git, init_kwargs)
     if effective_max > 0 and replay_ejections and len(replayed_integrated) < effective_max:
         new_head = _top_up_replayed_slots(
             gh, tmpdir, raw_commit_shas, already_replayed_shas, commit_shas_count,
@@ -431,6 +432,8 @@ def _initialize_and_top_up_staging_branch(
             effective_max=effective_max, convergence_ref=integration_ref,
             run_audit_fn=run_audit_fn, run_git=run_git, batch_state=batch_state,
             isolate_unverified=isolate_unverified, ejected=ejected,
+            staging_branch=staging_branch, main_sha=main_sha,
+            initialize_staging_branch_fn=initialize_staging_branch_fn, init_kwargs=init_kwargs,
         )
         if new_head:
             integration_base_sha = new_head

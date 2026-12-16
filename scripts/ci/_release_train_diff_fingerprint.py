@@ -697,7 +697,7 @@ def evaluate_passed_receipt_inheritance(
         pr_number=int(pr["number"]),
     )
     if inh_state == "unknown":
-        from scripts.ci._release_train_owner_gate_state import PRGateAction
+        from scripts.ci.owner_gate_state import PRGateAction
         print(f"[owner-gate] WARNING: PR #{int(pr['number'])} diff fingerprint verification unknown: {inh_reason}", file=sys.stderr)
         return False, PRGateAction(
             pr_number=int(pr["number"]), head_sha=head_sha, action="git_fingerprint_unknown",
@@ -769,8 +769,7 @@ def parse_trusted_receipts(
     trusted_logins: frozenset[str],
 ) -> list[Any]:
     """Parse trusted aimba-owner-gate HTML receipts (supporting optional `fp=<hex>`)."""
-    from scripts.ci._release_train_owner_gate_state import OwnerGateReceipt, _comment_author_login
-    from scripts.ci._release_train_pr_owner_gate_gh import strip_markdown_non_prose
+    from scripts.ci.owner_gate_state import OwnerGateReceipt, _comment_author_login, strip_markdown_non_prose
 
     receipts: list[OwnerGateReceipt] = []
     for idx, comment in enumerate(comments):

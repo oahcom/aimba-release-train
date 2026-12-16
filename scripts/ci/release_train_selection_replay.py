@@ -6,7 +6,7 @@ import subprocess
 import sys
 from datetime import date
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 _CI_DIR = str(Path(__file__).resolve().parent)
 if _CI_DIR not in sys.path:
@@ -15,8 +15,17 @@ if _CI_DIR not in sys.path:
 sys.modules.setdefault("release_train_selection_replay", sys.modules[__name__])
 sys.modules.setdefault("scripts.ci.release_train_selection_replay", sys.modules[__name__])
 
+try:
+    from scripts.ci.release_train_common import is_positive_int
+    from scripts.ci._release_train_attested_replay import _can_bridge_already_replayed_commits, prepare_staging_attested_batch, rollback_unpaired_replayed_commits
+except ImportError:  # pragma: no cover
+    from release_train_common import is_positive_int  # type: ignore[no-redef]
+    from _release_train_attested_replay import _can_bridge_already_replayed_commits, prepare_staging_attested_batch, rollback_unpaired_replayed_commits  # type: ignore[no-redef]
+
+
+
 from release_train_common import IntegrationLookupCache, extract_pr_comment_bodies
-from release_train_evidence_schema import normalize_timestamp_field
+from release_train_evidence import normalize_timestamp_field
 from release_train_issue_close import (
     _parse_closing_issue_refs,
     make_github_issue_verifier,
@@ -283,7 +292,7 @@ def _verify_integrated_pr_evidence(
     )
     if not issue_ok:
         return False, issue_reason
-    from release_train_integration_evidence import verify_rebased_review_evidence
+    from release_train_evidence import verify_rebased_review_evidence
 
     verified_marker_out: Dict[str, Any] = {}
     evidence_ok, evidence_reason, _verified_via = verify_rebased_review_evidence(
@@ -447,7 +456,7 @@ def _build_top_up_ejection_entry(uitem: Dict[str, Any]) -> Tuple[Dict[str, Any],
         commit_obj.get("sha") if isinstance(commit_obj, dict) else commit_obj
     ) or ""
     pr_num = uitem.get("pr_number")
-    valid_pr_num = isinstance(pr_num, int) and not isinstance(pr_num, bool) and pr_num > 0
+    valid_pr_num = is_positive_int(pr_num)
     entry = {
         "number": pr_num if valid_pr_num else 0,
         "commit": str(raw_csha),
@@ -508,21 +517,38 @@ def _top_up_replayed_slots(
     batch_state: Optional[Dict[str, Any]],
     isolate_unverified: bool = False,
     ejected: Optional[List[Dict[str, Any]]] = None,
+    staging_branch: Optional[str] = None,
+    main_sha: Optional[str] = None,
+    initialize_staging_branch_fn: Optional[Callable[..., Any]] = None,
+    init_kwargs: Optional[Mapping[str, Any]] = None,
 ) -> Optional[str]:
     """Keep scanning past replay/merge-tree failures so failed cherry-picks never consume max_commits slots."""
     from release_train_integration import replay_verified_commits
 
     pending = [sha for sha in raw_commit_shas if sha not in already_replayed_shas]
+    handled_shas = {
+        str((it.get("commit") or {}).get("sha") or "")
+        for it in replayed
+        if isinstance(it, dict)
+    } | {
+        str(ej.get("commit") or "")
+        for ej in replay_ejections
+        if isinstance(ej, dict)
+    }
+    handled_shas.discard("")
     cursor = initial_cursor
     added_any = False
     isolated_any = False
     while cursor < len(pending) and len(replayed) < effective_max:
         need = effective_max - len(replayed)
         next_end = min(len(pending), cursor + need)
-        chunk = pending[cursor:next_end]
-        if not chunk:
+        raw_chunk = pending[cursor:next_end]
+        if not raw_chunk:
             break
         cursor = next_end
+        chunk = [sha for sha in raw_chunk if sha not in handled_shas]
+        if not chunk:
+            continue
         more_verified, more_unverified = run_audit_fn(chunk)
         if _record_top_up_unverified(
             more_unverified,
@@ -531,16 +557,31 @@ def _top_up_replayed_slots(
             ejected=ejected,
         ):
             isolated_any = True
-        if not more_verified:
-            continue
-        more_replayed, more_ejected = replay_verified_commits(
-            more_verified, run_git, convergence_ref=convergence_ref, max_replayed=need,
-        )
+        if more_verified:
+            more_replayed, more_ejected = replay_verified_commits(
+                more_verified, run_git, convergence_ref=convergence_ref, max_replayed=need,
+            )
+        else:
+            more_replayed, more_ejected = [], []
         if more_replayed:
             replayed.extend(more_replayed)
             added_any = True
         if more_ejected:
             replay_ejections.extend(more_ejected)
+        if (
+            replay_ejections
+            and (more_unverified or more_replayed or more_ejected)
+            and staging_branch
+            and main_sha
+            and initialize_staging_branch_fn is not None
+        ):
+            rolled_base, rolled_replayed, _ = rollback_unpaired_replayed_commits(
+                staging_branch, main_sha, "", replayed, replay_ejections,
+                initialize_staging_branch_fn, run_git, init_kwargs or {},
+            )
+            if rolled_base:
+                replayed[:] = rolled_replayed
+                added_any = True
     _update_top_up_batch_state(
         batch_state,
         replayed_count=len(replayed),
@@ -553,32 +594,3 @@ def _top_up_replayed_slots(
     if getattr(head, "returncode", 1) != 0:
         raise RuntimeError("Could not resolve staging HEAD after replay top-up")
     return str(head.stdout).strip()
-
-
-def _can_bridge_already_replayed_commits(
-    run_git: Callable[[Sequence[str]], Any],
-    main_sha: str,
-    target_ref: Optional[str],
-    *,
-    already_replayed_shas: set[str],
-    verified_count: int,
-    commit_shas_count: int,
-    isolated_unverified: Sequence[Any],
-    unverified_integrated: Sequence[Any],
-) -> bool:
-    """Allow fast-forward staging bridge when main_sha is an ancestor of target_ref and all pending commits verified."""
-    if (
-        not already_replayed_shas
-        or not target_ref
-        or verified_count <= 0
-        or commit_shas_count <= 0
-        or verified_count != commit_shas_count
-        or isolated_unverified
-        or unverified_integrated
-    ):
-        return False
-    try:
-        ancestor = run_git(["merge-base", "--is-ancestor", main_sha, str(target_ref)])
-    except (OSError, subprocess.SubprocessError):
-        return False
-    return getattr(ancestor, "returncode", 1) == 0

@@ -12,9 +12,9 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from scripts.ci import _release_train_owner_gate_scan_priority as sp
-from scripts.ci import _release_train_pr_owner_gate_gh as gh_helpers
-from scripts.ci import release_train_pr_owner_gate as gate
+from scripts.ci import pr_owner_gate as sp
+from scripts.ci import owner_gate_state as gh_helpers
+from scripts.ci import pr_owner_gate as gate
 from scripts.ci import release_train_selection as sel
 
 REPO = "oahcom/AiMemoryBrainArchitecture"

@@ -27,7 +27,7 @@ from scripts.ci.release_train_issue_close import (
     extract_issue_numbers_from_text,
     fetch_pr_linked_issues,
 )
-from scripts.ci.release_train_owner_rejection import notify_rejected_integrated_prs
+from scripts.ci.owner_rejection import notify_rejected_integrated_prs
 
 
 class FakeBounceGH:

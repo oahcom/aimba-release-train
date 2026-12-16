@@ -35,7 +35,7 @@ from scripts.ci.release_train_git_utils import (
     managed_repo_lock,
 )
 from scripts.ci.release_train_github import build_github_git_env
-from scripts.ci.release_train_pr_owner_gate import resolve_trusted_logins
+from scripts.ci.owner_gate_state import resolve_trusted_logins
 from scripts.ci.release_train_selection import load_required_checks
 
 RELEASE_BRANCH_RE = re.compile(r"^release/(\d{4}-\d{2}-\d{2})$")
@@ -269,6 +269,26 @@ def build_conflict_resolution_prompt(ctx: ConflictContext) -> str:
     return "\n".join(parts)
 
 
+
+def build_revert_conflict_resolution_prompt(ctx: ConflictContext) -> str:
+    """Prompt for `git revert target_sha`: remove A while preserving downstream work."""
+    parts = [
+        "You are resolving conflicts produced by `git revert --no-commit target_sha`.",
+        f"Repository: {ctx.repo} | Release branch: {ctx.active_release_branch} | target_sha: {ctx.main_sha}",
+        "MANDATORY REVERT SEMANTICS:",
+        f"1. Revert target_sha {ctx.main_sha}: completely remove/undo every change introduced by ancestor A.",
+        "2. Preserve all valid downstream PR changes and later commits that are not part of target_sha.",
+        "3. Where the same lines conflict, choose content that excludes target_sha's contribution while retaining downstream intent.",
+        "4. Do not restore target_sha's feature/hotfix logic merely because it appears in the conflict context.",
+        '5. Output ONLY valid JSON: {"files": {"<relative_path>": "<full resolved file content>"}}.',
+        "6. Resolved files MUST contain ZERO Git conflict markers (<<<<<<<, =======, >>>>>>>).",
+        "\n### Target commit diff (the changes to remove)", ctx.main_hotfix_diff[:20000],
+        "\n### Conflicted files",
+    ]
+    for path, content in sorted(ctx.conflict_files.items()):
+        parts.append(f"--- FILE: {path} ---\n{content}")
+    return "\n".join(parts)
+
 def _extract_json_object(raw: str) -> dict[str, Any]:
     text = (raw or "").strip()
     fence = re.search(r"```(?:json)?\s*(\{.*\})\s*```", text, re.DOTALL)
@@ -283,13 +303,16 @@ def _extract_json_object(raw: str) -> dict[str, Any]:
     return parsed
 
 
-def default_ai_conflict_resolver(ctx: ConflictContext, *, eval_cmd: str, timeout_seconds: int = 600) -> dict[str, str]:
+def default_ai_conflict_resolver(
+    ctx: ConflictContext, *, eval_cmd: str, timeout_seconds: int = 600,
+    prompt_builder_fn: Callable[[ConflictContext], str] = build_conflict_resolution_prompt,
+) -> dict[str, str]:
     if not (eval_cmd or "").strip():
         raise RuntimeError("eval_cmd is not configured for AI conflict resolution")
     proc_env = dict(os.environ)
     proc_env["AIMBA_EXPECTED_MAIN_SHA"] = ctx.main_sha.strip().lower()
     proc = subprocess.run(
-        shlex.split(eval_cmd), input=build_conflict_resolution_prompt(ctx),
+        shlex.split(eval_cmd), input=prompt_builder_fn(ctx),
         capture_output=True, text=True, timeout=timeout_seconds, check=False, env=proc_env,
     )
     if proc.returncode != 0:
@@ -297,11 +320,31 @@ def default_ai_conflict_resolver(ctx: ConflictContext, *, eval_cmd: str, timeout
     return {str(k): str(v) for k, v in _extract_json_object(proc.stdout)["files"].items()}
 
 
+def _validate_safe_conflict_paths(root: Path, conflict_paths: Sequence[str]) -> tuple[str, str]:
+    """Fail-closed check rejecting absolute, traversal, symlink, or escaping conflict paths."""
+    for rel in conflict_paths:
+        rel_path = Path(rel)
+        if rel_path.is_absolute() or ".." in rel_path.parts:
+            return "unsafe_conflict_path", f"conflict path escapes worktree: {rel!r}"
+        unresolved = root / rel_path
+        if unresolved.is_symlink():
+            return "unsupported_conflict_file", f"symlink conflict file: {rel}"
+        try:
+            unresolved.resolve().relative_to(root)
+        except ValueError:
+            return "unsafe_conflict_path", f"conflict path escapes worktree: {rel!r}"
+    return "", ""
+
+
 def _collect_safe_conflict_files(
     wt_dir: Path, conflict_paths: Sequence[str], *, max_chars: int = MAX_CONFLICT_FILE_CHARS,
 ) -> tuple[dict[str, str] | None, str, str]:
     """Fail-closed preflight for conflicts. Returns (files_map, error_action, detail)."""
-    ls_u = _run_git(["ls-files", "-u", "--", *conflict_paths], cwd=wt_dir)
+    root = wt_dir.resolve()
+    err_action, err_detail = _validate_safe_conflict_paths(root, conflict_paths)
+    if err_action:
+        return None, err_action, err_detail
+    ls_u = _run_git(["ls-files", "-u", "--", *conflict_paths], cwd=root)
     if ls_u.returncode != 0:
         return None, "unsupported_conflict_type", f"git ls-files -u failed: {ls_u.stderr.strip()[:200]}"
     stages_by_path: dict[str, dict[str, str]] = {}
