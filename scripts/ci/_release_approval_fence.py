@@ -108,6 +108,7 @@ def strip_approval_wrapper_tags(
 class _TrailingFenceMatch:
     start_pos: int
     inner: str
+    prior_fenced_inners: tuple[str, ...] = ()
 
     def start(self) -> int:
         return self.start_pos
@@ -153,6 +154,18 @@ def _extract_trailing_fence_inner(trimmed: str, next_start: int, close_start: in
     return trimmed[next_start:inner_end]
 
 
+def _extract_fenced_approval_inner(
+    trimmed: str, open_line: str, next_start: int, close_start: int, close_end: int
+) -> str | None:
+    if not _OPEN_FENCE_LINE_RE.match(open_line) or not _CLOSE_FENCE_LINE_RE.match(trimmed[close_start:close_end]):
+        return None
+    raw_inner = _extract_trailing_fence_inner(trimmed, next_start, close_start)
+    inner = strip_approval_wrapper_tags(raw_inner, preserve_inline_backticks=True)
+    if inner != raw_inner:
+        inner = inner.lstrip("\r\n")
+    return inner if _INNER_APPROVAL_HEADER_RE.match(inner) else None
+
+
 def find_trailing_fenced_approval(text: str) -> _TrailingFenceMatch | None:
     """Strict O(N) forward scanner locating a properly paired trailing approval fence in authoritative context."""
     trimmed = (text or "").rstrip()
@@ -170,6 +183,7 @@ def find_trailing_fenced_approval(text: str) -> _TrailingFenceMatch | None:
     next_re = _NEXT_INTERESTING_RE if has_html_for_scan else _NEXT_INTERESTING_NO_HTML_RE
     tag_memo: list[Any] = [-2, -2, set()]
     cdata_cursor: list[Any] = [-2]
+    prior_fenced: list[str] = []
     while i < n:
         if (i == 0 or trimmed[i - 1] in _LINE_BREAK_CHARS) and (trimmed[i] in ">`~" or trimmed[i].isspace()):
             line_end, next_start = _next_line_span(trimmed, i)
@@ -184,14 +198,15 @@ def find_trailing_fenced_approval(text: str) -> _TrailingFenceMatch | None:
                 if closed is None:
                     return None
                 close_start, close_end, after_close = closed
+                inner = _extract_fenced_approval_inner(trimmed, line, next_start, close_start, close_end)
                 if after_close >= n:
-                    if not _OPEN_FENCE_LINE_RE.match(line) or not _CLOSE_FENCE_LINE_RE.match(trimmed[close_start:close_end]):
-                        return None
-                    raw_inner = _extract_trailing_fence_inner(trimmed, next_start, close_start)
-                    inner = strip_approval_wrapper_tags(raw_inner, preserve_inline_backticks=True)
-                    if inner != raw_inner:
-                        inner = inner.lstrip("\r\n")
-                    return _TrailingFenceMatch(start_pos=i, inner=inner) if _INNER_APPROVAL_HEADER_RE.match(inner) else None
+                    return (
+                        _TrailingFenceMatch(start_pos=i, inner=inner, prior_fenced_inners=tuple(prior_fenced))
+                        if inner is not None
+                        else None
+                    )
+                if inner is not None:
+                    prior_fenced.append(inner)
                 i = after_close
                 continue
         if has_html_for_scan and trimmed[i] == "<":
