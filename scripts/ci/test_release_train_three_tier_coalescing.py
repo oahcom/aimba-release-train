@@ -1,0 +1,328 @@
+"""Tests for 3-tier release-train coalescing and fail-closed invariants."""
+from __future__ import annotations
+
+import hashlib
+import json
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any, Dict, List, Sequence, Tuple
+
+from scripts.ci import release_train_git_utils as rtgu
+from scripts.ci._release_train_attestation_helpers import apply_retroactive_pr_attestations
+from scripts.ci._release_train_issue_coalescing import coalesce_issue_bundles
+from scripts.ci.release_train_integration import audit_integrated_commits
+
+
+def _run_git(repo: Path, args: Sequence[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", *args],
+        cwd=str(repo),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def _ok(repo: Path, *args: str) -> str:
+    proc = _run_git(repo, args)
+    if proc.returncode != 0:
+        raise AssertionError(f"git {' '.join(args)} failed: {proc.stderr or proc.stdout}")
+    return proc.stdout.strip()
+
+
+def _init_repo(tmp: Path) -> Tuple[Path, str]:
+    repo = tmp / "repo"
+    repo.mkdir()
+    _ok(repo, "init", "-b", "main")
+    _ok(repo, "config", "user.name", "Tester")
+    _ok(repo, "config", "user.email", "tester@example.invalid")
+    (repo / "base.txt").write_text("base\n", encoding="utf-8")
+    _ok(repo, "add", ".")
+    _ok(repo, "commit", "-m", "base on main")
+    return repo, _ok(repo, "rev-parse", "HEAD")
+
+
+def _attestation_block(shas: List[str], *, reason: str = "audited") -> str:
+    payload = {"version": 1, "attested_commits": shas, "reason": reason}
+    return f"<!-- aimba-retroactive-attestation: {json.dumps(payload)} -->"
+
+
+class Tier1IssueCoalescingTests(unittest.TestCase):
+    def test_same_issue_two_prs_one_pass_one_fail_blocks_both(self) -> None:
+        v_item = {
+            "commit": {"sha": "a" * 40, "subject": "feat: part 1 (#101)"},
+            "pr_number": 101,
+            "pr_meta": {
+                "number": 101,
+                "title": "feat: part 1",
+                "body": "Refs #500",
+                "closingIssuesReferences": [{"number": 500}],
+            },
+        }
+        u_item = {
+            "commit": {"sha": "b" * 40, "subject": "fix: part 2 (#102)"},
+            "pr_number": 102,
+            "reason": "missing AIMBA_REVIEW_EVIDENCE",
+            "pr_meta": {
+                "number": 102,
+                "title": "fix: part 2",
+                "body": "Closes #500",
+                "closingIssuesReferences": [{"number": 500}],
+            },
+        }
+        other_ok = {
+            "commit": {"sha": "c" * 40, "subject": "feat: unrelated (#103)"},
+            "pr_number": 103,
+            "pr_meta": {
+                "number": 103,
+                "title": "feat: unrelated",
+                "body": "Closes #501",
+                "closingIssuesReferences": [{"number": 501}],
+            },
+        }
+        new_v, new_u = coalesce_issue_bundles(
+            [v_item, other_ok],
+            [u_item],
+            repo_name="oahcom/AiMemoryBrainArchitecture",
+        )
+        self.assertEqual([x["pr_number"] for x in new_v], [103])
+        self.assertEqual(new_v[0]["issue_bundle_id"], "issue-bundle:#501")
+        self.assertEqual({x["pr_number"] for x in new_u}, {101, 102})
+        blocked = [x for x in new_u if x["pr_number"] == 101][0]
+        self.assertIn("issue_bundle_blocked_by_unverified_sibling:#500", blocked["reason"])
+
+    def test_issue_metadata_failure_fails_closed(self) -> None:
+        malformed = {
+            "commit": {"sha": "d" * 40, "subject": "fix: malformed (#104)"},
+            "pr_number": 104,
+            "pr_meta": {
+                "number": 104,
+                "closingIssuesReferences": "not-a-list",
+            },
+        }
+        new_v, new_u = coalesce_issue_bundles([malformed], [])
+        self.assertEqual(new_v, [])
+        self.assertEqual(len(new_u), 1)
+        self.assertEqual(new_u[0]["reason"], "malformed_closing_issues_references")
+
+    def test_replay_rolls_back_earlier_sibling_when_later_sibling_conflicts(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="art-t1-rb-") as tmp:
+            repo, main_sha = _init_repo(Path(tmp))
+            _ok(repo, "checkout", "-b", "release/2026-12-16")
+            (repo / "conflict.txt").write_text("rel-v1\n", encoding="utf-8")
+            _ok(repo, "add", "conflict.txt")
+            _ok(repo, "commit", "-m", "rel-only ancestor (#900)")
+
+            (repo / "sibling1.txt").write_text("s1\n", encoding="utf-8")
+            _ok(repo, "add", "sibling1.txt")
+            _ok(repo, "commit", "-m", "feat: s1 (#901)")
+            s1_sha = _ok(repo, "rev-parse", "HEAD")
+
+            (repo / "conflict.txt").write_text("rel-v2\n", encoding="utf-8")
+            _ok(repo, "add", "conflict.txt")
+            _ok(repo, "commit", "-m", "fix: s2 (#902)")
+            s2_sha = _ok(repo, "rev-parse", "HEAD")
+
+            _ok(repo, "checkout", "-b", "release-staging/t1", main_sha)
+            verified = [
+                {"commit": {"sha": s1_sha}, "pr_number": 901, "issue_bundle_id": "issue-bundle:#555"},
+                {"commit": {"sha": s2_sha}, "pr_number": 902, "issue_bundle_id": "issue-bundle:#555"},
+            ]
+            replayed, ejected = rtgu.replay_verified_commits(verified, lambda args: _run_git(repo, args))
+            self.assertEqual(replayed, [])
+            self.assertEqual({e["number"] for e in ejected}, {901, 902})
+            self.assertEqual(_ok(repo, "rev-parse", "HEAD"), main_sha)
+            self.assertFalse((repo / "sibling1.txt").exists())
+
+
+class Tier2PrPatchSquashTests(unittest.TestCase):
+    def test_multi_commit_open_pr_based_on_main_is_squashed_and_preserves_markers(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="art-t2-squash-") as tmp:
+            repo, main_sha = _init_repo(Path(tmp))
+            _ok(repo, "checkout", "-b", "pr-multi-main", main_sha)
+
+            target_sha = "1" * 40
+            superseded_sha = "2" * 40
+            attest_blk = _attestation_block([target_sha], reason="retroactive audit")
+
+            (repo / "a.txt").write_text("a1\n", encoding="utf-8")
+            _ok(repo, "add", "a.txt")
+            _ok(repo, "commit", "-m", f"part 1\n\n{attest_blk}")
+
+            (repo / "b.txt").write_text("b1\n", encoding="utf-8")
+            _ok(repo, "add", "b.txt")
+            _ok(repo, "commit", "-m", f"part 2\n\nSupersedes-Commit: {superseded_sha}")
+            pr_head = _ok(repo, "rev-parse", "HEAD")
+
+            commits, err = rtgu.resolve_open_pr_replay_commits(
+                str(repo),
+                pr_head,
+                main_sha,
+                pr_number=4200,
+                subject="feat: multi commit on main",
+            )
+            self.assertIsNone(err)
+            self.assertEqual(len(commits), 1)
+            squash_msg = _ok(repo, "show", "-s", "--format=%B", commits[0])
+            self.assertIn("(#4200)", squash_msg)
+            self.assertIn(attest_blk, squash_msg)
+            self.assertIn(f"Supersedes-Commit: {superseded_sha}", squash_msg)
+
+
+class Tier3SupersedesAndAttestationTests(unittest.TestCase):
+    def test_real_supersedes_commit_trailer_without_aimba_prefix_reconciles(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="art-t3-real-") as tmp:
+            repo, main_sha = _init_repo(Path(tmp))
+            _ok(repo, "checkout", "-b", "release/2026-12-16")
+            (repo / "dep.txt").write_text("r0\n", encoding="utf-8")
+            _ok(repo, "add", "dep.txt")
+            _ok(repo, "commit", "-m", "ancestor R0 (#7000)")
+
+            (repo / "dep.txt").write_text("a-prime\n", encoding="utf-8")
+            _ok(repo, "commit", "-am", "commit A' (#7001)")
+            a_prime_sha = _ok(repo, "rev-parse", "HEAD")
+
+            (repo / "dep.txt").write_text("b-final\n", encoding="utf-8")
+            _ok(repo, "commit", "-am", f"fix: supersede A' (#7002)\n\nSupersedes-Commit: {a_prime_sha}")
+            b_sha = _ok(repo, "rev-parse", "HEAD")
+
+            _ok(repo, "checkout", "-b", "release-staging/t3", main_sha)
+            status, err = rtgu._replay_one_commit(
+                {"commit": {"sha": a_prime_sha}, "pr_number": 7001},
+                lambda args: _run_git(repo, args),
+                later_items=[{"commit": {"sha": b_sha}, "pr_number": 7002}],
+                convergence_ref=b_sha,
+            )
+            self.assertEqual(status, "skipped_empty")
+            self.assertIsNone(err)
+
+    def test_retroactively_promoted_commit_cannot_attest_or_supersede_others(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="art-t3-retro-") as tmp:
+            repo, main_sha = _init_repo(Path(tmp))
+            _ok(repo, "checkout", "-b", "release/2026-12-16")
+            (repo / "x.txt").write_text("x\n", encoding="utf-8")
+            _ok(repo, "add", "x.txt")
+            _ok(repo, "commit", "-m", "bare commit c0")
+            c0 = _ok(repo, "rev-parse", "HEAD")
+
+            (repo / "y.txt").write_text("y\n", encoding="utf-8")
+            _ok(repo, "add", "y.txt")
+            _ok(repo, "commit", "-m", f"retroactive c1\n\n{_attestation_block([c0])}")
+            c1 = _ok(repo, "rev-parse", "HEAD")
+
+            (repo / "z.txt").write_text("z\n", encoding="utf-8")
+            _ok(repo, "add", "z.txt")
+            _ok(repo, "commit", "-m", f"direct c2 (#7100)\n\n{_attestation_block([c1])}")
+            c2 = _ok(repo, "rev-parse", "HEAD")
+
+            unverified = [
+                {"commit": {"sha": c0, "subject": "bare commit c0"}, "pr_number": None, "reason": "no PR"},
+                {"commit": {"sha": c1, "subject": "retroactive c1"}, "pr_number": None, "reason": "no PR"},
+            ]
+            verified = [
+                {
+                    "commit": {"sha": c2, "subject": "direct c2 (#7100)"},
+                    "pr_number": 7100,
+                    "pr_meta": {
+                        "number": 7100,
+                        "state": "MERGED",
+                        "mergedAt": "2026-12-16T00:00:00Z",
+                        "mergeCommit": {"oid": c2},
+                    },
+                }
+            ]
+            order = {c0: 0, c1: 1, c2: 2}
+            v_out, u_out = apply_retroactive_pr_attestations(
+                verified,
+                unverified,
+                repo_dir=str(repo),
+                commit_order=order,
+                append_verified_via_fn=lambda rec, via: rec.setdefault("verified_via", []).append(via),
+            )
+            # c2 attests c1, but retroactively promoted c1 MUST NOT attest c0
+            self.assertEqual([x["commit"]["sha"] for x in v_out], [c1, c2])
+            self.assertEqual([x["commit"]["sha"] for x in u_out], [c0])
+            # Retroactively promoted c1 also MUST NOT supersede earlier commits
+            retro_item = {
+                "commit": {"sha": c1, "message": f"Supersedes-Commit: {c0}"},
+                "pr_number": None,
+                "attested_by_pr": 7100,
+            }
+            self.assertEqual(rtgu._extract_superseded_commit_refs(retro_item), ())
+
+    def test_attestor_invalid_merge_state_or_oid_stays_unverified(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="art-t3-att-fail-") as tmp:
+            repo, _ = _init_repo(Path(tmp))
+            _ok(repo, "checkout", "-b", "release/2026-12-16")
+            (repo / "a.txt").write_text("a\n", encoding="utf-8")
+            _ok(repo, "add", "a.txt")
+            _ok(repo, "commit", "-m", "bare commit")
+            c0 = _ok(repo, "rev-parse", "HEAD")
+
+            (repo / "b.txt").write_text("b\n", encoding="utf-8")
+            _ok(repo, "add", "b.txt")
+            _ok(repo, "commit", "-m", f"bad attestor (#7200)\n\n{_attestation_block([c0])}")
+            c1 = _ok(repo, "rev-parse", "HEAD")
+
+            for bad_meta in (
+                {"number": 7200, "state": "OPEN", "mergedAt": "2026-12-16T00:00:00Z", "mergeCommit": {"oid": c1}},
+                {"number": 7200, "state": "MERGED", "mergedAt": "", "mergeCommit": {"oid": c1}},
+                {"number": 7200, "state": "MERGED", "mergedAt": "2026-12-16T00:00:00Z", "mergeCommit": {"oid": "f" * 40}},
+            ):
+                v_out, u_out = apply_retroactive_pr_attestations(
+                    [{"commit": {"sha": c1}, "pr_number": 7200, "pr_meta": bad_meta}],
+                    [{"commit": {"sha": c0}, "pr_number": None, "reason": "no PR"}],
+                    repo_dir=str(repo),
+                    commit_order={c0: 0, c1: 1},
+                    append_verified_via_fn=lambda rec, via: None,
+                )
+                self.assertEqual([x["commit"]["sha"] for x in u_out], [c0])
+                self.assertEqual(len(v_out), 1)
+
+    def test_cross_batch_tail_attestation_27cfd2cf_by_2652664_without_widening_batch(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="art-t3-crossbatch-") as tmp:
+            repo, _ = _init_repo(Path(tmp))
+            _ok(repo, "checkout", "-b", "release/2026-12-16")
+            (repo / "c0.txt").write_text("c0\n", encoding="utf-8")
+            _ok(repo, "add", "c0.txt")
+            _ok(repo, "commit", "-m", "chore(ci): bare commit without PR")
+            c0 = _ok(repo, "rev-parse", "HEAD")
+
+            (repo / "c1.txt").write_text("c1\n", encoding="utf-8")
+            _ok(repo, "add", "c1.txt")
+            _ok(repo, "commit", "-m", "feat: normal (#4101)")
+            c1 = _ok(repo, "rev-parse", "HEAD")
+
+            (repo / "c2.txt").write_text("c2\n", encoding="utf-8")
+            _ok(repo, "add", "c2.txt")
+            _ok(repo, "commit", "-m", f"chore(audit): attest (#4187)\n\n{_attestation_block([c0])}")
+            c2 = _ok(repo, "rev-parse", "HEAD")
+
+            meta_map = {
+                4101: {
+                    "number": 4101, "state": "MERGED", "mergedAt": "2026-12-16T00:00:00Z",
+                    "baseRefName": "release/2026-12-16", "mergeCommit": {"oid": c1},
+                    "labels": [], "comments": [],
+                },
+                4187: {
+                    "number": 4187, "state": "MERGED", "mergedAt": "2026-12-16T00:01:00Z",
+                    "baseRefName": "release/2026-12-16", "mergeCommit": {"oid": c2},
+                    "labels": [], "comments": [],
+                },
+            }
+            v_out, u_out = audit_integrated_commits(
+                [{"sha": c0, "subject": "chore(ci): bare commit without PR"}, {"sha": c1, "subject": "feat: normal (#4101)"}],
+                fetch_pr_meta=lambda n: meta_map[n],
+                verify_evidence=lambda m: (True, "ok"),
+                repo_dir=str(repo),
+                integration_branch="release/2026-12-16",
+                tail_commit_shas=[c2],
+            )
+            self.assertEqual(u_out, [])
+            self.assertEqual([x["commit"]["sha"] for x in v_out], [c0, c1])
+
+
+if __name__ == "__main__":
+    unittest.main()

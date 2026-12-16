@@ -44,6 +44,7 @@ from release_train_selection_replay import (
     prepare_staging_attested_batch, resolve_staging_integration_ref, rollback_unpaired_replayed_commits,
 )
 from _release_train_integrated_conflict_guard import invoke_eject_replay_failures
+from _release_train_issue_coalescing import coalesce_issue_bundles
 
 REQUIRED_CHECKS: Tuple[str, ...] = ("BMCP conformance suite (hard gate)", "GOV-DOC-001 structural checks", "Test reachability")
 
@@ -502,20 +503,12 @@ def audit_and_replay_integration_branch(
 ) -> Tuple[str, List[CandidatePR]]:
     """Audit pre-integrated commits on today_branch and replay verified ones onto staging_branch."""
     integration_ref = f"refs/remotes/origin/{today_branch}"
-    fetch_release_branch_fn(
-        lambda refspec: gh._git_remote(["fetch", "origin", refspec], cwd=tmpdir),
-        lambda ref: gh._run(["git", "rev-parse", "--verify", ref], cwd=tmpdir),
-        today_branch,
-    )
+    fetch_release_branch_fn(lambda refspec: gh._git_remote(["fetch", "origin", refspec], cwd=tmpdir), lambda ref: gh._run(["git", "rev-parse", "--verify", ref], cwd=tmpdir), today_branch)
     base_resolver = _ReleaseBaseResolver(gh, tmpdir, today_branch, fetch_release_branch_fn)
     lookup_cache = IntegrationLookupCache()
-    raw_commit_shas, bridge_expanded = _collect_raw_integration_commits(
-        gh, tmpdir, main_sha, today_branch, integration_ref, lookup_cache, base_resolver,
-    )
+    raw_commit_shas, bridge_expanded = _collect_raw_integration_commits(gh, tmpdir, main_sha, today_branch, integration_ref, lookup_cache, base_resolver)
     mb_target = raw_commit_shas[0] if raw_commit_shas else integration_ref
-    already_replayed_shas = _find_already_replayed_shas(
-        gh, tmpdir, main_sha, mb_target, candidate_shas=set(raw_commit_shas),
-    )
+    already_replayed_shas = _find_already_replayed_shas(gh, tmpdir, main_sha, mb_target, candidate_shas=set(raw_commit_shas))
     for sha in raw_commit_shas:
         if sha not in already_replayed_shas and _is_clean_main_convergence_merge(
             sha, repo_dir=tmpdir, main_sha=main_sha,
@@ -573,6 +566,7 @@ def audit_and_replay_integration_branch(
         resolve_pr_num=resolve_pr_num, is_bridge=is_bridge, batch_state=batch_state,
         run_audit_fn=run_audit,
     )
+    verified_integrated, unverified_integrated = coalesce_issue_bundles(verified_integrated, unverified_integrated, repo_name=repo)
     integrated_commits = [{"sha": sha, "subject": get_subject(sha)} for sha in commit_shas]
     emit_diagnostics_fn(gh, verified_integrated, today_branch)
     verified_integrated, isolated_unverified, partial_batch = _resolve_unverified_isolation(
