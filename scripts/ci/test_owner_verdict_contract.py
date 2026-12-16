@@ -488,6 +488,80 @@ class TestOwnerVerdictContract(unittest.TestCase):
                 self.assertEqual(tri_ok.verdict, ov.VERDICT_APPROVE, ok_reason)
                 self.assertFalse(tri_ok.is_bug)
 
+    def test_decoupled_fenced_conflict_scan_and_trailing_admission_without_session_binding(self) -> None:
+        approve_block = _approval_block(
+            owner="K",
+            verdict="APPROVE",
+            rejected_prs="none",
+            summary="Verified release approval parser invariants across scripts/ci/owner_verdict.py.",
+        )
+        reject_block = _approval_block(
+            owner="K",
+            verdict="REJECT",
+            rejected_prs="#4230",
+            summary="PR #4230 introduces a P1 approval bypass in scripts/ci/owner_verdict.py.",
+        )
+        unknown_block = _approval_block(
+            owner="K",
+            verdict="UNKNOWN",
+            rejected_prs="none",
+            summary="Missing CI logs for PR #4230; cannot verify rollback safety.",
+        )
+
+        conflict_vectors = (
+            ("case_5b_unfenced_approve_plus_trailing_fenced_reject", f"Review notes:\n\n{approve_block}\n\n```text\n{reject_block}```\n"),
+            ("repro_a_fenced_reject_then_unfenced_approve", f"```text\n{reject_block}```\n\n{approve_block}"),
+            ("repro_b_case5b_plus_trailing_prose", f"{approve_block}\n\n```text\n{reject_block}```\n\nDone.\n"),
+            ("repro_c_case5b_plus_trailing_non_approval_fence", f"{approve_block}\n\n```text\n{reject_block}```\n\n```bash\necho ok\n```\n"),
+            ("repro_d_case5b_plus_trailing_unclosed_fence", f"{approve_block}\n\n```text\n{reject_block}```\n\n```text\nunclosed\n"),
+        )
+        for label, payload in conflict_vectors:
+            with self.subTest(conflict_no_sid=label):
+                parsed, reason = ov.parse_owner_approval(
+                    payload, expected_owner="K", expected_sha=SHA, require_expected_session_id=False,
+                )
+                self.assertIsNone(parsed, f"{label}: {reason}")
+                tri, tri_reason = ov.parse_owner_approval_tristate(
+                    payload, expected_owner="K", expected_sha=SHA, require_expected_session_id=False,
+                )
+                self.assertEqual(tri.verdict, ov.VERDICT_UNKNOWN, tri_reason)
+                self.assertTrue(tri.is_bug)
+                self.assertEqual(tri.bug_code, ov.BUG_CODE_CONFLICTING_VERDICT)
+
+        for label, payload in (
+            ("unfenced_approve_plus_trailing_fenced_unknown", f"{approve_block}\n\n```text\n{unknown_block}```\n"),
+            ("non_trailing_fenced_unknown_plus_unfenced_approve", f"```text\n{unknown_block}```\n\n{approve_block}"),
+        ):
+            with self.subTest(unknown_no_sid=label):
+                tri_unk, unk_reason = ov.parse_owner_approval_tristate(
+                    payload, expected_owner="K", expected_sha=SHA, require_expected_session_id=False,
+                )
+                self.assertEqual(tri_unk.verdict, ov.VERDICT_UNKNOWN, unk_reason)
+                self.assertTrue(tri_unk.is_bug)
+                self.assertEqual(tri_unk.bug_code, ov.BUG_CODE_EXPLICIT_UNKNOWN_VERDICT)
+
+        tri_example, ex_reason = ov.parse_owner_approval_tristate(
+            f"Example:\n\n```text\nverdict: REJECT\n```\n\n{approve_block}",
+            expected_owner="K", expected_sha=SHA, require_expected_session_id=False,
+        )
+        self.assertEqual(tri_example.verdict, ov.VERDICT_APPROVE, ex_reason)
+        self.assertFalse(tri_example.is_bug)
+
+        pure_trailing = f"Review notes.\n\n```yaml\n{approve_block}```\n"
+        tri_default, def_reason = ov.parse_owner_approval_tristate(
+            pure_trailing, expected_owner="K", expected_sha=SHA, require_expected_session_id=False,
+        )
+        self.assertEqual(tri_default.verdict, ov.VERDICT_UNKNOWN, def_reason)
+        self.assertEqual(tri_default.bug_code, ov.BUG_CODE_MISSING_APPROVAL_BLOCK)
+
+        tri_allowed, allow_reason = ov.parse_owner_approval_tristate(
+            pure_trailing, expected_owner="K", expected_sha=SHA, require_expected_session_id=False,
+            allow_trailing_fenced_approval=True,
+        )
+        self.assertEqual(tri_allowed.verdict, ov.VERDICT_APPROVE, allow_reason)
+        self.assertFalse(tri_allowed.is_bug)
+        self.assertEqual(tri_allowed.session_id, SID)
+
 
 if __name__ == "__main__":
     unittest.main()

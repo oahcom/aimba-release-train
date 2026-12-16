@@ -68,7 +68,8 @@ from scripts.ci.owner_verdict import (
     VERDICT_CLASSIFICATION_BUG, VERDICT_CLASSIFICATION_BUSINESS_REJECT, VERDICT_REJECT, VERDICT_UNKNOWN,
     ApprovalGateDecision, OwnerApproval, block_targets_owner_sha, build_owner_review_prompt,
     build_unknown_bug_diagnostic, classify_unknown_bug_code, classify_verdict, parse_owner_approval,
-    parse_owner_approval_tristate, strip_non_authoritative_markdown, verify_all_owner_approvals,
+    parse_owner_approval_tristate, scan_authoritative_fenced_approvals, strip_non_authoritative_markdown,
+    verify_all_owner_approvals,
 )
 from scripts.ci.release_train_drift_gate import (collect_git_raw_diff_entries, compute_owner_domain_scope_fingerprint)
 from scripts.ci.release_train_eleven_questions import prompt_requires_eleven_questions
@@ -717,12 +718,17 @@ def fetch_issue_comments(gh: Any, repo: str, approval_issue: int) -> List[Dict[s
     return comments
 
 def _is_issue_comment_for_other_target(body: str, *, owner_id: str, last_good_sha: str, bug_code: str) -> bool:
-    if bug_code == "missing_approval_block":
-        return True
-    blocks = list(APPROVAL_BLOCK_RE.finditer(strip_non_authoritative_markdown(body or "")))
-    if not blocks:
-        return True
-    return not any(block_targets_owner_sha(m.group("body"), expected_owner=owner_id, expected_sha=last_good_sha) for m in blocks)
+    raw = body or ""
+    blocks = list(APPROVAL_BLOCK_RE.finditer(strip_non_authoritative_markdown(raw)))
+    fenced_scan = scan_authoritative_fenced_approvals(raw)
+    fenced_sources = list(fenced_scan.closed_inners)
+    if fenced_scan.trailing is not None and fenced_scan.trailing.inner not in fenced_sources:
+        fenced_sources.append(fenced_scan.trailing.inner)
+    for inner in fenced_sources:
+        blocks.extend(APPROVAL_BLOCK_RE.finditer(inner))
+    if any(block_targets_owner_sha(m.group("body"), expected_owner=owner_id, expected_sha=last_good_sha) for m in blocks):
+        return False
+    return True
 
 def verify_issue_owner_comments(
     raw_comments: Sequence[Dict[str, Any]], *, owner_id: str, stage: str, round_num: int,
@@ -738,6 +744,7 @@ def verify_issue_owner_comments(
         parsed, parse_reason = parse_owner_approval_tristate(
             body, expected_owner=owner_id, expected_sha=last_good_sha,
             require_eleven_questions=require_eq, ignore_other_target_blocks=True,
+            allow_trailing_fenced_approval=True,
         )
         if parsed.is_bug or parsed.verdict == VERDICT_UNKNOWN:
             bug_code = (parsed.bug_code or "").strip()
