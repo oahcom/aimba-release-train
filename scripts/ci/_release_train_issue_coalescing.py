@@ -212,44 +212,65 @@ def rollback_failed_issue_bundles_on_replay(
     replay_commit_into_fn: Any,
 ) -> List[Dict[str, Any]]:
     failed_bundles: set[str] = set()
-    for item in verified:
-        bid = item.get("issue_bundle_id")
-        if not isinstance(bid, str) or not bid:
-            continue
-        csha = item_sha_fn(item)
-        if csha and any(e.get("commit") == csha for e in ejected):
-            failed_bundles.add(bid)
-    if not failed_bundles:
-        return replayed
-    if base_head and any(r.get("issue_bundle_id") in failed_bundles for r in replayed):
-        run_git(["reset", "--hard", base_head])
-        replayed_clean: List[Dict[str, Any]] = []
+    max_rounds = len(verified) + 1
+    for _ in range(max_rounds):
+        ejected_shas = {e.get("commit") for e in ejected if e.get("commit")}
+        newly_failed: set[str] = set()
         for item in verified:
+            bid = item.get("issue_bundle_id")
+            if not isinstance(bid, str) or not bid or bid in failed_bundles:
+                continue
+            csha = item_sha_fn(item)
+            if csha and csha in ejected_shas:
+                newly_failed.add(bid)
+        if not newly_failed:
+            break
+        failed_bundles.update(newly_failed)
+        if not (base_head and any(r.get("issue_bundle_id") in failed_bundles for r in replayed)):
+            break
+        reset_proc = run_git(["reset", "--hard", base_head])
+        if getattr(reset_proc, "returncode", 0) != 0:
+            raise RuntimeError(f"Fail-Closed: git reset --hard {base_head[:12]} failed during issue bundle rollback")
+        if reconciled_files is not None:
+            reconciled_files.clear()
+        remaining_items = [
+            item
+            for item in verified
+            if item.get("issue_bundle_id") not in failed_bundles
+            and not ((csha := item_sha_fn(item)) and csha in ejected_shas)
+        ]
+        replayed_clean: List[Dict[str, Any]] = []
+        for idx, item in enumerate(remaining_items):
             if max_replayed > 0 and len(replayed_clean) >= max_replayed:
                 break
-            if item.get("issue_bundle_id") in failed_bundles:
-                continue
             replay_commit_into_fn(
                 item,
                 run_git,
                 replayed_clean,
                 ejected,
-                later_items=(),
+                later_items=remaining_items[idx + 1 :],
                 convergence_ref=convergence_ref,
                 reconciled_files=reconciled_files,
             )
         replayed = replayed_clean
+
+    if not failed_bundles:
+        return replayed
+
+    ejected_shas = {e.get("commit") for e in ejected if e.get("commit")}
     for item in verified:
         bid = item.get("issue_bundle_id")
         if bid in failed_bundles:
             csha = item_sha_fn(item)
-            if not any(e.get("commit") == csha and csha for e in ejected):
+            if not (csha and csha in ejected_shas):
                 ejected.append({
                     "number": item.get("pr_number"),
                     "commit": csha,
                     "reason": f"issue_bundle_replay_blocked:{bid}",
                     "transient": True,
                 })
+                if csha:
+                    ejected_shas.add(csha)
     return replayed
 
 _SUPERSEDES_COMMIT_MARKER_RE = re.compile(

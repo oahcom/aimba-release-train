@@ -799,10 +799,8 @@ def replay_verified_commits(
     )
     if not base_head:
         base_head = _read_head_hex40(run_git)
-    reconciled_files: set[str] = set()
-    for idx, item in enumerate(verified):
-        if max_replayed > 0 and len(replayed) >= max_replayed:
-            break
+    eligible_verified: List[Mapping[str, Any]] = []
+    for item in verified:
         attested_by = item.get("attested_by_pr")
         if (
             ejected_pr_numbers
@@ -818,17 +816,22 @@ def replay_verified_commits(
                 file=sys.stderr,
             )
             continue
+        eligible_verified.append(item)
+    reconciled_files: set[str] = set()
+    for idx, item in enumerate(eligible_verified):
+        if max_replayed > 0 and len(replayed) >= max_replayed:
+            break
         _replay_commit_into(
             item,
             run_git,
             replayed,
             ejected,
-            later_items=verified[idx + 1 :],
+            later_items=eligible_verified[idx + 1 :],
             convergence_ref=convergence_ref,
             reconciled_files=reconciled_files,
         )
     replayed = rollback_failed_issue_bundles_on_replay(
-        verified, replayed, ejected,
+        eligible_verified, replayed, ejected,
         base_head=base_head, max_replayed=max_replayed, convergence_ref=convergence_ref,
         reconciled_files=reconciled_files, run_git=run_git,
         item_sha_fn=_item_commit_sha, replay_commit_into_fn=_replay_commit_into,

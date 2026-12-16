@@ -136,6 +136,167 @@ class Tier1IssueCoalescingTests(unittest.TestCase):
             self.assertEqual(_ok(repo, "rev-parse", "HEAD"), main_sha)
             self.assertFalse((repo / "sibling1.txt").exists())
 
+    def test_rollback_passes_remaining_later_items_for_supersedes(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="art-t1-later-") as tmp:
+            repo, main_sha = _init_repo(Path(tmp))
+            _ok(repo, "checkout", "-b", "release/2026-12-16")
+            (repo / "shared.txt").write_text("rel-base\n", encoding="utf-8")
+            (repo / "conflict.txt").write_text("rel-c1\n", encoding="utf-8")
+            _ok(repo, "add", "shared.txt", "conflict.txt")
+            _ok(repo, "commit", "-m", "rel-only ancestor (#910)")
+
+            (repo / "a1.txt").write_text("a1\n", encoding="utf-8")
+            _ok(repo, "add", "a1.txt")
+            _ok(repo, "commit", "-m", "feat: a1 (#911)")
+            a1_sha = _ok(repo, "rev-parse", "HEAD")
+
+            (repo / "shared.txt").write_text("b-old\n", encoding="utf-8")
+            _ok(repo, "commit", "-am", "feat: b-old (#912)")
+            b_sha = _ok(repo, "rev-parse", "HEAD")
+
+            (repo / "conflict.txt").write_text("rel-c2\n", encoding="utf-8")
+            _ok(repo, "commit", "-am", "fix: a2 conflict (#914)")
+            a2_sha = _ok(repo, "rev-parse", "HEAD")
+
+            _ok(repo, "checkout", "-b", "pr-913", main_sha)
+            (repo / "shared.txt").write_text("c-final\n", encoding="utf-8")
+            _ok(repo, "add", "shared.txt")
+            _ok(repo, "commit", "-m", f"fix: c-final (#913)\n\nSupersedes-Commit: {b_sha}")
+            c_sha = _ok(repo, "rev-parse", "HEAD")
+
+            _ok(repo, "checkout", "-b", "release-staging/t1-later", main_sha)
+            verified = [
+                {"commit": {"sha": a1_sha}, "pr_number": 911, "issue_bundle_id": "issue-bundle:#600"},
+                {"commit": {"sha": b_sha}, "pr_number": 912},
+                {"commit": {"sha": c_sha}, "pr_number": 913},
+                {"commit": {"sha": a2_sha}, "pr_number": 914, "issue_bundle_id": "issue-bundle:#600"},
+            ]
+            replayed, ejected = rtgu.replay_verified_commits(
+                verified, lambda args: _run_git(repo, args), convergence_ref=c_sha
+            )
+            self.assertEqual([r["pr_number"] for r in replayed], [913])
+            self.assertEqual({e["number"] for e in ejected}, {911, 914})
+            self.assertEqual((repo / "shared.txt").read_text(encoding="utf-8"), "c-final\n")
+
+    def test_rollback_clears_reconciled_files_from_failed_bundle(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="art-t1-reconcile-") as tmp:
+            repo, main_sha = _init_repo(Path(tmp))
+            _ok(repo, "checkout", "-b", "release/2026-12-16")
+            (repo / "rec.txt").write_text("rel-v0\n", encoding="utf-8")
+            (repo / "c.txt").write_text("c-v0\n", encoding="utf-8")
+            _ok(repo, "add", "rec.txt", "c.txt")
+            _ok(repo, "commit", "-m", "rel-only ancestor (#920)")
+
+            (repo / "rec.txt").write_text("a1-rec\n", encoding="utf-8")
+            _ok(repo, "commit", "-am", "feat: a1 (#921)")
+            a1_sha = _ok(repo, "rev-parse", "HEAD")
+
+            (repo / "other.txt").write_text("other\n", encoding="utf-8")
+            _ok(repo, "add", "other.txt")
+            _ok(repo, "commit", "-m", f"feat: sup (#922)\n\nSupersedes-Commit: {a1_sha}")
+            sup_sha = _ok(repo, "rev-parse", "HEAD")
+
+            (repo / "rec.txt").write_text("x-conflict\n", encoding="utf-8")
+            _ok(repo, "commit", "-am", "feat: x (#923)")
+            x_sha = _ok(repo, "rev-parse", "HEAD")
+
+            (repo / "c.txt").write_text("c-v1\n", encoding="utf-8")
+            _ok(repo, "commit", "-am", "fix: a2 conflict (#924)")
+            a2_sha = _ok(repo, "rev-parse", "HEAD")
+
+            _ok(repo, "checkout", "-b", "release-staging/t1-rec", main_sha)
+            verified = [
+                {"commit": {"sha": a1_sha}, "pr_number": 921, "issue_bundle_id": "issue-bundle:#601"},
+                {"commit": {"sha": sup_sha}, "pr_number": 922},
+                {"commit": {"sha": x_sha}, "pr_number": 923},
+                {"commit": {"sha": a2_sha}, "pr_number": 924, "issue_bundle_id": "issue-bundle:#601"},
+            ]
+            replayed, ejected = rtgu.replay_verified_commits(
+                verified, lambda args: _run_git(repo, args), convergence_ref=sup_sha
+            )
+            self.assertEqual([r["pr_number"] for r in replayed], [922])
+            self.assertEqual({e["number"] for e in ejected}, {921, 923, 924})
+
+    def test_rollback_does_not_replay_or_duplicate_already_ejected_commits(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="art-t1-dedup-") as tmp:
+            repo, main_sha = _init_repo(Path(tmp))
+            _ok(repo, "checkout", "-b", "release/2026-12-16")
+            (repo / "bad.txt").write_text("b0\n", encoding="utf-8")
+            (repo / "c.txt").write_text("c0\n", encoding="utf-8")
+            _ok(repo, "add", "bad.txt", "c.txt")
+            _ok(repo, "commit", "-m", "rel-only ancestor (#930)")
+
+            (repo / "bad.txt").write_text("b1\n", encoding="utf-8")
+            _ok(repo, "commit", "-am", "fix: bad (#931)")
+            bad_sha = _ok(repo, "rev-parse", "HEAD")
+
+            (repo / "a1.txt").write_text("a1\n", encoding="utf-8")
+            _ok(repo, "add", "a1.txt")
+            _ok(repo, "commit", "-m", "feat: a1 (#932)")
+            a1_sha = _ok(repo, "rev-parse", "HEAD")
+
+            (repo / "c.txt").write_text("c1\n", encoding="utf-8")
+            _ok(repo, "commit", "-am", "fix: a2 (#933)")
+            a2_sha = _ok(repo, "rev-parse", "HEAD")
+
+            (repo / "good.txt").write_text("good\n", encoding="utf-8")
+            _ok(repo, "add", "good.txt")
+            _ok(repo, "commit", "-m", "feat: good (#934)")
+            good_sha = _ok(repo, "rev-parse", "HEAD")
+
+            _ok(repo, "checkout", "-b", "release-staging/t1-dedup", main_sha)
+            verified = [
+                {"commit": {"sha": bad_sha}, "pr_number": 931},
+                {"commit": {"sha": a1_sha}, "pr_number": 932, "issue_bundle_id": "issue-bundle:#602"},
+                {"commit": {"sha": a2_sha}, "pr_number": 933, "issue_bundle_id": "issue-bundle:#602"},
+                {"commit": {"sha": good_sha}, "pr_number": 934},
+            ]
+            replayed, ejected = rtgu.replay_verified_commits(verified, lambda args: _run_git(repo, args))
+            self.assertEqual([r["pr_number"] for r in replayed], [934])
+            ejected_nums = [e["number"] for e in ejected]
+            self.assertEqual(ejected_nums.count(931), 1)
+            self.assertEqual(ejected_nums.count(932), 1)
+            self.assertEqual(ejected_nums.count(933), 1)
+
+    def test_rollback_handles_cascading_issue_bundle_failures(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="art-t1-cascade-") as tmp:
+            repo, main_sha = _init_repo(Path(tmp))
+            _ok(repo, "checkout", "-b", "release/2026-12-16")
+            (repo / "c.txt").write_text("c0\n", encoding="utf-8")
+            _ok(repo, "add", "c.txt")
+            _ok(repo, "commit", "-m", "rel-only ancestor (#940)")
+
+            (repo / "cascade.txt").write_text("v1\n", encoding="utf-8")
+            _ok(repo, "add", "cascade.txt")
+            _ok(repo, "commit", "-m", "feat: a1 (#941)")
+            a1_sha = _ok(repo, "rev-parse", "HEAD")
+
+            (repo / "cascade.txt").write_text("v2\n", encoding="utf-8")
+            _ok(repo, "commit", "-am", "feat: b1 depends on a1 (#942)")
+            b1_sha = _ok(repo, "rev-parse", "HEAD")
+
+            (repo / "b2.txt").write_text("b2\n", encoding="utf-8")
+            _ok(repo, "add", "b2.txt")
+            _ok(repo, "commit", "-m", "feat: b2 (#943)")
+            b2_sha = _ok(repo, "rev-parse", "HEAD")
+
+            (repo / "c.txt").write_text("c1\n", encoding="utf-8")
+            _ok(repo, "commit", "-am", "fix: a2 conflict (#944)")
+            a2_sha = _ok(repo, "rev-parse", "HEAD")
+
+            _ok(repo, "checkout", "-b", "release-staging/t1-cascade", main_sha)
+            verified = [
+                {"commit": {"sha": a1_sha}, "pr_number": 941, "issue_bundle_id": "issue-bundle:#603"},
+                {"commit": {"sha": b1_sha}, "pr_number": 942, "issue_bundle_id": "issue-bundle:#604"},
+                {"commit": {"sha": b2_sha}, "pr_number": 943, "issue_bundle_id": "issue-bundle:#604"},
+                {"commit": {"sha": a2_sha}, "pr_number": 944, "issue_bundle_id": "issue-bundle:#603"},
+            ]
+            replayed, ejected = rtgu.replay_verified_commits(verified, lambda args: _run_git(repo, args))
+            self.assertEqual(replayed, [])
+            self.assertEqual({e["number"] for e in ejected}, {941, 942, 943, 944})
+            self.assertEqual(_ok(repo, "rev-parse", "HEAD"), main_sha)
+            self.assertFalse((repo / "b2.txt").exists())
+
 
 class Tier2PrPatchSquashTests(unittest.TestCase):
     def test_multi_commit_open_pr_based_on_main_is_squashed_and_preserves_markers(self) -> None:
