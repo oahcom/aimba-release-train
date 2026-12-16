@@ -28,8 +28,10 @@ _CI_DIR = str(Path(__file__).resolve().parent)
 if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
+import owner_verdict as _owner_verdict  # noqa: F401 - preload before _drop_privs() while snapshot dir is readable
 from release_train_common import VALID_EVAL_PROVIDERS, make_outcome_unknown_retry_resolver
 from release_train_receipt_ledger import dispatch_gemini_bridge_with_receipt
+
 try:
     from release_train_prompt_budget import MAX_PROMPT_UTF8_BYTES, PROMPT_HARD_BYTE_LIMIT
 except ImportError:
@@ -221,6 +223,20 @@ def _drop_privs() -> None:
     os.environ["HOME"] = pw.pw_dir
     os.environ["USER"] = TARGET_USER
     os.umask(0o077)
+
+
+def _preload_ci_modules_before_drop_privs() -> None:
+    """Ensure lazy CI modules are loaded in sys.modules before _drop_privs().
+
+    The run_from_main snapshot parent directory is 0700 root:root (under 0750
+    root:train-review), so after dropping privileges to ``so-mcp`` the process
+    cannot traverse it to resolve lazy imports such as ``owner_verdict``.
+    """
+    mod = sys.modules.get("owner_verdict") or sys.modules.get("scripts.ci.owner_verdict")
+    if mod is None:
+        import owner_verdict as mod  # noqa: PLC0415
+    sys.modules.setdefault("owner_verdict", mod)
+    sys.modules.setdefault("scripts.ci.owner_verdict", mod)
 
 
 def _resolve_account(env: dict[str, str]) -> str:
@@ -626,6 +642,7 @@ def main() -> int:
     os.environ.pop("GITHUB_TOKEN", None)
     for k in ("TMPDIR", "TEMP", "TMP"):
         os.environ.pop(k, None)
+    _preload_ci_modules_before_drop_privs()
     _drop_privs()
 
     os.environ.setdefault("CHATGPT_SESSION_OPS_ACCOUNTS_DIR", "/var/lib/chatgpt-session-ops/accounts")

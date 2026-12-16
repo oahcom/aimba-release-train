@@ -524,7 +524,9 @@ def validate_session_ids(
 class _RA:
     """Lazy proxy for owner_verdict (avoids startup import cycles)."""
     def __getattr__(self, k: str) -> Any:
-        m = __import__(f"{__package__}.owner_verdict", fromlist=["owner_verdict"]) if __package__ else __import__("owner_verdict")
+        m = sys.modules.get("owner_verdict") or sys.modules.get("scripts.ci.owner_verdict")
+        if m is None:
+            m = __import__(f"{__package__}.owner_verdict", fromlist=["owner_verdict"]) if __package__ else __import__("owner_verdict")
         return getattr(m, k)
 
 

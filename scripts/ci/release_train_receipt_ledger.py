@@ -43,7 +43,9 @@ for _src, _names in (
 class _RA:
     """Lazy proxy for owner_verdict (avoids startup cycle via owner_rejection)."""
     def __getattr__(self, k: str) -> Any:
-        mod = __import__(f"{__package__}.owner_verdict", fromlist=["owner_verdict"]) if __package__ else __import__("owner_verdict")
+        mod = sys.modules.get("owner_verdict") or sys.modules.get("scripts.ci.owner_verdict")
+        if mod is None:
+            mod = __import__(f"{__package__}.owner_verdict", fromlist=["owner_verdict"]) if __package__ else __import__("owner_verdict")
         return getattr(mod, k)
 
 
