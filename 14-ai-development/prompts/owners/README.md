@@ -33,6 +33,8 @@ Each Owner has a separate ChatGPT conversation prompt. The prompt defines only t
 | G — Memory Context Architect | [owner-session-v2.md](G/owner-session-v2.md) — Global contract v2 & release-train approval alignment |
 | H — BMCP Protocol Architect | [owner-session-v2.md](H/owner-session-v2.md) — Global contract v2 & release-train approval alignment |
 | I — Security & Governance Architect | [owner-session-v3.md](I/owner-session-v3.md) — Global contract v2 + security/Forget governance boundary clarified |
+| J — CI, Testing & Release Quality Architect | [owner-session-v2.md](J/owner-session-v2.md) — Global contract v2 & Stage 1 `AIMBA_RELEASE_APPROVAL` for CI/test quality & release pipeline fail-closed checks |
+| K — Anti-Over-Engineering & Simplicity Architect | [owner-session-v2.md](K/owner-session-v2.md) — Global contract v2 & Stage 1 `AIMBA_RELEASE_APPROVAL` for P1 structural complexity & simplicity |
 
 The active table above lists the execution versions that take effect (`ACTIVE`) once reviewed (2/2 independent cold-start reviews) and promoted to `main` via the daily 22:00 CST release train (`release_train.py` loads `scripts/ci/config/release-owners.json` strictly from `main`'s trusted Git ref, preventing premature activation before promotion). Unmerged branch drafts remain `PROPOSED` until promoted to `main`. Executed versions must never be overwritten; create a new version (`v2`, `v3`, ...) for material changes.
 
@@ -50,6 +52,8 @@ The active table above lists the execution versions that take effect (`ACTIVE`) 
 - **Owner G v1 — SUPERSEDED / HISTORICAL.** Retained unchanged for audit only; not a current execution entry point. All new Owner G work MUST use [owner-session-v2.md](G/owner-session-v2.md).
 - **Owner H v1 — SUPERSEDED / HISTORICAL.** Retained unchanged for audit only; not a current execution entry point. All new Owner H work MUST use [owner-session-v2.md](H/owner-session-v2.md).
 - **Owner I v1 & v2 — SUPERSEDED / HISTORICAL.** Retained unchanged for audit only; not a current execution entry point. All new Owner I work MUST use [owner-session-v3.md](I/owner-session-v3.md).
+- **Owner J v1 — SUPERSEDED / HISTORICAL.** Retained unchanged for audit only; not a current execution entry point. All new Owner J work MUST use [owner-session-v2.md](J/owner-session-v2.md).
+- **Owner K v1 — SUPERSEDED / HISTORICAL.** Retained unchanged for audit only; not a current execution entry point. All new Owner K work MUST use [owner-session-v2.md](K/owner-session-v2.md).
 - **Owner A v1 — 已被取代 / 历史版本。** 原文件保持不变，仅用于审计，不得作为当前执行入口。所有新的 Owner A 工作必须使用 [owner-session-v2.md](A/owner-session-v2.md)。
 - **Owner B v1 与 v2 — 已被取代 / 历史版本。** 原文件保持不变，仅用于审计和历史回放，不得作为当前执行入口。所有新的 Owner B 工作必须使用 [owner-session-v3.md](B/owner-session-v3.md)。
 - **Owner C v1 — 已被取代 / 历史版本。** 原文件保持不变，仅用于审计，不得作为当前执行入口。所有新的 Owner C 工作必须使用 [owner-session-v2.md](C/owner-session-v2.md)。
@@ -59,5 +63,7 @@ The active table above lists the execution versions that take effect (`ACTIVE`) 
 - **Owner G v1 — 已被取代 / 历史版本。** 原文件保持不变，仅用于审计，不得作为当前执行入口。所有新的 Owner G 工作必须使用 [owner-session-v2.md](G/owner-session-v2.md)。
 - **Owner H v1 — 已被取代 / 历史版本。** 原文件保持不变，仅用于审计，不得作为当前执行入口。所有新的 Owner H 工作必须使用 [owner-session-v2.md](H/owner-session-v2.md)。
 - **Owner I v1 与 v2 — 已被取代 / 历史版本。** 原文件保持不变，仅用于审计，不得作为当前执行入口。所有新的 Owner I 工作必须使用 [owner-session-v3.md](I/owner-session-v3.md)。
+- **Owner J v1 — 已被取代 / 历史版本。** 原文件保持不变，仅用于审计，不得作为当前执行入口。所有新的 Owner J 工作必须使用 [owner-session-v2.md](J/owner-session-v2.md)。
+- **Owner K v1 — 已被取代 / 历史版本。** 原文件保持不变，仅用于审计，不得作为当前执行入口。所有新的 Owner K 工作必须使用 [owner-session-v2.md](K/owner-session-v2.md)。
 - **Global ChatGPT Session Contract v1 — SUPERSEDED / HISTORICAL.** Retained unchanged for audit only; all active multi-agent and release-train sessions MUST use [chatgpt-session-contract-v2.en.md](../global/chatgpt-session-contract-v2.en.md).
 - **全局 ChatGPT 会话契约 v1 — 已被取代 / 历史版本。** 原文件保持不变仅作审计归档；所有现行多 Agent 与发布列车会话必须使用 [chatgpt-session-contract-v2.zh-CN.md](../global/chatgpt-session-contract-v2.zh-CN.md)。

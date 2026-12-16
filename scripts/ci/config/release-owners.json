@@ -152,7 +152,7 @@
     },
     "J": {
       "role": "CI, Testing & Release Quality Architect",
-      "prompt_path": "14-ai-development/prompts/owners/J/owner-session-v1.md",
+      "prompt_path": "14-ai-development/prompts/owners/J/owner-session-v2.md",
       "is_chief_owner": false,
       "path_prefixes": [
         ".github/",
@@ -165,7 +165,7 @@
     },
     "K": {
       "role": "Anti-Over-Engineering & Simplicity Architect",
-      "prompt_path": "14-ai-development/prompts/owners/K/owner-session-v1.md",
+      "prompt_path": "14-ai-development/prompts/owners/K/owner-session-v2.md",
       "is_chief_owner": false,
       "cross_cutting": true,
       "blocks_on_style_nits": false,
