@@ -39,6 +39,30 @@ def _commit_sha_of(item: Any) -> str:
     return ""
 
 
+def resolve_effective_commit_shas(
+    commit_shas: Optional[Sequence[str]],
+    raw_commit_shas: Sequence[str],
+    already_replayed_shas: set[str],
+    commit_shas_count: int,
+) -> List[str]:
+    """Return audited commit SHAs for staging fast-forward comparison."""
+    if commit_shas is not None:
+        return list(commit_shas)
+    return [str(s) for s in raw_commit_shas if s not in already_replayed_shas][:max(commit_shas_count, 0)]
+
+
+def filter_remaining_isolated(
+    isolated_unverified: Sequence[Any],
+    prepared_verified: Sequence[Dict[str, Any]],
+) -> List[Any]:
+    """Return isolated items whose commit SHA was not promoted into prepared_verified."""
+    prepared_sha_set = {sha for sha in (_commit_sha_of(item) for item in prepared_verified) if sha}
+    return [
+        item for item in isolated_unverified
+        if not (_commit_sha_of(item) and _commit_sha_of(item) in prepared_sha_set)
+    ]
+
+
 def _append_verified_via(record: Dict[str, Any], method: str) -> None:
     """Preserve every independent verification path without duplicates."""
     raw = record.get("verified_via")
@@ -239,11 +263,7 @@ def resolve_staging_integration_ref(
     )
     prepared_shas = [_commit_sha_of(item) for item in prepared_verified]
     effective_count = len(expected_shas) if commit_shas_count is None else commit_shas_count
-    prepared_sha_set = {sha for sha in prepared_shas if sha}
-    remaining_isolated = [
-        item for item in isolated_unverified
-        if not (_commit_sha_of(item) and _commit_sha_of(item) in prepared_sha_set)
-    ]
+    remaining_isolated = filter_remaining_isolated(isolated_unverified, prepared_verified)
     batch_rewritten = (
         prepared_shas != expected_shas
         or len(prepared_shas) != effective_count

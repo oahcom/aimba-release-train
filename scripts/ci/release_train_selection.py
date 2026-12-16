@@ -41,7 +41,7 @@ from release_train_selection_replay import (
     _top_up_replayed_slots,
     _verify_integrated_pr_evidence,
     _verify_partial_batch_boundary,
-    prepare_staging_attested_batch, resolve_staging_integration_ref, rollback_unpaired_replayed_commits,
+    filter_remaining_isolated, prepare_staging_attested_batch, resolve_effective_commit_shas, resolve_staging_integration_ref, rollback_unpaired_replayed_commits,
 )
 from _release_train_integrated_conflict_guard import invoke_eject_replay_failures
 from _release_train_issue_coalescing import coalesce_issue_bundles
@@ -410,30 +410,13 @@ def _initialize_and_top_up_staging_branch(
     verified_integrated = prepare_staging_attested_batch(verified_integrated, raw_commit_shas, already_replayed_shas, run_audit_fn, ejected, batch_state, isolated_unverified=isolated_unverified, repo_dir=tmpdir)
     run_git = lambda args: subprocess.run(["git", *args], cwd=tmpdir, capture_output=True, text=True, timeout=120)
     target_ref = cut_sha if partial_batch else integration_ref
-    effective_commit_shas = (
-        list(commit_shas)
-        if commit_shas is not None
-        else [str(s) for s in raw_commit_shas if s not in already_replayed_shas][:max(commit_shas_count, 0)]
-    )
+    effective_commit_shas = resolve_effective_commit_shas(commit_shas, raw_commit_shas, already_replayed_shas, commit_shas_count)
     staging_integration_ref = resolve_staging_integration_ref(
         run_git, main_sha, target_ref, initial_verified=initial_verified, prepared_verified=verified_integrated,
-        commit_shas=effective_commit_shas, commit_shas_count=commit_shas_count,
-        already_replayed_shas=already_replayed_shas,
+        commit_shas=effective_commit_shas, commit_shas_count=commit_shas_count, already_replayed_shas=already_replayed_shas,
         isolated_unverified=isolated_unverified, unverified_integrated=unverified_integrated,
     )
-    prepared_sha_set = {
-        str(item["commit"].get("sha") or "")
-        for item in verified_integrated
-        if isinstance(item, dict) and isinstance(item.get("commit"), dict) and str(item["commit"].get("sha") or "")
-    }
-    remaining_isolated = [
-        item for item in isolated_unverified
-        if not (
-            isinstance(item, dict)
-            and isinstance(item.get("commit"), dict)
-            and str(item["commit"].get("sha") or "") in prepared_sha_set
-        )
-    ]
+    remaining_isolated = filter_remaining_isolated(isolated_unverified, verified_integrated)
     init_kwargs: Dict[str, Any] = {"integration_ref": staging_integration_ref, "has_unverified": bool(unverified_integrated or remaining_isolated)}
     try:
         if "convergence_ref" in inspect.signature(initialize_staging_branch_fn).parameters:
