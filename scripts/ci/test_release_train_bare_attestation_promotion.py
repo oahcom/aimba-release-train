@@ -8,9 +8,14 @@ import unittest
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from scripts.ci._release_train_attested_replay import prepare_staging_attested_batch
+from scripts.ci._release_train_attestation_helpers import _collect_verified_attestors
+from scripts.ci._release_train_attested_replay import (
+    _append_verified_via,
+    _promote_bare_attested_ancestors,
+    prepare_staging_attested_batch,
+)
 from scripts.ci.release_train_git_utils import replay_verified_commits
-from scripts.ci.release_train_integration import initialize_staging_branch
+from scripts.ci.release_train_integration import audit_integrated_commits, initialize_staging_branch
 
 ATTESTOR_PR = 4187
 
@@ -108,7 +113,12 @@ class BareAttestationPromotionRealGitTests(unittest.TestCase):
         )
 
     def _bare_isolated(self, sha: str) -> Dict[str, Any]:
-        return {"commit": {"sha": sha}, "pr_number": None, "reason": "commit subject has no (#PR) reference"}
+        return {
+            "commit": {"sha": sha},
+            "pr_number": None,
+            "confirmed_bare_commit": True,
+            "reason": "commit subject has no (#PR) reference",
+        }
 
     def _ejected_entry(self, sha: str) -> Dict[str, Any]:
         return {"number": 0, "commit": sha, "reason": "evidence: commit subject has no (#PR) reference"}
@@ -166,6 +176,7 @@ class BareAttestationPromotionRealGitTests(unittest.TestCase):
         isolated = [{
             "commit": {"sha": self.zero_sha},
             "pr_number": None,
+            "confirmed_bare_commit": True,
             "reason": "PR labels metadata is missing or malformed",
             "metadata_validation_error": "PR labels metadata is missing or malformed",
         }]
@@ -173,6 +184,134 @@ class BareAttestationPromotionRealGitTests(unittest.TestCase):
 
         self.assertEqual([_sha_of(item) for item in prepared], [self.attestor_sha])
         self.assertEqual(ejected, [self._ejected_entry(self.zero_sha)])
+
+    def test_lookup_failed_pr_number_none_record_is_not_promoted(self) -> None:
+        """Real-git negative test: pr_number=None from a failed/unconfirmed lookup is never promoted."""
+        attestors = _collect_verified_attestors([self._attestor_record()], repo_dir=str(self.repo.work))
+        self.assertEqual(len(attestors), 1)
+        unconfirmed_cases = [
+            {"commit": {"sha": self.zero_sha}, "pr_number": None, "reason": "audit error: gh 502 bad gateway"},
+            {
+                "commit": {"sha": self.zero_sha},
+                "pr_number": None,
+                "confirmed_bare_commit": False,
+                "reason": "commit subject has no (#PR) reference; reverse lookup: no authoritative commit-to-PR resolver is configured",
+            },
+            {
+                "commit": {"sha": self.zero_sha},
+                "pr_number": None,
+                "confirmed_bare_commit": "yes",
+                "reason": "commit subject has no (#PR) reference",
+            },
+        ]
+        for record in unconfirmed_cases:
+            with self.subTest(record=record):
+                promoted = _promote_bare_attested_ancestors(
+                    [record], attestors, repo_dir=str(self.repo.work), append_verified_via_fn=_append_verified_via,
+                )
+                self.assertEqual(promoted, [])
+                ejected = [self._ejected_entry(self.zero_sha)]
+                prepared = self._prepare([self._attestor_record()], [record], ejected=ejected)
+                self.assertEqual([_sha_of(item) for item in prepared], [self.attestor_sha])
+                self.assertEqual(ejected, [self._ejected_entry(self.zero_sha)])
+
+    def test_audit_integrated_commits_positive_bare_vs_lookup_failure_fail_closed(self) -> None:
+        """End-to-end real-git audit -> bare promotion: only authoritative 0-PR proof promotes."""
+        branch = "release/2026-12-17"
+        attestors = _collect_verified_attestors([self._attestor_record()], repo_dir=str(self.repo.work))
+        commit_entry = {"sha": self.zero_sha, "subject": "feat: historical bare change"}
+
+        # 1) Authoritative resolve_pr_number returns None -> confirmed_bare_commit=True -> promoted
+        _, unv_confirmed = audit_integrated_commits(
+            [commit_entry], lambda _n: None, lambda _m: (True, "ok"),
+            repo_dir=str(self.repo.work), resolve_pr_number=lambda _sha: None, integration_branch=branch,
+        )
+        self.assertEqual(len(unv_confirmed), 1)
+        self.assertIs(unv_confirmed[0].get("confirmed_bare_commit"), True)
+        self.assertNotIn("metadata_validation_error", unv_confirmed[0])
+        promoted_ok = _promote_bare_attested_ancestors(
+            unv_confirmed, attestors, repo_dir=str(self.repo.work), append_verified_via_fn=_append_verified_via,
+        )
+        self.assertEqual([_sha_of(item) for item in promoted_ok], [self.zero_sha])
+
+        # 2) API error during resolve_pr_number -> metadata_validation_error set, NOT bare -> not promoted
+        def _raise_api(_sha: str) -> Optional[int]:
+            raise RuntimeError("gh 502 bad gateway")
+
+        _, unv_api_err = audit_integrated_commits(
+            [commit_entry], lambda _n: None, lambda _m: (True, "ok"),
+            repo_dir=str(self.repo.work), resolve_pr_number=_raise_api, integration_branch=branch,
+        )
+        self.assertEqual(len(unv_api_err), 1)
+        self.assertIsNone(unv_api_err[0].get("pr_number"))
+        self.assertNotIn("confirmed_bare_commit", unv_api_err[0])
+        self.assertIn("audit error: gh 502 bad gateway", unv_api_err[0].get("metadata_validation_error", ""))
+        self.assertEqual(
+            _promote_bare_attested_ancestors(
+                unv_api_err, attestors, repo_dir=str(self.repo.work), append_verified_via_fn=_append_verified_via,
+            ),
+            [],
+        )
+
+        # 3) Resolved PR metadata missing/mismatch -> metadata_validation_error set, NOT bare -> not promoted
+        _, unv_meta_missing = audit_integrated_commits(
+            [commit_entry], lambda _n: None, lambda _m: (True, "ok"),
+            repo_dir=str(self.repo.work), resolve_pr_number=lambda _sha: 4190, integration_branch=branch,
+        )
+        self.assertEqual(len(unv_meta_missing), 1)
+        self.assertIsNone(unv_meta_missing[0].get("pr_number"))
+        self.assertNotIn("confirmed_bare_commit", unv_meta_missing[0])
+        self.assertTrue(unv_meta_missing[0].get("metadata_validation_error"))
+        self.assertEqual(
+            _promote_bare_attested_ancestors(
+                unv_meta_missing, attestors, repo_dir=str(self.repo.work), append_verified_via_fn=_append_verified_via,
+            ),
+            [],
+        )
+
+        # 4) No resolver configured -> NOT confirmed bare -> not promoted
+        _, unv_no_resolver = audit_integrated_commits(
+            [commit_entry], lambda _n: None, lambda _m: (True, "ok"),
+            repo_dir=str(self.repo.work), integration_branch=branch,
+        )
+        self.assertEqual(len(unv_no_resolver), 1)
+        self.assertIsNone(unv_no_resolver[0].get("pr_number"))
+        self.assertNotIn("confirmed_bare_commit", unv_no_resolver[0])
+        self.assertEqual(
+            _promote_bare_attested_ancestors(
+                unv_no_resolver, attestors, repo_dir=str(self.repo.work), append_verified_via_fn=_append_verified_via,
+            ),
+            [],
+        )
+
+        # 5) fetch_prs_for_commit invalid response vs empty list []
+        _, unv_bad_rest = audit_integrated_commits(
+            [commit_entry], lambda _n: None, lambda _m: (True, "ok"),
+            repo_dir=str(self.repo.work), fetch_prs_for_commit=lambda _sha: {"error": "bad gateway"},
+            integration_branch=branch,
+        )
+        self.assertNotIn("confirmed_bare_commit", unv_bad_rest[0])
+        self.assertTrue(unv_bad_rest[0].get("metadata_validation_error"))
+        self.assertEqual(
+            _promote_bare_attested_ancestors(
+                unv_bad_rest, attestors, repo_dir=str(self.repo.work), append_verified_via_fn=_append_verified_via,
+            ),
+            [],
+        )
+
+        _, unv_empty_rest = audit_integrated_commits(
+            [commit_entry], lambda _n: None, lambda _m: (True, "ok"),
+            repo_dir=str(self.repo.work), fetch_prs_for_commit=lambda _sha: [],
+            integration_branch=branch,
+        )
+        self.assertIs(unv_empty_rest[0].get("confirmed_bare_commit"), True)
+        self.assertNotIn("metadata_validation_error", unv_empty_rest[0])
+        self.assertEqual(
+            [_sha_of(item) for item in _promote_bare_attested_ancestors(
+                unv_empty_rest, attestors, repo_dir=str(self.repo.work), append_verified_via_fn=_append_verified_via,
+            )],
+            [self.zero_sha],
+        )
 
     def test_pr_backed_record_hard_label_gate_still_rejects(self) -> None:
         blocked = {
