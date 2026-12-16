@@ -17,6 +17,9 @@ _CI_DIR = str(Path(__file__).resolve().parent)
 if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
+sys.modules.setdefault("owner_scope_roster", sys.modules[__name__])
+sys.modules.setdefault("scripts.ci.owner_scope_roster", sys.modules[__name__])
+
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent / "config" / "release-owners.json"
 _CONTROL_PLANE_ROOT = Path(__file__).resolve().parents[2]
 

@@ -2,19 +2,40 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
+import json
 import os
 import sqlite3
+import subprocess
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
 
 from scripts.ci import owner_gate_state as ogs
+from scripts.ci import owner_scope_roster as osr
 from scripts.ci import owner_verdict as ov
+from scripts.ci import release_train_gemini_receipts as gr
 
 SHA = "c" * 40
 SID = "33333333-3333-4333-8333-333333333333"
 SID2 = "44444444-4444-4444-8444-444444444444"
+SID3 = "55555555-5555-4555-8555-555555555555"
+BASE_SHA = "1" * 40
+
+
+def _make_domain_prompt(owner: str, base_sha: str, head_sha: str, fp: str, repo: str = "oahcom/AiMemoryBrainArchitecture") -> str:
+    return (
+        f"Mission for owner {owner}\n"
+        f"- Target Repository: `{repo}`\n"
+        "# MODULE OWNER RELEASE GATE\n"
+        f"- Exact Diff Range (`base..head`): `{base_sha}..{head_sha}`\n"
+        f"- Candidate HEAD SHA (must match verbatim): `{head_sha}`\n"
+        f"- Domain Scope Fingerprint (`base..head`): `{fp}`\n"
+        "## Anti-Bias & Independent Verification\n"
+        f"Verify {head_sha} for owner {owner}.\n"
+    )
 
 
 def _make_approval_reply(owner: str = "B", sha: str = SHA, sid: str = SID, verdict: str = "APPROVE") -> str:
@@ -174,6 +195,360 @@ class TestOwnerGateStateAndDispatchContract(unittest.TestCase):
             reply, sid = ogs.dispatch_chatgpt_owner_eval_with_session(["echo", "ok"], "prompt text")
         self.assertEqual(sid, SID)
         self.assertIn("AIMBA_RELEASE_APPROVAL", reply)
+
+    def test_dispatch_stage1_module_owners_parallel_and_abort_cancel(self) -> None:
+        barrier = threading.Barrier(3, timeout=5.0)
+        sids = {"B": SID, "C": SID2, "D": SID3}
+
+        def _ok_dispatch(_argv: list[str], prompt: str, **_kw) -> tuple[str, str]:
+            oid = prompt.split(":")[0]
+            barrier.wait()
+            return _make_approval_reply(owner=oid, sha=SHA, sid=sids[oid]), sids[oid]
+
+        prompts = [("B", "B:p"), ("C", "C:p"), ("D", "D:p")]
+        out = ogs.dispatch_stage1_module_owners(
+            owner_prompts=prompts,
+            eval_argv=["echo"],
+            round_num=1,
+            last_good_sha=SHA,
+            session_db="/tmp/unused.sqlite3",
+            base_forbidden_sessions=(),
+            verify_owner_session_fn=lambda *a, **kw: (True, "ok"),
+            find_verified_owner_session_fn=lambda *a, **kw: None,
+            owner_max_workers=3,
+            owner_retry_attempts=1,
+            dispatch_fn=_ok_dispatch,
+        )
+        self.assertEqual([oid for oid, _a, _d in out], ["B", "C", "D"])
+        self.assertTrue(all(app is not None and app.verdict == ov.VERDICT_APPROVE for _, app, _ in out))
+
+        # Failure in one worker triggers abort_event and cancels/skips queued workers
+        started: list[str] = []
+        release_c = threading.Event()
+
+        def _fail_dispatch(_argv: list[str], prompt: str, **_kw) -> tuple[str, str]:
+            oid = prompt.split(":")[0]
+            started.append(oid)
+            if oid == "B":
+                raise RuntimeError("boom_owner_b")
+            if oid == "C":
+                release_c.wait(timeout=1.0)
+            return _make_approval_reply(owner=oid, sha=SHA, sid=SID2), SID2
+
+        with self.assertRaisesRegex(RuntimeError, "boom_owner_b"):
+            ogs.dispatch_stage1_module_owners(
+                owner_prompts=[("B", "B:p"), ("C", "C:p"), ("D", "D:p"), ("E", "E:p")],
+                eval_argv=["echo"],
+                round_num=1,
+                last_good_sha=SHA,
+                session_db="/tmp/unused.sqlite3",
+                base_forbidden_sessions=(),
+                verify_owner_session_fn=lambda *a, **kw: (True, "ok"),
+                find_verified_owner_session_fn=lambda *a, **kw: None,
+                owner_max_workers=2,
+                owner_retry_attempts=1,
+                dispatch_fn=_fail_dispatch,
+            )
+        self.assertNotIn("E", started)
+
+    def test_per_pr_disjoint_scope_reuse_and_overlap_fail_closed(self) -> None:
+        def _git(cwd: Path, *args: str) -> str:
+            return subprocess.check_output(["git", *args], cwd=str(cwd), text=True).strip()
+
+        owners_cfg = {
+            "schema_version": 1,
+            "chief_owner": "A",
+            "owners": {
+                "A": {"id": "A", "name": "Chief", "role": "chief", "path_prefixes": []},
+                "B": {"id": "B", "name": "Core", "role": "module", "path_prefixes": ["crates/core/"]},
+            },
+        }
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            repo.mkdir()
+            _git(repo, "init", "-b", "main")
+            _git(repo, "config", "user.email", "t@example.com")
+            _git(repo, "config", "user.name", "Test")
+            (repo / "crates" / "core").mkdir(parents=True)
+            (repo / "crates" / "core" / "a.rs").write_text("fn a() {}\n", encoding="utf-8")
+            (repo / "crates" / "core" / "b.rs").write_text("fn b() {}\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "base")
+            base_sha = _git(repo, "rev-parse", "HEAD")
+
+            _git(repo, "checkout", "-b", "pr101", base_sha)
+            (repo / "crates" / "core" / "a.rs").write_text("fn a() { 1; }\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "pr101")
+            sha101 = _git(repo, "rev-parse", "HEAD")
+
+            _git(repo, "checkout", "-b", "pr102", base_sha)
+            (repo / "crates" / "core" / "b.rs").write_text("fn b() { 2; }\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "pr102")
+            sha102 = _git(repo, "rev-parse", "HEAD")
+
+            _git(repo, "checkout", "-b", "pr103", base_sha)
+            (repo / "crates" / "core" / "a.rs").write_text("fn a() { 3; }\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "pr103")
+            sha103 = _git(repo, "rev-parse", "HEAD")
+
+            _git(repo, "checkout", "-b", "rel", sha101)
+            _git(repo, "merge", "--no-ff", "-m", "merge 102", sha102)
+            rel_sha = _git(repo, "rev-parse", "HEAD")
+
+            scopes = osr.collect_disjoint_pr_owner_scopes(
+                repo, owner_id="B", owners_cfg=owners_cfg, base_sha=base_sha, release_sha=rel_sha,
+                pr_head_shas={101: sha101, 102: sha102}, expected_pr_numbers=[101, 102],
+                repo="oahcom/AiMemoryBrainArchitecture",
+            )
+            self.assertIsNotNone(scopes)
+            self.assertEqual([n for n, _h, _fp in scopes], [101, 102])
+            # Overlapping path PRs must fail closed
+            self.assertIsNone(osr.collect_disjoint_pr_owner_scopes(
+                repo, owner_id="B", owners_cfg=owners_cfg, base_sha=base_sha, release_sha=rel_sha,
+                pr_head_shas={101: sha101, 103: sha103}, expected_pr_numbers=[101, 103],
+                repo="oahcom/AiMemoryBrainArchitecture",
+            ))
+
+            batch_fp = osr.compute_owner_domain_scope_fingerprint(
+                repo, "B", owners_cfg, base_sha=base_sha, release_sha=rel_sha,
+                changed_files=["crates/core/a.rs", "crates/core/b.rs"], repo="oahcom/AiMemoryBrainArchitecture",
+            )
+            self.assertIsNotNone(batch_fp)
+            batch_prompt = _make_domain_prompt("B", base_sha, rel_sha, batch_fp)
+            p101 = _make_domain_prompt("B", base_sha, sha101, scopes[0][2])
+            p102 = _make_domain_prompt("B", base_sha, sha102, scopes[1][2])
+            db = Path(td) / "sessions.sqlite3"
+            _init_chatgpt_jobs_db(db, [
+                (SID, "succeeded", p101, _make_approval_reply(owner="B", sha=sha101, sid=SID), "2026-12-16T01:00:00Z"),
+                (SID2, "succeeded", p102, _make_approval_reply(owner="B", sha=sha102, sid=SID2), "2026-12-16T01:01:00Z"),
+            ])
+            hit = ogs.find_per_pr_owner_scope_approval_in_receipts(
+                db, release_sha=rel_sha, expected_owner="B", expected_prompt=batch_prompt,
+                owner_prompt_matcher=lambda p, o: f"owner {o}" in p,
+                verify_owner_session_fn=lambda *a, **kw: (True, "ok"),
+                base_sha=base_sha, domain_scope_fingerprint=batch_fp,
+                now_ts=1797383000.0, repo="oahcom/AiMemoryBrainArchitecture",
+                repo_root=repo, owners_cfg=owners_cfg, pr_head_shas={101: sha101, 102: sha102},
+                expected_pr_numbers=[101, 102],
+            )
+            self.assertIsNotNone(hit)
+            self.assertEqual(hit[0].release_sha, rel_sha)
+            self.assertEqual(hit[0].verdict, ov.VERDICT_APPROVE)
+            # Missing one PR receipt (forbidden SID2) must fail closed
+            miss = ogs.find_per_pr_owner_scope_approval_in_receipts(
+                db, release_sha=rel_sha, expected_owner="B", expected_prompt=batch_prompt,
+                owner_prompt_matcher=lambda p, o: f"owner {o}" in p,
+                forbidden_sessions=(SID2,),
+                verify_owner_session_fn=lambda *a, **kw: (True, "ok"),
+                base_sha=base_sha, domain_scope_fingerprint=batch_fp,
+                now_ts=1797383000.0, repo="oahcom/AiMemoryBrainArchitecture",
+                repo_root=repo, owners_cfg=owners_cfg, pr_head_shas={101: sha101, 102: sha102},
+                expected_pr_numbers=[101, 102],
+            )
+            self.assertIsNone(miss)
+
+    def test_bounded_concurrency_stagger_budget_abort_and_gh_write_retry(self) -> None:
+        now = [100.0]
+        ctrl = ogs.SharedAbortController(grace_seconds=5.0, clock_fn=lambda: now[0])
+        self.assertIsNone(ctrl.shutdown_deadline())
+        ctrl.trigger()
+        self.assertTrue(ctrl.is_set())
+        self.assertEqual(ctrl.shutdown_deadline(), 105.0)
+        now[0] = 120.0
+        ctrl.trigger()
+        self.assertEqual(ctrl.shutdown_deadline(), 105.0)
+
+        sleeps: list[float] = []
+        t = [10.0]
+        gate = ogs._SubmitStaggerGate(0.2, clock_fn=lambda: t[0], sleep_fn=lambda d: (sleeps.append(d), t.__setitem__(0, t[0] + d)))
+        gate.wait_turn()
+        gate.wait_turn()
+        self.assertTrue(len(sleeps) >= 1)
+        with self.assertRaises(ogs.PreDispatchBudgetExhaustedError):
+            gate.wait_turn(deadline_monotonic=t[0] + 0.05)
+        ev = threading.Event()
+        ev.set()
+        with self.assertRaises(InterruptedError):
+            gate.wait_turn(abort_event=ev)
+
+        # GitHub write retry: 429 retries and succeeds; auth 403 does not retry; abort_event interrupts
+        calls: list[int] = []
+        def _flaky_429(*_a, **_kw):
+            calls.append(1)
+            return subprocess.CompletedProcess([], 0 if len(calls) == 2 else 1, "", "HTTP 429 Too Many Requests" if len(calls) == 1 else "")
+        res = ogs.run_github_write_with_retry(["gh", "api"], max_retries=2, base_delay_seconds=0.0, run_fn=_flaky_429)
+        self.assertEqual(res.returncode, 0)
+        self.assertEqual(len(calls), 2)
+
+        auth_calls: list[int] = []
+        def _auth_403(*_a, **_kw):
+            auth_calls.append(1)
+            return subprocess.CompletedProcess([], 1, "", "HTTP 403 Resource not accessible by integration")
+        res_403 = ogs.run_github_write_with_retry(["gh", "api"], max_retries=2, base_delay_seconds=0.0, run_fn=_auth_403)
+        self.assertEqual(res_403.returncode, 1)
+        self.assertEqual(len(auth_calls), 1)
+
+        with self.assertRaises(InterruptedError):
+            ogs.run_github_write_with_retry(["gh", "api"], abort_event=ev, run_fn=_flaky_429)
+
+        # _resolve_bounded_float handles OverflowError on huge explicit int
+        self.assertEqual(ogs.resolve_time_budget_seconds(10**400), float(ogs.DEFAULT_TIME_BUDGET_SECONDS))
+
+    def test_attempt_lock_dead_pid_stale_ttl_caps_and_terminal_outcome(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            st = Path(td) / "state.json"
+            env = {"AIMBA_OWNER_GATE_STALE_ATTEMPT_TTL_SECONDS": "60", "AIMBA_OWNER_GATE_MAX_STALE_RECOVERIES": "1"}
+            # Reserve by pid 111
+            self.assertTrue(ogs.try_reserve_attempt_with_lock(
+                st, "oahcom/r", 10, 1, SHA, lock_fn=_noop_lock, max_runs=2,
+                now_fn=lambda: 1000.0, pid_fn=lambda: 111, is_pid_alive_fn=lambda _p: True, env=env,
+            ))
+            # Dead PID recovery succeeds once (recovery 1/1)
+            self.assertTrue(ogs.try_reserve_attempt_with_lock(
+                st, "oahcom/r", 10, 1, SHA, lock_fn=_noop_lock, max_runs=2,
+                now_fn=lambda: 1005.0, pid_fn=lambda: 222, is_pid_alive_fn=lambda _p: False, env=env,
+            ))
+            # Second stale recovery hits max_stale_recoveries=1 -> fail closed
+            self.assertFalse(ogs.try_reserve_attempt_with_lock(
+                st, "oahcom/r", 10, 1, SHA, lock_fn=_noop_lock, max_runs=2,
+                now_fn=lambda: 1010.0, pid_fn=lambda: 333, is_pid_alive_fn=lambda _p: False, env=env,
+            ))
+            # Separate PR: stale TTL expiry recovers when now advances >= 60s
+            self.assertTrue(ogs.try_reserve_attempt_with_lock(
+                st, "oahcom/r", 11, 1, SHA, lock_fn=_noop_lock, max_runs=2,
+                now_fn=lambda: 1000.0, pid_fn=lambda: 111, is_pid_alive_fn=lambda _p: True, env=env,
+            ))
+            self.assertTrue(ogs.try_reserve_attempt_with_lock(
+                st, "oahcom/r", 11, 1, SHA, lock_fn=_noop_lock, max_runs=2,
+                now_fn=lambda: 1070.0, pid_fn=lambda: 222, is_pid_alive_fn=lambda _p: True, env=env,
+            ))
+            # Terminal outcome blocks further reservation even with dead PID & expired TTL
+            ogs.mark_attempt_outcome_with_lock(
+                st, "oahcom/r", 11, 1, SHA, outcome_status="completed", lock_fn=_noop_lock, now_fn=lambda: 1075.0,
+            )
+            self.assertFalse(ogs.try_reserve_attempt_with_lock(
+                st, "oahcom/r", 11, 1, SHA, lock_fn=_noop_lock, max_runs=2,
+                now_fn=lambda: 2000.0, pid_fn=lambda: 444, is_pid_alive_fn=lambda _p: False,
+                env={"AIMBA_OWNER_GATE_STALE_ATTEMPT_TTL_SECONDS": "60", "AIMBA_OWNER_GATE_MAX_STALE_RECOVERIES": "5"},
+            ))
+            # max_rollbacks=1 allows 1 rollback and blocks the 2nd
+            self.assertTrue(ogs.try_reserve_attempt_with_lock(
+                st, "oahcom/r", 12, 1, SHA, lock_fn=_noop_lock, max_runs=2,
+                now_fn=lambda: 1000.0, pid_fn=lambda: 111, is_pid_alive_fn=lambda _p: True,
+            ))
+            self.assertTrue(ogs.release_reserved_attempt_on_transient_error_with_lock(
+                st, "oahcom/r", 12, 1, SHA, lock_fn=_noop_lock, max_rollbacks=1,
+            ))
+            self.assertTrue(ogs.try_reserve_attempt_with_lock(
+                st, "oahcom/r", 12, 1, SHA, lock_fn=_noop_lock, max_runs=2,
+                now_fn=lambda: 1005.0, pid_fn=lambda: 111, is_pid_alive_fn=lambda _p: True,
+            ))
+            self.assertFalse(ogs.release_reserved_attempt_on_transient_error_with_lock(
+                st, "oahcom/r", 12, 1, SHA, lock_fn=_noop_lock, max_rollbacks=1,
+            ))
+
+    def test_chatgpt_jobs_sqlite_reject_filter_max_age_corrupt_and_dual_db_domain_scope(self) -> None:
+        app = ov.OwnerApproval(owner="B", release_sha=SHA, session_id=SID, verdict="APPROVE", rejected_prs=(), summary="verified cleanly")
+        rej = ov.OwnerApproval(owner="B", release_sha=SHA, session_id=SID2, verdict="REJECT", rejected_prs=(1,), summary="regression in #1")
+        for name, r_rec, a_rec, want in [
+            ("same_db_older_reject", ("chatgpt", rej, 100.0, 1), ("chatgpt", app, 200.0, 2), False),
+            ("same_db_newer_rowid", ("chatgpt", rej, 100.0, 3), ("chatgpt", app, 200.0, 2), True),
+            ("same_db_clock_skew", ("chatgpt", rej, 200.0, 1), ("chatgpt", app, 200.0, 2), True),
+            ("cross_db_always_blocks", ("gemini", rej, 50.0, 1), ("chatgpt", app, 200.0, 9), True),
+        ]:
+            with self.subTest(case=name):
+                self.assertEqual(ogs._is_reject_blocking_approve(r_rec, a_rec), want)
+
+        fp = "f" * 64
+        old_sha = "2" * 40
+        new_sha = "3" * 40
+        p_old = _make_domain_prompt("B", BASE_SHA, old_sha, fp)
+        p_new = _make_domain_prompt("B", BASE_SHA, new_sha, fp)
+
+        with tempfile.TemporaryDirectory() as td:
+            # Corrupt SQLite must fail closed (blocked=True -> None)
+            corrupt_db = Path(td) / "corrupt.sqlite3"
+            corrupt_db.write_bytes(b"not-a-valid-sqlite-database")
+            recs, blocked = ogs._scan_chatgpt_jobs_canonical(
+                corrupt_db, release_sha=new_sha, oid="B", canon_sha=ogs.canonical_prompt_sha256(p_new),
+                owner_prompt_matcher=lambda p, o: f"owner {o}" in p,
+            )
+            self.assertEqual(recs, [])
+            self.assertTrue(blocked)
+
+            # Lock timeout (sqlite3.OperationalError) must also fail closed (blocked=True)
+            db = Path(td) / "sessions.sqlite3"
+            _init_chatgpt_jobs_db(db, [(SID, "succeeded", p_old, _make_approval_reply(owner="B", sha=old_sha, sid=SID), "2026-12-16T01:00:00Z")])
+            with mock.patch("sqlite3.connect", side_effect=sqlite3.OperationalError("database is locked")):
+                recs_lk, blocked_lk = ogs._scan_chatgpt_jobs_canonical(
+                    db, release_sha=new_sha, oid="B", canon_sha=ogs.canonical_prompt_sha256(p_new),
+                    owner_prompt_matcher=lambda p, o: f"owner {o}" in p,
+                )
+                self.assertEqual(recs_lk, [])
+                self.assertTrue(blocked_lk)
+
+            # max_age_seconds expiry vs valid reuse on domain_scope_fingerprint
+            ts_2026_0100 = 1797382800.0
+            hit = ogs.find_reusable_owner_approval_in_receipts(
+                db, release_sha=new_sha, expected_owner="B", expected_prompt=p_new,
+                owner_prompt_matcher=lambda p, o: f"owner {o}" in p,
+                verify_owner_session_fn=lambda *a, **kw: (True, "ok"),
+                base_sha=BASE_SHA, domain_scope_fingerprint=fp,
+                domain_scope_max_age_seconds=3600.0, now_ts=ts_2026_0100 + 600.0,
+            )
+            self.assertIsNotNone(hit)
+            expired = ogs.find_reusable_owner_approval_in_receipts(
+                db, release_sha=new_sha, expected_owner="B", expected_prompt=p_new,
+                owner_prompt_matcher=lambda p, o: f"owner {o}" in p,
+                verify_owner_session_fn=lambda *a, **kw: (True, "ok"),
+                base_sha=BASE_SHA, domain_scope_fingerprint=fp,
+                domain_scope_max_age_seconds=3600.0, now_ts=ts_2026_0100 + 7200.0,
+            )
+            self.assertIsNone(expired)
+
+            # Dual-DB reuse: Gemini receipt DB + ChatGPT DB; cross-DB REJECT blocks APPROVE
+            gem_db = gr.receipts_db_path_for(db)
+            gem_db.parent.mkdir(parents=True, exist_ok=True)
+            os.chmod(gem_db.parent, 0o700)
+            gem_archives = gem_db.parent / gr.ARCHIVES_DIR_NAME
+            gem_archives.mkdir(parents=True, exist_ok=True)
+            os.chmod(gem_archives, 0o700)
+            gem_arch = gem_archives / "gem_reply.txt"
+            gem_rej = (
+                "Blocking defect.\n\nAIMBA_RELEASE_APPROVAL:\nowner: B\n"
+                f"release_sha: {old_sha}\nsession_id: {SID2}\nverdict: REJECT\n"
+                "rejected_prs: #99\nsummary: critical bug in #99\n"
+            )
+            gem_arch.write_text(gem_rej, encoding="utf-8")
+            os.chmod(gem_arch, 0o600)
+            rsha = hashlib.sha256(gem_rej.encode("utf-8")).hexdigest()
+            psha = hashlib.sha256(p_old.encode("utf-8")).hexdigest()
+            con = sqlite3.connect(str(gem_db))
+            try:
+                con.execute(
+                    "CREATE TABLE gemini_owner_receipts ("
+                    "session_id TEXT, prompt_text TEXT, prompt_sha256 TEXT, "
+                    "reply_sha256 TEXT, archive_path TEXT, archive_sha256 TEXT, created_at TEXT)"
+                )
+                con.execute(
+                    "INSERT INTO gemini_owner_receipts VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (SID2, p_old, psha, rsha, str(gem_arch), rsha, "2026-12-16T00:30:00Z"),
+                )
+                con.commit()
+            finally:
+                con.close()
+            os.chmod(gem_db, 0o600)
+            blocked_cross = ogs.find_reusable_owner_approval_in_receipts(
+                db, release_sha=new_sha, expected_owner="B", expected_prompt=p_new,
+                owner_prompt_matcher=lambda p, o: f"owner {o}" in p,
+                verify_owner_session_fn=lambda *a, **kw: (True, "ok"),
+                base_sha=BASE_SHA, domain_scope_fingerprint=fp,
+                domain_scope_max_age_seconds=3600.0, now_ts=ts_2026_0100 + 600.0,
+            )
+            self.assertIsNone(blocked_cross)
 
 
 if __name__ == "__main__":

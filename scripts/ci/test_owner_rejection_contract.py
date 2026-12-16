@@ -1,7 +1,10 @@
 """Behavior-contract tests for owner_rejection (rejection scope parsing, validation, metadata, formatting)."""
 from __future__ import annotations
 
+import subprocess
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 
 from scripts.ci import owner_rejection as orej
@@ -78,6 +81,80 @@ class TestOwnerRejectionContract(unittest.TestCase):
         self.assertIn("102", comment)
         self.assertIn("B", comment)
         self.assertIn("null deref", comment)
+
+    def test_isolate_and_replay_remaining_prs_cascade_conflict(self) -> None:
+        def _git(cwd: Path, *args: str) -> str:
+            return subprocess.check_output(["git", *args], cwd=str(cwd), text=True).strip()
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            _git(repo, "init", "-b", "main")
+            _git(repo, "config", "user.email", "t@example.com")
+            _git(repo, "config", "user.name", "Test")
+            (repo / "shared.txt").write_text("line1\n", encoding="utf-8")
+            (repo / "other.txt").write_text("base\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "base")
+            base_sha = _git(repo, "rev-parse", "HEAD")
+
+            # PR #101 modifies shared.txt; PR #102 depends on PR #101's line in shared.txt
+            _git(repo, "checkout", "-b", "pr-chain", base_sha)
+            (repo / "shared.txt").write_text("line1\nfrom-101\n", encoding="utf-8")
+            _git(repo, "add", "shared.txt")
+            _git(repo, "commit", "-m", "pr101")
+            sha101 = _git(repo, "rev-parse", "HEAD")
+
+            (repo / "shared.txt").write_text("line1\nfrom-101\nfrom-102\n", encoding="utf-8")
+            _git(repo, "add", "shared.txt")
+            _git(repo, "commit", "-m", "pr102")
+            sha102 = _git(repo, "rev-parse", "HEAD")
+
+            # PR #103 touches independent other.txt from base
+            _git(repo, "checkout", "-b", "pr-103", base_sha)
+            (repo / "other.txt").write_text("base\nfrom-103\n", encoding="utf-8")
+            _git(repo, "add", "other.txt")
+            _git(repo, "commit", "-m", "pr103")
+            sha103 = _git(repo, "rev-parse", "HEAD")
+            _git(repo, "checkout", "main")
+
+            cands = [
+                SimpleNamespace(pr_number=101, sha=sha101, is_open_pr=False),
+                SimpleNamespace(pr_number=102, sha=sha102, is_open_pr=False),
+                SimpleNamespace(pr_number=103, sha=sha103, is_open_pr=False),
+            ]
+            commit_map = {101: [sha101], 102: [sha102], 103: [sha103]}
+            resolver = lambda _rd, cand, _base, **_kw: (commit_map[cand.pr_number], None)
+
+            # Fail-Closed mode (cascade_skipped_out=None): isolating #101 raises ReplayConflictError on #102
+            with self.assertRaises(orej.ReplayConflictError) as ctx:
+                orej.isolate_and_replay_remaining_prs(
+                    cands,
+                    rejected_prs=[101],
+                    base_sha=base_sha,
+                    staging_branch="release-staging/test",
+                    repo_dir=str(repo),
+                    resolve_candidate_commits=resolver,
+                )
+            self.assertEqual(ctx.exception.rejected_prs, (101,))
+            self.assertEqual(ctx.exception.conflict_chain[0]["pr_number"], 102)
+
+            # Cascade-skip mode: skips conflicting #102, replays independent #103 cleanly
+            skipped: list[dict] = []
+            new_sha, replayed = orej.isolate_and_replay_remaining_prs(
+                cands,
+                rejected_prs=[101],
+                base_sha=base_sha,
+                staging_branch="release-staging/test",
+                repo_dir=str(repo),
+                resolve_candidate_commits=resolver,
+                cascade_skipped_out=skipped,
+            )
+            self.assertEqual([c.pr_number for c in replayed], [103])
+            self.assertEqual(len(skipped), 1)
+            self.assertEqual(skipped[0]["pr_number"], 102)
+            self.assertEqual(skipped[0]["stage"], "owner_reject_cascade")
+            self.assertNotEqual(new_sha, base_sha)
+            self.assertEqual(_git(repo, "symbolic-ref", "--short", "HEAD"), "main")
 
 
 if __name__ == "__main__":

@@ -17,6 +17,9 @@ _CI_DIR = str(Path(__file__).resolve().parent)
 if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
+sys.modules.setdefault("owner_verdict", sys.modules[__name__])
+sys.modules.setdefault("scripts.ci.owner_verdict", sys.modules[__name__])
+
 from owner_rejection import parse_rejection_scope
 from owner_scope_roster import (
     DEFAULT_CONFIG_PATH, _CONTROL_PLANE_ROOT, _read_repo_file,

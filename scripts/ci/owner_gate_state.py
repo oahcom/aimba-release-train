@@ -817,7 +817,11 @@ def _resolve_bounded_float(
         if isinstance(explicit, bool) or not isinstance(explicit, (int, float)):
             _warn_gate(f"invalid {param_name}={explicit!r}; falling back to {default}")
             return float(default)
-        val = float(explicit)
+        try:
+            val = float(explicit)
+        except OverflowError:
+            _warn_gate(f"invalid {param_name}={explicit!r}; falling back to {default}")
+            return float(default)
         if not math.isfinite(val) or _below_min(val) or (not clamp_max and val > max_allowed):
             _warn_gate(f"invalid {param_name}={explicit!r}; falling back to {default}")
             return float(default)

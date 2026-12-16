@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import ast
+import importlib
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
+from scripts.ci import owner_gate_state as ogs
 from scripts.ci import owner_verdict as ov
 from scripts.ci import pr_owner_gate as pog
 
@@ -94,13 +96,33 @@ class TestPrOwnerGateAndWave1BArchitecture(unittest.TestCase):
 
     def test_pr_scan_priority_key_orders_high_priority_and_deprioritizes_dnm(self) -> None:
         pr_normal = {"number": 200, "labels": [], "isDraft": False, "mergeable": "MERGEABLE", "createdAt": "2026-12-16T01:00:00Z"}
-        pr_p0 = {"number": 201, "labels": [{"name": "priority/p0"}], "isDraft": False, "mergeable": "MERGEABLE", "createdAt": "2026-12-16T02:00:00Z"}
+        pr_p0 = {"number": 201, "labels": [{"name": ogs.P0_HOTFIX_LABEL}], "isDraft": False, "mergeable": "MERGEABLE", "createdAt": "2026-12-16T02:00:00Z"}
         pr_dnm = {"number": 202, "labels": [{"name": "do-not-merge"}], "isDraft": False, "mergeable": "MERGEABLE", "createdAt": "2026-12-16T00:30:00Z"}
         pr_conflict = {"number": 203, "labels": [], "isDraft": False, "mergeable": "CONFLICTING", "createdAt": "2026-12-16T00:45:00Z"}
 
-        ordered = [p["number"] for p in sorted([pr_dnm, pr_conflict, pr_normal, pr_p0], key=pog.pr_scan_priority_key)]
-        self.assertLess(ordered.index(201), ordered.index(202))
+        def _verify_hotfix(_repo: str, pr_num: int, _label: str, _trusted: frozenset[str]) -> tuple[bool, str]:
+            return (pr_num == 201, "verified_hotfix" if pr_num == 201 else "denied")
+
+        ordered = [
+            p["number"]
+            for p in sorted(
+                [pr_dnm, pr_conflict, pr_normal, pr_p0],
+                key=lambda pr: pog.pr_scan_priority_key(pr, hotfix_verifier_fn=_verify_hotfix),
+            )
+        ]
+        self.assertLess(ordered.index(201), ordered.index(200))
         self.assertLess(ordered.index(200), ordered.index(202))
+
+    def test_dual_path_import_module_identity(self) -> None:
+        bare_rej = importlib.import_module("owner_rejection")
+        pkg_rej = importlib.import_module("scripts.ci.owner_rejection")
+        bare_ver = importlib.import_module("owner_verdict")
+        pkg_ver = importlib.import_module("scripts.ci.owner_verdict")
+        bare_ros = importlib.import_module("owner_scope_roster")
+        pkg_ros = importlib.import_module("scripts.ci.owner_scope_roster")
+        self.assertIs(bare_rej.ReplayConflictError, pkg_rej.ReplayConflictError)
+        self.assertIs(bare_ver.OwnerApproval, pkg_ver.OwnerApproval)
+        self.assertIs(bare_ros, pkg_ros)
 
     def test_verify_issue_owner_comments_fail_closed_and_accepts_verified_approve(self) -> None:
         sha = "d" * 40
@@ -174,6 +196,49 @@ class TestPrOwnerGateAndWave1BArchitecture(unittest.TestCase):
         )
         self.assertEqual(executed, [2])
         self.assertEqual(res["action"], "ran")
+
+    def test_stale_head_receipt_handler_boundaries(self) -> None:
+        cases = [
+            ("passed_no_trigger", "passed", 1, 2, False, False, False, "awaiting_explicit_retry", 0, 0),
+            ("passed_cap_no_trigger", "passed", 2, 2, False, False, False, "attempt_already_recorded", 0, 0),
+            ("passed_cap_with_trigger", "passed", 2, 2, True, True, False, "attempt_already_recorded", 1, 0),
+            ("auto_bypass_no_trigger", "auto_bypassed", 2, 2, False, False, True, "awaiting_explicit_retry", 0, 0),
+            ("auto_bypass_cap_reissue", "auto_bypassed", 2, 2, True, True, True, "reissued_bypass", 1, 1),
+        ]
+        for name, status, run_count, max_runs, has_trig, has_lbl, with_reissue, want_act, want_rm, want_re in cases:
+            with self.subTest(case=name):
+                removed: list[int] = []
+                reissued: list[int] = []
+                pr = {"number": 334, "labels": [{"name": "owner-gate-retry"}] if has_lbl else []}
+                latest = SimpleNamespace(status=status, head="f" * 40, run_number=run_count, verdict="APPROVE")
+                res = pog.handle_stale_passed_or_bypassed_receipt(
+                    repo="oahcom/AiMemoryBrainArchitecture",
+                    pr=pr,
+                    pr_number=334,
+                    head_sha="e" * 40,
+                    comments=[],
+                    latest=latest,
+                    run_count=run_count,
+                    trusted_logins=frozenset({"oahcom"}),
+                    max_runs=max_runs,
+                    retry_label="owner-gate-retry",
+                    cycle_deadline=None,
+                    clock_fn=None,
+                    has_explicit_retry_trigger_fn=lambda *a, **kw: has_trig,
+                    remove_retry_label_fn=lambda _r, n: removed.append(n),
+                    safe_remove_retry_label_fn=lambda fn, r, n: fn(r, n),
+                    try_reserve_attempt_fn=lambda *a, **kw: True,
+                    execute_reserved_run_fn=lambda rn: (False, {"action": "ran", "run": rn}),
+                    make_transient_rollback_action_fn=lambda *a, **kw: {"action": "rollback"},
+                    pre_dispatch_budget_error_cls=RuntimeError,
+                    action_cls=lambda **kw: kw,
+                    reissue_auto_bypass_fn=(
+                        (lambda: (reissued.append(1) or {"action": "reissued_bypass"})) if with_reissue else None
+                    ),
+                )
+                self.assertEqual(res["action"], want_act)
+                self.assertEqual(len(removed), want_rm)
+                self.assertEqual(len(reissued), want_re)
 
 
 if __name__ == "__main__":

@@ -12,6 +12,9 @@ _CI_DIR = str(Path(__file__).resolve().parent)
 if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
+sys.modules.setdefault("owner_rejection", sys.modules[__name__])
+sys.modules.setdefault("scripts.ci.owner_rejection", sys.modules[__name__])
+
 from release_train_git_utils import _require_hex40, _run_git, merge_tree_conflicts
 from release_train_integration import replay_verified_commits
 from release_train_integration_evidence import _patch_id

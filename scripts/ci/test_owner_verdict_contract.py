@@ -143,6 +143,100 @@ class TestOwnerVerdictContract(unittest.TestCase):
         self.assertTrue(bool(ov.classify_unknown_bug_code("outside body conflict")))
         self.assertTrue(bool(ov.classify_unknown_bug_code("unrecognized random failure")))
 
+    def test_tristate_adversarial_bypass_and_conflict_table(self) -> None:
+        cases = [
+            # HTML attributes / unclosed tags
+            (
+                "html_unclosed_tag_conflict",
+                '<div title="ok">Final verdict: REJECT this release.\n\n' + _approval_block(verdict="APPROVE"),
+                ov.VERDICT_UNKNOWN,
+                ov.BUG_CODE_CONFLICTING_VERDICT,
+            ),
+            (
+                "html_attr_safe_non_conflict",
+                '<a title="REJECT" href="https://example.com">reviewed</a>\n\n' + _approval_block(verdict="APPROVE"),
+                ov.VERDICT_APPROVE,
+                "",
+            ),
+            # JSON / Unicode \u escape conflict
+            (
+                "json_unicode_escape_conflict",
+                '{"verdict": "\\u0052EJECT"}\n\n' + _approval_block(verdict="APPROVE"),
+                ov.VERDICT_UNKNOWN,
+                ov.BUG_CODE_CONFLICTING_VERDICT,
+            ),
+            # Multi-line rejection phrase
+            (
+                "multiline_rejection_phrase",
+                "Final verdict:\nREJECT\n\n" + _approval_block(verdict="APPROVE"),
+                ov.VERDICT_UNKNOWN,
+                ov.BUG_CODE_CONFLICTING_VERDICT,
+            ),
+            # Trailing fenced authoritative block extraction
+            (
+                "trailing_fenced_rejected_without_session_binding",
+                "All module invariants verified.\n\n```yaml\n" + _approval_block(verdict="APPROVE") + "```\n",
+                False,
+                ov.VERDICT_UNKNOWN,
+                ov.BUG_CODE_MISSING_APPROVAL_BLOCK,
+            ),
+            (
+                "trailing_fenced_accepted_with_session_binding",
+                "All module invariants verified.\n\n```yaml\n" + _approval_block(verdict="APPROVE") + "```\n",
+                True,
+                ov.VERDICT_APPROVE,
+                "",
+            ),
+            # Duplicate field in approval block
+            (
+                "duplicate_field_malformed",
+                _approval_block(verdict="APPROVE") + "verdict: APPROVE\n",
+                ov.VERDICT_UNKNOWN,
+                ov.BUG_CODE_MALFORMED_APPROVAL_BLOCK,
+            ),
+            # Unknown field in approval block
+            (
+                "unknown_field_malformed",
+                _approval_block(verdict="APPROVE") + "extra_field: surprise\n",
+                ov.VERDICT_UNKNOWN,
+                ov.BUG_CODE_MALFORMED_APPROVAL_BLOCK,
+            ),
+            # Boilerplate / too-short summary on APPROVE
+            (
+                "boilerplate_short_summary",
+                _approval_block(verdict="APPROVE", summary="lgtm"),
+                ov.VERDICT_UNKNOWN,
+                ov.BUG_CODE_MALFORMED_APPROVAL_BLOCK,
+            ),
+            # Explicit verdict: UNKNOWN
+            (
+                "explicit_unknown_verdict",
+                _approval_block(verdict="UNKNOWN", rejected_prs="none", summary="diff evidence truncated"),
+                ov.VERDICT_UNKNOWN,
+                ov.BUG_CODE_EXPLICIT_UNKNOWN_VERDICT,
+            ),
+        ]
+        for item in cases:
+            if len(item) == 5:
+                name, body, req_sid, want_verdict, want_bug = item
+            else:
+                name, body, want_verdict, want_bug = item
+                req_sid = False
+            with self.subTest(case=name):
+                parsed, reason = ov.parse_owner_approval_tristate(
+                    body,
+                    expected_owner="B",
+                    expected_sha=SHA,
+                    expected_session_id=SID,
+                    require_expected_session_id=req_sid,
+                )
+                self.assertEqual(parsed.verdict, want_verdict, f"{name}: {reason}")
+                if want_verdict == ov.VERDICT_UNKNOWN:
+                    self.assertTrue(parsed.is_bug, f"{name}: expected is_bug=True")
+                    self.assertEqual(parsed.bug_code, want_bug, f"{name}: reason={reason}")
+                else:
+                    self.assertFalse(parsed.is_bug, f"{name}: unexpected bug {parsed.bug_code}")
+
 
 if __name__ == "__main__":
     unittest.main()
