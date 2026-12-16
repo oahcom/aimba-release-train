@@ -161,6 +161,11 @@ def evaluate_checks(check_runs: Sequence[Dict[str, Any]], required: Sequence[str
     return "SUCCESS", []
 
 
+def sort_prs_with_p0_hotfix(prs: Sequence[Any], *, trusted_hotfix_prs: frozenset[int] = frozenset()) -> List[Any]:
+    """Sort PRs with verified P0 hotfix PRs first, then by (created_at, number)."""
+    return sorted(prs, key=lambda p: (0 if p.number in trusted_hotfix_prs else 1, p.created_at, p.number))
+
+
 def select_eligible_prs(
     prs: Sequence[CandidatePR],
     required: Sequence[str] = REQUIRED_CHECKS,
@@ -172,10 +177,11 @@ def select_eligible_prs(
     require_linked_issue: bool = True,
     issue_verifier: Optional[Callable[[int], Tuple[bool, str]]] = None,
     repo_name: str = "",
+    trusted_hotfix_prs: frozenset[int] = frozenset(),
 ) -> Tuple[List[CandidatePR], List[Tuple[int, str]]]:
     eligible: List[CandidatePR] = []
     skipped: List[Tuple[int, str]] = []
-    for pr in sorted(prs, key=lambda p: (p.created_at, p.number)):
+    for pr in sort_prs_with_p0_hotfix(prs, trusted_hotfix_prs=trusted_hotfix_prs):
         if pr.is_draft:
             skipped.append((pr.number, "draft"))
             continue
@@ -192,23 +198,15 @@ def select_eligible_prs(
             continue
         if require_linked_issue:
             ok_issue, issue_reason = verify_pr_issue_binding(
-                pr_number=pr.number,
-                title=pr.title,
-                body=pr.body,
-                closing_issues=pr.closing_issues,
-                labels=pr.labels,
-                repo_name=repo_name,
-                issue_verifier=issue_verifier,
+                pr_number=pr.number, title=pr.title, body=pr.body, closing_issues=pr.closing_issues,
+                labels=pr.labels, repo_name=repo_name, issue_verifier=issue_verifier,
             )
             if not ok_issue:
                 skipped.append((pr.number, issue_reason))
                 continue
         if require_review_evidence:
             ok_rev, rev_reason = verify_review_evidence(
-                pr.comments,
-                pr.head_sha,
-                session_verifier=session_verifier,
-                pr_number=pr.number,
+                pr.comments, pr.head_sha, session_verifier=session_verifier, pr_number=pr.number,
                 commit_timestamp=resolve_selection_commit_timestamp(pr.created_at, now=now),
             )
             if not ok_rev:

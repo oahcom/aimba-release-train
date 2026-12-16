@@ -191,15 +191,16 @@ class ReleaseApprovalTestCase(unittest.TestCase):
             changed_files=["crates/memory-storage-sqlite/src/lib.rs"],
             diff_summary="storage change",
         )
-        self.assertIn("Anti-Bias & Independent Verification", prompt)
-        self.assertIn("skeptical and adversarial", prompt)
-        self.assertIn("Do NOT anchor on green CI checks", prompt)
-        self.assertIn("original code design intent, boundary contracts, and defensive guards", prompt)
-        self.assertIn("exact repository file paths, symbols", prompt)
-        self.assertIn("ANY real defect or material unverified risk", prompt)
-        self.assertIn("session_id: NOT_AVAILABLE", prompt)
-        self.assertIn("Never fabricate a session UUID", prompt)
-        self.assertIn("trusted dispatcher binds your verified `session_id` automatically", prompt)
+        self.assertIn("## 审查与裁决协议", prompt)
+        self.assertIn("独立对抗性审视立场", prompt)
+        self.assertIn("不锚定 CI 全绿", prompt)
+        self.assertIn("P1 结构复杂度门禁", prompt)
+        self.assertNotIn("原始代码设计意图、边界契约与防御守卫", prompt)
+        self.assertIn("精确 `file:line`、符号/不变量名", prompt)
+        self.assertIn("破坏架构边界或上下游契约", prompt)
+        self.assertNotIn("session_id: NOT_AVAILABLE", prompt)
+        self.assertIn("切勿编造 UUID", prompt)
+        self.assertIn("可信调度器会自动绑定你的已校验 `session_id`", prompt)
 
     def test_approve_summary_rejects_boilerplate_and_short_text_but_accepts_technical_rationale(self) -> None:
         def approval(summary: str) -> str:

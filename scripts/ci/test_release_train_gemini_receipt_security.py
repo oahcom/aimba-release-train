@@ -257,7 +257,8 @@ class TestGeminiReceiptSecurityRegressions(unittest.TestCase):
             self.assertIn("symlink", str(sym_db_ctx.exception))
             r_db.unlink()
 
-            # 3. Fresh DB is pre-created directly at 0600 (no 0644 -> 0600 window, no redundant chmod)
+            # 3. Fresh DB is created via sqlite3.connect inside 0700 dir and tightened to 0600
+            #    without raw os.open/os.close (POSIX fcntl lock safety) or redundant chmod on re-entry
             chmod_calls = []
             real_chmod = os.chmod
             with mock.patch("release_train_gemini_receipts.os.chmod", side_effect=lambda p, m: (chmod_calls.append((Path(p), m)), real_chmod(p, m))[1]):
@@ -266,7 +267,13 @@ class TestGeminiReceiptSecurityRegressions(unittest.TestCase):
                     head_sha=HEAD_SHA, reviewer_slot="reviewer_1", prompt=PROMPT_1, reply=REPLY_1,
                 )
             self.assertEqual(stat.S_IMODE(r_db.lstat().st_mode), 0o600)
-            self.assertNotIn((r_db, 0o600), chmod_calls)
+            self.assertEqual(stat.S_IMODE(r_db.parent.lstat().st_mode), 0o700)
+            self.assertLessEqual(chmod_calls.count((r_db, 0o600)), 1)
+            chmod_calls.clear()
+            with mock.patch("release_train_gemini_receipts.os.chmod", side_effect=lambda p, m: (chmod_calls.append((Path(p), m)), real_chmod(p, m))[1]):
+                con = gr._init_receipts_db(r_db)
+                con.close()
+            self.assertEqual(chmod_calls, [])
 
     def test_pr_gate_verify_rejects_gemini_and_mixed_before_oidc_and_post(self) -> None:
         args = argparse.Namespace(

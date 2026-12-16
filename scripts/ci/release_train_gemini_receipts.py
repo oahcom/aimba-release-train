@@ -434,13 +434,11 @@ def _init_receipts_db(db_file: Path) -> sqlite3.Connection:
         already_ready = st_ino >= 0 and (resolved, st_ino) in _INITIALIZED_RECEIPTS_DBS
         if not already_ready:
             _ensure_private_mode(db_file.parent, 0o700)
-            open_flags = os.O_CREAT | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
-            fd = os.open(str(db_file), open_flags, 0o600)
-            os.close(fd)
         con = sqlite3.connect(str(db_file), timeout=15.0)
         try:
             con.execute("PRAGMA busy_timeout=15000")
             if not already_ready:
+                _ensure_private_mode(db_file, 0o600)
                 con.execute("PRAGMA journal_mode=WAL")
                 con.execute(
                     """

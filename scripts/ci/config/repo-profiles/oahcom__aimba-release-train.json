@@ -1,0 +1,58 @@
+{
+  "schema_version": 1,
+  "repo": "oahcom/aimba-release-train",
+  "enabled": false,
+  "default_branch": "main",
+  "merge_strategy": {
+    "mode": "single_pr_squash",
+    "target_branch_pattern": "^main$",
+    "max_diff_bytes": 28672,
+    "max_commits_per_batch": 1,
+    "require_linked_issue": false
+  },
+  "review_gate": {
+    "provider": "gemini_receipts",
+    "owners_config_path": null,
+    "eval_provider": null,
+    "require_review_evidence": false,
+    "clean_review_rounds": 0,
+    "reviews_per_round": 0,
+    "gemini_hmac_key_path": null,
+    "baseline_mode": null,
+    "trusted_logins": ["oahcom", "oahcom0831-design"]
+  },
+  "required_ci": {
+    "source": "inline_checks",
+    "file_path": null,
+    "checks": [
+      {"context": "pytest", "app_id": 15368}
+    ]
+  },
+  "branch_protection": {
+    "lock_main": true,
+    "watchdog_enabled": true,
+    "strict_status_checks": true,
+    "enforce_admins": true,
+    "allow_force_pushes": false,
+    "allow_deletions": false,
+    "required_linear_history": true,
+    "required_conversation_resolution": false,
+    "reconcile_daily_release_branches": false
+  },
+  "post_merge_deploy": {
+    "deploy_service": null,
+    "circuit_breaker_path": null,
+    "deploy_unit_globs": [],
+    "lockfile_globs": []
+  },
+  "state_isolation": {
+    "lock_file": "/var/lib/aimba-release-train/release-train-oahcom__aimba-release-train.lock",
+    "status_file": "/var/lib/aimba-release-train/status-oahcom__aimba-release-train.json",
+    "attempt_state_file": "/var/lib/aimba-release-train/attempts-oahcom__aimba-release-train.json"
+  },
+  "hotfix_priority": {
+    "enabled": false,
+    "label": "priority:p0-hotfix",
+    "trusted_only": true
+  }
+}
