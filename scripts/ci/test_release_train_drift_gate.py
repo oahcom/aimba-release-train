@@ -19,7 +19,8 @@ REPO_ROOT = CI_DIR.parent.parent
 if str(CI_DIR) not in sys.path:
     sys.path.insert(0, str(CI_DIR))
 
-import release_approval as ra
+import owner_verdict as ra
+import owner_scope_roster as osr
 import release_train_drift_gate as dg
 
 SHA = "a" * 40
@@ -46,7 +47,7 @@ def _init_git_repo_with_ci(root: Path) -> str:
 class TestDomainScopedOwnerPrompts(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.config = ra.load_release_owners(CI_DIR / "config" / "release-owners.json")
+        cls.config = osr.load_release_owners(CI_DIR / "config" / "release-owners.json")
 
     def test_module_owners_receive_domain_scoped_files_and_diff_while_chief_keeps_global_view(self) -> None:
         changed = [

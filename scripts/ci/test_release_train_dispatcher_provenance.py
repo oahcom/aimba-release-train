@@ -115,7 +115,7 @@ class ReleaseTrainDispatcherProvenanceTests(unittest.TestCase):
                 mock.patch.object(GitHubCLI, "eject_pr", return_value=None),
                 mock.patch.object(GitHubCLI, "get_check_runs", return_value=[{"name": c, "status": "completed", "conclusion": "success", "app": {"id": 15368}} for c in REQUIRED_CHECKS]),
                 mock.patch("scripts.ci.release_train._verify_baseline_digest", return_value=0),
-                mock.patch("scripts.ci.release_train.ra.dispatch_chatgpt_owner_eval_with_session", side_effect=fake_dispatch),
+                mock.patch("scripts.ci.owner_gate_state.dispatch_chatgpt_owner_eval_with_session", side_effect=fake_dispatch),
             ):
                 res = run_release_train(
                     "oahcom/AiMemoryBrainArchitecture",
@@ -130,7 +130,7 @@ class ReleaseTrainDispatcherProvenanceTests(unittest.TestCase):
     def test_r16_a03_owner_sqlite_enforces_exact_prompt_sha256_and_baseline_prompt(self) -> None:
         import hashlib, sqlite3, tempfile
         from pathlib import Path
-        from scripts.ci.release_approval import OwnerApproval
+        from scripts.ci.owner_verdict import OwnerApproval
         from scripts.ci.release_train import verify_owner_session_in_sqlite
 
         sha = "78c33a76b88e5a422762f741512d2d91711ee7c0"

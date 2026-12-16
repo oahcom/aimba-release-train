@@ -447,9 +447,9 @@ def validate_session_ids(
 
 
 class _RA:
-    """Lazy proxy for release_approval (avoids startup import cycles)."""
+    """Lazy proxy for owner_verdict (avoids startup import cycles)."""
     def __getattr__(self, k: str) -> Any:
-        m = __import__(f"{__package__}.release_approval", fromlist=["release_approval"]) if __package__ else __import__("release_approval")
+        m = __import__(f"{__package__}.owner_verdict", fromlist=["owner_verdict"]) if __package__ else __import__("owner_verdict")
         return getattr(m, k)
 
 

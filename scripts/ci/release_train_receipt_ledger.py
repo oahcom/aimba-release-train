@@ -41,9 +41,9 @@ for _src, _names in (
     globals().update({n: getattr(_src, n) for n in _names})
 
 class _RA:
-    """Lazy proxy for release_approval (avoids startup cycle via release_train_owner_rejection)."""
+    """Lazy proxy for owner_verdict (avoids startup cycle via owner_rejection)."""
     def __getattr__(self, k: str) -> Any:
-        mod = __import__(f"{__package__}.release_approval", fromlist=["release_approval"]) if __package__ else __import__("release_approval")
+        mod = __import__(f"{__package__}.owner_verdict", fromlist=["owner_verdict"]) if __package__ else __import__("owner_verdict")
         return getattr(mod, k)
 
 

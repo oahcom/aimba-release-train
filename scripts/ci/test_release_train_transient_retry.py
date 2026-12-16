@@ -20,7 +20,7 @@ if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
 import chatgpt_eval_dispatch as disp
-import release_approval as ra
+import owner_gate_state as ra
 from scripts.ci import release_train as rt
 from scripts.ci import release_train_status
 import scripts.ci.gh_transient_retry as gtr

@@ -65,12 +65,11 @@ from scripts.ci._release_train_integration_helpers import (
     _is_valid_release_branch_date,
     parse_retroactive_attestation_commits,
 )
-from scripts.ci._release_train_owner_gate_concurrency import _GITHUB_WRITE_LOCK
+from scripts.ci.owner_gate_state import _GITHUB_WRITE_LOCK, RELEASE_BRANCH_RE, _normalize_graphql_pr
 from scripts.ci._release_train_diff_fingerprint import (
     check_pr_receipt_inheritance,
     parse_trusted_receipts,
 )
-from scripts.ci._release_train_pr_owner_gate_gh import RELEASE_BRANCH_RE, _normalize_graphql_pr
 from scripts.ci.gh_transient_retry import (
     is_rate_limit_error,
     is_transient_error,

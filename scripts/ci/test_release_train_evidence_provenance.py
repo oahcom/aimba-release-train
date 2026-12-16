@@ -159,7 +159,7 @@ class ReleaseTrainEvidenceProvenanceTests(unittest.TestCase):
     def test_r12_backup_approval_issue_owner_session_sqlite_provenance(self) -> None:
         import hashlib, json, sqlite3, tempfile
         from pathlib import Path
-        from scripts.ci.release_approval import OwnerApproval
+        from scripts.ci.owner_verdict import OwnerApproval
         from scripts.ci.release_train import verify_owner_session_in_sqlite
 
         sha = "0019079f8a2066873917ba0f2d59ad53e986c514"

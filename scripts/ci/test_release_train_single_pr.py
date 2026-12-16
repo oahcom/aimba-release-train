@@ -313,7 +313,7 @@ def test_r3_p1_4_pull_detail_reconciliation_without_list_mergeable(tmp_path):
 
 
 def test_r3_p1_1_owner_gate_reads_trusted_logins_from_repo_profile(monkeypatch):
-    from scripts.ci import release_train_pr_owner_gate as gate
+    from scripts.ci import pr_owner_gate as gate
 
     monkeypatch.setenv("AIMBA_OWNER_GATE_TRUSTED_LOGINS", "env-trusted-bot, Second-Env-User")
     seen_logins: list[frozenset[str]] = []
@@ -436,8 +436,7 @@ def test_r3_p1_3_single_pr_requires_nonempty_inline_checks_and_locking_uses_forb
 def test_stage_preflight_unions_profile_trusted_logins_with_defaults_and_env(monkeypatch):
     from datetime import date, datetime
     from types import SimpleNamespace
-    import _release_train_pr_owner_gate_gh as og_gh_short
-    from scripts.ci import _release_train_pr_owner_gate_gh as og_gh, release_train_stages as stg
+    from scripts.ci import owner_gate_state as og_state, release_train_stages as stg
 
     monkeypatch.setenv("AIMBA_OWNER_GATE_TRUSTED_LOGINS", "env-stage-bot")
     seen_trusted: list[frozenset[str]] = []
@@ -446,8 +445,7 @@ def test_stage_preflight_unions_profile_trusted_logins_with_defaults_and_env(mon
         seen_trusted.append(frozenset(trusted_logins))
         return True, "ok"
 
-    monkeypatch.setattr(og_gh, "verify_trusted_p0_hotfix_actor", _fake_verify)
-    monkeypatch.setattr(og_gh_short, "verify_trusted_p0_hotfix_actor", _fake_verify)
+    monkeypatch.setattr(og_state, "verify_trusted_p0_hotfix_actor", _fake_verify)
     pr = SimpleNamespace(number=77, labels=("priority:p0-hotfix",))
 
     class _FakeGH:
@@ -498,7 +496,7 @@ def test_stage_preflight_unions_profile_trusted_logins_with_defaults_and_env(mon
 
 def test_owner_gate_forwards_profile_hotfix_enabled_and_label(monkeypatch):
     import dataclasses
-    from scripts.ci import release_train_locking as lk, release_train_pr_owner_gate as gate
+    from scripts.ci import pr_owner_gate as gate, release_train_locking as lk
 
     base_prof = get_repo_profile("oahcom/AiMemoryBrainArchitecture")
     prs = [

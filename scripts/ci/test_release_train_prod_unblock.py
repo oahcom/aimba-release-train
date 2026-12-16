@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import release_train_evidence as rte
 import release_train_git_utils as rtgu
-import release_train_owner_gate as rtog
+import pr_owner_gate as rtog
 import release_train_selection_replay as rtsr
 from release_train_github import CandidatePR
 

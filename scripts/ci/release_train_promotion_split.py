@@ -27,7 +27,7 @@ from release_train_git_utils import _HEX40_RE, _require_hex40, _run_git, resolve
 from release_train_integration import replay_verified_commits
 from release_train_evidence import _patch_id, verify_rebased_review_evidence
 from release_train_locking import _clear_tx_checkpoint, _load_tx_checkpoint, _write_tx_checkpoint
-from release_train_owner_rejection import (
+from owner_rejection import (
     DEFAULT_MAX_OWNER_REJECT_ROUNDS,
     ReplayConflictError,
     extract_owner_rejection_metadata,

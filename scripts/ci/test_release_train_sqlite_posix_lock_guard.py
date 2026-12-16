@@ -372,7 +372,7 @@ class TestSqlitePosixLockAstGuard(unittest.TestCase):
         names = {p.name for p in runtime_files}
         self.assertIn("release_train_receipt_ledger.py", names)
         self.assertIn("release_train_evidence.py", names)
-        self.assertIn("release_train_owner_state.py", names)
+        self.assertIn("owner_gate_state.py", names)
 
         all_violations: List[str] = []
         for path in runtime_files:

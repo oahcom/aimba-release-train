@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
 try:
-    from ._release_approval_verdict import format_approval_blocking_reason
+    from .owner_verdict import format_approval_blocking_reason
     from .gh_transient_retry import RateLimitExceededError, is_not_found_error, run_with_transient_retry
     from .release_train_boarding_eval import _labels, evaluate_pr_boarding
     from .release_train_common import extract_pr_comment_bodies
@@ -30,7 +30,7 @@ except ImportError:
     _ci_dir = str(Path(__file__).resolve().parent)
     if _ci_dir not in sys.path:
         sys.path.insert(0, _ci_dir)
-    from _release_approval_verdict import format_approval_blocking_reason
+    from owner_verdict import format_approval_blocking_reason
     from gh_transient_retry import RateLimitExceededError, is_not_found_error, run_with_transient_retry
     from release_train_boarding_eval import _labels, evaluate_pr_boarding
     from release_train_common import extract_pr_comment_bodies
