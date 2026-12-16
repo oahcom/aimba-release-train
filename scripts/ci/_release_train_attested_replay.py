@@ -196,10 +196,12 @@ def _can_bridge_already_replayed_commits(
     commit_shas_count: int,
     isolated_unverified: Sequence[Any],
     unverified_integrated: Sequence[Any],
+    batch_rewritten: bool = False,
 ) -> bool:
     """Allow fast-forward staging bridge when main_sha is an ancestor of target_ref and all pending commits verified."""
     if (
-        not already_replayed_shas
+        batch_rewritten
+        or not already_replayed_shas
         or not target_ref
         or verified_count <= 0
         or commit_shas_count <= 0
@@ -213,3 +215,38 @@ def _can_bridge_already_replayed_commits(
     except (OSError, subprocess.SubprocessError):
         return False
     return getattr(ancestor, "returncode", 1) == 0
+
+
+def resolve_staging_integration_ref(
+    run_git: Callable[[Sequence[str]], Any],
+    main_sha: str,
+    target_ref: Optional[str],
+    *,
+    initial_verified: Sequence[Dict[str, Any]],
+    prepared_verified: Sequence[Dict[str, Any]],
+    commit_shas_count: int,
+    already_replayed_shas: set[str],
+    isolated_unverified: Sequence[Any],
+    unverified_integrated: Sequence[Any],
+) -> Optional[str]:
+    """Return target_ref for fast-forward staging init only when attested batch SHA sequence is unchanged."""
+    initial_shas = [_commit_sha_of(item) for item in initial_verified]
+    prepared_shas = [_commit_sha_of(item) for item in prepared_verified]
+    batch_rewritten = (
+        prepared_shas != initial_shas
+        or len(prepared_shas) != commit_shas_count
+        or any(not sha for sha in prepared_shas)
+    )
+    can_bridge_replayed = _can_bridge_already_replayed_commits(
+        run_git,
+        main_sha,
+        target_ref,
+        already_replayed_shas=already_replayed_shas,
+        verified_count=len(prepared_verified),
+        commit_shas_count=commit_shas_count,
+        isolated_unverified=isolated_unverified,
+        unverified_integrated=unverified_integrated,
+        batch_rewritten=batch_rewritten,
+    )
+    skipped_bridge = batch_rewritten or (bool(already_replayed_shas) and not can_bridge_replayed)
+    return None if (skipped_bridge or bool(isolated_unverified) or bool(unverified_integrated)) else target_ref

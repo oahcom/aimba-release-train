@@ -33,7 +33,6 @@ from release_train_integration import (
 from release_train_selection_replay import (
     _ReleaseBaseResolver,
     _build_replayed_candidate_prs,
-    _can_bridge_already_replayed_commits,
     _collect_raw_integration_commits,
     _find_already_replayed_shas,
     _resolve_unverified_isolation,
@@ -42,7 +41,7 @@ from release_train_selection_replay import (
     _top_up_replayed_slots,
     _verify_integrated_pr_evidence,
     _verify_partial_batch_boundary,
-    prepare_staging_attested_batch, rollback_unpaired_replayed_commits,
+    prepare_staging_attested_batch, resolve_staging_integration_ref, rollback_unpaired_replayed_commits,
 )
 from _release_train_integrated_conflict_guard import invoke_eject_replay_failures
 
@@ -405,16 +404,15 @@ def _initialize_and_top_up_staging_branch(
     initialize_staging_branch_fn: Callable[..., Any], eject_replay_failures_fn: Callable[..., Any], lock_file: Any = None,
 ) -> Tuple[str, List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Initialize staging branch from verified integrated commits, top up slots on replay ejections, and eject failures."""
+    initial_verified = list(verified_integrated)
     verified_integrated = prepare_staging_attested_batch(verified_integrated, raw_commit_shas, already_replayed_shas, run_audit_fn, ejected, batch_state, isolated_unverified=isolated_unverified, repo_dir=tmpdir)
     run_git = lambda args: subprocess.run(["git", *args], cwd=tmpdir, capture_output=True, text=True, timeout=120)
     target_ref = cut_sha if partial_batch else integration_ref
-    can_bridge_replayed = _can_bridge_already_replayed_commits(
-        run_git, main_sha, target_ref,
-        already_replayed_shas=already_replayed_shas, verified_count=len(verified_integrated),
-        commit_shas_count=commit_shas_count, isolated_unverified=isolated_unverified, unverified_integrated=unverified_integrated,
+    staging_integration_ref = resolve_staging_integration_ref(
+        run_git, main_sha, target_ref, initial_verified=initial_verified, prepared_verified=verified_integrated,
+        commit_shas_count=commit_shas_count, already_replayed_shas=already_replayed_shas,
+        isolated_unverified=isolated_unverified, unverified_integrated=unverified_integrated,
     )
-    skipped_bridge = len(verified_integrated) < commit_shas_count or (bool(already_replayed_shas) and not can_bridge_replayed)
-    staging_integration_ref = None if (skipped_bridge or bool(isolated_unverified)) else target_ref
     init_kwargs: Dict[str, Any] = {"integration_ref": staging_integration_ref, "has_unverified": bool(unverified_integrated or isolated_unverified)}
     try:
         if "convergence_ref" in inspect.signature(initialize_staging_branch_fn).parameters:
