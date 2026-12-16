@@ -36,6 +36,7 @@ from scripts.ci.release_train_git_utils import (
 )
 from scripts.ci.release_train_github import build_github_git_env
 from scripts.ci.owner_gate_state import resolve_trusted_logins
+from scripts.ci.release_train_locking import resolve_repo_trusted_logins
 from scripts.ci.release_train_selection import load_required_checks
 
 RELEASE_BRANCH_RE = re.compile(r"^release/(\d{4}-\d{2}-\d{2})$")
@@ -174,7 +175,7 @@ def is_main_already_synced(
 ) -> bool:
     if _is_git_ancestor(str(repo_dir), main_sha, release_sha) is True:
         return True
-    trusted = resolve_trusted_logins(trusted_authors)
+    trusted = resolve_repo_trusted_logins(repo, trusted_authors)
     verifier = verify_commit_trusted_fn or ((lambda sha: _default_verify_commit_trusted(repo, sha, trusted)) if repo else None)
     return has_synced_main_trailer(
         str(repo_dir), release_sha, main_sha, verify_commit_trusted_fn=verifier,
@@ -211,7 +212,7 @@ def _default_find_open_sync_pr(
     items = json.loads(proc.stdout or "[]")
     if not isinstance(items, list):
         return None
-    trusted = trusted_logins if trusted_logins is not None else resolve_trusted_logins()
+    trusted = resolve_repo_trusted_logins(repo, trusted_logins)
     for item in items:
         if isinstance(item, dict) and not bool(item.get("isCrossRepository")) and _pr_author_login(item) in trusted:
             return item
@@ -477,7 +478,7 @@ def sync_main_to_active_release(
     if repo_dir is None or not Path(repo_dir).is_dir():
         return MainSyncResult(action="skipped_no_repo_dir", active_release_branch=active_release_branch, sync_branch=sync_branch)
     repo_path = Path(repo_dir)
-    trusted = resolve_trusted_logins(trusted_logins)
+    trusted = resolve_repo_trusted_logins(repo, trusted_logins)
 
     wt_parent: Path | None = None
     wt_dir: Path | None = None
