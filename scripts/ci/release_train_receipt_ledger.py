@@ -31,28 +31,13 @@ else:
     import _release_train_http_deadline as _http
 
 extract_single_turn_gemini_create_row = _common.extract_single_turn_gemini_create_row
-for _export in (
-    "HEX40_RE", "HEX_SHA_RE", "SHA256_HEX_RE", "UUID_SESSION_RE",
-    "NON_CHATGPT_WORKER_RE", "GEMINI_REVIEWER_RE", "_REPO_NAME_RE",
-    "CHATGPT_REVIEW_PROVIDERS", "GEMINI_REVIEW_PROVIDERS", "ALLOWED_REVIEW_PROVIDERS",
-    "validate_repo_slug", "normalize_review_provider", "is_gemini_review_provider",
-    "resolve_reviewer_providers", "validate_session_ids",
-):
-    globals()[_export] = getattr(_common, _export)
+parse_strict_final_verdict = _common.parse_strict_final_verdict
 _validate_repo_slug = _common.validate_repo_slug
-for _export in (
-    "DEFAULT_GEMINI_BRIDGE_URLS", "DEFAULT_GEMINI_TIMEOUT_MS", "MAX_GEMINI_FAILOVER_BUDGET_MS",
-    "DEFAULT_GEMINI_BUSY_RETRIES", "MAX_GEMINI_BUSY_RETRIES",
-    "DEFAULT_GEMINI_BUSY_BACKOFF_SECONDS", "MAX_GEMINI_BUSY_BACKOFF_SECONDS",
-    "_BRIDGE_LOCK", "_LOCAL_IN_FLIGHT", "_TIMEOUT_TEXT_RE", "_is_loopback_host",
-    "_is_gemini_clients_busy_error", "_is_safe_failover_exception",
-    "_read_http_error_body", "_read_response_with_deadline",
-    "parse_gemini_bridge_urls", "resolve_gemini_timeout_ms",
-    "resolve_gemini_busy_retries", "resolve_gemini_busy_backoff_seconds",
-    "_node_key_for_info", "_score_bridge_node", "_reserve_next_healthy_node",
-    "_release_node_slot", "_sanitize_gemini_model", "_extract_bridge_chat_id", "_build_send_kwargs",
+for _src, _names in (
+    (_common, ("HEX40_RE", "HEX_SHA_RE", "SHA256_HEX_RE", "UUID_SESSION_RE", "NON_CHATGPT_WORKER_RE", "GEMINI_REVIEWER_RE", "_REPO_NAME_RE", "CHATGPT_REVIEW_PROVIDERS", "GEMINI_REVIEW_PROVIDERS", "ALLOWED_REVIEW_PROVIDERS", "validate_repo_slug", "normalize_review_provider", "is_gemini_review_provider", "resolve_reviewer_providers", "validate_session_ids")),
+    (_http, ("DEFAULT_GEMINI_BRIDGE_URLS", "DEFAULT_GEMINI_TIMEOUT_MS", "MAX_GEMINI_FAILOVER_BUDGET_MS", "DEFAULT_GEMINI_BUSY_RETRIES", "MAX_GEMINI_BUSY_RETRIES", "DEFAULT_GEMINI_BUSY_BACKOFF_SECONDS", "MAX_GEMINI_BUSY_BACKOFF_SECONDS", "_BRIDGE_LOCK", "_LOCAL_IN_FLIGHT", "_TIMEOUT_TEXT_RE", "_is_loopback_host", "_is_gemini_clients_busy_error", "_is_safe_failover_exception", "_read_http_error_body", "_read_response_with_deadline", "parse_gemini_bridge_urls", "resolve_gemini_timeout_ms", "resolve_gemini_busy_retries", "resolve_gemini_busy_backoff_seconds", "_node_key_for_info", "_score_bridge_node", "_reserve_next_healthy_node", "_release_node_slot", "_sanitize_gemini_model", "_extract_bridge_chat_id", "_build_send_kwargs")),
 ):
-    globals()[_export] = getattr(_http, _export)
+    globals().update({n: getattr(_src, n) for n in _names})
 
 class _RA:
     """Lazy proxy for release_approval (avoids startup cycle via release_train_owner_rejection)."""
@@ -342,36 +327,15 @@ def find_verified_owner_session_in_sqlite(
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
 
-
 def _no_proxy_opener() -> urllib.request.OpenerDirector:
     return urllib.request.build_opener(urllib.request.ProxyHandler({}))
-
-
 def probe_gemini_bridge_health(url: str, *, timeout: float = 2.5) -> Optional[Dict[str, Any]]:
     return _http.probe_gemini_bridge_health(url, timeout=timeout, opener_fn=_no_proxy_opener)
-
-
-def _collect_unique_healthy_bridges(
-    urls: Sequence[str],
-    *,
-    probe_fn: Callable[[str], Optional[Dict[str, Any]]] = probe_gemini_bridge_health,
-) -> List[Dict[str, Any]]:
+def _collect_unique_healthy_bridges(urls: Sequence[str], *, probe_fn: Callable[[str], Optional[Dict[str, Any]]] = probe_gemini_bridge_health) -> List[Dict[str, Any]]:
     return _http._collect_unique_healthy_bridges(urls, probe_fn=probe_fn)
-
-
-def _rank_healthy_gemini_bridges(
-    urls: Sequence[str],
-    *,
-    probe_fn: Callable[[str], Optional[Dict[str, Any]]] = probe_gemini_bridge_health,
-) -> List[str]:
+def _rank_healthy_gemini_bridges(urls: Sequence[str], *, probe_fn: Callable[[str], Optional[Dict[str, Any]]] = probe_gemini_bridge_health) -> List[str]:
     return _http._rank_healthy_gemini_bridges(urls, probe_fn=probe_fn)
-
-
-def select_healthy_gemini_bridge(
-    urls: Sequence[str],
-    *,
-    probe_fn: Callable[[str], Optional[Dict[str, Any]]] = probe_gemini_bridge_health,
-) -> str:
+def select_healthy_gemini_bridge(urls: Sequence[str], *, probe_fn: Callable[[str], Optional[Dict[str, Any]]] = probe_gemini_bridge_health) -> str:
     return _rank_healthy_gemini_bridges(urls, probe_fn=probe_fn)[0]
 def _extract_expected_approval_target(prompt: str) -> Tuple[Optional[str], Optional[str]]:
     tail = prompt[prompt.rfind("AIMBA_RELEASE_APPROVAL:"):] if "AIMBA_RELEASE_APPROVAL:" in (prompt or "") else (prompt or "")
@@ -403,17 +367,7 @@ def post_gemini_bridge_send(
     url: str, *, prompt: str, model: str = "Neon", mode: str = "task", timeout_ms: int = DEFAULT_GEMINI_TIMEOUT_MS,
     socket_timeout_seconds: Optional[float] = None, deadline_monotonic: Optional[float] = None, clock_fn: Callable[[], float] = time.monotonic,
 ) -> Dict[str, Any]:
-    return _http.post_gemini_bridge_send(
-        url,
-        prompt=prompt,
-        model=model,
-        mode=mode,
-        timeout_ms=timeout_ms,
-        socket_timeout_seconds=socket_timeout_seconds,
-        deadline_monotonic=deadline_monotonic,
-        clock_fn=clock_fn,
-        opener_fn=_no_proxy_opener,
-    )
+    return _http.post_gemini_bridge_send(url, prompt=prompt, model=model, mode=mode, timeout_ms=timeout_ms, socket_timeout_seconds=socket_timeout_seconds, deadline_monotonic=deadline_monotonic, clock_fn=clock_fn, opener_fn=_no_proxy_opener)
 def receipts_db_path_for(session_db: Path) -> Path:
     return session_db.parent / RECEIPTS_SUBDIR / RECEIPTS_DB_NAME
 def _write_immutable_archive(archives_dir: Path, session_id: str, reply: str) -> Tuple[str, str, int]:
@@ -497,21 +451,11 @@ def dispatch_gemini_bridge_with_receipt(
     mode = (env.get("AIMBA_GEMINI_MODE") or "task").strip() or "task"
     session_id = str(uuid.uuid4())
     chosen, payload, reply = _http._dispatch_gemini_bridge_loop(
-        healthy_nodes=healthy_nodes,
-        prompt=prompt,
-        model=model,
-        mode=mode,
-        session_id=session_id,
-        timeout_ms=resolve_gemini_timeout_ms(env),
-        busy_retries=resolve_gemini_busy_retries(env),
-        backoff_base=resolve_gemini_busy_backoff_seconds(env),
-        max_failover_budget_ms=MAX_GEMINI_FAILOVER_BUDGET_MS,
-        send_fn=send_fn,
-        transient_check_fn=detect_transient_gemini_bridge_reply,
-        clock_fn=clock_fn,
-        sleep_fn=sleep_fn,
-        jitter_fn=jitter_fn,
-        abort_event=abort_event,
+        healthy_nodes=healthy_nodes, prompt=prompt, model=model, mode=mode, session_id=session_id,
+        timeout_ms=resolve_gemini_timeout_ms(env), busy_retries=resolve_gemini_busy_retries(env),
+        backoff_base=resolve_gemini_busy_backoff_seconds(env), max_failover_budget_ms=MAX_GEMINI_FAILOVER_BUDGET_MS,
+        send_fn=send_fn, transient_check_fn=detect_transient_gemini_bridge_reply,
+        clock_fn=clock_fn, sleep_fn=sleep_fn, jitter_fn=jitter_fn, abort_event=abort_event,
     )
     r_db = receipts_db_path_for(session_db)
     archive_path, reply_sha, archive_size = _write_immutable_archive(r_db.parent / ARCHIVES_DIR_NAME, session_id, reply)
@@ -696,7 +640,7 @@ def extract_reviewer_receipt_from_sqlite(
     con: sqlite3.Connection, db_path: Path, *, role: str, sid: str, head_sha: str,
     pr_number: Optional[int] = None, repo: Optional[str] = None, supersedes_commits: Sequence[str] = (),
     integration_commit_sha: Optional[str] = None, expected_prompt_sha256: str = "", expected_reply_sha256: str = "",
-    inline_reply: str = "", strict_verdict_fn: Optional[Callable[[str], Tuple[bool, str]]] = None,
+    inline_reply: str = "", strict_verdict_fn: Optional[Callable[[str], Tuple[bool, str]]] = parse_strict_final_verdict,
 ) -> Tuple[Optional[Dict[str, str]], str]:
     _ = supersedes_commits, integration_commit_sha
     if strict_verdict_fn is None or not callable(strict_verdict_fn):
@@ -734,7 +678,7 @@ def extract_reviewer_receipt_from_sqlite(
 def verify_review_sessions_with_providers(
     evidence: Mapping[str, Any], head_sha: str, *, db_path: Path, repo: Optional[str],
     extract_sqlite_fn: Any = extract_reviewer_receipt_from_sqlite,
-    strict_verdict_fn: Optional[Callable[[str], Tuple[bool, str]]] = None,
+    strict_verdict_fn: Optional[Callable[[str], Tuple[bool, str]]] = parse_strict_final_verdict,
 ) -> Tuple[bool, str]:
     if strict_verdict_fn is None or not callable(strict_verdict_fn):
         return False, "strict_verdict_fn is required (Fail-Closed)"
@@ -817,7 +761,7 @@ def _prompt_binds_sha(prompt: str, clean_head: str, clean_int: Optional[str]) ->
 def record_gemini_pr_review_receipt(
     *, session_db: Path, review_id: str, repo: str, pr_number: int, head_sha: str, reviewer_slot: str,
     prompt: str, reply: str, integration_commit_sha: Optional[str] = None,
-    strict_verdict_fn: Optional[Callable[[str], Tuple[bool, str]]] = None,
+    strict_verdict_fn: Optional[Callable[[str], Tuple[bool, str]]] = parse_strict_final_verdict,
     prompt_binding_fn: Optional[Callable[..., Tuple[bool, str]]] = None, hmac_key_file: Optional[Path] = None,
 ) -> Dict[str, Any]:
     rid, slot = str(review_id or "").strip().lower(), str(reviewer_slot or "").strip()
@@ -864,7 +808,7 @@ def record_gemini_pr_review_receipt(
 def verify_gemini_pr_review_receipt(
     *, db_path: Path, role: str, sid: str, head_sha: str, pr_number: Optional[int], repo: Optional[str],
     expected_prompt_sha256: str, expected_reply_sha256: str, inline_reply: str, integration_commit_sha: Optional[str] = None,
-    strict_verdict_fn: Optional[Callable[[str], Tuple[bool, str]]] = None,
+    strict_verdict_fn: Optional[Callable[[str], Tuple[bool, str]]] = parse_strict_final_verdict,
     prompt_binding_fn: Optional[Callable[..., Tuple[bool, str]]] = None, hmac_key_file: Optional[Path] = None,
 ) -> Tuple[Optional[Dict[str, str]], str]:
     if not (norm_sid := str(sid or "").strip().lower()):
@@ -932,7 +876,7 @@ def verify_gemini_pr_review_receipt(
     return {"session_id": norm_sid, "prompt_sha256": exp_p, "reply_sha256": exp_r, "reply": reply_s}, "ok"
 
 def main(
-    argv: Optional[Sequence[str]] = None, *, strict_verdict_fn: Optional[Callable[[str], Tuple[bool, str]]] = None,
+    argv: Optional[Sequence[str]] = None, *, strict_verdict_fn: Optional[Callable[[str], Tuple[bool, str]]] = parse_strict_final_verdict,
     prompt_binding_fn: Optional[Callable[..., Tuple[bool, str]]] = None,
 ) -> int:
     parser = argparse.ArgumentParser(description="Trusted immutable Gemini PR review receipt ledger CLI.")
@@ -947,7 +891,7 @@ def main(
         rec.add_argument(flag, **kw)
     args = parser.parse_args(argv)
     if strict_verdict_fn is None or not callable(strict_verdict_fn):
-        print("ERROR: strict_verdict_fn is required (Fail-Closed; use release_train_gemini_pr_receipts CLI)", file=sys.stderr)
+        print("ERROR: strict_verdict_fn is required (Fail-Closed)", file=sys.stderr)
         return 1
     try:
         res = record_gemini_pr_review_receipt(

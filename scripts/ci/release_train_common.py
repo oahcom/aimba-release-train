@@ -444,3 +444,153 @@ def validate_session_ids(
     if len({worker.lower(), rev1.lower(), rev2.lower()}) != 3:
         return False, "worker_session, reviewer_1, and reviewer_2 must all be distinct", False
     return True, "ok", worker_is_uuid
+
+
+class _RA:
+    """Lazy proxy for release_approval (avoids startup import cycles)."""
+    def __getattr__(self, k: str) -> Any:
+        m = __import__(f"{__package__}.release_approval", fromlist=["release_approval"]) if __package__ else __import__("release_approval")
+        return getattr(m, k)
+
+
+_ra: Any = _RA()
+_HTML_TAG_RE, _ATX_HEADING_RE = re.compile(r"<[^>]+>"), re.compile(r"^\s*(#{1,6})\s+(.*?)\s*#*\s*$")
+_VERDICT_HEADING_RE = re.compile(r"(?:final[\s_-]+verdict|verdict|final[\s_-]+decision|最终裁决|最终结论|裁决)", re.IGNORECASE)
+_VERDICT_KV_LINE_RE = re.compile(r"^\s*(?:[#>*_\-\s]*)(?:final[\s_-]+verdict|verdict|最终裁决|裁决)[*_\s]*[:：]\s*(.+?)\s*$", re.IGNORECASE)
+_NARRATIVE_SUMMARY_KV_LINE_RE = re.compile(r"^\s*(?:[#>*_\-\s]*)(?:decision|status|conclusion|recommendation|outcome|结论)[*_\s]*[:：]\s*(.+?)\s*$", re.IGNORECASE)
+_LEADING_VERDICT_TOKEN_RE = re.compile(
+    r"^(?:(?:APPROVE|REJECT|REJECTED|REQUEST_CHANGES|CHANGES_REQUESTED|ACCEPT_WITH_CHANGES|NEEDS_CHANGES|NOT_APPROVE|NO_APPROVE|BLOCK|BLOCKED|DENY|DENIED|HOLD|DISAPPROVED|FAIL|FAILED)"
+    r"(?=$|[\s*:：,，;；.。!！()（）【】/—–]|_+(?=$|[\s*:：,，;；.。!！()（）【】/—–]))"
+    r"|(?:REJECTED|BLOCKED|FAILED|DENY|DENIED|HOLD|REQUEST_CHANGES|CHANGES_REQUESTED|NOT_APPROVE|NO_APPROVE|DISAPPROVED)-|APPROVE-(?:with|but|if|pending|conditional)\b)",
+    re.IGNORECASE,
+)
+_VERDICT_JSON_RE = re.compile(r'"(?:final[\s_-]+)?verdict"\s*:\s*"([^"]+)"', re.IGNORECASE)
+_STANDALONE_VERDICT_TOKENS = frozenset({
+    "APPROVE", "REJECT", "REJECTED", "REQUEST_CHANGES", "ACCEPT_WITH_CHANGES", "CHANGES_REQUESTED",
+    "BLOCK", "BLOCKED", "FAIL", "FAILED", "DENY", "DENIED", "HOLD", "DISAPPROVED", "NOT_APPROVE", "NO_APPROVE", "NEEDS_CHANGES",
+})
+_NEG, _WLD, _TGT, _REJ = r"cannot|can['’]t|do\s+not|don['’]t", r"would\s+not|wouldn['’]t", r"(?:(?:this|the)(?:\s+proposed)?\s+)?(?:pr|change|commit|patch|release)", r"reject(?:s|ed|ing)?"
+_ZERO, _COND, _SP, _AP = r"(?:none|0|no|n/a|无)\b", r"conditional|revoked|withdrawn|rescinded", r"[\s_-]+", r"approv\w*"
+_NO_AP_SAFE, _AP_AUX, _AP_ACT = r"(?:blocker|issue|defect|problem|concern|warning|error|gap|item|comment|note|feedback|change|conflict|failure|finding|risk)s?\b", r"(?:is|was|remains|has\s+been|will\s+be|should\s+be|must\s+be|can\s+be)", r"(?:granted|given|issued|provided|approved|recommended|warranted|justified)"
+_HARD_VETO_PATTERN = (
+    rf"(?:(?<![A-Za-z])(?:(?:{_NEG}|{_WLD}|will\s+not|won['’]t|unable\s+to|refuse(?:s|d)?\s+to)\s+approve|not{_SP}approve(?:d)?|no{_SP}approve|not\s+approving|(?:{_NEG})\s+merge"
+    rf"|no\s+approval(?:\s+(?:{_AP_AUX}\s+)?{_AP_ACT}|(?!\s+{_NO_AP_SAFE}))"
+    rf"|approval\s+(?:(?:{_AP_AUX}\s+)?(?:not\s+{_AP_ACT}|denied|rejected|withheld|refused|blocked|{_COND}|contingent|subject\s+to)|(?:(?:is|was|has|have|should|must)n['’]t|won['’]t|can['’]t|cannot|(?:has|have|will|should|must|can)\s+not)\s+(?:been\s+|be\s+)?{_AP_ACT})"
+    rf"|(?:withhold(?:s|ing)?|deny(?:ing)?|denies|denied|refus(?:e|es|ed|ing)|decline(?:s|d|ing)?|not\s+(?:grant(?:ing)?|giv(?:e|ing)))\s+(?:the\s+|this\s+)?approval"
+    rf"|accept{_SP}with{_SP}changes|request(?:ing)?{_SP}changes|changes{_SP}requested(?!\s*[:：]\s*{_ZERO})|needs{_SP}changes|disapprov(?:e|es|ed|ing|al)|(?:i|we|reviewer|this\s+review)\s+{_REJ}|{_REJ}\s+{_TGT}"
+    rf"|{_TGT}\s+(?:is|was|has\s+been|should\s+be|must\s+be)\s+rejected|rejected\s+by\s+(?:the\s+)?reviewer|(?:{_COND})\s+approval|conditional(?:ly)?{_SP}{_AP}|not\s+an\s+unconditional\s+approval"
+    rf"|(?:{_NEG}|{_WLD}|unable\s+to|not)\s+recommend(?:ing)?\s+{_AP}|recommend\s+against\s+{_AP}|not\s+recommended\s+for\s+(?:{_AP}|merge|merging|release)|oppose\s+{_AP})(?=$|[^A-Za-z])"
+    r"|不予批准|不能批准|不批准|不予通过|不建议批准|不建议通过|拒绝合入|驳回发布|暂不合入|有条件批准)"
+)
+_VERDICT_BLOCK_CONFLICT_PATTERN = rf"(?:(?<![A-Za-z])(?:{_REJ}(?!\s+prs?\s*[:：]\s*{_ZERO})|prohibited|cannot\s+proceed|(?:is|are|remains?|still|currently)\s+blocked|blocked\s+(?:by|pending|until|on|due\s+to|because))(?=$|[^A-Za-z])|拒绝|驳回|打回|退回修改|需修改|需要修改|不通过|不同意|否决|被阻塞|仍阻塞|存在阻塞|受阻|有条件通过)"
+_HARD_VETO_RE = re.compile(_HARD_VETO_PATTERN, re.IGNORECASE)
+_GLOBAL_CONFLICT_RE = _NARRATIVE_CONFLICT_RE = re.compile(rf"(?:{_HARD_VETO_PATTERN}|{_VERDICT_BLOCK_CONFLICT_PATTERN})", re.IGNORECASE)
+_NEGATED_REJ_PREFIX_RE = re.compile(r"(?:(?:does|do|did|would|will|should)[ \t]+not[ \t]+(?:warrant|justify|require|merit)|(?:doesn['’]t|don['’]t|didn['’]t|wouldn['’]t|won['’]t)[ \t]+(?:warrant|justify|require|merit)|no[ \t]+(?:reason|need|basis|grounds)[ \t]+to|not[ \t]+(?:warranting|justifying|requiring))[ \t]+$", re.IGNORECASE)
+_VERDICT_KEY_PREFIX_RE = re.compile(r'''(?:(?:verdict|decision|status|conclusion|审查结论|结论|裁决|判定)[ \t"'`*\])]*|^[^\n\w]*)[ \t]*[:：=][ \t"'\[(`*]*$''', re.IGNORECASE)
+_DOMAIN_REJECTED_SUFFIX_RE = re.compile(r"^(?:[ \t]*(?:与|和|/|or|and)[ \t]*consolidated|[ \t]+(?:state|status|lifecycle|variant|enum|状态|状态机)(?=$|[^A-Za-z]))", re.IGNORECASE)
+_DOMAIN_REJECTED_FAIL_CLOSED_SUFFIX_RE = re.compile(r"^[ \t]+fail[- \t]+closed(?=$|[^A-Za-z])", re.IGNORECASE)
+_TECH_INPUT_REJECTED_PREFIX_RE = re.compile(r"\b(?:inputs?|payloads?|tokens?|headers?|request_body|arguments?|args?|configs?|schemas?|retry-after|timeouts?|values?|fields?|params?|parameters?|entries|entry|records?|queries|query|options?|flags?)\b(?:[^.\n]{0,32}?\b(?:is|are|was|were|be|been))?[ \t]+$", re.IGNORECASE)
+_DECISION_SUBJECT_REJECTED_PREFIX_RE = re.compile(r"\b(?:pr|pull[ \t]+request|changes?|patch(?:es)?|merge[sd]?|reviews?|reviewers?|submissions?|verdicts?|decisions?|requests?|releases?|owners?)\b", re.IGNORECASE)
+
+
+def _strip_markdown_code(text: str) -> str:
+    return _ra._strip_non_authoritative_text(text)
+
+
+def _normalize_verdict_value(raw: str) -> str:
+    return _HTML_TAG_RE.sub("", raw or "").strip().strip("*_`#\"'[]()（）【】 \t").rstrip(".。!！;；,，").strip()
+
+
+def _has_hard_veto(text: str) -> bool:
+    return any(not (m.group(0).lower().startswith("reject") and _NEGATED_REJ_PREFIX_RE.search(text[max(0, m.start() - 64):m.start()])) for m in _HARD_VETO_RE.finditer(text))
+
+
+def _has_global_conflict(verdict_block: str) -> bool:
+    for m in _GLOBAL_CONFLICT_RE.finditer(verdict_block):
+        tok = m.group(0).lower()
+        if tok.startswith("reject"):
+            prefix = verdict_block[max(0, m.start() - 64):m.start()]
+            if _NEGATED_REJ_PREFIX_RE.search(prefix):
+                continue
+            if tok == "rejected" and not _VERDICT_KEY_PREFIX_RE.search(prefix):
+                suffix, line_prefix = verdict_block[m.end():m.end() + 48], prefix.rsplit("\n", 1)[-1]
+                is_tech_fc = (
+                    _DOMAIN_REJECTED_FAIL_CLOSED_SUFFIX_RE.search(suffix)
+                    and _TECH_INPUT_REJECTED_PREFIX_RE.search(line_prefix)
+                    and not _DECISION_SUBJECT_REJECTED_PREFIX_RE.search(line_prefix)
+                )
+                if _DOMAIN_REJECTED_SUFFIX_RE.search(suffix) or is_tech_fc:
+                    continue
+        return True
+    return False
+
+
+def _section_has_verdict_line(lines: Sequence[str]) -> bool:
+    if _VERDICT_JSON_RE.search("\n".join(lines)):
+        return True
+    for raw in lines:
+        if not (plain := _HTML_TAG_RE.sub("", raw).strip()):
+            continue
+        kv, sm = _VERDICT_KV_LINE_RE.match(plain), _NARRATIVE_SUMMARY_KV_LINE_RE.match(plain)
+        has_kv = bool(kv and kv.group(1).strip("*_ \t"))
+        has_standalone = _normalize_verdict_value(plain).upper() in _STANDALONE_VERDICT_TOKENS
+        has_summary = bool(sm and (_LEADING_VERDICT_TOKEN_RE.match(_normalize_verdict_value(sm.group(1))) or _GLOBAL_CONFLICT_RE.search(sm.group(1))))
+        if has_kv or has_standalone or has_summary:
+            return True
+    return False
+
+
+def _extract_verdict_context_block(text: str) -> str:
+    sections, level, heading, buf = [], 0, "", []
+    for line in text.splitlines():
+        if m := _ATX_HEADING_RE.match(line):
+            if buf or level:
+                sections.append((level, heading, buf))
+            level, heading, buf = len(m.group(1)), _HTML_TAG_RE.sub("", m.group(2)).strip(), [line]
+        else:
+            buf.append(line)
+    if buf or level:
+        sections.append((level, heading, buf))
+    if len(sections) <= 1 and (not sections or sections[0][0] == 0):
+        return text
+    out, active_level = [], None
+    for sec_level, sec_heading, sec_lines in sections:
+        in_verdict = False
+        if sec_level:
+            if _VERDICT_HEADING_RE.search(sec_heading):
+                in_verdict, active_level = True, sec_level
+            elif active_level is not None and sec_level > active_level:
+                in_verdict = True
+            else:
+                active_level = None
+        if in_verdict or _section_has_verdict_line(sec_lines):
+            out.extend(sec_lines)
+    return "\n".join(out)
+
+
+def parse_strict_final_verdict(reply_text: str) -> Tuple[bool, str]:
+    if not reply_text or not reply_text.strip():
+        return False, "empty review reply"
+    stripped = _strip_markdown_code(reply_text)
+    verdict_block = _extract_verdict_context_block(stripped)
+    if _has_hard_veto(stripped) or (verdict_block and _has_global_conflict(verdict_block)):
+        return False, "global negative or conditional verdict phrase detected"
+    declarations = [_normalize_verdict_value(m.group(1)) for m in _VERDICT_JSON_RE.finditer(stripped)]
+    for raw_line in stripped.splitlines():
+        if not (plain := _HTML_TAG_RE.sub("", raw_line).strip()):
+            continue
+        if kv := _VERDICT_KV_LINE_RE.match(plain):
+            if kv.group(1).strip("*_ \t"):
+                declarations.append(_normalize_verdict_value(kv.group(1)))
+        elif sm := _NARRATIVE_SUMMARY_KV_LINE_RE.match(plain):
+            norm_s = _normalize_verdict_value(sm.group(1))
+            if norm_s.upper() in _STANDALONE_VERDICT_TOKENS or _LEADING_VERDICT_TOKEN_RE.match(norm_s) or _NARRATIVE_CONFLICT_RE.search(norm_s):
+                declarations.append(norm_s)
+        elif (norm_l := _normalize_verdict_value(plain)).upper() in _STANDALONE_VERDICT_TOKENS:
+            declarations.append(norm_l.upper())
+    if not declarations:
+        return False, "no explicit final verdict declaration found"
+    for val in declarations:
+        if val.upper() != "APPROVE":
+            return False, f"non-APPROVE or ambiguous verdict declaration {val!r}"
+    return True, "ok"
