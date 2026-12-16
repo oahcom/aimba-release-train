@@ -431,3 +431,137 @@ def test_r3_p1_3_single_pr_requires_nonempty_inline_checks_and_locking_uses_forb
             daily_release_branches_fn=lambda *a: ("release/2026-12-15", "release/2026-12-16"),
             daily_release_tag_fn=lambda *a: "v2026.12.15",
         )
+
+
+def test_stage_preflight_unions_profile_trusted_logins_with_defaults_and_env(monkeypatch):
+    from datetime import date, datetime
+    from types import SimpleNamespace
+    import _release_train_pr_owner_gate_gh as og_gh_short
+    from scripts.ci import _release_train_pr_owner_gate_gh as og_gh, release_train_stages as stg
+
+    monkeypatch.setenv("AIMBA_OWNER_GATE_TRUSTED_LOGINS", "env-stage-bot")
+    seen_trusted: list[frozenset[str]] = []
+
+    def _fake_verify(repo, pr_num, *, label, trusted_logins, fetch_events_fn=None):
+        seen_trusted.append(frozenset(trusted_logins))
+        return True, "ok"
+
+    monkeypatch.setattr(og_gh, "verify_trusted_p0_hotfix_actor", _fake_verify)
+    monkeypatch.setattr(og_gh_short, "verify_trusted_p0_hotfix_actor", _fake_verify)
+    pr = SimpleNamespace(number=77, labels=("priority:p0-hotfix",))
+
+    class _FakeGH:
+        def __init__(self, repo, dry_run=False):
+            self.repo = repo
+
+        def list_ready_prs(self, today_branch=None):
+            return [pr]
+
+    captured_hotfix: list[frozenset[int]] = []
+    fake_rt = SimpleNamespace(
+        GitHubCLI=_FakeGH,
+        make_sqlite_session_verifier=lambda *_a, **_k: None,
+        run_startup_preflight=lambda *_a, **_k: None,
+        _verify_baseline_digest=lambda *_a, **_k: None,
+        _resolve_baseline_digest_path=lambda *_a, **_k: None,
+        resolve_target_release_branch=lambda *_a, **_k: SimpleNamespace(
+            target_date=date(2026, 12, 16),
+            today_branch="release/2026-12-16",
+            next_branch="release/2026-12-17",
+            today_branch_exists=False,
+            selection_status="new_branch",
+        ),
+        datetime=datetime,
+        CST=None,
+        daily_release_branches=lambda *_a, **_k: (),
+        daily_release_tag=lambda *_a, **_k: "v2026.12.16",
+        select_eligible_prs=lambda prs, **kw: (captured_hotfix.append(kw["trusted_hotfix_prs"]), (prs, []))[1],
+    )
+    cfg = stg.TrainRunConfig(
+        repo="oahcom/AiMemoryBrainArchitecture",
+        dry_run=True,
+        lock_path=Path("/tmp/test.lock"),
+        timeout_per_pr=60,
+        batch_size=1,
+        require_review_evidence=False,
+        chatgpt_eval_cmd=None,
+        approval_issue=None,
+        session_db=None,
+        effective_max_commits=1,
+    )
+    status = SimpleNamespace(mark_running=lambda **_k: None)
+    guard = SimpleNamespace(callback=lambda *_a: None)
+    stg.stage_preflight_and_branch(cfg, release_date=date(2026, 12, 16), train_status=status, release_guard=guard, rt=fake_rt)
+    assert seen_trusted and {"oahcom", "oahcom0831-design", "aimba-release-train", "github-actions[bot]", "env-stage-bot"} <= seen_trusted[0]
+    assert captured_hotfix == [frozenset({77})]
+
+
+def test_owner_gate_forwards_profile_hotfix_enabled_and_label(monkeypatch):
+    import dataclasses
+    from scripts.ci import release_train_locking as lk, release_train_pr_owner_gate as gate
+
+    base_prof = get_repo_profile("oahcom/AiMemoryBrainArchitecture")
+    prs = [
+        {"number": 301, "title": "regular", "headRefOid": "a" * 40, "headRefName": "feat/a", "baseRefName": "release/2026-12-16", "isDraft": False, "author": {"login": "u"}, "labels": [{"name": "ready-for-release"}]},
+        {"number": 302, "title": "custom-hf", "headRefOid": "b" * 40, "headRefName": "hotfix/b", "baseRefName": "release/2026-12-16", "isDraft": False, "author": {"login": "u"}, "labels": [{"name": "urgent:hotfix"}]},
+        {"number": 303, "title": "default-hf", "headRefOid": "c" * 40, "headRefName": "hotfix/c", "baseRefName": "release/2026-12-16", "isDraft": False, "author": {"login": "u"}, "labels": [{"name": "priority:p0-hotfix"}]},
+    ]
+    seen_labels: list[tuple[int, str]] = []
+    custom_prof = dataclasses.replace(base_prof, hotfix_priority=dataclasses.replace(base_prof.hotfix_priority, enabled=True, label="urgent:hotfix"))
+    monkeypatch.setattr(lk, "resolve_optional_repo_profile", lambda _r: custom_prof)
+    actions = gate.scan_release_prs_for_owner_gate(
+        "oahcom/AiMemoryBrainArchitecture",
+        active_release_branch="release/2026-12-16",
+        max_prs_per_cycle=1,
+        max_concurrent_prs=1,
+        list_prs_fn=lambda _r, _b: prs,
+        get_comments_fn=lambda _r, _n: [],
+        run_owner_review_fn=lambda _r, _pr, **_k: gate.OwnerReviewOutcome("passed", "ok"),
+        post_comment_fn=lambda *_a: None,
+        rerun_pr_gate_fn=lambda *_a, **_k: 0,
+        hotfix_verifier_fn=lambda _r, n, lbl, _l: (seen_labels.append((n, lbl)), (True, "ok"))[1],
+    )
+    assert [a.pr_number for a in actions] == [302]
+    assert seen_labels == [(302, "urgent:hotfix")]
+
+    seen_disabled: list[int] = []
+    disabled_prof = dataclasses.replace(base_prof, hotfix_priority=dataclasses.replace(base_prof.hotfix_priority, enabled=False))
+    monkeypatch.setattr(lk, "resolve_optional_repo_profile", lambda _r: disabled_prof)
+    actions_off = gate.scan_release_prs_for_owner_gate(
+        "oahcom/AiMemoryBrainArchitecture",
+        active_release_branch="release/2026-12-16",
+        max_prs_per_cycle=1,
+        max_concurrent_prs=1,
+        list_prs_fn=lambda _r, _b: prs,
+        get_comments_fn=lambda _r, _n: [],
+        run_owner_review_fn=lambda _r, _pr, **_k: gate.OwnerReviewOutcome("passed", "ok"),
+        post_comment_fn=lambda *_a: None,
+        rerun_pr_gate_fn=lambda *_a, **_k: 0,
+        hotfix_verifier_fn=lambda _r, n, _lbl, _l: (seen_disabled.append(n), (True, "ok"))[1],
+    )
+    assert [a.pr_number for a in actions_off] == [301]
+    assert seen_disabled == []
+
+
+def test_single_pr_squash_runtime_fail_closed_invariants(monkeypatch):
+    import dataclasses
+    from scripts.ci import repo_profile as rp_mod
+
+    assert sp._verify_receipts(CSO, 1, "a" * 40, (0, 2), None, None, lambda **_k: (None, "")) == (False, "invalid_review_threshold:0x2")
+    assert sp._verify_receipts(CSO, 1, "a" * 40, (2, 0), None, None, lambda **_k: (None, "")) == (False, "invalid_review_threshold:2x0")
+
+    base = get_repo_profile(CSO)
+    bad_profiles = [
+        dataclasses.replace(base, review_gate=dataclasses.replace(base.review_gate, provider="owner_gate_and_review_evidence")),
+        dataclasses.replace(base, review_gate=dataclasses.replace(base.review_gate, clean_review_rounds=0)),
+        dataclasses.replace(base, review_gate=dataclasses.replace(base.review_gate, reviews_per_round=0)),
+        dataclasses.replace(base, review_gate=dataclasses.replace(base.review_gate, require_review_evidence=False)),
+        dataclasses.replace(base, merge_strategy=dataclasses.replace(base.merge_strategy, require_linked_issue=True)),
+    ]
+    cand = sp._Cand(1, "a" * 40, "", "main", False, frozenset(), True, "clean")
+    for bad in bad_profiles:
+        with pytest.raises(sp.RepoProfileError):
+            sp._check_gates(object(), CSO, cand, bad, None, lambda **_k: (None, ""))
+        monkeypatch.setattr(sp, "get_repo_profile", lambda _r, *_a, _b=bad, **_k: _b)
+        with pytest.raises(RuntimeError, match="single_pr_squash"):
+            sp.run_single_pr_squash(CSO, dry_run=True)
