@@ -413,11 +413,13 @@ class PrefixBatchPromotionIntegrationTest(unittest.TestCase):
         self.assertNotIn((self.today, True), self.gh.unlocks)
         self.assertEqual(self.gh.protections[-1], (self.today, False))
 
-        # Next run after convergence cleanly skips [101, 102] + merge commit and cherry-picks [103, 104] linearly!
+        # Next run: main is now an ancestor of release HEAD, so the whole descendant branch
+        # (remaining [103, 104, 105] + the convergence merge) is promoted as one DAG-safe unit.
         target2, prs2, state2 = self._run_audit_batch(target_sha, max_commits=2)
-        self.assertEqual([p.number for p in prs2], [103, 104])
-        self.assertEqual(self.git.run("rev-list", "--merges", f"{target_sha}..{target2}"), "")
-        self.assertTrue(state2["partial_batch"])
+        self.assertEqual([p.number for p in prs2], [103, 104, 105])
+        self.assertFalse(state2["partial_batch"])
+        self.assertEqual(state2["selected_commits"], 3)
+        self.assertEqual(target2, self._remote_sha(self.today))
 
         # Cross-midnight check: past release date keeps today_branch locked after partial batch.
         after_midnight = datetime(2026, 12, 9, 0, 5, tzinfo=CST)
