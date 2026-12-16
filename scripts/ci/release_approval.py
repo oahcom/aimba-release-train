@@ -75,7 +75,7 @@ try:
         _is_transient_outcome_unknown, _resolve_outcome_unknown_retries, _resolve_owner_eval_timeout,
         dispatch_chatgpt_owner_eval, dispatch_chatgpt_owner_eval_with_session, dispatch_owner_eval_with_retry,
     )
-    from scripts.ci._release_approval_fence import strip_approval_wrapper_tags
+    from scripts.ci._release_approval_fence import scan_authoritative_fenced_approvals, strip_approval_wrapper_tags
     from scripts.ci._release_approval_verdict import (
         APPROVAL_BLOCK_RE, ApprovalGateDecision, BUG_CODE_BINDING_PROTOCOL_ERROR, BUG_CODE_CONFLICTING_VERDICT,
         BUG_CODE_DISPATCH_PROTOCOL, BUG_CODE_ELEVEN_QUESTIONS, BUG_CODE_EXPLICIT_UNKNOWN_VERDICT, BUG_CODE_INVALID_VERDICT_TOKEN,
@@ -103,7 +103,7 @@ except ImportError:
         _is_transient_outcome_unknown, _resolve_outcome_unknown_retries, _resolve_owner_eval_timeout,
         dispatch_chatgpt_owner_eval, dispatch_chatgpt_owner_eval_with_session, dispatch_owner_eval_with_retry,
     )
-    from _release_approval_fence import strip_approval_wrapper_tags  # type: ignore[no-redef]
+    from _release_approval_fence import scan_authoritative_fenced_approvals, strip_approval_wrapper_tags  # type: ignore[no-redef]
     from _release_approval_verdict import (  # type: ignore[no-redef]
         APPROVAL_BLOCK_RE, ApprovalGateDecision, BUG_CODE_BINDING_PROTOCOL_ERROR, BUG_CODE_CONFLICTING_VERDICT,
         BUG_CODE_DISPATCH_PROTOCOL, BUG_CODE_ELEVEN_QUESTIONS, BUG_CODE_EXPLICIT_UNKNOWN_VERDICT, BUG_CODE_INVALID_VERDICT_TOKEN,
@@ -628,6 +628,61 @@ def _parse_single_approval_block(
     return item, reason
 
 
+def _collect_approval_candidates(
+    auth_text: str, block_auth_text: str, tf_match: Any | None, closed_fenced_inners: Sequence[str] = (),
+    *,
+    expected_owner: str, expected_sha: str, ignore_other_target_blocks: bool,
+) -> tuple[list[str], list[str], bool]:
+    """Collect all authoritative unfenced and fenced approval block bodies into one unified list."""
+    def _select(src: str) -> list[re.Match[str]]:
+        found = list(APPROVAL_BLOCK_RE.finditer(src))
+        if ignore_other_target_blocks:
+            return filter_target_approval_matches(found, expected_owner=expected_owner, expected_sha=expected_sha)
+        return found
+
+    body_matches = _select(auth_text)
+    block_clean_matches = (
+        _select(mask_inline_backticks_preserving_offsets(block_auth_text))
+        if body_matches else []
+    )
+    use_block_clean = len(block_clean_matches) == len(body_matches)
+    candidate_bodies = [
+        block_auth_text[block_clean_matches[i].start("body"):block_clean_matches[i].end("body")]
+        if use_block_clean else m.group("body")
+        for i, m in enumerate(body_matches)
+    ]
+    fenced_inners: list[str] = []
+    used_trailing_fence = False
+    fenced_sources = closed_fenced_inners if (tf_match is not None or body_matches) else ()
+    last_idx = len(fenced_sources) - 1
+    for idx, inner in enumerate(fenced_sources):
+        if any(_FENCE_LINE_RE.match(ln) for ln in inner.splitlines()):
+            continue
+        fenced_matches = _select(inner)
+        if not fenced_matches:
+            continue
+        candidate_bodies.extend(m.group("body") for m in fenced_matches)
+        fenced_inners.append(inner)
+        if tf_match is not None and idx == last_idx:
+            used_trailing_fence = True
+    return candidate_bodies, fenced_inners, used_trailing_fence
+
+
+def _has_outside_approval_conflict(auth_text: str, block_auth_text: str, fenced_inners: Sequence[str]) -> bool:
+    """Uniformly scan all authoritative prose outside approval blocks for conflicting rejection signals."""
+    outside_text = APPROVAL_BLOCK_RE.sub("", auth_text)
+    block_outside = outside_text if block_auth_text is auth_text else APPROVAL_BLOCK_RE.sub("", block_auth_text)
+    inner_outside = "\n".join(APPROVAL_BLOCK_RE.sub("", src) for src in fenced_inners)
+    block_conflict_scan = strip_code_for_conflict_scan(block_outside, strip_block_markdown=False)
+    return (
+        has_outside_body_rejection_conflict(outside_text)
+        or (bool(inner_outside) and has_outside_body_rejection_conflict(inner_outside))
+        or _has_outside_backtick_verdict_line_conflict(block_outside)
+        or _has_outside_backtick_verdict_line_conflict(inner_outside)
+        or (block_conflict_scan != outside_text and has_outside_body_rejection_conflict(block_conflict_scan))
+    )
+
+
 def _parse_owner_approval_with_code(
     text: str,
     *,
@@ -643,7 +698,8 @@ def _parse_owner_approval_with_code(
         return None, f"Owner {expected_owner}: missing required dispatcher expected_session_id (Fail-Closed)", BUG_CODE_BINDING_PROTOCOL_ERROR
 
     raw_text = text or ""
-    pre_tf = _TRAILING_FENCED_APPROVAL_RE.search(raw_text) if require_expected_session_id else None
+    fenced_scan = scan_authoritative_fenced_approvals(raw_text) if require_expected_session_id else None
+    pre_tf = fenced_scan.trailing if fenced_scan is not None else None
     auth_text, block_auth_text, aborted_unclosed = strip_non_authoritative_both_with_meta(
         raw_text[:pre_tf.start()] if pre_tf is not None else raw_text
     )
@@ -653,36 +709,19 @@ def _parse_owner_approval_with_code(
         preserve_inline_backticks=True,
         mask_fn=mask_inline_backticks_preserving_offsets,
     )
-    matches = list(APPROVAL_BLOCK_RE.finditer(auth_text))
-    if ignore_other_target_blocks:
-        matches = filter_target_approval_matches(matches, expected_owner=expected_owner, expected_sha=expected_sha)
-    used_trailing_fence = False
-    tf_match: re.Match[str] | None = None
-    if not matches and require_expected_session_id and not aborted_unclosed:
-        tf_match = pre_tf
-        if tf_match is not None:
-            inner = tf_match.group("inner")
-            if not any(_FENCE_LINE_RE.match(ln) for ln in inner.splitlines()):
-                matches = list(APPROVAL_BLOCK_RE.finditer(inner))
-                if ignore_other_target_blocks:
-                    matches = filter_target_approval_matches(matches, expected_owner=expected_owner, expected_sha=expected_sha)
-                used_trailing_fence = bool(matches)
-    if not matches:
+    tf_match = pre_tf if (require_expected_session_id and not aborted_unclosed) else None
+    closed_fenced_inners = fenced_scan.closed_inners if fenced_scan is not None else ()
+    candidate_bodies, fenced_inners, used_trailing_fence = _collect_approval_candidates(
+        auth_text, block_auth_text, tf_match, closed_fenced_inners,
+        expected_owner=expected_owner, expected_sha=expected_sha, ignore_other_target_blocks=ignore_other_target_blocks,
+    )
+    if not candidate_bodies:
         if _has_owner_body_conflict(strip_code_for_conflict_scan(block_auth_text, strip_block_markdown=False)):
             return None, f"Owner {expected_owner}: conflicting rejection phrase in authoritative body", BUG_CODE_CONFLICTING_VERDICT
         return None, f"Owner {expected_owner}: missing authoritative AIMBA_RELEASE_APPROVAL block", BUG_CODE_MISSING_APPROVAL_BLOCK
 
-    block_clean_matches = (
-        list(APPROVAL_BLOCK_RE.finditer(mask_inline_backticks_preserving_offsets(block_auth_text)))
-        if not used_trailing_fence else []
-    )
-    use_block_clean_bodies = not used_trailing_fence and len(block_clean_matches) == len(matches)
     parsed_blocks: list[OwnerApproval] = []
-    for idx_m, m in enumerate(matches):
-        body_slice = (
-            block_auth_text[block_clean_matches[idx_m].start("body"):block_clean_matches[idx_m].end("body")]
-            if use_block_clean_bodies else m.group("body")
-        )
+    for body_slice in candidate_bodies:
         item, reason, code = _parse_single_approval_block_with_code(
             body_slice,
             expected_owner=expected_owner,
@@ -704,19 +743,8 @@ def _parse_owner_approval_with_code(
         return None, f"Owner {expected_owner}: conflicting AIMBA_RELEASE_APPROVAL blocks ({sorted(verdicts)})", BUG_CODE_CONFLICTING_VERDICT
 
     chosen = parsed_blocks[-1]
-    if chosen.verdict == "APPROVE":
-        outside_text = auth_text if used_trailing_fence else APPROVAL_BLOCK_RE.sub("", auth_text)
-        block_outside = outside_text if block_auth_text is auth_text else (block_auth_text if used_trailing_fence else APPROVAL_BLOCK_RE.sub("", block_auth_text))
-        inner_outside = APPROVAL_BLOCK_RE.sub("", tf_match.group("inner")) if used_trailing_fence and tf_match is not None else ""
-        block_conflict_scan = strip_code_for_conflict_scan(block_outside, strip_block_markdown=False)
-        if (
-            has_outside_body_rejection_conflict(outside_text)
-            or (inner_outside and has_outside_body_rejection_conflict(inner_outside))
-            or _has_outside_backtick_verdict_line_conflict(block_outside)
-            or _has_outside_backtick_verdict_line_conflict(inner_outside)
-            or (block_conflict_scan != outside_text and has_outside_body_rejection_conflict(block_conflict_scan))
-        ):
-            return None, f"Owner {expected_owner}: conflicting rejection phrase in authoritative body", BUG_CODE_CONFLICTING_VERDICT
+    if chosen.verdict == "APPROVE" and _has_outside_approval_conflict(auth_text, block_auth_text, fenced_inners):
+        return None, f"Owner {expected_owner}: conflicting rejection phrase in authoritative body", BUG_CODE_CONFLICTING_VERDICT
     if require_eleven_questions:
         eq_prefix = _extract_eleven_questions_prefix(
             raw_text, tf_match=tf_match, used_trailing_fence=used_trailing_fence,

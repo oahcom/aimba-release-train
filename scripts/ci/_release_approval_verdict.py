@@ -45,6 +45,7 @@ try:
         _INNER_APPROVAL_HEADER_RE,
         _OPEN_FENCE_LINE_RE,
         _TRAILING_FENCED_APPROVAL_RE,
+        _FencedApprovalScan,
         _TrailingFenceMatch,
         _TrailingFencedApprovalMatcher,
         _approval_match_kv_end,
@@ -55,6 +56,7 @@ try:
         block_targets_owner_sha,
         filter_target_approval_matches,
         find_trailing_fenced_approval,
+        scan_authoritative_fenced_approvals,
     )
 except ImportError:
     from _release_approval_fence import (  # type: ignore[no-redef]
@@ -69,6 +71,7 @@ except ImportError:
         _INNER_APPROVAL_HEADER_RE,
         _OPEN_FENCE_LINE_RE,
         _TRAILING_FENCED_APPROVAL_RE,
+        _FencedApprovalScan,
         _TrailingFenceMatch,
         _TrailingFencedApprovalMatcher,
         _approval_match_kv_end,
@@ -79,6 +82,7 @@ except ImportError:
         block_targets_owner_sha,
         filter_target_approval_matches,
         find_trailing_fenced_approval,
+        scan_authoritative_fenced_approvals,
     )
 
 VERDICT_APPROVE = "APPROVE"
