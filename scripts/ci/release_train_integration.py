@@ -22,7 +22,7 @@ except ImportError:  # pragma: no cover
 
 from release_train_git_utils import merge_tree_conflicts as _merge_tree_conflicts, replay_verified_commits
 from release_train_common import extract_pr_comment_bodies
-from release_train_evidence_schema import REVIEW_EVIDENCE_RE, iter_review_evidence_markers
+from release_train_evidence import REVIEW_EVIDENCE_RE, iter_review_evidence_markers
 
 _is_strict_int = _int_helpers._is_strict_int
 _parse_release_branch_date = _int_helpers._parse_release_branch_date

@@ -144,7 +144,7 @@ def _scan_gemini_receipts_canonical(
     session_db: Path, *, release_sha: str, oid: str, canon_sha: str, owner_prompt_matcher: Callable[[str, str], bool],
     scope_match: Optional[_ScopeMatchSpec] = None, expected_repo: Optional[str] = None,
 ) -> Tuple[List[_VerdictRecord], bool]:
-    from release_train_gemini_receipts import _check_receipts_trust_boundary, _read_verified_archive, receipts_db_path_for
+    from release_train_receipt_ledger import _check_receipts_trust_boundary, _read_verified_archive, receipts_db_path_for
 
     r_db = receipts_db_path_for(session_db)
     if not r_db.exists():
@@ -237,7 +237,7 @@ def _scan_chatgpt_jobs_canonical(
     scope_match: Optional[_ScopeMatchSpec] = None, expected_repo: Optional[str] = None,
 ) -> Tuple[List[_VerdictRecord], bool]:
     from release_train_evidence import _resolve_verified_raw_reply, verify_owner_session_in_sqlite
-    from release_train_evidence_schema import UUID_SESSION_RE
+    from release_train_receipt_ledger import UUID_SESSION_RE
 
     if not session_db.is_file() or session_db.stat().st_size == 0:
         return [], False

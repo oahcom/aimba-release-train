@@ -18,7 +18,7 @@ import scripts.ci.pr_preflight_cli as preflight
 import scripts.ci.release_approval as ra
 import scripts.ci.release_train_drift_gate as rtdg
 import scripts.ci.release_train_evidence as rte
-import scripts.ci.release_train_gemini_receipts as rtgr
+import scripts.ci.release_train_receipt_ledger as rtgr
 import scripts.ci.release_train_owner_gate_collectors as rtogc
 import scripts.ci.release_train_owner_state as rtos
 from scripts.ci.pr_preflight_receipt_reuse_helpers import (

@@ -7,7 +7,7 @@ import pytest
 
 R = Path(__file__).resolve().parents[2]
 if str(R) not in sys.path: sys.path.insert(0, str(R))
-from scripts.ci import release_train as rt, release_train_gemini_pr_receipts as gpr, release_train_single_pr as sp
+from scripts.ci import release_train as rt, release_train_receipt_ledger as gpr, release_train_single_pr as sp
 from scripts.ci.repo_profile import DEFAULT_REPO_PROFILES_DIR as PDIR, get_repo_profile
 
 CSO, CHK = "oahcom/chatgpt-session-ops", [c.context for c in get_repo_profile("oahcom/chatgpt-session-ops").required_ci.checks]

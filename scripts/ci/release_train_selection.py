@@ -24,7 +24,7 @@ from release_train_common import (
     read_origin_main_required_checks_raw,
 )
 from release_train_evidence import verify_review_evidence
-from release_train_evidence_schema import resolve_selection_commit_timestamp
+from release_train_evidence import resolve_selection_commit_timestamp
 from release_train_issue_close import make_github_issue_verifier, verify_pr_issue_binding
 from release_train_integration import (
     IntegrationAuditBlockedError,

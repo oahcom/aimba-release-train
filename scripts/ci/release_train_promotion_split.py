@@ -3,7 +3,7 @@
 Reuses existing release-train primitives:
 - `replay_verified_commits` (scripts/ci/release_train_integration.py)
 - `bisect_batch` (scripts/ci/release_train_selection.py)
-- `verify_rebased_review_evidence` & `_patch_id` (scripts/ci/release_train_integration_evidence.py)
+- `verify_rebased_review_evidence` & `_patch_id` (scripts/ci/release_train_evidence.py)
 - `run_phase2_promotion` & `assert_not_future_release_branch` (scripts/ci/release_train_phase2.py)
 - `_write_tx_checkpoint` & `_clear_tx_checkpoint` (scripts/ci/release_train_locking.py)
 """
@@ -25,7 +25,7 @@ if _CI_DIR not in sys.path:
 
 from release_train_git_utils import _HEX40_RE, _require_hex40, _run_git, resolve_open_pr_replay_commits
 from release_train_integration import replay_verified_commits
-from release_train_integration_evidence import _patch_id, verify_rebased_review_evidence
+from release_train_evidence import _patch_id, verify_rebased_review_evidence
 from release_train_locking import _clear_tx_checkpoint, _load_tx_checkpoint, _write_tx_checkpoint
 from release_train_owner_rejection import (
     DEFAULT_MAX_OWNER_REJECT_ROUNDS,

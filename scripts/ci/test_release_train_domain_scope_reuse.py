@@ -18,8 +18,8 @@ from unittest import mock
 import scripts.ci.release_approval as ra
 import scripts.ci.release_train_drift_gate as rtdg
 import scripts.ci.release_train_evidence as rte
-import scripts.ci.release_train_evidence_schema as rtes
-import scripts.ci.release_train_gemini_receipts as rtgr
+import scripts.ci.release_train_evidence as rtes
+import scripts.ci.release_train_receipt_ledger as rtgr
 import scripts.ci.release_train_owner_dispatch as rtod
 import scripts.ci.release_train_owner_gate as rtog
 import scripts.ci.release_train_owner_gate_collectors as rtogc
@@ -420,8 +420,8 @@ class RealGitDomainScopeReuseE2ETest(RealGitDomainScopeReuseTestBase):
             self.assertFalse(rte._owner_prompt_matches(p1, other))
             self.assertFalse(rte._owner_prompt_matches(p1, "B"))
             self.assertIsNotNone(rtgr._PROMPT_APPROVAL_OWNER_RE.search(p1))
-            self.assertIsNotNone(rtes._PEO_RE.search(p1))
-            self.assertIsNotNone(rtes._OF_RE.match(f"Owner {oid}"))
+            self.assertIsNotNone(rtes._PROMPT_EXPLICIT_OWNER_RE.search(p1))
+            self.assertIsNotNone(rtgr._OWNER_FIELD_RE.match(f"Owner {oid}"))
             self.assertTrue(rtes._crbo(json.dumps({"owner": oid, "release_sha": sha1}), oid, sha1))
             self.assertFalse(rtes._crbo(json.dumps({"owner": oid, "release_sha": sha1}), other, sha1))
 

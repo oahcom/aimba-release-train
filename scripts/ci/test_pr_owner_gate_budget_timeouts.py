@@ -21,7 +21,7 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 from scripts.ci import pr_preflight_cli
-from scripts.ci import release_train_gemini_receipts as gemini_receipts
+from scripts.ci import release_train_receipt_ledger as gemini_receipts
 from scripts.ci import release_train_pr_owner_gate as gate
 from scripts.ci.test_pr_owner_gate_bounded_concurrency import (
     HEAD_SHA_1,

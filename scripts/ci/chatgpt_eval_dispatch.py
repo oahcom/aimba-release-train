@@ -29,7 +29,7 @@ if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
 from release_train_common import VALID_EVAL_PROVIDERS, make_outcome_unknown_retry_resolver
-from release_train_gemini_receipts import dispatch_gemini_bridge_with_receipt
+from release_train_receipt_ledger import dispatch_gemini_bridge_with_receipt
 try:
     from release_train_prompt_budget import MAX_PROMPT_UTF8_BYTES, PROMPT_HARD_BYTE_LIMIT
 except ImportError:

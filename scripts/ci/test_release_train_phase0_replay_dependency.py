@@ -741,7 +741,7 @@ class Phase0ReplayHotfixReconciliationTests(unittest.TestCase):
         import json
         from scripts.ci.release_train_integration import audit_integrated_commits
         from scripts.ci.release_train_evidence import verify_review_evidence
-        from scripts.ci.release_train_integration_evidence import verify_rebased_review_evidence
+        from scripts.ci.release_train_evidence import verify_rebased_review_evidence
 
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp) / "repo"
