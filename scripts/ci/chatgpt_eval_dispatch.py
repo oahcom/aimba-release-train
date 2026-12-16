@@ -222,6 +222,15 @@ def _drop_privs() -> None:
     os.environ["USER"] = TARGET_USER
     os.umask(0o077)
 
+def _preload_lazy_ci_modules() -> None:
+    """Import modules that the receipt ledger imports lazily.
+
+    The scripts snapshot dir is 0750 root:train-review, so after _drop_privs()
+    to so-mcp it is unreadable and the ledger's lazy ``__import__("owner_verdict")``
+    in ``_RA.__getattr__`` fails with ModuleNotFoundError. Preload while root.
+    """
+    import owner_verdict  # noqa: F401  (lazy proxy in release_train_receipt_ledger._RA)
+
 
 def _resolve_account(env: dict[str, str]) -> str:
     """Delegate account routing to so-mcp's native ``account="auto"`` by default.
@@ -626,6 +635,7 @@ def main() -> int:
     os.environ.pop("GITHUB_TOKEN", None)
     for k in ("TMPDIR", "TEMP", "TMP"):
         os.environ.pop(k, None)
+    _preload_lazy_ci_modules()
     _drop_privs()
 
     os.environ.setdefault("CHATGPT_SESSION_OPS_ACCOUNTS_DIR", "/var/lib/chatgpt-session-ops/accounts")

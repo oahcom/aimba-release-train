@@ -1100,5 +1100,32 @@ class TestReleaseTrainTurboSupervisor(unittest.TestCase):
         self.assertLess(elapsed, 3.0, f"expected <3s lock-free wakeup, took {elapsed:.2f}s")
         self.assertTrue(closed_file.exists(), "expected run_forever() finally to close self-pipe fds")
 
+    def test_owner_verdict_preloaded_before_privilege_drop(self) -> None:
+        """Regression: lazy ledger import must resolve before dropping to so-mcp.
+
+        The snapshot dir is 0750 root:train-review; so-mcp cannot read it, so the
+        ledger's lazy __import__("owner_verdict") fails after _drop_privs().
+        """
+        import inspect
+
+        self.assertTrue(hasattr(eval_dispatch, "_preload_lazy_ci_modules"))
+        sentinel = object()
+        prev = sys.modules.get("owner_verdict", sentinel)
+        try:
+            sys.modules.pop("owner_verdict", None)
+            eval_dispatch._preload_lazy_ci_modules()
+            self.assertIn("owner_verdict", sys.modules)
+        finally:
+            if prev is sentinel:
+                sys.modules.pop("owner_verdict", None)
+            else:
+                sys.modules["owner_verdict"] = prev
+
+        src = inspect.getsource(eval_dispatch.main).splitlines()
+        preload_at = next(i for i, ln in enumerate(src) if ln.strip().startswith("_preload_lazy_ci_modules("))
+        drop_at = next(i for i, ln in enumerate(src) if ln.strip().startswith("_drop_privs("))
+        self.assertLess(preload_at, drop_at, "preload must run before _drop_privs()")
+
+
 if __name__ == "__main__":
     unittest.main()
