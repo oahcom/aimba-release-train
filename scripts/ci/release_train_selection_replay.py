@@ -1,6 +1,7 @@
 """Cohesive integration-branch replay helpers for release_train_selection.py."""
 from __future__ import annotations
 
+import inspect
 import re
 import subprocess
 import sys
@@ -394,6 +395,21 @@ def _build_replayed_candidate_prs(
     return integrated_prs
 
 
+def _invoke_run_audit_with_tail(
+    run_audit_fn: Callable[..., Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]],
+    commit_shas: Sequence[str],
+    tail_shas: Sequence[str],
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    if tail_shas:
+        try:
+            params = inspect.signature(run_audit_fn).parameters
+        except (TypeError, ValueError):
+            params = {}
+        if "tail_shas" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            return run_audit_fn(commit_shas, tail_shas=tail_shas)
+    return run_audit_fn(commit_shas)
+
+
 def _audit_with_isolation_slot_budget(
     gh: Any,
     tmpdir: str,
@@ -418,12 +434,14 @@ def _audit_with_isolation_slot_budget(
         get_subject=get_subject, get_pr_meta=get_pr_meta,
         resolve_pr_num=resolve_pr_num, is_bridge=is_bridge, batch_state=batch_state,
     )
-    verified, unverified = run_audit_fn(commit_shas)
+    pending = [sha for sha in raw_commit_shas if sha not in already_replayed_shas]
+    verified, unverified = _invoke_run_audit_with_tail(
+        run_audit_fn, commit_shas, pending[len(commit_shas):] if partial_batch else (),
+    )
     skipped_in_audit = len(verified) + len(unverified) < len(commit_shas)
     if not (partial_batch and effective_max > 0 and len(verified) < effective_max and ((isolate_unverified and unverified) or skipped_in_audit)):
         return commit_shas, partial_batch, cut_sha, verified, unverified
 
-    pending = [sha for sha in raw_commit_shas if sha not in already_replayed_shas]
     cursor = len(commit_shas)
     max_scan = len(pending) if skipped_in_audit else min(len(pending), effective_max * 3)
     while cursor < max_scan and len(verified) < effective_max:
@@ -433,7 +451,9 @@ def _audit_with_isolation_slot_budget(
         if len(expanded) <= cursor:
             break
         commit_shas = list(expanded)
-        verified, unverified = run_audit_fn(commit_shas)
+        verified, unverified = _invoke_run_audit_with_tail(
+            run_audit_fn, commit_shas, pending[len(commit_shas):],
+        )
         if len(verified) + len(unverified) < len(commit_shas):
             max_scan = len(pending)
         cursor = len(commit_shas)
@@ -549,7 +569,9 @@ def _top_up_replayed_slots(
         chunk = [sha for sha in raw_chunk if sha not in handled_shas]
         if not chunk:
             continue
-        more_verified, more_unverified = run_audit_fn(chunk)
+        more_verified, more_unverified = _invoke_run_audit_with_tail(
+            run_audit_fn, chunk, [sha for sha in pending[next_end:] if sha not in handled_shas],
+        )
         if _record_top_up_unverified(
             more_unverified,
             isolate_unverified=isolate_unverified,

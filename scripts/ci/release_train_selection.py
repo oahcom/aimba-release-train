@@ -406,7 +406,7 @@ def _initialize_and_top_up_staging_branch(
 ) -> Tuple[str, List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Initialize staging branch from verified integrated commits, top up slots on replay ejections, and eject failures."""
     verified_integrated = prepare_staging_attested_batch(verified_integrated, raw_commit_shas, already_replayed_shas, run_audit_fn, ejected, batch_state, isolated_unverified=isolated_unverified, repo_dir=tmpdir)
-    skipped_bridge = len(verified_integrated) < commit_shas_count or bool(already_replayed_shas)
+    skipped_bridge = len(verified_integrated) != commit_shas_count or bool(already_replayed_shas)
     staging_integration_ref = (
         None if (skipped_bridge or bool(isolated_unverified)) else (cut_sha if partial_batch else integration_ref)
     )
@@ -556,11 +556,16 @@ def audit_and_replay_integration_branch(
         "list_earlier_release_bases": base_resolver.list_earlier_release_bases,
     }
     effective_max = resolve_max_commits(max_commits)
-    run_audit = lambda shas: invoke_audit_fn(
-        audit_integrated_commits_fn,
-        [{"sha": s, "subject": get_subject(s)} for s in shas],
-        get_pr_meta, verify_integrated_pr, audit_kwargs,
-    )
+
+    def run_audit(shas: Sequence[str], *, tail_shas: Sequence[str] = ()) -> Any:
+        call_kwargs = dict(audit_kwargs)
+        if tail_shas:
+            call_kwargs["tail_commit_shas"] = tuple(tail_shas)
+        return invoke_audit_fn(
+            audit_integrated_commits_fn,
+            [{"sha": s, "subject": get_subject(s)} for s in shas],
+            get_pr_meta, verify_integrated_pr, call_kwargs,
+        )
     commit_shas, partial_batch, cut_sha, verified_integrated, unverified_integrated = _audit_with_isolation_slot_budget(
         gh, tmpdir, main_sha, raw_commit_shas, already_replayed_shas,
         effective_max=effective_max, bridge_expanded=bridge_expanded,
