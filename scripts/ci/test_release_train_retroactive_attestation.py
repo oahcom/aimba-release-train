@@ -447,7 +447,7 @@ class RetroactiveAttestationUnitAndGitTests(unittest.TestCase):
         staging = self.repo.today.replace("release/", "release-staging/", 1)
 
         with (
-            mock.patch("release_train_integration_evidence.verify_rebased_review_evidence", return_value=(True, "ok", "exact")),
+            mock.patch("release_train_evidence.verify_rebased_review_evidence", return_value=(True, "ok", "exact")),
             mock.patch("scripts.ci._release_train_integration_sync.replay_verified_commits", side_effect=AssertionError("must not degrade to cherry-pick replay")) as replay_spy,
         ):
             base_sha, prs = audit_and_replay_integration_branch(
@@ -500,7 +500,7 @@ class RetroactiveAttestationUnitAndGitTests(unittest.TestCase):
         gh = _LocalGH(self.repo.work, pr_meta)
         staging = self.repo.today.replace("release/", "release-staging/", 1)
 
-        with mock.patch("release_train_integration_evidence.verify_rebased_review_evidence", return_value=(True, "ok", "exact")):
+        with mock.patch("release_train_evidence.verify_rebased_review_evidence", return_value=(True, "ok", "exact")):
             base_sha, prs = audit_and_replay_integration_branch(
                 gh, "oahcom/AiMemoryBrainArchitecture", str(self.repo.work), main2,
                 self.repo.today, staging, ("rt-gates",), timeout_per_pr=60,
@@ -535,7 +535,7 @@ class RetroactiveAttestationUnitAndGitTests(unittest.TestCase):
         gh = _LocalGH(self.repo.work, pr_meta)
         staging = self.repo.today.replace("release/", "release-staging/", 1)
 
-        with mock.patch("release_train_integration_evidence.verify_rebased_review_evidence", return_value=(True, "ok", "exact")):
+        with mock.patch("release_train_evidence.verify_rebased_review_evidence", return_value=(True, "ok", "exact")):
             base_sha, prs = audit_and_replay_integration_branch(
                 gh, "oahcom/AiMemoryBrainArchitecture", str(self.repo.work), self.repo.main_sha,
                 self.repo.today, staging, ("rt-gates",), timeout_per_pr=60,
@@ -676,7 +676,7 @@ class RetroactiveAttestationUnitAndGitTests(unittest.TestCase):
         gh = _LocalGH(self.repo.work, pr_meta)
         staging = self.repo.today.replace("release/", "release-staging/", 1)
         ejected_list: List[Dict[str, Any]] = []
-        with mock.patch("release_train_integration_evidence.verify_rebased_review_evidence", return_value=(True, "ok", "exact")):
+        with mock.patch("release_train_evidence.verify_rebased_review_evidence", return_value=(True, "ok", "exact")):
             base_sha, prs = audit_and_replay_integration_branch(
                 gh, "oahcom/AiMemoryBrainArchitecture", str(self.repo.work), self.repo.main_sha,
                 self.repo.today, staging, ("rt-gates",), timeout_per_pr=60,

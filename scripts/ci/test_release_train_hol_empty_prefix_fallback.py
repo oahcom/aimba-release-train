@@ -290,7 +290,7 @@ class TestHolEmptyPrefixFallback(unittest.TestCase):
             mock.patch.object(rt, "verify_review_evidence", return_value=(True, "ok")),
             mock.patch("release_train_selection.verify_review_evidence", return_value=(True, "ok")),
             mock.patch(
-                "release_train_integration_evidence.verify_rebased_review_evidence",
+                "release_train_evidence.verify_rebased_review_evidence",
                 return_value=(True, "ok", "exact"),
             ),
             mock.patch(

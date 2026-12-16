@@ -25,7 +25,7 @@ from scripts.ci.release_train_integration import (
     fetch_release_branch,
     initialize_staging_branch,
 )
-from scripts.ci.release_train_integration_evidence import verify_rebased_review_evidence
+from scripts.ci.release_train_evidence import verify_rebased_review_evidence
 from scripts.ci.release_train_promotion_split import PromotionCandidate, isolate_and_build_promotion_head
 from scripts.ci.release_train_selection import audit_and_replay_integration_branch
 

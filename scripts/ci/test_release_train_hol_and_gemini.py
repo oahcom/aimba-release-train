@@ -16,7 +16,7 @@ if str(CI_DIR) not in sys.path:
     sys.path.insert(0, str(CI_DIR))
 
 import chatgpt_eval_dispatch as ced
-import release_approval as ra
+import owner_gate_state as ra
 import release_train_evidence as rte
 from release_train_github import GitHubCLI
 from release_train_integration import IntegrationAuditBlockedError
@@ -349,7 +349,7 @@ class TestSingleTurnCreateArchiveProvenance(unittest.TestCase):
     def test_single_turn_create_with_archive_sha256_verifies_fail_closed(self) -> None:
         import hashlib, json, sqlite3, tempfile
         from pathlib import Path
-        from scripts.ci import release_approval as ra
+        from scripts.ci import owner_gate_state as ra
         from scripts.ci.release_train_evidence import (
             find_verified_owner_session_in_sqlite,
             verify_owner_session_in_sqlite,
@@ -421,12 +421,12 @@ class TestDirectGeminiNeonReceiptLedger(unittest.TestCase):
     def test_direct_gemini_dispatch_persists_immutable_receipt_and_verifies_fail_closed(self) -> None:
         import hashlib, os, sqlite3, tempfile
         from pathlib import Path
-        from scripts.ci import release_approval as ra
+        from scripts.ci import owner_gate_state as ra
         from scripts.ci.release_train_evidence import (
             find_verified_owner_session_in_sqlite,
             verify_owner_session_in_sqlite,
         )
-        from scripts.ci.release_train_gemini_receipts import dispatch_gemini_bridge_with_receipt
+        from scripts.ci.release_train_receipt_ledger import dispatch_gemini_bridge_with_receipt
 
         sha = "d" * 40
         prompt = f"Release review for Owner B on target {sha}"
@@ -492,7 +492,7 @@ class TestDirectGeminiNeonReceiptLedger(unittest.TestCase):
 class TestGeminiBridgeHAFailoverAndReplyGuard(unittest.TestCase):
     def test_failover_on_too_many_tasks_and_sidebar_scrape(self) -> None:
         import os
-        import scripts.ci.release_train_gemini_receipts as gr
+        import scripts.ci.release_train_receipt_ledger as gr
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -543,7 +543,7 @@ class TestGeminiBridgeHAFailoverAndReplyGuard(unittest.TestCase):
 
     def test_all_nodes_sidebar_scrape_raises_retryable_without_persisting_garbage(self) -> None:
         import os
-        import scripts.ci.release_train_gemini_receipts as gr
+        import scripts.ci.release_train_receipt_ledger as gr
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -570,7 +570,7 @@ class TestGeminiBridgeHAFailoverAndReplyGuard(unittest.TestCase):
             self.assertFalse(gr.receipts_db_path_for(session_db).exists())
 
     def test_default_bridge_urls_timeout_and_retry_contract(self) -> None:
-        import scripts.ci.release_train_gemini_receipts as gr
+        import scripts.ci.release_train_receipt_ledger as gr
 
         self.assertEqual(
             gr.parse_gemini_bridge_urls({}),
@@ -602,7 +602,7 @@ class TestGeminiBridgeHAFailoverAndReplyGuard(unittest.TestCase):
 
     def test_structured_approval_guard_rejects_malformed_or_mismatched_reply_before_persist(self) -> None:
         import os
-        import scripts.ci.release_train_gemini_receipts as gr
+        import scripts.ci.release_train_receipt_ledger as gr
 
         sha = "e" * 40
         prompt = f"Owner E review\nAIMBA_RELEASE_APPROVAL:\nowner: E\nrelease_sha: {sha}\n"
@@ -632,7 +632,7 @@ class TestGeminiBridgeHAFailoverAndReplyGuard(unittest.TestCase):
         import os
         import threading
         from concurrent.futures import ThreadPoolExecutor
-        import scripts.ci.release_train_gemini_receipts as gr
+        import scripts.ci.release_train_receipt_ledger as gr
 
         sha = "a" * 40
         prompt = f"Owner E review\nAIMBA_RELEASE_APPROVAL:\nowner: E\nrelease_sha: {sha}\n"
@@ -687,7 +687,7 @@ class TestGeminiBridgeHAFailoverAndReplyGuard(unittest.TestCase):
 
     def test_read_timeout_does_not_duplicate_submit_while_conn_refused_fails_over(self) -> None:
         import os
-        import scripts.ci.release_train_gemini_receipts as gr
+        import scripts.ci.release_train_receipt_ledger as gr
 
         sha = "b" * 40
         prompt = f"Owner C review\nAIMBA_RELEASE_APPROVAL:\nowner: C\nrelease_sha: {sha}\n"
@@ -760,7 +760,7 @@ class TestGeminiBridgeHAFailoverAndReplyGuard(unittest.TestCase):
 
     def test_model_sanitization_chat_id_url_extraction_and_orphan_archive_cleanup(self) -> None:
         import os
-        import scripts.ci.release_train_gemini_receipts as gr
+        import scripts.ci.release_train_receipt_ledger as gr
 
         sha = "c" * 40
         prompt = f"Owner F review\nAIMBA_RELEASE_APPROVAL:\nowner: F\nrelease_sha: {sha}\n"
@@ -798,48 +798,53 @@ class TestGeminiBridgeHAFailoverAndReplyGuard(unittest.TestCase):
                 con.close()
             self.assertEqual(row, ("Gemini Neon", "9ab12cd34ef56"))
 
-            # Simulated DB INSERT failure MUST clean up newly written orphan archive file
+            # Real corrupt SQLite DB failure MUST clean up newly written orphan archive file
             archives_dir = r_db.parent / gr.ARCHIVES_DIR_NAME
             before_archives = sorted(p.name for p in archives_dir.iterdir())
-            with mock.patch.object(gr, "_init_receipts_db", side_effect=sqlite3.OperationalError("disk full")):
-                with self.assertRaises(sqlite3.OperationalError):
-                    gr.dispatch_gemini_bridge_with_receipt(
-                        prompt,
-                        session_db=session_db,
-                        env={"AIMBA_GEMINI_BRIDGE_URLS": "http://127.0.0.1:3391"},
-                        probe_fn=lambda u: {"url": u, "instanceId": "i1", "liveClients": 2, "idleClients": 2, "inFlight": 0},
-                        send_fn=lambda u, **_kw: {"ok": True, "reply": valid_reply, "model": "Neon", "mode": "task"},
-                    )
+            r_db.write_bytes(b"corrupt-non-sqlite-database-bytes")
+            gr._INITIALIZED_RECEIPTS_DBS.clear()
+            with self.assertRaises(sqlite3.DatabaseError):
+                gr.dispatch_gemini_bridge_with_receipt(
+                    prompt,
+                    session_db=session_db,
+                    env={"AIMBA_GEMINI_BRIDGE_URLS": "http://127.0.0.1:3391"},
+                    probe_fn=lambda u: {"url": u, "instanceId": "i1", "liveClients": 2, "idleClients": 2, "inFlight": 0},
+                    send_fn=lambda u, **_kw: {"ok": True, "reply": valid_reply, "model": "Neon", "mode": "task"},
+                )
             after_archives = sorted(p.name for p in archives_dir.iterdir())
             self.assertEqual(after_archives, before_archives, "Orphan archive must be removed on DB failure")
 
     def test_probe_health_extracts_instance_id_and_discover_logs_warnings_instead_of_silent_pass(self) -> None:
-        import io
-        import types
-        from contextlib import redirect_stderr
-        from datetime import datetime, timezone
-        import subprocess
-        import scripts.ci.release_train_gemini_receipts as gr
-        from scripts.ci.release_train_promotion_entry import promote_approved_candidates
+        import http.server
+        import threading
+        import scripts.ci.release_train_receipt_ledger as gr
 
-        class _FakeResp:
-            status = 200
-            def __enter__(self):
-                return self
-            def __exit__(self, *a):
-                return False
-            def read(self):
-                return b'{"ok":true,"extensionConnected":true,"liveClients":4,"idleClients":3,"inFlight":1,"instanceId":"inst-xyz"}'
+        body = b'{"ok":true,"extensionConnected":true,"liveClients":4,"idleClients":3,"inFlight":1,"instanceId":"inst-xyz"}'
 
-        class _FakeOpener:
-            def open(self, req, timeout=None):
-                return _FakeResp()
+        class _HealthHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self_h) -> None:
+                self_h.send_response(200 if self_h.path == "/health" else 404)
+                self_h.send_header("Content-Type", "application/json")
+                self_h.send_header("Content-Length", str(len(body)))
+                self_h.end_headers()
+                self_h.wfile.write(body)
 
-        with mock.patch.object(gr, "_no_proxy_opener", return_value=_FakeOpener()):
-            info = gr.probe_gemini_bridge_health("http://127.0.0.1:3391")
+            def log_message(self_h, fmt: str, *args: object) -> None:
+                return
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _HealthHandler)
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        url = f"http://127.0.0.1:{srv.server_address[1]}"
+        try:
+            info = gr.probe_gemini_bridge_health(url)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            th.join(timeout=2.0)
         self.assertEqual(
             info,
-            {"url": "http://127.0.0.1:3391", "instanceId": "inst-xyz", "liveClients": 4, "idleClients": 3, "inFlight": 1},
+            {"url": url, "instanceId": "inst-xyz", "liveClients": 4, "idleClients": 3, "inFlight": 1},
         )
 
 

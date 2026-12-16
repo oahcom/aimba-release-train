@@ -28,7 +28,7 @@ for _candidate in (str(_REPO_ROOT), str(_SCRIPT_DIR)):
         sys.path.insert(0, _candidate)
 
 try:
-    from scripts.ci.release_approval import (
+    from scripts.ci.owner_verdict import (
         BUG_CODE_BINDING_PROTOCOL_ERROR,
         BUG_CODE_CONFLICTING_VERDICT,
         BUG_CODE_MALFORMED_APPROVAL_BLOCK,
@@ -45,7 +45,7 @@ try:
         strip_leading_yaml_frontmatter,
     )
 except ImportError:
-    from release_approval import (  # type: ignore[no-redef]
+    from owner_verdict import (  # type: ignore[no-redef]
         BUG_CODE_BINDING_PROTOCOL_ERROR,
         BUG_CODE_CONFLICTING_VERDICT,
         BUG_CODE_MALFORMED_APPROVAL_BLOCK,

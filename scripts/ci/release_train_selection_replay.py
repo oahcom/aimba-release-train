@@ -25,7 +25,7 @@ except ImportError:  # pragma: no cover
 
 
 from release_train_common import IntegrationLookupCache, extract_pr_comment_bodies
-from release_train_evidence_schema import normalize_timestamp_field
+from release_train_evidence import normalize_timestamp_field
 from release_train_issue_close import (
     _parse_closing_issue_refs,
     make_github_issue_verifier,
@@ -292,7 +292,7 @@ def _verify_integrated_pr_evidence(
     )
     if not issue_ok:
         return False, issue_reason
-    from release_train_integration_evidence import verify_rebased_review_evidence
+    from release_train_evidence import verify_rebased_review_evidence
 
     verified_marker_out: Dict[str, Any] = {}
     evidence_ok, evidence_reason, _verified_via = verify_rebased_review_evidence(

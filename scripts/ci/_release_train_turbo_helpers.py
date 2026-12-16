@@ -589,7 +589,7 @@ def ensure_managed_target_repo(
     run_fn: Callable[..., Any] = subprocess.run,
 ) -> Path:
     """Ensure a writable non-bare clone of `repo_slug` exists with authenticated HTTPS origin."""
-    from scripts.ci.gh_transient_retry_helpers import run_git_clone_with_retry
+    from scripts.ci.gh_transient_retry import run_git_clone_with_retry
     from scripts.ci.release_train_git_utils import managed_repo_lock
     from scripts.ci.release_train_github import build_github_git_env
 
@@ -886,7 +886,8 @@ def run_pre_cycle_governance_hooks(
                     is_auto_squash_merge_enabled,
                     resolve_default_session_verifier,
                 )
-                from scripts.ci.release_train_pr_owner_gate import default_attempt_state_path, scan_release_prs_for_owner_gate
+                from scripts.ci.owner_gate_state import default_attempt_state_path
+                from scripts.ci.pr_owner_gate import scan_release_prs_for_owner_gate
                 owner_gate_fn = scan_release_prs_for_owner_gate
                 gate_kwargs["attempt_state_path"] = default_attempt_state_path()
                 gate_kwargs["max_prs_per_cycle"] = max_prs_per_cycle
@@ -929,7 +930,7 @@ def run_pre_cycle_governance_hooks(
                 sig = inspect.signature(owner_gate_fn)
                 if "stop_requested_fn" in sig.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
                     gate_kwargs["stop_requested_fn"] = stop_requested_fn
-            from scripts.ci._release_train_owner_gate_state import VERDICT_CLASSIFICATION_TRANSIENT_ROLLBACK
+            from scripts.ci.owner_gate_state import VERDICT_CLASSIFICATION_TRANSIENT_ROLLBACK
             gate_actions = list(owner_gate_fn(**gate_kwargs))
             summary["owner_gate"] = [
                 {

@@ -890,7 +890,7 @@ class LocalGitReplayTests(unittest.TestCase):
             self.assertEqual(seen_ci_shas, [phase0_head])
 
     def test_owner_reject_isolation_blocks_on_merge_tree_conflict_with_release(self) -> None:
-        from scripts.ci.release_train_owner_rejection import ReplayConflictError, isolate_and_replay_remaining_prs
+        from scripts.ci.owner_rejection import ReplayConflictError, isolate_and_replay_remaining_prs
         from scripts.ci.release_train_promotion_split import PromotionCandidate, _resolve_candidate_commit_shas
 
         with tempfile.TemporaryDirectory(prefix="release-owner-reject-mt-") as tmp:

@@ -127,7 +127,7 @@ class ReleaseTrainLockLifecycleTests(unittest.TestCase):
                 mock.patch.object(rt, "daily_release_tag", return_value="v2026.12.05"),
                 mock.patch.object(rt, "make_sqlite_session_verifier", return_value=mock.Mock()),
                 mock.patch.object(rt, "load_required_checks", return_value=("required-check",)),
-                mock.patch.object(rt.ra, "load_release_owners_from_git", return_value={}),
+                mock.patch("scripts.ci.pr_owner_gate.load_release_owners_from_git", return_value={}),
                 mock.patch.object(rt.GitHubCLI, "_run", new=local_remote_run),
                 mock.patch.object(rt.GitHubCLI, "branch_exists", return_value=True),
                 mock.patch.object(rt.GitHubCLI, "tag_exists", return_value=True),

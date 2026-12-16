@@ -35,7 +35,7 @@ from scripts.ci.release_train_git_utils import (
     managed_repo_lock,
 )
 from scripts.ci.release_train_github import build_github_git_env
-from scripts.ci.release_train_pr_owner_gate import resolve_trusted_logins
+from scripts.ci.owner_gate_state import resolve_trusted_logins
 from scripts.ci.release_train_selection import load_required_checks
 
 RELEASE_BRANCH_RE = re.compile(r"^release/(\d{4}-\d{2}-\d{2})$")

@@ -15,7 +15,7 @@ if str(REPO_ROOT) not in sys.path:
 from scripts.ci import _release_train_auto_merge as auto_merge
 from scripts.ci import release_train_selection as sel
 from scripts.ci.release_train_integration import audit_integrated_commits
-from scripts.ci.release_train_owner_rejection import notify_rejected_integrated_prs
+from scripts.ci.owner_rejection import notify_rejected_integrated_prs
 
 
 class _StubRejectGh:

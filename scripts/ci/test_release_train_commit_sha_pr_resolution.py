@@ -375,7 +375,7 @@ class TestAuditIntegratedCommitsWithShaResolver(unittest.TestCase):
         })
         verify_mock = mock.Mock(return_value=(True, "ok"))
         with mock.patch(
-            "release_train_integration_evidence.verify_replay_patch_id",
+            "release_train_evidence.verify_replay_patch_id",
             return_value=(True, "verified_via=replay_patch_id"),
         ) as replay_ok_mock:
             verified, unverified = audit_integrated_commits(
