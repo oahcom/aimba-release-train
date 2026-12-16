@@ -57,8 +57,8 @@ class PreflightReceiptSecurityE2ETest(PreflightReceiptReuseTestBase):
                 "skipped_missing_session_id",
             ),
             (
-                "incomplete_11q",
-                _make_11q_reply("C", pr_sha, verdict="APPROVE", session_id=sid, q_count=10),
+                "unattributed_reject",
+                _make_11q_reply("C", pr_sha, verdict="REJECT", session_id=sid, rejected_prs="none"),
                 f"verified_conversation_id={sid}\n",
                 0,
                 False,

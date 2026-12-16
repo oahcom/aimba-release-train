@@ -19,7 +19,8 @@ from dataclasses import dataclass
 
 PROMPT_HARD_BYTE_LIMIT = 28_000
 MAX_PROMPT_UTF8_BYTES = PROMPT_HARD_BYTE_LIMIT - 1  # Strictly < 28,000 bytes
-_OUTPUT_CONTRACT_ANCHOR = "## Mandatory Output Contract"
+_OUTPUT_CONTRACT_ANCHOR = "## 输出格式"
+_LEGACY_OUTPUT_CONTRACT_ANCHOR = "## Mandatory Output Contract"
 _ELEVEN_QUESTIONS_MARKER = "AIMBA_ELEVEN_QUESTIONS_AUDIT"
 _HARD_FLOOR_MARKER = "Fail-Closed Hard Floor"
 
@@ -110,6 +111,7 @@ def _shrink_text_with_marker(
 
 def _assemble_prompt(
     *,
+    mission_block: str = "",
     global_contract: str,
     baseline_prompt: str,
     header_block: str,
@@ -120,13 +122,19 @@ def _assemble_prompt(
     diff_header: str,
     diff_body: str,
     core_footer_block: str,
+    scope_tail_block: str = "",
+    wrap_rules_tag: bool = False,
     truncation_notice: str = "",
 ) -> str:
+    mission_prefix = f"{mission_block}\n\n" if mission_block else ""
+    rules_body = f"{global_contract}\n\n{baseline_prompt}"
+    rules_block = (
+        f"## 架构红线与领域职责\n{rules_body}\n\n"
+        if (wrap_rules_tag or mission_block)
+        else f"{rules_body}\n\n"
+    )
     return (
-        f"{global_contract}\n\n"
-        f"---\n"
-        f"{baseline_prompt}\n\n"
-        f"---\n"
+        f"{mission_prefix}"
         f"{header_block}"
         f"{truncation_notice}"
         f"{roster_block}"
@@ -135,6 +143,8 @@ def _assemble_prompt(
         f"{files_body}\n\n"
         f"{diff_header}"
         f"{diff_body}\n\n"
+        f"{scope_tail_block}"
+        f"{rules_block}"
         f"{core_footer_block}"
     )
 
@@ -148,7 +158,7 @@ def _build_truncation_notice(
 ) -> str:
     sections_str = ",".join(trimmed_sections) if trimmed_sections else "none"
     return (
-        "## Prompt Budget Truncation Notice\n"
+        "### 提示词预算裁剪提示\n"
         f"[PROMPT_BUDGET_TRUNCATED: raw_bytes={raw_bytes} limit_bytes={max_bytes} "
         f"hard_ceiling={PROMPT_HARD_BYTE_LIMIT} trimmed={sections_str} "
         f"raw_sha256={raw_sha256[:16]}]\n\n"
@@ -174,6 +184,8 @@ def _enforce_last_resort_cap(
 ) -> str:
     """Last-resort deterministic cap preserving header identity, notice, Hard Floor, and Output Contract."""
     anchor_idx = core_footer_block.find(_OUTPUT_CONTRACT_ANCHOR)
+    if anchor_idx == -1:
+        anchor_idx = core_footer_block.find(_LEGACY_OUTPUT_CONTRACT_ANCHOR)
     eq_marker_idx = core_footer_block.find(_ELEVEN_QUESTIONS_MARKER)
     if eq_marker_idx != -1:
         eq_line_start = core_footer_block.rfind("\n", 0, eq_marker_idx)
@@ -194,7 +206,7 @@ def _enforce_last_resort_cap(
             f"({base_tail_bytes} bytes)"
         )
 
-    # Preserve identity lines at the top of header_block (stage_label, Role, Branch, SHA).
+    # Preserve identity lines at the top of header_block (scope heading, Branch, SHA).
     if utf8_byte_len(header_block) + utf8_byte_len(footer_prefix) <= max_bytes - base_tail_bytes:
         return f"{header_block}{footer_prefix}{base_tail}"
 
@@ -221,6 +233,7 @@ def _enforce_last_resort_cap(
 
 def enforce_owner_prompt_byte_budget(
     *,
+    mission_block: str = "",
     global_contract: str,
     baseline_prompt: str,
     header_block: str,
@@ -231,6 +244,8 @@ def enforce_owner_prompt_byte_budget(
     diff_header: str,
     diff_body: str,
     core_footer_block: str,
+    scope_tail_block: str = "",
+    wrap_rules_tag: bool = False,
     max_bytes: int = MAX_PROMPT_UTF8_BYTES,
 ) -> PromptBudgetResult:
     """Assemble an Owner review prompt and enforce a strict ``<= max_bytes`` UTF-8 byte cap.
@@ -242,6 +257,7 @@ def enforce_owner_prompt_byte_budget(
         raise ValueError(f"max_bytes must be positive, got {max_bytes}")
 
     raw_prompt = _assemble_prompt(
+        mission_block=mission_block,
         global_contract=global_contract,
         baseline_prompt=baseline_prompt,
         header_block=header_block,
@@ -252,6 +268,8 @@ def enforce_owner_prompt_byte_budget(
         diff_header=diff_header,
         diff_body=diff_body,
         core_footer_block=core_footer_block,
+        scope_tail_block=scope_tail_block,
+        wrap_rules_tag=wrap_rules_tag,
     )
     raw_bytes = utf8_byte_len(raw_prompt)
     if raw_bytes <= max_bytes:
@@ -290,6 +308,7 @@ def enforce_owner_prompt_byte_budget(
             raw_sha256=raw_sha256,
         )
         return _assemble_prompt(
+            mission_block=mission_block,
             global_contract=sections["global_contract"],
             baseline_prompt=sections["baseline_prompt"],
             header_block=header_block,
@@ -300,6 +319,8 @@ def enforce_owner_prompt_byte_budget(
             diff_header=diff_header,
             diff_body=sections["diff_summary"],
             core_footer_block=core_footer_block,
+            scope_tail_block=scope_tail_block,
+            wrap_rules_tag=wrap_rules_tag,
             truncation_notice=notice,
         )
 

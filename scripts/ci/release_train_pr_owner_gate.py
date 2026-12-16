@@ -26,7 +26,7 @@ sys.modules.setdefault("scripts.ci.release_train_pr_owner_gate", sys.modules[__n
 from scripts.ci import pr_preflight_cli
 from scripts.ci._release_train_owner_gate_stale_head import handle_stale_passed_or_bypassed_receipt
 from scripts.ci.release_approval import (
-    VERDICT_APPROVE, VERDICT_CLASSIFICATION_APPROVED, VERDICT_CLASSIFICATION_BUG,
+    BUG_CODE_EXPLICIT_UNKNOWN_VERDICT, VERDICT_APPROVE, VERDICT_CLASSIFICATION_APPROVED, VERDICT_CLASSIFICATION_BUG,
     VERDICT_CLASSIFICATION_BUSINESS_REJECT, VERDICT_REJECT, VERDICT_UNKNOWN,
     build_unknown_bug_diagnostic, classify_unknown_bug_code, classify_verdict,
 )
@@ -93,6 +93,7 @@ class _CapReachedInterrupt(InterruptedError):
 _DETERMINISTIC_PROTOCOL_BUG_CODES = frozenset({
     "missing_approval_block", "invalid_verdict_token", "binding_protocol_error",
     "malformed_approval_block", "conflicting_verdict_declaration", "eleven_questions_protocol_error",
+    BUG_CODE_EXPLICIT_UNKNOWN_VERDICT,
 })
 _NON_DETERMINISTIC_TRANSPORT_BUG_CODES = frozenset({"dispatch_protocol_error"})
 
@@ -685,7 +686,13 @@ def scan_release_prs_for_owner_gate(
     abort_grace_seconds: float = DEFAULT_ABORT_SHUTDOWN_GRACE_SECONDS,
     hotfix_verifier_fn: Callable[[str, int, str, frozenset[str]], tuple[bool, str]] | None = None,
 ) -> list[PRGateAction]:
-    trusted, cap, actions, dispatched = resolve_trusted_logins(trusted_logins), resolve_max_prs_per_cycle(max_prs_per_cycle), [], 0
+    trusted = resolve_trusted_logins(trusted_logins)
+    if trusted_logins is None:
+        from scripts.ci.release_train_locking import resolve_optional_repo_profile
+        prof = resolve_optional_repo_profile(repo)
+        if prof is not None:
+            trusted = trusted | resolve_trusted_logins(prof.review_gate.trusted_logins)
+    cap, actions, dispatched = resolve_max_prs_per_cycle(max_prs_per_cycle), [], 0
     auto_merge_enabled = (
         bool(auto_squash_merge)
         if auto_squash_merge is not None

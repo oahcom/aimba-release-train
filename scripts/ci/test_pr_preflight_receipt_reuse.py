@@ -54,7 +54,7 @@ class PreflightReceiptReuseE2ETest(PreflightReceiptReuseTestBase):
         owner_c_entry = plan["prompts"]["owner_C"]
         self.assertTrue(owner_c_entry["domain_scoped"])
         self.assertEqual(owner_c_entry["trusted_ref"], self.base_sha)
-        self.assertIn(f"Diff 范围：`{self.base_sha}..{pr_sha}`", owner_c_entry["prompt"])
+        self.assertIn(f"精确 Diff 范围（`base..head`）：`{self.base_sha}..{pr_sha}`", owner_c_entry["prompt"])
         self.assertNotIn("DIRTY WORKING TREE EDIT", owner_c_entry["prompt"])
 
         train_fp = rtdg.compute_owner_domain_scope_fingerprint(

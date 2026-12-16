@@ -253,9 +253,17 @@ def validate_repo_profile_dict(
     p_bp = f"{source}.branch_protection"
     bp = _obj(root["branch_protection"], _BP_KEYS, p_bp)
     branch_protection = BranchProtection(**{k: _bool(bp[k], f"{p_bp}.{k}") for k in _BP_KEYS})
+    if repo.lower() in FORBIDDEN_AUTO_MERGE_REPOS and branch_protection.watchdog_enabled:
+        raise RepoProfileError(
+            f"{source}: security invariant violation: {repo!r} cannot set watchdog_enabled=true"
+        )
     if ci_src == "inline_checks" and (enabled or branch_protection.lock_main) and not checks:
         raise RepoProfileError(
             f"{source}.required_ci.checks: must be non-empty when source='inline_checks' and enabled or lock_main is true"
+        )
+    if merge_strategy.mode == "single_pr_squash" and (enabled or branch_protection.lock_main) and (ci_src != "inline_checks" or not checks):
+        raise RepoProfileError(
+            f"{source}.required_ci: single_pr_squash requires source='inline_checks' with non-empty checks"
         )
 
     p_dp = f"{source}.post_merge_deploy"
@@ -301,7 +309,7 @@ def load_repo_profile(path: str | Path) -> RepoProfile:
     except OSError as exc:
         raise RepoProfileError(f"failed to open profile {p}: {exc}") from exc
     try:
-        with os.fdopen(fd, "r", encoding="utf-8") as handle:
+        with open(fd, "r", encoding="utf-8") as handle:
             raw = json.load(handle)
     except json.JSONDecodeError as exc:
         raise RepoProfileError(f"invalid JSON in {p}: {exc}") from exc

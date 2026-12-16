@@ -112,7 +112,12 @@ def test_forbids_vm43_ops_enabled_true() -> None:
     for repo in ("oahcom/vm43-ops", "OAHCOM/VM43-OPS"):
         with pytest.raises(RepoProfileError, match="security invariant violation"):
             validate_repo_profile_dict(_sample(repo=repo, enabled=True))
-    assert validate_repo_profile_dict(_sample(repo="oahcom/vm43-ops", enabled=False)).enabled is False
+        with pytest.raises(RepoProfileError, match="watchdog_enabled=true"):
+            validate_repo_profile_dict(_sample(repo=repo, enabled=False))
+    disabled = _sample(repo="oahcom/vm43-ops", enabled=False)
+    disabled["branch_protection"]["watchdog_enabled"] = False
+    prof = validate_repo_profile_dict(disabled)
+    assert prof.enabled is False and prof.branch_protection.watchdog_enabled is False
 
 
 def test_rejects_symlink_file_and_directory(tmp_path: Path) -> None:

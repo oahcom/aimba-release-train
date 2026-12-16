@@ -59,29 +59,13 @@ from gh_transient_retry import (
 )
 import release_approval as ra
 from release_train_evidence import (
-    DEFAULT_SESSION_DB,
-    HEX_SHA_RE,
-    REVIEW_EVIDENCE_RE,
-    UUID_SESSION_RE,
-    _GLOBAL_CONFLICT_RE,
-    _HTML_TAG_RE,
-    _LEADING_VERDICT_TOKEN_RE,
-    _NARRATIVE_CONFLICT_RE,
-    _NARRATIVE_SUMMARY_KV_LINE_RE,
-    _PROMPT_EXPLICIT_OWNER_RE,
-    _REVIEW_PROMPT_INTENT_RE,
-    _STANDALONE_VERDICT_TOKENS,
-    _VERDICT_JSON_RE,
-    _VERDICT_KV_LINE_RE,
-    _normalize_verdict_value,
-    _owner_prompt_matches,
-    _resolve_verified_raw_reply,
-    _strip_markdown_code,
-    find_verified_owner_session_in_sqlite,
-    make_sqlite_session_verifier,
-    parse_strict_final_verdict,
-    verify_owner_session_in_sqlite,
-    verify_review_evidence,
+    DEFAULT_SESSION_DB, HEX_SHA_RE, REVIEW_EVIDENCE_RE, UUID_SESSION_RE,
+    _GLOBAL_CONFLICT_RE, _HTML_TAG_RE, _LEADING_VERDICT_TOKEN_RE, _NARRATIVE_CONFLICT_RE,
+    _NARRATIVE_SUMMARY_KV_LINE_RE, _PROMPT_EXPLICIT_OWNER_RE, _REVIEW_PROMPT_INTENT_RE,
+    _STANDALONE_VERDICT_TOKENS, _VERDICT_JSON_RE, _VERDICT_KV_LINE_RE,
+    _normalize_verdict_value, _owner_prompt_matches, _resolve_verified_raw_reply,
+    _strip_markdown_code, find_verified_owner_session_in_sqlite, make_sqlite_session_verifier,
+    parse_strict_final_verdict, verify_owner_session_in_sqlite, verify_review_evidence,
 )
 from release_train_check_runs import fetch_check_runs
 from release_train_drift_gate import run_startup_drift_gate
@@ -131,7 +115,7 @@ from release_train_stages import (
 )
 from release_train_split_config import load_split_execution_config
 from release_train_signal_guard import RunCancelledError, format_cancelled_run_payload
-from release_train_worktree_pool import CleanupWAL, enter_cycle_signal_guard_and_gc, resolve_pending_cleanup_dir
+from release_train_worktree_pool import CleanupWAL, enter_cycle_signal_guard_and_gc, resolve_pending_cleanup_dir; from repo_profile import FORBIDDEN_AUTO_MERGE_REPOS
 
 def _get_release_train_status() -> Any:
     """Lazy singleton import of release_train_status to avoid circular imports during module load."""
@@ -190,8 +174,14 @@ def run_release_train(
     release_date: Optional[date] = None,
     max_commits: Optional[int] = None,
 ) -> Dict[str, Any]:
+    if repo.strip().lower() in FORBIDDEN_AUTO_MERGE_REPOS: raise RuntimeError(f"forbidden repo: {repo}")
     if release_date is not None and release_date > datetime.now(CST).date():
         raise ValueError("release_date cannot be in the future (CST)")
+    prof = resolve_optional_repo_profile(repo)
+    if prof is not None and prof.enabled is not True:
+        raise RuntimeError(f"repo profile disabled: {repo}")
+    if prof is not None and prof.merge_strategy.mode == "single_pr_squash":
+        raise RuntimeError(f"single_pr_squash repo must use run_single_pr_squash: {repo}")
     effective_max_commits = resolve_max_commits(max_commits)
     rts = _get_release_train_status()
     lock_path = Path(lock_file)
@@ -481,12 +471,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--pr", type=int, default=None, help="PR number to inspect during preflight")
     parser.add_argument("--status-file", default=None, help="Optional public release train status JSON")
     parser.add_argument("--ensure-locks", action="store_true", help="Watchdog mode: enforce lock_branch=true on main and release/*")
-    parser.add_argument(
-        "--release-date", type=_parse_release_date, default=None, metavar="YYYY-MM-DD",
-        help="Explicit CST release day for safe catch-up (default: today)",
-    )
+    parser.add_argument("--release-date", type=_parse_release_date, default=None, metavar="YYYY-MM-DD", help="Explicit CST release day for safe catch-up (default: today)")
     parser.add_argument("--revert-tag", default=None, help="Emergency forward-revert a released tag (e.g. v2026.12.04) without rewriting main")
     parser.add_argument("--lock-file", default=DEFAULT_LOCK_FILE)
+    parser.add_argument("--circuit-breaker-path", default=None, help="Optional circuit breaker path override for single_pr_squash mode")
     parser.add_argument("--timeout-per-pr", type=int, default=None)
     parser.add_argument("--batch-size", type=int, default=None)
     parser.add_argument("--max-commits", type=int, default=None, help="Max commits per batch (0=unlimited; env AIMBA_MAX_COMMITS_PER_BATCH)")
@@ -496,6 +484,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--approval-issue", type=int, default=None, help="GitHub Issue number containing AIMBA_RELEASE_APPROVAL comments")
     parser.add_argument("--session-db", default=DEFAULT_SESSION_DB, help="Read-only path to so-mcp work-items.sqlite3 (mandatory in strict mode)")
     args = parser.parse_args(argv)
+    if args.repo.strip().lower() in FORBIDDEN_AUTO_MERGE_REPOS: print(json.dumps({"error": f"forbidden repo: {args.repo}"}), file=sys.stderr); return 1
     if args.preflight:
         rts = _get_release_train_status()
         try:
@@ -506,11 +495,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return int(args.pr is not None and not result.get("eligible", False))
         except Exception as exc:
-            print(json.dumps(
-                {"error": rts._safe_error(str(exc))},
-                ensure_ascii=False,
-                indent=2,
-            ))
+            print(json.dumps({"error": rts._safe_error(str(exc))}, ensure_ascii=False, indent=2))
             return 1
     if args.ensure_locks:
         raw_argv = sys.argv[1:] if argv is None else list(argv)
@@ -525,8 +510,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.revert_tag:
         print(json.dumps(emergency_revert_tag(args.repo, args.revert_tag, lock_file=args.lock_file, timeout_seconds=effective_timeout), ensure_ascii=False, indent=2))
         return 0
-    effective_batch_size = load_split_execution_config(explicit_batch_size=args.batch_size).promotion_batch_size
+    prof = resolve_optional_repo_profile(args.repo)
+    if prof is not None and prof.enabled is not True:
+        raise RuntimeError(f"repo profile disabled: {args.repo}")
     try:
+        if prof is not None and prof.merge_strategy.mode == "single_pr_squash":
+            from release_train_single_pr import run_single_pr_squash
+            raw_argv = sys.argv[1:] if argv is None else list(argv)
+            lf = args.lock_file if any(a == "--lock-file" or a.startswith("--lock-file=") for a in raw_argv) else prof.state_isolation.lock_file
+            print(json.dumps(run_single_pr_squash(args.repo, dry_run=args.dry_run, lock_file=lf, circuit_breaker_path=args.circuit_breaker_path, session_db=args.session_db), ensure_ascii=False, indent=2))
+            return 0
+        effective_batch_size = load_split_execution_config(explicit_batch_size=args.batch_size).promotion_batch_size
         check_github_rate_limit_budget(GitHubCLI(args.repo, dry_run=args.dry_run)._run)
         summary = run_release_train(
             args.repo, dry_run=args.dry_run, lock_file=args.lock_file,
