@@ -15,6 +15,56 @@ sys.modules.setdefault("release_train_common", sys.modules[__name__])
 sys.modules.setdefault("scripts.ci.release_train_common", sys.modules[__name__])
 
 VALID_EVAL_PROVIDERS = ("gemini_with_chatgpt_fallback", "gemini", "chatgpt")
+_LOWER_HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+_HEX40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+_OWNER_REJECT_ISOLATION_MARKER = "aimba-owner-reject-isolation"
+
+
+def is_positive_int(value: Any) -> bool:
+    """Return True iff value is a strict positive integer (excluding bool)."""
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def is_hex40(value: Any, *, lowercase_only: bool = True) -> bool:
+    """Return True iff value is a 40-character hexadecimal commit SHA."""
+    if not isinstance(value, str):
+        return False
+    pattern = _LOWER_HEX40_RE if lowercase_only else _HEX40_RE
+    return pattern.fullmatch(value) is not None
+
+
+def extract_pr_label_names(meta: Any, *, missing_ok: bool = False) -> Optional[List[str]]:
+    """Return normalized lowercase REST/GraphQL label names, or None if malformed."""
+    if not isinstance(meta, Mapping):
+        return None
+    labels = extract_pr_metadata_entries(meta, "labels", missing_ok=missing_ok)
+    if labels is None:
+        return None
+    names: List[str] = []
+    for entry in labels:
+        name = entry.get("name") if isinstance(entry, Mapping) else entry
+        if not isinstance(name, str):
+            return None
+        cleaned = name.strip().lower()
+        if cleaned:
+            names.append(cleaned)
+    return names
+
+
+def owner_reject_isolation_comment_state(meta: Any) -> Optional[bool]:
+    """Return whether an ``aimba-owner-reject-isolation`` comment is present; None if malformed."""
+    if not isinstance(meta, Mapping):
+        return None
+    comments = extract_pr_metadata_entries(meta, "comments", missing_ok=True)
+    if comments is None:
+        return None
+    found = False
+    for comment in comments:
+        body = comment.get("body") if isinstance(comment, Mapping) else comment
+        if not isinstance(body, str):
+            return None
+        found = found or (_OWNER_REJECT_ISOLATION_MARKER in body.lower())
+    return found
 
 
 def extract_comment_body(comment: Any) -> str:
@@ -26,11 +76,36 @@ def extract_comment_body(comment: Any) -> str:
     return ""
 
 
+def extract_pr_metadata_entries(
+    pr: Mapping[str, Any], key: str, *, missing_ok: bool = False,
+) -> Optional[List[Any]]:
+    """Normalize REST sequences and GraphQL ``{nodes: [...]}`` containers.
+
+    ``None`` signals a malformed/missing required container. Callers handling
+    authorization or promotion decisions must fail closed on that result.
+    """
+    if not isinstance(pr, Mapping) or not isinstance(key, str) or not key:
+        return None
+    if key not in pr:
+        return [] if missing_ok else None
+    raw = pr[key]
+    if isinstance(raw, Mapping):
+        if "nodes" not in raw:
+            return None
+        raw = raw.get("nodes")
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes, bytearray)):
+        return None
+    return list(raw)
+
+
 def extract_pr_comment_bodies(pr: Mapping[str, Any]) -> List[str]:
     """Extract comment body strings from a PR metadata mapping."""
+    comments = extract_pr_metadata_entries(pr, "comments", missing_ok=True)
+    if comments is None:
+        return []
     return [
         str(item.get("body") or "") if isinstance(item, Mapping) else str(item)
-        for item in (pr.get("comments") or ())
+        for item in comments
     ]
 
 
@@ -124,7 +199,7 @@ class IntegrationLookupCache:
         self._zero_diff_bridge: Dict[str, bool] = {}
 
     def get_pr_metadata(self, pr_number: int, fetcher: Callable[[int], Any]) -> Any:
-        if isinstance(pr_number, bool) or not isinstance(pr_number, int) or pr_number <= 0:
+        if not is_positive_int(pr_number):
             return fetcher(pr_number)
         if pr_number in self._pr_meta:
             return copy.deepcopy(self._pr_meta[pr_number])

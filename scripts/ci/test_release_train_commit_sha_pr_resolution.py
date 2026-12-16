@@ -264,6 +264,7 @@ class TestAuditIntegratedCommitsWithShaResolver(unittest.TestCase):
                 "mergedAt": "2026-12-07T08:00:00Z",
                 "baseRefName": "release/2026-12-07",
                 "mergeCommit": {"oid": SHA_2949},
+                "labels": [],
             }
 
         verified, unverified = audit_integrated_commits(
@@ -286,7 +287,7 @@ class TestAuditIntegratedCommitsWithShaResolver(unittest.TestCase):
         verified, unverified = audit_integrated_commits(
             [commit],
             lambda pr: {"number": pr, "state": "MERGED", "mergedAt": "2026-12-07T08:00:00Z",
-                        "baseRefName": "release/2026-12-07", "mergeCommit": {"oid": SHA_OTHER}},
+                        "baseRefName": "release/2026-12-07", "mergeCommit": {"oid": SHA_OTHER}, "labels": []},
             lambda _meta: (True, "ok"),
             resolve_pr_number=lambda sha: 2950 if sha == SHA_OTHER else None,
             integration_branch="release/2026-12-07",
@@ -304,7 +305,7 @@ class TestAuditIntegratedCommitsWithShaResolver(unittest.TestCase):
             [commit],
             lambda pr: None if pr == 2915 else {
                 "number": pr, "state": "MERGED", "mergedAt": "2026-12-07T08:00:00Z",
-                "baseRefName": "release/2026-12-07", "mergeCommit": {"oid": SHA_2949},
+                "baseRefName": "release/2026-12-07", "mergeCommit": {"oid": SHA_2949}, "labels": [],
             },
             lambda _meta: (False, "missing 2/2 review evidence"),
             resolve_pr_number=lambda _sha: 2949,
@@ -370,7 +371,7 @@ class TestAuditIntegratedCommitsWithShaResolver(unittest.TestCase):
         }
         fetch_mock = mock.Mock(return_value={
             "number": 2949, "state": "MERGED", "mergedAt": "2026-12-07T08:00:00Z",
-            "baseRefName": "release/2026-12-07", "mergeCommit": {"oid": SHA_2949},
+            "baseRefName": "release/2026-12-07", "mergeCommit": {"oid": SHA_2949}, "labels": [],
         })
         verify_mock = mock.Mock(return_value=(True, "ok"))
         with mock.patch(

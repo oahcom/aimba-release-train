@@ -125,6 +125,7 @@ class Fix1CarryoverAncestryTests(unittest.TestCase):
             "mergedAt": "2026-12-07T12:00:00Z",
             "baseRefName": "release/2026-12-07",
             "mergeCommit": {"oid": sha},
+            "labels": [],
         }
         # Fail-Closed when verifier is None
         err = _integration_contract_violation(meta, sha, "release/2026-12-08", verify_ancestor_release_base=None)
@@ -173,11 +174,11 @@ class Fix1CarryoverAncestryTests(unittest.TestCase):
         metas = {
             10: {
                 "number": 10, "state": "MERGED", "mergedAt": "2026-12-07T08:00:00Z",
-                "baseRefName": "release/2026-12-07", "mergeCommit": {"oid": sha1},
+                "baseRefName": "release/2026-12-07", "mergeCommit": {"oid": sha1}, "labels": [],
             },
             20: {
                 "number": 20, "state": "MERGED", "mergedAt": "2026-12-07T09:00:00Z",
-                "baseRefName": "release/2026-12-07", "mergeCommit": {"oid": sha2},
+                "baseRefName": "release/2026-12-07", "mergeCommit": {"oid": sha2}, "labels": [],
             },
         }
         calls: list[tuple[str, str]] = []
@@ -240,17 +241,17 @@ class Fix1CarryoverAncestryTests(unittest.TestCase):
                 11: {
                     "number": 11, "state": "MERGED", "mergedAt": "2026-12-07T10:00:00Z",
                     "baseRefName": "release/2026-12-07", "headRefOid": c1,
-                    "mergeCommit": {"oid": c1}, "comments": [], "title": "a", "createdAt": "2026-12-07T09:00:00Z",
+                    "mergeCommit": {"oid": c1}, "labels": [], "comments": [], "title": "a", "createdAt": "2026-12-07T09:00:00Z",
                 },
                 12: {
                     "number": 12, "state": "MERGED", "mergedAt": "2026-12-07T11:00:00Z",
                     "baseRefName": "release/2026-12-07", "headRefOid": c2,
-                    "mergeCommit": {"oid": c2}, "comments": [], "title": "b", "createdAt": "2026-12-07T10:00:00Z",
+                    "mergeCommit": {"oid": c2}, "labels": [], "comments": [], "title": "b", "createdAt": "2026-12-07T10:00:00Z",
                 },
                 13: {
                     "number": 13, "state": "MERGED", "mergedAt": "2026-12-08T10:00:00Z",
                     "baseRefName": "release/2026-12-08", "headRefOid": c3,
-                    "mergeCommit": {"oid": c3}, "comments": [], "title": "c", "createdAt": "2026-12-08T09:00:00Z",
+                    "mergeCommit": {"oid": c3}, "labels": [], "comments": [], "title": "c", "createdAt": "2026-12-08T09:00:00Z",
                 },
             }
 
@@ -557,7 +558,7 @@ class Fix4BridgeMergeTests(unittest.TestCase):
         _git(work, "push", "-q", "origin", "release/2026-12-10")
         _git(root, "clone", "-q", str(origin), str(clone))
         _git(clone, "config", "user.email", "t@example.invalid"); _git(clone, "config", "user.name", "Test")
-        meta = lambda n, b, s: {"number": n, "state": "MERGED", "mergedAt": "2026-12-09T10:00:00Z", "baseRefName": b, "headRefOid": s, "mergeCommit": {"oid": s}, "comments": [], "title": f"p{n}", "createdAt": "2026-12-09T09:00:00Z", "closingIssuesReferences": [{"number": 9000 + n, "repository": {"nameWithOwner": "example/repo"}}]}
+        meta = lambda n, b, s: {"number": n, "state": "MERGED", "mergedAt": "2026-12-09T10:00:00Z", "baseRefName": b, "headRefOid": s, "mergeCommit": {"oid": s}, "labels": [], "comments": [], "title": f"p{n}", "createdAt": "2026-12-09T09:00:00Z", "closingIssuesReferences": [{"number": 9000 + n, "repository": {"nameWithOwner": "example/repo"}}]}
         return clone, main_sha, c3, {11: meta(11, "release/2026-12-09", c1), 12: meta(12, "release/2026-12-09", c2), 13: meta(13, "release/2026-12-10", c3)}
 
     def _run_audit(self, clone: Path, main_sha: str, metas: dict, out_shas: dict, *, max_commits: int = 0):

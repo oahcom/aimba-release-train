@@ -237,6 +237,7 @@ def run_release_train(
         gh.set_branch_lock("main", True)
 
         ejected: List[Dict[str, Any]] = []
+        blocking_ancestors_payload, ejection_reasons_by_sha = [], {}
         with managed_temp_workspace(prefix="aimba-release-train-", wal=CleanupWAL(resolve_pending_cleanup_dir(lock_file=lock_path))) as tmpdir, contextlib.ExitStack() as staging_guard:
             main_sha, active_required, staging_branch, staging_lease = prepare_staging_workspace(
                 preflight, tmpdir=tmpdir, unlock_guard=unlock_guard, staging_guard=staging_guard, rt=_THIS_MODULE,
@@ -361,6 +362,11 @@ def run_release_train(
                 staging_guard.close()
 
             if not promotion.promoted and preflight.today_branch_exists:
+                if ejected:
+                    from release_train_convergence import safe_collect_blocking_ancestors_for_summary
+                    blocking_ancestors_payload, ejection_reasons_by_sha = safe_collect_blocking_ancestors_for_summary(
+                        gh, repo, tmpdir, main_sha, today_branch, ejected, lambda sha: resolve_pr_number_by_commit_sha(repo, sha, gh._run, rate_limit_query_fn=lambda: json.loads(gh._run(["gh", "api", "rate_limit"]))),
+                    )
                 converge_diverged_today_branch(gh, tmpdir, today_branch, main_sha)
                 # Normal unpromoted exit: propagate unlock failure loudly; exception unwind uses release_guard.
                 unlock_guard.unlock_if_unpromoted(propagate_errors=True)
@@ -409,6 +415,8 @@ def run_release_train(
             "approval_diagnostics": approval_diagnostics,
             "accepted_prs": accepted,
             "ejected_prs": ejected,
+            "blocking_ancestors": blocking_ancestors_payload,
+            "ejection_reasons_by_sha": ejection_reasons_by_sha,
             "skipped_prs": [{"number": n, "reason": r} for n, r in skipped],
         }
         _train_status.mark_finished(
