@@ -222,19 +222,31 @@ def resolve_staging_integration_ref(
     main_sha: str,
     target_ref: Optional[str],
     *,
-    initial_verified: Sequence[Dict[str, Any]],
+    initial_verified: Sequence[Dict[str, Any]] = (),
     prepared_verified: Sequence[Dict[str, Any]],
-    commit_shas_count: int,
+    commit_shas: Optional[Sequence[str]] = None,
+    commit_shas_count: Optional[int] = None,
     already_replayed_shas: set[str],
     isolated_unverified: Sequence[Any],
     unverified_integrated: Sequence[Any],
+    bridge_state: Optional[Dict[str, Any]] = None,
 ) -> Optional[str]:
-    """Return target_ref for fast-forward staging init only when attested batch SHA sequence is unchanged."""
-    initial_shas = [_commit_sha_of(item) for item in initial_verified]
+    """Return target_ref for fast-forward staging init only when prepared SHA sequence matches audited commit_shas."""
+    expected_shas = (
+        [str(sha or "").strip() for sha in commit_shas]
+        if commit_shas is not None
+        else [_commit_sha_of(item) for item in initial_verified]
+    )
     prepared_shas = [_commit_sha_of(item) for item in prepared_verified]
+    effective_count = len(expected_shas) if commit_shas_count is None else commit_shas_count
+    prepared_sha_set = {sha for sha in prepared_shas if sha}
+    remaining_isolated = [
+        item for item in isolated_unverified
+        if not (_commit_sha_of(item) and _commit_sha_of(item) in prepared_sha_set)
+    ]
     batch_rewritten = (
-        prepared_shas != initial_shas
-        or len(prepared_shas) != commit_shas_count
+        prepared_shas != expected_shas
+        or len(prepared_shas) != effective_count
         or any(not sha for sha in prepared_shas)
     )
     can_bridge_replayed = _can_bridge_already_replayed_commits(
@@ -243,10 +255,12 @@ def resolve_staging_integration_ref(
         target_ref,
         already_replayed_shas=already_replayed_shas,
         verified_count=len(prepared_verified),
-        commit_shas_count=commit_shas_count,
-        isolated_unverified=isolated_unverified,
+        commit_shas_count=effective_count,
+        isolated_unverified=remaining_isolated,
         unverified_integrated=unverified_integrated,
         batch_rewritten=batch_rewritten,
     )
     skipped_bridge = batch_rewritten or (bool(already_replayed_shas) and not can_bridge_replayed)
-    return None if (skipped_bridge or bool(isolated_unverified) or bool(unverified_integrated)) else target_ref
+    if bridge_state is not None:
+        bridge_state["skipped_bridge"] = skipped_bridge
+    return None if (skipped_bridge or bool(remaining_isolated) or bool(unverified_integrated)) else target_ref

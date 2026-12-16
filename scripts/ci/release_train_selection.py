@@ -399,6 +399,7 @@ def _eject_isolated_unverified_prs(gh: Any, isolated_unverified: Sequence[Dict[s
 def _initialize_and_top_up_staging_branch(
     gh: Any, tmpdir: str, main_sha: str, today_branch: str, staging_branch: str, integration_ref: str,
     *, cut_sha: Optional[str], partial_batch: bool, raw_commit_shas: Sequence[str], already_replayed_shas: set[str],
+    commit_shas: Optional[Sequence[str]] = None,
     commit_shas_count: int, verified_integrated: List[Dict[str, Any]], unverified_integrated: Sequence[Dict[str, Any]],
     isolated_unverified: Sequence[Dict[str, Any]], effective_max: int, isolate_unverified: bool,
     ejected: List[Dict[str, Any]], batch_state: Optional[Dict[str, Any]], run_audit_fn: Callable[[Sequence[str]], Any],
@@ -409,12 +410,31 @@ def _initialize_and_top_up_staging_branch(
     verified_integrated = prepare_staging_attested_batch(verified_integrated, raw_commit_shas, already_replayed_shas, run_audit_fn, ejected, batch_state, isolated_unverified=isolated_unverified, repo_dir=tmpdir)
     run_git = lambda args: subprocess.run(["git", *args], cwd=tmpdir, capture_output=True, text=True, timeout=120)
     target_ref = cut_sha if partial_batch else integration_ref
+    effective_commit_shas = (
+        list(commit_shas)
+        if commit_shas is not None
+        else [str(s) for s in raw_commit_shas if s not in already_replayed_shas][:max(commit_shas_count, 0)]
+    )
     staging_integration_ref = resolve_staging_integration_ref(
         run_git, main_sha, target_ref, initial_verified=initial_verified, prepared_verified=verified_integrated,
-        commit_shas_count=commit_shas_count, already_replayed_shas=already_replayed_shas,
+        commit_shas=effective_commit_shas, commit_shas_count=commit_shas_count,
+        already_replayed_shas=already_replayed_shas,
         isolated_unverified=isolated_unverified, unverified_integrated=unverified_integrated,
     )
-    init_kwargs: Dict[str, Any] = {"integration_ref": staging_integration_ref, "has_unverified": bool(unverified_integrated or isolated_unverified)}
+    prepared_sha_set = {
+        str(item["commit"].get("sha") or "")
+        for item in verified_integrated
+        if isinstance(item, dict) and isinstance(item.get("commit"), dict) and str(item["commit"].get("sha") or "")
+    }
+    remaining_isolated = [
+        item for item in isolated_unverified
+        if not (
+            isinstance(item, dict)
+            and isinstance(item.get("commit"), dict)
+            and str(item["commit"].get("sha") or "") in prepared_sha_set
+        )
+    ]
+    init_kwargs: Dict[str, Any] = {"integration_ref": staging_integration_ref, "has_unverified": bool(unverified_integrated or remaining_isolated)}
     try:
         if "convergence_ref" in inspect.signature(initialize_staging_branch_fn).parameters:
             init_kwargs["convergence_ref"] = integration_ref
@@ -579,7 +599,7 @@ def audit_and_replay_integration_branch(
     integration_base_sha, replayed_integrated, replay_ejections = _initialize_and_top_up_staging_branch(
         gh, tmpdir, main_sha, today_branch, staging_branch, integration_ref,
         cut_sha=cut_sha, partial_batch=partial_batch, raw_commit_shas=raw_commit_shas,
-        already_replayed_shas=already_replayed_shas, commit_shas_count=len(integrated_commits),
+        already_replayed_shas=already_replayed_shas, commit_shas=commit_shas, commit_shas_count=len(integrated_commits),
         verified_integrated=verified_integrated, unverified_integrated=unverified_integrated,
         isolated_unverified=isolated_unverified, effective_max=effective_max, isolate_unverified=isolate_unverified,
         ejected=ejected, batch_state=batch_state, run_audit_fn=run_audit,

@@ -4,7 +4,7 @@ from __future__ import annotations
 import hashlib
 import re
 
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 try:
     from release_train_issue_binding import (

@@ -435,6 +435,7 @@ def _rehearse_open_prs(
             continue
         r_shas, r_err = resolve_open_pr_replay_commits(
             tmpdir, f"pr-{pr.number}", last_good_sha, pr_number=pr.number, subject=pr.title, today_branch=effective_today,
+            squash_clean_base=False,
         )
         if r_err is not None:
             gh.eject_pr(pr.number, f"Failed pre-merge rehearsal against {today_branch} ({r_err})")

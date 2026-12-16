@@ -375,7 +375,7 @@ class Tier2PrPatchSquashTests(unittest.TestCase):
 
 
 class Tier3SupersedesAndAttestationTests(unittest.TestCase):
-    def test_real_supersedes_commit_trailer_without_aimba_prefix_reconciles(self) -> None:
+    def test_real_supersedes_commit_trailer_without_aimba_prefix_with_verified_evidence_reconciles(self) -> None:
         with tempfile.TemporaryDirectory(prefix="art-t3-real-") as tmp:
             repo, main_sha = _init_repo(Path(tmp))
             _ok(repo, "checkout", "-b", "release/2026-12-16")
@@ -400,6 +400,38 @@ class Tier3SupersedesAndAttestationTests(unittest.TestCase):
             )
             self.assertEqual(status, "skipped_empty")
             self.assertIsNone(err)
+
+    def test_real_supersedes_commit_trailer_without_aimba_prefix_without_verified_evidence_refuses_reconcile(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="art-t3-real-neg-") as tmp:
+            repo, main_sha = _init_repo(Path(tmp))
+            _ok(repo, "checkout", "-b", "release/2026-12-16")
+            (repo / "dep.txt").write_text("r0\n", encoding="utf-8")
+            _ok(repo, "add", "dep.txt")
+            _ok(repo, "commit", "-m", "ancestor R0 (#7010)")
+
+            (repo / "dep.txt").write_text("a-prime\n", encoding="utf-8")
+            _ok(repo, "commit", "-am", "commit A' (#7011)")
+            a_prime_sha = _ok(repo, "rev-parse", "HEAD")
+
+            (repo / "dep.txt").write_text("b-final\n", encoding="utf-8")
+            _ok(repo, "commit", "-am", f"fix: supersede A' (#7012)\n\nSupersedes-Commit: {a_prime_sha}")
+            b_sha = _ok(repo, "rev-parse", "HEAD")
+
+            untrusted_later_cases = [
+                [{"commit": {"sha": b_sha}, "pr_number": 7012}],
+                [{"commit": {"sha": b_sha}, "pr_number": 7012, "attested_by_pr": 7099, "pr_meta": {"number": 7012, "headRefOid": b_sha}, "review_evidence": {"verified_head_sha": b_sha, "verified_via": "retroactive_pr_attestation"}}],
+                [{"commit": {"sha": b_sha}, "pr_number": 7012, "pr_meta": {"number": 7012, "headRefOid": b_sha}, "review_evidence": {"verified_head_sha": "f" * 40, "verified_via": "ci_gate"}}],
+            ]
+            for idx, later_items in enumerate(untrusted_later_cases):
+                _ok(repo, "checkout", "-B", f"release-staging/t3-neg-{idx}", main_sha)
+                status, err = rtgu._replay_one_commit(
+                    {"commit": {"sha": a_prime_sha}, "pr_number": 7011},
+                    lambda args: _run_git(repo, args),
+                    later_items=later_items,
+                    convergence_ref=b_sha,
+                )
+                self.assertEqual(status, "failed")
+                self.assertIsNotNone(err)
 
     def test_retroactively_promoted_commit_cannot_attest_or_supersede_others(self) -> None:
         with tempfile.TemporaryDirectory(prefix="art-t3-retro-") as tmp:
@@ -553,6 +585,155 @@ class Tier3SupersedesAndAttestationTests(unittest.TestCase):
             (target,),
         )
 
+
+
+class EndToEndP0RegressionTests(unittest.TestCase):
+    def test_p0_1_convergence_bundle_normal_success_preserves_fast_forward_staging_ref(self) -> None:
+        from scripts.ci._release_train_attested_replay import (
+            prepare_staging_attested_batch,
+            resolve_staging_integration_ref,
+        )
+
+        with tempfile.TemporaryDirectory(prefix="art-p0-1-ff-") as tmp:
+            repo, main_sha = _init_repo(Path(tmp))
+            _ok(repo, "checkout", "-b", "release/2026-12-16")
+            (repo / "c0.txt").write_text("c0\n", encoding="utf-8")
+            _ok(repo, "add", "c0.txt")
+            _ok(repo, "commit", "-m", "feat: already replayed (#8100)")
+            c0 = _ok(repo, "rev-parse", "HEAD")
+
+            (repo / "a.txt").write_text("a\n", encoding="utf-8")
+            _ok(repo, "add", "a.txt")
+            _ok(repo, "commit", "-m", "chore: bare ancestor commit A")
+            a_sha = _ok(repo, "rev-parse", "HEAD")
+
+            (repo / "b.txt").write_text("b\n", encoding="utf-8")
+            _ok(repo, "add", "b.txt")
+            _ok(repo, "commit", "-m", f"chore(convergence): attest A (#8102)\n\n{_attestation_block([a_sha])}")
+            b_sha = _ok(repo, "rev-parse", "HEAD")
+
+            target_ref = "refs/heads/release/2026-12-16"
+            isolated_unverified = [
+                {
+                    "commit": {"sha": a_sha, "subject": "feat: isolated ancestor A (#8101)"},
+                    "pr_number": 8101,
+                    "pr_meta": {"number": 8101, "labels": [], "comments": []},
+                    "reason": "missing CI check",
+                },
+            ]
+            initial_verified = [
+                {
+                    "commit": {"sha": b_sha, "subject": "chore(convergence): attest A (#8102)"},
+                    "pr_number": 8102,
+                    "pr_meta": {
+                        "number": 8102,
+                        "state": "MERGED",
+                        "mergedAt": "2026-12-16T00:00:00Z",
+                        "mergeCommit": {"oid": b_sha},
+                    },
+                }
+            ]
+            raw_commit_shas = [c0, a_sha, b_sha]
+            already_replayed_shas = {c0}
+            commit_shas = [a_sha, b_sha]
+            ejected: List[Dict[str, Any]] = []
+            batch_state: Dict[str, Any] = {}
+
+            prepared_verified = prepare_staging_attested_batch(
+                initial_verified,
+                raw_commit_shas,
+                already_replayed_shas,
+                lambda _shas: ([], []),
+                ejected,
+                batch_state,
+                isolated_unverified=isolated_unverified,
+                repo_dir=str(repo),
+            )
+            self.assertEqual([item["commit"]["sha"] for item in prepared_verified], [a_sha, b_sha])
+
+            bridge_state: Dict[str, Any] = {}
+            staging_integration_ref = resolve_staging_integration_ref(
+                lambda args: _run_git(repo, args),
+                main_sha,
+                target_ref,
+                initial_verified=initial_verified,
+                prepared_verified=prepared_verified,
+                commit_shas=commit_shas,
+                commit_shas_count=len(commit_shas),
+                already_replayed_shas=already_replayed_shas,
+                isolated_unverified=isolated_unverified,
+                unverified_integrated=[],
+                bridge_state=bridge_state,
+            )
+            self.assertEqual(staging_integration_ref, target_ref)
+            self.assertIs(bridge_state.get("skipped_bridge"), False)
+
+    def test_p0_2_pr_owner_gate_and_promotion_split_replay_shas_match_for_clean_base_multi_commit_pr(self) -> None:
+        from types import SimpleNamespace
+        from scripts.ci import pr_owner_gate, release_train_promotion_split as rtps
+
+        with tempfile.TemporaryDirectory(prefix="art-p0-2-align-") as tmp:
+            root = Path(tmp)
+            bare = root / "origin.git"
+            bare.mkdir()
+            _ok(bare, "init", "--bare", "-b", "main")
+
+            work, main_sha = _init_repo(root)
+            _ok(work, "remote", "add", "origin", str(bare))
+            _ok(work, "push", "-u", "origin", "main")
+
+            _ok(work, "checkout", "-b", "pr-branch", main_sha)
+            (work / "part1.txt").write_text("p1\n", encoding="utf-8")
+            _ok(work, "add", "part1.txt")
+            _ok(work, "commit", "-m", "feat: part 1")
+            c1 = _ok(work, "rev-parse", "HEAD")
+
+            (work / "part2.txt").write_text("p2\n", encoding="utf-8")
+            _ok(work, "add", "part2.txt")
+            _ok(work, "commit", "-m", "feat: part 2")
+            c2 = _ok(work, "rev-parse", "HEAD")
+
+            _ok(work, "push", "origin", "HEAD:refs/pull/4301/head")
+            _ok(work, "checkout", "main")
+
+            class _RealGitGH:
+                def _run(self, cmd: Sequence[str], cwd: str | None = None) -> str:
+                    proc = subprocess.run(list(cmd), cwd=cwd or str(work), capture_output=True, text=True, check=False)
+                    if proc.returncode != 0:
+                        raise AssertionError(f"cmd {cmd} failed: {proc.stderr or proc.stdout}")
+                    return proc.stdout
+
+                def _git_remote(self, args: Sequence[str], cwd: str | None = None) -> str:
+                    return self._run(["git", *args], cwd=cwd)
+
+                def eject_pr(self, pr_num: int, reason: str) -> None:
+                    raise AssertionError(f"unexpected eject_pr({pr_num}, {reason!r})")
+
+            ejected: List[Dict[str, Any]] = []
+            pr_obj = SimpleNamespace(number=4301, head_sha=c2, title="feat: multi commit clean base")
+            rehearsed, replay_shas = pr_owner_gate._rehearse_open_prs(
+                _RealGitGH(),
+                str(work),
+                [pr_obj],
+                "",
+                main_sha,
+                ejected,
+            )
+            self.assertEqual(ejected, [])
+            self.assertEqual([p.number for p in rehearsed], [4301])
+            gate_shas = replay_shas[4301]
+
+            cand = rtps.PromotionCandidate(
+                sha=c2,
+                pr_number=4301,
+                head_sha=c2,
+                subject="feat: multi commit clean base",
+                is_open_pr=True,
+            )
+            promo_shas, promo_err = rtps._resolve_candidate_commit_shas(str(work), cand, main_sha)
+            self.assertIsNone(promo_err)
+            self.assertEqual(gate_shas, [c1, c2])
+            self.assertEqual(gate_shas, promo_shas)
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,7 +1,6 @@
 """Shared low-level git helpers for aimba-release-train scripts."""
 from __future__ import annotations
 
-import hashlib
 import re
 import contextlib
 import fcntl
@@ -23,7 +22,6 @@ try:
         run_cancellable_subprocess,
     )
     from scripts.ci._release_train_issue_coalescing import (
-        collect_squash_preserved_markers,
         _extract_superseded_commit_refs,
         _extract_verified_pr_body,
         _matches_commit_sha,
@@ -37,7 +35,6 @@ except ImportError:  # pragma: no cover
         run_cancellable_subprocess,
     )
     from _release_train_issue_coalescing import (  # type: ignore[no-redef]
-        collect_squash_preserved_markers,
         _extract_superseded_commit_refs,
         _extract_verified_pr_body,
         _matches_commit_sha,
@@ -57,6 +54,19 @@ try:
 except ImportError:  # pragma: no cover
     from release_train_common import _LOWER_HEX40_RE as _HEX40_RE, is_hex40, is_positive_int  # type: ignore[no-redef]
 _THREAD_HELD_REPO_LOCKS = threading.local()
+
+_SQUASH_PRESERVED_ATTEST_RE = re.compile(
+    r"<!--\s*aimba-retroactive-attestation:\s*.*?\s*-->",
+    re.IGNORECASE | re.DOTALL,
+)
+_SUPERSEDES_COMMIT_MARKER_RE = re.compile(
+    r"<!--\s*aimba-supersedes-commit:\s*([0-9a-fA-F,\s]+?)\s*-->",
+    re.IGNORECASE,
+)
+_SUPERSEDES_COMMIT_TRAILER_RE = re.compile(
+    r"(?im)^(?:Aimba-)?Supersedes-Commit:\s*([0-9a-fA-F,\s]+?)\s*$"
+)
+_HEX_PREFIX_RE = re.compile(r"[0-9a-f]{7,40}")
 
 
 def _lock_key(repo_dir: Path) -> str:
@@ -246,14 +256,6 @@ def _validate_merge_commits(
     return merge_shas, None
 
 
-_SQUASH_PRESERVED_ATTEST_RE = re.compile(
-    r"<!--\s*aimba-retroactive-attestation:\s*.*?\s*-->",
-    re.IGNORECASE | re.DOTALL,
-)
-
-
-
-
 
 def _build_pr_squash_commit(
     repo_dir: str,
@@ -437,16 +439,6 @@ def _is_missing_ancestor_cherry_pick_conflict(
     if not mt_conflict:
         return True
     return not bool(unmerged_files & set(mt_files))
-
-
-_SUPERSEDES_COMMIT_MARKER_RE = re.compile(
-    r"<!--\s*aimba-supersedes-commit:\s*([0-9a-fA-F,\s]+?)\s*-->",
-    re.IGNORECASE,
-)
-_SUPERSEDES_COMMIT_TRAILER_RE = re.compile(
-    r"(?im)^(?:Aimba-)?Supersedes-Commit:\s*([0-9a-fA-F,\s]+?)\s*$"
-)
-_HEX_PREFIX_RE = re.compile(r"[0-9a-f]{7,40}")
 
 
 def _path_exists_in_ref(ref: str, rel_path: str, run_git: Callable[[Sequence[str]], Any]) -> bool:
