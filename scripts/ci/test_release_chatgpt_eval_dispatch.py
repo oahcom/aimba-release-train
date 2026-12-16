@@ -564,7 +564,7 @@ class TestIssue46FailClosedHardening(unittest.TestCase):
     def test_production_caller_wiring_end_to_end_and_fail_closed_propagation(self) -> None:
         import io
         import subprocess
-        import release_approval as ra
+        import owner_gate_state as ra
 
         sha = "a" * 40
         conv_uuid = "11111111-2222-3333-4444-555555555555"

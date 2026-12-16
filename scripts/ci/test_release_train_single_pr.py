@@ -313,7 +313,7 @@ def test_r3_p1_4_pull_detail_reconciliation_without_list_mergeable(tmp_path):
 
 
 def test_r3_p1_1_owner_gate_reads_trusted_logins_from_repo_profile(monkeypatch):
-    from scripts.ci import release_train_pr_owner_gate as gate
+    from scripts.ci import pr_owner_gate as gate
 
     monkeypatch.setenv("AIMBA_OWNER_GATE_TRUSTED_LOGINS", "env-trusted-bot, Second-Env-User")
     seen_logins: list[frozenset[str]] = []

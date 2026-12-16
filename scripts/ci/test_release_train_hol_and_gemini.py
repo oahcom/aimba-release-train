@@ -16,7 +16,7 @@ if str(CI_DIR) not in sys.path:
     sys.path.insert(0, str(CI_DIR))
 
 import chatgpt_eval_dispatch as ced
-import release_approval as ra
+import owner_gate_state as ra
 import release_train_evidence as rte
 from release_train_github import GitHubCLI
 from release_train_integration import IntegrationAuditBlockedError
@@ -349,7 +349,7 @@ class TestSingleTurnCreateArchiveProvenance(unittest.TestCase):
     def test_single_turn_create_with_archive_sha256_verifies_fail_closed(self) -> None:
         import hashlib, json, sqlite3, tempfile
         from pathlib import Path
-        from scripts.ci import release_approval as ra
+        from scripts.ci import owner_gate_state as ra
         from scripts.ci.release_train_evidence import (
             find_verified_owner_session_in_sqlite,
             verify_owner_session_in_sqlite,
@@ -421,7 +421,7 @@ class TestDirectGeminiNeonReceiptLedger(unittest.TestCase):
     def test_direct_gemini_dispatch_persists_immutable_receipt_and_verifies_fail_closed(self) -> None:
         import hashlib, os, sqlite3, tempfile
         from pathlib import Path
-        from scripts.ci import release_approval as ra
+        from scripts.ci import owner_gate_state as ra
         from scripts.ci.release_train_evidence import (
             find_verified_owner_session_in_sqlite,
             verify_owner_session_in_sqlite,

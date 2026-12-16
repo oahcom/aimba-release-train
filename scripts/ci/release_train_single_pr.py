@@ -23,7 +23,7 @@ _MOD = sys.modules[__name__]
 for _k in ("release_train_single_pr", "scripts.ci.release_train_single_pr"):
     sys.modules.setdefault(_k, _MOD)
 
-from _release_train_pr_owner_gate_gh import verify_trusted_p0_hotfix_actor
+from owner_gate_state import verify_trusted_p0_hotfix_actor
 from release_train_evidence import DEFAULT_SESSION_DB, parse_strict_final_verdict
 from release_train_gemini_pr_receipts import verify_gemini_pr_review_receipt
 from release_train_gemini_receipts import (

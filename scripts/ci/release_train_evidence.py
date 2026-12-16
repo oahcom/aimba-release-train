@@ -39,7 +39,7 @@ _HTML_TAG_RE = re.compile(r"<[^>]+>")
 
 class _RA:
     def __getattr__(self, k):
-        import release_approval as m
+        import owner_verdict as m
         return getattr(m, k)
 ra: Any = _RA()
 

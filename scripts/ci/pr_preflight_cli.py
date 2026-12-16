@@ -27,36 +27,36 @@ if _REPO_ROOT not in sys.path:
 sys.modules.setdefault("pr_preflight_cli", sys.modules[__name__])
 sys.modules.setdefault("scripts.ci.pr_preflight_cli", sys.modules[__name__])
 
-from scripts.ci.release_approval import (
-    DEFAULT_CONFIG_PATH,
+from scripts.ci.owner_verdict import (
     VERDICT_APPROVE,
     VERDICT_CLASSIFICATION_BUG,
     VERDICT_UNKNOWN,
-    _DISPATCH_SESSION_RE,
     build_owner_review_prompt,
     build_pr_review_prompt,
-    find_orphan_paths,
-    load_release_owners,
     parse_owner_approval_tristate,
-    resolve_impacted_owners,
 )
 from scripts.ci.release_train_drift_gate import (
     compute_owner_domain_scope_fingerprint,
     normalize_repo_id,
 )
-from scripts.ci.release_train_owner_scope import (
+from scripts.ci.owner_scope_roster import (
+    DEFAULT_CONFIG_PATH,
     _resolve_unique_merge_base,
     collect_pr_git_raw_diff_entries,
+    find_orphan_paths,
+    load_release_owners,
+    resolve_impacted_owners,
 )
 from scripts.ci.release_train_common import VALID_EVAL_PROVIDERS
 from scripts.ci.release_train_eleven_questions import prompt_requires_eleven_questions
 from scripts.ci.release_train_evidence import DEFAULT_SESSION_DB, _owner_prompt_matches
 from scripts.ci.release_train_gemini_receipts import receipts_db_path_for
-from scripts.ci.release_train_owner_state import (
+from scripts.ci.owner_gate_state import (
+    PreDispatchBudgetExhaustedError,
+    _DISPATCH_SESSION_RE,
     find_reusable_owner_approval_in_receipts,
     prompt_core_spec_sha256,
 )
-from scripts.ci._release_train_owner_gate_state import PreDispatchBudgetExhaustedError
 
 _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 _UNSAFE_REF_CHARS_RE = re.compile(r"[\x00-\x1f\x7f\s]")

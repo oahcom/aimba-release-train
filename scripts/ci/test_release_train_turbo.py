@@ -930,7 +930,7 @@ class TestReleaseTrainTurboSupervisor(unittest.TestCase):
             "assert dest == Path("
             f"{str(fake_repo)!r}), f'unexpected dest: {{dest}}'\n"
             "from scripts.ci.release_train_main_sync import sync_main_to_active_release\n"
-            "from scripts.ci.release_train_pr_owner_gate import default_attempt_state_path, scan_release_prs_for_owner_gate\n"
+            "from scripts.ci.owner_gate_state import default_attempt_state_path\nfrom scripts.ci.pr_owner_gate import scan_release_prs_for_owner_gate\n"
             "assert callable(sync_main_to_active_release) and callable(scan_release_prs_for_owner_gate) and callable(default_attempt_state_path)\n"
             "print('OK_HELPERS')\n"
         )

@@ -16,7 +16,7 @@ if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
 import chatgpt_eval_dispatch as disp
-import release_approval as ra
+import owner_gate_state as ra
 from release_train_github import GitHubCLI, wait_for_required_checks
 
 

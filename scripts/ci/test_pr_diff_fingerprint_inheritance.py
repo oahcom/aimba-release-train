@@ -14,10 +14,11 @@ from unittest import mock
 
 from scripts.ci import _release_train_auto_merge as auto_merge
 from scripts.ci import _release_train_diff_fingerprint as fp_mod
-from scripts.ci import _release_train_owner_gate_scan_priority as scan_prio
+from scripts.ci import pr_owner_gate as scan_prio
 from scripts.ci import release_train_evidence as ev
 from scripts.ci import release_train_git_utils as git_utils
-from scripts.ci import release_train_pr_owner_gate as gate
+from scripts.ci import pr_owner_gate as gate
+from scripts.ci._release_train_diff_fingerprint import format_owner_gate_receipt
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -211,7 +212,7 @@ class TestPRDiffFingerprintInheritance(unittest.TestCase):
         self.assertIsNotNone(fp3)
         self.assertNotEqual(fp1, fp3)
 
-        old_receipt = gate.format_owner_gate_receipt(1, self.pr_head_1, "passed", diff_fingerprint=fp1)
+        old_receipt = format_owner_gate_receipt(1, self.pr_head_1, "passed", diff_fingerprint=fp1)
         old_ev = _make_v2_evidence_comment(self.pr_head_1)
         comments = [_comment(old_receipt), _comment(old_ev)]
 
@@ -282,7 +283,7 @@ class TestPRDiffFingerprintInheritance(unittest.TestCase):
         self.assertFalse(ok_ev)
 
     def test_legacy_receipt_without_fp_breaks_deadlock_on_head_change(self) -> None:
-        legacy_receipt = gate.format_owner_gate_receipt(1, self.pr_head_1, "passed")
+        legacy_receipt = format_owner_gate_receipt(1, self.pr_head_1, "passed")
         self.assertNotIn("fp=", legacy_receipt)
         parsed = gate.parse_trusted_receipts([_comment(legacy_receipt)], trusted_logins=frozenset({"oahcom"}))
         self.assertEqual(len(parsed), 1)
@@ -381,7 +382,7 @@ class TestPRDiffFingerprintInheritance(unittest.TestCase):
         self.assertIn("HMAC signature mismatch", reason_tampered)
 
         # P0-3: Owner Gate and auto-merge MUST also reject non-ancestor receipt Fail-Closed
-        replay_receipt_r1 = gate.format_owner_gate_receipt(1, replay_sha, "passed", diff_fingerprint=fp_mod.compute_pr_diff_fingerprint(self.repo, self.base_1, self.pr_head_1))
+        replay_receipt_r1 = format_owner_gate_receipt(1, replay_sha, "passed", diff_fingerprint=fp_mod.compute_pr_diff_fingerprint(self.repo, self.base_1, self.pr_head_1))
         review_calls: list[int] = []
         act_non_anc_await = gate.evaluate_pr_owner_gate(
             "oahcom/aimba-release-train",
@@ -430,7 +431,7 @@ class TestPRDiffFingerprintInheritance(unittest.TestCase):
         _git(self.repo, "commit", "-am", "feat: post-cap business change")
         pr_head_3 = _git(self.repo, "rev-parse", "HEAD")
 
-        receipt_r2 = gate.format_owner_gate_receipt(2, self.pr_head_1, "passed", diff_fingerprint=fp1)
+        receipt_r2 = format_owner_gate_receipt(2, self.pr_head_1, "passed", diff_fingerprint=fp1)
         posted: list[str] = []
         review_calls: list[int] = []
         rerun_calls: list[int] = []
@@ -472,7 +473,7 @@ class TestPRDiffFingerprintInheritance(unittest.TestCase):
         )
 
         fp1 = fp_mod.compute_pr_diff_fingerprint(self.repo, self.base_1, self.pr_head_1)
-        receipt = gate.format_owner_gate_receipt(1, self.pr_head_1, "passed", diff_fingerprint=fp1)
+        receipt = format_owner_gate_receipt(1, self.pr_head_1, "passed", diff_fingerprint=fp1)
         ev_comment = _make_v2_evidence_comment(self.pr_head_1)
         comments = [_comment(receipt), _comment(ev_comment)]
 
@@ -533,7 +534,7 @@ class TestPRDiffFingerprintInheritance(unittest.TestCase):
         _git(stale_broken, "remote", "set-url", "origin", str(Path(self._td.name) / "missing-remote.git"))
 
         posted_broken: list[str] = []
-        receipt_r2 = gate.format_owner_gate_receipt(2, self.pr_head_1, "passed", diff_fingerprint=fp1)
+        receipt_r2 = format_owner_gate_receipt(2, self.pr_head_1, "passed", diff_fingerprint=fp1)
         act_unknown = gate.evaluate_pr_owner_gate(
             "oahcom/aimba-release-train",
             _make_pr(101, base_sha=self.base_2, head_sha=self.pr_head_2),
@@ -622,7 +623,7 @@ class TestPRDiffFingerprintInheritance(unittest.TestCase):
     def test_maybe_auto_squash_merge_locked_recheck_uses_fresh_base_sha(self) -> None:
         # P1-1: If baseRefOid drifts while waiting for lock so diff fingerprint changes, locked recheck MUST refuse
         fp1 = fp_mod.compute_pr_diff_fingerprint(self.repo, self.base_1, self.pr_head_1)
-        receipt = gate.format_owner_gate_receipt(1, self.pr_head_1, "passed", diff_fingerprint=fp1)
+        receipt = format_owner_gate_receipt(1, self.pr_head_1, "passed", diff_fingerprint=fp1)
         ev_comment = _make_v2_evidence_comment(self.pr_head_1)
         comments = [_comment(receipt), _comment(ev_comment)]
 
@@ -734,7 +735,7 @@ class TestPRDiffFingerprintInheritance(unittest.TestCase):
     def test_locked_timeout_budget_propagation_and_exhaustion(self) -> None:
         # P1-2: _fetch_and_verify_live_comments deducts get_comments_fn elapsed time and propagates remaining timeout
         fp1 = fp_mod.compute_pr_diff_fingerprint(self.repo, self.base_1, self.pr_head_1)
-        receipt = gate.format_owner_gate_receipt(1, self.pr_head_1, "passed", diff_fingerprint=fp1)
+        receipt = format_owner_gate_receipt(1, self.pr_head_1, "passed", diff_fingerprint=fp1)
         ev_comment = _make_v2_evidence_comment(self.pr_head_1)
         comments = [_comment(receipt), _comment(ev_comment)]
 
@@ -855,7 +856,7 @@ class TestPRDiffFingerprintInheritance(unittest.TestCase):
         self.assertTrue(reason.startswith("git_fingerprint_unknown:"), reason)
 
         # End-to-end via _fetch_and_verify_live_comments: must yield transient_error, NOT refused
-        exact_receipt = gate.format_owner_gate_receipt(1, self.pr_head_2, "passed")
+        exact_receipt = format_owner_gate_receipt(1, self.pr_head_2, "passed")
         _, err = auto_merge._fetch_and_verify_live_comments(
             "oahcom/aimba-release-train",
             101,
@@ -914,7 +915,7 @@ class TestPRDiffFingerprintInheritance(unittest.TestCase):
         self.assertEqual(reason_e, "old_head_unreachable_non_shallow")
 
         # Owner gate breaks out of deadlock and triggers Run 2 re-review instead of looping in transient_error
-        old_receipt = gate.format_owner_gate_receipt(1, self.pr_head_1, "passed", diff_fingerprint=fp1)
+        old_receipt = format_owner_gate_receipt(1, self.pr_head_1, "passed", diff_fingerprint=fp1)
         posted: list[str] = []
         act_await = gate.evaluate_pr_owner_gate(
             "oahcom/aimba-release-train",
@@ -959,7 +960,7 @@ class TestPRDiffFingerprintInheritance(unittest.TestCase):
 
     def test_passed_receipt_rereview_deadline_exhausted_returns_transient_rollback(self) -> None:
         # P1-1: PreDispatchBudgetExhaustedError in latest.status=="passed" re-review branch must return transient_rollback (is_bug=False)
-        old_receipt = gate.format_owner_gate_receipt(1, self.pr_head_1, "passed", diff_fingerprint="0" * 32)
+        old_receipt = format_owner_gate_receipt(1, self.pr_head_1, "passed", diff_fingerprint="0" * 32)
         review_calls: list[int] = []
         act = gate.evaluate_pr_owner_gate(
             "oahcom/aimba-release-train",

@@ -23,7 +23,7 @@ if _CI_DIR not in sys.path:
 
 import release_train
 import release_train_git_utils as git_utils
-import release_train_owner_rejection as owner_rej
+import owner_rejection as owner_rej
 import release_train_promotion_split as promo_split
 import release_train_status as rts
 

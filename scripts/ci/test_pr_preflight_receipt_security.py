@@ -12,12 +12,12 @@ import unittest
 from pathlib import Path
 
 import scripts.ci.pr_preflight_cli as preflight
-import scripts.ci.release_approval as ra
+import scripts.ci.owner_verdict as ra
 import scripts.ci.release_train_drift_gate as rtdg
 import scripts.ci.release_train_evidence as rte
 import scripts.ci.release_train_gemini_receipts as rtgr
-import scripts.ci.release_train_owner_gate_collectors as rtogc
-import scripts.ci.release_train_owner_state as rtos
+import scripts.ci.pr_owner_gate as rtogc
+import scripts.ci.owner_gate_state as rtos
 from scripts.ci.pr_preflight_receipt_reuse_helpers import (
     PreflightReceiptReuseTestBase,
     _git_run,

@@ -28,7 +28,7 @@ _CI_DIR = str(Path(__file__).resolve().parent)
 if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
-import release_approval as ra
+import owner_verdict as ra
 from release_train_eleven_questions import prompt_requires_eleven_questions
 from _release_train_http_deadline import (
     _MAX_HTTP_ERROR_BODY_BYTES,

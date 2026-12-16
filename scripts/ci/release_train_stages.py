@@ -162,7 +162,7 @@ def stage_preflight_and_branch(
                     f"rollover_retarget_failed branch={tb} status={rr_res.get('status')}"
                 )
     prs = gh.list_ready_prs(today_branch=tb if sel.today_branch_exists else None)
-    from _release_train_pr_owner_gate_gh import P0_HOTFIX_LABEL, resolve_trusted_logins, verify_trusted_p0_hotfix_actor
+    from owner_gate_state import P0_HOTFIX_LABEL, resolve_trusted_logins, verify_trusted_p0_hotfix_actor
     from release_train_locking import resolve_optional_repo_profile
     prof, thf = resolve_optional_repo_profile(cfg.repo), set()
     en, lbl, to = (prof.hotfix_priority.enabled, prof.hotfix_priority.label, prof.hotfix_priority.trusted_only) if prof else (True, P0_HOTFIX_LABEL, True)

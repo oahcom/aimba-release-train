@@ -635,7 +635,7 @@ class IntegrationEvidenceContractTests(unittest.TestCase):
         raw = ev.format_review_evidence_marker(p)
         self.assertEqual(list(ev.iter_review_evidence_markers(f"<!-- AIMBA_REVIEW_EVIDENCE: {{bad}} -->\n{raw}")), [(raw, p)])
         self.assertIs(rt._resolve_verified_raw_reply, ev._resolve_verified_raw_reply)
-        for c in ("import scripts.ci.release_train_evidence as a, release_train_evidence as b; assert a is b", *(f"import {x}release_{m}" for m in ("approval", "train_evidence", "train_integration_evidence", "train_owner_rejection") for x in ("scripts.ci.", ""))):
+        for c in ("import scripts.ci.release_train_evidence as a, release_train_evidence as b; assert a is b", *(f"import {x}release_{m}" for m in ("train_evidence", "train_integration_evidence") for x in ("scripts.ci.", ""))):
             subprocess.run([sys.executable, "-c", c], cwd=Path(__file__).resolve().parents[2], env={**os.environ, "PYTHONPATH": ".:scripts/ci"}, check=True)
 
 
