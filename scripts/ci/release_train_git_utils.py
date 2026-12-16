@@ -572,20 +572,81 @@ def _select_conflict_reconciliation_strategy(
     return None
 
 
-def _apply_conflict_reconciliation(
-    sha: str,
-    unmerged_files: set[str],
-    strategy: str,
+def _restore_paths_from_ref(
+    source_ref: str,
+    paths: Sequence[str],
     run_git: Callable[[Sequence[str]], Any],
-) -> Optional[str]:
-    source_ref = "HEAD" if strategy == "ours" else sha
-    for rel_path in sorted(unmerged_files):
+) -> bool:
+    for rel_path in sorted(paths):
         if _path_exists_in_ref(source_ref, rel_path, run_git):
             step = run_git(["checkout", source_ref, "--", rel_path])
         else:
             step = run_git(["rm", "-f", "--", rel_path])
         if getattr(step, "returncode", 1) != 0:
-            return None
+            return False
+    return True
+
+
+def _reconcile_staged_merge_back_conflicts(
+    later_items: Sequence[Mapping[str, Any]],
+    convergence_ref: str,
+    run_git: Callable[[Sequence[str]], Any],
+    reconciled_files: Optional[set[str]],
+    base_conflict_files: set[str],
+    staged_files: set[str],
+) -> Optional[str]:
+    """Strip staged hunks covered by later_items that newly conflict with convergence_ref."""
+    later_changed: set[str] = set()
+    for later in later_items:
+        later_sha = _item_commit_sha(later)
+        if later_sha:
+            later_changed.update(_changed_files_for_commit(later_sha, run_git))
+    candidates = staged_files & later_changed
+    if not candidates:
+        return "replayed"
+    mt_conflict, mt_files = merge_tree_conflicts(convergence_ref, "HEAD", run_git)
+    if not mt_conflict:
+        return "replayed"
+    new_conflicts = (candidates & set(mt_files)) - base_conflict_files
+    if not new_conflicts:
+        return "replayed"
+    msg_proc = run_git(["log", "-1", "--format=%B", "HEAD"])
+    if getattr(msg_proc, "returncode", 1) != 0:
+        return None
+    commit_msg = str(getattr(msg_proc, "stdout", "") or "")
+    reset_proc = run_git(["reset", "--soft", "HEAD~1"])
+    if getattr(reset_proc, "returncode", 1) != 0:
+        return None
+    if not _restore_paths_from_ref("HEAD", sorted(new_conflicts), run_git):
+        return None
+    if reconciled_files is not None:
+        reconciled_files.update(new_conflicts)
+    cached = run_git(["diff", "--cached", "--quiet"])
+    if getattr(cached, "returncode", 1) == 0:
+        return "skipped_empty"
+    if getattr(cached, "returncode", 1) == 1:
+        recommit = run_git([
+            "-c", "user.name=aimba-release-train",
+            "-c", "user.email=release-train@aimba.local",
+            "commit", "-m", commit_msg,
+        ])
+        return "replayed" if getattr(recommit, "returncode", 1) == 0 else None
+    return None
+
+
+def _apply_conflict_reconciliation(
+    sha: str,
+    unmerged_files: set[str],
+    strategy: str,
+    run_git: Callable[[Sequence[str]], Any],
+    *,
+    later_items: Sequence[Mapping[str, Any]] = (),
+    convergence_ref: Optional[str] = None,
+    reconciled_files: Optional[set[str]] = None,
+) -> Optional[str]:
+    source_ref = "HEAD" if strategy == "ours" else sha
+    if not _restore_paths_from_ref(source_ref, sorted(unmerged_files), run_git):
+        return None
     rem = run_git(["diff", "--name-only", "--diff-filter=U"])
     if getattr(rem, "returncode", 1) != 0 or str(getattr(rem, "stdout", "") or "").strip():
         return None
@@ -594,12 +655,29 @@ def _apply_conflict_reconciliation(
         skip = run_git(["cherry-pick", "--skip"])
         return "skipped_empty" if getattr(skip, "returncode", 1) == 0 else None
     if getattr(cached, "returncode", 1) == 1:
+        staged_files: set[str] = set()
+        base_conflict_files: set[str] = set()
+        if strategy == "ours" and convergence_ref and later_items:
+            staged_proc = run_git(["diff", "--cached", "--name-only"])
+            if getattr(staged_proc, "returncode", 1) == 0:
+                staged_files = {
+                    ln.strip() for ln in str(getattr(staged_proc, "stdout", "") or "").splitlines() if ln.strip()
+                }
+            if staged_files:
+                _, pre_mt_files = merge_tree_conflicts(convergence_ref, "HEAD", run_git)
+                base_conflict_files = set(pre_mt_files)
         commit_proc = run_git([
             "-c", "user.name=aimba-release-train",
             "-c", "user.email=release-train@aimba.local",
             "commit", "--no-edit",
         ])
-        return "replayed" if getattr(commit_proc, "returncode", 1) == 0 else None
+        if getattr(commit_proc, "returncode", 1) != 0:
+            return None
+        if strategy == "ours" and convergence_ref and later_items and staged_files:
+            return _reconcile_staged_merge_back_conflicts(
+                later_items, convergence_ref, run_git, reconciled_files, base_conflict_files, staged_files,
+            )
+        return "replayed"
     return None
 
 
@@ -653,7 +731,15 @@ def _replay_one_commit(
             sha, unmerged_files, later_items, convergence_ref, run_git, reconciled_files,
         )
         if strategy is not None:
-            reconciled_status = _apply_conflict_reconciliation(sha, unmerged_files, strategy, run_git)
+            reconciled_status = _apply_conflict_reconciliation(
+                sha,
+                unmerged_files,
+                strategy,
+                run_git,
+                later_items=later_items,
+                convergence_ref=convergence_ref,
+                reconciled_files=reconciled_files,
+            )
             if reconciled_status is not None:
                 if strategy == "ours" and reconciled_files is not None:
                     reconciled_files.update(unmerged_files)
