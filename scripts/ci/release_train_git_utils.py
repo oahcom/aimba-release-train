@@ -66,7 +66,6 @@ _SUPERSEDES_COMMIT_MARKER_RE = re.compile(
 _SUPERSEDES_COMMIT_TRAILER_RE = re.compile(
     r"(?im)^(?:Aimba-)?Supersedes-Commit:\s*([0-9a-fA-F,\s]+?)\s*$"
 )
-_HEX_PREFIX_RE = re.compile(r"[0-9a-f]{7,40}")
 
 
 def _lock_key(repo_dir: Path) -> str:
@@ -305,7 +304,7 @@ def resolve_open_pr_replay_commits(
     subject: str = "",
     exclude_refs: Sequence[str] = (),
     today_branch: str = "",
-    squash_clean_base: bool = True,
+    squash_clean_base: bool,
 ) -> Tuple[List[str], Optional[str]]:
     """Resolve an open PR's own changes into linear replayable commit SHA(s).
 

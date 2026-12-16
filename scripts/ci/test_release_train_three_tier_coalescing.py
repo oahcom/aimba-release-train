@@ -365,6 +365,7 @@ class Tier2PrPatchSquashTests(unittest.TestCase):
                 main_sha,
                 pr_number=4200,
                 subject="feat: multi commit on main",
+                squash_clean_base=True,
             )
             self.assertIsNone(err)
             self.assertEqual(len(commits), 1)
@@ -656,7 +657,6 @@ class EndToEndP0RegressionTests(unittest.TestCase):
                 lambda args: _run_git(repo, args),
                 main_sha,
                 target_ref,
-                initial_verified=initial_verified,
                 prepared_verified=prepared_verified,
                 commit_shas=commit_shas,
                 commit_shas_count=len(commit_shas),
@@ -734,6 +734,146 @@ class EndToEndP0RegressionTests(unittest.TestCase):
             self.assertIsNone(promo_err)
             self.assertEqual(gate_shas, [c1, c2])
             self.assertEqual(gate_shas, promo_shas)
+
+    def test_p0_3_e2e_audit_and_replay_does_not_eject_retroactively_promoted_ancestor_pr(self) -> None:
+        from unittest import mock
+        from scripts.ci import release_train as rt
+        from scripts.ci.release_train_integration import (
+            audit_integrated_commits,
+            fetch_release_branch,
+            initialize_staging_branch,
+        )
+        from scripts.ci.release_train_selection import audit_and_replay_integration_branch
+
+        today = "release/2026-12-16"
+        staging = "release-staging/2026-12-16"
+        with tempfile.TemporaryDirectory(prefix="art-p0-3-eject-order-") as tmp:
+            root = Path(tmp)
+            bare = root / "origin.git"
+            bare.mkdir()
+            _ok(bare, "init", "--bare", "-b", "main")
+
+            work, main_sha = _init_repo(root)
+            _ok(work, "remote", "add", "origin", str(bare))
+            _ok(work, "push", "-u", "origin", "main")
+
+            _ok(work, "checkout", "-b", today, main_sha)
+            (work / "a.txt").write_text("ancestor-a\n", encoding="utf-8")
+            _ok(work, "add", "a.txt")
+            _ok(work, "commit", "-m", "feat: unverified ancestor A (#8201)")
+            a_sha = _ok(work, "rev-parse", "HEAD")
+
+            (work / "u.txt").write_text("unverified-u\n", encoding="utf-8")
+            _ok(work, "add", "u.txt")
+            _ok(work, "commit", "-m", "feat: truly unverified U (#8203)")
+            u_sha = _ok(work, "rev-parse", "HEAD")
+
+            (work / "c0.txt").write_text("verified-c0\n", encoding="utf-8")
+            _ok(work, "add", "c0.txt")
+            _ok(work, "commit", "-m", "feat: normal verified C0 (#8200)")
+            c0_sha = _ok(work, "rev-parse", "HEAD")
+
+            attest_body = _attestation_block([a_sha], reason="audited ancestor A")
+            (work / "b.txt").write_text("attestor-b\n", encoding="utf-8")
+            _ok(work, "add", "b.txt")
+            _ok(work, "commit", "-m", f"chore(convergence): attest A (#8202)\n\n{attest_body}")
+            b_sha = _ok(work, "rev-parse", "HEAD")
+
+            _ok(work, "push", "origin", today)
+            _ok(work, "checkout", "main")
+
+            def _mk_meta(num: int, sha: str, title: str, body: str = "", *, issue_num: Optional[int] = None) -> Dict[str, Any]:
+                return {
+                    "number": num,
+                    "title": title,
+                    "body": body,
+                    "state": "MERGED",
+                    "baseRefName": today,
+                    "headRefOid": sha,
+                    "mergeCommit": {"oid": sha},
+                    "mergedAt": "2026-12-16T00:00:00Z",
+                    "labels": [],
+                    "comments": [],
+                    "reviews": [],
+                    "closingIssuesReferences": [
+                        {"number": issue_num if issue_num is not None else (9000 + num), "repository": {"nameWithOwner": "oahcom/AiMemoryBrainArchitecture"}}
+                    ],
+                }
+
+            pr_meta = {
+                8200: _mk_meta(8200, c0_sha, "feat: normal verified C0"),
+                8201: _mk_meta(8201, a_sha, "feat: unverified ancestor A", issue_num=9900),
+                8202: _mk_meta(8202, b_sha, "chore(convergence): attest A", body=attest_body),
+                8203: _mk_meta(8203, u_sha, "feat: truly unverified U", issue_num=9900),
+            }
+
+            class _RecordingGH:
+                def __init__(self) -> None:
+                    self.ejected_calls: List[Tuple[int, str, bool]] = []
+
+                def _run(self, cmd: Sequence[str], cwd: str | None = None) -> str:
+                    proc = subprocess.run(list(cmd), cwd=cwd or str(work), capture_output=True, text=True, check=False)
+                    if proc.returncode != 0:
+                        raise RuntimeError(f"cmd {cmd} failed: {proc.stderr or proc.stdout}")
+                    return proc.stdout
+
+                def _git_remote(self, args: Sequence[str], cwd: str | None = None) -> str:
+                    return self._run(["git", *args], cwd=cwd)
+
+                def get_pr_metadata_for_integration_audit(self, pr_num: int) -> Optional[Dict[str, Any]]:
+                    return pr_meta.get(pr_num)
+
+                def verify_issue_exists(self, _issue_number: int) -> Tuple[bool, str]:
+                    return (True, "ok")
+
+                def eject_pr(self, pr_num: int, reason: str, *, is_integrated: bool = False) -> None:
+                    self.ejected_calls.append((int(pr_num), reason, is_integrated))
+
+            gh = _RecordingGH()
+            ejected: List[Dict[str, Any]] = []
+
+            with mock.patch(
+                "release_train_evidence.verify_rebased_review_evidence",
+                side_effect=lambda *_a, **kw: (
+                    (True, "ok", "exact")
+                    if int(kw.get("pr_number") or 0) in (8200, 8202)
+                    else (False, "missing CI check", "none")
+                ),
+            ):
+                base_sha, prs = audit_and_replay_integration_branch(
+                    gh,
+                    "oahcom/AiMemoryBrainArchitecture",
+                    str(work),
+                    main_sha,
+                    today,
+                    staging,
+                    ("rt-gates",),
+                    timeout_per_pr=60,
+                    integration_sess_verifier=None,
+                    ejected=ejected,
+                    push_staging_fn=lambda: None,
+                    fetch_release_branch_fn=fetch_release_branch,
+                    audit_integrated_commits_fn=audit_integrated_commits,
+                    invoke_audit_fn=rt._invoke_audit_integrated_commits,
+                    emit_diagnostics_fn=lambda *_a, **_kw: {},
+                    initialize_staging_branch_fn=initialize_staging_branch,
+                    eject_replay_failures_fn=lambda *_a, **_kw: None,
+                    resolve_pr_number_by_commit_sha_fn=lambda *_a, **_kw: None,
+                    wait_for_checks_fn=lambda *_a, **_kw: (True, []),
+                    max_commits=0,
+                    isolate_unverified=True,
+                    defer_ci_to_promotion=True,
+                )
+
+            ejected_pr_numbers = [call[0] for call in gh.ejected_calls]
+            self.assertNotIn(8201, ejected_pr_numbers, f"promoted ancestor PR #8201 was wrongly ejected: {gh.ejected_calls}")
+            self.assertIn(8203, ejected_pr_numbers, f"genuinely unverified PR #8203 must still be ejected: {gh.ejected_calls}")
+            self.assertIn(8201, [p.number for p in prs])
+            self.assertIn(8202, [p.number for p in prs])
+            staged_files = set(_ok(work, "ls-tree", "-r", "--name-only", base_sha).splitlines())
+            self.assertIn("a.txt", staged_files)
+            self.assertIn("b.txt", staged_files)
+            self.assertNotIn("u.txt", staged_files)
 
 if __name__ == "__main__":
     unittest.main()

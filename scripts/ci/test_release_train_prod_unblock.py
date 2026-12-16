@@ -119,7 +119,7 @@ class TestOpenPRAtomicSquashReplay(unittest.TestCase):
             # Verify resolve_open_pr_replay_commits collapses to 1 atomic linear squash commit
             commits, err = rtgu.resolve_open_pr_replay_commits(
                 str(work), pr_head, main_sha,
-                pr_number=3347, subject="docs(storage): contract", today_branch=today,
+                pr_number=3347, subject="docs(storage): contract", today_branch=today, squash_clean_base=False,
             )
             self.assertIsNone(err)
             self.assertEqual(len(commits), 1)
@@ -178,7 +178,7 @@ class TestOpenPRAtomicSquashReplay(unittest.TestCase):
             bad_side_head = _git(work, "rev-parse", "HEAD")
 
             commits, err = rtgu.resolve_open_pr_replay_commits(
-                str(work), bad_side_head, main_sha, pr_number=4001, today_branch=today,
+                str(work), bad_side_head, main_sha, pr_number=4001, today_branch=today, squash_clean_base=False,
             )
             self.assertEqual(commits, [])
             self.assertIsNotNone(err)
@@ -189,7 +189,7 @@ class TestOpenPRAtomicSquashReplay(unittest.TestCase):
             _git(work, "merge", "-X", "ours", "--no-ff", "-m", "merge main into release PR", main_sha)
             both_head = _git(work, "rev-parse", "HEAD")
             commits2, err2 = rtgu.resolve_open_pr_replay_commits(
-                str(work), both_head, main_sha, pr_number=4002, today_branch=today,
+                str(work), both_head, main_sha, pr_number=4002, today_branch=today, squash_clean_base=False,
             )
             self.assertEqual(commits2, [])
             self.assertIsNotNone(err2)
@@ -348,21 +348,21 @@ class TestGeminiNeonAuditHardeningCases(unittest.TestCase):
 
             # Missing origin/<today_branch> MUST Fail-Closed (never smuggle release/* ancestors)
             c1, err1 = rtgu.resolve_open_pr_replay_commits(
-                str(work), pr_head, main_sha, pr_number=5001, today_branch="release/2099-01-01",
+                str(work), pr_head, main_sha, pr_number=5001, today_branch="release/2099-01-01", squash_clean_base=False,
             )
             self.assertEqual(c1, [])
             self.assertIn("missing_today_branch_ref", err1 or "")
 
             # Missing explicit exclude_refs MUST Fail-Closed
             c2, err2 = rtgu.resolve_open_pr_replay_commits(
-                str(work), pr_head, main_sha, pr_number=5001, exclude_refs=("refs/remotes/origin/nonexistent",),
+                str(work), pr_head, main_sha, pr_number=5001, exclude_refs=("refs/remotes/origin/nonexistent",), squash_clean_base=False,
             )
             self.assertEqual(c2, [])
             self.assertIn("missing_exclude_ref", err2 or "")
 
             # Whitespace-only subject must not raise IndexError
             c3, err3 = rtgu.resolve_open_pr_replay_commits(
-                str(work), pr_head, main_sha, pr_number=5001, subject="   \n  ", today_branch="release/2026-12-11",
+                str(work), pr_head, main_sha, pr_number=5001, subject="   \n  ", today_branch="release/2026-12-11", squash_clean_base=False,
             )
             self.assertIsNone(err3)
             self.assertEqual(len(c3), 1)
