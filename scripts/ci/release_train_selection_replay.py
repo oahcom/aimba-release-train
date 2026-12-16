@@ -17,10 +17,24 @@ sys.modules.setdefault("scripts.ci.release_train_selection_replay", sys.modules[
 
 try:
     from scripts.ci.release_train_common import is_positive_int
-    from scripts.ci._release_train_attested_replay import prepare_staging_attested_batch, rollback_unpaired_replayed_commits
+    from scripts.ci._release_train_attested_replay import (
+        _can_bridge_already_replayed_commits,
+        filter_remaining_isolated,
+        prepare_staging_attested_batch,
+        resolve_effective_commit_shas,
+        resolve_staging_integration_ref,
+        rollback_unpaired_replayed_commits,
+    )
 except ImportError:  # pragma: no cover
     from release_train_common import is_positive_int  # type: ignore[no-redef]
-    from _release_train_attested_replay import prepare_staging_attested_batch, rollback_unpaired_replayed_commits  # type: ignore[no-redef]
+    from _release_train_attested_replay import (  # type: ignore[no-redef]
+        _can_bridge_already_replayed_commits,
+        filter_remaining_isolated,
+        prepare_staging_attested_batch,
+        resolve_effective_commit_shas,
+        resolve_staging_integration_ref,
+        rollback_unpaired_replayed_commits,
+    )
 
 
 
