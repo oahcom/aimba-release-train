@@ -36,7 +36,10 @@ _SAFE_GIT_CONFIG_FLAGS: Tuple[str, ...] = (
     "-c", "fetch.writeCommitGraph=false",
 )
 
-_HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+try:
+    from scripts.ci.release_train_common import _LOWER_HEX40_RE as _HEX40_RE, is_hex40, is_positive_int
+except ImportError:  # pragma: no cover
+    from release_train_common import _LOWER_HEX40_RE as _HEX40_RE, is_hex40, is_positive_int  # type: ignore[no-redef]
 _THREAD_HELD_REPO_LOCKS = threading.local()
 
 
@@ -54,7 +57,7 @@ def is_managed_repo_lock_held(repo_dir: Path) -> bool:
 
 def _require_hex40(value: str, label: str) -> str:
     clean = str(value or "").strip().lower()
-    if not _HEX40_RE.fullmatch(clean):
+    if not is_hex40(clean):
         raise RuntimeError(f"Fail-Closed: invalid {label}: {value!r}")
     return clean
 
@@ -104,7 +107,7 @@ def has_synced_main_trailer(
 ) -> bool:
     """Return True iff `release_ref` has a REST-verified trusted commit with exact `Synced-Main-SHA` trailer."""
     target = (main_sha or "").strip().lower()
-    if verify_commit_trusted_fn is None or not _HEX40_RE.fullmatch(target):
+    if verify_commit_trusted_fn is None or not is_hex40(target):
         return False
     proc = _run_git(repo_dir, ["log", "--format=%x1e%H%x1f%(trailers:key=Synced-Main-SHA,valueonly)", release_ref])
     if proc.returncode != 0:
@@ -116,7 +119,7 @@ def has_synced_main_trailer(
         commit_sha, trailers = parts[0].strip().lower(), parts[1]
         if not any(ln.strip().lower() == target for ln in trailers.splitlines()):
             continue
-        if _HEX40_RE.fullmatch(commit_sha) and verify_commit_trusted_fn(commit_sha):
+        if is_hex40(commit_sha) and verify_commit_trusted_fn(commit_sha):
             return True
     return False
 
@@ -308,7 +311,7 @@ def resolve_open_pr_replay_commits(
         rev = _run_git(repo_dir, ["rev-list", "--reverse", f"{chosen_mb}..{pr_head}"])
         if rev.returncode != 0:
             return [], f"cannot enumerate commits for PR #{pr_number}: {rev.stderr.strip() or pr_head[:12]}"
-        commits = [ln.strip().lower() for ln in rev.stdout.splitlines() if _HEX40_RE.fullmatch(ln.strip())]
+        commits = [ln.strip().lower() for ln in rev.stdout.splitlines() if is_hex40(ln.strip())]
         if not commits:
             return [], None
         if len(commits) == 1 or chosen_mb == clean_base:
@@ -363,7 +366,7 @@ def merge_tree_conflicts(
 def _read_head_hex40(run_git: Callable[[Sequence[str]], Any]) -> str:
     proc = run_git(["rev-parse", "HEAD"])
     sha = str(getattr(proc, "stdout", "") or "").strip().lower()
-    if getattr(proc, "returncode", 1) == 0 and _HEX40_RE.fullmatch(sha):
+    if getattr(proc, "returncode", 1) == 0 and is_hex40(sha):
         return sha
     return ""
 
@@ -442,9 +445,9 @@ def _extract_verified_pr_body(
     head_ref_oid = str(pr_meta.get("headRefOid") or "").strip().lower()
     norm_item_sha = item_sha.strip().lower()
     if not (
-        re.fullmatch(r"[0-9a-f]{40}", verified_head)
-        and re.fullmatch(r"[0-9a-f]{40}", head_ref_oid)
-        and re.fullmatch(r"[0-9a-f]{40}", norm_item_sha)
+        is_hex40(verified_head)
+        and is_hex40(head_ref_oid)
+        and is_hex40(norm_item_sha)
         and verified_head == head_ref_oid == norm_item_sha
     ):
         return ""
@@ -496,9 +499,9 @@ def _matches_commit_sha(
     known_shas: Sequence[str] = (),
 ) -> bool:
     norm = target_sha.strip().lower()
-    if not re.fullmatch(r"[0-9a-f]{40}", norm):
+    if not is_hex40(norm):
         return False
-    norm_known = [s.strip().lower() for s in known_shas if re.fullmatch(r"[0-9a-f]{40}", s.strip().lower())]
+    norm_known = [s.strip().lower() for s in known_shas if is_hex40(s.strip().lower())]
     for ref in refs:
         if not _HEX_PREFIX_RE.fullmatch(ref):
             continue
@@ -676,7 +679,7 @@ def _replay_one_commit(
     if number is None:
         err["transient"] = True
         attested_by_pr = item.get("attested_by_pr")
-        if isinstance(attested_by_pr, int) and not isinstance(attested_by_pr, bool) and attested_by_pr > 0:
+        if is_positive_int(attested_by_pr):
             err["attested_by_pr"] = attested_by_pr
     return "failed", err
 
@@ -713,8 +716,7 @@ def _replay_commit_into(
     elif err is not None:
         attested_by_pr = item.get("attested_by_pr")
         if (
-            isinstance(attested_by_pr, int) and not isinstance(attested_by_pr, bool)
-            and attested_by_pr > 0 and isinstance(err, dict) and "attested_by_pr" not in err
+            is_positive_int(attested_by_pr) and isinstance(err, dict) and "attested_by_pr" not in err
         ):
             err = {**err, "attested_by_pr": attested_by_pr}
         ejected.append(err)
@@ -808,7 +810,7 @@ def _isolate_convergence_conflicts(
             "transient": True,
         }
         attested_by_pr = item.get("attested_by_pr")
-        if isinstance(attested_by_pr, int) and not isinstance(attested_by_pr, bool) and attested_by_pr > 0:
+        if is_positive_int(attested_by_pr):
             ejection["attested_by_pr"] = attested_by_pr
         ejected.append(ejection)
     return surviving

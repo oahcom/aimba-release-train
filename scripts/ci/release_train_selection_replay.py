@@ -15,6 +15,15 @@ if _CI_DIR not in sys.path:
 sys.modules.setdefault("release_train_selection_replay", sys.modules[__name__])
 sys.modules.setdefault("scripts.ci.release_train_selection_replay", sys.modules[__name__])
 
+try:
+    from scripts.ci.release_train_common import is_positive_int
+    from scripts.ci._release_train_attested_replay import prepare_staging_attested_batch, rollback_unpaired_replayed_commits
+except ImportError:  # pragma: no cover
+    from release_train_common import is_positive_int  # type: ignore[no-redef]
+    from _release_train_attested_replay import prepare_staging_attested_batch, rollback_unpaired_replayed_commits  # type: ignore[no-redef]
+
+
+
 from release_train_common import IntegrationLookupCache, extract_pr_comment_bodies
 from release_train_evidence_schema import normalize_timestamp_field
 from release_train_issue_close import (
@@ -447,145 +456,13 @@ def _build_top_up_ejection_entry(uitem: Dict[str, Any]) -> Tuple[Dict[str, Any],
         commit_obj.get("sha") if isinstance(commit_obj, dict) else commit_obj
     ) or ""
     pr_num = uitem.get("pr_number")
-    valid_pr_num = isinstance(pr_num, int) and not isinstance(pr_num, bool) and pr_num > 0
+    valid_pr_num = is_positive_int(pr_num)
     entry = {
         "number": pr_num if valid_pr_num else 0,
         "commit": str(raw_csha),
         "reason": f"evidence: {uitem.get('reason') or 'evidence verification failed'}",
     }
     return entry, valid_pr_num
-
-
-def prepare_staging_attested_batch(
-    verified_integrated: Sequence[Dict[str, Any]],
-    raw_commit_shas: Sequence[str],
-    already_replayed_shas: set[str],
-    run_audit_fn: Callable[[Sequence[str]], Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]],
-    ejected: List[Dict[str, Any]],
-    batch_state: Optional[Dict[str, Any]],
-    isolated_unverified: Sequence[Dict[str, Any]] = (),
-    repo_dir: Optional[str] = None,
-) -> List[Dict[str, Any]]:
-    """Bundle (A, B) attested pairs (scanning tail commits if needed) and prevent 0s spin-loops."""
-    from release_train_convergence import bundle_attested_convergence_pairs
-    from _release_train_integration_helpers import _collect_verified_attestors, _promote_attested_blocked_records
-
-    in_batch_prs = {
-        int(item["pr_number"])
-        for item in verified_integrated
-        if isinstance(item.get("pr_number"), int) and not isinstance(item.get("pr_number"), bool) and item["pr_number"] > 0
-    }
-    needed_tail = any(
-        isinstance(item.get("attested_by_pr"), int)
-        and not isinstance(item.get("attested_by_pr"), bool)
-        and item["attested_by_pr"] not in in_batch_prs
-        for item in verified_integrated
-    )
-    extra_verified: List[Dict[str, Any]] = []
-    if needed_tail or isolated_unverified:
-        seen_shas = {
-            str((item.get("commit") or {}).get("sha") or "")
-            for item in verified_integrated
-        } | {
-            str((item.get("commit") or {}).get("sha") or "")
-            for item in isolated_unverified
-            if isinstance(item, dict)
-        } | set(already_replayed_shas)
-        tail_shas = [sha for sha in raw_commit_shas if sha not in seen_shas]
-        if tail_shas:
-            extra_verified, _ = run_audit_fn(tail_shas)
-    if isolated_unverified and (verified_integrated or extra_verified) and repo_dir:
-        attestors = _collect_verified_attestors([*verified_integrated, *extra_verified], repo_dir=repo_dir)
-        promoted_a = _promote_attested_blocked_records(
-            [dict(item) for item in isolated_unverified],
-            attestors,
-            repo_dir=repo_dir,
-            append_verified_via_fn=lambda item, via: item.__setitem__(
-                "verified_via",
-                [*list(item.get("verified_via") or ()), via] if not isinstance(item.get("verified_via"), list) else [*item["verified_via"], via],
-            ),
-        )
-        if promoted_a:
-            promoted_shas = {
-                str((item.get("commit") or {}).get("sha") or "")
-                for item in promoted_a
-            }
-            ejected[:] = [
-                e for e in ejected
-                if str(e.get("commit") or "") not in promoted_shas
-            ]
-            sha_order = {s: idx for idx, s in enumerate(raw_commit_shas)}
-            verified_integrated = [*verified_integrated, *promoted_a]
-            verified_integrated.sort(
-                key=lambda item: sha_order.get(str((item.get("commit") or {}).get("sha") or ""), len(sha_order))
-            )
-    bundled, deferred = bundle_attested_convergence_pairs(verified_integrated, extra_verified=extra_verified)
-    if deferred:
-        for item in deferred:
-            csha = str((item.get("commit") or {}).get("sha") or "")
-            ejected.append({
-                "number": item.get("pr_number"),
-                "commit": csha,
-                "reason": "deferred_orphan_attested_commit",
-                "transient": True,
-            })
-        if batch_state is not None:
-            batch_state["partial_batch"] = bool(bundled)
-            batch_state["deferred_attested_commits"] = [
-                str((item.get("commit") or {}).get("sha") or "")
-                for item in deferred
-                if isinstance(item, dict)
-            ]
-    return bundled
-
-
-def rollback_unpaired_replayed_commits(
-    staging_branch: str,
-    main_sha: str,
-    integration_base_sha: str,
-    replayed_integrated: List[Dict[str, Any]],
-    replay_ejections: List[Dict[str, Any]],
-    initialize_staging_branch_fn: Callable[..., Any],
-    run_git: Callable[[Sequence[str]], Any],
-    init_kwargs: Mapping[str, Any],
-) -> Tuple[str, List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """If attestor B was ejected during replay, re-initialize staging without A (atomic (A, B))."""
-    from release_train_convergence import enforce_replayed_pair_atomicity
-
-    cur_base = integration_base_sha
-    cur_replayed = list(replayed_integrated)
-    cur_new_ejections = list(replay_ejections)
-    max_passes = len(cur_replayed) + 2
-    for _ in range(max_passes):
-        safe_replayed, extra_ejections, rollback_needed = enforce_replayed_pair_atomicity(
-            cur_replayed, cur_new_ejections,
-        )
-        if not rollback_needed:
-            return cur_base, cur_replayed, replay_ejections
-        replay_ejections.extend(extra_ejections)
-        if not safe_replayed:
-            reset = run_git(["checkout", "-B", staging_branch, main_sha])
-            if getattr(reset, "returncode", 0) != 0:
-                raise RuntimeError(
-                    f"Fail-Closed: could not reset {staging_branch} to {main_sha[:12]} after atomic rollback"
-                )
-            return main_sha, [], replay_ejections
-        replay_kwargs = dict(init_kwargs)
-        replay_kwargs["integration_ref"] = None
-        replay_kwargs["has_unverified"] = True
-        cur_base, cur_replayed, cur_new_ejections = initialize_staging_branch_fn(
-            staging_branch, main_sha, safe_replayed, run_git, **replay_kwargs,
-        )
-        replay_ejections.extend(cur_new_ejections)
-        # Carry both original and synthetic ejections into the next pass so
-        # multi-A and transitive A -> B -> C dependencies reach a fixed point.
-        cur_new_ejections = list(replay_ejections)
-    reset = run_git(["checkout", "-B", staging_branch, main_sha])
-    if getattr(reset, "returncode", 0) != 0:
-        raise RuntimeError(
-            f"Fail-Closed: could not reset {staging_branch} to {main_sha[:12]} after bounded rollback"
-        )
-    return main_sha, [], replay_ejections
 
 
 def _record_top_up_unverified(

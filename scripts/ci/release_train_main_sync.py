@@ -320,11 +320,31 @@ def default_ai_conflict_resolver(
     return {str(k): str(v) for k, v in _extract_json_object(proc.stdout)["files"].items()}
 
 
+def _validate_safe_conflict_paths(root: Path, conflict_paths: Sequence[str]) -> tuple[str, str]:
+    """Fail-closed check rejecting absolute, traversal, symlink, or escaping conflict paths."""
+    for rel in conflict_paths:
+        rel_path = Path(rel)
+        if rel_path.is_absolute() or ".." in rel_path.parts:
+            return "unsafe_conflict_path", f"conflict path escapes worktree: {rel!r}"
+        unresolved = root / rel_path
+        if unresolved.is_symlink():
+            return "unsupported_conflict_file", f"symlink conflict file: {rel}"
+        try:
+            unresolved.resolve().relative_to(root)
+        except ValueError:
+            return "unsafe_conflict_path", f"conflict path escapes worktree: {rel!r}"
+    return "", ""
+
+
 def _collect_safe_conflict_files(
     wt_dir: Path, conflict_paths: Sequence[str], *, max_chars: int = MAX_CONFLICT_FILE_CHARS,
 ) -> tuple[dict[str, str] | None, str, str]:
     """Fail-closed preflight for conflicts. Returns (files_map, error_action, detail)."""
-    ls_u = _run_git(["ls-files", "-u", "--", *conflict_paths], cwd=wt_dir)
+    root = wt_dir.resolve()
+    err_action, err_detail = _validate_safe_conflict_paths(root, conflict_paths)
+    if err_action:
+        return None, err_action, err_detail
+    ls_u = _run_git(["ls-files", "-u", "--", *conflict_paths], cwd=root)
     if ls_u.returncode != 0:
         return None, "unsupported_conflict_type", f"git ls-files -u failed: {ls_u.stderr.strip()[:200]}"
     stages_by_path: dict[str, dict[str, str]] = {}

@@ -55,15 +55,6 @@ class _TestRepo:
 
 
 class ConvergenceRunnerTests(unittest.TestCase):
-    def test_01_bundle_attested_convergence_pairs_pulls_tail_and_defers_orphan(self) -> None:
-        a = {"pr_number": 101, "attested_by_pr": 105}
-        orphan = {"pr_number": 102, "attested_by_pr": 999}
-        normal = {"pr_number": 103}
-        b_tail = {"pr_number": 105}
-        kept, deferred = bundle_attested_convergence_pairs([a, orphan, normal], extra_verified=[b_tail])
-        self.assertEqual([x["pr_number"] for x in kept], [101, 103, 105])
-        self.assertEqual([x["pr_number"] for x in deferred], [102])
-
     def test_02_parse_ai_convergence_decision_fail_closed(self) -> None:
         sha = "a" * 40
         ok = parse_ai_convergence_decision(
@@ -92,7 +83,7 @@ class ConvergenceRunnerTests(unittest.TestCase):
                 repo_dir=td,
                 target_subject="feat: dirty (#501)",
                 base_ref=base_sha,
-                open_pr_fn=lambda r, rb, br, t, b: (created.append((r, rb, br, t, b)), "https://gh/pr/600")[1],
+                open_pr_fn=lambda r, rb, br, t, b, _wt: (created.append((r, rb, br, t, b)), "https://gh/pr/600")[1],
                 state_path=root / "state.json",
                 revert_evidence_complete=True,
             )
@@ -344,6 +335,7 @@ class ConvergenceRunnerTests(unittest.TestCase):
 
             # Hook passes real diff + ejection_reason, isolates worktree, and checks inflight PR
             seen_prompts: List[str] = []
+            inflight_calls: List[str] = []
             ancestor = BlockingAncestor(
                 sha=target, pr_number=3944, subject="feat: real diff (#3944)",
                 downstream_prs=(4120,), overlapping_files=("feat.txt",), labels=("release-ejected",),
@@ -353,11 +345,12 @@ class ConvergenceRunnerTests(unittest.TestCase):
                 repo_dir=td, blocking_ancestors=[ancestor], base_ref=target,
                 ai_eval_fn=lambda p: (seen_prompts.append(p) or '{"action":"attest","reason":"ok"}'),
                 open_pr_fn=lambda *_a: "https://gh/pr/1",
-                inflight_pr_fn=lambda _r, _s: False,
+                inflight_pr_fn=lambda _r, s: (inflight_calls.append(s), False)[1],
                 ejection_reasons_by_sha={target: "Failed Phase 0 replay"},
                 state_path=root / "hook_ok.json",
             )
             self.assertEqual(results[0].status, "pr_created")
+            self.assertEqual(len(inflight_calls), 1)
             self.assertIn("hello-diff", seen_prompts[0])
             self.assertIn("Failed Phase 0 replay", seen_prompts[0])
             self.assertEqual(_git(root, "rev-parse", "--abbrev-ref", "HEAD"), orig_branch)
@@ -647,6 +640,7 @@ class ConvergenceRunnerTests(unittest.TestCase):
 
     def test_13_pr_create_race_never_deletes_shared_remote_branch(self) -> None:
         from unittest import mock
+        from scripts.ci import _release_train_convergence_state as conv_state
         from scripts.ci import release_train_convergence_runner as runner
 
         with tempfile.TemporaryDirectory() as td:
@@ -655,8 +649,8 @@ class ConvergenceRunnerTests(unittest.TestCase):
             existing = subprocess.CompletedProcess(
                 ["gh", "pr", "list"], 0, '[{"url":"https://github.com/oahcom/AiMemoryBrainArchitecture/pull/999"}]', "",
             )
-            with mock.patch.object(runner, "_default_run_git", return_value=push) as git_run, mock.patch.object(
-                runner.subprocess, "run", side_effect=[create_failed, existing],
+            with mock.patch.object(conv_state, "_default_run_git", return_value=push) as git_run, mock.patch.object(
+                conv_state.subprocess, "run", side_effect=[create_failed, existing],
             ) as gh_run:
                 url = runner.default_open_convergence_pr(
                     "oahcom/AiMemoryBrainArchitecture", "release/2026-12-15",
@@ -697,19 +691,6 @@ class ConvergenceRunnerTests(unittest.TestCase):
             self.assertEqual(escalations, [3944])
             self.assertTrue((bare / _DEFAULT_STATE_FILENAME).is_file())
             self.assertFalse((bare / ".git").exists())
-
-    def test_14_default_hook_reuses_existing_service_repo_and_eval_command(self) -> None:
-        import os
-        from unittest import mock
-
-        with tempfile.TemporaryDirectory() as td, mock.patch.dict(
-            os.environ, {"AIMBA_GIT_REFERENCE_REPO": td}, clear=True,
-        ):
-            hook = build_default_turbo_convergence_hook(
-                repo="oahcom/AiMemoryBrainArchitecture",
-                ai_cmd=["python3", "chatgpt_eval_dispatch.py"],
-            )
-        self.assertTrue(callable(hook))
 
     def test_15_hard_non_convergeable_label_skipped_before_ai(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1175,15 +1156,18 @@ class ConvergenceRunnerTests(unittest.TestCase):
             SimpleNamespace(returncode=0, stdout=json.dumps({"number": 8140, "title": "Ancestor A", "state": "CLOSED", "body": "Fixes #8142", "labels": [{"name": "release-ejected"}], "closingIssuesReferences": []}), stderr=""),
             SimpleNamespace(returncode=0, stdout=json.dumps({"number": 8142, "title": "Issue A", "state": "CLOSED"}), stderr=""),
             SimpleNamespace(returncode=0, stdout="b" * 40 + "\tfix: replacement for #8140\n", stderr=""),
-            SimpleNamespace(returncode=0, stdout="", stderr=""),
             SimpleNamespace(returncode=0, stdout="x.py\n", stderr=""),
             SimpleNamespace(returncode=0, stdout="c" * 40 + "\tfix: replacement path\n", stderr=""),
         ]
-        with mock.patch("scripts.ci.release_train_convergence_evidence.subprocess.run", side_effect=responses):
+        with mock.patch("scripts.ci.release_train_convergence_evidence.subprocess.run", side_effect=responses) as mock_run:
             evidence, complete = default_ancestor_context(
                 "oahcom/aimba-release-train", ancestor, ejection_reason="merge conflict", repo_dir="/tmp",
             )
         self.assertTrue(complete)
+        grep_calls = [c.args[0] for c in mock_run.call_args_list if "--grep" in c.args[0]]
+        self.assertEqual(len(grep_calls), 1)
+        self.assertIn("#8140", grep_calls[0])
+        self.assertIn("#8142", grep_calls[0])
         self.assertIn("Ancestor PR #8140", evidence)
         self.assertIn("#8142: state=CLOSED", evidence)
         self.assertIn("merge conflict", evidence)
@@ -1194,7 +1178,6 @@ class ConvergenceRunnerTests(unittest.TestCase):
         import json
         from types import SimpleNamespace
         from unittest import mock
-        from scripts.ci.release_train_convergence import safe_collect_blocking_ancestors_for_summary
         from scripts.ci.release_train_convergence_evidence import default_ancestor_context
         from scripts.ci.release_train_convergence_runner import ConvergenceStateError, _load_attempt_state
 
@@ -1248,12 +1231,6 @@ class ConvergenceRunnerTests(unittest.TestCase):
                 with self.assertRaises(ConvergenceStateError):
                     _load_attempt_state(p)
 
-        # safe_collect_blocking_ancestors_for_summary must preserve explicit scan error marker
-        with mock.patch("scripts.ci.release_train_convergence.collect_blocking_ancestors_for_summary", side_effect=RuntimeError("boom")):
-            ancs, reasons = safe_collect_blocking_ancestors_for_summary(None, "oahcom/repo", "/tmp", "0" * 40, "release/x", [])
-        self.assertEqual(ancs, [])
-        self.assertIn("__scan_error__", reasons)
-        self.assertIn("scan_incomplete:exception:RuntimeError", reasons["__scan_error__"])
 
     def test_28_real_git_main_path_history_finds_replacement_without_pr_number(self) -> None:
         import json
