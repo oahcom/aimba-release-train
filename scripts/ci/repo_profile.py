@@ -6,9 +6,14 @@ import json
 import os
 import re
 import stat
+import sys
 from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Any
+
+_MOD = sys.modules[__name__]
+for _k in ("repo_profile", "scripts.ci.repo_profile"):
+    sys.modules.setdefault(_k, _MOD)
 
 DEFAULT_REPO_PROFILES_DIR = Path(__file__).resolve().parent / "config" / "repo-profiles"
 SCHEMA_VERSION = 1
@@ -191,6 +196,42 @@ def _str_list(val: Any, ctx: str, min_len: int = 0) -> tuple[str, ...]:
     return tuple(_str(v, f"{ctx}[{i}]", min_len) for i, v in enumerate(val))
 
 
+def validate_single_pr_squash_profile(
+    profile: RepoProfile,
+    *,
+    source: str | None = None,
+    enforce_active_review_gate: bool = False,
+) -> None:
+    """Enforce fail-closed invariants for single_pr_squash profiles (single source of truth)."""
+    if profile.merge_strategy.mode != "single_pr_squash":
+        return
+    src = source or (str(profile.source_path) if profile.source_path is not None else profile.repo)
+    if (profile.enabled or profile.branch_protection.lock_main or enforce_active_review_gate) and (
+        profile.required_ci.source != "inline_checks" or not profile.required_ci.checks
+    ):
+        raise RepoProfileError(
+            f"{src}.required_ci: single_pr_squash requires required_ci.source='inline_checks' with non-empty checks"
+        )
+    if profile.merge_strategy.require_linked_issue:
+        raise RepoProfileError(
+            f"{src}.merge_strategy.require_linked_issue: single_pr_squash does not support require_linked_issue=true"
+        )
+    rg = profile.review_gate
+    if rg.provider != "gemini_receipts":
+        raise RepoProfileError(
+            f"{src}.review_gate.provider: single_pr_squash requires provider='gemini_receipts', got {rg.provider!r}"
+        )
+    if profile.enabled or enforce_active_review_gate:
+        if not rg.require_review_evidence:
+            raise RepoProfileError(
+                f"{src}.review_gate.require_review_evidence: single_pr_squash requires require_review_evidence=true"
+            )
+        if rg.clean_review_rounds < 1 or rg.reviews_per_round < 1:
+            raise RepoProfileError(
+                f"{src}.review_gate: single_pr_squash requires clean_review_rounds >= 1 and reviews_per_round >= 1, got {rg.clean_review_rounds}x{rg.reviews_per_round}"
+            )
+
+
 def validate_repo_profile_dict(
     data: Any, *, source: str = "<memory>", source_path: Path | None = None
 ) -> RepoProfile:
@@ -261,10 +302,6 @@ def validate_repo_profile_dict(
         raise RepoProfileError(
             f"{source}.required_ci.checks: must be non-empty when source='inline_checks' and enabled or lock_main is true"
         )
-    if merge_strategy.mode == "single_pr_squash" and (enabled or branch_protection.lock_main) and (ci_src != "inline_checks" or not checks):
-        raise RepoProfileError(
-            f"{source}.required_ci: single_pr_squash requires source='inline_checks' with non-empty checks"
-        )
 
     p_dp = f"{source}.post_merge_deploy"
     dp = _obj(root["post_merge_deploy"], _DEPLOY_KEYS, p_dp)
@@ -273,7 +310,7 @@ def validate_repo_profile_dict(
     p_hp = f"{source}.hotfix_priority"
     hp = _obj(root["hotfix_priority"], _HOTFIX_KEYS, p_hp)
 
-    return RepoProfile(
+    profile = RepoProfile(
         schema_version=ver,
         repo=repo,
         enabled=enabled,
@@ -296,6 +333,8 @@ def validate_repo_profile_dict(
         ),
         source_path=source_path,
     )
+    validate_single_pr_squash_profile(profile, source=source)
+    return profile
 
 
 def load_repo_profile(path: str | Path) -> RepoProfile:
