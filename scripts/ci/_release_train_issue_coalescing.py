@@ -212,6 +212,7 @@ def rollback_failed_issue_bundles_on_replay(
     replay_commit_into_fn: Any,
 ) -> List[Dict[str, Any]]:
     failed_bundles: set[str] = set()
+    cumulative_replayed = len(replayed)
     max_rounds = len(verified) + 1
     for _ in range(max_rounds):
         ejected_shas = {e.get("commit") for e in ejected if e.get("commit")}
@@ -233,6 +234,10 @@ def rollback_failed_issue_bundles_on_replay(
             raise RuntimeError(f"Fail-Closed: git reset --hard {base_head[:12]} failed during issue bundle rollback")
         if reconciled_files is not None:
             reconciled_files.clear()
+        budget_left = (max_replayed - cumulative_replayed) if max_replayed > 0 else 0
+        if max_replayed > 0 and budget_left <= 0:
+            replayed = []
+            break
         remaining_items = [
             item
             for item in verified
@@ -241,7 +246,7 @@ def rollback_failed_issue_bundles_on_replay(
         ]
         replayed_clean: List[Dict[str, Any]] = []
         for idx, item in enumerate(remaining_items):
-            if max_replayed > 0 and len(replayed_clean) >= max_replayed:
+            if max_replayed > 0 and len(replayed_clean) >= budget_left:
                 break
             replay_commit_into_fn(
                 item,
@@ -252,6 +257,7 @@ def rollback_failed_issue_bundles_on_replay(
                 convergence_ref=convergence_ref,
                 reconciled_files=reconciled_files,
             )
+        cumulative_replayed += len(replayed_clean)
         replayed = replayed_clean
 
     if not failed_bundles:
@@ -279,6 +285,12 @@ _SUPERSEDES_COMMIT_MARKER_RE = re.compile(
 )
 _SUPERSEDES_COMMIT_TRAILER_RE = re.compile(
     r"(?im)^(?:Aimba-)?Supersedes-Commit:\s*([0-9a-fA-F,\s]+?)\s*$"
+)
+_AIMBA_SUPERSEDES_COMMIT_TRAILER_RE = re.compile(
+    r"(?im)^Aimba-Supersedes-Commit:\s*([0-9a-fA-F,\s]+?)\s*$"
+)
+_UNPREFIXED_SUPERSEDES_COMMIT_TRAILER_RE = re.compile(
+    r"(?im)^Supersedes-Commit:\s*([0-9a-fA-F,\s]+?)\s*$"
 )
 _HEX_PREFIX_RE = re.compile(r"[0-9a-f]{7,40}")
 
@@ -323,6 +335,27 @@ def _extract_verified_pr_body(
     return body
 
 
+def _has_verifiable_non_retroactive_evidence(
+    item: Mapping[str, Any],
+    item_sha: str,
+) -> bool:
+    review_evidence = item.get("review_evidence")
+    if not isinstance(review_evidence, Mapping):
+        return False
+    if review_evidence.get("verified_via") == "retroactive_attestation":
+        return False
+    verified_head = str(review_evidence.get("verified_head_sha") or "").strip().lower()
+    norm_item_sha = item_sha.strip().lower()
+    if not (_is_hex40(verified_head) and _is_hex40(norm_item_sha) and verified_head == norm_item_sha):
+        return False
+    pr_meta = item.get("pr_meta")
+    if isinstance(pr_meta, Mapping):
+        head_ref_oid = str(pr_meta.get("headRefOid") or "").strip().lower()
+        if not (_is_hex40(head_ref_oid) and head_ref_oid == norm_item_sha):
+            return False
+    return True
+
+
 def _extract_superseded_commit_refs(
     item: Mapping[str, Any],
     run_git: Optional[Callable[[Sequence[str]], Any]] = None,
@@ -348,7 +381,6 @@ def _extract_superseded_commit_refs(
             token = str(entry or "").strip().lower()
             if _HEX_PREFIX_RE.fullmatch(token):
                 refs.append(token)
-    item_sha = (str(item["commit"].get("sha") or "").strip() if isinstance(item.get("commit"), Mapping) else "") or ""
     commit = item.get("commit")
     commit_msg = ""
     if isinstance(commit, Mapping) and isinstance(commit.get("message"), str):
@@ -357,15 +389,19 @@ def _extract_superseded_commit_refs(
         log_proc = run_git(["log", "-n", "1", "--format=%B", item_sha])
         if getattr(log_proc, "returncode", 1) == 0:
             commit_msg = str(getattr(log_proc, "stdout", "") or "")
-    for pattern in (_SUPERSEDES_COMMIT_TRAILER_RE, _SUPERSEDES_COMMIT_MARKER_RE):
+    msg_patterns: List[Any] = [_AIMBA_SUPERSEDES_COMMIT_TRAILER_RE, _SUPERSEDES_COMMIT_MARKER_RE]
+    if _has_verifiable_non_retroactive_evidence(item, item_sha):
+        msg_patterns.append(_UNPREFIXED_SUPERSEDES_COMMIT_TRAILER_RE)
+    for pattern in msg_patterns:
         for match in pattern.findall(commit_msg):
             for token in _HEX_PREFIX_RE.findall(match.lower()):
                 refs.append(token)
     verified_body = _extract_verified_pr_body(item, item_sha)
     if verified_body:
-        for match in _SUPERSEDES_COMMIT_MARKER_RE.findall(verified_body):
-            for token in _HEX_PREFIX_RE.findall(match.lower()):
-                refs.append(token)
+        for pattern in (_SUPERSEDES_COMMIT_MARKER_RE, _SUPERSEDES_COMMIT_TRAILER_RE):
+            for match in pattern.findall(verified_body):
+                for token in _HEX_PREFIX_RE.findall(match.lower()):
+                    refs.append(token)
     return tuple(dict.fromkeys(refs))
 
 

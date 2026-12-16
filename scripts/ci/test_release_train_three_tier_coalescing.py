@@ -168,7 +168,7 @@ class Tier1IssueCoalescingTests(unittest.TestCase):
             verified = [
                 {"commit": {"sha": a1_sha}, "pr_number": 911, "issue_bundle_id": "issue-bundle:#600"},
                 {"commit": {"sha": b_sha}, "pr_number": 912},
-                {"commit": {"sha": c_sha}, "pr_number": 913},
+                {"commit": {"sha": c_sha}, "pr_number": 913, "pr_meta": {"number": 913, "headRefOid": c_sha}, "review_evidence": {"verified_head_sha": c_sha, "verified_via": "ci_gate"}},
                 {"commit": {"sha": a2_sha}, "pr_number": 914, "issue_bundle_id": "issue-bundle:#600"},
             ]
             replayed, ejected = rtgu.replay_verified_commits(
@@ -207,7 +207,7 @@ class Tier1IssueCoalescingTests(unittest.TestCase):
             _ok(repo, "checkout", "-b", "release-staging/t1-rec", main_sha)
             verified = [
                 {"commit": {"sha": a1_sha}, "pr_number": 921, "issue_bundle_id": "issue-bundle:#601"},
-                {"commit": {"sha": sup_sha}, "pr_number": 922},
+                {"commit": {"sha": sup_sha}, "pr_number": 922, "pr_meta": {"number": 922, "headRefOid": sup_sha}, "review_evidence": {"verified_head_sha": sup_sha, "verified_via": "ci_gate"}},
                 {"commit": {"sha": x_sha}, "pr_number": 923},
                 {"commit": {"sha": a2_sha}, "pr_number": 924, "issue_bundle_id": "issue-bundle:#601"},
             ]
@@ -298,6 +298,48 @@ class Tier1IssueCoalescingTests(unittest.TestCase):
             self.assertFalse((repo / "b2.txt").exists())
 
 
+    def test_rollback_failed_issue_bundles_enforces_cumulative_max_replayed_budget(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="art-t1-budget-") as tmp:
+            repo, main_sha = _init_repo(Path(tmp))
+            _ok(repo, "checkout", "-b", "release/2026-12-16")
+            (repo / "c.txt").write_text("c0\n", encoding="utf-8")
+            _ok(repo, "add", "c.txt")
+            _ok(repo, "commit", "-m", "rel-only ancestor (#950)")
+
+            (repo / "g1.txt").write_text("g1\n", encoding="utf-8")
+            _ok(repo, "add", "g1.txt")
+            _ok(repo, "commit", "-m", "feat: g1 (#951)")
+            g1_sha = _ok(repo, "rev-parse", "HEAD")
+
+            (repo / "a1.txt").write_text("a1\n", encoding="utf-8")
+            _ok(repo, "add", "a1.txt")
+            _ok(repo, "commit", "-m", "feat: a1 (#952)")
+            a1_sha = _ok(repo, "rev-parse", "HEAD")
+
+            (repo / "c.txt").write_text("c1\n", encoding="utf-8")
+            _ok(repo, "commit", "-am", "fix: a2 conflict (#953)")
+            a2_sha = _ok(repo, "rev-parse", "HEAD")
+
+            _ok(repo, "checkout", "-b", "release-staging/t1-budget", main_sha)
+            verified = [
+                {"commit": {"sha": a1_sha}, "pr_number": 952, "issue_bundle_id": "issue-bundle:#605"},
+                {"commit": {"sha": a2_sha}, "pr_number": 953, "issue_bundle_id": "issue-bundle:#605"},
+                {"commit": {"sha": g1_sha}, "pr_number": 951},
+            ]
+            replayed, ejected = rtgu.replay_verified_commits(
+                verified, lambda args: _run_git(repo, args), max_replayed=2
+            )
+            self.assertEqual(replayed, [])
+            self.assertEqual({e["number"] for e in ejected}, {952, 953})
+            self.assertEqual(_ok(repo, "rev-parse", "HEAD"), main_sha)
+
+            replayed3, ejected3 = rtgu.replay_verified_commits(
+                verified, lambda args: _run_git(repo, args), max_replayed=3
+            )
+            self.assertEqual([r["pr_number"] for r in replayed3], [951])
+            self.assertEqual({e["number"] for e in ejected3}, {952, 953})
+
+
 class Tier2PrPatchSquashTests(unittest.TestCase):
     def test_multi_commit_open_pr_based_on_main_is_squashed_and_preserves_markers(self) -> None:
         with tempfile.TemporaryDirectory(prefix="art-t2-squash-") as tmp:
@@ -353,7 +395,7 @@ class Tier3SupersedesAndAttestationTests(unittest.TestCase):
             status, err = rtgu._replay_one_commit(
                 {"commit": {"sha": a_prime_sha}, "pr_number": 7001},
                 lambda args: _run_git(repo, args),
-                later_items=[{"commit": {"sha": b_sha}, "pr_number": 7002}],
+                later_items=[{"commit": {"sha": b_sha}, "pr_number": 7002, "pr_meta": {"number": 7002, "headRefOid": b_sha}, "review_evidence": {"verified_head_sha": b_sha, "verified_via": "ci_gate"}}],
                 convergence_ref=b_sha,
             )
             self.assertEqual(status, "skipped_empty")
@@ -483,6 +525,33 @@ class Tier3SupersedesAndAttestationTests(unittest.TestCase):
             )
             self.assertEqual(u_out, [])
             self.assertEqual([x["commit"]["sha"] for x in v_out], [c0, c1])
+
+
+    def test_unverified_unprefixed_supersedes_commit_trailer_is_rejected(self) -> None:
+        target = "a" * 40
+        head = "b" * 40
+        msg = f"fix: claim supersede\n\nSupersedes-Commit: {target}"
+        self.assertEqual(
+            rtgu._extract_superseded_commit_refs({"commit": {"sha": head, "message": msg}, "pr_number": 7300}),
+            (),
+        )
+        self.assertEqual(
+            rtgu._extract_superseded_commit_refs({
+                "commit": {"sha": head, "message": msg},
+                "pr_number": 7300,
+                "review_evidence": {"verified_head_sha": "c" * 40, "verified_via": "ci_gate"},
+            }),
+            (),
+        )
+        self.assertEqual(
+            rtgu._extract_superseded_commit_refs({
+                "commit": {"sha": head, "message": msg},
+                "pr_number": 7300,
+                "pr_meta": {"number": 7300, "headRefOid": head},
+                "review_evidence": {"verified_head_sha": head, "verified_via": "ci_gate"},
+            }),
+            (target,),
+        )
 
 
 if __name__ == "__main__":
