@@ -162,13 +162,11 @@ def stage_preflight_and_branch(
                     f"rollover_retarget_failed branch={tb} status={rr_res.get('status')}"
                 )
     prs = gh.list_ready_prs(today_branch=tb if sel.today_branch_exists else None)
-    from owner_gate_state import P0_HOTFIX_LABEL, resolve_trusted_logins, verify_trusted_p0_hotfix_actor
-    from release_train_locking import resolve_optional_repo_profile
+    from owner_gate_state import P0_HOTFIX_LABEL, verify_trusted_p0_hotfix_actor
+    from release_train_locking import resolve_optional_repo_profile, resolve_repo_trusted_logins
     prof, thf = resolve_optional_repo_profile(cfg.repo), set()
     en, lbl, to = (prof.hotfix_priority.enabled, prof.hotfix_priority.label, prof.hotfix_priority.trusted_only) if prof else (True, P0_HOTFIX_LABEL, True)
-    tl = resolve_trusted_logins(None)
-    if prof is not None:
-        tl = tl | resolve_trusted_logins(prof.review_gate.trusted_logins)
+    tl = resolve_repo_trusted_logins(cfg.repo, profile=prof)
     evf = (lambda r, n, p: gh._run_with_transient_retry(["gh", "api", f"repos/{r}/issues/{n}/events?per_page=100&page={p}"])) if hasattr(gh, "_run_with_transient_retry") else None
     for pr in (prs if en else ()):
         if lbl.strip().lower() in {str(x).strip().lower() for x in (getattr(pr, "labels", None) or ())} and (not to or verify_trusted_p0_hotfix_actor(cfg.repo, pr.number, label=lbl, trusted_logins=tl, fetch_events_fn=evf)[0]): thf.add(pr.number)

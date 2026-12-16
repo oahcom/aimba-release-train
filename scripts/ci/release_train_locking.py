@@ -333,15 +333,40 @@ def _acquire_watchdog_lock(
 def resolve_optional_repo_profile(repo: str, *, profile: Optional[RepoProfile] = None, profiles_dir: Optional[Path] = None) -> Optional[RepoProfile]:
     return profile if profile is not None else next((c for c in load_all_repo_profiles(profiles_dir or DEFAULT_REPO_PROFILES_DIR) if c.repo.lower() == repo.strip().lower()), None)
 
-def _reconcile_main_with_profile(gh: Any, checks: Sequence[str], specs: Optional[Sequence[Tuple[str, int]]], p: Optional[RepoProfile]) -> None:
-    if p is None: gh.reconcile_main_protection(checks, locked=True); return
-    bp = p.branch_protection
+def resolve_repo_trusted_logins(
+    repo: str,
+    explicit_logins: Optional[Sequence[str]] = None,
+    *,
+    profile: Optional[RepoProfile] = None,
+    profiles_dir: Optional[Path] = None,
+) -> frozenset[str]:
+    """Resolve trusted logins from explicit override or defaults + env + repo profile."""
+    try:
+        from scripts.ci.owner_gate_state import resolve_trusted_logins
+    except ImportError:
+        from owner_gate_state import resolve_trusted_logins  # type: ignore[no-redef]
+    if explicit_logins is not None:
+        return resolve_trusted_logins(explicit_logins)
+    trusted = resolve_trusted_logins(None)
+    prof = profile if profile is not None else (
+        resolve_optional_repo_profile(repo, profiles_dir=profiles_dir) if repo and repo.strip() else None
+    )
+    if prof is not None:
+        trusted = trusted | resolve_trusted_logins(prof.review_gate.trusted_logins)
+    return trusted
+
+def _reconcile_main_with_profile(gh: Any, checks: Sequence[str], specs: Optional[Sequence[Tuple[str, int]]], p: Optional[RepoProfile], *, allow_during_cleanup: bool = False) -> None:
     import inspect
-    try: supports_full = "required_linear_history" in inspect.signature(gh.reconcile_main_protection).parameters
-    except (TypeError, ValueError): supports_full = False
+    try: params = inspect.signature(gh.reconcile_main_protection).parameters
+    except (TypeError, ValueError): params = {}
+    has_varkw = any(param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values())
+    cleanup_kw: Dict[str, Any] = {"allow_during_cleanup": True} if (allow_during_cleanup and ("allow_during_cleanup" in params or has_varkw)) else {}
+    if p is None: gh.reconcile_main_protection(checks, locked=True, **cleanup_kw); return
+    bp = p.branch_protection
+    supports_full = "required_linear_history" in params
     if supports_full or specs is not None or not bp.strict_status_checks or not bp.enforce_admins or bp.allow_force_pushes or bp.allow_deletions or bp.required_linear_history or bp.required_conversation_resolution:
-        gh.reconcile_main_protection(checks, locked=bp.lock_main, strict=bp.strict_status_checks, enforce_admins=bp.enforce_admins, allow_force_pushes=bp.allow_force_pushes, allow_deletions=bp.allow_deletions, required_linear_history=bp.required_linear_history, required_conversation_resolution=bp.required_conversation_resolution, check_specs=specs)
-    else: gh.reconcile_main_protection(checks, locked=bp.lock_main)
+        gh.reconcile_main_protection(checks, locked=bp.lock_main, strict=bp.strict_status_checks, enforce_admins=bp.enforce_admins, allow_force_pushes=bp.allow_force_pushes, allow_deletions=bp.allow_deletions, required_linear_history=bp.required_linear_history, required_conversation_resolution=bp.required_conversation_resolution, check_specs=specs, **cleanup_kw)
+    else: gh.reconcile_main_protection(checks, locked=bp.lock_main, **cleanup_kw)
 
 
 def _ensure_branch_locks_impl(
