@@ -534,6 +534,8 @@ def _select_conflict_reconciliation_strategy(
     convergence_ref: Optional[str],
     run_git: Callable[[Sequence[str]], Any],
     reconciled_files: Optional[set[str]],
+    *,
+    require_explicit_supersedes: bool = False,
 ) -> Optional[str]:
     if not unmerged_files:
         return None
@@ -554,6 +556,8 @@ def _select_conflict_reconciliation_strategy(
         for later in later_items
     ):
         return "ours"
+    if require_explicit_supersedes:
+        return None
     if not convergence_ref:
         return None
     if reconciled_files and unmerged_files <= reconciled_files:
@@ -603,6 +607,40 @@ def _apply_conflict_reconciliation(
     return None
 
 
+def _try_reconcile_cherry_pick_conflict(
+    sha: str,
+    unmerged_files: set[str],
+    later_items: Sequence[Mapping[str, Any]],
+    convergence_ref: Optional[str],
+    run_git: Callable[[Sequence[str]], Any],
+    reconciled_files: Optional[set[str]],
+    *,
+    missing_ancestor: bool,
+) -> Optional[str]:
+    """Reconcile a cherry-pick conflict; missing-ancestor conflicts require explicit supersedes -> 'ours'."""
+    # When missing_ancestor is True, only allow reconciliation when a later
+    # verified patch PR explicitly declares aimba-supersedes-commit pointing to
+    # this commit (strategy == "ours"). Because that later patch PR already
+    # passed verify_review_evidence and supersedes this commit's changes,
+    # taking "ours" (skipping the superseded hunks) yields the same final tree
+    # as replaying them without weakening review evidence strength.
+    strategy = _select_conflict_reconciliation_strategy(
+        sha,
+        unmerged_files,
+        later_items,
+        convergence_ref,
+        run_git,
+        reconciled_files,
+        require_explicit_supersedes=missing_ancestor,
+    )
+    if strategy is None or (missing_ancestor and strategy != "ours"):
+        return None
+    reconciled_status = _apply_conflict_reconciliation(sha, unmerged_files, strategy, run_git)
+    if reconciled_status is not None and strategy == "ours" and reconciled_files is not None:
+        reconciled_files.update(unmerged_files)
+    return reconciled_status
+
+
 def _replay_one_commit(
     item: Mapping[str, Any],
     run_git: Callable[[Sequence[str]], Any],
@@ -648,16 +686,18 @@ def _replay_one_commit(
         if (unmerged_ok and unmerged_files)
         else False
     )
-    if unmerged_ok and unmerged_files and not missing_ancestor:
-        strategy = _select_conflict_reconciliation_strategy(
-            sha, unmerged_files, later_items, convergence_ref, run_git, reconciled_files,
+    if unmerged_ok and unmerged_files:
+        reconciled_status = _try_reconcile_cherry_pick_conflict(
+            sha,
+            unmerged_files,
+            later_items,
+            convergence_ref,
+            run_git,
+            reconciled_files,
+            missing_ancestor=missing_ancestor,
         )
-        if strategy is not None:
-            reconciled_status = _apply_conflict_reconciliation(sha, unmerged_files, strategy, run_git)
-            if reconciled_status is not None:
-                if strategy == "ours" and reconciled_files is not None:
-                    reconciled_files.update(unmerged_files)
-                return reconciled_status, None
+        if reconciled_status is not None:
+            return reconciled_status, None
     abort_proc = run_git(["cherry-pick", "--abort"])
     if getattr(abort_proc, "returncode", 1) != 0:
         detail = str(getattr(abort_proc, "stderr", "") or getattr(abort_proc, "stdout", "") or "").strip()
