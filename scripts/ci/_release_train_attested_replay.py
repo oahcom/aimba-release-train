@@ -106,11 +106,12 @@ def _scan_tail_verified(
 
 
 def _is_bare_isolated_record(item: Any) -> bool:
-    """PR-less isolated record with no PR metadata and no failed metadata validation."""
+    """PR-less isolated record positively confirmed as bare by authoritative reverse lookup."""
     if not isinstance(item, Mapping):
         return False
     return (
-        item.get("pr_number") is None
+        item.get("confirmed_bare_commit") is True
+        and item.get("pr_number") is None
         and item.get("pr_meta") is None
         and not item.get("metadata_validation_error")
     )
@@ -132,6 +133,8 @@ def _promote_bare_attested_ancestors(
         return []
     promoted: List[Dict[str, Any]] = []
     for rec in bare_records:
+        if not _is_bare_isolated_record(rec):
+            continue
         commit = rec.get("commit")
         b_sha = str(commit.get("sha") or "").strip() if isinstance(commit, Mapping) else ""
         if not is_hex40(b_sha):

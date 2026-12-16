@@ -126,6 +126,7 @@ class DagBridgeAfterPromotionRealGitTests(unittest.TestCase):
         self.isolated = [{
             "commit": {"sha": self.repo.zero},
             "pr_number": None,
+            "confirmed_bare_commit": True,
             "reason": "commit subject has no (#PR) reference",
         }]
         self.ejected: List[Dict[str, Any]] = [

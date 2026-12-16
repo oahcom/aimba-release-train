@@ -334,7 +334,9 @@ def _record_audit_exception(
 ) -> None:
     if type(exc).__name__ == "UnsupportedGitVersionError":
         raise exc
+    record.pop("confirmed_bare_commit", None)
     record["reason"] = f"audit error: {exc}"
+    record["metadata_validation_error"] = record["reason"]
     unverified.append(record)
 
 
