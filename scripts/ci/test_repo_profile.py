@@ -170,3 +170,20 @@ def test_rejects_watchdog_state_collision_and_empty_inline_checks(tmp_path: Path
         with pytest.raises(RepoProfileError, match="required_ci.checks"): validate_repo_profile_dict(b)
     ok = _sample("oahcom/repo-off", enabled=False); ok["branch_protection"]["lock_main"], ok["required_ci"]["checks"] = False, []
     assert validate_repo_profile_dict(ok).required_ci.checks == ()
+
+
+@pytest.mark.parametrize(
+    ("mutator", "pattern"),
+    [
+        (lambda d: d["review_gate"].__setitem__("provider", "owner_gate_and_review_evidence"), "provider='gemini_receipts'"),
+        (lambda d: d["review_gate"].__setitem__("clean_review_rounds", 0), "clean_review_rounds >= 1"),
+        (lambda d: d["review_gate"].__setitem__("reviews_per_round", 0), "reviews_per_round >= 1"),
+        (lambda d: d["review_gate"].__setitem__("require_review_evidence", False), "require_review_evidence=true"),
+        (lambda d: d["merge_strategy"].__setitem__("require_linked_issue", True), "require_linked_issue=true"),
+    ],
+)
+def test_single_pr_squash_fail_closed_schema_invariants(mutator: Any, pattern: str) -> None:
+    payload = _sample("oahcom/squash-fail-closed", enabled=True)
+    mutator(payload)
+    with pytest.raises(RepoProfileError, match=pattern):
+        validate_repo_profile_dict(payload)

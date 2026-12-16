@@ -41,7 +41,9 @@ from release_train_selection import BLOCKING_LABELS, sort_prs_with_p0_hotfix
 from repo_profile import (
     DEFAULT_REPO_PROFILES_DIR,
     FORBIDDEN_AUTO_MERGE_REPOS,
+    RepoProfileError,
     get_repo_profile,
+    validate_single_pr_squash_profile,
 )
 
 _HEX40 = re.compile(r"^[0-9a-fA-F]{40}$")
@@ -184,8 +186,8 @@ def _verify_receipts(
     verify_fn: Any,
 ) -> tuple[bool, str]:
     rounds, per_round = needed if isinstance(needed, tuple) else (needed, 1)
-    if rounds <= 0 or per_round <= 0:
-        return True, "ok"
+    if rounds < 1 or per_round < 1:
+        return False, f"invalid_review_threshold:{rounds}x{per_round}"
     if not session_db or not Path(session_db).is_file():
         return False, "session_db_missing"
     db_path = Path(session_db)
@@ -287,19 +289,19 @@ def _check_gates(
     session_db: Optional[str],
     verify_fn: Any,
 ) -> tuple[bool, str]:
+    validate_single_pr_squash_profile(prof, enforce_active_review_gate=True)
     rg = prof.review_gate
-    if rg.provider == "gemini_receipts" and rg.require_review_evidence:
-        ok_rec, rec_reason = _verify_receipts(
-            repo,
-            pr.number,
-            pr.head_sha,
-            (rg.clean_review_rounds, rg.reviews_per_round),
-            session_db,
-            rg.gemini_hmac_key_path,
-            verify_fn,
-        )
-        if not ok_rec:
-            return False, rec_reason
+    ok_rec, rec_reason = _verify_receipts(
+        repo,
+        pr.number,
+        pr.head_sha,
+        (rg.clean_review_rounds, rg.reviews_per_round),
+        session_db,
+        rg.gemini_hmac_key_path,
+        verify_fn,
+    )
+    if not ok_rec:
+        return False, rec_reason
 
     ok_ci, ci_bad = _eval_checks(gh.get_check_runs(pr.head_sha), prof.required_ci.checks)
     if not ok_ci:
@@ -425,10 +427,10 @@ def run_single_pr_squash(
         raise RuntimeError(f"profile.enabled is false for {prof.repo}")
     if prof.merge_strategy.mode != "single_pr_squash":
         raise RuntimeError(f"mode is {prof.merge_strategy.mode!r} for {prof.repo}")
-    if prof.required_ci.source != "inline_checks" or not prof.required_ci.checks:
-        raise RuntimeError(
-            f"single_pr_squash requires required_ci.source='inline_checks' with non-empty checks for {prof.repo}"
-        )
+    try:
+        validate_single_pr_squash_profile(prof, enforce_active_review_gate=True)
+    except RepoProfileError as exc:
+        raise RuntimeError(str(exc)) from exc
 
     cb = circuit_breaker_path or prof.post_merge_deploy.circuit_breaker_path
     if cb and os.path.lexists(cb):
