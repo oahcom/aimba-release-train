@@ -33,6 +33,8 @@ class ReleaseApprovalContractV2TestCase(unittest.TestCase):
             "G": "owner-session-v2.md",
             "H": "owner-session-v2.md",
             "I": "owner-session-v3.md",
+            "J": "owner-session-v2.md",
+            "K": "owner-session-v2.md",
         }
         self.assertEqual(
             self.config.get("global_contract_path"),
@@ -282,11 +284,14 @@ class ReleaseApprovalContractV2TestCase(unittest.TestCase):
 
         for oid in ("J", "K"):
             prompt_path = REPO_ROOT / self.config["owners"][oid]["prompt_path"]
+            self.assertTrue(prompt_path.name == "owner-session-v2.md", f"Owner {oid}: {prompt_path}")
             content = prompt_path.read_text(encoding="utf-8")
             self.assertIn("release-owners.json", content)
-            self.assertIn("Owner A–K", content)
-            self.assertIn("AIMBA_RELEASE_APPROVAL:", content)
-            self.assertIn("owners/README.md", content)
+            self.assertIn(f"owners.{oid}.prompt_path", content)
+            self.assertIn('output_contract: "AIMBA_RELEASE_APPROVAL"', content)
+            self.assertIn("Stage 1 AIMBA_RELEASE_APPROVAL", content)
+            self.assertIn("本 v2 提示词已在 AIMBA 仓库中就绪", content)
+            self.assertFalse(ra._contains_release_approval_ban(content))
 
             rendered = ra.build_owner_review_prompt(
                 REPO_ROOT,
@@ -303,6 +308,8 @@ class ReleaseApprovalContractV2TestCase(unittest.TestCase):
             )
             self.assertIn("Owner A–K", rendered)
             self.assertIn("严禁以“非 A–I 注册审批者”为由拒签", rendered)
+            self.assertIn(f"owners.{oid}.prompt_path", rendered)
+            self.assertIn("本 v2 提示词已在 AIMBA 仓库中就绪", rendered)
             self.assertIn(f"owner: {oid}", rendered)
             self.assertIn(f"release_sha: {SHA}", rendered)
 
@@ -428,6 +435,8 @@ class ReleaseApprovalContractV2TestCase(unittest.TestCase):
                 self.assertNotIn("### 变更文件（`main..release/2026-12-14`）", prompt)
                 self.assertIn("Owner A–K", prompt)
                 self.assertIn("严禁以“非 A–I 注册审批者”为由拒签", prompt)
+                self.assertIn("本 v2 提示词已在 AIMBA 仓库中就绪", prompt)
+                self.assertIn("### 核心不变量与高危检查点", prompt)
                 self.assertIsNotNone(entry["prompt_core_spec_sha256"])
                 self.assertEqual(
                     owner_state._extract_domain_scope_binding(prompt),
@@ -507,7 +516,10 @@ class ReleaseApprovalContractV2TestCase(unittest.TestCase):
                 self.assertNotIn("A–I 主理人审批", prompt)
                 self.assertFalse(ra._contains_release_approval_ban(prompt), f"Owner {oid} still has ban clause")
                 self.assertIn("Owner A–K", prompt)
-                self.assertIn("正式审批授权", prompt)
+                self.assertIn("严禁以“非 A–I 注册审批者”为由拒签", prompt)
+                self.assertIn("本 v2 提示词已在 AIMBA 仓库中就绪", prompt)
+                self.assertIn(f"owners.{oid}.prompt_path", prompt)
+                self.assertIn("### 核心不变量与高危检查点", prompt)
 
             # Fail-Closed: if control-plane root also contains a banned prompt, must raise ValueError
             with tempfile.TemporaryDirectory() as bad_cp_td:
