@@ -19,13 +19,13 @@ sys.modules.setdefault("scripts.ci.release_train_convergence_runner", sys.module
 
 try:
     from scripts.ci._release_train_convergence_git import (
-        _JSON_BLOCK_RE, _build_convergence_pr_texts, _default_run_git, _isolated_worktree,
+        _JSON_BLOCK_RE, WorktreeCleanupError, _build_convergence_pr_texts, _default_run_git, _isolated_worktree,
         _prepare_revert_commit, _read_unmerged_files, build_convergence_prompt,
         call_convergence_ai_cmd, default_gemini_conflict_resolver, parse_ai_convergence_decision,
     )
     from scripts.ci._release_train_convergence_state import (
         _DEFAULT_STATE_FILENAME, ConvergenceStateError, _load_attempt_state, _locked_attempt_state,
-        _record_attempt, _save_attempt_state_atomic, default_escalate_convergence,
+        _norm_sha_key, _record_attempt, _save_attempt_state_atomic, default_escalate_convergence,
         default_has_inflight_pr, default_open_convergence_pr,
     )
     from scripts.ci.release_train_convergence import (
@@ -37,13 +37,13 @@ try:
     )
 except ImportError:  # pragma: no cover
     from _release_train_convergence_git import (  # type: ignore[no-redef]
-        _JSON_BLOCK_RE, _build_convergence_pr_texts, _default_run_git, _isolated_worktree,
+        _JSON_BLOCK_RE, WorktreeCleanupError, _build_convergence_pr_texts, _default_run_git, _isolated_worktree,
         _prepare_revert_commit, _read_unmerged_files, build_convergence_prompt,
         call_convergence_ai_cmd, default_gemini_conflict_resolver, parse_ai_convergence_decision,
     )
     from _release_train_convergence_state import (  # type: ignore[no-redef]
         _DEFAULT_STATE_FILENAME, ConvergenceStateError, _load_attempt_state, _locked_attempt_state,
-        _record_attempt, _save_attempt_state_atomic, default_escalate_convergence,
+        _norm_sha_key, _record_attempt, _save_attempt_state_atomic, default_escalate_convergence,
         default_has_inflight_pr, default_open_convergence_pr,
     )
     from release_train_convergence import (  # type: ignore[no-redef]
@@ -117,36 +117,51 @@ def _execute_in_worktree(
     state_path: Optional[Path], cleanup_branch: bool,
 ) -> ConvergenceExecutionResult:
     wt_branch = branch_name if cleanup_branch else ""
-    with _isolated_worktree(repo_dir, eff_base, git_fn, branch_name=wt_branch) as (wt_dir, wt_err):
-        if wt_dir is None:
-            _record_attempt(state_path, decision.target_sha, status="failed")
-            return _make_result(decision, status="failed", branch_name=branch_name, reason=wt_err)
-        co = git_fn(wt_dir, ["checkout", "-B", branch_name])
-        if co.returncode != 0:
-            _record_attempt(state_path, decision.target_sha, status="failed")
-            return _make_result(decision, status="failed", branch_name=branch_name, reason=f"checkout_failed: {co.stderr.strip()}")
-        conflict_resolved = False
-        if decision.action == "revert":
-            rev_ok, conflict_resolved, rev_detail = _prepare_revert_commit(
-                decision, repo_dir=wt_dir, target_subject=target_subject,
-                git_fn=git_fn, conflict_resolver_fn=conflict_resolver_fn,
-            )
-            if not rev_ok:
-                return _run_escalation(
-                    decision, escalate_fn=escalate_fn, state_path=state_path,
-                    reason=rev_detail, action="revert", branch_name=branch_name, error_prefix=rev_detail,
+    conflict_resolved = False
+    pr_url = ""
+    attempt_recorded = False
+    try:
+        with _isolated_worktree(repo_dir, eff_base, git_fn, branch_name=wt_branch) as (wt_dir, wt_err):
+            if wt_dir is None:
+                _record_attempt(state_path, decision.target_sha, status="failed")
+                attempt_recorded = True
+                return _make_result(decision, status="failed", branch_name=branch_name, reason=wt_err)
+            co = git_fn(wt_dir, ["checkout", "-B", branch_name])
+            if co.returncode != 0:
+                _record_attempt(state_path, decision.target_sha, status="failed")
+                attempt_recorded = True
+                return _make_result(decision, status="failed", branch_name=branch_name, reason=f"checkout_failed: {co.stderr.strip()}")
+            if decision.action == "revert":
+                rev_ok, conflict_resolved, rev_detail = _prepare_revert_commit(
+                    decision, repo_dir=wt_dir, target_subject=target_subject,
+                    git_fn=git_fn, conflict_resolver_fn=conflict_resolver_fn,
                 )
-        title, commit_msg, pr_body = _build_convergence_pr_texts(decision, target_subject=target_subject)
-        commit_args = ["commit", "--allow-empty", "-m", commit_msg] if decision.action == "attest" else ["commit", "-m", commit_msg]
-        cm = git_fn(wt_dir, commit_args)
-        if cm.returncode != 0:
-            _record_attempt(state_path, decision.target_sha, status="failed")
-            return _make_result(decision, status="failed", branch_name=branch_name, reason=f"commit_failed: {cm.stderr.strip()}")
-        try:
-            pr_url = open_pr_fn(repo, release_branch, branch_name, title, pr_body, wt_dir) if open_pr_fn is not None else ""
-        except Exception as exc:
-            _record_attempt(state_path, decision.target_sha, status="failed")
-            return _make_result(decision, status="failed", branch_name=branch_name, reason=f"open_pr_failed: {exc}")
+                if not rev_ok:
+                    attempt_recorded = True
+                    return _run_escalation(
+                        decision, escalate_fn=escalate_fn, state_path=state_path,
+                        reason=rev_detail, action="revert", branch_name=branch_name, error_prefix=rev_detail,
+                    )
+            title, commit_msg, pr_body = _build_convergence_pr_texts(decision, target_subject=target_subject)
+            commit_args = ["commit", "--allow-empty", "-m", commit_msg] if decision.action == "attest" else ["commit", "-m", commit_msg]
+            cm = git_fn(wt_dir, commit_args)
+            if cm.returncode != 0:
+                _record_attempt(state_path, decision.target_sha, status="failed")
+                attempt_recorded = True
+                return _make_result(decision, status="failed", branch_name=branch_name, reason=f"commit_failed: {cm.stderr.strip()}")
+            try:
+                pr_url = open_pr_fn(repo, release_branch, branch_name, title, pr_body, wt_dir) if open_pr_fn is not None else ""
+            except Exception as exc:
+                _record_attempt(state_path, decision.target_sha, status="failed")
+                attempt_recorded = True
+                return _make_result(decision, status="failed", branch_name=branch_name, reason=f"open_pr_failed: {exc}")
+    except WorktreeCleanupError as exc:
+        if not attempt_recorded:
+            _record_attempt(state_path, decision.target_sha, status="failed", pr_url=pr_url)
+        return _make_result(
+            decision, status="failed", pr_url=pr_url, branch_name=branch_name,
+            reason=f"worktree_cleanup_failed: {exc}", conflict_resolved_by_ai=conflict_resolved,
+        )
     _record_attempt(state_path, decision.target_sha, status="pr_created", pr_url=pr_url)
     return _make_result(
         decision, status="pr_created", pr_url=pr_url, branch_name=branch_name,
@@ -181,7 +196,7 @@ def execute_convergence_action(
             state_data = _load_attempt_state(state_path)
         except ConvergenceStateError as exc:
             return _make_result(decision, status="skipped_guardrail", reason=str(exc))
-        prev_entry = state_data.get(str(decision.target_sha or "").strip().lower()) or {}
+        prev_entry = state_data.get(_norm_sha_key(decision.target_sha)) or {}
         if decision.action == "escalate" and prev_entry.get("last_status") == "escalated":
             return _make_result(decision, status="skipped_guardrail", action="escalate", reason="already_escalated")
         eff_has_inflight = bool(has_inflight_pr) or (
@@ -199,7 +214,7 @@ def execute_convergence_action(
             )
         return _execute_in_worktree(
             decision, repo=repo, release_branch=release_branch, repo_dir=repo_dir,
-            branch_name=f"chore/converge-{decision.action}-{decision.target_sha[:10]}",
+            branch_name=f"chore/converge-{decision.action}-{_norm_sha_key(decision.target_sha)[:10]}",
             eff_base=base_ref or f"origin/{release_branch}", target_subject=target_subject,
             git_fn=git_fn, open_pr_fn=open_pr_fn, escalate_fn=escalate_fn,
             conflict_resolver_fn=conflict_resolver_fn, state_path=state_path, cleanup_branch=cleanup_branch,
@@ -232,7 +247,7 @@ def _precheck_ancestor_guardrails(
             status="skipped_guardrail", action="escalate", target_sha=ancestor.sha,
             target_pr=ancestor.pr_number, reason=str(exc),
         )
-    prev_entry = pre_state.get(str(ancestor.sha or "").strip().lower()) or {}
+    prev_entry = pre_state.get(_norm_sha_key(ancestor.sha)) or {}
     pre_reason = ""
     if prev_entry.get("last_status") == "escalated":
         pre_reason = "already_escalated"

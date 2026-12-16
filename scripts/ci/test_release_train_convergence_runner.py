@@ -1584,6 +1584,142 @@ class ConvergenceRunnerTests(unittest.TestCase):
             self.assertEqual(res.status, "skipped_guardrail")
             self.assertEqual(res.reason, "already_escalated")
 
+    def test_32_worktree_cleanup_fault_injection_fail_closed_and_retry_recovery(self) -> None:
+        import json
+        import shutil
+        from scripts.ci._release_train_convergence_git import _default_run_git
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = _TestRepo(root)
+            sha_a = repo.commit("fault.txt", "v1\n", "feat: fault test (#9101)")
+            dec = ConvergenceDecision(
+                action="attest", target_sha=sha_a, target_pr=9101,
+                reason="valid commit", attested_commits=(sha_a,),
+            )
+            state_path = root / "fault_state.json"
+
+            # Case A: `worktree remove --force` fails -> fallback rmtree + prune + branch -D recovers cleanly
+            recorded_cmds: List[Tuple[str, ...]] = []
+            created_wt_dirs: List[str] = []
+
+            def _recoverable_fault_git(rdir: str, args: Sequence[str]) -> subprocess.CompletedProcess[str]:
+                recorded_cmds.append(tuple(args))
+                if len(args) >= 4 and args[0] == "worktree" and args[1] == "add":
+                    created_wt_dirs.append(str(args[3]))
+                if len(args) >= 3 and args[0] == "worktree" and args[1] == "remove":
+                    return subprocess.CompletedProcess(["git", *args], 1, "", "simulated worktree lock")
+                return _default_run_git(rdir, args)
+
+            res_rec = execute_convergence_action(
+                dec, repo="oahcom/aimba-release-train", release_branch="main",
+                repo_dir=str(root), base_ref="HEAD", git_fn=_recoverable_fault_git,
+                open_pr_fn=lambda *_a: "https://example.invalid/pr/9101",
+                state_path=state_path, max_attempts=4, cleanup_branch=True,
+            )
+            self.assertEqual(res_rec.status, "pr_created", res_rec.reason)
+            self.assertTrue(any(c[:2] == ("worktree", "prune") for c in recorded_cmds))
+            self.assertTrue(created_wt_dirs)
+            self.assertFalse(Path(created_wt_dirs[-1]).exists())
+            self.assertEqual(_git(root, "branch", "--list", res_rec.branch_name).strip(), "")
+            wt_list = _git(root, "worktree", "list", "--porcelain")
+            self.assertNotIn(Path(created_wt_dirs[-1]).name, wt_list)
+
+            # Case B: Both `worktree remove` and `worktree prune` fail -> Fail-Closed, never silent success
+            def _hard_fail_git(rdir: str, args: Sequence[str]) -> subprocess.CompletedProcess[str]:
+                if len(args) >= 2 and args[0] == "worktree" and args[1] in ("remove", "prune"):
+                    return subprocess.CompletedProcess(["git", *args], 1, "", f"simulated {args[1]} failure")
+                return _default_run_git(rdir, args)
+
+            res_fail = execute_convergence_action(
+                dec, repo="oahcom/aimba-release-train", release_branch="main",
+                repo_dir=str(root), base_ref="HEAD", git_fn=_hard_fail_git,
+                open_pr_fn=lambda *_a: "https://example.invalid/pr/9102",
+                state_path=state_path, max_attempts=4, cleanup_branch=True,
+            )
+            self.assertEqual(res_fail.status, "failed")
+            self.assertIn("worktree_cleanup_failed", res_fail.reason)
+            disk_state = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(disk_state[sha_a]["last_status"], "failed")
+
+            # Next retry with real git on same target_sha self-heals via entry prune and succeeds
+            res_retry = execute_convergence_action(
+                dec, repo="oahcom/aimba-release-train", release_branch="main",
+                repo_dir=str(root), base_ref="HEAD",
+                open_pr_fn=lambda *_a: "https://example.invalid/pr/9103",
+                state_path=state_path, max_attempts=4, cleanup_branch=True,
+            )
+            self.assertEqual(res_retry.status, "pr_created", res_retry.reason)
+            self.assertEqual(_git(root, "branch", "--list", res_retry.branch_name).strip(), "")
+
+            # Case C: Simulate SIGKILL crash leaving dangling .git/worktrees metadata locking the branch
+            expected_branch = f"chore/converge-attest-{sha_a[:10]}"
+            stale_wt = root / "stale_crashed_wt"
+            _git(root, "worktree", "add", "-b", expected_branch, str(stale_wt), "HEAD")
+            shutil.rmtree(stale_wt)
+            locked_del = subprocess.run(
+                ["git", "branch", "-D", expected_branch], cwd=root, capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(locked_del.returncode, 0)
+            res_healed = execute_convergence_action(
+                dec, repo="oahcom/aimba-release-train", release_branch="main",
+                repo_dir=str(root), base_ref="HEAD",
+                open_pr_fn=lambda *_a: "https://example.invalid/pr/9104",
+                state_path=state_path, max_attempts=5, cleanup_branch=True,
+            )
+            self.assertEqual(res_healed.status, "pr_created", res_healed.reason)
+            self.assertEqual(_git(root, "branch", "--list", expected_branch).strip(), "")
+
+    def test_33_sha_case_normalization_and_state_dir_fsync(self) -> None:
+        import errno
+        import json
+        import os
+        from unittest import mock
+        from scripts.ci import _release_train_convergence_state as conv_state
+
+        sha_lower = "abcdef0123456789abcdef0123456789abcdef01"
+        sha_upper_padded = f"  {sha_lower.upper()}  "
+        gh_resp = subprocess.CompletedProcess(
+            ["gh", "pr", "list"], 0,
+            json.dumps([{"number": 42, "headRefName": f"chore/converge-attest-{sha_lower[:10]}"}]),
+            "",
+        )
+        with mock.patch.object(conv_state.subprocess, "run", return_value=gh_resp) as mock_run:
+            self.assertTrue(default_has_inflight_pr("oahcom/aimba-release-train", sha_upper_padded))
+        self.assertIn(sha_lower[:10], mock_run.call_args.args[0])
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = _TestRepo(root)
+            real_sha = repo.commit("norm.txt", "n\n", "feat: norm (#9201)")
+            dec_upper = ConvergenceDecision(
+                action="attest", target_sha=f"  {real_sha.upper()}  ", target_pr=9201,
+                reason="valid", attested_commits=(real_sha,),
+            )
+            res = execute_convergence_action(
+                dec_upper, repo="oahcom/aimba-release-train", release_branch="main",
+                repo_dir=str(root), base_ref="HEAD",
+                open_pr_fn=lambda *_a: "https://example.invalid/pr/9201",
+                state_path=root / "norm_state.json", cleanup_branch=True,
+            )
+            self.assertEqual(res.status, "pr_created", res.reason)
+            self.assertEqual(res.branch_name, f"chore/converge-attest-{real_sha[:10]}")
+
+            # Parent directory fsync tolerates EINVAL without failing atomic state save
+            real_fsync = os.fsync
+            fsync_calls: List[int] = []
+
+            def _fsync_spy(fd: int) -> None:
+                fsync_calls.append(fd)
+                if len(fsync_calls) >= 2:
+                    raise OSError(errno.EINVAL, "Invalid argument")
+                real_fsync(fd)
+
+            with mock.patch.object(conv_state.os, "fsync", side_effect=_fsync_spy):
+                conv_state._save_attempt_state_atomic(root / "fsync_state.json", {real_sha: {"attempts": 1}})
+            self.assertGreaterEqual(len(fsync_calls), 2)
+            self.assertTrue((root / "fsync_state.json").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

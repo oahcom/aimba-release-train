@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import re
 import shlex
 import shutil
@@ -126,6 +127,28 @@ def _prepare_revert_commit(
     return True, True, detail or "resolved_by_ai"
 
 
+class WorktreeCleanupError(RuntimeError):
+    """Raised Fail-Closed when isolated worktree or branch cleanup fails."""
+
+
+def _is_worktree_registered(
+    repo_dir: str,
+    wt_dir: str,
+    git_fn: Callable[[str, Sequence[str]], subprocess.CompletedProcess[str]],
+) -> Tuple[bool, str]:
+    proc = git_fn(repo_dir, ["worktree", "list", "--porcelain"])
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or f"rc={proc.returncode}").strip()
+        return True, f"worktree_list_failed: {err}"
+    targets = {os.path.normpath(wt_dir), os.path.normpath(str(Path(wt_dir).resolve()))}
+    for line in proc.stdout.splitlines():
+        if line.startswith("worktree "):
+            listed = line[len("worktree "):].strip()
+            if os.path.normpath(listed) in targets:
+                return True, f"dangling_worktree_metadata({wt_dir})"
+    return False, ""
+
+
 @contextlib.contextmanager
 def _isolated_worktree(
     repo_dir: str,
@@ -134,6 +157,7 @@ def _isolated_worktree(
     branch_name: str = "",
 ) -> Iterator[Tuple[Optional[str], str]]:
     """Create a detached temporary git worktree so caller's `repo_dir` is never mutated."""
+    git_fn(repo_dir, ["worktree", "prune", "--expire=now"])
     wt_dir = tempfile.mkdtemp(prefix="art_conv_wt_")
     add = git_fn(repo_dir, ["worktree", "add", "--detach", wt_dir, base_ref])
     if add.returncode != 0:
@@ -143,10 +167,41 @@ def _isolated_worktree(
     try:
         yield wt_dir, ""
     finally:
-        git_fn(repo_dir, ["worktree", "remove", "--force", wt_dir])
+        cleanup_errors: List[str] = []
+        rm = git_fn(repo_dir, ["worktree", "remove", "--force", wt_dir])
+        if rm.returncode != 0:
+            rm_err = (rm.stderr or rm.stdout or f"rc={rm.returncode}").strip()
+            if Path(wt_dir).exists():
+                try:
+                    shutil.rmtree(wt_dir)
+                except OSError as exc:
+                    cleanup_errors.append(f"rmtree_failed({wt_dir}): {exc}")
+            prune = git_fn(repo_dir, ["worktree", "prune", "--expire=now"])
+            if prune.returncode != 0:
+                prune_err = (prune.stderr or prune.stdout or f"rc={prune.returncode}").strip()
+                cleanup_errors.append(f"worktree_prune_failed: {prune_err}")
+            if Path(wt_dir).exists():
+                cleanup_errors.append(f"worktree_dir_still_exists({wt_dir}): {rm_err}")
+            still_reg, reg_err = _is_worktree_registered(repo_dir, wt_dir, git_fn)
+            if still_reg:
+                cleanup_errors.append(reg_err or f"dangling_worktree_metadata({wt_dir}): {rm_err}")
+        elif Path(wt_dir).exists():
+            try:
+                shutil.rmtree(wt_dir)
+            except OSError as exc:
+                cleanup_errors.append(f"residual_rmtree_failed({wt_dir}): {exc}")
         if branch_name:
-            git_fn(repo_dir, ["branch", "-D", branch_name])
-        shutil.rmtree(wt_dir, ignore_errors=True)
+            ref_check = git_fn(repo_dir, ["show-ref", "--verify", "--quiet", f"refs/heads/{branch_name}"])
+            if ref_check.returncode == 0:
+                bd = git_fn(repo_dir, ["branch", "-D", branch_name])
+                if bd.returncode != 0:
+                    bd_err = (bd.stderr or bd.stdout or f"rc={bd.returncode}").strip()
+                    cleanup_errors.append(f"branch_delete_failed({branch_name}): {bd_err}")
+            elif ref_check.returncode != 1:
+                ref_err = (ref_check.stderr or ref_check.stdout or f"rc={ref_check.returncode}").strip()
+                cleanup_errors.append(f"branch_ref_check_failed({branch_name}): {ref_err}")
+        if cleanup_errors:
+            raise WorktreeCleanupError("; ".join(cleanup_errors))
 
 
 def _build_convergence_pr_texts(

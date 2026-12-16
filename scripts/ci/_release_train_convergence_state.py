@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import fcntl
 import json
 import os
@@ -87,6 +88,23 @@ def _locked_attempt_state(state_path: Optional[Path]) -> Iterator[None]:
             fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
 
 
+def _fsync_directory(dir_path: Path) -> None:
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    try:
+        dir_fd = os.open(str(dir_path), flags)
+    except OSError as exc:
+        if exc.errno in (errno.EINVAL, errno.EBADF, errno.EACCES):
+            return
+        raise
+    try:
+        os.fsync(dir_fd)
+    except OSError as exc:
+        if exc.errno not in (errno.EINVAL, errno.EBADF, errno.EACCES):
+            raise
+    finally:
+        os.close(dir_fd)
+
+
 def _save_attempt_state_atomic(state_path: Optional[Path], data: Mapping[str, Any]) -> None:
     if state_path is None:
         return
@@ -105,6 +123,7 @@ def _save_attempt_state_atomic(state_path: Optional[Path], data: Mapping[str, An
         except OSError:
             pass
         raise
+    _fsync_directory(state_path.parent)
 
 
 def _record_attempt(
@@ -125,7 +144,7 @@ def _record_attempt(
 
 def default_has_inflight_pr(repo: str, target_sha: str) -> bool:
     """Check GitHub for an open convergence PR for `target_sha`; Fail-Closed (True) on query error."""
-    short_sha = str(target_sha or "").strip()[:10]
+    short_sha = _norm_sha_key(target_sha)[:10]
     if not short_sha:
         return True
     try:
@@ -152,7 +171,7 @@ def default_has_inflight_pr(repo: str, target_sha: str) -> bool:
         return True
     for item in items:
         if isinstance(item, Mapping):
-            head = str(item.get("headRefName") or "")
+            head = str(item.get("headRefName") or "").strip().lower()
             if head.startswith("chore/converge-") and short_sha in head:
                 return True
     return False
