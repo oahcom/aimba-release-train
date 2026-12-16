@@ -354,7 +354,7 @@ class RetroactiveAttestationUnitAndGitTests(unittest.TestCase):
         staging = self.repo.today.replace("release/", "release-staging/", 1)
 
         with (
-            mock.patch("release_train_integration_evidence.verify_rebased_review_evidence", return_value=(True, "ok", "exact")),
+            mock.patch("release_train_evidence.verify_rebased_review_evidence", return_value=(True, "ok", "exact")),
             mock.patch("scripts.ci._release_train_integration_sync.replay_verified_commits", side_effect=AssertionError("must not degrade to cherry-pick replay")) as replay_spy,
         ):
             base_sha, prs = audit_and_replay_integration_branch(
@@ -407,7 +407,7 @@ class RetroactiveAttestationUnitAndGitTests(unittest.TestCase):
         gh = _LocalGH(self.repo.work, pr_meta)
         staging = self.repo.today.replace("release/", "release-staging/", 1)
 
-        with mock.patch("release_train_integration_evidence.verify_rebased_review_evidence", return_value=(True, "ok", "exact")):
+        with mock.patch("release_train_evidence.verify_rebased_review_evidence", return_value=(True, "ok", "exact")):
             base_sha, prs = audit_and_replay_integration_branch(
                 gh, "oahcom/AiMemoryBrainArchitecture", str(self.repo.work), main2,
                 self.repo.today, staging, ("rt-gates",), timeout_per_pr=60,
@@ -442,7 +442,7 @@ class RetroactiveAttestationUnitAndGitTests(unittest.TestCase):
         gh = _LocalGH(self.repo.work, pr_meta)
         staging = self.repo.today.replace("release/", "release-staging/", 1)
 
-        with mock.patch("release_train_integration_evidence.verify_rebased_review_evidence", return_value=(True, "ok", "exact")):
+        with mock.patch("release_train_evidence.verify_rebased_review_evidence", return_value=(True, "ok", "exact")):
             base_sha, prs = audit_and_replay_integration_branch(
                 gh, "oahcom/AiMemoryBrainArchitecture", str(self.repo.work), self.repo.main_sha,
                 self.repo.today, staging, ("rt-gates",), timeout_per_pr=60,
@@ -583,7 +583,7 @@ class RetroactiveAttestationUnitAndGitTests(unittest.TestCase):
         gh = _LocalGH(self.repo.work, pr_meta)
         staging = self.repo.today.replace("release/", "release-staging/", 1)
         ejected_list: List[Dict[str, Any]] = []
-        with mock.patch("release_train_integration_evidence.verify_rebased_review_evidence", return_value=(True, "ok", "exact")):
+        with mock.patch("release_train_evidence.verify_rebased_review_evidence", return_value=(True, "ok", "exact")):
             base_sha, prs = audit_and_replay_integration_branch(
                 gh, "oahcom/AiMemoryBrainArchitecture", str(self.repo.work), self.repo.main_sha,
                 self.repo.today, staging, ("rt-gates",), timeout_per_pr=60,
@@ -698,7 +698,7 @@ class PartialBatchTailAttestationTests(unittest.TestCase):
         staging = self.repo.today.replace("release/", "release-staging/", 1)
         batch_state: Dict[str, Any] = {}
 
-        with mock.patch("release_train_integration_evidence.verify_rebased_review_evidence", return_value=(True, "ok", "exact")):
+        with mock.patch("release_train_evidence.verify_rebased_review_evidence", return_value=(True, "ok", "exact")):
             base_sha, prs = audit_and_replay_integration_branch(
                 gh, "oahcom/AiMemoryBrainArchitecture", str(self.repo.work), self.repo.main_sha,
                 self.repo.today, staging, ("rt-gates",), timeout_per_pr=60,
@@ -760,7 +760,7 @@ class PartialBatchTailAttestationTests(unittest.TestCase):
             return True, "ok", "exact"
 
         # Case 1: Tail attestor PR #814 fails verify_evidence -> Fail-Closed rejected.
-        with mock.patch("release_train_integration_evidence.verify_rebased_review_evidence", side_effect=_verify_reject_810_and_814):
+        with mock.patch("release_train_evidence.verify_rebased_review_evidence", side_effect=_verify_reject_810_and_814):
             with self.assertRaises(IntegrationAuditBlockedError) as ctx1:
                 audit_and_replay_integration_branch(
                     gh1, "oahcom/AiMemoryBrainArchitecture", str(self.repo.work), self.repo.main_sha,
@@ -792,7 +792,7 @@ class PartialBatchTailAttestationTests(unittest.TestCase):
                 return False, "missing AIMBA_REVIEW_EVIDENCE", ""
             return True, "ok", "exact"
 
-        with mock.patch("release_train_integration_evidence.verify_rebased_review_evidence", side_effect=_verify_reject_810_only):
+        with mock.patch("release_train_evidence.verify_rebased_review_evidence", side_effect=_verify_reject_810_only):
             with self.assertRaises(IntegrationAuditBlockedError) as ctx2:
                 audit_and_replay_integration_branch(
                     gh2, "oahcom/AiMemoryBrainArchitecture", str(self.repo.work), self.repo.main_sha,

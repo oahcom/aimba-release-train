@@ -519,7 +519,7 @@ class ReleaseTrainTests(unittest.TestCase):
                     f"session_id: {sid}\nverdict: {verdict}\nrejected_prs: {rej}\nsummary: Storage transaction and rollback invariants verified.\n"
                 )
 
-            import scripts.ci.release_approval as ra_mod
+            import scripts.ci.pr_owner_gate as ra_mod
             owners_cfg_test = ra_mod.load_release_owners_from_git(work, main_sha)
             # Pin release calendar inputs so the adversarial scenarios are independent
             # of runner timezone, wall clock, and midnight boundaries.

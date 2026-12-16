@@ -57,7 +57,7 @@ from gh_transient_retry import (
     enrich_pr_with_rest_fallback, is_not_found_error, resolve_pr_number_by_commit_sha,
     run_git_clone_with_retry, run_with_transient_retry,
 )
-import release_approval as ra
+import owner_verdict as ra
 from release_train_evidence import (
     DEFAULT_SESSION_DB, HEX_SHA_RE, REVIEW_EVIDENCE_RE, UUID_SESSION_RE,
     _GLOBAL_CONFLICT_RE, _HTML_TAG_RE, _LEADING_VERDICT_TOKEN_RE, _NARRATIVE_CONFLICT_RE,
@@ -92,7 +92,7 @@ from release_train_locking import (
     _tx_checkpoint_path, _write_lock_metadata, _write_tx_checkpoint,
     execute_phase2_promotion_with_toctou, recover_phase2_checkpoint, resolve_optional_repo_profile,
 )
-from release_train_owner_gate import (
+from pr_owner_gate import (
     delete_staging_with_lease, push_staging_with_lease,
     run_owner_approval_gate, run_staging_integration_batches,
 )

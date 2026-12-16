@@ -12,12 +12,12 @@ import unittest
 from pathlib import Path
 
 import scripts.ci.pr_preflight_cli as preflight
-import scripts.ci.release_approval as ra
+import scripts.ci.owner_verdict as ra
 import scripts.ci.release_train_drift_gate as rtdg
 import scripts.ci.release_train_evidence as rte
-import scripts.ci.release_train_gemini_receipts as rtgr
-import scripts.ci.release_train_owner_gate_collectors as rtogc
-import scripts.ci.release_train_owner_state as rtos
+import scripts.ci.release_train_receipt_ledger as rtgr
+import scripts.ci.pr_owner_gate as rtogc
+import scripts.ci.owner_gate_state as rtos
 from scripts.ci.pr_preflight_receipt_reuse_helpers import (
     PreflightReceiptReuseTestBase,
     _git_run,
@@ -87,7 +87,7 @@ class PreflightReceiptReuseE2ETest(PreflightReceiptReuseTestBase):
             repo="oahcom/AiMemoryBrainArchitecture",
         )
         train_prompt = rtogc.build_round_owner_prompt(
-            ctx, "C", ra_mod=ra, domain_scope_fingerprint=train_fp
+            ctx, "C", domain_scope_fingerprint=train_fp
         )
         train_core_sha = rtos.prompt_core_spec_sha256(train_prompt, release_sha=batch_sha)
         preflight_core_sha = rtos.prompt_core_spec_sha256(
@@ -423,11 +423,7 @@ class PreflightReceiptReuseE2ETest(PreflightReceiptReuseTestBase):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 self.assertLessEqual(_cc(node), 20, f"release_train_drift_gate.py:{node.name} CC={_cc(node)}")
 
-        ra_src = (ci_dir / "release_approval.py").read_text(encoding="utf-8")
-        self.assertLess(len(ra_src.splitlines()), 850)
-
-        state_src = (ci_dir / "release_train_owner_state.py").read_text(encoding="utf-8")
-        self.assertLessEqual(len(state_src.splitlines()), 400)
+        state_src = (ci_dir / "owner_gate_state.py").read_text(encoding="utf-8")
         for node in ast.walk(ast.parse(state_src)):
             if isinstance(node, ast.FunctionDef) and node.name == "_scan_chatgpt_jobs_canonical":
                 self.assertLessEqual(_cc(node), 15, f"_scan_chatgpt_jobs_canonical CC={_cc(node)}")

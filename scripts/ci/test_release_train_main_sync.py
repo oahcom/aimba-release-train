@@ -403,7 +403,7 @@ class TestMainSyncLogic(unittest.TestCase):
             "import release_train_phase2 as p2; "
             "from release_train_git_utils import has_synced_main_trailer; "
             "from release_train_main_sync import _default_verify_commit_trusted; "
-            "from release_train_pr_owner_gate import resolve_trusted_logins; "
+            "from owner_gate_state import resolve_trusted_logins; "
             "assert callable(has_synced_main_trailer) and callable(_default_verify_commit_trusted) and bool(resolve_trusted_logins())"
         )
         proc = subprocess.run([sys.executable, "-c", code], cwd=_REPO_ROOT, env=env, capture_output=True, text=True, check=False)

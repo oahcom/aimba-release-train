@@ -16,7 +16,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
 
-from release_train_owner_rejection import notify_rejected_integrated_prs
+from owner_rejection import notify_rejected_integrated_prs
 from release_train_promotion_split import (
     PromotionCandidate, PromotionSplitResult, _invoke_owner_approval_callback, promote_decoupled_batch,
 )
