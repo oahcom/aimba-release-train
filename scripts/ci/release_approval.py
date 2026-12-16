@@ -75,7 +75,7 @@ try:
         _is_transient_outcome_unknown, _resolve_outcome_unknown_retries, _resolve_owner_eval_timeout,
         dispatch_chatgpt_owner_eval, dispatch_chatgpt_owner_eval_with_session, dispatch_owner_eval_with_retry,
     )
-    from scripts.ci._release_approval_fence import strip_approval_wrapper_tags
+    from scripts.ci._release_approval_fence import scan_authoritative_fenced_approvals, strip_approval_wrapper_tags
     from scripts.ci._release_approval_verdict import (
         APPROVAL_BLOCK_RE, ApprovalGateDecision, BUG_CODE_BINDING_PROTOCOL_ERROR, BUG_CODE_CONFLICTING_VERDICT,
         BUG_CODE_DISPATCH_PROTOCOL, BUG_CODE_ELEVEN_QUESTIONS, BUG_CODE_EXPLICIT_UNKNOWN_VERDICT, BUG_CODE_INVALID_VERDICT_TOKEN,
@@ -103,7 +103,7 @@ except ImportError:
         _is_transient_outcome_unknown, _resolve_outcome_unknown_retries, _resolve_owner_eval_timeout,
         dispatch_chatgpt_owner_eval, dispatch_chatgpt_owner_eval_with_session, dispatch_owner_eval_with_retry,
     )
-    from _release_approval_fence import strip_approval_wrapper_tags  # type: ignore[no-redef]
+    from _release_approval_fence import scan_authoritative_fenced_approvals, strip_approval_wrapper_tags  # type: ignore[no-redef]
     from _release_approval_verdict import (  # type: ignore[no-redef]
         APPROVAL_BLOCK_RE, ApprovalGateDecision, BUG_CODE_BINDING_PROTOCOL_ERROR, BUG_CODE_CONFLICTING_VERDICT,
         BUG_CODE_DISPATCH_PROTOCOL, BUG_CODE_ELEVEN_QUESTIONS, BUG_CODE_EXPLICIT_UNKNOWN_VERDICT, BUG_CODE_INVALID_VERDICT_TOKEN,
@@ -629,13 +629,9 @@ def _parse_single_approval_block(
 
 
 def _collect_approval_candidates(
-    auth_text: str,
-    block_auth_text: str,
-    tf_match: Any | None,
+    auth_text: str, block_auth_text: str, tf_match: Any | None, closed_fenced_inners: Sequence[str] = (),
     *,
-    expected_owner: str,
-    expected_sha: str,
-    ignore_other_target_blocks: bool,
+    expected_owner: str, expected_sha: str, ignore_other_target_blocks: bool,
 ) -> tuple[list[str], list[str], bool]:
     """Collect all authoritative unfenced and fenced approval block bodies into one unified list."""
     def _select(src: str) -> list[re.Match[str]]:
@@ -657,19 +653,18 @@ def _collect_approval_candidates(
     ]
     fenced_inners: list[str] = []
     used_trailing_fence = False
-    if tf_match is not None:
-        prior_inners = getattr(tf_match, "prior_fenced_inners", ())
-        fenced_sources = [*((src, False) for src in prior_inners), (tf_match.group("inner"), True)]
-        for inner, is_trailing in fenced_sources:
-            if any(_FENCE_LINE_RE.match(ln) for ln in inner.splitlines()):
-                continue
-            fenced_matches = _select(inner)
-            if not fenced_matches:
-                continue
-            candidate_bodies.extend(m.group("body") for m in fenced_matches)
-            fenced_inners.append(inner)
-            if is_trailing:
-                used_trailing_fence = True
+    fenced_sources = closed_fenced_inners if (tf_match is not None or body_matches) else ()
+    last_idx = len(fenced_sources) - 1
+    for idx, inner in enumerate(fenced_sources):
+        if any(_FENCE_LINE_RE.match(ln) for ln in inner.splitlines()):
+            continue
+        fenced_matches = _select(inner)
+        if not fenced_matches:
+            continue
+        candidate_bodies.extend(m.group("body") for m in fenced_matches)
+        fenced_inners.append(inner)
+        if tf_match is not None and idx == last_idx:
+            used_trailing_fence = True
     return candidate_bodies, fenced_inners, used_trailing_fence
 
 
@@ -703,7 +698,8 @@ def _parse_owner_approval_with_code(
         return None, f"Owner {expected_owner}: missing required dispatcher expected_session_id (Fail-Closed)", BUG_CODE_BINDING_PROTOCOL_ERROR
 
     raw_text = text or ""
-    pre_tf = _TRAILING_FENCED_APPROVAL_RE.search(raw_text) if require_expected_session_id else None
+    fenced_scan = scan_authoritative_fenced_approvals(raw_text) if require_expected_session_id else None
+    pre_tf = fenced_scan.trailing if fenced_scan is not None else None
     auth_text, block_auth_text, aborted_unclosed = strip_non_authoritative_both_with_meta(
         raw_text[:pre_tf.start()] if pre_tf is not None else raw_text
     )
@@ -714,13 +710,10 @@ def _parse_owner_approval_with_code(
         mask_fn=mask_inline_backticks_preserving_offsets,
     )
     tf_match = pre_tf if (require_expected_session_id and not aborted_unclosed) else None
+    closed_fenced_inners = fenced_scan.closed_inners if fenced_scan is not None else ()
     candidate_bodies, fenced_inners, used_trailing_fence = _collect_approval_candidates(
-        auth_text,
-        block_auth_text,
-        tf_match,
-        expected_owner=expected_owner,
-        expected_sha=expected_sha,
-        ignore_other_target_blocks=ignore_other_target_blocks,
+        auth_text, block_auth_text, tf_match, closed_fenced_inners,
+        expected_owner=expected_owner, expected_sha=expected_sha, ignore_other_target_blocks=ignore_other_target_blocks,
     )
     if not candidate_bodies:
         if _has_owner_body_conflict(strip_code_for_conflict_scan(block_auth_text, strip_block_markdown=False)):
