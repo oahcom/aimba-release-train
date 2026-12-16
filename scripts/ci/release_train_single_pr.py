@@ -23,11 +23,12 @@ _MOD = sys.modules[__name__]
 for _k in ("release_train_single_pr", "scripts.ci.release_train_single_pr"):
     sys.modules.setdefault(_k, _MOD)
 
-from owner_gate_state import verify_trusted_p0_hotfix_actor
+from owner_gate_state import resolve_trusted_logins, verify_trusted_p0_hotfix_actor
 from release_train_evidence import DEFAULT_SESSION_DB, parse_strict_final_verdict
 from release_train_receipt_ledger import (
     PR_REVIEW_RECEIPTS_TABLE,
     _check_receipts_trust_boundary,
+    open_readonly_sqlite,
     receipts_db_path_for,
     verify_gemini_pr_review_receipt,
 )
@@ -196,7 +197,7 @@ def _verify_receipts(
     if not ok_tb:
         return False, tb_err
     try:
-        con = sqlite3.connect(f"file:{r_db}?mode=ro", uri=True, timeout=5.0)
+        con = open_readonly_sqlite(r_db, timeout=5.0)
         try:
             table_row = con.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
@@ -438,6 +439,10 @@ def run_single_pr_squash(
             "mode": "single_pr_squash",
             "repo": repo,
             "status": "circuit_open",
+            "promoted": False,
+            "retry_class": "blocked_permanent",
+            "retry_after_seconds": 300,
+            "blocker_kind": "circuit_open",
             "circuit_breaker_path": str(cb),
         }
 
@@ -450,6 +455,10 @@ def run_single_pr_squash(
                 "mode": "single_pr_squash",
                 "repo": repo,
                 "status": "skipped_train_active",
+                "promoted": False,
+                "retry_class": "blocked_transient",
+                "retry_after_seconds": 60,
+                "blocker_kind": "lock_contention",
             }
         _write_lock_metadata(lf.fileno())
 
@@ -488,8 +497,8 @@ def run_single_pr_squash(
         trusted_hf: set[int] = set()
         if hp.enabled:
             hp_lbl = hp.label.strip().lower()
-            trusted = frozenset(
-                u.strip().lower() for u in prof.review_gate.trusted_logins if u.strip()
+            trusted = resolve_trusted_logins(None) | resolve_trusted_logins(
+                prof.review_gate.trusted_logins
             )
             ev_fn = fetch_events_fn or (
                 lambda r, n, p: gh._run_with_transient_retry(
@@ -529,6 +538,10 @@ def run_single_pr_squash(
                 "mode": "single_pr_squash",
                 "repo": repo,
                 "status": "no_eligible_prs",
+                "promoted": False,
+                "retry_class": "idle",
+                "retry_after_seconds": 120,
+                "blocker_kind": "none",
                 "skipped_prs": sk_out,
             }
 
@@ -538,6 +551,10 @@ def run_single_pr_squash(
                 "mode": "single_pr_squash",
                 "repo": repo,
                 "status": "dry_run_selected",
+                "promoted": False,
+                "retry_class": "idle",
+                "retry_after_seconds": 120,
+                "blocker_kind": "none",
                 "pr_number": sel.number,
                 "head_sha": sel.head_sha,
                 "trusted_p0_hotfix": is_hf,
@@ -588,9 +605,19 @@ def run_single_pr_squash(
                         ["gh", "api", f"repos/{repo}/pulls/{sel.number}"]
                     )
                     det = json.loads(raw_det or "{}")
+                    det_head = det.get("head") if isinstance(det, Mapping) else None
+                    det_head_sha = (
+                        str(det_head.get("sha") or "").strip().lower()
+                        if isinstance(det_head, Mapping)
+                        else ""
+                    )
                     ms = (
                         str(det.get("merge_commit_sha") or "").strip()
-                        if isinstance(det, Mapping) and det.get("merged") is True
+                        if (
+                            isinstance(det, Mapping)
+                            and det.get("merged") is True
+                            and det_head_sha == sel.head_sha.lower()
+                        )
                         else ""
                     )
                     if ms and _HEX40.fullmatch(ms):
@@ -623,8 +650,14 @@ def run_single_pr_squash(
 
         if relock_exc is not None:
             if cb:
+                if deploy_exc is not None:
+                    cb_reason = "relock_and_deploy_failed"
+                elif merge_exc is not None:
+                    cb_reason = "merge_and_relock_failed"
+                else:
+                    cb_reason = "relock_failed"
                 cb_payload: Dict[str, Any] = {
-                    "reason": "relock_and_deploy_failed" if deploy_exc is not None else "relock_failed",
+                    "reason": cb_reason,
                     "repo": repo,
                     "pr_number": sel.number,
                     "head_sha": sel.head_sha,
@@ -634,12 +667,18 @@ def run_single_pr_squash(
                     "error": f"{type(relock_exc).__name__}: {relock_exc}",
                     "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
                 }
+                if merge_exc is not None:
+                    cb_payload["merge_error"] = f"{type(merge_exc).__name__}: {merge_exc}"
                 if deploy_exc is not None:
                     cb_payload["deploy_error"] = f"{type(deploy_exc).__name__}: {deploy_exc}"
                 _write_cb(cb, cb_payload)
             if deploy_exc is not None:
                 raise RuntimeError(
                     f"Post-merge deploy and relock failed: deploy={deploy_exc}; relock={relock_exc}"
+                ) from relock_exc
+            if merge_exc is not None:
+                raise RuntimeError(
+                    f"Merge and post-merge relock failed: merge={merge_exc}; relock={relock_exc}"
                 ) from relock_exc
             raise RuntimeError(f"Post-merge relock failed: {relock_exc}") from relock_exc
 
@@ -654,6 +693,10 @@ def run_single_pr_squash(
             "mode": "single_pr_squash",
             "repo": repo,
             "status": "merged",
+            "promoted": True,
+            "retry_class": "progress",
+            "retry_after_seconds": 0,
+            "blocker_kind": "none",
             "pr_number": sel.number,
             "head_sha": sel.head_sha,
             "merge_sha": merged_sha,

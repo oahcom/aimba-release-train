@@ -85,13 +85,13 @@ def test_safety_circuit_breaker_and_lock(tmp_path):
     with pytest.raises(RuntimeError, match="enabled is false"): sp.run_single_pr_squash("oahcom/aimba-release-train")
     with pytest.raises(RuntimeError, match="mode is 'daily_batch_ff'"): sp.run_single_pr_squash("oahcom/AiMemoryBrainArchitecture")
     cb = tmp_path / "cb.json"; cb.write_text('{"open": true}', "utf-8"); dep, (gh, st) = [], _gh([])
-    assert sp.run_single_pr_squash(CSO, circuit_breaker_path=str(cb), github_cli_cls=gh, deploy_runner_fn=lambda c: dep.append(c)) == {"mode": "single_pr_squash", "repo": CSO, "status": "circuit_open", "circuit_breaker_path": str(cb)} and not st["calls"] and not st["locks"] and not dep
+    assert sp.run_single_pr_squash(CSO, circuit_breaker_path=str(cb), github_cli_cls=gh, deploy_runner_fn=lambda c: dep.append(c)) == {"mode": "single_pr_squash", "repo": CSO, "status": "circuit_open", "promoted": False, "retry_class": "blocked_permanent", "retry_after_seconds": 300, "blocker_kind": "circuit_open", "circuit_breaker_path": str(cb)} and not st["calls"] and not st["locks"] and not dep
     cbl = tmp_path / "cb-link.json"; os.symlink(tmp_path / "missing.json", cbl)
     assert sp.run_single_pr_squash(CSO, circuit_breaker_path=str(cbl), github_cli_cls=gh)["status"] == "circuit_open" and not st["calls"]
     lk = tmp_path / "lk"
     with open(lk, "w", encoding="utf-8") as fh:
         fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        assert sp.run_single_pr_squash(CSO, lock_file=str(lk), circuit_breaker_path=str(tmp_path / "none"), github_cli_cls=gh) == {"mode": "single_pr_squash", "repo": CSO, "status": "skipped_train_active"}
+        assert sp.run_single_pr_squash(CSO, lock_file=str(lk), circuit_breaker_path=str(tmp_path / "none"), github_cli_cls=gh) == {"mode": "single_pr_squash", "repo": CSO, "status": "skipped_train_active", "promoted": False, "retry_class": "blocked_transient", "retry_after_seconds": 60, "blocker_kind": "lock_contention"}
 
 
 def test_p0_hotfix_over_160_prs_and_untrusted_demotion(tmp_path):
@@ -150,7 +150,7 @@ def test_r1_hardening(tmp_path, monkeypatch):
     r1 = sp.run_single_pr_squash(CSO, dry_run=True, profiles_dir=_pd(tmp_path, k, tmp_path / "c1.json", tmp_path / "l1"), session_db=str(db), github_cli_cls=gh)
     rs = {x["number"]: x["reason"] for x in r1["skipped_prs"]}
     assert r1["pr_number"] == 12 and st["checks"] == [s2, s3] and st["diffs"] == [11, 12] and rs[9] == "insufficient_gemini_receipts:0/4" and rs[10] == "insufficient_reviewer_slot_diversity:1/2" and "406" in rs[11]
-    cb2, (gh2, st2) = tmp_path / "c2.json", _gh([_pr(12, s3, "2026-12-10T00:00:00Z")], fail_m=True, fail_rl=True, get_pr={"merged": True, "merge_commit_sha": ms})
+    cb2, (gh2, st2) = tmp_path / "c2.json", _gh([_pr(12, s3, "2026-12-10T00:00:00Z")], fail_m=True, fail_rl=True, get_pr={"merged": True, "merge_commit_sha": ms, "head": {"sha": s3}})
     with pytest.raises(RuntimeError, match="relock failed"): sp.run_single_pr_squash(CSO, profiles_dir=_pd(tmp_path, k, cb2, tmp_path / "l2"), session_db=str(db), github_cli_cls=gh2, deploy_runner_fn=ok_run)
     assert st2["locks"] == [False, True] and len(st2["merges"]) == 1 and cmds == [["sudo", "-n", "/usr/local/sbin/svc-deploy", "so-mcp"]] and stat.S_IMODE(os.lstat(cb2).st_mode) == 0o600 and json.loads(cb2.read_text("utf-8"))["reason"] == "relock_failed"
     cmds.clear(); monkeypatch.setattr(os, "geteuid", lambda: 0); sp._run_deploy(CSO, sp._Cand(12, s3, "", "main", False, frozenset(), True, "clean"), ms, "so-mcp", None, ok_run); assert cmds == [["/usr/local/sbin/svc-deploy", "so-mcp"]]
@@ -187,7 +187,7 @@ def test_r2_malformed_merge_response_reconciles_via_get_pr(tmp_path, bad_resp):
     gh1, st1 = _gh(
         [_pr(50, sha, "2026-12-10T00:00:00Z")],
         merge_resp=bad_resp,
-        get_pr={"merged": True, "merge_commit_sha": msha},
+        get_pr={"merged": True, "merge_commit_sha": msha, "head": {"sha": sha}},
     )
     res = sp.run_single_pr_squash(
         CSO,
@@ -563,3 +563,189 @@ def test_single_pr_squash_runtime_fail_closed_invariants(monkeypatch):
         monkeypatch.setattr(sp, "get_repo_profile", lambda _r, *_a, _b=bad, **_k: _b)
         with pytest.raises(RuntimeError, match="single_pr_squash"):
             sp.run_single_pr_squash(CSO, dry_run=True)
+
+
+@pytest.mark.parametrize(
+    "fallback_pr",
+    [
+        {"merged": True, "merge_commit_sha": "f" * 40, "head": {"sha": "9" * 40}},
+        {"merged": True, "merge_commit_sha": "f" * 40},
+        {"merged": True, "merge_commit_sha": "f" * 40, "head": "not-a-mapping"},
+    ],
+)
+def test_put_merge_exception_fallback_rejects_mismatched_or_missing_head_sha(tmp_path, fallback_pr):
+    sha = "a" * 40
+    db, k = _rec(tmp_path, 70, sha, 4)
+    cb = tmp_path / "cb_head_mismatch.json"
+    cmds = []
+    ok_run = lambda c: (cmds.append(c), subprocess.CompletedProcess(c, 0, "", ""))[1]
+    gh, st = _gh(
+        [_pr(70, sha, "2026-12-10T00:00:00Z")],
+        fail_m=True,
+        get_pr=fallback_pr,
+    )
+    with pytest.raises(RuntimeError, match="409 merge failed"):
+        sp.run_single_pr_squash(
+            CSO,
+            profiles_dir=_pd(tmp_path, k, cb, tmp_path / "lk_head_mismatch"),
+            session_db=str(db),
+            github_cli_cls=gh,
+            deploy_runner_fn=ok_run,
+        )
+    assert st["locks"] == [False, True]
+    assert not cmds
+    assert not cb.exists()
+
+
+def test_single_pr_squash_return_contract_matches_turbo_retry_fields(tmp_path):
+    from scripts.ci._release_train_turbo_helpers import (
+        classify_retry_outcome_impl,
+        resolve_parsed_retry_fields,
+    )
+    from scripts.ci.release_train_turbo import VALID_RETRY_CLASSES
+
+    sha, msha = "a" * 40, "b" * 40
+    db, k = _rec(tmp_path, 80, sha, 4)
+    ok_run = lambda c: subprocess.CompletedProcess(c, 0, "", "")
+
+    # 1. merged
+    gh_merged, _ = _gh([_pr(80, sha, "2026-12-10T00:00:00Z")], msha=msha)
+    res_merged = sp.run_single_pr_squash(
+        CSO,
+        profiles_dir=_pd(tmp_path, k, tmp_path / "cb_m.json", tmp_path / "lk_m"),
+        session_db=str(db),
+        github_cli_cls=gh_merged,
+        deploy_runner_fn=ok_run,
+    )
+
+    # 2. circuit_open
+    cb_open = tmp_path / "cb_open.json"
+    cb_open.write_text('{"open": true}', encoding="utf-8")
+    gh_idle, _ = _gh([])
+    res_cb = sp.run_single_pr_squash(
+        CSO,
+        circuit_breaker_path=str(cb_open),
+        github_cli_cls=gh_idle,
+    )
+
+    # 3. lock contention (BlockingIOError)
+    lk_busy = tmp_path / "lk_busy"
+    with open(lk_busy, "w", encoding="utf-8") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        res_lock = sp.run_single_pr_squash(
+            CSO,
+            lock_file=str(lk_busy),
+            circuit_breaker_path=str(tmp_path / "no_cb.json"),
+            github_cli_cls=gh_idle,
+        )
+
+    # 4. no_eligible_prs (idle)
+    res_none = sp.run_single_pr_squash(
+        CSO,
+        profiles_dir=_pd(tmp_path, k, tmp_path / "cb_none.json", tmp_path / "lk_none"),
+        session_db=str(db),
+        github_cli_cls=gh_idle,
+    )
+
+    # 5. dry_run_selected (idle)
+    gh_dry, _ = _gh([_pr(80, sha, "2026-12-10T00:00:00Z")])
+    res_dry = sp.run_single_pr_squash(
+        CSO,
+        dry_run=True,
+        profiles_dir=_pd(tmp_path, k, tmp_path / "cb_dry.json", tmp_path / "lk_dry"),
+        session_db=str(db),
+        github_cli_cls=gh_dry,
+    )
+
+    cases = [
+        (res_merged, "merged", True, ("progress", 0, "none")),
+        (res_cb, "circuit_open", False, ("blocked_permanent", 300, "circuit_open")),
+        (res_lock, "skipped_train_active", False, ("blocked_transient", 60, "lock_contention")),
+        (res_none, "no_eligible_prs", False, ("idle", 120, "none")),
+        (res_dry, "dry_run_selected", False, ("idle", 120, "none")),
+    ]
+    for payload, expected_status, expected_promoted, expected_tuple in cases:
+        assert payload["status"] == expected_status
+        assert payload["promoted"] is expected_promoted
+        assert payload["retry_class"] in VALID_RETRY_CLASSES
+        resolved = resolve_parsed_retry_fields(
+            0,
+            payload,
+            has_tx=False,
+            valid_retry_classes=VALID_RETRY_CLASSES,
+            classify_fn=classify_retry_outcome_impl,
+        )
+        assert resolved == expected_tuple
+
+
+def test_single_pr_hotfix_trusted_logins_unions_defaults_env_and_profile(tmp_path, monkeypatch):
+    monkeypatch.setenv("AIMBA_OWNER_GATE_TRUSTED_LOGINS", "env-hotfix-bot")
+    s_reg, s_hf = "1" * 40, "2" * 40
+    db, k = _rec(tmp_path, 10, s_reg, 4)
+    _rec(tmp_path, 20, s_hf, 4)
+    pd = _pd(tmp_path, k, tmp_path / "cb_hf.json", tmp_path / "lk_hf")
+    prs = [
+        _pr(10, s_reg, "2026-12-01T00:00:00Z"),
+        _pr(20, s_hf, "2026-12-15T12:00:00Z", ["priority:p0-hotfix"]),
+    ]
+    for actor in ("env-hotfix-bot", "aimba-release-train"):
+        gh, _ = _gh(prs)
+        ev_fn = lambda _r, _n, _p, _a=actor: [
+            {"event": "labeled", "label": {"name": "priority:p0-hotfix"}, "actor": {"login": _a}}
+        ]
+        res = sp.run_single_pr_squash(
+            CSO,
+            dry_run=True,
+            profiles_dir=pd,
+            session_db=str(db),
+            github_cli_cls=gh,
+            fetch_events_fn=ev_fn,
+        )
+        assert res["status"] == "dry_run_selected"
+        assert res["pr_number"] == 20
+        assert res["trusted_p0_hotfix"] is True
+
+
+def test_merge_and_relock_dual_failure_preserves_merge_error(tmp_path):
+    sha = "c" * 40
+    db, k = _rec(tmp_path, 91, sha, 4)
+    cb = tmp_path / "cb_merge_relock.json"
+    cmds = []
+    ok_run = lambda c: (cmds.append(c), subprocess.CompletedProcess(c, 0, "", ""))[1]
+    gh, st = _gh(
+        [_pr(91, sha, "2026-12-10T00:00:00Z")],
+        fail_m=True,
+        fail_rl=True,
+        get_pr={"merged": False},
+    )
+    with pytest.raises(RuntimeError, match=r"Merge and post-merge relock failed.*409 merge failed.*relock 500"):
+        sp.run_single_pr_squash(
+            CSO,
+            profiles_dir=_pd(tmp_path, k, cb, tmp_path / "lk_merge_relock"),
+            session_db=str(db),
+            github_cli_cls=gh,
+            deploy_runner_fn=ok_run,
+        )
+    assert st["locks"] == [False, True]
+    assert not cmds
+    assert cb.is_file() and stat.S_IMODE(os.lstat(cb).st_mode) == 0o600
+    pl = json.loads(cb.read_text("utf-8"))
+    assert pl["reason"] == "merge_and_relock_failed"
+    assert "409 merge failed" in pl["merge_error"]
+    assert "relock 500" in pl["relock_error"]
+
+
+def test_verify_receipts_uses_open_readonly_sqlite(tmp_path, monkeypatch):
+    sha = "d" * 40
+    db, k = _rec(tmp_path, 92, sha, 4)
+    seen_paths: list[Path] = []
+    real_open = gpr.open_readonly_sqlite
+
+    def _spy_open(path: Path, *, timeout: float = 5.0) -> sqlite3.Connection:
+        seen_paths.append(Path(path))
+        return real_open(path, timeout=timeout)
+
+    monkeypatch.setattr(sp, "open_readonly_sqlite", _spy_open)
+    ok, reason = sp._verify_receipts(CSO, 92, sha, (2, 2), str(db), str(k), gpr.verify_gemini_pr_review_receipt)
+    assert ok is True and reason == "ok"
+    assert seen_paths == [gpr.receipts_db_path_for(db)]
