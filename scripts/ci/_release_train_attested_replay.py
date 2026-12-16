@@ -38,12 +38,14 @@ def _commit_sha_of(item: Any) -> str:
     return ""
 
 
-def _append_verified_via(item: Dict[str, Any], via: str) -> None:
-    existing = item.get("verified_via")
-    if isinstance(existing, list):
-        item["verified_via"] = [*existing, via]
-    else:
-        item["verified_via"] = [*list(existing or ()), via]
+def _append_verified_via(record: Dict[str, Any], method: str) -> None:
+    """Preserve every independent verification path without duplicates."""
+    raw = record.get("verified_via")
+    parts = [str(p).strip() for p in raw] if isinstance(raw, (list, tuple)) else str(raw or "").split("+")
+    methods = [p for p in parts if p]
+    if method not in methods:
+        methods.append(method)
+    record["verified_via"] = "+".join(methods)
 
 
 def _scan_tail_verified(

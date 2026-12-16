@@ -11,7 +11,6 @@ from scripts.ci._release_train_integration_helpers import parse_retroactive_atte
 from scripts.ci.release_train_convergence import (
     BlockingAncestor,
     ConvergenceDecision,
-    bundle_attested_convergence_pairs,
     check_convergence_guardrails,
 )
 from scripts.ci.release_train_convergence_runner import (
@@ -350,7 +349,22 @@ class ConvergenceRunnerTests(unittest.TestCase):
                 state_path=root / "hook_ok.json",
             )
             self.assertEqual(results[0].status, "pr_created")
-            self.assertEqual(len(inflight_calls), 1)
+            self.assertEqual(len(inflight_calls), 2)
+            # Post-AI TOCTOU recheck inside exclusive lock aborts without opening a duplicate PR
+            toctou_calls: List[str] = []
+            toctou_opened: List[str] = []
+            toctou_results = run_transient_convergence_hook(
+                repo="oahcom/AiMemoryBrainArchitecture", release_branch="release/2026-12-15",
+                repo_dir=td, blocking_ancestors=[ancestor], base_ref=target,
+                ai_eval_fn=lambda _p: '{"action":"attest","reason":"ok"}',
+                open_pr_fn=lambda *_a: (toctou_opened.append("opened"), "https://gh/pr/dup")[1],
+                inflight_pr_fn=lambda _r, s: (toctou_calls.append(s), len(toctou_calls) >= 2)[1],
+                state_path=root / "hook_toctou.json",
+            )
+            self.assertEqual(len(toctou_calls), 2)
+            self.assertEqual(toctou_opened, [])
+            self.assertEqual(toctou_results[0].status, "skipped_guardrail")
+            self.assertIn("inflight", toctou_results[0].reason)
             self.assertIn("hello-diff", seen_prompts[0])
             self.assertIn("Failed Phase 0 replay", seen_prompts[0])
             self.assertEqual(_git(root, "rev-parse", "--abbrev-ref", "HEAD"), orig_branch)

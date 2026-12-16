@@ -336,7 +336,7 @@ def _process_one_blocking_ancestor(
         decision, repo=repo, release_branch=release_branch, repo_dir=repo_dir,
         target_subject=ancestor.subject, base_ref=base_ref, open_pr_fn=eff_open_pr,
         escalate_fn=effective_escalate, conflict_resolver_fn=effective_resolver,
-        has_inflight_pr=False, inflight_pr_fn=None, diff_truncated=diff_truncated,
+        has_inflight_pr=False, inflight_pr_fn=eff_inflight, diff_truncated=diff_truncated,
         revert_evidence_complete=evidence_complete, state_path=eff_state_path, cleanup_branch=True,
     )
     if ancestor.pr_number is None and res.status == "escalated":

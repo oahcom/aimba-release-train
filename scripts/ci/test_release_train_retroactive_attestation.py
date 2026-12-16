@@ -567,7 +567,7 @@ class RetroactiveAttestationUnitAndGitTests(unittest.TestCase):
         )
         for exc in (subprocess.TimeoutExpired(cmd=["git"], timeout=60), OSError("git unavailable")):
             with self.subTest(exc=type(exc).__name__):
-                with mock.patch("scripts.ci._release_train_integration_helpers.subprocess.run", side_effect=exc):
+                with mock.patch("scripts.ci._release_train_attestation_helpers.subprocess.run", side_effect=exc):
                     self.assertFalse(int_helpers._is_strict_git_ancestor(str(self.repo.work), direct_sha, attest_sha))
 
         meta = self.repo.make_pr_meta(601, attest_sha, title="chore: attest")
@@ -578,7 +578,7 @@ class RetroactiveAttestationUnitAndGitTests(unittest.TestCase):
                 raise subprocess.TimeoutExpired(cmd=cmd, timeout=60)
             return orig_run(cmd, *args, **kwargs)
 
-        with mock.patch("scripts.ci._release_train_integration_helpers.subprocess.run", side_effect=_timeout_merge_base):
+        with mock.patch("scripts.ci._release_train_attestation_helpers.subprocess.run", side_effect=_timeout_merge_base):
             verified, unverified = audit_integrated_commits(
                 [
                     {"sha": direct_sha, "subject": "chore: direct"},
