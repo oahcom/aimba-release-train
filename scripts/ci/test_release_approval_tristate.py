@@ -100,7 +100,7 @@ class TestTriStateApprovalParser(unittest.TestCase):
                 "explicit_unknown_token_is_bug",
                 "K",
                 _block(owner="K", verdict="UNKNOWN", rejected_prs="none"),
-                "invalid_verdict_token",
+                "explicit_unknown_verdict",
             ),
             (
                 "unknown_field_malformed",

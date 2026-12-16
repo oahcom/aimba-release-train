@@ -67,13 +67,14 @@ class TestElevenQuestionsReleaseGate(unittest.TestCase):
                 changed_files=["02-domain-model/example.md"],
                 diff_summary="1 file changed, 2 insertions(+)",
             )
-        self.assertTrue(eq.prompt_requires_eleven_questions(prompt))
-        self.assertIn("通过 Rmc 直接核查仓库", prompt)
+        self.assertFalse(eq.prompt_requires_eleven_questions(prompt))
+        self.assertNotIn(eq.ELEVEN_QUESTIONS_MARKER, prompt)
+        self.assertIn("Rmc 仓库只读核查入口（按需取证）", prompt)
         self.assertIn(f"git diff main..{sha}", prompt)
-        self.assertIn("包含的 PR", prompt)
+        self.assertIn("包含 PR", prompt)
         self.assertIn("关联 Issue", prompt)
-        for qid, qtext in eq.ELEVEN_QUESTIONS:
-            self.assertIn(f"- {qid}: {qtext}", prompt)
+        for qid, _qtext in eq.ELEVEN_QUESTIONS:
+            self.assertNotIn(f"- {qid}:", prompt)
 
     def test_extract_zh_owner_prompt_strips_duplicate_english_section(self) -> None:
         bilingual = (

@@ -45,6 +45,7 @@ try:
         _INNER_APPROVAL_HEADER_RE,
         _OPEN_FENCE_LINE_RE,
         _TRAILING_FENCED_APPROVAL_RE,
+        _FencedApprovalScan,
         _TrailingFenceMatch,
         _TrailingFencedApprovalMatcher,
         _approval_match_kv_end,
@@ -55,6 +56,7 @@ try:
         block_targets_owner_sha,
         filter_target_approval_matches,
         find_trailing_fenced_approval,
+        scan_authoritative_fenced_approvals,
     )
 except ImportError:
     from _release_approval_fence import (  # type: ignore[no-redef]
@@ -69,6 +71,7 @@ except ImportError:
         _INNER_APPROVAL_HEADER_RE,
         _OPEN_FENCE_LINE_RE,
         _TRAILING_FENCED_APPROVAL_RE,
+        _FencedApprovalScan,
         _TrailingFenceMatch,
         _TrailingFencedApprovalMatcher,
         _approval_match_kv_end,
@@ -79,6 +82,7 @@ except ImportError:
         block_targets_owner_sha,
         filter_target_approval_matches,
         find_trailing_fenced_approval,
+        scan_authoritative_fenced_approvals,
     )
 
 VERDICT_APPROVE = "APPROVE"
@@ -91,6 +95,7 @@ VERDICT_CLASSIFICATION_BUG = "bug"
 
 BUG_CODE_MISSING_APPROVAL_BLOCK = "missing_approval_block"
 BUG_CODE_INVALID_VERDICT_TOKEN = "invalid_verdict_token"
+BUG_CODE_EXPLICIT_UNKNOWN_VERDICT = "explicit_unknown_verdict"
 BUG_CODE_BINDING_PROTOCOL_ERROR = "binding_protocol_error"
 BUG_CODE_MALFORMED_APPROVAL_BLOCK = "malformed_approval_block"
 BUG_CODE_CONFLICTING_VERDICT = "conflicting_verdict_declaration"
@@ -100,6 +105,7 @@ BUG_CODE_UNKNOWN = "unknown_protocol_bug"
 KNOWN_UNKNOWN_BUG_CODES = frozenset({
     BUG_CODE_MISSING_APPROVAL_BLOCK,
     BUG_CODE_INVALID_VERDICT_TOKEN,
+    BUG_CODE_EXPLICIT_UNKNOWN_VERDICT,
     BUG_CODE_BINDING_PROTOCOL_ERROR,
     BUG_CODE_MALFORMED_APPROVAL_BLOCK,
     BUG_CODE_CONFLICTING_VERDICT,
@@ -133,6 +139,8 @@ def classify_unknown_bug_code(reason: str = "", *, structured_code: str | None =
         return BUG_CODE_UNKNOWN
     if "missing authoritative aimba_release_approval" in low or "missing aimba_release_approval" in low:
         return BUG_CODE_MISSING_APPROVAL_BLOCK
+    if "explicit unknown verdict" in low:
+        return BUG_CODE_EXPLICIT_UNKNOWN_VERDICT
     if "invalid verdict" in low:
         return BUG_CODE_INVALID_VERDICT_TOKEN
     if any(

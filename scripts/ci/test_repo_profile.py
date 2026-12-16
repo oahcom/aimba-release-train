@@ -1,0 +1,189 @@
+"""Unit tests for Fail-Closed multi-repo profile loader and checked-in profiles."""
+
+from __future__ import annotations
+
+import copy
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from repo_profile import (
+    DEFAULT_REPO_PROFILES_DIR,
+    RepoProfileError,
+    get_repo_profile,
+    list_enabled_profiles,
+    list_watchdog_profiles,
+    load_all_repo_profiles,
+    load_repo_profile,
+    validate_repo_profile_dict,
+)
+
+
+def _sample(repo: str = "oahcom/example-repo", *, enabled: bool = True) -> dict[str, Any]:
+    raw = json.loads((DEFAULT_REPO_PROFILES_DIR / "oahcom__chatgpt-session-ops.json").read_text(encoding="utf-8"))
+    slug = repo.replace("/", "__")
+    raw["repo"] = repo
+    raw["enabled"] = enabled
+    raw["state_isolation"] = {
+        "lock_file": f"/var/lib/aimba-release-train/release-train-{slug}.lock",
+        "status_file": f"/var/lib/aimba-release-train/status-{slug}.json",
+        "attempt_state_file": f"/var/lib/aimba-release-train/attempts-{slug}.json",
+    }
+    return raw
+
+
+def _write(path: Path, payload: dict[str, Any]) -> Path:
+    path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    return path
+
+
+def test_load_checked_in_profiles_and_selectors() -> None:
+    all_repos = {
+        "oahcom/AiMemoryBrainArchitecture",
+        "oahcom/chatgpt-session-ops",
+        "oahcom/aimba-release-train",
+    }
+    assert {p.repo for p in load_all_repo_profiles(DEFAULT_REPO_PROFILES_DIR)} == all_repos
+
+    watchdog = list_watchdog_profiles(DEFAULT_REPO_PROFILES_DIR)
+    assert {p.repo for p in watchdog} == all_repos
+    assert all(p.branch_protection.lock_main for p in watchdog)
+
+    enabled = list_enabled_profiles(DEFAULT_REPO_PROFILES_DIR)
+    assert {p.repo for p in enabled} == {
+        "oahcom/AiMemoryBrainArchitecture",
+        "oahcom/chatgpt-session-ops",
+    }
+
+    amba = get_repo_profile("oahcom/AiMemoryBrainArchitecture")
+    assert amba.enabled and amba.merge_strategy.mode == "daily_batch_ff"
+    assert amba.merge_strategy.target_branch_pattern == r"^release/\d{4}-\d{2}-\d{2}$"
+    assert amba.merge_strategy.max_commits_per_batch == 30
+    assert amba.review_gate.provider == "owner_gate_and_review_evidence"
+    assert amba.branch_protection.reconcile_daily_release_branches is True
+    assert amba.post_merge_deploy.deploy_service is None
+    assert amba.hotfix_priority.enabled and amba.hotfix_priority.label == "priority:p0-hotfix" and amba.hotfix_priority.trusted_only
+
+    cso = get_repo_profile("oahcom/chatgpt-session-ops")
+    assert cso.enabled and cso.merge_strategy.mode == "single_pr_squash"
+    assert cso.merge_strategy.max_diff_bytes == 28672 and cso.merge_strategy.max_commits_per_batch == 1
+    assert cso.review_gate.provider == "gemini_receipts"
+    assert cso.review_gate.clean_review_rounds == 2 and cso.review_gate.reviews_per_round == 2
+    assert cso.review_gate.gemini_hmac_key_path == "/etc/aimba/gemini-receipt-hmac.key"
+    assert cso.review_gate.baseline_mode == "repo_baseline"
+    assert cso.required_ci.source == "inline_checks" and len(cso.required_ci.checks) == 9
+    assert all(c.app_id == 15368 for c in cso.required_ci.checks)
+    assert cso.branch_protection.strict_status_checks is False
+    assert cso.post_merge_deploy.deploy_service == "so-mcp"
+    assert cso.post_merge_deploy.circuit_breaker_path == "/var/lib/aimba-release-train/circuit-open-oahcom_2fchatgpt-session-ops.json"
+
+    art = get_repo_profile("oahcom/aimba-release-train")
+    assert art.enabled is False and art.branch_protection.lock_main and art.branch_protection.watchdog_enabled
+    assert art.branch_protection.strict_status_checks and art.branch_protection.required_linear_history
+    assert art.required_ci.source == "inline_checks"
+    assert [(c.context, c.app_id) for c in art.required_ci.checks] == [("pytest", 15368)]
+    assert art.post_merge_deploy.deploy_service is None
+
+
+@pytest.mark.parametrize(
+    ("mutator", "pattern"),
+    [
+        (lambda d: d.__setitem__("unknown_field", True), "unknown properties"),
+        (lambda d: d["hotfix_priority"].__setitem__("extra", 1), "unknown properties"),
+        (lambda d: d.pop("state_isolation"), "missing required properties"),
+        (lambda d: d["branch_protection"].pop("watchdog_enabled"), "missing required properties"),
+        (lambda d: d.__setitem__("schema_version", 2), "schema_version"),
+        (lambda d: d.__setitem__("schema_version", True), "expected integer"),
+        (lambda d: d["merge_strategy"].__setitem__("mode", "rebase_merge"), "invalid value"),
+        (lambda d: d["review_gate"].__setitem__("provider", "manual"), "invalid value"),
+        (lambda d: d["required_ci"].__setitem__("source", "github_api"), "invalid value"),
+    ],
+)
+def test_schema_fail_closed_rejections(mutator: Any, pattern: str) -> None:
+    payload = _sample()
+    mutator(payload)
+    with pytest.raises(RepoProfileError, match=pattern):
+        validate_repo_profile_dict(payload)
+
+
+def test_forbids_vm43_ops_enabled_true() -> None:
+    for repo in ("oahcom/vm43-ops", "OAHCOM/VM43-OPS"):
+        with pytest.raises(RepoProfileError, match="security invariant violation"):
+            validate_repo_profile_dict(_sample(repo=repo, enabled=True))
+        with pytest.raises(RepoProfileError, match="watchdog_enabled=true"):
+            validate_repo_profile_dict(_sample(repo=repo, enabled=False))
+    disabled = _sample(repo="oahcom/vm43-ops", enabled=False)
+    disabled["branch_protection"]["watchdog_enabled"] = False
+    prof = validate_repo_profile_dict(disabled)
+    assert prof.enabled is False and prof.branch_protection.watchdog_enabled is False
+
+
+def test_rejects_symlink_file_and_directory(tmp_path: Path) -> None:
+    real_dir = tmp_path / "real"
+    real_dir.mkdir()
+    real_file = _write(real_dir / "repo.json", _sample())
+    sym_file = real_dir / "link.json"
+    sym_file.symlink_to(real_file)
+
+    with pytest.raises(RepoProfileError, match="symlink rejected"):
+        load_repo_profile(sym_file)
+    with pytest.raises(RepoProfileError, match="symlink rejected"):
+        load_all_repo_profiles(real_dir)
+
+    sym_dir = tmp_path / "dir_link"
+    sym_dir.symlink_to(real_dir)
+    with pytest.raises(RepoProfileError, match="symlink rejected"):
+        load_all_repo_profiles(sym_dir)
+
+
+def test_rejects_duplicate_repo_and_state_collisions(tmp_path: Path) -> None:
+    p1 = _sample("oahcom/repo-a", enabled=True)
+    p2 = _sample("oahcom/repo-b", enabled=True)
+
+    for field in ("lock_file", "status_file", "attempt_state_file"):
+        d = tmp_path / f"dup_{field}"
+        d.mkdir()
+        colliding = copy.deepcopy(p2)
+        colliding["state_isolation"][field] = p1["state_isolation"][field]
+        _write(d / "a.json", p1)
+        _write(d / "b.json", colliding)
+        with pytest.raises(RepoProfileError, match=f"state_isolation.{field} collision"):
+            load_all_repo_profiles(d)
+
+    d_repo = tmp_path / "dup_repo"
+    d_repo.mkdir()
+    _write(d_repo / "a.json", p1)
+    _write(d_repo / "b.json", _sample("OAHCOM/Repo-A", enabled=False))
+    with pytest.raises(RepoProfileError, match="duplicate repo profile"):
+        load_all_repo_profiles(d_repo)
+
+
+def test_rejects_watchdog_state_collision_and_empty_inline_checks(tmp_path: Path) -> None:
+    p1, p2 = _sample("oahcom/repo-a", enabled=True), _sample("oahcom/repo-b", enabled=False)
+    p2["branch_protection"]["watchdog_enabled"], p2["state_isolation"]["lock_file"] = True, p1["state_isolation"]["lock_file"]
+    d = tmp_path / "w"; d.mkdir(); _write(d / "a.json", p1); _write(d / "b.json", p2)
+    with pytest.raises(RepoProfileError, match="state_isolation.lock_file collision"): load_all_repo_profiles(d)
+    for en, lm in ((True, False), (False, True)):
+        b = _sample("oahcom/repo-e", enabled=en); b["branch_protection"]["lock_main"], b["required_ci"]["checks"] = lm, []
+        with pytest.raises(RepoProfileError, match="required_ci.checks"): validate_repo_profile_dict(b)
+    ok = _sample("oahcom/repo-off", enabled=False); ok["branch_protection"]["lock_main"], ok["required_ci"]["checks"] = False, []
+    assert validate_repo_profile_dict(ok).required_ci.checks == ()
+
+
+@pytest.mark.parametrize(
+    ("mutator", "pattern"),
+    [
+        (lambda d: d["review_gate"].__setitem__("provider", "owner_gate_and_review_evidence"), "provider='gemini_receipts'"),
+        (lambda d: d["review_gate"].__setitem__("clean_review_rounds", 0), "clean_review_rounds >= 1"),
+        (lambda d: d["review_gate"].__setitem__("reviews_per_round", 0), "reviews_per_round >= 1"),
+        (lambda d: d["review_gate"].__setitem__("require_review_evidence", False), "require_review_evidence=true"),
+        (lambda d: d["merge_strategy"].__setitem__("require_linked_issue", True), "require_linked_issue=true"),
+    ],
+)
+def test_single_pr_squash_fail_closed_schema_invariants(mutator: Any, pattern: str) -> None:
+    payload = _sample("oahcom/squash-fail-closed", enabled=True)
+    mutator(payload)
+    with pytest.raises(RepoProfileError, match=pattern):
+        validate_repo_profile_dict(payload)

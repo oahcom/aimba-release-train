@@ -41,10 +41,10 @@ try:
     )
     from scripts.ci.release_train_prompt_budget import enforce_owner_prompt_byte_budget
     from scripts.ci.release_train_eleven_questions import (
-        _FENCE_LINE_RE, _strip_non_authoritative_text, build_eleven_questions_prompt_block,
-        extract_zh_owner_prompt, mask_inline_backticks_preserving_offsets, strip_code_for_conflict_scan,
-        strip_non_authoritative_block_markdown, strip_non_authoritative_both,
-        strip_non_authoritative_both_with_meta, validate_eleven_questions_reply,
+        _FENCE_LINE_RE, _strip_non_authoritative_text, extract_zh_owner_prompt, mask_inline_backticks_preserving_offsets, strip_code_for_conflict_scan,
+        strip_leading_yaml_frontmatter, strip_non_authoritative_block_markdown,
+        strip_non_authoritative_both, strip_non_authoritative_both_with_meta,
+        validate_eleven_questions_reply,
     )
     from scripts.ci.release_train_owner_rejection import parse_rejection_scope
 except ImportError:
@@ -61,10 +61,10 @@ except ImportError:
     )
     from release_train_prompt_budget import enforce_owner_prompt_byte_budget  # type: ignore[no-redef]
     from release_train_eleven_questions import (  # type: ignore[no-redef]
-        _FENCE_LINE_RE, _strip_non_authoritative_text, build_eleven_questions_prompt_block,
-        extract_zh_owner_prompt, mask_inline_backticks_preserving_offsets, strip_code_for_conflict_scan,
-        strip_non_authoritative_block_markdown, strip_non_authoritative_both,
-        strip_non_authoritative_both_with_meta, validate_eleven_questions_reply,
+        _FENCE_LINE_RE, _strip_non_authoritative_text, extract_zh_owner_prompt, mask_inline_backticks_preserving_offsets, strip_code_for_conflict_scan,
+        strip_leading_yaml_frontmatter, strip_non_authoritative_block_markdown,
+        strip_non_authoritative_both, strip_non_authoritative_both_with_meta,
+        validate_eleven_questions_reply,
     )
     from release_train_owner_rejection import parse_rejection_scope  # type: ignore[no-redef]
 try:
@@ -75,9 +75,10 @@ try:
         _is_transient_outcome_unknown, _resolve_outcome_unknown_retries, _resolve_owner_eval_timeout,
         dispatch_chatgpt_owner_eval, dispatch_chatgpt_owner_eval_with_session, dispatch_owner_eval_with_retry,
     )
+    from scripts.ci._release_approval_fence import scan_authoritative_fenced_approvals, strip_approval_wrapper_tags
     from scripts.ci._release_approval_verdict import (
         APPROVAL_BLOCK_RE, ApprovalGateDecision, BUG_CODE_BINDING_PROTOCOL_ERROR, BUG_CODE_CONFLICTING_VERDICT,
-        BUG_CODE_DISPATCH_PROTOCOL, BUG_CODE_ELEVEN_QUESTIONS, BUG_CODE_INVALID_VERDICT_TOKEN,
+        BUG_CODE_DISPATCH_PROTOCOL, BUG_CODE_ELEVEN_QUESTIONS, BUG_CODE_EXPLICIT_UNKNOWN_VERDICT, BUG_CODE_INVALID_VERDICT_TOKEN,
         BUG_CODE_MALFORMED_APPROVAL_BLOCK, BUG_CODE_MISSING_APPROVAL_BLOCK, BUG_CODE_UNKNOWN, KV_RE,
         KNOWN_UNKNOWN_BUG_CODES, OwnerApproval, VALID_TRI_STATE_VERDICTS, _ALLOWED_APPROVAL_KEYS,
         _OWNER_BODY_CONFLICT_RE, _TRAILING_FENCED_APPROVAL_RE, _has_owner_body_conflict, _summary_has_body_conflict,
@@ -90,9 +91,9 @@ try:
     )
     from scripts.ci._release_approval_config import (
         _GLOBAL_CONTRACT_V2_FALLBACK, _OWNER_AI_REF_RE, _OWNER_AK_REF_RE, _RELEASE_APPROVAL_BAN_RE,
-        _STALE_AI_APPROVAL_RE, _build_owner_prompt_header_block, _build_owner_prompt_mode_blocks,
-        _build_owner_prompt_stage_label, _contains_release_approval_ban, _is_stale_ai_only_global_contract,
-        _validate_release_owners_config, _validate_repo_relative_path,
+        _STALE_AI_APPROVAL_RE, _contains_release_approval_ban, _is_stale_ai_only_global_contract,
+        _validate_release_owners_config, _validate_repo_relative_path, build_v4_mission_block,
+        build_v4_review_protocol_block,
     )
 except ImportError:
     from release_approval_dispatch import (  # type: ignore[no-redef]
@@ -102,9 +103,10 @@ except ImportError:
         _is_transient_outcome_unknown, _resolve_outcome_unknown_retries, _resolve_owner_eval_timeout,
         dispatch_chatgpt_owner_eval, dispatch_chatgpt_owner_eval_with_session, dispatch_owner_eval_with_retry,
     )
+    from _release_approval_fence import scan_authoritative_fenced_approvals, strip_approval_wrapper_tags  # type: ignore[no-redef]
     from _release_approval_verdict import (  # type: ignore[no-redef]
         APPROVAL_BLOCK_RE, ApprovalGateDecision, BUG_CODE_BINDING_PROTOCOL_ERROR, BUG_CODE_CONFLICTING_VERDICT,
-        BUG_CODE_DISPATCH_PROTOCOL, BUG_CODE_ELEVEN_QUESTIONS, BUG_CODE_INVALID_VERDICT_TOKEN,
+        BUG_CODE_DISPATCH_PROTOCOL, BUG_CODE_ELEVEN_QUESTIONS, BUG_CODE_EXPLICIT_UNKNOWN_VERDICT, BUG_CODE_INVALID_VERDICT_TOKEN,
         BUG_CODE_MALFORMED_APPROVAL_BLOCK, BUG_CODE_MISSING_APPROVAL_BLOCK, BUG_CODE_UNKNOWN, KV_RE,
         KNOWN_UNKNOWN_BUG_CODES, OwnerApproval, VALID_TRI_STATE_VERDICTS, _ALLOWED_APPROVAL_KEYS,
         _OWNER_BODY_CONFLICT_RE, _TRAILING_FENCED_APPROVAL_RE, _has_owner_body_conflict, _summary_has_body_conflict,
@@ -117,9 +119,9 @@ except ImportError:
     )
     from _release_approval_config import (  # type: ignore[no-redef]
         _GLOBAL_CONTRACT_V2_FALLBACK, _OWNER_AI_REF_RE, _OWNER_AK_REF_RE, _RELEASE_APPROVAL_BAN_RE,
-        _STALE_AI_APPROVAL_RE, _build_owner_prompt_header_block, _build_owner_prompt_mode_blocks,
-        _build_owner_prompt_stage_label, _contains_release_approval_ban, _is_stale_ai_only_global_contract,
-        _validate_release_owners_config, _validate_repo_relative_path,
+        _STALE_AI_APPROVAL_RE, _contains_release_approval_ban, _is_stale_ai_only_global_contract,
+        _validate_release_owners_config, _validate_repo_relative_path, build_v4_mission_block,
+        build_v4_review_protocol_block,
     )
 
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent / "config" / "release-owners.json"
@@ -216,7 +218,6 @@ def build_owner_review_prompt(
     deadline_monotonic: float | None = None,
     clock_fn: Callable[[], float] = time.monotonic,
     pr_candidate_mode: bool = False,
-    total_batch_pr_count: int | None = None,
 ) -> str:
     """Build a self-contained cold-start ChatGPT prompt prepending Global Contract v2 and the owner baseline prompt.
 
@@ -244,9 +245,12 @@ def build_owner_review_prompt(
             global_contract = _read_repo_file(repo_root, DEFAULT_GLOBAL_CONTRACT_PATH, trusted_ref=trusted_ref, deadline_monotonic=deadline_monotonic, clock_fn=clock_fn).strip()
         except (FileNotFoundError, subprocess.CalledProcessError):
             global_contract = _GLOBAL_CONTRACT_V2_FALLBACK
+    global_contract = strip_leading_yaml_frontmatter(global_contract).strip()
     if config.get("schema_version", 1) >= 2 and _is_stale_ai_only_global_contract(global_contract):
         try:
-            fallback_global = _read_repo_file(_CONTROL_PLANE_ROOT, effective_global_path).strip()
+            fallback_global = strip_leading_yaml_frontmatter(
+                _read_repo_file(_CONTROL_PLANE_ROOT, effective_global_path)
+            ).strip()
         except (FileNotFoundError, OSError, ValueError):
             fallback_global = _GLOBAL_CONTRACT_V2_FALLBACK
         global_contract = (
@@ -273,7 +277,6 @@ def build_owner_review_prompt(
 
     role = spec["role"]
     is_chief = bool(spec.get("is_chief_owner"))
-    stage_label = _build_owner_prompt_stage_label(owner_id, is_chief=is_chief, pr_candidate_mode=pr_candidate_mode)
 
     prior_block = _build_stage1_prior_approvals_block(prior_module_approvals)
 
@@ -289,7 +292,7 @@ def build_owner_review_prompt(
             prior_module_approvals=prior_module_approvals,
         )
 
-    pr_list = ", ".join(f"#{n}" for n in pr_numbers) if pr_numbers else "(none)"
+    pr_list = ", ".join(f"#{n}" for n in pr_numbers) if pr_numbers else "（无）"
     scope_result = (
         scope_owner_review_context(owner_id, config, changed_files=changed_files, diff_summary=diff_summary)
         if domain_scoped
@@ -299,18 +302,28 @@ def build_owner_review_prompt(
     effective_diff = scope_result.scoped_diff_summary if scope_result is not None else diff_summary
     files_preview = "\n".join(f"- `{sanitize_path_for_prompt(f)}`" for f in effective_files[:80])
     if len(effective_files) > 80:
-        files_preview += f"\n- ... ({len(effective_files) - 80} more files)"
+        files_preview += f"\n- ...（另有 {len(effective_files) - 80} 个文件）"
     if scope_result is not None and scope_result.cross_module_overview:
         files_preview = f"{scope_result.cross_module_overview}\n{files_preview}"
 
-    baseline_only_block, partial_batch_block = _build_owner_prompt_mode_blocks(
-        baseline_only=baseline_only,
-        partial_batch=partial_batch,
-        release_branch=release_branch,
-        release_sha=release_sha,
-        source_release_branch=source_release_branch,
-        sanitize_path_fn=sanitize_path_for_prompt,
-    )
+    baseline_only_block = ""
+    if baseline_only and not partial_batch:
+        baseline_only_block = (
+            "### 仅基线复审模式（0 个新增候选 PR）\n"
+            "- 所有新入列候选 PR 已剔除，当前 `release_sha` 仅等于已集成基线；仍按同等 Owner 审查标准执行。\n"
+            "- 若已集成基线无真实缺陷或未核实高风险，输出 `verdict: APPROVE`、`rejected_prs: none`；"
+            "若存在真实缺陷，输出 `verdict: REJECT` 并在 `rejected_prs` 列出精确正向 PR 编号（严禁 `REJECT` 配 `none` 或 `[]`）。\n\n"
+        )
+
+    partial_batch_block = ""
+    if partial_batch:
+        src_branch = sanitize_path_for_prompt(str(source_release_branch).strip())
+        partial_batch_block = (
+            "### 前缀小批增量晋升模式\n"
+            f"- 本次为授权前缀小批增量晋升（`--max-commits` / `AIMBA_MAX_COMMITS_PER_BATCH`）：`{release_branch}`（`{release_sha}`）为 `{src_branch}` 的严格前缀切片。\n"
+            f"- 审阅范围严格限定于 `main..{release_sha}` 及上方包含 PR；切勿仅因 `{src_branch}` 包含后续提交或 `{release_branch}` 滞后于 `{src_branch}` 顶端而 `REJECT`。\n"
+            "- 技术、架构、安全、CI 与契约门禁仍严格执行；若批次内 PR 存在真实缺陷，输出 `verdict: REJECT` 并在 `rejected_prs` 列出精确正向 PR 编号（严禁 `REJECT` 配 `none` 或 `[]`）。\n\n"
+        )
 
     effective_scope_fp = domain_scope_fingerprint
     if not is_chief and effective_scope_fp is None and base_sha:
@@ -323,82 +336,84 @@ def build_owner_review_prompt(
             changed_files=changed_files,
             repo=norm_repo,
         )
-    header_block = _build_owner_prompt_header_block(
-        stage_label=stage_label,
-        owner_id=owner_id,
-        role=role,
-        is_chief=is_chief,
-        norm_repo=norm_repo,
-        release_branch=release_branch,
-        release_sha=release_sha,
-        base_sha=base_sha,
-        effective_scope_fp=effective_scope_fp,
-        pr_numbers=pr_numbers,
-        pr_list=pr_list,
-        pr_candidate_mode=pr_candidate_mode,
-        total_batch_pr_count=total_batch_pr_count,
-        release_train_context_line=(
-            ""
-            if pr_candidate_mode
-            else _build_release_train_context_line(
-                release_branch=release_branch,
-                pr_numbers=pr_numbers,
-                integrated_pr_numbers=integrated_pr_numbers,
-                baseline_only=baseline_only,
-                partial_batch=partial_batch,
-                source_release_branch=source_release_branch,
+    if pr_candidate_mode:
+        diff_ref = f"`{base_sha}..{release_sha}`" if base_sha else f"PR HEAD `{release_sha}`"
+        pr_context_line = (
+            f"- 列车背景：单 PR 合入前预审 — PR {pr_list} 为面向基准分支 `{release_branch}` 的未合入 `OPEN` 候选 PR。"
+            f"请严格审阅该 PR diff（{diff_ref}）并将 `release_sha` 原样绑定至 `{release_sha}`；"
+            f"切勿期待 `{release_branch}` 指向 `{release_sha}`，也切勿因 `{release_branch}` 已向前推进而 `REJECT`。\n\n"
+        )
+        header_block = (
+            "## 候选范围与变更\n"
+            f"- 审阅模式：单 PR 合入前预审\n"
+            + (f"- 目标仓库：`{norm_repo}`\n" if norm_repo else "")
+            + f"- 目标基准分支：`{release_branch}`\n"
+            f"- PR 候选 HEAD SHA（将 `release_sha` 原样绑定至此未合入 PR 提交，切勿因 `{release_branch}` 已向前推进而拒收）：`{release_sha}`\n"
+            + (f"- 精确 Diff 范围（`base..head`）：`{base_sha}..{release_sha}`\n" if base_sha else "")
+            + (
+                f"- 领域范围指纹（`base..head`）：`{effective_scope_fp}`\n"
+                if (not is_chief and effective_scope_fp)
+                else ""
             )
-        ),
+            + f"- 包含 PR：{pr_list}\n\n"
+            + pr_context_line
+        )
+    else:
+        header_block = (
+            "## 候选范围与变更\n"
+            + (f"- 目标仓库：`{norm_repo}`\n" if norm_repo else "")
+            + f"- 候选分支：`{release_branch}`\n"
+            f"- 候选 HEAD SHA（必须原样匹配）：`{release_sha}`\n"
+            + (f"- 精确 Diff 范围（`base..head`）：`{base_sha}..{release_sha}`\n" if base_sha else "")
+            + (
+                f"- 领域范围指纹（`base..head`）：`{effective_scope_fp}`\n"
+                if (not is_chief and effective_scope_fp)
+                else ""
+            )
+            + f"- 包含 PR：{pr_list}\n\n"
+            + f"{_build_release_train_context_line(release_branch=release_branch, pr_numbers=pr_numbers, integrated_pr_numbers=integrated_pr_numbers, baseline_only=baseline_only, partial_batch=partial_batch, source_release_branch=source_release_branch)}"
+        )
+    mission_block = build_v4_mission_block(owner_id=owner_id, role=role, is_chief=is_chief)
+    v4_protocol_block = build_v4_review_protocol_block(is_chief=is_chief)
+    rmc_repo = norm_repo or "oahcom/AiMemoryBrainArchitecture"
+    rmc_base = base_sha or trusted_ref or "main"
+    rmc_scope_block = (
+        "### Rmc 仓库只读核查入口（按需取证）\n"
+        f"- 设备与仓库：`vm-43-ubuntu` / `{rmc_repo}`\n"
+        f"- 只读入口：内联信息不足时，按需通过 Rmc 只读工具（`exec_command`、`read`、`search`）执行 "
+        f"`gh api repos/{rmc_repo}/compare/{rmc_base}...{release_sha}`、`gh pr view`、`gh issue view` "
+        f"或工作区 `git diff {rmc_base}..{release_sha}` 核查原始代码与 CI 日志；若内联证据已充分，无需额外探索。\n\n"
     )
-    core_footer_block = (
-        f"## Anti-Bias & Independent Verification\n"
-        f"- Default stance: skeptical and adversarial; independently review the candidate, NOT a rubber-stamp exercise.\n"
-        f"- Do NOT anchor on green CI checks, prior Stage 1 approvals, or another owner's conclusions; independently validate every material claim.\n"
-        f"- Independently verify cross-PR semantic conflicts, architecture and security invariants, edge cases, reversibility/rollback safety, and test blind spots.\n"
-        f"- Verify that each PR understands and preserves original code design intent, boundary contracts, and defensive guards (or explicitly justifies intentional contract evolution); reject symptom-only patches that silently weaken invariants.\n"
-        f"- Cross-Repo Business-Domain Responsibility: path prefixes are baseline trigger signals only, NEVER visibility boundaries; inspect your business domain across the full repository.\n"
-        f"- Anti-Over-Engineering & Anti-Scaffolding Gate: block ONLY P1 structural complexity (unnecessary scaffolding, dead abstractions, patch-on-patch workarounds, duplicated retry/account-switching logic that belongs in `so-mcp`); NEVER reject for style or formatting NITs.\n"
-        f"- Cite exact repository file paths, symbols, or named invariants in `summary` so the rationale is concrete and auditable.\n"
-        f"- Reject and populate exact offending PR numbers in `rejected_prs` if ANY real defect or material unverified risk exists; do not approve on absence of a reproduced failure.\n\n"
-        f"## Baseline Noise & Legacy Process Scope (Non-Blocking)\n"
-        f"- Strict Scope Limit: The baseline-noise exemptions below apply ONLY to pre-existing historical noise completely unrelated to this batch's diff (`base..release_sha`).\n"
-        f"- Fail-Closed Hard Floor: ANY security, contract, gate/CI, invariant, or P1 structural complexity defect introduced or touched by this batch (including any P0/P1 defect excused under a \"legacy\" or \"pre-existing\" label) MUST still trigger a strict Fail-Closed `REJECT`.\n"
-        f"- Pre-existing `main`-baseline failures on non-required workflows completely unrelated to this batch's diff (such as `Repository hygiene` legacy `AID-2027-018` `prompt_file_bytes` or `Work Item manifest schema` with `regressions: 0`) are NOT regressions introduced by the candidate and MUST NOT be used as grounds for `REJECT` when the 6 required CI checks pass.\n"
-        f"- Do NOT `REJECT` already-integrated PRs solely for minor historical reviewer formatting variations (e.g. `VERDICT: APPROVE` vs `Final Verdict: APPROVE`) when `so-mcp` records show genuine independent approval.\n"
-        f"- Separate Conditional Process Exemption (Stage 1): Do NOT `REJECT` in Stage 1 solely for missing a separate pre-train cross-owner sign-off memo when both impacted Owners are independently reviewing this exact candidate in Stage 1/Stage 2 and no technical conflict exists.\n"
-        f"- Pre-Gate Machine Evidence Verification: `verify_review_evidence` has ALREADY machine-verified all included PRs' review evidence, exact HEAD SHA bindings, and worker/reviewer independence before entering this Owner Gate.\n"
-        f"- Non-ChatGPT Worker Sessions: `worker_session` identifiers matching `NON_CHATGPT_WORKER_RE` (`gemini-*` / `opencode-*`, pattern `^(?:gemini|opencode)-[a-z0-9][a-z0-9._-]{{2,63}}$`) are authorized, policy-compliant worker identifiers (not ChatGPT `so-mcp` UUIDs); do NOT `REJECT` because a PR's `worker_session` uses a compliant `gemini-*` or `opencode-*` identifier.\n\n"
-        f"## Trusted Session ID Handling\n"
-        f"If your own `so-mcp` session UUID is not directly visible in-context, write `session_id: NOT_AVAILABLE`. Never fabricate a session UUID; the trusted dispatcher binds your verified `session_id` automatically.\n\n"
-        f"{baseline_only_block}"
-        f"{partial_batch_block}"
-        f"{build_eleven_questions_prompt_block(release_sha=release_sha, trusted_ref=trusted_ref)}"
-        f"## Mandatory Output Contract\n"
-        f"Evaluate cross-PR semantic conflicts, domain/architecture invariants, "
-        f"test blind spots, reversibility, and scope fidelity within your authority. "
-        f"End your response with the exact machine-verifiable block as raw plain text "
-        f"(do NOT wrap it in a Markdown code fence such as ```yaml or ```, and do NOT prefix lines with '>'):\n\n"
-        f"AIMBA_RELEASE_APPROVAL:\n"
+    scope_tail_block = f"{rmc_scope_block}{baseline_only_block}{partial_batch_block}"
+    output_contract_block = (
+        "## 输出格式\n"
+        "在回复末尾直接以纯文本顶格输出以下唯一裁决块（每行 `key: value` 必须位于第 0 列，严禁包裹在 Markdown 代码块或 `>` 引用块中；"
+        "完全省略 `session_id` 字段，切勿编造 UUID，可信调度器会自动绑定你的已校验 `session_id`）：\n\n"
+        "AIMBA_RELEASE_APPROVAL:\n"
         f"owner: {owner_id}\n"
         f"release_sha: {release_sha}\n"
-        f"session_id: NOT_AVAILABLE (if your own so-mcp UUID is not directly visible in-context; otherwise use the visible UUID)\n"
-        f"verdict: APPROVE or REJECT\n"
-        f"rejected_prs: <comma-separated PR numbers if REJECT, or batch_block for unattributable whole-batch block, else none>\n"
-        f"summary: <concise one-line rationale>\n"
+        "verdict: APPROVE | REJECT | UNKNOWN\n"
+        "rejected_prs: <REJECT 时填逗号分隔的精确 PR 编号，不可归因整批阻断填 batch_block，其余情况填 none>\n"
+        "summary: <2–4 句紧凑中文说明：先写业务意图，再给出具体 file:line 与证据依据（UNKNOWN 时指明缺失证据）>\n"
     )
+    core_footer_block = f"{v4_protocol_block}\n\n{output_contract_block}"
     diff_cap = 2000 if (slim_prompt or base_sha) else 6000
     effective_diff_body = effective_diff[:diff_cap]
     if base_sha and not effective_diff_body.strip():
         effective_diff_body = (
-            f"(Slim prompt: inspect exact git range `{base_sha}..{release_sha}` and Included PRs {pr_list}; "
-            "raw diff intentionally omitted.)"
+            f"（精简提示词：按需直接核查精确 git 范围 `{base_sha}..{release_sha}` 及包含 PR {pr_list}，原始 diff 已省略。）"
         )
-    files_header = f"## Changed Files (`{base_sha}..{release_sha}`)\n" if (pr_candidate_mode and base_sha) else f"## Changed Files (`main..{release_branch}`)\n"
+    files_header = (
+        f"### 变更文件（`{base_sha}..{release_sha}`）\n"
+        if (pr_candidate_mode and base_sha)
+        else f"### 变更文件（`main..{release_branch}`）\n"
+    )
     budget_result = enforce_owner_prompt_byte_budget(
-        global_contract=global_contract, baseline_prompt=baseline_prompt,
+        mission_block=mission_block, global_contract=global_contract, baseline_prompt=baseline_prompt,
         header_block=header_block, roster_block=roster_block, prior_block=prior_block,
         files_header=files_header, files_body=files_preview,
-        diff_header="## Diff Summary\n", diff_body=effective_diff_body, core_footer_block=core_footer_block,
+        diff_header="### Diff 摘要\n", diff_body=effective_diff_body,
+        core_footer_block=core_footer_block, scope_tail_block=scope_tail_block, wrap_rules_tag=True,
     )
     prompt_text = budget_result.prompt_text
     if scope_result is not None:
@@ -481,7 +496,19 @@ def _parse_single_approval_block_with_code(
             continue
         fields[key] = m.group(2).strip() if key == "summary" else m.group(2).strip().strip("`")
 
-    missing_keys = sorted(_ALLOWED_APPROVAL_KEYS - set(fields.keys()))
+    trusted_session_id = (expected_session_id or "").strip()
+    if require_expected_session_id and not trusted_session_id:
+        return (
+            None,
+            f"Owner {expected_owner}: missing required dispatcher expected_session_id (Fail-Closed)",
+            BUG_CODE_BINDING_PROTOCOL_ERROR,
+        )
+    required_keys = (
+        _ALLOWED_APPROVAL_KEYS - {"session_id"}
+        if trusted_session_id
+        else _ALLOWED_APPROVAL_KEYS
+    )
+    missing_keys = sorted(required_keys - set(fields.keys()))
     if missing_keys:
         return (
             None,
@@ -492,7 +519,8 @@ def _parse_single_approval_block_with_code(
 
     owner = fields["owner"].upper()
     sha = fields["release_sha"]
-    session_id = fields["session_id"]
+    session_id_omitted = "session_id" not in fields
+    session_id = fields.get("session_id", "")
     verdict = fields["verdict"].upper()
     summary = fields["summary"].strip()
 
@@ -504,16 +532,9 @@ def _parse_single_approval_block_with_code(
             f"Owner {expected_owner}: release_sha mismatch ({sha!r} != {expected_sha!r})",
             BUG_CODE_BINDING_PROTOCOL_ERROR,
         )
-    trusted_session_id = (expected_session_id or "").strip()
-    if require_expected_session_id and not trusted_session_id:
-        return (
-            None,
-            f"Owner {expected_owner}: missing required dispatcher expected_session_id (Fail-Closed)",
-            BUG_CODE_BINDING_PROTOCOL_ERROR,
-        )
     session_id_placeholder = session_id.strip().lower() in {"not_available", "n/a", "auto"}
     if trusted_session_id:
-        if session_id_placeholder:
+        if session_id_omitted or session_id_placeholder:
             session_id = trusted_session_id
         elif session_id != trusted_session_id:
             return (
@@ -523,6 +544,18 @@ def _parse_single_approval_block_with_code(
             )
     elif not session_id or session_id.startswith("<") or session_id_placeholder:
         return None, f"Owner {expected_owner}: missing valid session_id", BUG_CODE_BINDING_PROTOCOL_ERROR
+    if verdict == VERDICT_UNKNOWN:
+        if not summary:
+            return (
+                None,
+                f"Owner {expected_owner}: explicit UNKNOWN verdict missing evidence-gap summary (Fail-Closed)",
+                BUG_CODE_EXPLICIT_UNKNOWN_VERDICT,
+            )
+        return (
+            None,
+            f"Owner {expected_owner}: explicit UNKNOWN verdict (Fail-Closed): {summary}",
+            BUG_CODE_EXPLICIT_UNKNOWN_VERDICT,
+        )
     if verdict not in ("APPROVE", "REJECT"):
         return None, f"Owner {expected_owner}: invalid verdict {verdict!r}", BUG_CODE_INVALID_VERDICT_TOKEN
     if not summary:
@@ -577,6 +610,61 @@ def _parse_single_approval_block_with_code(
     )
 
 
+def _collect_approval_candidates(
+    auth_text: str, block_auth_text: str, tf_match: Any | None, closed_fenced_inners: Sequence[str] = (),
+    *,
+    expected_owner: str, expected_sha: str, ignore_other_target_blocks: bool,
+) -> tuple[list[str], list[str], bool]:
+    """Collect all authoritative unfenced and fenced approval block bodies into one unified list."""
+    def _select(src: str) -> list[re.Match[str]]:
+        found = list(APPROVAL_BLOCK_RE.finditer(src))
+        if ignore_other_target_blocks:
+            return filter_target_approval_matches(found, expected_owner=expected_owner, expected_sha=expected_sha)
+        return found
+
+    body_matches = _select(auth_text)
+    block_clean_matches = (
+        _select(mask_inline_backticks_preserving_offsets(block_auth_text))
+        if body_matches else []
+    )
+    use_block_clean = len(block_clean_matches) == len(body_matches)
+    candidate_bodies = [
+        block_auth_text[block_clean_matches[i].start("body"):block_clean_matches[i].end("body")]
+        if use_block_clean else m.group("body")
+        for i, m in enumerate(body_matches)
+    ]
+    fenced_inners: list[str] = []
+    used_trailing_fence = False
+    fenced_sources = closed_fenced_inners if (tf_match is not None or body_matches) else ()
+    last_idx = len(fenced_sources) - 1
+    for idx, inner in enumerate(fenced_sources):
+        if any(_FENCE_LINE_RE.match(ln) for ln in inner.splitlines()):
+            continue
+        fenced_matches = _select(inner)
+        if not fenced_matches:
+            continue
+        candidate_bodies.extend(m.group("body") for m in fenced_matches)
+        fenced_inners.append(inner)
+        if tf_match is not None and idx == last_idx:
+            used_trailing_fence = True
+    return candidate_bodies, fenced_inners, used_trailing_fence
+
+
+def _has_outside_approval_conflict(auth_text: str, block_auth_text: str, fenced_inners: Sequence[str]) -> bool:
+    """Uniformly scan all authoritative prose outside approval blocks for conflicting rejection signals."""
+    outside_text = APPROVAL_BLOCK_RE.sub("", auth_text)
+    block_outside = outside_text if block_auth_text is auth_text else APPROVAL_BLOCK_RE.sub("", block_auth_text)
+    inner_outside = "\n".join(APPROVAL_BLOCK_RE.sub("", src) for src in fenced_inners)
+    block_conflict_scan = strip_code_for_conflict_scan(block_outside, strip_block_markdown=False)
+    return (
+        has_outside_body_rejection_conflict(outside_text)
+        or (bool(inner_outside) and has_outside_body_rejection_conflict(inner_outside))
+        or _has_outside_backtick_verdict_line_conflict(block_outside)
+        or _has_outside_backtick_verdict_line_conflict(inner_outside)
+        or (block_conflict_scan != outside_text and has_outside_body_rejection_conflict(block_conflict_scan))
+    )
+
+
 def _parse_owner_approval_with_code(
     text: str,
     *,
@@ -592,40 +680,30 @@ def _parse_owner_approval_with_code(
         return None, f"Owner {expected_owner}: missing required dispatcher expected_session_id (Fail-Closed)", BUG_CODE_BINDING_PROTOCOL_ERROR
 
     raw_text = text or ""
-    pre_tf = _TRAILING_FENCED_APPROVAL_RE.search(raw_text) if require_expected_session_id else None
+    fenced_scan = scan_authoritative_fenced_approvals(raw_text) if require_expected_session_id else None
+    pre_tf = fenced_scan.trailing if fenced_scan is not None else None
     auth_text, block_auth_text, aborted_unclosed = strip_non_authoritative_both_with_meta(
         raw_text[:pre_tf.start()] if pre_tf is not None else raw_text
     )
-    matches = list(APPROVAL_BLOCK_RE.finditer(auth_text))
-    if ignore_other_target_blocks:
-        matches = filter_target_approval_matches(matches, expected_owner=expected_owner, expected_sha=expected_sha)
-    used_trailing_fence = False
-    tf_match: re.Match[str] | None = None
-    if not matches and require_expected_session_id and not aborted_unclosed:
-        tf_match = pre_tf
-        if tf_match is not None:
-            inner = tf_match.group("inner")
-            if not any(_FENCE_LINE_RE.match(ln) for ln in inner.splitlines()):
-                matches = list(APPROVAL_BLOCK_RE.finditer(inner))
-                if ignore_other_target_blocks:
-                    matches = filter_target_approval_matches(matches, expected_owner=expected_owner, expected_sha=expected_sha)
-                used_trailing_fence = bool(matches)
-    if not matches:
+    auth_text = strip_approval_wrapper_tags(auth_text)
+    block_auth_text = strip_approval_wrapper_tags(
+        block_auth_text,
+        preserve_inline_backticks=True,
+        mask_fn=mask_inline_backticks_preserving_offsets,
+    )
+    tf_match = pre_tf if (require_expected_session_id and not aborted_unclosed) else None
+    closed_fenced_inners = fenced_scan.closed_inners if fenced_scan is not None else ()
+    candidate_bodies, fenced_inners, used_trailing_fence = _collect_approval_candidates(
+        auth_text, block_auth_text, tf_match, closed_fenced_inners,
+        expected_owner=expected_owner, expected_sha=expected_sha, ignore_other_target_blocks=ignore_other_target_blocks,
+    )
+    if not candidate_bodies:
         if _has_owner_body_conflict(strip_code_for_conflict_scan(block_auth_text, strip_block_markdown=False)):
             return None, f"Owner {expected_owner}: conflicting rejection phrase in authoritative body", BUG_CODE_CONFLICTING_VERDICT
         return None, f"Owner {expected_owner}: missing authoritative AIMBA_RELEASE_APPROVAL block", BUG_CODE_MISSING_APPROVAL_BLOCK
 
-    block_clean_matches = (
-        list(APPROVAL_BLOCK_RE.finditer(mask_inline_backticks_preserving_offsets(block_auth_text)))
-        if not used_trailing_fence else []
-    )
-    use_block_clean_bodies = not used_trailing_fence and len(block_clean_matches) == len(matches)
     parsed_blocks: list[OwnerApproval] = []
-    for idx_m, m in enumerate(matches):
-        body_slice = (
-            block_auth_text[block_clean_matches[idx_m].start("body"):block_clean_matches[idx_m].end("body")]
-            if use_block_clean_bodies else m.group("body")
-        )
+    for body_slice in candidate_bodies:
         item, reason, code = _parse_single_approval_block_with_code(
             body_slice,
             expected_owner=expected_owner,
@@ -634,7 +712,10 @@ def _parse_owner_approval_with_code(
             require_expected_session_id=require_expected_session_id,
         )
         if item is None:
-            if "summary must cite concrete review rationale" in reason:
+            if (
+                "summary must cite concrete review rationale" in reason
+                or code == BUG_CODE_EXPLICIT_UNKNOWN_VERDICT
+            ):
                 return None, reason, code
             return None, f"Owner {expected_owner}: malformed/conflicting AIMBA_RELEASE_APPROVAL block ({reason})", code
         parsed_blocks.append(item)
@@ -644,19 +725,8 @@ def _parse_owner_approval_with_code(
         return None, f"Owner {expected_owner}: conflicting AIMBA_RELEASE_APPROVAL blocks ({sorted(verdicts)})", BUG_CODE_CONFLICTING_VERDICT
 
     chosen = parsed_blocks[-1]
-    if chosen.verdict == "APPROVE":
-        outside_text = auth_text if used_trailing_fence else APPROVAL_BLOCK_RE.sub("", auth_text)
-        block_outside = outside_text if block_auth_text is auth_text else (block_auth_text if used_trailing_fence else APPROVAL_BLOCK_RE.sub("", block_auth_text))
-        inner_outside = APPROVAL_BLOCK_RE.sub("", tf_match.group("inner")) if used_trailing_fence and tf_match is not None else ""
-        block_conflict_scan = strip_code_for_conflict_scan(block_outside, strip_block_markdown=False)
-        if (
-            has_outside_body_rejection_conflict(outside_text)
-            or (inner_outside and has_outside_body_rejection_conflict(inner_outside))
-            or _has_outside_backtick_verdict_line_conflict(block_outside)
-            or _has_outside_backtick_verdict_line_conflict(inner_outside)
-            or (block_conflict_scan != outside_text and has_outside_body_rejection_conflict(block_conflict_scan))
-        ):
-            return None, f"Owner {expected_owner}: conflicting rejection phrase in authoritative body", BUG_CODE_CONFLICTING_VERDICT
+    if chosen.verdict == "APPROVE" and _has_outside_approval_conflict(auth_text, block_auth_text, fenced_inners):
+        return None, f"Owner {expected_owner}: conflicting rejection phrase in authoritative body", BUG_CODE_CONFLICTING_VERDICT
     if require_eleven_questions:
         eq_prefix = _extract_eleven_questions_prefix(
             raw_text, tf_match=tf_match, used_trailing_fence=used_trailing_fence,

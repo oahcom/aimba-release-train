@@ -68,12 +68,47 @@ APPROVAL_BLOCK_RE = re.compile(
 )
 KV_RE = re.compile(r"^\s*([a-zA-Z0-9_-]+)\s*:\s*(.*?)\s*$")
 _ALLOWED_APPROVAL_KEYS = frozenset({"owner", "release_sha", "session_id", "verdict", "rejected_prs", "summary"})
+_DECORATIVE_APPROVAL_WRAPPER_TAG_RE = re.compile(
+    r"</?(?:escape|box|badge)(?:(?=[ \t/>])(?:[^\"'<>\r\n]|\"[^\"\r\n]*\"|\'[^\'\r\n]*\')*)?>",
+    re.IGNORECASE,
+)
+
+
+def strip_approval_wrapper_tags(
+    text: str,
+    *,
+    preserve_inline_backticks: bool = False,
+    mask_fn: Any = None,
+) -> str:
+    """Deterministically strip decorative `<escape>`, `<box>`, and `<badge>` wrapper tags.
+
+    Called only on already-authoritative text (after code-fence/blockquote stripping) so
+    non-authoritative spoofed blocks and dual-block conflict checks remain strictly Fail-Closed.
+    """
+    if not text or "<" not in text:
+        return text
+    if not preserve_inline_backticks or "`" not in text:
+        return _DECORATIVE_APPROVAL_WRAPPER_TAG_RE.sub("", text)
+    _mask = mask_fn or mask_inline_backticks_preserving_offsets
+    masked = _mask(text)
+    if "<" not in masked:
+        return text
+    out: list[str] = []
+    last = 0
+    for m in _DECORATIVE_APPROVAL_WRAPPER_TAG_RE.finditer(masked):
+        out.append(text[last:m.start()])
+        last = m.end()
+    if last == 0:
+        return text
+    out.append(text[last:])
+    return "".join(out)
 
 
 @dataclass(frozen=True)
 class _TrailingFenceMatch:
     start_pos: int
     inner: str
+    prior_fenced_inners: tuple[str, ...] = ()
 
     def start(self) -> int:
         return self.start_pos
@@ -82,6 +117,12 @@ class _TrailingFenceMatch:
         if name == "inner":
             return self.inner
         raise IndexError(name)
+
+
+@dataclass(frozen=True)
+class _FencedApprovalScan:
+    trailing: _TrailingFenceMatch | None = None
+    closed_inners: tuple[str, ...] = ()
 
 
 def _scan_closed_fence(s: str, pos: int, fchar: str, flen: int, lf_only: bool = False) -> tuple[int, int, int] | None:
@@ -119,13 +160,68 @@ def _extract_trailing_fence_inner(trimmed: str, next_start: int, close_start: in
     return trimmed[next_start:inner_end]
 
 
-def find_trailing_fenced_approval(text: str) -> _TrailingFenceMatch | None:
-    """Strict O(N) forward scanner locating a properly paired trailing approval fence in authoritative context."""
+def _extract_fenced_approval_inner(
+    trimmed: str, open_line: str, next_start: int, close_start: int, close_end: int
+) -> str | None:
+    if not _OPEN_FENCE_LINE_RE.match(open_line) or not _CLOSE_FENCE_LINE_RE.match(trimmed[close_start:close_end]):
+        return None
+    raw_inner = _extract_trailing_fence_inner(trimmed, next_start, close_start)
+    inner = strip_approval_wrapper_tags(raw_inner, preserve_inline_backticks=True)
+    if inner != raw_inner:
+        inner = inner.lstrip("\r\n")
+    return inner if _INNER_APPROVAL_HEADER_RE.match(inner) else None
+
+
+def _skip_html_at(
+    trimmed: str,
+    i: int,
+    next_gt: int,
+    has_auth_html: bool,
+    tag_memo: list[Any],
+    cdata_cursor: list[Any],
+) -> tuple[int, int]:
+    """Advance past an HTML comment/block/tag at ``i``; return ``(-1, next_gt)`` if unclosed or ``(-2, next_gt)`` if none."""
+    nxt = trimmed[i + 1 : i + 2]
+    if has_auth_html:
+        if nxt == "!" and trimmed.startswith("--", i + 2):
+            nxt_i = _find_html_comment_end(trimmed, i)
+            return (-1 if nxt_i == -1 else nxt_i), next_gt
+        if nxt in _AUTH_LT_SECOND_CHARS:
+            nxt_i, next_gt = _skip_auth_html_block(trimmed, i, next_gt)
+            if nxt_i != -2:
+                return nxt_i, next_gt
+    if nxt and (nxt.isalpha() or nxt in "/!?"):
+        tag_end, next_gt = _try_skip_inline_html_tag(trimmed, i, next_gt, tag_memo, cdata_cursor)
+        if tag_end != -1:
+            return tag_end + 1, next_gt
+    return -2, next_gt
+
+
+def _skip_inline_backticks_at(trimmed: str, i: int, n: int) -> int:
+    """Advance past a paired inline backtick span starting at ``i``; return ``-1`` if unclosed."""
+    j = i
+    while j < n and trimmed[j] == "`":
+        j += 1
+    ticks = j - i
+    if ticks == 1:
+        cand = trimmed.find("`", j)
+        if cand != -1 and (cand + 1 >= n or trimmed[cand + 1] != "`"):
+            return cand + 1
+        found = -1 if cand == -1 else _find_closing_backticks(trimmed, cand, 1)
+    else:
+        found = _find_closing_backticks(trimmed, j, ticks)
+    return -1 if found == -1 else found + ticks
+
+
+def scan_authoritative_fenced_approvals(text: str) -> _FencedApprovalScan:
+    """Single-pass O(N) forward scanner collecting all top-level closed authoritative fenced approval blocks
+    and identifying any trailing fenced approval match.
+    """
     trimmed = (text or "").rstrip()
-    if not trimmed or not _ends_with_closing_fence_line(trimmed):
-        return None
+    if not trimmed or ("`" not in trimmed and "~" not in trimmed):
+        return _FencedApprovalScan()
     if "aimba_release_approval" not in trimmed.lower():
-        return None
+        return _FencedApprovalScan()
     n = len(trimmed)
     i = 0
     next_gt = -2
@@ -136,6 +232,7 @@ def find_trailing_fenced_approval(text: str) -> _TrailingFenceMatch | None:
     next_re = _NEXT_INTERESTING_RE if has_html_for_scan else _NEXT_INTERESTING_NO_HTML_RE
     tag_memo: list[Any] = [-2, -2, set()]
     cdata_cursor: list[Any] = [-2]
+    closed_inners: list[str] = []
     while i < n:
         if (i == 0 or trimmed[i - 1] in _LINE_BREAK_CHARS) and (trimmed[i] in ">`~" or trimmed[i].isspace()):
             line_end, next_start = _next_line_span(trimmed, i)
@@ -148,52 +245,31 @@ def find_trailing_fenced_approval(text: str) -> _TrailingFenceMatch | None:
                 fence = fm.group(1)
                 closed = _scan_closed_fence(trimmed, next_start, fence[0], len(fence), lf_only)
                 if closed is None:
-                    return None
+                    return _FencedApprovalScan(closed_inners=tuple(closed_inners))
                 close_start, close_end, after_close = closed
+                inner = _extract_fenced_approval_inner(trimmed, line, next_start, close_start, close_end)
                 if after_close >= n:
-                    if not _OPEN_FENCE_LINE_RE.match(line) or not _CLOSE_FENCE_LINE_RE.match(trimmed[close_start:close_end]):
-                        return None
-                    inner = _extract_trailing_fence_inner(trimmed, next_start, close_start)
-                    return _TrailingFenceMatch(start_pos=i, inner=inner) if _INNER_APPROVAL_HEADER_RE.match(inner) else None
+                    if inner is None:
+                        return _FencedApprovalScan(closed_inners=tuple(closed_inners))
+                    trailing = _TrailingFenceMatch(start_pos=i, inner=inner, prior_fenced_inners=tuple(closed_inners))
+                    closed_inners.append(inner)
+                    return _FencedApprovalScan(trailing=trailing, closed_inners=tuple(closed_inners))
+                if inner is not None:
+                    closed_inners.append(inner)
                 i = after_close
                 continue
         if has_html_for_scan and trimmed[i] == "<":
-            nxt = trimmed[i + 1 : i + 2]
-            if has_auth_html:
-                if nxt == "!" and trimmed.startswith("--", i + 2):
-                    nxt_i = _find_html_comment_end(trimmed, i)
-                    if nxt_i == -1:
-                        return None
-                    i = nxt_i
-                    continue
-                if nxt in _AUTH_LT_SECOND_CHARS:
-                    nxt_i, next_gt = _skip_auth_html_block(trimmed, i, next_gt)
-                    if nxt_i == -1:
-                        return None
-                    if nxt_i != -2:
-                        i = nxt_i
-                        continue
-            if nxt and (nxt.isalpha() or nxt in "/!?"):
-                tag_end, next_gt = _try_skip_inline_html_tag(trimmed, i, next_gt, tag_memo, cdata_cursor)
-                if tag_end != -1:
-                    i = tag_end + 1
-                    continue
+            nxt_i, next_gt = _skip_html_at(trimmed, i, next_gt, has_auth_html, tag_memo, cdata_cursor)
+            if nxt_i == -1:
+                return _FencedApprovalScan(closed_inners=tuple(closed_inners))
+            if nxt_i != -2:
+                i = nxt_i
+                continue
         if trimmed[i] == "`":
-            j = i
-            while j < n and trimmed[j] == "`":
-                j += 1
-            ticks = j - i
-            if ticks == 1:
-                cand = trimmed.find("`", j)
-                if cand != -1 and (cand + 1 >= n or trimmed[cand + 1] != "`"):
-                    i = cand + 1
-                    continue
-                found = -1 if cand == -1 else _find_closing_backticks(trimmed, cand, 1)
-            else:
-                found = _find_closing_backticks(trimmed, j, ticks)
-            if found == -1:
-                return None
-            i = found + ticks
+            nxt_i = _skip_inline_backticks_at(trimmed, i, n)
+            if nxt_i == -1:
+                return _FencedApprovalScan(closed_inners=tuple(closed_inners))
+            i = nxt_i
             continue
         if trimmed[i] in _LINE_BREAK_CHARS:
             i += 2 if trimmed[i] == "\r" and i + 1 < n and trimmed[i + 1] == "\n" else 1
@@ -205,7 +281,15 @@ def find_trailing_fenced_approval(text: str) -> _TrailingFenceMatch | None:
         if sm is None:
             break
         i = sm.end() if sm.group(0)[0] in _LINE_BREAK_CHARS else sm.start()
-    return None
+    return _FencedApprovalScan(closed_inners=tuple(closed_inners))
+
+
+def find_trailing_fenced_approval(text: str) -> _TrailingFenceMatch | None:
+    """Strict O(N) forward scanner locating a properly paired trailing approval fence in authoritative context."""
+    trimmed = (text or "").rstrip()
+    if not trimmed or not _ends_with_closing_fence_line(trimmed):
+        return None
+    return scan_authoritative_fenced_approvals(trimmed).trailing
 
 
 class _TrailingFencedApprovalMatcher:
@@ -290,7 +374,11 @@ def _extract_eleven_questions_prefix(
         pre_clean = strip_non_authoritative_block_markdown(raw_text[:tf_match.start()])
         pre_blocks = list(APPROVAL_BLOCK_RE.finditer(_mask(pre_clean)))
         return pre_clean[_approval_match_kv_end(pre_blocks[-1]):] if pre_blocks else pre_clean
-    block_clean = strip_non_authoritative_block_markdown(raw_text)
+    block_clean = strip_approval_wrapper_tags(
+        strip_non_authoritative_block_markdown(raw_text),
+        preserve_inline_backticks=True,
+        mask_fn=_mask,
+    )
     all_matches = list(APPROVAL_BLOCK_RE.finditer(_mask(block_clean)))
     block_matches = filter_target_approval_matches(all_matches, expected_owner=expected_owner, expected_sha=expected_sha) if ignore_other_target_blocks else all_matches
     block_start = block_matches[-1].start() if block_matches else 0

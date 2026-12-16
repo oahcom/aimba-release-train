@@ -891,6 +891,232 @@ class ReleaseApprovalConflictCasesTestCase(unittest.TestCase):
                 assert parsed_ok is not None
                 self.assertEqual(parsed_ok.verdict, "APPROVE")
 
+    def test_case_5b_unfenced_and_fenced_conflicting_blocks_fail_closed(self) -> None:
+        sid = "5b5b5b5b-5b5b-4b5b-8b5b-5b5b5b5b5b5b"
+        approve_block = (
+            "AIMBA_RELEASE_APPROVAL:\n"
+            "owner: K\n"
+            f"release_sha: {SHA}\n"
+            f"session_id: {sid}\n"
+            "verdict: APPROVE\n"
+            "rejected_prs: none\n"
+            "summary: Verified release approval parser invariants across scripts/ci/release_approval.py.\n"
+        )
+        reject_block = (
+            "AIMBA_RELEASE_APPROVAL:\n"
+            "owner: K\n"
+            f"release_sha: {SHA}\n"
+            f"session_id: {sid}\n"
+            "verdict: REJECT\n"
+            "rejected_prs: #4230\n"
+            "summary: PR #4230 introduces a P1 approval bypass in scripts/ci/release_approval.py.\n"
+        )
+        unknown_block = (
+            "AIMBA_RELEASE_APPROVAL:\n"
+            "owner: K\n"
+            f"release_sha: {SHA}\n"
+            f"session_id: {sid}\n"
+            "verdict: UNKNOWN\n"
+            "rejected_prs: none\n"
+            "summary: Missing CI logs for PR #4230; cannot verify rollback safety.\n"
+        )
+
+        conflict_cases = (
+            (
+                "case_5b_unfenced_approve_plus_trailing_fenced_reject",
+                f"Review notes:\n\n{approve_block}\n\n```text\n{reject_block}```\n",
+            ),
+            (
+                "symmetric_unfenced_reject_plus_trailing_fenced_approve",
+                f"Review notes:\n\n{reject_block}\n\n```text\n{approve_block}```\n",
+            ),
+            (
+                "dual_separate_fences_approve_then_reject",
+                f"```text\n{approve_block}```\n\n```text\n{reject_block}```\n",
+            ),
+            (
+                "dual_separate_fences_reject_then_approve",
+                f"```text\n{reject_block}```\n\n```text\n{approve_block}```\n",
+            ),
+            (
+                "dual_blocks_inside_single_trailing_fence",
+                f"```text\n{approve_block}\n{reject_block}```\n",
+            ),
+        )
+        for label, payload in conflict_cases:
+            with self.subTest(conflict_case=label):
+                parsed, reason = ra.parse_owner_approval(
+                    payload,
+                    expected_owner="K",
+                    expected_sha=SHA,
+                    expected_session_id=sid,
+                    require_expected_session_id=True,
+                )
+                self.assertIsNone(parsed, f"Expected fail-closed for {label}, got {parsed!r}")
+                self.assertIn("conflicting", reason.lower())
+                tri, tri_reason = ra.parse_owner_approval_tristate(
+                    payload,
+                    expected_owner="K",
+                    expected_sha=SHA,
+                    expected_session_id=sid,
+                    require_expected_session_id=True,
+                )
+                self.assertEqual(tri.verdict, ra.VERDICT_UNKNOWN, tri_reason)
+                self.assertTrue(tri.is_bug)
+                self.assertEqual(tri.bug_code, ra.BUG_CODE_CONFLICTING_VERDICT)
+
+        # Unfenced APPROVE + trailing fenced explicit UNKNOWN must also fail closed (never silently APPROVE)
+        unknown_payload = f"Review notes:\n\n{approve_block}\n\n```text\n{unknown_block}```\n"
+        tri_unk, unk_reason = ra.parse_owner_approval_tristate(
+            unknown_payload,
+            expected_owner="K",
+            expected_sha=SHA,
+            expected_session_id=sid,
+            require_expected_session_id=True,
+        )
+        self.assertEqual(tri_unk.verdict, ra.VERDICT_UNKNOWN, unk_reason)
+        self.assertTrue(tri_unk.is_bug)
+        self.assertEqual(tri_unk.bug_code, ra.BUG_CODE_EXPLICIT_UNKNOWN_VERDICT)
+
+        # Consistent unfenced APPROVE + trailing fenced APPROVE remains valid APPROVE
+        consistent_payload = f"Review notes:\n\n{approve_block}\n\n```text\n{approve_block}```\n"
+        parsed_ok, ok_reason = ra.parse_owner_approval(
+            consistent_payload,
+            expected_owner="K",
+            expected_sha=SHA,
+            expected_session_id=sid,
+            require_expected_session_id=True,
+        )
+        self.assertIsNotNone(parsed_ok, ok_reason)
+        assert parsed_ok is not None
+        self.assertEqual(parsed_ok.verdict, "APPROVE")
+
+    def test_non_trailing_fenced_conflict_bypass_vectors_fail_closed_and_preserve_single_block_contract(self) -> None:
+        sid = "5c5c5c5c-5c5c-4c5c-8c5c-5c5c5c5c5c5c"
+        approve_block = (
+            "AIMBA_RELEASE_APPROVAL:\n"
+            "owner: K\n"
+            f"release_sha: {SHA}\n"
+            f"session_id: {sid}\n"
+            "verdict: APPROVE\n"
+            "rejected_prs: none\n"
+            "summary: Verified release approval parser invariants across scripts/ci/release_approval.py.\n"
+        )
+        reject_block = (
+            "AIMBA_RELEASE_APPROVAL:\n"
+            "owner: K\n"
+            f"release_sha: {SHA}\n"
+            f"session_id: {sid}\n"
+            "verdict: REJECT\n"
+            "rejected_prs: #4230\n"
+            "summary: PR #4230 introduces a P1 approval bypass in scripts/ci/release_approval.py.\n"
+        )
+        unknown_block = (
+            "AIMBA_RELEASE_APPROVAL:\n"
+            "owner: K\n"
+            f"release_sha: {SHA}\n"
+            f"session_id: {sid}\n"
+            "verdict: UNKNOWN\n"
+            "rejected_prs: none\n"
+            "summary: Missing CI logs for PR #4230; cannot verify rollback safety.\n"
+        )
+        other_owner_block = (
+            "AIMBA_RELEASE_APPROVAL:\n"
+            "owner: B\n"
+            f"release_sha: {SHA}\n"
+            f"session_id: {sid}\n"
+            "verdict: REJECT\n"
+            "rejected_prs: #4230\n"
+            "summary: Owner B cited a separate module concern in quoted context.\n"
+        )
+
+        # Repro A/B/C/D: closed top-level fenced REJECT must never be dropped when document tail is not an approval fence
+        bypass_conflicts = (
+            ("repro_a_fenced_reject_then_unfenced_approve", f"```text\n{reject_block}```\n\n{approve_block}"),
+            ("repro_b_case5b_plus_trailing_prose", f"{approve_block}\n\n```text\n{reject_block}```\n\nDone.\n"),
+            (
+                "repro_c_case5b_plus_trailing_non_approval_fence",
+                f"{approve_block}\n\n```text\n{reject_block}```\n\n```bash\necho ok\n```\n",
+            ),
+            (
+                "repro_d_case5b_plus_trailing_unclosed_fence",
+                f"{approve_block}\n\n```text\n{reject_block}```\n\n```text\nunclosed\n",
+            ),
+        )
+        for label, payload in bypass_conflicts:
+            with self.subTest(bypass_conflict=label):
+                parsed, reason = ra.parse_owner_approval(
+                    payload,
+                    expected_owner="K",
+                    expected_sha=SHA,
+                    expected_session_id=sid,
+                    require_expected_session_id=True,
+                )
+                self.assertIsNone(parsed, f"Expected fail-closed for {label}, got {parsed!r}")
+                self.assertIn("conflicting", reason.lower())
+                tri, tri_reason = ra.parse_owner_approval_tristate(
+                    payload,
+                    expected_owner="K",
+                    expected_sha=SHA,
+                    expected_session_id=sid,
+                    require_expected_session_id=True,
+                )
+                self.assertEqual(tri.verdict, ra.VERDICT_UNKNOWN, tri_reason)
+                self.assertTrue(tri.is_bug)
+                self.assertEqual(tri.bug_code, ra.BUG_CODE_CONFLICTING_VERDICT)
+
+        # Non-trailing fenced explicit UNKNOWN + unfenced APPROVE must also fail closed
+        for label, payload in (
+            ("repro_a_fenced_unknown_then_unfenced_approve", f"```text\n{unknown_block}```\n\n{approve_block}"),
+            ("repro_b_unfenced_approve_fenced_unknown_plus_done", f"{approve_block}\n\n```text\n{unknown_block}```\n\nDone.\n"),
+        ):
+            with self.subTest(bypass_unknown=label):
+                tri_unk, unk_reason = ra.parse_owner_approval_tristate(
+                    payload,
+                    expected_owner="K",
+                    expected_sha=SHA,
+                    expected_session_id=sid,
+                    require_expected_session_id=True,
+                )
+                self.assertEqual(tri_unk.verdict, ra.VERDICT_UNKNOWN, unk_reason)
+                self.assertTrue(tri_unk.is_bug)
+                self.assertEqual(tri_unk.bug_code, ra.BUG_CODE_EXPLICIT_UNKNOWN_VERDICT)
+
+        # Positive controls: legitimate single blocks must not be false-rejected
+        for label, payload, ignore_other in (
+            ("single_unfenced_approve_plus_trailing_prose", f"{approve_block}\n\nDone.\n", False),
+            ("single_unfenced_approve_plus_trailing_non_approval_fence", f"{approve_block}\n\n```bash\necho ok\n```\n", False),
+            ("single_trailing_fenced_approve", f"Review notes.\n\n```text\n{approve_block}```\n", False),
+            (
+                "single_unfenced_approve_plus_other_owner_fenced_block_ignored",
+                f"```text\n{other_owner_block}```\n\n{approve_block}",
+                True,
+            ),
+        ):
+            with self.subTest(positive_control=label):
+                tri_ok, ok_reason = ra.parse_owner_approval_tristate(
+                    payload,
+                    expected_owner="K",
+                    expected_sha=SHA,
+                    expected_session_id=sid,
+                    require_expected_session_id=True,
+                    ignore_other_target_blocks=ignore_other,
+                )
+                self.assertEqual(tri_ok.verdict, ra.VERDICT_APPROVE, ok_reason)
+                self.assertFalse(tri_ok.is_bug)
+
+        # Existing standalone fenced contract: non-trailing single fenced APPROVE + trailing prose remains Fail-Closed
+        tri_non_trailing, nt_reason = ra.parse_owner_approval_tristate(
+            f"Review notes.\n\n```text\n{approve_block}```\n\nDone.\n",
+            expected_owner="K",
+            expected_sha=SHA,
+            expected_session_id=sid,
+            require_expected_session_id=True,
+        )
+        self.assertEqual(tri_non_trailing.verdict, ra.VERDICT_UNKNOWN, nt_reason)
+        self.assertTrue(tri_non_trailing.is_bug)
+        self.assertEqual(tri_non_trailing.bug_code, ra.BUG_CODE_MISSING_APPROVAL_BLOCK)
+
     def test_p1_closed_html_attr_unicode_escape_without_colon_and_changes_requested(self) -> None:
         import scripts.ci._release_approval_body_conflict as rabc
 
