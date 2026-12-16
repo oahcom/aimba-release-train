@@ -42,6 +42,7 @@ from release_train_selection_replay import (
     _top_up_replayed_slots,
     _verify_integrated_pr_evidence,
     _verify_partial_batch_boundary,
+    prepare_staging_attested_batch, rollback_unpaired_replayed_commits,
 )
 from _release_train_integrated_conflict_guard import invoke_eject_replay_failures
 
@@ -404,7 +405,8 @@ def _initialize_and_top_up_staging_branch(
     initialize_staging_branch_fn: Callable[..., Any], eject_replay_failures_fn: Callable[..., Any], lock_file: Any = None,
 ) -> Tuple[str, List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Initialize staging branch from verified integrated commits, top up slots on replay ejections, and eject failures."""
-    skipped_bridge = len(verified_integrated) < commit_shas_count or bool(already_replayed_shas)
+    verified_integrated = prepare_staging_attested_batch(verified_integrated, raw_commit_shas, already_replayed_shas, run_audit_fn, ejected, batch_state, isolated_unverified=isolated_unverified, repo_dir=tmpdir)
+    skipped_bridge = len(verified_integrated) != commit_shas_count or bool(already_replayed_shas)
     staging_integration_ref = (
         None if (skipped_bridge or bool(isolated_unverified)) else (cut_sha if partial_batch else integration_ref)
     )
@@ -421,6 +423,7 @@ def _initialize_and_top_up_staging_branch(
     integration_base_sha, replayed_integrated, replay_ejections = initialize_staging_branch_fn(
         staging_branch, main_sha, verified_integrated, run_git, **init_kwargs,
     )
+    integration_base_sha, replayed_integrated, replay_ejections = rollback_unpaired_replayed_commits(staging_branch, main_sha, integration_base_sha, replayed_integrated, replay_ejections, initialize_staging_branch_fn, run_git, init_kwargs)
     if effective_max > 0 and replay_ejections and len(replayed_integrated) < effective_max:
         new_head = _top_up_replayed_slots(
             gh, tmpdir, raw_commit_shas, already_replayed_shas, commit_shas_count,
@@ -428,6 +431,8 @@ def _initialize_and_top_up_staging_branch(
             effective_max=effective_max, convergence_ref=integration_ref,
             run_audit_fn=run_audit_fn, run_git=run_git, batch_state=batch_state,
             isolate_unverified=isolate_unverified, ejected=ejected,
+            staging_branch=staging_branch, main_sha=main_sha,
+            initialize_staging_branch_fn=initialize_staging_branch_fn, init_kwargs=init_kwargs,
         )
         if new_head:
             integration_base_sha = new_head

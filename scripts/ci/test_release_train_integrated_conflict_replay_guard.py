@@ -343,11 +343,12 @@ def test_phase0_null_pr_main_hotfix_conflict_unblocks_and_ejects_attesting_pr(tm
         blocking_reason="#None: cherry_pick_conflict_after_main_hotfix",
     )
     assert rc_no_partial == ("blocked_transient", 120, "transient_replay_blocked")
+    # Issue #324: promoted=False with only transient ejections must back off even when partial_batch=True.
     rc_partial = classify_retry_outcome_impl(
         status="blocked", promoted=False, partial_batch=True, ejected=ejected,
         blocking_reason="#None: cherry_pick_conflict_after_main_hotfix",
     )
-    assert rc_partial == ("progress", 0, "none")
+    assert rc_partial == ("blocked_transient", 120, "transient_replay_blocked")
 
     # 2) Unassociated direct commit (pr_number=None, no attested_by_pr) must warn + defer transiently
     _git(repo, "checkout", "-B", "release-staging/2026-12-14", hotfix_main_sha)

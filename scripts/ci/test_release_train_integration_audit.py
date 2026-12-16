@@ -133,6 +133,7 @@ class ReleaseTrainP0Issue2858Tests(unittest.TestCase):
                 "state": "MERGED",
                 "mergedAt": "2026-12-06T00:00:00Z",
                 "baseRefName": "release/2026-12-06",
+                "labels": [],
                 "mergeCommit": {
                     "oid": commit_sha,
                 },
@@ -200,7 +201,7 @@ class ReleaseTrainP0Issue2858Tests(unittest.TestCase):
             "number": 2949, "state": "MERGED",
             "mergedAt": "2026-12-07T08:00:00Z",
             "baseRefName": "release/2026-12-07",
-            "headRefOid": "8" * 40, "mergeCommit": {"oid": sha},
+            "headRefOid": "8" * 40, "mergeCommit": {"oid": sha}, "labels": [],
         }
         evidence_calls = []
         verified, rejected = audit_integrated_commits(
@@ -271,7 +272,7 @@ class ReleaseTrainP0Issue2858Tests(unittest.TestCase):
             "number": 2949, "state": "MERGED",
             "mergedAt": "2026-12-07T08:00:00Z",
             "baseRefName": "release/2026-12-07",
-            "headRefOid": "f" * 40, "mergeCommit": {"oid": sha},
+            "headRefOid": "f" * 40, "mergeCommit": {"oid": sha}, "labels": [],
         }
         for evidence_result in (False, (False, "11-field evidence invalid")):
             with self.subTest(evidence_result=evidence_result):
@@ -298,6 +299,7 @@ class ReleaseTrainP0Issue2858Tests(unittest.TestCase):
                 "state": "MERGED",
                 "mergedAt": "2026-12-06T00:00:00Z",
                 "baseRefName": "release/2026-12-06",
+                "labels": [],
                 "mergeCommit": {
                     "oid": "d" * 40,
                 },
@@ -616,6 +618,7 @@ class IntegrationProvenanceContractTests(unittest.TestCase):
             "mergedAt": merged_at,
             "baseRefName": base,
             "mergeCommit": {"oid": sha},
+            "labels": [],
         }
 
     @staticmethod
@@ -649,6 +652,38 @@ class IntegrationProvenanceContractTests(unittest.TestCase):
         self.assertEqual(len(rejected), 1)
         self.assertIn("not the audited integration branch", rejected[0]["reason"])
         self.assertIn("'main'", rejected[0]["reason"])
+        evidence.assert_not_called()
+
+    def test_missing_or_malformed_labels_fail_closed_with_auditable_reason(self) -> None:
+        sha = "9" * 40
+        commit = {"sha": sha, "subject": "fix: metadata boundary (#2909)"}
+        cases = ("missing", None, {"edges": []}, [None])
+
+        for labels in cases:
+            with self.subTest(labels=labels):
+                meta = self._meta(2909, sha)
+                if labels == "missing":
+                    meta.pop("labels")
+                else:
+                    meta["labels"] = labels
+                (verified, rejected), evidence = self._audit(commit, meta)
+                self.assertEqual(verified, [])
+                self.assertEqual(len(rejected), 1)
+                self.assertIn("PR labels metadata is missing or malformed", rejected[0]["reason"])
+                self.assertEqual(rejected[0]["metadata_validation_error"], rejected[0]["reason"])
+                evidence.assert_not_called()
+
+    def test_malformed_owner_reject_comment_container_is_auditable(self) -> None:
+        sha = "a" * 40
+        commit = {"sha": sha, "subject": "fix: malformed comments (#2910)"}
+        meta = self._meta(2910, sha)
+        meta["comments"] = {"edges": []}
+
+        (verified, rejected), evidence = self._audit(commit, meta)
+        self.assertEqual(verified, [])
+        self.assertEqual(len(rejected), 1)
+        self.assertIn("PR comments metadata is malformed", rejected[0]["reason"])
+        self.assertEqual(rejected[0]["metadata_validation_error"], rejected[0]["reason"])
         evidence.assert_not_called()
 
     def test_suffix_path_rejects_open_and_closed_unmerged_prs(self) -> None:

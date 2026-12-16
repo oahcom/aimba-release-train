@@ -183,8 +183,6 @@ def _classify_blocked_outcome(
     if ejected:
         if any(not _is_transient_ejection(item) for item in ejected):
             return "blocked_permanent", 120, "ejected_prs"
-        if partial_batch:
-            return "progress", 0, "none"
         return "blocked_transient", 120, "transient_replay_blocked"
     if partial_batch:
         return "progress", 0, "none"

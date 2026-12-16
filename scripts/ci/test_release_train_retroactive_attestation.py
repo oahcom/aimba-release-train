@@ -241,6 +241,102 @@ class RetroactiveAttestationUnitAndGitTests(unittest.TestCase):
             self.assertNotIn("reason", rec)
         self.assertNotIn("attested_by_pr", verified[3])
 
+    def test_graphql_owner_reject_and_malformed_metadata_never_promote_ejected_ancestor(self) -> None:
+        self.repo.git("checkout", "-b", self.repo.today)
+        cases = (
+            (
+                "graphql_owner_reject_comment",
+                {"labels": {"nodes": [{"name": "release-ejected"}]},
+                 "comments": {"nodes": [{"body": "<!-- aimba-owner-reject-isolation: pr=#8201 owner=chatgpt -->"}]}},
+                False,
+            ),
+            (
+                "graphql_hard_label",
+                {"labels": {"nodes": [{"name": "do-not-merge"}]},
+                 "comments": {"nodes": []}},
+                False,
+            ),
+            (
+                "malformed_comments_container",
+                {"labels": {"nodes": [{"name": "release-ejected"}]},
+                 "comments": {"edges": []}},
+                False,
+            ),
+            (
+                "missing_optional_comments_is_compatible",
+                {"labels": {"nodes": []}},
+                True,
+            ),
+        )
+        for offset, (name, pr_meta, should_promote) in enumerate(cases):
+            with self.subTest(case=name):
+                ancestor_sha = self.repo.commit(f"{name}-ancestor.txt", "ancestor\n", f"feat: ancestor {name}")
+                attestor_pr = 8201 + offset
+                message = (
+                    f"chore(audit): attestor #{attestor_pr}\n\n"
+                    f"{_attestation_block([ancestor_sha], reason='audited') }"
+                )
+                attestor_sha = self.repo.commit(f"{name}-attestor.txt", "attestor\n", message)
+                verified = [{
+                    "pr_number": attestor_pr,
+                    "commit": {"sha": attestor_sha, "message": message},
+                    "pr_meta": {
+                        "state": "MERGED", "mergedAt": "2026-12-14T02:00:00Z",
+                        "mergeCommit": {"oid": attestor_sha},
+                    },
+                }]
+                blocked = [{
+                    "pr_number": 8200 + offset,
+                    "commit": {"sha": ancestor_sha},
+                    "reason": "release-ejected",
+                    "pr_meta": pr_meta,
+                }]
+                result, remaining = int_helpers.apply_retroactive_pr_attestations(
+                    verified, [], repo_dir=str(self.repo.work),
+                    commit_order={ancestor_sha: 0, attestor_sha: 1},
+                    append_verified_via_fn=lambda record, method: record.update({"verified_via": method}),
+                    blocked_attestors=blocked,
+                )
+                promoted = [item for item in result if item.get("commit", {}).get("sha") == ancestor_sha]
+                self.assertEqual(bool(promoted), should_promote)
+                self.assertEqual(remaining, [])
+                if should_promote:
+                    self.assertEqual(promoted[0].get("attested_by_pr"), attestor_pr)
+                else:
+                    self.assertEqual(len(result), 1)
+
+    def test_malformed_pr_metadata_cannot_be_laundered_by_later_attestation(self) -> None:
+        self.repo.git("checkout", "-b", self.repo.today)
+        ancestor_sha = self.repo.commit("malformed-ancestor.txt", "ancestor\n", "feat: malformed PR metadata")
+        attestor_pr = 8299
+        message = (
+            f"chore(audit): attestor #{attestor_pr}\n\n"
+            f"{_attestation_block([ancestor_sha], reason='audited')}"
+        )
+        attestor_sha = self.repo.commit("malformed-attestor.txt", "attestor\n", message)
+        verified = [{
+            "pr_number": attestor_pr,
+            "commit": {"sha": attestor_sha, "message": message},
+            "pr_meta": {
+                "state": "MERGED", "mergedAt": "2026-12-14T02:00:00Z",
+                "mergeCommit": {"oid": attestor_sha},
+            },
+        }]
+        malformed = {
+            "pr_number": 8298,
+            "commit": {"sha": ancestor_sha},
+            "reason": "PR labels metadata is missing or malformed",
+            "metadata_validation_error": "PR labels metadata is missing or malformed",
+        }
+        result, remaining = int_helpers.apply_retroactive_pr_attestations(
+            verified, [malformed], repo_dir=str(self.repo.work),
+            commit_order={ancestor_sha: 0, attestor_sha: 1},
+            append_verified_via_fn=lambda record, method: record.update({"verified_via": method}),
+        )
+        self.assertEqual([item["commit"]["sha"] for item in result], [attestor_sha])
+        self.assertEqual(remaining, [malformed])
+
+
     def test_negative_attestation_rejections_fail_closed(self) -> None:
         self.repo.git("checkout", "-b", self.repo.today)
         direct_sha = self.repo.commit("direct.txt", "d\n", "chore: direct push")
@@ -474,7 +570,7 @@ class RetroactiveAttestationUnitAndGitTests(unittest.TestCase):
         )
         for exc in (subprocess.TimeoutExpired(cmd=["git"], timeout=60), OSError("git unavailable")):
             with self.subTest(exc=type(exc).__name__):
-                with mock.patch("scripts.ci._release_train_integration_helpers.subprocess.run", side_effect=exc):
+                with mock.patch("scripts.ci._release_train_attestation_helpers.subprocess.run", side_effect=exc):
                     self.assertFalse(int_helpers._is_strict_git_ancestor(str(self.repo.work), direct_sha, attest_sha))
 
         meta = self.repo.make_pr_meta(601, attest_sha, title="chore: attest")
@@ -485,7 +581,7 @@ class RetroactiveAttestationUnitAndGitTests(unittest.TestCase):
                 raise subprocess.TimeoutExpired(cmd=cmd, timeout=60)
             return orig_run(cmd, *args, **kwargs)
 
-        with mock.patch("scripts.ci._release_train_integration_helpers.subprocess.run", side_effect=_timeout_merge_base):
+        with mock.patch("scripts.ci._release_train_attestation_helpers.subprocess.run", side_effect=_timeout_merge_base):
             verified, unverified = audit_integrated_commits(
                 [
                     {"sha": direct_sha, "subject": "chore: direct"},
@@ -719,13 +815,19 @@ class PartialBatchTailAttestationTests(unittest.TestCase):
 
         self.assertTrue(batch_state.get("partial_batch"))
         self.assertEqual(batch_state.get("selected_commits"), 2)
-        self.assertEqual(base_sha, c1)
-        self.assertEqual([p.number for p in prs], [801])
-        self.assertNotIn(804, [p.number for p in prs])
-        anc_c0 = subprocess.run(["git", "merge-base", "--is-ancestor", c0, base_sha], cwd=self.repo.work)
-        anc_c4 = subprocess.run(["git", "merge-base", "--is-ancestor", c4, base_sha], cwd=self.repo.work)
-        self.assertEqual(anc_c0.returncode, 0)
-        self.assertEqual(anc_c4.returncode, 1)
+        # Under #325 atomic (A, B) bundling, tail attestor #804 is bundled with
+        # attested bare commit c0 and cherry-picked onto staging while #802/#803 remain deferred.
+        self.assertEqual([p.number for p in prs], [801, 804])
+        tree_files = set(
+            subprocess.check_output(
+                ["git", "ls-tree", "-r", "--name-only", base_sha],
+                cwd=self.repo.work,
+                text=True,
+            ).splitlines()
+        )
+        self.assertTrue({"direct0.txt", "f1.txt", "attest4.txt"}.issubset(tree_files))
+        self.assertNotIn("f2.txt", tree_files)
+        self.assertNotIn("f3.txt", tree_files)
 
     def test_partial_batch_tail_attestation_unverified_and_blocked_attestor_symmetry(self) -> None:
         import contextlib as _contextlib

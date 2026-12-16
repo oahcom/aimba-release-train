@@ -1,0 +1,278 @@
+"""Retroactive PR attestation parsing and owner-reject isolation guardrails."""
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+import sys
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+
+sys.modules.setdefault("_release_train_attestation_helpers", sys.modules[__name__])
+sys.modules.setdefault("scripts.ci._release_train_attestation_helpers", sys.modules[__name__])
+
+try:
+    from scripts.ci.release_train_common import (
+        extract_pr_label_names as _extract_pr_label_names,
+        is_hex40,
+        is_positive_int,
+        owner_reject_isolation_comment_state as _owner_reject_isolation_comment_state,
+    )
+    from scripts.ci.release_train_convergence import (
+        HARD_NON_CONVERGEABLE_LABELS as _HARD_NON_CONVERGEABLE_LABELS,
+    )
+except ImportError:  # pragma: no cover
+    from release_train_common import (  # type: ignore[no-redef]
+        extract_pr_label_names as _extract_pr_label_names,
+        is_hex40,
+        is_positive_int,
+        owner_reject_isolation_comment_state as _owner_reject_isolation_comment_state,
+    )
+    from release_train_convergence import (  # type: ignore[no-redef]
+        HARD_NON_CONVERGEABLE_LABELS as _HARD_NON_CONVERGEABLE_LABELS,
+    )
+
+_FENCED_CODE_RE = re.compile(r"(?ms)^[ \t]*(`{3,}|~{3,})[^\n]*\n.*?^[ \t]*\1[ \t]*$")
+_INLINE_CODE_RE = re.compile(r"`[^`\n]*`")
+_RETROACTIVE_ATTESTATION_MARKER_RE = re.compile(
+    r"<!--\s*aimba-retroactive-attestation\b|aimba-retroactive-attestation\s*:",
+    re.IGNORECASE,
+)
+_RETROACTIVE_ATTESTATION_RE = re.compile(
+    r"<!--\s*aimba-retroactive-attestation\s*:\s*(\{.*?\})\s*-->",
+    re.DOTALL,
+)
+_ALLOWED_ATTESTATION_KEYS = frozenset({"version", "attested_commits", "reason"})
+
+
+def _parse_single_attestation_block(raw_json: str) -> Optional[List[str]]:
+    try:
+        data = json.loads(raw_json)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    keys = set(data.keys())
+    if not ({"version", "attested_commits"} <= keys <= _ALLOWED_ATTESTATION_KEYS):
+        return None
+    if not is_positive_int(data.get("version")) or data.get("version") != 1:
+        return None
+    if "reason" in data and (not isinstance(data["reason"], str) or not data["reason"].strip()):
+        return None
+    commits = data.get("attested_commits")
+    if not isinstance(commits, list) or not commits:
+        return None
+    if any(not is_hex40(sha) for sha in commits):
+        return None
+    return commits
+
+
+def parse_retroactive_attestation_commits(carrier: Any) -> frozenset[str]:
+    """Parse strict 40-char lowercase hex commit SHAs from immutable commit-message attestation blocks.
+
+    Fail-Closed: scans all ``aimba-retroactive-attestation`` declarations (including
+    non-JSON, non-``{...}``, or truncated blocks) and returns an empty frozenset if
+    any declaration in ``carrier`` is malformed, has unsupported keys/version, or
+    contains a non-40-lowercase-hex SHA.
+    """
+    if not isinstance(carrier, str) or "aimba-retroactive-attestation" not in carrier.lower():
+        return frozenset()
+    cleaned = _INLINE_CODE_RE.sub("", _FENCED_CODE_RE.sub("", carrier))
+    marker_matches = _RETROACTIVE_ATTESTATION_MARKER_RE.findall(cleaned)
+    if not marker_matches:
+        return frozenset()
+    matches = _RETROACTIVE_ATTESTATION_RE.findall(cleaned)
+    if len(matches) != len(marker_matches):
+        return frozenset()
+    attested: set[str] = set()
+    for raw_json in matches:
+        commits = _parse_single_attestation_block(raw_json)
+        if commits is None:
+            return frozenset()
+        attested.update(commits)
+    return frozenset(attested)
+
+
+def _is_strict_git_ancestor(repo_dir: str, ancestor_sha: str, descendant_sha: str) -> bool:
+    if ancestor_sha == descendant_sha:
+        return False
+    try:
+        proc = subprocess.run(
+            ["git", "merge-base", "--is-ancestor", ancestor_sha, descendant_sha],
+            cwd=repo_dir, capture_output=True, text=True, check=False, timeout=60,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return False
+    return proc.returncode == 0
+
+
+def _read_git_commit_message(repo_dir: str, commit_sha: str) -> Optional[str]:
+    try:
+        proc = subprocess.run(
+            ["git", "show", "-s", "--format=%B", commit_sha],
+            cwd=repo_dir, capture_output=True, text=True, check=False, timeout=60,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        print(
+            f"WARNING: git show failed while reading commit message for {commit_sha[:12]}: {type(exc).__name__}: {exc}",
+            file=sys.stderr,
+        )
+        return None
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()[:200]
+        print(
+            f"WARNING: git show exited with rc={proc.returncode} for {commit_sha[:12]}: {detail}",
+            file=sys.stderr,
+        )
+        return None
+    return proc.stdout
+
+
+def _is_retroactively_promoted(item: Mapping[str, Any]) -> bool:
+    if item.get("attested_by_pr") is not None:
+        return True
+    verified_via = str(item.get("verified_via") or "")
+    methods = {part.strip().lower() for part in verified_via.split("+") if part.strip()}
+    return "retroactive_pr_attestation" in methods
+
+
+def _collect_verified_attestors(
+    verified: Sequence[Mapping[str, Any]],
+    *,
+    repo_dir: Optional[str] = None,
+) -> List[Tuple[int, str, frozenset[str]]]:
+    attestors: List[Tuple[int, str, frozenset[str]]] = []
+    for item in verified:
+        if _is_retroactively_promoted(item):
+            continue
+        pr_num = item.get("pr_number")
+        meta = item.get("pr_meta")
+        commit = item.get("commit")
+        v_sha = str(commit.get("sha") or "").strip().lower() if isinstance(commit, Mapping) else ""
+        if not (is_positive_int(pr_num) and isinstance(meta, Mapping) and is_hex40(v_sha)):
+            continue
+        merge_obj = meta.get("mergeCommit")
+        merge_sha = str(merge_obj.get("oid") or "").strip().lower() if isinstance(merge_obj, Mapping) else ""
+        if str(meta.get("state") or "").upper() != "MERGED" or not meta.get("mergedAt") or merge_sha != v_sha:
+            continue
+        raw_message = commit.get("message") if isinstance(commit, Mapping) else None
+        if isinstance(raw_message, str) and raw_message.strip():
+            commit_message: Optional[str] = raw_message
+        elif repo_dir:
+            commit_message = _read_git_commit_message(repo_dir, v_sha)
+        else:
+            commit_message = None
+        attested = parse_retroactive_attestation_commits(commit_message)
+        if attested:
+            attestors.append((pr_num, v_sha, attested))
+    return attestors
+
+
+def _has_hard_non_convergeable_label(rec: Mapping[str, Any]) -> bool:
+    meta = rec.get("pr_meta")
+    label_names = _extract_pr_label_names(meta)
+    if label_names is None:
+        return True
+    if any(name in _HARD_NON_CONVERGEABLE_LABELS for name in label_names):
+        return True
+    comment_state = _owner_reject_isolation_comment_state(meta)
+    return comment_state is None or comment_state
+
+
+def _match_verified_attestor(
+    target_sha: str,
+    attestors: Sequence[Tuple[int, str, frozenset[str]]],
+    repo_dir: str,
+) -> Optional[int]:
+    if not is_hex40(target_sha):
+        return None
+    for pr_num, attest_sha, attested_set in attestors:
+        if target_sha in attested_set and _is_strict_git_ancestor(repo_dir, target_sha, attest_sha):
+            return pr_num
+    return None
+
+
+def _promote_attested_blocked_records(
+    blocked_attestors: Sequence[Dict[str, Any]],
+    attestors: Sequence[Tuple[int, str, frozenset[str]]],
+    *,
+    repo_dir: str,
+    append_verified_via_fn: Callable[[Dict[str, Any], str], None],
+) -> List[Dict[str, Any]]:
+    """Promote blocked/ejected commits explicitly converged by a later verified PR attestation."""
+    if not (blocked_attestors and attestors):
+        return []
+    promoted: List[Dict[str, Any]] = []
+    for rec in blocked_attestors:
+        if _has_hard_non_convergeable_label(rec):
+            continue
+        commit = rec.get("commit")
+        b_sha = str(commit.get("sha") or "").strip().lower() if isinstance(commit, Mapping) else ""
+        matched_pr = _match_verified_attestor(b_sha, attestors, repo_dir)
+        if matched_pr is None:
+            continue
+        upgraded = dict(rec)
+        upgraded.pop("reason", None)
+        append_verified_via_fn(upgraded, "retroactive_pr_attestation")
+        upgraded["attested_by_pr"] = matched_pr
+        promoted.append(upgraded)
+    return promoted
+
+
+def apply_retroactive_pr_attestations(
+    verified: Sequence[Dict[str, Any]],
+    unverified: Sequence[Dict[str, Any]],
+    *,
+    repo_dir: Optional[str],
+    commit_order: Mapping[str, int],
+    append_verified_via_fn: Callable[[Dict[str, Any], str], None],
+    blocked_attestors: Sequence[Dict[str, Any]] = (),
+    extra_attestor_verified: Sequence[Mapping[str, Any]] = (),
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Promote unverified historical commits covered by a later verified merged PR attestation."""
+    has_attestors = bool(verified or extra_attestor_verified)
+    if not (repo_dir and ((unverified and (has_attestors or blocked_attestors)) or (blocked_attestors and has_attestors))):
+        return list(verified), list(unverified)
+    ejected_attestors = _collect_verified_attestors(blocked_attestors, repo_dir=repo_dir) if blocked_attestors else []
+    attestors = (
+        _collect_verified_attestors((*verified, *extra_attestor_verified), repo_dir=repo_dir)
+        if has_attestors
+        else []
+    )
+    if not attestors and not ejected_attestors:
+        return list(verified), list(unverified)
+    promoted: List[Dict[str, Any]] = _promote_attested_blocked_records(
+        blocked_attestors, attestors, repo_dir=repo_dir, append_verified_via_fn=append_verified_via_fn,
+    )
+    remaining: List[Dict[str, Any]] = []
+    for rec in unverified:
+        if rec.get("metadata_validation_error"):
+            remaining.append(rec)
+            continue
+        commit = rec.get("commit")
+        u_sha = str(commit.get("sha") or "").strip().lower() if isinstance(commit, Mapping) else ""
+        if rec.get("pr_number") is None and ejected_attestors and is_hex40(u_sha):
+            ejected_by = _match_verified_attestor(u_sha, ejected_attestors, repo_dir)
+            if ejected_by is not None:
+                print(
+                    f"INFO: skipping bare commit {u_sha[:12]} retroactively attested by blocked/ejected PR #{ejected_by}",
+                    file=sys.stderr,
+                )
+                continue
+        matched_pr = _match_verified_attestor(u_sha, attestors, repo_dir)
+        if matched_pr is None:
+            remaining.append(rec)
+            continue
+        upgraded = dict(rec)
+        upgraded.pop("reason", None)
+        append_verified_via_fn(upgraded, "retroactive_pr_attestation")
+        upgraded["attested_by_pr"] = matched_pr
+        promoted.append(upgraded)
+    if not promoted:
+        return list(verified), remaining
+    combined = list(verified) + promoted
+    combined.sort(key=lambda item: commit_order.get(
+        str((item.get("commit") or {}).get("sha") or "").strip().lower()
+        if isinstance(item.get("commit"), Mapping) else "",
+        len(commit_order),
+    ))
+    return combined, remaining
