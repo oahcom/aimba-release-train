@@ -431,6 +431,8 @@ def _initialize_and_top_up_staging_branch(
             effective_max=effective_max, convergence_ref=integration_ref,
             run_audit_fn=run_audit_fn, run_git=run_git, batch_state=batch_state,
             isolate_unverified=isolate_unverified, ejected=ejected,
+            staging_branch=staging_branch, main_sha=main_sha,
+            initialize_staging_branch_fn=initialize_staging_branch_fn, init_kwargs=init_kwargs,
         )
         if new_head:
             integration_base_sha = new_head

@@ -181,7 +181,7 @@ def execute_convergence_action(
             state_data = _load_attempt_state(state_path)
         except ConvergenceStateError as exc:
             return _make_result(decision, status="skipped_guardrail", reason=str(exc))
-        prev_entry = state_data.get(decision.target_sha) or {}
+        prev_entry = state_data.get(str(decision.target_sha or "").strip().lower()) or {}
         if decision.action == "escalate" and prev_entry.get("last_status") == "escalated":
             return _make_result(decision, status="skipped_guardrail", action="escalate", reason="already_escalated")
         eff_has_inflight = bool(has_inflight_pr) or (
@@ -232,7 +232,7 @@ def _precheck_ancestor_guardrails(
             status="skipped_guardrail", action="escalate", target_sha=ancestor.sha,
             target_pr=ancestor.pr_number, reason=str(exc),
         )
-    prev_entry = pre_state.get(ancestor.sha) or {}
+    prev_entry = pre_state.get(str(ancestor.sha or "").strip().lower()) or {}
     pre_reason = ""
     if prev_entry.get("last_status") == "escalated":
         pre_reason = "already_escalated"

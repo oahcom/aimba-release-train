@@ -1400,6 +1400,190 @@ class ConvergenceRunnerTests(unittest.TestCase):
             branches = _git(root, "branch", "--list", res.branch_name)
             self.assertEqual(branches.strip(), "")
 
+    def test_28_top_up_replayed_slots_rolls_back_unpaired_attested_commit_in_real_git(self) -> None:
+        from scripts.ci.release_train_integration import initialize_staging_branch
+        from scripts.ci.release_train_selection import _initialize_and_top_up_staging_branch
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = _TestRepo(root)
+            base_sha = repo.commit("shared.txt", "base\n", "chore: base")
+            _git(root, "branch", "release/2026-12-16", base_sha)
+            _git(root, "checkout", "release/2026-12-16")
+            sha_c0 = repo.commit("c0.txt", "C0\n", "feat: C0 (#801)")
+            sha_c1 = repo.commit("shared.txt", "release-c1\n", "feat: C1 (#802)")
+            sha_a2 = repo.commit("a2.txt", "A2\n", "feat: A2 (#803)")
+            sha_b2 = repo.commit("shared.txt", "release-b2\n", "chore(convergence): attest A2 (#804)")
+            sha_c3 = repo.commit("c3.txt", "C3\n", "feat: C3 (#805)")
+            integration_ref = _git(root, "rev-parse", "HEAD")
+
+            _git(root, "checkout", "-B", "main", base_sha)
+            main_sha = repo.commit("shared.txt", "main-diverge\n", "chore: main diverge")
+
+            item_c0 = {"pr_number": 801, "commit": {"sha": sha_c0, "subject": "feat: C0 (#801)"}}
+            item_c1 = {"pr_number": 802, "commit": {"sha": sha_c1, "subject": "feat: C1 (#802)"}}
+            item_a2 = {"pr_number": 803, "commit": {"sha": sha_a2, "subject": "feat: A2 (#803)"}, "attested_by_pr": 804}
+            item_b2 = {"pr_number": 804, "commit": {"sha": sha_b2, "subject": "chore(convergence): attest A2 (#804)"}}
+            item_c3 = {"pr_number": 805, "commit": {"sha": sha_c3, "subject": "feat: C3 (#805)"}}
+            by_sha = {sha_a2: item_a2, sha_b2: item_b2, sha_c3: item_c3}
+
+            audit_chunks = []
+            def run_audit_fn(shas):
+                audit_chunks.append(list(shas))
+                return [by_sha[s] for s in shas if s in by_sha], []
+
+            ejected = []
+            batch_state = {}
+            integration_base_sha, replayed, replay_ejections = _initialize_and_top_up_staging_branch(
+                gh=object(),
+                tmpdir=str(root),
+                main_sha=main_sha,
+                today_branch="release/2026-12-16",
+                staging_branch="staging-topup-test",
+                integration_ref=integration_ref,
+                cut_sha=None,
+                partial_batch=False,
+                raw_commit_shas=[sha_c0, sha_c1, sha_a2, sha_b2, sha_c3],
+                already_replayed_shas=set(),
+                commit_shas_count=2,
+                verified_integrated=[item_c0, item_c1],
+                unverified_integrated=[],
+                isolated_unverified=[],
+                effective_max=3,
+                isolate_unverified=True,
+                ejected=ejected,
+                batch_state=batch_state,
+                run_audit_fn=run_audit_fn,
+                initialize_staging_branch_fn=initialize_staging_branch,
+                eject_replay_failures_fn=lambda *_args, **_kwargs: None,
+            )
+
+            self.assertEqual([item["pr_number"] for item in replayed], [801, 805])
+            ejected_nums = [e.get("number") for e in replay_ejections]
+            self.assertIn(802, ejected_nums)
+            self.assertIn(804, ejected_nums)
+            self.assertIn(803, ejected_nums)
+            self.assertTrue(
+                any(
+                    e.get("number") == 803
+                    and "attested_pair_ejected_atomic_rollback:#804" in str(e.get("reason") or "")
+                    for e in replay_ejections
+                )
+            )
+            staging_head = _git(root, "rev-parse", "staging-topup-test")
+            self.assertEqual(integration_base_sha, staging_head)
+            tree_files = set(_git(root, "ls-tree", "-r", "--name-only", "staging-topup-test").splitlines())
+            self.assertIn("c0.txt", tree_files)
+            self.assertIn("c3.txt", tree_files)
+            self.assertNotIn("a2.txt", tree_files)
+            self.assertEqual(batch_state.get("selected_commits"), 2)
+            self.assertEqual(audit_chunks, [[sha_a2, sha_b2], [sha_c3]])
+
+    def test_29_prepare_staging_attested_batch_restores_topological_order_across_windows(self) -> None:
+        from release_train_selection_replay import prepare_staging_attested_batch
+
+        sha_a1, sha_a2, sha_b1, sha_b2 = "1" * 40, "2" * 40, "3" * 40, "4" * 40
+        sha_x1, sha_x2 = "e" * 40, "f" * 40
+        verified = [
+            {"pr_number": 901, "commit": {"sha": sha_a1}, "attested_by_pr": 904},
+            {"pr_number": 902, "commit": {"sha": sha_a2}, "attested_by_pr": 903},
+            {"pr_number": 990, "commit": {"sha": sha_x1}},
+            {"pr_number": 991, "commit": {"sha": sha_x2}},
+        ]
+        tail_verified = [
+            {"pr_number": 903, "commit": {"sha": sha_b1}},
+            {"pr_number": 904, "commit": {"sha": sha_b2}},
+        ]
+        bundled = prepare_staging_attested_batch(
+            verified,
+            [sha_a1, sha_a2, sha_b1, sha_b2],
+            set(),
+            lambda _shas: (tail_verified, []),
+            [],
+            None,
+        )
+        self.assertEqual([item["pr_number"] for item in bundled], [901, 902, 903, 904, 990, 991])
+
+    def test_30_turbo_main_prefers_convergence_repo_dir_over_git_reference_repo(self) -> None:
+        import os
+        from unittest import mock
+        from scripts.ci import release_train_turbo as turbo
+
+        captured = {}
+        def fake_build_hook(**kwargs):
+            captured.update(kwargs)
+            return None
+
+        class _DummySup:
+            def __init__(self, **_kwargs):
+                self._stop_requested = False
+            def run_forever(self, **_kwargs):
+                return 0
+            def close(self):
+                return None
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "AIMBA_CONVERGENCE_REPO_DIR": "/tmp/conv-repo-priority",
+                "AIMBA_GIT_REFERENCE_REPO": "/tmp/git-ref-fallback",
+            },
+            clear=False,
+        ), mock.patch.object(turbo, "build_default_turbo_convergence_hook", side_effect=fake_build_hook), \
+            mock.patch.object(turbo, "TurboSupervisor", _DummySup):
+            rc = turbo.main(["--repo", "oahcom/aimba-release-train", "--max-cycles", "1"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(captured.get("repo_dir"), "/tmp/conv-repo-priority")
+
+    def test_31_convergence_state_normalizes_sha_keys_case_and_whitespace(self) -> None:
+        import json
+        from scripts.ci.release_train_convergence_runner import _precheck_ancestor_guardrails
+        from scripts.ci._release_train_convergence_state import _load_attempt_state, _record_attempt
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state_path = root / "state.json"
+            sha_lower = "abcdef0123456789abcdef0123456789abcdef01"
+            sha_upper_padded = f"  {sha_lower.upper()}  "
+            state_path.write_text(
+                json.dumps({sha_upper_padded: {"attempts": 1, "last_status": "failed", "pr_url": ""}}),
+                encoding="utf-8",
+            )
+            loaded = _load_attempt_state(state_path)
+            self.assertEqual(list(loaded.keys()), [sha_lower])
+            self.assertEqual(loaded[sha_lower]["attempts"], 1)
+
+            count = _record_attempt(state_path, sha_upper_padded, status="escalated")
+            self.assertEqual(count, 2)
+            raw_disk = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(list(raw_disk.keys()), [sha_lower])
+            self.assertEqual(raw_disk[sha_lower]["attempts"], 2)
+
+            anc_upper = BlockingAncestor(
+                sha=sha_upper_padded,
+                pr_number=999,
+                subject="feat: upper",
+                downstream_prs=(1000,),
+                overlapping_files=("a.py",),
+            )
+            skipped = _precheck_ancestor_guardrails(
+                "oahcom/aimba-release-train", anc_upper, state_path, lambda _r, _s: False,
+            )
+            self.assertIsNotNone(skipped)
+            assert skipped is not None
+            self.assertEqual(skipped.reason, "already_escalated")
+
+            decision = ConvergenceDecision(action="escalate", target_sha=sha_upper_padded, target_pr=999, reason="test")
+            res = execute_convergence_action(
+                decision,
+                repo="oahcom/aimba-release-train",
+                release_branch="release/2026-12-16",
+                repo_dir=str(root),
+                state_path=state_path,
+            )
+            self.assertEqual(res.status, "skipped_guardrail")
+            self.assertEqual(res.reason, "already_escalated")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -123,6 +123,10 @@ def prepare_staging_attested_batch(
         verified_integrated, extra_verified, isolated_unverified, raw_commit_shas, ejected, repo_dir,
     )
     bundled, deferred = bundle_attested_convergence_pairs(promoted_verified, extra_verified=extra_verified)
+    if bundled and raw_commit_shas:
+        sha_order = {str(s): idx for idx, s in enumerate(raw_commit_shas)}
+        fallback_idx = len(sha_order)
+        bundled.sort(key=lambda item: sha_order.get(_commit_sha_of(item), fallback_idx))
     if not deferred:
         return bundled
     for item in deferred:

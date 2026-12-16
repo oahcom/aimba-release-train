@@ -6,7 +6,7 @@ import subprocess
 import sys
 from datetime import date
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 _CI_DIR = str(Path(__file__).resolve().parent)
 if _CI_DIR not in sys.path:
@@ -517,6 +517,10 @@ def _top_up_replayed_slots(
     batch_state: Optional[Dict[str, Any]],
     isolate_unverified: bool = False,
     ejected: Optional[List[Dict[str, Any]]] = None,
+    staging_branch: Optional[str] = None,
+    main_sha: Optional[str] = None,
+    initialize_staging_branch_fn: Optional[Callable[..., Any]] = None,
+    init_kwargs: Optional[Mapping[str, Any]] = None,
 ) -> Optional[str]:
     """Keep scanning past replay/merge-tree failures so failed cherry-picks never consume max_commits slots."""
     from release_train_integration import replay_verified_commits
@@ -563,6 +567,20 @@ def _top_up_replayed_slots(
             added_any = True
         if more_ejected:
             replay_ejections.extend(more_ejected)
+        if (
+            replay_ejections
+            and (more_replayed or more_ejected)
+            and staging_branch
+            and main_sha
+            and initialize_staging_branch_fn is not None
+        ):
+            rolled_base, rolled_replayed, _ = rollback_unpaired_replayed_commits(
+                staging_branch, main_sha, "", replayed, replay_ejections,
+                initialize_staging_branch_fn, run_git, init_kwargs or {},
+            )
+            if rolled_base:
+                replayed[:] = rolled_replayed
+                added_any = True
     _update_top_up_batch_state(
         batch_state,
         replayed_count=len(replayed),

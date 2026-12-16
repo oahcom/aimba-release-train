@@ -22,6 +22,10 @@ except ImportError:  # pragma: no cover
 _DEFAULT_STATE_FILENAME = "convergence_attempts_state.json"
 
 
+def _norm_sha_key(sha: str) -> str:
+    return str(sha or "").strip().lower()
+
+
 class ConvergenceStateError(RuntimeError):
     """Raised Fail-Closed when convergence attempt state cannot be safely read."""
 
@@ -35,6 +39,7 @@ def _load_attempt_state(state_path: Optional[Path]) -> Dict[str, Any]:
         raise ConvergenceStateError(f"corrupt_attempt_state_fail_closed: {exc}") from exc
     if not isinstance(data, dict):
         raise ConvergenceStateError("corrupt_attempt_state_fail_closed: expected JSON object")
+    normalized: Dict[str, Any] = {}
     for sha_key, entry in data.items():
         if not isinstance(sha_key, str) or not isinstance(entry, dict):
             raise ConvergenceStateError(
@@ -50,7 +55,21 @@ def _load_attempt_state(state_path: Optional[Path]) -> Dict[str, Any]:
             raise ConvergenceStateError(
                 f"corrupt_attempt_state_fail_closed: invalid last_status for {sha_key}"
             )
-    return data
+        norm_key = _norm_sha_key(sha_key)
+        if norm_key in normalized:
+            prev = normalized[norm_key]
+            merged = dict(prev)
+            merged["attempts"] = max(int(prev.get("attempts") or 0), int(entry.get("attempts") or 0))
+            if prev.get("last_status") == "escalated" or entry.get("last_status") == "escalated":
+                merged["last_status"] = "escalated"
+            elif "last_status" in entry:
+                merged["last_status"] = entry["last_status"]
+            if entry.get("pr_url"):
+                merged["pr_url"] = entry["pr_url"]
+            normalized[norm_key] = merged
+        else:
+            normalized[norm_key] = dict(entry)
+    return normalized
 
 
 @contextlib.contextmanager
@@ -74,8 +93,9 @@ def _save_attempt_state_atomic(state_path: Optional[Path], data: Mapping[str, An
     state_path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=".conv_state_", suffix=".tmp", dir=str(state_path.parent))
     try:
+        normalized = {_norm_sha_key(str(k)): v for k, v in data.items()}
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(dict(data), fh, sort_keys=True)
+            json.dump(normalized, fh, sort_keys=True)
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp_name, state_path)
@@ -94,10 +114,11 @@ def _record_attempt(
     status: str,
     pr_url: str = "",
 ) -> int:
+    key = _norm_sha_key(target_sha)
     data = _load_attempt_state(state_path)
-    prev = data.get(target_sha) if isinstance(data.get(target_sha), dict) else {}
+    prev = data.get(key) if isinstance(data.get(key), dict) else {}
     count = int(prev.get("attempts") or 0) + 1
-    data[target_sha] = {"attempts": count, "last_status": status, "pr_url": pr_url}
+    data[key] = {"attempts": count, "last_status": status, "pr_url": pr_url}
     _save_attempt_state_atomic(state_path, data)
     return count
 
