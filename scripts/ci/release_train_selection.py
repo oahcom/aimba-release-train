@@ -411,7 +411,7 @@ def _initialize_and_top_up_staging_branch(
 ) -> Tuple[str, List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Initialize staging branch from verified integrated commits, top up slots on replay ejections, and eject failures."""
     verified_integrated = prepare_staging_attested_batch(verified_integrated, raw_commit_shas, already_replayed_shas, run_audit_fn, ejected, batch_state, isolated_unverified=isolated_unverified, repo_dir=tmpdir)
-    skipped_bridge = len(verified_integrated) < commit_shas_count or bool(already_replayed_shas)
+    skipped_bridge = len(verified_integrated) != commit_shas_count or bool(already_replayed_shas)
     staging_integration_ref = (
         None if (skipped_bridge or bool(isolated_unverified)) else (cut_sha if partial_batch else integration_ref)
     )
@@ -534,12 +534,8 @@ def audit_and_replay_integration_branch(
     )
     get_subject = lambda s: lookup_cache.get_subject(s, lambda sha: gh._run(["git", "show", "-s", "--format=%s", sha], cwd=tmpdir).strip())
     is_bridge = lambda s: lookup_cache.is_zero_diff_bridge(
-        s,
-        lambda sha: _zero_diff_bridge_release_parent(
-            sha,
-            repo_dir=tmpdir,
-            main_sha=main_sha,
-            integration_branch=today_branch,
+        s, lambda sha: _zero_diff_bridge_release_parent(
+            sha, repo_dir=tmpdir, main_sha=main_sha, integration_branch=today_branch,
             list_earlier_release_bases=base_resolver.list_earlier_release_bases,
             verify_ancestor_release_base=base_resolver.verify_ancestor_release_base,
         ) is not None,
@@ -552,15 +548,11 @@ def audit_and_replay_integration_branch(
         issue_verifier=issue_verifier,
     )
     audit_kwargs = {
-        "repo_dir": tmpdir,
+        "repo_dir": tmpdir, "repo_name": repo, "issue_verifier": issue_verifier,
         "fetch_commit": lambda sha: gh._git_remote(["fetch", "--no-tags", "origin", "--", sha], cwd=tmpdir),
-        "resolve_pr_number": resolve_pr_num,
-        "integration_branch": today_branch,
+        "resolve_pr_number": resolve_pr_num, "integration_branch": today_branch, "main_sha": main_sha,
         "verify_ancestor_release_base": base_resolver.verify_ancestor_release_base,
-        "main_sha": main_sha,
         "list_earlier_release_bases": base_resolver.list_earlier_release_bases,
-        "repo_name": repo,
-        "issue_verifier": issue_verifier,
     }
     effective_max = resolve_max_commits(max_commits)
     run_audit = lambda shas: invoke_audit_fn(
@@ -574,7 +566,7 @@ def audit_and_replay_integration_branch(
         isolate_unverified=isolate_unverified,
         get_subject=get_subject, get_pr_meta=get_pr_meta,
         resolve_pr_num=resolve_pr_num, is_bridge=is_bridge, batch_state=batch_state,
-        run_audit_fn=run_audit,
+        run_audit_fn=run_audit, repo_name=repo, issue_verifier=issue_verifier,
     )
     integrated_commits = [{"sha": sha, "subject": get_subject(sha)} for sha in commit_shas]
     emit_diagnostics_fn(gh, verified_integrated, today_branch)

@@ -19,6 +19,8 @@ sys.modules.setdefault("scripts.ci.release_train_git_utils", sys.modules[__name_
 try:
     from scripts.ci._release_train_issue_consolidation import (
         extract_preserved_squash_governance_lines,
+        replay_items_bundle_atomic,
+        reset_hard_or_raise,
         resolve_allow_legacy_supersedes_trailer,
     )
     from scripts.ci.release_train_signal_guard import (
@@ -29,6 +31,8 @@ try:
 except ImportError:  # pragma: no cover
     from _release_train_issue_consolidation import (  # type: ignore[no-redef]
         extract_preserved_squash_governance_lines,
+        replay_items_bundle_atomic,
+        reset_hard_or_raise,
         resolve_allow_legacy_supersedes_trailer,
     )
     from release_train_signal_guard import (  # type: ignore[no-redef]
@@ -827,15 +831,31 @@ def _isolate_convergence_conflicts(
             keep_items.append(item)
     if not conflicting_items:
         conflicting_items, keep_items = replayed, []
-    run_git(["reset", "--hard", base_head])
-    surviving: List[Dict[str, Any]] = []
-    for item in keep_items:
-        _replay_commit_into(item, run_git, surviving, ejected)
+    conflicting_bundle_keys = {
+        str(it.get("issue_bundle_key") or "")
+        for it in conflicting_items
+        if it.get("issue_bundle_key")
+    }
+    if conflicting_bundle_keys:
+        expanded_conflicting: List[Dict[str, Any]] = []
+        expanded_keep: List[Dict[str, Any]] = []
+        for item in replayed:
+            if item in conflicting_items or str(item.get("issue_bundle_key") or "") in conflicting_bundle_keys:
+                expanded_conflicting.append(item)
+            else:
+                expanded_keep.append(item)
+        conflicting_items, keep_items = expanded_conflicting, expanded_keep
+    reset_hard_or_raise(run_git, base_head, "convergence conflict isolation")
+    surviving = replay_items_bundle_atomic(
+        keep_items, run_git, start_head=base_head, ejected=ejected,
+        replay_commit_into_fn=_replay_commit_into, item_commit_sha_fn=_item_commit_sha,
+        convergence_ref=convergence_ref,
+    )
     if surviving:
         still_conflict, still_files = merge_tree_conflicts(convergence_ref, "HEAD", run_git)
         still_new = [f for f in still_files if f not in base_conflict_set]
         if still_conflict and (bool(still_new) if base_had_conflict else True):
-            run_git(["reset", "--hard", base_head])
+            reset_hard_or_raise(run_git, base_head, "convergence conflict fallback")
             conflicting_items.extend(surviving)
             surviving = []
     for item in conflicting_items:
@@ -861,60 +881,18 @@ def replay_verified_commits(
     ejected_pr_numbers: Optional[Collection[int]] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Cherry-pick audited commits in order; isolate conflicts and keep later commits eligible."""
-    replayed: List[Dict[str, Any]] = []
     ejected: List[Dict[str, Any]] = []
     check_convergence, base_had_conflict, base_conflict_set, base_head = _init_convergence_baseline(
         convergence_ref, run_git
     )
     replay_start_head = base_head or _read_head_hex40(run_git)
-    reconciled_files: set[str] = set()
-    ejected_bundle_keys: set[str] = set()
-    for idx, item in enumerate(verified):
-        if max_replayed > 0 and len(replayed) >= max_replayed:
-            break
-        attested_by = item.get("attested_by_pr")
-        if (
-            ejected_pr_numbers
-            and item.get("pr_number") is None
-            and isinstance(attested_by, int)
-            and not isinstance(attested_by, bool)
-            and attested_by in ejected_pr_numbers
-        ):
-            sha = _item_commit_sha(item)
-            print(
-                f"INFO: skipping bare commit {sha[:12] or '(unknown)'} "
-                f"attested by ejected PR #{attested_by}",
-                file=sys.stderr,
-            )
-            continue
-        before_ej = len(ejected)
-        _replay_commit_into(
-            item,
-            run_git,
-            replayed,
-            ejected,
-            later_items=verified[idx + 1 :],
-            convergence_ref=convergence_ref,
-            reconciled_files=reconciled_files,
-        )
-        if len(ejected) > before_ej and item.get("issue_bundle_key"):
-            ejected_bundle_keys.add(str(item["issue_bundle_key"]))
-    if ejected_bundle_keys and replay_start_head and any(
-        str(it.get("issue_bundle_key") or "") in ejected_bundle_keys for it in replayed
-    ):
-        keep_items = [it for it in replayed if str(it.get("issue_bundle_key") or "") not in ejected_bundle_keys]
-        rolled_back = [it for it in replayed if str(it.get("issue_bundle_key") or "") in ejected_bundle_keys]
-        run_git(["reset", "--hard", replay_start_head])
-        replayed = []
-        for item in keep_items:
-            _replay_commit_into(item, run_git, replayed, ejected, convergence_ref=convergence_ref)
-        for item in rolled_back:
-            ejected.append({
-                "number": item.get("pr_number"),
-                "commit": _item_commit_sha(item),
-                "reason": f"issue_bundle_replay_rollback({item.get('issue_bundle_key')})",
-                "transient": True,
-            })
+    replayed = replay_items_bundle_atomic(
+        verified, run_git, start_head=replay_start_head, ejected=ejected,
+        replay_commit_into_fn=_replay_commit_into, item_commit_sha_fn=_item_commit_sha,
+        convergence_ref=convergence_ref,
+        max_replayed=max_replayed,
+        ejected_pr_numbers=ejected_pr_numbers,
+    )
     if check_convergence and convergence_ref and replayed:
         replayed = _isolate_convergence_conflicts(
             convergence_ref, base_head, base_had_conflict, base_conflict_set, replayed, ejected, run_git

@@ -5,7 +5,8 @@ from dataclasses import dataclass
 import os
 import re
 import subprocess
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+import sys
+from typing import Any, Callable, Collection, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from release_train_issue_binding import (
     _has_issue_exemption_label,
@@ -184,7 +185,7 @@ def extract_authoritative_issue_keys(
             verified_nums.append(num)
         else:
             failures.append(f"#{num}({detail})")
-    if not verified_nums:
+    if failures:
         return (), "issue_consolidation_query_failed: " + ", ".join(failures)
     return tuple(sorted(set(verified_nums))), None
 
@@ -238,10 +239,18 @@ def consolidate_integrated_items_by_issue(
     limit = resolve_issue_max_bundle_size(max_bundle_size)
     entries: List[Tuple[Dict[str, Any], bool, int]] = []
     for idx, item in enumerate(verified):
-        entries.append((dict(item), True, idx))
+        rec = dict(item)
+        rec.pop("issue_bundle_key", None)
+        rec.pop("issue_bundle_issues", None)
+        rec.pop("_issue_bundle_downgraded", None)
+        entries.append((rec, True, idx))
     base_unv = len(entries)
     for idx, item in enumerate(unverified):
-        entries.append((dict(item), False, base_unv + idx))
+        rec = dict(item)
+        rec.pop("issue_bundle_key", None)
+        rec.pop("issue_bundle_issues", None)
+        rec.pop("_issue_bundle_downgraded", None)
+        entries.append((rec, False, base_unv + idx))
     if not entries:
         return IssueConsolidationResult(bundles=(), verified_items=[], unverified_items=[])
 
@@ -332,6 +341,7 @@ def consolidate_integrated_items_by_issue(
                 out_verified.append((order_k, rec))
             else:
                 if is_ver and i not in lookup_errors:
+                    rec["_issue_bundle_downgraded"] = True
                     rec["reason"] = (
                         f"issue_bundle_blocked({bundle_key}): " + "; ".join(failed_reasons)
                     )
@@ -539,3 +549,137 @@ def find_cross_batch_attestation_candidates(
         if has_strict_ancestor:
             candidates.append(cand_sha)
     return candidates
+
+
+def reset_hard_or_raise(
+    run_git: Callable[[Sequence[str]], Any],
+    target_sha: str,
+    context: str,
+) -> None:
+    """Run `git reset --hard <target_sha>` and raise Fail-Closed on non-zero exit."""
+    proc = run_git(["reset", "--hard", target_sha])
+    if getattr(proc, "returncode", 1) != 0:
+        detail = str(getattr(proc, "stderr", "") or getattr(proc, "stdout", "") or "").strip()
+        raise RuntimeError(
+            f"Fail-Closed: git reset --hard {target_sha[:12]} failed during {context}: {detail}"
+        )
+
+
+def _append_bundle_rollback_ejections(
+    rolled_back: Sequence[Mapping[str, Any]],
+    ejected: List[Dict[str, Any]],
+    item_commit_sha_fn: Callable[[Mapping[str, Any]], str],
+) -> None:
+    for item in rolled_back:
+        ejection: Dict[str, Any] = {
+            "number": item.get("pr_number"),
+            "commit": item_commit_sha_fn(item),
+            "reason": f"issue_bundle_replay_rollback({item.get('issue_bundle_key')})",
+            "transient": True,
+        }
+        attested_by_pr = item.get("attested_by_pr")
+        if _is_positive_int(attested_by_pr):
+            ejection["attested_by_pr"] = attested_by_pr
+        ejected.append(ejection)
+
+
+def replay_items_bundle_atomic(
+    items: Sequence[Mapping[str, Any]],
+    run_git: Callable[[Sequence[str]], Any],
+    *,
+    start_head: str,
+    ejected: List[Dict[str, Any]],
+    replay_commit_into_fn: Callable[..., None],
+    item_commit_sha_fn: Callable[[Mapping[str, Any]], str],
+    convergence_ref: Optional[str] = None,
+    max_replayed: int = 0,
+    ejected_pr_numbers: Optional[Collection[int]] = None,
+) -> List[Dict[str, Any]]:
+    """Replay items preserving Tier 1 issue_bundle_key All-or-Nothing atomicity via fixed-point rollback."""
+    eligible_items: List[Mapping[str, Any]] = []
+    for item in items:
+        attested_by = item.get("attested_by_pr")
+        if (
+            ejected_pr_numbers
+            and item.get("pr_number") is None
+            and _is_positive_int(attested_by)
+            and attested_by in ejected_pr_numbers
+        ):
+            sha = item_commit_sha_fn(item)
+            print(
+                f"INFO: skipping bare commit {sha[:12] or '(unknown)'} "
+                f"attested by ejected PR #{attested_by}",
+                file=sys.stderr,
+            )
+            continue
+        eligible_items.append(item)
+
+    replayed: List[Dict[str, Any]] = []
+    reconciled_files: set[str] = set()
+    ejected_bundle_keys: set[str] = set()
+    truncated_idx: Optional[int] = None
+    for idx, item in enumerate(eligible_items):
+        if max_replayed > 0 and len(replayed) >= max_replayed:
+            truncated_idx = idx
+            break
+        before_ej = len(ejected)
+        replay_commit_into_fn(
+            item, run_git, replayed, ejected,
+            later_items=eligible_items[idx + 1 :],
+            convergence_ref=convergence_ref,
+            reconciled_files=reconciled_files,
+        )
+        if len(ejected) > before_ej and item.get("issue_bundle_key"):
+            ejected_bundle_keys.add(str(item["issue_bundle_key"]))
+
+    truncated_bundle_keys: set[str] = set()
+    if truncated_idx is not None:
+        unprocessed_bks = {
+            str(it.get("issue_bundle_key") or "")
+            for it in eligible_items[truncated_idx:]
+            if it.get("issue_bundle_key")
+        }
+        replayed_bks = {
+            str(it.get("issue_bundle_key") or "")
+            for it in replayed
+            if it.get("issue_bundle_key")
+        }
+        truncated_bundle_keys = (unprocessed_bks & replayed_bks) - ejected_bundle_keys
+
+    for _ in range(len(replayed) + 2):
+        rollback_keys = ejected_bundle_keys | truncated_bundle_keys
+        if not rollback_keys or not any(
+            str(it.get("issue_bundle_key") or "") in rollback_keys for it in replayed
+        ):
+            return replayed
+        if not start_head:
+            raise RuntimeError(
+                "Fail-Closed: cannot rollback partial issue bundle without replay_start_head"
+            )
+        keep_items = [
+            it for it in replayed if str(it.get("issue_bundle_key") or "") not in rollback_keys
+        ]
+        rolled_back_ejected = [
+            it for it in replayed if str(it.get("issue_bundle_key") or "") in ejected_bundle_keys
+        ]
+        reset_hard_or_raise(run_git, start_head, "issue bundle atomic rollback")
+        _append_bundle_rollback_ejections(rolled_back_ejected, ejected, item_commit_sha_fn)
+        replayed = []
+        reconciled_files = set()
+        ejected_bundle_keys = set()
+        truncated_bundle_keys = set()
+        for k_idx, item in enumerate(keep_items):
+            before_ej = len(ejected)
+            replay_commit_into_fn(
+                item, run_git, replayed, ejected,
+                later_items=keep_items[k_idx + 1 :],
+                convergence_ref=convergence_ref,
+                reconciled_files=reconciled_files,
+            )
+            if len(ejected) > before_ej and item.get("issue_bundle_key"):
+                ejected_bundle_keys.add(str(item["issue_bundle_key"]))
+
+    if start_head:
+        reset_hard_or_raise(run_git, start_head, "bounded issue bundle rollback")
+    _append_bundle_rollback_ejections(replayed, ejected, item_commit_sha_fn)
+    return []

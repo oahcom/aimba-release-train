@@ -40,7 +40,10 @@ from release_train_integration import (
     parse_retroactive_attestation_commits,
 )
 from _release_train_integration_helpers import apply_retroactive_pr_attestations
-from _release_train_issue_consolidation import find_cross_batch_attestation_candidates
+from _release_train_issue_consolidation import (
+    consolidate_integrated_items_by_issue,
+    find_cross_batch_attestation_candidates,
+)
 
 _CHERRY_PICK_FOOTER_RE = re.compile(r"(?m)^\(cherry picked from commit ([0-9a-f]{40})\)$")
 
@@ -406,6 +409,8 @@ def _apply_cross_batch_retroactive_attestations(
     pending: Sequence[str],
     tmpdir: str,
     run_audit_fn: Callable[[Sequence[str]], Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]],
+    repo_name: str = "",
+    issue_verifier: Optional[Callable[[int], Tuple[bool, str]]] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Resolve retroactive PR attestations located beyond the current batch window without expanding the batch."""
     if not unverified or not tmpdir:
@@ -452,16 +457,26 @@ def _apply_cross_batch_retroactive_attestations(
     ]
     if not promoted:
         return verified, remaining
-    merged_verified = list(verified) + promoted
-    merged_verified.sort(
-        key=lambda item: commit_order.get(
-            str((item.get("commit") or {}).get("sha") or "").strip().lower()
-            if isinstance(item.get("commit"), dict)
-            else "",
-            len(commit_order),
-        )
+    restored_verified: List[Dict[str, Any]] = []
+    still_unverified: List[Dict[str, Any]] = []
+    for rec in remaining:
+        if rec.get("_issue_bundle_downgraded") is True or str(rec.get("reason") or "").startswith(
+            "issue_bundle_blocked("
+        ):
+            cleaned = dict(rec)
+            cleaned.pop("reason", None)
+            cleaned.pop("_issue_bundle_downgraded", None)
+            restored_verified.append(cleaned)
+        else:
+            still_unverified.append(rec)
+    consolidated = consolidate_integrated_items_by_issue(
+        list(verified) + promoted + restored_verified,
+        still_unverified,
+        repo_name=repo_name,
+        issue_verifier=issue_verifier,
+        commit_order=commit_order,
     )
-    return merged_verified, remaining
+    return consolidated.verified_items, consolidated.unverified_items
 
 
 def _audit_with_isolation_slot_budget(
@@ -480,6 +495,8 @@ def _audit_with_isolation_slot_budget(
     is_bridge: Callable[[str], bool],
     batch_state: Optional[Dict[str, Any]],
     run_audit_fn: Callable[[Sequence[str]], Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]],
+    repo_name: str = "",
+    issue_verifier: Optional[Callable[[int], Tuple[bool, str]]] = None,
 ) -> Tuple[List[str], bool, Optional[str], List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Extend prefix scan past isolated unverified commits so head-of-line bad commits never starve max_commits."""
     commit_shas, partial_batch, cut_sha = _slice_and_verify_batch_prefix(
@@ -494,6 +511,7 @@ def _audit_with_isolation_slot_budget(
         verified, unverified = _apply_cross_batch_retroactive_attestations(
             verified, unverified, commit_shas=commit_shas, pending=pending,
             tmpdir=tmpdir, run_audit_fn=run_audit_fn,
+            repo_name=repo_name, issue_verifier=issue_verifier,
         )
     skipped_in_audit = len(verified) + len(unverified) < len(commit_shas)
     if not (partial_batch and effective_max > 0 and len(verified) < effective_max and ((isolate_unverified and unverified) or skipped_in_audit)):
@@ -513,6 +531,7 @@ def _audit_with_isolation_slot_budget(
             verified, unverified = _apply_cross_batch_retroactive_attestations(
                 verified, unverified, commit_shas=commit_shas, pending=pending,
                 tmpdir=tmpdir, run_audit_fn=run_audit_fn,
+                repo_name=repo_name, issue_verifier=issue_verifier,
             )
         if len(verified) + len(unverified) < len(commit_shas):
             max_scan = len(pending)

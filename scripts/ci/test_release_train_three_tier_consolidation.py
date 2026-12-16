@@ -12,6 +12,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from scripts.ci import _release_train_issue_consolidation as tier_mod
 from scripts.ci import release_train_git_utils as rtgu
+from scripts.ci import release_train_selection_replay as rtsr
 from scripts.ci.release_train_integration import (
     audit_integrated_commits,
     fetch_release_branch,
@@ -647,10 +648,313 @@ class CrossBatchRetroactiveAttestationTests(unittest.TestCase):
             self.assertFalse(batch_state.get("has_isolated_commits", False))
             self.assertEqual(len(init_calls), 1)
             self.assertFalse(init_calls[0]["has_unverified"])
-            self.assertIsNotNone(init_calls[0]["integration_ref"])
-            # 9 PRs + 1 attested bare commit = 10 commits fast-forwarded onto staging
-            self.assertEqual(len(integrated_prs), 9)
-            self.assertEqual(int(_ok(harness.work, "rev-list", "--count", f"{harness.main_sha}..{staging_sha}")), 10)
+            # Issue #324 atomic (A, B) pairing pulls cross-batch attestor PR #4187 into staging replay
+            # without enlarging the 10-commit batch window; FF to cut_sha is disabled so #4187 is actually replayed.
+            self.assertIsNone(init_calls[0]["integration_ref"])
+            self.assertEqual(len(integrated_prs), 10)
+            self.assertIn(4187, {p.number for p in integrated_prs})
+            self.assertEqual(int(_ok(harness.work, "rev-list", "--count", f"{harness.main_sha}..{staging_sha}")), 11)
+
+
+class P1FailClosedAndAtomicRollbackRegressionTests(unittest.TestCase):
+    """Regression tests for P1-1, P1-2, and P1-3 Fail-Closed / Tier 1 All-or-Nothing fixes."""
+
+    def test_p1_1_extract_authoritative_issue_keys_fails_closed_on_partial_multi_issue_failure(self) -> None:
+        meta = _make_pr_meta(101, "a" * 40, closing_issues=[501, 502])
+
+        def partial_verifier(num: int) -> Tuple[bool, str]:
+            if num == 501:
+                return True, "ok"
+            return False, "gh api timeout"
+
+        keys, err = tier_mod.extract_authoritative_issue_keys(
+            meta,
+            repo_name="oahcom/AiMemoryBrainArchitecture",
+            pr_number=101,
+            issue_verifier=partial_verifier,
+        )
+        self.assertEqual(keys, ())
+        self.assertIsNotNone(err)
+        self.assertIn("issue_consolidation_query_failed", str(err))
+        self.assertIn("#502", str(err))
+
+        def raising_verifier(num: int) -> Tuple[bool, str]:
+            if num == 501:
+                return True, "ok"
+            raise RuntimeError("transient network reset")
+
+        keys2, err2 = tier_mod.extract_authoritative_issue_keys(
+            meta,
+            repo_name="oahcom/AiMemoryBrainArchitecture",
+            pr_number=101,
+            issue_verifier=raising_verifier,
+        )
+        self.assertEqual(keys2, ())
+        self.assertIsNotNone(err2)
+        self.assertIn("issue_consolidation_query_failed", str(err2))
+        self.assertIn("#502", str(err2))
+
+        res = tier_mod.consolidate_integrated_items_by_issue(
+            [{"commit": {"sha": "a" * 40}, "pr_number": 101, "pr_meta": meta}],
+            [],
+            repo_name="oahcom/AiMemoryBrainArchitecture",
+            issue_verifier=partial_verifier,
+        )
+        self.assertEqual(res.verified_items, [])
+        self.assertEqual(len(res.unverified_items), 1)
+        self.assertIn("issue_consolidation_query_failed", res.unverified_items[0]["reason"])
+
+    def test_p1_2_real_git_fixed_point_bundle_rollback_and_reset_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="art-p12-fp-") as tmp:
+            repo, base_sha = _init_repo(Path(tmp))
+            # Build commits on integration branch off base_sha:
+            # 1) B1_pr1: creates shared_dep.txt (issue:#701)
+            # 2) B2_pr1: creates b2_part1.txt (issue:#702)
+            # 3) B1_pr2: modifies conflict.txt (issue:#701) -> will conflict with main hotfix
+            # 4) B2_pr2: modifies shared_dep.txt created by B1_pr1 (issue:#702) -> fails ONLY after B1 rolls back!
+            # 5) S1: standalone file solo.txt -> survives both rollback passes
+            _ok(repo, "checkout", "-b", "release/2026-12-16", base_sha)
+            (repo / "shared_dep.txt").write_text("line1\n", encoding="utf-8")
+            _ok(repo, "add", "shared_dep.txt")
+            _ok(repo, "commit", "-m", "feat: b1 part1 (#11)")
+            b1_pr1 = _ok(repo, "rev-parse", "HEAD")
+
+            (repo / "b2_part1.txt").write_text("b2-1\n", encoding="utf-8")
+            _ok(repo, "add", "b2_part1.txt")
+            _ok(repo, "commit", "-m", "feat: b2 part1 (#21)")
+            b2_pr1 = _ok(repo, "rev-parse", "HEAD")
+
+            (repo / "conflict.txt").write_text("release version\n", encoding="utf-8")
+            _ok(repo, "add", "conflict.txt")
+            _ok(repo, "commit", "-m", "feat: b1 part2 (#12)")
+            b1_pr2 = _ok(repo, "rev-parse", "HEAD")
+
+            (repo / "shared_dep.txt").write_text("line1\nline2-from-b2\n", encoding="utf-8")
+            _ok(repo, "add", "shared_dep.txt")
+            _ok(repo, "commit", "-m", "feat: b2 part2 depending on b1 (#22)")
+            b2_pr2 = _ok(repo, "rev-parse", "HEAD")
+
+            (repo / "solo.txt").write_text("solo\n", encoding="utf-8")
+            _ok(repo, "add", "solo.txt")
+            _ok(repo, "commit", "-m", "feat: standalone (#31)")
+            solo_sha = _ok(repo, "rev-parse", "HEAD")
+
+            # Add conflicting hotfix on main for conflict.txt
+            _ok(repo, "checkout", "main")
+            (repo / "conflict.txt").write_text("main hotfix version\n", encoding="utf-8")
+            _ok(repo, "add", "conflict.txt")
+            _ok(repo, "commit", "-m", "fix: hotfix conflict.txt")
+            hotfix_main = _ok(repo, "rev-parse", "HEAD")
+
+            _ok(repo, "checkout", "-b", "staging-test", hotfix_main)
+            verified = [
+                {"commit": {"sha": b1_pr1}, "pr_number": 11, "issue_bundle_key": "issue:#701"},
+                {"commit": {"sha": b2_pr1}, "pr_number": 21, "issue_bundle_key": "issue:#702"},
+                {"commit": {"sha": b1_pr2}, "pr_number": 12, "issue_bundle_key": "issue:#701"},
+                {"commit": {"sha": b2_pr2}, "pr_number": 22, "issue_bundle_key": "issue:#702"},
+                {"commit": {"sha": solo_sha}, "pr_number": 31},
+            ]
+            replayed, ejected = rtgu.replay_verified_commits(
+                verified,
+                lambda args: _run_git(repo, args),
+            )
+
+            # Only standalone S1 survives; both B1 (#11,#12) and cascading B2 (#21,#22) rolled back atomically!
+            self.assertEqual([it["pr_number"] for it in replayed], [31])
+            self.assertTrue((repo / "solo.txt").exists())
+            self.assertFalse((repo / "shared_dep.txt").exists())
+            self.assertFalse((repo / "b2_part1.txt").exists())
+            self.assertEqual(int(_ok(repo, "rev-list", "--count", f"{hotfix_main}..HEAD")), 1)
+            rollback_reasons = {ej["number"]: ej["reason"] for ej in ejected if "issue_bundle_replay_rollback" in ej["reason"]}
+            self.assertEqual(rollback_reasons.get(11), "issue_bundle_replay_rollback(issue:#701)")
+            self.assertEqual(rollback_reasons.get(21), "issue_bundle_replay_rollback(issue:#702)")
+
+            # Verify Fail-Closed when git reset --hard returns non-zero during rollback
+            _ok(repo, "checkout", "-B", "staging-reset-fail", hotfix_main)
+
+            def fail_reset_git(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
+                if list(args[:2]) == ["reset", "--hard"]:
+                    return subprocess.CompletedProcess(list(args), 128, "", "simulated reset failure")
+                return _run_git(repo, args)
+
+            with self.assertRaises(RuntimeError) as ctx:
+                rtgu.replay_verified_commits(
+                    [
+                        {"commit": {"sha": b1_pr1}, "pr_number": 11, "issue_bundle_key": "issue:#701"},
+                        {"commit": {"sha": b1_pr2}, "pr_number": 12, "issue_bundle_key": "issue:#701"},
+                    ],
+                    fail_reset_git,
+                )
+            self.assertIn("Fail-Closed: git reset --hard", str(ctx.exception))
+
+    def test_p1_2_real_git_convergence_conflict_expands_whole_issue_bundle(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="art-p12-conv-") as tmp:
+            repo, base_sha = _init_repo(Path(tmp))
+            # Create a side branch with bundle commits B1_pr1 (clean file) & B1_pr2 (conflicting file) + S1 (clean file)
+            _ok(repo, "checkout", "-b", "feature-source", base_sha)
+            (repo / "bundle_part1.txt").write_text("part1\n", encoding="utf-8")
+            _ok(repo, "add", "bundle_part1.txt")
+            _ok(repo, "commit", "-m", "feat: bundle part1 (#41)")
+            b1_pr1 = _ok(repo, "rev-parse", "HEAD")
+
+            (repo / "conv_shared.txt").write_text("staging side\n", encoding="utf-8")
+            _ok(repo, "add", "conv_shared.txt")
+            _ok(repo, "commit", "-m", "feat: bundle part2 (#42)")
+            b1_pr2 = _ok(repo, "rev-parse", "HEAD")
+
+            (repo / "solo_ok.txt").write_text("solo ok\n", encoding="utf-8")
+            _ok(repo, "add", "solo_ok.txt")
+            _ok(repo, "commit", "-m", "feat: solo (#43)")
+            solo_sha = _ok(repo, "rev-parse", "HEAD")
+
+            # Create convergence_ref branch off base_sha modifying conv_shared.txt differently
+            _ok(repo, "checkout", "-b", "release/2026-12-16", base_sha)
+            (repo / "conv_shared.txt").write_text("release branch side\n", encoding="utf-8")
+            _ok(repo, "add", "conv_shared.txt")
+            _ok(repo, "commit", "-m", "chore: release branch divergence on conv_shared.txt")
+
+            _ok(repo, "checkout", "-b", "staging-conv", base_sha)
+            verified = [
+                {"commit": {"sha": b1_pr1}, "pr_number": 41, "issue_bundle_key": "issue:#700"},
+                {"commit": {"sha": b1_pr2}, "pr_number": 42, "issue_bundle_key": "issue:#700"},
+                {"commit": {"sha": solo_sha}, "pr_number": 43},
+            ]
+            replayed, ejected = rtgu.replay_verified_commits(
+                verified,
+                lambda args: _run_git(repo, args),
+                convergence_ref="release/2026-12-16",
+            )
+
+            # B1_pr2 conflicts with convergence_ref -> BOTH #41 and #42 ejected together; only #43 survives!
+            self.assertEqual([it["pr_number"] for it in replayed], [43])
+            self.assertEqual({ej["number"] for ej in ejected}, {41, 42})
+            self.assertTrue((repo / "solo_ok.txt").exists())
+            self.assertFalse((repo / "bundle_part1.txt").exists())
+            self.assertFalse((repo / "conv_shared.txt").exists())
+            self.assertEqual(int(_ok(repo, "rev-list", "--count", f"{base_sha}..HEAD")), 1)
+
+    def test_p1_2_real_git_max_replayed_truncation_rolls_back_incomplete_bundle(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="art-p12-max-") as tmp:
+            repo, base_sha = _init_repo(Path(tmp))
+            _ok(repo, "checkout", "-b", "release/2026-12-16", base_sha)
+            (repo / "s1.txt").write_text("s1\n", encoding="utf-8")
+            _ok(repo, "add", "s1.txt")
+            _ok(repo, "commit", "-m", "feat: s1 (#51)")
+            s1_sha = _ok(repo, "rev-parse", "HEAD")
+
+            (repo / "b1_a.txt").write_text("b1a\n", encoding="utf-8")
+            _ok(repo, "add", "b1_a.txt")
+            _ok(repo, "commit", "-m", "feat: b1a (#52)")
+            b1_a = _ok(repo, "rev-parse", "HEAD")
+
+            (repo / "b1_b.txt").write_text("b1b\n", encoding="utf-8")
+            _ok(repo, "add", "b1_b.txt")
+            _ok(repo, "commit", "-m", "feat: b1b (#53)")
+            b1_b = _ok(repo, "rev-parse", "HEAD")
+
+            _ok(repo, "checkout", "-b", "staging-max", base_sha)
+            verified = [
+                {"commit": {"sha": s1_sha}, "pr_number": 51},
+                {"commit": {"sha": b1_a}, "pr_number": 52, "issue_bundle_key": "issue:#800"},
+                {"commit": {"sha": b1_b}, "pr_number": 53, "issue_bundle_key": "issue:#800"},
+            ]
+            replayed, ejected = rtgu.replay_verified_commits(
+                verified,
+                lambda args: _run_git(repo, args),
+                max_replayed=2,
+            )
+
+            # #52 cannot ship without #53; rolled back cleanly to only #51 without false failure ejection
+            self.assertEqual([it["pr_number"] for it in replayed], [51])
+            self.assertEqual(ejected, [])
+            self.assertTrue((repo / "s1.txt").exists())
+            self.assertFalse((repo / "b1_a.txt").exists())
+            self.assertEqual(int(_ok(repo, "rev-list", "--count", f"{base_sha}..HEAD")), 1)
+
+    def test_p1_3_cross_batch_attestation_reruns_tier1_consolidation_both_unblock_and_block(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="art-p13-cross-") as tmp:
+            repo, base_sha = _init_repo(Path(tmp))
+            _ok(repo, "checkout", "-b", "release/2026-12-16", base_sha)
+            (repo / "p1.txt").write_text("p1\n", encoding="utf-8")
+            _ok(repo, "add", "p1.txt")
+            _ok(repo, "commit", "-m", "feat: part 1 (#101)")
+            sha_101 = _ok(repo, "rev-parse", "HEAD")
+
+            (repo / "p2.txt").write_text("p2\n", encoding="utf-8")
+            _ok(repo, "add", "p2.txt")
+            _ok(repo, "commit", "-m", "feat: part 2 (#102)")
+            sha_102 = _ok(repo, "rev-parse", "HEAD")
+
+            (repo / "att.txt").write_text("att\n", encoding="utf-8")
+            _ok(repo, "add", "att.txt")
+            _ok(
+                repo,
+                "commit",
+                "-m",
+                f"chore: attest #102 (#200)\n\n{_attestation_block([sha_102])}",
+            )
+            sha_200 = _ok(repo, "rev-parse", "HEAD")
+
+            meta_101 = _make_pr_meta(101, sha_101, closing_issues=[500])
+            meta_102 = _make_pr_meta(102, sha_102, closing_issues=[500])
+            meta_200 = _make_pr_meta(200, sha_200, closing_issues=[999])
+            commit_shas = [sha_101, sha_102]
+            pending = [sha_101, sha_102, sha_200]
+            repo_name = "oahcom/AiMemoryBrainArchitecture"
+
+            def fake_audit_lookahead(shas: Sequence[str]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+                out = []
+                for s in shas:
+                    if s == sha_200:
+                        out.append({"commit": {"sha": sha_200}, "pr_number": 200, "pr_meta": meta_200})
+                return out, []
+
+            # Case A: #101 was verified, #102 was unverified -> initial Tier 1 downgraded #101 with issue_bundle_blocked.
+            # Cross-batch lookahead #200 attests #102 -> re-consolidation clears stale block and verifies BOTH!
+            init_res = tier_mod.consolidate_integrated_items_by_issue(
+                [{"commit": {"sha": sha_101}, "pr_number": 101, "pr_meta": meta_101}],
+                [{"commit": {"sha": sha_102}, "pr_number": 102, "pr_meta": meta_102, "reason": "missing evidence"}],
+                repo_name=repo_name,
+            )
+            self.assertEqual(init_res.verified_items, [])
+            self.assertEqual(len(init_res.unverified_items), 2)
+
+            ver_a, unv_a = rtsr._apply_cross_batch_retroactive_attestations(
+                init_res.verified_items,
+                init_res.unverified_items,
+                commit_shas=commit_shas,
+                pending=pending,
+                tmpdir=str(repo),
+                run_audit_fn=fake_audit_lookahead,
+                repo_name=repo_name,
+            )
+            self.assertEqual([it["pr_number"] for it in ver_a], [101, 102])
+            self.assertEqual(unv_a, [])
+            self.assertTrue(all(it.get("issue_bundle_key") == "issue:#500" for it in ver_a))
+
+            # Case B: BOTH #101 and #102 were unverified; lookahead #200 attests ONLY #102.
+            # Re-consolidation MUST keep #102 blocked alongside unverified #101 (no partial-bundle leak!).
+            init_b = tier_mod.consolidate_integrated_items_by_issue(
+                [],
+                [
+                    {"commit": {"sha": sha_101}, "pr_number": 101, "pr_meta": meta_101, "reason": "missing evidence 101"},
+                    {"commit": {"sha": sha_102}, "pr_number": 102, "pr_meta": meta_102, "reason": "missing evidence 102"},
+                ],
+                repo_name=repo_name,
+            )
+            ver_b, unv_b = rtsr._apply_cross_batch_retroactive_attestations(
+                init_b.verified_items,
+                init_b.unverified_items,
+                commit_shas=commit_shas,
+                pending=pending,
+                tmpdir=str(repo),
+                run_audit_fn=fake_audit_lookahead,
+                repo_name=repo_name,
+            )
+            self.assertEqual(ver_b, [])
+            self.assertEqual([it["pr_number"] for it in unv_b], [101, 102])
+            by_pr_b = {it["pr_number"]: it for it in unv_b}
+            self.assertIn("issue_bundle_blocked(issue:#500)", by_pr_b[102]["reason"])
 
 
 if __name__ == "__main__":
