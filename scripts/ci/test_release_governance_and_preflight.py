@@ -76,10 +76,10 @@ class TestGovernanceAndPreflight(unittest.TestCase):
             base_sha="b" * 40,
             slim_prompt=True,
         )
-        self.assertIn("Cross-Repo Business-Domain Responsibility", prompt)
-        self.assertIn("NEVER visibility boundaries", prompt)
-        self.assertIn("Anti-Over-Engineering & Anti-Scaffolding Gate", prompt)
-        self.assertIn("NEVER reject for style or formatting NITs", prompt)
+        self.assertIn("全仓核查本业务域的跨模块调用链、契约与测试", prompt)
+        self.assertIn("路径前缀仅作触发信号而非视野边界", prompt)
+        self.assertIn("仅拦截 P1 结构复杂度", prompt)
+        self.assertIn("不因代码风格或排版 NIT 拦截", prompt)
         self.assertIn(f"`{'b' * 40}..{'a' * 40}`", prompt)
 
     def test_req4_and_req5_opt_in_preflight_cli_reuses_exact_builders_zero_drift(self) -> None:
@@ -210,9 +210,9 @@ class TestGovernanceAndPreflight(unittest.TestCase):
 
     def test_baseline_noise_scope_tightened_fail_closed_and_within_budget(self) -> None:
         hard_floor = (
-            'ANY security, contract, gate/CI, invariant, or P1 structural complexity defect '
-            'introduced or touched by this batch (including any P0/P1 defect excused under a '
-            '"legacy" or "pre-existing" label) MUST still trigger a strict Fail-Closed `REJECT`.'
+            '凡本批次 diff（`base..release_sha`）新引入或触及的安全、契约、门禁/CI、'
+            '不变量或 P1 结构复杂度缺陷，绝不允许以“历史遗留”或“pre-existing”豁免，'
+            '必须严格 `REJECT`。'
         )
         for owner_id in ("A", "I", "J", "K"):
             prompt = ra.build_owner_review_prompt(
@@ -227,12 +227,10 @@ class TestGovernanceAndPreflight(unittest.TestCase):
                 base_sha="b" * 40,
                 slim_prompt=True,
             )
-            self.assertIn("## Baseline Noise & Legacy Process Scope (Non-Blocking)", prompt)
-            self.assertIn(
-                "The baseline-noise exemptions below apply ONLY to pre-existing historical noise completely unrelated to this batch's diff",
-                prompt,
-            )
-            self.assertIn("Separate Conditional Process Exemption (Stage 1):", prompt)
+            self.assertIn("非阻断基线噪音与硬底线", prompt)
+            self.assertIn("仅当完全无关本批次 diff 时，以下历史基线噪音非阻断", prompt)
+            if owner_id != "A":
+                self.assertIn("Stage 1 独立并审时缺少单独的跨主理人预签备忘录", prompt)
             self.assertIn("Fail-Closed Hard Floor", prompt)
             self.assertIn(hard_floor, prompt)
             self.assertLess(len(prompt.encode("utf-8")), 28000)
@@ -254,7 +252,6 @@ class TestGovernanceAndPreflight(unittest.TestCase):
         )
         self.assertIn("Fail-Closed Hard Floor", compressed_prompt)
         self.assertIn(hard_floor, compressed_prompt)
-        self.assertIn("Separate Conditional Process Exemption (Stage 1):", compressed_prompt)
         self.assertLessEqual(len(compressed_prompt.encode("utf-8")), 28000)
 
     def test_last_resort_budget_cap_preserves_fail_closed_hard_floor(self) -> None:

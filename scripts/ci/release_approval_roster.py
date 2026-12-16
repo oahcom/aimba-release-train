@@ -11,12 +11,17 @@ Stage 1 owners and Anti-Bias independent review isolation is preserved.
 
 from __future__ import annotations
 
+import re
 import unicodedata
 from typing import Any, Mapping, Protocol, Sequence
 
 ALLOWED_ROSTER_STATUSES = frozenset({"APPROVED", "PENDING", "REJECTED"})
 ALLOWED_APPROVAL_VERDICTS = frozenset({"APPROVE", "REJECT"})
 MAX_PATHS_PER_OWNER = 10
+_REUSED_PROVENANCE_PREFIX_RE = re.compile(
+    r"^(\[(?:reused domain_scope_fingerprint=[0-9a-f]{12} from [0-9a-f]{12}"
+    r"|reused per_pr_owner_scope_fingerprint:#\d+@[0-9a-f]{12}\([A-Za-z0-9._:-]+\)(?:,#\d+@[0-9a-f]{12}\([A-Za-z0-9._:-]+\))*)\])"
+)
 
 
 class OwnerApprovalLike(Protocol):
@@ -312,22 +317,21 @@ def build_stage1_roster_block(
     _merge_owner_statuses(resolved_statuses, verified_statuses, owner_statuses, current_owner)
 
     lines = [
-        "## Stage 1 Impacted Owner Roster",
+        "### Stage 1 受影响主理人名册",
         (
-            f"- Read-only coordination snapshot derived from `resolve_impacted_owners()` for `{release_sha}`. "
-            f"Every impacted Owner independently reviews this candidate in Stage 1 before Chief Owner {chief} "
-            "performs Stage 2 final sign-off."
+            f"- 协调快照（基于 `resolve_impacted_owners()` 为 `{release_sha}` 生成）："
+            f"各受影响主理人在 Stage 1 独立审阅后，由 Owner {chief} 执行 Stage 2 终审。"
         ),
     ]
     if effective_impacted:
         lines.append(
-            f"- Impacted Stage 1 Owners ({len(effective_impacted)}): "
+            f"- 受影响 Stage 1 主理人（{len(effective_impacted)}）："
             + ", ".join(f"Owner {oid}" for oid in effective_impacted)
         )
         for oid in effective_impacted:
             role = str(owners_by_upper[oid].get("role", ""))
-            suffix = " (current reviewer)" if oid == current_owner else ""
-            lines.append(f"  - Owner {oid} ({role}): `{resolved_statuses[oid]}`{suffix}")
+            suffix = "（当前审阅人）" if oid == current_owner else ""
+            lines.append(f"  - Owner {oid}（{role}）：`{resolved_statuses[oid]}`{suffix}")
             matched_paths = [
                 sanitize_path_for_prompt(p) for p in matched_by_owner.get(oid, ())
             ]
@@ -335,42 +339,27 @@ def build_stage1_roster_block(
                 shown = matched_paths[:MAX_PATHS_PER_OWNER]
                 formatted = ", ".join(f"`{p}`" for p in shown)
                 if len(matched_paths) > MAX_PATHS_PER_OWNER:
-                    formatted += f", ... (+{len(matched_paths) - MAX_PATHS_PER_OWNER} more)"
-                lines.append(f"    - Matched paths ({len(matched_paths)}): {formatted}")
+                    formatted += f", ...（另有 {len(matched_paths) - MAX_PATHS_PER_OWNER} 个文件）"
+                lines.append(f"    - 命中路径（{len(matched_paths)}）：{formatted}")
             else:
-                lines.append("    - Matched paths (0): (explicitly included; no direct path match)")
+                lines.append("    - 命中路径（0）：（显式纳入，无直接路径命中）")
     else:
-        lines.append("- Impacted Stage 1 Owners (0): (none)")
+        lines.append("- 受影响 Stage 1 主理人（0）：（无）")
 
     non_impacted = [oid for oid in all_module_owners if oid not in resolved_statuses]
     if non_impacted:
-        lines.append(
-            "- Non-Impacted Module Owners "
-            "(not matched by changed-path ownership map; no approval required for this release):"
-        )
-        for oid in non_impacted:
-            role = str(owners_by_upper[oid].get("role", ""))
-            lines.append(
-                f"  - Owner {oid} ({role}): `NOT_IMPACTED_BY_CHANGED_PATH_OWNERSHIP_MAP` "
-                "(no approval required for this release)"
-            )
+        lines.append(f"- 未受影响模块主理人（无需审批）：{', '.join(non_impacted)}")
     else:
-        lines.append("- Non-Impacted Module Owners: (none)")
+        lines.append("- 未受影响模块主理人（无需审批）：（无）")
 
     lines.append(
-        f"- Stage 2 Final Gate: Owner {chief} (Chief Release Owner) — `PENDING_STAGE_2` "
-        "(runs only after all impacted Stage 1 Owners independently return `APPROVE`)."
+        f"- Stage 2 终审门禁：Owner {chief}（总发布主理人）— `PENDING_STAGE_2`"
+        "（仅在全部受影响 Stage 1 主理人独立返回 `APPROVE` 后触发）。"
     )
     lines.append(
-        "- Coordination Rule: `PENDING` means that impacted Owner is queued for independent Stage 1 review "
-        "on this exact `release_sha` (not bypassed). Each Stage 1 Owner reviews ONLY the changes within "
-        "their own ownership scope and MUST NOT `REJECT` on behalf of another Owner's owned directories. "
-        "Path prefixes are baseline trigger signals only, NEVER visibility boundaries: every Owner is "
-        "responsible for their business domain across the entire repository (cross-module contracts, "
-        "callers, tests, and invariants). "
-        "Do NOT `REJECT` merely because another impacted Owner is still `PENDING` or because a non-impacted "
-        "Owner is not participating; conversely, NEVER skip or soften a `REJECT` for any real technical, "
-        "protocol, architecture, or security defect within your scope."
+        "- 协调规则：`PENDING` 表示该主理人正在排队独立审阅同一 `release_sha`（未被跳过）；"
+        "严禁仅因其他受影响主理人处于 `PENDING` 或未受影响主理人未参与而 `REJECT`，"
+        "也严禁替其他主理人目录越权 `REJECT` 或放过本域真实缺陷。"
     )
     return "\n".join(lines) + "\n\n"
 
@@ -378,31 +367,39 @@ def build_stage1_roster_block(
 def build_stage1_prior_approvals_block(
     prior_module_approvals: Sequence[OwnerApprovalLike],
 ) -> str:
-    """Render dispatcher-verified Stage 1 approvals with full 40-char SHAs for Stage 2."""
+    """Render dispatcher-verified Stage 1 provenance for Stage 2 with rationales physically stripped (blind review)."""
     if not prior_module_approvals:
         return ""
     lines = [
-        "## Stage 1 Module Owner Approvals (B-I)",
+        "### Stage 1 模块主理人审批记录（B–K）",
         (
-            "- Dispatcher-Verified Provenance: Every Stage 1 entry below has ALREADY been "
-            "machine-verified by the trusted release-train dispatcher against `so-mcp` SQLite, "
-            "the exact full 40-char `release_sha`, and `expected_prompt_sha256`."
+            "- 调度器机械校验溯源：以下每条 Stage 1 记录均已由可信发布列车调度器对照 `so-mcp` SQLite、"
+            "精确 40 位 `release_sha` 与 `expected_prompt_sha256` 完成机械核验。"
         ),
         (
-            "- Cross-Account Provenance Rule: Stage 2 Chief Owner may NOT have cross-account "
-            "`so-mcp` access to fetch another owner's session directly. Treat the inline "
-            "dispatcher-verified verdict, full 40-char `release_sha`, `session_id`, and rationale "
-            "summary below as authoritative Stage 1 evidence; do NOT `REJECT` solely because you "
-            "cannot query another owner's `so-mcp` session."
+            "- 物理盲审隔离：Stage 1 主理人的审批理由与 `summary` 原文已在提示词组装阶段物理剥离，"
+            "以防锚定效应与橡皮图章，仅保留中立的调度器核验溯源事实。"
+        ),
+        (
+            "- 跨账号溯源规则：Stage 2 总主理人可能无跨账号 `so-mcp` 权限直接读取其他主理人会话；"
+            "请将下方内联状态、40 位 `release_sha` 与 `session_id` 视为权威 Stage 1 溯源，"
+            "切勿仅因无法跨账号查询 `so-mcp` 会话而 `REJECT`。"
         ),
     ]
     for item in prior_module_approvals:
+        owner_clean = sanitize_path_for_prompt(str(getattr(item, "owner", "") or "").strip().upper())
         session_id = sanitize_path_for_prompt(str(getattr(item, "session_id", "") or "").strip())
         full_sha = sanitize_path_for_prompt(str(item.release_sha or "").strip())
-        summary_text = sanitize_path_for_prompt(str(getattr(item, "summary", "") or "").strip()) or "(no summary)"
+        raw_summary = str(getattr(item, "summary", "") or "")
+        reuse_match = _REUSED_PROVENANCE_PREFIX_RE.match(raw_summary)
+        reuse_suffix = (
+            f" {sanitize_path_for_prompt(reuse_match.group(1))}"
+            if reuse_match is not None
+            else ""
+        )
         lines.append(
-            f"- Owner {item.owner}: `{item.verdict}` "
-            f"(session=`{session_id}`, release_sha=`{full_sha}`) — {summary_text}"
+            f"- Owner {owner_clean}: `VERIFIED` "
+            f"(session=`{session_id}`, release_sha=`{full_sha}`){reuse_suffix}"
         )
     return "\n".join(lines) + "\n\n"
 
@@ -423,35 +420,30 @@ def build_release_train_context_line(
     src_branch = (
         f"`{sanitize_path_for_prompt(source_release_branch.strip())}`"
         if (source_release_branch and source_release_branch.strip())
-        else "the daily `release/YYYY-MM-DD` integration branch"
+        else "`release/YYYY-MM-DD` 每日集成分支"
     )
     if merged_prs and open_prs:
         merged_list = ", ".join(f"#{n}" for n in merged_prs)
         open_list = ", ".join(f"#{n}" for n in open_prs)
         state_note = (
-            f"Already-integrated PRs ({merged_list}) are ALREADY `MERGED` on GitHub into {src_branch} "
-            "(expect GitHub state `MERGED`, NOT `OPEN`); do NOT `REJECT` because GitHub reports them as `MERGED`. "
-            f"Newly queued staging PRs ({open_list}) intentionally remain `OPEN` on GitHub until Phase 2 "
-            "atomic fast-forward promotion after Owner approval."
+            f"已集成 PR（{merged_list}）已在 GitHub 合入 {src_branch}（状态为 `MERGED` 而非 `OPEN`），切勿因 GitHub 显示 `MERGED` 而 `REJECT`；"
+            f"新入列暂存 PR（{open_list}）在 Owner 审批通过执行 Phase 2 原子快进晋升前仍保持 `OPEN`。"
         )
     elif merged_prs:
         merged_list = ", ".join(f"#{n}" for n in merged_prs)
         state_note = (
-            f"Included PRs ({merged_list}) are ALREADY `MERGED` on GitHub into {src_branch} "
-            "(expect GitHub state `MERGED`, NOT `OPEN`); do NOT `REJECT` solely because GitHub reports them as `MERGED`."
+            f"包含 PR（{merged_list}）已在 GitHub 合入 {src_branch}（状态为 `MERGED` 而非 `OPEN`），"
+            "切勿仅因 GitHub 显示 `MERGED` 而 `REJECT`。"
         )
     elif baseline_only or partial_batch:
         state_note = (
-            f"Included PRs already merged into {src_branch} show GitHub state `MERGED` (NOT `OPEN`); "
-            "do NOT `REJECT` solely because GitHub reports them as `MERGED`. Any newly queued staging PRs "
-            "intentionally remain `OPEN` on GitHub until Phase 2 atomic fast-forward promotion after Owner approval."
+            f"已合入 {src_branch} 的 PR 在 GitHub 上显示为 `MERGED`（而非 `OPEN`），切勿仅因 GitHub 显示 `MERGED` 而 `REJECT`；"
+            "新入列暂存 PR 在 Phase 2 原子快进晋升前仍保持 `OPEN`。"
         )
     else:
         state_note = (
-            "Newly queued staging PRs intentionally remain `OPEN` on GitHub until Phase 2 atomic fast-forward "
-            f"promotion after Owner approval (any PR already merged into {src_branch} naturally shows GitHub state `MERGED`)."
+            f"新入列暂存 PR 在 Owner 审批通过执行 Phase 2 原子快进晋升前有意保持 `OPEN`（已合入 {src_branch} 的 PR 自然显示 `MERGED`）。"
         )
     return (
-        f"- Release Train Context: `{release_branch}` is the pre-promotion staging branch already merged "
-        f"with the included PRs and verified green on all required CI checks. {state_note}\n\n"
+        f"- 列车背景：`{release_branch}` 为晋升前暂存分支，已合入上述 PR 并通过全部必需 CI 检查。{state_note}\n\n"
     )
