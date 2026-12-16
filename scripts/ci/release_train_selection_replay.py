@@ -557,11 +557,12 @@ def _top_up_replayed_slots(
             ejected=ejected,
         ):
             isolated_any = True
-        if not more_verified:
-            continue
-        more_replayed, more_ejected = replay_verified_commits(
-            more_verified, run_git, convergence_ref=convergence_ref, max_replayed=need,
-        )
+        if more_verified:
+            more_replayed, more_ejected = replay_verified_commits(
+                more_verified, run_git, convergence_ref=convergence_ref, max_replayed=need,
+            )
+        else:
+            more_replayed, more_ejected = [], []
         if more_replayed:
             replayed.extend(more_replayed)
             added_any = True
@@ -569,7 +570,7 @@ def _top_up_replayed_slots(
             replay_ejections.extend(more_ejected)
         if (
             replay_ejections
-            and (more_replayed or more_ejected)
+            and (more_unverified or more_replayed or more_ejected)
             and staging_branch
             and main_sha
             and initialize_staging_branch_fn is not None

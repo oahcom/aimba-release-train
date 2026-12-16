@@ -1720,6 +1720,94 @@ class ConvergenceRunnerTests(unittest.TestCase):
             self.assertGreaterEqual(len(fsync_calls), 2)
             self.assertTrue((root / "fsync_state.json").is_file())
 
+    def test_34_top_up_replayed_slots_rolls_back_when_attestor_unverified_and_more_verified_empty(self) -> None:
+        from scripts.ci.release_train_integration import initialize_staging_branch
+        from scripts.ci.release_train_selection import _initialize_and_top_up_staging_branch
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = _TestRepo(root)
+            base_sha = repo.commit("shared.txt", "base\n", "chore: base")
+            _git(root, "branch", "release/2026-12-16", base_sha)
+            _git(root, "checkout", "release/2026-12-16")
+            sha_c0 = repo.commit("c0.txt", "C0\n", "feat: C0 (#811)")
+            sha_c1 = repo.commit("shared.txt", "release-c1\n", "feat: C1 (#812)")
+            sha_a = repo.commit("a.txt", "A\n", "feat: A (#813)")
+            sha_c2 = repo.commit("shared.txt", "release-c2\n", "feat: C2 (#814)")
+            sha_b = repo.commit("b.txt", "B\n", "chore(convergence): attest A (#815)")
+            integration_ref = _git(root, "rev-parse", "HEAD")
+
+            _git(root, "checkout", "-B", "main", base_sha)
+            main_sha = repo.commit("shared.txt", "main-diverge\n", "chore: main diverge")
+
+            item_c0 = {"pr_number": 811, "commit": {"sha": sha_c0, "subject": "feat: C0 (#811)"}}
+            item_c1 = {"pr_number": 812, "commit": {"sha": sha_c1, "subject": "feat: C1 (#812)"}}
+            item_a = {"pr_number": 813, "commit": {"sha": sha_a, "subject": "feat: A (#813)"}, "attested_by_pr": 815}
+            item_c2 = {"pr_number": 814, "commit": {"sha": sha_c2, "subject": "feat: C2 (#814)"}}
+            unverified_b = {
+                "pr_number": 815,
+                "commit": {"sha": sha_b, "subject": "chore(convergence): attest A (#815)"},
+                "reason": "missing_attestation_evidence",
+            }
+            verified_by_sha = {sha_a: item_a, sha_c2: item_c2}
+
+            audit_chunks = []
+
+            def run_audit_fn(shas):
+                audit_chunks.append(list(shas))
+                verified = [verified_by_sha[s] for s in shas if s in verified_by_sha]
+                unverified = [unverified_b] if sha_b in shas else []
+                return verified, unverified
+
+            ejected = []
+            batch_state = {}
+            integration_base_sha, replayed, replay_ejections = _initialize_and_top_up_staging_branch(
+                gh=object(),
+                tmpdir=str(root),
+                main_sha=main_sha,
+                today_branch="release/2026-12-16",
+                staging_branch="staging-topup-unverified-test",
+                integration_ref=integration_ref,
+                cut_sha=None,
+                partial_batch=False,
+                raw_commit_shas=[sha_c0, sha_c1, sha_a, sha_c2, sha_b],
+                already_replayed_shas=set(),
+                commit_shas_count=2,
+                verified_integrated=[item_c0, item_c1],
+                unverified_integrated=[],
+                isolated_unverified=[],
+                effective_max=3,
+                isolate_unverified=True,
+                ejected=ejected,
+                batch_state=batch_state,
+                run_audit_fn=run_audit_fn,
+                initialize_staging_branch_fn=initialize_staging_branch,
+                eject_replay_failures_fn=lambda *_args, **_kwargs: None,
+            )
+
+            self.assertEqual([item["pr_number"] for item in replayed], [811])
+            ejected_nums = [e.get("number") for e in replay_ejections]
+            self.assertIn(812, ejected_nums)
+            self.assertIn(814, ejected_nums)
+            self.assertIn(815, ejected_nums)
+            self.assertIn(813, ejected_nums)
+            self.assertTrue(
+                any(
+                    e.get("number") == 813
+                    and "attested_pair_ejected_atomic_rollback:#815" in str(e.get("reason") or "")
+                    for e in replay_ejections
+                )
+            )
+            staging_head = _git(root, "rev-parse", "staging-topup-unverified-test")
+            self.assertEqual(integration_base_sha, staging_head)
+            tree_files = set(_git(root, "ls-tree", "-r", "--name-only", "staging-topup-unverified-test").splitlines())
+            self.assertIn("c0.txt", tree_files)
+            self.assertNotIn("a.txt", tree_files)
+            self.assertNotIn("b.txt", tree_files)
+            self.assertEqual(audit_chunks, [[sha_a, sha_c2], [sha_b]])
+            self.assertEqual(batch_state.get("selected_commits"), 1)
+            self.assertTrue(batch_state.get("has_isolated_commits"))
+
 
 if __name__ == "__main__":
     unittest.main()
