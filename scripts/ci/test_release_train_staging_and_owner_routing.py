@@ -148,7 +148,7 @@ class ReleaseTrainStagingAndOwnerRoutingTests(unittest.TestCase):
                  mock.patch.object(GitHubCLI, "eject_pr", side_effect=lambda num, rsn: ejected_calls.append(num)), \
                  mock.patch.object(GitHubCLI, "get_check_runs", return_value=[{"name": c, "status": "completed", "conclusion": "success", "app": {"id": 15368}} for c in REQUIRED_CHECKS]), \
                  mock.patch.object(rt_mod, "_verify_baseline_digest", return_value=0), \
-                 mock.patch.object(rt_mod.ra, "dispatch_chatgpt_owner_eval_with_session", side_effect=fake_dispatch):
+                 mock.patch("scripts.ci.owner_gate_state.dispatch_chatgpt_owner_eval_with_session", side_effect=fake_dispatch):
                 res = run_release_train(
                     "oahcom/AiMemoryBrainArchitecture",
                     dry_run=False,
@@ -170,7 +170,7 @@ class ReleaseTrainStagingAndOwnerRoutingTests(unittest.TestCase):
     def test_r17_p1_01_non_ascii_paths_unquoted_for_owner_routing(self) -> None:
         import subprocess, tempfile
         from pathlib import Path
-        from scripts.ci.release_approval import resolve_impacted_owners
+        from scripts.ci.owner_scope_roster import resolve_impacted_owners
 
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td)

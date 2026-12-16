@@ -27,7 +27,7 @@ CI_DIR = Path(__file__).resolve().parent
 if str(CI_DIR) not in sys.path:
     sys.path.insert(0, str(CI_DIR))
 
-import release_train_gemini_receipts as gr  # noqa: E402
+import release_train_receipt_ledger as gr  # noqa: E402
 
 _SQLITE_PATH_TOKENS = (
     ".sqlite",
@@ -370,9 +370,9 @@ class TestSqlitePosixLockAstGuard(unittest.TestCase):
     def test_no_runtime_ci_script_opens_sqlite_paths_with_raw_fd(self) -> None:
         runtime_files = _runtime_ci_python_files()
         names = {p.name for p in runtime_files}
-        self.assertIn("release_train_gemini_receipts.py", names)
+        self.assertIn("release_train_receipt_ledger.py", names)
         self.assertIn("release_train_evidence.py", names)
-        self.assertIn("release_train_owner_state.py", names)
+        self.assertIn("owner_gate_state.py", names)
 
         all_violations: List[str] = []
         for path in runtime_files:
@@ -385,6 +385,48 @@ class TestSqlitePosixLockAstGuard(unittest.TestCase):
             [],
             "Forbidden raw open on SQLite DB/sidecar detected:\n" + "\n".join(all_violations),
         )
+
+    def test_wave1a_three_modules_zero_sqlite_raw_open_violations(self) -> None:
+        for mod_name in (
+            "release_train_receipt_ledger.py",
+            "release_train_evidence.py",
+            "publish_review_evidence.py",
+        ):
+            path = CI_DIR / mod_name
+            self.assertTrue(path.is_file(), f"Missing consolidated Wave 1A module: {mod_name}")
+            found = scan_source_for_sqlite_raw_opens(path.read_text(encoding="utf-8"), filename=mod_name)
+            self.assertEqual(found, [], f"Forbidden SQLite raw open in {mod_name}: {found}")
+
+    def test_open_readonly_sqlite_authorizer_hard_blocks_writes_ddl_pragma_and_attach(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            db_path = root / "ro_test.sqlite3"
+            other_db = root / "other.sqlite3"
+            wcon = sqlite3.connect(str(db_path))
+            try:
+                wcon.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT)")
+                wcon.execute("INSERT INTO items VALUES (1, 'ok')")
+                wcon.commit()
+            finally:
+                wcon.close()
+
+            ro = gr.open_readonly_sqlite(db_path)
+            try:
+                self.assertEqual(ro.execute("SELECT id, val FROM items").fetchall(), [(1, "ok")])
+                self.assertEqual(ro.execute("SELECT lower(val) FROM items").fetchall(), [("ok",)])
+                for label, sql in (
+                    ("INSERT", "INSERT INTO items VALUES (2, 'bad')"),
+                    ("UPDATE", "UPDATE items SET val = 'bad' WHERE id = 1"),
+                    ("DELETE", "DELETE FROM items WHERE id = 1"),
+                    ("CREATE TABLE", "CREATE TABLE evil (x INT)"),
+                    ("PRAGMA", "PRAGMA journal_mode"),
+                    ("ATTACH", f"ATTACH DATABASE '{other_db}' AS other"),
+                ):
+                    with self.subTest(blocked_op=label):
+                        with self.assertRaises(sqlite3.DatabaseError):
+                            ro.execute(sql)
+            finally:
+                ro.close()
 
     def test_ast_guard_catches_pr440_and_receipts_mutations_and_exempts_locks_and_o_directory(self) -> None:
         bad_cases: Dict[str, str] = {

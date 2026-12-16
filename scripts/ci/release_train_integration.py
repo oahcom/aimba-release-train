@@ -24,7 +24,7 @@ except ImportError:  # pragma: no cover
 
 from release_train_git_utils import merge_tree_conflicts as _merge_tree_conflicts, replay_verified_commits
 from release_train_common import extract_pr_comment_bodies
-from release_train_evidence_schema import REVIEW_EVIDENCE_RE, iter_review_evidence_markers
+from release_train_evidence import REVIEW_EVIDENCE_RE, iter_review_evidence_markers
 
 _is_strict_int = _int_helpers._is_strict_int
 _parse_release_branch_date = _int_helpers._parse_release_branch_date
@@ -155,34 +155,17 @@ _BLOCKING_INTEGRATED_LABELS = frozenset({
     "owner-reject",
     "owner-rejected",
 })
-_OWNER_REJECT_ISOLATION_MARKER = "<!-- aimba-owner-reject-isolation:"
+def _has_blocking_label(meta: Any) -> Optional[bool]:
+    """Return label-block state; None means the required label metadata is malformed."""
+    label_names = _int_helpers._extract_pr_label_names(meta)
+    if label_names is None:
+        return None
+    return any(name in _BLOCKING_INTEGRATED_LABELS for name in label_names)
 
 
-def _has_blocking_label(meta: Any) -> bool:
-    """Return True if PR metadata carries an ejected or blocking label."""
-    if not isinstance(meta, Mapping):
-        return False
-    labels = meta.get("labels")
-    if not isinstance(labels, Sequence) or isinstance(labels, (str, bytes, bytearray)):
-        return False
-    for entry in labels:
-        name = entry.get("name") if isinstance(entry, Mapping) else entry
-        if isinstance(name, str) and name.strip() in _BLOCKING_INTEGRATED_LABELS:
-            return True
-    return False
-
-
-def _has_owner_reject_isolation_comment(meta: Any) -> bool:
-    """Return True if PR metadata carries an aimba-owner-reject-isolation comment."""
-    if not isinstance(meta, Mapping):
-        return False
-    raw_comments = meta.get("comments")
-    if isinstance(raw_comments, Mapping):
-        raw_comments = raw_comments.get("nodes") or ()
-        bodies = extract_pr_comment_bodies({"comments": raw_comments})
-    else:
-        bodies = extract_pr_comment_bodies(meta)
-    return any(_OWNER_REJECT_ISOLATION_MARKER in body for body in bodies)
+def _has_owner_reject_isolation_comment(meta: Any) -> Optional[bool]:
+    """Return marker state; None means the supplied comment container is malformed."""
+    return _int_helpers._owner_reject_isolation_comment_state(meta)
 
 
 def _is_allowed_integration_base(base_ref: Any, integration_branch: str) -> Tuple[bool, bool]:
@@ -523,7 +506,23 @@ def audit_integrated_commits(
             merge_sha = str(merge_obj.get("oid") or "")
             record["pr_meta"] = meta
 
-            if _has_blocking_label(meta) or _has_owner_reject_isolation_comment(meta):
+            blocking_label = _has_blocking_label(meta)
+            if blocking_label is None:
+                record["reason"] = "PR labels metadata is missing or malformed"
+                record["metadata_validation_error"] = record["reason"]
+                unverified.append(record)
+                continue
+            if blocking_label:
+                blocked_attestors.append(record)
+                continue
+
+            owner_reject_isolation = _has_owner_reject_isolation_comment(meta)
+            if owner_reject_isolation is None:
+                record["reason"] = "PR comments metadata is malformed"
+                record["metadata_validation_error"] = record["reason"]
+                unverified.append(record)
+                continue
+            if owner_reject_isolation:
                 blocked_attestors.append(record)
                 continue
 

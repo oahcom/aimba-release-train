@@ -20,7 +20,7 @@ _CI_DIR = str(Path(__file__).resolve().parent)
 if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
-import release_approval as ra
+import owner_verdict as ra
 import release_train as rt
 import release_train_status as rts
 from gh_transient_retry import RateLimitExceededError

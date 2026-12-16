@@ -2,12 +2,14 @@
 
 Extracted from `release_train_promotion_split.py` to keep production modules under 1,000 lines,
 degrade cyclomatic complexity, and share `SubsetProbeCache` / `run_bisect_probe` with
-`release_train_owner_gate.py` with zero behavioral change.
+`pr_owner_gate.py` with zero behavioral change.
 """
 from __future__ import annotations
 
 import subprocess
 import sys
+sys.modules.setdefault("release_train_promotion_isolation", sys.modules[__name__])
+sys.modules.setdefault("scripts.ci.release_train_promotion_isolation", sys.modules[__name__])
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
@@ -17,8 +19,8 @@ if _CI_DIR not in sys.path:
 
 from release_train_git_utils import _HEX40_RE, _require_hex40, _run_git, merge_tree_conflicts
 from release_train_integration import replay_verified_commits
-from release_train_integration_evidence import _patch_id
-from release_train_owner_rejection import (
+from release_train_evidence import _patch_id
+from owner_rejection import (
     extract_owner_rejection_metadata,
     isolate_and_replay_remaining_prs,
     validate_rejection_decision,

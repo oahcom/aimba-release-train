@@ -62,6 +62,10 @@ try:
 except ImportError:  # pragma: no cover
     from release_train_github import GitHubCLI  # type: ignore[no-redef]
     from release_train_phase2 import resolve_target_release_branch  # type: ignore[no-redef]
+try:
+    from scripts.ci.release_train_convergence_runner import build_default_turbo_convergence_hook
+except ImportError:  # pragma: no cover
+    from release_train_convergence_runner import build_default_turbo_convergence_hook  # type: ignore[no-redef]
 
 
 def classify_retry_outcome(
@@ -193,6 +197,8 @@ def should_retry_immediately(
     """Immediate retry ONLY on tx checkpoint, main advancement, or partial_batch with remaining eligible work."""
     if has_tx_checkpoint or outcome.retry_class == "recovery_required":
         return True
+    if outcome.retry_class in ("blocked_transient", "blocked_permanent"):
+        return False
     s = outcome.summary
     main_before = str(s.get("main_before") or "")
     main_after = str(s.get("main_after") or "")
@@ -231,6 +237,7 @@ class TurboSupervisor:
         now_utc_fn: Callable[[], dt.datetime] = lambda: dt.datetime.now(dt.timezone.utc),
         pre_cycle_hooks_fn: Optional[Callable[[str], Any]] = None,
         owner_gate_bg_fn: Optional[Callable[[str], Any]] = None,
+        convergence_hook_fn: Optional[Callable[[CycleOutcome, WorkIdentity], Any]] = None,
     ) -> None:
         self.repo = repo
         self.release_train_cmd = tuple(release_train_cmd)
@@ -286,6 +293,7 @@ class TurboSupervisor:
         self._now_utc_fn = now_utc_fn
         self._pre_cycle_hooks_fn = pre_cycle_hooks_fn
         self._owner_gate_bg_fn = owner_gate_bg_fn
+        self._convergence_hook_fn = convergence_hook_fn
         self._stop_requested: bool = False
         self._wakeup_rfd: Optional[int] = None
         self._wakeup_wfd: Optional[int] = None
@@ -536,6 +544,32 @@ class TurboSupervisor:
             self._transient_streak = 0
             return "ejected_rescan_immediate", 0.0
         if outcome.retry_class == "blocked_transient":
+            if (
+                outcome.blocker_kind == "transient_replay_blocked"
+                and self._convergence_hook_fn is not None
+                and not self._stop_requested
+            ):
+                try:
+                    hook_results = self._convergence_hook_fn(outcome, post_identity)
+                    results = list(hook_results or ())
+                    status_counts: dict[str, int] = {}
+                    failed_reasons: list[str] = []
+                    for result in results:
+                        status = str(getattr(result, "status", "unknown") or "unknown")
+                        status_counts[status] = status_counts.get(status, 0) + 1
+                        if status == "failed":
+                            failed_reasons.append(str(getattr(result, "reason", "") or "unknown")[:300])
+                    _turbo_helpers.log_turbo_event(
+                        "convergence_hook_result", cst_date=identity.cst_date,
+                        result_count=len(results), status_counts=json.dumps(status_counts, sort_keys=True),
+                        failed_reasons=json.dumps(failed_reasons[:10]),
+                    )
+                except Exception as exc:
+                    _turbo_helpers.log_turbo_event(
+                        "convergence_hook_error",
+                        cst_date=identity.cst_date,
+                        error=repr(_safe_error(str(exc))),
+                    )
             delay = self._next_transient_delay()
             if outcome.blocker_kind == "rate_limit":
                 delay = float(max(30, min(outcome.retry_after_seconds, 3600)))
@@ -692,6 +726,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         digest_wait_timeout_seconds=args.digest_wait_timeout,
         bridge_urls=bridge_urls,
         so_mcp_url=so_mcp_url,
+        convergence_hook_fn=build_default_turbo_convergence_hook(
+            repo=args.repo,
+            repo_dir=os.environ.get("AIMBA_CONVERGENCE_REPO_DIR") or os.environ.get("AIMBA_GIT_REFERENCE_REPO", ""),
+            ai_cmd=args.chatgpt_eval_cmd,
+        ),
         pre_cycle_hooks_fn=lambda d: _turbo_helpers.run_pre_cycle_governance_hooks(
             repo=args.repo,
             cst_date=d,

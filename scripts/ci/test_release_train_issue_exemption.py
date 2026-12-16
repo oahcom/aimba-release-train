@@ -123,7 +123,7 @@ class TestNoIssueRequiredExemption(unittest.TestCase):
         }
         gh = mock.MagicMock()
         with mock.patch(
-            "release_train_integration_evidence.verify_rebased_review_evidence",
+            "release_train_evidence.verify_rebased_review_evidence",
             return_value=(True, "ok", "exact"),
         ):
             ok_exempt, reason_exempt = _verify_integrated_pr_evidence(
