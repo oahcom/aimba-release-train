@@ -29,7 +29,7 @@ if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
 from release_train_common import VALID_EVAL_PROVIDERS, make_outcome_unknown_retry_resolver
-from release_train_receipt_ledger import dispatch_gemini_bridge_with_receipt
+from release_train_receipt_ledger import dispatch_gemini_bridge_with_receipt, ra as _ledger_ra
 try:
     from release_train_prompt_budget import MAX_PROMPT_UTF8_BYTES, PROMPT_HARD_BYTE_LIMIT
 except ImportError:
@@ -626,6 +626,9 @@ def main() -> int:
     os.environ.pop("GITHUB_TOKEN", None)
     for k in ("TMPDIR", "TEMP", "TMP"):
         os.environ.pop(k, None)
+    # 必须在 setuid 前完成：snapshot 目录是 750 root:train-review，so-mcp 不可穿越，
+    # 降权后再触发 _RA 惰性 import 会 ModuleNotFoundError（Gemini 路径必然失败）。
+    _ledger_ra.VERDICT_APPROVE  # noqa: B018 - force lazy proxy resolution pre-setuid
     _drop_privs()
 
     os.environ.setdefault("CHATGPT_SESSION_OPS_ACCOUNTS_DIR", "/var/lib/chatgpt-session-ops/accounts")

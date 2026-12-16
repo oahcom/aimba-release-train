@@ -499,6 +499,29 @@ class TestPaginationAndBaselineDigest(unittest.TestCase):
             self.assertEqual(state["uids"],(981,981,981))
             self.assertEqual(state["gids"],(981,981,981))
 
+    def test_owner_verdict_warmup_runs_before_drop_privs(self) -> None:
+        # snapshot 目录 750 root:train-review 不可被 so-mcp 穿越，owner_verdict 必须在 setuid 前解析。
+        order: list[str] = []
+
+        class _Recorder:
+            def __getattr__(self, name: str):
+                order.append("warmup")
+                return "APPROVE"
+
+        def _drop() -> None:
+            order.append("drop")
+            raise SystemExit(0)
+
+        with (
+            mock.patch.object(disp, "_verify_baseline_digest", return_value=0),
+            mock.patch.object(disp, "_ledger_ra", _Recorder()),
+            mock.patch.object(disp, "_drop_privs", side_effect=_drop),
+            mock.patch.object(sys, "stdin", SimpleNamespace(read=lambda: "prompt")),
+        ):
+            with self.assertRaises(SystemExit):
+                disp.main()
+        self.assertEqual(order, ["warmup", "drop"])
+
 
 class TestIssue46FailClosedHardening(unittest.TestCase):
     def test_poll_job_continues_on_allowed_non_terminal_states_and_returns_on_succeeded(self) -> None:
