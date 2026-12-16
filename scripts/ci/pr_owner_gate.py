@@ -1484,11 +1484,9 @@ def scan_release_prs_for_owner_gate(
     abort_grace_seconds: float = DEFAULT_ABORT_SHUTDOWN_GRACE_SECONDS,
     hotfix_verifier_fn: Callable[[str, int, str, frozenset[str]], tuple[bool, str]] | None = None,
 ) -> list[PRGateAction]:
-    from scripts.ci.release_train_locking import resolve_optional_repo_profile
+    from scripts.ci.release_train_locking import resolve_optional_repo_profile, resolve_repo_trusted_logins
     prof = resolve_optional_repo_profile(repo)
-    trusted = resolve_trusted_logins(trusted_logins)
-    if trusted_logins is None and prof is not None:
-        trusted = trusted | resolve_trusted_logins(prof.review_gate.trusted_logins)
+    trusted = resolve_repo_trusted_logins(repo, trusted_logins, profile=prof)
     cap, actions, dispatched = resolve_max_prs_per_cycle(max_prs_per_cycle), [], 0
     auto_merge_enabled = bool(auto_squash_merge) if auto_squash_merge is not None else is_auto_squash_merge_enabled(default=False)
     auto_merge_cap = resolve_max_auto_merges_per_cycle(max_auto_merges_per_cycle)

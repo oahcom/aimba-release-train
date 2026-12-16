@@ -31,6 +31,7 @@ def _sample(repo: str = "oahcom/example-repo", *, enabled: bool = True) -> dict[
         "status_file": f"/var/lib/aimba-release-train/status-{slug}.json",
         "attempt_state_file": f"/var/lib/aimba-release-train/attempts-{slug}.json",
     }
+    raw["post_merge_deploy"]["circuit_breaker_path"] = f"/var/lib/aimba-release-train/circuit-open-{slug}.json"
     return raw
 
 
@@ -187,3 +188,63 @@ def test_single_pr_squash_fail_closed_schema_invariants(mutator: Any, pattern: s
     mutator(payload)
     with pytest.raises(RepoProfileError, match=pattern):
         validate_repo_profile_dict(payload)
+
+
+@pytest.mark.parametrize("bad_repo", ["../evil", "./evil", "oahcom/..", "oahcom/.", "../..", "./."])
+def test_rejects_dot_and_dotdot_repo_segments(bad_repo: str) -> None:
+    with pytest.raises(RepoProfileError, match="invalid owner/repo format"):
+        validate_repo_profile_dict(_sample(bad_repo))
+
+
+def test_allows_dot_prefixed_valid_repo_names() -> None:
+    for good_repo in ("oahcom/.github", "oahcom/foo.bar"):
+        prof = validate_repo_profile_dict(_sample(good_repo))
+        assert prof.repo == good_repo
+
+
+@pytest.mark.parametrize(
+    ("section", "field", "bad_val"),
+    [
+        ("review_gate", "owners_config_path", ""),
+        ("review_gate", "owners_config_path", "   "),
+        ("review_gate", "eval_provider", "  "),
+        ("review_gate", "gemini_hmac_key_path", "\t "),
+        ("post_merge_deploy", "deploy_service", "   "),
+        ("post_merge_deploy", "circuit_breaker_path", " "),
+    ],
+)
+def test_opt_str_rejects_whitespace_only(section: str, field: str, bad_val: str) -> None:
+    payload = _sample()
+    payload[section][field] = bad_val
+    with pytest.raises(RepoProfileError, match="expected non-empty string"):
+        validate_repo_profile_dict(payload)
+
+
+def test_post_merge_deploy_circuit_breaker_validation_and_uniqueness(tmp_path: Path) -> None:
+    p_missing = _sample("oahcom/repo-missing-cb")
+    p_missing["post_merge_deploy"]["circuit_breaker_path"] = None
+    with pytest.raises(RepoProfileError, match="required when deploy_service is set"):
+        validate_repo_profile_dict(p_missing)
+
+    for bad_cb in ("relative/cb.json", "-leading-dash.json", "/../" if False else "./cb.json"):
+        p_bad = _sample("oahcom/repo-bad-cb")
+        p_bad["post_merge_deploy"]["circuit_breaker_path"] = bad_cb
+        with pytest.raises(RepoProfileError, match="absolute path"):
+            validate_repo_profile_dict(p_bad)
+
+    p1 = _sample("oahcom/repo-cb-a", enabled=True)
+    p2 = _sample("oahcom/repo-cb-b", enabled=False)
+    p2["post_merge_deploy"]["circuit_breaker_path"] = p1["post_merge_deploy"]["circuit_breaker_path"]
+    d = tmp_path / "cb_dup"
+    d.mkdir()
+    _write(d / "a.json", p1)
+    _write(d / "b.json", p2)
+    with pytest.raises(RepoProfileError, match="circuit_breaker_path collision"):
+        load_all_repo_profiles(d)
+
+
+def test_load_repo_profile_rejects_oversized_file(tmp_path: Path) -> None:
+    big = tmp_path / "oversized.json"
+    big.write_text('{"pad": "' + ("x" * (256 * 1024 + 32)) + '"}', encoding="utf-8")
+    with pytest.raises(RepoProfileError, match="exceeds"):
+        load_repo_profile(big)

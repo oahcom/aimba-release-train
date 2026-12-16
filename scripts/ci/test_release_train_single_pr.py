@@ -150,7 +150,7 @@ def test_r1_hardening(tmp_path, monkeypatch):
     r1 = sp.run_single_pr_squash(CSO, dry_run=True, profiles_dir=_pd(tmp_path, k, tmp_path / "c1.json", tmp_path / "l1"), session_db=str(db), github_cli_cls=gh)
     rs = {x["number"]: x["reason"] for x in r1["skipped_prs"]}
     assert r1["pr_number"] == 12 and st["checks"] == [s2, s3] and st["diffs"] == [11, 12] and rs[9] == "insufficient_gemini_receipts:0/4" and rs[10] == "insufficient_reviewer_slot_diversity:1/2" and "406" in rs[11]
-    cb2, (gh2, st2) = tmp_path / "c2.json", _gh([_pr(12, s3, "2026-12-10T00:00:00Z")], fail_m=True, fail_rl=True, get_pr={"merged": True, "merge_commit_sha": ms, "head": {"sha": s3}})
+    cb2, (gh2, st2) = tmp_path / "c2.json", _gh([_pr(12, s3, "2026-12-10T00:00:00Z")], fail_m=True, fail_rl=True, get_pr={"merged": True, "merge_commit_sha": ms, "head": {"sha": s3}, "base": {"ref": "main"}})
     with pytest.raises(RuntimeError, match="relock failed"): sp.run_single_pr_squash(CSO, profiles_dir=_pd(tmp_path, k, cb2, tmp_path / "l2"), session_db=str(db), github_cli_cls=gh2, deploy_runner_fn=ok_run)
     assert st2["locks"] == [False, True] and len(st2["merges"]) == 1 and cmds == [["sudo", "-n", "/usr/local/sbin/svc-deploy", "so-mcp"]] and stat.S_IMODE(os.lstat(cb2).st_mode) == 0o600 and json.loads(cb2.read_text("utf-8"))["reason"] == "relock_failed"
     cmds.clear(); monkeypatch.setattr(os, "geteuid", lambda: 0); sp._run_deploy(CSO, sp._Cand(12, s3, "", "main", False, frozenset(), True, "clean"), ms, "so-mcp", None, ok_run); assert cmds == [["/usr/local/sbin/svc-deploy", "so-mcp"]]
@@ -187,7 +187,7 @@ def test_r2_malformed_merge_response_reconciles_via_get_pr(tmp_path, bad_resp):
     gh1, st1 = _gh(
         [_pr(50, sha, "2026-12-10T00:00:00Z")],
         merge_resp=bad_resp,
-        get_pr={"merged": True, "merge_commit_sha": msha, "head": {"sha": sha}},
+        get_pr={"merged": True, "merge_commit_sha": msha, "head": {"sha": sha}, "base": {"ref": "main"}},
     )
     res = sp.run_single_pr_squash(
         CSO,
@@ -247,15 +247,32 @@ def test_r2_relock_and_deploy_dual_failure_records_both_and_raises_aggregated(tm
     assert "systemd timeout" in pl["deploy_error"]
 
 
-def test_r2_unlock_failure_does_not_write_relock_cb_or_merge(tmp_path):
+def test_r2_unlock_failure_attempts_idempotent_relock_and_never_merges(tmp_path):
     sha = "e" * 40
     db, k = _rec(tmp_path, 52, sha, 4)
-    cb = tmp_path / "cb_unlock.json"
-    gh, st = _gh([_pr(52, sha, "2026-12-10T00:00:00Z")], fail_ul=True, fail_rl=True)
     cmds = []
     ok_run = lambda c: (cmds.append(c), subprocess.CompletedProcess(c, 0, "", ""))[1]
 
+    # Case 1: unlock fails (e.g., timeout after server-side unlock), relock succeeds idempotently.
+    cb_ok = tmp_path / "cb_unlock_ok.json"
+    gh_ok, st_ok = _gh([_pr(52, sha, "2026-12-10T00:00:00Z")], fail_ul=True, fail_rl=False)
     with pytest.raises(RuntimeError, match="unlock 500"):
+        sp.run_single_pr_squash(
+            CSO,
+            profiles_dir=_pd(tmp_path, k, cb_ok, tmp_path / "lk_unlock_ok"),
+            session_db=str(db),
+            github_cli_cls=gh_ok,
+            deploy_runner_fn=ok_run,
+        )
+    assert st_ok["locks"] == [False, True]
+    assert not st_ok["merges"]
+    assert not cmds
+    assert not cb_ok.exists()
+
+    # Case 2: unlock fails AND idempotent relock also fails -> circuit breaker written, both errors preserved.
+    cb = tmp_path / "cb_unlock.json"
+    gh, st = _gh([_pr(52, sha, "2026-12-10T00:00:00Z")], fail_ul=True, fail_rl=True)
+    with pytest.raises(RuntimeError, match=r"Merge and post-merge relock failed.*unlock 500.*relock 500"):
         sp.run_single_pr_squash(
             CSO,
             profiles_dir=_pd(tmp_path, k, cb, tmp_path / "lk_unlock"),
@@ -263,10 +280,11 @@ def test_r2_unlock_failure_does_not_write_relock_cb_or_merge(tmp_path):
             github_cli_cls=gh,
             deploy_runner_fn=ok_run,
         )
-    assert st["locks"] == [False]
+    assert st["locks"] == [False, True]
     assert not st["merges"]
     assert not cmds
-    assert not cb.exists()
+    assert cb.is_file()
+    assert json.loads(cb.read_text("utf-8"))["reason"] == "merge_and_relock_failed"
 
 
 def test_r2_daily_batch_ff_disabled_profile_fail_closed(monkeypatch):
@@ -749,3 +767,194 @@ def test_verify_receipts_uses_open_readonly_sqlite(tmp_path, monkeypatch):
     ok, reason = sp._verify_receipts(CSO, 92, sha, (2, 2), str(db), str(k), gpr.verify_gemini_pr_review_receipt)
     assert ok is True and reason == "ok"
     assert seen_paths == [gpr.receipts_db_path_for(db)]
+
+
+def test_p1_mergeable_short_poll_succeeds_and_prevents_queue_jump(tmp_path):
+    s_hi, s_lo = "a" * 40, "b" * 40
+    db, k = _rec(tmp_path, 670, s_hi, 4)
+    _rec(tmp_path, 673, s_lo, 4)
+    pd = _pd(tmp_path, k, tmp_path / "cb_poll.json", tmp_path / "lk_poll")
+    prs = [_list_pr(670, s_hi, "2026-12-01T00:01:00Z"), _list_pr(673, s_lo, "2026-12-01T00:02:00Z")]
+    poll_seq = [
+        {"head": {"sha": s_hi}, "mergeable": None, "mergeable_state": "unknown"},
+        {"head": {"sha": s_hi}, "mergeable": None, "mergeable_state": "unknown"},
+        {"head": {"sha": s_hi}, "mergeable": True, "mergeable_state": "clean"},
+    ]
+    seen_pulls, sleeps = [], []
+    gh, _ = _gh(prs, get_pr=lambda n: (seen_pulls.append(n), poll_seq.pop(0) if n == 670 else {"head": {"sha": s_lo}, "mergeable": True, "mergeable_state": "clean"})[1])
+    res = sp.run_single_pr_squash(CSO, dry_run=True, profiles_dir=pd, session_db=str(db), github_cli_cls=gh, sleep_fn=sleeps.append)
+    assert res["status"] == "dry_run_selected" and res["pr_number"] == 670
+    assert seen_pulls == [670, 670, 670] and sleeps == [2.0, 2.0] and res["skipped_prs"] == []
+
+
+def test_p1_mergeable_poll_budget_exhausted_returns_mergeable_unknown(tmp_path):
+    shas = {n: f"{n:040x}" for n in (701, 702)}
+    db, k = _rec(tmp_path, 701, shas[701], 4); _rec(tmp_path, 702, shas[702], 4)
+    pd = _pd(tmp_path, k, tmp_path / "cb_budget.json", tmp_path / "lk_budget")
+    prs = [_list_pr(701, shas[701], "2026-12-01T00:01:00Z"), _list_pr(702, shas[702], "2026-12-01T00:02:00Z")]
+    sleeps = []
+    gh, _ = _gh(prs, get_pr=lambda n: {"head": {"sha": shas[n]}, "mergeable": None, "mergeable_state": "unknown"})
+    res = sp.run_single_pr_squash(
+        CSO, dry_run=True, profiles_dir=pd, session_db=str(db), github_cli_cls=gh, sleep_fn=sleeps.append,
+        mergeable_poll_max_retries=3, mergeable_poll_interval_seconds=2.0, mergeable_poll_budget_seconds=4.0,
+    )
+    assert res["status"] == "no_eligible_prs" and sleeps == [2.0, 2.0]
+    assert {x["number"]: x["reason"] for x in res["skipped_prs"]} == {701: "mergeable_unknown", 702: "mergeable_unknown"}
+
+
+@pytest.mark.parametrize("det_payload", [{"head": {"sha": ""}, "mergeable": True, "mergeable_state": "clean"}, {"mergeable": True, "mergeable_state": "clean"}])
+def test_p1_empty_live_sha_fail_closed_stale_head_sha(tmp_path, det_payload):
+    sha = "c" * 40
+    db, k = _rec(tmp_path, 705, sha, 4)
+    pd = _pd(tmp_path, k, tmp_path / "cb_empty_sha.json", tmp_path / "lk_empty_sha")
+    gh, _ = _gh([_list_pr(705, sha, "2026-12-01T00:01:00Z")], get_pr=det_payload)
+    res = sp.run_single_pr_squash(CSO, dry_run=True, profiles_dir=pd, session_db=str(db), github_cli_cls=gh, sleep_fn=lambda _: None)
+    assert res["status"] == "no_eligible_prs" and res["skipped_prs"] == [{"number": 705, "reason": "stale_head_sha"}]
+
+
+def test_p1_shutdown_signal_guard_propagates_cancelled_and_relocks_with_cleanup(tmp_path):
+    from scripts.ci.release_train_signal_guard import RunCancelledError, ShutdownSignalGuard
+
+    sha = "d" * 40
+    db, k = _rec(tmp_path, 710, sha, 4)
+    pd = _pd(tmp_path, k, tmp_path / "cb_sig.json", tmp_path / "lk_sig")
+
+    # Case A: RunCancelledError inside gate check must propagate, not be swallowed as gate_error.
+    gh_cancel, _ = _gh([_pr(710, sha, "2026-12-01T00:01:00Z")], derr={710: RunCancelledError("SIGTERM")})
+    with pytest.raises(RunCancelledError, match="SIGTERM"):
+        sp.run_single_pr_squash(CSO, dry_run=True, profiles_dir=pd, session_db=str(db), github_cli_cls=gh_cancel)
+
+    # Case B: Cancelled during merge still calls relock with allow_during_cleanup=True.
+    relock_calls: list[dict] = []
+    base_gh, _ = _gh([_pr(710, sha, "2026-12-01T00:01:00Z")])
+
+    class _CancelGH(base_gh):
+        def reconcile_main_protection(self, c, **kw):
+            relock_calls.append(dict(kw))
+            return super().reconcile_main_protection(c, **kw)
+
+        def _run(self, args, *, input_text=None, **kw):
+            if "-X" in args and "PUT" in args:
+                raise RunCancelledError("SIGTERM during merge")
+            return super()._run(args, input_text=input_text, **kw)
+
+    with ShutdownSignalGuard(install_handlers=False) as guard:
+        with pytest.raises(RunCancelledError, match="SIGTERM during merge"):
+            sp.run_single_pr_squash(
+                CSO,
+                profiles_dir=_pd(tmp_path, k, tmp_path / "cb_sig2.json", tmp_path / "lk_sig2"),
+                session_db=str(db),
+                github_cli_cls=_CancelGH,
+            )
+        assert guard is not None
+    assert len(relock_calls) == 2
+    assert relock_calls[0]["locked"] is False
+    assert relock_calls[1]["locked"] is True and relock_calls[1].get("allow_during_cleanup") is True
+
+
+@pytest.mark.parametrize(
+    "bad_base_pr",
+    [
+        {"merged": True, "merge_commit_sha": "f" * 40, "head": {"sha": "a" * 40}, "base": {"ref": "develop"}},
+        {"merged": True, "merge_commit_sha": "f" * 40, "head": {"sha": "a" * 40}},
+    ],
+)
+def test_p1_merge_fallback_rejects_mismatched_or_missing_base_ref(tmp_path, bad_base_pr):
+    sha = "a" * 40
+    db, k = _rec(tmp_path, 720, sha, 4)
+    cb = tmp_path / "cb_base.json"
+    cmds: list = []
+    ok_run = lambda c: (cmds.append(c), subprocess.CompletedProcess(c, 0, "", ""))[1]
+    gh, st = _gh([_pr(720, sha, "2026-12-10T00:00:00Z")], fail_m=True, get_pr=bad_base_pr)
+    with pytest.raises(RuntimeError, match="409 merge failed"):
+        sp.run_single_pr_squash(
+            CSO,
+            profiles_dir=_pd(tmp_path, k, cb, tmp_path / "lk_base"),
+            session_db=str(db),
+            github_cli_cls=gh,
+            deploy_runner_fn=ok_run,
+        )
+    assert st["locks"] == [False, True]
+    assert not cmds
+    assert not cb.exists()
+
+
+def test_p1_merge_and_fallback_dual_failure_writes_merge_outcome_unknown_cb(tmp_path):
+    sha = "b" * 40
+    db, k = _rec(tmp_path, 721, sha, 4)
+    cb = tmp_path / "cb_unknown.json"
+
+    def _boom_get(_n: int) -> dict:
+        raise RuntimeError("GET pull 503")
+
+    gh, st = _gh([_pr(721, sha, "2026-12-10T00:00:00Z")], fail_m=True, get_pr=_boom_get)
+    with pytest.raises(RuntimeError, match="409 merge failed"):
+        sp.run_single_pr_squash(
+            CSO,
+            profiles_dir=_pd(tmp_path, k, cb, tmp_path / "lk_unknown"),
+            session_db=str(db),
+            github_cli_cls=gh,
+        )
+    assert st["locks"] == [False, True]
+    assert cb.is_file()
+    pl = json.loads(cb.read_text("utf-8"))
+    assert pl["reason"] == "merge_outcome_unknown"
+    assert "409 merge failed" in pl["merge_error"]
+    assert "GET pull 503" in pl["fallback_error"]
+
+
+def test_p1_relock_failure_writes_cb_before_deploy_and_updates_on_deploy_failure(tmp_path):
+    sha, msha = "e" * 40, "f" * 40
+    db, k = _rec(tmp_path, 722, sha, 4)
+    cb = tmp_path / "cb_order.json"
+    seen_before_deploy: list[dict] = []
+
+    def _deploy_check(cmd):
+        assert cb.is_file(), "relock_failed circuit breaker must be persisted before deploy starts"
+        seen_before_deploy.append(json.loads(cb.read_text("utf-8")))
+        return subprocess.CompletedProcess(cmd, 19, "", "deploy crash")
+
+    gh, _ = _gh([_pr(722, sha, "2026-12-10T00:00:00Z")], msha=msha, fail_rl=True)
+    with pytest.raises(RuntimeError, match=r"Post-merge deploy and relock failed.*deploy crash.*relock 500"):
+        sp.run_single_pr_squash(
+            CSO,
+            profiles_dir=_pd(tmp_path, k, cb, tmp_path / "lk_order"),
+            session_db=str(db),
+            github_cli_cls=gh,
+            deploy_runner_fn=_deploy_check,
+        )
+    assert len(seen_before_deploy) == 1
+    assert seen_before_deploy[0]["reason"] == "relock_failed"
+    final_pl = json.loads(cb.read_text("utf-8"))
+    assert final_pl["reason"] == "relock_and_deploy_failed"
+    assert "deploy crash" in final_pl["deploy_error"]
+    assert "relock 500" in final_pl["relock_error"]
+
+
+def test_p1_write_cb_failure_logs_stderr_and_does_not_mask_original_exc(tmp_path, monkeypatch, capsys):
+    sha, msha = "1" * 40, "2" * 40
+    db, k = _rec(tmp_path, 723, sha, 4)
+    cb = tmp_path / "cb_diskfull.json"
+    monkeypatch.setattr(sp, "_write_cb", lambda *_a, **_k: (_ for _ in ()).throw(OSError("No space left on device")))
+
+    gh, _ = _gh([_pr(723, sha, "2026-12-10T00:00:00Z")], msha=msha, fail_rl=True)
+    with pytest.raises(RuntimeError, match="Post-merge relock failed: relock 500"):
+        sp.run_single_pr_squash(
+            CSO,
+            profiles_dir=_pd(tmp_path, k, cb, tmp_path / "lk_diskfull"),
+            session_db=str(db),
+            github_cli_cls=gh,
+            deploy_runner_fn=lambda c: subprocess.CompletedProcess(c, 0, "", ""),
+        )
+    err = capsys.readouterr().err
+    assert "No space left on device" in err
+
+
+def test_p1_resolve_repo_trusted_logins_unified(monkeypatch):
+    from scripts.ci.release_train_locking import resolve_repo_trusted_logins
+
+    monkeypatch.setenv("AIMBA_OWNER_GATE_TRUSTED_LOGINS", "env-bot")
+    res = resolve_repo_trusted_logins(CSO)
+    assert {"oahcom", "oahcom0831-design", "aimba-release-train", "env-bot"} <= res
+    assert resolve_repo_trusted_logins(CSO, ["Only-Me"]) == frozenset({"only-me"})
+    assert "env-bot" in resolve_repo_trusted_logins("oahcom/nonexistent-repo")

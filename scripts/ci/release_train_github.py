@@ -203,7 +203,7 @@ class GitHubCLI:
             )
         return self._run(["git", *subargs], cwd=cwd, env=env, timeout=timeout, **extra_kw)
 
-    def reconcile_main_protection(self, required_checks: Sequence[str], *, locked: bool = True, strict: bool = True, enforce_admins: bool = True, allow_force_pushes: bool = False, allow_deletions: bool = False, required_linear_history: Optional[bool] = None, required_conversation_resolution: Optional[bool] = None, check_specs: Optional[Sequence[Tuple[str, int]]] = None) -> None:
+    def reconcile_main_protection(self, required_checks: Sequence[str], *, locked: bool = True, strict: bool = True, enforce_admins: bool = True, allow_force_pushes: bool = False, allow_deletions: bool = False, required_linear_history: Optional[bool] = None, required_conversation_resolution: Optional[bool] = None, check_specs: Optional[Sequence[Tuple[str, int]]] = None, allow_during_cleanup: bool = False) -> None:
         """Declaratively reconcile main branch protection against the authoritative required contexts."""
         if self.dry_run:
             return
@@ -221,9 +221,11 @@ class GitHubCLI:
         }
         if required_linear_history is not None: payload["required_linear_history"] = required_linear_history
         if required_conversation_resolution is not None: payload["required_conversation_resolution"] = required_conversation_resolution
+        extra_kw: Dict[str, Any] = {"allow_during_cleanup": True} if allow_during_cleanup else {}
         self._run_with_transient_retry(
             ["gh", "api", "-X", "PUT", f"repos/{self.repo}/branches/main/protection", "--input", "-"],
             input_text=json.dumps(payload),
+            **extra_kw,
         )
 
     def reconcile_integration_release_protection(

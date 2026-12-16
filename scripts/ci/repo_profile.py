@@ -15,9 +15,15 @@ _MOD = sys.modules[__name__]
 for _k in ("repo_profile", "scripts.ci.repo_profile"):
     sys.modules.setdefault(_k, _MOD)
 
+try:
+    from scripts.ci._release_train_state_io import StateIOError, read_json_object_nofollow
+except ImportError:
+    from _release_train_state_io import StateIOError, read_json_object_nofollow  # type: ignore[no-redef]
+
 DEFAULT_REPO_PROFILES_DIR = Path(__file__).resolve().parent / "config" / "repo-profiles"
 SCHEMA_VERSION = 1
-REPO_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+MAX_REPO_PROFILE_BYTES = 256 * 1024
+REPO_PATTERN = re.compile(r"^(?!\.\.?/)[A-Za-z0-9_.-]+/(?!\.\.?$)[A-Za-z0-9_.-]+$")
 FORBIDDEN_AUTO_MERGE_REPOS = frozenset({"oahcom/vm43-ops"})
 
 MERGE_MODES = frozenset({"daily_batch_ff", "single_pr_squash"})
@@ -180,7 +186,7 @@ def _str(val: Any, ctx: str, min_len: int = 0) -> str:
 
 
 def _opt_str(val: Any, ctx: str) -> str | None:
-    return None if val is None else _str(val, ctx)
+    return None if val is None else _str(val, ctx, 1)
 
 
 def _enum(val: Any, allowed: frozenset[str], ctx: str) -> str:
@@ -241,7 +247,7 @@ def validate_repo_profile_dict(
     if ver != SCHEMA_VERSION:
         raise RepoProfileError(f"{source}.schema_version: expected {SCHEMA_VERSION}, got {ver}")
     repo = _str(root["repo"], f"{source}.repo", 3)
-    if not REPO_PATTERN.fullmatch(repo):
+    if not REPO_PATTERN.fullmatch(repo) or any(seg in {".", ".."} for seg in repo.split("/")):
         raise RepoProfileError(f"{source}.repo: invalid owner/repo format: {repo!r}")
     enabled = _bool(root["enabled"], f"{source}.enabled")
     if repo.lower() in FORBIDDEN_AUTO_MERGE_REPOS and enabled:
@@ -305,6 +311,14 @@ def validate_repo_profile_dict(
 
     p_dp = f"{source}.post_merge_deploy"
     dp = _obj(root["post_merge_deploy"], _DEPLOY_KEYS, p_dp)
+    deploy_service = _opt_str(dp["deploy_service"], f"{p_dp}.deploy_service")
+    cb_path = _opt_str(dp["circuit_breaker_path"], f"{p_dp}.circuit_breaker_path")
+    if deploy_service is not None and cb_path is None:
+        raise RepoProfileError(f"{p_dp}.circuit_breaker_path: required when deploy_service is set")
+    if cb_path is not None and (not os.path.isabs(cb_path) or cb_path.startswith("-")):
+        raise RepoProfileError(
+            f"{p_dp}.circuit_breaker_path: must be an absolute path not starting with '-': {cb_path!r}"
+        )
     p_si = f"{source}.state_isolation"
     si = _obj(root["state_isolation"], _STATE_KEYS, p_si)
     p_hp = f"{source}.hotfix_priority"
@@ -320,8 +334,8 @@ def validate_repo_profile_dict(
         required_ci=RequiredCI(ci_src, ci_fp, checks),
         branch_protection=branch_protection,
         post_merge_deploy=PostMergeDeploy(
-            _opt_str(dp["deploy_service"], f"{p_dp}.deploy_service"),
-            _opt_str(dp["circuit_breaker_path"], f"{p_dp}.circuit_breaker_path"),
+            deploy_service,
+            cb_path,
             _str_list(dp["deploy_unit_globs"], f"{p_dp}.deploy_unit_globs"),
             _str_list(dp["lockfile_globs"], f"{p_dp}.lockfile_globs"),
         ),
@@ -344,14 +358,11 @@ def load_repo_profile(path: str | Path) -> RepoProfile:
     if not stat.S_ISREG(_reject_symlink(p, "profile file").st_mode):
         raise RepoProfileError(f"profile path is not a regular file: {p}")
     try:
-        fd = os.open(str(p), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-    except OSError as exc:
-        raise RepoProfileError(f"failed to open profile {p}: {exc}") from exc
-    try:
-        with open(fd, "r", encoding="utf-8") as handle:
-            raw = json.load(handle)
-    except json.JSONDecodeError as exc:
-        raise RepoProfileError(f"invalid JSON in {p}: {exc}") from exc
+        raw = read_json_object_nofollow(p, max_bytes=MAX_REPO_PROFILE_BYTES)
+    except (OSError, StateIOError) as exc:
+        raise RepoProfileError(f"failed to load profile {p}: {exc}") from exc
+    if raw is None:
+        raise RepoProfileError(f"profile file missing: {p}")
     return validate_repo_profile_dict(raw, source=str(p), source_path=p)
 
 
@@ -364,6 +375,7 @@ def load_all_repo_profiles(profiles_dir: str | Path = DEFAULT_REPO_PROFILES_DIR)
     profiles: list[RepoProfile] = []
     seen_repos: dict[str, Path] = {}
     seen_state: dict[str, dict[str, str]] = {k: {} for k in _STATE_KEYS}
+    seen_cb: dict[str, str] = {}
 
     for entry in sorted(directory.iterdir(), key=lambda p: p.name):
         if entry.suffix != ".json":
@@ -381,6 +393,14 @@ def load_all_repo_profiles(profiles_dir: str | Path = DEFAULT_REPO_PROFILES_DIR)
                         f"state_isolation.{field} collision ({norm!r}) between {seen_state[field][norm]!r} and {profile.repo!r}"
                     )
                 seen_state[field][norm] = profile.repo
+        cb = profile.post_merge_deploy.circuit_breaker_path
+        if cb is not None:
+            norm_cb = os.path.normpath(cb)
+            if norm_cb in seen_cb:
+                raise RepoProfileError(
+                    f"post_merge_deploy.circuit_breaker_path collision ({norm_cb!r}) between {seen_cb[norm_cb]!r} and {profile.repo!r}"
+                )
+            seen_cb[norm_cb] = profile.repo
         profiles.append(profile)
     return profiles
 

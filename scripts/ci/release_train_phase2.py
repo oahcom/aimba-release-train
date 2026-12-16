@@ -333,10 +333,10 @@ def converge_diverged_today_branch(
     if anc.returncode == 1 and rev.returncode == 1:
         from release_train_git_utils import has_synced_main_trailer
         from release_train_main_sync import _default_verify_commit_trusted
-        from owner_gate_state import resolve_trusted_logins
+        from release_train_locking import resolve_repo_trusted_logins
 
         repo_slug = str(getattr(gh, "repo", "") or "").strip()
-        trusted = resolve_trusted_logins()
+        trusted = resolve_repo_trusted_logins(repo_slug)
         verifier = (lambda sha: _default_verify_commit_trusted(repo_slug, sha, trusted)) if repo_slug else None
         if has_synced_main_trailer(cwd, live_today_sha, live_main_sha, verify_commit_trusted_fn=verifier):
             return False
