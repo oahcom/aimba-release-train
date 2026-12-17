@@ -568,7 +568,7 @@ def audit_and_replay_integration_branch(
         isolate_unverified=isolate_unverified,
         get_subject=get_subject, get_pr_meta=get_pr_meta,
         resolve_pr_num=resolve_pr_num, is_bridge=is_bridge, batch_state=batch_state,
-        run_audit_fn=run_audit,
+        run_audit_fn=run_audit, integration_ref=integration_ref,
     )
     integrated_commits = [{"sha": sha, "subject": get_subject(sha)} for sha in commit_shas]
     emit_diagnostics_fn(gh, verified_integrated, today_branch)

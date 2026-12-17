@@ -242,6 +242,23 @@ def _verify_partial_batch_boundary(
         )
 
 
+def _git_is_ancestor(repo_dir: str, ancestor: str, descendant: str) -> bool:
+    """Fail-closed ancestry check: True/False for rc 0/1, raise on git error."""
+    proc = subprocess.run(
+        ["git", "merge-base", "--is-ancestor", ancestor, descendant],
+        cwd=repo_dir, capture_output=True, text=True, timeout=60,
+    )
+    if proc.returncode == 0:
+        return True
+    if proc.returncode == 1:
+        return False
+    detail = (proc.stderr or proc.stdout or "").strip()
+    raise RuntimeError(
+        f"Fail-Closed: cannot verify ancestry {ancestor[:12]}..{descendant[:12]} "
+        f"(returncode={proc.returncode}): {detail}"
+    )
+
+
 def _slice_and_verify_batch_prefix(
     gh: Any,
     tmpdir: str,
@@ -256,6 +273,7 @@ def _slice_and_verify_batch_prefix(
     resolve_pr_num: Callable[[str], Optional[int]],
     is_bridge: Callable[[str], bool],
     batch_state: Optional[Dict[str, Any]],
+    integration_ref: Optional[str] = None,
 ) -> Tuple[List[str], bool, Optional[str]]:
     """Filter out already-replayed commits, enforce max_commits prefix, and record batch_state."""
     commit_shas = [sha for sha in raw_commit_shas if sha not in already_replayed_shas]
@@ -265,6 +283,24 @@ def _slice_and_verify_batch_prefix(
         commit_shas = commit_shas[:effective_max]
         partial_batch = len(commit_shas) < total_pending
     cut_sha = commit_shas[-1] if partial_batch else None
+    if (
+        partial_batch
+        and cut_sha
+        and integration_ref
+        and not _git_is_ancestor(tmpdir, main_sha, cut_sha)
+        and _git_is_ancestor(tmpdir, main_sha, integration_ref)
+    ):
+        # A cut before the branch's merge-from-main point is not a DAG-valid promotion
+        # unit. The whole descendant branch is the smallest fail-closed batch; pure
+        # zero-diff bridge merges are structural skips already verified by the audit.
+        commit_shas = [
+            sha for sha in raw_commit_shas
+            if sha not in already_replayed_shas and not is_bridge(sha)
+        ]
+        partial_batch = False
+        cut_sha = None
+        if batch_state is not None:
+            batch_state["full_branch_fast_forward"] = True
     if cut_sha and not bridge_expanded:
         _verify_partial_batch_boundary(
             gh, tmpdir, main_sha, cut_sha, raw_commit_shas, commit_shas, already_replayed_shas,
@@ -422,6 +458,7 @@ def _audit_with_isolation_slot_budget(
     is_bridge: Callable[[str], bool],
     batch_state: Optional[Dict[str, Any]],
     run_audit_fn: Callable[[Sequence[str]], Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]],
+    integration_ref: Optional[str] = None,
 ) -> Tuple[List[str], bool, Optional[str], List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Extend prefix scan past isolated unverified commits so head-of-line bad commits never starve max_commits."""
     commit_shas, partial_batch, cut_sha = _slice_and_verify_batch_prefix(
@@ -429,6 +466,7 @@ def _audit_with_isolation_slot_budget(
         effective_max=effective_max, bridge_expanded=bridge_expanded,
         get_subject=get_subject, get_pr_meta=get_pr_meta,
         resolve_pr_num=resolve_pr_num, is_bridge=is_bridge, batch_state=batch_state,
+        integration_ref=integration_ref,
     )
     verified, unverified = run_audit_fn(commit_shas)
     skipped_in_audit = len(verified) + len(unverified) < len(commit_shas)
