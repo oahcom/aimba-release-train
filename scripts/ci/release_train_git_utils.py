@@ -1,7 +1,6 @@
 """Shared low-level git helpers for aimba-release-train scripts."""
 from __future__ import annotations
 
-import hashlib
 import re
 import contextlib
 import fcntl
@@ -22,11 +21,25 @@ try:
         get_active_signal_guard,
         run_cancellable_subprocess,
     )
+    from scripts.ci._release_train_issue_coalescing import (
+        _extract_superseded_commit_refs,
+        _extract_verified_pr_body,
+        _matches_commit_sha,
+        collect_squash_preserved_markers,
+        rollback_failed_issue_bundles_on_replay,
+    )
 except ImportError:  # pragma: no cover
     from release_train_signal_guard import (  # type: ignore[no-redef]
         RunCancelledError,
         get_active_signal_guard,
         run_cancellable_subprocess,
+    )
+    from _release_train_issue_coalescing import (  # type: ignore[no-redef]
+        _extract_superseded_commit_refs,
+        _extract_verified_pr_body,
+        _matches_commit_sha,
+        collect_squash_preserved_markers,
+        rollback_failed_issue_bundles_on_replay,
     )
 
 _ORIG_SUBPROCESS_RUN = subprocess.run
@@ -41,6 +54,18 @@ try:
 except ImportError:  # pragma: no cover
     from release_train_common import _LOWER_HEX40_RE as _HEX40_RE, is_hex40, is_positive_int  # type: ignore[no-redef]
 _THREAD_HELD_REPO_LOCKS = threading.local()
+
+_SQUASH_PRESERVED_ATTEST_RE = re.compile(
+    r"<!--\s*aimba-retroactive-attestation:\s*.*?\s*-->",
+    re.IGNORECASE | re.DOTALL,
+)
+_SUPERSEDES_COMMIT_MARKER_RE = re.compile(
+    r"<!--\s*aimba-supersedes-commit:\s*([0-9a-fA-F,\s]+?)\s*-->",
+    re.IGNORECASE,
+)
+_SUPERSEDES_COMMIT_TRAILER_RE = re.compile(
+    r"(?im)^(?:Aimba-)?Supersedes-Commit:\s*([0-9a-fA-F,\s]+?)\s*$"
+)
 
 
 def _lock_key(repo_dir: Path) -> str:
@@ -230,6 +255,7 @@ def _validate_merge_commits(
     return merge_shas, None
 
 
+
 def _build_pr_squash_commit(
     repo_dir: str,
     chosen_mb: str,
@@ -247,7 +273,13 @@ def _build_pr_squash_commit(
     clean_subj = clean_lines[0] if clean_lines else f"PR #{pr_number}"
     if f"(#{pr_number})" not in clean_subj:
         clean_subj = f"{clean_subj} (#{pr_number})"
-    msg = f"{clean_subj}\n\n(squashed from PR #{pr_number} head {pr_head})\n"
+    preserved = collect_squash_preserved_markers(
+        _run_git, repo_dir, chosen_mb, pr_head,
+        is_hex40_fn=is_hex40, attest_re=_SQUASH_PRESERVED_ATTEST_RE,
+        supersedes_marker_re=_SUPERSEDES_COMMIT_MARKER_RE, supersedes_trailer_re=_SUPERSEDES_COMMIT_TRAILER_RE,
+    )
+    extra = ("\n" + "\n".join(preserved) + "\n") if preserved else ""
+    msg = f"{clean_subj}\n\n(squashed from PR #{pr_number} head {pr_head})\n{extra}"
     ct = _run_git(
         repo_dir,
         [
@@ -272,6 +304,7 @@ def resolve_open_pr_replay_commits(
     subject: str = "",
     exclude_refs: Sequence[str] = (),
     today_branch: str = "",
+    squash_clean_base: bool,
 ) -> Tuple[List[str], Optional[str]]:
     """Resolve an open PR's own changes into linear replayable commit SHA(s).
 
@@ -314,7 +347,7 @@ def resolve_open_pr_replay_commits(
         commits = [ln.strip().lower() for ln in rev.stdout.splitlines() if is_hex40(ln.strip())]
         if not commits:
             return [], None
-        if len(commits) == 1 or chosen_mb == clean_base:
+        if len(commits) == 1 or (not squash_clean_base and chosen_mb == clean_base):
             return commits, None
 
     return _build_pr_squash_commit(repo_dir, chosen_mb, pr_head, pr_number, subject)
@@ -407,121 +440,6 @@ def _is_missing_ancestor_cherry_pick_conflict(
     return not bool(unmerged_files & set(mt_files))
 
 
-_SUPERSEDES_COMMIT_MARKER_RE = re.compile(
-    r"<!--\s*aimba-supersedes-commit:\s*([0-9a-fA-F,\s]+?)\s*-->",
-    re.IGNORECASE,
-)
-_SUPERSEDES_COMMIT_TRAILER_RE = re.compile(
-    r"(?im)^Aimba-Supersedes-Commit:\s*([0-9a-fA-F,\s]+?)\s*$"
-)
-_HEX_PREFIX_RE = re.compile(r"[0-9a-f]{7,40}")
-
-
-def _extract_verified_pr_body(
-    item: Mapping[str, Any],
-    item_sha: str,
-) -> str:
-    """Return PR body only when bound to an independent review_evidence digest and head SHA."""
-    pr_meta = item.get("pr_meta")
-    if not isinstance(pr_meta, Mapping):
-        return ""
-    body = str(pr_meta.get("body") or "")
-    if not body:
-        return ""
-    review_evidence = item.get("review_evidence")
-    if not isinstance(review_evidence, Mapping):
-        return ""
-    verified_digest = str(
-        review_evidence.get("verified_pr_body_sha256") or ""
-    ).strip().lower()
-    if not re.fullmatch(r"[0-9a-f]{64}", verified_digest):
-        return ""
-    actual_digest = hashlib.sha256(body.encode("utf-8")).hexdigest().lower()
-    if actual_digest != verified_digest:
-        return ""
-    verified_head = str(
-        review_evidence.get("verified_head_sha") or ""
-    ).strip().lower()
-    head_ref_oid = str(pr_meta.get("headRefOid") or "").strip().lower()
-    norm_item_sha = item_sha.strip().lower()
-    if not (
-        is_hex40(verified_head)
-        and is_hex40(head_ref_oid)
-        and is_hex40(norm_item_sha)
-        and verified_head == head_ref_oid == norm_item_sha
-    ):
-        return ""
-    return body
-
-
-def _extract_superseded_commit_refs(
-    item: Mapping[str, Any],
-    run_git: Optional[Callable[[Sequence[str]], Any]] = None,
-) -> Tuple[str, ...]:
-    refs: List[str] = []
-    review_evidence = item.get("review_evidence")
-    raw_list = (
-        review_evidence.get("supersedes_commits")
-        if isinstance(review_evidence, Mapping)
-        else None
-    )
-    if isinstance(raw_list, Sequence) and not isinstance(raw_list, (str, bytes, bytearray)):
-        for entry in raw_list:
-            token = str(entry or "").strip().lower()
-            if _HEX_PREFIX_RE.fullmatch(token):
-                refs.append(token)
-    item_sha = _item_commit_sha(item) or ""
-    commit = item.get("commit")
-    commit_msg = ""
-    if isinstance(commit, Mapping) and isinstance(commit.get("message"), str):
-        commit_msg = str(commit.get("message") or "")
-    elif item_sha and run_git is not None:
-        log_proc = run_git(["log", "-n", "1", "--format=%B", item_sha])
-        if getattr(log_proc, "returncode", 1) == 0:
-            commit_msg = str(getattr(log_proc, "stdout", "") or "")
-    for pattern in (_SUPERSEDES_COMMIT_TRAILER_RE, _SUPERSEDES_COMMIT_MARKER_RE):
-        for match in pattern.findall(commit_msg):
-            for token in _HEX_PREFIX_RE.findall(match.lower()):
-                refs.append(token)
-    verified_body = _extract_verified_pr_body(item, item_sha)
-    if verified_body:
-        for match in _SUPERSEDES_COMMIT_MARKER_RE.findall(verified_body):
-            for token in _HEX_PREFIX_RE.findall(match.lower()):
-                refs.append(token)
-    return tuple(dict.fromkeys(refs))
-
-
-def _matches_commit_sha(
-    target_sha: str,
-    refs: Sequence[str],
-    *,
-    run_git: Optional[Callable[[Sequence[str]], Any]] = None,
-    known_shas: Sequence[str] = (),
-) -> bool:
-    norm = target_sha.strip().lower()
-    if not is_hex40(norm):
-        return False
-    norm_known = [s.strip().lower() for s in known_shas if is_hex40(s.strip().lower())]
-    for ref in refs:
-        if not _HEX_PREFIX_RE.fullmatch(ref):
-            continue
-        if len(ref) == 40:
-            if norm == ref:
-                return True
-            continue
-        if not norm.startswith(ref):
-            continue
-        if norm_known and sum(1 for ks in norm_known if ks.startswith(ref)) > 1:
-            continue
-        if run_git is not None:
-            rv = run_git(["rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"])
-            resolved = str(getattr(rv, "stdout", "") or "").strip().lower()
-            if getattr(rv, "returncode", 1) != 0 or resolved != norm:
-                continue
-        return True
-    return False
-
-
 def _path_exists_in_ref(ref: str, rel_path: str, run_git: Callable[[Sequence[str]], Any]) -> bool:
     proc = run_git(["cat-file", "-e", f"{ref}:{rel_path}"])
     return getattr(proc, "returncode", 1) == 0
@@ -534,6 +452,8 @@ def _select_conflict_reconciliation_strategy(
     convergence_ref: Optional[str],
     run_git: Callable[[Sequence[str]], Any],
     reconciled_files: Optional[set[str]],
+    *,
+    require_explicit_supersedes: bool = False,
 ) -> Optional[str]:
     if not unmerged_files:
         return None
@@ -554,6 +474,8 @@ def _select_conflict_reconciliation_strategy(
         for later in later_items
     ):
         return "ours"
+    if require_explicit_supersedes:
+        return None
     if not convergence_ref:
         return None
     if reconciled_files and unmerged_files <= reconciled_files:
@@ -603,6 +525,40 @@ def _apply_conflict_reconciliation(
     return None
 
 
+def _try_reconcile_cherry_pick_conflict(
+    sha: str,
+    unmerged_files: set[str],
+    later_items: Sequence[Mapping[str, Any]],
+    convergence_ref: Optional[str],
+    run_git: Callable[[Sequence[str]], Any],
+    reconciled_files: Optional[set[str]],
+    *,
+    missing_ancestor: bool,
+) -> Optional[str]:
+    """Reconcile a cherry-pick conflict; missing-ancestor conflicts require explicit supersedes -> 'ours'."""
+    # When missing_ancestor is True, only allow reconciliation when a later
+    # verified patch PR explicitly declares aimba-supersedes-commit pointing to
+    # this commit (strategy == "ours"). Because that later patch PR already
+    # passed verify_review_evidence and supersedes this commit's changes,
+    # taking "ours" (skipping the superseded hunks) yields the same final tree
+    # as replaying them without weakening review evidence strength.
+    strategy = _select_conflict_reconciliation_strategy(
+        sha,
+        unmerged_files,
+        later_items,
+        convergence_ref,
+        run_git,
+        reconciled_files,
+        require_explicit_supersedes=missing_ancestor,
+    )
+    if strategy is None or (missing_ancestor and strategy != "ours"):
+        return None
+    reconciled_status = _apply_conflict_reconciliation(sha, unmerged_files, strategy, run_git)
+    if reconciled_status is not None and strategy == "ours" and reconciled_files is not None:
+        reconciled_files.update(unmerged_files)
+    return reconciled_status
+
+
 def _replay_one_commit(
     item: Mapping[str, Any],
     run_git: Callable[[Sequence[str]], Any],
@@ -648,16 +604,18 @@ def _replay_one_commit(
         if (unmerged_ok and unmerged_files)
         else False
     )
-    if unmerged_ok and unmerged_files and not missing_ancestor:
-        strategy = _select_conflict_reconciliation_strategy(
-            sha, unmerged_files, later_items, convergence_ref, run_git, reconciled_files,
+    if unmerged_ok and unmerged_files:
+        reconciled_status = _try_reconcile_cherry_pick_conflict(
+            sha,
+            unmerged_files,
+            later_items,
+            convergence_ref,
+            run_git,
+            reconciled_files,
+            missing_ancestor=missing_ancestor,
         )
-        if strategy is not None:
-            reconciled_status = _apply_conflict_reconciliation(sha, unmerged_files, strategy, run_git)
-            if reconciled_status is not None:
-                if strategy == "ours" and reconciled_files is not None:
-                    reconciled_files.update(unmerged_files)
-                return reconciled_status, None
+        if reconciled_status is not None:
+            return reconciled_status, None
     abort_proc = run_git(["cherry-pick", "--abort"])
     if getattr(abort_proc, "returncode", 1) != 0:
         detail = str(getattr(abort_proc, "stderr", "") or getattr(abort_proc, "stdout", "") or "").strip()
@@ -830,10 +788,10 @@ def replay_verified_commits(
     check_convergence, base_had_conflict, base_conflict_set, base_head = _init_convergence_baseline(
         convergence_ref, run_git
     )
-    reconciled_files: set[str] = set()
-    for idx, item in enumerate(verified):
-        if max_replayed > 0 and len(replayed) >= max_replayed:
-            break
+    if not base_head:
+        base_head = _read_head_hex40(run_git)
+    eligible_verified: List[Mapping[str, Any]] = []
+    for item in verified:
         attested_by = item.get("attested_by_pr")
         if (
             ejected_pr_numbers
@@ -849,15 +807,26 @@ def replay_verified_commits(
                 file=sys.stderr,
             )
             continue
+        eligible_verified.append(item)
+    reconciled_files: set[str] = set()
+    for idx, item in enumerate(eligible_verified):
+        if max_replayed > 0 and len(replayed) >= max_replayed:
+            break
         _replay_commit_into(
             item,
             run_git,
             replayed,
             ejected,
-            later_items=verified[idx + 1 :],
+            later_items=eligible_verified[idx + 1 :],
             convergence_ref=convergence_ref,
             reconciled_files=reconciled_files,
         )
+    replayed = rollback_failed_issue_bundles_on_replay(
+        eligible_verified, replayed, ejected,
+        base_head=base_head, max_replayed=max_replayed, convergence_ref=convergence_ref,
+        reconciled_files=reconciled_files, run_git=run_git,
+        item_sha_fn=_item_commit_sha, replay_commit_into_fn=_replay_commit_into,
+    )
     if check_convergence and convergence_ref and replayed:
         replayed = _isolate_convergence_conflicts(
             convergence_ref, base_head, base_had_conflict, base_conflict_set, replayed, ejected, run_git

@@ -23,8 +23,7 @@ from release_train_common import (
     parse_required_checks_json,
     read_origin_main_required_checks_raw,
 )
-from release_train_evidence import verify_review_evidence
-from release_train_evidence import resolve_selection_commit_timestamp
+from release_train_evidence import resolve_selection_commit_timestamp, verify_review_evidence
 from release_train_issue_close import make_github_issue_verifier, verify_pr_issue_binding
 from release_train_integration import (
     IntegrationAuditBlockedError,
@@ -42,9 +41,11 @@ from release_train_selection_replay import (
     _top_up_replayed_slots,
     _verify_integrated_pr_evidence,
     _verify_partial_batch_boundary,
-    filter_remaining_isolated, prepare_staging_attested_batch, resolve_staging_integration_ref, rollback_unpaired_replayed_commits,
+    filter_remaining_isolated, prepare_staging_attested_batch, resolve_effective_commit_shas, resolve_staging_integration_ref, rollback_unpaired_replayed_commits,
 )
+from _release_train_attested_replay import _eject_isolated_unverified_prs
 from _release_train_integrated_conflict_guard import invoke_eject_replay_failures
+from _release_train_issue_coalescing import coalesce_issue_bundles
 
 REQUIRED_CHECKS: Tuple[str, ...] = ("BMCP conformance suite (hard gate)", "GOV-DOC-001 structural checks", "Test reachability")
 
@@ -376,44 +377,29 @@ def _emit_integration_diagnostics_impl(
     }
 
 
-def _eject_isolated_unverified_prs(gh: Any, isolated_unverified: Sequence[Dict[str, Any]], today_branch: str) -> None:
-    """Label isolated unverified integrated PRs when the GitHub client exposes eject_pr."""
-    eject_fn = getattr(gh, "eject_pr", None)
-    if not isolated_unverified or not callable(eject_fn):
-        return
-    supports_integrated = "is_integrated" in inspect.signature(eject_fn).parameters
-    for uitem in isolated_unverified:
-        pr_num = uitem.get("pr_number")
-        if pr_num is None:
-            continue
-        try:
-            reason = f"Failed Phase 0 evidence audit on {today_branch}: {uitem.get('reason') or 'evidence verification failed'}"
-            if supports_integrated:
-                eject_fn(int(pr_num), reason, is_integrated=True)
-            else:
-                eject_fn(int(pr_num), reason)
-        except Exception as exc:
-            print(f"WARNING: failed to label isolated PR #{pr_num}: {type(exc).__name__}: {exc}", file=sys.stderr)
-
-
 def _initialize_and_top_up_staging_branch(
     gh: Any, tmpdir: str, main_sha: str, today_branch: str, staging_branch: str, integration_ref: str,
-    *, cut_sha: Optional[str], partial_batch: bool, raw_commit_shas: Sequence[str], already_replayed_shas: set[str], commit_shas: Optional[Sequence[str]] = None,
-    commit_shas_count: int, verified_integrated: List[Dict[str, Any]], unverified_integrated: Sequence[Dict[str, Any]],
+    *, cut_sha: Optional[str], partial_batch: bool, raw_commit_shas: Sequence[str], already_replayed_shas: set[str],
+    commit_shas: Optional[Sequence[str]] = None, commit_shas_count: int,
+    verified_integrated: List[Dict[str, Any]], unverified_integrated: Sequence[Dict[str, Any]],
     isolated_unverified: Sequence[Dict[str, Any]], effective_max: int, isolate_unverified: bool,
     ejected: List[Dict[str, Any]], batch_state: Optional[Dict[str, Any]], run_audit_fn: Callable[[Sequence[str]], Any],
-    initialize_staging_branch_fn: Callable[..., Any], eject_replay_failures_fn: Callable[..., Any], lock_file: Any = None,
+    initialize_staging_branch_fn: Callable[..., Any], eject_replay_failures_fn: Callable[..., Any],
+    lock_file: Any = None, remaining_isolated_out: Optional[List[Dict[str, Any]]] = None,
 ) -> Tuple[str, List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Initialize staging branch from verified integrated commits, top up slots on replay ejections, and eject failures."""
     verified_integrated = prepare_staging_attested_batch(verified_integrated, raw_commit_shas, already_replayed_shas, run_audit_fn, ejected, batch_state, isolated_unverified=isolated_unverified, repo_dir=tmpdir)
     run_git = lambda args: subprocess.run(["git", *args], cwd=tmpdir, capture_output=True, text=True, timeout=120)
     target_ref = cut_sha if (partial_batch and cut_sha) else integration_ref
+    effective_commit_shas = resolve_effective_commit_shas(commit_shas, raw_commit_shas, already_replayed_shas, commit_shas_count)
     # Single filtering point: filter once here; the resolver consumes these reduced sets verbatim.
     remaining_isolated = filter_remaining_isolated(isolated_unverified, verified_integrated)
     remaining_unverified = filter_remaining_isolated(unverified_integrated, verified_integrated)
+    if remaining_isolated_out is not None:
+        remaining_isolated_out[:] = remaining_isolated
     staging_integration_ref = resolve_staging_integration_ref(
         run_git, main_sha, target_ref, prepared_verified=verified_integrated,
-        commit_shas=commit_shas, commit_shas_count=commit_shas_count, already_replayed_shas=already_replayed_shas,
+        commit_shas=effective_commit_shas, commit_shas_count=commit_shas_count, already_replayed_shas=already_replayed_shas,
         isolated_unverified=remaining_isolated, unverified_integrated=remaining_unverified)
     init_kwargs: Dict[str, Any] = {"integration_ref": staging_integration_ref, "has_unverified": bool(remaining_unverified or remaining_isolated)}
     try:
@@ -504,20 +490,12 @@ def audit_and_replay_integration_branch(
 ) -> Tuple[str, List[CandidatePR]]:
     """Audit pre-integrated commits on today_branch and replay verified ones onto staging_branch."""
     integration_ref = f"refs/remotes/origin/{today_branch}"
-    fetch_release_branch_fn(
-        lambda refspec: gh._git_remote(["fetch", "origin", refspec], cwd=tmpdir),
-        lambda ref: gh._run(["git", "rev-parse", "--verify", ref], cwd=tmpdir),
-        today_branch,
-    )
+    fetch_release_branch_fn(lambda refspec: gh._git_remote(["fetch", "origin", refspec], cwd=tmpdir), lambda ref: gh._run(["git", "rev-parse", "--verify", ref], cwd=tmpdir), today_branch)
     base_resolver = _ReleaseBaseResolver(gh, tmpdir, today_branch, fetch_release_branch_fn)
     lookup_cache = IntegrationLookupCache()
-    raw_commit_shas, bridge_expanded = _collect_raw_integration_commits(
-        gh, tmpdir, main_sha, today_branch, integration_ref, lookup_cache, base_resolver,
-    )
+    raw_commit_shas, bridge_expanded = _collect_raw_integration_commits(gh, tmpdir, main_sha, today_branch, integration_ref, lookup_cache, base_resolver)
     mb_target = raw_commit_shas[0] if raw_commit_shas else integration_ref
-    already_replayed_shas = _find_already_replayed_shas(
-        gh, tmpdir, main_sha, mb_target, candidate_shas=set(raw_commit_shas),
-    )
+    already_replayed_shas = _find_already_replayed_shas(gh, tmpdir, main_sha, mb_target, candidate_shas=set(raw_commit_shas))
     for sha in raw_commit_shas:
         if sha not in already_replayed_shas and _is_clean_main_convergence_merge(
             sha, repo_dir=tmpdir, main_sha=main_sha,
@@ -557,11 +535,16 @@ def audit_and_replay_integration_branch(
         "list_earlier_release_bases": base_resolver.list_earlier_release_bases,
     }
     effective_max = resolve_max_commits(max_commits)
-    run_audit = lambda shas: invoke_audit_fn(
-        audit_integrated_commits_fn,
-        [{"sha": s, "subject": get_subject(s)} for s in shas],
-        get_pr_meta, verify_integrated_pr, audit_kwargs,
-    )
+
+    def run_audit(shas: Sequence[str], *, tail_shas: Sequence[str] = ()) -> Any:
+        call_kwargs = dict(audit_kwargs)
+        if tail_shas:
+            call_kwargs["tail_commit_shas"] = tuple(tail_shas)
+        return invoke_audit_fn(
+            audit_integrated_commits_fn,
+            [{"sha": s, "subject": get_subject(s)} for s in shas],
+            get_pr_meta, verify_integrated_pr, call_kwargs,
+        )
     commit_shas, partial_batch, cut_sha, verified_integrated, unverified_integrated = _audit_with_isolation_slot_budget(
         gh, tmpdir, main_sha, raw_commit_shas, already_replayed_shas,
         effective_max=effective_max, bridge_expanded=bridge_expanded,
@@ -570,6 +553,7 @@ def audit_and_replay_integration_branch(
         resolve_pr_num=resolve_pr_num, is_bridge=is_bridge, batch_state=batch_state,
         run_audit_fn=run_audit, integration_ref=integration_ref,
     )
+    verified_integrated, unverified_integrated = coalesce_issue_bundles(verified_integrated, unverified_integrated, repo_name=repo)
     integrated_commits = [{"sha": sha, "subject": get_subject(sha)} for sha in commit_shas]
     emit_diagnostics_fn(gh, verified_integrated, today_branch)
     verified_integrated, isolated_unverified, partial_batch = _resolve_unverified_isolation(
@@ -578,7 +562,7 @@ def audit_and_replay_integration_branch(
         ejected=ejected, partial_batch=partial_batch, batch_state=batch_state,
         has_candidate_prs=has_candidate_prs,
     )
-    _eject_isolated_unverified_prs(gh, isolated_unverified, today_branch)
+    remaining_isolated: List[Dict[str, Any]] = []
     integration_base_sha, replayed_integrated, replay_ejections = _initialize_and_top_up_staging_branch(
         gh, tmpdir, main_sha, today_branch, staging_branch, integration_ref,
         cut_sha=cut_sha, partial_batch=partial_batch, raw_commit_shas=raw_commit_shas,
@@ -586,10 +570,12 @@ def audit_and_replay_integration_branch(
         verified_integrated=verified_integrated, unverified_integrated=unverified_integrated,
         isolated_unverified=isolated_unverified, effective_max=effective_max, isolate_unverified=isolate_unverified,
         ejected=ejected, batch_state=batch_state, run_audit_fn=run_audit,
-        initialize_staging_branch_fn=initialize_staging_branch_fn, eject_replay_failures_fn=eject_replay_failures_fn, lock_file=lock_file,
+        initialize_staging_branch_fn=initialize_staging_branch_fn, eject_replay_failures_fn=eject_replay_failures_fn,
+        lock_file=lock_file, remaining_isolated_out=remaining_isolated,
     )
+    _eject_isolated_unverified_prs(gh, remaining_isolated, today_branch)
     integrated_prs = _finalize_replayed_batch(
-        gh, repo, today_branch, integration_base_sha, replayed_integrated, isolated_unverified, replay_ejections,
+        gh, repo, today_branch, integration_base_sha, replayed_integrated, remaining_isolated, replay_ejections,
         integrated_commit_shas_out=integrated_commit_shas_out, batch_state=batch_state,
         has_candidate_prs=has_candidate_prs, defer_ci_to_promotion=defer_ci_to_promotion,
         active_required=active_required, timeout_per_pr=timeout_per_pr,

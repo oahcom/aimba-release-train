@@ -1,6 +1,7 @@
 """Atomic (A, B) attested batch preparation and bounded rollback helpers (Issue #324)."""
 from __future__ import annotations
 
+import inspect
 import subprocess
 import sys
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -39,6 +40,23 @@ def _commit_sha_of(item: Any) -> str:
     if isinstance(commit, Mapping):
         return str(commit.get("sha") or "")
     return ""
+
+
+def resolve_effective_commit_shas(
+    commit_shas: Optional[Sequence[str]],
+    raw_commit_shas: Sequence[str],
+    already_replayed_shas: set[str],
+    commit_shas_count: int,
+) -> List[str]:
+    """Return audited commit SHAs, falling back to the audited batch size for legacy callers.
+
+    Production always passes the audited ``commit_shas``; the fallback keeps pre-#365 call sites
+    (which only know the batch size) working. The bridge resolver itself stays fail-closed on
+    ``commit_shas is None``.
+    """
+    if commit_shas is not None:
+        return list(commit_shas)
+    return [str(s) for s in raw_commit_shas if s not in already_replayed_shas][:max(commit_shas_count, 0)]
 
 
 def _record_identity(item: Any) -> Tuple[str, Any]:
@@ -303,6 +321,7 @@ def resolve_staging_integration_ref(
     already_replayed_shas: set[str],
     isolated_unverified: Sequence[Any],
     unverified_integrated: Sequence[Any],
+    bridge_state: Optional[Dict[str, Any]] = None,
 ) -> Optional[str]:
     """Return target_ref for fast-forward staging init only when prepared SHA sequence matches audited commit_shas.
 
@@ -315,6 +334,8 @@ def resolve_staging_integration_ref(
     flag are derived from that one filtering step and cannot disagree.
     """
     if commit_shas is None:
+        if bridge_state is not None:
+            bridge_state["skipped_bridge"] = True
         return None
     expected_shas = [str(sha or "").strip() for sha in commit_shas]
     prepared_shas = [_commit_sha_of(item) for item in prepared_verified]
@@ -336,4 +357,26 @@ def resolve_staging_integration_ref(
         batch_rewritten=batch_rewritten,
     )
     skipped_bridge = batch_rewritten or (bool(already_replayed_shas) and not can_bridge_replayed)
+    if bridge_state is not None:
+        bridge_state["skipped_bridge"] = skipped_bridge
     return None if (skipped_bridge or bool(isolated_unverified) or bool(unverified_integrated)) else target_ref
+
+
+def _eject_isolated_unverified_prs(gh: Any, isolated_unverified: Sequence[Dict[str, Any]], today_branch: str) -> None:
+    """Label isolated unverified integrated PRs when the GitHub client exposes eject_pr."""
+    eject_fn = getattr(gh, "eject_pr", None)
+    if not isolated_unverified or not callable(eject_fn):
+        return
+    supports_integrated = "is_integrated" in inspect.signature(eject_fn).parameters
+    for uitem in isolated_unverified:
+        pr_num = uitem.get("pr_number")
+        if pr_num is None:
+            continue
+        try:
+            reason = f"Failed Phase 0 evidence audit on {today_branch}: {uitem.get('reason') or 'evidence verification failed'}"
+            if supports_integrated:
+                eject_fn(int(pr_num), reason, is_integrated=True)
+            else:
+                eject_fn(int(pr_num), reason)
+        except Exception as exc:
+            print(f"WARNING: failed to label isolated PR #{pr_num}: {type(exc).__name__}: {exc}", file=sys.stderr)
