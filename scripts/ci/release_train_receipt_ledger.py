@@ -70,7 +70,7 @@ def _stat_fp(path: Path, *, follow_symlinks: bool = True) -> Any:
     try: st = os.stat(path) if follow_symlinks else os.lstat(path)
     except FileNotFoundError: return None
     except OSError: return _UNSTATTABLE
-    return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size, st.st_mode, st.st_uid, st.st_gid)
+    return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_mode, st.st_uid, st.st_gid)
 def _dep_fp(path: Path) -> Tuple[Path, Any, Any]: return (path, _stat_fp(path, follow_symlinks=False), _stat_fp(path, follow_symlinks=True))
 def _db_fp(db_path: Path) -> Any:
     fps = (str(db_path), _stat_fp(db_path), _stat_fp(Path(f"{db_path}-wal")), _stat_fp(Path(f"{db_path}-shm")))
@@ -79,15 +79,17 @@ def _db_fp_stable(pre: Any, post: Any) -> bool:
     if pre is None or post is None: return False
     if post == pre: return True
     (p0, d0, w0, s0), (p1, d1, w1, s1) = pre, post
-    return p0 == p1 and d0 == d1 and (w0 == w1 or (w0 is None and w1 is not None and w1[3] == 0)) and (s0 == s1 or s0 is None or (s1 is not None and s0[:2] == s1[:2] and s0[3:] == s1[3:]))
+    return p0 == p1 and d0 == d1 and (w0 == w1 or (w0 is None and w1 is not None and w1[4] == 0)) and (s0 == s1 or s0 is None or (s1 is not None and s0[:2] == s1[:2] and s0[4:] == s1[4:]))
 def _stable_post_db_fp(pre: Any, db_path: Path) -> Any: return post if pre is not None and _db_fp_stable(pre, post := _db_fp(db_path)) else None
 _resolve_hmac_key_path = lambda p=None: Path((str(p) if p is not None else os.environ.get(HMAC_KEY_FILE_ENV, "").strip()) or DEFAULT_HMAC_KEY_FILE)
 def _gem_fp(r_db: Path, hmac_key_file: Optional[Path] = None) -> Any:
     r_fp, kp = _db_fp(r_db), _resolve_hmac_key_path(hmac_key_file)
     p_l, r_l, k_l = _stat_fp(r_db.parent, follow_symlinks=False), _stat_fp(r_db, follow_symlinks=False), _stat_fp(kp, follow_symlinks=False)
-    return None if (r_fp is None or _UNSTATTABLE in (p_l, r_l, k_l)) else (r_fp, p_l, r_l, str(kp), k_l, os.geteuid(), os.getegid(), tuple(sorted(getattr(os, "getgroups", tuple)())))
+    if r_fp is None or _UNSTATTABLE in (p_l, r_l, k_l) or k_l is None: return None
+    hk, _ = load_gemini_receipt_hmac_key(hmac_key_file)
+    return None if hk is None else (r_fp, p_l, r_l, str(kp), k_l, os.geteuid(), os.getegid(), tuple(sorted(getattr(os, "getgroups", tuple)())), hashlib.sha256(hk).hexdigest())
 _sidecar_created = lambda pre, post: (pre[2] is None and post[2] is not None) or (pre[3] is None and post[3] is not None)
-_stable_dir_lstat = lambda pre, post, created: pre == post or (created and pre is not None and post is not None and pre[:2] == post[:2] and pre[4:] == post[4:])
+_stable_dir_lstat = lambda pre, post, created: pre == post or (created and pre is not None and post is not None and pre[:2] == post[:2] and pre[5:] == post[5:])
 def _stable_post_gem_fp(pre: Any, r_db: Path, hmac_key_file: Optional[Path] = None) -> Any:
     return post if pre is not None and (post := _gem_fp(r_db, hmac_key_file)) is not None and _db_fp_stable(pre[0], post[0]) and _stable_dir_lstat(pre[1], post[1], _sidecar_created(pre[0], post[0])) and pre[2:] == post[2:] else None
 def _owner_key_post(db_fp: Any, r_fp: Any, rp_l: Any, r_l: Any, db_path: Path, r_db: Path) -> Any:

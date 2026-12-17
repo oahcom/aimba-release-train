@@ -10,6 +10,7 @@ import os
 import sqlite3
 import tempfile
 import threading
+import time
 import unittest
 from contextlib import closing
 from pathlib import Path
@@ -632,6 +633,147 @@ class TestS02ReceiptVerifyCache(unittest.TestCase):
             os.chmod(key_file, 0o600)
             rec_ok, _ = gr.verify_gemini_pr_review_receipt(**gkw)
             self.assertIsNotNone(rec_ok)
+
+    def test_gemini_pr_review_receipt_invalidates_on_metadata_preserving_hmac_key_replacement(self) -> None:
+        head = "4" * 40
+        db, key_file, gkw, _ = self._make_gemini_pr_receipt(head, subdir="gem_utime")
+        r_db = gr.receipts_db_path_for(db)
+        orig_key = key_file.read_bytes()
+        new_key = b"fedcba9876543210fedcba9876543210"
+        self.assertEqual(len(new_key), len(orig_key))
+        self.assertNotEqual(new_key, orig_key)
+        real_open = gr.open_readonly_sqlite
+        calls = 0
+
+        def _counting_open(*a: Any, **kw: Any) -> sqlite3.Connection:
+            nonlocal calls
+            calls += 1
+            return real_open(*a, **kw)
+
+        with mock.patch.object(gr, "open_readonly_sqlite", side_effect=_counting_open):
+            rec1, r1 = gr.verify_gemini_pr_review_receipt(**gkw)
+            rec2, r2 = gr.verify_gemini_pr_review_receipt(**gkw)
+            self.assertIsNotNone(rec1)
+            self.assertIsNotNone(rec2)
+            self.assertEqual((r1, r2), ("ok", "ok"))
+            self.assertEqual(calls, 1)
+
+            # Overwrite in place preserving inode, size, mode, and (atime_ns, mtime_ns).
+            st_before = os.stat(key_file)
+            time.sleep(0.02)
+            with open(key_file, "r+b") as f:
+                f.seek(0)
+                f.write(new_key)
+            os.utime(key_file, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
+            st_after = os.stat(key_file)
+            self.assertEqual(
+                (st_after.st_dev, st_after.st_ino, st_after.st_size, st_after.st_mode, st_after.st_mtime_ns),
+                (st_before.st_dev, st_before.st_ino, st_before.st_size, st_before.st_mode, st_before.st_mtime_ns),
+            )
+            rec_bad, reason_bad = gr.verify_gemini_pr_review_receipt(**gkw)
+            self.assertIsNone(rec_bad)
+            self.assertIn("hmac", reason_bad.lower())
+            self.assertEqual(calls, 2)
+
+        # Even when st_ctime_ns (and entire _stat_fp tuple) is identical (same-tick write),
+        # _gem_fp hashes key content so the cache still misses and rejects without storing raw key bytes.
+        with open(key_file, "r+b") as f:
+            f.seek(0)
+            f.write(orig_key)
+        os.utime(key_file, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
+        _clear_all_caches()
+        calls = 0
+        real_stat_fp = gr._stat_fp
+        frozen_key_fp = real_stat_fp(key_file, follow_symlinks=False)
+
+        def _frozen_stat_fp(path: Path, *, follow_symlinks: bool = True) -> Any:
+            if path == key_file:
+                return frozen_key_fp
+            return real_stat_fp(path, follow_symlinks=follow_symlinks)
+
+        with mock.patch.object(gr, "open_readonly_sqlite", side_effect=_counting_open), \
+             mock.patch.object(gr, "_stat_fp", side_effect=_frozen_stat_fp):
+            rec_ok, r_ok = gr.verify_gemini_pr_review_receipt(**gkw)
+            rec_hit, r_hit = gr.verify_gemini_pr_review_receipt(**gkw)
+            self.assertIsNotNone(rec_ok)
+            self.assertIsNotNone(rec_hit)
+            self.assertEqual((r_ok, r_hit), ("ok", "ok"))
+            self.assertEqual(calls, 1)
+            fp_before = gr._gem_fp(r_db, key_file)
+            self.assertIsNotNone(fp_before)
+            self.assertNotIn(orig_key.decode("ascii"), repr(fp_before))
+
+            with open(key_file, "r+b") as f:
+                f.seek(0)
+                f.write(new_key)
+            os.utime(key_file, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
+            fp_after = gr._gem_fp(r_db, key_file)
+            self.assertIsNotNone(fp_after)
+            self.assertNotEqual(fp_before, fp_after)
+            self.assertNotIn(new_key.decode("ascii"), repr(fp_after))
+
+            rec_same_tick, reason_same_tick = gr.verify_gemini_pr_review_receipt(**gkw)
+            self.assertIsNone(rec_same_tick)
+            self.assertIn("hmac", reason_same_tick.lower())
+            self.assertEqual(calls, 2)
+
+    def test_review_sessions_invalidates_on_utime_preserving_archive_tamper(self) -> None:
+        head = "5" * 40
+        db, ev, arcs, _ = self._make_chatgpt_session_db(head, use_archive=True, name="utime_arc.sqlite3")
+        arc0 = arcs[0]
+        orig_bytes = arc0.read_bytes()
+        tampered_bytes = orig_bytes.replace(b"Independent", b"Tampered!!!", 1)
+        self.assertEqual(len(tampered_bytes), len(orig_bytes))
+        self.assertNotEqual(tampered_bytes, orig_bytes)
+        real_open = gr.open_readonly_sqlite
+        calls = 0
+
+        def _counting_open(*a: Any, **kw: Any) -> sqlite3.Connection:
+            nonlocal calls
+            calls += 1
+            return real_open(*a, **kw)
+
+        with mock.patch.object(gr, "open_readonly_sqlite", side_effect=_counting_open):
+            self.assertEqual(gr.verify_review_sessions_with_providers(ev, head, db_path=db, repo="example/repo"), (True, "ok"))
+            self.assertEqual(gr.verify_review_sessions_with_providers(ev, head, db_path=db, repo="example/repo"), (True, "ok"))
+            self.assertEqual(calls, 1)
+
+            st_before = os.stat(arc0)
+            time.sleep(0.02)
+            with open(arc0, "r+b") as f:
+                f.seek(0)
+                f.write(tampered_bytes)
+            os.utime(arc0, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
+            st_after = os.stat(arc0)
+            self.assertEqual(
+                (st_after.st_dev, st_after.st_ino, st_after.st_size, st_after.st_mode, st_after.st_mtime_ns),
+                (st_before.st_dev, st_before.st_ino, st_before.st_size, st_before.st_mode, st_before.st_mtime_ns),
+            )
+            self.assertNotEqual(st_after.st_ctime_ns, st_before.st_ctime_ns)
+
+            ok_tamp, reason_tamp = gr.verify_review_sessions_with_providers(ev, head, db_path=db, repo="example/repo")
+            self.assertFalse(ok_tamp)
+            self.assertIn("tampered", reason_tamp.lower())
+            self.assertEqual(calls, 2)
+
+    def test_stat_fp_stability_slice_boundaries(self) -> None:
+        # Tuple layout: (dev, ino, mtime_ns, ctime_ns, size, mode, uid, gid)
+        base_db = (1, 10, 100, 200, 4096, 0o100600, 1000, 1000)
+        wal_empty = (1, 11, 100, 200, 0, 0o100600, 1000, 1000)
+        wal_nonempty = (1, 11, 100, 200, 4096, 0o100600, 1000, 1000)
+        shm0 = (1, 12, 100, 200, 32768, 0o100600, 1000, 1000)
+        shm_time_bump = (1, 12, 101, 201, 32768, 0o100600, 1000, 1000)
+        shm_size_bump = (1, 12, 100, 200, 65536, 0o100600, 1000, 1000)
+        self.assertTrue(gr._db_fp_stable(("/p", base_db, None, shm0), ("/p", base_db, wal_empty, shm_time_bump)))
+        self.assertFalse(gr._db_fp_stable(("/p", base_db, None, shm0), ("/p", base_db, wal_nonempty, shm0)))
+        self.assertFalse(gr._db_fp_stable(("/p", base_db, None, shm0), ("/p", base_db, None, shm_size_bump)))
+
+        dir0 = (1, 20, 100, 200, 4096, 0o040700, 1000, 1000)
+        dir_time_size = (1, 20, 105, 205, 8192, 0o040700, 1000, 1000)
+        dir_mode_chg = (1, 20, 100, 200, 4096, 0o040755, 1000, 1000)
+        self.assertTrue(gr._stable_dir_lstat(dir0, dir_time_size, True))
+        self.assertFalse(gr._stable_dir_lstat(dir0, dir_time_size, False))
+        self.assertFalse(gr._stable_dir_lstat(dir0, dir_mode_chg, True))
 
     def test_owner_session_in_sqlite_cache_hit_and_archive_invalidation(self) -> None:
         sha = "2" * 40
