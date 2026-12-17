@@ -21,7 +21,6 @@ try:
         _can_bridge_already_replayed_commits,
         filter_remaining_isolated,
         prepare_staging_attested_batch,
-        resolve_effective_commit_shas,
         resolve_staging_integration_ref,
         rollback_unpaired_replayed_commits,
     )
@@ -31,7 +30,6 @@ except ImportError:  # pragma: no cover
         _can_bridge_already_replayed_commits,
         filter_remaining_isolated,
         prepare_staging_attested_batch,
-        resolve_effective_commit_shas,
         resolve_staging_integration_ref,
         rollback_unpaired_replayed_commits,
     )

@@ -135,6 +135,25 @@ class BareAttestationPromotionRealGitTests(unittest.TestCase):
         self.assertEqual(ejected, [])
         self.assertNotIn(self.unverified_sha, [_sha_of(item) for item in prepared])
 
+    def test_uppercase_bare_commit_sha_is_promoted(self) -> None:
+        """An upper-case bare SHA must be case-normalized before the hex40/attestation match."""
+        attestors = _collect_verified_attestors([self._attestor_record()], repo_dir=str(self.repo.work))
+        upper_sha = self.zero_sha.upper()
+        promoted = _promote_bare_attested_ancestors(
+            [self._bare_isolated(upper_sha)], attestors,
+            repo_dir=str(self.repo.work), append_verified_via_fn=_append_verified_via,
+        )
+        self.assertEqual([_sha_of(item) for item in promoted], [upper_sha])
+        self.assertEqual(promoted[0]["attested_by_pr"], ATTESTOR_PR)
+        self.assertIn("retroactive_pr_attestation", promoted[0]["verified_via"])
+        # The uppercase spelling is not a different commit: the real-git batch promotes it too.
+        ejected = [self._ejected_entry(self.zero_sha)]
+        prepared = self._prepare(
+            [self._attestor_record()], [self._bare_isolated(upper_sha)], ejected=ejected,
+        )
+        self.assertEqual([_sha_of(item).lower() for item in prepared], [self.zero_sha, self.attestor_sha])
+        self.assertEqual(ejected, [])
+
     def test_attestor_that_is_not_a_strict_ancestor_does_not_promote(self) -> None:
         self.repo.git("checkout", "-b", "side", self.repo.main_sha)
         side_sha = self.repo.commit(

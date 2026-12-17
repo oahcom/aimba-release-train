@@ -41,27 +41,25 @@ def _commit_sha_of(item: Any) -> str:
     return ""
 
 
-def resolve_effective_commit_shas(
-    commit_shas: Optional[Sequence[str]],
-    raw_commit_shas: Sequence[str],
-    already_replayed_shas: set[str],
-    commit_shas_count: int,
-) -> List[str]:
-    """Return audited commit SHAs for staging fast-forward comparison."""
-    if commit_shas is not None:
-        return list(commit_shas)
-    return [str(s) for s in raw_commit_shas if s not in already_replayed_shas][:max(commit_shas_count, 0)]
+def _record_identity(item: Any) -> Tuple[str, Any]:
+    """(commit SHA, PR number) identity of a replay/isolated record.
 
+    A SHA alone is not an identity: the same commit promoted for one PR must not drop an isolated
+    record belonging to a different PR (that would hide the other PR's audit failure).
+    """
+    sha = _commit_sha_of(item).strip().lower()
+    pr_number = item.get("pr_number") if isinstance(item, Mapping) else None
+    return (sha, int(pr_number) if is_positive_int(pr_number) else pr_number)
 
 def filter_remaining_isolated(
     isolated_unverified: Sequence[Any],
     prepared_verified: Sequence[Dict[str, Any]],
 ) -> List[Any]:
-    """Return isolated items whose commit SHA was not promoted into prepared_verified."""
-    prepared_sha_set = {sha for sha in (_commit_sha_of(item) for item in prepared_verified) if sha}
+    """Return isolated items whose (commit SHA, PR number) identity was not promoted."""
+    prepared_ids = {_record_identity(item) for item in prepared_verified if _commit_sha_of(item)}
     return [
         item for item in isolated_unverified
-        if not (_commit_sha_of(item) and _commit_sha_of(item) in prepared_sha_set)
+        if not (_commit_sha_of(item) and _record_identity(item) in prepared_ids)
     ]
 
 
@@ -136,7 +134,7 @@ def _promote_bare_attested_ancestors(
         if not _is_bare_isolated_record(rec):
             continue
         commit = rec.get("commit")
-        b_sha = str(commit.get("sha") or "").strip() if isinstance(commit, Mapping) else ""
+        b_sha = str(commit.get("sha") or "").strip().lower() if isinstance(commit, Mapping) else ""
         if not is_hex40(b_sha):
             continue
         matched_pr = _match_verified_attestor(b_sha, attestors, repo_dir)
@@ -201,9 +199,10 @@ def prepare_staging_attested_batch(
     )
     bundled, deferred = bundle_attested_convergence_pairs(promoted_verified, extra_verified=extra_verified)
     if bundled and raw_commit_shas:
-        sha_order = {str(s): idx for idx, s in enumerate(raw_commit_shas)}
+        # Case-normalized keys: an upper-case commit SHA in a promoted record must keep its batch slot.
+        sha_order = {str(s).strip().lower(): idx for idx, s in enumerate(raw_commit_shas)}
         fallback_idx = len(sha_order)
-        bundled.sort(key=lambda item: sha_order.get(_commit_sha_of(item), fallback_idx))
+        bundled.sort(key=lambda item: sha_order.get(_commit_sha_of(item).strip().lower(), fallback_idx))
     if not deferred:
         return bundled
     for item in deferred:
@@ -304,20 +303,22 @@ def resolve_staging_integration_ref(
     already_replayed_shas: set[str],
     isolated_unverified: Sequence[Any],
     unverified_integrated: Sequence[Any],
-    bridge_state: Optional[Dict[str, Any]] = None,
 ) -> Optional[str]:
     """Return target_ref for fast-forward staging init only when prepared SHA sequence matches audited commit_shas.
 
-    Fail-Closed: without the audited ``commit_shas`` there is no bridge (no fallback to pre-promotion evidence).
+    Fail-Closed: without the audited ``commit_shas`` there is no bridge (never a fallback to
+    pre-promotion evidence), so an unaudited batch cannot fast-forward staging onto the release DAG.
+
+    Single filtering point: callers hand in ``isolated_unverified``/``unverified_integrated`` already
+    reduced by ``filter_remaining_isolated`` against ``prepared_verified``. This function deliberately
+    does not filter a second time, so the bridge decision and the caller's ``has_unverified`` staging
+    flag are derived from that one filtering step and cannot disagree.
     """
     if commit_shas is None:
-        if bridge_state is not None:
-            bridge_state["skipped_bridge"] = True
         return None
     expected_shas = [str(sha or "").strip() for sha in commit_shas]
     prepared_shas = [_commit_sha_of(item) for item in prepared_verified]
     effective_count = len(expected_shas) if commit_shas_count is None else commit_shas_count
-    remaining_isolated = filter_remaining_isolated(isolated_unverified, prepared_verified)
     batch_rewritten = (
         prepared_shas != expected_shas
         or len(prepared_shas) != effective_count
@@ -330,11 +331,9 @@ def resolve_staging_integration_ref(
         already_replayed_shas=already_replayed_shas,
         verified_count=len(prepared_verified),
         commit_shas_count=effective_count,
-        isolated_unverified=remaining_isolated,
+        isolated_unverified=isolated_unverified,
         unverified_integrated=unverified_integrated,
         batch_rewritten=batch_rewritten,
     )
     skipped_bridge = batch_rewritten or (bool(already_replayed_shas) and not can_bridge_replayed)
-    if bridge_state is not None:
-        bridge_state["skipped_bridge"] = skipped_bridge
-    return None if (skipped_bridge or bool(remaining_isolated) or bool(unverified_integrated)) else target_ref
+    return None if (skipped_bridge or bool(isolated_unverified) or bool(unverified_integrated)) else target_ref

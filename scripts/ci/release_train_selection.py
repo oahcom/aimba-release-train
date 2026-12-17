@@ -42,7 +42,7 @@ from release_train_selection_replay import (
     _top_up_replayed_slots,
     _verify_integrated_pr_evidence,
     _verify_partial_batch_boundary,
-    filter_remaining_isolated, prepare_staging_attested_batch, resolve_effective_commit_shas, resolve_staging_integration_ref, rollback_unpaired_replayed_commits,
+    filter_remaining_isolated, prepare_staging_attested_batch, resolve_staging_integration_ref, rollback_unpaired_replayed_commits,
 )
 from _release_train_integrated_conflict_guard import invoke_eject_replay_failures
 
@@ -408,12 +408,12 @@ def _initialize_and_top_up_staging_branch(
     verified_integrated = prepare_staging_attested_batch(verified_integrated, raw_commit_shas, already_replayed_shas, run_audit_fn, ejected, batch_state, isolated_unverified=isolated_unverified, repo_dir=tmpdir)
     run_git = lambda args: subprocess.run(["git", *args], cwd=tmpdir, capture_output=True, text=True, timeout=120)
     target_ref = cut_sha if (partial_batch and cut_sha) else integration_ref
-    effective_commit_shas = resolve_effective_commit_shas(commit_shas, raw_commit_shas, already_replayed_shas, commit_shas_count)
+    # Single filtering point: filter once here; the resolver consumes these reduced sets verbatim.
     remaining_isolated = filter_remaining_isolated(isolated_unverified, verified_integrated)
     remaining_unverified = filter_remaining_isolated(unverified_integrated, verified_integrated)
     staging_integration_ref = resolve_staging_integration_ref(
         run_git, main_sha, target_ref, prepared_verified=verified_integrated,
-        commit_shas=effective_commit_shas, commit_shas_count=commit_shas_count, already_replayed_shas=already_replayed_shas,
+        commit_shas=commit_shas, commit_shas_count=commit_shas_count, already_replayed_shas=already_replayed_shas,
         isolated_unverified=remaining_isolated, unverified_integrated=remaining_unverified)
     init_kwargs: Dict[str, Any] = {"integration_ref": staging_integration_ref, "has_unverified": bool(remaining_unverified or remaining_isolated)}
     try:

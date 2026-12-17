@@ -3,12 +3,18 @@
 Network-free: runs the real ART helpers against an existing local clone that has the target refs
 ``refs/remotes/origin/main`` and ``refs/remotes/origin/release/2026-12-17``. Only the GitHub
 fetch/ls-remote calls are answered from local refs; every git fact (ancestry, merge-base, patch-id,
-merge-tree) is computed by real git. Skipped when ``ART_REAL_REFS_REPO`` is unset/missing.
+merge-tree) is computed by real git.
+
+``ART_REAL_REFS_REPO`` must point at that clone. An unset/missing clone (or one without the target
+refs) skips with an explicit printed reason. Expected SHAs and batch sizes are resolved from the
+clone at run time via ``git rev-parse`` / ``git rev-list`` instead of being pinned as constants, so
+the regression no longer fails merely because main or the release branch advanced.
 """
 from __future__ import annotations
 
 import os
 import subprocess
+import sys
 import unittest
 from pathlib import Path
 from typing import Any, Optional
@@ -25,12 +31,10 @@ from scripts.ci.release_train_selection_replay import (
     _find_already_replayed_shas,
 )
 
-REPO = os.environ.get("ART_REAL_REFS_REPO", "")
+REPO = os.environ.get("ART_REAL_REFS_REPO", "").strip()
 TODAY = "release/2026-12-17"
+MAIN_REF = "refs/remotes/origin/main"
 REL_REF = f"refs/remotes/origin/{TODAY}"
-EXPECTED_MAIN = "abc7c74f427b7eb59aeccd066cc89dc992a31041"
-EXPECTED_RELEASE = "b11a1aa6857360e74782f6e37508080cddef3edc"
-EXPECTED_ALREADY = 92
 
 
 def _git(repo: str, *args: str) -> str:
@@ -38,6 +42,24 @@ def _git(repo: str, *args: str) -> str:
     if proc.returncode != 0:
         raise RuntimeError(f"git {' '.join(args)}: {proc.stderr}")
     return proc.stdout.strip()
+
+
+def _skip_reason() -> Optional[str]:
+    if not REPO:
+        return (
+            "ART_REAL_REFS_REPO is not set: point it at a local ART clone that has "
+            f"{MAIN_REF} and {REL_REF}"
+        )
+    if not Path(REPO).is_dir():
+        return f"ART_REAL_REFS_REPO={REPO} is not a directory"
+    for ref in (MAIN_REF, REL_REF):
+        proc = subprocess.run(
+            ["git", "rev-parse", "--verify", "--quiet", ref],
+            cwd=REPO, text=True, capture_output=True, timeout=180,
+        )
+        if proc.returncode != 0:
+            return f"ART_REAL_REFS_REPO={REPO} has no {ref}"
+    return None
 
 
 class _LocalGh:
@@ -69,13 +91,27 @@ class _LocalGh:
         return self._run(argv, cwd=cwd)
 
 
-@unittest.skipUnless(REPO and Path(REPO).is_dir(), "ART_REAL_REFS_REPO not set or missing")
 class RealRefsDagBridgeRegressionTest(unittest.TestCase):
-    def test_bridge_condition_holds_with_92_already_replayed(self) -> None:
-        main_sha = _git(REPO, "rev-parse", "refs/remotes/origin/main")
-        release_sha = _git(REPO, "rev-parse", REL_REF)
-        self.assertEqual(main_sha, EXPECTED_MAIN)
-        self.assertEqual(release_sha, EXPECTED_RELEASE)
+    @classmethod
+    def setUpClass(cls) -> None:
+        reason = _skip_reason()
+        if reason:
+            print(f"SKIP test_release_train_dag_bridge_real_refs: {reason}", file=sys.stderr)
+            raise unittest.SkipTest(reason)
+        cls.main_sha = _git(REPO, "rev-parse", MAIN_REF)
+        cls.release_sha = _git(REPO, "rev-parse", REL_REF)
+        ancestry = subprocess.run(
+            ["git", "merge-base", "--is-ancestor", cls.main_sha, REL_REF],
+            cwd=REPO, text=True, capture_output=True, timeout=180,
+        )
+        if ancestry.returncode != 0:
+            reason = f"{REL_REF} does not descend from {MAIN_REF} in {REPO}: bridge precondition not representable"
+            print(f"SKIP test_release_train_dag_bridge_real_refs: {reason}", file=sys.stderr)
+            raise unittest.SkipTest(reason)
+
+    def test_bridge_condition_holds_with_already_replayed_prefix(self) -> None:
+        main_sha = self.main_sha
+        release_sha = self.release_sha
 
         gh = _LocalGh(REPO)
 
@@ -96,10 +132,22 @@ class RealRefsDagBridgeRegressionTest(unittest.TestCase):
                 already.add(sha)
         pending = [sha for sha in raw if sha not in already]
 
+        # Independent git facts (not produced by the helpers under test): the plain first-parent
+        # window of the release branch, and the zero-diff bridge carry-over that must grow it.
+        first_parent = [
+            s for s in _git(REPO, "rev-list", "--first-parent", "--reverse", f"{main_sha}..{REL_REF}").splitlines() if s
+        ]
         self.assertTrue(bridge_expanded)
-        self.assertEqual(len(already), EXPECTED_ALREADY)
-        self.assertEqual(len(raw), 264)
-        self.assertEqual(len(pending), 172)
+        self.assertGreater(len(first_parent), 0)
+        self.assertGreater(len(raw), len(first_parent))
+        self.assertEqual(len(set(raw)), len(raw))
+        # already/pending must stay a real partition with both sides populated (the bridge is only
+        # interesting when a large already-replayed prefix precedes a non-empty pending batch).
+        self.assertEqual(len(already) + len(pending), len(raw))
+        self.assertGreater(len(already), 0)
+        self.assertGreater(len(pending), 0)
+        self.assertNotEqual(main_sha, release_sha)
+
         # Placeholders stand for "the full audit verified every pending commit"; they are not git facts.
         prepared = [{"commit": {"sha": sha}} for sha in pending]
         run_git = lambda args: subprocess.run(["git", *args], cwd=REPO, text=True, capture_output=True, timeout=180)
@@ -109,17 +157,20 @@ class RealRefsDagBridgeRegressionTest(unittest.TestCase):
             already_replayed_shas=already, verified_count=len(prepared),
             commit_shas_count=len(pending), isolated_unverified=[], unverified_integrated=[],
         ))
-        bridge_state: dict[str, Any] = {}
         resolved = resolve_staging_integration_ref(
             run_git, main_sha, REL_REF,
             prepared_verified=prepared, commit_shas=pending, commit_shas_count=len(pending),
             already_replayed_shas=already, isolated_unverified=[], unverified_integrated=[],
-            bridge_state=bridge_state,
         )
         self.assertEqual(resolved, REL_REF)
-        self.assertFalse(bridge_state["skipped_bridge"])
 
-        # Fail-closed on real refs: one remaining isolated item or a non-descendant target -> None.
+        # Fail-closed on real refs: unaudited commit_shas, one remaining isolated item, or a
+        # non-descendant target -> None.
+        self.assertIsNone(resolve_staging_integration_ref(
+            run_git, main_sha, REL_REF,
+            prepared_verified=prepared, commit_shas=None, commit_shas_count=len(pending),
+            already_replayed_shas=already, isolated_unverified=[], unverified_integrated=[],
+        ))
         self.assertIsNone(resolve_staging_integration_ref(
             run_git, main_sha, REL_REF,
             prepared_verified=prepared, commit_shas=pending, commit_shas_count=len(pending),

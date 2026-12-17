@@ -12,7 +12,6 @@ from scripts.ci._release_train_attested_replay import (
     _can_bridge_already_replayed_commits,
     filter_remaining_isolated,
     prepare_staging_attested_batch,
-    resolve_effective_commit_shas,
     resolve_staging_integration_ref,
 )
 from scripts.ci.release_train_integration import (
@@ -153,6 +152,11 @@ class DagBridgeAfterPromotionRealGitTests(unittest.TestCase):
             "unverified_integrated": [],
         }
         kwargs.update(overrides)
+        # Mirrors the production caller: filter once against the prepared batch, then hand the
+        # reduced sets to the bridge resolver (which no longer re-filters).
+        kwargs["isolated_unverified"] = filter_remaining_isolated(
+            kwargs["isolated_unverified"], kwargs["prepared_verified"],
+        )
         return resolve_staging_integration_ref(
             self.repo.run_git, self.main, REL_REF, **kwargs,
         )
@@ -166,14 +170,6 @@ class DagBridgeAfterPromotionRealGitTests(unittest.TestCase):
         self.assertIn("retroactive_pr_attestation", self.prepared[0]["verified_via"])
         self.assertEqual(self.ejected, [])
         self.assertEqual(filter_remaining_isolated(self.isolated, self.prepared), [])
-        self.assertEqual(
-            resolve_effective_commit_shas(self.commit_shas, self.raw, self.already, len(self.commit_shas)),
-            self.commit_shas,
-        )
-        self.assertEqual(
-            resolve_effective_commit_shas(None, self.raw, self.already, len(self.commit_shas)),
-            self.commit_shas,
-        )
         remaining = filter_remaining_isolated(self.isolated, self.prepared)
         self.assertEqual(remaining, [])
         self.assertTrue(_can_bridge_already_replayed_commits(
@@ -182,9 +178,7 @@ class DagBridgeAfterPromotionRealGitTests(unittest.TestCase):
             commit_shas_count=len(self.commit_shas),
             isolated_unverified=remaining, unverified_integrated=[],
         ))
-        bridge_state: Dict[str, Any] = {}
-        self.assertEqual(self._resolve(bridge_state=bridge_state), REL_REF)
-        self.assertFalse(bridge_state["skipped_bridge"])
+        self.assertEqual(self._resolve(), REL_REF)
 
     def test_real_initialize_staging_branch_takes_dag_without_replay(self) -> None:
         all_commits_before = int(self.repo.git("rev-list", "--all", "--count"))
@@ -261,9 +255,33 @@ class DagBridgeAfterPromotionRealGitTests(unittest.TestCase):
         self.assertIsNone(self._resolve(prepared_verified=bundled))
 
     def test_bridge_fail_closed_without_commit_shas(self) -> None:
-        bridge_state: Dict[str, Any] = {}
-        self.assertIsNone(self._resolve(commit_shas=None, bridge_state=bridge_state))
-        self.assertTrue(bridge_state["skipped_bridge"])
+        """Unaudited commit_shas=None is fail-closed: no bridge, no fallback to raw_commit_shas."""
+        self.assertIsNone(self._resolve(commit_shas=None))
+
+    def test_resolver_re_filters_nothing_after_caller_filtered(self) -> None:
+        """Single filtering point: the resolver consumes the caller's reduced sets verbatim."""
+        # Unfiltered input (still holding the promoted bare commit) blocks the bridge instead of
+        # being silently re-filtered inside the resolver...
+        self.assertIsNone(resolve_staging_integration_ref(
+            self.repo.run_git, self.main, REL_REF,
+            prepared_verified=self.prepared, commit_shas=self.commit_shas,
+            commit_shas_count=len(self.commit_shas), already_replayed_shas=self.already,
+            isolated_unverified=self.isolated, unverified_integrated=[],
+        ))
+        # ...and the same set reduced once by the caller bridges.
+        self.assertEqual(self._resolve(), REL_REF)
+
+    def test_filter_remaining_isolated_matches_commit_and_pr_identity(self) -> None:
+        """A promoted commit only drops the isolated record of the same (SHA, PR) identity."""
+        promoted = {"pr_number": 5001, "commit": {"sha": self.repo.zero}}
+        same_pr = {"pr_number": 5001, "commit": {"sha": self.repo.zero}, "reason": "audit failed"}
+        same_pr_upper = {"pr_number": 5001, "commit": {"sha": self.repo.zero.upper()}, "reason": "audit failed"}
+        other_pr = {"pr_number": 5002, "commit": {"sha": self.repo.zero}, "reason": "other PR audit failed"}
+        bare = {"pr_number": None, "commit": {"sha": self.repo.zero}, "confirmed_bare_commit": True}
+        self.assertEqual(
+            filter_remaining_isolated([same_pr, same_pr_upper, other_pr, bare], [promoted]),
+            [other_pr, bare],
+        )
 
     def test_real_unverified_integrated_shape_bridges_after_promotion(self) -> None:
         """The production shape: unverified_integrated still holds bare #0 after isolation."""
