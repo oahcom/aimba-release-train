@@ -742,7 +742,10 @@ class LocalGitReplayTests(unittest.TestCase):
             integration_branch="release/2026-12-11",
         )
         self.assertEqual(verified, [])
-        self.assertEqual(unverified, [])
+        self.assertEqual(len(unverified), 1)
+        self.assertEqual(unverified[0]["commit"]["sha"], sha)
+        self.assertEqual(unverified[0]["reason"], "blocked_attestor:release-ejected")
+        self.assertIs(unverified[0]["blocked_attestor"], True)
         self.assertEqual(verify_calls, [])
 
         # Once the label is removed, the train audits it again normally

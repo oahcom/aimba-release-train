@@ -856,5 +856,88 @@ class IntegrationProvenanceContractTests(unittest.TestCase):
             )
 
 
+class BlockedAttestorAccountingTests(unittest.TestCase):
+    """P0-1: blocked attestors must be explained in the ledger, never silently dropped or promoted."""
+
+    BRANCH = "release/2026-12-17"
+
+    def _meta(self, number: int, sha: str, *, labels=(), comments=()) -> dict:
+        return {
+            "number": number,
+            "title": f"feat: pr {number}",
+            "headRefOid": sha,
+            "state": "MERGED",
+            "mergedAt": "2026-12-17T00:00:00Z",
+            "baseRefName": self.BRANCH,
+            "mergeCommit": {"oid": sha},
+            "labels": [{"name": name} for name in labels],
+            "comments": [{"body": body} for body in comments],
+        }
+
+    def test_blocked_attestors_are_returned_as_unverified_with_machine_readable_reasons(self) -> None:
+        commits = [
+            {"sha": "1" * 40, "subject": "feat: ejected (#601)"},
+            {"sha": "2" * 40, "subject": "feat: triage (#602)"},
+            {"sha": "3" * 40, "subject": "feat: owner reject (#603)"},
+            {"sha": "4" * 40, "subject": "feat: both labels (#604)"},
+            {"sha": "5" * 40, "subject": "feat: clean (#605)"},
+        ]
+        metas = {
+            601: self._meta(601, "1" * 40, labels=("release-ejected",)),
+            602: self._meta(602, "2" * 40, labels=("needs-owner-triage",)),
+            603: self._meta(603, "3" * 40, comments=("<!-- aimba-owner-reject-isolation: pr=#603 -->",)),
+            604: self._meta(604, "4" * 40, labels=("release-ejected", "needs-owner-triage")),
+            605: self._meta(605, "5" * 40),
+        }
+        verified, unverified = audit_integrated_commits(
+            commits,
+            lambda number: metas.get(number),
+            lambda _meta: (True, "valid evidence"),
+            integration_branch=self.BRANCH,
+        )
+        self.assertEqual([record["commit"]["sha"] for record in verified], ["5" * 40])
+        self.assertEqual(
+            [record["commit"]["sha"] for record in unverified],
+            ["1" * 40, "2" * 40, "3" * 40, "4" * 40],
+        )
+        self.assertEqual(
+            [record["reason"] for record in unverified],
+            [
+                "blocked_attestor:release-ejected",
+                "blocked_attestor:needs-owner-triage",
+                "blocked_attestor:owner-reject-isolation",
+                "blocked_attestor:needs-owner-triage,release-ejected",
+            ],
+        )
+        self.assertTrue(all(record.get("blocked_attestor") is True for record in unverified))
+        # Every audited commit is accounted for exactly once (no silent disappearance).
+        self.assertEqual(len(verified) + len(unverified), len(commits))
+        ledger_shas = {
+            record["commit"]["sha"] for record in [*verified, *unverified]
+        }
+        self.assertEqual(ledger_shas, {commit["sha"] for commit in commits})
+
+    def test_confirmed_no_merged_pr_candidates_rejects_every_merged_pr_shape(self) -> None:
+        from scripts.ci._release_train_integration_helpers import _is_confirmed_no_merged_pr_candidates
+
+        sha = "a" * 40
+        merged_shapes = [
+            # (a) merged PR with a missing merge SHA
+            {"number": 1, "merged_at": "2026-12-17T00:00:00Z", "merge_commit_sha": None},
+            # (b) rebase merge: the PR's merge SHA is not the commit under audit
+            {"number": 1, "merged_at": "2026-12-17T00:00:00Z", "merge_commit_sha": "b" * 40},
+            # (c) merged flag with a non-string merged_at
+            {"number": 1, "merged": True, "merged_at": None},
+        ]
+        for candidate in merged_shapes:
+            with self.subTest(candidate=candidate):
+                self.assertFalse(_is_confirmed_no_merged_pr_candidates([candidate], sha))
+        self.assertTrue(_is_confirmed_no_merged_pr_candidates(
+            [{"number": 1, "merged": False, "merged_at": None, "merge_commit_sha": None}], sha,
+        ))
+        # A valid empty list is GitHub's authoritative "no PR associated" answer (documented contract).
+        self.assertTrue(_is_confirmed_no_merged_pr_candidates([], sha))
+
+
 if __name__ == "__main__":
     unittest.main()

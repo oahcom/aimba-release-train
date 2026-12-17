@@ -157,6 +157,9 @@ class DagBridgeAfterPromotionRealGitTests(unittest.TestCase):
         kwargs["isolated_unverified"] = filter_remaining_isolated(
             kwargs["isolated_unverified"], kwargs["prepared_verified"],
         )
+        kwargs["unverified_integrated"] = filter_remaining_isolated(
+            kwargs["unverified_integrated"], kwargs["prepared_verified"],
+        )
         return resolve_staging_integration_ref(
             self.repo.run_git, self.main, REL_REF, **kwargs,
         )
@@ -304,7 +307,9 @@ class DagBridgeAfterPromotionRealGitTests(unittest.TestCase):
         all_commits_before = int(self.repo.git("rev-list", "--all", "--count"))
         head, replayed, replay_ejections = _initialize_and_top_up_staging_branch(
             object(), self.work, self.main, REL_BRANCH, "verify-real-shape", REL_REF,
-            cut_sha=None, partial_batch=partial_batch, raw_commit_shas=self.raw,
+            # The audited batch was complete (no cut); isolation of a promoted bare record does
+            # not turn it into a truncated prefix, so the full-batch bridge remains eligible.
+            cut_sha=None, partial_batch=False, raw_commit_shas=self.raw,
             already_replayed_shas=self.already, commit_shas=self.commit_shas,
             commit_shas_count=len(self.commit_shas), verified_integrated=kept,
             unverified_integrated=unverified_integrated, isolated_unverified=isolated,
@@ -346,6 +351,169 @@ class DagBridgeAfterPromotionRealGitTests(unittest.TestCase):
         )
         self.assertIsNone(captured["integration_ref"])
         self.assertTrue(captured["has_unverified"])
+
+
+    def test_bridge_ancestry_guard_runs_even_without_already_replayed_prefix(self) -> None:
+        """P1-1: the merge-base guard is unconditional, not short-circuited by an empty prefix."""
+        bridge_state: Dict[str, Any] = {}
+        self.assertEqual(
+            self._resolve(already_replayed_shas=set(), bridge_state=bridge_state), REL_REF,
+        )
+        self.assertIs(bridge_state.get("skipped_bridge"), False)
+        self.assertIsNone(bridge_state.get("skip_reason"))
+
+        self.repo.git("checkout", "-q", "main")
+        self.repo.commit("main_extra_ancestry.txt", "extra\n", "feat: main moved after release merge")
+        new_main = self.repo.git("rev-parse", "HEAD")
+        self.assertNotEqual(
+            self.repo.run_git(["merge-base", "--is-ancestor", new_main, REL_REF]).returncode, 0,
+        )
+        state: Dict[str, Any] = {}
+        self.assertIsNone(resolve_staging_integration_ref(
+            self.repo.run_git, new_main, REL_REF,
+            prepared_verified=self.prepared, commit_shas=self.commit_shas,
+            commit_shas_count=len(self.commit_shas), already_replayed_shas=set(),
+            isolated_unverified=[], unverified_integrated=[], bridge_state=state,
+        ))
+        self.assertIs(state.get("skipped_bridge"), True)
+        self.assertEqual(state.get("skip_reason"), "main_not_ancestor_of_target_ref")
+
+    def test_partial_batch_without_cut_sha_never_bridges(self) -> None:
+        """P1-A: partial_batch=True with cut_sha=None must fall back to no bridge, not integration_ref."""
+        captured: Dict[str, Any] = {}
+
+        def init_fn(staging_branch: str, main_sha_arg: str, verified: Any, run_git: Any, **kwargs: Any) -> Any:
+            captured.update(kwargs)
+            return main_sha_arg, [], []
+
+        _initialize_and_top_up_staging_branch(
+            object(), self.work, self.main, REL_BRANCH, "verify-missing-cut", REL_REF,
+            cut_sha=None, partial_batch=True, raw_commit_shas=self.raw,
+            already_replayed_shas=self.already, commit_shas=self.commit_shas,
+            commit_shas_count=len(self.commit_shas), verified_integrated=self.verified,
+            unverified_integrated=[], isolated_unverified=self.isolated,
+            effective_max=300, isolate_unverified=True, ejected=[], batch_state={},
+            run_audit_fn=lambda shas: ([], []), initialize_staging_branch_fn=init_fn,
+            eject_replay_failures_fn=lambda *_a, **_kw: None, lock_file=None,
+        )
+        self.assertIsNone(captured["integration_ref"])
+
+    def test_bridge_state_records_skip_reason_for_every_refusal(self) -> None:
+        """P0-5: a None return is never reported as skipped_bridge=False."""
+        state: Dict[str, Any] = {}
+        self.assertIsNone(resolve_staging_integration_ref(
+            self.repo.run_git, self.main, REL_REF, prepared_verified=self.prepared,
+            commit_shas=None, commit_shas_count=len(self.commit_shas),
+            already_replayed_shas=self.already, isolated_unverified=[], unverified_integrated=[],
+            bridge_state=state,
+        ))
+        self.assertIs(state.get("skipped_bridge"), True)
+        self.assertEqual(state.get("skip_reason"), "missing_audited_commit_shas")
+
+        state = {}
+        self.assertIsNone(self._resolve(bridge_state=state, prepared_verified=self.prepared[:-1]))
+        self.assertIs(state.get("skipped_bridge"), True)
+        self.assertEqual(state.get("skip_reason"), "batch_rewritten")
+
+        state = {}
+        self.assertIsNone(self._resolve(
+            bridge_state=state, unverified_integrated=[{"commit": {"sha": "f" * 40}, "reason": "bad"}],
+        ))
+        self.assertIs(state.get("skipped_bridge"), True)
+        self.assertEqual(state.get("skip_reason"), "unverified_commits_present")
+
+        self.repo.git("checkout", "-q", "main")
+        self.repo.commit("main_extra_reason.txt", "extra\n", "feat: main moved for reason test")
+        new_main = self.repo.git("rev-parse", "HEAD")
+        state = {}
+        self.assertIsNone(resolve_staging_integration_ref(
+            self.repo.run_git, new_main, REL_REF, prepared_verified=self.prepared,
+            commit_shas=self.commit_shas, commit_shas_count=len(self.commit_shas),
+            already_replayed_shas=self.already, isolated_unverified=[], unverified_integrated=[],
+            bridge_state=state,
+        ))
+        self.assertIs(state.get("skipped_bridge"), True)
+        self.assertEqual(state.get("skip_reason"), "main_not_ancestor_of_target_ref")
+
+        state = {}
+        self.assertEqual(self._resolve(bridge_state=state), REL_REF)
+        self.assertIs(state.get("skipped_bridge"), False)
+        self.assertIsNone(state.get("skip_reason"))
+
+    def test_record_identity_normalizes_non_positive_pr_numbers(self) -> None:
+        """P1: 0/bool/str/float/unhashable PR numbers collapse to None instead of colliding."""
+        from scripts.ci._release_train_attested_replay import _record_identity
+
+        sha = "a" * 40
+        self.assertEqual(
+            _record_identity({"commit": {"sha": sha.upper() + "  "}, "pr_number": 5001}),
+            (sha, 5001),
+        )
+        for bad in (0, -1, True, False, "5001", 5001.0, [5001], {"number": 5001}, None):
+            with self.subTest(pr_number=bad):
+                self.assertEqual(
+                    _record_identity({"commit": {"sha": sha}, "pr_number": bad}), (sha, None),
+                )
+
+    def test_uppercase_whitespace_sha_matches_audited_commit_shas(self) -> None:
+        """P1-2: prepared/expected SHAs normalize identically, so case must not force a rewrite."""
+        prepared = [
+            {"commit": {"sha": " " + self.commit_shas[0].upper() + "  "}},
+            {"commit": {"sha": self.commit_shas[1].upper()}},
+        ]
+        state: Dict[str, Any] = {}
+        self.assertEqual(
+            resolve_staging_integration_ref(
+                self.repo.run_git, self.main, REL_REF, prepared_verified=prepared,
+                commit_shas=[sha.upper() + "\n" for sha in self.commit_shas],
+                commit_shas_count=len(self.commit_shas), already_replayed_shas=self.already,
+                isolated_unverified=[], unverified_integrated=[], bridge_state=state,
+            ),
+            REL_REF,
+        )
+        self.assertIs(state.get("skipped_bridge"), False)
+
+    def test_promote_isolated_keeps_ejected_of_other_pr_with_same_sha(self) -> None:
+        """P1-C: ejected cleanup uses (SHA, PR) identity, not a bare SHA."""
+        from scripts.ci._release_train_attested_replay import _promote_isolated_attested_ancestors
+
+        zero = self.repo.zero
+        promote = {
+            "pr_number": 5001, "commit": {"sha": zero}, "reason": "missing evidence",
+            "pr_meta": {"number": 5001, "labels": [], "comments": []},
+        }
+        blocked = {
+            "pr_number": 5002, "commit": {"sha": zero.upper()}, "reason": "blocked",
+            "pr_meta": {"number": 5002, "labels": [{"name": "do-not-merge"}], "comments": []},
+        }
+        ejected: List[Dict[str, Any]] = [
+            {"number": 5001, "commit": zero, "reason": "evidence: missing evidence"},
+            {"number": 5002, "commit": zero, "reason": "evidence: blocked"},
+        ]
+        merged = _promote_isolated_attested_ancestors(
+            self.verified, [], [promote, blocked], self.raw, ejected, self.work,
+        )
+        self.assertEqual([item.get("pr_number") for item in merged], [5001, ATTESTOR_PR])
+        self.assertEqual(
+            ejected, [{"number": 5002, "commit": zero, "reason": "evidence: blocked"}],
+        )
+
+    def test_promote_bare_attested_ancestor_keeps_prior_reason(self) -> None:
+        """P1-C: promotion must not discard the original audit failure reason."""
+        from scripts.ci._release_train_attested_replay import (
+            _append_verified_via,
+            _collect_verified_attestors,
+            _promote_bare_attested_ancestors,
+        )
+
+        attestors = _collect_verified_attestors(self.verified, repo_dir=self.work)
+        upgraded = _promote_bare_attested_ancestors(
+            self.isolated, attestors, repo_dir=self.work, append_verified_via_fn=_append_verified_via,
+        )
+        self.assertEqual(len(upgraded), 1)
+        self.assertNotIn("reason", upgraded[0])
+        self.assertEqual(upgraded[0]["prior_reason"], self.isolated[0]["reason"])
+        self.assertEqual(upgraded[0]["attested_by_pr"], ATTESTOR_PR)
 
 
 if __name__ == "__main__":

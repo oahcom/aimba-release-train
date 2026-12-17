@@ -41,7 +41,8 @@ from release_train_selection_replay import (
     _top_up_replayed_slots,
     _verify_integrated_pr_evidence,
     _verify_partial_batch_boundary,
-    filter_remaining_isolated, prepare_staging_attested_batch, resolve_effective_commit_shas, resolve_staging_integration_ref, rollback_unpaired_replayed_commits,
+    filter_remaining_isolated, prepare_staging_attested_batch, resolve_staging_integration_ref,
+    rollback_unpaired_replayed_commits, split_blocked_attestor_ledger,
 )
 from _release_train_attested_replay import _eject_isolated_unverified_prs
 from _release_train_integrated_conflict_guard import invoke_eject_replay_failures
@@ -386,21 +387,24 @@ def _initialize_and_top_up_staging_branch(
     ejected: List[Dict[str, Any]], batch_state: Optional[Dict[str, Any]], run_audit_fn: Callable[[Sequence[str]], Any],
     initialize_staging_branch_fn: Callable[..., Any], eject_replay_failures_fn: Callable[..., Any],
     lock_file: Any = None, remaining_isolated_out: Optional[List[Dict[str, Any]]] = None,
+    bridge_state: Optional[Dict[str, Any]] = None,
 ) -> Tuple[str, List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Initialize staging branch from verified integrated commits, top up slots on replay ejections, and eject failures."""
     verified_integrated = prepare_staging_attested_batch(verified_integrated, raw_commit_shas, already_replayed_shas, run_audit_fn, ejected, batch_state, isolated_unverified=isolated_unverified, repo_dir=tmpdir)
     run_git = lambda args: subprocess.run(["git", *args], cwd=tmpdir, capture_output=True, text=True, timeout=120)
-    target_ref = cut_sha if (partial_batch and cut_sha) else integration_ref
-    effective_commit_shas = resolve_effective_commit_shas(commit_shas, raw_commit_shas, already_replayed_shas, commit_shas_count)
+    # Fail-Closed (#365): a partial batch without an audited cut must not bridge.
+    target_ref = cut_sha if partial_batch else integration_ref
     # Single filtering point: filter once here; the resolver consumes these reduced sets verbatim.
     remaining_isolated = filter_remaining_isolated(isolated_unverified, verified_integrated)
     remaining_unverified = filter_remaining_isolated(unverified_integrated, verified_integrated)
     if remaining_isolated_out is not None:
         remaining_isolated_out[:] = remaining_isolated
+    bridge_state = {} if bridge_state is None else bridge_state
     staging_integration_ref = resolve_staging_integration_ref(
         run_git, main_sha, target_ref, prepared_verified=verified_integrated,
-        commit_shas=effective_commit_shas, commit_shas_count=commit_shas_count, already_replayed_shas=already_replayed_shas,
-        isolated_unverified=remaining_isolated, unverified_integrated=remaining_unverified)
+        commit_shas=commit_shas, commit_shas_count=commit_shas_count, already_replayed_shas=already_replayed_shas,
+        isolated_unverified=remaining_isolated, unverified_integrated=remaining_unverified,
+        bridge_state=bridge_state)
     init_kwargs: Dict[str, Any] = {"integration_ref": staging_integration_ref, "has_unverified": bool(remaining_unverified or remaining_isolated)}
     try:
         if "convergence_ref" in inspect.signature(initialize_staging_branch_fn).parameters:
@@ -554,6 +558,9 @@ def audit_and_replay_integration_branch(
         run_audit_fn=run_audit, integration_ref=integration_ref,
     )
     verified_integrated, unverified_integrated = coalesce_issue_bundles(verified_integrated, unverified_integrated, repo_name=repo)
+    unverified_integrated, blocked_attestor_ledger = split_blocked_attestor_ledger(unverified_integrated)
+    if blocked_attestor_ledger and batch_state is not None:
+        batch_state["blocked_attestor_ledger"] = blocked_attestor_ledger
     integrated_commits = [{"sha": sha, "subject": get_subject(sha)} for sha in commit_shas]
     emit_diagnostics_fn(gh, verified_integrated, today_branch)
     verified_integrated, isolated_unverified, partial_batch = _resolve_unverified_isolation(

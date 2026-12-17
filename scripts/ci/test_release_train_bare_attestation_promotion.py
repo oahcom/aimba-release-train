@@ -120,8 +120,8 @@ class BareAttestationPromotionRealGitTests(unittest.TestCase):
             "reason": "commit subject has no (#PR) reference",
         }
 
-    def _ejected_entry(self, sha: str) -> Dict[str, Any]:
-        return {"number": 0, "commit": sha, "reason": "evidence: commit subject has no (#PR) reference"}
+    def _ejected_entry(self, sha: str, number: int = 0) -> Dict[str, Any]:
+        return {"number": number, "commit": sha, "reason": "evidence: commit subject has no (#PR) reference"}
 
     def test_bare_commit_promoted_by_real_verified_merge_commit_attestor(self) -> None:
         ejected = [self._ejected_entry(self.zero_sha)]
@@ -348,7 +348,7 @@ class BareAttestationPromotionRealGitTests(unittest.TestCase):
             "commit": {"sha": self.zero_sha},
             "pr_meta": {"labels": [], "comments": []},
         }
-        ejected_clean = [self._ejected_entry(self.zero_sha)]
+        ejected_clean = [self._ejected_entry(self.zero_sha, 4190)]
         prepared_clean = self._prepare([self._attestor_record()], [clean], ejected=ejected_clean)
         self.assertEqual([_sha_of(item) for item in prepared_clean], [self.zero_sha, self.attestor_sha])
         self.assertEqual(prepared_clean[0]["attested_by_pr"], ATTESTOR_PR)

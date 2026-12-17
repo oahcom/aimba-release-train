@@ -198,43 +198,41 @@ class DagSafePartialBatchTest(unittest.TestCase):
             check=True, text=True, capture_output=True,
         ).stdout.strip()
 
-    def test_partial_cut_before_merge_from_main_promotes_whole_descendant_branch(self) -> None:
+    def test_cut_expansion_beyond_cap_fails_closed_with_reason(self) -> None:
         shas = self._release_with_merge_from_main()
         target, prs, state, ejected = self._run_audit(shas["main"], max_commits=2)
-        self.assertEqual(ejected, [])
-        self.assertEqual([p.number for p in prs], [101, 102, 103])
-        self.assertEqual(target, shas["merge"])
-        self.assertFalse(state["partial_batch"])
-        self.assertTrue(state["full_branch_fast_forward"])
-        self.assertEqual(state["selected_commits"], 3)
+        # Fail-Closed: no expansion, no bridge; the cap-limited prefix is replayed commit-by-commit.
+        self.assertEqual([item.get("number") for item in ejected], [102])
+        self.assertEqual(ejected[0].get("reason"), "cherry_pick_blocked_by_missing_ancestor")
+        self.assertLessEqual(state["selected_commits"], 2)
+        self.assertTrue(state["partial_batch"])
+        self.assertFalse(state["full_branch_fast_forward"])
+        expansion = state["cut_expansion"]
+        self.assertFalse(expansion["applied"])
+        self.assertEqual(expansion["reason"], "exceeds_max_commits")
+        self.assertEqual(expansion["selected_before"], 2)
+        self.assertEqual(expansion["selected_after"], 2)
+        self.assertEqual(expansion["required_commits"], 3)
+        self.assertEqual(expansion["effective_max"], 2)
+        self.assertEqual([p.number for p in prs], [103])
+        self.assertNotEqual(target, shas["merge"])
         self.assertEqual(state["total_pending_commits"], 3)
-        self.assertEqual(self.git.run("rev-parse", "staging-dag"), shas["merge"])
-        self.assertEqual((self.work / "shared.txt").read_text(encoding="utf-8"), "2\n")
-
-        # Full-branch promotion still goes through the normal Phase 2 promotion path.
-        tx = {
-            "repo": "oahcom/AiMemoryBrainArchitecture", "today_branch": self.today,
-            "next_branch": self.next, "tag_base": "v2026.12.08", "main_before": shas["main"],
-            "target_sha": target, "partial_batch": state["partial_batch"],
-            "release_notes": "dag safe", "completed_stages": [],
-        }
-        run_phase2_promotion(
-            self.gh, str(self.work), tx, self.lock_path, ("rust-workspace-test",),
-            self._write_cp, self._clear_cp, lambda *_a: [], now=self.now,
-        )
-        self.assertEqual(self._remote_sha("main"), shas["merge"])
-        self.assertFalse(any(any("--force" in arg for arg in p) for p in self.gh.pushes))
 
     def test_partial_cut_with_merge_in_middle_and_commit_after_merge(self) -> None:
         shas = self._release_with_merge_from_main(commit_after_merge=True)
         target, prs, state, ejected = self._run_audit(shas["main"], max_commits=2, staging="staging-mid")
-        self.assertEqual(ejected, [])
-        self.assertEqual([p.number for p in prs], [101, 102, 103, 104])
-        self.assertEqual(target, shas["head"])
-        self.assertFalse(state["partial_batch"])
-        self.assertTrue(state["full_branch_fast_forward"])
-        self.assertEqual(state["selected_commits"], 4)
-        self.assertEqual((self.work / "after.txt").read_text(encoding="utf-8"), "after\n")
+        self.assertEqual([item.get("number") for item in ejected], [102])
+        self.assertEqual(ejected[0].get("reason"), "cherry_pick_blocked_by_missing_ancestor")
+        self.assertLessEqual(state["selected_commits"], 2)
+        self.assertTrue(state["partial_batch"])
+        self.assertFalse(state["full_branch_fast_forward"])
+        expansion = state["cut_expansion"]
+        self.assertFalse(expansion["applied"])
+        self.assertEqual(expansion["reason"], "exceeds_max_commits")
+        self.assertEqual(expansion["required_commits"], 4)
+        self.assertEqual(expansion["effective_max"], 2)
+        self.assertEqual([p.number for p in prs], [103, 104])
+        self.assertNotEqual(target, shas["head"])
 
     def test_cut_expansion_skips_zero_diff_bridge_commits(self) -> None:
         earlier = "release/2026-12-07"
@@ -259,15 +257,37 @@ class DagSafePartialBatchTest(unittest.TestCase):
         self.git.run("checkout", "main")
         self.gh = FakeGitHub(self.work, self.pr_meta)
 
-        target, prs, state, ejected = self._run_audit(main_sha, max_commits=2, staging="staging-bridge")
+        target, prs, state, ejected = self._run_audit(main_sha, max_commits=4, staging="staging-bridge")
         self.assertEqual(ejected, [])
         self.assertEqual([p.number for p in prs], [100, 101, 102, 103])
         self.assertEqual(target, head)
         self.assertFalse(state["partial_batch"])
         self.assertTrue(state["full_branch_fast_forward"])
+        self.assertLessEqual(state["selected_commits"], 4)
         self.assertEqual(state["selected_commits"], 4)
         self.assertEqual(state["total_pending_commits"], 5)
+        expansion = state["cut_expansion"]
+        self.assertTrue(expansion["applied"])
+        self.assertIsNone(expansion["reason"])
+        self.assertEqual(expansion["selected_before"], 4)
+        self.assertEqual(expansion["selected_after"], 4)
+        self.assertEqual(expansion["required_commits"], 4)
+        self.assertEqual(expansion["effective_max"], 4)
         self.assertEqual(self.git.run("rev-parse", "staging-bridge"), head)
+
+        # Full-branch promotion still goes through the normal Phase 2 promotion path.
+        tx = {
+            "repo": "oahcom/AiMemoryBrainArchitecture", "today_branch": self.today,
+            "next_branch": self.next, "tag_base": "v2026.12.08", "main_before": main_sha,
+            "target_sha": target, "partial_batch": state["partial_batch"],
+            "release_notes": "dag safe", "completed_stages": [],
+        }
+        run_phase2_promotion(
+            self.gh, str(self.work), tx, self.lock_path, ("rust-workspace-test",),
+            self._write_cp, self._clear_cp, lambda *_a: [], now=self.now,
+        )
+        self.assertEqual(self._remote_sha("main"), head)
+        self.assertFalse(any(any("--force" in arg for arg in p) for p in self.gh.pushes))
 
     def test_diverged_branch_still_replays_partial_prefix(self) -> None:
         self.git.run("checkout", "-b", self.today, self.base)

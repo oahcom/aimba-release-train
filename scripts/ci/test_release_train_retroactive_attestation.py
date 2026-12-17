@@ -674,7 +674,8 @@ class RetroactiveAttestationUnitAndGitTests(unittest.TestCase):
             integration_branch=self.repo.today,
         )
         self.assertEqual([x["commit"]["sha"] for x in verified], [good_sha])
-        self.assertEqual(unverified, [])
+        self.assertEqual([x["commit"]["sha"] for x in unverified], [attest_sha])
+        self.assertEqual(unverified[0]["reason"], "blocked_attestor:release-ejected")
 
         gh = _LocalGH(self.repo.work, pr_meta)
         staging = self.repo.today.replace("release/", "release-staging/", 1)
@@ -727,7 +728,8 @@ class RetroactiveAttestationUnitAndGitTests(unittest.TestCase):
             integration_branch=self.repo.today,
         )
         self.assertEqual(verified, [])
-        self.assertEqual([x["commit"]["sha"] for x in unverified], [unassoc_bare])
+        self.assertEqual([x["commit"]["sha"] for x in unverified], [unassoc_bare, attest_sha])
+        self.assertEqual(unverified[1]["reason"], "blocked_attestor:release-ejected")
 
     def test_non_bare_pr_with_failed_evidence_not_skipped_by_ejected_attestor(self) -> None:
         self.repo.git("checkout", "-b", self.repo.today)
@@ -754,9 +756,11 @@ class RetroactiveAttestationUnitAndGitTests(unittest.TestCase):
             integration_branch=self.repo.today,
         )
         self.assertEqual(verified, [])
-        self.assertEqual(len(unverified), 1)
+        self.assertEqual(len(unverified), 2)
         self.assertEqual(unverified[0]["commit"]["sha"], bad_pr_sha)
         self.assertEqual(unverified[0].get("pr_number"), 804)
+        self.assertEqual(unverified[1]["commit"]["sha"], attest_sha)
+        self.assertEqual(unverified[1]["reason"], "blocked_attestor:release-ejected")
 
 if __name__ == "__main__":
     unittest.main()
@@ -920,3 +924,36 @@ class PartialBatchTailAttestationTests(unittest.TestCase):
              _contextlib.redirect_stderr(err_buf):
             self.assertIsNone(int_helpers._read_git_commit_message(str(self.repo.work), c4))
         self.assertIn("WARNING: git show failed", err_buf.getvalue())
+
+    def test_blocked_attestor_ledger_row_is_never_promoted_by_later_attestation(self) -> None:
+        """A hard-blocked commit stays out of verified but is explained in the unverified ledger."""
+        self.repo.git("checkout", "-b", self.repo.today)
+        blocked_sha = self.repo.commit("blocked.txt", "blocked\n", "feat: blocked ancestor (#821)")
+        attestor_sha = self.repo.commit(
+            "attest.txt", "attest\n",
+            f"chore(audit): attest blocked ancestor (#822)\n\n{_attestation_block([blocked_sha], reason='audited')}",
+        )
+        self.repo.git("push", "origin", self.repo.today)
+        self.repo.git("checkout", "main")
+
+        pr_meta = {
+            821: self.repo.make_pr_meta(
+                821, blocked_sha, title="feat: blocked ancestor", labels=["do-not-merge"],
+            ),
+            822: self.repo.make_pr_meta(822, attestor_sha, title="chore(audit): attest blocked ancestor"),
+        }
+        verified, unverified = audit_integrated_commits(
+            [
+                {"sha": blocked_sha, "subject": "feat: blocked ancestor (#821)"},
+                {"sha": attestor_sha, "subject": "chore(audit): attest blocked ancestor (#822)"},
+            ],
+            lambda number: pr_meta.get(number),
+            lambda _meta: (True, "ok"),
+            repo_dir=str(self.repo.work),
+            integration_branch=self.repo.today,
+        )
+        self.assertEqual([record["commit"]["sha"] for record in verified], [attestor_sha])
+        self.assertEqual([record["commit"]["sha"] for record in unverified], [blocked_sha])
+        self.assertEqual(unverified[0]["reason"], "blocked_attestor:do-not-merge")
+        self.assertIs(unverified[0]["blocked_attestor"], True)
+        self.assertEqual(len(verified) + len(unverified), 2)

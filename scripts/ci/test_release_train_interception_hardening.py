@@ -105,7 +105,17 @@ class InterceptionHardeningTests(unittest.TestCase):
             integration_branch="release/2026-12-14",
         )
         self.assertEqual(verified, [])
-        self.assertEqual(unverified, [])
+        self.assertEqual(
+            [record["reason"] for record in unverified],
+            [
+                "blocked_attestor:owner-reject-isolation",
+                "blocked_attestor:owner-reject-isolation",
+                "blocked_attestor:owner-reject",
+                "blocked_attestor:owner-rejected",
+            ],
+        )
+        self.assertEqual([record["commit"]["sha"] for record in unverified], [sha1, sha2, sha3, sha4])
+        self.assertTrue(all(record.get("blocked_attestor") is True for record in unverified))
         self.assertEqual(verify_calls, [])
 
     def test_selection_blocking_labels_include_owner_reject_variants(self) -> None:

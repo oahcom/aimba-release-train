@@ -589,41 +589,35 @@ class Tier3SupersedesAndAttestationTests(unittest.TestCase):
 
 
 class EndToEndP0RegressionTests(unittest.TestCase):
-    def test_p0_1_convergence_bundle_normal_success_preserves_fast_forward_staging_ref(self) -> None:
-        from scripts.ci._release_train_attested_replay import (
-            filter_remaining_isolated,
-            prepare_staging_attested_batch,
-            resolve_staging_integration_ref,
-        )
+    def _p0_1_fixture(self, tmp: str) -> Dict[str, Any]:
+        repo, main_sha = _init_repo(Path(tmp))
+        _ok(repo, "checkout", "-b", "release/2026-12-16")
+        (repo / "c0.txt").write_text("c0\n", encoding="utf-8")
+        _ok(repo, "add", "c0.txt")
+        _ok(repo, "commit", "-m", "feat: already replayed (#8100)")
+        c0 = _ok(repo, "rev-parse", "HEAD")
 
-        with tempfile.TemporaryDirectory(prefix="art-p0-1-ff-") as tmp:
-            repo, main_sha = _init_repo(Path(tmp))
-            _ok(repo, "checkout", "-b", "release/2026-12-16")
-            (repo / "c0.txt").write_text("c0\n", encoding="utf-8")
-            _ok(repo, "add", "c0.txt")
-            _ok(repo, "commit", "-m", "feat: already replayed (#8100)")
-            c0 = _ok(repo, "rev-parse", "HEAD")
+        (repo / "a.txt").write_text("a\n", encoding="utf-8")
+        _ok(repo, "add", "a.txt")
+        _ok(repo, "commit", "-m", "chore: bare ancestor commit A")
+        a_sha = _ok(repo, "rev-parse", "HEAD")
 
-            (repo / "a.txt").write_text("a\n", encoding="utf-8")
-            _ok(repo, "add", "a.txt")
-            _ok(repo, "commit", "-m", "chore: bare ancestor commit A")
-            a_sha = _ok(repo, "rev-parse", "HEAD")
-
-            (repo / "b.txt").write_text("b\n", encoding="utf-8")
-            _ok(repo, "add", "b.txt")
-            _ok(repo, "commit", "-m", f"chore(convergence): attest A (#8102)\n\n{_attestation_block([a_sha])}")
-            b_sha = _ok(repo, "rev-parse", "HEAD")
-
-            target_ref = "refs/heads/release/2026-12-16"
-            isolated_unverified = [
+        (repo / "b.txt").write_text("b\n", encoding="utf-8")
+        _ok(repo, "add", "b.txt")
+        _ok(repo, "commit", "-m", f"chore(convergence): attest A (#8102)\n\n{_attestation_block([a_sha])}")
+        b_sha = _ok(repo, "rev-parse", "HEAD")
+        return {
+            "repo": repo, "main_sha": main_sha, "c0": c0, "a_sha": a_sha, "b_sha": b_sha,
+            "target_ref": "refs/heads/release/2026-12-16",
+            "isolated_unverified": [
                 {
                     "commit": {"sha": a_sha, "subject": "feat: isolated ancestor A (#8101)"},
                     "pr_number": 8101,
                     "pr_meta": {"number": 8101, "labels": [], "comments": []},
                     "reason": "missing CI check",
                 },
-            ]
-            initial_verified = [
+            ],
+            "initial_verified": [
                 {
                     "commit": {"sha": b_sha, "subject": "chore(convergence): attest A (#8102)"},
                     "pr_number": 8102,
@@ -634,21 +628,30 @@ class EndToEndP0RegressionTests(unittest.TestCase):
                         "mergeCommit": {"oid": b_sha},
                     },
                 }
-            ]
-            raw_commit_shas = [c0, a_sha, b_sha]
-            already_replayed_shas = {c0}
-            commit_shas = [a_sha, b_sha]
-            ejected: List[Dict[str, Any]] = []
-            batch_state: Dict[str, Any] = {}
+            ],
+            "raw_commit_shas": [c0, a_sha, b_sha],
+            "already_replayed_shas": {c0},
+            "commit_shas": [a_sha, b_sha],
+        }
 
+    def test_p0_1_resolver_does_not_refilter_unfiltered_unverified_sets(self) -> None:
+        """#365 contract: the resolver consumes caller-filtered sets verbatim; unfiltered blocks."""
+        from scripts.ci._release_train_attested_replay import (
+            prepare_staging_attested_batch,
+            resolve_staging_integration_ref,
+        )
+
+        with tempfile.TemporaryDirectory(prefix="art-p0-1-resolver-") as tmp:
+            fixture = self._p0_1_fixture(tmp)
+            repo, a_sha, b_sha = fixture["repo"], fixture["a_sha"], fixture["b_sha"]
             prepared_verified = prepare_staging_attested_batch(
-                initial_verified,
-                raw_commit_shas,
-                already_replayed_shas,
+                fixture["initial_verified"],
+                fixture["raw_commit_shas"],
+                fixture["already_replayed_shas"],
                 lambda _shas: ([], []),
-                ejected,
-                batch_state,
-                isolated_unverified=isolated_unverified,
+                [],
+                {},
+                isolated_unverified=fixture["isolated_unverified"],
                 repo_dir=str(repo),
             )
             self.assertEqual([item["commit"]["sha"] for item in prepared_verified], [a_sha, b_sha])
@@ -656,19 +659,71 @@ class EndToEndP0RegressionTests(unittest.TestCase):
             bridge_state: Dict[str, Any] = {}
             staging_integration_ref = resolve_staging_integration_ref(
                 lambda args: _run_git(repo, args),
-                main_sha,
-                target_ref,
+                fixture["main_sha"],
+                fixture["target_ref"],
                 prepared_verified=prepared_verified,
-                commit_shas=commit_shas,
-                commit_shas_count=len(commit_shas),
-                already_replayed_shas=already_replayed_shas,
-                # #365 contract: the resolver consumes caller-filtered sets verbatim (no re-filter).
-                isolated_unverified=filter_remaining_isolated(isolated_unverified, prepared_verified),
+                commit_shas=fixture["commit_shas"],
+                commit_shas_count=len(fixture["commit_shas"]),
+                already_replayed_shas=fixture["already_replayed_shas"],
+                isolated_unverified=list(fixture["isolated_unverified"]),
                 unverified_integrated=[],
                 bridge_state=bridge_state,
             )
-            self.assertEqual(staging_integration_ref, target_ref)
+            self.assertIsNone(staging_integration_ref)
+            self.assertIs(bridge_state.get("skipped_bridge"), True)
+            self.assertEqual(bridge_state.get("skip_reason"), "unverified_commits_present")
+
+    def test_p0_1_selection_filters_promoted_isolated_records_before_bridge(self) -> None:
+        """Selection filters the promoted isolated record once, then the resolver bridges."""
+        from scripts.ci._release_train_attested_replay import prepare_staging_attested_batch
+        from scripts.ci.release_train_selection import _initialize_and_top_up_staging_branch
+
+        with tempfile.TemporaryDirectory(prefix="art-p0-1-selection-") as tmp:
+            fixture = self._p0_1_fixture(tmp)
+            repo, a_sha, b_sha = fixture["repo"], fixture["a_sha"], fixture["b_sha"]
+            prepared_verified = prepare_staging_attested_batch(
+                fixture["initial_verified"],
+                fixture["raw_commit_shas"],
+                fixture["already_replayed_shas"],
+                lambda _shas: ([], []),
+                [],
+                {},
+                isolated_unverified=fixture["isolated_unverified"],
+                repo_dir=str(repo),
+            )
+            self.assertEqual([item["commit"]["sha"] for item in prepared_verified], [a_sha, b_sha])
+
+            captured: Dict[str, Any] = {}
+
+            def init_fn(staging_branch: str, msha: str, verified: Any, run_git: Any, **kwargs: Any) -> Any:
+                captured["integration_ref"] = kwargs.get("integration_ref")
+                captured["has_unverified"] = kwargs.get("has_unverified")
+                captured["verified"] = [item["commit"]["sha"] for item in verified]
+                return msha, [], []
+
+            bridge_state: Dict[str, Any] = {}
+            remaining_isolated: List[Any] = ["sentinel"]
+            _initialize_and_top_up_staging_branch(
+                object(), str(repo), fixture["main_sha"], "release/2026-12-16", "staging-p0-1",
+                fixture["target_ref"], cut_sha=None, partial_batch=False,
+                raw_commit_shas=fixture["raw_commit_shas"],
+                already_replayed_shas=fixture["already_replayed_shas"],
+                commit_shas=fixture["commit_shas"], commit_shas_count=len(fixture["commit_shas"]),
+                verified_integrated=[dict(item) for item in fixture["initial_verified"]],
+                unverified_integrated=[],
+                isolated_unverified=[dict(item) for item in fixture["isolated_unverified"]],
+                effective_max=0, isolate_unverified=True, ejected=[], batch_state={},
+                run_audit_fn=lambda _shas: ([], []),
+                initialize_staging_branch_fn=init_fn,
+                eject_replay_failures_fn=lambda *_a, **_kw: None,
+                remaining_isolated_out=remaining_isolated, bridge_state=bridge_state,
+            )
+            self.assertEqual(captured["integration_ref"], fixture["target_ref"])
+            self.assertEqual(captured["verified"], [a_sha, b_sha])
+            self.assertFalse(captured["has_unverified"])
+            self.assertEqual(remaining_isolated, [])
             self.assertIs(bridge_state.get("skipped_bridge"), False)
+            self.assertIsNone(bridge_state.get("skip_reason"))
 
     def test_p0_2_pr_owner_gate_and_promotion_split_replay_shas_match_for_clean_base_multi_commit_pr(self) -> None:
         from types import SimpleNamespace

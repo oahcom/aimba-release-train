@@ -166,6 +166,55 @@ def _has_owner_reject_isolation_comment(meta: Any) -> Optional[bool]:
     return _int_helpers._owner_reject_isolation_comment_state(meta)
 
 
+def _blocked_attestor_reason(meta: Any, *, owner_reject_isolation: bool = False) -> str:
+    """Machine-readable reason for a commit that was blocked before evidence verification."""
+    label_names = _int_helpers._extract_pr_label_names(meta)
+    reasons = sorted({
+        str(name) for name in (label_names or ()) if name in _BLOCKING_INTEGRATED_LABELS
+    })
+    if owner_reject_isolation:
+        reasons.append("owner-reject-isolation")
+    return "blocked_attestor:" + ",".join(reasons or ["unknown"])
+
+
+def _append_blocked_attestors_as_unverified(
+    verified: Sequence[Dict[str, Any]],
+    unverified: Sequence[Dict[str, Any]],
+    blocked_attestors: Sequence[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Expose blocked-attestor drops in the unverified ledger without ever promoting them.
+
+    Runs after retroactive-attestation processing, so these rows cannot enter the generic
+    unverified promotion loop; their only promotion path stays the blocked-attestor helper,
+    which enforces hard non-convergeable labels. Records already promoted there appear in
+    ``verified`` and are not duplicated into the unverified ledger.
+    """
+    verified_shas = {
+        str(rec["commit"].get("sha") or "").strip().lower()
+        for rec in verified
+        if isinstance(rec.get("commit"), Mapping)
+    }
+    seen_shas = {
+        str(rec["commit"].get("sha") or "").strip().lower()
+        for rec in unverified
+        if isinstance(rec.get("commit"), Mapping)
+    }
+    ledger = list(unverified)
+    for record in blocked_attestors:
+        if not isinstance(record, dict):
+            continue
+        commit = record.get("commit")
+        sha = str(commit.get("sha") or "").strip().lower() if isinstance(commit, Mapping) else ""
+        if not sha or sha in verified_shas or sha in seen_shas:
+            continue
+        if not record.get("reason"):
+            record["reason"] = "blocked_attestor:unknown"
+        record["blocked_attestor"] = True
+        seen_shas.add(sha)
+        ledger.append(record)
+    return ledger
+
+
 def _is_allowed_integration_base(base_ref: Any, integration_branch: str) -> Tuple[bool, bool]:
     """Return (allowed, is_historical_carryover) for a PR baseRefName."""
     if not isinstance(base_ref, str) or not base_ref or not integration_branch:
@@ -500,6 +549,8 @@ def _audit_single_integrated_commit(
             unverified.append(record)
             return
         if blocking_label:
+            record["reason"] = _blocked_attestor_reason(meta)
+            record["blocked_attestor"] = True
             blocked_attestors.append(record)
             return
 
@@ -510,6 +561,8 @@ def _audit_single_integrated_commit(
             unverified.append(record)
             return
         if owner_reject_isolation:
+            record["reason"] = _blocked_attestor_reason(meta, owner_reject_isolation=True)
+            record["blocked_attestor"] = True
             blocked_attestors.append(record)
             return
 
@@ -588,6 +641,7 @@ def audit_integrated_commits(
         append_verified_via_fn=_append_verified_via,
         blocked_attestors=blocked_attestors,
     )
+    tail_blocked: List[Dict[str, Any]] = []
     if unverified and tail_commit_shas and repo_dir:
         unverified_shas = {
             sha
@@ -598,7 +652,6 @@ def audit_integrated_commits(
         if unverified_shas:
             tail_verified: List[Dict[str, Any]] = []
             tail_unverified: List[Dict[str, Any]] = []
-            tail_blocked: List[Dict[str, Any]] = []
             for raw_tail_sha in tail_commit_shas:
                 tail_sha = str(raw_tail_sha or "").strip()
                 tail_sha_lower = tail_sha.lower()
@@ -636,6 +689,9 @@ def audit_integrated_commits(
                     blocked_attestors=(*blocked_attestors, *tail_blocked),
                     extra_attestor_verified=tail_verified,
                 )
+    unverified = _append_blocked_attestors_as_unverified(
+        verified, unverified, [*blocked_attestors, *tail_blocked],
+    )
     return verified, unverified
 
 

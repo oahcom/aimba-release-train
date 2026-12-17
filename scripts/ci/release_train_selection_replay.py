@@ -22,9 +22,9 @@ try:
         _can_bridge_already_replayed_commits,
         filter_remaining_isolated,
         prepare_staging_attested_batch,
-        resolve_effective_commit_shas,
         resolve_staging_integration_ref,
         rollback_unpaired_replayed_commits,
+        split_blocked_attestor_ledger,
     )
 except ImportError:  # pragma: no cover
     from release_train_common import is_positive_int  # type: ignore[no-redef]
@@ -32,9 +32,9 @@ except ImportError:  # pragma: no cover
         _can_bridge_already_replayed_commits,
         filter_remaining_isolated,
         prepare_staging_attested_batch,
-        resolve_effective_commit_shas,
         resolve_staging_integration_ref,
         rollback_unpaired_replayed_commits,
+        split_blocked_attestor_ledger,
     )
 
 
@@ -296,14 +296,33 @@ def _slice_and_verify_batch_prefix(
         # A cut before the branch's merge-from-main point is not a DAG-valid promotion
         # unit. The whole descendant branch is the smallest fail-closed batch; pure
         # zero-diff bridge merges are structural skips already verified by the audit.
-        commit_shas = [
+        selected_before = len(commit_shas)
+        expanded_shas = [
             sha for sha in raw_commit_shas
             if sha not in already_replayed_shas and not is_bridge(sha)
         ]
-        partial_batch = False
-        cut_sha = None
+        exceeds_cap = effective_max > 0 and len(expanded_shas) > effective_max
         if batch_state is not None:
-            batch_state["full_branch_fast_forward"] = True
+            batch_state["cut_expansion"] = {
+                "applied": not exceeds_cap,
+                "reason": "exceeds_max_commits" if exceeds_cap else None,
+                "selected_before": selected_before,
+                "selected_after": selected_before if exceeds_cap else len(expanded_shas),
+                "required_commits": len(expanded_shas),
+                "effective_max": effective_max,
+            }
+        if exceeds_cap:
+            # Fail-Closed: DAG-safe cut expansion may never bypass the batch cap. Keep the
+            # cap-limited prefix; the resolver's ancestry guard refuses the bridge, so this
+            # round replays the audited prefix commit-by-commit instead.
+            if batch_state is not None:
+                batch_state["full_branch_fast_forward"] = False
+        else:
+            commit_shas = expanded_shas
+            partial_batch = False
+            cut_sha = None
+            if batch_state is not None:
+                batch_state["full_branch_fast_forward"] = True
     if cut_sha and not bridge_expanded:
         _verify_partial_batch_boundary(
             gh, tmpdir, main_sha, cut_sha, raw_commit_shas, commit_shas, already_replayed_shas,

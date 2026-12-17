@@ -211,7 +211,9 @@ def _promote_attested_blocked_records(
         if matched_pr is None:
             continue
         upgraded = dict(rec)
-        upgraded.pop("reason", None)
+        prior_reason = upgraded.pop("reason", None)
+        if prior_reason is not None:
+            upgraded["prior_reason"] = prior_reason
         append_verified_via_fn(upgraded, "retroactive_pr_attestation")
         upgraded["attested_by_pr"] = matched_pr
         promoted.append(upgraded)
@@ -263,7 +265,9 @@ def apply_retroactive_pr_attestations(
             remaining.append(rec)
             continue
         upgraded = dict(rec)
-        upgraded.pop("reason", None)
+        prior_reason = upgraded.pop("reason", None)
+        if prior_reason is not None:
+            upgraded["prior_reason"] = prior_reason
         append_verified_via_fn(upgraded, "retroactive_pr_attestation")
         upgraded["attested_by_pr"] = matched_pr
         promoted.append(upgraded)

@@ -31,10 +31,14 @@ from scripts.ci.release_train_selection_replay import (
     _find_already_replayed_shas,
 )
 
-REPO = os.environ.get("ART_REAL_REFS_REPO", "").strip()
 TODAY = "release/2026-12-17"
 MAIN_REF = "refs/remotes/origin/main"
 REL_REF = f"refs/remotes/origin/{TODAY}"
+
+
+def _repo() -> str:
+    """Read the clone path lazily so an env change after import is honoured."""
+    return os.environ.get("ART_REAL_REFS_REPO", "").strip()
 
 
 def _git(repo: str, *args: str) -> str:
@@ -45,20 +49,21 @@ def _git(repo: str, *args: str) -> str:
 
 
 def _skip_reason() -> Optional[str]:
-    if not REPO:
+    repo = _repo()
+    if not repo:
         return (
             "ART_REAL_REFS_REPO is not set: point it at a local ART clone that has "
             f"{MAIN_REF} and {REL_REF}"
         )
-    if not Path(REPO).is_dir():
-        return f"ART_REAL_REFS_REPO={REPO} is not a directory"
+    if not Path(repo).is_dir():
+        return f"ART_REAL_REFS_REPO={repo} is not a directory"
     for ref in (MAIN_REF, REL_REF):
         proc = subprocess.run(
             ["git", "rev-parse", "--verify", "--quiet", ref],
-            cwd=REPO, text=True, capture_output=True, timeout=180,
+            cwd=repo, text=True, capture_output=True, timeout=180,
         )
         if proc.returncode != 0:
-            return f"ART_REAL_REFS_REPO={REPO} has no {ref}"
+            return f"ART_REAL_REFS_REPO={repo} has no {ref}"
     return None
 
 
@@ -98,22 +103,24 @@ class RealRefsDagBridgeRegressionTest(unittest.TestCase):
         if reason:
             print(f"SKIP test_release_train_dag_bridge_real_refs: {reason}", file=sys.stderr)
             raise unittest.SkipTest(reason)
-        cls.main_sha = _git(REPO, "rev-parse", MAIN_REF)
-        cls.release_sha = _git(REPO, "rev-parse", REL_REF)
+        cls.repo = _repo()
+        cls.main_sha = _git(cls.repo, "rev-parse", MAIN_REF)
+        cls.release_sha = _git(cls.repo, "rev-parse", REL_REF)
         ancestry = subprocess.run(
             ["git", "merge-base", "--is-ancestor", cls.main_sha, REL_REF],
-            cwd=REPO, text=True, capture_output=True, timeout=180,
+            cwd=cls.repo, text=True, capture_output=True, timeout=180,
         )
         if ancestry.returncode != 0:
-            reason = f"{REL_REF} does not descend from {MAIN_REF} in {REPO}: bridge precondition not representable"
+            reason = f"{REL_REF} does not descend from {MAIN_REF} in {cls.repo}: bridge precondition not representable"
             print(f"SKIP test_release_train_dag_bridge_real_refs: {reason}", file=sys.stderr)
             raise unittest.SkipTest(reason)
 
     def test_bridge_condition_holds_with_already_replayed_prefix(self) -> None:
         main_sha = self.main_sha
         release_sha = self.release_sha
+        repo = self.repo
 
-        gh = _LocalGh(REPO)
+        gh = _LocalGh(repo)
 
         def fetch_release_branch(fetch_refspec: Any, verify_ref: Any, branch: str) -> str:
             ref = f"refs/remotes/origin/{branch}"
@@ -121,13 +128,13 @@ class RealRefsDagBridgeRegressionTest(unittest.TestCase):
             return str(verify_ref(ref) or "").strip()
 
         raw, bridge_expanded = _collect_raw_integration_commits(
-            gh, REPO, main_sha, TODAY, REL_REF, IntegrationLookupCache(),
-            _ReleaseBaseResolver(gh, REPO, TODAY, fetch_release_branch),
+            gh, repo, main_sha, TODAY, REL_REF, IntegrationLookupCache(),
+            _ReleaseBaseResolver(gh, repo, TODAY, fetch_release_branch),
         )
-        already = _find_already_replayed_shas(gh, REPO, main_sha, raw[0], candidate_shas=set(raw))
+        already = _find_already_replayed_shas(gh, repo, main_sha, raw[0], candidate_shas=set(raw))
         for sha in raw:
             if sha not in already and _is_clean_main_convergence_merge(
-                sha, repo_dir=REPO, main_sha=main_sha,
+                sha, repo_dir=repo, main_sha=main_sha,
             ):
                 already.add(sha)
         pending = [sha for sha in raw if sha not in already]
@@ -135,7 +142,7 @@ class RealRefsDagBridgeRegressionTest(unittest.TestCase):
         # Independent git facts (not produced by the helpers under test): the plain first-parent
         # window of the release branch, and the zero-diff bridge carry-over that must grow it.
         first_parent = [
-            s for s in _git(REPO, "rev-list", "--first-parent", "--reverse", f"{main_sha}..{REL_REF}").splitlines() if s
+            s for s in _git(repo, "rev-list", "--first-parent", "--reverse", f"{main_sha}..{REL_REF}").splitlines() if s
         ]
         self.assertTrue(bridge_expanded)
         self.assertGreater(len(first_parent), 0)
@@ -150,7 +157,7 @@ class RealRefsDagBridgeRegressionTest(unittest.TestCase):
 
         # Placeholders stand for "the full audit verified every pending commit"; they are not git facts.
         prepared = [{"commit": {"sha": sha}} for sha in pending]
-        run_git = lambda args: subprocess.run(["git", *args], cwd=REPO, text=True, capture_output=True, timeout=180)
+        run_git = lambda args: subprocess.run(["git", *args], cwd=repo, text=True, capture_output=True, timeout=180)
 
         self.assertTrue(_can_bridge_already_replayed_commits(
             run_git, main_sha, REL_REF,

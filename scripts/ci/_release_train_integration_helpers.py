@@ -84,10 +84,16 @@ _NO_MERGED_PR_REASON = "no merged PR associated with commit SHA"
 
 
 def _is_confirmed_no_merged_pr_candidates(candidates: Any, commit_sha: str) -> bool:
-    """Return True iff candidates is a valid PR list proving no merged PR owns commit_sha."""
+    """Return True iff candidates is a valid PR list proving no merged PR owns commit_sha.
+
+    Any merged PR in the list disqualifies the confirmation regardless of ``merge_commit_sha``:
+    squash, merge and rebase merges all associate the PR with the commit through other fields, and
+    a missing/oddly typed merge SHA must never turn a merged PR into a "bare commit" promotion.
+    A valid empty list is GitHub's authoritative "no PR associated with this commit" answer and
+    confirms a bare commit; malformed/error responses are non-sequences and fail closed above.
+    """
     if not is_valid_sequence(candidates):
         return False
-    target = str(commit_sha or "").strip().lower()
     for candidate in candidates:
         if not isinstance(candidate, Mapping):
             return False
@@ -95,13 +101,7 @@ def _is_confirmed_no_merged_pr_candidates(candidates: Any, commit_sha: str) -> b
         if not _is_strict_int(num) or num <= 0:
             return False
         merged_at = candidate.get("merged_at")
-        merge_sha = candidate.get("merge_commit_sha")
-        if (
-            isinstance(merged_at, str)
-            and merged_at.strip()
-            and isinstance(merge_sha, str)
-            and merge_sha.strip().lower() == target
-        ):
+        if (isinstance(merged_at, str) and merged_at.strip()) or candidate.get("merged") is True:
             return False
     return True
 
