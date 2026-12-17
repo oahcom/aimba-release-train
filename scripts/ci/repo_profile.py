@@ -190,6 +190,13 @@ def _opt_str(val: Any, ctx: str) -> str | None:
     return None if val is None else _str(val, ctx, 1)
 
 
+def _abs_path(val: Any, ctx: str) -> str:
+    s = _str(val, ctx, 1)
+    if not os.path.isabs(s) or s.startswith("-"):
+        raise RepoProfileError(f"{ctx}: must be an absolute path not starting with '-': {s!r}")
+    return s
+
+
 def _enum(val: Any, allowed: frozenset[str], ctx: str) -> str:
     s = _str(val, ctx, 1)
     if s not in allowed:
@@ -314,14 +321,14 @@ def validate_repo_profile_dict(
     dp = _obj(root["post_merge_deploy"], _DEPLOY_KEYS, p_dp)
     deploy_service = _opt_str(dp["deploy_service"], f"{p_dp}.deploy_service")
     if deploy_service is not None and not DEPLOY_SERVICE_PATTERN.fullmatch(deploy_service):
-        raise RepoProfileError(f"{p_dp}.deploy_service: invalid service name: {deploy_service!r}")
+        raise RepoProfileError(
+            f"{p_dp}.deploy_service: invalid service name {deploy_service!r}"
+        )
     cb_path = _opt_str(dp["circuit_breaker_path"], f"{p_dp}.circuit_breaker_path")
     if deploy_service is not None and cb_path is None:
         raise RepoProfileError(f"{p_dp}.circuit_breaker_path: required when deploy_service is set")
-    if cb_path is not None and (not os.path.isabs(cb_path) or cb_path.startswith("-")):
-        raise RepoProfileError(
-            f"{p_dp}.circuit_breaker_path: must be an absolute path not starting with '-': {cb_path!r}"
-        )
+    if cb_path is not None:
+        cb_path = _abs_path(cb_path, f"{p_dp}.circuit_breaker_path")
     p_si = f"{source}.state_isolation"
     si = _obj(root["state_isolation"], _STATE_KEYS, p_si)
     p_hp = f"{source}.hotfix_priority"
@@ -342,7 +349,7 @@ def validate_repo_profile_dict(
             _str_list(dp["deploy_unit_globs"], f"{p_dp}.deploy_unit_globs"),
             _str_list(dp["lockfile_globs"], f"{p_dp}.lockfile_globs"),
         ),
-        state_isolation=StateIsolation(**{k: _str(si[k], f"{p_si}.{k}", 1) for k in _STATE_KEYS}),
+        state_isolation=StateIsolation(**{k: _abs_path(si[k], f"{p_si}.{k}") for k in _STATE_KEYS}),
         hotfix_priority=HotfixPriority(
             _bool(hp["enabled"], f"{p_hp}.enabled"),
             _str(hp["label"], f"{p_hp}.label", 1),

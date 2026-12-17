@@ -250,21 +250,34 @@ def test_load_repo_profile_rejects_oversized_file(tmp_path: Path) -> None:
         load_repo_profile(big)
 
 
-@pytest.mark.parametrize("bad_svc", ["-foo", "../bad", "a/b", "a b", "so-mcp\n", "so-mcp\r\n", ".hidden", "foo;id"])
-def test_deploy_service_rejects_invalid_characters(bad_svc: str) -> None:
-    payload = _sample()
+@pytest.mark.parametrize("bad_svc", ["-foo", "--flag", "../bad", "a b", "foo/bar", ".hidden", "so-mcp\n", "so-mcp\r\n", "foo;id"])
+def test_rejects_invalid_deploy_service(bad_svc: str) -> None:
+    payload = _sample("oahcom/repo-bad-svc")
     payload["post_merge_deploy"]["deploy_service"] = bad_svc
     with pytest.raises(RepoProfileError, match="invalid service name"):
         validate_repo_profile_dict(payload)
 
 
-def test_deploy_service_allows_valid_names_and_preserves_empty_error() -> None:
-    for good_svc in ("so-mcp", "foo@bar.service", "a", "svc_1.2-3"):
-        payload = _sample()
-        payload["post_merge_deploy"]["deploy_service"] = good_svc
-        assert validate_repo_profile_dict(payload).post_merge_deploy.deploy_service == good_svc
-    for empty_svc in ("", "   "):
-        payload = _sample()
-        payload["post_merge_deploy"]["deploy_service"] = empty_svc
-        with pytest.raises(RepoProfileError, match="expected non-empty string"):
-            validate_repo_profile_dict(payload)
+@pytest.mark.parametrize("good_svc", ["so-mcp", "foo@bar.service", "svc_1.0"])
+def test_allows_valid_deploy_service(good_svc: str) -> None:
+    payload = _sample("oahcom/repo-good-svc")
+    payload["post_merge_deploy"]["deploy_service"] = good_svc
+    prof = validate_repo_profile_dict(payload)
+    assert prof.post_merge_deploy.deploy_service == good_svc
+
+
+@pytest.mark.parametrize("field", ["lock_file", "status_file", "attempt_state_file"])
+@pytest.mark.parametrize("bad_path", ["relative/file.json", "./state.lock", "-leading-dash.lock"])
+def test_rejects_invalid_state_isolation_paths(field: str, bad_path: str) -> None:
+    payload = _sample("oahcom/repo-bad-state")
+    payload["state_isolation"][field] = bad_path
+    with pytest.raises(RepoProfileError, match="absolute path"):
+        validate_repo_profile_dict(payload)
+
+
+@pytest.mark.parametrize("empty_svc", ["", "   "])
+def test_deploy_service_preserves_empty_string_error(empty_svc: str) -> None:
+    payload = _sample("oahcom/repo-empty-svc")
+    payload["post_merge_deploy"]["deploy_service"] = empty_svc
+    with pytest.raises(RepoProfileError, match="expected non-empty string"):
+        validate_repo_profile_dict(payload)

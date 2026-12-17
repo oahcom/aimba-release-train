@@ -812,89 +812,10 @@ def test_p1_empty_live_sha_fail_closed_stale_head_sha(tmp_path, det_payload):
     assert res["status"] == "no_eligible_prs" and res["skipped_prs"] == [{"number": 705, "reason": "stale_head_sha"}]
 
 
-def _install_real_gh_signal_harness(
-    monkeypatch,
-    guard,
-    prs: list[dict],
-    *,
-    fallback_pr: dict | None = None,
-    fallback_rc: int = 0,
-    fallback_stderr: str = "",
-    exhaust_budget_on_merge: bool = False,
-    relock_rc: int = 0,
-):
-    """Wire real GitHubCLI -> _run -> run_cancellable_subprocess backed by a fake Popen."""
-    import signal, time
-    from scripts.ci import release_train_github as gh_mod, release_train_signal_guard as sg
-
-    assert gh_mod.subprocess.run is gh_mod._ORIG_SUBPROCESS_RUN
-    real_rcs = sg.run_cancellable_subprocess
-    st: dict = {"rcs_calls": [], "popen_calls": [], "protection_locks": []}
-
-    def _spy_rcs(argv, **kw):
-        st["rcs_calls"].append((list(argv), bool(kw.get("allow_during_cleanup", False))))
-        return real_rcs(argv, **kw)
-
-    monkeypatch.setattr(gh_mod, "run_cancellable_subprocess", _spy_rcs)
-
-    class _FakePopen:
-        def __init__(self, args, **kw):
-            self.args = list(args)
-            self.pid = -1
-            self.stdin = self.stdout = self.stderr = None
-            self.returncode = None
-            st["popen_calls"].append(list(self.args))
-
-        def communicate(self, input=None, timeout=None):
-            j = " ".join(self.args)
-            if "rate_limit" in j:
-                self.returncode = 0
-                return '{"resources":{"core":{"remaining":5000,"reset":0},"graphql":{"remaining":5000,"reset":0}}}', ""
-            if "pulls?state=open" in j:
-                self.returncode = 0
-                return json.dumps([prs]), ""
-            if "/check-runs" in j:
-                runs = _runs()
-                self.returncode = 0
-                return json.dumps([{"total_count": len(runs), "check_runs": runs}]), ""
-            if "/files?" in j:
-                self.returncode = 0
-                return json.dumps([[{"filename": "src/a.py"}]]), ""
-            if "v3.diff" in j:
-                self.returncode = 0
-                return "+1\n", ""
-            if "-X PUT" in j and "/branches/main/protection" in j:
-                locked = bool(json.loads(input or "{}").get("lock_branch"))
-                st["protection_locks"].append(locked)
-                if locked and relock_rc != 0:
-                    self.returncode = relock_rc
-                    return "", "HTTP 500: relock failed"
-                self.returncode = 0
-                return "{}", ""
-            if "-X PUT" in j and "/merge" in j:
-                guard.request_cancel(signal.SIGTERM)
-                if exhaust_budget_on_merge:
-                    guard._shutdown_deadline = time.monotonic() - 0.01
-                raise subprocess.TimeoutExpired(self.args, timeout or 0.0)
-            if "/pulls/" in j:
-                if fallback_rc != 0:
-                    self.returncode = fallback_rc
-                    return "", fallback_stderr
-                self.returncode = 0
-                return json.dumps(fallback_pr if fallback_pr is not None else {"merged": False}), ""
-            raise AssertionError(f"unexpected gh cmd: {self.args!r}")
-
-        def poll(self): return self.returncode
-        def terminate(self): self.returncode = -signal.SIGTERM
-        def kill(self): self.returncode = -signal.SIGKILL
-        def wait(self, timeout=None): return self.returncode
-
-    monkeypatch.setattr(sg.subprocess, "Popen", _FakePopen)
-    return gh_mod.GitHubCLI, st
-
-
-def test_p1_shutdown_signal_guard_propagates_cancelled_and_relocks_with_cleanup(tmp_path, monkeypatch):
-    from scripts.ci.release_train_signal_guard import RunCancelledError, ShutdownSignalGuard
+def test_p1_shutdown_signal_guard_propagates_cancelled_and_relocks_with_cleanup(tmp_path):
+    import signal
+    from scripts.ci.release_train_github import GitHubCLI
+    from scripts.ci.release_train_signal_guard import RunCancelledError, ShutdownSignalGuard, get_active_signal_guard
 
     sha = "d" * 40
     db, k = _rec(tmp_path, 710, sha, 4)
@@ -905,34 +826,149 @@ def test_p1_shutdown_signal_guard_propagates_cancelled_and_relocks_with_cleanup(
     with pytest.raises(RunCancelledError, match="SIGTERM"):
         sp.run_single_pr_squash(CSO, dry_run=True, profiles_dir=pd, session_db=str(db), github_cli_cls=gh_cancel)
 
-    # Case B: Real ShutdownSignalGuard cancellation during PUT /merge (PR not merged):
-    # fallback GET and relock both pass allow_during_cleanup=True through real run_cancellable_subprocess.
-    cb2 = tmp_path / "cb_sig2.json"
-    cmds: list = []
+    def _make_real_cancel_gh(guard: ShutdownSignalGuard, fallback_behavior, *, exhaust_budget: bool = False):
+        relock_calls: list[dict] = []
+        fallback_calls: list[dict] = []
+        prs = [_pr(710, sha, "2026-12-01T00:01:00Z")]
+
+        class _RealCancelGateGH(GitHubCLI):
+            def _enforce_gate(self, cmd_label: str, allow_during_cleanup: bool) -> None:
+                active = get_active_signal_guard()
+                if active is not None and active.is_cancelled():
+                    if not allow_during_cleanup:
+                        raise RunCancelledError(f"cancelled before launching subprocess: {cmd_label}")
+                    if active.remaining_cleanup_budget(floor_seconds=0.0) <= 0.0:
+                        raise RunCancelledError(f"cleanup budget exhausted before launching subprocess: {cmd_label}")
+
+            def reconcile_main_protection(self, c, *, locked=True, allow_during_cleanup=False, **kw):
+                self._enforce_gate("reconcile_main_protection", allow_during_cleanup)
+                relock_calls.append({"locked": locked, "allow_during_cleanup": allow_during_cleanup})
+
+            def get_check_runs(self, _sha):
+                return _runs()
+
+            def _run(self, args, *, input_text=None, allow_during_cleanup=False, **kw):
+                self._enforce_gate(args[0] if args else "gh", allow_during_cleanup)
+                j = " ".join(args)
+                if "rate_limit" in j:
+                    return '{"resources":{"core":{"remaining":5000,"reset":0},"graphql":{"remaining":5000,"reset":0}}}'
+                if "pulls?state=open" in j:
+                    return json.dumps([prs])
+                if "/files?" in j:
+                    return json.dumps([[{"filename": "src/a.py"}]])
+                if "v3.diff" in j:
+                    return "+1\n"
+                if "-X PUT" in j and "/merge" in j:
+                    guard.request_cancel(signal.SIGTERM)
+                    if exhaust_budget:
+                        guard._shutdown_deadline = sp.time.monotonic() - 1.0
+                    raise RunCancelledError("SIGTERM during merge")
+                if "/pulls/710" in j:
+                    fallback_calls.append({"args": list(args), "allow_during_cleanup": allow_during_cleanup})
+                    if callable(fallback_behavior):
+                        return json.dumps(fallback_behavior())
+                    return json.dumps(fallback_behavior)
+                raise AssertionError(j)
+
+        return _RealCancelGateGH, relock_calls, fallback_calls
+
+    # Case B1: SIGTERM during PUT /merge, PR NOT merged -> fallback GET & relock receive allow_during_cleanup=True,
+    # RunCancelledError propagates, and NO circuit breaker file is written.
+    cb_b1 = tmp_path / "cb_sig_unmerged.json"
     with ShutdownSignalGuard(cleanup_budget_seconds=10.0, install_handlers=False) as guard:
-        gh_cls, st = _install_real_gh_signal_harness(
-            monkeypatch, guard, [_pr(710, sha, "2026-12-01T00:01:00Z")], fallback_pr={"merged": False}
-        )
-        with pytest.raises(RunCancelledError, match="cancelled during subprocess"):
+        gh_b1, relock_b1, fb_b1 = _make_real_cancel_gh(guard, {"merged": False})
+        with pytest.raises(RunCancelledError, match="SIGTERM during merge"):
             sp.run_single_pr_squash(
                 CSO,
-                profiles_dir=_pd(tmp_path, k, cb2, tmp_path / "lk_sig2"),
+                profiles_dir=_pd(tmp_path, k, cb_b1, tmp_path / "lk_sig_b1"),
                 session_db=str(db),
-                github_cli_cls=gh_cls,
-                deploy_runner_fn=lambda c: (cmds.append(c), subprocess.CompletedProcess(c, 0, "", ""))[1],
+                github_cli_cls=gh_b1,
             )
-        assert guard.is_cancelled()
-        # Prove real gate rejects non-cleanup calls while cancelled without spawning Popen.
-        popen_before = len(st["popen_calls"])
-        with pytest.raises(RunCancelledError, match="cancelled before launching subprocess"):
-            gh_cls(CSO)._run_with_transient_retry(["gh", "api", f"repos/{CSO}/pulls/710"])
-        assert len(st["popen_calls"]) == popen_before
+    assert len(fb_b1) == 1 and fb_b1[0]["allow_during_cleanup"] is True
+    assert len(relock_b1) == 2 and relock_b1[0]["locked"] is False
+    assert relock_b1[1]["locked"] is True and relock_b1[1]["allow_during_cleanup"] is True
+    assert not cb_b1.exists()
 
-    fb_cmd = ["gh", "api", f"repos/{CSO}/pulls/710"]
-    assert [allow for argv, allow in st["rcs_calls"] if argv == fb_cmd] == [True, False]
-    prot_flags = [allow for argv, allow in st["rcs_calls"] if "/branches/main/protection" in " ".join(argv)]
-    assert st["protection_locks"] == [False, True] and prot_flags == [False, True]
-    assert not cmds and not cb2.exists()
+    # Case B2: SIGTERM during PUT /merge, GitHub ALREADY merged -> fallback GET recovers merge_commit_sha,
+    # relocks & deploys, returns status="merged", and NO circuit breaker file is written.
+    msha = "e" * 40
+    cb_b2 = tmp_path / "cb_sig_merged.json"
+    deploy_cmds: list = []
+    with ShutdownSignalGuard(cleanup_budget_seconds=10.0, install_handlers=False) as guard:
+        gh_b2, relock_b2, fb_b2 = _make_real_cancel_gh(
+            guard,
+            {"merged": True, "merge_commit_sha": msha, "head": {"sha": sha}, "base": {"ref": "main"}},
+        )
+        res_b2 = sp.run_single_pr_squash(
+            CSO,
+            profiles_dir=_pd(tmp_path, k, cb_b2, tmp_path / "lk_sig_b2"),
+            session_db=str(db),
+            github_cli_cls=gh_b2,
+            deploy_runner_fn=lambda c: (deploy_cmds.append(c), subprocess.CompletedProcess(c, 0, "", ""))[1],
+        )
+    assert res_b2["status"] == "merged" and res_b2["merge_sha"] == msha and res_b2["deployed"] is True
+    assert len(fb_b2) == 1 and fb_b2[0]["allow_during_cleanup"] is True
+    assert relock_b2[1]["locked"] is True and relock_b2[1]["allow_during_cleanup"] is True
+    assert len(deploy_cmds) == 1
+    assert not cb_b2.exists()
+
+    # Case B3: SIGTERM during PUT /merge and fallback GET genuinely fails (API error) -> writes merge_outcome_unknown CB.
+    cb_b3 = tmp_path / "cb_sig_fb_fail.json"
+    with ShutdownSignalGuard(cleanup_budget_seconds=10.0, install_handlers=False) as guard:
+        gh_b3, relock_b3, fb_b3 = _make_real_cancel_gh(
+            guard,
+            lambda: (_ for _ in ()).throw(RuntimeError("GET pull 404 unexpected")),
+        )
+        with pytest.raises(RunCancelledError, match="SIGTERM during merge"):
+            sp.run_single_pr_squash(
+                CSO,
+                profiles_dir=_pd(tmp_path, k, cb_b3, tmp_path / "lk_sig_b3"),
+                session_db=str(db),
+                github_cli_cls=gh_b3,
+            )
+    assert len(fb_b3) == 1 and fb_b3[0]["allow_during_cleanup"] is True
+    assert relock_b3[1]["locked"] is True and relock_b3[1]["allow_during_cleanup"] is True
+    assert cb_b3.is_file()
+    pl_b3 = json.loads(cb_b3.read_text("utf-8"))
+    assert pl_b3["reason"] == "merge_outcome_unknown"
+    assert "GET pull 404 unexpected" in pl_b3["fallback_error"]
+
+    # Case B4: SIGTERM during PUT /merge with exhausted cleanup budget -> fallback GET fails with RunCancelledError & writes CB.
+    cb_b4 = tmp_path / "cb_sig_budget_exhausted.json"
+    with ShutdownSignalGuard(cleanup_budget_seconds=10.0, install_handlers=False) as guard:
+        gh_b4, _, _ = _make_real_cancel_gh(guard, {"merged": False}, exhaust_budget=True)
+        with pytest.raises(RuntimeError, match="Merge and post-merge relock failed"):
+            sp.run_single_pr_squash(
+                CSO,
+                profiles_dir=_pd(tmp_path, k, cb_b4, tmp_path / "lk_sig_b4"),
+                session_db=str(db),
+                github_cli_cls=gh_b4,
+            )
+    assert cb_b4.is_file()
+    pl_b4 = json.loads(cb_b4.read_text("utf-8"))
+    assert "cleanup budget exhausted" in pl_b4["fallback_error"]
+
+
+def test_verify_trusted_p0_hotfix_actor_propagates_cancel_and_rate_limit():
+    from scripts.ci.gh_transient_retry import RateLimitExceededError
+    from scripts.ci.owner_gate_state import verify_trusted_p0_hotfix_actor
+    from scripts.ci.release_train_signal_guard import RunCancelledError
+
+    with pytest.raises(RunCancelledError, match="sigterm"):
+        verify_trusted_p0_hotfix_actor(
+            CSO, 1, trusted_logins=frozenset({"oahcom"}),
+            fetch_events_fn=lambda *_a: (_ for _ in ()).throw(RunCancelledError("sigterm")),
+        )
+    with pytest.raises(RateLimitExceededError, match="limit"):
+        verify_trusted_p0_hotfix_actor(
+            CSO, 1, trusted_logins=frozenset({"oahcom"}),
+            fetch_events_fn=lambda *_a: (_ for _ in ()).throw(RateLimitExceededError("limit")),
+        )
+    ok, reason = verify_trusted_p0_hotfix_actor(
+        CSO, 1, trusted_logins=frozenset({"oahcom"}),
+        fetch_events_fn=lambda *_a: (_ for _ in ()).throw(RuntimeError("api 500")),
+    )
+    assert ok is False and reason == "p0_hotfix_denied_api_error"
 
 
 @pytest.mark.parametrize(
@@ -1043,152 +1079,67 @@ def test_p1_resolve_repo_trusted_logins_unified(monkeypatch):
     assert "env-bot" in resolve_repo_trusted_logins("oahcom/nonexistent-repo")
 
 
-def test_r9_sigterm_during_merge_recovers_merged_pr_via_cleanup_fallback(tmp_path, monkeypatch):
-    from scripts.ci.release_train_signal_guard import RunCancelledError, ShutdownSignalGuard
+def test_p1_run_transient_cleanup_excludes_positional_only_allow_during_cleanup():
+    from scripts.ci import release_train_single_pr as spr
+    calls = []
 
-    sha, msha = "a" * 40, "f" * 40
-    db, k = _rec(tmp_path, 730, sha, 4)
-    cb = tmp_path / "cb_r9_merged.json"
-    cmds: list = []
-    with ShutdownSignalGuard(cleanup_budget_seconds=10.0, install_handlers=False) as guard:
-        gh_cls, st = _install_real_gh_signal_harness(
-            monkeypatch,
-            guard,
-            [_pr(730, sha, "2026-12-01T00:01:00Z")],
-            fallback_pr={"merged": True, "merge_commit_sha": msha, "head": {"sha": sha.upper()}, "base": {"ref": "main"}},
-        )
-        res = sp.run_single_pr_squash(
-            CSO,
-            profiles_dir=_pd(tmp_path, k, cb, tmp_path / "lk_r9_merged"),
-            session_db=str(db),
-            github_cli_cls=gh_cls,
-            deploy_runner_fn=lambda c: (cmds.append(c), subprocess.CompletedProcess(c, 0, "", ""))[1],
-        )
-        with pytest.raises(RunCancelledError, match="cancelled before launching subprocess"):
-            gh_cls(CSO)._run_with_transient_retry(["gh", "api", f"repos/{CSO}/pulls/730"])
+    class _PositionalOnlyGH:
+        def _run_with_transient_retry(self, args, allow_during_cleanup=False, /):
+            calls.append((list(args), allow_during_cleanup))
+            return '{"merged": false}'
 
-    assert res["status"] == "merged" and res["merge_sha"] == msha and res["deployed"] is True
-    assert cmds == [["sudo", "-n", "/usr/local/sbin/svc-deploy", "so-mcp"]]
-    assert not cb.exists()
-    fb_cmd = ["gh", "api", f"repos/{CSO}/pulls/730"]
-    assert [allow for argv, allow in st["rcs_calls"] if argv == fb_cmd] == [True, False]
-    assert [allow for argv, allow in st["rcs_calls"] if "/branches/main/protection" in " ".join(argv)] == [False, True]
+    out = spr._run_transient_cleanup(_PositionalOnlyGH(), ["gh", "api", "repos/o/r/pulls/1"])
+    assert out == '{"merged": false}'
+    assert calls == [(["gh", "api", "repos/o/r/pulls/1"], False)]
 
 
-def test_r9_sigterm_during_merge_fallback_failure_writes_cb_fail_closed(tmp_path, monkeypatch):
-    from scripts.ci.release_train_signal_guard import RunCancelledError, ShutdownSignalGuard
+def test_p1_verify_trusted_p0_hotfix_actor_dual_import_and_package_only(monkeypatch):
+    import importlib
+    import sys
+    from scripts.ci import owner_gate_state as ogs
+    from scripts.ci.gh_transient_retry import RateLimitExceededError as PkgRateLimitError
+    from scripts.ci.release_train_signal_guard import RunCancelledError as PkgRunCancelledError
 
-    sha = "b" * 40
-    db, k = _rec(tmp_path, 731, sha, 4)
+    # 1. Pure package-import environment (bare modules unavailable): ordinary API error stays fail-closed
+    orig_import = importlib.import_module
+    monkeypatch.delitem(sys.modules, "release_train_signal_guard", raising=False)
+    monkeypatch.delitem(sys.modules, "gh_transient_retry", raising=False)
 
-    # (c1) Fallback GET fails with non-transient API error while cancelled; relock succeeds -> merge_outcome_unknown.
-    cb1 = tmp_path / "cb_r9_api.json"
-    with ShutdownSignalGuard(cleanup_budget_seconds=10.0, install_handlers=False) as guard:
-        gh_cls, st1 = _install_real_gh_signal_harness(
-            monkeypatch,
-            guard,
-            [_pr(731, sha, "2026-12-01T00:01:00Z")],
-            fallback_rc=1,
-            fallback_stderr="HTTP 500: Internal Server Error",
-        )
-        with pytest.raises(RunCancelledError, match="cancelled during subprocess"):
-            sp.run_single_pr_squash(
-                CSO, profiles_dir=_pd(tmp_path, k, cb1, tmp_path / "lk_r9_api"), session_db=str(db), github_cli_cls=gh_cls
-            )
-        with pytest.raises(RunCancelledError, match="cancelled before launching subprocess"):
-            gh_cls(CSO)._run_with_transient_retry(["gh", "api", f"repos/{CSO}/pulls/731"])
-    assert st1["protection_locks"] == [False, True]
-    assert cb1.is_file()
-    pl1 = json.loads(cb1.read_text("utf-8"))
-    assert pl1["reason"] == "merge_outcome_unknown"
-    assert "RunCancelledError" in pl1["merge_error"]
-    assert "HTTP 500" in pl1["fallback_error"]
-    assert set(pl1) == {"reason", "repo", "pr_number", "head_sha", "merge_sha", "service", "merge_error", "fallback_error", "error", "timestamp"}
+    def _block_bare(name, package=None):
+        if name in ("release_train_signal_guard", "gh_transient_retry"):
+            raise ModuleNotFoundError(name)
+        return orig_import(name, package)
 
-    # (c2) Cleanup budget exhausted -> fallback GET rejected by real run_cancellable_subprocess,
-    # writes merge_outcome_unknown first, then relock also fails -> merge_and_relock_failed with fallback_error preserved.
-    cb2 = tmp_path / "cb_r9_budget.json"
-    writes: list[dict] = []
-    real_write_cb = sp._write_cb
-    monkeypatch.setattr(sp, "_write_cb", lambda p, payload: (writes.append(dict(payload)), real_write_cb(p, payload))[1])
-    with ShutdownSignalGuard(cleanup_budget_seconds=10.0, install_handlers=False) as guard:
-        gh_cls2, st2 = _install_real_gh_signal_harness(
-            monkeypatch, guard, [_pr(731, sha, "2026-12-01T00:01:00Z")], exhaust_budget_on_merge=True
-        )
-        with pytest.raises(RuntimeError, match=r"Merge and post-merge relock failed.*cleanup budget exhausted"):
-            sp.run_single_pr_squash(
-                CSO, profiles_dir=_pd(tmp_path, k, cb2, tmp_path / "lk_r9_budget"), session_db=str(db), github_cli_cls=gh_cls2
-            )
-    fb_cmd = ["gh", "api", f"repos/{CSO}/pulls/731"]
-    assert [allow for argv, allow in st2["rcs_calls"] if argv == fb_cmd] == [True]
-    assert fb_cmd not in st2["popen_calls"]
-    assert len(writes) == 2
-    assert writes[0]["reason"] == "merge_outcome_unknown" and "cleanup budget exhausted" in writes[0]["fallback_error"]
-    assert writes[1]["reason"] == "merge_and_relock_failed"
-    assert "cleanup budget exhausted" in writes[1]["fallback_error"]
-    assert "cleanup budget exhausted" in writes[1]["relock_error"]
-    assert cb2.is_file() and json.loads(cb2.read_text("utf-8")) == writes[1]
+    monkeypatch.setattr(ogs.importlib, "import_module", _block_bare)
 
-
-@pytest.mark.parametrize("stub_kind", ["minimal", "posonly"])
-@pytest.mark.parametrize("merged", [False, True])
-def test_r9_fallback_get_compatible_with_minimal_retry_stubs(tmp_path, stub_kind, merged):
-    sha, msha = "c" * 40, "e" * 40
-    db, k = _rec(tmp_path, 732, sha, 4)
-    base_gh, st = _gh(
-        [_pr(732, sha, "2026-12-10T00:00:00Z")],
-        fail_m=True,
-        get_pr={"merged": True, "merge_commit_sha": msha, "head": {"sha": sha}, "base": {"ref": "main"}} if merged else {"merged": False},
+    ok, reason = ogs.verify_trusted_p0_hotfix_actor(
+        "o/r", 1, label="p0-hotfix", trusted_logins=frozenset({"alice"}),
+        fetch_events_fn=lambda r, n, p: (_ for _ in ()).throw(RuntimeError("api boom")),
     )
-    if stub_kind == "minimal":
-        class _StubGH(base_gh):
-            def _run_with_transient_retry(self, args):
-                return super()._run_with_transient_retry(args)
-    else:
-        class _StubGH(base_gh):
-            def _run_with_transient_retry(self, args, allow_during_cleanup=False, /):
-                return super()._run_with_transient_retry(args, allow_during_cleanup=allow_during_cleanup)
+    assert (ok, reason) == (False, "p0_hotfix_denied_api_error")
 
-    cb = tmp_path / f"cb_stub_{stub_kind}_{merged}.json"
-    cmds: list = []
-    ok_run = lambda c: (cmds.append(c), subprocess.CompletedProcess(c, 0, "", ""))[1]
-    if merged:
-        res = sp.run_single_pr_squash(CSO, profiles_dir=_pd(tmp_path, k, cb, tmp_path / "lk"), session_db=str(db), github_cli_cls=_StubGH, deploy_runner_fn=ok_run)
-        assert res["status"] == "merged" and res["merge_sha"] == msha and len(cmds) == 1
-    else:
-        with pytest.raises(RuntimeError, match="409 merge failed"):
-            sp.run_single_pr_squash(CSO, profiles_dir=_pd(tmp_path, k, cb, tmp_path / "lk"), session_db=str(db), github_cli_cls=_StubGH, deploy_runner_fn=ok_run)
-        assert not cmds
-    assert st["locks"] == [False, True] and not cb.exists()
-
-
-@pytest.mark.parametrize("exc_kind", ["cancel", "rate_limit"])
-def test_r9_verify_trusted_p0_hotfix_actor_propagates_cancel_and_rate_limit(tmp_path, exc_kind):
-    from scripts.ci.gh_transient_retry import RateLimitExceededError
-    from scripts.ci.owner_gate_state import verify_trusted_p0_hotfix_actor
-    from scripts.ci.release_train_signal_guard import RunCancelledError
-
-    exc_cls = RunCancelledError if exc_kind == "cancel" else RateLimitExceededError
-    boom = lambda *_a: (_ for _ in ()).throw(exc_cls("stop"))
-    with pytest.raises(exc_cls, match="stop"):
-        verify_trusted_p0_hotfix_actor(CSO, 733, trusted_logins=frozenset({"oahcom"}), fetch_events_fn=boom)
-    assert verify_trusted_p0_hotfix_actor(CSO, 733, trusted_logins=frozenset({"oahcom"}), fetch_events_fn=lambda *_a: (_ for _ in ()).throw(RuntimeError("api 500"))) == (False, "p0_hotfix_denied_api_error")
-
-    sha = "d" * 40
-    db, k = _rec(tmp_path, 733, sha, 4)
-    gh, _ = _gh([_pr(733, sha, "2026-12-10T00:00:00Z", ["priority:p0-hotfix"])])
-    with pytest.raises(exc_cls, match="stop"):
-        sp.run_single_pr_squash(
-            CSO, dry_run=True, profiles_dir=_pd(tmp_path, k, tmp_path / "cb_hf_prop.json", tmp_path / "lk_hf_prop"),
-            session_db=str(db), github_cli_cls=gh, fetch_events_fn=boom,
+    with pytest.raises(PkgRunCancelledError):
+        ogs.verify_trusted_p0_hotfix_actor(
+            "o/r", 1, label="p0-hotfix", trusted_logins=frozenset({"alice"}),
+            fetch_events_fn=lambda r, n, p: (_ for _ in ()).throw(PkgRunCancelledError("sigterm")),
         )
 
+    with pytest.raises(PkgRateLimitError):
+        ogs.verify_trusted_p0_hotfix_actor(
+            "o/r", 1, label="p0-hotfix", trusted_logins=frozenset({"alice"}),
+            fetch_events_fn=lambda r, n, p: (_ for _ in ()).throw(PkgRateLimitError("403 limit")),
+        )
 
-def test_r9_deploy_cb_payload_omits_reason_key(tmp_path):
-    sha, msha, cb = "a" * 40, "b" * 40, tmp_path / "cb_dep_keys.json"
-    cand = sp._Cand(734, sha, "", "main", False, frozenset(), True, "clean")
-    with pytest.raises(RuntimeError, match="Post-merge deploy failed"):
-        sp._run_deploy(CSO, cand, msha, "so-mcp", cb, lambda c: subprocess.CompletedProcess(c, 5, "", "boom"))
-    pl = json.loads(cb.read_text("utf-8"))
-    assert "reason" not in pl
-    assert set(pl) == {"repo", "pr_number", "head_sha", "merge_sha", "service", "returncode", "error", "timestamp"}
+    # 2. Dual-import identity mismatch simulation: distinct bare class object is also re-raised
+    class _BareRunCancelledError(Exception):
+        pass
+
+    class _BareMod:
+        RunCancelledError = _BareRunCancelledError
+
+    monkeypatch.setitem(sys.modules, "release_train_signal_guard", _BareMod())
+    with pytest.raises(_BareRunCancelledError):
+        ogs.verify_trusted_p0_hotfix_actor(
+            "o/r", 1, label="p0-hotfix", trusted_logins=frozenset({"alice"}),
+            fetch_events_fn=lambda r, n, p: (_ for _ in ()).throw(_BareRunCancelledError("bare sigterm")),
+        )

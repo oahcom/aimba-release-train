@@ -12,6 +12,7 @@ import datetime as dt
 import functools
 import hashlib
 import inspect
+import importlib
 import json
 import math
 import os
@@ -319,6 +320,27 @@ def _default_fetch_issue_events_page(repo: str, pr_number: int, page: int) -> li
         raise ValueError("gh api events returned non-list JSON")
     return data
 
+def _control_flow_exception_types() -> Tuple[type[BaseException], ...]:
+    """Collect RunCancelledError/RateLimitExceededError across package and bare imports."""
+    types: List[type[BaseException]] = []
+    for mod_name, attr in (
+        ("scripts.ci.release_train_signal_guard", "RunCancelledError"),
+        ("release_train_signal_guard", "RunCancelledError"),
+        ("scripts.ci.gh_transient_retry", "RateLimitExceededError"),
+        ("gh_transient_retry", "RateLimitExceededError"),
+    ):
+        mod = sys.modules.get(mod_name)
+        if mod is None:
+            try:
+                mod = importlib.import_module(mod_name)
+            except ImportError:
+                continue
+        cls = getattr(mod, attr, None)
+        if isinstance(cls, type) and issubclass(cls, BaseException) and cls not in types:
+            types.append(cls)
+    return tuple(types)
+
+
 def verify_trusted_p0_hotfix_actor(
     repo: str, pr_number: int, *, label: str = P0_HOTFIX_LABEL, trusted_logins: frozenset[str],
     fetch_events_fn: Optional[Callable[..., Any]] = None, max_pages: int = 10,
@@ -340,15 +362,7 @@ def verify_trusted_p0_hotfix_actor(
                 reached_end = True
                 break
     except Exception as exc:
-        try:
-            from scripts.ci.release_train_signal_guard import RunCancelledError
-        except ImportError:
-            from release_train_signal_guard import RunCancelledError  # type: ignore[no-redef]
-        try:
-            from scripts.ci.gh_transient_retry import RateLimitExceededError
-        except ImportError:
-            from gh_transient_retry import RateLimitExceededError  # type: ignore[no-redef]
-        if isinstance(exc, (RunCancelledError, RateLimitExceededError)):
+        if isinstance(exc, _control_flow_exception_types()):
             raise
         return False, "p0_hotfix_denied_api_error"
     if not reached_end:
