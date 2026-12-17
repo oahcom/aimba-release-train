@@ -21,7 +21,7 @@ except ImportError:  # pragma: no cover
     import _release_train_integration_sync as _int_sync  # type: ignore[no-redef]
 
 from release_train_git_utils import merge_tree_conflicts as _merge_tree_conflicts, replay_verified_commits
-from release_train_common import extract_pr_comment_bodies
+from release_train_common import extract_pr_comment_bodies, is_positive_int
 from release_train_evidence import REVIEW_EVIDENCE_RE, iter_review_evidence_markers
 
 _is_strict_int = _int_helpers._is_strict_int
@@ -188,6 +188,9 @@ def _append_blocked_attestors_as_unverified(
     unverified promotion loop; their only promotion path stays the blocked-attestor helper,
     which enforces hard non-convergeable labels. Records already promoted there appear in
     ``verified`` and are not duplicated into the unverified ledger.
+
+    Records are copied, never mutated in place, and every distinct blocked reason for one commit is
+    merged into a single row so no PR number or reason is silently dropped.
     """
     verified_shas = {
         str(rec["commit"].get("sha") or "").strip().lower()
@@ -200,18 +203,33 @@ def _append_blocked_attestors_as_unverified(
         if isinstance(rec.get("commit"), Mapping)
     }
     ledger = list(unverified)
+    merged_by_sha: Dict[str, Dict[str, Any]] = {}
     for record in blocked_attestors:
-        if not isinstance(record, dict):
+        if not isinstance(record, Mapping):
             continue
         commit = record.get("commit")
         sha = str(commit.get("sha") or "").strip().lower() if isinstance(commit, Mapping) else ""
-        if not sha or sha in verified_shas or sha in seen_shas:
+        if not sha or sha in verified_shas:
             continue
-        if not record.get("reason"):
-            record["reason"] = "blocked_attestor:unknown"
-        record["blocked_attestor"] = True
-        seen_shas.add(sha)
-        ledger.append(record)
+        reason = str(record.get("reason") or "blocked_attestor:unknown")
+        merged = merged_by_sha.get(sha)
+        if merged is None and sha in seen_shas:
+            continue
+        if merged is None:
+            merged = dict(record)
+            merged["blocked_attestor"] = True
+            merged["reason"] = reason
+            merged["blocked_attestor_reasons"] = [reason]
+            merged["blocked_attestor_pr_numbers"] = []
+            merged_by_sha[sha] = merged
+            seen_shas.add(sha)
+            ledger.append(merged)
+        elif reason not in merged["blocked_attestor_reasons"]:
+            merged["blocked_attestor_reasons"].append(reason)
+            merged["reason"] = "; ".join(merged["blocked_attestor_reasons"])
+        pr_number = record.get("pr_number")
+        if is_positive_int(pr_number) and pr_number not in merged["blocked_attestor_pr_numbers"]:
+            merged["blocked_attestor_pr_numbers"].append(pr_number)
     return ledger
 
 
@@ -501,6 +519,12 @@ def _audit_single_integrated_commit(
             list_earlier_release_bases=list_earlier_release_bases,
             verify_ancestor_release_base=verify_ancestor_release_base,
         ) is not None:
+            # Structural skip, not a promotion: the commit is a zero-diff bridge merge whose only
+            # content is an earlier release branch's history. It is accounted for in the audit
+            # ledger so pending == verified + unverified, but it can never become verified.
+            record["reason"] = "zero_diff_bridge_parent:structural_skip"
+            record["structural_skip"] = True
+            unverified.append(record)
             return
 
         if _is_clean_main_convergence_merge(
@@ -600,6 +624,7 @@ def audit_integrated_commits(
     main_sha: str | None = None,
     list_earlier_release_bases: Optional[Callable[[], Sequence[str]]] = None,
     tail_commit_shas: Sequence[str] = (),
+    tail_blocked_attestor_ledger: Optional[List[Dict[str, Any]]] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Fail-closed audit of one squash PR per integrated commit.
 
@@ -608,6 +633,10 @@ def audit_integrated_commits(
     optional commit-to-PR reverse lookup must identify exactly one merged PR
     on the audited integration branch. Both paths run the identical
     four-condition provenance contract before review evidence is consulted.
+
+    ``tail_blocked_attestor_ledger`` is an out-parameter for blocked-attestor rows found while
+    scanning ``tail_commit_shas``. Tail commits are not part of this batch, so those rows are
+    reported separately instead of inflating this batch's ``unverified`` ledger.
     """
     verified: List[Dict[str, Any]] = []
     unverified: List[Dict[str, Any]] = []
@@ -689,9 +718,14 @@ def audit_integrated_commits(
                     blocked_attestors=(*blocked_attestors, *tail_blocked),
                     extra_attestor_verified=tail_verified,
                 )
-    unverified = _append_blocked_attestors_as_unverified(
-        verified, unverified, [*blocked_attestors, *tail_blocked],
-    )
+    # Only the audited batch's own blocked attestors belong in this batch's ledger. Tail-scan rows
+    # describe commits outside ``commits``; counting them here would make
+    # len(verified) + len(unverified) exceed the audited commit count.
+    unverified = _append_blocked_attestors_as_unverified(verified, unverified, blocked_attestors)
+    if tail_blocked_attestor_ledger is not None:
+        tail_blocked_attestor_ledger[:] = _append_blocked_attestors_as_unverified(
+            verified, tail_blocked_attestor_ledger, tail_blocked,
+        )
     return verified, unverified
 
 

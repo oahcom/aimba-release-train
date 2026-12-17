@@ -1,7 +1,10 @@
-"""Real-git regression tests for missing-ancestor conflict reconciliation via explicit supersedes."""
+"""Real-git regression tests: missing-ancestor conflicts always eject, supersedes text or not."""
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import io
+import json
 import subprocess
 import tempfile
 import unittest
@@ -72,7 +75,7 @@ def _build_missing_ancestor_history(
 
 
 class MissingAncestorSupersedesReconciliationTests(unittest.TestCase):
-    def test_missing_ancestor_reconciles_to_skipped_empty_when_later_commit_supersedes(self) -> None:
+    def test_missing_ancestor_with_marker_supersedes_still_ejects_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory(prefix="art-ma-sup-skip-") as tmp:
             repo, main_sha = _init_repo(Path(tmp))
             _, a_prime_sha, b_sha, release_sha = _build_missing_ancestor_history(
@@ -98,13 +101,16 @@ class MissingAncestorSupersedesReconciliationTests(unittest.TestCase):
                 reconciled_files=reconciled_files,
             )
 
-            self.assertEqual(status, "skipped_empty")
-            self.assertIsNone(err)
-            self.assertEqual(reconciled_files, {"dep.txt"})
+            self.assertEqual(status, "failed")
+            self.assertIsNotNone(err)
+            assert err is not None
+            self.assertEqual(err["reason"], "cherry_pick_blocked_by_missing_ancestor")
+            self.assertTrue(err.get("transient"))
+            self.assertEqual(reconciled_files, set())
             self.assertEqual(_ok(repo, "rev-parse", "HEAD"), main_sha)
             self.assertEqual(_ok(repo, "status", "--porcelain"), "")
 
-    def test_missing_ancestor_reconciles_to_replayed_when_commit_also_has_clean_file(self) -> None:
+    def test_missing_ancestor_with_trailer_supersedes_ejects_without_partial_replay(self) -> None:
         with tempfile.TemporaryDirectory(prefix="art-ma-sup-replay-") as tmp:
             repo, main_sha = _init_repo(Path(tmp))
             _, a_prime_sha, b_sha, release_sha = _build_missing_ancestor_history(
@@ -124,13 +130,14 @@ class MissingAncestorSupersedesReconciliationTests(unittest.TestCase):
                 reconciled_files=reconciled_files,
             )
 
-            self.assertEqual(status, "replayed")
-            self.assertIsNone(err)
-            self.assertEqual(reconciled_files, {"dep.txt"})
-            self.assertNotEqual(_ok(repo, "rev-parse", "HEAD"), main_sha)
-            self.assertTrue((repo / "clean.txt").exists())
-            self.assertEqual((repo / "clean.txt").read_text(encoding="utf-8"), "clean-change\n")
-            self.assertFalse((repo / "dep.txt").exists())
+            # The clean file in the same commit must not be half-replayed either: eject, don't split.
+            self.assertEqual(status, "failed")
+            self.assertIsNotNone(err)
+            assert err is not None
+            self.assertEqual(err["reason"], "cherry_pick_blocked_by_missing_ancestor")
+            self.assertEqual(reconciled_files, set())
+            self.assertEqual(_ok(repo, "rev-parse", "HEAD"), main_sha)
+            self.assertFalse((repo / "clean.txt").exists())
             self.assertEqual(_ok(repo, "status", "--porcelain"), "")
 
     def test_missing_ancestor_without_supersedes_still_fails_closed(self) -> None:
@@ -272,6 +279,69 @@ class MissingAncestorSupersedesReconciliationTests(unittest.TestCase):
             assert err is not None
             self.assertEqual(err["reason"], "cherry_pick_blocked_by_missing_ancestor")
             self.assertTrue(err.get("transient"))
+            self.assertEqual(_ok(repo, "status", "--porcelain"), "")
+
+    def test_missing_ancestor_with_full_coverage_supersedes_never_reconciles(self) -> None:
+        """Owner re-approval is the only unlock: even a fully covering supersede must eject."""
+        with tempfile.TemporaryDirectory(prefix="art-ma-sup-audit-") as tmp:
+            repo, main_sha = _init_repo(Path(tmp))
+            _, a_prime_sha, b_sha, release_sha = _build_missing_ancestor_history(
+                repo,
+                b_message_template="fix(dep): supersede A' (#7002)\n\nAimba-Supersedes-Commit: {a_prime}",
+            )
+            run_git = lambda args: _run_git(repo, args)
+            _ok(repo, "checkout", "-b", "release-staging/2026-12-16", main_sha)
+            buf = io.StringIO()
+            with contextlib.redirect_stderr(buf):
+                status, err = _replay_one_commit(
+                    {"commit": {"sha": a_prime_sha}, "pr_number": 7001},
+                    run_git,
+                    later_items=[{"commit": {"sha": b_sha}, "pr_number": 7002}],
+                    convergence_ref=release_sha,
+                    reconciled_files=set(),
+                )
+            self.assertEqual(status, "failed")
+            self.assertIsNotNone(err)
+            assert err is not None
+            self.assertEqual(err["reason"], "cherry_pick_blocked_by_missing_ancestor")
+            self.assertTrue(err.get("transient"))
+            self.assertNotIn("missing_ancestor_supersede", buf.getvalue())
+            self.assertEqual(_ok(repo, "rev-parse", "HEAD"), main_sha)
+            self.assertEqual(_ok(repo, "status", "--porcelain"), "")
+
+    def test_missing_ancestor_supersede_without_coverage_still_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="art-ma-sup-partial-") as tmp:
+            repo, main_sha = _init_repo(Path(tmp))
+            _ok(repo, "checkout", "-b", "release/2026-12-16")
+            (repo / "dep.txt").write_text("r0-v1\n", encoding="utf-8")
+            _ok(repo, "add", "dep.txt")
+            _ok(repo, "commit", "-m", "release-only ancestor R0 (#7000)")
+            (repo / "dep.txt").write_text("a-prime-v2\n", encoding="utf-8")
+            _ok(repo, "commit", "-am", "commit A' depending on R0 (#7001)")
+            a_prime_sha = _ok(repo, "rev-parse", "HEAD")
+            (repo / "other.txt").write_text("later\n", encoding="utf-8")
+            _ok(repo, "add", "other.txt")
+            _ok(
+                repo, "commit", "-m",
+                f"fix: supersede A' (#7002)\n\nAimba-Supersedes-Commit: {a_prime_sha}",
+            )
+            b_sha = _ok(repo, "rev-parse", "HEAD")
+            run_git = lambda args: _run_git(repo, args)
+            _ok(repo, "checkout", "-b", "release-staging/2026-12-16", main_sha)
+            buf = io.StringIO()
+            with contextlib.redirect_stderr(buf):
+                status, err = _replay_one_commit(
+                    {"commit": {"sha": a_prime_sha}, "pr_number": 7001},
+                    run_git,
+                    later_items=[{"commit": {"sha": b_sha}, "pr_number": 7002}],
+                    convergence_ref=b_sha,
+                    reconciled_files=set(),
+                )
+            self.assertEqual(status, "failed")
+            self.assertIsNotNone(err)
+            assert err is not None
+            self.assertEqual(err["reason"], "cherry_pick_blocked_by_missing_ancestor")
+            self.assertNotIn("missing_ancestor_supersede", buf.getvalue())
             self.assertEqual(_ok(repo, "status", "--porcelain"), "")
 
 

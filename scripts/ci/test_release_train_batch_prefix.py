@@ -413,13 +413,22 @@ class PrefixBatchPromotionIntegrationTest(unittest.TestCase):
         self.assertNotIn((self.today, True), self.gh.unlocks)
         self.assertEqual(self.gh.protections[-1], (self.today, False))
 
-        # Next run: main is now an ancestor of release HEAD, so the whole descendant branch
-        # (remaining [103, 104, 105] + the convergence merge) is promoted as one DAG-safe unit.
+        # Next run: main is now an ancestor of release HEAD, but the whole descendant branch needs
+        # 3 audited commits (remaining [103, 104, 105]) while --max-commits=2. The cap-exceeding
+        # DAG-safe expansion must fail closed: replay the audited prefix, no bridge, and leave 105
+        # queued instead of silently promoting more commits than the operator allowed.
         target2, prs2, state2 = self._run_audit_batch(target_sha, max_commits=2)
-        self.assertEqual([p.number for p in prs2], [103, 104, 105])
-        self.assertFalse(state2["partial_batch"])
-        self.assertEqual(state2["selected_commits"], 3)
-        self.assertEqual(target2, self._remote_sha(self.today))
+        self.assertEqual([p.number for p in prs2], [103, 104])
+        self.assertTrue(state2["partial_batch"])
+        self.assertEqual(state2["selected_commits"], 2)
+        self.assertEqual(state2["total_pending_commits"], 3)
+        self.assertNotEqual(target2, self._remote_sha(self.today))
+        expansion = state2["cut_expansion"]
+        self.assertFalse(expansion["applied"])
+        self.assertEqual(expansion["reason"], "exceeds_max_commits")
+        self.assertEqual(expansion["required_commits"], 3)
+        self.assertEqual(expansion["effective_max"], 2)
+        self.assertFalse(state2["full_branch_fast_forward"])
 
         # Cross-midnight check: past release date keeps today_branch locked after partial batch.
         after_midnight = datetime(2026, 12, 9, 0, 5, tzinfo=CST)
@@ -429,6 +438,22 @@ class PrefixBatchPromotionIntegrationTest(unittest.TestCase):
             self._write_cp, self._clear_cp, lambda *_a: [], now=after_midnight,
         )
         self.assertEqual(self.gh.protections[-1], (self.today, True))
+
+        # Dropping the cut must not starve the queue: batch 2 promotes 103+104, and the next run
+        # promotes 105 without ever exceeding --max-commits.
+        tx2 = dict(tx, main_before=target_sha, target_sha=target2)
+        run_phase2_promotion(
+            self.gh, str(self.work), tx2, self.lock_path, ("rust-workspace-test",),
+            self._write_cp, self._clear_cp, lambda *_a: [], now=self.same_day_now,
+        )
+        self.assertEqual(self._remote_sha("main"), target2)
+        target3, prs3, state3 = self._run_audit_batch(target2, max_commits=2)
+        self.assertEqual([p.number for p in prs3], [105])
+        self.assertFalse(state3["partial_batch"])
+        self.assertEqual(state3["selected_commits"], 1)
+        # No bridge either: today's tip carries the convergence merge, which is not part of the
+        # audited batch, so 105 is replayed commit-by-commit instead of fast-forwarding to it.
+        self.assertNotEqual(target3, self._remote_sha(self.today))
 
     def test_fake_trailer_with_python_indentation_change_does_not_skip_commit(self) -> None:
         self.git.run("checkout", self.today)

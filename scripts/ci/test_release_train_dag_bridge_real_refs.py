@@ -168,8 +168,9 @@ class RealRefsDagBridgeRegressionTest(unittest.TestCase):
             run_git, main_sha, REL_REF,
             prepared_verified=prepared, commit_shas=pending, commit_shas_count=len(pending),
             already_replayed_shas=already, isolated_unverified=[], unverified_integrated=[],
+            expected_target_sha=run_git(["rev-parse", REL_REF]).stdout.strip(),
         )
-        self.assertEqual(resolved, REL_REF)
+        self.assertEqual(resolved, run_git(["rev-parse", REL_REF]).stdout.strip())
 
         # Fail-closed on real refs: unaudited commit_shas, one remaining isolated item, or a
         # non-descendant target -> None.

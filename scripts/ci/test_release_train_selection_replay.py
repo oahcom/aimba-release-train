@@ -426,7 +426,8 @@ class AuditAndReplayIntegrationBranchBareGitTest(unittest.TestCase):
             run_audit_fn=lambda _s: ([], []), initialize_staging_branch_fn=_capture_init,
             eject_replay_failures_fn=lambda *_a, **_kw: None,
         )
-        self.assertEqual(captured[-1], f"refs/heads/{self.harness.today}")
+        # The bridge target reaches staging as an immutable SHA, never a mutable branch name.
+        self.assertEqual(captured[-1], self.harness.git("rev-parse", f"refs/heads/{self.harness.today}"))
 
         # Positive (partial_batch): uses cut_sha when main_sha is ancestor of cut_sha
         _initialize_and_top_up_staging_branch(

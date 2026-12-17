@@ -247,7 +247,9 @@ def apply_retroactive_pr_attestations(
     )
     remaining: List[Dict[str, Any]] = []
     for rec in unverified:
-        if rec.get("metadata_validation_error"):
+        if rec.get("metadata_validation_error") or rec.get("structural_skip"):
+            # Structural skips (zero-diff bridge parents) are accounting rows only; an attestation
+            # can never promote them into the verified ledger.
             remaining.append(rec)
             continue
         commit = rec.get("commit")

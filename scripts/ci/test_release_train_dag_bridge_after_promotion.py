@@ -150,6 +150,7 @@ class DagBridgeAfterPromotionRealGitTests(unittest.TestCase):
             "already_replayed_shas": self.already,
             "isolated_unverified": self.isolated,
             "unverified_integrated": [],
+            "expected_target_sha": self.repo.git("rev-parse", REL_REF),
         }
         kwargs.update(overrides)
         # Mirrors the production caller: filter once against the prepared batch, then hand the
@@ -181,12 +182,12 @@ class DagBridgeAfterPromotionRealGitTests(unittest.TestCase):
             commit_shas_count=len(self.commit_shas),
             isolated_unverified=remaining, unverified_integrated=[],
         ))
-        self.assertEqual(self._resolve(), REL_REF)
+        self.assertEqual(self._resolve(), self.repo.git("rev-parse", REL_REF))
 
     def test_real_initialize_staging_branch_takes_dag_without_replay(self) -> None:
         all_commits_before = int(self.repo.git("rev-list", "--all", "--count"))
         resolved = self._resolve()
-        self.assertEqual(resolved, REL_REF)
+        self.assertEqual(resolved, self.repo.git("rev-parse", REL_REF))
 
         head, replayed, ejections = initialize_staging_branch(
             "verify-staging", self.main, self.prepared, self.repo.run_git,
@@ -272,7 +273,7 @@ class DagBridgeAfterPromotionRealGitTests(unittest.TestCase):
             isolated_unverified=self.isolated, unverified_integrated=[],
         ))
         # ...and the same set reduced once by the caller bridges.
-        self.assertEqual(self._resolve(), REL_REF)
+        self.assertEqual(self._resolve(), self.repo.git("rev-parse", REL_REF))
 
     def test_filter_remaining_isolated_matches_commit_and_pr_identity(self) -> None:
         """A promoted commit only drops the isolated record of the same (SHA, PR) identity."""
@@ -357,7 +358,8 @@ class DagBridgeAfterPromotionRealGitTests(unittest.TestCase):
         """P1-1: the merge-base guard is unconditional, not short-circuited by an empty prefix."""
         bridge_state: Dict[str, Any] = {}
         self.assertEqual(
-            self._resolve(already_replayed_shas=set(), bridge_state=bridge_state), REL_REF,
+            self._resolve(already_replayed_shas=set(), bridge_state=bridge_state),
+            self.repo.git("rev-parse", REL_REF),
         )
         self.assertIs(bridge_state.get("skipped_bridge"), False)
         self.assertIsNone(bridge_state.get("skip_reason"))
@@ -374,6 +376,7 @@ class DagBridgeAfterPromotionRealGitTests(unittest.TestCase):
             prepared_verified=self.prepared, commit_shas=self.commit_shas,
             commit_shas_count=len(self.commit_shas), already_replayed_shas=set(),
             isolated_unverified=[], unverified_integrated=[], bridge_state=state,
+            expected_target_sha=self.repo.git("rev-parse", REL_REF),
         ))
         self.assertIs(state.get("skipped_bridge"), True)
         self.assertEqual(state.get("skip_reason"), "main_not_ancestor_of_target_ref")
@@ -436,12 +439,12 @@ class DagBridgeAfterPromotionRealGitTests(unittest.TestCase):
         self.assertEqual(state.get("skip_reason"), "main_not_ancestor_of_target_ref")
 
         state = {}
-        self.assertEqual(self._resolve(bridge_state=state), REL_REF)
+        self.assertEqual(self._resolve(bridge_state=state), self.repo.git("rev-parse", REL_REF))
         self.assertIs(state.get("skipped_bridge"), False)
         self.assertIsNone(state.get("skip_reason"))
 
     def test_record_identity_normalizes_non_positive_pr_numbers(self) -> None:
-        """P1: 0/bool/str/float/unhashable PR numbers collapse to None instead of colliding."""
+        """P1-3: only a genuinely absent PR number maps to None; malformed values stay distinct."""
         from scripts.ci._release_train_attested_replay import _record_identity
 
         sha = "a" * 40
@@ -449,11 +452,17 @@ class DagBridgeAfterPromotionRealGitTests(unittest.TestCase):
             _record_identity({"commit": {"sha": sha.upper() + "  "}, "pr_number": 5001}),
             (sha, 5001),
         )
-        for bad in (0, -1, True, False, "5001", 5001.0, [5001], {"number": 5001}, None):
+        self.assertEqual(_record_identity({"commit": {"sha": sha}, "pr_number": None}), (sha, None))
+        # Positive decimal strings normalize onto the same identity as the integer PR number.
+        self.assertEqual(_record_identity({"commit": {"sha": sha}, "pr_number": "5001"}), (sha, 5001))
+        identities = set()
+        for bad in (0, -1, True, False, "", 5001.0, [5001], {"number": 5001}):
             with self.subTest(pr_number=bad):
-                self.assertEqual(
-                    _record_identity({"commit": {"sha": sha}, "pr_number": bad}), (sha, None),
-                )
+                identity = _record_identity({"commit": {"sha": sha}, "pr_number": bad})
+                self.assertNotEqual(identity, (sha, None), "malformed PR number collapsed onto None")
+                self.assertEqual(identity[0], sha)
+                self.assertNotIn(identity, identities, "malformed PR numbers collided")
+                identities.add(identity)
 
     def test_uppercase_whitespace_sha_matches_audited_commit_shas(self) -> None:
         """P1-2: prepared/expected SHAs normalize identically, so case must not force a rewrite."""
@@ -468,8 +477,9 @@ class DagBridgeAfterPromotionRealGitTests(unittest.TestCase):
                 commit_shas=[sha.upper() + "\n" for sha in self.commit_shas],
                 commit_shas_count=len(self.commit_shas), already_replayed_shas=self.already,
                 isolated_unverified=[], unverified_integrated=[], bridge_state=state,
+                expected_target_sha=self.repo.git("rev-parse", REL_REF),
             ),
-            REL_REF,
+            self.repo.git("rev-parse", REL_REF),
         )
         self.assertIs(state.get("skipped_bridge"), False)
 

@@ -1,7 +1,21 @@
 """Conflict reconciliation helpers for Phase 0 release-train commit replay."""
 from __future__ import annotations
 
+import json
+import sys
 from typing import Any, Callable, Mapping, Optional, Sequence, Tuple
+
+
+def emit_conflict_reconciliation_audit(event: str, **fields: Any) -> None:
+    """Structured, append-only audit line for reconciliation decisions (stderr JSON)."""
+    print(
+        json.dumps({"event": event, **fields}, sort_keys=True, default=str),
+        file=sys.stderr,
+    )
+
+
+def _parse_nul_paths(raw: Any) -> set[str]:
+    return {token for token in str(raw or "").split("\0") if token}
 
 
 def _item_commit_sha(item: Mapping[str, Any]) -> str:
@@ -56,36 +70,35 @@ def select_conflict_reconciliation_strategy(
     run_git: Callable[[Sequence[str]], Any],
     reconciled_files: Optional[set[str]],
     *,
-    require_explicit_supersedes: bool = False,
     merge_tree_conflicts_fn: Callable[[str, str, Callable[[Sequence[str]], Any]], Tuple[Optional[bool], list[str]]],
     extract_superseded_refs_fn: Callable[..., Tuple[str, ...]],
     matches_commit_sha_fn: Callable[..., bool],
 ) -> Optional[str]:
     if not unmerged_files:
         return None
-    if convergence_ref:
-        mt_conflict, mt_files = merge_tree_conflicts_fn(convergence_ref, "HEAD", run_git)
-        if mt_conflict is None:
-            return None
-        if unmerged_files & set(mt_files):
-            return None
+    # Every "ours"/"theirs" decision must pass the merge-tree gate; without a convergence ref the
+    # gate cannot run, so fail closed before any supersedes text can short-circuit it.
+    if not convergence_ref:
+        return None
+    mt_conflict, mt_files = merge_tree_conflicts_fn(convergence_ref, "HEAD", run_git)
+    if mt_conflict is None:
+        return None
+    if unmerged_files & set(mt_files):
+        return None
     known_shas = [
         s for s in (sha, convergence_ref or "", *(_item_commit_sha(later) or "" for later in later_items)) if s
     ]
-    if any(
-        matches_commit_sha_fn(
+    matching_later = next((
+        later for later in later_items
+        if matches_commit_sha_fn(
             sha,
             extract_superseded_refs_fn(later, run_git=run_git),
             run_git=run_git,
             known_shas=known_shas,
         )
-        for later in later_items
-    ):
+    ), None)
+    if matching_later is not None:
         return "ours"
-    if require_explicit_supersedes:
-        return None
-    if not convergence_ref:
-        return None
     if reconciled_files and unmerged_files <= reconciled_files:
         return "theirs"
     later_changed = _collect_later_changed_files(later_items, run_git)
@@ -120,20 +133,32 @@ def apply_conflict_reconciliation(
         # Only paths the cherry-pick actually staged get reverted here. Recording a no-op strip as
         # "reconciled" would arm the later `unmerged_files <= reconciled_files` -> "theirs" rule for
         # a path this commit never touched, so a later conflict on it would be resolved blind.
-        staged_proc = run_git(["diff", "--cached", "--name-only"])
-        staged_now = (
-            {ln.strip() for ln in str(getattr(staged_proc, "stdout", "") or "").splitlines() if ln.strip()}
-            if getattr(staged_proc, "returncode", 1) == 0
-            else set()
-        )
-        truly_stripped = staged_now & set(strip_staged_paths)
-        if not _restore_paths_from_ref("HEAD", sorted(strip_staged_paths), run_git):
+        staged_proc = run_git(["-c", "core.quotepath=false", "diff", "--cached", "--name-only", "-z"])
+        if getattr(staged_proc, "returncode", 1) != 0:
+            # Fail-Closed: an unreadable staged set must not silently strip and under-report.
             return None
-        if reconciled_files is not None:
-            reconciled_files.update(truly_stripped)
+        staged_now = _parse_nul_paths(getattr(staged_proc, "stdout", ""))
+        truly_stripped = staged_now & set(strip_staged_paths)
+        if truly_stripped:
+            if not _restore_paths_from_ref("HEAD", sorted(truly_stripped), run_git):
+                return None
+            if reconciled_files is not None:
+                reconciled_files.update(truly_stripped)
+            emit_conflict_reconciliation_audit(
+                "conflict_reconciliation_strip",
+                commit_sha=sha,
+                strategy=strategy,
+                stripped_paths=sorted(truly_stripped),
+            )
     cached = run_git(["diff", "--cached", "--quiet"])
     if getattr(cached, "returncode", 1) == 0:
         skip = run_git(["cherry-pick", "--skip"])
+        if getattr(skip, "returncode", 1) == 0:
+            emit_conflict_reconciliation_audit(
+                "replay_skipped_empty",
+                commit_sha=sha,
+                reason="reconciliation_empty",
+            )
         return "skipped_empty" if getattr(skip, "returncode", 1) == 0 else None
     if getattr(cached, "returncode", 1) == 1:
         if (
@@ -142,11 +167,9 @@ def apply_conflict_reconciliation(
             and later_items
             and ours_staged_candidates_out is not None
         ):
-            staged_proc = run_git(["diff", "--cached", "--name-only"])
+            staged_proc = run_git(["-c", "core.quotepath=false", "diff", "--cached", "--name-only", "-z"])
             if getattr(staged_proc, "returncode", 1) == 0:
-                staged_files = {
-                    ln.strip() for ln in str(getattr(staged_proc, "stdout", "") or "").splitlines() if ln.strip()
-                }
+                staged_files = _parse_nul_paths(getattr(staged_proc, "stdout", ""))
                 if staged_files:
                     later_changed = _collect_later_changed_files(later_items, run_git)
                     ours_staged_candidates_out.update(staged_files & later_changed)

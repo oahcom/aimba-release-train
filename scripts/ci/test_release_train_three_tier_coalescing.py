@@ -175,7 +175,13 @@ class Tier1IssueCoalescingTests(unittest.TestCase):
                 verified, lambda args: _run_git(repo, args), convergence_ref=c_sha
             )
             self.assertEqual([r["pr_number"] for r in replayed], [913])
-            self.assertEqual({e["number"] for e in ejected}, {911, 914})
+            # 912's parent is 911, which the failed issue bundle rolled back, so 912 is now a
+            # missing-ancestor conflict. Supersedes text no longer reconciles it (fail-closed).
+            self.assertEqual({e["number"] for e in ejected}, {911, 912, 914})
+            self.assertEqual(
+                [e["reason"] for e in ejected if e["number"] == 912],
+                ["cherry_pick_blocked_by_missing_ancestor"],
+            )
             self.assertEqual((repo / "shared.txt").read_text(encoding="utf-8"), "c-final\n")
 
     def test_rollback_clears_reconciled_files_from_failed_bundle(self) -> None:
@@ -376,7 +382,7 @@ class Tier2PrPatchSquashTests(unittest.TestCase):
 
 
 class Tier3SupersedesAndAttestationTests(unittest.TestCase):
-    def test_real_supersedes_commit_trailer_without_aimba_prefix_with_verified_evidence_reconciles(self) -> None:
+    def test_missing_ancestor_with_verified_supersedes_trailer_still_ejects(self) -> None:
         with tempfile.TemporaryDirectory(prefix="art-t3-real-") as tmp:
             repo, main_sha = _init_repo(Path(tmp))
             _ok(repo, "checkout", "-b", "release/2026-12-16")
@@ -399,8 +405,11 @@ class Tier3SupersedesAndAttestationTests(unittest.TestCase):
                 later_items=[{"commit": {"sha": b_sha}, "pr_number": 7002, "pr_meta": {"number": 7002, "headRefOid": b_sha}, "review_evidence": {"verified_head_sha": b_sha, "verified_via": "ci_gate"}}],
                 convergence_ref=b_sha,
             )
-            self.assertEqual(status, "skipped_empty")
-            self.assertIsNone(err)
+            self.assertEqual(status, "failed")
+            self.assertIsNotNone(err)
+            assert err is not None
+            self.assertEqual(err["reason"], "cherry_pick_blocked_by_missing_ancestor")
+            self.assertTrue(err.get("transient"))
 
     def test_real_supersedes_commit_trailer_without_aimba_prefix_without_verified_evidence_refuses_reconcile(self) -> None:
         with tempfile.TemporaryDirectory(prefix="art-t3-real-neg-") as tmp:
@@ -586,6 +595,69 @@ class Tier3SupersedesAndAttestationTests(unittest.TestCase):
             (target,),
         )
 
+    def test_verified_pr_body_unprefixed_supersedes_requires_non_retroactive_evidence(self) -> None:
+        target = "a" * 40
+        head = "b" * 40
+        body = f"fix: claim supersede\n\nSupersedes-Commit: {target}"
+        digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
+        base_item = {
+            "commit": {"sha": head, "message": "fix: claim supersede"},
+            "pr_number": 7301,
+            "pr_meta": {"number": 7301, "headRefOid": head, "body": body},
+        }
+        # A retroactively attested PR body may not smuggle in an unprefixed trailer.
+        self.assertEqual(
+            rtgu._extract_superseded_commit_refs({
+                **base_item,
+                "review_evidence": {
+                    "verified_pr_body_sha256": digest,
+                    "verified_head_sha": head,
+                    "verified_via": "retroactive_attestation",
+                },
+            }),
+            (),
+        )
+        # The same body is authoritative when the evidence is non-retroactive.
+        self.assertEqual(
+            rtgu._extract_superseded_commit_refs({
+                **base_item,
+                "review_evidence": {
+                    "verified_pr_body_sha256": digest,
+                    "verified_head_sha": head,
+                    "verified_via": "ci_gate",
+                },
+            }),
+            (target,),
+        )
+        # Retroactive attestation never yields supersedes refs, marker or not.
+        marker_body = f"fix\n\n<!-- aimba-supersedes-commit: {target} -->"
+        marker_digest = hashlib.sha256(marker_body.encode("utf-8")).hexdigest()
+        self.assertEqual(
+            rtgu._extract_superseded_commit_refs({
+                **base_item,
+                "pr_meta": {"number": 7301, "headRefOid": head, "body": marker_body},
+                "review_evidence": {
+                    "verified_pr_body_sha256": marker_digest,
+                    "verified_head_sha": head,
+                    "verified_via": "retroactive_attestation",
+                },
+            }),
+            (),
+        )
+        # The explicit marker is authoritative with non-retroactive evidence.
+        self.assertEqual(
+            rtgu._extract_superseded_commit_refs({
+                **base_item,
+                "pr_meta": {"number": 7301, "headRefOid": head, "body": marker_body},
+                "review_evidence": {
+                    "verified_pr_body_sha256": marker_digest,
+                    "verified_head_sha": head,
+                    "verified_via": "ci_gate",
+                },
+            }),
+            (target,),
+        )
+
 
 
 class EndToEndP0RegressionTests(unittest.TestCase):
@@ -718,7 +790,8 @@ class EndToEndP0RegressionTests(unittest.TestCase):
                 eject_replay_failures_fn=lambda *_a, **_kw: None,
                 remaining_isolated_out=remaining_isolated, bridge_state=bridge_state,
             )
-            self.assertEqual(captured["integration_ref"], fixture["target_ref"])
+            # The bridge target reaches staging as an immutable commit SHA, not the branch name.
+            self.assertEqual(captured["integration_ref"], _ok(repo, "rev-parse", fixture["target_ref"]))
             self.assertEqual(captured["verified"], [a_sha, b_sha])
             self.assertFalse(captured["has_unverified"])
             self.assertEqual(remaining_isolated, [])

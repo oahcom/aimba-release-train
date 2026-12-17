@@ -398,7 +398,10 @@ def _extract_superseded_commit_refs(
                 refs.append(token)
     verified_body = _extract_verified_pr_body(item, item_sha)
     if verified_body:
-        for pattern in (_SUPERSEDES_COMMIT_MARKER_RE, _SUPERSEDES_COMMIT_TRAILER_RE):
+        body_patterns: List[Any] = [_SUPERSEDES_COMMIT_MARKER_RE, _AIMBA_SUPERSEDES_COMMIT_TRAILER_RE]
+        if _has_verifiable_non_retroactive_evidence(item, item_sha):
+            body_patterns.append(_UNPREFIXED_SUPERSEDES_COMMIT_TRAILER_RE)
+        for pattern in body_patterns:
             for match in pattern.findall(verified_body):
                 for token in _HEX_PREFIX_RE.findall(match.lower()):
                     refs.append(token)
@@ -434,5 +437,4 @@ def _matches_commit_sha(
                 continue
         return True
     return False
-
 

@@ -47,25 +47,41 @@ def _commit_sha_of(item: Any) -> str:
     return ""
 
 
-def _record_identity(item: Any) -> Tuple[str, Optional[int]]:
-    """(commit SHA, PR number) identity of a replay/isolated record.
+def _pr_identity(value: Any) -> Any:
+    """Canonical, hashable PR identity. ``None`` means only "no PR number was recorded".
 
-    A SHA alone is not an identity: the same commit promoted for one PR must not drop an isolated
-    record belonging to a different PR (that would hide the other PR's audit failure). Only strict
-    positive integers are PR numbers; 0, bools, strings and unhashable values collapse to None so
-    ``False == 0`` style collisions and ``set`` hashing failures cannot happen.
+    Positive integers and their decimal string form normalize to the same int (``"456"`` -> 456).
+    Every other non-empty value (0, bools, "", lists, dicts, ...) keeps a distinct sentinel
+    identity: it must never collapse onto the bare-commit ``None`` and silently drop an unrelated
+    isolated/ejected record that shares the commit SHA.
     """
+    if value is None:
+        return None
+    if is_positive_int(value):
+        return value
+    if isinstance(value, str):
+        text = value.strip()
+        if text.isascii() and text.isdigit() and int(text) > 0:
+            return int(text)
+    return ("malformed", repr(value))
+
+
+def _record_identity(item: Any) -> Tuple[str, Any]:
+    """(commit SHA, PR identity) identity of a replay/isolated record."""
     sha = _commit_sha_of(item)
     pr_number = item.get("pr_number") if isinstance(item, Mapping) else None
-    return (sha, pr_number if is_positive_int(pr_number) else None)
+    return (sha, _pr_identity(pr_number))
 
 
-def _ejected_identity(item: Any) -> Tuple[str, Optional[int]]:
+def _ejected_identity(item: Any) -> Tuple[str, Any]:
     """Identity of an ejection entry, which stores its PR number under ``number``."""
     if not isinstance(item, Mapping):
         return ("", None)
     number = item.get("number")
-    return (_normalize_sha(item.get("commit")), number if is_positive_int(number) else None)
+    if isinstance(number, int) and not isinstance(number, bool) and number == 0:
+        # The ejection ledger writes 0 for "no PR number" (PR numbers are strictly positive).
+        number = None
+    return (_normalize_sha(item.get("commit")), _pr_identity(number))
 
 
 def _sha_order(raw_commit_shas: Sequence[str]) -> Dict[str, int]:
@@ -101,6 +117,21 @@ def split_blocked_attestor_ledger(unverified: Sequence[Any]) -> Tuple[List[Any],
     return rest, ledger
 
 
+def split_structural_skips(unverified: Sequence[Any]) -> Tuple[List[Any], List[Any]]:
+    """Split (actionable_unverified, structural_skip_ledger).
+
+    Structural skips (zero-diff bridge parents) are explainable accounting rows only. They must
+    not reach unverified isolation/ejection, which would turn a non-PR merge commit into a fresh
+    audit failure or block the release train.
+    """
+    ledger = [rec for rec in unverified if isinstance(rec, dict) and rec.get("structural_skip")]
+    rest = [
+        rec for rec in unverified
+        if not (isinstance(rec, dict) and rec.get("structural_skip"))
+    ]
+    return rest, ledger
+
+
 def _append_verified_via(record: Dict[str, Any], method: str) -> None:
     """Preserve every independent verification path without duplicates."""
     raw = record.get("verified_via")
@@ -117,6 +148,7 @@ def _scan_tail_verified(
     raw_commit_shas: Sequence[str],
     already_replayed_shas: set[str],
     run_audit_fn: Callable[[Sequence[str]], Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]],
+    blocked_attestor_ledger: Sequence[Any] = (),
 ) -> List[Dict[str, Any]]:
     in_batch_prs = {
         int(item["pr_number"])
@@ -133,6 +165,9 @@ def _scan_tail_verified(
         {_commit_sha_of(item) for item in verified_integrated}
         | {_commit_sha_of(item) for item in isolated_unverified}
         | {_normalize_sha(sha) for sha in already_replayed_shas}
+        # Blocked-attestor rows were already audited and are accounted for in this batch's
+        # ledger; re-feeding them as tail shas would only trigger a redundant re-audit.
+        | {_commit_sha_of(item) for item in blocked_attestor_ledger}
     )
     tail_shas = [sha for sha in raw_commit_shas if _normalize_sha(sha) not in seen_shas]
     if not tail_shas:
@@ -229,10 +264,12 @@ def prepare_staging_attested_batch(
     batch_state: Optional[Dict[str, Any]],
     isolated_unverified: Sequence[Dict[str, Any]] = (),
     repo_dir: Optional[str] = None,
+    blocked_attestor_ledger: Sequence[Any] = (),
 ) -> List[Dict[str, Any]]:
     """Bundle (A, B) attested pairs (scanning tail commits if needed) and prevent 0s spin-loops."""
     extra_verified = _scan_tail_verified(
         verified_integrated, isolated_unverified, raw_commit_shas, already_replayed_shas, run_audit_fn,
+        blocked_attestor_ledger=blocked_attestor_ledger,
     )
     promoted_verified = _promote_isolated_attested_ancestors(
         verified_integrated, extra_verified, isolated_unverified, raw_commit_shas, ejected, repo_dir,
@@ -358,6 +395,7 @@ def resolve_staging_integration_ref(
     isolated_unverified: Sequence[Any],
     unverified_integrated: Sequence[Any],
     bridge_state: Optional[Dict[str, Any]] = None,
+    expected_target_sha: Optional[str] = None,
 ) -> Optional[str]:
     """Return target_ref for fast-forward staging init only when prepared SHA sequence matches audited commit_shas.
 
@@ -372,6 +410,11 @@ def resolve_staging_integration_ref(
     reduced by ``filter_remaining_isolated`` against ``prepared_verified``. This function deliberately
     does not filter a second time, so the bridge decision and the caller's ``has_unverified`` staging
     flag are derived from that one filtering step and cannot disagree.
+
+    The target ref is resolved once to an immutable commit SHA, which must equal the audited tip:
+    ``expected_target_sha`` when the caller knows it (the last commit of the audited first-parent
+    list), otherwise the last audited batch commit. A ref that moved after the audit therefore
+    cannot bridge, and the returned ref is always that immutable SHA.
     """
     if commit_shas is None:
         _record_bridge_decision(bridge_state, "missing_audited_commit_shas")
@@ -384,11 +427,26 @@ def resolve_staging_integration_ref(
         or len(prepared_shas) != effective_count
         or any(not sha for sha in prepared_shas)
     )
-    ancestor_ok = _main_is_ancestor_of_target(run_git, main_sha, target_ref)
+    # The target ref is resolved once to an immutable commit SHA and must equal the audited tip.
+    # A branch ref that moved after the audit resolves to a new, unaudited tip and is refused.
+    target_sha = ""
+    if target_ref:
+        resolved = run_git(["rev-parse", "--verify", "--quiet", f"{target_ref}^{{commit}}"])
+        if getattr(resolved, "returncode", 1) == 0:
+            target_sha = _normalize_sha(getattr(resolved, "stdout", ""))
+    if expected_target_sha is not None:
+        expected_target = _normalize_sha(expected_target_sha)
+        target_is_audited = bool(target_sha) and bool(expected_target) and target_sha == expected_target
+    else:
+        # Direct callers without an audited-tip snapshot: accept only commits this audit
+        # accounted for (the batch itself or an already-replayed commit).
+        accounted = set(expected_shas) | {_normalize_sha(sha) for sha in already_replayed_shas}
+        target_is_audited = bool(target_sha) and target_sha in accounted
+    ancestor_ok = _main_is_ancestor_of_target(run_git, main_sha, target_sha or None)
     can_bridge_replayed = _can_bridge_already_replayed_commits(
         run_git,
         main_sha,
-        target_ref,
+        target_sha or None,
         already_replayed_shas=already_replayed_shas,
         verified_count=len(prepared_verified),
         commit_shas_count=effective_count,
@@ -401,6 +459,10 @@ def resolve_staging_integration_ref(
         skip_reason = "batch_rewritten"
     elif not target_ref or len(prepared_verified) <= 0 or effective_count <= 0:
         skip_reason = "invalid_bridge_inputs"
+    elif not target_sha:
+        skip_reason = "target_ref_unresolvable"
+    elif not target_is_audited:
+        skip_reason = "target_ref_moved"
     elif isolated_unverified or unverified_integrated:
         skip_reason = "unverified_commits_present"
     elif not ancestor_ok:
@@ -410,7 +472,7 @@ def resolve_staging_integration_ref(
     else:
         skip_reason = None
     _record_bridge_decision(bridge_state, skip_reason)
-    return None if skip_reason else target_ref
+    return None if skip_reason else target_sha
 
 
 def _record_bridge_decision(bridge_state: Optional[Dict[str, Any]], skip_reason: Optional[str]) -> None:

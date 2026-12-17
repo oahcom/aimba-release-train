@@ -25,6 +25,7 @@ try:
         resolve_staging_integration_ref,
         rollback_unpaired_replayed_commits,
         split_blocked_attestor_ledger,
+        split_structural_skips,
     )
 except ImportError:  # pragma: no cover
     from release_train_common import is_positive_int  # type: ignore[no-redef]
@@ -35,6 +36,7 @@ except ImportError:  # pragma: no cover
         resolve_staging_integration_ref,
         rollback_unpaired_replayed_commits,
         split_blocked_attestor_ledger,
+        split_structural_skips,
     )
 
 
@@ -531,6 +533,42 @@ def _audit_with_isolation_slot_budget(
 
     partial_batch = len(commit_shas) < len(pending)
     cut_sha = commit_shas[-1] if partial_batch else None
+    if cut_sha and not _git_is_ancestor(tmpdir, main_sha, cut_sha):
+        # P1-F: every non-empty cut must be a main descendant before it can reach the staging
+        # bridge, regardless of bridge_expanded. Try the DAG-safe expansion; if it cannot fit the
+        # batch cap, drop the cut (partial_batch=True => no bridge) instead of silently exceeding it.
+        selected_before = len(commit_shas)
+        expanded_shas = [
+            sha for sha in raw_commit_shas
+            if sha not in already_replayed_shas and not is_bridge(sha)
+        ]
+        exceeds_cap = effective_max > 0 and len(expanded_shas) > effective_max
+        if batch_state is not None:
+            batch_state["cut_expansion"] = {
+                "applied": bool(expanded_shas) and not exceeds_cap,
+                "reason": (
+                    "no_dag_safe_expansion" if not expanded_shas
+                    else ("exceeds_max_commits" if exceeds_cap else None)
+                ),
+                "selected_before": selected_before,
+                "selected_after": len(expanded_shas) if (expanded_shas and not exceeds_cap) else selected_before,
+                "required_commits": len(expanded_shas),
+                "effective_max": effective_max,
+            }
+        if expanded_shas and not exceeds_cap:
+            verified, unverified = _invoke_run_audit_with_tail(
+                run_audit_fn, expanded_shas, pending[len(expanded_shas):] if len(expanded_shas) < len(pending) else (),
+            )
+            commit_shas = list(expanded_shas)
+            partial_batch = False
+            cut_sha = None
+            if batch_state is not None:
+                batch_state["full_branch_fast_forward"] = True
+        else:
+            cut_sha = None
+            partial_batch = True
+            if batch_state is not None:
+                batch_state["full_branch_fast_forward"] = False
     if cut_sha and not bridge_expanded:
         _verify_partial_batch_boundary(
             gh, tmpdir, main_sha, cut_sha, raw_commit_shas, commit_shas, already_replayed_shas,

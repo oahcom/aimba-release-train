@@ -60,6 +60,7 @@ try:
         _path_exists_in_ref,
         _restore_paths_from_ref,
         apply_conflict_reconciliation,
+        emit_conflict_reconciliation_audit,
         select_conflict_reconciliation_strategy,
     )
 except ImportError:  # pragma: no cover
@@ -69,6 +70,7 @@ except ImportError:  # pragma: no cover
         _path_exists_in_ref,
         _restore_paths_from_ref,
         apply_conflict_reconciliation,
+        emit_conflict_reconciliation_audit,
         select_conflict_reconciliation_strategy,
     )
 _THREAD_HELD_REPO_LOCKS = threading.local()
@@ -467,12 +469,9 @@ def _select_conflict_reconciliation_strategy(
     convergence_ref: Optional[str],
     run_git: Callable[[Sequence[str]], Any],
     reconciled_files: Optional[set[str]],
-    *,
-    require_explicit_supersedes: bool = False,
 ) -> Optional[str]:
     return select_conflict_reconciliation_strategy(
         sha, unmerged_files, later_items, convergence_ref, run_git, reconciled_files,
-        require_explicit_supersedes=require_explicit_supersedes,
         merge_tree_conflicts_fn=merge_tree_conflicts,
         extract_superseded_refs_fn=_extract_superseded_commit_refs,
         matches_commit_sha_fn=_matches_commit_sha,
@@ -494,13 +493,13 @@ def _try_reconcile_cherry_pick_conflict(
     strip_staged_paths: Optional[set[str]] = None,
     ours_staged_candidates_out: Optional[set[str]] = None,
 ) -> Optional[str]:
-    """Reconcile a cherry-pick conflict; missing-ancestor conflicts require explicit supersedes -> 'ours'."""
-    # When missing_ancestor is True, only allow reconciliation when a later
-    # verified patch PR explicitly declares aimba-supersedes-commit pointing to
-    # this commit (strategy == "ours"). Because that later patch PR already
-    # passed verify_review_evidence and supersedes this commit's changes,
-    # taking "ours" (skipping the superseded hunks) yields the same final tree
-    # as replaying them without weakening review evidence strength.
+    """Reconcile a plain cherry-pick conflict; missing-ancestor conflicts are never reconciled."""
+    # A missing-ancestor conflict means this commit depends on a release-only ancestor that is not
+    # on main; dropping its hunks from supersedes text would silently lose a reviewed change, so it
+    # is never reconciled here. The commit is ejected as transient and an owner re-approval is the
+    # only unlock.
+    if missing_ancestor:
+        return None
     strategy = _select_conflict_reconciliation_strategy(
         sha,
         unmerged_files,
@@ -508,9 +507,8 @@ def _try_reconcile_cherry_pick_conflict(
         convergence_ref,
         run_git,
         reconciled_files,
-        require_explicit_supersedes=missing_ancestor,
     )
-    if strategy is None or (missing_ancestor and strategy != "ours"):
+    if strategy is None:
         return None
     reconciled_status = _apply_conflict_reconciliation(
         sha,
@@ -557,6 +555,9 @@ def _replay_one_commit(
     if getattr(proc, "returncode", 1) == 0:
         cur_head = _read_head_hex40(run_git)
         if prev_head and cur_head and cur_head == prev_head:
+            emit_conflict_reconciliation_audit(
+                "replay_skipped_empty", commit_sha=sha, reason="head_unchanged",
+            )
             return "skipped_empty", None
         return "replayed", None
     unmerged = run_git(["diff", "--name-only", "--diff-filter=U"])
@@ -570,6 +571,9 @@ def _replay_one_commit(
     if unmerged_ok and not unmerged_files and getattr(cached, "returncode", 1) == 0:
         skip = run_git(["cherry-pick", "--skip"])
         if getattr(skip, "returncode", 1) == 0:
+            emit_conflict_reconciliation_audit(
+                "replay_skipped_empty", commit_sha=sha, reason="cherry_pick_skip_clean",
+            )
             return "skipped_empty", None
     missing_ancestor = (
         _is_missing_ancestor_cherry_pick_conflict(sha, run_git, unmerged_files=unmerged_files)
@@ -638,7 +642,7 @@ def _replay_commit_into(
     strip_staged_paths: Optional[set[str]] = None,
     ours_staged_candidates: Optional[Dict[str, set[str]]] = None,
     replayed_ancestors: Optional[set[str]] = None,
-) -> None:
+) -> Optional[str]:
     """Replay one item and append to target_list only when HEAD actually advances."""
     prev_head = _read_head_hex40(run_git)
     status, err = _replay_one_commit(
@@ -660,9 +664,11 @@ def _replay_commit_into(
             rec["replayed_sha"] = cur_sha
         target_list.append(rec)
         if replayed_ancestors is not None:
-            replayed_ancestors.add(_item_commit_sha(item))
+            replayed_ancestors.add(_item_commit_sha(item).lower())
     elif status == "skipped_empty":
-        return
+        if replayed_ancestors is not None:
+            replayed_ancestors.add(_item_commit_sha(item).lower())
+        return status
     elif err is not None:
         attested_by_pr = item.get("attested_by_pr")
         if (
@@ -670,6 +676,7 @@ def _replay_commit_into(
         ):
             err = {**err, "attested_by_pr": attested_by_pr}
         ejected.append(err)
+    return status
 
 
 def _init_convergence_baseline(
@@ -750,15 +757,8 @@ def _isolate_convergence_conflicts(
         _item_commit_sha(v): verified[i + 1 :] for i, v in enumerate(verified) if _item_commit_sha(v)
     }
     replay_reconciled: set[str] = set()
-    for item in keep_items:
-        sha = _item_commit_sha(item)
-        _replay_commit_into(
-            item, run_git, surviving, ejected,
-            later_items=later_by_sha.get(sha, ()),
-            convergence_ref=convergence_ref if strip_paths_by_sha else None,
-            reconciled_files=replay_reconciled if strip_paths_by_sha else None,
-            strip_staged_paths=strip_paths_by_sha.get(sha),
-        )
+    retry_items: List[Dict[str, Any]] = []
+    blocked_shas: set[str] = set()
     if strip_paths_by_sha:
         # Pass 1 rejected some commits as transiently blocked by a missing ancestor that has just
         # been stripped; the blocking base changed, so give exactly those commits one retry.
@@ -780,16 +780,25 @@ def _isolate_convergence_conflicts(
                     and str(entry.get("commit") or "").strip() in blocked_shas
                 )
             ]
-            ancestors = set(replayed_shas)
-            for item in retry_items:
-                _replay_commit_into(
-                    item, run_git, surviving, ejected,
-                    later_items=later_by_sha.get(_item_commit_sha(item), ()),
-                    convergence_ref=convergence_ref,
-                    reconciled_files=replay_reconciled,
-                    ours_staged_candidates=ours_staged_candidates,
-                    replayed_ancestors=ancestors,
-                )
+    # Pass 2 runs keep_items and retry_items in the original verified order. Ancestors only contain
+    # commits that actually survived (or were skipped_empty) in this pass, so a retry whose parent
+    # was isolated as conflicting/failed cannot borrow a stale Pass 1 SHA and bypass the guard.
+    replay_ancestors: set[str] = set()
+    pass2_shas = {_item_commit_sha(item) for item in keep_items} | blocked_shas
+    for item in verified:
+        sha = _item_commit_sha(item)
+        if sha not in pass2_shas:
+            continue
+        is_retry = sha in blocked_shas
+        _replay_commit_into(
+            item, run_git, surviving, ejected,
+            later_items=later_by_sha.get(sha, ()),
+            convergence_ref=convergence_ref if (is_retry or strip_paths_by_sha) else None,
+            reconciled_files=replay_reconciled if (is_retry or strip_paths_by_sha) else None,
+            strip_staged_paths=None if is_retry else strip_paths_by_sha.get(sha),
+            ours_staged_candidates=ours_staged_candidates if is_retry else None,
+            replayed_ancestors=replay_ancestors,
+        )
     if surviving:
         still_conflict, still_files = merge_tree_conflicts(convergence_ref, "HEAD", run_git)
         still_new = [f for f in still_files if f not in base_conflict_set]
