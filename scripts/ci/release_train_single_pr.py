@@ -4,6 +4,7 @@ from __future__ import annotations
 import dataclasses
 import contextlib
 import fcntl
+import inspect
 import json
 import os
 import re
@@ -413,6 +414,42 @@ def _check_gates(
     return True, "ok"
 
 
+def _run_transient_cleanup(gh: Any, args: list[str]) -> str:
+    try:
+        params = inspect.signature(gh._run_with_transient_retry).parameters
+    except (TypeError, ValueError):
+        params = {}
+    if "allow_during_cleanup" in params or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    ):
+        return gh._run_with_transient_retry(args, allow_during_cleanup=True)
+    return gh._run_with_transient_retry(args)
+
+
+def _build_cb_payload(
+    repo: str, pr: _Cand, merge_sha: str, service: Optional[str], error: str,
+    *,
+    reason: Optional[str] = None,
+    merge_exc: Optional[Exception] = None,
+    fallback_exc: Optional[Exception] = None,
+    relock_exc: Optional[Exception] = None,
+    deploy_exc: Optional[Exception] = None,
+    returncode: Optional[int] = None,
+) -> Dict[str, Any]:
+    payload: Dict[str, Any] = {}
+    if reason is not None:
+        payload["reason"] = reason
+    payload.update({"repo": repo, "pr_number": pr.number, "head_sha": pr.head_sha, "merge_sha": merge_sha, "service": service})
+    if returncode is not None:
+        payload["returncode"] = returncode
+    for k, ex in (("relock_error", relock_exc), ("deploy_error", deploy_exc), ("merge_error", merge_exc), ("fallback_error", fallback_exc)):
+        if ex is not None:
+            payload[k] = f"{type(ex).__name__}: {ex}"
+    payload["error"] = error
+    payload["timestamp"] = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    return payload
+
+
 def _run_deploy(
     repo: str,
     pr: _Cand,
@@ -445,22 +482,214 @@ def _run_deploy(
 
     if rc != 0:
         if cb:
-            _safe_write_cb(
-                cb,
-                {
-                    "repo": repo,
-                    "pr_number": pr.number,
-                    "head_sha": pr.head_sha,
-                    "merge_sha": msha,
-                    "service": svc,
-                    "returncode": rc,
-                    "error": err,
-                    "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
-                },
-            )
+            _safe_write_cb(cb, _build_cb_payload(repo, pr, msha, svc, err, returncode=rc))
         raise RuntimeError(
             f"Post-merge deploy failed for {repo} PR #{pr.number} service={svc} rc={rc}: {err}"
         )
+
+
+def _select_candidate_pr(
+    gh: Any, repo: str, prof: Any, signal_guard: ShutdownSignalGuard,
+    *,
+    session_db: Optional[str], fetch_events_fn: Optional[Callable[..., Any]], verify_receipt_fn: Any,
+    sleep_fn: Callable[[float], None], mergeable_poll_max_retries: int, mergeable_poll_interval_seconds: float,
+    mergeable_poll_budget_seconds: float,
+) -> tuple[Optional[_Cand], set[int], list[Dict[str, Any]]]:
+    from gh_transient_retry import RateLimitExceededError
+
+    raw_prs = _flatten(gh._run_with_transient_retry(["gh", "api", "--paginate", "--slurp", f"repos/{repo}/pulls?state=open&per_page=100"]))
+    br_re = re.compile(prof.merge_strategy.target_branch_pattern)
+    cands: list[_Cand] = []
+    skipped: list[tuple[int, str]] = []
+    for raw in raw_prs:
+        cand = _norm(raw)
+        if cand is None or not br_re.search(cand.base_ref):
+            continue
+        if cand.is_draft:
+            skipped.append((cand.number, "draft"))
+            continue
+        if _is_conflict(cand.mergeable, cand.mergeable_state):
+            skipped.append((cand.number, "merge_conflict"))
+            continue
+        blk = sorted(cand.labels & _BLK_LBL)
+        if blk:
+            skipped.append((cand.number, "blocking_label:" + ",".join(blk)))
+            continue
+        if not _HEX40.fullmatch(cand.head_sha):
+            skipped.append((cand.number, "invalid_head_sha"))
+            continue
+        cands.append(cand)
+
+    hp = prof.hotfix_priority
+    trusted_hf: set[int] = set()
+    if hp.enabled:
+        hp_lbl = hp.label.strip().lower()
+        trusted = resolve_repo_trusted_logins(repo, profile=prof)
+        ev_fn = fetch_events_fn or (
+            lambda r, n, p: gh._run_with_transient_retry(
+                ["gh", "api", f"repos/{r}/issues/{n}/events?per_page=100&page={p}"]
+            )
+        )
+        for cand in cands:
+            if hp_lbl in cand.labels and (
+                not hp.trusted_only
+                or verify_trusted_p0_hotfix_actor(
+                    repo, cand.number, label=hp.label, trusted_logins=trusted, fetch_events_fn=ev_fn,
+                )[0]
+            ):
+                trusted_hf.add(cand.number)
+
+    sel: Optional[_Cand] = None
+    poll_budget: Dict[str, float] = {"remaining": max(0.0, float(mergeable_poll_budget_seconds))}
+    for cand in sort_prs_with_p0_hotfix(cands, trusted_hotfix_prs=frozenset(trusted_hf)):
+        if signal_guard.is_cancelled():
+            raise RunCancelledError("Run cancelled during candidate scan")
+        try:
+            ok_pr, reason = _check_gates(
+                gh, repo, cand, prof, session_db, verify_receipt_fn,
+                sleep_fn=sleep_fn,
+                mergeable_poll_max_retries=mergeable_poll_max_retries,
+                mergeable_poll_interval_seconds=mergeable_poll_interval_seconds,
+                poll_budget=poll_budget,
+            )
+        except Exception as exc:
+            if isinstance(exc, (RateLimitExceededError, RunCancelledError)):
+                raise
+            skipped.append((cand.number, f"gate_error:{type(exc).__name__}:{exc}"))
+            continue
+        if ok_pr:
+            sel = cand
+            break
+        skipped.append((cand.number, reason))
+    return sel, trusted_hf, [{"number": n, "reason": r} for n, r in skipped]
+
+
+def _unlock_merge_and_relock(
+    gh: Any, repo: str, sel: _Cand, prof: Any, cb: Optional[str | Path],
+) -> tuple[str, Optional[Exception], Optional[Exception], Optional[Exception]]:
+    checks = [c.context for c in prof.required_ci.checks]
+    specs = [(c.context, c.app_id) for c in prof.required_ci.checks] if prof.required_ci.source == "inline_checks" else None
+    bp = prof.branch_protection
+    merged_sha = ""
+    merge_exc: Optional[Exception] = None
+    merge_fallback_exc: Optional[Exception] = None
+    relock_exc: Optional[Exception] = None
+    unlock_attempted = False
+
+    try:
+        unlock_attempted = True
+        _reconcile_main_with_profile(
+            gh, checks, specs,
+            dataclasses.replace(prof, branch_protection=dataclasses.replace(bp, lock_main=False)),
+        )
+        try:
+            raw_merge = gh._run(
+                ["gh", "api", "-X", "PUT", f"repos/{repo}/pulls/{sel.number}/merge", "--input", "-"],
+                input_text=json.dumps({"sha": sel.head_sha, "merge_method": "squash"}),
+            )
+            m_obj = json.loads(raw_merge or "{}")
+            cand_sha = str(m_obj.get("sha") or "").strip() if isinstance(m_obj, Mapping) else ""
+            if not (isinstance(m_obj, Mapping) and m_obj.get("merged") is True and _HEX40.fullmatch(cand_sha)):
+                raise RuntimeError(
+                    f"Malformed merge response for {repo} PR #{sel.number}: "
+                    f"merged={m_obj.get('merged') if isinstance(m_obj, Mapping) else None!r}, sha={cand_sha!r}"
+                )
+            merged_sha = cand_sha
+        except Exception as exc:
+            try:
+                raw_det = _run_transient_cleanup(gh, ["gh", "api", f"repos/{repo}/pulls/{sel.number}"])
+                det = json.loads(raw_det or "{}")
+                det_head = det.get("head") if isinstance(det, Mapping) else None
+                det_head_sha = str(det_head.get("sha") or "").strip().lower() if isinstance(det_head, Mapping) else ""
+                det_base = det.get("base") if isinstance(det, Mapping) else None
+                det_base_ref = str(det_base.get("ref") or "").strip() if isinstance(det_base, Mapping) else ""
+                ms = (
+                    str(det.get("merge_commit_sha") or "").strip()
+                    if (
+                        isinstance(det, Mapping)
+                        and det.get("merged") is True
+                        and det_head_sha == sel.head_sha.lower()
+                        and det_base_ref == prof.default_branch
+                    )
+                    else ""
+                )
+                if ms and _HEX40.fullmatch(ms):
+                    merged_sha = ms
+                else:
+                    merge_exc = exc
+            except Exception as fb_exc:
+                merge_exc = exc
+                merge_fallback_exc = fb_exc
+                if cb:
+                    _safe_write_cb(cb, _build_cb_payload(
+                        repo, sel, "", prof.post_merge_deploy.deploy_service,
+                        f"{type(exc).__name__}: {exc}; fallback={type(fb_exc).__name__}: {fb_exc}",
+                        reason="merge_outcome_unknown", merge_exc=exc, fallback_exc=fb_exc,
+                    ))
+    except Exception as exc:
+        merge_exc = exc
+    finally:
+        if unlock_attempted or merged_sha:
+            try:
+                _reconcile_main_with_profile(
+                    gh, checks, specs,
+                    dataclasses.replace(prof, branch_protection=dataclasses.replace(bp, lock_main=True)),
+                    allow_during_cleanup=True,
+                )
+            except Exception as exc:
+                relock_exc = exc
+    return merged_sha, merge_exc, merge_fallback_exc, relock_exc
+
+
+def _finalize_merge_and_deploy(
+    repo: str, sel: _Cand, prof: Any, cb: Optional[str | Path],
+    *,
+    merged_sha: str, merge_exc: Optional[Exception], merge_fallback_exc: Optional[Exception],
+    relock_exc: Optional[Exception], is_hf: bool, sk_out: list[Dict[str, Any]],
+    deploy_runner_fn: Optional[Callable[..., Any]],
+) -> Dict[str, Any]:
+    svc = prof.post_merge_deploy.deploy_service
+    if relock_exc is not None and cb:
+        init_reason = "merge_and_relock_failed" if merge_exc is not None else "relock_failed"
+        _safe_write_cb(cb, _build_cb_payload(
+            repo, sel, merged_sha, svc, f"{type(relock_exc).__name__}: {relock_exc}",
+            reason=init_reason, relock_exc=relock_exc, merge_exc=merge_exc, fallback_exc=merge_fallback_exc,
+        ))
+
+    deploy_exc: Optional[Exception] = None
+    if merged_sha and svc:
+        try:
+            _run_deploy(repo, sel, merged_sha, svc, cb, deploy_runner_fn)
+        except Exception as exc:
+            deploy_exc = exc
+
+    if relock_exc is not None:
+        if cb and deploy_exc is not None:
+            _safe_write_cb(cb, _build_cb_payload(
+                repo, sel, merged_sha, svc, f"{type(relock_exc).__name__}: {relock_exc}",
+                reason="relock_and_deploy_failed", relock_exc=relock_exc, deploy_exc=deploy_exc,
+                merge_exc=merge_exc, fallback_exc=merge_fallback_exc,
+            ))
+        if deploy_exc is not None:
+            raise RuntimeError(f"Post-merge deploy and relock failed: deploy={deploy_exc}; relock={relock_exc}") from relock_exc
+        if merge_exc is not None:
+            raise RuntimeError(f"Merge and post-merge relock failed: merge={merge_exc}; relock={relock_exc}") from relock_exc
+        raise RuntimeError(f"Post-merge relock failed: {relock_exc}") from relock_exc
+
+    if deploy_exc is not None:
+        raise deploy_exc
+    if merge_exc is not None:
+        raise merge_exc
+    if not merged_sha:
+        raise RuntimeError(f"Merge completed without valid merge SHA for {repo} PR #{sel.number}")
+
+    return {
+        "mode": "single_pr_squash", "repo": repo, "status": "merged", "promoted": True,
+        "retry_class": "progress", "retry_after_seconds": 0, "blocker_kind": "none",
+        "pr_number": sel.number, "head_sha": sel.head_sha, "merge_sha": merged_sha,
+        "trusted_p0_hotfix": is_hf, "deploy_service": svc,
+        "deployed": bool(merged_sha and svc), "skipped_prs": sk_out,
+    }
 
 
 def run_single_pr_squash(
@@ -498,14 +727,9 @@ def run_single_pr_squash(
     cb = circuit_breaker_path or prof.post_merge_deploy.circuit_breaker_path
     if cb and os.path.lexists(cb):
         return {
-            "mode": "single_pr_squash",
-            "repo": repo,
-            "status": "circuit_open",
-            "promoted": False,
-            "retry_class": "blocked_permanent",
-            "retry_after_seconds": 300,
-            "blocker_kind": "circuit_open",
-            "circuit_breaker_path": str(cb),
+            "mode": "single_pr_squash", "repo": repo, "status": "circuit_open", "promoted": False,
+            "retry_class": "blocked_permanent", "retry_after_seconds": 300,
+            "blocker_kind": "circuit_open", "circuit_breaker_path": str(cb),
         }
 
     lock_path = Path(lock_file or prof.state_isolation.lock_file)
@@ -514,13 +738,8 @@ def run_single_pr_squash(
             fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return {
-                "mode": "single_pr_squash",
-                "repo": repo,
-                "status": "skipped_train_active",
-                "promoted": False,
-                "retry_class": "blocked_transient",
-                "retry_after_seconds": 60,
-                "blocker_kind": "lock_contention",
+                "mode": "single_pr_squash", "repo": repo, "status": "skipped_train_active", "promoted": False,
+                "retry_class": "blocked_transient", "retry_after_seconds": 60, "blocker_kind": "lock_contention",
             }
         _write_lock_metadata(lf.fileno())
 
@@ -532,300 +751,44 @@ def run_single_pr_squash(
         )
         with guard_cm as signal_guard:
             gh = github_cli_cls(repo, dry_run=dry_run)
-            from gh_transient_retry import RateLimitExceededError, check_github_rate_limit_budget
+            from gh_transient_retry import check_github_rate_limit_budget
 
             check_github_rate_limit_budget(gh._run)
-            raw_prs = _flatten(
-                gh._run_with_transient_retry(
-                    ["gh", "api", "--paginate", "--slurp", f"repos/{repo}/pulls?state=open&per_page=100"]
-                )
+            sel, trusted_hf, sk_out = _select_candidate_pr(
+                gh, repo, prof, signal_guard,
+                session_db=session_db,
+                fetch_events_fn=fetch_events_fn,
+                verify_receipt_fn=verify_receipt_fn,
+                sleep_fn=sleep_fn,
+                mergeable_poll_max_retries=mergeable_poll_max_retries,
+                mergeable_poll_interval_seconds=mergeable_poll_interval_seconds,
+                mergeable_poll_budget_seconds=mergeable_poll_budget_seconds,
             )
-            br_re = re.compile(prof.merge_strategy.target_branch_pattern)
-            cands: list[_Cand] = []
-            skipped: list[tuple[int, str]] = []
-            for raw in raw_prs:
-                cand = _norm(raw)
-                if cand is None or not br_re.search(cand.base_ref):
-                    continue
-                if cand.is_draft:
-                    skipped.append((cand.number, "draft"))
-                    continue
-                if _is_conflict(cand.mergeable, cand.mergeable_state):
-                    skipped.append((cand.number, "merge_conflict"))
-                    continue
-                blk = sorted(cand.labels & _BLK_LBL)
-                if blk:
-                    skipped.append((cand.number, "blocking_label:" + ",".join(blk)))
-                    continue
-                if not _HEX40.fullmatch(cand.head_sha):
-                    skipped.append((cand.number, "invalid_head_sha"))
-                    continue
-                cands.append(cand)
-
-            hp = prof.hotfix_priority
-            trusted_hf: set[int] = set()
-            if hp.enabled:
-                hp_lbl = hp.label.strip().lower()
-                trusted = resolve_repo_trusted_logins(repo, profile=prof)
-                ev_fn = fetch_events_fn or (
-                    lambda r, n, p: gh._run_with_transient_retry(
-                        ["gh", "api", f"repos/{r}/issues/{n}/events?per_page=100&page={p}"]
-                    )
-                )
-                for cand in cands:
-                    if hp_lbl in cand.labels and (
-                        not hp.trusted_only
-                        or verify_trusted_p0_hotfix_actor(
-                            repo,
-                            cand.number,
-                            label=hp.label,
-                            trusted_logins=trusted,
-                            fetch_events_fn=ev_fn,
-                        )[0]
-                    ):
-                        trusted_hf.add(cand.number)
-
-            sel: Optional[_Cand] = None
-            poll_budget: Dict[str, float] = {"remaining": max(0.0, float(mergeable_poll_budget_seconds))}
-            for cand in sort_prs_with_p0_hotfix(cands, trusted_hotfix_prs=frozenset(trusted_hf)):
-                if signal_guard.is_cancelled():
-                    raise RunCancelledError("Run cancelled during candidate scan")
-                try:
-                    ok_pr, reason = _check_gates(
-                        gh,
-                        repo,
-                        cand,
-                        prof,
-                        session_db,
-                        verify_receipt_fn,
-                        sleep_fn=sleep_fn,
-                        mergeable_poll_max_retries=mergeable_poll_max_retries,
-                        mergeable_poll_interval_seconds=mergeable_poll_interval_seconds,
-                        poll_budget=poll_budget,
-                    )
-                except Exception as exc:
-                    if isinstance(exc, (RateLimitExceededError, RunCancelledError)):
-                        raise
-                    skipped.append((cand.number, f"gate_error:{type(exc).__name__}:{exc}"))
-                    continue
-                if ok_pr:
-                    sel = cand
-                    break
-                skipped.append((cand.number, reason))
-
-            sk_out = [{"number": n, "reason": r} for n, r in skipped]
             if sel is None:
                 return {
-                    "mode": "single_pr_squash",
-                    "repo": repo,
-                    "status": "no_eligible_prs",
-                    "promoted": False,
-                    "retry_class": "idle",
-                    "retry_after_seconds": 120,
-                    "blocker_kind": "none",
-                    "skipped_prs": sk_out,
+                    "mode": "single_pr_squash", "repo": repo, "status": "no_eligible_prs",
+                    "promoted": False, "retry_class": "idle", "retry_after_seconds": 120,
+                    "blocker_kind": "none", "skipped_prs": sk_out,
                 }
 
             is_hf = sel.number in trusted_hf
             if dry_run:
                 return {
-                    "mode": "single_pr_squash",
-                    "repo": repo,
-                    "status": "dry_run_selected",
-                    "promoted": False,
-                    "retry_class": "idle",
-                    "retry_after_seconds": 120,
-                    "blocker_kind": "none",
-                    "pr_number": sel.number,
-                    "head_sha": sel.head_sha,
-                    "trusted_p0_hotfix": is_hf,
-                    "skipped_prs": sk_out,
+                    "mode": "single_pr_squash", "repo": repo, "status": "dry_run_selected",
+                    "promoted": False, "retry_class": "idle", "retry_after_seconds": 120,
+                    "blocker_kind": "none", "pr_number": sel.number, "head_sha": sel.head_sha,
+                    "trusted_p0_hotfix": is_hf, "skipped_prs": sk_out,
                 }
 
             if signal_guard.is_cancelled():
                 raise RunCancelledError("Run cancelled before unlock and merge")
 
-            checks = [c.context for c in prof.required_ci.checks]
-            specs = (
-                [(c.context, c.app_id) for c in prof.required_ci.checks]
-                if prof.required_ci.source == "inline_checks"
-                else None
+            merged_sha, merge_exc, merge_fallback_exc, relock_exc = _unlock_merge_and_relock(
+                gh, repo, sel, prof, cb
             )
-            bp = prof.branch_protection
-            merged_sha = ""
-            merge_exc: Optional[Exception] = None
-            merge_fallback_exc: Optional[Exception] = None
-            relock_exc: Optional[Exception] = None
-            unlock_attempted = False
-
-            try:
-                unlock_attempted = True
-                _reconcile_main_with_profile(
-                    gh,
-                    checks,
-                    specs,
-                    dataclasses.replace(prof, branch_protection=dataclasses.replace(bp, lock_main=False)),
-                )
-                try:
-                    raw_merge = gh._run(
-                        ["gh", "api", "-X", "PUT", f"repos/{repo}/pulls/{sel.number}/merge", "--input", "-"],
-                        input_text=json.dumps({"sha": sel.head_sha, "merge_method": "squash"}),
-                    )
-                    m_obj = json.loads(raw_merge or "{}")
-                    cand_sha = str(m_obj.get("sha") or "").strip() if isinstance(m_obj, Mapping) else ""
-                    if not (
-                        isinstance(m_obj, Mapping)
-                        and m_obj.get("merged") is True
-                        and _HEX40.fullmatch(cand_sha)
-                    ):
-                        raise RuntimeError(
-                            f"Malformed merge response for {repo} PR #{sel.number}: "
-                            f"merged={m_obj.get('merged') if isinstance(m_obj, Mapping) else None!r}, "
-                            f"sha={cand_sha!r}"
-                        )
-                    merged_sha = cand_sha
-                except Exception as exc:
-                    try:
-                        raw_det = gh._run_with_transient_retry(
-                            ["gh", "api", f"repos/{repo}/pulls/{sel.number}"]
-                        )
-                        det = json.loads(raw_det or "{}")
-                        det_head = det.get("head") if isinstance(det, Mapping) else None
-                        det_head_sha = (
-                            str(det_head.get("sha") or "").strip().lower()
-                            if isinstance(det_head, Mapping)
-                            else ""
-                        )
-                        det_base = det.get("base") if isinstance(det, Mapping) else None
-                        det_base_ref = (
-                            str(det_base.get("ref") or "").strip()
-                            if isinstance(det_base, Mapping)
-                            else ""
-                        )
-                        ms = (
-                            str(det.get("merge_commit_sha") or "").strip()
-                            if (
-                                isinstance(det, Mapping)
-                                and det.get("merged") is True
-                                and det_head_sha == sel.head_sha.lower()
-                                and det_base_ref == prof.default_branch
-                            )
-                            else ""
-                        )
-                        if ms and _HEX40.fullmatch(ms):
-                            merged_sha = ms
-                        else:
-                            merge_exc = exc
-                    except Exception as fb_exc:
-                        merge_exc = exc
-                        merge_fallback_exc = fb_exc
-                        if cb:
-                            _safe_write_cb(
-                                cb,
-                                {
-                                    "reason": "merge_outcome_unknown",
-                                    "repo": repo,
-                                    "pr_number": sel.number,
-                                    "head_sha": sel.head_sha,
-                                    "merge_sha": "",
-                                    "service": prof.post_merge_deploy.deploy_service,
-                                    "merge_error": f"{type(exc).__name__}: {exc}",
-                                    "fallback_error": f"{type(fb_exc).__name__}: {fb_exc}",
-                                    "error": f"{type(exc).__name__}: {exc}; fallback={type(fb_exc).__name__}: {fb_exc}",
-                                    "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
-                                },
-                            )
-            except Exception as exc:
-                merge_exc = exc
-            finally:
-                if unlock_attempted or merged_sha:
-                    try:
-                        _reconcile_main_with_profile(
-                            gh,
-                            checks,
-                            specs,
-                            dataclasses.replace(prof, branch_protection=dataclasses.replace(bp, lock_main=True)),
-                            allow_during_cleanup=True,
-                        )
-                    except Exception as exc:
-                        relock_exc = exc
-
-            svc = prof.post_merge_deploy.deploy_service
-            if relock_exc is not None and cb:
-                init_reason = "merge_and_relock_failed" if merge_exc is not None else "relock_failed"
-                init_payload: Dict[str, Any] = {
-                    "reason": init_reason,
-                    "repo": repo,
-                    "pr_number": sel.number,
-                    "head_sha": sel.head_sha,
-                    "merge_sha": merged_sha,
-                    "service": svc,
-                    "relock_error": f"{type(relock_exc).__name__}: {relock_exc}",
-                    "error": f"{type(relock_exc).__name__}: {relock_exc}",
-                    "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
-                }
-                if merge_exc is not None:
-                    init_payload["merge_error"] = f"{type(merge_exc).__name__}: {merge_exc}"
-                if merge_fallback_exc is not None:
-                    init_payload["fallback_error"] = f"{type(merge_fallback_exc).__name__}: {merge_fallback_exc}"
-                _safe_write_cb(cb, init_payload)
-
-            deploy_exc: Optional[Exception] = None
-            if merged_sha and svc:
-                try:
-                    _run_deploy(repo, sel, merged_sha, svc, cb, deploy_runner_fn)
-                except Exception as exc:
-                    deploy_exc = exc
-
-            if relock_exc is not None:
-                if cb and deploy_exc is not None:
-                    cb_payload: Dict[str, Any] = {
-                        "reason": "relock_and_deploy_failed",
-                        "repo": repo,
-                        "pr_number": sel.number,
-                        "head_sha": sel.head_sha,
-                        "merge_sha": merged_sha,
-                        "service": svc,
-                        "relock_error": f"{type(relock_exc).__name__}: {relock_exc}",
-                        "deploy_error": f"{type(deploy_exc).__name__}: {deploy_exc}",
-                        "error": f"{type(relock_exc).__name__}: {relock_exc}",
-                        "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
-                    }
-                    if merge_exc is not None:
-                        cb_payload["merge_error"] = f"{type(merge_exc).__name__}: {merge_exc}"
-                    if merge_fallback_exc is not None:
-                        cb_payload["fallback_error"] = f"{type(merge_fallback_exc).__name__}: {merge_fallback_exc}"
-                    _safe_write_cb(cb, cb_payload)
-                if deploy_exc is not None:
-                    raise RuntimeError(
-                        f"Post-merge deploy and relock failed: deploy={deploy_exc}; relock={relock_exc}"
-                    ) from relock_exc
-                if merge_exc is not None:
-                    raise RuntimeError(
-                        f"Merge and post-merge relock failed: merge={merge_exc}; relock={relock_exc}"
-                    ) from relock_exc
-                raise RuntimeError(f"Post-merge relock failed: {relock_exc}") from relock_exc
-
-            if deploy_exc is not None:
-                raise deploy_exc
-            if merge_exc is not None:
-                raise merge_exc
-            if not merged_sha:
-                raise RuntimeError(f"Merge completed without valid merge SHA for {repo} PR #{sel.number}")
-
-            return {
-                "mode": "single_pr_squash",
-                "repo": repo,
-                "status": "merged",
-                "promoted": True,
-                "retry_class": "progress",
-                "retry_after_seconds": 0,
-                "blocker_kind": "none",
-                "pr_number": sel.number,
-                "head_sha": sel.head_sha,
-                "merge_sha": merged_sha,
-                "trusted_p0_hotfix": is_hf,
-                "deploy_service": svc,
-                "deployed": bool(merged_sha and svc),
-                "skipped_prs": sk_out,
-            }
+            return _finalize_merge_and_deploy(
+                repo, sel, prof, cb,
+                merged_sha=merged_sha, merge_exc=merge_exc,
+                merge_fallback_exc=merge_fallback_exc, relock_exc=relock_exc,
+                is_hf=is_hf, sk_out=sk_out, deploy_runner_fn=deploy_runner_fn,
+            )
