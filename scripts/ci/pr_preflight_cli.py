@@ -136,39 +136,14 @@ def _validate_and_resolve_commit_ref(
     ref: str,
     *,
     label: str,
+    allow_raw_hex40: bool = False,
     deadline_monotonic: float | None = None,
     clock_fn: Callable[[], float] = time.monotonic,
 ) -> str:
     """Strictly validate a git ref (reject '-' option injection) and resolve to a 40-hex commit SHA."""
     raw = _validate_ref_syntax(ref, label=label)
-    proc = _run_git_with_deadline(
-        ["git", "rev-parse", "--verify", "--end-of-options", f"{raw}^{{commit}}"],
-        cwd=repo_root,
-        check=False,
-        default_timeout=30.0 if deadline_monotonic is not None else None,
-        deadline_monotonic=deadline_monotonic,
-        clock_fn=clock_fn,
-        context=f"git rev-parse ({label})",
-    )
-    resolved = (proc.stdout or "").strip().lower()
-    if proc.returncode != 0 or not _HEX40_RE.fullmatch(resolved):
-        raise ValueError(f"Unable to resolve {label} git ref to a 40-hex commit SHA: {ref!r}")
-    return resolved
-
-
-def _resolve_explicit_file_ref(
-    repo_root: Path,
-    ref: str,
-    *,
-    label: str,
-    deadline_monotonic: float | None = None,
-    clock_fn: Callable[[], float] = time.monotonic,
-) -> str:
-    """Resolve a ref for --changed-file mode to a 40-hex commit SHA; never propagate symbolic refs."""
-    raw = _validate_ref_syntax(ref, label=label)
-    lower = raw.lower()
-    if _HEX40_RE.fullmatch(lower):
-        return lower
+    if allow_raw_hex40 and _HEX40_RE.fullmatch(raw.lower()):
+        return raw.lower()
     proc = _run_git_with_deadline(
         ["git", "rev-parse", "--verify", "--end-of-options", f"{raw}^{{commit}}"],
         cwd=repo_root,
@@ -181,10 +156,12 @@ def _resolve_explicit_file_ref(
     resolved = (proc.stdout or "").strip().lower()
     if proc.returncode == 0 and _HEX40_RE.fullmatch(resolved):
         return resolved
-    raise ValueError(
-        f"--changed-file requires a 40-hex commit SHA or git-resolvable {label} ref "
-        f"(refusing to propagate symbolic ref {ref!r})"
-    )
+    if allow_raw_hex40:
+        raise ValueError(
+            f"--changed-file requires a 40-hex commit SHA or git-resolvable {label} ref "
+            f"(refusing to propagate symbolic ref {ref!r})"
+        )
+    raise ValueError(f"Unable to resolve {label} git ref to a 40-hex commit SHA: {ref!r}")
 
 
 def _resolve_diff_refs(
@@ -213,21 +190,23 @@ def _resolve_diff_refs(
     return rb, rh
 
 
-def _git_changed_files(
+def _run_merge_base_diff(
     repo_root: Path,
     base_sha: str,
     head_sha: str,
     *,
+    diff_args: Sequence[str],
+    context: str,
     resolved: bool = False,
     deadline_monotonic: float | None = None,
     clock_fn: Callable[[], float] = time.monotonic,
-) -> list[str]:
+) -> str | None:
     resolved_base, resolved_head = _resolve_diff_refs(
         repo_root, base_sha, head_sha, resolved=resolved,
         deadline_monotonic=deadline_monotonic, clock_fn=clock_fn,
     )
     if resolved_base == resolved_head:
-        return []
+        return None
     mb = _resolve_unique_merge_base(
         repo_root, resolved_base, resolved_head,
         deadline_monotonic=deadline_monotonic, clock_fn=clock_fn,
@@ -237,12 +216,29 @@ def _git_changed_files(
             f"Unable to resolve unique merge-base for {resolved_base}..{resolved_head} (Fail-Closed)"
         )
     proc = _run_git_with_deadline(
-        ["git", "-c", "core.quotePath=false", "diff", "--name-only", "--no-renames", "--ignore-submodules=none", "--no-ext-diff", "-z", f"{mb}..{resolved_head}", "--"],
+        ["git", "-c", "core.quotePath=false", "diff", *diff_args, "--ignore-submodules=none", "--no-ext-diff", f"{mb}..{resolved_head}", "--"],
         cwd=repo_root, check=True,
         default_timeout=60.0 if deadline_monotonic is not None else None,
-        deadline_monotonic=deadline_monotonic, clock_fn=clock_fn, context="git diff --name-only",
+        deadline_monotonic=deadline_monotonic, clock_fn=clock_fn, context=context,
     )
-    return [p for p in proc.stdout.split("\x00") if p]
+    return proc.stdout
+
+
+def _git_changed_files(
+    repo_root: Path,
+    base_sha: str,
+    head_sha: str,
+    *,
+    resolved: bool = False,
+    deadline_monotonic: float | None = None,
+    clock_fn: Callable[[], float] = time.monotonic,
+) -> list[str]:
+    out = _run_merge_base_diff(
+        repo_root, base_sha, head_sha,
+        diff_args=("--name-only", "--no-renames", "-z"), context="git diff --name-only",
+        resolved=resolved, deadline_monotonic=deadline_monotonic, clock_fn=clock_fn,
+    )
+    return [p for p in out.split("\x00") if p] if out is not None else []
 
 
 def _git_diff_stat(
@@ -254,27 +250,12 @@ def _git_diff_stat(
     deadline_monotonic: float | None = None,
     clock_fn: Callable[[], float] = time.monotonic,
 ) -> str:
-    resolved_base, resolved_head = _resolve_diff_refs(
-        repo_root, base_sha, head_sha, resolved=resolved,
-        deadline_monotonic=deadline_monotonic, clock_fn=clock_fn,
+    out = _run_merge_base_diff(
+        repo_root, base_sha, head_sha,
+        diff_args=("--stat",), context="git diff --stat",
+        resolved=resolved, deadline_monotonic=deadline_monotonic, clock_fn=clock_fn,
     )
-    if resolved_base == resolved_head:
-        return ""
-    mb = _resolve_unique_merge_base(
-        repo_root, resolved_base, resolved_head,
-        deadline_monotonic=deadline_monotonic, clock_fn=clock_fn,
-    )
-    if mb is None:
-        raise ValueError(
-            f"Unable to resolve unique merge-base for {resolved_base}..{resolved_head} (Fail-Closed)"
-        )
-    proc = _run_git_with_deadline(
-        ["git", "-c", "core.quotePath=false", "diff", "--stat", "--ignore-submodules=none", "--no-ext-diff", f"{mb}..{resolved_head}", "--"],
-        cwd=repo_root, check=True,
-        default_timeout=60.0 if deadline_monotonic is not None else None,
-        deadline_monotonic=deadline_monotonic, clock_fn=clock_fn, context="git diff --stat",
-    )
-    return proc.stdout.strip()
+    return out.strip() if out is not None else ""
 
 
 def _resolve_default_session_db() -> str:
@@ -772,8 +753,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.trusted_ref is not None:
             _validate_ref_syntax(args.trusted_ref, label="--trusted-ref")
         if args.changed_file:
-            base_sha = _resolve_explicit_file_ref(repo_root, args.base, label="--base")
-            head_sha = _resolve_explicit_file_ref(repo_root, args.head, label="--head")
+            base_sha = _validate_and_resolve_commit_ref(repo_root, args.base, label="--base", allow_raw_hex40=True)
+            head_sha = _validate_and_resolve_commit_ref(repo_root, args.head, label="--head", allow_raw_hex40=True)
             changed_files = list(args.changed_file)
             diff_summary = ""
         else:

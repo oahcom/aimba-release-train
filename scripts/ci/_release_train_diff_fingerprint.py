@@ -511,18 +511,22 @@ def is_git_ancestor_tri(
     return None
 
 
-def is_git_ancestor(
-    repo_root: Path | str | None,
-    ancestor_sha: str,
-    descendant_sha: str,
+def _compute_budgeted_diff_fingerprint(
+    repo_root: Path | str,
+    base_sha: str,
+    target_sha: str,
     *,
-    timeout: float = 15.0,
-) -> bool:
-    """Return True iff `ancestor_sha` is a Git ancestor of `descendant_sha` in `repo_root`."""
-    return is_git_ancestor_tri(repo_root, ancestor_sha, descendant_sha, timeout=timeout) is True
+    deadline: float,
+    label: str = "",
+) -> tuple[str | None, str | None]:
+    rem = _remaining_budget(deadline, cap=15.0)
+    if rem <= 0.0:
+        prefix = f"{label} " if label else ""
+        return None, f"timeout budget exhausted before {prefix}diff fingerprint check"
+    return compute_pr_diff_fingerprint_result(repo_root, base_sha, target_sha, timeout=rem, deadline=deadline)
 
 
-def _ensure_ancestor_or_classify(
+def _prepare_inheritance_and_head_fp(
     repo_root: Path | str | None,
     *,
     base_sha: str,
@@ -532,15 +536,22 @@ def _ensure_ancestor_or_classify(
     remote: str,
     timeout: float,
     kind_label: str,
-) -> tuple[str, str, float | None]:
-    """Shared deadline -> fetch -> unreachable -> ancestry classification for inheritance checks."""
+    head_fp_label: str = "",
+) -> tuple[str, str, str | None, float | None, str, str]:
+    """Shared SHA normalization, fetch, ancestry check, and head diff fingerprint computation."""
+    norm_base = str(base_sha or "").strip().lower()
+    norm_head = str(head_sha or "").strip().lower()
+    norm_old = str(old_head_sha or "").strip().lower()
+    if repo_root is None or not norm_base or not norm_head or not norm_old:
+        return "mismatch", f"missing repo_root or SHA context for {kind_label} inheritance", None, None, "", ""
+
     deadline = time.monotonic() + float(timeout)
     if _remaining_budget(deadline) <= 0.0:
-        return "unknown", f"timeout budget exhausted before {kind_label} inheritance check", None
+        return "unknown", f"timeout budget exhausted before {kind_label} inheritance check", None, None, norm_base, norm_old
 
     fetched_ok, fetch_reason = ensure_commits_fetched(
         repo_root,
-        [base_sha, head_sha, old_head_sha],
+        [norm_base, norm_head, norm_old],
         pr_number=pr_number,
         remote=remote,
         timeout=timeout,
@@ -549,23 +560,29 @@ def _ensure_ancestor_or_classify(
     if not fetched_ok:
         if _is_old_head_unreachable_non_shallow(
             Path(repo_root),
-            base_sha=base_sha,
-            head_sha=head_sha,
-            old_head_sha=old_head_sha,
+            base_sha=norm_base,
+            head_sha=norm_head,
+            old_head_sha=norm_old,
             deadline=deadline,
         ):
-            return "mismatch", "old_head_unreachable_non_shallow", None
-        return "unknown", f"ensure_commits_fetched failed: {fetch_reason}", None
+            return "mismatch", "old_head_unreachable_non_shallow", None, None, norm_base, norm_old
+        return "unknown", f"ensure_commits_fetched failed: {fetch_reason}", None, None, norm_base, norm_old
 
     anc_rem = _remaining_budget(deadline, cap=15.0)
     if anc_rem <= 0.0:
-        return "unknown", "timeout budget exhausted before git ancestry check", None
-    anc = is_git_ancestor_tri(repo_root, old_head_sha, head_sha, timeout=anc_rem)
+        return "unknown", "timeout budget exhausted before git ancestry check", None, None, norm_base, norm_old
+    anc = is_git_ancestor_tri(repo_root, norm_old, norm_head, timeout=anc_rem)
     if anc is None:
-        return "unknown", f"git ancestry check failed for {old_head_sha[:12]}..{head_sha[:12]}", None
+        return "unknown", f"git ancestry check failed for {norm_old[:12]}..{norm_head[:12]}", None, None, norm_base, norm_old
     if not anc:
-        return "mismatch", f"{kind_label} head {old_head_sha[:12]} is not a git ancestor of {head_sha[:12]}", None
-    return "ok", "ok", deadline
+        return "mismatch", f"{kind_label} head {norm_old[:12]} is not a git ancestor of {norm_head[:12]}", None, None, norm_base, norm_old
+
+    head_fp, fp_err = _compute_budgeted_diff_fingerprint(
+        repo_root, norm_base, norm_head, deadline=deadline, label=head_fp_label
+    )
+    if fp_err is not None:
+        return "unknown", fp_err, None, None, norm_base, norm_old
+    return "ok", "ok", head_fp, deadline, norm_base, norm_old
 
 
 def check_pr_receipt_inheritance(
@@ -586,33 +603,18 @@ def check_pr_receipt_inheritance(
     norm_fp = normalize_diff_fingerprint(receipt_fp)
     if not norm_fp:
         return "mismatch", "missing or invalid receipt fingerprint"
-    norm_base = str(base_sha or "").strip().lower()
-    norm_head = str(head_sha or "").strip().lower()
-    norm_receipt_head = str(receipt_head or "").strip().lower()
-    if repo_root is None or not norm_base or not norm_head or not norm_receipt_head:
-        return "mismatch", "missing repo_root or SHA context for receipt inheritance"
-
-    status, reason, deadline = _ensure_ancestor_or_classify(
+    status, reason, current_fp, _deadline, _norm_base, _norm_old = _prepare_inheritance_and_head_fp(
         repo_root,
-        base_sha=norm_base,
-        head_sha=norm_head,
-        old_head_sha=norm_receipt_head,
+        base_sha=base_sha,
+        head_sha=head_sha,
+        old_head_sha=receipt_head,
         pr_number=pr_number,
         remote=remote,
         timeout=timeout,
         kind_label="receipt",
     )
-    if deadline is None:
+    if status != "ok":
         return status, reason
-
-    fp_rem = _remaining_budget(deadline, cap=15.0)
-    if fp_rem <= 0.0:
-        return "unknown", "timeout budget exhausted before diff fingerprint check"
-    current_fp, fp_err = compute_pr_diff_fingerprint_result(
-        repo_root, norm_base, norm_head, timeout=fp_rem, deadline=deadline
-    )
-    if fp_err is not None:
-        return "unknown", fp_err
     if not pr_diff_fingerprint_matches(norm_fp, current_fp):
         return "mismatch", f"diff fingerprint mismatch (receipt={norm_fp[:12]} vs current={(current_fp or 'none')[:12]})"
     return "matched", "ok"
@@ -632,41 +634,25 @@ def check_pr_evidence_inheritance(
 
     Returns `("matched", "ok")`, `("mismatch", reason)`, or `("unknown", reason)`.
     """
-    norm_base = str(base_sha or "").strip().lower()
-    norm_head = str(head_sha or "").strip().lower()
-    norm_ev_head = str(evidence_head or "").strip().lower()
-    if repo_root is None or not norm_base or not norm_head or not norm_ev_head:
-        return "mismatch", "missing repo_root or SHA context for evidence inheritance"
-
-    status, reason, deadline = _ensure_ancestor_or_classify(
+    status, reason, head_fp, deadline, norm_base, norm_ev_head = _prepare_inheritance_and_head_fp(
         repo_root,
-        base_sha=norm_base,
-        head_sha=norm_head,
-        old_head_sha=norm_ev_head,
+        base_sha=base_sha,
+        head_sha=head_sha,
+        old_head_sha=evidence_head,
         pr_number=pr_number,
         remote=remote,
         timeout=timeout,
         kind_label="evidence",
+        head_fp_label="head",
     )
-    if deadline is None:
+    if status != "ok" or deadline is None:
         return status, reason
-
-    head_rem = _remaining_budget(deadline, cap=15.0)
-    if head_rem <= 0.0:
-        return "unknown", "timeout budget exhausted before head diff fingerprint check"
-    head_fp, head_err = compute_pr_diff_fingerprint_result(
-        repo_root, norm_base, norm_head, timeout=head_rem, deadline=deadline
-    )
-    if head_err is not None:
-        return "unknown", head_err
     if not head_fp:
         return "mismatch", "current head diff fingerprint unavailable (fail-closed)"
 
-    ev_rem = _remaining_budget(deadline, cap=15.0)
-    if ev_rem <= 0.0:
-        return "unknown", "timeout budget exhausted before evidence diff fingerprint check"
-    ev_fp, ev_err = compute_pr_diff_fingerprint_result(
-        repo_root, norm_base, norm_ev_head, timeout=ev_rem, deadline=deadline
+    assert repo_root is not None
+    ev_fp, ev_err = _compute_budgeted_diff_fingerprint(
+        repo_root, norm_base, norm_ev_head, deadline=deadline, label="evidence"
     )
     if ev_err is not None:
         return "unknown", ev_err
