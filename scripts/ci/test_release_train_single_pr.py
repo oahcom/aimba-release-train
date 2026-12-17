@@ -1077,3 +1077,34 @@ def test_p1_resolve_repo_trusted_logins_unified(monkeypatch):
     assert {"oahcom", "oahcom0831-design", "aimba-release-train", "env-bot"} <= res
     assert resolve_repo_trusted_logins(CSO, ["Only-Me"]) == frozenset({"only-me"})
     assert "env-bot" in resolve_repo_trusted_logins("oahcom/nonexistent-repo")
+
+
+def test_eval_checks_queued_rerun_without_created_at_overrides_older_success():
+    from types import SimpleNamespace
+
+    req = [SimpleNamespace(context="ci-check", app_id=15368)]
+    old_run = {
+        "id": 100, "name": "ci-check", "app": {"id": 15368},
+        "status": "completed", "conclusion": "success",
+        "started_at": "2026-12-16T10:00:00Z", "completed_at": "2026-12-16T10:01:00Z",
+    }
+    new_rerun = {
+        "id": 200, "name": "ci-check", "app": {"id": 15368},
+        "status": "queued", "conclusion": None,
+        "started_at": None, "completed_at": None,
+    }
+    for runs in ([old_run, new_rerun], [new_rerun, old_run]):
+        ok, bad = sp._eval_checks(runs, req)
+        assert ok is False
+        assert bad == ["ci-check:queued/"]
+
+    # Without id (all 0), tie-break falls back to timestamp then -idx
+    no_id_older = {"name": "ci-check", "app": {"id": 15368}, "status": "completed", "conclusion": "success", "started_at": "2026-12-16T10:00:00Z"}
+    no_id_newer = {"name": "ci-check", "app": {"id": 15368}, "status": "completed", "conclusion": "failure", "started_at": "2026-12-16T10:05:00Z"}
+    ok_ts, bad_ts = sp._eval_checks([no_id_older, no_id_newer], req)
+    assert ok_ts is False and bad_ts == ["ci-check:completed/failure"]
+
+    no_id_first = {"name": "ci-check", "app": {"id": 15368}, "status": "completed", "conclusion": "failure"}
+    no_id_second = {"name": "ci-check", "app": {"id": 15368}, "status": "completed", "conclusion": "success"}
+    ok_idx, bad_idx = sp._eval_checks([no_id_first, no_id_second], req)
+    assert ok_idx is False and bad_idx == ["ci-check:completed/failure"]
