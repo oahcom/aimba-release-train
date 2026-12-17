@@ -70,33 +70,6 @@ def extract_zh_owner_prompt(text: str) -> str:
     return _EN_BEFORE_ZH_SECTION_RE.sub("", stripped, count=1).strip()
 
 
-def build_eleven_questions_prompt_block(
-    *,
-    release_sha: str = "",
-    trusted_ref: Optional[str] = None,
-    rmc_device: Optional[str] = None,
-    repo: Optional[str] = None,
-) -> str:
-    """Build the deterministic Chinese 11-question audit block with explicit Rmc inspection coordinates."""
-    device = (rmc_device or DEFAULT_RMC_DEVICE).strip()
-    target_repo = (repo or DEFAULT_TARGET_REPO).strip()
-    base_ref = (trusted_ref or "main").strip()
-    sha_ref = (release_sha or "HEAD").strip()
-    lines = [
-        "## 通过 Rmc 直接核查仓库（回答 Q1–Q11 前强制执行）",
-        f"- Rmc 设备：`{device}`",
-        f"- 目标仓库：`{target_repo}`",
-        f"- Diff 范围：`{base_ref}..{sha_ref}`",
-        (
-            f"- 核查方式：回答 Q1–Q11 之前，必须使用你在 `{device}` 上的 Rmc 工具（`exec_command`、`read`、`search`），"
-            f"通过 `gh api repos/{target_repo}/compare/{base_ref}...{sha_ref}`、`gh pr view`、`gh issue view` "
-            f"或用户可读工作区中的 `git diff {base_ref}..{sha_ref}` 直接核查包含的 PR、其关联 Issue、原始 diff、修改的源码文件以及真实测试/CI 日志。"
-        ),
-        "",
-    ]
-    return "\n".join(lines) + "\n" + ELEVEN_QUESTIONS_PROMPT_BLOCK
-
-
 _FENCE_LINE_RE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
 _HTML_PRE_CODE_OPEN_RE = re.compile(r"<(pre|code)\b[^>]*>", re.IGNORECASE)
 _HTML_PRE_CODE_TAG_START_RE = re.compile(r"<(pre|code)\b", re.IGNORECASE)
@@ -404,18 +377,18 @@ def _advance_plain_chunk(
     return s[i:nxt], nxt
 
 
-def _skip_fenced_block(s: str, pos: int, fchar: str, flen: int, lf_only: bool = False) -> int:
+def _scan_closed_fence(s: str, pos: int, fchar: str, flen: int, lf_only: bool = False) -> Optional[Tuple[int, int, int]]:
     m = _get_close_fence_re(fchar, flen, lf_only).search(s, pos)
     if m is None:
-        return -1
-    end = m.end()
-    n = len(s)
-    if end < n:
-        if s[end] == "\r" and end + 1 < n and s[end + 1] == "\n":
-            return end + 2
-        if s[end] in _LINE_BREAK_CHARS:
-            return end + 1
-    return end
+        return None
+    cs, ce = m.start(), m.end()
+    n, np = len(s), ce
+    if ce < n:
+        if s[ce] == "\r" and ce + 1 < n and s[ce + 1] == "\n":
+            np = ce + 2
+        elif s[ce] in _LINE_BREAK_CHARS:
+            np = ce + 1
+    return cs, ce, np
 
 
 def _skip_auth_html_block(s: str, i: int, next_gt: int) -> Tuple[int, int]:
@@ -615,12 +588,6 @@ def strip_non_authoritative_block_markdown(text: str) -> str:
     return _strip_non_authoritative_text(text, strip_inline_backticks=False)
 
 
-def strip_non_authoritative_both(text: str) -> Tuple[str, str]:
-    """Single-pass scanner returning ``(strip_all, strip_block_only)`` without scanning ``text`` twice."""
-    full, block, _aborted = strip_non_authoritative_both_with_meta(text)
-    return full, block
-
-
 def strip_non_authoritative_both_with_meta(text: str) -> Tuple[str, str, bool]:
     """Single-pass scanner returning ``(strip_all, strip_block_only, aborted_unclosed)``."""
     s = text or ""
@@ -651,11 +618,11 @@ def strip_non_authoritative_both_with_meta(text: str) -> Tuple[str, str, bool]:
             fm = _FENCE_LINE_RE.match(line)
             if fm:
                 fence = fm.group(1)
-                pos = _skip_fenced_block(s, next_start, fence[0], len(fence), lf_only)
-                if pos == -1:
+                closed = _scan_closed_fence(s, next_start, fence[0], len(fence), lf_only)
+                if closed is None:
                     aborted_unclosed = True
                     break
-                i = pos
+                i = closed[2]
                 continue
 
         if has_html_for_scan and s[i] == "<":

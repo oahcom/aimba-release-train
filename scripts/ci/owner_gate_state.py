@@ -38,7 +38,7 @@ for _p in (_REPO_ROOT, _CI_DIR):
 sys.modules.setdefault("owner_gate_state", sys.modules[__name__])
 sys.modules.setdefault("scripts.ci.owner_gate_state", sys.modules[__name__])
 
-from scripts.ci._release_train_auto_merge_helpers import _resolve_bounded_int
+from scripts.ci._release_train_auto_merge_helpers import _resolve_bounded_float, _resolve_bounded_int
 from scripts.ci.owner_scope_roster import collect_disjoint_pr_owner_scopes
 from scripts.ci.owner_verdict import (
     OwnerApproval, VERDICT_APPROVE, VERDICT_CLASSIFICATION_APPROVED, VERDICT_CLASSIFICATION_BUG,
@@ -50,6 +50,7 @@ from scripts.ci.release_train_common import (
 )
 from scripts.ci.release_train_drift_gate import normalize_repo_id
 from scripts.ci.release_train_eleven_questions import prompt_requires_eleven_questions
+from scripts.ci.release_train_status import _is_pid_alive
 from scripts.ci._release_train_http_deadline import _SAFE_FAILOVER_RUNTIME_RE
 
 # ---------------------------------------------------------------------------
@@ -169,31 +170,6 @@ def strip_markdown_non_prose(text: str) -> str:
         para = not (is_blank or bool(_NONPARA_RE.match(line)))
         kept.append(line)
     return "\n".join(kept)
-
-def _normalize_rest_pr(raw: Mapping[str, Any]) -> dict[str, Any]:
-    base = raw.get("base") if isinstance(raw.get("base"), Mapping) else {}
-    head = raw.get("head") if isinstance(raw.get("head"), Mapping) else {}
-    base_repo = (base.get("repo") or {}).get("full_name") if isinstance(base.get("repo"), Mapping) else ""
-    head_repo = (head.get("repo") or {}).get("full_name") if isinstance(head.get("repo"), Mapping) else ""
-    head_repo_missing_fork = "repo" in head and head.get("repo") is None and bool(base_repo)
-    return {
-        "number": raw.get("number"), "title": raw.get("title") or "", "body": raw.get("body") or "",
-        "state": str(raw.get("state") or "OPEN").strip().upper(),
-        "createdAt": str(raw.get("created_at") or raw.get("createdAt") or "").strip(),
-        "baseRefName": base.get("ref") or raw.get("baseRefName") or "",
-        "baseRefOid": base.get("sha") or raw.get("baseRefOid") or "",
-        "headRefName": head.get("ref") or raw.get("headRefName") or "",
-        "headRefOid": head.get("sha") or raw.get("headRefOid") or "",
-        "isDraft": bool(raw.get("draft") or raw.get("isDraft")),
-        "isCrossRepository": (
-            bool(raw.get("isCrossRepository"))
-            or head_repo_missing_fork
-            or bool(base_repo and head_repo and str(base_repo).lower() != str(head_repo).lower())
-        ),
-        "author": raw.get("user") or raw.get("author") or {}, "labels": raw.get("labels") or [],
-        "mergeable": raw.get("mergeable"),
-        "mergeable_state": raw.get("mergeable_state") or raw.get("mergeStateStatus") or "",
-    }
 
 def _normalize_graphql_pr(raw: Mapping[str, Any]) -> dict[str, Any]:
     raw_labels = raw.get("labels")
@@ -623,13 +599,6 @@ def dispatch_chatgpt_owner_eval_with_session(
         raise RuntimeError("Dispatcher did not emit verified_conversation_id on stderr (Fail-Closed)")
     return proc.stdout, sid
 
-def dispatch_chatgpt_owner_eval(eval_cmd: Sequence[str], prompt: str, *, timeout_seconds: int | None = None) -> str:
-    """Invoke an external stateless ChatGPT/so-mcp evaluation command via stdin/stdout."""
-    out, _ = dispatch_chatgpt_owner_eval_with_session(
-        eval_cmd, prompt, timeout_seconds=timeout_seconds, require_session_id=False
-    )
-    return out
-
 def _is_retryable_owner_eval_error(exc: BaseException) -> bool:
     """Return True only for explicit transient network/timeout/rate-limit/5xx/EOF or retryable so-mcp errors."""
     if isinstance(exc, (subprocess.TimeoutExpired, TimeoutError)):
@@ -811,50 +780,11 @@ def resolve_max_prs_per_cycle(max_prs_per_cycle: int | None = None) -> int:
         return DEFAULT_MAX_PRS_PER_CYCLE
     return parsed
 
-def _resolve_bounded_float(
-    explicit: float | int | None, *, env_var: str, param_name: str, default: float, min_inclusive: bool,
-    max_allowed: float, clamp_max: bool, env: Mapping[str, Any] | None = None,
-) -> float:
-    def _below_min(v: float) -> bool:
-        return v < 0.0 if min_inclusive else v <= 0.0
-
-    if explicit is not None:
-        if isinstance(explicit, bool) or not isinstance(explicit, (int, float)):
-            _warn_gate(f"invalid {param_name}={explicit!r}; falling back to {default}")
-            return float(default)
-        try:
-            val = float(explicit)
-        except OverflowError:
-            _warn_gate(f"invalid {param_name}={explicit!r}; falling back to {default}")
-            return float(default)
-        if not math.isfinite(val) or _below_min(val) or (not clamp_max and val > max_allowed):
-            _warn_gate(f"invalid {param_name}={explicit!r}; falling back to {default}")
-            return float(default)
-        if clamp_max and val > max_allowed:
-            _warn_gate(f"clamping {param_name}={val} to {max_allowed}")
-            return float(max_allowed)
-        return val
-    raw = (os.environ if env is None else env).get(env_var)
-    if raw is None or (isinstance(raw, str) and not raw.strip()) or isinstance(raw, bool):
-        return float(default)
-    try:
-        parsed = float(str(raw).strip())
-    except (TypeError, ValueError, OverflowError):
-        _warn_gate(f"invalid {env_var}={raw!r}; falling back to {default}")
-        return float(default)
-    if not math.isfinite(parsed) or _below_min(parsed) or (not clamp_max and parsed > max_allowed):
-        _warn_gate(f"out-of-range {env_var}={raw!r}; falling back to {default}")
-        return float(default)
-    if clamp_max and parsed > max_allowed:
-        _warn_gate(f"clamping {env_var}={parsed} to {max_allowed}")
-        return float(max_allowed)
-    return parsed
-
 def resolve_time_budget_seconds(time_budget_seconds: float | int | None = None) -> float:
     return _resolve_bounded_float(
         time_budget_seconds, env_var=TIME_BUDGET_SECONDS_ENV, param_name="time_budget_seconds",
-        default=float(DEFAULT_TIME_BUDGET_SECONDS), min_inclusive=False,
-        max_allowed=float(MAX_ALLOWED_TIME_BUDGET_SECONDS), clamp_max=False,
+        default=float(DEFAULT_TIME_BUDGET_SECONDS), min_value=0.0,
+        max_value=float(MAX_ALLOWED_TIME_BUDGET_SECONDS), min_inclusive=False, clamp_max=False,
     )
 
 def resolve_submit_stagger_seconds(
@@ -862,8 +792,8 @@ def resolve_submit_stagger_seconds(
 ) -> float:
     return _resolve_bounded_float(
         submit_stagger_seconds, env_var=SUBMIT_STAGGER_SECONDS_ENV, param_name="submit_stagger_seconds",
-        default=float(DEFAULT_SUBMIT_STAGGER_SECONDS), min_inclusive=True,
-        max_allowed=float(MAX_ALLOWED_SUBMIT_STAGGER_SECONDS), clamp_max=True, env=env,
+        default=float(DEFAULT_SUBMIT_STAGGER_SECONDS), min_value=0.0,
+        max_value=float(MAX_ALLOWED_SUBMIT_STAGGER_SECONDS), min_inclusive=True, clamp_max=True, env=env,
     )
 
 def resolve_owner_gate_dispatch_timeout(env: Mapping[str, Any] | None = None) -> int:
@@ -876,46 +806,16 @@ def resolve_owner_gate_dispatch_timeout(env: Mapping[str, Any] | None = None) ->
         return DEFAULT_OWNER_GATE_DISPATCH_TIMEOUT_SECONDS
     return val if 0 < val <= MAX_OWNER_GATE_DISPATCH_TIMEOUT_SECONDS else DEFAULT_OWNER_GATE_DISPATCH_TIMEOUT_SECONDS
 
-def _resolve_clamped_positive_int(
-    explicit: int | None, *, env_var: str, default: int, max_allowed: int, env: Mapping[str, Any] | None = None,
-) -> int:
-    if explicit is not None:
-        if isinstance(explicit, bool) or not isinstance(explicit, int) or explicit <= 0:
-            _warn_gate(f"invalid {env_var} override={explicit!r}; falling back to {default}")
-            return default
-        if explicit > max_allowed:
-            _warn_gate(f"clamping {env_var} override={explicit} to {max_allowed}")
-            return max_allowed
-        return explicit
-    raw = (os.environ if env is None else env).get(env_var)
-    if raw is None or (isinstance(raw, str) and not raw.strip()):
-        return default
-    if isinstance(raw, bool) or not isinstance(raw, (str, int)):
-        _warn_gate(f"invalid {env_var}={raw!r}; falling back to {default}")
-        return default
-    try:
-        parsed = int(str(raw).strip())
-    except ValueError:
-        _warn_gate(f"invalid {env_var}={raw!r}; falling back to {default}")
-        return default
-    if parsed <= 0:
-        _warn_gate(f"out-of-range {env_var}={raw!r}; falling back to {default}")
-        return default
-    if parsed > max_allowed:
-        _warn_gate(f"clamping {env_var}={parsed} to {max_allowed}")
-        return max_allowed
-    return parsed
-
 def resolve_max_concurrent_prs(max_concurrent_prs: int | None = None, *, env: Mapping[str, Any] | None = None) -> int:
-    return _resolve_clamped_positive_int(
+    return _resolve_bounded_int(
         max_concurrent_prs, env_var=MAX_CONCURRENT_PRS_ENV, default=DEFAULT_MAX_CONCURRENT_PRS,
-        max_allowed=MAX_ALLOWED_CONCURRENT_PRS, env=env,
+        min_value=1, max_value=MAX_ALLOWED_CONCURRENT_PRS, env=env,
     )
 
 def resolve_max_in_flight_dispatches(max_in_flight_dispatches: int | None = None, *, env: Mapping[str, Any] | None = None) -> int:
-    return _resolve_clamped_positive_int(
+    return _resolve_bounded_int(
         max_in_flight_dispatches, env_var=MAX_IN_FLIGHT_DISPATCHES_ENV, default=DEFAULT_MAX_IN_FLIGHT_DISPATCHES,
-        max_allowed=MAX_ALLOWED_IN_FLIGHT_DISPATCHES, env=env,
+        min_value=1, max_value=MAX_ALLOWED_IN_FLIGHT_DISPATCHES, env=env,
     )
 
 def resolve_stale_attempt_ttl_seconds(ttl: int | None = None, *, env: Mapping[str, Any] | None = None) -> int:
@@ -935,17 +835,6 @@ def _entry_run_int(val: Any) -> int:
         return int(val)
     except (TypeError, ValueError):
         return 0
-
-def _is_pid_alive(pid: int) -> bool:
-    if pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-        return True
-    except PermissionError:
-        return True
-    except OSError:
-        return False
 
 def _save_attempt_state_atomic(path: Path, data: Mapping[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -1185,27 +1074,6 @@ def _is_transient_owner_review_error(exc: BaseException) -> bool:
         isinstance(exc, (TimeoutError, subprocess.TimeoutExpired, ConnectionError))
         or getattr(exc, "transient", False) is True
     )
-
-def _pr_scan_priority(pr: Mapping[str, Any]) -> tuple[int, int]:
-    from scripts.ci._release_train_integration_helpers import parse_retroactive_attestation_commits
-    from scripts.ci.release_train_selection import BLOCKING_LABELS
-
-    try:
-        pr_number = int(pr.get("number") or 0)
-    except (TypeError, ValueError):
-        pr_number = 0
-    labels = {
-        str(lbl.get("name") if isinstance(lbl, Mapping) else lbl).strip().lower()
-        for lbl in (pr.get("labels") or ())
-    }
-    if _pr_has_conflict(pr) or any(lb.lower() in labels for lb in BLOCKING_LABELS):
-        return (2, pr_number)
-    is_draft = bool(pr.get("isDraft") or pr.get("draft"))
-    if not is_draft and parse_retroactive_attestation_commits(pr.get("body")):
-        return (-1, pr_number)
-    if _READY_FOR_RELEASE_LABEL in labels:
-        return (0, pr_number)
-    return (1, pr_number)
 
 @dataclass(frozen=True)
 class OwnerGateReceipt:

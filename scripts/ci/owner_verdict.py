@@ -22,7 +22,7 @@ sys.modules.setdefault("scripts.ci.owner_verdict", sys.modules[__name__])
 
 from owner_rejection import parse_rejection_scope
 from owner_scope_roster import (
-    DEFAULT_CONFIG_PATH, _CONTROL_PLANE_ROOT, _read_repo_file,
+    _CONTROL_PLANE_ROOT, _read_repo_file,
     build_release_train_context_line as _build_release_train_context_line,
     build_stage1_prior_approvals_block as _build_stage1_prior_approvals_block,
     build_stage1_roster_block as _build_stage1_roster_block, compute_owner_domain_scope_fingerprint,
@@ -32,8 +32,8 @@ from release_train_drift_gate import log_domain_prompt_scope, scope_owner_review
 from release_train_eleven_questions import (
     _ASCII_NON_LF_RE, _AUTH_LT_SECOND_CHARS, _FENCE_LINE_RE, _LINE_BREAK_CHARS, _LINE_BREAK_RE,
     _NEXT_INTERESTING_NO_HTML_RE, _NEXT_INTERESTING_RE, _find_closing_backticks, _find_html_comment_end,
-    _find_html_tag_end, _get_close_fence_re, _has_auth_html_marker, _has_html_for_scan, _next_interesting_bt_only,
-    _next_line_span, _skip_auth_html_block, _skip_blockquote_lines, _strip_non_authoritative_text,
+    _find_html_tag_end, _has_auth_html_marker, _has_html_for_scan, _next_interesting_bt_only,
+    _next_line_span, _scan_closed_fence, _skip_auth_html_block, _skip_blockquote_lines, _strip_non_authoritative_text,
     _try_skip_inline_html_tag, extract_zh_owner_prompt, mask_inline_backticks_preserving_offsets,
     strip_code_for_conflict_scan, strip_leading_yaml_frontmatter, strip_non_authoritative_block_markdown,
     strip_non_authoritative_both_with_meta, validate_eleven_questions_reply,
@@ -41,12 +41,10 @@ from release_train_eleven_questions import (
 from release_train_prompt_budget import enforce_owner_prompt_byte_budget
 
 DEFAULT_GLOBAL_CONTRACT_PATH = "14-ai-development/prompts/global/chatgpt-session-contract-v2.zh-CN.md"
-PR_NUM_RE = re.compile(r"#?(\d+)")
 
 VERDICT_APPROVE = "APPROVE"
 VERDICT_REJECT = "REJECT"
 VERDICT_UNKNOWN = "UNKNOWN"
-VALID_TRI_STATE_VERDICTS = frozenset({VERDICT_APPROVE, VERDICT_REJECT, VERDICT_UNKNOWN})
 VERDICT_CLASSIFICATION_APPROVED = "approved"
 VERDICT_CLASSIFICATION_BUSINESS_REJECT = "business_reject"
 VERDICT_CLASSIFICATION_BUG = "bug"
@@ -213,19 +211,6 @@ class _TrailingFenceMatch:
 class _FencedApprovalScan:
     trailing: _TrailingFenceMatch | None = None
     closed_inners: tuple[str, ...] = ()
-
-def _scan_closed_fence(s: str, pos: int, fchar: str, flen: int, lf_only: bool = False) -> tuple[int, int, int] | None:
-    m = _get_close_fence_re(fchar, flen, lf_only).search(s, pos)
-    if m is None:
-        return None
-    cs, ce = m.start(), m.end()
-    n, np = len(s), ce
-    if ce < n:
-        if s[ce] == "\r" and ce + 1 < n and s[ce + 1] == "\n":
-            np = ce + 2
-        elif s[ce] in _LINE_BREAK_CHARS:
-            np = ce + 1
-    return cs, ce, np
 
 def _ends_with_closing_fence_line(trimmed: str) -> bool:
     k = len(trimmed) - 1
@@ -553,10 +538,6 @@ def _normalize_pre_html(text: str) -> str:
         return _LINE_BREAK_RE.sub("\n", text) if _ASCII_NON_LF_LB_RE.search(text) is not None else text
     return _normalize_unicode_chars(_LINE_BREAK_RE.sub("\n", text))
 
-def _normalize_conflict_text(text: str) -> str:
-    norm = _normalize_pre_html(text)
-    return _strip_safe_html_inline_tags(norm) if "<" in norm else norm
-
 def _iter_html_normalized_variants(text: str, *, include_spaced_unknown: bool = False, attr_conflict_fn: Callable[[str], bool] | None = None):
     norm_pre = _normalize_pre_html(text)
     if "<" not in norm_pre:
@@ -649,9 +630,6 @@ def _strip_outside_line_prefix_with_meta(line: str, *, strip_emphasis: bool = Tr
     while end > pos and s[end - 1] in " \t":
         end -= 1
     return s[pos:end], has_q
-
-def _strip_outside_line_prefix(line: str) -> str:
-    return _strip_outside_line_prefix_with_meta(line)[0]
 
 def _normalize_clause(seg: str) -> str:
     s = _strip_outer_brackets(seg.lstrip(" \t#>-+"))
@@ -1668,13 +1646,6 @@ def _parse_single_approval_block_with_code(
     if verdict == VERDICT_APPROVE and _summary_has_body_conflict(summary):
         return None, f"Owner {expected_owner}: conflicting rejection phrase in summary (Fail-Closed)", BUG_CODE_CONFLICTING_VERDICT
     return OwnerApproval(owner=owner, release_sha=sha, session_id=sid, verdict=verdict, rejected_prs=parsed_rej, summary=summary, batch_block=is_bb), "OK", ""
-
-def _parse_single_approval_block(
-    body: str, *, expected_owner: str, expected_sha: str,
-    expected_session_id: str | None = None, require_expected_session_id: bool = False,
-) -> tuple[OwnerApproval | None, str]:
-    item, reason, _ = _parse_single_approval_block_with_code(body, expected_owner=expected_owner, expected_sha=expected_sha, expected_session_id=expected_session_id, require_expected_session_id=require_expected_session_id)
-    return item, reason
 
 def _collect_approval_candidates(
     auth_text: str,
