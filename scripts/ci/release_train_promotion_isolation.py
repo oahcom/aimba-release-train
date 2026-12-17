@@ -6,7 +6,6 @@ degrade cyclomatic complexity, and share `SubsetProbeCache` / `run_bisect_probe`
 """
 from __future__ import annotations
 
-import subprocess
 import sys
 sys.modules.setdefault("release_train_promotion_isolation", sys.modules[__name__])
 sys.modules.setdefault("scripts.ci.release_train_promotion_isolation", sys.modules[__name__])
