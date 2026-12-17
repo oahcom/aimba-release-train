@@ -8,7 +8,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 try:
     from gh_transient_retry import is_transient_error
@@ -18,6 +18,20 @@ except ImportError:
     from scripts.ci.release_train_signal_guard import RunCancelledError  # type: ignore[no-redef]
 
 _RETRY_AFTER_RE = re.compile(r"retry[- ]after[^0-9]{0,8}(\d+(?:\.\d+)?)", re.IGNORECASE)
+
+
+def check_run_recency_key(run: Mapping[str, Any], idx: int) -> Tuple[int, str, int]:
+    """Sort key for GitHub Check Runs: monotonic id first, then timestamp, then list order."""
+    raw_id = run.get("id")
+    if isinstance(raw_id, bool) or raw_id is None:
+        run_id = 0
+    else:
+        try:
+            run_id = int(raw_id)
+        except (TypeError, ValueError):
+            run_id = 0
+    ts = str(run.get("created_at") or run.get("started_at") or run.get("completed_at") or "")
+    return (run_id, ts, -idx)
 
 
 def _extract_retry_after_seconds(exc: BaseException) -> Optional[float]:

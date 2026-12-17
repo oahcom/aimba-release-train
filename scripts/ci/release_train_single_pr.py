@@ -27,6 +27,7 @@ for _k in ("release_train_single_pr", "scripts.ci.release_train_single_pr"):
     sys.modules.setdefault(_k, _MOD)
 
 from owner_gate_state import verify_trusted_p0_hotfix_actor
+from release_train_check_runs import check_run_recency_key
 from release_train_evidence import DEFAULT_SESSION_DB, parse_strict_final_verdict
 from release_train_receipt_ledger import (
     PR_REVIEW_RECEIPTS_TABLE,
@@ -157,7 +158,7 @@ def _eval_checks(runs: Any, req: Any) -> tuple[bool, list[str]]:
     if not req:
         return True, []
     pairs = {(c.context, int(c.app_id)) for c in req}
-    latest: Dict[tuple[str, int], tuple[tuple[str, int, int], str, str]] = {}
+    latest: Dict[tuple[str, int], tuple[tuple[int, str, int], str, str]] = {}
     for idx, run in enumerate(runs or ()):
         app = run.get("app")
         if not isinstance(app, Mapping) or app.get("id") is None:
@@ -168,11 +169,7 @@ def _eval_checks(runs: Any, req: Any) -> tuple[bool, list[str]]:
             continue
         if pair not in pairs:
             continue
-        key = (
-            str(run.get("created_at") or run.get("started_at") or run.get("completed_at") or ""),
-            int(run.get("id") or 0),
-            -idx,
-        )
+        key = check_run_recency_key(run, idx)
         if pair not in latest or key > latest[pair][0]:
             latest[pair] = (
                 key,

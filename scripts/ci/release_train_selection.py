@@ -23,6 +23,7 @@ from release_train_common import (
     parse_required_checks_json,
     read_origin_main_required_checks_raw,
 )
+from release_train_check_runs import check_run_recency_key
 from release_train_evidence import verify_review_evidence
 from release_train_evidence import resolve_selection_commit_timestamp
 from release_train_issue_close import make_github_issue_verifier, verify_pr_issue_binding
@@ -124,7 +125,7 @@ class CandidatePR:
 
 
 def evaluate_checks(check_runs: Sequence[Dict[str, Any]], required: Sequence[str] = REQUIRED_CHECKS) -> Tuple[str, List[str]]:
-    latest: Dict[str, Tuple[Tuple[str, int, int], str, str]] = {}
+    latest: Dict[str, Tuple[Tuple[int, str, int], str, str]] = {}
     for idx, run in enumerate(check_runs or []):
         name = run.get("name") or ""
         if name not in required:
@@ -132,10 +133,7 @@ def evaluate_checks(check_runs: Sequence[Dict[str, Any]], required: Sequence[str
         app_info = run.get("app")
         if not isinstance(app_info, dict) or app_info.get("id") is None or int(app_info["id"]) != REQUIRED_CHECKS_APP_ID:
             continue
-        ts = str(run.get("created_at") or run.get("started_at") or run.get("completed_at") or "")
-        run_id = int(run.get("id") or 0)
-        # GitHub Check Runs API returns newest first; break ties deterministically by higher (ts, id) or earlier index (-idx)
-        key = (ts, run_id, -idx)
+        key = check_run_recency_key(run, idx)
         status = (run.get("status") or "").lower()
         conclusion = (run.get("conclusion") or "").lower()
         prev = latest.get(name)

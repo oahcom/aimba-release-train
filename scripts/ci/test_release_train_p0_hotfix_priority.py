@@ -255,6 +255,38 @@ class TestP0HotfixPriorityAndSelection(unittest.TestCase):
         self.assertEqual(dispatched, [9001, 3000])
         self.assertEqual(v_calls, [9001])
 
+    def test_pr_scan_priority_and_sort_propagate_cancel_and_rate_limit(self) -> None:
+        from scripts.ci.gh_transient_retry import RateLimitExceededError
+        from scripts.ci.release_train_signal_guard import RunCancelledError
+
+        hotfix_pr = _make_pr(8001, labels=[sp.P0_HOTFIX_LABEL])
+        regular_pr = _make_pr(8000, labels=["ready-for-release"])
+
+        def _raise_cancel(*_a: object) -> tuple[bool, str]:
+            raise RunCancelledError("sigterm")
+
+        def _raise_rate_limit(*_a: object) -> tuple[bool, str]:
+            raise RateLimitExceededError("rate limited")
+
+        def _raise_runtime(*_a: object) -> tuple[bool, str]:
+            raise RuntimeError("transient 500")
+
+        with self.assertRaises(RunCancelledError):
+            sp.pr_scan_priority_key(hotfix_pr, repo=REPO, trusted_logins=TRUSTED, hotfix_verifier_fn=_raise_cancel)
+        with self.assertRaises(RateLimitExceededError):
+            sp.pr_scan_priority_key(hotfix_pr, repo=REPO, trusted_logins=TRUSTED, hotfix_verifier_fn=_raise_rate_limit)
+        with self.assertRaises(RunCancelledError):
+            sp.sort_eligible_prs_for_owner_gate([regular_pr, hotfix_pr], repo=REPO, trusted_logins=TRUSTED, hotfix_verifier_fn=_raise_cancel)
+        with self.assertRaises(RateLimitExceededError):
+            sp.sort_eligible_prs_for_owner_gate([regular_pr, hotfix_pr], repo=REPO, trusted_logins=TRUSTED, hotfix_verifier_fn=_raise_rate_limit)
+
+        self.assertEqual(
+            sp.pr_scan_priority_key(hotfix_pr, repo=REPO, trusted_logins=TRUSTED, hotfix_verifier_fn=_raise_runtime),
+            (sp.TIER_REGULAR, 8001),
+        )
+        ordered = sp.sort_eligible_prs_for_owner_gate([hotfix_pr, regular_pr], repo=REPO, trusted_logins=TRUSTED, hotfix_verifier_fn=_raise_runtime)
+        self.assertEqual([int(p["number"]) for p in ordered], [8000, 8001])
+
 
 if __name__ == "__main__":
     unittest.main()
