@@ -23,7 +23,13 @@ from scripts.ci.release_train_integration import (
     _zero_diff_bridge_release_parent,
     audit_integrated_commits,
 )
-from scripts.ci.release_train_selection_replay import _slice_and_verify_batch_prefix
+from scripts.ci.release_train_common import IntegrationLookupCache
+from scripts.ci.release_train_selection_replay import (
+    _collect_raw_integration_commits,
+    _record_top_up_unverified,
+    _slice_and_verify_batch_prefix,
+    _top_up_replayed_slots,
+)
 
 
 def _run_git(repo: Path, args: List[str] | tuple[str, ...]) -> subprocess.CompletedProcess[str]:
@@ -256,6 +262,66 @@ class BridgeTargetRefTests(unittest.TestCase):
             self.assertEqual(state["skip_reason"], "target_ref_unresolvable")
 
 
+class StructuralBridgeReachabilityTests(unittest.TestCase):
+    """P1-4: structural skips only bridge for the DAG-safe full-branch case, and only when the
+    reachable history is fully accounted for (no convergence-merge or tip shortcut)."""
+
+    def _scenario(self, tmp: Path) -> Dict[str, Any]:
+        repo = _init_repo(tmp)
+        _ok(repo, "checkout", "-b", "release/2026-12-09")
+        r1 = _commit(repo, {"a.txt": "a\n"}, "feat: a (#1)")
+        _ok(repo, "checkout", "main")
+        _ok(repo, "checkout", "-b", "release/2026-12-16")
+        _ok(repo, "merge", "--no-ff", "--no-commit", "release/2026-12-09")
+        _ok(repo, "commit", "--no-edit")
+        bridge = _ok(repo, "rev-parse", "HEAD")
+        tip = _commit(repo, {"c.txt": "c\n"}, "feat: c (#3)")
+        return {"repo": repo, "r1": r1, "bridge": bridge, "tip": tip, "ref": "refs/heads/release/2026-12-16"}
+
+    def _resolve(self, scenario: Dict[str, Any], audited: List[str], *, structural: List[str], full: bool):
+        prepared = [{"commit": {"sha": sha}, "pr_number": idx + 1} for idx, sha in enumerate(audited)]
+        state: Dict[str, Any] = {}
+        resolved = resolve_staging_integration_ref(
+            lambda args: _run_git(scenario["repo"], args), _ok(scenario["repo"], "rev-parse", "main"),
+            scenario["ref"], prepared_verified=prepared, commit_shas=audited,
+            commit_shas_count=len(audited), already_replayed_shas=set(),
+            isolated_unverified=[], unverified_integrated=[], bridge_state=state,
+            expected_target_sha=scenario["tip"], structural_skip_shas=structural,
+            full_branch_fast_forward=full,
+        )
+        return resolved, state
+
+    def test_bridge_only_branch_with_structural_skip_requires_linear_replay(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="art-p14-linear-") as tmp:
+            scenario = self._scenario(Path(tmp))
+            resolved, state = self._resolve(
+                scenario, [scenario["r1"], scenario["tip"]], structural=[scenario["bridge"]], full=False,
+            )
+            self.assertIsNone(resolved)
+            self.assertTrue(state["skipped_bridge"])
+            self.assertEqual(state["skip_reason"], "structural_skips_require_linear_replay")
+
+    def test_full_branch_dag_safe_bridge_returns_audited_tip(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="art-p14-full-") as tmp:
+            scenario = self._scenario(Path(tmp))
+            resolved, state = self._resolve(
+                scenario, [scenario["r1"], scenario["tip"]], structural=[scenario["bridge"]], full=True,
+            )
+            self.assertEqual(resolved, scenario["tip"])
+            self.assertFalse(state["skipped_bridge"])
+            self.assertIsNone(state["skip_reason"])
+
+    def test_unaccounted_reachable_commit_refuses_bridge(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="art-p14-unaccounted-") as tmp:
+            scenario = self._scenario(Path(tmp))
+            resolved, state = self._resolve(
+                scenario, [scenario["tip"]], structural=[scenario["bridge"]], full=True,
+            )
+            self.assertIsNone(resolved)
+            self.assertTrue(state["skipped_bridge"])
+            self.assertEqual(state["skip_reason"], "unaccounted_reachable_commits")
+
+
 class RecordIdentityTests(unittest.TestCase):
     """P1-3: a malformed non-empty PR number is never folded into the bare-commit identity."""
 
@@ -374,11 +440,14 @@ class StructuralSkipDenominatorTests(unittest.TestCase):
             verify_ancestor_release_base=lambda base, rel: (True, ""),
         ) is not None
 
-    def _slice(self, scenario: Dict[str, Any], raw: List[str], is_bridge: Any) -> Dict[str, Any]:
+    def _slice(
+        self, scenario: Dict[str, Any], raw: List[str], is_bridge: Any,
+        *, effective_max: int = 0, bridge_expanded: bool = False,
+    ) -> Dict[str, Any]:
         state: Dict[str, Any] = {}
         commit_shas, partial, cut = _slice_and_verify_batch_prefix(
             None, str(scenario["repo"]), scenario["main"], raw, set(),
-            effective_max=0, bridge_expanded=False,
+            effective_max=effective_max, bridge_expanded=bridge_expanded,
             get_subject=lambda sha: "", get_pr_meta=lambda number: {},
             resolve_pr_num=lambda sha: None, is_bridge=is_bridge, batch_state=state,
         )
@@ -439,6 +508,184 @@ class StructuralSkipDenominatorTests(unittest.TestCase):
             self.assertEqual(result["state"]["selected_commits"], 1)
             self.assertEqual(result["state"]["total_pending_commits"], 1)
             self.assertNotIn("structural_skip_commits", result["state"])
+
+    def _multi_scenario(self, tmp: Path) -> Dict[str, Any]:
+        repo = _init_repo(tmp)
+        base = _ok(repo, "rev-parse", "HEAD")
+        _ok(repo, "checkout", "-b", "release/2026-12-07", base)
+        _commit(repo, {"old.txt": "old\n"}, "feat: earlier release (#100)")
+        _ok(repo, "checkout", "-b", "release/2026-12-16", base)
+        _ok(repo, "merge", "--no-ff", "--no-edit", "-m", "chore: bridge earlier release", "release/2026-12-07")
+        bridge = _ok(repo, "rev-parse", "HEAD")
+        p1 = _commit(repo, {"f1.txt": "p1\n"}, "feat: change one (#101)")
+        p2 = _commit(repo, {"f2.txt": "p2\n"}, "feat: change two (#102)")
+        p3 = _commit(repo, {"f3.txt": "p3\n"}, "feat: change three (#103)")
+        return {"repo": repo, "base": base, "main": base, "bridge": bridge, "p1": p1, "p2": p2, "p3": p3}
+
+    def test_cap_equal_to_auditable_count_covers_full_batch(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="art-gap27-cap-equal-") as tmp:
+            sc = self._multi_scenario(Path(tmp))
+            is_bridge = self._is_bridge(sc)
+            raw = [sc["bridge"], sc["p1"], sc["p2"], sc["p3"]]
+            result = self._slice(sc, raw, is_bridge, effective_max=3, bridge_expanded=True)
+            self.assertFalse(result["partial"])
+            self.assertIsNone(result["cut"])
+            self.assertEqual(result["commit_shas"], [sc["p1"], sc["p2"], sc["p3"]])
+            state = result["state"]
+            self.assertEqual(state["selected_commits"], 3)
+            self.assertEqual(state["total_pending_commits"], 4)
+            self.assertEqual(state["structural_skip_shas"], [sc["bridge"]])
+
+    def test_cut_is_always_auditable_and_scope_limited(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="art-gap27-cut-auditable-") as tmp:
+            sc = self._multi_scenario(Path(tmp))
+            is_bridge = self._is_bridge(sc)
+            # Bridge at the cap boundary position: the auditable prefix is [p1, p2] (cap 2) and the
+            # cut is p2, never the bridge.
+            raw = [sc["p1"], sc["p2"], sc["bridge"], sc["p3"]]
+            result = self._slice(sc, raw, is_bridge, effective_max=2, bridge_expanded=True)
+            self.assertTrue(result["partial"])
+            self.assertEqual(result["cut"], sc["p2"])
+            self.assertNotIn(result["cut"], [sc["bridge"]])
+            self.assertEqual(result["commit_shas"], [sc["p1"], sc["p2"]])
+            state = result["state"]
+            self.assertEqual(state["selected_commits"], 2)
+            self.assertEqual(state["total_pending_commits"], 4)
+            # The bridge sits after the cut: it belongs to a later batch and must not leak in.
+            self.assertNotIn("structural_skip_shas", state)
+            self.assertNotIn("structural_skip_commits", state)
+
+    def test_bridge_before_cut_is_recorded_in_scope(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="art-gap27-cut-scope-") as tmp:
+            sc = self._multi_scenario(Path(tmp))
+            is_bridge = self._is_bridge(sc)
+            raw = [sc["bridge"], sc["p1"], sc["p2"], sc["p3"]]
+            result = self._slice(sc, raw, is_bridge, effective_max=2, bridge_expanded=True)
+            self.assertTrue(result["partial"])
+            self.assertEqual(result["cut"], sc["p2"])
+            self.assertEqual(result["commit_shas"], [sc["p1"], sc["p2"]])
+            self.assertEqual(result["state"]["structural_skip_shas"], [sc["bridge"]])
+            self.assertNotIn(sc["p3"], result["commit_shas"])
+
+    def test_all_bridge_batch_has_no_auditable_commits(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="art-gap27-all-bridge-") as tmp:
+            sc = self._multi_scenario(Path(tmp))
+            is_bridge = self._is_bridge(sc)
+            result = self._slice(sc, [sc["bridge"]], is_bridge, effective_max=2, bridge_expanded=True)
+            self.assertFalse(result["partial"])
+            self.assertIsNone(result["cut"])
+            self.assertEqual(result["commit_shas"], [])
+            self.assertEqual(result["state"]["structural_skip_shas"], [sc["bridge"]])
+            self.assertEqual(result["state"]["selected_commits"], 0)
+
+
+class NestedBridgeExpansionTests(unittest.TestCase):
+    """Gemini P0-1: nested zero-diff bridges must have their whole carried history expanded."""
+
+    def _nested_repo(self, tmp: Path) -> Dict[str, Any]:
+        repo = _init_repo(tmp)
+        base = _ok(repo, "rev-parse", "HEAD")
+        _ok(repo, "checkout", "-b", "release/2026-12-06", base)
+        inner = _commit(repo, {"oldest.txt": "x\n"}, "feat: unaudited inner (#90)")
+        _ok(repo, "checkout", "-b", "release/2026-12-07", base)
+        _ok(repo, "merge", "--no-ff", "--no-edit", "-m", "chore: bridge 12-06 into 12-07", "release/2026-12-06")
+        inner_bridge = _ok(repo, "rev-parse", "HEAD")
+        mid = _commit(repo, {"mid.txt": "m\n"}, "feat: mid (#91)")
+        _ok(repo, "checkout", "-b", "release/2026-12-16", base)
+        _ok(repo, "merge", "--no-ff", "--no-edit", "-m", "chore: bridge 12-07 into 12-16", "release/2026-12-07")
+        outer_bridge = _ok(repo, "rev-parse", "HEAD")
+        tip = _commit(repo, {"new.txt": "n\n"}, "feat: tip (#200)")
+        return {
+            "repo": repo, "main": base, "inner": inner, "inner_bridge": inner_bridge,
+            "mid": mid, "outer_bridge": outer_bridge, "tip": tip,
+        }
+
+    def test_nested_bridge_carries_inner_history_into_audited_raw(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="art-gap27-nested-") as tmp:
+            sc = self._nested_repo(Path(tmp))
+            repo = sc["repo"]
+
+            class _GH:
+                def _run(self, args: List[str], cwd: str | None = None) -> str:
+                    proc = subprocess.run(args, cwd=cwd, capture_output=True, text=True)
+                    if proc.returncode != 0:
+                        raise RuntimeError(proc.stderr)
+                    return proc.stdout
+
+            class _Base:
+                def list_earlier_release_bases(self) -> List[str]:
+                    return ["release/2026-12-06", "release/2026-12-07"]
+
+                def verify_ancestor_release_base(self, branch: str, sha: str) -> tuple[bool, str]:
+                    return True, ""
+
+            cache = IntegrationLookupCache()
+            raw, expanded = _collect_raw_integration_commits(
+                _GH(), str(repo), sc["main"], "release/2026-12-16",
+                "refs/heads/release/2026-12-16", cache, _Base(),
+            )
+            self.assertTrue(expanded)
+            # Every carried commit of the nested bridge is present in raw.
+            self.assertEqual(
+                set(raw),
+                {sc["inner"], sc["inner_bridge"], sc["mid"], sc["outer_bridge"], sc["tip"]},
+            )
+            is_bridge = lambda sha: cache.is_zero_diff_bridge(sha, lambda: False)
+            self.assertFalse(is_bridge(sc["inner"]))
+            self.assertTrue(is_bridge(sc["inner_bridge"]))
+            self.assertFalse(is_bridge(sc["mid"]))
+            self.assertTrue(is_bridge(sc["outer_bridge"]))
+            # The audited sequence keeps the inner unaudited commit; only the two bridges are skips.
+            state: Dict[str, Any] = {}
+            commit_shas, partial, cut = _slice_and_verify_batch_prefix(
+                None, str(repo), sc["main"], raw, set(),
+                effective_max=0, bridge_expanded=False,
+                get_subject=lambda sha: "", get_pr_meta=lambda number: {},
+                resolve_pr_num=lambda sha: None, is_bridge=is_bridge, batch_state=state,
+            )
+            self.assertFalse(partial)
+            self.assertIsNone(cut)
+            self.assertEqual(commit_shas, [sc["inner"], sc["mid"], sc["tip"]])
+            self.assertEqual(state["structural_skip_shas"], [sc["inner_bridge"], sc["outer_bridge"]])
+            self.assertEqual(len(commit_shas) + state["structural_skip_commits"], len(raw))
+
+
+class TopUpStructuralSkipTests(unittest.TestCase):
+    """Gemini P1: top-up scans and ejections never consume structural skips."""
+
+    def test_record_top_up_unverified_ignores_structural_skip_rows(self) -> None:
+        ejections: List[Dict[str, Any]] = []
+        ejected: List[Dict[str, Any]] = []
+        handled = _record_top_up_unverified(
+            [{
+                "commit": {"sha": "b" * 40}, "pr_number": None,
+                "reason": "zero_diff_bridge_parent:structural_skip", "structural_skip": True,
+            }],
+            isolate_unverified=False, replay_ejections=ejections, ejected=ejected,
+        )
+        self.assertFalse(handled)
+        self.assertEqual(ejections, [])
+        self.assertEqual(ejected, [])
+
+    def test_top_up_slots_walk_auditable_sequence_only(self) -> None:
+        audited_chunks: List[List[str]] = []
+
+        def run_audit(shas: List[str], tail_shas: Any = ()) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+            audited_chunks.append(list(shas))
+            return [], []
+
+        bridge = "b" * 40
+        p1, p2 = "1" * 40, "2" * 40
+        state: Dict[str, Any] = {}
+        result = _top_up_replayed_slots(
+            None, "/tmp/unused", [p1, bridge, p2], set(), 1, [], [],
+            effective_max=2, convergence_ref="refs/remotes/origin/release/2026-12-16",
+            run_audit_fn=run_audit,
+            run_git=lambda args: subprocess.CompletedProcess(args, 0, "", ""),
+            batch_state=state, isolate_unverified=False, ejected=[], is_bridge=lambda sha: sha == bridge,
+        )
+        self.assertIsNone(result)
+        self.assertEqual(audited_chunks, [[p2]])
 
 
 if __name__ == "__main__":

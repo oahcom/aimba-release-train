@@ -485,6 +485,9 @@ def audit_and_replay_integration_branch(
 
     def run_audit(shas: Sequence[str], *, tail_shas: Sequence[str] = ()) -> Any:
         call_kwargs = dict(audit_kwargs)
+        # Each audit call owns its tail ledger: stale rows from an earlier call (scan/top-up)
+        # would otherwise be double-counted into this batch's blocked-attestor ledger.
+        tail_blocked_attestor_ledger.clear()
         if tail_shas:
             call_kwargs["tail_commit_shas"] = tuple(tail_shas)
             call_kwargs["tail_blocked_attestor_ledger"] = tail_blocked_attestor_ledger
@@ -548,7 +551,7 @@ def audit_and_replay_integration_branch(
         isolated_unverified=isolated_unverified, effective_max=effective_max, isolate_unverified=isolate_unverified,
         ejected=ejected, batch_state=batch_state, run_audit_fn=run_audit,
         initialize_staging_branch_fn=initialize_staging_branch_fn, eject_replay_failures_fn=eject_replay_failures_fn,
-        lock_file=lock_file, remaining_isolated_out=remaining_isolated,
+        lock_file=lock_file, remaining_isolated_out=remaining_isolated, is_bridge=is_bridge,
     )
     _eject_isolated_unverified_prs(gh, remaining_isolated, today_branch)
     integrated_prs = _finalize_replayed_batch(

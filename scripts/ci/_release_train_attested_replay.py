@@ -149,6 +149,7 @@ def _scan_tail_verified(
     already_replayed_shas: set[str],
     run_audit_fn: Callable[[Sequence[str]], Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]],
     blocked_attestor_ledger: Sequence[Any] = (),
+    structural_skip_shas: Sequence[str] = (),
 ) -> List[Dict[str, Any]]:
     in_batch_prs = {
         int(item["pr_number"])
@@ -168,6 +169,9 @@ def _scan_tail_verified(
         # Blocked-attestor rows were already audited and are accounted for in this batch's
         # ledger; re-feeding them as tail shas would only trigger a redundant re-audit.
         | {_commit_sha_of(item) for item in blocked_attestor_ledger}
+        # Structural skips (zero-diff bridge parents) are decided by the DAG probe, never by
+        # evidence; re-auditing them would only manufacture structural rows in the tail ledger.
+        | {_normalize_sha(sha) for sha in structural_skip_shas}
     )
     tail_shas = [sha for sha in raw_commit_shas if _normalize_sha(sha) not in seen_shas]
     if not tail_shas:
@@ -270,6 +274,7 @@ def prepare_staging_attested_batch(
     extra_verified = _scan_tail_verified(
         verified_integrated, isolated_unverified, raw_commit_shas, already_replayed_shas, run_audit_fn,
         blocked_attestor_ledger=blocked_attestor_ledger,
+        structural_skip_shas=(batch_state or {}).get("structural_skip_shas") or (),
     )
     promoted_verified = _promote_isolated_attested_ancestors(
         verified_integrated, extra_verified, isolated_unverified, raw_commit_shas, ejected, repo_dir,
@@ -383,6 +388,37 @@ def _main_is_ancestor_of_target(
     return getattr(ancestor, "returncode", 1) == 0
 
 
+def _reachable_commits_accounted(
+    run_git: Callable[[Sequence[str]], Any],
+    main_sha: str,
+    target_sha: str,
+    accounted: set[str],
+) -> bool:
+    """Fail-Closed: every commit in ``main_sha..target_sha`` must be audited or structural.
+
+    A first-parent-only accounting check is not enough: a zero-diff bridge carries an earlier
+    release branch's history, and the DAG-safe cut expansion audits those carried commits on the
+    second parent. Walking the reachable set (all parents) is what proves the bridged tip adds no
+    unaudited content. Clean main convergence merges are already in ``already_replayed_shas``
+    (selection adds every ``_is_clean_main_convergence_merge`` commit there), so anything else that
+    is reachable and unaccounted is unaudited history and must refuse the bridge.
+    """
+    if not target_sha:
+        return False
+    try:
+        listing = run_git(["rev-list", f"{main_sha}..{target_sha}"])
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if getattr(listing, "returncode", 1) != 0:
+        return False
+    reachable = {
+        _normalize_sha(line)
+        for line in str(getattr(listing, "stdout", "") or "").split()
+        if line.strip()
+    }
+    return reachable <= accounted
+
+
 def resolve_staging_integration_ref(
     run_git: Callable[[Sequence[str]], Any],
     main_sha: str,
@@ -396,6 +432,8 @@ def resolve_staging_integration_ref(
     unverified_integrated: Sequence[Any],
     bridge_state: Optional[Dict[str, Any]] = None,
     expected_target_sha: Optional[str] = None,
+    structural_skip_shas: Sequence[str] = (),
+    full_branch_fast_forward: bool = False,
 ) -> Optional[str]:
     """Return target_ref for fast-forward staging init only when prepared SHA sequence matches audited commit_shas.
 
@@ -415,6 +453,12 @@ def resolve_staging_integration_ref(
     ``expected_target_sha`` when the caller knows it (the last commit of the audited first-parent
     list), otherwise the last audited batch commit. A ref that moved after the audit therefore
     cannot bridge, and the returned ref is always that immutable SHA.
+
+    Structural skips (zero-diff bridge parents) make the release tip carry merge commits. Bridging
+    onto it is only allowed when the whole auditable branch fits this batch (the DAG-safe
+    ``full_branch_fast_forward`` case, where the cut expansion already audited the carried
+    commits); a plain bridge-only branch replays linearly instead of copying the merges. Even in
+    the allowed case the reachable history is re-proved against the audited set.
     """
     if commit_shas is None:
         _record_bridge_decision(bridge_state, "missing_audited_commit_shas")
@@ -422,6 +466,7 @@ def resolve_staging_integration_ref(
     expected_shas = [_normalize_sha(sha) for sha in commit_shas]
     prepared_shas = [_commit_sha_of(item) for item in prepared_verified]
     effective_count = len(expected_shas) if commit_shas_count is None else commit_shas_count
+    structural_shas = {_normalize_sha(sha) for sha in structural_skip_shas}
     batch_rewritten = (
         prepared_shas != expected_shas
         or len(prepared_shas) != effective_count
@@ -465,6 +510,14 @@ def resolve_staging_integration_ref(
         skip_reason = "target_ref_moved"
     elif isolated_unverified or unverified_integrated:
         skip_reason = "unverified_commits_present"
+    elif structural_shas and not full_branch_fast_forward:
+        skip_reason = "structural_skips_require_linear_replay"
+    elif structural_shas and not _reachable_commits_accounted(
+        run_git, main_sha, target_sha,
+        set(expected_shas) | structural_shas
+        | {_normalize_sha(sha) for sha in already_replayed_shas},
+    ):
+        skip_reason = "unaccounted_reachable_commits"
     elif not ancestor_ok:
         skip_reason = "main_not_ancestor_of_target_ref"
     elif already_replayed_shas and not can_bridge_replayed:
