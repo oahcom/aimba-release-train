@@ -21,8 +21,6 @@ from scripts.ci._release_train_auto_merge_helpers import (
     AUTO_MERGE_UNKNOWN_BACKOFF_SECONDS_ENV,
     AUTO_MERGE_UNKNOWN_RETRIES_ENV,
     AUTO_SQUASH_MERGE_ENV,
-    DEFAULT_GH_MERGE_TIMEOUT_SECONDS,
-    DEFAULT_GH_READ_RETRIES,
     DEFAULT_GH_READ_TIMEOUT_SECONDS,
     DEFAULT_MAX_AUTO_MERGES_PER_CYCLE,
     DEFAULT_UNKNOWN_BACKOFF_SECONDS,
@@ -34,20 +32,10 @@ from scripts.ci._release_train_auto_merge_helpers import (
     MAX_GH_READ_TIMEOUT_SECONDS,
     MAX_UNKNOWN_BACKOFF_SECONDS,
     MAX_UNKNOWN_RETRIES,
-    MIN_AUTO_MERGES_PER_CYCLE,
-    MIN_GH_MERGE_TIMEOUT_SECONDS,
-    MIN_GH_READ_RETRIES,
-    MIN_GH_READ_TIMEOUT_SECONDS,
-    MIN_UNKNOWN_BACKOFF_SECONDS,
-    MIN_UNKNOWN_RETRIES,
-    LOCKED_RECHECK_MAX_TIMEOUT_SECONDS,
     _compute_locked_probe_timeout,
     _invoke_locked_probe,
     _locked_remaining_timeout,
     _is_aborted,
-    _is_mergeable_unknown,
-    _resolve_bounded_float,
-    _resolve_bounded_int,
     _should_retry_unknown_mergeable,
     _sleep_for_unknown_retry,
     resolve_gh_merge_timeout_seconds,
@@ -169,14 +157,16 @@ def _has_retroactive_attestation_marker(text: str) -> bool:
     return _RETROACTIVE_ATTESTATION_MARKER_RE.search(cleaned) is not None
 
 
-def _run_gh_read(
-    fetch_fn: Callable[[int | float], Any],
+def _run_gh_json_read(
+    cmd: Sequence[str],
     *,
+    label: str,
+    empty_json: str = "[]",
     timeout: int | float | None = None,
     attempts: int | None = None,
     env: Mapping[str, Any] | None = None,
 ) -> Any:
-    """Execute a GitHub read probe; attempts == 1 runs single-shot without retry sleep."""
+    """Execute a GitHub CLI JSON read probe; attempts == 1 runs single-shot without retry sleep."""
     eff_attempts = 1 if attempts == 1 else resolve_gh_read_retries(attempts, env=env)
     if (
         eff_attempts == 1
@@ -188,9 +178,22 @@ def _run_gh_read(
         eff_timeout: int | float = min(float(timeout), float(MAX_GH_READ_TIMEOUT_SECONDS))
     else:
         eff_timeout = resolve_gh_read_timeout_seconds(timeout if isinstance(timeout, int) else None, env=env)
+
+    def _fetch() -> Any:
+        proc = subprocess.run(
+            list(cmd), capture_output=True, text=True, timeout=eff_timeout, check=False,
+        )
+        if proc.returncode != 0:
+            stderr = (proc.stderr or "").strip()[:300]
+            raise RuntimeError(f"{label} failed (rc={proc.returncode}): {stderr}")
+        try:
+            return json.loads(proc.stdout or empty_json)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"{label} returned invalid JSON: {exc}") from exc
+
     if eff_attempts <= 1:
-        return fetch_fn(eff_timeout)
-    return run_with_transient_retry(lambda: fetch_fn(eff_timeout), attempts=eff_attempts)
+        return _fetch()
+    return run_with_transient_retry(_fetch, attempts=eff_attempts)
 
 
 def _default_get_pr(
@@ -202,23 +205,13 @@ def _default_get_pr(
     env: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Fetch fresh single-PR state from GitHub before merge to close TOCTOU windows."""
-    def _fetch(eff_timeout: int | float) -> dict[str, Any]:
-        proc = subprocess.run(
-            ["gh", "pr", "view", str(pr_number), "--repo", repo, "--json", _LIVE_PR_JSON_FIELDS],
-            capture_output=True, text=True, timeout=eff_timeout, check=False,
-        )
-        if proc.returncode != 0:
-            stderr = (proc.stderr or "").strip()[:300]
-            raise RuntimeError(f"gh pr view #{pr_number} failed (rc={proc.returncode}): {stderr}")
-        try:
-            raw = json.loads(proc.stdout or "{}")
-        except json.JSONDecodeError as exc:
-            raise RuntimeError(f"gh pr view #{pr_number} returned invalid JSON: {exc}") from exc
-        if not isinstance(raw, Mapping):
-            raise RuntimeError(f"gh pr view #{pr_number} returned non-object JSON")
-        return _normalize_graphql_pr(raw)
-
-    return _run_gh_read(_fetch, timeout=timeout, attempts=attempts, env=env)
+    raw = _run_gh_json_read(
+        ["gh", "pr", "view", str(pr_number), "--repo", repo, "--json", _LIVE_PR_JSON_FIELDS],
+        label=f"gh pr view #{pr_number}", empty_json="{}", timeout=timeout, attempts=attempts, env=env,
+    )
+    if not isinstance(raw, Mapping):
+        raise RuntimeError(f"gh pr view #{pr_number} returned non-object JSON")
+    return _normalize_graphql_pr(raw)
 
 
 def _default_get_pr_comments(
@@ -230,27 +223,17 @@ def _default_get_pr_comments(
     env: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Fetch live PR issue comments from GitHub (single-shot without retry sleep when attempts == 1)."""
-    def _fetch(eff_timeout: int | float) -> list[dict[str, Any]]:
-        proc = subprocess.run(
-            ["gh", "api", "--paginate", "--slurp", f"repos/{repo}/issues/{pr_number}/comments?per_page=100"],
-            capture_output=True, text=True, timeout=eff_timeout, check=False,
-        )
-        if proc.returncode != 0:
-            stderr = (proc.stderr or "").strip()[:300]
-            raise RuntimeError(f"gh api comments #{pr_number} failed (rc={proc.returncode}): {stderr}")
-        try:
-            pages = json.loads(proc.stdout or "[]")
-        except json.JSONDecodeError as exc:
-            raise RuntimeError(f"gh api comments #{pr_number} returned invalid JSON: {exc}") from exc
-        out: list[dict[str, Any]] = []
-        for page in (pages if isinstance(pages, list) else ()):
-            if isinstance(page, list):
-                out.extend(item for item in page if isinstance(item, dict))
-            elif isinstance(page, dict):
-                out.append(page)
-        return out
-
-    return _run_gh_read(_fetch, timeout=timeout, attempts=attempts, env=env)
+    pages = _run_gh_json_read(
+        ["gh", "api", "--paginate", "--slurp", f"repos/{repo}/issues/{pr_number}/comments?per_page=100"],
+        label=f"gh api comments #{pr_number}", timeout=timeout, attempts=attempts, env=env,
+    )
+    out: list[dict[str, Any]] = []
+    for page in (pages if isinstance(pages, list) else ()):
+        if isinstance(page, list):
+            out.extend(item for item in page if isinstance(item, dict))
+        elif isinstance(page, dict):
+            out.append(page)
+    return out
 
 
 def _default_get_check_runs(
@@ -261,25 +244,15 @@ def _default_get_check_runs(
     attempts: int | None = None,
     env: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    def _fetch(eff_timeout: int | float) -> list[dict[str, Any]]:
-        proc = subprocess.run(
-            ["gh", "api", "--paginate", "--slurp", f"repos/{repo}/commits/{head_sha}/check-runs?per_page=100"],
-            capture_output=True, text=True, timeout=eff_timeout, check=False,
-        )
-        if proc.returncode != 0:
-            stderr = (proc.stderr or "").strip()[:300]
-            raise RuntimeError(f"gh api check-runs for {head_sha[:12]} failed (rc={proc.returncode}): {stderr}")
-        try:
-            pages = json.loads(proc.stdout or "[]")
-        except json.JSONDecodeError as exc:
-            raise RuntimeError(f"gh api check-runs returned invalid JSON: {exc}") from exc
-        out: list[dict[str, Any]] = []
-        for page in (pages if isinstance(pages, list) else ()):
-            if isinstance(page, Mapping) and isinstance(page.get("check_runs"), list):
-                out.extend(item for item in page["check_runs"] if isinstance(item, dict))
-        return out
-
-    return _run_gh_read(_fetch, timeout=timeout, attempts=attempts, env=env)
+    pages = _run_gh_json_read(
+        ["gh", "api", "--paginate", "--slurp", f"repos/{repo}/commits/{head_sha}/check-runs?per_page=100"],
+        label=f"gh api check-runs for {head_sha[:12]}", timeout=timeout, attempts=attempts, env=env,
+    )
+    out: list[dict[str, Any]] = []
+    for page in (pages if isinstance(pages, list) else ()):
+        if isinstance(page, Mapping) and isinstance(page.get("check_runs"), list):
+            out.extend(item for item in page["check_runs"] if isinstance(item, dict))
+    return out
 
 
 def _default_run_merge(

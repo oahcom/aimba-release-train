@@ -85,50 +85,66 @@ def _resolve_bounded_int(
 
 
 def _resolve_bounded_float(
-    explicit: float | None,
+    explicit: float | int | None,
     *,
     env_var: str,
     default: float,
     min_value: float,
     max_value: float,
+    min_inclusive: bool = True,
+    clamp_max: bool = True,
+    param_name: str | None = None,
     env: Mapping[str, Any] | None = None,
 ) -> float:
+    def _below_min(v: float) -> bool:
+        return v < min_value if min_inclusive else v <= min_value
+
+    label = param_name or f"{env_var} override"
     if explicit is not None:
-        if (
-            isinstance(explicit, bool)
-            or not isinstance(explicit, (int, float))
-            or not math.isfinite(float(explicit))
-            or float(explicit) < min_value
-        ):
+        if isinstance(explicit, bool) or not isinstance(explicit, (int, float)):
             print(
-                f"[owner-gate] WARNING: invalid {env_var} override={explicit!r}; falling back to {default}",
+                f"[owner-gate] WARNING: invalid {label}={explicit!r}; falling back to {default}",
                 file=sys.stderr,
             )
-            return default
-        if float(explicit) > max_value:
+            return float(default)
+        try:
+            val = float(explicit)
+        except OverflowError:
             print(
-                f"[owner-gate] WARNING: clamping {env_var} override={explicit} to {max_value}",
+                f"[owner-gate] WARNING: invalid {label}={explicit!r}; falling back to {default}",
                 file=sys.stderr,
             )
-            return max_value
-        return float(explicit)
+            return float(default)
+        if not math.isfinite(val) or _below_min(val) or (not clamp_max and val > max_value):
+            print(
+                f"[owner-gate] WARNING: invalid {label}={explicit!r}; falling back to {default}",
+                file=sys.stderr,
+            )
+            return float(default)
+        if clamp_max and val > max_value:
+            print(
+                f"[owner-gate] WARNING: clamping {label}={val} to {max_value}",
+                file=sys.stderr,
+            )
+            return float(max_value)
+        return val
     raw = (os.environ if env is None else env).get(env_var)
     if raw is None or (isinstance(raw, str) and not raw.strip()):
-        return default
+        return float(default)
     if isinstance(raw, bool) or not isinstance(raw, (str, int, float)):
         print(f"[owner-gate] WARNING: invalid {env_var}={raw!r}; falling back to {default}", file=sys.stderr)
-        return default
+        return float(default)
     try:
         parsed = float(str(raw).strip())
-    except ValueError:
+    except (TypeError, ValueError, OverflowError):
         print(f"[owner-gate] WARNING: invalid {env_var}={raw!r}; falling back to {default}", file=sys.stderr)
-        return default
-    if not math.isfinite(parsed) or parsed < min_value:
+        return float(default)
+    if not math.isfinite(parsed) or _below_min(parsed) or (not clamp_max and parsed > max_value):
         print(f"[owner-gate] WARNING: out-of-range {env_var}={raw!r}; falling back to {default}", file=sys.stderr)
-        return default
-    if parsed > max_value:
+        return float(default)
+    if clamp_max and parsed > max_value:
         print(f"[owner-gate] WARNING: clamping {env_var}={parsed} to {max_value}", file=sys.stderr)
-        return max_value
+        return float(max_value)
     return parsed
 
 
