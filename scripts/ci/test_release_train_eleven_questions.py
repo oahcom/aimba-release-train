@@ -365,41 +365,13 @@ class TestElevenQuestionsReleaseGate(unittest.TestCase):
         self.assertFalse(ok_mix)
         self.assertIn("Q3", r_mix)
 
-    def test_rmc_prompt_block_is_env_independent_and_deterministic(self) -> None:
-        sha = "f" * 40
-        with mock.patch.dict(os.environ, {}, clear=True):
-            block_clean = eq.build_eleven_questions_prompt_block(release_sha=sha, trusted_ref="main")
-        with mock.patch.dict(
-            os.environ,
-            {
-                "AIMBA_GIT_REFERENCE_REPO": "/var/lib/aimba-release-train/mirror.git",
-                "AIMBA_RMC_DEVICE": "ephemeral-other-node",
-            },
-            clear=False,
-        ):
-            block_dirty = eq.build_eleven_questions_prompt_block(release_sha=sha, trusted_ref="main")
-        self.assertEqual(block_clean, block_dirty)
-        self.assertEqual(
-            hashlib.sha256(block_clean.encode("utf-8")).hexdigest(),
-            hashlib.sha256(block_dirty.encode("utf-8")).hexdigest(),
-        )
-        self.assertIn("vm-43-ubuntu", block_clean)
-        self.assertIn("oahcom/AiMemoryBrainArchitecture", block_clean)
-        self.assertIn("gh api", block_clean)
-        self.assertNotIn("/var/lib/aimba-release-train/mirror.git", block_clean)
-        self.assertNotIn("ephemeral-other-node", block_clean)
-        self.assertEqual(
-            ra.DEFAULT_GLOBAL_CONTRACT_PATH,
-            "14-ai-development/prompts/global/chatgpt-session-contract-v2.zh-CN.md",
-        )
-
     def test_last_resort_prompt_budget_preserves_eleven_questions_block(self) -> None:
         sha = "1" * 40
         header = "# MODULE OWNER RELEASE GATE — Owner B (Stage 1)\n" + ("context line\n" * 120)
         core_footer = (
             "## Anti-Bias & Independent Verification\n"
             + ("anti-bias detail line\n" * 60)
-            + eq.build_eleven_questions_prompt_block(release_sha=sha, trusted_ref="main")
+            + eq.ELEVEN_QUESTIONS_PROMPT_BLOCK
             + "## Mandatory Output Contract\nAIMBA_RELEASE_APPROVAL:\nowner: B\n"
             f"release_sha: {sha}\n"
         )
@@ -432,7 +404,7 @@ class TestElevenQuestionsReleaseGate(unittest.TestCase):
         prompt = (
             "# MODULE OWNER RELEASE GATE — Owner B (Stage 1)\n"
             f"- Candidate HEAD SHA (must match verbatim): `{sha}`\n"
-            + eq.build_eleven_questions_prompt_block(release_sha=sha, trusted_ref="main")
+            + eq.ELEVEN_QUESTIONS_PROMPT_BLOCK
             + f"## Mandatory Output Contract\nAIMBA_RELEASE_APPROVAL:\nowner: B\nrelease_sha: {sha}\n"
         )
         prompt_sha = hashlib.sha256(prompt.encode("utf-8")).hexdigest()

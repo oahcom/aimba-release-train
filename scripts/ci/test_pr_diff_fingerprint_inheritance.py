@@ -357,7 +357,7 @@ class TestPRDiffFingerprintInheritance(unittest.TestCase):
             fp_mod.compute_pr_diff_fingerprint(self.repo, self.base_2, replay_sha),
             fp_mod.compute_pr_diff_fingerprint(self.repo, self.base_2, self.pr_head_2),
         )
-        self.assertFalse(fp_mod.is_git_ancestor(self.repo, replay_sha, self.pr_head_2))
+        self.assertIs(fp_mod.is_git_ancestor_tri(self.repo, replay_sha, self.pr_head_2), False)
 
         ok_replay, _ = ev.verify_review_evidence(
             [_make_v2_evidence_comment(replay_sha)],
