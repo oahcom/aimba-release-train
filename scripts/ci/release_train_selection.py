@@ -35,6 +35,7 @@ from release_train_selection_replay import (
     _build_replayed_candidate_prs,
     _collect_raw_integration_commits,
     _find_already_replayed_shas,
+    _initialize_and_top_up_staging_branch,
     _resolve_unverified_isolation,
     _audit_with_isolation_slot_budget,
     _slice_and_verify_batch_prefix,
@@ -376,70 +377,6 @@ def _emit_integration_diagnostics_impl(
         "superseded_integrations": superseded,
         "nonstandard_pr_bases": nonstandard,
     }
-
-
-def _initialize_and_top_up_staging_branch(
-    gh: Any, tmpdir: str, main_sha: str, today_branch: str, staging_branch: str, integration_ref: str,
-    *, cut_sha: Optional[str], partial_batch: bool, raw_commit_shas: Sequence[str], already_replayed_shas: set[str],
-    commit_shas: Optional[Sequence[str]] = None, commit_shas_count: int,
-    verified_integrated: List[Dict[str, Any]], unverified_integrated: Sequence[Dict[str, Any]],
-    isolated_unverified: Sequence[Dict[str, Any]], effective_max: int, isolate_unverified: bool,
-    ejected: List[Dict[str, Any]], batch_state: Optional[Dict[str, Any]], run_audit_fn: Callable[[Sequence[str]], Any],
-    initialize_staging_branch_fn: Callable[..., Any], eject_replay_failures_fn: Callable[..., Any],
-    lock_file: Any = None, remaining_isolated_out: Optional[List[Dict[str, Any]]] = None,
-    bridge_state: Optional[Dict[str, Any]] = None,
-) -> Tuple[str, List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """Initialize staging branch from verified integrated commits, top up slots on replay ejections, and eject failures."""
-    verified_integrated = prepare_staging_attested_batch(
-        verified_integrated, raw_commit_shas, already_replayed_shas, run_audit_fn, ejected, batch_state,
-        isolated_unverified=isolated_unverified, repo_dir=tmpdir,
-        blocked_attestor_ledger=(batch_state or {}).get("blocked_attestor_ledger") or (),
-    )
-    run_git = lambda args: subprocess.run(["git", *args], cwd=tmpdir, capture_output=True, text=True, timeout=120)
-    # Fail-Closed (#365): a partial batch without an audited cut must not bridge.
-    target_ref = cut_sha if partial_batch else integration_ref
-    # Single filtering point: filter once here; the resolver consumes these reduced sets verbatim.
-    remaining_isolated = filter_remaining_isolated(isolated_unverified, verified_integrated)
-    remaining_unverified = filter_remaining_isolated(unverified_integrated, verified_integrated)
-    if remaining_isolated_out is not None:
-        remaining_isolated_out[:] = remaining_isolated
-    bridge_state = {} if bridge_state is None else bridge_state
-    expected_target_sha = (
-        cut_sha if partial_batch else (raw_commit_shas[-1] if raw_commit_shas else None)
-    )
-    staging_integration_ref = resolve_staging_integration_ref(
-        run_git, main_sha, target_ref, prepared_verified=verified_integrated,
-        commit_shas=commit_shas, commit_shas_count=commit_shas_count, already_replayed_shas=already_replayed_shas,
-        isolated_unverified=remaining_isolated, unverified_integrated=remaining_unverified,
-        bridge_state=bridge_state, expected_target_sha=expected_target_sha)
-    init_kwargs: Dict[str, Any] = {"integration_ref": staging_integration_ref, "has_unverified": bool(remaining_unverified or remaining_isolated)}
-    try:
-        if "convergence_ref" in inspect.signature(initialize_staging_branch_fn).parameters:
-            init_kwargs["convergence_ref"] = integration_ref
-    except (TypeError, ValueError):
-        pass
-    integration_base_sha, replayed_integrated, replay_ejections = initialize_staging_branch_fn(
-        staging_branch, main_sha, verified_integrated, run_git, **init_kwargs,
-    )
-    integration_base_sha, replayed_integrated, replay_ejections = rollback_unpaired_replayed_commits(staging_branch, main_sha, integration_base_sha, replayed_integrated, replay_ejections, initialize_staging_branch_fn, run_git, init_kwargs)
-    if effective_max > 0 and replay_ejections and len(replayed_integrated) < effective_max:
-        new_head = _top_up_replayed_slots(
-            gh, tmpdir, raw_commit_shas, already_replayed_shas, commit_shas_count,
-            replayed_integrated, replay_ejections,
-            effective_max=effective_max, convergence_ref=integration_ref,
-            run_audit_fn=run_audit_fn, run_git=run_git, batch_state=batch_state,
-            isolate_unverified=isolate_unverified, ejected=ejected,
-            staging_branch=staging_branch, main_sha=main_sha,
-            initialize_staging_branch_fn=initialize_staging_branch_fn, init_kwargs=init_kwargs,
-        )
-        if new_head:
-            integration_base_sha = new_head
-    elif replay_ejections and batch_state is not None:
-        batch_state["partial_batch"] = True
-        batch_state["has_isolated_commits"] = True
-    invoke_eject_replay_failures(eject_replay_failures_fn, gh, replay_ejections, today_branch, main_sha=main_sha, lock_file=lock_file)
-    ejected.extend(replay_ejections)
-    return integration_base_sha, replayed_integrated, replay_ejections
 
 
 def _finalize_replayed_batch(
