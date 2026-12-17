@@ -21,8 +21,7 @@ except ImportError:  # pragma: no cover
     import _release_train_integration_sync as _int_sync  # type: ignore[no-redef]
 
 from release_train_git_utils import merge_tree_conflicts as _merge_tree_conflicts, replay_verified_commits
-from release_train_common import extract_pr_comment_bodies
-from release_train_evidence import REVIEW_EVIDENCE_RE, iter_review_evidence_markers
+from release_train_common import is_positive_int
 
 _is_strict_int = _int_helpers._is_strict_int
 _parse_release_branch_date = _int_helpers._parse_release_branch_date
@@ -164,6 +163,73 @@ def _has_blocking_label(meta: Any) -> Optional[bool]:
 def _has_owner_reject_isolation_comment(meta: Any) -> Optional[bool]:
     """Return marker state; None means the supplied comment container is malformed."""
     return _int_helpers._owner_reject_isolation_comment_state(meta)
+
+
+def _blocked_attestor_reason(meta: Any, *, owner_reject_isolation: bool = False) -> str:
+    """Machine-readable reason for a commit that was blocked before evidence verification."""
+    label_names = _int_helpers._extract_pr_label_names(meta)
+    reasons = sorted({
+        str(name) for name in (label_names or ()) if name in _BLOCKING_INTEGRATED_LABELS
+    })
+    if owner_reject_isolation:
+        reasons.append("owner-reject-isolation")
+    return "blocked_attestor:" + ",".join(reasons or ["unknown"])
+
+
+def _append_blocked_attestors_as_unverified(
+    verified: Sequence[Dict[str, Any]],
+    unverified: Sequence[Dict[str, Any]],
+    blocked_attestors: Sequence[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Expose blocked-attestor drops in the unverified ledger without ever promoting them.
+
+    Runs after retroactive-attestation processing, so these rows cannot enter the generic
+    unverified promotion loop; their only promotion path stays the blocked-attestor helper,
+    which enforces hard non-convergeable labels. Records already promoted there appear in
+    ``verified`` and are not duplicated into the unverified ledger.
+
+    Records are copied, never mutated in place, and every distinct blocked reason for one commit is
+    merged into a single row so no PR number or reason is silently dropped.
+    """
+    verified_shas = {
+        str(rec["commit"].get("sha") or "").strip().lower()
+        for rec in verified
+        if isinstance(rec.get("commit"), Mapping)
+    }
+    seen_shas = {
+        str(rec["commit"].get("sha") or "").strip().lower()
+        for rec in unverified
+        if isinstance(rec.get("commit"), Mapping)
+    }
+    ledger = list(unverified)
+    merged_by_sha: Dict[str, Dict[str, Any]] = {}
+    for record in blocked_attestors:
+        if not isinstance(record, Mapping):
+            continue
+        commit = record.get("commit")
+        sha = str(commit.get("sha") or "").strip().lower() if isinstance(commit, Mapping) else ""
+        if not sha or sha in verified_shas:
+            continue
+        reason = str(record.get("reason") or "blocked_attestor:unknown")
+        merged = merged_by_sha.get(sha)
+        if merged is None and sha in seen_shas:
+            continue
+        if merged is None:
+            merged = dict(record)
+            merged["blocked_attestor"] = True
+            merged["reason"] = reason
+            merged["blocked_attestor_reasons"] = [reason]
+            merged["blocked_attestor_pr_numbers"] = []
+            merged_by_sha[sha] = merged
+            seen_shas.add(sha)
+            ledger.append(merged)
+        elif reason not in merged["blocked_attestor_reasons"]:
+            merged["blocked_attestor_reasons"].append(reason)
+            merged["reason"] = "; ".join(merged["blocked_attestor_reasons"])
+        pr_number = record.get("pr_number")
+        if is_positive_int(pr_number) and pr_number not in merged["blocked_attestor_pr_numbers"]:
+            merged["blocked_attestor_pr_numbers"].append(pr_number)
+    return ledger
 
 
 def _is_allowed_integration_base(base_ref: Any, integration_branch: str) -> Tuple[bool, bool]:
@@ -334,7 +400,9 @@ def _record_audit_exception(
 ) -> None:
     if type(exc).__name__ == "UnsupportedGitVersionError":
         raise exc
+    record.pop("confirmed_bare_commit", None)
     record["reason"] = f"audit error: {exc}"
+    record["metadata_validation_error"] = record["reason"]
     unverified.append(record)
 
 
@@ -371,6 +439,8 @@ def _build_verified_review_evidence(
         ev_sha = str(verified_marker.get("head_sha") or "").strip().lower()
         if re.fullmatch(r"[0-9a-f]{40}", ev_sha):
             out["verified_head_sha"] = ev_sha
+            if re.fullmatch(r"[0-9a-f]{40}", head_ref_oid) and ev_sha != head_ref_oid:
+                out["verified_for_head_ref_oid"] = head_ref_oid
         digest = str(
             verified_marker.get("verified_pr_body_sha256") or verified_marker.get("pr_body_sha256") or ""
         ).strip().lower()
@@ -380,25 +450,147 @@ def _build_verified_review_evidence(
         if isinstance(sup_list, Sequence) and not isinstance(sup_list, (str, bytes, bytearray)):
             out["supersedes_commits"] = [str(x).strip().lower() for x in sup_list if str(x or "").strip()]
         return out
-    for body in reversed(extract_pr_comment_bodies(meta)):
-        for _, obj in iter_review_evidence_markers(body or "", pattern=REVIEW_EVIDENCE_RE):
-            if str(obj.get("verdict") or "").strip().upper() != "APPROVE_2X":
-                continue
-            ev_sha = str(obj.get("head_sha") or "").strip().lower()
-            if not ev_sha or (target_sha and not (target_sha == ev_sha or target_sha.startswith(ev_sha))):
-                continue
-            if re.fullmatch(r"[0-9a-f]{40}", ev_sha):
-                out["verified_head_sha"] = ev_sha
-            digest = str(
-                obj.get("verified_pr_body_sha256") or obj.get("pr_body_sha256") or ""
-            ).strip().lower()
-            if re.fullmatch(r"[0-9a-f]{64}", digest):
-                out["verified_pr_body_sha256"] = digest
-            sup_list = obj.get("supersedes_commits")
-            if isinstance(sup_list, Sequence) and not isinstance(sup_list, (str, bytes, bytearray)):
-                out["supersedes_commits"] = [str(x).strip().lower() for x in sup_list if str(x or "").strip()]
-            return out
     return out
+
+
+def _audit_single_integrated_commit(
+    commit: Any,
+    fetch_pr_meta: Callable[[int], Any],
+    verify_evidence: Callable[[Any], Any],
+    *,
+    repo_dir: str | None,
+    fetch_prs_for_commit: Callable[[str], Any] | None,
+    resolve_pr_number: Callable[[str], Optional[int]] | None,
+    integration_branch: str,
+    verify_ancestor_release_base: Optional[Callable[[str, str], Tuple[bool, str]]],
+    main_sha: str | None,
+    list_earlier_release_bases: Optional[Callable[[], Sequence[str]]],
+    verified: List[Dict[str, Any]],
+    unverified: List[Dict[str, Any]],
+    blocked_attestors: List[Dict[str, Any]],
+    commit_order: Optional[Dict[str, int]] = None,
+    idx: int = 0,
+) -> None:
+    subject = _commit_subject(commit)
+    numbers = extract_pr_numbers_from_commits([subject])
+
+    # One squash commit represents one PR. A terminal (#N) is only a
+    # candidate; if it is an Issue or otherwise does not bind to this
+    # merge commit, use GitHub's authoritative reverse association.
+    number = numbers[0] if numbers else None
+    record: Dict[str, Any] = {
+        "commit": commit,
+        "pr_number": number,
+    }
+
+    try:
+        commit_sha = (
+            str(commit.get("sha") or "")
+            if isinstance(commit, Mapping)
+            else ""
+        )
+
+        if _HEX40_RE.fullmatch(commit_sha) is None:
+            record["reason"] = "integrated commit SHA is missing or invalid"
+            unverified.append(record)
+            return
+        if commit_order is not None:
+            commit_order.setdefault(commit_sha.lower(), idx)
+
+        if _zero_diff_bridge_release_parent(
+            commit_sha, repo_dir=repo_dir, main_sha=main_sha, integration_branch=integration_branch,
+            list_earlier_release_bases=list_earlier_release_bases,
+            verify_ancestor_release_base=verify_ancestor_release_base,
+        ) is not None:
+            # Structural skip, not a promotion: the commit is a zero-diff bridge merge whose only
+            # content is an earlier release branch's history. It is accounted for in the audit
+            # ledger so pending == verified + unverified, but it can never become verified.
+            record["reason"] = "zero_diff_bridge_parent:structural_skip"
+            record["structural_skip"] = True
+            unverified.append(record)
+            return
+
+        if _is_clean_main_convergence_merge(
+            commit_sha, repo_dir=repo_dir, main_sha=main_sha,
+        ):
+            return
+
+        meta = fetch_pr_meta(number) if number is not None else None
+        if (
+            number is not None
+            and isinstance(meta, Mapping)
+            and meta.get("number") != number
+        ):
+            violation = (
+                f"PR metadata returned for #{meta.get('number')} "
+                f"does not match requested #{number}"
+            )
+        else:
+            violation = _integration_contract_violation(
+                meta, commit_sha, integration_branch,
+                verify_ancestor_release_base=verify_ancestor_release_base,
+            )
+        fail_reason = ""
+        if violation is not None:
+            number, meta, fail_reason = _int_helpers.resolve_audit_pr_fallback(
+                commit_sha, number, violation, integration_branch, record,
+                fetch_pr_meta=fetch_pr_meta, resolve_pr_number=resolve_pr_number,
+                fetch_prs_for_commit=fetch_prs_for_commit,
+                verify_ancestor_release_base=verify_ancestor_release_base,
+                contract_violation_fn=_integration_contract_violation,
+                reverse_lookup_fn=_reverse_lookup_pr_meta,
+                is_strict_int_fn=_is_strict_int,
+            )
+        if fail_reason:
+            record["pr_number"] = None
+            record["reason"] = fail_reason
+            unverified.append(record)
+            return
+
+        record["pr_meta"] = meta
+
+        blocking_label = _has_blocking_label(meta)
+        if blocking_label is None:
+            record["reason"] = "PR labels metadata is missing or malformed"
+            record["metadata_validation_error"] = record["reason"]
+            unverified.append(record)
+            return
+        if blocking_label:
+            record["reason"] = _blocked_attestor_reason(meta)
+            record["blocked_attestor"] = True
+            blocked_attestors.append(record)
+            return
+
+        owner_reject_isolation = _has_owner_reject_isolation_comment(meta)
+        if owner_reject_isolation is None:
+            record["reason"] = "PR comments metadata is malformed"
+            record["metadata_validation_error"] = record["reason"]
+            unverified.append(record)
+            return
+        if owner_reject_isolation:
+            record["reason"] = _blocked_attestor_reason(meta, owner_reject_isolation=True)
+            record["blocked_attestor"] = True
+            blocked_attestors.append(record)
+            return
+
+        verify_meta = dict(meta) if isinstance(meta, Mapping) else meta
+        if isinstance(verify_meta, dict):
+            verify_meta["_integration_commit_sha"] = commit_sha
+        outcome = verify_evidence(verify_meta)
+        ok, reason = _int_helpers.evaluate_evidence_outcome(outcome)
+        if ok and isinstance(meta, Mapping):
+            verified_obj = None
+            if isinstance(outcome, tuple) and len(outcome) >= 3 and isinstance(outcome[2], Mapping):
+                verified_obj = outcome[2]
+            elif isinstance(verify_meta, Mapping) and isinstance(verify_meta.get("_verified_review_marker"), Mapping):
+                verified_obj = verify_meta["_verified_review_marker"]
+            record["review_evidence"] = _build_verified_review_evidence(
+                meta, commit_sha, verified_marker=verified_obj,
+            )
+        _record_audit_outcome(ok, reason, record, verified, unverified)
+
+    except Exception as exc:
+        _record_audit_exception(exc, record, unverified)
 
 
 def audit_integrated_commits(
@@ -414,6 +606,8 @@ def audit_integrated_commits(
     verify_ancestor_release_base: Optional[Callable[[str, str], Tuple[bool, str]]] = None,
     main_sha: str | None = None,
     list_earlier_release_bases: Optional[Callable[[], Sequence[str]]] = None,
+    tail_commit_shas: Sequence[str] = (),
+    tail_blocked_attestor_ledger: Optional[List[Dict[str, Any]]] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Fail-closed audit of one squash PR per integrated commit.
 
@@ -422,6 +616,10 @@ def audit_integrated_commits(
     optional commit-to-PR reverse lookup must identify exactly one merged PR
     on the audited integration branch. Both paths run the identical
     four-condition provenance contract before review evidence is consulted.
+
+    ``tail_blocked_attestor_ledger`` is an out-parameter for blocked-attestor rows found while
+    scanning ``tail_commit_shas``. Tail commits are not part of this batch, so those rows are
+    reported separately instead of inflating this batch's ``unverified`` ledger.
     """
     verified: List[Dict[str, Any]] = []
     unverified: List[Dict[str, Any]] = []
@@ -429,119 +627,25 @@ def audit_integrated_commits(
     commit_order: Dict[str, int] = {}
 
     for idx, commit in enumerate(commits):
-        subject = _commit_subject(commit)
-        numbers = extract_pr_numbers_from_commits([subject])
+        _audit_single_integrated_commit(
+            commit,
+            fetch_pr_meta,
+            verify_evidence,
+            repo_dir=repo_dir,
+            fetch_prs_for_commit=fetch_prs_for_commit,
+            resolve_pr_number=resolve_pr_number,
+            integration_branch=integration_branch,
+            verify_ancestor_release_base=verify_ancestor_release_base,
+            main_sha=main_sha,
+            list_earlier_release_bases=list_earlier_release_bases,
+            verified=verified,
+            unverified=unverified,
+            blocked_attestors=blocked_attestors,
+            commit_order=commit_order,
+            idx=idx,
+        )
 
-        # One squash commit represents one PR. A terminal (#N) is only a
-        # candidate; if it is an Issue or otherwise does not bind to this
-        # merge commit, use GitHub's authoritative reverse association.
-        number = numbers[0] if numbers else None
-        record: Dict[str, Any] = {
-            "commit": commit,
-            "pr_number": number,
-        }
-
-        try:
-            commit_sha = (
-                str(commit.get("sha") or "")
-                if isinstance(commit, Mapping)
-                else ""
-            )
-
-            if _HEX40_RE.fullmatch(commit_sha) is None:
-                record["reason"] = "integrated commit SHA is missing or invalid"
-                unverified.append(record)
-                continue
-            commit_order.setdefault(commit_sha.lower(), idx)
-
-            if _zero_diff_bridge_release_parent(
-                commit_sha, repo_dir=repo_dir, main_sha=main_sha, integration_branch=integration_branch,
-                list_earlier_release_bases=list_earlier_release_bases,
-                verify_ancestor_release_base=verify_ancestor_release_base,
-            ) is not None:
-                continue
-
-            if _is_clean_main_convergence_merge(
-                commit_sha, repo_dir=repo_dir, main_sha=main_sha,
-            ):
-                continue
-
-            meta = fetch_pr_meta(number) if number is not None else None
-            if (
-                number is not None
-                and isinstance(meta, Mapping)
-                and meta.get("number") != number
-            ):
-                violation = (
-                    f"PR metadata returned for #{meta.get('number')} "
-                    f"does not match requested #{number}"
-                )
-            else:
-                violation = _integration_contract_violation(
-                    meta, commit_sha, integration_branch,
-                    verify_ancestor_release_base=verify_ancestor_release_base,
-                )
-            fail_reason = ""
-            if violation is not None:
-                number, meta, fail_reason = _int_helpers.resolve_audit_pr_fallback(
-                    commit_sha, number, violation, integration_branch, record,
-                    fetch_pr_meta=fetch_pr_meta, resolve_pr_number=resolve_pr_number,
-                    fetch_prs_for_commit=fetch_prs_for_commit,
-                    verify_ancestor_release_base=verify_ancestor_release_base,
-                    contract_violation_fn=_integration_contract_violation,
-                    reverse_lookup_fn=_reverse_lookup_pr_meta,
-                    is_strict_int_fn=_is_strict_int,
-                )
-            if fail_reason:
-                record["pr_number"] = None
-                record["reason"] = fail_reason
-                unverified.append(record)
-                continue
-
-            merge_obj = meta.get("mergeCommit")
-            merge_sha = str(merge_obj.get("oid") or "")
-            record["pr_meta"] = meta
-
-            blocking_label = _has_blocking_label(meta)
-            if blocking_label is None:
-                record["reason"] = "PR labels metadata is missing or malformed"
-                record["metadata_validation_error"] = record["reason"]
-                unverified.append(record)
-                continue
-            if blocking_label:
-                blocked_attestors.append(record)
-                continue
-
-            owner_reject_isolation = _has_owner_reject_isolation_comment(meta)
-            if owner_reject_isolation is None:
-                record["reason"] = "PR comments metadata is malformed"
-                record["metadata_validation_error"] = record["reason"]
-                unverified.append(record)
-                continue
-            if owner_reject_isolation:
-                blocked_attestors.append(record)
-                continue
-
-            verify_meta = dict(meta) if isinstance(meta, Mapping) else meta
-            if isinstance(verify_meta, dict):
-                verify_meta["_integration_commit_sha"] = commit_sha
-            outcome = verify_evidence(verify_meta)
-            ok, reason = _int_helpers.evaluate_evidence_outcome(outcome)
-            if ok and isinstance(meta, Mapping):
-                verified_obj = None
-                if isinstance(outcome, tuple) and len(outcome) >= 3 and isinstance(outcome[2], Mapping):
-                    verified_obj = outcome[2]
-                elif isinstance(verify_meta, Mapping) and isinstance(verify_meta.get("_verified_review_marker"), Mapping):
-                    verified_obj = verify_meta["_verified_review_marker"]
-                record["review_evidence"] = _build_verified_review_evidence(
-                    meta, commit_sha, verified_marker=verified_obj,
-                )
-            _record_audit_outcome(ok, reason, record, verified, unverified)
-
-        except Exception as exc:
-            _record_audit_exception(exc, record, unverified)
-
-    return _int_helpers.apply_retroactive_pr_attestations(
+    verified, unverified = _int_helpers.apply_retroactive_pr_attestations(
         verified,
         unverified,
         repo_dir=repo_dir,
@@ -549,6 +653,68 @@ def audit_integrated_commits(
         append_verified_via_fn=_append_verified_via,
         blocked_attestors=blocked_attestors,
     )
+    tail_blocked: List[Dict[str, Any]] = []
+    if unverified and tail_commit_shas and repo_dir:
+        unverified_shas = {
+            sha
+            for rec in unverified
+            if isinstance(rec.get("commit"), Mapping)
+            and _HEX40_RE.fullmatch(sha := str(rec["commit"].get("sha") or "").strip().lower())
+        }
+        if unverified_shas:
+            tail_verified: List[Dict[str, Any]] = []
+            tail_unverified: List[Dict[str, Any]] = []
+            for raw_tail_sha in tail_commit_shas:
+                tail_sha = str(raw_tail_sha or "").strip()
+                tail_sha_lower = tail_sha.lower()
+                if _HEX40_RE.fullmatch(tail_sha) is None or tail_sha_lower in commit_order:
+                    continue
+                tail_msg = _int_helpers._read_git_commit_message(repo_dir, tail_sha)
+                if not tail_msg:
+                    continue
+                declared = parse_retroactive_attestation_commits(tail_msg)
+                if not (declared & unverified_shas):
+                    continue
+                tail_subject = tail_msg.splitlines()[0] if tail_msg else ""
+                _audit_single_integrated_commit(
+                    {"sha": tail_sha, "subject": tail_subject, "message": tail_msg},
+                    fetch_pr_meta,
+                    verify_evidence,
+                    repo_dir=repo_dir,
+                    fetch_prs_for_commit=fetch_prs_for_commit,
+                    resolve_pr_number=resolve_pr_number,
+                    integration_branch=integration_branch,
+                    verify_ancestor_release_base=verify_ancestor_release_base,
+                    main_sha=main_sha,
+                    list_earlier_release_bases=list_earlier_release_bases,
+                    verified=tail_verified,
+                    unverified=tail_unverified,
+                    blocked_attestors=tail_blocked,
+                )
+            if tail_verified:
+                # Tail-blocked rows are outside this batch. They are ledger-only (reported through
+                # ``tail_blocked_attestor_ledger``) and must never be promotion candidates: passing
+                # them as ``blocked_attestors`` let a later tail attestor promote a tail row into
+                # this batch's ``verified`` list, breaking the `verified + unverified <= commits`
+                # denominator. Only the batch's own blocked rows are eligible for promotion here.
+                verified, unverified = _int_helpers.apply_retroactive_pr_attestations(
+                    verified,
+                    unverified,
+                    repo_dir=repo_dir,
+                    commit_order=commit_order,
+                    append_verified_via_fn=_append_verified_via,
+                    blocked_attestors=blocked_attestors,
+                    extra_attestor_verified=tail_verified,
+                )
+    # Only the audited batch's own blocked attestors belong in this batch's ledger. Tail-scan rows
+    # describe commits outside ``commits``; counting them here would make
+    # len(verified) + len(unverified) exceed the audited commit count.
+    unverified = _append_blocked_attestors_as_unverified(verified, unverified, blocked_attestors)
+    if tail_blocked_attestor_ledger is not None:
+        tail_blocked_attestor_ledger[:] = _append_blocked_attestors_as_unverified(
+            verified, tail_blocked_attestor_ledger, tail_blocked,
+        )
+    return verified, unverified
 
 
 

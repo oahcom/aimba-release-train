@@ -87,11 +87,14 @@ class TestResolvePrNumberByCommitSha(unittest.TestCase):
     def test_returns_none_when_no_merged_pr_matches_commit_sha(self) -> None:
         payload = [[
             {"number": 2851, "merged_at": None, "merge_commit_sha": SHA_2949},
-            {"number": 2948, "merged_at": "2026-12-07T07:00:00Z", "merge_commit_sha": SHA_OTHER},
         ]]
         self.assertIsNone(
             resolve_pr_number_by_commit_sha(REPO, SHA_2949, lambda _cmd: json.dumps(payload))
         )
+        clear_commit_pr_cache()
+        mismatch = [[{"number": 2948, "merged_at": "2026-12-07T07:00:00Z", "merge_commit_sha": SHA_OTHER}]]
+        with self.assertRaisesRegex(ValueError, "mismatched merge_commit_sha"):
+            resolve_pr_number_by_commit_sha(REPO, SHA_2949, lambda _cmd: json.dumps(mismatch))
         clear_commit_pr_cache()
         self.assertIsNone(
             resolve_pr_number_by_commit_sha(REPO, SHA_2949, lambda _cmd: "[]")

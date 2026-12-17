@@ -111,9 +111,20 @@ def _read_git_commit_message(repo_dir: str, commit_sha: str) -> Optional[str]:
             ["git", "show", "-s", "--format=%B", commit_sha],
             cwd=repo_dir, capture_output=True, text=True, check=False, timeout=60,
         )
-    except (subprocess.TimeoutExpired, OSError):
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        print(
+            f"WARNING: git show failed while reading commit message for {commit_sha[:12]}: {type(exc).__name__}: {exc}",
+            file=sys.stderr,
+        )
         return None
-    return proc.stdout if proc.returncode == 0 else None
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()[:200]
+        print(
+            f"WARNING: git show exited with rc={proc.returncode} for {commit_sha[:12]}: {detail}",
+            file=sys.stderr,
+        )
+        return None
+    return proc.stdout
 
 
 def _is_retroactively_promoted(item: Mapping[str, Any]) -> bool:
@@ -200,7 +211,9 @@ def _promote_attested_blocked_records(
         if matched_pr is None:
             continue
         upgraded = dict(rec)
-        upgraded.pop("reason", None)
+        prior_reason = upgraded.pop("reason", None)
+        if prior_reason is not None:
+            upgraded["prior_reason"] = prior_reason
         append_verified_via_fn(upgraded, "retroactive_pr_attestation")
         upgraded["attested_by_pr"] = matched_pr
         promoted.append(upgraded)
@@ -215,12 +228,18 @@ def apply_retroactive_pr_attestations(
     commit_order: Mapping[str, int],
     append_verified_via_fn: Callable[[Dict[str, Any], str], None],
     blocked_attestors: Sequence[Dict[str, Any]] = (),
+    extra_attestor_verified: Sequence[Mapping[str, Any]] = (),
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Promote unverified historical commits covered by a later verified merged PR attestation."""
-    if not (repo_dir and ((unverified and (verified or blocked_attestors)) or (blocked_attestors and verified))):
+    has_attestors = bool(verified or extra_attestor_verified)
+    if not (repo_dir and ((unverified and (has_attestors or blocked_attestors)) or (blocked_attestors and has_attestors))):
         return list(verified), list(unverified)
     ejected_attestors = _collect_verified_attestors(blocked_attestors, repo_dir=repo_dir) if blocked_attestors else []
-    attestors = _collect_verified_attestors(verified, repo_dir=repo_dir) if verified else []
+    attestors = (
+        _collect_verified_attestors((*verified, *extra_attestor_verified), repo_dir=repo_dir)
+        if has_attestors
+        else []
+    )
     if not attestors and not ejected_attestors:
         return list(verified), list(unverified)
     promoted: List[Dict[str, Any]] = _promote_attested_blocked_records(
@@ -228,7 +247,9 @@ def apply_retroactive_pr_attestations(
     )
     remaining: List[Dict[str, Any]] = []
     for rec in unverified:
-        if rec.get("metadata_validation_error"):
+        if rec.get("metadata_validation_error") or rec.get("structural_skip"):
+            # Structural skips (zero-diff bridge parents) are accounting rows only; an attestation
+            # can never promote them into the verified ledger.
             remaining.append(rec)
             continue
         commit = rec.get("commit")
@@ -246,7 +267,9 @@ def apply_retroactive_pr_attestations(
             remaining.append(rec)
             continue
         upgraded = dict(rec)
-        upgraded.pop("reason", None)
+        prior_reason = upgraded.pop("reason", None)
+        if prior_reason is not None:
+            upgraded["prior_reason"] = prior_reason
         append_verified_via_fn(upgraded, "retroactive_pr_attestation")
         upgraded["attested_by_pr"] = matched_pr
         promoted.append(upgraded)

@@ -291,11 +291,9 @@ def run_release_train(
             )
 
             try:
-                defer_phase1b_kw = (
-                    {"defer_ci_to_promotion": True, "rehearsal_base_sha": main_sha}
-                    if defer_ci_to_promotion
-                    else {}
-                )
+                if batch_state.get("cap_starved"):
+                    raise IntegrationAuditBlockedError([], message=f"Fail-Closed cap_starved: head atomic unit exceeds max_commits={effective_max_commits} ({len(batch_state.get('cap_deferred_commits') or ())} deferred commits)")
+                defer_phase1b_kw = {"defer_ci_to_promotion": True, "rehearsal_base_sha": main_sha} if defer_ci_to_promotion else {}
                 last_good_sha, surviving_prs = run_staging_integration_batches(
                     gh, tmpdir, [] if prefix_truncated else eligible, today_branch, last_good_sha, active_required,
                     batch_size=batch_size, timeout_per_pr=timeout_per_pr,
@@ -304,9 +302,9 @@ def run_release_train(
                     ejected=ejected, bisect_batch_fn=bisect_batch, backlog_ancestor_sha=main_sha,
                     **defer_phase1b_kw,
                 )
-                deferred_unverified = batch_state.get("deferred_unverified_commits")
-                if deferred_unverified and not (integrated_prs or surviving_prs):
-                    raise IntegrationAuditBlockedError(deferred_unverified)
+                if not (integrated_prs or surviving_prs):
+                    if (deferred_unverified := batch_state.get("deferred_unverified_commits")):
+                        raise IntegrationAuditBlockedError(deferred_unverified)
                 rehearsal_ctx = RehearsalContext(last_good_sha, tuple(surviving_prs))
                 _mark_promotion_started = unlock_guard.mark_promotion_started
                 phase2_meta: Dict[str, Any] = {}

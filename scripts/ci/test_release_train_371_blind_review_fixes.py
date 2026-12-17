@@ -1,0 +1,635 @@
+"""Adversarial regression tests for all 7 dual-blind-review defects on PR #371."""
+from __future__ import annotations
+
+import hashlib
+import json
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from scripts.ci import release_train as rt
+from scripts.ci import release_train_git_utils as rtgu
+from scripts.ci import release_train_integration as rti
+from scripts.ci import release_train_selection as rts
+from scripts.ci._release_train_attested_replay import (
+    _eject_isolated_unverified_prs,
+    enforce_replayed_pair_atomicity,
+    rollback_unpaired_replayed_commits,
+)
+from scripts.ci._release_train_conflict_reconciliation import (
+    _extract_superseded_commit_refs,
+    _extract_verified_pr_body,
+    _has_verifiable_non_retroactive_evidence,
+    eject_unbacked_supersedes_replays,
+)
+from scripts.ci.gh_transient_retry import (
+    clear_commit_pr_cache,
+    resolve_pr_number_by_commit_sha,
+)
+from scripts.ci.release_train_selection_replay import (
+    _initialize_and_top_up_staging_branch,
+    _top_up_replayed_slots,
+)
+
+
+def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", *args],
+        cwd=str(cwd),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def _ok(cwd: Path, *args: str) -> str:
+    res = _git(cwd, *args)
+    if res.returncode != 0:
+        raise AssertionError(f"git {args} failed: {res.stderr or res.stdout}")
+    return res.stdout.strip()
+
+
+def _init_repo(cwd: Path) -> None:
+    _ok(cwd, "init", "-b", "main")
+    _ok(cwd, "config", "user.name", "Test")
+    _ok(cwd, "config", "user.email", "test@local")
+
+
+def _commit(cwd: Path, files: dict[str, str], msg: str) -> str:
+    for rel, content in files.items():
+        p = cwd / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+    _ok(cwd, "add", "-A")
+    _ok(cwd, "commit", "-m", msg)
+    return _ok(cwd, "rev-parse", "HEAD")
+
+
+def _attestation_block(shas: list[str]) -> str:
+    payload = {"version": 1, "attested_commits": shas, "reason": "audited"}
+    return f"<!-- aimba-retroactive-attestation: {json.dumps(payload)} -->"
+
+
+def _issue_meta(pr_num: int, issues: list[int], **extra) -> dict:
+    return {
+        "number": pr_num,
+        "closingIssuesReferences": [{"number": n} for n in issues],
+        **extra,
+    }
+
+
+class TestPR371BlindReviewFixes(unittest.TestCase):
+    # ------------------------------------------------------------------
+    # Defect 1 [P0-1]: cap_deferred promoted isolated PR not permanently
+    # ejected + cap_starved Fail-Closed flag
+    # ------------------------------------------------------------------
+    def test_p0_1_cap_deferred_promoted_isolated_pr_not_permanently_ejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _init_repo(repo)
+            base = _commit(repo, {"base.txt": "0\n"}, "base")
+            _ok(repo, "checkout", "-b", "release/2026-12-18", base)
+            c0 = _commit(repo, {"c0.txt": "c0\n"}, "feat: c0 (#100)")
+            c_a = _commit(repo, {"a.txt": "a\n"}, "feat: isolated A (#10)")
+            c_b = _commit(repo, {"b.txt": "b\n"}, f"chore: attest A (#11)\n\n{_attestation_block([c_a])}")
+            _ok(repo, "checkout", "main")
+
+            item_c0 = {"commit": {"sha": c0}, "pr_number": 100, "pr_meta": {"number": 100}}
+            item_a_iso = {
+                "commit": {"sha": c_a},
+                "pr_number": 10,
+                "pr_meta": {"number": 10, "labels": [], "comments": []},
+                "reason": "missing_evidence",
+            }
+            item_b_att = {
+                "commit": {"sha": c_b},
+                "pr_number": 11,
+                "pr_meta": {
+                    "number": 11,
+                    "state": "MERGED",
+                    "mergedAt": "2026-12-18T00:00:00Z",
+                    "mergeCommit": {"oid": c_b},
+                    "labels": [],
+                    "body": _attestation_block([c_a]),
+                },
+            }
+
+            captured_refs = []
+
+            def _init_staging(staging_branch, main_sha, verified, run_git, **kw):
+                captured_refs.append(kw.get("integration_ref"))
+                return main_sha, [dict(x) for x in verified], []
+
+            gh_mock = mock.Mock()
+            remaining_iso: list = []
+            batch_state: dict = {}
+            ejected: list = []
+
+            _initialize_and_top_up_staging_branch(
+                gh_mock, str(repo), base, "release/2026-12-18", "staging/p01",
+                "refs/heads/release/2026-12-18",
+                cut_sha=c_b, partial_batch=True,
+                raw_commit_shas=[base, c0, c_a, c_b],
+                already_replayed_shas={base},
+                commit_shas=[c0, c_a, c_b], commit_shas_count=3,
+                verified_integrated=[item_c0, item_b_att],
+                unverified_integrated=[item_a_iso],
+                isolated_unverified=[item_a_iso],
+                effective_max=2, isolate_unverified=True,
+                ejected=ejected, batch_state=batch_state,
+                run_audit_fn=lambda shas: ([], []),
+                initialize_staging_branch_fn=_init_staging,
+                eject_replay_failures_fn=lambda *_a, **_kw: None,
+                remaining_isolated_out=remaining_iso,
+            )
+            # (A, B) was promoted then cap-deferred: A must NOT be in remaining_iso
+            self.assertEqual(remaining_iso, [])
+            self.assertEqual(batch_state.get("cap_deferred_commits"), [c_a, c_b])
+            self.assertIsNone(captured_refs[0])
+            _eject_isolated_unverified_prs(gh_mock, remaining_iso, "release/2026-12-18")
+            gh_mock.eject_pr.assert_not_called()
+
+    def test_p0_1_cap_starved_sets_flag_when_head_unit_exceeds_effective_max(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _init_repo(repo)
+            base = _commit(repo, {"base.txt": "0\n"}, "base")
+            _ok(repo, "checkout", "-b", "release/2026-12-18", base)
+            c1 = _commit(repo, {"f1.txt": "1\n"}, "feat: b1 (#201)")
+            c2 = _commit(repo, {"f2.txt": "2\n"}, "feat: b2 (#202)")
+            _ok(repo, "checkout", "main")
+
+            v1 = {"commit": {"sha": c1}, "pr_number": None, "attested_by_pr": 202}
+            v2 = {"commit": {"sha": c2}, "pr_number": 202}
+            batch_state: dict = {}
+            _initialize_and_top_up_staging_branch(
+                object(), str(repo), base, "release/2026-12-18", "staging/starved",
+                "refs/heads/release/2026-12-18",
+                cut_sha=c2, partial_batch=False,
+                raw_commit_shas=[base, c1, c2],
+                already_replayed_shas={base},
+                commit_shas=[c1, c2], commit_shas_count=2,
+                verified_integrated=[v1, v2],
+                unverified_integrated=[], isolated_unverified=[],
+                effective_max=1, isolate_unverified=False,
+                ejected=[], batch_state=batch_state,
+                run_audit_fn=lambda shas: ([], []),
+                initialize_staging_branch_fn=lambda sb, ms, v, rg, **kw: (ms, list(v), []),
+                eject_replay_failures_fn=lambda *_a, **_kw: None,
+            )
+            self.assertTrue(batch_state.get("cap_starved"))
+            self.assertEqual(batch_state.get("selected_commits"), 0)
+            self.assertEqual(batch_state.get("cap_deferred_commits"), [c1, c2])
+
+    # ------------------------------------------------------------------
+    # Defect 3 [P0-3]: cap_deferred prevents out-of-order top-up
+    # ------------------------------------------------------------------
+    def test_p0_3_cap_deferred_blocks_out_of_order_top_up(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _init_repo(repo)
+            base = _commit(repo, {"shared.txt": "base\n"}, "base")
+            _ok(repo, "checkout", "-b", "release/2026-12-18", base)
+            c0 = _commit(repo, {"shared.txt": "rel-conflict\n"}, "feat: c0 (#401)")
+            c1 = _commit(repo, {"c1.txt": "1\n"}, "feat: c1 (#402)")
+            c2 = _commit(repo, {"c2.txt": "2\n"}, "feat: c2 (#403)")
+            c3 = _commit(repo, {"c3.txt": "3\n"}, "feat: c3 (#404)")
+            _ok(repo, "checkout", "main")
+            main_sha = _commit(repo, {"shared.txt": "main-hotfix\n"}, "hotfix")
+
+            audit_calls: list = []
+
+            def _run_audit(shas):
+                audit_calls.append(list(shas))
+                return [], []
+
+            v_items = [
+                {"commit": {"sha": c0}, "pr_number": 401, "pr_meta": {"number": 401}},
+                {"commit": {"sha": c1}, "pr_number": 402, "pr_meta": {"number": 402}},
+                {"commit": {"sha": c2}, "pr_number": 403, "pr_meta": {"number": 403}},
+            ]
+            batch_state: dict = {}
+            _, replayed, replay_ej = _initialize_and_top_up_staging_branch(
+                object(), str(repo), main_sha, "release/2026-12-18", "staging/p03",
+                "refs/heads/release/2026-12-18",
+                cut_sha=c2, partial_batch=True,
+                raw_commit_shas=[base, c0, c1, c2, c3],
+                already_replayed_shas={base},
+                commit_shas=[c0, c1, c2], commit_shas_count=3,
+                verified_integrated=v_items,
+                unverified_integrated=[], isolated_unverified=[],
+                effective_max=2, isolate_unverified=True,
+                ejected=[], batch_state=batch_state,
+                run_audit_fn=_run_audit,
+                initialize_staging_branch_fn=rti.initialize_staging_branch,
+                eject_replay_failures_fn=lambda *_a, **_kw: None,
+            )
+            # c2 was cap_deferred, c0 conflicted -> top-up must NOT jump over c2 to audit c3
+            self.assertEqual(batch_state.get("cap_deferred_commits"), [c2])
+            self.assertEqual(audit_calls, [])
+            self.assertEqual([x["pr_number"] for x in replayed], [402])
+            self.assertTrue(any(e.get("number") == 401 for e in replay_ej))
+
+
+    # ------------------------------------------------------------------
+    # Defect 4 [P0-4]: skipped_empty victim preserves pr_number & attested_by_pr
+    # ------------------------------------------------------------------
+    def test_p0_4_skipped_empty_victim_preserves_pr_number_and_triggers_pair_rollback(self) -> None:
+        sha_a = "a" * 40
+        sha_b = "b" * 40
+        sha_sup = "c" * 40
+        # Bare commit A replayed, attestor B was skipped_empty with unbacked supersedes credit
+        item_a = {"commit": {"sha": sha_a}, "pr_number": None, "attested_by_pr": 502}
+        item_b = {"commit": {"sha": sha_b}, "pr_number": 502}
+        replayed = [dict(item_a)]
+        ejected: list = []
+        removed = eject_unbacked_supersedes_replays(
+            replayed,
+            ejected,
+            supersedes_credit={sha_b: sha_sup},
+            landed_shas={sha_a},
+            items_by_sha={sha_a: item_a, sha_b: item_b},
+        )
+        self.assertEqual(removed, {sha_b})
+        self.assertEqual(len(ejected), 1)
+        self.assertEqual(ejected[0]["number"], 502)
+        self.assertEqual(ejected[0]["commit"], sha_b)
+        # enforce_replayed_pair_atomicity must now catch attestor #502 and roll back bare commit A!
+        safe, extra_ej, rollback_needed = enforce_replayed_pair_atomicity(replayed, ejected)
+        self.assertTrue(rollback_needed)
+        self.assertEqual(safe, [])
+        self.assertTrue(any(e.get("commit") == sha_a for e in extra_ej))
+
+
+    # ------------------------------------------------------------------
+    # Defect 5 [P1-1] + Self-Check #3: Real GitHub Squash Merge
+    # (headRefOid != mergeCommit.oid) succeeds; missing mergeCommit
+    # fails closed when headRefOid != item_sha
+    # ------------------------------------------------------------------
+    def test_p1_1_supersedes_real_squash_merge_and_fail_closed_without_merge_commit(self) -> None:
+        target = "1" * 40
+        pr_head = "2" * 40
+        merge_sha = "3" * 40
+        old_reviewed = "4" * 40
+        body = f"fix: squash\n\nSupersedes-Commit: {target}"
+        digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
+
+        # 1. Real GitHub Squash Merge: headRefOid != mergeCommit.oid == item_sha
+        squash_item = {
+            "commit": {"sha": merge_sha},
+            "pr_number": 701,
+            "pr_meta": {
+                "number": 701,
+                "headRefOid": pr_head,
+                "mergeCommit": {"oid": merge_sha},
+                "body": body,
+            },
+            "review_evidence": {
+                "verified_head_sha": pr_head,
+                "verified_pr_body_sha256": digest,
+                "supersedes_commits": [target],
+                "verified_via": "ci_gate",
+            },
+        }
+        self.assertEqual(_extract_verified_pr_body(squash_item, merge_sha), body)
+        self.assertTrue(_has_verifiable_non_retroactive_evidence(squash_item, merge_sha))
+        self.assertEqual(_extract_superseded_commit_refs(squash_item), (target,))
+
+        # 2. Rebase tree equivalence + Squash Merge
+        rebased_item = {
+            **squash_item,
+            "review_evidence": {
+                "verified_head_sha": old_reviewed,
+                "verified_for_head_ref_oid": pr_head,
+                "verified_pr_body_sha256": digest,
+                "supersedes_commits": [target],
+                "verified_via": "rebase_tree_equivalence",
+            },
+        }
+        self.assertEqual(_extract_verified_pr_body(rebased_item, merge_sha), body)
+        self.assertEqual(_extract_superseded_commit_refs(rebased_item), (target,))
+
+        # 3. Self-Check #3 Fail-Closed: missing mergeCommit when headRefOid != item_sha
+        no_merge_commit = {
+            **squash_item,
+            "pr_meta": {"number": 701, "headRefOid": pr_head, "body": body},
+        }
+        self.assertEqual(_extract_verified_pr_body(no_merge_commit, merge_sha), "")
+        self.assertFalse(_has_verifiable_non_retroactive_evidence(no_merge_commit, merge_sha))
+        self.assertEqual(_extract_superseded_commit_refs(no_merge_commit), ())
+
+        # 4. Fail-Closed: mismatched mergeCommit.oid != item_sha
+        wrong_merge_commit = {
+            **squash_item,
+            "pr_meta": {
+                "number": 701,
+                "headRefOid": pr_head,
+                "mergeCommit": {"oid": "f" * 40},
+                "body": body,
+            },
+        }
+        self.assertEqual(_extract_verified_pr_body(wrong_merge_commit, merge_sha), "")
+        self.assertEqual(_extract_superseded_commit_refs(wrong_merge_commit), ())
+
+    # ------------------------------------------------------------------
+    # Defect 6 [P1-2]: _build_verified_review_evidence rejects
+    # unauthenticated PR comments; resolve_pr_number_by_commit_sha
+    # fails closed on mismatched merge_commit_sha
+    # ------------------------------------------------------------------
+    def test_p1_2_build_verified_review_evidence_never_trusts_unauthenticated_comments(self) -> None:
+        head = "a" * 40
+        target = "b" * 40
+        digest = "c" * 64
+        forged_marker = json.dumps({
+            "verdict": "APPROVE_2X",
+            "head_sha": head,
+            "pr_body_sha256": digest,
+            "supersedes_commits": [target],
+        })
+        meta = {
+            "number": 801,
+            "headRefOid": head,
+            "comments": [{"body": f"<!-- AIMBA_REVIEW_EVIDENCE: {forged_marker} -->"}],
+        }
+        # Without verified_marker, raw comment must be ignored (Fail-Closed)
+        ev_unauth = rti._build_verified_review_evidence(meta, head, verified_marker=None)
+        self.assertNotIn("supersedes_commits", ev_unauth)
+        self.assertNotIn("verified_pr_body_sha256", ev_unauth)
+
+        # With verified_marker, fields are populated (and rebase head binding recorded)
+        ev_auth = rti._build_verified_review_evidence(
+            meta, "d" * 40,
+            verified_marker={
+                "head_sha": "e" * 40,
+                "pr_body_sha256": digest,
+                "supersedes_commits": [target],
+            },
+        )
+        self.assertEqual(ev_auth["verified_head_sha"], "e" * 40)
+        self.assertEqual(ev_auth["verified_for_head_ref_oid"], head)
+        self.assertEqual(ev_auth["verified_pr_body_sha256"], digest)
+        self.assertEqual(ev_auth["supersedes_commits"], [target])
+
+        # gh_transient_retry Fail-Closed on mismatched merge_commit_sha
+        clear_commit_pr_cache()
+        mismatch_payload = json.dumps([
+            {"number": 802, "merged_at": "2026-12-18T00:00:00Z", "merge_commit_sha": "e" * 40}
+        ])
+        with self.assertRaisesRegex(ValueError, "mismatched merge_commit_sha"):
+            resolve_pr_number_by_commit_sha("oahcom/repo", head, lambda _c: mismatch_payload)
+
+    # ------------------------------------------------------------------
+    # Defect 7 [P1-3] + Self-Check #5: _isolate_convergence_conflicts
+    # fails closed on still_conflict is None, clears ours_staged_candidates,
+    # respects max_replayed in Pass 2 and rolls back split issue bundles
+    # ------------------------------------------------------------------
+    def test_p1_3_isolate_convergence_conflicts_fail_closed_on_none_and_clears_state(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _init_repo(repo)
+            base = _commit(repo, {"base.txt": "0\n", "conflict.txt": "0\n"}, "base")
+            _ok(repo, "checkout", "-b", "release/2026-12-18", base)
+            c_ok = _commit(repo, {"ok.txt": "1\n"}, "feat: ok (#901)")
+            c_bad = _commit(repo, {"conflict.txt": "rel\n"}, "feat: bad (#902)")
+            rel_tip = _ok(repo, "rev-parse", "HEAD")
+            _ok(repo, "checkout", "main")
+            main_sha = _commit(repo, {"conflict.txt": "main\n"}, "hotfix")
+            _ok(repo, "checkout", "-b", "staging/p13", main_sha)
+            run_git = lambda args: _git(repo, *args)
+
+            # Replay c_ok onto staging so surviving=[c_ok]
+            item_ok = {"commit": {"sha": c_ok}, "pr_number": 901}
+            item_bad = {"commit": {"sha": c_bad}, "pr_number": 902}
+            _ok(repo, "cherry-pick", c_ok)
+
+            ours_cand = {c_ok: {"ok.txt"}}
+            sup_credit = {c_ok: c_bad}
+            landed = {c_ok}
+            calls = iter([(True, ["conflict.txt"]), (None, [])])
+
+            with mock.patch.object(rtgu, "merge_tree_conflicts", side_effect=lambda *a, **k: next(calls)):
+                res = rtgu._isolate_convergence_conflicts(
+                    rel_tip, main_sha, False, set(),
+                    [item_ok, item_bad], [], run_git,
+                    ours_staged_candidates=ours_cand,
+                    verified=[item_ok, item_bad],
+                    supersedes_credit=sup_credit,
+                    landed_shas=landed,
+                )
+            self.assertIsNone(res)
+            self.assertEqual(_ok(repo, "rev-parse", "HEAD"), main_sha)
+            self.assertEqual(ours_cand, {})
+            self.assertEqual(sup_credit, {})
+            self.assertEqual(landed, set())
+
+
+    # ------------------------------------------------------------------
+    # Round-2 Dual-Blind-Review Adversarial Regression Tests (6 cases)
+    # ------------------------------------------------------------------
+
+    def test_r2_2_top_up_window_boundary_never_orphans_attested_a_without_b(self) -> None:
+        """_top_up_replayed_slots with need=1 promotes A(attested_by_pr=200) via tail_shas=[B] -> A rolled back."""
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _init_repo(repo)
+            base = _commit(repo, {"base.txt": "0\n"}, "base")
+            _ok(repo, "checkout", "-b", "release/2026-12-18", base)
+            c_x = _commit(repo, {"x.txt": "x\n"}, "feat: X (#199)")
+            c_a = _commit(repo, {"a.txt": "a\n"}, "feat: unreviewed A")
+            c_b = _commit(repo, {"b.txt": "b\n"}, "feat: attestor B (#200)")
+            _ok(repo, "checkout", "-B", "staging/r2-2", base)
+            run_git = lambda args: _git(repo, *args)
+
+            replayed, _ = rtgu.replay_verified_commits(
+                [{"commit": {"sha": c_x}, "pr_number": 199}], run_git,
+            )
+            self.assertEqual([x["pr_number"] for x in replayed], [199])
+            replay_ej: list = []
+
+            def _audit(shas, *, tail_shas=()):
+                v, u = [], []
+                for s in shas:
+                    if s == c_a and c_b in tail_shas:
+                        v.append({"commit": {"sha": c_a}, "pr_number": None, "attested_by_pr": 200})
+                    elif s == c_b:
+                        v.append({"commit": {"sha": c_b}, "pr_number": 200})
+                return v, u
+
+            _top_up_replayed_slots(
+                None, str(repo), [c_x, c_a, c_b], set(), 1,
+                replayed, replay_ej,
+                effective_max=2, convergence_ref="refs/heads/release/2026-12-18",
+                run_audit_fn=_audit, run_git=run_git, batch_state={},
+                isolate_unverified=True, ejected=[],
+                staging_branch="staging/r2-2", main_sha=base,
+                initialize_staging_branch_fn=rti.initialize_staging_branch,
+                init_kwargs={},
+            )
+            # Neither A nor B may land half-baked; only X survives
+            self.assertEqual([x["pr_number"] for x in replayed], [199])
+            self.assertTrue(any(e.get("commit") == c_a and "attested_pair_ejected_atomic_rollback:#200" in str(e.get("reason")) for e in replay_ej))
+            self.assertFalse((repo / "a.txt").exists())
+
+
+
+    def test_r2_5_cap_starved_preserves_truncation_flags_and_blocks_run_release_train(self) -> None:
+        """cap_starved latches prefix_truncated/partial_batch and unconditionally raises IntegrationAuditBlockedError."""
+        batch_state = {
+            "partial_batch": True,
+            "prefix_truncated": True,
+            "cap_starved": True,
+            "cap_deferred_commits": ["1" * 40, "2" * 40],
+        }
+        out = rts._finalize_replayed_batch(
+            mock.Mock(), "oahcom/repo", "release/2026-12-18", "0" * 40,
+            [], [{"commit": {"sha": "3" * 40}, "pr_number": 1, "reason": "no_ev"}], [],
+            integrated_commit_shas_out={},
+            batch_state=batch_state,
+            has_candidate_prs=True,
+            defer_ci_to_promotion=True,
+            active_required=(),
+            timeout_per_pr=10,
+            push_staging_fn=lambda: None,
+            wait_for_checks_fn=lambda *_a, **_kw: (True, []),
+        )
+        self.assertEqual(out, [])
+        self.assertTrue(batch_state["partial_batch"])
+        self.assertTrue(batch_state["prefix_truncated"])
+        self.assertNotIn("deferred_unverified_commits", batch_state)
+
+        # run_release_train must raise IntegrationAuditBlockedError even if surviving_prs is non-empty
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            gh = mock.Mock()
+            preflight = mock.Mock(
+                gh=gh, branch_sel=mock.Mock(selection_status="existing"),
+                today_branch="release/2026-12-18", next_branch="release/2026-12-19",
+                target_now=None, tag_base="v2026.12.18", today_branch_exists=True,
+                sess_verifier=None, integration_sess_verifier=None,
+                eligible=[mock.Mock(number=999)], skipped=[],
+            )
+            unlock_guard = mock.Mock()
+            staging_lease = mock.Mock()
+            staging_lease.push = lambda: None
+
+            def _fake_audit(*_a, **kw):
+                bs = kw["batch_state"]
+                bs["cap_starved"] = True
+                bs["cap_deferred_commits"] = ["1" * 40, "2" * 40]
+                bs["partial_batch"] = True
+                return "0" * 40, []
+
+            with (
+                mock.patch.object(rt, "resolve_optional_repo_profile", return_value=None),
+                mock.patch.object(rt, "enter_cycle_signal_guard_and_gc"),
+                mock.patch.object(rt, "stage_preflight_and_branch", return_value=(preflight, unlock_guard)),
+                mock.patch.object(rt, "run_startup_drift_gate"),
+                mock.patch.object(rt, "_load_tx_checkpoint", return_value=None),
+                mock.patch.object(rt, "prepare_staging_workspace", return_value=("0" * 40, (), "staging/t", staging_lease)),
+                mock.patch.object(rt, "audit_and_replay_integration_branch", side_effect=_fake_audit),
+                mock.patch.object(rt, "run_staging_integration_batches", return_value=("0" * 40, [mock.Mock(number=999)])),
+                mock.patch.object(rt, "run_decoupled_promotion_with_owner_gate") as mock_promo,
+            ):
+                with self.assertRaisesRegex(rt.IntegrationAuditBlockedError, "cap_starved"):
+                    rt.run_release_train(
+                        "oahcom/test-repo",
+                        lock_file=str(tmp_path / "train.lock"),
+                        status_file=str(tmp_path / "status.json"),
+                        max_commits=1,
+                    )
+                mock_promo.assert_not_called()
+
+    def test_r2_6_isolate_convergence_conflicts_pass1_none_fails_closed(self) -> None:
+        """_isolate_convergence_conflicts Pass 1 merge_tree_conflicts=(None, []) returns None (Fail-Closed)."""
+        with mock.patch.object(rtgu, "merge_tree_conflicts", return_value=(None, [])):
+            res = rtgu._isolate_convergence_conflicts(
+                "refs/heads/release/2026-12-18",
+                "0" * 40,
+                False,
+                set(),
+                [{"commit": {"sha": "1" * 40}, "pr_number": 1001}],
+                [],
+                lambda _args: mock.Mock(returncode=0, stdout="", stderr=""),
+            )
+        self.assertIsNone(res)
+
+    # ------------------------------------------------------------------
+    # Round 3 Blind-Review Closure Tests (5 adversarial regressions)
+    # ------------------------------------------------------------------
+
+
+    def test_r3_3_init_convergence_baseline_rc128_fails_closed_with_runtime_error(self) -> None:
+        """_init_convergence_baseline raises RuntimeError when merge-tree returns rc=128 (None)."""
+        def _fake_git(args):
+            if list(args)[:1] == ["merge-tree"]:
+                return subprocess.CompletedProcess(list(args), 128, "", "fatal: bad object")
+            return subprocess.CompletedProcess(list(args), 0, "0" * 40 + "\n", "")
+
+        item = {"commit": {"sha": "1" * 40}, "pr_number": 301}
+        with self.assertRaisesRegex(RuntimeError, "Fail-Closed: convergence baseline merge-tree probe failed"):
+            rtgu.replay_verified_commits(
+                [item], _fake_git, convergence_ref="refs/heads/release/2026-12-18",
+            )
+
+
+    def test_r3_5_cap_starved_blocks_before_run_staging_integration_batches(self) -> None:
+        """cap_starved=True raises IntegrationAuditBlockedError before run_staging_integration_batches
+        even when prefix_truncated=False was previously written into batch_state.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            gh = mock.Mock()
+            preflight = mock.Mock(
+                gh=gh, branch_sel=mock.Mock(selection_status="existing"),
+                today_branch="release/2026-12-18", next_branch="release/2026-12-19",
+                target_now=None, tag_base="v2026.12.18", today_branch_exists=True,
+                sess_verifier=None, integration_sess_verifier=None,
+                eligible=[mock.Mock(number=999)], skipped=[],
+            )
+            unlock_guard = mock.Mock()
+            staging_lease = mock.Mock()
+            staging_lease.push = lambda: None
+
+            def _fake_audit(*_a, **kw):
+                bs = kw["batch_state"]
+                bs["prefix_truncated"] = False
+                bs["cap_starved"] = True
+                bs["cap_deferred_commits"] = ["1" * 40, "2" * 40]
+                bs["partial_batch"] = True
+                return "0" * 40, []
+
+            with (
+                mock.patch.object(rt, "resolve_optional_repo_profile", return_value=None),
+                mock.patch.object(rt, "enter_cycle_signal_guard_and_gc"),
+                mock.patch.object(rt, "stage_preflight_and_branch", return_value=(preflight, unlock_guard)),
+                mock.patch.object(rt, "run_startup_drift_gate"),
+                mock.patch.object(rt, "_load_tx_checkpoint", return_value=None),
+                mock.patch.object(rt, "prepare_staging_workspace", return_value=("0" * 40, (), "staging/t", staging_lease)),
+                mock.patch.object(rt, "audit_and_replay_integration_branch", side_effect=_fake_audit),
+                mock.patch.object(rt, "run_staging_integration_batches") as mock_batches,
+                mock.patch.object(rt, "run_decoupled_promotion_with_owner_gate") as mock_promo,
+            ):
+                with self.assertRaisesRegex(rt.IntegrationAuditBlockedError, "cap_starved"):
+                    rt.run_release_train(
+                        "oahcom/test-repo",
+                        lock_file=str(tmp_path / "train.lock"),
+                        status_file=str(tmp_path / "status.json"),
+                        max_commits=1,
+                    )
+                mock_batches.assert_not_called()
+                mock_promo.assert_not_called()
+
+    def test_init_convergence_baseline_rev_parse_head_failure_fails_closed(self) -> None:
+        with mock.patch.object(rtgu, "merge_tree_conflicts", return_value=(False, [])):
+            rc_fail = mock.Mock(returncode=1, stdout="", stderr="fatal: not a git repo")
+            with self.assertRaisesRegex(RuntimeError, "rev-parse HEAD"):
+                rtgu._init_convergence_baseline("refs/heads/main", lambda _args: rc_fail)
+            empty_stdout = mock.Mock(returncode=0, stdout="   \n", stderr="")
+            with self.assertRaisesRegex(RuntimeError, "rev-parse HEAD"):
+                rtgu._init_convergence_baseline("refs/heads/main", lambda _args: empty_stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

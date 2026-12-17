@@ -17,7 +17,10 @@ from scripts.ci.release_train_integration import (
     initialize_staging_branch,
     parse_retroactive_attestation_commits,
 )
-from scripts.ci.release_train_selection import audit_and_replay_integration_branch
+from scripts.ci.release_train_selection import (
+    IntegrationAuditBlockedError,
+    audit_and_replay_integration_branch,
+)
 
 
 def _attestation_block(shas: List[str], *, version: Any = 1, reason: Optional[str] = None) -> str:
@@ -671,7 +674,8 @@ class RetroactiveAttestationUnitAndGitTests(unittest.TestCase):
             integration_branch=self.repo.today,
         )
         self.assertEqual([x["commit"]["sha"] for x in verified], [good_sha])
-        self.assertEqual(unverified, [])
+        self.assertEqual([x["commit"]["sha"] for x in unverified], [attest_sha])
+        self.assertEqual(unverified[0]["reason"], "blocked_attestor:release-ejected")
 
         gh = _LocalGH(self.repo.work, pr_meta)
         staging = self.repo.today.replace("release/", "release-staging/", 1)
@@ -724,7 +728,8 @@ class RetroactiveAttestationUnitAndGitTests(unittest.TestCase):
             integration_branch=self.repo.today,
         )
         self.assertEqual(verified, [])
-        self.assertEqual([x["commit"]["sha"] for x in unverified], [unassoc_bare])
+        self.assertEqual([x["commit"]["sha"] for x in unverified], [unassoc_bare, attest_sha])
+        self.assertEqual(unverified[1]["reason"], "blocked_attestor:release-ejected")
 
     def test_non_bare_pr_with_failed_evidence_not_skipped_by_ejected_attestor(self) -> None:
         self.repo.git("checkout", "-b", self.repo.today)
@@ -751,9 +756,207 @@ class RetroactiveAttestationUnitAndGitTests(unittest.TestCase):
             integration_branch=self.repo.today,
         )
         self.assertEqual(verified, [])
-        self.assertEqual(len(unverified), 1)
+        self.assertEqual(len(unverified), 2)
         self.assertEqual(unverified[0]["commit"]["sha"], bad_pr_sha)
         self.assertEqual(unverified[0].get("pr_number"), 804)
+        self.assertEqual(unverified[1]["commit"]["sha"], attest_sha)
+        self.assertEqual(unverified[1]["reason"], "blocked_attestor:release-ejected")
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PartialBatchTailAttestationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory(prefix="aimba-tail-attest-")
+        self.repo = _RealGitRepo(Path(self.temp.name))
+
+    def tearDown(self) -> None:
+        self.temp.cleanup()
+
+    def test_partial_batch_tail_attestation_unblocks_head_without_replaying_tail_out_of_order(self) -> None:
+        self.repo.git("checkout", "-b", self.repo.today)
+        c0 = self.repo.commit("direct0.txt", "direct0\n", "chore(ci): unverified direct push at pos 0")
+        c1 = self.repo.commit("f1.txt", "f1\n", "feat: pr1 (#801)")
+        c2 = self.repo.commit("f2.txt", "f2\n", "feat: pr2 (#802)")
+        c3 = self.repo.commit("f3.txt", "f3\n", "feat: pr3 (#803)")
+        c4 = self.repo.commit(
+            "attest4.txt",
+            "attest4\n",
+            f"chore(audit): retroactive attestation (#804)\n\n{_attestation_block([c0], reason='audited pos 0')}",
+        )
+        self.repo.git("push", "origin", self.repo.today)
+        self.repo.git("checkout", "main")
+
+        pr_meta = {
+            801: self.repo.make_pr_meta(801, c1, title="feat: pr1"),
+            802: self.repo.make_pr_meta(802, c2, title="feat: pr2"),
+            803: self.repo.make_pr_meta(803, c3, title="feat: pr3"),
+            804: self.repo.make_pr_meta(804, c4, title="chore(audit): retroactive attestation"),
+        }
+        gh = _LocalGH(self.repo.work, pr_meta)
+        staging = self.repo.today.replace("release/", "release-staging/", 1)
+        batch_state: Dict[str, Any] = {}
+
+        with mock.patch("release_train_evidence.verify_rebased_review_evidence", return_value=(True, "ok", "exact")):
+            base_sha, prs = audit_and_replay_integration_branch(
+                gh, "oahcom/AiMemoryBrainArchitecture", str(self.repo.work), self.repo.main_sha,
+                self.repo.today, staging, ("rt-gates",), timeout_per_pr=60,
+                integration_sess_verifier=None, ejected=[],
+                push_staging_fn=lambda: None, fetch_release_branch_fn=fetch_release_branch,
+                audit_integrated_commits_fn=audit_integrated_commits,
+                invoke_audit_fn=rt._invoke_audit_integrated_commits,
+                emit_diagnostics_fn=lambda *_a, **_kw: {},
+                initialize_staging_branch_fn=initialize_staging_branch,
+                eject_replay_failures_fn=lambda *_a, **_kw: None,
+                resolve_pr_number_by_commit_sha_fn=lambda *_a, **_kw: None,
+                wait_for_checks_fn=lambda *_a, **_kw: (True, []),
+                max_commits=2,
+                batch_state=batch_state,
+                isolate_unverified=False,
+                defer_ci_to_promotion=True,
+            )
+
+        self.assertTrue(batch_state.get("partial_batch"))
+        self.assertEqual(batch_state.get("selected_commits"), 0)
+        # max_commits=2 is a hard cap on replayed commits. The atomic unit (c0, #804) is
+        # interleaved with #801-#803, so no closed prefix fits the cap: fail closed without
+        # skipping a middle commit to keep the later attestor.
+        self.assertEqual(prs, [])
+        tree_files = set(
+            subprocess.check_output(
+                ["git", "ls-tree", "-r", "--name-only", base_sha],
+                cwd=self.repo.work,
+                text=True,
+            ).splitlines()
+        )
+        for deferred_file in ("direct0.txt", "attest4.txt", "f1.txt", "f2.txt", "f3.txt"):
+            self.assertNotIn(deferred_file, tree_files)
+        self.assertEqual(
+            set(batch_state.get("cap_deferred_commits") or []), {c0, c1, c4},
+        )
+
+    def test_partial_batch_tail_attestation_unverified_and_blocked_attestor_symmetry(self) -> None:
+        import contextlib as _contextlib
+        import io as _io
+
+        self.repo.git("checkout", "-b", self.repo.today)
+        c0_pr = self.repo.commit("pr0.txt", "pr0\n", "fix: missing evidence at pos 0 (#810)")
+        c1 = self.repo.commit("f1.txt", "f1\n", "feat: pr1 (#811)")
+        c2 = self.repo.commit("f2.txt", "f2\n", "feat: pr2 (#812)")
+        c3 = self.repo.commit("f3.txt", "f3\n", "feat: pr3 (#813)")
+        c4 = self.repo.commit(
+            "attest4.txt",
+            "attest4\n",
+            f"chore(audit): tail attest (#814)\n\n{_attestation_block([c0_pr], reason='tail attempt')}",
+        )
+        self.repo.git("push", "origin", self.repo.today)
+        self.repo.git("checkout", "main")
+        staging = self.repo.today.replace("release/", "release-staging/", 1)
+
+        pr_meta_base = {
+            810: self.repo.make_pr_meta(810, c0_pr, title="fix: missing evidence at pos 0"),
+            811: self.repo.make_pr_meta(811, c1, title="feat: pr1"),
+            812: self.repo.make_pr_meta(812, c2, title="feat: pr2"),
+            813: self.repo.make_pr_meta(813, c3, title="feat: pr3"),
+            814: self.repo.make_pr_meta(814, c4, title="chore(audit): tail attest"),
+        }
+        gh1 = _LocalGH(self.repo.work, pr_meta_base)
+
+        def _verify_reject_810_and_814(*_args: Any, **kwargs: Any) -> tuple[bool, str, str]:
+            if kwargs.get("pr_number") in (810, 814):
+                return False, "missing AIMBA_REVIEW_EVIDENCE", ""
+            return True, "ok", "exact"
+
+        # Case 1: Tail attestor PR #814 fails verify_evidence -> Fail-Closed rejected.
+        with mock.patch("release_train_evidence.verify_rebased_review_evidence", side_effect=_verify_reject_810_and_814):
+            with self.assertRaises(IntegrationAuditBlockedError) as ctx1:
+                audit_and_replay_integration_branch(
+                    gh1, "oahcom/AiMemoryBrainArchitecture", str(self.repo.work), self.repo.main_sha,
+                    self.repo.today, staging, ("rt-gates",), timeout_per_pr=60,
+                    integration_sess_verifier=None, ejected=[],
+                    push_staging_fn=lambda: None, fetch_release_branch_fn=fetch_release_branch,
+                    audit_integrated_commits_fn=audit_integrated_commits,
+                    invoke_audit_fn=rt._invoke_audit_integrated_commits,
+                    emit_diagnostics_fn=lambda *_a, **_kw: {},
+                    initialize_staging_branch_fn=initialize_staging_branch,
+                    eject_replay_failures_fn=lambda *_a, **_kw: None,
+                    resolve_pr_number_by_commit_sha_fn=lambda *_a, **_kw: None,
+                    wait_for_checks_fn=lambda *_a, **_kw: (True, []),
+                    max_commits=2,
+                    isolate_unverified=False,
+                    defer_ci_to_promotion=True,
+                )
+        self.assertEqual([u["commit_sha"] for u in ctx1.exception.unverified_commits], [c0_pr])
+
+        # Case 2: Tail attestor PR #814 carries blocking label -> Fail-Closed rejected for non-bare PR commit.
+        pr_meta_blocked = {
+            **pr_meta_base,
+            814: self.repo.make_pr_meta(814, c4, title="chore(audit): tail attest", labels=["release-ejected"]),
+        }
+        gh2 = _LocalGH(self.repo.work, pr_meta_blocked)
+
+        def _verify_reject_810_only(*_args: Any, **kwargs: Any) -> tuple[bool, str, str]:
+            if kwargs.get("pr_number") == 810:
+                return False, "missing AIMBA_REVIEW_EVIDENCE", ""
+            return True, "ok", "exact"
+
+        with mock.patch("release_train_evidence.verify_rebased_review_evidence", side_effect=_verify_reject_810_only):
+            with self.assertRaises(IntegrationAuditBlockedError) as ctx2:
+                audit_and_replay_integration_branch(
+                    gh2, "oahcom/AiMemoryBrainArchitecture", str(self.repo.work), self.repo.main_sha,
+                    self.repo.today, staging, ("rt-gates",), timeout_per_pr=60,
+                    integration_sess_verifier=None, ejected=[],
+                    push_staging_fn=lambda: None, fetch_release_branch_fn=fetch_release_branch,
+                    audit_integrated_commits_fn=audit_integrated_commits,
+                    invoke_audit_fn=rt._invoke_audit_integrated_commits,
+                    emit_diagnostics_fn=lambda *_a, **_kw: {},
+                    initialize_staging_branch_fn=initialize_staging_branch,
+                    eject_replay_failures_fn=lambda *_a, **_kw: None,
+                    resolve_pr_number_by_commit_sha_fn=lambda *_a, **_kw: None,
+                    wait_for_checks_fn=lambda *_a, **_kw: (True, []),
+                    max_commits=2,
+                    isolate_unverified=False,
+                    defer_ci_to_promotion=True,
+                )
+        self.assertEqual([u["commit_sha"] for u in ctx2.exception.unverified_commits], [c0_pr])
+
+        # Case 3: _read_git_commit_message logs warning on failure (never silent swallow).
+        err_buf = _io.StringIO()
+        with mock.patch("scripts.ci._release_train_integration_helpers.subprocess.run", side_effect=OSError("git boom")), \
+             _contextlib.redirect_stderr(err_buf):
+            self.assertIsNone(int_helpers._read_git_commit_message(str(self.repo.work), c4))
+        self.assertIn("WARNING: git show failed", err_buf.getvalue())
+
+    def test_blocked_attestor_ledger_row_is_never_promoted_by_later_attestation(self) -> None:
+        """A hard-blocked commit stays out of verified but is explained in the unverified ledger."""
+        self.repo.git("checkout", "-b", self.repo.today)
+        blocked_sha = self.repo.commit("blocked.txt", "blocked\n", "feat: blocked ancestor (#821)")
+        attestor_sha = self.repo.commit(
+            "attest.txt", "attest\n",
+            f"chore(audit): attest blocked ancestor (#822)\n\n{_attestation_block([blocked_sha], reason='audited')}",
+        )
+        self.repo.git("push", "origin", self.repo.today)
+        self.repo.git("checkout", "main")
+
+        pr_meta = {
+            821: self.repo.make_pr_meta(
+                821, blocked_sha, title="feat: blocked ancestor", labels=["do-not-merge"],
+            ),
+            822: self.repo.make_pr_meta(822, attestor_sha, title="chore(audit): attest blocked ancestor"),
+        }
+        verified, unverified = audit_integrated_commits(
+            [
+                {"sha": blocked_sha, "subject": "feat: blocked ancestor (#821)"},
+                {"sha": attestor_sha, "subject": "chore(audit): attest blocked ancestor (#822)"},
+            ],
+            lambda number: pr_meta.get(number),
+            lambda _meta: (True, "ok"),
+            repo_dir=str(self.repo.work),
+            integration_branch=self.repo.today,
+        )
+        self.assertEqual([record["commit"]["sha"] for record in verified], [attestor_sha])
+        self.assertEqual([record["commit"]["sha"] for record in unverified], [blocked_sha])
+        self.assertEqual(unverified[0]["reason"], "blocked_attestor:do-not-merge")
+        self.assertIs(unverified[0]["blocked_attestor"], True)
+        self.assertEqual(len(verified) + len(unverified), 2)

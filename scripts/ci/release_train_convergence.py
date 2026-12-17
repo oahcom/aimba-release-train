@@ -271,7 +271,10 @@ def enforce_replayed_pair_atomicity(
     replayed_integrated: Sequence[Mapping[str, Any]],
     replay_ejections: Sequence[Mapping[str, Any]],
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], bool]:
-    """Ensure atomic (A, B) replay: if B was ejected, rollback A; if A was ejected, rollback B."""
+    """Ensure atomic (A, B) replay: rollback A if B was ejected or absent from replayed; rollback B if A was ejected."""
+    replayed_prs = {
+        int(item["pr_number"]) for item in replayed_integrated if is_positive_int(item.get("pr_number"))
+    }
     ejected_prs = {
         int(item["number"]) for item in replay_ejections if is_positive_int(item.get("number"))
     }
@@ -280,14 +283,12 @@ def enforce_replayed_pair_atomicity(
         for item in replay_ejections
         if is_positive_int(item.get("attested_by_pr"))
     }
-    if not ejected_prs and not ejected_a_attestors:
-        return [dict(item) for item in replayed_integrated], [], False
     safe: List[Dict[str, Any]] = []
     extra_ejections: List[Dict[str, Any]] = []
     for item in replayed_integrated:
         attestor_pr = item.get("attested_by_pr")
         item_pr = item.get("pr_number")
-        if is_positive_int(attestor_pr) and attestor_pr in ejected_prs:
+        if is_positive_int(attestor_pr) and (attestor_pr in ejected_prs or attestor_pr not in replayed_prs):
             extra_ejections.append(_rollback_entry(item, f"attested_pair_ejected_atomic_rollback:#{attestor_pr}"))
             continue
         if is_positive_int(item_pr) and item_pr in ejected_a_attestors:

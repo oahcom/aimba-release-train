@@ -470,16 +470,24 @@ def resolve_pr_number_by_commit_sha(
     else:
         raise ValueError(f"Malformed commit-pulls response for {sha_clean}: mixed or invalid elements")
     matched: set[int] = set()
+    mismatched: set[int] = set()
     for pr in entries:
         ma, ms = pr.get("merged_at"), pr.get("merge_commit_sha")
-        if not isinstance(ma, str) or not ma.strip() or not isinstance(ms, str) or ms.strip().lower() != target_sha:
+        if not isinstance(ma, str) or not ma.strip():
             continue
         n = pr.get("number")
+        if not isinstance(ms, str) or ms.strip().lower() != target_sha:
+            mismatched.add(n if isinstance(n, int) and not isinstance(n, bool) and n > 0 else -1)
+            continue
         if not isinstance(n, int) or isinstance(n, bool) or n <= 0:
             raise ValueError(f"Invalid merged PR number for commit {sha_clean}: {n!r}")
         matched.add(n)
     if len(matched) > 1:
         raise ValueError(f"Ambiguous merged PRs for commit {sha_clean}: {sorted(matched)}")
+    if not matched and mismatched:
+        raise ValueError(
+            f"Ambiguous merged PRs with mismatched merge_commit_sha for commit {sha_clean}: {sorted(mismatched)}"
+        )
     resolved = next(iter(matched)) if matched else None
     if active_cache is not None:
         active_cache[cache_key] = resolved

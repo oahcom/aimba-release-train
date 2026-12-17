@@ -240,7 +240,8 @@ class PrefixBatchPromotionIntegrationTest(unittest.TestCase):
         self.assertEqual(target_sha, self.commits[4])
         self.assertEqual(
             state,
-            {"partial_batch": False, "total_pending_commits": 5, "selected_commits": 5},
+            {"partial_batch": False, "total_pending_commits": 5, "selected_commits": 5,
+             "structural_skip_commits": 0, "structural_skip_shas": []},
         )
         tx = {
             "repo": "oahcom/AiMemoryBrainArchitecture",
@@ -267,7 +268,8 @@ class PrefixBatchPromotionIntegrationTest(unittest.TestCase):
         self.assertEqual(target1, self.commits[1])
         self.assertEqual(
             state1,
-            {"partial_batch": True, "total_pending_commits": 5, "selected_commits": 2},
+            {"partial_batch": True, "total_pending_commits": 5, "selected_commits": 2,
+             "structural_skip_commits": 0, "structural_skip_shas": []},
         )
         tx1 = {
             "repo": "oahcom/AiMemoryBrainArchitecture",
@@ -297,7 +299,8 @@ class PrefixBatchPromotionIntegrationTest(unittest.TestCase):
         self.assertEqual(target2, self.commits[3])
         self.assertEqual(
             state2,
-            {"partial_batch": True, "total_pending_commits": 3, "selected_commits": 2},
+            {"partial_batch": True, "total_pending_commits": 3, "selected_commits": 2,
+             "structural_skip_commits": 0, "structural_skip_shas": []},
         )
         tx2 = {
             "repo": "oahcom/AiMemoryBrainArchitecture",
@@ -323,7 +326,8 @@ class PrefixBatchPromotionIntegrationTest(unittest.TestCase):
         self.assertEqual(target3, self.commits[4])
         self.assertEqual(
             state3,
-            {"partial_batch": False, "total_pending_commits": 1, "selected_commits": 1},
+            {"partial_batch": False, "total_pending_commits": 1, "selected_commits": 1,
+             "structural_skip_commits": 0, "structural_skip_shas": []},
         )
 
     def test_non_linear_merge_history_batches_only_first_parent_prefix(self) -> None:
@@ -355,7 +359,8 @@ class PrefixBatchPromotionIntegrationTest(unittest.TestCase):
         self.assertEqual(target1, self.commits[1])
         self.assertEqual(
             state1,
-            {"partial_batch": True, "total_pending_commits": 6, "selected_commits": 2},
+            {"partial_batch": True, "total_pending_commits": 6, "selected_commits": 2,
+             "structural_skip_commits": 0, "structural_skip_shas": []},
         )
 
         target2, prs2, state2 = self._run_audit_batch(self.commits[1], max_commits=2)
@@ -363,7 +368,8 @@ class PrefixBatchPromotionIntegrationTest(unittest.TestCase):
         self.assertEqual(target2, self.commits[3])
         self.assertEqual(
             state2,
-            {"partial_batch": True, "total_pending_commits": 4, "selected_commits": 2},
+            {"partial_batch": True, "total_pending_commits": 4, "selected_commits": 2,
+             "structural_skip_commits": 0, "structural_skip_shas": []},
         )
 
         target3, prs3, state3 = self._run_audit_batch(self.commits[3], max_commits=2)
@@ -371,7 +377,8 @@ class PrefixBatchPromotionIntegrationTest(unittest.TestCase):
         self.assertEqual(target3, merge_sha)
         self.assertEqual(
             state3,
-            {"partial_batch": False, "total_pending_commits": 2, "selected_commits": 2},
+            {"partial_batch": False, "total_pending_commits": 2, "selected_commits": 2,
+             "structural_skip_commits": 0, "structural_skip_shas": []},
         )
         self.assertNotIn(side_sha, [self.base, *self.commits, merge_sha])
 
@@ -413,11 +420,18 @@ class PrefixBatchPromotionIntegrationTest(unittest.TestCase):
         self.assertNotIn((self.today, True), self.gh.unlocks)
         self.assertEqual(self.gh.protections[-1], (self.today, False))
 
-        # Next run after convergence cleanly skips [101, 102] + merge commit and cherry-picks [103, 104] linearly!
+        # Next run: main is now an ancestor of release HEAD, but the whole descendant branch needs
+        # 3 audited commits (remaining [103, 104, 105]) while --max-commits=2. The cap-exceeding
+        # DAG-safe expansion must fail closed: replay the audited prefix, no bridge, and leave 105
+        # queued instead of silently promoting more commits than the operator allowed.
         target2, prs2, state2 = self._run_audit_batch(target_sha, max_commits=2)
         self.assertEqual([p.number for p in prs2], [103, 104])
-        self.assertEqual(self.git.run("rev-list", "--merges", f"{target_sha}..{target2}"), "")
         self.assertTrue(state2["partial_batch"])
+        self.assertEqual(state2["selected_commits"], 2)
+        self.assertEqual(state2["total_pending_commits"], 3)
+        self.assertNotEqual(target2, self._remote_sha(self.today))
+        self.assertNotIn("cut_expansion", state2)
+        self.assertFalse(state2["full_branch_fast_forward"])
 
         # Cross-midnight check: past release date keeps today_branch locked after partial batch.
         after_midnight = datetime(2026, 12, 9, 0, 5, tzinfo=CST)
@@ -427,6 +441,22 @@ class PrefixBatchPromotionIntegrationTest(unittest.TestCase):
             self._write_cp, self._clear_cp, lambda *_a: [], now=after_midnight,
         )
         self.assertEqual(self.gh.protections[-1], (self.today, True))
+
+        # Dropping the cut must not starve the queue: batch 2 promotes 103+104, and the next run
+        # promotes 105 without ever exceeding --max-commits.
+        tx2 = dict(tx, main_before=target_sha, target_sha=target2)
+        run_phase2_promotion(
+            self.gh, str(self.work), tx2, self.lock_path, ("rust-workspace-test",),
+            self._write_cp, self._clear_cp, lambda *_a: [], now=self.same_day_now,
+        )
+        self.assertEqual(self._remote_sha("main"), target2)
+        target3, prs3, state3 = self._run_audit_batch(target2, max_commits=2)
+        self.assertEqual([p.number for p in prs3], [105])
+        self.assertFalse(state3["partial_batch"])
+        self.assertEqual(state3["selected_commits"], 1)
+        # No bridge either: today's tip carries the convergence merge, which is not part of the
+        # audited batch, so 105 is replayed commit-by-commit instead of fast-forwarding to it.
+        self.assertNotEqual(target3, self._remote_sha(self.today))
 
     def test_fake_trailer_with_python_indentation_change_does_not_skip_commit(self) -> None:
         self.git.run("checkout", self.today)
@@ -527,12 +557,20 @@ class PrefixBatchPromotionIntegrationTest(unittest.TestCase):
 
         target1, prs1, state1 = self._run_audit_batch(hotfix_sha, max_commits=2)
         self.assertEqual([pr.number for pr in prs1], [101, 202])
-        self.assertEqual(state1, {"partial_batch": True, "total_pending_commits": 3, "selected_commits": 2})
+        self.assertEqual(
+            state1,
+            {"partial_batch": True, "total_pending_commits": 3, "selected_commits": 2,
+             "structural_skip_commits": 0, "structural_skip_shas": []},
+        )
         self.git.run("push", "origin", f"{target1}:refs/heads/main")
 
         target2, prs2, state2 = self._run_audit_batch(target1, max_commits=2)
         self.assertEqual([pr.number for pr in prs2], [203])
-        self.assertEqual(state2, {"partial_batch": False, "total_pending_commits": 1, "selected_commits": 1})
+        self.assertEqual(
+            state2,
+            {"partial_batch": False, "total_pending_commits": 1, "selected_commits": 1,
+             "structural_skip_commits": 0, "structural_skip_shas": []},
+        )
         self.assertEqual((self.work / "side_merge.txt").read_text(encoding="utf-8"), "side-dag-payload\n")
         self.assertEqual((self.work / "after_merge.txt").read_text(encoding="utf-8"), "after-merge-payload\n")
         log_body = self.git.run("log", "--first-parent", "--format=%B", f"{hotfix_sha}..{target2}")
