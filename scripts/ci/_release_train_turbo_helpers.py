@@ -1,7 +1,7 @@
 """Private stdlib-only helpers for release_train_turbo retry classification and cycle parsing."""
 from __future__ import annotations
 
-import codecs, datetime as dt, inspect, json, math, os, re, selectors, shutil, signal, subprocess, sys, time
+import codecs, datetime as dt, inspect, json, math, os, re, selectors, shutil, signal, subprocess, sys, threading, time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -374,21 +374,13 @@ TURBO_STOP_GRACE_SECONDS_ENV = "AIMBA_TURBO_STOP_GRACE_SECONDS"
 
 def resolve_stop_grace_seconds(explicit: Optional[float] = None) -> float:
     """Resolve turbo stop grace seconds: env enforces [5.0, 120.0]; explicit allows >= 0.0 for unit tests."""
-    if explicit is not None:
-        return parse_bounded_float_env(
-            TURBO_STOP_GRACE_SECONDS_ENV,
-            DEFAULT_TURBO_STOP_GRACE_SECONDS,
-            min_value=0.0,
-            max_value=120.0,
-            strict_min=False,
-            explicit=explicit,
-        )
     return parse_bounded_float_env(
         TURBO_STOP_GRACE_SECONDS_ENV,
         DEFAULT_TURBO_STOP_GRACE_SECONDS,
-        min_value=5.0,
+        min_value=0.0 if explicit is not None else 5.0,
         max_value=120.0,
         strict_min=False,
+        explicit=explicit,
     )
 
 
@@ -449,21 +441,25 @@ def run_cycle_streaming(
     stdout_chunks: list[str] = []
     decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
     sel = selectors.DefaultSelector()
+
+    def _next_wait() -> Optional[float]:
+        nonlocal stop_deadline
+        if stop_deadline is None and is_stop_requested():
+            stop_deadline = time.monotonic() + max(0.0, eff_grace)
+            signal_process_graceful(proc, signal.SIGTERM)
+        if stop_deadline is None:
+            return poll_interval_seconds
+        remaining = stop_deadline - time.monotonic()
+        return None if remaining <= 0 else min(poll_interval_seconds, remaining)
+
     try:
         if proc.stdout is not None:
             fd = proc.stdout.fileno()
             sel.register(fd, selectors.EVENT_READ)
             while True:
-                if stop_deadline is None and is_stop_requested():
-                    stop_deadline = time.monotonic() + max(0.0, eff_grace)
-                    signal_process_graceful(proc, signal.SIGTERM)
-                if stop_deadline is not None:
-                    remaining = stop_deadline - time.monotonic()
-                    if remaining <= 0:
-                        break
-                    wait_t = min(poll_interval_seconds, remaining)
-                else:
-                    wait_t = poll_interval_seconds
+                wait_t = _next_wait()
+                if wait_t is None:
+                    break
                 if not sel.select(timeout=wait_t):
                     continue
                 chunk = os.read(fd, 4096)
@@ -480,18 +476,11 @@ def run_cycle_streaming(
                     sys.stdout.flush()
                     stdout_chunks.append(text)
         while True:
-            if stop_deadline is None and is_stop_requested():
-                stop_deadline = time.monotonic() + max(0.0, eff_grace)
-                signal_process_graceful(proc, signal.SIGTERM)
-            if stop_deadline is not None:
-                remaining = stop_deadline - time.monotonic()
-                if remaining <= 0:
-                    signal_process_group(proc, signal.SIGKILL)
-                    returncode = proc.wait()
-                    break
-                wait_t = min(poll_interval_seconds, remaining)
-            else:
-                wait_t = poll_interval_seconds
+            wait_t = _next_wait()
+            if wait_t is None:
+                signal_process_group(proc, signal.SIGKILL)
+                returncode = proc.wait()
+                break
             try:
                 returncode = proc.wait(timeout=wait_t)
                 break
@@ -671,6 +660,38 @@ def resolve_active_release_branch_for_cst_date(repo: str, cst_date: str) -> str:
     return sel.today_branch
 
 
+_RELEASE_PROTECTION_TTL_ENV = "AIMBA_RELEASE_PROTECTION_TTL_SECONDS"
+_DEFAULT_RELEASE_PROTECTION_TTL_SECONDS = 300.0
+_MAX_RELEASE_PROTECTION_TTL_SECONDS = 3600.0
+_MAX_RELEASE_PROTECTION_CACHE_ENTRIES = 64
+_RELEASE_PROTECTION_CACHE_LOCK = threading.Lock()
+_RELEASE_PROTECTION_CACHE: dict[tuple[str, str], tuple[float, tuple[str, ...], dict[str, Any]]] = {}
+
+
+def _clear_release_protection_cache() -> None:
+    """Clear the in-process release branch protection TTL cache (for tests)."""
+    with _RELEASE_PROTECTION_CACHE_LOCK:
+        _RELEASE_PROTECTION_CACHE.clear()
+
+
+def _resolve_release_protection_ttl_seconds() -> float:
+    raw = (os.environ.get(_RELEASE_PROTECTION_TTL_ENV) or "").strip()
+    if not raw:
+        return _DEFAULT_RELEASE_PROTECTION_TTL_SECONDS
+    try:
+        val = float(raw)
+    except ValueError:
+        return _DEFAULT_RELEASE_PROTECTION_TTL_SECONDS
+    return min(_MAX_RELEASE_PROTECTION_TTL_SECONDS, max(0.0, val)) if math.isfinite(val) else _DEFAULT_RELEASE_PROTECTION_TTL_SECONDS
+
+
+def _handle_release_protection_error(active_release_branch: str, exc: BaseException) -> dict[str, Any]:
+    safe_err = _sanitize_error(exc)
+    log_turbo_event("release_protection_reconcile_error", branch=active_release_branch, error=type(exc).__name__)
+    print(f"[turbo] WARNING: release branch protection reconcile failed for {active_release_branch}: {safe_err}", file=sys.stderr)
+    return {"branch": active_release_branch, "status": "error", "error": safe_err}
+
+
 def _reconcile_active_release_protection(
     repo: str,
     active_release_branch: str,
@@ -685,27 +706,36 @@ def _reconcile_active_release_protection(
         from scripts.ci.release_train_github import GitHubCLI
         from scripts.ci.release_train_selection import load_required_checks
 
+        req_checks = load_required_checks(repo_dir)
+        checks_key = tuple(req_checks)
+        ttl = _resolve_release_protection_ttl_seconds()
+        cache_key = (repo.lower(), active_release_branch)
+        if ttl > 0.0:
+            now = time.monotonic()
+            with _RELEASE_PROTECTION_CACHE_LOCK:
+                entry = _RELEASE_PROTECTION_CACHE.get(cache_key)
+                if entry is not None and (now - entry[0]) < ttl and entry[1] == checks_key:
+                    return {**entry[2], "cached": True}
         gh = GitHubCLI(repo, dry_run=False)
         if not gh.branch_exists(active_release_branch):
             log_turbo_event("release_protection_skipped", branch=active_release_branch, reason="branch_missing")
             return {"branch": active_release_branch, "status": "skipped_missing"}
-        req_checks = load_required_checks(repo_dir)
         gh.reconcile_integration_release_protection(active_release_branch, req_checks, locked=False)
-        log_turbo_event(
-            "release_protection_reconciled",
-            branch=active_release_branch,
-            strict=False,
-            locked=False,
-        )
-        return {"branch": active_release_branch, "status": "reconciled", "strict": False, "locked": False}
+        log_turbo_event("release_protection_reconciled", branch=active_release_branch, strict=False, locked=False)
+        result: dict[str, Any] = {"branch": active_release_branch, "status": "reconciled", "strict": False, "locked": False}
+        if ttl > 0.0:
+            now = time.monotonic()
+            with _RELEASE_PROTECTION_CACHE_LOCK:
+                if cache_key not in _RELEASE_PROTECTION_CACHE and len(_RELEASE_PROTECTION_CACHE) >= _MAX_RELEASE_PROTECTION_CACHE_ENTRIES:
+                    for k in [k for k, v in _RELEASE_PROTECTION_CACHE.items() if (now - v[0]) >= ttl]:
+                        del _RELEASE_PROTECTION_CACHE[k]
+                    if len(_RELEASE_PROTECTION_CACHE) >= _MAX_RELEASE_PROTECTION_CACHE_ENTRIES:
+                        oldest = min(_RELEASE_PROTECTION_CACHE.items(), key=lambda kv: kv[1][0])[0]
+                        del _RELEASE_PROTECTION_CACHE[oldest]
+                _RELEASE_PROTECTION_CACHE[cache_key] = (now, checks_key, dict(result))
+        return result
     except Exception as exc:
-        safe_err = _sanitize_error(exc)
-        log_turbo_event("release_protection_reconcile_error", branch=active_release_branch, error=type(exc).__name__)
-        print(
-            f"[turbo] WARNING: release branch protection reconcile failed for {active_release_branch}: {safe_err}",
-            file=sys.stderr,
-        )
-        return {"branch": active_release_branch, "status": "error", "error": safe_err}
+        return _handle_release_protection_error(active_release_branch, exc)
 
 
 def _retarget_rollover_prs_if_needed(
@@ -738,6 +768,7 @@ def run_pre_cycle_governance_hooks(
     main_sync_fn: Optional[Callable[..., Any]] = None,
     owner_gate_fn: Optional[Callable[..., Any]] = None, ensure_repo_fn: Optional[Callable[..., Path]] = None,
     stop_requested_fn: Optional[Callable[[], bool]] = None, run_main_sync: bool = True, run_owner_gate: bool = True,
+    run_release_protection: Optional[bool] = None,
     active_release_branch: Optional[str] = None,
     resolve_branch_fn: Optional[Callable[[str, str], str]] = None,
     reconcile_protection_fn: Optional[Callable[[str, str, Optional[Path]], Any]] = None,
@@ -809,10 +840,11 @@ def run_pre_cycle_governance_hooks(
 
     if run_main_sync and not summary["main_sync_blocked"]:
         try:
-            if main_sync_fn is None:
+            eff_main_sync_fn = main_sync_fn
+            if eff_main_sync_fn is None:
                 from scripts.ci.release_train_main_sync import sync_main_to_active_release
-                main_sync_fn = sync_main_to_active_release
-            sync_res = main_sync_fn(
+                eff_main_sync_fn = sync_main_to_active_release
+            sync_res = eff_main_sync_fn(
                 repo=repo, repo_dir=sync_repo_dir,
                 active_release_branch=active_release_branch, eval_cmd=resolved_eval_cmd,
             )
@@ -834,28 +866,27 @@ def run_pre_cycle_governance_hooks(
     if _stopped():
         log_turbo_event("pre_cycle_stopped", branch=active_release_branch, stage="before_owner_gate")
         return summary
-    if not summary["main_sync_blocked"] and (
-        reconcile_protection_fn is not None
-        or (sync_repo_dir is not None and (main_sync_fn is None or owner_gate_fn is None))
-    ):
+    should_reconcile_protection = (
+        bool(run_release_protection)
+        if run_release_protection is not None
+        else (
+            reconcile_protection_fn is not None
+            or (run_main_sync and sync_repo_dir is not None and (main_sync_fn is None or owner_gate_fn is None))
+        )
+    )
+    if not summary["main_sync_blocked"] and should_reconcile_protection:
         if reconcile_protection_fn is not None:
             try:
                 summary["release_protection"] = reconcile_protection_fn(repo, active_release_branch, sync_repo_dir)
             except Exception as exc:
-                safe_err = _sanitize_error(exc)
-                log_turbo_event("release_protection_reconcile_error", branch=active_release_branch, error=type(exc).__name__)
-                print(
-                    f"[turbo] WARNING: release branch protection reconcile failed for {active_release_branch}: {safe_err}",
-                    file=sys.stderr,
-                )
-                summary["release_protection"] = {"branch": active_release_branch, "status": "error", "error": safe_err}
+                summary["release_protection"] = _handle_release_protection_error(active_release_branch, exc)
         else:
             summary["release_protection"] = _reconcile_active_release_protection(
                 repo, active_release_branch, sync_repo_dir, dry_run=dry_run,
             )
     if allow_rollover_retarget and not summary["main_sync_blocked"] and active_release_branch == fallback_branch and (
         retarget_rollover_fn is not None
-        or (sync_repo_dir is not None and ((run_main_sync and main_sync_fn is None) or (run_owner_gate and owner_gate_fn is None)))
+        or (run_main_sync and sync_repo_dir is not None and (main_sync_fn is None or owner_gate_fn is None))
     ):
         rr_res = _retarget_rollover_prs_if_needed(
             repo, active_release_branch, dry_run=dry_run, retarget_rollover_fn=retarget_rollover_fn,
@@ -881,104 +912,74 @@ def run_pre_cycle_governance_hooks(
                 gate_kwargs["max_prs_per_cycle"] = max_prs_per_cycle
             if time_budget_seconds is not None:
                 gate_kwargs["time_budget_seconds"] = time_budget_seconds
+
+            def _resolve_auto_squash() -> bool:
+                if auto_squash_merge is not None:
+                    return bool(auto_squash_merge)
+                from scripts.ci._release_train_auto_merge import is_auto_squash_merge_enabled
+                return is_auto_squash_merge_enabled(default=True)
+
+            def _resolve_verifier() -> Any:
+                if session_verifier is not None:
+                    return session_verifier
+                from scripts.ci._release_train_auto_merge import resolve_default_session_verifier
+                return resolve_default_session_verifier(repo, session_db=session_db)
+
             if owner_gate_fn is None:
-                from scripts.ci._release_train_auto_merge import (
-                    is_auto_squash_merge_enabled,
-                    resolve_default_session_verifier,
-                )
                 from scripts.ci.owner_gate_state import default_attempt_state_path
                 from scripts.ci.pr_owner_gate import scan_release_prs_for_owner_gate
                 owner_gate_fn = scan_release_prs_for_owner_gate
-                gate_kwargs["attempt_state_path"] = default_attempt_state_path()
-                gate_kwargs["max_prs_per_cycle"] = max_prs_per_cycle
-                gate_kwargs["time_budget_seconds"] = time_budget_seconds
-                gate_kwargs["session_db"] = session_db
-                gate_kwargs["auto_squash_merge"] = (
-                    bool(auto_squash_merge)
-                    if auto_squash_merge is not None
-                    else is_auto_squash_merge_enabled(default=True)
-                )
-                gate_kwargs["session_verifier"] = (
-                    session_verifier
-                    if session_verifier is not None
-                    else resolve_default_session_verifier(repo, session_db=session_db)
+                gate_kwargs.update(
+                    attempt_state_path=default_attempt_state_path(),
+                    max_prs_per_cycle=max_prs_per_cycle,
+                    time_budget_seconds=time_budget_seconds,
+                    session_db=session_db,
+                    auto_squash_merge=_resolve_auto_squash(),
+                    session_verifier=_resolve_verifier(),
                 )
                 if dry_run:
                     gate_kwargs["dry_run"] = True
-            else:
-                sig_custom = inspect.signature(owner_gate_fn)
-                has_custom_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_custom.parameters.values())
-                if "auto_squash_merge" in sig_custom.parameters:
-                    from scripts.ci._release_train_auto_merge import is_auto_squash_merge_enabled
-                    gate_kwargs["auto_squash_merge"] = (
-                        bool(auto_squash_merge)
-                        if auto_squash_merge is not None
-                        else is_auto_squash_merge_enabled(default=True)
-                    )
-                if "session_verifier" in sig_custom.parameters or has_custom_var_kw:
-                    from scripts.ci._release_train_auto_merge import resolve_default_session_verifier
-                    gate_kwargs["session_verifier"] = (
-                        session_verifier
-                        if session_verifier is not None
-                        else resolve_default_session_verifier(repo, session_db=session_db)
-                    )
-                if "session_db" in sig_custom.parameters or (session_db is not None and has_custom_var_kw):
-                    gate_kwargs["session_db"] = session_db
-                if dry_run and "dry_run" in sig_custom.parameters:
-                    gate_kwargs["dry_run"] = True
-            if stop_requested_fn is not None:
                 sig = inspect.signature(owner_gate_fn)
-                if "stop_requested_fn" in sig.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
-                    gate_kwargs["stop_requested_fn"] = stop_requested_fn
+                has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+            else:
+                sig = inspect.signature(owner_gate_fn)
+                has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+                if "auto_squash_merge" in sig.parameters:
+                    gate_kwargs["auto_squash_merge"] = _resolve_auto_squash()
+                if "session_verifier" in sig.parameters or has_var_kw:
+                    gate_kwargs["session_verifier"] = _resolve_verifier()
+                if "session_db" in sig.parameters or (session_db is not None and has_var_kw):
+                    gate_kwargs["session_db"] = session_db
+                if dry_run and "dry_run" in sig.parameters:
+                    gate_kwargs["dry_run"] = True
+            if stop_requested_fn is not None and ("stop_requested_fn" in sig.parameters or has_var_kw):
+                gate_kwargs["stop_requested_fn"] = stop_requested_fn
             from scripts.ci.owner_gate_state import VERDICT_CLASSIFICATION_TRANSIENT_ROLLBACK
             gate_actions = list(owner_gate_fn(**gate_kwargs))
-            summary["owner_gate"] = [
-                {
-                    "pr": getattr(a, "pr_number", None),
-                    "action": getattr(a, "action", str(a)),
-                    **(
-                        {
-                            "verdict": getattr(a, "verdict", ""),
-                            "verdict_classification": getattr(a, "verdict_classification", ""),
-                            "is_bug": True,
-                            "bug_code": getattr(a, "bug_code", ""),
-                        }
-                        if getattr(a, "is_bug", False)
-                        else (
-                            {
-                                "verdict_classification": getattr(a, "verdict_classification", ""),
-                                "is_bug": False,
-                            }
-                            if getattr(a, "verdict_classification", "") == VERDICT_CLASSIFICATION_TRANSIENT_ROLLBACK
-                            else {}
-                        )
-                    ),
-                }
-                for a in gate_actions
-            ]
-            bug_count = sum(1 for a in gate_actions if getattr(a, "is_bug", False))
-            transient_rollback_count = sum(
-                1 for a in gate_actions
-                if not getattr(a, "is_bug", False)
-                and getattr(a, "verdict_classification", "") == VERDICT_CLASSIFICATION_TRANSIENT_ROLLBACK
-            )
-            auto_merged_count = sum(1 for a in gate_actions if getattr(a, "action", "") == "auto_merged")
-            auto_merge_refused_count = sum(
-                1 for a in gate_actions
-                if getattr(a, "action", "") in ("auto_merge_refused", "auto_merge_attestation_abort")
-            )
-            attempt_recorded_count = sum(
-                1 for a in gate_actions
-                if getattr(a, "action", "") == "attempt_already_recorded"
-            )
+            gate_items: list[dict[str, Any]] = []
+            bug_count = transient_rollback_count = auto_merged_count = auto_merge_refused_count = attempt_recorded_count = 0
+            for a in gate_actions:
+                act = getattr(a, "action", str(a))
+                vcls = getattr(a, "verdict_classification", "")
+                item: dict[str, Any] = {"pr": getattr(a, "pr_number", None), "action": act}
+                if getattr(a, "is_bug", False):
+                    bug_count += 1
+                    item.update(verdict=getattr(a, "verdict", ""), verdict_classification=vcls, is_bug=True, bug_code=getattr(a, "bug_code", ""))
+                elif vcls == VERDICT_CLASSIFICATION_TRANSIENT_ROLLBACK:
+                    transient_rollback_count += 1
+                    item.update(verdict_classification=vcls, is_bug=False)
+                if act == "auto_merged":
+                    auto_merged_count += 1
+                elif act in ("auto_merge_refused", "auto_merge_attestation_abort"):
+                    auto_merge_refused_count += 1
+                elif act == "attempt_already_recorded":
+                    attempt_recorded_count += 1
+                gate_items.append(item)
+            summary["owner_gate"] = gate_items
             log_turbo_event(
-                "owner_gate",
-                branch=active_release_branch,
-                scanned=len(gate_actions),
-                protocol_bugs=bug_count,
-                transient_rollbacks=transient_rollback_count,
-                auto_merged=auto_merged_count,
-                auto_merge_refused=auto_merge_refused_count,
+                "owner_gate", branch=active_release_branch, scanned=len(gate_actions),
+                protocol_bugs=bug_count, transient_rollbacks=transient_rollback_count,
+                auto_merged=auto_merged_count, auto_merge_refused=auto_merge_refused_count,
                 attempt_already_recorded=attempt_recorded_count,
             )
             if bug_count:
