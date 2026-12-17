@@ -133,6 +133,33 @@ class ReleaseTrainChecksAndReleasesTests(unittest.TestCase):
         self.assertEqual(state, "PENDING")
         self.assertEqual(missing, ["rust-workspace-test:missing"])
 
+    def test_evaluate_checks_queued_rerun_without_created_at_overrides_older_success(self) -> None:
+        old_run = {
+            "id": 100, "name": "rust-workspace-test", "app": {"id": 15368},
+            "status": "completed", "conclusion": "success",
+            "started_at": "2026-12-16T10:00:00Z", "completed_at": "2026-12-16T10:01:00Z",
+        }
+        new_rerun = {
+            "id": 200, "name": "rust-workspace-test", "app": {"id": 15368},
+            "status": "queued", "conclusion": None,
+            "started_at": None, "completed_at": None,
+        }
+        for runs in ([old_run, new_rerun], [new_rerun, old_run]):
+            state, details = evaluate_checks(runs, required=("rust-workspace-test",))
+            self.assertEqual(state, "PENDING")
+            self.assertEqual(details, ["rust-workspace-test:queued"])
+
+        # Without id (all 0), tie-break falls back to timestamp then -idx
+        no_id_older = {"name": "rust-workspace-test", "app": {"id": 15368}, "status": "completed", "conclusion": "success", "started_at": "2026-12-16T10:00:00Z"}
+        no_id_newer = {"name": "rust-workspace-test", "app": {"id": 15368}, "status": "completed", "conclusion": "failure", "started_at": "2026-12-16T10:05:00Z"}
+        state_ts, _ = evaluate_checks([no_id_older, no_id_newer], required=("rust-workspace-test",))
+        self.assertEqual(state_ts, "FAILURE")
+
+        no_id_first = {"name": "rust-workspace-test", "app": {"id": 15368}, "status": "completed", "conclusion": "failure"}
+        no_id_second = {"name": "rust-workspace-test", "app": {"id": 15368}, "status": "completed", "conclusion": "success"}
+        state_idx, _ = evaluate_checks([no_id_first, no_id_second], required=("rust-workspace-test",))
+        self.assertEqual(state_idx, "FAILURE")
+
     def test_select_eligible_prs_enforces_review_evidence_by_default(self) -> None:
         all_green = {n: "success" for n in REQUIRED_CHECKS}
         pr_no_ev = CandidatePR(201, "no ev", "a" * 40, "2026-12-04T00:00:00Z", False, [], all_green, [])

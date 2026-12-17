@@ -339,7 +339,12 @@ def verify_trusted_p0_hotfix_actor(
             if len(page_events) < 100:
                 reached_end = True
                 break
-    except Exception:
+    except Exception as exc:
+        from gh_transient_retry import RateLimitExceededError
+        from release_train_signal_guard import RunCancelledError
+
+        if isinstance(exc, (RunCancelledError, RateLimitExceededError)):
+            raise
         return False, "p0_hotfix_denied_api_error"
     if not reached_end:
         return False, "p0_hotfix_denied_pagination_limit"
