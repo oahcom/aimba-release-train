@@ -654,12 +654,18 @@ def audit_integrated_commits(
         blocked_attestors=blocked_attestors,
     )
     tail_blocked: List[Dict[str, Any]] = []
-    if unverified and tail_commit_shas and repo_dir:
-        unverified_shas = {
-            sha
-            for rec in unverified
-            if isinstance(rec.get("commit"), Mapping)
+    if (unverified or blocked_attestors) and tail_commit_shas and repo_dir:
+        verified_shas = {
+            sha for rec in verified if isinstance(rec.get("commit"), Mapping)
             and _HEX40_RE.fullmatch(sha := str(rec["commit"].get("sha") or "").strip().lower())
+        }
+        unverified_shas = {
+            sha for rec in unverified if isinstance(rec.get("commit"), Mapping)
+            and _HEX40_RE.fullmatch(sha := str(rec["commit"].get("sha") or "").strip().lower())
+        } | {
+            sha for rec in blocked_attestors if isinstance(rec.get("commit"), Mapping)
+            and _HEX40_RE.fullmatch(sha := str(rec["commit"].get("sha") or "").strip().lower())
+            and sha not in verified_shas and not _int_helpers._has_hard_non_convergeable_label(rec)
         }
         if unverified_shas:
             tail_verified: List[Dict[str, Any]] = []

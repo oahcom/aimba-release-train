@@ -242,14 +242,25 @@ def apply_retroactive_pr_attestations(
     )
     if not attestors and not ejected_attestors:
         return list(verified), list(unverified)
+    verified_shas = {
+        sha for rec in verified if isinstance(rec.get("commit"), Mapping)
+        and (sha := str(rec["commit"].get("sha") or "").strip().lower())
+    }
+    pending_blocked = [
+        rec for rec in blocked_attestors
+        if not (isinstance(rec.get("commit"), Mapping) and str(rec["commit"].get("sha") or "").strip().lower() in verified_shas)
+    ]
     promoted: List[Dict[str, Any]] = _promote_attested_blocked_records(
-        blocked_attestors, attestors, repo_dir=repo_dir, append_verified_via_fn=append_verified_via_fn,
+        pending_blocked, attestors, repo_dir=repo_dir, append_verified_via_fn=append_verified_via_fn,
     )
     remaining: List[Dict[str, Any]] = []
     for rec in unverified:
         if rec.get("metadata_validation_error") or rec.get("structural_skip"):
             # Structural skips (zero-diff bridge parents) are accounting rows only; an attestation
             # can never promote them into the verified ledger.
+            remaining.append(rec)
+            continue
+        if rec.get("pr_number") is None and rec.get("confirmed_bare_commit") is not True:
             remaining.append(rec)
             continue
         commit = rec.get("commit")

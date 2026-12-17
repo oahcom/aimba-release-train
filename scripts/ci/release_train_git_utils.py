@@ -683,6 +683,8 @@ def _isolate_convergence_conflicts(
     if getattr(reset_proc, "returncode", 1) != 0:
         # Fail-Closed: without a clean base the re-replay would stack onto a dirty HEAD.
         return None
+    prev_landed = set(landed_shas) if landed_shas else set()
+    conflicting_lower = {_item_commit_sha(item).lower() for item in conflicting_items}
     clear_replay_transient_state(ours_staged_candidates, landed_shas, supersedes_credit)
     surviving: List[Dict[str, Any]] = []
     later_by_sha: Dict[str, Sequence[Mapping[str, Any]]] = {
@@ -692,7 +694,11 @@ def _isolate_convergence_conflicts(
     # commits that actually survived (or were skipped_empty) in this pass, so a retry whose parent
     # was isolated as conflicting/failed cannot borrow a stale Pass 1 SHA and bypass the guard.
     replay_ancestors: set[str] = set()
-    pass2_shas = {_item_commit_sha(item) for item in keep_items} | blocked_shas
+    skipped_empty_keep = {
+        sha for v in verified
+        if (sha := _item_commit_sha(v)) and sha.lower() in prev_landed and sha.lower() not in conflicting_lower
+    }
+    pass2_shas = {_item_commit_sha(item) for item in keep_items} | blocked_shas | skipped_empty_keep
     try:
         for item in verified:
             if max_replayed > 0 and len(surviving) >= max_replayed:
@@ -704,7 +710,7 @@ def _isolate_convergence_conflicts(
             _replay_commit_into(
                 item, run_git, surviving, ejected_entries,
                 later_items=later_by_sha.get(sha, ()),
-                convergence_ref=convergence_ref if (is_retry or strip_paths_by_sha) else None,
+                convergence_ref=convergence_ref,
                 strip_staged_paths=None if is_retry else strip_paths_by_sha.get(sha),
                 ours_staged_candidates=ours_staged_candidates if is_retry else None,
                 replayed_ancestors=replay_ancestors,

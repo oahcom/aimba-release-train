@@ -142,8 +142,8 @@ class Tier3SupersedesAndAttestationTests(unittest.TestCase):
             c2 = _ok(repo, "rev-parse", "HEAD")
 
             unverified = [
-                {"commit": {"sha": c0, "subject": "bare commit c0"}, "pr_number": None, "reason": "no PR"},
-                {"commit": {"sha": c1, "subject": "retroactive c1"}, "pr_number": None, "reason": "no PR"},
+                {"commit": {"sha": c0, "subject": "bare commit c0"}, "pr_number": None, "confirmed_bare_commit": True, "reason": "no PR"},
+                {"commit": {"sha": c1, "subject": "retroactive c1"}, "pr_number": None, "confirmed_bare_commit": True, "reason": "no PR"},
             ]
             verified = [
                 {
@@ -197,7 +197,7 @@ class Tier3SupersedesAndAttestationTests(unittest.TestCase):
             ):
                 v_out, u_out = apply_retroactive_pr_attestations(
                     [{"commit": {"sha": c1}, "pr_number": 7200, "pr_meta": bad_meta}],
-                    [{"commit": {"sha": c0}, "pr_number": None, "reason": "no PR"}],
+                    [{"commit": {"sha": c0}, "pr_number": None, "confirmed_bare_commit": True, "reason": "no PR"}],
                     repo_dir=str(repo),
                     commit_order={c0: 0, c1: 1},
                     append_verified_via_fn=lambda rec, via: None,
@@ -243,6 +243,7 @@ class Tier3SupersedesAndAttestationTests(unittest.TestCase):
                 repo_dir=str(repo),
                 integration_branch="release/2026-12-16",
                 tail_commit_shas=[c2],
+                resolve_pr_number=lambda _: None,
             )
             self.assertEqual(u_out, [])
             self.assertEqual([x["commit"]["sha"] for x in v_out], [c0, c1])

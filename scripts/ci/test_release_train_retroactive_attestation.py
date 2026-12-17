@@ -232,6 +232,7 @@ class RetroactiveAttestationUnitAndGitTests(unittest.TestCase):
             repo_dir=str(self.repo.work),
             main_sha=main2,
             integration_branch=self.repo.today,
+            resolve_pr_number=lambda _: None,
         )
         self.assertEqual(unverified, [])
         self.assertEqual([v["commit"]["sha"] for v in verified], [direct_sha, evil_sha, missing_ev_sha, attest_sha])
@@ -364,6 +365,7 @@ class RetroactiveAttestationUnitAndGitTests(unittest.TestCase):
             lambda _m: (False, "no evidence"),
             repo_dir=str(self.repo.work),
             integration_branch=self.repo.today,
+            resolve_pr_number=lambda _: None,
         )
         self.assertEqual(v1, [])
         self.assertEqual(len(u1), 2)
@@ -378,6 +380,7 @@ class RetroactiveAttestationUnitAndGitTests(unittest.TestCase):
             lambda _m: (True, "ok"),
             repo_dir=str(self.repo.work),
             integration_branch=self.repo.today,
+            resolve_pr_number=lambda _: None,
         )
         self.assertEqual(v2, [])
         self.assertEqual(len(u2), 2)
@@ -393,6 +396,7 @@ class RetroactiveAttestationUnitAndGitTests(unittest.TestCase):
             lambda _m: (True, "ok"),
             repo_dir=str(self.repo.work),
             integration_branch=self.repo.today,
+            resolve_pr_number=lambda _: None,
         )
         self.assertEqual([x["commit"]["sha"] for x in v3], [direct_sha, attest_sha])
         self.assertEqual([x["commit"]["sha"] for x in u3], [future_sha])
@@ -412,6 +416,7 @@ class RetroactiveAttestationUnitAndGitTests(unittest.TestCase):
             lambda _m: (True, "ok"),
             repo_dir=str(self.repo.work),
             integration_branch=self.repo.today,
+            resolve_pr_number=lambda _: None,
         )
         self.assertEqual([x["commit"]["sha"] for x in v4], [no_msg_attest_sha])
         self.assertEqual([x["commit"]["sha"] for x in u4], [direct_sha])
@@ -423,6 +428,7 @@ class RetroactiveAttestationUnitAndGitTests(unittest.TestCase):
             lambda _m: (True, "ok"),
             repo_dir=None,
             integration_branch=self.repo.today,
+            resolve_pr_number=lambda _: None,
         )
         self.assertEqual([x["commit"]["sha"] for x in v5], [attest_sha])
         self.assertEqual([x["commit"]["sha"] for x in u5], [direct_sha])
@@ -672,6 +678,7 @@ class RetroactiveAttestationUnitAndGitTests(unittest.TestCase):
             repo_dir=str(self.repo.work),
             main_sha=self.repo.main_sha,
             integration_branch=self.repo.today,
+            resolve_pr_number=lambda _: None,
         )
         self.assertEqual([x["commit"]["sha"] for x in verified], [good_sha])
         self.assertEqual([x["commit"]["sha"] for x in unverified], [attest_sha])
@@ -726,6 +733,7 @@ class RetroactiveAttestationUnitAndGitTests(unittest.TestCase):
             repo_dir=str(self.repo.work),
             main_sha=self.repo.main_sha,
             integration_branch=self.repo.today,
+            resolve_pr_number=lambda _: None,
         )
         self.assertEqual(verified, [])
         self.assertEqual([x["commit"]["sha"] for x in unverified], [unassoc_bare, attest_sha])

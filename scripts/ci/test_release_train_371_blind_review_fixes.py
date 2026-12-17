@@ -630,6 +630,297 @@ class TestPR371BlindReviewFixes(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "rev-parse HEAD"):
                 rtgu._init_convergence_baseline("refs/heads/main", lambda _args: empty_stdout)
 
+    # ------------------------------------------------------------------
+    # Round-3 Blind-Review Defect 1 [P0/P1]: apply_retroactive_pr_attestations
+    # must be idempotent and never duplicate promoted blocked_attestors on 2nd call
+    # ------------------------------------------------------------------
+    def test_r3_1_apply_retroactive_pr_attestations_second_call_no_duplicate_blocked_attestor(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="art-r3-d1-") as tmp:
+            repo = Path(tmp)
+            _init_repo(repo)
+            base = _commit(repo, {"base.txt": "0\n"}, "base")
+            _ok(repo, "checkout", "-b", "release/2026-12-18", base)
+            c_blocked = _commit(repo, {"blk.txt": "blk\n"}, "feat: soft-blocked (#101)")
+            c_att1 = _commit(
+                repo,
+                {"att1.txt": "att1\n"},
+                f"chore: attest blocked (#102)\n\n{_attestation_block([c_blocked])}",
+            )
+            c_bare = _commit(repo, {"bare.txt": "bare\n"}, "chore: direct bare commit")
+            c_tail = _commit(
+                repo,
+                {"tail.txt": "tail\n"},
+                f"chore: tail attest (#103)\n\n{_attestation_block([c_bare, c_blocked])}",
+            )
+            meta = {
+                101: {
+                    "number": 101, "state": "MERGED", "mergedAt": "2026-12-18T00:00:00Z",
+                    "baseRefName": "release/2026-12-18", "mergeCommit": {"oid": c_blocked},
+                    "labels": ["release-ejected"], "comments": [],
+                },
+                102: {
+                    "number": 102, "state": "MERGED", "mergedAt": "2026-12-18T00:01:00Z",
+                    "baseRefName": "release/2026-12-18", "mergeCommit": {"oid": c_att1},
+                    "labels": [], "comments": [],
+                },
+                103: {
+                    "number": 103, "state": "MERGED", "mergedAt": "2026-12-18T00:02:00Z",
+                    "baseRefName": "release/2026-12-18", "mergeCommit": {"oid": c_tail},
+                    "labels": [], "comments": [],
+                },
+            }
+            verified, unverified = rti.audit_integrated_commits(
+                [
+                    {"sha": c_blocked, "subject": "feat: soft-blocked (#101)"},
+                    {"sha": c_att1, "subject": "chore: attest blocked (#102)"},
+                    {"sha": c_bare, "subject": "chore: direct bare commit"},
+                ],
+                fetch_pr_meta=lambda n: meta.get(n),
+                verify_evidence=lambda _m: (True, "ok"),
+                repo_dir=str(repo),
+                integration_branch="release/2026-12-18",
+                tail_commit_shas=[c_tail],
+                resolve_pr_number=lambda _: None,
+            )
+            shas = [x["commit"]["sha"] for x in verified]
+            self.assertEqual(unverified, [])
+            self.assertEqual(shas, [c_blocked, c_att1, c_bare])
+            self.assertEqual(shas.count(c_blocked), 1)
+
+            # Direct idempotency check: invoking apply_retroactive_pr_attestations a second time
+            # with the same blocked_attestors must not duplicate c_blocked in verified.
+            blocked_row = {
+                "commit": {"sha": c_blocked, "subject": "feat: soft-blocked (#101)"},
+                "pr_number": 101,
+                "pr_meta": meta[101],
+                "reason": "blocked_attestor:release-ejected",
+            }
+            v_again, u_again = rti._int_helpers.apply_retroactive_pr_attestations(
+                verified,
+                [],
+                repo_dir=str(repo),
+                commit_order={c_blocked: 0, c_att1: 1, c_bare: 2},
+                append_verified_via_fn=rti._append_verified_via,
+                blocked_attestors=[blocked_row],
+            )
+            self.assertEqual(u_again, [])
+            self.assertEqual([x["commit"]["sha"] for x in v_again], [c_blocked, c_att1, c_bare])
+
+    # ------------------------------------------------------------------
+    # Round-3 Blind-Review Defect 2 [P1]: audit_integrated_commits tail scan
+    # must discover and promote soft-blocked attestors even when unverified is empty
+    # ------------------------------------------------------------------
+    def test_r3_2_tail_scan_promotes_soft_blocked_attestor_when_unverified_empty(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="art-r3-d2-") as tmp:
+            repo = Path(tmp)
+            _init_repo(repo)
+            base = _commit(repo, {"base.txt": "0\n"}, "base")
+            _ok(repo, "checkout", "-b", "release/2026-12-18", base)
+            c_soft = _commit(repo, {"soft.txt": "soft\n"}, "feat: soft-blocked (#201)")
+            c_hard = _commit(repo, {"hard.txt": "hard\n"}, "feat: hard-blocked (#202)")
+            c_ok = _commit(repo, {"ok.txt": "ok\n"}, "feat: normal (#203)")
+            c_tail = _commit(
+                repo,
+                {"tail.txt": "tail\n"},
+                f"chore: tail attest (#204)\n\n{_attestation_block([c_soft, c_hard])}",
+            )
+            meta = {
+                201: {
+                    "number": 201, "state": "MERGED", "mergedAt": "2026-12-18T00:00:00Z",
+                    "baseRefName": "release/2026-12-18", "mergeCommit": {"oid": c_soft},
+                    "labels": ["release-ejected"], "comments": [],
+                },
+                202: {
+                    "number": 202, "state": "MERGED", "mergedAt": "2026-12-18T00:01:00Z",
+                    "baseRefName": "release/2026-12-18", "mergeCommit": {"oid": c_hard},
+                    "labels": ["release-ejected", "do-not-merge"], "comments": [],
+                },
+                203: {
+                    "number": 203, "state": "MERGED", "mergedAt": "2026-12-18T00:02:00Z",
+                    "baseRefName": "release/2026-12-18", "mergeCommit": {"oid": c_ok},
+                    "labels": [], "comments": [],
+                },
+                204: {
+                    "number": 204, "state": "MERGED", "mergedAt": "2026-12-18T00:03:00Z",
+                    "baseRefName": "release/2026-12-18", "mergeCommit": {"oid": c_tail},
+                    "labels": [], "comments": [],
+                },
+            }
+            verified, unverified = rti.audit_integrated_commits(
+                [
+                    {"sha": c_soft, "subject": "feat: soft-blocked (#201)"},
+                    {"sha": c_hard, "subject": "feat: hard-blocked (#202)"},
+                    {"sha": c_ok, "subject": "feat: normal (#203)"},
+                ],
+                fetch_pr_meta=lambda n: meta.get(n),
+                verify_evidence=lambda _m: (True, "ok"),
+                repo_dir=str(repo),
+                integration_branch="release/2026-12-18",
+                tail_commit_shas=[c_tail],
+            )
+            self.assertEqual([x["commit"]["sha"] for x in verified], [c_soft, c_ok])
+            self.assertEqual(verified[0].get("attested_by_pr"), 204)
+            self.assertEqual([x["commit"]["sha"] for x in unverified], [c_hard])
+
+    # ------------------------------------------------------------------
+    # Round-3 Blind-Review Defect 3 [P1]: _isolate_convergence_conflicts Pass 2
+    # must preserve convergence_ref and Pass-1 skipped_empty superseder commits
+    # ------------------------------------------------------------------
+    def test_r3_3_isolate_convergence_conflicts_pass2_keeps_convergence_ref_and_skipped_empty(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="art-r3-d3-") as tmp:
+            repo = Path(tmp)
+            _init_repo(repo)
+            base = _commit(repo, {"shared.txt": "v0\n", "conflict.txt": "base\n"}, "base")
+            _ok(repo, "checkout", "-b", "release/2026-12-18", base)
+            c_old = _commit(repo, {"shared.txt": "v1\n"}, "feat: old shared (#301)")
+            c_sup = _commit(
+                repo,
+                {"shared.txt": "v2\n", "sup.txt": "sup\n"},
+                f"feat: supersede old (#302)\n\nAimba-Supersedes-Commit: {c_old}",
+            )
+            c_bad = _commit(repo, {"conflict.txt": "release-bad\n"}, "feat: conflicting unrelated (#303)")
+
+            # convergence_ref diverges on conflict.txt so c_bad triggers Pass 2 isolation.
+            _ok(repo, "checkout", "-b", "conv-target", base)
+            _commit(repo, {"conflict.txt": "main-conflict\n"}, "main: diverge conflict.txt")
+            conv_sha = _ok(repo, "rev-parse", "HEAD")
+
+            # Staging base already contains shared.txt="v1\n" so c_old becomes skipped_empty in Pass 1.
+            _ok(repo, "checkout", "-b", "staging", base)
+            _commit(repo, {"shared.txt": "v1\n"}, "staging: already has v1")
+            staging_base = _ok(repo, "rev-parse", "HEAD")
+
+            verified = [
+                {
+                    "commit": {"sha": c_old, "subject": "feat: old shared (#301)"},
+                    "pr_number": 301,
+                    "pr_meta": {"number": 301, "headRefOid": c_old, "mergeCommit": {"oid": c_old}},
+                },
+                {
+                    "commit": {"sha": c_sup, "subject": "feat: supersede old (#302)"},
+                    "pr_number": 302,
+                    "pr_meta": {
+                        "number": 302,
+                        "headRefOid": c_sup,
+                        "mergeCommit": {"oid": c_sup},
+                        "body": f"Aimba-Supersedes-Commit: {c_old}",
+                    },
+                    "review_evidence": {"verified_head_sha": c_sup},
+                },
+                {
+                    "commit": {"sha": c_bad, "subject": "feat: conflicting unrelated (#303)"},
+                    "pr_number": 303,
+                    "pr_meta": {"number": 303, "headRefOid": c_bad, "mergeCommit": {"oid": c_bad}},
+                },
+            ]
+
+            pass2_calls: list[tuple[str, str | None]] = []
+            real_replay_into = rtgu._replay_commit_into
+            in_pass2 = {"active": False}
+            real_isolate = rtgu._isolate_convergence_conflicts
+
+            def _spy_replay_into(item, *args, **kwargs):
+                if in_pass2["active"]:
+                    pass2_calls.append((item["commit"]["sha"], kwargs.get("convergence_ref")))
+                return real_replay_into(item, *args, **kwargs)
+
+            def _spy_isolate(*args, **kwargs):
+                in_pass2["active"] = True
+                try:
+                    return real_isolate(*args, **kwargs)
+                finally:
+                    in_pass2["active"] = False
+
+            def _run_git(args):
+                return _git(repo, *args)
+
+            with (
+                mock.patch.object(rtgu, "_replay_commit_into", side_effect=_spy_replay_into),
+                mock.patch.object(rtgu, "_isolate_convergence_conflicts", side_effect=_spy_isolate),
+            ):
+                replayed, ejected = rtgu.replay_verified_commits(
+                    verified,
+                    _run_git,
+                    convergence_ref=conv_sha,
+                )
+
+            self.assertEqual([x["commit"]["sha"] for x in replayed], [c_sup])
+            self.assertEqual([e["commit"] for e in ejected], [c_bad])
+            self.assertIn("merge_back_conflict_with_release_branch", ejected[0]["reason"])
+            # Pass 2 must have re-run both the skipped_empty c_old and keep_item c_sup with convergence_ref.
+            self.assertEqual(pass2_calls, [(c_old, conv_sha), (c_sup, conv_sha)])
+            self.assertEqual((repo / "sup.txt").read_text(encoding="utf-8"), "sup\n")
+            self.assertEqual((repo / "shared.txt").read_text(encoding="utf-8"), "v2\n")
+            self.assertNotEqual(_ok(repo, "rev-parse", "HEAD"), staging_base)
+
+    # ------------------------------------------------------------------
+    # Round-3 Blind-Review Defect 4 [P1]: apply_retroactive_pr_attestations
+    # must require confirmed_bare_commit is True when pr_number is None (Fail-Closed)
+    # ------------------------------------------------------------------
+    def test_r3_4_apply_retroactive_pr_attestations_fail_closed_without_confirmed_bare_commit(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="art-r3-d4-") as tmp:
+            repo = Path(tmp)
+            _init_repo(repo)
+            base = _commit(repo, {"base.txt": "0\n"}, "base")
+            _ok(repo, "checkout", "-b", "release/2026-12-18", base)
+            c_no_pr = _commit(repo, {"bare.txt": "bare\n"}, "chore: commit without pr ref")
+            c_att = _commit(
+                repo,
+                {"att.txt": "att\n"},
+                f"chore: attest bare (#401)\n\n{_attestation_block([c_no_pr])}",
+            )
+            meta = {
+                401: {
+                    "number": 401, "state": "MERGED", "mergedAt": "2026-12-18T00:00:00Z",
+                    "baseRefName": "release/2026-12-18", "mergeCommit": {"oid": c_att},
+                    "labels": [], "comments": [],
+                },
+            }
+            commits = [
+                {"sha": c_no_pr, "subject": "chore: commit without pr ref"},
+                {"sha": c_att, "subject": "chore: attest bare (#401)"},
+            ]
+
+            # 1) Without resolve_pr_number -> confirmed_bare_commit absent -> Fail-Closed (not promoted)
+            v_unconfirmed, u_unconfirmed = rti.audit_integrated_commits(
+                commits,
+                fetch_pr_meta=lambda n: meta.get(n),
+                verify_evidence=lambda _m: (True, "ok"),
+                repo_dir=str(repo),
+                integration_branch="release/2026-12-18",
+            )
+            self.assertEqual([x["commit"]["sha"] for x in v_unconfirmed], [c_att])
+            self.assertEqual([x["commit"]["sha"] for x in u_unconfirmed], [c_no_pr])
+
+            # 2) Direct helper call with confirmed_bare_commit missing / False / truthy non-bool -> Fail-Closed
+            att_row = {"commit": {"sha": c_att, "subject": "chore: attest bare (#401)"}, "pr_number": 401, "pr_meta": meta[401]}
+            for bad_rec in (
+                {"commit": {"sha": c_no_pr}, "pr_number": None, "reason": "no PR"},
+                {"commit": {"sha": c_no_pr}, "pr_number": None, "confirmed_bare_commit": False, "reason": "no PR"},
+                {"commit": {"sha": c_no_pr}, "pr_number": None, "confirmed_bare_commit": "yes", "reason": "no PR"},
+            ):
+                v_dir, u_dir = rti._int_helpers.apply_retroactive_pr_attestations(
+                    [att_row],
+                    [bad_rec],
+                    repo_dir=str(repo),
+                    commit_order={c_no_pr: 0, c_att: 1},
+                    append_verified_via_fn=rti._append_verified_via,
+                )
+                self.assertEqual([x["commit"]["sha"] for x in v_dir], [c_att])
+                self.assertEqual([x["commit"]["sha"] for x in u_dir], [c_no_pr])
+
+            # 3) Explicit resolve_pr_number=lambda _: None -> confirmed_bare_commit=True -> promoted
+            v_confirmed, u_confirmed = rti.audit_integrated_commits(
+                commits,
+                fetch_pr_meta=lambda n: meta.get(n),
+                verify_evidence=lambda _m: (True, "ok"),
+                repo_dir=str(repo),
+                integration_branch="release/2026-12-18",
+                resolve_pr_number=lambda _: None,
+            )
+            self.assertEqual([x["commit"]["sha"] for x in v_confirmed], [c_no_pr, c_att])
+            self.assertEqual(u_confirmed, [])
+
 
 if __name__ == "__main__":
     unittest.main()
