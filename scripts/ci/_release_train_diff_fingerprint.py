@@ -150,8 +150,6 @@ def _has_local_commit(root_path: Path, sha: str, *, timeout: float = 10.0) -> bo
         return None
     try:
         proc = _run_git_cmd(root_path, ["cat-file", "-e", f"{sha}^{{commit}}"], timeout=timeout)
-    except RunCancelledError:
-        raise
     except (OSError, subprocess.SubprocessError):
         return None
     if proc.returncode == 0:
@@ -169,8 +167,6 @@ def _is_shallow_repository(root_path: Path, *, timeout: float = 10.0) -> bool | 
         return None
     try:
         proc = _run_git_cmd(root_path, ["rev-parse", "--is-shallow-repository"], timeout=timeout)
-    except RunCancelledError:
-        raise
     except (OSError, subprocess.SubprocessError):
         return None
     if proc.returncode != 0:
@@ -310,8 +306,6 @@ def ensure_commits_fetched(
                         timeout=rem,
                         env=git_env,
                     )
-                except RunCancelledError:
-                    raise
                 except (OSError, subprocess.SubprocessError) as exc:
                     last_err = str(exc)[:240]
                     return False
@@ -380,8 +374,6 @@ def compute_pr_diff_fingerprint_result(
 
     try:
         mb = _run_git_cmd(root_path, ["merge-base", "--all", norm_base, norm_head], timeout=rem)
-    except RunCancelledError:
-        raise
     except (OSError, subprocess.SubprocessError) as exc:
         return None, f"git merge-base runtime error: {exc}"
     if mb.returncode == 1:
@@ -416,8 +408,6 @@ def compute_pr_diff_fingerprint_result(
             timeout=rem,
             text=False,
         )
-    except RunCancelledError:
-        raise
     except (OSError, subprocess.SubprocessError) as exc:
         return None, f"git diff runtime error: {exc}"
     if diff.returncode != 0:
@@ -500,8 +490,6 @@ def is_git_ancestor_tri(
         return None
     try:
         proc = _run_git_cmd(root_path, ["merge-base", "--is-ancestor", norm_anc, norm_desc], timeout=timeout)
-    except RunCancelledError:
-        raise
     except (OSError, subprocess.SubprocessError):
         return None
     if proc.returncode == 0:

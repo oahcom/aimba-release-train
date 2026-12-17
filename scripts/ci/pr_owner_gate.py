@@ -83,7 +83,6 @@ from scripts.ci.release_train_github import build_github_git_env
 from scripts.ci.gh_transient_retry import RateLimitExceededError
 from scripts.ci.release_train_promotion_isolation import run_bisect_probe
 from scripts.ci.release_train_selection import BLOCKING_LABELS, CandidatePR, bisect_batch
-from scripts.ci.release_train_signal_guard import RunCancelledError
 
 READY_FOR_RELEASE_LABEL = _READY_FOR_RELEASE_LABEL
 PR_GATE_WORKFLOW_NAME = "pr-gate.yml"
@@ -202,7 +201,7 @@ def pr_scan_priority_key(
             try:
                 verified, reason = hotfix_verifier_fn(repo, pr_number, hotfix_label, trusted_logins)
             except Exception as exc:
-                if isinstance(exc, (RunCancelledError, RateLimitExceededError)):
+                if isinstance(exc, RateLimitExceededError):
                     raise
                 verified, reason = False, "p0_hotfix_denied_api_error"
             if verified:

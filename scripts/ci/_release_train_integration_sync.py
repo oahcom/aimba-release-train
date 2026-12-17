@@ -26,7 +26,6 @@ except ImportError:  # pragma: no cover
     )
 
 from release_train_git_utils import replay_verified_commits
-from release_train_signal_guard import RunCancelledError
 
 
 def fetch_release_branch(
@@ -301,8 +300,6 @@ def retarget_open_prs(
             try:
                 gh.retarget_pr_base(number, new_base)
                 retargeted.append(number)
-            except RunCancelledError:
-                raise
             except Exception as exc:
                 failures.append({"number": number, "error": f"{type(exc).__name__}: {exc}"})
     return retargeted
