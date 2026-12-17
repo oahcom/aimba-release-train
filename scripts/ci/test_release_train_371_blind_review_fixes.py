@@ -427,7 +427,7 @@ class TestPR371BlindReviewFixes(unittest.TestCase):
     # ------------------------------------------------------------------
 
     def test_r2_2_top_up_window_boundary_never_orphans_attested_a_without_b(self) -> None:
-        """P1-2: _top_up_replayed_slots never passes remaining_tail and defers unpaired attested_by_pr."""
+        """P1-2: _top_up_replayed_slots passes remaining_tail and defers unpaired attested_by_pr."""
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
             _init_repo(repo)
@@ -465,8 +465,8 @@ class TestPR371BlindReviewFixes(unittest.TestCase):
                 initialize_staging_branch_fn=rti.initialize_staging_branch,
                 init_kwargs={},
             )
-            # remaining_tail is never passed; neither A nor B lands half-baked; A is deferred, not ejected.
-            self.assertEqual(seen_tail_args, [None])
+            # remaining_tail is passed so A is recognized as attested, then deferred without ejecting A or landing B.
+            self.assertEqual(seen_tail_args, [[c_b]])
             self.assertEqual([x["pr_number"] for x in replayed], [199])
             self.assertEqual(replay_ej, [])
             self.assertTrue(batch_state.get("partial_batch"))
@@ -1059,6 +1059,134 @@ class TestPR371BlindReviewFixes(unittest.TestCase):
             }
             self.assertFalse(_has_verifiable_non_retroactive_evidence(item, sha))
             self.assertEqual(_extract_superseded_commit_refs(item), ())
+
+    # ------------------------------------------------------------------
+    # Round-5 P0: _top_up_replayed_slots passes remaining_tail to real
+    # audit_integrated_commits and defers cross-window (A, B) atomically
+    # without ejecting A or landing B alone
+    # ------------------------------------------------------------------
+    def test_r5_p0_top_up_passes_tail_shas_and_defers_cross_window_pair_atomically(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="art-r5-p0-") as tmp:
+            repo = Path(tmp)
+            _init_repo(repo)
+            base = _commit(repo, {"base.txt": "0\n"}, "base")
+            _ok(repo, "checkout", "-b", "release/2026-12-18", base)
+            c_x = _commit(repo, {"x.txt": "x\n"}, "feat: X (#199)")
+            c_a = _commit(repo, {"a.txt": "a\n"}, "chore: bare commit A")
+            c_b = _commit(
+                repo,
+                {"b.txt": "b\n"},
+                f"chore: attest A (#200)\n\n{_attestation_block([c_a])}",
+            )
+            _ok(repo, "checkout", "-B", "staging/r5-p0", base)
+            run_git = lambda args: _git(repo, *args)
+
+            replayed, _ = rtgu.replay_verified_commits(
+                [{"commit": {"sha": c_x}, "pr_number": 199}], run_git,
+            )
+            self.assertEqual([x["pr_number"] for x in replayed], [199])
+            meta = {
+                200: {
+                    "number": 200,
+                    "state": "MERGED",
+                    "mergedAt": "2026-12-18T00:00:00Z",
+                    "baseRefName": "release/2026-12-18",
+                    "mergeCommit": {"oid": c_b},
+                    "labels": [],
+                    "comments": [],
+                },
+            }
+            subjects = {
+                c_a: "chore: bare commit A",
+                c_b: "chore: attest A (#200)",
+            }
+            seen_tail_args: list = []
+
+            def _real_audit(shas, *, tail_shas=None):
+                seen_tail_args.append(list(tail_shas) if tail_shas is not None else None)
+                return rti.audit_integrated_commits(
+                    [{"sha": s, "subject": subjects[s]} for s in shas],
+                    fetch_pr_meta=lambda n: meta.get(n),
+                    verify_evidence=lambda _m: (True, "ok"),
+                    repo_dir=str(repo),
+                    integration_branch="release/2026-12-18",
+                    tail_commit_shas=list(tail_shas or ()),
+                    resolve_pr_number=lambda _: None,
+                )
+
+            replay_ej: list = []
+            ejected: list = []
+            batch_state: dict = {}
+            _top_up_replayed_slots(
+                None, str(repo), [c_x, c_a, c_b], set(), 1,
+                replayed, replay_ej,
+                effective_max=2, convergence_ref="refs/heads/release/2026-12-18",
+                run_audit_fn=_real_audit, run_git=run_git, batch_state=batch_state,
+                isolate_unverified=True, ejected=ejected,
+                staging_branch="staging/r5-p0", main_sha=base,
+                initialize_staging_branch_fn=rti.initialize_staging_branch,
+                init_kwargs={},
+            )
+            # tail_shas=[c_b] must be passed so A is recognized as attested_by_pr=200,
+            # then deferred atomically: A is NOT permanently ejected and B does NOT land alone.
+            self.assertEqual(seen_tail_args, [[c_b]])
+            self.assertEqual([x["pr_number"] for x in replayed], [199])
+            self.assertEqual(replay_ej, [])
+            self.assertEqual(ejected, [])
+            self.assertTrue(batch_state.get("partial_batch"))
+            self.assertFalse((repo / "a.txt").exists())
+            self.assertFalse((repo / "b.txt").exists())
+
+    # ------------------------------------------------------------------
+    # Round-5 P1: top-level item["verified_via"] containing
+    # retroactive_pr_attestation (even without attested_by_pr) must be
+    # rejected by both _has_verifiable_non_retroactive_evidence and
+    # _extract_superseded_commit_refs
+    # ------------------------------------------------------------------
+    def test_r5_p1_top_level_compound_retroactive_verified_via_rejected_without_attested_by_pr(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="art-r5-p1-") as tmp:
+            repo = Path(tmp)
+            _init_repo(repo)
+            base = _commit(repo, {"shared.txt": "0\n"}, "base")
+            c_victim = _commit(repo, {"shared.txt": "1\n"}, "feat: victim (#901)")
+            body = f"fix: supersede victim\n\nSupersedes-Commit: {c_victim}"
+            c_retro = _commit(repo, {"shared.txt": "2\n"}, f"{body}\n")
+            digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
+
+            base_item = {
+                "commit": {"sha": c_retro},
+                "pr_number": 902,
+                "pr_meta": {
+                    "number": 902,
+                    "headRefOid": c_retro,
+                    "mergeCommit": {"oid": c_retro},
+                    "body": body,
+                },
+                "review_evidence": {
+                    "verified_head_sha": c_retro,
+                    "verified_pr_body_sha256": digest,
+                    "verified_via": "rebase_tree_equivalence",
+                    "supersedes_commits": [c_victim],
+                },
+            }
+            # Positive control: non-retroactive top-level verified_via succeeds.
+            clean_item = {**base_item, "verified_via": "rebase_tree_equivalence"}
+            self.assertTrue(_has_verifiable_non_retroactive_evidence(clean_item, c_retro))
+            self.assertEqual(_extract_superseded_commit_refs(clean_item), (c_victim,))
+
+            # Compound top-level verified_via with retroactive_pr_attestation and NO attested_by_pr -> rejected.
+            retro_item = {
+                **base_item,
+                "verified_via": "rebase_tree_equivalence+retroactive_pr_attestation",
+            }
+            self.assertNotIn("attested_by_pr", retro_item)
+            self.assertFalse(_has_verifiable_non_retroactive_evidence(retro_item, c_retro))
+            self.assertEqual(_extract_superseded_commit_refs(retro_item), ())
+
+            # attested_by_pr set without top-level verified_via -> also rejected by both.
+            attested_item = {**base_item, "attested_by_pr": 999}
+            self.assertFalse(_has_verifiable_non_retroactive_evidence(attested_item, c_retro))
+            self.assertEqual(_extract_superseded_commit_refs(attested_item), ())
 
 
 if __name__ == "__main__":

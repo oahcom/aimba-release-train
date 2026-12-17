@@ -761,16 +761,9 @@ def _top_up_replayed_slots(
         chunk = [sha for sha in raw_chunk if sha not in handled_shas]
         if not chunk:
             continue
-        more_verified, more_unverified = run_audit_fn(chunk)
-        more_unverified, _more_blocked_attestors = split_blocked_attestor_ledger(more_unverified)
-        more_unverified, _more_structural_skips = split_structural_skips(more_unverified)
-        if _record_top_up_unverified(
-            more_unverified,
-            isolate_unverified=isolate_unverified,
-            replay_ejections=replay_ejections,
-            ejected=ejected,
-        ):
-            isolated_any = True
+        more_verified, more_unverified = _invoke_run_audit_with_tail(
+            run_audit_fn, chunk, pending[cursor:],
+        )
         if more_verified:
             known_prs = {
                 int(it["pr_number"])
@@ -784,6 +777,16 @@ def _top_up_replayed_slots(
             ):
                 cursor -= len(raw_chunk)
                 break
+        more_unverified, _more_blocked_attestors = split_blocked_attestor_ledger(more_unverified)
+        more_unverified, _more_structural_skips = split_structural_skips(more_unverified)
+        if _record_top_up_unverified(
+            more_unverified,
+            isolate_unverified=isolate_unverified,
+            replay_ejections=replay_ejections,
+            ejected=ejected,
+        ):
+            isolated_any = True
+        if more_verified:
             more_replayed, more_ejected = replay_verified_commits(
                 more_verified, run_git, convergence_ref=convergence_ref, max_replayed=need,
             )

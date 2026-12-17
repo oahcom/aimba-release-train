@@ -8,8 +8,10 @@ import sys
 from typing import Any, Callable, Collection, Dict, List, Mapping, Optional, Sequence, Tuple
 
 try:
+    from scripts.ci._release_train_attestation_helpers import _is_retroactively_promoted
     from scripts.ci.release_train_common import is_hex40, is_positive_int
 except ImportError:  # pragma: no cover
+    from _release_train_attestation_helpers import _is_retroactively_promoted  # type: ignore[no-redef]
     from release_train_common import is_hex40, is_positive_int  # type: ignore[no-redef]
 
 
@@ -352,6 +354,8 @@ def _extract_verified_pr_body(item: Mapping[str, Any], item_sha: str) -> str:
 
 
 def _has_verifiable_non_retroactive_evidence(item: Mapping[str, Any], item_sha: str) -> bool:
+    if item.get("attested_by_pr") is not None or _is_retroactively_promoted(item):
+        return False
     review_evidence = item.get("review_evidence")
     if not isinstance(review_evidence, Mapping):
         return False
@@ -365,7 +369,7 @@ def _extract_superseded_commit_refs(
     run_git: Optional[Callable[[Sequence[str]], Any]] = None,
 ) -> Tuple[str, ...]:
     """Return superseded commit refs from un-forgeable review_evidence/digest-bound PR body."""
-    if item.get("attested_by_pr") is not None:
+    if item.get("attested_by_pr") is not None or _is_retroactively_promoted(item):
         return ()
     review_evidence = item.get("review_evidence")
     item_sha = (str(item["commit"].get("sha") or "").strip() if isinstance(item.get("commit"), Mapping) else "") or ""
