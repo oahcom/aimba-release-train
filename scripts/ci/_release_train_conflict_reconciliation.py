@@ -21,10 +21,6 @@ def emit_conflict_reconciliation_audit(event: str, **fields: Any) -> None:
     )
 
 
-def _parse_nul_paths(raw: Any) -> set[str]:
-    return {token for token in str(raw or "").split("\0") if token}
-
-
 def _item_commit_sha(item: Mapping[str, Any]) -> str:
     commit = item.get("commit")
     return str(commit.get("sha") or "").strip() if isinstance(commit, Mapping) else ""
@@ -35,18 +31,6 @@ def _changed_files_for_commit(sha: str, run_git: Callable[[Sequence[str]], Any])
     if getattr(proc, "returncode", 1) != 0:
         return set()
     return {ln.strip() for ln in str(getattr(proc, "stdout", "") or "").splitlines() if ln.strip()}
-
-
-def _collect_later_changed_files(
-    later_items: Sequence[Mapping[str, Any]],
-    run_git: Callable[[Sequence[str]], Any],
-) -> set[str]:
-    later_changed: set[str] = set()
-    for later in later_items:
-        later_sha = _item_commit_sha(later)
-        if later_sha:
-            later_changed.update(_changed_files_for_commit(later_sha, run_git))
-    return later_changed
 
 
 def _path_exists_in_ref(ref: str, rel_path: str, run_git: Callable[[Sequence[str]], Any]) -> bool:
@@ -131,10 +115,6 @@ def apply_conflict_reconciliation(
     strategy: str,
     run_git: Callable[[Sequence[str]], Any],
     *,
-    later_items: Sequence[Mapping[str, Any]] = (),
-    convergence_ref: Optional[str] = None,
-    strip_staged_paths: Optional[set[str]] = None,
-    ours_staged_candidates_out: Optional[set[str]] = None,
     supersedes_sha: str = "",
 ) -> Optional[str]:
     """Apply an ``"ours"`` reconciliation: keep HEAD content, drop this commit's conflicting hunks.
@@ -150,23 +130,6 @@ def apply_conflict_reconciliation(
     rem = run_git(["diff", "--name-only", "--diff-filter=U"])
     if getattr(rem, "returncode", 1) != 0 or str(getattr(rem, "stdout", "") or "").strip():
         return None
-    if strip_staged_paths:
-        # Only paths the cherry-pick actually staged get reverted here.
-        staged_proc = run_git(["-c", "core.quotepath=false", "diff", "--cached", "--name-only", "-z"])
-        if getattr(staged_proc, "returncode", 1) != 0:
-            # Fail-Closed: an unreadable staged set must not silently strip and under-report.
-            return None
-        truly_stripped = _parse_nul_paths(getattr(staged_proc, "stdout", "")) & set(strip_staged_paths)
-        if truly_stripped:
-            if not _restore_paths_from_ref("HEAD", sorted(truly_stripped), run_git):
-                return None
-            emit_conflict_reconciliation_audit(
-                "conflict_reconciliation_strip",
-                commit_sha=sha,
-                strategy=strategy,
-                stripped_paths=sorted(truly_stripped),
-                trigger="release_merge_back_strip",
-            )
     drop_fields: Dict[str, Any] = {
         "commit_sha": sha,
         "strategy": "ours",
@@ -187,16 +150,6 @@ def apply_conflict_reconciliation(
         return "skipped_empty"
     if getattr(cached, "returncode", 1) != 1:
         return None
-    if ours_staged_candidates_out is not None and convergence_ref and later_items:
-        staged_proc = run_git(["-c", "core.quotepath=false", "diff", "--cached", "--name-only", "-z"])
-        if getattr(staged_proc, "returncode", 1) != 0:
-            # Fail-Closed: an unreadable staged set must not be replayed with an unreported candidate
-            # set, or a later merge-back strip would silently drop reviewed hunks.
-            return None
-        staged_files = _parse_nul_paths(getattr(staged_proc, "stdout", ""))
-        if staged_files:
-            later_changed = _collect_later_changed_files(later_items, run_git)
-            ours_staged_candidates_out.update(staged_files & later_changed)
     commit_proc = run_git([
         "-c", "user.name=aimba-release-train",
         "-c", "user.email=release-train@aimba.local",
@@ -298,13 +251,10 @@ def eject_unbacked_supersedes_replays(
 
 
 def clear_replay_transient_state(
-    ours_staged_candidates: Optional[Dict[str, set[str]]],
     landed_shas: Optional[set[str]],
     supersedes_credit: Optional[Dict[str, str]],
 ) -> None:
     """Clear per-pass replay caches after resetting the staging branch."""
-    if ours_staged_candidates is not None:
-        ours_staged_candidates.clear()
     if landed_shas is not None:
         landed_shas.clear()
     if supersedes_credit is not None:
@@ -315,51 +265,20 @@ def partition_convergence_conflicts(
     replayed: Sequence[Dict[str, Any]],
     conflict_set: set[str],
     run_git: Callable[[Sequence[str]], Any],
-    ours_staged_candidates: Optional[Dict[str, set[str]]],
-    verified: Sequence[Mapping[str, Any]],
-    ejected: Sequence[Dict[str, Any]],
-) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Dict[str, set[str]], set[str], List[Dict[str, Any]]]:
-    """Partition replayed commits against incremental conflict paths and compute Pass-2 retries."""
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Partition replayed commits against incremental conflict paths (Fail-Closed)."""
     conflicting_items: List[Dict[str, Any]] = []
     keep_items: List[Dict[str, Any]] = []
-    strip_paths_by_sha: Dict[str, set[str]] = {}
     for item in replayed:
         sha = _item_commit_sha(item)
         item_conflicts = _changed_files_for_commit(sha, run_git) & conflict_set if conflict_set else set()
-        if not conflict_set:
+        if not conflict_set or item_conflicts:
             conflicting_items.append(item)
-        elif item_conflicts:
-            cand = ours_staged_candidates.get(sha) if ours_staged_candidates else None
-            if cand and item_conflicts <= cand:
-                strip_paths_by_sha[sha] = set(item_conflicts)
-                keep_items.append(item)
-            else:
-                conflicting_items.append(item)
         else:
             keep_items.append(item)
-    if not conflicting_items and not strip_paths_by_sha:
+    if not conflicting_items:
         conflicting_items, keep_items = list(replayed), []
-    ejected_entries: List[Dict[str, Any]] = list(ejected)
-    blocked_shas: set[str] = set()
-    if strip_paths_by_sha:
-        replayed_shas = {_item_commit_sha(item) for item in replayed}
-        blocked_shas = {
-            _item_commit_sha(item) for item in verified
-            if _item_commit_sha(item) and _item_commit_sha(item) not in replayed_shas
-        } & {
-            str(entry.get("commit") or "").strip()
-            for entry in ejected
-            if entry.get("reason") == "cherry_pick_blocked_by_missing_ancestor"
-        }
-        if any(_item_commit_sha(item) in blocked_shas for item in verified):
-            ejected_entries = [
-                entry for entry in ejected_entries
-                if not (
-                    entry.get("reason") == "cherry_pick_blocked_by_missing_ancestor"
-                    and str(entry.get("commit") or "").strip() in blocked_shas
-                )
-            ]
-    return conflicting_items, keep_items, strip_paths_by_sha, blocked_shas, ejected_entries
+    return conflicting_items, keep_items
 
 
 _SUPERSEDES_COMMIT_MARKER_RE = re.compile(
@@ -436,7 +355,7 @@ def _has_verifiable_non_retroactive_evidence(item: Mapping[str, Any], item_sha: 
     review_evidence = item.get("review_evidence")
     if not isinstance(review_evidence, Mapping):
         return False
-    if review_evidence.get("verified_via") == "retroactive_attestation":
+    if review_evidence.get("verified_via") in ("retroactive_attestation", "retroactive_pr_attestation"):
         return False
     return _evidence_matches_item(item, item_sha)
 
@@ -451,7 +370,7 @@ def _extract_superseded_commit_refs(
     review_evidence = item.get("review_evidence")
     item_sha = (str(item["commit"].get("sha") or "").strip() if isinstance(item.get("commit"), Mapping) else "") or ""
     if isinstance(review_evidence, Mapping):
-        if review_evidence.get("verified_via") == "retroactive_attestation":
+        if review_evidence.get("verified_via") in ("retroactive_attestation", "retroactive_pr_attestation"):
             return ()
         if not _evidence_matches_item(item, item_sha):
             return ()

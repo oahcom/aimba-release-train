@@ -203,6 +203,8 @@ def _promote_attested_blocked_records(
         return []
     promoted: List[Dict[str, Any]] = []
     for rec in blocked_attestors:
+        if rec.get("metadata_validation_error") or rec.get("structural_skip"):
+            continue
         if _has_hard_non_convergeable_label(rec):
             continue
         commit = rec.get("commit")

@@ -404,7 +404,6 @@ class TestPR371BlindReviewFixes(unittest.TestCase):
             item_bad = {"commit": {"sha": c_bad}, "pr_number": 902}
             _ok(repo, "cherry-pick", c_ok)
 
-            ours_cand = {c_ok: {"ok.txt"}}
             sup_credit = {c_ok: c_bad}
             landed = {c_ok}
             calls = iter([(True, ["conflict.txt"]), (None, [])])
@@ -413,14 +412,12 @@ class TestPR371BlindReviewFixes(unittest.TestCase):
                 res = rtgu._isolate_convergence_conflicts(
                     rel_tip, main_sha, False, set(),
                     [item_ok, item_bad], [], run_git,
-                    ours_staged_candidates=ours_cand,
                     verified=[item_ok, item_bad],
                     supersedes_credit=sup_credit,
                     landed_shas=landed,
                 )
             self.assertIsNone(res)
             self.assertEqual(_ok(repo, "rev-parse", "HEAD"), main_sha)
-            self.assertEqual(ours_cand, {})
             self.assertEqual(sup_credit, {})
             self.assertEqual(landed, set())
 
@@ -430,7 +427,7 @@ class TestPR371BlindReviewFixes(unittest.TestCase):
     # ------------------------------------------------------------------
 
     def test_r2_2_top_up_window_boundary_never_orphans_attested_a_without_b(self) -> None:
-        """_top_up_replayed_slots with need=1 promotes A(attested_by_pr=200) via tail_shas=[B] -> A rolled back."""
+        """P1-2: _top_up_replayed_slots never passes remaining_tail and defers unpaired attested_by_pr."""
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
             _init_repo(repo)
@@ -447,30 +444,34 @@ class TestPR371BlindReviewFixes(unittest.TestCase):
             )
             self.assertEqual([x["pr_number"] for x in replayed], [199])
             replay_ej: list = []
+            seen_tail_args: list = []
 
-            def _audit(shas, *, tail_shas=()):
-                v, u = [], []
-                for s in shas:
-                    if s == c_a and c_b in tail_shas:
-                        v.append({"commit": {"sha": c_a}, "pr_number": None, "attested_by_pr": 200})
-                    elif s == c_b:
-                        v.append({"commit": {"sha": c_b}, "pr_number": 200})
-                return v, u
+            def _audit(shas, *, tail_shas=None):
+                seen_tail_args.append(tail_shas)
+                # Even if an audit returns A with attested_by_pr=200 while B (#200) is not in chunk,
+                # _top_up_replayed_slots must defer cleanly without replaying or ejecting A.
+                if list(shas) == [c_a]:
+                    return [{"commit": {"sha": c_a}, "pr_number": None, "attested_by_pr": 200}], []
+                return [{"commit": {"sha": c_b}, "pr_number": 200}], []
 
+            batch_state: dict = {}
             _top_up_replayed_slots(
                 None, str(repo), [c_x, c_a, c_b], set(), 1,
                 replayed, replay_ej,
                 effective_max=2, convergence_ref="refs/heads/release/2026-12-18",
-                run_audit_fn=_audit, run_git=run_git, batch_state={},
+                run_audit_fn=_audit, run_git=run_git, batch_state=batch_state,
                 isolate_unverified=True, ejected=[],
                 staging_branch="staging/r2-2", main_sha=base,
                 initialize_staging_branch_fn=rti.initialize_staging_branch,
                 init_kwargs={},
             )
-            # Neither A nor B may land half-baked; only X survives
+            # remaining_tail is never passed; neither A nor B lands half-baked; A is deferred, not ejected.
+            self.assertEqual(seen_tail_args, [None])
             self.assertEqual([x["pr_number"] for x in replayed], [199])
-            self.assertTrue(any(e.get("commit") == c_a and "attested_pair_ejected_atomic_rollback:#200" in str(e.get("reason")) for e in replay_ej))
+            self.assertEqual(replay_ej, [])
+            self.assertTrue(batch_state.get("partial_batch"))
             self.assertFalse((repo / "a.txt").exists())
+            self.assertFalse((repo / "b.txt").exists())
 
 
 
@@ -920,6 +921,144 @@ class TestPR371BlindReviewFixes(unittest.TestCase):
             )
             self.assertEqual([x["commit"]["sha"] for x in v_confirmed], [c_no_pr, c_att])
             self.assertEqual(u_confirmed, [])
+
+    # ------------------------------------------------------------------
+    # Round-4 P1-1: _promote_attested_blocked_records must guard
+    # metadata_validation_error and structural_skip identically to unverified
+    # ------------------------------------------------------------------
+    def test_r4_p1_1_promote_attested_blocked_records_guards_metadata_error_and_structural_skip(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="art-r4-p11-") as tmp:
+            repo = Path(tmp)
+            _init_repo(repo)
+            base = _commit(repo, {"base.txt": "0\n"}, "base")
+            _ok(repo, "checkout", "-b", "release/2026-12-18", base)
+            c_meta = _commit(repo, {"meta.txt": "m\n"}, "feat: meta err (#601)")
+            c_struct = _commit(repo, {"struct.txt": "s\n"}, "chore: structural skip (#602)")
+            c_ok = _commit(repo, {"ok.txt": "o\n"}, "feat: soft blocked (#603)")
+            att_msg = (
+                "chore: attest blocked (#604)\n\n"
+                "<!-- aimba-retroactive-attestation: "
+                + json.dumps({"version": 1, "attested_commits": [c_meta, c_struct, c_ok], "reason": "audited"})
+                + " -->"
+            )
+            c_att = _commit(repo, {"att.txt": "a\n"}, att_msg)
+            clean_meta = lambda num, sha: {
+                "number": num,
+                "state": "MERGED",
+                "mergedAt": "2026-12-18T00:00:00Z",
+                "mergeCommit": {"oid": sha},
+                "labels": [],
+                "comments": [],
+            }
+            att_row = {
+                "commit": {"sha": c_att, "message": att_msg},
+                "pr_number": 604,
+                "pr_meta": clean_meta(604, c_att),
+            }
+            blocked = [
+                {
+                    "commit": {"sha": c_meta},
+                    "pr_number": 601,
+                    "pr_meta": clean_meta(601, c_meta),
+                    "metadata_validation_error": True,
+                    "reason": "metadata_error",
+                },
+                {
+                    "commit": {"sha": c_struct},
+                    "pr_number": 602,
+                    "pr_meta": clean_meta(602, c_struct),
+                    "structural_skip": True,
+                    "reason": "structural_skip",
+                },
+                {
+                    "commit": {"sha": c_ok},
+                    "pr_number": 603,
+                    "pr_meta": clean_meta(603, c_ok),
+                    "reason": "soft_block",
+                },
+            ]
+            v_out, _u_out = rti._int_helpers.apply_retroactive_pr_attestations(
+                [att_row],
+                [],
+                repo_dir=str(repo),
+                commit_order={c_meta: 0, c_struct: 1, c_ok: 2, c_att: 3},
+                append_verified_via_fn=rti._append_verified_via,
+                blocked_attestors=blocked,
+            )
+            self.assertEqual([x["commit"]["sha"] for x in v_out], [c_ok, c_att])
+            self.assertEqual(v_out[0].get("attested_by_pr"), 604)
+
+    # ------------------------------------------------------------------
+    # Round-4 P1-3: replay_verified_commits retry (attempt > 0) must filter
+    # eligible_verified (not truncated attempted) when max_replayed > 0
+    # ------------------------------------------------------------------
+    def test_r4_p1_3_replay_retry_uses_eligible_verified_when_max_replayed_truncates_attempt0(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="art-r4-p13-") as tmp:
+            repo = Path(tmp)
+            _init_repo(repo)
+            base = _commit(repo, {"f1.txt": "base\n"}, "base")
+            _ok(repo, "checkout", "-b", "release/2026-12-18", base)
+            c_a = _commit(repo, {"f1.txt": "a\n", "a_only.txt": "a\n"}, "feat: A (#701)")
+            c_b = _commit(repo, {"f1.txt": "main\n", "b_only.txt": "b\n"}, "fix: B supersedes A (#702)")
+            c_c = _commit(repo, {"c_only.txt": "c\n"}, "feat: C (#703)")
+            _ok(repo, "checkout", "main")
+            main_sha = _commit(repo, {"f1.txt": "main\n"}, "hotfix: main f1")
+            _ok(repo, "checkout", "release/2026-12-18")
+            _ok(repo, "merge", "--no-edit", "-X", "ours", "main")
+            release_tip = _ok(repo, "rev-parse", "HEAD")
+            _ok(repo, "checkout", "-B", "staging/r4-p13", main_sha)
+            run_git = lambda args: _git(repo, *args)
+            verified = [
+                {"pr_number": 701, "commit": {"sha": c_a}},
+                {
+                    "pr_number": 702,
+                    "commit": {"sha": c_b},
+                    "pr_meta": {"number": 702, "headRefOid": c_b},
+                    "review_evidence": {
+                        "verified_head_sha": c_b,
+                        "verified_via": "ci_gate",
+                        "supersedes_commits": [c_a],
+                    },
+                },
+                {"pr_number": 703, "commit": {"sha": c_c}},
+            ]
+            replayed, ejected = rtgu.replay_verified_commits(
+                verified, run_git, convergence_ref=release_tip, max_replayed=1,
+            )
+            # Attempt 0 replays A (via supersedes backed by B) then stops at max_replayed=1 -> B never
+            # landed -> A is ejected as supersedes_commit_not_replayed. Attempt 1 must replay from
+            # eligible_verified minus {A}, landing B (not silently returning empty).
+            self.assertEqual([r["pr_number"] for r in replayed], [702], f"ejected={ejected}")
+            self.assertEqual(len(ejected), 1)
+            self.assertEqual(ejected[0]["number"], 701)
+            self.assertEqual(ejected[0]["reason"], "supersedes_commit_not_replayed")
+            self.assertTrue((repo / "b_only.txt").exists())
+            self.assertFalse((repo / "a_only.txt").exists())
+
+    # ------------------------------------------------------------------
+    # Round-4 P2-1: verified_via == "retroactive_pr_attestation" must be
+    # rejected identically to "retroactive_attestation" for supersedes
+    # ------------------------------------------------------------------
+    def test_r4_p2_1_retroactive_pr_attestation_verified_via_cannot_supersede(self) -> None:
+        from scripts.ci._release_train_conflict_reconciliation import (
+            _extract_superseded_commit_refs,
+            _has_verifiable_non_retroactive_evidence,
+        )
+        sha = "a" * 40
+        victim = "b" * 40
+        for via in ("retroactive_attestation", "retroactive_pr_attestation"):
+            item = {
+                "commit": {"sha": sha},
+                "pr_number": 801,
+                "pr_meta": {"number": 801, "headRefOid": sha},
+                "review_evidence": {
+                    "verified_head_sha": sha,
+                    "verified_via": via,
+                    "supersedes_commits": [victim],
+                },
+            }
+            self.assertFalse(_has_verifiable_non_retroactive_evidence(item, sha))
+            self.assertEqual(_extract_superseded_commit_refs(item), ())
 
 
 if __name__ == "__main__":

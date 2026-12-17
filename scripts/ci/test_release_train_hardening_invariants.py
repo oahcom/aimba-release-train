@@ -119,7 +119,6 @@ class ReplayIsolationSeedingTests(unittest.TestCase):
         }]
         surviving = _isolate_convergence_conflicts(
             scenario["release_tip"], scenario["main"], False, set(), replayed, ejected, run_git,
-            ours_staged_candidates={scenario["s"]: {"x.py"}},
             verified=verified,
         )
         return surviving, ejected
@@ -147,7 +146,9 @@ class ReplayIsolationSeedingTests(unittest.TestCase):
             scenario = self._build(root)
             record: List[str] = []
             self._isolate(root, scenario, record)
-            self.assertEqual(record, [scenario["k1"], scenario["a"], scenario["s"], scenario["k2"]])
+            # Both r0 and s conflict with release_tip on x.py and are isolated Fail-Closed;
+            # only non-conflicting k1 and k2 replay in verified order.
+            self.assertEqual(record, [scenario["k1"], scenario["k2"]])
 
 
 class _ScriptedResetGit:
@@ -393,16 +394,18 @@ class IsolationFailureCleanupTests(unittest.TestCase):
             _ok(root, "config", "user.email", "test@local")
             base = _commit(root, {"x.txt": "base\n"}, "chore: base")
             _ok(root, "checkout", "-b", "release/2026-12-16")
-            c_sha = _commit(root, {"x.txt": "c\n", "c.txt": "c\n"}, "feat: C (#801)")
-            a_sha = _commit(root, {"x.txt": "a\n", "a.txt": "a\n"}, "feat: A (#802)")
+            c_sha = _commit(root, {"c.txt": "c\n"}, "feat: C (#801)")
+            a_sha = _commit(root, {"a.txt": "a\n"}, "feat: A (#802)")
+            bad_sha = _commit(root, {"x.txt": "bad\n"}, "feat: bad (#803)")
             tip = _commit(root, {"x.txt": "release-followup\n"}, "rel: followup (#999)")
             _ok(root, "checkout", "-b", "staging", base)
-            _ok(root, "cherry-pick", "-x", "--no-edit", c_sha)
+            for sha in (c_sha, a_sha, bad_sha):
+                _ok(root, "cherry-pick", "-x", "--no-edit", sha)
             ejected = [{
-                "number": 802, "commit": a_sha,
+                "number": 809, "commit": "9" * 40,
                 "reason": "cherry_pick_blocked_by_missing_ancestor", "transient": True,
             }]
-            replayed = [_item(c_sha, 801)]
+            replayed = [_item(c_sha, 801), _item(a_sha, 802), _item(bad_sha, 803)]
             run_git = lambda args: _git(root, *args)
             real_replay = rtgu._replay_commit_into
             calls: List[str] = []
@@ -417,15 +420,14 @@ class IsolationFailureCleanupTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     _isolate_convergence_conflicts(
                         tip, base, False, set(), replayed, ejected, run_git,
-                        ours_staged_candidates={c_sha: {"x.txt"}},
-                        verified=[_item(c_sha, 801), _item(a_sha, 802)],
+                        verified=[_item(c_sha, 801), _item(a_sha, 802), _item(bad_sha, 803)],
                     )
             # The first Pass-2 commit really advanced HEAD before the failure.
             self.assertEqual(calls, [c_sha])
             self.assertEqual(_ok(root, "rev-parse", "HEAD"), base)
             self.assertEqual(_git(root, "status", "--porcelain").stdout.strip(), "")
             self.assertEqual(ejected, [{
-                "number": 802, "commit": a_sha,
+                "number": 809, "commit": "9" * 40,
                 "reason": "cherry_pick_blocked_by_missing_ancestor", "transient": True,
             }])
 

@@ -1794,25 +1794,18 @@ class ConvergenceRunnerTests(unittest.TestCase):
             self.assertEqual([item["pr_number"] for item in replayed], [811])
             ejected_nums = [e.get("number") for e in replay_ejections]
             self.assertIn(812, ejected_nums)
-            self.assertIn(814, ejected_nums)
-            self.assertIn(815, ejected_nums)
-            self.assertIn(813, ejected_nums)
-            self.assertTrue(
-                any(
-                    e.get("number") == 813
-                    and "attested_pair_ejected_atomic_rollback:#815" in str(e.get("reason") or "")
-                    for e in replay_ejections
-                )
-            )
+            # P1-2: item_a (#813) has attested_by_pr=815 which is outside the top-up chunk,
+            # so top-up stops/defers cleanly instead of replaying a half-pair and falsely ejecting it.
+            self.assertNotIn(813, ejected_nums)
             staging_head = _git(root, "rev-parse", "staging-topup-unverified-test")
             self.assertEqual(integration_base_sha, staging_head)
             tree_files = set(_git(root, "ls-tree", "-r", "--name-only", "staging-topup-unverified-test").splitlines())
             self.assertIn("c0.txt", tree_files)
             self.assertNotIn("a.txt", tree_files)
             self.assertNotIn("b.txt", tree_files)
-            self.assertEqual(audit_chunks, [[sha_a, sha_c2], [sha_b]])
+            self.assertEqual(audit_chunks, [[sha_a, sha_c2]])
             self.assertEqual(batch_state.get("selected_commits"), 1)
-            self.assertTrue(batch_state.get("has_isolated_commits"))
+            self.assertTrue(batch_state.get("partial_batch"))
 
 
 if __name__ == "__main__":

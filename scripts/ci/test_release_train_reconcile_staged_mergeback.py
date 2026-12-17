@@ -326,142 +326,77 @@ class ReconcileStagedMergeBackConflictTests(unittest.TestCase):
             self.assertIn("Fail-Closed", str(ctx.exception))
             self.assertIn("reset", str(ctx.exception))
 
-    def test_strip_reverts_only_staged_paths_and_never_arms_a_blind_theirs(self) -> None:
-        """The reconciled-files state machine is gone: no strip outcome can arm a whole-file overwrite."""
-        with tempfile.TemporaryDirectory() as tmp:
-            repo = Path(tmp)
-            self._init_repo(repo)
-            base_sha = _commit(repo, {"f.py": "F1\n", "g.py": "G1\n", "h.py": "H1\n"}, "base")
-            _git_ok(repo, "checkout", "-b", "side", base_sha)
-            side_sha = _commit(repo, {"f.py": "F2\n", "h.py": "H2\n"}, "side: f.py + h.py")
-            _git_ok(repo, "checkout", "main")
-            _commit(repo, {"h.py": "H3\n"}, "main: conflicting h.py")
-            self.assertNotEqual(_git(repo, "cherry-pick", side_sha).returncode, 0)
-            self.assertEqual(
-                {ln.strip() for ln in _git_ok(repo, "diff", "--name-only", "--diff-filter=U").splitlines()},
-                {"h.py"},
-            )
-            # f.py is staged by the cherry-pick; g.py was never touched by side_sha, so stripping it
-            # from HEAD is a no-op.
-            run_git = lambda args: _git(repo, *args)
-            select_kwargs = dict(
-                merge_tree_conflicts_fn=merge_tree_conflicts,
-                extract_superseded_refs_fn=_extract_superseded_commit_refs,
-                matches_commit_sha_fn=_matches_commit_sha,
-            )
-            # No file overlap and no verified supersedes claim: every conflict fails closed, so no
-            # later conflict on the same path can ever be "reconciled" blind.
-            self.assertIsNone(select_conflict_reconciliation_strategy(
-                side_sha, {"g.py"}, [], "main", run_git, **select_kwargs,
-            ))
-            self.assertIsNone(select_conflict_reconciliation_strategy(
-                side_sha, {"h.py"}, [], "main", run_git, **select_kwargs,
-            ))
-            buf = io.StringIO()
-            with contextlib.redirect_stderr(buf):
-                status = apply_conflict_reconciliation(
-                    side_sha, {"h.py"}, "ours", run_git,
-                    later_items=(), convergence_ref="main",
-                    strip_staged_paths={"f.py", "g.py"},
-                )
-            self.assertEqual(status, "skipped_empty")
-            events = [
-                json.loads(line) for line in buf.getvalue().splitlines() if line.strip().startswith("{")
-            ]
-            strip_events = [e for e in events if e.get("event") == "conflict_reconciliation_strip"]
-            self.assertEqual([e["stripped_paths"] for e in strip_events], [["f.py"]])
-            self.assertEqual((repo / "f.py").read_text(encoding="utf-8"), "F1\n")
-            # "theirs" is not a strategy anymore: it must never overwrite HEAD from the incoming sha.
-            self.assertIsNone(apply_conflict_reconciliation(side_sha, {"h.py"}, "theirs", run_git))
-            self.assertEqual((repo / "f.py").read_text(encoding="utf-8"), "F1\n")
-
-    def test_staged_diff_failure_fails_closed_without_strip(self) -> None:
-        """An unreadable staged set must abort reconciliation instead of stripping blind."""
-        with tempfile.TemporaryDirectory() as tmp:
-            repo = Path(tmp)
-            self._init_repo(repo)
-            base_sha = _commit(repo, {"f.py": "F1\n", "h.py": "H1\n"}, "base")
-            _git_ok(repo, "checkout", "-b", "side", base_sha)
-            side_sha = _commit(repo, {"f.py": "F2\n", "h.py": "H2\n"}, "side: f.py + h.py")
-            _git_ok(repo, "checkout", "main")
-            _commit(repo, {"h.py": "H3\n"}, "main: conflicting h.py")
-            self.assertNotEqual(_git(repo, "cherry-pick", side_sha).returncode, 0)
-            real_run_git = lambda args: _git(repo, *args)
-
-            def failing_staged(args: list[str]) -> subprocess.CompletedProcess[str]:
-                argv = list(args)
-                if argv[:4] == ["-c", "core.quotepath=false", "diff", "--cached"]:
-                    return subprocess.CompletedProcess(argv, 128, "", "simulated index read failure")
-                return real_run_git(argv)
-
-            status = apply_conflict_reconciliation(
-                side_sha, {"h.py"}, "ours", failing_staged,
-                later_items=(), convergence_ref="main",
-                strip_staged_paths={"f.py"},
-            )
-            self.assertIsNone(status)
-            self.assertEqual((repo / "f.py").read_text(encoding="utf-8"), "F2\n")
-            self.assertIn("f.py", _git_ok(repo, "diff", "--cached", "--name-only"))
-
-    def test_strip_parses_nul_separated_paths(self) -> None:
-        """Multi-path, non-ASCII staged names must survive the -z parse and only real paths strip."""
+    def test_p0_fail_closed_no_silent_strip_when_unrelated_later_commit_ejected(self) -> None:
+        """P0: Even when B legitimately supersedes A and lands, if unrelated C modifies f2 and is
+        ejected, A's reviewed f2 change must NEVER be silently stripped — A must fail-closed isolate."""
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
             self._init_repo(repo)
             base_sha = _commit(
-                repo, {"a b.py": "A1\n", "caf\u00e9.py": "C1\n", "h.py": "H1\n"}, "base",
+                repo,
+                {"f1.txt": "base-f1\n", "f2.txt": "base-f2\n", "c_only.txt": "base-c\n"},
+                "base",
             )
-            _git_ok(repo, "checkout", "-b", "side", base_sha)
-            side_sha = _commit(
-                repo, {"a b.py": "A2\n", "caf\u00e9.py": "C2\n", "h.py": "H2\n"}, "side",
+            _git_ok(repo, "checkout", "-b", "release/2026-12-18", base_sha)
+            sha_a = _commit(
+                repo,
+                {"f1.txt": "a-f1\n", "f2.txt": "a-reviewed-f2\n"},
+                "feat: A touches f1 and f2 (#501)",
+            )
+            sha_b = _commit(
+                repo,
+                {"f1.txt": "main-f1\n", "b_only.txt": "b\n"},
+                "fix: B supersedes A on f1 (#502)",
+            )
+            sha_c = _commit(
+                repo,
+                {"f2.txt": "c-f2\n", "c_only.txt": "c-rel\n"},
+                "feat: unrelated C touches f2 and c_only (#503)",
             )
             _git_ok(repo, "checkout", "main")
-            _commit(repo, {"h.py": "H3\n"}, "main: conflicting h.py")
-            self.assertNotEqual(_git(repo, "cherry-pick", side_sha).returncode, 0)
+            main_sha = _commit(
+                repo,
+                {"f1.txt": "main-f1\n", "c_only.txt": "c-main\n"},
+                "hotfix: main updates f1 and c_only",
+            )
+            _git_ok(repo, "checkout", "release/2026-12-18")
+            _git_ok(repo, "merge", "--no-edit", "-X", "ours", "main")
+            release_tip = _git_ok(repo, "rev-parse", "HEAD")
+            _git_ok(repo, "checkout", "-B", "staging", main_sha)
             run_git = lambda args: _git(repo, *args)
+            b_body = f"fix: B supersedes A (#502)\n\n<!-- aimba-supersedes-commit: {sha_a} -->"
+            verified = [
+                {"pr_number": 501, "commit": {"sha": sha_a}},
+                {
+                    "pr_number": 502,
+                    "commit": {"sha": sha_b},
+                    "pr_meta": {"number": 502, "headRefOid": sha_b, "body": b_body},
+                    "review_evidence": {
+                        "verified_pr_body_sha256": hashlib.sha256(b_body.encode("utf-8")).hexdigest(),
+                        "verified_head_sha": sha_b,
+                        "verified_via": "ci_gate",
+                    },
+                },
+                {"pr_number": 503, "commit": {"sha": sha_c}},
+            ]
             buf = io.StringIO()
             with contextlib.redirect_stderr(buf):
-                status = apply_conflict_reconciliation(
-                    side_sha, {"h.py"}, "ours", run_git,
-                    later_items=(), convergence_ref="main",
-                    strip_staged_paths={"a b.py", "caf\u00e9.py", "never.py"},
+                replayed, ejected = replay_verified_commits(
+                    verified, run_git, convergence_ref=release_tip,
                 )
-            self.assertEqual(status, "skipped_empty")
+            # B survives; A must be Fail-Closed isolated (not silently stripped and replayed); C ejected.
+            self.assertEqual([r["pr_number"] for r in replayed], [502], f"ejected={ejected}")
+            by_num = {e["number"]: e for e in ejected}
+            self.assertIn(501, by_num)
+            self.assertIn("merge_back_conflict_with_release_branch", by_num[501]["reason"])
+            self.assertIn("f2.txt", by_num[501]["reason"])
+            self.assertIn(503, by_num)
+            self.assertEqual(by_num[503]["reason"], "cherry_pick_conflict_after_main_hotfix")
             events = [
                 json.loads(line) for line in buf.getvalue().splitlines() if line.strip().startswith("{")
             ]
-            strip_events = [e for e in events if e.get("event") == "conflict_reconciliation_strip"]
-            self.assertEqual([e["stripped_paths"] for e in strip_events], [["a b.py", "caf\u00e9.py"]])
-            self.assertEqual((repo / "a b.py").read_text(encoding="utf-8"), "A1\n")
-            self.assertEqual((repo / "caf\u00e9.py").read_text(encoding="utf-8"), "C1\n")
-
-    def test_strip_emits_audit_event_with_decision_fields(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            repo = Path(tmp)
-            self._init_repo(repo)
-            base_sha = _commit(repo, {"f.py": "F1\n", "h.py": "H1\n"}, "base")
-            _git_ok(repo, "checkout", "-b", "side", base_sha)
-            side_sha = _commit(repo, {"f.py": "F2\n", "h.py": "H2\n"}, "side: f.py + h.py")
-            _git_ok(repo, "checkout", "main")
-            _commit(repo, {"h.py": "H3\n"}, "main: conflicting h.py")
-            self.assertNotEqual(_git(repo, "cherry-pick", side_sha).returncode, 0)
-            run_git = lambda args: _git(repo, *args)
-            buf = io.StringIO()
-            with contextlib.redirect_stderr(buf):
-                status = apply_conflict_reconciliation(
-                    side_sha, {"h.py"}, "ours", run_git,
-                    later_items=(), convergence_ref="main",
-                    strip_staged_paths={"f.py"},
-                )
-            self.assertEqual(status, "skipped_empty")
-            events = [
-                json.loads(line) for line in buf.getvalue().splitlines() if line.strip().startswith("{")
-            ]
-            strip_events = [e for e in events if e.get("event") == "conflict_reconciliation_strip"]
-            self.assertEqual(len(strip_events), 1, f"events={events}")
-            self.assertEqual(strip_events[0]["commit_sha"], side_sha)
-            self.assertEqual(strip_events[0]["strategy"], "ours")
-            self.assertEqual(strip_events[0]["stripped_paths"], ["f.py"])
+            self.assertNotIn("conflict_reconciliation_strip", [e.get("event") for e in events])
+            self.assertEqual((repo / "b_only.txt").read_text(encoding="utf-8"), "b\n")
 
 
 class SupersedesTrustBoundaryTests(unittest.TestCase):
@@ -661,37 +596,6 @@ class SupersedesTrustBoundaryTests(unittest.TestCase):
                 "conflict_reconciliation_supersedes_unbacked",
                 [e.get("event") for e in events],
             )
-
-    def test_candidate_staged_read_failure_fails_closed(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            repo = Path(tmp)
-            self._init_repo(repo)
-            base = _commit(repo, {"f.py": "F1\n", "h.py": "H1\n"}, "base")
-            _git_ok(repo, "checkout", "-b", "side", base)
-            side = _commit(repo, {"f.py": "F2\n", "h.py": "H2\n", "new.py": "N\n"}, "side: f.py + h.py")
-            _git_ok(repo, "checkout", "main")
-            hotfix = _commit(repo, {"h.py": "H3\n"}, "main: conflicting h.py")
-            self.assertNotEqual(_git(repo, "cherry-pick", side).returncode, 0)
-            real = lambda args: _git(repo, *args)
-
-            def faulty(args):
-                argv = list(args)
-                if argv[:4] == ["-c", "core.quotepath=false", "diff", "--cached"]:
-                    return subprocess.CompletedProcess(argv, 128, "", "simulated index read failure")
-                return real(argv)
-
-            candidates: set[str] = set()
-            status, events = self._events(
-                apply_conflict_reconciliation, side, {"h.py"}, "ours", faulty,
-                later_items=[{"commit": {"sha": "a" * 40}}], convergence_ref="main",
-                ours_staged_candidates_out=candidates,
-            )
-            # Fail-Closed: an unreadable staged set makes no commit and reports no candidates.
-            self.assertIsNone(status)
-            self.assertEqual(candidates, set())
-            self.assertEqual(_git_ok(repo, "rev-parse", "HEAD"), hotfix)
-            self.assertIn("new.py", _git_ok(repo, "diff", "--cached", "--name-only"))
-            self.assertNotIn("conflict_reconciliation_drop", [e.get("event") for e in events])
 
     def test_theirs_strategy_is_rejected_and_never_overwrites_head(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

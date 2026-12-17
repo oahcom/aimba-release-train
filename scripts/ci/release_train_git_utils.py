@@ -415,8 +415,6 @@ def _try_reconcile_cherry_pick_conflict(
     run_git: Callable[[Sequence[str]], Any],
     *,
     missing_ancestor: bool,
-    strip_staged_paths: Optional[set[str]] = None,
-    ours_staged_candidates_out: Optional[set[str]] = None,
     supersedes_credit_out: Optional[Dict[str, str]] = None,
 ) -> Optional[str]:
     """Reconcile a plain cherry-pick conflict; missing-ancestor conflicts are never reconciled."""
@@ -443,10 +441,6 @@ def _try_reconcile_cherry_pick_conflict(
         unmerged_files,
         strategy,
         run_git,
-        later_items=later_items,
-        convergence_ref=convergence_ref,
-        strip_staged_paths=strip_staged_paths,
-        ours_staged_candidates_out=ours_staged_candidates_out,
         supersedes_sha=supersedes_sha,
     )
     if reconciled_status is not None and supersedes_sha and supersedes_credit_out is not None:
@@ -462,8 +456,6 @@ def _replay_one_commit(
     *,
     later_items: Sequence[Mapping[str, Any]] = (),
     convergence_ref: Optional[str] = None,
-    strip_staged_paths: Optional[set[str]] = None,
-    ours_staged_candidates: Optional[Dict[str, set[str]]] = None,
     replayed_ancestors: Optional[set[str]] = None,
     supersedes_credit: Optional[Dict[str, str]] = None,
 ) -> Tuple[str, Optional[Dict[str, Any]]]:
@@ -518,7 +510,6 @@ def _replay_one_commit(
         if getattr(parent_proc, "returncode", 1) == 0 and parent_sha in replayed_ancestors:
             missing_ancestor = False
     if unmerged_ok and unmerged_files:
-        staged_out: Optional[set[str]] = set() if ours_staged_candidates is not None else None
         reconciled_status = _try_reconcile_cherry_pick_conflict(
             sha,
             unmerged_files,
@@ -526,13 +517,9 @@ def _replay_one_commit(
             convergence_ref,
             run_git,
             missing_ancestor=missing_ancestor,
-            strip_staged_paths=strip_staged_paths,
-            ours_staged_candidates_out=staged_out,
             supersedes_credit_out=supersedes_credit,
         )
         if reconciled_status is not None:
-            if staged_out and ours_staged_candidates is not None:
-                ours_staged_candidates.setdefault(sha, set()).update(staged_out)
             return reconciled_status, None
     abort_proc = run_git(["cherry-pick", "--abort"])
     if getattr(abort_proc, "returncode", 1) != 0:
@@ -568,8 +555,6 @@ def _replay_commit_into(
     *,
     later_items: Sequence[Mapping[str, Any]] = (),
     convergence_ref: Optional[str] = None,
-    strip_staged_paths: Optional[set[str]] = None,
-    ours_staged_candidates: Optional[Dict[str, set[str]]] = None,
     replayed_ancestors: Optional[set[str]] = None,
     supersedes_credit: Optional[Dict[str, str]] = None,
     landed_shas: Optional[set[str]] = None,
@@ -581,8 +566,6 @@ def _replay_commit_into(
         run_git,
         later_items=later_items,
         convergence_ref=convergence_ref,
-        strip_staged_paths=strip_staged_paths,
-        ours_staged_candidates=ours_staged_candidates,
         replayed_ancestors=replayed_ancestors,
         supersedes_credit=supersedes_credit,
     )
@@ -648,7 +631,6 @@ def _isolate_convergence_conflicts(
     ejected: List[Dict[str, Any]],
     run_git: Callable[[Sequence[str]], Any],
     *,
-    ours_staged_candidates: Optional[Dict[str, set[str]]] = None,
     verified: Sequence[Mapping[str, Any]] = (),
     supersedes_credit: Optional[Dict[str, str]] = None,
     landed_shas: Optional[set[str]] = None,
@@ -670,22 +652,15 @@ def _isolate_convergence_conflicts(
         return replayed
     conflict_set = set(new_conflict_files)
     detail = f": {', '.join(new_conflict_files[:5])}" if new_conflict_files else ""
-    (
-        conflicting_items,
-        keep_items,
-        strip_paths_by_sha,
-        blocked_shas,
-        ejected_entries,
-    ) = partition_convergence_conflicts(
-        replayed, conflict_set, run_git, ours_staged_candidates, verified, ejected,
-    )
+    conflicting_items, keep_items = partition_convergence_conflicts(replayed, conflict_set, run_git)
+    ejected_entries: List[Dict[str, Any]] = list(ejected)
     reset_proc = run_git(["reset", "--hard", base_head])
     if getattr(reset_proc, "returncode", 1) != 0:
         # Fail-Closed: without a clean base the re-replay would stack onto a dirty HEAD.
         return None
     prev_landed = set(landed_shas) if landed_shas else set()
     conflicting_lower = {_item_commit_sha(item).lower() for item in conflicting_items}
-    clear_replay_transient_state(ours_staged_candidates, landed_shas, supersedes_credit)
+    clear_replay_transient_state(landed_shas, supersedes_credit)
     surviving: List[Dict[str, Any]] = []
     later_by_sha: Dict[str, Sequence[Mapping[str, Any]]] = {
         _item_commit_sha(v): verified[i + 1 :] for i, v in enumerate(verified) if _item_commit_sha(v)
@@ -698,7 +673,7 @@ def _isolate_convergence_conflicts(
         sha for v in verified
         if (sha := _item_commit_sha(v)) and sha.lower() in prev_landed and sha.lower() not in conflicting_lower
     }
-    pass2_shas = {_item_commit_sha(item) for item in keep_items} | blocked_shas | skipped_empty_keep
+    pass2_shas = {_item_commit_sha(item) for item in keep_items} | skipped_empty_keep
     try:
         for item in verified:
             if max_replayed > 0 and len(surviving) >= max_replayed:
@@ -706,13 +681,10 @@ def _isolate_convergence_conflicts(
             sha = _item_commit_sha(item)
             if sha not in pass2_shas:
                 continue
-            is_retry = sha in blocked_shas
             _replay_commit_into(
                 item, run_git, surviving, ejected_entries,
                 later_items=later_by_sha.get(sha, ()),
                 convergence_ref=convergence_ref,
-                strip_staged_paths=None if is_retry else strip_paths_by_sha.get(sha),
-                ours_staged_candidates=ours_staged_candidates if is_retry else None,
                 replayed_ancestors=replay_ancestors,
                 supersedes_credit=supersedes_credit,
                 landed_shas=landed_shas,
@@ -721,21 +693,21 @@ def _isolate_convergence_conflicts(
             still_conflict, still_files = merge_tree_conflicts(convergence_ref, "HEAD", run_git)
             if still_conflict is None:
                 run_git(["reset", "--hard", base_head])
-                clear_replay_transient_state(ours_staged_candidates, landed_shas, supersedes_credit)
+                clear_replay_transient_state(landed_shas, supersedes_credit)
                 return None
             still_new = [f for f in still_files if f not in base_conflict_set]
             if still_conflict and (bool(still_new) if base_had_conflict else True):
                 reset_proc = run_git(["reset", "--hard", base_head])
                 if getattr(reset_proc, "returncode", 1) != 0:
                     return None
-                clear_replay_transient_state(ours_staged_candidates, landed_shas, supersedes_credit)
+                clear_replay_transient_state(landed_shas, supersedes_credit)
                 conflicting_items.extend(surviving)
                 surviving = []
     except BaseException:
         # Fail-Closed: restore the pre-replay base so the caller never inherits a partially
         # isolated HEAD or a mutated ejection ledger.
         run_git(["reset", "--hard", base_head])
-        clear_replay_transient_state(ours_staged_candidates, landed_shas, supersedes_credit)
+        clear_replay_transient_state(landed_shas, supersedes_credit)
         raise
     ejected[:] = ejected_entries
     for item in conflicting_items:
@@ -769,7 +741,6 @@ def replay_verified_commits(
     if not base_head:
         base_head = _read_head_hex40(run_git)
     eligible_verified: List[Mapping[str, Any]] = []
-    ours_staged_candidates: Dict[str, set[str]] = {}
     supersedes_credit: Dict[str, str] = {}
     landed_shas: set[str] = set()
     for item in verified:
@@ -789,7 +760,6 @@ def replay_verified_commits(
             )
             continue
         eligible_verified.append(item)
-    attempted: List[Mapping[str, Any]] = []
     excluded: set[str] = set()
     seed_ejections: List[Dict[str, Any]] = []
     for attempt in range(len(eligible_verified) + 1):
@@ -799,19 +769,16 @@ def replay_verified_commits(
             reset_proc = run_git(["reset", "--hard", base_head])
             if getattr(reset_proc, "returncode", 1) != 0:
                 raise RuntimeError("Fail-Closed: could not reset to base after supersedes ejection")
-            ours_staged_candidates.clear()
             supersedes_credit.clear()
             landed_shas.clear()
             replayed = []
             ejected = [dict(entry) for entry in seed_ejections]
         items_to_replay = eligible_verified if attempt == 0 else [
-            item for item in attempted if _item_commit_sha(item).lower() not in excluded
+            item for item in eligible_verified if _item_commit_sha(item).lower() not in excluded
         ]
-        attempted = []
         for idx, item in enumerate(items_to_replay):
             if max_replayed > 0 and len(replayed) >= max_replayed:
                 break
-            attempted.append(item)
             _replay_commit_into(
                 item,
                 run_git,
@@ -819,22 +786,19 @@ def replay_verified_commits(
                 ejected,
                 later_items=items_to_replay[idx + 1 :],
                 convergence_ref=convergence_ref,
-                ours_staged_candidates=ours_staged_candidates,
                 supersedes_credit=supersedes_credit,
                 landed_shas=landed_shas,
             )
         if check_convergence and convergence_ref and replayed:
             isolated = _isolate_convergence_conflicts(
                 convergence_ref, base_head, base_had_conflict, base_conflict_set, replayed, ejected, run_git,
-                ours_staged_candidates=ours_staged_candidates, verified=items_to_replay,
+                verified=items_to_replay,
                 supersedes_credit=supersedes_credit, landed_shas=landed_shas,
                 max_replayed=max_replayed,
             )
             if isolated is None:
                 raise RuntimeError("Fail-Closed: could not reset to base while isolating convergence conflicts")
             replayed = isolated
-        attempted_shas = {_item_commit_sha(item) for item in attempted}
-        attempted.extend(item for item in replayed if _item_commit_sha(item) not in attempted_shas)
         items_by_sha = {
             _item_commit_sha(item).lower(): item
             for item in eligible_verified
