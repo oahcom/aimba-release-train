@@ -442,6 +442,7 @@ class TurboHardeningTests(unittest.TestCase):
         self.assertFalse(summary["release_protection"]["strict"])
 
         # Production helper reconciles existing branch with strict=False, locked=False
+        helpers._clear_release_protection_cache()
         from scripts.ci.release_train_github import GitHubCLI
         with mock.patch.object(GitHubCLI, "branch_exists", return_value=True), \
              mock.patch("scripts.ci.release_train_selection.load_required_checks", return_value=["pr-gate", "rust-gates", "ci-contract"]), \
@@ -452,6 +453,7 @@ class TurboHardeningTests(unittest.TestCase):
         mock_rec.assert_called_once_with("release/2026-12-14", ["pr-gate", "rust-gates", "ci-contract"], locked=False)
 
         # Failure (e.g. HTTP 403) logs explicitly instead of silently swallowing
+        helpers._clear_release_protection_cache()
         err_buf = io.StringIO()
         with mock.patch.object(GitHubCLI, "branch_exists", return_value=True), \
              mock.patch("scripts.ci.release_train_selection.load_required_checks", return_value=["pr-gate"]), \

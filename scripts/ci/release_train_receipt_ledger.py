@@ -1,21 +1,8 @@
 #!/usr/bin/env python3
 """Fail-Closed HA Gemini bridge dispatch, immutable receipt ledger, and SQLite provenance primitives."""
 from __future__ import annotations
-import argparse
-import hashlib
-import hmac
-import inspect
-import json
-import os
-import random
-import re
-import sqlite3
-import stat
-import sys
-import threading
-import time
-import urllib.request
-import uuid
+import argparse, hashlib, hmac, inspect, json, os, random, re, sqlite3, stat, sys, threading, time, urllib.request, uuid
+from collections import OrderedDict
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
@@ -70,6 +57,55 @@ _RECEIPT_HMAC_DOMAIN = "aimba-gemini-pr-review-receipt-v1"
 _RO_SQLITE_ACTIONS = frozenset({sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION})
 _DB_INIT_LOCK = threading.Lock()
 _INITIALIZED_RECEIPTS_DBS: Set[Tuple[str, int]] = set()
+RECEIPT_VERIFY_CACHE_MAX_ENV, DEFAULT_RECEIPT_VERIFY_CACHE_MAX, MAX_RECEIPT_VERIFY_CACHE_MAX = "AIMBA_RECEIPT_VERIFY_CACHE_MAX", 2048, 16384
+_RECEIPT_VERIFY_CACHE_LOCK = threading.Lock()
+_RECEIPT_VERIFY_CACHE: "OrderedDict[Tuple[Any, ...], Any]" = OrderedDict()
+def _resolve_receipt_verify_cache_max() -> int:
+    raw = (os.environ.get(RECEIPT_VERIFY_CACHE_MAX_ENV) or "").strip()
+    try:
+        val = int(raw) if raw else DEFAULT_RECEIPT_VERIFY_CACHE_MAX
+    except ValueError:
+        return DEFAULT_RECEIPT_VERIFY_CACHE_MAX
+    return max(0, min(MAX_RECEIPT_VERIFY_CACHE_MAX, val))
+def _clear_receipt_verify_cache() -> None:
+    with _RECEIPT_VERIFY_CACHE_LOCK:
+        _RECEIPT_VERIFY_CACHE.clear()
+def _path_stat_fp(path: Optional[Path], kind: str = "stat") -> Optional[Tuple[int, ...]]:
+    try:
+        st = (os.stat(str(path)) if kind == "stat" else os.lstat(str(path))) if path is not None else None
+    except OSError:
+        return None
+    if st is None:
+        return None
+    base = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+    return (st.st_dev, st.st_ino, st.st_mode, st.st_uid, st.st_gid) if kind == "dir" else (base + (st.st_mode, st.st_uid, st.st_gid) if kind == "lstat" else base)
+def _sqlite_db_fingerprint(db_path: Path, *, include_mode_owner: bool = False) -> Tuple[Any, ...]:
+    s = str(db_path)
+    return (s, _path_stat_fp(db_path, "lstat" if include_mode_owner else "stat"), _path_stat_fp(Path(f"{s}-wal")), _path_stat_fp(Path(f"{s}-shm")))
+def _sqlite_fp_unchanged_after_ro_open(before: Tuple[Any, ...], after: Tuple[Any, ...]) -> bool:
+    return before[0] == after[0] and before[1] == after[1] and (before[2] == after[2] or (before[2] is None and after[2] is not None and after[2][3] == 0))
+def _receipt_cache_get(key: Tuple[Any, ...]) -> Tuple[bool, Any]:
+    if _resolve_receipt_verify_cache_max() <= 0:
+        return False, None
+    with _RECEIPT_VERIFY_CACHE_LOCK:
+        if key not in _RECEIPT_VERIFY_CACHE:
+            return False, None
+        _RECEIPT_VERIFY_CACHE.move_to_end(key)
+        val = _RECEIPT_VERIFY_CACHE[key]
+        return True, (dict(val) if isinstance(val, dict) else val)
+def _receipt_cache_put(key: Tuple[Any, ...], value: Any) -> None:
+    if (max_entries := _resolve_receipt_verify_cache_max()) <= 0:
+        return
+    with _RECEIPT_VERIFY_CACHE_LOCK:
+        _RECEIPT_VERIFY_CACHE[key] = dict(value) if isinstance(value, dict) else value
+        _RECEIPT_VERIFY_CACHE.move_to_end(key)
+        while len(_RECEIPT_VERIFY_CACHE) > max_entries:
+            _RECEIPT_VERIFY_CACHE.popitem(last=False)
+def _receipt_cache_store_if_stable(ns: str, dbs: Sequence[Tuple[Optional[Path], bool]], before_fps: Sequence[Optional[Tuple[Any, ...]]], tail: Tuple[Any, ...], value: Any) -> None:
+    after_fps = tuple(_sqlite_db_fingerprint(p, include_mode_owner=m) if p is not None else None for p, m in dbs)
+    if all((b is None and a is None) or (b is not None and a is not None and _sqlite_fp_unchanged_after_ro_open(b, a)) for b, a in zip(before_fps, after_fps)):
+        _receipt_cache_put((ns,) + after_fps + tail, value)
+_hashable_approval_sig = lambda a: tuple(tuple(x) if isinstance(x, list) else x for x in _approval_sig(a))
 _GEMINI_TRANSIENT_REPLY_RES = (
     re.compile(r"too\s+many\s+tasks\s+running", re.I),
     re.compile(r"please\s+wait\s+for\s+some\s+to\s+complete", re.I),
@@ -233,6 +269,12 @@ def verify_owner_session_in_sqlite(
         return False, f"owner session_id {session_id!r} is not a valid UUID"
     if not db_path.is_file():
         return False, f"session provenance DB missing at {db_path}"
+    r_db = receipts_db_path_for(db_path)
+    owner_dbs = ((db_path, True), (r_db, True))
+    owner_fps_b = tuple(_sqlite_db_fingerprint(p, include_mode_owner=m) for p, m in owner_dbs)
+    ck_tail = (_path_stat_fp(r_db.parent, "dir"), session_id.strip().lower(), str(release_sha or "").strip().lower(), str(expected_owner or "").strip().upper(), _hashable_approval_sig(expected_approval), str(expected_prompt_sha256 or "").strip().lower(), sha256_text(comment_body or ""))
+    if _receipt_cache_get(("owner_session_v1",) + owner_fps_b + ck_tail)[0]:
+        return True, "ok"
     try:
         with closing(open_readonly_sqlite(db_path)) as con:
             q_cs = "SELECT status, arguments_json, result_json FROM chatgpt_jobs WHERE conversation_id = ? AND operation = 'session.create' ORDER BY rowid DESC"
@@ -243,7 +285,10 @@ def verify_owner_session_in_sqlite(
                     expected_approval=expected_approval, owner_prompt_matcher=owner_prompt_matches,
                     expected_prompt_sha256=expected_prompt_sha256,
                 )
-                return (True, "ok") if ok_g else (False, f"owner session {session_id} lacks cold-start session.create in so-mcp ({r_g})")
+                if ok_g:
+                    _receipt_cache_store_if_stable("owner_session_v1", owner_dbs, owner_fps_b, ck_tail, True)
+                    return True, "ok"
+                return False, f"owner session {session_id} lacks cold-start session.create in so-mcp ({r_g})"
             q_cnt = "SELECT COUNT(*) FROM chatgpt_jobs WHERE conversation_id = ? AND operation = 'session.send'"
             total_sends = int((con.execute(q_cnt, (session_id,)).fetchone() or [0])[0])
             rows = extract_single_turn_gemini_create_row(cs_rows, total_sends)
@@ -274,7 +319,8 @@ def verify_owner_session_in_sqlite(
                     f"owner session {session_id} Issue comment does not match real so-mcp reply "
                     f"(comment={expected_approval.verdict}/{expected_approval.rejected_prs} vs real={real.verdict}/{real.rejected_prs})"
                 )
-            return True, "ok"
+        _receipt_cache_store_if_stable("owner_session_v1", owner_dbs, owner_fps_b, ck_tail, True)
+        return True, "ok"
     except sqlite3.Error as exc:
         return False, f"owner session DB read error: {exc}"
 def find_verified_owner_session_in_sqlite(
@@ -715,6 +761,23 @@ def verify_review_sessions_with_providers(
     target_repo = str(evidence.get("repo") or "").strip() or (repo or "").strip() or None
     int_sha = str(evidence.get("integration_commit_sha") or "").strip() or None
     pr_num = int(ev_pr_raw) if ev_pr_raw.isdigit() else None
+    r_db_c: Optional[Path] = receipts_db_path_for(db_path) if (g1 or g2) else None
+    rev_dbs: Tuple[Tuple[Optional[Path], bool], ...] = ((db_path, bool(g1 or g2)), (r_db_c, True))
+    rev_fps_b: Optional[Tuple[Optional[Tuple[Any, ...]], ...]] = None
+    ck_tail: Optional[Tuple[Any, ...]] = None
+    if extract_sqlite_fn is extract_reviewer_receipt_from_sqlite and strict_verdict_fn is parse_strict_final_verdict:
+        hp = Path(os.environ.get(HMAC_KEY_FILE_ENV, "").strip() or DEFAULT_HMAC_KEY_FILE) if (g1 or g2) else None
+        rev_fps_b = tuple(_sqlite_db_fingerprint(p, include_mode_owner=m) if p is not None else None for p, m in rev_dbs)
+        ck_tail = (
+            _path_stat_fp(r_db_c.parent, "dir") if r_db_c is not None else None,
+            (str(hp), _path_stat_fp(hp, "lstat")) if hp is not None else None,
+            str(repo or "").strip().lower(), str(target_repo or "").strip().lower(), pr_num, str(head_sha or "").strip().lower(), str(evidence.get("head_sha") or "").strip().lower(),
+            str(evidence.get("verdict") or "").strip().upper(), str(int_sha or "").strip().lower(), norm_p, prov1, prov2, worker.strip().lower(), rev1.strip().lower(), rev2.strip().lower(),
+            *(str(evidence.get(k) or "").strip().lower() for k in ("reviewer_1_prompt_sha256", "reviewer_1_reply_sha256", "reviewer_2_prompt_sha256", "reviewer_2_reply_sha256")),
+            sha256_text(str(evidence.get("reviewer_1_reply") or "")), sha256_text(str(evidence.get("reviewer_2_reply") or "")), tuple(str(c) for c in (evidence.get("supersedes_commits") or ())),
+        )
+        if _receipt_cache_get(("review_sessions_v1",) + rev_fps_b + ck_tail)[0]:
+            return True, "ok"
     con: Optional[sqlite3.Connection] = None
     try:
         if worker_is_uuid or not g1 or not g2:
@@ -753,6 +816,8 @@ def verify_review_sessions_with_providers(
     finally:
         if con is not None:
             con.close()
+    if ck_tail is not None and rev_fps_b is not None:
+        _receipt_cache_store_if_stable("review_sessions_v1", rev_dbs, rev_fps_b, ck_tail, True)
     return True, "ok"
 def _validate_pr_target(repo: Optional[str], pr_number: Optional[int], head_sha: str, integration_commit_sha: Optional[str]) -> Tuple[Optional[Tuple[str, int, str, Optional[str]]], str]:
     if not (clean_repo := validate_repo_slug(repo)):
@@ -842,6 +907,14 @@ def verify_gemini_pr_review_receipt(
     if not db_path or not db_path.is_file():
         return None, f"session provenance DB missing at {db_path}"
     r_db = receipts_db_path_for(db_path)
+    gem_dbs, gem_fps_b, ck_tail = ((r_db, True),), None, None
+    if strict_verdict_fn is parse_strict_final_verdict and (prompt_binding_fn is None or prompt_binding_fn is validate_reviewer_prompt_bindings):
+        hp = Path((str(hmac_key_file) if hmac_key_file is not None else os.environ.get(HMAC_KEY_FILE_ENV, "").strip()) or DEFAULT_HMAC_KEY_FILE)
+        gem_fps_b = (_sqlite_db_fingerprint(r_db, include_mode_owner=True),)
+        ck_tail = (_sqlite_db_fingerprint(db_path, include_mode_owner=True), _path_stat_fp(r_db.parent, "dir"), str(hp), _path_stat_fp(hp, "lstat"), role, norm_sid, clean_repo.lower(), valid_pr, clean_head, clean_int, exp_p, exp_r, sha256_text(inline_reply))
+        hit, cached_val = _receipt_cache_get(("gemini_pr_review_v1",) + gem_fps_b + ck_tail)
+        if hit and isinstance(cached_val, dict):
+            return dict(cached_val), "ok"
     if not (tb := _check_receipts_trust_boundary(db_path, r_db))[0]:
         return None, f"{role} {norm_sid} {tb[1]}"
     hmac_key, key_err = load_gemini_receipt_hmac_key(hmac_key_file)
@@ -883,7 +956,10 @@ def verify_gemini_pr_review_receipt(
         return None, f"{role} {norm_sid} gemini receipt reply_sha256 mismatch"
     if not (ok_rv := strict_verdict_fn(reply_s))[0]:
         return None, f"{role} {norm_sid} gemini receipt strict verdict failed: {ok_rv[1]}"
-    return {"session_id": norm_sid, "prompt_sha256": exp_p, "reply_sha256": exp_r, "reply": reply_s}, "ok"
+    result = {"session_id": norm_sid, "prompt_sha256": exp_p, "reply_sha256": exp_r, "reply": reply_s}
+    if ck_tail is not None and gem_fps_b is not None:
+        _receipt_cache_store_if_stable("gemini_pr_review_v1", gem_dbs, gem_fps_b, ck_tail, result)
+    return dict(result), "ok"
 
 def main(
     argv: Optional[Sequence[str]] = None, *, strict_verdict_fn: Optional[Callable[[str], Tuple[bool, str]]] = parse_strict_final_verdict,

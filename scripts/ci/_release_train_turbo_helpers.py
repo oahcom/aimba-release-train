@@ -1,7 +1,7 @@
 """Private stdlib-only helpers for release_train_turbo retry classification and cycle parsing."""
 from __future__ import annotations
 
-import codecs, datetime as dt, inspect, json, math, os, re, selectors, shutil, signal, subprocess, sys, time
+import codecs, datetime as dt, inspect, json, math, os, re, selectors, shutil, signal, subprocess, sys, threading, time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -17,6 +17,23 @@ sys.modules.setdefault("_release_train_turbo_helpers", sys.modules[__name__])
 sys.modules.setdefault("scripts.ci._release_train_turbo_helpers", sys.modules[__name__])
 
 BASELINE_DIGEST_MAX_AGE_SECONDS = 3600
+RELEASE_PROTECTION_TTL_ENV, DEFAULT_RELEASE_PROTECTION_TTL_SECONDS, MAX_RELEASE_PROTECTION_TTL_SECONDS = (
+    "AIMBA_RELEASE_PROTECTION_TTL_SECONDS", 300.0, 3600.0,
+)
+_RELEASE_PROTECTION_CACHE_LOCK = threading.Lock()
+_RELEASE_PROTECTION_CACHE: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
+
+def _resolve_release_protection_ttl_seconds() -> float:
+    raw = (os.environ.get(RELEASE_PROTECTION_TTL_ENV) or "").strip()
+    try:
+        val = float(raw) if raw else DEFAULT_RELEASE_PROTECTION_TTL_SECONDS
+    except ValueError:
+        return DEFAULT_RELEASE_PROTECTION_TTL_SECONDS
+    return max(0.0, min(MAX_RELEASE_PROTECTION_TTL_SECONDS, val)) if math.isfinite(val) else DEFAULT_RELEASE_PROTECTION_TTL_SECONDS
+
+def _clear_release_protection_cache() -> None:
+    with _RELEASE_PROTECTION_CACHE_LOCK:
+        _RELEASE_PROTECTION_CACHE.clear()
 _HEAD_SHA_RE = re.compile(r"(?im)\bhead_sha\s*[:=]\s*`?([0-9a-f]{40})`?")
 _LOCK_CONTENTION_ERROR_TYPES = frozenset({
     "LockContentionError",
@@ -672,15 +689,21 @@ def resolve_active_release_branch_for_cst_date(repo: str, cst_date: str) -> str:
 
 
 def _reconcile_active_release_protection(
-    repo: str,
-    active_release_branch: str,
-    repo_dir: Path | None,
-    *,
-    dry_run: bool = False,
+    repo: str, active_release_branch: str, repo_dir: Path | None, *, dry_run: bool = False,
 ) -> dict[str, Any]:
     """Reconcile release/* branch protection (strict=False, unlocked) before owner_gate/auto_merge."""
     if dry_run:
         return {"branch": active_release_branch, "status": "dry_run"}
+    ttl = _resolve_release_protection_ttl_seconds()
+    cache_key = (str(repo or "").strip().lower(), str(active_release_branch or "").strip())
+    if ttl > 0:
+        now = time.monotonic()
+        with _RELEASE_PROTECTION_CACHE_LOCK:
+            cached = _RELEASE_PROTECTION_CACHE.get(cache_key)
+            if cached is not None:
+                if (now - cached[0]) < ttl:
+                    return {**cached[1], "cached": True}
+                _RELEASE_PROTECTION_CACHE.pop(cache_key, None)
     try:
         from scripts.ci.release_train_github import GitHubCLI
         from scripts.ci.release_train_selection import load_required_checks
@@ -691,20 +714,16 @@ def _reconcile_active_release_protection(
             return {"branch": active_release_branch, "status": "skipped_missing"}
         req_checks = load_required_checks(repo_dir)
         gh.reconcile_integration_release_protection(active_release_branch, req_checks, locked=False)
-        log_turbo_event(
-            "release_protection_reconciled",
-            branch=active_release_branch,
-            strict=False,
-            locked=False,
-        )
-        return {"branch": active_release_branch, "status": "reconciled", "strict": False, "locked": False}
+        log_turbo_event("release_protection_reconciled", branch=active_release_branch, strict=False, locked=False)
+        result = {"branch": active_release_branch, "status": "reconciled", "strict": False, "locked": False}
+        if ttl > 0:
+            with _RELEASE_PROTECTION_CACHE_LOCK:
+                _RELEASE_PROTECTION_CACHE[cache_key] = (time.monotonic(), dict(result))
+        return result
     except Exception as exc:
         safe_err = _sanitize_error(exc)
         log_turbo_event("release_protection_reconcile_error", branch=active_release_branch, error=type(exc).__name__)
-        print(
-            f"[turbo] WARNING: release branch protection reconcile failed for {active_release_branch}: {safe_err}",
-            file=sys.stderr,
-        )
+        print(f"[turbo] WARNING: release branch protection reconcile failed for {active_release_branch}: {safe_err}", file=sys.stderr)
         return {"branch": active_release_branch, "status": "error", "error": safe_err}
 
 
@@ -738,6 +757,7 @@ def run_pre_cycle_governance_hooks(
     main_sync_fn: Optional[Callable[..., Any]] = None,
     owner_gate_fn: Optional[Callable[..., Any]] = None, ensure_repo_fn: Optional[Callable[..., Path]] = None,
     stop_requested_fn: Optional[Callable[[], bool]] = None, run_main_sync: bool = True, run_owner_gate: bool = True,
+    run_release_protection: Optional[bool] = None,
     active_release_branch: Optional[str] = None,
     resolve_branch_fn: Optional[Callable[[str, str], str]] = None,
     reconcile_protection_fn: Optional[Callable[[str, str, Optional[Path]], Any]] = None,
@@ -749,6 +769,7 @@ def run_pre_cycle_governance_hooks(
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Run Module B (main->release sync) then Module A (initial-PR Owner gate) with fault isolation."""
+    _main_sync_injected = main_sync_fn is not None
     _stopped = lambda: stop_requested_fn is not None and bool(stop_requested_fn())
     resolved_eval_cmd = (eval_cmd or "").strip()
     fallback_branch = f"release/{cst_date}"
@@ -834,9 +855,11 @@ def run_pre_cycle_governance_hooks(
     if _stopped():
         log_turbo_event("pre_cycle_stopped", branch=active_release_branch, stage="before_owner_gate")
         return summary
-    if not summary["main_sync_blocked"] and (
+    effective_run_release_protection = bool(run_release_protection) if run_release_protection is not None else (reconcile_protection_fn is not None or run_main_sync)
+    if not summary["main_sync_blocked"] and effective_run_release_protection and (
         reconcile_protection_fn is not None
-        or (sync_repo_dir is not None and (main_sync_fn is None or owner_gate_fn is None))
+        or run_release_protection is True
+        or (sync_repo_dir is not None and (not _main_sync_injected or owner_gate_fn is None))
     ):
         if reconcile_protection_fn is not None:
             try:
@@ -844,22 +867,15 @@ def run_pre_cycle_governance_hooks(
             except Exception as exc:
                 safe_err = _sanitize_error(exc)
                 log_turbo_event("release_protection_reconcile_error", branch=active_release_branch, error=type(exc).__name__)
-                print(
-                    f"[turbo] WARNING: release branch protection reconcile failed for {active_release_branch}: {safe_err}",
-                    file=sys.stderr,
-                )
+                print(f"[turbo] WARNING: release branch protection reconcile failed for {active_release_branch}: {safe_err}", file=sys.stderr)
                 summary["release_protection"] = {"branch": active_release_branch, "status": "error", "error": safe_err}
         else:
-            summary["release_protection"] = _reconcile_active_release_protection(
-                repo, active_release_branch, sync_repo_dir, dry_run=dry_run,
-            )
+            summary["release_protection"] = _reconcile_active_release_protection(repo, active_release_branch, sync_repo_dir, dry_run=dry_run)
     if allow_rollover_retarget and not summary["main_sync_blocked"] and active_release_branch == fallback_branch and (
         retarget_rollover_fn is not None
-        or (sync_repo_dir is not None and ((run_main_sync and main_sync_fn is None) or (run_owner_gate and owner_gate_fn is None)))
+        or (run_main_sync and sync_repo_dir is not None and not _main_sync_injected)
     ):
-        rr_res = _retarget_rollover_prs_if_needed(
-            repo, active_release_branch, dry_run=dry_run, retarget_rollover_fn=retarget_rollover_fn,
-        )
+        rr_res = _retarget_rollover_prs_if_needed(repo, active_release_branch, dry_run=dry_run, retarget_rollover_fn=retarget_rollover_fn)
         summary["rollover_retarget"] = rr_res
         if isinstance(rr_res, dict) and (rr_res.get("status") in {"partial_failure", "refused_not_ancestor"} or (rr_res.get("status") == "error" and (retarget_rollover_fn is not None or not any(m in str(rr_res.get("error") or "") for m in ("GH_TOKEN", "gh auth login", "not logged into"))))):
             summary["main_sync_blocked"] = True
@@ -882,10 +898,7 @@ def run_pre_cycle_governance_hooks(
             if time_budget_seconds is not None:
                 gate_kwargs["time_budget_seconds"] = time_budget_seconds
             if owner_gate_fn is None:
-                from scripts.ci._release_train_auto_merge import (
-                    is_auto_squash_merge_enabled,
-                    resolve_default_session_verifier,
-                )
+                from scripts.ci._release_train_auto_merge import is_auto_squash_merge_enabled, resolve_default_session_verifier
                 from scripts.ci.owner_gate_state import default_attempt_state_path
                 from scripts.ci.pr_owner_gate import scan_release_prs_for_owner_gate
                 owner_gate_fn = scan_release_prs_for_owner_gate
@@ -893,16 +906,8 @@ def run_pre_cycle_governance_hooks(
                 gate_kwargs["max_prs_per_cycle"] = max_prs_per_cycle
                 gate_kwargs["time_budget_seconds"] = time_budget_seconds
                 gate_kwargs["session_db"] = session_db
-                gate_kwargs["auto_squash_merge"] = (
-                    bool(auto_squash_merge)
-                    if auto_squash_merge is not None
-                    else is_auto_squash_merge_enabled(default=True)
-                )
-                gate_kwargs["session_verifier"] = (
-                    session_verifier
-                    if session_verifier is not None
-                    else resolve_default_session_verifier(repo, session_db=session_db)
-                )
+                gate_kwargs["auto_squash_merge"] = bool(auto_squash_merge) if auto_squash_merge is not None else is_auto_squash_merge_enabled(default=True)
+                gate_kwargs["session_verifier"] = session_verifier if session_verifier is not None else resolve_default_session_verifier(repo, session_db=session_db)
                 if dry_run:
                     gate_kwargs["dry_run"] = True
             else:
@@ -910,18 +915,10 @@ def run_pre_cycle_governance_hooks(
                 has_custom_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_custom.parameters.values())
                 if "auto_squash_merge" in sig_custom.parameters:
                     from scripts.ci._release_train_auto_merge import is_auto_squash_merge_enabled
-                    gate_kwargs["auto_squash_merge"] = (
-                        bool(auto_squash_merge)
-                        if auto_squash_merge is not None
-                        else is_auto_squash_merge_enabled(default=True)
-                    )
+                    gate_kwargs["auto_squash_merge"] = bool(auto_squash_merge) if auto_squash_merge is not None else is_auto_squash_merge_enabled(default=True)
                 if "session_verifier" in sig_custom.parameters or has_custom_var_kw:
                     from scripts.ci._release_train_auto_merge import resolve_default_session_verifier
-                    gate_kwargs["session_verifier"] = (
-                        session_verifier
-                        if session_verifier is not None
-                        else resolve_default_session_verifier(repo, session_db=session_db)
-                    )
+                    gate_kwargs["session_verifier"] = session_verifier if session_verifier is not None else resolve_default_session_verifier(repo, session_db=session_db)
                 if "session_db" in sig_custom.parameters or (session_db is not None and has_custom_var_kw):
                     gate_kwargs["session_db"] = session_db
                 if dry_run and "dry_run" in sig_custom.parameters:
@@ -934,58 +931,23 @@ def run_pre_cycle_governance_hooks(
             gate_actions = list(owner_gate_fn(**gate_kwargs))
             summary["owner_gate"] = [
                 {
-                    "pr": getattr(a, "pr_number", None),
-                    "action": getattr(a, "action", str(a)),
+                    "pr": getattr(a, "pr_number", None), "action": getattr(a, "action", str(a)),
                     **(
-                        {
-                            "verdict": getattr(a, "verdict", ""),
-                            "verdict_classification": getattr(a, "verdict_classification", ""),
-                            "is_bug": True,
-                            "bug_code": getattr(a, "bug_code", ""),
-                        }
+                        {"verdict": getattr(a, "verdict", ""), "verdict_classification": getattr(a, "verdict_classification", ""), "is_bug": True, "bug_code": getattr(a, "bug_code", "")}
                         if getattr(a, "is_bug", False)
-                        else (
-                            {
-                                "verdict_classification": getattr(a, "verdict_classification", ""),
-                                "is_bug": False,
-                            }
-                            if getattr(a, "verdict_classification", "") == VERDICT_CLASSIFICATION_TRANSIENT_ROLLBACK
-                            else {}
-                        )
+                        else ({"verdict_classification": getattr(a, "verdict_classification", ""), "is_bug": False} if getattr(a, "verdict_classification", "") == VERDICT_CLASSIFICATION_TRANSIENT_ROLLBACK else {})
                     ),
                 }
                 for a in gate_actions
             ]
             bug_count = sum(1 for a in gate_actions if getattr(a, "is_bug", False))
-            transient_rollback_count = sum(
-                1 for a in gate_actions
-                if not getattr(a, "is_bug", False)
-                and getattr(a, "verdict_classification", "") == VERDICT_CLASSIFICATION_TRANSIENT_ROLLBACK
-            )
+            transient_rollback_count = sum(1 for a in gate_actions if not getattr(a, "is_bug", False) and getattr(a, "verdict_classification", "") == VERDICT_CLASSIFICATION_TRANSIENT_ROLLBACK)
             auto_merged_count = sum(1 for a in gate_actions if getattr(a, "action", "") == "auto_merged")
-            auto_merge_refused_count = sum(
-                1 for a in gate_actions
-                if getattr(a, "action", "") in ("auto_merge_refused", "auto_merge_attestation_abort")
-            )
-            attempt_recorded_count = sum(
-                1 for a in gate_actions
-                if getattr(a, "action", "") == "attempt_already_recorded"
-            )
-            log_turbo_event(
-                "owner_gate",
-                branch=active_release_branch,
-                scanned=len(gate_actions),
-                protocol_bugs=bug_count,
-                transient_rollbacks=transient_rollback_count,
-                auto_merged=auto_merged_count,
-                auto_merge_refused=auto_merge_refused_count,
-                attempt_already_recorded=attempt_recorded_count,
-            )
+            auto_merge_refused_count = sum(1 for a in gate_actions if getattr(a, "action", "") in ("auto_merge_refused", "auto_merge_attestation_abort"))
+            attempt_recorded_count = sum(1 for a in gate_actions if getattr(a, "action", "") == "attempt_already_recorded")
+            log_turbo_event("owner_gate", branch=active_release_branch, scanned=len(gate_actions), protocol_bugs=bug_count, transient_rollbacks=transient_rollback_count, auto_merged=auto_merged_count, auto_merge_refused=auto_merge_refused_count, attempt_already_recorded=attempt_recorded_count)
             if bug_count:
-                print(
-                    f"[turbo] ERROR [PROTOCOL_BUG]: owner_gate detected {bug_count} PR(s) with verdict=UNKNOWN (classification=bug)",
-                    file=sys.stderr,
-                )
+                print(f"[turbo] ERROR [PROTOCOL_BUG]: owner_gate detected {bug_count} PR(s) with verdict=UNKNOWN (classification=bug)", file=sys.stderr)
         except Exception as exc:
             safe_err = _sanitize_error(exc)
             summary["owner_gate"] = {"action": "error", "error": safe_err}
