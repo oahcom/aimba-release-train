@@ -234,20 +234,28 @@ def _verify_partial_batch_boundary(
     raw_commit_shas: Sequence[str],
     commit_shas: Sequence[str],
     already_replayed_shas: set[str],
+    is_bridge: Optional[Callable[[str], bool]] = None,
 ) -> None:
-    """Fail-Closed check that first-parent commit count up to cut_sha matches audited + replayed prefix."""
+    """Fail-Closed check that first-parent commit count up to cut_sha matches audited + replayed + structural prefix."""
     first_parent_count = gh._run(
         ["git", "rev-list", "--first-parent", "--count", f"{main_sha}..{cut_sha}"],
         cwd=tmpdir,
     ).strip()
     cut_index = raw_commit_shas.index(cut_sha)
     replayed_prefix_count = sum(sha in already_replayed_shas for sha in raw_commit_shas[:cut_index + 1])
-    expected_prefix_count = len(commit_shas) + replayed_prefix_count
+    # Zero-diff bridge parents are structural skips: they are not audited commit-by-commit, but
+    # they still occupy a first-parent slot, so the boundary arithmetic must count them.
+    structural_prefix_count = sum(
+        1 for sha in raw_commit_shas[:cut_index + 1]
+        if sha not in already_replayed_shas and (is_bridge is not None and is_bridge(sha))
+    )
+    expected_prefix_count = len(commit_shas) + replayed_prefix_count + structural_prefix_count
     if not first_parent_count.isdigit() or int(first_parent_count) != expected_prefix_count:
         raise RuntimeError(
             "Fail-Closed integration batch boundary mismatch: "
             f"first-parent count={first_parent_count!r}, audited commits={len(commit_shas)}, "
             f"already replayed prefix commits={replayed_prefix_count}, "
+            f"structural skip prefix commits={structural_prefix_count}, "
             f"cut_sha={cut_sha}"
         )
 
@@ -330,14 +338,29 @@ def _slice_and_verify_batch_prefix(
             cut_sha = None
             if batch_state is not None:
                 batch_state["full_branch_fast_forward"] = True
+    # Zero-diff bridge parents are structural skips: they carry no PR and no replayable patch, so
+    # counting them in the audited denominator makes verified_count != commit_shas_count and
+    # permanently blocks the staging bridge. They stay accounted for in the structural-skip ledger
+    # (batch_state) so the batch total still explains every pending commit.
+    structural_shas = [
+        sha for sha in raw_commit_shas
+        if sha not in already_replayed_shas and is_bridge(sha)
+    ]
+    if structural_shas:
+        structural_set = set(structural_shas)
+        commit_shas = [sha for sha in commit_shas if sha not in structural_set]
     if cut_sha and not bridge_expanded:
         _verify_partial_batch_boundary(
             gh, tmpdir, main_sha, cut_sha, raw_commit_shas, commit_shas, already_replayed_shas,
+            is_bridge,
         )
     if batch_state is not None:
         batch_state["partial_batch"] = partial_batch
         batch_state["total_pending_commits"] = total_pending
         batch_state["selected_commits"] = len(commit_shas)
+        if structural_shas:
+            batch_state["structural_skip_commits"] = len(structural_shas)
+            batch_state["structural_skip_shas"] = list(structural_shas)
     return commit_shas, partial_batch, cut_sha
 
 
@@ -513,30 +536,36 @@ def _audit_with_isolation_slot_budget(
         integration_ref=integration_ref,
     )
     pending = [sha for sha in raw_commit_shas if sha not in already_replayed_shas]
+    # Structural skips (zero-diff bridge parents) are excluded from the audited commit list; the
+    # tail/top-up scan must walk the same auditable sequence or the index arithmetic drifts.
+    pending_auditable = [sha for sha in pending if not is_bridge(sha)]
     verified, unverified = _invoke_run_audit_with_tail(
-        run_audit_fn, commit_shas, pending[len(commit_shas):] if partial_batch else (),
+        run_audit_fn, commit_shas, pending_auditable[len(commit_shas):] if partial_batch else (),
     )
     skipped_in_audit = len(verified) + len(unverified) < len(commit_shas)
-    if not (partial_batch and effective_max > 0 and len(verified) < effective_max and ((isolate_unverified and unverified) or skipped_in_audit)):
+    # The scan must also continue when structural skips (zero-diff bridge parents) left the audited
+    # prefix shorter than the auditable sequence, otherwise the batch stops before covering it.
+    partial_scan = len(commit_shas) < len(pending_auditable)
+    if not (partial_batch and effective_max > 0 and len(verified) < effective_max and (partial_scan or (isolate_unverified and unverified) or skipped_in_audit)):
         return commit_shas, partial_batch, cut_sha, verified, unverified
 
     cursor = len(commit_shas)
-    max_scan = len(pending) if skipped_in_audit else min(len(pending), effective_max * 3)
+    max_scan = len(pending_auditable) if skipped_in_audit else min(len(pending_auditable), effective_max * 3)
     while cursor < max_scan and len(verified) < effective_max:
         need = effective_max - len(verified)
         next_end = min(max_scan, cursor + need)
-        expanded = pending[:next_end]
+        expanded = pending_auditable[:next_end]
         if len(expanded) <= cursor:
             break
         commit_shas = list(expanded)
         verified, unverified = _invoke_run_audit_with_tail(
-            run_audit_fn, commit_shas, pending[len(commit_shas):],
+            run_audit_fn, commit_shas, pending_auditable[len(commit_shas):],
         )
         if len(verified) + len(unverified) < len(commit_shas):
-            max_scan = len(pending)
+            max_scan = len(pending_auditable)
         cursor = len(commit_shas)
 
-    partial_batch = len(commit_shas) < len(pending)
+    partial_batch = len(commit_shas) < len(pending_auditable)
     cut_sha = commit_shas[-1] if partial_batch else None
     if cut_sha and not _git_is_ancestor(tmpdir, main_sha, cut_sha):
         # P1-F: every non-empty cut must be a main descendant before it can reach the staging
@@ -562,7 +591,8 @@ def _audit_with_isolation_slot_budget(
             }
         if expanded_shas and not exceeds_cap:
             verified, unverified = _invoke_run_audit_with_tail(
-                run_audit_fn, expanded_shas, pending[len(expanded_shas):] if len(expanded_shas) < len(pending) else (),
+                run_audit_fn, expanded_shas,
+                pending_auditable[len(expanded_shas):] if len(expanded_shas) < len(pending_auditable) else (),
             )
             commit_shas = list(expanded_shas)
             partial_batch = False
@@ -577,7 +607,28 @@ def _audit_with_isolation_slot_budget(
     if cut_sha and not bridge_expanded:
         _verify_partial_batch_boundary(
             gh, tmpdir, main_sha, cut_sha, raw_commit_shas, commit_shas, already_replayed_shas,
+            is_bridge,
         )
+    structural_pending = [sha for sha in pending if is_bridge(sha)]
+    if (
+        not partial_batch
+        and cut_sha is None
+        and structural_pending
+        and effective_max > 0
+        and len(pending) > effective_max >= len(commit_shas)
+    ):
+        # Structural skips brought the whole auditable branch under the batch cap: the batch is a
+        # full-branch fast-forward even though the raw pending commit count exceeds max_commits.
+        if batch_state is not None:
+            batch_state["cut_expansion"] = {
+                "applied": True,
+                "reason": None,
+                "selected_before": len(commit_shas),
+                "selected_after": len(commit_shas),
+                "required_commits": len(commit_shas),
+                "effective_max": effective_max,
+            }
+            batch_state["full_branch_fast_forward"] = True
     if batch_state is not None:
         batch_state["partial_batch"] = partial_batch
         batch_state["selected_commits"] = len(commit_shas)

@@ -508,6 +508,25 @@ def audit_and_replay_integration_branch(
     unverified_integrated, blocked_attestor_ledger = split_blocked_attestor_ledger(unverified_integrated)
     if blocked_attestor_ledger and batch_state is not None:
         batch_state["blocked_attestor_ledger"] = blocked_attestor_ledger
+    # Zero-diff bridge parents are excluded from the audited denominator (so verified_count can
+    # equal commit_shas_count and the bridge can hold), but they are never dropped silently: they
+    # are re-materialized here as structural-skip ledger rows and split out before coalescing.
+    structural_skip_shas = (batch_state or {}).get("structural_skip_shas") or ()
+    if structural_skip_shas:
+        known_shas = {
+            str(((rec.get("commit") or {}).get("sha")) or "").strip().lower()
+            for rec in [*verified_integrated, *unverified_integrated]
+            if isinstance(rec, dict)
+        }
+        for sha in structural_skip_shas:
+            if str(sha).strip().lower() in known_shas:
+                continue
+            unverified_integrated.append({
+                "commit": {"sha": sha},
+                "pr_number": None,
+                "reason": "zero_diff_bridge_parent:structural_skip",
+                "structural_skip": True,
+            })
     unverified_integrated, structural_skips = split_structural_skips(unverified_integrated)
     if structural_skips and batch_state is not None:
         batch_state["structural_skips"] = structural_skips

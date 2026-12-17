@@ -20,8 +20,10 @@ from scripts.ci._release_train_attestation_helpers import apply_retroactive_pr_a
 from scripts.ci._release_train_issue_coalescing import coalesce_issue_bundles
 from scripts.ci.release_train_integration import (
     _append_blocked_attestors_as_unverified,
+    _zero_diff_bridge_release_parent,
     audit_integrated_commits,
 )
+from scripts.ci.release_train_selection_replay import _slice_and_verify_batch_prefix
 
 
 def _run_git(repo: Path, args: List[str] | tuple[str, ...]) -> subprocess.CompletedProcess[str]:
@@ -346,6 +348,97 @@ class CoalesceOrderTests(unittest.TestCase):
         v_out, u_out = coalesce_issue_bundles(verified, actionable, repo_name="oahcom/x")
         self.assertNotIn(7003, [rec.get("pr_number") for rec in [*v_out, *u_out]])
         self.assertTrue(blocked["blocked_attestor"])
+
+
+class StructuralSkipDenominatorTests(unittest.TestCase):
+    """gap27: zero-diff bridge parents leave the audited denominator but stay in the ledger."""
+
+    def _scenario(self, tmp: Path) -> Dict[str, Any]:
+        repo = _init_repo(tmp)
+        base = _ok(repo, "rev-parse", "HEAD")
+        _ok(repo, "checkout", "-b", "release/2026-12-07", base)
+        _commit(repo, {"old.txt": "old\n"}, "feat: earlier release (#100)")
+        _ok(repo, "checkout", "main")
+        main_sha = _commit(repo, {"hotfix.txt": "h\n"}, "fix: main hotfix")
+        _ok(repo, "checkout", "-b", "release/2026-12-16", base)
+        _ok(repo, "merge", "--no-ff", "--no-edit", "-m", "chore: bridge earlier release", "release/2026-12-07")
+        bridge = _ok(repo, "rev-parse", "HEAD")
+        pr = _commit(repo, {"f1.txt": "p1\n"}, "feat: change one (#101)")
+        return {"repo": repo, "base": base, "main": main_sha, "bridge": bridge, "pr": pr}
+
+    def _is_bridge(self, scenario: Dict[str, Any]):
+        return lambda sha: _zero_diff_bridge_release_parent(
+            sha, repo_dir=str(scenario["repo"]), main_sha=scenario["main"],
+            integration_branch="release/2026-12-16",
+            list_earlier_release_bases=lambda: ["release/2026-12-07"],
+            verify_ancestor_release_base=lambda base, rel: (True, ""),
+        ) is not None
+
+    def _slice(self, scenario: Dict[str, Any], raw: List[str], is_bridge: Any) -> Dict[str, Any]:
+        state: Dict[str, Any] = {}
+        commit_shas, partial, cut = _slice_and_verify_batch_prefix(
+            None, str(scenario["repo"]), scenario["main"], raw, set(),
+            effective_max=0, bridge_expanded=False,
+            get_subject=lambda sha: "", get_pr_meta=lambda number: {},
+            resolve_pr_num=lambda sha: None, is_bridge=is_bridge, batch_state=state,
+        )
+        return {"commit_shas": commit_shas, "partial": partial, "cut": cut, "state": state}
+
+    def test_zero_diff_bridge_parent_is_excluded_from_audited_denominator(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="art-gap27-denominator-") as tmp:
+            scenario = self._scenario(Path(tmp))
+            is_bridge = self._is_bridge(scenario)
+            self.assertTrue(is_bridge(scenario["bridge"]))
+            self.assertFalse(is_bridge(scenario["pr"]))
+            result = self._slice(scenario, [scenario["bridge"], scenario["pr"]], is_bridge)
+            self.assertEqual(result["commit_shas"], [scenario["pr"]])
+            self.assertFalse(result["partial"])
+            self.assertIsNone(result["cut"])
+            state = result["state"]
+            self.assertEqual(state["selected_commits"], 1)
+            self.assertEqual(state["total_pending_commits"], 2)
+            self.assertEqual(state["structural_skip_commits"], 1)
+            self.assertEqual(state["structural_skip_shas"], [scenario["bridge"]])
+            # 2 pending == 1 audited + 1 structural skip: nothing is dropped silently.
+            self.assertEqual(
+                state["selected_commits"] + state["structural_skip_commits"],
+                state["total_pending_commits"],
+            )
+
+    def test_bridge_holds_when_denominator_excludes_structural_skips(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="art-gap27-bridge-") as tmp:
+            scenario = self._scenario(Path(tmp))
+            repo = scenario["repo"]
+            prepared = [{"commit": {"sha": scenario["pr"]}, "pr_number": 101}]
+
+            def resolve(commit_shas: List[str], count: int, state: Dict[str, Any]) -> Any:
+                return resolve_staging_integration_ref(
+                    lambda args: _run_git(repo, args), scenario["base"],
+                    "refs/heads/release/2026-12-16",
+                    prepared_verified=prepared, commit_shas=commit_shas, commit_shas_count=count,
+                    already_replayed_shas={"a" * 40}, isolated_unverified=[], unverified_integrated=[],
+                    bridge_state=state, expected_target_sha=scenario["pr"],
+                )
+
+            state: Dict[str, Any] = {}
+            self.assertEqual(resolve([scenario["pr"]], 1, state), scenario["pr"])
+            self.assertFalse(state["skipped_bridge"])
+            self.assertIsNone(state["skip_reason"])
+
+            # Old denominator: the structural skip is counted but never verified -> no bridge.
+            old_state: Dict[str, Any] = {}
+            self.assertIsNone(resolve([scenario["bridge"], scenario["pr"]], 2, old_state))
+            self.assertTrue(old_state["skipped_bridge"])
+            self.assertEqual(old_state["skip_reason"], "batch_rewritten")
+
+    def test_audited_denominator_is_unchanged_without_zero_diff_bridges(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="art-gap27-nobridge-") as tmp:
+            scenario = self._scenario(Path(tmp))
+            result = self._slice(scenario, [scenario["pr"]], lambda sha: False)
+            self.assertEqual(result["commit_shas"], [scenario["pr"]])
+            self.assertEqual(result["state"]["selected_commits"], 1)
+            self.assertEqual(result["state"]["total_pending_commits"], 1)
+            self.assertNotIn("structural_skip_commits", result["state"])
 
 
 if __name__ == "__main__":
