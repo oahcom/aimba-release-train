@@ -1,7 +1,7 @@
 """Private stdlib-only helpers for release_train_turbo retry classification and cycle parsing."""
 from __future__ import annotations
 
-import codecs, datetime as dt, inspect, json, math, os, re, selectors, shutil, signal, subprocess, sys, time
+import codecs, datetime as dt, inspect, json, math, os, re, selectors, shutil, signal, subprocess, sys, threading, time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -671,40 +671,57 @@ def resolve_active_release_branch_for_cst_date(repo: str, cst_date: str) -> str:
     return sel.today_branch
 
 
-def _reconcile_active_release_protection(
-    repo: str,
-    active_release_branch: str,
-    repo_dir: Path | None,
-    *,
-    dry_run: bool = False,
-) -> dict[str, Any]:
+_RELEASE_PROTECTION_CACHE_LOCK = threading.Lock()
+_RELEASE_PROTECTION_CACHE: dict[tuple[str, str], tuple[float, tuple[str, ...], dict[str, Any]]] = {}
+_RELEASE_PROTECTION_TTL_ENV = "AIMBA_RELEASE_PROTECTION_TTL_SECONDS"
+def _clear_release_protection_cache() -> None:
+    with _RELEASE_PROTECTION_CACHE_LOCK:
+        _RELEASE_PROTECTION_CACHE.clear()
+def _release_protection_ttl() -> float:
+    raw = os.environ.get(_RELEASE_PROTECTION_TTL_ENV, "").strip()
+    try:
+        val = float(raw) if raw else 300.0
+    except ValueError:
+        return 300.0
+    return min(3600.0, max(0.0, val)) if math.isfinite(val) else 300.0
+def _reconcile_active_release_protection(repo: str, active_release_branch: str, repo_dir: Path | None, *, dry_run: bool = False) -> dict[str, Any]:
     """Reconcile release/* branch protection (strict=False, unlocked) before owner_gate/auto_merge."""
     if dry_run:
         return {"branch": active_release_branch, "status": "dry_run"}
     try:
         from scripts.ci.release_train_github import GitHubCLI
         from scripts.ci.release_train_selection import load_required_checks
-
+        ttl, key, req_checks, checks_key = _release_protection_ttl(), (repo.lower(), active_release_branch), None, None
+        if ttl > 0.0:
+            req_checks = load_required_checks(repo_dir)
+            checks_key, now = tuple(req_checks), time.monotonic()
+            with _RELEASE_PROTECTION_CACHE_LOCK:
+                hit = _RELEASE_PROTECTION_CACHE.get(key)
+                if hit is not None and now - hit[0] < ttl and hit[1] == checks_key:
+                    return {**hit[2], "cached": True}
         gh = GitHubCLI(repo, dry_run=False)
         if not gh.branch_exists(active_release_branch):
             log_turbo_event("release_protection_skipped", branch=active_release_branch, reason="branch_missing")
             return {"branch": active_release_branch, "status": "skipped_missing"}
-        req_checks = load_required_checks(repo_dir)
+        if req_checks is None:
+            req_checks = load_required_checks(repo_dir)
         gh.reconcile_integration_release_protection(active_release_branch, req_checks, locked=False)
-        log_turbo_event(
-            "release_protection_reconciled",
-            branch=active_release_branch,
-            strict=False,
-            locked=False,
-        )
-        return {"branch": active_release_branch, "status": "reconciled", "strict": False, "locked": False}
+        log_turbo_event("release_protection_reconciled", branch=active_release_branch, strict=False, locked=False)
+        res = {"branch": active_release_branch, "status": "reconciled", "strict": False, "locked": False}
+        if ttl > 0.0 and checks_key is not None:
+            stored_at = time.monotonic()
+            with _RELEASE_PROTECTION_CACHE_LOCK:
+                if key not in _RELEASE_PROTECTION_CACHE and len(_RELEASE_PROTECTION_CACHE) >= 64:
+                    for ck in [k for k, (ts, _, _) in _RELEASE_PROTECTION_CACHE.items() if stored_at - ts >= ttl]:
+                        _RELEASE_PROTECTION_CACHE.pop(ck, None)
+                    while len(_RELEASE_PROTECTION_CACHE) >= 64:
+                        _RELEASE_PROTECTION_CACHE.pop(min(_RELEASE_PROTECTION_CACHE, key=lambda k: _RELEASE_PROTECTION_CACHE[k][0]), None)
+                _RELEASE_PROTECTION_CACHE[key] = (stored_at, checks_key, dict(res))
+        return res
     except Exception as exc:
         safe_err = _sanitize_error(exc)
         log_turbo_event("release_protection_reconcile_error", branch=active_release_branch, error=type(exc).__name__)
-        print(
-            f"[turbo] WARNING: release branch protection reconcile failed for {active_release_branch}: {safe_err}",
-            file=sys.stderr,
-        )
+        print(f"[turbo] WARNING: release branch protection reconcile failed for {active_release_branch}: {safe_err}", file=sys.stderr)
         return {"branch": active_release_branch, "status": "error", "error": safe_err}
 
 
@@ -735,18 +752,15 @@ def _retarget_rollover_prs_if_needed(
 def run_pre_cycle_governance_hooks(
     *, repo: str, cst_date: str, eval_cmd: str | None = None, repo_dir: Path | str | None = None,
     max_prs_per_cycle: int | None = None, time_budget_seconds: float | int | None = None,
-    main_sync_fn: Optional[Callable[..., Any]] = None,
-    owner_gate_fn: Optional[Callable[..., Any]] = None, ensure_repo_fn: Optional[Callable[..., Path]] = None,
+    main_sync_fn: Optional[Callable[..., Any]] = None, owner_gate_fn: Optional[Callable[..., Any]] = None,
+    ensure_repo_fn: Optional[Callable[..., Path]] = None,
     stop_requested_fn: Optional[Callable[[], bool]] = None, run_main_sync: bool = True, run_owner_gate: bool = True,
-    active_release_branch: Optional[str] = None,
-    resolve_branch_fn: Optional[Callable[[str, str], str]] = None,
+    run_release_protection: Optional[bool] = None,
+    active_release_branch: Optional[str] = None, resolve_branch_fn: Optional[Callable[[str, str], str]] = None,
     reconcile_protection_fn: Optional[Callable[[str, str, Optional[Path]], Any]] = None,
-    retarget_rollover_fn: Optional[Callable[[str, str], Any]] = None,
-    allow_rollover_retarget: bool = True,
-    auto_squash_merge: Optional[bool] = None,
-    session_db: Path | str | None = None,
-    session_verifier: Optional[Callable[[dict[str, str], str], tuple[bool, str]]] = None,
-    dry_run: bool = False,
+    retarget_rollover_fn: Optional[Callable[[str, str], Any]] = None, allow_rollover_retarget: bool = True,
+    auto_squash_merge: Optional[bool] = None, session_db: Path | str | None = None,
+    session_verifier: Optional[Callable[[dict[str, str], str], tuple[bool, str]]] = None, dry_run: bool = False,
 ) -> dict[str, Any]:
     """Run Module B (main->release sync) then Module A (initial-PR Owner gate) with fault isolation."""
     _stopped = lambda: stop_requested_fn is not None and bool(stop_requested_fn())
@@ -771,13 +785,8 @@ def run_pre_cycle_governance_hooks(
         safe_err = _sanitize_error(exc)
         log_turbo_event("branch_resolve_error", branch=fallback_branch, error=type(exc).__name__)
         print(f"[turbo] WARNING: carryover branch resolution failed: {safe_err}", file=sys.stderr)
-        return {
-            "active_release_branch": fallback_branch,
-            "main_sync": {"action": "branch_resolve_failed", "error": safe_err},
-            "owner_gate": None,
-            "main_sync_blocked": True,
-            "main_sync_wait_mode": "permanent",
-        }
+        return {"active_release_branch": fallback_branch, "main_sync": {"action": "branch_resolve_failed", "error": safe_err},
+                "owner_gate": None, "main_sync_blocked": True, "main_sync_wait_mode": "permanent"}
     active_release_branch = resolved_branch
     sync_repo_dir: Optional[Path] = Path(repo_dir) if (repo_dir is not None and str(repo_dir).strip()) else None
     summary: dict[str, Any] = {
@@ -812,10 +821,7 @@ def run_pre_cycle_governance_hooks(
             if main_sync_fn is None:
                 from scripts.ci.release_train_main_sync import sync_main_to_active_release
                 main_sync_fn = sync_main_to_active_release
-            sync_res = main_sync_fn(
-                repo=repo, repo_dir=sync_repo_dir,
-                active_release_branch=active_release_branch, eval_cmd=resolved_eval_cmd,
-            )
+            sync_res = main_sync_fn(repo=repo, repo_dir=sync_repo_dir, active_release_branch=active_release_branch, eval_cmd=resolved_eval_cmd)
             action = getattr(sync_res, "action", str(sync_res))
             pr_num = getattr(sync_res, "pr_number", None)
             summary["main_sync"] = {"action": action, "pr_number": pr_num}
@@ -834,32 +840,25 @@ def run_pre_cycle_governance_hooks(
     if _stopped():
         log_turbo_event("pre_cycle_stopped", branch=active_release_branch, stage="before_owner_gate")
         return summary
-    if not summary["main_sync_blocked"] and (
-        reconcile_protection_fn is not None
-        or (sync_repo_dir is not None and (main_sync_fn is None or owner_gate_fn is None))
-    ):
+    should_reconcile = (
+        (reconcile_protection_fn is not None or (sync_repo_dir is not None and run_main_sync and (main_sync_fn is None or owner_gate_fn is None)))
+        if run_release_protection is None else (bool(run_release_protection) and (reconcile_protection_fn is not None or sync_repo_dir is not None))
+    )
+    if not summary["main_sync_blocked"] and should_reconcile:
         if reconcile_protection_fn is not None:
             try:
                 summary["release_protection"] = reconcile_protection_fn(repo, active_release_branch, sync_repo_dir)
             except Exception as exc:
                 safe_err = _sanitize_error(exc)
                 log_turbo_event("release_protection_reconcile_error", branch=active_release_branch, error=type(exc).__name__)
-                print(
-                    f"[turbo] WARNING: release branch protection reconcile failed for {active_release_branch}: {safe_err}",
-                    file=sys.stderr,
-                )
+                print(f"[turbo] WARNING: release branch protection reconcile failed for {active_release_branch}: {safe_err}", file=sys.stderr)
                 summary["release_protection"] = {"branch": active_release_branch, "status": "error", "error": safe_err}
         else:
-            summary["release_protection"] = _reconcile_active_release_protection(
-                repo, active_release_branch, sync_repo_dir, dry_run=dry_run,
-            )
+            summary["release_protection"] = _reconcile_active_release_protection(repo, active_release_branch, sync_repo_dir, dry_run=dry_run)
     if allow_rollover_retarget and not summary["main_sync_blocked"] and active_release_branch == fallback_branch and (
-        retarget_rollover_fn is not None
-        or (sync_repo_dir is not None and ((run_main_sync and main_sync_fn is None) or (run_owner_gate and owner_gate_fn is None)))
+        retarget_rollover_fn is not None or (sync_repo_dir is not None and run_main_sync and (main_sync_fn is None or (run_owner_gate and owner_gate_fn is None)))
     ):
-        rr_res = _retarget_rollover_prs_if_needed(
-            repo, active_release_branch, dry_run=dry_run, retarget_rollover_fn=retarget_rollover_fn,
-        )
+        rr_res = _retarget_rollover_prs_if_needed(repo, active_release_branch, dry_run=dry_run, retarget_rollover_fn=retarget_rollover_fn)
         summary["rollover_retarget"] = rr_res
         if isinstance(rr_res, dict) and (rr_res.get("status") in {"partial_failure", "refused_not_ancestor"} or (rr_res.get("status") == "error" and (retarget_rollover_fn is not None or not any(m in str(rr_res.get("error") or "") for m in ("GH_TOKEN", "gh auth login", "not logged into"))))):
             summary["main_sync_blocked"] = True

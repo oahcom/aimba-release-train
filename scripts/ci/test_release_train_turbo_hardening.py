@@ -51,8 +51,10 @@ class TurboHardeningTests(unittest.TestCase):
         self.tmp = Path(self._td.name)
         self.lock_file = str(self.tmp / "train.lock")
         self.digest_path = self.tmp / "baseline_digest.md"
+        helpers._clear_release_protection_cache()
 
     def tearDown(self) -> None:
+        helpers._clear_release_protection_cache()
         self._td.cleanup()
 
     def _write_fake_gh(self, script_body: str) -> Path:
@@ -450,6 +452,7 @@ class TurboHardeningTests(unittest.TestCase):
             res_ok = helpers._reconcile_active_release_protection("oahcom/AiMemoryBrainArchitecture", "release/2026-12-14", self.tmp)
         self.assertEqual(res_ok["status"], "reconciled")
         mock_rec.assert_called_once_with("release/2026-12-14", ["pr-gate", "rust-gates", "ci-contract"], locked=False)
+        helpers._clear_release_protection_cache()
 
         # Failure (e.g. HTTP 403) logs explicitly instead of silently swallowing
         err_buf = io.StringIO()
