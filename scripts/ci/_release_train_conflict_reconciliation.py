@@ -114,10 +114,20 @@ def apply_conflict_reconciliation(
     if getattr(rem, "returncode", 1) != 0 or str(getattr(rem, "stdout", "") or "").strip():
         return None
     if strategy == "ours" and strip_staged_paths:
+        # Only paths the cherry-pick actually staged get reverted here. Recording a no-op strip as
+        # "reconciled" would arm the later `unmerged_files <= reconciled_files` -> "theirs" rule for
+        # a path this commit never touched, so a later conflict on it would be resolved blind.
+        staged_proc = run_git(["diff", "--cached", "--name-only"])
+        staged_now = (
+            {ln.strip() for ln in str(getattr(staged_proc, "stdout", "") or "").splitlines() if ln.strip()}
+            if getattr(staged_proc, "returncode", 1) == 0
+            else set()
+        )
+        truly_stripped = staged_now & set(strip_staged_paths)
         if not _restore_paths_from_ref("HEAD", sorted(strip_staged_paths), run_git):
             return None
         if reconciled_files is not None:
-            reconciled_files.update(strip_staged_paths)
+            reconciled_files.update(truly_stripped)
     cached = run_git(["diff", "--cached", "--quiet"])
     if getattr(cached, "returncode", 1) == 0:
         skip = run_git(["cherry-pick", "--skip"])
