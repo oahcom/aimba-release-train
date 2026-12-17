@@ -248,3 +248,23 @@ def test_load_repo_profile_rejects_oversized_file(tmp_path: Path) -> None:
     big.write_text('{"pad": "' + ("x" * (256 * 1024 + 32)) + '"}', encoding="utf-8")
     with pytest.raises(RepoProfileError, match="exceeds"):
         load_repo_profile(big)
+
+
+@pytest.mark.parametrize("bad_svc", ["-foo", "../bad", "a/b", "a b", "so-mcp\n", "so-mcp\r\n", ".hidden", "foo;id"])
+def test_deploy_service_rejects_invalid_characters(bad_svc: str) -> None:
+    payload = _sample()
+    payload["post_merge_deploy"]["deploy_service"] = bad_svc
+    with pytest.raises(RepoProfileError, match="invalid service name"):
+        validate_repo_profile_dict(payload)
+
+
+def test_deploy_service_allows_valid_names_and_preserves_empty_error() -> None:
+    for good_svc in ("so-mcp", "foo@bar.service", "a", "svc_1.2-3"):
+        payload = _sample()
+        payload["post_merge_deploy"]["deploy_service"] = good_svc
+        assert validate_repo_profile_dict(payload).post_merge_deploy.deploy_service == good_svc
+    for empty_svc in ("", "   "):
+        payload = _sample()
+        payload["post_merge_deploy"]["deploy_service"] = empty_svc
+        with pytest.raises(RepoProfileError, match="expected non-empty string"):
+            validate_repo_profile_dict(payload)

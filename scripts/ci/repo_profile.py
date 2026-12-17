@@ -24,6 +24,7 @@ DEFAULT_REPO_PROFILES_DIR = Path(__file__).resolve().parent / "config" / "repo-p
 SCHEMA_VERSION = 1
 MAX_REPO_PROFILE_BYTES = 256 * 1024
 REPO_PATTERN = re.compile(r"^(?!\.\.?/)[A-Za-z0-9_.-]+/(?!\.\.?$)[A-Za-z0-9_.-]+$")
+DEPLOY_SERVICE_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.@-]*\Z")
 FORBIDDEN_AUTO_MERGE_REPOS = frozenset({"oahcom/vm43-ops"})
 
 MERGE_MODES = frozenset({"daily_batch_ff", "single_pr_squash"})
@@ -312,6 +313,8 @@ def validate_repo_profile_dict(
     p_dp = f"{source}.post_merge_deploy"
     dp = _obj(root["post_merge_deploy"], _DEPLOY_KEYS, p_dp)
     deploy_service = _opt_str(dp["deploy_service"], f"{p_dp}.deploy_service")
+    if deploy_service is not None and not DEPLOY_SERVICE_PATTERN.fullmatch(deploy_service):
+        raise RepoProfileError(f"{p_dp}.deploy_service: invalid service name: {deploy_service!r}")
     cb_path = _opt_str(dp["circuit_breaker_path"], f"{p_dp}.circuit_breaker_path")
     if deploy_service is not None and cb_path is None:
         raise RepoProfileError(f"{p_dp}.circuit_breaker_path: required when deploy_service is set")
