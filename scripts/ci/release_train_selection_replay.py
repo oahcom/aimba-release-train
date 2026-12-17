@@ -586,12 +586,8 @@ def _audit_with_isolation_slot_budget(
         run_audit_fn, commit_shas, pending_auditable[len(commit_shas):] if partial_batch else (),
     )
     skipped_in_audit = len(verified) + len(unverified) < len(commit_shas)
-    # The scan continues past structural skips only when a checked-in structural skip actually
-    # exists; for plain batches the original anti-starvation rules (isolate_unverified or an
-    # incomplete audit) remain the only trigger, so isolate_unverified=False still returns early.
-    partial_scan = bool(structural_pending) and len(commit_shas) < len(pending_auditable)
     do_scan = partial_batch and effective_max > 0 and len(verified) < effective_max and (
-        partial_scan or (isolate_unverified and unverified) or skipped_in_audit
+        (isolate_unverified and unverified) or skipped_in_audit
     )
     if do_scan:
         cursor = len(commit_shas)
@@ -660,6 +656,9 @@ def _audit_with_isolation_slot_budget(
     ):
         # Structural skips brought the whole auditable branch under the batch cap: the batch is a
         # full-branch fast-forward even though the raw pending commit count exceeds max_commits.
+        # Policy (P1-1, deliberate): the DAG bridge is tied to a positive cap that actually forced
+        # a DAG-safe full-branch batch; effective_max == 0 (whole-branch audit callers such as the
+        # Fix4 bridge and retroactive-attestation paths) keeps the linear-replay contract.
         if batch_state is not None:
             batch_state.setdefault("cut_expansion", {
                 "applied": True,
@@ -671,8 +670,13 @@ def _audit_with_isolation_slot_budget(
             })
             batch_state["full_branch_fast_forward"] = True
     # Refresh the structural-skip ledger to this batch's final selected scope (the scan can grow it).
+    # When the DAG-safe expansion exceeded the cap and dropped the cut, the batch still ends at
+    # commit_shas[-1]; using that truncation point keeps later bridges out of this batch's ledger.
+    scope_cut = cut_sha if cut_sha is not None else (
+        commit_shas[-1] if partial_batch and commit_shas else None
+    )
     scope_structural = _structural_skips_in_scope(
-        raw_commit_shas, already_replayed_shas, is_bridge, cut_sha,
+        raw_commit_shas, already_replayed_shas, is_bridge, scope_cut,
     )
     if batch_state is not None:
         batch_state["partial_batch"] = partial_batch
