@@ -23,6 +23,7 @@ sys.modules.setdefault("scripts.ci._release_train_turbo_runtime", sys.modules[__
 try:
     from scripts.ci.release_train_signal_guard import (
         RunCancelledError,
+        _communicate_cancellable,
         current_invocation_id,
         resolve_scripts_sha as _signal_resolve_scripts_sha,
         signal_process_graceful,
@@ -30,6 +31,7 @@ try:
 except ImportError:  # pragma: no cover
     from release_train_signal_guard import (  # type: ignore[no-redef]
         RunCancelledError,
+        _communicate_cancellable,
         current_invocation_id,
         resolve_scripts_sha as _signal_resolve_scripts_sha,
         signal_process_graceful,
@@ -697,19 +699,44 @@ def run_interruptible_subprocess(
     eff_reap_timeout = resolve_sigkill_reap_timeout_seconds(sigkill_reap_timeout_seconds)
     if stop_requested_fn is not None and stop_requested_fn():
         raise InterruptedError("stop requested before subprocess launch")
+    class _StopEventAdapter:
+        def __init__(self, fn: Callable[[], bool]) -> None:
+            self._fn = fn
+
+        def is_set(self) -> bool:
+            return bool(self._fn())
+
     proc = subprocess.Popen(
         list(argv),
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        text=True,
+        text=False,
         cwd=cwd,
         env=None if env is None else dict(env),
         start_new_session=True,
     )
-    deadline = time.monotonic() + eff_limit
-    first = True
+    input_bytes = input_text.encode("utf-8") if input_text else None
+    cancel_adapter = _StopEventAdapter(stop_requested_fn) if stop_requested_fn is not None else None
+    has_pipes = any(s is not None for s in (proc.stdin, proc.stdout, proc.stderr))
     try:
+        if has_pipes:
+            try:
+                out, err = _communicate_cancellable(
+                    proc,
+                    argv,
+                    input_bytes=input_bytes,
+                    timeout_val=eff_limit,
+                    active_guard=None,
+                    cancel_event=cancel_adapter,  # type: ignore[arg-type]
+                    poll_interval=eff_poll,
+                    allow_during_cleanup=False,
+                )
+            except RunCancelledError as exc:
+                raise InterruptedError("stop requested during subprocess execution") from exc
+            return subprocess.CompletedProcess(list(argv), proc.returncode, out, err)
+        deadline = time.monotonic() + eff_limit
+        first = True
         while True:
             if stop_requested_fn is not None and stop_requested_fn():
                 raise InterruptedError("stop requested during subprocess execution")
@@ -717,10 +744,12 @@ def run_interruptible_subprocess(
             if remaining <= 0:
                 raise subprocess.TimeoutExpired(list(argv), eff_limit)
             try:
-                out, err = proc.communicate(
-                    input=input_text if first else None,
+                out_raw, err_raw = proc.communicate(
+                    input=input_bytes if first else None,
                     timeout=min(eff_poll, remaining),
                 )
+                out = out_raw.decode("utf-8", errors="replace") if isinstance(out_raw, bytes) else (out_raw or "")
+                err = err_raw.decode("utf-8", errors="replace") if isinstance(err_raw, bytes) else (err_raw or "")
                 return subprocess.CompletedProcess(list(argv), proc.returncode, out, err)
             except subprocess.TimeoutExpired:
                 first = False
