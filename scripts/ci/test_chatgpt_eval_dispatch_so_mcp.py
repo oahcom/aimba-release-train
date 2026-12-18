@@ -3,8 +3,13 @@
 from __future__ import annotations
 
 import io
+import os
+import socket
+import sqlite3
+import ssl
 import tempfile
 import unittest
+import urllib.error
 from contextlib import redirect_stderr
 from pathlib import Path
 from unittest import mock
@@ -23,7 +28,11 @@ class _FakeClient:
         resolved_provider: str | None = "gemini",
         account: str = "",
     ) -> None:
-        self.database_path = Path("/tmp/fake.sqlite3")
+        self.database_path = (
+            reply_path.parent / "fake.sqlite3"
+            if reply_path is not None
+            else Path("/tmp/fake.sqlite3")
+        )
         self.enqueued: list[dict] = []
         self.reply_path = reply_path
         self.fail_job = fail_job
@@ -354,11 +363,160 @@ class ChatGPTEvalDispatchSoMCPTests(unittest.TestCase):
             "AIMBA_EVAL_PROVIDER": "gemini_with_chatgpt_fallback",
             "AIMBA_GEMINI_TRANSPORT": "direct",
         }
-        with mock.patch.object(ced, "dispatch_gemini_bridge_with_receipt", side_effect=RuntimeError("bridge down")):
+        with mock.patch.object(
+            ced,
+            "dispatch_gemini_bridge_with_receipt",
+            side_effect=ced.GeminiBridgeUnavailableError("HTTP 503 Service Unavailable: No healthy Gemini bridge node available"),
+        ):
             res = ced._try_gemini_primary(
                 client, "review prompt", fixed_cid="", send_timeout=60, env=env, sleep_fn=lambda _s: None
             )
         self.assertIsNone(res)
+
+    def test_bug4_archive_path_strict_roots_and_whitelist_fallback(self) -> None:
+        # 1) Default allowed roots must NOT include world-writable /tmp (tempfile.gettempdir()).
+        default_roots = ced._allowed_archive_roots(object(), {})
+        tmp_root = Path(tempfile.gettempdir()).resolve()
+        self.assertNotIn(tmp_root, default_roots)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tmp_reply = root / "reply.md"
+            tmp_reply.write_text("VERDICT: APPROVE", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                ced._read_validated_archive_reply(str(tmp_reply), allowed_roots=default_roots)
+
+            # Explicit AIMBA_ARCHIVE_ALLOWED_ROOT allows controlled directory.
+            explicit_roots = ced._allowed_archive_roots(object(), {"AIMBA_ARCHIVE_ALLOWED_ROOT": str(root)})
+            self.assertEqual(
+                ced._read_validated_archive_reply(str(tmp_reply), allowed_roots=explicit_roots),
+                "VERDICT: APPROVE",
+            )
+
+            allowed = (root.resolve(),)
+            # 2) Escaped path (/etc/passwd)
+            with self.assertRaises(ValueError):
+                ced._read_validated_archive_reply("/etc/passwd", allowed_roots=allowed)
+            # 3) Path traversal with '..'
+            with self.assertRaises(ValueError):
+                ced._read_validated_archive_reply(f"{root}/../etc/passwd", allowed_roots=allowed)
+            # 4) Symlink escape
+            link_path = root / "link.md"
+            link_path.symlink_to("/etc/passwd")
+            with self.assertRaises(ValueError):
+                ced._read_validated_archive_reply(str(link_path), allowed_roots=allowed)
+            # 5) Oversized file
+            big_path = root / "big.md"
+            big_path.write_bytes(b"a" * 128)
+            with self.assertRaises(ValueError):
+                ced._read_validated_archive_reply(str(big_path), allowed_roots=allowed, max_bytes=64)
+            # 5b) Bounded read guard: even if fstat reports st_size=0 (concurrent growth), never read > max_bytes + 1
+            big_grow = root / "big_grow.md"
+            big_grow.write_bytes(b"x" * 1024)
+            read_limits: list[int | None] = []
+            orig_fdopen = os.fdopen
+            orig_fstat = os.fstat
+
+            class _BoundedCheckFile:
+                def __init__(self, inner):
+                    self._inner = inner
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return self._inner.__exit__(*args)
+
+                def fileno(self):
+                    return self._inner.fileno()
+
+                def read(self, n=-1):
+                    read_limits.append(n)
+                    return self._inner.read(n)
+
+            def _fake_fstat(fd):
+                real = orig_fstat(fd)
+                return os.stat_result((real.st_mode, real.st_ino, real.st_dev, real.st_nlink, real.st_uid, real.st_gid, 0, real.st_atime, real.st_mtime, real.st_ctime))
+
+            with (
+                mock.patch.object(os, "fstat", side_effect=_fake_fstat),
+                mock.patch.object(os, "fdopen", side_effect=lambda fd, mode="rb": _BoundedCheckFile(orig_fdopen(fd, mode))),
+            ):
+                with self.assertRaises(ValueError):
+                    ced._read_validated_archive_reply(str(big_grow), allowed_roots=allowed, max_bytes=64)
+            self.assertEqual(read_limits, [65])
+            # 6) Invalid UTF-8 (no silent errors="replace")
+            bad_utf8 = root / "bad.md"
+            bad_utf8.write_bytes(b"VERDICT: \xff\xfe APPROVE")
+            with self.assertRaises(ValueError):
+                ced._read_validated_archive_reply(str(bad_utf8), allowed_roots=allowed)
+
+        # 7) Non-transient / persistence / permission / unknown logic RuntimeError must NOT fall back to ChatGPT
+        env = {"AIMBA_EVAL_PROVIDER": "gemini_with_chatgpt_fallback", "AIMBA_GEMINI_TRANSPORT": "direct"}
+        for code in (400, 401, 403, 404):
+            err = urllib.error.HTTPError("https://gemini.invalid/v1", code, f"HTTP {code}", {}, None)
+            with self.subTest(http_no_fallback=code):
+                self.assertFalse(ced._is_fallback_eligible_gemini_error(err))
+                with mock.patch.object(ced, "_dispatch_gemini_single_turn", side_effect=err):
+                    with self.assertRaises(urllib.error.HTTPError):
+                        ced._try_gemini_primary(
+                            object(), "prompt", fixed_cid="", send_timeout=60, env=env
+                        )
+        for exc in (
+            PermissionError("hmac key unreadable"),
+            TypeError("unexpected signature"),
+            sqlite3.OperationalError("database is locked"),
+            RuntimeError("HMAC receipt persist failed"),
+            RuntimeError("unexpected internal logic error in dispatcher"),
+            RuntimeError("internal connection pool state corrupted"),
+            RuntimeError("parser timeout calculation overflow"),
+            RuntimeError("internal logic error code 503"),
+            RuntimeError("HTTP 503 service unavailable"),
+            RuntimeError("DEPENDENCY_UNAVAILABLE: spoofed plain RuntimeError"),
+            RuntimeError("upstream rate limit exceeded (429)"),
+            urllib.error.URLError(ssl.SSLCertVerificationError(1, "certificate verify failed")),
+            ssl.SSLCertVerificationError(1, "certificate verify failed"),
+            urllib.error.URLError(ConnectionResetError("connection reset by peer")),
+            ConnectionResetError("connection reset by peer"),
+            urllib.error.URLError(TimeoutError("gemini bridge timed out")),
+            TimeoutError("gemini bridge timed out"),
+            ConnectionAbortedError("connection aborted mid-response"),
+        ):
+            with self.subTest(no_fallback=f"{type(exc).__name__}:{exc}"):
+                self.assertFalse(ced._is_fallback_eligible_gemini_error(exc))
+                with mock.patch.object(ced, "_dispatch_gemini_single_turn", side_effect=exc):
+                    with self.assertRaises(type(exc)):
+                        ced._try_gemini_primary(
+                            object(), "prompt", fixed_cid="", send_timeout=60, env=env
+                        )
+
+        # 8) Genuine transient Gemini unavailability (whitelist) still falls back cleanly to ChatGPT (returns None)
+        for code in (408, 429, 500, 502, 503, 504):
+            err = urllib.error.HTTPError("https://gemini.invalid/v1", code, f"HTTP {code}", {}, None)
+            with self.subTest(http_fallback=code):
+                self.assertTrue(ced._is_fallback_eligible_gemini_error(err))
+                with mock.patch.object(ced, "_dispatch_gemini_single_turn", side_effect=err):
+                    res = ced._try_gemini_primary(
+                        object(), "prompt", fixed_cid="", send_timeout=60, env=env
+                    )
+                    self.assertIsNone(res)
+        for transient in (
+            ced.GeminiBridgeUnavailableError("HTTP 503 Service Unavailable: No healthy Gemini bridge node available"),
+            ced.GeminiBridgeUnavailableError(
+                "Gemini bridge transient failure across all healthy nodes (HTTP 503 Service Unavailable): http://127.0.0.1:3394: ConnectionRefusedError"
+            ),
+            urllib.error.URLError(ConnectionRefusedError("connection refused")),
+            ConnectionRefusedError("connection refused"),
+            urllib.error.URLError(socket.gaierror(-2, "Name or service not known")),
+            socket.gaierror(-2, "Name or service not known"),
+        ):
+            with self.subTest(fallback=f"{type(transient).__name__}:{transient}"):
+                self.assertTrue(ced._is_fallback_eligible_gemini_error(transient))
+                with mock.patch.object(ced, "_dispatch_gemini_single_turn", side_effect=transient):
+                    res = ced._try_gemini_primary(
+                        object(), "prompt", fixed_cid="", send_timeout=60, env=env
+                    )
+                    self.assertIsNone(res)
 
 
 if __name__ == "__main__":

@@ -9,6 +9,7 @@ import json
 import math
 import re
 import socket
+import ssl
 import sys
 import threading
 import time
@@ -19,6 +20,10 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, 
 
 sys.modules.setdefault("_release_train_http_deadline", sys.modules[__name__])
 sys.modules.setdefault("scripts.ci._release_train_http_deadline", sys.modules[__name__])
+
+
+class GeminiBridgeUnavailableError(RuntimeError):
+    """Raised when Gemini bridge has no healthy nodes or exhausts safe-failover transient retries."""
 
 _MAX_HTTP_ERROR_BODY_BYTES = 4096
 _SAFE_502_ERROR_CODES = frozenset((
@@ -234,6 +239,8 @@ def _is_provably_pre_connect_oserror(exc: Any) -> bool:
         return False
     if isinstance(exc, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError)):
         return False
+    if isinstance(exc, ssl.SSLError):
+        return False
     if isinstance(exc, (ConnectionRefusedError, socket.gaierror, socket.herror)):
         return True
     if isinstance(exc, OSError):
@@ -381,7 +388,7 @@ def _collect_unique_healthy_bridges(
             seen.add(inst)
         healthy.append(dict(info))
     if not healthy:
-        raise RuntimeError("HTTP 503 Service Unavailable: No healthy Gemini bridge node available")
+        raise GeminiBridgeUnavailableError("HTTP 503 Service Unavailable: No healthy Gemini bridge node available")
     return healthy
 
 
@@ -655,7 +662,7 @@ def _dispatch_gemini_bridge_loop(
         finally:
             _release_node_slot(node_key)
     if payload is None:
-        raise RuntimeError(
+        raise GeminiBridgeUnavailableError(
             "Gemini bridge transient failure across all healthy nodes (HTTP 503 Service Unavailable): "
             + "; ".join(errors)
         )
