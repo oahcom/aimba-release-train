@@ -62,17 +62,18 @@ def check_baseline_digest(
     digest_path: Path,
     *,
     expected_main_sha: str,
-    max_age_seconds: int = BASELINE_DIGEST_MAX_AGE_SECONDS,
+    max_age_seconds: Optional[int] = None,
     now_epoch: Optional[float] = None,
 ) -> DigestCheckResult:
-    """Verify atomic baseline_digest.md matches expected_main_sha and is fresh (<3600s)."""
+    """Verify atomic baseline_digest.md matches expected_main_sha and is fresh (<max_age_seconds)."""
+    eff_max_age = resolve_baseline_digest_max_age_seconds(max_age_seconds)
     if not digest_path.is_file():
         return DigestCheckResult(ready=False, reason="digest_missing")
     try:
         st = digest_path.stat()
         now = time.time() if now_epoch is None else now_epoch
         age = max(0.0, now - st.st_mtime)
-        if age >= max_age_seconds:
+        if age >= eff_max_age:
             return DigestCheckResult(ready=False, reason="digest_stale", age_seconds=age)
         text = digest_path.read_text(encoding="utf-8", errors="replace")
     except OSError as exc:
@@ -90,30 +91,45 @@ def wait_for_baseline_digest(
     digest_path: Path,
     *,
     expected_main_sha: str,
-    timeout_seconds: int = 180,
-    poll_interval_seconds: float = 5.0,
+    timeout_seconds: Optional[int] = None,
+    poll_interval_seconds: Optional[float] = None,
+    max_age_seconds: Optional[int] = None,
     sleep_fn: Callable[[float], None] = time.sleep,
     clock_fn: Callable[[], float] = time.monotonic,
     now_epoch_fn: Callable[[], float] = time.time,
     stop_requested_fn: Callable[[], bool] = lambda: False,
 ) -> DigestCheckResult:
     """Bounded wait for baseline_digest.md synchronization without holding release-train.lock."""
-    deadline = clock_fn() + max(0, timeout_seconds)
-    last = check_baseline_digest(digest_path, expected_main_sha=expected_main_sha, now_epoch=now_epoch_fn())
+    eff_timeout = resolve_digest_wait_timeout_seconds(timeout_seconds)
+    eff_poll = resolve_digest_poll_interval_seconds(poll_interval_seconds)
+    eff_max_age = resolve_baseline_digest_max_age_seconds(max_age_seconds)
+    deadline = clock_fn() + eff_timeout
+    last = check_baseline_digest(
+        digest_path,
+        expected_main_sha=expected_main_sha,
+        max_age_seconds=eff_max_age,
+        now_epoch=now_epoch_fn(),
+    )
     while not last.ready and not stop_requested_fn():
         remaining = deadline - clock_fn()
         if remaining <= 0:
             break
-        sleep_fn(min(poll_interval_seconds, remaining))
-        last = check_baseline_digest(digest_path, expected_main_sha=expected_main_sha, now_epoch=now_epoch_fn())
+        sleep_fn(min(eff_poll, remaining))
+        last = check_baseline_digest(
+            digest_path,
+            expected_main_sha=expected_main_sha,
+            max_age_seconds=eff_max_age,
+            now_epoch=now_epoch_fn(),
+        )
     return last
 
 
-def probe_endpoint_health(url: str, *, timeout_seconds: float = 3.0) -> bool:
+def probe_endpoint_health(url: str, *, timeout_seconds: Optional[float] = None) -> bool:
     """Lightweight HTTP reachability probe (no account enumeration or cooldown duplication)."""
+    eff_timeout = resolve_health_probe_timeout_seconds(timeout_seconds)
     try:
         req = urllib.request.Request(url, method="GET")
-        with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:
+        with urllib.request.urlopen(req, timeout=eff_timeout) as resp:
             return 200 <= int(getattr(resp, "status", 200)) < 500
     except urllib.error.HTTPError as exc:
         return 200 <= int(exc.code) < 500
@@ -158,11 +174,50 @@ def emit_aimba_health_v1(state: str, *, scripts_sha: str | None = None, invocati
     print(f"{AIMBA_HEALTH_V1_PREFIX} {json.dumps(pl, sort_keys=True)}", file=(sys.stdout if stream is None else stream), flush=True)
     return pl
 
+_NON_CYCLE_OK_ACTIONS = frozenset({
+    "stop_requested",
+    "wait_blocked_unchanged",
+    "wait_idle_unchanged",
+    "wait_idle",
+    "work_identity_error",
+    "wait_main_sync_pending",
+    "wait_blocked:main_sync_blocked",
+    "recovery_immediate",
+})
+_NON_CYCLE_OK_BLOCKERS = frozenset({
+    "cancelled",
+    "invalid_cycle_output",
+    "unexpected_exit_code",
+    "cycle_timeout",
+})
+
+def _classify_health_v1_cycle_end(fields: Mapping[str, Any]) -> Optional[str]:
+    action = str(fields.get("action") or "")
+    retry_class = str(fields.get("retry_class") or "")
+    blocker_kind = str(fields.get("blocker_kind") or "")
+    exit_code = fields.get("exit_code")
+    if action == "stop_requested" or blocker_kind == "cancelled":
+        return None
+    if action == "fatal_exit" or retry_class == "fatal":
+        return "fatal"
+    if action == "recovery_immediate" or retry_class == "recovery_required":
+        return None
+    if action in _NON_CYCLE_OK_ACTIONS or action.startswith("health_wait:"):
+        return None
+    if exit_code == "none":
+        return None
+    if isinstance(exit_code, int) and not isinstance(exit_code, bool) and (exit_code < 0 or exit_code == 124 or exit_code >= 128):
+        return None
+    if blocker_kind in _NON_CYCLE_OK_BLOCKERS:
+        return None
+    return "cycle_ok"
+
 def log_turbo_event(event: str, **fields: Any) -> None:
     print(f"[turbo] {' '.join([f'event={event}', *(f'{k}={v}' for k, v in fields.items())])}", file=sys.stdout, flush=True)
     if event in ("supervisor_start", "cycle_end"):
-        state = "ready" if event == "supervisor_start" else ("fatal" if (fields.get("action") == "fatal_exit" or fields.get("retry_class") == "fatal") else "cycle_ok")
-        emit_aimba_health_v1(state, scripts_sha=str(fields["scripts_sha"]) if fields.get("scripts_sha") else None, invocation_id=str(fields["invocation_id"]) if fields.get("invocation_id") else None)
+        state = "ready" if event == "supervisor_start" else _classify_health_v1_cycle_end(fields)
+        if state is not None:
+            emit_aimba_health_v1(state, scripts_sha=str(fields["scripts_sha"]) if fields.get("scripts_sha") else None, invocation_id=str(fields["invocation_id"]) if fields.get("invocation_id") else None)
 
 def _is_transient_ejection(item: Any) -> bool: return isinstance(item, Mapping) and bool(item.get("transient"))
 def _is_lock_contention_signal(reason_l: str, *, error_type: str = "", ejected: Sequence[Any] = ()) -> bool:
@@ -296,276 +351,114 @@ def compute_transient_backoff(streak: int, base_seconds: float, max_seconds: flo
         return cap
 
 
-def parse_bounded_float_env(
-    env_name: str,
-    default: float,
-    *,
-    min_value: float = 0.0,
-    max_value: float,
-    strict_min: bool = True,
-    explicit: Optional[float] = None,
-    env: Optional[Mapping[str, str]] = None,
-) -> float:
-    """Resolve a finite bounded float from explicit value or env (fail-closed)."""
-    if explicit is not None:
-        if isinstance(explicit, bool):
-            raise ValueError(f"invalid {env_name}={explicit!r}: must be a finite number")
-        try:
-            val = float(explicit)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"invalid {env_name}={explicit!r}: must be a finite number") from exc
-    else:
-        em = os.environ if env is None else env
-        raw = (em.get(env_name) or "").strip()
-        if not raw:
-            val = float(default)
-        else:
-            try:
-                val = float(raw)
-            except ValueError as exc:
-                raise ValueError(f"invalid {env_name}={raw!r}: must be a finite number") from exc
-    if not math.isfinite(val):
-        raise ValueError(f"invalid {env_name}={val!r}: must be finite")
-    if (val <= min_value) if strict_min else (val < min_value):
-        op = ">" if strict_min else ">="
-        raise ValueError(f"invalid {env_name}={val!r}: must be {op} {min_value}")
-    if val > max_value:
-        raise ValueError(f"invalid {env_name}={val!r}: must be <= {max_value}")
-    return val
-
-
-def parse_bounded_int_env(
-    env_name: str,
-    default: int,
-    *,
-    min_value: int = 1,
-    max_value: int,
-    explicit: Optional[int] = None,
-    env: Optional[Mapping[str, str]] = None,
-) -> int:
-    """Resolve a bounded integer from explicit value or env (fail-closed)."""
-    if explicit is not None:
-        if isinstance(explicit, bool) or not isinstance(explicit, int):
-            raise ValueError(f"invalid {env_name}={explicit!r}: must be an integer")
-        val = explicit
-    else:
-        em = os.environ if env is None else env
-        raw = (em.get(env_name) or "").strip()
-        if not raw:
-            val = int(default)
-        else:
-            try:
-                val = int(raw, 10)
-            except ValueError as exc:
-                raise ValueError(f"invalid {env_name}={raw!r}: must be an integer") from exc
-    if val < min_value or val > max_value:
-        raise ValueError(f"invalid {env_name}={val!r}: must be in [{min_value}, {max_value}]")
-    return val
-
-
 try:
-    from scripts.ci.release_train_signal_guard import RunCancelledError, current_invocation_id, resolve_scripts_sha as _signal_resolve_scripts_sha, signal_process_graceful
-except ImportError:  # pragma: no cover
-    from release_train_signal_guard import RunCancelledError, current_invocation_id, resolve_scripts_sha as _signal_resolve_scripts_sha, signal_process_graceful  # type: ignore[no-redef]
-
-DEFAULT_TURBO_STOP_GRACE_SECONDS = 30.0
-TURBO_STOP_GRACE_SECONDS_ENV = "AIMBA_TURBO_STOP_GRACE_SECONDS"
-
-
-def resolve_stop_grace_seconds(explicit: Optional[float] = None) -> float:
-    """Resolve turbo stop grace seconds: env enforces [5.0, 120.0]; explicit allows >= 0.0 for unit tests."""
-    return parse_bounded_float_env(
-        TURBO_STOP_GRACE_SECONDS_ENV,
+    from scripts.ci._release_train_turbo_runtime import (
+        DEFAULT_TURBO_BASELINE_DIGEST_MAX_AGE_SECONDS,
+        DEFAULT_TURBO_BG_JOIN_TIMEOUT_SECONDS,
+        DEFAULT_TURBO_CYCLE_TIMEOUT_SECONDS,
+        DEFAULT_TURBO_DIGEST_POLL_INTERVAL_SECONDS,
+        DEFAULT_TURBO_DIGEST_WAIT_TIMEOUT_SECONDS,
+        DEFAULT_TURBO_GIT_CLONE_TIMEOUT_SECONDS,
+        DEFAULT_TURBO_GIT_CMD_TIMEOUT_SECONDS,
+        DEFAULT_TURBO_HEALTH_PROBE_TIMEOUT_SECONDS,
+        DEFAULT_TURBO_MAX_CAPTURED_STDOUT_BYTES,
+        DEFAULT_TURBO_POLL_INTERVAL_SECONDS,
+        DEFAULT_TURBO_SIGKILL_REAP_TIMEOUT_SECONDS,
         DEFAULT_TURBO_STOP_GRACE_SECONDS,
-        min_value=0.0 if explicit is not None else 5.0,
-        max_value=120.0,
-        strict_min=False,
-        explicit=explicit,
+        DEFAULT_TURBO_SUBPROCESS_GRACE_SECONDS,
+        TURBO_BASELINE_DIGEST_MAX_AGE_SECONDS_ENV,
+        TURBO_BG_JOIN_TIMEOUT_SECONDS_ENV,
+        TURBO_CYCLE_TIMEOUT_SECONDS_ENV,
+        TURBO_DIGEST_POLL_INTERVAL_SECONDS_ENV,
+        TURBO_DIGEST_WAIT_TIMEOUT_SECONDS_ENV,
+        TURBO_GIT_CLONE_TIMEOUT_SECONDS_ENV,
+        TURBO_GIT_CMD_TIMEOUT_SECONDS_ENV,
+        TURBO_HEALTH_PROBE_TIMEOUT_SECONDS_ENV,
+        TURBO_MAX_CAPTURED_STDOUT_BYTES_ENV,
+        TURBO_POLL_INTERVAL_SECONDS_ENV,
+        TURBO_SIGKILL_REAP_TIMEOUT_SECONDS_ENV,
+        TURBO_STOP_GRACE_SECONDS_ENV,
+        TURBO_SUBPROCESS_GRACE_SECONDS_ENV,
+        RunCancelledError,
+        UnreapedChildProcessError,
+        _signal_resolve_scripts_sha,
+        _terminate_remaining_process_group,
+        current_invocation_id,
+        drain_wakeup_pipe,
+        parse_bounded_float_env,
+        parse_bounded_int_env,
+        resolve_baseline_digest_max_age_seconds,
+        resolve_bg_join_timeout_seconds,
+        resolve_cycle_timeout_seconds,
+        resolve_digest_poll_interval_seconds,
+        resolve_digest_wait_timeout_seconds,
+        resolve_git_clone_timeout_seconds,
+        resolve_git_cmd_timeout_seconds,
+        resolve_health_probe_timeout_seconds,
+        resolve_max_captured_stdout_bytes,
+        resolve_poll_interval_seconds,
+        resolve_sigkill_reap_timeout_seconds,
+        resolve_stop_grace_seconds,
+        resolve_subprocess_grace_seconds,
+        run_cycle_streaming,
+        run_interruptible_subprocess,
+        signal_process_graceful,
+        signal_process_group,
     )
-
-
-def signal_process_group(proc: Optional[subprocess.Popen[Any]], signum: int) -> None:
-    """Best-effort propagate a signal to an active child process group (valid until reaped)."""
-    if proc is not None and proc.pid > 0:
-        try:
-            os.killpg(proc.pid, signum)
-        except (ProcessLookupError, PermissionError, OSError):
-            pass
-
-
-def _terminate_remaining_process_group(pgid: int, *, grace_seconds: float) -> None:
-    """Ensure no descendant remains alive in pgid (SIGTERM -> bounded wait -> SIGKILL)."""
-    if pgid <= 0:
-        return
-    try:
-        os.killpg(pgid, signal.SIGTERM)
-    except (ProcessLookupError, PermissionError, OSError):
-        return
-    deadline = time.monotonic() + max(0.0, grace_seconds)
-    while time.monotonic() < deadline:
-        try:
-            os.killpg(pgid, 0)
-        except (ProcessLookupError, PermissionError, OSError):
-            return
-        time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
-    try:
-        os.killpg(pgid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError, OSError):
-        pass
-
-
-def run_cycle_streaming(
-    full_cmd: Sequence[str],
-    *,
-    set_active_proc: Callable[[Optional[subprocess.Popen[Any]]], None],
-    is_stop_requested: Callable[[], bool],
-    stop_grace_seconds: Optional[float] = None,
-    poll_interval_seconds: float = 0.1,
-) -> tuple[int, str, str]:
-    """Run a single cycle in its own session, inheriting stderr and tee-streaming stdout."""
-    eff_grace = resolve_stop_grace_seconds(stop_grace_seconds)
-    proc = subprocess.Popen(
-        list(full_cmd),
-        stdout=subprocess.PIPE,
-        stderr=None,
-        bufsize=0,
-        start_new_session=True,
+except ImportError:  # pragma: no cover
+    from _release_train_turbo_runtime import (  # type: ignore[no-redef]
+        DEFAULT_TURBO_BASELINE_DIGEST_MAX_AGE_SECONDS,
+        DEFAULT_TURBO_BG_JOIN_TIMEOUT_SECONDS,
+        DEFAULT_TURBO_CYCLE_TIMEOUT_SECONDS,
+        DEFAULT_TURBO_DIGEST_POLL_INTERVAL_SECONDS,
+        DEFAULT_TURBO_DIGEST_WAIT_TIMEOUT_SECONDS,
+        DEFAULT_TURBO_GIT_CLONE_TIMEOUT_SECONDS,
+        DEFAULT_TURBO_GIT_CMD_TIMEOUT_SECONDS,
+        DEFAULT_TURBO_HEALTH_PROBE_TIMEOUT_SECONDS,
+        DEFAULT_TURBO_MAX_CAPTURED_STDOUT_BYTES,
+        DEFAULT_TURBO_POLL_INTERVAL_SECONDS,
+        DEFAULT_TURBO_SIGKILL_REAP_TIMEOUT_SECONDS,
+        DEFAULT_TURBO_STOP_GRACE_SECONDS,
+        DEFAULT_TURBO_SUBPROCESS_GRACE_SECONDS,
+        TURBO_BASELINE_DIGEST_MAX_AGE_SECONDS_ENV,
+        TURBO_BG_JOIN_TIMEOUT_SECONDS_ENV,
+        TURBO_CYCLE_TIMEOUT_SECONDS_ENV,
+        TURBO_DIGEST_POLL_INTERVAL_SECONDS_ENV,
+        TURBO_DIGEST_WAIT_TIMEOUT_SECONDS_ENV,
+        TURBO_GIT_CLONE_TIMEOUT_SECONDS_ENV,
+        TURBO_GIT_CMD_TIMEOUT_SECONDS_ENV,
+        TURBO_HEALTH_PROBE_TIMEOUT_SECONDS_ENV,
+        TURBO_MAX_CAPTURED_STDOUT_BYTES_ENV,
+        TURBO_POLL_INTERVAL_SECONDS_ENV,
+        TURBO_SIGKILL_REAP_TIMEOUT_SECONDS_ENV,
+        TURBO_STOP_GRACE_SECONDS_ENV,
+        TURBO_SUBPROCESS_GRACE_SECONDS_ENV,
+        RunCancelledError,
+        UnreapedChildProcessError,
+        _signal_resolve_scripts_sha,
+        _terminate_remaining_process_group,
+        current_invocation_id,
+        drain_wakeup_pipe,
+        parse_bounded_float_env,
+        parse_bounded_int_env,
+        resolve_baseline_digest_max_age_seconds,
+        resolve_bg_join_timeout_seconds,
+        resolve_cycle_timeout_seconds,
+        resolve_digest_poll_interval_seconds,
+        resolve_digest_wait_timeout_seconds,
+        resolve_git_clone_timeout_seconds,
+        resolve_git_cmd_timeout_seconds,
+        resolve_health_probe_timeout_seconds,
+        resolve_max_captured_stdout_bytes,
+        resolve_poll_interval_seconds,
+        resolve_sigkill_reap_timeout_seconds,
+        resolve_stop_grace_seconds,
+        resolve_subprocess_grace_seconds,
+        run_cycle_streaming,
+        run_interruptible_subprocess,
+        signal_process_graceful,
+        signal_process_group,
     )
-    pgid = proc.pid
-    set_active_proc(proc)
-    stop_deadline: Optional[float] = None
-    if is_stop_requested():
-        stop_deadline = time.monotonic() + max(0.0, eff_grace)
-        signal_process_graceful(proc, signal.SIGTERM)
-    reaped = False
-    stdout_chunks: list[str] = []
-    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
-    sel = selectors.DefaultSelector()
-
-    def _next_wait() -> Optional[float]:
-        nonlocal stop_deadline
-        if stop_deadline is None and is_stop_requested():
-            stop_deadline = time.monotonic() + max(0.0, eff_grace)
-            signal_process_graceful(proc, signal.SIGTERM)
-        if stop_deadline is None:
-            return poll_interval_seconds
-        remaining = stop_deadline - time.monotonic()
-        return None if remaining <= 0 else min(poll_interval_seconds, remaining)
-
-    try:
-        if proc.stdout is not None:
-            fd = proc.stdout.fileno()
-            sel.register(fd, selectors.EVENT_READ)
-            while True:
-                wait_t = _next_wait()
-                if wait_t is None:
-                    break
-                if not sel.select(timeout=wait_t):
-                    continue
-                chunk = os.read(fd, 4096)
-                if not chunk:
-                    tail = decoder.decode(b"", final=True)
-                    if tail:
-                        sys.stdout.write(tail)
-                        sys.stdout.flush()
-                        stdout_chunks.append(tail)
-                    break
-                text = decoder.decode(chunk)
-                if text:
-                    sys.stdout.write(text)
-                    sys.stdout.flush()
-                    stdout_chunks.append(text)
-        while True:
-            wait_t = _next_wait()
-            if wait_t is None:
-                signal_process_group(proc, signal.SIGKILL)
-                returncode = proc.wait()
-                break
-            try:
-                returncode = proc.wait(timeout=wait_t)
-                break
-            except subprocess.TimeoutExpired:
-                continue
-        reaped = True
-        set_active_proc(None)
-    finally:
-        sel.close()
-        if proc.stdout is not None:
-            proc.stdout.close()
-        if not reaped:
-            signal_process_graceful(proc, signal.SIGTERM)
-            try:
-                proc.wait(timeout=max(0.0, eff_grace))
-            except subprocess.TimeoutExpired:
-                signal_process_group(proc, signal.SIGKILL)
-                proc.wait()
-            reaped = True
-        set_active_proc(None)
-        remaining_grace = (
-            max(0.0, stop_deadline - time.monotonic())
-            if stop_deadline is not None
-            else max(0.0, eff_grace)
-        )
-        _terminate_remaining_process_group(pgid, grace_seconds=remaining_grace)
-    return returncode, "".join(stdout_chunks), ""
-
-
-def run_interruptible_subprocess(
-    argv: Sequence[str],
-    *,
-    input_text: str = "",
-    timeout_seconds: float = 7200.0,
-    env: Optional[Mapping[str, str]] = None,
-    stop_requested_fn: Optional[Callable[[], bool]] = None,
-    poll_interval: float = 0.25,
-    grace_seconds: float = 2.0,
-    shutdown_deadline_fn: Optional[Callable[[], Optional[float]]] = None,
-) -> subprocess.CompletedProcess[str]:
-    """Run argv in its own process group, aborting promptly via SIGTERM->SIGKILL on stop_requested_fn."""
-    if stop_requested_fn is not None and stop_requested_fn():
-        raise InterruptedError("stop requested before subprocess launch")
-    proc = subprocess.Popen(
-        list(argv), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        text=True, env=None if env is None else dict(env), start_new_session=True,
-    )
-    eff_limit = float(timeout_seconds) if (timeout_seconds is not None and float(timeout_seconds) > 0) else 7200.0
-    deadline = time.monotonic() + eff_limit
-    first = True
-    try:
-        while True:
-            if stop_requested_fn is not None and stop_requested_fn():
-                raise InterruptedError("stop requested during subprocess execution")
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise subprocess.TimeoutExpired(list(argv), eff_limit)
-            try:
-                out, err = proc.communicate(input=input_text if first else None, timeout=min(poll_interval, remaining))
-                return subprocess.CompletedProcess(list(argv), proc.returncode, out, err)
-            except subprocess.TimeoutExpired:
-                first = False
-    except BaseException:
-        signal_process_group(proc, signal.SIGTERM)
-        wait_grace = max(0.05, float(grace_seconds))
-        if shutdown_deadline_fn is not None:
-            shared_deadline = shutdown_deadline_fn()
-            if shared_deadline is not None:
-                wait_grace = max(0.01, min(wait_grace, shared_deadline - time.monotonic()))
-        try:
-            proc.wait(timeout=wait_grace)
-        except subprocess.TimeoutExpired:
-            signal_process_group(proc, signal.SIGKILL)
-            try:
-                proc.wait(timeout=5.0)
-            except subprocess.TimeoutExpired:
-                pass
-        _terminate_remaining_process_group(proc.pid, grace_seconds=0.2)
-        for stream in (proc.stdin, proc.stdout, proc.stderr):
-            if stream is not None:
-                try:
-                    stream.close()
-                except OSError:
-                    pass
-        raise
 
 
 def ensure_managed_target_repo(
@@ -583,6 +476,8 @@ def ensure_managed_target_repo(
     from scripts.ci.release_train_github import build_github_git_env
 
     em = os.environ if env is None else env
+    git_cmd_timeout = resolve_git_cmd_timeout_seconds(env=em)
+    git_clone_timeout = resolve_git_clone_timeout_seconds(env=em)
     git_env = build_github_git_env(dict(em))
     if target_dir is not None and str(target_dir).strip():
         dest = Path(target_dir)
@@ -600,7 +495,7 @@ def ensure_managed_target_repo(
             shutil.rmtree(dest)
             need_clone = True
         else:
-            chk = run_fn(["git", "rev-parse", "--is-bare-repository"], cwd=str(dest), capture_output=True, text=True, timeout=15, check=False, env=git_env)
+            chk = run_fn(["git", "rev-parse", "--is-bare-repository"], cwd=str(dest), capture_output=True, text=True, timeout=git_cmd_timeout, check=False, env=git_env)
             bare_out = (chk.stdout or "").strip().lower()
             if chk.returncode == 0 and bare_out == "false":
                 need_clone = False
@@ -620,15 +515,15 @@ def ensure_managed_target_repo(
             subargs.extend([url, str(dest)])
 
             def _do_clone(args: Sequence[str] = subargs) -> str:
-                p = run_fn(["git", *args], capture_output=True, text=True, timeout=300, check=False, env=git_env)
+                p = run_fn(["git", *args], capture_output=True, text=True, timeout=git_clone_timeout, check=False, env=git_env)
                 if p.returncode != 0:
                     raise RuntimeError(f"git clone {repo_slug} failed (rc={p.returncode}): {(p.stderr or '').strip()[:300]}")
                 return p.stdout or ""
 
             run_git_clone_with_retry(subargs, _do_clone)
-        cur = run_fn(["git", "remote", "get-url", "origin"], cwd=str(dest), capture_output=True, text=True, timeout=15, check=False, env=git_env)
+        cur = run_fn(["git", "remote", "get-url", "origin"], cwd=str(dest), capture_output=True, text=True, timeout=git_cmd_timeout, check=False, env=git_env)
         if cur.returncode != 0 or (cur.stdout or "").strip() != url:
-            p = run_fn(["git", "remote", "set-url", "origin", url], cwd=str(dest), capture_output=True, text=True, timeout=15, check=False, env=git_env)
+            p = run_fn(["git", "remote", "set-url", "origin", url], cwd=str(dest), capture_output=True, text=True, timeout=git_cmd_timeout, check=False, env=git_env)
             if p.returncode != 0:
                 raise RuntimeError(f"git remote set-url origin failed: {(p.stderr or '').strip()[:200]}")
     return dest
@@ -698,6 +593,7 @@ def _reconcile_active_release_protection(
     repo_dir: Path | None,
     *,
     dry_run: bool = False,
+    gh_cli_factory: Optional[Callable[..., Any]] = None,
 ) -> dict[str, Any]:
     """Reconcile release/* branch protection (strict=False, unlocked) before owner_gate/auto_merge."""
     if dry_run:
@@ -716,7 +612,7 @@ def _reconcile_active_release_protection(
                 entry = _RELEASE_PROTECTION_CACHE.get(cache_key)
                 if entry is not None and (now - entry[0]) < ttl and entry[1] == checks_key:
                     return {**entry[2], "cached": True}
-        gh = GitHubCLI(repo, dry_run=False)
+        gh = (gh_cli_factory or GitHubCLI)(repo, dry_run=False)
         if not gh.branch_exists(active_release_branch):
             log_turbo_event("release_protection_skipped", branch=active_release_branch, reason="branch_missing")
             return {"branch": active_release_branch, "status": "skipped_missing"}
@@ -734,6 +630,8 @@ def _reconcile_active_release_protection(
                         del _RELEASE_PROTECTION_CACHE[oldest]
                 _RELEASE_PROTECTION_CACHE[cache_key] = (now, checks_key, dict(result))
         return result
+    except (InterruptedError, RunCancelledError, UnreapedChildProcessError):
+        raise
     except Exception as exc:
         return _handle_release_protection_error(active_release_branch, exc)
 
@@ -741,6 +639,7 @@ def _reconcile_active_release_protection(
 def _retarget_rollover_prs_if_needed(
     repo: str, active_release_branch: str, *, dry_run: bool = False,
     retarget_rollover_fn: Optional[Callable[[str, str], Any]] = None,
+    gh_cli_factory: Optional[Callable[..., Any]] = None,
 ) -> Any:
     """Fail-closed rollover retarget from yesterday's release branch to active_release_branch."""
     try:
@@ -749,10 +648,11 @@ def _retarget_rollover_prs_if_needed(
         from scripts.ci.release_train_github import GitHubCLI
         from scripts.ci.release_train_integration import retarget_rollover_open_prs
 
-        res = retarget_rollover_open_prs(GitHubCLI(repo, dry_run=dry_run), active_release_branch, dry_run=dry_run)
+        gh = (gh_cli_factory or GitHubCLI)(repo, dry_run=dry_run)
+        res = retarget_rollover_open_prs(gh, active_release_branch, dry_run=dry_run)
         log_turbo_event("rollover_retarget", branch=active_release_branch, old_base=res.get("old_base"), status=res.get("status"), checked_bases=len(res.get("checked_bases") or ()), retargeted=len(res.get("retargeted") or ()), failed=len(res.get("failed") or ()), reason=(res.get("audit") or {}).get("reason") or res.get("status"))
         return res
-    except RunCancelledError:
+    except (InterruptedError, RunCancelledError, UnreapedChildProcessError):
         raise
     except Exception as exc:
         safe_err = _sanitize_error(exc)
@@ -777,6 +677,8 @@ def run_pre_cycle_governance_hooks(
     auto_squash_merge: Optional[bool] = None,
     session_db: Path | str | None = None,
     session_verifier: Optional[Callable[[dict[str, str], str], tuple[bool, str]]] = None,
+    gh_cli_factory: Optional[Callable[..., Any]] = None,
+    gh_run_fn: Optional[Callable[..., subprocess.CompletedProcess[str]]] = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Run Module B (main->release sync) then Module A (initial-PR Owner gate) with fault isolation."""
@@ -841,13 +743,17 @@ def run_pre_cycle_governance_hooks(
     if run_main_sync and not summary["main_sync_blocked"]:
         try:
             eff_main_sync_fn = main_sync_fn
+            uses_default_main_sync = eff_main_sync_fn is None
             if eff_main_sync_fn is None:
                 from scripts.ci.release_train_main_sync import sync_main_to_active_release
                 eff_main_sync_fn = sync_main_to_active_release
-            sync_res = eff_main_sync_fn(
-                repo=repo, repo_dir=sync_repo_dir,
-                active_release_branch=active_release_branch, eval_cmd=resolved_eval_cmd,
-            )
+            sync_kwargs: dict[str, Any] = {
+                "repo": repo, "repo_dir": sync_repo_dir,
+                "active_release_branch": active_release_branch, "eval_cmd": resolved_eval_cmd,
+            }
+            if uses_default_main_sync and gh_run_fn is not None:
+                sync_kwargs["gh_run_fn"] = gh_run_fn
+            sync_res = eff_main_sync_fn(**sync_kwargs)
             action = getattr(sync_res, "action", str(sync_res))
             pr_num = getattr(sync_res, "pr_number", None)
             summary["main_sync"] = {"action": action, "pr_number": pr_num}
@@ -855,6 +761,8 @@ def run_pre_cycle_governance_hooks(
             summary["main_sync_blocked"] = blocked
             summary["main_sync_wait_mode"] = "waiting" if action in MAIN_SYNC_WAIT_ACTIONS else ("permanent" if blocked else "none")
             log_turbo_event("main_sync", branch=active_release_branch, action=action, pr_number=pr_num, blocked=blocked, wait_mode=summary["main_sync_wait_mode"])
+        except (InterruptedError, RunCancelledError, UnreapedChildProcessError):
+            raise
         except Exception as exc:
             safe_err = _sanitize_error(exc)
             summary["main_sync"] = {"action": "error", "error": safe_err}
@@ -883,6 +791,7 @@ def run_pre_cycle_governance_hooks(
         else:
             summary["release_protection"] = _reconcile_active_release_protection(
                 repo, active_release_branch, sync_repo_dir, dry_run=dry_run,
+                gh_cli_factory=gh_cli_factory,
             )
     if allow_rollover_retarget and not summary["main_sync_blocked"] and active_release_branch == fallback_branch and (
         retarget_rollover_fn is not None
@@ -890,6 +799,7 @@ def run_pre_cycle_governance_hooks(
     ):
         rr_res = _retarget_rollover_prs_if_needed(
             repo, active_release_branch, dry_run=dry_run, retarget_rollover_fn=retarget_rollover_fn,
+            gh_cli_factory=gh_cli_factory,
         )
         summary["rollover_retarget"] = rr_res
         if isinstance(rr_res, dict) and (rr_res.get("status") in {"partial_failure", "refused_not_ancestor"} or (rr_res.get("status") == "error" and (retarget_rollover_fn is not None or not any(m in str(rr_res.get("error") or "") for m in ("GH_TOKEN", "gh auth login", "not logged into"))))):

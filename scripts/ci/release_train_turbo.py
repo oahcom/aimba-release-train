@@ -21,9 +21,10 @@ import argparse
 import datetime as dt
 import inspect
 import json
+import math
 import os
 import re
-import select
+import selectors
 import signal
 import subprocess
 import sys
@@ -99,6 +100,17 @@ DIGEST_WAIT_TIMEOUT_SECONDS_ENV = "AIMBA_TURBO_DIGEST_WAIT_TIMEOUT_SECONDS"
 MAX_CONSECUTIVE_RECOVERY_FAILURES_ENV = "AIMBA_TURBO_MAX_CONSECUTIVE_RECOVERY_FAILURES"
 GH_QUERY_TIMEOUT_SECONDS_ENV = "AIMBA_TURBO_GH_QUERY_TIMEOUT_SECONDS"
 GH_PR_LIST_LIMIT_ENV = "AIMBA_TURBO_GH_PR_LIST_LIMIT"
+CYCLE_TIMEOUT_SECONDS_ENV = _turbo_helpers.TURBO_CYCLE_TIMEOUT_SECONDS_ENV
+MAX_CAPTURED_STDOUT_BYTES_ENV = _turbo_helpers.TURBO_MAX_CAPTURED_STDOUT_BYTES_ENV
+BG_JOIN_TIMEOUT_SECONDS_ENV = _turbo_helpers.TURBO_BG_JOIN_TIMEOUT_SECONDS_ENV
+SIGKILL_REAP_TIMEOUT_SECONDS_ENV = _turbo_helpers.TURBO_SIGKILL_REAP_TIMEOUT_SECONDS_ENV
+POLL_INTERVAL_SECONDS_ENV = _turbo_helpers.TURBO_POLL_INTERVAL_SECONDS_ENV
+SUBPROCESS_GRACE_SECONDS_ENV = _turbo_helpers.TURBO_SUBPROCESS_GRACE_SECONDS_ENV
+BASELINE_DIGEST_MAX_AGE_SECONDS_ENV = _turbo_helpers.TURBO_BASELINE_DIGEST_MAX_AGE_SECONDS_ENV
+DIGEST_POLL_INTERVAL_SECONDS_ENV = _turbo_helpers.TURBO_DIGEST_POLL_INTERVAL_SECONDS_ENV
+HEALTH_PROBE_TIMEOUT_SECONDS_ENV = _turbo_helpers.TURBO_HEALTH_PROBE_TIMEOUT_SECONDS_ENV
+GIT_CMD_TIMEOUT_SECONDS_ENV = _turbo_helpers.TURBO_GIT_CMD_TIMEOUT_SECONDS_ENV
+GIT_CLONE_TIMEOUT_SECONDS_ENV = _turbo_helpers.TURBO_GIT_CLONE_TIMEOUT_SECONDS_ENV
 BASELINE_DIGEST_MAX_AGE_SECONDS = _turbo_helpers.BASELINE_DIGEST_MAX_AGE_SECONDS
 DigestCheckResult = _turbo_helpers.DigestCheckResult
 HealthCheckResult = _turbo_helpers.HealthCheckResult
@@ -227,6 +239,10 @@ class TurboSupervisor:
         max_consecutive_recovery_failures: Optional[int] = None,
         gh_query_timeout_seconds: Optional[float] = None,
         gh_pr_list_limit: Optional[int] = None,
+        cycle_timeout_seconds: Optional[float] = None,
+        max_captured_stdout_bytes: Optional[int] = None,
+        bg_join_timeout_seconds: Optional[float] = None,
+        sigkill_reap_timeout_seconds: Optional[float] = None,
         bridge_urls: Sequence[str] = (),
         so_mcp_url: str = "",
         run_cycle_fn: Optional[Callable[[Sequence[str], str], tuple[int, str, str]]] = None,
@@ -273,18 +289,37 @@ class TurboSupervisor:
         self.gh_pr_list_limit = _turbo_helpers.parse_bounded_int_env(
             GH_PR_LIST_LIMIT_ENV, 200, min_value=1, max_value=1000, explicit=gh_pr_list_limit,
         )
+        self.cycle_timeout_seconds = _turbo_helpers.resolve_cycle_timeout_seconds(cycle_timeout_seconds)
+        self.max_captured_stdout_bytes = _turbo_helpers.resolve_max_captured_stdout_bytes(max_captured_stdout_bytes)
+        self.bg_join_timeout_seconds = _turbo_helpers.resolve_bg_join_timeout_seconds(bg_join_timeout_seconds)
+        self.sigkill_reap_timeout_seconds = _turbo_helpers.resolve_sigkill_reap_timeout_seconds(
+            sigkill_reap_timeout_seconds
+        )
+        self.poll_interval_seconds = _turbo_helpers.resolve_poll_interval_seconds()
+        self.subprocess_grace_seconds = _turbo_helpers.resolve_subprocess_grace_seconds()
+        self.baseline_digest_max_age_seconds = _turbo_helpers.resolve_baseline_digest_max_age_seconds()
+        self.digest_poll_interval_seconds = _turbo_helpers.resolve_digest_poll_interval_seconds()
+        self.health_probe_timeout_seconds = _turbo_helpers.resolve_health_probe_timeout_seconds()
+        self.git_cmd_timeout_seconds = _turbo_helpers.resolve_git_cmd_timeout_seconds()
+        self.git_clone_timeout_seconds = _turbo_helpers.resolve_git_clone_timeout_seconds()
         self.bridge_urls = tuple(bridge_urls)
         self.so_mcp_url = so_mcp_url
         self._run_cycle_fn = run_cycle_fn or self._default_run_cycle
         self._fetch_work_identity_fn = fetch_work_identity_fn or self._default_fetch_work_identity
         self._health_check_fn = health_check_fn or (
-            lambda: check_eval_backends_health(bridge_urls=self.bridge_urls, so_mcp_url=self.so_mcp_url)
+            lambda: check_eval_backends_health(
+                bridge_urls=self.bridge_urls,
+                so_mcp_url=self.so_mcp_url,
+                probe_fn=lambda url: probe_endpoint_health(url, timeout_seconds=self.health_probe_timeout_seconds),
+            )
         )
         self._digest_wait_fn = digest_wait_fn or (
             lambda expected_sha: wait_for_baseline_digest(
                 self.baseline_digest_path,
                 expected_main_sha=expected_sha,
                 timeout_seconds=self.digest_wait_timeout_seconds,
+                poll_interval_seconds=self.digest_poll_interval_seconds,
+                max_age_seconds=self.baseline_digest_max_age_seconds,
                 sleep_fn=self._sleep_interruptible,
                 stop_requested_fn=lambda: self._stop_requested,
             )
@@ -295,6 +330,7 @@ class TurboSupervisor:
         self._owner_gate_bg_fn = owner_gate_bg_fn
         self._convergence_hook_fn = convergence_hook_fn
         self._stop_requested: bool = False
+        self._stop_signum: int = int(signal.SIGTERM)
         self._wakeup_rfd: Optional[int] = None
         self._wakeup_wfd: Optional[int] = None
         if os.name == "posix":
@@ -336,11 +372,14 @@ class TurboSupervisor:
     def __del__(self) -> None:
         try:
             self.close()
-        except Exception:
+        except (OSError, AttributeError):
             pass
 
     def request_stop(self, signum: int = signal.SIGTERM) -> None:
-        # Lock-free signal-safe stop: scalar flag + non-blocking self-pipe write (zero Python locks).
+        # Pure signal-safe stop: scalar flags + non-blocking self-pipe write only.
+        # Never poll/read /proc or signal child processes from inside a signal handler;
+        # the main thread wakes via selectors on _wakeup_rfd and signals the active child.
+        self._stop_signum = int(signum)
         self._stop_requested = True
         wfd = self._wakeup_wfd
         if wfd is not None:
@@ -348,21 +387,10 @@ class TurboSupervisor:
                 os.write(wfd, b"\x01")
             except (BlockingIOError, OSError):
                 pass
-        proc = self._active_proc
-        if signum in (signal.SIGTERM, signal.SIGINT):
-            _turbo_helpers.signal_process_graceful(proc, signum)
-        else:
-            _turbo_helpers.signal_process_group(proc, signum)
 
     @staticmethod
     def _drain_wakeup_pipe(rfd: int) -> None:
-        while True:
-            try:
-                chunk = os.read(rfd, 1024)
-            except (BlockingIOError, InterruptedError, OSError):
-                break
-            if not chunk:
-                break
+        _turbo_helpers.drain_wakeup_pipe(rfd)
 
     def _sleep_interruptible(self, seconds: float) -> None:
         if seconds <= 0 or self._stop_requested:
@@ -379,13 +407,22 @@ class TurboSupervisor:
             if rfd is None:
                 time.sleep(min(0.1, remaining))
                 continue
+            sel: Optional[selectors.BaseSelector] = None
             try:
-                ready, _, _ = select.select([rfd], [], [], remaining)
+                sel = selectors.DefaultSelector()
+                sel.register(rfd, selectors.EVENT_READ)
+                ready = sel.select(timeout=remaining)
             except InterruptedError:
                 continue
             except (OSError, ValueError):
                 time.sleep(min(0.1, remaining))
                 continue
+            finally:
+                if sel is not None:
+                    try:
+                        sel.close()
+                    except OSError:
+                        pass
             if ready:
                 self._drain_wakeup_pipe(rfd)
             if self._stop_requested:
@@ -399,7 +436,84 @@ class TurboSupervisor:
             list(cmd),
             set_active_proc=_set_proc,
             is_stop_requested=lambda: self._stop_requested,
+            poll_interval_seconds=self.poll_interval_seconds,
+            wakeup_rfd=self._wakeup_rfd,
+            get_stop_signum=lambda: self._stop_signum,
+            cycle_timeout_seconds=self.cycle_timeout_seconds,
+            max_captured_stdout_bytes=self.max_captured_stdout_bytes,
+            sigkill_reap_timeout_seconds=self.sigkill_reap_timeout_seconds,
         )
+
+    def _run_interruptible_gh(
+        self,
+        argv: Sequence[str],
+        *,
+        input_text: str = "",
+        cwd: Optional[str] = None,
+        env: Optional[Mapping[str, str]] = None,
+        timeout_seconds: Optional[float] = None,
+        allow_during_cleanup: bool = False,
+    ) -> subprocess.CompletedProcess[str]:
+        eff_timeout = (
+            self.gh_query_timeout_seconds
+            if timeout_seconds is None
+            else _turbo_helpers.parse_bounded_float_env(
+                GH_QUERY_TIMEOUT_SECONDS_ENV,
+                self.gh_query_timeout_seconds,
+                min_value=0.0,
+                max_value=300.0,
+                strict_min=True,
+                explicit=timeout_seconds,
+            )
+        )
+        return _turbo_helpers.run_interruptible_subprocess(
+            argv,
+            input_text=input_text,
+            timeout_seconds=eff_timeout,
+            cwd=cwd,
+            env=env,
+            stop_requested_fn=None if allow_during_cleanup else (lambda: self._stop_requested),
+            poll_interval=self.poll_interval_seconds,
+            grace_seconds=self.subprocess_grace_seconds,
+            sigkill_reap_timeout_seconds=self.sigkill_reap_timeout_seconds,
+        )
+
+    def _build_interruptible_gh_cli(self, *, dry_run: bool = True) -> GitHubCLI:
+        sup_self = self
+
+        class _InterruptibleGitHubCLI(GitHubCLI):
+            def _run(
+                self,
+                args: Sequence[str],
+                *,
+                input_text: Optional[str] = None,
+                cwd: Optional[str] = None,
+                env: Optional[dict[str, str]] = None,
+                timeout: Optional[int] = 120,
+                allow_during_cleanup: bool = False,
+            ) -> str:
+                if timeout is None:
+                    eff_t = sup_self.gh_query_timeout_seconds
+                else:
+                    if isinstance(timeout, bool):
+                        raise ValueError(f"invalid timeout={timeout!r}: must be a positive finite number")
+                    raw_t = float(timeout)
+                    if not math.isfinite(raw_t) or raw_t <= 0.0:
+                        raise ValueError(f"invalid timeout={timeout!r}: must be a positive finite number")
+                    eff_t = min(raw_t, sup_self.gh_query_timeout_seconds)
+                cp = sup_self._run_interruptible_gh(
+                    args,
+                    input_text=input_text or "",
+                    cwd=cwd,
+                    env=env,
+                    timeout_seconds=eff_t,
+                    allow_during_cleanup=allow_during_cleanup,
+                )
+                if cp.returncode != 0:
+                    raise RuntimeError(f"Command failed ({cp.returncode}): {cp.stderr.strip()}")
+                return cp.stdout
+
+        return _InterruptibleGitHubCLI(self.repo, dry_run=dry_run)
 
     def _default_fetch_work_identity(self, cst_date: str) -> WorkIdentity:
         branch = f"release/{cst_date}"
@@ -407,10 +521,11 @@ class TurboSupervisor:
         branch_sha = ""
         eligible: list[int] = []
         try:
-            p = subprocess.run(
-                ["gh", "api", f"repos/{self.repo}/git/ref/heads/main", "--jq", ".object.sha"],
-                capture_output=True, text=True, timeout=self.gh_query_timeout_seconds, check=False,
+            p = self._run_interruptible_gh(
+                ["gh", "api", f"repos/{self.repo}/git/ref/heads/main", "--jq", ".object.sha"]
             )
+        except (InterruptedError, _turbo_helpers.UnreapedChildProcessError):
+            raise
         except Exception as exc:
             raise WorkIdentityFetchError(f"failed to query main ref: {exc}") from exc
         if p.returncode != 0:
@@ -423,19 +538,22 @@ class TurboSupervisor:
                 dt.date.fromisoformat(cst_date), dt.time(12, 0), tzinfo=CST_TZ,
             )
             sel = resolve_target_release_branch(
-                GitHubCLI(self.repo, dry_run=True),
+                self._build_interruptible_gh_cli(),
                 release_date=None,
                 now=target_dt,
             )
+        except (InterruptedError, _turbo_helpers.UnreapedChildProcessError):
+            raise
         except Exception as exc:
             raise WorkIdentityFetchError(f"failed to resolve target release branch: {exc}") from exc
         branch = sel.today_branch
         if sel.today_branch_exists:
             try:
-                p = subprocess.run(
-                    ["gh", "api", f"repos/{self.repo}/git/ref/heads/{branch}", "--jq", ".object.sha"],
-                    capture_output=True, text=True, timeout=self.gh_query_timeout_seconds, check=False,
+                p = self._run_interruptible_gh(
+                    ["gh", "api", f"repos/{self.repo}/git/ref/heads/{branch}", "--jq", ".object.sha"]
                 )
+            except (InterruptedError, _turbo_helpers.UnreapedChildProcessError):
+                raise
             except Exception as exc:
                 raise WorkIdentityFetchError(f"failed to query {branch} ref: {exc}") from exc
             if p.returncode == 0:
@@ -445,13 +563,14 @@ class TurboSupervisor:
             elif "404" not in (p.stderr or "") and "Not Found" not in (p.stderr or ""):
                 raise WorkIdentityFetchError(f"gh api {branch} ref failed (rc={p.returncode}): {p.stderr.strip()}")
             try:
-                p = subprocess.run(
+                p = self._run_interruptible_gh(
                     [
                         "gh", "pr", "list", "--repo", self.repo, "--base", branch,
                         "--state", "open", "--limit", str(self.gh_pr_list_limit), "--json", "number",
-                    ],
-                    capture_output=True, text=True, timeout=self.gh_query_timeout_seconds, check=False,
+                    ]
                 )
+            except (InterruptedError, _turbo_helpers.UnreapedChildProcessError):
+                raise
             except Exception as exc:
                 raise WorkIdentityFetchError(f"failed to list open PRs for {branch}: {exc}") from exc
             if p.returncode != 0:
@@ -483,6 +602,8 @@ class TurboSupervisor:
         if has_tx:
             try:
                 return self._fetch_work_identity_fn(cst_date), None
+            except InterruptedError:
+                return None, ("stop_requested", 0.0)
             except WorkIdentityFetchError as exc:
                 _turbo_helpers.log_turbo_event(
                     "work_identity_error",
@@ -500,6 +621,8 @@ class TurboSupervisor:
             return None, (f"health_wait:{health.reason}", self._next_transient_delay())
         try:
             identity = self._fetch_work_identity_fn(cst_date)
+        except InterruptedError:
+            return None, ("stop_requested", 0.0)
         except WorkIdentityFetchError as exc:
             _turbo_helpers.log_turbo_event(
                 "work_identity_error",
@@ -527,6 +650,8 @@ class TurboSupervisor:
             return "progress_immediate", 0.0
         try:
             post_identity = self._fetch_work_identity_fn(current_cst_date(self._now_utc_fn()))
+        except InterruptedError:
+            return "stop_requested", 0.0
         except WorkIdentityFetchError as exc:
             _turbo_helpers.log_turbo_event(
                 "work_identity_error",
@@ -537,6 +662,8 @@ class TurboSupervisor:
             self._last_blocked_identity = None
             self._last_idle_identity = None
             return "work_identity_error", self._next_transient_delay()
+        if self._stop_requested:
+            return "stop_requested", 0.0
         if should_retry_immediately(outcome, has_tx_checkpoint=post_tx, remaining_eligible_prs=post_identity.eligible_prs):
             self._transient_streak = 0
             return "partial_batch_immediate", 0.0
@@ -587,7 +714,18 @@ class TurboSupervisor:
         has_tx = has_pending_tx_checkpoint(self.lock_file)
         resolved_hook_branch: Optional[str] = None
         if not has_tx and self._pre_cycle_hooks_fn is not None:
-            hook_res = self._pre_cycle_hooks_fn(cst_date)
+            try:
+                hook_res = self._pre_cycle_hooks_fn(cst_date)
+            except InterruptedError:
+                if not self._stop_requested:
+                    raise
+                _turbo_helpers.log_turbo_event(
+                    "cycle_end", cst_date=cst_date, action="stop_requested",
+                    retry_class="none", blocker_kind="cancelled", sleep_seconds=0.0,
+                    exit_code="none", invocation_id=_turbo_helpers.current_invocation_id(),
+                    scripts_sha=_turbo_helpers.resolve_scripts_sha(),
+                )
+                return "stop_requested", 0.0
             if isinstance(hook_res, Mapping) and hook_res.get("active_release_branch"):
                 resolved_hook_branch = str(hook_res["active_release_branch"]).strip() or None
             if self._stop_requested:
@@ -609,6 +747,14 @@ class TurboSupervisor:
                 blocker_kind="none", sleep_seconds=sleep_seconds, exit_code="none",
             )
             return action, sleep_seconds
+        if self._stop_requested:
+            _turbo_helpers.log_turbo_event(
+                "cycle_end", cst_date=cst_date, action="stop_requested", retry_class="none",
+                blocker_kind="cancelled", sleep_seconds=0.0, exit_code="none",
+                invocation_id=_turbo_helpers.current_invocation_id(),
+                scripts_sha=_turbo_helpers.resolve_scripts_sha(),
+            )
+            return "stop_requested", 0.0
         _turbo_helpers.log_turbo_event(
             "cycle_start", cst_date=cst_date, has_tx=has_tx,
             eligible_prs=len(identity.eligible_prs),
@@ -616,8 +762,17 @@ class TurboSupervisor:
             scripts_sha=_turbo_helpers.resolve_scripts_sha(),
         )
         exit_code, stdout, _stderr = self._run_cycle_fn(self.release_train_cmd, cst_date)
-        outcome = parse_cycle_outcome(exit_code, stdout, lock_file=self.lock_file)
         post_tx = has_pending_tx_checkpoint(self.lock_file)
+        if self._stop_requested:
+            _turbo_helpers.log_turbo_event(
+                "cycle_end", cst_date=cst_date, action="stop_requested",
+                retry_class="recovery_required" if post_tx else "none",
+                blocker_kind="cancelled", sleep_seconds=0.0, exit_code=exit_code,
+                invocation_id=_turbo_helpers.current_invocation_id(),
+                scripts_sha=_turbo_helpers.resolve_scripts_sha(),
+            )
+            return "stop_requested", 0.0
+        outcome = parse_cycle_outcome(exit_code, stdout, lock_file=self.lock_file)
         if outcome.retry_class == "fatal":
             action, sleep_seconds = "fatal_exit", 0.0
         elif post_tx or outcome.retry_class == "recovery_required":
@@ -629,8 +784,13 @@ class TurboSupervisor:
         else:
             self._recovery_streak = 0
             action, sleep_seconds = self._decide_post_cycle(outcome, identity, post_tx)
+        logged_retry_class = (
+            "recovery_required"
+            if (post_tx and action == "recovery_immediate")
+            else outcome.retry_class
+        )
         _turbo_helpers.log_turbo_event(
-            "cycle_end", cst_date=cst_date, action=action, retry_class=outcome.retry_class,
+            "cycle_end", cst_date=cst_date, action=action, retry_class=logged_retry_class,
             blocker_kind=outcome.blocker_kind, sleep_seconds=sleep_seconds, exit_code=outcome.exit_code,
             invocation_id=_turbo_helpers.current_invocation_id(),
             scripts_sha=_turbo_helpers.resolve_scripts_sha(),
@@ -657,8 +817,12 @@ class TurboSupervisor:
         self._owner_gate_thread = threading.Thread(target=_worker, name="owner-gate-bg", daemon=True)
         self._owner_gate_thread.start()
 
-    def run_forever(self, *, max_cycles: Optional[int] = None) -> int:
+    def run_forever(self, *, max_cycles: Optional[int] = None, close_on_exit: bool = True) -> int:
         cycles = 0
+        exit_code = 0
+        exit_action = "stop_requested"
+        bg_join_timed_out = False
+        unreaped_child_failed = False
         _turbo_helpers.log_turbo_event(
             "supervisor_start",
             repo=self.repo,
@@ -670,20 +834,53 @@ class TurboSupervisor:
                 action, sleep_seconds = self.run_once()
                 cycles += 1
                 if action == "fatal_exit":
-                    _turbo_helpers.log_turbo_event("supervisor_exit", action=action, cycles=cycles, exit_code=1)
-                    return 1
+                    exit_action = action
+                    exit_code = 1
+                    break
                 if max_cycles is not None and cycles >= max_cycles:
-                    _turbo_helpers.log_turbo_event("supervisor_exit", action=action, cycles=cycles, exit_code=0)
-                    return 0
+                    exit_action = action
+                    exit_code = 0
+                    break
                 if sleep_seconds > 0 and not self._stop_requested:
                     self._sleep_interruptible(sleep_seconds)
-            _turbo_helpers.log_turbo_event("supervisor_exit", action="stop_requested", cycles=cycles, exit_code=0)
-            return 0
+        except _turbo_helpers.UnreapedChildProcessError as exc:
+            unreaped_child_failed = True
+            exit_action = "fatal_exit"
+            exit_code = 1
+            _turbo_helpers.log_turbo_event(
+                "unreaped_child_process_fatal",
+                pid=exc.pid,
+                timeout_seconds=exc.timeout_seconds,
+                cycles=cycles,
+            )
+            _turbo_helpers.emit_aimba_health_v1(
+                "fatal",
+                invocation_id=_turbo_helpers.current_invocation_id(),
+                scripts_sha=_turbo_helpers.resolve_scripts_sha(),
+            )
         finally:
             self._stop_requested = True
             if self._owner_gate_thread is not None and self._owner_gate_thread.is_alive():
-                self._owner_gate_thread.join(timeout=10.0)
-            self.close()
+                self._owner_gate_thread.join(timeout=self.bg_join_timeout_seconds)
+                if self._owner_gate_thread.is_alive():
+                    bg_join_timed_out = True
+                    _turbo_helpers.log_turbo_event(
+                        "owner_gate_bg_join_timeout",
+                        timeout_seconds=self.bg_join_timeout_seconds,
+                        cycles=cycles,
+                    )
+                    _turbo_helpers.emit_aimba_health_v1(
+                        "fatal",
+                        invocation_id=_turbo_helpers.current_invocation_id(),
+                        scripts_sha=_turbo_helpers.resolve_scripts_sha(),
+                    )
+            if close_on_exit:
+                self.close()
+        if bg_join_timed_out or unreaped_child_failed:
+            exit_action = "fatal_exit"
+            exit_code = 1
+        _turbo_helpers.log_turbo_event("supervisor_exit", action=exit_action, cycles=cycles, exit_code=exit_code)
+        return exit_code
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -738,6 +935,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             session_db=args.session_db,
             run_owner_gate=False,
             stop_requested_fn=lambda: sup._stop_requested,
+            gh_cli_factory=lambda repo, dry_run=False: sup._build_interruptible_gh_cli(dry_run=dry_run),
+            gh_run_fn=lambda argv, timeout=30: sup._run_interruptible_gh(argv, timeout_seconds=timeout),
         ),
         owner_gate_bg_fn=lambda d, active_branch=None: _turbo_helpers.run_pre_cycle_governance_hooks(
             repo=args.repo,
@@ -754,11 +953,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     def _handle_signal(signum: int, _frame: Any) -> None:
         sup.request_stop(signum)
 
-    signal.signal(signal.SIGTERM, _handle_signal)
-    signal.signal(signal.SIGINT, _handle_signal)
+    prev_sigterm = signal.signal(signal.SIGTERM, _handle_signal)
+    prev_sigint = signal.signal(signal.SIGINT, _handle_signal)
     try:
-        return sup.run_forever(max_cycles=args.max_cycles)
+        return sup.run_forever(max_cycles=args.max_cycles, close_on_exit=False)
     finally:
+        signal.signal(signal.SIGTERM, prev_sigterm)
+        signal.signal(signal.SIGINT, prev_sigint)
         sup.close()
 
 
