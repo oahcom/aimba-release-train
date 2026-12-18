@@ -686,6 +686,9 @@ MAX_CONCURRENT_PRS_ENV = "AIMBA_OWNER_GATE_MAX_CONCURRENT_PRS"
 DEFAULT_MAX_IN_FLIGHT_DISPATCHES = 2
 MAX_ALLOWED_IN_FLIGHT_DISPATCHES = 16
 MAX_IN_FLIGHT_DISPATCHES_ENV = "AIMBA_OWNER_GATE_MAX_IN_FLIGHT_DISPATCHES"
+DEFAULT_OWNER_MAX_WORKERS = 4
+MAX_ALLOWED_OWNER_MAX_WORKERS = 16
+OWNER_MAX_WORKERS_ENV = "AIMBA_OWNER_MAX_WORKERS"
 DEFAULT_SUBMIT_STAGGER_SECONDS = 4.0
 MAX_ALLOWED_SUBMIT_STAGGER_SECONDS = 30.0
 SUBMIT_STAGGER_SECONDS_ENV = "AIMBA_OWNER_GATE_SUBMIT_STAGGER_SECONDS"
@@ -815,6 +818,12 @@ def resolve_max_in_flight_dispatches(max_in_flight_dispatches: int | None = None
     return _resolve_bounded_int(
         max_in_flight_dispatches, env_var=MAX_IN_FLIGHT_DISPATCHES_ENV, default=DEFAULT_MAX_IN_FLIGHT_DISPATCHES,
         min_value=1, max_value=MAX_ALLOWED_IN_FLIGHT_DISPATCHES, env=env,
+    )
+
+def resolve_owner_max_workers(owner_max_workers: int | None = None, *, env: Mapping[str, Any] | None = None) -> int:
+    return _resolve_bounded_int(
+        owner_max_workers, env_var=OWNER_MAX_WORKERS_ENV, default=DEFAULT_OWNER_MAX_WORKERS,
+        min_value=1, max_value=MAX_ALLOWED_OWNER_MAX_WORKERS, env=env,
     )
 
 def resolve_stale_attempt_ttl_seconds(ttl: int | None = None, *, env: Mapping[str, Any] | None = None) -> int:
@@ -1705,7 +1714,6 @@ def find_per_pr_owner_scope_approval_in_receipts(
 # 6. Stage 1 Parallel Owner Evaluation Dispatch & Reuse Orchestration
 # ---------------------------------------------------------------------------
 
-DEFAULT_OWNER_MAX_WORKERS = 4
 
 def _lookup_reusable_owner_approval(
     *, session_db: str, last_good_sha: str, owner_id: str, prompt: str, prompt_sha: str,
@@ -1877,7 +1885,7 @@ def dispatch_stage1_module_owners(
     last_good_sha: str, session_db: str, base_forbidden_sessions: Sequence[str],
     verify_owner_session_fn: Callable[..., Tuple[bool, str]],
     find_verified_owner_session_fn: Callable[..., Optional[Any]],
-    owner_max_workers: int = DEFAULT_OWNER_MAX_WORKERS, owner_retry_attempts: int = DEFAULT_OWNER_RETRY_ATTEMPTS,
+    owner_max_workers: int | None = None, owner_retry_attempts: int = DEFAULT_OWNER_RETRY_ATTEMPTS,
     owner_retry_delay_seconds: float = 2.0, fallback_eval_cmd: Optional[str] = None,
     sleep_fn: Callable[[float], None] = time.sleep, use_canonical_receipt_reuse: bool = False,
     base_sha: Optional[str] = None, domain_scope_fingerprints: Optional[Mapping[str, Optional[str]]] = None,
@@ -1914,8 +1922,9 @@ def dispatch_stage1_module_owners(
             abort_event.set()
             raise
 
-    if len(pending) > 1 and owner_max_workers > 1:
-        workers = min(owner_max_workers, len(pending))
+    effective_owner_max_workers = resolve_owner_max_workers(owner_max_workers)
+    if len(pending) > 1 and effective_owner_max_workers > 1:
+        workers = min(effective_owner_max_workers, len(pending))
         with ThreadPoolExecutor(max_workers=workers) as pool:
             fut_to_oid = {pool.submit(_run_one, oid, prompt, p_sha): oid for oid, prompt, p_sha in pending}
             first_err: Optional[Exception] = None
