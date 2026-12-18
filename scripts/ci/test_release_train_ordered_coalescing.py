@@ -719,6 +719,7 @@ class OrderedCoalescingTests(unittest.TestCase):
                 "release-staging/p1b", main_sha, base1, replayed1, ej1,
                 initialize_staging_branch, run_git, {"convergence_ref": "release/2026-12-18"},
                 expected_units=expected_units, landed_shas=landed_shas,
+                original_verified=tagged,
             )
             # Only unit:issue:200 (#201 + #202) rolls back; healthy unit:issue:100 (#102) survives!
             self.assertEqual([it["pr_number"] for it in replayed_after], [102])
@@ -740,24 +741,28 @@ class OrderedCoalescingTests(unittest.TestCase):
 
         ejected: List[Dict[str, Any]] = []
         batch_state: Dict[str, Any] = {}
-        with mock.patch(
-            "scripts.ci._release_train_attested_replay._scan_tail_verified",
-            return_value=([p2, p3, p4], []),
-        ):
-            prepared = prepare_staging_attested_batch(
-                [p1],
-                [s1, s2, s3, s4],
-                set(),
-                lambda _shas: ([], []),
-                ejected,
-                batch_state,
-                repo_name=REPO,
-                get_pr_meta=lambda n: meta_map[n],
-                resolve_pr_num=lambda s: sha_to_pr.get(s),
-            )
+        by_sha = {s2: p2, s3: p3, s4: p4}
+        audit_calls: List[Tuple[List[str], List[str]]] = []
+
+        def _audit(shas: Sequence[str], tail_shas: Sequence[str] = ()) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+            audit_calls.append((list(shas), list(tail_shas)))
+            return [dict(by_sha[s]) for s in shas if s in by_sha], []
+
+        prepared = prepare_staging_attested_batch(
+            [p1],
+            [s1, s2, s3, s4],
+            set(),
+            _audit,
+            ejected,
+            batch_state,
+            repo_name=REPO,
+            get_pr_meta=lambda n: meta_map[n],
+            resolve_pr_num=lambda s: sha_to_pr.get(s),
+        )
         self.assertEqual([it["pr_number"] for it in prepared], [1, 2, 3, 4])
         self.assertEqual(ejected, [])
         self.assertEqual({it["atomic_unit_id"] for it in prepared}, {"unit:issue:500,999"})
+        self.assertIn(([s2], [s3, s4]), audit_calls)
 
     # 17. [P1-D] Bare commit ejection in Wave 1 does not starve unrelated issue-bound PR during top-up
     def test_17_p1d_top_up_bare_commit_ejection_does_not_starve_issue_bound_pr(self) -> None:
@@ -834,6 +839,123 @@ class OrderedCoalescingTests(unittest.TestCase):
                 'docs: example\n\n```\naimba-retroactive-attestation: {"version":1}\n```\n\n`aimba-retroactive-attestation: test`',
             )
             self.assertEqual(collect_squash_preserved_markers(str(repo), main_sha, code_head), [])
+
+    # 20. [P0-1] Rollback re-replays originally skipped_empty commit when prior rolled-back commit provided its change
+    def test_20_p0_1_rollback_replays_originally_skipped_empty_commit_without_file_loss(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="art-pr2-p01-") as tmp:
+            repo, _base_sha = _init_repo(Path(tmp))
+            _ok(repo, "checkout", "-b", "release/2026-12-18")
+            c0 = _commit(repo, {"dep.txt": "shared\n"}, "feat: issue 200 part 1 creates dep (#201)")
+            c_mid = _commit(repo, {"conflict.txt": "release-202\n"}, "feat: issue 200 part 2 conflict (#202)")
+            # Make c1 a real commit that adds dep.txt relative to main by committing on a branch off main
+            _ok(repo, "checkout", "-b", "tmp-c1", "main")
+            c1 = _commit(repo, {"dep.txt": "shared\n"}, "feat: issue 100 part 1 creates dep (#101)")
+            c2 = _commit(repo, {"app.txt": "app\n"}, "feat: issue 100 part 2 creates app (#102)")
+            _ok(repo, "checkout", "main")
+            main_sha = _commit(repo, {"conflict.txt": "main-hotfix\n"}, "fix: main conflicts with c_mid")
+
+            v0 = _pr_item(201, c0, [200])
+            v_mid = _pr_item(202, c_mid, [200])
+            v1 = _pr_item(101, c1, [100])
+            v2 = _pr_item(102, c2, [100])
+            tagged, deferred = build_unified_atomic_units([v0, v_mid, v1, v2], [], REPO)
+            self.assertEqual(deferred, [])
+            expected_units = collect_expected_atomic_units(tagged)
+            run_git = lambda args: _run_git(repo, args)
+
+            landed_shas: set[str] = set()
+            base1, replayed1, ej1 = initialize_staging_branch(
+                "release-staging/p01", main_sha, tagged, run_git,
+                convergence_ref="release/2026-12-18", landed_shas_out=landed_shas,
+            )
+            # Wave 1: c0 applied dep.txt, c_mid conflicted, c1 was skipped_empty due to c0, c2 applied app.txt
+            self.assertEqual([it["pr_number"] for it in replayed1], [201, 102])
+            self.assertIn(c1, landed_shas)
+            self.assertEqual([e["number"] for e in ej1], [202])
+
+            base_after, replayed_after, ej_after = rollback_unpaired_replayed_commits(
+                "release-staging/p01", main_sha, base1, replayed1, ej1,
+                initialize_staging_branch, run_git, {"convergence_ref": "release/2026-12-18"},
+                expected_units=expected_units, landed_shas=landed_shas,
+                original_verified=tagged,
+            )
+            # unit:issue:200 (#201 + #202) rolled back; unit:issue:100 (#101 + #102) genuinely replayed!
+            self.assertEqual([it["pr_number"] for it in replayed_after], [101, 102])
+            self.assertEqual(landed_shas, {c1, c2})
+            self.assertEqual(sorted(e["number"] for e in ej_after), [201, 202])
+            staged_files = set(_ok(repo, "ls-tree", "-r", "--name-only", base_after).splitlines())
+            self.assertIn("dep.txt", staged_files)
+            self.assertIn("app.txt", staged_files)
+
+    # 21. [P0-2] Top-up accumulates blocked_attestor across rounds so later same-issue sibling fails closed
+    def test_21_p0_2_top_up_accumulates_blocked_attestor_across_chunks(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="art-pr2-p02-") as tmp:
+            repo, _base_sha = _init_repo(Path(tmp))
+            _ok(repo, "checkout", "-b", "release/2026-12-18")
+            c_bad = _commit(repo, {"shared.txt": "bad\n"}, "feat: wave1 conflict (#201)")
+            c_blk = _commit(repo, {"blk.txt": "blk\n"}, "feat: issue 700 blocked attestor (#202)")
+            c_sib = _commit(repo, {"sib.txt": "sib\n"}, "feat: issue 700 verified sibling (#203)")
+            _ok(repo, "checkout", "main")
+            main_sha = _commit(repo, {"shared.txt": "main\n"}, "fix: main conflict")
+            _ok(repo, "checkout", "-B", "release-staging/p02", main_sha)
+
+            v_blk = {**_pr_item(202, c_blk, [700]), "blocked_attestor": True, "reason": "blocked_attestor:hold"}
+            v_sib = _pr_item(203, c_sib, [700])
+            meta_map = {202: v_blk["pr_meta"], 203: v_sib["pr_meta"]}
+            sha_to_pr = {c_bad: 201, c_blk: 202, c_sib: 203}
+
+            def _audit(shas: Sequence[str]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+                ver, unv = [], []
+                for s in shas:
+                    if s == c_blk:
+                        unv.append(dict(v_blk))
+                    elif s == c_sib:
+                        ver.append(dict(v_sib))
+                return ver, unv
+
+            replayed: List[Dict[str, Any]] = []
+            replay_ej: List[Dict[str, Any]] = [{"number": 201, "commit": c_bad, "reason": "conflict"}]
+            batch_state: Dict[str, Any] = {}
+            head = _top_up_replayed_slots(
+                None, str(repo), [c_bad, c_blk, c_sib], set(), 1, replayed, replay_ej,
+                effective_max=1, convergence_ref="release/2026-12-18",
+                run_audit_fn=_audit,
+                run_git=lambda args: _run_git(repo, args),
+                batch_state=batch_state, isolate_unverified=True,
+                repo_name=REPO, get_pr_meta=lambda n: meta_map[n], resolve_pr_num=lambda s: sha_to_pr.get(s),
+            )
+            self.assertIsNone(head)
+            self.assertEqual(replayed, [])
+            staged_files = set(_ok(repo, "ls-tree", "-r", "--name-only", "HEAD").splitlines())
+            self.assertNotIn("sib.txt", staged_files)
+
+    # 22. [P1-1] Orphan same-issue attested commit converges with zero oscillation and no duplicate ledger entries
+    def test_22_p1_1_prepare_staging_orphan_same_issue_zero_oscillation_no_duplicates(self) -> None:
+        s1, s2 = "a" * 40, "b" * 40
+        p1 = _pr_item(1, s1, [500])
+        p2 = _pr_item(2, s2, [500], attested_by_pr=3)
+        meta_map = {1: p1["pr_meta"], 2: p2["pr_meta"]}
+        sha_to_pr = {s1: 1, s2: 2}
+        audit_calls: List[List[str]] = []
+
+        def _audit(shas: Sequence[str], tail_shas: Sequence[str] = ()) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+            audit_calls.append(list(shas))
+            return ([dict(p2)] if s2 in shas else []), []
+
+        ejected: List[Dict[str, Any]] = []
+        batch_state: Dict[str, Any] = {}
+        prepared = prepare_staging_attested_batch(
+            [p1], [s1, s2], set(), _audit, ejected, batch_state,
+            repo_name=REPO, get_pr_meta=lambda n: meta_map[n], resolve_pr_num=lambda s: sha_to_pr.get(s),
+        )
+        self.assertEqual(prepared, [])
+        self.assertEqual(audit_calls, [[s2]])
+        self.assertEqual(batch_state.get("deferred_attested_commits"), [s2])
+        orphan_ej = [e for e in ejected if e.get("reason") == "deferred_orphan_attested_commit"]
+        self.assertEqual(len(orphan_ej), 1)
+        self.assertEqual(orphan_ej[0]["commit"], s2)
+        ej_commits = [e["commit"] for e in ejected]
+        self.assertEqual(len(ej_commits), len(set(ej_commits)))
 
 
 if __name__ == "__main__":

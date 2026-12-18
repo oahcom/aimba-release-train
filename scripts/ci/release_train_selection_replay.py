@@ -20,6 +20,7 @@ try:
     from scripts.ci.release_train_common import is_positive_int
     from scripts.ci._release_train_attested_replay import (
         _can_bridge_already_replayed_commits,
+        _invoke_run_audit_with_tail,
         filter_remaining_isolated,
         prepare_staging_attested_batch,
         resolve_staging_integration_ref,
@@ -32,6 +33,7 @@ except ImportError:  # pragma: no cover
     from release_train_common import is_positive_int  # type: ignore[no-redef]
     from _release_train_attested_replay import (  # type: ignore[no-redef]
         _can_bridge_already_replayed_commits,
+        _invoke_run_audit_with_tail,
         filter_remaining_isolated,
         prepare_staging_attested_batch,
         resolve_staging_integration_ref,
@@ -523,21 +525,6 @@ def _build_replayed_candidate_prs(
     return integrated_prs
 
 
-def _invoke_run_audit_with_tail(
-    run_audit_fn: Callable[..., Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]],
-    commit_shas: Sequence[str],
-    tail_shas: Sequence[str],
-) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    if tail_shas:
-        try:
-            params = inspect.signature(run_audit_fn).parameters
-        except (TypeError, ValueError):
-            params = {}
-        if "tail_shas" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
-            return run_audit_fn(commit_shas, tail_shas=tail_shas)
-    return run_audit_fn(commit_shas)
-
-
 def _audit_with_isolation_slot_budget(
     gh: Any,
     tmpdir: str,
@@ -736,6 +723,7 @@ def _top_up_replayed_slots(
     expected_units: Optional[Dict[str, frozenset[str]]] = None,
     landed_shas: Optional[set[str]] = None,
     prior_blocking_pool: Sequence[Any] = (),
+    original_verified: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> Optional[str]:
     """Keep scanning past replay/merge-tree failures so failed cherry-picks never consume max_commits slots."""
     from release_train_integration import replay_verified_commits
@@ -754,8 +742,12 @@ def _top_up_replayed_slots(
         str(ej.get("commit") or "")
         for ej in replay_ejections
         if isinstance(ej, dict)
+    } | {
+        str(s) for s in (landed_shas or ())
     }
     handled_shas.discard("")
+    blocking_pool: List[Any] = list(prior_blocking_pool or ())
+    batch_verified: Optional[List[Dict[str, Any]]] = list(original_verified) if original_verified is not None else None
     cursor = initial_cursor
     added_any = False
     isolated_any = False
@@ -785,19 +777,24 @@ def _top_up_replayed_slots(
             ):
                 cursor -= len(raw_chunk)
                 break
-            pool_shas = {str((it.get("commit") or {}).get("sha") or "").strip().lower() for it in prior_blocking_pool if isinstance(it, Mapping)}
+            pool_shas = {str((it.get("commit") or {}).get("sha") or "").strip().lower() for it in blocking_pool if isinstance(it, Mapping)}
             prior_ej = normalize_prior_ejection_nodes((*replay_ejections, *(ejected or ())), resolve_pr_num, exclude_shas=pool_shas)
             ok_unit, tagged_more = check_top_up_atomic_units(
-                more_verified, [*more_unverified, *prior_blocking_pool, *prior_ej], pending[cursor:],
+                more_verified, [*more_unverified, *blocking_pool, *prior_ej], pending[cursor:],
                 need=need, repo_name=repo_name, resolve_pr_num=resolve_pr_num, get_pr_meta=get_pr_meta,
             )
             if not ok_unit:
                 cursor -= len(raw_chunk)
                 break
             more_verified = tagged_more
+            if batch_verified is not None:
+                batch_verified.extend(more_verified)
             if expected_units is not None:
-                expected_units.update(collect_expected_atomic_units(more_verified))
+                for uid, shas in collect_expected_atomic_units(more_verified).items():
+                    expected_units[uid] = frozenset((*expected_units.get(uid, ()), *shas))
         more_unverified, _more_blocked_attestors = split_blocked_attestor_ledger(more_unverified)
+        if _more_blocked_attestors:
+            blocking_pool.extend(_more_blocked_attestors)
         more_unverified, _more_structural_skips = split_structural_skips(more_unverified)
         if _record_top_up_unverified(
             more_unverified,
@@ -831,6 +828,7 @@ def _top_up_replayed_slots(
                 staging_branch, main_sha, "", replayed, replay_ejections,
                 initialize_staging_branch_fn, run_git, init_kwargs or {},
                 expected_units=expected_units, landed_shas=landed_shas,
+                original_verified=batch_verified,
             )
             if rolled_base:
                 replayed[:] = rolled_replayed
@@ -953,6 +951,7 @@ def _initialize_and_top_up_staging_branch(
         staging_branch, main_sha, integration_base_sha, replayed_integrated, replay_ejections,
         initialize_staging_branch_fn, run_git, init_kwargs,
         expected_units=expected_units, landed_shas=landed_shas if "landed_shas_out" in init_kwargs else None,
+        original_verified=verified_integrated,
     )
     if effective_max > 0 and replay_ejections and len(replayed_integrated) < effective_max and not cap_deferred:
         new_head = _top_up_replayed_slots(
@@ -966,6 +965,7 @@ def _initialize_and_top_up_staging_branch(
             is_bridge=is_bridge, repo_name=repo_name, get_pr_meta=get_pr_meta,
             resolve_pr_num=resolve_pr_num, expected_units=expected_units, landed_shas=landed_shas,
             prior_blocking_pool=(*remaining_isolated, *remaining_unverified, *((batch_state or {}).get("blocked_attestor_ledger") or ())),
+            original_verified=verified_integrated,
         )
         if new_head:
             integration_base_sha = new_head
