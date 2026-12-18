@@ -113,9 +113,8 @@ from release_train_stages import (
     ApprovalStageResult, IntegrationAuditContext, RehearsalContext, TrainRunConfig,
     build_dry_run_result, prepare_staging_workspace, stage_preflight_and_branch, stage_promotion_and_rotation,
 )
-from release_train_split_config import load_split_execution_config
 from release_train_signal_guard import RunCancelledError, format_cancelled_run_payload
-from release_train_worktree_pool import CleanupWAL, enter_cycle_signal_guard_and_gc, resolve_pending_cleanup_dir; from repo_profile import FORBIDDEN_AUTO_MERGE_REPOS
+from _release_train_promotion_split_helpers import CleanupWAL, enter_cycle_signal_guard_and_gc, resolve_pending_cleanup_dir, resolve_promotion_batch_size; from repo_profile import FORBIDDEN_AUTO_MERGE_REPOS
 
 def _get_release_train_status() -> Any:
     """Lazy singleton import of release_train_status to avoid circular imports during module load."""
@@ -528,7 +527,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             lf = args.lock_file if any(a == "--lock-file" or a.startswith("--lock-file=") for a in raw_argv) else prof.state_isolation.lock_file
             print(json.dumps(run_single_pr_squash(args.repo, dry_run=args.dry_run, lock_file=lf, circuit_breaker_path=args.circuit_breaker_path, session_db=args.session_db), ensure_ascii=False, indent=2))
             return 0
-        effective_batch_size = load_split_execution_config(explicit_batch_size=args.batch_size).promotion_batch_size
+        effective_batch_size = resolve_promotion_batch_size(args.batch_size)
         check_github_rate_limit_budget(GitHubCLI(args.repo, dry_run=args.dry_run)._run)
         summary = run_release_train(
             args.repo, dry_run=args.dry_run, lock_file=args.lock_file,
