@@ -270,8 +270,11 @@ def _rollback_entry(item: Mapping[str, Any], reason: str) -> Dict[str, Any]:
 def enforce_replayed_pair_atomicity(
     replayed_integrated: Sequence[Mapping[str, Any]],
     replay_ejections: Sequence[Mapping[str, Any]],
+    *,
+    expected_units: Optional[Mapping[str, Collection[str]]] = None,
+    landed_shas: Optional[Collection[str]] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], bool]:
-    """Ensure atomic (A, B) replay: rollback A if B was ejected or absent from replayed; rollback B if A was ejected."""
+    """Ensure atomic (A, B) and unified atomic_unit_id replay in a single fixed-point step."""
     replayed_prs = {
         int(item["pr_number"]) for item in replayed_integrated if is_positive_int(item.get("pr_number"))
     }
@@ -283,17 +286,38 @@ def enforce_replayed_pair_atomicity(
         for item in replay_ejections
         if is_positive_int(item.get("attested_by_pr"))
     }
+    broken_units: set[str] = set()
+    if expected_units:
+        replayed_shas = {
+            str((item.get("commit") or {}).get("sha") if isinstance(item.get("commit"), Mapping) else "").strip().lower()
+            for item in replayed_integrated
+        }
+        replayed_shas.discard("")
+        effective_landed = replayed_shas | {str(s).strip().lower() for s in (landed_shas or ()) if str(s).strip()}
+        ejected_shas = {
+            str(e.get("commit") or "").strip().lower()
+            for e in replay_ejections
+            if str(e.get("commit") or "").strip()
+        }
+        for unit_id, members in expected_units.items():
+            norm_members = {str(s).strip().lower() for s in members if str(s).strip()}
+            if any(m in ejected_shas or m not in effective_landed for m in norm_members):
+                broken_units.add(unit_id)
     safe: List[Dict[str, Any]] = []
     extra_ejections: List[Dict[str, Any]] = []
     for item in replayed_integrated:
         attestor_pr = item.get("attested_by_pr")
         item_pr = item.get("pr_number")
+        unit_id = str(item.get("atomic_unit_id") or "").strip()
         if is_positive_int(attestor_pr) and (attestor_pr in ejected_prs or attestor_pr not in replayed_prs):
             extra_ejections.append(_rollback_entry(item, f"attested_pair_ejected_atomic_rollback:#{attestor_pr}"))
             continue
         if is_positive_int(item_pr) and item_pr in ejected_a_attestors:
             src_a = ejected_a_attestors[item_pr]
             extra_ejections.append(_rollback_entry(item, f"attested_pair_a_ejected_atomic_rollback:#{src_a or 'bare'}"))
+            continue
+        if unit_id and unit_id in broken_units:
+            extra_ejections.append(_rollback_entry(item, f"atomic_unit_sibling_failed_rollback:{unit_id}"))
             continue
         safe.append(dict(item))
     return safe, extra_ejections, bool(extra_ejections)

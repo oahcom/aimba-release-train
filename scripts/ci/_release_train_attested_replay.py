@@ -4,7 +4,7 @@ from __future__ import annotations
 import inspect
 import subprocess
 import sys
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Collection, Dict, List, Mapping, Optional, Sequence, Tuple
 
 sys.modules.setdefault("_release_train_attested_replay", sys.modules[__name__])
 sys.modules.setdefault("scripts.ci._release_train_attested_replay", sys.modules[__name__])
@@ -16,6 +16,11 @@ try:
         _promote_attested_blocked_records,
     )
     from scripts.ci.release_train_common import is_hex40, is_positive_int
+    from scripts.ci._release_train_issue_bundle import (
+        build_unified_atomic_units,
+        extract_pr_issue_bundle_keys,
+        find_tail_same_issue_shas,
+    )
     from scripts.ci.release_train_convergence import (
         bundle_attested_convergence_pairs,
         enforce_replayed_pair_atomicity,
@@ -27,6 +32,11 @@ except ImportError:  # pragma: no cover
         _promote_attested_blocked_records,
     )
     from release_train_common import is_hex40, is_positive_int  # type: ignore[no-redef]
+    from _release_train_issue_bundle import (  # type: ignore[no-redef]
+        build_unified_atomic_units,
+        extract_pr_issue_bundle_keys,
+        find_tail_same_issue_shas,
+    )
     from release_train_convergence import (  # type: ignore[no-redef]
         bundle_attested_convergence_pairs,
         enforce_replayed_pair_atomicity,
@@ -142,6 +152,21 @@ def _append_verified_via(record: Dict[str, Any], method: str) -> None:
     record["verified_via"] = "+".join(methods)
 
 
+def _invoke_run_audit_with_tail(
+    run_audit_fn: Callable[..., Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]],
+    commit_shas: Sequence[str],
+    tail_shas: Sequence[str],
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    if tail_shas:
+        try:
+            params = inspect.signature(run_audit_fn).parameters
+        except (TypeError, ValueError):
+            params = {}
+        if "tail_shas" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            return run_audit_fn(commit_shas, tail_shas=tail_shas)
+    return run_audit_fn(commit_shas)
+
+
 def _scan_tail_verified(
     verified_integrated: Sequence[Dict[str, Any]],
     isolated_unverified: Sequence[Dict[str, Any]],
@@ -150,7 +175,7 @@ def _scan_tail_verified(
     run_audit_fn: Callable[[Sequence[str]], Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]],
     blocked_attestor_ledger: Sequence[Any] = (),
     structural_skip_shas: Sequence[str] = (),
-) -> List[Dict[str, Any]]:
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     in_batch_prs = {
         int(item["pr_number"])
         for item in verified_integrated
@@ -161,7 +186,7 @@ def _scan_tail_verified(
         for item in verified_integrated
     )
     if not (needed_tail or isolated_unverified):
-        return []
+        return [], []
     seen_shas = (
         {_commit_sha_of(item) for item in verified_integrated}
         | {_commit_sha_of(item) for item in isolated_unverified}
@@ -175,9 +200,9 @@ def _scan_tail_verified(
     )
     tail_shas = [sha for sha in raw_commit_shas if _normalize_sha(sha) not in seen_shas]
     if not tail_shas:
-        return []
-    extra_verified, _ = run_audit_fn(tail_shas)
-    return extra_verified
+        return [], []
+    extra_verified, extra_unverified = run_audit_fn(tail_shas)
+    return extra_verified, extra_unverified
 
 
 def _is_bare_isolated_record(item: Any) -> bool:
@@ -269,24 +294,138 @@ def prepare_staging_attested_batch(
     isolated_unverified: Sequence[Dict[str, Any]] = (),
     repo_dir: Optional[str] = None,
     blocked_attestor_ledger: Sequence[Any] = (),
+    *,
+    repo_name: str = "",
+    get_pr_meta: Optional[Callable[[int], Any]] = None,
+    resolve_pr_num: Optional[Callable[[str], Optional[int]]] = None,
+    remaining_unverified: Sequence[Any] = (),
 ) -> List[Dict[str, Any]]:
-    """Bundle (A, B) attested pairs (scanning tail commits if needed) and prevent 0s spin-loops."""
-    extra_verified = _scan_tail_verified(
+    """Bundle (A, B) attested pairs and Tier-1 Issue Bundles in a single ordered pass."""
+    structural_skip_shas = (batch_state or {}).get("structural_skip_shas") or ()
+    extra_verified, extra_unverified = _scan_tail_verified(
         verified_integrated, isolated_unverified, raw_commit_shas, already_replayed_shas, run_audit_fn,
         blocked_attestor_ledger=blocked_attestor_ledger,
-        structural_skip_shas=(batch_state or {}).get("structural_skip_shas") or (),
+        structural_skip_shas=structural_skip_shas,
     )
+    extra_unverified, _ = split_structural_skips(extra_unverified)
     promoted_verified = _promote_isolated_attested_ancestors(
         verified_integrated, extra_verified, isolated_unverified, raw_commit_shas, ejected, repo_dir,
     )
-    bundled, deferred = bundle_attested_convergence_pairs(promoted_verified, extra_verified=extra_verified)
+    bundled: List[Dict[str, Any]] = list(promoted_verified)
+    deferred: List[Dict[str, Any]] = []
+    deferred_shas: set[str] = set()
+    audited_tail_shas: set[str] = set()
+    blocked_tail_issues: set[int] = set()
+    target_repo = str(repo_name or "").strip()
+
+    def _compute_unseen_tail(cur_bundled_shas: set[str]) -> List[str]:
+        seen = (
+            cur_bundled_shas
+            | deferred_shas
+            | audited_tail_shas
+            | {_commit_sha_of(it) for it in isolated_unverified}
+            | {_commit_sha_of(it) for it in remaining_unverified}
+            | {_commit_sha_of(it) for it in extra_verified}
+            | {_commit_sha_of(it) for it in extra_unverified}
+            | {_normalize_sha(s) for s in already_replayed_shas}
+            | {_commit_sha_of(it) for it in blocked_attestor_ledger}
+            | {_normalize_sha(s) for s in structural_skip_shas}
+        )
+        return [s for s in raw_commit_shas if _normalize_sha(s) not in seen]
+
+    max_iters = len(raw_commit_shas) + len(extra_verified) + len(bundled) + 4
+    for _ in range(max_iters):
+        changed = False
+        bundled_shas = {_commit_sha_of(it) for it in bundled}
+        if target_repo and bundled:
+            active_issues: set[int] = set()
+            for item in bundled:
+                ks, _ = extract_pr_issue_bundle_keys(item, None, target_repo)
+                active_issues.update(ks)
+            if active_issues and extra_verified:
+                for cand in extra_verified:
+                    csha = _commit_sha_of(cand)
+                    if not csha or csha in bundled_shas or csha in deferred_shas:
+                        continue
+                    ks, _ = extract_pr_issue_bundle_keys(cand, None, target_repo)
+                    if set(ks) & active_issues:
+                        bundled.append(dict(cand))
+                        bundled_shas.add(csha)
+                        active_issues.update(ks)
+                        changed = True
+            unseen_tail = _compute_unseen_tail(bundled_shas)
+            if unseen_tail:
+                tail_hits, step_blocked = find_tail_same_issue_shas(
+                    bundled, unseen_tail, resolve_pr_num, get_pr_meta, target_repo,
+                )
+                blocked_tail_issues.update(step_blocked)
+                if tail_hits:
+                    hit_set = {_normalize_sha(s) for s in tail_hits}
+                    rem_tail = [s for s in unseen_tail if _normalize_sha(s) not in hit_set]
+                    audited_tail_shas.update(hit_set)
+                    tail_v, tail_u = _invoke_run_audit_with_tail(run_audit_fn, tail_hits, rem_tail)
+                    tail_u, _ = split_structural_skips(tail_u)
+                    extra_unverified = [*extra_unverified, *tail_u]
+                    if tail_v:
+                        extra_verified = [*extra_verified, *tail_v]
+                        for tv in tail_v:
+                            tsha = _commit_sha_of(tv)
+                            if tsha and tsha not in bundled_shas and tsha not in deferred_shas:
+                                bundled.append(dict(tv))
+                                bundled_shas.add(tsha)
+                                changed = True
+        in_bundle_prs = {
+            int(it["pr_number"]) for it in bundled if is_positive_int(it.get("pr_number"))
+        }
+        extra_prs = {
+            int(it["pr_number"]) for it in extra_verified if is_positive_int(it.get("pr_number"))
+        }
+        if any(
+            is_positive_int(it.get("attested_by_pr"))
+            and int(it["attested_by_pr"]) not in in_bundle_prs
+            and int(it["attested_by_pr"]) not in extra_prs
+            for it in bundled
+        ):
+            unseen_tail = _compute_unseen_tail(bundled_shas)
+            if unseen_tail:
+                audited_tail_shas.update(_normalize_sha(s) for s in unseen_tail)
+                att_v, att_u = _invoke_run_audit_with_tail(run_audit_fn, unseen_tail, ())
+                att_u, _ = split_structural_skips(att_u)
+                extra_unverified = [*extra_unverified, *att_u]
+                if att_v:
+                    extra_verified = [*extra_verified, *att_v]
+                    changed = True
+        prev_shas = set(bundled_shas)
+        prev_len = len(bundled)
+        bundled, step_deferred = bundle_attested_convergence_pairs(
+            bundled,
+            extra_verified=[it for it in extra_verified if _commit_sha_of(it) not in deferred_shas],
+        )
+        if step_deferred:
+            for d_item in step_deferred:
+                dsha = _commit_sha_of(d_item)
+                if dsha and dsha in deferred_shas:
+                    continue
+                if dsha:
+                    deferred_shas.add(dsha)
+                deferred.append(d_item)
+            changed = True
+        new_shas = {_commit_sha_of(it) for it in bundled}
+        if len(bundled) != prev_len or new_shas != prev_shas:
+            changed = True
+        if not changed:
+            break
+    rem_isolated = filter_remaining_isolated(isolated_unverified, bundled)
+    rem_unverified = filter_remaining_isolated(remaining_unverified, bundled)
+    blocking_pool = [*rem_unverified, *rem_isolated, *extra_unverified, *blocked_attestor_ledger, *deferred]
+    bundled, unit_deferred = build_unified_atomic_units(
+        bundled, blocking_pool, repo_name, blocked_issues=blocked_tail_issues, get_pr_meta=get_pr_meta,
+    )
     if bundled and raw_commit_shas:
         # Case-normalized keys: an upper-case commit SHA in a promoted record must keep its batch slot.
         sha_order = _sha_order(raw_commit_shas)
         fallback_idx = len(sha_order)
         bundled.sort(key=lambda item: sha_order.get(_commit_sha_of(item).strip().lower(), fallback_idx))
-    if not deferred:
-        return bundled
     for item in deferred:
         ejected.append({
             "number": item.get("pr_number"),
@@ -294,9 +433,21 @@ def prepare_staging_attested_batch(
             "reason": "deferred_orphan_attested_commit",
             "transient": True,
         })
+    for item in unit_deferred:
+        ejected.append({
+            "number": item.get("pr_number"),
+            "commit": _commit_sha_of(item),
+            "reason": item.get("reason") or "atomic_unit_blocked_by_unverified_sibling",
+            "deferred": True,
+            "transient": True,
+        })
     if batch_state is not None:
-        batch_state["partial_batch"] = bool(bundled)
-        batch_state["deferred_attested_commits"] = [_commit_sha_of(item) for item in deferred if isinstance(item, dict)]
+        if deferred:
+            batch_state["partial_batch"] = bool(bundled)
+            batch_state["deferred_attested_commits"] = [_commit_sha_of(item) for item in deferred if isinstance(item, dict)]
+        if unit_deferred:
+            batch_state["partial_batch"] = bool(bundled)
+            batch_state["deferred_issue_bundle_commits"] = [_commit_sha_of(item) for item in unit_deferred if isinstance(item, dict)]
     return bundled
 
 
@@ -319,10 +470,17 @@ def _atomic_batch_units(items: Sequence[Dict[str, Any]]) -> List[List[int]]:
     for idx, item in enumerate(items):
         if is_positive_int(item.get("pr_number")):
             by_pr.setdefault(int(item["pr_number"]), idx)
+    by_unit: Dict[str, int] = {}
     for idx, item in enumerate(items):
         attestor = item.get("attested_by_pr")
         if is_positive_int(attestor) and int(attestor) in by_pr:
             union(idx, by_pr[int(attestor)])
+        uid = str(item.get("atomic_unit_id") or "").strip()
+        if uid:
+            if uid in by_unit:
+                union(idx, by_unit[uid])
+            else:
+                by_unit[uid] = idx
     units: Dict[int, List[int]] = {}
     for idx in range(len(items)):
         units.setdefault(find(idx), []).append(idx)
@@ -380,12 +538,36 @@ def rollback_unpaired_replayed_commits(
     initialize_staging_branch_fn: Callable[..., Any],
     run_git: Callable[[Sequence[str]], Any],
     init_kwargs: Mapping[str, Any],
+    *,
+    expected_units: Optional[Mapping[str, Collection[str]]] = None,
+    landed_shas: Optional[Collection[str]] = None,
+    original_verified: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> Tuple[str, List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """Fixed-point rollback enforcing bidirectional (A, B) pair atomicity."""
+    """Fixed-point rollback enforcing bidirectional (A, B) and unified atomic_unit_id atomicity."""
     cur_base = integration_base_sha
     cur_replayed = list(replayed_integrated)
     cur_new_ejections = list(replay_ejections)
-    max_passes = len(cur_replayed) + 2
+    cur_landed = set(landed_shas) if landed_shas is not None else None
+    try:
+        supports_landed_out = "landed_shas_out" in inspect.signature(initialize_staging_branch_fn).parameters
+    except (TypeError, ValueError):
+        supports_landed_out = False
+
+    def _extend_ejections_dedup(new_items: Sequence[Dict[str, Any]]) -> None:
+        seen = {
+            _normalize_sha(e.get("commit"))
+            for e in replay_ejections
+            if isinstance(e, Mapping) and str(e.get("commit") or "").strip()
+        }
+        for ej in new_items:
+            ej_sha = _normalize_sha(ej.get("commit")) if isinstance(ej, Mapping) else ""
+            if ej_sha and ej_sha in seen:
+                continue
+            if ej_sha:
+                seen.add(ej_sha)
+            replay_ejections.append(ej)
+
+    max_passes = len(original_verified if original_verified is not None else cur_replayed) + 2
     for _ in range(max_passes):
         rollback_needed = False
         safe_replayed = cur_replayed
@@ -393,6 +575,7 @@ def rollback_unpaired_replayed_commits(
         while True:
             safe_replayed, step_ejections, step_needed = enforce_replayed_pair_atomicity(
                 safe_replayed, cur_new_ejections,
+                expected_units=expected_units, landed_shas=cur_landed,
             )
             if not step_needed:
                 break
@@ -400,18 +583,41 @@ def rollback_unpaired_replayed_commits(
             extra_ejections.extend(step_ejections)
             cur_new_ejections = [*cur_new_ejections, *step_ejections]
         if not rollback_needed:
+            if isinstance(landed_shas, set) and cur_landed is not None:
+                landed_shas.clear()
+                landed_shas.update(cur_landed)
             return cur_base, cur_replayed, replay_ejections
-        replay_ejections.extend(extra_ejections)
-        if not safe_replayed:
+        _extend_ejections_dedup(extra_ejections)
+        if original_verified is not None:
+            ejected_shas = {
+                _normalize_sha(e.get("commit"))
+                for e in replay_ejections
+                if isinstance(e, Mapping) and str(e.get("commit") or "").strip()
+            }
+            safe_input = [it for it in original_verified if _commit_sha_of(it) not in ejected_shas]
+        else:
+            safe_input = safe_replayed
+        if not safe_input:
             _reset_staging_to_main(staging_branch, main_sha, run_git, context="atomic rollback")
+            if isinstance(landed_shas, set):
+                landed_shas.clear()
             return main_sha, [], replay_ejections
         replay_kwargs = {**init_kwargs, "integration_ref": None, "has_unverified": True}
+        if supports_landed_out and cur_landed is not None:
+            cur_landed.clear()
+            replay_kwargs["landed_shas_out"] = cur_landed
+        else:
+            replay_kwargs.pop("landed_shas_out", None)
         cur_base, cur_replayed, cur_new_ejections = initialize_staging_branch_fn(
-            staging_branch, main_sha, safe_replayed, run_git, **replay_kwargs,
+            staging_branch, main_sha, safe_input, run_git, **replay_kwargs,
         )
-        replay_ejections.extend(cur_new_ejections)
+        _extend_ejections_dedup(cur_new_ejections)
+        if cur_landed is not None and not supports_landed_out:
+            cur_landed = {_commit_sha_of(it) for it in cur_replayed if _commit_sha_of(it)}
         cur_new_ejections = list(replay_ejections)
     _reset_staging_to_main(staging_branch, main_sha, run_git, context="bounded rollback")
+    if isinstance(landed_shas, set):
+        landed_shas.clear()
     return main_sha, [], replay_ejections
 
 

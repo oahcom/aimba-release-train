@@ -1,0 +1,444 @@
+"""Ordered Tier-1 Issue-Bundle coalescing and Tier-2 squash marker helpers."""
+from __future__ import annotations
+
+import re
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any, Callable, Collection, Dict, List, Mapping, Optional, Sequence, Tuple
+
+_CI_DIR = str(Path(__file__).resolve().parent)
+if _CI_DIR not in sys.path:
+    sys.path.insert(0, _CI_DIR)
+
+sys.modules.setdefault("_release_train_issue_bundle", sys.modules[__name__])
+sys.modules.setdefault("scripts.ci._release_train_issue_bundle", sys.modules[__name__])
+
+from release_train_common import is_positive_int
+from release_train_issue_binding import (
+    _FENCE_OPEN_RE,
+    _INLINE_CODE_RE,
+    _UNCLOSED_INLINE_CODE_RE,
+    _extract_repo_full_name,
+    _has_issue_exemption_label,
+    _strip_markdown_non_prose,
+    _url_matches_target_repo,
+    extract_linked_issue_numbers,
+)
+
+_ATTESTATION_MARKER_RE = re.compile(r"<!--\s*aimba-retroactive-attestation\s*:[\s\S]*?-->", re.IGNORECASE)
+_ATTESTATION_OPEN_RE = re.compile(
+    r"<!--\s*aimba-retroactive-attestation\b|aimba-retroactive-attestation\s*:",
+    re.IGNORECASE,
+)
+_SUPERSEDES_HTML_RE = re.compile(r"<!--\s*aimba-supersedes-commit\s*:[\s\S]*?-->", re.IGNORECASE)
+_SUPERSEDES_TRAILER_RE = re.compile(r"(?im)^(?:Aimba-)?Supersedes-Commit:\s*\S.*$")
+
+
+def _norm_sha(value: Any) -> str:
+    return str(value or "").strip().lower()
+
+
+def _item_sha(item: Any) -> str:
+    if not isinstance(item, Mapping):
+        return ""
+    commit = item.get("commit")
+    return _norm_sha(commit.get("sha")) if isinstance(commit, Mapping) else ""
+
+
+def _is_confirmed_bare(item: Any, pr_meta: Any = None) -> bool:
+    if not isinstance(item, Mapping):
+        return False
+    return (
+        item.get("confirmed_bare_commit") is True
+        and item.get("pr_number") is None
+        and pr_meta is None
+        and item.get("pr_meta") is None
+        and not item.get("metadata_validation_error")
+    )
+
+
+def extract_pr_issue_bundle_keys(
+    item: Any,
+    pr_meta: Optional[Mapping[str, Any]],
+    repo_name: str,
+) -> Tuple[Tuple[int, ...], Optional[str]]:
+    """Extract same-repo linked issue keys via GraphQL refs + PR title/body (Fail-Closed)."""
+    if isinstance(item, Mapping) and item.get("metadata_validation_error"):
+        return (), f"metadata_validation_error:{item['metadata_validation_error']}"
+    if _is_confirmed_bare(item, pr_meta):
+        return (), None
+    meta = pr_meta if pr_meta is not None else (item.get("pr_meta") if isinstance(item, Mapping) else None)
+    pr_num = item.get("pr_number") if isinstance(item, Mapping) else None
+    if pr_num is None and isinstance(meta, Mapping) and "number" in meta:
+        pr_num = meta.get("number")
+    if not is_positive_int(pr_num):
+        return (), f"invalid_pr_number:{pr_num!r}"
+    if not isinstance(meta, Mapping):
+        return (), f"missing_pr_meta:#{pr_num}"
+    if _has_issue_exemption_label(meta.get("labels")):
+        return (), None
+    if "closingIssuesReferences" not in meta:
+        return (), f"missing_closing_issues_references:#{pr_num}"
+    raw_refs = meta.get("closingIssuesReferences")
+    if not isinstance(raw_refs, list):
+        return (), f"malformed_closing_issues_references:#{pr_num}"
+    raw_title = meta.get("title")
+    if raw_title is not None and not isinstance(raw_title, str):
+        return (), f"malformed_pr_title:#{pr_num}"
+    raw_body = meta.get("body")
+    if raw_body is not None and not isinstance(raw_body, str):
+        return (), f"malformed_pr_body:#{pr_num}"
+    target_repo = str(repo_name or "").strip().lower()
+    for ref in raw_refs:
+        if not isinstance(ref, Mapping):
+            return (), f"malformed_closing_issue_ref:#{pr_num}"
+        num = ref.get("number")
+        if not is_positive_int(num):
+            return (), f"malformed_closing_issue_number:#{pr_num}"
+        has_repo, has_url = "repository" in ref, "url" in ref
+        if not (has_repo or has_url):
+            return (), f"malformed_closing_issue_repo:#{pr_num}"
+        if has_repo:
+            ref_repo = _extract_repo_full_name(ref.get("repository"))
+            if not ref_repo:
+                return (), f"malformed_closing_issue_repo:#{pr_num}"
+        if has_url:
+            raw_url = ref.get("url")
+            if not isinstance(raw_url, str) or not raw_url.strip():
+                return (), f"malformed_closing_issue_url:#{pr_num}"
+    issues = extract_linked_issue_numbers(
+        title=raw_title or "",
+        body=raw_body or "",
+        repo_name=target_repo,
+        closing_issue_refs=raw_refs,
+        pr_number=int(pr_num),
+    )
+    return tuple(sorted(issues)), None
+
+
+def find_tail_same_issue_shas(
+    verified_items: Sequence[Mapping[str, Any]],
+    tail_shas: Sequence[str],
+    resolve_pr_num: Optional[Callable[[str], Optional[int]]],
+    get_pr_meta: Optional[Callable[[int], Any]],
+    repo_name: str,
+) -> Tuple[List[str], set[int]]:
+    """Transitively scan tail_shas for same-issue siblings; return (matched_shas, blocked_issues)."""
+    target_repo = str(repo_name or "").strip()
+    if not (verified_items and tail_shas and target_repo):
+        return [], set()
+    seed_issues: set[int] = set()
+    for item in verified_items:
+        keys, _err = extract_pr_issue_bundle_keys(item, None, target_repo)
+        seed_issues.update(keys)
+    if not seed_issues:
+        return [], set()
+    if resolve_pr_num is None or get_pr_meta is None:
+        return [], set(seed_issues)
+    tail_entries: List[Tuple[str, frozenset[int]]] = []
+    blocked_issues: set[int] = set()
+    for sha in tail_shas:
+        try:
+            pr_num = resolve_pr_num(sha)
+        except Exception:
+            blocked_issues.update(seed_issues)
+            continue
+        if pr_num is None:
+            continue
+        if not is_positive_int(pr_num):
+            blocked_issues.update(seed_issues)
+            continue
+        try:
+            meta = get_pr_meta(int(pr_num))
+        except Exception:
+            blocked_issues.update(seed_issues)
+            continue
+        keys, err = extract_pr_issue_bundle_keys({"pr_number": int(pr_num), "pr_meta": meta}, meta, target_repo)
+        if err is not None:
+            blocked_issues.update(seed_issues)
+            continue
+        if keys:
+            tail_entries.append((sha, frozenset(keys)))
+    active_issues = set(seed_issues)
+    matched: set[str] = set()
+    while True:
+        changed = False
+        for sha, keys in tail_entries:
+            if sha not in matched and (keys & active_issues):
+                matched.add(sha)
+                active_issues.update(keys)
+                changed = True
+        if not changed:
+            break
+    if blocked_issues:
+        blocked_issues.update(active_issues)
+    return [sha for sha in tail_shas if sha in matched], blocked_issues
+
+
+def build_unified_atomic_units(
+    active_verified: Sequence[Mapping[str, Any]],
+    blocking_pool: Sequence[Any],
+    repo_name: str,
+    *,
+    blocked_issues: Collection[int] = (),
+    get_pr_meta: Optional[Callable[[int], Any]] = None,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Single Union-Find over attestation and same-issue edges; defer poisoned components."""
+    active = [dict(item) for item in active_verified]
+    if not active:
+        return [], []
+    blockers = [
+        dict(item) for item in blocking_pool
+        if isinstance(item, Mapping) and not item.get("structural_skip")
+    ]
+    n_active = len(active)
+    nodes = [*active, *blockers]
+    parent = list(range(len(nodes)))
+
+    def find(idx: int) -> int:
+        while parent[idx] != idx:
+            parent[idx] = parent[parent[idx]]
+            idx = parent[idx]
+        return idx
+
+    def union(a: int, b: int) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[max(ra, rb)] = min(ra, rb)
+
+    target_repo = str(repo_name or "").strip()
+    blocked_issue_set = {int(n) for n in blocked_issues if is_positive_int(n)}
+    node_issues: List[Tuple[int, ...]] = [()] * len(nodes)
+    node_poisoned: List[bool] = [i >= n_active for i in range(len(nodes))]
+    pr_hub: Dict[int, int] = {}
+    issue_hub: Dict[int, int] = {}
+    has_indeterminate_blocker = False
+
+    for idx, node in enumerate(nodes):
+        pr_num = node.get("pr_number")
+        if is_positive_int(pr_num):
+            pr_int = int(pr_num)
+            if pr_int in pr_hub:
+                union(idx, pr_hub[pr_int])
+            else:
+                pr_hub[pr_int] = idx
+        if not target_repo:
+            continue
+        meta = node.get("pr_meta")
+        if meta is None and get_pr_meta is not None and is_positive_int(pr_num):
+            try:
+                meta = get_pr_meta(int(pr_num))
+            except Exception:
+                node_poisoned[idx] = True
+                has_indeterminate_blocker = True
+                continue
+        keys, err = extract_pr_issue_bundle_keys(node, meta, target_repo)
+        if err is not None:
+            node_poisoned[idx] = True
+            has_indeterminate_blocker = True
+            continue
+        node_issues[idx] = keys
+        if any(k in blocked_issue_set for k in keys):
+            node_poisoned[idx] = True
+        for issue_num in keys:
+            if issue_num in issue_hub:
+                union(idx, issue_hub[issue_num])
+            else:
+                issue_hub[issue_num] = idx
+
+    for idx, node in enumerate(nodes):
+        attestor = node.get("attested_by_pr")
+        if is_positive_int(attestor):
+            att_int = int(attestor)
+            if att_int in pr_hub:
+                union(idx, pr_hub[att_int])
+            else:
+                pr_hub[att_int] = idx
+
+    comps: Dict[int, List[int]] = {}
+    for idx in range(len(nodes)):
+        comps.setdefault(find(idx), []).append(idx)
+
+    unit_meta: Dict[int, Tuple[bool, str, Tuple[int, ...]]] = {}
+    for root, members in comps.items():
+        poisoned = any(node_poisoned[m] for m in members)
+        comp_issues = tuple(sorted({k for m in members for k in node_issues[m]}))
+        comp_prs = sorted({int(nodes[m]["pr_number"]) for m in members if is_positive_int(nodes[m].get("pr_number"))})
+        comp_shas = sorted({s for m in members if (s := _item_sha(nodes[m]))})
+        active_count = sum(1 for m in members if m < n_active)
+        if comp_issues:
+            unit_id = "unit:issue:" + ",".join(str(i) for i in comp_issues)
+        elif active_count > 1:
+            anchor = f"pr:{comp_prs[0]}" if comp_prs else f"sha:{comp_shas[0][:12]}"
+            unit_id = f"unit:attested:{anchor}"
+        else:
+            anchor = f"pr:{comp_prs[0]}" if comp_prs else f"sha:{comp_shas[0][:12] if comp_shas else root}"
+            unit_id = f"unit:solo:{anchor}"
+        unit_meta[root] = (poisoned, unit_id, comp_issues)
+
+    surviving: List[Dict[str, Any]] = []
+    deferred: List[Dict[str, Any]] = []
+    for idx in range(n_active):
+        poisoned, unit_id, comp_issues = unit_meta[find(idx)]
+        rec = nodes[idx]
+        rec["atomic_unit_id"] = unit_id
+        if comp_issues:
+            rec["issue_bundle_id"] = "issue:" + ",".join(str(i) for i in comp_issues)
+            rec["issue_bundle_issues"] = list(comp_issues)
+        if poisoned:
+            rec["deferred"] = True
+            rec["transient"] = True
+            rec["reason"] = f"atomic_unit_blocked_by_unverified_sibling:{unit_id}"
+            deferred.append(rec)
+        elif has_indeterminate_blocker and comp_issues:
+            rec["deferred"] = True
+            rec["transient"] = True
+            rec["reason"] = "atomic_unit_blocked_by_indeterminate_blocker"
+            deferred.append(rec)
+        else:
+            surviving.append(rec)
+    return surviving, deferred
+
+
+def collect_expected_atomic_units(items: Sequence[Mapping[str, Any]]) -> Dict[str, frozenset[str]]:
+    """Build deterministic unit_id -> frozenset[commit_sha] mapping for rollback enforcement."""
+    grouped: Dict[str, set[str]] = {}
+    for item in items:
+        uid = str(item.get("atomic_unit_id") or "").strip()
+        sha = _item_sha(item)
+        if uid and sha:
+            grouped.setdefault(uid, set()).add(sha)
+    return {uid: frozenset(shas) for uid, shas in grouped.items() if len(shas) > 1}
+
+
+def normalize_prior_ejection_nodes(
+    entries: Sequence[Any],
+    resolve_pr_num: Optional[Callable[[str], Optional[int]]] = None,
+    *,
+    exclude_shas: Collection[str] = (),
+) -> List[Dict[str, Any]]:
+    """Normalize prior ejection entries for blocker pooling without misclassifying bare commits."""
+    excluded = {_norm_sha(s) for s in exclude_shas if str(s or "").strip()}
+    nodes: List[Dict[str, Any]] = []
+    for entry in entries:
+        if not isinstance(entry, Mapping):
+            continue
+        sha = _norm_sha(entry.get("commit"))
+        if sha and sha in excluded:
+            continue
+        node: Dict[str, Any] = {"commit": {"sha": sha}}
+        if is_positive_int(entry.get("attested_by_pr")):
+            node["attested_by_pr"] = int(entry["attested_by_pr"])
+        num = entry.get("number")
+        if is_positive_int(num):
+            node["pr_number"] = int(num)
+        else:
+            node["pr_number"] = None
+            if entry.get("confirmed_bare_commit") is True:
+                node["confirmed_bare_commit"] = True
+            elif sha and resolve_pr_num is not None:
+                try:
+                    resolved = resolve_pr_num(sha)
+                except Exception:
+                    resolved = "error"
+                if resolved is None:
+                    node["confirmed_bare_commit"] = True
+                elif is_positive_int(resolved):
+                    node["pr_number"] = int(resolved)
+        nodes.append(node)
+    return nodes
+
+
+def check_top_up_atomic_units(
+    more_verified: Sequence[Mapping[str, Any]],
+    more_unverified: Sequence[Any],
+    tail_shas: Sequence[str],
+    *,
+    need: int,
+    repo_name: str,
+    resolve_pr_num: Optional[Callable[[str], Optional[int]]],
+    get_pr_meta: Optional[Callable[[int], Any]],
+) -> Tuple[bool, List[Dict[str, Any]]]:
+    """Validate top-up chunk does not split an Issue Bundle or exceed slot budget."""
+    target_repo = str(repo_name or "").strip()
+    if not (more_verified and target_repo):
+        return True, [dict(it) for it in more_verified]
+    tail_hits, blocked_tail = find_tail_same_issue_shas(
+        more_verified, tail_shas, resolve_pr_num, get_pr_meta, target_repo,
+    )
+    if tail_hits or blocked_tail:
+        return False, []
+    surviving, deferred = build_unified_atomic_units(
+        more_verified, more_unverified, target_repo, get_pr_meta=get_pr_meta,
+    )
+    if deferred or len(surviving) != len(more_verified):
+        return False, []
+    unit_counts: Dict[str, int] = {}
+    for item in surviving:
+        uid = str(item.get("atomic_unit_id") or "")
+        unit_counts[uid] = unit_counts.get(uid, 0) + 1
+    if any(cnt > need for cnt in unit_counts.values()):
+        return False, []
+    if len(surviving) > need:
+        kept_units = {str(it.get("atomic_unit_id") or "") for it in surviving[:need]}
+        dropped_units = {str(it.get("atomic_unit_id") or "") for it in surviving[need:]}
+        if kept_units & dropped_units:
+            return False, []
+    return True, surviving
+
+
+def _strip_markdown_code(text: str) -> str:
+    """Strip fenced/indented code blocks and inline code while preserving HTML comments."""
+    kept: List[str] = []
+    fence_char: Optional[str] = None
+    fence_len = 0
+    for line in text.splitlines():
+        if fence_char is not None:
+            if re.match(rf"^ {{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$", line):
+                fence_char, fence_len = None, 0
+            continue
+        fence_match = _FENCE_OPEN_RE.match(line)
+        if fence_match:
+            fence_char, fence_len = fence_match.group(1)[0], len(fence_match.group(1))
+            continue
+        if not (line.startswith("    ") or line.startswith("\t")):
+            kept.append(line)
+    return _UNCLOSED_INLINE_CODE_RE.sub(" ", _INLINE_CODE_RE.sub(" ", "\n".join(kept)))
+
+
+def collect_squash_preserved_markers(repo_dir: str, base_sha: str, head_sha: str) -> List[str]:
+    """Collect attestation and supersedes governance markers across base_sha..head_sha (Fail-Closed)."""
+    rev = subprocess.run(
+        ["git", "rev-list", "--reverse", f"{base_sha}..{head_sha}"],
+        cwd=repo_dir, capture_output=True, text=True, check=False, timeout=60,
+    )
+    if rev.returncode != 0:
+        detail = (rev.stderr or rev.stdout or "").strip()
+        raise RuntimeError(f"Fail-Closed: git rev-list failed for {base_sha[:12]}..{head_sha[:12]}: {detail}")
+    markers: List[str] = []
+    seen: set[str] = set()
+    for sha in (ln.strip() for ln in rev.stdout.splitlines() if ln.strip()):
+        show = subprocess.run(
+            ["git", "show", "-s", "--format=%B", sha],
+            cwd=repo_dir, capture_output=True, text=True, check=False, timeout=60,
+        )
+        if show.returncode != 0:
+            detail = (show.stderr or show.stdout or "").strip()
+            raise RuntimeError(f"Fail-Closed: git show failed for {sha[:12]}: {detail}")
+        body = show.stdout or ""
+        code_stripped = _strip_markdown_code(body)
+        if _ATTESTATION_OPEN_RE.search(_ATTESTATION_MARKER_RE.sub(" ", code_stripped)):
+            raise RuntimeError(f"Fail-Closed: unclosed aimba-retroactive-attestation marker in commit {sha[:12]}")
+        prose = _strip_markdown_non_prose(body)
+        for pat, source in (
+            (_ATTESTATION_MARKER_RE, code_stripped),
+            (_SUPERSEDES_HTML_RE, code_stripped),
+            (_SUPERSEDES_TRAILER_RE, prose),
+        ):
+            for match in pat.findall(source):
+                text = match.strip()
+                if text and text not in seen:
+                    seen.add(text)
+                    markers.append(text)
+    return markers

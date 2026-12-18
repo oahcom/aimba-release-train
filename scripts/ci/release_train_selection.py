@@ -31,6 +31,7 @@ from release_train_integration import (
     _is_clean_main_convergence_merge,
     _zero_diff_bridge_release_parent,
 )
+from release_train_integration import extract_pr_numbers_from_commits
 from release_train_selection_replay import (
     _ReleaseBaseResolver,
     _build_replayed_candidate_prs,
@@ -412,6 +413,23 @@ def _finalize_replayed_batch(
     return integrated_prs
 
 
+def _resolve_tail_pr_num(sha: str, *, get_subject: Callable[[str], str], get_pr_meta: Callable[[int], Any], resolve_pr_num: Callable[[str], Optional[int]]) -> Optional[int]:
+    """Resolve tail commit PR number; trust subject (#NNN) only when PR metadata matches sha."""
+    norm_sha = str(sha or "").strip().lower()
+    nums = extract_pr_numbers_from_commits([get_subject(sha)])
+    if nums:
+        try:
+            meta = get_pr_meta(nums[0])
+        except Exception:
+            meta = None
+        if isinstance(meta, dict):
+            mc = meta.get("mergeCommit")
+            mc_oid = str(mc.get("oid") or "").strip().lower() if isinstance(mc, dict) else ""
+            if norm_sha and norm_sha in (mc_oid, str(meta.get("headRefOid") or "").strip().lower()):
+                return nums[0]
+    return resolve_pr_num(sha)
+
+
 def audit_and_replay_integration_branch(
     gh: Any,
     repo: str,
@@ -547,6 +565,10 @@ def audit_and_replay_integration_branch(
         ejected=ejected, partial_batch=partial_batch, batch_state=batch_state,
         has_candidate_prs=has_candidate_prs,
     )
+    resolve_tail_pr_num = lambda s: _resolve_tail_pr_num(
+        s, get_subject=get_subject, get_pr_meta=get_pr_meta, resolve_pr_num=resolve_pr_num,
+    )
+
     remaining_isolated: List[Dict[str, Any]] = []
     integration_base_sha, replayed_integrated, replay_ejections = _initialize_and_top_up_staging_branch(
         gh, tmpdir, main_sha, today_branch, staging_branch, integration_ref,
@@ -557,7 +579,7 @@ def audit_and_replay_integration_branch(
         ejected=ejected, batch_state=batch_state, run_audit_fn=run_audit,
         initialize_staging_branch_fn=initialize_staging_branch_fn, eject_replay_failures_fn=eject_replay_failures_fn,
         lock_file=lock_file, remaining_isolated_out=remaining_isolated, is_bridge=is_bridge,
-        repo_name=repo,
+        repo_name=repo, get_pr_meta=get_pr_meta, resolve_pr_num=resolve_tail_pr_num,
     )
     _eject_isolated_unverified_prs(gh, remaining_isolated, today_branch)
     integrated_prs = _finalize_replayed_batch(

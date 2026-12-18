@@ -103,7 +103,7 @@ class ReleaseTrainLockAndUnlockHardeningTests(unittest.TestCase):
                     side_effect=lambda commits, _meta, _ver, *, repo_dir=None,
                     fetch_commit=None, fetch_prs_for_commit=None,
                     integration_branch=None: (
-                        [{"commit": commits[0], "pr_number": 2789, "pr_meta": {"number": 2789, "title": "t", "headRefOid": "a" * 40, "createdAt": "2026-12-06T00:00:00Z", "labels": [], "statusCheckRollup": [], "comments": []}}],
+                        [{"commit": commits[0], "pr_number": 2789, "pr_meta": {"number": 2789, "title": "t", "headRefOid": "a" * 40, "createdAt": "2026-12-06T00:00:00Z", "labels": [], "statusCheckRollup": [], "comments": [], "closingIssuesReferences": []}}],
                         [],
                     ),
                 ),
