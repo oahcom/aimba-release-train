@@ -12,7 +12,7 @@ from typing import Any, Dict, List, Sequence, Tuple
 from scripts.ci import release_train_git_utils as rtgu
 from scripts.ci._release_train_attestation_helpers import apply_retroactive_pr_attestations
 from scripts.ci.release_train_integration import audit_integrated_commits
-from scripts.ci._test_git_gh_helpers import commit_files, init_git_repo, make_attestation_block, run_git
+from scripts.ci.test_git_gh_helpers_support import commit_files, init_git_repo, make_attestation_block, run_git
 
 
 def _run_git(repo: Path, args: Sequence[str]) -> subprocess.CompletedProcess[str]:

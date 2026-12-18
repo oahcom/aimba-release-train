@@ -28,7 +28,7 @@ from scripts.ci.release_train_integration import (
 from scripts.ci.release_train_evidence import verify_rebased_review_evidence
 from scripts.ci.release_train_promotion_split import PromotionCandidate, isolate_and_build_promotion_head
 from scripts.ci.release_train_selection import audit_and_replay_integration_branch
-from scripts.ci._test_git_gh_helpers import commit_files
+from scripts.ci.test_git_gh_helpers_support import commit_files
 
 
 def _git(cwd: Path, *args: str, input_text: str | None = None) -> str:

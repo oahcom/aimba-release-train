@@ -11,7 +11,6 @@ import unittest
 from pathlib import Path
 from typing import Any
 from unittest import mock
-from scripts.ci._test_git_gh_helpers import run_git
 
 _REPO_ROOT = str(Path(__file__).resolve().parents[2])
 if _REPO_ROOT not in sys.path:
@@ -21,6 +20,7 @@ from scripts.ci import _release_train_turbo_helpers as turbo_helpers
 from scripts.ci import release_train_git_utils as git_utils
 from scripts.ci import release_train_main_sync as msync
 from scripts.ci import release_train_phase2 as phase2
+from scripts.ci.test_git_gh_helpers_support import run_git
 
 REQUIRED_CHECKS = (
     "BMCP conformance suite (hard gate)",

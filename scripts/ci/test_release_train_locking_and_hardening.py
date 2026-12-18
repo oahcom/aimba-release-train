@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import unittest
 
-from scripts.ci._test_git_gh_helpers import init_git_repo, run_git
+from scripts.ci.test_git_gh_helpers_support import init_git_repo, run_git
 
 
 class ReleaseTrainLockingAndHardeningTests(unittest.TestCase):

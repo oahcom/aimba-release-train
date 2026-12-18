@@ -23,7 +23,7 @@ from scripts.ci.release_train_selection_replay import (
     _find_already_replayed_shas,
     _resolve_unverified_isolation,
 )
-from scripts.ci._test_git_gh_helpers import commit_files, init_git_repo, make_attestation_block, run_git
+from scripts.ci.test_git_gh_helpers_support import commit_files, init_git_repo, make_attestation_block, run_git
 
 REL_BRANCH = "release/2026-12-17"
 REL_REF = f"refs/heads/{REL_BRANCH}"

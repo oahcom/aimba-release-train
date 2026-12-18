@@ -19,7 +19,7 @@ from scripts.ci.release_train_phase2 import (
     run_phase2_promotion,
 )
 from scripts.ci.release_train_selection import CST
-from scripts.ci._test_git_gh_helpers import run_git
+from scripts.ci.test_git_gh_helpers_support import run_git
 
 
 def _git(cwd: Path, *args: str) -> str:

@@ -16,7 +16,7 @@ from scripts.ci._release_train_attested_replay import (
 )
 from scripts.ci.release_train_git_utils import replay_verified_commits
 from scripts.ci.release_train_integration import audit_integrated_commits, initialize_staging_branch
-from scripts.ci._test_git_gh_helpers import commit_files, init_git_repo, make_attestation_block, run_git
+from scripts.ci.test_git_gh_helpers_support import commit_files, init_git_repo, make_attestation_block, run_git
 
 ATTESTOR_PR = 4187
 

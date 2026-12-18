@@ -30,7 +30,7 @@ from scripts.ci.release_train_selection_replay import (
     _slice_and_verify_batch_prefix,
     _top_up_replayed_slots,
 )
-from scripts.ci._test_git_gh_helpers import commit_files, init_git_repo, make_attestation_block, run_git
+from scripts.ci.test_git_gh_helpers_support import commit_files, init_git_repo, make_attestation_block, run_git
 
 
 def _run_git(repo: Path, args: List[str] | tuple[str, ...]) -> subprocess.CompletedProcess[str]:

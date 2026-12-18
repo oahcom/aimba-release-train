@@ -11,7 +11,6 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any, Dict, List, Sequence, Tuple
-from scripts.ci._test_git_gh_helpers import run_git
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -20,6 +19,7 @@ import release_train_git_utils as rtgu
 import pr_owner_gate as rtog
 import release_train_selection_replay as rtsr
 from release_train_github import CandidatePR
+from test_git_gh_helpers_support import run_git
 
 
 def _git(cwd: Path, *args: str) -> str:

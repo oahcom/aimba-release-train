@@ -18,7 +18,7 @@ from scripts.ci.release_train_convergence import (
     find_blocking_ancestors,
     validate_convergence_decision,
 )
-from scripts.ci._test_git_gh_helpers import commit_files, init_git_repo, run_git
+from scripts.ci.test_git_gh_helpers_support import commit_files, init_git_repo, run_git
 
 
 def _git(cwd: Path, *args: str) -> str:

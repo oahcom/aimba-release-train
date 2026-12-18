@@ -19,7 +19,7 @@ from scripts.ci import release_train_evidence as ev
 from scripts.ci import release_train_git_utils as git_utils
 from scripts.ci import pr_owner_gate as gate
 from scripts.ci._release_train_diff_fingerprint import format_owner_gate_receipt
-from scripts.ci._test_git_gh_helpers import init_git_repo, run_git
+from scripts.ci.test_git_gh_helpers_support import init_git_repo, run_git
 
 
 def _git(repo: Path, *args: str) -> str:

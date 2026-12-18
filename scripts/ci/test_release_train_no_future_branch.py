@@ -11,13 +11,13 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Optional
 from unittest import mock
-from scripts.ci._test_git_gh_helpers import run_git
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 import scripts.ci.release_train as rt  # noqa: E402
+from scripts.ci.test_git_gh_helpers_support import run_git  # noqa: E402
 
 _FROZEN_SAME_DAY_CST = datetime(2026, 12, 8, 10, 0, tzinfo=rt.CST)
 

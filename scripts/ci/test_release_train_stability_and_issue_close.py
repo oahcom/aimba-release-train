@@ -15,7 +15,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
 from unittest import mock
-from scripts.ci._test_git_gh_helpers import run_git
 
 _CI_DIR = str(Path(__file__).resolve().parent)
 if _CI_DIR not in sys.path:
@@ -46,6 +45,7 @@ from release_train_promotion_isolation import CIQueueTimeoutError
 from release_train_promotion_split import PromotionSplitResult
 from release_train_selection import CST
 from release_train_selection_replay import _top_up_replayed_slots
+from test_git_gh_helpers_support import run_git
 
 
 def _git(cwd: Path, *args: str, env: Optional[Dict[str, str]] = None) -> subprocess.CompletedProcess[str]:

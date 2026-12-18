@@ -15,7 +15,7 @@ from scripts.ci.release_train_integration import (
     _is_clean_main_convergence_merge,
     audit_integrated_commits,
 )
-from scripts.ci._test_git_gh_helpers import init_git_repo, run_git
+from scripts.ci.test_git_gh_helpers_support import init_git_repo, run_git
 
 
 def _git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:

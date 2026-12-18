@@ -6,7 +6,6 @@ import sys
 from types import SimpleNamespace
 from pathlib import Path
 import pytest
-from scripts.ci._test_git_gh_helpers import run_git
 
 _REPO_ROOT = str(Path(__file__).resolve().parents[2])
 if _REPO_ROOT not in sys.path:
@@ -17,6 +16,7 @@ import scripts.ci.release_train_promotion_entry as pe
 from scripts.ci._release_train_integration_sync import eject_replay_failures
 from scripts.ci.release_train_git_utils import replay_verified_commits
 from scripts.ci._release_train_turbo_helpers import classify_retry_outcome_impl
+from scripts.ci.test_git_gh_helpers_support import run_git
 
 
 class _FakeGH:

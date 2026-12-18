@@ -23,7 +23,7 @@ from scripts.ci.release_train_selection import (
     CST,
     audit_and_replay_integration_branch,
 )
-from scripts.ci._test_git_gh_helpers import commit_files, run_git
+from scripts.ci.test_git_gh_helpers_support import commit_files, run_git
 
 
 class LocalGit:

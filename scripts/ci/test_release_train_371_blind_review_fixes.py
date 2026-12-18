@@ -32,7 +32,7 @@ from scripts.ci.release_train_selection_replay import (
     _initialize_and_top_up_staging_branch,
     _top_up_replayed_slots,
 )
-from scripts.ci._test_git_gh_helpers import commit_files, init_git_repo, make_attestation_block, run_git
+from scripts.ci.test_git_gh_helpers_support import commit_files, init_git_repo, make_attestation_block, run_git
 
 
 def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:

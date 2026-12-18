@@ -14,7 +14,7 @@ from scripts.ci._release_train_conflict_reconciliation import _item_commit_sha
 from scripts.ci.release_train_git_utils import _replay_commit_into, replay_verified_commits
 from scripts.ci.release_train_integration import audit_integrated_commits
 from scripts.ci.release_train_selection_replay import _initialize_and_top_up_staging_branch
-from scripts.ci._test_git_gh_helpers import commit_files, make_attestation_block, run_git
+from scripts.ci.test_git_gh_helpers_support import commit_files, make_attestation_block, run_git
 
 
 def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:

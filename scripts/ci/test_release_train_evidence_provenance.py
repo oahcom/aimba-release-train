@@ -16,7 +16,7 @@ Path = pathlib.Path
 if str(Path(__file__).parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).parent))
 
-from scripts.ci._test_git_gh_helpers import init_git_repo, run_git
+from scripts.ci.test_git_gh_helpers_support import init_git_repo, run_git
 from scripts.ci.release_train import (
     CandidatePR,
     READY_LABEL,

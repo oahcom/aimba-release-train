@@ -12,7 +12,7 @@ from scripts.ci.release_train_git_utils import (
     replay_verified_commits,
 )
 from scripts.ci.release_train_integration import eject_replay_failures
-from scripts.ci._test_git_gh_helpers import init_git_repo, run_git
+from scripts.ci.test_git_gh_helpers_support import init_git_repo, run_git
 
 
 class _StubGH:

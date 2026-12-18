@@ -9,7 +9,6 @@ import unittest
 from datetime import date, datetime, timezone
 from pathlib import Path
 from unittest import mock
-from scripts.ci._test_git_gh_helpers import run_git
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
@@ -20,6 +19,7 @@ import scripts.ci.release_train_status as rts  # noqa: E402
 from scripts.ci.release_train_integration import should_keep_release_branch_locked  # noqa: E402
 from scripts.ci.release_train_locking import _validate_checkpoint_for_watchdog  # noqa: E402
 from scripts.ci.release_train_phase2 import run_phase2_promotion  # noqa: E402
+from scripts.ci.test_git_gh_helpers_support import run_git  # noqa: E402
 
 
 def _git(cwd: Path, *args: str) -> str:

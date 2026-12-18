@@ -20,7 +20,7 @@ from scripts.ci.release_train_git_utils import (
     _replay_commit_into,
     _replay_one_commit,
 )
-from scripts.ci._test_git_gh_helpers import commit_files, run_git
+from scripts.ci.test_git_gh_helpers_support import commit_files, run_git
 
 
 def _cp(args: Sequence[str], rc: int, out: str = "", err: str = "") -> subprocess.CompletedProcess[str]:

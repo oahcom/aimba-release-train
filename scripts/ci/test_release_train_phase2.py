@@ -14,7 +14,7 @@ from unittest.mock import patch
 from scripts.ci.release_train_integration import eject_replay_failures, initialize_staging_branch
 from scripts.ci.release_train_phase2 import run_phase2_promotion
 from scripts.ci.release_train_selection import CST
-from scripts.ci._test_git_gh_helpers import commit_files, run_git
+from scripts.ci.test_git_gh_helpers_support import commit_files, run_git
 
 
 class LocalGit:

@@ -11,7 +11,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, List, Sequence
 from unittest import mock
-from scripts.ci._test_git_gh_helpers import run_git
 
 _CI_DIR = str(Path(__file__).resolve().parent)
 if _CI_DIR not in sys.path:
@@ -20,6 +19,7 @@ if _CI_DIR not in sys.path:
 import release_train as rt
 import release_train_phase2 as rtp2
 from release_train_selection import CST, REQUIRED_CHECKS, CandidatePR
+from test_git_gh_helpers_support import run_git
 
 
 def _git(cwd: Path, *args: str) -> str:
